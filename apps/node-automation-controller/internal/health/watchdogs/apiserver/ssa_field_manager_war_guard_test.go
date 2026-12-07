@@ -1,6 +1,7 @@
 package apiserver
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -25,7 +26,35 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
+
+type ssaWarTestHarness struct {
+	*ssaWarCheck
+	mc *probefw.ManagedCheck
+}
+
+func (h *ssaWarTestHarness) Run(ctx context.Context) probefw.Result {
+	return h.mc.Run(ctx)
+}
+
+func newSSAWarTestHarness(d *probefw.Deps) *ssaWarTestHarness {
+	c := &ssaWarCheck{
+		pauseEnabled:  envx.Gate(ssaWarPauseEnv, false),
+		tracks:        map[string]*ssaWarTrack{},
+		flaggedSweeps: map[string]int{},
+	}
+	mc := probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameSSAFieldManagerWarGuard,
+		Gauge:         ssaWarGauge,
+		EventCooldown: ssaWarEventCooldown,
+		EventMaxSweep: ssaWarMaxEventsSweep,
+		WhyPrefix:     "ssa field-manager war: ",
+		JoinSep:       ", ",
+		Run:           c.run,
+	})
+	return &ssaWarTestHarness{ssaWarCheck: c, mc: mc}
+}
 
 func ssaWarMakeDeployment(ns, name, rv string, gen int64, labels, annos map[string]string, mfs ...metav1.ManagedFieldsEntry) *appsv1.Deployment {
 	return &appsv1.Deployment{
@@ -140,7 +169,7 @@ func TestSSAWarGuardPingPongSprawlAndPruning(t *testing.T) {
 	cs := fake.NewSimpleClientset(dep, sts)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(d, base)
-	chk := NewSSAFieldManagerWarGuardCheck(d).(*ssaWarCheck)
+	chk := newSSAWarTestHarness(d)
 
 	// Sweep 1: sts sprawl flags immediately; dep records baseline.
 	res1 := probetest.Drive(t, t.Context(), d, chk)
@@ -223,7 +252,7 @@ func TestSSAWarGuardOptInPauseBreakerAndTTLAndDryRun(t *testing.T) {
 	t.Setenv(ssaWarPauseEnv, "true")
 	cs := fake.NewSimpleClientset(depFlux, depSys, depNonFlux)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewSSAFieldManagerWarGuardCheck(d).(*ssaWarCheck)
+	chk := newSSAWarTestHarness(d)
 
 	advanceChurn := func(rv string, gen int64, mgr string, at time.Time) {
 		for _, pair := range []struct{ ns, name string }{{"apps", "worker"}, {"kube-system", "coredns"}, {"apps", "plain"}} {
@@ -320,7 +349,7 @@ func TestSSAWarGuardSelfHealAuditAndMaintenanceHold(t *testing.T) {
 	t.Setenv(ssaWarPauseEnv, "true")
 	cs := fake.NewSimpleClientset(depAudit)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewSSAFieldManagerWarGuardCheck(d).(*ssaWarCheck)
+	chk := newSSAWarTestHarness(d)
 
 	probetest.FreezeNow(d, base)
 	_ = probetest.Drive(t, t.Context(), d, chk)
@@ -352,7 +381,7 @@ func TestSSAWarGuardSelfHealAuditAndMaintenanceHold(t *testing.T) {
 		Spec:       corev1.NodeSpec{Unschedulable: true},
 	})
 	d2 := probetest.NewDeps(cs2, probetest.OpDyn())
-	chk2 := NewSSAFieldManagerWarGuardCheck(d2).(*ssaWarCheck)
+	chk2 := newSSAWarTestHarness(d2)
 	probetest.FreezeNow(d2, base)
 	_ = probetest.Drive(t, t.Context(), d2, chk2)
 	for i := 1; i <= 2; i++ {
@@ -394,7 +423,7 @@ func TestSSAWarGuardNoFalsePositiveOnNormalHPAOrTiedTimestamps(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(depHPA, depTied)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewSSAFieldManagerWarGuardCheck(d).(*ssaWarCheck)
+	chk := newSSAWarTestHarness(d)
 
 	// Sweep 1: baseline.
 	probetest.FreezeNow(d, base)
@@ -463,7 +492,7 @@ func TestSSAWarGuardClearExpiredPausesBypassesTargetBreakerAndNodeDrain(t *testi
 
 	cs := fake.NewSimpleClientset(depPaused, drainingNode)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewSSAFieldManagerWarGuardCheck(d).(*ssaWarCheck)
+	chk := newSSAWarTestHarness(d)
 
 	probetest.FreezeNow(d, base)
 	res := probetest.Drive(t, t.Context(), d, chk)
@@ -492,7 +521,7 @@ func TestSSAWarGuardResetsRecentManagersOnIdleCycle(t *testing.T) {
 	)
 	cs := fake.NewSimpleClientset(dep)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewSSAFieldManagerWarGuardCheck(d).(*ssaWarCheck)
+	chk := newSSAWarTestHarness(d)
 
 	// Sweep 1: baseline records mgr-old in prev.recentManagers.
 	probetest.FreezeNow(d, base)
@@ -565,7 +594,7 @@ func TestSSAWarGuardArgoRolloutPresenceAndWar(t *testing.T) {
 		cs := fake.NewSimpleClientset()
 		t.Setenv(ssaWarPauseEnv, "true")
 		d := probetest.NewDeps(cs, dyn)
-		chk := NewSSAFieldManagerWarGuardCheck(d).(*ssaWarCheck)
+		chk := newSSAWarTestHarness(d)
 
 		// Sweep 1: baseline.
 		probetest.FreezeNow(d, base)

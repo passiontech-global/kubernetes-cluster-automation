@@ -25,9 +25,7 @@
 package apiserver
 
 import (
-	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -35,21 +33,16 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
@@ -58,16 +51,6 @@ import (
 type apiserverWriteStormCheck struct {
 	*probefw.Deps
 
-	// seen tracks the storm signature's first-seen sweep — the
-	// persistence window; pruned on recovery so a later storm
-	// re-arms.
-	seen state.FirstSeenLedger
-	// emitted is the emitted-gauge ledger — storm pairs that stop
-	// breaching get DeleteLabelValues'd rather than leaking a
-	// stale 1.
-	emitted state.GaugeLedger[string]
-	// eventHealed is the in-RAM half of the Event dedupe cooldown.
-	eventHealed state.CooldownSet
 	// reliefDue gates the suspend/restore pass — without it every
 	// non-storm sweep would census every Flux object cluster-wide
 	// just to discover nothing is stamped. Starts true so a
@@ -86,7 +69,7 @@ type apiserverWriteStormCheck struct {
 
 // NewAPIServerWriteStormCheck builds the apiserver-write-storm-breaker check.
 func NewAPIServerWriteStormCheck(d *probefw.Deps) probefw.Check {
-	return &apiserverWriteStormCheck{
+	c := &apiserverWriteStormCheck{
 		Deps:      d,
 		reliefDue: true,
 		reliefCadence: probefw.HeavyCadence{
@@ -95,6 +78,16 @@ func NewAPIServerWriteStormCheck(d *probefw.Deps) probefw.Check {
 		},
 		healEnabled: envx.Gate("NODE_AUTOMATION_WRITE_STORM_HEAL_ENABLED", true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:            CheckNameAPIServerWriteStorm,
+		Gauge:           apiserverWriteStormGauge,
+		WhyPrefix:       "apiserver write storm: ",
+		JoinSep:         ", ",
+		EventCooldown:   writeStormEventCooldown,
+		EventMaxSweep:   20,
+		FirstSeenMinAge: writeStormMinAge,
+		Run:             c.run,
+	})
 }
 
 const (
@@ -151,103 +144,42 @@ const (
 		`(rate(apiserver_request_total{verb=~"PUT|PATCH|POST"}[5m])))`
 )
 
-// Run evaluates the write-storm signature: mutating rate above
+// run evaluates the write-storm signature: mutating rate above
 // writeStormRate AND write p99 above writeStormP99Seconds,
 // persisted writeStormMinAge. Past the window it emits the
 // offender gauge, fires one deduped Event, and runs the Flux
 // suspend pass; on recovery it restores only the objects it
 // suspended itself.
-func (p *apiserverWriteStormCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
-	p.eventHealed.PruneExpired(now, writeStormEventCooldown)
-	var rep probefw.SweepReport
-
-	runProm, gateErr := p.ShouldRunAPIServerPromQL(ctx)
-	if !runProm {
-		if gateErr != nil && !errors.Is(gateErr, probefw.ErrNoPromEndpoint) {
-			rep.CarryAsInfra(&p.emitted, "prometheus unavailable", gateErr)
-			return rep.Result(&p.emitted, apiserverWriteStormGauge.DeleteLabelValues,
-				"apiserver write storm: ", ", ")
-		}
-		if errors.Is(gateErr, probefw.ErrNoPromEndpoint) {
-			rep.CarryLedger(&p.emitted, "prometheus unconfigured")
-		} else {
-			p.seen.Forget("storm")
-		}
-		return rep.Result(&p.emitted, apiserverWriteStormGauge.DeleteLabelValues,
-			"apiserver write storm: ", ", ")
-	}
-
-	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
-		Queries: []probefw.PromSweepQuery{
-			{Name: "rate", Query: writeStormRateQuery},
-			{Name: "p99", Query: writeStormP99Query},
-		},
-		Report: &rep,
-		Ledger: &p.emitted,
-	})
-	if !sw.OK() {
-		return rep.Result(&p.emitted, apiserverWriteStormGauge.DeleteLabelValues,
-			"apiserver write storm: ", ", ")
-	}
-	rate := sw.At(0).Samples
-	p99 := sw.At(1).Samples
-
-	storm := sumSamples(rate) > writeStormRate &&
-		sumSamples(p99) > writeStormP99Seconds
-	if !storm {
-		p.seen.Forget("storm")
-		if p.suspended || (p.reliefDue && p.reliefScanDue(ctx, now)) {
-			if p.restoreSuspendedFlux(ctx, log, now) {
-				p.reliefDue = false
-				p.suspended = false
-				p.reliefCadence.Record(now, probefw.Result{Pass: true})
+func (p *apiserverWriteStormCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	return runAPIServerStormBreaker(ctx, sc, stormBreakerSpec{
+		checkName:     CheckNameAPIServerWriteStorm,
+		sigQuery1Name: "rate",
+		sigQuery1:     writeStormRateQuery,
+		sigThreshold1: writeStormRate,
+		sigQuery2Name: "p99",
+		sigQuery2:     writeStormP99Query,
+		sigThreshold2: writeStormP99Seconds,
+		topQuery:      writeStormTopQuery,
+		topErrLabel:   "write storm top-talker query",
+		topLogMsg:     "WARN: write storm top-talker query failed — offenders unnamed",
+		eventCooldown: writeStormEventCooldown,
+		eventNamePref: "apiserver-write-storm-",
+		eventReason:   "APIServerWriteStorm",
+		eventFallback: "apiserver write storm: PUT/PATCH/POST rate + write p99 sustained",
+		eventOffender: "apiserver write storm: top write offender %s/%s",
+		onRecover: func(ctx context.Context, log logr.Logger, now time.Time) {
+			if p.suspended || (p.reliefDue && p.reliefScanDue(ctx, now)) {
+				if p.restoreSuspendedFlux(ctx, log, now) {
+					p.reliefDue = false
+					p.suspended = false
+					p.reliefCadence.Record(now, probefw.Result{Pass: true})
+				}
 			}
-		}
-		return rep.Result(&p.emitted, apiserverWriteStormGauge.DeleteLabelValues,
-			"apiserver write storm: ", ", ")
-	}
-	first, _ := p.seen.Observe("storm", now)
-	if now.Sub(first) < writeStormMinAge {
-		return rep.Result(&p.emitted, apiserverWriteStormGauge.DeleteLabelValues,
-			"apiserver write storm: ", ", ")
-	}
-
-	// Storm proven — name the offenders. The topk query is
-	// best-effort: a failure still leaves the storm reported under
-	// a "-/-" pair rather than dropping the signal.
-	topSw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
-		Queries: []probefw.PromSweepQuery{{Name: "top_talkers", Query: writeStormTopQuery}},
+		},
+		onStorm: func(ctx context.Context, log logr.Logger, now time.Time) {
+			p.suspendStormFlux(ctx, log, now)
+		},
 	})
-	if !topSw.OK() && !topSw.Unconfigured {
-		log.Info("WARN: write storm top-talker query failed — offenders unnamed",
-			"error", topSw.Err)
-		rep.InfraErr(fmt.Errorf("write storm top-talker query: %w", topSw.Err))
-	}
-	top := topSw.At(0).Samples
-	emitted := false
-	for _, s := range top {
-		client := s.Label("client")
-		resource := s.Label("resource")
-		if client == "" {
-			client = "-"
-		}
-		if resource == "" {
-			resource = "-"
-		}
-		key := client + "/" + resource
-		rep.Emit(apiserverWriteStormGauge, key, []string{client, resource}, key)
-		emitted = true
-	}
-	if !emitted {
-		rep.Emit(apiserverWriteStormGauge, "-/-", []string{"-", "-"}, "-")
-	}
-
-	p.emitWriteStormEvent(ctx, log, top, now)
-	p.suspendStormFlux(ctx, log, now)
-	return rep.Result(&p.emitted, apiserverWriteStormGauge.DeleteLabelValues,
-		"apiserver write storm: ", ", ")
 }
 
 func (p *apiserverWriteStormCheck) reliefScanDue(ctx context.Context, now time.Time) bool {
@@ -259,36 +191,6 @@ func (p *apiserverWriteStormCheck) reliefScanDue(ctx context.Context, now time.T
 	}
 	due, _ := p.reliefCadence.DueIn(ctx, now)
 	return due
-}
-
-// emitWriteStormEvent fires ONE deduped Warning event per cooldown
-// window naming the top write offender — the on-call breadcrumb a
-// metric alone cannot carry.
-func (p *apiserverWriteStormCheck) emitWriteStormEvent(ctx context.Context,
-	log logr.Logger, top []promq.Sample, now time.Time) {
-
-	ck := probefw.SelfHealKey(CheckNameAPIServerWriteStorm, "event")
-	msg := "apiserver write storm: PUT/PATCH/POST rate + write p99 sustained"
-	if len(top) > 0 {
-		s := top[0]
-		client := cmp.Or(s.Label("client"), "-")
-		resource := cmp.Or(s.Label("resource"), "-")
-		msg = fmt.Sprintf("apiserver write storm: top write offender %s/%s",
-			client, resource)
-	}
-	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, writeStormEventCooldown, 20, p.Name, now)
-	em.OnError = func() { p.IncError(ctx) }
-	em.Emit(ctx, ck, k8sevents.WarningEvent{
-		Name:      "apiserver-write-storm-" + now.Format("20060102-150405"),
-		Namespace: metav1.NamespaceDefault,
-		Regarding: corev1.ObjectReference{
-			APIVersion: "v1",
-			Kind:       "Namespace",
-			Name:       "kube-system",
-		},
-		Reason: "APIServerWriteStorm",
-		Note:   msg,
-	})
 }
 
 // fluxWriteStormExemptNS are the namespaces whose Flux objects the

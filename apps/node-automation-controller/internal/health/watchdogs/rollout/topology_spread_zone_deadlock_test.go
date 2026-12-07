@@ -107,17 +107,17 @@ func TestTopologySpreadZoneDeadlockRelaxAndAutoRestore(t *testing.T) {
 		pendingPod("api-pod", "api-rs"), pendingPod("db-pod", "db-rs"))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return now }
-	chk := NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck)
+	chk := NewTopologySpreadZoneDeadlockCheck(p)
 
 	// Sweep 1 (T=0): zone dead window starts, NOT relaxed yet (<10m).
-	res1 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res1 := probetest.Drive(t, t.Context(), p, chk)
 	if !res1.Pass {
 		t.Fatalf("expected Pass before 10m dead-zone window, got %+v", res1)
 	}
 
 	// Sweep 2 (T+10m): dead zone >=10m -> metric=1, stateless Deployment api relaxed, DB quorum db-proxy untouched!
 	now = now.Add(10 * time.Minute)
-	res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if res2.Pass {
 		t.Fatalf("expected failure once dead zone + pending pods >=10m")
 	}
@@ -143,7 +143,7 @@ func TestTopologySpreadZoneDeadlockRelaxAndAutoRestore(t *testing.T) {
 	p.InvalidateNodes(t.Context())
 	p.InvalidateDeployments(t.Context())
 	now = now.Add(5 * time.Minute)
-	_ = probetest.Drive(t, t.Context(), chk.Deps, chk) // first healthy sweep starts 10m restore timer
+	_ = probetest.Drive(t, t.Context(), p, chk) // first healthy sweep starts 10m restore timer
 
 	// Still ScheduleAnyway before 10m healthy window elapses.
 	gotAPI, _ = cs.AppsV1().Deployments("apps").Get(t.Context(), "api", metav1.GetOptions{})
@@ -153,7 +153,7 @@ func TestTopologySpreadZoneDeadlockRelaxAndAutoRestore(t *testing.T) {
 
 	now = now.Add(30 * time.Minute) // clear 30m patch cooldown + >=10m healthy zone window
 	p.InvalidateDeployments(t.Context())
-	resRestore := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	resRestore := probetest.Drive(t, t.Context(), p, chk)
 	if !resRestore.Pass {
 		t.Fatalf("expected Pass after zone recovery, got %+v", resRestore)
 	}
@@ -183,7 +183,7 @@ func TestTopologySpreadRelaxRecordsAnnoPatchInOverlay(t *testing.T) {
 	}
 	cs := fake.NewSimpleClientset(dep)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := &topologySpreadZoneDeadlockCheck{Deps: d}
+	chk := &topologySpreadZoneDeadlockCheck{deps: d}
 	sctx := probetest.SweepCtx(t.Context(), d)
 	var rep probefw.SweepReport
 
@@ -244,12 +244,12 @@ func TestTopologySpreadRetainsRecordedDeadZoneWhenScaledToZeroAndTruncatesEvent(
 	cs := fake.NewSimpleClientset(nA, nB, dep, rs, pend)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return now }
-	chk := NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck)
+	chk := NewTopologySpreadZoneDeadlockCheck(p)
 
 	// Sweep 1 + Sweep 2 (+10m): dead zone az-b confirmed -> Deployment relaxed & Event emitted.
-	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	now = now.Add(10 * time.Minute)
-	res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if res2.Pass {
 		t.Fatal("expected dead zone failure after 10m")
 	}
@@ -269,7 +269,7 @@ func TestTopologySpreadRetainsRecordedDeadZoneWhenScaledToZeroAndTruncatesEvent(
 	p.InvalidateDeployments(t.Context())
 	for range 3 {
 		now = now.Add(15 * time.Minute)
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 	}
 	gotDep, _ = cs.AppsV1().Deployments("apps").Get(t.Context(), longName, metav1.GetOptions{})
 	if gotDep.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable != corev1.ScheduleAnyway {
@@ -280,10 +280,10 @@ func TestTopologySpreadRetainsRecordedDeadZoneWhenScaledToZeroAndTruncatesEvent(
 	_, _ = cs.CoreV1().Nodes().Create(t.Context(), zoneWorkerNode("worker-b2", "az-b", true, false), metav1.CreateOptions{})
 	p.InvalidateNodes(t.Context())
 	now = now.Add(5 * time.Minute)
-	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	now = now.Add(30 * time.Minute)
 	p.InvalidateDeployments(t.Context())
-	resRestore := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	resRestore := probetest.Drive(t, t.Context(), p, chk)
 	if !resRestore.Pass {
 		t.Fatalf("expected Pass once az-b recovered, got %+v", resRestore)
 	}
@@ -346,10 +346,10 @@ func TestTopologySpreadPersistsKnownZoneWhenKarpenterDeletesDeadAZBefore10m(t *t
 	cs := fake.NewSimpleClientset(nA, nB, dep, rs, pend)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return now }
-	chk := NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck)
+	chk := NewTopologySpreadZoneDeadlockCheck(p)
 
 	// Sweep 1 at T=0: observes az-b as known & dead.
-	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	_ = probetest.Drive(t, t.Context(), p, chk)
 
 	// Karpenter deletes all nodes in az-b at T=3m (BEFORE the 10m deadlock window!).
 	_ = cs.CoreV1().Nodes().Delete(t.Context(), "worker-b", metav1.DeleteOptions{})
@@ -357,7 +357,7 @@ func TestTopologySpreadPersistsKnownZoneWhenKarpenterDeletesDeadAZBefore10m(t *t
 
 	// Sweep 2 at T=11m: az-b must still be remembered in knownZones so deadlock is detected & relaxed!
 	now = now.Add(11 * time.Minute)
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || !strings.Contains(res.Why, "az-b") {
 		t.Fatalf("expected az-b deadlock detected despite node deletion before 10m, got %+v", res)
 	}
@@ -416,12 +416,12 @@ func TestTopologySpreadRestoresEvenWhenRelaxDisabled(t *testing.T) {
 	cs := fake.NewSimpleClientset(nA, nB, dep)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return now }
-	chk := NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck)
+	chk := NewTopologySpreadZoneDeadlockCheck(p)
 
 	// Sweep 1 starts the 10m healthy restore timer; sweep 2 past 10m restores.
-	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	now = now.Add(11 * time.Minute)
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		t.Fatalf("expected Pass after restore, got %+v", res)
 	}

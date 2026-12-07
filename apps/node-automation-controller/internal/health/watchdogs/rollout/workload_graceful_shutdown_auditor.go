@@ -31,13 +31,10 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -85,62 +82,36 @@ type gracefulShutdownFinding struct {
 	detail string
 }
 
-type workloadGracefulShutdownAuditorCheck struct {
-	*probefw.Deps
-
-	cadence       probefw.HeavyCadence
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
-}
-
 // NewWorkloadGracefulShutdownAuditorCheck constructs the
 // workload-graceful-shutdown-auditor HeavyCadence check.
 func NewWorkloadGracefulShutdownAuditorCheck(d *probefw.Deps) probefw.Check {
-	return &workloadGracefulShutdownAuditorCheck{
-		Deps: d,
-		cadence: probefw.HeavyCadence{
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameWorkloadGracefulShutdownAuditor,
+		Gauge:         gracefulShutdownHazardGauge,
+		WhyPrefix:     "graceful shutdown hazard: ",
+		EventCooldown: gracefulShutdownEventCooldown,
+		EventMaxSweep: gracefulShutdownMaxEvents,
+		HeavyCadence: &probefw.HeavyCadence{
 			Interval:   probefw.HeavyScanInterval,
 			StaggerKey: CheckNameWorkloadGracefulShutdownAuditor,
 		},
-	}
-}
-
-func (c *workloadGracefulShutdownAuditorCheck) Run(ctx context.Context) probefw.Result {
-	now := c.Now()
-	if c.cadence.StaggerKey == "" {
-		c.cadence.StaggerKey = CheckNameWorkloadGracefulShutdownAuditor
-	}
-	return c.cadence.RunIn(ctx, now, func() probefw.Result {
-		return c.runAudit(ctx, now)
+		Run: runWorkloadGracefulShutdownAuditor,
 	})
 }
 
-func (c *workloadGracefulShutdownAuditorCheck) runAudit(ctx context.Context, now time.Time) probefw.Result {
-	log := logf.FromContext(ctx)
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, gracefulShutdownEventCooldown, gracefulShutdownMaxEvents, cmp.Or(c.Name, CheckNameWorkloadGracefulShutdownAuditor), now)
-
-	var rep probefw.SweepReport
-
-	svcs, err := c.AllServices(ctx)
+func runWorkloadGracefulShutdownAuditor(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	deps := sc.Deps
+	svcs, err := deps.AllServices(ctx)
 	if err != nil {
-		rep.CarryLedger(&c.emitted, "service list error")
-		rep.InfraErr(fmt.Errorf("list services: %w", err))
-		return rep.Result(&c.emitted, gracefulShutdownHazardGauge.DeleteLabelValues,
-			"graceful shutdown hazard: ", ", ")
+		return sc.CarryInfraFinish("service list error", fmt.Errorf("list services: %w", err))
 	}
-	deps, err := c.AllDeployments(ctx)
+	depsList, err := deps.AllDeployments(ctx)
 	if err != nil {
-		rep.CarryLedger(&c.emitted, "deployment list error")
-		rep.InfraErr(fmt.Errorf("list deployments: %w", err))
-		return rep.Result(&c.emitted, gracefulShutdownHazardGauge.DeleteLabelValues,
-			"graceful shutdown hazard: ", ", ")
+		return sc.CarryInfraFinish("deployment list error", fmt.Errorf("list deployments: %w", err))
 	}
-	stss, err := c.AllStatefulSets(ctx)
+	stss, err := deps.AllStatefulSets(ctx)
 	if err != nil {
-		rep.CarryLedger(&c.emitted, "statefulset list error")
-		rep.InfraErr(fmt.Errorf("list statefulsets: %w", err))
-		return rep.Result(&c.emitted, gracefulShutdownHazardGauge.DeleteLabelValues,
-			"graceful shutdown hazard: ", ", ")
+		return sc.CarryInfraFinish("statefulset list error", fmt.Errorf("list statefulsets: %w", err))
 	}
 
 	exposedSvcKeys := map[string]bool{}
@@ -155,7 +126,7 @@ func (c *workloadGracefulShutdownAuditorCheck) runAudit(ctx context.Context, now
 	}
 
 	exposureBlocked := false
-	ingresses, ingErr := c.AllIngresses(ctx)
+	ingresses, ingErr := deps.AllIngresses(ctx)
 	switch {
 	case ingErr == nil:
 		for i := range ingresses {
@@ -164,13 +135,13 @@ func (c *workloadGracefulShutdownAuditorCheck) runAudit(ctx context.Context, now
 	case kube.IsCRDAbsent(ingErr) || apierrors.IsForbidden(ingErr):
 	default:
 		exposureBlocked = true
-		rep.InfraErr(fmt.Errorf("list ingresses: %w", ingErr))
+		sc.Report.InfraErr(fmt.Errorf("list ingresses: %w", ingErr))
 	}
 
-	if c.Dyn != nil {
+	if deps.Dyn != nil {
 		for _, gvr := range []schema.GroupVersionResource{k8smeta.GVRHTTPRoute, k8smeta.GVRGRPCRoute} {
-			routes, avail, blocked := c.ListOptionalCRD(ctx, log, gvr, probefw.OptionalCRDOpts{
-				SummaryRep: &rep,
+			routes, avail, blocked := deps.ListOptionalCRD(ctx, sc.Log, gvr, probefw.OptionalCRDOpts{
+				SummaryRep: &sc.Report,
 			})
 			if blocked {
 				exposureBlocked = true
@@ -196,8 +167,8 @@ func (c *workloadGracefulShutdownAuditorCheck) runAudit(ctx context.Context, now
 	}
 
 	exposedWLs := map[string]gracefulShutdownWorkload{}
-	for i := range deps {
-		dep := &deps[i]
+	for i := range depsList {
+		dep := &depsList[i]
 		if dep.DeletionTimestamp != nil || (dep.Spec.Replicas != nil && *dep.Spec.Replicas == 0) {
 			continue
 		}
@@ -245,7 +216,7 @@ func (c *workloadGracefulShutdownAuditorCheck) runAudit(ctx context.Context, now
 			return
 		}
 		emittedKeys[tupleKey] = true
-		rep.Emit(gracefulShutdownHazardGauge, tupleKey,
+		sc.Emit(tupleKey,
 			[]string{wl.ns, wl.name, reason},
 			fmt.Sprintf("%s/%s (%s: %s)", wl.ns, wl.name, reason, detail))
 		findings = append(findings, gracefulShutdownFinding{
@@ -268,17 +239,17 @@ func (c *workloadGracefulShutdownAuditorCheck) runAudit(ctx context.Context, now
 		}
 	}
 
-	events, evErr := c.AllEvents(ctx)
+	events, evErr := deps.AllEvents(ctx)
 	if evErr != nil {
 		if !apierrors.IsForbidden(evErr) {
-			rep.InfraErr(fmt.Errorf("list events: %w", evErr))
+			sc.Report.InfraErr(fmt.Errorf("list events: %w", evErr))
 		}
 		// Carry any previously flagged failed_prestop_hook series on event read error.
-		rep.CarryLedgerWhere(&c.emitted, "events list failed", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("events list failed", func(_ string, lv []string) bool {
 			return len(lv) >= 3 && lv[2] == gracefulShutdownReasonFailedPreStopHook
 		})
 	} else if len(exposedWLs) > 0 {
-		failedWLs := c.findFailedPreStopWorkloads(ctx, events, exposedWLs, now)
+		failedWLs := findFailedPreStopWorkloads(ctx, deps, events, exposedWLs, sc.Now)
 		for wlKey, podName := range failedWLs {
 			wl := exposedWLs[wlKey]
 			recordFinding(wl, gracefulShutdownReasonFailedPreStopHook,
@@ -289,9 +260,9 @@ func (c *workloadGracefulShutdownAuditorCheck) runAudit(ctx context.Context, now
 	if exposureBlocked {
 		// Re-assert previously held tuples for workloads we could not confirm
 		// unexposed because Ingress or Route listing failed transiently.
-		for k, lv := range c.emitted.Last() {
+		for k, lv := range sc.Last() {
 			if !emittedKeys[k] {
-				rep.Carry(k, lv)
+				sc.Report.Carry(k, lv)
 			}
 		}
 	}
@@ -306,15 +277,16 @@ func (c *workloadGracefulShutdownAuditorCheck) runAudit(ctx context.Context, now
 		return cmp.Compare(a.reason, b.reason)
 	})
 
-	for _, f := range findings {
-		if em.Capped() {
-			break
+	if sc.Events != nil {
+		for _, f := range findings {
+			if sc.Events.Capped() {
+				break
+			}
+			emitGracefulShutdownWarningEvent(ctx, sc.Events, f)
 		}
-		c.emitWarningEvent(ctx, em, f)
 	}
 
-	return rep.Result(&c.emitted, gracefulShutdownHazardGauge.DeleteLabelValues,
-		"graceful shutdown hazard: ", ", ")
+	return sc.Finish()
 }
 
 func gracefulShutdownCollectIngressServices(ing *networkingv1.Ingress, out map[string]bool) {

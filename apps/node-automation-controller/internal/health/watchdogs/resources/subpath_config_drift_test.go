@@ -27,10 +27,44 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
+
+func newSubPathTestCheck(d *probefw.Deps) (*probefw.ManagedCheck, *subpathConfigDriftCheck) {
+	p := &subpathConfigDriftCheck{
+		hashes:     map[string]string{},
+		driftSince: map[string]time.Time{},
+		cadence: probefw.HeavyCadence{
+			Interval:   subPathScanInterval,
+			StaggerKey: CheckNameSubPathConfigDrift,
+		},
+	}
+	mc := probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameSubPathConfigDrift,
+		Gauge:         subPathConfigDriftGauge,
+		WhyPrefix:     "subpath config drift: ",
+		JoinSep:       ", ",
+		EventCooldown: subPathEventCooldown,
+		EventMaxSweep: subPathMaxEventsSweep,
+		HeavyCadence:  &p.cadence,
+		Run:           p.run,
+	})
+	return mc, p
+}
+
+func subPathTestSweepCtx(mc *probefw.ManagedCheck, d *probefw.Deps, now time.Time) *probefw.SweepContext {
+	return &probefw.SweepContext{
+		Check: mc,
+		Deps:  d,
+		Now:   now,
+		Log:   logr.Discard(),
+		Events: k8sevents.NewEventEmitter(
+			d.CS, logr.Discard(), mc.EventCooldown(), subPathEventCooldown, subPathMaxEventsSweep, mc.CheckName(), now,
+		),
+	}
+}
 
 // driftPodSpec builds a pod spec mounting one ConfigMap key and one
 // Secret key via subPath.
@@ -148,14 +182,13 @@ func TestSubPathRunHonorsOverlayedOptOut(t *testing.T) {
 	d := probetest.NewDeps(cs, probetest.OpDyn())
 	now := time.Now()
 	probetest.FreezeNow(d, now)
-	chk := &subpathConfigDriftCheck{Deps: d,
-		hashes: map[string]string{}, driftSince: map[string]time.Time{}}
+	chk, p := newSubPathTestCheck(d)
 	sweepCtx := probefw.WithSweepSnapshot(t.Context())
 
 	// First sweep seeds the subPath hash baseline.
 	chk.Run(sweepCtx)
-	if len(chk.hashes) != 1 {
-		t.Fatalf("baseline seeds = %d, want 1", len(chk.hashes))
+	if len(p.hashes) != 1 {
+		t.Fatalf("baseline seeds = %d, want 1", len(p.hashes))
 	}
 	// Drift the source ConfigMap content in the live API.
 	changed := cm.DeepCopy()
@@ -165,7 +198,7 @@ func TestSubPathRunHonorsOverlayedOptOut(t *testing.T) {
 	}
 	// Stamp the opt-out onto the SNAPSHOT-cached Deployment via the
 	// overlay — the object's own map stays empty.
-	cached, err := chk.AllDeployments(sweepCtx)
+	cached, err := d.AllDeployments(sweepCtx)
 	if err != nil || len(cached) != 1 {
 		t.Fatalf("cached deployments = %d, err %v", len(cached), err)
 	}
@@ -345,19 +378,15 @@ func TestSubPathLastScanPreservedOnCensusError(t *testing.T) {
 			d := probetest.NewDeps(cs, probetest.OpDyn())
 			base := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
 			probetest.FreezeNow(d, base)
-			chk := &subpathConfigDriftCheck{
-				Deps:       d,
-				hashes:     map[string]string{},
-				driftSince: map[string]time.Time{},
-			}
+			chk, p := newSubPathTestCheck(d)
 
 			var prevLastScan time.Time
 			scanAt := base
 			if tc.needPod {
 				// Seed baseline, drift CM, and reach >15m settle window so PodsIn runs.
-				probetest.Drive(t, t.Context(), chk.Deps, chk)
-				if !chk.cadence.LastScan().Equal(base) {
-					t.Fatalf("initial lastScan=%v, want %v", chk.cadence.LastScan(), base)
+				probetest.Drive(t, t.Context(), d, chk)
+				if !p.cadence.LastScan().Equal(base) {
+					t.Fatalf("initial lastScan=%v, want %v", p.cadence.LastScan(), base)
 				}
 				cm2 := cm.DeepCopy()
 				cm2.Data["flags.yaml"] = "v2"
@@ -366,8 +395,8 @@ func TestSubPathLastScanPreservedOnCensusError(t *testing.T) {
 				}
 				scanAt = base.Add(subPathScanInterval + time.Minute)
 				probetest.FreezeNow(d, scanAt)
-				probetest.Drive(t, t.Context(), chk.Deps, chk)
-				prevLastScan = chk.cadence.LastScan()
+				probetest.Drive(t, t.Context(), d, chk)
+				prevLastScan = p.cadence.LastScan()
 
 				scanAt = scanAt.Add(subPathScanInterval + time.Minute)
 				probetest.FreezeNow(d, scanAt)
@@ -376,24 +405,24 @@ func TestSubPathLastScanPreservedOnCensusError(t *testing.T) {
 			cs.PrependReactor(tc.verb, tc.resource, func(ktesting.Action) (bool, runtime.Object, error) {
 				return true, nil, errors.New("boom")
 			})
-			res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+			res := probetest.Drive(t, t.Context(), d, chk)
 			if res.Infra == nil {
 				t.Fatalf("expected Infra error on %s %s, got %+v", tc.verb, tc.resource, res)
 			}
-			if !chk.cadence.LastScan().Equal(prevLastScan) {
-				t.Fatalf("lastScan advanced to %v on error, want preserved %v", chk.cadence.LastScan(), prevLastScan)
+			if !p.cadence.LastScan().Equal(prevLastScan) {
+				t.Fatalf("lastScan advanced to %v on error, want preserved %v", p.cadence.LastScan(), prevLastScan)
 			}
 
 			// Clear error and run 1m later (NOT 30m later): must NOT throttle!
 			cs.ReactionChain = cs.ReactionChain[1:]
 			retryAt := scanAt.Add(time.Minute)
 			probetest.FreezeNow(d, retryAt)
-			res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+			res2 := probetest.Drive(t, t.Context(), d, chk)
 			if res2.Infra != nil {
 				t.Fatalf("retry sweep failed unexpectedly: %+v", res2)
 			}
-			if !chk.cadence.LastScan().Equal(retryAt) {
-				t.Fatalf("retry sweep throttled: lastScan=%v, want %v", chk.cadence.LastScan(), retryAt)
+			if !p.cadence.LastScan().Equal(retryAt) {
+				t.Fatalf("retry sweep throttled: lastScan=%v, want %v", p.cadence.LastScan(), retryAt)
 			}
 		})
 	}
@@ -432,20 +461,16 @@ func TestSubPathReloadGateOrderingRefundReservationAndLazyPodsIn(t *testing.T) {
 		cs := fake.NewSimpleClientset(dep, cm)
 		d := probetest.NewDeps(cs, probetest.OpDyn())
 		base := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
-		chk := &subpathConfigDriftCheck{
-			Deps:       d,
-			hashes:     map[string]string{},
-			driftSince: map[string]time.Time{},
-		}
+		mc, chk := newSubPathTestCheck(d)
 		w := subPathWorkload{kind: "Deployment", ns: "apps", name: "app-cool", template: dep.Spec.Template.Labels, obj: dep}
 
 		// Stamp cooldown.
 		ck := probefw.SelfHealKey(CheckNameSubPathConfigDrift, "Deployment/apps/app-cool")
 		chk.reloadHeals.Stamp(ck, base)
-		if resolved, spent := chk.reloadWorkload(probetest.SweepCtx(t.Context(), d), logr.Discard(), w, nil, base.Add(-20*time.Minute), base.Add(time.Minute), true); resolved || spent {
+		if resolved, spent := chk.reloadWorkload(probetest.SweepCtx(t.Context(), d), subPathTestSweepCtx(mc, d, base.Add(time.Minute)), w, nil, base.Add(-20*time.Minute), true); resolved || spent {
 			t.Fatalf("expected cooldown skip, got resolved=%v spent=%v", resolved, spent)
 		}
-		if resolved, spent := chk.reloadWorkload(probetest.SweepCtx(t.Context(), d), logr.Discard(), w, nil, base.Add(-20*time.Minute), base.Add(2*time.Minute), true); resolved || spent {
+		if resolved, spent := chk.reloadWorkload(probetest.SweepCtx(t.Context(), d), subPathTestSweepCtx(mc, d, base.Add(2*time.Minute)), w, nil, base.Add(-20*time.Minute), true); resolved || spent {
 			t.Fatalf("expected cooldown skip, got resolved=%v spent=%v", resolved, spent)
 		}
 		if hookCalls != 0 {
@@ -454,7 +479,7 @@ func TestSubPathReloadGateOrderingRefundReservationAndLazyPodsIn(t *testing.T) {
 
 		// Past cooldown: 1st unblocked call at max=2 must succeed.
 		after := base.Add(subPathReloadCooldown + time.Minute)
-		resolved, spent := chk.reloadWorkload(probetest.SweepCtx(t.Context(), d), logr.Discard(), w, nil, base.Add(-20*time.Minute), after, true)
+		resolved, spent := chk.reloadWorkload(probetest.SweepCtx(t.Context(), d), subPathTestSweepCtx(mc, d, after), w, nil, base.Add(-20*time.Minute), true)
 		if !resolved || !spent {
 			t.Fatalf("post-cooldown reload failed: resolved=%v spent=%v (phantom Flux hits leaked)", resolved, spent)
 		}
@@ -474,22 +499,19 @@ func TestSubPathReloadGateOrderingRefundReservationAndLazyPodsIn(t *testing.T) {
 		d := probetest.NewDeps(cs, probetest.OpDyn())
 		base := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
 		probetest.FreezeNow(d, base)
-		chk := &subpathConfigDriftCheck{
-			Deps:       d,
-			hashes:     map[string]string{},
-			driftSince: map[string]time.Time{},
-		}
+		mc, chk := newSubPathTestCheck(d)
 		sctx := probetest.SweepCtx(t.Context(), d)
+		sc := subPathTestSweepCtx(mc, d, base)
 		if !kube.TryReserveWorkloadKey(sctx, "apps/Deployment/a-res") {
 			t.Fatal("failed to pre-reserve key")
 		}
 		wA := subPathWorkload{kind: "Deployment", ns: "apps", name: "a-res", template: depA.Spec.Template.Labels, obj: depA}
 		wB := subPathWorkload{kind: "Deployment", ns: "apps", name: "b-free", template: depB.Spec.Template.Labels, obj: depB}
 
-		if resolved, spent := chk.reloadWorkload(sctx, logr.Discard(), wA, nil, base.Add(-20*time.Minute), base, true); resolved || spent {
+		if resolved, spent := chk.reloadWorkload(sctx, sc, wA, nil, base.Add(-20*time.Minute), true); resolved || spent {
 			t.Fatalf("reserved workload should skip without spending: resolved=%v spent=%v", resolved, spent)
 		}
-		if resolved, spent := chk.reloadWorkload(sctx, logr.Discard(), wB, nil, base.Add(-20*time.Minute), base, true); !resolved || !spent {
+		if resolved, spent := chk.reloadWorkload(sctx, sc, wB, nil, base.Add(-20*time.Minute), true); !resolved || !spent {
 			t.Fatalf("sibling workload did not get refunded grant: resolved=%v spent=%v", resolved, spent)
 		}
 		if nudged(t, cs, "apps", "a-res") || !nudged(t, cs, "apps", "b-free") {
@@ -517,29 +539,26 @@ func TestSubPathReloadGateOrderingRefundReservationAndLazyPodsIn(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(depFlux, depFree, depIso)
 		d := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := &subpathConfigDriftCheck{
-			Deps:       d,
-			hashes:     map[string]string{},
-			driftSince: map[string]time.Time{},
-		}
+		mc, chk := newSubPathTestCheck(d)
 		sctx := probetest.SweepCtx(t.Context(), d)
+		sc := subPathTestSweepCtx(mc, d, base)
 		wFlux := subPathWorkload{kind: "Deployment", ns: "apps", name: "a-flux", template: depFlux.Spec.Template.Labels, obj: depFlux}
 		wFree := subPathWorkload{kind: "Deployment", ns: "apps", name: "b-free", template: depFree.Spec.Template.Labels, obj: depFree}
 		wIso := subPathWorkload{kind: "Deployment", ns: "apps", name: "c-iso", template: depIso.Spec.Template.Labels, obj: depIso}
 
-		if resolved, spent := chk.reloadWorkload(sctx, logr.Discard(), wFlux, nil, base.Add(-20*time.Minute), base, true); resolved || spent {
+		if resolved, spent := chk.reloadWorkload(sctx, sc, wFlux, nil, base.Add(-20*time.Minute), true); resolved || spent {
 			t.Fatalf("FluxPatchGate denial must skip: resolved=%v spent=%v", resolved, spent)
 		}
 		if !kube.TryReserveWorkloadKey(sctx, "apps/Deployment/a-flux") {
 			t.Fatal("FluxPatchGate denial leaked workload key reservation")
 		}
-		if resolved, spent := chk.reloadWorkload(sctx, logr.Discard(), wFree, nil, base.Add(-20*time.Minute), base, true); !resolved || !spent {
+		if resolved, spent := chk.reloadWorkload(sctx, sc, wFree, nil, base.Add(-20*time.Minute), true); !resolved || !spent {
 			t.Fatalf("sibling b-free did not receive refunded grant: resolved=%v spent=%v", resolved, spent)
 		}
 
 		// c-iso must not be blocked by sibling/unprefixed keys.
 		heal.ConfigureBudget(1, time.Hour)
-		if resolved, spent := chk.reloadWorkload(sctx, logr.Discard(), wIso, nil, base.Add(-20*time.Minute), base, true); !resolved || !spent {
+		if resolved, spent := chk.reloadWorkload(sctx, sc, wIso, nil, base.Add(-20*time.Minute), true); !resolved || !spent {
 			t.Fatalf("c-iso wrongly blocked by sibling/unprefixed FluxPatchGate key: resolved=%v spent=%v", resolved, spent)
 		}
 	})
@@ -559,16 +578,13 @@ func TestSubPathReloadGateOrderingRefundReservationAndLazyPodsIn(t *testing.T) {
 		})
 		d := probetest.NewDeps(cs, probetest.OpDyn())
 		base := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
-		chk := &subpathConfigDriftCheck{
-			Deps:       d,
-			hashes:     map[string]string{},
-			driftSince: map[string]time.Time{},
-		}
+		mc, chk := newSubPathTestCheck(d)
 		sctx := probetest.SweepCtx(t.Context(), d)
+		sc := subPathTestSweepCtx(mc, d, base)
 		wFail := subPathWorkload{kind: "Deployment", ns: "apps", name: "a-fail", template: depFail.Spec.Template.Labels, obj: depFail}
 		wSib := subPathWorkload{kind: "Deployment", ns: "apps", name: "b-sib", template: depSibling.Spec.Template.Labels, obj: depSibling}
 
-		resolved, spent := chk.reloadWorkload(sctx, logr.Discard(), wFail, nil, base.Add(-20*time.Minute), base, true)
+		resolved, spent := chk.reloadWorkload(sctx, sc, wFail, nil, base.Add(-20*time.Minute), true)
 		if resolved || !spent {
 			t.Fatalf("failed Patch must return resolved=false, spent=true, got %v, %v", resolved, spent)
 		}
@@ -576,7 +592,7 @@ func TestSubPathReloadGateOrderingRefundReservationAndLazyPodsIn(t *testing.T) {
 			t.Fatal("Patch failure leaked workload key reservation")
 		}
 		// Budget should NOT be refunded, so sibling is denied.
-		if res2, sp2 := chk.reloadWorkload(sctx, logr.Discard(), wSib, nil, base.Add(-20*time.Minute), base, true); res2 || sp2 {
+		if res2, sp2 := chk.reloadWorkload(sctx, sc, wSib, nil, base.Add(-20*time.Minute), true); res2 || sp2 {
 			t.Fatalf("failed Patch wrongly refunded budget grant to sibling: %v, %v", res2, sp2)
 		}
 	})
@@ -609,11 +625,7 @@ func TestSubPathReloadGateOrderingRefundReservationAndLazyPodsIn(t *testing.T) {
 		d := probetest.NewDeps(cs, probetest.OpDyn())
 		base := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
 		probetest.FreezeNow(d, base)
-		chk := &subpathConfigDriftCheck{
-			Deps:       d,
-			hashes:     map[string]string{},
-			driftSince: map[string]time.Time{},
-		}
+		chk := NewSubPathConfigDriftCheck(d)
 
 		// Scan 1 (seed): 0 pod lists.
 		probetest.Drive(t, t.Context(), d, chk)
@@ -700,7 +712,7 @@ func TestSubPathReloadWorkloadBranches(t *testing.T) {
 		}
 	}
 
-	assertRestartedAndStamped := func(t *testing.T, cs *fake.Clientset, sctx context.Context, chk *subpathConfigDriftCheck, w subPathWorkload) {
+	assertRestartedAndStamped := func(t *testing.T, cs *fake.Clientset, sctx context.Context, d *probefw.Deps, chk *subpathConfigDriftCheck, w subPathWorkload) {
 		t.Helper()
 		var tplAnnos, objAnnos map[string]string
 		switch w.kind {
@@ -710,7 +722,7 @@ func TestSubPathReloadWorkloadBranches(t *testing.T) {
 				t.Fatal(err)
 			}
 			tplAnnos, objAnnos = got.Spec.Template.Annotations, got.Annotations
-			list, err := chk.AllDeployments(sctx)
+			list, err := d.AllDeployments(sctx)
 			if err != nil || len(list) != 1 || list[0].Spec.Template.Annotations[kube.RestartedAtAnno] == "" {
 				t.Fatalf("InvalidateDeployments did not refresh snapshot: list=%+v err=%v", list, err)
 			}
@@ -720,7 +732,7 @@ func TestSubPathReloadWorkloadBranches(t *testing.T) {
 				t.Fatal(err)
 			}
 			tplAnnos, objAnnos = got.Spec.Template.Annotations, got.Annotations
-			list, err := chk.AllStatefulSets(sctx)
+			list, err := d.AllStatefulSets(sctx)
 			if err != nil || len(list) != 1 || list[0].Spec.Template.Annotations[kube.RestartedAtAnno] == "" {
 				t.Fatalf("InvalidateStatefulSets did not refresh snapshot: list=%+v err=%v", list, err)
 			}
@@ -730,7 +742,7 @@ func TestSubPathReloadWorkloadBranches(t *testing.T) {
 				t.Fatal(err)
 			}
 			tplAnnos, objAnnos = got.Spec.Template.Annotations, got.Annotations
-			list, err := chk.AllDaemonSets(sctx)
+			list, err := d.AllDaemonSets(sctx)
 			if err != nil || len(list) != 1 || list[0].Spec.Template.Annotations[kube.RestartedAtAnno] == "" {
 				t.Fatalf("InvalidateDaemonSets did not refresh snapshot: list=%+v err=%v", list, err)
 			}
@@ -977,16 +989,13 @@ func TestSubPathReloadWorkloadBranches(t *testing.T) {
 			}
 			d := probetest.NewDeps(cs, dyn)
 			probetest.FreezeNow(d, base)
-			chk := &subpathConfigDriftCheck{
-				Deps:       d,
-				hashes:     map[string]string{},
-				driftSince: map[string]time.Time{},
-			}
+			mc, chk := newSubPathTestCheck(d)
 			sctx := probetest.SweepCtx(t.Context(), d)
+			sc := subPathTestSweepCtx(mc, d, base)
 			defer probetest.VerifySweep(sctx)
 
 			if tc.exhaustBudget {
-				if res, sp := chk.reloadWorkload(sctx, logr.Discard(), sibW, nil, driftStart, base, true); !res || !sp {
+				if res, sp := chk.reloadWorkload(sctx, sc, sibW, nil, driftStart, true); !res || !sp {
 					t.Fatalf("pre-spend sibling failed: resolved=%v spent=%v", res, sp)
 				}
 				patchCalls = 0
@@ -1007,7 +1016,7 @@ func TestSubPathReloadWorkloadBranches(t *testing.T) {
 			}
 
 			beforeErrs := probetest.CounterSnapshot(t, d.Name)
-			resolved, spent := chk.reloadWorkload(sctx, logr.Discard(), w, pods, driftStart, base, tc.mayPatch)
+			resolved, spent := chk.reloadWorkload(sctx, sc, w, pods, driftStart, tc.mayPatch)
 
 			if resolved != tc.wantResolved || spent != tc.wantSpent {
 				t.Fatalf("reloadWorkload = (%v, %v), want (%v, %v)", resolved, spent, tc.wantResolved, tc.wantSpent)
@@ -1028,7 +1037,7 @@ func TestSubPathReloadWorkloadBranches(t *testing.T) {
 			}
 
 			if tc.verifySuccess {
-				assertRestartedAndStamped(t, cs, sctx, chk, w)
+				assertRestartedAndStamped(t, cs, sctx, d, chk, w)
 			}
 			if tc.failMergePatch {
 				dep, err := cs.AppsV1().Deployments(w.ns).Get(t.Context(), w.name, metav1.GetOptions{})
@@ -1083,13 +1092,9 @@ func TestSubPathStampSubPathReload(t *testing.T) {
 					return true, nil, errors.New("injected patch error")
 				})
 			}
-			chk := &subpathConfigDriftCheck{
-				Deps:       probetest.NewDeps(cs, probetest.OpDyn()),
-				hashes:     map[string]string{},
-				driftSince: map[string]time.Time{},
-			}
+			d := probetest.NewDeps(cs, probetest.OpDyn())
 
-			gotErr := probefw.PatchTypedWorkload(t.Context(), chk.CS, w.kind, w.ns, w.name, types.MergePatchType, tc.data, w.obj)
+			gotErr := probefw.PatchTypedWorkload(t.Context(), d.CS, w.kind, w.ns, w.name, types.MergePatchType, tc.data, w.obj)
 			if (gotErr != nil) != tc.wantErr {
 				t.Fatalf("stampSubPathReload err = %v, wantErr=%v", gotErr, tc.wantErr)
 			}
@@ -1141,10 +1146,10 @@ func TestSubPathEmitDriftEvent(t *testing.T) {
 		for _, findings := range [][]string{nil, {}} {
 			cs := fake.NewSimpleClientset()
 			d := probetest.NewDeps(cs, probetest.OpDyn())
-			chk := &subpathConfigDriftCheck{Deps: d, eventHealed: state.CooldownSet{}}
+			mc, chk := newSubPathTestCheck(d)
 			before := probetest.CounterSnapshot(t, d.Name)
 
-			chk.emitDriftEvent(t.Context(), logr.Discard(), findings, base)
+			chk.emitDriftEvent(t.Context(), subPathTestSweepCtx(mc, d, base), findings)
 
 			probetest.AssertCounterDelta(t, d.Name, before, 0)
 			evs, err := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
@@ -1155,7 +1160,7 @@ func TestSubPathEmitDriftEvent(t *testing.T) {
 				t.Fatalf("got %d events, want 0", len(evs.Items))
 			}
 			ck := probefw.SelfHealKey(CheckNameSubPathConfigDrift, "event")
-			if chk.eventHealed.CooledDown(ck, subPathEventCooldown, base) {
+			if mc.EventCooldown().CooledDown(ck, subPathEventCooldown, base) {
 				t.Fatal("eventHealed stamped on empty findings")
 			}
 		}
@@ -1182,9 +1187,9 @@ func TestSubPathEmitDriftEvent(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				cs := fake.NewSimpleClientset()
 				d := probetest.NewDeps(cs, probetest.OpDyn())
-				chk := NewSubPathConfigDriftCheck(d).(*subpathConfigDriftCheck)
+				mc, chk := newSubPathTestCheck(d)
 
-				chk.emitDriftEvent(t.Context(), logr.Discard(), tc.findings, base)
+				chk.emitDriftEvent(t.Context(), subPathTestSweepCtx(mc, d, base), tc.findings)
 
 				evs, err := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
 				if err != nil {
@@ -1204,7 +1209,7 @@ func TestSubPathEmitDriftEvent(t *testing.T) {
 				}
 
 				// Within cooldown -> suppressed.
-				chk.emitDriftEvent(t.Context(), logr.Discard(), tc.findings, base.Add(30*time.Minute))
+				chk.emitDriftEvent(t.Context(), subPathTestSweepCtx(mc, d, base.Add(30*time.Minute)), tc.findings)
 				evs2, _ := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
 				if len(evs2.Items) != 1 {
 					t.Fatalf("expected cooldown suppression, got %d events", len(evs2.Items))
@@ -1212,7 +1217,7 @@ func TestSubPathEmitDriftEvent(t *testing.T) {
 
 				// At cooldown boundary -> 2nd event emitted.
 				later := base.Add(subPathEventCooldown)
-				chk.emitDriftEvent(t.Context(), logr.Discard(), tc.findings, later)
+				chk.emitDriftEvent(t.Context(), subPathTestSweepCtx(mc, d, later), tc.findings)
 				evs3, _ := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
 				if len(evs3.Items) != 2 {
 					t.Fatalf("expected 2nd event after cooldown expiry, got %d", len(evs3.Items))
@@ -1227,20 +1232,20 @@ func TestSubPathEmitDriftEvent(t *testing.T) {
 			return true, nil, errors.New("rbac denied")
 		})
 		d := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewSubPathConfigDriftCheck(d).(*subpathConfigDriftCheck)
+		mc, chk := newSubPathTestCheck(d)
 		before := probetest.CounterSnapshot(t, d.Name)
 
-		chk.emitDriftEvent(t.Context(), logr.Discard(), []string{"Deployment/apps/a"}, base)
+		chk.emitDriftEvent(t.Context(), subPathTestSweepCtx(mc, d, base), []string{"Deployment/apps/a"})
 
 		probetest.AssertCounterDelta(t, d.Name, before, 1)
 		ck := probefw.SelfHealKey(CheckNameSubPathConfigDrift, "event")
-		if chk.eventHealed.CooledDown(ck, subPathEventCooldown, base) {
+		if mc.EventCooldown().CooledDown(ck, subPathEventCooldown, base) {
 			t.Fatal("eventHealed must not be stamped after create failure")
 		}
 
 		// Clearing the reactor allows immediate emission without waiting out cooldown.
 		cs.ReactionChain = cs.ReactionChain[1:]
-		chk.emitDriftEvent(t.Context(), logr.Discard(), []string{"Deployment/apps/a"}, base.Add(time.Minute))
+		chk.emitDriftEvent(t.Context(), subPathTestSweepCtx(mc, d, base.Add(time.Minute)), []string{"Deployment/apps/a"})
 		var list *eventsv1.EventList
 		list, err := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
 		if err != nil || len(list.Items) != 1 {
@@ -1296,7 +1301,7 @@ func TestSubPathDoesNotLeakGaugeOnPodsInInfraError(t *testing.T) {
 	d := probetest.NewDeps(cs, probetest.OpDyn())
 	now := time.Now()
 	probetest.FreezeNow(d, now)
-	chk := &subpathConfigDriftCheck{Deps: d, hashes: map[string]string{}, driftSince: map[string]time.Time{}}
+	chk := NewSubPathConfigDriftCheck(d)
 
 	// Seed baseline.
 	probetest.Drive(t, t.Context(), d, chk)
@@ -1336,14 +1341,13 @@ func TestSubPathStampReloadRecordsAnnoPatchInOverlay(t *testing.T) {
 	dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web", UID: "dep-uid"}}
 	cs := fake.NewSimpleClientset(dep)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewSubPathConfigDriftCheck(d).(*subpathConfigDriftCheck)
 	sctx := probetest.SweepCtx(t.Context(), d)
 
 	payload, err := kube.MergePatchAnnos(map[string]any{kube.AnnoLastSubPathReload: "2026-11-28T10:00:00Z"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := probefw.PatchTypedWorkload(sctx, chk.CS, "Deployment", "apps", "web", types.MergePatchType, payload, dep); err != nil {
+	if err := probefw.PatchTypedWorkload(sctx, d.CS, "Deployment", "apps", "web", types.MergePatchType, payload, dep); err != nil {
 		t.Fatalf("stampSubPathReload: %v", err)
 	}
 	if got := kube.EffectiveAnno(sctx, dep, kube.AnnoLastSubPathReload); got != "2026-11-28T10:00:00Z" {
@@ -1371,7 +1375,7 @@ func TestSubPathSelfResolvedDoesNotFalseFail(t *testing.T) {
 	cs := fake.NewSimpleClientset(dep, cm, pod)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(d, now)
-	chk := NewSubPathConfigDriftCheck(d).(*subpathConfigDriftCheck)
+	chk := NewSubPathConfigDriftCheck(d)
 
 	// Seed baseline.
 	if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
@@ -1418,13 +1422,13 @@ func TestSubPathSecret403SkipsOnlyAffectedWorkload(t *testing.T) {
 
 	d := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(d, now)
-	chk := NewSubPathConfigDriftCheck(d).(*subpathConfigDriftCheck)
+	chk, p := newSubPathTestCheck(d)
 
 	res := probetest.Drive(t, t.Context(), d, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("403 on one Secret must skip workload without Infra error: %+v", res)
 	}
-	if _, ok := chk.hashes["Deployment/apps/cm-app"]; !ok {
+	if _, ok := p.hashes["Deployment/apps/cm-app"]; !ok {
 		t.Fatal("unaffected ConfigMap workload was not baseline-hashed due to Secret 403")
 	}
 }
@@ -1447,7 +1451,7 @@ func TestSubPathSecret403AndLaterPodsInErrorDoesNotDuplicateFinding(t *testing.T
 	cs := fake.NewSimpleClientset(depSec, depCM, sec, cm)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(d, now)
-	chk := NewSubPathConfigDriftCheck(d).(*subpathConfigDriftCheck)
+	chk, p := newSubPathTestCheck(d)
 
 	// Sweep 1: both workloads emit live drift so emitted ledger holds both.
 	_ = probetest.Drive(t, t.Context(), d, chk)
@@ -1461,7 +1465,7 @@ func TestSubPathSecret403AndLaterPodsInErrorDoesNotDuplicateFinding(t *testing.T
 	probetest.FreezeNow(d, now.Add(subPathScanInterval+time.Minute))
 	_ = probetest.Drive(t, t.Context(), d, chk)
 	// Keep z-cm-app on reload cooldown across sweep 3 so it remains drifted into sweep 4.
-	chk.reloadHeals.Stamp(probefw.SelfHealKey(CheckNameSubPathConfigDrift, "Deployment/apps/z-cm-app"),
+	p.reloadHeals.Stamp(probefw.SelfHealKey(CheckNameSubPathConfigDrift, "Deployment/apps/z-cm-app"),
 		now.Add(2*subPathScanInterval+subPathDriftMinAge))
 	probetest.FreezeNow(d, now.Add(2*subPathScanInterval+subPathDriftMinAge+2*time.Minute))
 	if res := probetest.Drive(t, t.Context(), d, chk); res.Pass {
@@ -1502,7 +1506,7 @@ func TestSubPathConfigMap403ToleratedAndWorkloadListErrorCarried(t *testing.T) {
 	cs := fake.NewSimpleClientset(depCM, cm)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(d, now)
-	chk := NewSubPathConfigDriftCheck(d).(*subpathConfigDriftCheck)
+	chk, p := newSubPathTestCheck(d)
 
 	// Sweep 1 + 2 + 3: drift past minAge so cm-app is live in p.emitted.
 	_ = probetest.Drive(t, t.Context(), d, chk)
@@ -1511,7 +1515,7 @@ func TestSubPathConfigMap403ToleratedAndWorkloadListErrorCarried(t *testing.T) {
 	_, _ = cs.CoreV1().ConfigMaps("apps").Update(t.Context(), cm2, metav1.UpdateOptions{})
 	probetest.FreezeNow(d, now.Add(subPathScanInterval+time.Minute))
 	_ = probetest.Drive(t, t.Context(), d, chk)
-	chk.reloadHeals.Stamp(probefw.SelfHealKey(CheckNameSubPathConfigDrift, "Deployment/apps/cm-app"),
+	p.reloadHeals.Stamp(probefw.SelfHealKey(CheckNameSubPathConfigDrift, "Deployment/apps/cm-app"),
 		now.Add(2*subPathScanInterval+subPathDriftMinAge))
 	probetest.FreezeNow(d, now.Add(2*subPathScanInterval+subPathDriftMinAge+2*time.Minute))
 	if res := probetest.Drive(t, t.Context(), d, chk); res.Pass {
@@ -1554,7 +1558,7 @@ func TestSubPathConfigDriftSkipsZeroReplicasWorkloads(t *testing.T) {
 	cs := fake.NewSimpleClientset(depZero, cm)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(d, now)
-	chk := NewSubPathConfigDriftCheck(d).(*subpathConfigDriftCheck)
+	chk := NewSubPathConfigDriftCheck(d)
 
 	_ = probetest.Drive(t, t.Context(), d, chk)
 	cm2 := cm.DeepCopy()

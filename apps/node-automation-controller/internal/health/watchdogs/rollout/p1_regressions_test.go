@@ -77,9 +77,9 @@ func TestCreditRefundsOn403AcrossRolloutWatchdogs(t *testing.T) {
 		})
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(p, now)
-		chk := NewDeploymentRolloutWedgeCheck(p).(*deploymentRolloutWedgeCheck)
+		chk := &deploymentRolloutWedgeCheck{}
 
-		_, _ = chk.unwedgeDeployment(probetest.SweepCtx(t.Context(), chk.Deps), logr.Discard(), dep, nil, false, false, now)
+		_, _ = chk.unwedgeDeployment(probetest.SweepCtx(t.Context(), p), p, logr.Discard(), dep, nil, false, false, now)
 		if ok, _ := heal.Gate(t.Context(), logr.Discard(), nil, cs, p.Dyn, "sibling", now); !ok {
 			t.Fatal("deployment_rollout_wedge leaked fleet budget grant on 403 patch")
 		}

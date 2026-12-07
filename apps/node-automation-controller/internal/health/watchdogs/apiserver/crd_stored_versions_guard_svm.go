@@ -76,6 +76,7 @@ type svmFinding struct {
 
 func (c *crdStoredVerCheck) auditStorageVersionMigrations(
 	ctx context.Context,
+	sc *probefw.SweepContext,
 	log logr.Logger,
 	now time.Time,
 	svmRep *probefw.SweepReport,
@@ -167,7 +168,7 @@ func (c *crdStoredVerCheck) auditStorageVersionMigrations(
 		return cmp.Compare(a.obj.GetName(), b.obj.GetName())
 	})
 
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, crdStoredVerEventCooldown, svmMaxEventsPerSweep, cmp.Or(c.Name, CheckNameCRDStoredVersionsGuard), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, sc.Check.EventCooldown(), crdStoredVerEventCooldown, svmMaxEventsPerSweep, sc.Check.CheckName(), now)
 	for _, f := range findings {
 		tupleKey := f.obj.GetName() + "/" + f.resource + "/" + f.reason
 		svmRep.Flag(svmStalledGauge, tupleKey, []string{f.obj.GetName(), f.resource, f.reason})

@@ -25,7 +25,6 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -39,9 +38,6 @@ import (
 type observabilityPipelineCheck struct {
 	*probefw.Deps
 
-	// emitted is the emitted-gauge ledger — a component that stops
-	// degrading gets its series deleted rather than pinning stale.
-	emitted state.GaugeLedger[string]
 	// evented dedupes the ObservabilityPipelineDegraded K8s Event —
 	// one emission per component episode, re-armed when it clears.
 	evented state.SeenSet
@@ -66,7 +62,7 @@ type observabilityPipelineCheck struct {
 // NewObservabilityPipelineGuardCheck builds the
 // observability-pipeline-guard check.
 func NewObservabilityPipelineGuardCheck(d *probefw.Deps) probefw.Check {
-	return &observabilityPipelineCheck{
+	c := &observabilityPipelineCheck{
 		Deps: d,
 		cardCfg: obsCardinalityConfig{
 			headSeriesWarn:    envx.GetenvFloatPositive("NODE_AUTOMATION_OBS_HEAD_SERIES_WARN", defaultObsHeadSeriesWarn),
@@ -75,6 +71,13 @@ func NewObservabilityPipelineGuardCheck(d *probefw.Deps) probefw.Check {
 		ringHealEnabled:     envx.Gate("NODE_AUTOMATION_OBS_RING_HEAL_ENABLED", false),
 		vmQueueEvictEnabled: envx.Gate("NODE_AUTOMATION_VMAGENT_QUEUE_EVICT_ENABLED", false),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameObservabilityPipelineGuard,
+		Gauge:     obsPipelineDegradedGauge,
+		WhyPrefix: "observability pipeline degraded: ",
+		JoinSep:   ", ",
+		Run:       c.run,
+	})
 }
 
 const (
@@ -190,10 +193,9 @@ func init() {
 // silently failing. Prometheus-unreachable is itself inconclusive —
 // the check carries last verdicts forward and reports the Infra
 // error rather than reading "cannot verify" as "healthy".
-func (p *observabilityPipelineCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	var rep probefw.SweepReport
-	last := p.emitted.Last()
+func (p *observabilityPipelineCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	last := sc.Last()
 	// The components judged degraded this sweep + whether every
 	// query answered: the evented set may only be pruned on a
 	// conclusive cycle, else a Prometheus flap would re-arm the
@@ -231,10 +233,8 @@ func (p *observabilityPipelineCheck) Run(ctx context.Context) probefw.Result {
 		vmQueueIdx = len(queries)
 		queries = append(queries, probefw.PromSweepQuery{Name: "vmagent_pending", Query: obsVMAgentPendingPromQL, Optional: true})
 	}
-	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+	sw := sc.PromSweepManaged(ctx, probefw.PromSweepOpts{
 		Queries: queries,
-		Report:  &rep,
-		Ledger:  &p.emitted,
 	})
 	if sw.Skipped() {
 		p.culpritEmitted.Begin()
@@ -242,9 +242,8 @@ func (p *observabilityPipelineCheck) Run(ctx context.Context) probefw.Result {
 			p.culpritEmitted.Emit(k, lv...)
 		}
 		p.culpritEmitted.Prune(prometheusCardinalityCulpritGauge.DeleteLabelValues)
-		p.reconcileObsRings(ctx, log, &rep, p.Now())
-		return rep.Result(&p.emitted, obsPipelineDegradedGauge.DeleteLabelValues,
-			"observability pipeline degraded: ", ", ")
+		p.reconcileObsRings(ctx, log, &sc.Report, sc.Now)
+		return sc.Finish()
 	}
 	results := sw.Results
 
@@ -258,13 +257,13 @@ func (p *observabilityPipelineCheck) Run(ctx context.Context) probefw.Result {
 		inconclusive = true
 		log.Info("WARN: watchdog heartbeat query failed — pipeline signal inconclusive",
 			"error", err)
-		rep.InfraErr(err)
+		sc.Report.InfraErr(err)
 		if lv, held := last["watchdog_heartbeat"]; held {
-			rep.Carry("watchdog_heartbeat", lv)
+			sc.Report.Carry("watchdog_heartbeat", lv)
 		}
 	case len(series) == 0 || series[0].Value < 1:
 		degraded["watchdog_heartbeat"] = true
-		p.degrade(ctx, log, &rep, backend, "watchdog_heartbeat",
+		p.degrade(ctx, log, &sc.Report, backend, "watchdog_heartbeat",
 			"always-firing Watchdog alert absent — alert evaluation or routing is wedged")
 	}
 
@@ -274,9 +273,9 @@ func (p *observabilityPipelineCheck) Run(ctx context.Context) probefw.Result {
 			inconclusive = true
 			log.Info("WARN: pipeline counter query failed — stage inconclusive",
 				"component", q.component, "error", err)
-			rep.InfraErr(err)
+			sc.Report.InfraErr(err)
 			if lv, held := last[q.component]; held {
-				rep.Carry(q.component, lv)
+				sc.Report.Carry(q.component, lv)
 			}
 			continue
 		}
@@ -289,14 +288,14 @@ func (p *observabilityPipelineCheck) Run(ctx context.Context) probefw.Result {
 			continue
 		}
 		degraded[q.component] = true
-		p.degrade(ctx, log, &rep, backend, q.component, q.desc)
+		p.degrade(ctx, log, &sc.Report, backend, q.component, q.desc)
 	}
-	p.evalCardinality(ctx, log, &rep, backend, last, degraded, &inconclusive,
+	p.evalCardinality(ctx, log, &sc.Report, backend, last, degraded, &inconclusive,
 		results[headIdx].Samples, results[headIdx].Err,
 		results[growthIdx].Samples, results[growthIdx].Err)
-	p.reconcileObsRings(ctx, log, &rep, p.Now())
+	p.reconcileObsRings(ctx, log, &sc.Report, sc.Now)
 	if rawBackend == promq.BackendVictoriaMetrics && vmQueueIdx >= 0 {
-		p.reconcileVMAgentQueue(ctx, log, &rep, p.Now(), results[vmQueueIdx])
+		p.reconcileVMAgentQueue(ctx, log, &sc.Report, sc.Now, results[vmQueueIdx])
 	}
 	// Recovery prune — a conclusive cycle in which a component is no
 	// longer degraded clears its episode marker so a later relapse
@@ -305,8 +304,7 @@ func (p *observabilityPipelineCheck) Run(ctx context.Context) probefw.Result {
 	if !inconclusive {
 		p.evented.Prune(func(c string) bool { return degraded[c] })
 	}
-	return rep.Result(&p.emitted, obsPipelineDegradedGauge.DeleteLabelValues,
-		"observability pipeline degraded: ", ", ")
+	return sc.Finish()
 }
 
 // vmScrapeFailuresTenantOnly reports whether every currently down scrape

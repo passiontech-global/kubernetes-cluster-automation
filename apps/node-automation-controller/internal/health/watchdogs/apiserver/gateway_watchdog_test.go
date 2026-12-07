@@ -294,17 +294,17 @@ func TestCiliumOwnsGatewayObject(t *testing.T) {
 	}
 
 	p := newGatewayClassAwareProber(classes...)
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
-	if !ciliumOwnsGatewayObject(t.Context(), chk, gwFixture("apps", "gw", "cilium", 1)) {
+	chk := newOpWorkqueueTestHarness(p)
+	if !ciliumOwnsGatewayObject(t.Context(), chk.operatorWorkqueueCheck, gwFixture("apps", "gw", "cilium", 1)) {
 		t.Fatal("cilium-class Gateway must be owned by cilium-operator")
 	}
-	if ciliumOwnsGatewayObject(t.Context(), chk, gwFixture("apps", "gw", "cloudflare-tunnel", 1)) {
+	if ciliumOwnsGatewayObject(t.Context(), chk.operatorWorkqueueCheck, gwFixture("apps", "gw", "cloudflare-tunnel", 1)) {
 		t.Fatal("foreign-class Gateway must NOT be owned by cilium-operator")
 	}
 	// A class absent from the SUCCESSFUL census is provably orphaned —
 	// its GatewayClass was deleted or never created, so no controller
 	// will ever own the Gateway (bug #11's shape one level up).
-	if ciliumOwnsGatewayObject(t.Context(), chk, gwFixture("apps", "gw", "no-such-class", 1)) {
+	if ciliumOwnsGatewayObject(t.Context(), chk.operatorWorkqueueCheck, gwFixture("apps", "gw", "no-such-class", 1)) {
 		t.Fatal("class absent from a successful census must drop the object (orphaned Gateway)")
 	}
 }
@@ -325,18 +325,18 @@ func TestCiliumOwnsRouteParent(t *testing.T) {
 
 	// Parent resolves to a cilium-class Gateway → cilium's problem.
 	p := newGatewayClassAwareProber(classes...)
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	putGateway(t, p.Dyn, gwFixture("apps", "gw-cilium", "cilium", 1))
-	if !ciliumOwnsRouteParent(t.Context(), chk,
+	if !ciliumOwnsRouteParent(t.Context(), chk.operatorWorkqueueCheck,
 		routeFixture("apps", "r", 1, []any{map[string]any{"name": "gw-cilium"}})) {
 		t.Fatal("route attached to a cilium-class Gateway must be owned by cilium")
 	}
 
 	// Parent resolves to a foreign-class Gateway → proven foreign.
 	p = newGatewayClassAwareProber(classes...)
-	chk = NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk = newOpWorkqueueTestHarness(p)
 	putGateway(t, p.Dyn, gwFixture("apps", "gw-foreign", "cloudflare-tunnel", 1))
-	if ciliumOwnsRouteParent(t.Context(), chk,
+	if ciliumOwnsRouteParent(t.Context(), chk.operatorWorkqueueCheck,
 		routeFixture("apps", "r", 1, []any{map[string]any{"name": "gw-foreign"}})) {
 		t.Fatal("route attached to a foreign-class Gateway must NOT be owned by cilium")
 	}
@@ -344,23 +344,23 @@ func TestCiliumOwnsRouteParent(t *testing.T) {
 	// ParentRef names a Gateway that does not exist — orphan route,
 	// no gateway controller will ever write status.parents → dropped.
 	p = newGatewayClassAwareProber(classes...)
-	chk = NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
-	if ciliumOwnsRouteParent(t.Context(), chk,
+	chk = newOpWorkqueueTestHarness(p)
+	if ciliumOwnsRouteParent(t.Context(), chk.operatorWorkqueueCheck,
 		routeFixture("apps", "r", 1, []any{map[string]any{"name": "missing-gw"}})) {
 		t.Fatal("unresolvable parent Gateway must drop the orphan route")
 	}
 
 	// No parentRefs at all → nothing to attribute → kept.
-	if !ciliumOwnsRouteParent(t.Context(), chk, routeFixture("apps", "r", 1, nil)) {
+	if !ciliumOwnsRouteParent(t.Context(), chk.operatorWorkqueueCheck, routeFixture("apps", "r", 1, nil)) {
 		t.Fatal("route without parentRefs must keep the route")
 	}
 
 	// A parentRef may point across namespaces — the ref's own
 	// namespace field is honored over the route's.
 	p = newGatewayClassAwareProber(classes...)
-	chk = NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk = newOpWorkqueueTestHarness(p)
 	putGateway(t, p.Dyn, gwFixture("infra", "gw-foreign", "cloudflare-tunnel", 1))
-	if ciliumOwnsRouteParent(t.Context(), chk,
+	if ciliumOwnsRouteParent(t.Context(), chk.operatorWorkqueueCheck,
 		routeFixture("apps", "r", 1,
 			[]any{map[string]any{"name": "gw-foreign", "namespace": "infra"}})) {
 		t.Fatal("cross-namespace foreign parent must NOT be owned by cilium")
@@ -369,10 +369,10 @@ func TestCiliumOwnsRouteParent(t *testing.T) {
 	// Mixed parents — a foreign parent resolved first must not
 	// short-circuit: one cilium parent anywhere wins ownership.
 	p = newGatewayClassAwareProber(classes...)
-	chk = NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk = newOpWorkqueueTestHarness(p)
 	putGateway(t, p.Dyn, gwFixture("apps", "gw-foreign", "cloudflare-tunnel", 1))
 	putGateway(t, p.Dyn, gwFixture("apps", "gw-cilium", "cilium", 1))
-	if !ciliumOwnsRouteParent(t.Context(), chk,
+	if !ciliumOwnsRouteParent(t.Context(), chk.operatorWorkqueueCheck,
 		routeFixture("apps", "r", 1, []any{
 			map[string]any{"name": "gw-foreign"},
 			map[string]any{"name": "gw-cilium"},
@@ -382,7 +382,7 @@ func TestCiliumOwnsRouteParent(t *testing.T) {
 
 	// Non-Gateway parent kinds (kind/group filters) are skipped
 	// entirely — a Service-only parentRef proves nothing → kept.
-	if !ciliumOwnsRouteParent(t.Context(), chk,
+	if !ciliumOwnsRouteParent(t.Context(), chk.operatorWorkqueueCheck,
 		routeFixture("apps", "r", 1, []any{
 			map[string]any{"name": "backend", "kind": "Service"},
 			map[string]any{"name": "other", "group": "example.io"},
@@ -488,16 +488,16 @@ func gwClassFixtureBare(name, controller string, gen int64) *unstructured.Unstru
 // an absent controllerName cannot disprove ownership.
 func TestCiliumOwnsGatewayClass(t *testing.T) {
 	p := newGatewayClassAwareProber()
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
-	if !ciliumOwnsGatewayClass(t.Context(), chk,
+	chk := newOpWorkqueueTestHarness(p)
+	if !ciliumOwnsGatewayClass(t.Context(), chk.operatorWorkqueueCheck,
 		gwClassFixtureBare("cilium", ciliumGatewayController, 1)) {
 		t.Fatal("cilium-controller class must be owned by cilium-operator")
 	}
-	if ciliumOwnsGatewayClass(t.Context(), chk,
+	if ciliumOwnsGatewayClass(t.Context(), chk.operatorWorkqueueCheck,
 		gwClassFixtureBare("cloudflare-tunnel", foreignGatewayController, 1)) {
 		t.Fatal("foreign-controller class must NOT be owned by cilium-operator")
 	}
-	if !ciliumOwnsGatewayClass(t.Context(), chk, gwClassFixtureBare("orphan", "", 1)) {
+	if !ciliumOwnsGatewayClass(t.Context(), chk.operatorWorkqueueCheck, gwClassFixtureBare("orphan", "", 1)) {
 		t.Fatal("absent controllerName must keep the class (cannot disprove)")
 	}
 }
@@ -514,7 +514,7 @@ func TestGatewayClassControllerCache(t *testing.T) {
 	base := time.Now()
 	p := newGatewayClassAwareProber(
 		gwClassFixture("cilium", ciliumGatewayController))
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	probetest.FreezeNow(p, base)
 
 	ctlr, ok := chk.gatewayClassController(t.Context(), "cilium")
@@ -559,14 +559,14 @@ func TestCheckOperatorWorkqueuesForeignGatewaySkipped(t *testing.T) {
 		gwClassFixture("cilium", ciliumGatewayController),
 		gwClassFixture("cloudflare-tunnel", foreignGatewayController))
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	probetest.FreezeNow(p, base)
 	putGateway(t, p.Dyn, gwFixture("apps", "gw-foreign", "cloudflare-tunnel", 1))
 
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("foreign-owned stuck route must pass quietly: %+v", res)
 	}
-	for _, k := range probetest.LedgerKeys(&chk.opFirstSeen) {
+	for _, k := range probetest.LedgerKeys(chk.FirstSeen()) {
 		t.Fatalf("foreign-owned route entered cilium's stuck set: %s", k)
 	}
 }
@@ -586,7 +586,7 @@ func TestCheckOperatorWorkqueuesCiliumGatewayTracked(t *testing.T) {
 		gwClassFixture("cilium", ciliumGatewayController),
 		gwClassFixture("cloudflare-tunnel", foreignGatewayController))
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	probetest.FreezeNow(p, base)
 	putGateway(t, p.Dyn, gwFixture("apps", "gw-cilium", "cilium", 1))
 
@@ -594,9 +594,9 @@ func TestCheckOperatorWorkqueuesCiliumGatewayTracked(t *testing.T) {
 		t.Fatalf("first-seen signature must pass: %+v", res)
 	}
 	want := "cilium-operator/httproutes/apps/r-cilium/" + opReasonStaleGWStatus
-	if _, ok := chk.opFirstSeen.Seen(want, base); !ok {
+	if _, ok := chk.FirstSeen().Seen(want, base); !ok {
 		t.Fatalf("cilium-owned stuck route not tracked under %q: %v",
-			want, probetest.LedgerKeys(&chk.opFirstSeen))
+			want, probetest.LedgerKeys(chk.FirstSeen()))
 	}
 }
 
@@ -619,18 +619,18 @@ func TestCheckOperatorWorkqueuesGatewayClassOwnership(t *testing.T) {
 		gwClassFixtureBare("cilium", ciliumGatewayController, 1),
 		gwClassFixtureBare("cloudflare-tunnel", foreignGatewayController, 1))
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	probetest.FreezeNow(p, base)
 
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first-seen signature must pass: %+v", res)
 	}
-	if _, ok := chk.opFirstSeen.
+	if _, ok := chk.FirstSeen().
 		Seen("cilium-operator/gatewayclasses//cilium/"+opReasonStaleGWStatus, base); !ok {
 		t.Fatalf("never-accepted cilium class not tracked: %v",
-			probetest.LedgerKeys(&chk.opFirstSeen))
+			probetest.LedgerKeys(chk.FirstSeen()))
 	}
-	for _, k := range probetest.LedgerKeys(&chk.opFirstSeen) {
+	for _, k := range probetest.LedgerKeys(chk.FirstSeen()) {
 		if strings.Contains(k, "cloudflare-tunnel") {
 			t.Fatalf("foreign-owned class entered cilium's stuck set: %s", k)
 		}
@@ -653,9 +653,9 @@ func TestCheckOperatorWorkqueuesGatewayClassStaleFreezes(t *testing.T) {
 		"status", "conditions")
 	dyn := testutil.NewDynamicClient(stale)
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	probetest.FreezeNow(p, base)
-	chk.opFirstSeen.
+	chk.FirstSeen().
 		Observe("cilium-operator/gatewayclasses//cilium/"+opReasonStaleGWStatus, base.Add(-time.Hour))
 
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
@@ -676,13 +676,13 @@ func TestCheckOperatorWorkqueuesGatewayClassHealthyQuiet(t *testing.T) {
 			"cilium-operator-aa_uid", 2*time.Second, base))
 	dyn := testutil.NewDynamicClient(gwClassFixture("cilium", ciliumGatewayController))
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	probetest.FreezeNow(p, base)
 
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("healthy accepted class must keep the check quiet: %+v", res)
 	}
-	for _, k := range probetest.LedgerKeys(&chk.opFirstSeen) {
+	for _, k := range probetest.LedgerKeys(chk.FirstSeen()) {
 		t.Fatalf("healthy class entered the stuck set: %s", k)
 	}
 }
@@ -701,13 +701,13 @@ func TestCheckOperatorWorkqueuesGatewayIndexIsSweepLocal(t *testing.T) {
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, base)
 	putGateway(t, p.Dyn, gwFixture("apps", "gw-shared", "cilium", 1))
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 
 	// Sweep 1: gw-shared uses class "cilium" -> r-shared tracked under cilium-operator.
 	_ = probetest.Drive(t, t.Context(), p, chk)
 	want := "cilium-operator/httproutes/apps/r-shared/" + opReasonStaleGWStatus
-	if _, ok := chk.opFirstSeen.Seen(want, base); !ok {
-		t.Fatalf("sweep 1 did not track cilium-owned route: %v", probetest.LedgerKeys(&chk.opFirstSeen))
+	if _, ok := chk.FirstSeen().Seen(want, base); !ok {
+		t.Fatalf("sweep 1 did not track cilium-owned route: %v", probetest.LedgerKeys(chk.FirstSeen()))
 	}
 
 	// Between sweeps: gw-shared switches to foreign GatewayClass "cloudflare-tunnel".
@@ -724,7 +724,7 @@ func TestCheckOperatorWorkqueuesGatewayIndexIsSweepLocal(t *testing.T) {
 	// the updated Gateway class and drop r-shared from cilium-operator's stuck set.
 	probetest.FreezeNow(p, base.Add(time.Minute))
 	_ = probetest.Drive(t, t.Context(), p, chk)
-	if _, ok := chk.opFirstSeen.Seen(want, base.Add(time.Minute)); ok {
+	if _, ok := chk.FirstSeen().Seen(want, base.Add(time.Minute)); ok {
 		t.Fatal("stale cross-sweep gateway index kept foreign-owned route in cilium-operator set")
 	}
 }

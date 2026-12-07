@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -41,16 +40,14 @@ var (
 
 func (c *k8sUpgradeGangGuardCheck) scanKueueQueues(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
-	liveFirstSeen map[string]bool,
+	sc *probefw.SweepContext,
 ) ([]upgradeGangFinding, bool, error) {
 	var out []upgradeGangFinding
 	liveCQs := map[string]bool{}
 	cqKnown := false
 	forbidden := false
 
-	cqs, cqGVR, cqErr := kube.ListFirstGVR(ctx, kueueClusterQueueGVRs, c.SafeAllUnstructured)
+	cqs, cqGVR, cqErr := kube.ListFirstGVR(ctx, kueueClusterQueueGVRs, sc.Deps.SafeAllUnstructured)
 	switch {
 	case cqErr == nil:
 		cqKnown = true
@@ -78,8 +75,7 @@ func (c *k8sUpgradeGangGuardCheck) scanKueueQueues(
 			admitted, _ := k8smeta.NestedInt64(cq.Object, "status", "admittedWorkloads")
 			if pending > 0 && admitted == 0 {
 				fsKey := "kueue-cohort/" + name
-				liveFirstSeen[fsKey] = true
-				if probefw.Persisted(&c.firstSeen, fsKey, now, kueueCohortStarveMinAge, log) {
+				if sc.Persisted(fsKey, kueueCohortStarveMinAge) {
 					cohort, _ := k8smeta.NestedString(cq.Object, "spec", "cohort")
 					out = append(out, upgradeGangFinding{
 						apiVersion: cqAPIVer,
@@ -97,12 +93,12 @@ func (c *k8sUpgradeGangGuardCheck) scanKueueQueues(
 		cqKnown = true
 	case apierrors.IsForbidden(cqErr):
 		forbidden = true
-		log.V(1).Info("Kueue ClusterQueue list skipped (403)", "error", cqErr)
+		sc.Log.V(1).Info("Kueue ClusterQueue list skipped (403)", "error", cqErr)
 	default:
 		return nil, false, fmt.Errorf("list kueue clusterqueues: %w", cqErr)
 	}
 
-	lqs, lqGVR, lqErr := kube.ListFirstGVR(ctx, kueueLocalQueueGVRs, c.SafeAllUnstructured)
+	lqs, lqGVR, lqErr := kube.ListFirstGVR(ctx, kueueLocalQueueGVRs, sc.Deps.SafeAllUnstructured)
 	switch {
 	case lqErr == nil:
 		if !cqKnown {
@@ -129,10 +125,10 @@ func (c *k8sUpgradeGangGuardCheck) scanKueueQueues(
 			}
 		}
 	case kube.IsCRDAbsent(lqErr):
-		log.V(1).Info("Kueue LocalQueue CRD absent, skipping", "error", lqErr)
+		sc.Log.V(1).Info("Kueue LocalQueue CRD absent, skipping", "error", lqErr)
 	case apierrors.IsForbidden(lqErr):
 		forbidden = true
-		log.V(1).Info("Kueue LocalQueue list skipped (403)", "error", lqErr)
+		sc.Log.V(1).Info("Kueue LocalQueue list skipped (403)", "error", lqErr)
 	default:
 		return out, forbidden, fmt.Errorf("list kueue localqueues: %w", lqErr)
 	}

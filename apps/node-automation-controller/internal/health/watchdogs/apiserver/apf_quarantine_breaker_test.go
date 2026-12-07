@@ -383,7 +383,7 @@ func TestAPFQuarantineDryRunRefundsFleetGrantAndValidationAndPagination(t *testi
 			}, nil
 		})
 		d := probetest.NewDeps(cs2, probetest.OpDyn())
-		chk := NewAPFQuarantineBreakerCheck(d).(*apfQuarantineBreakerCheck)
+		chk := &apfQuarantineBreakerCheck{Deps: d, cfg: apfQuarantineConfigFromEnv()}
 		got, err := chk.listQuarantineFlowSchemas(context.Background())
 		if err != nil {
 			t.Fatalf("listQuarantineFlowSchemas error: %v", err)

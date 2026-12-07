@@ -85,14 +85,14 @@ func TestCheckOperatorWorkqueuesPausedPerconaIgnored(t *testing.T) {
 			"percona-xtradb-cluster-operator-aa_uid", 2*time.Second, base))
 	paused := shPercona("parked", 5, 3, true, "")
 	p := probetest.NewDeps(cs, probetest.OpDyn(paused))
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	p.Now = func() time.Time { return base }
 
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("paused PerconaXtraDBCluster must not freeze the check: %+v", res)
 	}
 	for _, k := range probetest.LedgerKeys(
-		&chk.opFirstSeen) {
+		chk.FirstSeen()) {
 		if k == "percona-xtradb-cluster-operator/perconaxtradbclusters/db/parked/"+kcmReasonStaleGen {
 			t.Fatal("paused cluster must not be tracked")
 		}
@@ -102,9 +102,9 @@ func TestCheckOperatorWorkqueuesPausedPerconaIgnored(t *testing.T) {
 	// first-seen already past the 20m window freezes the gauge.
 	stale := shPercona("live", 5, 3, false, "")
 	p2 := probetest.NewDeps(cs, probetest.OpDyn(paused, stale))
-	chkP2OperatorWorkqueueCheck := NewOperatorWorkqueueCheck(p2).(*operatorWorkqueueCheck)
+	chkP2OperatorWorkqueueCheck := newOpWorkqueueTestHarness(p2)
 	p2.Now = func() time.Time { return base }
-	chkP2OperatorWorkqueueCheck.opFirstSeen.
+	chkP2OperatorWorkqueueCheck.FirstSeen().
 		Observe("percona-xtradb-cluster-operator/perconaxtradbclusters/db/live/"+kcmReasonStaleGen,
 			base.Add(-time.Hour))
 	if res := probetest.Drive(t, t.Context(), p2, chkP2OperatorWorkqueueCheck); res.Pass {

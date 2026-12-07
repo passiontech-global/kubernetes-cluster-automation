@@ -96,7 +96,7 @@ func TestCRDStoredVersionsGuardStreamsPreScanBoundedAndGetsLiveBeforePatch(t *te
 		t.Fatal(err)
 	}
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-	chk := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
+	chk := newCRDStoredVerTestHarness(p)
 	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 
 	if len(listRVs) != 1 || listRVs[0] != "0" {

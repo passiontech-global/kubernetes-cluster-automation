@@ -142,13 +142,13 @@ func TestCheckOperatorWorkqueuesOCIHelmRepoIgnored(t *testing.T) {
 	// forever — no status block, observedGeneration absent.
 	ociRepo := shHelmRepo("oci-repo", 1, 0, "oci", false)
 	p := probetest.NewDeps(cs, probetest.OpDyn(ociRepo))
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	p.Now = func() time.Time { return base }
 
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("OCI HelmRepository must not freeze the check: %+v", res)
 	}
-	for _, k := range probetest.LedgerKeys(&chk.opFirstSeen) {
+	for _, k := range probetest.LedgerKeys(chk.FirstSeen()) {
 		if strings.HasPrefix(k, "source-controller/helmrepositories/") {
 			t.Fatalf("OCI repo must not be tracked: %v", k)
 		}
@@ -158,9 +158,9 @@ func TestCheckOperatorWorkqueuesOCIHelmRepoIgnored(t *testing.T) {
 	// repo past the 20m window freezes the check.
 	stale := shHelmRepo("http-repo", 5, 3, "default", false)
 	p2 := probetest.NewDeps(cs, probetest.OpDyn(ociRepo, stale))
-	chkP2OperatorWorkqueueCheck := NewOperatorWorkqueueCheck(p2).(*operatorWorkqueueCheck)
+	chkP2OperatorWorkqueueCheck := newOpWorkqueueTestHarness(p2)
 	p2.Now = func() time.Time { return base }
-	chkP2OperatorWorkqueueCheck.opFirstSeen.
+	chkP2OperatorWorkqueueCheck.FirstSeen().
 		Observe("source-controller/helmrepositories/flux-system/http-repo/"+kcmReasonStaleGen,
 			base.Add(-time.Hour))
 	if res := probetest.Drive(t, t.Context(), p2, chkP2OperatorWorkqueueCheck); res.Pass {
@@ -196,7 +196,7 @@ func TestLeaderPodsSelectorFallbackCapsAtOne(t *testing.T) {
 	lease := shLease("scylla-operator", "scylla-operator-lock",
 		"missing-pod_uuid", 2*time.Second, base)
 
-	pods, err := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck).leaderPods(t.Context(), op, lease)
+	pods, err := newOpWorkqueueTestHarness(p).leaderPods(t.Context(), op, lease)
 	if err != nil {
 		t.Fatalf("leaderPods: %v", err)
 	}
@@ -217,7 +217,7 @@ func TestLeaderPodsSelectorFallbackCapsAtOne(t *testing.T) {
 	lease2 := shLease("scylla-operator", "scylla-operator-lock",
 		"scylla-operator-leader_9f8e", 2*time.Second, base)
 
-	pods, err = NewOperatorWorkqueueCheck(p2).(*operatorWorkqueueCheck).leaderPods(t.Context(), op, lease2)
+	pods, err = newOpWorkqueueTestHarness(p2).leaderPods(t.Context(), op, lease2)
 	if err != nil {
 		t.Fatalf("leaderPods: %v", err)
 	}
@@ -246,9 +246,9 @@ func TestCheckOperatorWorkqueuesHealsOneReplicaOnly(t *testing.T) {
 	stuck := probetest.UnstructuredObj("scylla.scylladb.com/v1", "ScyllaCluster",
 		"scylla", "db", 9, 4)
 	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	p.Now = func() time.Time { return base }
-	chk.opFirstSeen.
+	chk.FirstSeen().
 		Observe("scylla-operator/scyllaclusters/scylla/db/"+kcmReasonStaleGen, base.Add(-time.Hour))
 	before := shOpHealsCount(t, "scylla-operator", kcmReasonStaleGen)
 
@@ -338,7 +338,7 @@ func TestCheckOperatorWorkqueuesNotificationObjectsIgnored(t *testing.T) {
 	receiver := probetest.UnstructuredObj("notification.toolkit.fluxcd.io/v1beta3", "Receiver",
 		"flux-system", "all", 5, 0)
 	p := probetest.NewDeps(cs, probetest.OpDyn(alert, provider, receiver))
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	p.Now = func() time.Time { return base }
 
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
@@ -346,7 +346,7 @@ func TestCheckOperatorWorkqueuesNotificationObjectsIgnored(t *testing.T) {
 	}
 	// Zero resources means nothing is even scanned — no first-seen
 	// keys may be stamped for the static notification objects.
-	for _, k := range probetest.LedgerKeys(&chk.opFirstSeen) {
+	for _, k := range probetest.LedgerKeys(chk.FirstSeen()) {
 		if strings.HasPrefix(k, "notification-controller/") {
 			t.Fatalf("notification objects must not be tracked: %v", k)
 		}

@@ -6,9 +6,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
-	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -58,13 +56,16 @@ func dsHasHostPort(ds *appsv1.DaemonSet) bool {
 
 func (p *dsRolloutWedgeCheck) scanHostPortMaxSurgeDeadlocks(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	dsList []appsv1.DaemonSet,
 	podsByDS map[string][]*corev1.Pod,
 	hostPortRep *probefw.SweepReport,
-	summaryRep *probefw.SweepReport,
 ) {
+	deps := sc.Deps
+	log := sc.Log
+	now := sc.Now
+	summaryRep := &sc.Report
+
 	type dsCand struct {
 		ds      *appsv1.DaemonSet
 		pending []*corev1.Pod
@@ -91,7 +92,7 @@ func (p *dsRolloutWedgeCheck) scanHostPortMaxSurgeDeadlocks(
 		return
 	}
 
-	events, err := p.AllEvents(ctx)
+	events, err := deps.AllEvents(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("list events for hostport deadlock skipped (403)", "error", err)
@@ -118,8 +119,6 @@ func (p *dsRolloutWedgeCheck) scanHostPortMaxSurgeDeadlocks(
 	}
 
 	seen := map[string]bool{}
-	em := k8sevents.NewEventEmitter(p.CS, log, &p.hostPortEvents,
-		hostPortDeadlockEventCooldown, 20, p.Name, now)
 	for _, cand := range cands {
 		ds := cand.ds
 		key := ds.Namespace + "/" + ds.Name
@@ -158,22 +157,24 @@ func (p *dsRolloutWedgeCheck) scanHostPortMaxSurgeDeadlocks(
 		hostPortRep.Flag(dsRolloutDeadlockGauge, key,
 			[]string{ds.Namespace, ds.Name, dsReasonHostPortMaxSurge})
 		summaryRep.Find("daemonset " + key + " " + dsReasonHostPortMaxSurge)
-		em.Emit(ctx, key, k8sevents.WarningEvent{
-			Name:      k8sevents.TruncatedEventName("ds-hostport-deadlock."+ds.Name, key, now),
-			Namespace: ds.Namespace,
-			Reason:    "DaemonSetHostPortDeadlock",
-			Note: fmt.Sprintf(
-				"DaemonSet %s/%s RollingUpdate has hostPort>0 and maxSurge>0 with Pending pods blocked on free ports >=%s; set maxSurge=0",
-				ds.Namespace, ds.Name, hostPortDeadlockMinAge),
-			Regarding: corev1.ObjectReference{
-				APIVersion: "apps/v1",
-				Kind:       "DaemonSet",
-				Namespace:  ds.Namespace,
-				Name:       ds.Name,
-				UID:        ds.UID,
-			},
-			ReportingInstance: p.Name,
-		})
+		if sc.Events != nil {
+			sc.Events.Emit(ctx, key, k8sevents.WarningEvent{
+				Name:      k8sevents.TruncatedEventName("ds-hostport-deadlock."+ds.Name, key, now),
+				Namespace: ds.Namespace,
+				Reason:    "DaemonSetHostPortDeadlock",
+				Note: fmt.Sprintf(
+					"DaemonSet %s/%s RollingUpdate has hostPort>0 and maxSurge>0 with Pending pods blocked on free ports >=%s; set maxSurge=0",
+					ds.Namespace, ds.Name, hostPortDeadlockMinAge),
+				Regarding: corev1.ObjectReference{
+					APIVersion: "apps/v1",
+					Kind:       "DaemonSet",
+					Namespace:  ds.Namespace,
+					Name:       ds.Name,
+					UID:        ds.UID,
+				},
+				ReportingInstance: deps.Name,
+			})
+		}
 	}
 	p.hostPortSeen.Prune(func(k string) bool { return seen[k] })
 }

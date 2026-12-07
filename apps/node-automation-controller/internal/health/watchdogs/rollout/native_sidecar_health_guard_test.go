@@ -719,11 +719,11 @@ func TestNativeSidecarH5ActiveResizePendingAndCapReachedCooldown(t *testing.T) {
 			return false, nil, nil
 		})
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewNativeSidecarHealthGuardCheck(p).(*nativeSidecarHealthGuardCheck)
+		chk := NewNativeSidecarHealthGuardCheck(p)
 
 		// Active resize cooldown -> cap reached must skip fallback bounce.
 		resizeKey := probefw.SelfHealKey(CheckNameNativeSidecarHealthGuard, "apps/api-6f7b9c8d4-c1/proxy")
-		chk.Heals.Stamp(resizeKey, now.Add(-5*time.Minute))
+		p.Heals.Stamp(resizeKey, now.Add(-5*time.Minute))
 		probetest.FreezeNow(p, now)
 		_ = probetest.Drive(t, t.Context(), p, chk)
 		if len(evicted) != 0 {

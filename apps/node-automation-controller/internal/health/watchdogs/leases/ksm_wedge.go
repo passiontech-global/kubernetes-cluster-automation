@@ -88,14 +88,14 @@ var ksmWedgeSignatures = []struct {
 // re-mounts a fresh SA token and re-opens the watch streams a
 // wedged client cannot recover.
 func (p *controllerLeaseGuardCheck) checkKSMWedged(ctx context.Context,
-	log logr.Logger, now time.Time, rep *probefw.SweepReport) error {
+	log logr.Logger, now time.Time, rep *probefw.SweepReport, lastEmitted map[string][]string) error {
 
 	pods, err := p.AllPods(ctx)
 	if err != nil {
 		// Never evaluated — carry the held ksm tuples forward so the
 		// sweep-end reconcile keeps their series (the scan failed;
 		// nothing was proven resolved).
-		for k, lv := range p.emitted.Last() {
+		for k, lv := range lastEmitted {
 			if len(lv) == 3 && strings.HasPrefix(lv[2], "ksm_") {
 				rep.Carry(k, lv)
 			}
@@ -156,7 +156,7 @@ func (p *controllerLeaseGuardCheck) checkKSMWedged(ctx context.Context,
 			log.Info("WARN: ksm wedge signature inconclusive",
 				"pod", key, "error", err)
 			wedgeLive[key] = true
-			for k, lv := range p.emitted.Last() {
+			for k, lv := range lastEmitted {
 				if strings.HasPrefix(k, key+"/") {
 					rep.Carry(k, lv)
 					// A held series with no finding reads Pass

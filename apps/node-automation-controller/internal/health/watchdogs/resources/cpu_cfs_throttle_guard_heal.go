@@ -6,9 +6,7 @@ import (
 	"cmp"
 	"context"
 	"slices"
-	"time"
 
-	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -18,11 +16,13 @@ import (
 
 func (c *cpuCFSGuardCheck) applyResizeRelief(
 	ctx context.Context,
-	log logr.Logger,
+	sc *probefw.SweepContext,
 	allPods []corev1.Pod,
 	candidates []cpuCFSCandidate,
-	now time.Time,
 ) {
+	deps := sc.Deps
+	log := sc.Log
+	now := sc.Now
 	var eligible []cpuCFSCandidate
 	for _, cand := range candidates {
 		if probefw.IsK0smotronHostedCPNamespace(cand.pod.Namespace) {
@@ -40,7 +40,7 @@ func (c *cpuCFSGuardCheck) applyResizeRelief(
 		return
 	}
 
-	nodes, err := c.AllNodes(ctx)
+	nodes, err := deps.AllNodes(ctx)
 	if err != nil {
 		log.Info("WARN: list nodes failed — cpu cfs inplace resize skipped", "error", err)
 		return
@@ -61,7 +61,7 @@ func (c *cpuCFSGuardCheck) applyResizeRelief(
 	for _, cand := range eligible {
 		pod := cand.pod
 		podKey := pod.Namespace + "/" + pod.Name
-		outcome, curLimit, newLimit, origLimit, rerr := c.ResizeContainerInPlace(ctx, log, probefw.ResizeContainerOpts{
+		outcome, curLimit, newLimit, origLimit, rerr := deps.ResizeContainerInPlace(ctx, log, probefw.ResizeContainerOpts{
 			CheckName:     CheckNameCPUCFSThrottleGuard,
 			Pod:           pod,
 			Container:     cand.container,
@@ -72,7 +72,7 @@ func (c *cpuCFSGuardCheck) applyResizeRelief(
 			MaxMultiplier: cpuCFSMaxMultiplier,
 			NodeByName:    nodeByName,
 			NodeUsed:      nodeUsedCPU,
-			Heals:         &c.Heals,
+			Heals:         &deps.Heals,
 			HealKey:       probefw.SelfHealKey(CheckNameCPUCFSThrottleGuard, podKey+"/"+cand.container),
 			Cooldown:      cpuCFSResizeCooldown,
 			OrigLimits:    c.origLimits,

@@ -30,7 +30,7 @@ func TestKMSSecretMigratorDisabledByDefaultNoOp(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "s1"},
 	})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewKMSSecretMigrator(p).(*kmsSecretMigratorCheck)
+	chk := NewKMSSecretMigrator(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
@@ -71,7 +71,7 @@ func TestKMSSecretMigratorAuditsAndThrottlesPatches(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	probetest.FreezeNow(p, base)
-	chk := NewKMSSecretMigrator(p).(*kmsSecretMigratorCheck)
+	chk := NewKMSSecretMigrator(p)
 
 	// Sweep 1: detects 12 unmigrated, patches cap=10, emits progress 1/13.
 	res := probetest.Drive(t, t.Context(), p, chk)
@@ -135,7 +135,7 @@ func TestKMSSecretMigratorRespectsDryRunAndMaintenance(t *testing.T) {
 		return false, nil, nil
 	})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewKMSSecretMigrator(p).(*kmsSecretMigratorCheck)
+	chk := NewKMSSecretMigrator(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
@@ -151,7 +151,7 @@ func TestKMSSecretMigratorRespectsDryRunAndMaintenance(t *testing.T) {
 		return true, nil, errors.New("etcd down")
 	})
 	pErr := probetest.NewDeps(csErr, probetest.OpDyn())
-	chkErr := NewKMSSecretMigrator(pErr).(*kmsSecretMigratorCheck)
+	chkErr := NewKMSSecretMigrator(pErr)
 	if r := probetest.Drive(t, t.Context(), pErr, chkErr); r.Infra == nil || !strings.Contains(r.Infra.Error(), "etcd down") {
 		t.Fatalf("expected Infra error on secret list failure, got %+v", r)
 	}
@@ -172,7 +172,7 @@ func TestKMSSecretMigratorConflictRefundsBudgetAndSkipsIncError(t *testing.T) {
 	})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, now)
-	chk := NewKMSSecretMigrator(p).(*kmsSecretMigratorCheck)
+	chk := NewKMSSecretMigrator(p)
 
 	beforeErrs := probetest.CounterSnapshot(t, p.Name)
 	_ = probetest.Drive(t, t.Context(), p, chk)
@@ -245,7 +245,7 @@ func TestKMSSecretMigratorNamespaceList403CarriesActiveGauges(t *testing.T) {
 	})
 	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewKMSSecretMigrator(p).(*kmsSecretMigratorCheck)
+	chk := NewKMSSecretMigrator(p)
 
 	probetest.FreezeNow(p, now)
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
@@ -309,7 +309,7 @@ func TestKMSSecretMigratorHealthyCluster403PreservesProgressAndPass(t *testing.T
 	})
 	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewKMSSecretMigrator(p).(*kmsSecretMigratorCheck)
+	chk := NewKMSSecretMigrator(p)
 
 	probetest.FreezeNow(p, now)
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
@@ -363,7 +363,7 @@ func TestKMSSecretMigratorH6ForbiddenBreakAndDryRunCap(t *testing.T) {
 
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(p, now)
-		chk := NewKMSSecretMigrator(p).(*kmsSecretMigratorCheck)
+		chk := NewKMSSecretMigrator(p)
 		beforeErr := probetest.CounterSnapshot(t, p.Name)
 		_ = probetest.Drive(t, t.Context(), p, chk)
 		if len(patched) != 1 || patched[0] != "s1" {
@@ -404,7 +404,7 @@ func TestKMSSecretMigratorH6ForbiddenBreakAndDryRunCap(t *testing.T) {
 
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(p, now)
-		chk := NewKMSSecretMigrator(p).(*kmsSecretMigratorCheck)
+		chk := NewKMSSecretMigrator(p)
 		_ = probetest.Drive(t, t.Context(), p, chk)
 		if len(livePatched) != 0 {
 			t.Fatalf("expected 0 live patches after %d dry-run suppressions reached pass cap, got %v", kmsMigMaxPatchesPerPass, livePatched)

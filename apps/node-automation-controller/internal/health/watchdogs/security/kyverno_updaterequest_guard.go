@@ -31,7 +31,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
@@ -39,7 +38,6 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -81,23 +79,24 @@ func init() {
 }
 
 type kyvernoUpdateRequestGuardCheck struct {
-	*probefw.Deps
-
-	healEnabled bool
-
-	firstSeen      state.FirstSeenLedger
-	emitted        state.GaugeLedger[string]
-	eventCooldown  state.CooldownSet
+	healEnabled    bool
 	bouncedTargets map[string]bool
 }
 
 // NewKyvernoUpdateRequestGuard constructs the kyverno-updaterequest-guard check,
 // resolving env knobs once at construction.
 func NewKyvernoUpdateRequestGuard(d *probefw.Deps) probefw.Check {
-	return &kyvernoUpdateRequestGuardCheck{
-		Deps:        d,
+	p := &kyvernoUpdateRequestGuardCheck{
 		healEnabled: envx.Gate("NODE_AUTOMATION_KYVERNO_UR_HEAL_ENABLED", true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameKyvernoUpdateRequestGuard,
+		Gauge:         kyvernoURStuckGauge,
+		WhyPrefix:     "kyverno updaterequests stuck: ",
+		EventCooldown: kyvernoUREventCooldown,
+		EventMaxSweep: kyvernoURMaxEventsSweep,
+		Run:           p.run,
+	})
 }
 
 type kyvernoStuckBucket struct {
@@ -114,36 +113,29 @@ type kyvernoURGCCandidate struct {
 	age  time.Duration
 }
 
-func (p *kyvernoUpdateRequestGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
-	p.eventCooldown.PruneExpired(now, kyvernoUREventCooldown)
+func (p *kyvernoUpdateRequestGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
 
-	if r := p.RequireDyn("kyverno updaterequest guard"); r != nil {
+	if r := sc.Deps.RequireDyn("kyverno updaterequest guard"); r != nil {
 		return *r
 	}
 
-	var rep probefw.SweepReport
-	rawURs, gvr, err := p.AllUnstructuredFirst(ctx, kyvernoURGVRs)
+	rawURs, gvr, err := sc.Deps.AllUnstructuredFirst(ctx, kyvernoURGVRs)
 	switch {
 	case kube.IsCRDAbsent(err):
-		p.firstSeen.Prune(func(string) bool { return false })
-		return rep.Result(&p.emitted, kyvernoURStuckGauge.DeleteLabelValues,
-			"kyverno updaterequests stuck: ", ", ")
+		return sc.Finish()
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("kyverno updaterequests list skipped (403)", "error", err)
-		rep.CarryLedger(&p.emitted, "updaterequest list forbidden (403)")
-		return rep.Result(&p.emitted, kyvernoURStuckGauge.DeleteLabelValues,
-			"kyverno updaterequests stuck: ", ", ")
+		sc.CarryLedger("updaterequest list forbidden (403)")
+		return sc.Finish()
 	case err != nil:
-		rep.CarryLedger(&p.emitted, "updaterequest list error")
-		rep.InfraErr(fmt.Errorf("list kyverno updaterequests: %w", err))
-		return rep.Result(&p.emitted, kyvernoURStuckGauge.DeleteLabelValues,
-			"kyverno updaterequests stuck: ", ", ")
+		sc.CarryLedger("updaterequest list error")
+		sc.Report.InfraErr(fmt.Errorf("list kyverno updaterequests: %w", err))
+		return sc.Finish()
 	}
 
 	buckets := map[string]*kyvernoStuckBucket{}
-	seenFallback := map[string]bool{}
 	var gcCandidates []kyvernoURGCCandidate
 	pendingStalled30m := 0
 	eventNS := ""
@@ -155,7 +147,7 @@ func (p *kyvernoUpdateRequestGuardCheck) Run(ctx context.Context) probefw.Result
 			ns = kyvernoDefaultNamespace
 		}
 		stateVal, _ := k8smeta.NestedString(u.Object, "status", "state")
-		age := p.urAge(u, now, seenFallback)
+		age := p.urAge(sc, u, now)
 
 		if p.isGCEligible(u, stateVal, age) {
 			gcCandidates = append(gcCandidates, kyvernoURGCCandidate{
@@ -191,8 +183,6 @@ func (p *kyvernoUpdateRequestGuardCheck) Run(ctx context.Context) probefw.Result
 		}
 	}
 
-	p.firstSeen.Prune(func(k string) bool { return seenFallback[k] })
-
 	bucketKeys := make([]string, 0, len(buckets))
 	for k := range buckets {
 		bucketKeys = append(bucketKeys, k)
@@ -200,44 +190,43 @@ func (p *kyvernoUpdateRequestGuardCheck) Run(ctx context.Context) probefw.Result
 	slices.Sort(bucketKeys)
 	for _, k := range bucketKeys {
 		b := buckets[k]
-		rep.Set(kyvernoURStuckGauge, float64(b.count), k, []string{b.ns, b.state})
-		rep.Find(fmt.Sprintf("%s %s=%d (oldest=%s)",
+		sc.Set(float64(b.count), k, b.ns, b.state)
+		sc.Report.Find(fmt.Sprintf("%s %s=%d (oldest=%s)",
 			b.ns, b.state, b.count, b.maxAge.Truncate(time.Minute)))
 	}
 
-	obsFindings := slices.Clone(rep.Findings())
+	obsFindings := slices.Clone(sc.Report.Findings())
 	if len(obsFindings) > 0 {
 		if eventNS == "" {
 			eventNS = kyvernoDefaultNamespace
 		}
-		p.emitKyvernoUREvent(ctx, log, eventNS, obsFindings, now)
+		p.emitKyvernoUREvent(ctx, sc, eventNS, obsFindings, now)
 	}
 
 	if pendingStalled30m == 0 {
 		if len(p.bouncedTargets) == 0 {
-			p.RecordTargetHealthy(ctx, CheckNameKyvernoUpdateRequestGuard,
+			sc.Deps.RecordTargetHealthy(ctx, CheckNameKyvernoUpdateRequestGuard,
 				kyvernoDefaultNamespace+"/"+kyvernoBGPodPrefix)
 		} else {
 			for targetKey := range p.bouncedTargets {
-				p.RecordTargetHealthy(ctx, CheckNameKyvernoUpdateRequestGuard, targetKey)
+				sc.Deps.RecordTargetHealthy(ctx, CheckNameKyvernoUpdateRequestGuard, targetKey)
 			}
 			clear(p.bouncedTargets)
 		}
 	}
 
 	if p.healEnabled {
-		p.gcStaleUpdateRequests(ctx, log, gvr, gcCandidates)
+		p.gcStaleUpdateRequests(ctx, sc.Deps, log, gvr, gcCandidates)
 		if pendingStalled30m > 0 {
-			p.bounceBackgroundController(ctx, log, now, &rep)
+			p.bounceBackgroundController(ctx, sc.Deps, log, now, &sc.Report)
 		}
 	}
 
-	return rep.Result(&p.emitted, kyvernoURStuckGauge.DeleteLabelValues,
-		"kyverno updaterequests stuck: ", ", ")
+	return sc.Finish()
 }
 
-func (p *kyvernoUpdateRequestGuardCheck) urAge(u *unstructured.Unstructured,
-	now time.Time, seen map[string]bool) time.Duration {
+func (p *kyvernoUpdateRequestGuardCheck) urAge(sc *probefw.SweepContext, u *unstructured.Unstructured,
+	now time.Time) time.Duration {
 
 	if ts := u.GetCreationTimestamp().Time; !ts.IsZero() {
 		if d := now.Sub(ts); d >= 0 {
@@ -246,8 +235,8 @@ func (p *kyvernoUpdateRequestGuardCheck) urAge(u *unstructured.Unstructured,
 		return 0
 	}
 	key := u.GetNamespace() + "/" + u.GetName()
-	seen[key] = true
-	first, tracked := p.firstSeen.Observe(key, now)
+	sc.TrackFirstSeen(key)
+	first, tracked := sc.Check.FirstSeen().Observe(key, now)
 	if !tracked {
 		return 0
 	}
@@ -275,7 +264,7 @@ func (p *kyvernoUpdateRequestGuardCheck) isGCEligible(u *unstructured.Unstructur
 }
 
 func (p *kyvernoUpdateRequestGuardCheck) gcStaleUpdateRequests(ctx context.Context,
-	log logr.Logger, gvr schema.GroupVersionResource,
+	d *probefw.Deps, log logr.Logger, gvr schema.GroupVersionResource,
 	candidates []kyvernoURGCCandidate) {
 
 	if len(candidates) == 0 {
@@ -295,17 +284,17 @@ func (p *kyvernoUpdateRequestGuardCheck) gcStaleUpdateRequests(ctx context.Conte
 	}
 
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameKyvernoUpdateRequestGuard)
-	now := p.Now()
+	now := d.Now()
 	deleted := 0
 	for _, c := range candidates {
 		executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
-			CS:     p.CS,
+			CS:     d.CS,
 			Obj:    c.uid,
 			Action: "gc-kyverno-updaterequest",
 			Now:    now,
-			Policy: p.Policy,
+			Policy: d.Policy,
 		}, func(dctx context.Context) error {
-			return p.Dyn.Resource(gvr).Namespace(c.ns).Delete(dctx, c.name,
+			return d.Dyn.Resource(gvr).Namespace(c.ns).Delete(dctx, c.name,
 				kube.UIDDeleteOptions(c.uid.GetUID(), ""))
 		})
 		switch {
@@ -315,13 +304,13 @@ func (p *kyvernoUpdateRequestGuardCheck) gcStaleUpdateRequests(ctx context.Conte
 			log.Info("WARN: kyverno updaterequest GC delete forbidden (RBAC)",
 				"updaterequest", c.ns+"/"+c.name)
 			if deleted > 0 {
-				p.InvalidateUnstructuredGVR(ctx, gvr)
+				d.InvalidateUnstructuredGVR(ctx, gvr)
 				log.Info("ACTION: GC'd stale Failed/Completed Kyverno UpdateRequests",
 					"deleted", deleted)
 			}
 			return
 		case err != nil:
-			p.IncError(ctx)
+			d.IncError(ctx)
 			log.Error(err, "kyverno updaterequest GC delete failed",
 				"updaterequest", c.ns+"/"+c.name)
 			continue
@@ -333,18 +322,18 @@ func (p *kyvernoUpdateRequestGuardCheck) gcStaleUpdateRequests(ctx context.Conte
 	}
 
 	if deleted > 0 {
-		p.InvalidateUnstructuredGVR(ctx, gvr)
+		d.InvalidateUnstructuredGVR(ctx, gvr)
 		log.Info("ACTION: GC'd stale Failed/Completed Kyverno UpdateRequests",
 			"deleted", deleted)
 	}
 }
 
 func (p *kyvernoUpdateRequestGuardCheck) bounceBackgroundController(ctx context.Context,
-	log logr.Logger, now time.Time, rep *probefw.SweepReport) {
+	d *probefw.Deps, log logr.Logger, now time.Time, rep *probefw.SweepReport) {
 
-	pods, err := p.AllPods(ctx)
+	pods, err := d.AllPods(ctx)
 	if err != nil {
-		p.IncError(ctx)
+		d.IncError(ctx)
 		log.Info("WARN: list pods failed — kyverno-background-controller bounce deferred",
 			"error", err)
 		return
@@ -361,39 +350,39 @@ func (p *kyvernoUpdateRequestGuardCheck) bounceBackgroundController(ctx context.
 
 	targetKey := target.Namespace + "/" + kyvernoBGPodPrefix
 	healKey := probefw.SelfHealKey(CheckNameKyvernoUpdateRequestGuard, targetKey)
-	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: healKey, Cooldown: kyvernoURBounceCooldown, Now: now})
+	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Heals: &d.Heals, Key: healKey, Cooldown: kyvernoURBounceCooldown, Now: now})
 	switch {
 	case unverifiable:
-		p.IncError(ctx)
+		d.IncError(ctx)
 		return
 	case !proceed:
 		return
 	}
 
-	if allowed, reason := p.TryAcquireTarget(ctx, CheckNameKyvernoUpdateRequestGuard, targetKey, now); !allowed {
-		p.RefundGrant(ctx, now)
+	if allowed, reason := d.TryAcquireTarget(ctx, CheckNameKyvernoUpdateRequestGuard, targetKey, now); !allowed {
+		d.RefundGrant(ctx, now)
 		log.Info("DEFER: kyverno-background-controller target circuit open",
 			"target", targetKey, "reason", reason)
 		return
 	}
-	deleted, delErr := heal.DeletePod(ctx, p.CS, &p.Heals, healKey, target, now)
+	deleted, delErr := heal.DeletePod(ctx, d.CS, &d.Heals, healKey, target, now)
 	if delErr != nil {
 		if apierrors.IsNotFound(delErr) || apierrors.IsForbidden(delErr) || apierrors.IsConflict(delErr) {
-			p.RefundTarget(ctx, CheckNameKyvernoUpdateRequestGuard, targetKey, now)
-			p.RefundGrant(ctx, now)
+			d.RefundTarget(ctx, CheckNameKyvernoUpdateRequestGuard, targetKey, now)
+			d.RefundGrant(ctx, now)
 			return
 		}
-		p.IncError(ctx)
+		d.IncError(ctx)
 		log.Error(delErr, "kyverno-background-controller pod delete failed",
 			"pod", target.Namespace+"/"+target.Name)
 		return
 	}
 	if !deleted {
-		p.RefundTarget(ctx, CheckNameKyvernoUpdateRequestGuard, targetKey, now)
-		p.RefundGrant(ctx, now)
+		d.RefundTarget(ctx, CheckNameKyvernoUpdateRequestGuard, targetKey, now)
+		d.RefundGrant(ctx, now)
 		return
 	}
-	p.Census.MarkPodDeleted(target.UID)
+	d.Census.MarkPodDeleted(target.UID)
 	if p.bouncedTargets == nil {
 		p.bouncedTargets = map[string]bool{}
 	}
@@ -405,12 +394,11 @@ func (p *kyvernoUpdateRequestGuardCheck) bounceBackgroundController(ctx context.
 }
 
 func (p *kyvernoUpdateRequestGuardCheck) emitKyvernoUREvent(ctx context.Context,
-	log logr.Logger, ns string, findings []string, now time.Time) {
+	sc *probefw.SweepContext, ns string, findings []string, now time.Time) {
 
 	ck := probefw.SelfHealKey(CheckNameKyvernoUpdateRequestGuard, "event/"+ns)
-	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventCooldown, kyvernoUREventCooldown, kyvernoURMaxEventsSweep, cmp.Or(p.Name, CheckNameKyvernoUpdateRequestGuard), now)
-	em.OnError = func() { p.IncError(ctx) }
-	em.Emit(ctx, ck, k8sevents.WarningEvent{
+	sc.Events.OnError = func() { sc.Deps.IncError(ctx) }
+	sc.Events.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      k8sevents.TruncatedEventName("kyverno-updaterequest-stuck", ns, now),
 		Namespace: metav1.NamespaceDefault,
 		Regarding: corev1.ObjectReference{

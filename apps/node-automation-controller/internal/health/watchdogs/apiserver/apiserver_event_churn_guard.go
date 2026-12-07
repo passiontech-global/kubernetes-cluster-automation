@@ -34,7 +34,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -109,18 +108,25 @@ type apiserverEventChurnGuardCheck struct {
 
 	flooderEmitted    state.GaugeLedger[string]
 	writeEmitted      state.GaugeLedger[string]
-	eventCooldown     state.CooldownSet
 	eventCountHistory map[types.UID][]eventCountSample
 }
 
 // NewAPIServerEventChurnGuard constructs the apiserver-event-churn-guard check,
 // resolving env knobs once at construction.
 func NewAPIServerEventChurnGuard(d *probefw.Deps) probefw.Check {
-	return &apiserverEventChurnGuardCheck{
+	c := &apiserverEventChurnGuardCheck{
 		Deps:           d,
 		gcEnabled:      envx.Gate("NODE_AUTOMATION_EVENT_STORM_GC_ENABLED", true),
 		totalThreshold: eventChurnTotalThreshold,
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameAPIServerEventChurnGuard,
+		WhyPrefix:     "apiserver event churn: ",
+		JoinSep:       ", ",
+		EventCooldown: eventChurnEventCooldown,
+		EventMaxSweep: 20,
+		Run:           c.run,
+	})
 }
 
 type eventFlooderGroup struct {
@@ -131,27 +137,27 @@ type eventFlooderGroup struct {
 	recentHits      int
 }
 
-func (p *apiserverEventChurnGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
-	p.eventCooldown.PruneExpired(now, eventChurnEventCooldown)
+func (p *apiserverEventChurnGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
+	sc.Check.EventCooldown().PruneExpired(now, eventChurnEventCooldown)
 
 	threshold := p.totalThreshold
 	if threshold <= 0 {
 		threshold = eventChurnTotalThreshold
 	}
 
-	var rep probefw.SweepReport
+	rep := &sc.Report
 	var flooderRep probefw.SweepReport
 	var writeRep probefw.SweepReport
 
 	events, eventsErr := p.AllEvents(ctx)
 	if eventsErr != nil {
-		flooderRep.CarryLedgerTo(&p.flooderEmitted, "event list error", &rep, nil)
+		flooderRep.CarryLedgerTo(&p.flooderEmitted, "event list error", rep, nil)
 		rep.InfraErr(fmt.Errorf("list cluster events: %w", eventsErr))
 	} else {
 		eventChurnTotalGauge.Set(float64(len(events)))
-		p.evaluateEventFlooders(log, events, threshold, now, &flooderRep, &rep)
+		p.evaluateEventFlooders(log, events, threshold, now, &flooderRep, rep)
 	}
 	flooderRep.Close(&p.flooderEmitted, eventChurnFlooderGauge.DeleteLabelValues)
 
@@ -160,30 +166,24 @@ func (p *apiserverEventChurnGuardCheck) Run(ctx context.Context) probefw.Result 
 	case !runWriteProm && gateErr != nil:
 		log.V(1).Info("apiserver-event-churn-guard: PromQL write-churn query unavailable",
 			"error", gateErr)
-		writeRep.CarryLedgerTo(&p.writeEmitted, "prometheus unavailable", &rep, nil)
+		writeRep.CarryLedgerTo(&p.writeEmitted, "prometheus unavailable", rep, nil)
 	case !runWriteProm:
 		log.V(1).Info("apiserver-event-churn-guard: hosted control plane without apiserver metrics — skipping write-churn query")
 	default:
-		sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+		sw := sc.PromSweep(ctx, probefw.PromSweepOpts{
 			Queries: []probefw.PromSweepQuery{{Name: "event_write_churn", Query: eventChurnWriteQuery}},
 		})
 		if !sw.OK() {
 			log.V(1).Info("apiserver-event-churn-guard: PromQL write-churn query unavailable",
 				"error", sw.Err)
-			writeRep.CarryLedgerTo(&p.writeEmitted, "prometheus unavailable", &rep, nil)
+			writeRep.CarryLedgerTo(&p.writeEmitted, "prometheus unavailable", rep, nil)
 		} else {
 			for _, s := range sw.At(0).Samples {
 				if s.Value < eventChurnWriteRateThreshold {
 					continue
 				}
-				res := s.Label("resource")
-				if res == "" {
-					res = "-"
-				}
-				client := s.Label("client")
-				if client == "" {
-					client = "-"
-				}
+				res := cmp.Or(s.Label("resource"), "-")
+				client := cmp.Or(s.Label("client"), "-")
 				key := res + "|" + client
 				writeRep.Set(eventChurnWriteChurnGauge, s.Value, key, []string{res, client})
 				rep.Find(fmt.Sprintf("write churn %s (%s) %.1f/s", res, client, s.Value))
@@ -193,14 +193,14 @@ func (p *apiserverEventChurnGuardCheck) Run(ctx context.Context) probefw.Result 
 	writeRep.Close(&p.writeEmitted, eventChurnWriteChurnGauge.DeleteLabelValues)
 
 	if eventsErr == nil && p.gcEnabled && len(events) > threshold {
-		p.gcStaleEvents(ctx, log, events, now, &rep)
+		p.gcStaleEvents(ctx, log, events, now, rep)
 	}
 
 	if eventsErr == nil {
-		p.emitEventChurnEvent(ctx, log, rep.Findings(), now)
+		p.emitEventChurnEvent(ctx, sc.Events, rep.Findings(), now)
 	}
 
-	return rep.Verdict("apiserver event churn: ", ", ")
+	return sc.Finish()
 }
 
 func (p *apiserverEventChurnGuardCheck) evaluateEventFlooders(log logr.Logger, events []corev1.Event,
@@ -439,9 +439,9 @@ gcLoop:
 }
 
 func (p *apiserverEventChurnGuardCheck) emitEventChurnEvent(ctx context.Context,
-	log logr.Logger, findings []string, now time.Time) {
+	em *k8sevents.EventEmitter, findings []string, now time.Time) {
 
-	if len(findings) == 0 {
+	if len(findings) == 0 || em == nil {
 		return
 	}
 	ck := probefw.SelfHealKey(CheckNameAPIServerEventChurnGuard, "event")
@@ -449,7 +449,6 @@ func (p *apiserverEventChurnGuardCheck) emitEventChurnEvent(ctx context.Context,
 	if len(msg) > 1024 {
 		msg = msg[:1021] + "..."
 	}
-	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventCooldown, eventChurnEventCooldown, 20, p.Name, now)
 	em.OnError = func() { p.IncError(ctx) }
 	em.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      "apiserver-event-churn-" + now.Format("20060102-150405"),
@@ -462,16 +461,6 @@ func (p *apiserverEventChurnGuardCheck) emitEventChurnEvent(ctx context.Context,
 		Reason: eventChurnEventReason,
 		Note:   msg,
 	})
-}
-
-func eventTotalHits(e *corev1.Event) int {
-	if e.Count > 0 {
-		return int(e.Count)
-	}
-	if e.Series != nil && e.Series.Count > 0 {
-		return int(e.Series.Count)
-	}
-	return 1
 }
 
 func eventFirstTime(e *corev1.Event) time.Time {
@@ -493,7 +482,7 @@ func (p *apiserverEventChurnGuardCheck) recentEventHits(e *corev1.Event, now tim
 	if d := now.Sub(last); d < 0 || d > eventChurnRecentWindow {
 		return 0
 	}
-	hits := eventTotalHits(e)
+	hits := k8sevents.CompactedEventCount(e)
 	first := eventFirstTime(e)
 	winStart := now.Add(-eventChurnRecentWindow)
 

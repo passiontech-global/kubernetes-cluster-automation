@@ -27,6 +27,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
@@ -405,6 +406,7 @@ func (c *HCPGuardianCheck) scanHCPLogs(
 	targets []logScanTarget,
 	now time.Time,
 	unhealthyRep *probefw.SweepReport,
+	unhealthyEmitted *state.GaugeLedger[string],
 	emitter *k8sevents.EventEmitter,
 ) {
 	pods := make([]*corev1.Pod, len(targets))
@@ -473,7 +475,7 @@ func (c *HCPGuardianCheck) scanHCPLogs(
 		tgt := targets[i]
 		if scan.Err != nil {
 			log.V(1).Info("k0smotron HCP log scan inconclusive", "cluster", tgt.clusterKey, "pod", tgt.pod.Name, "error", scan.Err)
-			unhealthyRep.CarryLedgerWhere(&c.unhealthyEmitted, CheckNameHCPGuardian, func(_ string, lv []string) bool {
+			unhealthyRep.CarryLedgerWhere(unhealthyEmitted, CheckNameHCPGuardian, func(_ string, lv []string) bool {
 				return len(lv) >= 3 && lv[0] == tgt.clusterKey && lv[1] == tgt.pod.Name &&
 					(lv[2] == reasonCCMLeaseLoss || lv[2] == reasonKineTTL)
 			})

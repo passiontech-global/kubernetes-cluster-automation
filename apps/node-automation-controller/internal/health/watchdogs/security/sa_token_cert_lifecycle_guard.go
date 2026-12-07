@@ -34,7 +34,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -90,46 +89,47 @@ type saTokenCertFinding struct {
 }
 
 type saTokenCertGuardCheck struct {
-	*probefw.Deps
-
 	bounceEnabled bool
 	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
 }
 
 // NewSATokenCertLifecycleGuardCheck constructs the sa-token-cert-lifecycle-guard check,
 // resolving NODE_AUTOMATION_SA_TOKEN_BOUNCE_ENABLED once at construction.
 func NewSATokenCertLifecycleGuardCheck(d *probefw.Deps) probefw.Check {
-	return &saTokenCertGuardCheck{
-		Deps:          d,
+	c := &saTokenCertGuardCheck{
 		bounceEnabled: envx.Gate(saTokenCertBounceEnv, false),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameSATokenCertLifecycleGuard,
+		Gauge:         saTokenCertIssueGauge,
+		WhyPrefix:     "sa token/cert lifecycle issues: ",
+		EventCooldown: saTokenCertEventCooldown,
+		EventMaxSweep: saTokenCertMaxEventsSweep,
+		Run:           c.run,
+	})
 }
 
-func (c *saTokenCertGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, saTokenCertEventCooldown, saTokenCertMaxEventsSweep, cmp.Or(c.Name, CheckNameSATokenCertLifecycleGuard), now)
+func (c *saTokenCertGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
 
-	var rep probefw.SweepReport
 	var findings []saTokenCertFinding
 	liveFirstSeen := map[string]bool{}
 
 	pcrOK := true
-	if c.Dyn != nil {
-		pcrFindings, pcrForbidden, pcrErr := c.scanPodCertificateRequests(ctx, log, now, liveFirstSeen)
+	if sc.Deps.Dyn != nil {
+		pcrFindings, pcrForbidden, pcrErr := c.scanPodCertificateRequests(ctx, sc.Deps, log, now, liveFirstSeen)
 		if pcrErr != nil || pcrForbidden {
 			pcrOK = false
 			why := "podcertificaterequest scan error"
 			if pcrForbidden {
 				why = "podcertificaterequest list forbidden (403)"
 			}
-			rep.CarryLedgerWhere(&c.emitted, why, func(_ string, lv []string) bool {
+			sc.CarryLedgerWhere(why, func(_ string, lv []string) bool {
 				return len(lv) > 2 && (lv[2] == saTokenCertReasonPCRPending || lv[2] == saTokenCertReasonPCRDenied)
 			})
 			if pcrErr != nil {
-				rep.InfraErr(pcrErr)
+				sc.Report.InfraErr(pcrErr)
 			}
 		} else {
 			findings = append(findings, pcrFindings...)
@@ -138,27 +138,25 @@ func (c *saTokenCertGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	var promOK bool
 	var affectedSAs []types.NamespacedName
-	runSA401, gateErr := c.ShouldRunAPIServerPromQL(ctx)
+	runSA401, gateErr := sc.Deps.ShouldRunAPIServerPromQL(ctx)
 	switch {
 	case !runSA401 && errors.Is(gateErr, probefw.ErrNoPromEndpoint):
-		rep.CarryLedgerWhere(&c.emitted, "prometheus unconfigured", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("prometheus unconfigured", func(_ string, lv []string) bool {
 			return len(lv) > 2 && lv[2] == saTokenCertReason401Trap
 		})
 		log.V(1).Info("sa-token-cert-lifecycle-guard: prometheus endpoint not configured — skipping 401 query")
 	case !runSA401 && gateErr != nil:
-		rep.CarryLedgerWhere(&c.emitted, "prometheus unavailable", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("prometheus unavailable", func(_ string, lv []string) bool {
 			return len(lv) > 2 && lv[2] == saTokenCertReason401Trap
 		})
-		rep.InfraErr(gateErr)
+		sc.Report.InfraErr(gateErr)
 		log.V(1).Info("sa-token-cert-lifecycle-guard: prometheus query unavailable", "error", gateErr)
 	case !runSA401:
 		promOK = true
 		log.V(1).Info("sa-token-cert-lifecycle-guard: hosted control plane without apiserver metrics — skipping 401 query")
 	default:
-		sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+		sw := sc.PromSweepManaged(ctx, probefw.PromSweepOpts{
 			Queries: []probefw.PromSweepQuery{{Name: "sa_401", Query: saTokenCert401PromQueryString}},
-			Report:  &rep,
-			Ledger:  &c.emitted,
 			CarryPred: func(_ string, lv []string) bool {
 				return len(lv) > 2 && lv[2] == saTokenCertReason401Trap
 			},
@@ -202,27 +200,27 @@ func (c *saTokenCertGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	for _, f := range findings {
 		tupleKey := f.ns + "/" + f.name + "/" + f.reason
-		rep.Emit(saTokenCertIssueGauge, tupleKey, []string{f.ns, f.name, f.reason}, f.detail)
-		if !em.Capped() {
-			c.emitWarning(ctx, em, f)
+		sc.Emit(tupleKey, []string{f.ns, f.name, f.reason}, f.detail)
+		if !sc.Events.Capped() {
+			c.emitWarning(ctx, sc.Events, f)
 		}
 	}
 
 	if len(affectedSAs) > 0 {
-		c.maybeBounceAffectedPod(ctx, log, now, affectedSAs)
+		c.maybeBounceAffectedPod(ctx, sc.Deps, log, now, affectedSAs)
 	}
 
-	return rep.Result(&c.emitted, saTokenCertIssueGauge.DeleteLabelValues,
-		"sa token/cert lifecycle issues: ", ", ")
+	return sc.Finish()
 }
 
 func (c *saTokenCertGuardCheck) scanPodCertificateRequests(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	liveFirstSeen map[string]bool,
 ) ([]saTokenCertFinding, bool, error) {
-	items, gvr, err := kube.ListFirstGVR(ctx, saTokenCertPCRGVRs, c.SafeAllUnstructured)
+	items, gvr, err := kube.ListFirstGVR(ctx, saTokenCertPCRGVRs, d.SafeAllUnstructured)
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
 			return nil, false, nil
@@ -384,11 +382,12 @@ func (c *saTokenCertGuardCheck) emitWarning(
 
 func (c *saTokenCertGuardCheck) maybeBounceAffectedPod(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	affected []types.NamespacedName,
 ) {
-	pods, err := c.AllPods(ctx)
+	pods, err := d.AllPods(ctx)
 	if err != nil {
 		log.Info("WARN: list pods failed — sa-token-401 bounce deferred", "error", err)
 		return
@@ -448,7 +447,7 @@ func (c *saTokenCertGuardCheck) maybeBounceAffectedPod(
 	for _, pod := range candidates {
 		targetKey := kube.PodControllerKey(pod)
 		selfHealKey := probefw.SelfHealKey(CheckNameSATokenCertLifecycleGuard, targetKey)
-		outcome := c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+		outcome := d.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
 			Check:            CheckNameSATokenCertLifecycleGuard,
 			HealKey:          selfHealKey,
 			TargetKey:        targetKey,

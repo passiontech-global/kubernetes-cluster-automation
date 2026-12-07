@@ -37,11 +37,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -121,18 +118,25 @@ func init() {
 type otelColGuardCheck struct {
 	*probefw.Deps
 
-	healEnabled   bool
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
-	oomBaselines  map[string]*probefw.ContainerTerminationBaseline
+	healEnabled  bool
+	oomBaselines map[string]*probefw.ContainerTerminationBaseline
 }
 
 // NewOTelCollectorPipelineGuardCheck constructs the otel-collector-pipeline-guard check.
 func NewOTelCollectorPipelineGuardCheck(d *probefw.Deps) probefw.Check {
-	return &otelColGuardCheck{
+	c := &otelColGuardCheck{
 		Deps:        d,
 		healEnabled: envx.Gate(otelColHealEnv, true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameOTelCollectorPipelineGuard,
+		Gauge:         otelColDegradedGauge,
+		WhyPrefix:     "otel collector degraded: ",
+		JoinSep:       ", ",
+		EventCooldown: otelColEventCooldown,
+		EventMaxSweep: otelColMaxEventsSweep,
+		Run:           c.run,
+	})
 }
 
 type otelColFinding struct {
@@ -147,15 +151,14 @@ type otelColFinding struct {
 	pod      *corev1.Pod
 }
 
-func (c *otelColGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, otelColEventCooldown)
+func (c *otelColGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
+	sc.Check.EventCooldown().PruneExpired(now, otelColEventCooldown)
 
-	var rep probefw.SweepReport
 	crs, _, blocked := c.ListOptionalCRD(ctx, log, otelColGVR, probefw.OptionalCRDOpts{
 		Kind:       "OpenTelemetryCollector",
-		SummaryRep: &rep,
+		SummaryRep: &sc.Report,
 	})
 	crListOK := !blocked
 
@@ -163,14 +166,9 @@ func (c *otelColGuardCheck) Run(ctx context.Context) probefw.Result {
 	if podsErr != nil {
 		if apierrors.IsForbidden(podsErr) {
 			log.V(1).Info("Pod list skipped (403) in otel-collector-pipeline-guard", "error", podsErr)
-			rep.CarryLedger(&c.emitted, "pod list forbidden (403)")
-			return rep.Result(&c.emitted, otelColDegradedGauge.DeleteLabelValues,
-				"otel collector degraded: ", ", ")
+			return sc.CarryFinish("pod list forbidden (403)")
 		}
-		rep.CarryLedger(&c.emitted, "pod list error")
-		rep.InfraErr(fmt.Errorf("list pods: %w", podsErr))
-		return rep.Result(&c.emitted, otelColDegradedGauge.DeleteLabelValues,
-			"otel collector degraded: ", ", ")
+		return sc.CarryInfraFinish("pod list error", fmt.Errorf("list pods: %w", podsErr))
 	}
 
 	var otelPods []*corev1.Pod
@@ -185,10 +183,9 @@ func (c *otelColGuardCheck) Run(ctx context.Context) probefw.Result {
 	if len(crs) == 0 && len(otelPods) == 0 {
 		probefw.PruneTerminationBaselines(c.oomBaselines, nil)
 		if !crListOK {
-			rep.CarryLedger(&c.emitted, "opentelemetrycollector list error")
+			sc.CarryLedger("opentelemetrycollector list error")
 		}
-		return rep.Result(&c.emitted, otelColDegradedGauge.DeleteLabelValues,
-			"otel collector degraded: ", ", ")
+		return sc.Finish()
 	}
 
 	var findings []otelColFinding
@@ -209,10 +206,8 @@ func (c *otelColGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 	probefw.PruneTerminationBaselines(c.oomBaselines, liveOOMKeys)
 
-	promRes := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+	promRes := sc.PromSweepManaged(ctx, probefw.PromSweepOpts{
 		Queries: otelColPromQueries,
-		Report:  &rep,
-		Ledger:  &c.emitted,
 		CarryPred: func(_ string, lv []string) bool {
 			return len(lv) >= 3 && otelColIsPromReason(lv[2])
 		},
@@ -245,20 +240,17 @@ func (c *otelColGuardCheck) Run(ctx context.Context) probefw.Result {
 		return cmp.Compare(a.reason, b.reason)
 	})
 
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, otelColEventCooldown,
-		otelColMaxEventsSweep, cmp.Or(c.Name, CheckNameOTelCollectorPipelineGuard), now)
 	for _, f := range deduped {
 		tk := f.ns + "/" + f.workload + "/" + f.reason
-		rep.Emit(otelColDegradedGauge, tk, []string{f.ns, f.workload, f.reason}, f.detail)
-		c.emitWarning(ctx, em, f)
+		sc.Emit(tk, []string{f.ns, f.workload, f.reason}, f.detail)
+		c.emitWarning(ctx, sc.Events, f)
 	}
 
 	if c.healEnabled && len(deduped) > 0 {
 		c.healDegradedPods(ctx, log, now, allPods, otelPods, podsByWorkload, deduped, promRes)
 	}
 
-	return rep.Result(&c.emitted, otelColDegradedGauge.DeleteLabelValues,
-		"otel collector degraded: ", ", ")
+	return sc.Finish()
 }
 
 func otelColIsCollectorPod(pod *corev1.Pod) bool {

@@ -84,18 +84,18 @@ func TestCftOwnsGatewayObject(t *testing.T) {
 func TestCftOwnsRouteParent(t *testing.T) {
 	// Parent resolves to a cloudflare-tunnel-class Gateway → owned.
 	p := newGatewayClassAwareProber()
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	putGateway(t, p.Dyn, gwFixture("apps", "gw-cft", cftGatewayClassName, 1))
-	if !cftOwnsRouteParent(t.Context(), chk,
+	if !cftOwnsRouteParent(t.Context(), chk.operatorWorkqueueCheck,
 		routeFixture("apps", "r", 1, []any{map[string]any{"name": "gw-cft"}})) {
 		t.Fatal("route attached to a cloudflare-tunnel Gateway must be owned by the cft row")
 	}
 
 	// Parent resolves to a foreign-class Gateway → proven foreign.
 	p = newGatewayClassAwareProber()
-	chk = NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk = newOpWorkqueueTestHarness(p)
 	putGateway(t, p.Dyn, gwFixture("apps", "gw-cilium", "cilium", 1))
-	if cftOwnsRouteParent(t.Context(), chk,
+	if cftOwnsRouteParent(t.Context(), chk.operatorWorkqueueCheck,
 		routeFixture("apps", "r", 1, []any{map[string]any{"name": "gw-cilium"}})) {
 		t.Fatal("route attached to a cilium-class Gateway must NOT be owned by the cft row")
 	}
@@ -103,14 +103,14 @@ func TestCftOwnsRouteParent(t *testing.T) {
 	// ParentRef names a Gateway that does not exist — orphan route,
 	// no gateway controller will ever write status.parents → dropped.
 	p = newGatewayClassAwareProber()
-	chk = NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
-	if cftOwnsRouteParent(t.Context(), chk,
+	chk = newOpWorkqueueTestHarness(p)
+	if cftOwnsRouteParent(t.Context(), chk.operatorWorkqueueCheck,
 		routeFixture("apps", "r", 1, []any{map[string]any{"name": "missing-gw"}})) {
 		t.Fatal("unresolvable parent Gateway must drop the orphan route")
 	}
 
 	// No parentRefs at all → nothing to attribute → kept.
-	if !cftOwnsRouteParent(t.Context(), chk,
+	if !cftOwnsRouteParent(t.Context(), chk.operatorWorkqueueCheck,
 		routeFixture("apps", "r", 1, nil)) {
 		t.Fatal("route without parentRefs must keep the route")
 	}
@@ -118,9 +118,9 @@ func TestCftOwnsRouteParent(t *testing.T) {
 	// A parentRef may point across namespaces — the ref's own
 	// namespace field is honored over the route's.
 	p = newGatewayClassAwareProber()
-	chk = NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk = newOpWorkqueueTestHarness(p)
 	putGateway(t, p.Dyn, gwFixture("infra", "gw-cft", cftGatewayClassName, 1))
-	if !cftOwnsRouteParent(t.Context(), chk,
+	if !cftOwnsRouteParent(t.Context(), chk.operatorWorkqueueCheck,
 		routeFixture("apps", "r", 1,
 			[]any{map[string]any{"name": "gw-cft", "namespace": "infra"}})) {
 		t.Fatal("cross-namespace cloudflare-tunnel parent must keep the route")
@@ -129,10 +129,10 @@ func TestCftOwnsRouteParent(t *testing.T) {
 	// Mixed parents — a foreign parent resolved first must not
 	// short-circuit: one cft parent anywhere wins ownership.
 	p = newGatewayClassAwareProber()
-	chk = NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk = newOpWorkqueueTestHarness(p)
 	putGateway(t, p.Dyn, gwFixture("apps", "gw-cilium", "cilium", 1))
 	putGateway(t, p.Dyn, gwFixture("apps", "gw-cft", cftGatewayClassName, 1))
-	if !cftOwnsRouteParent(t.Context(), chk,
+	if !cftOwnsRouteParent(t.Context(), chk.operatorWorkqueueCheck,
 		routeFixture("apps", "r", 1, []any{
 			map[string]any{"name": "gw-cilium"},
 			map[string]any{"name": "gw-cft"},
@@ -142,7 +142,7 @@ func TestCftOwnsRouteParent(t *testing.T) {
 
 	// Non-Gateway parent kinds (kind/group filters) are skipped
 	// entirely — a Service-only parentRef proves nothing → kept.
-	if !cftOwnsRouteParent(t.Context(), chk,
+	if !cftOwnsRouteParent(t.Context(), chk.operatorWorkqueueCheck,
 		routeFixture("apps", "r", 1, []any{
 			map[string]any{"name": "backend", "kind": "Service"},
 			map[string]any{"name": "other", "group": "example.io"},
@@ -175,7 +175,7 @@ func TestOperatorFirstSeenKeyedPerReason(t *testing.T) {
 	}, "status", "conditions")
 
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(never, staleCond, healthy))
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	var certTarget operatorTarget
 	for _, op := range operatorTargets {
 		if op.name == "cert-manager" {
@@ -185,7 +185,7 @@ func TestOperatorFirstSeenKeyedPerReason(t *testing.T) {
 	}
 	var rep probefw.SweepReport
 	scan := chk.scanOperatorResources(probefw.WithSweepSnapshot(t.Context()),
-		logf.FromContext(t.Context()), certTarget, base, &rep)
+		logf.FromContext(t.Context()), certTarget, base, &rep, chk.FirstSeen())
 	if !scan.live["cert-manager/certificates/apps/tls-never/"+opReasonNoConditions] {
 		t.Fatalf("never-reconciled Certificate not judged live under %q: %v", opReasonNoConditions, scan.live)
 	}
@@ -220,7 +220,7 @@ func TestExternalSecretV1Beta1SkippedWhenV1Present(t *testing.T) {
 	}, "status", "conditions")
 	dyn := &limitRecordingDyn{Interface: probetest.OpDyn(v1Stuck, v1Healthy)}
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	var esTarget operatorTarget
 	for _, op := range operatorTargets {
 		if op.name == "external-secrets" {
@@ -230,7 +230,7 @@ func TestExternalSecretV1Beta1SkippedWhenV1Present(t *testing.T) {
 	}
 	var rep probefw.SweepReport
 	scan := chk.scanOperatorResources(probefw.WithSweepSnapshot(t.Context()),
-		logf.FromContext(t.Context()), esTarget, base, &rep)
+		logf.FromContext(t.Context()), esTarget, base, &rep, chk.FirstSeen())
 	for _, gvr := range dyn.listGvrs {
 		if gvr == k8smeta.GVRExternalSecretV1Beta1 {
 			t.Fatal("v1beta1 externalsecrets listed although v1 objects are present")
@@ -252,7 +252,7 @@ func TestExternalSecretV1Beta1ScannedWhenV1Empty(t *testing.T) {
 	v1beta1 := probetest.UnstructuredObj("external-secrets.io/v1beta1", "ExternalSecret",
 		"apps", "legacy-es", 5, 0)
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(v1beta1))
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	var esTarget operatorTarget
 	for _, op := range operatorTargets {
 		if op.name == "external-secrets" {
@@ -262,7 +262,7 @@ func TestExternalSecretV1Beta1ScannedWhenV1Empty(t *testing.T) {
 	}
 	var rep probefw.SweepReport
 	scan := chk.scanOperatorResources(probefw.WithSweepSnapshot(t.Context()),
-		logf.FromContext(t.Context()), esTarget, base, &rep)
+		logf.FromContext(t.Context()), esTarget, base, &rep, chk.FirstSeen())
 	if !scan.live["external-secrets/externalsecrets/apps/legacy-es/"+opReasonNoConditions] {
 		t.Fatalf("v1beta1-only cluster must still produce live stuck key under %q: %v",
 			opReasonNoConditions, scan.live)

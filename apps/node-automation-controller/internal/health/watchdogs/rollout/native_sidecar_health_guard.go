@@ -33,7 +33,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -88,44 +87,38 @@ type nativeSidecarFinding struct {
 }
 
 type nativeSidecarHealthGuardCheck struct {
-	*probefw.Deps
-
 	healEnabled bool
 
-	wedgeSince    state.FirstSeenLedger
-	termSince     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
-	baselines     map[string]*probefw.ContainerTerminationBaseline
-	origLimits    map[string]resource.Quantity
+	wedgeSince state.FirstSeenLedger
+	termSince  state.FirstSeenLedger
+	baselines  map[string]*probefw.ContainerTerminationBaseline
+	origLimits map[string]resource.Quantity
 }
 
 // NewNativeSidecarHealthGuardCheck constructs the native-sidecar-health-guard
 // check, resolving NODE_AUTOMATION_NATIVE_SIDECAR_HEAL_ENABLED once at startup.
 func NewNativeSidecarHealthGuardCheck(d *probefw.Deps) probefw.Check {
-	return &nativeSidecarHealthGuardCheck{
-		Deps:        d,
+	c := &nativeSidecarHealthGuardCheck{
 		healEnabled: envx.Gate(nativeSidecarHealEnv, false),
 		baselines:   map[string]*probefw.ContainerTerminationBaseline{},
 		origLimits:  map[string]resource.Quantity{},
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameNativeSidecarHealthGuard,
+		Gauge:         nativeSidecarUnhealthyGauge,
+		WhyPrefix:     "native sidecar unhealthy: ",
+		EventCooldown: nativeSidecarEventCooldown,
+		EventMaxSweep: nativeSidecarMaxEvents,
+		Run:           c.run,
+	})
 }
 
-func (c *nativeSidecarHealthGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, nativeSidecarEventCooldown, nativeSidecarMaxEvents, cmp.Or(c.Name, CheckNameNativeSidecarHealthGuard), now)
-
-	pods, err := c.AllPods(ctx)
+func (c *nativeSidecarHealthGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	pods, err := sc.Deps.AllPods(ctx)
 	if err != nil {
-		var rep probefw.SweepReport
-		rep.CarryLedger(&c.emitted, "pod list error")
-		rep.InfraErr(fmt.Errorf("list pods: %w", err))
-		return rep.Result(&c.emitted, nativeSidecarUnhealthyGauge.DeleteLabelValues,
-			"native sidecar unhealthy: ", ", ")
+		return sc.CarryInfraFinish("pod list error", fmt.Errorf("list pods: %w", err))
 	}
 
-	var rep probefw.SweepReport
 	var findings []nativeSidecarFinding
 	emittedTuples := map[string]bool{}
 	liveBaselines := map[string]bool{}
@@ -139,13 +132,13 @@ func (c *nativeSidecarHealthGuardCheck) Run(ctx context.Context) probefw.Result 
 			continue
 		}
 		workload := nativeSidecarWorkloadName(pod)
-		podFindings := c.inspectPod(pod, workload, sidecarSpecs, now, liveBaselines, liveWedge, liveTerm, log)
+		podFindings := c.inspectPod(pod, workload, sidecarSpecs, sc.Now, liveBaselines, liveWedge, liveTerm, sc.Log)
 		for _, f := range podFindings {
 			findings = append(findings, f)
 			tupleKey := f.pod.Namespace + "/" + f.workload + "/" + f.sidecar + "/" + f.reason
 			if !emittedTuples[tupleKey] {
 				emittedTuples[tupleKey] = true
-				rep.Emit(nativeSidecarUnhealthyGauge, tupleKey,
+				sc.Emit(tupleKey,
 					[]string{f.pod.Namespace, f.workload, f.sidecar, f.reason},
 					fmt.Sprintf("%s/%s[%s] (%s: %s)", f.pod.Namespace, f.workload, f.sidecar, f.reason, f.detail))
 			}
@@ -174,33 +167,34 @@ func (c *nativeSidecarHealthGuardCheck) Run(ctx context.Context) probefw.Result 
 		return cmp.Compare(a.reason, b.reason)
 	})
 
-	for _, f := range findings {
-		if em.Capped() {
-			break
+	if sc.Events != nil {
+		for _, f := range findings {
+			if sc.Events.Capped() {
+				break
+			}
+			cdKey := "nativesidecar." + f.pod.Namespace + "." + f.pod.Name + "." + f.sidecar + "." + f.reason
+			note := fmt.Sprintf("Pod %s/%s (workload %s) native sidecar %q unhealthy (%s): %s",
+				f.pod.Namespace, f.pod.Name, f.workload, f.sidecar, f.reason, f.detail)
+			sc.Events.Emit(ctx, cdKey, k8sevents.WarningEvent{
+				Namespace: f.pod.Namespace,
+				Regarding: corev1.ObjectReference{
+					APIVersion: "v1",
+					Kind:       "Pod",
+					Namespace:  f.pod.Namespace,
+					Name:       f.pod.Name,
+					UID:        f.pod.UID,
+				},
+				Reason: nativeSidecarEventReason,
+				Note:   note,
+			})
 		}
-		cdKey := "nativesidecar." + f.pod.Namespace + "." + f.pod.Name + "." + f.sidecar + "." + f.reason
-		note := fmt.Sprintf("Pod %s/%s (workload %s) native sidecar %q unhealthy (%s): %s",
-			f.pod.Namespace, f.pod.Name, f.workload, f.sidecar, f.reason, f.detail)
-		em.Emit(ctx, cdKey, k8sevents.WarningEvent{
-			Namespace: f.pod.Namespace,
-			Regarding: corev1.ObjectReference{
-				APIVersion: "v1",
-				Kind:       "Pod",
-				Namespace:  f.pod.Namespace,
-				Name:       f.pod.Name,
-				UID:        f.pod.UID,
-			},
-			Reason: nativeSidecarEventReason,
-			Note:   note,
-		})
 	}
 
 	if c.healEnabled && len(findings) > 0 {
-		c.healFindings(ctx, log, pods, findings, now)
+		c.healFindings(ctx, sc.Deps, sc.Log, pods, findings, sc.Now)
 	}
 
-	return rep.Result(&c.emitted, nativeSidecarUnhealthyGauge.DeleteLabelValues,
-		"native sidecar unhealthy: ", ", ")
+	return sc.Finish()
 }
 
 func (c *nativeSidecarHealthGuardCheck) inspectPod(

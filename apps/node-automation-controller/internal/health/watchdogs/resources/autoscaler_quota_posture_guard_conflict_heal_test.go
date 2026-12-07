@@ -91,13 +91,10 @@ func TestAutoscalerVPAConflictFlapHealOptInAndGuards(t *testing.T) {
 		dyn := testutil.NewFakeDyn(kinds, vpa)
 
 		d := probetest.NewDeps(cs, dyn)
-		chk := NewAutoscalerQuotaPostureGuardCheck(d).(*autoscalerPostureCheck)
-		if chk.vpaConflictDisableEnabled {
-			t.Fatal("vpaConflictDisableEnabled must default to false (opt-in)")
-		}
-		probetest.FreezeNow(chk.Deps, now)
+		chk := NewAutoscalerQuotaPostureGuardCheck(d)
+		probetest.FreezeNow(d, now)
 
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if res.Pass {
 			t.Fatalf("expected FAIL for VPA+HPA flapping conflict, got %+v", res)
 		}
@@ -146,10 +143,10 @@ func TestAutoscalerVPAConflictFlapHealOptInAndGuards(t *testing.T) {
 		pol.ConfigureFluxConflictLoop(3, time.Hour)
 		pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: srv.URL, Cooldown: time.Millisecond})
 		d.Policy = pol
-		chk := NewAutoscalerQuotaPostureGuardCheck(d).(*autoscalerPostureCheck)
-		probetest.FreezeNow(chk.Deps, now)
+		chk := NewAutoscalerQuotaPostureGuardCheck(d)
+		probetest.FreezeNow(d, now)
 
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), d, chk)
 
 		gotVPA, _ := dyn.Resource(autoscalerPostureVPAGVR).Namespace("apps").Get(t.Context(), "web-vpa", metav1.GetOptions{})
 		mode, _, _ := unstructured.NestedString(gotVPA.Object, "spec", "updatePolicy", "updateMode")
@@ -212,10 +209,10 @@ func TestAutoscalerVPAConflictFlapHealOptInAndGuards(t *testing.T) {
 		pol.ConfigureBudget(5, time.Hour)
 		pol.ConfigureTargetBreaker(3, time.Hour)
 		d.Policy = pol
-		chk := NewAutoscalerQuotaPostureGuardCheck(d).(*autoscalerPostureCheck)
-		probetest.FreezeNow(chk.Deps, now)
+		chk := NewAutoscalerQuotaPostureGuardCheck(d)
+		probetest.FreezeNow(d, now)
 
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), d, chk)
 		gotVPA, _ := dyn.Resource(autoscalerPostureVPAGVR).Namespace("apps").Get(t.Context(), "api-vpa", metav1.GetOptions{})
 		mode, _, _ := unstructured.NestedString(gotVPA.Object, "spec", "updatePolicy", "updateMode")
 		if mode != "Off" {
@@ -276,10 +273,10 @@ func TestAutoscalerVPAConflictFlapHealOptInAndGuards(t *testing.T) {
 		// Unsorted order (z-ci-vpa before a-mono-vpa) verifies slices.Clone protects memoized snapshot slice.
 		dyn := testutil.NewFakeDyn(kinds, vpaCI, vpaMono)
 		d := probetest.NewDeps(cs, dyn)
-		chk := NewAutoscalerQuotaPostureGuardCheck(d).(*autoscalerPostureCheck)
-		probetest.FreezeNow(chk.Deps, now)
+		chk := NewAutoscalerQuotaPostureGuardCheck(d)
+		probetest.FreezeNow(d, now)
 
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), d, chk)
 
 		for _, vName := range []string{"z-ci-vpa", "a-mono-vpa"} {
 			gotVPA, _ := dyn.Resource(autoscalerPostureVPAGVR).Namespace("apps").Get(t.Context(), vName, metav1.GetOptions{})
@@ -307,9 +304,9 @@ func TestAutoscalerVPAConflictFlapHealOptInAndGuards(t *testing.T) {
 		polDry := heal.NewPolicy()
 		polDry.ConfigureDryRun(false, map[string]bool{CheckNameAutoscalerQuotaPostureGuard: true})
 		dDry.Policy = polDry
-		chkDry := NewAutoscalerQuotaPostureGuardCheck(dDry).(*autoscalerPostureCheck)
-		probetest.FreezeNow(chkDry.Deps, now)
-		_ = probetest.Drive(t, t.Context(), chkDry.Deps, chkDry)
+		chkDry := NewAutoscalerQuotaPostureGuardCheck(dDry)
+		probetest.FreezeNow(dDry, now)
+		_ = probetest.Drive(t, t.Context(), dDry, chkDry)
 		gotDry, _ := dynDry.Resource(autoscalerPostureVPAGVR).Namespace("apps").Get(t.Context(), "web-vpa", metav1.GetOptions{})
 		modeDry, _, _ := unstructured.NestedString(gotDry.Object, "spec", "updatePolicy", "updateMode")
 		if modeDry != "Auto" {
@@ -326,9 +323,9 @@ func TestAutoscalerVPAConflictFlapHealOptInAndGuards(t *testing.T) {
 		pol403 := heal.NewPolicy()
 		pol403.ConfigureBudget(5, time.Hour)
 		d403.Policy = pol403
-		chk403 := NewAutoscalerQuotaPostureGuardCheck(d403).(*autoscalerPostureCheck)
-		probetest.FreezeNow(chk403.Deps, now)
-		res403 := probetest.Drive(t, t.Context(), chk403.Deps, chk403)
+		chk403 := NewAutoscalerQuotaPostureGuardCheck(d403)
+		probetest.FreezeNow(d403, now)
+		res403 := probetest.Drive(t, t.Context(), d403, chk403)
 		if res403.Infra != nil {
 			t.Fatalf("expected nil Infra on 403 RBAC failure, got %+v", res403)
 		}
@@ -375,10 +372,10 @@ func TestAutoscalerVPAConflictFlapHealOptInAndGuards(t *testing.T) {
 		pol.ConfigureBudget(5, time.Hour)
 		pol.ConfigureTargetBreaker(3, time.Hour)
 		d.Policy = pol
-		chk := NewAutoscalerQuotaPostureGuardCheck(d).(*autoscalerPostureCheck)
-		probetest.FreezeNow(chk.Deps, now)
+		chk := NewAutoscalerQuotaPostureGuardCheck(d)
+		probetest.FreezeNow(d, now)
 
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if res.Pass {
 			t.Fatalf("expected FAIL for StatefulSet HPA+VPA SuccessfulRescale flapping, got %+v", res)
 		}

@@ -15,7 +15,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -35,11 +34,17 @@ type meshControlPlaneCheck struct {
 	gateEvals int
 }
 
-// newMeshControlPlaneCheck builds the issuer-serial-watch/mesh-net-guards watchdog —
+// NewMeshControlPlaneCheck builds the issuer-serial-watch/mesh-net-guards watchdog —
 // stateless itself; heal cooldowns ride the shared Deps.Heals
 // cooldown set.
 func NewMeshControlPlaneCheck(d *probefw.Deps) probefw.Check {
-	return &meshControlPlaneCheck{Deps: d}
+	c := &meshControlPlaneCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameMeshWatchdog,
+		WhyPrefix: "mesh control-plane wedge: ",
+		JoinSep:   ", ",
+		Run:       c.run,
+	})
 }
 
 const (
@@ -80,11 +85,9 @@ const (
 //
 // Cooldowns live in the in-RAM ledger — the heal target is the pod
 // itself, nothing else can carry the stamp.
-func (p *meshControlPlaneCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
-
-	var rep probefw.SweepReport
+func (p *meshControlPlaneCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
 
 	// (a) CiliumIPAMExhausted latch.
 	nodes, err := p.AllNodes(ctx)
@@ -107,7 +110,7 @@ func (p *meshControlPlaneCheck) Run(ctx context.Context) probefw.Result {
 	}
 	if len(ipamNodes) > 0 {
 		slices.Sort(ipamNodes)
-		rep.Find("cilium_ipam_exhausted:" + strings.Join(ipamNodes, ","))
+		sc.Report.Find("cilium_ipam_exhausted:" + strings.Join(ipamNodes, ","))
 		p.healComponentPod(ctx, log, "cilium-operator",
 			ciliumOperatorNS, ciliumOperatorPrefix, ciliumOpHealCooldown, now)
 	}
@@ -125,7 +128,7 @@ func (p *meshControlPlaneCheck) Run(ctx context.Context) probefw.Result {
 				if !probefw.LinkerdPodMatchesComponent(pod, component) || !linkerdPodWedged(pod, now) {
 					continue
 				}
-				rep.Find(component + ":wedged")
+				sc.Report.Find(component + ":wedged")
 				// A sole-replica Running-but-never-Ready pod has no
 				// Ready sibling to absorb the mesh traffic while the
 				// re-roll comes up: deleting it just churns replicas
@@ -148,12 +151,12 @@ func (p *meshControlPlaneCheck) Run(ctx context.Context) probefw.Result {
 		// failure must surface as Infra, not a false PASS: without
 		// this a wedged linkerd control plane reads clean while the
 		// scan silently no-ops.
-		rep.InfraErr(fmt.Errorf("list pods in %s: %w", kube.LinkerdNS, err))
+		sc.Report.InfraErr(fmt.Errorf("list pods in %s: %w", kube.LinkerdNS, err))
 		log.Info("WARN: list linkerd pods failed — wedge scan skipped",
 			"ns", kube.LinkerdNS, "error", err)
 	}
 
-	return rep.Verdict("mesh control-plane wedge: ", ", ")
+	return sc.Finish()
 }
 
 // readyByOwnerPtrs counts Running+Ready non-terminating pods per

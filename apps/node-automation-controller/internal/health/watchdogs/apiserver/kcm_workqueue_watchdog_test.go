@@ -14,6 +14,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 // ---------------------------------------------------------------------------
@@ -108,14 +109,14 @@ func TestCheckKCMWorkqueueFreezeAfterMinAge(t *testing.T) {
 		kcmDesiredZeroDS(),
 	)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewKcmWorkqueueCheck(p).(*kcmWorkqueueCheck)
+	chk := NewKcmWorkqueueCheck(p).(*probefw.ManagedCheck)
 	probetest.FreezeNow(p, base)
 
 	// First sighting stamps first-seen — quiet.
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first-seen signature must pass: %+v", res)
 	}
-	if _, ok := chk.kcmFirstSeen.
+	if _, ok := chk.FirstSeen().
 		Seen("daemonset_desired_zero/daemonset/cilium", base); !ok {
 		t.Fatal("signature not tracked in kcmFirstSeen")
 	}
@@ -179,17 +180,17 @@ func TestCheckKCMWorkqueueStaleObservedGeneration(t *testing.T) {
 		dep, settled,
 	)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewKcmWorkqueueCheck(p).(*kcmWorkqueueCheck)
+	chk := NewKcmWorkqueueCheck(p).(*probefw.ManagedCheck)
 	probetest.FreezeNow(p, base)
 
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first-seen signature must pass: %+v", res)
 	}
-	if _, ok := chk.kcmFirstSeen.
+	if _, ok := chk.FirstSeen().
 		Seen("stale_observed_generation/deployment/coredns", base); !ok {
 		t.Fatal("deployment signature not tracked")
 	}
-	if keys := probetest.LedgerKeys(&chk.kcmFirstSeen); len(keys) != 1 {
+	if keys := probetest.LedgerKeys(chk.FirstSeen()); len(keys) != 1 {
 		t.Fatalf("settled DS must not be tracked: %v", keys)
 	}
 
@@ -219,7 +220,7 @@ func TestCheckKCMWorkqueueQuietOnStaleLease(t *testing.T) {
 		kcmDesiredZeroDS(),
 	)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewKcmWorkqueueCheck(p).(*kcmWorkqueueCheck)
+	chk := NewKcmWorkqueueCheck(p).(*probefw.ManagedCheck)
 	probetest.FreezeNow(p, base)
 
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
@@ -228,14 +229,14 @@ func TestCheckKCMWorkqueueQuietOnStaleLease(t *testing.T) {
 	if v, _ := kcmFrozenGauge(t, "daemonset_desired_zero"); v != 0 {
 		t.Fatalf("frozen gauge = %v on stale lease, want absent/0", v)
 	}
-	if keys := probetest.LedgerKeys(&chk.kcmFirstSeen); len(keys) != 0 {
+	if keys := probetest.LedgerKeys(chk.FirstSeen()); len(keys) != 0 {
 		t.Fatalf("stale lease left %d tracked signatures", len(keys))
 	}
 
 	// A previously-frozen gauge also clears when the holder dies.
 	// Seed the emitted ledger: Emit + a no-op Prune rolls the tuple
 	// into "held last sweep" so the reset path sees it as held.
-	led := &chk.kcmFrozenReasons
+	led := chk.Emitted()
 	led.Emit("daemonset_desired_zero", "daemonset_desired_zero")
 	led.Prune(func(...string) bool { return true })
 	kcmWorkqueueFrozenGauge.WithLabelValues("daemonset_desired_zero").Set(1)
@@ -248,7 +249,7 @@ func TestCheckKCMWorkqueueQuietOnStaleLease(t *testing.T) {
 
 	// No Lease object at all — same quiet path.
 	p = probetest.NewDeps(fake.NewSimpleClientset(kcmReadyNode(), kcmDesiredZeroDS()), probetest.OpDyn())
-	chk = NewKcmWorkqueueCheck(p).(*kcmWorkqueueCheck)
+	chk = NewKcmWorkqueueCheck(p).(*probefw.ManagedCheck)
 	probetest.FreezeNow(p, base)
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("missing KCM lease must stay quiet: %+v", res)
@@ -263,7 +264,7 @@ func TestCheckKCMWorkqueueQuietOnNoReadyNodes(t *testing.T) {
 	// Zero nodes at all.
 	cs := fake.NewSimpleClientset(kcmLease(2*time.Second, base), kcmDesiredZeroDS())
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewKcmWorkqueueCheck(p).(*kcmWorkqueueCheck)
+	chk := NewKcmWorkqueueCheck(p).(*probefw.ManagedCheck)
 	probetest.FreezeNow(p, base)
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("no nodes must stay quiet: %+v", res)
@@ -279,7 +280,7 @@ func TestCheckKCMWorkqueueQuietOnNoReadyNodes(t *testing.T) {
 	}
 	cs = fake.NewSimpleClientset(notReady, kcmLease(2*time.Second, base), kcmDesiredZeroDS())
 	p = probetest.NewDeps(cs, probetest.OpDyn())
-	chk = NewKcmWorkqueueCheck(p).(*kcmWorkqueueCheck)
+	chk = NewKcmWorkqueueCheck(p).(*probefw.ManagedCheck)
 	probetest.FreezeNow(p, base)
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("all nodes NotReady must stay quiet: %+v", res)
@@ -287,7 +288,7 @@ func TestCheckKCMWorkqueueQuietOnNoReadyNodes(t *testing.T) {
 	if v, _ := kcmFrozenGauge(t, "daemonset_desired_zero"); v != 0 {
 		t.Fatalf("frozen gauge = %v with no ready nodes, want absent/0", v)
 	}
-	if keys := probetest.LedgerKeys(&chk.kcmFirstSeen); len(keys) != 0 {
+	if keys := probetest.LedgerKeys(chk.FirstSeen()); len(keys) != 0 {
 		t.Fatalf("no-ready-nodes left %d tracked signatures", len(keys))
 	}
 }
@@ -303,7 +304,7 @@ func TestCheckKCMWorkqueueRecoveryClearsGauge(t *testing.T) {
 		kcmDesiredZeroDS(),
 	)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewKcmWorkqueueCheck(p).(*kcmWorkqueueCheck)
+	chk := NewKcmWorkqueueCheck(p).(*probefw.ManagedCheck)
 	probetest.FreezeNow(p, base)
 
 	// Drive past the window into frozen.
@@ -341,7 +342,7 @@ func TestCheckKCMWorkqueueRecoveryClearsGauge(t *testing.T) {
 	if v, ok := kcmFrozenGauge(t, "daemonset_desired_zero"); !ok || v != 0 {
 		t.Fatalf("frozen gauge after recovery = %v,%v want 0", v, ok)
 	}
-	if keys := probetest.LedgerKeys(&chk.kcmFirstSeen); len(keys) != 0 {
+	if keys := probetest.LedgerKeys(chk.FirstSeen()); len(keys) != 0 {
 		t.Fatalf("resolved signature not pruned: %v", keys)
 	}
 }
@@ -375,7 +376,7 @@ func TestCheckKCMWorkqueueIgnoresEmptyDaemonSet(t *testing.T) {
 		empty,
 	)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewKcmWorkqueueCheck(p).(*kcmWorkqueueCheck)
+	chk := NewKcmWorkqueueCheck(p).(*probefw.ManagedCheck)
 	probetest.FreezeNow(p, base)
 
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
@@ -390,7 +391,7 @@ func TestCheckKCMWorkqueueIgnoresEmptyDaemonSet(t *testing.T) {
 	if v, _ := kcmFrozenGauge(t, "daemonset_desired_zero"); v != 0 {
 		t.Fatalf("frozen gauge = %v, want absent/0", v)
 	}
-	if keys := probetest.LedgerKeys(&chk.kcmFirstSeen); len(keys) != 0 {
+	if keys := probetest.LedgerKeys(chk.FirstSeen()); len(keys) != 0 {
 		t.Fatalf("non-signature must not be tracked: %v", keys)
 	}
 }
@@ -417,8 +418,8 @@ func TestCheckKCMWorkqueueUsesLeasesFetchedAt(t *testing.T) {
 	)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, t0)
-	chk := NewKcmWorkqueueCheck(p).(*kcmWorkqueueCheck)
-	chk.kcmFirstSeen.Observe("stale_observed_generation/deployment/coredns", t0.Add(-time.Hour))
+	chk := NewKcmWorkqueueCheck(p).(*probefw.ManagedCheck)
+	chk.FirstSeen().Observe("stale_observed_generation/deployment/coredns", t0.Add(-time.Hour))
 
 	sctx := probetest.SweepCtx(t.Context(), p)
 	if _, err := p.AllLeases(sctx); err != nil {
@@ -431,7 +432,7 @@ func TestCheckKCMWorkqueueUsesLeasesFetchedAt(t *testing.T) {
 	if res.Pass {
 		t.Fatal("aged KCM signature must FAIL when Lease was live at LeasesFetchedAt")
 	}
-	if keys := probetest.LedgerKeys(&chk.kcmFirstSeen); len(keys) != 1 {
+	if keys := probetest.LedgerKeys(chk.FirstSeen()); len(keys) != 1 {
 		t.Fatalf("kcmFirstSeen was reset due to worker-queue lag: %v", keys)
 	}
 }

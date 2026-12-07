@@ -33,14 +33,12 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -81,13 +79,8 @@ func init() {
 }
 
 type gatekeeperHealthCheck struct {
-	*probefw.Deps
-
 	healEnabled bool
 
-	firstSeen      state.FirstSeenLedger
-	emitted        state.GaugeLedger[string]
-	eventCooldown  state.CooldownSet
 	oomBaselines   map[string]*probefw.ContainerTerminationBaseline
 	auditCadence   probefw.HeavyCadence
 	lastAuditStale bool
@@ -96,11 +89,18 @@ type gatekeeperHealthCheck struct {
 // NewGatekeeperHealthGuardCheck constructs the gatekeeper-health-guard check,
 // resolving NODE_AUTOMATION_GATEKEEPER_HEAL_ENABLED once at construction.
 func NewGatekeeperHealthGuardCheck(d *probefw.Deps) probefw.Check {
-	return &gatekeeperHealthCheck{
-		Deps:         d,
+	p := &gatekeeperHealthCheck{
 		healEnabled:  envx.Gate(gatekeeperHealEnv, true),
 		auditCadence: probefw.HeavyCadence{Interval: probefw.HeavyScanInterval, StaggerKey: CheckNameGatekeeperHealthGuard},
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameGatekeeperHealthGuard,
+		Gauge:         gatekeeperUnhealthyGauge,
+		WhyPrefix:     "gatekeeper unhealthy: ",
+		EventCooldown: gatekeeperEventCooldown,
+		EventMaxSweep: gatekeeperMaxEventsSweep,
+		Run:           p.run,
+	})
 }
 
 type gatekeeperFinding struct {
@@ -113,25 +113,21 @@ type gatekeeperFinding struct {
 	detail     string
 }
 
-func (p *gatekeeperHealthCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
-	p.eventCooldown.PruneExpired(now, gatekeeperEventCooldown)
+func (p *gatekeeperHealthCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
 
-	var rep probefw.SweepReport
-	templates, ctAvail, ctBlocked := p.ListOptionalCRD(ctx, log, gatekeeperGVRConstraintTemplate, probefw.OptionalCRDOpts{
+	templates, ctAvail, ctBlocked := sc.Deps.ListOptionalCRD(ctx, log, gatekeeperGVRConstraintTemplate, probefw.OptionalCRDOpts{
 		Kind:   "ConstraintTemplate",
-		Rep:    &rep,
-		Ledger: &p.emitted,
+		Rep:    &sc.Report,
+		Ledger: sc.Check.Emitted(),
 	})
 	if ctBlocked {
-		return rep.Result(&p.emitted, gatekeeperUnhealthyGauge.DeleteLabelValues,
+		return sc.Report.Result(sc.Check.Emitted(), gatekeeperUnhealthyGauge.DeleteLabelValues,
 			"gatekeeper unhealthy: ", ", ")
 	}
 	if !ctAvail {
-		p.firstSeen.Prune(func(string) bool { return false })
-		return rep.Result(&p.emitted, gatekeeperUnhealthyGauge.DeleteLabelValues,
-			"gatekeeper unhealthy: ", ", ")
+		return sc.Finish()
 	}
 
 	liveFirstSeen := map[string]bool{}
@@ -150,7 +146,7 @@ func (p *gatekeeperHealthCheck) Run(ctx context.Context) probefw.Result {
 			continue
 		}
 		fsKey := "ct/" + ct.GetName()
-		if !probefw.ConditionAgeOrPersisted(&p.firstSeen, fsKey, ct.GetCreationTimestamp().Time, now, gatekeeperTemplateMinAge, liveFirstSeen, log) {
+		if !probefw.ConditionAgeOrPersisted(sc.Check.FirstSeen(), fsKey, ct.GetCreationTimestamp().Time, now, gatekeeperTemplateMinAge, liveFirstSeen, log) {
 			continue
 		}
 		templateStalled = true
@@ -164,18 +160,20 @@ func (p *gatekeeperHealthCheck) Run(ctx context.Context) probefw.Result {
 			detail:     fmt.Sprintf("ConstraintTemplate %s status.created != true >=%s", ct.GetName(), gatekeeperTemplateMinAge),
 		})
 	}
-	p.firstSeen.Prune(func(k string) bool { return liveFirstSeen[k] })
+	for k := range liveFirstSeen {
+		sc.TrackFirstSeen(k)
+	}
 
-	pods, podErr := p.AllPods(ctx)
+	pods, podErr := sc.Deps.AllPods(ctx)
 	var ctrlPods, auditPods, crashCtrlPods []*corev1.Pod
 	auditRunning := false
 	if podErr != nil {
 		if apierrors.IsForbidden(podErr) {
 			log.V(1).Info("Pod list skipped (403) — gatekeeper pod/audit checks deferred", "error", podErr)
 		} else {
-			rep.InfraErr(fmt.Errorf("list pods: %w", podErr))
+			sc.Report.InfraErr(fmt.Errorf("list pods: %w", podErr))
 		}
-		rep.CarryLedgerWhere(&p.emitted, "pod list skipped", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("pod list skipped", func(_ string, lv []string) bool {
 			return len(lv) >= 4 && (lv[3] == gatekeeperReasonCtrlCrashLoop || lv[3] == gatekeeperReasonCtrlOOMLoop || lv[3] == gatekeeperReasonAuditStale)
 		})
 	} else {
@@ -224,10 +222,10 @@ func (p *gatekeeperHealthCheck) Run(ctx context.Context) probefw.Result {
 		due, _ := p.auditCadence.DueIn(ctx, now)
 		if !due {
 			auditStale = p.lastAuditStale
-			rep.CarryLedgerWhere(&p.emitted, "constraint audit cadence", auditPred)
+			sc.CarryLedgerWhere("constraint audit cadence", auditPred)
 		} else {
 			crdPluralByKind := map[string]string{}
-			if crds, crdErr := p.AllCRDs(ctx); crdErr == nil {
+			if crds, crdErr := sc.Deps.AllCRDs(ctx); crdErr == nil {
 				for i := range crds {
 					crd := &crds[i]
 					if crd.Spec.Group != "constraints.gatekeeper.sh" || crd.Spec.Names.Plural == "" {
@@ -265,7 +263,7 @@ func (p *gatekeeperHealthCheck) Run(ctx context.Context) probefw.Result {
 						Version:  "v1beta1",
 						Resource: resName,
 					}
-					items, err := p.SafeAllUnstructured(ectx, gvr)
+					items, err := sc.Deps.SafeAllUnstructured(ectx, gvr)
 					slots[i] = constraintScanSlot{resName: resName, items: items, err: err}
 					return nil
 				})
@@ -282,9 +280,9 @@ func (p *gatekeeperHealthCheck) Run(ctx context.Context) probefw.Result {
 					if apierrors.IsForbidden(slot.err) {
 						log.V(1).Info(slot.resName+" list skipped (403)", "error", slot.err)
 					} else {
-						rep.InfraErr(fmt.Errorf("list %s: %w", slot.resName, slot.err))
+						sc.Report.InfraErr(fmt.Errorf("list %s: %w", slot.resName, slot.err))
 					}
-					rep.CarryLedgerWhere(&p.emitted, slot.resName+" unavailable", auditPred)
+					sc.CarryLedgerWhere(slot.resName+" unavailable", auditPred)
 					continue
 				}
 				for i := range slot.items {
@@ -337,13 +335,12 @@ func (p *gatekeeperHealthCheck) Run(ctx context.Context) probefw.Result {
 		return cmp.Compare(a.reason, b.reason)
 	})
 
-	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventCooldown, gatekeeperEventCooldown, gatekeeperMaxEventsSweep, cmp.Or(p.Name, CheckNameGatekeeperHealthGuard), now)
 	for _, f := range findings {
 		tk := f.kind + "/" + f.ns + "/" + f.name + "/" + f.reason
-		rep.Emit(gatekeeperUnhealthyGauge, tk, []string{f.kind, f.ns, f.name, f.reason}, f.detail)
-		if !em.Capped() {
+		sc.Emit(tk, []string{f.kind, f.ns, f.name, f.reason}, f.detail)
+		if !sc.Events.Capped() {
 			cdKey := "gatekeeper." + f.kind + "." + f.ns + "." + f.name + "." + f.reason
-			em.Emit(ctx, cdKey, k8sevents.WarningEvent{
+			sc.Events.Emit(ctx, cdKey, k8sevents.WarningEvent{
 				Namespace: f.ns,
 				Regarding: corev1.ObjectReference{
 					APIVersion: f.apiVersion,
@@ -359,15 +356,15 @@ func (p *gatekeeperHealthCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	if p.healEnabled && podErr == nil {
-		p.remediatePods(ctx, log, now, pods, ctrlPods, crashCtrlPods, auditPods, templateStalled, auditStale)
+		p.remediatePods(ctx, sc.Deps, log, now, pods, ctrlPods, crashCtrlPods, auditPods, templateStalled, auditStale)
 	}
 
-	return rep.Result(&p.emitted, gatekeeperUnhealthyGauge.DeleteLabelValues,
-		"gatekeeper unhealthy: ", ", ")
+	return sc.Finish()
 }
 
 func (p *gatekeeperHealthCheck) remediatePods(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	allPods []corev1.Pod,
@@ -398,7 +395,7 @@ func (p *gatekeeperHealthCheck) remediatePods(
 				"pod", pod.Namespace+"/"+pod.Name, "readyReplicas", readyReplicas, "cause", cause)
 			return
 		}
-		outcome := p.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+		outcome := d.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
 			Check:            CheckNameGatekeeperHealthGuard,
 			TargetKey:        ctrlKey,
 			Pod:              pod,

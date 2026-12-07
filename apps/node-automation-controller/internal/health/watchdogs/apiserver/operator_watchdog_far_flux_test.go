@@ -143,7 +143,7 @@ func TestFARWatchdogLeaseAndStuckRemediation(t *testing.T) {
 	dyn := testutil.NewDynamicClient(termFAR)
 	p := probetest.NewDeps(cs, dyn)
 	p.Now = func() time.Time { return base }
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 
 	// First sweep arms first-seen; second sweep past stuckMinAge freezes + bounces leader.
 	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
@@ -216,7 +216,7 @@ func TestFluxOperatorWatchdogTargetAndPlaceholderLease(t *testing.T) {
 	dyn := testutil.NewDynamicClient(staleRSet)
 	p := probetest.NewDeps(cs, dyn)
 	p.Now = func() time.Time { return base }
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 
 	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 	p.Now = func() time.Time { return base.Add(operatorStuckMinAge + time.Minute) }

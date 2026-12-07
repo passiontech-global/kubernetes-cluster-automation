@@ -143,7 +143,7 @@ func TestWorkloadHistoryGC_ReplicaSetOrphanAndExcessHistory(t *testing.T) {
 
 	p := probetest.NewDeps(cs, sprawlDyn())
 	probetest.FreezeNow(p, now)
-	ch := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+	ch := newSprawlTestHarness(p)
 	res := probetest.Drive(t, t.Context(), p, ch)
 	if res.Pass {
 		t.Fatalf("expected failing verdict while sprawl exists: %+v", res)
@@ -221,7 +221,7 @@ func TestWorkloadHistoryGC_ControllerRevisionsAndSATokens(t *testing.T) {
 	cs := fake.NewSimpleClientset(objs...)
 	p := probetest.NewDeps(cs, sprawlDyn())
 	probetest.FreezeNow(p, now)
-	ch := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+	ch := newSprawlTestHarness(p)
 	res := probetest.Drive(t, t.Context(), p, ch)
 	if res.Pass {
 		t.Fatalf("expected sprawl findings, got PASS: %+v", res)
@@ -286,7 +286,7 @@ func TestWorkloadHistoryGC_CapAndEnvGateAnd403(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(objs...)
 		p := probetest.NewDeps(cs, sprawlDyn())
-		chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+		chk := newSprawlTestHarness(p)
 		probetest.FreezeNow(p, now)
 		ch := chk
 		probetest.Drive(t, t.Context(), p, ch)
@@ -310,7 +310,7 @@ func TestWorkloadHistoryGC_CapAndEnvGateAnd403(t *testing.T) {
 			makeCR("db", "orphan-cr", "cr-1", "StatefulSet", "gone", "uid-gone", now.Add(-30*time.Hour)),
 		)
 		p := probetest.NewDeps(cs, sprawlDyn())
-		chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+		chk := newSprawlTestHarness(p)
 		probetest.FreezeNow(p, now)
 		ch := chk
 		// First sweep with GC disabled seeds emittedHistorySprawl with controllerrevision_orphan=1.
@@ -355,7 +355,7 @@ func TestWorkloadHistoryGC_CapAndEnvGateAnd403(t *testing.T) {
 			}}
 		})
 		p := probetest.NewDeps(cs, sprawlDyn())
-		chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+		chk := newSprawlTestHarness(p)
 		probetest.FreezeNow(p, now)
 		ch := chk
 		beforeErrs := probetest.CounterSnapshot(t, p.Name)
@@ -407,7 +407,7 @@ func TestWorkloadHistoryGC_SnapshotFirstAndLiveGetConfirm(t *testing.T) {
 		})
 
 		p := probetest.NewDeps(cs, sprawlDyn())
-		chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+		chk := newSprawlTestHarness(p)
 		probetest.FreezeNow(p, now)
 		ch := chk
 		sctx := probetest.SweepCtx(t.Context(), p)
@@ -459,7 +459,7 @@ func TestWorkloadHistoryGC_SnapshotFirstAndLiveGetConfirm(t *testing.T) {
 			return false, nil, nil
 		})
 		p := probetest.NewDeps(cs, sprawlDyn())
-		chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+		chk := newSprawlTestHarness(p)
 		probetest.FreezeNow(p, now)
 		ch := chk
 		sctx := probetest.SweepCtx(t.Context(), p)
@@ -551,7 +551,7 @@ func TestWorkloadHistoryGC_HeavyScanCyclesAndRV0(t *testing.T) {
 			return false, nil, nil
 		})
 		p := probetest.NewDeps(cs, sprawlDyn())
-		chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+		chk := newSprawlTestHarness(p)
 		probetest.FreezeNow(p, now)
 		ch := chk
 		// Cycle 1: runs history GC, deletes 30/35, reports 35 on cycle 1, stores 5 remaining.
@@ -606,7 +606,7 @@ func TestWorkloadHistoryGC_HeavyScanCyclesAndRV0(t *testing.T) {
 			return true, nil, errors.New("apiserver timeout")
 		})
 		p := probetest.NewDeps(cs, sprawlDyn())
-		chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+		chk := newSprawlTestHarness(p)
 		probetest.FreezeNow(p, now)
 		ch := chk
 		res1 := probetest.Drive(t, t.Context(), p, ch)
@@ -645,7 +645,7 @@ func TestWorkloadHistoryGC_HeavyScanCyclesAndRV0(t *testing.T) {
 			return false, nil, nil
 		})
 		p := probetest.NewDeps(cs, sprawlDyn())
-		chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+		chk := newSprawlTestHarness(p)
 		probetest.FreezeNow(p, now)
 		ch := chk
 		res := probetest.Drive(t, t.Context(), p, ch)
@@ -677,7 +677,7 @@ func TestWorkloadHistoryGC_HeavyScanCyclesAndRV0(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(objs...)
 		p := probetest.NewDeps(cs, sprawlDyn())
-		chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+		chk := newSprawlTestHarness(p)
 		probetest.FreezeNow(p, now)
 		ch := chk
 		// Dry-run sweep must not burn cap or delete any objects.

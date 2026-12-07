@@ -9,6 +9,7 @@
 package apiserver
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -28,6 +29,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 )
@@ -80,10 +82,34 @@ func stormCronJob(ns, name string, optIn bool, suspend *bool,
 	return cj
 }
 
+type relistStormTestHarness struct {
+	*apiserverRelistStormCheck
+	mc *probefw.ManagedCheck
+}
+
+func (h *relistStormTestHarness) Run(ctx context.Context) probefw.Result {
+	return h.mc.Run(ctx)
+}
+
+func (h *relistStormTestHarness) FirstSeen() *state.FirstSeenLedger {
+	return h.mc.FirstSeen()
+}
+
 // relistStormCheck extracts this check's instance from the prober.
-func relistStormCheck(t *testing.T, p *probefw.Deps) *apiserverRelistStormCheck {
+func relistStormCheck(t *testing.T, p *probefw.Deps) *relistStormTestHarness {
 	t.Helper()
-	return NewAPIServerRelistStormCheck(p).(*apiserverRelistStormCheck)
+	c := &apiserverRelistStormCheck{Deps: p, restoreDue: true}
+	mc := probefw.NewManagedCheck(p, probefw.CheckSpec{
+		Name:            CheckNameAPIServerRelistStorm,
+		Gauge:           apiserverRelistStormGauge,
+		WhyPrefix:       "apiserver relist storm: ",
+		JoinSep:         ", ",
+		EventCooldown:   relistStormEventCooldown,
+		EventMaxSweep:   20,
+		FirstSeenMinAge: relistStormMinAge,
+		Run:             c.run,
+	})
+	return &relistStormTestHarness{apiserverRelistStormCheck: c, mc: mc}
 }
 
 // Quiet metrics — watchers under 5/s or LIST p99 under 5s — never
@@ -108,7 +134,7 @@ func TestRelistStormQuietPasses(t *testing.T) {
 			if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
 				t.Fatalf("quiet signature failed: %+v", res)
 			}
-			if keys := probetest.LedgerKeys(&ch.seen); len(keys) != 0 {
+			if keys := probetest.LedgerKeys(ch.FirstSeen()); len(keys) != 0 {
 				t.Fatalf("seen ledger armed on a quiet sweep: %v", keys)
 			}
 		})
@@ -161,7 +187,7 @@ func TestRelistStormEmitsGaugeAndDedupedEvent(t *testing.T) {
 	base := time.Now()
 	ch := relistStormCheck(t, p)
 	// Seed the persistence window already elapsed.
-	ch.seen.Seed("storm", base.Add(-relistStormMinAge-time.Minute))
+	ch.FirstSeen().Seed("storm", base.Add(-relistStormMinAge-time.Minute))
 	probetest.FreezeNow(p, base)
 	t.Cleanup(func() {
 		apiserverRelistStormGauge.DeleteLabelValues("popeye", "pods")
@@ -213,7 +239,7 @@ func TestRelistStormSuspendsOptedInCronJobs(t *testing.T) {
 			{Labels: map[string]string{"client": "popeye", "resource": "pods"}, Value: 30}})
 	base := time.Now()
 	ch := relistStormCheck(t, p)
-	ch.seen.Seed("storm", base.Add(-relistStormMinAge-time.Minute))
+	ch.FirstSeen().Seed("storm", base.Add(-relistStormMinAge-time.Minute))
 	probetest.FreezeNow(p, base)
 	t.Cleanup(func() {
 		apiserverRelistStormGauge.DeleteLabelValues("popeye", "pods")
@@ -296,7 +322,7 @@ func TestRelistStormQueryErrorIsInfraAndCarries(t *testing.T) {
 			{Labels: map[string]string{"client": "popeye", "resource": "pods"}, Value: 30}})
 	base := time.Now()
 	ch := relistStormCheck(t, p)
-	ch.seen.Seed("storm", base.Add(-relistStormMinAge-time.Minute))
+	ch.FirstSeen().Seed("storm", base.Add(-relistStormMinAge-time.Minute))
 	probetest.FreezeNow(p, base)
 	t.Cleanup(func() {
 		apiserverRelistStormGauge.DeleteLabelValues("popeye", "pods")
@@ -325,7 +351,7 @@ func TestRelistStormQueryErrorIsInfraAndCarries(t *testing.T) {
 		t.Fatal("held offender series pruned by a scrape flap — must carry")
 	}
 	// And the persistence clock survives: recovery does not re-arm.
-	if _, ok := ch.seen.Seen("storm", base); !ok {
+	if _, ok := ch.FirstSeen().Seen("storm", base); !ok {
 		t.Fatal("inconclusive sweep dropped the storm first-seen")
 	}
 }
@@ -389,7 +415,7 @@ func TestRelistStormTopTalkerFailureAndEmptyLabels(t *testing.T) {
 		p.HTTPClient = srv.Client()
 		base := time.Now()
 		ch := relistStormCheck(t, p)
-		ch.seen.Seed("storm", base.Add(-relistStormMinAge-time.Minute))
+		ch.FirstSeen().Seed("storm", base.Add(-relistStormMinAge-time.Minute))
 		probetest.FreezeNow(p, base)
 		t.Cleanup(func() {
 			apiserverRelistStormGauge.DeleteLabelValues("-", "-")
@@ -418,7 +444,7 @@ func TestRelistStormTopTalkerFailureAndEmptyLabels(t *testing.T) {
 		p.HTTPClient = srv.Client()
 		base := time.Now()
 		ch := relistStormCheck(t, p)
-		ch.seen.Seed("storm", base.Add(-relistStormMinAge-time.Minute))
+		ch.FirstSeen().Seed("storm", base.Add(-relistStormMinAge-time.Minute))
 		probetest.FreezeNow(p, base)
 		t.Cleanup(func() {
 			apiserverRelistStormGauge.DeleteLabelValues("-", "-")
@@ -438,12 +464,12 @@ func TestRelistStormTopTalkerFailureAndEmptyLabels(t *testing.T) {
 // sumSamples totals every sample — a multi-series surprise must not
 // silently under-read the scalar signature.
 func TestRelistStormSumSamples(t *testing.T) {
-	if got := sumSamples(nil); got != 0 {
-		t.Fatalf("sumSamples(nil) = %v", got)
+	if got := probefw.SumPromSamples(nil); got != 0 {
+		t.Fatalf("SumPromSamples(nil) = %v", got)
 	}
-	got := sumSamples([]promq.Sample{{Value: 2}, {Value: 3.5}})
+	got := probefw.SumPromSamples([]promq.Sample{{Value: 2}, {Value: 3.5}})
 	if got != 5.5 {
-		t.Fatalf("sumSamples = %v, want 5.5", got)
+		t.Fatalf("SumPromSamples = %v, want 5.5", got)
 	}
 }
 
@@ -460,7 +486,7 @@ func TestRelistStormNoOptedInCronJobsSpendsNoBudget(t *testing.T) {
 			{Labels: map[string]string{"client": "popeye", "resource": "pods"}, Value: 30}})
 	base := time.Now()
 	ch := relistStormCheck(t, p)
-	ch.seen.Seed("storm", base.Add(-relistStormMinAge-time.Minute))
+	ch.FirstSeen().Seed("storm", base.Add(-relistStormMinAge-time.Minute))
 	probetest.FreezeNow(p, base)
 	t.Cleanup(func() {
 		apiserverRelistStormGauge.DeleteLabelValues("popeye", "pods")
@@ -520,7 +546,7 @@ func TestRelistStormRefundsBudgetWhenPatchedZero(t *testing.T) {
 	cs := fake.NewSimpleClientset(cj)
 	p := relistStormProber(t, cs, 20, 9, nil)
 	ch := relistStormCheck(t, p)
-	ch.seen.Seed("storm", now.Add(-relistStormMinAge-time.Minute))
+	ch.FirstSeen().Seed("storm", now.Add(-relistStormMinAge-time.Minute))
 	probetest.FreezeNow(p, now)
 
 	heal.ConfigureDryRun(false, map[string]bool{CheckNameAPIServerRelistStorm: true})
@@ -559,7 +585,7 @@ func TestRelistStormPromUnconfiguredVsCircuitOpen(t *testing.T) {
 		Value:  10,
 	}})
 	ch := relistStormCheck(t, p)
-	ch.seen.Seed("storm", base.Add(-relistStormMinAge-time.Minute))
+	ch.FirstSeen().Seed("storm", base.Add(-relistStormMinAge-time.Minute))
 	probetest.FreezeNow(p, base)
 	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass {
 		t.Fatalf("expected storm FAIL, got %+v", res)

@@ -20,12 +20,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -58,39 +56,35 @@ func init() {
 }
 
 type podResizeWedgeGuardCheck struct {
-	*probefw.Deps
-
-	minAge       time.Duration
-	evictEnabled bool
-
-	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
+	minAge        time.Duration
+	evictEnabled  bool
 	healedTargets map[string]bool
 }
 
 // NewPodResizeWedgeGuardCheck constructs the pod-resize-wedge-guard check.
 func NewPodResizeWedgeGuardCheck(d *probefw.Deps) probefw.Check {
-	return &podResizeWedgeGuardCheck{
-		Deps:         d,
+	c := &podResizeWedgeGuardCheck{
 		minAge:       envx.GetenvDuration("NODE_AUTOMATION_POD_RESIZE_MIN_AGE", podResizeDefaultMinAge),
 		evictEnabled: envx.Gate("NODE_AUTOMATION_POD_RESIZE_EVICT_ENABLED", true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:            CheckNamePodResizeWedgeGuard,
+		Gauge:           podResizeWedgedGauge,
+		WhyPrefix:       "pod resize wedged: ",
+		JoinSep:         ", ",
+		EventCooldown:   podResizeEventCooldown,
+		EventMaxSweep:   podResizeMaxEventsPerSweep,
+		FirstSeenMinAge: c.minAge,
+		Run:             c.run,
+	})
 }
 
-func (c *podResizeWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, podResizeEventCooldown)
-
-	pods, err := c.AllPods(ctx)
+func (c *podResizeWedgeGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	pods, err := sc.Deps.AllPods(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
 
-	var rep probefw.SweepReport
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, podResizeEventCooldown, podResizeMaxEventsPerSweep, c.Name, now)
-	liveFirstSeen := map[string]bool{}
 	activeTargets := map[string]bool{}
 	var evictCandidates []*corev1.Pod
 	seenEvict := map[string]bool{}
@@ -114,11 +108,10 @@ func (c *podResizeWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 
 			persisted := false
 			if !cond.LastTransitionTime.IsZero() {
-				persisted = now.Sub(cond.LastTransitionTime.Time) >= c.minAge
+				persisted = sc.Now.Sub(cond.LastTransitionTime.Time) >= c.minAge
 			} else {
 				fsKey := pod.Namespace + "/" + pod.Name + "/" + string(pod.UID) + "/" + string(cond.Type) + "/" + reason
-				liveFirstSeen[fsKey] = true
-				persisted = probefw.Persisted(&c.firstSeen, fsKey, now, c.minAge, log)
+				persisted = sc.Persisted(fsKey)
 			}
 			if !persisted {
 				continue
@@ -126,15 +119,14 @@ func (c *podResizeWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 
 			podKey := pod.Namespace + "/" + pod.Name
 			tupleKey := podKey + "/" + reason
-			rep.Emit(podResizeWedgedGauge, tupleKey,
-				[]string{pod.Namespace, pod.Name, reason},
+			sc.Emit(tupleKey, []string{pod.Namespace, pod.Name, reason},
 				fmt.Sprintf("%s (%s)", podKey, reason))
 
 			cooldownKey := "podresize." + pod.Namespace + "." + pod.Name + "." + reason
 			note := fmt.Sprintf("Pod %s stuck in resize (%s/%s): %s",
 				podKey, cond.Type, cond.Reason, cond.Message)
-			if !em.Capped() {
-				em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
+			if sc.Events != nil && !sc.Events.Capped() {
+				sc.Events.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
 					Namespace: pod.Namespace,
 					Regarding: corev1.ObjectReference{
 						APIVersion: "v1",
@@ -156,30 +148,29 @@ func (c *podResizeWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	c.firstSeen.Prune(func(k string) bool { return liveFirstSeen[k] })
-
 	for prev := range c.healedTargets {
 		if !activeTargets[prev] {
-			c.RecordTargetHealthy(ctx, CheckNamePodResizeWedgeGuard, prev)
+			sc.Deps.RecordTargetHealthy(ctx, CheckNamePodResizeWedgeGuard, prev)
 			delete(c.healedTargets, prev)
 		}
 	}
 
 	if c.evictEnabled && len(evictCandidates) > 0 {
-		c.evictDeferredPods(ctx, pods, evictCandidates, now)
+		c.evictDeferredPods(ctx, sc, pods, evictCandidates)
 	}
 
-	return rep.Result(&c.emitted, podResizeWedgedGauge.DeleteLabelValues,
-		"pod resize wedged: ", ", ")
+	return sc.Finish()
 }
 
 func (c *podResizeWedgeGuardCheck) evictDeferredPods(
 	ctx context.Context,
+	sc *probefw.SweepContext,
 	allPods []corev1.Pod,
 	candidates []*corev1.Pod,
-	now time.Time,
 ) {
-	log := logf.FromContext(ctx)
+	deps := sc.Deps
+	log := sc.Log
+	now := sc.Now
 	readyByOwner := probefw.ReadyByOwner(allPods)
 
 	eligible := make([]*corev1.Pod, 0, len(candidates))
@@ -219,7 +210,7 @@ func (c *podResizeWedgeGuardCheck) evictDeferredPods(
 		ck := probefw.SelfHealKey(CheckNamePodResizeWedgeGuard, kube.PodControllerKey(pod))
 		ctrl := metav1.GetControllerOf(pod)
 		targetKey := pod.Namespace + "." + ctrl.Name
-		outcome := c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+		outcome := deps.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
 			Check:            CheckNamePodResizeWedgeGuard,
 			HealKey:          ck,
 			TargetKey:        targetKey,

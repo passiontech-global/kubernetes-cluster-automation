@@ -158,7 +158,7 @@ func (c *topologySpreadZoneDeadlockCheck) applyTopologyPatch(
 	now time.Time,
 ) {
 	wKey := ns + "/" + kind + "/" + name
-	proceed, unverifiable := c.HealAllowed(ctx, logf.FromContext(ctx), heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Heals: &c.healCooldowns, Key: wKey, Cooldown: topologyPatchCooldown, Now: now})
+	proceed, unverifiable := c.deps.HealAllowed(ctx, logf.FromContext(ctx), heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Heals: &c.healCooldowns, Key: wKey, Cooldown: topologyPatchCooldown, Now: now})
 	if !proceed {
 		if unverifiable {
 			infraErr := fmt.Errorf("maintenance mutex unverifiable — %s %s deferred", verb, strings.ToLower(kind))
@@ -167,7 +167,7 @@ func (c *topologySpreadZoneDeadlockCheck) applyTopologyPatch(
 		}
 		return
 	}
-	patched, _, err := c.PatchWorkloadAndStamp(ctx, logf.FromContext(ctx), probefw.WorkloadPatchOpts{
+	patched, _, err := c.deps.PatchWorkloadAndStamp(ctx, logf.FromContext(ctx), probefw.WorkloadPatchOpts{
 		Kind:            kind,
 		Namespace:       ns,
 		Name:            name,

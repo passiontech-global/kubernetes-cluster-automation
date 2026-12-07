@@ -27,7 +27,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/version"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -83,14 +82,10 @@ type k8sMinorVer struct {
 }
 
 type k8sVersionSkewAPIGuardCheck struct {
-	*probefw.Deps
-
 	targetMinorOverride k8sMinorVer
-	serverVersionFn     func(context.Context) (*version.Info, error)
 
 	skewEmitted      state.GaugeLedger[string]
 	helmEmitted      state.GaugeLedger[string]
-	eventCooldown    state.CooldownSet
 	helmCadence      probefw.HeavyCadence
 	lastHelmFindings []helmRemovedAPIFinding
 	helmGVKCache     map[string][]manifestGVK
@@ -111,14 +106,21 @@ func NewK8sVersionSkewAPIGuardCheck(d *probefw.Deps) probefw.Check {
 				"key", "NODE_AUTOMATION_TARGET_K8S_MINOR", "value", rawTarget)
 		}
 	}
-	return &k8sVersionSkewAPIGuardCheck{
-		Deps:                d,
+	c := &k8sVersionSkewAPIGuardCheck{
 		targetMinorOverride: target,
 		helmCadence: probefw.HeavyCadence{
 			Interval:   probefw.HeavyScanInterval,
 			StaggerKey: CheckNameK8sVersionSkewAPIGuard,
 		},
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameK8sVersionSkewAPIGuard,
+		WhyPrefix:     "k8s version skew / api guard: ",
+		JoinSep:       ", ",
+		EventCooldown: k8sSkewEventCooldown,
+		EventMaxSweep: k8sSkewMaxEventsSweep,
+		Run:           c.run,
+	})
 }
 
 type nodeSkewFinding struct {
@@ -134,33 +136,33 @@ type helmRemovedAPIFinding struct {
 	removedIn string
 }
 
-func (c *k8sVersionSkewAPIGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	checkName := cmp.Or(c.Name, CheckNameK8sVersionSkewAPIGuard)
-	skewEM := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, k8sSkewEventCooldown, k8sSkewMaxEventsSweep, checkName, now)
-	helmEM := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, k8sSkewEventCooldown, k8sSkewMaxEventsSweep, checkName, now)
+func (c *k8sVersionSkewAPIGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	deps := sc.Deps
+	now := sc.Now
+	checkName := sc.Check.CheckName()
+	skewEM := k8sevents.NewEventEmitter(deps.CS, sc.Log, sc.Check.EventCooldown(), k8sSkewEventCooldown, k8sSkewMaxEventsSweep, checkName, now)
+	helmEM := k8sevents.NewEventEmitter(deps.CS, sc.Log, sc.Check.EventCooldown(), k8sSkewEventCooldown, k8sSkewMaxEventsSweep, checkName, now)
 
-	var skewRep, helmRep, summaryRep probefw.SweepReport
+	var skewRep, helmRep probefw.SweepReport
 
-	srvVer, srvErr := c.getServerVersion(ctx, now)
+	srvVer, srvErr := c.getServerVersion(deps, now)
 	if srvErr != nil {
-		skewRep.CarryLedgerTo(&c.skewEmitted, "apiserver version query failed", &summaryRep, nil)
-		summaryRep.InfraErr(fmt.Errorf("server version: %w", srvErr))
+		skewRep.CarryLedgerTo(&c.skewEmitted, "apiserver version query failed", &sc.Report, nil)
+		sc.Report.InfraErr(fmt.Errorf("server version: %w", srvErr))
 	}
 
-	nodes, nodeErr := c.AllNodes(ctx)
+	nodes, nodeErr := deps.AllNodes(ctx)
 	if nodeErr != nil {
 		if srvErr == nil {
-			skewRep.CarryLedgerTo(&c.skewEmitted, "node list failed", &summaryRep, nil)
+			skewRep.CarryLedgerTo(&c.skewEmitted, "node list failed", &sc.Report, nil)
 		}
-		summaryRep.InfraErr(fmt.Errorf("list nodes: %w", nodeErr))
+		sc.Report.InfraErr(fmt.Errorf("list nodes: %w", nodeErr))
 	} else if srvErr == nil {
 		nodeFindings := evaluateNodeSkew(nodes, srvVer)
 		for _, f := range nodeFindings {
 			k := f.node + "/" + f.reason
 			skewRep.Flag(k8sVersionSkewGauge, k, []string{f.node, f.reason})
-			summaryRep.Find(f.node + " (" + f.reason + ": " + f.detail + ")")
+			sc.Report.Find(f.node + " (" + f.reason + ": " + f.detail + ")")
 			if !skewEM.Capped() {
 				skewEM.Emit(ctx, "skew:"+k, k8sevents.WarningEvent{
 					Namespace: "default",
@@ -177,18 +179,18 @@ func (c *k8sVersionSkewAPIGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	if srvErr != nil && !c.targetMinorOverride.valid {
-		helmRep.CarryLedgerTo(&c.helmEmitted, "apiserver version unavailable", &summaryRep, nil)
+		helmRep.CarryLedgerTo(&c.helmEmitted, "apiserver version unavailable", &sc.Report, nil)
 	} else {
 		target := c.resolveTargetMinor(srvVer)
-		helmFindings, helmErr := c.scanHelmDue(ctx, log, now, target)
+		helmFindings, helmErr := c.scanHelmDue(ctx, sc, target)
 		if helmErr != nil {
-			helmRep.CarryLedgerTo(&c.helmEmitted, "helm secret scan failed", &summaryRep, nil)
-			summaryRep.InfraErr(helmErr)
+			helmRep.CarryLedgerTo(&c.helmEmitted, "helm secret scan failed", &sc.Report, nil)
+			sc.Report.InfraErr(helmErr)
 		} else {
 			for _, f := range helmFindings {
 				k := f.namespace + "/" + f.release + "/" + f.gvk
 				helmRep.Flag(helmRemovedAPIGauge, k, []string{f.namespace, f.release, f.gvk})
-				summaryRep.Find(fmt.Sprintf("%s/%s uses removed API %s (target>=%d.%d, removed in %s)",
+				sc.Report.Find(fmt.Sprintf("%s/%s uses removed API %s (target>=%d.%d, removed in %s)",
 					f.namespace, f.release, f.gvk, target.major, target.minor, f.removedIn))
 				if !helmEM.Capped() {
 					note := fmt.Sprintf("Helm release %s/%s manifest contains Kubernetes API %s removed in %s (target %d.%d)",
@@ -210,10 +212,10 @@ func (c *k8sVersionSkewAPIGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	skewRep.Close(&c.skewEmitted, k8sVersionSkewGauge.DeleteLabelValues)
 	helmRep.Close(&c.helmEmitted, helmRemovedAPIGauge.DeleteLabelValues)
-	return summaryRep.Verdict("k8s version skew / api guard: ", ", ")
+	return sc.Finish()
 }
 
-func (c *k8sVersionSkewAPIGuardCheck) getServerVersion(ctx context.Context, now time.Time) (k8sMinorVer, error) {
+func (c *k8sVersionSkewAPIGuardCheck) getServerVersion(deps *probefw.Deps, now time.Time) (k8sMinorVer, error) {
 	cadenceTTL := c.helmCadence.Interval
 	if cadenceTTL <= 0 {
 		cadenceTTL = probefw.HeavyScanInterval
@@ -221,13 +223,7 @@ func (c *k8sVersionSkewAPIGuardCheck) getServerVersion(ctx context.Context, now 
 	if !c.serverVerAt.IsZero() && now.Sub(c.serverVerAt) < cadenceTTL {
 		return c.cachedServerVer, nil
 	}
-	var info *version.Info
-	var err error
-	if c.serverVersionFn != nil {
-		info, err = c.serverVersionFn(ctx)
-	} else {
-		info, err = c.CS.Discovery().ServerVersion()
-	}
+	info, err := deps.CS.Discovery().ServerVersion()
 	if err != nil {
 		return k8sMinorVer{}, err
 	}

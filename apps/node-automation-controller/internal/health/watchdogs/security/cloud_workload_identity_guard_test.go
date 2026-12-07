@@ -98,7 +98,7 @@ func TestCloudWorkloadIdentityNodeConditionBouncesProxyPod(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = ""
 	p.Now = func() time.Time { return now }
-	chk := NewCloudWorkloadIdentityGuardCheck(p).(*cloudWorkloadIdentityGuardCheck)
+	chk := NewCloudWorkloadIdentityGuardCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
@@ -132,7 +132,7 @@ func TestCloudWorkloadIdentityPodUnreadyRespectsDryRunAndPersistence(t *testing.
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = ""
 	p.Now = func() time.Time { return now }
-	chk := NewCloudWorkloadIdentityGuardCheck(p).(*cloudWorkloadIdentityGuardCheck)
+	chk := NewCloudWorkloadIdentityGuardCheck(p)
 
 	// Sweep 1 (t=0): arms firstSeen, must pass and not delete yet.
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
@@ -150,8 +150,13 @@ func TestCloudWorkloadIdentityPodUnreadyRespectsDryRunAndPersistence(t *testing.
 	}
 
 	// Sweep 3 (live, heal disabled): still does NOT delete pod.
-	chk.healEnabled = false
-	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+	t.Setenv(cloudWIHealEnv, "false")
+	chkDisabled := NewCloudWorkloadIdentityGuardCheck(p)
+	if res := probetest.Drive(t, t.Context(), p, chkDisabled); !res.Pass {
+		t.Fatalf("first unready sweep on heal-disabled check must pass before 5m persistence: %+v", res)
+	}
+	now = now.Add(6 * time.Minute)
+	if res := probetest.Drive(t, t.Context(), p, chkDisabled); res.Pass {
 		t.Fatal("expected check fail with heal disabled")
 	}
 	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
@@ -159,7 +164,6 @@ func TestCloudWorkloadIdentityPodUnreadyRespectsDryRunAndPersistence(t *testing.
 	}
 
 	// Sweep 4 (live, heal enabled): deletes pod.
-	chk.healEnabled = true
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("expected check fail when bouncing pod")
 	}
@@ -178,7 +182,7 @@ func TestCloudWorkloadIdentitySTSThrottlingViaPromQL(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return now }
 	p.Cfg.HTTPContent.URL = srv.URL
-	chk := NewCloudWorkloadIdentityGuardCheck(p).(*cloudWorkloadIdentityGuardCheck)
+	chk := NewCloudWorkloadIdentityGuardCheck(p)
 
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first STS throttle sighting must wait 5m persistence: %+v", res)

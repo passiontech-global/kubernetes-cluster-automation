@@ -50,6 +50,7 @@ func (c *ssaWarCheck) emitWarning(
 
 func (c *ssaWarCheck) reconcilePauseBreakers(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	workloads []ssaWarWorkload,
@@ -59,18 +60,19 @@ func (c *ssaWarCheck) reconcilePauseBreakers(
 
 	// Always auto-clear expired TTL pauses stamped by this guard, even if the
 	// pause gate was subsequently flipped off.
-	c.clearExpiredPauses(ctx, log, now, workloads)
+	c.clearExpiredPauses(ctx, d, log, now, workloads)
 
 	if !c.pauseEnabled {
 		return
 	}
 	for _, f := range findings {
-		c.maybeApplyPause(ctx, log, now, f)
+		c.maybeApplyPause(ctx, d, log, now, f)
 	}
 }
 
 func (c *ssaWarCheck) maybeApplyPause(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	f ssaWarFinding,
@@ -96,16 +98,16 @@ func (c *ssaWarCheck) maybeApplyPause(
 
 	targetKey := w.ns + "/" + w.kind + "/" + w.name
 	healKey := probefw.SelfHealKey(CheckNameSSAFieldManagerWarGuard, "pause/"+targetKey)
-	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: ssaWarHealCooldown, Now: now})
+	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Heals: &d.Heals, Key: healKey, Cooldown: ssaWarHealCooldown, Now: now})
 	if unverifiable {
-		c.IncError(ctx)
+		d.IncError(ctx)
 		return
 	}
 	if !proceed {
 		return
 	}
-	if allowed, reason := c.TryAcquireTarget(ctx, CheckNameSSAFieldManagerWarGuard, targetKey, now); !allowed {
-		c.RefundGrant(ctx, now)
+	if allowed, reason := d.TryAcquireTarget(ctx, CheckNameSSAFieldManagerWarGuard, targetKey, now); !allowed {
+		d.RefundGrant(ctx, now)
 		log.Info("DEFER: ssa war pause target circuit open", "workload", targetKey, "reason", reason)
 		return
 	}
@@ -117,25 +119,25 @@ func (c *ssaWarCheck) maybeApplyPause(
 		ssaWarAnnoPauseUntil: until,
 	})
 	if err != nil {
-		c.RefundGrant(ctx, now)
-		c.RefundTarget(ctx, CheckNameSSAFieldManagerWarGuard, targetKey, now)
-		c.IncError(ctx)
+		d.RefundGrant(ctx, now)
+		d.RefundTarget(ctx, CheckNameSSAFieldManagerWarGuard, targetKey, now)
+		d.IncError(ctx)
 		return
 	}
 
-	executed, perr := c.patchWorkloadMerge(ctx, heal.MutationOpts{
-		CS:            c.CS,
+	executed, perr := c.patchWorkloadMerge(ctx, d, heal.MutationOpts{
+		CS:            d.CS,
 		Obj:           w.obj,
 		Action:        "ssa-war-flux-pause",
 		Now:           now,
 		BudgetGranted: true,
 		TargetModule:  CheckNameSSAFieldManagerWarGuard,
 		TargetKey:     targetKey,
-		Policy:        c.Policy,
+		Policy:        d.Policy,
 	}, w, payload)
 	if perr != nil {
 		if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
-			c.IncError(ctx)
+			d.IncError(ctx)
 		}
 		log.Error(perr, "ssa war Flux pause patch failed", "workload", targetKey)
 		return
@@ -144,14 +146,15 @@ func (c *ssaWarCheck) maybeApplyPause(
 		return
 	}
 	kube.RecordAnnoPatch(ctx, w.obj, payload)
-	c.invalidateWorkloadKind(ctx, w.kind)
-	c.Heals.Stamp(healKey, now)
+	c.invalidateWorkloadKind(ctx, d, w.kind)
+	d.Heals.Stamp(healKey, now)
 	log.Info("ACTION: paused Flux reconcile on SSA field-manager war workload",
 		"workload", targetKey, "pauseAnno", pauseAnnoKey, "until", until, "managers", f.managers)
 }
 
 func (c *ssaWarCheck) clearExpiredPauses(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	workloads []ssaWarWorkload,
@@ -169,9 +172,9 @@ func (c *ssaWarCheck) clearExpiredPauses(
 
 		targetKey := w.ns + "/" + w.kind + "/" + w.name
 		healKey := probefw.SelfHealKey(CheckNameSSAFieldManagerWarGuard, "clear/"+targetKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, SkipPartitionGuard: true, Key: healKey, Now: now})
+		proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, SkipPartitionGuard: true, Key: healKey, Now: now})
 		if unverifiable {
-			c.IncError(ctx)
+			d.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -190,57 +193,57 @@ func (c *ssaWarCheck) clearExpiredPauses(
 		}
 		payload, err := kube.MergePatchAnnos(annos)
 		if err != nil {
-			c.IncError(ctx)
+			d.IncError(ctx)
 			continue
 		}
 
-		executed, perr := c.patchWorkloadMerge(ctx, heal.MutationOpts{
-			CS:     c.CS,
+		executed, perr := c.patchWorkloadMerge(ctx, d, heal.MutationOpts{
+			CS:     d.CS,
 			Obj:    w.obj,
 			Action: "ssa-war-flux-pause-clear",
 			Now:    now,
-			Policy: c.Policy,
+			Policy: d.Policy,
 		}, w, payload)
 		if perr != nil {
 			if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
-				c.IncError(ctx)
+				d.IncError(ctx)
 			}
 			log.Error(perr, "ssa war Flux pause clear failed", "workload", targetKey)
 			continue
 		}
 		if executed {
 			kube.RecordAnnoPatch(ctx, w.obj, payload)
-			c.invalidateWorkloadKind(ctx, w.kind)
+			c.invalidateWorkloadKind(ctx, d, w.kind)
 			log.Info("ACTION: cleared expired SSA field-manager war Flux pause", "workload", targetKey)
 		}
 	}
 }
 
-func (c *ssaWarCheck) patchWorkloadMerge(ctx context.Context, opts heal.MutationOpts, w ssaWarWorkload, payload []byte) (bool, error) {
+func (c *ssaWarCheck) patchWorkloadMerge(ctx context.Context, d *probefw.Deps, opts heal.MutationOpts, w ssaWarWorkload, payload []byte) (bool, error) {
 	if opts.Policy == nil {
-		opts.Policy = c.Policy
+		opts.Policy = d.Policy
 	}
 	return heal.PatchObject(ctx, opts, func(pctx context.Context) error {
 		if w.kind == "Rollout" {
-			if c.Dyn == nil {
+			if d.Dyn == nil {
 				return nil
 			}
-			_, err := c.Dyn.Resource(k8smeta.GVRArgoRollout).Namespace(w.ns).Patch(
+			_, err := d.Dyn.Resource(k8smeta.GVRArgoRollout).Namespace(w.ns).Patch(
 				pctx, w.name, types.MergePatchType, payload, metav1.PatchOptions{})
 			return err
 		}
-		return probefw.PatchTypedWorkload(pctx, c.CS, w.kind, w.ns, w.name, types.MergePatchType, payload, nil)
+		return probefw.PatchTypedWorkload(pctx, d.CS, w.kind, w.ns, w.name, types.MergePatchType, payload, nil)
 	})
 }
 
-func (c *ssaWarCheck) invalidateWorkloadKind(ctx context.Context, kind string) {
+func (c *ssaWarCheck) invalidateWorkloadKind(ctx context.Context, d *probefw.Deps, kind string) {
 	switch kind {
 	case "Deployment":
-		c.InvalidateDeployments(ctx)
+		d.InvalidateDeployments(ctx)
 	case "StatefulSet":
-		c.InvalidateStatefulSets(ctx)
+		d.InvalidateStatefulSets(ctx)
 	case "Rollout":
-		c.InvalidateUnstructuredGVR(ctx, k8smeta.GVRArgoRollout)
+		d.InvalidateUnstructuredGVR(ctx, k8smeta.GVRArgoRollout)
 	}
 }
 

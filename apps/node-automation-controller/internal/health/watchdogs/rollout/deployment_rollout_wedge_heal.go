@@ -27,14 +27,14 @@ import (
 )
 
 func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
-	log logr.Logger, d *appsv1.Deployment, rsList []rsCensusRow,
+	deps *probefw.Deps, log logr.Logger, d *appsv1.Deployment, rsList []rsCensusRow,
 	antiAffinity bool, allowAAUnwedge bool, now time.Time) (bool, error) {
 
 	ns, name := d.Namespace, d.Name
 	// Stage 1 — terminal pod GC: Failed-phase or Evicted pods owned
 	// by this Deployment's ReplicaSets. Terminal-object GC is
 	// exempt from the maintenance mutex by contract.
-	pods, err := p.PodsIn(ctx, ns)
+	pods, err := deps.PodsIn(ctx, ns)
 	if err != nil {
 		return false, fmt.Errorf("list pods: %w", err)
 	}
@@ -55,13 +55,13 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 			continue
 		}
 		executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
-			CS:     p.CS,
+			CS:     deps.CS,
 			Obj:    pod,
 			Action: "gc-terminal-rollout-pod",
 			Now:    now,
-			Policy: p.Policy,
+			Policy: deps.Policy,
 		}, func(dctx context.Context) error {
-			return p.CS.CoreV1().Pods(ns).Delete(dctx, pod.Name,
+			return deps.CS.CoreV1().Pods(ns).Delete(dctx, pod.Name,
 				metav1.DeleteOptions{
 					Preconditions: metav1.NewUIDPreconditions(string(pod.UID)),
 				})
@@ -70,7 +70,7 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 			if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
 				continue
 			}
-			p.IncError(ctx)
+			deps.IncError(ctx)
 			log.Error(err, "rollout wedge terminal pod delete failed",
 				"pod", ns+"/"+pod.Name)
 			continue
@@ -82,7 +82,7 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 		// Tombstone the UID in the sweep overlay and shared census: later
 		// checks in the same sweep must not act on (or re-delete) this pod.
 		kube.MarkPodDeleted(ctx, pod.UID)
-		p.Census.MarkPodDeleted(pod.UID)
+		deps.Census.MarkPodDeleted(pod.UID)
 		log.Info("GC: deleted terminal pod blocking rollout",
 			"pod", ns+"/"+pod.Name, "deployment", ns+"/"+name)
 	}
@@ -110,9 +110,9 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 		if len(toZero) > 0 {
 			ck2 := probefw.SelfHealKey(CheckNameDeploymentRolloutWedge,
 				ns+"/"+name+"/rs-zero")
-			proceed2, unverifiable2 := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.nudgeHeals, Key: ck2, Cooldown: rolloutWedgeRSZeroCooldown, Now: now})
+			proceed2, unverifiable2 := deps.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.nudgeHeals, Key: ck2, Cooldown: rolloutWedgeRSZeroCooldown, Now: now})
 			if unverifiable2 {
-				p.IncError(ctx)
+				deps.IncError(ctx)
 				return false, nil
 			}
 			if proceed2 {
@@ -123,13 +123,13 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 						"spec": map[string]any{"replicas": int32(0)},
 					})
 					executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-						CS:     p.CS,
+						CS:     deps.CS,
 						Obj:    d,
 						Action: "zero-stale-rs",
 						Now:    now,
-						Policy: p.Policy,
+						Policy: deps.Policy,
 					}, func(ctx context.Context) error {
-						_, e := p.CS.AppsV1().ReplicaSets(ns).Patch(ctx, rs.name,
+						_, e := deps.CS.AppsV1().ReplicaSets(ns).Patch(ctx, rs.name,
 							types.MergePatchType, payload, metav1.PatchOptions{})
 						return e
 					})
@@ -138,7 +138,7 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 							nonExec++
 							continue
 						}
-						p.IncError(ctx)
+						deps.IncError(ctx)
 						log.Error(perr, "rollout wedge stale RS zero failed",
 							"replicaset", ns+"/"+rs.name)
 						continue
@@ -153,19 +153,19 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 				}
 				if zeroed > 0 {
 					p.nudgeHeals.Stamp(ck2, now)
-					p.InvalidateReplicaSets(ctx)
+					deps.InvalidateReplicaSets(ctx)
 					// ONE stage per sweep — the quota picture changed.
 					return false, nil
 				}
 				if nonExec == len(toZero) {
-					p.RefundGrant(ctx, now)
+					deps.RefundGrant(ctx, now)
 				}
 			}
 		}
 	}
 	if antiAffinity {
 		if p.antiaffinityUnwedgeEnabled && allowAAUnwedge {
-			return p.maybeScaleDownOldRSForAntiAffinity(ctx, log, d, rsList, now), nil
+			return p.maybeScaleDownOldRSForAntiAffinity(ctx, deps, log, d, rsList, now), nil
 		}
 		// Never apply Stage 3 template nudge to an anti-affinity deadlock:
 		// spinning up another ReplicaSet worsens the node-slot bottleneck.
@@ -182,98 +182,56 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 	// gate allows. The wider-of in-RAM+annotation window keeps a
 	// restarted operator honest.
 	ck := probefw.SelfHealKey(CheckNameDeploymentRolloutWedge, ns+"/"+name)
-	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Obj: d, AnnoKey: kube.AnnoLastDeploymentUnstick, Heals: &p.nudgeHeals, Key: ck, Cooldown: rolloutWedgeNudgeCooldown, Now: now})
+	proceed, unverifiable := deps.HealAllowed(ctx, log, heal.GateOpts{Obj: d, AnnoKey: kube.AnnoLastDeploymentUnstick, Heals: &p.nudgeHeals, Key: ck, Cooldown: rolloutWedgeNudgeCooldown, Now: now})
 	if unverifiable {
-		p.IncError(ctx)
+		deps.IncError(ctx)
 		return false, nil
 	}
 	if !proceed {
 		return false, nil
 	}
-	wKey := ns + "/Deployment/" + name
-	if !kube.TryReserveWorkloadKey(ctx, wKey) {
-		p.RefundGrant(ctx, now)
-		log.Info("SKIP: rollout wedge nudge — workload already disrupted this sweep",
-			"deployment", ns+"/"+name)
-		return false, nil
-	}
-	if heal.ResolvePolicy(ctx, p.Policy).CheckDryRunAt(ctx, p.CS, d, "nudge-deployment-rollout", now) {
-		kube.ReleaseWorkloadKey(ctx, wKey)
-		p.RefundGrant(ctx, now)
-		return false, nil
-	}
-	if !p.FluxPatchGate(ctx, "deployment", d, CheckNameDeploymentRolloutWedge+":"+ns+"/"+name, now) {
-		kube.ReleaseWorkloadKey(ctx, wKey)
-		p.RefundGrant(ctx, now)
-		log.Info("SKIP: rollout wedge nudge — Flux Heal-Revert Loop",
-			"deployment", ns+"/"+name)
-		return false, nil
-	}
-	patch := kube.RestartTemplatePatch(now)
-	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-		CS:            p.CS,
+	patched, attempted, err := deps.PatchWorkloadAndStamp(ctx, log, probefw.WorkloadPatchOpts{
+		Kind:          "Deployment",
+		Namespace:     ns,
+		Name:          name,
 		Obj:           d,
 		Action:        "nudge-deployment-rollout",
+		PatchType:     types.StrategicMergePatchType,
+		Payload:       kube.RestartTemplatePatch(now),
 		Now:           now,
-		Policy:        p.Policy,
+		FluxGateKey:   CheckNameDeploymentRolloutWedge + ":" + ns + "/" + name,
+		WorkloadKey:   ns + "/Deployment/" + name,
 		BudgetGranted: true,
-	}, func(ctx context.Context) error {
-		_, perr := p.CS.AppsV1().Deployments(ns).Patch(ctx, name,
-			types.StrategicMergePatchType, patch, metav1.PatchOptions{})
-		return perr
+		Heals:         &p.nudgeHeals,
+		HealKey:       ck,
+		StampAnno:     kube.AnnoLastDeploymentUnstick,
 	})
 	if err != nil {
-		kube.ReleaseWorkloadKey(ctx, wKey)
-		p.IncError(ctx)
+		if attempted {
+			deps.IncError(ctx)
+		}
 		log.Error(err, "rollout wedge template nudge failed",
 			"deployment", ns+"/"+name)
 		return false, nil
 	}
-	if !executed {
-		kube.ReleaseWorkloadKey(ctx, wKey)
+	if !patched {
 		return false, nil
-	}
-	// H36d: stamp in-RAM cooldown unconditionally once the nudge patch executed
-	// so transient StampPersisted errors do not allow an uncooled repeat nudge.
-	p.nudgeHeals.Stamp(ck, now)
-	if err := heal.StampPersisted(ctx, d,
-		func(ctx context.Context, data []byte) error {
-			_, err := heal.PatchObject(ctx, heal.MutationOpts{
-				CS:     p.CS,
-				Obj:    d,
-				Action: "stamp-deployment-unstick",
-				Now:    now,
-				Policy: p.Policy,
-			}, func(pctx context.Context) error {
-				_, perr := p.CS.AppsV1().Deployments(ns).Patch(pctx, name,
-					types.MergePatchType, data, metav1.PatchOptions{})
-				return perr
-			})
-			return err
-		}, kube.AnnoLastDeploymentUnstick, &p.nudgeHeals, ck, now); err != nil {
-		p.IncError(ctx)
-		log.Error(err, "rollout wedge nudge stamp failed",
-			"deployment", ns+"/"+name)
 	}
 	log.Info("ACTION: deployment rollout wedge template nudge",
 		"deployment", ns+"/"+name)
-	p.InvalidateDeployments(ctx)
 	return false, nil
 }
 
 // emitWedgeEvent fires ONE deduped Warning event per window naming
 // the wedged Deployments.
-func (p *deploymentRolloutWedgeCheck) emitWedgeEvent(ctx context.Context,
-	log logr.Logger, findings []string, now time.Time) {
-
-	if len(findings) == 0 {
+func emitWedgeEvent(ctx context.Context, sc *probefw.SweepContext, findings []string) {
+	if len(findings) == 0 || sc.Events == nil {
 		return
 	}
 	ck := probefw.SelfHealKey(CheckNameDeploymentRolloutWedge, "event")
-	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, rolloutWedgeEventCooldown, 20, p.Name, now)
-	em.OnError = func() { p.IncError(ctx) }
-	em.Emit(ctx, ck, k8sevents.WarningEvent{
-		Name:      "deployment-rollout-wedge-" + now.Format("20060102-150405"),
+	sc.Events.OnError = func() { sc.Deps.IncError(ctx) }
+	sc.Events.Emit(ctx, ck, k8sevents.WarningEvent{
+		Name:      "deployment-rollout-wedge-" + sc.Now.Format("20060102-150405"),
 		Namespace: metav1.NamespaceDefault,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",
@@ -341,8 +299,9 @@ func rollingUpdateMaxSurgeZeroUnavail(d *appsv1.Deployment) bool {
 	return intOrStringZero(ru.MaxUnavailable) && intOrStringPositive(ru.MaxSurge, true)
 }
 
-func (p *deploymentRolloutWedgeCheck) hasAntiAffinityPendingPod(
+func hasAntiAffinityPendingPod(
 	ctx context.Context,
+	deps *probefw.Deps,
 	ns string,
 	rsList []rsCensusRow,
 ) bool {
@@ -361,7 +320,7 @@ func (p *deploymentRolloutWedgeCheck) hasAntiAffinityPendingPod(
 	if !hasOldReady {
 		return false
 	}
-	pods, err := p.PodsIn(ctx, ns)
+	pods, err := deps.PodsIn(ctx, ns)
 	if err != nil {
 		return false
 	}
@@ -383,18 +342,20 @@ func (p *deploymentRolloutWedgeCheck) hasAntiAffinityPendingPod(
 	return false
 }
 
-func (p *deploymentRolloutWedgeCheck) emitAntiAffinityWedgeEvent(
+func emitAntiAffinityWedgeEvent(
 	ctx context.Context,
-	log logr.Logger,
+	sc *probefw.SweepContext,
 	d *appsv1.Deployment,
 	schedulableWorkers int,
-	now time.Time,
 ) {
+	if sc.Events == nil {
+		return
+	}
 	key := d.Namespace + "/" + d.Name
 	ck := probefw.SelfHealKey(CheckNameDeploymentRolloutWedge, "antiaffinity/"+key)
-	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, rolloutWedgeEventCooldown, 20, p.Name, now)
-	em.Emit(ctx, ck, k8sevents.WarningEvent{
-		Name:      k8sevents.TruncatedEventName("deploy-antiaffinity."+d.Name, key, now),
+	sc.Events.OnError = nil
+	sc.Events.Emit(ctx, ck, k8sevents.WarningEvent{
+		Name:      k8sevents.TruncatedEventName("deploy-antiaffinity."+d.Name, key, sc.Now),
 		Namespace: d.Namespace,
 		Reason:    "DeploymentAntiAffinityWedge",
 		Note: fmt.Sprintf(
@@ -407,7 +368,7 @@ func (p *deploymentRolloutWedgeCheck) emitAntiAffinityWedgeEvent(
 			Name:       d.Name,
 			UID:        d.UID,
 		},
-		ReportingInstance: p.Name,
+		ReportingInstance: sc.Deps.Name,
 	})
 }
 
@@ -418,11 +379,12 @@ func ptrInt32(v *int32) int32 {
 	return *v
 }
 
-func (p *deploymentRolloutWedgeCheck) deploymentPDBAllowsDisruption(
+func deploymentPDBAllowsDisruption(
 	ctx context.Context,
+	deps *probefw.Deps,
 	d *appsv1.Deployment,
 ) bool {
-	pdbs, err := p.AllPDBs(ctx)
+	pdbs, err := deps.AllPDBs(ctx)
 	if err != nil {
 		return false // fail closed on PDB check error
 	}
@@ -445,6 +407,7 @@ func (p *deploymentRolloutWedgeCheck) deploymentPDBAllowsDisruption(
 
 func (p *deploymentRolloutWedgeCheck) maybeScaleDownOldRSForAntiAffinity(
 	ctx context.Context,
+	deps *probefw.Deps,
 	log logr.Logger,
 	d *appsv1.Deployment,
 	rsList []rsCensusRow,
@@ -455,7 +418,7 @@ func (p *deploymentRolloutWedgeCheck) maybeScaleDownOldRSForAntiAffinity(
 		probefw.IsDBQuorumWorkload(d.Spec.Template.Labels) {
 		return false
 	}
-	if !p.deploymentPDBAllowsDisruption(ctx, d) {
+	if !deploymentPDBAllowsDisruption(ctx, deps, d) {
 		log.Info("SKIP: anti-affinity unwedge blocked by PodDisruptionBudget",
 			"deployment", d.Namespace+"/"+d.Name)
 		return false
@@ -473,9 +436,9 @@ func (p *deploymentRolloutWedgeCheck) maybeScaleDownOldRSForAntiAffinity(
 	}
 	ck := probefw.SelfHealKey(CheckNameDeploymentRolloutWedge,
 		d.Namespace+"/"+d.Name+"/antiaffinity-scale")
-	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.antiAffinityHeals, Key: ck, Cooldown: rolloutWedgeRSZeroCooldown, Now: now})
+	proceed, unverifiable := deps.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.antiAffinityHeals, Key: ck, Cooldown: rolloutWedgeRSZeroCooldown, Now: now})
 	if unverifiable {
-		p.IncError(ctx)
+		deps.IncError(ctx)
 		return false
 	}
 	if !proceed {
@@ -486,19 +449,19 @@ func (p *deploymentRolloutWedgeCheck) maybeScaleDownOldRSForAntiAffinity(
 		"spec": map[string]any{"replicas": targetReplicas},
 	})
 	if err != nil {
-		p.RefundGrant(ctx, now)
-		p.IncError(ctx)
+		deps.RefundGrant(ctx, now)
+		deps.IncError(ctx)
 		return false
 	}
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-		CS:            p.CS,
+		CS:            deps.CS,
 		Obj:           d,
 		Action:        "scale-down-old-rs",
 		Now:           now,
 		BudgetGranted: true,
-		Policy:        p.Policy,
+		Policy:        deps.Policy,
 	}, func(ctx context.Context) error {
-		_, perr := p.CS.AppsV1().ReplicaSets(d.Namespace).Patch(ctx, oldTarget.name,
+		_, perr := deps.CS.AppsV1().ReplicaSets(d.Namespace).Patch(ctx, oldTarget.name,
 			types.MergePatchType, payload, metav1.PatchOptions{})
 		return perr
 	})
@@ -512,7 +475,7 @@ func (p *deploymentRolloutWedgeCheck) maybeScaleDownOldRSForAntiAffinity(
 		if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
 			return false
 		}
-		p.IncError(ctx)
+		deps.IncError(ctx)
 		log.Error(err, "anti-affinity old ReplicaSet scale-down failed",
 			"replicaset", d.Namespace+"/"+oldTarget.name, "deployment", d.Namespace+"/"+d.Name)
 		return false
@@ -521,7 +484,7 @@ func (p *deploymentRolloutWedgeCheck) maybeScaleDownOldRSForAntiAffinity(
 		return false
 	}
 	p.antiAffinityHeals.Stamp(ck, now)
-	p.InvalidateReplicaSets(ctx)
+	deps.InvalidateReplicaSets(ctx)
 	log.Info("ACTION: scaled down old ReplicaSet by 1 to unblock PodAntiAffinity+maxSurge deadlock",
 		"replicaset", d.Namespace+"/"+oldTarget.name, "deployment", d.Namespace+"/"+d.Name,
 		"from", oldTarget.replicas, "to", targetReplicas)

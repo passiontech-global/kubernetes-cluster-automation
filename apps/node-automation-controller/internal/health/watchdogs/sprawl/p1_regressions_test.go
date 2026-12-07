@@ -38,7 +38,7 @@ func TestSprawlBudgetExhaustedDoesNotClaimGCd(t *testing.T) {
 
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+	chk := newSprawlTestHarness(p)
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if strings.Contains(res.Why, "completed analysisruns GC'd") {
 		t.Fatalf("exhausted orphanBudget must not falsely report analysisruns GC'd, got %q", res.Why)

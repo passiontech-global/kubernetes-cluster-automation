@@ -39,40 +39,30 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
-// criticalDaemonSetStarvationCheck is the DS starvation detector +
-// compat-label healer.
-type criticalDaemonSetStarvationCheck struct {
-	*probefw.Deps
-
-	// seen tracks each zero-desired DS's first-seen sweep — the
-	// persistence window; pruned on recovery so a later starvation
-	// re-arms.
-	seen state.FirstSeenLedger
-	// emitted is the emitted-gauge ledger.
-	emitted state.GaugeLedger[string]
-	// eventHealed dedupes the cluster Event per window.
-	eventHealed state.CooldownSet
-}
-
 // NewCriticalDaemonSetStarvationCheck builds the check.
 func NewCriticalDaemonSetStarvationCheck(d *probefw.Deps) probefw.Check {
-	return &criticalDaemonSetStarvationCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:            CheckNameCriticalDSStarvation,
+		Gauge:           criticalDSStarvationGauge,
+		WhyPrefix:       "critical daemonsets starved: ",
+		EventCooldown:   criticalDSEventCooldown,
+		EventMaxSweep:   20,
+		FirstSeenMinAge: criticalDSMinAge,
+		Run:             runCriticalDaemonSetStarvation,
+	})
 }
 
 const (
@@ -174,22 +164,13 @@ func compatLabelsForNode(n *corev1.Node) map[string]string {
 	return kube.CompatNodeLabels(n.Labels)
 }
 
-// Run audits every DaemonSet for the starvation signatures and
-// heals the compat-label half of the deprecated-selector wedge.
-func (p *criticalDaemonSetStarvationCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
-	p.eventHealed.PruneExpired(now, criticalDSEventCooldown)
-	var rep probefw.SweepReport
-
-	dss, err := p.AllDaemonSets(ctx)
+// runCriticalDaemonSetStarvation audits every DaemonSet for the starvation
+// signatures and heals the compat-label half of the deprecated-selector wedge.
+func runCriticalDaemonSetStarvation(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	dss, err := sc.Deps.AllDaemonSets(ctx)
 	if err != nil {
-		rep.CarryLedger(&p.emitted, "daemonset list error")
-		rep.InfraErr(fmt.Errorf("list daemonsets: %w", err))
-		return rep.Result(&p.emitted, criticalDSStarvationGauge.DeleteLabelValues,
-			"critical daemonsets starved: ", ", ")
+		return sc.CarryInfraFinish("daemonset list error", fmt.Errorf("list daemonsets: %w", err))
 	}
-	seenKeep := map[string]bool{}
 	healCandidates := map[string][]string{} // dsKey → deprecated keys
 	starved := false
 	for i := range dss {
@@ -205,14 +186,10 @@ func (p *criticalDaemonSetStarvationCheck) Run(ctx context.Context) probefw.Resu
 			// pins) legitimately desires 0 when no node matches —
 			// flagging it is a false positive; only an
 			// unrestricted DS wanting every node can starve.
-			first, _ := p.seen.Observe("ds/"+key, now)
-			seenKeep[key] = true
-			if now.Sub(first) >= criticalDSMinAge {
+			if sc.Persisted("ds/" + key) {
 				reasons = append(reasons, "zero_desired")
 				starved = true
 			}
-		} else {
-			p.seen.Forget("ds/" + key)
 		}
 		if dep := dsDeprecatedSelectorKeys(ds); len(dep) > 0 {
 			reasons = append(reasons, "deprecated_selector")
@@ -222,27 +199,22 @@ func (p *criticalDaemonSetStarvationCheck) Run(ctx context.Context) probefw.Resu
 			continue
 		}
 		for _, reason := range reasons {
-			rep.Flag(criticalDSStarvationGauge, key+"/"+reason,
-				[]string{ds.Namespace, ds.Name, reason})
+			sc.Flag(key+"/"+reason, ds.Namespace, ds.Name, reason)
 		}
-		rep.Find(key + "(" + strings.Join(reasons, ",") + ")")
+		sc.Report.Find(key + "(" + strings.Join(reasons, ",") + ")")
 	}
-	p.seen.Prune(func(k string) bool {
-		return seenKeep[strings.TrimPrefix(k, "ds/")]
-	})
 
 	if starved || len(healCandidates) > 0 {
 		// The event fires on ANY persisted starvation finding —
 		// gating it on healCandidates alone meant a pure
 		// zero_desired wedge (no deprecated keys to heal) was
 		// flagged in metrics but never paged.
-		p.emitStarvationEvent(ctx, log, rep.Findings(), now)
+		emitStarvationEvent(ctx, sc)
 	}
 	if len(healCandidates) > 0 {
-		p.healCompatLabels(ctx, log, healCandidates, now)
+		healCompatLabels(ctx, sc, healCandidates)
 	}
-	return rep.Result(&p.emitted, criticalDSStarvationGauge.DeleteLabelValues,
-		"critical daemonsets starved: ", ", ")
+	return sc.Finish()
 }
 
 // dsHasNodeRestriction reports whether the DS scopes itself to a
@@ -269,12 +241,14 @@ func dsHasNodeRestriction(ds *appsv1.DaemonSet) bool {
 // node for each flagged DaemonSet — bounded by the per-DS cooldown
 // and the shared maintenance mutex. Nodes are patched through the
 // typed merge patch (labels map merge), never a replace.
-func (p *criticalDaemonSetStarvationCheck) healCompatLabels(ctx context.Context,
-	log logr.Logger, candidates map[string][]string, now time.Time) {
+func healCompatLabels(ctx context.Context, sc *probefw.SweepContext, candidates map[string][]string) {
+	deps := sc.Deps
+	log := sc.Log
+	now := sc.Now
 
-	nodes, err := p.AllNodes(ctx)
+	nodes, err := deps.AllNodes(ctx)
 	if err != nil {
-		p.IncError(ctx)
+		deps.IncError(ctx)
 		log.Info("WARN: critical DS starvation node census failed", "error", err)
 		return
 	}
@@ -323,10 +297,10 @@ func (p *criticalDaemonSetStarvationCheck) healCompatLabels(ctx context.Context,
 			continue // nothing to heal — no grant spent
 		}
 		ck := probefw.SelfHealKey(CheckNameCriticalDSStarvation, key)
-		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: ck, Cooldown: criticalDSHealCooldown, Now: now})
+		proceed, unverifiable := deps.HealAllowed(ctx, log, heal.GateOpts{Heals: &deps.Heals, Key: ck, Cooldown: criticalDSHealCooldown, Now: now})
 		switch {
 		case unverifiable:
-			p.IncError(ctx)
+			deps.IncError(ctx)
 			return
 		case !proceed:
 			continue
@@ -336,18 +310,18 @@ func (p *criticalDaemonSetStarvationCheck) healCompatLabels(ctx context.Context,
 			patch := []byte(fmt.Sprintf(
 				`{"metadata":{"labels":%s}}`, mustJSONMap(np.need)))
 			executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-				CS:     p.CS,
+				CS:     deps.CS,
 				Obj:    np.node,
 				Action: "patch-compat-labels",
 				Now:    now,
-				Policy: p.Policy,
+				Policy: deps.Policy,
 			}, func(pctx context.Context) error {
-				_, perr := p.CS.CoreV1().Nodes().Patch(pctx, np.name,
+				_, perr := deps.CS.CoreV1().Nodes().Patch(pctx, np.name,
 					types.MergePatchType, patch, metav1.PatchOptions{})
 				return perr
 			})
 			if err != nil {
-				p.IncError(ctx)
+				deps.IncError(ctx)
 				log.Error(err, "critical DS starvation compat-label patch failed",
 					"node", np.name, "daemonset", key)
 				continue
@@ -364,12 +338,12 @@ func (p *criticalDaemonSetStarvationCheck) healCompatLabels(ctx context.Context,
 			}
 		}
 		if patched > 0 {
-			p.Heals.Stamp(ck, now)
-			p.InvalidateNodes(ctx)
+			deps.Heals.Stamp(ck, now)
+			deps.InvalidateNodes(ctx)
 			log.Info("ACTION: patched compat labels for starved daemonset",
 				"daemonset", key, "deprecatedKeys", depKeys, "nodesPatched", patched)
 		} else {
-			p.RefundGrant(ctx, now)
+			deps.RefundGrant(ctx, now)
 		}
 	}
 }
@@ -387,10 +361,9 @@ func mustJSONMap(m map[string]string) string {
 
 // emitStarvationEvent fires ONE deduped Warning event per window
 // naming the wedged DaemonSets.
-func (p *criticalDaemonSetStarvationCheck) emitStarvationEvent(ctx context.Context,
-	log logr.Logger, findings []string, now time.Time) {
-
-	if len(findings) == 0 {
+func emitStarvationEvent(ctx context.Context, sc *probefw.SweepContext) {
+	findings := sc.Report.Findings()
+	if len(findings) == 0 || sc.Events == nil {
 		return
 	}
 	ck := probefw.SelfHealKey(CheckNameCriticalDSStarvation, "event")
@@ -399,10 +372,9 @@ func (p *criticalDaemonSetStarvationCheck) emitStarvationEvent(ctx context.Conte
 		msg = fmt.Sprintf("critical daemonset starvation: %d daemonsets (%s, +%d more)",
 			len(findings), findings[0], len(findings)-1)
 	}
-	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, criticalDSEventCooldown, 20, p.Name, now)
-	em.OnError = func() { p.IncError(ctx) }
-	em.Emit(ctx, ck, k8sevents.WarningEvent{
-		Name:      "critical-ds-starvation-" + now.Format("20060102-150405"),
+	sc.Events.OnError = func() { sc.Deps.IncError(ctx) }
+	sc.Events.Emit(ctx, ck, k8sevents.WarningEvent{
+		Name:      "critical-ds-starvation-" + sc.Now.Format("20060102-150405"),
 		Namespace: "default",
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",

@@ -108,8 +108,8 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 		return active
 	}
 
-	gate := &apfQuarantineGate{check: c, now: now}
-	defer gate.finish(ctx)
+	gate := probefw.NewAPFBudgetGate(c.Deps, CheckNameAPFQuarantineBreaker, now)
+	defer gate.Finish(ctx)
 
 	// Ensure PriorityLevelConfiguration/selfheal-quarantine exists once before FlowSchemas.
 	if !c.ensureQuarantinePLC(ctx, log, gate, now) {
@@ -128,7 +128,7 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 				active[st.key()] = apfQuarantineActor{namespace: st.namespace, sa: st.sa}
 				continue
 			}
-			if !gate.acquire(ctx, log, "flowschema/"+fsName) {
+			if !gate.Acquire(ctx, log, "flowschema/"+fsName) {
 				break
 			}
 			updated := cur.DeepCopy()
@@ -155,7 +155,7 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 				_, uerr := c.CS.FlowcontrolV1().FlowSchemas().Update(pctx, updated, metav1.UpdateOptions{})
 				return uerr
 			})
-			gate.recordWriteResult(executed, err)
+			gate.RecordWriteResult(executed, err)
 			if err != nil {
 				c.logQuarantineWriteErr(ctx, log, "update flowschema", fsName, err)
 				continue
@@ -168,7 +168,7 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 			continue
 		}
 
-		if !gate.acquire(ctx, log, "flowschema/"+fsName) {
+		if !gate.Acquire(ctx, log, "flowschema/"+fsName) {
 			break
 		}
 		executed, err := heal.CreateObject(ctx, heal.MutationOpts{
@@ -181,7 +181,7 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 			_, cerr := c.CS.FlowcontrolV1().FlowSchemas().Create(cctx, desired, metav1.CreateOptions{})
 			return cerr
 		})
-		gate.recordWriteResult(executed, err)
+		gate.RecordWriteResult(executed, err)
 		if err != nil {
 			c.logQuarantineWriteErr(ctx, log, "create flowschema", fsName, err)
 			continue
@@ -285,7 +285,7 @@ func (c *apfQuarantineBreakerCheck) deleteQuarantineFlowSchema(
 func (c *apfQuarantineBreakerCheck) ensureQuarantinePLC(
 	ctx context.Context,
 	log logr.Logger,
-	gate *apfQuarantineGate,
+	gate *probefw.APFBudgetGate,
 	now time.Time,
 ) bool {
 	plcs := c.CS.FlowcontrolV1().PriorityLevelConfigurations()
@@ -293,7 +293,7 @@ func (c *apfQuarantineBreakerCheck) ensureQuarantinePLC(
 	existing, err := plcs.Get(ctx, apfQuarantinePLCName, metav1.GetOptions{})
 	switch {
 	case apierrors.IsNotFound(err):
-		if !gate.acquire(ctx, log, "prioritylevelconfiguration/"+apfQuarantinePLCName) {
+		if !gate.Acquire(ctx, log, "prioritylevelconfiguration/"+apfQuarantinePLCName) {
 			return false
 		}
 		executed, cerr := heal.CreateObject(ctx, heal.MutationOpts{
@@ -306,7 +306,7 @@ func (c *apfQuarantineBreakerCheck) ensureQuarantinePLC(
 			_, e := plcs.Create(cctx, want, metav1.CreateOptions{})
 			return e
 		})
-		gate.recordWriteResult(executed, cerr)
+		gate.RecordWriteResult(executed, cerr)
 		if cerr != nil {
 			c.logQuarantineWriteErr(ctx, log, "create prioritylevelconfiguration", apfQuarantinePLCName, cerr)
 			return false
@@ -327,7 +327,7 @@ func (c *apfQuarantineBreakerCheck) ensureQuarantinePLC(
 	if apiequality.Semantic.DeepEqual(existing.Spec, want.Spec) {
 		return true
 	}
-	if !gate.acquire(ctx, log, "prioritylevelconfiguration/"+apfQuarantinePLCName) {
+	if !gate.Acquire(ctx, log, "prioritylevelconfiguration/"+apfQuarantinePLCName) {
 		return false
 	}
 	updated := existing.DeepCopy()
@@ -344,7 +344,7 @@ func (c *apfQuarantineBreakerCheck) ensureQuarantinePLC(
 		_, e := plcs.Update(pctx, updated, metav1.UpdateOptions{})
 		return e
 	})
-	gate.recordWriteResult(executed, uerr)
+	gate.RecordWriteResult(executed, uerr)
 	if uerr != nil {
 		c.logQuarantineWriteErr(ctx, log, "update prioritylevelconfiguration", apfQuarantinePLCName, uerr)
 		return false
@@ -445,40 +445,5 @@ func desiredQuarantineFlowSchema(ns, sa string, now time.Time) *flowcontrolv1.Fl
 				}},
 			}},
 		},
-	}
-}
-
-type apfQuarantineGate struct {
-	check   *apfQuarantineBreakerCheck
-	now     time.Time
-	checked bool
-	granted bool
-	spent   bool
-}
-
-func (g *apfQuarantineGate) acquire(ctx context.Context, log logr.Logger, target string) bool {
-	if g.checked {
-		return g.granted
-	}
-	g.checked = true
-	proceed, unverifiable := g.check.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameAPFQuarantineBreaker, target), Now: g.now})
-	if unverifiable {
-		g.check.IncError(ctx)
-		return false
-	}
-	g.granted = proceed
-	return g.granted
-}
-
-func (g *apfQuarantineGate) recordWriteResult(executed bool, err error) {
-	if executed || (err != nil && !apierrors.IsForbidden(err) && !apierrors.IsAlreadyExists(err) &&
-		!apierrors.IsConflict(err) && !apierrors.IsNotFound(err)) {
-		g.spent = true
-	}
-}
-
-func (g *apfQuarantineGate) finish(ctx context.Context) {
-	if g.granted && !g.spent {
-		g.check.RefundGrant(ctx, g.now)
 	}
 }

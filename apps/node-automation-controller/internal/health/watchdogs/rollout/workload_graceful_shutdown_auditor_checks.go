@@ -124,8 +124,9 @@ func gracefulShutdownParseDurationToken(tok string) (time.Duration, bool) {
 	return 0, false
 }
 
-func (c *workloadGracefulShutdownAuditorCheck) findFailedPreStopWorkloads(
+func findFailedPreStopWorkloads(
 	ctx context.Context,
+	deps *probefw.Deps,
 	events []corev1.Event,
 	exposedWLs map[string]gracefulShutdownWorkload,
 	now time.Time,
@@ -160,12 +161,12 @@ func (c *workloadGracefulShutdownAuditorCheck) findFailedPreStopWorkloads(
 		if !podsLoaded {
 			podsLoaded = true
 			podByKey = map[string]*corev1.Pod{}
-			if pods, err := c.AllPods(ctx); err == nil {
+			if pods, err := deps.AllPods(ctx); err == nil {
 				for j := range pods {
 					podByKey[pods[j].Namespace+"/"+pods[j].Name] = &pods[j]
 				}
 			}
-			if rss, err := c.AllReplicaSets(ctx); err == nil {
+			if rss, err := deps.AllReplicaSets(ctx); err == nil {
 				rsOwners = probefw.IndexReplicaSetOwners(rss)
 			}
 		}
@@ -225,7 +226,7 @@ func gracefulShutdownResolveEventWorkload(
 	return ""
 }
 
-func (c *workloadGracefulShutdownAuditorCheck) emitWarningEvent(
+func emitGracefulShutdownWarningEvent(
 	ctx context.Context,
 	em *k8sevents.EventEmitter,
 	f gracefulShutdownFinding,

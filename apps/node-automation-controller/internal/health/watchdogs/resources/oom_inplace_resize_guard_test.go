@@ -158,7 +158,7 @@ func TestOOMResizeDetectionOnlyDefaultAndBaselines(t *testing.T) {
 		patches := oomResizeCapturePatches(cs, nil)
 		p := oomResizeTestProber(cs)
 		probetest.FreezeNow(p, base)
-		chk := NewOOMInplaceResizeGuardCheck(p).(*oomResizeGuardCheck)
+		chk := NewOOMInplaceResizeGuardCheck(p)
 
 		res := oomResizeRunSweep(chk, p)
 		if res.Pass {
@@ -191,7 +191,7 @@ func TestOOMResizeDetectionOnlyDefaultAndBaselines(t *testing.T) {
 			10, base.Add(-3*time.Hour), base.Add(-1*time.Minute), nil)
 		cs := fake.NewSimpleClientset(node, pod)
 		p := oomResizeTestProber(cs)
-		chk := NewOOMInplaceResizeGuardCheck(p).(*oomResizeGuardCheck)
+		chk := NewOOMInplaceResizeGuardCheck(p)
 
 		probetest.FreezeNow(p, base)
 		if res := oomResizeRunSweep(chk, p); !res.Pass {
@@ -238,7 +238,7 @@ func TestOOMResizeInfraAllowlistAndAnnotationOptIn(t *testing.T) {
 		patches := oomResizeCapturePatches(cs, nil)
 		p := oomResizeTestProber(cs)
 		probetest.FreezeNow(p, base)
-		chk := NewOOMInplaceResizeGuardCheck(p).(*oomResizeGuardCheck)
+		chk := NewOOMInplaceResizeGuardCheck(p)
 
 		_ = oomResizeRunSweep(chk, p)
 		if len(*patches) != 2 {
@@ -269,7 +269,7 @@ func TestOOMResizeInfraAllowlistAndAnnotationOptIn(t *testing.T) {
 		patches := oomResizeCapturePatches(cs, nil)
 		p := oomResizeTestProber(cs)
 		probetest.FreezeNow(p, base)
-		chk := NewOOMInplaceResizeGuardCheck(p).(*oomResizeGuardCheck)
+		chk := NewOOMInplaceResizeGuardCheck(p)
 
 		_ = oomResizeRunSweep(chk, p)
 		if len(*patches) != 1 || !strings.Contains((*patches)[0].patch, `"320Mi"`) {
@@ -300,7 +300,7 @@ func TestOOMResizeCapHeadroomErrorsAndCooldown(t *testing.T) {
 		patches := oomResizeCapturePatches(cs, nil)
 		p := oomResizeTestProber(cs)
 		probetest.FreezeNow(p, base)
-		chk := NewOOMInplaceResizeGuardCheck(p).(*oomResizeGuardCheck)
+		chk := NewOOMInplaceResizeGuardCheck(p)
 
 		_ = oomResizeRunSweep(chk, p)
 		if len(*patches) != 1 || (*patches)[0].name != "coredns-near" || !strings.Contains((*patches)[0].patch, `"256Mi"`) {
@@ -322,7 +322,7 @@ func TestOOMResizeCapHeadroomErrorsAndCooldown(t *testing.T) {
 		patches := oomResizeCapturePatches(cs, nil)
 		p := oomResizeTestProber(cs)
 		probetest.FreezeNow(p, base)
-		chk := NewOOMInplaceResizeGuardCheck(p).(*oomResizeGuardCheck)
+		chk := NewOOMInplaceResizeGuardCheck(p)
 
 		_ = oomResizeRunSweep(chk, p)
 		if len(*patches) != 0 {
@@ -355,7 +355,7 @@ func TestOOMResizeCapHeadroomErrorsAndCooldown(t *testing.T) {
 
 				p := oomResizeTestProber(cs)
 				probetest.FreezeNow(p, base)
-				chk := NewOOMInplaceResizeGuardCheck(p).(*oomResizeGuardCheck)
+				chk := NewOOMInplaceResizeGuardCheck(p)
 
 				before := probetest.CounterSnapshot(t, p.Name)
 				sctx := probetest.SweepCtx(t.Context(), p)
@@ -363,7 +363,7 @@ func TestOOMResizeCapHeadroomErrorsAndCooldown(t *testing.T) {
 				probetest.VerifySweep(sctx)
 				probetest.AssertCounterDelta(t, p.Name, before, 0)
 
-				if proceed, _ := chk.HealAllowed(sctx, logr.Discard(), heal.GateOpts{Key: "other", Cooldown: time.Minute, Now: base}); !proceed {
+				if proceed, _ := p.HealAllowed(sctx, logr.Discard(), heal.GateOpts{Key: "other", Cooldown: time.Minute, Now: base}); !proceed {
 					t.Fatalf("%s did not refund fleet budget grant", tc.name)
 				}
 			})
@@ -380,7 +380,7 @@ func TestOOMResizeCapHeadroomErrorsAndCooldown(t *testing.T) {
 		cs := fake.NewSimpleClientset(node, pod)
 		patches := oomResizeCapturePatches(cs, nil)
 		p := oomResizeTestProber(cs)
-		chk := NewOOMInplaceResizeGuardCheck(p).(*oomResizeGuardCheck)
+		chk := NewOOMInplaceResizeGuardCheck(p)
 
 		probetest.FreezeNow(p, base)
 		_ = oomResizeRunSweep(chk, p)
@@ -450,22 +450,30 @@ func TestOOMResizeCapHeadroomErrorsAndCooldown(t *testing.T) {
 		patches := oomResizeCapturePatches(cs, nil)
 		p := oomResizeTestProber(cs)
 		probetest.FreezeNow(p, base)
-		chk := NewOOMInplaceResizeGuardCheck(p).(*oomResizeGuardCheck)
+		chk := NewOOMInplaceResizeGuardCheck(p)
 
 		_ = oomResizeRunSweep(chk, p)
 		if len(*patches) != 0 {
 			t.Fatalf("expected active-resize pod and sidecar-headroom-tight pod skipped, got %+v", *patches)
 		}
 
-		// Recreate pod with same name but new UID and smaller limit -> origLimits must not inherit old UID cap.
-		recreated := oomResizeMakePod("kube-system", "coredns-recreate", "n2", "coredns", "128Mi", "128Mi",
+		// Recreate pod with same name but new UID and larger limit -> origLimits must not inherit old UID cap.
+		oldPod := oomResizeMakePod("kube-system", "coredns-recreate", "n2", "coredns", "64Mi", "64Mi",
 			3, base.Add(-5*time.Minute), base.Add(-1*time.Minute), nil)
-		recreated.UID = "uid-old"
-		chk.origLimits[oomResizeBaselineKey(recreated, "coredns")] = resource.MustParse("64Mi")
+		oldPod.UID = "uid-old"
+		_, _ = cs.CoreV1().Pods("kube-system").Create(t.Context(), oldPod, metav1.CreateOptions{})
+		_ = oomResizeRunSweep(chk, p)
+		if len(*patches) != 1 || (*patches)[0].name != "coredns-recreate" {
+			t.Fatalf("expected oldPod coredns-recreate resized to seed origLimits, got %+v", *patches)
+		}
+		_ = cs.CoreV1().Pods("kube-system").Delete(t.Context(), "coredns-recreate", metav1.DeleteOptions{})
+		recreated := oomResizeMakePod("kube-system", "coredns-recreate", "n2", "coredns", "128Mi", "128Mi",
+			3, base.Add(2*time.Hour-5*time.Minute), base.Add(2*time.Hour-1*time.Minute), nil)
 		recreated.UID = "uid-new"
 		_, _ = cs.CoreV1().Pods("kube-system").Create(t.Context(), recreated, metav1.CreateOptions{})
+		probetest.FreezeNow(p, base.Add(2*time.Hour))
 		_ = oomResizeRunSweep(chk, p)
-		if len(*patches) != 1 || (*patches)[0].name != "coredns-recreate" || !strings.Contains((*patches)[0].patch, `"192Mi"`) {
+		if len(*patches) != 2 || (*patches)[1].name != "coredns-recreate" || !strings.Contains((*patches)[1].patch, `"192Mi"`) {
 			t.Fatalf("recreated pod UID should use its own 128Mi origLimit (not old 64Mi 2x cap), got %+v", *patches)
 		}
 	})
@@ -492,7 +500,7 @@ func TestOOMResizeCapHeadroomErrorsAndCooldown(t *testing.T) {
 		cs := fake.NewSimpleClientset(node, pod)
 		patches := oomResizeCapturePatches(cs, nil)
 		p := oomResizeTestProber(cs)
-		chk := NewOOMInplaceResizeGuardCheck(p).(*oomResizeGuardCheck)
+		chk := NewOOMInplaceResizeGuardCheck(p)
 
 		// Sweep 1: only coredns OOM-bursting -> resized.
 		probetest.FreezeNow(p, base)
@@ -525,7 +533,7 @@ func TestOOMResizeCapHeadroomErrorsAndCooldown(t *testing.T) {
 		cs := fake.NewSimpleClientset(pod)
 		p := oomResizeTestProber(cs)
 		probetest.FreezeNow(p, base)
-		chk := NewOOMInplaceResizeGuardCheck(p).(*oomResizeGuardCheck)
+		chk := NewOOMInplaceResizeGuardCheck(p)
 
 		res1 := oomResizeRunSweep(chk, p)
 		if res1.Pass || res1.Infra != nil {

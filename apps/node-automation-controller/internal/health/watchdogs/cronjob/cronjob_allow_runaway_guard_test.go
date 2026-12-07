@@ -223,9 +223,9 @@ func TestCronJobAllowRunawayOptInHealKeepsNewestTwo(t *testing.T) {
 
 		// Clear maintenance -> capped at 10 deletes per sweep.
 		d := probetest.NewDeps(cs, probetest.OpDyn())
-		probetest.FreezeNow(d, base.Add(32*time.Minute))
-		chk.(*cjAllowRunawayGuardCheck).Deps = d
-		probetest.Drive(t, t.Context(), d, chk)
+		dMaint.Dyn = d.Dyn
+		probetest.FreezeNow(dMaint, base.Add(32*time.Minute))
+		probetest.Drive(t, t.Context(), dMaint, chk)
 		if deleted != cjAllowMaxDeletesPerSweep {
 			t.Fatalf("deleted = %d, want cap %d", deleted, cjAllowMaxDeletesPerSweep)
 		}

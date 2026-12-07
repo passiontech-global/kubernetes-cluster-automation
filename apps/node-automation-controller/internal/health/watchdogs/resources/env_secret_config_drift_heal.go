@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -172,9 +171,12 @@ func (p *envSecretConfigDriftCheck) envDriftHealEligible(ctx context.Context, w 
 }
 
 func (p *envSecretConfigDriftCheck) reloadEnvWorkload(ctx context.Context,
-	log logr.Logger, w envDriftWorkload, pods []*corev1.Pod,
-	driftStart, now time.Time, mayPatch bool) (bool, bool) {
+	sc *probefw.SweepContext, w envDriftWorkload, pods []*corev1.Pod,
+	driftStart time.Time, mayPatch bool) (bool, bool) {
 
+	deps := sc.Deps
+	log := sc.Log
+	now := sc.Now
 	key := w.kind + "/" + w.ns + "/" + w.name
 	if fresh, total := envDriftFreshPods(w, pods, driftStart); fresh {
 		log.Info("env-secret-config-drift self-resolved — all pods created post-drift",
@@ -186,9 +188,9 @@ func (p *envSecretConfigDriftCheck) reloadEnvWorkload(ctx context.Context,
 	}
 
 	ck := probefw.SelfHealKey(CheckNameEnvSecretConfigDrift, key)
-	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Obj: w.obj, AnnoKey: annoLastEnvSecretConfigReload, Heals: &p.reloadHeals, Key: ck, Cooldown: envDriftReloadCooldown, Now: now})
+	proceed, unverifiable := deps.HealAllowed(ctx, log, heal.GateOpts{Obj: w.obj, AnnoKey: annoLastEnvSecretConfigReload, Heals: &p.reloadHeals, Key: ck, Cooldown: envDriftReloadCooldown, Now: now})
 	if unverifiable {
-		p.IncError(ctx)
+		deps.IncError(ctx)
 		return false, false
 	}
 	if !proceed {
@@ -196,7 +198,7 @@ func (p *envSecretConfigDriftCheck) reloadEnvWorkload(ctx context.Context,
 	}
 
 	wKey := w.ns + "/" + w.kind + "/" + w.name
-	patched, attempted, err := p.PatchWorkloadAndStamp(ctx, log, probefw.WorkloadPatchOpts{
+	patched, attempted, err := deps.PatchWorkloadAndStamp(ctx, log, probefw.WorkloadPatchOpts{
 		Kind:          w.kind,
 		Namespace:     w.ns,
 		Name:          w.name,
@@ -218,7 +220,7 @@ func (p *envSecretConfigDriftCheck) reloadEnvWorkload(ctx context.Context,
 				"workload", key, "error", err)
 			return false, false
 		}
-		p.IncError(ctx)
+		deps.IncError(ctx)
 		log.Error(err, "env/secret config drift restart-template patch failed",
 			"workload", key)
 		return false, attempted
@@ -231,17 +233,15 @@ func (p *envSecretConfigDriftCheck) reloadEnvWorkload(ctx context.Context,
 	return true, true
 }
 
-func (p *envSecretConfigDriftCheck) emitEnvDriftEvent(ctx context.Context,
-	log logr.Logger, findings []string, now time.Time) {
-
-	if len(findings) == 0 {
+func (p *envSecretConfigDriftCheck) emitEnvDriftEvent(ctx context.Context, sc *probefw.SweepContext) {
+	findings := sc.Report.Findings()
+	if len(findings) == 0 || sc.Events == nil {
 		return
 	}
 	ck := probefw.SelfHealKey(CheckNameEnvSecretConfigDrift, "event")
-	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, envDriftEventCooldown, envDriftMaxEventsSweep, p.Name, now)
-	em.OnError = func() { p.IncError(ctx) }
-	em.Emit(ctx, ck, k8sevents.WarningEvent{
-		Name:      "env-secret-config-drift-" + now.Format("20060102-150405"),
+	sc.Events.OnError = func() { sc.Deps.IncError(ctx) }
+	sc.Events.Emit(ctx, ck, k8sevents.WarningEvent{
+		Name:      "env-secret-config-drift-" + sc.Now.Format("20060102-150405"),
 		Namespace: metav1.NamespaceDefault,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",

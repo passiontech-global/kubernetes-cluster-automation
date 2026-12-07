@@ -397,22 +397,26 @@ func TestEnvDriftOptInHealAndSafetyGates(t *testing.T) {
 		probetest.Drive(t, t.Context(), d, chk)
 
 		// Verify maintenance hold blocks patches first.
+		planGVR := schema.GroupVersionResource{Group: "autopilot.k0sproject.io", Version: "v1beta2", Resource: "plans"}
 		plan := &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "autopilot.k0sproject.io/v1beta2",
 			"kind":       "Plan",
 			"metadata":   map[string]any{"name": "autopilot"},
 			"status":     map[string]any{"state": "Executing"},
 		}}
-		dMaint := probetest.NewDeps(cs, probetest.OpDyn(plan))
-		probetest.FreezeNow(dMaint, base.Add(62*time.Minute))
-		chk.(*envSecretConfigDriftCheck).Deps = dMaint
-		probetest.Drive(t, t.Context(), dMaint, chk)
+		if _, err := d.Dyn.Resource(planGVR).Create(t.Context(), plan, metav1.CreateOptions{}); err != nil {
+			t.Fatalf("create autopilot plan: %v", err)
+		}
+		probetest.FreezeNow(d, base.Add(62*time.Minute))
+		probetest.Drive(t, t.Context(), d, chk)
 		if restartPatches != 0 {
 			t.Fatalf("maintenance hold allowed %d patches", restartPatches)
 		}
 
 		// Clear maintenance, advance past 30m scan cadence, verify cap 8/scan & FluxPatchGate skip on app-00.
-		chk.(*envSecretConfigDriftCheck).Deps = d
+		if err := d.Dyn.Resource(planGVR).Delete(t.Context(), "autopilot", metav1.DeleteOptions{}); err != nil {
+			t.Fatalf("delete autopilot plan: %v", err)
+		}
 		probetest.FreezeNow(d, base.Add(93*time.Minute))
 		probetest.Drive(t, t.Context(), d, chk)
 		if restartPatches != 8 {

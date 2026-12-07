@@ -296,7 +296,7 @@ func TestPreemptionLoopDetectionAndOwnerNormalization(t *testing.T) {
 	cs := fake.NewSimpleClientset(objs...)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
-	chk := NewSchedulerWatchdogCheck(p).(*schedulerWatchdogCheck)
+	chk := NewSchedulerWatchdogCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || !strings.Contains(res.Why, "preemption loop: Deployment apps/burst-api") {
@@ -366,7 +366,7 @@ func TestPreemptionBreakerSuspendsJobAndAutoRestores(t *testing.T) {
 	cs := fake.NewSimpleClientset(objs...)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
-	chk := NewSchedulerWatchdogCheck(p).(*schedulerWatchdogCheck)
+	chk := NewSchedulerWatchdogCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
@@ -466,7 +466,7 @@ func TestPreemptionBreakerTrimsDeploymentSurplusAndAutoRestores(t *testing.T) {
 	cs := fake.NewSimpleClientset(objs...)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
-	chk := NewSchedulerWatchdogCheck(p).(*schedulerWatchdogCheck)
+	chk := NewSchedulerWatchdogCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
@@ -572,7 +572,7 @@ func TestPreemptionBreakerSystemAndStatefulSetAlertOnlyAndDryRun(t *testing.T) {
 	cs := fake.NewSimpleClientset(objs...)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
-	chk := NewSchedulerWatchdogCheck(p).(*schedulerWatchdogCheck)
+	chk := NewSchedulerWatchdogCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
@@ -660,7 +660,7 @@ func TestPreemptionBreakerScaleZeroAbortAndOrphanCleanup(t *testing.T) {
 	)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
-	chk := NewSchedulerWatchdogCheck(p).(*schedulerWatchdogCheck)
+	chk := NewSchedulerWatchdogCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
@@ -739,7 +739,7 @@ func TestSchedulerPreemptionRestoresBypassPartitionGuard(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Policy = pol
 	probetest.FreezeNow(p, base)
-	chk := NewSchedulerWatchdogCheck(p).(*schedulerWatchdogCheck)
+	chk := NewSchedulerWatchdogCheck(p)
 
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("expected Pass on preemption restore sweep, got %+v", res)

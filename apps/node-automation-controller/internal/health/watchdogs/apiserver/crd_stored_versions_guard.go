@@ -25,10 +25,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -65,10 +63,8 @@ type crdStoredVerCheck struct {
 	migrateEnabled  bool
 	svmRetryEnabled bool
 
-	emitted           state.GaugeLedger[string]
 	svmEmitted        state.GaugeLedger[string]
 	termEmitted       state.GaugeLedger[string]
-	eventCooldown     state.CooldownSet
 	termEventCooldown state.CooldownSet
 	migrateCooldown   state.CooldownSet
 	svmRetryCooldown  state.CooldownSet
@@ -77,11 +73,20 @@ type crdStoredVerCheck struct {
 
 // NewCRDStoredVersionsGuardCheck constructs the crd-stored-versions-guard check.
 func NewCRDStoredVersionsGuardCheck(d *probefw.Deps) probefw.Check {
-	return &crdStoredVerCheck{
+	c := &crdStoredVerCheck{
 		Deps:            d,
 		migrateEnabled:  envx.Gate("NODE_AUTOMATION_CRD_STORED_VERSIONS_MIGRATE_ENABLED", false),
 		svmRetryEnabled: envx.Gate("NODE_AUTOMATION_SVM_RETRY_ENABLED", false),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameCRDStoredVersionsGuard,
+		Gauge:         crdStoredVerDriftGauge,
+		WhyPrefix:     "crd storedVersions drift: ",
+		JoinSep:       ", ",
+		EventCooldown: crdStoredVerEventCooldown,
+		EventMaxSweep: 20,
+		Run:           c.run,
+	})
 }
 
 type crdStoredVerSpecVersion struct {
@@ -111,15 +116,15 @@ type crdStoredVerFinding struct {
 	stored     []string
 }
 
-func (c *crdStoredVerCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, crdStoredVerEventCooldown, 20, c.Name, now)
+func (c *crdStoredVerCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
+	em := sc.Events
 	c.migrateCooldown.PruneExpired(now, crdStoredVerMigrateCooldown)
 	c.svmRetryCooldown.PruneExpired(now, svmRetryCooldown)
 	c.termEventCooldown.PruneExpired(now, crdTermEventCooldown)
 
-	var rep, svmRep, termRep, summaryRep probefw.SweepReport
+	var svmRep, termRep probefw.SweepReport
 	if c.Dyn == nil {
 		return probefw.Result{Infra: fmt.Errorf("no dynamic client — %s unverifiable", CheckNameCRDStoredVersionsGuard)}
 	}
@@ -136,9 +141,9 @@ func (c *crdStoredVerCheck) Run(ctx context.Context) probefw.Result {
 			}
 			for _, reason := range finding.reasons {
 				tupleKey := finding.name + "/" + reason
-				rep.Flag(crdStoredVerDriftGauge, tupleKey, []string{finding.name, reason})
+				sc.Flag(tupleKey, finding.name, reason)
 			}
-			summaryRep.Find(fmt.Sprintf("%s(%s; stored=%s)",
+			sc.Report.Find(fmt.Sprintf("%s(%s; stored=%s)",
 				finding.name, strings.Join(finding.reasons, "+"), strings.Join(finding.stored, ",")))
 
 			c.crdStoredVerEmitEvent(ctx, em, &summary.meta, finding)
@@ -157,17 +162,15 @@ func (c *crdStoredVerCheck) Run(ctx context.Context) probefw.Result {
 	case apierrors.IsForbidden(err) || kube.IsCRDAbsent(err):
 		log.V(1).Info("CustomResourceDefinition list skipped", "error", err)
 	default:
-		rep.CarryLedgerTo(&c.emitted, "crd list error", &summaryRep, nil)
-		summaryRep.InfraErr(fmt.Errorf("list crds: %w", err))
+		sc.CarryAsInfra("crd list error", fmt.Errorf("list crds: %w", err))
 	}
 
-	c.auditStorageVersionMigrations(ctx, log, now, &svmRep, &summaryRep)
-	c.auditTerminatingCRDs(ctx, log, now, &termRep, &summaryRep)
+	c.auditStorageVersionMigrations(ctx, sc, log, now, &svmRep, &sc.Report)
+	c.auditTerminatingCRDs(ctx, log, now, &termRep, &sc.Report)
 
-	rep.Close(&c.emitted, crdStoredVerDriftGauge.DeleteLabelValues)
 	svmRep.Close(&c.svmEmitted, svmStalledGauge.DeleteLabelValues)
 	termRep.Close(&c.termEmitted, crdTerminatingWedgedGauge.DeleteLabelValues)
-	return summaryRep.Verdict("crd storedVersions drift: ", ", ")
+	return sc.Finish()
 }
 
 func (c *crdStoredVerCheck) collectCRDStoredVerSummaries(

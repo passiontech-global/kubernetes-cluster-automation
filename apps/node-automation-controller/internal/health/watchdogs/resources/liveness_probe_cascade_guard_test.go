@@ -95,7 +95,7 @@ func TestLivenessProbeCascadeGuardDetectsBreaksAndAutoClears(t *testing.T) {
 	cs := fake.NewSimpleClientset(dep, rs, p1, p2, p3, ev1, ev2)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
-	chk := NewLivenessProbeCascadeGuard(p).(*livenessCascadeGuardCheck)
+	chk := NewLivenessProbeCascadeGuard(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
@@ -175,7 +175,7 @@ func TestLivenessProbeCascadeGuardRespectsDryRunAndProtectedSystemNS(t *testing.
 	cs := fake.NewSimpleClientset(dep, rs, p1, p2, ev1, ev2)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
-	chk := NewLivenessProbeCascadeGuard(p).(*livenessCascadeGuardCheck)
+	chk := NewLivenessProbeCascadeGuard(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
@@ -222,7 +222,7 @@ func TestLivenessProbeCascadeGuardSkipsNoOpHoldClear(t *testing.T) {
 	})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC))
-	chk := NewLivenessProbeCascadeGuard(p).(*livenessCascadeGuardCheck)
+	chk := NewLivenessProbeCascadeGuard(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {

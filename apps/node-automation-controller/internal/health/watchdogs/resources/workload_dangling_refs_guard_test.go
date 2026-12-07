@@ -86,7 +86,7 @@ func TestWorkloadDanglingRefsGuardDetectionAndCadence(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(depMissing, depZero, cjSuspended, okCM, okPC, okRC)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewWorkloadDanglingRefsGuardCheck(p).(*workloadDanglingRefsGuardCheck)
+	chk := NewWorkloadDanglingRefsGuardCheck(p)
 	probetest.FreezeNow(p, base)
 
 	// Cycle 1: runs heavy scan.
@@ -166,7 +166,7 @@ func TestWorkloadDanglingRefsGuardForbidden403Skip(t *testing.T) {
 		}}
 	})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewWorkloadDanglingRefsGuardCheck(p).(*workloadDanglingRefsGuardCheck)
+	chk := NewWorkloadDanglingRefsGuardCheck(p)
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected graceful pass on 403 secrets list, got %+v", res)
@@ -208,7 +208,7 @@ func TestWorkloadDanglingRefsGuard403CarriesActiveGauge(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 	probetest.FreezeNow(p, now)
-	chk := NewWorkloadDanglingRefsGuardCheck(p).(*workloadDanglingRefsGuardCheck)
+	chk := NewWorkloadDanglingRefsGuardCheck(p)
 
 	// Sweep 1 detects missing Secret and sets active gauge=1.
 	res1 := probetest.Drive(t, t.Context(), p, chk)

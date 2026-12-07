@@ -20,7 +20,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -35,28 +34,13 @@ import (
 type operatorWorkqueueCheck struct {
 	*probefw.Deps
 
-	// operator-workqueue-watchdog watchdog state (serial sweep — unguarded):
-	//   - opFirstSeen: "operator/<gvr>/<ns>/<name>" → first sweep
-	//     that saw the stuck signature; it must persist the
-	//     operator's stuckMinAge before the gauge fires. The window
-	//     gates the leader-pod delete, so it runs the persisted
-	//     variant: the first-seen also rides the stuck CR as an
-	//     annotation (kube.AnnoFirstSeenOperatorWorkqueue) and a
-	//     restart resumes the window instead of re-arming it.
-	//     Cleared when the object reconciles — a later stall
-	//     re-arms the window.
-	//   - opFrozen: the emitted-gauge ledger for "operator/reason"
-	//     series held at 1 — a tuple not re-emitted flips back to 0.
 	//   - opHealed: operator → last leader-pod delete — the in-RAM
 	//     half of the 1h heal cooldown (the Lease annotation is the
 	//     durable half).
-	opFirstSeen state.FirstSeenLedger
-	opFrozen    state.GaugeLedger[string]
-	opHealed    state.CooldownSet
+	opHealed state.CooldownSet
 
-	csiZeroProg      map[string]csiZeroProgTrack
-	csiObjFirstSeen  state.FirstSeenLedger
-	csiEventCooldown state.CooldownSet
+	csiZeroProg     map[string]csiZeroProgTrack
+	csiObjFirstSeen state.FirstSeenLedger
 
 	// gwClassCtlr caches GatewayClass name → spec.controllerName for
 	// ~a minute so the gateway-API ownership filter doesn't LIST the
@@ -65,11 +49,20 @@ type operatorWorkqueueCheck struct {
 	gwClassAt   time.Time
 }
 
-// newOperatorWorkqueueCheck builds the operator-workqueue-watchdog watchdog — the ledgers
+// NewOperatorWorkqueueCheck builds the operator-workqueue-watchdog watchdog — the ledgers
 // arm lazily on first use (gwClassCtlr stays lazily populated on
 // first resolve).
 func NewOperatorWorkqueueCheck(d *probefw.Deps) probefw.Check {
-	return &operatorWorkqueueCheck{Deps: d}
+	c := &operatorWorkqueueCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameOperatorWorkqueue,
+		Gauge:         operatorWorkqueueFrozenGauge,
+		Delete:        opFrozenFlipZero,
+		EventCooldown: csiEventCooldown,
+		WhyPrefix:     "operator lease renews but target CRs unreconciled: ",
+		JoinSep:       ", ",
+		Run:           c.run,
+	})
 }
 
 // operator-workqueue-watchdog — operator-workqueue-watchdog knobs. The signature-side
@@ -122,47 +115,49 @@ func init() {
 //	b) ALERTING — operatorWorkqueueFrozenGauge{operator,reason}=1 stays
 //	   set while the CRs remain unreconciled, so a PrometheusRule
 //	   fires if healing did not unstick the queue.
-func (p *operatorWorkqueueCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
+func (p *operatorWorkqueueCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
 	// The CR scans and the maintenance mutex both need dyn — a
 	// missing client is a wiring bug, not "no signal".
 	if r := p.RequireDyn("operator workqueue check"); r != nil {
 		return *r
 	}
-	now := p.Now()
+	now := sc.Now
 	ctx = withGatewaySweepIndex(ctx)
 	// opHealed keys on operator pod controllers that can be
 	// recreated under fresh names — prune expired stamps each sweep.
 	p.opHealed.PruneExpired(now, operatorHealCooldown)
 
-	var rep probefw.SweepReport
+	rep := &sc.Report
+	firstSeen := sc.Check.FirstSeen()
+	emitted := sc.Check.Emitted()
 	for _, op := range operatorTargets {
 		// Leader-election precondition — infra failures carry the
 		// held tuples forward, "no leader to judge" resets the
 		// operator's in-RAM first-seen.
-		lease, carry, reset := p.operatorLiveness(ctx, op, &rep)
+		lease, carry, reset := p.operatorLiveness(ctx, op, rep)
 		switch {
 		case carry:
 			// Never evaluated — carry the held tuples forward.
-			p.carryFrozen(&rep, op.name)
+			p.carryFrozen(rep, emitted, op.name)
 			continue
 		case reset:
-			p.resetOperator(op.name)
+			p.resetOperator(firstSeen, op.name)
 			continue
 		}
 
-		scan := p.scanOperatorResources(ctx, log, op, now, &rep)
+		scan := p.scanOperatorResources(ctx, log, op, now, rep, firstSeen)
 		if scan.evalFailed {
 			// An incomplete scan must not prune first-seen nor
 			// clear held series or persisted stamps — carry this
 			// operator's held tuples forward so the sweep-end
 			// prune keeps them (they were never re-evaluated, not
 			// proven resolved).
-			p.carryFrozen(&rep, op.name)
+			p.carryFrozen(rep, emitted, op.name)
 			continue
 		}
 
-		p.settleOperatorWindows(ctx, log, op, &scan, &rep)
+		p.settleOperatorWindows(ctx, log, op, &scan, rep, firstSeen)
 
 		if len(scan.reasonsFrozen) > 0 {
 			reasons := make([]string, 0, len(scan.reasonsFrozen))
@@ -174,14 +169,14 @@ func (p *operatorWorkqueueCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	p.scanCSISidecarLeases(ctx, log, now, &rep)
+	p.scanCSISidecarLeases(ctx, sc, now)
 
 	// Sweep-end gauge hygiene: every "operator/reason" tuple held at
 	// 1 last sweep that no operator re-emitted this sweep flips back
 	// to 0 — this covers both resolved signatures and the
 	// resetOperator paths (absent/stale Lease, dead pod), while
 	// evalFailed operators carried theirs forward above.
-	return rep.Result(&p.opFrozen, opFrozenFlipZero,
+	return rep.Result(emitted, opFrozenFlipZero,
 		"operator lease renews but target CRs unreconciled: ", ", ")
 }
 
@@ -238,8 +233,8 @@ func opFrozenFlipZero(labelValues ...string) bool {
 // where the operator's signatures were never evaluated (lease read
 // error, pod list error, incomplete CR scan) must not read as
 // "resolved" and flap the series to 0.
-func (p *operatorWorkqueueCheck) carryFrozen(rep *probefw.SweepReport, name string) {
-	for k, lv := range p.opFrozen.Last() {
+func (p *operatorWorkqueueCheck) carryFrozen(rep *probefw.SweepReport, emitted *state.GaugeLedger[string], name string) {
+	for k, lv := range emitted.Last() {
 		if strings.HasPrefix(k, name+"/") {
 			rep.Carry(k, lv)
 		}
@@ -254,10 +249,9 @@ func (p *operatorWorkqueueCheck) carryFrozen(rep *probefw.SweepReport, name stri
 // deliberately lingers — a missing Lease disproves the leader
 // diagnosis, not the CR's stuck signature, so the durable window
 // resumes when evaluation restarts. The operator's held frozen
-// series flip at the sweep-end opFrozen prune — nothing re-emitted
-// them.
-func (p *operatorWorkqueueCheck) resetOperator(name string) {
-	p.opFirstSeen.Prune(func(k string) bool {
+// series flip at the sweep-end prune — nothing re-emitted them.
+func (p *operatorWorkqueueCheck) resetOperator(firstSeen *state.FirstSeenLedger, name string) {
+	firstSeen.Prune(func(k string) bool {
 		return !strings.HasPrefix(k, name+"/")
 	})
 }

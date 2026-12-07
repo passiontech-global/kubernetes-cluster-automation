@@ -49,7 +49,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -88,30 +87,30 @@ type nodeRolloutState struct {
 
 // dsRolloutWedgeCheck detects DaemonSet rollout wedges.
 type dsRolloutWedgeCheck struct {
-	*probefw.Deps
-
 	// healEnabled gates the pod delete
 	// (NODE_AUTOMATION_DAEMONSET_ROLLOUT_HEAL_ENABLED, resolved once
 	// at construction); false leaves detect+gauge only.
 	healEnabled bool
 
-	// wedgeSeen tracks "<ns>/<ds>" first sightings for the 30m
-	// wedge window; pruned each complete sweep.
-	wedgeSeen state.FirstSeenLedger
-	// wedgeEmitted is the gauge ledger for the emitted series.
-	wedgeEmitted state.GaugeLedger[string]
-
 	hostPortSeen    state.FirstSeenLedger
 	hostPortEmitted state.GaugeLedger[string]
-	hostPortEvents  state.CooldownSet
 }
 
 // NewDaemonSetRolloutWedgeCheck builds the check.
 func NewDaemonSetRolloutWedgeCheck(d *probefw.Deps) probefw.Check {
-	return &dsRolloutWedgeCheck{
-		Deps:        d,
+	c := &dsRolloutWedgeCheck{
 		healEnabled: envx.Gate("NODE_AUTOMATION_DAEMONSET_ROLLOUT_HEAL_ENABLED", true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:            CheckNameDaemonSetRolloutWedge,
+		Gauge:           dsRolloutWedgedGauge,
+		WhyPrefix:       "daemonset rollout wedge: ",
+		JoinSep:         "; ",
+		FirstSeenMinAge: dsWedgeMinAge,
+		EventCooldown:   hostPortDeadlockEventCooldown,
+		EventMaxSweep:   20,
+		Run:             c.run,
+	})
 }
 
 var (
@@ -134,29 +133,23 @@ func init() {
 	ctrlmetrics.Registry.MustRegister(dsRolloutWedgedGauge, dsRolloutDeadlockGauge)
 }
 
-// Run sweeps the DaemonSet census for rollout wedges.
-func (p *dsRolloutWedgeCheck) Run(ctx context.Context) probefw.Result {
-	p.wedgeEmitted.Begin()
-	p.hostPortEmitted.Begin()
-	log := logf.FromContext(ctx)
-	now := p.Now()
-	p.hostPortEvents.PruneExpired(now, hostPortDeadlockEventCooldown)
-	var rep, hostPortRep probefw.SweepReport
+// run sweeps the DaemonSet census for rollout wedges.
+func (p *dsRolloutWedgeCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	deps := sc.Deps
+	now := sc.Now
+	var hostPortRep probefw.SweepReport
 
-	dsList, err := p.AllDaemonSets(ctx)
+	dsList, err := deps.AllDaemonSets(ctx)
 	if err != nil {
-		rep.InfraErr(err)
-		return rep.Verdict("daemonset rollout wedge: ", "; ")
+		return probefw.Result{Infra: err}
 	}
-	podList, err := p.AllPods(ctx)
+	podList, err := deps.AllPods(ctx)
 	if err != nil {
-		rep.InfraErr(err)
-		return rep.Verdict("daemonset rollout wedge: ", "; ")
+		return probefw.Result{Infra: err}
 	}
-	nodeList, err := p.AllNodes(ctx)
+	nodeList, err := deps.AllNodes(ctx)
 	if err != nil {
-		rep.InfraErr(err)
-		return rep.Verdict("daemonset rollout wedge: ", "; ")
+		return probefw.Result{Infra: err}
 	}
 
 	// Node census once: name → (exists, notReady, cordoned).
@@ -185,7 +178,6 @@ func (p *dsRolloutWedgeCheck) Run(ctx context.Context) probefw.Result {
 		podsByDS[key] = append(podsByDS[key], pod)
 	}
 
-	seen := map[string]bool{}
 	healed := map[string]bool{}
 	for i := range dsList {
 		ds := &dsList[i]
@@ -193,24 +185,18 @@ func (p *dsRolloutWedgeCheck) Run(ctx context.Context) probefw.Result {
 			continue
 		}
 		key := ds.Namespace + "/" + ds.Name
-		first, tracked := p.wedgeSeen.Observe(key, now)
-		seen[key] = true
-		if !tracked || now.Sub(first) < dsWedgeMinAge {
+		if !sc.PersistedSilent(key) {
 			continue
 		}
-		rep.Set(dsRolloutWedgedGauge, 1, key,
-			[]string{ds.Namespace, ds.Name})
-		rep.Find("daemonset " + key + " rollout wedged")
-		if blocker := p.blockingPod(ctx, ds, podsByDS[key], nodes); blocker != nil {
-			p.maybeHealPod(ctx, log, now, &rep, ds, blocker, healed)
+		sc.Emit(key, []string{ds.Namespace, ds.Name}, "daemonset "+key+" rollout wedged")
+		if blocker := dsBlockingPod(ctx, deps, sc.Log, ds, podsByDS[key], nodes); blocker != nil {
+			p.maybeHealPod(ctx, sc, ds, blocker, healed)
 		}
 	}
 
-	p.wedgeSeen.Prune(func(key string) bool { return seen[key] })
-	p.scanHostPortMaxSurgeDeadlocks(ctx, log, now, dsList, podsByDS, &hostPortRep, &rep)
+	p.scanHostPortMaxSurgeDeadlocks(ctx, sc, dsList, podsByDS, &hostPortRep)
 	hostPortRep.Close(&p.hostPortEmitted, dsRolloutDeadlockGauge.DeleteLabelValues)
-	rep.Close(&p.wedgeEmitted, dsRolloutWedgedGauge.DeleteLabelValues)
-	return rep.Verdict("daemonset rollout wedge: ", "; ")
+	return sc.Finish()
 }
 
 // dsIsRollingUpdate reports whether ds uses RollingUpdate (explicitly or by
@@ -245,7 +231,7 @@ func dsRolloutWedged(ds *appsv1.DaemonSet) bool {
 	return ds.Status.NumberUnavailable >= maxUnavail
 }
 
-// newRevisionHashes returns the controller-revision-hash values that
+// dsNewRevisionHashes returns the controller-revision-hash values that
 // belong to the DaemonSet's TARGET revision. The target is derived from
 // object metadata ONLY — never inferred from PodReadyCond — so an old
 // pod that happens to be Ready can never poison the set into disabling
@@ -259,7 +245,7 @@ func dsRolloutWedged(ds *appsv1.DaemonSet) bool {
 // caller must fail closed, because treating "no hashes" as "all old"
 // would force-delete a brand-new pod whose revision we simply could
 // not read.
-func (p *dsRolloutWedgeCheck) newRevisionHashes(ctx context.Context,
+func dsNewRevisionHashes(ctx context.Context, deps *probefw.Deps,
 	ds *appsv1.DaemonSet, pods []*corev1.Pod) (map[string]bool, bool) {
 
 	hashes := map[string]bool{}
@@ -297,7 +283,7 @@ func (p *dsRolloutWedgeCheck) newRevisionHashes(ctx context.Context,
 	// (or no matching CR) the target is UNKNOWN, so the caller must
 	// skip the heal rather than risk deleting a pod on the new
 	// revision.
-	crs, err := p.AllControllerRevisions(ctx)
+	crs, err := deps.AllControllerRevisions(ctx)
 	if err != nil {
 		return nil, false
 	}
@@ -329,7 +315,7 @@ func (p *dsRolloutWedgeCheck) newRevisionHashes(ctx context.Context,
 	return hashes, true
 }
 
-// blockingPod picks the single pod holding the maxUnavailable budget:
+// dsBlockingPod picks the single pod holding the maxUnavailable budget:
 // prefers a Terminating pod on a vanished/fenced node (the kubelet can
 // never finish the delete), then an unready error-state pod on a
 // cordoned node (no replacement can ever schedule). Returns nil when
@@ -342,7 +328,7 @@ func (p *dsRolloutWedgeCheck) newRevisionHashes(ctx context.Context,
 // a pod already on the new revision cannot advance the roll when
 // recreated. Only a blocker that passes all three is handed to the
 // heal path.
-func (p *dsRolloutWedgeCheck) blockingPod(ctx context.Context, ds *appsv1.DaemonSet,
+func dsBlockingPod(ctx context.Context, deps *probefw.Deps, log logr.Logger, ds *appsv1.DaemonSet,
 	pods []*corev1.Pod, nodes map[string]nodeRolloutState) *corev1.Pod {
 
 	sorted := slices.Clone(pods)
@@ -355,12 +341,12 @@ func (p *dsRolloutWedgeCheck) blockingPod(ctx context.Context, ds *appsv1.Daemon
 	// The target revision comes from metadata, NOT from which pods are
 	// Ready: an old-but-Ready pod must not disable healing, and an
 	// unready new pod must not be deleted as if it were an old blocker.
-	newHashes, revisionKnown := p.newRevisionHashes(ctx, ds, sorted)
+	newHashes, revisionKnown := dsNewRevisionHashes(ctx, deps, ds, sorted)
 	if !revisionKnown {
 		// Without a proven target revision there is no safe pod to
 		// delete: "no hashes" is NOT the same as "all pods are old"
 		// once a roll has actually started.
-		logf.FromContext(ctx).V(1).Info(
+		log.V(1).Info(
 			"skip daemonset wedge heal: target revision unresolvable",
 			"daemonset", ds.Namespace+"/"+ds.Name,
 			"updated", ds.Status.UpdatedNumberScheduled)
@@ -424,23 +410,26 @@ func dsWedgeTargetKey(ds *appsv1.DaemonSet, pod *corev1.Pod) string {
 // mutex (which holds on any active cordon) would deadlock the heal
 // for the whole cordon window; only a cluster-wide hold defers.
 func (p *dsRolloutWedgeCheck) maybeHealPod(ctx context.Context,
-	log logr.Logger, now time.Time, rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 	ds *appsv1.DaemonSet, pod *corev1.Pod,
 	healed map[string]bool) {
 
 	if !p.healEnabled {
 		return
 	}
+	deps := sc.Deps
+	log := sc.Log
+	now := sc.Now
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameDaemonSetRolloutWedge)
 	dsKey := ds.Namespace + "/" + ds.Name
 	if healed[dsKey] {
 		return
 	}
 	healKey := probefw.SelfHealKey(CheckNameDaemonSetRolloutWedge, dsKey)
-	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Heals: &p.Heals, Key: healKey, Cooldown: dsWedgeHealCooldown, Now: now})
+	proceed, unverifiable := deps.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Heals: &deps.Heals, Key: healKey, Cooldown: dsWedgeHealCooldown, Now: now})
 	switch {
 	case unverifiable:
-		p.IncError(ctx)
+		deps.IncError(ctx)
 		return
 	case !proceed:
 		return
@@ -451,9 +440,9 @@ func (p *dsRolloutWedgeCheck) maybeHealPod(ctx context.Context,
 	// and dead-node proof were already applied by blockingPod; here
 	// the grant buys the mutation, so refund it on a circuit denial.
 	targetKey := dsWedgeTargetKey(ds, pod)
-	if allowed, reason := p.TryAcquireTarget(ctx,
+	if allowed, reason := deps.TryAcquireTarget(ctx,
 		CheckNameDaemonSetRolloutWedge, targetKey, now); !allowed {
-		p.RefundGrant(ctx, now)
+		deps.RefundGrant(ctx, now)
 		log.Info("DEFER: heal target circuit open — daemonset wedge pod delete skipped",
 			"daemonset", dsKey, "pod", targetKey, "reason", reason)
 		return
@@ -464,16 +453,16 @@ func (p *dsRolloutWedgeCheck) maybeHealPod(ctx context.Context,
 		// Already Terminating on a vanished/fenced node — a plain
 		// delete is an apiserver no-op, so the force path (grace=0)
 		// is required. blockingPod proved no PVC and no live kubelet.
-		deleted, err = heal.ForceDeletePod(ctx, p.CS, &p.Heals, healKey, pod, now)
+		deleted, err = heal.ForceDeletePod(ctx, deps.CS, &deps.Heals, healKey, pod, now)
 	} else {
-		deleted, err = heal.DeletePod(ctx, p.CS, &p.Heals, healKey, pod, now)
+		deleted, err = heal.DeletePod(ctx, deps.CS, &deps.Heals, healKey, pod, now)
 	}
 	if err != nil {
 		if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
-			p.RefundTarget(ctx, CheckNameDaemonSetRolloutWedge, targetKey, now)
-			p.RefundGrant(ctx, now)
+			deps.RefundTarget(ctx, CheckNameDaemonSetRolloutWedge, targetKey, now)
+			deps.RefundGrant(ctx, now)
 		}
-		p.IncError(ctx)
+		deps.IncError(ctx)
 		log.Error(err, "daemonset wedge pod delete failed",
 			"daemonset", dsKey, "pod", pod.Namespace+"/"+pod.Name)
 		return
@@ -482,13 +471,13 @@ func (p *dsRolloutWedgeCheck) maybeHealPod(ctx context.Context,
 		// Clean deferral (dry-run, L1 hold, quorum reservation, 404/409,
 		// PVC guard) — no mutation executed; hand back both the target
 		// circuit-breaker grant and the fleet budget grant once.
-		p.RefundTarget(ctx, CheckNameDaemonSetRolloutWedge, targetKey, now)
-		p.RefundGrant(ctx, now)
+		deps.RefundTarget(ctx, CheckNameDaemonSetRolloutWedge, targetKey, now)
+		deps.RefundGrant(ctx, now)
 		return
 	}
-	p.Census.MarkPodDeleted(pod.UID)
+	deps.Census.MarkPodDeleted(pod.UID)
 	healed[dsKey] = true
-	rep.Find("healed: deleted wedging pod " + pod.Namespace + "/" +
+	sc.Report.Find("healed: deleted wedging pod " + pod.Namespace + "/" +
 		pod.Name + " on " + dsKey)
 	log.Info("ACTION: deleted wedging DaemonSet pod to unstick rollout",
 		"daemonset", dsKey, "pod", pod.Namespace+"/"+pod.Name)

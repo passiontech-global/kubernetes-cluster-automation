@@ -595,7 +595,7 @@ func TestKSMWedgeBatchesPromQLAcrossMultiplePods(t *testing.T) {
 	p.HTTPClient = srv.Client()
 
 	var rep probefw.SweepReport
-	if err := ch.checkKSMWedged(t.Context(), logr.Discard(), p.Now(), &rep); err != nil {
+	if err := ch.checkKSMWedged(t.Context(), logr.Discard(), p.Now(), &rep, ch.mc.Emitted().Last()); err != nil {
 		t.Fatalf("checkKSMWedged err = %v", err)
 	}
 	if promHits.Load() != 1 {

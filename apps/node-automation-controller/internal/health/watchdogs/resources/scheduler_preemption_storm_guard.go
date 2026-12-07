@@ -36,11 +36,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -75,22 +73,26 @@ func init() {
 }
 
 type schedPreemptGuardCheck struct {
-	*probefw.Deps
-
-	healEnabled   bool
-	resumeClean   bool
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
+	healEnabled bool
+	resumeClean bool
 }
 
 // NewSchedulerPreemptionStormGuardCheck constructs the
 // scheduler-preemption-storm-guard check, resolving
 // NODE_AUTOMATION_PREEMPTION_STORM_HEAL_ENABLED once at construction.
 func NewSchedulerPreemptionStormGuardCheck(d *probefw.Deps) probefw.Check {
-	return &schedPreemptGuardCheck{
-		Deps:        d,
+	c := &schedPreemptGuardCheck{
 		healEnabled: envx.Gate("NODE_AUTOMATION_PREEMPTION_STORM_HEAL_ENABLED", false),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameSchedulerPreemptionStormGuard,
+		Gauge:         schedPreemptStormGauge,
+		WhyPrefix:     "scheduler preemption storm: ",
+		JoinSep:       ", ",
+		EventCooldown: schedPreemptEventCooldown,
+		EventMaxSweep: schedPreemptMaxEventsSweep,
+		Run:           c.run,
+	})
 }
 
 type schedPreemptOwner struct {
@@ -109,19 +111,16 @@ type schedPreemptFinding struct {
 	detail string
 }
 
-func (c *schedPreemptGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, schedPreemptEventCooldown)
+func (c *schedPreemptGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	now := sc.Now
 
-	var rep probefw.SweepReport
-	events, evErr := c.AllEvents(ctx)
+	events, evErr := sc.Deps.AllEvents(ctx)
 	if evErr != nil {
-		return c.handleListErr(&rep, "event", evErr)
+		return schedPreemptHandleListErr(sc, "event", evErr)
 	}
-	pods, podErr := c.AllPods(ctx)
+	pods, podErr := sc.Deps.AllPods(ctx)
 	if podErr != nil {
-		return c.handleListErr(&rep, "pod", podErr)
+		return schedPreemptHandleListErr(sc, "pod", podErr)
 	}
 
 	podByKey := make(map[string]*corev1.Pod, len(pods))
@@ -153,11 +152,11 @@ func (c *schedPreemptGuardCheck) Run(ctx context.Context) probefw.Result {
 		if ev.Reason != "Preempted" {
 			continue
 		}
-		ts := schedPreemptEventTime(ev)
+		ts := k8sevents.EventTime(ev)
 		if ts.IsZero() || now.Sub(ts) > schedPreemptWindow {
 			continue
 		}
-		count := schedPreemptEventCount(ev, now)
+		count := k8sevents.EventCountInWindow(ev, schedPreemptWindow, now)
 
 		vNS := ev.InvolvedObject.Namespace
 		vName := ev.InvolvedObject.Name
@@ -255,13 +254,12 @@ func (c *schedPreemptGuardCheck) Run(ctx context.Context) probefw.Result {
 		return cmp.Compare(a.reason, b.reason)
 	})
 
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, schedPreemptEventCooldown, schedPreemptMaxEventsSweep, cmp.Or(c.Name, CheckNameSchedulerPreemptionStormGuard), now)
 	for _, f := range findings {
 		key := f.owner.ns + "/" + f.owner.name + "/" + f.reason
-		rep.Emit(schedPreemptStormGauge, key, []string{f.owner.ns, f.owner.name, f.reason},
+		sc.Emit(key, []string{f.owner.ns, f.owner.name, f.reason},
 			fmt.Sprintf("%s/%s (%s: %s)", f.owner.ns, f.owner.name, f.reason, f.detail))
-		if !em.Capped() {
-			c.emitWarning(ctx, em, now, f)
+		if sc.Events != nil && !sc.Events.Capped() {
+			c.emitWarning(ctx, sc.Events, now, f)
 		}
 	}
 
@@ -271,24 +269,20 @@ func (c *schedPreemptGuardCheck) Run(ctx context.Context) probefw.Result {
 	// annotation while healing is disabled, skip further AllJobs/AllCronJobs
 	// lists until healing is enabled again.
 	if c.healEnabled || !c.resumeClean {
-		c.reconcileBatchResumes(ctx, log, now)
+		c.reconcileBatchResumes(ctx, sc)
 	}
 	if c.healEnabled && len(batchPauseTargets) > 0 {
-		c.reconcileBatchSuspends(ctx, log, batchPauseTargets, now)
+		c.reconcileBatchSuspends(ctx, sc, batchPauseTargets)
 	}
 
-	return rep.Result(&c.emitted, schedPreemptStormGauge.DeleteLabelValues,
-		"scheduler preemption storm: ", ", ")
+	return sc.Finish()
 }
 
-func (c *schedPreemptGuardCheck) handleListErr(rep *probefw.SweepReport, what string, err error) probefw.Result {
+func schedPreemptHandleListErr(sc *probefw.SweepContext, what string, err error) probefw.Result {
 	if apierrors.IsForbidden(err) {
-		rep.CarryLedger(&c.emitted, what+" list forbidden (403)")
-	} else {
-		rep.CarryAsInfra(&c.emitted, what+" list error", fmt.Errorf("list %ss: %w", what, err))
+		return sc.CarryFinish(what + " list forbidden (403)")
 	}
-	return rep.Result(&c.emitted, schedPreemptStormGauge.DeleteLabelValues,
-		"scheduler preemption storm: ", ", ")
+	return sc.CarryInfraFinish(what+" list error", fmt.Errorf("list %ss: %w", what, err))
 }
 
 func (c *schedPreemptGuardCheck) emitWarning(ctx context.Context, em *k8sevents.EventEmitter, now time.Time, f schedPreemptFinding) {
@@ -302,46 +296,6 @@ func (c *schedPreemptGuardCheck) emitWarning(ctx context.Context, em *k8sevents.
 				f.owner.kind, f.owner.ns, f.owner.name, f.reason, f.detail),
 			Regarding: corev1.ObjectReference{Kind: f.owner.kind, Namespace: f.owner.ns, Name: f.owner.name},
 		})
-}
-
-func schedPreemptEventTime(ev *corev1.Event) time.Time {
-	best := ev.LastTimestamp.Time
-	if ev.EventTime.Time.After(best) {
-		best = ev.EventTime.Time
-	}
-	if ev.Series != nil && ev.Series.LastObservedTime.Time.After(best) {
-		best = ev.Series.LastObservedTime.Time
-	}
-	if ev.CreationTimestamp.Time.After(best) {
-		best = ev.CreationTimestamp.Time
-	}
-	return best
-}
-
-func schedPreemptEventCount(ev *corev1.Event, now time.Time) int {
-	if ev.Count > 1 {
-		if !ev.FirstTimestamp.IsZero() {
-			fd := now.Sub(ev.FirstTimestamp.Time)
-			if fd >= 0 && fd <= schedPreemptWindow {
-				return int(ev.Count)
-			}
-		}
-		return 1
-	}
-	if ev.Series != nil && ev.Series.Count > 1 {
-		start := ev.EventTime.Time
-		if start.IsZero() {
-			start = ev.CreationTimestamp.Time
-		}
-		if !start.IsZero() {
-			sd := now.Sub(start)
-			if sd >= 0 && sd <= schedPreemptWindow {
-				return int(ev.Series.Count)
-			}
-		}
-		return 1
-	}
-	return 1
 }
 
 func schedPreemptExtractPreemptor(ev *corev1.Event) (ns, name string) {

@@ -45,18 +45,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -79,27 +76,25 @@ const (
 // stsRolloutUnstickCheck detects and un-wedges StatefulSet
 // RollingUpdate stalls.
 type stsRolloutUnstickCheck struct {
-	*probefw.Deps
-
 	// healEnabled gates the pod delete; false leaves the check
 	// detect+gauge only (NODE_AUTOMATION_STATEFULSET_ROLLOUT_HEAL_
 	// ENABLED, resolved once at construction).
 	healEnabled bool
-
-	// wedgeSeen tracks "<ns>/<sts>/<pod>" first sightings — the
-	// 15m continuous-wedge window; pruned each complete sweep to the
-	// still-flagged set.
-	wedgeSeen state.FirstSeenLedger
-	// wedgeEmitted is the gauge ledger for the emitted series.
-	wedgeEmitted state.GaugeLedger[string]
 }
 
 // NewStatefulSetRolloutUnstickCheck builds the check.
 func NewStatefulSetRolloutUnstickCheck(d *probefw.Deps) probefw.Check {
-	return &stsRolloutUnstickCheck{
-		Deps:        d,
+	c := &stsRolloutUnstickCheck{
 		healEnabled: envx.Gate("NODE_AUTOMATION_STATEFULSET_ROLLOUT_HEAL_ENABLED", true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:            CheckNameStatefulSetRolloutUnstick,
+		Gauge:           stsRolloutWedgedGauge,
+		WhyPrefix:       "statefulset rollout unstick: ",
+		JoinSep:         "; ",
+		FirstSeenMinAge: stsUnstickMinAge,
+		Run:             c.run,
+	})
 }
 
 var (
@@ -129,22 +124,15 @@ var stsWedgeErrReasons = map[string]bool{
 	"InvalidImageName":           true,
 }
 
-// Run sweeps the StatefulSet census for rollout wedges.
-func (p *stsRolloutUnstickCheck) Run(ctx context.Context) probefw.Result {
-	p.wedgeEmitted.Begin()
-	log := logf.FromContext(ctx)
-	now := p.Now()
-	var rep probefw.SweepReport
-
-	stsList, err := p.AllStatefulSets(ctx)
+// run sweeps the StatefulSet census for rollout wedges.
+func (p *stsRolloutUnstickCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	stsList, err := sc.Deps.AllStatefulSets(ctx)
 	if err != nil {
-		rep.InfraErr(err)
-		return rep.Verdict("statefulset rollout unstick: ", "; ")
+		return probefw.Result{Infra: err}
 	}
-	podList, err := p.AllPods(ctx)
+	podList, err := sc.Deps.AllPods(ctx)
 	if err != nil {
-		rep.InfraErr(err)
-		return rep.Verdict("statefulset rollout unstick: ", "; ")
+		return probefw.Result{Infra: err}
 	}
 
 	// Index owned pods once: controller ref (Kind=StatefulSet,
@@ -160,7 +148,6 @@ func (p *stsRolloutUnstickCheck) Run(ctx context.Context) probefw.Result {
 		podsBySTS[key] = append(podsBySTS[key], pod)
 	}
 
-	seen := map[string]bool{}
 	healed := map[string]bool{} // sts keys already healed this sweep
 	for i := range stsList {
 		sts := &stsList[i]
@@ -168,21 +155,15 @@ func (p *stsRolloutUnstickCheck) Run(ctx context.Context) probefw.Result {
 			continue
 		}
 		pods := podsBySTS[sts.Namespace+"/"+sts.Name]
-		for _, pod := range p.stsWedgeCandidates(sts, pods, now, seen) {
-			lv := []string{sts.Namespace, sts.Name, pod.Name}
-			rep.Set(stsRolloutWedgedGauge, 1,
-				sts.Namespace+"/"+sts.Name+"/"+pod.Name, lv)
-			rep.Find("statefulset " + sts.Namespace + "/" + sts.Name +
-				" rollout wedged by pod " + pod.Name)
-			p.maybeHealPod(ctx, log, now, &rep, sts, pod, healed)
+		for _, pod := range stsWedgeCandidates(sc, sts, pods) {
+			sc.Emit(sts.Namespace+"/"+sts.Name+"/"+pod.Name,
+				[]string{sts.Namespace, sts.Name, pod.Name},
+				"statefulset "+sts.Namespace+"/"+sts.Name+" rollout wedged by pod "+pod.Name)
+			p.maybeHealPod(ctx, sc, sts, pod, healed)
 		}
 	}
 
-	// Prune ledgers to the live signature set — only on a complete
-	// sweep (both lists succeeded above).
-	p.wedgeSeen.Prune(func(key string) bool { return seen[key] })
-	rep.Close(&p.wedgeEmitted, stsRolloutWedgedGauge.DeleteLabelValues)
-	return rep.Verdict("statefulset rollout unstick: ", "; ")
+	return sc.Finish()
 }
 
 // stsUnstickApplies reports whether the set is a RollingUpdate
@@ -250,11 +231,13 @@ func stsPodOrdinalCompare(stsName string, a, b *corev1.Pod) int {
 // stsWedgeCandidates returns the owned pods whose old-revision
 // container-error signature has held >= stsUnstickMinAge, in name
 // order for a deterministic single-pick heal. Observing into
-// wedgeSeen happens here so `seen` collects every live key for the
-// end-of-sweep prune.
-func (p *stsRolloutUnstickCheck) stsWedgeCandidates(
-	sts *appsv1.StatefulSet, pods []*corev1.Pod, now time.Time,
-	seen map[string]bool) []*corev1.Pod {
+// firstSeen happens here via sc.PersistedSilent so sc.Finish() prunes
+// cleared signatures.
+func stsWedgeCandidates(
+	sc *probefw.SweepContext,
+	sts *appsv1.StatefulSet,
+	pods []*corev1.Pod,
+) []*corev1.Pod {
 
 	sorted := slices.Clone(pods)
 	slices.SortFunc(sorted, func(a, b *corev1.Pod) int {
@@ -285,9 +268,7 @@ func (p *stsRolloutUnstickCheck) stsWedgeCandidates(
 			continue
 		}
 		key := sts.Namespace + "/" + sts.Name + "/" + pod.Name
-		first, tracked := p.wedgeSeen.Observe(key, now)
-		seen[key] = true
-		if !tracked || now.Sub(first) < stsUnstickMinAge {
+		if !sc.PersistedSilent(key) {
 			continue
 		}
 		out = append(out, pod)
@@ -322,7 +303,7 @@ func podInWedgeState(pod *corev1.Pod) bool {
 // budget) runs before the delete; a clean deferral or a denied gate
 // leaves the pod for the next sweep.
 func (p *stsRolloutUnstickCheck) maybeHealPod(ctx context.Context,
-	log logr.Logger, now time.Time, rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 	sts *appsv1.StatefulSet, pod *corev1.Pod,
 	healed map[string]bool) {
 
@@ -331,32 +312,35 @@ func (p *stsRolloutUnstickCheck) maybeHealPod(ctx context.Context,
 		probefw.IsK0smotronHostedCPNamespace(sts.Namespace) {
 		return
 	}
+	deps := sc.Deps
+	log := sc.Log
+	now := sc.Now
 	stsKey := sts.Namespace + "/" + sts.Name
 	if healed[stsKey] {
 		return // one delete per set per sweep — the 30m cooldown
 		// enforces the same bound across sweeps.
 	}
 	healKey := probefw.SelfHealKey(CheckNameStatefulSetRolloutUnstick, stsKey)
-	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Heals: &p.Heals, Key: healKey, Cooldown: stsUnstickHealCooldown, Now: now})
+	proceed, unverifiable := deps.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Heals: &deps.Heals, Key: healKey, Cooldown: stsUnstickHealCooldown, Now: now})
 	switch {
 	case unverifiable:
 		// Tolerated sub-failure: the sweep continues and the run
 		// does not fail — IncError keeps the queue-health metric
 		// honest about the unverifiable gate.
-		p.IncError(ctx)
+		deps.IncError(ctx)
 		return
 	case !proceed:
 		return
 	}
-	deleted, err := heal.DeletePod(ctx, p.CS, &p.Heals, healKey, pod, now)
+	deleted, err := heal.DeletePod(ctx, deps.CS, &deps.Heals, healKey, pod, now)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
-			p.RefundGrant(ctx, now)
+			deps.RefundGrant(ctx, now)
 			log.V(1).Info("statefulset unstick pod delete forbidden (403) — deferred",
 				"statefulset", stsKey, "pod", pod.Namespace+"/"+pod.Name)
 			return
 		}
-		p.IncError(ctx)
+		deps.IncError(ctx)
 		log.Error(err, "statefulset unstick pod delete failed",
 			"statefulset", stsKey, "pod", pod.Namespace+"/"+pod.Name)
 		return
@@ -364,12 +348,12 @@ func (p *stsRolloutUnstickCheck) maybeHealPod(ctx context.Context,
 	if !deleted {
 		// Clean deferral (L1 hold, quorum reservation, 404/409) — no
 		// mutation executed; hand the grant back exactly once.
-		p.RefundGrant(ctx, now)
+		deps.RefundGrant(ctx, now)
 		return
 	}
-	p.Census.MarkPodDeleted(pod.UID)
+	deps.Census.MarkPodDeleted(pod.UID)
 	healed[stsKey] = true
-	rep.Find("healed: deleted wedged pod " + pod.Namespace + "/" +
+	sc.Report.Find("healed: deleted wedged pod " + pod.Namespace + "/" +
 		pod.Name + " on " + stsKey)
 	log.Info("ACTION: deleted wedged StatefulSet pod to unstick rollout",
 		"statefulset", stsKey, "pod", pod.Namespace+"/"+pod.Name)

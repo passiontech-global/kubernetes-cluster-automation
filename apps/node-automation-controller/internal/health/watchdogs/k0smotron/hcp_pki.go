@@ -4,8 +4,6 @@ package k0smotron
 
 import (
 	"context"
-	"crypto/x509"
-	"encoding/pem"
 	"fmt"
 	"maps"
 	"slices"
@@ -19,6 +17,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -29,6 +28,7 @@ func (c *HCPGuardianCheck) auditCertificateRefs(
 	clusterKey string,
 	now time.Time,
 	unhealthyRep *probefw.SweepReport,
+	unhealthyEmitted *state.GaugeLedger[string],
 	pkiRep *probefw.SweepReport,
 	emitter *k8sevents.EventEmitter,
 	liveKeys map[string]bool,
@@ -73,7 +73,7 @@ func (c *HCPGuardianCheck) auditCertificateRefs(
 			if lv, ok := c.pkiExpiryEmitted.Last()[pkiKey]; ok {
 				pkiRep.Carry(pkiKey, lv)
 			}
-			unhealthyRep.CarryLedgerWhere(&c.unhealthyEmitted, CheckNameHCPGuardian, func(_ string, lv []string) bool {
+			unhealthyRep.CarryLedgerWhere(unhealthyEmitted, CheckNameHCPGuardian, func(_ string, lv []string) bool {
 				return len(lv) >= 3 && lv[0] == clusterKey && lv[1] == secName &&
 					(lv[2] == reasonPKICertExpiring || lv[2] == reasonPKICertExpired || lv[2] == reasonPKISecretMissing)
 			})
@@ -129,27 +129,9 @@ func earliestSecretCertNotAfter(sec *corev1.Secret) (time.Time, bool) {
 		if !strings.HasSuffix(key, ".crt") && key != "crt" && key != "cert" {
 			continue
 		}
-		pemBytes := sec.Data[key]
-		if len(pemBytes) == 0 {
-			continue
-		}
-		for len(pemBytes) > 0 {
-			block, rest := pem.Decode(pemBytes)
-			if block == nil {
-				break
-			}
-			pemBytes = rest
-			if block.Type != "CERTIFICATE" {
-				continue
-			}
-			cert, err := x509.ParseCertificate(block.Bytes)
-			if err != nil {
-				continue
-			}
-			if !found || cert.NotAfter.Before(earliest) {
-				earliest = cert.NotAfter
-				found = true
-			}
+		if t, ok := probefw.EarliestPEMNotAfter(sec.Data[key]); ok && (!found || t.Before(earliest)) {
+			earliest = t
+			found = true
 		}
 	}
 	return earliest, found

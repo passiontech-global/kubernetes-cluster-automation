@@ -23,6 +23,7 @@ import (
 
 func (p *schedulerWatchdogCheck) remediatePreemptionLoops(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	active []*preemptionLoopTarget,
@@ -47,7 +48,7 @@ func (p *schedulerWatchdogCheck) remediatePreemptionLoops(
 			if job.Spec.Suspend != nil && *job.Spec.Suspend {
 				continue
 			}
-			p.suspendPreemptingJob(ctx, log, now, job)
+			p.suspendPreemptingJob(ctx, d, log, now, job)
 
 		case "Deployment":
 			dep := depByKey[key]
@@ -58,7 +59,7 @@ func (p *schedulerWatchdogCheck) remediatePreemptionLoops(
 				log.Info("skip preemption breaker on system Deployment (alert+Event only)", "deployment", key)
 				continue
 			}
-			p.trimPreemptingDeployment(ctx, log, now, dep, runningByDep[key])
+			p.trimPreemptingDeployment(ctx, d, log, now, dep, runningByDep[key])
 
 		default:
 			// StatefulSets and other kinds: alert + Event ONLY.
@@ -70,14 +71,15 @@ func (p *schedulerWatchdogCheck) remediatePreemptionLoops(
 
 func (p *schedulerWatchdogCheck) suspendPreemptingJob(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	job *batchv1.Job,
 ) {
 	healKey := probefw.SelfHealKey(CheckNameSchedulerWatchdog, "preemption-job/"+job.Namespace+"/"+job.Name)
-	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: healKey, Cooldown: schedulerPreemptionHealCooldown, Now: now})
+	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Heals: &d.Heals, Key: healKey, Cooldown: schedulerPreemptionHealCooldown, Now: now})
 	if unverifiable {
-		p.IncError(ctx)
+		d.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -85,9 +87,9 @@ func (p *schedulerWatchdogCheck) suspendPreemptingJob(
 	}
 
 	targetKey := "Job/" + job.Namespace + "/" + job.Name
-	allowed, reason := p.TryAcquireTarget(ctx, CheckNameSchedulerWatchdog, targetKey, now)
+	allowed, reason := d.TryAcquireTarget(ctx, CheckNameSchedulerWatchdog, targetKey, now)
 	if !allowed {
-		p.RefundGrant(ctx, now)
+		d.RefundGrant(ctx, now)
 		log.Info("DEFER: preemption job suspend circuit open", "job", job.Namespace+"/"+job.Name, "reason", reason)
 		return
 	}
@@ -98,14 +100,14 @@ func (p *schedulerWatchdogCheck) suspendPreemptingJob(
 		map[string]any{"spec": map[string]any{"suspend": true}},
 	)
 	if err != nil {
-		p.RefundGrant(ctx, now)
-		p.RefundTarget(ctx, CheckNameSchedulerWatchdog, targetKey, now)
-		p.IncError(ctx)
+		d.RefundGrant(ctx, now)
+		d.RefundTarget(ctx, CheckNameSchedulerWatchdog, targetKey, now)
+		d.IncError(ctx)
 		return
 	}
 
 	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-		CS:            p.CS,
+		CS:            d.CS,
 		Obj:           job,
 		Action:        "suspend-preempting-job",
 		Now:           now,
@@ -114,16 +116,16 @@ func (p *schedulerWatchdogCheck) suspendPreemptingJob(
 		FluxKey:       "job/" + job.Namespace + "/" + job.Name,
 		TargetModule:  CheckNameSchedulerWatchdog,
 		TargetKey:     targetKey,
-		Policy:        p.Policy,
+		Policy:        d.Policy,
 	}, func(pctx context.Context) error {
-		_, err := p.CS.BatchV1().Jobs(job.Namespace).Patch(
+		_, err := d.CS.BatchV1().Jobs(job.Namespace).Patch(
 			pctx, job.Name, types.MergePatchType, patch, metav1.PatchOptions{},
 		)
 		return err
 	})
 	if perr != nil {
 		if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
-			p.IncError(ctx)
+			d.IncError(ctx)
 		}
 		log.Error(perr, "suspend preempting Job failed", "job", job.Namespace+"/"+job.Name)
 		return
@@ -131,16 +133,17 @@ func (p *schedulerWatchdogCheck) suspendPreemptingJob(
 	if !executed {
 		return
 	}
-	p.Heals.Stamp(healKey, now)
+	d.Heals.Stamp(healKey, now)
 	p.preemptionRestoreDue = true
 	kube.RecordAnnoPatch(ctx, job, patch)
-	p.InvalidateJobs(ctx)
+	d.InvalidateJobs(ctx)
 	log.Info("ACTION: suspended preempting Job with 30m TTL",
 		"job", job.Namespace+"/"+job.Name, "until", until)
 }
 
 func (p *schedulerWatchdogCheck) trimPreemptingDeployment(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	dep *appsv1.Deployment,
@@ -164,10 +167,10 @@ func (p *schedulerWatchdogCheck) trimPreemptingDeployment(
 	}
 
 	healKey := probefw.SelfHealKey(CheckNameSchedulerWatchdog, "preemption-deploy/"+dep.Namespace+"/"+dep.Name)
-	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: healKey, Cooldown: schedulerPreemptionHealCooldown, Now: now})
+	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Heals: &d.Heals, Key: healKey, Cooldown: schedulerPreemptionHealCooldown, Now: now})
 	if unverifiable {
 		kube.ReleaseWorkloadKey(ctx, wKey)
-		p.IncError(ctx)
+		d.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -176,10 +179,10 @@ func (p *schedulerWatchdogCheck) trimPreemptingDeployment(
 	}
 
 	targetKey := "Deployment/" + dep.Namespace + "/" + dep.Name
-	allowed, reason := p.TryAcquireTarget(ctx, CheckNameSchedulerWatchdog, targetKey, now)
+	allowed, reason := d.TryAcquireTarget(ctx, CheckNameSchedulerWatchdog, targetKey, now)
 	if !allowed {
 		kube.ReleaseWorkloadKey(ctx, wKey)
-		p.RefundGrant(ctx, now)
+		d.RefundGrant(ctx, now)
 		log.Info("DEFER: preemption deployment trim circuit open",
 			"deployment", dep.Namespace+"/"+dep.Name, "reason", reason)
 		return
@@ -202,14 +205,14 @@ func (p *schedulerWatchdogCheck) trimPreemptingDeployment(
 	)
 	if err != nil {
 		kube.ReleaseWorkloadKey(ctx, wKey)
-		p.RefundGrant(ctx, now)
-		p.RefundTarget(ctx, CheckNameSchedulerWatchdog, targetKey, now)
-		p.IncError(ctx)
+		d.RefundGrant(ctx, now)
+		d.RefundTarget(ctx, CheckNameSchedulerWatchdog, targetKey, now)
+		d.IncError(ctx)
 		return
 	}
 
 	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-		CS:            p.CS,
+		CS:            d.CS,
 		Obj:           dep,
 		Action:        "trim-preempting-deployment",
 		Now:           now,
@@ -218,9 +221,9 @@ func (p *schedulerWatchdogCheck) trimPreemptingDeployment(
 		FluxKey:       "deployment/" + dep.Namespace + "/" + dep.Name,
 		TargetModule:  CheckNameSchedulerWatchdog,
 		TargetKey:     targetKey,
-		Policy:        p.Policy,
+		Policy:        d.Policy,
 	}, func(pctx context.Context) error {
-		_, err := p.CS.AppsV1().Deployments(dep.Namespace).Patch(
+		_, err := d.CS.AppsV1().Deployments(dep.Namespace).Patch(
 			pctx, dep.Name, types.MergePatchType, patch, metav1.PatchOptions{},
 		)
 		return err
@@ -228,7 +231,7 @@ func (p *schedulerWatchdogCheck) trimPreemptingDeployment(
 	if perr != nil {
 		kube.ReleaseWorkloadKey(ctx, wKey)
 		if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
-			p.IncError(ctx)
+			d.IncError(ctx)
 		}
 		log.Error(perr, "trim preempting Deployment failed", "deployment", dep.Namespace+"/"+dep.Name)
 		return
@@ -238,10 +241,10 @@ func (p *schedulerWatchdogCheck) trimPreemptingDeployment(
 		return
 	}
 
-	p.Heals.Stamp(healKey, now)
+	d.Heals.Stamp(healKey, now)
 	p.preemptionRestoreDue = true
 	kube.RecordAnnoPatch(ctx, dep, patch)
-	p.InvalidateDeployments(ctx)
+	d.InvalidateDeployments(ctx)
 	log.Info("ACTION: trimmed Pending surplus replicas on preempting Deployment",
 		"deployment", dep.Namespace+"/"+dep.Name,
 		"from", specReplicas, "to", floorReplicas, "orig", origReplicas, "until", until)
@@ -249,6 +252,7 @@ func (p *schedulerWatchdogCheck) trimPreemptingDeployment(
 
 func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	jobs []batchv1.Job,
@@ -280,13 +284,13 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 				continue
 			}
 			executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-				CS:     p.CS,
+				CS:     d.CS,
 				Obj:    job,
 				Action: "clear-preemption-job-anno",
 				Now:    now,
-				Policy: p.Policy,
+				Policy: d.Policy,
 			}, func(pctx context.Context) error {
-				_, err := p.CS.BatchV1().Jobs(job.Namespace).Patch(
+				_, err := d.CS.BatchV1().Jobs(job.Namespace).Patch(
 					pctx, job.Name, types.MergePatchType, patch, metav1.PatchOptions{},
 				)
 				return err
@@ -303,7 +307,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 			kube.RecordAnnoPatch(ctx, job, patch)
 			dirtyJobs = true
 			if !activeKeys[key] {
-				p.RecordTargetHealthy(ctx, CheckNameSchedulerWatchdog, targetKey)
+				d.RecordTargetHealthy(ctx, CheckNameSchedulerWatchdog, targetKey)
 			}
 			continue
 		}
@@ -323,20 +327,20 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 			continue
 		}
 
-		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameSchedulerWatchdog, "restore-job/"+job.Namespace+"/"+job.Name), Now: now, SkipPartitionGuard: true})
+		proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameSchedulerWatchdog, "restore-job/"+job.Namespace+"/"+job.Name), Now: now, SkipPartitionGuard: true})
 		if unverifiable {
 			stillPending = true
-			p.IncError(ctx)
+			d.IncError(ctx)
 			break
 		}
 		if !proceed {
 			stillPending = true
 			continue
 		}
-		allowed, _ := p.TryAcquireTarget(ctx, CheckNameSchedulerWatchdog, targetKey, now)
+		allowed, _ := d.TryAcquireTarget(ctx, CheckNameSchedulerWatchdog, targetKey, now)
 		if !allowed {
 			stillPending = true
-			p.RefundGrant(ctx, now)
+			d.RefundGrant(ctx, now)
 			continue
 		}
 		patch, err := kube.MergePatchAnnosWithFields(
@@ -345,12 +349,12 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 		)
 		if err != nil {
 			stillPending = true
-			p.RefundGrant(ctx, now)
-			p.RefundTarget(ctx, CheckNameSchedulerWatchdog, targetKey, now)
+			d.RefundGrant(ctx, now)
+			d.RefundTarget(ctx, CheckNameSchedulerWatchdog, targetKey, now)
 			continue
 		}
 		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:            p.CS,
+			CS:            d.CS,
 			Obj:           job,
 			Action:        "restore-preempting-job",
 			Now:           now,
@@ -359,9 +363,9 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 			FluxKey:       "job/" + job.Namespace + "/" + job.Name,
 			TargetModule:  CheckNameSchedulerWatchdog,
 			TargetKey:     targetKey,
-			Policy:        p.Policy,
+			Policy:        d.Policy,
 		}, func(pctx context.Context) error {
-			_, err := p.CS.BatchV1().Jobs(job.Namespace).Patch(
+			_, err := d.CS.BatchV1().Jobs(job.Namespace).Patch(
 				pctx, job.Name, types.MergePatchType, patch, metav1.PatchOptions{},
 			)
 			return err
@@ -369,7 +373,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 		if perr != nil {
 			stillPending = true
 			if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
-				p.IncError(ctx)
+				d.IncError(ctx)
 			}
 			log.Error(perr, "restore preempting Job failed", "job", job.Namespace+"/"+job.Name)
 			continue
@@ -380,11 +384,11 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 		}
 		kube.RecordAnnoPatch(ctx, job, patch)
 		dirtyJobs = true
-		p.RecordTargetHealthy(ctx, CheckNameSchedulerWatchdog, targetKey)
+		d.RecordTargetHealthy(ctx, CheckNameSchedulerWatchdog, targetKey)
 		log.Info("ACTION: auto-restored preempting Job after TTL", "job", job.Namespace+"/"+job.Name)
 	}
 	if dirtyJobs {
-		p.InvalidateJobs(ctx)
+		d.InvalidateJobs(ctx)
 	}
 
 	// Deployments: auto-restore original replicas after 30m TTL (or clear stale annos if manually restored).
@@ -422,13 +426,13 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 				continue
 			}
 			executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-				CS:     p.CS,
+				CS:     d.CS,
 				Obj:    dep,
 				Action: "clear-preemption-deploy-anno",
 				Now:    now,
-				Policy: p.Policy,
+				Policy: d.Policy,
 			}, func(pctx context.Context) error {
-				_, err := p.CS.AppsV1().Deployments(dep.Namespace).Patch(
+				_, err := d.CS.AppsV1().Deployments(dep.Namespace).Patch(
 					pctx, dep.Name, types.MergePatchType, patch, metav1.PatchOptions{},
 				)
 				return err
@@ -439,7 +443,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 				kube.RecordAnnoPatch(ctx, dep, patch)
 				dirtyDeps = true
 				if !activeKeys[key] {
-					p.RecordTargetHealthy(ctx, CheckNameSchedulerWatchdog, targetKey)
+					d.RecordTargetHealthy(ctx, CheckNameSchedulerWatchdog, targetKey)
 				}
 			}
 			continue
@@ -459,11 +463,11 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 			stillPending = true
 			continue
 		}
-		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameSchedulerWatchdog, "restore-deploy/"+dep.Namespace+"/"+dep.Name), Now: now, SkipPartitionGuard: true})
+		proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameSchedulerWatchdog, "restore-deploy/"+dep.Namespace+"/"+dep.Name), Now: now, SkipPartitionGuard: true})
 		if unverifiable {
 			stillPending = true
 			kube.ReleaseWorkloadKey(ctx, key)
-			p.IncError(ctx)
+			d.IncError(ctx)
 			break
 		}
 		if !proceed {
@@ -471,11 +475,11 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 			kube.ReleaseWorkloadKey(ctx, key)
 			continue
 		}
-		allowed, _ := p.TryAcquireTarget(ctx, CheckNameSchedulerWatchdog, targetKey, now)
+		allowed, _ := d.TryAcquireTarget(ctx, CheckNameSchedulerWatchdog, targetKey, now)
 		if !allowed {
 			stillPending = true
 			kube.ReleaseWorkloadKey(ctx, key)
-			p.RefundGrant(ctx, now)
+			d.RefundGrant(ctx, now)
 			continue
 		}
 
@@ -490,12 +494,12 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 		if err != nil {
 			stillPending = true
 			kube.ReleaseWorkloadKey(ctx, key)
-			p.RefundGrant(ctx, now)
-			p.RefundTarget(ctx, CheckNameSchedulerWatchdog, targetKey, now)
+			d.RefundGrant(ctx, now)
+			d.RefundTarget(ctx, CheckNameSchedulerWatchdog, targetKey, now)
 			continue
 		}
 		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:            p.CS,
+			CS:            d.CS,
 			Obj:           dep,
 			Action:        "restore-preempting-deployment",
 			Now:           now,
@@ -504,9 +508,9 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 			FluxKey:       "deployment/" + dep.Namespace + "/" + dep.Name,
 			TargetModule:  CheckNameSchedulerWatchdog,
 			TargetKey:     targetKey,
-			Policy:        p.Policy,
+			Policy:        d.Policy,
 		}, func(pctx context.Context) error {
-			_, err := p.CS.AppsV1().Deployments(dep.Namespace).Patch(
+			_, err := d.CS.AppsV1().Deployments(dep.Namespace).Patch(
 				pctx, dep.Name, types.MergePatchType, patch, metav1.PatchOptions{},
 			)
 			return err
@@ -515,7 +519,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 			stillPending = true
 			kube.ReleaseWorkloadKey(ctx, key)
 			if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
-				p.IncError(ctx)
+				d.IncError(ctx)
 			}
 			log.Error(perr, "restore preempting Deployment failed", "deployment", dep.Namespace+"/"+dep.Name)
 			continue
@@ -527,12 +531,12 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 		}
 		kube.RecordAnnoPatch(ctx, dep, patch)
 		dirtyDeps = true
-		p.RecordTargetHealthy(ctx, CheckNameSchedulerWatchdog, targetKey)
+		d.RecordTargetHealthy(ctx, CheckNameSchedulerWatchdog, targetKey)
 		log.Info("ACTION: auto-restored Deployment replicas after preemption breaker TTL",
 			"deployment", dep.Namespace+"/"+dep.Name, "replicas", origReplicas)
 	}
 	if dirtyDeps {
-		p.InvalidateDeployments(ctx)
+		d.InvalidateDeployments(ctx)
 	}
 	return stillPending
 }

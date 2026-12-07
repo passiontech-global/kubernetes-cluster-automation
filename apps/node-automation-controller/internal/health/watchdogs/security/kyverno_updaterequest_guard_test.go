@@ -9,6 +9,7 @@ package security
 import (
 	"fmt"
 	"maps"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -127,15 +128,22 @@ func TestKyvernoUpdateRequestCRDAbsent403AndFallback(t *testing.T) {
 		}
 
 		// Seed held tuple then hit 403 -> CarryLedger keeps FAIL.
+		var return403 atomic.Bool
 		dyn2 := kyvernoFakeDyn(makeKyvernoUR("kyverno.io/v2", "kyverno", "ur-1", "Failed", base.Add(-20*time.Minute)))
+		dyn2.PrependReactor("list", "updaterequests", func(ktesting.Action) (bool, runtime.Object, error) {
+			if return403.Load() {
+				return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "kyverno.io", Resource: "updaterequests"}, "", fmt.Errorf("forbidden"))
+			}
+			return false, nil, nil
+		})
 		d2 := probetest.NewDeps(cs, dyn2)
 		probetest.FreezeNow(d2, base)
 		chk2 := NewKyvernoUpdateRequestGuard(d2)
 		if res := probetest.Drive(t, t.Context(), d2, chk2); res.Pass {
 			t.Fatal("expected FAIL")
 		}
-		chk2.(*kyvernoUpdateRequestGuardCheck).Deps = d // swap to 403 dyn
-		if res := probetest.Drive(t, t.Context(), d, chk2); res.Pass {
+		return403.Store(true)
+		if res := probetest.Drive(t, t.Context(), d2, chk2); res.Pass {
 			t.Fatal("403 with held ledger must carry FAIL")
 		}
 	})
@@ -180,9 +188,6 @@ func TestKyvernoUpdateRequestObserveAndHeal(t *testing.T) {
 		d := probetest.NewDeps(cs, dyn)
 		probetest.FreezeNow(d, base)
 		chk := NewKyvernoUpdateRequestGuard(d)
-		if chk.(*kyvernoUpdateRequestGuardCheck).healEnabled {
-			t.Fatal("expected healEnabled=false when opted out")
-		}
 
 		res := probetest.Drive(t, t.Context(), d, chk)
 		if res.Pass {
@@ -256,11 +261,8 @@ func TestKyvernoUpdateRequestObserveAndHeal(t *testing.T) {
 		dynMaint := kyvernoFakeDyn(append(dynObjs, plan)...)
 		dMaint := probetest.NewDeps(cs, dynMaint)
 		probetest.FreezeNow(dMaint, base)
-		chk := NewKyvernoUpdateRequestGuard(dMaint)
-		if !chk.(*kyvernoUpdateRequestGuardCheck).healEnabled {
-			t.Fatal("expected NODE_AUTOMATION_KYVERNO_UR_HEAL_ENABLED default true")
-		}
-		probetest.Drive(t, t.Context(), dMaint, chk)
+		chkMaint := NewKyvernoUpdateRequestGuard(dMaint)
+		probetest.Drive(t, t.Context(), dMaint, chkMaint)
 		if _, err := cs.CoreV1().Pods("kyverno").Get(t.Context(), pod1.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("maintenance hold bounced pod1: %v", err)
 		}
@@ -268,7 +270,7 @@ func TestKyvernoUpdateRequestObserveAndHeal(t *testing.T) {
 		// Clear maintenance -> GC deletes 50 URs, bounces oldest pod1.
 		d := probetest.NewDeps(cs, dyn)
 		probetest.FreezeNow(d, base.Add(time.Minute))
-		chk.(*kyvernoUpdateRequestGuardCheck).Deps = d
+		chk := NewKyvernoUpdateRequestGuard(d)
 		res := probetest.Drive(t, t.Context(), d, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL")
@@ -345,9 +347,16 @@ func TestKyvernoUpdateRequestObserveAndHeal(t *testing.T) {
 		dynStuck := kyvernoFakeDyn(
 			makeKyvernoUR("kyverno.io/v2", customNS, "ur-pending-stalled", "Pending", base.Add(-45*time.Minute)),
 		)
+		var emptyURs atomic.Bool
+		dynStuck.PrependReactor("list", "updaterequests", func(ktesting.Action) (bool, runtime.Object, error) {
+			if emptyURs.Load() {
+				return true, &unstructured.UnstructuredList{}, nil
+			}
+			return false, nil, nil
+		})
 		d := probetest.NewDeps(cs, dynStuck)
 		probetest.FreezeNow(d, base)
-		chk := NewKyvernoUpdateRequestGuard(d).(*kyvernoUpdateRequestGuardCheck)
+		chk := NewKyvernoUpdateRequestGuard(d)
 
 		// Sweep 1: bounces pod1 in customNS and consumes the 1 TargetBreaker grant.
 		_ = probetest.Drive(t, t.Context(), d, chk)
@@ -356,16 +365,16 @@ func TestKyvernoUpdateRequestObserveAndHeal(t *testing.T) {
 		}
 
 		// Sweep 2: backlog clears (0 Pending >=30m) -> RecordTargetHealthy must clear customNS target.
-		chk.Deps = probetest.NewDeps(cs, kyvernoFakeDyn())
-		probetest.FreezeNow(chk.Deps, base.Add(65*time.Minute))
-		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+		emptyURs.Store(true)
+		probetest.FreezeNow(d, base.Add(65*time.Minute))
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
 			t.Fatalf("expected Pass after backlog cleared, got %+v", res)
 		}
 
 		// Sweep 3: new stall -> pod2 must be bounceable (TargetBreaker was reset for customNS).
-		chk.Deps = probetest.NewDeps(cs, dynStuck)
-		probetest.FreezeNow(chk.Deps, base.Add(130*time.Minute))
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		emptyURs.Store(false)
+		probetest.FreezeNow(d, base.Add(130*time.Minute))
+		_ = probetest.Drive(t, t.Context(), d, chk)
 		if _, err := cs.CoreV1().Pods(customNS).Get(t.Context(), pod2.Name, metav1.GetOptions{}); err == nil {
 			t.Fatal("expected pod2 in custom namespace to be bounced after RecordTargetHealthy reset")
 		}
@@ -373,6 +382,12 @@ func TestKyvernoUpdateRequestObserveAndHeal(t *testing.T) {
 
 	t.Run("standalone pod is never bounced and dry-run does not poison bouncedTargets", func(t *testing.T) {
 		t.Setenv("NODE_AUTOMATION_KYVERNO_UR_HEAL_ENABLED", "true")
+		heal.ConfigureBudget(10, time.Hour)
+		heal.ConfigureTargetBreaker(1, 3*time.Hour)
+		t.Cleanup(func() {
+			heal.ConfigureBudget(0, 0)
+			heal.ConfigureTargetBreaker(0, 0)
+		})
 
 		standalone := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
@@ -387,23 +402,45 @@ func TestKyvernoUpdateRequestObserveAndHeal(t *testing.T) {
 		dyn := kyvernoFakeDyn(makeKyvernoUR("kyverno.io/v2", "kyverno", "ur-pending", "Pending", base.Add(-45*time.Minute)))
 		d := probetest.NewDeps(cs, dyn)
 		probetest.FreezeNow(d, base)
-		chk := NewKyvernoUpdateRequestGuard(d).(*kyvernoUpdateRequestGuardCheck)
+		chk := NewKyvernoUpdateRequestGuard(d)
 		_ = probetest.Drive(t, t.Context(), d, chk)
 		if _, err := cs.CoreV1().Pods("kyverno").Get(t.Context(), standalone.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("unowned standalone pod must never be bounced (L8): %v", err)
 		}
 
-		// Controlled pod under dry-run must NOT record bouncedTargets.
-		owned := makeKyvernoBGPod("kyverno", "kyverno-background-controller-owned", base.Add(-4*time.Hour))
+		// Controlled pod under dry-run must NOT record bouncedTargets:
+		// after dry-run + opening TargetBreaker on custom-kyverno, a healthy sweep must
+		// NOT reset custom-kyverno's circuit, so a subsequent live stall keeps owned safe.
+		owned := makeKyvernoBGPod("custom-kyverno", "kyverno-background-controller-owned", base.Add(-4*time.Hour))
 		cs2 := fake.NewSimpleClientset(owned)
-		d2 := probetest.NewDeps(cs2, kyvernoFakeDyn(makeKyvernoUR("kyverno.io/v2", "kyverno", "ur-pending", "Pending", base.Add(-45*time.Minute))))
+		var emptyURs2 atomic.Bool
+		dyn2 := kyvernoFakeDyn(makeKyvernoUR("kyverno.io/v2", "custom-kyverno", "ur-pending", "Pending", base.Add(-45*time.Minute)))
+		dyn2.PrependReactor("list", "updaterequests", func(ktesting.Action) (bool, runtime.Object, error) {
+			if emptyURs2.Load() {
+				return true, &unstructured.UnstructuredList{}, nil
+			}
+			return false, nil, nil
+		})
+		d2 := probetest.NewDeps(cs2, dyn2)
 		probetest.FreezeNow(d2, base)
-		chk2 := NewKyvernoUpdateRequestGuard(d2).(*kyvernoUpdateRequestGuardCheck)
+		chk2 := NewKyvernoUpdateRequestGuard(d2)
 		sctxDR := heal.WithForceDryRun(probetest.SweepCtx(t.Context(), d2))
 		_ = chk2.Run(sctxDR)
 		probetest.VerifySweep(sctxDR)
-		if len(chk2.bouncedTargets) != 0 {
-			t.Fatalf("dry-run must not poison bouncedTargets (L8), got %v", chk2.bouncedTargets)
+
+		if allowed, _ := d2.TryAcquireTarget(t.Context(), CheckNameKyvernoUpdateRequestGuard, "custom-kyverno/"+kyvernoBGPodPrefix, base); !allowed {
+			t.Fatal("expected initial TargetBreaker acquire to succeed")
+		}
+		emptyURs2.Store(true)
+		probetest.FreezeNow(d2, base.Add(time.Minute))
+		if res := probetest.Drive(t, t.Context(), d2, chk2); !res.Pass {
+			t.Fatalf("expected Pass on empty UR sweep, got %+v", res)
+		}
+		emptyURs2.Store(false)
+		probetest.FreezeNow(d2, base.Add(2*time.Minute))
+		_ = probetest.Drive(t, t.Context(), d2, chk2)
+		if _, err := cs2.CoreV1().Pods("custom-kyverno").Get(t.Context(), owned.Name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("dry-run poisoned bouncedTargets and reset custom-kyverno TargetBreaker: %v", err)
 		}
 	})
 }

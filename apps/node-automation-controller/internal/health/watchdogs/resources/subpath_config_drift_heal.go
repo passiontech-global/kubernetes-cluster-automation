@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -66,9 +65,12 @@ func subPathFreshPods(w subPathWorkload, pods []*corev1.Pod,
 }
 
 func (p *subpathConfigDriftCheck) reloadWorkload(ctx context.Context,
-	log logr.Logger, w subPathWorkload, pods []*corev1.Pod,
-	driftStart, now time.Time, mayPatch bool) (bool, bool) {
+	sc *probefw.SweepContext, w subPathWorkload, pods []*corev1.Pod,
+	driftStart time.Time, mayPatch bool) (bool, bool) {
 
+	deps := sc.Deps
+	log := sc.Log
+	now := sc.Now
 	key := w.kind + "/" + w.ns + "/" + w.name
 	if fresh, total := subPathFreshPods(w, pods, driftStart); fresh {
 		log.Info("subpath drift self-resolved — all pods restarted post-drift",
@@ -79,16 +81,16 @@ func (p *subpathConfigDriftCheck) reloadWorkload(ctx context.Context,
 		return false, false
 	}
 	ck := probefw.SelfHealKey(CheckNameSubPathConfigDrift, key)
-	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Obj: w.obj, AnnoKey: kube.AnnoLastSubPathReload, Heals: &p.reloadHeals, Key: ck, Cooldown: subPathReloadCooldown, Now: now})
+	proceed, unverifiable := deps.HealAllowed(ctx, log, heal.GateOpts{Obj: w.obj, AnnoKey: kube.AnnoLastSubPathReload, Heals: &p.reloadHeals, Key: ck, Cooldown: subPathReloadCooldown, Now: now})
 	if unverifiable {
-		p.IncError(ctx)
+		deps.IncError(ctx)
 		return false, false
 	}
 	if !proceed {
 		return false, false
 	}
 	wKey := w.ns + "/" + w.kind + "/" + w.name
-	patched, attempted, err := p.PatchWorkloadAndStamp(ctx, log, probefw.WorkloadPatchOpts{
+	patched, attempted, err := deps.PatchWorkloadAndStamp(ctx, log, probefw.WorkloadPatchOpts{
 		Kind:          w.kind,
 		Namespace:     w.ns,
 		Name:          w.name,
@@ -106,7 +108,7 @@ func (p *subpathConfigDriftCheck) reloadWorkload(ctx context.Context,
 	})
 	if err != nil {
 		if !apierrors.IsForbidden(err) && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
-			p.IncError(ctx)
+			deps.IncError(ctx)
 		}
 		log.Error(err, "subpath drift restart-template patch failed",
 			"workload", key)
@@ -121,16 +123,15 @@ func (p *subpathConfigDriftCheck) reloadWorkload(ctx context.Context,
 }
 
 func (p *subpathConfigDriftCheck) emitDriftEvent(ctx context.Context,
-	log logr.Logger, findings []string, now time.Time) {
+	sc *probefw.SweepContext, findings []string) {
 
-	if len(findings) == 0 {
+	if len(findings) == 0 || sc.Events == nil {
 		return
 	}
 	ck := probefw.SelfHealKey(CheckNameSubPathConfigDrift, "event")
-	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, subPathEventCooldown, subPathMaxEventsSweep, p.Name, now)
-	em.OnError = func() { p.IncError(ctx) }
-	em.Emit(ctx, ck, k8sevents.WarningEvent{
-		Name:      "subpath-config-drift-" + now.Format("20060102-150405"),
+	sc.Events.OnError = func() { sc.Deps.IncError(ctx) }
+	sc.Events.Emit(ctx, ck, k8sevents.WarningEvent{
+		Name:      "subpath-config-drift-" + sc.Now.Format("20060102-150405"),
 		Namespace: metav1.NamespaceDefault,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",

@@ -29,7 +29,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -90,46 +89,47 @@ type cloudWIBounceCandidate struct {
 }
 
 type cloudWorkloadIdentityGuardCheck struct {
-	*probefw.Deps
-
-	healEnabled   bool
-	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
+	healEnabled bool
+	firstSeen   state.FirstSeenLedger
 }
 
 // NewCloudWorkloadIdentityGuardCheck constructs the cloud-workload-identity-guard
 // check, resolving NODE_AUTOMATION_WORKLOAD_IDENTITY_HEAL_ENABLED (default true) once.
 func NewCloudWorkloadIdentityGuardCheck(d *probefw.Deps) probefw.Check {
-	return &cloudWorkloadIdentityGuardCheck{
-		Deps:        d,
+	c := &cloudWorkloadIdentityGuardCheck{
 		healEnabled: envx.Gate(cloudWIHealEnv, true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameCloudWorkloadIdentityGuard,
+		Gauge:         cloudWIDegradedGauge,
+		WhyPrefix:     "cloud workload identity degraded: ",
+		EventCooldown: cloudWIEventCooldown,
+		EventMaxSweep: cloudWIMaxEventsSweep,
+		Run:           c.run,
+	})
 }
 
-func (c *cloudWorkloadIdentityGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, cloudWIEventCooldown, cloudWIMaxEventsSweep, cmp.Or(c.Name, CheckNameCloudWorkloadIdentityGuard), now)
+func (c *cloudWorkloadIdentityGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
 
-	var rep probefw.SweepReport
 	var findings []cloudWIFinding
 	var bounceCandidates []cloudWIBounceCandidate
 	liveFirstSeen := map[string]bool{}
 
-	nodes, nodeErr := c.AllNodes(ctx)
+	nodes, nodeErr := sc.Deps.AllNodes(ctx)
 	if nodeErr != nil {
-		rep.CarryLedgerWhere(&c.emitted, "node list error", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("node list error", func(_ string, lv []string) bool {
 			return len(lv) > 2 && lv[2] == cloudWIReasonCondDegraded
 		})
-		rep.InfraErr(nodeErr)
+		sc.Report.InfraErr(nodeErr)
 	}
-	pods, podErr := c.AllPods(ctx)
+	pods, podErr := sc.Deps.AllPods(ctx)
 	if podErr != nil {
-		rep.CarryLedgerWhere(&c.emitted, "pod list error", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("pod list error", func(_ string, lv []string) bool {
 			return len(lv) > 2 && lv[2] == cloudWIReasonPodUnready
 		})
-		rep.InfraErr(podErr)
+		sc.Report.InfraErr(podErr)
 	}
 
 	nodeByName := make(map[string]*corev1.Node, len(nodes))
@@ -147,10 +147,8 @@ func (c *cloudWorkloadIdentityGuardCheck) Run(ctx context.Context) probefw.Resul
 		findings, bounceCandidates = c.scanNodeConditions(ctx, log, now, nodes, proxyPodsByNode, liveFirstSeen, findings, bounceCandidates)
 	}
 
-	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+	sw := sc.PromSweepManaged(ctx, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{{Name: "sts_throttle", Query: cloudWISTSThrottlePromQL}},
-		Report:  &rep,
-		Ledger:  &c.emitted,
 		CarryPred: func(_ string, lv []string) bool {
 			return len(lv) > 2 && lv[2] == cloudWIReasonSTSThrottling
 		},
@@ -194,18 +192,17 @@ func (c *cloudWorkloadIdentityGuardCheck) Run(ctx context.Context) probefw.Resul
 
 	for _, f := range findings {
 		key := f.component + "/" + f.node + "/" + f.reason
-		rep.Emit(cloudWIDegradedGauge, key, []string{f.component, f.node, f.reason}, f.detail)
-		if !em.Capped() {
-			c.emitWarning(ctx, em, f)
+		sc.Emit(key, []string{f.component, f.node, f.reason}, f.detail)
+		if !sc.Events.Capped() {
+			c.emitWarning(ctx, sc.Events, f)
 		}
 	}
 
 	if c.healEnabled && len(bounceCandidates) > 0 && nodeErr == nil && podErr == nil {
-		c.maybeBounceProxyPod(ctx, log, now, nodeByName, bounceCandidates)
+		c.maybeBounceProxyPod(ctx, sc.Deps, log, now, nodeByName, bounceCandidates)
 	}
 
-	return rep.Result(&c.emitted, cloudWIDegradedGauge.DeleteLabelValues,
-		"cloud workload identity degraded: ", ", ")
+	return sc.Finish()
 }
 
 func cloudWIComponentForPod(p *corev1.Pod) string {
@@ -411,6 +408,7 @@ func (c *cloudWorkloadIdentityGuardCheck) emitWarning(
 
 func (c *cloudWorkloadIdentityGuardCheck) maybeBounceProxyPod(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	nodeByName map[string]*corev1.Node,
@@ -438,19 +436,19 @@ func (c *cloudWorkloadIdentityGuardCheck) maybeBounceProxyPod(
 		}
 		targetKey := kube.PodControllerKey(pod) + "/" + cand.node
 		selfHealKey := probefw.SelfHealKey(CheckNameCloudWorkloadIdentityGuard, targetKey)
-		if c.Heals.CooledDown(selfHealKey, cloudWIHealCooldown, now) {
+		if d.Heals.CooledDown(selfHealKey, cloudWIHealCooldown, now) {
 			continue
 		}
-		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameCloudWorkloadIdentityGuard, targetKey, now); !allowed {
+		if allowed, reason := d.TryAcquireTarget(ctx, CheckNameCloudWorkloadIdentityGuard, targetKey, now); !allowed {
 			log.Info("DEFER: workload identity proxy bounce target circuit open",
 				"pod", podKey, "node", cand.node, "reason", reason)
 			continue
 		}
-		if c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameCloudWorkloadIdentityGuard, TargetKey: targetKey, Pod: pod, Cooldown: cloudWIHealCooldown, Now: now, Scope: heal.ScopeNode}) {
+		if d.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameCloudWorkloadIdentityGuard, TargetKey: targetKey, Pod: pod, Cooldown: cloudWIHealCooldown, Now: now, Scope: heal.ScopeNode}) {
 			return
 		}
-		c.RefundTarget(ctx, CheckNameCloudWorkloadIdentityGuard, targetKey, now)
-		if heal.ResolvePolicy(ctx, c.Policy).IsDryRunContext(heal.WithModuleIfUnset(ctx, CheckNameCloudWorkloadIdentityGuard)) {
+		d.RefundTarget(ctx, CheckNameCloudWorkloadIdentityGuard, targetKey, now)
+		if heal.ResolvePolicy(ctx, d.Policy).IsDryRunContext(heal.WithModuleIfUnset(ctx, CheckNameCloudWorkloadIdentityGuard)) {
 			return
 		}
 	}

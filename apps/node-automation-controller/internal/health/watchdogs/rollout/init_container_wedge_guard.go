@@ -24,7 +24,6 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -71,12 +70,8 @@ var initWedgeWaitingReasons = map[string]string{
 }
 
 type initWedgeGuardCheck struct {
-	*probefw.Deps
-
 	minAge        time.Duration
 	evictEnabled  bool
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
 	evictCooldown state.CooldownSet
 }
 
@@ -86,11 +81,18 @@ func NewInitContainerWedgeGuardCheck(d *probefw.Deps) probefw.Check {
 	if minAge <= 0 {
 		minAge = initWedgeDefaultMinAge
 	}
-	return &initWedgeGuardCheck{
-		Deps:         d,
+	c := &initWedgeGuardCheck{
 		minAge:       minAge,
 		evictEnabled: envx.Gate(initWedgeEvictEnv, true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameInitContainerWedgeGuard,
+		Gauge:         initWedgeWedgedGauge,
+		WhyPrefix:     "init container wedged: ",
+		EventCooldown: initWedgeEventCooldown,
+		EventMaxSweep: initWedgeMaxEventsPerSweep,
+		Run:           c.run,
+	})
 }
 
 type initWedgeFinding struct {
@@ -100,25 +102,20 @@ type initWedgeFinding struct {
 	detail        string
 }
 
-func (c *initWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, initWedgeEventCooldown, initWedgeMaxEventsPerSweep, cmp.Or(c.Name, CheckNameInitContainerWedgeGuard), now)
-
-	pods, err := c.AllPods(ctx)
+func (c *initWedgeGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	pods, err := sc.Deps.AllPods(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
 
 	var findings []initWedgeFinding
-	var rep probefw.SweepReport
 
 	for i := range pods {
 		pod := &pods[i]
-		found := initWedgeClassifyPod(pod, now, c.minAge)
+		found := initWedgeClassifyPod(pod, sc.Now, c.minAge)
 		for _, f := range found {
 			tupleKey := f.pod.Namespace + "/" + f.pod.Name + "/" + f.initContainer + "/" + f.reason
-			rep.Emit(initWedgeWedgedGauge, tupleKey,
+			sc.Emit(tupleKey,
 				[]string{f.pod.Namespace, f.pod.Name, f.initContainer, f.reason},
 				fmt.Sprintf("%s/%s (%s: %s)", f.pod.Namespace, f.pod.Name, f.initContainer, f.reason))
 			findings = append(findings, f)
@@ -135,32 +132,33 @@ func (c *initWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 		return cmp.Compare(a.initContainer, b.initContainer)
 	})
 
-	for _, f := range findings {
-		if em.Capped() {
-			break
+	if sc.Events != nil {
+		for _, f := range findings {
+			if sc.Events.Capped() {
+				break
+			}
+			podKey := f.pod.Namespace + "/" + f.pod.Name
+			cooldownKey := "initwedge." + f.pod.Namespace + "." + f.pod.Name + "." + f.initContainer + "." + f.reason
+			note := fmt.Sprintf("Pod %s initContainer %q wedged (%s): %s",
+				podKey, f.initContainer, f.reason, f.detail)
+			sc.Events.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
+				Namespace: f.pod.Namespace,
+				Regarding: corev1.ObjectReference{
+					APIVersion: "v1",
+					Kind:       "Pod",
+					Namespace:  f.pod.Namespace,
+					Name:       f.pod.Name,
+					UID:        f.pod.UID,
+				},
+				Reason: initWedgeEventReason,
+				Note:   note,
+			})
 		}
-		podKey := f.pod.Namespace + "/" + f.pod.Name
-		cooldownKey := "initwedge." + f.pod.Namespace + "." + f.pod.Name + "." + f.initContainer + "." + f.reason
-		note := fmt.Sprintf("Pod %s initContainer %q wedged (%s): %s",
-			podKey, f.initContainer, f.reason, f.detail)
-		em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
-			Namespace: f.pod.Namespace,
-			Regarding: corev1.ObjectReference{
-				APIVersion: "v1",
-				Kind:       "Pod",
-				Namespace:  f.pod.Namespace,
-				Name:       f.pod.Name,
-				UID:        f.pod.UID,
-			},
-			Reason: initWedgeEventReason,
-			Note:   note,
-		})
 	}
 
-	c.reconcileInitWedgeAutoHeal(ctx, log, pods, now, em)
+	c.reconcileInitWedgeAutoHeal(ctx, sc, pods)
 
-	return rep.Result(&c.emitted, initWedgeWedgedGauge.DeleteLabelValues,
-		"init container wedged: ", ", ")
+	return sc.Finish()
 }
 
 func initWedgeClassifyPod(pod *corev1.Pod, now time.Time, minAge time.Duration) []initWedgeFinding {

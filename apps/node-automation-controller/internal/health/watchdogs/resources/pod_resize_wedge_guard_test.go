@@ -22,6 +22,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 func makeResizePod(ns, name, uid string, phase corev1.PodPhase, ready bool, owner *metav1.OwnerReference, conds ...corev1.PodCondition) *corev1.Pod {
@@ -125,10 +126,9 @@ func TestPodResizeWedgeGuardDetectionAndMetrics(t *testing.T) {
 				podResizeWedgedGauge.Reset()
 				cs := fake.NewSimpleClientset(tc.pods...)
 				p := probetest.NewDeps(cs, probetest.OpDyn())
-				chkPPodResizeWedgeGuardCheck := NewPodResizeWedgeGuardCheck(p).(*podResizeWedgeGuardCheck)
+				chk := NewPodResizeWedgeGuardCheck(p)
 				probetest.FreezeNow(p, base)
-				chk := chkPPodResizeWedgeGuardCheck
-				res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+				res := probetest.Drive(t, t.Context(), p, chk)
 				if !res.Pass || res.Infra != nil {
 					t.Fatalf("Run = %+v, want Pass=true", res)
 				}
@@ -163,10 +163,9 @@ func TestPodResizeWedgeGuardDetectionAndMetrics(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(pods...)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPPodResizeWedgeGuardCheck := NewPodResizeWedgeGuardCheck(p).(*podResizeWedgeGuardCheck)
+		chk := NewPodResizeWedgeGuardCheck(p)
 		probetest.FreezeNow(p, base)
-		chk := chkPPodResizeWedgeGuardCheck
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass || res.Infra != nil {
 			t.Fatalf("Run = %+v, want Pass=false Infra=nil", res)
 		}
@@ -197,7 +196,7 @@ func TestPodResizeWedgeGuardDetectionAndMetrics(t *testing.T) {
 
 		// Repeat within 30m cooldown -> 0 new events.
 		probetest.FreezeNow(p, base.Add(10*time.Minute))
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		evs2, _ := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 		if len(evs2.Items) != 6 {
 			t.Fatalf("expected cooldown dedup, got %d events", len(evs2.Items))
@@ -209,7 +208,7 @@ func TestPodResizeWedgeGuardDetectionAndMetrics(t *testing.T) {
 		_, _ = cs.CoreV1().Pods("apps").UpdateStatus(t.Context(), pDef, metav1.UpdateOptions{})
 		p.InvalidatePods(t.Context())
 
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if v := ptestutil.ToFloat64(podResizeWedgedGauge.WithLabelValues("apps", "p-def", podResizeReasonPendingDeferred)); v != 0 {
 			t.Fatalf("cleared pod gauge = %v, want 0", v)
 		}
@@ -222,11 +221,10 @@ func TestPodResizeWedgeGuardDetectionAndMetrics(t *testing.T) {
 		})
 		cs := fake.NewSimpleClientset(pod)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPPodResizeWedgeGuardCheck := NewPodResizeWedgeGuardCheck(p).(*podResizeWedgeGuardCheck)
-		chk := chkPPodResizeWedgeGuardCheck
+		chk := NewPodResizeWedgeGuardCheck(p)
 		// Sweep 1 (T=0): stamps firstSeen, passes.
 		probetest.FreezeNow(p, base)
-		sctx1 := probetest.SweepCtx(t.Context(), chk.Deps)
+		sctx1 := probetest.SweepCtx(t.Context(), p)
 		if res := chk.Run(sctx1); !res.Pass {
 			t.Fatalf("T=0 Run = %+v, want Pass", res)
 		}
@@ -234,7 +232,7 @@ func TestPodResizeWedgeGuardDetectionAndMetrics(t *testing.T) {
 
 		// Sweep 2 (T+10m < 15m): still passes.
 		probetest.FreezeNow(p, base.Add(10*time.Minute))
-		sctx2 := probetest.SweepCtx(t.Context(), chk.Deps)
+		sctx2 := probetest.SweepCtx(t.Context(), p)
 		if res := chk.Run(sctx2); !res.Pass {
 			t.Fatalf("T+10m Run = %+v, want Pass", res)
 		}
@@ -242,7 +240,7 @@ func TestPodResizeWedgeGuardDetectionAndMetrics(t *testing.T) {
 
 		// Sweep 3 (T+15m): fires!
 		probetest.FreezeNow(p, base.Add(15*time.Minute))
-		sctx3 := probetest.SweepCtx(t.Context(), chk.Deps)
+		sctx3 := probetest.SweepCtx(t.Context(), p)
 		if res := chk.Run(sctx3); res.Pass {
 			t.Fatalf("T+15m Run unexpectedly passed")
 		}
@@ -255,7 +253,7 @@ func TestPodResizeWedgeGuardDetectionAndMetrics(t *testing.T) {
 		p.InvalidatePods(t.Context())
 
 		probetest.FreezeNow(p, base.Add(20*time.Minute))
-		sctx4 := probetest.SweepCtx(t.Context(), chk.Deps)
+		sctx4 := probetest.SweepCtx(t.Context(), p)
 		if res := chk.Run(sctx4); !res.Pass {
 			t.Fatalf("after clear Run = %+v, want Pass", res)
 		}
@@ -269,7 +267,7 @@ func TestPodResizeWedgeGuardDetectionAndMetrics(t *testing.T) {
 		p.InvalidatePods(t.Context())
 
 		probetest.FreezeNow(p, base.Add(25*time.Minute))
-		sctx5 := probetest.SweepCtx(t.Context(), chk.Deps)
+		sctx5 := probetest.SweepCtx(t.Context(), p)
 		if res := chk.Run(sctx5); !res.Pass {
 			t.Fatalf("re-armed pod must pass on first sighting: %+v", res)
 		}
@@ -283,9 +281,8 @@ func TestPodResizeWedgeGuardDetectionAndMetrics(t *testing.T) {
 			return true, nil, errors.New("apiserver unavailable")
 		})
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPPodResizeWedgeGuardCheck := NewPodResizeWedgeGuardCheck(p).(*podResizeWedgeGuardCheck)
-		chk := chkPPodResizeWedgeGuardCheck
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		chk := NewPodResizeWedgeGuardCheck(p)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass || res.Infra == nil {
 			t.Fatalf("expected Infra error on list pods failure, got %+v", res)
 		}
@@ -301,41 +298,70 @@ func TestPodResizeWedgeGuardDetectionAndMetrics(t *testing.T) {
 		})
 		p2 := probetest.NewDeps(cs2, probetest.OpDyn())
 		probetest.FreezeNow(p2, base)
-		chk2 := NewPodResizeWedgeGuardCheck(p2).(*podResizeWedgeGuardCheck)
+		chk2 := NewPodResizeWedgeGuardCheck(p2).(*probefw.ManagedCheck)
 		before := probetest.CounterSnapshot(t, p2.Name)
-		res2 := probetest.Drive(t, t.Context(), chk2.Deps, chk2)
+		res2 := probetest.Drive(t, t.Context(), p2, chk2)
 		probetest.AssertCounterDelta(t, p2.Name, before, 0)
 		if res2.Pass || res2.Infra != nil {
 			t.Fatalf("Run with event create failure = %+v, want Pass=false Infra=nil", res2)
 		}
-		if chk2.eventCooldown.CooledDown("podresize.apps.ev-err.pending_deferred", podResizeEventCooldown, base) {
+		if chk2.EventCooldown().CooledDown("podresize.apps.ev-err.pending_deferred", podResizeEventCooldown, base) {
 			t.Fatal("eventCooldown must not stamp on create failure")
 		}
 	})
 }
 
 func TestPodResizeWedgeGuardEnvKnobs(t *testing.T) {
-	chkDefault := NewPodResizeWedgeGuardCheck(probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())).(*podResizeWedgeGuardCheck)
-	if chkDefault.minAge != 15*time.Minute || !chkDefault.evictEnabled {
-		t.Fatalf("unset defaults = (%v, %v), want (15m, true)", chkDefault.minAge, chkDefault.evictEnabled)
+	base := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
+	ctrlTrue := true
+	rsOwner := &metav1.OwnerReference{Kind: "ReplicaSet", Name: "web-rs", UID: "rs-uid-1", Controller: &ctrlTrue}
+	driveWithAge := func(age time.Duration) (probefw.Result, []string) {
+		podResizeWedgedGauge.Reset()
+		sib := makeResizePod("apps", "web-sib", "u-sib", corev1.PodRunning, true, rsOwner)
+		wedged := makeResizePod("apps", "web-0", "u-0", corev1.PodRunning, true, rsOwner, corev1.PodCondition{
+			Type:               corev1.PodResizePending,
+			Status:             corev1.ConditionTrue,
+			Reason:             corev1.PodReasonDeferred,
+			LastTransitionTime: metav1.NewTime(base.Add(-age)),
+		})
+		cs := fake.NewSimpleClientset(sib, wedged)
+		var evicted []string
+		cs.PrependReactor("create", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+			if action.GetSubresource() != "eviction" {
+				return false, nil, nil
+			}
+			ca := action.(ktesting.CreateAction)
+			ev := ca.GetObject().(*policyv1.Eviction)
+			evicted = append(evicted, ev.Namespace+"/"+ev.Name)
+			return true, ev, nil
+		})
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, base)
+		chk := NewPodResizeWedgeGuardCheck(p)
+		return probetest.Drive(t, t.Context(), p, chk), evicted
+	}
+
+	// Unset defaults: minAge=15m, evictEnabled=true -> 6m pod passes; 16m pod fails + evicts.
+	if res, ev := driveWithAge(6 * time.Minute); !res.Pass || len(ev) != 0 {
+		t.Fatalf("unset defaults at 6m = (%+v, %v), want Pass and 0 evicts", res, ev)
+	}
+	if res, ev := driveWithAge(16 * time.Minute); res.Pass || len(ev) != 1 {
+		t.Fatalf("unset defaults at 16m = (%+v, %v), want Fail and 1 evict", res, ev)
 	}
 
 	t.Setenv("NODE_AUTOMATION_POD_RESIZE_MIN_AGE", "5m")
 	t.Setenv("NODE_AUTOMATION_POD_RESIZE_EVICT_ENABLED", "true")
-
-	chk := NewPodResizeWedgeGuardCheck(probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())).(*podResizeWedgeGuardCheck)
-	if chk.minAge != 5*time.Minute {
-		t.Fatalf("minAge = %v, want 5m", chk.minAge)
-	}
-	if !chk.evictEnabled {
-		t.Fatal("evictEnabled = false, want true")
+	if res, ev := driveWithAge(6 * time.Minute); res.Pass || len(ev) != 1 {
+		t.Fatalf("MIN_AGE=5m, EVICT=true at 6m = (%+v, %v), want Fail and 1 evict", res, ev)
 	}
 
 	t.Setenv("NODE_AUTOMATION_POD_RESIZE_MIN_AGE", "not-a-duration")
 	t.Setenv("NODE_AUTOMATION_POD_RESIZE_EVICT_ENABLED", "false")
-	chk2 := NewPodResizeWedgeGuardCheck(probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())).(*podResizeWedgeGuardCheck)
-	if chk2.minAge != 15*time.Minute || chk2.evictEnabled {
-		t.Fatalf("fallback config = (%v, %v), want (15m, false)", chk2.minAge, chk2.evictEnabled)
+	if res, ev := driveWithAge(6 * time.Minute); !res.Pass || len(ev) != 0 {
+		t.Fatalf("invalid MIN_AGE at 6m = (%+v, %v), want Pass (15m fallback) and 0 evicts", res, ev)
+	}
+	if res, ev := driveWithAge(16 * time.Minute); res.Pass || len(ev) != 0 {
+		t.Fatalf("EVICT=false at 16m = (%+v, %v), want Fail and 0 evicts", res, ev)
 	}
 }
 
@@ -375,14 +401,10 @@ func TestPodResizeWedgeGuardEviction(t *testing.T) {
 		cs := fake.NewSimpleClientset(sib, wedged)
 		evicted := captureEvictions(cs, nil)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPPodResizeWedgeGuardCheck := NewPodResizeWedgeGuardCheck(p).(*podResizeWedgeGuardCheck)
+		chk := NewPodResizeWedgeGuardCheck(p)
 		probetest.FreezeNow(p, base)
-		chk := chkPPodResizeWedgeGuardCheck
-		if chk.evictEnabled {
-			t.Fatal("expected evictEnabled=false when opted out")
-		}
 
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass || len(*evicted) != 0 {
 			t.Fatalf("res=%+v evicted=%v, want Pass=false and 0 evictions", res, *evicted)
 		}
@@ -436,15 +458,11 @@ func TestPodResizeWedgeGuardEviction(t *testing.T) {
 			return false, nil
 		})
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPPodResizeWedgeGuardCheck := NewPodResizeWedgeGuardCheck(p).(*podResizeWedgeGuardCheck)
+		chk := NewPodResizeWedgeGuardCheck(p)
 		probetest.FreezeNow(p, base)
-		chk := chkPPodResizeWedgeGuardCheck
-		if !chk.evictEnabled {
-			t.Fatal("expected NODE_AUTOMATION_POD_RESIZE_EVICT_ENABLED default true")
-		}
 
 		beforeHeals := ptestutil.ToFloat64(metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNamePodResizeWedgeGuard))
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatal("expected Pass=false")
 		}
@@ -482,10 +500,9 @@ func TestPodResizeWedgeGuardEviction(t *testing.T) {
 		cs := fake.NewSimpleClientset(objs...)
 		evicted := captureEvictions(cs, nil)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPPodResizeWedgeGuardCheck := NewPodResizeWedgeGuardCheck(p).(*podResizeWedgeGuardCheck)
+		chk := NewPodResizeWedgeGuardCheck(p)
 		probetest.FreezeNow(p, base)
-		chk := chkPPodResizeWedgeGuardCheck
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		want := []string{"apps/alpha", "apps/bravo", "apps/charlie", "apps/delta"}
 		if len(*evicted) != len(want) {
@@ -524,11 +541,10 @@ func TestPodResizeWedgeGuardEviction(t *testing.T) {
 			return false, nil
 		})
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPPodResizeWedgeGuardCheck := NewPodResizeWedgeGuardCheck(p).(*podResizeWedgeGuardCheck)
+		chk := NewPodResizeWedgeGuardCheck(p)
 		probetest.FreezeNow(p, base)
-		chk := chkPPodResizeWedgeGuardCheck
 		// a-0 gets 429 and refunds grant -> b-0 receives the single grant and is evicted!
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if len(*evicted) != 1 || (*evicted)[0] != "apps/b-0" {
 			t.Fatalf("evicted = %v, want [apps/b-0] (429 did not refund grant)", *evicted)
 		}
@@ -545,13 +561,13 @@ func TestPodResizeWedgeGuardEviction(t *testing.T) {
 		})
 		p2 := probetest.NewDeps(cs2, probetest.OpDyn())
 		probetest.FreezeNow(p2, base)
-		chk2 := NewPodResizeWedgeGuardCheck(p2).(*podResizeWedgeGuardCheck)
+		chk2 := NewPodResizeWedgeGuardCheck(p2)
 		before := probetest.CounterSnapshot(t, p2.Name)
 		sctx2 := probetest.SweepCtx(t.Context(), p2)
 		_ = chk2.Run(sctx2)
 		probetest.VerifySweep(sctx2)
 		probetest.AssertCounterDelta(t, p2.Name, before, 0)
-		if proceed, _ := chk2.HealAllowed(sctx2, logr.Discard(), heal.GateOpts{Key: "other", Cooldown: time.Minute, Now: base}); !proceed {
+		if proceed, _ := p2.HealAllowed(sctx2, logr.Discard(), heal.GateOpts{Key: "other", Cooldown: time.Minute, Now: base}); !proceed {
 			t.Fatal("404 NotFound did not refund fleet budget grant")
 		}
 
@@ -572,14 +588,14 @@ func TestPodResizeWedgeGuardEviction(t *testing.T) {
 		ev3 := captureEvictions(cs3, nil)
 		p3 := probetest.NewDeps(cs3, probetest.OpDyn())
 		probetest.FreezeNow(p3, base)
-		chk3 := NewPodResizeWedgeGuardCheck(p3).(*podResizeWedgeGuardCheck)
+		chk3 := NewPodResizeWedgeGuardCheck(p3)
 		sctx3 := probetest.SweepCtx(t.Context(), p3)
 		_ = chk3.Run(sctx3)
 		probetest.VerifySweep(sctx3)
 		if len(*ev3) != 0 {
 			t.Fatalf("open target breaker did not block eviction: %v", *ev3)
 		}
-		if proceed, _ := chk3.HealAllowed(sctx3, logr.Discard(), heal.GateOpts{Key: "other-after-brk", Cooldown: time.Minute, Now: base}); !proceed {
+		if proceed, _ := p3.HealAllowed(sctx3, logr.Discard(), heal.GateOpts{Key: "other-after-brk", Cooldown: time.Minute, Now: base}); !proceed {
 			t.Fatal("open target breaker did not refund fleet budget grant")
 		}
 	})
@@ -606,8 +622,8 @@ func TestPodResizeWedgeGuardEviction(t *testing.T) {
 		evHold := captureEvictions(csHold, nil)
 		pHold := probetest.NewDeps(csHold, probetest.OpDyn())
 		probetest.FreezeNow(pHold, base)
-		chkHold := NewPodResizeWedgeGuardCheck(pHold).(*podResizeWedgeGuardCheck)
-		_ = probetest.Drive(t, t.Context(), chkHold.Deps, chkHold)
+		chkHold := NewPodResizeWedgeGuardCheck(pHold)
+		_ = probetest.Drive(t, t.Context(), pHold, chkHold)
 		if len(*evHold) != 0 {
 			t.Fatalf("maintenance hold allowed eviction: %v", *evHold)
 		}
@@ -620,10 +636,10 @@ func TestPodResizeWedgeGuardEviction(t *testing.T) {
 		evUnv := captureEvictions(csUnv, nil)
 		pUnv := probetest.NewDeps(csUnv, probetest.OpDyn())
 		probetest.FreezeNow(pUnv, base)
-		chkUnv := NewPodResizeWedgeGuardCheck(pUnv).(*podResizeWedgeGuardCheck)
-		chkUnv.Dyn = nil
+		chkUnv := NewPodResizeWedgeGuardCheck(pUnv)
+		pUnv.Dyn = nil
 		beforeUnv := probetest.CounterSnapshot(t, pUnv.Name)
-		_ = probetest.Drive(t, t.Context(), chkUnv.Deps, chkUnv)
+		_ = probetest.Drive(t, t.Context(), pUnv, chkUnv)
 		probetest.AssertCounterDelta(t, pUnv.Name, beforeUnv, 1)
 		if len(*evUnv) != 0 {
 			t.Fatalf("unverifiable mutex allowed eviction: %v", *evUnv)
@@ -639,9 +655,9 @@ func TestPodResizeWedgeGuardEviction(t *testing.T) {
 		})
 		pErr := probetest.NewDeps(csErr, probetest.OpDyn())
 		probetest.FreezeNow(pErr, base)
-		chkErr := NewPodResizeWedgeGuardCheck(pErr).(*podResizeWedgeGuardCheck)
+		chkErr := NewPodResizeWedgeGuardCheck(pErr)
 		beforeErr := probetest.CounterSnapshot(t, pErr.Name)
-		_ = probetest.Drive(t, t.Context(), chkErr.Deps, chkErr)
+		_ = probetest.Drive(t, t.Context(), pErr, chkErr)
 		probetest.AssertCounterDelta(t, pErr.Name, beforeErr, 1)
 	})
 
@@ -664,11 +680,10 @@ func TestPodResizeWedgeGuardEviction(t *testing.T) {
 		)
 		ev := captureEvictions(cs, nil)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPPodResizeWedgeGuardCheck := NewPodResizeWedgeGuardCheck(p).(*podResizeWedgeGuardCheck)
+		chk := NewPodResizeWedgeGuardCheck(p)
 		probetest.FreezeNow(p, base)
-		chk := chkPPodResizeWedgeGuardCheck
 		// Sweep 1: evicts rec-0 (consumes 1/1 target breaker slot).
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if len(*ev) != 1 {
 			t.Fatalf("expected 1 eviction on sweep 1, got %d", len(*ev))
 		}
@@ -677,7 +692,7 @@ func TestPodResizeWedgeGuardEviction(t *testing.T) {
 		_ = cs.CoreV1().Pods("apps").Delete(t.Context(), "rec-0", metav1.DeleteOptions{})
 		p.InvalidatePods(t.Context())
 		probetest.FreezeNow(p, base.Add(35*time.Minute))
-		sctx2 := probetest.SweepCtx(t.Context(), chk.Deps)
+		sctx2 := probetest.SweepCtx(t.Context(), p)
 		if res := chk.Run(sctx2); !res.Pass {
 			t.Fatalf("expected clean Pass after recovery, got %+v", res)
 		}
@@ -688,7 +703,7 @@ func TestPodResizeWedgeGuardEviction(t *testing.T) {
 			makeResizePod("apps", "rec-1", "u-r1", corev1.PodRunning, true, rsOwner, defCond), metav1.CreateOptions{})
 		p.InvalidatePods(t.Context())
 		probetest.FreezeNow(p, base.Add(70*time.Minute))
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if len(*ev) != 2 {
 			t.Fatalf("expected breaker cleared by RecordTargetHealthy for 2nd eviction, got %d", len(*ev))
 		}

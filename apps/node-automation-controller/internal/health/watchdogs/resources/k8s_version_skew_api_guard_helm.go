@@ -15,7 +15,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/go-logr/logr"
 	"go.yaml.in/yaml/v3"
@@ -25,21 +24,21 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
-func (c *k8sVersionSkewAPIGuardCheck) scanHelmDue(ctx context.Context, log logr.Logger, now time.Time, target k8sMinorVer) ([]helmRemovedAPIFinding, error) {
-	if due, _ := c.helmCadence.DueIn(ctx, now); !due {
+func (c *k8sVersionSkewAPIGuardCheck) scanHelmDue(ctx context.Context, sc *probefw.SweepContext, target k8sMinorVer) ([]helmRemovedAPIFinding, error) {
+	if due, _ := c.helmCadence.DueIn(ctx, sc.Now); !due {
 		return c.lastHelmFindings, nil
 	}
-	findings, err := c.scanHelmReleases(ctx, log, target)
+	findings, err := c.scanHelmReleases(ctx, sc.Deps, sc.Log, target)
 	if err != nil {
 		return nil, err
 	}
 	c.lastHelmFindings = findings
-	c.helmCadence.Record(now, probefw.Result{Pass: len(findings) == 0})
+	c.helmCadence.Record(sc.Now, probefw.Result{Pass: len(findings) == 0})
 	return findings, nil
 }
 
-func (c *k8sVersionSkewAPIGuardCheck) scanHelmReleases(ctx context.Context, log logr.Logger, target k8sMinorVer) ([]helmRemovedAPIFinding, error) {
-	secrets, err := c.AllHelmReleaseSecretMeta(ctx)
+func (c *k8sVersionSkewAPIGuardCheck) scanHelmReleases(ctx context.Context, deps *probefw.Deps, log logr.Logger, target k8sMinorVer) ([]helmRemovedAPIFinding, error) {
+	secrets, err := deps.AllHelmReleaseSecretMeta(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.Info("WARN: helm secret list forbidden (RBAC) — skipping helm API audit", "error", err)
@@ -75,7 +74,7 @@ func (c *k8sVersionSkewAPIGuardCheck) scanHelmReleases(ctx context.Context, log 
 	var findings []helmRemovedAPIFinding
 	seen := map[string]bool{}
 	for _, item := range latest {
-		gvks, ok := c.resolveHelmReleaseGVKs(ctx, log, item.secret)
+		gvks, ok := c.resolveHelmReleaseGVKs(ctx, deps, log, item.secret)
 		if !ok {
 			continue
 		}
@@ -111,7 +110,7 @@ func (c *k8sVersionSkewAPIGuardCheck) scanHelmReleases(ctx context.Context, log 
 	return findings, nil
 }
 
-func (c *k8sVersionSkewAPIGuardCheck) resolveHelmReleaseGVKs(ctx context.Context, log logr.Logger, sec *corev1.Secret) ([]manifestGVK, bool) {
+func (c *k8sVersionSkewAPIGuardCheck) resolveHelmReleaseGVKs(ctx context.Context, deps *probefw.Deps, log logr.Logger, sec *corev1.Secret) ([]manifestGVK, bool) {
 	cacheKey := ""
 	if sec.UID != "" && sec.ResourceVersion != "" {
 		cacheKey = string(sec.UID) + "/" + sec.ResourceVersion
@@ -121,7 +120,7 @@ func (c *k8sVersionSkewAPIGuardCheck) resolveHelmReleaseGVKs(ctx context.Context
 	}
 	raw := sec.Data["release"]
 	if len(raw) == 0 {
-		full, err := c.GetSecret(ctx, sec.Namespace, sec.Name)
+		full, err := deps.GetSecret(ctx, sec.Namespace, sec.Name)
 		if err != nil {
 			if !apierrors.IsNotFound(err) {
 				log.Info("WARN: failed to fetch helm release secret — skipping",

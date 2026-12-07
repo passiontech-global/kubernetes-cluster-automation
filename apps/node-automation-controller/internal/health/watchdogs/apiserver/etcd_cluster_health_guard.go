@@ -25,7 +25,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -91,8 +90,6 @@ type etcdClusterHealthGuardCheck struct {
 	*probefw.Deps
 
 	learnerSeen        state.FirstSeenLedger
-	emitted            state.GaugeLedger[string]
-	eventCooldown      state.CooldownSet
 	etcdAbsentAt       time.Time
 	etcdAbsentEndpoint string
 	maxSeenUpMembers   int
@@ -100,7 +97,16 @@ type etcdClusterHealthGuardCheck struct {
 
 // NewEtcdClusterHealthGuardCheck constructs the etcd-cluster-health-guard check.
 func NewEtcdClusterHealthGuardCheck(d *probefw.Deps) probefw.Check {
-	return &etcdClusterHealthGuardCheck{Deps: d}
+	c := &etcdClusterHealthGuardCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameEtcdClusterHealthGuard,
+		Gauge:         etcdClusterIssueGauge,
+		WhyPrefix:     "etcd cluster issue: ",
+		JoinSep:       ", ",
+		EventCooldown: etcdEventCooldown,
+		EventMaxSweep: etcdMaxEventsSweep,
+		Run:           c.run,
+	})
 }
 
 type etcdMemberDBStats struct {
@@ -121,17 +127,15 @@ type etcdIssueFinding struct {
 	detail  string
 }
 
-func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, etcdEventCooldown, etcdMaxEventsSweep, cmp.Or(c.Name, CheckNameEtcdClusterHealthGuard), now)
+func (c *etcdClusterHealthGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
+	em := sc.Events
 
-	var rep probefw.SweepReport
 	if c.ClusterTopology(ctx).IsHostedControlPlane() {
 		c.learnerSeen.Clear()
 		c.etcdAbsentAt = time.Time{}
-		return rep.Result(&c.emitted, etcdClusterIssueGauge.DeleteLabelValues,
-			"etcd cluster issue: ", ", ")
+		return sc.Finish()
 	}
 
 	var findings []etcdIssueFinding
@@ -155,7 +159,7 @@ func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 		c.etcdAbsentEndpoint == endp &&
 		!c.etcdAbsentAt.IsZero() &&
 		now.Sub(c.etcdAbsentAt) < etcdMetricsAbsentTTL &&
-		len(c.emitted.Last()) == 0 &&
+		len(sc.Last()) == 0 &&
 		!c.hasEtcdPods(ctx)
 
 	nodes, nodesErr := c.AllNodes(ctx)
@@ -169,14 +173,12 @@ func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	policy := heal.ResolvePolicy(ctx, c.Policy)
-	var promSw promq.Sample
-	_ = promSw
 	promDegraded := false
 	corruptFound := false
 	corruptQueryClean := kineSkip
 
 	if !kineSkip {
-		sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+		sw := sc.PromSweepManaged(ctx, probefw.PromSweepOpts{
 			Queries: []probefw.PromSweepQuery{
 				{Name: "db_total", Query: etcdDBTotalSizeQuery},
 				{Name: "db_in_use", Query: etcdDBInUseSizeQuery},
@@ -186,8 +188,6 @@ func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 				{Name: "is_learner", Query: etcdIsLearnerQuery},
 				{Name: "corrupt_alarm", Query: etcdCorruptAlarmQuery, Optional: true},
 			},
-			Report: &rep,
-			Ledger: &c.emitted,
 		})
 		promDegraded = sw.Degraded()
 		if !sw.OK() {
@@ -337,13 +337,11 @@ func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 			}
 
 			if etcdPresent {
-				swQuorum := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+				swQuorum := sc.PromSweepManaged(ctx, probefw.PromSweepOpts{
 					Queries: []probefw.PromSweepQuery{
 						{Name: "has_leader_zero", Query: etcdHasLeaderZeroQuery, Optional: true},
 						{Name: "etcd_up_sum", Query: etcdUpSumQuery, Optional: true},
 					},
-					Report: &rep,
-					Ledger: &c.emitted,
 				})
 				if swQuorum.Degraded() {
 					promDegraded = true
@@ -457,15 +455,14 @@ func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	for _, f := range findings {
 		tupleKey := f.cluster + "/" + f.member + "/" + f.reason
-		rep.Emit(etcdClusterIssueGauge, tupleKey,
+		sc.Emit(tupleKey,
 			[]string{f.cluster, f.member, f.reason},
 			fmt.Sprintf("%s/%s (%s: %s)", f.cluster, f.member, f.reason, f.detail))
 	}
 
 	c.emitEvents(ctx, em, findings)
 
-	return rep.Result(&c.emitted, etcdClusterIssueGauge.DeleteLabelValues,
-		"etcd cluster issue: ", ", ")
+	return sc.Finish()
 }
 
 func extractEtcdIdentity(s promq.Sample) (cluster, member string) {

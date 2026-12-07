@@ -22,7 +22,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -67,55 +66,59 @@ type topologyRelaxEntry struct {
 }
 
 type topologySpreadZoneDeadlockCheck struct {
-	*probefw.Deps
+	deps *probefw.Deps
 
 	relaxEnabled        bool
 	knownZones          map[string]time.Time
 	zoneDeadSince       state.FirstSeenLedger
 	zoneAllHealthySince state.FirstSeenLedger
 	podPendingSince     state.FirstSeenLedger
-	emitted             state.GaugeLedger[string]
-	eventCooldown       state.CooldownSet
 	healCooldowns       state.CooldownSet
 }
 
 // NewTopologySpreadZoneDeadlockCheck builds the topology-spread-zone-deadlock check.
 func NewTopologySpreadZoneDeadlockCheck(d *probefw.Deps) probefw.Check {
-	return &topologySpreadZoneDeadlockCheck{
-		Deps:         d,
+	c := &topologySpreadZoneDeadlockCheck{
+		deps:         d,
 		relaxEnabled: envx.Gate("NODE_AUTOMATION_TOPOLOGY_ZONE_RELAX_ENABLED", true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameTopologyZoneDeadlock,
+		Gauge:         topologyZoneDeadlockGauge,
+		WhyPrefix:     "topology spread zone deadlock: ",
+		EventCooldown: topologyEventCooldown,
+		Run:           c.run,
+	})
 }
 
-func (c *topologySpreadZoneDeadlockCheck) Run(ctx context.Context) probefw.Result {
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, topologyEventCooldown)
+func (c *topologySpreadZoneDeadlockCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	c.deps = sc.Deps
+	now := sc.Now
 	c.healCooldowns.PruneExpired(now, topologyPatchCooldown)
 	if c.knownZones == nil {
 		c.knownZones = map[string]time.Time{}
 	}
-	var rep probefw.SweepReport
-	log := logf.FromContext(ctx)
+	log := sc.Log
 
-	nodes, err := c.AllNodes(ctx)
+	nodes, err := sc.Deps.AllNodes(ctx)
 	if err != nil {
-		return carryTopologyOnErr(&rep, &c.emitted, err, "list nodes")
+		return carryTopologyOnErr(sc, err, "list nodes")
 	}
-	pods, err := c.AllPods(ctx)
+	pods, err := sc.Deps.AllPods(ctx)
 	if err != nil {
-		return carryTopologyOnErr(&rep, &c.emitted, err, "list pods")
+		return carryTopologyOnErr(sc, err, "list pods")
 	}
-	rss, err := c.AllReplicaSets(ctx)
+	rss, err := sc.Deps.AllReplicaSets(ctx)
 	if err != nil {
-		return carryTopologyOnErr(&rep, &c.emitted, err, "list replicasets")
+		return carryTopologyOnErr(sc, err, "list replicasets")
 	}
-	deploys, err := c.AllDeployments(ctx)
+	deploys, err := sc.Deps.AllDeployments(ctx)
 	if err != nil {
-		return carryTopologyOnErr(&rep, &c.emitted, err, "list deployments")
+		return carryTopologyOnErr(sc, err, "list deployments")
 	}
-	stss, err := c.AllStatefulSets(ctx)
+	stss, err := sc.Deps.AllStatefulSets(ctx)
 	if err != nil {
-		return carryTopologyOnErr(&rep, &c.emitted, err, "list statefulsets")
+		return carryTopologyOnErr(sc, err, "list statefulsets")
 	}
 
 	recordedZones := topologyRecordedZones(ctx, deploys, stss)
@@ -179,17 +182,7 @@ func (c *topologySpreadZoneDeadlockCheck) Run(ctx context.Context) probefw.Resul
 		c.zoneAllHealthySince.Forget("all")
 	}
 
-	rsOwner := make(map[string]string, len(rss))
-	for i := range rss {
-		rs := &rss[i]
-		for j := range rs.OwnerReferences {
-			ref := &rs.OwnerReferences[j]
-			if ref.Controller != nil && *ref.Controller && ref.Kind == "Deployment" {
-				rsOwner[rs.Namespace+"/"+rs.Name] = ref.Name
-				break
-			}
-		}
-	}
+	rsOwners := probefw.IndexReplicaSetOwners(rss)
 	deployMap := make(map[string]*appsv1.Deployment, len(deploys))
 	for i := range deploys {
 		d := &deploys[i]
@@ -240,7 +233,7 @@ func (c *topologySpreadZoneDeadlockCheck) Run(ctx context.Context) probefw.Resul
 				continue
 			}
 
-			wKind, wName := tracePodOwnerWorkload(p, rsOwner)
+			wKind, wName := probefw.ResolvePodWorkloadOwner(p, rsOwners)
 			if wKind == "" || wName == "" {
 				continue
 			}
@@ -266,10 +259,10 @@ func (c *topologySpreadZoneDeadlockCheck) Run(ctx context.Context) probefw.Resul
 		for _, k := range slices.Sorted(maps.Keys(blocked)) {
 			tw := blocked[k]
 			gaugeKey := tw.ns + "/" + tw.name + "/" + deadZoneLabel
-			rep.Emit(topologyZoneDeadlockGauge, gaugeKey,
+			sc.Emit(gaugeKey,
 				[]string{tw.ns, tw.name, deadZoneLabel},
 				fmt.Sprintf("%s/%s (%s blocked by dead zone %s)", tw.ns, tw.name, tw.kind, deadZoneLabel))
-			c.emitTopologyEvent(ctx, tw.kind, tw.ns, tw.name, deadZoneLabel, now)
+			emitTopologyEvent(ctx, sc, tw.kind, tw.ns, tw.name, deadZoneLabel)
 
 			if !c.relaxEnabled {
 				continue
@@ -279,12 +272,12 @@ func (c *topologySpreadZoneDeadlockCheck) Run(ctx context.Context) probefw.Resul
 				if !eligibleDeploymentForRelax(ctx, tw.dep) {
 					continue
 				}
-				c.relaxDeployment(ctx, log, &rep, tw.dep, confirmedDeadZones, now)
+				c.relaxDeployment(ctx, log, &sc.Report, tw.dep, confirmedDeadZones, now)
 			case "StatefulSet":
 				if kube.EffectiveAnno(ctx, tw.sts, kube.AnnoTopologyRelaxOptIn) != "true" {
 					continue
 				}
-				c.relaxStatefulSet(ctx, log, &rep, tw.sts, confirmedDeadZones, now)
+				c.relaxStatefulSet(ctx, log, &sc.Report, tw.sts, confirmedDeadZones, now)
 			}
 		}
 	}
@@ -292,20 +285,18 @@ func (c *topologySpreadZoneDeadlockCheck) Run(ctx context.Context) probefw.Resul
 	// Always auto-restore previously relaxed workloads once all zones are
 	// persistently healthy, even if relaxEnabled was subsequently flipped off.
 	if allZonesHealthyPersisted {
-		c.restoreRelaxedWorkloads(ctx, log, &rep, deploys, stss, healthyZoneCount, now)
+		c.restoreRelaxedWorkloads(ctx, log, &sc.Report, deploys, stss, healthyZoneCount, now)
 	}
 
-	return rep.Result(&c.emitted, topologyZoneDeadlockGauge.DeleteLabelValues,
-		"topology spread zone deadlock: ", ", ")
+	return sc.Finish()
 }
 
-func carryTopologyOnErr(rep *probefw.SweepReport, ledger *state.GaugeLedger[string], err error, what string) probefw.Result {
-	for k, lv := range ledger.Last() {
-		rep.Carry(k, lv)
+func carryTopologyOnErr(sc *probefw.SweepContext, err error, what string) probefw.Result {
+	for k, lv := range sc.Last() {
+		sc.Report.Carry(k, lv)
 	}
-	rep.InfraErr(fmt.Errorf("%s: %w", what, err))
-	return rep.Result(ledger, topologyZoneDeadlockGauge.DeleteLabelValues,
-		"topology spread zone deadlock: ", ", ")
+	sc.Report.InfraErr(fmt.Errorf("%s: %w", what, err))
+	return sc.Finish()
 }
 
 func isWorkerReadyUncordoned(n *corev1.Node) bool {
@@ -373,24 +364,6 @@ func findPodCondition(p *corev1.Pod, t corev1.PodConditionType) *corev1.PodCondi
 	return nil
 }
 
-func tracePodOwnerWorkload(p *corev1.Pod, rsOwner map[string]string) (kind, name string) {
-	for i := range p.OwnerReferences {
-		ref := &p.OwnerReferences[i]
-		if ref.Controller == nil || !*ref.Controller {
-			continue
-		}
-		switch ref.Kind {
-		case "StatefulSet":
-			return "StatefulSet", ref.Name
-		case "ReplicaSet":
-			if depName := rsOwner[p.Namespace+"/"+ref.Name]; depName != "" {
-				return "Deployment", depName
-			}
-		}
-	}
-	return "", ""
-}
-
 func hasZoneDoNotScheduleConstraint(tscs []corev1.TopologySpreadConstraint) bool {
 	for i := range tscs {
 		if tscs[i].TopologyKey == topologyZoneKey &&
@@ -418,11 +391,14 @@ func eligibleDeploymentForRelax(ctx context.Context, dep *appsv1.Deployment) boo
 	return !probefw.IsDBQuorumWorkload(dep.Spec.Template.Labels)
 }
 
-func (c *topologySpreadZoneDeadlockCheck) emitTopologyEvent(ctx context.Context, kind, ns, name, zone string, now time.Time) {
+func emitTopologyEvent(ctx context.Context, sc *probefw.SweepContext, kind, ns, name, zone string) {
+	if sc.Events == nil {
+		return
+	}
 	key := ns + "/" + kind + "/" + name + "/" + zone
-	probefw.EmitWarningDeduped(ctx, c.CS, logf.FromContext(ctx), &c.eventCooldown, key, topologyEventCooldown, now, k8sevents.WarningEvent{
+	sc.Events.Emit(ctx, key, k8sevents.WarningEvent{
 		Namespace: ns,
-		Name:      k8sevents.TruncatedEventName("topology-zone-deadlock."+name, key, now),
+		Name:      k8sevents.TruncatedEventName("topology-zone-deadlock."+name, key, sc.Now),
 		Reason:    "TopologyZoneDeadlock",
 		Note:      fmt.Sprintf("%s %s/%s has Pending pods >=10m blocked by topology.kubernetes.io/zone against dead zone(s) %s", kind, ns, name, zone),
 		Regarding: corev1.ObjectReference{
@@ -431,6 +407,6 @@ func (c *topologySpreadZoneDeadlockCheck) emitTopologyEvent(ctx context.Context,
 			Namespace:  ns,
 			Name:       name,
 		},
-		ReportingInstance: c.Name,
+		ReportingInstance: sc.Deps.Name,
 	})
 }

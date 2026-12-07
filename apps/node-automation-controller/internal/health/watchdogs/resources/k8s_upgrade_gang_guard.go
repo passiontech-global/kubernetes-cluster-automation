@@ -19,20 +19,17 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -67,17 +64,21 @@ func init() {
 	ctrlmetrics.Registry.MustRegister(k8sUpgradeGangIssueGauge)
 }
 
-type k8sUpgradeGangGuardCheck struct {
-	*probefw.Deps
-
-	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
-}
+type k8sUpgradeGangGuardCheck struct{}
 
 // NewK8sUpgradeGangGuardCheck constructs the k8s-upgrade-gang-guard check.
 func NewK8sUpgradeGangGuardCheck(d *probefw.Deps) probefw.Check {
-	return &k8sUpgradeGangGuardCheck{Deps: d}
+	c := &k8sUpgradeGangGuardCheck{}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:            CheckNameK8sUpgradeGangGuard,
+		Gauge:           k8sUpgradeGangIssueGauge,
+		WhyPrefix:       "k8s upgrade/gang issue: ",
+		JoinSep:         ", ",
+		EventCooldown:   upgradeGangEventCooldown,
+		EventMaxSweep:   upgradeGangMaxEventsSweep,
+		FirstSeenMinAge: gangStuckMinAge,
+		Run:             c.run,
+	})
 }
 
 type upgradeGangFinding struct {
@@ -90,85 +91,71 @@ type upgradeGangFinding struct {
 	detail     string
 }
 
-func (c *k8sUpgradeGangGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, upgradeGangEventCooldown, upgradeGangMaxEventsSweep, cmp.Or(c.Name, CheckNameK8sUpgradeGangGuard), now)
-
-	var rep probefw.SweepReport
+func (c *k8sUpgradeGangGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
 	var findings []upgradeGangFinding
 
-	gitFindings, err := c.scanDeprecatedGitRepo(ctx)
+	gitFindings, err := c.scanDeprecatedGitRepo(ctx, sc.Deps)
 	if err != nil {
-		rep.CarryLedger(&c.emitted, "gitRepo scan error")
-		rep.InfraErr(err)
-		return rep.Result(&c.emitted, k8sUpgradeGangIssueGauge.DeleteLabelValues,
-			"k8s upgrade/gang issue: ", ", ")
+		return sc.CarryInfraFinish("gitRepo scan error", err)
 	}
 	findings = append(findings, gitFindings...)
 
-	liveFirstSeen := map[string]bool{}
 	var pgErr, kwErr, kqErr error
 	var pgForbidden, kwForbidden, kqForbidden bool
-	if c.Dyn != nil {
+	if sc.Deps.Dyn != nil {
 		var pgFindings []upgradeGangFinding
-		pgFindings, pgForbidden, pgErr = c.scanPodGroups(ctx, log, now, liveFirstSeen)
+		pgFindings, pgForbidden, pgErr = c.scanPodGroups(ctx, sc)
 		if pgErr != nil {
-			rep.InfraErr(pgErr)
-			rep.CarryLedgerWhere(&c.emitted, "podgroup scan error", func(_ string, lv []string) bool {
+			sc.Report.InfraErr(pgErr)
+			sc.Report.CarryLedgerWhere(sc.Check.Emitted(), "podgroup scan error", func(_ string, lv []string) bool {
 				return len(lv) > 1 && lv[1] == "PodGroup"
 			})
 		} else if pgForbidden {
-			rep.CarryLedgerWhere(&c.emitted, "podgroup list forbidden (403)", func(_ string, lv []string) bool {
+			sc.Report.CarryLedgerWhere(sc.Check.Emitted(), "podgroup list forbidden (403)", func(_ string, lv []string) bool {
 				return len(lv) > 1 && lv[1] == "PodGroup"
 			})
 		}
 		findings = append(findings, pgFindings...)
 
 		var kwFindings []upgradeGangFinding
-		kwFindings, kwForbidden, kwErr = c.scanKueueWorkloads(ctx, log, now, liveFirstSeen)
+		kwFindings, kwForbidden, kwErr = c.scanKueueWorkloads(ctx, sc)
 		if kwErr != nil {
-			rep.InfraErr(kwErr)
-			rep.CarryLedgerWhere(&c.emitted, "kueue workload scan error", func(_ string, lv []string) bool {
+			sc.Report.InfraErr(kwErr)
+			sc.Report.CarryLedgerWhere(sc.Check.Emitted(), "kueue workload scan error", func(_ string, lv []string) bool {
 				return len(lv) > 1 && lv[1] == "Workload"
 			})
 		} else if kwForbidden {
-			rep.CarryLedgerWhere(&c.emitted, "kueue workload list forbidden (403)", func(_ string, lv []string) bool {
+			sc.Report.CarryLedgerWhere(sc.Check.Emitted(), "kueue workload list forbidden (403)", func(_ string, lv []string) bool {
 				return len(lv) > 1 && lv[1] == "Workload"
 			})
 		}
 		findings = append(findings, kwFindings...)
 
 		var kqFindings []upgradeGangFinding
-		kqFindings, kqForbidden, kqErr = c.scanKueueQueues(ctx, log, now, liveFirstSeen)
+		kqFindings, kqForbidden, kqErr = c.scanKueueQueues(ctx, sc)
 		if kqErr != nil {
-			rep.InfraErr(kqErr)
-			rep.CarryLedgerWhere(&c.emitted, "kueue queue scan error", func(_ string, lv []string) bool {
+			sc.Report.InfraErr(kqErr)
+			sc.Report.CarryLedgerWhere(sc.Check.Emitted(), "kueue queue scan error", func(_ string, lv []string) bool {
 				return len(lv) > 1 && (lv[1] == "ClusterQueue" || lv[1] == "LocalQueue")
 			})
 		} else if kqForbidden {
-			rep.CarryLedgerWhere(&c.emitted, "kueue queue list forbidden (403)", func(_ string, lv []string) bool {
+			sc.Report.CarryLedgerWhere(sc.Check.Emitted(), "kueue queue list forbidden (403)", func(_ string, lv []string) bool {
 				return len(lv) > 1 && (lv[1] == "ClusterQueue" || lv[1] == "LocalQueue")
 			})
 		}
 		findings = append(findings, kqFindings...)
 	}
 
-	c.firstSeen.Prune(func(k string) bool {
-		if liveFirstSeen[k] {
+	if pgErr != nil || pgForbidden || kwErr != nil || kwForbidden || kqErr != nil || kqForbidden {
+		sc.Check.FirstSeen().Prune(func(k string) bool {
+			if ((pgErr != nil || pgForbidden) && strings.HasPrefix(k, "podgroup/")) ||
+				((kwErr != nil || kwForbidden) && strings.HasPrefix(k, "kueue/")) ||
+				((kqErr != nil || kqForbidden) && strings.HasPrefix(k, "kueue-cohort/")) {
+				sc.TrackFirstSeen(k)
+			}
 			return true
-		}
-		if (pgErr != nil || pgForbidden) && strings.HasPrefix(k, "podgroup/") {
-			return true
-		}
-		if (kwErr != nil || kwForbidden) && strings.HasPrefix(k, "kueue/") {
-			return true
-		}
-		if (kqErr != nil || kqForbidden) && strings.HasPrefix(k, "kueue-cohort/") {
-			return true
-		}
-		return false
-	})
+		})
+	}
 
 	slices.SortFunc(findings, func(a, b upgradeGangFinding) int {
 		if x := cmp.Compare(a.ns, b.ns); x != 0 {
@@ -185,21 +172,20 @@ func (c *k8sUpgradeGangGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	for _, f := range findings {
 		tupleKey := f.ns + "/" + f.kind + "/" + f.name + "/" + f.reason
-		rep.Emit(k8sUpgradeGangIssueGauge, tupleKey,
+		sc.Emit(tupleKey,
 			[]string{f.ns, f.kind, f.name, f.reason},
 			fmt.Sprintf("%s/%s/%s (%s)", f.ns, f.kind, f.name, f.reason))
 	}
 
-	c.emitEvents(ctx, em, findings)
+	c.emitEvents(ctx, sc.Events, findings)
 
-	return rep.Result(&c.emitted, k8sUpgradeGangIssueGauge.DeleteLabelValues,
-		"k8s upgrade/gang issue: ", ", ")
+	return sc.Finish()
 }
 
-func (c *k8sUpgradeGangGuardCheck) scanDeprecatedGitRepo(ctx context.Context) ([]upgradeGangFinding, error) {
+func (c *k8sUpgradeGangGuardCheck) scanDeprecatedGitRepo(ctx context.Context, d *probefw.Deps) ([]upgradeGangFinding, error) {
 	var out []upgradeGangFinding
 
-	pods, err := c.AllPods(ctx)
+	pods, err := d.AllPods(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list pods: %w", err)
 	}
@@ -223,26 +209,26 @@ func (c *k8sUpgradeGangGuardCheck) scanDeprecatedGitRepo(ctx context.Context) ([
 		}
 	}
 
-	deps, err := c.AllDeployments(ctx)
+	deps, err := d.AllDeployments(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list deployments: %w", err)
 	}
 	for i := range deps {
-		d := &deps[i]
-		if d.DeletionTimestamp == nil && hasGitRepoVolume(d.Spec.Template.Spec.Volumes) {
+		dep := &deps[i]
+		if dep.DeletionTimestamp == nil && hasGitRepoVolume(dep.Spec.Template.Spec.Volumes) {
 			out = append(out, upgradeGangFinding{
 				apiVersion: "apps/v1",
 				kind:       "Deployment",
-				ns:         d.Namespace,
-				name:       d.Name,
-				uid:        d.UID,
+				ns:         dep.Namespace,
+				name:       dep.Name,
+				uid:        dep.UID,
 				reason:     reasonDeprecatedGitRepo,
-				detail:     fmt.Sprintf("Deployment %s/%s declares deprecated/removed spec.volumes[].gitRepo", d.Namespace, d.Name),
+				detail:     fmt.Sprintf("Deployment %s/%s declares deprecated/removed spec.volumes[].gitRepo", dep.Namespace, dep.Name),
 			})
 		}
 	}
 
-	stsList, err := c.AllStatefulSets(ctx)
+	stsList, err := d.AllStatefulSets(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list statefulsets: %w", err)
 	}
@@ -261,7 +247,7 @@ func (c *k8sUpgradeGangGuardCheck) scanDeprecatedGitRepo(ctx context.Context) ([
 		}
 	}
 
-	dsList, err := c.AllDaemonSets(ctx)
+	dsList, err := d.AllDaemonSets(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list daemonsets: %w", err)
 	}
@@ -280,7 +266,7 @@ func (c *k8sUpgradeGangGuardCheck) scanDeprecatedGitRepo(ctx context.Context) ([
 		}
 	}
 
-	cjList, err := c.AllCronJobs(ctx)
+	cjList, err := d.AllCronJobs(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list cronjobs: %w", err)
 	}
@@ -311,15 +297,15 @@ func hasGitRepoVolume(volumes []corev1.Volume) bool {
 	return false
 }
 
-func (c *k8sUpgradeGangGuardCheck) scanPodGroups(ctx context.Context, log logr.Logger, now time.Time, liveFirstSeen map[string]bool) ([]upgradeGangFinding, bool, error) {
-	items, gvr, err := kube.ListFirstGVR(ctx, podGroupGVRs, c.SafeAllUnstructured)
+func (c *k8sUpgradeGangGuardCheck) scanPodGroups(ctx context.Context, sc *probefw.SweepContext) ([]upgradeGangFinding, bool, error) {
+	items, gvr, err := kube.ListFirstGVR(ctx, podGroupGVRs, sc.Deps.SafeAllUnstructured)
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
-			log.V(1).Info("PodGroup list skipped", "error", err)
+			sc.Log.V(1).Info("PodGroup list skipped", "error", err)
 			return nil, false, nil
 		}
 		if apierrors.IsForbidden(err) {
-			log.V(1).Info("PodGroup list skipped (403)", "error", err)
+			sc.Log.V(1).Info("PodGroup list skipped (403)", "error", err)
 			return nil, true, nil
 		}
 		return nil, false, fmt.Errorf("list podgroups: %w", err)
@@ -336,7 +322,7 @@ func (c *k8sUpgradeGangGuardCheck) scanPodGroups(ctx context.Context, log logr.L
 		if !stuck {
 			continue
 		}
-		if !c.gangAgedAtLeast(since, u, "podgroup", now, liveFirstSeen, log) {
+		if !gangAgedAtLeast(sc, since, u, "podgroup") {
 			continue
 		}
 		out = append(out, upgradeGangFinding{
@@ -352,15 +338,15 @@ func (c *k8sUpgradeGangGuardCheck) scanPodGroups(ctx context.Context, log logr.L
 	return out, false, nil
 }
 
-func (c *k8sUpgradeGangGuardCheck) scanKueueWorkloads(ctx context.Context, log logr.Logger, now time.Time, liveFirstSeen map[string]bool) ([]upgradeGangFinding, bool, error) {
-	items, gvr, err := kube.ListFirstGVR(ctx, kueueWorkloadGVRs, c.SafeAllUnstructured)
+func (c *k8sUpgradeGangGuardCheck) scanKueueWorkloads(ctx context.Context, sc *probefw.SweepContext) ([]upgradeGangFinding, bool, error) {
+	items, gvr, err := kube.ListFirstGVR(ctx, kueueWorkloadGVRs, sc.Deps.SafeAllUnstructured)
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
-			log.V(1).Info("Kueue Workload list skipped", "error", err)
+			sc.Log.V(1).Info("Kueue Workload list skipped", "error", err)
 			return nil, false, nil
 		}
 		if apierrors.IsForbidden(err) {
-			log.V(1).Info("Kueue Workload list skipped (403)", "error", err)
+			sc.Log.V(1).Info("Kueue Workload list skipped (403)", "error", err)
 			return nil, true, nil
 		}
 		return nil, false, fmt.Errorf("list kueue workloads: %w", err)
@@ -377,7 +363,7 @@ func (c *k8sUpgradeGangGuardCheck) scanKueueWorkloads(ctx context.Context, log l
 		if !stuck {
 			continue
 		}
-		if !c.gangAgedAtLeast(since, u, "kueue", now, liveFirstSeen, log) {
+		if !gangAgedAtLeast(sc, since, u, "kueue") {
 			continue
 		}
 		out = append(out, upgradeGangFinding{
@@ -393,16 +379,15 @@ func (c *k8sUpgradeGangGuardCheck) scanKueueWorkloads(ctx context.Context, log l
 	return out, false, nil
 }
 
-func (c *k8sUpgradeGangGuardCheck) gangAgedAtLeast(since time.Time, u *unstructured.Unstructured, prefix string, now time.Time, liveFirstSeen map[string]bool, log logr.Logger) bool {
+func gangAgedAtLeast(sc *probefw.SweepContext, since time.Time, u *unstructured.Unstructured, prefix string) bool {
 	if since.IsZero() {
 		since = u.GetCreationTimestamp().Time
 	}
 	if !since.IsZero() {
-		return k8sevents.AgeAtLeast(since, now, gangStuckMinAge)
+		return k8sevents.AgeAtLeast(since, sc.Now, gangStuckMinAge)
 	}
 	fsKey := prefix + "/" + u.GetNamespace() + "/" + u.GetName() + "/" + string(u.GetUID())
-	liveFirstSeen[fsKey] = true
-	return probefw.Persisted(&c.firstSeen, fsKey, now, gangStuckMinAge, log)
+	return sc.Persisted(fsKey)
 }
 
 func isPodGroupStuck(u *unstructured.Unstructured) (bool, time.Time, string) {
@@ -468,6 +453,9 @@ func isKueueWorkloadStuck(u *unstructured.Unstructured) (bool, time.Time, string
 }
 
 func (c *k8sUpgradeGangGuardCheck) emitEvents(ctx context.Context, em *k8sevents.EventEmitter, findings []upgradeGangFinding) {
+	if em == nil {
+		return
+	}
 	for _, f := range findings {
 		if em.Capped() {
 			break

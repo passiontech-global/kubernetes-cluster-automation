@@ -304,13 +304,29 @@ func TestPruneTransitions(t *testing.T) {
 	})
 }
 
+type leaseGuardTestHarness struct {
+	*controllerLeaseGuardCheck
+	mc *probefw.ManagedCheck
+}
+
+func (h *leaseGuardTestHarness) Run(ctx context.Context) probefw.Result {
+	return h.mc.Run(ctx)
+}
+
 // leaseGuardProber builds the prober carrying ONLY this check — the
 // package's shared testProber list stays untouched while the check
 // still rides the standard Deps/OpDyn wiring.
-func leaseGuardProber(cs *fake.Clientset) (*probefw.Deps, *controllerLeaseGuardCheck) {
+func leaseGuardProber(cs *fake.Clientset) (*probefw.Deps, *leaseGuardTestHarness) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewControllerLeaseGuardCheck(p)
-	return p, chk.(*controllerLeaseGuardCheck)
+	c := &controllerLeaseGuardCheck{Deps: p}
+	mc := probefw.NewManagedCheck(p, probefw.CheckSpec{
+		Name:      CheckNameControllerLeaseGuard,
+		Gauge:     controllerLeaseUnhealthyGauge,
+		WhyPrefix: "controller leases unhealthy: ",
+		JoinSep:   ", ",
+		Run:       c.run,
+	})
+	return p, &leaseGuardTestHarness{controllerLeaseGuardCheck: c, mc: mc}
 }
 
 // ksmOwnerRef builds the ReplicaSet controller ownerRef a real
@@ -706,7 +722,7 @@ func TestCarryNamespaceRestoresHeldState(t *testing.T) {
 		[]string{"kube-system", "op-a"})
 	thrashRep.Flag(controllerLeaseThrashingGauge, "flux-system/op-b",
 		[]string{"flux-system", "op-b"})
-	rep.Close(&ch.emitted, controllerLeaseUnhealthyGauge.DeleteLabelValues)
+	rep.Close(ch.mc.Emitted(), controllerLeaseUnhealthyGauge.DeleteLabelValues)
 	thrashRep.Close(&ch.thrashEmitted,
 		controllerLeaseThrashingGauge.DeleteLabelValues)
 	ch.transitions = map[string][]leaseTransitionSample{
@@ -716,7 +732,7 @@ func TestCarryNamespaceRestoresHeldState(t *testing.T) {
 
 	var carryRep, carryThrash probefw.SweepReport
 	liveLeases := map[string]bool{}
-	ch.carryNamespace(&carryRep, &carryThrash, liveLeases, "kube-system")
+	ch.carryNamespace(&carryRep, &carryThrash, liveLeases, ch.mc.Emitted().Last(), "kube-system")
 
 	if got := carryRep.Flagged(); got != 1 {
 		t.Fatalf("carried unhealthy tuples = %d, want 1 — kube-system's tuple only", got)

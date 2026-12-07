@@ -67,7 +67,7 @@ func TestCRDStoredVersionsGuard_StorageVersionMigration(t *testing.T) {
 		dyn := testutil.NewDynamicClientWithCRDs(svmFailed, svmTimeout, svmRVStuck, svmDone)
 		cs := fake.NewSimpleClientset()
 		p := probetest.NewDeps(cs, dyn)
-		chkPCrdStoredVerCheck := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
+		chkPCrdStoredVerCheck := newCRDStoredVerTestHarness(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPCrdStoredVerCheck
 		// Sweep 1 & 2: svm-fail & svm-timeout flagged immediately; svm-rv needs 3 unchanged RV sweeps.
@@ -117,7 +117,7 @@ func TestCRDStoredVersionsGuard_StorageVersionMigration(t *testing.T) {
 		dyn := testutil.NewDynamicClientWithCRDs(svmTransient, svmPerm)
 		cs := fake.NewSimpleClientset()
 		p := probetest.NewDeps(cs, dyn)
-		chkPCrdStoredVerCheck := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
+		chkPCrdStoredVerCheck := newCRDStoredVerTestHarness(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPCrdStoredVerCheck
 		_ = probetest.Drive(t, t.Context(), p, chk)

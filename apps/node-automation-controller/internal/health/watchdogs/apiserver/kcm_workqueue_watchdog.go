@@ -9,7 +9,6 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -21,26 +20,24 @@ import (
 // watchdog — a frozen KCM whose leader Lease still renews while its
 // object controllers stop reconciling.
 type kcmWorkqueueCheck struct {
-	*probefw.Deps
-
 	cfg KCMConfig
-
-	// C6 watchdog state (serial sweep — unguarded):
-	//   - kcmFirstSeen: signature key "<reason>/<kind>/<name>" → the
-	//     first sweep that observed it; a signature must persist
-	//     kcmFreezeMinAge before the gauge fires. Pruned when the
-	//     signature resolves — a later stall re-arms the window.
-	//   - kcmFrozenReasons: the emitted-gauge ledger for the held
-	//     reason series — a tuple not re-emitted flips back to 0
-	//     instead of leaking a stale 1 forever.
-	kcmFirstSeen     state.FirstSeenLedger
-	kcmFrozenReasons state.GaugeLedger[string]
 }
 
-// newKcmWorkqueueCheck builds the C6 watchdog — both ledgers arm
+// NewKcmWorkqueueCheck builds the C6 watchdog — both ledgers arm
 // lazily on first use (the GaugeLedger zero value is ready).
 func NewKcmWorkqueueCheck(d *probefw.Deps) probefw.Check {
-	return &kcmWorkqueueCheck{Deps: d, cfg: KCMConfigFromEnv()}
+	c := &kcmWorkqueueCheck{cfg: KCMConfigFromEnv()}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:            CheckNameKCMWorkqueue,
+		Gauge:           kcmWorkqueueFrozenGauge,
+		Delete:          kcmFrozenFlipZero,
+		FirstSeenMinAge: c.cfg.FreezeMinAge,
+		WhyPrefix: fmt.Sprintf(
+			"KCM lease renews but kube-system objects unreconciled >=%s: ",
+			c.cfg.FreezeMinAge),
+		JoinSep: ", ",
+		Run:     c.run,
+	})
 }
 
 // C6 watchdog knobs — the KCM leader Lease name and the
@@ -108,11 +105,8 @@ func init() {
 // node_automation_kcm_workqueue_frozen{reason} goes to 1; it flips
 // back to 0 when the signature resolves (or when the preconditions
 // stop holding — resetKCMWorkqueue re-arms tracking from scratch).
-func (p *kcmWorkqueueCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
-
-	nodes, err := p.AllNodes(ctx)
+func (p *kcmWorkqueueCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	nodes, err := sc.Deps.AllNodes(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
 	}
@@ -124,21 +118,21 @@ func (p *kcmWorkqueueCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 	if !ready {
-		p.resetKCMWorkqueue()
+		p.resetKCMWorkqueue(sc)
 		return probefw.Result{Pass: true}
 	}
 
-	lease, err := p.Lease(ctx, metav1.NamespaceSystem, kcmLeaseName)
+	lease, err := sc.Deps.Lease(ctx, metav1.NamespaceSystem, kcmLeaseName)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("get lease %s/%s: %w",
 			metav1.NamespaceSystem, kcmLeaseName, err)}
 	}
 	if lease == nil ||
 		lease.Spec.RenewTime == nil ||
-		p.LeasesFetchedAt(ctx).Sub(lease.Spec.RenewTime.Time) > p.cfg.LeaseMaxAge {
+		sc.Deps.LeasesFetchedAt(ctx).Sub(lease.Spec.RenewTime.Time) > p.cfg.LeaseMaxAge {
 		// No leader Lease at all, or a stale renewTime = the holder
 		// is gone — a dead KCM, not a frozen one. Stay quiet.
-		p.resetKCMWorkqueue()
+		p.resetKCMWorkqueue(sc)
 		return probefw.Result{Pass: true}
 	}
 
@@ -146,12 +140,12 @@ func (p *kcmWorkqueueCheck) Run(ctx context.Context) probefw.Result {
 	// the cluster-wide DaemonSet/Deployment census memoized once,
 	// filtered client-side to the kube-system workloads the KCM
 	// signature set judges.
-	dss, err := p.AllDaemonSets(ctx)
+	dss, err := sc.Deps.AllDaemonSets(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list daemonsets in %s: %w",
 			metav1.NamespaceSystem, err)}
 	}
-	deps, err := p.AllDeployments(ctx)
+	deps, err := sc.Deps.AllDeployments(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list deployments in %s: %w",
 			metav1.NamespaceSystem, err)}
@@ -188,26 +182,17 @@ func (p *kcmWorkqueueCheck) Run(ctx context.Context) probefw.Result {
 
 	frozen := map[string]bool{}
 	for sig, reason := range sigs {
-		if probefw.Persisted(&p.kcmFirstSeen, sig, now,
-			p.cfg.FreezeMinAge, log) {
+		if sc.Persisted(sig) {
 			frozen[reason] = true
 		}
 	}
-	p.kcmFirstSeen.Prune(func(sig string) bool {
-		_, ok := sigs[sig]
-		return ok
-	})
-	var rep probefw.SweepReport
 	for reason := range frozen {
-		rep.Emit(kcmWorkqueueFrozenGauge, reason, []string{reason}, reason)
+		sc.Emit(reason, []string{reason}, reason)
 	}
 	// A reason held last sweep but not re-frozen flips back to 0 —
 	// the series stays present so the "back to 0" edge is visible,
 	// it just stops pinning at 1.
-	return rep.Result(&p.kcmFrozenReasons, kcmFrozenFlipZero,
-		fmt.Sprintf(
-			"KCM lease renews but kube-system objects unreconciled >=%s: ",
-			p.cfg.FreezeMinAge), ", ")
+	return sc.Finish()
 }
 
 // kcmFrozenFlipZero is the ledger's prune action: a reason series
@@ -224,7 +209,7 @@ func kcmFrozenFlipZero(labelValues ...string) bool {
 // precondition edge re-arms its persistence window from scratch.
 // Runs only on early-return paths, before this sweep's Emits, so the
 // prune sees a pure "held last sweep" tuple set.
-func (p *kcmWorkqueueCheck) resetKCMWorkqueue() {
-	p.kcmFirstSeen = state.FirstSeenLedger{}
-	p.kcmFrozenReasons.Prune(kcmFrozenFlipZero)
+func (p *kcmWorkqueueCheck) resetKCMWorkqueue(sc *probefw.SweepContext) {
+	*sc.Check.FirstSeen() = state.FirstSeenLedger{}
+	sc.Check.Emitted().Prune(kcmFrozenFlipZero)
 }

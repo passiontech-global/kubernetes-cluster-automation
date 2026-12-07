@@ -39,7 +39,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -99,7 +98,13 @@ type apfSelfHealShieldCheck struct {
 
 // NewAPFSelfHealShieldCheck builds the apf-selfheal-shield check.
 func NewAPFSelfHealShieldCheck(d *probefw.Deps) probefw.Check {
-	return &apfSelfHealShieldCheck{Deps: d, cfg: apfShieldConfigFromEnv()}
+	c := &apfSelfHealShieldCheck{Deps: d, cfg: apfShieldConfigFromEnv()}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameAPFSelfHealShield,
+		WhyPrefix: "apf shield degraded: ",
+		JoinSep:   "; ",
+		Run:       c.run,
+	})
 }
 
 // apfShieldConfigFromEnv resolves the NODE_AUTOMATION_APF_SHIELD_*
@@ -229,10 +234,9 @@ func apfShieldSubject(namespace, name string) flowcontrolv1.Subject {
 // apiserver must not take the whole sweep down with it. RBAC-403 is
 // the exception — it WARNs and PASSES with degraded=0, because a
 // cluster that never granted the permission is not a regression.
-func (p *apfSelfHealShieldCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
-	var rep probefw.SweepReport
+func (p *apfSelfHealShieldCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
 	degraded := false
 	gate := &apfSweepGate{check: p, now: now}
 	defer gate.finish(ctx)
@@ -242,12 +246,12 @@ func (p *apfSelfHealShieldCheck) Run(ctx context.Context) probefw.Result {
 		// RBAC-403 is deliberately NOT degraded: an ungrantable
 		// optional shield is a WARN, not a cluster incident.
 		degraded = true
-		rep.Find("prioritylevelconfiguration/" + apfShieldPLCName + ": " + why)
+		sc.Report.Find("prioritylevelconfiguration/" + apfShieldPLCName + ": " + why)
 	}
 	fs := p.cfg.flowSchemaDesired()
 	if why, forbidden := p.reconcileFlowSchema(ctx, log, now, gate, fs); why != "" && !forbidden {
 		degraded = true
-		rep.Find("flowschema/" + apfShieldFlowSchemaName + ": " + why)
+		sc.Report.Find("flowschema/" + apfShieldFlowSchemaName + ": " + why)
 	}
 
 	if degraded {
@@ -255,7 +259,7 @@ func (p *apfSelfHealShieldCheck) Run(ctx context.Context) probefw.Result {
 	} else {
 		apfShieldDegraded.Set(0)
 	}
-	return rep.Verdict("apf shield degraded: ", "; ")
+	return sc.Finish()
 }
 
 // reconcilePLC ensures selfheal-critical exists with the pinned
