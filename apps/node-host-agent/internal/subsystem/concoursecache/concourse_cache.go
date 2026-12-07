@@ -97,6 +97,8 @@ const (
 	ccGoModLow              = 6 << 30
 	ccGoModHighPressure     = 6 << 30
 	ccGoModLowPressure      = 4 << 30
+	ccGoModGlobalHighFloor  = 4 << 30
+	ccGoModGlobalLowFloor   = 3 << 30
 	ccGoPathHigh            = 2 << 30
 	ccGoPathLow             = 1 << 30
 	ccGoPathMaxAge          = 72 * time.Hour // -mtime +2

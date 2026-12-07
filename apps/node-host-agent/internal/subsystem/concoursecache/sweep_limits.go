@@ -29,11 +29,22 @@ func scaleMark(v int64, target, curTotal uint64) int64 {
 	return max(1, scaled)
 }
 
+func scaleGoModMark(v int64, target, curTotal uint64, floor int64) int64 {
+	scaled := scaleMark(v, target, curTotal)
+	if v >= ccGoModLowPressure {
+		return max(scaled, min(v, floor))
+	}
+	return scaled
+}
+
 func scaleMarksForTarget(cfg Config, curTotal, target uint64) Config {
+	origGoModHigh, origGoModLow := cfg.GoModHighMark, cfg.GoModLowMark
 	for _, p := range cfg.capPairs() {
 		*p.high = scaleMark(*p.high, target, curTotal)
 		*p.low = scaleMark(*p.low, target, curTotal)
 	}
+	cfg.GoModHighMark = scaleGoModMark(origGoModHigh, target, curTotal, ccGoModGlobalHighFloor)
+	cfg.GoModLowMark = scaleGoModMark(origGoModLow, target, curTotal, ccGoModGlobalLowFloor)
 	return cfg
 }
 

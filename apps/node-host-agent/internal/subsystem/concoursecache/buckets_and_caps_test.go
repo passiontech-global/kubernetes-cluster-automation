@@ -458,3 +458,199 @@ func TestSlowScanBaggageclaimTimeoutPublishesSharedCacheAndAdvancesCycles(t *tes
 		t.Fatalf("cycles{ok} after fast sweep = %v, want 2", gotOK)
 	}
 }
+
+func TestGoModAtomicModuleDirPruning(t *testing.T) {
+	ccNoPerms(t)
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("gmAtom"))
+	goMod := filepath.Join(sc, "go-mod")
+
+	modAOld := filepath.Join(goMod, "example.com", "old@v1.0.0")
+	modBNew := filepath.Join(goMod, "example.com", "new@v2.0.0")
+	modA1 := ccFile(t, filepath.Join(modAOld, "a.go"), 16*1024, 10*time.Hour)
+	modA2 := ccFile(t, filepath.Join(modAOld, "sub", "b.go"), 16*1024, 10*time.Hour)
+	ccDir(t, filepath.Join(modAOld, "sub"), 10*time.Hour)
+	ccDir(t, modAOld, 10*time.Hour)
+
+	modB1 := ccFile(t, filepath.Join(modBNew, "c.go"), 16*1024, 5*time.Hour)
+	modB2 := ccFile(t, filepath.Join(modBNew, "sub", "d.go"), 16*1024, 5*time.Hour)
+	ccDir(t, filepath.Join(modBNew, "sub"), 5*time.Hour)
+	ccDir(t, modBNew, 5*time.Hour)
+
+	dlDir := filepath.Join(goMod, "cache", "download", "example.com", "old", "@v")
+	zipOld := ccFile(t, filepath.Join(dlDir, "v1.0.0.zip"), 8*1024, 10*time.Hour)
+	hashNew := ccFile(t, filepath.Join(dlDir, "v2.0.0.ziphash"), 4*1024, 5*time.Hour)
+	ccDir(t, dlDir, 5*time.Hour)
+
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(goMod, func(p string, d os.DirEntry, err error) error {
+			if err == nil && d.IsDir() {
+				_ = os.Chmod(p, 0o755)
+			}
+			return nil
+		})
+	})
+	for _, ro := range []string{modA1, modA2, modB1, modB2} {
+		if err := os.Chmod(ro, 0o444); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, ro := range []string{filepath.Join(modAOld, "sub"), modAOld, filepath.Join(modBNew, "sub"), modBNew} {
+		if err := os.Chmod(ro, 0o555); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fiZip, err := os.Lstat(zipOld)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zipSz := int64(entryBlocks(fiZip))
+	totalBefore := int64(diskUsage(context.Background(), goMod))
+
+	scRoot, err := openDirRootNoSymlink(sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = scRoot.Close() }()
+
+	// Phase 1: pruning zipSz trims cache/download .zip first without touching module dirs.
+	p1 := ccPruner(t, func(c *Config) {
+		c.GoModHighMark = totalBefore - 1
+		c.GoModLowMark = totalBefore - zipSz
+	})
+	if _, ok := p1.pruneGoModRoot(context.Background(), scRoot, p1.cfg, logger()); !ok {
+		t.Fatal("phase 1 pruneGoModRoot returned ok=false")
+	}
+	ccMissing(t, zipOld)
+	ccPresent(t, hashNew)
+	ccPresent(t, modA1)
+	ccPresent(t, modA2)
+	ccPresent(t, modB1)
+	ccPresent(t, modB2)
+
+	// Phase 2: tight cap drops hashNew and entire modAOld tree atomically while keeping modBNew intact.
+	duModA := int64(diskUsage(context.Background(), modAOld))
+	duAfterP1 := int64(diskUsage(context.Background(), goMod))
+	p2 := ccPruner(t, func(c *Config) {
+		c.GoModHighMark = duAfterP1 - 1
+		c.GoModLowMark = duAfterP1 - duModA
+	})
+	if _, ok := p2.pruneGoModRoot(context.Background(), scRoot, p2.cfg, logger()); !ok {
+		t.Fatal("phase 2 pruneGoModRoot returned ok=false")
+	}
+	ccMissing(t, modAOld)
+	ccMissing(t, modA1)
+	ccMissing(t, modA2)
+	ccPresent(t, modB1)
+	ccPresent(t, modB2)
+}
+
+func TestGoModGraceAgeAndAtimeProtection(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("gmAtm"))
+	goMod := filepath.Join(sc, "go-mod")
+
+	oldMod := filepath.Join(goMod, "example.com", "stale@v1.0.0")
+	oldFile := ccFile(t, filepath.Join(oldMod, "stale.go"), 8*1024, 10*time.Hour)
+	ccDir(t, oldMod, 10*time.Hour)
+
+	hotMod := filepath.Join(goMod, "example.com", "hot@v1.0.0")
+	hotFile := ccFile(t, filepath.Join(hotMod, "hot.go"), 8*1024, 10*time.Hour)
+	ccDir(t, hotMod, 10*time.Hour)
+	recentAtime := time.Now().Add(-30 * time.Minute)
+	oldMtime := time.Now().Add(-10 * time.Hour)
+	if err := os.Chtimes(hotFile, recentAtime, oldMtime); err != nil {
+		t.Fatal(err)
+	}
+
+	dlDir := filepath.Join(goMod, "cache", "download", "example.com", "locked", "@v")
+	ccFile(t, filepath.Join(dlDir, "v1.0.0.lock"), 0, 20*time.Minute)
+	lockedZip := ccFile(t, filepath.Join(dlDir, "v1.0.0.zip"), 8*1024, 10*time.Hour)
+
+	scRoot, err := openDirRootNoSymlink(sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = scRoot.Close() }()
+
+	p := ccPruner(t, func(c *Config) {
+		c.GoModHighMark = 1
+		c.GoModLowMark = 1
+	})
+	if _, ok := p.pruneGoModRoot(context.Background(), scRoot, p.cfg, logger()); !ok {
+		t.Fatal("pruneGoModRoot returned ok=false")
+	}
+
+	ccMissing(t, oldFile)
+	ccMissing(t, oldMod)
+	ccPresent(t, hotFile)
+	ccPresent(t, lockedZip)
+}
+
+func TestGoModNoPartialDirOnMidStop(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("gmMid"))
+	goMod := filepath.Join(sc, "go-mod")
+
+	mkMod := func(name string, age time.Duration) (string, []string) {
+		dir := filepath.Join(goMod, "example.com", name)
+		files := []string{
+			ccFile(t, filepath.Join(dir, "f1.go"), 16*1024, age),
+			ccFile(t, filepath.Join(dir, "sub", "f2.go"), 16*1024, age),
+			ccFile(t, filepath.Join(dir, "sub", "f3.go"), 16*1024, age),
+		}
+		ccDir(t, filepath.Join(dir, "sub"), age)
+		ccDir(t, dir, age)
+		return dir, files
+	}
+
+	m1Dir, _ := mkMod("m1@v1.0.0", 12*time.Hour)
+	_, m2Files := mkMod("m2@v1.0.0", 8*time.Hour)
+	_, m3Files := mkMod("m3@v1.0.0", 4*time.Hour)
+
+	duM1 := int64(diskUsage(context.Background(), m1Dir))
+	total := int64(diskUsage(context.Background(), goMod))
+
+	scRoot, err := openDirRootNoSymlink(sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = scRoot.Close() }()
+
+	p := ccPruner(t, func(c *Config) {
+		c.GoModHighMark = total - 1
+		c.GoModLowMark = total - duM1
+	})
+	if _, ok := p.pruneGoModRoot(context.Background(), scRoot, p.cfg, logger()); !ok {
+		t.Fatal("pruneGoModRoot returned ok=false")
+	}
+
+	ccMissing(t, m1Dir)
+	for _, f := range append(m2Files, m3Files...) {
+		ccPresent(t, f)
+	}
+}
+
+func TestGlobalSafetyCapGoModFloor(t *testing.T) {
+	cfg := Config{
+		GoModHighMark: ccGoModHighPressure, // 6 GiB
+		GoModLowMark:  ccGoModLowPressure,  // 4 GiB
+	}
+	scaled := scaleMarksForTarget(cfg, 90<<30, 35<<30)
+	if scaled.GoModHighMark != ccGoModGlobalHighFloor {
+		t.Fatalf("scaled GoModHighMark = %d, want floor %d", scaled.GoModHighMark, ccGoModGlobalHighFloor)
+	}
+	if scaled.GoModLowMark != ccGoModGlobalLowFloor {
+		t.Fatalf("scaled GoModLowMark = %d, want floor %d", scaled.GoModLowMark, ccGoModGlobalLowFloor)
+	}
+
+	small := Config{
+		GoModHighMark: 100 << 20,
+		GoModLowMark:  50 << 20,
+	}
+	scaledSmall := scaleMarksForTarget(small, 200<<20, 100<<20)
+	if scaledSmall.GoModHighMark != 50<<20 || scaledSmall.GoModLowMark != 25<<20 {
+		t.Fatalf("small marks unexpectedly clamped: (%d, %d)", scaledSmall.GoModHighMark, scaledSmall.GoModLowMark)
+	}
+}

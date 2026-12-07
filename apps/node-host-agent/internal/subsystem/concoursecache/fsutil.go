@@ -407,47 +407,6 @@ func diskUsageAndFilteredTopDirsRoot(ctx context.Context, root *os.Root, include
 	return total, perDir, topDirs
 }
 
-// diskUsageAndFilesRoot walks root once to return total allocated
-// blocks (same semantics as diskUsageRoot), all regular files (unsorted
-// — callers sort via sortCacheFilesByAge only when trimming), and all
-// non-symlink subdirectory entries in pre-order (for deepest-first
-// empty directory collapse).
-func diskUsageAndFilesRoot(ctx context.Context, root *os.Root) (total uint64, files []cacheFile, dirs []dirBlockInfo) {
-	var visited int
-	_ = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
-		if cerr := ctx.Err(); cerr != nil {
-			return cerr
-		}
-		heartbeatTick(ctx, &visited)
-		if err != nil {
-			logger().Debug("du: unreadable entry skipped",
-				"path", rel, "error", err)
-			return nil // unreadable entries are skipped, never fatal
-		}
-		info, err := d.Info()
-		if err != nil {
-			logger().Debug("du: unreadable entry skipped",
-				"path", rel, "error", err)
-			return nil // unreadable entries are skipped, never fatal
-		}
-		sz := entryBlocks(info)
-		total += sz
-		if rel != "." && d.IsDir() && d.Type()&fs.ModeSymlink == 0 {
-			dirs = append(dirs, dirBlockInfo{path: rel, blocks: sz})
-			return nil
-		}
-		if !d.IsDir() && d.Type().IsRegular() {
-			files = append(files, cacheFile{
-				path:    rel,
-				size:    int64(sz),
-				modTime: info.ModTime(),
-			})
-		}
-		return nil
-	})
-	return total, files, dirs
-}
-
 // diskUsageExceptRoot sums allocated blocks under baseRoot while
 // reusing precomputed totals for depth-1 subdirectories present in
 // preWalked (e.g. proto/cache and proto/temp already walked during
