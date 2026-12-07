@@ -132,12 +132,14 @@ func ScopeForPodOwner(pod *corev1.Pod) heal.MaintenanceScope {
 
 // PodHealOpts configures Deps.DeletePodHeal.
 type PodHealOpts struct {
-	Check     string
-	TargetKey string
-	Pod       *corev1.Pod
-	Cooldown  time.Duration
-	Now       time.Time
-	Scope     heal.MaintenanceScope
+	Check                  string
+	TargetKey              string
+	Pod                    *corev1.Pod
+	Cooldown               time.Duration
+	Now                    time.Time
+	Scope                  heal.MaintenanceScope
+	SkipPartitionGuard     bool
+	SkipRegistryAuthFreeze bool
 }
 
 // DeletePodHeal is the unified pod-delete heal helper: evaluates HealAllowed
@@ -159,12 +161,15 @@ func (d *Deps) DeletePodHeal(ctx context.Context, log logr.Logger, opts PodHealO
 		nodeName = opts.Pod.Spec.NodeName
 	}
 	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{
-		Scope:    opts.Scope,
-		NodeName: nodeName,
-		Heals:    &d.Heals,
-		Key:      key,
-		Cooldown: opts.Cooldown,
-		Now:      now,
+		Scope:                  opts.Scope,
+		NodeName:               nodeName,
+		Pod:                    opts.Pod,
+		Heals:                  &d.Heals,
+		Key:                    key,
+		Cooldown:               opts.Cooldown,
+		SkipPartitionGuard:     opts.SkipPartitionGuard,
+		SkipRegistryAuthFreeze: opts.SkipRegistryAuthFreeze,
+		Now:                    now,
 	})
 	if unverifiable {
 		d.IncError(ctx)
@@ -172,6 +177,9 @@ func (d *Deps) DeletePodHeal(ctx context.Context, log logr.Logger, opts PodHealO
 	}
 	if !proceed {
 		return false
+	}
+	if opts.SkipPartitionGuard || opts.SkipRegistryAuthFreeze {
+		ctx = heal.WithSkipRegistryAuthFreeze(ctx)
 	}
 	deleted, err := heal.DeletePod(ctx, d.CS, &d.Heals, key, opts.Pod, now)
 	if err != nil {
@@ -238,17 +246,19 @@ const (
 
 // PodEvictOpts configures Deps.EvictPodHeal.
 type PodEvictOpts struct {
-	Check            string
-	HealKey          string // defaults to SelfHealKey(Check, TargetKey) when empty
-	TargetKey        string // defaults to kube.PodControllerKey(Pod) when empty
-	Pod              *corev1.Pod
-	Heals            *state.CooldownSet // defaults to &d.Heals when nil
-	Cooldown         time.Duration
-	Now              time.Time
-	Scope            heal.MaintenanceScope
-	SkipBudget       bool
-	AllowUnowned     bool // when false (default), unowned pods skip cleanly
-	UseTargetBreaker bool
+	Check                  string
+	HealKey                string // defaults to SelfHealKey(Check, TargetKey) when empty
+	TargetKey              string // defaults to kube.PodControllerKey(Pod) when empty
+	Pod                    *corev1.Pod
+	Heals                  *state.CooldownSet // defaults to &d.Heals when nil
+	Cooldown               time.Duration
+	Now                    time.Time
+	Scope                  heal.MaintenanceScope
+	SkipBudget             bool
+	SkipPartitionGuard     bool
+	SkipRegistryAuthFreeze bool
+	AllowUnowned           bool // when false (default), unowned pods skip cleanly
+	UseTargetBreaker       bool
 }
 
 // EvictPodHeal runs the unified PDB-respecting pod-eviction choreography (R4b):
@@ -290,13 +300,16 @@ func (d *Deps) EvictPodHeal(ctx context.Context, log logr.Logger, opts PodEvictO
 	}
 
 	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{
-		Scope:      opts.Scope,
-		NodeName:   nodeName,
-		Heals:      heals,
-		Key:        healKey,
-		Cooldown:   opts.Cooldown,
-		SkipBudget: opts.SkipBudget,
-		Now:        now,
+		Scope:                  opts.Scope,
+		NodeName:               nodeName,
+		Pod:                    pod,
+		Heals:                  heals,
+		Key:                    healKey,
+		Cooldown:               opts.Cooldown,
+		SkipBudget:             opts.SkipBudget,
+		SkipPartitionGuard:     opts.SkipPartitionGuard,
+		SkipRegistryAuthFreeze: opts.SkipRegistryAuthFreeze,
+		Now:                    now,
 	})
 	if unverifiable {
 		d.IncError(ctx)
@@ -304,6 +317,9 @@ func (d *Deps) EvictPodHeal(ctx context.Context, log logr.Logger, opts PodEvictO
 	}
 	if !proceed {
 		return EvictSkipped
+	}
+	if opts.SkipPartitionGuard || opts.SkipRegistryAuthFreeze {
+		ctx = heal.WithSkipRegistryAuthFreeze(ctx)
 	}
 
 	if opts.UseTargetBreaker {

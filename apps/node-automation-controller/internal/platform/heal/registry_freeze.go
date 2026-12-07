@@ -6,6 +6,7 @@
 package heal
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"time"
@@ -14,6 +15,28 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
+
+type skipRegistryFreezeCtxKey struct{}
+
+// WithSkipRegistryAuthFreeze marks ctx so emergency safety heals (e.g.
+// webhook circuit-breakers, node fencing) bypass the cluster-wide 401/403
+// registry-auth drain/bounce freeze.
+func WithSkipRegistryAuthFreeze(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, skipRegistryFreezeCtxKey{}, true)
+}
+
+// SkipRegistryAuthFreezeFromContext reports whether ctx is exempt from the
+// cluster-wide 401/403 registry-auth freeze.
+func SkipRegistryAuthFreezeFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	skip, _ := ctx.Value(skipRegistryFreezeCtxKey{}).(bool)
+	return skip
+}
 
 // DefaultRegistryAuthFreezeTTL bounds how long a SetRegistryAuthDegraded
 // freeze remains active without a refreshing sweep.

@@ -160,7 +160,7 @@ func (u *unblockHealer) deleteBackingPods(ctx context.Context,
 		// logs — without it a refused/unverifiable target logs
 		// "target=" with no APIService attribution.
 		proceed, unverifiable, evicted, refused, err :=
-			heal.EvictPodV(ctx, log, g.verdict, g.cs, g.dyn,
+			heal.EvictPodV(heal.WithSkipRegistryAuthFreeze(ctx), log, g.verdict, g.cs, g.dyn,
 				nil, apiService, 0, p, now)
 		switch {
 		case unverifiable:
