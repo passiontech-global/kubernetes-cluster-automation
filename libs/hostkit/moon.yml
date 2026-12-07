@@ -56,8 +56,6 @@ tasks:
       GOWORK: 'off'
     inputs:
       - '**/*.go'
-      - '!**/*_test.go'
-      - 'releaseglob/**/*_test.go'
       - 'go.mod'
       - 'go.sum'
       - '/mise.toml'

@@ -57,7 +57,11 @@ func IsPrivateOrLinkLocalIP(addr netip.Addr) bool {
 		}
 		return false
 	}
-	if ipv4CompatPrefix.Contains(addr) || nat64WellKnownPrefix.Contains(addr) || nat64LocalPrefix.Contains(addr) {
+	// RFC 8215 reserves 64:ff9b:1::/48 for local-use NAT64; never globally routable.
+	if nat64LocalPrefix.Contains(addr) {
+		return true
+	}
+	if ipv4CompatPrefix.Contains(addr) || nat64WellKnownPrefix.Contains(addr) {
 		b := addr.As16()
 		return IsPrivateOrLinkLocalIP(netip.AddrFrom4([4]byte(b[12:16])))
 	}
@@ -239,6 +243,12 @@ func SplitHostPortIPv6Safe(addr, defaultPort string) (host, port string, err err
 	return trimmed, defaultPort, nil
 }
 
+// ErrSSRFBlocked is wrapped by NewSSRFSafeDialContext and
+// NewSSRFSafeDialContextWithIPAllow when a dial target is rejected by the
+// SSRF guard (localhost, private/link-local literal IP, or private/link-local
+// DNS resolution result).
+var ErrSSRFBlocked = errors.New("httpx: blocked by SSRF guard")
+
 // NewSSRFSafeDialContext returns a DialContext function that resolves DNS once
 // per dial attempt, rejects any private, loopback, link-local, metadata, or
 // reserved non-public IP (unless allowPrivate != nil and allowPrivate(host)
@@ -249,6 +259,17 @@ func SplitHostPortIPv6Safe(addr, defaultPort string) (host, port string, err err
 // KeepAlive: 30 * time.Second} is used. When dialer.Resolver is nil,
 // net.DefaultResolver is used.
 func NewSSRFSafeDialContext(dialer *net.Dialer, allowPrivate func(host string) bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return NewSSRFSafeDialContextWithIPAllow(dialer, allowPrivate, nil)
+}
+
+// NewSSRFSafeDialContextWithIPAllow behaves like NewSSRFSafeDialContext, except
+// private/link-local literal or DNS-resolved IPs are permitted when allowIP != nil
+// and allowIP(ip) returns true.
+func NewSSRFSafeDialContextWithIPAllow(
+	dialer *net.Dialer,
+	allowHost func(host string) bool,
+	allowIP func(netip.Addr) bool,
+) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	d := dialer
 	if d == nil {
 		d = &net.Dialer{
@@ -256,21 +277,24 @@ func NewSSRFSafeDialContext(dialer *net.Dialer, allowPrivate func(host string) b
 			KeepAlive: 30 * time.Second,
 		}
 	}
+	ipRejected := func(ip netip.Addr) bool {
+		return IsPrivateOrLinkLocalIP(ip) && (allowIP == nil || !allowIP(ip))
+	}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, fmt.Errorf("httpx: invalid dial address %q: %w", addr, err)
 		}
-		if allowPrivate != nil && allowPrivate(host) {
+		if allowHost != nil && allowHost(host) {
 			return d.DialContext(ctx, network, addr)
 		}
 		lowHost := strings.TrimRight(strings.ToLower(host), ".")
 		if lowHost == "localhost" || strings.HasSuffix(lowHost, ".localhost") {
-			return nil, fmt.Errorf("httpx: dial to localhost %q rejected", host)
+			return nil, fmt.Errorf("%w: dial to localhost %q rejected", ErrSSRFBlocked, host)
 		}
 		if ip, perr := netip.ParseAddr(host); perr == nil {
-			if IsPrivateOrLinkLocalIP(ip) {
-				return nil, fmt.Errorf("httpx: dial to private or link-local IP %s rejected", ip.String())
+			if ipRejected(ip) {
+				return nil, fmt.Errorf("%w: dial to private or link-local IP %s rejected", ErrSSRFBlocked, ip.String())
 			}
 			return d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 		}
@@ -286,8 +310,8 @@ func NewSSRFSafeDialContext(dialer *net.Dialer, allowPrivate func(host string) b
 			return nil, fmt.Errorf("httpx: resolve %q returned no addresses", host)
 		}
 		for _, ip := range ips {
-			if IsPrivateOrLinkLocalIP(ip) {
-				return nil, fmt.Errorf("httpx: host %q resolved to private or link-local IP %s", host, ip.String())
+			if ipRejected(ip) {
+				return nil, fmt.Errorf("%w: host %q resolved to private or link-local IP %s", ErrSSRFBlocked, host, ip.String())
 			}
 		}
 		var lastErr error

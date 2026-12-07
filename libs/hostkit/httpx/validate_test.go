@@ -49,11 +49,14 @@ func TestIsPrivateOrLinkLocalIP(t *testing.T) {
 		{"64:ff9b::127.0.0.1", true},
 		{"64:ff9b::169.254.169.254", true},
 		{"64:ff9b:1::10.0.0.1", true},
+		{"64:ff9b:1::1.1.1.1", true},
+		{"64:ff9b:1:7f00:0001::0101:0101", true},
 		{"224.0.0.1", true},
 		{"1.1.1.1", false},
 		{"8.8.8.8", false},
 		{"::8.8.8.8", false},
 		{"::ffff:8.8.8.8", false},
+		{"64:ff9b::1.1.1.1", false},
 		{"64:ff9b::8.8.8.8", false},
 		{"2606:4700:4700::1111", false},
 	}
@@ -366,6 +369,67 @@ func TestNewSSRFSafeDialContext(t *testing.T) {
 		}
 		if got := queries.Load(); got != 1 {
 			t.Fatalf("DNS query count = %d, want 1 (single-lookup TOCTOU elimination)", got)
+		}
+	})
+
+	t.Run("with_ip_allow_permits_allowlisted_dns_and_literal_private_ip_and_localhost_host", func(t *testing.T) {
+		cidr := netip.MustParsePrefix("10.96.0.0/12")
+		allowIP := func(ip netip.Addr) bool {
+			return cidr.Contains(ip.Unmap())
+		}
+		allowHost := func(host string) bool {
+			return strings.TrimRight(strings.ToLower(host), ".") == "localhost"
+		}
+
+		// DNS hostname resolving to allowlisted CIDR succeeds; non-allowlisted private IP is rejected.
+		resolver, _ := startFakeDNS(t, func(_ string, c int32) [4]byte {
+			if c == 1 {
+				return [4]byte{10, 96, 5, 10}
+			}
+			return [4]byte{192, 168, 1, 10}
+		})
+		errSentinel := errors.New("dial-intercepted")
+		var dialedAddr string
+		dialer := &net.Dialer{
+			Resolver: resolver,
+			Control: func(_, address string, _ syscall.RawConn) error {
+				dialedAddr = address
+				return errSentinel
+			},
+		}
+		dialCtx := NewSSRFSafeDialContextWithIPAllow(dialer, allowHost, allowIP)
+
+		_, err := dialCtx(ctx, "tcp4", "harbor.internal:443")
+		if !errors.Is(err, errSentinel) {
+			t.Fatalf("expected allowlisted DNS private IP to reach dialer.Control, got %v", err)
+		}
+		if dialedAddr != "10.96.5.10:443" {
+			t.Fatalf("dialed address = %q, want 10.96.5.10:443", dialedAddr)
+		}
+
+		if conn, derr := dialCtx(ctx, "tcp4", "other.internal:443"); !errors.Is(derr, ErrSSRFBlocked) {
+			if conn != nil {
+				_ = conn.Close()
+			}
+			t.Fatalf("expected ErrSSRFBlocked for non-allowlisted private IP, got %v", derr)
+		}
+
+		// Literal private IP inside allowlisted CIDR succeeds; outside is rejected.
+		_, err = dialCtx(ctx, "tcp4", "10.96.5.11:443")
+		if !errors.Is(err, errSentinel) {
+			t.Fatalf("expected allowlisted literal IP to reach dialer.Control, got %v", err)
+		}
+		if conn, derr := dialCtx(ctx, "tcp4", "192.168.1.10:443"); !errors.Is(derr, ErrSSRFBlocked) {
+			if conn != nil {
+				_ = conn.Close()
+			}
+			t.Fatalf("expected ErrSSRFBlocked for non-allowlisted literal IP, got %v", derr)
+		}
+
+		// Localhost is allowed when allowHost returns true.
+		_, err = dialCtx(ctx, "tcp4", "localhost:8080")
+		if !errors.Is(err, errSentinel) {
+			t.Fatalf("expected localhost allowed when allowHost returns true, got %v", err)
 		}
 	})
 }
