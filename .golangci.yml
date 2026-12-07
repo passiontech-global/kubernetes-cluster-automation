@@ -260,6 +260,8 @@ linters:
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nethealth", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nodereporter", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/rebootexec", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/selffence", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/sweeper", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
         nha-subsystem-no-cross-concoursecache:
@@ -275,6 +277,8 @@ linters:
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nethealth", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nodereporter", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/rebootexec", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/selffence", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/sweeper", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
         nha-subsystem-no-cross-controllerhygiene:
@@ -290,6 +294,8 @@ linters:
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nethealth", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nodereporter", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/rebootexec", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/selffence", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/sweeper", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
         nha-subsystem-no-cross-hostconfig:
@@ -305,6 +311,8 @@ linters:
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nethealth", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nodereporter", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/rebootexec", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/selffence", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/sweeper", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
         nha-subsystem-no-cross-hostmetrics:
@@ -320,6 +328,8 @@ linters:
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nethealth", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nodereporter", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/rebootexec", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/selffence", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/sweeper", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
         nha-subsystem-no-cross-hubsync:
@@ -335,6 +345,8 @@ linters:
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nethealth", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nodereporter", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/rebootexec", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/selffence", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/sweeper", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
         nha-subsystem-no-cross-janitor:
@@ -350,6 +362,8 @@ linters:
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nethealth", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nodereporter", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/rebootexec", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/selffence", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/sweeper", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
         nha-subsystem-no-cross-kinedb:
@@ -365,6 +379,8 @@ linters:
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/janitor", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nethealth", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nodereporter", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/rebootexec", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/selffence", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/sweeper", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
         nha-subsystem-no-cross-nethealth:
@@ -380,6 +396,8 @@ linters:
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/janitor", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nodereporter", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/rebootexec", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/selffence", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/sweeper", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
         nha-subsystem-no-cross-nodereporter:
@@ -395,6 +413,42 @@ linters:
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/janitor", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nethealth", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/rebootexec", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/selffence", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/sweeper", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+        nha-subsystem-no-cross-rebootexec:
+          files:
+            - "**/internal/subsystem/rebootexec/**"
+          deny:
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/apiprober", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/concoursecache", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostconfig", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostmetrics", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hubsync", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/janitor", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nethealth", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nodereporter", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/selffence", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/sweeper", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+        nha-subsystem-no-cross-selffence:
+          files:
+            - "**/internal/subsystem/selffence/**"
+          deny:
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/apiprober", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/concoursecache", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostconfig", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostmetrics", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hubsync", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/janitor", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nethealth", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nodereporter", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/rebootexec", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/sweeper", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
         nha-subsystem-no-cross-sweeper:
@@ -411,6 +465,8 @@ linters:
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nethealth", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nodereporter", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/rebootexec", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/selffence", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
         nha-subsystem-no-cross-workerhygiene:
           files:
@@ -426,6 +482,8 @@ linters:
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nethealth", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nodereporter", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/rebootexec", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
+            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/selffence", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/sweeper", desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"}
         nac-domain-no-cross-apiserver:
           files:
