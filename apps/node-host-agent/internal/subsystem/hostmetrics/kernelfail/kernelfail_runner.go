@@ -234,6 +234,7 @@ func (r *Runner) initGroups() {
 			{Name: "kernel-modules", Run: func(context.Context) { r.updateKernelModules() }},
 			{Name: "swap-thrash", Run: func(context.Context) { r.updateSwapThrash() }},
 			{Name: "xfs-fragmentation", Run: r.updateXFSFragmentation},
+			{Name: "hung-tasks", Run: r.updateHungTasks},
 		},
 	}}
 }

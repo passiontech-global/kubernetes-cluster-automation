@@ -136,10 +136,14 @@ func k0sWorkerSettled(d *wdeps.Deps, ctx context.Context) bool {
 // self-heals (best-effort, nil-Coord no-op). The maintenance HOLD
 // itself is the callers' job — it must be checked before the
 // last-restart budget is spent, never here after the spend.
-func restartK0sWorker(d *wdeps.Deps, ctx context.Context) error {
+// restartK0sWorkerWithForensics captures pre-restart diagnostics (containerd
+// SIGUSR1 dump + bounded dmesg tail), stamps local remediation, and restarts
+// k0sworker.service.
+func restartK0sWorkerWithForensics(d *wdeps.Deps, ctx context.Context, check, detail string) error {
 	if d.Cfg.Systemd == nil {
 		return errors.New("no systemd client wired")
 	}
+	captureAndEscalatePreRestart(ctx, d, check, detail)
 	d.StampLocalRemediation(ctx)
 	return d.Cfg.Systemd.Restart(ctx, "k0sworker.service")
 }
@@ -318,7 +322,7 @@ func restartK0sWorkerGated(d *wdeps.Deps, ctx context.Context, g k0sWorkerRestar
 		return false
 	default:
 		d.State.AppendLog(latchdefs.ActionK0sworkerRestart + " - " + g.actionDetail)
-		if err := restartK0sWorker(d, ctx); err != nil {
+		if err := restartK0sWorkerWithForensics(d, ctx, g.check, g.actionDetail); err != nil {
 			d.State.AppendLog(fmt.Sprintf("k0sworker restart failed: %v", err))
 		} else {
 			d.Actions.WithLabelValues(g.check, "restart").Inc()

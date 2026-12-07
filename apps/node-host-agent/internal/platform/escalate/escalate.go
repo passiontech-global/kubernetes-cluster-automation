@@ -21,7 +21,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/ledger"
@@ -34,20 +33,25 @@ const (
 	defaultCooldown  = 30 * time.Minute
 	defaultQueueSize = 16
 
+	// DefaultCaptureTimeout bounds best-effort pre-heal forensic capture so
+	// capture stalls never block an authorized emergency heal.
+	DefaultCaptureTimeout = 2 * time.Second
+
 	maxFieldLen    = 256
 	maxEvidenceLen = 1024
 )
 
 // SelfHealPayload matches apps/holmesgpt-bridge SelfHealPayload JSON schema.
 type SelfHealPayload struct {
-	SourceModule      string `json:"source_module"`
-	Severity          string `json:"severity"`
-	GuardrailReason   string `json:"guardrail_reason"`
-	TargetKind        string `json:"target_kind"`
-	TargetNamespace   string `json:"target_namespace"`
-	TargetName        string `json:"target_name"`
-	EvidenceSummary   string `json:"evidence_summary"`
-	ManualRunbookHint string `json:"manual_runbook_hint"`
+	SourceModule      string                `json:"source_module"`
+	Severity          string                `json:"severity"`
+	GuardrailReason   string                `json:"guardrail_reason"`
+	TargetKind        string                `json:"target_kind"`
+	TargetNamespace   string                `json:"target_namespace"`
+	TargetName        string                `json:"target_name"`
+	EvidenceSummary   string                `json:"evidence_summary"`
+	ManualRunbookHint string                `json:"manual_runbook_hint"`
+	Forensics         *httpx.ForensicBundle `json:"forensics,omitempty"`
 }
 
 // Config configures the diagnostic escalation client.
@@ -172,6 +176,13 @@ func (c *Client) Errors() int64 { return c.errors.Load() }
 // ReportLatch builds and non-blockingly enqueues a redacted escalation event
 // if enabled and outside the per-latch cooldown window.
 func (c *Client) ReportLatch(sourceModule, guardrailReason, targetName, evidenceSummary, runbookHint string) bool {
+	return c.ReportLatchWithForensics(sourceModule, guardrailReason, targetName, evidenceSummary, runbookHint, nil)
+}
+
+// ReportLatchWithForensics builds and non-blockingly enqueues a redacted
+// escalation event with an optional bounded ForensicBundle (clamped <= 16 KiB
+// and secret-scrubbed) if enabled and outside the per-latch cooldown window.
+func (c *Client) ReportLatchWithForensics(sourceModule, guardrailReason, targetName, evidenceSummary, runbookHint string, forensics *httpx.ForensicBundle) bool {
 	if !c.Enabled() {
 		return false
 	}
@@ -200,6 +211,7 @@ func (c *Client) ReportLatch(sourceModule, guardrailReason, targetName, evidence
 		TargetName:        boundText(Redact(targetName), maxFieldLen),
 		EvidenceSummary:   boundText(Redact(evidenceSummary), maxEvidenceLen),
 		ManualRunbookHint: boundText(Redact(runbookHint), maxEvidenceLen),
+		Forensics:         sanitizeForensicBundle(forensics),
 	}
 
 	select {
@@ -211,6 +223,36 @@ func (c *Client) ReportLatch(sourceModule, guardrailReason, targetName, evidence
 		c.dropped.Add(1)
 		return false
 	}
+}
+
+// CaptureForensics executes fn under a hard DefaultCaptureTimeout (2s) context
+// to assemble a bounded ForensicBundle. Capture errors or panics are swallowed
+// (best-effort) so forensic capture never blocks an emergency heal. Returns nil
+// when no snippets were collected.
+func CaptureForensics(ctx context.Context, kind, target, node string, now time.Time, fn func(context.Context, *httpx.ForensicBundle)) *httpx.ForensicBundle {
+	if fn == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cctx, cancel := context.WithTimeout(ctx, DefaultCaptureTimeout)
+	defer cancel()
+
+	bundle := httpx.NewForensicBundle(kind, target, node, now)
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				logger().Warn("escalate: forensic capture panicked — ignoring", "kind", kind, "panic", r)
+			}
+		}()
+		fn(cctx, bundle)
+	}()
+	if len(bundle.Snippets) == 0 {
+		return nil
+	}
+	bundle.Clamp()
+	return bundle
 }
 
 // Close closes the queue and waits up to one delivery timeout for the worker
@@ -308,8 +350,18 @@ var (
 
 // Redact scrubs common credential patterns (PEM blocks, Bearer/Basic auth,
 // URL userinfo, token/password/secret key-value pairs, query secrets) and
-// strips control characters.
+// collapses whitespace/control characters to single-line spaces.
 func Redact(s string) string {
+	return redactSecrets(s, false)
+}
+
+// RedactMultiline scrubs the same credential patterns as Redact while
+// preserving newlines and tabs so multi-line forensic snippets remain readable.
+func RedactMultiline(s string) string {
+	return redactSecrets(s, true)
+}
+
+func redactSecrets(s string, keepNewlines bool) string {
 	if s == "" {
 		return ""
 	}
@@ -318,8 +370,20 @@ func Redact(s string) string {
 	s = reURLCreds.ReplaceAllString(s, "$1[REDACTED]@")
 	s = reKVSecret.ReplaceAllString(s, "$1$2[REDACTED]")
 	s = reURLQuery.ReplaceAllString(s, "$1[REDACTED]")
+	if keepNewlines {
+		s = strings.ReplaceAll(s, "\r\n", "\n")
+	}
 	s = strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\r' || r == '\t' {
+		if r == '\n' || r == '\t' {
+			if keepNewlines {
+				return r
+			}
+			return ' '
+		}
+		if r == '\r' {
+			if keepNewlines {
+				return '\n'
+			}
 			return ' '
 		}
 		if r < 0x20 || r == 0x7f {
@@ -328,6 +392,22 @@ func Redact(s string) string {
 		return r
 	}, s)
 	return strings.TrimSpace(s)
+}
+
+func sanitizeForensicBundle(fb *httpx.ForensicBundle) *httpx.ForensicBundle {
+	if fb == nil {
+		return nil
+	}
+	cl := fb.Clone()
+	cl.Kind = Redact(cl.Kind)
+	cl.Target = Redact(cl.Target)
+	cl.Node = Redact(cl.Node)
+	cl.Redact(RedactMultiline)
+	cl.Clamp()
+	if len(cl.Snippets) == 0 && cl.Kind == "" && cl.Target == "" && cl.Node == "" {
+		return nil
+	}
+	return cl
 }
 
 func redactURLString(raw string) string {
@@ -349,19 +429,7 @@ func boundText(s string, maxLen int) string {
 		return s
 	}
 	if maxLen <= 3 {
-		return utf8Prefix(s, maxLen)
+		return logx.TruncateUTF8(s, maxLen)
 	}
-	return utf8Prefix(s, maxLen-3) + "..."
-}
-
-func utf8Prefix(s string, maxBytes int) string {
-	end := 0
-	for end < len(s) {
-		_, size := utf8.DecodeRuneInString(s[end:])
-		if end+size > maxBytes {
-			break
-		}
-		end += size
-	}
-	return s[:end]
+	return logx.TruncateUTF8(s, maxLen-3) + "..."
 }

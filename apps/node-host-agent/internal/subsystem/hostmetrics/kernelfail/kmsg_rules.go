@@ -93,6 +93,8 @@ func (r *Runner) classifyKernelLine(ctx context.Context, msg string, st *kernelS
 		r.noteNeighborOverflow(msg)
 	case netdevTxTimeoutRe.MatchString(msg):
 		r.noteNetdevTxTimeout(msg)
+	case kmsg.TaskHungRe.MatchString(msg):
+		r.noteHungTaskKmsg(st, msg)
 	}
 }
 

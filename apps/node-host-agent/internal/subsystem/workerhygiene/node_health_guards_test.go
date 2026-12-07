@@ -580,3 +580,22 @@ func TestCheckCalicoHygieneCiliumGate(t *testing.T) {
 		t.Fatal("calico checks ran/cleared nothing on a cilium node")
 	}
 }
+
+func TestCheckDStateWchanRemoteStorageTag(t *testing.T) {
+	e := fixture(t)
+	pids := []int{610, 611, 612, 613, 614}
+	for _, pid := range pids {
+		e.MkStatProc(t, pid, "app", "D", "nfs_wait_on_request")
+	}
+	for i := 0; i < 2; i++ {
+		wdepstest.Check[*guards.DstateCheck](e.H, wdeps.CheckDState).Run(context.Background(), &wdeps.CycleEnv{
+			PidsOnce: wdepstest.PidsOf(pids...), WorkerActive: true,
+		})
+	}
+	if !e.H.State.Exists("d-state-storm") {
+		t.Fatal("expected d-state-storm latch")
+	}
+	if !strings.Contains(e.LogLines(t), "wchan_class=remote_storage") {
+		t.Fatalf("expected wchan_class=remote_storage in log:\n%s", e.LogLines(t))
+	}
+}

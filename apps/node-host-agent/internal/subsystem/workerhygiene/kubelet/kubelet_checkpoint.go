@@ -210,7 +210,7 @@ func (c *CheckpointCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		"ACTION: reset kubelet checkpoint (%s) and restarting k0sworker.service — %s",
 		strings.Join(backedUp, ", "), summary))
 
-	if err := restartK0sWorker(c.d, ctx); err != nil {
+	if err := restartK0sWorkerWithForensics(c.d, ctx, wdeps.CheckKubeletCheckpoint, summary); err != nil {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: kubelet-checkpoint k0sworker restart failed: %v", err))
 		c.d.CycleResult(wdeps.CheckKubeletCheckpoint, "abort")

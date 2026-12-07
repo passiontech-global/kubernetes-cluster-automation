@@ -247,8 +247,9 @@ type Deps struct {
 	ProcMDStatFile     string
 
 	// Wave-14A additions: kernel modules / reboot-required guard.
-	RebootRequiredMaxAge time.Duration
-	KernelReleaseFn      func() (string, error)
+	RebootRequiredMaxAge  time.Duration
+	KernelReleaseFn       func() (string, error)
+	KernelModuleAllowlist []string
 
 	// Wave-15 additions: P1-3 orphan RBD + dm-multipath, P1-4 conntrack hashsize + IPVS conn_reuse_mode.
 	MountinfoFile              string
@@ -399,4 +400,5 @@ type Runner struct {
 	kmods               kernelModulesState
 	swapThrash          swapThrashState
 	xfsFrag             xfsFragState
+	hungTasks           hungTaskState
 }

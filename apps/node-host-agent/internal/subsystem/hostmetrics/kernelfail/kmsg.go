@@ -54,6 +54,7 @@ type kmsgWriteBatch struct {
 	fsError        string
 	fsErrorDevs    []string
 	conntrackDrops int
+	hungTaskLine   string
 }
 
 func (r *Runner) beginKmsgBatch(st *kernelScanState) {
@@ -80,6 +81,13 @@ func (r *Runner) endKmsgBatch(st *kernelScanState) {
 	}
 	if b.conntrackDrops > 0 && r.deps.Store != nil {
 		r.deps.Store.IncrBy(kmsgConntrackDropsFile, b.conntrackDrops)
+	}
+	if b.hungTaskLine != "" {
+		r.hungTasks.kmsgRecorded = true
+		if !r.hungTasks.escalated {
+			r.hungTasks.escalated = true
+			r.captureAndEscalateHungTasks(context.Background(), b.hungTaskLine)
+		}
 	}
 }
 
