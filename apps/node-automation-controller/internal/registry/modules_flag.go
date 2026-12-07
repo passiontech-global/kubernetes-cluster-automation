@@ -114,6 +114,16 @@ type DryRunSelection struct {
 	Modules map[string]bool
 }
 
+// DryRunSubmoduleFluxProgressing is the sub-module dry-run selector for
+// G5 (fluxStuckProgressing pod deletes inside operator-workqueue-watchdog)
+// so operators can shadow-test Flux progressing kills via
+// NODE_AUTOMATION_DRY_RUN_MODULES without disabling unrelated operator heals.
+const DryRunSubmoduleFluxProgressing = "operator-workqueue-watchdog-flux-progressing"
+
+var dryRunSubmodules = map[string]bool{
+	DryRunSubmoduleFluxProgressing: true,
+}
+
 // ResolveDryRunModules parses NODE_AUTOMATION_DRY_RUN_MODULES ("*" or
 // comma-separated module names / "@group" selectors) against Modules.
 // Empty/whitespace input returns an empty selection (dry-run off).
@@ -123,28 +133,35 @@ func ResolveDryRunModules(raw string) (DryRunSelection, error) {
 		return DryRunSelection{}, nil
 	}
 	var filtered []string
+	var extra []string
 	hasWildcard := false
 	for _, e := range entries {
-		if e == "*" {
+		switch {
+		case e == "*":
 			hasWildcard = true
-			continue
+		case dryRunSubmodules[e]:
+			extra = append(extra, e)
+		default:
+			filtered = append(filtered, e)
 		}
-		filtered = append(filtered, e)
 	}
+	out := make(map[string]bool, len(filtered)+len(extra))
 	if len(filtered) > 0 {
 		mods, err := FilterModules(filtered)
 		if err != nil {
 			return DryRunSelection{}, err
 		}
-		if !hasWildcard {
-			out := make(map[string]bool, len(mods))
-			for _, m := range mods {
-				out[m.Name] = true
-			}
-			return DryRunSelection{Modules: out}, nil
+		for _, m := range mods {
+			out[m.Name] = true
 		}
 	}
-	return DryRunSelection{All: true}, nil
+	if hasWildcard {
+		return DryRunSelection{All: true}, nil
+	}
+	for _, sub := range extra {
+		out[sub] = true
+	}
+	return DryRunSelection{Modules: out}, nil
 }
 
 // SetupModules wires the allowlisted modules on the manager,

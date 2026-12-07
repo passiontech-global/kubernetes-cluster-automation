@@ -1019,6 +1019,7 @@
     "node_automation_fence_readiness_unhealthy",
     "node_automation_flux_image_automation_unhealthy",
     "node_automation_flux_kustomization_stuck",
+    "node_automation_flux_progressing_stuck",
     "node_automation_flux_source_git_lock_stale",
     "node_automation_flux_source_lock_actions_total",
     "node_automation_flux_source_reconciles_triggered_total",
@@ -1032,9 +1033,12 @@
     "node_automation_gitops_autoscaler_conflict",
     "node_automation_gitops_mass_prune_alert",
     "node_automation_gitops_mass_prune_suspends_total",
+    "node_automation_gitops_resourceset_inventory_drop",
     "node_automation_gpu_straggler_node",
     "node_automation_gpu_xid_remediations_total",
     "node_automation_gpu_zombie_workload",
+    "node_automation_hcp_konnectivity_heals_total",
+    "node_automation_hcp_konnectivity_pod_poisoned",
     "node_automation_headless_service_endpoint_fanout_risk",
     "node_automation_headless_service_missing_publish_not_ready",
     "node_automation_heal_budget_exhausted_total",
@@ -1605,6 +1609,10 @@
     {
       "key": "AnnoHealState",
       "value": "passiontech.dev/heal-state"
+    },
+    {
+      "key": "AnnoLastHCPKonnHeal",
+      "value": "passiontech.dev/hcp-konn-heal-last"
     },
     {
       "key": "TaintKubeletUnresponsive",
