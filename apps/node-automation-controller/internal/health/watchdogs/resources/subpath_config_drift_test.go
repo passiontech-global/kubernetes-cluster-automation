@@ -1198,7 +1198,7 @@ func TestSubPathEmitDriftEvent(t *testing.T) {
 				if ev.Name != wantName || ev.Reason != "SubPathConfigDrift" || ev.Action != "SubPathConfigDrift" ||
 					ev.Type != corev1.EventTypeWarning || ev.ReportingController != "node-automation-controller" ||
 					ev.ReportingInstance != d.Name || ev.Note != tc.wantNote ||
-					ev.Regarding != (corev1.ObjectReference{APIVersion: "v1", Kind: "Namespace", Name: "kube-system"}) ||
+					ev.Regarding != (corev1.ObjectReference{APIVersion: "v1", Kind: "Namespace", Namespace: metav1.NamespaceDefault, Name: "kube-system"}) ||
 					!ev.EventTime.Time.Equal(base) {
 					t.Fatalf("unexpected event: %+v", ev)
 				}

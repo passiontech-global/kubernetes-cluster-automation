@@ -1542,7 +1542,7 @@ func runTier1Tests(t *testing.T, binPath string, sem chan struct{}) {
 			acquireManagerSlot(t, sem)
 			srv := newReqE2EAPIServer(t)
 			srv.addCustomObject(rcGVR, makeDRAResourceClaim("gpu-ns", "gpu-zombie", "deleted-pod", "dead-uid", true, time.Now().Add(-3*time.Hour), nil))
-			proc, metricsURL, _ := startReqManager(t, binPath, srv, []string{"CLUSTER_HEALTH_PROBES_INTERVAL=1s"}, "dra-claim-wedge-guard,cluster-health-probes")
+			proc, metricsURL, _ := startReqManager(t, binPath, srv, []string{"CLUSTER_HEALTH_PROBES_INTERVAL=1s", "NODE_AUTOMATION_DRA_CLAIM_MIN_AGE=1s"}, "dra-claim-wedge-guard,cluster-health-probes")
 			waitForMetric(t, metricsURL, proc, 15*time.Second, "dra zombie FAIL", func(s []metricSample) bool {
 				v, ok := findMetric(s, "kuberhealthy_check", map[string]string{"check": "dra-claim-wedge-guard", "status": "FAIL"})
 				return ok && v == 1

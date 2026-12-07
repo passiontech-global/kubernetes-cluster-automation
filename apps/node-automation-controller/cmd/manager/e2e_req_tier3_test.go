@@ -442,7 +442,7 @@ func runTier3Tests(t *testing.T, binPath string, sem chan struct{}) {
 		rcGVR := schema.GroupVersionResource{Group: "resource.k8s.io", Version: "v1", Resource: "resourceclaims"}
 		srv.addCustomObject(rcGVR, makeDRAResourceClaim("gpu", "claim-z", "dead-pod", "dead-uid", true, time.Now().Add(-3*time.Hour), nil))
 		// VolumeSnapshot CRD intentionally absent (404 auto-skip)
-		proc, metricsURL, _ := startReqManager(t, binPath, srv, []string{"CLUSTER_HEALTH_PROBES_INTERVAL=1s"}, "dra-claim-wedge-guard,volumesnapshot-lifecycle-guard,cluster-health-probes")
+		proc, metricsURL, _ := startReqManager(t, binPath, srv, []string{"CLUSTER_HEALTH_PROBES_INTERVAL=1s", "NODE_AUTOMATION_DRA_CLAIM_MIN_AGE=1s"}, "dra-claim-wedge-guard,volumesnapshot-lifecycle-guard,cluster-health-probes")
 		waitForMetric(t, metricsURL, proc, 15*time.Second, "dra FAIL and volumesnapshot OK", func(s []metricSample) bool {
 			v1, ok1 := findMetric(s, "kuberhealthy_check", map[string]string{"check": "dra-claim-wedge-guard", "status": "FAIL"})
 			v2, ok2 := findMetric(s, "kuberhealthy_check", map[string]string{"check": "volumesnapshot-lifecycle-guard", "status": "OK"})

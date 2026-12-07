@@ -197,7 +197,7 @@ func runTier4Tests(t *testing.T, binPath string, sem chan struct{}) {
 				Spec:       networkingv1.IngressClassSpec{Controller: "k8s.io/ingress-nginx"},
 			})
 
-			proc, metricsURL, _ := startReqManager(t, binPath, srv, []string{"CLUSTER_HEALTH_PROBES_INTERVAL=1s"},
+			proc, metricsURL, _ := startReqManager(t, binPath, srv, []string{"CLUSTER_HEALTH_PROBES_INTERVAL=1s", "NODE_AUTOMATION_DRA_CLAIM_MIN_AGE=1s"},
 				"velero-backup-auditor,orphan-endpointslice-cleaner,@health")
 			samples := waitForMetric(t, metricsURL, proc, 55*time.Second, "Wave 5 checks FAIL + velero restores queried", func(s []metricSample) bool {
 				if srv.requestCount(func(r reqRecord) bool {
