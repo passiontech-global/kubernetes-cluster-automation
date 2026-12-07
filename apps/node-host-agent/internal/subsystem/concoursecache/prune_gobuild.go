@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 )
 
@@ -265,10 +266,12 @@ func (p *Pruner) walkGoBuildDir(ctx context.Context, dirRoot *os.Root, bucket st
 	if graceAge <= 0 {
 		graceAge = ccGoBuildGraceAge
 	}
+	var visited int
 	_ = fs.WalkDir(dirRoot.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
 		}
+		heartbeatTick(ctx, &visited)
 		if err != nil {
 			log.Debug("go-build prune: unreadable entry skipped",
 				"path", rel, "error", err)
@@ -402,12 +405,13 @@ func (p *Pruner) pruneGoBuildRoot(ctx context.Context, scRoot *os.Root, cfg Conf
 		if err != nil {
 			continue
 		}
+		cycle.Heartbeat(ctx)
 		ds, ok := p.walkGoBuildDir(ctx, dirRoot, name, cfg, now, &globalCandidates, len(dirs), log)
 		dirs = append(dirs, ds)
-		p.reclaimSlab()
-		if !ok {
+		if !ok || ctx.Err() != nil {
 			return
 		}
+		p.reclaimSlab()
 		totalSz += ds.sz
 	}
 	if len(dirs) == 0 || ctx.Err() != nil {
@@ -419,6 +423,7 @@ func (p *Pruner) pruneGoBuildRoot(ctx context.Context, scRoot *os.Root, cfg Conf
 		if ctx.Err() != nil {
 			return
 		}
+		cycle.Heartbeat(ctx)
 		// Standard -a/-d ref-aware pruning: fast-path skips reading -a
 		// when this dir has no expired -d AND aggregate size is within cap.
 		if (ds.hasExpiredData || overAggregateCap) && len(ds.dataFiles) > 0 {
@@ -533,10 +538,12 @@ func (p *Pruner) pruneGoBuildRoot(ctx context.Context, scRoot *os.Root, cfg Conf
 		var acc, freed int64
 		var failed int
 		var lastErr error
+		var trimmed int
 		for _, cand := range globalCandidates {
 			if ctx.Err() != nil || acc >= need {
 				break
 			}
+			heartbeatTick(ctx, &trimmed)
 			ds := dirs[cand.dirIdx]
 			acc += cand.cf.size
 			if err := ds.batch.unlink(cand.cf.path, 0); err == nil {

@@ -3,8 +3,10 @@
 package hostexec
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -107,5 +109,35 @@ func TestReclaimSelfCgroupSlabRespectsThresholdRootAndSwap(t *testing.T) {
 	}
 	if _, ok := reclaimSelfCgroupSlab(swapCG, noSwapMI, swapRoot, DefaultSelfSlabThreshold, DefaultSelfSlabKeep); !ok {
 		t.Fatal("reclaim with SwapTotal=0 should proceed")
+	}
+}
+
+func TestReclaimSelfCgroupSlabTreatsEAGAINAsProgressAndEPERMAsFailure(t *testing.T) {
+	const threshold = 128 << 20
+	const keep = 32 << 20
+	procCG, meminfo, cgRoot, reclaimPath := setupFakeCgroupSelf(
+		t, "/kubepods.slice/pod-eagain/ctr1", "0\n", "SwapTotal: 0 kB\n",
+		"slab_reclaimable 536870912\n",
+	)
+	want := int64(536870912 - keep)
+
+	got, ok := reclaimSelfCgroupSlabWith(procCG, meminfo, cgRoot, threshold, keep, func(path, val string) error {
+		if path != reclaimPath {
+			t.Fatalf("path = %q, want %q", path, reclaimPath)
+		}
+		return &os.PathError{Op: "write", Path: path, Err: syscall.EAGAIN}
+	})
+	if !ok || got != want {
+		t.Fatalf("EAGAIN reclaimSelfCgroupSlabWith = (%d, %v), want (%d, true)", got, ok, want)
+	}
+
+	got, ok = reclaimSelfCgroupSlabWith(procCG, meminfo, cgRoot, threshold, keep, func(path, _ string) error {
+		if errors.Is(syscall.EPERM, syscall.EAGAIN) {
+			t.Fatal("unreachable")
+		}
+		return &os.PathError{Op: "write", Path: path, Err: syscall.EPERM}
+	})
+	if ok || got != 0 {
+		t.Fatalf("EPERM reclaimSelfCgroupSlabWith = (%d, %v), want (0, false)", got, ok)
 	}
 }

@@ -18,7 +18,13 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/concourse"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
 )
+
+func stepHeartbeat(ctx context.Context) bool {
+	cycle.Heartbeat(ctx)
+	return ctx.Err() != nil
+}
 
 func (p *Pruner) reclaimSlab() {
 	if p.cfg.reclaimSlabFn != nil {
@@ -94,9 +100,9 @@ func (p *Pruner) Sweep(ctx context.Context, openebsRoot string) error {
 	}
 	var concoursePVCs []concoursePVCRef
 	for _, e := range entries {
-		if err := ctx.Err(); err != nil {
+		if stepHeartbeat(ctx) {
 			p.cycles.WithLabelValues("abort").Inc()
-			return err
+			return ctx.Err()
 		}
 		if !e.IsDir() || e.Type()&fs.ModeSymlink != 0 || !pvcNameRe.MatchString(e.Name()) {
 			continue
@@ -142,6 +148,7 @@ func (p *Pruner) Sweep(ctx context.Context, openebsRoot string) error {
 				if bcCtx.Err() != nil {
 					break
 				}
+				cycle.Heartbeat(ctx)
 				pvcRoot, oerr := openSubRootNoSymlink(root, pvc.name)
 				if oerr != nil {
 					continue
@@ -314,6 +321,9 @@ func (p *Pruner) pruneSharedCacheRootWith(ctx context.Context, cfg Config, scRoo
 		defer func() { _ = prRoot.Close() }()
 	}
 	mainBytes, mainBuckets := p.prunePartitionBucketsRoot(ctx, scRoot, eff, doSlowScan, prErr == nil, log)
+	if stepHeartbeat(ctx) {
+		return 0
+	}
 
 	var prBytes uint64
 	var prBuckets map[string]uint64
@@ -322,7 +332,7 @@ func (p *Pruner) pruneSharedCacheRootWith(ctx context.Context, cfg Config, scRoo
 		enforcePermsRootWith(cfg, prRoot, prLog)
 		prBytes, prBuckets = p.prunePartitionBucketsRoot(ctx, prRoot, prPartitionLimits(eff), doSlowScan, false, prLog)
 	}
-	if !doSlowScan {
+	if !doSlowScan || stepHeartbeat(ctx) {
 		return 0
 	}
 
@@ -339,16 +349,16 @@ func (p *Pruner) pruneSharedCacheRootWith(ctx context.Context, cfg Config, scRoo
 		if !pressured {
 			highEff := applyPressureLimits(cfg, false)
 			mainBytes, mainBuckets = p.prunePartitionBucketsRoot(ctx, scRoot, highEff, true, prErr == nil, log)
-			if prErr == nil {
+			if prErr == nil && !stepHeartbeat(ctx) {
 				prLog := log.With("partition", "pr")
 				prBytes, prBuckets = p.prunePartitionBucketsRoot(ctx, prRoot, prPartitionLimits(highEff), true, false, prLog)
 			}
 			total = mainBytes + prBytes
 		}
-		if cfg.GlobalLowMark > 0 && int64(total) > cfg.GlobalLowMark && ctx.Err() == nil {
+		if cfg.GlobalLowMark > 0 && int64(total) > cfg.GlobalLowMark && !stepHeartbeat(ctx) {
 			targetEff := scaleMarksForTarget(applyPressureLimits(cfg, crit), total, uint64(cfg.GlobalLowMark))
 			mainBytes, mainBuckets = p.prunePartitionBucketsRoot(ctx, scRoot, targetEff, true, prErr == nil, log)
-			if prErr == nil {
+			if prErr == nil && !stepHeartbeat(ctx) {
 				prLog := log.With("partition", "pr")
 				prBytes, prBuckets = p.prunePartitionBucketsRoot(ctx, prRoot, prPartitionLimits(targetEff), true, false, prLog)
 			}
@@ -432,6 +442,9 @@ func prPartitionLimits(cfg Config) Config {
 }
 
 func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, eff Config, doSlowScan, skipPR bool, log *slog.Logger) (uint64, map[string]uint64) {
+	if stepHeartbeat(ctx) {
+		return 0, nil
+	}
 	var walked map[string]uint64
 	if doSlowScan {
 		walked = make(map[string]uint64, 32)
@@ -447,10 +460,16 @@ func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, e
 
 	// go-build + go-build-*: aggregate cap per partition + gocacheprog L1 ref-aware prune.
 	p.pruneGoBuildRoot(ctx, root, eff, walked, log)
+	if stepHeartbeat(ctx) {
+		return 0, nil
+	}
 
 	// cas-pkgs: flock-protected hardlink pool TTL + LRU cap.
 	sz, ok := p.pruneCasPkgsRoot(ctx, root, eff, log)
 	record("cas-pkgs", sz, ok)
+	if stepHeartbeat(ctx) {
+		return 0, nil
+	}
 	p.reclaimSlab()
 
 	// Artifact bus: 48h files + empty dirs, plus shared build + build-app cap in one pass.
@@ -460,20 +479,35 @@ func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, e
 		record(b, buildSizes[b], buildOpened[b])
 	}
 	for _, b := range []string{"coverage", "sarif"} {
+		if stepHeartbeat(ctx) {
+			return 0, nil
+		}
 		sz, ok = p.pruneAgeBucketRoot(ctx, root, b, eff.ArtifactMaxAge, true, doSlowScan, log)
 		record(b, sz, ok)
 	}
+	if stepHeartbeat(ctx) {
+		return 0, nil
+	}
 	sz, ok = p.pruneCtrfRoot(ctx, root, eff.ArtifactMaxAge, eff.CtrfLedgerMaxBytes, doSlowScan, log)
 	record("ctrf", sz, ok)
+	if stepHeartbeat(ctx) {
+		return 0, nil
+	}
 	p.reclaimSlab()
 
 	// affected: 72h files, no dir cleanup.
 	sz, ok = p.pruneAgeBucketRoot(ctx, root, "affected", eff.StaleMaxAge, false, doSlowScan, log)
 	record("affected", sz, ok)
+	if stepHeartbeat(ctx) {
+		return 0, nil
+	}
 
 	// go (GOPATH): 72h files + 2->1 GiB cap.
 	sz, ok = p.pruneAndCapBucketFilesRoot(ctx, root, "go", eff.GoPathMaxAge, eff.GoPathHighMark, eff.GoPathLowMark, log)
 	record("go", sz, ok)
+	if stepHeartbeat(ctx) {
+		return 0, nil
+	}
 
 	// ci-tool: keep latest 3 ci-tool-* binaries, prune older excess >60m.
 	sz, ok = p.pruneCiToolRoot(ctx, root, eff, doSlowScan, log)
@@ -482,27 +516,48 @@ func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, e
 	// nx + moon + turbo task-graph caches: 8d files + empty dirs;
 	// turbo also enforces its 4GiB -> 2GiB file cap in one pass.
 	for _, b := range []string{"nx", "moon"} {
+		if stepHeartbeat(ctx) {
+			return 0, nil
+		}
 		sz, ok = p.pruneAgeBucketRoot(ctx, root, b, eff.GraphMaxAge, true, doSlowScan, log)
 		record(b, sz, ok)
+	}
+	if stepHeartbeat(ctx) {
+		return 0, nil
 	}
 	sz, ok = p.pruneAndCapBucketFilesRoot(ctx, root, "turbo",
 		eff.GraphMaxAge, eff.TurboHighMark, eff.TurboLowMark, log)
 	record("turbo", sz, ok)
+	if stepHeartbeat(ctx) {
+		return 0, nil
+	}
 	p.reclaimSlab()
 
 	// Scanner/tool/package caches: 15d files + empty dirs.
 	for _, b := range []string{"trivy", "sonar", "golangci-lint",
 		"uv", "pip", "bin", "py-tools", "bun", "uv-tools",
 		"npm", "pnpm", "cargo"} {
+		if stepHeartbeat(ctx) {
+			return 0, nil
+		}
 		sz, ok = p.pruneAgeBucketRoot(ctx, root, b, eff.ToolMaxAge, true, doSlowScan, log)
 		record(b, sz, ok)
 	}
+	if stepHeartbeat(ctx) {
+		return 0, nil
+	}
 	sz, ok = p.pruneProtoRoot(ctx, root, eff, doSlowScan, log)
 	record("proto", sz, ok)
+	if stepHeartbeat(ctx) {
+		return 0, nil
+	}
 	p.reclaimSlab()
 
 	sz, ok = p.pruneNodeDepsRoot(ctx, root, eff, doSlowScan, log)
 	record("node-deps", sz, ok)
+	if stepHeartbeat(ctx) {
+		return 0, nil
+	}
 	p.reclaimSlab()
 
 	if !doSlowScan {
@@ -510,10 +565,16 @@ func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, e
 	}
 	sz, ok = p.pruneMiseRoot(ctx, root, eff, log)
 	record("mise", sz, ok)
+	if stepHeartbeat(ctx) {
+		return 0, nil
+	}
 	p.reclaimSlab()
 
 	sz, ok = p.pruneGoModRoot(ctx, root, eff, log)
 	record("go-mod", sz, ok)
+	if stepHeartbeat(ctx) {
+		return 0, nil
+	}
 	p.reclaimSlab()
 
 	return summarizePartitionUsageRoot(ctx, root, walked, skipPR)
@@ -540,7 +601,7 @@ func summarizePartitionUsageRoot(ctx context.Context, root *os.Root, walked map[
 		return total, buckets
 	}
 	for _, e := range entries {
-		if ctx.Err() != nil {
+		if stepHeartbeat(ctx) {
 			return total, buckets
 		}
 		name := e.Name()

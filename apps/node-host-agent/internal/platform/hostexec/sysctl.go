@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,18 +23,51 @@ type SysctlWriter struct {
 	RunHostCmd func(ctx context.Context, argv ...string) (string, error)
 }
 
-// WriteSysctlDirect writes val to an existing kernel virtual file using
-// O_WRONLY|O_TRUNC (no O_CREAT so absent /proc/1/root targets return ENOENT).
+// WriteSysctlDirect writes val to an existing kernel virtual file using raw
+// blocking syscalls (O_WRONLY|O_TRUNC|O_CLOEXEC, without O_CREAT so absent
+// /proc/1/root targets return ENOENT). Bypassing os.OpenFile avoids Go's
+// O_NONBLOCK + epoll registration, which hangs permanently in runtime_pollWait
+// when cgroupfs/kernfs files (e.g. memory.reclaim) implement .poll() and
+// return EAGAIN without emitting EPOLLOUT.
 func WriteSysctlDirect(path, val string) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
-	if err != nil {
-		return err
+	var (
+		fd  int
+		err error
+	)
+	for {
+		fd, err = syscall.Open(path, syscall.O_WRONLY|syscall.O_TRUNC|syscall.O_CLOEXEC, 0)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
 	}
-	_, werr := f.WriteString(val)
-	if cerr := f.Close(); werr == nil {
-		werr = cerr
+	if err != nil {
+		return &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	werr := writeSysctlFD(fd, path, val)
+	if cerr := syscall.Close(fd); werr == nil && cerr != nil {
+		werr = &os.PathError{Op: "close", Path: path, Err: cerr}
 	}
 	return werr
+}
+
+func writeSysctlFD(fd int, path, val string) error {
+	rem := []byte(val)
+	for len(rem) > 0 {
+		n, err := syscall.Write(fd, rem)
+		if n > 0 {
+			rem = rem[n:]
+		}
+		if err != nil {
+			if errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			return &os.PathError{Op: "write", Path: path, Err: err}
+		}
+		if n == 0 {
+			return &os.PathError{Op: "write", Path: path, Err: io.ErrUnexpectedEOF}
+		}
+	}
+	return nil
 }
 
 // Write writes value to targetPath.

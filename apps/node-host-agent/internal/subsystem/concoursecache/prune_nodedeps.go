@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
 )
 
 // isNodeDepsStagingDir reports whether a depth-1 directory under
@@ -161,10 +163,22 @@ func (p *Pruner) pruneNodeDepsRoot(ctx context.Context, scRoot *os.Root, cfg Con
 	// Prune individual files inside permanent CAS subdirectories
 	// (manifests: 256->128 MiB, overlays: 1 GiB->512 MiB) without ever
 	// removing the parent directories themselves.
+	if ctx.Err() != nil {
+		return 0, false
+	}
+	cycle.Heartbeat(ctx)
 	_, _ = p.pruneAndCapBucketFilesRoot(ctx, dirRoot, "manifests",
 		cfg.NodeDepsDirMaxAge, cfg.NodeDepsManifestsHighMark, cfg.NodeDepsManifestsLowMark, log)
+	if ctx.Err() != nil {
+		return 0, false
+	}
+	cycle.Heartbeat(ctx)
 	_, _ = p.pruneAndCapBucketFilesRoot(ctx, dirRoot, "overlays",
 		cfg.NodeDepsDirMaxAge, cfg.NodeDepsOverlaysHighMark, cfg.NodeDepsOverlaysLowMark, log)
+	if ctx.Err() != nil {
+		return 0, false
+	}
+	cycle.Heartbeat(ctx)
 
 	if snapshotDirs >= 2 {
 		rem := p.capFilteredTopLevelDirsRoot(ctx, dirRoot, "node-deps",
@@ -204,6 +218,10 @@ func (p *Pruner) pruneProtoRoot(ctx context.Context, scRoot *os.Root, cfg Config
 		preWalked = make(map[string]uint64, 2)
 	}
 	for _, sub := range []string{"cache", "temp"} {
+		if ctx.Err() != nil {
+			return 0, false
+		}
+		cycle.Heartbeat(ctx)
 		if subRoot, serr := openSubRootNoSymlink(protoRoot, sub); serr == nil {
 			subSz := p.pruneOpenAgeBucketRoot(ctx, subRoot, "proto/"+sub, cfg.ToolMaxAge, true, doSlowScan, log)
 			_ = subRoot.Close()
@@ -295,6 +313,11 @@ func (p *Pruner) pruneVersionedToolOpenRoot(ctx context.Context, baseRoot *os.Ro
 				}
 				vsz := diskUsageRoot(ctx, verRoot)
 				_ = verRoot.Close()
+				if ctx.Err() != nil {
+					_ = toolRoot.Close()
+					return 0, false
+				}
+				cycle.Heartbeat(ctx)
 				candidates = append(candidates, toolCandidate{
 					tool:    te.Name(),
 					ver:     ve.Name(),

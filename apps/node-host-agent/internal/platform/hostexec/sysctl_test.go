@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestSysctlWriter_PodModeProc1AndNsenterFallback(t *testing.T) {
@@ -118,5 +120,74 @@ func TestSysctlWriter_StandaloneAndReadOnlyFallback(t *testing.T) {
 	}
 	if err := wErr.Write(context.Background(), target, "200\n"); err == nil || !strings.Contains(err.Error(), "permission denied") {
 		t.Fatalf("expected stderr detail in error, got %v", err)
+	}
+}
+
+func TestWriteSysctlDirect_WritesTruncatesAndDoesNotCreate(t *testing.T) {
+	dir := t.TempDir()
+	existing := filepath.Join(dir, "knob")
+	if err := os.WriteFile(existing, []byte("123456789\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteSysctlDirect(existing, "42\n"); err != nil {
+		t.Fatalf("WriteSysctlDirect existing: %v", err)
+	}
+	if got, err := os.ReadFile(existing); err != nil || string(got) != "42\n" {
+		t.Fatalf("existing = (%q, %v), want %q", got, err, "42\n")
+	}
+
+	if err := WriteSysctlDirect(existing, ""); err != nil {
+		t.Fatalf("WriteSysctlDirect truncate: %v", err)
+	}
+	if got, err := os.ReadFile(existing); err != nil || len(got) != 0 {
+		t.Fatalf("truncated = (%q, %v), want empty", got, err)
+	}
+
+	absent := filepath.Join(dir, "absent")
+	err := WriteSysctlDirect(absent, "1\n")
+	if !os.IsNotExist(err) {
+		t.Fatalf("WriteSysctlDirect absent err = %v, want ENOENT", err)
+	}
+	if _, serr := os.Stat(absent); !os.IsNotExist(serr) {
+		t.Fatalf("WriteSysctlDirect created absent file: %v", serr)
+	}
+}
+
+func TestWriteSysctlFD_ReturnsEAGAINImmediatelyWithoutPoller(t *testing.T) {
+	var fds [2]int
+	if err := syscall.Pipe(fds[:]); err != nil {
+		t.Fatalf("syscall.Pipe: %v", err)
+	}
+	defer func() {
+		_ = syscall.Close(fds[0])
+		_ = syscall.Close(fds[1])
+	}()
+	if err := syscall.SetNonblock(fds[1], true); err != nil {
+		t.Fatalf("SetNonblock: %v", err)
+	}
+
+	buf := make([]byte, 4096)
+	for {
+		_, err := syscall.Write(fds[1], buf)
+		if errors.Is(err, syscall.EAGAIN) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("prefill pipe write: %v", err)
+		}
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- writeSysctlFD(fds[1], "memory.reclaim", "1024\n")
+	}()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, syscall.EAGAIN) {
+			t.Fatalf("writeSysctlFD err = %v, want EAGAIN", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("writeSysctlFD blocked on EAGAIN instead of returning immediately")
 	}
 }

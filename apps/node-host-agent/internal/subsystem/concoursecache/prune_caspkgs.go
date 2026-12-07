@@ -27,6 +27,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/concourse"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
 )
 
 type casPkgCandidate struct {
@@ -189,6 +190,7 @@ func (p *Pruner) pruneCasPkgsRoot(ctx context.Context, scRoot *os.Root, cfg Conf
 		if ctx.Err() != nil {
 			return 0, false
 		}
+		cycle.Heartbeat(ctx)
 		sName := se.Name()
 		if se.Type()&fs.ModeSymlink != 0 {
 			continue
@@ -330,11 +332,12 @@ func (p *Pruner) pruneCasPkgsRoot(ctx context.Context, scRoot *os.Root, cfg Conf
 		before := totalBytes
 		need := int64(totalBytes) - cfg.CasPkgsLowMark
 		var acc, lruFreed int64
-		var lruDeleted int
+		var lruDeleted, evictedTicks int
 		for _, cand := range candidates {
 			if ctx.Err() != nil || acc >= need {
 				break
 			}
+			heartbeatTick(ctx, &evictedTicks)
 			shardRoot, oerr := openSubRootNoSymlink(casRoot, cand.shard)
 			if oerr != nil {
 				continue
@@ -375,6 +378,7 @@ func (p *Pruner) pruneCasPkgsRoot(ctx context.Context, scRoot *os.Root, cfg Conf
 		if ctx.Err() != nil {
 			break
 		}
+		cycle.Heartbeat(ctx)
 		shardRoot, oerr := openSubRootNoSymlink(casRoot, sName)
 		if oerr != nil {
 			continue
@@ -386,6 +390,10 @@ func (p *Pruner) pruneCasPkgsRoot(ctx context.Context, scRoot *os.Root, cfg Conf
 		}
 		remaining := len(entries)
 		for _, e := range entries {
+			if ctx.Err() != nil {
+				_ = shardRoot.Close()
+				return totalBytes, true
+			}
 			name := e.Name()
 			if e.Type()&fs.ModeSymlink != 0 || e.IsDir() || !strings.HasSuffix(name, ".lock") {
 				continue
