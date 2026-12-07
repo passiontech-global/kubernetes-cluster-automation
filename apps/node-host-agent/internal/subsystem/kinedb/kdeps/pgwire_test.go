@@ -436,9 +436,19 @@ func TestPGWireQueryScriptHoldAndFallback(t *testing.T) {
 
 		fr := testutil.NewFakeExec(
 			testutil.ExecRule{Substr: "ON_ERROR_STOP", Out: "deleted=42\n"},
-			testutil.ExecRule{Substr: "pg_sleep(86400)", Out: ""},
 		)
 		d := wireDepsFixture(t, srv.lis.Addr().String(), fr)
+		// Block pg_sleep(86400) until context cancel so the hold session stays
+		// alive across the pg_locks poll instead of exiting before lockHeld().
+		origRun := d.Cfg.Run
+		d.Cfg.Run = func(runCtx context.Context, env, argv []string, stdin string) (string, error) {
+			out, err := origRun(runCtx, env, argv, stdin)
+			if strings.Contains(stdin, "pg_sleep(86400)") {
+				<-runCtx.Done()
+				return out, runCtx.Err()
+			}
+			return out, err
+		}
 
 		script := WrapAdvisoryLockScript(d.Cfg.AdvisoryLockID, "kcg_locked",
 			"SELECT 'deleted=' || 42;\nVACUUM kine;\n")
