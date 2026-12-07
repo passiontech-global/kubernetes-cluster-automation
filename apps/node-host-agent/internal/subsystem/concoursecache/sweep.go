@@ -393,6 +393,14 @@ func scaleMark(v int64, target, curTotal uint64) int64 {
 	return max(1, scaled)
 }
 
+func scaleGoModMark(v int64, target, curTotal uint64, floor int64) int64 {
+	scaled := scaleMark(v, target, curTotal)
+	if v >= ccGoModLowPressure {
+		return max(scaled, min(v, floor))
+	}
+	return scaled
+}
+
 func scaleMarksForTarget(cfg Config, curTotal, target uint64) Config {
 	cfg.GoBuildHighMark = scaleMark(cfg.GoBuildHighMark, target, curTotal)
 	cfg.GoBuildLowMark = scaleMark(cfg.GoBuildLowMark, target, curTotal)
@@ -414,8 +422,8 @@ func scaleMarksForTarget(cfg Config, curTotal, target uint64) Config {
 	cfg.NodeDepsOverlaysLowMark = scaleMark(cfg.NodeDepsOverlaysLowMark, target, curTotal)
 	cfg.MiseHighMark = scaleMark(cfg.MiseHighMark, target, curTotal)
 	cfg.MiseLowMark = scaleMark(cfg.MiseLowMark, target, curTotal)
-	cfg.GoModHighMark = scaleMark(cfg.GoModHighMark, target, curTotal)
-	cfg.GoModLowMark = scaleMark(cfg.GoModLowMark, target, curTotal)
+	cfg.GoModHighMark = scaleGoModMark(cfg.GoModHighMark, target, curTotal, ccGoModGlobalHighFloor)
+	cfg.GoModLowMark = scaleGoModMark(cfg.GoModLowMark, target, curTotal, ccGoModGlobalLowFloor)
 	return cfg
 }
 
