@@ -81,6 +81,7 @@ func applyPressureLimits(eff Config, crit bool) Config {
 	ages := []*time.Duration{
 		&eff.GoBuildMaxAge, &eff.ArtifactMaxAge, &eff.StaleMaxAge,
 		&eff.GraphMaxAge, &eff.ToolMaxAge, &eff.GoPathMaxAge,
+		&eff.BunMaxAge, &eff.BunGraceAge,
 		&eff.NodeDepsDirMaxAge, &eff.NodeDepsLockAge,
 	}
 	for _, d := range ages {

@@ -14,12 +14,14 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
@@ -1004,6 +1006,296 @@ func TestPostgresWALLogReasonsRecoverWithoutPromAndDropDeletedClusters(t *testin
 		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
 			map[string]string{"namespace": "db", "cluster": "prom-pg", "reason": "archiver_failing"}); ok {
 			t.Fatal("deleted cluster prom-pg gauge leaked")
+		}
+	})
+}
+
+func TestPostgresWALVolumePressureHostpathVsDedicatedAndBacklog(t *testing.T) {
+	cleanup := func() {
+		postgresWALUnhealthyGauge.DeleteLabelValues("cnpg-db", "cnpg-shared-pg", "wal_volume_pressure")
+		postgresWALUnhealthyGauge.DeleteLabelValues("cnpg-db", "cnpg-shared-pg", "archiver_failing")
+	}
+
+	mkPodAndPVC := func(scName string) (*corev1.Pod, *corev1.PersistentVolumeClaim) {
+		pod := pgPod("cnpg-db", "cnpg-shared-pg-1", "cnpg-shared-pg")
+		pod.Spec.Volumes = []corev1.Volume{{
+			Name: "pgdata",
+			VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+					ClaimName: "cnpg-shared-pg-1",
+				},
+			},
+		}}
+		pvc := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "cnpg-db",
+				Name:      "cnpg-shared-pg-1",
+			},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				StorageClassName: ptr.To(scName),
+			},
+		}
+		return pod, pvc
+	}
+
+	t.Run("openebs-hostpath_over_60pct_healthy_archiver_passes", func(t *testing.T) {
+		cleanup()
+		t.Cleanup(cleanup)
+		srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			if strings.Contains(query, "kubelet_volume_stats") {
+				return []probetest.PromTestSample{{
+					Labels: map[string]string{
+						"namespace":             "cnpg-db",
+						"persistentvolumeclaim": "cnpg-shared-pg-1",
+					},
+					Value: 0.73,
+				}}
+			}
+			return nil
+		})
+		pod, pvc := mkPodAndPVC("openebs-hostpath")
+		cs := fake.NewSimpleClientset(pod, pvc)
+		cs.PrependReactor("get", "pods", testutil.ProbeLogReactor("INFO archive ok\n", nil))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+
+		res := probetest.Drive(t, t.Context(), p, NewPostgresWALArchiveGuardCheck(p))
+		if !res.Pass {
+			t.Fatalf("healthy hostpath PVC >60%% must pass without false wal_volume_pressure: %+v", res)
+		}
+		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
+			map[string]string{"namespace": "cnpg-db", "cluster": "cnpg-shared-pg", "reason": "wal_volume_pressure"}); ok {
+			t.Fatal("wal_volume_pressure gauge emitted for healthy openebs-hostpath PVC")
+		}
+	})
+
+	t.Run("custom_sc_openebs_local_provisioner_over_60pct_healthy_passes", func(t *testing.T) {
+		cleanup()
+		t.Cleanup(cleanup)
+		srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			if strings.Contains(query, "kubelet_volume_stats") {
+				return []probetest.PromTestSample{{
+					Labels: map[string]string{
+						"namespace":             "cnpg-db",
+						"persistentvolumeclaim": "cnpg-shared-pg-1",
+					},
+					Value: 0.78,
+				}}
+			}
+			return nil
+		})
+		pod, pvc := mkPodAndPVC("fast-local-hostpath")
+		sc := &storagev1.StorageClass{
+			ObjectMeta:  metav1.ObjectMeta{Name: "fast-local-hostpath"},
+			Provisioner: "openebs.io/local",
+		}
+		cs := fake.NewSimpleClientset(pod, pvc, sc)
+		cs.PrependReactor("get", "pods", testutil.ProbeLogReactor("INFO archive ok\n", nil))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+
+		res := probetest.Drive(t, t.Context(), p, NewPostgresWALArchiveGuardCheck(p))
+		if !res.Pass {
+			t.Fatalf("healthy custom openebs.io/local PVC >60%% must pass: %+v", res)
+		}
+	})
+
+	t.Run("openebs-hostpath_over_60pct_with_wal_ready_backlog_alerts", func(t *testing.T) {
+		cleanup()
+		t.Cleanup(cleanup)
+		srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			switch {
+			case strings.Contains(query, "kubelet_volume_stats"):
+				return []probetest.PromTestSample{{
+					Labels: map[string]string{
+						"namespace":             "cnpg-db",
+						"persistentvolumeclaim": "cnpg-shared-pg-1",
+					},
+					Value: 0.73,
+				}}
+			case strings.Contains(query, "wal_archive_status"):
+				return []probetest.PromTestSample{{
+					Labels: map[string]string{
+						"namespace": "cnpg-db",
+						"pod":       "cnpg-shared-pg-1",
+						"value":     "ready",
+					},
+					Value: 12,
+				}}
+			}
+			return nil
+		})
+		pod, pvc := mkPodAndPVC("openebs-hostpath")
+		cs := fake.NewSimpleClientset(pod, pvc)
+		cs.PrependReactor("get", "pods", testutil.ProbeLogReactor("INFO archive ok\n", nil))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+
+		res := probetest.Drive(t, t.Context(), p, NewPostgresWALArchiveGuardCheck(p))
+		if res.Pass {
+			t.Fatal("hostpath PVC >60% with WAL ready backlog must fail")
+		}
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
+			map[string]string{"namespace": "cnpg-db", "cluster": "cnpg-shared-pg", "reason": "wal_volume_pressure"}); !ok || v != 1 {
+			t.Fatalf("wal_volume_pressure gauge = %v,%v want 1,true", v, ok)
+		}
+	})
+
+	t.Run("openebs-hostpath_over_60pct_with_archiver_failing_alerts", func(t *testing.T) {
+		cleanup()
+		t.Cleanup(cleanup)
+		srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			switch {
+			case strings.Contains(query, "kubelet_volume_stats"):
+				return []probetest.PromTestSample{{
+					Labels: map[string]string{
+						"namespace":             "cnpg-db",
+						"persistentvolumeclaim": "cnpg-shared-pg-1",
+					},
+					Value: 0.73,
+				}}
+			case strings.Contains(query, "cnpg_pg_stat_archiver_failed_count"):
+				return []probetest.PromTestSample{{
+					Labels: map[string]string{
+						"namespace":    "cnpg-db",
+						"cnpg_cluster": "cnpg-shared-pg",
+					},
+					Value: 4,
+				}}
+			}
+			return nil
+		})
+		pod, pvc := mkPodAndPVC("openebs-hostpath")
+		cs := fake.NewSimpleClientset(pod, pvc)
+		cs.PrependReactor("get", "pods", testutil.ProbeLogReactor("INFO archive ok\n", nil))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+
+		res := probetest.Drive(t, t.Context(), p, NewPostgresWALArchiveGuardCheck(p))
+		if res.Pass {
+			t.Fatal("hostpath PVC >60% with archiver_failing must fail")
+		}
+		for _, reason := range []string{"archiver_failing", "wal_volume_pressure"} {
+			if v, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
+				map[string]string{"namespace": "cnpg-db", "cluster": "cnpg-shared-pg", "reason": reason}); !ok || v != 1 {
+				t.Fatalf("%s gauge = %v,%v want 1,true", reason, v, ok)
+			}
+		}
+	})
+
+	t.Run("dedicated_pvc_over_60pct_healthy_archiver_alerts", func(t *testing.T) {
+		cleanup()
+		t.Cleanup(cleanup)
+		srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			if strings.Contains(query, "kubelet_volume_stats") {
+				return []probetest.PromTestSample{{
+					Labels: map[string]string{
+						"namespace":             "cnpg-db",
+						"persistentvolumeclaim": "cnpg-shared-pg-1",
+					},
+					Value: 0.73,
+				}}
+			}
+			return nil
+		})
+		pod, pvc := mkPodAndPVC("ceph-block")
+		sc := &storagev1.StorageClass{
+			ObjectMeta:  metav1.ObjectMeta{Name: "ceph-block"},
+			Provisioner: "rbd.csi.ceph.com",
+		}
+		cs := fake.NewSimpleClientset(pod, pvc, sc)
+		cs.PrependReactor("get", "pods", testutil.ProbeLogReactor("INFO archive ok\n", nil))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+
+		res := probetest.Drive(t, t.Context(), p, NewPostgresWALArchiveGuardCheck(p))
+		if res.Pass {
+			t.Fatal("dedicated PVC >60% must still fire wal_volume_pressure")
+		}
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
+			map[string]string{"namespace": "cnpg-db", "cluster": "cnpg-shared-pg", "reason": "wal_volume_pressure"}); !ok || v != 1 {
+			t.Fatalf("wal_volume_pressure gauge = %v,%v want 1,true", v, ok)
+		}
+	})
+
+	t.Run("openebs-hostpath_over_60pct_wal_status_query_error_does_not_fabricate_and_carries_active", func(t *testing.T) {
+		cleanup()
+		t.Cleanup(cleanup)
+
+		var failWALStatus atomic.Bool
+		var walReadyCount atomic.Int64
+		failWALStatus.Store(true)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/v1/query" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = r.ParseForm()
+			q := r.FormValue("query")
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.Contains(q, "wal_archive_status"):
+				if failWALStatus.Load() {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				if walReadyCount.Load() > 0 {
+					_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"cnpg-db","pod":"cnpg-shared-pg-1","value":"ready"},"value":[1700000000,"8"]}]}}`))
+					return
+				}
+			case strings.Contains(q, "kubelet_volume_stats"):
+				_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"cnpg-db","persistentvolumeclaim":"cnpg-shared-pg-1"},"value":[1700000000,"0.73"]}]}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		pod, pvc := mkPodAndPVC("openebs-hostpath")
+		cs := fake.NewSimpleClientset(pod, pvc)
+		cs.PrependReactor("get", "pods", testutil.ProbeLogReactor("INFO archive ok\n", nil))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		chk := NewPostgresWALArchiveGuardCheck(p)
+
+		// Sweep 1: healthy cluster + 500 on wal_archive_status query must NOT fabricate wal_volume_pressure.
+		res1 := probetest.Drive(t, t.Context(), p, chk)
+		if !res1.Pass {
+			t.Fatalf("healthy hostpath PVC with wal_archive_status query error must not fabricate alert: %+v", res1)
+		}
+		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
+			map[string]string{"namespace": "cnpg-db", "cluster": "cnpg-shared-pg", "reason": "wal_volume_pressure"}); ok {
+			t.Fatal("fabricated wal_volume_pressure gauge on wal_archive_status query error")
+		}
+
+		// Sweep 2: wal_archive_status succeeds with backlog=8 -> emits wal_volume_pressure=1.
+		failWALStatus.Store(false)
+		walReadyCount.Store(8)
+		res2 := probetest.Drive(t, t.Context(), p, chk)
+		if res2.Pass {
+			t.Fatal("hostpath PVC >60% with WAL backlog=8 must fail")
+		}
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
+			map[string]string{"namespace": "cnpg-db", "cluster": "cnpg-shared-pg", "reason": "wal_volume_pressure"}); !ok || v != 1 {
+			t.Fatalf("wal_volume_pressure gauge = %v,%v want 1,true", v, ok)
+		}
+
+		// Sweep 3: transient 500 on wal_archive_status carries already-active wal_volume_pressure=1.
+		failWALStatus.Store(true)
+		res3 := probetest.Drive(t, t.Context(), p, chk)
+		if res3.Pass {
+			t.Fatal("active wal_volume_pressure must be carried during wal_archive_status query outage")
+		}
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
+			map[string]string{"namespace": "cnpg-db", "cluster": "cnpg-shared-pg", "reason": "wal_volume_pressure"}); !ok || v != 1 {
+			t.Fatalf("carried wal_volume_pressure gauge = %v,%v want 1,true", v, ok)
 		}
 	})
 }

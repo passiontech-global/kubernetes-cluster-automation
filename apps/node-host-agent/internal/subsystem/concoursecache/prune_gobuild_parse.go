@@ -259,10 +259,12 @@ func (p *Pruner) walkGoBuildDir(ctx context.Context, dirRoot *os.Root, bucket st
 	if graceAge <= 0 {
 		graceAge = ccGoBuildGraceAge
 	}
+	var visited int
 	_ = fs.WalkDir(dirRoot.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
 		}
+		heartbeatTick(ctx, &visited)
 		if err != nil {
 			log.Debug("go-build prune: unreadable entry skipped",
 				"path", rel, "error", err)

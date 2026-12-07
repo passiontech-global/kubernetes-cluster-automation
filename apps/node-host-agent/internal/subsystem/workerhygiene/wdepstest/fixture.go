@@ -87,6 +87,12 @@ type Fixture struct {
 	LinkDels    []string
 	LinkDelErrs map[string]error
 
+	// Calico netlink seams for wireguard.cali peer telemetry & main-table routes.
+	CalicoWGPeers       []netlinkx.WGPeer
+	CalicoWGErr         error
+	CalicoMainRoutes    []netlinkx.MainRoute
+	CalicoMainRoutesErr error
+
 	Probes             map[string]error  // url → error (nil = healthy)
 	Status             map[string]int    // url → canned HTTP status for probeHTTPStatus
 	Bearer             map[string]string // url → bearer token the probe carried
@@ -344,6 +350,12 @@ func (f *Fixture) Bind(d *wdeps.Deps) {
 	}
 	d.Cfg.Seams.Host.TCPTablesFn = func(int) (netlinkx.TCPCensus, error) {
 		return netlinkx.TCPCensus{}, nil
+	}
+	d.Cfg.Seams.Host.CalicoWGPeersFn = func(int, string) ([]netlinkx.WGPeer, error) {
+		return f.CalicoWGPeers, f.CalicoWGErr
+	}
+	d.Cfg.Seams.Host.CalicoMainRoutesFn = func(int) ([]netlinkx.MainRoute, error) {
+		return f.CalicoMainRoutes, f.CalicoMainRoutesErr
 	}
 	d.Cfg.Seams.Host.Clock.Set(func() time.Time { return f.Now })
 	// Zombie-peer seams: the wg dump exec is canned as an error (tests

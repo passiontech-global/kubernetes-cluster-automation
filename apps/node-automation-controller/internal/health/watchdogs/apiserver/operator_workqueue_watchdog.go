@@ -25,6 +25,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 // operatorWorkqueueCheck is the operator-workqueue-watchdog lease-holding zombie detector
@@ -42,6 +43,11 @@ type operatorWorkqueueCheck struct {
 	csiZeroProg     map[string]csiZeroProgTrack
 	csiObjFirstSeen state.FirstSeenLedger
 
+	fluxProgState   map[string]*fluxProgTrack
+	fluxProgEmitted state.GaugeLedger[string]
+	fluxProgDryRun  bool
+	apiHealthzFn    func(ctx context.Context) error
+
 	// gwClassCtlr caches GatewayClass name → spec.controllerName for
 	// ~a minute so the gateway-API ownership filter doesn't LIST the
 	// class set once per stuck object (serial sweep — unguarded).
@@ -53,8 +59,16 @@ type operatorWorkqueueCheck struct {
 // arm lazily on first use (gwClassCtlr stays lazily populated on
 // first resolve).
 func NewOperatorWorkqueueCheck(d *probefw.Deps) probefw.Check {
-	c := &operatorWorkqueueCheck{Deps: d}
-	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+	_, mc := newOperatorWorkqueueCheckWithSpec(d)
+	return mc
+}
+
+func newOperatorWorkqueueCheckWithSpec(d *probefw.Deps) (*operatorWorkqueueCheck, *probefw.ManagedCheck) {
+	c := &operatorWorkqueueCheck{
+		Deps:           d,
+		fluxProgDryRun: envx.Gate("OPERATOR_WATCHDOG_FLUX_PROGRESSING_DRY_RUN", false),
+	}
+	mc := probefw.NewManagedCheck(d, probefw.CheckSpec{
 		Name:          CheckNameOperatorWorkqueue,
 		Gauge:         operatorWorkqueueFrozenGauge,
 		Delete:        opFrozenFlipZero,
@@ -63,6 +77,7 @@ func NewOperatorWorkqueueCheck(d *probefw.Deps) probefw.Check {
 		JoinSep:       ", ",
 		Run:           c.run,
 	})
+	return c, mc
 }
 
 // operator-workqueue-watchdog — operator-workqueue-watchdog knobs. The signature-side
@@ -170,6 +185,10 @@ func (p *operatorWorkqueueCheck) run(ctx context.Context, sc *probefw.SweepConte
 	}
 
 	p.scanCSISidecarLeases(ctx, sc, now)
+
+	var fluxProgRep probefw.SweepReport
+	liveFluxObjs := p.scanFluxProgressingStuck(ctx, sc, &fluxProgRep)
+	fluxProgRep.Close(&p.fluxProgEmitted, fluxProgPruneAction(liveFluxObjs))
 
 	// Sweep-end gauge hygiene: every "operator/reason" tuple held at
 	// 1 last sweep that no operator re-emitted this sweep flips back

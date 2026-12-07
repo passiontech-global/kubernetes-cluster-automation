@@ -45,6 +45,8 @@ const (
 
 	gitopsMassPruneMinBaseline     = 10
 	appSetMassPruneMinBaseline     = 5
+	resourceSetMinDropObjects      = 15
+	resourceSetDropPercent         = 20
 	gitopsMassPruneDropPercent     = 40
 	gitopsMassPruneEventCooldown   = 30 * time.Minute
 	gitopsMassPruneSuspendCooldown = 30 * time.Minute
@@ -70,6 +72,11 @@ var (
 		Name: "node_automation_gitops_mass_prune_suspends_total",
 		Help: "Flux Kustomizations suspended by the opt-in GitOps mass-prune circuit breaker, by kind.",
 	}, []string{"kind"})
+
+	resourceSetDropGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_gitops_resourceset_inventory_drop",
+		Help: "1 while a Flux Operator ResourceSet inventory drops >20% and >=15 objects in a reconcile (alert-only).",
+	}, []string{"namespace", "name"})
 )
 
 func init() {
@@ -77,6 +84,7 @@ func init() {
 		gitopsMassPruneAlertGauge,
 		argoAppSetUnhealthyGauge,
 		gitopsMassPruneSuspendsTotal,
+		resourceSetDropGauge,
 	)
 }
 
@@ -86,6 +94,7 @@ type gitopsMassPruneGuardCheck struct {
 	prevInventory map[string]int
 	warmedUp      map[string]bool
 	appSetEmitted state.GaugeLedger[string]
+	rsetEmitted   state.GaugeLedger[string]
 	suspendHealed state.CooldownSet
 }
 
@@ -163,13 +172,15 @@ func (c *gitopsMassPruneGuardCheck) run(ctx context.Context, sc *probefw.SweepCo
 		c.warmedUp = map[string]bool{}
 	}
 
-	var appSetRep probefw.SweepReport
+	var appSetRep, rsetRep probefw.SweepReport
 	for _, src := range gitopsPruneSources {
 		c.scanSource(ctx, sc, src)
 	}
 	c.scanApplicationSets(ctx, sc, &appSetRep)
+	c.scanResourceSets(ctx, sc, &rsetRep)
 
 	appSetRep.Close(&c.appSetEmitted, argoAppSetUnhealthyGauge.DeleteLabelValues)
+	rsetRep.Close(&c.rsetEmitted, resourceSetDropGauge.DeleteLabelValues)
 	return sc.Finish()
 }
 
@@ -380,6 +391,111 @@ func (c *gitopsMassPruneGuardCheck) maybeSuspendKustomization(
 	log.Info("ACTION: suspended Flux Kustomization via mass-prune circuit breaker",
 		"object", ns+"/"+name)
 	return false
+}
+
+func (c *gitopsMassPruneGuardCheck) scanResourceSets(
+	ctx context.Context,
+	sc *probefw.SweepContext,
+	rsetRep *probefw.SweepReport,
+) {
+	log := sc.Log
+	items, err := c.AllUnstructured(ctx, k8smeta.GVRFluxResourceSet)
+	switch {
+	case kube.IsCRDAbsent(err):
+		c.resetKindBaseline("ResourceSet")
+		return
+	case apierrors.IsForbidden(err):
+		log.V(1).Info("WARN: resourceset list skipped (403)", "error", err)
+		rsetRep.CarryLedgerTo(&c.rsetEmitted, "resourceset list forbidden (403)", &sc.Report, nil)
+		return
+	case err != nil:
+		rsetRep.CarryLedgerTo(&c.rsetEmitted, "resourceset list error", &sc.Report, nil)
+		sc.Report.InfraErr(fmt.Errorf("list resourcesets: %w", err))
+		return
+	}
+
+	seenKeys := make(map[string]bool, len(items))
+	kindWarmed := c.warmedUp["ResourceSet"]
+
+	for i := range items {
+		u := &items[i]
+		if u.GetDeletionTimestamp() != nil {
+			continue
+		}
+		ns, name := u.GetNamespace(), u.GetName()
+		key := "ResourceSet/" + ns + "/" + name
+		seenKeys[key] = true
+
+		curr := 0
+		if entries, ok := k8smeta.NestedSlice(u.Object, "status", "inventory", "entries"); ok {
+			curr = len(entries)
+		}
+
+		prev, hasPrev := c.prevInventory[key]
+		if !kindWarmed || !hasPrev {
+			c.prevInventory[key] = curr
+			continue
+		}
+
+		drop := prev - curr
+		dropped := curr < prev &&
+			drop >= resourceSetMinDropObjects &&
+			drop*100 > resourceSetDropPercent*prev
+		expected := strings.EqualFold(
+			strings.TrimSpace(kube.EffectiveAnno(ctx, u, kube.AnnoMassPruneExpected)),
+			"true")
+		hasErr := hasActiveRenderOrSourceError(u)
+		anomaly := dropped && (!expected || hasErr)
+
+		if !anomaly {
+			c.prevInventory[key] = curr
+			continue
+		}
+
+		// Strictly alert-only for ResourceSet: NEVER auto-suspend or mutate.
+		// Retain pre-drop baseline while anomalous so GaugeLedger stays asserted.
+		detail := fmt.Sprintf("ResourceSet/%s/%s(prev=%d,curr=%d)", ns, name, prev, curr)
+		rsetRep.Emit(resourceSetDropGauge, key, []string{ns, name}, detail)
+		sc.Report.Find(detail)
+		c.emitResourceSetAnomalyEvent(ctx, sc, u, prev, curr)
+	}
+
+	c.warmedUp["ResourceSet"] = true
+	const prefix = "ResourceSet/"
+	for k := range c.prevInventory {
+		if strings.HasPrefix(k, prefix) && !seenKeys[k] {
+			delete(c.prevInventory, k)
+		}
+	}
+}
+
+func (c *gitopsMassPruneGuardCheck) emitResourceSetAnomalyEvent(
+	ctx context.Context,
+	sc *probefw.SweepContext,
+	u *unstructured.Unstructured,
+	prev, curr int,
+) {
+	now := sc.Now
+	ns, name := u.GetNamespace(), u.GetName()
+	ck := probefw.SelfHealKey(CheckNameGitOpsMassPruneGuard, "event/ResourceSet/"+ns+"/"+name)
+	evNS := cmp.Or(ns, "default")
+	sc.Events.Emit(ctx, ck, k8sevents.WarningEvent{
+		Name:      k8sevents.TruncatedEventName("mass-prune.resourceset."+ns+"."+name, "ResourceSet/"+ns+"/"+name, now),
+		Namespace: evNS,
+		Regarding: corev1.ObjectReference{
+			APIVersion: u.GetAPIVersion(),
+			Kind:       "ResourceSet",
+			Namespace:  ns,
+			Name:       name,
+			UID:        u.GetUID(),
+		},
+		Reason: gitopsMassPruneEventReason,
+		Note: fmt.Sprintf(
+			"ResourceSet inventory drop detected on %s/%s: tracked inventory dropped from %d to %d (>%d%% and >=%d objects; alert-only)",
+			ns, name, prev, curr, resourceSetDropPercent, resourceSetMinDropObjects),
+		ReportingInstance: cmp.Or(c.Name, CheckNameGitOpsMassPruneGuard),
+		Now:               now,
+	})
 }
 
 func hasActiveRenderOrSourceError(u *unstructured.Unstructured) bool {

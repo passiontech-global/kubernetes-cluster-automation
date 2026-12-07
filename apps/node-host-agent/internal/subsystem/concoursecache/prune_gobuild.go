@@ -13,6 +13,8 @@ import (
 	"path"
 	"slices"
 	"strings"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
 )
 
 // pruneGoBuild bounds every Go build cache under shared-cache: the
@@ -63,12 +65,13 @@ func (p *Pruner) pruneGoBuildRoot(ctx context.Context, scRoot *os.Root, cfg Conf
 		if err != nil {
 			continue
 		}
+		cycle.Heartbeat(ctx)
 		ds, ok := p.walkGoBuildDir(ctx, dirRoot, name, cfg, now, &globalCandidates, len(dirs), log)
 		dirs = append(dirs, ds)
-		p.reclaimSlab()
-		if !ok {
+		if !ok || ctx.Err() != nil {
 			return
 		}
+		p.reclaimSlab()
 		totalSz += ds.sz
 	}
 	if len(dirs) == 0 || ctx.Err() != nil {
@@ -81,6 +84,7 @@ func (p *Pruner) pruneGoBuildRoot(ctx context.Context, scRoot *os.Root, cfg Conf
 			return
 		}
 		batch := newDirFDBatch(ds.root, goBuildBatchDirLimit)
+		cycle.Heartbeat(ctx)
 		// Standard -a/-d ref-aware pruning: fast-path skips reading -a
 		// when this dir has no expired -d AND aggregate size is within cap.
 		if (ds.hasExpiredData || overAggregateCap) && len(ds.dataFiles) > 0 {
@@ -261,10 +265,12 @@ func (p *Pruner) pruneGoBuildRoot(ctx context.Context, scRoot *os.Root, cfg Conf
 			trimOrder = append(trimOrder, dirIdx)
 			return b
 		}
+		var trimmed int
 		for _, cand := range globalCandidates {
 			if ctx.Err() != nil || acc >= need {
 				break
 			}
+			heartbeatTick(ctx, &trimmed)
 			ds := dirs[cand.dirIdx]
 			acc += cand.cf.size
 			if err := batchFor(cand.dirIdx).unlink(cand.cf.path, 0); err == nil {

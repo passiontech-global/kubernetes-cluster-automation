@@ -47,6 +47,25 @@ func TestFenceHistoryParseFormatCap10(t *testing.T) {
 	}
 }
 
+func unknownNodeAt(name string, at time.Time) *corev1.Node {
+	n := testutil.Node(name, corev1.ConditionUnknown, nil)
+	n.Status.Conditions[0].LastTransitionTime = metav1.NewTime(at)
+	return n
+}
+
+func stuckTerminatingPodAt(ns, name, nodeName string, at time.Time) *corev1.Pod {
+	ts := metav1.NewTime(at)
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:         ns,
+			Name:              name,
+			DeletionTimestamp: &ts,
+			Finalizers:        []string{"test/stuck"},
+		},
+		Spec: corev1.PodSpec{NodeName: nodeName},
+	}
+}
+
 func TestDeadNodeSweeperFenceBreaker60mCap(t *testing.T) {
 	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 
@@ -71,11 +90,11 @@ func TestDeadNodeSweeperFenceBreaker60mCap(t *testing.T) {
 	}
 
 	// 1st fence at T=0 succeeds and records passiontech.dev/fence-history.
-	w1 := unknownNode("w1", 45*time.Minute)
+	w1 := unknownNodeAt("w1", now.Add(-45*time.Minute))
 	cs := fake.NewSimpleClientset(
 		w1,
 		testutil.Node("w-canary", corev1.ConditionTrue, nil),
-		stuckTerminatingPod("web", "web-0", "w1", 20*time.Minute),
+		stuckTerminatingPodAt("web", "web-0", "w1", now.Add(-20*time.Minute)),
 	)
 	s := deadNodeSweeperFor(cs, deadNodeDynFake(), func(_ context.Context, node string) (bool, error) {
 		return node == "w-canary", nil
@@ -112,7 +131,7 @@ func TestDeadNodeSweeperFenceBreaker60mCap(t *testing.T) {
 
 	// Node goes Unknown again at T+30m -> 2nd fence within 60m must trip breaker!
 	now = now.Add(15 * time.Minute)
-	n1.Status.Conditions = unknownNode("w1", 45*time.Minute).Status.Conditions
+	n1.Status.Conditions = unknownNodeAt("w1", now.Add(-45*time.Minute)).Status.Conditions
 	if _, err := cs.CoreV1().Nodes().UpdateStatus(t.Context(), n1, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -160,13 +179,13 @@ func TestDeadNodeSweeperFenceBreaker24hCapAndDryRun(t *testing.T) {
 			now.Add(-10 * time.Hour),
 			now.Add(-3 * time.Hour),
 		})
-		w1 := unknownNode("w1", 45*time.Minute)
+		w1 := unknownNodeAt("w1", now.Add(-45*time.Minute))
 		w1.Annotations = map[string]string{kube.AnnoFenceHistory: histJSON}
 
 		cs := fake.NewSimpleClientset(
 			w1,
 			testutil.Node("w-canary", corev1.ConditionTrue, nil),
-			stuckTerminatingPod("web", "web-0", "w1", 20*time.Minute),
+			stuckTerminatingPodAt("web", "web-0", "w1", now.Add(-20*time.Minute)),
 		)
 		s := deadNodeSweeperFor(cs, deadNodeDynFake(), func(_ context.Context, node string) (bool, error) {
 			return node == "w-canary", nil
@@ -192,13 +211,13 @@ func TestDeadNodeSweeperFenceBreaker24hCapAndDryRun(t *testing.T) {
 			now.Add(-26 * time.Hour),
 			now.Add(-90 * time.Minute),
 		})
-		w1 := unknownNode("w1", 45*time.Minute)
+		w1 := unknownNodeAt("w1", now.Add(-45*time.Minute))
 		w1.Annotations = map[string]string{kube.AnnoFenceHistory: histJSON}
 
 		cs := fake.NewSimpleClientset(
 			w1,
 			testutil.Node("w-canary", corev1.ConditionTrue, nil),
-			stuckTerminatingPod("web", "web-0", "w1", 20*time.Minute),
+			stuckTerminatingPodAt("web", "web-0", "w1", now.Add(-20*time.Minute)),
 		)
 		s := deadNodeSweeperFor(cs, deadNodeDynFake(), func(_ context.Context, node string) (bool, error) {
 			return node == "w-canary", nil
@@ -222,13 +241,13 @@ func TestDeadNodeSweeperFenceBreaker24hCapAndDryRun(t *testing.T) {
 		pol := heal.NewPolicy()
 		pol.ConfigureDryRun(true, nil)
 		histJSON, _ := formatFenceHistory([]time.Time{now.Add(-20 * time.Minute)})
-		w1 := unknownNode("w1", 45*time.Minute)
+		w1 := unknownNodeAt("w1", now.Add(-45*time.Minute))
 		w1.Annotations = map[string]string{kube.AnnoFenceHistory: histJSON}
 
 		cs := fake.NewSimpleClientset(
 			w1,
 			testutil.Node("w-canary", corev1.ConditionTrue, nil),
-			stuckTerminatingPod("web", "web-0", "w1", 20*time.Minute),
+			stuckTerminatingPodAt("web", "web-0", "w1", now.Add(-20*time.Minute)),
 		)
 		s := deadNodeSweeperFor(cs, deadNodeDynFake(), func(_ context.Context, node string) (bool, error) {
 			return node == "w-canary", nil

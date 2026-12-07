@@ -338,6 +338,22 @@ func calicoPod(name, uid string) *corev1.Pod {
 func TestCheckCalicoFelixRestartDeletesPod(t *testing.T) {
 	e := fixture(t)
 	pod := calicoPod("calico-node-abc12", "uid-cal")
+	peer := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "calico-node-peer2", Namespace: "kube-system", UID: types.UID("uid-cal-peer")},
+		Spec:       corev1.PodSpec{NodeName: "node-b"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{
+				Type:   corev1.PodReady,
+				Status: corev1.ConditionTrue,
+			}},
+		},
+	}
+	for _, seed := range []*corev1.Pod{pod, peer} {
+		if _, err := e.CS.CoreV1().Pods("kube-system").Create(context.Background(), seed, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// cali* ifaces so the calico gate opens; felix probe fails.
 	wdepstest.WriteFile(t, filepath.Join(e.SysNet, "cali00", "carrier"), "1\n")
 	e.Status[e.H.Cfg.Calico.FelixReadyURL] = 500
@@ -367,8 +383,10 @@ func TestCheckCalicoFelixRestartDeletesPod(t *testing.T) {
 		t.Fatal(err)
 	}
 	pods[0] = *calicoPod("calico-node-def34", "uid-cal2")
-	wdepstest.Check[*guards.CalicoCheck](e.H, wdeps.CheckCalico).Run(context.Background(), &wdeps.CycleEnv{
-		Pods: pods, APIOK: true, WorkerActive: true})
+	for i := 0; i < guards.CalicoFelixRestartFails; i++ {
+		wdepstest.Check[*guards.CalicoCheck](e.H, wdeps.CheckCalico).Run(context.Background(), &wdeps.CycleEnv{
+			Pods: pods, APIOK: true, WorkerActive: true})
+	}
 	if got := e.LogLines(t); !strings.Contains(got, "pod restart in cooldown") {
 		t.Fatalf("expected a cooldown line, got:\n%s", got)
 	}

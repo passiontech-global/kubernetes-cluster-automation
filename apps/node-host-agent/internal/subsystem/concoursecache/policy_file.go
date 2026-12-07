@@ -45,6 +45,7 @@ type policyBuckets struct {
 	Turbo            *policyCap      `yaml:"turbo" json:"turbo"`
 	NodeDeps         *policyNodeDeps `yaml:"node_deps" json:"node_deps"`
 	GoPath           *policyCapAge   `yaml:"go_path" json:"go_path"`
+	Bun              *policyCapAge   `yaml:"bun" json:"bun"`
 	CiTool           *policyCiTool   `yaml:"ci_tool" json:"ci_tool"`
 	CtrfLedgerMaxMiB *int64          `yaml:"ctrf_ledger_max_mib" json:"ctrf_ledger_max_mib"`
 }
@@ -331,6 +332,17 @@ func validatePolicyFile(pf *policyFile) error {
 			return err
 		}
 	}
+	if b.Bun != nil {
+		if err := requirePositiveInt64("buckets.bun.high_gib", b.Bun.HighGiB); err != nil {
+			return err
+		}
+		if err := requirePositiveInt64("buckets.bun.low_gib", b.Bun.LowGiB); err != nil {
+			return err
+		}
+		if err := requirePositiveDuration("buckets.bun.max_age", b.Bun.MaxAge, &b.Bun.maxAgeParsed); err != nil {
+			return err
+		}
+	}
 	if b.CiTool != nil {
 		if b.CiTool.KeepCount != nil && *b.CiTool.KeepCount <= 0 {
 			return fmt.Errorf("concourse-cache policy: buckets.ci_tool.keep_count must be > 0 (got %d)", *b.CiTool.KeepCount)
@@ -449,6 +461,12 @@ func applyPolicy(base Config, pf *policyFile, env envPolicyOverrides) Config {
 				applyCapPair(b.GoPath.HighGiB, b.GoPath.LowGiB, 30, &out.GoPathHighMark, &out.GoPathLowMark)
 				if b.GoPath.MaxAge != nil {
 					out.GoPathMaxAge = b.GoPath.maxAgeParsed
+				}
+			}
+			if b.Bun != nil {
+				applyCapPair(b.Bun.HighGiB, b.Bun.LowGiB, 30, &out.BunHighMark, &out.BunLowMark)
+				if b.Bun.MaxAge != nil {
+					out.BunMaxAge = b.Bun.maxAgeParsed
 				}
 			}
 			if b.CiTool != nil {

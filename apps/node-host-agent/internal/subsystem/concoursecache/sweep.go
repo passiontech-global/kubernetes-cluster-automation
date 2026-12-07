@@ -12,7 +12,13 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/concourse"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
 )
+
+func stepHeartbeat(ctx context.Context) bool {
+	cycle.Heartbeat(ctx)
+	return ctx.Err() != nil
+}
 
 func (p *Pruner) reclaimSlab() {
 	if p.cfg.reclaimSlabFn != nil {
@@ -88,9 +94,9 @@ func (p *Pruner) Sweep(ctx context.Context, openebsRoot string) error {
 	}
 	var concoursePVCs []concoursePVCRef
 	for _, e := range entries {
-		if err := ctx.Err(); err != nil {
+		if stepHeartbeat(ctx) {
 			p.cycles.WithLabelValues("abort").Inc()
-			return err
+			return ctx.Err()
 		}
 		if !e.IsDir() || e.Type()&fs.ModeSymlink != 0 || !pvcNameRe.MatchString(e.Name()) {
 			continue
@@ -136,6 +142,7 @@ func (p *Pruner) Sweep(ctx context.Context, openebsRoot string) error {
 				if bcCtx.Err() != nil {
 					break
 				}
+				cycle.Heartbeat(ctx)
 				pvcRoot, oerr := openSubRootNoSymlink(root, pvc.name)
 				if oerr != nil {
 					continue
@@ -308,6 +315,9 @@ func (p *Pruner) pruneSharedCacheRootWith(ctx context.Context, cfg Config, scRoo
 		defer func() { _ = prRoot.Close() }()
 	}
 	mainBytes, mainBuckets := p.prunePartitionBucketsRoot(ctx, scRoot, eff, doSlowScan, prErr == nil, log)
+	if stepHeartbeat(ctx) {
+		return 0
+	}
 
 	var prBytes uint64
 	var prBuckets map[string]uint64
@@ -316,7 +326,7 @@ func (p *Pruner) pruneSharedCacheRootWith(ctx context.Context, cfg Config, scRoo
 		enforcePermsRootWith(cfg, prRoot, prLog)
 		prBytes, prBuckets = p.prunePartitionBucketsRoot(ctx, prRoot, prPartitionLimits(eff), doSlowScan, false, prLog)
 	}
-	if !doSlowScan {
+	if !doSlowScan || stepHeartbeat(ctx) {
 		return 0
 	}
 
@@ -333,16 +343,16 @@ func (p *Pruner) pruneSharedCacheRootWith(ctx context.Context, cfg Config, scRoo
 		if !pressured {
 			highEff := applyPressureLimits(cfg, false)
 			mainBytes, mainBuckets = p.prunePartitionBucketsRoot(ctx, scRoot, highEff, true, prErr == nil, log)
-			if prErr == nil {
+			if prErr == nil && !stepHeartbeat(ctx) {
 				prLog := log.With("partition", "pr")
 				prBytes, prBuckets = p.prunePartitionBucketsRoot(ctx, prRoot, prPartitionLimits(highEff), true, false, prLog)
 			}
 			total = mainBytes + prBytes
 		}
-		if cfg.GlobalLowMark > 0 && int64(total) > cfg.GlobalLowMark && ctx.Err() == nil {
+		if cfg.GlobalLowMark > 0 && int64(total) > cfg.GlobalLowMark && !stepHeartbeat(ctx) {
 			targetEff := scaleMarksForTarget(applyPressureLimits(cfg, crit), total, uint64(cfg.GlobalLowMark))
 			mainBytes, mainBuckets = p.prunePartitionBucketsRoot(ctx, scRoot, targetEff, true, prErr == nil, log)
-			if prErr == nil {
+			if prErr == nil && !stepHeartbeat(ctx) {
 				prLog := log.With("partition", "pr")
 				prBytes, prBuckets = p.prunePartitionBucketsRoot(ctx, prRoot, prPartitionLimits(targetEff), true, false, prLog)
 			}

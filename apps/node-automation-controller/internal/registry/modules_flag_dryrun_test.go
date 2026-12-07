@@ -43,4 +43,17 @@ func TestResolveDryRunModules(t *testing.T) {
 			t.Fatal("expected error for unknown module")
 		}
 	})
+
+	t.Run("accepts sub-module dry-run key operator-workqueue-watchdog-flux-progressing", func(t *testing.T) {
+		sel, err := ResolveDryRunModules(DryRunSubmoduleFluxProgressing)
+		if err != nil {
+			t.Fatalf("ResolveDryRunModules(%q): %v", DryRunSubmoduleFluxProgressing, err)
+		}
+		if sel.All || !sel.Modules[DryRunSubmoduleFluxProgressing] {
+			t.Fatalf("unexpected selection %+v", sel)
+		}
+		if sel.Modules["operator-workqueue-watchdog"] {
+			t.Fatal("sub-module dry-run key must not force parent operator-workqueue-watchdog into dry-run")
+		}
+	})
 }

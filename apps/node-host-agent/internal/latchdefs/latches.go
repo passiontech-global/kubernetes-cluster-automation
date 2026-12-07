@@ -47,33 +47,35 @@ const LatchTouchMinInterval = 15 * time.Minute
 const (
 	// workerhygiene — the hygiene checks produce most of the
 	// latches in the dir.
-	LatchPodTeardownWedged      = "pod-teardown-wedged"      // 36
-	LatchKonnectivityIPMismatch = "konnectivity-ip-mismatch" // 30
-	LatchDNSResolvStale         = "dns-resolv-stale"         // 33
-	LatchKubeletRuntimeStall    = "kubelet-runtime-stall"    // 05
-	LatchKubeletWatchWedge      = "kubelet-watch-wedge"      // 06
-	LatchKubeletHealthzDown     = "kubelet-healthz-down"     // T15 remediate
-	LatchKubeletSyncloopDown    = "kubelet-syncloop-down"    // A4
-	LatchContainerdSockDown     = "containerd-sock-down"     // A4
-	LatchCiliumAgentDown        = "cilium-agent-down"        // 32
-	LatchCiliumInitStuck        = "cilium-init-stuck"        // 35
-	LatchCiliumIPAMExhausted    = "cilium-ipam-exhausted"    // 38
-	LatchCiliumEnvoyDown        = "cilium-envoy-down"        // B1
-	LatchCiliumEnvoyXDSReject   = "cilium-envoy-xds-reject"  // envoy-xds-lrp
-	LatchCiliumMTUDrift         = "cilium-mtu-drift"         // B4
-	LatchCiliumBPFMapPressure   = "cilium-bpf-map-pressure"  // mesh-net-guards
-	LatchCiliumWGPeerWipe       = "cilium-wg-peer-wipe"      // cilium-wg-peer-gc
-	LatchDiskBloat              = "disk-bloat"
-	LatchZombieStorm            = "zombie-storm" // A2
-	LatchDStateStorm            = "d-state-storm"
-	LatchSpegelMirrorDegraded   = "spegel-mirror-degraded" // spegel-mirror
-	LatchCalicoVethLeak         = "calico-veth-leak"       // calico-hygiene
-	LatchCalicoFelixDown        = "calico-felix-down"      // calico-hygiene
-	LatchPSIMemoryThrash        = "psi-memory-thrash"
-	LatchKernelSlabLeak         = "kernel-slab-leak"
-	LatchContainerdCorrupt      = "containerd-corrupt"    // meta-db-corruption
-	LatchCgroupDyingLeak        = "cgroup-dying-leak"     // cgroup-dying-reclaim
-	LatchSystemdSessionBloat    = "systemd-session-bloat" // systemd-session-hygiene
+	LatchPodTeardownWedged           = "pod-teardown-wedged"      // 36
+	LatchKonnectivityIPMismatch      = "konnectivity-ip-mismatch" // 30
+	LatchDNSResolvStale              = "dns-resolv-stale"         // 33
+	LatchKubeletRuntimeStall         = "kubelet-runtime-stall"    // 05
+	LatchKubeletWatchWedge           = "kubelet-watch-wedge"      // 06
+	LatchKubeletHealthzDown          = "kubelet-healthz-down"     // T15 remediate
+	LatchKubeletSyncloopDown         = "kubelet-syncloop-down"    // A4
+	LatchContainerdSockDown          = "containerd-sock-down"     // A4
+	LatchCiliumAgentDown             = "cilium-agent-down"        // 32
+	LatchCiliumInitStuck             = "cilium-init-stuck"        // 35
+	LatchCiliumIPAMExhausted         = "cilium-ipam-exhausted"    // 38
+	LatchCiliumEnvoyDown             = "cilium-envoy-down"        // B1
+	LatchCiliumEnvoyXDSReject        = "cilium-envoy-xds-reject"  // envoy-xds-lrp
+	LatchCiliumMTUDrift              = "cilium-mtu-drift"         // B4
+	LatchCiliumBPFMapPressure        = "cilium-bpf-map-pressure"  // mesh-net-guards
+	LatchCiliumWGPeerWipe            = "cilium-wg-peer-wipe"      // cilium-wg-peer-gc
+	LatchDiskBloat                   = "disk-bloat"
+	LatchZombieStorm                 = "zombie-storm" // A2
+	LatchDStateStorm                 = "d-state-storm"
+	LatchSpegelMirrorDegraded        = "spegel-mirror-degraded"          // spegel-mirror
+	LatchCalicoVethLeak              = "calico-veth-leak"                // calico-hygiene
+	LatchCalicoFelixDown             = "calico-felix-down"               // calico-hygiene
+	LatchCalicoWireGuardStalled      = "calico-wireguard-stalled"        // calico-hygiene
+	LatchCalicoCrossNodeRouteMissing = "calico-cross-node-route-missing" // calico-hygiene
+	LatchPSIMemoryThrash             = "psi-memory-thrash"
+	LatchKernelSlabLeak              = "kernel-slab-leak"
+	LatchContainerdCorrupt           = "containerd-corrupt"    // meta-db-corruption
+	LatchCgroupDyingLeak             = "cgroup-dying-leak"     // cgroup-dying-reclaim
+	LatchSystemdSessionBloat         = "systemd-session-bloat" // systemd-session-hygiene
 	// LatchSystemdUnresponsive is the PID1-frozen latch — the same
 	// check's is-system-running probe burned its whole budget with
 	// no answer (a SIGQUIT-frozen init stops servicing the manager
@@ -360,6 +362,8 @@ var LatchDefs = []LatchDef{
 	{Name: LatchSpegelMirrorDegraded, Owner: "workerhygiene"},
 	{Name: LatchCalicoVethLeak, Owner: "workerhygiene"},
 	{Name: LatchCalicoFelixDown, Owner: "workerhygiene"},
+	{Name: LatchCalicoWireGuardStalled, Owner: "workerhygiene"},
+	{Name: LatchCalicoCrossNodeRouteMissing, Owner: "workerhygiene"},
 	{Name: LatchPSIMemoryThrash, Owner: "workerhygiene"},
 	{Name: LatchKernelSlabLeak, Owner: "workerhygiene"},
 	{Name: LatchContainerdCorrupt, Owner: "workerhygiene"},

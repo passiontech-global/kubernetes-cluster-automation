@@ -214,6 +214,22 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		Name: "node_host_agent_cilium_kpr_stale_backend",
 		Help: "1 when Cilium KPR BPF service map contains a backend IP removed from a critical Service's Ready EndpointSlices (detect-only).",
 	}, []string{"namespace", "service"})
+	d.CalicoRouteStalledPods = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_workerhygiene_calico_route_stalled_pods",
+		Help: "Count of local non-hostNetwork Pods >=2m old with a PodIP missing a /32 cali* host route in the main routing table.",
+	})
+	d.CalicoWGPeerStalled = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_host_agent_calico_wg_peer_stalled",
+		Help: "1 when a Ready Kubernetes peer's wireguard.cali peer shows outbound traffic with zero RX and stale handshake across 3 sweeps.",
+	}, []string{"node", "peer"})
+	d.CalicoRouteStallActive = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_host_agent_calico_route_stall_active",
+		Help: "1 when Calico dataplane route stall is detected by (node, kind) where kind is local_host or cross_node_cidr.",
+	}, []string{"node", "kind"})
+	d.CalicoRestartLockDeferred = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "node_host_agent_calico_restart_lock_deferred_total",
+		Help: "Number of Calico self-healing restarts deferred because another node holds the cluster Lease or peer contention occurred.",
+	}, []string{"node"})
 
 	h := &Hygiene{Deps: d, envCell: &wdeps.CycleEnv{}}
 	if err := subframe.RegisterAll(reg,
@@ -223,7 +239,9 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		d.CSIGlobalMountStaleCount,
 		d.ContainerEphemeralBloatBytes, d.ContainerEphemeralBloatOffenders,
 		d.CgroupFrozenWedgedPods, d.PodCgroupPidsPressureRatio,
-		d.PodEmptyDirMemoryBytes, d.CiliumKPRStaleBackend); err != nil {
+		d.PodEmptyDirMemoryBytes, d.CiliumKPRStaleBackend,
+		d.CalicoRouteStalledPods, d.CalicoWGPeerStalled,
+		d.CalicoRouteStallActive, d.CalicoRestartLockDeferred); err != nil {
 		return nil, fmt.Errorf("register workerhygiene metrics: %w", err)
 	}
 	h.initChecks()

@@ -100,6 +100,10 @@ const (
 	ccGoPathHigh            = 2 << 30
 	ccGoPathLow             = 1 << 30
 	ccGoPathMaxAge          = 72 * time.Hour // -mtime +2
+	ccBunHigh               = 5 << 30
+	ccBunLow                = 3 << 30
+	ccBunMaxAge             = 15 * 24 * time.Hour // -mtime +14
+	ccBunGraceAge           = 15 * time.Minute
 	ccCiToolKeepCount       = 3
 	ccCiToolMinAge          = 60 * time.Minute
 	ccCtrfLedgerMaxBytes    = 8 << 20
@@ -168,6 +172,11 @@ type Config struct {
 	GoPathMaxAge   time.Duration // go -mtime +2 (72h)
 	GoPathHighMark int64         // du > 2GiB
 	GoPathLowMark  int64         // oldest files to <= 1GiB
+
+	BunMaxAge   time.Duration // bun -mtime +14 (15d)
+	BunGraceAge time.Duration // in-flight bun extract/install floor (default 15m)
+	BunHighMark int64         // du > 5GiB
+	BunLowMark  int64         // oldest pkgs/files to <= 3GiB
 
 	CiToolKeepCount int           // keep latest N ci-tool-* binaries (default 3)
 	CiToolMinAge    time.Duration // min age before pruning excess ci-tool-* (default 60m)
@@ -260,6 +269,7 @@ func (c *Config) capPairs() []capPair {
 		{&c.BuildHighMark, &c.BuildLowMark, ccBuildHigh, ccBuildLow, true},
 		{&c.TurboHighMark, &c.TurboLowMark, ccTurboHigh, ccTurboLow, true},
 		{&c.GoPathHighMark, &c.GoPathLowMark, ccGoPathHigh, ccGoPathLow, true},
+		{&c.BunHighMark, &c.BunLowMark, ccBunHigh, ccBunLow, true},
 		{&c.NodeDepsHighMark, &c.NodeDepsLowMark, ccNodeDepsHi, ccNodeDepsLow, true},
 		{&c.NodeDepsManifestsHighMark, &c.NodeDepsManifestsLowMark, ccNodeDepsManifestsHigh, ccNodeDepsManifestsLow, true},
 		{&c.NodeDepsOverlaysHighMark, &c.NodeDepsOverlaysLowMark, ccNodeDepsOverlaysHigh, ccNodeDepsOverlaysLow, true},
@@ -313,6 +323,12 @@ func (c *Config) applyDefaults() {
 	}
 	if c.GoPathMaxAge <= 0 {
 		c.GoPathMaxAge = ccGoPathMaxAge
+	}
+	if c.BunMaxAge <= 0 {
+		c.BunMaxAge = ccBunMaxAge
+	}
+	if c.BunGraceAge <= 0 {
+		c.BunGraceAge = ccBunGraceAge
 	}
 	if c.CiToolKeepCount <= 0 {
 		c.CiToolKeepCount = ccCiToolKeepCount

@@ -409,6 +409,7 @@ func (c *HCPGuardianCheck) scanHCPLogs(
 	unhealthyEmitted *state.GaugeLedger[string],
 	emitter *k8sevents.EventEmitter,
 ) {
+	c.ensureKonnState()
 	pods := make([]*corev1.Pod, len(targets))
 	for i, t := range targets {
 		pods[i] = t.pod
@@ -500,6 +501,15 @@ func (c *HCPGuardianCheck) scanHCPLogs(
 			key := tgt.clusterKey + "/" + tgt.pod.Name + "/" + reason
 			detail := fmt.Sprintf("pod %s/%s log signature %s: %s",
 				tgt.pod.Namespace, tgt.pod.Name, reason, m.line)
+			if reason == reasonKonnDupBackend {
+				obsTS := m.ts
+				if !m.hasTS || obsTS.IsZero() {
+					obsTS = now
+				}
+				if prev, ok := c.konnRemovedLogAt[tgt.pod.UID]; !ok || obsTS.After(prev) {
+					c.konnRemovedLogAt[tgt.pod.UID] = obsTS
+				}
+			}
 			unhealthyRep.Emit(hcpUnhealthyGauge, key, []string{tgt.clusterKey, tgt.pod.Name, reason}, detail)
 			emitter.Emit(ctx, key, k8sevents.WarningEvent{
 				Namespace: tgt.pod.Namespace,
@@ -528,6 +538,11 @@ func matchHCPLogLine(line string) string {
 		strings.Contains(lower, "kine_ttl"),
 		strings.Contains(lower, "required revision has been compacted"):
 		return reasonKineTTL
+	case strings.Contains(lower, "removed connection that is not the first connection"):
+		return reasonKonnDupBackend
+	case strings.Contains(lower, "dial cancelled (dial_cls) by frontend") &&
+		strings.Contains(lower, `dialduration="30.`):
+		return reasonKonnDialCancelled
 	default:
 		return ""
 	}

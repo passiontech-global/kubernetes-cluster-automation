@@ -2,7 +2,10 @@
 // reader and the !linux stub (netlinkx_other.go).
 package netlinkx
 
-import "net"
+import (
+	"net"
+	"time"
+)
 
 // ConnectedUDPSocket is one connected UDP socket returned by DumpConnectedUDP.
 type ConnectedUDPSocket struct {
@@ -75,4 +78,29 @@ type TCPCensus struct {
 	PerTuple         map[string]int
 	ListenPorts      map[uint16]bool
 	OutboundPerTuple map[string]int
+}
+
+// WGPeer is one peer returned by a read-only WireGuard generic-netlink
+// dump (WG_CMD_GET_DEVICE) inside the target network namespace.
+type WGPeer struct {
+	PublicKey           string
+	Endpoint            string
+	AllowedIPs          []net.IPNet
+	LastHandshake       time.Time
+	RxBytes             uint64
+	TxBytes             uint64
+	PersistentKeepalive uint16
+}
+
+// MainRoute is one read-only IPv4 RTN_UNICAST route entry resolved with
+// its outgoing interface name and routing table ID (from RT_TABLE_MAIN or
+// non-reserved tables carrying dev wireguard.cali, excluding lo and all
+// other kernel reserved tables).
+type MainRoute struct {
+	Dst   net.IPNet
+	Dev   string
+	Via   net.IP
+	Src   net.IP
+	Proto int
+	Table int
 }

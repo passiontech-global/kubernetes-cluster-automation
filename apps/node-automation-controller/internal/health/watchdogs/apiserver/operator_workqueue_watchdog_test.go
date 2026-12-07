@@ -48,16 +48,7 @@ func (h *opWorkqueueTestHarness) Emitted() *state.GaugeLedger[string] {
 }
 
 func newOpWorkqueueTestHarness(d *probefw.Deps) *opWorkqueueTestHarness {
-	c := &operatorWorkqueueCheck{Deps: d}
-	mc := probefw.NewManagedCheck(d, probefw.CheckSpec{
-		Name:          CheckNameOperatorWorkqueue,
-		Gauge:         operatorWorkqueueFrozenGauge,
-		Delete:        opFrozenFlipZero,
-		EventCooldown: csiEventCooldown,
-		WhyPrefix:     "operator lease renews but target CRs unreconciled: ",
-		JoinSep:       ", ",
-		Run:           c.run,
-	})
+	c, mc := newOperatorWorkqueueCheckWithSpec(d)
 	return &opWorkqueueTestHarness{operatorWorkqueueCheck: c, mc: mc}
 }
 

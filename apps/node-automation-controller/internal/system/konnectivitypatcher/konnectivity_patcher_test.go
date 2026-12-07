@@ -96,7 +96,11 @@ func TestKonnectivityDrifted(t *testing.T) {
 			konnectivityDS("system-node-critical", "10m", "32Mi"), true},
 		{"requests memory wrong only",
 			konnectivityDS("system-node-critical", "25m", "64Mi"), true},
-		{"fully pinned", konnectivityDS("system-node-critical", "25m", "32Mi"), false},
+		{"fully pinned", func() *appsv1.DaemonSet {
+			ds := konnectivityDS("system-node-critical", "25m", "32Mi")
+			ds.Spec.Template.Spec.Containers[0].Args = []string{"--keepalive-time=45s"}
+			return ds
+		}(), false},
 		{"missing konnectivity-agent container", func() *appsv1.DaemonSet {
 			ds := konnectivityDS("system-node-critical", "25m", "32Mi")
 			ds.Spec.Template.Spec.Containers = nil
@@ -112,8 +116,9 @@ func TestKonnectivityDrifted(t *testing.T) {
 }
 
 func TestKonnectivityPatcherNoOpWhenCorrect(t *testing.T) {
-	cs := fake.NewSimpleClientset(
-		konnectivityDS("system-node-critical", "25m", "32Mi"))
+	ds := konnectivityDS("system-node-critical", "25m", "32Mi")
+	ds.Spec.Template.Spec.Containers[0].Args = []string{"--keepalive-time=45s"}
+	cs := fake.NewSimpleClientset(ds)
 	var patched bool
 	forbidDSPatch(cs, &patched)
 

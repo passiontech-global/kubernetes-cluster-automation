@@ -46,7 +46,6 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 type hcpGuardianTestHarness struct {
@@ -59,35 +58,7 @@ func (h *hcpGuardianTestHarness) Run(ctx context.Context) probefw.Result {
 }
 
 func newHCPGuardianTestHarness(d *probefw.Deps) *hcpGuardianTestHarness {
-	nsCSV := envx.Getenv("NODE_AUTOMATION_K0SMOTRON_HCP_NAMESPACES", "")
-	nsSet := envx.ParseCommaSet(nsCSV)
-	logEnabled := envx.Gate("NODE_AUTOMATION_K0SMOTRON_HCP_LOG_TAIL_ENABLED", true)
-	wedgeCycles := envx.GetenvIntMin("NODE_AUTOMATION_K0SMOTRON_HCP_WEDGE_CYCLES", defaultWedgeCycles, 1)
-	healCooldown := envx.GetenvDuration("NODE_AUTOMATION_K0SMOTRON_HCP_HEAL_COOLDOWN", defaultHealCooldown)
-	pkiDays := envx.GetenvIntMin("NODE_AUTOMATION_K0SMOTRON_HCP_PKI_WARN_DAYS", defaultPKIWarnDays, 1)
-	stallMinAge := envx.GetenvDuration("NODE_AUTOMATION_K0SMOTRON_HCP_STALL_MIN_AGE", defaultStallMinAge)
-
-	c := &HCPGuardianCheck{
-		Deps:             d,
-		targetNamespaces: nsSet,
-		logTailEnabled:   logEnabled,
-		wedgeCycles:      wedgeCycles,
-		healCooldown:     healCooldown,
-		pkiWarnWindow:    time.Duration(pkiDays) * 24 * time.Hour,
-		stallMinAge:      stallMinAge,
-		probeStates:      map[string]*hcpPodProbeState{},
-		logCursor:        map[types.UID]time.Time{},
-		clusterClient:    map[string]cachedClusterClient{},
-	}
-	mc := probefw.NewManagedCheck(d, probefw.CheckSpec{
-		Name:          CheckNameHCPGuardian,
-		Gauge:         hcpUnhealthyGauge,
-		WhyPrefix:     CheckNameHCPGuardian + ": ",
-		JoinSep:       "; ",
-		EventCooldown: hcpEventCooldown,
-		EventMaxSweep: hcpMaxEventsSweep,
-		Run:           c.run,
-	})
+	c, mc := newHCPGuardianCheckWithSpec(d)
 	return &hcpGuardianTestHarness{HCPGuardianCheck: c, mc: mc}
 }
 

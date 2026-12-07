@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
 )
 
 func (p *Pruner) recordAgePrune(bucket string, n, failed int, bytes int64, lastErr error, log *slog.Logger) {
@@ -75,10 +77,12 @@ func (p *Pruner) deleteOldFilesRoot(ctx context.Context, dirRoot *os.Root, bucke
 	var surviving uint64
 	var lastErr error
 	var dirs []dirBlockInfo
+	var visited int
 	_ = fs.WalkDir(dirRoot.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
 		}
+		heartbeatTick(ctx, &visited)
 		if err != nil {
 			log.Debug("age prune: unreadable entry skipped",
 				"bucket", bucket, "path", rel, "error", err)
@@ -254,6 +258,7 @@ func (p *Pruner) trimTopLevelDirsRoot(ctx context.Context, dirRoot *os.Root, buc
 		if ctx.Err() != nil || freed >= need {
 			break
 		}
+		cycle.Heartbeat(ctx)
 		dsz := int64(perDir[d.path])
 		err := dirRoot.RemoveAll(d.path)
 		if writable && err != nil {
@@ -347,11 +352,13 @@ func (p *Pruner) pruneAndCapSharedTopLevelDirsRoot(ctx context.Context, scRoot *
 		var ageDeleted, ageFailed int
 		var ageFreed int64
 		var ageErr error
+		var visited int
 
 		_ = fs.WalkDir(dirRoot.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 			if cerr := ctx.Err(); cerr != nil {
 				return cerr
 			}
+			heartbeatTick(ctx, &visited)
 			if err != nil {
 				log.Debug("age prune: unreadable entry skipped",
 					"bucket", bucket, "path", rel, "error", err)
