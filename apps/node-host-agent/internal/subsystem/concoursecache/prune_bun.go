@@ -301,6 +301,55 @@ func (p *Pruner) pruneBunxDirRoot(ctx context.Context, bunRoot *os.Root, dirName
 	return surviving, cands, deleted, freed
 }
 
+func collapseEmptyBunDirs(ctx context.Context, bunRoot *os.Root, emptyDirBlocks map[string]uint64, totalBytes *uint64) uint64 {
+	if len(emptyDirBlocks) == 0 || ctx.Err() != nil {
+		return 0
+	}
+	dirs := make([]string, 0, len(emptyDirBlocks))
+	for d := range emptyDirBlocks {
+		dirs = append(dirs, d)
+	}
+	slices.SortFunc(dirs, func(a, b string) int {
+		da, db := strings.Count(a, "/"), strings.Count(b, "/")
+		if c := cmp.Compare(db, da); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	var freed uint64
+	for _, d := range dirs {
+		if ctx.Err() != nil {
+			break
+		}
+		if unlinkRootNoFollow(bunRoot, d, unix.AT_REMOVEDIR) == nil {
+			blk := emptyDirBlocks[d]
+			subTotalBytes(totalBytes, blk)
+			freed += blk
+			delete(emptyDirBlocks, d)
+		}
+	}
+	return freed
+}
+
+func collapseEmptyBunAncestors(bunRoot *os.Root, symlinkRel string, emptyDirBlocks map[string]uint64) uint64 {
+	if symlinkRel == "" {
+		return 0
+	}
+	var freed uint64
+	for dir := path.Dir(symlinkRel); dir != "." && dir != ""; dir = path.Dir(dir) {
+		blk, ok := emptyDirBlocks[dir]
+		if !ok {
+			break
+		}
+		if unlinkRootNoFollow(bunRoot, dir, unix.AT_REMOVEDIR) != nil {
+			break
+		}
+		freed += blk
+		delete(emptyDirBlocks, dir)
+	}
+	return freed
+}
+
 func unlinkBunCompanionSymlink(bunRoot *os.Root, symlinkRel string) (freed uint64) {
 	if symlinkRel == "" {
 		return 0
@@ -640,6 +689,16 @@ func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, 
 		}
 	}
 
+	// Collapse empty parent directories emptied by age pruning or dangling
+	// symlinks before checking BunHighMark so ext4 directory blocks do not
+	// overcount live bytes entering LRU.
+	if collapsed := collapseEmptyBunDirs(ctx, bunRoot, emptyDirBlocks, &totalBytes); collapsed > 0 {
+		ageFreed += int64(collapsed)
+		if ageDeleted == 0 {
+			p.bytesFreed.Add(float64(collapsed))
+		}
+	}
+
 	if ageDeleted > 0 {
 		p.filesDeleted.WithLabelValues("bun").Add(float64(ageDeleted))
 		p.bytesFreed.Add(float64(ageFreed))
@@ -686,6 +745,7 @@ func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, 
 			if symBlocks := unlinkBunCompanionSymlink(bunRoot, cand.symlinkRel); symBlocks > 0 {
 				freedBytes += symBlocks
 			}
+			freedBytes += collapseEmptyBunAncestors(bunRoot, cand.symlinkRel, emptyDirBlocks)
 			acc += int64(freedBytes)
 			lruFreed += int64(freedBytes)
 			lruDeleted++
@@ -701,27 +761,8 @@ func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, 
 		}
 	}
 
-	// Collapse empty <pkg>/ and @scope/<pkg>/ -> @scope/ dirs deepest-first.
-	if len(emptyDirBlocks) > 0 && ctx.Err() == nil {
-		dirs := make([]string, 0, len(emptyDirBlocks))
-		for d := range emptyDirBlocks {
-			dirs = append(dirs, d)
-		}
-		slices.SortFunc(dirs, func(a, b string) int {
-			da, db := strings.Count(a, "/"), strings.Count(b, "/")
-			if c := cmp.Compare(db, da); c != 0 {
-				return c
-			}
-			return cmp.Compare(a, b)
-		})
-		for _, d := range dirs {
-			if ctx.Err() != nil {
-				break
-			}
-			if unlinkRootNoFollow(bunRoot, d, unix.AT_REMOVEDIR) == nil {
-				subTotalBytes(&totalBytes, emptyDirBlocks[d])
-			}
-		}
+	if collapsed := collapseEmptyBunDirs(ctx, bunRoot, emptyDirBlocks, &totalBytes); collapsed > 0 {
+		p.bytesFreed.Add(float64(collapsed))
 	}
 
 	return totalBytes, true

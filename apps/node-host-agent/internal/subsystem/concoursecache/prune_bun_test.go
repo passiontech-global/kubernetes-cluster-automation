@@ -118,15 +118,24 @@ func TestBunPrunerLayoutSymlinksTmpBunxRuntimeAndExt4DirAccounting(t *testing.T)
 	// Registry metadata *.npm file (old -> trimmed under cap).
 	oldNPM := ccFile(t, filepath.Join(bunDir, "01b3033f1e6a383a.npm"), 32*1024, 4*time.Hour)
 
-	// Compute dynamic ext4-safe cap that preserves newpkg, @acme/core, .tmp/inflight,
-	// .bunx-0/tool@latest, keepRuntime, while forcing eviction of the older entries.
-	keepSz := int64(diskUsage(context.Background(), newPkgDir)) +
-		int64(diskUsage(context.Background(), keepScopedPkg)) +
-		int64(diskUsage(context.Background(), filepath.Join(bunDir, ".tmp"))) +
-		int64(diskUsage(context.Background(), bunxActiveDir)) +
-		64*1024 + // keepRuntime
-		16*1024 // ext4 directory metadata slack (bun/, @acme/, newpkg/, .bunx-0/)
-	totalBefore := int64(diskUsage(context.Background(), bunDir))
+	// Sum exact disk usage (file blocks + directory/symlink blocks) of every
+	// surviving entry so the cap is invariant across tmpfs, btrfs, xfs, and ext4.
+	ctx := context.Background()
+	keepSz := ccEntryBytes(t, bunDir) +
+		int64(diskUsage(ctx, newPkgDir)) +
+		ccEntryBytes(t, filepath.Dir(newSym)) +
+		ccEntryBytes(t, newSym) +
+		ccEntryBytes(t, filepath.Join(bunDir, "@acme")) +
+		int64(diskUsage(ctx, keepScopedPkg)) +
+		ccEntryBytes(t, filepath.Dir(keepScopedSym)) +
+		ccEntryBytes(t, keepScopedSym) +
+		ccEntryBytes(t, filepath.Join(bunDir, ".tmp")) +
+		ccEntryBytes(t, tmpKeep) +
+		ccEntryBytes(t, filepath.Join(bunDir, ".bunx-0")) +
+		int64(diskUsage(ctx, bunxActiveDir)) +
+		ccEntryBytes(t, bunxActiveLock) +
+		ccEntryBytes(t, keepRuntime)
+	totalBefore := int64(diskUsage(ctx, bunDir))
 	if totalBefore <= keepSz {
 		t.Fatalf("test setup expected totalBefore (%d) > keepSz (%d)", totalBefore, keepSz)
 	}
@@ -225,6 +234,66 @@ func ccSymlinkPresent(t *testing.T, p string) {
 	if fi.Mode()&os.ModeSymlink == 0 {
 		t.Fatalf("%s is not a symlink", p)
 	}
+}
+
+func TestCollapseEmptyBunAncestorsAndDirsCreditsDirBlocks(t *testing.T) {
+	bunDir := t.TempDir()
+	for _, rel := range []string{
+		"oldpkg",
+		filepath.Join("@acme", "ui"),
+		filepath.Join("@acme", "core"),
+		filepath.Join("@dead", "pkg"),
+	} {
+		if err := os.MkdirAll(filepath.Join(bunDir, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ccFile(t, filepath.Join(bunDir, "@acme", "core", "2.0.0@@@1"), 0, time.Minute)
+
+	bunRoot, err := os.OpenRoot(bunDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = bunRoot.Close() }()
+
+	emptyDirBlocks := map[string]uint64{
+		"oldpkg":     4096,
+		"@acme/ui":   4096,
+		"@acme/core": 4096,
+		"@acme":      4096,
+		"@dead/pkg":  4096,
+		"@dead":      4096,
+	}
+
+	if freed := collapseEmptyBunAncestors(bunRoot, "oldpkg/1.0.0@@@1", emptyDirBlocks); freed != 4096 {
+		t.Fatalf("collapseEmptyBunAncestors(oldpkg) = %d, want 4096", freed)
+	}
+	ccMissing(t, filepath.Join(bunDir, "oldpkg"))
+
+	// @acme/ui collapses while @acme stays intact because @acme/core still has a file.
+	if freed := collapseEmptyBunAncestors(bunRoot, "@acme/ui/1.0.0@@@1", emptyDirBlocks); freed != 4096 {
+		t.Fatalf("collapseEmptyBunAncestors(@acme/ui) = %d, want 4096", freed)
+	}
+	ccMissing(t, filepath.Join(bunDir, "@acme", "ui"))
+	ccPresent(t, filepath.Join(bunDir, "@acme", "core"))
+
+	totalBytes := uint64(3 * 4096)
+	if freed := collapseEmptyBunDirs(context.Background(), bunRoot, emptyDirBlocks, &totalBytes); freed != 2*4096 {
+		t.Fatalf("collapseEmptyBunDirs(@dead) = %d, want %d", freed, 2*4096)
+	}
+	if totalBytes != 4096 {
+		t.Fatalf("totalBytes after collapse = %d, want 4096", totalBytes)
+	}
+	ccMissing(t, filepath.Join(bunDir, "@dead"))
+}
+
+func ccEntryBytes(t *testing.T, p string) int64 {
+	t.Helper()
+	fi, err := os.Lstat(p)
+	if err != nil {
+		t.Fatalf("Lstat(%s): %v", p, err)
+	}
+	return int64(entryBlocks(fi))
 }
 
 func ccSymlinkMissing(t *testing.T, p string) {
