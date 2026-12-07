@@ -12,6 +12,9 @@ package deadnodesweeper
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -22,6 +25,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
 const (
@@ -172,6 +176,12 @@ func (s *deadNodeSweeper) run(ctx context.Context) error {
 				carryStatefulSkip(nodeName)
 				log.Info("VETO: correlated fleet fault freezes heuristic node fencing",
 					"node", nodeName, "reason", vetoReason, "summary", vetoSummary)
+				var fb *httpx.ForensicBundle
+				if heal.ResolvePolicy(ctx, nil).EscalationEnabled() {
+					fb = heal.CaptureNodeForensics(ctx, s.cs, vetoReason, n, nodeName, now, map[string]string{
+						"correlated_veto": vetoSummary,
+					})
+				}
 				heal.Escalate(ctx, heal.EscalationEvent{
 					SourceModule:      s.queue,
 					Severity:          "critical",
@@ -180,6 +190,7 @@ func (s *deadNodeSweeper) run(ctx context.Context) error {
 					TargetName:        nodeName,
 					EvidenceSummary:   vetoSummary,
 					ManualRunbookHint: "Verify shared network/storage/zone infrastructure before fencing individual nodes",
+					Forensics:         fb,
 					Node:              n,
 				})
 				continue
@@ -207,6 +218,10 @@ func (s *deadNodeSweeper) run(ctx context.Context) error {
 						nodeName, nodeName)
 					log.Info("SKIP: dead node holds stateful volumes/pods without medik8s SNR CR — fail closed against split-brain",
 						"node", nodeName, "stuckPods", count)
+					var fb *httpx.ForensicBundle
+					if heal.ResolvePolicy(ctx, nil).EscalationEnabled() {
+						fb = s.captureStatefulBlockedForensics(ctx, n, nodeName, vaCache, podHolders[nodeName], count)
+					}
 					heal.Escalate(ctx, heal.EscalationEvent{
 						SourceModule:      s.queue,
 						Severity:          "critical",
@@ -215,6 +230,7 @@ func (s *deadNodeSweeper) run(ctx context.Context) error {
 						TargetName:        nodeName,
 						EvidenceSummary:   fmt.Sprintf("Dead node %s holds %d stuck stateful volume/pod attachment(s) without medik8s SNR CR; out-of-service taint blocked to prevent split-brain", nodeName, count),
 						ManualRunbookHint: fmt.Sprintf("Verify host %s is powered off out-of-band via BMC/Fencing before creating SelfNodeRemediation or tainting node out-of-service", nodeName),
+						Forensics:         fb,
 						Node:              n,
 					})
 					continue
@@ -262,4 +278,38 @@ func deadNodeCorrelatedVeto(corr probefw.FleetFaultReport, n *corev1.Node) (reas
 		return "correlated_zone_fault", corr.ZoneFaults[z].Evidence
 	}
 	return "", ""
+}
+
+func (s *deadNodeSweeper) captureStatefulBlockedForensics(
+	ctx context.Context,
+	node *corev1.Node,
+	nodeName string,
+	vac *volumeAttachmentCache,
+	sig *podHolderSignals,
+	stuckCount int,
+) *httpx.ForensicBundle {
+	var parts []string
+	parts = append(parts, fmt.Sprintf("stuck_terminating_pods=%d", stuckCount))
+	if attachments, err := s.volumeAttachments(ctx, vac); err == nil {
+		var vaNames []string
+		for i := range attachments {
+			if attachments[i].Spec.NodeName == nodeName {
+				vaNames = append(vaNames, attachments[i].Name)
+			}
+		}
+		if len(vaNames) > 0 {
+			slices.Sort(vaNames)
+			parts = append(parts, "volume_attachments="+strings.Join(vaNames, ","))
+		}
+	}
+	if sig != nil {
+		parts = append(parts, fmt.Sprintf("has_statefulset_pod=%t", sig.hasStatefulSetPod))
+		if len(sig.claimedPVCs) > 0 {
+			pvcs := slices.Sorted(maps.Keys(sig.claimedPVCs))
+			parts = append(parts, "claimed_pvcs="+strings.Join(pvcs, ","))
+		}
+	}
+	return heal.CaptureNodeForensics(ctx, s.cs, "unfenced_stateful_blocked", node, nodeName, s.now.Now(), map[string]string{
+		"stateful_holders": strings.Join(parts, "; "),
+	})
 }

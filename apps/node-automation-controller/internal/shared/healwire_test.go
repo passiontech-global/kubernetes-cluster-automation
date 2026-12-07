@@ -333,3 +333,105 @@ func TestWireDryRunSetsEscalationNodeReader(t *testing.T) {
 		t.Fatalf("expected secret redacted in wired node digest, got %q", ev.EvidenceSummary)
 	}
 }
+
+func TestWireTargetBreakerAndPartitionGuardAttachForensics(t *testing.T) {
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "w-trip"},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{
+				{Type: corev1.NodeReady, Status: corev1.ConditionFalse, Message: "kubelet down"},
+				{Type: corev1.NodeConditionType(nodecond.KernelDeadlock), Status: corev1.ConditionTrue, Message: "hung task token=ghp_1234567890abcdef12345678"},
+			},
+		},
+	}
+	w0 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "w0"}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}}
+	w1 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "w1"}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}}
+	warnEv := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Namespace: "default", Name: "w-trip-warn"},
+		InvolvedObject: corev1.ObjectReference{Kind: "Node", Name: "w-trip"},
+		Type:           corev1.EventTypeWarning,
+		Reason:         "KubeletDown",
+		Message:        "kubelet stopped posting Bearer supersecrettoken123",
+	}
+	cs := fake.NewSimpleClientset(node, w0, w1, warnEv)
+	testhelp.EmulateEventsV1Validation(cs)
+
+	var (
+		mu       sync.Mutex
+		received []heal.EscalationEvent
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var ev heal.EscalationEvent
+		_ = json.Unmarshal(body, &ev)
+		mu.Lock()
+		received = append(received, ev)
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	t.Cleanup(func() {
+		heal.ShutdownEscalation(context.Background())
+		_ = heal.ConfigureEscalation(heal.EscalationConfig{})
+		heal.ConfigureTargetBreaker(0, 0)
+		heal.ConfigurePartitionGuard(heal.PartitionGuardConfig{})
+		metrics.HealTargetCircuitBrokenTotal.DeleteLabelValues("kubelet-liveness-reaper", "w-trip")
+		metrics.HealPartitionGuardFrozen.Set(0)
+	})
+
+	if err := heal.ConfigureEscalation(heal.EscalationConfig{WebhookURL: srv.URL}); err != nil {
+		t.Fatalf("ConfigureEscalation: %v", err)
+	}
+	WireTargetBreaker(cs)
+	heal.ConfigurePartitionGuard(heal.DefaultPartitionGuardConfig())
+	WirePartitionGuard(cs, "node-ops")
+
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	for range heal.TargetBreakerLimit + 1 {
+		_, _ = heal.TryAcquireTarget("kubelet-liveness-reaper", "w-trip", now)
+	}
+
+	heal.ObserveClusterNodes([]corev1.Node{*w0, *w1}, now)
+	w0.Status.Conditions[0].Status = corev1.ConditionFalse
+	w1.Status.Conditions[0].Status = corev1.ConditionFalse
+	heal.ObserveClusterNodes([]corev1.Node{*w0, *w1}, now.Add(time.Minute))
+
+	heal.ShutdownEscalation(context.Background())
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != 2 {
+		t.Fatalf("expected 2 forensic escalations (breaker + partition), got %d (%+v)", len(received), received)
+	}
+
+	var sawBreaker, sawPartition bool
+	for _, ev := range received {
+		if ev.Forensics == nil || len(ev.Forensics.Snippets) == 0 {
+			t.Fatalf("expected non-empty Forensics bundle on %+v", ev)
+		}
+		for _, v := range ev.Forensics.Snippets {
+			if strings.Contains(v, "ghp_1234567890abcdef12345678") || strings.Contains(v, "supersecrettoken123") {
+				t.Fatalf("secret leaked in forensics: %q", v)
+			}
+		}
+		switch ev.GuardrailReason {
+		case heal.ReasonTargetNonConvergentCircuitOpen:
+			sawBreaker = true
+			if !strings.Contains(ev.Forensics.Snippets["breaker_trip"], "w-trip") {
+				t.Fatalf("expected breaker_trip snippet for w-trip, got %+v", ev.Forensics.Snippets)
+			}
+			if !strings.Contains(ev.Forensics.Snippets["warning_events"], "KubeletDown") {
+				t.Fatalf("expected warning_events snippet, got %+v", ev.Forensics.Snippets)
+			}
+		case "not_ready":
+			sawPartition = true
+			if !strings.Contains(ev.Forensics.Snippets["partition_summary"], "reason=not_ready") {
+				t.Fatalf("expected partition_summary snippet, got %+v", ev.Forensics.Snippets)
+			}
+		}
+	}
+	if !sawBreaker || !sawPartition {
+		t.Fatalf("missing expected escalations: sawBreaker=%v sawPartition=%v", sawBreaker, sawPartition)
+	}
+}

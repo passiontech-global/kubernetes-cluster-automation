@@ -182,6 +182,28 @@ func WireTargetBreaker(cs kubernetes.Interface) {
 		ledger.emit(module, target)
 		metrics.HealTargetCircuitBrokenTotal.WithLabelValues(module, target).Inc()
 		emitCircuitOpenEvent(cs, module, target, reason)
+		if heal.DefaultPolicy().EscalationEnabled() {
+			fb := heal.CaptureTargetBreakerForensics(context.Background(), cs, module, target, reason, time.Now())
+			targetKind := "Node"
+			targetNS := ""
+			targetName := target
+			if ns, name, ok := strings.Cut(target, "/"); ok && ns != "" && name != "" {
+				targetKind = "Workload"
+				targetNS = ns
+				targetName = name
+			}
+			heal.Escalate(context.Background(), heal.EscalationEvent{
+				SourceModule:      module,
+				Severity:          "warning",
+				GuardrailReason:   reason,
+				TargetKind:        targetKind,
+				TargetNamespace:   targetNS,
+				TargetName:        targetName,
+				EvidenceSummary:   fmt.Sprintf("%s target circuit breaker opened for %s (%s)", module, target, reason),
+				ManualRunbookHint: "Inspect target pod/node events and resolve underlying non-convergence before clearing breaker",
+				Forensics:         fb,
+			})
+		}
 	})
 	heal.SetTargetCircuitForgetHook(func(module, target string) {
 		ledger.forget(module, target,
@@ -253,6 +275,20 @@ func WirePartitionGuard(cs kubernetes.Interface, namespace string) {
 		metrics.HealPartitionGuardTripsTotal.WithLabelValues(sig.Reason).Inc()
 		ctrl.Log.WithName("heal").Info("WARN: cluster partition guard tripped — freezing destructive heals cluster-wide",
 			"reason", sig.Reason, "affected", sig.Affected, "total", sig.Total, "ratio", sig.Ratio)
+		if heal.DefaultPolicy().EscalationEnabled() {
+			fb := heal.CapturePartitionForensics(context.Background(), cs, sig, time.Now())
+			heal.Escalate(context.Background(), heal.EscalationEvent{
+				SourceModule:      "partition-guard",
+				Severity:          "critical",
+				GuardrailReason:   sig.Reason,
+				TargetKind:        "Cluster",
+				TargetNamespace:   namespace,
+				TargetName:        "cluster",
+				EvidenceSummary:   fmt.Sprintf("Cluster partition guard froze destructive heals (%s: %d/%d workers, %.0f%%)", sig.Reason, sig.Affected, sig.Total, sig.Ratio*100),
+				ManualRunbookHint: "Verify cluster network/control-plane/node health before resuming automated destructive heals",
+				Forensics:         fb,
+			})
+		}
 		if cs == nil {
 			return
 		}
