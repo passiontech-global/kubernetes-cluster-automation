@@ -526,10 +526,7 @@ func Run(ctx context.Context, spec AgentSpec, args []string, version string, std
 				}
 				return fmt.Errorf("timed out waiting for power %s (last=%s)", target, st)
 			}
-			sleepDur := time.Second
-			if rem <= time.Second {
-				sleepDur = rem - pollGrace
-			}
+			sleepDur := min(time.Second, rem-pollGrace)
 			t := time.NewTimer(sleepDur)
 			select {
 			case <-t.C:

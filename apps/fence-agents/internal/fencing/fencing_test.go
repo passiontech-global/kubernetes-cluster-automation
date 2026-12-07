@@ -383,3 +383,46 @@ func TestRegressionFA1AndFA2(t *testing.T) {
 		t.Fatalf("FA-2 expected ExitError on oversized stdin line, got code=%d", code)
 	}
 }
+
+type deadlineRecordingSession struct {
+	fakeSession
+	states      []PowerState
+	pollMargins []time.Duration
+}
+
+func (s *deadlineRecordingSession) GetPowerStatus(ctx context.Context, _ string) (PowerState, error) {
+	if dl, ok := ctx.Deadline(); ok {
+		s.pollMargins = append(s.pollMargins, time.Until(dl))
+	}
+	idx := len(s.pollMargins) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(s.states) {
+		idx = len(s.states) - 1
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return s.states[idx], nil
+}
+
+func TestWaitAndPollReservesPollGraceWhenRemainingInOneToOnePointTwoFiveSeconds(t *testing.T) {
+	// BUG-FA-1: with --power-timeout=1.1, first poll leaves ~1.1s remaining (in (1s, 1.25s]).
+	// waitAndPoll must sleep rem-pollGrace (~0.85s), NOT a full 1s, leaving ~250ms for final poll.
+	sess := &deadlineRecordingSession{
+		fakeSession: fakeSession{state: PowerOn},
+		states:      []PowerState{PowerOn, PowerOff},
+	}
+	var out, errBuf bytes.Buffer
+	code := Run(t.Context(), testSpec(sess), []string{
+		"--api-key=k", "--plug=n1", "-o", "off",
+		"--power-wait=0", "--power-timeout=1.1",
+	}, "v1.0.0", nil, &out, &errBuf)
+	if code != ExitOK || len(sess.pollMargins) != 2 {
+		t.Fatalf("got code=%d polls=%d margins=%v err=%q", code, len(sess.pollMargins), sess.pollMargins, errBuf.String())
+	}
+	if sess.pollMargins[1] < 150*time.Millisecond {
+		t.Fatalf("2nd poll margin = %v, want >= 150ms (pollGrace=250ms not reserved)", sess.pollMargins[1])
+	}
+}

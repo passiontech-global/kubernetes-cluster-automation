@@ -56,7 +56,7 @@ runs:
         if [ -n "$SCOPE" ]; then
           scope_prefix="moon-${RUNNER_OS}-${SCOPE}-"
         else
-          scope_prefix="moon-${RUNNER_OS}-"
+          scope_prefix="moon-${RUNNER_OS}-workspace-"
         fi
         key_prefix="${scope_prefix}${CONFIG_HASH}-"
         save_key="${key_prefix}run-${RUN_ID}-${RUN_ATTEMPT}"
