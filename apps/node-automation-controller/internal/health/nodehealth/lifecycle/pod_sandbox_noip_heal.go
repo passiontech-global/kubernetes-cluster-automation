@@ -37,11 +37,12 @@ import (
 )
 
 const (
-	podSandboxNoIPMinAge          = 4 * time.Minute
-	podSandboxNoIPHealCooldown    = 4 * time.Minute
-	podSandboxNoIPMaxHealsSweep   = 5
-	podSandboxNoIPEventReason     = "PodSandboxNoIPStuck"
-	podSandboxNoIPTermEventReason = "PodSandboxNoIPTerminatingStuck"
+	podSandboxNoIPMinAge           = 4 * time.Minute
+	podSandboxNoIPHealCooldown     = 4 * time.Minute
+	podSandboxNoIPMaxHealsSweep    = 5
+	podSandboxNoIPEventReason      = "PodSandboxNoIPStuck"
+	podSandboxNoIPTermEventReason  = "PodSandboxNoIPTerminatingStuck"
+	podSandboxNoIPVolumeMountGrace = 15 * time.Minute
 )
 
 type sandboxNoIPCandidates struct {
@@ -80,6 +81,27 @@ func (c *podTerminatingSigkillGuardCheck) reconcilePodSandboxNoIP(
 	liveFS := map[string]bool{}
 	var candidates []sandboxNoIPCandidates
 
+	var (
+		eventsLoaded bool
+		podEvents    map[string][]corev1.Event
+	)
+	getPodEvents := func(pod *corev1.Pod) []corev1.Event {
+		if !eventsLoaded {
+			eventsLoaded = true
+			if evs, err := c.AllEvents(ctx); err == nil {
+				podEvents = make(map[string][]corev1.Event, len(evs))
+				for _, ev := range evs {
+					if ev.InvolvedObject.Kind != "" && ev.InvolvedObject.Kind != "Pod" {
+						continue
+					}
+					key := ev.InvolvedObject.Namespace + "/" + ev.InvolvedObject.Name
+					podEvents[key] = append(podEvents[key], ev)
+				}
+			}
+		}
+		return podEvents[pod.Namespace+"/"+pod.Name]
+	}
+
 	for i := range pods {
 		pod := &pods[i]
 		if kube.IsPodDeleted(ctx, pod.UID) {
@@ -99,6 +121,12 @@ func (c *podTerminatingSigkillGuardCheck) reconcilePodSandboxNoIP(
 		if !ok {
 			continue
 		}
+		terminating := pod.DeletionTimestamp != nil && !pod.DeletionTimestamp.IsZero()
+		if !terminating && isVolumePermissionOrMountInProgress(now, pod, cond, pvcByKey, pvcVerified, getPodEvents) {
+			log.V(1).Info("SKIP sandbox-noip check: fsGroup volume permission/mount setup in progress",
+				"pod", pod.Namespace+"/"+pod.Name, "node", node.Name)
+			continue
+		}
 
 		fsKey := "sandbox-noip/" + pod.Namespace + "/" + pod.Name + "/" + string(pod.UID)
 		liveFS[fsKey] = true
@@ -110,7 +138,6 @@ func (c *podTerminatingSigkillGuardCheck) reconcilePodSandboxNoIP(
 			condAged = probefw.Persisted(&c.sandboxNoIPFirstSeen, fsKey, now, podSandboxNoIPMinAge, log)
 		}
 
-		terminating := pod.DeletionTimestamp != nil && !pod.DeletionTimestamp.IsZero()
 		if terminating {
 			pastGrace := now.Sub(pod.DeletionTimestamp.Time)
 			reqAge := now.Sub(deletionRequestedAt(pod))
@@ -370,4 +397,102 @@ func podHasPreStopHook(pod *corev1.Pod) bool {
 		}
 	}
 	return false
+}
+
+func isVolumePermissionOrMountInProgress(
+	now time.Time,
+	pod *corev1.Pod,
+	cond corev1.PodCondition,
+	pvcByKey map[string]*corev1.PersistentVolumeClaim,
+	pvcVerified bool,
+	getEvents func(*corev1.Pod) []corev1.Event,
+) bool {
+	if !podHasFSGroupWithBoundPVC(pod, pvcByKey, pvcVerified) {
+		return false
+	}
+	if podHasContainerProgressOrError(pod) {
+		return false
+	}
+	for _, ev := range getEvents(pod) {
+		if ev.InvolvedObject.UID != "" && pod.UID != "" && ev.InvolvedObject.UID != pod.UID {
+			continue
+		}
+		reason := strings.ToLower(ev.Reason)
+		if strings.Contains(reason, "volumepermissionchange") {
+			return true
+		}
+		if (reason == "successfulattachvolume" || reason == "successfulmountvolume" || strings.Contains(reason, "mountvolume")) &&
+			!hasExplicitCNIOrSandboxError(cond) {
+			evTime := sandboxEventTime(ev)
+			if evTime.IsZero() || now.Sub(evTime) <= podSandboxNoIPVolumeMountGrace {
+				return true
+			}
+		}
+	}
+	return !hasExplicitCNIOrSandboxError(cond) && podInitializedFalse(pod)
+}
+
+func podHasFSGroupWithBoundPVC(pod *corev1.Pod, pvcByKey map[string]*corev1.PersistentVolumeClaim, pvcVerified bool) bool {
+	if pod.Spec.SecurityContext == nil || pod.Spec.SecurityContext.FSGroup == nil {
+		return false
+	}
+	claims := kube.PodClaimedPVCs(pod)
+	if len(claims) == 0 {
+		return false
+	}
+	if !pvcVerified {
+		return true
+	}
+	for _, claim := range claims {
+		if pvc := pvcByKey[pod.Namespace+"/"+claim]; pvc != nil && pvc.Status.Phase == corev1.ClaimBound {
+			return true
+		}
+	}
+	return false
+}
+
+func hasExplicitCNIOrSandboxError(cond corev1.PodCondition) bool {
+	msg := strings.ToLower(strings.TrimSpace(cond.Message))
+	return strings.Contains(msg, "cni") ||
+		strings.Contains(msg, "network") ||
+		strings.Contains(msg, "sandbox has no ip") ||
+		strings.Contains(msg, "no ip address") ||
+		strings.Contains(msg, "failed to create pod sandbox")
+}
+
+func podInitializedFalse(pod *corev1.Pod) bool {
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodInitialized && c.Status == corev1.ConditionFalse {
+			return true
+		}
+	}
+	return false
+}
+
+func podHasContainerProgressOrError(pod *corev1.Pod) bool {
+	check := func(statuses []corev1.ContainerStatus) bool {
+		for _, cs := range statuses {
+			if cs.State.Running != nil || cs.State.Terminated != nil {
+				return true
+			}
+			if w := cs.State.Waiting; w != nil && w.Reason != "" && w.Reason != "PodInitializing" {
+				return true
+			}
+		}
+		return false
+	}
+	return check(pod.Status.InitContainerStatuses) || check(pod.Status.ContainerStatuses)
+}
+
+func sandboxEventTime(ev corev1.Event) time.Time {
+	if !ev.EventTime.IsZero() {
+		return ev.EventTime.Time
+	}
+	if !ev.LastTimestamp.IsZero() {
+		return ev.LastTimestamp.Time
+	}
+	if !ev.FirstTimestamp.IsZero() {
+		return ev.FirstTimestamp.Time
+	}
+	return ev.CreationTimestamp.Time
 }
