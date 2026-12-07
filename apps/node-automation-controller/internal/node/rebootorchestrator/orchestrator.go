@@ -322,6 +322,15 @@ func (o *Orchestrator) nodeEligible(ctx context.Context, n *corev1.Node, cpCount
 	if n == nil || kube.IsVirtualNode(n) {
 		return "", false
 	}
+	if !kube.NodeReady(n) || n.Spec.Unschedulable || strings.TrimSpace(n.Status.NodeInfo.BootID) == "" {
+		return "", false
+	}
+	if nodecond.EvaluateCoordAnnos(n.Annotations, now).Active {
+		return "", false
+	}
+	if ts, ok := kube.ParseAnnoTime(n.Annotations[nodecond.AnnoLocalRemediationUntil]); ok && ts.After(now) {
+		return "", false
+	}
 	if kube.IsControlPlane(n) {
 		if !o.cfg.AllowCP || !cpHealthy || cpCount < 3 {
 			return "", false
@@ -449,7 +458,7 @@ func (o *Orchestrator) selectAndStartEligible(
 
 	if err := o.cordonAndLockNode(ctx, live, StateLocked, trigger, now); err != nil {
 		// Release Lease on cordon failure so the cluster is not wedged.
-		o.releaseLeaseBestEffort(ctx, log, lease, now)
+		o.releaseLeaseBestEffort(ctx, log, lease, live, now)
 		return err
 	}
 	o.recordState(live.Name, StateDraining)
@@ -554,7 +563,7 @@ func (o *Orchestrator) updateLeaseState(
 	node *corev1.Node,
 	updates map[string]string,
 	now time.Time,
-) (*coordinationv1.Lease, error) {
+) (*coordinationv1.Lease, bool, error) {
 	updated := lease.DeepCopy()
 	if updated.Annotations == nil {
 		updated.Annotations = map[string]string{}
@@ -585,28 +594,46 @@ func (o *Orchestrator) updateLeaseState(
 		if apierrors.IsForbidden(err) {
 			log.Info("WARN: reboot-orchestrator Lease UPDATE forbidden (403 RBAC) — degrading gracefully",
 				"error", err)
-			return lease, nil
+			return lease, false, nil
 		}
-		return lease, err
+		return lease, false, err
 	}
 	if !executed {
-		return lease, nil
+		return lease, false, nil
 	}
-	return saved, nil
+	return saved, true, nil
 }
 
-func (o *Orchestrator) releaseLeaseBestEffort(ctx context.Context, log logr.Logger, lease *coordinationv1.Lease, now time.Time) {
+func (o *Orchestrator) renewLeaseIfNeeded(
+	ctx context.Context,
+	log logr.Logger,
+	lease *coordinationv1.Lease,
+	node *corev1.Node,
+	now time.Time,
+) error {
+	if lease.Spec.RenewTime != nil && now.Sub(lease.Spec.RenewTime.Time) < 5*time.Minute {
+		return nil
+	}
+	_, _, err := o.updateLeaseState(ctx, log, lease, node, nil, now)
+	return err
+}
+
+func (o *Orchestrator) releaseLeaseBestEffort(ctx context.Context, log logr.Logger, lease *coordinationv1.Lease, node *corev1.Node, now time.Time) {
 	if lease == nil {
 		return
 	}
+	var obj metav1.Object = lease
+	if node != nil {
+		obj = node
+	}
 	executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
 		CS:     o.cs,
-		Obj:    lease,
+		Obj:    obj,
 		Action: "reboot-orchestrator-release-lease",
 		Now:    now,
 		Policy: o.policy,
 	}, func(dctx context.Context) error {
-		return o.cs.CoordinationV1().Leases(o.cfg.LeaseNS).Delete(dctx, defaultLeaseName, metav1.DeleteOptions{})
+		return o.cs.CoordinationV1().Leases(o.cfg.LeaseNS).Delete(dctx, defaultLeaseName, kube.UIDDeleteOptions(lease.UID, ""))
 	})
 	if err != nil && !apierrors.IsNotFound(err) {
 		if apierrors.IsForbidden(err) {
@@ -692,7 +719,7 @@ func (o *Orchestrator) driveActiveLease(
 	live, err := o.cs.CoreV1().Nodes().Get(ctx, targetName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		log.Info("reboot-orchestrator target node vanished — releasing singleton Lease", "node", targetName)
-		o.releaseLeaseBestEffort(ctx, log, lease, now)
+		o.releaseLeaseBestEffort(ctx, log, lease, nil, now)
 		return nil
 	}
 	if err != nil {
@@ -714,22 +741,24 @@ func (o *Orchestrator) driveActiveLease(
 		if !safe {
 			log.Info("ABORT reboot-orchestrator pre-reboot: safety gate tripped",
 				"node", targetName, "state", st, "reason", why)
+			unschedulable := false
 			_, _ = o.patchNodeAnnos(ctx, live, "reboot-orchestrator-abort-clear-lock", map[string]any{
 				kube.AnnoRebootOrchestratorLock: nil,
 				kube.AnnoRebootRequestNonce:     nil,
 				kube.AnnoRebootRequestBootID:    nil,
-			}, nil, now)
-			o.releaseLeaseBestEffort(ctx, log, lease, now)
+			}, &unschedulable, now)
+			o.releaseLeaseBestEffort(ctx, log, lease, live, now)
 			return nil
 		}
 		if kube.IsControlPlane(live) {
 			cpCount, cpHealthy := controlPlaneHealthyQuorum(nodes)
 			if !o.cfg.AllowCP || !cpHealthy || cpCount < 3 {
 				log.Info("ABORT reboot-orchestrator: control-plane quorum/policy check failed", "node", targetName)
+				unschedulable := false
 				_, _ = o.patchNodeAnnos(ctx, live, "reboot-orchestrator-abort-cp", map[string]any{
 					kube.AnnoRebootOrchestratorLock: nil,
-				}, nil, now)
-				o.releaseLeaseBestEffort(ctx, log, lease, now)
+				}, &unschedulable, now)
+				o.releaseLeaseBestEffort(ctx, log, lease, live, now)
 				return nil
 			}
 		}
@@ -743,7 +772,7 @@ func (o *Orchestrator) driveActiveLease(
 
 	default:
 		log.Info("WARN: unknown reboot-orchestrator state — resetting Lease", "node", targetName, "state", st)
-		o.releaseLeaseBestEffort(ctx, log, lease, now)
+		o.releaseLeaseBestEffort(ctx, log, lease, live, now)
 		return nil
 	}
 }
@@ -789,7 +818,7 @@ func (o *Orchestrator) runDrainPass(
 	}
 
 	// Renew Lease timestamp so heartbeat stays fresh while draining.
-	if _, uerr := o.updateLeaseState(ctx, log, lease, node, map[string]string{
+	if _, _, uerr := o.updateLeaseState(ctx, log, lease, node, map[string]string{
 		leaseAnnoState: StateDraining,
 	}, now); uerr != nil {
 		return uerr
@@ -876,15 +905,16 @@ func (o *Orchestrator) abortDrainTimeout(
 		Node:              node,
 	})
 
+	unschedulable := false
 	if _, err := o.patchNodeAnnos(ctx, node, "reboot-orchestrator-abort-drain", map[string]any{
 		kube.AnnoRebootOrchestratorLock: nil,
 		kube.AnnoRebootRequestNonce:     nil,
 		kube.AnnoRebootRequestBootID:    nil,
-	}, nil, now); err != nil {
+	}, &unschedulable, now); err != nil {
 		log.Error(err, "failed clearing reboot-orchestrator lock on drain abort", "node", node.Name)
 		metrics.IncError(o.queue)
 	}
-	o.releaseLeaseBestEffort(ctx, log, lease, now)
+	o.releaseLeaseBestEffort(ctx, log, lease, node, now)
 	return nil
 }
 
@@ -904,6 +934,18 @@ func (o *Orchestrator) enterRebootingState(
 		bootID = node.Status.NodeInfo.BootID
 	}
 
+	_, leaseExecuted, uerr := o.updateLeaseState(ctx, log, lease, node, map[string]string{
+		leaseAnnoState:      StateRebooting,
+		leaseAnnoStateSince: now.UTC().Format(time.RFC3339),
+		leaseAnnoNonce:      nonce,
+		leaseAnnoBootID:     bootID,
+	}, now)
+	if uerr != nil {
+		return uerr
+	}
+	if !leaseExecuted {
+		return nil
+	}
 	executed, err := o.patchNodeAnnos(ctx, node, "reboot-orchestrator-stamp-nonce", map[string]any{
 		kube.AnnoRebootRequestNonce:  nonce,
 		kube.AnnoRebootRequestBootID: bootID,
@@ -913,14 +955,6 @@ func (o *Orchestrator) enterRebootingState(
 	}
 	if !executed {
 		return nil
-	}
-	if _, uerr := o.updateLeaseState(ctx, log, lease, node, map[string]string{
-		leaseAnnoState:      StateRebooting,
-		leaseAnnoStateSince: now.UTC().Format(time.RFC3339),
-		leaseAnnoNonce:      nonce,
-		leaseAnnoBootID:     bootID,
-	}, now); uerr != nil {
-		return uerr
 	}
 	o.recordState(node.Name, StateRebooting)
 	log.Info("reboot-orchestrator REBOOTING: stamped nonce-authenticated reboot request",
@@ -939,7 +973,7 @@ func (o *Orchestrator) runRebootingPass(
 	recordedBootID := lease.Annotations[leaseAnnoBootID]
 	curBootID := node.Status.NodeInfo.BootID
 
-	if curBootID != "" && curBootID != recordedBootID && kube.NodeReady(node) {
+	if recordedBootID != "" && curBootID != "" && curBootID != recordedBootID && kube.NodeReady(node) {
 		log.Info("reboot-orchestrator BootID changed + Ready=True -> SOAKING",
 			"node", node.Name, "prevBootID", recordedBootID, "newBootID", curBootID)
 		_, err := o.patchNodeAnnos(ctx, node, "reboot-orchestrator-clear-request-nonce", map[string]any{
@@ -953,7 +987,7 @@ func (o *Orchestrator) runRebootingPass(
 		if o.anyTriggerActive(node) == "" {
 			soakStart = now.UTC().Format(time.RFC3339)
 		}
-		updatedLease, uerr := o.updateLeaseState(ctx, log, lease, node, map[string]string{
+		updatedLease, executed, uerr := o.updateLeaseState(ctx, log, lease, node, map[string]string{
 			leaseAnnoState:       StateSoaking,
 			leaseAnnoStateSince:  now.UTC().Format(time.RFC3339),
 			leaseAnnoSoakStarted: soakStart,
@@ -961,6 +995,9 @@ func (o *Orchestrator) runRebootingPass(
 		}, now)
 		if uerr != nil {
 			return uerr
+		}
+		if !executed {
+			return nil
 		}
 		o.recordState(node.Name, StateSoaking)
 		_ = updatedLease
@@ -1002,9 +1039,10 @@ func (o *Orchestrator) runRebootingPass(
 			kube.AnnoLastRebootOrchestrated: now.UTC().Format(time.RFC3339),
 		}, nil, now)
 		o.nodeCooldowns.Stamp(node.Name, now)
-		o.releaseLeaseBestEffort(ctx, log, lease, now)
+		o.releaseLeaseBestEffort(ctx, log, lease, node, now)
+		return nil
 	}
-	return nil
+	return o.renewLeaseIfNeeded(ctx, log, lease, node, now)
 }
 
 func (o *Orchestrator) runSoakingPass(
@@ -1017,12 +1055,12 @@ func (o *Orchestrator) runSoakingPass(
 	o.setActiveGauge(node.Name, StateSoaking)
 	if !kube.NodeReady(node) {
 		if lease.Annotations[leaseAnnoSoakStarted] != "" {
-			_, err := o.updateLeaseState(ctx, log, lease, node, map[string]string{
+			_, _, err := o.updateLeaseState(ctx, log, lease, node, map[string]string{
 				leaseAnnoSoakStarted: "",
 			}, now)
 			return err
 		}
-		return nil
+		return o.renewLeaseIfNeeded(ctx, log, lease, node, now)
 	}
 	if activeCond := o.anyTriggerActive(node); activeCond != "" {
 		soakEntry := now
@@ -1059,34 +1097,34 @@ func (o *Orchestrator) runSoakingPass(
 				kube.AnnoLastRebootOrchestrated: now.UTC().Format(time.RFC3339),
 			}, nil, now)
 			o.nodeCooldowns.Stamp(node.Name, now)
-			o.releaseLeaseBestEffort(ctx, log, lease, now)
+			o.releaseLeaseBestEffort(ctx, log, lease, node, now)
 			return nil
 		}
 		if lease.Annotations[leaseAnnoSoakStarted] != "" {
-			_, err := o.updateLeaseState(ctx, log, lease, node, map[string]string{
+			_, _, err := o.updateLeaseState(ctx, log, lease, node, map[string]string{
 				leaseAnnoSoakStarted: "",
 			}, now)
 			return err
 		}
-		return nil
+		return o.renewLeaseIfNeeded(ctx, log, lease, node, now)
 	}
 
 	soakStartRaw := lease.Annotations[leaseAnnoSoakStarted]
 	if soakStartRaw == "" {
-		_, err := o.updateLeaseState(ctx, log, lease, node, map[string]string{
+		_, _, err := o.updateLeaseState(ctx, log, lease, node, map[string]string{
 			leaseAnnoSoakStarted: now.UTC().Format(time.RFC3339),
 		}, now)
 		return err
 	}
 	soakStart, err := time.Parse(time.RFC3339, soakStartRaw)
 	if err != nil {
-		_, uerr := o.updateLeaseState(ctx, log, lease, node, map[string]string{
+		_, _, uerr := o.updateLeaseState(ctx, log, lease, node, map[string]string{
 			leaseAnnoSoakStarted: now.UTC().Format(time.RFC3339),
 		}, now)
 		return uerr
 	}
 	if now.Sub(soakStart) < o.cfg.SoakDuration {
-		return nil
+		return o.renewLeaseIfNeeded(ctx, log, lease, node, now)
 	}
 
 	// SOAKING -> COMPLETE: uncordon, clear annotations, stamp cooldown, release Lease.
@@ -1105,7 +1143,7 @@ func (o *Orchestrator) runSoakingPass(
 	}
 	o.nodeCooldowns.Stamp(node.Name, now)
 	o.recordState(node.Name, StateComplete)
-	o.releaseLeaseBestEffort(ctx, log, lease, now)
+	o.releaseLeaseBestEffort(ctx, log, lease, node, now)
 	log.Info("reboot-orchestrator COMPLETE: post-reboot soak passed -> uncordoned & Lease released",
 		"node", node.Name, "bootID", node.Status.NodeInfo.BootID)
 	return nil

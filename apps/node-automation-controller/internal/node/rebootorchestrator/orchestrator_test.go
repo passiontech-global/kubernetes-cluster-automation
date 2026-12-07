@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -432,6 +433,9 @@ func TestRebootOrchestratorPDBDrainTimeoutAbortEscalatesAndReleasesLease(t *test
 	if _, ok := n1.Annotations[kube.AnnoRebootOrchestratorLock]; ok {
 		t.Fatal("expected lock annotation cleared on drain timeout abort")
 	}
+	if n1.Spec.Unschedulable {
+		t.Fatal("expected w1 uncordoned on pre-reboot drain timeout abort")
+	}
 
 	events, err := cs.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -619,4 +623,296 @@ func TestRebootOrchestratorExistingLeaseHolderResumesAndClearsStale(t *testing.T
 	if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected vanished holder Lease released, got err=%v", err)
 	}
+}
+
+func TestRebootOrchestratorPreRebootAbortsUncordonAndSoakAbortStaysCordoned(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+
+	t.Run("mid-drain safety gate abort uncordons node", func(t *testing.T) {
+		clk := &fakeClock{t: now}
+		safe := true
+		w1 := workerNode("w1", "boot-1", nodecond.NodeRebootRequired, 5*time.Minute, now)
+		appPod := podOnNode("apps", "web-0", "w1", false)
+		cs := fake.NewSimpleClientset(w1, appPod)
+		cs.PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if ca, ok := a.(ktesting.CreateAction); ok && ca.GetSubresource() == "eviction" {
+				return true, nil, apierrors.NewTooManyRequests("pdb", 0)
+			}
+			return false, nil, nil
+		})
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{
+			StatefulDrainSafe: func() bool { return safe },
+		})
+		if err := o.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !testutil.GetNode(t, cs, "w1").Spec.Unschedulable {
+			t.Fatal("expected w1 cordoned in DRAINING")
+		}
+
+		safe = false
+		clk.Advance(time.Minute)
+		if err := o.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		got := testutil.GetNode(t, cs, "w1")
+		if got.Spec.Unschedulable {
+			t.Fatal("expected w1 uncordoned after mid-drain safety gate abort")
+		}
+		if _, ok := got.Annotations[kube.AnnoRebootOrchestratorLock]; ok {
+			t.Fatal("expected lock annotation cleared on mid-drain safety gate abort")
+		}
+		if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected Lease released, got err=%v", err)
+		}
+	})
+
+	t.Run("mid-drain CP quorum abort uncordons node", func(t *testing.T) {
+		t.Setenv("NODE_REBOOT_ORCHESTRATOR_ALLOW_CP", "true")
+		clk := &fakeClock{t: now}
+		cs := fake.NewSimpleClientset(
+			cpNode("cp1", "b1", true, false, nodecond.NodeRebootRequired, now),
+			cpNode("cp2", "b2", true, false, "", now),
+			cpNode("cp3", "b3", true, false, "", now),
+			podOnNode("apps", "web-0", "cp1", false),
+		)
+		cs.PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if ca, ok := a.(ktesting.CreateAction); ok && ca.GetSubresource() == "eviction" {
+				return true, nil, apierrors.NewTooManyRequests("pdb", 0)
+			}
+			return false, nil, nil
+		})
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{})
+		if err := o.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		cp2 := testutil.GetNode(t, cs, "cp2")
+		cp2.Status.Conditions[0].Status = corev1.ConditionFalse
+		if _, err := cs.CoreV1().Nodes().UpdateStatus(ctx, cp2, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		clk.Advance(time.Minute)
+		if err := o.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		got := testutil.GetNode(t, cs, "cp1")
+		if got.Spec.Unschedulable {
+			t.Fatal("expected cp1 uncordoned after mid-drain CP quorum abort")
+		}
+	})
+
+	t.Run("post-reboot StateSoaking abort keeps node cordoned", func(t *testing.T) {
+		clk := &fakeClock{t: now}
+		w1 := workerNode("w1", "boot-new", nodecond.NodeRebootRequired, 10*time.Minute, now)
+		w1.Spec.Unschedulable = true
+		w1.Annotations = map[string]string{kube.AnnoRebootOrchestratorLock: `{"state":"SOAKING"}`}
+		lease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: defaultLeaseNamespace,
+				Name:      defaultLeaseName,
+				UID:       "lease-uid-soak",
+				Annotations: map[string]string{
+					leaseAnnoState:      StateSoaking,
+					leaseAnnoStateSince: now.Add(-20 * time.Minute).UTC().Format(time.RFC3339),
+					leaseAnnoBootID:     "boot-new",
+				},
+			},
+			Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To("w1")},
+		}
+		cs := fake.NewSimpleClientset(w1, lease)
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{})
+		if err := o.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		got := testutil.GetNode(t, cs, "w1")
+		if !got.Spec.Unschedulable {
+			t.Fatal("expected post-reboot StateSoaking abort to keep node cordoned")
+		}
+		if _, ok := got.Annotations[kube.AnnoRebootOrchestratorLock]; ok {
+			t.Fatal("expected lock annotation cleared on soak abort")
+		}
+	})
+}
+
+func TestRebootOrchestratorLeaseRenewalUIDDeleteAnd403StateSync(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+
+	t.Run("renews Lease in REBOOTING and SOAKING after 5m", func(t *testing.T) {
+		clk := &fakeClock{t: now}
+		w1 := workerNode("w1", "boot-1", "", 0, now)
+		w1.Spec.Unschedulable = true
+		mtOld := metav1.NewMicroTime(now.Add(-6 * time.Minute))
+		lease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: defaultLeaseNamespace,
+				Name:      defaultLeaseName,
+				UID:       "lease-uid-1",
+				Annotations: map[string]string{
+					leaseAnnoState:      StateRebooting,
+					leaseAnnoStateSince: now.Add(-6 * time.Minute).UTC().Format(time.RFC3339),
+					leaseAnnoBootID:     "boot-1",
+				},
+			},
+			Spec: coordinationv1.LeaseSpec{
+				HolderIdentity: ptr.To("w1"),
+				RenewTime:      &mtOld,
+			},
+		}
+		cs := fake.NewSimpleClientset(w1, lease)
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{})
+		if err := o.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		gotLease, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotLease.Spec.RenewTime == nil || !gotLease.Spec.RenewTime.Time.Equal(now) {
+			t.Fatalf("expected REBOOTING Lease RenewTime updated to %v, got %v", now, gotLease.Spec.RenewTime)
+		}
+
+		// Also renew in SOAKING when >= 5m elapsed.
+		gotLease.Annotations[leaseAnnoState] = StateSoaking
+		gotLease.Annotations[leaseAnnoSoakStarted] = now.Add(-1 * time.Minute).UTC().Format(time.RFC3339)
+		_, _ = cs.CoordinationV1().Leases(defaultLeaseNamespace).Update(ctx, gotLease, metav1.UpdateOptions{})
+		o.cfg.SoakDuration = 10 * time.Minute
+		clk.Advance(6 * time.Minute)
+		if err := o.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		gotLease, _ = cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{})
+		if gotLease.Spec.RenewTime == nil || !gotLease.Spec.RenewTime.Time.Equal(clk.Now()) {
+			t.Fatalf("expected SOAKING Lease RenewTime updated to %v, got %v", clk.Now(), gotLease.Spec.RenewTime)
+		}
+	})
+
+	t.Run("releaseLeaseBestEffort uses UIDDeleteOptions and respects node self-heal audit", func(t *testing.T) {
+		clk := &fakeClock{t: now}
+		w1 := workerNode("w1", "boot-1", "", 0, now)
+		w1.Annotations = map[string]string{kube.AnnoSelfHeal: "audit"}
+		lease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: defaultLeaseNamespace,
+				Name:      defaultLeaseName,
+				UID:       types.UID("lease-uid-abc"),
+			},
+			Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To("w1")},
+		}
+		cs := fake.NewSimpleClientset(w1, lease)
+		var seenUID types.UID
+		cs.PrependReactor("delete", "leases", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if da, ok := a.(ktesting.DeleteAction); ok {
+				if p := da.GetDeleteOptions().Preconditions; p != nil && p.UID != nil {
+					seenUID = *p.UID
+				}
+			}
+			return false, nil, nil
+		})
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{})
+		// With node carrying self-heal=audit, delete is dry-run suppressed.
+		o.releaseLeaseBestEffort(ctx, logr.Discard(), lease, w1, now)
+		if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); err != nil {
+			t.Fatalf("expected Lease preserved under node self-heal=audit, got err=%v", err)
+		}
+		// Without audit annotation, delete executes with UID precondition.
+		delete(w1.Annotations, kube.AnnoSelfHeal)
+		o.releaseLeaseBestEffort(ctx, logr.Discard(), lease, w1, now)
+		if seenUID != types.UID("lease-uid-abc") {
+			t.Fatalf("expected UIDDeleteOptions UID=lease-uid-abc, got %q", seenUID)
+		}
+		if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected Lease deleted, got err=%v", err)
+		}
+	})
+
+	t.Run("403 on updateLeaseState skips stamping reboot nonce on Node", func(t *testing.T) {
+		clk := &fakeClock{t: now}
+		w1 := workerNode("w1", "boot-1", nodecond.NodeRebootRequired, 5*time.Minute, now)
+		w1.Spec.Unschedulable = true
+		lease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: defaultLeaseNamespace,
+				Name:      defaultLeaseName,
+				UID:       "lease-uid-403",
+				Annotations: map[string]string{
+					leaseAnnoState:  StateDraining,
+					leaseAnnoBootID: "boot-1",
+				},
+			},
+			Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To("w1")},
+		}
+		cs := fake.NewSimpleClientset(w1, lease)
+		cs.PrependReactor("update", "leases", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(coordinationv1.Resource("leases"), defaultLeaseName, context.DeadlineExceeded)
+		})
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{})
+		if err := o.run(ctx); err != nil {
+			t.Fatalf("expected graceful nil error on 403 lease update, got %v", err)
+		}
+		got := testutil.GetNode(t, cs, "w1")
+		if got.Annotations[kube.AnnoRebootRequestNonce] != "" || got.Annotations[kube.AnnoRebootRequestBootID] != "" {
+			t.Fatalf("403 lease update must NOT stamp reboot nonce onto Node, got annos=%v", got.Annotations)
+		}
+	})
+}
+
+func TestRebootOrchestratorEligibilityAndEmptyBootIDGuard(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+
+	t.Run("nodeEligible rejects NotReady, Unschedulable, empty BootID, and active coord annos", func(t *testing.T) {
+		clk := &fakeClock{t: now}
+		notReady := workerNode("n-notready", "b1", nodecond.NodeRebootRequired, 5*time.Minute, now)
+		notReady.Status.Conditions[0].Status = corev1.ConditionFalse
+
+		cordoned := workerNode("n-cordoned", "b2", nodecond.NodeRebootRequired, 5*time.Minute, now)
+		cordoned.Spec.Unschedulable = true
+
+		emptyBoot := workerNode("n-emptyboot", "  ", nodecond.NodeRebootRequired, 5*time.Minute, now)
+
+		maint := workerNode("n-maint", "b4", nodecond.NodeRebootRequired, 5*time.Minute, now)
+		maint.Annotations = map[string]string{nodecond.AnnoClusterMaintenanceUntil: now.Add(10 * time.Minute).UTC().Format(time.RFC3339)}
+
+		localRem := workerNode("n-localrem", "b5", nodecond.NodeRebootRequired, 5*time.Minute, now)
+		localRem.Annotations = map[string]string{nodecond.AnnoLocalRemediationUntil: now.Add(10 * time.Minute).UTC().Format(time.RFC3339)}
+
+		cs := fake.NewSimpleClientset(notReady, cordoned, emptyBoot, maint, localRem)
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{})
+		if err := o.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatal("expected none of the ineligible nodes to acquire Lease")
+		}
+	})
+
+	t.Run("runRebootingPass does not transition to SOAKING when recordedBootID is empty", func(t *testing.T) {
+		clk := &fakeClock{t: now}
+		w1 := workerNode("w1", "boot-populated-later", "", 0, now)
+		w1.Spec.Unschedulable = true
+		lease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: defaultLeaseNamespace,
+				Name:      defaultLeaseName,
+				UID:       "lease-uid-empty-boot",
+				Annotations: map[string]string{
+					leaseAnnoState:      StateRebooting,
+					leaseAnnoStateSince: now.Add(-time.Minute).UTC().Format(time.RFC3339),
+					leaseAnnoBootID:     "",
+				},
+			},
+			Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To("w1")},
+		}
+		cs := fake.NewSimpleClientset(w1, lease)
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{})
+		if err := o.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		gotLease, _ := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{})
+		if gotLease.Annotations[leaseAnnoState] != StateRebooting {
+			t.Fatalf("expected Lease to stay in REBOOTING when recordedBootID is empty, got %q", gotLease.Annotations[leaseAnnoState])
+		}
+	})
 }

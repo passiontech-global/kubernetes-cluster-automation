@@ -126,7 +126,7 @@ func NodeCordonedFresh(n *corev1.Node, now time.Time, maxAge time.Duration) bool
 	if HasRemediationOrFenceTaint(n) {
 		return false
 	}
-	if n.Annotations[AnnoPreCordonedBy] != "" {
+	if n.Annotations[AnnoPreCordonedBy] != "" || n.Annotations[AnnoRebootOrchestratorLock] != "" {
 		return false
 	}
 	for _, t := range n.Spec.Taints {
