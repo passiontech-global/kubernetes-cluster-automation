@@ -2288,3 +2288,85 @@ func TestNebulaRouting_UsesSingleRouteSessionAndHandlesOpenError(t *testing.T) {
 	loadCyc(t, rFail, vars, "node-b").nebulaRouting()
 	loadCyc(t, rFail, vars, "node-b").sweepDisabledNebulaNetlink("100", "101", "172.29.0")
 }
+
+func TestNebulaUpScriptPref1500ReservedTableAndForeignRuleGuard(t *testing.T) {
+	// M-04: nebula-up.sh.j2 must skip kernel reserved tables (0|252|253|254|255)
+	// and preserve non-$PUB foreign pref-1500 rules.
+	vars, certs, hostRoot, dl := nebulaConvergeFixture(t)
+	sr := newScripted(map[string]string{
+		"/usr/local/bin/nebula -version": "Version: 1.11.2",
+	}, nil)
+	r, err := New(Config{NodeName: "node-b", HostRoot: hostRoot,
+		VarsDir: vars, NebulaCertsDir: certs, Runner: sr, DownloadDir: dl}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r, vars, "node-b").groupNebula()
+	up := hostRead(t, r, "/etc/nebula/interdc/nebula-up.sh")
+	if !strings.Contains(up, `0|252|253|254|255) continue ;;`) {
+		t.Fatalf("nebula-up.sh missing reserved-table guard in pref-1500 loop:\n%s", up)
+	}
+	if !strings.Contains(up, `*) [ "$t" != "$PUB" ] || ip rule del pref 1500 to "$d" lookup "$t"`) {
+		t.Fatalf("nebula-up.sh deleting foreign non-$PUB pref-1500 rules:\n%s", up)
+	}
+}
+
+func TestNebulaConfigChangeRetriesFailedReload(t *testing.T) {
+	// M-03: Failed SIGHUP reload after config.yaml/ca.crt update must be retried
+	// on subsequent cycles once cooldown expires.
+	vars, certs, hostRoot, dl := nebulaConvergeFixture(t)
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	clk := timex.NewCell(func() time.Time { return now })
+	cfgFor := func(sr *testutil.FakeRunner) Config {
+		return Config{
+			NodeName:       "node-b",
+			HostRoot:       hostRoot,
+			VarsDir:        vars,
+			NebulaCertsDir: certs,
+			Runner:         sr,
+			DownloadDir:    dl,
+			Clock:          clk,
+		}
+	}
+	sr1 := newScripted(map[string]string{
+		"/usr/local/bin/nebula -version": "Version: 1.11.2",
+	}, nil)
+	r1, err := New(cfgFor(sr1), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r1, vars, "node-b").groupNebula()
+
+	// Update ca.crt (same host.crt) and fail systemctl reload once.
+	if err := os.WriteFile(filepath.Join(certs, "ca.crt"), []byte("CA-ROTATED\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sr2 := newScripted(map[string]string{
+		"/usr/local/bin/nebula -version": "Version: 1.11.2",
+		"is-active nebula@interdc":       "active",
+	}, nil)
+	sr2.FailOn("systemctl reload nebula@interdc.service", errors.New("dbus timeout"))
+	r2, err := New(cfgFor(sr2), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r2, vars, "node-b").groupNebula()
+	if len(sr2.CallsMatching("systemctl reload nebula@interdc.service")) != 1 {
+		t.Fatalf("expected 1 failed reload attempt, got %v", sr2.Calls())
+	}
+
+	// After cooldown, config/ca mismatch triggers retry even though files didn't change again!
+	now = now.Add(20 * time.Minute)
+	sr3 := newScripted(map[string]string{
+		"/usr/local/bin/nebula -version": "Version: 1.11.2",
+		"is-active nebula@interdc":       "active",
+	}, nil)
+	r3, err := New(cfgFor(sr3), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r3, vars, "node-b").groupNebula()
+	if len(sr3.CallsMatching("systemctl reload nebula@interdc.service")) != 1 {
+		t.Fatalf("expected reload retry after ca.crt failure, got %v", sr3.Calls())
+	}
+}

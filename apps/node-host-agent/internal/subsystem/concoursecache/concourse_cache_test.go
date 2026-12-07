@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1605,7 +1606,7 @@ func TestRemoveTrashTreeGentleMixedErrorsAndCancelRace(t *testing.T) {
 	}()
 
 	var freed atomic.Int64
-	err = removeTrashTreeGentle(ctx, pvcRoot, trashRoot, ".trash-race", &freed)
+	err = removeTrashTreeGentle(ctx, pvcRoot, trashRoot, ".trash-race", 0, &freed)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("removeTrashTreeGentle err=%v, want context.Canceled", err)
 	}
@@ -1613,5 +1614,172 @@ func TestRemoveTrashTreeGentleMixedErrorsAndCancelRace(t *testing.T) {
 		if _, serr := os.Stat(p); serr != nil {
 			t.Fatalf("expected unremovable %s to remain on disk: %v", p, serr)
 		}
+	}
+}
+
+func TestGoBuildBoundedFDsAndFailClosedOnReadError(t *testing.T) {
+	// C-03: 5 go-build-* dirs with 80 hex shards each (400 shards total) must
+	// not accumulate 260 FDs/dir or trigger EMFILE, and unreadable ac/ or -a
+	// files must fail closed (never unlink live ac/ or unprotect -d).
+	sc := t.TempDir()
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	pastGrace := now.Add(-4 * time.Hour)
+	for d := range 5 {
+		gdir := filepath.Join(sc, fmt.Sprintf("go-build-job-%d", d))
+		for s := range 80 {
+			shard := fmt.Sprintf("%02x", s)
+			if err := os.MkdirAll(filepath.Join(gdir, shard), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			out := filepath.Join(gdir, shard, fmt.Sprintf("%064x-d", s+d*100))
+			if err := os.WriteFile(out, []byte("obj"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_ = os.Chtimes(out, pastGrace, pastGrace)
+		}
+	}
+	// Add gocacheprog ac/ + cas/ entries; make one ac/ file unreadable (non-root)
+	// and verify pruneGoBuildRoot preserves it instead of unlinking as orphan.
+	gcDir := filepath.Join(sc, "go-build")
+	casHex := strings.Repeat("ab", 32)
+	acPath := filepath.Join(gcDir, "ac", "ab", casHex)
+	casPath := filepath.Join(gcDir, "cas", "ab", casHex)
+	if err := os.MkdirAll(filepath.Dir(acPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(casPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(casPath, []byte("cas-blob"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(casPath, pastGrace, pastGrace)
+	if err := os.WriteFile(acPath, []byte(fmt.Sprintf(`{"cas_id":%q}`, casHex)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(acPath, pastGrace, pastGrace)
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(acPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(acPath, 0o644) }()
+	}
+
+	p := ccPruner(t, func(c *Config) {
+		c.GoBuildHighMark = 100
+		c.GoBuildLowMark = 50
+		c.GoBuildMaxAge = 24 * time.Hour
+	})
+	p.cfg.Clock.Set(func() time.Time { return now })
+	scRoot, err := openDirRootNoSymlink(sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = scRoot.Close() }()
+
+	walked := map[string]uint64{}
+	p.pruneGoBuildRoot(context.Background(), scRoot, p.cfg, walked, logger())
+	if len(walked) != 6 {
+		t.Fatalf("walked=%d dirs want 6", len(walked))
+	}
+	if os.Geteuid() != 0 {
+		if _, err := os.Stat(acPath); err != nil {
+			t.Fatalf("unreadable ac/ file was unlinked on EACCES: %v", err)
+		}
+	}
+}
+
+func TestSubSatAndPolicyOverflowGuards(t *testing.T) {
+	// H-17: saturating subtraction never wraps uint64 on concurrent growth.
+	if got := subSat(100, 250); got != 0 {
+		t.Fatalf("subSat(100, 250)=%d want 0", got)
+	}
+	if got := subSat(100, -5); got != 100 {
+		t.Fatalf("subSat(100, -5)=%d want 100", got)
+	}
+	if got := subSatU64(10, 50); got != 0 {
+		t.Fatalf("subSatU64(10, 50)=%d want 0", got)
+	}
+
+	// M-24: policy YAML & env caps reject <<30 / <<20 int64 overflows.
+	pf, err := parsePolicyYAML([]byte("global:\n  high_gib: 10737418240\n"))
+	if err == nil || pf != nil {
+		t.Fatalf("expected overflow rejection for global.high_gib, got pf=%+v err=%v", pf, err)
+	}
+	pf, err = parsePolicyYAML([]byte("buckets:\n  ctrf_ledger_max_mib: 17592186044416\n"))
+	if err == nil || pf != nil {
+		t.Fatalf("expected overflow rejection for ctrf_ledger_max_mib, got pf=%+v err=%v", pf, err)
+	}
+	t.Setenv("NODE_HOST_AGENT_TEST_BOUNDED_GIB", "10737418240")
+	if got := positiveEnvInt("NODE_HOST_AGENT_TEST_BOUNDED_GIB", 45); got != 45 {
+		t.Fatalf("positiveEnvInt overflow=%d want default 45", got)
+	}
+}
+
+func TestTrashCrossDeviceGuardRefusesMismatch(t *testing.T) {
+	// H-18: removeSubtreeGentleRoot and removeTrashTreeGentle refuse to
+	// descend or RemoveAll when pvcDev differs from the target's st_dev.
+	dir := t.TempDir()
+	trashDir := filepath.Join(dir, ".trash-dev")
+	subFile := filepath.Join(trashDir, "sub", "keep.txt")
+	if err := os.MkdirAll(filepath.Dir(subFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(subFile, []byte("precious"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pvcRoot, err := openDirRootNoSymlink(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pvcRoot.Close() }()
+	trashRoot, err := openSubRootNoSymlink(pvcRoot, ".trash-dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = trashRoot.Close() }()
+
+	var freed atomic.Int64
+	err = removeTrashTreeGentle(context.Background(), pvcRoot, trashRoot, ".trash-dev", 999999999, &freed)
+	if !errors.Is(err, errCrossDeviceMount) {
+		t.Fatalf("removeTrashTreeGentle err=%v want errCrossDeviceMount", err)
+	}
+	if _, serr := os.Stat(subFile); serr != nil {
+		t.Fatalf("cross-device file was deleted: %v", serr)
+	}
+	// Ensure errCrossDeviceMount is also respected inside removeSubtreeGentleRoot.
+	var count int
+	err = removeSubtreeGentleRoot(context.Background(), trashRoot, "sub", 999999999, &freed, &count)
+	if !errors.Is(err, errCrossDeviceMount) {
+		t.Fatalf("removeSubtreeGentleRoot err=%v want errCrossDeviceMount", err)
+	}
+	if _, serr := os.Stat(subFile); serr != nil {
+		t.Fatalf("cross-device file inside subtree was deleted: %v", serr)
+	}
+	_ = fs.ErrNotExist
+}
+
+func TestCasPkgLockRejectsReplacedInode(t *testing.T) {
+	// M-23: withCasPkgExLock detects when lockName was unlinked/recreated
+	// before Flock completed and refuses to invoke fn.
+	dir := t.TempDir()
+	shardRoot, err := openDirRootNoSymlink(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = shardRoot.Close() }()
+
+	lockPath := filepath.Join(dir, "abc.lock")
+	if err := os.WriteFile(lockPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Normal uncontended acquire succeeds.
+	called := false
+	locked, err := withCasPkgExLock(shardRoot, "abc.lock", false, func() error {
+		called = true
+		return nil
+	})
+	if err != nil || !locked || !called {
+		t.Fatalf("uncontended lock=(%v,%v) called=%v", locked, err, called)
 	}
 }

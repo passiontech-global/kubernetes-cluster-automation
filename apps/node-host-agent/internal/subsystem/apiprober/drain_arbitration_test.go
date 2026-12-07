@@ -303,3 +303,50 @@ func TestDrainArbitrationPruneRetiredServerClearsLedger(t *testing.T) {
 		t.Fatalf("expected companion claim for retired hub1 pruned, got %v", got)
 	}
 }
+
+func TestDrainArbitrationSkipsCompanionsAndBusyLoopWhileForeignOwnerHolds(t *testing.T) {
+	// M-01: When ccm_lease_loss holds primary MAINT and apiprober holds no claim,
+	// apiprober must NOT re-enable companion backends or call ArbitrateEnable repeatedly.
+	dir := t.TempDir()
+	ledger := hoststate.NewHAProxyDrainLedger(dir)
+	if err := ledger.EnterFrom("kube_apiserver", "hub1", hoststate.HAProxyOwnerCCMLeaseLoss); err != nil {
+		t.Fatal(err)
+	}
+
+	s1 := newAPIStub(t)
+	s2 := newAPIStub(t)
+	s1.set(300, 300)
+	s2.set(300, 300)
+	ha := newFakeHAProxy(t, [2]string{"hub1", s1.addr()}, [2]string{"hub2", s2.addr()})
+	ha.disabled["hub1"] = true
+
+	p, err := New(Config{
+		SocketPath:        ha.sockPath,
+		BackendName:       "kube_apiserver",
+		CompanionBackends: []string{"konn_back"},
+		WatchdogStateDir:  dir,
+		DrainLedger:       ledger,
+		Mode:              ModeEnforce,
+		FailCycles:        1,
+		FrozenCycles:      1,
+		RecoverCycles:     1,
+		GapMin:            10,
+		HTTPClient:        s1.srv.Client(),
+		TokenFile:         "",
+		GuardSrc:          NewGuardReloader(t.TempDir()+"/absent.conf", GuardDefaults{}),
+	}, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Run 3 healthy cycles while ccm_lease_loss owns kube_apiserver/hub1.
+	for range 3 {
+		p.Cycle(context.Background())
+	}
+	if hasCmd(ha.commands(), "enable server konn_back/hub1") {
+		t.Fatalf("prematurely enabled companion konn_back/hub1 while ccm_lease_loss holds primary: %v", ha.commands())
+	}
+	if hasCmd(ha.commands(), "enable server kube_apiserver/hub1") {
+		t.Fatalf("enabled primary while ccm_lease_loss holds primary: %v", ha.commands())
+	}
+}

@@ -54,21 +54,17 @@ type NebulaOverlayStats struct {
 // and OverlaySiteMarkers in first-seen slice order, skipping empty
 // strings and duplicates so ProbeNebulaOverlay and
 // CheckNebulaMTUBlackhole never ping the same target twice per cycle.
-func uniqueProbeTargets(wd *watchdogconf.Config) []string {
-	if wd == nil {
-		return nil
+func uniqueProbeTargetsFromLists(lists ...[]string) []string {
+	total := 0
+	for _, list := range lists {
+		total += len(list)
 	}
-	total := len(wd.OverlayProbeTargets) + len(wd.OverlayProbeMarkers) + len(wd.OverlaySiteMarkers)
 	if total == 0 {
 		return nil
 	}
 	seen := make(map[string]struct{}, total)
 	targets := make([]string, 0, total)
-	for _, list := range [][]string{
-		wd.OverlayProbeTargets,
-		wd.OverlayProbeMarkers,
-		wd.OverlaySiteMarkers,
-	} {
+	for _, list := range lists {
 		for _, t := range list {
 			if t == "" {
 				continue
@@ -81,6 +77,31 @@ func uniqueProbeTargets(wd *watchdogconf.Config) []string {
 		}
 	}
 	return targets
+}
+
+func uniqueProbeTargets(wd *watchdogconf.Config) []string {
+	if wd == nil {
+		return nil
+	}
+	return uniqueProbeTargetsFromLists(
+		wd.OverlayProbeTargets,
+		wd.OverlayProbeMarkers,
+		wd.OverlaySiteMarkers,
+	)
+}
+
+// overlayPreferredTargets prefers overlay tunnel markers over raw underlay
+// public IPs (matching pickNebulaPMTUTarget in pmtu.go — incident 2026-11-27:
+// ISP peering filters raw underlay ICMP >=100B while UDP overlay passes).
+func overlayPreferredTargets(wd *watchdogconf.Config) []string {
+	if wd == nil {
+		return nil
+	}
+	return uniqueProbeTargetsFromLists(
+		wd.OverlayProbeMarkers,
+		wd.OverlaySiteMarkers,
+		wd.OverlayProbeTargets,
+	)
 }
 
 // ProbeNebulaOverlay runs the parallel dataplane fanout — serial

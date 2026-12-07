@@ -490,6 +490,10 @@ func (n *NetHealth) flushStaleUDPConntrack(ctx context.Context, check string) {
 // (last-conntrack-unreplied-flush): the surgical flush must not be
 // starved by, or starve, the blunt last-conntrack-flush window.
 func (n *NetHealth) flushUnrepliedUDPConntrack(ctx context.Context, check string) {
+	if n.holdEmergencyHeal(ctx) {
+		logger().Debug("conntrack unreplied udp flush skipped — maintenance hold")
+		return
+	}
 	if !n.state.RateTrySpend("last-conntrack-unreplied-flush", conntrackFlushCooldown) {
 		logger().Debug("conntrack unreplied udp flush skipped — cooldown (last-conntrack-unreplied-flush <" +
 			conntrackFlushCooldown.String() + ")")

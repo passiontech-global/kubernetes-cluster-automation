@@ -144,6 +144,10 @@ func New(cfg Config, reg prometheus.Registerer) (*Syncer, error) {
 		if err != nil {
 			return nil, fmt.Errorf("hubsync: ssh key: %w", err)
 		}
+		if d.policy != nil {
+			d.policy.client = cfg.Client
+			d.policy.cmNamespace = cfg.LeaseNamespace
+		}
 		s.dialer = d
 	}
 	s.lease = &lease{

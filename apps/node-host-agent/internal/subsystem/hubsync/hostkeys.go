@@ -9,6 +9,7 @@
 package hubsync
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -18,13 +19,24 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/sshclient"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
+)
+
+const (
+	tofuConfigMapName = "node-host-agent-hubsync-known-hosts"
+	tofuConfigMapKey  = "known_hosts"
 )
 
 // hostKeyPolicy resolves trust for one hostname. It is built once
@@ -54,6 +66,12 @@ type hostKeyPolicy struct {
 	// tofuMu serializes read-check-append on the TOFU file —
 	// overlapping target dials must not lose each other's entries.
 	tofuMu sync.Mutex
+
+	// Optional cluster-wide TOFU ConfigMap continuity across Lease failovers
+	// (fail-graceful to local tofuPath if ConfigMap RBAC is absent).
+	client      kubernetes.Interface
+	cmNamespace string
+	cmForbidden atomic.Bool
 }
 
 // parseHostKeySpec splits NODE_HOST_AGENT_HUBSYNC_SSH_HOST_KEY_
@@ -76,6 +94,9 @@ func parseHostKeySpec(spec string) (pins map[string]string, single string) {
 			return nil, spec
 		}
 		host := strings.ToLower(strings.TrimSpace(p[:i]))
+		if host != "*" {
+			host = normalizeSSHHost(host)
+		}
 		fp := strings.TrimSpace(p[i+1:])
 		if host == "" || !strings.HasPrefix(fp, "SHA256:") {
 			return nil, spec
@@ -224,6 +245,8 @@ func (p *hostKeyPolicy) checkTOFU(host string, key ssh.PublicKey, port int) erro
 	p.tofuMu.Lock()
 	defer p.tofuMu.Unlock()
 
+	p.pullTOFUFromConfigMapLocked()
+
 	if _, err := os.Stat(p.tofuPath); err == nil {
 		matched, unlisted, cerr := sshclient.CheckKnownHosts(p.tofuPath, host, port, key)
 		if cerr == nil && matched {
@@ -258,12 +281,138 @@ func (p *hostKeyPolicy) checkTOFU(host string, key ssh.PublicKey, port int) erro
 	if err := appendFileAtomic(p.tofuPath, []byte(line), 0o600); err != nil {
 		return fmt.Errorf("hubsync: tofu known_hosts write: %w", err)
 	}
+	p.pushTOFUToConfigMapLocked(line)
 	if p.log != nil {
 		p.log.Info("hubsync: trusted new ssh host key (TOFU)",
 			"host", host, "fingerprint", ssh.FingerprintSHA256(key),
 			"file", p.tofuPath)
 	}
 	return nil
+}
+
+func (p *hostKeyPolicy) pullTOFUFromConfigMapLocked() {
+	if p.client == nil || p.cmNamespace == "" || p.cmForbidden.Load() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cm, err := p.client.CoreV1().ConfigMaps(p.cmNamespace).Get(ctx, tofuConfigMapName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) {
+			if p.cmForbidden.CompareAndSwap(false, true) && p.log != nil {
+				p.log.Warn("hubsync: TOFU ConfigMap read forbidden — using node-local TOFU only (mount known_hosts Secret or grant ConfigMap RBAC)",
+					"namespace", p.cmNamespace, "configmap", tofuConfigMapName, "error", err)
+			}
+		}
+		return
+	}
+	raw := cm.Data[tofuConfigMapKey]
+	if strings.TrimSpace(raw) == "" {
+		return
+	}
+	var cur []byte
+	if b, rerr := os.ReadFile(p.tofuPath); rerr == nil {
+		cur = b
+	}
+	merged, changed := mergeKnownHostLines(string(cur), raw)
+	if !changed {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(p.tofuPath), 0o700); err != nil {
+		return
+	}
+	_ = fsx.WriteFile(p.tofuPath, []byte(merged), fsx.Opts{Mode: 0o600})
+}
+
+func (p *hostKeyPolicy) pushTOFUToConfigMapLocked(line string) {
+	if p.client == nil || p.cmNamespace == "" || p.cmForbidden.Load() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cms := p.client.CoreV1().ConfigMaps(p.cmNamespace)
+	for range 3 {
+		cm, err := cms.Get(ctx, tofuConfigMapName, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			_, cerr := cms.Create(ctx, &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      tofuConfigMapName,
+					Namespace: p.cmNamespace,
+				},
+				Data: map[string]string{tofuConfigMapKey: line},
+			}, metav1.CreateOptions{})
+			if cerr == nil {
+				return
+			}
+			if apierrors.IsAlreadyExists(cerr) {
+				continue
+			}
+			if apierrors.IsForbidden(cerr) || apierrors.IsUnauthorized(cerr) {
+				if p.cmForbidden.CompareAndSwap(false, true) && p.log != nil {
+					p.log.Warn("hubsync: TOFU ConfigMap write forbidden — using node-local TOFU only (mount known_hosts Secret or grant ConfigMap RBAC)",
+						"namespace", p.cmNamespace, "configmap", tofuConfigMapName, "error", cerr)
+				}
+			}
+			return
+		}
+		if err != nil {
+			if apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) {
+				if p.cmForbidden.CompareAndSwap(false, true) && p.log != nil {
+					p.log.Warn("hubsync: TOFU ConfigMap read forbidden — using node-local TOFU only",
+						"namespace", p.cmNamespace, "configmap", tofuConfigMapName, "error", err)
+				}
+			}
+			return
+		}
+		if cm.Data == nil {
+			cm.Data = map[string]string{}
+		}
+		merged, changed := mergeKnownHostLines(cm.Data[tofuConfigMapKey], line)
+		if !changed {
+			return
+		}
+		cm.Data[tofuConfigMapKey] = merged
+		if _, uerr := cms.Update(ctx, cm, metav1.UpdateOptions{}); uerr != nil {
+			if apierrors.IsConflict(uerr) {
+				continue
+			}
+			if apierrors.IsForbidden(uerr) || apierrors.IsUnauthorized(uerr) {
+				if p.cmForbidden.CompareAndSwap(false, true) && p.log != nil {
+					p.log.Warn("hubsync: TOFU ConfigMap write forbidden — using node-local TOFU only",
+						"namespace", p.cmNamespace, "configmap", tofuConfigMapName, "error", uerr)
+				}
+			}
+			return
+		}
+		return
+	}
+}
+
+func mergeKnownHostLines(existing, incoming string) (string, bool) {
+	seen := map[string]struct{}{}
+	var out []string
+	addLines := func(src string) bool {
+		added := false
+		for raw := range strings.SplitSeq(src, "\n") {
+			ln := strings.TrimSpace(raw)
+			if ln == "" {
+				continue
+			}
+			if _, ok := seen[ln]; ok {
+				continue
+			}
+			seen[ln] = struct{}{}
+			out = append(out, ln)
+			added = true
+		}
+		return added
+	}
+	addLines(existing)
+	added := addLines(incoming)
+	if !added {
+		return existing, false
+	}
+	return strings.Join(out, "\n") + "\n", true
 }
 
 // dialPort resolves the port trust must key on for this dial: the

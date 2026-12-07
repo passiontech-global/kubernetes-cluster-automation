@@ -131,8 +131,8 @@ func TestBuildkitRootlessAppArmor(t *testing.T) {
 		if hostExists(r, buildkitRootlessAppArmorPath) {
 			t.Fatal("managed AppArmor profile not removed when disabled")
 		}
-		if len(sr.CallsMatching("apparmor_parser -R buildkit-rootless")) != 1 {
-			t.Fatalf("expected apparmor_parser -R call, got %v", sr.Calls())
+		if len(sr.CallsMatching("apparmor_parser -R "+buildkitRootlessAppArmorPath)) != 1 {
+			t.Fatalf("expected apparmor_parser -R %s call, got %v", buildkitRootlessAppArmorPath, sr.Calls())
 		}
 
 		sr.ClearLog()

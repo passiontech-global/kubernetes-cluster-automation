@@ -8,12 +8,15 @@ package concoursecache
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -180,8 +183,14 @@ func (p *Pruner) SweepTrash(ctx context.Context, openebsRoot string) error {
 			continue
 		}
 
+		var pvcDev uint64
+		if stInfo, serr := pvcRoot.Stat("."); serr == nil {
+			if st, ok := stInfo.Sys().(*syscall.Stat_t); ok {
+				pvcDev = st.Dev
+			}
+		}
 		var freed atomic.Int64
-		rmErr := removeTrashTreeGentle(ctx, pvcRoot, trashRoot, item.name, &freed)
+		rmErr := removeTrashTreeGentle(ctx, pvcRoot, trashRoot, item.name, pvcDev, &freed)
 		_ = trashRoot.Close()
 		_ = pvcRoot.Close()
 
@@ -224,11 +233,30 @@ func (p *Pruner) resetBaggageclaimOnTrash() {
 	p.resetSlowScan()
 }
 
+var errCrossDeviceMount = errors.New("refusing cross-device mount boundary inside trash tree")
+
+func rootDevID(root *os.Root) (uint64, bool) {
+	info, err := root.Stat(".")
+	if err != nil {
+		return 0, false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return st.Dev, true
+}
+
 // removeTrashTreeGentle deletes trashRoot (<pvcRoot>/<trashName>)
 // using a bounded worker pool over first/second-level subtrees with
 // periodic yields so active builds sharing the disk are not starved.
-func removeTrashTreeGentle(ctx context.Context, pvcRoot, trashRoot *os.Root, trashName string, freed *atomic.Int64) error {
-	work := collectTrashWorkUnits(trashRoot)
+func removeTrashTreeGentle(ctx context.Context, pvcRoot, trashRoot *os.Root, trashName string, pvcDev uint64, freed *atomic.Int64) error {
+	if pvcDev != 0 {
+		if tDev, ok := rootDevID(trashRoot); !ok || tDev != pvcDev {
+			return fmt.Errorf("%w: %s (dev=%d want=%d)", errCrossDeviceMount, trashName, tDev, pvcDev)
+		}
+	}
+	work := collectTrashWorkUnits(trashRoot, pvcDev)
 	if len(work) > 0 {
 		ch := make(chan string, len(work))
 		for _, w := range work {
@@ -248,7 +276,7 @@ func removeTrashTreeGentle(ctx context.Context, pvcRoot, trashRoot *os.Root, tra
 					if ctx.Err() != nil {
 						return
 					}
-					if err := removeSubtreeGentleRoot(ctx, trashRoot, rel, freed, &removedCount); err != nil {
+					if err := removeSubtreeGentleRoot(ctx, trashRoot, rel, pvcDev, freed, &removedCount); err != nil {
 						errCopy := err
 						firstErr.CompareAndSwap(nil, &errCopy)
 					}
@@ -270,7 +298,7 @@ func removeTrashTreeGentle(ctx context.Context, pvcRoot, trashRoot *os.Root, tra
 // dirs (volumes, overlays, containerd) so worker goroutines stay
 // balanced across individual volume/overlay dirs instead of one worker
 // deleting all of overlays/ sequentially.
-func collectTrashWorkUnits(trashRoot *os.Root) []string {
+func collectTrashWorkUnits(trashRoot *os.Root, pvcDev uint64) []string {
 	top, err := fs.ReadDir(trashRoot.FS(), ".")
 	if err != nil {
 		return nil
@@ -280,6 +308,14 @@ func collectTrashWorkUnits(trashRoot *os.Root) []string {
 		if !e.IsDir() || e.Type()&fs.ModeSymlink != 0 {
 			units = append(units, e.Name())
 			continue
+		}
+		if pvcDev != 0 {
+			if info, ierr := e.Info(); ierr == nil {
+				if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Dev != pvcDev {
+					units = append(units, e.Name())
+					continue
+				}
+			}
 		}
 		sub, err := openSubRootNoSymlink(trashRoot, e.Name())
 		if err != nil {
@@ -295,13 +331,17 @@ func collectTrashWorkUnits(trashRoot *os.Root) []string {
 		for _, c := range children {
 			if c.Name() == "live" && c.IsDir() && c.Type()&fs.ModeSymlink == 0 {
 				if liveRoot, lerr := openSubRootNoSymlink(sub, "live"); lerr == nil {
-					liveEntries, rerr := fs.ReadDir(liveRoot.FS(), ".")
-					_ = liveRoot.Close()
-					if rerr == nil && len(liveEntries) > 0 {
-						for _, le := range liveEntries {
-							units = append(units, path.Join(e.Name(), "live", le.Name()))
+					if lDev, ok := rootDevID(liveRoot); pvcDev == 0 || (ok && lDev == pvcDev) {
+						liveEntries, rerr := fs.ReadDir(liveRoot.FS(), ".")
+						_ = liveRoot.Close()
+						if rerr == nil && len(liveEntries) > 0 {
+							for _, le := range liveEntries {
+								units = append(units, path.Join(e.Name(), "live", le.Name()))
+							}
+							continue
 						}
-						continue
+					} else {
+						_ = liveRoot.Close()
 					}
 				}
 			}
@@ -312,13 +352,18 @@ func collectTrashWorkUnits(trashRoot *os.Root) []string {
 	return units
 }
 
-func removeSubtreeGentleRoot(ctx context.Context, root *os.Root, rel string, freed *atomic.Int64, count *int) error {
+func removeSubtreeGentleRoot(ctx context.Context, root *os.Root, rel string, pvcDev uint64, freed *atomic.Int64, count *int) error {
 	fi, err := root.Lstat(rel)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
 		return err
+	}
+	if pvcDev != 0 {
+		if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Dev != pvcDev {
+			return fmt.Errorf("%w: %s", errCrossDeviceMount, rel)
+		}
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 		if err := unlinkRootNoFollow(root, rel, 0); err != nil && !os.IsNotExist(err) {
@@ -332,8 +377,15 @@ func removeSubtreeGentleRoot(ctx context.Context, root *os.Root, rel string, fre
 	if err != nil {
 		return removeTreeRoot(root, rel)
 	}
+	if pvcDev != 0 {
+		if sDev, ok := rootDevID(sub); !ok || sDev != pvcDev {
+			_ = sub.Close()
+			return fmt.Errorf("%w: %s (dev=%d want=%d)", errCrossDeviceMount, rel, sDev, pvcDev)
+		}
+	}
 	batch := newDirFDBatch(sub, 64)
 	var dirs []string
+	var crossDevErr error
 	_ = fs.WalkDir(sub.FS(), ".", func(subRel string, d fs.DirEntry, werr error) error {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
@@ -342,17 +394,45 @@ func removeSubtreeGentleRoot(ctx context.Context, root *os.Root, rel string, fre
 			return nil //nolint:nilerr // best-effort walk; RemoveAll fallback handles remaining entries
 		}
 		if d.IsDir() && d.Type()&fs.ModeSymlink == 0 {
+			if pvcDev != 0 {
+				info, ierr := d.Info()
+				if ierr != nil {
+					if crossDevErr == nil {
+						crossDevErr = fmt.Errorf("%w: stat %s/%s: %w", errCrossDeviceMount, rel, subRel, ierr)
+					}
+					return fs.SkipDir
+				}
+				if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Dev != pvcDev {
+					if crossDevErr == nil {
+						crossDevErr = fmt.Errorf("%w: %s/%s", errCrossDeviceMount, rel, subRel)
+					}
+					return fs.SkipDir
+				}
+			}
 			if subRel != "." {
 				dirs = append(dirs, subRel)
 			}
 			return nil
 		}
+		var blocks int64
 		if info, ierr := d.Info(); ierr == nil {
-			freed.Add(int64(entryBlocks(info)))
+			if pvcDev != 0 {
+				if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Dev != pvcDev {
+					if crossDevErr == nil {
+						crossDevErr = fmt.Errorf("%w: %s/%s", errCrossDeviceMount, rel, subRel)
+					}
+					return nil
+				}
+			}
+			blocks = int64(entryBlocks(info))
 		}
-		if uerr := batch.unlink(subRel, 0); isPermErr(uerr) {
+		uerr := batch.unlink(subRel, 0)
+		if isPermErr(uerr) {
 			batch.chmodDirWritable(path.Dir(subRel))
-			_ = batch.unlink(subRel, 0)
+			uerr = batch.unlink(subRel, 0)
+		}
+		if uerr == nil {
+			freed.Add(blocks)
 		}
 		return yieldEvery(ctx, count)
 	})
@@ -371,6 +451,9 @@ func removeSubtreeGentleRoot(ctx context.Context, root *os.Root, rel string, fre
 	_ = sub.Close()
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if crossDevErr != nil {
+		return crossDevErr
 	}
 	return removeTreeRoot(root, rel)
 }

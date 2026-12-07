@@ -426,17 +426,15 @@ func (n *NetHealth) executeOrphanKubeProxyCleanup(
 		return fmt.Errorf("write atomic backup %s: %w", backupPath, err)
 	}
 
-	if marker := n.bootMarkerPath(); marker != "" {
-		if err := fsx.WriteFileAtomicWith(marker, []byte(currentBootToken(n.cfg.procRoot)+"\n"), fsx.AtomicOpts{Mode: 0o644}); err != nil {
-			return fmt.Errorf("write per-boot attempt marker %s: %w", marker, err)
-		}
-	}
-
 	var removed []string
 	var errs []string
+	lockContention := false
 	if iptPlan.Detected {
 		for _, argv := range iptPlan.CleanupCommands() {
 			if out, err := n.cfg.runMountCmd(ctx, argv); err != nil {
+				if isXtablesLockErr(out, err) {
+					lockContention = true
+				}
 				errs = append(errs, fmt.Sprintf("%s: %v (%s)", strings.Join(argv, " "), err, strings.TrimSpace(out)))
 			}
 		}
@@ -458,6 +456,17 @@ func (n *NetHealth) executeOrphanKubeProxyCleanup(
 		}
 	}
 
+	// Stamp the per-boot marker after execution, skipping on transient
+	// xtables.lock contention so a temporary lock failure doesn't lock out
+	// cleanup until next reboot (M-06).
+	if !lockContention {
+		if marker := n.bootMarkerPath(); marker != "" {
+			if err := fsx.WriteFileAtomicWith(marker, []byte(currentBootToken(n.cfg.procRoot)+"\n"), fsx.AtomicOpts{Mode: 0o644}); err != nil {
+				return fmt.Errorf("write per-boot attempt marker %s: %w", marker, err)
+			}
+		}
+	}
+
 	n.stampLocalRemediation(ctx)
 	n.actions.WithLabelValues(checkOrphanKubeProxy, "cleanup").Inc()
 	n.state.AppendLog(fmt.Sprintf("ACTION: orphan-kube-proxy cleanup backup=%s removed=%s",
@@ -476,4 +485,14 @@ func isCmdNotFound(out string, err error) bool {
 	return strings.Contains(msg, "not found") ||
 		strings.Contains(msg, "no such file") ||
 		strings.Contains(msg, "executable file not found")
+}
+
+func isXtablesLockErr(out string, err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error() + " " + out)
+	return strings.Contains(msg, "xtables lock") ||
+		strings.Contains(msg, "another app is currently holding") ||
+		strings.Contains(msg, "exit status 4")
 }

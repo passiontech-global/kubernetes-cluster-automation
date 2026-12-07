@@ -33,7 +33,11 @@ const (
 
 func positiveEnvInt(key string, def int) int {
 	v := envx.Int(key, def)
-	if v <= 0 {
+	if v <= 0 || int64(v) > maxPolicyGiB {
+		if int64(v) > maxPolicyGiB {
+			logger().Warn("concourse-cache env cap overflows int64 GiB — using default",
+				"key", key, "value", v, "default", def)
+		}
 		return def
 	}
 	return v
@@ -54,7 +58,7 @@ func defaultCasPkgsLowBytes(highGiB int) int64 {
 		return ccCasPkgsLow
 	}
 	high := int64(highGiB) << 30
-	low := max(1, high*2/3)
+	low := max(1, (high/3)*2)
 	if low >= high {
 		return halfMark(high)
 	}

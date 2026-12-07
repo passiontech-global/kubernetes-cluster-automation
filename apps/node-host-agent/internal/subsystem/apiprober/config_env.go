@@ -80,6 +80,10 @@ func resolveProberInputs(wd *watchdogconf.Config,
 		envx.StrOrKnob(envnames.EnvApiproberTLSServerName, &pi.tlsServerName,
 			firstNonEmpty(g.TLSServerName, wdTLSServerName), ""),
 	})
+	if pi.mode != ModeDryRun && pi.mode != ModeEnforce {
+		logger().Warn("apiprober: invalid mode in config — degrading to dry-run", "mode", pi.mode)
+		pi.mode = ModeDryRun
+	}
 	return pi
 }
 

@@ -307,6 +307,7 @@ func TestCanaryBreakerUnblockedByNewLocalSum(t *testing.T) {
 	cfg1 := testConfig(t, cs, d1, badBin)
 	cfg1.VarsDir = varsDir
 	cfg1.CanaryMode = envx.ModeOn
+	cfg1.BuildEpoch = 100
 	cfg1.SleepFn = func(context.Context, time.Duration) error { return nil }
 	s1, err := New(cfg1, nil)
 	if err != nil {
@@ -315,7 +316,7 @@ func TestCanaryBreakerUnblockedByNewLocalSum(t *testing.T) {
 	holdLease(s1)
 	s1.Cycle(context.Background())
 
-	// New Syncer with a FIXED binary (different localSum) unblocks automatically.
+	// New Syncer with a FIXED binary (different localSum + newer BuildEpoch) unblocks automatically.
 	goodBin := []byte("good-v2")
 	d2 := newFakeDialer()
 	for _, ip := range []string{"10.0.1.1", "10.0.1.2", "10.0.1.3"} {
@@ -326,6 +327,7 @@ func TestCanaryBreakerUnblockedByNewLocalSum(t *testing.T) {
 	cfg2 := testConfig(t, cs, d2, goodBin)
 	cfg2.VarsDir = varsDir
 	cfg2.CanaryMode = envx.ModeOn
+	cfg2.BuildEpoch = 200
 	cfg2.SleepFn = func(context.Context, time.Duration) error { return nil }
 	reg2 := prometheus.NewRegistry()
 	s2, err := New(cfg2, reg2)
@@ -348,6 +350,94 @@ func TestCanaryBreakerUnblockedByNewLocalSum(t *testing.T) {
 	halted := gatherVec(t, reg2, "node_host_agent_hubsync_rollout_halted")
 	if halted[labelKey("sha256", badSum)] != 0 {
 		t.Fatalf("old sha256 halted gauge=%v want 0", halted)
+	}
+}
+
+func TestCanaryBreakerNotClearedByOlderDaemonSetPod(t *testing.T) {
+	varsDir := makeCanaryVarsDir(t, false)
+	cs := newClientsetWithSecret()
+	oldBin := []byte("old-v1")
+	badBin := []byte("bad-v2")
+	goodBin := []byte("good-v3")
+	badSum := sha256Hex(badBin)
+
+	// Newer pod (badBin, epoch=200) trips the rollout breaker.
+	dBad := newFakeDialer()
+	fcBad := newFakeConn()
+	installCanaryVerifyHook(fcBad, "active", "503", `msg="hostconfig: cycle done" errors=0`)
+	dBad.conns["10.0.1.1"] = fcBad
+	cfgBad := testConfig(t, cs, dBad, badBin)
+	cfgBad.VarsDir = varsDir
+	cfgBad.CanaryMode = envx.ModeOn
+	cfgBad.BuildEpoch = 200
+	cfgBad.SleepFn = func(context.Context, time.Duration) error { return nil }
+	sBad, err := New(cfgBad, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdLease(sBad)
+	sBad.Cycle(context.Background())
+
+	// Older DaemonSet pod (oldBin, epoch=100) acquires Lease during rolling update:
+	// it must NOT clear badBin's breaker and must NOT dial any targets.
+	dOld := newFakeDialer()
+	cfgOld := testConfig(t, cs, dOld, oldBin)
+	cfgOld.VarsDir = varsDir
+	cfgOld.CanaryMode = envx.ModeOn
+	cfgOld.BuildEpoch = 100
+	cfgOld.SleepFn = func(context.Context, time.Duration) error { return nil }
+	sOld, err := New(cfgOld, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdLease(sOld)
+	sOld.Cycle(context.Background())
+	if len(dOld.dials()) != 0 {
+		t.Fatalf("older pod dialed %v while newer breaker active", dOld.dials())
+	}
+	leaseObj, err := cs.CoordinationV1().Leases("node-ops").Get(context.Background(), "node-host-agent-hubsync", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if leaseObj.Annotations[breakerAnnotationKey] != badSum {
+		t.Fatalf("older pod cleared/altered breaker: annotations=%v", leaseObj.Annotations)
+	}
+
+	// Pod running goodBin (epoch=300) clears active breaker, while badBin remains blocked via halted-shas.
+	dGood := newFakeDialer()
+	for _, ip := range []string{"10.0.1.1", "10.0.1.2", "10.0.1.3"} {
+		fc := newFakeConn()
+		installCanaryVerifyHook(fc, "active", "200", `msg="hostconfig: cycle done" errors=0`)
+		dGood.conns[ip] = fc
+	}
+	cfgGood := testConfig(t, cs, dGood, goodBin)
+	cfgGood.VarsDir = varsDir
+	cfgGood.CanaryMode = envx.ModeOn
+	cfgGood.BuildEpoch = 300
+	cfgGood.SleepFn = func(context.Context, time.Duration) error { return nil }
+	sGood, err := New(cfgGood, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdLease(sGood)
+	sGood.Cycle(context.Background())
+	if len(dGood.dials()) != 4 {
+		t.Fatalf("newer goodBin dials=%v want 4", dGood.dials())
+	}
+	// If badBin ever gets the Lease back later, halted-shas still blocks it!
+	dBad2 := newFakeDialer()
+	cfgBad2 := testConfig(t, cs, dBad2, badBin)
+	cfgBad2.VarsDir = varsDir
+	cfgBad2.CanaryMode = envx.ModeOn
+	cfgBad2.BuildEpoch = 200
+	sBad2, err := New(cfgBad2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdLease(sBad2)
+	sBad2.Cycle(context.Background())
+	if len(dBad2.dials()) != 0 {
+		t.Fatalf("known-bad SHA resumed rolling out after newer deploy: %v", dBad2.dials())
 	}
 }
 

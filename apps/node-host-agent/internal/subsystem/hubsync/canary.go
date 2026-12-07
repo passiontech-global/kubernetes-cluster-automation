@@ -36,9 +36,12 @@ import (
 )
 
 const (
-	breakerAnnotationKey       = "hubsync.node-ops.io/rollout-breaker-sha256"
-	breakerReasonAnnotationKey = "hubsync.node-ops.io/rollout-breaker-reason"
-	breakerResetAnnotationKey  = "hubsync.node-ops.io/rollout-breaker-reset"
+	breakerAnnotationKey          = "hubsync.node-ops.io/rollout-breaker-sha256"
+	breakerReasonAnnotationKey    = "hubsync.node-ops.io/rollout-breaker-reason"
+	breakerResetAnnotationKey     = "hubsync.node-ops.io/rollout-breaker-reset"
+	breakerEpochAnnotationKey     = "hubsync.node-ops.io/rollout-breaker-epoch"
+	breakerHaltedSetAnnotationKey = "hubsync.node-ops.io/rollout-breaker-halted-shas"
+	maxHaltedSHAs                 = 16
 )
 
 var (
@@ -564,6 +567,46 @@ func breakerResetMatches(resetVal, haltedSHA string) bool {
 	return v == "true" || v == "1" || v == "reset" || (haltedSHA != "" && v == haltedSHA)
 }
 
+func (s *Syncer) localBuildEpoch() int64 {
+	if s.cfg.BuildEpoch > 0 {
+		return s.cfg.BuildEpoch
+	}
+	if s.cfg.LocalBinary != "" {
+		if st, err := os.Stat(s.cfg.LocalBinary); err == nil {
+			if ns := st.ModTime().UnixNano(); ns > 0 {
+				return ns
+			}
+		}
+	}
+	return 0
+}
+
+func parseHaltedSHASet(raw string) []string {
+	var out []string
+	for part := range strings.SplitSeq(raw, ",") {
+		sha := strings.TrimSpace(part)
+		if sha == "" || slices.Contains(out, sha) {
+			continue
+		}
+		out = append(out, sha)
+	}
+	if len(out) > maxHaltedSHAs {
+		out = out[len(out)-maxHaltedSHAs:]
+	}
+	return out
+}
+
+func appendHaltedSHA(raw, sha string) string {
+	shas := parseHaltedSHASet(raw)
+	if sha != "" && !slices.Contains(shas, sha) {
+		shas = append(shas, sha)
+	}
+	if len(shas) > maxHaltedSHAs {
+		shas = shas[len(shas)-maxHaltedSHAs:]
+	}
+	return strings.Join(shas, ",")
+}
+
 func (s *Syncer) checkRolloutBreaker(ctx context.Context, localSum string) (bool, error) {
 	s.lease.opMu.Lock()
 	defer s.lease.opMu.Unlock()
@@ -576,20 +619,41 @@ func (s *Syncer) checkRolloutBreaker(ctx context.Context, localSum string) (bool
 		return false, err
 	}
 	haltedSHA := strings.TrimSpace(cur.Annotations[breakerAnnotationKey])
-	if haltedSHA == "" {
+	haltedSet := parseHaltedSHASet(cur.Annotations[breakerHaltedSetAnnotationKey])
+	if haltedSHA == "" && len(haltedSet) == 0 {
 		return false, nil
 	}
-	if haltedSHA != localSum || breakerResetMatches(cur.Annotations[breakerResetAnnotationKey], haltedSHA) {
-		if err := s.clearRolloutBreakerLocked(ctx, haltedSHA); err != nil {
+	if breakerResetMatches(cur.Annotations[breakerResetAnnotationKey], haltedSHA) {
+		if err := s.clearRolloutBreakerLocked(ctx, haltedSHA, true); err != nil {
 			return false, err
 		}
 		return false, nil
 	}
+	if (haltedSHA != "" && haltedSHA == localSum) || (localSum != "" && slices.Contains(haltedSet, localSum)) {
+		s.rolloutHalted.WithLabelValues(localSum).Set(1)
+		return true, nil
+	}
+	if haltedSHA == "" {
+		return false, nil
+	}
+	haltedEpoch, _ := strconv.ParseInt(strings.TrimSpace(cur.Annotations[breakerEpochAnnotationKey]), 10, 64)
+	localEpoch := s.localBuildEpoch()
+	if haltedEpoch > 0 && localEpoch > haltedEpoch {
+		// Newer release binary than the halted one: clear active breaker while
+		// keeping halted-shas history so rolled-back/known-bad pods remain halted.
+		if err := s.clearRolloutBreakerLocked(ctx, haltedSHA, false); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	s.cfg.Log.Warn("hubsync: rollout breaker active for another sha — refusing auto-clear without newer build epoch",
+		"halted_sha256", haltedSHA, "local_sha256", localSum,
+		"halted_epoch", haltedEpoch, "local_epoch", localEpoch)
 	s.rolloutHalted.WithLabelValues(localSum).Set(1)
 	return true, nil
 }
 
-func (s *Syncer) clearRolloutBreakerLocked(ctx context.Context, prevSHA string) error {
+func (s *Syncer) clearRolloutBreakerLocked(ctx context.Context, prevSHA string, clearHistory bool) error {
 	const maxRetries = 5
 	for range maxRetries {
 		cur, err := s.lease.leaseGet(ctx)
@@ -607,6 +671,10 @@ func (s *Syncer) clearRolloutBreakerLocked(ctx context.Context, prevSHA string) 
 		delete(cur.Annotations, breakerAnnotationKey)
 		delete(cur.Annotations, breakerReasonAnnotationKey)
 		delete(cur.Annotations, breakerResetAnnotationKey)
+		delete(cur.Annotations, breakerEpochAnnotationKey)
+		if clearHistory {
+			delete(cur.Annotations, breakerHaltedSetAnnotationKey)
+		}
 		if err := s.lease.leaseUpdate(ctx, cur); err != nil {
 			if apierrors.IsConflict(err) {
 				continue
@@ -614,7 +682,7 @@ func (s *Syncer) clearRolloutBreakerLocked(ctx context.Context, prevSHA string) 
 			return err
 		}
 		s.rolloutHalted.WithLabelValues(prevSHA).Set(0)
-		s.cfg.Log.Info("hubsync: rollout circuit breaker cleared", "prev_sha256", prevSHA)
+		s.cfg.Log.Info("hubsync: rollout circuit breaker cleared", "prev_sha256", prevSHA, "clear_history", clearHistory)
 		return nil
 	}
 	return errors.New("clear rollout breaker: conflict retries exhausted")
@@ -631,6 +699,7 @@ func (s *Syncer) tripRolloutBreaker(ctx context.Context, localSum, reason string
 		return fmt.Errorf("%w: refusing rollout breaker update without active lease", errCanaryAborted)
 	}
 	s.rolloutHalted.WithLabelValues(localSum).Set(1)
+	localEpoch := s.localBuildEpoch()
 	const maxRetries = 5
 	for range maxRetries {
 		cur, err := s.lease.leaseGet(ctx)
@@ -641,13 +710,18 @@ func (s *Syncer) tripRolloutBreaker(ctx context.Context, localSum, reason string
 			if dur <= 0 {
 				dur = 1
 			}
+			ann := map[string]string{
+				breakerAnnotationKey:          localSum,
+				breakerReasonAnnotationKey:    reason,
+				breakerHaltedSetAnnotationKey: localSum,
+			}
+			if localEpoch > 0 {
+				ann[breakerEpochAnnotationKey] = strconv.FormatInt(localEpoch, 10)
+			}
 			l := &coordv1.Lease{
 				ObjectMeta: metav1.ObjectMeta{
-					Name: s.cfg.LeaseName,
-					Annotations: map[string]string{
-						breakerAnnotationKey:       localSum,
-						breakerReasonAnnotationKey: reason,
-					},
+					Name:        s.cfg.LeaseName,
+					Annotations: ann,
 				},
 				Spec: coordv1.LeaseSpec{
 					HolderIdentity:       &id,
@@ -672,6 +746,10 @@ func (s *Syncer) tripRolloutBreaker(ctx context.Context, localSum, reason string
 		}
 		cur.Annotations[breakerAnnotationKey] = localSum
 		cur.Annotations[breakerReasonAnnotationKey] = reason
+		cur.Annotations[breakerHaltedSetAnnotationKey] = appendHaltedSHA(cur.Annotations[breakerHaltedSetAnnotationKey], localSum)
+		if localEpoch > 0 {
+			cur.Annotations[breakerEpochAnnotationKey] = strconv.FormatInt(localEpoch, 10)
+		}
 		delete(cur.Annotations, breakerResetAnnotationKey)
 		if uerr := s.lease.leaseUpdate(ctx, cur); uerr != nil {
 			if apierrors.IsConflict(uerr) {

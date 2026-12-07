@@ -275,7 +275,28 @@ func (p *Pruner) trimTopLevelDirsRoot(ctx context.Context, dirRoot *os.Root, buc
 	log.Info(bucket+" trimmed",
 		"beforeGiB", float64(sz)/(1<<30),
 		"freedGiB", float64(freed)/(1<<30))
-	return sz - uint64(removedBytes)
+	return subSat(sz, removedBytes)
+}
+
+// subSat subtracts a signed freed byte count from an unsigned total,
+// saturating at 0 so concurrent growth between walk and unlink never
+// wraps uint64 to ~18 EiB.
+func subSat(total uint64, delta int64) uint64 {
+	if delta <= 0 {
+		return total
+	}
+	u := uint64(delta)
+	if u >= total {
+		return 0
+	}
+	return total - u
+}
+
+func subSatU64(total, delta uint64) uint64 {
+	if delta >= total {
+		return 0
+	}
+	return total - delta
 }
 
 // pruneAndCapSharedTopLevelDirsRoot folds age-pruning, empty-dir collapse,
@@ -557,16 +578,17 @@ func (p *Pruner) pruneAndCapBucketFilesRoot(ctx context.Context, scRoot *os.Root
 			lastErr = err
 		}
 	}
-	sz -= uint64(freed)
+	beforeSz := sz
+	sz = subSat(sz, freed)
 	if deleted > 0 {
 		_, freedDirs := p.collapseEmptyDirBlocksRoot(ctx, dirRoot, bucket, dirs, false, log)
-		sz -= freedDirs
+		sz = subSatU64(sz, freedDirs)
 	}
 	if failed > 0 {
 		log.Warn(bucket+": trim removals failed", "files", failed, "error", lastErr)
 	}
 	log.Info(bucket+" trimmed",
-		"beforeGiB", float64(sz+uint64(freed))/(1<<30),
+		"beforeGiB", float64(beforeSz)/(1<<30),
 		"freedGiB", float64(freed)/(1<<30))
 	return sz, true
 }

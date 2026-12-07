@@ -5,7 +5,10 @@ package apiprober
 
 import (
 	"context"
+	"slices"
 	"sync"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 )
 
 // probeVerdict is one backend's probe-round outcome — the two
@@ -305,6 +308,13 @@ func (p *Prober) probeOne(ctx context.Context, b *backend,
 			if st.ok >= p.eff.recoverC {
 				if p.eff.mode == ModeEnforce {
 					svname, inPrimary := actionTarget(*b, svnameByAddr)
+					// Skip ArbitrateEnable (flock + disk reload + log spam) when
+					// foreign owner(s) hold primary MAINT and apiprober holds no claim (M-01).
+					if !st.drained && p.drainArbitrationEnabled() && p.drainLedger != nil {
+						if owners := p.drainLedger.Owners(p.eff.backend, svname); len(owners) > 0 && !slices.Contains(owners, hoststate.HAProxyOwnerAPIProber) {
+							return v
+						}
+					}
 					enabled, heldByOwners, err := p.tryArbitratedEnable(ctx, svname, !inPrimary)
 					switch {
 					case err != nil:

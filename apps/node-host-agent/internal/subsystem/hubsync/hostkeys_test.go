@@ -10,9 +10,16 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	k8stesting "k8s.io/client-go/testing"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 )
 
 func testHostKey(t *testing.T) ssh.PublicKey {
@@ -212,5 +219,79 @@ func TestHostPortAddrNetwork(t *testing.T) {
 	a := hostPortAddr("node-a:22")
 	if a.Network() != "tcp" || a.String() != "node-a:22" {
 		t.Fatalf("hostPortAddr = (%q, %q), want (tcp, node-a:22)", a.Network(), a.String())
+	}
+}
+
+func TestParseHostKeySpecNormalizesIPv6AndPorts(t *testing.T) {
+	keyA := testHostKey(t)
+	keyB := testHostKey(t)
+	fpA := ssh.FingerprintSHA256(keyA)
+	fpB := ssh.FingerprintSHA256(keyB)
+	p := testPolicy(t, "[2001:db8::1]="+fpA+",10.0.0.2:2222="+fpB, "", "", false)
+	if err := p.verify("[2001:db8::1]:22", keyA); err != nil {
+		t.Fatalf("bracketed IPv6 pin missed: %v", err)
+	}
+	if err := p.verify("10.0.0.2:2222", keyB); err != nil {
+		t.Fatalf("host:port pin missed: %v", err)
+	}
+	if err := p.verify("10.0.0.2:2222", keyA); err == nil {
+		t.Fatal("wrong key accepted for host:port pin")
+	}
+}
+
+func TestSSHCommandTimeoutSystemctl(t *testing.T) {
+	c := &sshConn{
+		timeout:   15 * time.Second,
+		opTimeout: 180 * time.Second,
+	}
+	if got := c.commandTimeout("systemctl restart node-host-agent.service"); got != 180*time.Second {
+		t.Fatalf("systemctl restart timeout=%v want 180s", got)
+	}
+	if got := c.commandTimeout("sha256sum /usr/local/bin/node-host-agent"); got != 15*time.Second {
+		t.Fatalf("metadata probe timeout=%v want 15s", got)
+	}
+	c2 := &sshConn{timeout: 15 * time.Second}
+	if got := c2.commandTimeout("systemctl daemon-reload"); got != 90*time.Second {
+		t.Fatalf("systemctl zero opTimeout=%v want 90s", got)
+	}
+}
+
+func TestTOFUConfigMapContinuityAndForbiddenFallback(t *testing.T) {
+	cs := testutil.FakeKube()
+	key1 := testHostKey(t)
+	key2 := testHostKey(t)
+
+	// Worker A trusts key1 on first contact and persists it to ConfigMap.
+	pA := testPolicy(t, "", "", filepath.Join(t.TempDir(), "hubsync_known_hosts"), false)
+	pA.client = cs
+	pA.cmNamespace = "node-ops"
+	if err := pA.verify("10.0.0.55", key1); err != nil {
+		t.Fatalf("worker A first contact: %v", err)
+	}
+
+	// Worker B (fresh local dir after Lease failover) sees key1 via ConfigMap and blocks MITM key2!
+	pB := testPolicy(t, "", "", filepath.Join(t.TempDir(), "hubsync_known_hosts"), false)
+	pB.client = cs
+	pB.cmNamespace = "node-ops"
+	if err := pB.verify("10.0.0.55", key1); err != nil {
+		t.Fatalf("worker B expected key1 via ConfigMap: %v", err)
+	}
+	if err := pB.verify("10.0.0.55", key2); err == nil || !strings.Contains(err.Error(), "changed since first trust") {
+		t.Fatalf("worker B accepted MITM key2 after failover: %v", err)
+	}
+
+	// On 403 Forbidden from ConfigMap RBAC, falls back cleanly to node-local TOFU.
+	cs403 := testutil.FakeKube()
+	cs403.PrependReactor("*", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, tofuConfigMapName, os.ErrPermission)
+	})
+	pC := testPolicy(t, "", "", filepath.Join(t.TempDir(), "hubsync_known_hosts"), false)
+	pC.client = cs403
+	pC.cmNamespace = "node-ops"
+	if err := pC.verify("10.0.0.56", key1); err != nil {
+		t.Fatalf("403 fallback should still trust locally: %v", err)
+	}
+	if !pC.cmForbidden.Load() {
+		t.Fatal("expected cmForbidden to be latched on 403")
 	}
 }

@@ -244,11 +244,12 @@ func (n *Deps) CheckNebulaMTUBlackhole(ctx context.Context,
 			"-M", "do", "-s", mtuDFSize, peer})
 	}
 
-	// Peer fanout: use the deduplicated probe target list, checking the
+	// Peer fanout: prefer overlay tunnel targets (markers) over underlay
+	// public IPs (H-02 / 2026-11-27 ISP ICMP filter incident), checking the
 	// alive-peer cache first so steady-state healthy cycles run the DF
 	// ping directly (0 small-ping forks). On DF failure, always verify
 	// small ping on the same peer before counting a blackhole.
-	targets := uniqueProbeTargets(wd)
+	targets := overlayPreferredTargets(wd)
 	cachedPeer := n.cachedAlivePeer(targets)
 	if cachedPeer != "" {
 		out, err := dfPing(cachedPeer)

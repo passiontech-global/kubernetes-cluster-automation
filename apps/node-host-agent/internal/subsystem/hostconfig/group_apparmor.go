@@ -76,9 +76,18 @@ func (c *cyc) convergeBuildkitAppArmor() {
 	if _, u := c.t.Vars.Get("buildkit_rootless_apparmor_enabled").(jinja.Undefined); !u {
 		if b, err := os.ReadFile(r.hp(buildkitRootlessAppArmorPath)); err == nil &&
 			strings.HasPrefix(string(b), managedDropInPrefix) {
-			if ch, _ := r.removeManaged(buildkitRootlessAppArmorPath); ch && r.apparmorParserAvailable() {
-				_, _ = r.run(ctx, "apparmor_parser", "-R", buildkitRootlessProfileName)
+			// Unload the kernel profile using its file path BEFORE removing
+			// the file from /etc/apparmor.d (apparmor_parser -R requires a
+			// file path or stdin, not a bare profile name).
+			if r.apparmorParserAvailable() {
+				if out, rerr := r.run(ctx, "apparmor_parser", "-R", buildkitRootlessAppArmorPath); rerr != nil {
+					c.err("security: apparmor_parser -R failed",
+						"path", buildkitRootlessAppArmorPath, "out", out, "error", rerr)
+				} else {
+					r.actions.WithLabelValues("apparmor_parser -R " + buildkitRootlessAppArmorPath).Inc()
+				}
 			}
+			_, _ = r.removeManaged(buildkitRootlessAppArmorPath)
 		}
 	}
 }

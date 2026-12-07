@@ -149,8 +149,9 @@ type hubMetricsRule struct {
 }
 
 type hubMetricsPlan struct {
-	rules []hubMetricsRule
-	ports []string
+	rules  []hubMetricsRule
+	ports  []string
+	allow6 []string
 }
 
 func (c *cyc) buildHubMetricsPlan() (hubMetricsPlan, bool) {
@@ -176,10 +177,11 @@ func (c *cyc) buildHubMetricsPlan() (hubMetricsPlan, bool) {
 	if !safe {
 		return hubMetricsPlan{}, false
 	}
+	ipsV4, ipsV6 := splitAddrFamilies(ips)
 	mb := c.markerBase()
 	var rules []hubMetricsRule
 	for _, mport := range ports {
-		for _, ip := range ips {
+		for _, ip := range ipsV4 {
 			rules = append(rules, hubMetricsRule{src: ip, dport: mport, target: "ACCEPT"})
 		}
 		rules = append(rules,
@@ -187,7 +189,7 @@ func (c *cyc) buildHubMetricsPlan() (hubMetricsPlan, bool) {
 			hubMetricsRule{dport: mport, target: "DROP"},
 		)
 	}
-	return hubMetricsPlan{rules: rules, ports: ports}, true
+	return hubMetricsPlan{rules: rules, ports: ports, allow6: ipsV6}, true
 }
 
 func (p hubMetricsPlan) renderScript(applyChain, applyHooks bool) string {
@@ -248,6 +250,33 @@ func (c *cyc) convergeHubMetricsFW() {
 				"error", rerr, "out", strings.TrimSpace(out))
 		}
 	}
+	c.convergeHubMetricsV6(plan)
+}
+
+// convergeHubMetricsV6 closes the IPv6 dual-stack exposure on :9100/:9115
+// (and any hub_metrics_extra_ports) via nftables table ip6 hubmetrics_guard
+// so wildcard [::] listeners are never reachable over public IPv6 (M-05).
+func (c *cyc) convergeHubMetricsV6(plan hubMetricsPlan) {
+	if len(plan.ports) == 0 {
+		return
+	}
+	var allow6Rule string
+	if len(plan.allow6) > 0 {
+		allow6Rule = fmt.Sprintf("        ip6 saddr { %s } tcp dport { %s } accept\n",
+			strings.Join(plan.allow6, ", "), strings.Join(plan.ports, ", "))
+	}
+	nft := fmt.Sprintf(`# Managed by node-config-agent - block IPv6 metrics ports from non-cluster sources
+destroy table ip6 hubmetrics_guard
+table ip6 hubmetrics_guard {
+    chain input {
+        type filter hook input priority filter - 10; policy accept;
+        iifname "lo" accept
+%s        tcp dport { %s } drop
+    }
+}
+`, allow6Rule, strings.Join(plan.ports, ", "))
+	c.applyNftUnit("hubmetrics-v6-guard", "/etc/hubmetrics-v6-guard.nft",
+		[]byte(nft), "hubmetrics IPv6 guard (block non-cluster sources)")
 }
 
 func hubMetricsChainMatches(raw string, want []hubMetricsRule) bool {

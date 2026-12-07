@@ -108,11 +108,10 @@ func (p *Prober) tryArbitratedEnable(ctx context.Context, svname string,
 		primaryHeld = slices.Clone(res.RemainingOwners)
 	}
 
-	p.tryEnableCompanions(ctx, svname)
-
 	if len(primaryHeld) > 0 {
 		return false, primaryHeld, nil
 	}
+	p.tryEnableCompanions(ctx, svname)
 	return true, nil, nil
 }
 

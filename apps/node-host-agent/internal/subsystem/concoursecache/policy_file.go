@@ -5,9 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"time"
 
 	"go.yaml.in/yaml/v3"
+)
+
+const (
+	maxPolicyGiB int64 = math.MaxInt64 >> 30
+	maxPolicyMiB int64 = math.MaxInt64 >> 20
 )
 
 // policyFile defines the unified YAML/JSON policy schema loaded from
@@ -155,6 +161,16 @@ func requirePositiveInt64(name string, p *int64) error {
 	return nil
 }
 
+func requireBoundedInt64(name string, p *int64, maxVal int64) error {
+	if err := requirePositiveInt64(name, p); err != nil {
+		return err
+	}
+	if p != nil && *p > maxVal {
+		return fmt.Errorf("concourse-cache policy: %s exceeds max %d (got %d)", name, maxVal, *p)
+	}
+	return nil
+}
+
 func requirePositiveDuration(name string, p *string, out *time.Duration) error {
 	if p == nil {
 		return nil
@@ -172,10 +188,10 @@ func requirePositiveDuration(name string, p *string, out *time.Duration) error {
 
 func validatePolicyFile(pf *policyFile) error {
 	if pf.Global != nil {
-		if err := requirePositiveInt64("global.high_gib", pf.Global.HighGiB); err != nil {
+		if err := requireBoundedInt64("global.high_gib", pf.Global.HighGiB, maxPolicyGiB); err != nil {
 			return err
 		}
-		if err := requirePositiveInt64("global.low_gib", pf.Global.LowGiB); err != nil {
+		if err := requireBoundedInt64("global.low_gib", pf.Global.LowGiB, maxPolicyGiB); err != nil {
 			return err
 		}
 	}
@@ -204,10 +220,10 @@ func validatePolicyFile(pf *policyFile) error {
 	}
 	b := pf.Buckets
 	if b.GoBuild != nil {
-		if err := requirePositiveInt64("buckets.go_build.high_gib", b.GoBuild.HighGiB); err != nil {
+		if err := requireBoundedInt64("buckets.go_build.high_gib", b.GoBuild.HighGiB, maxPolicyGiB); err != nil {
 			return err
 		}
-		if err := requirePositiveInt64("buckets.go_build.low_gib", b.GoBuild.LowGiB); err != nil {
+		if err := requireBoundedInt64("buckets.go_build.low_gib", b.GoBuild.LowGiB, maxPolicyGiB); err != nil {
 			return err
 		}
 		if err := requirePositiveDuration("buckets.go_build.grace_age", b.GoBuild.GraceAge, &b.GoBuild.graceAgeParsed); err != nil {
@@ -215,10 +231,10 @@ func validatePolicyFile(pf *policyFile) error {
 		}
 	}
 	if b.CasPkgs != nil {
-		if err := requirePositiveInt64("buckets.cas_pkgs.high_gib", b.CasPkgs.HighGiB); err != nil {
+		if err := requireBoundedInt64("buckets.cas_pkgs.high_gib", b.CasPkgs.HighGiB, maxPolicyGiB); err != nil {
 			return err
 		}
-		if err := requirePositiveInt64("buckets.cas_pkgs.low_gib", b.CasPkgs.LowGiB); err != nil {
+		if err := requireBoundedInt64("buckets.cas_pkgs.low_gib", b.CasPkgs.LowGiB, maxPolicyGiB); err != nil {
 			return err
 		}
 		if err := requirePositiveDuration("buckets.cas_pkgs.max_age", b.CasPkgs.MaxAge, &b.CasPkgs.maxAgeParsed); err != nil {
@@ -229,16 +245,16 @@ func validatePolicyFile(pf *policyFile) error {
 		}
 	}
 	if b.Mise != nil {
-		if err := requirePositiveInt64("buckets.mise.high_gib", b.Mise.HighGiB); err != nil {
+		if err := requireBoundedInt64("buckets.mise.high_gib", b.Mise.HighGiB, maxPolicyGiB); err != nil {
 			return err
 		}
-		if err := requirePositiveInt64("buckets.mise.low_gib", b.Mise.LowGiB); err != nil {
+		if err := requireBoundedInt64("buckets.mise.low_gib", b.Mise.LowGiB, maxPolicyGiB); err != nil {
 			return err
 		}
-		if err := requirePositiveInt64("buckets.mise.pressure_high_gib", b.Mise.PressureHighGiB); err != nil {
+		if err := requireBoundedInt64("buckets.mise.pressure_high_gib", b.Mise.PressureHighGiB, maxPolicyGiB); err != nil {
 			return err
 		}
-		if err := requirePositiveInt64("buckets.mise.pressure_low_gib", b.Mise.PressureLowGiB); err != nil {
+		if err := requireBoundedInt64("buckets.mise.pressure_low_gib", b.Mise.PressureLowGiB, maxPolicyGiB); err != nil {
 			return err
 		}
 		if err := requirePositiveDuration("buckets.mise.max_age", b.Mise.MaxAge, &b.Mise.maxAgeParsed); err != nil {
@@ -249,24 +265,24 @@ func validatePolicyFile(pf *policyFile) error {
 		}
 	}
 	if b.GoMod != nil {
-		if err := requirePositiveInt64("buckets.go_mod.high_gib", b.GoMod.HighGiB); err != nil {
+		if err := requireBoundedInt64("buckets.go_mod.high_gib", b.GoMod.HighGiB, maxPolicyGiB); err != nil {
 			return err
 		}
-		if err := requirePositiveInt64("buckets.go_mod.low_gib", b.GoMod.LowGiB); err != nil {
+		if err := requireBoundedInt64("buckets.go_mod.low_gib", b.GoMod.LowGiB, maxPolicyGiB); err != nil {
 			return err
 		}
-		if err := requirePositiveInt64("buckets.go_mod.pressure_high_gib", b.GoMod.PressureHighGiB); err != nil {
+		if err := requireBoundedInt64("buckets.go_mod.pressure_high_gib", b.GoMod.PressureHighGiB, maxPolicyGiB); err != nil {
 			return err
 		}
-		if err := requirePositiveInt64("buckets.go_mod.pressure_low_gib", b.GoMod.PressureLowGiB); err != nil {
+		if err := requireBoundedInt64("buckets.go_mod.pressure_low_gib", b.GoMod.PressureLowGiB, maxPolicyGiB); err != nil {
 			return err
 		}
 	}
 	if b.Build != nil {
-		if err := requirePositiveInt64("buckets.build.high_gib", b.Build.HighGiB); err != nil {
+		if err := requireBoundedInt64("buckets.build.high_gib", b.Build.HighGiB, maxPolicyGiB); err != nil {
 			return err
 		}
-		if err := requirePositiveInt64("buckets.build.low_gib", b.Build.LowGiB); err != nil {
+		if err := requireBoundedInt64("buckets.build.low_gib", b.Build.LowGiB, maxPolicyGiB); err != nil {
 			return err
 		}
 		if err := requirePositiveDuration("buckets.build.max_age", b.Build.MaxAge, &b.Build.maxAgeParsed); err != nil {
@@ -274,30 +290,30 @@ func validatePolicyFile(pf *policyFile) error {
 		}
 	}
 	if b.Turbo != nil {
-		if err := requirePositiveInt64("buckets.turbo.high_gib", b.Turbo.HighGiB); err != nil {
+		if err := requireBoundedInt64("buckets.turbo.high_gib", b.Turbo.HighGiB, maxPolicyGiB); err != nil {
 			return err
 		}
-		if err := requirePositiveInt64("buckets.turbo.low_gib", b.Turbo.LowGiB); err != nil {
+		if err := requireBoundedInt64("buckets.turbo.low_gib", b.Turbo.LowGiB, maxPolicyGiB); err != nil {
 			return err
 		}
 	}
 	if b.NodeDeps != nil {
-		if err := requirePositiveInt64("buckets.node_deps.high_gib", b.NodeDeps.HighGiB); err != nil {
+		if err := requireBoundedInt64("buckets.node_deps.high_gib", b.NodeDeps.HighGiB, maxPolicyGiB); err != nil {
 			return err
 		}
-		if err := requirePositiveInt64("buckets.node_deps.low_gib", b.NodeDeps.LowGiB); err != nil {
+		if err := requireBoundedInt64("buckets.node_deps.low_gib", b.NodeDeps.LowGiB, maxPolicyGiB); err != nil {
 			return err
 		}
-		if err := requirePositiveInt64("buckets.node_deps.manifests_high_mib", b.NodeDeps.ManifestsHighMiB); err != nil {
+		if err := requireBoundedInt64("buckets.node_deps.manifests_high_mib", b.NodeDeps.ManifestsHighMiB, maxPolicyMiB); err != nil {
 			return err
 		}
-		if err := requirePositiveInt64("buckets.node_deps.manifests_low_mib", b.NodeDeps.ManifestsLowMiB); err != nil {
+		if err := requireBoundedInt64("buckets.node_deps.manifests_low_mib", b.NodeDeps.ManifestsLowMiB, maxPolicyMiB); err != nil {
 			return err
 		}
-		if err := requirePositiveInt64("buckets.node_deps.overlays_high_mib", b.NodeDeps.OverlaysHighMiB); err != nil {
+		if err := requireBoundedInt64("buckets.node_deps.overlays_high_mib", b.NodeDeps.OverlaysHighMiB, maxPolicyMiB); err != nil {
 			return err
 		}
-		if err := requirePositiveInt64("buckets.node_deps.overlays_low_mib", b.NodeDeps.OverlaysLowMiB); err != nil {
+		if err := requireBoundedInt64("buckets.node_deps.overlays_low_mib", b.NodeDeps.OverlaysLowMiB, maxPolicyMiB); err != nil {
 			return err
 		}
 		if err := requirePositiveDuration("buckets.node_deps.max_age", b.NodeDeps.MaxAge, &b.NodeDeps.maxAgeParsed); err != nil {
@@ -305,10 +321,10 @@ func validatePolicyFile(pf *policyFile) error {
 		}
 	}
 	if b.GoPath != nil {
-		if err := requirePositiveInt64("buckets.go_path.high_gib", b.GoPath.HighGiB); err != nil {
+		if err := requireBoundedInt64("buckets.go_path.high_gib", b.GoPath.HighGiB, maxPolicyGiB); err != nil {
 			return err
 		}
-		if err := requirePositiveInt64("buckets.go_path.low_gib", b.GoPath.LowGiB); err != nil {
+		if err := requireBoundedInt64("buckets.go_path.low_gib", b.GoPath.LowGiB, maxPolicyGiB); err != nil {
 			return err
 		}
 		if err := requirePositiveDuration("buckets.go_path.max_age", b.GoPath.MaxAge, &b.GoPath.maxAgeParsed); err != nil {
@@ -323,7 +339,7 @@ func validatePolicyFile(pf *policyFile) error {
 			return err
 		}
 	}
-	if err := requirePositiveInt64("buckets.ctrf_ledger_max_mib", b.CtrfLedgerMaxMiB); err != nil {
+	if err := requireBoundedInt64("buckets.ctrf_ledger_max_mib", b.CtrfLedgerMaxMiB, maxPolicyMiB); err != nil {
 		return err
 	}
 	return nil

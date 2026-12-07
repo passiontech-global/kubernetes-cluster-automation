@@ -4,10 +4,14 @@
 package hostconfig
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/fileconf"
 )
 
 func TestUnpinRemovesBothMarkerStyles(t *testing.T) {
@@ -189,5 +193,56 @@ func TestPinHostsPrependsSeparatorWithoutTrailingNewline(t *testing.T) {
 	got := hostRead(t, r, "/etc/hosts")
 	if !strings.Contains(got, "localhost\n# BEGIN api-local-lb managed block") {
 		t.Fatalf("managed block glued onto the prior entry:\n%q", got)
+	}
+}
+
+func TestConcurrentHostsBlockEditsDoNotLoseUpdates(t *testing.T) {
+	// H-01: Concurrent /etc/hosts read-modify-write from hostconfig and an
+	// external EditHostsLocked writer (modeling nethealth dns_fallback) must
+	// never clobber each other's managed blocks.
+	vars := lbVars(t)
+	sr := lbRunner()
+	r := newLBHost(t, vars, sr)
+	hostsPath := r.hp("/etc/hosts")
+	hostWrite(t, r, "/etc/hosts", "127.0.0.1 localhost\n")
+
+	dnsSpec := fileconf.BlockSpec{Begin: "# BEGIN node-watchdog-dns", End: "# END node-watchdog-dns"}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 20 {
+			c := loadCyc(t, r, vars, "node-b")
+			c.pinHosts()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range 20 {
+			inner := ""
+			if i%2 == 0 {
+				inner = "10.0.0.2 api.test.internal\n"
+			}
+			_ = fileconf.EditHostsLocked(context.Background(), hostsPath, func(cur []byte, exists bool) ([]byte, bool, error) {
+				if !exists {
+					return nil, false, os.ErrNotExist
+				}
+				next, ch := fileconf.RenderTailHostsBlock(string(cur), dnsSpec, inner, nil)
+				return []byte(next), ch, nil
+			})
+		}
+	}()
+	wg.Wait()
+	// Converge both one final time concurrently/sequentially and verify both survive.
+	_ = fileconf.EditHostsLocked(context.Background(), hostsPath, func(cur []byte, _ bool) ([]byte, bool, error) {
+		next, ch := fileconf.RenderTailHostsBlock(string(cur), dnsSpec, "10.0.0.2 api.test.internal\n", nil)
+		return []byte(next), ch, nil
+	})
+	loadCyc(t, r, vars, "node-b").pinHosts()
+
+	got := hostRead(t, r, "/etc/hosts")
+	if !strings.Contains(got, "# BEGIN api-local-lb managed block") ||
+		!strings.Contains(got, "# BEGIN node-watchdog-dns") {
+		t.Fatalf("lost managed block under concurrent /etc/hosts writes:\n%s", got)
 	}
 }

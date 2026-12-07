@@ -122,8 +122,8 @@ func (p IPTablesKubeProxyPlan) CleanupCommands() [][]string {
 		if j.Chain == "" || !isSafeKubeProxyChain(j.Target) || len(j.DeleteArgs) == 0 {
 			continue
 		}
-		argv := make([]string, 0, 5+len(j.DeleteArgs))
-		argv = append(argv, "iptables", "-t", "nat", "-D", j.Chain)
+		argv := make([]string, 0, 7+len(j.DeleteArgs))
+		argv = append(argv, "iptables", "-w", "5", "-t", "nat", "-D", j.Chain)
 		argv = append(argv, j.DeleteArgs...)
 		cmds = append(cmds, argv)
 	}
@@ -131,13 +131,13 @@ func (p IPTablesKubeProxyPlan) CleanupCommands() [][]string {
 		if !isSafeKubeProxyChain(ch) {
 			continue
 		}
-		cmds = append(cmds, []string{"iptables", "-t", "nat", "-F", ch})
+		cmds = append(cmds, []string{"iptables", "-w", "5", "-t", "nat", "-F", ch})
 	}
 	for _, ch := range p.CustomChains {
 		if !isSafeKubeProxyChain(ch) {
 			continue
 		}
-		cmds = append(cmds, []string{"iptables", "-t", "nat", "-X", ch})
+		cmds = append(cmds, []string{"iptables", "-w", "5", "-t", "nat", "-X", ch})
 	}
 	return cmds
 }
