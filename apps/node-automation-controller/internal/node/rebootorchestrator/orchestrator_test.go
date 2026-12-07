@@ -915,4 +915,64 @@ func TestRebootOrchestratorEligibilityAndEmptyBootIDGuard(t *testing.T) {
 			t.Fatalf("expected Lease to stay in REBOOTING when recordedBootID is empty, got %q", gotLease.Annotations[leaseAnnoState])
 		}
 	})
+
+	t.Run("transient Node PATCH failure in enterRebootingState recovers on next runRebootingPass sweep", func(t *testing.T) {
+		clk := &fakeClock{t: now}
+		w1 := workerNode("w1", "boot-1", nodecond.NodeRebootRequired, 5*time.Minute, now)
+		w1.Spec.Unschedulable = true
+		w1.Annotations = map[string]string{kube.AnnoRebootOrchestratorLock: `{"state":"DRAINING"}`}
+		lease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: defaultLeaseNamespace,
+				Name:      defaultLeaseName,
+				UID:       "lease-uid-recover",
+				Annotations: map[string]string{
+					leaseAnnoState:  StateDraining,
+					leaseAnnoBootID: "boot-1",
+				},
+			},
+			Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To("w1")},
+		}
+		cs := fake.NewSimpleClientset(w1, lease)
+		var failNextNodePatch bool
+		failNextNodePatch = true
+		cs.PrependReactor("patch", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+			if failNextNodePatch {
+				failNextNodePatch = false
+				return true, nil, apierrors.NewInternalError(context.DeadlineExceeded)
+			}
+			return false, nil, nil
+		})
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{})
+
+		// Sweep 1: enterRebootingState updates Lease to REBOOTING, then transient Node PATCH fails.
+		err := o.run(ctx)
+		if err == nil {
+			t.Fatal("expected error from transient Node PATCH failure in enterRebootingState")
+		}
+		gotLease, _ := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{})
+		if gotLease.Annotations[leaseAnnoState] != StateRebooting {
+			t.Fatalf("Lease state = %q, want %q", gotLease.Annotations[leaseAnnoState], StateRebooting)
+		}
+		if gotLease.Annotations[leaseAnnoNonce] != "test-nonce-1234" {
+			t.Fatalf("Lease nonce = %q, want test-nonce-1234", gotLease.Annotations[leaseAnnoNonce])
+		}
+		gotNode := testutil.GetNode(t, cs, "w1")
+		if gotNode.Annotations[kube.AnnoRebootRequestNonce] != "" || gotNode.Annotations[kube.AnnoRebootRequestBootID] != "" {
+			t.Fatalf("expected missing request annotations after failed PATCH, got %v", gotNode.Annotations)
+		}
+
+		// Sweep 2: runRebootingPass idempotently re-stamps both annotations from the Lease.
+		clk.Advance(30 * time.Second)
+		if err := o.run(ctx); err != nil {
+			t.Fatalf("run 2 recovery sweep failed: %v", err)
+		}
+		gotNode = testutil.GetNode(t, cs, "w1")
+		if gotNode.Annotations[kube.AnnoRebootRequestNonce] != "test-nonce-1234" {
+			t.Fatalf("recovered nonce = %q, want test-nonce-1234", gotNode.Annotations[kube.AnnoRebootRequestNonce])
+		}
+		if gotNode.Annotations[kube.AnnoRebootRequestBootID] != "boot-1" {
+			t.Fatalf("recovered bootID = %q, want boot-1", gotNode.Annotations[kube.AnnoRebootRequestBootID])
+		}
+	})
 }

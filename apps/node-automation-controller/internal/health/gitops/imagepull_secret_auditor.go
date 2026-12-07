@@ -14,6 +14,7 @@ import (
 	"encoding/base64"
 	json "encoding/json/v2"
 	"fmt"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -60,6 +61,7 @@ type imagePullSecretAuditorCheck struct {
 	ssrfMu               sync.Mutex
 	ssrfTransports       map[*http.Transport]*http.Transport
 	defaultSSRFTransport *http.Transport
+	dialResolver         *net.Resolver
 }
 
 type cachedPullSecret struct {

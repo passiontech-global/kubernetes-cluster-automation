@@ -1042,6 +1042,30 @@ func (o *Orchestrator) runRebootingPass(
 		o.releaseLeaseBestEffort(ctx, log, lease, node, now)
 		return nil
 	}
+
+	// Recover idempotently if enterRebootingState transitioned the Lease to
+	// StateRebooting before a transient Node PATCH failure prevented stamping
+	// AnnoRebootRequestNonce / AnnoRebootRequestBootID onto the Node.
+	if recordedBootID != "" && curBootID == recordedBootID {
+		leaseNonce := lease.Annotations[leaseAnnoNonce]
+		if leaseNonce != "" &&
+			(node.Annotations[kube.AnnoRebootRequestNonce] != leaseNonce ||
+				node.Annotations[kube.AnnoRebootRequestBootID] != recordedBootID) {
+			executed, err := o.patchNodeAnnos(ctx, node, "reboot-orchestrator-stamp-nonce", map[string]any{
+				kube.AnnoRebootRequestNonce:  leaseNonce,
+				kube.AnnoRebootRequestBootID: recordedBootID,
+			}, nil, now)
+			if err != nil {
+				return fmt.Errorf("re-stamp reboot request nonce on %s: %w", node.Name, err)
+			}
+			if executed {
+				o.recordState(node.Name, StateRebooting)
+				log.Info("reboot-orchestrator REBOOTING: re-stamped nonce-authenticated reboot request",
+					"node", node.Name, "bootID", recordedBootID)
+			}
+		}
+	}
+
 	return o.renewLeaseIfNeeded(ctx, log, lease, node, now)
 }
 

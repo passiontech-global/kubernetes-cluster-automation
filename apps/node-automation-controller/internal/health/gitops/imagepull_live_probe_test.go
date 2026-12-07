@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -230,6 +231,112 @@ func TestImagePullLiveProbeOptInAndSSRFGuard(t *testing.T) {
 		}
 		if err == nil || hits.Load() != 0 {
 			t.Fatalf("expected SSRF dial rejection with non-nil *http.Transport client, got err=%v hits=%d", err, hits.Load())
+		}
+		if !errors.Is(err, errSSRFBlocked) {
+			t.Fatalf("expected dial-time SSRF rejection to wrap errSSRFBlocked, got %v", err)
+		}
+	})
+
+	t.Run("DNS hostname resolving to allowlisted CIDR succeeds while non-allowlisted private IP is blocked with errSSRFBlocked", func(t *testing.T) {
+		t.Setenv(envImagePullLiveProbeEnabled, "true")
+
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v2/" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+		u, _ := url.Parse(srv.URL)
+		_, port, _ := net.SplitHostPort(u.Host)
+
+		// Fake UDP DNS server responding with 127.0.0.1 for allowlisted CIDR test
+		// and 192.168.1.10 for non-allowlisted test.
+		var resolveIP atomic.Value
+		resolveIP.Store([4]byte{127, 0, 0, 1})
+		var lc net.ListenConfig
+		pc, err := lc.ListenPacket(t.Context(), "udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("ListenPacket: %v", err)
+		}
+		t.Cleanup(func() { _ = pc.Close() })
+		go func() {
+			buf := make([]byte, 512)
+			for {
+				n, addr, rerr := pc.ReadFrom(buf)
+				if rerr != nil {
+					return
+				}
+				q := buf[:n]
+				pos := 12
+				for pos < len(q) && q[pos] != 0 {
+					pos += 1 + int(q[pos])
+				}
+				if pos+5 <= len(q) {
+					pos += 5
+				}
+				ip4 := resolveIP.Load().([4]byte)
+				resp := make([]byte, 0, len(q)+16)
+				resp = append(resp, q[0], q[1], 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00)
+				resp = append(resp, q[12:pos]...)
+				resp = append(resp, 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04)
+				resp = append(resp, ip4[:]...)
+				_, _ = pc.WriteTo(resp, addr)
+			}
+		}()
+		resolver := &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "udp", pc.LocalAddr().String())
+			},
+		}
+
+		// Clone srv.Client() transport with InsecureSkipVerify for the hostname URL.
+		baseTr := srv.Client().Transport.(*http.Transport).Clone()
+		baseTr.TLSClientConfig.InsecureSkipVerify = true
+		testClient := &http.Client{Transport: baseTr}
+
+		// 1. DNS hostname resolving into allowlisted 127.0.0.0/8 CIDR succeeds end-to-end.
+		t.Setenv(envImagePullProbeAllowPrivateHosts, "127.0.0.0/8")
+		cs := fake.NewSimpleClientset(
+			pullPod("apps", "web-1", "regcred"),
+			dockerSecret("apps", "regcred", `{"auths":{"harbor.internal:`+port+`":{"auth":"dXNlcjpwYXNz"}}}`),
+		)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.HTTPClient = testClient
+		p.LookupHost = func(context.Context, string) ([]string, error) {
+			return []string{"127.0.0.1"}, nil
+		}
+		inner, chk := newImagePullSecretAuditorCheckForTest(p)
+		inner.dialResolver = resolver
+		res := probetest.Drive(t, t.Context(), p, chk)
+		if res.Pass {
+			t.Fatal("expected FAIL (live_auth_401) from allowlisted CIDR DNS registry")
+		}
+		if m := probetest.FindMetric(t, "node_automation_imagepull_secret_unhealthy",
+			map[string]string{"namespace": "apps", "secret": "regcred", "reason": "live_auth_401"}); m == nil {
+			t.Fatalf("expected live_auth_401 metric for CIDR-allowlisted DNS host, got res=%+v", res)
+		}
+
+		// 2. DNS hostname resolving to non-allowlisted private IP (192.168.1.10) is rejected at dial time with errSSRFBlocked.
+		resolveIP.Store([4]byte{192, 168, 1, 10})
+		req, reqErr := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://blocked.internal:"+port+"/v2/", nil)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		resp, dialErr := inner.probeHTTPClient(req.URL).Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if !errors.Is(dialErr, errSSRFBlocked) {
+			t.Fatalf("expected errSSRFBlocked when DNS resolves to non-allowlisted private IP, got %v", dialErr)
+		}
+
+		// 3. Trailing-dot localhost is rejected by validateProbeURL.
+		if _, verr := inner.validateProbeURL(t.Context(), "https://localhost.:5000/v2/", false); !errors.Is(verr, errSSRFBlocked) {
+			t.Fatalf("expected trailing-dot localhost rejected with errSSRFBlocked, got %v", verr)
 		}
 	})
 }

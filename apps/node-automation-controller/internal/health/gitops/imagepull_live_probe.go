@@ -85,6 +85,12 @@ func parseAllowPrivateHosts(raw string) privateHostAllowlist {
 			out.addrs = append(out.addrs, addr.Unmap())
 			continue
 		}
+		if !strings.Contains(tok, ":") {
+			tok = strings.TrimRight(tok, ".")
+		}
+		if tok == "" {
+			continue
+		}
 		if out.hosts == nil {
 			out.hosts = make(map[string]bool)
 		}
@@ -97,7 +103,8 @@ func (a privateHostAllowlist) allowsHost(hostPort, host string) bool {
 	if len(a.hosts) == 0 {
 		return false
 	}
-	return a.hosts[strings.ToLower(hostPort)] || a.hosts[strings.ToLower(host)]
+	normHost := strings.TrimRight(strings.ToLower(host), ".")
+	return a.hosts[strings.ToLower(hostPort)] || a.hosts[normHost]
 }
 
 func (a privateHostAllowlist) allowsAddr(addr netip.Addr) bool {
@@ -413,8 +420,9 @@ func (p *imagePullSecretAuditorCheck) newSSRFTransport(base *http.Transport) *ht
 	dialer := &net.Dialer{
 		Timeout:   imagePullLiveProbeTimeout,
 		KeepAlive: 30 * time.Second,
+		Resolver:  p.dialResolver,
 	}
-	ssrfDial := httpx.NewSSRFSafeDialContext(dialer, func(host string) bool {
+	ssrfDial := httpx.NewSSRFSafeDialContextWithIPAllow(dialer, func(host string) bool {
 		if p.allowPrivateHosts.allowsHost(host, host) {
 			return true
 		}
@@ -422,14 +430,21 @@ func (p *imagePullSecretAuditorCheck) newSSRFTransport(base *http.Transport) *ht
 			return p.allowPrivateHosts.allowsAddr(ip)
 		}
 		return false
-	})
+	}, p.allowPrivateHosts.allowsAddr)
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if host, _, err := net.SplitHostPort(addr); err == nil {
 			if p.allowPrivateHosts.allowsHost(addr, host) {
 				return dialer.DialContext(ctx, network, addr)
 			}
 		}
-		return ssrfDial(ctx, network, addr)
+		conn, err := ssrfDial(ctx, network, addr)
+		if err != nil {
+			if errors.Is(err, httpx.ErrSSRFBlocked) {
+				return nil, fmt.Errorf("%w: %w", errSSRFBlocked, err)
+			}
+			return nil, err
+		}
+		return conn, nil
 	}
 	return tr
 }
@@ -482,12 +497,12 @@ func (p *imagePullSecretAuditorCheck) validateProbeURL(ctx context.Context, rawU
 	if err != nil {
 		return nil, httpx.StripURLError(err)
 	}
+	hostPort := strings.ToLower(u.Host)
+	host := strings.TrimRight(strings.ToLower(stripPort(hostPort)), ".")
 	scheme := strings.ToLower(u.Scheme)
-	if scheme != "https" && (requireHTTPS || scheme != "http" || !p.allowPrivateHosts.allowsHost(u.Host, stripPort(u.Host))) {
+	if scheme != "https" && (requireHTTPS || scheme != "http" || !p.allowPrivateHosts.allowsHost(hostPort, host)) {
 		return nil, fmt.Errorf("%w: unsupported scheme %q", errSSRFBlocked, scheme)
 	}
-	hostPort := strings.ToLower(u.Host)
-	host := strings.ToLower(stripPort(hostPort))
 	if host == "" {
 		return nil, fmt.Errorf("%w: empty host", errSSRFBlocked)
 	}
@@ -498,7 +513,7 @@ func (p *imagePullSecretAuditorCheck) validateProbeURL(ctx context.Context, rawU
 		return nil, fmt.Errorf("%w: localhost target %q rejected", errSSRFBlocked, host)
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
-		if isBlockedProbeIP(ip) && !p.allowPrivateHosts.allowsAddr(ip) {
+		if httpx.IsPrivateOrLinkLocalIP(ip) && !p.allowPrivateHosts.allowsAddr(ip) {
 			return nil, fmt.Errorf("%w: private/metadata IP %s rejected", errSSRFBlocked, ip)
 		}
 		return u, nil
@@ -520,21 +535,11 @@ func (p *imagePullSecretAuditorCheck) validateProbeURL(ctx context.Context, rawU
 		if perr != nil {
 			continue
 		}
-		if isBlockedProbeIP(ip) && !p.allowPrivateHosts.allowsAddr(ip) {
+		if httpx.IsPrivateOrLinkLocalIP(ip) && !p.allowPrivateHosts.allowsAddr(ip) {
 			return nil, fmt.Errorf("%w: host %s resolved to blocked IP %s", errSSRFBlocked, host, ip)
 		}
 	}
 	return u, nil
-}
-
-func isBlockedProbeIP(ip netip.Addr) bool {
-	u := ip.Unmap()
-	return u.IsLoopback() ||
-		u.IsLinkLocalUnicast() ||
-		u.IsLinkLocalMulticast() ||
-		u.IsPrivate() ||
-		u.IsUnspecified() ||
-		u.IsMulticast()
 }
 
 func parseBearerAuthenticate(hdr string) (realm, service, scope string, ok bool) {
