@@ -1,5 +1,5 @@
 // cel_policy_mutating.go — MutatingAdmissionPolicy v1/v1beta1/v1alpha1
-// census loader and version adapters (split from cel_policy.go).
+// census loader and generic version adapter (split from cel_policy.go).
 package celpolicy
 
 import (
@@ -48,143 +48,198 @@ type mutatingVersionClient struct {
 	listBindings func(context.Context, metav1.ListOptions) ([]bindingView, error)
 }
 
+func makeMutatingVersionClient[P, B any](
+	apiVersion string,
+	listP func(context.Context, metav1.ListOptions) ([]P, string, error),
+	toPolicyView func(*P) policyView,
+	listB func(context.Context, metav1.ListOptions) ([]B, string, error),
+	toBindingView func(*B) bindingView,
+) mutatingVersionClient {
+	return mutatingVersionClient{
+		apiVersion: apiVersion,
+		listPolicies: func(ctx context.Context, opts metav1.ListOptions) ([]policyView, error) {
+			items, err := kube.ListAll(ctx, opts, listP)
+			if err != nil {
+				return nil, err
+			}
+			views := make([]policyView, len(items))
+			for i := range items {
+				views[i] = toPolicyView(&items[i])
+			}
+			return views, nil
+		},
+		listBindings: func(ctx context.Context, opts metav1.ListOptions) ([]bindingView, error) {
+			items, err := kube.ListAll(ctx, opts, listB)
+			if err != nil {
+				return nil, err
+			}
+			views := make([]bindingView, len(items))
+			for i := range items {
+				views[i] = toBindingView(&items[i])
+			}
+			return views, nil
+		},
+	}
+}
+
+func initMutatingPolicyView(
+	v policyView,
+	apiVersion string,
+	meta metav1.Object,
+	fp *admissionv1.FailurePolicyType,
+	mc *admissionv1.MatchResources,
+	pk *admissionv1.ParamKind,
+) policyView {
+	v.Kind = KindMutatingPolicy
+	v.APIVersion = apiVersion
+	v.Name = meta.GetName()
+	v.UID = meta.GetUID()
+	v.Annotations = meta.GetAnnotations()
+	v.Object = meta
+	v.FailurePolicy = fp
+	v.MatchConstraints = mc
+	v.ParamKind = pk
+	return v
+}
+
 func mutatingVersionClients(g *guardstate.Guard) []mutatingVersionClient {
+	var toV1View func(*admissionv1.MutatingAdmissionPolicy) policyView
+	toV1View = func(p *admissionv1.MutatingAdmissionPolicy) policyView {
+		return initMutatingPolicyView(policyView{
+			patchFn: func(ctx context.Context, payload []byte) (*policyView, error) {
+				patched, err := g.CS.AdmissionregistrationV1().MutatingAdmissionPolicies().
+					Patch(ctx, p.Name, types.MergePatchType, payload, metav1.PatchOptions{})
+				if err != nil {
+					return nil, err
+				}
+				v := toV1View(patched)
+				return &v, nil
+			},
+		}, "admissionregistration.k8s.io/v1", p,
+			p.Spec.FailurePolicy, p.Spec.MatchConstraints, p.Spec.ParamKind)
+	}
+
+	var toV1Beta1View func(*admissionv1beta1.MutatingAdmissionPolicy) policyView
+	toV1Beta1View = func(p *admissionv1beta1.MutatingAdmissionPolicy) policyView {
+		return initMutatingPolicyView(policyView{
+			patchFn: func(ctx context.Context, payload []byte) (*policyView, error) {
+				patched, err := g.CS.AdmissionregistrationV1beta1().MutatingAdmissionPolicies().
+					Patch(ctx, p.Name, types.MergePatchType, payload, metav1.PatchOptions{})
+				if err != nil {
+					return nil, err
+				}
+				v := toV1Beta1View(patched)
+				return &v, nil
+			},
+		}, "admissionregistration.k8s.io/v1beta1", p,
+			convertFailurePolicy(p.Spec.FailurePolicy),
+			convertViaJSON[admissionv1beta1.MatchResources, admissionv1.MatchResources](p.Spec.MatchConstraints),
+			convertViaJSON[admissionv1beta1.ParamKind, admissionv1.ParamKind](p.Spec.ParamKind))
+	}
+
+	var toV1Alpha1View func(*admissionv1alpha1.MutatingAdmissionPolicy) policyView
+	toV1Alpha1View = func(p *admissionv1alpha1.MutatingAdmissionPolicy) policyView {
+		return initMutatingPolicyView(policyView{
+			patchFn: func(ctx context.Context, payload []byte) (*policyView, error) {
+				patched, err := g.CS.AdmissionregistrationV1alpha1().MutatingAdmissionPolicies().
+					Patch(ctx, p.Name, types.MergePatchType, payload, metav1.PatchOptions{})
+				if err != nil {
+					return nil, err
+				}
+				v := toV1Alpha1View(patched)
+				return &v, nil
+			},
+		}, "admissionregistration.k8s.io/v1alpha1", p,
+			convertFailurePolicy(p.Spec.FailurePolicy),
+			convertViaJSON[admissionv1alpha1.MatchResources, admissionv1.MatchResources](p.Spec.MatchConstraints),
+			convertViaJSON[admissionv1alpha1.ParamKind, admissionv1.ParamKind](p.Spec.ParamKind))
+	}
+
 	return []mutatingVersionClient{
-		{
-			apiVersion: "admissionregistration.k8s.io/v1",
-			listPolicies: func(ctx context.Context, opts metav1.ListOptions) ([]policyView, error) {
-				items, err := kube.ListAll(ctx, opts, func(ctx context.Context, o metav1.ListOptions) ([]admissionv1.MutatingAdmissionPolicy, string, error) {
-					l, e := g.CS.AdmissionregistrationV1().MutatingAdmissionPolicies().List(ctx, o)
-					if e != nil {
-						return nil, "", e
-					}
-					return l.Items, l.Continue, nil
-				})
-				if err != nil {
-					return nil, err
+		makeMutatingVersionClient(
+			"admissionregistration.k8s.io/v1",
+			func(ctx context.Context, o metav1.ListOptions) ([]admissionv1.MutatingAdmissionPolicy, string, error) {
+				l, e := g.CS.AdmissionregistrationV1().MutatingAdmissionPolicies().List(ctx, o)
+				if e != nil {
+					return nil, "", e
 				}
-				views := make([]policyView, len(items))
-				for i := range items {
-					views[i] = mutatingPolicyViewV1(g, &items[i])
-				}
-				return views, nil
+				return l.Items, l.Continue, nil
 			},
-			listBindings: func(ctx context.Context, opts metav1.ListOptions) ([]bindingView, error) {
-				items, err := kube.ListAll(ctx, opts, func(ctx context.Context, o metav1.ListOptions) ([]admissionv1.MutatingAdmissionPolicyBinding, string, error) {
-					l, e := g.CS.AdmissionregistrationV1().MutatingAdmissionPolicyBindings().List(ctx, o)
-					if e != nil {
-						return nil, "", e
-					}
-					return l.Items, l.Continue, nil
-				})
-				if err != nil {
-					return nil, err
+			toV1View,
+			func(ctx context.Context, o metav1.ListOptions) ([]admissionv1.MutatingAdmissionPolicyBinding, string, error) {
+				l, e := g.CS.AdmissionregistrationV1().MutatingAdmissionPolicyBindings().List(ctx, o)
+				if e != nil {
+					return nil, "", e
 				}
-				views := make([]bindingView, len(items))
-				for i := range items {
-					b := &items[i]
-					views[i] = bindingView{
-						APIVersion:     "admissionregistration.k8s.io/v1",
-						Name:           b.Name,
-						UID:            b.UID,
-						PolicyName:     b.Spec.PolicyName,
-						ParamRef:       b.Spec.ParamRef,
-						MatchResources: b.Spec.MatchResources,
-					}
-				}
-				return views, nil
+				return l.Items, l.Continue, nil
 			},
-		},
-		{
-			apiVersion: "admissionregistration.k8s.io/v1beta1",
-			listPolicies: func(ctx context.Context, opts metav1.ListOptions) ([]policyView, error) {
-				items, err := kube.ListAll(ctx, opts, func(ctx context.Context, o metav1.ListOptions) ([]admissionv1beta1.MutatingAdmissionPolicy, string, error) {
-					l, e := g.CS.AdmissionregistrationV1beta1().MutatingAdmissionPolicies().List(ctx, o)
-					if e != nil {
-						return nil, "", e
-					}
-					return l.Items, l.Continue, nil
-				})
-				if err != nil {
-					return nil, err
+			func(b *admissionv1.MutatingAdmissionPolicyBinding) bindingView {
+				return bindingView{
+					APIVersion:     "admissionregistration.k8s.io/v1",
+					Name:           b.Name,
+					UID:            b.UID,
+					PolicyName:     b.Spec.PolicyName,
+					ParamRef:       b.Spec.ParamRef,
+					MatchResources: b.Spec.MatchResources,
 				}
-				views := make([]policyView, len(items))
-				for i := range items {
-					views[i] = mutatingPolicyViewV1Beta1(g, &items[i])
-				}
-				return views, nil
 			},
-			listBindings: func(ctx context.Context, opts metav1.ListOptions) ([]bindingView, error) {
-				items, err := kube.ListAll(ctx, opts, func(ctx context.Context, o metav1.ListOptions) ([]admissionv1beta1.MutatingAdmissionPolicyBinding, string, error) {
-					l, e := g.CS.AdmissionregistrationV1beta1().MutatingAdmissionPolicyBindings().List(ctx, o)
-					if e != nil {
-						return nil, "", e
-					}
-					return l.Items, l.Continue, nil
-				})
-				if err != nil {
-					return nil, err
+		),
+		makeMutatingVersionClient(
+			"admissionregistration.k8s.io/v1beta1",
+			func(ctx context.Context, o metav1.ListOptions) ([]admissionv1beta1.MutatingAdmissionPolicy, string, error) {
+				l, e := g.CS.AdmissionregistrationV1beta1().MutatingAdmissionPolicies().List(ctx, o)
+				if e != nil {
+					return nil, "", e
 				}
-				views := make([]bindingView, len(items))
-				for i := range items {
-					b := &items[i]
-					views[i] = bindingView{
-						APIVersion:     "admissionregistration.k8s.io/v1beta1",
-						Name:           b.Name,
-						UID:            b.UID,
-						PolicyName:     b.Spec.PolicyName,
-						ParamRef:       convertViaJSON[admissionv1beta1.ParamRef, admissionv1.ParamRef](b.Spec.ParamRef),
-						MatchResources: convertViaJSON[admissionv1beta1.MatchResources, admissionv1.MatchResources](b.Spec.MatchResources),
-					}
-				}
-				return views, nil
+				return l.Items, l.Continue, nil
 			},
-		},
-		{
-			apiVersion: "admissionregistration.k8s.io/v1alpha1",
-			listPolicies: func(ctx context.Context, opts metav1.ListOptions) ([]policyView, error) {
-				items, err := kube.ListAll(ctx, opts, func(ctx context.Context, o metav1.ListOptions) ([]admissionv1alpha1.MutatingAdmissionPolicy, string, error) {
-					l, e := g.CS.AdmissionregistrationV1alpha1().MutatingAdmissionPolicies().List(ctx, o)
-					if e != nil {
-						return nil, "", e
-					}
-					return l.Items, l.Continue, nil
-				})
-				if err != nil {
-					return nil, err
+			toV1Beta1View,
+			func(ctx context.Context, o metav1.ListOptions) ([]admissionv1beta1.MutatingAdmissionPolicyBinding, string, error) {
+				l, e := g.CS.AdmissionregistrationV1beta1().MutatingAdmissionPolicyBindings().List(ctx, o)
+				if e != nil {
+					return nil, "", e
 				}
-				views := make([]policyView, len(items))
-				for i := range items {
-					views[i] = mutatingPolicyViewV1Alpha1(g, &items[i])
-				}
-				return views, nil
+				return l.Items, l.Continue, nil
 			},
-			listBindings: func(ctx context.Context, opts metav1.ListOptions) ([]bindingView, error) {
-				items, err := kube.ListAll(ctx, opts, func(ctx context.Context, o metav1.ListOptions) ([]admissionv1alpha1.MutatingAdmissionPolicyBinding, string, error) {
-					l, e := g.CS.AdmissionregistrationV1alpha1().MutatingAdmissionPolicyBindings().List(ctx, o)
-					if e != nil {
-						return nil, "", e
-					}
-					return l.Items, l.Continue, nil
-				})
-				if err != nil {
-					return nil, err
+			func(b *admissionv1beta1.MutatingAdmissionPolicyBinding) bindingView {
+				return bindingView{
+					APIVersion:     "admissionregistration.k8s.io/v1beta1",
+					Name:           b.Name,
+					UID:            b.UID,
+					PolicyName:     b.Spec.PolicyName,
+					ParamRef:       convertViaJSON[admissionv1beta1.ParamRef, admissionv1.ParamRef](b.Spec.ParamRef),
+					MatchResources: convertViaJSON[admissionv1beta1.MatchResources, admissionv1.MatchResources](b.Spec.MatchResources),
 				}
-				views := make([]bindingView, len(items))
-				for i := range items {
-					b := &items[i]
-					views[i] = bindingView{
-						APIVersion:     "admissionregistration.k8s.io/v1alpha1",
-						Name:           b.Name,
-						UID:            b.UID,
-						PolicyName:     b.Spec.PolicyName,
-						ParamRef:       convertViaJSON[admissionv1alpha1.ParamRef, admissionv1.ParamRef](b.Spec.ParamRef),
-						MatchResources: convertViaJSON[admissionv1alpha1.MatchResources, admissionv1.MatchResources](b.Spec.MatchResources),
-					}
-				}
-				return views, nil
 			},
-		},
+		),
+		makeMutatingVersionClient(
+			"admissionregistration.k8s.io/v1alpha1",
+			func(ctx context.Context, o metav1.ListOptions) ([]admissionv1alpha1.MutatingAdmissionPolicy, string, error) {
+				l, e := g.CS.AdmissionregistrationV1alpha1().MutatingAdmissionPolicies().List(ctx, o)
+				if e != nil {
+					return nil, "", e
+				}
+				return l.Items, l.Continue, nil
+			},
+			toV1Alpha1View,
+			func(ctx context.Context, o metav1.ListOptions) ([]admissionv1alpha1.MutatingAdmissionPolicyBinding, string, error) {
+				l, e := g.CS.AdmissionregistrationV1alpha1().MutatingAdmissionPolicyBindings().List(ctx, o)
+				if e != nil {
+					return nil, "", e
+				}
+				return l.Items, l.Continue, nil
+			},
+			func(b *admissionv1alpha1.MutatingAdmissionPolicyBinding) bindingView {
+				return bindingView{
+					APIVersion:     "admissionregistration.k8s.io/v1alpha1",
+					Name:           b.Name,
+					UID:            b.UID,
+					PolicyName:     b.Spec.PolicyName,
+					ParamRef:       convertViaJSON[admissionv1alpha1.ParamRef, admissionv1.ParamRef](b.Spec.ParamRef),
+					MatchResources: convertViaJSON[admissionv1alpha1.MatchResources, admissionv1.MatchResources](b.Spec.MatchResources),
+				}
+			},
+		),
 	}
 }
 
@@ -263,73 +318,4 @@ func loadMutatingPolicies(ctx context.Context, g *guardstate.Guard) kindCensus {
 		out.bindings[b.PolicyName] = append(out.bindings[b.PolicyName], b)
 	}
 	return out
-}
-
-func mutatingPolicyViewV1(g *guardstate.Guard, p *admissionv1.MutatingAdmissionPolicy) policyView {
-	return policyView{
-		Kind:             KindMutatingPolicy,
-		APIVersion:       "admissionregistration.k8s.io/v1",
-		Name:             p.Name,
-		UID:              p.UID,
-		Annotations:      p.Annotations,
-		Object:           p,
-		FailurePolicy:    p.Spec.FailurePolicy,
-		MatchConstraints: p.Spec.MatchConstraints,
-		ParamKind:        p.Spec.ParamKind,
-		patchFn: func(ctx context.Context, payload []byte) (*policyView, error) {
-			patched, err := g.CS.AdmissionregistrationV1().MutatingAdmissionPolicies().
-				Patch(ctx, p.Name, types.MergePatchType, payload, metav1.PatchOptions{})
-			if err != nil {
-				return nil, err
-			}
-			v := mutatingPolicyViewV1(g, patched)
-			return &v, nil
-		},
-	}
-}
-
-func mutatingPolicyViewV1Beta1(g *guardstate.Guard, p *admissionv1beta1.MutatingAdmissionPolicy) policyView {
-	return policyView{
-		Kind:             KindMutatingPolicy,
-		APIVersion:       "admissionregistration.k8s.io/v1beta1",
-		Name:             p.Name,
-		UID:              p.UID,
-		Annotations:      p.Annotations,
-		Object:           p,
-		FailurePolicy:    convertFailurePolicy(p.Spec.FailurePolicy),
-		MatchConstraints: convertViaJSON[admissionv1beta1.MatchResources, admissionv1.MatchResources](p.Spec.MatchConstraints),
-		ParamKind:        convertViaJSON[admissionv1beta1.ParamKind, admissionv1.ParamKind](p.Spec.ParamKind),
-		patchFn: func(ctx context.Context, payload []byte) (*policyView, error) {
-			patched, err := g.CS.AdmissionregistrationV1beta1().MutatingAdmissionPolicies().
-				Patch(ctx, p.Name, types.MergePatchType, payload, metav1.PatchOptions{})
-			if err != nil {
-				return nil, err
-			}
-			v := mutatingPolicyViewV1Beta1(g, patched)
-			return &v, nil
-		},
-	}
-}
-
-func mutatingPolicyViewV1Alpha1(g *guardstate.Guard, p *admissionv1alpha1.MutatingAdmissionPolicy) policyView {
-	return policyView{
-		Kind:             KindMutatingPolicy,
-		APIVersion:       "admissionregistration.k8s.io/v1alpha1",
-		Name:             p.Name,
-		UID:              p.UID,
-		Annotations:      p.Annotations,
-		Object:           p,
-		FailurePolicy:    convertFailurePolicy(p.Spec.FailurePolicy),
-		MatchConstraints: convertViaJSON[admissionv1alpha1.MatchResources, admissionv1.MatchResources](p.Spec.MatchConstraints),
-		ParamKind:        convertViaJSON[admissionv1alpha1.ParamKind, admissionv1.ParamKind](p.Spec.ParamKind),
-		patchFn: func(ctx context.Context, payload []byte) (*policyView, error) {
-			patched, err := g.CS.AdmissionregistrationV1alpha1().MutatingAdmissionPolicies().
-				Patch(ctx, p.Name, types.MergePatchType, payload, metav1.PatchOptions{})
-			if err != nil {
-				return nil, err
-			}
-			v := mutatingPolicyViewV1Alpha1(g, patched)
-			return &v, nil
-		},
-	}
 }
