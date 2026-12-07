@@ -19,7 +19,6 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -31,14 +30,6 @@ const modulePrefix = "github.com/passiontech-global/kubernetes-cluster-automatio
 // moduleFiles are libs/hostkit module files that subpackage globs
 // never match but that change the module's dependency graph.
 var moduleFiles = []string{"libs/hostkit/go.mod", "libs/hostkit/go.sum"}
-
-var (
-	pathEntryRe = regexp.MustCompile(`-\s+"(libs/[^"]+)"`)
-	// libPathsRe captures the caller's `with.lib_paths` string — the
-	// space-separated globs release-app.yml turns into git-cliff
-	// --include-path args.
-	libPathsRe = regexp.MustCompile(`lib_paths:\s*"([^"]*)"`)
-)
 
 // RepoRoot returns the repository root by walking up from this file's
 // location (<root>/libs/hostkit/releaseglob/releaseglob.go).
@@ -62,7 +53,9 @@ func AppLibImports(ctx context.Context, root, app string) (map[string]bool, erro
 func appLibImportsWithMode(ctx context.Context, root, app string, collapseHostkit bool) (map[string]bool, error) {
 	cmd := exec.CommandContext(ctx, "go", "list", "-deps", "./cmd/...")
 	cmd.Dir = filepath.Join(root, "apps", app)
-	cmd.Env = append(os.Environ(), "GOWORK=off")
+	// Pin GOOS=linux and CGO_ENABLED=0 to match CI/Docker/release builds
+	// regardless of the host OS running tests.
+	cmd.Env = append(os.Environ(), "GOWORK=off", "GOOS=linux", "CGO_ENABLED=0")
 	out, err := cmd.Output()
 	if err != nil {
 		var ee *exec.ExitError
@@ -134,10 +127,9 @@ func CheckReleaseWorkflowGlobs(t *testing.T, app string) {
 	if err != nil {
 		t.Fatalf("read %s: %v", workflowRel, err)
 	}
-	declared := map[string]bool{}
-	for _, m := range pathEntryRe.FindAllStringSubmatch(string(raw), -1) {
-		g := strings.TrimSuffix(m[1], "/**")
-		declared[g] = true
+	declared, declaredLibPaths, err := parseReleaseWorkflowLibs(string(raw))
+	if err != nil {
+		t.Fatalf("parse %s: %v", workflowRel, err)
 	}
 	if len(declared) == 0 {
 		t.Fatalf("no libs/ path entries found in %s — parser out of date?", workflowRel)
@@ -165,19 +157,67 @@ func CheckReleaseWorkflowGlobs(t *testing.T, app string) {
 	// with.lib_paths feeds git-cliff --include-path — the same roots
 	// must be declared there or release notes silently drop commits
 	// that touched shared-library code the app actually consumes.
-	lpMatch := libPathsRe.FindStringSubmatch(string(raw))
-	if lpMatch == nil {
-		t.Fatalf("no lib_paths input found in %s — parser out of date?", workflowRel)
-	}
-	declaredLibPaths := map[string]bool{}
-	for g := range strings.FieldsSeq(lpMatch[1]) {
-		declaredLibPaths[strings.TrimSuffix(g, "/**")] = true
-	}
 	lpMissing, lpStale := diffSets(expected, declaredLibPaths)
 	if len(lpMissing) > 0 || len(lpStale) > 0 {
 		t.Fatalf("%s with.lib_paths out of sync with go list -deps ./cmd/...\n  missing: %v\n  stale:   %v",
 			workflowGlob, lpMissing, lpStale)
 	}
+}
+
+// parseReleaseWorkflowLibs structurally extracts libs/ globs from
+// on.push.paths and jobs.release.with.lib_paths using parseYAMLDocument,
+// ignoring YAML comments and accepting any valid YAML scalar quoting.
+func parseReleaseWorkflowLibs(src string) (pathsGlobs, libPathsGlobs map[string]bool, err error) {
+	doc, err := parseYAMLDocument(src)
+	if err != nil {
+		return nil, nil, err
+	}
+	onNode, ok := doc.lookup("on")
+	if !ok {
+		return nil, nil, errors.New("missing top-level 'on' key")
+	}
+	pushNode, ok := onNode.lookup("push")
+	if !ok {
+		return nil, nil, errors.New("missing 'on.push' key")
+	}
+	pathsNode, ok := pushNode.lookup("paths")
+	if !ok || pathsNode.kind != yamlSeq {
+		return nil, nil, errors.New("missing or non-sequence 'on.push.paths' key")
+	}
+	pathsGlobs = map[string]bool{}
+	for i, item := range pathsNode.seq {
+		if item.kind != yamlScalar {
+			return nil, nil, fmt.Errorf("on.push.paths[%d] (line %d): expected scalar", i, item.line)
+		}
+		if strings.HasPrefix(item.scalar, "!libs/") {
+			return nil, nil, fmt.Errorf("on.push.paths[%d] (line %d): unexpected negated libs glob %q", i, item.line, item.scalar)
+		}
+		if strings.HasPrefix(item.scalar, "libs/") {
+			pathsGlobs[strings.TrimSuffix(item.scalar, "/**")] = true
+		}
+	}
+
+	jobsNode, ok := doc.lookup("jobs")
+	if !ok {
+		return nil, nil, errors.New("missing top-level 'jobs' key")
+	}
+	relNode, ok := jobsNode.lookup("release")
+	if !ok {
+		return nil, nil, errors.New("missing 'jobs.release' key")
+	}
+	withNode, ok := relNode.lookup("with")
+	if !ok {
+		return nil, nil, errors.New("missing 'jobs.release.with' key")
+	}
+	lpNode, ok := withNode.lookup("lib_paths")
+	if !ok || lpNode.kind != yamlScalar {
+		return nil, nil, errors.New("missing or non-scalar 'jobs.release.with.lib_paths' key")
+	}
+	libPathsGlobs = map[string]bool{}
+	for g := range strings.FieldsSeq(lpNode.scalar) {
+		libPathsGlobs[strings.TrimSuffix(g, "/**")] = true
+	}
+	return pathsGlobs, libPathsGlobs, nil
 }
 
 // CheckDockerfileHostkitCopies asserts that apps/<app>/Dockerfile copies

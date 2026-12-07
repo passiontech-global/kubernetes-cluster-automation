@@ -39,17 +39,40 @@ runs:
 
     # .moon/cache holds moon's task cache + the per-project
     # golangci-lint caches (content-addressed, safe to share across
-    # runs). Keyed on toolchain/config/manifest hashes so .go edits
-    # reuse the cache instead of churning GitHub Actions' 10 GB limit;
-    # prune-moon-cache also evicts stale golangci-lint entries older
-    # than 3 days (moon clean only prunes moon outputs).
-    - name: Cache moon workspace cache
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+    # runs). Restore via actions/cache/restore with a run-scoped key so
+    # main pushes/releases can save refreshed & pruned caches via
+    # prune-moon-cache instead of freezing permanently on an exact hit.
+    - name: Compute moon cache keys
+      id: moon-cache-keys
+      shell: bash
+      env:
+        SCOPE: ${{ inputs.moon-cache-scope }}
+        CONFIG_HASH: ${{ hashFiles('mise.toml', 'arch-layers.yml', '.golangci.yml', '.moon/workspace.yml', '.moon/tasks/*.yml', '**/moon.yml', '**/go.mod', '**/go.sum', 'apps/*/Dockerfile', '.dockerignore', 'apps/*/docs/env.md', 'apps/*/ENV.md', 'apps/node-host-agent/internal/subsystem/hostconfig/templates/**', '**/testdata/**', '.github/workflows/**', '.github/actions/**') }}
+        RUNNER_OS: ${{ runner.os }}
+        RUN_ID: ${{ github.run_id }}
+        RUN_ATTEMPT: ${{ github.run_attempt }}
+      run: |
+        set -euo pipefail
+        if [ -n "$SCOPE" ]; then
+          scope_prefix="moon-${RUNNER_OS}-${SCOPE}-"
+        else
+          scope_prefix="moon-${RUNNER_OS}-"
+        fi
+        key_prefix="${scope_prefix}${CONFIG_HASH}-"
+        save_key="${key_prefix}run-${RUN_ID}-${RUN_ATTEMPT}"
+        echo "scope_prefix=$scope_prefix" >> "$GITHUB_OUTPUT"
+        echo "key_prefix=$key_prefix" >> "$GITHUB_OUTPUT"
+        echo "save_key=$save_key" >> "$GITHUB_OUTPUT"
+        echo "MOON_CACHE_SAVE_KEY=$save_key" >> "$GITHUB_ENV"
+
+    - name: Restore moon workspace cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: .moon/cache
-        key: ${{ inputs.moon-cache-scope != '' && format('moon-{0}-{1}-', runner.os, inputs.moon-cache-scope) || format('moon-{0}-', runner.os) }}${{ hashFiles('mise.toml', 'arch-layers.yml', '.golangci.yml', '.moon/workspace.yml', '.moon/tasks/*.yml', '**/moon.yml', '**/go.mod', '**/go.sum', 'apps/*/Dockerfile', '.dockerignore', 'apps/*/docs/env.md', 'apps/*/ENV.md', 'apps/node-host-agent/internal/subsystem/hostconfig/templates/**', 'apps/node-host-agent/internal/subsystem/hubsync/testdata/**', '.github/workflows/**', '.github/actions/**') }}
+        key: ${{ steps.moon-cache-keys.outputs.save_key }}
         restore-keys: |
-          ${{ inputs.moon-cache-scope != '' && format('moon-{0}-{1}-', runner.os, inputs.moon-cache-scope) || format('moon-{0}-', runner.os) }}
+          ${{ steps.moon-cache-keys.outputs.key_prefix }}
+          ${{ steps.moon-cache-keys.outputs.scope_prefix }}
           moon-${{ runner.os }}-
 
     - name: Check go.work is in sync

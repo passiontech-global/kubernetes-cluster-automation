@@ -1,0 +1,49 @@
+$schema: 'https://moonrepo.dev/schemas/tasks.json'
+
+# Shared task inputs and build/env settings for all Go applications that
+# depend on libs/hostkit via go.mod `replace ../../libs/hostkit`.
+inheritedBy:
+  tag: 'go-hostkit-app'
+
+tasks:
+  test:
+    inputs:
+      - '/libs/hostkit/**/*.go'
+      - '/libs/hostkit/go.mod'
+      - '/libs/hostkit/go.sum'
+      - 'Dockerfile'
+      - '/.github/workflows/ci.yml'
+      - '/.github/workflows/release-app.yml'
+
+  vet:
+    inputs:
+      - '/libs/hostkit/**/*.go'
+      - '/libs/hostkit/go.mod'
+      - '/libs/hostkit/go.sum'
+
+  lint:
+    inputs:
+      - '/libs/hostkit/**/*.go'
+      - '/libs/hostkit/go.mod'
+      - '/libs/hostkit/go.sum'
+
+  build:
+    toolchains: 'system'
+    env:
+      GOWORK: 'off'
+    inputs:
+      - '$VERSION'
+      - 'cmd/**/*.go'
+      - 'internal/**/*.go'
+      - '!**/*_test.go'
+      - '!internal/envdoc/**'
+      - '!internal/releaseglob/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '/libs/hostkit/**/*.go'
+      - '!/libs/hostkit/**/*_test.go'
+      - '!/libs/hostkit/envdoc/**'
+      - '!/libs/hostkit/releaseglob/**'
+      - '/libs/hostkit/go.mod'
+      - '/libs/hostkit/go.sum'
+      - '/mise.toml'

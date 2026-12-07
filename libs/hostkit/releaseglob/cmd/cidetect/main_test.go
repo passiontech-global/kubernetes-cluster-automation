@@ -65,4 +65,16 @@ func TestRunModes(t *testing.T) {
 			t.Fatalf("stdout = %q, want %q", got, "libs/hostkit")
 		}
 	})
+
+	t.Run("json mise.toml", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := run(t.Context(), []string{"-root", root, "-mode", "json"}, strings.NewReader("mise.toml\n"), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit = %d, stderr=%s", code, stderr.String())
+		}
+		want := `{"ko":["node-automation-controller","webhook-dispatcher"],"docker_matrix":{"app":["fence-agents","holmesgpt-bridge","node-automation-controller","node-host-agent","webhook-dispatcher"]},"govulncheck":["libs/hostkit","libs/jinja","apps/fence-agents","apps/holmesgpt-bridge","apps/node-automation-controller","apps/node-host-agent","apps/webhook-dispatcher"]}`
+		if got := strings.TrimSpace(stdout.String()); got != want {
+			t.Fatalf("stdout = %q, want %q", got, want)
+		}
+	})
 }

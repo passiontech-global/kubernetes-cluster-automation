@@ -28,6 +28,7 @@ if [ -n "${ACTIONS_RUNTIME_TOKEN:-}" ] &&
 fi
 
 exec docker buildx build \
+  --platform "${PLATFORMS:-linux/amd64}" \
   --push \
   ${cache_args[@]+"${cache_args[@]}"} \
   --build-arg "VERSION=${VERSION:-dev}" \

@@ -53,6 +53,40 @@ func (r AffectedResult) DockerMatrixJSON() (string, error) {
 	return string(raw), nil
 }
 
+// CombinedJSON returns a single compact JSON object containing ko apps,
+// docker_matrix, and govulncheck modules for unified CI detection.
+func (r AffectedResult) CombinedJSON() (string, error) {
+	ko := r.KoApps
+	if ko == nil {
+		ko = []string{}
+	}
+	docker := r.DockerApps
+	if docker == nil {
+		docker = []string{}
+	}
+	vuln := r.GovulncheckModules
+	if vuln == nil {
+		vuln = []string{}
+	}
+	raw, err := json.Marshal(struct {
+		Ko           []string `json:"ko"`
+		DockerMatrix struct {
+			App []string `json:"app"`
+		} `json:"docker_matrix"`
+		Govulncheck []string `json:"govulncheck"`
+	}{
+		Ko: ko,
+		DockerMatrix: struct {
+			App []string `json:"app"`
+		}{App: docker},
+		Govulncheck: vuln,
+	})
+	if err != nil {
+		return "", fmt.Errorf("marshal combined ci detect: %w", err)
+	}
+	return string(raw), nil
+}
+
 // LoadWorkspaceGraph discovers all Go modules under apps/ and libs/
 // within root and resolves each app's non-test ./cmd/... library imports
 // via `GOWORK=off go list -deps ./cmd/...`.

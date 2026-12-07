@@ -5,6 +5,7 @@ layer: 'application'
 stack: 'backend'
 tags:
   - 'docker'
+  - 'go-hostkit-app'
 
 # hostkit change -> this project's tasks are affected (moon ci).
 dependsOn:
@@ -16,23 +17,8 @@ project:
   description: 'Per-node agent (DaemonSet) for the kubernetes-node-automation stack.'
 
 tasks:
-  # test/vet/lint are defined globally in .moon/tasks/all.yml — the inputs
-  # below MERGE with the global list. hostkit is compiled into this module
-  # via the go.mod `replace ../../libs/hostkit`, so its sources must
-  # invalidate every cache that depends on compiled code (and let
-  # `moon ci` treat a touched hostkit file as affecting these tasks).
-  #
-  # Two non-Go trees also feed the compiled packages:
-  #   internal/subsystem/hostconfig/templates/** — go:embed'ed by
-  #     hostconfig/cycle.go (compiled into the binary + exercised by
-  #     hostconfig tests)
-  #   internal/subsystem/hubsync/testdata/** — fixtures read by the
-  #     hubsync tests (testdata/vars, testdata/nebula-certs)
   test:
     inputs:
-      - '/libs/hostkit/**/*.go'
-      - '/libs/hostkit/go.mod'
-      - '/libs/hostkit/go.sum'
       - '/libs/jinja/**/*.go'
       - '/libs/jinja/go.mod'
       - '/libs/jinja/go.sum'
@@ -40,20 +26,10 @@ tasks:
       # an envdoc-only change never re-runs the test on CI.
       - 'ENV.md'
       - 'internal/subsystem/hostconfig/templates/**'
-      - 'internal/subsystem/hubsync/testdata/**'
-      # internal/releaseglob tests parse these workflows and Dockerfile — a
-      # yaml/Dockerfile-only edit must invalidate the test cache or CI skips
-      # the drift guard.
-      - 'Dockerfile'
-      - '/.github/workflows/ci.yml'
-      - '/.github/workflows/release-app.yml'
       - '/.github/workflows/release-node-host-agent.yml'
 
   vet:
     inputs:
-      - '/libs/hostkit/**/*.go'
-      - '/libs/hostkit/go.mod'
-      - '/libs/hostkit/go.sum'
       - '/libs/jinja/**/*.go'
       - '/libs/jinja/go.mod'
       - '/libs/jinja/go.sum'
@@ -61,9 +37,6 @@ tasks:
 
   lint:
     inputs:
-      - '/libs/hostkit/**/*.go'
-      - '/libs/hostkit/go.mod'
-      - '/libs/hostkit/go.sum'
       - '/libs/jinja/**/*.go'
       - '/libs/jinja/go.mod'
       - '/libs/jinja/go.sum'
@@ -74,28 +47,12 @@ tasks:
     # — the standalone systemd binary runs on hosts that may lack
     # /usr/share/zoneinfo; the pod image builds without the tag.
     script: 'CGO_ENABLED=0 go build -tags timetzdata -trimpath -ldflags "-s -w -X main.version=${VERSION:-dev}" -o bin/node-host-agent ./cmd/agent'
-    toolchains: 'system'
     inputs:
-      - '$VERSION'
-      - 'cmd/**/*.go'
-      - 'internal/**/*.go'
-      - '!**/*_test.go'
-      - '!internal/envdoc/**'
-      - '!internal/releaseglob/**'
-      - 'go.mod'
-      - 'go.sum'
-      - '/libs/hostkit/**/*.go'
-      - '!/libs/hostkit/**/*_test.go'
-      - '!/libs/hostkit/envdoc/**'
-      - '!/libs/hostkit/releaseglob/**'
-      - '/libs/hostkit/go.mod'
-      - '/libs/hostkit/go.sum'
       - '/libs/jinja/**/*.go'
       - '!/libs/jinja/**/*_test.go'
       - '/libs/jinja/go.mod'
       - '/libs/jinja/go.sum'
       - 'internal/subsystem/hostconfig/templates/**'
-      - '/mise.toml'
     outputs:
       - 'bin/node-host-agent'
 
@@ -106,6 +63,8 @@ tasks:
   envdoc:
     script: 'sh scripts/gen-envdoc.sh'
     toolchains: 'system'
+    env:
+      GOWORK: 'off'
     inputs:
       - 'cmd/**/*.go'
       - 'internal/**/*.go'
@@ -125,6 +84,8 @@ tasks:
     # Login is the caller's job; this task never authenticates itself.
     script: '../../scripts/docker-buildx-push.sh node-host-agent'
     toolchains: 'system'
+    env:
+      GOWORK: 'off'
     inputs:
       - '$VERSION'
       - '$TAGS'

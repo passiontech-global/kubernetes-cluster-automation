@@ -1,5 +1,10 @@
 name: prune-moon-cache
-description: Prune stale moon task outputs and golangci-lint cache entries older than 3 days.
+description: Prune stale moon task outputs and golangci-lint cache entries older than 3 days, and optionally save the updated cache.
+inputs:
+  save-cache:
+    description: "Save .moon/cache to MOON_CACHE_SAVE_KEY after pruning"
+    required: false
+    default: "false"
 runs:
   using: composite
   steps:
@@ -11,3 +16,10 @@ runs:
           find .moon/cache/golangci-lint -type f -mtime +3 -delete
           find .moon/cache/golangci-lint -type d -empty -delete
         fi
+
+    - name: Save moon workspace cache
+      if: inputs.save-cache == 'true' && env.MOON_CACHE_SAVE_KEY != ''
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .moon/cache
+        key: ${{ env.MOON_CACHE_SAVE_KEY }}

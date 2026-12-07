@@ -99,6 +99,12 @@ jobs:
         run: |
           set -euo pipefail
           version_in="$VERSION_INPUT"
+          case "$version_in" in
+            *$'\n'*|*$'\r'*)
+              echo "::error::version input must not contain newlines" >&2
+              exit 1
+              ;;
+          esac
 
           # Space-separated globs -> repeated --include-path args for git-cliff.
           # noglob is load-bearing: the entries ARE globs for git-cliff —
@@ -118,9 +124,9 @@ jobs:
           # versionsort.suffix=- orders prerelease suffixes BEFORE the
           # bare version (v0.1.0-rc.1 < v0.1.0) — without it an rc tag
           # sorts HIGHER than the stable release and wins "latest".
-          last_tag=$(git -c versionsort.suffix=- tag -l "$APP/v[0-9]*" --sort=-v:refname | awk 'NR==1{first=$0} END{if (first != "") print first}')
+          last_tag=$(git -c versionsort.suffix=- tag -l --merged HEAD "$APP/v[0-9]*" --sort=-v:refname | awk 'NR==1{first=$0} END{if (first != "") print first}')
           if [ -z "$last_tag" ] && [ "$LEGACY_V_TAGS" = "true" ]; then
-            last_tag=$(git -c versionsort.suffix=- tag -l "v[0-9]*" --sort=-v:refname | awk 'NR==1{first=$0} END{if (first != "") print first}')
+            last_tag=$(git -c versionsort.suffix=- tag -l --merged HEAD "v[0-9]*" --sort=-v:refname | awk 'NR==1{first=$0} END{if (first != "") print first}')
           fi
           if [ -z "$last_tag" ]; then
             last_tag="$APP/v0.0.0"
@@ -137,7 +143,7 @@ jobs:
           # $1 = version, leading "v" optional; nonzero exit when $1 is
           # not valid semver.
           check_semver() {
-            grep -Eq "$semver_re" <<<"${1#v}"
+            [[ "$1" != *$'\n'* && "$1" != *$'\r'* && "${1#v}" =~ $semver_re ]]
           }
 
           # App-scoped tag pattern for git-cliff. The shared root
@@ -165,6 +171,7 @@ jobs:
             # created on a multi-commit push whose HEAD did not touch
             # apps/$APP/** is never filtered out by --include-path.
             bumped=$(git-cliff --bumped-version \
+              --use-branch-tags \
               --config "cliff.toml" \
               --tag-pattern "$tag_pat" \
               --include-path "apps/$APP/**" \
@@ -253,6 +260,7 @@ jobs:
           fi
 
           git-cliff --unreleased --tag "$rel_tag" \
+            --use-branch-tags \
             --config "cliff.toml" \
             --tag-pattern "$tag_pat" \
             --include-path "apps/$APP/**" \
@@ -398,3 +406,5 @@ jobs:
 
       - name: Prune moon cache
         uses: ./.github/actions/prune-moon-cache
+        with:
+          save-cache: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}

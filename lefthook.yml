@@ -28,46 +28,66 @@ output:
 pre-commit:
   jobs:
     - name: format
+      env:
+        GOWORK: "off"
       run: mise exec -- moon run :format
       fail_text: |
         Formatting drift (gofmt/gci via `golangci-lint fmt`).
         Fix with: mise exec -- golangci-lint fmt .
     - name: lint
+      env:
+        GOWORK: "off"
       run: mise exec -- moon run :lint :lint-dockerfile
       fail_text: |
         golangci-lint / hadolint findings. Reproduce one project with:
         mise exec -- moon run <project>:lint <project>:lint-dockerfile
     - name: vet
+      env:
+        GOWORK: "off"
       run: mise exec -- moon run :vet
       fail_text: |
         `go vet` findings. Reproduce one project with:
         mise exec -- moon run <project>:vet
     - name: build
+      env:
+        GOWORK: "off"
       run: mise exec -- moon run :build
     - name: test
-      run: mise exec -- moon run :test
+      env:
+        GOWORK: "off"
+      run: mise exec -- moon run :test :test-repo-guards
 
 pre-push:
   jobs:
     - name: format
+      env:
+        GOWORK: "off"
       run: mise exec -- moon run :format
       fail_text: |
         Formatting drift (gofmt/gci via `golangci-lint fmt`).
         Fix with: mise exec -- golangci-lint fmt .
     - name: lint
+      env:
+        GOWORK: "off"
       run: mise exec -- moon run :lint :lint-dockerfile
       fail_text: |
         golangci-lint / hadolint findings. Reproduce one project with:
         mise exec -- moon run <project>:lint <project>:lint-dockerfile
     - name: vet
+      env:
+        GOWORK: "off"
       run: mise exec -- moon run :vet
       fail_text: |
         `go vet` findings. Reproduce one project with:
         mise exec -- moon run <project>:vet
     - name: build
+      env:
+        GOWORK: "off"
       run: mise exec -- moon run :build
     - name: test
-      run: mise exec -- moon run :test
+      env:
+        GOWORK: "off"
+      run: mise exec -- moon run :test :test-repo-guards
 
 # Fires after a merge or a non-rebase `git pull` — the points where the
 # working tree changes without the developer running anything. Idempotent:

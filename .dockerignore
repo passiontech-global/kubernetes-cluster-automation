@@ -33,6 +33,14 @@ apps/node-automation-controller/internal/healguard/
 libs/hostkit/envdoc/
 libs/hostkit/releaseglob/
 apps/node-host-agent/scripts/
+**/testutil/
+**/probetest/
+**/testhelp/
+**/*depstest/
+**/docs/
+docs/
+scripts/
+arch-layers.yml
 # Gitignored build outputs that must not leak into the build context
 # (a stale apps/node-host-agent/agent is ~47MB). These sit beside the
 # **/bin/ dirs already excluded above.

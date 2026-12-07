@@ -22,15 +22,15 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	fs := flag.NewFlagSet("cidetect", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	root := fs.String("root", ".", "repository root path")
-	mode := fs.String("mode", "", "output mode: ko, govulncheck, or docker")
+	mode := fs.String("mode", "", "output mode: ko, govulncheck, docker, or json")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 
 	switch *mode {
-	case "ko", "govulncheck", "docker":
+	case "ko", "govulncheck", "docker", "json":
 	default:
-		_, _ = fmt.Fprintf(stderr, "cidetect: invalid -mode %q (want ko, govulncheck, or docker)\n", *mode)
+		_, _ = fmt.Fprintf(stderr, "cidetect: invalid -mode %q (want ko, govulncheck, docker, or json)\n", *mode)
 		return 2
 	}
 
@@ -69,6 +69,16 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			return 1
 		}
 		if _, err := fmt.Fprintln(stdout, matrix); err != nil {
+			_, _ = fmt.Fprintf(stderr, "cidetect: write output: %v\n", err)
+			return 1
+		}
+	case "json":
+		out, err := res.CombinedJSON()
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "cidetect: %v\n", err)
+			return 1
+		}
+		if _, err := fmt.Fprintln(stdout, out); err != nil {
 			_, _ = fmt.Fprintf(stderr, "cidetect: write output: %v\n", err)
 			return 1
 		}

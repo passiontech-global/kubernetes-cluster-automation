@@ -5,6 +5,7 @@ layer: 'application'
 stack: 'backend'
 tags:
   - 'docker'
+  - 'go-hostkit-app'
 
 dependsOn:
   - 'hostkit'
@@ -16,52 +17,19 @@ project:
 tasks:
   test:
     inputs:
-      - '/libs/hostkit/**/*.go'
-      - '/libs/hostkit/go.mod'
-      - '/libs/hostkit/go.sum'
       - 'docs/env.md'
-      - 'Dockerfile'
-      - '/.github/workflows/ci.yml'
-      - '/.github/workflows/release-app.yml'
       - '/.github/workflows/release-holmesgpt-bridge.yml'
-
-  vet:
-    inputs:
-      - '/libs/hostkit/**/*.go'
-      - '/libs/hostkit/go.mod'
-      - '/libs/hostkit/go.sum'
-
-  lint:
-    inputs:
-      - '/libs/hostkit/**/*.go'
-      - '/libs/hostkit/go.mod'
-      - '/libs/hostkit/go.sum'
 
   build:
     script: 'CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION:-dev}" -o bin/holmesgpt-bridge ./cmd/holmesgpt-bridge'
-    toolchains: 'system'
-    inputs:
-      - '$VERSION'
-      - 'cmd/**/*.go'
-      - 'internal/**/*.go'
-      - '!**/*_test.go'
-      - '!internal/envdoc/**'
-      - '!internal/releaseglob/**'
-      - 'go.mod'
-      - 'go.sum'
-      - '/libs/hostkit/**/*.go'
-      - '!/libs/hostkit/**/*_test.go'
-      - '!/libs/hostkit/envdoc/**'
-      - '!/libs/hostkit/releaseglob/**'
-      - '/libs/hostkit/go.mod'
-      - '/libs/hostkit/go.sum'
-      - '/mise.toml'
     outputs:
       - 'bin/holmesgpt-bridge'
 
   image-push:
     script: '../../scripts/docker-buildx-push.sh holmesgpt-bridge'
     toolchains: 'system'
+    env:
+      GOWORK: 'off'
     inputs:
       - '$VERSION'
       - '$TAGS'
