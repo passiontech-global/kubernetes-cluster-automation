@@ -37,13 +37,14 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 	ctx = heal.WithModuleIfUnset(ctx, CheckNamePostgresWALArchiveGuard)
 	// Enforce NODE_AUTOMATION_DRY_RUN_MODULES and passiontech.dev/self-heal
 	// across the cluster, standby pod, and PVC(s) BEFORE any delete.
-	if heal.CheckDryRunAt(ctx, p.CS, cand.cr, "reseed-cnpg-standby", now) ||
-		heal.CheckDryRunAt(ctx, p.CS, cand.pod, "reseed-cnpg-standby", now) {
+	pol := heal.ResolvePolicy(ctx, p.Policy)
+	if pol.CheckDryRunAt(ctx, p.CS, cand.cr, "reseed-cnpg-standby", now) ||
+		pol.CheckDryRunAt(ctx, p.CS, cand.pod, "reseed-cnpg-standby", now) {
 		p.RefundGrant(ctx, now)
 		return
 	}
 	for _, pvc := range cand.pvcs {
-		if heal.CheckDryRunAt(ctx, p.CS, pvc, "reseed-cnpg-standby", now) {
+		if pol.CheckDryRunAt(ctx, p.CS, pvc, "reseed-cnpg-standby", now) {
 			p.RefundGrant(ctx, now)
 			return
 		}

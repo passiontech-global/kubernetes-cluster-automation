@@ -97,7 +97,7 @@ func (c *crossplaneResilienceGuardCheck) pauseManagedCRs(
 			continue
 		}
 		if !executed {
-			if heal.IsDryRunContext(ctx) {
+			if heal.ResolvePolicy(ctx, c.Policy).IsDryRunContext(ctx) {
 				break
 			}
 			continue
@@ -210,7 +210,7 @@ func (c *crossplaneResilienceGuardCheck) reconcileProviderPods(
 		deleted := c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameCrossplaneResilienceGuard, TargetKey: targetKey, Pod: pod, Cooldown: crossplaneHealCooldown, Now: now})
 		if !deleted {
 			c.RefundTarget(ctx, CheckNameCrossplaneResilienceGuard, targetKey, now)
-			if heal.IsDryRunContext(ctx) {
+			if heal.ResolvePolicy(ctx, c.Policy).IsDryRunContext(ctx) {
 				return
 			}
 			continue

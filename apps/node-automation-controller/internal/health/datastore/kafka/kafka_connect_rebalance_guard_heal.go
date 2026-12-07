@@ -131,7 +131,7 @@ func (c *kafkaConnGuardCheck) applyRestartAnnotations(
 			continue
 		}
 		if !executed {
-			if heal.IsDryRunContext(ctx) {
+			if heal.ResolvePolicy(ctx, c.Policy).IsDryRunContext(ctx) {
 				return
 			}
 			continue
