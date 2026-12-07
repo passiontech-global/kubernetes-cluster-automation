@@ -29,6 +29,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 func vipBGPNode(name string, ready bool) *corev1.Node {
@@ -396,5 +397,69 @@ func TestVIPBGPSpeakerGuardPreservesStreakOnPromErrAndVetoesMultiNodeBGPDown(t *
 	_ = probetest.Drive(t, t.Context(), p, chk)
 	if len(evictedPods) != 1 || evictedPods[0] != "metallb-speaker-1" {
 		t.Fatalf("expected eviction on sweep 3 after preserved streak, got %v", evictedPods)
+	}
+}
+
+func TestVIPBGPSpeakerGuardFleetFaultCorrelatorVetoes(t *testing.T) {
+	base := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	t.Cleanup(func() { vipBGPSpeakerDegradedGauge.Reset() })
+
+	n1 := vipBGPNode("w-1", true)
+	n1.Labels = map[string]string{corev1.LabelTopologyZone: "az-a"}
+	n1.Status.Conditions = append(n1.Status.Conditions, corev1.NodeCondition{
+		Type:              corev1.NodeConditionType(nodecond.HostNetworkProblems),
+		Status:            corev1.ConditionTrue,
+		LastHeartbeatTime: metav1.NewTime(base),
+	})
+	n2 := vipBGPNode("w-2", true)
+	n2.Labels = map[string]string{corev1.LabelTopologyZone: "az-b"}
+	n2.Status.Conditions = append(n2.Status.Conditions, corev1.NodeCondition{
+		Type:              corev1.NodeConditionType(probefw.CondBGPPeerDown),
+		Status:            corev1.ConditionTrue,
+		LastHeartbeatTime: metav1.NewTime(base),
+	})
+	n3 := vipBGPNode("w-3", true)
+	n3.Labels = map[string]string{corev1.LabelTopologyZone: "az-b"}
+
+	sp1 := vipBGPDSPod("metallb-system", "metallb-speaker-1", "w-1",
+		map[string]string{"app.kubernetes.io/name": "metallb", "app.kubernetes.io/component": "speaker"}, "ds-mlb", false)
+	sp2 := vipBGPDSPod("metallb-system", "metallb-speaker-2", "w-2",
+		map[string]string{"app.kubernetes.io/name": "metallb", "app.kubernetes.io/component": "speaker"}, "ds-mlb", true)
+	sp3 := vipBGPDSPod("metallb-system", "metallb-speaker-3", "w-3",
+		map[string]string{"app.kubernetes.io/name": "metallb", "app.kubernetes.io/component": "speaker"}, "ds-mlb", true)
+
+	cs := fake.NewSimpleClientset(n1, n2, n3, sp1, sp2, sp3)
+	var evictedPods []string
+	cs.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+		if act.GetSubresource() == "eviction" {
+			ev := act.(ktesting.CreateAction).GetObject().(*policyv1.Eviction)
+			evictedPods = append(evictedPods, ev.Name)
+			return true, ev, nil
+		}
+		return false, nil, nil
+	})
+
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewVIPBGPSpeakerGuardCheck(p).(*vipBGPSpeakerGuardCheck)
+
+	// SharedNetworkFault active -> 2 sweeps hit streak=2, but eviction is vetoed.
+	for i := range 2 {
+		probetest.FreezeNow(p, base.Add(time.Duration(i)*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
+	}
+	if len(evictedPods) != 0 {
+		t.Fatalf("SharedNetworkFault must veto VIP/BGP speaker eviction, got %v", evictedPods)
+	}
+
+	// Clear SharedNetworkFault (single-node unready speaker on w-1) -> orthogonal eviction proceeds!
+	for _, name := range []string{"w-1", "w-2"} {
+		n, _ := cs.CoreV1().Nodes().Get(t.Context(), name, metav1.GetOptions{})
+		n.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+		_, _ = cs.CoreV1().Nodes().UpdateStatus(t.Context(), n, metav1.UpdateOptions{})
+	}
+	probetest.FreezeNow(p, base.Add(5*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if len(evictedPods) != 1 || evictedPods[0] != "metallb-speaker-1" {
+		t.Fatalf("expected orthogonal single-node speaker eviction once SharedNetworkFault cleared, got %v", evictedPods)
 	}
 }

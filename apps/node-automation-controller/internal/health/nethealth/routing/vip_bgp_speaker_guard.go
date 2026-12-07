@@ -47,6 +47,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -191,8 +192,23 @@ func (c *vipBGPSpeakerGuardCheck) Run(ctx context.Context) probefw.Result {
 	c.wedgeStreaks.Prune(func(k string) bool { return livePods[k] })
 
 	if c.healEnabled && len(bounceCands) > 0 {
-		readyByOwner := probefw.ReadyByOwner(pods)
-		c.healWedgedSpeakers(ctx, log, bounceCands, readyByOwner, now)
+		corr, _ := c.FleetFaultCorrelator(ctx)
+		if corr.SharedNetworkFault {
+			log.Info("VETO: correlated SharedNetworkFault freezes VIP/BGP speaker evictions",
+				"evidence", corr.NetworkEvidence)
+			heal.ResolvePolicy(ctx, c.Policy).Escalate(ctx, heal.EscalationEvent{
+				SourceModule:      CheckNameVIPBGPSpeakerGuard,
+				Severity:          "error",
+				GuardrailReason:   "correlated_shared_network_fault",
+				TargetKind:        "Cluster",
+				TargetName:        "vip-bgp-speakers",
+				EvidenceSummary:   corr.NetworkEvidence,
+				ManualRunbookHint: "Inspect shared TOR/BGP/overlay connectivity across workers before evicting VIP/BGP speakers",
+			})
+		} else {
+			readyByOwner := probefw.ReadyByOwner(pods)
+			c.healWedgedSpeakers(ctx, log, bounceCands, nodeByName, corr, readyByOwner, now)
+		}
 	}
 
 	return rep.Result(&c.emitted, vipBGPSpeakerDegradedGauge.DeleteLabelValues,
@@ -376,6 +392,8 @@ func (c *vipBGPSpeakerGuardCheck) healWedgedSpeakers(
 	ctx context.Context,
 	log logr.Logger,
 	cands []*corev1.Pod,
+	nodeByName map[string]*corev1.Node,
+	corr probefw.FleetFaultReport,
 	readyByOwner map[types.UID]int,
 	now time.Time,
 ) {
@@ -388,6 +406,13 @@ func (c *vipBGPSpeakerGuardCheck) healWedgedSpeakers(
 
 	for _, pod := range cands {
 		podKey := pod.Namespace + "/" + pod.Name
+		if n := nodeByName[pod.Spec.NodeName]; n != nil {
+			if zone, zf := corr.NodeInFaultedZone(n); zf {
+				log.Info("VETO: ZoneFault freezes VIP/BGP speaker eviction in faulted zone",
+					"pod", podKey, "node", pod.Spec.NodeName, "zone", zone)
+				continue
+			}
+		}
 		if probefw.ReadySiblings(readyByOwner, pod) < 1 {
 			log.V(1).Info("SKIP: vip-bgp-speaker-guard refuses singleton eviction (ReadySiblings < 1)",
 				"pod", podKey)

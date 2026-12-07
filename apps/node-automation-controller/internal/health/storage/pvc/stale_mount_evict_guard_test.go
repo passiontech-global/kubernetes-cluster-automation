@@ -25,6 +25,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 func staleMountNode(name string, stale bool) *corev1.Node {
@@ -581,6 +582,56 @@ func TestStaleMountEvictGuardCanonicalizesInstanceAndTerminatingPodAttribution(t
 		defer escMu.Unlock()
 		if len(escalations) != 1 || escalations[0].GuardrailReason != "shared_export_stale_mount_storm" {
 			t.Fatalf("expected shared_export_stale_mount_storm (not multi_node_stale_mount_correlation), got %+v", escalations)
+		}
+	})
+
+	t.Run("FleetFaultCorrelator SharedStorageFault halts single-pod stale mount eviction", func(t *testing.T) {
+		staleMountDetectedGauge.Reset()
+		staleMountEvictedTotal.Reset()
+		t.Cleanup(func() {
+			staleMountDetectedGauge.Reset()
+			staleMountEvictedTotal.Reset()
+		})
+		t.Setenv(EnvStaleMountEvictEnabled, "true")
+
+		now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+		srv, _ := probetest.PromTestServer(t, func(q string) []probetest.PromTestSample {
+			if strings.Contains(q, staleMountPromQuery) {
+				return []probetest.PromTestSample{
+					{Labels: map[string]string{"pod_uid": "uid-1", "node": "w1", "fstype": "nfs4"}, Value: 1},
+				}
+			}
+			return nil
+		})
+
+		w1 := staleMountNode("w1", false)
+		w1.Status.Conditions = append(w1.Status.Conditions, corev1.NodeCondition{
+			Type:              corev1.NodeConditionType(nodecond.KernelHungTasks),
+			Status:            corev1.ConditionTrue,
+			Message:           "wchan_class=remote_storage",
+			LastHeartbeatTime: metav1.NewTime(now),
+		})
+		w2 := staleMountNode("w2", false)
+		w2.Status.Conditions = append(w2.Status.Conditions, corev1.NodeCondition{
+			Type:              corev1.NodeConditionType(nodecond.StorageFabricDegraded),
+			Status:            corev1.ConditionTrue,
+			LastHeartbeatTime: metav1.NewTime(now),
+		})
+		pod1 := staleMountPod("apps", "web-1", "uid-1", "w1", "own-1", true, nil, "pvc-1")
+
+		cs := fake.NewSimpleClientset(w1, w2, pod1)
+		evicted := recordEvictions(cs)
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		d.Cfg.HTTPContent.URL = srv.URL
+		d.HTTPClient = srv.Client()
+		probetest.FreezeNow(d, now)
+
+		res := probetest.Drive(t, context.Background(), d, NewStaleMountEvictGuardCheck(d))
+		if res.Pass {
+			t.Fatal("expected FAIL detection")
+		}
+		if len(*evicted) != 0 {
+			t.Fatalf("SharedStorageFault must halt eviction, got %v", *evicted)
 		}
 	})
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/fencecfg"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
@@ -113,6 +114,7 @@ func (s *deadNodeSweeper) run(ctx context.Context) error {
 	}
 
 	canaries := healthyCanaryNames(nodes, 2)
+	fleetCorr := probefw.CorrelateFleetFaults(nodes, now)
 	tainted := 0
 	for _, nodeName := range names {
 		count := stuck[nodeName]
@@ -166,6 +168,22 @@ func (s *deadNodeSweeper) run(ctx context.Context) error {
 		// otherwise.
 		hasVolumes := false
 		if !viaSNR {
+			if vetoReason, vetoSummary := deadNodeCorrelatedVeto(fleetCorr, n); vetoReason != "" {
+				carryStatefulSkip(nodeName)
+				log.Info("VETO: correlated fleet fault freezes heuristic node fencing",
+					"node", nodeName, "reason", vetoReason, "summary", vetoSummary)
+				heal.Escalate(ctx, heal.EscalationEvent{
+					SourceModule:      s.queue,
+					Severity:          "critical",
+					GuardrailReason:   vetoReason,
+					TargetKind:        "Node",
+					TargetName:        nodeName,
+					EvidenceSummary:   vetoSummary,
+					ManualRunbookHint: "Verify shared network/storage/zone infrastructure before fencing individual nodes",
+					Node:              n,
+				})
+				continue
+			}
 			holds, holdsErr := s.nodeHasStatefulHolders(ctx, nodeName, vaCache, pvcCache, pvModes, podHolders[nodeName])
 			if holdsErr != nil {
 				carryStatefulSkip(nodeName)
@@ -231,4 +249,17 @@ func (s *deadNodeSweeper) run(ctx context.Context) error {
 // SNR CR, an operator's explicit "I know the node is really dead".
 func fenceUnfencedStateful() bool {
 	return envx.Gate("DEAD_NODE_SWEEPER_FENCE_UNFENCED_STATEFUL", false)
+}
+
+func deadNodeCorrelatedVeto(corr probefw.FleetFaultReport, n *corev1.Node) (reason, summary string) {
+	if corr.SharedNetworkFault {
+		return "correlated_shared_network_fault", corr.NetworkEvidence
+	}
+	if corr.SharedStorageFault {
+		return "correlated_shared_storage_fault", corr.StorageEvidence
+	}
+	if z, zf := corr.NodeInFaultedZone(n); zf {
+		return "correlated_zone_fault", corr.ZoneFaults[z].Evidence
+	}
+	return "", ""
 }
