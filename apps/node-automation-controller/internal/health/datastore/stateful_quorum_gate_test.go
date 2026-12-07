@@ -1,0 +1,488 @@
+// stateful_quorum_gate_test.go — unit tests for P07 stateful-quorum-maintenance-gate.
+package datastore
+
+import (
+	"context"
+	json "encoding/json/v2"
+	"errors"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
+	internaltestutil "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
+)
+
+func statefulQuorumTestDyn(objs ...runtime.Object) *dynamicfake.FakeDynamicClient {
+	kinds := maps.Clone(internaltestutil.DynListKinds())
+	kinds[k8smeta.GVRCustomResourceDefinition] = "CustomResourceDefinitionList"
+	kinds[statefulQuorumGVRCephCluster] = "CephClusterList"
+	return internaltestutil.NewFakeDyn(kinds, objs...)
+}
+
+func crdMarker(group, plural, kind string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "apiextensions.k8s.io/v1",
+		"kind":       "CustomResourceDefinition",
+		"metadata":   map[string]any{"name": plural + "." + group},
+		"spec": map[string]any{
+			"group": group,
+			"names": map[string]any{
+				"plural": plural,
+				"kind":   kind,
+			},
+		},
+	}}
+}
+
+func makeStatefulCPNode(name string, etcdDegraded bool) *corev1.Node {
+	n := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   name,
+			Labels: map[string]string{"node-role.kubernetes.io/control-plane": ""},
+		},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{
+				{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+	if etcdDegraded {
+		n.Status.Conditions = append(n.Status.Conditions, corev1.NodeCondition{
+			Type:   corev1.NodeConditionType(nodecond.EtcdQuorumDegraded),
+			Status: corev1.ConditionTrue,
+		})
+	}
+	return n
+}
+
+func makeCNPGCluster(ns, name string, instances, ready int64, phase string, labels, annos map[string]string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "postgresql.cnpg.io/v1",
+		"kind":       "Cluster",
+		"metadata": map[string]any{
+			"namespace":   ns,
+			"name":        name,
+			"labels":      stringMapAny(labels),
+			"annotations": stringMapAny(annos),
+		},
+		"spec": map[string]any{"instances": instances},
+		"status": map[string]any{
+			"instances":      instances,
+			"readyInstances": ready,
+			"phase":          phase,
+		},
+	}}
+}
+
+func stringMapAny(in map[string]string) map[string]any {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func resetStatefulQuorumGauges(t *testing.T) {
+	t.Helper()
+	statefulDrainSafeGauge.Reset()
+	clusterStatefulDrainSafeGauge.Set(0)
+	t.Cleanup(func() {
+		statefulDrainSafeGauge.Reset()
+		clusterStatefulDrainSafeGauge.Set(0)
+	})
+}
+
+func TestStatefulQuorumGatePresenceGatedZeroExtraCalls(t *testing.T) {
+	resetStatefulQuorumGauges(t)
+
+	cs := fake.NewClientset(makeStatefulCPNode("cp-1", false))
+	dyn := statefulQuorumTestDyn()
+	var listCalls []string
+	dyn.PrependReactor("list", "*", func(a ktesting.Action) (bool, runtime.Object, error) {
+		listCalls = append(listCalls, a.GetResource().Group+"/"+a.GetResource().Resource)
+		return false, nil, nil
+	})
+
+	d := probetest.NewDeps(cs, dyn)
+	d.Policy = heal.NewPolicy()
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	probetest.FreezeNow(d, now)
+
+	chk := NewStatefulQuorumGate(d)
+	res := probetest.Drive(t, context.Background(), d, chk)
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("expected clean Pass, got %+v", res)
+	}
+	// Only apiextensions CRDs should have been listed dynamically.
+	if len(listCalls) != 1 || listCalls[0] != "apiextensions.k8s.io/customresourcedefinitions" {
+		t.Fatalf("expected only CRD list call when engines absent, got %v", listCalls)
+	}
+	if got := testutil.ToFloat64(clusterStatefulDrainSafeGauge); got != 1 {
+		t.Fatalf("cluster gauge = %v, want 1", got)
+	}
+	if safe, _ := d.Policy.IsStatefulDrainSafe(); !safe {
+		t.Fatal("expected Policy.IsStatefulDrainSafe() == true")
+	}
+
+	cm, err := cs.CoreV1().ConfigMaps(statefulQuorumConfigMapNS).Get(context.Background(), statefulQuorumConfigMapName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("expected advisory ConfigMap to be created: %v", err)
+	}
+	if cm.Data["safe"] != "true" {
+		t.Fatalf("ConfigMap safe = %q, want true", cm.Data["safe"])
+	}
+}
+
+func TestStatefulQuorumGateMultiEngineDegradation(t *testing.T) {
+	resetStatefulQuorumGauges(t)
+
+	cs := fake.NewClientset(
+		makeStatefulCPNode("cp-1", true),
+		&appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "messaging",
+				Name:      "nats",
+				Labels:    map[string]string{"app.kubernetes.io/name": "nats"},
+			},
+			Spec:   appsv1.StatefulSetSpec{Replicas: ptr.To(int32(3))},
+			Status: appsv1.StatefulSetStatus{ReadyReplicas: 2},
+		},
+	)
+
+	cnpgOK := makeCNPGCluster("db", "pg-ok", 3, 3, "Cluster in healthy state", nil, nil)
+	cnpgBackup := makeCNPGCluster("db", "pg-backup", 3, 3, "Cluster in healthy state", nil, nil)
+	backupCR := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "postgresql.cnpg.io/v1",
+		"kind":       "Backup",
+		"metadata":   map[string]any{"namespace": "db", "name": "bk-1"},
+		"spec":       map[string]any{"cluster": map[string]any{"name": "pg-backup"}},
+		"status":     map[string]any{"phase": "running"},
+	}}
+	perconaPXC := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "pxc.percona.com/v1",
+		"kind":       "PerconaXtraDBCluster",
+		"metadata":   map[string]any{"namespace": "db", "name": "pxc-1"},
+		"status":     map[string]any{"state": "initializing", "ready": int64(2), "size": int64(3)},
+	}}
+	scyllaCR := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "scylla.scylladb.com/v1",
+		"kind":       "ScyllaCluster",
+		"metadata":   map[string]any{"namespace": "scylla", "name": "sc-1"},
+		"status": map[string]any{
+			"racks": map[string]any{
+				"rack-a": map[string]any{"members": int64(3), "readyMembers": int64(2)},
+			},
+		},
+	}}
+	rabbitCR := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "rabbitmq.com/v1beta1",
+		"kind":       "RabbitmqCluster",
+		"metadata":   map[string]any{"namespace": "rmq", "name": "rmq-1"},
+		"status": map[string]any{
+			"conditions": []any{
+				map[string]any{"type": "AllReplicasReady", "status": "False"},
+			},
+		},
+	}}
+	cephCR := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "ceph.rook.io/v1",
+		"kind":       "CephCluster",
+		"metadata":   map[string]any{"namespace": "rook-ceph", "name": "rook-ceph"},
+		"status": map[string]any{
+			"phase": "Ready",
+			"ceph":  map[string]any{"health": "HEALTH_ERR"},
+		},
+	}}
+	lhVol := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "longhorn.io/v1beta2",
+		"kind":       "Volume",
+		"metadata":   map[string]any{"namespace": "longhorn-system", "name": "vol-1"},
+		"status":     map[string]any{"robustness": "degraded"},
+	}}
+
+	dyn := statefulQuorumTestDyn(
+		crdMarker("postgresql.cnpg.io", "clusters", "Cluster"),
+		crdMarker("postgresql.cnpg.io", "backups", "Backup"),
+		crdMarker("pxc.percona.com", "perconaxtradbclusters", "PerconaXtraDBCluster"),
+		crdMarker("scylla.scylladb.com", "scyllaclusters", "ScyllaCluster"),
+		crdMarker("rabbitmq.com", "rabbitmqclusters", "RabbitmqCluster"),
+		crdMarker("ceph.rook.io", "cephclusters", "CephCluster"),
+		crdMarker("longhorn.io", "volumes", "Volume"),
+		cnpgOK, cnpgBackup, backupCR, perconaPXC, scyllaCR, rabbitCR, cephCR, lhVol,
+	)
+
+	d := probetest.NewDeps(cs, dyn)
+	d.Policy = heal.NewPolicy()
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	probetest.FreezeNow(d, now)
+
+	chk := NewStatefulQuorumGate(d)
+	res := probetest.Drive(t, context.Background(), d, chk)
+	if res.Pass || res.Infra != nil {
+		t.Fatalf("expected Pass=false Infra=nil, got %+v", res)
+	}
+	if got := testutil.ToFloat64(clusterStatefulDrainSafeGauge); got != 0 {
+		t.Fatalf("cluster gauge = %v, want 0", got)
+	}
+	if safe, reasons := d.Policy.IsStatefulDrainSafe(); safe || len(reasons) < 7 {
+		t.Fatalf("expected unsafe with >=7 engine reasons, got safe=%v reasons=%v", safe, reasons)
+	}
+
+	assertGauge := func(engine, ns, cluster string, want float64) {
+		t.Helper()
+		if got := testutil.ToFloat64(statefulDrainSafeGauge.WithLabelValues(engine, ns, cluster)); got != want {
+			t.Fatalf("gauge(%s,%s,%s) = %v, want %v", engine, ns, cluster, got, want)
+		}
+	}
+	assertGauge("etcd", "kube-system", "cp-1", 0)
+	assertGauge("cnpg", "db", "pg-ok", 1)
+	assertGauge("cnpg", "db", "pg-backup", 0)
+	assertGauge("percona-pxc", "db", "pxc-1", 0)
+	assertGauge("scylla", "scylla", "sc-1", 0)
+	assertGauge("rabbitmq", "rmq", "rmq-1", 0)
+	assertGauge("nats", "messaging", "nats", 0)
+	assertGauge("rook-ceph", "rook-ceph", "rook-ceph", 0)
+	assertGauge("longhorn", "longhorn-system", "vol-1", 0)
+}
+
+func TestStatefulQuorumGateHysteresisAndRecovery(t *testing.T) {
+	resetStatefulQuorumGauges(t)
+
+	cpBad := makeStatefulCPNode("cp-1", true)
+	cpGood := makeStatefulCPNode("cp-1", false)
+	cs := fake.NewClientset(cpBad)
+	dyn := statefulQuorumTestDyn()
+
+	d := probetest.NewDeps(cs, dyn)
+	d.Policy = heal.NewPolicy()
+	base := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	probetest.FreezeNow(d, base)
+
+	chk := NewStatefulQuorumGate(d)
+
+	// t=0: etcd degraded -> unsafe immediately.
+	res := probetest.Drive(t, context.Background(), d, chk)
+	if res.Pass {
+		t.Fatal("expected unsafe at t=0")
+	}
+	if safe, _ := d.Policy.IsStatefulDrainSafe(); safe {
+		t.Fatal("expected IsStatefulDrainSafe=false at t=0")
+	}
+
+	// Recover etcd at t=2m -> starts 10m continuous quorum hysteresis.
+	if _, err := cs.CoreV1().Nodes().Update(context.Background(), cpGood, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	probetest.FreezeNow(d, base.Add(2*time.Minute))
+	res = probetest.Drive(t, context.Background(), d, chk)
+	if res.Pass {
+		t.Fatal("expected hysteresis hold at t=2m (0m clean)")
+	}
+	if safe, reasons := d.Policy.IsStatefulDrainSafe(); safe || len(reasons) == 0 || !strings.Contains(reasons[0], "quorum_stabilizing") {
+		t.Fatalf("expected quorum_stabilizing veto at t=2m, got (%v, %v)", safe, reasons)
+	}
+
+	// Still <10m clean at t=11m (9m clean) -> still held.
+	probetest.FreezeNow(d, base.Add(11*time.Minute))
+	res = probetest.Drive(t, context.Background(), d, chk)
+	if res.Pass {
+		t.Fatal("expected hysteresis hold at t=11m (9m clean < 10m)")
+	}
+
+	// Flap back to degraded at t=11m30s -> resets hysteresis timer!
+	if _, err := cs.CoreV1().Nodes().Update(context.Background(), cpBad, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	probetest.FreezeNow(d, base.Add(11*time.Minute+30*time.Second))
+	_ = probetest.Drive(t, context.Background(), d, chk)
+
+	// Recover again at t=12m -> clean window starts at 12m, must hold until 22m.
+	if _, err := cs.CoreV1().Nodes().Update(context.Background(), cpGood, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	probetest.FreezeNow(d, base.Add(12*time.Minute))
+	_ = probetest.Drive(t, context.Background(), d, chk)
+
+	probetest.FreezeNow(d, base.Add(21*time.Minute))
+	res = probetest.Drive(t, context.Background(), d, chk)
+	if res.Pass {
+		t.Fatal("expected hold at t=21m (only 9m since re-recovery at 12m)")
+	}
+
+	probetest.FreezeNow(d, base.Add(22*time.Minute))
+	res = probetest.Drive(t, context.Background(), d, chk)
+	if !res.Pass {
+		t.Fatalf("expected safe after 10m continuous clean quorum at t=22m, got %+v", res)
+	}
+	if safe, _ := d.Policy.IsStatefulDrainSafe(); !safe {
+		t.Fatal("expected IsStatefulDrainSafe=true at t=22m")
+	}
+	if got := testutil.ToFloat64(clusterStatefulDrainSafeGauge); got != 1 {
+		t.Fatalf("cluster gauge = %v, want 1", got)
+	}
+}
+
+func TestStatefulQuorumGate24hStaleVetoEscalationAndOptOut(t *testing.T) {
+	resetStatefulQuorumGauges(t)
+
+	var mu sync.Mutex
+	var events []heal.EscalationEvent
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ev heal.EscalationEvent
+		if err := json.UnmarshalRead(r.Body, &ev); err == nil {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cs := fake.NewClientset(makeStatefulCPNode("cp-1", false))
+	cnpgBroken := makeCNPGCluster("test-ns", "broken-db", 3, 1, "Failing over", nil, nil)
+	dyn := statefulQuorumTestDyn(
+		crdMarker("postgresql.cnpg.io", "clusters", "Cluster"),
+		cnpgBroken,
+	)
+
+	d := probetest.NewDeps(cs, dyn)
+	d.Policy = heal.NewPolicy()
+	base := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	probetest.FreezeNow(d, base)
+	if err := d.Policy.ConfigureEscalation(heal.EscalationConfig{
+		WebhookURL: srv.URL,
+		Now:        func() time.Time { return d.Now() },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		d.Policy.ShutdownEscalation(context.Background())
+	})
+
+	chk := NewStatefulQuorumGate(d)
+
+	// t=0: broken DB blocks, no stale escalation yet.
+	res := probetest.Drive(t, context.Background(), d, chk)
+	if res.Pass {
+		t.Fatal("expected unsafe at t=0")
+	}
+	time.Sleep(30 * time.Millisecond)
+	mu.Lock()
+	if len(events) != 0 {
+		t.Fatalf("unexpected escalation before 24h: %+v", events)
+	}
+	mu.Unlock()
+
+	// t=24h: stale veto triggers critical escalation.
+	probetest.FreezeNow(d, base.Add(24*time.Hour))
+	res = probetest.Drive(t, context.Background(), d, chk)
+	if res.Pass {
+		t.Fatal("expected unsafe at t=24h")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(events)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	if len(events) != 1 || events[0].GuardrailReason != "stateful_quorum_veto_stale" || events[0].Severity != "critical" {
+		t.Fatalf("events = %+v, want 1 critical stateful_quorum_veto_stale", events)
+	}
+	mu.Unlock()
+
+	// Opt-out annotation on the broken test DB clears the veto on recovery/immediate opt-out.
+	cnpgExempt := makeCNPGCluster("test-ns", "broken-db", 3, 1, "Failing over", nil, map[string]string{
+		AnnoStatefulQuorumGate: "ignore",
+	})
+	if _, err := dyn.Resource(k8smeta.GVRCNPGCluster).Namespace("test-ns").Update(context.Background(), cnpgExempt, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	probetest.FreezeNow(d, base.Add(24*time.Hour+5*time.Minute))
+	_ = probetest.Drive(t, context.Background(), d, chk)
+	probetest.FreezeNow(d, base.Add(24*time.Hour+15*time.Minute))
+	res = probetest.Drive(t, context.Background(), d, chk)
+	if !res.Pass {
+		t.Fatalf("expected clean Pass once test DB opted out and 10m hysteresis elapsed, got %+v", res)
+	}
+}
+
+func TestStatefulQuorumGateCriticalSelectorOnly(t *testing.T) {
+	resetStatefulQuorumGauges(t)
+	t.Setenv(envStatefulQuorumCriticalOnly, "true")
+
+	cs := fake.NewClientset(makeStatefulCPNode("cp-1", false))
+	nonCritical := makeCNPGCluster("dev", "dev-db", 3, 1, "Failing over", nil, nil)
+	critical := makeCNPGCluster("prod", "prod-db", 3, 3, "Cluster in healthy state", map[string]string{
+		labelStatefulQuorum: "critical",
+	}, nil)
+	dyn := statefulQuorumTestDyn(
+		crdMarker("postgresql.cnpg.io", "clusters", "Cluster"),
+		nonCritical, critical,
+	)
+
+	d := probetest.NewDeps(cs, dyn)
+	d.Policy = heal.NewPolicy()
+	probetest.FreezeNow(d, time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC))
+
+	chk := NewStatefulQuorumGate(d)
+	res := probetest.Drive(t, context.Background(), d, chk)
+	if !res.Pass {
+		t.Fatalf("expected Pass when only non-critical DB is degraded under CRITICAL_ONLY=true, got %+v", res)
+	}
+	if got := testutil.ToFloat64(clusterStatefulDrainSafeGauge); got != 1 {
+		t.Fatalf("cluster gauge = %v, want 1", got)
+	}
+}
+
+func TestStatefulQuorumGate403ForbiddenConfigMapGraceful(t *testing.T) {
+	resetStatefulQuorumGauges(t)
+
+	cs := fake.NewClientset(makeStatefulCPNode("cp-1", false))
+	cs.PrependReactor("create", "configmaps", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, statefulQuorumConfigMapName, errors.New("forbidden"))
+	})
+	dyn := statefulQuorumTestDyn()
+
+	d := probetest.NewDeps(cs, dyn)
+	d.Policy = heal.NewPolicy()
+	probetest.FreezeNow(d, time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC))
+
+	chk := NewStatefulQuorumGate(d)
+	res := probetest.Drive(t, context.Background(), d, chk)
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("403 Forbidden on advisory ConfigMap must keep check green and Infra=nil, got %+v", res)
+	}
+	if got := testutil.ToFloat64(clusterStatefulDrainSafeGauge); got != 1 {
+		t.Fatalf("cluster gauge = %v, want 1", got)
+	}
+}
