@@ -32,6 +32,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/journalwatch"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
 // Deps is the shared state every Check consumes — the split's
@@ -203,4 +204,13 @@ func (d *Deps) EscalateLatch(reason, summary, runbookHint string) {
 		return
 	}
 	d.Cfg.Escalate.ReportLatch("controllerhygiene", reason, d.Cfg.NodeName, summary, runbookHint)
+}
+
+// EscalateLatchWithForensics emits an asynchronous S4 escalation carrying
+// a bounded forensic bundle.
+func (d *Deps) EscalateLatchWithForensics(reason, summary, runbookHint string, forensics *httpx.ForensicBundle) {
+	if d == nil || d.Cfg.Escalate == nil {
+		return
+	}
+	d.Cfg.Escalate.ReportLatchWithForensics("controllerhygiene", reason, d.Cfg.NodeName, summary, runbookHint, forensics)
 }

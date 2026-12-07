@@ -112,6 +112,9 @@ const (
 	// budget — one etcdctl snapshot save per hour ahead of the
 	// online compact+defrag.
 	FileRateEtcdPreMaintSnap = "last-etcd-premaint-snapshot"
+	// FileRateEtcdQuorumForensicSnap rate-limits read-only forensic
+	// etcd snapshots taken when etcd-quorum-degraded is entered.
+	FileRateEtcdQuorumForensicSnap = "last-etcd-quorum-forensic-snap"
 	// FileRateKonnRestart is the konnectivity-server child-kill
 	// budget — one heal per 30 minutes; the k0s supervisor owns the
 	// restart itself.
