@@ -296,13 +296,9 @@ func truncateErrBody(raw []byte) string {
 
 func parseHTTPURL(raw, fieldName string) (*url.URL, string, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
-	u, err := url.Parse(trimmed)
+	u, err := httpx.ValidateHTTPURL(trimmed)
 	if err != nil {
-		return nil, "", fmt.Errorf("fenceprobe: invalid %s: %w", fieldName, httpx.StripURLError(err))
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if (scheme != "http" && scheme != "https") || u.Host == "" {
-		return nil, "", fmt.Errorf("fenceprobe: invalid %s %q: http/https scheme and host required", fieldName, u.Redacted())
+		return nil, "", fmt.Errorf("fenceprobe: invalid %s: %w", fieldName, err)
 	}
 	return u, trimmed, nil
 }

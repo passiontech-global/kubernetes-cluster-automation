@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // For resolves slog.With at call time so a handler installed later by
@@ -321,5 +322,24 @@ func TestForOverflowConcurrentDefaultSwap(t *testing.T) {
 	line := bufA.String()
 	if !strings.Contains(line, "logger=overflow-final") || !strings.Contains(line, "msg=done") {
 		t.Fatalf("final overflow logger did not emit to hA: %q", line)
+	}
+}
+
+func TestTruncateUTF8(t *testing.T) {
+	if got := TruncateUTF8("hello", 0); got != "" {
+		t.Fatalf("TruncateUTF8(0) = %q, want empty", got)
+	}
+	if got := TruncateUTF8("hello", -3); got != "" {
+		t.Fatalf("TruncateUTF8(-3) = %q, want empty", got)
+	}
+	if got := TruncateUTF8("hello", 10); got != "hello" {
+		t.Fatalf("TruncateUTF8(10) = %q, want hello", got)
+	}
+	s := "lỗi kết nối cơ sở dữ liệu 🚀"
+	for maxB := 0; maxB <= len(s)+2; maxB++ {
+		got := TruncateUTF8(s, maxB)
+		if len(got) > maxB || !utf8.ValidString(got) {
+			t.Fatalf("TruncateUTF8(%d) produced invalid or oversize string %q", maxB, got)
+		}
 	}
 }

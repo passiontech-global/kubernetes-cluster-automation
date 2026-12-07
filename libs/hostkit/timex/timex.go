@@ -11,7 +11,10 @@
 // subsystem/platform config structs.
 package timex
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 // Clock is a clock seam — the standard `nowFn func() time.Time`
 // shape sweep modules carry for tests. Convert a plain func with
@@ -42,4 +45,27 @@ func NewClock(fn func() time.Time) Clock {
 		return SystemClock
 	}
 	return Clock(fn)
+}
+
+// Sleep waits for d or until ctx is cancelled, always stopping the underlying
+// timer so cancelled waits never leak timers. Non-positive durations return
+// ctx.Err() immediately without allocating a timer.
+func Sleep(ctx context.Context, d time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }

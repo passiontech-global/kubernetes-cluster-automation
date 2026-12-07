@@ -1,6 +1,8 @@
 package timex
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -72,5 +74,32 @@ func TestCellNilReceiverReadsSystemTime(t *testing.T) {
 	// A never-Set Cell (not via NewCell) reads the same way.
 	if got := (&Cell{}).Now(); got.Before(before) {
 		t.Fatalf("unset Cell.Now() = %v", got)
+	}
+}
+
+func TestSleep(t *testing.T) {
+	if err := Sleep(t.Context(), 0); err != nil {
+		t.Fatalf("Sleep(0) = %v, want nil", err)
+	}
+	if err := Sleep(t.Context(), -time.Second); err != nil {
+		t.Fatalf("Sleep(-1s) = %v, want nil", err)
+	}
+	if err := Sleep(t.Context(), 5*time.Millisecond); err != nil {
+		t.Fatalf("Sleep(5ms) = %v, want nil", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := Sleep(ctx, time.Hour); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Sleep(cancelled, 1h) = %v, want context.Canceled", err)
+	}
+	if err := Sleep(ctx, 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Sleep(cancelled, 0) = %v, want context.Canceled", err)
+	}
+
+	dctx, dcancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer dcancel()
+	if err := Sleep(dctx, time.Hour); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Sleep(timeout, 1h) = %v, want context.DeadlineExceeded", err)
 	}
 }

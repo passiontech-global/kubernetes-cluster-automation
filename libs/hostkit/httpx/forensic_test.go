@@ -1,0 +1,183 @@
+package httpx
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+)
+
+func TestForensicBundleNilAndEmptySafety(t *testing.T) {
+	var nilBundle *ForensicBundle
+	nilBundle.AddSnippet("dmesg", "oops")
+	nilBundle.Clamp()
+	nilBundle.Redact(strings.ToUpper)
+	if nilBundle.Clone() != nil {
+		t.Fatal("expected nil Clone for nil ForensicBundle")
+	}
+	if got := nilBundle.FormatPrompt(); got != "" {
+		t.Fatalf("nil FormatPrompt() = %q, want empty", got)
+	}
+	if got := nilBundle.SummaryLines(4); got != nil {
+		t.Fatalf("nil SummaryLines() = %v, want nil", got)
+	}
+
+	empty := &ForensicBundle{}
+	empty.AddSnippet("", "ignored")
+	empty.AddSnippet("   ", "ignored")
+	empty.AddSnippet("empty_val", "")
+	if len(empty.Snippets) != 0 {
+		t.Fatalf("expected empty snippets, got %v", empty.Snippets)
+	}
+	if got := empty.FormatPrompt(); got != "" {
+		t.Fatalf("empty FormatPrompt() = %q, want empty", got)
+	}
+	if got := empty.SummaryLines(4); got != nil {
+		t.Fatalf("empty SummaryLines() = %v, want nil", got)
+	}
+	if got := empty.SummaryLines(0); got != nil {
+		t.Fatalf("SummaryLines(0) = %v, want nil", got)
+	}
+}
+
+func TestForensicBundleCapAndRuneSafeTruncation(t *testing.T) {
+	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
+	b := NewForensicBundle("kubelet-restart", "Node/worker-01", "worker-01", now)
+
+	// Exact ForensicMaxBytes single snippet must fit without truncation.
+	b.AddSnippet("exact", strings.Repeat("a", ForensicMaxBytes))
+	if b.Truncated {
+		t.Fatal("expected Truncated=false for exact ForensicMaxBytes snippet")
+	}
+	if len(b.Snippets["exact"]) != ForensicMaxBytes {
+		t.Fatalf("len(exact) = %d, want %d", len(b.Snippets["exact"]), ForensicMaxBytes)
+	}
+
+	// Next snippet overflows cumulative budget -> Truncated=true and no panic.
+	b.AddSnippet("overflow", "extra")
+	if !b.Truncated {
+		t.Fatal("expected Truncated=true after exceeding ForensicMaxBytes")
+	}
+	if _, ok := b.Snippets["overflow"]; ok {
+		t.Fatal("expected overflow snippet not to be stored when 0 budget remains")
+	}
+
+	// Multi-byte UTF-8 boundary truncation across multiple snippets.
+	b2 := NewForensicBundle("dstate", "Node/worker-02", "worker-02", now)
+	chunk := strings.Repeat("á", 3000) // 2 bytes per rune = 6000 bytes
+	b2.AddSnippet("s1", chunk)         // 6000
+	b2.AddSnippet("s2", chunk)         // 12000
+	b2.AddSnippet("s3", chunk)         // needs 6000, only 4384 remains
+	if !b2.Truncated {
+		t.Fatal("expected Truncated=true on 3rd multi-byte snippet")
+	}
+	total := 0
+	for k, v := range b2.Snippets {
+		if !utf8.ValidString(v) {
+			t.Fatalf("snippet %q produced invalid UTF-8 after truncation", k)
+		}
+		total += len(v)
+	}
+	if total > ForensicMaxBytes {
+		t.Fatalf("cumulative snippet bytes = %d, exceeds %d", total, ForensicMaxBytes)
+	}
+	if len(b2.Snippets["s3"]) != 4384 {
+		t.Fatalf("len(s3) = %d, want 4384", len(b2.Snippets["s3"]))
+	}
+
+	// Odd remaining budget with 3-byte runes never splits a rune.
+	b3 := NewForensicBundle("test", "pod/a", "n1", now)
+	b3.AddSnippet("pad", strings.Repeat("x", ForensicMaxBytes-4))
+	b3.AddSnippet("utf8", "日本語") // 9 bytes, 4 bytes remaining -> fits 1 rune (3 bytes)
+	if !b3.Truncated || !utf8.ValidString(b3.Snippets["utf8"]) || b3.Snippets["utf8"] != "日" {
+		t.Fatalf("unexpected 3-byte UTF-8 truncation: truncated=%v val=%q", b3.Truncated, b3.Snippets["utf8"])
+	}
+}
+
+func TestForensicBundleClampRedactFormatAndSummary(t *testing.T) {
+	now := time.Date(2026, 12, 7, 6, 30, 0, 0, time.UTC)
+	b := NewForensicBundle("containerd-sigusr1", "Node/worker-03", "worker-03", now)
+	b.AddSnippet("z_wchan", "pid=1234 comm=kubelet wchan=rpc_wait_bit_killable\nstack_line_2")
+	b.AddSnippet("a_dmesg", "line1 token=SECRET123\nline2\nline3")
+	b.AddSnippet("b_logs", "Error connecting with ```fence``` inside")
+	b.AddSnippet("c_extra", "fourth line")
+	b.AddSnippet("d_fifth", "fifth line")
+
+	// Redact runs deterministically in sorted key order on snippet values only.
+	var seenKeys []string
+	b.Redact(func(s string) string {
+		seenKeys = append(seenKeys, s[:1])
+		return strings.ReplaceAll(s, "SECRET123", "[REDACTED]")
+	})
+	if len(seenKeys) != 5 {
+		t.Fatalf("expected 5 Redact calls, got %d", len(seenKeys))
+	}
+	if strings.Contains(b.Snippets["a_dmesg"], "SECRET123") {
+		t.Fatal("secret not redacted")
+	}
+
+	// SummaryLines returns deterministic sorted keys capped to maxLines, single-line each.
+	lines := b.SummaryLines(3)
+	if len(lines) != 3 {
+		t.Fatalf("len(SummaryLines(3)) = %d, want 3: %v", len(lines), lines)
+	}
+	if !strings.HasPrefix(lines[0], "a_dmesg: line1 token=[REDACTED] line2 line3") ||
+		!strings.HasPrefix(lines[1], "b_logs: ") ||
+		!strings.HasPrefix(lines[2], "c_extra: ") {
+		t.Fatalf("unexpected sorted SummaryLines: %v", lines)
+	}
+	for _, ln := range lines {
+		if strings.ContainsAny(ln, "\r\n") {
+			t.Fatalf("SummaryLines entry contains newline: %q", ln)
+		}
+	}
+
+	// Long single-line summary is capped and rune-safe.
+	bLong := NewForensicBundle("test", "pod/x", "n1", now)
+	bLong.AddSnippet("k", strings.Repeat("á", 200))
+	longSummary := bLong.SummaryLines(2)
+	if len(longSummary) != 1 || len(longSummary[0]) > len("k: ")+summaryLineMaxBytes || !utf8.ValidString(longSummary[0]) {
+		t.Fatalf("unexpected long summary truncation: %v", longSummary)
+	}
+
+	// FormatPrompt includes metadata and sorted fenced blocks, using ~~~ if ``` is present.
+	prompt := b.FormatPrompt()
+	if !strings.Contains(prompt, "### Forensic Bundle") ||
+		!strings.Contains(prompt, "- Kind: containerd-sigusr1") ||
+		!strings.Contains(prompt, "- Target: Node/worker-03") ||
+		!strings.Contains(prompt, "- Node: worker-03") ||
+		!strings.Contains(prompt, "- CapturedAt: 2026-12-07T06:30:00Z") ||
+		!strings.Contains(prompt, "#### a_dmesg\n```\nline1 token=[REDACTED]") ||
+		!strings.Contains(prompt, "#### b_logs\n~~~\nError connecting with ```fence``` inside\n~~~") {
+		t.Fatalf("unexpected FormatPrompt output:\n%s", prompt)
+	}
+
+	// JSON round-trip and Clamp on oversized pre-populated Snippets.
+	raw, err := json.Marshal(b)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var decoded ForensicBundle
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if decoded.Kind != b.Kind || decoded.Snippets["a_dmesg"] != b.Snippets["a_dmesg"] {
+		t.Fatalf("JSON round-trip mismatch: %+v", decoded)
+	}
+
+	oversized := &ForensicBundle{
+		Kind: "raw",
+		Snippets: map[string]string{
+			"a": strings.Repeat("x", 10*1024),
+			"b": strings.Repeat("y", 10*1024),
+		},
+	}
+	oversized.Clamp()
+	if !oversized.Truncated {
+		t.Fatal("expected Clamp to set Truncated=true")
+	}
+	if len(oversized.Snippets["a"])+len(oversized.Snippets["b"]) != ForensicMaxBytes {
+		t.Fatalf("Clamp total bytes = %d, want %d", len(oversized.Snippets["a"])+len(oversized.Snippets["b"]), ForensicMaxBytes)
+	}
+}

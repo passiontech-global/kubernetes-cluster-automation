@@ -14,6 +14,7 @@ import (
 	"maps"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 )
 
 // forSnapshot is one immutable (default → name-cache) binding.
@@ -107,4 +108,20 @@ func For(name string) *slog.Logger {
 	next.loggers[name] = l
 	forSnap.Store(next)
 	return l
+}
+
+// TruncateUTF8 shortens s to at most maxBytes bytes without splitting a
+// multi-byte UTF-8 rune.
+func TruncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
