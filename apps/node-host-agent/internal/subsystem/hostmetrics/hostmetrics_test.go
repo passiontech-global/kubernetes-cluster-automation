@@ -466,3 +466,29 @@ func TestWriteTextfileCounters(t *testing.T) {
 		t.Fatalf("undeclared vmstat key leaked into the textfile\n%s", text)
 	}
 }
+
+func TestCollectFreshRecoversPanicAndSanitizesLabels(t *testing.T) {
+	cfg, _ := fixture(t)
+	cfg.ClocksourceCurrentFile = filepath.Join(t.TempDir(), "cur")
+	testutil.WriteFile(t, cfg.ClocksourceCurrentFile, "tsc\xffbad\n")
+	c := New(cfg)
+
+	// Invalid UTF-8 in OS clocksource string must not panic and must sanitize.
+	reg := prometheus.NewRegistry()
+	if err := c.Register(reg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Gather(); err != nil {
+		t.Fatalf("Gather failed with invalid UTF-8 OS label: %v", err)
+	}
+
+	// A panic inside collectFresh's goroutine must recover and close ch instead of deadlocking.
+	cfg.TCPCensusFn = func(int) (netlinkx.TCPCensus, error) {
+		panic("boom")
+	}
+	c2 := New(cfg)
+	ms := c2.collectFresh(false)
+	if len(ms) == 0 {
+		t.Fatal("expected partial metrics collected before panic")
+	}
+}

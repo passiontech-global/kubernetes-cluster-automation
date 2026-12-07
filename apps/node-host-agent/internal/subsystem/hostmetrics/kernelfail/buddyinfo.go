@@ -47,35 +47,11 @@ func NeedsProactiveCompaction(buddyinfoPath, meminfoPath string) (bool, string) 
 }
 
 func parseMeminfoAvailRatio(path string) (float64, bool) {
-	data, err := os.ReadFile(path)
-	if err != nil {
+	s := readMeminfoFile(path)
+	if !s.hasMemTotal || !s.hasMemAvailable || s.memTotalKB == 0 {
 		return 0, false
 	}
-	var total, avail uint64
-	var haveTotal, haveAvail bool
-	for line := range strings.SplitSeq(string(data), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 2 {
-			continue
-		}
-		switch f[0] {
-		case "MemTotal:":
-			if v, perr := strconv.ParseUint(f[1], 10, 64); perr == nil {
-				total, haveTotal = v, true
-			}
-		case "MemAvailable:":
-			if v, perr := strconv.ParseUint(f[1], 10, 64); perr == nil {
-				avail, haveAvail = v, true
-			}
-		}
-		if haveTotal && haveAvail {
-			break
-		}
-	}
-	if !haveTotal || !haveAvail || total == 0 {
-		return 0, false
-	}
-	return float64(avail) / float64(total), true
+	return float64(s.memAvailableKB) / float64(s.memTotalKB), true
 }
 
 // parseBuddyinfoLine parses one /proc/buddyinfo row:

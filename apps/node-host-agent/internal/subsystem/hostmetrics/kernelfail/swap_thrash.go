@@ -38,40 +38,6 @@ func (s *swapThrashState) reset() {
 	*s = swapThrashState{}
 }
 
-func readSwapMeminfo(procRoot string) (totalKB, freeKB uint64, ok bool) {
-	if procRoot == "" {
-		return 0, 0, false
-	}
-	f, err := os.Open(filepath.Join(procRoot, "meminfo"))
-	if err != nil {
-		return 0, 0, false
-	}
-	defer func() { _ = f.Close() }()
-
-	var hasTotal, hasFree bool
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		fields := strings.Fields(sc.Text())
-		if len(fields) < 2 {
-			continue
-		}
-		switch fields[0] {
-		case "SwapTotal:":
-			if v, perr := strconv.ParseUint(fields[1], 10, 64); perr == nil {
-				totalKB, hasTotal = v, true
-			}
-		case "SwapFree:":
-			if v, perr := strconv.ParseUint(fields[1], 10, 64); perr == nil {
-				freeKB, hasFree = v, true
-			}
-		}
-		if hasTotal && hasFree {
-			return totalKB, freeKB, true
-		}
-	}
-	return totalKB, freeKB, hasTotal && hasFree
-}
-
 func readVMStatSwapPages(procRoot string) (pswpIn, pswpOut uint64, ok bool) {
 	if procRoot == "" {
 		return 0, 0, false
@@ -107,7 +73,8 @@ func readVMStatSwapPages(procRoot string) (pswpIn, pswpOut uint64, ok bool) {
 }
 
 func (r *Runner) updateSwapThrash() {
-	swapTotal, swapFree, memOK := readSwapMeminfo(r.deps.ProcRoot)
+	m := r.readProcMeminfo()
+	swapTotal, swapFree, memOK := m.swapTotalKB, m.swapFreeKB, m.hasSwapTotal && m.hasSwapFree
 	if !memOK {
 		r.touchHeldLatch(latchdefs.LatchSwapThrashing)
 		return

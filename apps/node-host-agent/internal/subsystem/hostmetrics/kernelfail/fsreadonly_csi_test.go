@@ -107,3 +107,93 @@ func TestFSReadonlyIsolatedCSIVsNodeWideHostAnd3CSIs(t *testing.T) {
 		}
 	})
 }
+
+func writeProc1Mountinfo(t *testing.T, procRoot, content string) {
+	t.Helper()
+	p := filepath.Join(procRoot, "1")
+	if err := os.MkdirAll(p, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	testutil.WriteFile(t, filepath.Join(p, "mountinfo"), content)
+}
+
+func TestKmsgFSErrorIsolatedCSIVsNodeWideEscalation(t *testing.T) {
+	const baseMountinfo = "24 1 259:1 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p1 rw\n" +
+		"25 24 259:2 / /var/lib/kubelet rw,relatime shared:2 - xfs /dev/nvme0n1p2 rw\n" +
+		"30 25 252:0 / /var/lib/k0s/kubelet/pods/pod-aaa/volumes/kubernetes.io~csi/pvc-111/mount rw,relatime shared:3 - ext4 /dev/rbd0 rw\n" +
+		"31 25 252:1 / /var/openebs/local/pvc-local rw,relatime shared:4 - ext4 /dev/sdb1 rw\n"
+
+	t.Run("isolated_csi_device_kmsg_fs_error_scopes_to_csi_without_node_latch", func(t *testing.T) {
+		f := kfixture(t)
+		writeProc1Mounts(t, f.deps.ProcRoot,
+			"/dev/nvme0n1p1 / ext4 rw,relatime 0 0\n"+
+				"/dev/nvme0n1p2 /var/lib/kubelet xfs rw,relatime 0 0\n"+
+				"/dev/rbd0 /var/lib/k0s/kubelet/pods/pod-aaa/volumes/kubernetes.io~csi/pvc-111/mount ext4 ro,relatime 0 0\n",
+		)
+		writeProc1Mountinfo(t, f.deps.ProcRoot, baseMountinfo)
+
+		f.r.noteKernelFsError("EXT4-fs error (device rbd0): ext4_journal_check_start: Detected aborted journal")
+		marker, err := os.ReadFile(f.r.statePath(kmsgFsErrorFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(marker), "dev=rbd0") {
+			t.Fatalf("kmsg-fs-error missing dev=rbd0: %q", string(marker))
+		}
+
+		f.r.updateFSReadonlyEvidence()
+		if f.r.deps.Store.Exists(latchdefs.LatchFSReadonly) {
+			t.Fatal("isolated CSI kmsg-fs-error must not escalate node-wide LatchFSReadonly")
+		}
+		logData, err := os.ReadFile(f.log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(logData), latchdefs.LogPrefixCSIVolumeReadOnly+" pod_uid=pod-aaa pv=pvc-111") {
+			t.Fatalf("expected CSIVolumeReadOnly event log line, got:\n%s", string(logData))
+		}
+	})
+
+	t.Run("non_csi_device_kmsg_fs_error_escalates_node_latch", func(t *testing.T) {
+		f := kfixture(t)
+		writeProc1Mounts(t, f.deps.ProcRoot,
+			"/dev/nvme0n1p1 / ext4 rw,relatime 0 0\n"+
+				"/dev/nvme0n1p2 /var/lib/kubelet xfs rw,relatime 0 0\n",
+		)
+		writeProc1Mountinfo(t, f.deps.ProcRoot, baseMountinfo)
+
+		f.r.noteKernelFsError("EXT4-fs error (device sdb1): ext4_find_entry: reading directory")
+		f.r.updateFSReadonlyEvidence()
+		if !f.r.deps.Store.Exists(latchdefs.LatchFSReadonly) {
+			t.Fatal("expected LatchFSReadonly for non-CSI device sdb1")
+		}
+	})
+
+	t.Run("csi_device_with_ro_host_root_escalates_node_latch", func(t *testing.T) {
+		f := kfixture(t)
+		writeProc1Mounts(t, f.deps.ProcRoot,
+			"/dev/nvme0n1p1 / ext4 rw,relatime 0 0\n",
+		)
+		writeProc1Mountinfo(t, f.deps.ProcRoot,
+			"24 1 259:1 / / ro,relatime shared:1 - ext4 /dev/nvme0n1p1 ro\n"+
+				"30 24 252:0 / /var/lib/k0s/kubelet/pods/pod-aaa/volumes/kubernetes.io~csi/pvc-111/mount rw,relatime shared:3 - ext4 /dev/rbd0 rw\n",
+		)
+		f.r.noteKernelFsError("EXT4-fs error (device rbd0): aborted journal")
+		f.r.updateFSReadonlyEvidence()
+		if !f.r.deps.Store.Exists(latchdefs.LatchFSReadonly) {
+			t.Fatal("expected LatchFSReadonly when host / is ro")
+		}
+	})
+
+	t.Run("unmapped_device_escalates_node_latch", func(t *testing.T) {
+		f := kfixture(t)
+		writeProc1Mounts(t, f.deps.ProcRoot, "/dev/nvme0n1p1 / ext4 rw,relatime 0 0\n")
+		writeProc1Mountinfo(t, f.deps.ProcRoot, baseMountinfo)
+
+		f.r.noteKernelFsError("Buffer I/O error on dev sdz9, logical block 0, async page read")
+		f.r.updateFSReadonlyEvidence()
+		if !f.r.deps.Store.Exists(latchdefs.LatchFSReadonly) {
+			t.Fatal("expected LatchFSReadonly when errored device is missing from mountinfo")
+		}
+	})
+}

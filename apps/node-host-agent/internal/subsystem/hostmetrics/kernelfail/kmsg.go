@@ -48,10 +48,12 @@ type kernelScanState struct {
 // kmsgWriteBatch buffers persistent marker/evidence writes across a single
 // drainKmsg / drainDmesg pass so storms flush at most once per marker/evidence file.
 type kmsgWriteBatch struct {
-	hwDirty   bool
-	oomCount  int
-	oomVictim string
-	fsError   string
+	hwDirty        bool
+	oomCount       int
+	oomVictim      string
+	fsError        string
+	fsErrorDevs    []string
+	conntrackDrops int
 }
 
 func (r *Runner) beginKmsgBatch(st *kernelScanState) {
@@ -74,7 +76,10 @@ func (r *Runner) endKmsgBatch(st *kernelScanState) {
 		r.writeKmsgVictimMarker(b.oomVictim)
 	}
 	if b.fsError != "" {
-		r.writeKmsgFsErrorMarker(b.fsError)
+		r.writeKmsgFsErrorMarker(formatKmsgFsErrorMarker(r.deps.Clock.Now().Unix(), b.fsErrorDevs, b.fsError))
+	}
+	if b.conntrackDrops > 0 && r.deps.Store != nil {
+		r.deps.Store.IncrBy(kmsgConntrackDropsFile, b.conntrackDrops)
 	}
 }
 

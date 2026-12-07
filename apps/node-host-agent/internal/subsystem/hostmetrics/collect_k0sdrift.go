@@ -119,12 +119,20 @@ func (c *Collector) collectK0sDrift(ch chan<- prometheus.Metric) {
 	findings := k0sconfig.Scan(data, parsed, ok, c.removedFlagRe,
 		c.expectedKCM, c.cfg.ExpectedKCMArgs)
 	if len(findings) == 0 {
-		ch <- prometheus.MustNewConstMetric(descK0sDrift,
+		emitConstMetric(ch, descK0sDrift,
 			prometheus.GaugeValue, 0, "none", "none")
 		return
 	}
+	type driftKey struct{ reason, key string }
+	seen := make(map[driftKey]bool, len(findings))
 	for _, f := range findings {
-		ch <- prometheus.MustNewConstMetric(descK0sDrift,
-			prometheus.GaugeValue, 1, f.Reason, f.Key)
+		r := sanitizeMetricLabel(f.Reason)
+		k := sanitizeMetricLabel(f.Key)
+		if seen[driftKey{r, k}] {
+			continue
+		}
+		seen[driftKey{r, k}] = true
+		emitConstMetric(ch, descK0sDrift,
+			prometheus.GaugeValue, 1, r, k)
 	}
 }

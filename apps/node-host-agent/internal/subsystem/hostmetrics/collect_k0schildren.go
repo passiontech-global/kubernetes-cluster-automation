@@ -118,7 +118,7 @@ func (c *Collector) collectK0sChildrenRSS(ch chan<- prometheus.Metric) {
 		}
 	}
 	for child, v := range rss {
-		ch <- prometheus.MustNewConstMetric(descK0sChildrenRSS,
+		emitConstMetric(ch, descK0sChildrenRSS,
 			prometheus.GaugeValue, float64(v), c.cfg.NodeName, child)
 	}
 }

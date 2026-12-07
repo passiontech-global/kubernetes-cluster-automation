@@ -328,23 +328,23 @@ func TestVMallocInfoShared60sCache(t *testing.T) {
 	testutil.WriteFile(t, vmallocFile, "0xffffffffc0001000-0xffffffffc0005000 16384 bpf_jit_alloc_exec+0x10/0x20\n")
 	c := New(cfg)
 
-	alloc1, _, ok1 := c.ebpfJITUsage()
-	if !ok1 || alloc1 != 16384 {
-		t.Fatalf("initial ebpfJITUsage=(%d,%v) want (16384,true)", alloc1, ok1)
+	alloc1, _, ok1, at1, err1 := c.ebpfJITUsage()
+	if !ok1 || err1 != nil || alloc1 != 16384 || at1.IsZero() {
+		t.Fatalf("initial ebpfJITUsage=(%d,%v,%v,%v) want (16384,true,nonzero,nil)", alloc1, ok1, at1, err1)
 	}
 
 	// Mutate vmallocinfo within 60s window: cached value must be served without re-scanning.
 	testutil.WriteFile(t, vmallocFile, "0xffffffffc0001000-0xffffffffc0005000 32768 bpf_jit_alloc_exec+0x10/0x20\n")
 	now = now.Add(30 * time.Second)
-	alloc2, _, ok2 := c.ebpfJITUsage()
-	if !ok2 || alloc2 != 16384 {
-		t.Fatalf("within 60s cache ebpfJITUsage=(%d,%v) want cached 16384", alloc2, ok2)
+	alloc2, _, ok2, at2, err2 := c.ebpfJITUsage()
+	if !ok2 || err2 != nil || alloc2 != 16384 || !at2.Equal(at1) {
+		t.Fatalf("within 60s cache ebpfJITUsage=(%d,%v,%v,%v) want cached 16384 at %v", alloc2, ok2, at2, err2, at1)
 	}
 
 	// Past 60s EBPFScanInterval: cache refreshes and sees 32768.
 	now = now.Add(35 * time.Second)
-	alloc3, _, ok3 := c.ebpfJITUsage()
-	if !ok3 || alloc3 != 32768 {
-		t.Fatalf("after 60s cache ebpfJITUsage=(%d,%v) want 32768", alloc3, ok3)
+	alloc3, _, ok3, at3, err3 := c.ebpfJITUsage()
+	if !ok3 || err3 != nil || alloc3 != 32768 || !at3.After(at1) {
+		t.Fatalf("after 60s cache ebpfJITUsage=(%d,%v,%v,%v) want 32768 after %v", alloc3, ok3, at3, err3, at1)
 	}
 }

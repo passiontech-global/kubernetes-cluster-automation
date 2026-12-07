@@ -246,9 +246,13 @@ func (r *Runner) Refresh(ctx context.Context) {
 	}
 	r.statTickValid = false
 	r.statTickCached = true
+	r.meminfoTickValid = false
+	r.meminfoTickCached = true
 	defer func() {
 		r.statTickCached = false
 		r.statTickValid = false
+		r.meminfoTickCached = false
+		r.meminfoTickValid = false
 	}()
 	wd, sigOn := subframe.SignalGate(r.deps.Watchdog, r.deps.WatchdogSrc)
 	r.deps.Watchdog = wd

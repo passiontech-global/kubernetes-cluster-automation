@@ -28,6 +28,8 @@ func (c *Collector) collectFail2ban(ch chan<- prometheus.Metric) {
 	if err != nil {
 		return
 	}
+	var jails []string
+	vals := map[string]float64{}
 	for pair := range strings.FieldsSeq(string(data)) {
 		jail, n, ok := strings.Cut(pair, "=")
 		if !ok || jail == "" {
@@ -37,7 +39,13 @@ func (c *Collector) collectFail2ban(ch chan<- prometheus.Metric) {
 		if err != nil {
 			continue // malformed entry — never emit junk (file contract)
 		}
-		ch <- prometheus.MustNewConstMetric(descF2B,
-			prometheus.GaugeValue, v, jail)
+		jail = sanitizeMetricLabel(jail)
+		if _, seen := vals[jail]; !seen {
+			jails = append(jails, jail)
+		}
+		vals[jail] = v
+	}
+	for _, jail := range jails {
+		emitConstMetric(ch, descF2B, prometheus.GaugeValue, vals[jail], jail)
 	}
 }

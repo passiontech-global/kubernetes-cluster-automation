@@ -124,7 +124,7 @@ func (c *Collector) collectDaemonFD(ch chan<- prometheus.Metric) {
 		}
 	}
 	for daemon, r := range worst {
-		ch <- prometheus.MustNewConstMetric(descDaemonFDRatio,
+		emitConstMetric(ch, descDaemonFDRatio,
 			prometheus.GaugeValue, r, c.cfg.NodeName, daemon)
 	}
 }

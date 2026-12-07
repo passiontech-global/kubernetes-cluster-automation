@@ -9,6 +9,7 @@ package kernelfail
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -82,19 +83,35 @@ func (r *Runner) writeKmsgVictimMarker(content string) {
 }
 
 // noteKernelFsError records the latest kernel filesystem/block error —
-// updateFSReadonlyEvidence turns a fresh marker into state-fs-readonly.
+// updateFSReadonlyEvidence turns a fresh marker into state-fs-readonly
+// (or scopes it to CSIVolumeReadOnly when every errored device backs only
+// isolated CSI PVCs).
 func (r *Runner) noteKernelFsError(msg string) {
 	detail := msg
 	if len(detail) > 200 {
 		detail = detail[:200]
 	}
-	content := strconv.FormatInt(r.deps.Clock.Now().Unix(), 10) + " " +
-		detail + "\n"
+	dev := extractFSErrorDevice(msg)
 	if r.kscan.batch != nil {
-		r.kscan.batch.fsError = content
+		r.kscan.batch.fsError = detail
+		if dev != "" && !slices.Contains(r.kscan.batch.fsErrorDevs, dev) {
+			r.kscan.batch.fsErrorDevs = append(r.kscan.batch.fsErrorDevs, dev)
+		}
 		return
 	}
-	r.writeKmsgFsErrorMarker(content)
+	var devs []string
+	if dev != "" {
+		devs = []string{dev}
+	}
+	r.writeKmsgFsErrorMarker(formatKmsgFsErrorMarker(r.deps.Clock.Now().Unix(), devs, detail))
+}
+
+func formatKmsgFsErrorMarker(epoch int64, devs []string, detail string) string {
+	ts := strconv.FormatInt(epoch, 10)
+	if len(devs) > 0 {
+		return ts + " dev=" + strings.Join(devs, ",") + " " + detail + "\n"
+	}
+	return ts + " " + detail + "\n"
 }
 
 func (r *Runner) writeKmsgFsErrorMarker(content string) {
@@ -157,7 +174,11 @@ func (r *Runner) noteClocksourceUnstable(msg string) {
 // stops dropping packets. A failed sysctl write is a Warn, never
 // fatal (read-only /proc/sys in unprivileged pods just logs).
 func (r *Runner) noteConntrackFull(ctx context.Context) {
-	r.deps.Store.Incr(kmsgConntrackDropsFile)
+	if r.kscan.batch != nil {
+		r.kscan.batch.conntrackDrops++
+	} else {
+		r.deps.Store.Incr(kmsgConntrackDropsFile)
+	}
 	r.maybeBumpConntrackMaxCtx(ctx)
 }
 

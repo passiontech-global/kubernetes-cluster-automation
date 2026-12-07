@@ -354,3 +354,36 @@ func TestHardwarePromGroupsEDACFamilies(t *testing.T) {
 		t.Fatalf("EDAC metric families interleaved in .prom:\n%s", prom)
 	}
 }
+
+func TestGPURowRemapExemptFromOneHourTTLPrunedOnReboot(t *testing.T) {
+	f := kfixture(t)
+	seedHardwareFixture(t, f)
+	writePrefailFile(t, filepath.Join(f.deps.ProcRoot, "sys", "kernel", "random", "boot_id"), "old-boot-id\n")
+	now := time.Unix(1760000000, 0)
+	f.deps.Clock.Set(func() time.Time { return now })
+
+	f.r.noteGPURowRemapPending("NVRM: Xid (PCI:0000:01:00): 63, Row remapper error")
+	f.r.noteGPUXid("NVRM: Xid (PCI:0000:01:00): 79, GPU has fallen off the bus.")
+	f.r.updateHardwareHealth()
+	if !hwLatchSet(f.r, latchdefs.LatchGPURowRemapPending) || !hwLatchSet(f.r, latchdefs.LatchGPUHardwareError) {
+		t.Fatal("setup: expected both GPU latches active")
+	}
+
+	// Advance well past 1h TTL: gpu:79 prunes, gpu-remap:63 stays until reboot!
+	now = now.Add(hwAcuteEvidenceTTL + 24*time.Hour)
+	f.r.updateHardwareHealth()
+	if hwLatchSet(f.r, latchdefs.LatchGPUHardwareError) {
+		t.Fatal("gpu:79 should prune past 1h TTL")
+	}
+	if !hwLatchSet(f.r, latchdefs.LatchGPURowRemapPending) {
+		t.Fatal("gpu-remap:63 must be exempt from 1h TTL prune (cleared only on reboot)")
+	}
+
+	// Simulate reboot (new boot_id): loadHwEvidence discards pre-reboot evidence.
+	writePrefailFile(t, filepath.Join(f.deps.ProcRoot, "sys", "kernel", "random", "boot_id"), "new-boot-id\n")
+	rAfterReboot := New(f.deps)
+	rAfterReboot.updateHardwareHealth()
+	if hwLatchSet(rAfterReboot, latchdefs.LatchGPURowRemapPending) {
+		t.Fatal("gpu-remap:63 should clear after reboot")
+	}
+}

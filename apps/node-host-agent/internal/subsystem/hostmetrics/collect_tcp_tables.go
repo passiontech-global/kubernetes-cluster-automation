@@ -103,7 +103,7 @@ func (c *Collector) emitPerTupleHotspot(ch chan<- prometheus.Metric,
 			max = n
 		}
 		if n > hotTupleSockets {
-			ch <- prometheus.MustNewConstMetric(descTCPPerTupleHot,
+			emitConstMetric(ch, descTCPPerTupleHot,
 				prometheus.GaugeValue, float64(n), c.cfg.NodeName,
 				netlinkx.DiagEndpoint(dst))
 		}
