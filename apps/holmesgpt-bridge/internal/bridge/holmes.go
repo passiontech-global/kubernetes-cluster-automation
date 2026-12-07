@@ -162,6 +162,14 @@ func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
 	b.mu.Unlock()
 
 	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			b.rollbackDedup(job.DedupKeys, job.ReservedAt)
+			log.Info("holmesgpt investigation aborted by shutdown",
+				"source", job.Source,
+				"title", job.Title,
+			)
+			return
+		}
 		var rlErr *RateLimitError
 		if errors.As(err, &rlErr) {
 			cooldown, until := b.openRateLimitCooldown(rlErr.RetryAfter)

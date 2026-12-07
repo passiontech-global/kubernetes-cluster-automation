@@ -3,13 +3,17 @@
 package bridge
 
 import (
+	"cmp"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 )
+
+const maxAlertmanagerBatchAlerts = 5
 
 var severityRank = map[string]int{
 	"info":     0,
@@ -185,8 +189,31 @@ var responseFormatInstructions = []string{
 	"4. Suggested Manual Rollback Commands (use fenced code blocks; e.g., flux suspend, helm rollback, kubectl rollout undo, git revert)",
 }
 
+func sortAlertsBySeverityDesc(alerts []map[string]any) []map[string]any {
+	if len(alerts) <= 1 {
+		return alerts
+	}
+	sorted := slices.Clone(alerts)
+	rankOf := func(a map[string]any) int {
+		labels, _ := a["labels"].(map[string]any)
+		sev := strings.ToLower(strings.TrimSpace(strVal(labels["severity"])))
+		if r, ok := severityRank[sev]; ok {
+			return r
+		}
+		return 0
+	}
+	slices.SortStableFunc(sorted, func(a, b map[string]any) int {
+		return cmp.Compare(rankOf(b), rankOf(a))
+	})
+	return sorted
+}
+
 // BuildAlertmanagerPrompt builds the read-only investigation prompt for Alertmanager alerts.
 func BuildAlertmanagerPrompt(alerts []map[string]any, cluster string) string {
+	return buildAlertmanagerPromptWithOmitted(alerts, cluster, 0)
+}
+
+func buildAlertmanagerPromptWithOmitted(alerts []map[string]any, cluster string, extraOmitted int) string {
 	lines := []string{
 		"Cluster: " + cluster,
 		"Source: Alertmanager Firing Alert(s)",
@@ -199,7 +226,8 @@ func BuildAlertmanagerPrompt(alerts []map[string]any, cluster string) string {
 		"",
 		"Alerts:",
 	}
-	for i, a := range alerts[:min(5, len(alerts))] {
+	shown := min(maxAlertmanagerBatchAlerts, len(alerts))
+	for i, a := range alerts[:shown] {
 		labels, _ := a["labels"].(map[string]any)
 		ann, _ := a["annotations"].(map[string]any)
 		lines = append(lines, fmt.Sprintf(
@@ -213,6 +241,9 @@ func BuildAlertmanagerPrompt(alerts []map[string]any, cluster string) string {
 			strVal(ann["summary"]),
 			strVal(ann["description"]),
 		))
+	}
+	if totalOmitted := (len(alerts) - shown) + extraOmitted; totalOmitted > 0 {
+		lines = append(lines, fmt.Sprintf("(+%d more alerts omitted)", totalOmitted))
 	}
 	lines = append(lines, responseFormatInstructions...)
 	return strings.Join(lines, "\n")
@@ -250,8 +281,13 @@ func BuildFluxPrompt(ev map[string]any, cluster string) string {
 
 // BuildAlertmanagerFallbackSummary formats raw Alertmanager labels/summary for fallback notifications.
 func BuildAlertmanagerFallbackSummary(alerts []map[string]any) string {
+	return buildAlertmanagerFallbackSummaryWithOmitted(alerts, 0)
+}
+
+func buildAlertmanagerFallbackSummaryWithOmitted(alerts []map[string]any, extraOmitted int) string {
 	var lines []string
-	for i, a := range alerts[:min(5, len(alerts))] {
+	shown := min(maxAlertmanagerBatchAlerts, len(alerts))
+	for i, a := range alerts[:shown] {
 		labels, _ := a["labels"].(map[string]any)
 		ann, _ := a["annotations"].(map[string]any)
 		parts := []string{
@@ -278,6 +314,9 @@ func BuildAlertmanagerFallbackSummary(alerts []map[string]any) string {
 			parts = append(parts, "description="+d)
 		}
 		lines = append(lines, fmt.Sprintf("- [%d] %s", i+1, strings.Join(parts, " ")))
+	}
+	if totalOmitted := (len(alerts) - shown) + extraOmitted; totalOmitted > 0 {
+		lines = append(lines, fmt.Sprintf("(+%d more alerts omitted)", totalOmitted))
 	}
 	return strings.Join(lines, "\n")
 }

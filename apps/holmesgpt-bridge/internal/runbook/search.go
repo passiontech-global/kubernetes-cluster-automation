@@ -22,7 +22,7 @@ const (
 
 var (
 	headingRE  = regexp.MustCompile(`^(#{2,4})\s+(.+?)\s*$`)
-	alnumTokRE = regexp.MustCompile(`[a-z0-9_]+`)
+	alnumTokRE = regexp.MustCompile(`[a-z0-9_-]+`)
 )
 
 // Section is one Markdown heading section parsed outside fenced code blocks.
@@ -108,23 +108,29 @@ func ParseSections(lines []string) []Section {
 func splitMDRow(line string) []string {
 	text := strings.TrimSpace(line)
 	text = strings.TrimPrefix(text, "|")
-	text = strings.TrimSuffix(text, "|")
+	if strings.HasSuffix(text, "|") {
+		bs := 0
+		for i := len(text) - 2; i >= 0 && text[i] == '\\'; i-- {
+			bs++
+		}
+		if bs%2 == 0 {
+			text = text[:len(text)-1]
+		}
+	}
 	var cells []string
 	var cur strings.Builder
-	escaped := false
-	for _, ch := range text {
-		switch {
-		case escaped:
-			cur.WriteRune(ch)
-			escaped = false
-		case ch == '\\':
-			escaped = true
-		case ch == '|':
+	for i := 0; i < len(text); i++ {
+		if text[i] == '\\' && i+1 < len(text) && text[i+1] == '|' {
+			cur.WriteByte('|')
+			i++
+			continue
+		}
+		if text[i] == '|' {
 			cells = append(cells, strings.TrimSpace(cur.String()))
 			cur.Reset()
-		default:
-			cur.WriteRune(ch)
+			continue
 		}
+		cur.WriteByte(text[i])
 	}
 	cells = append(cells, strings.TrimSpace(cur.String()))
 	return cells
@@ -277,7 +283,7 @@ func LookupAlert(runbookPath, alertName string) (string, error) {
 	}
 	var matchedSections []scoredSec
 	for _, sec := range sections {
-		if strings.HasPrefix(sec.Title, "4.") {
+		if strings.HasPrefix(sec.Breadcrumb, "4.") {
 			continue
 		}
 		titleLow := strings.ToLower(sec.Title)

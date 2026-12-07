@@ -138,3 +138,52 @@ func TestSearchRunbookOutputCappedAtMaxChars(t *testing.T) {
 		t.Fatalf("len(out)=%d exceeds %d", len(out), SearchOutputMaxChars)
 	}
 }
+
+func TestRegressionHB5AndHB6(t *testing.T) {
+	// HB-5: splitMDRow must only unescape \|, preserving PromQL regexes (\d, \s, \.) and trailing \|.
+	cells := splitMDRow(`| ` + "`Http5xx`" + ` | ` + "`http_requests_total{code=~\"5\\d\\d\",path=~\"/api/v1\\.0\\|v2\\|3\"}`" + ` | check logs | run ` + "`awk -F'\\t'`" + ` \|`)
+	if len(cells) != 4 {
+		t.Fatalf("HB-5 cells len = %d, want 4: %#v", len(cells), cells)
+	}
+	if !strings.Contains(cells[1], `5\d\d`) || !strings.Contains(cells[1], `\.0`) || !strings.Contains(cells[1], `v2|3`) {
+		t.Fatalf("HB-5 PromQL regex mangled: %q", cells[1])
+	}
+	if !strings.Contains(cells[3], `\t`) || !strings.HasSuffix(cells[3], "|") {
+		t.Fatalf("HB-5 remediation escape or trailing pipe mangled: %q", cells[3])
+	}
+
+	// HB-6: LookupAlert excludes nested Section 4.* subsections from Related Sections and scores hyphenated names 100.
+	md := `# Operations Runbook
+
+## 3. Architecture Guards
+
+### 3.1 Watchdog Guard
+
+Details on node-watchdog-tripped architecture.
+
+## 4. Alert Reference
+
+### Flux Events
+
+| Alert | Expr / Condition | Quick Diagnosis | Remediation |
+| --- | --- | --- | --- |
+| node-watchdog-tripped | ` + "`up == 0`" + ` | check systemd | restart unit |
+| node-watchdog-tripped-extra | ` + "`up == 0`" + ` | check logs | inspect |
+`
+	p := filepath.Join(t.TempDir(), "rb.md")
+	if err := os.WriteFile(p, []byte(md), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := LookupAlert(p, "node-watchdog-tripped")
+	if err != nil {
+		t.Fatalf("LookupAlert: %v", err)
+	}
+	if strings.Contains(out, "### Flux Events") {
+		t.Fatalf("HB-6 Section 4 subsection leaked into Related Architecture sections:\n%s", out)
+	}
+	idxExact := strings.Index(out, "| Alert: node-watchdog-tripped\n")
+	idxExtra := strings.Index(out, "| Alert: node-watchdog-tripped-extra\n")
+	if idxExact < 0 || idxExtra < 0 || idxExact > idxExtra {
+		t.Fatalf("HB-6 hyphenated exact alert did not outrank prefix match:\n%s", out)
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,7 +38,9 @@ func (b *Bridge) ServeMux() *http.ServeMux {
 	})
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		if b.workerAlive.Load() && b.cfg.HolmesURL != "" && b.cfg.TelegramBotToken != "" {
+		if b.workerAlive.Load() && isValidHTTPURL(b.cfg.HolmesURL) &&
+			(b.cfg.TelegramAPIBase == "" || isValidHTTPURL(b.cfg.TelegramAPIBase)) &&
+			b.cfg.TelegramBotToken != "" {
 			_, _ = w.Write([]byte("ready\n"))
 			return
 		}
@@ -204,6 +207,9 @@ func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source st
 		b.incWebhook(source, "queued")
 		writeJSONStatus(w, http.StatusAccepted, `{"status":"queued"}`+"\n")
 	default:
+		if immediateCrit != nil {
+			b.sendSelfHealCriticalAlertAsync(*immediateCrit)
+		}
 		b.rollbackDedup(reservedKeys, reservedAt)
 		b.incWebhook(source, "dropped_queue_full")
 		writeJSONStatus(w, http.StatusAccepted, `{"status":"dropped_queue_full"}`+"\n")
@@ -225,13 +231,13 @@ func (b *Bridge) prepareAlertmanagerJob(w http.ResponseWriter, raw []byte) (Job,
 	if !ok {
 		return Job{}, nil, time.Time{}, false
 	}
-	kept := FilterAlertmanagerPayload(payload, b.cfg.IgnoredAlertnames, b.cfg.MinSeverity)
+	kept := sortAlertsBySeverityDesc(FilterAlertmanagerPayload(payload, b.cfg.IgnoredAlertnames, b.cfg.MinSeverity))
 	if len(kept) == 0 {
 		b.incWebhook("alertmanager", "filtered")
 		writeJSONStatus(w, http.StatusAccepted, `{"status":"filtered"}`+"\n")
 		return Job{}, nil, time.Time{}, false
 	}
-	fresh, reservedKeys, reservedAt := b.reserveAlertmanagerAlerts(kept)
+	fresh, omitted, reservedKeys, reservedAt := b.reserveAlertmanagerAlerts(kept, maxAlertmanagerBatchAlerts)
 	if len(fresh) == 0 {
 		b.incWebhook("alertmanager", "deduplicated")
 		writeJSONStatus(w, http.StatusAccepted, `{"status":"deduplicated"}`+"\n")
@@ -250,9 +256,9 @@ func (b *Bridge) prepareAlertmanagerJob(w http.ResponseWriter, raw []byte) (Job,
 	return Job{
 		Source:          "alertmanager",
 		Title:           RedactSensitiveText("Alert: " + strings.Join(names, ", ")),
-		Prompt:          BuildAlertmanagerPrompt(fresh, b.cfg.ClusterName),
+		Prompt:          buildAlertmanagerPromptWithOmitted(fresh, b.cfg.ClusterName, omitted),
 		Severity:        highestAlertSeverity(fresh),
-		FallbackSummary: BuildAlertmanagerFallbackSummary(fresh),
+		FallbackSummary: buildAlertmanagerFallbackSummaryWithOmitted(fresh, omitted),
 		DedupKeys:       reservedKeys,
 		ReservedAt:      reservedAt,
 	}, reservedKeys, reservedAt, true
@@ -508,8 +514,22 @@ func Run(ctx context.Context, cfg Config) error {
 	return runWithHandlerWrapper(ctx, cfg, nil)
 }
 
+func isValidHTTPURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	return (strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) && u.Host != ""
+}
+
 func runWithHandlerWrapper(ctx context.Context, cfg Config, wrapWebhook func(http.Handler) http.Handler) error {
 	log := logx.For("holmesgpt-bridge")
+	if strings.TrimSpace(cfg.HolmesURL) != "" && !isValidHTTPURL(cfg.HolmesURL) {
+		return errors.New("holmesgpt-bridge invalid HOLMES_URL: http/https scheme and host required")
+	}
+	if strings.TrimSpace(cfg.TelegramAPIBase) != "" && !isValidHTTPURL(cfg.TelegramAPIBase) {
+		return errors.New("holmesgpt-bridge invalid TELEGRAM_API_BASE: http/https scheme and host required")
+	}
 	if strings.TrimSpace(cfg.WebhookAuthToken) == "" {
 		if strings.TrimSpace(cfg.SelfHealWebhookAuthToken) == "" {
 			log.Warn("WEBHOOK_AUTH_TOKEN is unset; /webhook/* endpoints are unauthenticated")
