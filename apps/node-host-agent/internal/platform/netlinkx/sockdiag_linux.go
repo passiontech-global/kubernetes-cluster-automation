@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
 
@@ -63,16 +64,48 @@ func TCPTables(pid int) (TCPCensus, error) {
 func TCPTablesWithPortRange(pid int, loPort, hiPort uint16) (TCPCensus, error) {
 	var c TCPCensus
 	err := InNetNS(pid, func() error {
-		fd, err := diagSock()
-		if err != nil {
-			return err
-		}
-		defer func() { _ = unix.Close(fd) }()
-		bufp := diagBufPool.Get().(*[]byte)
-		defer diagBufPool.Put(bufp)
-		return tcpCensusDumpWithRange(fd, *bufp, &c, loPort, hiPort)
+		return withSockDiagRetry(diagSock, func(fd int, buf []byte) error {
+			return tcpCensusDumpWithRange(fd, buf, &c, loPort, hiPort)
+		})
 	})
 	return c, err
+}
+
+// withSockDiagRetry opens one sock_diag socket and retries fn up to
+// maxDumpInterruptedAttempts when the kernel signals NLM_F_DUMP_INTR
+// (netlink.ErrDumpInterrupted), closing and reopening the socket before each
+// retry so unread interrupted dump packets cannot leak into the next attempt.
+func withSockDiagRetry(openSock func() (int, error), fn func(fd int, buf []byte) error) error {
+	fd, err := openSock()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if fd >= 0 {
+			_ = unix.Close(fd)
+		}
+	}()
+	bufp := diagBufPool.Get().(*[]byte)
+	defer diagBufPool.Put(bufp)
+	buf := *bufp
+
+	for attempt := range maxDumpInterruptedAttempts {
+		err := fn(fd, buf)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, netlink.ErrDumpInterrupted) || attempt+1 >= maxDumpInterruptedAttempts {
+			return err
+		}
+		_ = unix.Close(fd)
+		fd = -1
+		fd, err = openSock()
+		if err != nil {
+			fd = -1
+			return err
+		}
+	}
+	return nil
 }
 
 // tcpCensusDump sends the AF_INET + AF_INET6 SOCK_DIAG_BY_FAMILY
@@ -106,15 +139,9 @@ func diagRecvLoop(fd int, buf []byte, op string, onBatch func([]byte) (bool, err
 // + AF_INET6 TCP tables into out. Pre-sized out + pooled 64 KiB recv
 // buffer keep per-cycle allocations to the map growth alone.
 func tcpCensusDump(out *TCPCensus) error {
-	fd, err := diagSock()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = unix.Close(fd) }()
-
-	bufp := diagBufPool.Get().(*[]byte)
-	defer diagBufPool.Put(bufp)
-	return tcpCensusDumpWithFD(fd, *bufp, out)
+	return withSockDiagRetry(diagSock, func(fd int, buf []byte) error {
+		return tcpCensusDumpWithFD(fd, buf, out)
+	})
 }
 
 func tcpCensusDumpWithFD(fd int, buf []byte, out *TCPCensus) error {
@@ -122,8 +149,10 @@ func tcpCensusDumpWithFD(fd int, buf []byte, out *TCPCensus) error {
 }
 
 func tcpCensusDumpWithRange(fd int, buf []byte, out *TCPCensus, loPort, hiPort uint16) error {
-	out.States = map[uint8]int{}
-	out.PerTuple = map[string]int{}
+	*out = TCPCensus{
+		States:   map[uint8]int{},
+		PerTuple: map[string]int{},
+	}
 	acc := newDiagCensusAcc(out, loPort, hiPort)
 	sa := &unix.SockaddrNetlink{Family: unix.AF_NETLINK}
 
@@ -178,6 +207,7 @@ func walkNLMsgs(buf []byte, expectedSeq uint32, destroyCtx bool, onPayload func(
 	for len(buf) >= 16 {
 		length := int(binary.LittleEndian.Uint32(buf[0:4]))
 		mtype := binary.LittleEndian.Uint16(buf[4:6])
+		flags := binary.LittleEndian.Uint16(buf[6:8])
 		msgSeq := binary.LittleEndian.Uint32(buf[8:12])
 		if length < 16 || length > len(buf) {
 			return 0, false, fmt.Errorf("sock_diag: bad nlmsg len %d", length)
@@ -187,6 +217,12 @@ func walkNLMsgs(buf []byte, expectedSeq uint32, destroyCtx bool, onPayload func(
 				return 0, false, fmt.Errorf("sock_diag destroy: unexpected nlmsg seq %d (want %d)", msgSeq, expectedSeq)
 			}
 			return 0, false, fmt.Errorf("sock_diag: unexpected nlmsg seq %d (want %d)", msgSeq, expectedSeq)
+		}
+		if flags&unix.NLM_F_DUMP_INTR != 0 {
+			if destroyCtx {
+				return 0, false, fmt.Errorf("sock_diag destroy: %w", netlink.ErrDumpInterrupted)
+			}
+			return 0, false, fmt.Errorf("sock_diag: %w", netlink.ErrDumpInterrupted)
 		}
 		switch mtype {
 		case nlmsgDone:

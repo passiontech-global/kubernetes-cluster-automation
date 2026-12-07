@@ -19,13 +19,15 @@ import (
 func SplitUserHost(j string) (user, host, port string) {
 	user = "root"
 	if u, h, ok := strings.Cut(j, "@"); ok {
-		user, j = u, h
+		if u != "" {
+			user = u
+		}
+		j = h
 	}
-	host = j
 	if h, p, err := net.SplitHostPort(j); err == nil {
-		host, port = h, p
+		return user, strings.Trim(h, "[]"), p
 	}
-	return user, host, port
+	return user, strings.Trim(j, "[]"), ""
 }
 
 // ExpandHome resolves a leading "~/" against the user's home dir —

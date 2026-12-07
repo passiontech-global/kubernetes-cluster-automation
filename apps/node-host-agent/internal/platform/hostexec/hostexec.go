@@ -411,6 +411,8 @@ func RunCombined(ctx context.Context, argv ...string) (string, error) {
 func RunCombinedEnv(ctx context.Context, env []string, argv ...string) (string, error) {
 	if env == nil {
 		env = ScrubSystemdEnv(os.Environ())
+	} else {
+		env = ScrubSystemdEnv(env)
 	}
 	return runCombined(ctx, env, argv)
 }

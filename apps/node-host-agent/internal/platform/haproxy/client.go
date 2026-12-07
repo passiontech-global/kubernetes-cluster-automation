@@ -88,9 +88,12 @@ func (c Client) SocketCmd(ctx context.Context, cmd string) (string, error) {
 	if _, err := io.WriteString(conn, cmd+"\n"); err != nil {
 		return "", err
 	}
-	out, err := io.ReadAll(io.LimitReader(conn, ReplyMaxBytes))
+	out, err := io.ReadAll(io.LimitReader(conn, ReplyMaxBytes+1))
 	if err != nil {
 		return "", err
+	}
+	if len(out) > ReplyMaxBytes {
+		return "", fmt.Errorf("haproxy: reply exceeded %d bytes", ReplyMaxBytes)
 	}
 	return string(out), nil
 }
@@ -134,9 +137,6 @@ func ParseShowStat(out, backendName string, resolveAddr func(string) string,
 		}
 		if header == nil {
 			return nil, errors.New("show stat: data row before header")
-		}
-		if !strings.HasPrefix(line, backendName+",") {
-			continue
 		}
 		fields := strings.Split(line, ",")
 		get := func(col string) string {
@@ -203,6 +203,7 @@ func (c Client) ServerActionApplied(ctx context.Context, primary string,
 		}
 	}
 	var applied []string
+	var lastErr error
 	for i, be := range backends {
 		isPrimary := primary != "" && i == 0
 		ok, err := c.ServerActionBackend(ctx, be, action, name, !isPrimary || tolerateMissingPrimary)
@@ -210,6 +211,7 @@ func (c Client) ServerActionApplied(ctx context.Context, primary string,
 			if isPrimary {
 				return applied, err
 			}
+			lastErr = err
 			c.log().Warn("haproxy companion backend command failed — tolerated",
 				"command", action, "backend", be, "server", name, "error", err)
 			continue
@@ -218,13 +220,33 @@ func (c Client) ServerActionApplied(ctx context.Context, primary string,
 			applied = append(applied, be)
 		}
 	}
+	if primary == "" && len(applied) == 0 && lastErr != nil {
+		return nil, lastErr
+	}
 	return applied, nil
+}
+
+func isValidHAProxyIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlphaNum := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '.' && c != '_' && c != ':' && c != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 // ServerActionBackend issues "<action> server <be>/<name>" on a single
 // HAProxy backend and reports whether the command was accepted (false
 // when "No such server" or "No such backend" was returned and tolerated).
 func (c Client) ServerActionBackend(ctx context.Context, be, action, name string, tolerateMissing bool) (bool, error) {
+	if !isValidHAProxyIdent(be) || !isValidHAProxyIdent(name) || !isValidHAProxyIdent(action) {
+		return false, fmt.Errorf("haproxy: invalid identifier in %q server %q/%q", action, be, name)
+	}
 	out, err := c.SocketCmd(ctx, fmt.Sprintf("%s server %s/%s", action, be, name))
 	if err != nil {
 		return false, err
@@ -248,6 +270,11 @@ func (c Client) ServerActionBackend(ctx context.Context, be, action, name string
 // ShutdownSessions issues `shutdown sessions server <be>/<name>` on the
 // admin socket so long-lived HTTP/2 watch streams detach immediately.
 func (c Client) ShutdownSessions(ctx context.Context, be, name string) {
+	if !isValidHAProxyIdent(be) || !isValidHAProxyIdent(name) {
+		c.log().Warn("haproxy shutdown sessions skipped — invalid identifier",
+			"backend", be, "server", name)
+		return
+	}
 	out, err := c.SocketCmd(ctx, fmt.Sprintf("shutdown sessions server %s/%s", be, name))
 	if err != nil {
 		c.log().Warn("haproxy shutdown sessions failed — tolerated",

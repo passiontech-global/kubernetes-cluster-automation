@@ -157,6 +157,9 @@ func propUint64(v any) (uint64, bool) {
 	case uint32:
 		return uint64(t), true
 	case int64:
+		if t < 0 {
+			return 0, false
+		}
 		return uint64(t), true
 	case string:
 		n, err := strconv.ParseUint(strings.TrimSpace(t), 10, 64)

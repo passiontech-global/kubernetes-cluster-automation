@@ -157,7 +157,7 @@ type Verdict struct {
 // previously confirmed window is still open).
 func (c *Coord) Maintenance(ctx context.Context) (Verdict, error) {
 	c.mu.Lock()
-	if c.cacheGood && c.now().Sub(c.cachedAt) < CacheTTL {
+	if age := c.now().Sub(c.cachedAt); c.cacheGood && age >= 0 && age < CacheTTL {
 		v := c.verdictLocked(c.cached, c.cachedTaints, c.cachedAt)
 		c.mu.Unlock()
 		return v, nil
@@ -170,7 +170,7 @@ func (c *Coord) Maintenance(ctx context.Context) (Verdict, error) {
 
 	return c.flight.Do(ctx, func(flightCtx context.Context) (Verdict, error) {
 		c.mu.Lock()
-		if c.cacheGood && c.now().Sub(c.cachedAt) < CacheTTL {
+		if age := c.now().Sub(c.cachedAt); c.cacheGood && age >= 0 && age < CacheTTL {
 			v := c.verdictLocked(c.cached, c.cachedTaints, c.cachedAt)
 			c.mu.Unlock()
 			return v, nil

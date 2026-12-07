@@ -80,6 +80,8 @@ func DNSQuery(ctx context.Context, addr, name string, timeout time.Duration) boo
 		return false
 	}
 	defer func() { _ = conn.Close() }()
+	stopWatch := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopWatch()
 	_ = conn.SetDeadline(deadline)
 	if _, err := conn.Write(q); err != nil {
 		return false
@@ -113,6 +115,8 @@ func DNSQueryTCP(ctx context.Context, addr, name string, timeout time.Duration) 
 		return false
 	}
 	defer func() { _ = conn.Close() }()
+	stopWatch := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopWatch()
 	_ = conn.SetDeadline(deadline)
 	if _, err := conn.Write(frame); err != nil {
 		return false

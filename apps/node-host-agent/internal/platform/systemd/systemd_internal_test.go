@@ -60,6 +60,17 @@ func TestClientMethodsAndCLIFallbacks(t *testing.T) {
 	if st, err := c.SystemState(ctx); err != nil || st != "running" {
 		t.Fatalf("SystemState = (%q,%v)", st, err)
 	}
+	f.FailOn("is-system-running", errors.New("exit 1"))
+	f.On("is-system-running", "degraded\n")
+	if st, err := c.SystemState(ctx); err != nil || st != "degraded" {
+		t.Fatalf("SystemState(degraded) = (%q,%v), want (degraded, nil)", st, err)
+	}
+	if _, ok := propUint64(int64(-1)); ok {
+		t.Fatal("propUint64(-1) = ok=true, want false")
+	}
+	if v, ok := propUint64(int64(42)); !ok || v != 42 {
+		t.Fatalf("propUint64(42) = (%d,%v), want (42,true)", v, ok)
+	}
 	if err := c.Stop(ctx, "k0sworker"); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}

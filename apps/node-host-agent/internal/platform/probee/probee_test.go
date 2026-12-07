@@ -3,8 +3,14 @@ package probee
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -766,5 +772,60 @@ func TestHTTPBodyStreamInsecureDrainsTruncatedKeepAlive(t *testing.T) {
 	}
 	if len(conns) != 1 {
 		t.Fatalf("expected HTTP/1.1 connection reuse after truncated body drain, got %d conns", len(conns))
+	}
+}
+
+func TestPGPingVerifyCARejectsUntrustedSelfSigned(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsCert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				var sslReq [8]byte
+				if _, rerr := io.ReadFull(conn, sslReq[:]); rerr != nil {
+					return
+				}
+				_, _ = conn.Write([]byte{'S'})
+				sc := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{tlsCert}})
+				if sc.HandshakeContext(t.Context()) != nil {
+					return
+				}
+				buf := make([]byte, 256)
+				_, _ = sc.Read(buf)
+				_, _ = sc.Write([]byte{'R'})
+			}(c)
+		}
+	}()
+
+	if !PGWireProbeWithTLS(t.Context(), ln.Addr().String(), 2*time.Second, "require") {
+		t.Fatal("sslmode=require must accept self-signed cert")
+	}
+	if PGWireProbeWithTLS(t.Context(), ln.Addr().String(), 2*time.Second, "verify-ca") {
+		t.Fatal("sslmode=verify-ca must reject untrusted self-signed cert")
 	}
 }

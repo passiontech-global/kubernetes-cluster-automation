@@ -23,22 +23,46 @@ import (
 
 const conntrackNetlinkTimeout = 5 * time.Second
 
+type netfilterHandleOps interface {
+	SetSocketTimeout(to time.Duration) error
+	Close()
+}
+
+type netfilterSocketOps interface {
+	SetSendTimeout(to *unix.Timeval) error
+	SetReceiveTimeout(to *unix.Timeval) error
+	Close()
+}
+
 func conntrackHandle(pid int) (*netlink.Handle, error) {
-	same, err := sameNetNSFor(pid)
+	h, err := openConntrackHandleInNS(pid, defaultNetnsOps(), func() (netfilterHandleOps, error) {
+		return netlink.NewHandle(unix.NETLINK_NETFILTER)
+	})
 	if err != nil {
 		return nil, err
 	}
-	if same {
-		return netlink.NewHandle(unix.NETLINK_NETFILTER)
-	}
-	ns, err := netns.GetFromPid(pid)
+	return h.(*netlink.Handle), nil
+}
+
+func openConntrackHandleInNS(pid int, nsOps netnsOps, newHandle func() (netfilterHandleOps, error)) (netfilterHandleOps, error) {
+	var h netfilterHandleOps
+	err := inNetNSWith(pid, nsOps, func() error {
+		var herr error
+		h, herr = newHandle()
+		return herr
+	})
 	if err != nil {
-		return nil, fmt.Errorf("open pid %d netns: %w", pid, err)
-	}
-	defer func() { _ = ns.Close() }()
-	h, err := netlink.NewHandleAt(ns, unix.NETLINK_NETFILTER)
-	if err != nil {
+		if h != nil {
+			h.Close()
+		}
 		return nil, fmt.Errorf("netlink netfilter handle in pid %d netns: %w", pid, err)
+	}
+	if h == nil {
+		return nil, fmt.Errorf("netlink netfilter handle in pid %d netns: nil handle", pid)
+	}
+	if err := h.SetSocketTimeout(conntrackNetlinkTimeout); err != nil {
+		h.Close()
+		return nil, fmt.Errorf("netlink netfilter set socket timeout: %w", err)
 	}
 	return h, nil
 }
@@ -49,33 +73,44 @@ func withNetfilterHandle(pid int, fn func(*netlink.Handle) error) error {
 		return err
 	}
 	defer h.Close()
-	_ = h.SetSocketTimeout(conntrackNetlinkTimeout)
 	return fn(h)
 }
 
 func conntrackSocket(pid int) (*nl.NetlinkSocket, error) {
-	same, err := sameNetNSFor(pid)
+	s, err := openConntrackSocketInNS(pid, defaultNetnsOps(), func() (netfilterSocketOps, error) {
+		return nl.GetNetlinkSocketAt(netns.None(), netns.None(), unix.NETLINK_NETFILTER)
+	})
 	if err != nil {
 		return nil, err
 	}
-	var s *nl.NetlinkSocket
-	if same {
-		s, err = nl.GetNetlinkSocketAt(netns.None(), netns.None(), unix.NETLINK_NETFILTER)
-	} else {
-		var ns netns.NsHandle
-		ns, err = netns.GetFromPid(pid)
-		if err != nil {
-			return nil, fmt.Errorf("open pid %d netns: %w", pid, err)
-		}
-		defer func() { _ = ns.Close() }()
-		s, err = nl.GetNetlinkSocketAt(ns, netns.None(), unix.NETLINK_NETFILTER)
-	}
+	return s.(*nl.NetlinkSocket), nil
+}
+
+func openConntrackSocketInNS(pid int, nsOps netnsOps, newSock func() (netfilterSocketOps, error)) (netfilterSocketOps, error) {
+	var s netfilterSocketOps
+	err := inNetNSWith(pid, nsOps, func() error {
+		var serr error
+		s, serr = newSock()
+		return serr
+	})
 	if err != nil {
+		if s != nil {
+			s.Close()
+		}
 		return nil, fmt.Errorf("netlink netfilter socket in pid %d netns: %w", pid, err)
 	}
+	if s == nil {
+		return nil, fmt.Errorf("netlink netfilter socket in pid %d netns: nil socket", pid)
+	}
 	tv := unix.NsecToTimeval(conntrackNetlinkTimeout.Nanoseconds())
-	_ = s.SetSendTimeout(&tv)
-	_ = s.SetReceiveTimeout(&tv)
+	if err := s.SetSendTimeout(&tv); err != nil {
+		s.Close()
+		return nil, fmt.Errorf("netlink netfilter set send timeout: %w", err)
+	}
+	if err := s.SetReceiveTimeout(&tv); err != nil {
+		s.Close()
+		return nil, fmt.Errorf("netlink netfilter set receive timeout: %w", err)
+	}
 	return s, nil
 }
 
@@ -164,18 +199,14 @@ func ConntrackListFiltered(pid int, filter ConntrackFilter) ([]ConntrackFlow, er
 }
 
 func dumpConntrackFamily(sh *nl.SocketHandle, family uint8) ([][]byte, error) {
-	for attempt := range 2 {
+	msgs, err := retryDumpInterrupted(func() ([][]byte, error) {
 		req := newConntrackRequest(sh, nl.IPCTNL_MSG_CT_GET, family, unix.NLM_F_DUMP)
-		msgs, err := req.Execute(unix.NETLINK_NETFILTER, 0)
-		if err == nil {
-			return msgs, nil
-		}
-		if errors.Is(err, netlink.ErrDumpInterrupted) && attempt == 0 {
-			continue
-		}
+		return req.Execute(unix.NETLINK_NETFILTER, 0)
+	})
+	if err != nil {
 		return nil, fmt.Errorf("conntrack dump family %d: %w", family, err)
 	}
-	return nil, nil
+	return msgs, nil
 }
 
 // ConntrackDeleteFlows deletes the provided nf_conntrack flows inside pid's

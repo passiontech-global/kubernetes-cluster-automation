@@ -343,3 +343,92 @@ func TestDiagCensusAccDelayedListenAcrossBatches(t *testing.T) {
 		}
 	}
 }
+
+func TestSameNetNS1CacheRetriesErrorsAndCachesSuccess(t *testing.T) {
+	var c sameNetNS1Cache
+	calls := 0
+	if _, err := c.get(func() (bool, error) {
+		calls++
+		return false, unix.EMFILE
+	}); !errors.Is(err, unix.EMFILE) {
+		t.Fatalf("first probe err = %v, want EMFILE", err)
+	}
+	got, err := c.get(func() (bool, error) {
+		calls++
+		return true, nil
+	})
+	if err != nil || !got || calls != 2 {
+		t.Fatalf("second probe = (%v, %v, calls=%d), want (true, nil, 2)", got, err, calls)
+	}
+	got, err = c.get(func() (bool, error) {
+		calls++
+		return false, errors.New("should not re-probe")
+	})
+	if err != nil || !got || calls != 2 {
+		t.Fatalf("cached probe = (%v, %v, calls=%d), want (true, nil, 2)", got, err, calls)
+	}
+}
+
+func TestRetryDumpInterruptedAndWalkNLMsgsIntr(t *testing.T) {
+	attempts := 0
+	val, err := retryDumpInterrupted(func() (int, error) {
+		attempts++
+		if attempts < 3 {
+			return 0, netlink.ErrDumpInterrupted
+		}
+		return 42, nil
+	})
+	if err != nil || val != 42 || attempts != 3 {
+		t.Fatalf("retryDumpInterrupted = (%d, %v, attempts=%d), want (42, nil, 3)", val, err, attempts)
+	}
+
+	attempts = 0
+	_, err = retryDumpInterrupted(func() (int, error) {
+		attempts++
+		return 0, netlink.ErrDumpInterrupted
+	})
+	if !errors.Is(err, netlink.ErrDumpInterrupted) || attempts != maxDumpInterruptedAttempts {
+		t.Fatalf("exhausted retryDumpInterrupted = (%v, attempts=%d), want (ErrDumpInterrupted, %d)", err, attempts, maxDumpInterruptedAttempts)
+	}
+
+	// Synthetic NLM_F_DUMP_INTR packet must surface netlink.ErrDumpInterrupted.
+	msg := inetDiagMsg(unix.AF_INET, tcpStateListen, 8080, 0)
+	binary.LittleEndian.PutUint16(msg[6:8], unix.NLM_F_MULTI|unix.NLM_F_DUMP_INTR)
+	var out TCPCensus
+	if _, perr := parseDiagCensus(msg, &out); !errors.Is(perr, netlink.ErrDumpInterrupted) {
+		t.Fatalf("parseDiagCensus(NLM_F_DUMP_INTR) = %v, want ErrDumpInterrupted", perr)
+	}
+
+	// withSockDiagRetry must close interrupted fd, reopen, and succeed on retry.
+	var opened, closed []int
+	var cleanupW []int
+	t.Cleanup(func() {
+		for _, fd := range cleanupW {
+			_ = unix.Close(fd)
+		}
+	})
+	openSock := func() (int, error) {
+		var p [2]int
+		if err := unix.Pipe(p[:]); err != nil {
+			return -1, err
+		}
+		opened = append(opened, p[0])
+		cleanupW = append(cleanupW, p[1])
+		return p[0], nil
+	}
+	tryCount := 0
+	err = withSockDiagRetry(openSock, func(fd int, _ []byte) error {
+		tryCount++
+		if tryCount == 1 {
+			closed = append(closed, fd)
+			return netlink.ErrDumpInterrupted
+		}
+		return nil
+	})
+	if err != nil || tryCount != 2 || len(opened) != 2 {
+		t.Fatalf("withSockDiagRetry = (%v, tries=%d, opened=%d), want (nil, 2, 2)", err, tryCount, len(opened))
+	}
+	if _, ferr := unix.FcntlInt(uintptr(closed[0]), unix.F_GETFD, 0); !errors.Is(ferr, unix.EBADF) {
+		t.Fatalf("interrupted fd %d was not closed before retry", closed[0])
+	}
+}

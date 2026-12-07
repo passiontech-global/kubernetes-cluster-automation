@@ -77,10 +77,22 @@ func TestParseShellKV(t *testing.T) {
 		},
 		{
 			name: "quote chars consumed per word",
-			in:   "MIX=\"a\"#tail\nNEST='\"inner\"'",
+			in:   "MIX=\"a\"#tail\nNEST='\"inner\"'\nDOUBLE='\"foo\"'\nSINGLE=\"'abc'\"",
 			want: map[string]string{
-				"MIX":  "a#tail",
-				"NEST": "inner",
+				"MIX":    "a#tail",
+				"NEST":   `"inner"`,
+				"DOUBLE": `"foo"`,
+				"SINGLE": `'abc'`,
+			},
+		},
+		{
+			name: "backslash escapes in double quotes and unquoted values",
+			in:   "ESC=\"a\\\"b # keep\" # comment\nBS=\"a\\\\b\"\nUNQ=a\\#b\\ c # trailing\nSQ='keep\\\\#lit'\n",
+			want: map[string]string{
+				"ESC": `a"b # keep`,
+				"BS":  `a\b`,
+				"UNQ": `a#b c`,
+				"SQ":  `keep\\#lit`,
 			},
 		},
 		{
@@ -126,13 +138,12 @@ func TestParseValueEdge(t *testing.T) {
 		{`pre 'quoted' post`, "pre quoted post"},
 		// An unclosed quote swallows the rest literally.
 		{`"unclosed`, "unclosed"},
-		// Surrounding-quote strip only fires on the final scalar —
-		// quotes nested inside the other kind survive parseValue and
-		// are removed by parseScalar.
-		{`'"x"'`, "x"},
+		// Surrounding outer quotes are stripped once; inner quotes
+		// of the other kind remain literal (bash parity).
+		{`'"x"'`, `"x"`},
 		{`"it's"`, "it's"},
 	} {
-		if got := parseScalar(parseValue(tc.val)); got != tc.want {
+		if got := parseValue(tc.val); got != tc.want {
 			t.Errorf("parse(%q)=%q want %q", tc.val, got, tc.want)
 		}
 	}

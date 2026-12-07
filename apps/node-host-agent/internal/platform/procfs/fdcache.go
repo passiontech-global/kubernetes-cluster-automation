@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -50,13 +49,6 @@ type FDSnapshot struct {
 	BPFMaps  []uint64 // sorted, deduplicated map_ids across anon_inode:bpf-* fdinfo
 }
 
-// isTransientGone reports whether err reflects a process or descriptor
-// that vanished mid-scan (ENOENT / ESRCH), as opposed to a permission
-// or layout failure such as EACCES / ENOTDIR.
-func isTransientGone(err error) bool {
-	return os.IsNotExist(err) || errors.Is(err, syscall.ESRCH)
-}
-
 // ScanFDs walks <f.root>/<pid>/fd/* once (or only the supplied pids when
 // pids != nil; when pids == nil it lists f.root via Open+Readdirnames).
 // D/Z-state safe (fd/readlink/fdinfo do not touch mm->mmap_lock); skips
@@ -83,12 +75,13 @@ func (f FS) ScanFDs(pids []int) *FDSnapshot {
 
 	progSet := map[uint64]struct{}{}
 	mapSet := map[uint64]struct{}{}
+	br := bufio.NewReaderSize(nil, 4096)
 
 	for _, pid := range sortedPIDs {
 		fdDirPath := f.File(pid, "fd")
 		fdDir, err := os.Open(fdDirPath)
 		if err != nil {
-			if !isTransientGone(err) {
+			if !IsGone(err) {
 				snap.Partial = true
 			}
 			continue
@@ -96,7 +89,7 @@ func (f FS) ScanFDs(pids []int) *FDSnapshot {
 		fdNames, rerr := fdDir.Readdirnames(-1)
 		_ = fdDir.Close()
 		if rerr != nil {
-			if !isTransientGone(rerr) {
+			if !IsGone(rerr) {
 				snap.Partial = true
 			}
 			continue
@@ -104,7 +97,7 @@ func (f FS) ScanFDs(pids []int) *FDSnapshot {
 		for _, fdName := range fdNames {
 			target, err := os.Readlink(filepath.Join(fdDirPath, fdName))
 			if err != nil {
-				if !isTransientGone(err) {
+				if !IsGone(err) {
 					snap.Partial = true
 				}
 				continue
@@ -115,7 +108,7 @@ func (f FS) ScanFDs(pids []int) *FDSnapshot {
 				if ferr != nil {
 					continue
 				}
-				watches, ok := countInotifyWatches(f.File(pid, "fdinfo", fdName))
+				watches, ok := countInotifyWatchesWithReader(br, f.File(pid, "fdinfo", fdName))
 				if !ok {
 					snap.Partial = true
 				}
@@ -125,7 +118,7 @@ func (f FS) ScanFDs(pids []int) *FDSnapshot {
 					Watches: watches,
 				})
 			case strings.Contains(target, ebpfFDTarget):
-				if !scanBPFFDInfo(f.File(pid, "fdinfo", fdName), progSet, mapSet) {
+				if !scanBPFFDInfoWithReader(br, f.File(pid, "fdinfo", fdName), progSet, mapSet) {
 					snap.Partial = true
 				}
 			}
@@ -173,13 +166,17 @@ func listNumericPIDs(root string) ([]int, bool) {
 }
 
 func countInotifyWatches(path string) (int64, bool) {
+	return countInotifyWatchesWithReader(bufio.NewReaderSize(nil, 4096), path)
+}
+
+func countInotifyWatchesWithReader(br *bufio.Reader, path string) (int64, bool) {
 	f, err := os.Open(path)
 	if err != nil {
-		return 0, isTransientGone(err)
+		return 0, IsGone(err)
 	}
 	defer func() { _ = f.Close() }()
 
-	br := bufio.NewReaderSize(io.LimitReader(f, maxFDInfoBytes), 4096)
+	br.Reset(io.LimitReader(f, maxFDInfoBytes))
 	var count int64
 	atLineStart := true
 	for {
@@ -193,19 +190,19 @@ func countInotifyWatches(path string) (int64, bool) {
 		}
 		atLineStart = true
 		if err != nil {
-			return count, errors.Is(err, io.EOF) || isTransientGone(err)
+			return count, errors.Is(err, io.EOF) || IsGone(err)
 		}
 	}
 }
 
-func scanBPFFDInfo(path string, progs, maps map[uint64]struct{}) bool {
+func scanBPFFDInfoWithReader(br *bufio.Reader, path string, progs, maps map[uint64]struct{}) bool {
 	f, err := os.Open(path)
 	if err != nil {
-		return isTransientGone(err)
+		return IsGone(err)
 	}
 	defer func() { _ = f.Close() }()
 
-	br := bufio.NewReaderSize(io.LimitReader(f, maxFDInfoBytes), 4096)
+	br.Reset(io.LimitReader(f, maxFDInfoBytes))
 	skipLongLine := false
 	for {
 		line, err := br.ReadSlice('\n')
@@ -219,7 +216,7 @@ func scanBPFFDInfo(path string, progs, maps map[uint64]struct{}) bool {
 			parseBPFFDInfoLine(string(line), progs, maps)
 		}
 		if err != nil {
-			return errors.Is(err, io.EOF) || isTransientGone(err)
+			return errors.Is(err, io.EOF) || IsGone(err)
 		}
 	}
 }

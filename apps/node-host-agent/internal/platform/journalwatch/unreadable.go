@@ -81,7 +81,7 @@ func NewUnreadableTrackerForOwner(state *hoststate.Store, dirs []string,
 		CounterName: UnreadableCounter,
 		Owner:       owner,
 		LatchedSeed: func() bool {
-			return state.Exists(latchdefs.LatchJournalUnreadable)
+			return state != nil && state.Exists(latchdefs.LatchJournalUnreadable)
 		},
 	}
 }

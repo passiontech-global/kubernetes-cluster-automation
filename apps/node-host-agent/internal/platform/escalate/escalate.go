@@ -24,6 +24,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/ledger"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
@@ -75,7 +76,7 @@ type Client struct {
 
 	mu          sync.Mutex
 	closed      bool
-	lastSent    map[string]time.Time
+	cooldowns   ledger.CooldownSet
 	queue       chan SelfHealPayload
 	drainCtx    context.Context
 	drainCancel context.CancelFunc
@@ -139,7 +140,6 @@ func New(cfg Config) *Client {
 		cooldown:    cooldown,
 		clock:       clock,
 		http:        httpx.NewSameOriginClient(parsed, timeout, 2),
-		lastSent:    make(map[string]time.Time),
 		queue:       make(chan SelfHealPayload, qSize),
 		drainCtx:    drainCtx,
 		drainCancel: drainCancel,
@@ -186,7 +186,7 @@ func (c *Client) ReportLatch(sourceModule, guardrailReason, targetName, evidence
 	if c.closed {
 		return false
 	}
-	if prev, ok := c.lastSent[dedupKey]; ok && now.Sub(prev) < c.cooldown {
+	if c.cooldowns.CooledDown(dedupKey, c.cooldown, now) {
 		c.deduped.Add(1)
 		return false
 	}
@@ -204,7 +204,7 @@ func (c *Client) ReportLatch(sourceModule, guardrailReason, targetName, evidence
 
 	select {
 	case c.queue <- payload:
-		c.lastSent[dedupKey] = now
+		c.cooldowns.Stamp(dedupKey, now)
 		c.queued.Add(1)
 		return true
 	default:

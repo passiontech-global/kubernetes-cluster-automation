@@ -37,6 +37,10 @@ func isWildcardNet(n *net.IPNet) bool {
 	return ones == 0
 }
 
+func isUnsetPortRange(p *RulePortRange) bool {
+	return p == nil || (p.Start == 0 && p.End == 0)
+}
+
 // IsProtectedKernelRule reports whether rule matches one of Linux's
 // built-in catch-all policy routing rules (pref 0 lookup local, pref
 // 32766 lookup main, pref 32767 lookup default), targets table local
@@ -55,8 +59,8 @@ func IsProtectedKernelRule(rule Rule) bool {
 		isWildcardNet(rule.Src) &&
 		rule.Mark == 0 &&
 		rule.IPProto == 0 &&
-		rule.Dport == nil &&
-		rule.Sport == nil &&
+		isUnsetPortRange(rule.Dport) &&
+		isUnsetPortRange(rule.Sport) &&
 		rule.IifName == "" &&
 		rule.OifName == ""
 	return unqualified && IsReservedRouteTable(rule.Table)

@@ -341,6 +341,10 @@ func Heartbeat(ctx context.Context) {
 func RunWithHeartbeat(ctx context.Context, interval time.Duration,
 	fn func(context.Context)) {
 
+	if interval <= 0 {
+		fn(ctx)
+		return
+	}
 	done := make(chan struct{})
 	defer close(done)
 	go func() {

@@ -39,20 +39,9 @@ func ParseShellKV(data string) map[string]string {
 		if key == "" {
 			continue
 		}
-		vars[key] = parseScalar(parseValue(strings.TrimSpace(val)))
+		vars[key] = parseValue(strings.TrimSpace(val))
 	}
 	return vars
-}
-
-// parseScalar strips surrounding single/double quotes.
-func parseScalar(v string) string {
-	if len(v) >= 2 {
-		if (v[0] == '"' && v[len(v)-1] == '"') ||
-			(v[0] == '\'' && v[len(v)-1] == '\'') {
-			return v[1 : len(v)-1]
-		}
-	}
-	return v
 }
 
 // parseValue cuts a raw VALUE at the first '#' that opens a bash
@@ -60,7 +49,9 @@ func parseScalar(v string) string {
 // after whitespace). A '#' inside quotes or glued to the previous
 // word is literal (KEY="a # b" → `a # b`, KEY=a#b → `a#b`), and a
 // comment after a quoted value is stripped too (KEY="a b" # note →
-// `a b`) — bash `source` parity.
+// `a b`) — bash `source` parity. Double-quoted values unescape \" \\
+// \$ \`, single-quoted values are strictly literal, and unquoted
+// backslashes escape the next byte (e.g. \# or \ ).
 func parseValue(val string) string {
 	var out strings.Builder
 	out.Grow(len(val))
@@ -73,6 +64,14 @@ func parseValue(val string) string {
 				quote = 0
 				continue // closing quote consumed
 			}
+			if quote == '"' && ch == '\\' && i+1 < len(val) {
+				next := val[i+1]
+				if next == '"' || next == '\\' || next == '$' || next == '`' {
+					out.WriteByte(next)
+					i++
+					continue
+				}
+			}
 			out.WriteByte(ch)
 			continue
 		}
@@ -81,6 +80,14 @@ func parseValue(val string) string {
 			quote = ch
 			wordStart = false
 			// opening quote consumed — content follows
+		case '\\':
+			wordStart = false
+			if i+1 < len(val) {
+				out.WriteByte(val[i+1])
+				i++
+			} else {
+				out.WriteByte(ch)
+			}
 		case ' ', '\t':
 			wordStart = true
 			out.WriteByte(ch)

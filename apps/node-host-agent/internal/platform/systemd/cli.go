@@ -208,11 +208,25 @@ func (c *Client) Journal(ctx context.Context, unit, since string) (string, error
 	return c.exec(ctx, 0, true, argv[0], argv[1:]...)
 }
 
+func isKnownSystemState(state string) bool {
+	switch state {
+	case "initializing", "starting", "running", "degraded",
+		"maintenance", "stopping", "offline":
+		return true
+	default:
+		return false
+	}
+}
+
 // cliSystemState mirrors `systemctl is-system-running` — the state
-// word on stdout, trimmed. A non-zero exit (degraded/starting/…)
-// still carries the word alongside the exec error, matching the
-// Exec output+error contract SystemState documents.
+// word on stdout, trimmed. systemctl exits non-zero for degraded/
+// starting/etc., so a recognized system-state word returns nil error
+// to match dbusSystemState parity.
 func (c *Client) cliSystemState(ctx context.Context) (string, error) {
 	out, err := c.systemctl(ctx, "is-system-running")
-	return strings.TrimSpace(out), err
+	state := strings.TrimSpace(out)
+	if isKnownSystemState(state) {
+		return state, nil
+	}
+	return state, err
 }

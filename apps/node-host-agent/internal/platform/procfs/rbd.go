@@ -4,6 +4,7 @@
 package procfs
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -55,6 +56,54 @@ func ReadTrimmedSysfs(path string) string {
 	return strings.TrimSpace(string(b))
 }
 
+func sysBlockDirForRBDDevices(sysRBDDevicesDir string) string {
+	clean := filepath.Clean(sysRBDDevicesDir)
+	// Standard layout: <root>/sys/bus/rbd/devices -> <root>/sys/block
+	if filepath.Base(clean) == "devices" &&
+		filepath.Base(filepath.Dir(clean)) == "rbd" &&
+		filepath.Base(filepath.Dir(filepath.Dir(clean))) == "bus" {
+		return filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(clean))), "block")
+	}
+	return ""
+}
+
+func populateRBDMajMin(sysRBDDevicesDir string, devIDs []string) map[string]string {
+	majMinToID := map[string]string{}
+	sysBlockDir := sysBlockDirForRBDDevices(sysRBDDevicesDir)
+	for _, id := range devIDs {
+		devDir := filepath.Join(sysRBDDevicesDir, id)
+		// Real Linux drivers/block/rbd.c ABI exposes separate major and minor files.
+		maj := ReadTrimmedSysfs(filepath.Join(devDir, "major"))
+		min := ReadTrimmedSysfs(filepath.Join(devDir, "minor"))
+		if maj != "" && min != "" {
+			majMinToID[maj+":"+min] = id
+		} else if mm := ReadTrimmedSysfs(filepath.Join(devDir, "dev")); mm != "" {
+			// Legacy synthetic fallback when major/minor are absent.
+			majMinToID[mm] = id
+		}
+		if sysBlockDir == "" {
+			continue
+		}
+		blkDir := filepath.Join(sysBlockDir, "rbd"+id)
+		if mm := ReadTrimmedSysfs(filepath.Join(blkDir, "dev")); mm != "" {
+			majMinToID[mm] = id
+		}
+		if ents, err := os.ReadDir(blkDir); err == nil {
+			prefix := "rbd" + id + "p"
+			for _, ent := range ents {
+				name := ent.Name()
+				if !strings.HasPrefix(name, prefix) {
+					continue
+				}
+				if mm := ReadTrimmedSysfs(filepath.Join(blkDir, name, "dev")); mm != "" {
+					majMinToID[mm] = id
+				}
+			}
+		}
+	}
+	return majMinToID
+}
+
 // CollectReferencedRBDDevices reads mountinfoFile and cross-checks devIDs
 // against mountinfo and active kubeletPodsDir volume/volumeDevices entries.
 // Returns nil if mountinfoFile fails with a non-ENOENT error (inconclusive).
@@ -76,15 +125,22 @@ func CollectReferencedRBDDevices(sysRBDDevicesDir, mountinfoFile, kubeletPodsDir
 
 // CollectReferencedRBDDevicesFromBytes cross-checks devIDs against pre-read
 // mountinfo bytes and active kubeletPodsDir volume/volumeDevices entries.
-// Returns (nil, false) if kubeletPodsDir fails with a non-ENOENT error.
+// Returns (nil, false) if kubeletPodsDir or any pod volume directory fails with
+// a non-ENOENT error (fail-closed so transient EACCES/EMFILE/EIO never marks
+// live RBD devices as unreferenced orphans).
 func CollectReferencedRBDDevicesFromBytes(sysRBDDevicesDir string, mountinfoData []byte, kubeletPodsDir string, devIDs []string) (map[string]bool, bool) {
+	return collectReferencedRBDDevicesWith(sysRBDDevicesDir, mountinfoData, kubeletPodsDir, devIDs, statBlockRdev)
+}
+
+func collectReferencedRBDDevicesWith(
+	sysRBDDevicesDir string,
+	mountinfoData []byte,
+	kubeletPodsDir string,
+	devIDs []string,
+	rdevFn func(string) (uint32, uint32, bool),
+) (map[string]bool, bool) {
 	ref := map[string]bool{}
-	majMinToID := map[string]string{}
-	for _, id := range devIDs {
-		if mm := ReadTrimmedSysfs(filepath.Join(sysRBDDevicesDir, id, "dev")); mm != "" {
-			majMinToID[mm] = id
-		}
-	}
+	majMinToID := populateRBDMajMin(sysRBDDevicesDir, devIDs)
 
 	for line := range strings.SplitSeq(string(mountinfoData), "\n") {
 		f := strings.Fields(line)
@@ -93,6 +149,15 @@ func CollectReferencedRBDDevicesFromBytes(sysRBDDevicesDir string, mountinfoData
 		}
 		if id, ok := majMinToID[f[2]]; ok {
 			ref[id] = true
+		}
+		// CSI volumeMode: Block PVCs bind-mount /dev/rbd<id> from devtmpfs/udev:
+		// f[2] is devtmpfs maj:min (e.g. 0:5) and f[sep+2] is "udev"/"devtmpfs",
+		// while f[3] (mount root) carries "/rbd<id>" (or "/rbd<id>p<part>").
+		mountRoot := UnescapeMountPath(f[3])
+		for _, id := range devIDs {
+			if MatchesRBDDeviceRef(mountRoot, id) {
+				ref[id] = true
+			}
 		}
 		sep := -1
 		for i := 5; i < len(f); i++ {
@@ -127,6 +192,9 @@ func CollectReferencedRBDDevicesFromBytes(sysRBDDevicesDir string, mountinfoData
 				volBase := filepath.Join(kubeletPodsDir, pe.Name(), kind)
 				volTypes, vterr := os.ReadDir(volBase)
 				if vterr != nil {
+					if !os.IsNotExist(vterr) {
+						return nil, false
+					}
 					continue
 				}
 				for _, vt := range volTypes {
@@ -135,14 +203,39 @@ func CollectReferencedRBDDevicesFromBytes(sysRBDDevicesDir string, mountinfoData
 					}
 					vols, verr := os.ReadDir(filepath.Join(volBase, vt.Name()))
 					if verr != nil {
+						if !os.IsNotExist(verr) {
+							return nil, false
+						}
 						continue
 					}
 					for _, v := range vols {
 						vPath := filepath.Join(volBase, vt.Name(), v.Name())
-						if target, lerr := os.Readlink(vPath); lerr == nil {
-							for _, id := range devIDs {
-								if MatchesRBDDeviceRef(target, id) {
-									ref[id] = true
+						checkEntry := func(p string) {
+							if target, lerr := os.Readlink(p); lerr == nil {
+								for _, id := range devIDs {
+									if MatchesRBDDeviceRef(target, id) {
+										ref[id] = true
+									}
+								}
+							}
+							if rdevFn != nil {
+								if maj, min, ok := rdevFn(p); ok {
+									if id, found := majMinToID[fmt.Sprintf("%d:%d", maj, min)]; found {
+										ref[id] = true
+									}
+								}
+							}
+						}
+						checkEntry(vPath)
+						if kind == "volumeDevices" && v.IsDir() {
+							subEnts, serr := os.ReadDir(vPath)
+							if serr != nil {
+								if !os.IsNotExist(serr) {
+									return nil, false
+								}
+							} else {
+								for _, se := range subEnts {
+									checkEntry(filepath.Join(vPath, se.Name()))
 								}
 							}
 						}

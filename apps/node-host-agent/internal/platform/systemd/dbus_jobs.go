@@ -186,6 +186,14 @@ func (b *dbusBackend) dbusEnable(ctx context.Context, unit string) error {
 		}
 		return fmt.Errorf("dbus enable %s: %w", unit, err)
 	}
+	// EnableUnitFiles only creates symlinks on disk; reload PID 1's unit
+	// graph to match `systemctl enable` parity.
+	if err := conn.ReloadContext(ctx); err != nil {
+		if isTransportDead(err) {
+			b.dropConn(conn)
+		}
+		return fmt.Errorf("dbus reload after enable %s: %w", unit, err)
+	}
 	return nil
 }
 
@@ -233,6 +241,14 @@ func (b *dbusBackend) dbusDisableNow(ctx context.Context, units ...string) error
 		return fmt.Errorf("dbus disable %v: %w", norm, err)
 	}
 	var stopErrs []error
+	// DisableUnitFiles only removes symlinks on disk; reload PID 1's unit
+	// graph to match `systemctl disable --now` parity.
+	if err := conn.ReloadContext(ctx); err != nil {
+		if isTransportDead(err) {
+			b.dropConn(conn)
+		}
+		stopErrs = append(stopErrs, fmt.Errorf("dbus reload after disable %v: %s", norm, err.Error()))
+	}
 	for _, u := range norm {
 		if err := b.dbusJob(ctx, u, "stop"); err != nil {
 			if isNotFoundErr(err) {

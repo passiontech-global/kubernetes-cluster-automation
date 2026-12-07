@@ -5,8 +5,77 @@ package fileconf
 
 import (
 	"bytes"
+	"context"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
+
+var (
+	hostsEditLocksMu sync.Mutex
+	hostsEditLocks   = map[string]*sync.Mutex{}
+)
+
+func hostsMutexFor(path string) *sync.Mutex {
+	key := filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(key); err == nil {
+		key = resolved
+	}
+	hostsEditLocksMu.Lock()
+	defer hostsEditLocksMu.Unlock()
+	mu, ok := hostsEditLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		hostsEditLocks[key] = mu
+	}
+	return mu
+}
+
+// EditHostsLocked serializes read-modify-write updates to a hosts file
+// across both concurrent goroutines in this process (per-path mutex) and
+// external processes such as one-shot host-converge runs (advisory flock on
+// a sibling lock file). fn receives the current file bytes and whether the
+// file existed; when changed is true and err is nil, next is written
+// atomically.
+func EditHostsLocked(ctx context.Context, path string, fn func(cur []byte, exists bool) (next []byte, changed bool, err error)) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	mu := hostsMutexFor(path)
+	mu.Lock()
+	defer mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	lockPath := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".lock")
+	unlock, err := acquireHostsFlock(ctx, lockPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	cur, rerr := os.ReadFile(path)
+	exists := true
+	if rerr != nil {
+		if !os.IsNotExist(rerr) {
+			return rerr
+		}
+		exists = false
+		cur = nil
+	}
+	next, changed, err := fn(cur, exists)
+	if err != nil || !changed {
+		return err
+	}
+	return fsx.WriteFileAtomicBytes(path, next)
+}
 
 // BlockSpec identifies a managed block in /etc/hosts by its exact
 // trimmed BEGIN and END marker lines.

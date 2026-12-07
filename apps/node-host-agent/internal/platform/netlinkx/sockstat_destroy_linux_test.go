@@ -390,3 +390,36 @@ func TestCollectPortConnectedExcludesListen(t *testing.T) {
 			len(matches), len(connectedStates))
 	}
 }
+
+func TestDestroyMatchedSocketsContinuesAndReopensFDOnError(t *testing.T) {
+	// Target 1: open fails or sendto fails on AF_UNIX pipe (write on read-end EBADF),
+	// Target 2: verifies destroyMatchedSockets continues to subsequent targets and reopens fd.
+	var opened []int
+	var closeWrite []int
+	t.Cleanup(func() {
+		for _, fd := range closeWrite {
+			_ = unix.Close(fd)
+		}
+	})
+	openSock := func() (int, error) {
+		var p [2]int
+		if err := unix.Pipe(p[:]); err != nil {
+			return -1, err
+		}
+		opened = append(opened, p[0])
+		closeWrite = append(closeWrite, p[1])
+		return p[0], nil
+	}
+	targets := []sockMatch{
+		{family: unix.AF_INET},
+		{family: unix.AF_INET},
+	}
+	killed, err := destroyMatchedSockets(openSock, targets)
+	if err == nil || killed != 0 {
+		t.Fatalf("destroyMatchedSockets on pipe = (%d, %v), want (0, non-nil err)", killed, err)
+	}
+	// Both targets attempted -> 2 socket opens (reopened after first send error).
+	if len(opened) != 2 {
+		t.Fatalf("opened=%d sockets, want 2 (reopen after first target error)", len(opened))
+	}
+}

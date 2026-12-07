@@ -80,22 +80,60 @@ func SameNetNS(pid int) (bool, error) {
 	return os.SameFile(self, other), nil
 }
 
-// sameNetNS1 memoizes SameNetNS(1) for the process lifetime — every
-// caller here targets pid 1 (host init under hostPID:true), and a
-// pod's hostNetwork status is fixed at start, so the two /proc stat
-// reads per InNetNS/routeHandle call re-bought the same verdict
-// every 15s cycle. sync.OnceValues caches the (bool, error) pair;
-// an error result is sticky exactly like a pod whose netns view
-// broke mid-run would be.
-var sameNetNS1 = sync.OnceValues(func() (bool, error) { return SameNetNS(1) })
+// sameNetNS1Cache memoizes a successful SameNetNS(1) verdict for the
+// process lifetime — every caller here targets pid 1 (host init under
+// hostPID:true), and a pod's hostNetwork status is fixed at start.
+// Unlike sync.OnceValues, transient startup errors are NOT cached so
+// subsequent calls can recover once /proc is ready.
+type sameNetNS1Cache struct {
+	mu     sync.Mutex
+	cached bool
+	val    bool
+}
+
+func (c *sameNetNS1Cache) get(probe func() (bool, error)) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cached {
+		return c.val, nil
+	}
+	v, err := probe()
+	if err != nil {
+		return false, err
+	}
+	c.val = v
+	c.cached = true
+	return v, nil
+}
+
+var sameNetNS1 sameNetNS1Cache
 
 // sameNetNSFor resolves the pid-1 verdict through the cache; other
 // pids stat fresh.
 func sameNetNSFor(pid int) (bool, error) {
 	if pid == 1 {
-		return sameNetNS1()
+		return sameNetNS1.get(func() (bool, error) { return SameNetNS(1) })
 	}
 	return SameNetNS(pid)
+}
+
+const maxDumpInterruptedAttempts = 3
+
+// retryDumpInterrupted retries netlink dump calls up to
+// maxDumpInterruptedAttempts when the kernel signals NLM_F_DUMP_INTR
+// (netlink.ErrDumpInterrupted) due to concurrent table churn.
+func retryDumpInterrupted[T any](fn func() (T, error)) (T, error) {
+	var zero T
+	for attempt := range maxDumpInterruptedAttempts {
+		v, err := fn()
+		if err == nil {
+			return v, nil
+		}
+		if !errors.Is(err, netlink.ErrDumpInterrupted) || attempt+1 >= maxDumpInterruptedAttempts {
+			return zero, err
+		}
+	}
+	return zero, nil
 }
 
 type netnsOps struct {
@@ -332,7 +370,9 @@ func (s *RouteSession) Rules() ([]netlink.Rule, error) {
 	if err != nil {
 		return nil, err
 	}
-	return h.RuleList(netlink.FAMILY_ALL)
+	return retryDumpInterrupted(func() ([]netlink.Rule, error) {
+		return h.RuleList(netlink.FAMILY_ALL)
+	})
 }
 
 // RulesV4 returns the IPv4 policy routing rules of pid's netns —
@@ -353,7 +393,9 @@ func (s *RouteSession) RulesV4() ([]netlink.Rule, error) {
 	if err != nil {
 		return nil, err
 	}
-	out, err := h.RuleList(netlink.FAMILY_V4)
+	out, err := retryDumpInterrupted(func() ([]netlink.Rule, error) {
+		return h.RuleList(netlink.FAMILY_V4)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -384,7 +426,9 @@ func (s *RouteSession) LinkAddrs(name string) ([]netlink.Addr, error) {
 	if lerr != nil {
 		return nil, lerr
 	}
-	return h.AddrList(link, netlink.FAMILY_ALL)
+	return retryDumpInterrupted(func() ([]netlink.Addr, error) {
+		return h.AddrList(link, netlink.FAMILY_ALL)
+	})
 }
 
 func validateLinkDel(name string) error {
@@ -398,6 +442,7 @@ func validateLinkDel(name string) error {
 // `ip link delete <name>` parity for the calico orphan-veth GC,
 // minus the fork+exec the shell-out cost every confirmed delete.
 // Refuses empty names and the loopback interface ("lo").
+// Missing interfaces surface LinkNotFoundError (matching `ip link delete`).
 func LinkDel(pid int, name string) error {
 	if err := validateLinkDel(name); err != nil {
 		return err
@@ -508,7 +553,9 @@ func (s *RouteSession) FlushNeighbors(ipv6 bool, nud string) (int, error) {
 	if ipv6 {
 		family = unix.AF_INET6
 	}
-	neighs, lerr := h.NeighList(0, family)
+	neighs, lerr := retryDumpInterrupted(func() ([]netlink.Neigh, error) {
+		return h.NeighList(0, family)
+	})
 	if lerr != nil {
 		return 0, lerr
 	}

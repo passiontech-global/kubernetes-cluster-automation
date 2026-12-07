@@ -51,4 +51,26 @@ func TestSendHTMLAndNoTokenLeak(t *testing.T) {
 	if strings.Contains(err.Error(), "secret-token-xyz") {
 		t.Fatalf("error leaked bot token: %v", err)
 	}
+
+	if got := EscapeHTML(`a"b<c>&`); got != "a&quot;b&lt;c&gt;&amp;" {
+		t.Fatalf("EscapeHTML = %q", got)
+	}
+	if err := SendHTML(t.Context(), srv.Client(), srv.URL, "tok", "-1001", "not-a-num", "hi"); err == nil {
+		t.Fatal("expected error for invalid threadID")
+	}
+
+	var calls int
+	okFalseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		if calls == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":false,"description":"chat not found"}`))
+	}))
+	defer okFalseSrv.Close()
+	err = SendHTML(t.Context(), okFalseSrv.Client(), okFalseSrv.URL, "tok", "-1001", "", "hi")
+	if err == nil || !strings.Contains(err.Error(), "chat not found") || calls != 2 {
+		t.Fatalf("got err=%v calls=%d, want 429 retry + ok:false error", err, calls)
+	}
 }

@@ -100,6 +100,18 @@ func TestCmdlineSplitsNulSeparatedArgv(t *testing.T) {
 	if got := fs.Cmdline(3); got != nil {
 		t.Fatalf("missing cmdline = %v, want nil", got)
 	}
+	// Empty cmdline (kernel threads and zombies) must return nil, not []string{""}.
+	testutil.WriteFile(t, fs.File(4, "cmdline"), "")
+	if got := fs.Cmdline(4); got != nil {
+		t.Fatalf("empty cmdline = %v, want nil", got)
+	}
+	testutil.WriteFile(t, fs.File(5, "cmdline"), "\x00\x00")
+	if got := fs.Cmdline(5); got != nil {
+		t.Fatalf("nul-only cmdline = %v, want nil", got)
+	}
+	if _, err := fs.PIDAgeSeconds(1, 0); err == nil {
+		t.Fatal("PIDAgeSeconds with clkTck=0 must fail")
+	}
 }
 
 func TestCmdlineSkipsDAndZState(t *testing.T) {

@@ -367,3 +367,50 @@ func TestClientCachesDefaultHTTPClientAndRejectsComplete200Error(t *testing.T) {
 		}
 	}
 }
+
+func TestEncodeQueryParamsEncodesBeforeSorting(t *testing.T) {
+	// '/' (0x2F) > '-' (0x2D) raw, but "%2F" ('%' 0x25) < '-' (0x2D) after SigV4 encoding.
+	got := EncodeQueryParams([][2]string{
+		{"a-b", "1"},
+		{"a/b", "2"},
+	})
+	want := "a%2Fb=2&a-b=1"
+	if got != want {
+		t.Fatalf("EncodeQueryParams = %q, want %q", got, want)
+	}
+}
+
+func TestListAllRejectsMalformedSizeAndModTimeAndRetries429(t *testing.T) {
+	var attempts int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		if attempts == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		if r.URL.Query().Get("prefix") == "badsize/" {
+			_, _ = w.Write([]byte(`<ListBucketResult><Contents><Key>badsize/a</Key><Size>not-int</Size></Contents></ListBucketResult>`))
+			return
+		}
+		if r.URL.Query().Get("prefix") == "badtime/" {
+			_, _ = w.Write([]byte(`<ListBucketResult><Contents><Key>badtime/a</Key><Size>1</Size><LastModified>not-rfc3339</LastModified></Contents></ListBucketResult>`))
+			return
+		}
+		_, _ = w.Write([]byte(`<ListBucketResult><Contents><Key>ok/a</Key><Size>5</Size><LastModified>2026-12-03T01:02:03Z</LastModified></Contents></ListBucketResult>`))
+	}))
+	defer srv.Close()
+
+	client := &Client{Endpoint: srv.URL, Bucket: "b", AccessKey: "ak", SecretKey: "sk"}
+	defer client.CloseIdleConnections()
+
+	objs, err := client.ListObjectsV2(t.Context(), "ok/", 0)
+	if err != nil || len(objs) != 1 || attempts != 2 {
+		t.Fatalf("ListObjectsV2 ok with 429 retry: objs=%+v err=%v attempts=%d", objs, err, attempts)
+	}
+	if _, err := client.ListObjectsV2(t.Context(), "badsize/", 0); err == nil {
+		t.Fatal("expected error for malformed XML <Size>")
+	}
+	if _, err := client.ListObjectsV2(t.Context(), "badtime/", 0); err == nil {
+		t.Fatal("expected error for malformed XML <LastModified>")
+	}
+}

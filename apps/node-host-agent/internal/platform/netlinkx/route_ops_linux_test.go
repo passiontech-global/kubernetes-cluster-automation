@@ -97,6 +97,12 @@ func TestProtectedKernelRulesRefused(t *testing.T) {
 			r.Dst = &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
 			return r
 		}()},
+		{"zero port range lookup main", func() Rule {
+			r := mkRule(1400, unix.RT_TABLE_MAIN)
+			r.Dport = &RulePortRange{Start: 0, End: 0}
+			r.Sport = &RulePortRange{Start: 0, End: 0}
+			return r
+		}()},
 	}
 	for _, tc := range protected {
 		if !IsProtectedKernelRule(tc.rule) {
@@ -105,6 +111,13 @@ func TestProtectedKernelRulesRefused(t *testing.T) {
 		if err := RuleDel(1, tc.rule); err == nil || !strings.Contains(err.Error(), "refusing") {
 			t.Errorf("%s: RuleDel = %v, want refusal error", tc.name, err)
 		}
+	}
+
+	// Wildcard table=0 + priority=-1 even with a qualifier must be refused by RuleDel (M1).
+	wildcardRule := mkRule(-1, unix.RT_TABLE_UNSPEC)
+	wildcardRule.Mark = 0x1000
+	if err := RuleDel(1, wildcardRule); err == nil || !strings.Contains(err.Error(), "refusing") {
+		t.Errorf("wildcard Table=0 Priority=-1 RuleDel = %v, want refusal error", err)
 	}
 
 	// Legitimate targeted rules that hostconfig manages must NOT be blocked.

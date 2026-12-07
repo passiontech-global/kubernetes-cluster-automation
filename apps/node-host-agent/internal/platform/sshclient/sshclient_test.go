@@ -411,3 +411,23 @@ func TestConfigPort(t *testing.T) {
 		}
 	}
 }
+
+func TestSplitUserHostAndDefaultOpTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		in               string
+		user, host, port string
+	}{
+		{"@bastion.internal", "root", "bastion.internal", ""},
+		{"ops@[::1]:2222", "ops", "::1", "2222"},
+		{"[2001:db8::1]", "root", "2001:db8::1", ""},
+	} {
+		u, h, p := SplitUserHost(tc.in)
+		if u != tc.user || h != tc.host || p != tc.port {
+			t.Errorf("SplitUserHost(%q) = (%q,%q,%q), want (%q,%q,%q)",
+				tc.in, u, h, p, tc.user, tc.host, tc.port)
+		}
+	}
+	if got := effectiveTimeout(0); got != defaultOpTimeout {
+		t.Fatalf("effectiveTimeout(0) = %v, want %v", got, defaultOpTimeout)
+	}
+}

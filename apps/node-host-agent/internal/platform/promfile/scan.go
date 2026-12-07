@@ -12,7 +12,7 @@ import (
 // whether scanning stopped early at the cap.
 func ScanLines(r io.Reader, keep func([]byte) bool, maxBytes int) (string, bool, error) {
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64<<10), 64<<10)
+	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
 	var kept []string
 	size := 0
 	truncated := false

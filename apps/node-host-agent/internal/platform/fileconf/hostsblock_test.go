@@ -2,7 +2,14 @@
 // upsert, dual-marker removal, and tail-block unterminated rescue.
 package fileconf
 
-import "testing"
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
 
 func TestReplaceOrAppendHostsBlock(t *testing.T) {
 	specs := AnsibleBlockSpecs("api-local-lb")
@@ -73,5 +80,59 @@ func TestRenderTailHostsBlock(t *testing.T) {
 	want := "127.0.0.1 localhost\n10.0.0.5 foreign\n# BEGIN node-watchdog-dns\n2.2.2.2 fresh\n# END node-watchdog-dns\n"
 	if !changed || next != want {
 		t.Fatalf("unterminated rescue = (%q, %v), want (%q, true)", next, changed, want)
+	}
+}
+
+func TestEditHostsLockedConcurrentUpdates(t *testing.T) {
+	hostsPath := filepath.Join(t.TempDir(), "hosts")
+	if err := os.WriteFile(hostsPath, []byte("127.0.0.1 localhost\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 10)
+	// Writer A updates api-local-lb block, Writer B updates node-watchdog-dns block concurrently.
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 5 {
+			err := EditHostsLocked(context.Background(), hostsPath, func(cur []byte, _ bool) ([]byte, bool, error) {
+				block := "# BEGIN api-local-lb managed block\n127.0.0.1 api.internal\n# END api-local-lb managed block\n"
+				next, ch := ReplaceOrAppendHostsBlock(cur, block, AnsibleBlockSpecs("api-local-lb")...)
+				return next, ch, nil
+			})
+			if err != nil {
+				errs <- err
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 5 {
+			err := EditHostsLocked(context.Background(), hostsPath, func(cur []byte, _ bool) ([]byte, bool, error) {
+				spec := BlockSpec{Begin: "# BEGIN node-watchdog-dns", End: "# END node-watchdog-dns"}
+				next, ch := RenderTailHostsBlock(string(cur), spec, "10.0.0.5 registry.internal\n", nil)
+				return []byte(next), ch, nil
+			})
+			if err != nil {
+				errs <- err
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("EditHostsLocked concurrent error: %v", err)
+	}
+
+	got, err := os.ReadFile(hostsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(got)
+	if !strings.Contains(s, "127.0.0.1 api.internal") || !strings.Contains(s, "10.0.0.5 registry.internal") {
+		t.Fatalf("lost concurrent update in /etc/hosts:\n%s", s)
 	}
 }
