@@ -86,12 +86,14 @@ func (c *GuardCheck) captureAndEscalateQuorumForensics(
 	if highestSummary != "" {
 		summary = fmt.Sprintf("%s; %s", summary, highestSummary)
 	}
-	c.d.EscalateLatchWithForensics(
-		"EtcdQuorumDegraded",
-		logx.TruncateUTF8(summary, 512),
-		"Inspect highest_survivor revision/RaftIndex and forensic snapshot before human quorum recovery; NEVER run --force-new-cluster automatically.",
-		bundle,
-	)
+	if c.d.Cfg.Escalate != nil && c.d.Cfg.Escalate.Enabled() {
+		c.d.EscalateLatchWithForensics(
+			"EtcdQuorumDegraded",
+			logx.TruncateUTF8(summary, 512),
+			"Inspect highest_survivor revision/RaftIndex and forensic snapshot before human quorum recovery; NEVER run --force-new-cluster automatically.",
+			bundle,
+		)
+	}
 }
 
 func (c *GuardCheck) collectEtcdPeerMatrixBestEffort(ctx context.Context, st etcdStatusInfo) (string, string) {
@@ -224,6 +226,8 @@ func (c *GuardCheck) collectEtcdPeerMatrix(ctx context.Context, localSt etcdStat
 				row.Endpoint = st.Endpoint
 			} else if localSt.memberID != 0 && m.ID == localSt.memberID {
 				row.HasStatus = true
+				row.Revision = localSt.revision
+				row.RaftIndex = localSt.raftIndex
 				row.Endpoint = "local"
 			}
 			if len(m.PeerURLs) > 0 {

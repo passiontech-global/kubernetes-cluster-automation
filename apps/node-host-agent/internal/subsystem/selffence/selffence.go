@@ -32,6 +32,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 
@@ -50,6 +51,9 @@ const (
 	defaultMinHealthyPeers = 2
 	defaultPeerTimeout     = 5 * time.Second
 	defaultProbeTimeout    = 5 * time.Second
+	defaultSyncTimeout     = 4 * time.Second
+	maxPeerClockSkew       = 30 * time.Second
+	minPeerFreshnessWindow = 60 * time.Second
 	maxPeerResponseBytes   = 64 << 10
 )
 
@@ -85,6 +89,7 @@ type Config struct {
 	MaintenanceHoldFn func(ctx context.Context) bool
 	SyncFn            func()
 	FenceFn           func(ctx context.Context) error
+	syncTimeout       time.Duration
 }
 
 func (c *Config) applyDefaults() {
@@ -116,7 +121,13 @@ func (c *Config) applyDefaults() {
 		c.HTTPClient = &http.Client{
 			Timeout:   c.PeerTimeout,
 			Transport: httpx.PooledTransport(4, nil),
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		}
+	}
+	if c.syncTimeout <= 0 {
+		c.syncTimeout = defaultSyncTimeout
 	}
 }
 
@@ -161,7 +172,13 @@ func normalizePeers(raw []string) ([]string, error) {
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return nil, fmt.Errorf("selffence: invalid peer URL %q", entry)
 		}
-		norm := strings.TrimRight(u.String(), "/")
+		if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || (u.Path != "" && u.Path != "/") || u.RawPath != "" {
+			return nil, fmt.Errorf("selffence: peer URL %q must not contain userinfo, path, query, or fragment", entry)
+		}
+		u.Host = strings.ToLower(u.Host)
+		u.Path = ""
+		u.RawPath = ""
+		norm := u.String()
 		if !seen[norm] {
 			seen[norm] = true
 			out = append(out, norm)
@@ -381,6 +398,14 @@ func (sf *SelfFence) Cycle(ctx context.Context) {
 			"node", sf.cfg.NodeName)
 		return
 	}
+	if !sf.hasAPIProbe() {
+		sf.disarm()
+		sf.apiHealthyGauge.Set(0)
+		sf.triggers.WithLabelValues("no_client").Inc()
+		log.Warn("selffence: no Kubernetes client or API health probe available — refusing to arm/fence",
+			"node", sf.cfg.NodeName)
+		return
+	}
 
 	now := sf.cfg.Clock.Now()
 	apiOK := sf.probeLocalAPI(ctx)
@@ -549,6 +574,10 @@ func (sf *SelfFence) kubeClient() kubernetes.Interface {
 	return cs
 }
 
+func (sf *SelfFence) hasAPIProbe() bool {
+	return sf.cfg.APIHealthProbe != nil || sf.kubeClient() != nil
+}
+
 func (sf *SelfFence) probeLocalAPI(ctx context.Context) bool {
 	if sf.cfg.APIHealthProbe != nil {
 		return sf.cfg.APIHealthProbe(ctx)
@@ -561,6 +590,13 @@ func (sf *SelfFence) probeLocalAPI(ctx context.Context) bool {
 	defer cancel()
 	n, err := cs.CoreV1().Nodes().Get(pctx, sf.cfg.NodeName, metav1.GetOptions{})
 	if err != nil {
+		var se *apierrors.StatusError
+		if apierrors.IsUnauthorized(err) || apierrors.IsForbidden(err) || apierrors.IsNotFound(err) ||
+			(errors.As(err, &se) && se.Status().Code >= 400 && se.Status().Code < 500 && se.Status().Code != http.StatusTooManyRequests) {
+			logger().Warn("selffence: kube-apiserver responded with non-network HTTP error — treating API as reachable",
+				"node", sf.cfg.NodeName, "error", err)
+			return true
+		}
 		return false
 	}
 	if hasControlPlaneLabels(n) {
@@ -635,7 +671,7 @@ func (sf *SelfFence) queryPeerQuorum(ctx context.Context) (healthyCount, respond
 			}
 			id := strings.TrimSpace(res.Node)
 			if id == "" {
-				id = base
+				return
 			}
 			results[idx] = peerResult{
 				peerID:     id,
@@ -665,9 +701,15 @@ func (sf *SelfFence) queryPeerQuorum(ctx context.Context) (healthyCount, respond
 }
 
 func (sf *SelfFence) queryOnePeer(ctx context.Context, baseURL string) (APIHealthResponse, bool) {
+	base, err := url.Parse(baseURL)
+	if err != nil {
+		return APIHealthResponse{}, false
+	}
+	targetURL := base.ResolveReference(&url.URL{Path: "/v1/api-health"}).String()
+
 	qctx, cancel := context.WithTimeout(ctx, sf.cfg.PeerTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(qctx, http.MethodGet, baseURL+"/v1/api-health", nil)
+	req, err := http.NewRequestWithContext(qctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return APIHealthResponse{}, false
 	}
@@ -690,15 +732,39 @@ func (sf *SelfFence) queryOnePeer(ctx context.Context, baseURL string) (APIHealt
 	if err := json.Unmarshal(body, &out); err != nil {
 		return APIHealthResponse{}, false
 	}
+	if strings.TrimSpace(out.Node) == "" {
+		return APIHealthResponse{}, false
+	}
+	checkedAt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(out.CheckedAt))
+	if err != nil {
+		return APIHealthResponse{}, false
+	}
+	now := sf.cfg.Clock.Now()
+	maxAge := max(3*sf.cfg.Interval, minPeerFreshnessWindow)
+	if now.Sub(checkedAt) > maxAge || checkedAt.Sub(now) > maxPeerClockSkew {
+		return APIHealthResponse{}, false
+	}
 	return out, true
 }
 
 func (sf *SelfFence) syncHost() {
-	if sf.cfg.SyncFn != nil {
-		sf.cfg.SyncFn()
-		return
+	fn := sf.cfg.SyncFn
+	if fn == nil {
+		fn = unix.Sync
 	}
-	unix.Sync()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	timer := time.NewTimer(sf.cfg.syncTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		logger().Warn("selffence: syncHost timed out — proceeding to immediate reset",
+			"node", sf.cfg.NodeName, "timeout", sf.cfg.syncTimeout)
+	}
 }
 
 func (sf *SelfFence) triggerFence(ctx context.Context) error {

@@ -158,14 +158,15 @@ func (r *Runner) checkLoadedKernelModules() {
 	outOfTree := parseOutOfTreeModules(string(data))
 
 	var allowed map[string]bool
-	if len(r.deps.KernelModuleAllowlist) > 0 {
-		allowed = make(map[string]bool, len(r.deps.KernelModuleAllowlist))
-		for _, m := range r.deps.KernelModuleAllowlist {
-			if name := strings.TrimSpace(m); name != "" {
-				allowed[name] = true
+	for _, m := range r.deps.KernelModuleAllowlist {
+		if name := strings.ReplaceAll(strings.TrimSpace(m), "-", "_"); name != "" {
+			if allowed == nil {
+				allowed = make(map[string]bool, len(r.deps.KernelModuleAllowlist))
 			}
+			allowed[name] = true
 		}
-	} else {
+	}
+	if allowed == nil {
 		if !r.kmods.baselineCaptured {
 			r.kmods.baseline = make(map[string]bool, len(outOfTree))
 			for name := range outOfTree {

@@ -208,7 +208,7 @@ func (c *GuardCheck) evalQuorumAndMetrics(ctx context.Context, st etcdStatusInfo
 		c.qt.fsyncMeasured, c.qt.lastFsyncP99)
 	c.qt.mu.Unlock()
 
-	if escalateReason != "" && c.d.Cfg.Escalate != nil && c.d.Cfg.Escalate.Enabled() {
+	if escalateReason != "" {
 		localReadable := alarmReadOK || st.memberID != 0 || st.leader != 0
 		c.captureAndEscalateQuorumForensics(ctx, escalateReason, st, localReadable)
 	}

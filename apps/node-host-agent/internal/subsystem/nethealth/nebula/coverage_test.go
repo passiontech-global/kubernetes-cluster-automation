@@ -436,3 +436,36 @@ func TestCheckNebulaMTUBlackholePrefersOverlayMarkersOverUnderlay(t *testing.T) 
 		t.Fatal("false NebulaMTUBlackhole latched when overlay marker passed")
 	}
 }
+
+func TestCheckNebulaMTUBlackholeCachedAlivePeersPrefersOverlayOverUnderlay(t *testing.T) {
+	// SUB-04: ProbeNebulaOverlay stores alivePeers in underlay-first order;
+	// CheckNebulaMTUBlackhole's cachedAlivePeer must still pick overlay markers first.
+	env := newTestDeps(t)
+	env.wd.OverlayProbeTargets = []string{"203.0.113.10"}
+	env.wd.OverlayProbeMarkers = []string{"10.10.0.1"}
+	env.wd.OverlaySiteMarkers = []string{"10.10.1.1"}
+	env.deps.Ping = func(_ context.Context, _ string, _, _ int, _ bool) (bool, float64) {
+		return true, 1.0
+	}
+	var dfTargets []string
+	env.deps.RunHostCmd = func(_ context.Context, argv []string) (string, error) {
+		peer := argv[len(argv)-1]
+		dfTargets = append(dfTargets, peer)
+		if peer == "203.0.113.10" {
+			return "", errors.New("isp filtered large underlay icmp")
+		}
+		return "ok", nil
+	}
+
+	env.deps.ProbeNebulaOverlay(context.Background(), env.wd)
+	st := env.deps.MTUState()
+	for range mtuBlackholeNeeded {
+		env.deps.CheckNebulaMTUBlackhole(context.Background(), st)
+	}
+	if len(dfTargets) == 0 || dfTargets[0] != "10.10.0.1" {
+		t.Fatalf("expected cachedAlivePeer to pick overlay marker 10.10.0.1 first, got %v", dfTargets)
+	}
+	if env.deps.State.Exists(latchdefs.LatchNebulaMTUBlackhole) {
+		t.Fatal("false NebulaMTUBlackhole latched when overlay marker passed")
+	}
+}

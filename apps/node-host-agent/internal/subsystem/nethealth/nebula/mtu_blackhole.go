@@ -341,10 +341,6 @@ func (n *Deps) clearAlivePeers() {
 func (n *Deps) cachedAlivePeer(targets []string) string {
 	now := n.nowTime()
 	ttl := n.alivePeerTTL()
-	targetSet := make(map[string]struct{}, len(targets))
-	for _, t := range targets {
-		targetSet[t] = struct{}{}
-	}
 	n.aliveMu.Lock()
 	defer n.aliveMu.Unlock()
 	if len(n.alivePeers) == 0 || n.aliveAt.IsZero() {
@@ -356,9 +352,13 @@ func (n *Deps) cachedAlivePeer(targets []string) string {
 		n.aliveAt = time.Time{}
 		return ""
 	}
+	aliveSet := make(map[string]struct{}, len(n.alivePeers))
 	for _, p := range n.alivePeers {
-		if _, ok := targetSet[p]; ok {
-			return p
+		aliveSet[p] = struct{}{}
+	}
+	for _, t := range targets {
+		if _, ok := aliveSet[t]; ok {
+			return t
 		}
 	}
 	// None of the cached peers match current config targets.

@@ -169,3 +169,98 @@ func TestKernelResourceShedSkipsGuaranteedAndStatefulSet(t *testing.T) {
 		t.Fatalf("Guaranteed pod was evicted (%d times)", evicted)
 	}
 }
+
+func TestKernelResourceShedInotifyPerUIDAndKCMPDedup(t *testing.T) {
+	seedInotifyProc := func(t *testing.T, procDir string, pid int, ruid int, podUID string, fdStart, count int) {
+		t.Helper()
+		cg := fmt.Sprintf("0::/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod%s.slice/cri-containerd-1.scope\n",
+			strings.ReplaceAll(podUID, "-", "_"))
+		wdepstest.WriteFile(t, filepath.Join(procDir, fmt.Sprintf("%d", pid), "status"),
+			fmt.Sprintf("Name:\tapp\nUid:\t%d\t%d\t%d\t%d\n", ruid, ruid, ruid, ruid))
+		wdepstest.WriteFile(t, filepath.Join(procDir, fmt.Sprintf("%d", pid), "cgroup"), cg)
+		for i := range count {
+			fd := fdStart + i
+			fdDir := filepath.Join(procDir, fmt.Sprintf("%d", pid), "fd")
+			_ = os.MkdirAll(fdDir, 0o755)
+			_ = os.Symlink("anon_inode:inotify", filepath.Join(fdDir, fmt.Sprintf("%d", fd)))
+			wdepstest.WriteFile(t, filepath.Join(procDir, fmt.Sprintf("%d", pid), "fdinfo", fmt.Sprintf("%d", fd)),
+				"pos:\t0\nflags:\t02004000\n")
+		}
+	}
+
+	t.Run("SUB-10: cross-UID inotify sum does not false-trigger eviction", func(t *testing.T) {
+		now := time.Unix(1700000000, 0)
+		podA := statelessPod("apps", "pod-a", "aaaa1111-1111-1111-1111-111111111111", "ReplicaSet", "rs-a", corev1.PodQOSBurstable)
+		podB := statelessPod("apps", "pod-b", "bbbb2222-2222-2222-2222-222222222222", "ReplicaSet", "rs-b", corev1.PodQOSBurstable)
+		e := fixture(t, podA, podB)
+		e.H.Cfg.Seams.Host.Clock.Set(func() time.Time { return now })
+		e.H.Cfg.Runtime.KernelResourceShedEnabled = true
+
+		var evicted int
+		e.CS.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() == "eviction" {
+				evicted++
+				return true, nil, nil
+			}
+			return false, nil, nil
+		})
+
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "sys", "fs", "inotify", "max_user_instances"), "100\n")
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "sys", "fs", "inotify", "max_user_watches"), "10000\n")
+		seedInotifyProc(t, e.ProcDir, 101, 1000, string(podA.UID), 10, 60)
+		seedInotifyProc(t, e.ProcDir, 102, 1001, string(podB.UID), 10, 60)
+
+		chk := wdepstest.Check[wdeps.Check](e.H, wdeps.CheckKernelResourceShed)
+		env := &wdeps.CycleEnv{
+			APIOK:        true,
+			WorkerActive: true,
+			Pods:         []corev1.Pod{*podA, *podB},
+			PidsOnce:     func() []int { return []int{101, 102} },
+		}
+		chk.Run(context.Background(), env)
+		now = now.Add(3 * time.Minute)
+		chk.Run(context.Background(), env)
+		if evicted != 0 {
+			t.Fatalf("cross-UID inotify (60+60 vs 100 limit) falsely evicted pod %d times", evicted)
+		}
+	})
+
+	t.Run("SUB-10: shared OFDs deduped via kcmp do not false-trigger eviction", func(t *testing.T) {
+		now := time.Unix(1700000000, 0)
+		podA := statelessPod("apps", "pod-fork", "cccc3333-3333-3333-3333-333333333333", "ReplicaSet", "rs-fork", corev1.PodQOSBurstable)
+		e := fixture(t, podA)
+		e.H.Cfg.Seams.Host.Clock.Set(func() time.Time { return now })
+		e.H.Cfg.Runtime.KernelResourceShedEnabled = true
+		// All FDs share 1 underlying OFD -> cmpOFD returns 0 (equal).
+		e.H.Cfg.Seams.Host.InotifyCmpOFDFn = func(_, _, _, _ int) (int, bool) { return 0, true }
+
+		var evicted int
+		e.CS.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() == "eviction" {
+				evicted++
+				return true, nil, nil
+			}
+			return false, nil, nil
+		})
+
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "sys", "fs", "inotify", "max_user_instances"), "100\n")
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "sys", "fs", "inotify", "max_user_watches"), "10000\n")
+		// 2 forked worker PIDs each inheriting 50 shared FDs (100 entries total, 1 real OFD).
+		seedInotifyProc(t, e.ProcDir, 201, 1000, string(podA.UID), 10, 50)
+		seedInotifyProc(t, e.ProcDir, 202, 1000, string(podA.UID), 10, 50)
+
+		chk := wdepstest.Check[wdeps.Check](e.H, wdeps.CheckKernelResourceShed)
+		env := &wdeps.CycleEnv{
+			APIOK:        true,
+			WorkerActive: true,
+			Pods:         []corev1.Pod{*podA},
+			PidsOnce:     func() []int { return []int{201, 202} },
+		}
+		chk.Run(context.Background(), env)
+		now = now.Add(3 * time.Minute)
+		chk.Run(context.Background(), env)
+		if evicted != 0 {
+			t.Fatalf("shared-OFD inotify entries falsely evicted pod %d times", evicted)
+		}
+	})
+}

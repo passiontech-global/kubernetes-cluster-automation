@@ -196,4 +196,43 @@ func TestKmsgFSErrorIsolatedCSIVsNodeWideEscalation(t *testing.T) {
 			t.Fatal("expected LatchFSReadonly when errored device is missing from mountinfo")
 		}
 	})
+
+	t.Run("SUB-06: staged CSI globalmount alongside pod mount stays isolated", func(t *testing.T) {
+		f := kfixture(t)
+		writeProc1Mounts(t, f.deps.ProcRoot,
+			"/dev/nvme0n1p1 / ext4 rw,relatime 0 0\n"+
+				"/dev/nvme0n1p2 /var/lib/k0s/kubelet xfs rw,relatime 0 0\n"+
+				"/dev/rbd0 /var/lib/k0s/kubelet/pods/pod-aaa/volumes/kubernetes.io~csi/pvc-111/mount ext4 ro,relatime 0 0\n",
+		)
+		writeProc1Mountinfo(t, f.deps.ProcRoot,
+			"24 1 259:1 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p1 rw\n"+
+				"25 24 259:2 / /var/lib/k0s/kubelet rw,relatime shared:2 - xfs /dev/nvme0n1p2 rw\n"+
+				"29 25 252:0 / /var/lib/k0s/kubelet/plugins/kubernetes.io/csi/rook-ceph.rbd.csi.ceph.com/volhash123/globalmount rw,relatime shared:3 - ext4 /dev/rbd0 rw\n"+
+				"30 25 252:0 / /var/lib/k0s/kubelet/pods/pod-aaa/volumes/kubernetes.io~csi/pvc-111/mount rw,relatime shared:3 - ext4 /dev/rbd0 rw\n",
+		)
+		f.r.noteKernelFsError("EXT4-fs error (device rbd0): ext4_journal_check_start: Detected aborted journal")
+		f.r.updateFSReadonlyEvidence()
+		if f.r.deps.Store.Exists(latchdefs.LatchFSReadonly) {
+			t.Fatal("CSI staging globalmount alongside pod publish mount must not escalate node-wide LatchFSReadonly")
+		}
+	})
+
+	t.Run("SUB-18: mixed CSI and unknown-dev host error in same kmsg batch fails closed", func(t *testing.T) {
+		f := kfixture(t)
+		writeProc1Mounts(t, f.deps.ProcRoot,
+			"/dev/nvme0n1p1 / ext4 rw,relatime 0 0\n"+
+				"/dev/rbd0 /var/lib/k0s/kubelet/pods/pod-aaa/volumes/kubernetes.io~csi/pvc-111/mount ext4 ro,relatime 0 0\n",
+		)
+		writeProc1Mountinfo(t, f.deps.ProcRoot, baseMountinfo)
+
+		f.r.beginKmsgBatch(&f.r.kscan)
+		f.r.noteKernelFsError("EXT4-fs error (device rbd0): ext4_journal_check_start: Detected aborted journal")
+		f.r.noteKernelFsError("Remounting filesystem read-only")
+		f.r.endKmsgBatch(&f.r.kscan)
+
+		f.r.updateFSReadonlyEvidence()
+		if !f.r.deps.Store.Exists(latchdefs.LatchFSReadonly) {
+			t.Fatal("expected LatchFSReadonly when unknown-dev host error landed in same batch as CSI dev error")
+		}
+	})
 }

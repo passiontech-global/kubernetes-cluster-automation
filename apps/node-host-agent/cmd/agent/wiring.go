@@ -631,12 +631,17 @@ func (w *wiring) descriptors() []Descriptor {
 			Name:    "selffence",
 			EnvFlag: envnames.EnvSelfFenceEnabled,
 			Default: envx.ModeOff,
-			Needs:   Needs{NodeName: true},
-			Build: func(w *wiring, _ kubernetes.Interface) ([]agent.Subsystem, error) {
+			Needs:   Needs{Kube: true, PodModeOnly: true, NodeName: true},
+			Build: func(w *wiring, cs kubernetes.Interface) ([]agent.Subsystem, error) {
 				if controllerhygiene.ShouldRun(w.HostRoot) {
 					return nil, errors.New("selffence strictly forbidden on control-plane hosts")
 				}
-				cs, coord := w.optionalKubeCoord()
+				var coord *nodecoord.Coord
+				if cs != nil {
+					coord = w.coordOnce(cs)
+				} else {
+					cs, coord = w.optionalKubeCoord()
+				}
 				var clientFn func() (kubernetes.Interface, error)
 				if !w.standalone && cs == nil && w.NodeName != "" {
 					clientFn = w.csOnce

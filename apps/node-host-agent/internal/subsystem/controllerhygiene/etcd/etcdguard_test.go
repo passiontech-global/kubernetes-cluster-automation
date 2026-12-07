@@ -162,7 +162,7 @@ func (e *env) wireEtcdSeamsOnly(g *etcdGuardFake) {
 
 func etcdStatusJSON(dbSize, inUse int64) string {
 	return fmt.Sprintf(`[{"Endpoint":"https://127.0.0.1:2379",`+
-		`"Status":{"header":{"revision":1},"dbSize":%d,"dbSizeInUse":%d}}]`,
+		`"Status":{"header":{"revision":1},"dbSize":%d,"dbSizeInUse":%d,"leader":1}}]`,
 		dbSize, inUse)
 }
 

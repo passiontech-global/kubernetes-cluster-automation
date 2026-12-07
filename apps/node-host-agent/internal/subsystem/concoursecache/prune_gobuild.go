@@ -6,6 +6,7 @@ package concoursecache
 import (
 	"cmp"
 	"context"
+	"errors"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -92,7 +93,7 @@ func (p *Pruner) pruneGoBuildRoot(ctx context.Context, scRoot *os.Root, cfg Conf
 				}
 				dpath, ok, rerr := goBuildReferencedOutputBatch(batch, ip)
 				if rerr != nil {
-					if !os.IsNotExist(rerr) {
+					if !errors.Is(rerr, fs.ErrNotExist) {
 						indexReadErr = rerr
 						break
 					}
@@ -146,7 +147,7 @@ func (p *Pruner) pruneGoBuildRoot(ctx context.Context, scRoot *os.Root, cfg Conf
 				}
 				casHex, ok, rerr := gocacheAcCasIDBatch(batch, ac.path)
 				if rerr != nil {
-					if os.IsNotExist(rerr) {
+					if errors.Is(rerr, fs.ErrNotExist) {
 						continue
 					}
 					// Fail closed on EMFILE/EACCES/EIO: never unlink live ac/ entries

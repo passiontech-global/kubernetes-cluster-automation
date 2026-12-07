@@ -11,7 +11,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -158,7 +157,7 @@ func (c *KernelResourceShedCheck) evalHostPIDs(e *wdeps.CycleEnv, pids []int, pi
 	}
 }
 
-func (c *KernelResourceShedCheck) evalHostInotify(e *wdeps.CycleEnv, pids []int, pidsOK bool) shedAxisEval {
+func (c *KernelResourceShedCheck) evalHostInotify(e *wdeps.CycleEnv, _ []int, pidsOK bool) shedAxisEval {
 	if !pidsOK {
 		return shedAxisEval{axis: "inotify"}
 	}
@@ -169,69 +168,49 @@ func (c *KernelResourceShedCheck) evalHostInotify(e *wdeps.CycleEnv, pids []int,
 		return shedAxisEval{axis: "inotify"}
 	}
 
-	var nowFn func() time.Time
-	if c.d.Cfg.Seams.Host.Clock != nil {
-		nowFn = c.d.Cfg.Seams.Host.Clock.Now
-	}
-	snap := procfs.SharedFDCache(c.d.Cfg.ProcRoot, nowFn).Snapshot(inotifyFDTTL)
-	if snap == nil || !snap.ProcOK || snap.Partial {
-		snap = c.d.Proc.ScanFDs(pids)
-		if snap == nil || !snap.ProcOK || snap.Partial {
-			return shedAxisEval{axis: "inotify"}
-		}
+	scan, _, ok := scanInotifyWithDeps(c.d, e, instMax, watchMax, false)
+	if !ok {
+		return shedAxisEval{axis: "inotify"}
 	}
 
-	var allowed map[int]bool
-	if e != nil && e.PidsOnce != nil {
-		allowed = make(map[int]bool, len(pids))
-		for _, pid := range pids {
-			allowed[pid] = true
+	worstFor := func(axis string, enabled bool, limit int64, pick func(inotifyTotals) int64) shedAxisEval {
+		ev := shedAxisEval{
+			axis:      axis,
+			ok:        enabled && limit > 0,
+			hostLimit: limit,
 		}
-	}
-
-	var totalInst, totalWatch int64
-	podInst := map[string]int64{}
-	podWatch := map[string]int64{}
-	uidCache := map[int]string{}
-	for _, entry := range snap.Inotify {
-		if allowed != nil && !allowed[entry.PID] {
-			continue
+		if !ev.ok {
+			return ev
 		}
-		totalInst++
-		totalWatch += entry.Watches
-		uid, seen := uidCache[entry.PID]
-		if !seen {
-			if resolved, ok := wdeps.PodUIDForPID(c.d, entry.PID); ok {
-				uid = resolved
+		var worstRUID int64
+		var hasWorst bool
+		for ruid, tot := range scan.byRUID {
+			used := pick(tot)
+			if used <= 0 {
+				continue
 			}
-			uidCache[entry.PID] = uid
+			ratio := float64(used) / float64(limit)
+			if !hasWorst || ratio > ev.ratio {
+				hasWorst = true
+				worstRUID = ruid
+				ev.hostUsed = used
+				ev.ratio = ratio
+			}
 		}
-		if uid != "" {
-			podInst[uid]++
-			podWatch[uid] += entry.Watches
+		if hasWorst {
+			byPod := map[string]int64{}
+			for podUID, tot := range scan.byRUIDAndUID[worstRUID] {
+				if u := pick(tot); u > 0 {
+					byPod[podUID] = u
+				}
+			}
+			ev.byPodUID = byPod
 		}
+		return ev
 	}
 
-	instEval := shedAxisEval{
-		axis:      "inotify_instances",
-		ok:        okI && instMax > 0,
-		hostUsed:  totalInst,
-		hostLimit: instMax,
-		byPodUID:  podInst,
-	}
-	if instEval.ok {
-		instEval.ratio = float64(totalInst) / float64(instMax)
-	}
-	watchEval := shedAxisEval{
-		axis:      "inotify_watches",
-		ok:        okW && watchMax > 0,
-		hostUsed:  totalWatch,
-		hostLimit: watchMax,
-		byPodUID:  podWatch,
-	}
-	if watchEval.ok {
-		watchEval.ratio = float64(totalWatch) / float64(watchMax)
-	}
+	instEval := worstFor("inotify_instances", okI, instMax, instCeilAxis)
+	watchEval := worstFor("inotify_watches", okW, watchMax, watchAxis)
 
 	if watchEval.ok && (!instEval.ok || watchEval.ratio >= instEval.ratio) {
 		return watchEval

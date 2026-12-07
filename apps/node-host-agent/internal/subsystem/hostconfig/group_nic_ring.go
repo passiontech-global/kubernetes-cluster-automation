@@ -117,6 +117,9 @@ func (c *cyc) convergeNICRing() {
 			continue
 		}
 		target := wantMin
+		if hasCur && curRX > target {
+			target = curRX
+		}
 		if hasPreset && presetMax > 0 && target > presetMax {
 			target = presetMax
 		}
@@ -175,13 +178,15 @@ func (c *cyc) convergeNICRing() {
 
 func (c *cyc) nicHasActiveWorkload() bool {
 	r, ctx := c.r, c.ctx
-	if r.isActive(ctx, "k0sworker") || r.isActive(ctx, "containerd") {
+	if r.isActive(ctx, "k0sworker") || r.isActive(ctx, "k0scontroller") || r.isActive(ctx, "containerd") {
 		return true
 	}
-	if ents, err := os.ReadDir(r.hp("/var/lib/kubelet/pods")); err == nil && len(ents) > 0 {
-		return true
+	for _, podsDir := range []string{"/var/lib/kubelet/pods", "/var/lib/k0s/kubelet/pods"} {
+		if ents, err := os.ReadDir(r.hp(podsDir)); err == nil && len(ents) > 0 {
+			return true
+		}
 	}
-	if r.fileExists("/run/containerd/containerd.sock") {
+	if r.fileExists("/run/containerd/containerd.sock") || r.fileExists("/run/k0s/containerd.sock") {
 		return true
 	}
 	return false

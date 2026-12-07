@@ -42,16 +42,17 @@ type fakePGReply struct {
 }
 
 type fakePGServer struct {
-	lis       net.Listener
-	stopCh    chan struct{}
-	mu        sync.Mutex
-	appName   []string
-	queries   []string
-	conns     atomic.Int64
-	tlsConfig *tls.Config
-	requireTL bool
-	handler   func(app, sql string) fakePGReply
-	wg        sync.WaitGroup
+	lis        net.Listener
+	stopCh     chan struct{}
+	mu         sync.Mutex
+	appName    []string
+	queries    []string
+	conns      atomic.Int64
+	cancelReqs atomic.Int64
+	tlsConfig  *tls.Config
+	requireTL  bool
+	handler    func(app, sql string) fakePGReply
+	wg         sync.WaitGroup
 }
 
 func startFakePG(t *testing.T, handler func(app, sql string) fakePGReply) *fakePGServer {
@@ -138,6 +139,7 @@ func (s *fakePGServer) serveConn(c net.Conn) {
 		}
 		if code == 80877102 {
 			// CancelRequest -> server closes connection without response.
+			s.cancelReqs.Add(1)
 			return
 		}
 		if s.requireTL && !usingTLS {
@@ -1496,5 +1498,46 @@ func TestSplitSQLStatementsDoubleQuotedIdentifier(t *testing.T) {
 	}
 	if stmts[0] != `SELECT "my;weird""--/*$'ident" FROM "kine"` || stmts[1] != "SELECT 2" {
 		t.Fatalf("stmts = %q", stmts)
+	}
+}
+
+func TestWireDirectLockedScriptSendsCancelRequestOnTimeout(t *testing.T) {
+	ctx := context.Background()
+	srv := startFakePG(t, func(_, sql string) fakePGReply {
+		if strings.Contains(sql, "pg_try_advisory_lock") {
+			return fakePGReply{cols: []string{"pg_try_advisory_lock"}, rows: [][]string{{"t"}}}
+		}
+		if strings.Contains(sql, "VACUUM") {
+			return fakePGReply{tag: "VACUUM", delay: 250 * time.Millisecond}
+		}
+		return fakePGReply{tag: "OK"}
+	})
+	fr := testutil.NewFakeExec()
+	cfg := Config{
+		GuardStateDir:  t.TempDir(),
+		TextfileDir:    t.TempDir(),
+		Runtime:        "docker",
+		WireAddr:       srv.lis.Addr().String(),
+		DirectWireAddr: srv.lis.Addr().String(),
+		UseWire:        true,
+		Run:            fr.RunStdin,
+		CmdTimeout:     100 * time.Millisecond,
+		LongCmdTimeout: 60 * time.Millisecond,
+	}
+	if err := cfg.ApplyDefaults(); err != nil {
+		t.Fatal(err)
+	}
+	d, err := NewDeps(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Close)
+
+	_, used, err := d.wireDirectLockedScript(ctx, "postgres", "pw", AppNameMaint, 20260921, "VACUUM kine;")
+	if !used || err == nil {
+		t.Fatalf("expected timeout error from wireDirectLockedScript, got used=%v err=%v", used, err)
+	}
+	if got := srv.cancelReqs.Load(); got < 1 {
+		t.Fatalf("expected PostgreSQL CancelRequest on timeout, got cancelReqs=%d", got)
 	}
 }

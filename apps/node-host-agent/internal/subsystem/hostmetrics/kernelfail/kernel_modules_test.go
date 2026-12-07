@@ -158,4 +158,19 @@ func TestKernelModulesAllowlistAndBaselineDiffObserveOnly(t *testing.T) {
 			t.Fatal("expected LatchUnexpectedKernelModule on post-baseline (E) module load")
 		}
 	})
+
+	t.Run("SUB-19: allowlist normalizes hyphens to underscores", func(t *testing.T) {
+		f := kfixture(t)
+		f.deps.KernelModuleAllowlist = []string{"nvidia-uvm", "drbd-transport-tcp"}
+		r := New(f.deps)
+		modFile := filepath.Join(f.deps.ProcRoot, "modules")
+		writePrefailFile(t, modFile,
+			"nvidia_uvm 1500000 0 - Live 0xffffffffc0100000 (PO)\n"+
+				"drbd_transport_tcp 65536 0 - Live 0xffffffffc0200000 (O)\n")
+
+		r.updateKernelModules()
+		if f.deps.Store.Exists(latchdefs.LatchUnexpectedKernelModule) {
+			t.Fatal("hyphenated allowlist entry failed to match underscored /proc/modules entry")
+		}
+	})
 }

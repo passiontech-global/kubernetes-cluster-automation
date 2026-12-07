@@ -20,8 +20,12 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
@@ -41,6 +45,10 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 }
 
 func startPeerServer(t *testing.T, node, token string, healthy *atomic.Bool) *httptest.Server {
+	return startPeerServerWithClock(t, node, token, healthy, time.Now)
+}
+
+func startPeerServerWithClock(t *testing.T, node, token string, healthy *atomic.Bool, nowFn func() time.Time) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/api-health" {
@@ -54,7 +62,7 @@ func startPeerServer(t *testing.T, node, token string, healthy *atomic.Bool) *ht
 		payload, _ := json.Marshal(APIHealthResponse{
 			Node:       node,
 			APIHealthy: healthy.Load(),
-			CheckedAt:  time.Now().UTC().Format(time.RFC3339),
+			CheckedAt:  nowFn().UTC().Format(time.RFC3339),
 		})
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(payload)
@@ -172,8 +180,8 @@ func TestMinorityPartitionArmsGraceAndFences(t *testing.T) {
 	p2Up.Store(true)
 	localAPIUp.Store(false)
 
-	p1 := startPeerServer(t, "worker-2", "tok", &p1Up)
-	p2 := startPeerServer(t, "worker-3", "tok", &p2Up)
+	p1 := startPeerServerWithClock(t, "worker-2", "tok", &p1Up, clk.Now)
+	p2 := startPeerServerWithClock(t, "worker-3", "tok", &p2Up, clk.Now)
 
 	var synced, fenced atomic.Int32
 	sf, err := New(Config{
@@ -239,8 +247,8 @@ func TestControlPlaneOutageAndTotalIsolationDoNothing(t *testing.T) {
 	t.Run("control-plane outage (peers also report api_healthy=false) -> DO NOTHING", func(t *testing.T) {
 		clk := timex.NewCell(func() time.Time { return now })
 		var p1Up, p2Up atomic.Bool
-		p1 := startPeerServer(t, "worker-2", "", &p1Up)
-		p2 := startPeerServer(t, "worker-3", "", &p2Up)
+		p1 := startPeerServerWithClock(t, "worker-2", "", &p1Up, clk.Now)
+		p2 := startPeerServerWithClock(t, "worker-3", "", &p2Up, clk.Now)
 
 		var fenced atomic.Int32
 		sf, err := New(Config{
@@ -270,7 +278,8 @@ func TestControlPlaneOutageAndTotalIsolationDoNothing(t *testing.T) {
 		clk := timex.NewCell(func() time.Time { return now })
 		var p1Up atomic.Bool
 		p1Up.Store(true)
-		p1 := startPeerServer(t, "worker-2", "", &p1Up)
+		p1 := startPeerServerWithClock(t, "worker-2", "", &p1Up, clk.Now)
+		p1Alias := startPeerServerWithClock(t, "worker-2", "", &p1Up, clk.Now)
 
 		var fenced atomic.Int32
 		sf, err := New(Config{
@@ -278,8 +287,8 @@ func TestControlPlaneOutageAndTotalIsolationDoNothing(t *testing.T) {
 			NodeName: "worker-1",
 			Enabled:  true,
 			DryRun:   false,
-			// Two URLs pointing to the same node ("worker-2") must count as only 1 distinct peer!
-			Peers:          []string{p1.URL, p1.URL + "?dup=1", "http://127.0.0.1:1"},
+			// Two distinct URLs returning the same node ("worker-2") must count as only 1 distinct peer!
+			Peers:          []string{p1.URL, p1Alias.URL, "http://127.0.0.1:1"},
 			APIHealthProbe: func(context.Context) bool { return false },
 			FenceFn:        func(context.Context) error { fenced.Add(1); return nil },
 		}, prometheus.NewRegistry())
@@ -300,14 +309,22 @@ func TestControlPlaneOutageAndTotalIsolationDoNothing(t *testing.T) {
 
 func TestControlPlaneRoleStrictlyForbidden(t *testing.T) {
 	now := time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC)
+	var activeClk atomic.Pointer[timex.Cell]
+	nowFn := func() time.Time {
+		if c := activeClk.Load(); c != nil {
+			return c.Now()
+		}
+		return now
+	}
 	var p1Up, p2Up atomic.Bool
 	p1Up.Store(true)
 	p2Up.Store(true)
-	p1 := startPeerServer(t, "worker-2", "", &p1Up)
-	p2 := startPeerServer(t, "worker-3", "", &p2Up)
+	p1 := startPeerServerWithClock(t, "worker-2", "", &p1Up, nowFn)
+	p2 := startPeerServerWithClock(t, "worker-3", "", &p2Up, nowFn)
 
 	t.Run("IsControlPlane flag refuses", func(t *testing.T) {
 		clk := timex.NewCell(func() time.Time { return now })
+		activeClk.Store(clk)
 		var fenced atomic.Int32
 		sf, err := New(Config{
 			Base:           subframe.Base{HostRoot: t.TempDir(), Clock: clk},
@@ -340,6 +357,7 @@ func TestControlPlaneRoleStrictlyForbidden(t *testing.T) {
 			t.Fatal(err)
 		}
 		clk := timex.NewCell(func() time.Time { return now })
+		activeClk.Store(clk)
 		var fenced atomic.Int32
 		sf, err := New(Config{
 			Base:           subframe.Base{HostRoot: hostRoot, Clock: clk},
@@ -363,6 +381,7 @@ func TestControlPlaneRoleStrictlyForbidden(t *testing.T) {
 
 	t.Run("Node label discovered pre-partition stays sticky during outage", func(t *testing.T) {
 		clk := timex.NewCell(func() time.Time { return now })
+		activeClk.Store(clk)
 		fc := k8sfake.NewClientset(&corev1.Node{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:   "cp-3",
@@ -399,14 +418,22 @@ func TestControlPlaneRoleStrictlyForbidden(t *testing.T) {
 
 func TestMaintenanceHoldAndRecoveryAndDryRun(t *testing.T) {
 	now := time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC)
+	var activeClk atomic.Pointer[timex.Cell]
+	nowFn := func() time.Time {
+		if c := activeClk.Load(); c != nil {
+			return c.Now()
+		}
+		return now
+	}
 	var p1Up, p2Up atomic.Bool
 	p1Up.Store(true)
 	p2Up.Store(true)
-	p1 := startPeerServer(t, "worker-2", "", &p1Up)
-	p2 := startPeerServer(t, "worker-3", "", &p2Up)
+	p1 := startPeerServerWithClock(t, "worker-2", "", &p1Up, nowFn)
+	p2 := startPeerServerWithClock(t, "worker-3", "", &p2Up, nowFn)
 
 	t.Run("maintenance hold active prior to partition prevents fencing", func(t *testing.T) {
 		clk := timex.NewCell(func() time.Time { return now })
+		activeClk.Store(clk)
 		var apiUp atomic.Bool
 		apiUp.Store(true)
 		coord := &nodecoord.Coord{
@@ -452,6 +479,7 @@ func TestMaintenanceHoldAndRecoveryAndDryRun(t *testing.T) {
 
 	t.Run("API recovery during 30s grace cancels fence", func(t *testing.T) {
 		clk := timex.NewCell(func() time.Time { return now })
+		activeClk.Store(clk)
 		var apiUp atomic.Bool
 		var fenced atomic.Int32
 		sf, err := New(Config{
@@ -504,6 +532,7 @@ func TestMaintenanceHoldAndRecoveryAndDryRun(t *testing.T) {
 	t.Run("dry-run logs without calling SyncFn or FenceFn", func(t *testing.T) {
 		logs := captureLogs(t)
 		clk := timex.NewCell(func() time.Time { return now })
+		activeClk.Store(clk)
 		var synced, fenced atomic.Int32
 		sf, err := New(Config{
 			Base:           subframe.Base{HostRoot: t.TempDir(), Clock: clk},
@@ -598,4 +627,147 @@ func TestRunServesMeshEndpointAndStopsCleanly(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run did not exit after cancel")
 	}
+}
+
+func TestSelfFenceHardeningRegressions(t *testing.T) {
+	now := time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC)
+
+	t.Run("SUB-01: nil client and probe refuses to arm or fence", func(t *testing.T) {
+		clk := timex.NewCell(func() time.Time { return now })
+		var p1Up, p2Up atomic.Bool
+		p1Up.Store(true)
+		p2Up.Store(true)
+		p1 := startPeerServerWithClock(t, "worker-2", "", &p1Up, clk.Now)
+		p2 := startPeerServerWithClock(t, "worker-3", "", &p2Up, clk.Now)
+
+		var fenced atomic.Int32
+		sf, err := New(Config{
+			Base:     subframe.Base{HostRoot: t.TempDir(), Clock: clk},
+			NodeName: "worker-1",
+			Enabled:  true,
+			DryRun:   false,
+			Peers:    []string{p1.URL, p2.URL},
+			FenceFn:  func(context.Context) error { fenced.Add(1); return nil },
+		}, prometheus.NewRegistry())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sf.Cycle(context.Background())
+		clk.Set(func() time.Time { return now.Add(3 * time.Minute) })
+		sf.Cycle(context.Background())
+		clk.Set(func() time.Time { return now.Add(5 * time.Minute) })
+		sf.Cycle(context.Background())
+		if !sf.armedSince.IsZero() || fenced.Load() != 0 {
+			t.Fatalf("expected no arm/fence with nil client+probe, armed=%v fenced=%d", sf.armedSince, fenced.Load())
+		}
+	})
+
+	t.Run("SUB-01: 401/403/404 from apiserver count as reachable", func(t *testing.T) {
+		for _, status := range []struct {
+			name string
+			err  error
+		}{
+			{"401", apierrors.NewUnauthorized("expired token")},
+			{"403", apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, "worker-1", errors.New("rbac"))},
+			{"404", apierrors.NewNotFound(schema.GroupResource{Resource: "nodes"}, "worker-1")},
+		} {
+			fc := k8sfake.NewClientset()
+			fc.PrependReactor("get", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, status.err
+			})
+			sf, err := New(Config{
+				Base:     subframe.Base{HostRoot: t.TempDir()},
+				Client:   fc,
+				NodeName: "worker-1",
+				Enabled:  true,
+			}, prometheus.NewRegistry())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !sf.probeLocalAPI(context.Background()) {
+				t.Fatalf("expected %s response to count as API-reachable", status.name)
+			}
+		}
+	})
+
+	t.Run("SUB-02: syncHost timeout proceeds to fence", func(t *testing.T) {
+		clk := timex.NewCell(func() time.Time { return now })
+		var p1Up, p2Up atomic.Bool
+		p1Up.Store(true)
+		p2Up.Store(true)
+		p1 := startPeerServerWithClock(t, "worker-2", "", &p1Up, clk.Now)
+		p2 := startPeerServerWithClock(t, "worker-3", "", &p2Up, clk.Now)
+
+		unblockSync := make(chan struct{})
+		t.Cleanup(func() { close(unblockSync) })
+		var fenced atomic.Int32
+		sf, err := New(Config{
+			Base:           subframe.Base{HostRoot: t.TempDir(), Clock: clk},
+			NodeName:       "worker-1",
+			Enabled:        true,
+			DryRun:         false,
+			Peers:          []string{p1.URL, p2.URL},
+			APIHealthProbe: func(context.Context) bool { return false },
+			SyncFn:         func() { <-unblockSync },
+			FenceFn:        func(context.Context) error { fenced.Add(1); return nil },
+			syncTimeout:    20 * time.Millisecond,
+		}, prometheus.NewRegistry())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sf.Cycle(context.Background())
+		clk.Set(func() time.Time { return now.Add(90 * time.Second) })
+		sf.Cycle(context.Background())
+		clk.Set(func() time.Time { return now.Add(125 * time.Second) })
+		sf.Cycle(context.Background())
+		if fenced.Load() != 1 {
+			t.Fatalf("expected fence even when syncHost hung, fenced=%d", fenced.Load())
+		}
+	})
+
+	t.Run("SUB-03: peer URL normalization, empty node, stale CheckedAt, and redirect rejection", func(t *testing.T) {
+		for _, bad := range []string{
+			"http://user:pass@10.0.0.1:9118",
+			"http://10.0.0.1:9118/extra",
+			"http://10.0.0.1:9118?dup=1",
+			"http://10.0.0.1:9118#frag",
+		} {
+			if _, err := normalizePeers([]string{bad}); err == nil {
+				t.Fatalf("expected normalizePeers to reject %q", bad)
+			}
+		}
+		norm, err := normalizePeers([]string{"HTTP://HOST-A.LOCAL:9118/", "http://host-a.local:9118"})
+		if err != nil || len(norm) != 1 || norm[0] != "http://host-a.local:9118" {
+			t.Fatalf("normalizePeers host lowercase/dedup = (%v, %v)", norm, err)
+		}
+
+		// Empty node, stale CheckedAt, and HTTP 302 redirect all rejected.
+		emptyNodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprintf(w, `{"node":"","api_healthy":true,"checked_at":%q}`, now.Format(time.RFC3339))
+		}))
+		defer emptyNodeSrv.Close()
+		staleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprintf(w, `{"node":"worker-stale","api_healthy":true,"checked_at":%q}`, now.Add(-5*time.Minute).Format(time.RFC3339))
+		}))
+		defer staleSrv.Close()
+		redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://127.0.0.1:1/steal", http.StatusFound)
+		}))
+		defer redirSrv.Close()
+
+		sf, err := New(Config{
+			Base:           subframe.Base{HostRoot: t.TempDir(), Clock: timex.NewCell(func() time.Time { return now })},
+			NodeName:       "worker-1",
+			Enabled:        true,
+			Peers:          []string{emptyNodeSrv.URL, staleSrv.URL, redirSrv.URL},
+			APIHealthProbe: func(context.Context) bool { return false },
+		}, prometheus.NewRegistry())
+		if err != nil {
+			t.Fatal(err)
+		}
+		healthy, responded := sf.queryPeerQuorum(context.Background())
+		if healthy != 0 || responded != 0 {
+			t.Fatalf("expected 0/0 valid peers, got healthy=%d responded=%d", healthy, responded)
+		}
+	})
 }

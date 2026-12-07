@@ -68,9 +68,12 @@ func signalContainerdSIGUSR1(d *wdeps.Deps) string {
 	if pid <= 0 {
 		return "containerd pid not found in procfs"
 	}
-	_, startTime, ok := d.Proc.Identity(pid)
+	comm, startTime, ok := d.Proc.Identity(pid)
 	if !ok {
 		return fmt.Sprintf("pid=%d status=stat_unreadable", pid)
+	}
+	if comm != "containerd" {
+		return fmt.Sprintf("pid=%d status=comm_mismatch (%s)", pid, comm)
 	}
 	dumpPath := fmt.Sprintf("/tmp/containerd.%d.stacks.log", pid)
 	if err := d.KillPIDVerified(pid, syscall.SIGUSR1, "containerd", startTime); err != nil {
@@ -88,20 +91,37 @@ func signalContainerdSIGUSR1(d *wdeps.Deps) string {
 }
 
 func findContainerdPID(d *wdeps.Deps) int {
-	if pid := d.Proc.FindByComm("containerd"); pid > 0 {
-		return pid
-	}
 	pids, err := d.Proc.PIDs()
 	if err != nil {
 		return 0
 	}
 	slices.Sort(pids)
+	fallback := 0
 	for _, pid := range pids {
-		if st, ok := d.Proc.Stat(pid); ok && st.HasComm && st.Comm == "containerd" {
+		st, ok := d.Proc.Stat(pid)
+		if !ok || !st.HasComm || st.Comm != "containerd" {
+			continue
+		}
+		ruid, euid, uerr := d.Proc.StatusUIDs(pid)
+		if uerr != nil || ruid != 0 || euid != 0 {
+			continue
+		}
+		cg, cerr := os.ReadFile(d.Proc.File(pid, "cgroup"))
+		if cerr != nil {
+			continue
+		}
+		cgStr := string(cg)
+		if strings.Contains(cgStr, "kubepods") {
+			continue
+		}
+		if strings.Contains(cgStr, "k0sworker.service") || strings.Contains(cgStr, "containerd.service") {
 			return pid
 		}
+		if fallback == 0 {
+			fallback = pid
+		}
 	}
-	return 0
+	return fallback
 }
 
 func captureDmesgTail(ctx context.Context, d *wdeps.Deps, maxLines int) string {

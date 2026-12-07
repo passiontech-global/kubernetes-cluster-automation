@@ -436,6 +436,8 @@ type etcdStatusInfo struct {
 	// a *uint64 would decode nil and hide leader loss.
 	leader    uint64
 	isLearner bool
+	revision  int64
+	raftIndex uint64
 }
 
 // etcdStatus fetches `endpoint status -w json` and returns the member ID +
@@ -455,6 +457,8 @@ func (c *GuardCheck) etcdStatus(ctx context.Context) (etcdStatusInfo, error) {
 		dbUse:     st.DBSizeInUse,
 		leader:    st.Leader,
 		isLearner: st.IsLearner,
+		revision:  st.Revision,
+		raftIndex: st.RaftIndex,
 	}, nil
 }
 

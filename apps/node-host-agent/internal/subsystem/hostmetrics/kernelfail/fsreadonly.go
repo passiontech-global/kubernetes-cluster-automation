@@ -118,6 +118,23 @@ var hostKubeletMountPoints = map[string]bool{
 	"/var/lib/kubelet/pods":     true,
 }
 
+// isCSIStagingGlobalMount reports whether mp matches kubelet's CSI staging
+// globalmount path (<kubelet-dir>/plugins/kubernetes.io/csi/<driver>/<vol-hash>/globalmount).
+func isCSIStagingGlobalMount(mp string) bool {
+	cleaned := strings.TrimSuffix(mp, "/")
+	parts := strings.Split(cleaned, "/")
+	n := len(parts)
+	if n < 6 {
+		return false
+	}
+	if parts[n-1] != "globalmount" || parts[n-4] != "csi" || parts[n-5] != "kubernetes.io" || parts[n-6] != "plugins" {
+		return false
+	}
+	driver, volHash := parts[n-3], parts[n-2]
+	return driver != "" && driver != "." && driver != ".." &&
+		volHash != "" && volHash != "." && volHash != ".."
+}
+
 // parseCSIPodVolumeMount extracts (podUID, pvName) from
 // <kubelet-dir>/pods/<pod-uid>/volumes/kubernetes.io~csi/<pv-name>/mount.
 func parseCSIPodVolumeMount(mp string) (podUID, pv string, ok bool) {
@@ -409,16 +426,19 @@ func (r *Runner) correlateFSErrorDevsWithMountinfo(devs []string, scan roMountSc
 	var csiVols []CSIVolumeReadonly
 	seenVol := map[string]bool{}
 	for _, dev := range devs {
-		matched := 0
+		matchedPodCSI := 0
 		for _, ent := range entries {
 			if !r.mountinfoSourceMatchesDev(ent.source, dev) {
 				continue
 			}
-			matched++
 			podUID, pv, isCSI := parseCSIPodVolumeMount(ent.mountPoint)
 			if !isCSI {
+				if isCSIStagingGlobalMount(ent.mountPoint) {
+					continue
+				}
 				return false, nil
 			}
+			matchedPodCSI++
 			allCSIPVs[pv] = true
 			if len(allCSIPVs) >= csiVolumeROMaxDistinct {
 				return false, nil
@@ -434,7 +454,7 @@ func (r *Runner) correlateFSErrorDevsWithMountinfo(devs []string, scan roMountSc
 				})
 			}
 		}
-		if matched == 0 {
+		if matchedPodCSI == 0 {
 			return false, nil
 		}
 	}

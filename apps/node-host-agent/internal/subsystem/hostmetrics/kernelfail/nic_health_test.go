@@ -447,6 +447,11 @@ func TestNICHealthSoftnetAndEthtoolRingTelemetry(t *testing.T) {
 		!strings.Contains(s, "node_host_agent_nic_ring_drops_delta{iface=\"eth0\"} 20") {
 		t.Fatalf("unexpected nic telemetry prom:\n%s", s)
 	}
+	if strings.Contains(s, "# HELP node_host_agent_nic_rx_missed_errors{") ||
+		strings.Contains(s, "# TYPE node_host_agent_nic_rx_missed_errors{") ||
+		!strings.Contains(s, "# HELP node_host_agent_nic_rx_missed_errors ") {
+		t.Fatalf("invalid HELP/TYPE header with label set in prom:\n%s", s)
+	}
 
 	// Softnet dropped surge >= 100 for 3 ticks feeds NetstackDropPressure.
 	for i := 0; i < 4; i++ {
@@ -457,5 +462,36 @@ func TestNICHealthSoftnetAndEthtoolRingTelemetry(t *testing.T) {
 	}
 	if !f.r.deps.Store.Exists(latchdefs.LatchNetstackDropPressure) {
 		t.Fatal("expected LatchNetstackDropPressure on softnet_stat drop surge")
+	}
+}
+
+func TestNICRingDropsSkipsMixedSourceAndMissingBaseline(t *testing.T) {
+	f := kfixture(t)
+	nf := seedNICFixture(t, f)
+	nf.setCounters(t, 1, 0, 0)
+
+	// Sysfs fallback has historical rx_missed_errors=0 while ethtool reports rx_no_buffer_count=50.
+	// T0: ethtool fails -> sysfs fallback (0, source=sysfs).
+	// T1 (+5m): ethtool succeeds (0 + 50, source=ethtool) -> must NOT fabricate +50 delta!
+	sysMissed := filepath.Join(f.r.deps.SysClassNetDir, "eth0", "statistics", "rx_missed_errors")
+	writePrefailFile(t, sysMissed, "0\n")
+
+	var ethtoolOK bool
+	f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
+		if len(argv) == 3 && argv[0] == "ethtool" && argv[1] == "-S" {
+			if !ethtoolOK {
+				return "", fmt.Errorf("transient ethtool timeout")
+			}
+			return "NIC statistics:\n     rx_missed_errors: 0\n     rx_no_buffer_count: 50\n", nil
+		}
+		return "", nil
+	}
+
+	f.r.updateNICHealth()
+	nf.now = nf.now.Add(5 * time.Minute)
+	ethtoolOK = true
+	f.r.updateNICHealth()
+	if f.r.deps.Store.Exists(latchdefs.LatchHostNetworkProblems) {
+		t.Fatal("mixed sysfs->ethtool ring drop baseline falsely latched HostNetworkProblems")
 	}
 }

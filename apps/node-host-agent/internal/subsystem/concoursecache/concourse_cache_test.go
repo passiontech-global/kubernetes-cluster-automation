@@ -1759,6 +1759,64 @@ func TestTrashCrossDeviceGuardRefusesMismatch(t *testing.T) {
 	_ = fs.ErrNotExist
 }
 
+func TestSUB07AndSUB08Regressions(t *testing.T) {
+	t.Run("SUB-07: wrapped ENOENT from openNoFollowFile matches fs.ErrNotExist", func(t *testing.T) {
+		dir := t.TempDir()
+		root, err := openDirRootNoSymlink(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = root.Close() }()
+		batch := newDirFDBatch(root, 4)
+		defer batch.close()
+		_, _, rerr := goBuildReferencedOutputBatch(batch, "missing-index-a")
+		if !errors.Is(rerr, fs.ErrNotExist) {
+			t.Fatalf("expected wrapped fs.ErrNotExist, got %v", rerr)
+		}
+	})
+
+	t.Run("SUB-08: unreadable dir in trash fails closed without RemoveAll", func(t *testing.T) {
+		ccNoPerms(t)
+		dir := t.TempDir()
+		trashDir := filepath.Join(dir, ".trash-unreadable")
+		subDir := filepath.Join(trashDir, "locked", "inner")
+		keepFile := filepath.Join(subDir, "keep.txt")
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(keepFile, []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Join(trashDir, "locked"), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(filepath.Join(trashDir, "locked"), 0o755) })
+
+		pvcRoot, err := openDirRootNoSymlink(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = pvcRoot.Close() }()
+		trashRoot, err := openSubRootNoSymlink(pvcRoot, ".trash-unreadable")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = trashRoot.Close() }()
+		pvcDev, ok := rootDevID(pvcRoot)
+		if !ok {
+			t.Fatal("rootDevID failed")
+		}
+		var freed atomic.Int64
+		if err := removeTrashTreeGentle(context.Background(), pvcRoot, trashRoot, ".trash-unreadable", pvcDev, &freed); err == nil {
+			t.Fatal("expected removeTrashTreeGentle to fail closed on unreadable subdir")
+		}
+		_ = os.Chmod(filepath.Join(trashDir, "locked"), 0o755)
+		if _, serr := os.Stat(keepFile); serr != nil {
+			t.Fatalf("keep.txt was deleted despite unreadable subdir: %v", serr)
+		}
+	})
+}
+
 func TestCasPkgLockRejectsReplacedInode(t *testing.T) {
 	// M-23: withCasPkgExLock detects when lockName was unlinked/recreated
 	// before Flock completed and refuses to invoke fn.

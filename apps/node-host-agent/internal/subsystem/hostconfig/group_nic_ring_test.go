@@ -109,4 +109,48 @@ func TestNICRingSizingGuardSkipsVirtualAndActivePods(t *testing.T) {
 			t.Fatalf("expected capped ethtool -G rx 1024, got calls: %v", sr.Calls())
 		}
 	})
+
+	t.Run("SUB-11 & SUB-15: k0scontroller/k0s sockets prevent live flap and boot unit never shrinks larger ring", func(t *testing.T) {
+		vars := writeVarsDir(t, "")
+		sr := newScripted(map[string]string{
+			"systemctl is-active k0scontroller": "active\n",
+			"ethtool -g eth0":                   "Ring parameters for eth0:\nPre-set maximums:\nRX:\t\t8192\nCurrent hardware settings:\nRX:\t\t4096\n",
+		}, map[string]bool{
+			"systemctl is-active k0sworker":  true,
+			"systemctl is-active containerd": true,
+		})
+		r, err := New(Config{
+			NodeName:           "ctl-01",
+			HostRoot:           t.TempDir(),
+			VarsDir:            vars,
+			Runner:             sr,
+			NICRingTuneEnabled: true,
+			NICRingRxMin:       2048,
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedNetIface(t, r, "eth0", true)
+		c := loadCyc(t, r, vars, "ctl-01")
+		c.convergeNICRing()
+
+		if calls := sr.CallsMatching("ethtool -G"); len(calls) != 0 {
+			t.Fatalf("live ethtool -G must not run on active k0scontroller: %v", calls)
+		}
+		unit := hostRead(t, r, nicRingUnitPath)
+		if !strings.Contains(unit, "ExecStart=-/usr/sbin/ethtool -G eth0 rx 4096") {
+			t.Fatalf("boot unit shrunk curRX=4096 below current size:\n%s", unit)
+		}
+
+		// Also verify /run/k0s/containerd.sock alone guards live ethtool -G.
+		if err := os.MkdirAll(filepath.Dir(r.hp("/run/k0s/containerd.sock")), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(r.hp("/run/k0s/containerd.sock"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !c.nicHasActiveWorkload() {
+			t.Fatal("expected /run/k0s/containerd.sock to trigger nicHasActiveWorkload")
+		}
+	})
 }

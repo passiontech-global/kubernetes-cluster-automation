@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -41,9 +43,17 @@ func TestPreRestartCapturesSIGUSR1AndDmesgTailOnEscalation(t *testing.T) {
 	e.H.Cfg.NodeName = "worker-01"
 	e.H.Cfg.Escalate = esc
 
-	// Seed a running containerd PID under ProcDir.
+	// Seed a running host containerd PID under ProcDir (root UID, non-kubepods cgroup)
+	// plus a lower-PID containerized containerd that must be ignored.
+	const fakePodCtrPID = 1010
+	e.MkStatProc(t, fakePodCtrPID, "containerd", "S", "")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, strconv.Itoa(fakePodCtrPID), "status"), "Name:\tcontainerd\nUid:\t0\t0\t0\t0\n")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, strconv.Itoa(fakePodCtrPID), "cgroup"), "0::/kubepods.slice/kubepods-burstable.slice/pod1/cri-containerd-1.scope\n")
+
 	const ctrPID = 4242
 	e.MkStatProc(t, ctrPID, "containerd", "S", "")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, strconv.Itoa(ctrPID), "status"), "Name:\tcontainerd\nUid:\t0\t0\t0\t0\n")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, strconv.Itoa(ctrPID), "cgroup"), "0::/system.slice/k0sworker.service\n")
 
 	// Seed 45 dmesg lines; capture must keep only the bounded last-30-line tail.
 	var dmesgLines []string
@@ -112,6 +122,8 @@ func TestPreRestartCaptureFailureNeverBlocksRestart(t *testing.T) {
 		return origKill(pid, sig)
 	}
 	e.MkStatProc(t, 4242, "containerd", "S", "")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "4242", "status"), "Name:\tcontainerd\nUid:\t0\t0\t0\t0\n")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "4242", "cgroup"), "0::/system.slice/k0sworker.service\n")
 	e.SockErrs[e.H.Cfg.CtrSocket] = errors.New("socket timeout")
 
 	chk := wdepstest.Check[*kubelet.CtrsockCheck](e.H, wdeps.CheckCtrSock)
@@ -120,5 +132,29 @@ func TestPreRestartCaptureFailureNeverBlocksRestart(t *testing.T) {
 
 	if !e.SDRan("restart k0sworker.service") {
 		t.Fatalf("capture failure must NEVER block emergency k0sworker restart; sd cmds=%v", e.SDCmds)
+	}
+}
+
+func TestSIGUSR1SkipsNonRootAndKubepodsContainerd(t *testing.T) {
+	e := fixture(t)
+	e.H.Cfg.NodeName = "worker-01"
+	// Non-root containerd on host cgroup -> must NOT be signaled.
+	e.MkStatProc(t, 1001, "containerd", "S", "")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "1001", "status"), "Name:\tcontainerd\nUid:\t1000\t1000\t1000\t1000\n")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "1001", "cgroup"), "0::/user.slice\n")
+	// Root containerd inside kubepods -> must NOT be signaled.
+	e.MkStatProc(t, 1002, "containerd", "S", "")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "1002", "status"), "Name:\tcontainerd\nUid:\t0\t0\t0\t0\n")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "1002", "cgroup"), "0::/kubepods.slice/pod-xyz/cri-containerd-abc.scope\n")
+
+	e.SockErrs[e.H.Cfg.CtrSocket] = errors.New("socket timeout")
+	chk := wdepstest.Check[*kubelet.CtrsockCheck](e.H, wdeps.CheckCtrSock)
+	chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+	chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+
+	for _, k := range e.Kills {
+		if k.Sig == syscall.SIGUSR1 {
+			t.Fatalf("unexpected SIGUSR1 sent to non-host containerd pid=%d", k.PID)
+		}
 	}
 }

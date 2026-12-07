@@ -315,9 +315,18 @@ func (d *Deps) wireDirectLockedScript(ctx context.Context, user, pass, appName s
 	cctx, cancel := context.WithTimeout(ctx, d.Cfg.LongCmdTimeout)
 	defer cancel()
 
+	var cancelSent bool
+	cancelOnce := func() {
+		if !cancelSent && cctx.Err() != nil {
+			cancelSent = true
+			cancelTimedOutPGXConn(cctx, conn)
+		}
+	}
+
 	stmtMS, lockMS := d.maintTimeoutsMS()
 	setSQL := fmt.Sprintf("SET statement_timeout = '%d'; SET lock_timeout = '%d';", stmtMS, lockMS)
 	if _, serr := conn.PgConn().Exec(cctx, setSQL).ReadAll(); serr != nil {
+		cancelOnce()
 		if ctx.Err() != nil && !isWireQueryServerErr(serr) {
 			return "", true, ctx.Err()
 		}
@@ -326,6 +335,7 @@ func (d *Deps) wireDirectLockedScript(ctx context.Context, user, pass, appName s
 
 	lres, lerr := conn.PgConn().Exec(cctx, fmt.Sprintf("SELECT pg_try_advisory_lock(%d)", lockID)).ReadAll()
 	if lerr != nil {
+		cancelOnce()
 		if ctx.Err() != nil && !isWireQueryServerErr(lerr) {
 			return "", true, ctx.Err()
 		}
@@ -335,6 +345,10 @@ func (d *Deps) wireDirectLockedScript(ctx context.Context, user, pass, appName s
 		return LockBusyMarker + "\n", true, nil
 	}
 	defer func() {
+		if cctx.Err() != nil {
+			cancelOnce()
+			return
+		}
 		uctx, ucancel := context.WithTimeout(context.WithoutCancel(ctx), d.Cfg.CmdTimeout)
 		defer ucancel()
 		_, _ = conn.PgConn().Exec(uctx, fmt.Sprintf("SELECT pg_advisory_unlock(%d)", lockID)).ReadAll()
@@ -343,15 +357,26 @@ func (d *Deps) wireDirectLockedScript(ctx context.Context, user, pass, appName s
 	var out strings.Builder
 	for _, stmt := range splitSQLStatements(body) {
 		if err := cctx.Err(); err != nil {
+			cancelOnce()
 			return out.String(), true, err
 		}
 		results, serr := conn.PgConn().Exec(cctx, stmt).ReadAll()
 		if serr != nil {
+			cancelOnce()
 			return out.String(), true, serr
 		}
 		out.WriteString(formatPGResults(results))
 	}
 	return out.String(), true, nil
+}
+
+func cancelTimedOutPGXConn(cctx context.Context, conn *pgx.Conn) {
+	if cctx.Err() == nil || conn == nil {
+		return
+	}
+	cancelCtx, cancel := context.WithTimeout(context.Background(), pgWireDialTimeout)
+	defer cancel()
+	_ = conn.PgConn().CancelRequest(cancelCtx)
 }
 
 // wireHoldAdvisoryLock holds Cfg.AdvisoryLockID on a dedicated direct pgx.Conn

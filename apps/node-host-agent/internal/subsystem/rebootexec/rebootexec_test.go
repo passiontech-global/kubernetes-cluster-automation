@@ -68,11 +68,19 @@ func baseNode(name, nonce, bootID, lock string) *corev1.Node {
 	}
 }
 
-func baseLease(holder string, renew time.Time, durSec int32) *coordinationv1.Lease {
+func baseLease(holder string, renew time.Time, durSec int32, nonce ...string) *coordinationv1.Lease {
+	var annos map[string]string
+	if len(nonce) > 0 && nonce[0] != "" {
+		annos = map[string]string{
+			AnnoRebootState: LeaseStateRebooting,
+			AnnoRebootNonce: nonce[0],
+		}
+	}
 	return &coordinationv1.Lease{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: DefaultLeaseNamespace,
-			Name:      DefaultLeaseName,
+			Namespace:   DefaultLeaseNamespace,
+			Name:        DefaultLeaseName,
+			Annotations: annos,
 		},
 		Spec: coordinationv1.LeaseSpec{
 			HolderIdentity:       strPtr(holder),
@@ -153,7 +161,7 @@ func TestRebootExecHappyPathAndDuplicateNonceReplay(t *testing.T) {
 	procRoot := setupProcBootID(t, "boot-uuid-1")
 	fc := k8sfake.NewClientset(
 		baseNode("worker-1", "nonce-101", "boot-uuid-1", "worker-1"),
-		baseLease("worker-1", now.Add(-10*time.Second), 60),
+		baseLease("worker-1", now.Add(-10*time.Second), 60, "nonce-101"),
 	)
 	ex, calls, _ := newTestExecutor(t, fc, now, procRoot)
 
@@ -310,7 +318,7 @@ func TestRebootExecControlPlaneGuard(t *testing.T) {
 	t.Run("AllowCP=true permits control-plane reboot", func(t *testing.T) {
 		node := baseNode("worker-1", "nonce-cp-3", "boot-uuid-1", "true")
 		node.Labels = map[string]string{"node-role.kubernetes.io/control-plane": ""}
-		fc := k8sfake.NewClientset(node, baseLease("worker-1", now, 60))
+		fc := k8sfake.NewClientset(node, baseLease("worker-1", now, 60, "nonce-cp-3"))
 		ex, calls, _ := newTestExecutor(t, fc, now, procRoot)
 		ex.cfg.AllowCP = true
 		ex.Cycle(context.Background())
@@ -360,7 +368,7 @@ func TestRebootExecDryRunAndIncompleteAndMissingOr403Lease(t *testing.T) {
 		logs := captureLogger(t)
 		fc := k8sfake.NewClientset(
 			baseNode("worker-1", "nonce-dry", "boot-uuid-1", "true"),
-			baseLease("worker-1", now, 60),
+			baseLease("worker-1", now, 60, "nonce-dry"),
 		)
 		ex, calls, _ := newTestExecutor(t, fc, now, procRoot)
 		ex.cfg.DryRun = true
@@ -437,6 +445,31 @@ func TestRebootExecDryRunAndIncompleteAndMissingOr403Lease(t *testing.T) {
 		ex.Run(ctx)
 		if len(*calls) != 0 {
 			t.Fatalf("disabled executor ran reboot: %v", *calls)
+		}
+	})
+
+	t.Run("SUB-16: Lease without REBOOTING state or matching nonce is refused", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			annos map[string]string
+		}{
+			{"missing_annotations", nil},
+			{"draining_state", map[string]string{AnnoRebootState: "DRAINING", AnnoRebootNonce: "nonce-sub16"}},
+			{"stale_nonce", map[string]string{AnnoRebootState: LeaseStateRebooting, AnnoRebootNonce: "nonce-old"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				lease := baseLease("worker-1", now, 60)
+				lease.Annotations = tc.annos
+				fc := k8sfake.NewClientset(
+					baseNode("worker-1", "nonce-sub16", "boot-uuid-1", "true"),
+					lease,
+				)
+				ex, calls, _ := newTestExecutor(t, fc, now, procRoot)
+				ex.Cycle(context.Background())
+				if len(*calls) != 0 {
+					t.Fatalf("expected refusal on %s, got %v", tc.name, *calls)
+				}
+			})
 		}
 	})
 }

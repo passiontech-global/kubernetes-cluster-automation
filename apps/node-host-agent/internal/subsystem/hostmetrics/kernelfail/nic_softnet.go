@@ -60,9 +60,17 @@ func readSoftnetStat(procRoot string) (dropped, timeSqueeze uint64, ok bool) {
 	return dropped, timeSqueeze, parsedAny
 }
 
+type nicRingSource uint8
+
+const (
+	nicRingSourceNone nicRingSource = iota
+	nicRingSourceSysfs
+	nicRingSourceEthtool
+)
+
 // readNICRingDrops reads rx_missed_errors and rx_no_buffer_count via `ethtool -S <iface>`
 // with a fallback to sysfs statistics/rx_missed_errors when present.
-func readNICRingDrops(runHostCmd func(context.Context, ...string) (string, error), sysClassNetDir, iface string) (rxMissed, rxNoBuf uint64, ok bool) {
+func readNICRingDrops(runHostCmd func(context.Context, ...string) (string, error), sysClassNetDir, iface string) (rxMissed, rxNoBuf uint64, src nicRingSource) {
 	if runHostCmd != nil && iface != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), ethtoolRingTelemetryTimeout)
 		out, err := runHostCmd(ctx, "ethtool", "-S", iface)
@@ -88,7 +96,7 @@ func readNICRingDrops(runHostCmd func(context.Context, ...string) (string, error
 				}
 			}
 			if sawKey {
-				return rxMissed, rxNoBuf, true
+				return rxMissed, rxNoBuf, nicRingSourceEthtool
 			}
 		}
 	}
@@ -96,9 +104,9 @@ func readNICRingDrops(runHostCmd func(context.Context, ...string) (string, error
 		sysClassNetDir = defaultSysClassNetDir
 	}
 	if v, ok := fsx.ReadUintFile(filepath.Join(sysClassNetDir, iface, "statistics", "rx_missed_errors")); ok {
-		return v, 0, true
+		return v, 0, nicRingSourceSysfs
 	}
-	return 0, 0, false
+	return 0, 0, nicRingSourceNone
 }
 
 func (r *Runner) writeNICTelemetryProm(
@@ -114,14 +122,15 @@ func (r *Runner) writeNICTelemetryProm(
 	}
 	var b promfile.Builder
 	lbl := promfile.EscapeLabelValue(iface)
+	ifaceLabel := `iface="` + lbl + `"`
 	if ringOK {
-		b.Gauge("node_host_agent_nic_rx_missed_errors{iface=\""+lbl+"\"}",
-			"NIC rx_missed_errors counter from ethtool -S or sysfs.", float64(rxMissed))
-		b.Gauge("node_host_agent_nic_rx_no_buffer_count{iface=\""+lbl+"\"}",
-			"NIC rx_no_buffer_count counter from ethtool -S.", float64(rxNoBuf))
+		b.GaugeLabels("node_host_agent_nic_rx_missed_errors",
+			"NIC rx_missed_errors counter from ethtool -S or sysfs.", ifaceLabel, float64(rxMissed))
+		b.GaugeLabels("node_host_agent_nic_rx_no_buffer_count",
+			"NIC rx_no_buffer_count counter from ethtool -S.", ifaceLabel, float64(rxNoBuf))
 		if hasRingDelta {
-			b.Gauge("node_host_agent_nic_ring_drops_delta{iface=\""+lbl+"\"}",
-				"Per-tick NIC RX ring drop delta (rx_missed_errors + rx_no_buffer_count).", float64(ringDelta))
+			b.GaugeLabels("node_host_agent_nic_ring_drops_delta",
+				"Per-tick NIC RX ring drop delta (rx_missed_errors + rx_no_buffer_count).", ifaceLabel, float64(ringDelta))
 		}
 	}
 	if hasSoftnetDelta {

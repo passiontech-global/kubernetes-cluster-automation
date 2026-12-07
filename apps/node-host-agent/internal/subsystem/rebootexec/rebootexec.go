@@ -36,6 +36,9 @@ const (
 	AnnoRebootRequestNonce     = "passiontech.dev/reboot-request-nonce"
 	AnnoRebootRequestBootID    = "passiontech.dev/reboot-request-boot-id"
 	AnnoRebootOrchestratorLock = "passiontech.dev/reboot-orchestrator-lock"
+	AnnoRebootState            = "passiontech.dev/reboot-state"
+	AnnoRebootNonce            = "passiontech.dev/reboot-nonce"
+	LeaseStateRebooting        = "REBOOTING"
 
 	DefaultLeaseNamespace = "node-ops"
 	DefaultLeaseName      = "node-reboot-orchestrator"
@@ -224,6 +227,14 @@ func (e *Executor) Cycle(ctx context.Context) {
 	if !leaseUnexpired(lease, now) {
 		log.Warn("rebootexec: refusing reboot — singleton Lease expired or untimestamped",
 			"node", e.cfg.NodeName, "nonce", nonce, "holder", holder)
+		e.attempts.WithLabelValues("refused_lease").Inc()
+		return
+	}
+	leaseState := strings.TrimSpace(lease.Annotations[AnnoRebootState])
+	leaseNonce := strings.TrimSpace(lease.Annotations[AnnoRebootNonce])
+	if leaseState != LeaseStateRebooting || leaseNonce != nonce {
+		log.Warn("rebootexec: refusing reboot — Lease state/nonce mismatch",
+			"node", e.cfg.NodeName, "nonce", nonce, "leaseState", leaseState, "leaseNonce", leaseNonce)
 		e.attempts.WithLabelValues("refused_lease").Inc()
 		return
 	}

@@ -94,7 +94,9 @@ func (r *Runner) noteKernelFsError(msg string) {
 	dev := extractFSErrorDevice(msg)
 	if r.kscan.batch != nil {
 		r.kscan.batch.fsError = detail
-		if dev != "" && !slices.Contains(r.kscan.batch.fsErrorDevs, dev) {
+		if dev == "" {
+			r.kscan.batch.fsErrorUnknownDev = true
+		} else if !slices.Contains(r.kscan.batch.fsErrorDevs, dev) {
 			r.kscan.batch.fsErrorDevs = append(r.kscan.batch.fsErrorDevs, dev)
 		}
 		return
