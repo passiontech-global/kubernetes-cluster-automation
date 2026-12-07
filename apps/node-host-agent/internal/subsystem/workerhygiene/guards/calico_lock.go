@@ -134,16 +134,6 @@ func (c *CalicoCheck) tryRestartCalicoPod(ctx context.Context, e *wdeps.CycleEnv
 		return false
 	}
 
-	// Only spend local cooldown + breaker after peer readiness & Lease CAS succeed,
-	// so peer deferrals never burn this node's local restart budget.
-	c.d.State.RateSpend("last-calico-restart")
-	c.recordBreakerEpoch(now)
-	c.d.StampPodHealed(ctx, felix.Namespace, felix.Name)
-
-	c.d.State.AppendLog(fmt.Sprintf(
-		"ACTION: calico-hygiene deleted pod %s/%s - %s",
-		felix.Namespace, felix.Name, opts.actionReason))
-
 	deleteOpts := kubeutil.UIDDeleteOptions(felix.UID, "")
 	grace := calicoRestartGraceSeconds
 	deleteOpts.GracePeriodSeconds = &grace
@@ -153,6 +143,18 @@ func (c *CalicoCheck) tryRestartCalicoPod(ctx context.Context, e *wdeps.CycleEnv
 			felix.Namespace, felix.Name, derr))
 		return false
 	}
+
+	// Only spend local cooldown + breaker after peer readiness, Lease CAS, AND
+	// UID-preconditioned pod Delete succeed, so transient delete errors or UID
+	// conflicts never burn this node's local restart budget.
+	c.d.State.RateSpend("last-calico-restart")
+	c.recordBreakerEpoch(now)
+	c.d.StampPodHealed(ctx, felix.Namespace, felix.Name)
+
+	c.d.State.AppendLog(fmt.Sprintf(
+		"ACTION: calico-hygiene deleted pod %s/%s - %s",
+		felix.Namespace, felix.Name, opts.actionReason))
+
 	if c.d.Actions != nil {
 		c.d.Actions.WithLabelValues(wdeps.CheckCalico, opts.actionCounterLabel).Inc()
 	}

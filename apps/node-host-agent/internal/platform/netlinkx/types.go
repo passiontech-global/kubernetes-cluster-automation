@@ -92,13 +92,15 @@ type WGPeer struct {
 	PersistentKeepalive uint16
 }
 
-// MainRoute is one read-only IPv4 route entry from RT_TABLE_MAIN
-// resolved with its outgoing interface name (excluding lo and all
-// kernel reserved tables other than main).
+// MainRoute is one read-only IPv4 RTN_UNICAST route entry resolved with
+// its outgoing interface name and routing table ID (from RT_TABLE_MAIN or
+// non-reserved tables carrying dev wireguard.cali, excluding lo and all
+// other kernel reserved tables).
 type MainRoute struct {
 	Dst   net.IPNet
 	Dev   string
 	Via   net.IP
 	Src   net.IP
 	Proto int
+	Table int
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -330,6 +331,62 @@ func TestCalicoCrossNodeRouteStall(t *testing.T) {
 			t.Fatal("expected Cilium host to clear LatchCalicoCrossNodeRouteMissing")
 		}
 	})
+
+	t.Run("WireGuard policy table 1 route satisfies WG peer while vxlan.calico main fallback alone does NOT", func(t *testing.T) {
+		d, f := gDeps(t)
+		d.Cfg.NodeName = "node-a"
+		mkCalicoIface(t, d, "cali10", "1")
+		mkCalicoIface(t, d, calicoWGInterface, "1")
+		localFelix := makeCalicoPod("kube-system", "calico-node-local1", "node-a", "uid-local", true)
+		readyPeer := makeCalicoPod("kube-system", "calico-node-peer1", "node-b", "uid-peer", true)
+		for _, p := range []*corev1.Pod{localFelix, readyPeer} {
+			_, _ = f.CS.CoreV1().Pods("kube-system").Create(ctx, p, metav1.CreateOptions{})
+		}
+		// Simulate Calico IPAM cluster where Node.Spec.PodCIDR is empty and routes live in WG AllowedIPs.
+		nodeB := makePeerNode("node-b", "10.0.0.2", "", "peerBKey==", true)
+		nodeB.Spec.PodCIDR = ""
+		nodeB.Spec.PodCIDRs = nil
+		_, _ = f.CS.CoreV1().Nodes().Create(ctx, nodeB, metav1.CreateOptions{})
+
+		f.CalicoWGPeers = []netlinkx.WGPeer{{
+			PublicKey:     "peerBKey==",
+			Endpoint:      "10.0.0.2:51820",
+			AllowedIPs:    []net.IPNet{mustNet("10.244.2.0/26")},
+			LastHandshake: f.Now.Add(-10 * time.Second),
+			RxBytes:       1000,
+			TxBytes:       1000,
+		}}
+
+		// Healthy case: wireguard.cali route lives in Calico policy table 1 (NOT main 254).
+		f.CalicoMainRoutes = []netlinkx.MainRoute{
+			{Dst: mustNet("10.244.2.0/26"), Dev: calicoWGInterface, Table: 1},
+		}
+		c := &CalicoCheck{d: d}
+		e := runEnv(*localFelix)
+		for range 4 {
+			c.Run(ctx, e)
+		}
+		if got := testutil.ToFloat64(d.CalicoRouteStallActive.WithLabelValues("node-a", calicoRouteKindCrossNodeCIDR)); got != 0 {
+			t.Fatalf("table-1 wireguard.cali route should be healthy (0), got %v", got)
+		}
+		if d.State.Exists(latchdefs.LatchCalicoCrossNodeRouteMissing) {
+			t.Fatal("table-1 wireguard.cali route must not enter latch")
+		}
+
+		// Fault case: table-1 wireguard.cali route vanishes while only main-table vxlan.calico remains!
+		f.CalicoMainRoutes = []netlinkx.MainRoute{
+			{Dst: mustNet("10.244.2.0/26"), Dev: "vxlan.calico", Table: unix.RT_TABLE_MAIN},
+		}
+		for range 3 {
+			c.Run(ctx, e)
+		}
+		if got := testutil.ToFloat64(d.CalicoRouteStallActive.WithLabelValues("node-a", calicoRouteKindCrossNodeCIDR)); got != 1 {
+			t.Fatalf("missing table-1 wireguard.cali route masked by vxlan.calico must fire (1), got %v", got)
+		}
+		if !d.State.Exists(latchdefs.LatchCalicoCrossNodeRouteMissing) {
+			t.Fatal("expected LatchCalicoCrossNodeRouteMissing when table-1 wireguard.cali route is missing")
+		}
+	})
 }
 
 func TestCalicoTieredNodeOverloadedPolicy(t *testing.T) {
@@ -368,7 +425,7 @@ func TestCalicoTieredNodeOverloadedPolicy(t *testing.T) {
 		// 1) Soft heuristic (IP drift) MUST be blocked under LatchNodeOverloaded.
 		eSoft := runEnv(*localFelix)
 		c.ipDriftFails = d.Cfg.ConsecNeeded - 1
-		c.checkCalicoNodeIPDrift(ctx, localFelix)
+		c.checkCalicoNodeIPDrift(ctx, eSoft, localFelix)
 		if _, err := f.CS.CoreV1().Pods("kube-system").Get(ctx, localFelix.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("soft ip-drift must be blocked by LatchNodeOverloaded: %v", err)
 		}

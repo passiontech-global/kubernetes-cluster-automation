@@ -228,6 +228,7 @@ func (c *HCPGuardianCheck) Run(ctx context.Context) probefw.Result {
 	}
 	log := logf.FromContext(ctx)
 	now := c.Now()
+	c.ensureKonnState()
 
 	kcps, kcpErr := c.listFirstNonEmptyGVR(ctx, k8smeta.K0smotronControlPlaneGVRs)
 	closeSideReports := func() {

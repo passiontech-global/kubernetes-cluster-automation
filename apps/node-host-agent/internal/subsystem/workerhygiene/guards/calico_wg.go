@@ -428,6 +428,22 @@ func routeMatchesPeerNode(r netlinkx.MainRoute, peerIP net.IP) bool {
 	return peerIP != nil && r.Via != nil && r.Via.Equal(peerIP)
 }
 
+func hasWGRouteForCIDR(routes []netlinkx.MainRoute, want net.IPNet) bool {
+	for _, r := range routes {
+		if r.Dev != calicoWGInterface {
+			continue
+		}
+		ones, bits := r.Dst.Mask.Size()
+		if bits != 32 || ones <= 0 {
+			continue
+		}
+		if cidrOverlapsNonDefault(r.Dst, want) {
+			return true
+		}
+	}
+	return false
+}
+
 func hasRouteForCIDR(routes []netlinkx.MainRoute, want net.IPNet, peerIP net.IP) bool {
 	for _, r := range routes {
 		if !routeMatchesPeerNode(r, peerIP) {
@@ -471,6 +487,15 @@ func (c *CalicoCheck) checkCalicoCrossNodeRoutes(ctx context.Context, e *wdeps.C
 	checkedAny := false
 	var missing []string
 	for _, p := range peers {
+		if len(p.matchedWGAllowed) > 0 {
+			checkedAny = true
+			for _, want := range p.matchedWGAllowed {
+				if !hasWGRouteForCIDR(mainRoutes, want) {
+					missing = append(missing, fmt.Sprintf("%s=%s", p.name, want.String()))
+				}
+			}
+			continue
+		}
 		cidrs, tunnelIPs := peerExpectedCrossNodeTargets(p)
 		if len(cidrs) == 0 && len(tunnelIPs) == 0 {
 			continue

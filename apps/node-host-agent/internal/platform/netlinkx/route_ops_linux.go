@@ -140,10 +140,11 @@ func mainHostRouteIfacesFromHandle(h routeHandleOps) (map[string]string, error) 
 	return out, nil
 }
 
-// MainIPv4Routes returns all read-only IPv4 routes in RT_TABLE_MAIN resolved
-// with their outgoing interface name in pid's network namespace. Reserved
-// non-main tables, IPv6 routes, nil destinations, and loopback routes are
-// ignored.
+// MainIPv4Routes returns all read-only IPv4 RTN_UNICAST routes in RT_TABLE_MAIN
+// plus non-reserved tables carrying dev wireguard.cali, resolved with their
+// outgoing interface name in pid's network namespace. Reserved non-main tables,
+// non-unicast routes (RTN_THROW/RTN_BLACKHOLE/etc.), IPv6 routes, nil
+// destinations, and loopback routes are ignored.
 func MainIPv4Routes(pid int) ([]MainRoute, error) {
 	var out []MainRoute
 	err := WithRouteSession(pid, func(s *RouteSession) error {
@@ -154,8 +155,9 @@ func MainIPv4Routes(pid int) ([]MainRoute, error) {
 	return out, err
 }
 
-// MainIPv4Routes returns all read-only IPv4 routes in RT_TABLE_MAIN resolved
-// with their outgoing interface name in this session's network namespace.
+// MainIPv4Routes returns all read-only IPv4 RTN_UNICAST routes in RT_TABLE_MAIN
+// plus non-reserved tables carrying dev wireguard.cali, resolved with their
+// outgoing interface name in this session's network namespace.
 func (s *RouteSession) MainIPv4Routes() ([]MainRoute, error) {
 	h, err := s.handle()
 	if err != nil {
@@ -170,7 +172,7 @@ func mainIPv4RoutesFromHandle(h routeHandleOps) ([]MainRoute, error) {
 		return nil, lerr
 	}
 	routes, rerr := h.RouteListFiltered(netlink.FAMILY_V4,
-		&netlink.Route{Table: unix.RT_TABLE_MAIN},
+		&netlink.Route{Table: unix.RT_TABLE_UNSPEC},
 		netlink.RT_FILTER_TABLE)
 	if rerr != nil {
 		return nil, rerr
@@ -187,7 +189,7 @@ func filterMainIPv4Routes(links []netlink.Link, routes []netlink.Route) []MainRo
 	}
 	out := make([]MainRoute, 0, len(routes))
 	for _, r := range routes {
-		if r.Table != unix.RT_TABLE_MAIN || r.Dst == nil {
+		if r.Type != unix.RTN_UNICAST || r.Dst == nil {
 			continue
 		}
 		_, bits := r.Dst.Mask.Size()
@@ -197,6 +199,9 @@ func filterMainIPv4Routes(links []netlink.Link, routes []netlink.Route) []MainRo
 		}
 		ifName := byIdx[r.LinkIndex]
 		if ifName == "" || ifName == "lo" {
+			continue
+		}
+		if r.Table != unix.RT_TABLE_MAIN && (IsReservedRouteTable(r.Table) || ifName != "wireguard.cali") {
 			continue
 		}
 		var via net.IP
@@ -215,6 +220,7 @@ func filterMainIPv4Routes(links []netlink.Link, routes []netlink.Route) []MainRo
 			Via:   via,
 			Src:   src,
 			Proto: int(r.Protocol),
+			Table: r.Table,
 		})
 	}
 	return out

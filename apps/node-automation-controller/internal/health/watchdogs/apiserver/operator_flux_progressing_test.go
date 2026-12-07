@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -14,8 +15,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
@@ -453,6 +456,7 @@ func TestFluxStuckProgressingDryRunSubmoduleKey(t *testing.T) {
 	dyn := testutil.NewDynWithCRDs(ks)
 	d := probetest.NewDeps(cs, dyn)
 	pol := heal.NewPolicy()
+	pol.ConfigureBudget(1, 10*time.Minute)
 	pol.ConfigureDryRun(false, map[string]bool{FluxProgressingDryRunModule: true})
 	pol.SetDryRunHook(func(sig heal.DryRunSignal) {
 		metrics.DryRunActionsTotal.WithLabelValues(sig.Module, sig.Action).Inc()
@@ -461,10 +465,11 @@ func TestFluxStuckProgressingDryRunSubmoduleKey(t *testing.T) {
 	chk := NewOperatorWorkqueueCheck(d).(*operatorWorkqueueCheck)
 
 	beforeDry := promtestutil.ToFloat64(metrics.DryRunActionsTotal.WithLabelValues(FluxProgressingDryRunModule, "delete-pod"))
+	var lastSweep time.Time
 	for i := range 3 {
-		sweepNow := now.Add(time.Duration(i) * time.Minute)
-		renewFluxLease(t, cs, "kustomize-controller-leader-election", sweepNow.Add(-2*time.Second))
-		probetest.FreezeNow(d, sweepNow)
+		lastSweep = now.Add(time.Duration(i) * time.Minute)
+		renewFluxLease(t, cs, "kustomize-controller-leader-election", lastSweep.Add(-2*time.Second))
+		probetest.FreezeNow(d, lastSweep)
 		_ = probetest.Drive(t, t.Context(), d, chk)
 	}
 	if _, err := cs.CoreV1().Pods("flux-system").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
@@ -479,4 +484,98 @@ func TestFluxStuckProgressingDryRunSubmoduleKey(t *testing.T) {
 	}); !ok || v != 1 {
 		t.Fatalf("dry-run must still emit flux_progressing_stuck=1, got (%v, %v)", v, ok)
 	}
+	// Budget must remain completely untouched after dry-run sweeps.
+	if proceed, unver := d.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{
+		Scope: heal.ScopeClusterWideOnly,
+		Key:   "budget-intact-check",
+		Now:   lastSweep,
+	}); !proceed || unver {
+		t.Fatalf("dry-run must not consume fleet heal budget: proceed=%v unver=%v", proceed, unver)
+	}
+}
+
+func TestFluxStuckProgressingDedicatedEnvDryRunAndRefund(t *testing.T) {
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+
+	t.Run("OPERATOR_WATCHDOG_FLUX_PROGRESSING_DRY_RUN suppresses delete without draining budget", func(t *testing.T) {
+		testutil.CleanupMetric(t, fluxProgressingStuckGauge, "Kustomization", "flux-system", "g5-env-dry")
+		t.Setenv("OPERATOR_WATCHDOG_FLUX_PROGRESSING_DRY_RUN", "true")
+
+		ks := makeFluxProgressingKS("flux-system", "g5-env-dry", "1", "rev1", false, "Unknown", "Progressing", "True", now.Add(-30*time.Minute))
+		deploy, pod, lease := makeFluxControllerInfra("kustomize-controller", "kustomize-controller-leader-election", "kustomize-controller-1", 2, 2*time.Second, now)
+		cs := fake.NewSimpleClientset(deploy, pod, lease)
+		dyn := testutil.NewDynWithCRDs(ks)
+		d := probetest.NewDeps(cs, dyn)
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(1, 10*time.Minute)
+		pol.SetDryRunHook(func(sig heal.DryRunSignal) {
+			metrics.DryRunActionsTotal.WithLabelValues(sig.Module, sig.Action).Inc()
+		})
+		d.Policy = pol
+		chk := NewOperatorWorkqueueCheck(d).(*operatorWorkqueueCheck)
+
+		beforeDry := promtestutil.ToFloat64(metrics.DryRunActionsTotal.WithLabelValues(FluxProgressingDryRunModule, "delete-pod"))
+		var lastSweep time.Time
+		for i := range 3 {
+			lastSweep = now.Add(time.Duration(i) * time.Minute)
+			renewFluxLease(t, cs, "kustomize-controller-leader-election", lastSweep.Add(-2*time.Second))
+			probetest.FreezeNow(d, lastSweep)
+			_ = probetest.Drive(t, t.Context(), d, chk)
+		}
+		if _, err := cs.CoreV1().Pods("flux-system").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("OPERATOR_WATCHDOG_FLUX_PROGRESSING_DRY_RUN must suppress delete: %v", err)
+		}
+		afterDry := promtestutil.ToFloat64(metrics.DryRunActionsTotal.WithLabelValues(FluxProgressingDryRunModule, "delete-pod"))
+		if afterDry-beforeDry < 1 {
+			t.Fatalf("DryRunActionsTotal delta = %v, want >= 1", afterDry-beforeDry)
+		}
+		if proceed, unver := d.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{
+			Scope: heal.ScopeClusterWideOnly,
+			Key:   "budget-intact-env-dry",
+			Now:   lastSweep,
+		}); !proceed || unver {
+			t.Fatalf("dedicated env dry-run must not consume fleet heal budget: proceed=%v unver=%v", proceed, unver)
+		}
+	})
+
+	t.Run("non-delete Conflict refunds fleet heal budget", func(t *testing.T) {
+		testutil.CleanupMetric(t, fluxProgressingStuckGauge, "Kustomization", "flux-system", "g5-refund")
+		t.Setenv("OPERATOR_WATCHDOG_FLUX_PROGRESSING_DRY_RUN", "false")
+
+		ks := makeFluxProgressingKS("flux-system", "g5-refund", "1", "rev1", false, "Unknown", "Progressing", "True", now.Add(-30*time.Minute))
+		deploy, pod, lease := makeFluxControllerInfra("kustomize-controller", "kustomize-controller-leader-election", "kustomize-controller-1", 2, 2*time.Second, now)
+		cs := fake.NewSimpleClientset(deploy, pod, lease)
+		cs.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, pod.Name, errors.New("uid mismatch"))
+		})
+		dyn := testutil.NewDynWithCRDs(ks)
+		d := probetest.NewDeps(cs, dyn)
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(1, 10*time.Minute)
+		d.Policy = pol
+		chk := NewOperatorWorkqueueCheck(d).(*operatorWorkqueueCheck)
+
+		var lastSweep time.Time
+		for i := range 3 {
+			lastSweep = now.Add(time.Duration(i) * time.Minute)
+			renewFluxLease(t, cs, "kustomize-controller-leader-election", lastSweep.Add(-2*time.Second))
+			probetest.FreezeNow(d, lastSweep)
+			_ = probetest.Drive(t, t.Context(), d, chk)
+		}
+		if proceed, unver := d.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{
+			Scope: heal.ScopeClusterWideOnly,
+			Key:   "budget-refunded-check",
+			Now:   lastSweep,
+		}); !proceed || unver {
+			t.Fatalf("UID conflict deferral must refund fleet heal budget: proceed=%v unver=%v", proceed, unver)
+		}
+	})
+
+	t.Run("fluxHRReleaseName prefixes targetNamespace even when equal to hr namespace", func(t *testing.T) {
+		hr := makeFluxProgressingHR("apps", "my-release", "1", "rev1", "5m", "5m", now.Add(-30*time.Minute))
+		_ = unstructured.SetNestedField(hr.Object, "apps", "spec", "targetNamespace")
+		if got := fluxHRReleaseName(hr); got != "apps-my-release" {
+			t.Fatalf("fluxHRReleaseName = %q, want apps-my-release", got)
+		}
+	})
 }

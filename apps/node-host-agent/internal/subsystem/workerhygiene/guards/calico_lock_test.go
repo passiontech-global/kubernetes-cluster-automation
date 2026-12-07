@@ -297,4 +297,40 @@ func TestCalicoLockPeerReadinessAndLease(t *testing.T) {
 			t.Fatal("restart after 3h window expiry should succeed")
 		}
 	})
+
+	t.Run("pod delete Conflict/error does NOT spend cooldown or breaker", func(t *testing.T) {
+		d, f := gDeps(t)
+		d.Cfg.NodeName = "node-a"
+		readyPeer := makeCalicoPod("kube-system", "calico-node-bbbbb", "node-b", "uid-peer", true)
+		localFelix := makeCalicoPod("kube-system", "calico-node-local1", "node-a", "uid-local", true)
+		for _, p := range []*corev1.Pod{readyPeer, localFelix} {
+			if _, err := f.CS.CoreV1().Pods("kube-system").Create(ctx, p, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		failNextDelete := true
+		f.CS.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if failNextDelete {
+				failNextDelete = false
+				return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, localFelix.Name, nil)
+			}
+			return false, nil, nil
+		})
+
+		c := &CalicoCheck{d: d}
+		if c.tryRestartCalicoPod(ctx, nil, localFelix, calicoRestartOpts{kindLabel: "route-stall", actionCounterLabel: "pod_delete", actionReason: "1"}) {
+			t.Fatal("expected delete Conflict to return false")
+		}
+		if len(c.loadBreakerEpochs(f.Now)) != 0 {
+			t.Fatalf("breaker epochs = %v, want empty on failed delete", c.loadBreakerEpochs(f.Now))
+		}
+		if !c.d.State.RateOK("last-calico-restart", c.d.Cfg.MinRestartInterval) {
+			t.Fatal("cooldown must NOT be spent on failed delete")
+		}
+		// Next call immediately succeeds without hitting cooldown!
+		if !c.tryRestartCalicoPod(ctx, nil, localFelix, calicoRestartOpts{kindLabel: "route-stall", actionCounterLabel: "pod_delete", actionReason: "2"}) {
+			t.Fatal("subsequent restart after failed delete must succeed immediately")
+		}
+	})
 }

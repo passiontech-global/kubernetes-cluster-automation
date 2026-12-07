@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -21,9 +22,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -152,14 +155,19 @@ func TestMatchHCPLogLineKonnectivity(t *testing.T) {
 
 func TestHCPKonnectivityDirectHTTPSProbeRealTLS(t *testing.T) {
 	now := time.Now()
-	certPEM, keyPEM := makeTestCertPEM(t, []string{"kubernetes.default.svc", "k8s-child.example.com"}, []net.IP{net.ParseIP("127.0.0.1")}, now.Add(time.Hour))
+	// Cert has ONLY kubernetes.default.svc SAN (not k8s-child.example.com in kubeconfig server:)
+	// so loadClusterKubeconfig + direct Pod-IP probing via httpClientForCluster must succeed!
+	certPEM, keyPEM := makeTestCertPEM(t, []string{"kubernetes.default.svc"}, []net.IP{net.ParseIP("127.0.0.1")}, now.Add(time.Hour))
 	cert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		t.Fatalf("X509KeyPair: %v", err)
 	}
 
-	var healthyReq, unhealthyReq string
+	var healthyReq, unhealthyReq, serverNameSeen string
 	srvOK := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil {
+			serverNameSeen = r.TLS.ServerName
+		}
 		switch r.URL.Path {
 		case "/api/v1/nodes":
 			b, _ := json.Marshal(corev1.NodeList{Items: []corev1.Node{readyWorkerNode("w-1", "z1")}})
@@ -188,28 +196,43 @@ func TestHCPKonnectivityDirectHTTPSProbeRealTLS(t *testing.T) {
 	_, portOK, _ := net.SplitHostPort(strings.TrimPrefix(srvOK.URL, "https://"))
 	_, portFail, _ := net.SplitHostPort(strings.TrimPrefix(srvFail.URL, "https://"))
 
-	cfg := &rest.Config{
-		Host:            srvOK.URL,
-		BearerToken:     "test-token",
-		TLSClientConfig: rest.TLSClientConfig{CAData: certPEM},
-	}
-
+	sec := buildTestKubeconfigSecret("kmc-child", "child", certPEM, "test-token")
 	chk := &HCPGuardianCheck{
-		Deps:          newHCPMgmtDeps(fake.NewSimpleClientset(), nil),
+		Deps:          newHCPMgmtDeps(fake.NewSimpleClientset(sec), nil),
 		clusterClient: map[string]cachedClusterClient{},
 	}
+	cfg, err := chk.loadClusterKubeconfig(t.Context(), "kmc-child", "child", "child-cp")
+	if err != nil {
+		t.Fatalf("loadClusterKubeconfig: %v", err)
+	}
+	if cfg.TLSClientConfig.ServerName != hcpTLSServerName {
+		t.Fatalf("ServerName = %q, want %q", cfg.TLSClientConfig.ServerName, hcpTLSServerName)
+	}
 
-	nodes, err := chk.fetchWorkloadNodes(t.Context(), "clusters/child", cfg)
+	podOK := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "kmc-child", Name: "kmc-1"}, Status: corev1.PodStatus{PodIP: "127.0.0.1"}}
+	podFail := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "kmc-child", Name: "kmc-0"}, Status: corev1.PodStatus{PodIP: "127.0.0.1"}}
+
+	// podFail returns 502 on /api/v1/nodes; fetchWorkloadNodes must fall back to podOK!
+	podFailWithPort := podFail.DeepCopy()
+	podFailWithPort.Spec.Containers = []corev1.Container{{Ports: []corev1.ContainerPort{{Name: "https", ContainerPort: mustAtoi32(t, portFail)}}}}
+	podOKWithPort := podOK.DeepCopy()
+	podOKWithPort.Spec.Containers = []corev1.Container{{Ports: []corev1.ContainerPort{{Name: "https", ContainerPort: mustAtoi32(t, portOK)}}}}
+
+	nodes, err := chk.fetchWorkloadNodes(t.Context(), "kmc-child/child", []*corev1.Pod{podFailWithPort, podOKWithPort}, "6443", cfg)
 	if err != nil || len(nodes) != 1 || nodes[0].Name != "w-1" {
 		t.Fatalf("fetchWorkloadNodes = (%v, %v)", nodes, err)
 	}
-	podOK := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "clusters", Name: "kmc-1"}, Status: corev1.PodStatus{PodIP: "127.0.0.1"}}
-	podFail := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "clusters", Name: "kmc-0"}, Status: corev1.PodStatus{PodIP: "127.0.0.1"}}
+	if serverNameSeen != hcpTLSServerName {
+		t.Fatalf("TLS ServerName seen = %q, want %q", serverNameSeen, hcpTLSServerName)
+	}
+	if len(chk.clusterClient) != 1 {
+		t.Fatalf("expected cached clusterClient reused, len=%d", len(chk.clusterClient))
+	}
 
-	if err := chk.probePodKonnectivityNode(t.Context(), "clusters/child", podOK, portOK, "w-1", cfg); err != nil {
+	if err := chk.probePodKonnectivityNode(t.Context(), "kmc-child/child", podOK, portOK, "w-1", cfg); err != nil {
 		t.Fatalf("healthy pod probe failed: %v", err)
 	}
-	if err := chk.probePodKonnectivityNode(t.Context(), "clusters/child", podFail, portFail, "w-1", cfg); err == nil {
+	if err := chk.probePodKonnectivityNode(t.Context(), "kmc-child/child", podFail, portFail, "w-1", cfg); err == nil {
 		t.Fatal("expected HTTP 502 pod probe to fail")
 	}
 	if healthyReq != "GET /api/v1/nodes/w-1/proxy/healthz" {
@@ -218,6 +241,18 @@ func TestHCPKonnectivityDirectHTTPSProbeRealTLS(t *testing.T) {
 	if unhealthyReq != "GET /api/v1/nodes/w-1/proxy/healthz" {
 		t.Fatalf("unhealthy request = %q, want GET /api/v1/nodes/w-1/proxy/healthz", unhealthyReq)
 	}
+}
+
+func mustAtoi32(t *testing.T, s string) int32 {
+	t.Helper()
+	var n int32
+	for _, ch := range s {
+		if ch < '0' || ch > '9' {
+			t.Fatalf("invalid port %q", s)
+		}
+		n = n*10 + int32(ch-'0')
+	}
+	return n
 }
 
 func setupKonnGuardianFixture(t *testing.T, ns, cluster string, now time.Time, objs ...runtime.Object) (*fake.Clientset, *probefw.Deps, *HCPGuardianCheck, *unstructured.Unstructured) {
@@ -459,13 +494,69 @@ func TestHCPKonnectivityDryRunClustersAndModuleDryRun(t *testing.T) {
 		}
 	})
 
-	t.Run("NODE_AUTOMATION_DRY_RUN_MODULES suppresses delete", func(t *testing.T) {
+	t.Run("HCP_KONNECTIVITY_DRY_RUN_CLUSTERS=production matches real kmc-production KCP", func(t *testing.T) {
+		ns, kcpName, cluster := "kmc-production", "passiontech-k0s-production-cp", "passiontech-k0s-production"
+		clusterKey := ns + "/" + cluster
+		pod0 := "kmc-" + kcpName + "-0"
+		pod1 := "kmc-" + kcpName + "-1"
+
+		t.Setenv("HCP_KONNECTIVITY_DRY_RUN_CLUSTERS", "production")
+		kcp := makeKCP(ns, kcpName, cluster, true, "")
+		kcp.SetUID(types.UID(ns + "-" + kcpName + "-kcp-uid"))
+		certPEM, _ := makeTestCertPEM(t, []string{"kubernetes.default.svc"}, nil, now.Add(time.Hour))
+		sec := buildTestKubeconfigSecret(ns, cluster, certPEM, "tok")
+		sts := makeKMCStatefulSet(ns, "kmc-"+kcpName, 2, 2, "rev1", "rev1")
+		p0 := makeMatureHCPPod(ns, pod0, cluster, sts.Name, "10.0.0.10", true, 30*time.Minute, now)
+		p1 := makeMatureHCPPod(ns, pod1, cluster, sts.Name, "10.0.0.11", true, 30*time.Minute, now)
+
+		cs := fake.NewSimpleClientset(sec, sts, p0, p1)
+		dyn := tu.NewDynWithCRDs(kcp)
+		p := newHCPMgmtDeps(cs, dyn)
+		probetest.FreezeNow(p, now)
+		chk := NewHCPGuardianCheck(p).(*HCPGuardianCheck)
+		chk.podProbeFn = func(context.Context, *corev1.Pod, string, *rest.Config) podRVProbeResult {
+			return podRVProbeResult{liveRV: 100, cacheRV: 100}
+		}
+		chk.workloadNodesFn = func(context.Context, string, *rest.Config) ([]corev1.Node, error) {
+			return []corev1.Node{readyWorkerNode("w-node-1", "z1")}, nil
+		}
+		chk.konnProbeFn = func(_ context.Context, pod *corev1.Pod, _, _ string, _ *rest.Config) error {
+			if pod.Name == pod0 {
+				return errors.New("HTTP 502")
+			}
+			return nil
+		}
+		chk.podLogFn = func(_ context.Context, pod *corev1.Pod, _ kube.PodLogOpts, match func(string) bool) (bool, time.Time, time.Time, error) {
+			if pod.Name != pod0 {
+				return false, time.Time{}, now, nil
+			}
+			ts := now.Add(-time.Minute)
+			return match(ts.UTC().Format(time.RFC3339Nano) + ` E1 backend_manager.go:180] Removed connection that is not the first connection`), ts, now, nil
+		}
+
+		before := konnCounterVal(t, clusterKey, pod0, konnOutcomeDryRun)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if _, err := cs.CoreV1().Pods(ns).Get(t.Context(), pod0, metav1.GetOptions{}); err != nil {
+			t.Fatalf("dry-run cluster must NOT delete kmc-production pod: %v", err)
+		}
+		if got := konnCounterVal(t, clusterKey, pod0, konnOutcomeDryRun) - before; got != 1 {
+			t.Fatalf("heals_total dry_run delta = %v, want 1", got)
+		}
+	})
+
+	t.Run("NODE_AUTOMATION_DRY_RUN_MODULES suppresses delete and calls CheckDryRunAt", func(t *testing.T) {
 		ns, cluster := "kmc-clusters", "nonprod-mod-dry"
 		clusterKey := ns + "/" + cluster
 		pod0 := "kmc-" + cluster + "-0"
 		cs, p, chk, _ := setupKonnGuardianFixture(t, ns, cluster, now)
 		pol := heal.NewPolicy()
 		pol.ConfigureDryRun(false, map[string]bool{CheckNameHCPGuardian: true})
+		dryHookCalled := 0
+		pol.SetDryRunHook(func(sig heal.DryRunSignal) {
+			if sig.Module == CheckNameHCPGuardian && sig.Action == "delete-pod" {
+				dryHookCalled++
+			}
+		})
 		p.Policy = pol
 		chk.konnProbeFn = func(_ context.Context, pod *corev1.Pod, _, _ string, _ *rest.Config) error {
 			if pod.Name == pod0 {
@@ -488,6 +579,9 @@ func TestHCPKonnectivityDryRunClustersAndModuleDryRun(t *testing.T) {
 		}
 		if got := konnCounterVal(t, clusterKey, pod0, konnOutcomeDryRun) - before; got != 1 {
 			t.Fatalf("heals_total dry_run delta = %v, want 1", got)
+		}
+		if dryHookCalled != 1 {
+			t.Fatalf("CheckDryRunAt hook calls = %d, want 1", dryHookCalled)
 		}
 	})
 }
@@ -639,6 +733,87 @@ func TestHCPKonnectivityHardFences(t *testing.T) {
 		}
 		if got := konnCounterVal(t, ckey, pod0, konnOutcomeBlockedBreaker) - beforeBreaker3; got != 1 {
 			t.Fatalf("TargetBreaker blocked_breaker delta = %v, want 1", got)
+		}
+	})
+
+	t.Run("split-brain failure blocks deletion of both pods with blocked_quorum", func(t *testing.T) {
+		cluster := "fence-split"
+		ns := "kmc-clusters"
+		ckey := ns + "/" + cluster
+		pod0 := "kmc-" + cluster + "-0"
+		pod1 := "kmc-" + cluster + "-1"
+		cs, p, chk, _ := setupKonnGuardianFixture(t, ns, cluster, now)
+		chk.workloadNodesFn = func(context.Context, string, *rest.Config) ([]corev1.Node, error) {
+			return []corev1.Node{
+				readyWorkerNode("w-node-x", "z1"),
+				readyWorkerNode("w-node-y", "z2"),
+			}, nil
+		}
+		// kmc-0 fails X / passes Y; kmc-1 passes X / fails Y -> deleting either orphans a node!
+		chk.konnProbeFn = func(_ context.Context, pod *corev1.Pod, _, sampleNode string, _ *rest.Config) error {
+			if pod.Name == pod0 && sampleNode == "w-node-x" {
+				return errors.New("HTTP 502")
+			}
+			if pod.Name == pod1 && sampleNode == "w-node-y" {
+				return errors.New("HTTP 502")
+			}
+			return nil
+		}
+		chk.podLogFn = func(_ context.Context, _ *corev1.Pod, _ kube.PodLogOpts, match func(string) bool) (bool, time.Time, time.Time, error) {
+			ts := now.Add(-time.Minute)
+			return match(ts.UTC().Format(time.RFC3339Nano) + ` E1 backend_manager.go:180] Removed connection that is not the first connection`), ts, now, nil
+		}
+
+		before0 := konnCounterVal(t, ckey, pod0, konnOutcomeBlockedQuorum)
+		before1 := konnCounterVal(t, ckey, pod1, konnOutcomeBlockedQuorum)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		for _, podName := range []string{pod0, pod1} {
+			if _, err := cs.CoreV1().Pods(ns).Get(t.Context(), podName, metav1.GetOptions{}); err != nil {
+				t.Fatalf("split-brain must NEVER delete pod %s: %v", podName, err)
+			}
+		}
+		if got := konnCounterVal(t, ckey, pod0, konnOutcomeBlockedQuorum) - before0; got != 1 {
+			t.Fatalf("pod0 blocked_quorum delta = %v, want 1", got)
+		}
+		if got := konnCounterVal(t, ckey, pod1, konnOutcomeBlockedQuorum) - before1; got != 1 {
+			t.Fatalf("pod1 blocked_quorum delta = %v, want 1", got)
+		}
+	})
+
+	t.Run("missing owning StatefulSet fails closed with blocked_rollout", func(t *testing.T) {
+		cs, p, chk, _, ckey := setupConfirmed(t, "fence-missing-sts")
+		_ = cs.AppsV1().StatefulSets("kmc-clusters").Delete(t.Context(), "kmc-fence-missing-sts", metav1.DeleteOptions{})
+		pod0 := "kmc-fence-missing-sts-0"
+		before := konnCounterVal(t, ckey, pod0, konnOutcomeBlockedRollout)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if _, err := cs.CoreV1().Pods("kmc-clusters").Get(t.Context(), pod0, metav1.GetOptions{}); err != nil {
+			t.Fatalf("missing StatefulSet must fail closed: %v", err)
+		}
+		if got := konnCounterVal(t, ckey, pod0, konnOutcomeBlockedRollout) - before; got != 1 {
+			t.Fatalf("blocked_rollout delta = %v, want 1", got)
+		}
+	})
+
+	t.Run("non-delete UID Conflict refunds fleet heal budget and avoids dry_run label", func(t *testing.T) {
+		cs, p, chk, _, ckey := setupConfirmed(t, "fence-conflict")
+		pod0 := "kmc-fence-conflict-0"
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(1, 10*time.Minute)
+		p.Policy = pol
+		cs.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, pod0, errors.New("uid mismatch"))
+		})
+		beforeDry := konnCounterVal(t, ckey, pod0, konnOutcomeDryRun)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if got := konnCounterVal(t, ckey, pod0, konnOutcomeDryRun) - beforeDry; got != 0 {
+			t.Fatalf("non-dry-run Conflict must NOT emit dry_run outcome, got %v", got)
+		}
+		if proceed, unver := p.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{
+			Scope: heal.ScopeClusterWideOnly,
+			Key:   "konn-budget-refunded",
+			Now:   now,
+		}); !proceed || unver {
+			t.Fatalf("Conflict deferral must refund fleet heal budget: proceed=%v unver=%v", proceed, unver)
 		}
 	})
 }

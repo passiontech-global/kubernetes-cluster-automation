@@ -378,6 +378,7 @@ func (c *HCPGuardianCheck) scanHCPLogs(
 	unhealthyRep *probefw.SweepReport,
 	emitter *k8sevents.EventEmitter,
 ) {
+	c.ensureKonnState()
 	pods := make([]*corev1.Pod, len(targets))
 	for i, t := range targets {
 		pods[i] = t.pod

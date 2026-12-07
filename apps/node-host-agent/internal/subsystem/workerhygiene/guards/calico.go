@@ -225,8 +225,8 @@ func (c *CalicoCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// while every pod still looks Running (same invisible-wedge
 	// class as the felix readiness probe). Diagnose via streak,
 	// then rebuild calico-node under the cluster-wide Lease lock.
-	c.checkWireguardCali(ctx, felix)
-	c.checkCalicoNodeIPDrift(ctx, felix)
+	c.checkWireguardCali(ctx, e, felix)
+	c.checkCalicoNodeIPDrift(ctx, e, felix)
 	c.checkCalicoRouteStall(ctx, e, felix)
 	c.checkCalicoWGAndRoutes(ctx, e, felix)
 	c.d.CycleResult(wdeps.CheckCalico, "ok")
@@ -355,7 +355,7 @@ func podTooYoungForRestart(p *corev1.Pod, now time.Time, minAge time.Duration) b
 // node.Annotations["projectcalico.org/IPv4Address"] host IP != Node InternalIP
 // across ConsecNeeded cycles bounces the calico-node pod under the shared
 // last-calico-restart budget.
-func (c *CalicoCheck) checkCalicoNodeIPDrift(ctx context.Context, felix *corev1.Pod) {
+func (c *CalicoCheck) checkCalicoNodeIPDrift(ctx context.Context, e *wdeps.CycleEnv, felix *corev1.Pod) {
 	if felix == nil || c.d.Cfg.Client == nil || c.d.Cfg.NodeName == "" {
 		c.ipDriftFails = 0
 		return
@@ -382,7 +382,7 @@ func (c *CalicoCheck) checkCalicoNodeIPDrift(ctx context.Context, felix *corev1.
 		calicoIP, internalIP)) {
 		return
 	}
-	if c.tryRestartCalicoPod(ctx, nil, felix, calicoRestartOpts{
+	if c.tryRestartCalicoPod(ctx, e, felix, calicoRestartOpts{
 		kindLabel:          "ip-drift",
 		actionCounterLabel: "ip_drift_pod_delete",
 		actionReason:       fmt.Sprintf("projectcalico.org/IPv4Address=%s != InternalIP=%s", calicoIP, internalIP),
@@ -396,7 +396,7 @@ func (c *CalicoCheck) checkCalicoNodeIPDrift(ctx context.Context, felix *corev1.
 // WireGuard datapath — its absence is not a fault. A present iface
 // reporting down/no-carrier for ConsecNeeded consecutive cycles
 // gets the same pod-rebuild remedy as a felix readiness wedge.
-func (c *CalicoCheck) checkWireguardCali(ctx context.Context, felix *corev1.Pod) {
+func (c *CalicoCheck) checkWireguardCali(ctx context.Context, e *wdeps.CycleEnv, felix *corev1.Pod) {
 	wgDir := filepath.Join(c.d.Cfg.SysClassNet, "wireguard.cali")
 	if _, err := os.Stat(wgDir); err != nil {
 		if !os.IsNotExist(err) {
@@ -436,7 +436,7 @@ func (c *CalicoCheck) checkWireguardCali(ctx context.Context, felix *corev1.Pod)
 			"suspect: calico-hygiene wireguard.cali down but no Running calico-node pod — skip restart")
 		return
 	}
-	if c.tryRestartCalicoPod(ctx, nil, felix, calicoRestartOpts{
+	if c.tryRestartCalicoPod(ctx, e, felix, calicoRestartOpts{
 		kindLabel:          "wireguard.cali down",
 		actionCounterLabel: "pod_delete",
 		actionReason:       "wireguard.cali down/no-carrier",

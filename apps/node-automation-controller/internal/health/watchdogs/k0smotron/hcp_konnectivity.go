@@ -27,6 +27,8 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -51,6 +53,7 @@ import (
 
 const (
 	konnProbeTimeout      = 6 * time.Second
+	konnProbeWorkers      = 6
 	konnMaxSamplesPerZone = 2
 	konnLogCorrobWindow   = 10 * time.Minute
 	konnMinPodAge         = 10 * time.Minute
@@ -175,7 +178,7 @@ func (c *HCPGuardianCheck) reconcileClusterKonnectivity(
 		return
 	}
 
-	nodes, err := c.fetchWorkloadNodes(ctx, tgt.clusterKey, tgt.restCfg)
+	nodes, err := c.fetchWorkloadNodes(ctx, tgt.clusterKey, probedPods, tgt.port, tgt.restCfg)
 	if err != nil {
 		log.V(1).Info("k0smotron workload node list unavailable — skipping konnectivity probe",
 			"cluster", tgt.clusterKey, "error", err)
@@ -188,11 +191,51 @@ func (c *HCPGuardianCheck) reconcileClusterKonnectivity(
 	}
 
 	// probeMatrix[sampleNode][podUID] = nil on pass, error on fail.
+	type konnProbeJob struct {
+		si         int
+		pi         int
+		sampleNode string
+		pod        *corev1.Pod
+		port       string
+	}
+	jobs := make([]konnProbeJob, 0, len(samples)*len(probedPods))
+	probeErrs := make([][]error, len(samples))
+	for si, sampleNode := range samples {
+		probeErrs[si] = make([]error, len(probedPods))
+		for pi, pod := range probedPods {
+			jobs = append(jobs, konnProbeJob{
+				si:         si,
+				pi:         pi,
+				sampleNode: sampleNode,
+				pod:        pod,
+				port:       podContainerPort(pod, tgt.port),
+			})
+		}
+	}
+	var nextJob atomic.Int64
+	workers := min(konnProbeWorkers, len(jobs))
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(nextJob.Add(1) - 1)
+				if idx >= len(jobs) {
+					return
+				}
+				j := jobs[idx]
+				probeErrs[j.si][j.pi] = c.runKonnProbe(ctx, tgt.clusterKey, j.pod, j.port, j.sampleNode, tgt.restCfg)
+			}
+		}()
+	}
+	wg.Wait()
+
 	results := make(map[string]map[types.UID]error, len(samples))
-	for _, sampleNode := range samples {
+	for si, sampleNode := range samples {
 		perPod := make(map[types.UID]error, len(probedPods))
-		for _, pod := range probedPods {
-			perPod[pod.UID] = c.runKonnProbe(ctx, tgt.clusterKey, pod, tgt.port, sampleNode, tgt.restCfg)
+		for pi, pod := range probedPods {
+			perPod[pod.UID] = probeErrs[si][pi]
 		}
 		results[sampleNode] = perPod
 	}
@@ -279,7 +322,7 @@ func (c *HCPGuardianCheck) reconcileClusterKonnectivity(
 		if !confirmed || healedThisCluster {
 			continue
 		}
-		if c.attemptKonnPodHeal(ctx, log, tgt, pod, probedPods, failedNodes, readyPassByNode, pausedClusters, now, unhealthyRep, emitter) {
+		if c.attemptKonnPodHeal(ctx, log, tgt, pod, probedPods, samples, results, failedNodes, readyPassByNode, pausedClusters, now, unhealthyRep, emitter) {
 			healedThisCluster = true
 		}
 	}
@@ -307,6 +350,8 @@ func (c *HCPGuardianCheck) attemptKonnPodHeal(
 	tgt hcpKonnClusterTarget,
 	pod *corev1.Pod,
 	probedPods []*corev1.Pod,
+	samples []string,
+	results map[string]map[types.UID]error,
 	failedNodes []string,
 	readyPassByNode map[string][]*corev1.Pod,
 	pausedClusters map[string]bool,
@@ -318,8 +363,10 @@ func (c *HCPGuardianCheck) attemptKonnPodHeal(
 		hcpKonnHealsTotal.WithLabelValues(tgt.clusterKey, pod.Name, outcome).Inc()
 	}
 
-	// Fence 1: At least 1 healthy sibling passed the same failed node X AND
-	// matching PDBs allow >= 1 disruption.
+	// Fence 1: At least 1 healthy sibling passed the same failed node X,
+	// deleting this pod must NOT orphan any sample node this pod currently
+	// reaches (every sampleNode where pod passed must have >= 1 OTHER Ready
+	// sibling in readyPassByNode), AND matching PDBs allow >= 1 disruption.
 	hasPassingSibling := false
 	for _, nodeName := range failedNodes {
 		for _, sib := range readyPassByNode[nodeName] {
@@ -332,9 +379,28 @@ func (c *HCPGuardianCheck) attemptKonnPodHeal(
 			break
 		}
 	}
-	if !hasPassingSibling {
-		log.Info("k0smotron HCP Konnectivity heal blocked: no healthy sibling passed failed node",
-			"cluster", tgt.clusterKey, "pod", pod.Name, "nodes", failedNodes)
+	orphansReachedNode := false
+	var orphanedNodes []string
+	for _, sampleNode := range samples {
+		perPod := results[sampleNode]
+		if perPod == nil || perPod[pod.UID] != nil {
+			continue
+		}
+		hasOtherReady := false
+		for _, sib := range readyPassByNode[sampleNode] {
+			if sib.UID != pod.UID {
+				hasOtherReady = true
+				break
+			}
+		}
+		if !hasOtherReady {
+			orphansReachedNode = true
+			orphanedNodes = append(orphanedNodes, sampleNode)
+		}
+	}
+	if !hasPassingSibling || orphansReachedNode {
+		log.Info("k0smotron HCP Konnectivity heal blocked: quorum/split-brain fence",
+			"cluster", tgt.clusterKey, "pod", pod.Name, "failedNodes", failedNodes, "orphanedNodes", orphanedNodes)
 		recordOutcome(konnOutcomeBlockedQuorum)
 		return false
 	}
@@ -419,12 +485,17 @@ func (c *HCPGuardianCheck) attemptKonnPodHeal(
 	}
 
 	// Per-cluster shadow mode (HCP_KONNECTIVITY_DRY_RUN_CLUSTERS) OR module/audit dry-run.
-	isClusterDryRun := c.isKonnDryRunCluster(tgt.clusterKey, tgt.clusterName, tgt.kcp.GetName())
+	kcpNS, kcpName := "", ""
+	if tgt.kcp != nil {
+		kcpNS = tgt.kcp.GetNamespace()
+		kcpName = tgt.kcp.GetName()
+	}
+	isClusterDryRun := c.isKonnDryRunCluster(kcpNS, tgt.clusterKey, tgt.clusterName, kcpName)
 	isAudit := heal.ObjectSelfHealMode(ctx, tgt.kcp) == "audit" || heal.ObjectSelfHealMode(ctx, pod) == "audit"
 	if isClusterDryRun || isAudit || pol.IsDryRunContext(healCtx) {
-		if isAudit {
+		if isAudit || pol.IsDryRunContext(healCtx) {
 			pol.CheckDryRunAt(healCtx, c.CS, pod, "delete-pod", now)
-		} else if isClusterDryRun && !pol.IsDryRunContext(healCtx) {
+		} else if isClusterDryRun {
 			pol.CheckDryRunAt(heal.WithForceDryRun(healCtx), c.CS, pod, "delete-pod", now)
 		}
 		note := fmt.Sprintf("DRY-RUN: would UID-delete k0smotron HCP pod %s/%s due to differential Konnectivity failure on %s",
@@ -469,6 +540,7 @@ func (c *HCPGuardianCheck) attemptKonnPodHeal(
 
 	if c.CS == nil {
 		c.konnBreaker.Refund(CheckNameHCPGuardian, breakerTarget, now)
+		c.RefundGrant(healCtx, now)
 		return false
 	}
 
@@ -481,7 +553,7 @@ func (c *HCPGuardianCheck) attemptKonnPodHeal(
 	}
 	if !deleted {
 		c.konnBreaker.Refund(CheckNameHCPGuardian, breakerTarget, now)
-		recordOutcome(konnOutcomeDryRun)
+		c.RefundGrant(healCtx, now)
 		return false
 	}
 
@@ -512,13 +584,24 @@ func (c *HCPGuardianCheck) attemptKonnPodHeal(
 	return true
 }
 
-func (c *HCPGuardianCheck) isKonnDryRunCluster(clusterKey, clusterName, kcpName string) bool {
+func (c *HCPGuardianCheck) isKonnDryRunCluster(ns, clusterKey, clusterName, kcpName string) bool {
 	if len(c.konnDryRunClusters) == 0 {
 		return false
 	}
-	return c.konnDryRunClusters[clusterKey] ||
+	if c.konnDryRunClusters[clusterKey] ||
 		(clusterName != "" && c.konnDryRunClusters[clusterName]) ||
-		(kcpName != "" && c.konnDryRunClusters[kcpName])
+		(kcpName != "" && c.konnDryRunClusters[kcpName]) {
+		return true
+	}
+	if ns != "" {
+		if c.konnDryRunClusters[ns] {
+			return true
+		}
+		if shortNS, ok := strings.CutPrefix(ns, defaultKMCNamespacePrefix); ok && shortNS != "" && c.konnDryRunClusters[shortNS] {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *HCPGuardianCheck) stampKCPKonnHeal(ctx context.Context, log logr.Logger, kcp *unstructured.Unstructured, now time.Time) {
@@ -612,6 +695,9 @@ func (c *HCPGuardianCheck) konnStatefulSetRollingOut(ctx context.Context, pod *c
 			}
 		}
 	}
+	if ownerSTSName != "" && len(matched) == 0 {
+		return true, nil
+	}
 	for _, sts := range matched {
 		if sts.DeletionTimestamp != nil {
 			return true, nil
@@ -631,21 +717,40 @@ func (c *HCPGuardianCheck) konnStatefulSetRollingOut(ctx context.Context, pod *c
 	return false, nil
 }
 
-func (c *HCPGuardianCheck) fetchWorkloadNodes(ctx context.Context, clusterKey string, cfg *rest.Config) ([]corev1.Node, error) {
+func (c *HCPGuardianCheck) fetchWorkloadNodes(ctx context.Context, clusterKey string, pods []*corev1.Pod, defaultPort string, cfg *rest.Config) ([]corev1.Node, error) {
 	if c.workloadNodesFn != nil {
 		return c.workloadNodesFn(ctx, clusterKey, cfg)
 	}
 	if cfg == nil {
 		return nil, errors.New("nil cluster rest.Config")
 	}
-	client, err := rest.HTTPClientFor(cfg)
+	client, err := c.httpClientForCluster(clusterKey, cfg)
 	if err != nil {
 		return nil, err
 	}
+	var lastErr error
+	for _, pod := range pods {
+		if pod == nil || pod.Status.PodIP == "" {
+			continue
+		}
+		port := podContainerPort(pod, defaultPort)
+		reqURL := "https://" + net.JoinHostPort(pod.Status.PodIP, port) + "/api/v1/nodes"
+		nodes, ferr := fetchWorkloadNodesFromURL(ctx, client, reqURL)
+		if ferr == nil {
+			return nodes, nil
+		}
+		lastErr = ferr
+	}
+	if lastErr == nil {
+		return nil, errors.New("no running kmc pod with PodIP for /api/v1/nodes")
+	}
+	return nil, lastErr
+}
+
+func fetchWorkloadNodesFromURL(ctx context.Context, client *http.Client, reqURL string) ([]corev1.Node, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, konnProbeTimeout)
 	defer cancel()
 
-	reqURL := strings.TrimRight(cfg.Host, "/") + "/api/v1/nodes"
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, err

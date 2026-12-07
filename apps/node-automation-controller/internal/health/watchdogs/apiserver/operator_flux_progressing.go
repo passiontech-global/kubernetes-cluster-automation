@@ -336,7 +336,7 @@ func fluxHRReleaseName(hr *unstructured.Unstructured) string {
 	if s, ok, _ := unstructured.NestedString(hr.Object, "spec", "releaseName"); ok && s != "" {
 		return s
 	}
-	if tgt, ok, _ := unstructured.NestedString(hr.Object, "spec", "targetNamespace"); ok && tgt != "" && tgt != hr.GetNamespace() {
+	if tgt, ok, _ := unstructured.NestedString(hr.Object, "spec", "targetNamespace"); ok && tgt != "" {
 		return tgt + "-" + hr.GetName()
 	}
 	return hr.GetName()
@@ -464,24 +464,27 @@ func (p *operatorWorkqueueCheck) tryHealFluxController(
 	}
 
 	// Gate 6d: PartitionGuard, maintenance/budget, dry-run key
-	// operator-workqueue-watchdog-flux-progressing (plus parent dry-run), and UIDDeleteOptions.
+	// operator-workqueue-watchdog-flux-progressing / OPERATOR_WATCHDOG_FLUX_PROGRESSING_DRY_RUN
+	// (plus parent dry-run), and UIDDeleteOptions.
 	parentCtx := heal.WithModuleIfUnset(ctx, CheckNameOperatorWorkqueue)
 	if p.Policy != nil {
 		parentCtx = heal.WithPolicy(parentCtx, p.Policy)
 	}
 	fluxCtx := heal.WithModule(parentCtx, FluxProgressingDryRunModule)
-	if heal.IsDryRunContext(parentCtx) || heal.ResolvePolicy(parentCtx, p.Policy).IsDryRunModule(CheckNameOperatorWorkqueue) {
+	if p.fluxProgDryRun || heal.IsDryRunContext(parentCtx) || heal.ResolvePolicy(parentCtx, p.Policy).IsDryRunModule(CheckNameOperatorWorkqueue) {
 		fluxCtx = heal.WithForceDryRun(fluxCtx)
 	}
+	isDryRun := heal.ResolvePolicy(fluxCtx, p.Policy).IsDryRunContext(fluxCtx)
 
 	proceed, unverifiable := p.HealAllowed(fluxCtx, log, heal.GateOpts{
-		Scope:    heal.ScopeClusterWideOnly,
-		Obj:      lease,
-		AnnoKey:  operatorHealAnno,
-		Heals:    &p.opHealed,
-		Key:      podKey,
-		Cooldown: operatorHealCooldown,
-		Now:      now,
+		Scope:      heal.ScopeClusterWideOnly,
+		Obj:        lease,
+		AnnoKey:    operatorHealAnno,
+		Heals:      &p.opHealed,
+		Key:        podKey,
+		Cooldown:   operatorHealCooldown,
+		SkipBudget: isDryRun,
+		Now:        now,
 	})
 	if unverifiable {
 		p.IncError(fluxCtx)
@@ -492,6 +495,9 @@ func (p *operatorWorkqueueCheck) tryHealFluxController(
 	}
 
 	if p.CS == nil {
+		if !isDryRun {
+			p.RefundGrant(fluxCtx, now)
+		}
 		return
 	}
 	didDelete, delErr := heal.DeletePod(fluxCtx, p.CS, &p.opHealed, podKey, target, now)
@@ -504,6 +510,9 @@ func (p *operatorWorkqueueCheck) tryHealFluxController(
 		return
 	}
 	if !didDelete {
+		if !isDryRun {
+			p.RefundGrant(fluxCtx, now)
+		}
 		return
 	}
 

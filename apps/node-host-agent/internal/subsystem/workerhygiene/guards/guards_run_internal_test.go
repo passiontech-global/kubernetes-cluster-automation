@@ -1031,7 +1031,7 @@ func TestCalicoWireguardCaliUnreadablePreservesWGFails(t *testing.T) {
 	notDir := filepath.Join(t.TempDir(), "not-a-dir")
 	wdepstest.WriteFile(t, notDir, "x")
 	d.Cfg.SysClassNet = notDir
-	c.checkWireguardCali(ctx, nil)
+	c.checkWireguardCali(ctx, nil, nil)
 	if c.wgFails != 1 {
 		t.Fatalf("wgFails=%d want 1 preserved on ENOTDIR", c.wgFails)
 	}

@@ -605,14 +605,14 @@ func TestCheckWireguardCaliAbsentAndHealthy(t *testing.T) {
 
 	// No wireguard.cali dir — not a Calico-WireGuard node, not a
 	// fault; the streak stays cleared.
-	c.checkWireguardCali(ctx, nil)
+	c.checkWireguardCali(ctx, nil, nil)
 	if c.wgFails != 0 {
 		t.Fatalf("absent iface wgFails=%d want 0", c.wgFails)
 	}
 
 	// operstate=up + carrier=1 — the datapath is alive.
 	wgIface(t, d, "up", "1")
-	c.checkWireguardCali(ctx, nil)
+	c.checkWireguardCali(ctx, nil, nil)
 	if c.wgFails != 0 {
 		t.Fatalf("healthy iface wgFails=%d want 0", c.wgFails)
 	}
@@ -626,7 +626,7 @@ func TestCheckWireguardCaliAbsentAndHealthy(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.wgFails = 3 // pre-existing streak must survive the inconclusive read
-	c.checkWireguardCali(ctx, nil)
+	c.checkWireguardCali(ctx, nil, nil)
 	if c.wgFails != 3 {
 		t.Fatalf("unreadable iface wgFails=%d want streak kept at 3", c.wgFails)
 	}
@@ -639,13 +639,13 @@ func TestCheckWireguardCaliStreakAndRemedy(t *testing.T) {
 	wgIface(t, d, "down", "1")
 
 	// ConsecNeeded=2: the first down read only arms the streak.
-	c.checkWireguardCali(ctx, nil)
+	c.checkWireguardCali(ctx, nil, nil)
 	if c.wgFails != 1 {
 		t.Fatalf("first down read wgFails=%d want 1", c.wgFails)
 	}
 	// Confirmed down with no Running calico-node pod — diagnose
 	// only, no restart possible.
-	c.checkWireguardCali(ctx, nil)
+	c.checkWireguardCali(ctx, nil, nil)
 	if c.wgFails != 2 {
 		t.Fatalf("second down read wgFails=%d want 2", c.wgFails)
 	}
@@ -689,7 +689,7 @@ func TestCheckWireguardCaliStreakAndRemedy(t *testing.T) {
 	gotUID := deleteUIDPrecondition(f)
 	// Third confirmed read spends the last-calico-restart budget →
 	// ACTION line + pod delete.
-	c.checkWireguardCali(ctx, pod)
+	c.checkWireguardCali(ctx, nil, pod)
 	if log := f.LogLines(t); !strings.Contains(log,
 		"ACTION: calico-hygiene deleted pod kube-system/calico-node-abc"+
 			" - wireguard.cali down/no-carrier") {
@@ -707,8 +707,8 @@ func TestCheckWireguardCaliStreakAndRemedy(t *testing.T) {
 	}
 
 	// Re-accumulate ConsecNeeded reads while budget is spent → hits cooldown skip.
-	c.checkWireguardCali(ctx, pod)
-	c.checkWireguardCali(ctx, pod)
+	c.checkWireguardCali(ctx, nil, pod)
+	c.checkWireguardCali(ctx, nil, pod)
 	if log := f.LogLines(t); !strings.Contains(log,
 		"wireguard.cali down but pod restart in cooldown") {
 		t.Fatalf("want cooldown skip line, log=%q", log)

@@ -26,6 +26,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 // operatorWorkqueueCheck is the operator-workqueue-watchdog lease-holding zombie detector
@@ -60,6 +61,7 @@ type operatorWorkqueueCheck struct {
 
 	fluxProgState   map[string]*fluxProgTrack
 	fluxProgEmitted state.GaugeLedger[string]
+	fluxProgDryRun  bool
 	apiHealthzFn    func(ctx context.Context) error
 
 	// gwClassCtlr caches GatewayClass name → spec.controllerName for
@@ -73,7 +75,10 @@ type operatorWorkqueueCheck struct {
 // arm lazily on first use (gwClassCtlr stays lazily populated on
 // first resolve).
 func NewOperatorWorkqueueCheck(d *probefw.Deps) probefw.Check {
-	return &operatorWorkqueueCheck{Deps: d}
+	return &operatorWorkqueueCheck{
+		Deps:           d,
+		fluxProgDryRun: envx.Gate("OPERATOR_WATCHDOG_FLUX_PROGRESSING_DRY_RUN", false),
+	}
 }
 
 // operator-workqueue-watchdog — operator-workqueue-watchdog knobs. The signature-side
