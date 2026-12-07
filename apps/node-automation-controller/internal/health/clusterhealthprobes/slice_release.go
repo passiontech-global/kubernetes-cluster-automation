@@ -53,7 +53,7 @@ var checkSliceConsumers = map[string][]probefw.SweepSliceKind{
 	"service-lb-lifecycle-guard":         {probefw.SliceUnstructReads},
 	"k8s-upgrade-gang-guard":             {probefw.SliceUnstructReads},
 	"autoscaler-runaway-breaker":         {probefw.SliceReplicaSets, probefw.SliceUnstructReads},
-	"pod-terminating-sigkill-guard":      {probefw.SliceJobs},
+	"pod-terminating-sigkill-guard":      {probefw.SliceEvents, probefw.SliceJobs},
 	"cronjob-allow-runaway-guard":        {probefw.SliceJobs},
 	"apiserver-event-churn-guard":        {probefw.SliceEvents},
 	"kyverno-updaterequest-guard":        {probefw.SliceUnstructReads},

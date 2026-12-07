@@ -113,8 +113,9 @@ const (
 	// gauges) run at most once per SlowScanInterval while disk/inode
 	// pressure stays below SlowScanPressurePct, avoiding 500k-inode
 	// walks every 15m that inflate page-cache/dentry slab RAM.
-	ccSlowScanInterval    = time.Hour
-	ccSlowScanPressurePct = 75.0
+	ccSlowScanInterval        = time.Hour
+	ccSlowScanPressurePct     = 75.0
+	ccBaggageclaimWalkTimeout = 2 * time.Minute
 
 	// Filesystem-pressure thresholds (used percent) for the H3 early
 	// trigger — see Config.DiskHighPct/DiskCritPct.
@@ -205,8 +206,9 @@ type Config struct {
 	TrashInterval time.Duration // async .trash-* scan cadence (default 30s)
 	TrashMinAge   time.Duration // min age before deleting .trash-* (default 5s; <0 disables)
 
-	SlowScanInterval    time.Duration // heavy du/mise/go-mod cadence when disk calm (default 60m)
-	SlowScanPressurePct float64       // force heavy scan every sweep at/above this used % (default 75)
+	SlowScanInterval        time.Duration // heavy du/mise/go-mod cadence when disk calm (default 60m)
+	SlowScanPressurePct     float64       // force heavy scan every sweep at/above this used % (default 75)
+	BaggageclaimWalkTimeout time.Duration // sub-timeout bounding slow baggageclaim/overlay du walk (default 2m)
 
 	// DiskHighPct/DiskCritPct are used-percent thresholds on the
 	// filesystem holding a shared-cache — the H3 early trigger. The
@@ -231,6 +233,9 @@ type Config struct {
 	// slab after heavy directory walks — seam for tests;
 	// nil → hostexec.ReclaimSelfCgroupSlab(DefaultSelfSlabThreshold, DefaultSelfSlabKeep).
 	reclaimSlabFn func()
+	// baggageclaimWalkFn measures same-device deduplicated usage inside a
+	// Concourse PVC's baggageclaim tree — seam for tests; nil → diskUsageSameDevDedupeRoot.
+	baggageclaimWalkFn func(ctx context.Context, root *os.Root, expectedDev uint64, seenInos map[uint64]struct{}) uint64
 	// Clock supplies the current time — the shared timex.Cell seam; nil → system time.
 	Clock *timex.Cell
 
@@ -402,6 +407,12 @@ func (c *Config) applyDefaults() {
 	if c.SlowScanPressurePct <= 0 {
 		c.SlowScanPressurePct = ccSlowScanPressurePct
 	}
+	if c.BaggageclaimWalkTimeout <= 0 {
+		c.BaggageclaimWalkTimeout = ccBaggageclaimWalkTimeout
+	}
+	if c.baggageclaimWalkFn == nil {
+		c.baggageclaimWalkFn = diskUsageSameDevDedupeRoot
+	}
 	if c.DiskHighPct <= 0 {
 		c.DiskHighPct = ccDiskHighPct
 	}
@@ -501,8 +512,10 @@ func New(cfg Config, reg prometheus.Registerer) (*Pruner, error) {
 		initBase.TrashInterval = cfg.TrashInterval
 		initBase.TrashMinAge = cfg.TrashMinAge
 		initBase.SlowScanInterval = cfg.SlowScanInterval
+		initBase.BaggageclaimWalkTimeout = cfg.BaggageclaimWalkTimeout
 		initBase.statfsFn = cfg.statfsFn
 		initBase.reclaimSlabFn = cfg.reclaimSlabFn
+		initBase.baggageclaimWalkFn = cfg.baggageclaimWalkFn
 		initBase.Clock = cfg.Clock
 		initBase.ConfigPath = cfg.ConfigPath
 		initBase.envOverrides = cfg.envOverrides

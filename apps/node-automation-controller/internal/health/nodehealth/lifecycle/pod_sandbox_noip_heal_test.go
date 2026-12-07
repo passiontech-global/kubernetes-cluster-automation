@@ -245,4 +245,125 @@ func TestPodSandboxNoIPAutoRemediation(t *testing.T) {
 			t.Fatal("expected UID-preconditioned GracePeriodSeconds=0 delete on hung preStop pod")
 		}
 	})
+
+	t.Run("fsGroup PVC pod with VolumePermissionChangeInProgress or Initialized=False stays untouched", func(t *testing.T) {
+		t.Cleanup(func() {
+			podTerminatingStuckGauge.Reset()
+			heal.ConfigureBudget(0, 0)
+		})
+		heal.ConfigureBudget(10, time.Minute)
+		stsOwner := &metav1.OwnerReference{
+			APIVersion: "apps/v1", Kind: "StatefulSet", Name: "buildkitd", UID: "sts-bk", Controller: ptr.To(true),
+		}
+		boundPVC := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "concourse-buildkit", Name: "buildkit-state-buildkitd-0"},
+			Spec:       corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}},
+			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+
+		// Case A: Initialized=False + empty PodSandboxNotReady message (kubelet fsGroup walk pre-sandbox).
+		podInitFalse := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:       "concourse-buildkit",
+				Name:            "buildkitd-0",
+				UID:             types.UID("u-bk-0"),
+				OwnerReferences: []metav1.OwnerReference{*stsOwner},
+			},
+			Spec: corev1.PodSpec{
+				NodeName:        "worker-1",
+				SecurityContext: &corev1.PodSecurityContext{FSGroup: ptr.To(int64(1000))},
+				Volumes: []corev1.Volume{{
+					Name:         "state",
+					VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: boundPVC.Name}},
+				}},
+				Containers: []corev1.Container{{Name: "buildkitd", Image: "moby/buildkit:v0.35.1-rootless"}},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodPending,
+				Conditions: []corev1.PodCondition{
+					{
+						Type:               corev1.PodInitialized,
+						Status:             corev1.ConditionFalse,
+						Reason:             "ContainersNotInitialized",
+						LastTransitionTime: metav1.NewTime(base.Add(-10 * time.Minute)),
+					},
+					{
+						Type:               corev1.PodReadyToStartContainers,
+						Status:             corev1.ConditionFalse,
+						Reason:             "PodSandboxNotReady",
+						LastTransitionTime: metav1.NewTime(base.Add(-10 * time.Minute)),
+					},
+				},
+			},
+		}
+
+		// Case B: VolumePermissionChangeInProgress event protects even without Initialized=False.
+		podEv := sandboxNoIPPod("concourse-buildkit", "buildkitd-1", "u-bk-1", "worker-1", stsOwner, base.Add(-10*time.Minute))
+		podEv.Spec.SecurityContext = &corev1.PodSecurityContext{FSGroup: ptr.To(int64(1000))}
+		podEv.Spec.Volumes = podInitFalse.Spec.Volumes
+		volEv := &corev1.Event{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "concourse-buildkit", Name: "vol-perm-ev"},
+			InvolvedObject: corev1.ObjectReference{
+				Kind: "Pod", Namespace: "concourse-buildkit", Name: "buildkitd-1", UID: podEv.UID,
+			},
+			Reason:        "VolumePermissionChangeInProgress",
+			Type:          corev1.EventTypeNormal,
+			LastTimestamp: metav1.NewTime(base.Add(-2 * time.Minute)),
+		}
+
+		cs := fake.NewSimpleClientset(sandboxReadyNode("worker-1"), boundPVC, podInitFalse, podEv, volEv)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewPodTerminatingSigkillGuard(p)
+		probetest.FreezeNow(p, base)
+
+		res := probetest.Drive(t, t.Context(), p, chk)
+		if !res.Pass {
+			t.Fatalf("fsGroup volume setup in progress should not fail or delete pods, got %+v", res)
+		}
+		for _, name := range []string{"buildkitd-0", "buildkitd-1"} {
+			if _, err := cs.CoreV1().Pods("concourse-buildkit").Get(t.Context(), name, metav1.GetOptions{}); err != nil {
+				t.Fatalf("pod %s mid-fsGroup walk must NOT be deleted: %v", name, err)
+			}
+		}
+	})
+
+	t.Run("fsGroup PVC pod WITH explicit CNI error and no volume-permission event IS still recycled", func(t *testing.T) {
+		t.Cleanup(func() {
+			podTerminatingStuckGauge.Reset()
+			heal.ConfigureBudget(0, 0)
+		})
+		heal.ConfigureBudget(10, time.Minute)
+		stsOwner := &metav1.OwnerReference{
+			APIVersion: "apps/v1", Kind: "StatefulSet", Name: "buildkitd", UID: "sts-bk2", Controller: ptr.To(true),
+		}
+		boundPVC := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "concourse-buildkit", Name: "buildkit-state-buildkitd-0"},
+			Spec:       corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}},
+			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+		cniBroken := sandboxNoIPPod("concourse-buildkit", "buildkitd-0", "u-bk-cni", "worker-1", stsOwner, base.Add(-10*time.Minute))
+		cniBroken.Spec.SecurityContext = &corev1.PodSecurityContext{FSGroup: ptr.To(int64(1000))}
+		cniBroken.Spec.Volumes = []corev1.Volume{{
+			Name:         "state",
+			VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: boundPVC.Name}},
+		}}
+		cniBroken.Status.Conditions = append(cniBroken.Status.Conditions, corev1.PodCondition{
+			Type:               corev1.PodInitialized,
+			Status:             corev1.ConditionFalse,
+			Reason:             "ContainersNotInitialized",
+			LastTransitionTime: metav1.NewTime(base.Add(-10 * time.Minute)),
+		})
+		cs := fake.NewSimpleClientset(sandboxReadyNode("worker-1"), boundPVC, cniBroken)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewPodTerminatingSigkillGuard(p)
+		probetest.FreezeNow(p, base)
+
+		res := probetest.Drive(t, t.Context(), p, chk)
+		if res.Pass {
+			t.Fatal("expected failure verdict when pod has explicit CNI error")
+		}
+		if _, err := cs.CoreV1().Pods("concourse-buildkit").Get(t.Context(), "buildkitd-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected CNI-broken pod recycled, err=%v", err)
+		}
+	})
 }

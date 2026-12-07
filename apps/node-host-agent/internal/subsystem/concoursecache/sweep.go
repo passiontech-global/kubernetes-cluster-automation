@@ -45,8 +45,10 @@ func (p *Pruner) currentConfig() Config {
 	base.TrashInterval = p.cfg.TrashInterval
 	base.TrashMinAge = p.cfg.TrashMinAge
 	base.SlowScanInterval = p.cfg.SlowScanInterval
+	base.BaggageclaimWalkTimeout = p.cfg.BaggageclaimWalkTimeout
 	base.statfsFn = p.cfg.statfsFn
 	base.reclaimSlabFn = p.cfg.reclaimSlabFn
+	base.baggageclaimWalkFn = p.cfg.baggageclaimWalkFn
 	base.Clock = p.cfg.Clock
 	base.ConfigPath = p.cfg.ConfigPath
 	pf := p.reloader.Get()
@@ -85,7 +87,12 @@ func (p *Pruner) Sweep(ctx context.Context, openebsRoot string) error {
 	if doSlowScan {
 		bucketTotals = newBucketTotalsMap()
 	}
-	var baggageclaimTotal, trashIndicatorTotal, sharedCacheTotal uint64
+	var trashIndicatorTotal, sharedCacheTotal uint64
+	type concoursePVCRef struct {
+		name        string
+		hasOverlays bool
+	}
+	var concoursePVCs []concoursePVCRef
 	for _, e := range entries {
 		if err := ctx.Err(); err != nil {
 			p.cycles.WithLabelValues("abort").Inc()
@@ -98,18 +105,25 @@ func (p *Pruner) Sweep(ctx context.Context, openebsRoot string) error {
 		if err != nil {
 			continue
 		}
-		bc, tr, sc := p.processConcoursePVCWith(ctx, cfg, pvcRoot, filepath.Join(openebsRoot, e.Name()), doSlowScan, bucketTotals)
+		isConcourse, hasOverlays, tr, sc := p.processConcoursePVCSharedCacheWith(ctx, cfg, pvcRoot, filepath.Join(openebsRoot, e.Name()), doSlowScan, bucketTotals)
 		_ = pvcRoot.Close()
-		baggageclaimTotal += bc
 		trashIndicatorTotal += tr
 		sharedCacheTotal += sc
+		if isConcourse {
+			concoursePVCs = append(concoursePVCs, concoursePVCRef{
+				name:        e.Name(),
+				hasOverlays: hasOverlays,
+			})
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		p.cycles.WithLabelValues("abort").Inc()
 		return err
 	}
 	if doSlowScan {
-		p.setBaggageclaimBytesIfUnchanged(baggageclaimTotal, genBefore)
+		// Publish shared-cache totals and per-bucket breakdowns BEFORE the
+		// heavy baggageclaim/overlay walk so a slow or timed-out baggageclaim
+		// walk never starves shared-cache metrics or blocks future sweeps.
 		p.sharedCacheBytes.Set(float64(sharedCacheTotal))
 		for b, v := range bucketTotals {
 			p.sharedCacheBucketBytes.WithLabelValues(b).Set(float64(v))
@@ -117,6 +131,40 @@ func (p *Pruner) Sweep(ctx context.Context, openebsRoot string) error {
 		p.markSlowScan(now)
 	}
 	p.setTrashBytesIfUnchanged(trashIndicatorTotal, genBefore)
+
+	if doSlowScan {
+		if len(concoursePVCs) == 0 {
+			p.setBaggageclaimBytesIfUnchanged(0, genBefore)
+		} else {
+			bcCtx, bcCancel := context.WithTimeout(ctx, cfg.BaggageclaimWalkTimeout)
+			var baggageclaimTotal uint64
+			for _, pvc := range concoursePVCs {
+				if bcCtx.Err() != nil {
+					break
+				}
+				pvcRoot, oerr := openSubRootNoSymlink(root, pvc.name)
+				if oerr != nil {
+					continue
+				}
+				baggageclaimTotal += p.walkConcourseBaggageclaimRoot(bcCtx, cfg, pvcRoot, pvc.hasOverlays)
+				_ = pvcRoot.Close()
+			}
+			bcErr := bcCtx.Err()
+			bcCancel()
+			if err := ctx.Err(); err != nil {
+				p.cycles.WithLabelValues("abort").Inc()
+				return err
+			}
+			if bcErr != nil {
+				logger().With("subsystem", "concourse-cache").Warn(
+					"baggageclaim disk-usage walk timed out — keeping shared-cache metrics and advancing sweep",
+					"timeout", cfg.BaggageclaimWalkTimeout,
+					"partialGiB", float64(baggageclaimTotal)/(1<<30))
+			} else {
+				p.setBaggageclaimBytesIfUnchanged(baggageclaimTotal, genBefore)
+			}
+		}
+	}
 	p.reclaimSlab()
 	p.cycles.WithLabelValues("ok").Inc()
 	return nil
@@ -159,20 +207,16 @@ func (p *Pruner) setBaggageclaimBytesIfUnchanged(bytes uint64, genBefore uint64)
 	}
 }
 
-// processConcoursePVCWith prunes shared-cache inside pvcRoot (if present)
-// and returns (baggageclaimBytes, trashIndicatorBytes, sharedCacheBytes)
-// for the PVC. Heavy full-tree disk usage walks (shared-cache and
-// overlays/containerd) only run when doSlowScan is true; .trash-* is
-// counted in O(1) without walking pending-delete trees. PVCs without
-// shared-cache and without .trash-* are non-Concourse volumes (e.g.
-// Garage/CNPG/Loki) and return all zeroes.
-func (p *Pruner) processConcoursePVCWith(ctx context.Context, cfg Config, pvcRoot *os.Root, pvcDisplay string, doSlowScan bool, bucketTotals map[string]uint64) (baggageclaimBytes, trashBytes, sharedCacheBytes uint64) {
+// processConcoursePVCSharedCacheWith prunes shared-cache inside pvcRoot
+// (if present) and returns (isConcourse, hasOverlays, trashIndicatorBytes,
+// sharedCacheBytes). PVCs without shared-cache and without .trash-* are
+// non-Concourse volumes (e.g. Garage/CNPG/Loki) and return false/zeroes.
+func (p *Pruner) processConcoursePVCSharedCacheWith(ctx context.Context, cfg Config, pvcRoot *os.Root, pvcDisplay string, doSlowScan bool, bucketTotals map[string]uint64) (isConcourse, hasOverlays bool, trashBytes, sharedCacheBytes uint64) {
 	pvcEntries, err := fs.ReadDir(pvcRoot.FS(), ".")
 	if err != nil {
-		return 0, 0, 0
+		return false, false, 0, 0
 	}
 	hasSharedCache := false
-	hasOverlays := false
 	var trashDirs uint64
 	for _, pe := range pvcEntries {
 		name := pe.Name()
@@ -188,7 +232,7 @@ func (p *Pruner) processConcoursePVCWith(ctx context.Context, cfg Config, pvcRoo
 		}
 	}
 	if !hasSharedCache && trashDirs == 0 {
-		return 0, 0, 0
+		return false, false, 0, 0
 	}
 	trashBytes = trashDirs * 4096
 
@@ -198,21 +242,29 @@ func (p *Pruner) processConcoursePVCWith(ctx context.Context, cfg Config, pvcRoo
 			_ = scRoot.Close()
 		}
 	}
+	return true, hasOverlays, trashBytes, sharedCacheBytes
+}
 
-	if !doSlowScan {
-		return 0, trashBytes, 0
+func (p *Pruner) walkConcourseBaggageclaimRoot(ctx context.Context, cfg Config, pvcRoot *os.Root, hasOverlays bool) uint64 {
+	pvcEntries, err := fs.ReadDir(pvcRoot.FS(), ".")
+	if err != nil {
+		return 0
 	}
-
 	var pvcDev uint64
 	if stInfo, err := pvcRoot.Stat("."); err == nil {
 		if st, ok := stInfo.Sys().(*syscall.Stat_t); ok {
 			pvcDev = st.Dev
 		}
 	}
+	walkFn := cfg.baggageclaimWalkFn
+	if walkFn == nil {
+		walkFn = diskUsageSameDevDedupeRoot
+	}
+	var baggageclaimBytes uint64
 	seenInos := map[uint64]struct{}{}
 	for _, pe := range pvcEntries {
 		if ctx.Err() != nil {
-			return baggageclaimBytes, trashBytes, sharedCacheBytes
+			return baggageclaimBytes
 		}
 		name := pe.Name()
 		if name == concourse.SharedCacheName || strings.HasPrefix(name, ".") || pe.Type()&fs.ModeSymlink != 0 {
@@ -227,7 +279,7 @@ func (p *Pruner) processConcoursePVCWith(ctx context.Context, cfg Config, pvcRoo
 		}
 		if pe.IsDir() {
 			if subRoot, err := openSubRootNoSymlink(pvcRoot, name); err == nil {
-				baggageclaimBytes += diskUsageSameDevDedupeRoot(ctx, subRoot, pvcDev, seenInos)
+				baggageclaimBytes += walkFn(ctx, subRoot, pvcDev, seenInos)
 				_ = subRoot.Close()
 			}
 		} else if info, err := pe.Info(); err == nil && info.Mode()&os.ModeSymlink == 0 {
@@ -246,7 +298,7 @@ func (p *Pruner) processConcoursePVCWith(ctx context.Context, cfg Config, pvcRoo
 		}
 	}
 	p.reclaimSlab()
-	return baggageclaimBytes, trashBytes, sharedCacheBytes
+	return baggageclaimBytes
 }
 
 func (p *Pruner) pruneSharedCacheRootWith(ctx context.Context, cfg Config, scRoot *os.Root, scDisplay string, doSlowScan bool, bucketTotals map[string]uint64) uint64 {
