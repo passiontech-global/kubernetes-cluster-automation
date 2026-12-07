@@ -31,15 +31,7 @@ import (
 // the stateful-split-brain signature watches; the Dragonfly/db-operator
 // auto-heals live in stateful_masterless_heals.go / db_operator_heals.go.
 type statefulMasterlessCheck struct {
-	*probefw.Deps
-
 	// stateful-masterless-services watchdog state (serial sweep — unguarded):
-	//   - stsZeroSince: "ns/svc/sts" → first sweep the master-role
-	//     Service showed 0 Ready endpoints.
-	//   - stsZeroEmitted: the emitted-gauge ledger for
-	//     statefulServiceZeroEndpointsGauge — a tuple not re-seen gets
-	//     DeleteLabelValues, not a stale 1 (same hygiene as the
-	//     webhook guard's brokenEmitted).
 	//   - drHealed: operator pod controller "ns/<rs>" → last delete
 	//     (kube.PodControllerKey — the ReplicaSet outlives every pod
 	//     it spawns) — the in-RAM half of the 30m dragonfly heal
@@ -54,21 +46,33 @@ type statefulMasterlessCheck struct {
 	//     per-STS: a single shared stamp let a second Dragonfly STS ride
 	//     on an unrelated STS's operator bounce and skip its settle
 	//     window entirely.
-	stsZeroSince   state.FirstSeenLedger
-	stsZeroEmitted state.GaugeLedger[string]
-	drHealed       state.CooldownSet
-	drPodHealed    state.CooldownSet
-	drOpHealed     state.CooldownSet
+	drHealed    state.CooldownSet
+	drPodHealed state.CooldownSet
+	drOpHealed  state.CooldownSet
 	// stateful-split-brain signature watches — each owns its ledgers (see
 	// split_brain.go / site_skew.go).
 	splitBrain splitBrainWatch
 	siteSkew   siteSkewWatch
 }
 
-// newStatefulMasterlessCheck builds the stateful-masterless-services check — the ledgers
+// NewStatefulMasterlessCheck builds the stateful-masterless-services check — the ledgers
 // arm lazily on first use (the GaugeLedger zero value is ready).
 func NewStatefulMasterlessCheck(d *probefw.Deps) probefw.Check {
-	return &statefulMasterlessCheck{Deps: d}
+	p := &statefulMasterlessCheck{}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:  CheckNameStatefulMasterless,
+		Gauge: statefulServiceZeroEndpointsGauge,
+		Run:   p.run,
+	})
+}
+
+func newStatefulMasterlessCheckForTest(d *probefw.Deps) (*probefw.ManagedCheck, *statefulMasterlessCheck) {
+	p := &statefulMasterlessCheck{}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:  CheckNameStatefulMasterless,
+		Gauge: statefulServiceZeroEndpointsGauge,
+		Run:   p.run,
+	}), p
 }
 
 // stateful-masterless-services — stateful-masterless-services knobs.
@@ -248,8 +252,8 @@ func dragonflyOwned(sts *appsv1.StatefulSet) bool {
 // The per-sweep phases (census → candidate pairing → streak/signature
 // eval → report close → heal dispatch → verdict) live in
 // stateful_masterless_sweep.go.
-func (p *statefulMasterlessCheck) Run(ctx context.Context) probefw.Result {
-	s, err := p.beginMasterlessSweep(ctx)
+func (p *statefulMasterlessCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	s, err := p.beginMasterlessSweep(ctx, sc)
 	if err != nil {
 		return probefw.Result{Infra: err}
 	}
@@ -279,7 +283,7 @@ func podMasterRole(pod *corev1.Pod) bool {
 // for Percona/PostgreSQL/NATS the check leaves this evidence trail
 // for the on-call engineer instead of acting on it. Diagnostics
 // only: a list failure must not escalate into a run error.
-func (p *statefulMasterlessCheck) logStatefulPodRoles(ctx context.Context, log logr.Logger, sig masterSvc) {
+func (p *statefulMasterlessCheck) logStatefulPodRoles(ctx context.Context, d *probefw.Deps, log logr.Logger, sig masterSvc) {
 	var sel labels.Selector
 	var err error
 	if sig.sts != nil {
@@ -290,7 +294,7 @@ func (p *statefulMasterlessCheck) logStatefulPodRoles(ctx context.Context, log l
 	if err != nil {
 		return
 	}
-	allPods, err := p.AllPods(ctx)
+	allPods, err := d.AllPods(ctx)
 	if err != nil {
 		return
 	}

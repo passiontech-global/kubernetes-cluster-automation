@@ -15,7 +15,6 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -250,6 +249,7 @@ func parseTargets(raw, defaultWindow string) ([]targetConfig, error) {
 // KineCNPGMaintCheck implements periodic Kine CNPG primary stats export,
 // advisory-locked emergency compaction, and scheduled CONCURRENTLY reindexing.
 type KineCNPGMaintCheck struct {
+	*probefw.ManagedCheck
 	*probefw.Deps
 
 	targetsRaw     string
@@ -295,7 +295,7 @@ func NewKineCNPGMaintCheck(d *probefw.Deps) probefw.Check {
 	defSSL := envx.Getenv("NODE_AUTOMATION_KINE_CNPG_SSL_MODE", defaultSSLMode)
 
 	targets, parseErr := parseTargets(targetsRaw, defWindow)
-	return &KineCNPGMaintCheck{
+	c := &KineCNPGMaintCheck{
 		Deps:               d,
 		targetsRaw:         targetsRaw,
 		targets:            targets,
@@ -315,6 +315,11 @@ func NewKineCNPGMaintCheck(d *probefw.Deps) probefw.Check {
 		opener:             openPGXSession,
 		pauseSleepFn:       sleepCtx,
 	}
+	c.ManagedCheck = probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name: CheckNameKineCNPGMaint,
+		Run:  c.run,
+	})
+	return c
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {
@@ -338,8 +343,7 @@ func (c *KineCNPGMaintCheck) PerCheckTimeout() time.Duration {
 	return maintCheckTimeout
 }
 
-// Run audits and maintains each configured CNPG Kine primary cluster.
-func (c *KineCNPGMaintCheck) Run(ctx context.Context) probefw.Result {
+func (c *KineCNPGMaintCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameKineCNPGMaint)
 	if c.Policy != nil {
 		ctx = heal.WithPolicy(ctx, c.Policy)
@@ -361,8 +365,8 @@ func (c *KineCNPGMaintCheck) Run(ctx context.Context) probefw.Result {
 		return probefw.Result{Pass: true}
 	}
 
-	log := logf.FromContext(ctx)
-	now := c.Now()
+	log := sc.Log
+	now := sc.Now
 	opener := c.opener
 	if opener == nil {
 		opener = openPGXSession

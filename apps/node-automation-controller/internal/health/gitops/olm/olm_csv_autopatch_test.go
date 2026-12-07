@@ -359,7 +359,7 @@ func TestAutoApproveStuckInstallPlanPatchesApprovedField(t *testing.T) {
 			return false, nil, nil // fall through to the fake's write
 		})
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-	chk := NewOlmHealthCheck(p).(*olmHealthCheck)
+	chk, _ := newOlmHealthCheckForTest(p)
 
 	chk.autoApproveStuckInstallPlans(t.Context(), logr.Discard(), base)
 	if len(bodies) != 1 {
@@ -422,7 +422,7 @@ func TestAutoApproveStuckInstallPlanQuietPaths(t *testing.T) {
 					return false, nil, nil
 				})
 			p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-			chk := NewOlmHealthCheck(p).(*olmHealthCheck)
+			chk, _ := newOlmHealthCheckForTest(p)
 			chk.autoApproveStuckInstallPlans(t.Context(), logr.Discard(), base)
 			if patches != 0 {
 				t.Fatalf("%s: patched %d times, want 0", c.name, patches)
@@ -451,7 +451,7 @@ func TestAutoApproveStuckInstallPlanCooldownGate(t *testing.T) {
 			return false, nil, nil
 		})
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-	chk := NewOlmHealthCheck(p).(*olmHealthCheck)
+	chk, _ := newOlmHealthCheckForTest(p)
 
 	chk.autoApproveStuckInstallPlans(t.Context(), logr.Discard(), base)
 	if patches != 0 {
@@ -480,7 +480,7 @@ func TestAutoPatchOperatorCSVsPatchSubtreeOnly(t *testing.T) {
 			body = string(action.(ktesting.PatchAction).GetPatch())
 			return false, nil, nil
 		})
-	chk := NewOlmHealthCheck(probetest.NewDeps(fake.NewSimpleClientset(), dyn)).(*olmHealthCheck)
+	chk, _ := newOlmHealthCheckForTest(probetest.NewDeps(fake.NewSimpleClientset(), dyn))
 
 	chk.autoPatchOperatorCSVs(t.Context(), logr.Discard(), time.Now())
 	if body == "" {
@@ -555,7 +555,7 @@ func TestAutoPatchOperatorCSVsGateAndStamp(t *testing.T) {
 			body = string(action.(ktesting.PatchAction).GetPatch())
 			return false, nil, nil
 		})
-	chk := NewOlmHealthCheck(probetest.NewDeps(fake.NewSimpleClientset(), dyn)).(*olmHealthCheck)
+	chk, _ := newOlmHealthCheckForTest(probetest.NewDeps(fake.NewSimpleClientset(), dyn))
 
 	// First sweep: drift healed, stamp landed.
 	chk.autoPatchOperatorCSVs(t.Context(), logr.Discard(), base)
@@ -595,7 +595,7 @@ func TestAutoPatchOperatorCSVsGateAndStamp(t *testing.T) {
 		})
 	// A FRESH check process — the prober owns its instances, so a new
 	// prober is the restarted operator: empty csvPatched ledger.
-	chk2 := NewOlmHealthCheck(probetest.NewDeps(fake.NewSimpleClientset(), dyn)).(*olmHealthCheck)
+	chk2, _ := newOlmHealthCheckForTest(probetest.NewDeps(fake.NewSimpleClientset(), dyn))
 	chk2.autoPatchOperatorCSVs(t.Context(), logr.Discard(),
 		base.Add(10*time.Minute))
 	if patches != 0 {
@@ -618,7 +618,7 @@ func TestAutoPatchOperatorCSVsRefundsBudgetOnForbiddenAndDryRun(t *testing.T) {
 				csv.GetName(), nil)
 		})
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-	chk := NewOlmHealthCheck(p).(*olmHealthCheck)
+	chk, _ := newOlmHealthCheckForTest(p)
 
 	chk.autoPatchOperatorCSVs(t.Context(), logr.Discard(), base)
 	if proceed, _ := chk.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "verify-budget", Cooldown: time.Minute, Now: base}); !proceed {
@@ -630,11 +630,11 @@ func TestAutoApproveAndAutoPatchSkipIncErrorOnCanceledCtx(t *testing.T) {
 	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	dyn := probetest.OpDyn()
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-	chk := NewOlmHealthCheck(p).(*olmHealthCheck)
+	chk, _ := newOlmHealthCheckForTest(p)
 
 	cctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	sctx := probetest.SweepCtx(cctx, chk.Deps)
+	sctx := probetest.SweepCtx(cctx, p)
 
 	before := probetest.CounterSnapshot(t, chk.Name)
 	chk.autoPatchOperatorCSVs(sctx, logr.Discard(), base)

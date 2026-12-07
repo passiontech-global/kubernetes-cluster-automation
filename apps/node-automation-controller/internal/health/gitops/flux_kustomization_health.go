@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
@@ -56,19 +55,22 @@ type fluxKustomizationHealthCheck struct {
 	sourceLockCooldown    state.CooldownSet
 	sourceLockEmitted     state.GaugeLedger[string]
 	sourceLockEventCool   state.CooldownSet
-	// emitted is the emitted-gauge ledger — a tuple that stops being
-	// reported gets DeleteLabelValues'd rather than leaking a stale 1.
-	emitted state.GaugeLedger[string]
 }
 
 // NewFluxKustomizationHealthCheck builds the flux-stuck check — its
 // state is the cooldown/gauge ledgers (zero value usable); the
 // maintenance verdict rides the shared Deps memo.
 func NewFluxKustomizationHealthCheck(d *probefw.Deps) probefw.Check {
-	return &fluxKustomizationHealthCheck{
+	c := &fluxKustomizationHealthCheck{
 		Deps:                  d,
 		sourceLockHealEnabled: envx.Gate(fluxSourceLockHealEnv, true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameFluxKustomizationHealth,
+		Gauge:     fluxKustomizationStuckGauge,
+		WhyPrefix: "flux kustomizations stuck: ",
+		Run:       c.run,
+	})
 }
 
 const (
@@ -131,12 +133,12 @@ func init() {
 // real health failure). The check FAILs while qualifying
 // Kustomizations exist — remediation is best-effort, detection is
 // the contract.
-func (p *fluxKustomizationHealthCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
+func (p *fluxKustomizationHealthCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
 	if r := p.RequireDyn("flux kustomization check"); r != nil {
 		return *r
 	}
-	now := p.Now()
+	now := sc.Now
 	// reconcileHealed keys on Kustomization names that die with the
 	// object — bound the map so decommissioned names' stamps cannot
 	// accumulate (pruned every sweep, not only on a stuck hit).
@@ -144,7 +146,6 @@ func (p *fluxKustomizationHealthCheck) Run(ctx context.Context) probefw.Result {
 	// sourceNudgeHealed is the flux-source-artifact-heal ArtifactFailed source-side
 	// twin — same append-only ledger, same prune cadence.
 	p.sourceNudgeHealed.PruneExpired(now, fluxKustHealCooldown)
-	var rep probefw.SweepReport
 	// The snapshot's per-GVR census memoizes the RAW error — the
 	// IsNotFound/NoMatch "Flux not installed" interpretation stays
 	// here.
@@ -153,8 +154,7 @@ func (p *fluxKustomizationHealthCheck) Run(ctx context.Context) probefw.Result {
 	case kube.IsCRDAbsent(err):
 		// CRD absent — Flux Kustomizations not installed, though GitRepository
 		// CRD might still exist independently.
-		kustRes := rep.Result(&p.emitted, fluxKustomizationStuckGauge.DeleteLabelValues,
-			"flux kustomizations stuck: ", ", ")
+		kustRes := sc.Finish()
 		lockWhy := p.reconcileFluxGitRepoIndexLock(ctx, log, now)
 		if lockWhy != "" {
 			kustRes.Pass = false
@@ -184,13 +184,11 @@ func (p *fluxKustomizationHealthCheck) Run(ctx context.Context) probefw.Result {
 			continue
 		}
 		ns, name, reason := kust.GetNamespace(), kust.GetName(), cond.Reason
-		rep.Emit(fluxKustomizationStuckGauge, ns+"/"+name+"/"+reason,
-			[]string{ns, name, reason},
+		sc.Emit(ns+"/"+name+"/"+reason, []string{ns, name, reason},
 			fmt.Sprintf("%s/%s(%s)", ns, name, reason))
 		p.maybeNudgeKustomization(ctx, log, kust, reason, now)
 	}
-	res := rep.Result(&p.emitted, fluxKustomizationStuckGauge.DeleteLabelValues,
-		"flux kustomizations stuck: ", ", ")
+	res := sc.Finish()
 	if lockWhy := p.reconcileFluxGitRepoIndexLock(ctx, log, now); lockWhy != "" {
 		res.Pass = false
 		if res.Why == "" {

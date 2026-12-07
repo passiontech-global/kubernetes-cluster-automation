@@ -14,32 +14,26 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 // rabbitMQQuorumHealthCheck is the RabbitMQ quorum-health watchdog.
-type rabbitMQQuorumHealthCheck struct {
-	*probefw.Deps
+type rabbitMQQuorumHealthCheck struct{}
 
-	// seen tracks each Prometheus-flagged pod's first-seen sweep —
-	// the >=10m persistence window for the alarm/partition heal;
-	// pruned when the signal clears so a later flap re-arms.
-	seen state.FirstSeenLedger
-	// emitted is the emitted-gauge ledger — a tuple that stops
-	// being reported gets DeleteLabelValues'd rather than leaking a
-	// stale 1.
-	emitted state.GaugeLedger[string]
-}
-
-// newRabbitMQQuorumHealthCheck builds the rabbitmq-quorum-health check — its state
-// is the seen/emitted ledgers (zero value usable); heal cooldowns
-// ride the shared Deps.Heals set via deletePodHeal.
+// NewRabbitMQQuorumHealthCheck builds the rabbitmq-quorum-health check — its state
+// is the ManagedCheck seen/emitted ledgers; heal cooldowns
+// ride the shared Deps.Heals set via DeletePodHeal.
 func NewRabbitMQQuorumHealthCheck(d *probefw.Deps) probefw.Check {
-	return &rabbitMQQuorumHealthCheck{Deps: d}
+	p := &rabbitMQQuorumHealthCheck{}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameRabbitMQQuorum,
+		Gauge:     rabbitMQQuorumUnhealthyGauge,
+		WhyPrefix: "rabbitmq quorum/partition signals: ",
+		JoinSep:   ", ",
+		Run:       p.run,
+	})
 }
 
 const (
@@ -143,17 +137,18 @@ func rabbitReadySiblings(readyBySTS map[string]int, pod *corev1.Pod) int {
 // cluster re-forms quorum around it. The sweep is collect
 // (rabbitmq_quorum_collect.go) → heal (rabbitmq_quorum_heals.go) →
 // report; Run below is only the orchestration.
-func (p *rabbitMQQuorumHealthCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
+func (p *rabbitMQQuorumHealthCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
+	firstSeen := sc.Check.FirstSeen()
 
-	census, err := collectRabbitCensus(ctx, p.Deps, log)
+	census, err := collectRabbitCensus(ctx, sc.Deps, log)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
-	findings, promDegraded := rabbitPromFindings(ctx, p.Deps, log, census)
+	findings, promDegraded := rabbitPromFindings(ctx, sc.Deps, log, census)
 
-	hp := newRabbitHealPass(p, log, now, census, findings)
+	hp := newRabbitHealPass(sc.Deps, firstSeen, log, now, census, findings)
 	hp.scanUnready(ctx)
 	hp.healPromFindings(ctx)
 	if !promDegraded {
@@ -164,14 +159,13 @@ func (p *rabbitMQQuorumHealthCheck) Run(ctx context.Context) probefw.Result {
 	} else {
 		// Even while Prometheus is degraded, prune first-seen stamps
 		// for pods that are no longer in the live census.
-		p.seen.Prune(func(k string) bool {
+		firstSeen.Prune(func(k string) bool {
 			podKey := strings.TrimPrefix(k, "prom/")
 			_, ok := census.byName[podKey]
 			return ok
 		})
 	}
 
-	var rep probefw.SweepReport
 	for key, reasons := range findings {
 		rs := make([]string, 0, len(reasons))
 		for r := range reasons {
@@ -187,15 +181,13 @@ func (p *rabbitMQQuorumHealthCheck) Run(ctx context.Context) probefw.Result {
 			// subject).
 			parts := strings.SplitN(key, "/", 3)
 			if len(parts) == 3 {
-				rep.Flag(rabbitMQQuorumUnhealthyGauge, key+"/"+joined,
-					[]string{parts[1], parts[2], joined})
-				rep.Find(key + "(" + joined + ")")
+				sc.Flag(key+"/"+joined, parts[1], parts[2], joined)
+				sc.Report.Find(key + "(" + joined + ")")
 			}
 		} else if pod, ok := census.byName[key]; ok {
 			ns := strings.SplitN(key, "/", 2)[0]
-			rep.Flag(rabbitMQQuorumUnhealthyGauge, key+"/"+joined,
-				[]string{ns, pod.Name, joined})
-			rep.Find(key + "(" + joined + ")")
+			sc.Flag(key+"/"+joined, ns, pod.Name, joined)
+			sc.Report.Find(key + "(" + joined + ")")
 		}
 	}
 	if promDegraded {
@@ -217,7 +209,7 @@ func (p *rabbitMQQuorumHealthCheck) Run(ctx context.Context) probefw.Result {
 		for _, pod := range census.members {
 			liveNS[pod.Namespace] = true
 		}
-		for k, lv := range p.emitted.Last() {
+		for k, lv := range sc.Last() {
 			i := strings.LastIndex(k, "/")
 			if i <= 0 {
 				continue
@@ -237,10 +229,10 @@ func (p *rabbitMQQuorumHealthCheck) Run(ctx context.Context) probefw.Result {
 			} else if _, ok := census.byName[subjectKey]; !ok {
 				continue
 			}
-			rep.Carry(k, lv)
-			rep.Find(k)
+			sc.Report.Carry(k, lv)
+			sc.Report.Find(k)
 		}
 	}
-	return rep.Result(&p.emitted, rabbitMQQuorumUnhealthyGauge.DeleteLabelValues,
+	return sc.Report.Result(sc.Check.Emitted(), rabbitMQQuorumUnhealthyGauge.DeleteLabelValues,
 		"rabbitmq quorum/partition signals: ", ", ")
 }

@@ -110,7 +110,7 @@ func TestAutoscalerRunawayHPAAndKEDACRDSafe(t *testing.T) {
 	dyn := probetest.OpDyn(so)
 
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewAutoscalerRunawayBreaker(p).(*autoscalerRunawayBreakerCheck)
+	chk := NewAutoscalerRunawayBreaker(p)
 
 	// Sweep 1: baseline 2 replicas -> Pass.
 	probetest.FreezeNow(p, base)
@@ -183,7 +183,7 @@ func TestAutoscalerRunawayOptInPauseAutoUnpauseAndMutex(t *testing.T) {
 	cs := fake.NewSimpleClientset(objs...)
 
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewAutoscalerRunawayBreaker(p).(*autoscalerRunawayBreakerCheck)
+	chk := NewAutoscalerRunawayBreaker(p)
 
 	// Sweep 1: baseline.
 	probetest.FreezeNow(p, base)
@@ -275,7 +275,7 @@ func TestAutoscalerRunawayIgnoresYoungPendingPods(t *testing.T) {
 	cs := fake.NewSimpleClientset(objs...)
 
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewAutoscalerRunawayBreaker(p).(*autoscalerRunawayBreakerCheck)
+	chk := NewAutoscalerRunawayBreaker(p)
 
 	probetest.FreezeNow(p, base)
 	_ = probetest.Drive(t, t.Context(), p, chk)
@@ -348,7 +348,7 @@ func TestAutoscalerRunawayB15ScaledObjectFailurePreservesKEDAHistoryAndGauges(t 
 	})
 
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewAutoscalerRunawayBreaker(p).(*autoscalerRunawayBreakerCheck)
+	inner, chk := newAutoscalerRunawayBreakerForTest(p)
 
 	// Sweep 1: baseline 2 replicas -> Pass.
 	probetest.FreezeNow(p, base)
@@ -380,7 +380,7 @@ func TestAutoscalerRunawayB15ScaledObjectFailurePreservesKEDAHistoryAndGauges(t 
 	}); !ok || v != 1 {
 		t.Fatalf("expected carried KEDA runaway gauge=1 when HPA succeeds and ScaledObject 403s, got (%v, %v)", v, ok)
 	}
-	if _, ok := chk.replicaHistory["apps/Deployment/worker"]; !ok {
+	if _, ok := inner.replicaHistory["apps/Deployment/worker"]; !ok {
 		t.Fatal("expected KEDA replicaHistory entry preserved across ScaledObject 403")
 	}
 }
@@ -414,7 +414,7 @@ func TestAutoscalerRunawayDryRunBeforeFluxGateAndKEDAScalerPause(t *testing.T) {
 	}
 	cs := fake.NewSimpleClientset(append([]runtime.Object{dep, hpa}, makeDeploymentPods("apps", "api", "api-rs", 1, 0, 0, 0)...)...)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewAutoscalerRunawayBreaker(p).(*autoscalerRunawayBreakerCheck)
+	chk := NewAutoscalerRunawayBreaker(p)
 
 	probetest.FreezeNow(p, base)
 	_ = probetest.Drive(t, t.Context(), p, chk)
@@ -453,7 +453,7 @@ func TestAutoscalerRunawayDryRunBeforeFluxGateAndKEDAScalerPause(t *testing.T) {
 	cs2 := fake.NewSimpleClientset(append([]runtime.Object{workerDep}, makeDeploymentPods("apps", "worker", "w-rs", 1, 0, 0, 0)...)...)
 	dyn2 := probetest.OpDyn(so)
 	p2 := probetest.NewDeps(cs2, dyn2)
-	chk2 := NewAutoscalerRunawayBreaker(p2).(*autoscalerRunawayBreakerCheck)
+	chk2 := NewAutoscalerRunawayBreaker(p2)
 	probetest.FreezeNow(p2, base)
 	_ = probetest.Drive(t, t.Context(), p2, chk2)
 
@@ -546,7 +546,7 @@ func TestAutoscalerRunawayRestoresBypassPartitionGuard(t *testing.T) {
 	p := probetest.NewDeps(cs, dyn)
 	p.Policy = pol
 	probetest.FreezeNow(p, base)
-	chk := NewAutoscalerRunawayBreaker(p).(*autoscalerRunawayBreakerCheck)
+	chk := NewAutoscalerRunawayBreaker(p)
 
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("expected Pass on recovered autoscaler restore sweep, got %+v", res)

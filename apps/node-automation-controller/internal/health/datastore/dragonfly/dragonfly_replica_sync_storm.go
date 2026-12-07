@@ -16,35 +16,28 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 // dragonflyReplicaSyncStormCheck is the dragonfly replica sync-storm
 // watchdog.
-type dragonflyReplicaSyncStormCheck struct {
-	*probefw.Deps
+type dragonflyReplicaSyncStormCheck struct{}
 
-	// seen tracks each link-down pod's first-seen sweep — the 5m
-	// persistence window the storm signature requires; pruned when
-	// the link recovers so a later drop re-arms.
-	seen state.FirstSeenLedger
-	// emitted is the emitted-gauge ledger — a tuple that stops
-	// being reported gets DeleteLabelValues'd rather than leaking a
-	// stale 1.
-	emitted state.GaugeLedger[string]
-}
-
-// newDragonflyReplicaSyncStormCheck builds the dragonfly-replica-sync-storm check — its
-// state is the seen/emitted ledgers (zero value usable); heal
-// cooldowns ride the shared Deps.Heals set via deletePodHeal.
+// NewDragonflyReplicaSyncStormCheck builds the dragonfly-replica-sync-storm check — its
+// state is the ManagedCheck seen/emitted ledgers; heal
+// cooldowns ride the shared Deps.Heals set via DeletePodHeal.
 func NewDragonflyReplicaSyncStormCheck(d *probefw.Deps) probefw.Check {
-	return &dragonflyReplicaSyncStormCheck{Deps: d}
+	p := &dragonflyReplicaSyncStormCheck{}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:    CheckNameDragonflySyncStorm,
+		Gauge:   dragonflyReplicaSyncStormGauge,
+		JoinSep: ", ",
+		Run:     p.run,
+	})
 }
 
 const (
@@ -95,40 +88,20 @@ func isDragonflyPod(pod *corev1.Pod) bool {
 // Only the DESYNCED REPLICA pod is restarted — never the master
 // (podMasterRole on role/redis-role/app.kubernetes.io/role labels)
 // — 30m cooldown.
-func (p *dragonflyReplicaSyncStormCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
-
-	// infraClose is the ledger-hygiene tail for transient-evidence
-	// early returns: a failed query/list is "can't tell", not
-	// "clean" — the first-seen windows keep counting and last
-	// sweep's firing gauge series carry forward instead of being
-	// pruned/deleted by an empty reconcile.
-	infraClose := func(err error) probefw.Result {
-		var rep probefw.SweepReport
-		for k, lv := range p.emitted.Last() {
-			rep.Carry(k, lv)
-		}
-		// Record the infra error BEFORE folding the verdict: setting
-		// Result.Infra afterwards left Pass=true (the report saw no
-		// findings and no InfraErr), so a dead Prometheus read as a
-		// healthy fleet downstream.
-		rep.InfraErr(err)
-		return rep.Result(&p.emitted,
-			dragonflyReplicaSyncStormGauge.DeleteLabelValues, "", ", ")
-	}
+func (p *dragonflyReplicaSyncStormCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
 
 	// Presence-gate: inspect Dragonfly CRs + Pods BEFORE firing PromQL.
-	crs, crErr := p.AllUnstructured(ctx, k8smeta.GVRDragonfly)
+	crs, crErr := sc.Deps.AllUnstructured(ctx, k8smeta.GVRDragonfly)
 	downscaled, crWarnErr := kube.DownscaledClusterCRs(ctx, crs, crErr)
 	if crWarnErr != nil {
 		log.Info("WARN: list dragonflies failed — downscaler awareness off",
 			"error", crWarnErr)
 	}
 
-	pods, err := p.AllPods(ctx)
+	pods, err := sc.Deps.AllPods(ctx)
 	if err != nil {
-		return infraClose(fmt.Errorf("list pods: %w", err))
+		return sc.CarryInfraFinish("", fmt.Errorf("list pods: %w", err))
 	}
 	hasDragonflyPod := false
 	podByKey := make(map[string]*corev1.Pod, len(pods))
@@ -140,30 +113,28 @@ func (p *dragonflyReplicaSyncStormCheck) Run(ctx context.Context) probefw.Result
 		}
 	}
 	if !hasDragonflyPod && len(crs) == 0 && (crErr == nil || kube.IsCRDAbsent(crErr)) {
-		p.seen.Prune(func(string) bool { return false })
-		var rep probefw.SweepReport
-		return rep.Result(&p.emitted, dragonflyReplicaSyncStormGauge.DeleteLabelValues, "", ", ")
+		return sc.Finish()
 	}
 
 	// Evidence phase (dragonfly_sync_storm_signals.go): the primary
 	// link-down query + the corroborating sync-storm query. A
 	// primary-signal failure is Infra — a Pass here would read a
 	// sustained Prometheus outage as a healthy fleet.
-	ev, err := p.collectStormEvidence(ctx, log)
+	ev, err := p.collectStormEvidence(ctx, sc)
 	if err != nil {
-		return infraClose(fmt.Errorf("dragonfly master-link query: %w", err))
+		return sc.CarryInfraFinish("", fmt.Errorf("dragonfly master-link query: %w", err))
 	}
 
 	// Verdict phase: persisted-window sightings emit the gauge and
 	// earn the gated replica restart.
-	rep, seenKeep := p.evalLinkSeries(ctx, log, ev, podByKey, downscaled, now)
-	p.clearQuietLinkStamps(ctx, log, podByKey, seenKeep)
-	p.seen.Prune(func(k string) bool { return seenKeep[k] })
+	seenKeep := p.evalLinkSeries(ctx, sc, ev, podByKey, downscaled)
+	p.clearQuietLinkStamps(ctx, sc, podByKey, seenKeep)
+	sc.Check.FirstSeen().Prune(func(k string) bool { return seenKeep[k] })
 	stormNote := "storm=confirmed"
 	if !ev.stormActive {
 		stormNote = "storm=unconfirmed"
 	}
-	return rep.Result(&p.emitted, dragonflyReplicaSyncStormGauge.DeleteLabelValues,
+	return sc.Report.Result(sc.Check.Emitted(), dragonflyReplicaSyncStormGauge.DeleteLabelValues,
 		fmt.Sprintf("dragonfly/valkey replicas with master-link down >%s (%s): ",
 			dragonflyLinkMinAge, stormNote), ", ")
 }

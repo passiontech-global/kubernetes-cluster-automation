@@ -38,6 +38,7 @@ type walFinding struct {
 // through.
 type walGuardSweep struct {
 	p           *postgresWALArchiveGuardCheck
+	sc          *probefw.SweepContext
 	log         logr.Logger
 	now         time.Time
 	rep         *probefw.SweepReport
@@ -63,13 +64,13 @@ type walGuardSweep struct {
 	cnpgForbidden      bool
 }
 
-func newWALGuardSweep(p *postgresWALArchiveGuardCheck, log logr.Logger,
-	now time.Time, rep *probefw.SweepReport) *walGuardSweep {
+func newWALGuardSweep(p *postgresWALArchiveGuardCheck, sc *probefw.SweepContext) *walGuardSweep {
 	return &walGuardSweep{
 		p:           p,
-		log:         log,
-		now:         now,
-		rep:         rep,
+		sc:          sc,
+		log:         sc.Log,
+		now:         sc.Now,
+		rep:         &sc.Report,
 		findings:    map[string]walFinding{},
 		promKeys:    map[string]bool{},
 		pgPVCs:      map[string]string{},
@@ -439,14 +440,14 @@ func (s *walGuardSweep) processPromXIDWraparound(ctx context.Context, res probef
 			eventNS = "kube-system"
 		}
 		cdKey := "pgxid." + t.ns + "." + t.cluster + "." + t.db + "." + severity
-		probefw.EmitWarningDeduped(ctx, s.p.CS, s.log, &s.p.eventCooldown, cdKey, pgEventCooldown, s.now, k8sevents.WarningEvent{
-			Namespace:         eventNS,
-			Regarding:         s.regardingForPostgres(t.ns, t.cluster),
-			Reason:            pgXIDEventReason,
-			Note:              fmt.Sprintf("Postgres XID wraparound risk (%s): %s/%s database %s xid_age=%.0f", severity, t.ns, t.cluster, t.db, t.val),
-			ReportingInstance: cmp.Or(s.p.Name, CheckNamePostgresWALArchiveGuard),
-			Now:               s.now,
-		})
+		if s.sc.Events != nil {
+			s.sc.Events.Emit(ctx, cdKey, k8sevents.WarningEvent{
+				Namespace: eventNS,
+				Regarding: s.regardingForPostgres(t.ns, t.cluster),
+				Reason:    pgXIDEventReason,
+				Note:      fmt.Sprintf("Postgres XID wraparound risk (%s): %s/%s database %s xid_age=%.0f", severity, t.ns, t.cluster, t.db, t.val),
+			})
+		}
 	}
 }
 
@@ -484,13 +485,13 @@ func (s *walGuardSweep) processPromIdleInTransaction(ctx context.Context, res pr
 			eventNS = "kube-system"
 		}
 		cdKey := "pgidletx." + t.ns + "." + t.cluster + "." + t.db
-		probefw.EmitWarningDeduped(ctx, s.p.CS, s.log, &s.p.eventCooldown, cdKey, pgEventCooldown, s.now, k8sevents.WarningEvent{
-			Namespace:         eventNS,
-			Regarding:         s.regardingForPostgres(t.ns, t.cluster),
-			Reason:            pgIdleInTxEventReason,
-			Note:              fmt.Sprintf("Postgres idle-in-transaction >3600s: %s/%s database %s duration=%.0fs", t.ns, t.cluster, t.db, t.val),
-			ReportingInstance: cmp.Or(s.p.Name, CheckNamePostgresWALArchiveGuard),
-			Now:               s.now,
-		})
+		if s.sc.Events != nil {
+			s.sc.Events.Emit(ctx, cdKey, k8sevents.WarningEvent{
+				Namespace: eventNS,
+				Regarding: s.regardingForPostgres(t.ns, t.cluster),
+				Reason:    pgIdleInTxEventReason,
+				Note:      fmt.Sprintf("Postgres idle-in-transaction >3600s: %s/%s database %s duration=%.0fs", t.ns, t.cluster, t.db, t.val),
+			})
+		}
 	}
 }

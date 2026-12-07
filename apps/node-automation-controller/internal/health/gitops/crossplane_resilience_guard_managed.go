@@ -22,6 +22,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -162,6 +163,7 @@ func (c *crossplaneResilienceGuardCheck) scanManagedCRs(
 	providerByName map[string]*unstructured.Unstructured,
 	degradedProviders map[string]string,
 	liveFirstSeen map[string]bool,
+	massDeleteEmit *state.GaugeLedger[string],
 	massRep *probefw.SweepReport,
 	provRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
@@ -182,7 +184,7 @@ func (c *crossplaneResilienceGuardCheck) scanManagedCRs(
 	gvrs, err := c.discoverManagedGVRs(ctx, log, providerNames)
 	if err != nil {
 		summaryRep.InfraErr(fmt.Errorf("discover crossplane managed CRDs: %w", err))
-		massRep.CarryLedgerTo(&c.massDeleteEmit, "managed CRD discovery error", summaryRep, nil)
+		massRep.CarryLedgerTo(massDeleteEmit, "managed CRD discovery error", summaryRep, nil)
 		return true, nil, nil
 	}
 
@@ -264,7 +266,7 @@ func (c *crossplaneResilienceGuardCheck) scanManagedCRs(
 			}
 			failedProviders[grp.provider] = true
 			holdBreakerProviders[grp.provider] = true
-			massRep.CarryLedgerTo(&c.massDeleteEmit, mg.Kind+" list error", summaryRep, func(_ string, lv []string) bool {
+			massRep.CarryLedgerTo(massDeleteEmit, mg.Kind+" list error", summaryRep, func(_ string, lv []string) bool {
 				return len(lv) >= 2 && lv[0] == grp.provider && lv[1] == grp.kind
 			})
 			provRep.CarryLedgerTo(&c.providerEmit, mg.Kind+" list error", summaryRep, func(_ string, lv []string) bool {

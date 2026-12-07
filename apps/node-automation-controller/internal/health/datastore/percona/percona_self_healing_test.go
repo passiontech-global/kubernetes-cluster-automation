@@ -88,7 +88,7 @@ func TestCheckPerconaClusterQuorumInitializing(t *testing.T) {
 	_ = unstructured.SetNestedField(init.Object, "initializing",
 		"status", "state")
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(init))
-	chk := NewPerconaQuorumCheck(p).(*perconaQuorumCheck)
+	chk := NewPerconaQuorumCheck(p)
 	p.Now = func() time.Time { return base }
 
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {

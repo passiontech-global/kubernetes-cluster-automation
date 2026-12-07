@@ -11,9 +11,7 @@ package dragonfly
 import (
 	"context"
 	"errors"
-	"time"
 
-	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -42,9 +40,9 @@ type dragonflyStormEvidence struct {
 // pass). The sync-storm series is corroboration only: its failure
 // just leaves the storm unconfirmed (warned, tolerated).
 func (p *dragonflyReplicaSyncStormCheck) collectStormEvidence(
-	ctx context.Context, log logr.Logger) (dragonflyStormEvidence, error) {
+	ctx context.Context, sc *probefw.SweepContext) (dragonflyStormEvidence, error) {
 	var ev dragonflyStormEvidence
-	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+	sw := sc.PromSweep(ctx, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{
 			{Name: "link", Query: `(dragonfly_master_link_status == 0) or (redis_master_link_status == 0)`},
 			{Name: "storm", Query: `(increase(dragonfly_sync_full[15m]) >= 3) or (changes(redis_connected_slaves[15m]) >= 3)`, Optional: true},
@@ -55,7 +53,7 @@ func (p *dragonflyReplicaSyncStormCheck) collectStormEvidence(
 		if err == nil {
 			err = errors.New("prometheus unconfigured")
 		}
-		log.Info("WARN: dragonfly master-link query failed — check inconclusive",
+		sc.Log.Info("WARN: dragonfly master-link query failed — check inconclusive",
 			"error", err)
 		return ev, err
 	}
@@ -65,7 +63,7 @@ func (p *dragonflyReplicaSyncStormCheck) collectStormEvidence(
 	ev.stormPods = map[string]bool{}
 	stormRes := sw.At(1)
 	if stormRes.Err != nil {
-		log.Info("WARN: dragonfly sync-storm query failed — storm unconfirmed",
+		sc.Log.Info("WARN: dragonfly sync-storm query failed — storm unconfirmed",
 			"error", stormRes.Err)
 	} else {
 		ev.stormActive = len(stormRes.Samples) > 0
@@ -91,13 +89,13 @@ func (p *dragonflyReplicaSyncStormCheck) collectStormEvidence(
 // (persisted-window) sighting emits its gauge tuple, and a sighting
 // that is also storm-corroborated in its own namespace, on a
 // non-master, dragonfly-owned, controller-backed pod earns the
-// cooled-down replica restart. Returns the report accumulator and
-// the seenKeep set the tail phases reconcile against.
+// cooled-down replica restart. Returns the seenKeep set the tail
+// phases reconcile against.
 func (p *dragonflyReplicaSyncStormCheck) evalLinkSeries(
-	ctx context.Context, log logr.Logger, ev dragonflyStormEvidence,
-	podByKey map[string]*corev1.Pod, downscaled map[string]bool,
-	now time.Time) (probefw.SweepReport, map[string]bool) {
-	var rep probefw.SweepReport
+	ctx context.Context, sc *probefw.SweepContext, ev dragonflyStormEvidence,
+	podByKey map[string]*corev1.Pod, downscaled map[string]bool) map[string]bool {
+	d, log, now := sc.Deps, sc.Log, sc.Now
+	firstSeen := sc.Check.FirstSeen()
 	seenKeep := map[string]bool{}
 	for _, s := range ev.linkSeries {
 		ns := s.Label("namespace")
@@ -122,18 +120,18 @@ func (p *dragonflyReplicaSyncStormCheck) evalLinkSeries(
 		// missing pod anyway.
 		persisted := false
 		if pod != nil {
-			persisted = heal.FirstSeenPersisted(ctx, log, &p.seen, pod,
+			persisted = heal.FirstSeenPersisted(ctx, log, firstSeen, pod,
 				kube.AnnoFirstSeenDragonflyLinkStorm, sig,
-				dragonflyLinkMinAge, now, heal.PodMergePatcher(p.CS, pod,
+				dragonflyLinkMinAge, now, heal.PodMergePatcher(d.CS, pod,
 					CheckNameDragonflySyncStorm, "stamp-dragonfly-storm-first-seen", now))
 		} else {
-			persisted = probefw.Persisted(&p.seen, sig, now,
+			persisted = probefw.Persisted(firstSeen, sig, now,
 				dragonflyLinkMinAge, log)
 		}
 		if !persisted {
 			continue // link down must persist the window
 		}
-		rep.Emit(dragonflyReplicaSyncStormGauge, key, []string{ns, name}, key)
+		sc.Emit(key, []string{ns, name}, key)
 
 		if pod == nil || pod.DeletionTimestamp != nil {
 			continue
@@ -163,9 +161,9 @@ func (p *dragonflyReplicaSyncStormCheck) evalLinkSeries(
 		// The cooldown keys on the pod's CONTROLLER — the deleted
 		// replica is recreated under a fresh suffix, so a pod-name
 		// key never suppressed the re-heal of the same desync.
-		p.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameDragonflySyncStorm, TargetKey: kube.PodControllerKey(pod), Pod: pod, Cooldown: dragonflySyncHealCool, Now: now})
+		d.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameDragonflySyncStorm, TargetKey: kube.PodControllerKey(pod), Pod: pod, Cooldown: dragonflySyncHealCool, Now: now})
 	}
-	return rep, seenKeep
+	return seenKeep
 }
 
 // clearQuietLinkStamps drops the persisted first-seen stamp of every
@@ -175,17 +173,18 @@ func (p *dragonflyReplicaSyncStormCheck) evalLinkSeries(
 // failure is a tolerated sub-failure — the ledger Forget already
 // landed, the annotation retry is Warn-only.
 func (p *dragonflyReplicaSyncStormCheck) clearQuietLinkStamps(
-	ctx context.Context, log logr.Logger,
+	ctx context.Context, sc *probefw.SweepContext,
 	podByKey map[string]*corev1.Pod, seenKeep map[string]bool) {
+	firstSeen := sc.Check.FirstSeen()
 	for key, pod := range podByKey {
 		if seenKeep["link/"+key] || pod.DeletionTimestamp != nil {
 			continue
 		}
-		if err := heal.ClearPersistedFirstSeen(ctx, log, &p.seen, pod,
+		if err := heal.ClearPersistedFirstSeen(ctx, sc.Log, firstSeen, pod,
 			kube.AnnoFirstSeenDragonflyLinkStorm, "link/"+key,
-			heal.PodMergePatcher(p.CS, pod,
-				CheckNameDragonflySyncStorm, "clear-dragonfly-storm-first-seen", p.Now())); err != nil {
-			log.Info("WARN: dragonfly link-storm first-seen clear failed",
+			heal.PodMergePatcher(sc.Deps.CS, pod,
+				CheckNameDragonflySyncStorm, "clear-dragonfly-storm-first-seen", sc.Now)); err != nil {
+			sc.Log.Info("WARN: dragonfly link-storm first-seen clear failed",
 				"pod", key, "error", err)
 		}
 	}

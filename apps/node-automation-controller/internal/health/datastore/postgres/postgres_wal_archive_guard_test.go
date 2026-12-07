@@ -258,16 +258,16 @@ func TestCNPGStuckPhaseLedgerPath(t *testing.T) {
 	cr := cnpgClusterHealth("db", "pg-wait",
 		"WaitingForInstancesToBecomeActive", -1, 3, 0)
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(cr))
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+	chk := NewPostgresWALArchiveGuardCheck(p)
 
 	probetest.FreezeNow(p, now)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		if v, ok := cnpgSeries(t, "db", "pg-wait", "stuck_phase"); ok {
 			t.Fatalf("stuck_phase flagged on first sight: %v", v)
 		}
 	}
 	probetest.FreezeNow(p, now.Add(16*time.Minute))
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("phase held past the window must fail")
 	}
@@ -283,14 +283,14 @@ func TestCNPGUnderReplicatedFlags(t *testing.T) {
 	now := time.Now()
 	cr := cnpgClusterHealth("db", "pg-short", "Healthy", -1, 3, 1)
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(cr))
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+	chk := NewPostgresWALArchiveGuardCheck(p)
 
 	probetest.FreezeNow(p, now)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first sight of the shortfall must arm, not fail: %+v", res)
 	}
 	probetest.FreezeNow(p, now.Add(16*time.Minute))
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("ready<instances held past the window must fail")
 	}
@@ -309,11 +309,11 @@ func TestCNPGArchivingDisabledFlags(t *testing.T) {
 	testutil.CleanupMetric(t, cnpgClusterUnhealthyGauge, "db", "pg-main", "archiving_disabled")
 	cr := cnpgCluster("db", "pg-main", time.Hour)
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(cr))
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+	chk := NewPostgresWALArchiveGuardCheck(p)
 
 	now := time.Now()
 	probetest.FreezeNow(p, now)
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("ContinuousArchiving=False must fail: %+v", res)
 	}
@@ -322,7 +322,7 @@ func TestCNPGArchivingDisabledFlags(t *testing.T) {
 		t.Fatal("archiving_disabled flagged on first sight")
 	}
 	probetest.FreezeNow(p, now.Add(16*time.Minute))
-	res = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res = probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("ContinuousArchiving=False held past the window must fail: %+v", res)
 	}
@@ -359,10 +359,10 @@ func TestCNPGRecoveryPrunesSeries(t *testing.T) {
 		30*time.Minute, 3, 1)
 	dyn := probetest.OpDyn(cr)
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+	chk := NewPostgresWALArchiveGuardCheck(p)
 
 	probetest.FreezeNow(p, now)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("stuck phase must fail first")
 	}
 	if _, ok := cnpgSeries(t, "db", "pg-heal", "stuck_phase"); !ok {
@@ -383,7 +383,7 @@ func TestCNPGRecoveryPrunesSeries(t *testing.T) {
 	}
 
 	probetest.FreezeNow(p, now.Add(31*time.Minute))
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		// under_replicated resolves too — the replica count caught up.
 		t.Fatalf("healed cluster must pass: %+v", res)
@@ -547,9 +547,7 @@ func TestPostgresWALScanCRConditionFamilies(t *testing.T) {
 				"type": "WalArchiveDraining", "status": "False",
 				"lastTransitionTime": stale}}}})
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(benign, known, everest))
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
-	var rep probefw.SweepReport
-	s := newWALGuardSweep(chk, logr.Discard(), base, &rep)
+	s := newWALGuardSweep(&postgresWALArchiveGuardCheck{Deps: p}, &probefw.SweepContext{Deps: p, Log: logr.Discard(), Now: base})
 	if _, err := s.scanCRConditions(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -743,7 +741,7 @@ func TestPostgresXIDWraparoundRiskWarningCriticalAndRecovery(t *testing.T) {
 	p.HTTPClient = srv.Client()
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	probetest.FreezeNow(p, base)
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+	chk := NewPostgresWALArchiveGuardCheck(p)
 
 	// Sweep 1: 1.3e9 -> warning.
 	res := probetest.Drive(t, t.Context(), p, chk)
@@ -824,7 +822,7 @@ func TestPostgresIdleInTransactionLong(t *testing.T) {
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	probetest.FreezeNow(p, base)
 
-	res := probetest.Drive(t, t.Context(), p, NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck))
+	res := probetest.Drive(t, t.Context(), p, NewPostgresWALArchiveGuardCheck(p))
 	if res.Pass || !strings.Contains(res.Why, "idle_in_tx=4200s") {
 		t.Fatalf("expected idle-in-transaction failure, got %+v", res)
 	}
@@ -879,7 +877,7 @@ func TestPostgresWALArchiveGuardB7ExternalClusterLabelShadowing(t *testing.T) {
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	probetest.FreezeNow(p, base)
 
-	res := probetest.Drive(t, t.Context(), p, NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck))
+	res := probetest.Drive(t, t.Context(), p, NewPostgresWALArchiveGuardCheck(p))
 	if res.Pass {
 		t.Fatal("expected FAIL on inactive_slot + archiver_failing")
 	}
@@ -918,8 +916,8 @@ func TestPostgresWALLogReasonsRecoverWithoutPromAndDropDeletedClusters(t *testin
 		base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 		probetest.FreezeNow(p, base)
 
-		chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
-		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+		chk := NewPostgresWALArchiveGuardCheck(p)
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatal("log-detected archiver_failing must FAIL")
 		}
 		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
@@ -929,7 +927,7 @@ func TestPostgresWALLogReasonsRecoverWithoutPromAndDropDeletedClusters(t *testin
 
 		dirty.Store(false)
 		probetest.FreezeNow(p, base.Add(5*time.Minute))
-		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 			t.Fatalf("recovered log-detected archiver_failing latched without Prom: %+v", res)
 		}
 		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
@@ -976,8 +974,8 @@ func TestPostgresWALLogReasonsRecoverWithoutPromAndDropDeletedClusters(t *testin
 		base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 		probetest.FreezeNow(p, base)
 
-		chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
-		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+		chk := NewPostgresWALArchiveGuardCheck(p)
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatal("expected initial FAIL")
 		}
 
@@ -985,7 +983,7 @@ func TestPostgresWALLogReasonsRecoverWithoutPromAndDropDeletedClusters(t *testin
 		promDown.Store(true)
 		logDirty.Store(false)
 		probetest.FreezeNow(p, base.Add(5*time.Minute))
-		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatal("expected carried prom-pg archiver_failing to FAIL")
 		}
 		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
@@ -1000,7 +998,7 @@ func TestPostgresWALLogReasonsRecoverWithoutPromAndDropDeletedClusters(t *testin
 		// Delete prom-pg cluster while Prom is still down -> carried series must drop.
 		_ = cs.CoreV1().Pods("db").Delete(t.Context(), "prom-pg-1", metav1.DeleteOptions{})
 		probetest.FreezeNow(p, base.Add(10*time.Minute))
-		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 			t.Fatalf("deleted cluster prom-pg should have dropped from carry: %+v", res)
 		}
 		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",

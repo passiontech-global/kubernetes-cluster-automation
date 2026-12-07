@@ -23,17 +23,17 @@ import (
 
 func (c *argoRollGuardCheck) scanOrphanHTTPRoutes(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
-	rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 	liveFirstSeen map[string]bool,
 	rolloutByKey map[string]*unstructured.Unstructured,
 	claimedCanarySvcs map[string]bool,
 ) ([]argoRollOrphanRouteCandidate, bool) {
+	log := sc.Log
+	now := sc.Now
 	routes, available, blocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRHTTPRoute, probefw.OptionalCRDOpts{
 		Kind:   "httproute",
-		Rep:    rep,
-		Ledger: &c.emitted,
+		Rep:    &sc.Report,
+		Ledger: sc.Check.Emitted(),
 		CarryPred: func(_ string, lv []string) bool {
 			return len(lv) > 1 && lv[1] == "HTTPRoute"
 		},
@@ -48,15 +48,15 @@ func (c *argoRollGuardCheck) scanOrphanHTTPRoutes(
 	slicesList, err := c.AllEndpointSlices(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
-			rep.CarryLedgerWhere(&c.emitted, "endpointslice list forbidden (403)", func(_ string, lv []string) bool {
+			sc.CarryLedgerWhere("endpointslice list forbidden (403)", func(_ string, lv []string) bool {
 				return len(lv) > 1 && lv[1] == "HTTPRoute"
 			})
 			return nil, true
 		}
-		rep.CarryLedgerWhere(&c.emitted, "endpointslice list error", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("endpointslice list error", func(_ string, lv []string) bool {
 			return len(lv) > 1 && lv[1] == "HTTPRoute"
 		})
-		rep.InfraErr(fmt.Errorf("list endpointslices: %w", err))
+		sc.Report.InfraErr(fmt.Errorf("list endpointslices: %w", err))
 		return nil, true
 	}
 	readyEndpointsBySvc := argoRollCountReadyEndpoints(slicesList)
@@ -106,10 +106,10 @@ func (c *argoRollGuardCheck) scanOrphanHTTPRoutes(
 			continue
 		}
 
-		rep.Emit(argoRollUnhealthyGauge, "HTTPRoute/"+ns+"/"+name+"/"+argoRollReasonOrphanCanaryWT,
+		sc.Emit("HTTPRoute/"+ns+"/"+name+"/"+argoRollReasonOrphanCanaryWT,
 			[]string{ns, "HTTPRoute", name, argoRollReasonOrphanCanaryWT},
 			fmt.Sprintf("HTTPRoute %s/%s routes weight>0 to orphaned 0-endpoint canary Service(s) [%s]", ns, name, strings.Join(orphanCanaries, ",")))
-		c.emitWarning(ctx, log, now, argoRollEventOrphanRoute, k8smeta.GVRHTTPRoute.GroupVersion().String(), "HTTPRoute", ns, name, rt.GetUID(),
+		c.emitWarning(ctx, sc, argoRollEventOrphanRoute, k8smeta.GVRHTTPRoute.GroupVersion().String(), "HTTPRoute", ns, name, rt.GetUID(),
 			fmt.Sprintf("HTTPRoute %s/%s retains non-zero canary weight on orphaned 0-endpoint Service(s): %s", ns, name, strings.Join(orphanCanaries, ", ")))
 		candidates = append(candidates, argoRollOrphanRouteCandidate{
 			route:      rt,

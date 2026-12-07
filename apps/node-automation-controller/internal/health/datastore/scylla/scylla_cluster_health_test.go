@@ -68,7 +68,7 @@ func TestCheckScyllaHealthMemberDesync(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewScyllaHealthCheck(p).(*scyllaHealthCheck)
+	chk := NewScyllaHealthCheck(p)
 	p.Now = func() time.Time { return base }
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first-seen member desync must pass: %+v", res)
@@ -118,7 +118,7 @@ func TestCheckScyllaHealthGossipStall(t *testing.T) {
 			"INFO gossip - InetAddress /10.244.1.5 is already present in gossip, cancelling join\n",
 			nil))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewScyllaHealthCheck(p).(*scyllaHealthCheck)
+	chk := NewScyllaHealthCheck(p)
 	p.Now = func() time.Time { return base }
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first-seen gossip stall must pass: %+v", res)
@@ -153,7 +153,7 @@ func TestCheckScyllaHealthTombstoneStall(t *testing.T) {
 		testutil.ProbeLogReactor(
 			"WARN storage_proxy - Read 3 live cells and 91204 tombstones for query\n", nil))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewScyllaHealthCheck(p).(*scyllaHealthCheck)
+	chk := NewScyllaHealthCheck(p)
 	p.Now = func() time.Time { return base }
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first-seen tombstone stall must pass: %+v", res)
@@ -182,7 +182,7 @@ func TestCheckScyllaHealthCleanLogsPass(t *testing.T) {
 	cs.PrependReactor("get", "pods",
 		testutil.ProbeLogReactor("INFO scylla - starting up normally\n", nil))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewScyllaHealthCheck(p).(*scyllaHealthCheck)
+	chk := NewScyllaHealthCheck(p)
 	base := time.Now()
 	p.Now = func() time.Time { return base }
 	probetest.Drive(t, t.Context(), p, chk)

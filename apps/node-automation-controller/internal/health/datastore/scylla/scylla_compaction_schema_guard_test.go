@@ -363,7 +363,7 @@ func TestScyllaShardImbalancePersists(t *testing.T) {
 	pod := scyllaMember("scylla", "scylla-dc1-0", "dc1", "10.0.0.1")
 	cs := fake.NewSimpleClientset(pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewScyllaCompactionSchemaGuardCheck(p).(*scyllaCompactionSchemaGuardCheck)
+	chk := NewScyllaCompactionSchemaGuardCheck(p)
 	p.Now = func() time.Time { return base }
 	p.HTTPClient = &http.Client{Transport: scyllaMetricsTransport(map[string]string{
 		"10.0.0.1": "scylla_reactor_utilization{shard=\"0\"} 0.99\n" +
@@ -396,7 +396,7 @@ func TestScyllaUniformHotShardsNoSkew(t *testing.T) {
 	pod := scyllaMember("scylla", "scylla-dc1-0", "dc1", "10.0.0.1")
 	cs := fake.NewSimpleClientset(pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewScyllaCompactionSchemaGuardCheck(p).(*scyllaCompactionSchemaGuardCheck)
+	chk := NewScyllaCompactionSchemaGuardCheck(p)
 	p.Now = func() time.Time { return base }
 	p.HTTPClient = &http.Client{Transport: scyllaMetricsTransport(map[string]string{
 		"10.0.0.1": "scylla_reactor_utilization{shard=\"0\"} 0.99\n" +
@@ -420,7 +420,7 @@ func TestScyllaOverloadStallDelta(t *testing.T) {
 	pod := scyllaMember("scylla", "scylla-dc1-0", "dc1", "10.0.0.1")
 	cs := fake.NewSimpleClientset(pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewScyllaCompactionSchemaGuardCheck(p).(*scyllaCompactionSchemaGuardCheck)
+	chk := NewScyllaCompactionSchemaGuardCheck(p)
 	bodies := map[string]string{
 		"10.0.0.1": "scylla_storage_proxy_coordinator_read_timeouts{shard=\"0\"} 40\n" +
 			"scylla_database_sstable_read_queue_overloads{shard=\"0\"} 3\n",
@@ -451,7 +451,7 @@ func TestScyllaOverloadCounterReset(t *testing.T) {
 	pod := scyllaMember("scylla", "scylla-dc1-0", "dc1", "10.0.0.1")
 	cs := fake.NewSimpleClientset(pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewScyllaCompactionSchemaGuardCheck(p).(*scyllaCompactionSchemaGuardCheck)
+	chk := NewScyllaCompactionSchemaGuardCheck(p)
 	bodies := map[string]string{
 		"10.0.0.1": "scylla_database_querier_cache_drops{shard=\"0\"} 100\n",
 	}
@@ -471,7 +471,7 @@ func TestScyllaBacklogCarryForwardOnScrapeFailure(t *testing.T) {
 	pod := scyllaMember("scylla", "scylla-dc1-0", "dc1", "10.0.0.1")
 	cs := fake.NewSimpleClientset(pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewScyllaCompactionSchemaGuardCheck(p).(*scyllaCompactionSchemaGuardCheck)
+	chk := NewScyllaCompactionSchemaGuardCheck(p)
 	bodies := map[string]string{
 		"10.0.0.1": "scylla_compaction_manager_pending_compactions{shard=\"0\"} 250\n",
 	}
@@ -499,7 +499,7 @@ func TestScyllaSchemaSplitCarryForwardOnScrapeFailure(t *testing.T) {
 	p2 := scyllaMember("scylla", "scylla-dc1-1", "dc1", "10.0.0.2")
 	cs := fake.NewSimpleClientset(p1, p2)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewScyllaCompactionSchemaGuardCheck(p).(*scyllaCompactionSchemaGuardCheck)
+	chk := NewScyllaCompactionSchemaGuardCheck(p)
 	bodies := map[string]string{
 		"10.0.0.1": "scylla_storage_proxy_coordinator_schema_version{shard=\"0\"} 7\n",
 		"10.0.0.2": "scylla_storage_proxy_coordinator_schema_version{shard=\"0\"} 9\n",

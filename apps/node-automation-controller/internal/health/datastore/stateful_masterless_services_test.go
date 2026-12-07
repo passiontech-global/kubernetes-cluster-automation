@@ -20,6 +20,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -107,11 +108,11 @@ func TestDeadlockDeletesLowestOrdinal(t *testing.T) {
 		dragonflyRolePod("db", "dragonfly-0", "replica", true),
 		dragonflyRolePod("db", "dragonfly-1", "replica", true))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
+	chk, st := newStatefulMasterlessCheckForTest(p)
 	p.Now = func() time.Time { return base }
-	chk.stsZeroSince.
+	chk.FirstSeen().
 		Observe("db/dragonfly-master/dragonfly", base.Add(-12*time.Minute))
-	chk.drOpHealed.Stamp("db/dragonfly", base.Add(-4*time.Minute))
+	st.drOpHealed.Stamp("db/dragonfly", base.Add(-4*time.Minute))
 
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("deadlocked masterless service must FAIL")
@@ -150,11 +151,11 @@ func TestDeadlockWaitsForOperatorSettle(t *testing.T) {
 		dragonflyRolePod("db", "dragonfly-0", "replica", true),
 		dragonflyRolePod("db", "dragonfly-1", "replica", true))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
+	chk, st := newStatefulMasterlessCheckForTest(p)
 	p.Now = func() time.Time { return base }
-	chk.stsZeroSince.
+	chk.FirstSeen().
 		Observe("db/dragonfly-master/dragonfly", base.Add(-12*time.Minute))
-	chk.drOpHealed.Stamp("db/dragonfly", base.Add(-time.Minute))
+	st.drOpHealed.Stamp("db/dragonfly", base.Add(-time.Minute))
 
 	_ = probetest.Drive(t, t.Context(), p, chk)
 	if _, err := cs.CoreV1().Pods("db").
@@ -174,9 +175,9 @@ func TestDeadlockRequiresOperatorHeal(t *testing.T) {
 	cs := fake.NewSimpleClientset(sts, svc,
 		dragonflyRolePod("db", "dragonfly-0", "replica", true))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
+	chk := NewStatefulMasterlessCheck(p).(*probefw.ManagedCheck)
 	p.Now = func() time.Time { return base }
-	chk.stsZeroSince.
+	chk.FirstSeen().
 		Observe("db/dragonfly-master/dragonfly", base.Add(-12*time.Minute))
 
 	_ = probetest.Drive(t, t.Context(), p, chk)
@@ -198,11 +199,11 @@ func TestDeadlockSkipsWhenMasterPresent(t *testing.T) {
 		dragonflyRolePod("db", "dragonfly-0", "master", true),
 		dragonflyRolePod("db", "dragonfly-1", "replica", true))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
+	chk, st := newStatefulMasterlessCheckForTest(p)
 	p.Now = func() time.Time { return base }
-	chk.stsZeroSince.
+	chk.FirstSeen().
 		Observe("db/dragonfly-master/dragonfly", base.Add(-12*time.Minute))
-	chk.drOpHealed.Stamp("db/dragonfly", base.Add(-4*time.Minute))
+	st.drOpHealed.Stamp("db/dragonfly", base.Add(-4*time.Minute))
 
 	_ = probetest.Drive(t, t.Context(), p, chk)
 	if _, err := cs.CoreV1().Pods("db").
@@ -222,12 +223,12 @@ func TestDeadlockHealCooldown(t *testing.T) {
 	cs := fake.NewSimpleClientset(sts, svc,
 		dragonflyRolePod("db", "dragonfly-0", "replica", true))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
+	chk, st := newStatefulMasterlessCheckForTest(p)
 	p.Now = func() time.Time { return base }
-	chk.stsZeroSince.
+	chk.FirstSeen().
 		Observe("db/dragonfly-master/dragonfly", base.Add(-12*time.Minute))
-	chk.drOpHealed.Stamp("db/dragonfly", base.Add(-4*time.Minute))
-	chk.drPodHealed.
+	st.drOpHealed.Stamp("db/dragonfly", base.Add(-4*time.Minute))
+	st.drPodHealed.
 		Stamp("db/dragonfly", base.Add(-10*time.Minute))
 
 	_ = probetest.Drive(t, t.Context(), p, chk)
@@ -254,24 +255,24 @@ func TestDeadlockOperatorHealLedgerPruned(t *testing.T) {
 		dragonflyRolePod("db", "dragonfly-0", "replica", true),
 		dragonflyRolePod("db", "dragonfly-1", "replica", true))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
+	chk, st := newStatefulMasterlessCheckForTest(p)
 	p.Now = func() time.Time { return base }
-	chk.stsZeroSince.
+	chk.FirstSeen().
 		Observe("db/dragonfly-master/dragonfly", base.Add(-12*time.Minute))
 	// Both stamps sit on keys OUTSIDE this sweep ("db/retired" is a
 	// decommissioned STS) so the settle gate reads neither: the sweep
 	// may not resurrect a step-1 record for itself.
-	chk.
+	st.
 		drOpHealed.Stamp("db/retired", base.Add(-dragonflyHealCooldown-time.Minute))
-	chk.
+	st.
 		drOpHealed.Stamp("db/other", base.Add(-4*time.Minute))
 
 	_ = probetest.Drive(t, t.Context(), p, chk)
-	if _, ok := chk.
+	if _, ok := st.
 		drOpHealed.Last("db/retired"); ok {
 		t.Fatal("drOpHealed stamp past the 30m heal cooldown must be pruned")
 	}
-	if _, ok := chk.
+	if _, ok := st.
 		drOpHealed.Last("db/other"); !ok {
 		t.Fatal("live drOpHealed stamp must survive the prune")
 	}
@@ -296,11 +297,11 @@ func TestMasterlessSkipsDownscaledSTS(t *testing.T) {
 		map[string]string{"app": "dragonfly", "role": "master"})
 	cs := fake.NewSimpleClientset(sts, svc)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
+	chk, st := newStatefulMasterlessCheckForTest(p)
 	p.Now = func() time.Time { return base }
-	chk.stsZeroSince.
+	chk.FirstSeen().
 		Observe("db/dragonfly-master/dragonfly", base.Add(-12*time.Minute))
-	chk.drOpHealed.Stamp("db/dragonfly", base.Add(-4*time.Minute))
+	st.drOpHealed.Stamp("db/dragonfly", base.Add(-4*time.Minute))
 
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("downscaled statefulset must pass: %+v", res)
@@ -356,7 +357,7 @@ func TestMasterlessMultipleMastersSplitBrain(t *testing.T) {
 	cs := fake.NewSimpleClientset(sts, svc,
 		endpointSliceWithZones("db", "dragonfly-master", "", ""))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
+	chk := NewStatefulMasterlessCheck(p)
 
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first multi-master sighting must pass: %+v", res)
@@ -464,11 +465,11 @@ func TestDeadlockMaintenanceDefers(t *testing.T) {
 	cs := fake.NewSimpleClientset(cordoned, sts, svc,
 		dragonflyRolePod("db", "dragonfly-0", "replica", true))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
+	chk, st := newStatefulMasterlessCheckForTest(p)
 	p.Now = func() time.Time { return base }
-	chk.stsZeroSince.
+	chk.FirstSeen().
 		Observe("db/dragonfly-master/dragonfly", base.Add(-12*time.Minute))
-	chk.drOpHealed.Stamp("db/dragonfly", base.Add(-4*time.Minute))
+	st.drOpHealed.Stamp("db/dragonfly", base.Add(-4*time.Minute))
 
 	_ = probetest.Drive(t, t.Context(), p, chk)
 	if _, err := cs.CoreV1().Pods("db").
@@ -650,11 +651,11 @@ func TestDeadlockSkipsSingleReplica(t *testing.T) {
 		dragonflyRolePod("db", "dragonfly-solo-0", "replica", true))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
-	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
-	chk.stsZeroSince.Observe("db/dragonfly-solo-master/dragonfly-solo", base.Add(-12*time.Minute))
-	chk.drOpHealed.Stamp("db/dragonfly-solo", base.Add(-4*time.Minute))
+	chk, st := newStatefulMasterlessCheckForTest(p)
+	chk.FirstSeen().Observe("db/dragonfly-solo-master/dragonfly-solo", base.Add(-12*time.Minute))
+	st.drOpHealed.Stamp("db/dragonfly-solo", base.Add(-4*time.Minute))
 
-	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	if _, err := cs.CoreV1().Pods("db").
 		Get(t.Context(), "dragonfly-solo-0", metav1.GetOptions{}); err != nil {
 		t.Fatalf("sole replica must not be deleted: %v", err)
@@ -676,11 +677,11 @@ func TestDeadlockSkipsTerminatingReplica(t *testing.T) {
 		dragonflyRolePod("db", "dragonfly-term-1", "replica", true))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
-	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
-	chk.stsZeroSince.Observe("db/dragonfly-term-master/dragonfly-term", base.Add(-12*time.Minute))
-	chk.drOpHealed.Stamp("db/dragonfly-term", base.Add(-4*time.Minute))
+	chk, st := newStatefulMasterlessCheckForTest(p)
+	chk.FirstSeen().Observe("db/dragonfly-term-master/dragonfly-term", base.Add(-12*time.Minute))
+	st.drOpHealed.Stamp("db/dragonfly-term", base.Add(-4*time.Minute))
 
-	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	for _, name := range []string{"dragonfly-term-0", "dragonfly-term-1"} {
 		if _, err := cs.CoreV1().Pods("db").Get(t.Context(), name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("%s must not be reaped: %v", name, err)

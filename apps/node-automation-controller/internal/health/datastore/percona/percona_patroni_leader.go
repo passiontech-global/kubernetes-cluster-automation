@@ -8,7 +8,6 @@ package percona
 import (
 	"context"
 	"fmt"
-	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -29,9 +28,10 @@ import (
 // no path to one even if it exists. The signature only counts while
 // >=1 member pod is Running: zero pods is a different failure class.
 func (p *perconaQuorumCheck) checkPatroniLeaderLock(ctx context.Context,
-	log logr.Logger, rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 	pgClusters []*unstructured.Unstructured,
-	degradedLive map[string]bool, now time.Time) {
+	degradedLive map[string]bool) {
+	log, now := sc.Log, sc.Now
 
 	for _, cr := range pgClusters {
 		if perconaClusterPaused(cr) {
@@ -40,7 +40,7 @@ func (p *perconaQuorumCheck) checkPatroniLeaderLock(ctx context.Context,
 		ns, name := cr.GetNamespace(), cr.GetName()
 		running, err := p.perconaPGRunningPods(ctx, ns, name)
 		if err != nil {
-			rep.InfraErr(err)
+			sc.Report.InfraErr(err)
 			// Can't tell — the pod census failed so the lock verdict
 			// is unverifiable, not resolved: keep the patroni
 			// first-seen stamp and carry any emitted tuple, or one
@@ -48,9 +48,9 @@ func (p *perconaQuorumCheck) checkPatroniLeaderLock(ctx context.Context,
 			// 10m window.
 			degradedLive["patroni/"+ns+"/"+name] = true
 			gkey := "PerconaPGCluster/" + ns + "/" + name
-			if lv, held := p.perconaDegradedEmitted.Last()[gkey]; held {
-				rep.Carry(gkey, lv)
-				rep.Find(fmt.Sprintf("%s/%s patroni leader lock >=%s "+
+			if lv, held := sc.Last()[gkey]; held {
+				sc.Report.Carry(gkey, lv)
+				sc.Report.Find(fmt.Sprintf("%s/%s patroni leader lock >=%s "+
 					"(carried — pod census failed)",
 					ns, name, perconaPatroniLockMinAge))
 			}
@@ -59,7 +59,7 @@ func (p *perconaQuorumCheck) checkPatroniLeaderLock(ctx context.Context,
 		if running == 0 {
 			continue
 		}
-		vacant, inconclusive := p.patroniLeaderVacant(ctx, log, rep, cr)
+		vacant, inconclusive := p.patroniLeaderVacant(ctx, log, &sc.Report, cr)
 		switch {
 		case inconclusive:
 			// Can't tell — a Lease/Endpoints read failed, so the
@@ -71,9 +71,9 @@ func (p *perconaQuorumCheck) checkPatroniLeaderLock(ctx context.Context,
 			// above follows).
 			degradedLive["patroni/"+ns+"/"+name] = true
 			gkey := "PerconaPGCluster/" + ns + "/" + name
-			if lv, held := p.perconaDegradedEmitted.Last()[gkey]; held {
-				rep.Carry(gkey, lv)
-				rep.Find(fmt.Sprintf("%s/%s patroni leader lock >=%s "+
+			if lv, held := sc.Last()[gkey]; held {
+				sc.Report.Carry(gkey, lv)
+				sc.Report.Find(fmt.Sprintf("%s/%s patroni leader lock >=%s "+
 					"(carried — patroni surface read failed)",
 					ns, name, perconaPatroniLockMinAge))
 			}
@@ -86,7 +86,7 @@ func (p *perconaQuorumCheck) checkPatroniLeaderLock(ctx context.Context,
 				perconaPatroniLockMinAge, log) {
 				// Ledger key is the LABEL TUPLE — see the degraded
 				// branch in Run.
-				rep.Emit(perconaClusterDegradedGauge,
+				sc.Emit(
 					"PerconaPGCluster/"+ns+"/"+name,
 					[]string{"PerconaPGCluster", ns, name},
 					fmt.Sprintf("%s/%s patroni leader lock >=%s",

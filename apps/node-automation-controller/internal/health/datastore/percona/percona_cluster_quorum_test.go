@@ -75,7 +75,7 @@ func TestPerconaDegradedQuorumPersists(t *testing.T) {
 	base := time.Now()
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, probetest.OpDyn(pxcCluster("db", "pxc-main", 2, 3)))
-	chk := NewPerconaQuorumCheck(p).(*perconaQuorumCheck)
+	chk := NewPerconaQuorumCheck(p)
 	probetest.FreezeNow(p, base)
 
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
@@ -100,7 +100,7 @@ func TestPerconaFullSizePasses(t *testing.T) {
 	base := time.Now()
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, probetest.OpDyn(pxcCluster("db", "pxc-main", 3, 3)))
-	chk := NewPerconaQuorumCheck(p).(*perconaQuorumCheck)
+	chk := NewPerconaQuorumCheck(p)
 	probetest.FreezeNow(p, base)
 	probetest.Drive(t, t.Context(), p, chk)
 	probetest.FreezeNow(p, base.Add(perconaDegradedMinAge+time.Minute))
@@ -117,7 +117,7 @@ func TestPerconaSmallClusterSkipsDegraded(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, probetest.OpDyn(
 		pxcCluster("db", "pxc-two", 1, 2)))
-	chk := NewPerconaQuorumCheck(p).(*perconaQuorumCheck)
+	chk := NewPerconaQuorumCheck(p)
 	probetest.FreezeNow(p, base)
 	probetest.Drive(t, t.Context(), p, chk)
 	probetest.FreezeNow(p, base.Add(perconaDegradedMinAge+time.Minute))
@@ -178,7 +178,7 @@ func TestPerconaPatroniLeaderLock(t *testing.T) {
 	// No <cr>-leader Endpoints — the endpoints DCS surface is absent
 	// (vacant-by-default), the Lease's empty holder is the evidence.
 	p := probetest.NewDeps(cs, probetest.OpDyn(pgCluster("db", "pg-main")))
-	chk := NewPerconaQuorumCheck(p).(*perconaQuorumCheck)
+	chk := NewPerconaQuorumCheck(p)
 	probetest.FreezeNow(p, base)
 
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
@@ -204,7 +204,7 @@ func TestPerconaPatroniBothSurfacesAbsentNoLock(t *testing.T) {
 	base := time.Now()
 	cs := fake.NewSimpleClientset(pgMember("db", "pg-main-0", "pg-main"))
 	p := probetest.NewDeps(cs, probetest.OpDyn(pgCluster("db", "pg-main")))
-	chk := NewPerconaQuorumCheck(p).(*perconaQuorumCheck)
+	chk := NewPerconaQuorumCheck(p)
 	probetest.FreezeNow(p, base)
 	probetest.Drive(t, t.Context(), p, chk)
 	probetest.FreezeNow(p, base.Add(perconaPatroniLockMinAge+time.Minute))
@@ -236,7 +236,7 @@ func TestPerconaPatroniHeldLeasePasses(t *testing.T) {
 func TestPerconaPatroniNoPodsNoLock(t *testing.T) {
 	cs := fake.NewSimpleClientset() // no pods, no lease objects
 	p := probetest.NewDeps(cs, probetest.OpDyn(pgCluster("db", "pg-main")))
-	chk := NewPerconaQuorumCheck(p).(*perconaQuorumCheck)
+	chk := NewPerconaQuorumCheck(p)
 	base := time.Now()
 	probetest.FreezeNow(p, base)
 	probetest.Drive(t, t.Context(), p, chk)

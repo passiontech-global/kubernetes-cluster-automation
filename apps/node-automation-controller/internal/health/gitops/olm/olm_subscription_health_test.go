@@ -96,7 +96,7 @@ func TestCheckOLMHealthStuckCSVHeals(t *testing.T) {
 	csv := olmUnstructured("operators.coreos.com/v1alpha1", "ClusterServiceVersion",
 		"operators", "rabbitmq.v1.2.3", map[string]any{"phase": "Installing"})
 	p := probetest.NewDeps(cs, probetest.OpDyn(csv))
-	chk := NewOlmHealthCheck(p).(*olmHealthCheck)
+	chk := NewOlmHealthCheck(p)
 	p.Now = func() time.Time { return base }
 
 	// First sighting — tracked, quiet.
@@ -181,9 +181,9 @@ func TestCheckOLMHealthUnhealthySubscription(t *testing.T) {
 				"type": "CatalogSourcesUnhealthy", "status": "True"}},
 		})
 	p := probetest.NewDeps(cs, probetest.OpDyn(sub))
-	chk := NewOlmHealthCheck(p).(*olmHealthCheck)
+	inner, chk := newOlmHealthCheckForTest(p)
 	p.Now = func() time.Time { return base }
-	chk.olmFirstSeen.
+	inner.olmFirstSeen.
 		Observe("Subscription/operators/keda/"+olmReasonCatalogUnhealthy,
 			base.Add(-time.Hour))
 
@@ -213,9 +213,9 @@ func TestCheckOLMHealthCertRotationOverdue(t *testing.T) {
 			"certsRotateAt": base.Add(-30 * time.Minute).UTC().Format(time.RFC3339),
 		})
 	p := probetest.NewDeps(cs, probetest.OpDyn(csv))
-	chk := NewOlmHealthCheck(p).(*olmHealthCheck)
+	inner, chk := newOlmHealthCheckForTest(p)
 	p.Now = func() time.Time { return base }
-	chk.olmFirstSeen.
+	inner.olmFirstSeen.
 		Observe("ClusterServiceVersion/operators/nhc.v1/"+olmReasonCertOverdue,
 			base.Add(-25*time.Minute))
 
@@ -233,11 +233,11 @@ func TestCheckOLMHealthHealthyPasses(t *testing.T) {
 	csv := olmUnstructured("operators.coreos.com/v1alpha1", "ClusterServiceVersion",
 		"operators", "nhc.v1", map[string]any{"phase": "Succeeded"})
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(csv))
-	chk := NewOlmHealthCheck(p).(*olmHealthCheck)
+	inner, chk := newOlmHealthCheckForTest(p)
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("healthy OLM state must pass: %+v", res)
 	}
-	if keys := probetest.LedgerKeys(&chk.olmFirstSeen); len(keys) != 0 {
+	if keys := probetest.LedgerKeys(&inner.olmFirstSeen); len(keys) != 0 {
 		t.Fatalf("healthy objects must not be tracked: %v", keys)
 	}
 }
@@ -321,7 +321,7 @@ func TestOLMCRPatchMirrorsOnlyLandedStamps(t *testing.T) {
 			return false, nil, nil
 		})
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-	chk := NewOlmHealthCheck(p).(*olmHealthCheck)
+	chk, _ := newOlmHealthCheckForTest(p)
 	sctx := probetest.SweepCtx(t.Context(), p)
 	obj, err := dyn.Resource(olmCSVGVR).Namespace("operators").
 		Get(t.Context(), "nhc.v1", metav1.GetOptions{})
@@ -436,8 +436,7 @@ func TestOLMClearResolvedStamps(t *testing.T) {
 	t.Run("resolved key cleared from anno and ledger", func(t *testing.T) {
 		csv := mkCSV()
 		p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(csv))
-		chkPOlmHealthCheck := NewOlmHealthCheck(p).(*olmHealthCheck)
-		chk := chkPOlmHealthCheck
+		chk, _ := newOlmHealthCheckForTest(p)
 		chk.olmFirstSeen.Observe(key, base)
 
 		scan := &olmScan{live: map[string][]string{},
@@ -465,8 +464,7 @@ func TestOLMClearResolvedStamps(t *testing.T) {
 				return true, nil, errors.New("conflict")
 			})
 		p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-		chkPOlmHealthCheck := NewOlmHealthCheck(p).(*olmHealthCheck)
-		chk := chkPOlmHealthCheck
+		chk, _ := newOlmHealthCheckForTest(p)
 		chk.olmFirstSeen.Observe(key, base)
 
 		scan := &olmScan{live: map[string][]string{},
@@ -492,11 +490,11 @@ func TestOLMCollectSignaturesListErrorIsInfra(t *testing.T) {
 			return true, nil, errors.New("api down")
 		})
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-	chk := NewOlmHealthCheck(p).(*olmHealthCheck)
-	if _, err := chk.collectOLMSignatures(t.Context(), time.Now()); err == nil {
+	inner, chk := newOlmHealthCheckForTest(p)
+	if _, err := inner.collectOLMSignatures(t.Context(), time.Now()); err == nil {
 		t.Fatal("CSV list failure must surface an error")
 	}
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Infra == nil {
 		t.Fatalf("CSV list failure must be an Infra verdict: %+v", res)
 	}

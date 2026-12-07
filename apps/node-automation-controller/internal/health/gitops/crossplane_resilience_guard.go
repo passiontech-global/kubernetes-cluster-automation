@@ -37,11 +37,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -134,19 +132,17 @@ type crossplaneResilienceGuardCheck struct {
 	lastCascades     []crossplaneCascadeFinding
 	lastMRAuthStorms map[string]string
 
-	firstSeen      state.FirstSeenLedger
-	massDeleteEmit state.GaugeLedger[string]
-	providerEmit   state.GaugeLedger[string]
-	crdBudgetEmit  state.GaugeLedger[string]
-	pauseCooldown  state.CooldownSet
-	eventCooldown  state.CooldownSet
+	firstSeen     state.FirstSeenLedger
+	providerEmit  state.GaugeLedger[string]
+	crdBudgetEmit state.GaugeLedger[string]
+	pauseCooldown state.CooldownSet
 }
 
 // NewCrossplaneResilienceGuardCheck constructs the crossplane-resilience-guard
 // check, resolving NODE_AUTOMATION_CROSSPLANE_PAUSE_ENABLED (default true) and
 // NODE_AUTOMATION_CROSSPLANE_CRD_BUDGET_PAUSE_ENABLED (default false) once at construction.
 func NewCrossplaneResilienceGuardCheck(d *probefw.Deps) probefw.Check {
-	return &crossplaneResilienceGuardCheck{
+	c := &crossplaneResilienceGuardCheck{
 		Deps:                  d,
 		pauseEnabled:          envx.Gate(crossplanePauseEnv, true),
 		crdBudgetPauseEnabled: envx.Gate(crossplaneCRDBudgetPauseEnv, false),
@@ -155,16 +151,42 @@ func NewCrossplaneResilienceGuardCheck(d *probefw.Deps) probefw.Check {
 			StaggerKey: CheckNameCrossplaneResilienceGuard,
 		},
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameCrossplaneResilienceGuard,
+		Gauge:         crossplaneMassDeleteGauge,
+		EventCooldown: crossplaneEventCooldown,
+		EventMaxSweep: crossplaneMaxEvents,
+		Run:           c.run,
+	})
 }
 
-func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result {
+func newCrossplaneResilienceGuardCheckForTest(d *probefw.Deps) (*crossplaneResilienceGuardCheck, probefw.Check) {
+	c := &crossplaneResilienceGuardCheck{
+		Deps:                  d,
+		pauseEnabled:          envx.Gate(crossplanePauseEnv, true),
+		crdBudgetPauseEnabled: envx.Gate(crossplaneCRDBudgetPauseEnv, false),
+		managedCadence: probefw.HeavyCadence{
+			Interval:   probefw.HeavyScanInterval,
+			StaggerKey: CheckNameCrossplaneResilienceGuard,
+		},
+	}
+	return c, probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameCrossplaneResilienceGuard,
+		Gauge:         crossplaneMassDeleteGauge,
+		EventCooldown: crossplaneEventCooldown,
+		EventMaxSweep: crossplaneMaxEvents,
+		Run:           c.run,
+	})
+}
+
+func (c *crossplaneResilienceGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameCrossplaneResilienceGuard)
 	if r := c.RequireDyn("crossplane resilience guard"); r != nil {
 		return *r
 	}
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, crossplaneEventCooldown, crossplaneMaxEvents, cmp.Or(c.Name, CheckNameCrossplaneResilienceGuard), now)
+	log := sc.Log
+	now := sc.Now
+	em := sc.Events
 	c.pauseCooldown.PruneExpired(now, crossplanePauseCooldown)
 
 	var massRep, provRep, crdRep, summaryRep probefw.SweepReport
@@ -175,24 +197,24 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 		c.managedCadence.Reset()
 		c.lastCascades = nil
 		c.lastMRAuthStorms = nil
-		massRep.Close(&c.massDeleteEmit, crossplaneMassDeleteGauge.DeleteLabelValues)
+		massRep.Close(sc.Check.Emitted(), crossplaneMassDeleteGauge.DeleteLabelValues)
 		provRep.Close(&c.providerEmit, crossplaneProviderDegradedGauge.DeleteLabelValues)
 		crdRep.Close(&c.crdBudgetEmit, crossplaneCRDBudgetExceededGauge.DeleteLabelValues)
 		return probefw.Result{Pass: true}
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("WARN: crossplane providers list skipped (403)", "error", err)
-		massRep.CarryLedgerTo(&c.massDeleteEmit, "provider list forbidden (403)", &summaryRep, nil)
+		massRep.CarryLedgerTo(sc.Check.Emitted(), "provider list forbidden (403)", &summaryRep, nil)
 		provRep.CarryLedgerTo(&c.providerEmit, "provider list forbidden (403)", &summaryRep, nil)
 		crdRep.CarryLedgerTo(&c.crdBudgetEmit, "provider list forbidden (403)", &summaryRep, nil)
-		massRep.Close(&c.massDeleteEmit, crossplaneMassDeleteGauge.DeleteLabelValues)
+		massRep.Close(sc.Check.Emitted(), crossplaneMassDeleteGauge.DeleteLabelValues)
 		provRep.Close(&c.providerEmit, crossplaneProviderDegradedGauge.DeleteLabelValues)
 		crdRep.Close(&c.crdBudgetEmit, crossplaneCRDBudgetExceededGauge.DeleteLabelValues)
 		return summaryRep.Verdict("crossplane resilience degraded: ", ", ")
 	case err != nil:
-		massRep.CarryLedgerTo(&c.massDeleteEmit, "provider list error", &summaryRep, nil)
+		massRep.CarryLedgerTo(sc.Check.Emitted(), "provider list error", &summaryRep, nil)
 		provRep.CarryLedgerTo(&c.providerEmit, "provider list error", &summaryRep, nil)
 		crdRep.CarryLedgerTo(&c.crdBudgetEmit, "provider list error", &summaryRep, nil)
-		massRep.Close(&c.massDeleteEmit, crossplaneMassDeleteGauge.DeleteLabelValues)
+		massRep.Close(sc.Check.Emitted(), crossplaneMassDeleteGauge.DeleteLabelValues)
 		provRep.Close(&c.providerEmit, crossplaneProviderDegradedGauge.DeleteLabelValues)
 		crdRep.Close(&c.crdBudgetEmit, crossplaneCRDBudgetExceededGauge.DeleteLabelValues)
 		summaryRep.InfraErr(fmt.Errorf("list crossplane providers: %w", err))
@@ -276,7 +298,7 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 
 	// Discover and scan Managed CRs for mass-delete cascades and auth-storm conditions.
 	mrAllFailed, failedMRAuthProviders, holdBreakerProviders := c.scanManagedCRs(ctx, log, now, providerNames, providerByName, degradedProviders,
-		liveFirstSeen, &massRep, &provRep, &summaryRep, em)
+		liveFirstSeen, sc.Check.Emitted(), &massRep, &provRep, &summaryRep, em)
 
 	c.firstSeen.Prune(func(k string) bool {
 		if liveFirstSeen[k] {
@@ -302,7 +324,7 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 	// Opt-in G5 CRD/OpenAPI pre-OOM budget check & Crossplane rollout pause.
 	c.reconcileCrossplaneCRDBudget(ctx, log, now, providers, &summaryRep, em)
 
-	massRep.Close(&c.massDeleteEmit, crossplaneMassDeleteGauge.DeleteLabelValues)
+	massRep.Close(sc.Check.Emitted(), crossplaneMassDeleteGauge.DeleteLabelValues)
 	provRep.Close(&c.providerEmit, crossplaneProviderDegradedGauge.DeleteLabelValues)
 	return summaryRep.Verdict("crossplane resilience degraded: ", ", ")
 }

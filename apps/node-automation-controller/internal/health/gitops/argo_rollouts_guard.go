@@ -22,12 +22,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -69,18 +67,23 @@ type argoRollGuardCheck struct {
 
 	healEnabled bool
 
-	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
+	firstSeen state.FirstSeenLedger
 }
 
 // NewArgoRolloutsGuard constructs the argo-rollouts-guard check, resolving
 // NODE_AUTOMATION_ARGO_ROLLOUTS_HEAL_ENABLED once at construction.
 func NewArgoRolloutsGuard(d *probefw.Deps) probefw.Check {
-	return &argoRollGuardCheck{
+	c := &argoRollGuardCheck{
 		Deps:        d,
 		healEnabled: envx.Gate("NODE_AUTOMATION_ARGO_ROLLOUTS_HEAL_ENABLED", false),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameArgoRolloutsGuard,
+		Gauge:         argoRollUnhealthyGauge,
+		WhyPrefix:     "argo rollouts unhealthy: ",
+		EventCooldown: argoRollEventCooldown,
+		Run:           c.run,
+	})
 }
 
 type argoRollOrphanRouteCandidate struct {
@@ -89,12 +92,10 @@ type argoRollOrphanRouteCandidate struct {
 	canarySvcs []string
 }
 
-func (c *argoRollGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, argoRollEventCooldown)
+func (c *argoRollGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
 
-	var rep probefw.SweepReport
 	if c.Dyn == nil {
 		return probefw.Result{Infra: fmt.Errorf("no dynamic client — %s unverifiable", CheckNameArgoRolloutsGuard)}
 	}
@@ -102,12 +103,12 @@ func (c *argoRollGuardCheck) Run(ctx context.Context) probefw.Result {
 	liveFirstSeen := map[string]bool{}
 	preserveAllFirstSeen := false
 	preserveRouteFirstSeen := false
-	rolloutByKey, claimedCanarySvcs, ok, rolloutsForbidden := c.scanRollouts(ctx, log, now, &rep, liveFirstSeen)
+	rolloutByKey, claimedCanarySvcs, ok, rolloutsForbidden := c.scanRollouts(ctx, sc, liveFirstSeen)
 	if rolloutsForbidden {
 		preserveAllFirstSeen = true
 	}
 	if ok {
-		candidates, routeForbidden := c.scanOrphanHTTPRoutes(ctx, log, now, &rep, liveFirstSeen, rolloutByKey, claimedCanarySvcs)
+		candidates, routeForbidden := c.scanOrphanHTTPRoutes(ctx, sc, liveFirstSeen, rolloutByKey, claimedCanarySvcs)
 		if routeForbidden {
 			preserveRouteFirstSeen = true
 		}
@@ -125,21 +126,20 @@ func (c *argoRollGuardCheck) Run(ctx context.Context) probefw.Result {
 		})
 	}
 
-	return rep.Result(&c.emitted, argoRollUnhealthyGauge.DeleteLabelValues,
-		"argo rollouts unhealthy: ", ", ")
+	return sc.Finish()
 }
 
 func (c *argoRollGuardCheck) scanRollouts(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
-	rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 	liveFirstSeen map[string]bool,
 ) (map[string]*unstructured.Unstructured, map[string]bool, bool, bool) {
+	log := sc.Log
+	now := sc.Now
 	rollouts, available, blocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRArgoRollout, probefw.OptionalCRDOpts{
 		Kind:   "rollout",
-		Rep:    rep,
-		Ledger: &c.emitted,
+		Rep:    &sc.Report,
+		Ledger: sc.Check.Emitted(),
 	})
 	if !available {
 		return nil, nil, false, blocked
@@ -177,10 +177,10 @@ func (c *argoRollGuardCheck) scanRollouts(
 			)
 			fsKey := "rollout/" + reason + "/" + ns + "/" + name
 			if probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, since, now, argoRollDegradedMinAge, liveFirstSeen, log) {
-				rep.Emit(argoRollUnhealthyGauge, "Rollout/"+ns+"/"+name+"/"+reason,
+				sc.Emit("Rollout/"+ns+"/"+name+"/"+reason,
 					[]string{ns, "Rollout", name, reason},
 					fmt.Sprintf("Rollout %s/%s %s >=%s", ns, name, reason, argoRollDegradedMinAge))
-				c.emitWarning(ctx, log, now, argoRollEventRollout, k8smeta.GVRArgoRollout.GroupVersion().String(), "Rollout", ns, name, r.GetUID(),
+				c.emitWarning(ctx, sc, argoRollEventRollout, k8smeta.GVRArgoRollout.GroupVersion().String(), "Rollout", ns, name, r.GetUID(),
 					fmt.Sprintf("Argo Rollout %s/%s stuck in %s >=%s", ns, name, reason, argoRollDegradedMinAge))
 			}
 
@@ -188,10 +188,10 @@ func (c *argoRollGuardCheck) scanRollouts(
 			since := argoRollPausedSince(r)
 			fsKey := "rollout/" + argoRollReasonPausedStale + "/" + ns + "/" + name
 			if probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, since, now, argoRollPausedMinAge, liveFirstSeen, log) {
-				rep.Emit(argoRollUnhealthyGauge, "Rollout/"+ns+"/"+name+"/"+argoRollReasonPausedStale,
+				sc.Emit("Rollout/"+ns+"/"+name+"/"+argoRollReasonPausedStale,
 					[]string{ns, "Rollout", name, argoRollReasonPausedStale},
 					fmt.Sprintf("Rollout %s/%s Paused >=%s", ns, name, argoRollPausedMinAge))
-				c.emitWarning(ctx, log, now, argoRollEventRollout, k8smeta.GVRArgoRollout.GroupVersion().String(), "Rollout", ns, name, r.GetUID(),
+				c.emitWarning(ctx, sc, argoRollEventRollout, k8smeta.GVRArgoRollout.GroupVersion().String(), "Rollout", ns, name, r.GetUID(),
 					fmt.Sprintf("Argo Rollout %s/%s paused >=%s", ns, name, argoRollPausedMinAge))
 			}
 		}
@@ -237,14 +237,13 @@ func argoRollPausedSince(r *unstructured.Unstructured) time.Time {
 
 func (c *argoRollGuardCheck) emitWarning(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	reason, apiVersion, kind, ns, name string,
 	uid types.UID,
 	note string,
 ) {
 	cdKey := "argoroll." + kind + "." + ns + "." + name + "." + reason
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, argoRollEventCooldown, now, k8sevents.WarningEvent{
+	sc.Events.Emit(ctx, cdKey, k8sevents.WarningEvent{
 		Namespace: ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: apiVersion,
@@ -256,6 +255,6 @@ func (c *argoRollGuardCheck) emitWarning(
 		Reason:            reason,
 		Note:              note,
 		ReportingInstance: cmp.Or(c.Name, CheckNameArgoRolloutsGuard),
-		Now:               now,
+		Now:               sc.Now,
 	})
 }

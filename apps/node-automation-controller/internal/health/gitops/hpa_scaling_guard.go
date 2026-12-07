@@ -35,7 +35,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -56,8 +55,6 @@ type hpaScalingGuardCheck struct {
 	// on the HPA under kube.AnnoFirstSeenHPA) lets a restarted
 	// operator resume a window it never saw in RAM.
 	seen state.FirstSeenLedger
-	// emitted is the emitted-gauge ledger.
-	emitted state.GaugeLedger[string]
 	// eventHealed dedupes the cluster Event per window.
 	eventHealed state.CooldownSet
 
@@ -74,10 +71,27 @@ type hpaScalingGuardCheck struct {
 
 // NewHPAScalingGuardCheck builds the hpa-scaling-guard check.
 func NewHPAScalingGuardCheck(d *probefw.Deps) probefw.Check {
-	return &hpaScalingGuardCheck{
+	c := &hpaScalingGuardCheck{
 		Deps:                     d,
 		promAdapterBounceEnabled: envx.Gate(hpaPromAdapterBounceEnv, true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:  CheckNameHPAScalingGuard,
+		Gauge: hpaScalingUnhealthyGauge,
+		Run:   c.run,
+	})
+}
+
+func newHPAScalingGuardCheckForTest(d *probefw.Deps) (*hpaScalingGuardCheck, probefw.Check) {
+	c := &hpaScalingGuardCheck{
+		Deps:                     d,
+		promAdapterBounceEnabled: envx.Gate(hpaPromAdapterBounceEnv, true),
+	}
+	return c, probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:  CheckNameHPAScalingGuard,
+		Gauge: hpaScalingUnhealthyGauge,
+		Run:   c.run,
+	})
 }
 
 const (
@@ -112,12 +126,13 @@ func init() {
 // Run audits every autoscaling/v2 HPA for stuck scaling
 // conditions, then runs the cold-start rescue and the
 // metrics-server bounce for the confirmed set.
-func (p *hpaScalingGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
+func (p *hpaScalingGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
 	p.eventHealed.PruneExpired(now, hpaUnhealthyMinAge)
 	p.maxSaturatedEvents.PruneExpired(now, hpaMaxSaturatedEventCooldown)
-	var rep, maxRep probefw.SweepReport
+	var maxRep probefw.SweepReport
+	rep := &sc.Report
 
 	hpas, err := p.AllHPAs(ctx)
 	switch {
@@ -127,7 +142,7 @@ func (p *hpaScalingGuardCheck) Run(ctx context.Context) probefw.Result {
 		maxRep.Close(&p.maxSaturatedEmitted, hpaMaxReplicasSaturatedGauge.DeleteLabelValues)
 		var emptyPosture probefw.SweepReport
 		emptyPosture.Close(&p.customPostureEmitted, hpaCustomMetricPostureGauge.DeleteLabelValues)
-		return rep.Result(&p.emitted, hpaScalingUnhealthyGauge.DeleteLabelValues,
+		return rep.Result(sc.Check.Emitted(), hpaScalingUnhealthyGauge.DeleteLabelValues,
 			"hpas scaling-unhealthy: ", ", ")
 	case err != nil:
 		return probefw.Result{Infra: fmt.Errorf("list hpas: %w", err)}
@@ -139,7 +154,7 @@ func (p *hpaScalingGuardCheck) Run(ctx context.Context) probefw.Result {
 	for i := range hpas {
 		hpa := &hpas[i]
 		key := hpa.Namespace + "/" + hpa.Name
-		if p.checkHPAMaxSaturated(ctx, log, now, hpa, key, &maxRep, &rep, maxKeep) {
+		if p.checkHPAMaxSaturated(ctx, log, now, hpa, key, &maxRep, rep, maxKeep) {
 			maxKeep[key] = true
 		}
 		annoPatch := func(ctx context.Context, data []byte) error {
@@ -215,7 +230,7 @@ func (p *hpaScalingGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 		p.emitHPAEvent(ctx, log, rep.Findings(), now)
 	}
-	res := rep.Result(&p.emitted, hpaScalingUnhealthyGauge.DeleteLabelValues,
+	res := rep.Result(sc.Check.Emitted(), hpaScalingUnhealthyGauge.DeleteLabelValues,
 		fmt.Sprintf("hpas scaling-unhealthy >=%s: ", hpaUnhealthyMinAge), ", ")
 	if customWhy := p.reconcileHPACustomMetricPostureAndAdapter(ctx, log, hpas, grantSpent, now); customWhy != "" {
 		res.Pass = false

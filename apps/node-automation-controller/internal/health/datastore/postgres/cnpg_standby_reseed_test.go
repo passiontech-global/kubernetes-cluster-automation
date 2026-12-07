@@ -173,11 +173,10 @@ func TestCNPGStandbyReseed(t *testing.T) {
 		cs := fake.NewSimpleClientset(pod, primaryPod, pvc, pv, liveWorker)
 		dyn := probetest.OpDyn(cr, b)
 		p := probetest.NewDeps(cs, dyn)
-		chkPPostgresWALArchiveGuardCheck := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+		chk := NewPostgresWALArchiveGuardCheck(p)
 		probetest.FreezeNow(p, now)
-		chk := chkPPostgresWALArchiveGuardCheck
 		before := testutil.ToFloat64(cnpgStandbyReseedsTotal.WithLabelValues("db", "pg-main"))
-		probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.Drive(t, t.Context(), p, chk)
 
 		if _, err := cs.CoreV1().PersistentVolumeClaims("db").Get(t.Context(), "pg-main-2-data", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("standby PVC should be deleted, got err=%v", err)
@@ -292,10 +291,9 @@ func TestCNPGStandbyReseed(t *testing.T) {
 				cs := fake.NewSimpleClientset(pod, pvc, pv, node)
 				dyn := probetest.OpDyn(cr, b)
 				p := probetest.NewDeps(cs, dyn)
-				chkPPostgresWALArchiveGuardCheck := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+				chk := NewPostgresWALArchiveGuardCheck(p)
 				probetest.FreezeNow(p, now)
-				chk := chkPPostgresWALArchiveGuardCheck
-				probetest.Drive(t, t.Context(), chk.Deps, chk)
+				probetest.Drive(t, t.Context(), p, chk)
 
 				if _, err := cs.CoreV1().PersistentVolumeClaims("db").Get(t.Context(), pvc.Name, metav1.GetOptions{}); err != nil {
 					t.Fatalf("PVC must NOT be deleted for case %q: %v", tc.name, err)
@@ -333,13 +331,12 @@ func TestCNPGStandbyReseed(t *testing.T) {
 		cs := fake.NewSimpleClientset(pod, pvc, pv, node)
 		dyn := probetest.OpDyn(cr)
 		p := probetest.NewDeps(cs, dyn)
-		chkPPostgresWALArchiveGuardCheck := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+		chk := NewPostgresWALArchiveGuardCheck(p)
 		probetest.FreezeNow(p, now)
-		chk := chkPPostgresWALArchiveGuardCheck
 		t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
 		heal.ConfigureDryRun(false, map[string]bool{CheckNamePostgresWALArchiveGuard: true})
 
-		sctx := heal.WithModule(probetest.SweepCtx(t.Context(), chk.Deps), CheckNamePostgresWALArchiveGuard)
+		sctx := heal.WithModule(probetest.SweepCtx(t.Context(), p), CheckNamePostgresWALArchiveGuard)
 		chk.Run(sctx)
 
 		if _, err := cs.CoreV1().PersistentVolumeClaims("db").Get(t.Context(), pvc.Name, metav1.GetOptions{}); err != nil {
@@ -379,9 +376,9 @@ func TestCNPGStandbyReseed(t *testing.T) {
 		})
 		dyn := probetest.OpDyn(cr, b)
 		p := probetest.NewDeps(cs, dyn)
-		chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+		chk := NewPostgresWALArchiveGuardCheck(p)
 		probetest.FreezeNow(p, now)
-		probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.Drive(t, t.Context(), p, chk)
 
 		if _, err := cs.CoreV1().PersistentVolumeClaims("db").Get(t.Context(), pvc.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("PVC must NOT be deleted when pod deletion fails: %v", err)
@@ -421,14 +418,14 @@ func TestCNPGStandbyReseed(t *testing.T) {
 		})
 		dyn := probetest.OpDyn(cr, b)
 		p := probetest.NewDeps(cs, dyn)
-		chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+		chk := NewPostgresWALArchiveGuardCheck(p)
 		probetest.FreezeNow(p, now)
-		probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.Drive(t, t.Context(), p, chk)
 
 		// Even though PVC delete failed before Cluster annotation patch ran,
 		// cooldown key must already be stamped on p.Heals.
 		key := "selfheal/postgres-wal-archive-guard/cnpg-reseed/db/pg-main"
-		if last, ok := chk.Heals.Last(key); !ok || last.IsZero() {
+		if last, ok := p.Heals.Last(key); !ok || last.IsZero() {
 			t.Fatalf("expected immediate cooldown stamp on p.Heals after pod delete, got ok=%v last=%v", ok, last)
 		}
 
@@ -441,7 +438,7 @@ func TestCNPGStandbyReseed(t *testing.T) {
 			t.Fatalf("recreate standby pod: %v", err)
 		}
 		probetest.FreezeNow(p, now.Add(10*time.Minute))
-		probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.Drive(t, t.Context(), p, chk)
 		if _, err := cs.CoreV1().Pods("db").Get(t.Context(), newPod.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("cooldown must block repeat reseed 10m later after partial delete: %v", err)
 		}
@@ -476,9 +473,9 @@ func TestCNPGStandbyReseed(t *testing.T) {
 			return true, nil, errors.New("cluster patch rejected")
 		})
 		p := probetest.NewDeps(cs, dyn)
-		chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+		chk := NewPostgresWALArchiveGuardCheck(p)
 		probetest.FreezeNow(p, now)
-		probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.Drive(t, t.Context(), p, chk)
 
 		// Even with Cluster annotation patch failing, pod+PVC deletes happened and cooldown must be stamped.
 		newPod := pod.DeepCopy()
@@ -493,7 +490,7 @@ func TestCNPGStandbyReseed(t *testing.T) {
 			t.Fatalf("recreate pvc: %v", err)
 		}
 		probetest.FreezeNow(p, now.Add(10*time.Minute))
-		probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.Drive(t, t.Context(), p, chk)
 		if _, err := cs.CoreV1().Pods("db").Get(t.Context(), newPod.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("cooldown must block repeat reseed even when cluster patch failed: %v", err)
 		}

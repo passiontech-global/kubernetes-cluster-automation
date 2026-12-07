@@ -25,7 +25,7 @@ import (
 func TestArgoRolloutsGuardCleanNoOpWhenCRDAbsent(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, testutil.NewFakeDyn(map[schema.GroupVersionResource]string{}))
-	chk := NewArgoRolloutsGuard(p).(*argoRollGuardCheck)
+	chk := NewArgoRolloutsGuard(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
@@ -116,7 +116,7 @@ func TestArgoRolloutsGuardDetectsStuckRolloutAndHealsOrphanHTTPRoute(t *testing.
 	dyn := probetest.OpDyn(degradedRollout, pausedRollout, orphanRoute)
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, base)
-	chk := NewArgoRolloutsGuard(p).(*argoRollGuardCheck)
+	chk := NewArgoRolloutsGuard(p)
 
 	// Sweep 1 arms the 5m persistence window without patching on first sighting.
 	res1 := probetest.Drive(t, t.Context(), p, chk)
@@ -236,7 +236,7 @@ func TestArgoRolloutsGuardPreservesMultiStableWeightsAndRequiresProvenance(t *te
 		cs := fake.NewSimpleClientset(es1, es2)
 		dyn := probetest.OpDyn(liveRollout, rt)
 		p := probetest.NewDeps(cs, dyn)
-		chkPArgoRollGuardCheck := NewArgoRolloutsGuard(p).(*argoRollGuardCheck)
+		chkPArgoRollGuardCheck := NewArgoRolloutsGuard(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPArgoRollGuardCheck
 		res1 := probetest.Drive(t, t.Context(), p, chk)
@@ -307,7 +307,7 @@ func TestArgoRolloutsGuardPreservesMultiStableWeightsAndRequiresProvenance(t *te
 		cs := fake.NewSimpleClientset(es)
 		dyn := probetest.OpDyn(liveRollout, nonArgoRoute)
 		p := probetest.NewDeps(cs, dyn)
-		chkPArgoRollGuardCheck := NewArgoRolloutsGuard(p).(*argoRollGuardCheck)
+		chkPArgoRollGuardCheck := NewArgoRolloutsGuard(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPArgoRollGuardCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
@@ -373,7 +373,7 @@ func TestArgoRolloutsGuardPreservesMultiStableWeightsAndRequiresProvenance(t *te
 			return false, nil, nil
 		})
 		p := probetest.NewDeps(cs, dyn)
-		chkPArgoRollGuardCheck := NewArgoRolloutsGuard(p).(*argoRollGuardCheck)
+		chkPArgoRollGuardCheck := NewArgoRolloutsGuard(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPArgoRollGuardCheck
 		_ = probetest.Drive(t, t.Context(), p, chk)
@@ -438,7 +438,7 @@ func TestArgoRolloutsGuardPreservesMultiStableWeightsAndRequiresProvenance(t *te
 		cs := fake.NewSimpleClientset(es)
 		dyn := probetest.OpDyn(liveRO, route)
 		p := probetest.NewDeps(cs, dyn)
-		chkPArgoRollGuardCheck := NewArgoRolloutsGuard(p).(*argoRollGuardCheck)
+		chkPArgoRollGuardCheck := NewArgoRolloutsGuard(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPArgoRollGuardCheck
 		if res1 := probetest.Drive(t, t.Context(), p, chk); !res1.Pass {
@@ -521,7 +521,7 @@ func TestArgoRolloutsGuardConditionStatusAndPriority(t *testing.T) {
 		dyn := probetest.OpDyn(freshAbort, degradedFirst)
 		p := probetest.NewDeps(cs, dyn)
 		probetest.FreezeNow(p, base)
-		chk := NewArgoRolloutsGuard(p).(*argoRollGuardCheck)
+		chk := NewArgoRolloutsGuard(p)
 
 		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
@@ -567,7 +567,7 @@ func TestArgoRolloutsGuardConditionStatusAndPriority(t *testing.T) {
 		dyn := probetest.OpDyn(pausedRollout)
 		p := probetest.NewDeps(cs, dyn)
 		probetest.FreezeNow(p, base)
-		chk := NewArgoRolloutsGuard(p).(*argoRollGuardCheck)
+		chk := NewArgoRolloutsGuard(p)
 
 		if res1 := probetest.Drive(t, t.Context(), p, chk); !res1.Pass {
 			t.Fatalf("newly paused rollout with stale Paused=False/Progressing=True must arm firstSeen and Pass on sweep 1: %+v", res1)

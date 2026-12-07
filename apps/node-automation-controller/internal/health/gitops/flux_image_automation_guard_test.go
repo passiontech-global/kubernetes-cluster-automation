@@ -24,7 +24,7 @@ import (
 func TestFluxImageAutomationGuardCleanNoOpWhenCRDsAbsent(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, testutil.NewFakeDyn(map[schema.GroupVersionResource]string{}))
-	chk := NewFluxImageAutomationGuard(p).(*fluxImgGuardCheck)
+	chk := NewFluxImageAutomationGuard(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
@@ -113,7 +113,7 @@ func TestFluxImageAutomationGuardDetects429NotReadyLoopAndSuspends(t *testing.T)
 
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, base)
-	chk := NewFluxImageAutomationGuard(p).(*fluxImgGuardCheck)
+	chk := NewFluxImageAutomationGuard(p)
 
 	// Sweep 1..4 advance automation runs in 1h.
 	for i := 1; i <= 4; i++ {
@@ -196,11 +196,11 @@ func TestFluxImageAutomationGuardKeepsWedgedRepoUntilNudgeExecutes(t *testing.T)
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, base)
-	chk := NewFluxImageAutomationGuard(p).(*fluxImgGuardCheck)
+	inner, chk := newFluxImageAutomationGuardForTest(p)
 
 	// Sweep 1: wedged -> recorded in wedgedRepos.
 	_ = probetest.Drive(t, t.Context(), p, chk)
-	if !chk.wedgedRepos["flux-system/flaky-repo"] {
+	if !inner.wedgedRepos["flux-system/flaky-repo"] {
 		t.Fatal("expected flaky-repo recorded in wedgedRepos")
 	}
 
@@ -217,14 +217,14 @@ func TestFluxImageAutomationGuardKeepsWedgedRepoUntilNudgeExecutes(t *testing.T)
 	heal.ConfigureDryRun(false, map[string]bool{CheckNameFluxImageAutomationGuard: true})
 	t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
 	_ = probetest.Drive(t, t.Context(), p, chk)
-	if !chk.wedgedRepos["flux-system/flaky-repo"] {
+	if !inner.wedgedRepos["flux-system/flaky-repo"] {
 		t.Fatal("dry-run suppressed nudge must NOT delete wedgedRepos entry")
 	}
 
 	// Disable dry-run -> nudge executes and deletes wedgedRepos entry.
 	heal.ConfigureDryRun(false, nil)
 	_ = probetest.Drive(t, t.Context(), p, chk)
-	if chk.wedgedRepos["flux-system/flaky-repo"] {
+	if inner.wedgedRepos["flux-system/flaky-repo"] {
 		t.Fatal("executed nudge must delete wedgedRepos entry")
 	}
 	got, _ := dyn.Resource(k8smeta.GVRFluxImageRepositoryV1Beta2).Namespace("flux-system").Get(t.Context(), "flaky-repo", metav1.GetOptions{})
@@ -265,7 +265,7 @@ func TestFluxImageAutomationGuard403CarriesGaugeAndPreservesState(t *testing.T) 
 	})
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
 	probetest.FreezeNow(p, base)
-	chk := NewFluxImageAutomationGuard(p).(*fluxImgGuardCheck)
+	inner, chk := newFluxImageAutomationGuardForTest(p)
 
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("sweep 1 expected FAIL for stuck ImageRepository")
@@ -275,7 +275,7 @@ func TestFluxImageAutomationGuard403CarriesGaugeAndPreservesState(t *testing.T) 
 	if res2.Pass {
 		t.Fatalf("sweep 2 expected carried FAIL on ImageRepository 403, got %+v", res2)
 	}
-	if !chk.wedgedRepos["flux-system/stuck-repo"] {
+	if !inner.wedgedRepos["flux-system/stuck-repo"] {
 		t.Fatal("expected wedgedRepos preserved across ImageRepository 403")
 	}
 }

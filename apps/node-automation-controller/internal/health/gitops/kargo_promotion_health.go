@@ -23,7 +23,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -42,10 +41,8 @@ type kargoPromotionHealthCheck struct {
 	// in-RAM half of the 1h persisted cooldown (the durable half is
 	// kube.AnnoLastKargoRefresh on the Warehouse itself).
 	warehouseRefreshHealed state.CooldownSet
-	// emittedXxx: gauge tuples held at 1 — a tuple not re-seen gets
-	// DeleteLabelValues'd rather than leaking a stale 1 (one
-	// GaugeLedger per vec).
-	emittedPromotions   state.GaugeLedger[string]
+	// emittedXxx: secondary gauge tuples held at 1 — primary promotions
+	// gauge rides Check.Emitted() while these two ride separate ledgers.
 	emittedWarehouses   state.GaugeLedger[string]
 	emittedAnalysisRuns state.GaugeLedger[string]
 }
@@ -54,7 +51,12 @@ type kargoPromotionHealthCheck struct {
 // is the refresh cooldown plus the three emitted-gauge ledgers
 // (zero values usable).
 func NewKargoPromotionHealthCheck(d *probefw.Deps) probefw.Check {
-	return &kargoPromotionHealthCheck{Deps: d}
+	c := &kargoPromotionHealthCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:  CheckNameKargoPromotionHealth,
+		Gauge: kargoPromotionStuckGauge,
+		Run:   c.run,
+	})
 }
 
 const (
@@ -103,12 +105,12 @@ func init() {
 // a verdict. The object's whole lifetime IS the promotion/analysis
 // attempt (Kargo and Rollouts stamp no per-phase transition time),
 // so CreationTimestamp is the stuck clock.
-func (p *kargoPromotionHealthCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
+func (p *kargoPromotionHealthCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
 	if r := p.RequireDyn("kargo promotion check"); r != nil {
 		return *r
 	}
-	now := p.Now()
+	now := sc.Now
 	p.warehouseRefreshHealed.PruneExpired(now, kargoWarehouseRefreshCool)
 
 	// List all 3 CRD families BEFORE emitting any gauges so a later list
@@ -194,7 +196,7 @@ func (p *kargoPromotionHealthCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	promRep.Close(&p.emittedPromotions, kargoPromotionStuckGauge.DeleteLabelValues)
+	promRep.Close(sc.Check.Emitted(), kargoPromotionStuckGauge.DeleteLabelValues)
 	whRep.Close(&p.emittedWarehouses, kargoWarehouseUnhealthyGauge.DeleteLabelValues)
 	arRep.Close(&p.emittedAnalysisRuns, argoAnalysisRunStuckGauge.DeleteLabelValues)
 	return probefw.WhyFold(

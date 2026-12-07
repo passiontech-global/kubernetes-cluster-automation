@@ -15,7 +15,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -51,7 +50,6 @@ type olmHealthCheck struct {
 	//     passiontech.dev/last-installplan-approve stamp on the plan is
 	//     the durable half).
 	olmFirstSeen  state.FirstSeenLedger
-	olmEmitted    state.GaugeLedger[string]
 	olmHealed     state.CooldownSet
 	csvPatched    state.CooldownSet
 	plansApproved state.CooldownSet
@@ -60,7 +58,21 @@ type olmHealthCheck struct {
 // newOlmHealthCheck builds the olm-subscription-health check — the ledgers arm
 // lazily on first use (the GaugeLedger zero value is ready).
 func NewOlmHealthCheck(d *probefw.Deps) probefw.Check {
-	return &olmHealthCheck{Deps: d}
+	c := &olmHealthCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:  CheckNameOLMHealth,
+		Gauge: olmUnhealthyResourcesGauge,
+		Run:   c.run,
+	})
+}
+
+func newOlmHealthCheckForTest(d *probefw.Deps) (*olmHealthCheck, probefw.Check) {
+	c := &olmHealthCheck{Deps: d}
+	return c, probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:  CheckNameOLMHealth,
+		Gauge: olmUnhealthyResourcesGauge,
+		Run:   c.run,
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -149,8 +161,8 @@ func init() {
 // olm_unhealthy_resources=1 fires; a CSV stuck or cert-overdue past
 // olmHealMinAge additionally deletes the olm-operator pod (outside
 // maintenance, 1h cooldown) to force the missed reconciliation.
-func (p *olmHealthCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
+func (p *olmHealthCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
 	if p.Policy != nil {
 		ctx = heal.WithPolicy(ctx, p.Policy)
 	}
@@ -159,7 +171,7 @@ func (p *olmHealthCheck) Run(ctx context.Context) probefw.Result {
 	if r := p.RequireDyn("olm health check"); r != nil {
 		return *r
 	}
-	now := p.Now()
+	now := sc.Now
 	p.olmHealed.PruneExpired(now, olmHealCooldown)
 	// The W20 write-heal ledgers ride InstallPlan names that rotate
 	// with every operator upgrade — same ephemeral-key leak bound as
@@ -174,10 +186,10 @@ func (p *olmHealthCheck) Run(ctx context.Context) probefw.Result {
 		return probefw.Result{Infra: lerr}
 	}
 
-	var rep probefw.SweepReport
-	healReasons := p.evaluateOLMUnhealthy(ctx, log, scan, now, &rep)
+	rep := &sc.Report
+	healReasons := p.evaluateOLMUnhealthy(ctx, log, scan, now, rep)
 	p.clearOLMResolvedStamps(ctx, log, scan)
-	rep.Close(&p.olmEmitted, olmUnhealthyResourcesGauge.DeleteLabelValues)
+	rep.Close(sc.Check.Emitted(), olmUnhealthyResourcesGauge.DeleteLabelValues)
 
 	// olm-csv-autopatch durable patches — independent of the unhealthy gauge:
 	// CSV spec re-assertions (argocd-operator probes, NMO

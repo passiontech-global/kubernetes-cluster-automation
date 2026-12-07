@@ -48,11 +48,10 @@ func TestDatastoreWedgeGuard_PresenceGateRedisAndClickHouse(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(appPod)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPDsWedgeGuardCheck := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
+		chk := NewDatastoreWedgeGuard(p)
 		p.Cfg.HTTPContent.URL = promSrv.URL
 		p.HTTPClient = promSrv.Client()
 		probetest.FreezeNow(p, base)
-		chk := chkPDsWedgeGuardCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("expected clean Pass, got %+v", res)
@@ -76,11 +75,10 @@ func TestDatastoreWedgeGuard_PresenceGateRedisAndClickHouse(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(redisSvc)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPDsWedgeGuardCheck := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
+		chk := NewDatastoreWedgeGuard(p)
 		p.Cfg.HTTPContent.URL = promSrv.URL
 		p.HTTPClient = promSrv.Client()
 		probetest.FreezeNow(p, base)
-		chk := chkPDsWedgeGuardCheck
 		_ = probetest.Drive(t, t.Context(), p, chk)
 		mu.Lock()
 		defer mu.Unlock()
@@ -109,11 +107,10 @@ func TestDatastoreWedgeGuard_PresenceGateRedisAndClickHouse(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(chPod)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPDsWedgeGuardCheck := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
+		chk := NewDatastoreWedgeGuard(p)
 		p.Cfg.HTTPContent.URL = promSrv.URL
 		p.HTTPClient = promSrv.Client()
 		probetest.FreezeNow(p, base)
-		chk := chkPDsWedgeGuardCheck
 		_ = probetest.Drive(t, t.Context(), p, chk)
 		mu.Lock()
 		defer mu.Unlock()
@@ -174,7 +171,7 @@ func TestDatastoreWedgeGuard_RedisMisconfAndClickHouseDetection(t *testing.T) {
 	p.Cfg.HTTPContent.URL = promSrv.URL
 	p.HTTPClient = promSrv.Client()
 	probetest.FreezeNow(p, base)
-	chk := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
+	chk := NewDatastoreWedgeGuard(p)
 
 	// Sweep 1: detects bgsave_misconf, readonly_replica, rejected_inserts; ignores value=1 on valkey-ok.
 	res1 := probetest.Drive(t, t.Context(), p, chk)
@@ -281,7 +278,7 @@ func TestDatastoreWedgeGuard_PartialListErrorCarryAndESDryRunPolicy(t *testing.T
 		p.Cfg.HTTPContent.URL = promSrv.URL
 		p.HTTPClient = promSrv.Client()
 		probetest.FreezeNow(p, base)
-		chk := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
+		chk := NewDatastoreWedgeGuard(p)
 
 		if res1 := probetest.Drive(t, t.Context(), p, chk); res1.Pass {
 			t.Fatalf("sweep 1 expected FAIL, got %+v", res1)
@@ -314,7 +311,7 @@ func TestDatastoreWedgeGuard_PartialListErrorCarryAndESDryRunPolicy(t *testing.T
 		p.Cfg.HTTPContent.URL = promSrv.URL
 		p.HTTPClient = promSrv.Client()
 		probetest.FreezeNow(p, base)
-		chk := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
+		chk := NewDatastoreWedgeGuard(p)
 
 		_ = probetest.Drive(t, t.Context(), p, chk)
 		podFail.Store(true)
@@ -367,8 +364,8 @@ func TestDatastoreWedgeGuard_PartialListErrorCarryAndESDryRunPolicy(t *testing.T
 		pol.ConfigureDryRun(true, nil)
 		p.Policy = pol
 		probetest.FreezeNow(p, base)
-		chk := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
-		chk.esEndpoints = []dsWedgeESEndpoint{{ns: "logging", svcName: "es-http", baseURL: esSrv.URL, svc: esSvc}}
+		chk, st := newDatastoreWedgeGuardForTest(p)
+		st.esEndpoints = []dsWedgeESEndpoint{{ns: "logging", svcName: "es-http", baseURL: esSrv.URL, svc: esSvc}}
 
 		_ = probetest.Drive(t, t.Context(), p, chk)
 		if putCalls.Load() != 0 {
@@ -396,7 +393,7 @@ func TestDatastoreWedgeGuard_M14InfraOnOptionalQueryErrAndL5Dedup(t *testing.T) 
 		p.Cfg.HTTPContent.URL = promSrv.URL
 		p.HTTPClient = promSrv.Client()
 		probetest.FreezeNow(p, base)
-		chk := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
+		chk := NewDatastoreWedgeGuard(p)
 
 		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass || res.Infra == nil {
@@ -424,7 +421,7 @@ func TestDatastoreWedgeGuard_M14InfraOnOptionalQueryErrAndL5Dedup(t *testing.T) 
 		p.Cfg.HTTPContent.URL = promSrv.URL
 		p.HTTPClient = promSrv.Client()
 		probetest.FreezeNow(p, base)
-		chk := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
+		chk := NewDatastoreWedgeGuard(p)
 
 		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {

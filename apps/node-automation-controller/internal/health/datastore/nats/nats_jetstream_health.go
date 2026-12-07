@@ -22,26 +22,13 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 // natsJetstreamHealthCheck is the nats-jetstream-health JetStream wedge watchdog.
 type natsJetstreamHealthCheck struct {
-	*probefw.Deps
-
-	// seen: "ns/pod/reason" → first sweep a pod-local wedge
-	// signature held — the 10m persistence window before a
-	// log-marker finding emits and before ANY wedge member is
-	// bounced (in-RAM: a restart re-arms, the safe direction).
-	seen state.FirstSeenLedger
-	// emitted is the emitted-gauge ledger — a tuple that stops
-	// being reported gets DeleteLabelValues'd rather than leaking a
-	// stale 1.
-	emitted state.GaugeLedger[string]
 	// logScanAt is the per-pod last-log-scan clock — the freshness
 	// gate requires a matching line whose kubelet timestamp
 	// post-dates the pod's previous scan, so the overlapping
@@ -51,10 +38,17 @@ type natsJetstreamHealthCheck struct {
 }
 
 // NewNatsJetstreamHealthCheck builds the nats-jetstream-health check — its state
-// is the seen/emitted ledgers (zero value usable); pod-delete
+// is the ManagedCheck seen/emitted ledgers; pod-delete
 // cooldowns ride the shared Deps.Heals set via DeletePodHeal.
 func NewNatsJetstreamHealthCheck(d *probefw.Deps) probefw.Check {
-	return &natsJetstreamHealthCheck{Deps: d}
+	p := &natsJetstreamHealthCheck{}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameNatsJetstreamHealth,
+		Gauge:     natsJetstreamUnhealthyGauge,
+		WhyPrefix: "nats jetstream wedge signatures: ",
+		JoinSep:   ", ",
+		Run:       p.run,
+	})
 }
 
 const (
@@ -169,11 +163,8 @@ func natsLogReason(line string) string {
 // (nats_jetstream_collect.go) → signals (nats_jetstream_signals.go)
 // → heal (nats_jetstream_heals.go); Run below is only the
 // orchestration.
-func (p *natsJetstreamHealthCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
-
-	census, err := collectNATS(ctx, p.Deps)
+func (p *natsJetstreamHealthCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	census, err := collectNATS(ctx, sc.Deps)
 	if err != nil {
 		return probefw.Result{Infra: err}
 	}
@@ -183,14 +174,10 @@ func (p *natsJetstreamHealthCheck) Run(ctx context.Context) probefw.Result {
 		// that left wedge evidence behind) must DeleteLabelValues,
 		// and the first-seen entries drop so a redeploy starts a
 		// fresh window. Returning Pass early leaks a stale 1.
-		var rep probefw.SweepReport
-		p.seen.Prune(func(string) bool { return false })
-		return rep.Result(&p.emitted, natsJetstreamUnhealthyGauge.DeleteLabelValues,
-			"nats jetstream wedge signatures: ", ", ")
+		return sc.Finish()
 	}
 
-	var rep probefw.SweepReport
-	s := newNatsSweep(p, log, now, census, &rep)
+	s := newNatsSweep(p, sc, census)
 	s.promSignals(ctx)
 	s.logScan(ctx)
 	s.applyPersistence()
@@ -198,6 +185,6 @@ func (p *natsJetstreamHealthCheck) Run(ctx context.Context) probefw.Result {
 	s.carryUnverifiable()
 	s.bounceWedged(ctx)
 
-	return rep.Result(&p.emitted, natsJetstreamUnhealthyGauge.DeleteLabelValues,
+	return sc.Report.Result(sc.Check.Emitted(), natsJetstreamUnhealthyGauge.DeleteLabelValues,
 		"nats jetstream wedge signatures: ", ", ")
 }

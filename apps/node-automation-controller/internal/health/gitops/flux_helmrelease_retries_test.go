@@ -162,7 +162,7 @@ func TestCheckFluxHelmReleaseRetriesCooldown(t *testing.T) {
 	hr := shHR("apps", "hr", "False", "UpgradeFailed",
 		"upgrade failed", base.Add(-time.Hour))
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(hr))
-	chk := NewFluxHRRetriesCheck(p).(*fluxHRRetriesCheck)
+	chk := NewFluxHRRetriesCheck(p)
 	p.Now = func() time.Time { return base }
 
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {

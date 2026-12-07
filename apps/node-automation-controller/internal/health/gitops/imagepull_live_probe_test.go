@@ -214,7 +214,7 @@ func TestImagePullLiveProbeBearerFlowAndCooldownDedup(t *testing.T) {
 			}
 		})}
 
-		chk := NewImagePullSecretAuditorCheck(p).(*imagePullSecretAuditorCheck)
+		inner, chk := newImagePullSecretAuditorCheckForTest(p)
 		// Run cycle 1 -> probes and detects 401 from Bearer token endpoint.
 		res1 := probetest.Drive(t, t.Context(), p, chk)
 		if res1.Pass {
@@ -232,7 +232,7 @@ func TestImagePullLiveProbeBearerFlowAndCooldownDedup(t *testing.T) {
 		// Flip token endpoint to 200 and advance 10m (<30m cooldown), skipping HeavyCadence
 		// by driving Cycles=1 for deterministic cooldown testing.
 		tokenStatus.Store(http.StatusOK)
-		chk.cadence.Cycles = 1
+		inner.cadence.Cycles = 1
 		now = now.Add(10 * time.Minute)
 		res2 := probetest.Drive(t, t.Context(), p, chk)
 		if res2.Pass {
@@ -328,8 +328,8 @@ func TestImagePullRefresherCronJobTrigger(t *testing.T) {
 		p.Policy = heal.NewPolicy()
 		p.Now = func() time.Time { return now }
 
-		chk := NewImagePullSecretAuditorCheck(p).(*imagePullSecretAuditorCheck)
-		chk.cadence.Cycles = 1
+		inner, chk := newImagePullSecretAuditorCheckForTest(p)
+		inner.cadence.Cycles = 1
 
 		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {

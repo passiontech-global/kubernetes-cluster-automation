@@ -19,6 +19,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 // dbOperatorNames are the operators whose role-assignment wedge this
@@ -126,10 +127,10 @@ func dbOperatorForLabels(labelSets []map[string]string,
 // UID-preconditioned delete + census invalidate + heal count under
 // the operator name); the pick keeps the oldest-Running-target choice
 // and the dbOperatorPodPrefixes alias-prefix match local.
-func (p *statefulMasterlessCheck) healDBOperator(ctx context.Context, log logr.Logger,
+func (p *statefulMasterlessCheck) healDBOperator(ctx context.Context, d *probefw.Deps, log logr.Logger,
 	sig masterSvc, operator string, now time.Time) {
 	const dbOperatorHealCooldown = 30 * time.Minute
-	deleted := p.BounceOperatorPod(ctx, log, operator, "",
+	deleted := d.BounceOperatorPod(ctx, log, operator, "",
 		func(pods []corev1.Pod) []*corev1.Pod {
 			// The Percona operators answer to two Deployment
 			// spellings (dbOperatorPodPrefixes) — every alias prefix is tried so
@@ -141,7 +142,7 @@ func (p *statefulMasterlessCheck) healDBOperator(ctx context.Context, log logr.L
 			}
 			return []*corev1.Pod{target}
 		},
-		&p.Heals, operator, dbOperatorHealCooldown, now)
+		&d.Heals, operator, dbOperatorHealCooldown, now)
 	if deleted == 0 {
 		return
 	}

@@ -10,7 +10,6 @@
 package gitops
 
 import (
-	"cmp"
 	"context"
 	"encoding/base64"
 	json "encoding/json/v2"
@@ -25,10 +24,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -39,17 +36,9 @@ import (
 type imagePullSecretAuditorCheck struct {
 	*probefw.Deps
 
-	// emitted is the emitted-gauge ledger for unhealthy Secret objects — a
-	// tuple that stops being reported gets DeleteLabelValues'd rather than
-	// leaking a stale 1.
-	emitted state.GaugeLedger[string]
-
 	// missingEmitted is the emitted-gauge ledger for private-registry images
 	// lacking imagePullSecrets on Pod/template and ServiceAccount.
 	missingEmitted state.GaugeLedger[string]
-
-	// eventCooldown deduplicates MissingImagePullSecret Warning Events.
-	eventCooldown state.CooldownSet
 
 	// cadence gates the full pull-secret census on HeavyScanCycles
 	// (~30m) and carries the completed Result forward between scans.
@@ -80,7 +69,7 @@ func NewImagePullSecretAuditorCheck(d *probefw.Deps) probefw.Check {
 	prefixes := parsePublicImagePrefixes(envx.LookupString(envImagePullPublicPrefixes, defaultImagePullPublicPrefixes))
 	liveEnabled := envx.Gate(envImagePullLiveProbeEnabled, false)
 	allowPrivate := parseAllowPrivateHosts(envx.LookupString(envImagePullProbeAllowPrivateHosts, ""))
-	return &imagePullSecretAuditorCheck{
+	c := &imagePullSecretAuditorCheck{
 		Deps:              d,
 		publicPrefixes:    prefixes,
 		publicPrefixesSet: true,
@@ -91,6 +80,39 @@ func NewImagePullSecretAuditorCheck(d *probefw.Deps) probefw.Check {
 			StaggerKey: CheckNameImagePullSecretAuditor,
 		},
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameImagePullSecretAuditor,
+		Gauge:         imagePullSecretUnhealthyGauge,
+		WhyPrefix:     "unhealthy image pull secrets: ",
+		EventCooldown: imagePullMissingSecretEventCooldown,
+		EventMaxSweep: imagePullMissingSecretMaxEvents,
+		Run:           c.run,
+	})
+}
+
+func newImagePullSecretAuditorCheckForTest(d *probefw.Deps) (*imagePullSecretAuditorCheck, probefw.Check) {
+	prefixes := parsePublicImagePrefixes(envx.LookupString(envImagePullPublicPrefixes, defaultImagePullPublicPrefixes))
+	liveEnabled := envx.Gate(envImagePullLiveProbeEnabled, false)
+	allowPrivate := parseAllowPrivateHosts(envx.LookupString(envImagePullProbeAllowPrivateHosts, ""))
+	c := &imagePullSecretAuditorCheck{
+		Deps:              d,
+		publicPrefixes:    prefixes,
+		publicPrefixesSet: true,
+		liveProbeEnabled:  liveEnabled,
+		allowPrivateHosts: allowPrivate,
+		cadence: probefw.HeavyCadence{
+			Cycles:     probefw.HeavyScanCycles,
+			StaggerKey: CheckNameImagePullSecretAuditor,
+		},
+	}
+	return c, probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameImagePullSecretAuditor,
+		Gauge:         imagePullSecretUnhealthyGauge,
+		WhyPrefix:     "unhealthy image pull secrets: ",
+		EventCooldown: imagePullMissingSecretEventCooldown,
+		EventMaxSweep: imagePullMissingSecretMaxEvents,
+		Run:           c.run,
+	})
 }
 
 const (
@@ -160,10 +182,9 @@ type dockerConfig struct {
 // 7-day horizon (or already passed). Any census failure aborts as
 // Infra — auditing on a partial reference set risks flagging on
 // incomplete data.
-func (p *imagePullSecretAuditorCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
-	p.eventCooldown.PruneExpired(now, imagePullMissingSecretEventCooldown)
+func (p *imagePullSecretAuditorCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
 	p.refresherHeals.PruneExpired(now, imagePullRefresherCooldown)
 	if p.cadence.Cycles == 0 && p.cadence.Interval == 0 {
 		p.cadence.Cycles = probefw.HeavyScanCycles
@@ -173,8 +194,7 @@ func (p *imagePullSecretAuditorCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	return p.cadence.RunIn(ctx, now, func() probefw.Result {
-		em := k8sevents.NewEventEmitter(p.CS, log, &p.eventCooldown, imagePullMissingSecretEventCooldown,
-			imagePullMissingSecretMaxEvents, cmp.Or(p.Name, CheckNameImagePullSecretAuditor), now)
+		em := sc.Events
 		census, err := p.collectPullSecretCensus(ctx)
 		if err != nil {
 			return probefw.Result{Infra: err}
@@ -200,13 +220,11 @@ func (p *imagePullSecretAuditorCheck) Run(ctx context.Context) probefw.Result {
 			}
 		}
 
-		var rep probefw.SweepReport
 		liveProbeKeys := make(map[string]bool)
 		for ref := range census.refs {
 			meta, ok := metaByRef[ref]
 			if !ok {
-				rep.Emit(imagePullSecretUnhealthyGauge,
-					ref.ns+"/"+ref.name+"/missing",
+				sc.Emit(ref.ns+"/"+ref.name+"/missing",
 					[]string{ref.ns, ref.name, "missing"},
 					fmt.Sprintf("%s/%s(missing)", ref.ns, ref.name))
 				continue
@@ -220,8 +238,7 @@ func (p *imagePullSecretAuditorCheck) Run(ctx context.Context) probefw.Result {
 				sec, gerr = p.GetSecret(ctx, ref.ns, ref.name)
 				switch {
 				case apierrors.IsNotFound(gerr):
-					rep.Emit(imagePullSecretUnhealthyGauge,
-						ref.ns+"/"+ref.name+"/missing",
+					sc.Emit(ref.ns+"/"+ref.name+"/missing",
 						[]string{ref.ns, ref.name, "missing"},
 						fmt.Sprintf("%s/%s(missing)", ref.ns, ref.name))
 					continue
@@ -233,12 +250,12 @@ func (p *imagePullSecretAuditorCheck) Run(ctx context.Context) probefw.Result {
 					// "can't tell" is not "resolved": dropping them here
 					// would prune a live series and read the flap as a
 					// healed secret.
-					rep.InfraErr(fmt.Errorf("get secret %s/%s: %w",
+					sc.Report.InfraErr(fmt.Errorf("get secret %s/%s: %w",
 						ref.ns, ref.name, gerr))
-					for k, lv := range p.emitted.Last() {
+					for k, lv := range sc.Last() {
 						if len(lv) == 3 && lv[0] == ref.ns && lv[1] == ref.name {
-							rep.Carry(k, lv)
-							rep.Find(fmt.Sprintf("%s/%s(%s)", lv[0], lv[1], lv[2]))
+							sc.Report.Carry(k, lv)
+							sc.Report.Find(fmt.Sprintf("%s/%s(%s)", lv[0], lv[1], lv[2]))
 						}
 					}
 					continue
@@ -263,24 +280,22 @@ func (p *imagePullSecretAuditorCheck) Run(ctx context.Context) probefw.Result {
 				}
 				slices.Sort(reasons)
 			}
-			p.maybeTriggerRefresherCronJob(ctx, log, &rep, sec, reasons, now)
+			p.maybeTriggerRefresherCronJob(ctx, log, &sc.Report, sec, reasons, now)
 			if len(reasons) == 0 {
 				continue
 			}
 			reason := strings.Join(reasons, "+")
-			rep.Emit(imagePullSecretUnhealthyGauge,
-				ref.ns+"/"+ref.name+"/"+reason,
+			sc.Emit(ref.ns+"/"+ref.name+"/"+reason,
 				[]string{ref.ns, ref.name, reason},
 				fmt.Sprintf("%s/%s(%s)", ref.ns, ref.name, reason))
 		}
 		p.pruneLiveProbeCache(liveProbeKeys, now)
 
 		var missingRep probefw.SweepReport
-		p.auditMissingPullSecrets(ctx, em, census, &rep, &missingRep)
+		p.auditMissingPullSecrets(ctx, em, census, &sc.Report, &missingRep)
 		missingRep.Close(&p.missingEmitted, imagePullMissingSecretGauge.DeleteLabelValues)
 
-		return rep.Result(&p.emitted, imagePullSecretUnhealthyGauge.DeleteLabelValues,
-			"unhealthy image pull secrets: ", ", ")
+		return sc.Finish()
 	})
 }
 

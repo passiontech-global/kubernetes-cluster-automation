@@ -78,8 +78,7 @@ func natsFixture() []runtime.Object {
 // check passes and never pays the pods List.
 func TestNatsJetstreamNoNatsPasses(t *testing.T) {
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
-	if res := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck).
-		Run(t.Context()); !res.Pass {
+	if res := NewNatsJetstreamHealthCheck(p).Run(t.Context()); !res.Pass {
 		t.Fatalf("no nats statefulsets must pass: %+v", res)
 	}
 }
@@ -90,8 +89,7 @@ func TestNatsJetstreamHealthyPasses(t *testing.T) {
 		func(string) []probetest.PromTestSample { return nil })
 	cs := fake.NewSimpleClientset(natsFixture()...)
 	p := natsProber(cs, srv)
-	if res := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck).
-		Run(t.Context()); !res.Pass {
+	if res := NewNatsJetstreamHealthCheck(p).Run(t.Context()); !res.Pass {
 		t.Fatalf("healthy jetstream must pass: %+v", res)
 	}
 }
@@ -113,8 +111,8 @@ func TestNatsJetstreamDisabledEmitsThenHeals(t *testing.T) {
 	p := natsProber(cs, srv)
 	probetest.FreezeNow(p, base)
 
-	check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
-	res := probetest.Drive(t, t.Context(), check.Deps, check)
+	check := NewNatsJetstreamHealthCheck(p)
+	res := probetest.Drive(t, t.Context(), p, check)
 	if res.Pass {
 		t.Fatal("jetstream_disabled member must FAIL the check")
 	}
@@ -130,7 +128,7 @@ func TestNatsJetstreamDisabledEmitsThenHeals(t *testing.T) {
 	}
 
 	probetest.FreezeNow(p, base.Add(11*time.Minute))
-	res = probetest.Drive(t, t.Context(), check.Deps, check)
+	res = probetest.Drive(t, t.Context(), p, check)
 	if res.Pass {
 		t.Fatal("persisted jetstream_disabled must keep failing")
 	}
@@ -166,22 +164,22 @@ func TestNatsJetstreamHealCooldownKeysOnController(t *testing.T) {
 	})
 	cs := fake.NewSimpleClientset(natsFixture()...)
 	p := natsProber(cs, srv)
-	check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
+	check := NewNatsJetstreamHealthCheck(p)
 
 	// Arm the 10m window, then sweep past it — nats-0 is bounced.
 	probetest.FreezeNow(p, base)
-	if res := probetest.Drive(t, t.Context(), check.Deps, check); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, check); res.Pass {
 		t.Fatal("jetstream_disabled member must FAIL the check")
 	}
 	probetest.FreezeNow(p, base.Add(11*time.Minute))
-	if res := probetest.Drive(t, t.Context(), check.Deps, check); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, check); res.Pass {
 		t.Fatal("persisted jetstream_disabled must keep failing")
 	}
 	if _, err := cs.CoreV1().Pods("mq").
 		Get(t.Context(), "nats-0", metav1.GetOptions{}); err == nil {
 		t.Fatal("wedged member must be bounced with quorum intact")
 	}
-	if _, ok := check.Heals.Last(probefw.SelfHealKey(
+	if _, ok := p.Heals.Last(probefw.SelfHealKey(
 		CheckNameNatsJetstreamHealth, "mq/nats")); !ok {
 		t.Fatal("heal stamp must key on the owning StatefulSet, not the pod name")
 	}
@@ -198,11 +196,11 @@ func TestNatsJetstreamHealCooldownKeysOnController(t *testing.T) {
 	// entry so the 10m window reads as already lapsed — only the heal
 	// cooldown can hold the bounce now (the member is Ready and both
 	// siblings are up, so the quorum guard would allow it).
-	check.seen.Observe("mq/"+wedged+"/jetstream_disabled",
+	check.(*probefw.ManagedCheck).FirstSeen().Observe("mq/"+wedged+"/jetstream_disabled",
 		base.Add(-time.Hour))
 
 	probetest.FreezeNow(p, base.Add(12*time.Minute))
-	if res := probetest.Drive(t, t.Context(), check.Deps, check); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, check); res.Pass {
 		t.Fatal("wedged replacement must keep the check failing")
 	}
 	if _, err := cs.CoreV1().Pods("mq").
@@ -233,7 +231,7 @@ func TestNatsJetstreamMetaLeaderlessEmits(t *testing.T) {
 	cs := fake.NewSimpleClientset(natsFixture()...)
 	p := natsProber(cs, srv)
 
-	res := probetest.Drive(t, t.Context(), p, NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck))
+	res := probetest.Drive(t, t.Context(), p, NewNatsJetstreamHealthCheck(p))
 	if res.Pass {
 		t.Fatal("leaderless meta-group must FAIL the check")
 	}
@@ -275,7 +273,7 @@ func TestNatsJetstreamAckFloorEmits(t *testing.T) {
 	cs := fake.NewSimpleClientset(natsFixture()...)
 	p := natsProber(cs, srv)
 
-	res := probetest.Drive(t, t.Context(), p, NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck))
+	res := probetest.Drive(t, t.Context(), p, NewNatsJetstreamHealthCheck(p))
 	if res.Pass {
 		t.Fatal("consumer ack-floor stall must FAIL the check")
 	}
@@ -310,10 +308,10 @@ func TestNatsJetstreamQuorumGuardSkipsHeal(t *testing.T) {
 	p := natsProber(cs, srv)
 	probetest.FreezeNow(p, base)
 
-	check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
-	_ = probetest.Drive(t, t.Context(), check.Deps, check)
+	check := NewNatsJetstreamHealthCheck(p)
+	_ = probetest.Drive(t, t.Context(), p, check)
 	probetest.FreezeNow(p, base.Add(11*time.Minute))
-	res := probetest.Drive(t, t.Context(), check.Deps, check)
+	res := probetest.Drive(t, t.Context(), p, check)
 	if res.Pass {
 		t.Fatal("persisted wedge must still FAIL the check")
 	}
@@ -336,12 +334,12 @@ func TestNatsJetstreamLogMarkerAfterWindow(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn()) // no prometheus — the log path stands alone
 	probetest.FreezeNow(p, base)
 
-	check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
-	if res := probetest.Drive(t, t.Context(), check.Deps, check); !res.Pass {
+	check := NewNatsJetstreamHealthCheck(p)
+	if res := probetest.Drive(t, t.Context(), p, check); !res.Pass {
 		t.Fatal("a fresh log marker must wait out its window")
 	}
 	probetest.FreezeNow(p, base.Add(11*time.Minute))
-	res := probetest.Drive(t, t.Context(), check.Deps, check)
+	res := probetest.Drive(t, t.Context(), p, check)
 	if res.Pass {
 		t.Fatal("a persisted log marker must FAIL the check")
 	}
@@ -418,12 +416,12 @@ func TestNatsJetstreamStreamLeaderlessHealthyReplicatedPasses(t *testing.T) {
 	p := natsProber(cs, srv)
 	probetest.FreezeNow(p, base)
 
-	check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
-	if res := probetest.Drive(t, t.Context(), check.Deps, check); !res.Pass {
+	check := NewNatsJetstreamHealthCheck(p)
+	if res := probetest.Drive(t, t.Context(), p, check); !res.Pass {
 		t.Fatalf("healthy R=3 replicated streams must pass: %+v", res)
 	}
 	probetest.FreezeNow(p, base.Add(11*time.Minute))
-	if res := probetest.Drive(t, t.Context(), check.Deps, check); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, check); !res.Pass {
 		t.Fatalf("healthy R=3 replicated streams must pass after 11m: %+v", res)
 	}
 	if m := probetest.FindMetric(t, "node_automation_nats_jetstream_unhealthy",
@@ -469,8 +467,8 @@ func TestNatsJetstreamStreamLeaderlessAllZeroEmitsNamespaceScope(t *testing.T) {
 	p := natsProber(cs, srv)
 	probetest.FreezeNow(p, base)
 
-	check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
-	res := probetest.Drive(t, t.Context(), check.Deps, check)
+	check := NewNatsJetstreamHealthCheck(p)
+	res := probetest.Drive(t, t.Context(), p, check)
 	if res.Pass {
 		t.Fatal("all-zero stream leader loss must FAIL the check")
 	}
@@ -483,7 +481,7 @@ func TestNatsJetstreamStreamLeaderlessAllZeroEmitsNamespaceScope(t *testing.T) {
 		t.Fatal("stream_leaderless gauge must emit at namespace scope (pod=\"\")")
 	}
 	probetest.FreezeNow(p, base.Add(11*time.Minute))
-	res = probetest.Drive(t, t.Context(), check.Deps, check)
+	res = probetest.Drive(t, t.Context(), p, check)
 	if res.Pass {
 		t.Fatal("persisted all-zero stream must still FAIL")
 	}
@@ -512,7 +510,7 @@ func TestNatsJetstreamStreamLeaderlessNamespaceScope(t *testing.T) {
 	cs := fake.NewSimpleClientset(natsFixture()...)
 	p := natsProber(cs, srv)
 
-	res := probetest.Drive(t, t.Context(), p, NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck))
+	res := probetest.Drive(t, t.Context(), p, NewNatsJetstreamHealthCheck(p))
 	if res.Pass {
 		t.Fatal("namespace-scope stream leader loss must FAIL the check")
 	}
@@ -544,12 +542,12 @@ func TestNatsJetstreamStreamLeaderlessLogMarkerEmitsThenHeals(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
 
-	check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
-	if res := probetest.Drive(t, t.Context(), check.Deps, check); !res.Pass {
+	check := NewNatsJetstreamHealthCheck(p)
+	if res := probetest.Drive(t, t.Context(), p, check); !res.Pass {
 		t.Fatal("fresh log marker must wait out 10m persistence window")
 	}
 	probetest.FreezeNow(p, base.Add(11*time.Minute))
-	res := probetest.Drive(t, t.Context(), check.Deps, check)
+	res := probetest.Drive(t, t.Context(), p, check)
 	if res.Pass {
 		t.Fatal("persisted log-marker stream_leaderless must FAIL")
 	}
@@ -576,10 +574,10 @@ func TestNatsJetstreamStreamLeaderlessLogMarkerQuorumGuard(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
 
-	check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
-	_ = probetest.Drive(t, t.Context(), check.Deps, check)
+	check := NewNatsJetstreamHealthCheck(p)
+	_ = probetest.Drive(t, t.Context(), p, check)
 	probetest.FreezeNow(p, base.Add(11*time.Minute))
-	if res := probetest.Drive(t, t.Context(), check.Deps, check); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, check); res.Pass {
 		t.Fatal("persisted log-marker wedge must still FAIL")
 	}
 	if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "nats-0", metav1.GetOptions{}); err != nil {
@@ -660,10 +658,10 @@ func TestNatsJetstreamQuorumDynamicFiveNodeCluster(t *testing.T) {
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(p, base)
 
-		check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
-		_ = probetest.Drive(t, t.Context(), check.Deps, check)
+		check := NewNatsJetstreamHealthCheck(p)
+		_ = probetest.Drive(t, t.Context(), p, check)
 		probetest.FreezeNow(p, base.Add(11*time.Minute))
-		if res := probetest.Drive(t, t.Context(), check.Deps, check); res.Pass {
+		if res := probetest.Drive(t, t.Context(), p, check); res.Pass {
 			t.Fatal("persisted stream_leaderless must FAIL")
 		}
 		if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "nats-0", metav1.GetOptions{}); err != nil {
@@ -687,10 +685,10 @@ func TestNatsJetstreamQuorumDynamicFiveNodeCluster(t *testing.T) {
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(p, base)
 
-		check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
-		_ = probetest.Drive(t, t.Context(), check.Deps, check)
+		check := NewNatsJetstreamHealthCheck(p)
+		_ = probetest.Drive(t, t.Context(), p, check)
 		probetest.FreezeNow(p, base.Add(11*time.Minute))
-		_ = probetest.Drive(t, t.Context(), check.Deps, check)
+		_ = probetest.Drive(t, t.Context(), p, check)
 		if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "nats-0", metav1.GetOptions{}); err == nil {
 			t.Fatal("4/5 Ready (otherReady=3 >= quorum=3) must bounce nats-0")
 		}
@@ -719,10 +717,10 @@ func TestNatsJetstreamQuorumFailClosedWithoutStatefulSetOrReplicas(t *testing.T)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(p, base)
 
-		check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
-		_ = probetest.Drive(t, t.Context(), check.Deps, check)
+		check := NewNatsJetstreamHealthCheck(p)
+		_ = probetest.Drive(t, t.Context(), p, check)
 		probetest.FreezeNow(p, base.Add(11*time.Minute))
-		_ = probetest.Drive(t, t.Context(), check.Deps, check)
+		_ = probetest.Drive(t, t.Context(), p, check)
 		if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "nats-0", metav1.GetOptions{}); err != nil {
 			t.Fatal("missing StatefulSet Spec.Replicas must fail closed")
 		}
@@ -745,10 +743,10 @@ func TestNatsJetstreamQuorumFailClosedWithoutStatefulSetOrReplicas(t *testing.T)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(p, base)
 
-		check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
-		_ = probetest.Drive(t, t.Context(), check.Deps, check)
+		check := NewNatsJetstreamHealthCheck(p)
+		_ = probetest.Drive(t, t.Context(), p, check)
 		probetest.FreezeNow(p, base.Add(11*time.Minute))
-		_ = probetest.Drive(t, t.Context(), check.Deps, check)
+		_ = probetest.Drive(t, t.Context(), p, check)
 		if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "nats-0", metav1.GetOptions{}); err != nil {
 			t.Fatal("unowned pod without StatefulSet controller ref must never be deleted")
 		}
@@ -771,10 +769,10 @@ func TestNatsJetstreamQuorumFailClosedWithoutStatefulSetOrReplicas(t *testing.T)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(p, base)
 
-		check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
-		_ = probetest.Drive(t, t.Context(), check.Deps, check)
+		check := NewNatsJetstreamHealthCheck(p)
+		_ = probetest.Drive(t, t.Context(), p, check)
 		probetest.FreezeNow(p, base.Add(11*time.Minute))
-		_ = probetest.Drive(t, t.Context(), check.Deps, check)
+		_ = probetest.Drive(t, t.Context(), p, check)
 		if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "nats-0", metav1.GetOptions{}); err != nil {
 			t.Fatal("UID-mismatched Ready sibling must not count toward quorum")
 		}
@@ -812,12 +810,12 @@ func TestNatsJetstreamLogRecoveryWhenPromUnconfiguredAndPromDegraded(t *testing.
 		p.Cfg.HTTPContent.URLExplicit = false
 		probetest.FreezeNow(p, base)
 
-		chk := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
-		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+		chk := NewNatsJetstreamHealthCheck(p)
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 			t.Fatalf("first sighting must wait out window: %+v", res)
 		}
 		probetest.FreezeNow(p, base.Add(11*time.Minute))
-		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatal("persisted log-only no_meta_leader must FAIL")
 		}
 		if m := probetest.FindMetric(t, "node_automation_nats_jetstream_unhealthy",
@@ -828,7 +826,7 @@ func TestNatsJetstreamLogRecoveryWhenPromUnconfiguredAndPromDegraded(t *testing.
 		// Log recovers -> must clear even with Prometheus unconfigured (never latch).
 		dirty.Store(false)
 		probetest.FreezeNow(p, base.Add(16*time.Minute))
-		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 			t.Fatalf("recovered log-only alert latched with Prometheus unconfigured: %+v", res)
 		}
 		if m := probetest.FindMetric(t, "node_automation_nats_jetstream_unhealthy",
@@ -880,16 +878,16 @@ func TestNatsJetstreamLogRecoveryWhenPromUnconfiguredAndPromDegraded(t *testing.
 
 		p := natsProber(cs, srv)
 		probetest.FreezeNow(p, base)
-		chk := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		chk := NewNatsJetstreamHealthCheck(p)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		probetest.FreezeNow(p, base.Add(11*time.Minute))
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		// Now Prom goes down and log recovers -> no_meta_leader must clear, jetstream_disabled must carry.
 		promDown.Store(true)
 		logDirty.Store(false)
 		probetest.FreezeNow(p, base.Add(16*time.Minute))
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatal("expected carried jetstream_disabled to keep failing during Prom outage")
 		}

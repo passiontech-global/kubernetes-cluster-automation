@@ -79,7 +79,7 @@ func TestGitOpsMassPruneApplicationSetAuditsAndDrop(t *testing.T) {
 
 	p := newAppSetDyn(objs...)
 	probetest.FreezeNow(p, now)
-	chk := NewGitOpsMassPruneGuardCheck(p).(*gitopsMassPruneGuardCheck)
+	chk := NewGitOpsMassPruneGuardCheck(p)
 
 	// Sweep 1: warm-up ApplicationSet child count (6 apps), flags ErrorOccurred + missing preserve.
 	res1 := probetest.Drive(t, t.Context(), p, chk)

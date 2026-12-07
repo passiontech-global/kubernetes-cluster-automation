@@ -15,30 +15,15 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 // scyllaHealthCheck is the scylla-cluster-health scylla cluster health watchdog.
 type scyllaHealthCheck struct {
-	*probefw.Deps
-
-	// scylla-cluster-health watchdog state (serial sweep — unguarded):
-	//   - scyllaFirstSeen: "member/ns/svc" | "gossip/ns/pod/uid" →
-	//     first sweep the signature showed; it must persist
-	//     scyllaSignatureMinAge before the gauge fires (the
-	//     degraded_condition reason carries its own clock — the CR
-	//     condition's lastTransitionTime). Pruned on resolve.
-	//   - scyllaEmitted: the emitted-gauge ledger for the
-	//     "ns/cluster/reason" tuples held at 1 — same
-	//     DeleteLabelValues hygiene as the other emitted sets.
-	scyllaFirstSeen state.FirstSeenLedger
-	scyllaEmitted   state.GaugeLedger[string]
 	// lastPending is last sweep's pending-signature map — the carry
 	// source for pods whose log scan failed this sweep: their prior
 	// "stall/…" entries restore into pending so the first-seen stamp
@@ -46,10 +31,17 @@ type scyllaHealthCheck struct {
 	lastPending map[string]scyllaFinding
 }
 
-// newScyllaHealthCheck builds the scylla-cluster-health check — both ledgers arm
-// lazily on first use (the GaugeLedger zero value is ready).
+// NewScyllaHealthCheck builds the scylla-cluster-health check — both ledgers arm
+// lazily on first use in ManagedCheck.
 func NewScyllaHealthCheck(d *probefw.Deps) probefw.Check {
-	return &scyllaHealthCheck{Deps: d}
+	p := &scyllaHealthCheck{}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameScyllaHealth,
+		Gauge:     scyllaClusterUnhealthyGauge,
+		WhyPrefix: "scylla unhealthy signatures: ",
+		JoinSep:   ", ",
+		Run:       p.run,
+	})
 }
 
 const (
@@ -185,9 +177,9 @@ func scyllaPodTroubled(pod *corev1.Pod) bool {
 // probe); a stream/read failure is inconclusive — PodLogTail returns
 // it as an error so the caller logs it rather than reading "no
 // match" as "healthy".
-func (p *scyllaHealthCheck) scyllaStallLogHit(ctx context.Context, pod *corev1.Pod) (string, error) {
+func (p *scyllaHealthCheck) scyllaStallLogHit(ctx context.Context, d *probefw.Deps, pod *corev1.Pod) (string, error) {
 	var reason string
-	hit, err := kube.ReadPodLogTail(ctx, p.CS, pod, kube.PodLogOpts{
+	hit, err := kube.ReadPodLogTail(ctx, d.CS, pod, kube.PodLogOpts{
 		Container:    scyllaContainerName,
 		TailLines:    probefw.DefaultTailLines,
 		SinceSeconds: 900,
@@ -235,14 +227,13 @@ func (p *scyllaHealthCheck) scyllaStallLogHit(ctx context.Context, pod *corev1.P
 // Every signature must persist its window before
 // node_automation_scylla_unhealthy{reason}=1 fires; a resolved tuple
 // is DeleteLabelValues'd, never left stale at 1.
-func (p *scyllaHealthCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
+func (p *scyllaHealthCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	d, log, now := sc.Deps, sc.Log, sc.Now
 	// The CR scan needs dyn — a missing client is a wiring bug, not
 	// "no signal" (same posture as the OLM check).
-	if r := p.RequireDyn("scylla health check"); r != nil {
+	if r := d.RequireDyn("scylla health check"); r != nil {
 		return *r
 	}
-	now := p.Now()
 
 	// pending: signatures still inside their persistence window,
 	// keyed for first-seen tracking. emittedKeys collect the gauge
@@ -251,7 +242,7 @@ func (p *scyllaHealthCheck) Run(ctx context.Context) probefw.Result {
 	emitted := map[string]scyllaFinding{} // "ns/cluster/reason" -> finding
 
 	// (a) degraded_condition — the CR's own condition clock.
-	crs, err := p.AllUnstructured(ctx, scyllaClusterGVR)
+	crs, err := d.AllUnstructured(ctx, scyllaClusterGVR)
 	switch {
 	case kube.IsCRDAbsent(err):
 		// ScyllaDB stack not installed on this cluster — (b)/(c)
@@ -281,15 +272,15 @@ func (p *scyllaHealthCheck) Run(ctx context.Context) probefw.Result {
 
 	// Shared reads for (b) and (c) — one pod/service/EndpointSlice
 	// census per sweep.
-	pods, err := p.AllPods(ctx)
+	pods, err := d.AllPods(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
-	svcs, err := p.AllServices(ctx)
+	svcs, err := d.AllServices(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list services: %w", err)}
 	}
-	slices, err := p.AllEndpointSlices(ctx)
+	slices, err := d.AllEndpointSlices(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list endpointslices: %w", err)}
 	}
@@ -304,7 +295,7 @@ func (p *scyllaHealthCheck) Run(ctx context.Context) probefw.Result {
 	// — the member-level signature phases (scylla_member_signals.go).
 	inconclusive := map[string]bool{} // "ns/pod/uid" — log scan failed
 	memberDesyncFindings(svcs, podsByKey, esAddrs, pending)
-	p.memberStallFindings(ctx, log, pods, pending, inconclusive)
+	p.memberStallFindings(ctx, d, log, pods, pending, inconclusive)
 	// A pod whose log scan failed is "can't tell", not "resolved":
 	// restore last sweep's pending entries for it so the first-seen
 	// stamp survives and a past-window signature re-emits instead of
@@ -321,21 +312,13 @@ func (p *scyllaHealthCheck) Run(ctx context.Context) probefw.Result {
 
 	// Persistence window + gauge emission — same first-seen /
 	// DeleteLabelValues hygiene as the OLM and masterless checks.
-	p.scyllaFirstSeen.Prune(func(k string) bool {
-		_, ok := pending[k]
-		return ok
-	})
 	for k, f := range pending {
-		if probefw.Persisted(&p.scyllaFirstSeen, k, now,
-			scyllaSignatureMinAge, log) {
+		if sc.Persisted(k, scyllaSignatureMinAge) {
 			emitted[f.ns+"/"+f.cluster+"/"+f.reason] = f
 		}
 	}
-	var rep probefw.SweepReport
 	for k, f := range emitted {
-		rep.Emit(scyllaClusterUnhealthyGauge, k,
-			[]string{f.ns, f.cluster, f.reason}, k)
+		sc.Emit(k, []string{f.ns, f.cluster, f.reason}, k)
 	}
-	return rep.Result(&p.scyllaEmitted, scyllaClusterUnhealthyGauge.DeleteLabelValues,
-		"scylla unhealthy signatures: ", ", ")
+	return sc.Finish()
 }

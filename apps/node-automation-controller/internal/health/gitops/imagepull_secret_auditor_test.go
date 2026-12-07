@@ -500,9 +500,9 @@ func TestPullSecretPrivateRegistryDetection(t *testing.T) {
 			cs := fake.NewSimpleClientset(tc.objs...)
 			p := probetest.NewDeps(cs, probetest.OpDyn())
 			probetest.FreezeNow(p, now)
-			chk := NewImagePullSecretAuditorCheck(p).(*imagePullSecretAuditorCheck)
+			chk := NewImagePullSecretAuditorCheck(p)
 
-			res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+			res := probetest.Drive(t, t.Context(), p, chk)
 			if res.Pass != tc.wantPass || res.Infra != nil {
 				t.Fatalf("Run = %+v, want Pass=%v Infra=nil", res, tc.wantPass)
 			}
@@ -539,7 +539,7 @@ func TestPullSecretMissingSecretHeavyScanCyclesCarryForward(t *testing.T) {
 	}
 	d := probetest.NewDeps(rec, probetest.OpDyn())
 	probetest.FreezeNow(d, now)
-	chk := NewImagePullSecretAuditorCheck(d).(*imagePullSecretAuditorCheck)
+	chk := NewImagePullSecretAuditorCheck(d)
 
 	// Cycle 1: runs census, detects missing secret.
 	sctx1 := probetest.SweepCtx(t.Context(), d)
@@ -691,7 +691,7 @@ func TestPullSecretAuditorCachesGetSecretByUIDAndRV(t *testing.T) {
 
 	d := probetest.NewDeps(rec, probetest.OpDyn())
 	probetest.FreezeNow(d, now)
-	chk := NewImagePullSecretAuditorCheck(d).(*imagePullSecretAuditorCheck)
+	chk := NewImagePullSecretAuditorCheck(d)
 
 	if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass || res.Infra != nil {
 		t.Fatalf("scan 1 failed: %+v", res)

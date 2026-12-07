@@ -92,16 +92,16 @@ func TestCNPGPrimaryMismatchFlags(t *testing.T) {
 	now := time.Now()
 	cr := cnpgClusterPrimary("db", "pg-pm", "pg-pm-1", "pg-pm-2")
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(cr))
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+	chk := NewPostgresWALArchiveGuardCheck(p)
 
 	probetest.FreezeNow(p, now)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		if _, ok := cnpgSeries(t, "db", "pg-pm", "primary_mismatch"); ok {
 			t.Fatal("primary_mismatch flagged on first sight")
 		}
 	}
 	probetest.FreezeNow(p, now.Add(16*time.Minute))
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("primary mismatch held past the window must fail")
 	}
@@ -136,14 +136,14 @@ func TestCNPGPrimaryEmptyFlags(t *testing.T) {
 		-1, 3, 3)
 	unstructured.RemoveNestedField(cr.Object, "status", "currentPrimary")
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(cr))
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+	chk := NewPostgresWALArchiveGuardCheck(p)
 
 	probetest.FreezeNow(p, now)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first sight must arm, not fail: %+v", res)
 	}
 	probetest.FreezeNow(p, now.Add(16*time.Minute))
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("missing primary held past the window must fail")
 	}
@@ -179,16 +179,16 @@ func TestCNPGFencedInstancesDetectOnly(t *testing.T) {
 	now := time.Now()
 	cr := cnpgClusterFenced("db", "pg-f", `["pg-f-2"]`)
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(cr))
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+	chk := NewPostgresWALArchiveGuardCheck(p)
 
 	probetest.FreezeNow(p, now)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		if _, ok := cnpgSeries(t, "db", "pg-f", "fenced_instances"); ok {
 			t.Fatal("fenced_instances flagged on first sight")
 		}
 	}
 	probetest.FreezeNow(p, now.Add(16*time.Minute))
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("fenced instances held past the window must fail")
 	}
@@ -214,14 +214,14 @@ func TestCNPGFencedInstanceAutoUnfence(t *testing.T) {
 	// pg-f-2 has no pod — stays fenced.
 	cs := fake.NewSimpleClientset(node, pod1)
 	p := probetest.NewDeps(cs, probetest.OpDyn(cr))
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+	chk := NewPostgresWALArchiveGuardCheck(p)
 
 	probetest.FreezeNow(p, now)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first sight must arm, not fail: %+v", res)
 	}
 	probetest.FreezeNow(p, now.Add(16*time.Minute))
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("fenced_instances held past the window must fail")
 	}
@@ -252,12 +252,12 @@ func TestCNPGUnfencePatchPinsResourceVersion(t *testing.T) {
 			return false, nil, nil // fall through to the fake's write
 		})
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+	chk := NewPostgresWALArchiveGuardCheck(p)
 
 	probetest.FreezeNow(p, now)
-	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	probetest.FreezeNow(p, now.Add(16*time.Minute))
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.Drive(t, t.Context(), p, chk)
 	if body == "" {
 		t.Fatal("stale fence with a verified-healthy pod must unfence")
 	}
@@ -290,14 +290,14 @@ func TestCNPGFencedInstanceTaintedNodeStays(t *testing.T) {
 	pod := fencedPod("db", "pg-f", "pg-f-1", "w1")
 	cs := fake.NewSimpleClientset(node, pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn(cr))
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+	chk := NewPostgresWALArchiveGuardCheck(p)
 
 	probetest.FreezeNow(p, now)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first sight must arm, not fail: %+v", res)
 	}
 	probetest.FreezeNow(p, now.Add(16*time.Minute))
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("fenced_instances held past the window must fail")
 	}
@@ -317,14 +317,14 @@ func TestCNPGFencedInstanceUnschedulableStays(t *testing.T) {
 	pod := fencedPod("db", "pg-f", "pg-f-1", "w1")
 	cs := fake.NewSimpleClientset(node, pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn(cr))
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+	chk := NewPostgresWALArchiveGuardCheck(p)
 
 	probetest.FreezeNow(p, now)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first sight must arm, not fail: %+v", res)
 	}
 	probetest.FreezeNow(p, now.Add(16*time.Minute))
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("fenced_instances held past the window must fail")
 	}
@@ -344,14 +344,14 @@ func TestCNPGFencedWholeClusterStarStays(t *testing.T) {
 	pod := fencedPod("db", "pg-f", "pg-f-1", "w1")
 	cs := fake.NewSimpleClientset(node, pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn(cr))
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+	chk := NewPostgresWALArchiveGuardCheck(p)
 
 	probetest.FreezeNow(p, now)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first sight must arm, not fail: %+v", res)
 	}
 	probetest.FreezeNow(p, now.Add(16*time.Minute))
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("fenced_instances held past the window must fail")
 	}
@@ -389,12 +389,12 @@ func TestCNPGUnfenceRequiresLiveRunningPod(t *testing.T) {
 			pod := fencedPod("db", "pg-live", "pg-live-1", "w1")
 			tc.mut(pod)
 			p := probetest.NewDeps(fake.NewSimpleClientset(node, pod), probetest.OpDyn(cr))
-			chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+			chk := NewPostgresWALArchiveGuardCheck(p)
 			base := time.Now()
 			probetest.FreezeNow(p, base)
-			probetest.Drive(t, t.Context(), chk.Deps, chk)
+			probetest.Drive(t, t.Context(), p, chk)
 			probetest.FreezeNow(p, base.Add(16*time.Minute))
-			probetest.Drive(t, t.Context(), chk.Deps, chk)
+			probetest.Drive(t, t.Context(), p, chk)
 			if got := fencedAnnotation(t, p, "db", "pg-live"); got != `["pg-live-1"]` {
 				t.Fatalf("%s pod must stay fenced, annotation = %q", tc.name, got)
 			}
@@ -418,12 +418,12 @@ func TestCNPGUnfenceAllowsUnreadyRunningPod(t *testing.T) {
 		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
 	}}
 	p := probetest.NewDeps(fake.NewSimpleClientset(node, pod), probetest.OpDyn(cr))
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+	chk := NewPostgresWALArchiveGuardCheck(p)
 	base := time.Now()
 	probetest.FreezeNow(p, base)
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.Drive(t, t.Context(), p, chk)
 	probetest.FreezeNow(p, base.Add(16*time.Minute))
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.Drive(t, t.Context(), p, chk)
 	if got := fencedAnnotation(t, p, "db", "pg-unready"); got != "" {
 		t.Fatalf("unready Running pod on healthy node should unfence, annotation = %q", got)
 	}
@@ -439,13 +439,13 @@ func TestCNPGUnfenceWindowStartsOnlyWhenSafe(t *testing.T) {
 	pod := fencedPod("db", "pg-settle", "pg-settle-1", "w1")
 	cs := fake.NewSimpleClientset(badNode, pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn(cr))
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+	chk := NewPostgresWALArchiveGuardCheck(p)
 	base := time.Now()
 
 	probetest.FreezeNow(p, base)
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.Drive(t, t.Context(), p, chk)
 	probetest.FreezeNow(p, base.Add(16*time.Minute))
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.Drive(t, t.Context(), p, chk)
 	// The node recovers — the first healthy sweep must only ARM the
 	// window, not unfence on time banked while the node was down.
 	goodNode := testutil.Node("w1", corev1.ConditionTrue, nil)
@@ -453,13 +453,13 @@ func TestCNPGUnfenceWindowStartsOnlyWhenSafe(t *testing.T) {
 		t.Fatal(err)
 	}
 	probetest.FreezeNow(p, base.Add(17*time.Minute))
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.Drive(t, t.Context(), p, chk)
 	if got := fencedAnnotation(t, p, "db", "pg-settle"); got != `["pg-settle-1"]` {
 		t.Fatalf("first healthy sweep must not unfence, annotation = %q", got)
 	}
 	// A full window of verifiable health later, the stale fence clears.
 	probetest.FreezeNow(p, base.Add(17*time.Minute+16*time.Minute))
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.Drive(t, t.Context(), p, chk)
 	if got := fencedAnnotation(t, p, "db", "pg-settle"); got != "" {
 		t.Fatalf("fence should clear after a fresh settle window, annotation = %q", got)
 	}
@@ -474,11 +474,11 @@ func TestCNPGUnfenceWindowResetsWhenNodeDropsNotReady(t *testing.T) {
 	pod := fencedPod("db", "pg-reset-node", "pg-reset-node-1", "w1")
 	cs := fake.NewSimpleClientset(node, pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn(cr))
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+	chk := NewPostgresWALArchiveGuardCheck(p)
 	base := time.Now()
 
 	probetest.FreezeNow(p, base)
-	probetest.Drive(t, t.Context(), chk.Deps, chk) // arm the window
+	probetest.Drive(t, t.Context(), p, chk) // arm the window
 	// Node fails mid-window — the safety gate fails and the key must
 	// be pruned instead of aging in RAM.
 	failed := testutil.Node("w1", corev1.ConditionFalse, nil)
@@ -486,20 +486,20 @@ func TestCNPGUnfenceWindowResetsWhenNodeDropsNotReady(t *testing.T) {
 		t.Fatal(err)
 	}
 	probetest.FreezeNow(p, base.Add(8*time.Minute))
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.Drive(t, t.Context(), p, chk)
 	// Node recovers — one healthy sweep must only re-arm, not spend
 	// the 8m banked before the outage.
 	if _, err := cs.CoreV1().Nodes().Update(t.Context(), node, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	probetest.FreezeNow(p, base.Add(20*time.Minute))
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.Drive(t, t.Context(), p, chk)
 	if got := fencedAnnotation(t, p, "db", "pg-reset-node"); got != `["pg-reset-node-1"]` {
 		t.Fatalf("first sweep after recovery must not unfence, annotation = %q", got)
 	}
 	// A fresh full window of health finally clears the stale fence.
 	probetest.FreezeNow(p, base.Add(20*time.Minute+16*time.Minute))
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.Drive(t, t.Context(), p, chk)
 	if got := fencedAnnotation(t, p, "db", "pg-reset-node"); got != "" {
 		t.Fatalf("fence should clear after a fresh settle window, annotation = %q", got)
 	}
@@ -514,7 +514,7 @@ func TestCNPGUnfenceWindowResetsOnFailover(t *testing.T) {
 	pod := fencedPod("db", "pg-reset-fo", "pg-reset-fo-1", "w1")
 	cs := fake.NewSimpleClientset(node, pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn(cr))
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+	chk := NewPostgresWALArchiveGuardCheck(p)
 	base := time.Now()
 
 	setTarget := func(target string) {
@@ -533,18 +533,18 @@ func TestCNPGUnfenceWindowResetsOnFailover(t *testing.T) {
 	}
 
 	probetest.FreezeNow(p, base)
-	probetest.Drive(t, t.Context(), chk.Deps, chk) // arm
-	setTarget("pg-reset-fo-1")                     // failover in flight mid-window
+	probetest.Drive(t, t.Context(), p, chk) // arm
+	setTarget("pg-reset-fo-1")              // failover in flight mid-window
 	probetest.FreezeNow(p, base.Add(8*time.Minute))
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.Drive(t, t.Context(), p, chk)
 	setTarget("pg-reset-fo-0") // failover lands
 	probetest.FreezeNow(p, base.Add(20*time.Minute))
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.Drive(t, t.Context(), p, chk)
 	if got := fencedAnnotation(t, p, "db", "pg-reset-fo"); got != `["pg-reset-fo-1"]` {
 		t.Fatalf("first sweep after failover must not unfence, annotation = %q", got)
 	}
 	probetest.FreezeNow(p, base.Add(20*time.Minute+16*time.Minute))
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.Drive(t, t.Context(), p, chk)
 	if got := fencedAnnotation(t, p, "db", "pg-reset-fo"); got != "" {
 		t.Fatalf("fence should clear after a fresh settle window, annotation = %q", got)
 	}
@@ -561,10 +561,10 @@ func TestCNPGFencedInstanceFirstSweepStays(t *testing.T) {
 	pod := fencedPod("db", "pg-f", "pg-f-1", "w1")
 	cs := fake.NewSimpleClientset(node, pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn(cr))
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+	chk := NewPostgresWALArchiveGuardCheck(p)
 
 	probetest.FreezeNow(p, now)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first sight must arm, not fail: %+v", res)
 	}
 	if got := fencedAnnotation(t, p, "db", "pg-f"); got != `["pg-f-1"]` {
@@ -604,11 +604,11 @@ func TestCNPGFencedInstanceListJSONEdgeCases(t *testing.T) {
 	node := testutil.Node("w1", corev1.ConditionTrue, nil)
 	pod := fencedPod("db", "pg-star-mix", "pg-star-mix-1", "w1")
 	p := probetest.NewDeps(fake.NewSimpleClientset(node, pod), probetest.OpDyn(cr))
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+	chk := NewPostgresWALArchiveGuardCheck(p)
 	probetest.FreezeNow(p, now)
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.Drive(t, t.Context(), p, chk)
 	probetest.FreezeNow(p, now.Add(16*time.Minute))
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.Drive(t, t.Context(), p, chk)
 	if got := fencedAnnotation(t, p, "db", "pg-star-mix"); got != `["*","pg-star-mix-1"]` {
 		t.Fatalf("cluster with * in fencedInstances must not unfence any member, got %q", got)
 	}
@@ -665,16 +665,16 @@ func TestCNPGUnfencePatchConflictAndNotFoundRefundGrant(t *testing.T) {
 				return true, nil, tc.patchErr
 			})
 			p := probetest.NewDeps(cs, dyn)
-			chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+			chk := NewPostgresWALArchiveGuardCheck(p)
 
 			base := time.Now()
 			probetest.FreezeNow(p, base)
-			probetest.Drive(t, t.Context(), chk.Deps, chk)
+			probetest.Drive(t, t.Context(), p, chk)
 
 			at := base.Add(16 * time.Minute)
 			probetest.FreezeNow(p, at)
 			beforeErrs := runErrs(p.Name)
-			probetest.Drive(t, t.Context(), chk.Deps, chk)
+			probetest.Drive(t, t.Context(), p, chk)
 
 			if got := runErrs(p.Name) - beforeErrs; got != tc.wantErrInc {
 				t.Fatalf("run_errors delta = %v, want %v", got, tc.wantErrInc)
@@ -683,7 +683,7 @@ func TestCNPGUnfencePatchConflictAndNotFoundRefundGrant(t *testing.T) {
 				t.Fatalf("conflict/404 must break per-cluster loop after 1 patch, got %d", patchCalls)
 			}
 			// Check whether the single budget grant at `at` is available again.
-			proceed, unverifiable := chk.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "probe-budget", Cooldown: time.Minute, Now: at})
+			proceed, unverifiable := p.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "probe-budget", Cooldown: time.Minute, Now: at})
 			if unverifiable {
 				t.Fatal("unexpected unverifiable gate")
 			}
@@ -761,8 +761,8 @@ func TestCNPGMaxSlotWALKeepSizePostureAudit(t *testing.T) {
 	dyn403.PrependReactor("list", "clusters", func(ktesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewForbidden(k8smeta.GVRCNPGCluster.GroupResource(), "", errors.New("rbac pending"))
 	})
-	chk.(*postgresWALArchiveGuardCheck).Deps.Dyn = dyn403
-	res403 := probetest.Drive(t, t.Context(), chk.(*postgresWALArchiveGuardCheck).Deps, chk)
+	chk.(*probefw.ManagedCheck).Deps().Dyn = dyn403
+	res403 := probetest.Drive(t, t.Context(), chk.(*probefw.ManagedCheck).Deps(), chk)
 	if res403.Infra != nil || res403.Pass {
 		t.Fatalf("403 with held CNPG posture risk must return Pass=false Infra=nil, got %+v", res403)
 	}
@@ -777,8 +777,8 @@ func TestCNPGMaxSlotWALKeepSizePostureAudit(t *testing.T) {
 	dyn404.PrependReactor("list", "clusters", func(ktesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewNotFound(k8smeta.GVRCNPGCluster.GroupResource(), "")
 	})
-	chk.(*postgresWALArchiveGuardCheck).Deps.Dyn = dyn404
-	res404 := probetest.Drive(t, t.Context(), chk.(*postgresWALArchiveGuardCheck).Deps, chk)
+	chk.(*probefw.ManagedCheck).Deps().Dyn = dyn404
+	res404 := probetest.Drive(t, t.Context(), chk.(*probefw.ManagedCheck).Deps(), chk)
 	if !res404.Pass || res404.Infra != nil {
 		t.Fatalf("404 CRD-absent must pass cleanly and prune stale posture series, got %+v", res404)
 	}

@@ -134,7 +134,7 @@ func TestGitOpsMassPruneGuard_WarmupBoundariesAndRetainedBaseline(t *testing.T) 
 	dyn := probetest.OpDyn(kustAlert, kustExact40, kustSmall, kustNoPrune, argoAlert)
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, now)
-	ch := NewGitOpsMassPruneGuardCheck(p).(*gitopsMassPruneGuardCheck)
+	ch := NewGitOpsMassPruneGuardCheck(p)
 
 	// Sweep 1: warm-up sweep must PASS and emit nothing.
 	res1 := probetest.Drive(t, t.Context(), p, ch)
@@ -237,7 +237,7 @@ func TestGitOpsMassPruneGuard_ExpectedOptOutAndErrorConditions(t *testing.T) {
 	dyn := probetest.OpDyn(kustOK, kustErr, argoErr)
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, now)
-	ch := NewGitOpsMassPruneGuardCheck(p).(*gitopsMassPruneGuardCheck)
+	ch := NewGitOpsMassPruneGuardCheck(p)
 
 	probetest.Drive(t, t.Context(), p, ch)
 	setFluxInventoryCount(t, p, "flux-system", "planned", 2)
@@ -280,7 +280,7 @@ func TestGitOpsMassPruneGuard_OptInSuspendAndNeverAutoUnsuspend(t *testing.T) {
 	dyn := probetest.OpDyn(kust, argo, plan)
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, now)
-	ch := NewGitOpsMassPruneGuardCheck(p).(*gitopsMassPruneGuardCheck)
+	ch := NewGitOpsMassPruneGuardCheck(p)
 
 	// Sweep 1: warm-up.
 	probetest.Drive(t, t.Context(), p, ch)
@@ -333,7 +333,7 @@ func TestGitOpsMassPruneGuard_403And404Handling(t *testing.T) {
 	dyn := probetest.OpDyn(kust)
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, now)
-	ch := NewGitOpsMassPruneGuardCheck(p).(*gitopsMassPruneGuardCheck)
+	inner, ch := newGitOpsMassPruneGuardCheckForTest(p)
 
 	// Seed alert.
 	probetest.Drive(t, t.Context(), p, ch)
@@ -359,7 +359,7 @@ func TestGitOpsMassPruneGuard_403And404Handling(t *testing.T) {
 		map[string]string{"kind": "Kustomization", "namespace": "flux-system", "name": "apps"}); !ok {
 		t.Fatal("403 must carry held alert series forward")
 	}
-	if _, ok := ch.prevInventory["Kustomization/flux-system/apps"]; !ok {
+	if _, ok := inner.prevInventory["Kustomization/flux-system/apps"]; !ok {
 		t.Fatal("403 must preserve prevInventory baseline")
 	}
 
@@ -380,7 +380,7 @@ func TestGitOpsMassPruneGuard_403And404Handling(t *testing.T) {
 		map[string]string{"kind": "Kustomization", "namespace": "flux-system", "name": "apps"}); ok {
 		t.Fatal("404/CRD absent must prune stale alert series")
 	}
-	if ch.warmedUp["Kustomization"] {
+	if inner.warmedUp["Kustomization"] {
 		t.Fatal("404/CRD absent must reset warmedUp for Kustomization")
 	}
 
@@ -396,7 +396,7 @@ func TestGitOpsMassPruneGuard_403And404Handling(t *testing.T) {
 	})
 	p2 := probetest.NewDeps(fake.NewSimpleClientset(), dynPatch)
 	probetest.FreezeNow(p2, now)
-	ch2 := NewGitOpsMassPruneGuardCheck(p2).(*gitopsMassPruneGuardCheck)
+	ch2 := NewGitOpsMassPruneGuardCheck(p2)
 	probetest.Drive(t, t.Context(), p2, ch2)
 	setFluxInventoryCount(t, p2, "flux-system", "guarded-403", 5)
 	probetest.FreezeNow(p2, now.Add(5*time.Minute))
@@ -418,7 +418,7 @@ func TestGitOpsMassPruneGuard_403And404Handling(t *testing.T) {
 		dyn404 := probetest.OpDyn(kustPatch404, plan)
 		p3 := probetest.NewDeps(fake.NewSimpleClientset(), dyn404)
 		probetest.FreezeNow(p3, now)
-		ch3 := NewGitOpsMassPruneGuardCheck(p3).(*gitopsMassPruneGuardCheck)
+		inner3, ch3 := newGitOpsMassPruneGuardCheckForTest(p3)
 
 		// Sweep 1: warm-up.
 		if res := probetest.Drive(t, t.Context(), p3, ch3); !res.Pass {
@@ -456,7 +456,7 @@ func TestGitOpsMassPruneGuard_403And404Handling(t *testing.T) {
 			map[string]string{"kind": "Kustomization", "namespace": "flux-system", "name": "guarded-404"}); ok {
 			t.Fatal("404 on suspend patch must prune stale alert gauge series")
 		}
-		if _, ok := ch3.prevInventory["Kustomization/flux-system/guarded-404"]; ok {
+		if _, ok := inner3.prevInventory["Kustomization/flux-system/guarded-404"]; ok {
 			t.Fatal("404 on suspend patch must remove vanished object from prevInventory")
 		}
 
@@ -470,7 +470,7 @@ func TestGitOpsMassPruneGuard_403And404Handling(t *testing.T) {
 		})
 		p4 := probetest.NewDeps(fake.NewSimpleClientset(), dynNoMatch)
 		probetest.FreezeNow(p4, now)
-		ch4 := NewGitOpsMassPruneGuardCheck(p4).(*gitopsMassPruneGuardCheck)
+		inner4, ch4 := newGitOpsMassPruneGuardCheckForTest(p4)
 		probetest.Drive(t, t.Context(), p4, ch4)
 		setFluxInventoryCount(t, p4, "flux-system", "guarded-nomatch", 5)
 		probetest.FreezeNow(p4, now.Add(5*time.Minute))
@@ -480,7 +480,7 @@ func TestGitOpsMassPruneGuard_403And404Handling(t *testing.T) {
 			t.Fatalf("NoMatch on suspend patch must pass cleanly with nil Infra, got %+v", resNoMatch)
 		}
 		probetest.AssertCounterDelta(t, p4.Name, beforeNoMatchErrs, 0)
-		if _, ok := ch4.prevInventory["Kustomization/flux-system/guarded-nomatch"]; ok {
+		if _, ok := inner4.prevInventory["Kustomization/flux-system/guarded-nomatch"]; ok {
 			t.Fatal("NoMatch on suspend patch must remove vanished object from prevInventory")
 		}
 	})
@@ -500,7 +500,7 @@ func TestGitOpsMassPruneGuard_LongNamesSameSweepNoEventCollision(t *testing.T) {
 	dyn := probetest.OpDyn(k1, k2)
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, now)
-	ch := NewGitOpsMassPruneGuardCheck(p).(*gitopsMassPruneGuardCheck)
+	ch := NewGitOpsMassPruneGuardCheck(p)
 
 	// Sweep 1: warm-up.
 	if res := probetest.Drive(t, t.Context(), p, ch); !res.Pass {

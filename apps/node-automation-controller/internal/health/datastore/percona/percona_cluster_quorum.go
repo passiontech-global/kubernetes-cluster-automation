@@ -13,7 +13,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
@@ -34,12 +33,8 @@ type perconaQuorumCheck struct {
 	//     "patroni/ns/name" → first sweep the percona-degraded-quorum degraded-quorum
 	//     (ready<size) or Patroni-lock signature showed — each must
 	//     hold its own window before it counts.
-	//   - perconaDegradedEmitted: the emitted-gauge ledger for the
-	//     percona_cluster_degraded tuples — a cluster that recovers
-	//     loses its series via DeleteLabelValues, not a stale 1.
-	perconaInitSeen        state.FirstSeenLedger
-	perconaDegradedSeen    state.FirstSeenLedger
-	perconaDegradedEmitted state.GaugeLedger[string]
+	perconaInitSeen     state.FirstSeenLedger
+	perconaDegradedSeen state.FirstSeenLedger
 	// wsrepLast maps each wsrep-sourced emitted ledger key
 	// ("PerconaXtraDBCluster/ns/name") to its finding detail — the
 	// carry source for a Prometheus flap: the three wsrep queries
@@ -49,10 +44,17 @@ type perconaQuorumCheck struct {
 	wsrepLast map[string]string
 }
 
-// newPerconaQuorumCheck builds the percona-cluster-quorum check — the first-seen
+// NewPerconaQuorumCheck builds the percona-cluster-quorum check — the first-seen
 // ledger arms lazily on first use.
 func NewPerconaQuorumCheck(d *probefw.Deps) probefw.Check {
-	return &perconaQuorumCheck{Deps: d}
+	p := &perconaQuorumCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNamePerconaQuorum,
+		Gauge:     perconaClusterDegradedGauge,
+		WhyPrefix: "percona cluster quorum: ",
+		JoinSep:   ", ",
+		Run:       p.run,
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -127,14 +129,13 @@ var perconaGVRKind = map[schema.GroupVersionResource]string{
 // >=30m), and the PerconaPGCluster Patroni failover lock (vacant
 // leader surfaces with Running pods, >=10m). Suggested run()
 // registration name: "percona-cluster-quorum".
-func (p *perconaQuorumCheck) Run(ctx context.Context) probefw.Result {
-	if r := p.RequireDyn("percona quorum check"); r != nil {
+func (p *perconaQuorumCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	if r := sc.Deps.RequireDyn("percona quorum check"); r != nil {
 		return *r
 	}
-	log := logf.FromContext(ctx)
-	now := p.Now()
+	log := sc.Log
+	now := sc.Now
 
-	var rep probefw.SweepReport
 	live := map[string]bool{}         // every scanned CR — the init ledger's prune set
 	degradedLive := map[string]bool{} // signatures observed THIS sweep — the degraded ledger's
 	var pgClusters []*unstructured.Unstructured
@@ -144,12 +145,12 @@ func (p *perconaQuorumCheck) Run(ctx context.Context) probefw.Result {
 	// transient failure instead of pruning as "resolved".
 	failedGVRs := map[schema.GroupVersionResource]bool{}
 	for _, gvr := range perconaClusterGVRs {
-		list, err := p.AllUnstructured(ctx, gvr)
+		list, err := sc.Deps.AllUnstructured(ctx, gvr)
 		if err != nil {
 			if kube.IsCRDAbsent(err) {
 				continue // operator/CRD not installed on this cluster
 			}
-			rep.InfraErr(fmt.Errorf("list %s: %w", gvr.Resource, err))
+			sc.Report.InfraErr(fmt.Errorf("list %s: %w", gvr.Resource, err))
 			failedGVRs[gvr] = true
 			if gvr == k8smeta.GVRPerconaXtraDBCluster {
 				hasPXC = true
@@ -175,7 +176,7 @@ func (p *perconaQuorumCheck) Run(ctx context.Context) probefw.Result {
 			switch {
 			case strings.EqualFold(state, "error") ||
 				strings.EqualFold(statusField, "error"):
-				rep.Find(fmt.Sprintf(
+				sc.Report.Find(fmt.Sprintf(
 					"%s/%s state=%s", o.GetNamespace(), o.GetName(),
 					perconaStateLabel(state, statusField)))
 				p.clearPerconaInit(key)
@@ -188,12 +189,12 @@ func (p *perconaQuorumCheck) Run(ctx context.Context) probefw.Result {
 				// clusters (percona-cluster-quorum review).
 				if probefw.Persisted(&p.perconaInitSeen, key, now,
 					perconaInitMinAge, logr.Discard()) {
-					rep.Find(fmt.Sprintf(
+					sc.Report.Find(fmt.Sprintf(
 						"%s/%s initializing>%s", o.GetNamespace(),
 						o.GetName(), perconaInitMinAge))
 				}
 			case perconaReadyBelowOne(o):
-				rep.Find(fmt.Sprintf(
+				sc.Report.Find(fmt.Sprintf(
 					"%s/%s ready<1", o.GetNamespace(), o.GetName()))
 				p.clearPerconaInit(key)
 			default:
@@ -216,7 +217,7 @@ func (p *perconaQuorumCheck) Run(ctx context.Context) probefw.Result {
 						// Reconcile delete the cluster's still-
 						// firing series when any sibling signature
 						// (wsrep, patroni) resolved first.
-						rep.Emit(perconaClusterDegradedGauge,
+						sc.Emit(
 							perconaGVRKind[gvr]+"/"+
 								o.GetNamespace()+"/"+o.GetName(),
 							[]string{perconaGVRKind[gvr],
@@ -232,7 +233,7 @@ func (p *perconaQuorumCheck) Run(ctx context.Context) probefw.Result {
 
 	// percona-degraded-quorum (b) — Patroni failover lock: a PerconaPGCluster whose
 	// leader surfaces stay vacant while member pods still run.
-	p.checkPatroniLeaderLock(ctx, log, &rep, pgClusters, degradedLive, now)
+	p.checkPatroniLeaderLock(ctx, sc, pgClusters, degradedLive)
 
 	// percona-degraded-quorum (c) — Galera member state the CR status cannot see:
 	// wsrep non-Primary, OFF, or a Donor/Desynced member stuck for
@@ -242,13 +243,13 @@ func (p *perconaQuorumCheck) Run(ctx context.Context) probefw.Result {
 	// flap would prune live Galera series and drop their findings.
 	carryWsrep := func(carried map[string]string) {
 		for k, detail := range p.wsrepLast {
-			if lv, held := p.perconaDegradedEmitted.Last()[k]; held {
-				rep.Carry(k, lv)
+			if lv, held := sc.Last()[k]; held {
+				sc.Report.Carry(k, lv)
 				// carryWsrep runs once per FAILED query — up to
 				// three times a sweep. The finding must land once
 				// per tuple, not once per failed query.
 				if _, done := carried[k]; !done {
-					rep.Find(detail)
+					sc.Report.Find(detail)
 				}
 				carried[k] = detail
 			}
@@ -271,7 +272,7 @@ func (p *perconaQuorumCheck) Run(ctx context.Context) probefw.Result {
 		for i, q := range wsrepQueries {
 			queries[i] = probefw.PromSweepQuery{Name: q.detail, Query: q.query, Optional: true}
 		}
-		sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{Queries: queries})
+		sw := sc.PromSweep(ctx, probefw.PromSweepOpts{Queries: queries})
 		if sw.Skipped() {
 			wsrepOK = false
 			carryWsrep(carriedWsrep)
@@ -300,7 +301,7 @@ func (p *perconaQuorumCheck) Run(ctx context.Context) probefw.Result {
 						continue
 					}
 					seenWsrepDetail[key+"\x00"+detail] = true
-					rep.Emit(perconaClusterDegradedGauge, key,
+					sc.Emit(key,
 						[]string{"PerconaXtraDBCluster", ns, name}, detail)
 					wsrepThis[key] = detail
 				}
@@ -362,16 +363,14 @@ func (p *perconaQuorumCheck) Run(ctx context.Context) probefw.Result {
 		if !ok {
 			continue
 		}
-		for k, lv := range p.perconaDegradedEmitted.Last() {
+		for k, lv := range sc.Last() {
 			if len(lv) > 0 && lv[0] == kind {
-				rep.Carry(k, lv)
+				sc.Report.Carry(k, lv)
 			}
 		}
 	}
 
-	return rep.Result(&p.perconaDegradedEmitted,
-		perconaClusterDegradedGauge.DeleteLabelValues,
-		"percona cluster quorum: ", ", ")
+	return sc.Finish()
 }
 
 // perconaReadySize reads the ready/size pair across the Percona

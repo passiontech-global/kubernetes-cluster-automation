@@ -24,7 +24,7 @@ import (
 func TestDatastoreWedgeGuardCleanNoOpWhenAbsent(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
+	chk := NewDatastoreWedgeGuard(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
@@ -111,8 +111,8 @@ func TestDatastoreWedgeGuardDetectsAndUnblocksESKafkaValkey(t *testing.T) {
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	probetest.FreezeNow(p, base)
 
-	chk := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
-	chk.esEndpoints = []dsWedgeESEndpoint{{
+	chk, st := newDatastoreWedgeGuardForTest(p)
+	st.esEndpoints = []dsWedgeESEndpoint{{
 		ns:      "logging",
 		svcName: "elasticsearch-http",
 		baseURL: esSrv.URL,
@@ -237,8 +237,8 @@ func TestDatastoreWedgeGuardPromEndpointErrorCarriesLedger(t *testing.T) {
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	probetest.FreezeNow(p, base)
 
-	chk := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
-	chk.esEndpoints = []dsWedgeESEndpoint{{
+	chk, st := newDatastoreWedgeGuardForTest(p)
+	st.esEndpoints = []dsWedgeESEndpoint{{
 		ns:      "logging",
 		svcName: "elasticsearch-http",
 		baseURL: esSrv.URL,
@@ -249,8 +249,8 @@ func TestDatastoreWedgeGuardPromEndpointErrorCarriesLedger(t *testing.T) {
 	_ = probetest.Drive(t, t.Context(), p, chk)
 	probetest.FreezeNow(p, base.Add(16*time.Minute))
 	res2 := probetest.Drive(t, t.Context(), p, chk)
-	if res2.Pass || chk.kafkaFirstSeen.Len() != 1 || chk.esStreaks["logging/elasticsearch-http"] != 2 {
-		t.Fatalf("sweep 2 setup unexpected: res=%+v kafkaFirstSeen=%d esStreaks=%v", res2, chk.kafkaFirstSeen.Len(), chk.esStreaks)
+	if res2.Pass || st.kafkaFirstSeen.Len() != 1 || st.esStreaks["logging/elasticsearch-http"] != 2 {
+		t.Fatalf("sweep 2 setup unexpected: res=%+v kafkaFirstSeen=%d esStreaks=%v", res2, st.kafkaFirstSeen.Len(), st.esStreaks)
 	}
 
 	wantLabels := []map[string]string{
@@ -274,11 +274,11 @@ func TestDatastoreWedgeGuardPromEndpointErrorCarriesLedger(t *testing.T) {
 	if res3.Infra == nil {
 		t.Fatalf("expected res.Infra != nil on PromEndpoint error, got %+v", res3)
 	}
-	if chk.kafkaFirstSeen.Len() != 1 {
-		t.Fatalf("expected kafkaFirstSeen preserved on PromEndpoint error, got Len()=%d", chk.kafkaFirstSeen.Len())
+	if st.kafkaFirstSeen.Len() != 1 {
+		t.Fatalf("expected kafkaFirstSeen preserved on PromEndpoint error, got Len()=%d", st.kafkaFirstSeen.Len())
 	}
-	if chk.esStreaks["logging/elasticsearch-http"] != 2 {
-		t.Fatalf("expected esStreaks preserved=2 on PromEndpoint error, got %v", chk.esStreaks)
+	if st.esStreaks["logging/elasticsearch-http"] != 2 {
+		t.Fatalf("expected esStreaks preserved=2 on PromEndpoint error, got %v", st.esStreaks)
 	}
 	if strings.Count(res3.Why, "valkey/cache/valkey-main/bgsave_misconf") != 1 {
 		t.Fatalf("expected bgsave_misconf finding exactly once, got Why=%q", res3.Why)
@@ -354,11 +354,10 @@ func TestDatastoreWedgeGuardESPVCCorrelationAndEmptyPVCNameSkip(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(esSvc.DeepCopy(), esPod.DeepCopy())
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPDsWedgeGuardCheck := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
+		chk, st := newDatastoreWedgeGuardForTest(p)
 		p.Cfg.HTTPContent.URL = promSrv.URL
 		p.HTTPClient = promSrv.Client()
-		chk := chkPDsWedgeGuardCheck
-		chk.esEndpoints = []dsWedgeESEndpoint{{ns: "logging", svcName: "elasticsearch-http", baseURL: esSrv.URL, svc: esSvc}}
+		st.esEndpoints = []dsWedgeESEndpoint{{ns: "logging", svcName: "elasticsearch-http", baseURL: esSrv.URL, svc: esSvc}}
 
 		for i := range 2 {
 			res := probetest.Drive(t, t.Context(), p, chk)
@@ -375,11 +374,10 @@ func TestDatastoreWedgeGuardESPVCCorrelationAndEmptyPVCNameSkip(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(esSvc.DeepCopy(), esPod.DeepCopy())
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPDsWedgeGuardCheck := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
+		chk, st := newDatastoreWedgeGuardForTest(p)
 		p.Cfg.HTTPContent.URL = promSrv.URL
 		p.HTTPClient = promSrv.Client()
-		chk := chkPDsWedgeGuardCheck
-		chk.esEndpoints = []dsWedgeESEndpoint{{ns: "logging", svcName: "elasticsearch-http", baseURL: esSrv.URL, svc: esSvc}}
+		st.esEndpoints = []dsWedgeESEndpoint{{ns: "logging", svcName: "elasticsearch-http", baseURL: esSrv.URL, svc: esSvc}}
 
 		res1 := probetest.Drive(t, t.Context(), p, chk)
 		if res1.Pass || puts.Load() != 0 {
@@ -421,22 +419,21 @@ func TestDatastoreWedgeGuardESPVCCorrelationAndEmptyPVCNameSkip(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(esSvc.DeepCopy(), esPod.DeepCopy())
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPDsWedgeGuardCheck := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
+		chk, st := newDatastoreWedgeGuardForTest(p)
 		p.Cfg.HTTPContent.URL = promSrv.URL
 		p.HTTPClient = promSrv.Client()
-		chk := chkPDsWedgeGuardCheck
-		chk.esEndpoints = []dsWedgeESEndpoint{{ns: "logging", svcName: "elasticsearch-http", baseURL: esSrv.URL, svc: esSvc}}
+		st.esEndpoints = []dsWedgeESEndpoint{{ns: "logging", svcName: "elasticsearch-http", baseURL: esSrv.URL, svc: esSvc}}
 
 		// Sweep 1: streak=1.
 		_ = probetest.Drive(t, t.Context(), p, chk)
-		if got := chk.esStreaks["logging/elasticsearch-http"]; got != 1 {
+		if got := st.esStreaks["logging/elasticsearch-http"]; got != 1 {
 			t.Fatalf("sweep 1 streak = %d, want 1", got)
 		}
 
 		// Sweep 2: transient 503 -> streak must stay 1 (neither reset to 0 nor incremented to 2).
 		failES.Store(true)
 		_ = probetest.Drive(t, t.Context(), p, chk)
-		if got := chk.esStreaks["logging/elasticsearch-http"]; got != 1 || puts.Load() != 0 {
+		if got := st.esStreaks["logging/elasticsearch-http"]; got != 1 || puts.Load() != 0 {
 			t.Fatalf("transient error must keep streak=1 without unblock, got streak=%d puts=%d", got, puts.Load())
 		}
 
@@ -448,8 +445,8 @@ func TestDatastoreWedgeGuardESPVCCorrelationAndEmptyPVCNameSkip(t *testing.T) {
 		}
 
 		// Fallback HTTP client must have a non-zero timeout (never http.DefaultClient).
-		chk.HTTPClient = nil
-		if c := chk.httpClientOrDefault(); c == http.DefaultClient || c.Timeout <= 0 {
+		p.HTTPClient = nil
+		if c := dsWedgeHTTPClientOrDefault(p); c == http.DefaultClient || c.Timeout <= 0 {
 			t.Fatalf("expected timeout-bounded fallback http.Client, got %+v", c)
 		}
 	})
@@ -474,7 +471,7 @@ func TestDatastoreWedgeGuardPresenceGateKafkaAndValkey(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = promSrv.URL
 	p.HTTPClient = promSrv.Client()
-	chk := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
+	chk := NewDatastoreWedgeGuard(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
@@ -526,8 +523,8 @@ func TestDatastoreWedgeGuardESCarryAndPresenceErrors(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = promSrv.URL
 	p.HTTPClient = promSrv.Client()
-	chk := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
-	chk.esEndpoints = []dsWedgeESEndpoint{{ns: "logging", svcName: "elasticsearch-http", baseURL: esSrv.URL, svc: esSvc}}
+	chk, st := newDatastoreWedgeGuardForTest(p)
+	st.esEndpoints = []dsWedgeESEndpoint{{ns: "logging", svcName: "elasticsearch-http", baseURL: esSrv.URL, svc: esSvc}}
 
 	// Sweep 1 emits ES gauge=1.
 	res1 := probetest.Drive(t, t.Context(), p, chk)

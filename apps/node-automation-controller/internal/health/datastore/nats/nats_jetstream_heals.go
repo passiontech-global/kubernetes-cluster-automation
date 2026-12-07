@@ -93,7 +93,7 @@ func (s *natsSweep) bounceWedged(ctx context.Context) {
 		// member goes first, and the >=2-Ready-siblings quorum census
 		// stays grouped per StatefulSet.
 		ck := kube.PodControllerKey(pod)
-		if s.p.DeletePodHeal(ctx, s.log, probefw.PodHealOpts{Check: CheckNameNatsJetstreamHealth, TargetKey: ck, Pod: pod, Cooldown: natsHealCool, Now: s.now}) {
+		if s.sc.Deps.DeletePodHeal(ctx, s.log, probefw.PodHealOpts{Check: CheckNameNatsJetstreamHealth, TargetKey: ck, Pod: pod, Cooldown: natsHealCool, Now: s.now}) {
 			healed = true
 		}
 	}

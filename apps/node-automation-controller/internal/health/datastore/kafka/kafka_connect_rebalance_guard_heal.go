@@ -13,44 +13,25 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
-func (c *kafkaConnGuardCheck) emitWarning(ctx context.Context, log logr.Logger, now time.Time, f kafkaConnFinding) {
-	cdKey := "kafkaconn." + f.ns + "." + f.name + "." + f.reason
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, kafkaConnEventCooldown, now, k8sevents.WarningEvent{
-		Namespace: f.ns,
-		Regarding: corev1.ObjectReference{
-			APIVersion: f.apiVersion,
-			Kind:       f.kind,
-			Namespace:  f.ns,
-			Name:       f.name,
-			UID:        f.uid,
-		},
-		Reason:            kafkaConnEventReason,
-		Note:              f.detail,
-		ReportingInstance: cmp.Or(c.Name, CheckNameKafkaConnectRebalanceGuard),
-		Now:               now,
-	})
-}
-
 func (c *kafkaConnGuardCheck) applyRestartAnnotations(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	cands []kafkaConnRestartCand,
 ) {
-	if c.Dyn == nil {
+	if d.Dyn == nil {
 		return
 	}
 	slices.SortFunc(cands, func(a, b kafkaConnRestartCand) int {
@@ -72,16 +53,16 @@ func (c *kafkaConnGuardCheck) applyRestartAnnotations(
 		}
 		targetKey := ns + "/" + name
 		healKey := probefw.SelfHealKey(CheckNameKafkaConnectRebalanceGuard, targetKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: kafkaConnHealCooldown, Now: now})
+		proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Heals: &d.Heals, Key: healKey, Cooldown: kafkaConnHealCooldown, Now: now})
 		if unverifiable {
-			c.IncError(ctx)
+			d.IncError(ctx)
 			return
 		}
 		if !proceed {
 			continue
 		}
-		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameKafkaConnectRebalanceGuard, targetKey, now); !allowed {
-			c.RefundGrant(ctx, now)
+		if allowed, reason := d.TryAcquireTarget(ctx, CheckNameKafkaConnectRebalanceGuard, targetKey, now); !allowed {
+			d.RefundGrant(ctx, now)
 			log.Info("DEFER: kafka connect restart target circuit open", "connector", targetKey, "reason", reason)
 			continue
 		}
@@ -100,13 +81,13 @@ func (c *kafkaConnGuardCheck) applyRestartAnnotations(
 			},
 		})
 		if err != nil {
-			c.RefundGrant(ctx, now)
-			c.RefundTarget(ctx, CheckNameKafkaConnectRebalanceGuard, targetKey, now)
+			d.RefundGrant(ctx, now)
+			d.RefundTarget(ctx, CheckNameKafkaConnectRebalanceGuard, targetKey, now)
 			continue
 		}
 
 		executed, patchErr := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:            c.CS,
+			CS:            d.CS,
 			Obj:           cr,
 			Action:        "strimzi-restart-connector",
 			Now:           now,
@@ -115,9 +96,9 @@ func (c *kafkaConnGuardCheck) applyRestartAnnotations(
 			FluxKey:       targetKey,
 			TargetModule:  CheckNameKafkaConnectRebalanceGuard,
 			TargetKey:     targetKey,
-			Policy:        c.Policy,
+			Policy:        d.Policy,
 		}, func(pctx context.Context) error {
-			_, perr := c.Dyn.Resource(k8smeta.GVRStrimziKafkaConnector).Namespace(ns).
+			_, perr := d.Dyn.Resource(k8smeta.GVRStrimziKafkaConnector).Namespace(ns).
 				Patch(pctx, name, types.MergePatchType, payload, metav1.PatchOptions{})
 			return perr
 		})
@@ -126,19 +107,19 @@ func (c *kafkaConnGuardCheck) applyRestartAnnotations(
 				log.Info("SKIP: kafka connector restart patch forbidden (403)", "connector", targetKey, "error", patchErr)
 				continue
 			}
-			c.IncError(ctx)
+			d.IncError(ctx)
 			log.Error(patchErr, "kafka connector restart patch failed", "connector", targetKey)
 			continue
 		}
 		if !executed {
-			if heal.ResolvePolicy(ctx, c.Policy).IsDryRunContext(ctx) {
+			if heal.ResolvePolicy(ctx, d.Policy).IsDryRunContext(ctx) {
 				return
 			}
 			continue
 		}
-		c.Heals.Stamp(healKey, now)
+		d.Heals.Stamp(healKey, now)
 		kube.RecordAnnoPatch(ctx, cr, payload)
-		c.InvalidateUnstructuredGVR(ctx, k8smeta.GVRStrimziKafkaConnector)
+		d.InvalidateUnstructuredGVR(ctx, k8smeta.GVRStrimziKafkaConnector)
 		log.Info("PATCH: stamped Strimzi restart annotation on KafkaConnector",
 			"connector", targetKey, "annotation", annoKey, "value", annoVal)
 		return
