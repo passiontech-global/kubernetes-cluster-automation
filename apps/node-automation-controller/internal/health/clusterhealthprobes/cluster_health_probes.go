@@ -302,7 +302,10 @@ func (p *clusterHealthProber) run(ctx context.Context) error {
 	// per cycle); the ctx-carried memoizer turns that into one LIST
 	// per resource per run. Checks invalidate it on their own
 	// mutations via Deps.InvalidateSweep.
-	ctx = probefw.WithSweepSnapshot(ctx, p.Deps)
+	parentCtx := ctx
+	sweepCtx, cancelSweep := context.WithCancel(parentCtx)
+	defer cancelSweep()
+	ctx = probefw.WithSweepSnapshot(sweepCtx, p.Deps)
 	if p.Cfg.StaggerHeavy {
 		ctx = probefw.WithSweepStagger(ctx)
 	}
@@ -435,6 +438,7 @@ func (p *clusterHealthProber) run(ctx context.Context) error {
 		}
 	}
 	wg.Wait()
+	cancelSweep()
 
 	// A cancelled sweep context (SIGTERM during rollout/shutdown) is
 	// not a health signal: emitting FAIL=1 or a run error now would
@@ -444,7 +448,7 @@ func (p *clusterHealthProber) run(ctx context.Context) error {
 	// signal). By contrast, DeadlineExceeded means the sweep blew its
 	// overall RunTimeout budget — count it once here and return nil
 	// so Periodic.invokeOnce does not double-count.
-	if err := ctx.Err(); err != nil {
+	if err := parentCtx.Err(); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			metrics.IncError(p.Name)
 			log.Error(err, "sweep deadline exceeded — bailing without completing")

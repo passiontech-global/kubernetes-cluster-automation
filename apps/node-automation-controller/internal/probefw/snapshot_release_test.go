@@ -6,8 +6,10 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -149,5 +151,82 @@ func TestDepsSharedCensusSharingAndInvalidation(t *testing.T) {
 	d.InvalidatePods(ctx)
 	if _, warm := census.WarmPods(); warm {
 		t.Fatal("d.InvalidatePods must invalidate shared Census pods")
+	}
+}
+
+func TestSnapshotNewCensusesAndInvalidations(t *testing.T) {
+	//nolint:staticcheck // SA1019: test AllEndpoints memoization.
+	ep := &corev1.Endpoints{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "ep-1"}}
+	cidr := &networkingv1.ServiceCIDR{ObjectMeta: metav1.ObjectMeta{Name: "cidr-1"}, Spec: networkingv1.ServiceCIDRSpec{CIDRs: []string{"10.96.0.0/16"}}}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "cm-1"}}
+	hpa := &autoscalingv2.HorizontalPodAutoscaler{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "hpa-1"}}
+	cr := &appsv1.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "cr-1"}}
+	ev := &corev1.Event{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "ev-1"}}
+
+	var epLists, cidrLists, cmLists, hpaLists, crLists, evLists atomic.Int32
+	cs := fake.NewSimpleClientset(ep, cidr, cm, hpa, cr, ev)
+	cs.PrependReactor("list", "endpoints", func(ktesting.Action) (bool, runtime.Object, error) {
+		epLists.Add(1)
+		return false, nil, nil
+	})
+	cs.PrependReactor("list", "servicecidrs", func(ktesting.Action) (bool, runtime.Object, error) {
+		cidrLists.Add(1)
+		return false, nil, nil
+	})
+	cs.PrependReactor("list", "configmaps", func(ktesting.Action) (bool, runtime.Object, error) {
+		cmLists.Add(1)
+		return false, nil, nil
+	})
+	cs.PrependReactor("list", "horizontalpodautoscalers", func(ktesting.Action) (bool, runtime.Object, error) {
+		hpaLists.Add(1)
+		return false, nil, nil
+	})
+	cs.PrependReactor("list", "controllerrevisions", func(ktesting.Action) (bool, runtime.Object, error) {
+		crLists.Add(1)
+		return false, nil, nil
+	})
+	cs.PrependReactor("list", "events", func(ktesting.Action) (bool, runtime.Object, error) {
+		evLists.Add(1)
+		return false, nil, nil
+	})
+
+	d := NewDeps("test", cs, nil, nil, Config{})
+	ctx := WithSweepSnapshot(t.Context(), d)
+
+	for range 2 {
+		if got, err := d.AllEndpoints(ctx); err != nil || len(got) != 1 {
+			t.Fatalf("AllEndpoints = (%d, %v)", len(got), err)
+		}
+		if got, err := d.AllServiceCIDRs(ctx); err != nil || len(got) != 1 {
+			t.Fatalf("AllServiceCIDRs = (%d, %v)", len(got), err)
+		}
+		if got, err := d.AllConfigMapMeta(ctx); err != nil || len(got) != 1 {
+			t.Fatalf("AllConfigMapMeta = (%d, %v)", len(got), err)
+		}
+		if got, err := d.AllHPAs(ctx); err != nil || len(got) != 1 {
+			t.Fatalf("AllHPAs = (%d, %v)", len(got), err)
+		}
+		if got, err := d.AllControllerRevisions(ctx); err != nil || len(got) != 1 {
+			t.Fatalf("AllControllerRevisions = (%d, %v)", len(got), err)
+		}
+		if got, err := d.AllEvents(ctx); err != nil || len(got) != 1 {
+			t.Fatalf("AllEvents = (%d, %v)", len(got), err)
+		}
+	}
+	if epLists.Load() != 1 || cidrLists.Load() != 1 || cmLists.Load() != 1 ||
+		hpaLists.Load() != 1 || crLists.Load() != 1 || evLists.Load() != 1 {
+		t.Fatalf("expected 1 list each, got ep=%d cidr=%d cm=%d hpa=%d cr=%d ev=%d",
+			epLists.Load(), cidrLists.Load(), cmLists.Load(), hpaLists.Load(), crLists.Load(), evLists.Load())
+	}
+
+	d.InvalidateHPAs(ctx)
+	d.InvalidateControllerRevisions(ctx)
+	d.InvalidateEvents(ctx)
+	_, _ = d.AllHPAs(ctx)
+	_, _ = d.AllControllerRevisions(ctx)
+	_, _ = d.AllEvents(ctx)
+	if hpaLists.Load() != 2 || crLists.Load() != 2 || evLists.Load() != 2 {
+		t.Fatalf("expected invalidation re-lists = 2, got hpa=%d cr=%d ev=%d",
+			hpaLists.Load(), crLists.Load(), evLists.Load())
 	}
 }

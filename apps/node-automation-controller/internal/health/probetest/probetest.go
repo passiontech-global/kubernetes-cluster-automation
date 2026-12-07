@@ -20,15 +20,19 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/dynamic"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -51,11 +55,78 @@ func init() {
 	probefw.EnableSnapshotVerify()
 }
 
+var eventValidatedClients sync.Map
+
+// InstallEventValidationReactor teaches a fake.Clientset the real apiserver's
+// events.k8s.io/v1 namespace-consistency validation so tests catch 422 Invalid
+// Event creates (e.g., cluster-scoped Regarding posted outside "default", or
+// Regarding.Namespace != collection namespace). Idempotent per Clientset.
+func InstallEventValidationReactor(cs *fake.Clientset) {
+	if cs == nil {
+		return
+	}
+	if _, loaded := eventValidatedClients.LoadOrStore(cs, struct{}{}); loaded {
+		return
+	}
+	reactor := &ktesting.SimpleReactor{
+		Verb:     "create",
+		Resource: "events",
+		Reaction: func(action ktesting.Action) (bool, runtime.Object, error) {
+			if action.GetResource().Group != "events.k8s.io" {
+				return false, nil, nil
+			}
+			ca, ok := action.(ktesting.CreateAction)
+			if !ok {
+				return false, nil, nil
+			}
+			ev, ok := ca.GetObject().(*eventsv1.Event)
+			if !ok || ev == nil {
+				return false, nil, nil
+			}
+			ns := ca.GetNamespace()
+			gk := schema.GroupKind{Group: "events.k8s.io", Kind: "Event"}
+			if ev.Namespace != "" && ev.Namespace != ns {
+				return true, nil, apierrors.NewInvalid(gk, ev.Name, field.ErrorList{
+					field.Invalid(field.NewPath("metadata", "namespace"), ev.Namespace,
+						fmt.Sprintf("does not match request namespace %q", ns)),
+				})
+			}
+			if ev.Regarding.Namespace == "" {
+				if ns != metav1.NamespaceDefault {
+					return true, nil, apierrors.NewInvalid(gk, ev.Name, field.ErrorList{
+						field.Invalid(field.NewPath("regarding", "namespace"), ev.Regarding.Namespace,
+							fmt.Sprintf("cluster-scoped regarding object must be posted in %q, got %q", metav1.NamespaceDefault, ns)),
+					})
+				}
+			} else if ev.Regarding.Namespace != ns {
+				return true, nil, apierrors.NewInvalid(gk, ev.Name, field.ErrorList{
+					field.Invalid(field.NewPath("regarding", "namespace"), ev.Regarding.Namespace,
+						fmt.Sprintf("must match event namespace %q", ns)),
+				})
+			}
+			return false, nil, nil
+		},
+	}
+	// Insert right before the catch-all tracker reactor at the tail of ReactionChain
+	// so test PrependReactor / ReactionChain[1:] patterns keep working unchanged.
+	if n := len(cs.ReactionChain); n > 0 {
+		chain := make([]ktesting.Reactor, 0, n+1)
+		chain = append(chain, cs.ReactionChain[:n-1]...)
+		chain = append(chain, reactor, cs.ReactionChain[n-1])
+		cs.ReactionChain = chain
+	} else {
+		cs.PrependReactor("create", "events", reactor.Reaction)
+	}
+}
+
 // NewDeps builds a probefw.Deps with the env-equivalent defaults but
 // deterministic seams: DNS always resolves, and the HTTP check points
 // at a dead address (fast connection-refused FAIL) unless the test
 // overrides Cfg.HTTPContent.URL/HTTPClient.
 func NewDeps(cs kubernetes.Interface, dyn dynamic.Interface) *probefw.Deps {
+	if fcs, ok := cs.(*fake.Clientset); ok {
+		InstallEventValidationReactor(fcs)
+	}
 	d := &probefw.Deps{
 		Name: "cluster-health-probes",
 		CS:   cs,

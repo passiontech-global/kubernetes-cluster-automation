@@ -105,11 +105,15 @@ func TestSliceReleaseCompletenessAST(t *testing.T) {
 
 	// Cache parsed non-test files per package directory.
 	pkgCache := map[string]*pkgCallGraph{}
+	managedCount := 0
 	for _, tgt := range targets {
 		cg, ok := pkgCache[tgt.pkgDir]
 		if !ok {
 			cg = parsePkgCallGraph(t, fset, tgt.pkgDir)
 			pkgCache[tgt.pkgDir] = cg
+		}
+		if _, isManaged := cg.managed[tgt.ctorName]; isManaged {
+			managedCount++
 		}
 		needed := cg.slicesUsedByCtor(tgt.ctorName)
 		declared := checkSliceConsumers[tgt.checkName]
@@ -119,6 +123,9 @@ func TestSliceReleaseCompletenessAST(t *testing.T) {
 					tgt.checkName, sliceKindName(kind))
 			}
 		}
+	}
+	if managedCount == 0 {
+		t.Fatal("expected AST analyzer to unwrap probefw.NewManagedCheck constructors")
 	}
 }
 
@@ -134,6 +141,12 @@ func sliceKindName(k probefw.SweepSliceKind) string {
 		return "SliceSecretMeta"
 	case probefw.SliceUnstructReads:
 		return "SliceUnstructReads"
+	case probefw.SliceCRDs:
+		return "SliceCRDs"
+	case probefw.SliceEndpoints:
+		return "SliceEndpoints"
+	case probefw.SliceConfigMapMeta:
+		return "SliceConfigMapMeta"
 	default:
 		return "unknown"
 	}
@@ -151,8 +164,16 @@ type callTarget struct {
 	name    string
 }
 
+type managedTarget struct {
+	recvType   string
+	methodName string
+	funcName   string
+	inlineNode *funcNode
+}
+
 type pkgCallGraph struct {
 	ctors   map[string]string               // ctorName -> struct type returned
+	managed map[string]managedTarget        // ctorName -> NewManagedCheck Run target
 	funcs   map[string]*funcNode            // package func name -> node
 	methods map[string]map[string]*funcNode // recvType -> method name -> node
 }
@@ -165,6 +186,7 @@ func parsePkgCallGraph(t *testing.T, fset *token.FileSet, dir string) *pkgCallGr
 	}
 	cg := &pkgCallGraph{
 		ctors:   map[string]string{},
+		managed: map[string]managedTarget{},
 		funcs:   map[string]*funcNode{},
 		methods: map[string]map[string]*funcNode{},
 	}
@@ -190,45 +212,11 @@ func parsePkgCallGraph(t *testing.T, fset *token.FileSet, dir string) *pkgCallGr
 			if recv == "" && strings.HasPrefix(fd.Name.Name, "New") {
 				if ret := returnedStructName(fd.Body); ret != "" {
 					cg.ctors[fd.Name.Name] = ret
+				} else if mt, ok := managedCheckTarget(fd.Body); ok {
+					cg.managed[fd.Name.Name] = mt
 				}
 			}
-			ast.Inspect(fd.Body, func(n ast.Node) bool {
-				call, ok := n.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				switch fun := call.Fun.(type) {
-				case *ast.Ident:
-					fn.calls = append(fn.calls, callTarget{name: fun.Name})
-				case *ast.SelectorExpr:
-					switch fun.Sel.Name {
-					case "AllEvents", "EventsWithReason":
-						fn.slices[probefw.SliceEvents] = true
-					case "AllJobs", "Job":
-						fn.slices[probefw.SliceJobs] = true
-					case "AllReplicaSets", "AllTypedReplicaSets", "ReplicaSet":
-						fn.slices[probefw.SliceReplicaSets] = true
-					case "AllSecretMeta", "AllHelmReleaseSecretMeta":
-						fn.slices[probefw.SliceSecretMeta] = true
-					case "AllUnstructured", "AllUnstructuredFirst", "Unstructured", "SafeAllUnstructured", "ListOptionalCRD":
-						fn.slices[probefw.SliceUnstructReads] = true
-					case "OwnerGone":
-						for _, arg := range call.Args {
-							if lit, ok := arg.(*ast.BasicLit); ok && lit.Kind == token.STRING {
-								v, _ := strconv.Unquote(lit.Value)
-								if v == "Job" {
-									fn.slices[probefw.SliceJobs] = true
-								}
-								if v == "ReplicaSet" {
-									fn.slices[probefw.SliceReplicaSets] = true
-								}
-							}
-						}
-					}
-					fn.calls = append(fn.calls, callTarget{recvVar: true, name: fun.Sel.Name})
-				}
-				return true
-			})
+			collectBodyCallsAndSlices(fd.Body, fn)
 			if recv == "" {
 				cg.funcs[fd.Name.Name] = fn
 			} else {
@@ -240,6 +228,104 @@ func parsePkgCallGraph(t *testing.T, fset *token.FileSet, dir string) *pkgCallGr
 		}
 	}
 	return cg
+}
+
+func collectBodyCallsAndSlices(body ast.Node, fn *funcNode) {
+	ast.Inspect(body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		switch fun := call.Fun.(type) {
+		case *ast.Ident:
+			fn.calls = append(fn.calls, callTarget{name: fun.Name})
+		case *ast.SelectorExpr:
+			switch fun.Sel.Name {
+			case "AllEvents", "EventsWithReason":
+				fn.slices[probefw.SliceEvents] = true
+			case "AllJobs", "Job":
+				fn.slices[probefw.SliceJobs] = true
+			case "AllReplicaSets", "AllTypedReplicaSets", "ReplicaSet":
+				fn.slices[probefw.SliceReplicaSets] = true
+			case "AllSecretMeta", "AllHelmReleaseSecretMeta":
+				fn.slices[probefw.SliceSecretMeta] = true
+			case "AllConfigMapMeta":
+				fn.slices[probefw.SliceConfigMapMeta] = true
+			case "AllEndpoints":
+				fn.slices[probefw.SliceEndpoints] = true
+			case "AllCRDs":
+				fn.slices[probefw.SliceCRDs] = true
+			case "AllUnstructured", "AllUnstructuredFirst", "Unstructured", "SafeAllUnstructured", "ListOptionalCRD":
+				fn.slices[probefw.SliceUnstructReads] = true
+			case "OwnerGone":
+				for _, arg := range call.Args {
+					if lit, ok := arg.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						v, _ := strconv.Unquote(lit.Value)
+						if v == "Job" {
+							fn.slices[probefw.SliceJobs] = true
+						}
+						if v == "ReplicaSet" {
+							fn.slices[probefw.SliceReplicaSets] = true
+						}
+					}
+				}
+			}
+			fn.calls = append(fn.calls, callTarget{recvVar: true, name: fun.Sel.Name})
+		}
+		return true
+	})
+}
+
+func managedCheckTarget(body *ast.BlockStmt) (managedTarget, bool) {
+	var localStruct string
+	var out managedTarget
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if comp, ok := n.(*ast.CompositeLit); ok && localStruct == "" {
+			if id, ok := comp.Type.(*ast.Ident); ok {
+				localStruct = id.Name
+			}
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok || found {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "NewManagedCheck" || len(call.Args) < 2 {
+			return true
+		}
+		specComp, ok := call.Args[1].(*ast.CompositeLit)
+		if !ok {
+			return true
+		}
+		for _, elt := range specComp.Elts {
+			kv, ok := elt.(*ast.KeyValueExpr)
+			if !ok {
+				continue
+			}
+			key, ok := kv.Key.(*ast.Ident)
+			if !ok || key.Name != "Run" {
+				continue
+			}
+			switch v := kv.Value.(type) {
+			case *ast.Ident:
+				out.funcName = v.Name
+				found = true
+			case *ast.SelectorExpr:
+				out.recvType = localStruct
+				out.methodName = v.Sel.Name
+				found = true
+			case *ast.FuncLit:
+				fn := &funcNode{recvType: localStruct, slices: map[probefw.SweepSliceKind]bool{}}
+				collectBodyCallsAndSlices(v.Body, fn)
+				out.recvType = localStruct
+				out.inlineNode = fn
+				found = true
+			}
+		}
+		return true
+	})
+	return out, found
 }
 
 func receiverTypeName(fl *ast.FieldList) string {
@@ -282,11 +368,21 @@ func returnedStructName(body *ast.BlockStmt) string {
 
 func (cg *pkgCallGraph) slicesUsedByCtor(ctorName string) []probefw.SweepSliceKind {
 	recvType := cg.ctors[ctorName]
-	if recvType == "" {
-		return nil
+	var entryNode *funcNode
+	if recvType != "" {
+		entryNode = cg.methods[recvType]["Run"]
+	} else if mt, ok := cg.managed[ctorName]; ok {
+		recvType = mt.recvType
+		switch {
+		case mt.inlineNode != nil:
+			entryNode = mt.inlineNode
+		case mt.funcName != "":
+			entryNode = cg.funcs[mt.funcName]
+		case mt.recvType != "" && mt.methodName != "":
+			entryNode = cg.methods[mt.recvType][mt.methodName]
+		}
 	}
-	runNode := cg.methods[recvType]["Run"]
-	if runNode == nil {
+	if entryNode == nil {
 		return nil
 	}
 	visited := map[*funcNode]bool{}
@@ -310,7 +406,7 @@ func (cg *pkgCallGraph) slicesUsedByCtor(ctorName string) []probefw.SweepSliceKi
 			}
 		}
 	}
-	walk(runNode)
+	walk(entryNode)
 	var out []probefw.SweepSliceKind
 	for k := range used {
 		out = append(out, k)

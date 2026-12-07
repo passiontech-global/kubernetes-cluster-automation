@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -301,6 +302,7 @@ func (p *resourceQuotaCheck) Run(ctx context.Context) probefw.Result {
 			}
 		}
 	}
+	slices.Sort(over)
 	return probefw.WhyFold(probefw.Section("quota used/hard>%.2g: %s",
 		over, p.cfg.Threshold))
 }

@@ -270,4 +270,96 @@ func TestPromSweepPartialErrorCarryLedgerWhereVsCircuitOpenCarryAsInfra(t *testi
 			t.Fatalf("expected CarryAsInfra to carry all tuples, Why = %q", out.Why)
 		}
 	})
+
+	t.Run("explicit HEALTH_PROMETHEUS_QUERY_URL and URLExplicit respect tripped circuit breaker", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			override string
+			cfg      HTTPContentConfig
+			optional bool
+		}{
+			{
+				name:     "HEALTH_PROMETHEUS_QUERY_URL optional",
+				override: "http://127.0.0.1:9999/api/v1/query",
+				optional: true,
+			},
+			{
+				name:     "HEALTH_PROMETHEUS_QUERY_URL required",
+				override: "http://127.0.0.1:9999/api/v1/query",
+				optional: false,
+			},
+			{
+				name:     "URLExplicit optional",
+				cfg:      HTTPContentConfig{URL: "http://127.0.0.1:9999/-/healthy", URLExplicit: true},
+				optional: true,
+			},
+			{
+				name:     "URLExplicit required",
+				cfg:      HTTPContentConfig{URL: "http://127.0.0.1:9999/-/healthy", URLExplicit: true},
+				optional: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var calls atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					calls.Add(1)
+				}))
+				defer srv.Close()
+
+				if tc.override != "" {
+					t.Setenv("HEALTH_PROMETHEUS_QUERY_URL", srv.URL+"/api/v1/query")
+				} else {
+					t.Setenv("HEALTH_PROMETHEUS_QUERY_URL", "")
+					tc.cfg.URL = srv.URL + "/-/healthy"
+				}
+				d := NewDeps("test", nil, nil, nil, Config{
+					Timeouts:    TimeoutsConfig{Check: 2 * time.Second},
+					HTTPContent: tc.cfg,
+				})
+				d.HTTPClient = srv.Client()
+
+				sctx := WithSweepSnapshot(t.Context(), d)
+				s := sweepSnap(sctx)
+				s.promMu.Lock()
+				s.promOpen = true
+				s.promMu.Unlock()
+
+				ledger := seedTestLedger(g)
+				var rep SweepReport
+				res := PromSweep(sctx, d, PromSweepOpts{
+					Queries: []PromSweepQuery{{Name: "q1", Query: "up", Optional: tc.optional}},
+					Report:  &rep,
+					Ledger:  &ledger,
+				})
+				if !res.CircuitOpen || !res.Skipped() || !res.Degraded() || res.OK() || res.Err == nil {
+					t.Fatalf("expected CircuitOpen=true Skipped=true Degraded=true OK=false Err!=nil, got %+v", res)
+				}
+				if calls.Load() != 0 {
+					t.Fatalf("expected 0 HTTP dials when circuit open, got %d", calls.Load())
+				}
+				out := rep.Result(&ledger, g.DeleteLabelValues, "issues: ", ", ")
+				if out.Infra == nil || out.Pass {
+					t.Fatalf("expected Infra!=nil and Pass=false, got %+v", out)
+				}
+			})
+		}
+	})
+
+	t.Run("Degraded semantics distinguish unconfigured from circuit-open and query error", func(t *testing.T) {
+		if (PromSweepResult{Unconfigured: true, Err: fmt.Errorf("ignored")}).Degraded() {
+			t.Fatal("Degraded must be strictly false when Unconfigured")
+		}
+		if (PromSweepResult{Unconfigured: true, CircuitOpen: true}).Degraded() {
+			t.Fatal("Degraded must be strictly false when Unconfigured even if CircuitOpen")
+		}
+		if !(PromSweepResult{CircuitOpen: true}).Degraded() {
+			t.Fatal("Degraded must be true when CircuitOpen")
+		}
+		if !(PromSweepResult{Err: fmt.Errorf("boom")}).Degraded() {
+			t.Fatal("Degraded must be true when Err != nil")
+		}
+		if (PromSweepResult{}).Degraded() {
+			t.Fatal("Degraded must be false on clean success")
+		}
+	})
 }

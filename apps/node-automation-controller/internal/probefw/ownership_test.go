@@ -97,6 +97,15 @@ func TestReadyByOwnerAndSiblings(t *testing.T) {
 	if got := ReadySiblings(byOwner, &pods[5]); got != 0 {
 		t.Fatalf("ReadySiblings(unowned) = %d, want 0", got)
 	}
+	// A terminating pod that still carries Ready=True is NOT in byOwner,
+	// so it must not self-discount or produce -1.
+	if got := ReadySiblings(byOwner, &pods[3]); got != 2 {
+		t.Fatalf("ReadySiblings(terminating ready a4) = %d, want 2", got)
+	}
+	soloTerminating := censusPod("solo-term", corev1.PodRunning, true, true, types.UID("empty-owner"))
+	if got := ReadySiblings(byOwner, soloTerminating); got != 0 {
+		t.Fatalf("ReadySiblings(solo terminating ready) = %d, want 0", got)
+	}
 }
 
 func TestOwnerGone(t *testing.T) {

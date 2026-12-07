@@ -73,6 +73,13 @@ func (r PromSweepResult) Skipped() bool {
 	return r.Unconfigured || r.CircuitOpen
 }
 
+// Degraded reports whether Prometheus was configured for this sweep but
+// could not be queried cleanly (circuit open or required query failure).
+// Strictly false when Unconfigured.
+func (r PromSweepResult) Degraded() bool {
+	return !r.Unconfigured && (r.CircuitOpen || r.Err != nil)
+}
+
 // At returns the query result at index i (zero value if out of bounds).
 func (r PromSweepResult) At(i int) PromQueryResult {
 	if i < 0 || i >= len(r.Results) {
@@ -187,16 +194,39 @@ func PromSweep(ctx context.Context, d *Deps, opts PromSweepOpts) PromSweepResult
 		}
 	}
 
+	circuitTripped := false
+	for i := range results {
+		if errors.Is(results[i].Err, errPromCircuitOpen) {
+			circuitTripped = true
+			break
+		}
+	}
+	if !circuitTripped && sweepSnap(ctx).promCircuitOpen() {
+		circuitTripped = true
+	}
+
 	joined := errors.Join(reqErrs...)
 	if joined != nil {
 		reason := cmp.Or(opts.QueryErrorReason, "prometheus unavailable")
 		carryWithInfra(opts.Report, opts.Ledger, reason, opts.CarryPred, joined)
 		return PromSweepResult{
-			Endpoint: ep,
-			Partial:  anySucceeded,
-			Err:      joined,
-			Results:  results,
-			byName:   byName,
+			Endpoint:    ep,
+			CircuitOpen: circuitTripped,
+			Partial:     anySucceeded,
+			Err:         joined,
+			Results:     results,
+			byName:      byName,
+		}
+	}
+	if circuitTripped {
+		reason := cmp.Or(opts.CircuitOpenReason, "prometheus circuit open")
+		carryWithInfra(opts.Report, opts.Ledger, reason, opts.CarryPred, errPromCircuitOpen)
+		return PromSweepResult{
+			Endpoint:    ep,
+			CircuitOpen: true,
+			Err:         errPromCircuitOpen,
+			Results:     results,
+			byName:      byName,
 		}
 	}
 
