@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -32,6 +33,8 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nethealth"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nodereporter"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/rebootexec"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/selffence"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/sweeper"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -607,6 +610,43 @@ func (w *wiring) descriptors() []Descriptor {
 					cfg.StatFSFn = func(string) (float64, error) { return ratio, nil }
 				}
 				return subsOf(kinedb.New(cfg, w.reg))
+			},
+		},
+		// rebootexec: P13 host-side coordinated reboot executor (opt-in).
+		{
+			Name:    "rebootexec",
+			EnvFlag: envnames.EnvRebootExecEnabled,
+			Default: envx.ModeOff,
+			Needs:   Needs{Kube: true, NodeName: true},
+			Build: func(w *wiring, cs kubernetes.Interface) ([]agent.Subsystem, error) {
+				return std(w, rebootexec.EnvDeps{
+					Deps:   w.Deps,
+					Client: cs,
+					Coord:  w.coordOnce(cs),
+				}, rebootexec.ConfigFromEnv, rebootexec.New)
+			},
+		},
+		// selffence: P15 lightweight peer-consensus self-fencing (opt-in, worker nodes only).
+		{
+			Name:    "selffence",
+			EnvFlag: envnames.EnvSelfFenceEnabled,
+			Default: envx.ModeOff,
+			Needs:   Needs{NodeName: true},
+			Build: func(w *wiring, _ kubernetes.Interface) ([]agent.Subsystem, error) {
+				if controllerhygiene.ShouldRun(w.HostRoot) {
+					return nil, errors.New("selffence strictly forbidden on control-plane hosts")
+				}
+				cs, coord := w.optionalKubeCoord()
+				var clientFn func() (kubernetes.Interface, error)
+				if !w.standalone && cs == nil && w.NodeName != "" {
+					clientFn = w.csOnce
+				}
+				return std(w, selffence.EnvDeps{
+					Deps:         w.Deps,
+					Client:       cs,
+					Coord:        coord,
+					KubeClientFn: clientFn,
+				}, selffence.ConfigFromEnv, selffence.New)
 			},
 		},
 	}

@@ -113,6 +113,10 @@ type sharedState struct {
 	// a successful disk write clears the entry so a stale RAM
 	// value can never shadow newer disk state.
 	ramEpochs map[string]int64
+	// rebootNonces is the in-RAM mirror of executed reboot request
+	// nonces so ENOSPC/EROFS cannot permit duplicate nonce execution
+	// within the same process.
+	rebootNonces map[string]bool
 }
 
 // New returns a Store for dir/logFile. now and log may be nil. The

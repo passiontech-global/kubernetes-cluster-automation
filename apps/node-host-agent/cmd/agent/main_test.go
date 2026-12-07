@@ -252,6 +252,8 @@ func disableAllSubsystems(t *testing.T) {
 		envnames.EnvEnableHostconfig,
 		envnames.EnvEnableHubsync,
 		envnames.EnvEnableJanitor,
+		envnames.EnvRebootExecEnabled,
+		envnames.EnvSelfFenceEnabled,
 	} {
 		t.Setenv(k, "false")
 	}

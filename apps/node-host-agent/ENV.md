@@ -10,8 +10,8 @@ contract); call sites — `envx.*`/`envx.*Knob` declarations,
 bespoke `{Name: ...}` knob rows and `os.Getenv`/`getenv`
 calls in non-test `*.go` files — reference the const. The tables
 below group knobs by the package(s) referencing them, listing the
-source location of every reference in that package (291 knobs
-referenced across 17 packages). The
+source location of every reference in that package (303 knobs
+referenced across 19 packages). The
 `NODE_HOST_AGENT_ENABLE_*` tri-state gates live in their own table:
 they come from the `Descriptor` registry, not a `config_env.go`.
 
@@ -37,6 +37,8 @@ subsystem has no env gate.
 | `NODE_HOST_AGENT_ENABLE_HOSTCONFIG` | hostconfig | `auto` |
 | `NODE_HOST_AGENT_ENABLE_HUBSYNC` | hubsync | `on` |
 | `NODE_HOST_AGENT_ENABLE_KINEDB` | kinedb | `auto` |
+| `NODE_HOST_AGENT_REBOOT_EXEC_ENABLED` | rebootexec | `off` |
+| `NODE_HOST_AGENT_SELF_FENCE_ENABLED` | selffence | `off` |
 | `NODE_HOST_AGENT_ENABLE_FEEDER` | — | — |
 
 ## Knobs by package
@@ -47,9 +49,11 @@ subsystem has no env gate.
 - `NODE_HOST_AGENT_HUBSYNC_LOCAL_BINARY` — `localbin.go:20`
 - `NODE_HOST_AGENT_PPROF_BIND_ADDRESS` — `main.go:328`
 - `NODE_HOST_AGENT_PROC_ROOT` — `main.go:241`
+- `NODE_HOST_AGENT_REBOOT_EXEC_ENABLED` — `wiring.go:617`
 - `NODE_HOST_AGENT_REQUEST_TIMEOUT` — `main.go:97`
+- `NODE_HOST_AGENT_SELF_FENCE_ENABLED` — `wiring.go:631`
 - `NODE_HOST_AGENT_STANDALONE` — `main.go:163`
-- `NODE_HOST_AGENT_TEXTFILE_INTERVAL` — `wiring.go:430`
+- `NODE_HOST_AGENT_TEXTFILE_INTERVAL` — `wiring.go:432`
 
 ### `internal/ops/nebulasign`
 
@@ -285,6 +289,24 @@ subsystem has no env gate.
 - `NODE_HOST_AGENT_REPORTER_INTERVAL` — `config_env.go:38`
 - `NODE_HOST_AGENT_SPOT_IMDS_ENABLED` — `config_env.go:41`
 - `NODE_HOST_AGENT_SPOT_IMDS_PROVIDER` — `config_env.go:42`
+
+### `internal/subsystem/rebootexec`
+
+- `NODE_HOST_AGENT_REBOOT_EXEC_ALLOW_CP` — `config_env.go:31`
+- `NODE_HOST_AGENT_REBOOT_EXEC_DRY_RUN` — `config_env.go:32`
+- `NODE_HOST_AGENT_REBOOT_EXEC_ENABLED` — `config_env.go:30`
+- `NODE_HOST_AGENT_REBOOT_EXEC_INTERVAL` — `config_env.go:33`
+
+### `internal/subsystem/selffence`
+
+- `NODE_HOST_AGENT_SELF_FENCE_DRY_RUN` — `config_env.go:39`
+- `NODE_HOST_AGENT_SELF_FENCE_ENABLED` — `config_env.go:35`
+- `NODE_HOST_AGENT_SELF_FENCE_GRACE_PERIOD` — `config_env.go:42`
+- `NODE_HOST_AGENT_SELF_FENCE_INTERVAL` — `config_env.go:40`
+- `NODE_HOST_AGENT_SELF_FENCE_LISTEN_ADDR` — `config_env.go:36`
+- `NODE_HOST_AGENT_SELF_FENCE_LOSS_THRESHOLD` — `config_env.go:41`
+- `NODE_HOST_AGENT_SELF_FENCE_PEERS` — `config_env.go:38`
+- `NODE_HOST_AGENT_SELF_FENCE_TOKEN` — `config_env.go:37`
 
 ### `internal/subsystem/sweeper`
 
