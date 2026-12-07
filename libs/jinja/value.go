@@ -220,10 +220,3 @@ func IsNilOrUndef(v any) bool {
 	_, u := v.(Undefined)
 	return u
 }
-
-// seqLen reports whether v is a list-like sequence (*List, []any,
-// []string) and its length, without boxing []string to []any.
-func seqLen(v any) (int, bool) {
-	sv, ok := asSeq(v)
-	return sv.len(), ok
-}

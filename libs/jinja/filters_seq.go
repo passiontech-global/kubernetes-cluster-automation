@@ -735,12 +735,21 @@ func filterMinMax(v any, name string, wantMax bool) (any, error) {
 		return Undefined{name}, nil
 	}
 	best := l[0]
+	var totalSteps int
 	for _, it := range l[1:] {
+		var (
+			less bool
+			err  error
+		)
 		if wantMax {
-			if minMaxLess(best, it) {
-				best = it
-			}
-		} else if minMaxLess(it, best) {
+			less, err = minMaxLess(best, it, &totalSteps)
+		} else {
+			less, err = minMaxLess(it, best, &totalSteps)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		if less {
 			best = it
 		}
 	}

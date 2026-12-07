@@ -38,13 +38,13 @@ func filterSort(v any, args []any, kw map[string]any) (any, error) {
 		elem any
 	}
 	pairs := make([]keyed, len(rawItems))
+	var totalSteps int
 	for i, el := range rawItems {
 		k, err := sortKeyOf(el, attribute, caseSensitive)
 		if err != nil {
 			return nil, err
 		}
-		var itemSteps int
-		sk, err := newSortKeyAt(k, caseSensitive, 0, &itemSteps)
+		sk, err := newSortKeyAt(k, caseSensitive, 0, &totalSteps)
 		if err != nil {
 			return nil, err
 		}

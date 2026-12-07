@@ -91,59 +91,15 @@ func pyFormat(format string, args []any) (string, error) {
 			if !validFmtSpec(spec, true) {
 				return "", fmt.Errorf("format: unsupported %%%s%c spec", spec, conv)
 			}
-			if u, ok := asUint64(a); ok {
-				if spec == "" {
-					var buf [24]byte
-					b.Write(strconv.AppendUint(buf[:0], u, 10))
-				} else {
-					fmt.Fprintf(&b, "%"+safeFmtSpec(spec)+"d", u)
-				}
-			} else if iv, ok := ToInt(a); ok {
-				if spec == "" {
-					var buf [24]byte
-					b.Write(strconv.AppendInt(buf[:0], iv, 10))
-				} else {
-					fmt.Fprintf(&b, "%"+safeFmtSpec(spec)+"d", iv)
-				}
-			} else {
-				return "", fmt.Errorf("format: %%%sd arg %v is not a number", spec, a)
+			if err := writePyInt(&b, a, spec, 'd'); err != nil {
+				return "", err
 			}
 		case 'x', 'X':
 			if !validFmtSpec(spec, true) {
 				return "", fmt.Errorf("format: unsupported %%%s%c spec", spec, conv)
 			}
-			if u, ok := asUint64(a); ok {
-				if spec == "" {
-					var buf [24]byte
-					hex := strconv.AppendUint(buf[:0], u, 16)
-					if conv == 'X' {
-						for idx, ch := range hex {
-							if ch >= 'a' && ch <= 'f' {
-								hex[idx] = ch - ('a' - 'A')
-							}
-						}
-					}
-					b.Write(hex)
-				} else {
-					fmt.Fprintf(&b, "%"+safeFmtSpec(spec)+string(conv), u)
-				}
-			} else if iv, ok := ToInt(a); ok {
-				if spec == "" {
-					var buf [24]byte
-					hex := strconv.AppendInt(buf[:0], iv, 16)
-					if conv == 'X' {
-						for idx, ch := range hex {
-							if ch >= 'a' && ch <= 'f' {
-								hex[idx] = ch - ('a' - 'A')
-							}
-						}
-					}
-					b.Write(hex)
-				} else {
-					fmt.Fprintf(&b, "%"+safeFmtSpec(spec)+string(conv), iv)
-				}
-			} else {
-				return "", fmt.Errorf("format: %%%s%c arg %v is not a number", spec, conv, a)
+			if err := writePyInt(&b, a, spec, conv); err != nil {
+				return "", err
 			}
 		case 'f', 'F', 'e', 'E', 'g', 'G':
 			fv, ok := toFloat(a)
@@ -226,6 +182,133 @@ func pyFormat(format string, args []any) (string, error) {
 		return "", fmt.Errorf("format: not all arguments converted (%d given)", len(args))
 	}
 	return b.String(), nil
+}
+
+// writePyInt formats a %d/%x/%X integer conversion using Python's printf
+// rules: zero with .0 precision still emits "0", # always emits 0x/0X even
+// for zero, and the 0 pad flag pads width with zeros even when precision is
+// present (unless '-' left-align is set).
+func writePyInt(b *strings.Builder, a any, spec string, conv byte) error {
+	var neg bool
+	var mag uint64
+	if u, ok := asUint64(a); ok {
+		mag = u
+	} else if iv, ok := ToInt(a); ok {
+		if iv < 0 {
+			neg = true
+			mag = uint64(-iv)
+		} else {
+			mag = uint64(iv)
+		}
+	} else {
+		return fmt.Errorf("format: %%%s%c arg %v is not a number", spec, conv, a)
+	}
+
+	base := 10
+	if conv == 'x' || conv == 'X' {
+		base = 16
+	}
+	var buf [24]byte
+	digits := strconv.AppendUint(buf[:0], mag, base)
+	if conv == 'X' {
+		for idx, ch := range digits {
+			if ch >= 'a' && ch <= 'f' {
+				digits[idx] = ch - ('a' - 'A')
+			}
+		}
+	}
+
+	if spec == "" {
+		if neg {
+			b.WriteByte('-')
+		}
+		b.Write(digits)
+		return nil
+	}
+
+	var leftAlign, plus, space, alt, zeroPad bool
+	for i := 0; i < len(spec) && isFlagByte(spec[i]); i++ {
+		switch spec[i] {
+		case '-':
+			leftAlign = true
+		case '+':
+			plus = true
+		case ' ':
+			space = true
+		case '#':
+			alt = true
+		case '0':
+			zeroPad = true
+		}
+	}
+	if leftAlign {
+		zeroPad = false
+	}
+
+	width := specWidth(spec)
+	prec := 0
+	if precDigits, hasPrec := specPrecDigits(spec); hasPrec {
+		prec = clampSpecNum(precDigits)
+	}
+	precZeros := max(0, prec-len(digits))
+
+	var sign byte
+	switch {
+	case neg:
+		sign = '-'
+	case plus:
+		sign = '+'
+	case space:
+		sign = ' '
+	}
+
+	altPrefix := ""
+	if alt {
+		switch conv {
+		case 'x':
+			altPrefix = "0x"
+		case 'X':
+			altPrefix = "0X"
+		}
+	}
+
+	coreLen := len(altPrefix) + precZeros + len(digits)
+	if sign != 0 {
+		coreLen++
+	}
+	widthPad := max(0, width-coreLen)
+
+	writePrefix := func() {
+		if sign != 0 {
+			b.WriteByte(sign)
+		}
+		if altPrefix != "" {
+			b.WriteString(altPrefix)
+		}
+	}
+	writeRepeated := func(ch byte, n int) {
+		for range n {
+			b.WriteByte(ch)
+		}
+	}
+
+	switch {
+	case leftAlign:
+		writePrefix()
+		writeRepeated('0', precZeros)
+		b.Write(digits)
+		writeRepeated(' ', widthPad)
+	case zeroPad:
+		writePrefix()
+		writeRepeated('0', widthPad+precZeros)
+		b.Write(digits)
+	default:
+		writeRepeated(' ', widthPad)
+		writePrefix()
+		writeRepeated('0', precZeros)
+		b.Write(digits)
+	}
+	return nil
 }
 
 // pyRepr renders v in Python repr() style — strings are single-quoted

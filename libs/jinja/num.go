@@ -600,27 +600,31 @@ func rangeLookup(r intRange, v any) (idx int, found bool, handled bool) {
 // minMaxLess is the min/max comparator: NaN never beats any value,
 // numbers compare numerically, mixed types order deterministically by
 // sortKey rank (avoiding intransitive numeric/lexicographic cycles),
-// and sequences compare element-wise.
-func minMaxLess(a, b any) bool {
+// and sequences compare element-wise under a shared step budget.
+func minMaxLess(a, b any, steps *int) (bool, error) {
 	if isNaNValue(a) || isNaNValue(b) {
-		return false
+		return false, nil
 	}
 	if isNum(a) && isNum(b) {
 		if c, ok := numCmp(a, b); ok {
-			return c < 0
+			return c < 0, nil
 		}
-		return false
+		return false, nil
 	}
 	ra, rb := sortKeyRank(a), sortKeyRank(b)
 	if ra != rb {
-		return cmp.Compare(ra, rb) < 0
+		return cmp.Compare(ra, rb) < 0, nil
 	}
 	if ra == 2 {
-		ka, errA := newSortKeyAt(a, true, 0, new(int))
-		kb, errB := newSortKeyAt(b, true, 0, new(int))
-		if errA == nil && errB == nil {
-			return sortKeyCompare(ka, kb) < 0
+		ka, err := newSortKeyAt(a, true, 0, steps)
+		if err != nil {
+			return false, err
 		}
+		kb, err := newSortKeyAt(b, true, 0, steps)
+		if err != nil {
+			return false, err
+		}
+		return sortKeyCompare(ka, kb) < 0, nil
 	}
-	return Stringify(a) < Stringify(b)
+	return Stringify(a) < Stringify(b), nil
 }
