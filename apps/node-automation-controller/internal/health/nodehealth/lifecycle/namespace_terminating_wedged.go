@@ -10,6 +10,7 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -87,6 +88,10 @@ func (p *namespaceTerminatingWedgedCheck) Run(ctx context.Context) probefw.Resul
 	log := logf.FromContext(ctx)
 	now := p.Now()
 	p.emptyScanCooldown.PruneExpired(now, nsFinalizerEmptyScanCooldown)
+	if p.Policy != nil {
+		ctx = heal.WithPolicy(ctx, p.Policy)
+	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameNamespaceWedged)
 	nss, err := p.AllNamespaces(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list namespaces: %w", err)}
@@ -99,9 +104,13 @@ func (p *namespaceTerminatingWedgedCheck) Run(ctx context.Context) probefw.Resul
 			now.Sub(ns.DeletionTimestamp.Time) < nsTerminatingMinAge {
 			continue
 		}
+		stuckDomains := p.nsFinalizerSweep(ctx, log, ns, now, &discCache)
+		diag := nsStuckDiagnostic(ns, now)
+		if orphaned := p.attributeOrphanedOperators(ctx, log, ns, stuckDomains); len(orphaned) > 0 {
+			diag += " orphaned_operator=" + strings.Join(orphaned, ",")
+		}
 		rep.Emit(namespaceTerminatingWedgedGauge, ns.Name,
-			[]string{ns.Name}, nsStuckDiagnostic(ns, now))
-		p.nsFinalizerSweep(ctx, log, ns, now, &discCache)
+			[]string{ns.Name}, diag)
 	}
 	return rep.Result(&p.emitted, namespaceTerminatingWedgedGauge.DeleteLabelValues,
 		"namespaces wedged Terminating >"+nsTerminatingMinAge.String()+": ", " | ")
@@ -207,16 +216,16 @@ type nsDiscoveryCache struct {
 // per namespace; a discovery failure skips the sweep (detection
 // already FAILed the check).
 func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
-	log logr.Logger, ns *corev1.Namespace, now time.Time, discCache *nsDiscoveryCache) {
+	log logr.Logger, ns *corev1.Namespace, now time.Time, discCache *nsDiscoveryCache) []string {
 
 	if p.Dyn == nil || ns == nil {
-		return
+		return nil
 	}
 	nsName := ns.Name
 	ck := probefw.SelfHealKey(CheckNameNamespaceWedged, "finalsweep/"+nsName)
 	if p.Heals.CooledDown(ck, nsFinalizerSweepCooldown, now) ||
 		p.emptyScanCooldown.CooledDown(nsName, nsFinalizerEmptyScanCooldown, now) {
-		return
+		return nil
 	}
 	// Finalizer stripping is a live-object mutation — it rides the
 	// same maintenance mutex + heal budget every destructive sweep
@@ -224,10 +233,10 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: ck, Cooldown: nsFinalizerSweepCooldown, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
-		return
+		return nil
 	}
 	if !proceed {
-		return
+		return nil
 	}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameNamespaceWedged)
 	if discCache == nil {
@@ -253,7 +262,7 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 			p.RefundGrant(ctx, now)
 			log.Info("WARN: namespace finalizer sweep — discovery failed, skipping",
 				"namespace", nsName, "error", err)
-			return
+			return nil
 		}
 		if firstLoad {
 			p.IncError(ctx)
@@ -270,6 +279,7 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 	// a spent token, not a free retry.
 	attempted := false
 	hadListErr := false
+	stuckDomainSet := map[string]bool{}
 	for _, rl := range lists {
 		if rl == nil {
 			continue
@@ -332,6 +342,14 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 					attempted = true
 				}
 				if !didStrip {
+					for _, fin := range obj.GetFinalizers() {
+						if d, ok := finalizerDomain(fin); ok && !isCoreFinalizerDomain(d) {
+							stuckDomainSet[d] = true
+						}
+					}
+					if gv.Group != "" {
+						stuckDomainSet[gv.Group] = true
+					}
 					continue
 				}
 				stripped++
@@ -339,7 +357,7 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 					p.Heals.Stamp(ck, now)
 					log.Info("namespace finalizer sweep — strip cap reached",
 						"namespace", nsName, "stripped", stripped)
-					return
+					return slices.Sorted(maps.Keys(stuckDomainSet))
 				}
 			}
 		}
@@ -361,6 +379,7 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 			p.emptyScanCooldown.Stamp(nsName, now)
 		}
 	}
+	return slices.Sorted(maps.Keys(stuckDomainSet))
 }
 
 type nsConditionHint struct {
