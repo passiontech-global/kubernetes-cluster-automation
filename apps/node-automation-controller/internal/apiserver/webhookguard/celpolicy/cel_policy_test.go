@@ -1761,8 +1761,8 @@ func TestListCELErrorEventsSinglePass(t *testing.T) {
 	cs.PrependReactor("list", "events", func(act ktesting.Action) (bool, runtime.Object, error) {
 		if la, ok := act.(ktesting.ListAction); ok {
 			listCalls++
-			if fs := la.GetListRestrictions().Fields.String(); fs != "" {
-				t.Fatalf("expected single cluster-wide list without FieldSelector, got %q", fs)
+			if fs := la.GetListRestrictions().Fields.String(); fs != "type=Warning" {
+				t.Fatalf("expected single list with FieldSelector type=Warning, got %q", fs)
 			}
 		}
 		return false, nil, nil

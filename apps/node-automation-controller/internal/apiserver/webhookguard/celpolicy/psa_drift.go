@@ -96,6 +96,7 @@ func (s *Sweeper) sweepPSADrift(ctx context.Context, snap *guardstate.Snapshot) 
 	case g.Census != nil:
 		pods, err := g.Census.Pods(ctx, g.CS)
 		if err != nil {
+			clear(summaries)
 			s.carryPSADriftAll()
 			if !apierrors.IsForbidden(err) {
 				listErr = fmt.Errorf("list running pods for PSA drift audit: %w", err)
@@ -119,6 +120,7 @@ func (s *Sweeper) sweepPSADrift(ctx context.Context, snap *guardstate.Snapshot) 
 				return nil
 			})
 			if err != nil {
+				delete(summaries, nsName)
 				s.carryPSADriftNamespace(nsName)
 				if !apierrors.IsForbidden(err) && !apierrors.IsNotFound(err) && listErr == nil {
 					listErr = fmt.Errorf("list running pods in PSA namespace %s: %w", nsName, err)
@@ -137,6 +139,7 @@ func (s *Sweeper) sweepPSADrift(ctx context.Context, snap *guardstate.Snapshot) 
 			return nil
 		})
 		if err != nil {
+			clear(summaries)
 			s.carryPSADriftAll()
 			if !apierrors.IsForbidden(err) {
 				listErr = fmt.Errorf("list running pods for PSA drift audit: %w", err)
@@ -170,6 +173,7 @@ func (s *Sweeper) sweepPSADrift(ctx context.Context, snap *guardstate.Snapshot) 
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",
 				Kind:       "Namespace",
+				Namespace:  nsName,
 				Name:       nsName,
 				UID:        ns.UID,
 			},

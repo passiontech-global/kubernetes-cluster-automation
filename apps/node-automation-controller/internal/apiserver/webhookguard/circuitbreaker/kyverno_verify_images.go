@@ -292,6 +292,9 @@ func hasKyvernoCRDInSnapshot(snap *guardstate.Snapshot) bool {
 	if snap == nil {
 		return false
 	}
+	if snap.CRDErr != nil {
+		return true
+	}
 	for i := range snap.CRDs {
 		name := snap.CRDs[i].GetName()
 		if name == "clusterpolicies.kyverno.io" || name == "policies.kyverno.io" {

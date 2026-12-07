@@ -53,7 +53,11 @@ func (u *unblockHealer) stuckTerminatingNamespaces(ctx context.Context,
 			corpus.WriteByte('\n')
 		}
 		evs, err := kube.ListAll(ctx,
-			metav1.ListOptions{Limit: apiServiceListPageSize, ResourceVersion: "0"},
+			metav1.ListOptions{
+				FieldSelector:   "type=" + corev1.EventTypeWarning,
+				Limit:           apiServiceListPageSize,
+				ResourceVersion: "0",
+			},
 			kube.Events(g.cs, ns.Name))
 		if err != nil {
 			// Conditions-only corpus still carries

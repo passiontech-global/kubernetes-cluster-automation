@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -132,5 +133,58 @@ func TestM19SliceIdxForIPNoCrossFamilyFallback(t *testing.T) {
 	}
 	if got := sliceIdxForIP([]*discoveryv1.EndpointSlice{v4, v6}, "fd00::1"); got != 1 {
 		t.Fatalf("IPv6 into dual-stack slices = %d, want 1", got)
+	}
+}
+
+func TestH11EndpointModeRetainsSliceModeOnTransientRefreshError(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0).UTC()
+	var minorErr atomic.Bool
+	g := &apiServerEndpointGuard{
+		now: func() time.Time { return now },
+		serverMinorFn: func() (int, error) {
+			if minorErr.Load() {
+				return 0, errors.New("apiserver /version timeout")
+			}
+			return 33, nil
+		},
+	}
+	useSlice, err := g.endpointMode()
+	if err != nil || !useSlice {
+		t.Fatalf("initial endpointMode = (%v, %v), want (true, nil)", useSlice, err)
+	}
+	// Expire TTL and inject transient /version error -> must retain sliceMode=true.
+	now = now.Add(endpointModeRefreshTTL + time.Minute)
+	minorErr.Store(true)
+	useSlice, err = g.endpointMode()
+	if err == nil || !useSlice {
+		t.Fatalf("refreshed endpointMode on error = (%v, %v), want (true, err)", useSlice, err)
+	}
+}
+
+func TestM6RePersistsClearedQuarantineAnnotationsFromMemQuarantine(t *testing.T) {
+	// Reconciler wiped annotations from slice while wedged IP 10.0.0.1 is still
+	// absent from active endpoints and held in g.memQuarantine.
+	slice := kubeEndpointSlice([]string{"10.0.0.2", "10.0.0.3"})
+	cs := fake.NewSimpleClientset(slice)
+	dyn := testutil.NewDynamicClient()
+	fakeServerVersion(cs, "1", "33")
+
+	g := newEndpointGuard(cs, dyn, probeTable{
+		"10.0.0.1": {err: errors.New("still wedged")},
+		"10.0.0.2": apiHealthyProbe(500),
+		"10.0.0.3": apiHealthyProbe(500),
+	})
+	g.memQuarantine = map[string]bool{"10.0.0.1": true}
+	g.quarantineActive = true
+
+	if err := g.run(ctx); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	got, err := cs.DiscoveryV1().EndpointSlices(endpointGuardNS).Get(ctx, endpointGuardName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Annotations[endpointGuardAnno] != "10.0.0.1" {
+		t.Fatalf("expected quarantine annotation re-persisted, got %q", got.Annotations[endpointGuardAnno])
 	}
 }

@@ -559,3 +559,40 @@ func TestKyvernoVerifyImagesRestoreBypassesTrippedFluxPatchGate(t *testing.T) {
 		t.Fatalf("restore patch blocked by open FluxPatchGate: got %v", restored.Object)
 	}
 }
+
+func TestH13KyvernoVerifyImagesRestoresWhenCRDSnapshotErrored(t *testing.T) {
+	KyvernoVerifyImagesBroken.Reset()
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	polObj := kyvernoVerifyClusterPolicy(
+		"crd-err-restore", "Audit",
+		map[string]any{KyvernoBrokenAnno: "Enforce"},
+		"https://rekor.sigstore.dev", nil,
+	)
+	cs := fake.NewSimpleClientset()
+	dyn := kyvernoDynFake(polObj)
+	// CRD listing fails with 403 -> snap.CRDErr != nil, while Kyverno policies are readable.
+	dyn.PrependReactor("list", "customresourcedefinitions", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(
+			schema.GroupResource{Group: "apiextensions.k8s.io", Resource: "customresourcedefinitions"},
+			"", errors.New("forbidden"))
+	})
+
+	g, b := wgBreakerGuard(cs, &now)
+	g.Dyn = dyn
+	g.KyvernoVerifyImagesBreakerEnabled = false // breaker off; RestoreOnly must still restore
+	g.RekorOutageProbe = func(context.Context, []string) bool { return false }
+
+	for i := range RecoverConfirmSweeps {
+		now = now.Add(5 * time.Minute)
+		if err := b.Sweep(context.Background(), g.TakeSnapshot(context.Background())); err != nil {
+			t.Fatalf("sweep %d: %v", i+1, err)
+		}
+	}
+	restored, err := dyn.Resource(gvrKyvernoClusterPolicy).Get(context.Background(), "crd-err-restore", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restored.Object["spec"].(map[string]any)["validationFailureAction"] != "Enforce" {
+		t.Fatalf("expected policy restored despite snap.CRDErr != nil, got %v", restored.Object)
+	}
+}

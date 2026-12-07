@@ -10,7 +10,6 @@
 package postureaudit
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -60,12 +59,11 @@ func (s *Sweeper) auditReinvocationIfNeededOverlaps(
 		if s.eventCooldown.CooledDown(cdKey, postureEventCooldown, now) {
 			continue
 		}
-		eventNS := cmp.Or(e.SvcNS, metav1.NamespaceDefault)
 		note := fmt.Sprintf("MutatingWebhook %q (%s) has reinvocationPolicy=IfNeeded overlapping on (%s) with %s",
 			e.HookName, e.CfgName, m.SampleRule, strings.Join(m.Peers, ", "))
 		if err := k8sevents.EmitWarningEvent(ctx, g.CS, k8sevents.WarningEvent{
 			Name:      k8sevents.TruncatedEventName("webhook-reinvocation."+e.CfgName, cdKey, now),
-			Namespace: eventNS,
+			Namespace: metav1.NamespaceDefault,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "admissionregistration.k8s.io/v1",
 				Kind:       "MutatingWebhookConfiguration",

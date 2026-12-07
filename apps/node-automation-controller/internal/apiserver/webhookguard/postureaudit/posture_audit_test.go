@@ -21,6 +21,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
 func TestPostureAuditFlagsDeploymentAndDaemonSetRisksAndPrunes(t *testing.T) {
@@ -542,6 +543,7 @@ func TestPostureAuditReinvocationIfNeededOverlap(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(mwcA, mwcB, mwcDisjoint)
+	testutil.EmulateEventsV1Validation(cs)
 	g := &guardstate.Guard{CS: cs, Queue: "admission-webhook-guard", Now: func() time.Time { return now }}
 	var s Sweeper
 
@@ -559,7 +561,7 @@ func TestPostureAuditReinvocationIfNeededOverlap(t *testing.T) {
 	if n := ptestutil.CollectAndCount(metrics.WebhookPostureRisk); n != 2 {
 		t.Fatalf("expected exactly 2 overlap gauge series, got %d", n)
 	}
-	evs, _ := cs.EventsV1().Events("webhook-ns").List(ctx, metav1.ListOptions{})
+	evs, _ := cs.EventsV1().Events(metav1.NamespaceDefault).List(ctx, metav1.ListOptions{})
 	if len(evs.Items) != 2 || evs.Items[0].Reason != reinvocationOverlapEventReason {
 		t.Fatalf("expected 2 WebhookReinvocationOverlap events, got %+v", evs.Items)
 	}

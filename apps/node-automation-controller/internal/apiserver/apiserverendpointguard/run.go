@@ -22,7 +22,8 @@ func (g *apiServerEndpointGuard) run(ctx context.Context) error {
 
 	preferSlice, verr := g.endpointMode()
 	if verr != nil {
-		log.Error(verr, "k8s version undetectable — defaulting to corev1 Endpoints")
+		log.Error(verr, "k8s version undetectable — retaining endpoint mode",
+			"preferSlice", preferSlice)
 	}
 
 	epsList, err := g.kubernetesSlices(ctx)
@@ -98,6 +99,8 @@ func (g *apiServerEndpointGuard) run(ctx context.Context) error {
 	for _, ip := range activeIPs {
 		g.peerHighWater[ip] = true
 	}
+	persistedQuarantined := maps.Clone(quarantinedIPs)
+	persistedPorts := maps.Clone(quarantinedPorts)
 	for ip := range g.memQuarantine {
 		quarantinedIPs[ip] = true
 	}
@@ -121,6 +124,15 @@ func (g *apiServerEndpointGuard) run(ctx context.Context) error {
 			mergedPorts[ip] = port
 			if quarantinedIPs[ip] {
 				effectiveQuarantinedPorts[ip] = port
+			}
+		}
+	}
+	annoDirty := !maps.Equal(persistedQuarantined, quarantinedIPs)
+	if !annoDirty {
+		for ip := range quarantinedIPs {
+			if persistedPorts[ip] != effectiveQuarantinedPorts[ip] {
+				annoDirty = true
+				break
 			}
 		}
 	}
@@ -172,7 +184,7 @@ func (g *apiServerEndpointGuard) run(ctx context.Context) error {
 	}
 
 	if len(toRemove) == 0 && len(toAdd) == 0 && len(toExpire) == 0 &&
-		!slices.Contains(sliceDirty, true) {
+		!slices.Contains(sliceDirty, true) && !annoDirty {
 		log.Info("sweep done", "backends", len(allIPs), "healthyActive", healthyActive,
 			"quarantined", len(quarantinedIPs))
 		return nil

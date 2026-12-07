@@ -12,6 +12,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
 func TestPSALabelDriftAuditDetectsViolationsAndPrunes(t *testing.T) {
@@ -88,6 +89,7 @@ func TestPSALabelDriftAuditDetectsViolationsAndPrunes(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(nsBaseline, nsRestricted, nsPriv, podPriv, podHostNet, podBaseOK, podNoNonRoot, podRestOK, podDone)
+	testutil.EmulateEventsV1Validation(cs)
 	s, g, _ := newTestSweeperAndGuard(t, cs)
 	g.Dyn = nil
 	g.Now = func() time.Time { return now }
