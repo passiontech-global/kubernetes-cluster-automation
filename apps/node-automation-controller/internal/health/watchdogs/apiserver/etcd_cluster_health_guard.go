@@ -30,6 +30,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
@@ -53,20 +54,28 @@ const (
 	etcdEventReason              = "EtcdClusterIssue"
 	etcdEventNamespace           = "kube-system"
 
-	etcdReasonDBQuotaWarn  = "db_quota_warn"
-	etcdReasonDBQuotaCrit  = "db_quota_critical"
-	etcdReasonDBFragHigh   = "db_fragmentation_high"
-	etcdReasonWALFsyncSlow = "wal_fsync_slow"
-	etcdReasonLeaderChurn  = "leader_churn"
-	etcdReasonLearnerStuck = "learner_stuck"
-	etcdReasonCorrupt      = "corrupt"
-	etcdDBTotalSizeQuery   = `etcd_mvcc_db_total_size_in_bytes`
-	etcdDBInUseSizeQuery   = `etcd_mvcc_db_total_size_in_use_in_bytes`
-	etcdQuotaBackendQuery  = `etcd_server_quota_backend_bytes`
-	etcdWALFsyncP99Query   = `histogram_quantile(0.99, sum by (le, cluster, etcd_cluster, member, etcd_member, instance, job, namespace) (rate(etcd_disk_wal_fsync_duration_seconds_bucket[5m])))`
-	etcdLeaderChanges15mQ  = `sum by (cluster, etcd_cluster, member, etcd_member, instance, job, namespace) (increase(etcd_server_leader_changes_seen_total[15m]))`
-	etcdIsLearnerQuery     = `etcd_server_is_learner`
-	etcdCorruptAlarmQuery  = `etcd_server_has_alarm{alarm="CORRUPT"}`
+	etcdReasonDBQuotaWarn     = "db_quota_warn"
+	etcdReasonDBQuotaCrit     = "db_quota_critical"
+	etcdReasonDBFragHigh      = "db_fragmentation_high"
+	etcdReasonWALFsyncSlow    = "wal_fsync_slow"
+	etcdReasonLeaderChurn     = "leader_churn"
+	etcdReasonLearnerStuck    = "learner_stuck"
+	etcdReasonCorrupt         = "corrupt"
+	etcdReasonNoLeader        = "no_leader"
+	etcdReasonQuorumLost      = "quorum_lost"
+	etcdCPFreezeLeaderReason  = "etcd_no_leader"
+	etcdCPFreezeQuorumReason  = "etcd_quorum_lost"
+	etcdCPFreezeCorruptReason = "etcd_corrupt"
+	etcdCPFreezeTTL           = 15 * time.Minute
+	etcdDBTotalSizeQuery      = `etcd_mvcc_db_total_size_in_bytes`
+	etcdDBInUseSizeQuery      = `etcd_mvcc_db_total_size_in_use_in_bytes`
+	etcdQuotaBackendQuery     = `etcd_server_quota_backend_bytes`
+	etcdWALFsyncP99Query      = `histogram_quantile(0.99, sum by (le, cluster, etcd_cluster, member, etcd_member, instance, job, namespace) (rate(etcd_disk_wal_fsync_duration_seconds_bucket[5m])))`
+	etcdLeaderChanges15mQ     = `sum by (cluster, etcd_cluster, member, etcd_member, instance, job, namespace) (increase(etcd_server_leader_changes_seen_total[15m]))`
+	etcdIsLearnerQuery        = `etcd_server_is_learner`
+	etcdCorruptAlarmQuery     = `etcd_server_has_alarm{alarm="CORRUPT"}`
+	etcdHasLeaderZeroQuery    = `etcd_server_has_leader == 0`
+	etcdUpSumQuery            = `sum(up{job=~".*etcd.*"})`
 )
 
 var etcdClusterIssueGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -86,6 +95,7 @@ type etcdClusterHealthGuardCheck struct {
 	eventCooldown      state.CooldownSet
 	etcdAbsentAt       time.Time
 	etcdAbsentEndpoint string
+	maxSeenUpMembers   int
 }
 
 // NewEtcdClusterHealthGuardCheck constructs the etcd-cluster-health-guard check.
@@ -148,6 +158,23 @@ func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 		len(c.emitted.Last()) == 0 &&
 		!c.hasEtcdPods(ctx)
 
+	nodes, nodesErr := c.AllNodes(ctx)
+	cpNodes := 0
+	if nodesErr == nil {
+		for i := range nodes {
+			if kube.IsControlPlane(&nodes[i]) && !kube.IsVirtualNode(&nodes[i]) {
+				cpNodes++
+			}
+		}
+	}
+
+	policy := heal.ResolvePolicy(ctx, c.Policy)
+	var promSw promq.Sample
+	_ = promSw
+	promDegraded := false
+	corruptFound := false
+	corruptQueryClean := kineSkip
+
 	if !kineSkip {
 		sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
 			Queries: []probefw.PromSweepQuery{
@@ -162,9 +189,10 @@ func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 			Report: &rep,
 			Ledger: &c.emitted,
 		})
+		promDegraded = sw.Degraded()
 		if !sw.OK() {
 			c.etcdAbsentAt = time.Time{}
-			log.V(1).Info("etcd-cluster-health-guard skipped: prometheus unavailable", "error", sw.Err)
+			log.V(1).Info("etcd-cluster-health-guard skipped: prometheus unavailable", "error", sw.Err, "degraded", promDegraded)
 		} else {
 			totSamples := sw.At(0).Samples
 			useSamples := sw.At(1).Samples
@@ -182,12 +210,6 @@ func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 					allClean = false
 					break
 				}
-			}
-			if hasAnySamples {
-				c.etcdAbsentAt = time.Time{}
-			} else if allClean && endpErr == nil && !c.hasEtcdPods(ctx) {
-				c.etcdAbsentAt = now
-				c.etcdAbsentEndpoint = endp
 			}
 
 			dbStats := map[string]*etcdMemberDBStats{}
@@ -250,7 +272,7 @@ func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 					cluster, member := extractEtcdIdentity(s)
 					detail := fmt.Sprintf("etcd leader changes %.0f in 15m (>=3)", s.Value)
 					addFinding(cluster, member, etcdReasonLeaderChurn, detail)
-					heal.ResolvePolicy(ctx, c.Policy).Escalate(ctx, heal.EscalationEvent{
+					policy.Escalate(ctx, heal.EscalationEvent{
 						SourceModule:      CheckNameEtcdClusterHealthGuard,
 						Severity:          "error",
 						GuardrailReason:   etcdReasonLeaderChurn,
@@ -273,7 +295,7 @@ func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 				if probefw.Persisted(&c.learnerSeen, k, now, etcdLearnerMinAge, log) {
 					detail := fmt.Sprintf("etcd member stuck as learner >=%s", etcdLearnerMinAge)
 					addFinding(cluster, member, etcdReasonLearnerStuck, detail)
-					heal.ResolvePolicy(ctx, c.Policy).Escalate(ctx, heal.EscalationEvent{
+					policy.Escalate(ctx, heal.EscalationEvent{
 						SourceModule:      CheckNameEtcdClusterHealthGuard,
 						Severity:          "error",
 						GuardrailReason:   etcdReasonLearnerStuck,
@@ -286,14 +308,16 @@ func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 			}
 			c.learnerSeen.Prune(func(k string) bool { return liveLearners[k] })
 
+			corruptQueryClean = sw.At(6).Err == nil
 			for _, s := range corruptSamples {
 				if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || !(s.Value >= 1) {
 					continue
 				}
+				corruptFound = true
 				cluster, member := extractEtcdIdentity(s)
 				detail := "etcd member reports CORRUPT alarm"
 				addFinding(cluster, member, etcdReasonCorrupt, detail)
-				heal.ResolvePolicy(ctx, c.Policy).Escalate(ctx, heal.EscalationEvent{
+				policy.Escalate(ctx, heal.EscalationEvent{
 					SourceModule:      CheckNameEtcdClusterHealthGuard,
 					Severity:          "critical",
 					GuardrailReason:   etcdReasonCorrupt,
@@ -303,18 +327,105 @@ func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 					ManualRunbookHint: "DO NOT restart blindly: verify healthy peer hash/revision and restore/re-add corrupted etcd member from snapshot",
 				})
 			}
+
+			etcdPresent := hasAnySamples || cpNodes > 0 || c.hasEtcdPods(ctx)
+			if hasAnySamples {
+				c.etcdAbsentAt = time.Time{}
+			} else if allClean && endpErr == nil && !etcdPresent {
+				c.etcdAbsentAt = now
+				c.etcdAbsentEndpoint = endp
+			}
+
+			if etcdPresent {
+				swQuorum := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+					Queries: []probefw.PromSweepQuery{
+						{Name: "has_leader_zero", Query: etcdHasLeaderZeroQuery, Optional: true},
+						{Name: "etcd_up_sum", Query: etcdUpSumQuery, Optional: true},
+					},
+					Report: &rep,
+					Ledger: &c.emitted,
+				})
+				if swQuorum.Degraded() {
+					promDegraded = true
+				}
+				if swQuorum.OK() {
+					noLeaderQ := swQuorum.At(0)
+					upQ := swQuorum.At(1)
+					if noLeaderQ.Err == nil {
+						leaderLost := false
+						for _, s := range noLeaderQ.Samples {
+							if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value != 0 {
+								continue
+							}
+							leaderLost = true
+							cluster, member := extractEtcdIdentity(s)
+							detail := "etcd member reports etcd_server_has_leader == 0"
+							addFinding(cluster, member, etcdReasonNoLeader, detail)
+							policy.Escalate(ctx, heal.EscalationEvent{
+								SourceModule:      CheckNameEtcdClusterHealthGuard,
+								Severity:          "critical",
+								GuardrailReason:   etcdReasonNoLeader,
+								TargetKind:        "EtcdMember",
+								TargetName:        cluster + "/" + member,
+								EvidenceSummary:   detail,
+								ManualRunbookHint: "Inspect etcd quorum, peer :2380 connectivity, and WAL disk fsync before restarting members",
+							})
+						}
+						if leaderLost {
+							policy.TripControlPlane(etcdCPFreezeLeaderReason, etcdCPFreezeTTL, now)
+						} else if !promDegraded {
+							policy.ClearControlPlane(etcdCPFreezeLeaderReason, now)
+						}
+					}
+					if upQ.Err == nil && len(upQ.Samples) > 0 {
+						var upCount float64
+						validUp := false
+						for _, s := range upQ.Samples {
+							if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) {
+								continue
+							}
+							upCount += s.Value
+							validUp = true
+						}
+						if validUp {
+							if int(upCount) > c.maxSeenUpMembers {
+								c.maxSeenUpMembers = int(upCount)
+							}
+							expectedMembers := max(cpNodes, max(c.maxSeenUpMembers, len(dbStats)))
+							quorum := expectedMembers/2 + 1
+							if upCount == 0 || (expectedMembers >= 1 && upCount < float64(quorum)) {
+								detail := fmt.Sprintf("etcd up targets %.0f below quorum %d (expected=%d)", upCount, quorum, expectedMembers)
+								addFinding("etcd", "cluster", etcdReasonQuorumLost, detail)
+								policy.Escalate(ctx, heal.EscalationEvent{
+									SourceModule:      CheckNameEtcdClusterHealthGuard,
+									Severity:          "critical",
+									GuardrailReason:   etcdReasonQuorumLost,
+									TargetKind:        "EtcdCluster",
+									TargetName:        "etcd",
+									EvidenceSummary:   detail,
+									ManualRunbookHint: "Verify control-plane nodes and etcd member endpoints; restore quorum before draining or fencing workloads",
+								})
+								policy.TripControlPlane(etcdCPFreezeQuorumReason, etcdCPFreezeTTL, now)
+							} else if !promDegraded {
+								policy.ClearControlPlane(etcdCPFreezeQuorumReason, now)
+							}
+						}
+					}
+				}
+			}
 		}
 	}
 	// NodeCondition checks continue to run even when Kine-only PromQL or Prometheus is unavailable.
-	if nodes, err := c.AllNodes(ctx); err == nil {
+	if nodesErr == nil {
 		for i := range nodes {
 			n := &nodes[i]
 			for _, cond := range n.Status.Conditions {
 				if string(cond.Type) == nodecond.EtcdQuorumDegraded && cond.Status == corev1.ConditionTrue {
 					if containsCorrupt(cond.Reason, cond.Message) {
+						corruptFound = true
 						detail := fmt.Sprintf("control-plane node %s reports %s CORRUPT (%s)", n.Name, nodecond.EtcdQuorumDegraded, cond.Message)
 						addFinding("k0s", n.Name, etcdReasonCorrupt, detail)
-						heal.ResolvePolicy(ctx, c.Policy).Escalate(ctx, heal.EscalationEvent{
+						policy.Escalate(ctx, heal.EscalationEvent{
 							SourceModule:      CheckNameEtcdClusterHealthGuard,
 							Severity:          "critical",
 							GuardrailReason:   etcdReasonCorrupt,
@@ -327,6 +438,11 @@ func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 				}
 			}
 		}
+	}
+	if corruptFound {
+		policy.TripControlPlane(etcdCPFreezeCorruptReason, etcdCPFreezeTTL, now)
+	} else if !promDegraded && corruptQueryClean && nodesErr == nil {
+		policy.ClearControlPlane(etcdCPFreezeCorruptReason, now)
 	}
 
 	slices.SortFunc(findings, func(a, b etcdIssueFinding) int {
