@@ -13,6 +13,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -583,63 +584,274 @@ func (p *Pruner) pruneGoBuildRoot(ctx context.Context, scRoot *os.Root, cfg Conf
 	}
 }
 
+type goModModuleDir struct {
+	path     string
+	size     int64
+	lastUsed time.Time
+}
+
+type goModWalkResult struct {
+	totalSz     uint64
+	cacheFiles  []cacheFile
+	moduleDirs  []goModModuleDir
+	ancestorDir []dirBlockInfo
+	activeLocks map[string]struct{}
+}
+
+func entryLastUsedTime(info os.FileInfo) time.Time {
+	t := info.ModTime()
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		if st.Atim.Sec > 0 || st.Atim.Nsec > 0 {
+			at := time.Unix(st.Atim.Sec, st.Atim.Nsec)
+			if at.After(t) {
+				return at
+			}
+		}
+	}
+	return t
+}
+
+// isGoModModuleDirName reports whether a directory name outside `cache/`
+// is an extracted GOMODCACHE module-version tree (`<pkg>@<ver>`).
+func isGoModModuleDirName(name string) bool {
+	at := strings.IndexByte(name, '@')
+	return at > 0 && at+1 < len(name)
+}
+
+func goModLockPrefix(rel string) (string, bool) {
+	if strings.HasPrefix(rel, "cache/") && strings.HasSuffix(rel, ".lock") {
+		return strings.TrimSuffix(rel, ".lock"), true
+	}
+	return "", false
+}
+
+func isGoModActiveLockSibling(rel string, activeLocks map[string]struct{}) bool {
+	if len(activeLocks) == 0 || !strings.HasPrefix(rel, "cache/") {
+		return false
+	}
+	ext := path.Ext(rel)
+	if ext == "" {
+		return false
+	}
+	_, ok := activeLocks[strings.TrimSuffix(rel, ext)]
+	return ok
+}
+
+func scanGoModModuleDir(ctx context.Context, goModRoot *os.Root, rel string) (uint64, time.Time, bool) {
+	subRoot, err := openSubRootNoSymlink(goModRoot, rel)
+	if err != nil {
+		return 0, time.Time{}, false
+	}
+	defer func() { _ = subRoot.Close() }()
+	var sz uint64
+	var fileLastUsed, dirLastUsed time.Time
+	hasFiles := false
+	var visited int
+	_ = fs.WalkDir(subRoot.FS(), ".", func(_ string, d fs.DirEntry, werr error) error {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		heartbeatTick(ctx, &visited)
+		if werr != nil || d.Type()&fs.ModeSymlink != 0 {
+			return nil //nolint:nilerr // unreadable or symlinked entries are skipped, never fatal
+		}
+		info, ierr := d.Info()
+		if ierr != nil || info.Mode()&os.ModeSymlink != 0 {
+			return nil //nolint:nilerr // unreadable or symlinked entries are skipped, never fatal
+		}
+		sz += entryBlocks(info)
+		t := entryLastUsedTime(info)
+		if !d.IsDir() && d.Type().IsRegular() {
+			hasFiles = true
+			if fileLastUsed.IsZero() || t.After(fileLastUsed) {
+				fileLastUsed = t
+			}
+		} else if dirLastUsed.IsZero() || t.After(dirLastUsed) {
+			dirLastUsed = t
+		}
+		return nil
+	})
+	if ctx.Err() != nil {
+		return 0, time.Time{}, false
+	}
+	if hasFiles {
+		return sz, fileLastUsed, true
+	}
+	return sz, dirLastUsed, true
+}
+
+func walkGoModRoot(ctx context.Context, goModRoot *os.Root, now time.Time, graceAge time.Duration, log *slog.Logger) (goModWalkResult, bool) {
+	var res goModWalkResult
+	var visited int
+	_ = fs.WalkDir(goModRoot.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		heartbeatTick(ctx, &visited)
+		if err != nil {
+			log.Debug("go-mod walk: unreadable entry skipped", "path", rel, "error", err)
+			return nil //nolint:nilerr // unreadable entries are skipped, never fatal
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			return nil //nolint:nilerr // unreadable or symlinked entries are skipped, never fatal
+		}
+		sz := entryBlocks(info)
+		if rel != "." && d.IsDir() {
+			inCache := rel == "cache" || strings.HasPrefix(rel, "cache/")
+			if !inCache && isGoModModuleDirName(d.Name()) {
+				if modSz, lastUsed, ok := scanGoModModuleDir(ctx, goModRoot, rel); ok {
+					res.totalSz += modSz
+					res.moduleDirs = append(res.moduleDirs, goModModuleDir{
+						path:     rel,
+						size:     int64(modSz),
+						lastUsed: lastUsed,
+					})
+				}
+				return fs.SkipDir
+			}
+			res.totalSz += sz
+			res.ancestorDir = append(res.ancestorDir, dirBlockInfo{path: rel, blocks: sz})
+			return nil
+		}
+		res.totalSz += sz
+		if !d.IsDir() && d.Type().IsRegular() {
+			lastUsed := entryLastUsedTime(info)
+			if pfx, isLock := goModLockPrefix(rel); isLock {
+				if now.Sub(lastUsed) < graceAge {
+					if res.activeLocks == nil {
+						res.activeLocks = make(map[string]struct{})
+					}
+					res.activeLocks[pfx] = struct{}{}
+				}
+				return nil
+			}
+			res.cacheFiles = append(res.cacheFiles, cacheFile{
+				path:    rel,
+				size:    int64(sz),
+				modTime: lastUsed,
+			})
+		}
+		return nil
+	})
+	if ctx.Err() != nil {
+		return res, false
+	}
+	return res, true
+}
+
+func sortGoModCacheFiles(files []cacheFile) {
+	slices.SortFunc(files, func(a, b cacheFile) int {
+		aZip := strings.HasSuffix(a.path, ".zip")
+		bZip := strings.HasSuffix(b.path, ".zip")
+		if aZip != bZip {
+			if aZip {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a.modTime.UnixNano(), b.modTime.UnixNano())
+	})
+}
+
 // pruneGoModRoot runs bounded GC on go-mod when total usage exceeds
-// GoModHighMark (default 10 GiB), unlinking oldest files (older than
-// ccGoBuildGraceAge so active downloads stay safe) until GoModLowMark
-// is satisfied. Handles read-only GOMODCACHE directories via u+w.
+// GoModHighMark (default 10 GiB): Phase 1 trims oldest `cache/` artifacts
+// (`.zip` archives first, skipping active `.lock` siblings and `< graceAge`);
+// Phase 2 removes whole `<mod>@<ver>` directories atomically via
+// removeTreeRoot ordered by max(mtime, atime), never unlinking individual
+// `.go` files inside an extracted module tree.
 func (p *Pruner) pruneGoModRoot(ctx context.Context, scRoot *os.Root, cfg Config, log *slog.Logger) (uint64, bool) {
 	goModRoot, err := openSubRootNoSymlink(scRoot, "go-mod")
 	if err != nil {
 		return 0, false
 	}
 	defer func() { _ = goModRoot.Close() }()
-	sz, files, dirs := diskUsageAndFilesRoot(ctx, goModRoot)
-	if ctx.Err() != nil {
-		return 0, false
-	}
-	if int64(sz) <= cfg.GoModHighMark {
-		return sz, true
-	}
-	sortCacheFilesByAge(files)
+
 	now := p.cfg.Clock.Now()
 	graceAge := cfg.GoBuildGraceAge
 	if graceAge <= 0 {
 		graceAge = ccGoBuildGraceAge
 	}
+	res, ok := walkGoModRoot(ctx, goModRoot, now, graceAge, log)
+	if !ok {
+		return 0, false
+	}
+	sz := res.totalSz
+	if int64(sz) <= cfg.GoModHighMark {
+		return sz, true
+	}
+
 	need := int64(sz) - cfg.GoModLowMark
 	var acc, freed int64
-	var deleted, failed int
+	var filesDeleted, modulesDeleted, failed int
 	var lastErr error
 	batch := newDirFDBatch(goModRoot, 128)
 	defer batch.close()
-	for _, f := range files {
+
+	sortGoModCacheFiles(res.cacheFiles)
+	for _, f := range res.cacheFiles {
 		if ctx.Err() != nil || acc >= need {
 			break
 		}
-		if now.Sub(f.modTime) < graceAge {
+		if now.Sub(f.modTime) < graceAge || isGoModActiveLockSibling(f.path, res.activeLocks) {
 			continue
 		}
 		acc += f.size
-		err := batch.unlink(f.path, 0)
-		if isPermErr(err) {
+		uerr := batch.unlink(f.path, 0)
+		if isPermErr(uerr) {
 			batch.chmodDirWritable(path.Dir(f.path))
-			err = batch.unlink(f.path, 0)
+			uerr = batch.unlink(f.path, 0)
 		}
-		if err == nil {
-			deleted++
+		if uerr == nil {
+			filesDeleted++
 			freed += f.size
 			p.filesDeleted.WithLabelValues("go-mod").Inc()
 			p.bytesFreed.Add(float64(f.size))
 		} else {
 			failed++
-			lastErr = err
+			lastErr = uerr
 		}
 	}
-	surviving := sz - uint64(freed)
-	if deleted > 0 {
-		surviving -= p.unlinkEmptyDirBlocksRoot(ctx, goModRoot, "go-mod", dirs, log)
+
+	if acc < need && ctx.Err() == nil {
+		slices.SortFunc(res.moduleDirs, func(a, b goModModuleDir) int {
+			return cmp.Compare(a.lastUsed.UnixNano(), b.lastUsed.UnixNano())
+		})
+		for _, m := range res.moduleDirs {
+			if ctx.Err() != nil || acc >= need {
+				break
+			}
+			if now.Sub(m.lastUsed) < graceAge {
+				continue
+			}
+			rerr := removeTreeRoot(goModRoot, m.path)
+			if isPermErr(rerr) {
+				batch.chmodDirWritable(path.Dir(m.path))
+				rerr = removeTreeRoot(goModRoot, m.path)
+			}
+			if rerr == nil {
+				acc += m.size
+				freed += m.size
+				modulesDeleted++
+				p.filesDeleted.WithLabelValues("go-mod").Inc()
+				p.bytesFreed.Add(float64(m.size))
+			} else {
+				failed++
+				lastErr = rerr
+			}
+		}
+	}
+
+	surviving := sz - min(sz, uint64(freed))
+	if filesDeleted > 0 || modulesDeleted > 0 {
+		freedDirs := p.unlinkEmptyDirBlocksRoot(ctx, goModRoot, "go-mod", res.ancestorDir, log)
+		surviving -= min(surviving, freedDirs)
 		log.Info("go-mod trimmed",
-			"files", deleted,
+			"modules", modulesDeleted,
+			"files", filesDeleted,
 			"beforeGiB", float64(sz)/(1<<30),
 			"freedGiB", float64(freed)/(1<<30))
 	}
