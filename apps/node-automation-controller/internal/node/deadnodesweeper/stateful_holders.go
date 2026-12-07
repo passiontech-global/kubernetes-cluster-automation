@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -325,6 +326,21 @@ func (s *deadNodeSweeper) fenceNode(ctx context.Context, node *corev1.Node,
 		return false, nil
 	}
 
+	now := s.now.Now()
+	var fenceHistory []time.Time
+	if !s.hardwareBreakerDisabled {
+		if kube.HasTaint(live.Spec.Taints, TaintHardwareFailed) {
+			log.Info("SKIP: hardware-failed breaker taint active live — out-of-service taint aborted",
+				"node", nodeName, "stuckPods", count)
+			return false, nil
+		}
+		fenceHistory = parseFenceHistory(live.Annotations[AnnoFenceHistory])
+		if tripped, breakerWhy, _, _ := fenceBreakerTripped(fenceHistory, now); tripped {
+			s.tripHardwareBreaker(ctx, live, fenceHistory, breakerWhy, count, now)
+			return false, nil
+		}
+	}
+
 	// Signal only: which volumes will the taint force-detach.
 	// Failure here must not veto the taint decision.
 	s.logVolumeAttachments(ctx, nodeName, vac)
@@ -333,7 +349,7 @@ func (s *deadNodeSweeper) fenceNode(ctx context.Context, node *corev1.Node,
 		CS:     s.cs,
 		Obj:    live,
 		Action: "taint-dead-node-out-of-service",
-		Now:    s.now.Now(),
+		Now:    now,
 	}, func(ctx context.Context) error {
 		return kube.TaintNode(ctx, s.cs, nodeName, kube.TaintNodeOutOfService,
 			outOfServiceTaintValue, corev1.TaintEffectNoExecute)
@@ -346,6 +362,9 @@ func (s *deadNodeSweeper) fenceNode(ctx context.Context, node *corev1.Node,
 	}
 	if !executed {
 		return false, nil
+	}
+	if !s.hardwareBreakerDisabled {
+		s.recordFenceHistory(ctx, live, fenceHistory, now)
 	}
 	if !viaSNR {
 		hv := strconv.FormatBool(hasVolumes)

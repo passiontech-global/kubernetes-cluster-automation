@@ -142,6 +142,11 @@ func (s *deadNodeSweeper) run(ctx context.Context) error {
 			log.Info("KEEP-TAINT: already out-of-service", "node", nodeName, "stuckPods", count)
 			continue
 		}
+		if !s.hardwareBreakerDisabled && kube.HasTaint(n.Spec.Taints, TaintHardwareFailed) {
+			log.Info("SKIP: hardware-failed breaker taint active — refusing automated out-of-service fencing",
+				"node", nodeName, "stuckPods", count)
+			continue
+		}
 		if tainted >= deadNodeCap {
 			carryStatefulSkip(nodeName)
 			log.Info("SKIP rest: cap reached", "cap", deadNodeCap, "node", nodeName, "stuckPods", count)

@@ -49,6 +49,10 @@ type deadNodeSweeper struct {
 	// DEAD_NODE_SWEEPER_FENCEPROBE_CONFIRM_ENABLED=false; zero-value keeps
 	// confirmation enabled by default.
 	fenceProbeDisabled bool
+	// hardwareBreakerDisabled disables the dead-hardware fence-loop breaker when
+	// DEAD_NODE_SWEEPER_HARDWARE_BREAKER_ENABLED=false; zero-value keeps
+	// the breaker enabled by default.
+	hardwareBreakerDisabled bool
 	// statefulSkipEmitted is the GaugeLedger for
 	// DeadNodeUnfencedStatefulSkipped: a node Set(1)'d by the
 	// split-brain gate is re-emitted every sweep it still holds
@@ -71,6 +75,7 @@ type deadNodeSweeper struct {
 
 type deadNodeSweeperConfig struct {
 	FenceProbeConfirmEnabled bool
+	HardwareBreakerEnabled   bool
 }
 
 // Setup registers the 5-minute sweep.
@@ -79,17 +84,19 @@ func Setup(d shared.Deps) error {
 		func() deadNodeSweeperConfig {
 			return deadNodeSweeperConfig{
 				FenceProbeConfirmEnabled: envx.Gate("DEAD_NODE_SWEEPER_FENCEPROBE_CONFIRM_ENABLED", true),
+				HardwareBreakerEnabled:   envx.Gate("DEAD_NODE_SWEEPER_HARDWARE_BREAKER_ENABLED", true),
 			}
 		},
 		func(cfg deadNodeSweeperConfig) error {
 			s := &deadNodeSweeper{
-				cs:                 d.CS,
-				dyn:                d.Dyn,
-				queue:              d.Name,
-				nodeReader:         d.CachedClient(),
-				verdict:            d.Maintenance,
-				now:                shared.SystemClock,
-				fenceProbeDisabled: !cfg.FenceProbeConfirmEnabled,
+				cs:                      d.CS,
+				dyn:                     d.Dyn,
+				queue:                   d.Name,
+				nodeReader:              d.CachedClient(),
+				verdict:                 d.Maintenance,
+				now:                     shared.SystemClock,
+				fenceProbeDisabled:      !cfg.FenceProbeConfirmEnabled,
+				hardwareBreakerDisabled: !cfg.HardwareBreakerEnabled,
 			}
 			s.probeFn = s.probe
 			return shared.AddPeriodic(d.Mgr, s.queue, 5*time.Minute, s.run)
