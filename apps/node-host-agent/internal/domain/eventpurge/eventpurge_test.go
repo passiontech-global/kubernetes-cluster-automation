@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -841,5 +842,64 @@ func TestRunTrimsTrailingSlashAndPreservesTargetsOn410Continue(t *testing.T) {
 	}
 	if len(deletedPaths) != 1 || deletedPaths[0] != "/api/v1/namespaces/default/events/page1-old" {
 		t.Fatalf("deletedPaths=%v want page1-old preserved and deleted", deletedPaths)
+	}
+}
+
+func TestRunCircuitBreakerAbortsImmediatelyOnNoSpace(t *testing.T) {
+	var delCalls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/events", func(w http.ResponseWriter, _ *http.Request) {
+		staleList(w, 200)
+	})
+	mux.HandleFunc("/api/v1/namespaces/", func(w http.ResponseWriter, _ *http.Request) {
+		delCalls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"kind":"Status","status":"Failure","message":"etcdserver: mvcc: database space exceeded","code":500}`))
+	})
+	srv := httptest.NewTLSServer(mux)
+	defer srv.Close()
+
+	start := time.Now()
+	var out bytes.Buffer
+	err := Run(context.Background(), Config{
+		API: srv.URL, Client: srv.Client(), Workers: 2,
+	}, time.Now().Add(time.Minute), &out)
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "database space exceeded") {
+		t.Fatalf("Run err = %v, want NOSPACE abort", err)
+	}
+	if !strings.Contains(out.String(), "aborted: etcd database space exceeded") {
+		t.Fatalf("output missing NOSPACE abort line:\n%s", out.String())
+	}
+	if got := delCalls.Load(); got > 4 {
+		t.Fatalf("expected immediate trip without retries/full scan, got %d DELETE calls", got)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("NOSPACE abort took %v, expected immediate exit", elapsed)
+	}
+}
+
+func TestRunCircuitBreakerAbortsOnConsecutive5xx(t *testing.T) {
+	var delCalls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/events", func(w http.ResponseWriter, _ *http.Request) {
+		staleList(w, 100)
+	})
+	mux.HandleFunc("/api/v1/namespaces/", func(w http.ResponseWriter, _ *http.Request) {
+		delCalls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	srv := httptest.NewTLSServer(mux)
+	defer srv.Close()
+
+	var out bytes.Buffer
+	err := Run(context.Background(), Config{
+		API: srv.URL, Client: srv.Client(), Workers: 2,
+	}, time.Now().Add(time.Minute), &out)
+	if err == nil || !strings.Contains(err.Error(), "consecutive HTTP 5xx") {
+		t.Fatalf("Run err = %v, want consecutive-5xx circuit-breaker abort", err)
+	}
+	if got := delCalls.Load(); got > consecutive5xxBreakerLimit+4 {
+		t.Fatalf("DELETE calls = %d, expected circuit breaker near %d", got, consecutive5xxBreakerLimit)
 	}
 }

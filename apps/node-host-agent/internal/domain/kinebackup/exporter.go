@@ -14,6 +14,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/promfile"
 )
 
 // ExporterConfig configures the kine-r2-backup metrics server.
@@ -48,10 +49,8 @@ func ExporterConfigFromEnv() ExporterConfig {
 	}
 }
 
-func escapePromLabel(val string) string {
-	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", " ")
-	return r.Replace(val)
-}
+func escapePromLabel(val string) string   { return promfile.EscapeLabelValue(val) }
+func safeInt64(s string, def int64) int64 { return kubeutil.SafeInt64(s, def) }
 
 // RenderMetrics formats the kine-r2-backup Prometheus exposition body.
 func RenderMetrics(

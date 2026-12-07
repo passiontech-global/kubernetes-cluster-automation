@@ -1,114 +1,164 @@
-// offline_defrag_test.go — the production TempEtcd impl: Kill is
-// the script's `kill "$STANDALONE"` (SIGTERM) and Wait reaps with a
-// killGracePeriod → SIGKILL escalation. Exercised against the test
-// binary itself as the fake etcd (GO_WANT_HELPER_PROCESS).
+// offline_defrag_test.go — realistic bbolt fixture tests verifying C1's native
+// offline compaction shrinks bloated BoltDB freelists while preserving all
+// etcd cluster/member metadata, permissions, and sibling Raft WAL/snap files.
 package etcdmaint
 
 import (
+	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"os"
-	"os/exec"
-	"os/signal"
 	"path/filepath"
-	"syscall"
+	"strings"
 	"testing"
-	"time"
+
+	"go.etcd.io/bbolt"
 )
 
-// TestHelperProcess is not a test — it is the fake standalone etcd
-// the tempEtcdProc tests spawn. "term" keeps the default SIGTERM
-// disposition (dies on Kill); "ignore" ignores SIGTERM so Wait must
-// escalate to SIGKILL. GO_WANT_HELPER_READY names a file the helper
-// touches once its signal disposition is armed — without the
-// handshake a Kill racing process startup would land before
-// signal.Ignore ran and the "ignore" case would die on SIGTERM.
-func TestHelperProcess(t *testing.T) {
-	mode := os.Getenv("GO_WANT_HELPER_PROCESS")
-	if mode == "" {
-		return
+func TestCompactBBoltFileShrinksBloatedDBAndPreservesClusterMetadata(t *testing.T) {
+	dataDir := t.TempDir()
+	snapDir := filepath.Join(dataDir, "member", "snap")
+	walDir := filepath.Join(dataDir, "member", "wal")
+	if err := os.MkdirAll(snapDir, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	if mode == "ignore" {
-		signal.Ignore(syscall.SIGTERM)
+	if err := os.MkdirAll(walDir, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	if ready := os.Getenv("GO_WANT_HELPER_READY"); ready != "" {
-		_ = os.WriteFile(ready, []byte("1"), 0o600)
+	walSentinel := filepath.Join(walDir, "0000000000000000-0000000000000000.wal")
+	walPayload := []byte("raft-wal-cluster-id-and-peer-https://10.0.0.10:2380")
+	if err := os.WriteFile(walSentinel, walPayload, 0o600); err != nil {
+		t.Fatal(err)
 	}
-	// A bare select{} trips the runtime's all-goroutines-asleep
-	// deadlock detector — sleep keeps a timer pending instead.
-	time.Sleep(time.Hour)
-}
 
-// startTempProc spawns the helper as a tempEtcdProc with a real log
-// file — the same shape startTempEtcdExec returns — and blocks until
-// the helper reports its signal disposition armed.
-func startTempProc(t *testing.T, mode string) *tempEtcdProc {
-	t.Helper()
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestHelperProcess$")
-	ready := filepath.Join(t.TempDir(), "ready")
-	cmd.Env = append(os.Environ(),
-		"GO_WANT_HELPER_PROCESS="+mode,
-		"GO_WANT_HELPER_READY="+ready)
-	log, err := os.CreateTemp(t.TempDir(), "etcd-standalone-*.log")
+	dbPath := filepath.Join(snapDir, "db")
+	db, err := bbolt.Open(dbPath, 0o600, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &tempEtcdProc{cmd: cmd, log: log}
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("helper start: %v", err)
+
+	const peerMetaJSON = `{"id":"8e9e05c52164694d","name":"ctl-01","peerURLs":["https://10.0.0.10:2380"],"clientURLs":["https://10.0.0.10:2379"]}`
+	const clusterMetaJSON = `{"clusterID":"cdf818194e3a8c32"}`
+
+	// Seed realistic etcd buckets: cluster, members, meta, key.
+	if err := db.Update(func(tx *bbolt.Tx) error {
+		clusterB, err := tx.CreateBucket([]byte("cluster"))
+		if err != nil {
+			return err
+		}
+		if err := clusterB.Put([]byte("cluster"), []byte(clusterMetaJSON)); err != nil {
+			return err
+		}
+		membersB, err := tx.CreateBucket([]byte("members"))
+		if err != nil {
+			return err
+		}
+		if err := membersB.Put([]byte("8e9e05c52164694d"), []byte(peerMetaJSON)); err != nil {
+			return err
+		}
+		keyB, err := tx.CreateBucket([]byte("key"))
+		if err != nil {
+			return err
+		}
+		val := bytes.Repeat([]byte("V"), 2048)
+		for i := range 400 {
+			if err := keyB.Put([]byte(fmt.Sprintf("ev-%04d", i)), val); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		if _, err := os.Stat(ready); err == nil {
-			return p
+	// Delete most keys in separate batches to create dead freelist pages.
+	if err := db.Update(func(tx *bbolt.Tx) error {
+		keyB := tx.Bucket([]byte("key"))
+		for i := range 380 {
+			if err := keyB.Delete([]byte(fmt.Sprintf("ev-%04d", i))); err != nil {
+				return err
+			}
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("helper never reported ready")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	beforeInfo, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := compactBBoltFile(context.Background(), dbPath); err != nil {
+		t.Fatalf("compactBBoltFile: %v", err)
+	}
+
+	afterInfo, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterInfo.Size() >= beforeInfo.Size() {
+		t.Fatalf("expected compacted db size < before (%d >= %d)", afterInfo.Size(), beforeInfo.Size())
+	}
+	if afterInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("db perm = %o, want 0600", afterInfo.Mode().Perm())
+	}
+
+	// Verify no staging files leaked in snapDir and WAL remained untouched.
+	ents, err := os.ReadDir(snapDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ents) != 1 || ents[0].Name() != "db" {
+		t.Fatalf("unexpected files in snap dir after compact: %v", ents)
+	}
+	gotWAL, err := os.ReadFile(walSentinel)
+	if err != nil || !bytes.Equal(gotWAL, walPayload) {
+		t.Fatalf("WAL modified by offline compact: got=%q err=%v", gotWAL, err)
+	}
+
+	// Verify cluster ID, peerURLs, and surviving MVCC keys survived intact.
+	reopened, err := bbolt.Open(dbPath, 0o600, &bbolt.Options{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	if err := reopened.View(func(tx *bbolt.Tx) error {
+		if got := string(tx.Bucket([]byte("cluster")).Get([]byte("cluster"))); got != clusterMetaJSON {
+			return fmt.Errorf("cluster metadata changed: got %q want %q", got, clusterMetaJSON)
 		}
-		time.Sleep(10 * time.Millisecond)
+		if got := string(tx.Bucket([]byte("members")).Get([]byte("8e9e05c52164694d"))); got != peerMetaJSON {
+			return fmt.Errorf("member peerURLs changed: got %q want %q", got, peerMetaJSON)
+		}
+		keyB := tx.Bucket([]byte("key"))
+		for i := 380; i < 400; i++ {
+			v := keyB.Get([]byte(fmt.Sprintf("ev-%04d", i)))
+			if len(v) != 2048 {
+				return fmt.Errorf("surviving key ev-%04d len=%d want 2048", i, len(v))
+			}
+		}
+		if keyB.Get([]byte("ev-0001")) != nil {
+			return errors.New("deleted key resurrected")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func TestTempEtcdProcKillWait(t *testing.T) {
-	// Kill on a never-started cmd is a no-op, not an error.
-	idle := &tempEtcdProc{cmd: &exec.Cmd{}}
-	if err := idle.Kill(); err != nil {
-		t.Fatalf("Kill on nil Process=%v want nil", err)
+func TestCompactBBoltFileErrorsCleanly(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := compactBBoltFile(ctx, filepath.Join(t.TempDir(), "db")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled ctx err = %v, want context.Canceled", err)
 	}
-
-	// SIGTERM-killed helper: Wait reaps immediately — nowhere near
-	// the killGracePeriod escalation.
-	p := startTempProc(t, "term")
-	start := time.Now()
-	if err := p.Kill(); err != nil {
-		t.Fatalf("Kill: %v", err)
+	if err := compactBBoltFile(context.Background(), filepath.Join(t.TempDir(), "missing")); err == nil || !strings.Contains(err.Error(), "stat etcd db") {
+		t.Fatalf("missing db err = %v, want stat error", err)
 	}
-	if err := p.Wait(); err == nil {
-		t.Fatal("Wait on SIGTERM-killed process returned nil error")
-	}
-	if d := time.Since(start); d > 5*time.Second {
-		t.Fatalf("Wait took %v — escalation path should not fire", d)
-	}
-	if err := p.log.Close(); !errors.Is(err, os.ErrClosed) {
-		t.Fatalf("p.log.Close() after Wait = %v, want os.ErrClosed", err)
-	}
-}
-
-func TestTempEtcdProcWaitEscalatesToSIGKILL(t *testing.T) {
-	// A process ignoring SIGTERM forces the killGracePeriod
-	// escalation: Wait must SIGKILL and still reap.
-	p := startTempProc(t, "ignore")
-	if err := p.Kill(); err != nil { // SIGTERM — ignored by the helper
-		t.Fatalf("Kill: %v", err)
-	}
-	start := time.Now()
-	err := p.Wait()
-	if err == nil {
-		t.Fatal("Wait on SIGKILLed process returned nil error")
-	}
-	if d := time.Since(start); d < killGracePeriod-2*time.Second {
-		t.Fatalf("Wait returned after %v — escalation fired early", d)
-	}
-	if err := p.log.Close(); !errors.Is(err, os.ErrClosed) {
-		t.Fatalf("p.log.Close() after escalated Wait = %v, want os.ErrClosed", err)
+	if err := compactBBoltFile(context.Background(), t.TempDir()); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("dir db err = %v, want regular-file error", err)
 	}
 }

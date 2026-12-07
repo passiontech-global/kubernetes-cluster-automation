@@ -1,10 +1,10 @@
 // plumbing.go — shared plumbing every rescue stage runs through:
-// the script's defaults, Config + the injectable exec seams
-// (CmdRunner, TempEtcd/TempEtcdStarter), the rescuer's
-// etcdctl/systemctl wrappers, and the alarm-list output helper.
+// the script's defaults, Config + the injectable exec/compaction seams
+// (CmdRunner, OfflineCompactFn), the rescuer's etcdctl/systemctl
+// wrappers, and the alarm-list output helper.
 // Stage machinery lives in status.go (endpoint-status decode),
 // procscan.go (/proc scanning) and offline_defrag.go (the
-// planned-downtime defrag + standalone-etcd impl).
+// planned-downtime native bbolt compaction defrag).
 package etcdmaint
 
 import (
@@ -29,19 +29,16 @@ const (
 	defaultQuotaFlag = "8589934592" // --quota-backend-bytes reference default
 
 	// Per-call etcdctl --command-timeout: the script's e() wrapper
-	// used 600s on everything; the defrag calls get their own
-	// budgets like the plan calls for.
-	defaultEtcdTimeout   = "600s"
-	onlineDefragTimeout  = "120s"
-	offlineDefragTimeout = "180s"
-	healthProbeTimeout   = "10s"
+	// used 600s on everything; the defrag call gets its own
+	// budget like the plan calls for.
+	defaultEtcdTimeout  = "600s"
+	onlineDefragTimeout = "120s"
+	healthProbeTimeout  = "10s"
 
 	// Wait budgets, in 1s tries (script slept 5s unconditionally,
 	// then polled :2379 for 30s).
-	pidExitWaitTries     = 30               // old etcd gone after systemctl stop
-	tempEtcdHealthTries  = 30               // standalone etcd accepting clients
-	postStartHealthTries = 60               // k0scontroller's etcd back up
-	killGracePeriod      = 10 * time.Second // SIGTERM -> SIGKILL
+	pidExitWaitTries     = 30 // old etcd gone after systemctl stop
+	postStartHealthTries = 60 // k0scontroller's etcd back up
 
 	// CallTimeout caps every spawned command context — a hung
 	// etcdctl must not wedge the rescue past its own
@@ -57,24 +54,10 @@ const (
 // (etcdctl >=3.7 warns on it and v3 is the default anyway).
 type CmdRunner func(ctx context.Context, name string, args ...string) ([]byte, error)
 
-// TempEtcd is a started standalone-etcd child process.
-type TempEtcd interface {
-	// Kill asks the process to stop — SIGTERM, like the script's
-	// `kill "$STANDALONE"`, so etcd can flush and release the bbolt
-	// data-dir lock cleanly before k0scontroller restarts.
-	Kill() error
-	// Wait reaps the process after Kill — escalating to SIGKILL if
-	// the SIGTERM grace period (killGracePeriod) expires.
-	Wait() error
-}
-
-// TempEtcdStarter spawns `<k0s>/bin/etcd` with the captured live
-// flags, redirecting output to a fresh O_EXCL 0600 log inside a
-// 0700 dir created under logParent — the hardened stand-in for the
-// script's `>/tmp/etcd-standalone.log` (a predictable shared-/tmp
-// name is a symlink/FIFO plant and fs.protected_regular=2 target).
-type TempEtcdStarter func(ctx context.Context, bin string,
-	args []string, logParent string) (TempEtcd, error)
+// OfflineCompactor compacts an offline etcd bbolt backend database at
+// dbPath (`<data-dir>/member/snap/db`) without starting a standalone etcd
+// or mutating Raft cluster metadata / peerURLs.
+type OfflineCompactor func(ctx context.Context, dbPath string) error
 
 // Config carries the rescue inputs — every field test-injectable.
 type Config struct {
@@ -96,9 +79,9 @@ type Config struct {
 	CallTimeout time.Duration
 
 	// --- injectable seams (defaults follow) ---
-	CmdRunner     CmdRunner
-	StartTempEtcd TempEtcdStarter
-	SleepFn       func(time.Duration)
+	CmdRunner        CmdRunner
+	OfflineCompactFn OfflineCompactor
+	SleepFn          func(time.Duration)
 }
 
 func (c *Config) applyDefaults() {
@@ -133,8 +116,8 @@ func (c *Config) applyDefaults() {
 			return []byte(out), nil
 		}
 	}
-	if c.StartTempEtcd == nil {
-		c.StartTempEtcd = startTempEtcdExec
+	if c.OfflineCompactFn == nil {
+		c.OfflineCompactFn = compactBBoltFile
 	}
 	if c.SleepFn == nil {
 		c.SleepFn = time.Sleep
@@ -169,28 +152,11 @@ func newRescuer(cfg Config, out io.Writer) *rescuer {
 	}
 }
 
-// tempEtcdClientURL is the loopback client port the standalone
-// defrag etcd binds (see tempEtcdArgs) — deliberately NOT the real
-// :2379 endpoint: while k0scontroller is stopped nothing may answer
-// on the live client shape, and etcdctl reaches the temp member
-// through this throwaway address with no client certs (plain http).
-const tempEtcdClientURL = "http://127.0.0.1:22379"
-
 // etcdctl runs `etcdctl <certs> --command-timeout=<timeout> args...`
 // (the script's e() wrapper). Empty timeout → 600s like e().
 func (r *rescuer) etcdctl(ctx context.Context, timeout string,
 	args ...string) ([]byte, error) {
 	return r.etcdctlPrefix(ctx, timeout, r.certArgs, args...)
-}
-
-// etcdctlTemp is etcdctl aimed at the standalone defrag etcd — same
-// wrapper, a bare loopback endpoint prefix instead of certArgs: the
-// temp listener is http on 127.0.0.1:22379, so the
-// apiserver-etcd-client certs neither apply nor are needed.
-func (r *rescuer) etcdctlTemp(ctx context.Context, timeout string,
-	args ...string) ([]byte, error) {
-	return r.etcdctlPrefix(ctx, timeout,
-		[]string{"--endpoints=" + tempEtcdClientURL}, args...)
 }
 
 // etcdctlPrefix is the shared argv builder: <prefix> then

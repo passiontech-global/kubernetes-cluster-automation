@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -165,42 +164,49 @@ func isBtrfsFS(dir string) bool {
 	return uint64(st.Type) == uint64(unix.BTRFS_SUPER_MAGIC)
 }
 
-// btrfsListSubvols is `btrfs subvolume list --sort=-ogen <dir> | awk '{print $9}'`.
+// btrfsListSubvols is `btrfs subvolume list --sort=-ogen <dir>`, parsing paths safely.
 func btrfsListSubvols(ctx context.Context, dir string) ([]string, error) {
 	cctx, cancel := context.WithTimeout(ctx, btrfsCmdTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, "btrfs", "subvolume", "list",
-		"--sort=-ogen", dir)
-	cmd.Stderr = os.Stderr
-	out, err := cmd.Output()
+	out, _, err := hostexec.Run(cctx, []string{"btrfs", "subvolume", "list", "--sort=-ogen", dir}, "")
 	if err != nil {
 		return nil, nil
 	}
-	var vols []string
-	for line := range strings.SplitSeq(string(out), "\n") {
-		if f := strings.Fields(line); len(f) >= 9 {
-			vols = append(vols, f[8])
-		}
-	}
-	return vols, nil
+	return parseBtrfsSubvolumeListPaths(out), nil
 }
 
-// btrfsDeleteSubvol is `btrfs subvolume show <path> && btrfs subvolume delete --recursive <path>`.
+func parseBtrfsSubvolumeListPaths(out string) []string {
+	var vols []string
+	for line := range strings.SplitSeq(out, "\n") {
+		if _, p, ok := strings.Cut(line, " path "); ok {
+			if p = strings.TrimSpace(p); p != "" {
+				vols = append(vols, p)
+			}
+		}
+	}
+	return vols
+}
+
+// btrfsDeleteSubvol runs `btrfs subvolume show <path>` && `btrfs subvolume delete --recursive <path>`.
 func btrfsDeleteSubvol(ctx context.Context, path string) error {
 	sctx, cancel := context.WithTimeout(ctx, btrfsCmdTimeout)
-	show := exec.CommandContext(sctx, "btrfs", "subvolume", "show", path)
-	show.Stdout, show.Stderr = os.Stdout, os.Stderr
-	err := show.Run()
+	out, err := hostexec.RunCombined(sctx, "btrfs", "subvolume", "show", path)
 	cancel()
 	if err != nil {
+		if out != "" {
+			return fmt.Errorf("%w: %s", err, strings.TrimSpace(out))
+		}
 		return err
 	}
 	dctx, cancel := context.WithTimeout(ctx, btrfsCmdTimeout)
 	defer cancel()
-	del := exec.CommandContext(dctx, "btrfs", "subvolume", "delete",
-		"--recursive", path)
-	del.Stdout, del.Stderr = os.Stdout, os.Stderr
-	return del.Run()
+	if dout, derr := hostexec.RunCombined(dctx, "btrfs", "subvolume", "delete", "--recursive", path); derr != nil {
+		if dout != "" {
+			return fmt.Errorf("%w: %s", derr, strings.TrimSpace(dout))
+		}
+		return derr
+	}
+	return nil
 }
 
 // copyFileAtomic copies src to dst via a same-dir tmp + rename and forces dst to perm.

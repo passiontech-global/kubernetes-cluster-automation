@@ -30,6 +30,7 @@ import (
 	"go.yaml.in/yaml/v3"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
@@ -390,38 +391,12 @@ func BuildDesiredSpecs(nodes, defaults map[string]any) ([]DesiredNodeSpec, error
 			unsafeStrs[i] = pfx.String()
 		}
 
-		var groups []string
-		if rawGroups, hasGroups := entry["groups"]; hasGroups {
-			if gl, ok := rawGroups.([]any); ok {
-				gset := map[string]bool{}
-				for _, g := range gl {
-					if gs := asString(g); gs != "" {
-						gset[gs] = true
-					}
-				}
-				for g := range gset {
-					groups = append(groups, g)
-				}
-				sort.Strings(groups)
-			}
+		rawGroups, hasGroups := entry["groups"]
+		var groupList []any
+		if gl, ok := rawGroups.([]any); ok {
+			groupList = gl
 		}
-		if groups == nil {
-			gset := map[string]bool{}
-			if asBool(entry["hub"]) {
-				gset["lighthouse"] = true
-			}
-			if site := asString(entry["site"]); site != "" {
-				gset["site-"+site] = true
-			}
-			if len(relays) > 0 {
-				gset["relay"] = true
-			}
-			groups = make([]string, 0, len(gset))
-			for g := range gset {
-				groups = append(groups, g)
-			}
-			sort.Strings(groups)
-		}
+		groups := deriveGroups(hasGroups, groupList, asBool(entry["hub"]), asString(entry["site"]), len(relays) > 0)
 
 		specs = append(specs, DesiredNodeSpec{
 			Hostname:       hostname,
@@ -478,9 +453,11 @@ func EnsureNebulaCert(ctx context.Context, binPath string, defaults map[string]a
 	}
 
 	if client == nil {
+		tr := httpx.PooledTransport(2, nil)
+		defer tr.CloseIdleConnections()
 		client = &http.Client{
 			Timeout:   60 * time.Second,
-			Transport: httpx.PooledTransport(2, nil),
+			Transport: tr,
 		}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tgzURL, nil)
@@ -528,24 +505,41 @@ func EnsureNebulaCert(ctx context.Context, binPath string, defaults map[string]a
 			if err := os.MkdirAll(filepath.Dir(binPath), 0o755); err != nil {
 				return "", err
 			}
-			tmp := binPath + ".tmp"
-			f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+			f, err := os.CreateTemp(filepath.Dir(binPath), ".nebula-cert-*.tmp")
 			if err != nil {
 				return "", err
 			}
-			if _, err := io.Copy(f, io.LimitReader(tr, maxNebulaCertBinarySize)); err != nil {
+			tmp := f.Name()
+			renamed := false
+			defer func() {
+				if !renamed {
+					_ = os.Remove(tmp)
+				}
+			}()
+			n, err := io.Copy(f, io.LimitReader(tr, maxNebulaCertBinarySize+1))
+			if err != nil {
 				_ = f.Close()
-				_ = os.Remove(tmp)
+				return "", err
+			}
+			if n > maxNebulaCertBinarySize {
+				_ = f.Close()
+				return "", fmt.Errorf("nebula-cert binary exceeded %d MiB cap", maxNebulaCertBinarySize>>20)
+			}
+			if err := f.Chmod(0o755); err != nil {
+				_ = f.Close()
+				return "", err
+			}
+			if err := f.Sync(); err != nil {
+				_ = f.Close()
 				return "", err
 			}
 			if err := f.Close(); err != nil {
-				_ = os.Remove(tmp)
 				return "", err
 			}
 			if err := os.Rename(tmp, binPath); err != nil {
-				_ = os.Remove(tmp)
 				return "", err
 			}
+			renamed = true
 			return binPath, nil
 		}
 	}
@@ -607,17 +601,15 @@ func InspectCert(
 		return true, "missing", 0
 	}
 
-	vCmd := exec.CommandContext(ctx, nebulaCertBin, "verify", "-ca", caCrtPath, "-crt", crtPath)
-	if out, err := vCmd.CombinedOutput(); err != nil {
-		return true, "verify_failed: " + strings.TrimSpace(string(out)), 0
+	if out, err := hostexec.RunCombined(ctx, nebulaCertBin, "verify", "-ca", caCrtPath, "-crt", crtPath); err != nil {
+		return true, "verify_failed: " + strings.TrimSpace(out), 0
 	}
 
-	pCmd := exec.CommandContext(ctx, nebulaCertBin, "print", "-json", "-path", crtPath)
-	pOut, err := pCmd.CombinedOutput()
+	pOut, err := hostexec.RunCombined(ctx, nebulaCertBin, "print", "-json", "-path", crtPath)
 	if err != nil {
-		return true, "print_failed: " + strings.TrimSpace(string(pOut)), 0
+		return true, "print_failed: " + strings.TrimSpace(pOut), 0
 	}
-	certObj, err := parseNebulaPrintJSON(pOut)
+	certObj, err := parseNebulaPrintJSON([]byte(pOut))
 	if err != nil {
 		return true, fmt.Sprintf("print_parse_failed: %v", err), 0
 	}
@@ -651,18 +643,51 @@ func InspectCert(
 	return false, "valid", notAfter.Unix()
 }
 
-// SignCert signs a node certificate using nebula-cert sign -in-pub and verifies it.
-func SignCert(
+func deriveGroups(hasGroups bool, rawGroups []any, hub bool, site string, hasRelay bool) []string {
+	if hasGroups {
+		gset := map[string]bool{}
+		for _, g := range rawGroups {
+			if gs := asString(g); gs != "" {
+				gset[gs] = true
+			}
+		}
+		groups := make([]string, 0, len(gset))
+		for g := range gset {
+			groups = append(groups, g)
+		}
+		sort.Strings(groups)
+		return groups
+	}
+	gset := map[string]bool{}
+	if hub {
+		gset["lighthouse"] = true
+	}
+	if site != "" {
+		gset["site-"+site] = true
+	}
+	if hasRelay {
+		gset["relay"] = true
+	}
+	groups := make([]string, 0, len(gset))
+	for g := range gset {
+		groups = append(groups, g)
+	}
+	sort.Strings(groups)
+	return groups
+}
+
+func signAndVerifyCert(
 	ctx context.Context,
 	spec DesiredNodeSpec,
 	caCrtPath, caKeyPath, tmpDir, duration, nebulaCertBin string,
-) ([]byte, int64, error) {
+) (string, error) {
 	pubPath := filepath.Join(tmpDir, spec.Name+".pub")
 	crtPath := filepath.Join(tmpDir, spec.Name+".crt")
 	if err := os.WriteFile(pubPath, []byte(PEMArmorPubkey(spec.PubkeyB64)), 0o600); err != nil {
-		return nil, 0, err
+		return "", err
 	}
 	args := []string{
+		nebulaCertBin,
 		"sign",
 		"-ca-crt", caCrtPath,
 		"-ca-key", caKeyPath,
@@ -678,17 +703,30 @@ func SignCert(
 	if len(spec.Groups) > 0 {
 		args = append(args, "-groups", strings.Join(spec.Groups, ","))
 	}
-	if out, err := exec.CommandContext(ctx, nebulaCertBin, args...).CombinedOutput(); err != nil {
-		return nil, 0, fmt.Errorf("nebula-cert sign failed for %s: %w: %s", spec.Name, err, strings.TrimSpace(string(out)))
+	if out, err := hostexec.RunCombined(ctx, args...); err != nil {
+		return "", fmt.Errorf("nebula-cert sign: %w: %s", err, strings.TrimSpace(out))
 	}
-	if out, err := exec.CommandContext(ctx, nebulaCertBin, "verify", "-ca", caCrtPath, "-crt", crtPath).CombinedOutput(); err != nil {
-		return nil, 0, fmt.Errorf("newly signed cert verification failed for %s: %w: %s", spec.Name, err, strings.TrimSpace(string(out)))
+	if out, err := hostexec.RunCombined(ctx, nebulaCertBin, "verify", "-ca", caCrtPath, "-crt", crtPath); err != nil {
+		return "", fmt.Errorf("nebula-cert verify: %w: %s", err, strings.TrimSpace(out))
 	}
-	pOut, err := exec.CommandContext(ctx, nebulaCertBin, "print", "-json", "-path", crtPath).CombinedOutput()
+	return crtPath, nil
+}
+
+// SignCert signs a node certificate using nebula-cert sign -in-pub and verifies it.
+func SignCert(
+	ctx context.Context,
+	spec DesiredNodeSpec,
+	caCrtPath, caKeyPath, tmpDir, duration, nebulaCertBin string,
+) ([]byte, int64, error) {
+	crtPath, err := signAndVerifyCert(ctx, spec, caCrtPath, caKeyPath, tmpDir, duration, nebulaCertBin)
 	if err != nil {
-		return nil, 0, fmt.Errorf("nebula-cert print failed for %s: %w: %s", spec.Name, err, strings.TrimSpace(string(pOut)))
+		return nil, 0, fmt.Errorf("%s: %w", spec.Name, err)
 	}
-	certObj, err := parseNebulaPrintJSON(pOut)
+	pOut, err := hostexec.RunCombined(ctx, nebulaCertBin, "print", "-json", "-path", crtPath)
+	if err != nil {
+		return nil, 0, fmt.Errorf("nebula-cert print failed for %s: %w: %s", spec.Name, err, strings.TrimSpace(pOut))
+	}
+	certObj, err := parseNebulaPrintJSON([]byte(pOut))
 	if err != nil {
 		return nil, 0, err
 	}

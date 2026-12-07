@@ -16,6 +16,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/promfile"
 )
 
 // ExporterConfig configures the nebula-cert-metrics HTTP server.
@@ -70,7 +71,7 @@ func RenderRotateMetrics(statusData map[string]string, now time.Time) string {
 			for _, node := range nodes {
 				notAfter := int64(notAfterMap[node])
 				remaining := max(int64(0), notAfter-nowUnix)
-				safeNode := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(node)
+				safeNode := promfile.EscapeLabelValue(node)
 				lines = append(lines, fmt.Sprintf(`nebula_cert_expiry_seconds{node="%s"} %d`, safeNode, remaining))
 			}
 		}

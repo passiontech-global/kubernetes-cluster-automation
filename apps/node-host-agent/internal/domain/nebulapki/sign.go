@@ -23,6 +23,7 @@ type SignJob struct {
 	Name     string
 	IPCIDR   string // marker/24 — the nebula cert IP
 	Subnets  string // unsafe-route subnets: ip/32 + relay ips/32 (csv, sorted)
+	Groups   []string
 	Pub      string // bare base64 X25519 pubkey ("" until resolved)
 
 	// SSH lookup fields — only used when Pub is empty.
@@ -187,11 +188,18 @@ func BuildSignJobs(t *topology.Topology, only string) ([]SignJob, error) {
 			return nil, fmt.Errorf("node %s: cert name %q must not "+
 				"contain path separators or \"..\"", k, name)
 		}
+		rawGroups, hasGroups := om.Get("groups")
+		var groupList []any
+		if gl, ok := rawGroups.([]any); ok {
+			groupList = gl
+		}
+		groups := deriveGroups(hasGroups, groupList, om.Bool("hub"), om.Str("site"), len(subs) > 1)
 		jobs = append(jobs, SignJob{
 			Hostname:  k,
 			Name:      name,
 			IPCIDR:    base + "." + octet + "/24",
 			Subnets:   strings.Join(topology.UniqSorted(subs), ","),
+			Groups:    groups,
 			Pub:       StripPubArmor(om.Str("nebula_key")),
 			IP:        ip,
 			SSHUser:   user,
@@ -208,10 +216,13 @@ func BuildSignJobs(t *topology.Topology, only string) ([]SignJob, error) {
 	return jobs, nil
 }
 
-// SignAll runs `nebula-cert sign` + `verify` per job in a per-node
-// tmp dir and writes <varsDir>/nebula-<name>.crt (0644) — the
-// `command` + `copy` loop of sign.yaml.
+// SignAll runs `nebula-cert sign` + `verify` per job via the shared
+// signAndVerifyCert helper (matching rotate.go's -networks / -unsafe-networks /
+// -groups contract) in a per-node tmp dir and writes
+// <varsDir>/nebula-<name>.crt (0644).
 func SignAll(ctx context.Context, certBin string, cfg SignConfig, jobs []SignJob) error {
+	caCrt := filepath.Join(cfg.CaDir, "ca.crt")
+	caKey := filepath.Join(cfg.CaDir, "ca.key")
 	for _, j := range jobs {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -220,30 +231,24 @@ func SignAll(ctx context.Context, certBin string, cfg SignConfig, jobs []SignJob
 		if err != nil {
 			return err
 		}
-		pubPath := filepath.Join(tmp, "host.pub")
-		crtPath := filepath.Join(tmp, "host.crt")
-		pemPub := "-----BEGIN NEBULA X25519 PUBLIC KEY-----\n" + j.Pub +
-			"\n-----END NEBULA X25519 PUBLIC KEY-----\n"
-		if err := os.WriteFile(pubPath, []byte(pemPub), 0o600); err != nil {
+		var unsafe []string
+		for _, s := range strings.Split(j.Subnets, ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				unsafe = append(unsafe, s)
+			}
+		}
+		spec := DesiredNodeSpec{
+			Hostname:       j.Hostname,
+			Name:           j.Name,
+			PubkeyB64:      j.Pub,
+			Network:        j.IPCIDR,
+			UnsafeNetworks: unsafe,
+			Groups:         j.Groups,
+		}
+		crtPath, err := signAndVerifyCert(ctx, spec, caCrt, caKey, tmp, cfg.Duration, certBin)
+		if err != nil {
 			_ = os.RemoveAll(tmp)
 			return fmt.Errorf("%s: %w", j.Hostname, err)
-		}
-		caCrt := filepath.Join(cfg.CaDir, "ca.crt")
-		caKey := filepath.Join(cfg.CaDir, "ca.key")
-		sign := exec.CommandContext(ctx, certBin, "sign",
-			"-ca-crt", caCrt, "-ca-key", caKey,
-			"-in-pub", pubPath, "-name", j.Name,
-			"-ip", j.IPCIDR, "-subnets", j.Subnets,
-			"-duration", cfg.Duration, "-out-crt", crtPath)
-		if out, err := sign.CombinedOutput(); err != nil {
-			_ = os.RemoveAll(tmp)
-			return fmt.Errorf("%s: nebula-cert sign: %w\n%s", j.Hostname, err, out)
-		}
-		verify := exec.CommandContext(ctx, certBin, "verify",
-			"-ca", caCrt, "-crt", crtPath)
-		if out, err := verify.CombinedOutput(); err != nil {
-			_ = os.RemoveAll(tmp)
-			return fmt.Errorf("%s: nebula-cert verify: %w\n%s", j.Hostname, err, out)
 		}
 		crt, err := os.ReadFile(crtPath)
 		_ = os.RemoveAll(tmp)

@@ -185,3 +185,53 @@ func TestSSHFetchHostPub(t *testing.T) {
 		t.Fatal("cancelled dial want error")
 	}
 }
+
+func TestSignAllPassesGroupsAndOmitsEmptySubnets(t *testing.T) {
+	dir := t.TempDir()
+	argsLog := filepath.Join(dir, "args.log")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$*\" >> " + argsLog + "\n" +
+		"out=''\nprev=''\nfor a in \"$@\"; do\n  if [ \"$prev\" = '-out-crt' ]; then out=\"$a\"; fi\n  prev=\"$a\"\ndone\n" +
+		"[ -n \"$out\" ] && printf 'CERTDATA\\n' > \"$out\"\nexit 0\n"
+	certBin := filepath.Join(dir, "nebula-cert")
+	if err := os.WriteFile(certBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	caDir := caFixture(t)
+	varsDir := t.TempDir()
+	cfg := SignConfig{CaDir: caDir, VarsDir: varsDir, Duration: "8760h"}
+	jobs := []SignJob{
+		{
+			Hostname: "hub-a", Name: "hub-a",
+			IPCIDR: "172.29.0.1/24", Subnets: "10.0.0.1/32",
+			Groups: []string{"lighthouse", "site-dc1"}, Pub: "UHViQQ==",
+		},
+		{
+			Hostname: "plain", Name: "plain",
+			IPCIDR: "172.29.0.2/24", Subnets: "",
+			Groups: nil, Pub: "UHViQg==",
+		},
+	}
+	if err := SignAll(context.Background(), certBin, cfg, jobs); err != nil {
+		t.Fatalf("SignAll: %v", err)
+	}
+	logged, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(logged)), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 nebula-cert invocations (sign+verify x2), got:\n%s", logged)
+	}
+	if !strings.Contains(lines[0], "-networks 172.29.0.1/24") ||
+		!strings.Contains(lines[0], "-unsafe-networks 10.0.0.1/32") ||
+		!strings.Contains(lines[0], "-groups lighthouse,site-dc1") {
+		t.Fatalf("hub-a sign args missing expected flags: %s", lines[0])
+	}
+	if strings.Contains(lines[2], "-unsafe-networks") ||
+		strings.Contains(lines[2], "-groups") ||
+		strings.Contains(lines[2], "-subnets") ||
+		strings.Contains(lines[2], "-ip ") {
+		t.Fatalf("plain sign args leaked empty/legacy flags: %s", lines[2])
+	}
+}

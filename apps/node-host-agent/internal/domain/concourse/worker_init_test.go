@@ -930,3 +930,13 @@ func TestWorkerInitCacheDirContract(t *testing.T) {
 		t.Fatal("dead ytt dir must be removed from ScaffoldCacheDirs and PersistentCacheDirs")
 	}
 }
+
+func TestParseBtrfsSubvolumeListPathsWithSpaces(t *testing.T) {
+	out := "ID 257 gen 12 top level 5 path volumes/live/my volume with spaces\n" +
+		"ID 258 gen 13 top level 5 path volumes/live/normal\n"
+	got := parseBtrfsSubvolumeListPaths(out)
+	want := []string{"volumes/live/my volume with spaces", "volumes/live/normal"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("parseBtrfsSubvolumeListPaths = %q, want %q", got, want)
+	}
+}

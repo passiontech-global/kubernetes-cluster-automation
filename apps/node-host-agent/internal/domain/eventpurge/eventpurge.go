@@ -34,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
@@ -214,7 +215,7 @@ func Run(ctx context.Context, cfg Config, cutoff time.Time, out io.Writer) error
 	if capped {
 		toDelete = targets[:cfg.MaxDeletes]
 	}
-	ok, errs, firstErr := deleteAllTargets(ctx, client, cfg.API, toDelete, cfg.Workers)
+	ok, errs, firstErr, abortReason := deleteAllTargetsWithBreaker(ctx, client, cfg.API, toDelete, cfg.Workers)
 	_, _ = fmt.Fprintf(out, "deleted=%d errors=%d\n", ok, errs)
 	if capped {
 		_, _ = fmt.Fprintf(out, "skipped_by_cap=%d\n", len(targets)-len(toDelete))
@@ -224,10 +225,14 @@ func Run(ctx context.Context, cfg Config, cutoff time.Time, out io.Writer) error
 		// a wedged apiserver and a 404 storm all read "errors=N".
 		_, _ = fmt.Fprintf(out, "first error: %s\n", firstErr)
 	}
-	// SIGTERM or a caller's bounded deadline killing the run mid-purge
-	// leaves a partial delete: report `deleted=N aborted` and fail the
-	// run instead of the old unconditional nil that scored the partial
-	// purge as a clean exit-0.
+	// SIGTERM, caller deadline, or NOSPACE/consecutive-5xx circuit-breaker
+	// trip leaves a partial purge: report `deleted=N aborted` and fail fast
+	// so etcdmaint can still execute inside the shared guard window.
+	if abortReason != "" {
+		_, _ = fmt.Fprintf(out, "deleted=%d aborted: %s\n", ok, abortReason)
+		return fmt.Errorf("purge aborted after deleted=%d of %d: %s",
+			ok, len(toDelete), abortReason)
+	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		_, _ = fmt.Fprintf(out, "deleted=%d aborted: %v\n", ok, ctxErr)
 		return fmt.Errorf("purge aborted after deleted=%d of %d: %w",
@@ -351,7 +356,72 @@ const (
 	deleteMaxAttempts = 4
 	deleteBackoffBase = 500 * time.Millisecond
 	deleteBackoffCap  = 30 * time.Second
+	// consecutive5xxBreakerLimit trips early when sustained 5xx responses
+	// indicate backend outage rather than a single transient object error
+	// (single-event 4-attempt 5xx/429 retries stay below this threshold).
+	consecutive5xxBreakerLimit = 8
 )
+
+type deleteCircuitBreaker struct {
+	limit        int64
+	consec5xx    atomic.Int64
+	tripReasonMu sync.Mutex
+	tripReason   string
+	cancel       context.CancelFunc
+}
+
+func (b *deleteCircuitBreaker) trip(reason string) {
+	if b == nil {
+		return
+	}
+	b.tripReasonMu.Lock()
+	if b.tripReason == "" {
+		b.tripReason = reason
+	}
+	b.tripReasonMu.Unlock()
+	if b.cancel != nil {
+		b.cancel()
+	}
+}
+
+func (b *deleteCircuitBreaker) reason() string {
+	if b == nil {
+		return ""
+	}
+	b.tripReasonMu.Lock()
+	defer b.tripReasonMu.Unlock()
+	return b.tripReason
+}
+
+func isEtcdNoSpaceBody(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	return bytes.Contains(bytes.ToLower(body), []byte("database space exceeded"))
+}
+
+// recordResponse inspects one DELETE outcome and trips immediately on etcd
+// NOSPACE or after limit consecutive 5xx responses across workers. Returns true
+// when the caller must stop retrying the current target immediately.
+func (b *deleteCircuitBreaker) recordResponse(code int, body []byte) bool {
+	if b == nil {
+		return false
+	}
+	if isEtcdNoSpaceBody(body) {
+		b.trip("etcd database space exceeded")
+		return true
+	}
+	switch {
+	case code/100 == 2 || code == http.StatusNotFound || code == http.StatusGone:
+		b.consec5xx.Store(0)
+	case code/100 == 5:
+		if b.consec5xx.Add(1) >= b.limit {
+			b.trip(fmt.Sprintf("consecutive HTTP 5xx (%d)", b.limit))
+			return true
+		}
+	}
+	return false
+}
 
 // deleteOne issues one event DELETE. 2xx counts as ok — and so do
 // 404/410, since an event GC'd or deleted between LIST and DELETE is
@@ -371,6 +441,10 @@ func deleteOne(ctx context.Context, client *http.Client, base, p string) (ok boo
 }
 
 func deleteOneTarget(ctx context.Context, client *http.Client, base string, target staleTarget) (ok bool, detail string) {
+	return deleteOneTargetWithBreaker(ctx, client, base, target, nil)
+}
+
+func deleteOneTargetWithBreaker(ctx context.Context, client *http.Client, base string, target staleTarget, breaker *deleteCircuitBreaker) (ok bool, detail string) {
 	var body []byte
 	if target.uid != "" {
 		body, _ = json.Marshal(struct {
@@ -389,11 +463,15 @@ func deleteOneTarget(ctx context.Context, client *http.Client, base string, targ
 	}
 	p := target.path
 	for attempt := 0; ; attempt++ {
-		code, hdr, _, err := doReq(ctx, client, http.MethodDelete, base+p, "", body)
+		code, hdr, respBody, err := doReq(ctx, client, http.MethodDelete, base+p, "", body)
 		if err != nil {
 			// Transport-level (dial, TLS, client timeout, dead ctx):
 			// retrying into a dying run would only burn the budget.
 			return false, fmt.Sprintf("%s: %v", p, err)
+		}
+		if breaker != nil && breaker.recordResponse(code, respBody) {
+			return false, fmt.Sprintf("%s: HTTP %d (circuit breaker: %s)",
+				p, code, breaker.reason())
 		}
 		switch {
 		case code/100 == 2, code == http.StatusNotFound, code == http.StatusGone:
@@ -468,13 +546,25 @@ func deleteAll(ctx context.Context, client *http.Client, base string,
 
 func deleteAllTargets(ctx context.Context, client *http.Client, base string,
 	targets []staleTarget, workers int) (ok, errs int, firstErr string) {
+	ok, errs, firstErr, _ = deleteAllTargetsWithBreaker(ctx, client, base, targets, workers)
+	return ok, errs, firstErr
+}
+
+func deleteAllTargetsWithBreaker(ctx context.Context, client *http.Client, base string,
+	targets []staleTarget, workers int) (ok, errs int, firstErr, abortReason string) {
+	poolCtx, poolCancel := context.WithCancel(ctx)
+	defer poolCancel()
+	breaker := &deleteCircuitBreaker{
+		limit:  consecutive5xxBreakerLimit,
+		cancel: poolCancel,
+	}
 	jobs := make(chan staleTarget)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	for range workers {
 		wg.Go(func() {
 			for target := range jobs {
-				good, detail := deleteOneTarget(ctx, client, base, target)
+				good, detail := deleteOneTargetWithBreaker(poolCtx, client, base, target, breaker)
 				mu.Lock()
 				if good {
 					ok++
@@ -491,18 +581,18 @@ func deleteAllTargets(ctx context.Context, client *http.Client, base string,
 	for _, target := range targets {
 		select {
 		case jobs <- target:
-		case <-ctx.Done():
+		case <-poolCtx.Done():
 			// Stop feeding; jobs is UNBUFFERED so "in-flight" is just
 			// the paths a worker already received — those still settle
 			// into the counters while wg.Wait drains the pool.
 			close(jobs)
 			wg.Wait()
-			return ok, errs, firstErr
+			return ok, errs, firstErr, breaker.reason()
 		}
 	}
 	close(jobs)
 	wg.Wait()
-	return ok, errs, firstErr
+	return ok, errs, firstErr, breaker.reason()
 }
 
 func truncate(s string, n int) string {

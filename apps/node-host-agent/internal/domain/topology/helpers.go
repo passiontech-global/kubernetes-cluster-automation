@@ -5,6 +5,7 @@
 package topology
 
 import (
+	"net/netip"
 	"slices"
 	"strings"
 
@@ -25,6 +26,9 @@ func nodeNameOf(v any) string {
 // registry does not pin one (ops/nebulasign shares the derivation,
 // which is why it is exported rather than duplicated).
 func LastOctet(ip string) string {
+	if addr, err := netip.ParseAddr(strings.TrimSpace(ip)); err == nil && addr.Is6() {
+		return ""
+	}
 	if i := strings.LastIndex(ip, "."); i >= 0 {
 		return ip[i+1:]
 	}

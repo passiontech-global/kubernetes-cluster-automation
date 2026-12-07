@@ -413,3 +413,57 @@ func TestRunR2OnlySetsKineOKAndJoinsConfigMapError(t *testing.T) {
 		t.Fatalf("expected both target failure and kube client error in joined err, got: %v", err)
 	}
 }
+
+func TestPickLoopbackPortAndCanceledCtxStillReports(t *testing.T) {
+	p, err := pickLoopbackPort(t.Context())
+	if err != nil || p <= 0 {
+		t.Fatalf("pickLoopbackPort = (%d, %v)", p, err)
+	}
+	dir := t.TempDir()
+	if err := chownTree(dir, os.Geteuid(), os.Getegid()); err != nil {
+		t.Fatalf("chownTree: %v", err)
+	}
+
+	var tgCalls int
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		tgCalls++
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer tgSrv.Close()
+
+	secretsDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(secretsDir, "kine"), 0o755)
+	_ = os.WriteFile(filepath.Join(secretsDir, "kine", "kine-pg-password"), []byte("pw"), 0o600)
+
+	cs := fake.NewSimpleClientset()
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var out bytes.Buffer
+	err = Run(cctx, Config{
+		ClusterName:      "nonprod",
+		DBHosts:          []string{"::1"},
+		Namespace:        "node-ops",
+		StatusConfigMap:  "dr-restore-verifier-status",
+		ScratchDir:       t.TempDir(),
+		StatusDir:        t.TempDir(),
+		SecretsDir:       secretsDir,
+		TelegramAPIBase:  tgSrv.URL,
+		TelegramBotToken: "tok",
+		TelegramChatID:   "-1001",
+		Kube:             cs,
+		DumpFunc: func(ctx context.Context, _, _, _, _ string) error {
+			return ctx.Err()
+		},
+		Out:    &out,
+		ErrOut: &out,
+	})
+	if err == nil {
+		t.Fatal("expected target failure on canceled dump")
+	}
+	if tgCalls != 1 {
+		t.Fatalf("expected Telegram alert despite canceled ctx, got %d", tgCalls)
+	}
+	if _, cerr := cs.CoreV1().ConfigMaps("node-ops").Get(context.Background(), "dr-restore-verifier-status", metav1.GetOptions{}); cerr != nil {
+		t.Fatalf("expected status ConfigMap upsert despite canceled ctx: %v", cerr)
+	}
+}
