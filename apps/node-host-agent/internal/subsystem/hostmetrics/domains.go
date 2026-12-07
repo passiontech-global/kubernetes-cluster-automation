@@ -44,16 +44,13 @@ type scrapeCtx struct {
 }
 
 // SAPubHashHelp is the canonical # HELP text for node_k0s_sa_pub_fingerprint_hash,
-// shared with controllerhygiene/pki so node_exporter textfiles never disagree.
-const SAPubHashHelp = "SHA-256 fingerprint of the k0s ServiceAccount " +
-	"token signer public key (sa.pub) — a differing hash across " +
-	"control-plane nodes is signer key skew (TokenRequest 401s)."
+// shared with controllerhygiene/pki so node_exporter textfiles never disagree
+// (pki/help_parity_test.go pins the parity).
+const SAPubHashHelp = "SHA-256 fingerprint of the k0s ServiceAccount signer public key (sa.pub)."
 
 // FrontProxyCAHashHelp is the canonical # HELP text for
 // node_k0s_front_proxy_ca_fingerprint_hash, shared with controllerhygiene/pki.
-const FrontProxyCAHashHelp = "SHA-256 fingerprint of the k0s front-proxy " +
-	"CA certificate (front-proxy-ca.crt) — a differing hash across " +
-	"control-plane nodes indicates aggregation CA skew."
+const FrontProxyCAHashHelp = "SHA-256 fingerprint of the k0s front-proxy CA certificate (front-proxy-ca.crt)."
 
 // descMeta carries one exported series family — the desc Describe()
 // serves plus the textfile writer's fqName/HELP short form (a
