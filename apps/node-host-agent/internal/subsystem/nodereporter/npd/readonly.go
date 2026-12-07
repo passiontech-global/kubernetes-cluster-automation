@@ -77,7 +77,7 @@ func (m *Monitor) SyncReadonlyMounts(ctx context.Context, s Sink) error {
 		if err := s.EmitEvent(ctx, readonlyProblemReason, m.readonlyFSMsg); err != nil {
 			logger().Error("nodereporter: event emit failed",
 				"reason", readonlyProblemReason, "error", err)
-			return nil
+			return fmt.Errorf("emit %s event: %w", readonlyProblemReason, err)
 		}
 		m.readonlyEventSent = true
 	}

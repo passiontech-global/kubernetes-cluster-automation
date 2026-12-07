@@ -202,30 +202,6 @@ var staleConditionDef = conditionDef{
 // by design.
 var conditionDefs = buildConditionDefs()
 
-// conditionLatchKeys is the deduplicated set of all latch keys
-// referenced by conditionDefs (primary + alts), used to fold
-// RAM-only ramEpochs latches into latchIndex without per-cycle sorting.
-var conditionLatchKeys = buildConditionLatchKeys()
-
-func buildConditionLatchKeys() []string {
-	seen := make(map[string]bool, len(conditionDefs))
-	var keys []string
-	add := func(k string) {
-		if k == "" || seen[k] {
-			return
-		}
-		seen[k] = true
-		keys = append(keys, k)
-	}
-	for _, d := range conditionDefs {
-		add(d.stateKey)
-		for _, alt := range d.altStateKeys {
-			add(alt)
-		}
-	}
-	return keys
-}
-
 // buildConditionDefs projects latchdefs.CondDefs onto conditionOrder.
 func buildConditionDefs() []conditionDef {
 	defs := make([]conditionDef, 0, len(conditionOrder))
@@ -475,10 +451,8 @@ func (r *Reporter) latchIndex() map[string]bool {
 		}
 	}
 	if r.state != nil {
-		for _, k := range conditionLatchKeys {
-			if !out[k] && r.state.Exists(k) {
-				out[k] = true
-			}
+		for _, k := range r.state.RAMLatches() {
+			out[k] = true
 		}
 	}
 	return out

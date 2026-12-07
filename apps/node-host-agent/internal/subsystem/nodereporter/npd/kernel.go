@@ -245,7 +245,17 @@ func (m *Monitor) SyncKernelMonitor(ctx context.Context, s Sink) error {
 		}
 	}
 	var failed []journalwatch.Entry
-	for _, l := range lines {
+	var errs []error
+	for i, l := range lines {
+		if ctx.Err() != nil {
+			for _, rem := range lines[i:] {
+				if rem.entry != nil {
+					failed = append(failed, *rem.entry)
+				}
+			}
+			errs = append(errs, ctx.Err())
+			break
+		}
 		if replay {
 			// kmsg records: age = uptime - usec. Unknown ts or an
 			// unreadable uptime → drop the backlog line rather than
@@ -257,9 +267,24 @@ func (m *Monitor) SyncKernelMonitor(ctx context.Context, s Sink) error {
 				continue
 			}
 		}
-		if !m.processKernelLine(ctx, s, l.msg) && l.entry != nil {
-			failed = append(failed, *l.entry)
+		var key string
+		var done map[string]bool
+		if l.entry != nil {
+			key = entryEmitKey(journalSubKernel, *l.entry)
+			done = m.requeueDone(key)
 		}
+		if err := m.processKernelLineErr(ctx, s, l.msg, &done); err != nil {
+			errs = append(errs, err)
+			if l.entry != nil {
+				failed = append(failed, *l.entry)
+				m.saveRequeueDone(key, done)
+			}
+		} else if key != "" {
+			m.clearRequeueDone(key)
+		}
+	}
+	if len(failed) == 0 {
+		m.clearSubscriberRequeueDone(journalSubKernel)
 	}
 	// Journal-mode emit failures requeue their entries — the shared
 	// cursor advanced at fetch, so the pending queue is the
@@ -270,6 +295,10 @@ func (m *Monitor) SyncKernelMonitor(ctx context.Context, s Sink) error {
 	if err := m.kernelJournal.Requeue(journalSubKernel, failed); err != nil {
 		logger().Error("nodereporter: journal requeue failed",
 			"subscriber", journalSubKernel, "error", err)
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("kernel monitor sync: %w", errors.Join(errs...))
 	}
 	return nil
 }
@@ -283,7 +312,14 @@ func (m *Monitor) SyncKernelMonitor(ctx context.Context, s Sink) error {
 // an empty LogFile, so the STATE-ENTER never circles back into the
 // filelog rules the reporter tails.
 func (m *Monitor) processKernelLine(ctx context.Context, s Sink, msg string) bool {
-	ok := m.matchEventRules(ctx, s, kernelTempRules, msg)
+	return m.processKernelLineErr(ctx, s, msg, nil) == nil
+}
+
+func (m *Monitor) processKernelLineErr(ctx context.Context, s Sink, msg string, done *map[string]bool) error {
+	var errs []error
+	if err := m.matchEventRulesDone(ctx, s, kernelTempRules, msg, done); err != nil {
+		errs = append(errs, err)
+	}
 	if kernelDeadlockRe.MatchString(msg) {
 		if !m.kernelDeadlock {
 			// Permanent: latch True for the agent lifetime (NPD
@@ -294,24 +330,39 @@ func (m *Monitor) processKernelLine(ctx context.Context, s Sink, msg string) boo
 			m.kernelDeadlock = true
 			m.kernelDeadlockMsg = msg
 		}
-		if !m.kernelDeadlockEventSent {
-			// The transition Event is emit-once — a refused write
-			// returns false so the journal entry requeues and the
-			// emit retries (kmsg records retry on the next matching
-			// line instead — ring reads carry no cursor). Bump the
-			// counter only once EmitEvent lands so requeued lines
-			// do not inflate problem_counter during API outages.
-			if err := s.EmitEvent(ctx, kernelDeadlockProblemReason,
-				m.kernelDeadlockMsg); err != nil {
-				logger().Error("nodereporter: event emit failed",
-					"reason", kernelDeadlockProblemReason, "error", err)
-				ok = false
+		alreadyBumped := done != nil && (*done)[kernelDeadlockProblemReason]
+		if !alreadyBumped {
+			if !m.kernelDeadlockEventSent {
+				// The transition Event is emit-once — a refused write
+				// returns false so the journal entry requeues and the
+				// emit retries (kmsg records retry on the next matching
+				// line instead — ring reads carry no cursor). Bump the
+				// counter only once EmitEvent lands so requeued lines
+				// do not inflate problem_counter during API outages.
+				if err := s.EmitEvent(ctx, kernelDeadlockProblemReason,
+					m.kernelDeadlockMsg); err != nil {
+					logger().Error("nodereporter: event emit failed",
+						"reason", kernelDeadlockProblemReason, "error", err)
+					errs = append(errs, err)
+				} else {
+					m.kernelDeadlockEventSent = true
+					if done != nil {
+						if *done == nil {
+							*done = make(map[string]bool)
+						}
+						(*done)[kernelDeadlockProblemReason] = true
+					}
+					s.BumpCounter(kernelDeadlockProblemReason)
+				}
 			} else {
-				m.kernelDeadlockEventSent = true
+				if done != nil {
+					if *done == nil {
+						*done = make(map[string]bool)
+					}
+					(*done)[kernelDeadlockProblemReason] = true
+				}
 				s.BumpCounter(kernelDeadlockProblemReason)
 			}
-		} else {
-			s.BumpCounter(kernelDeadlockProblemReason)
 		}
 	}
 	for _, hr := range kernelHungLatchRules {
@@ -319,5 +370,5 @@ func (m *Monitor) processKernelLine(ctx context.Context, s Sink, msg string) boo
 			s.EnterLatch(hr.latch, msg)
 		}
 	}
-	return ok
+	return errors.Join(errs...)
 }

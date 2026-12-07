@@ -1441,3 +1441,42 @@ func TestSyncLogEventsMultiRuleSingleLinePartialFailure(t *testing.T) {
 		t.Fatalf("after recovery CiliumWireGuardPeerDrift=%v, want 1", got)
 	}
 }
+
+func TestRotationCopytruncateDoesNotReadUnrelatedDot1TailAndSyncErrorSurfaces(t *testing.T) {
+	e := fixture(t)
+	// First scan establishes r.logFi and a large logOffset on live file so a
+	// shorter copytruncate rewrite shrinks fi.Size() < r.logOffset cleanly.
+	e.appendLog(t, latchdefs.StateEnterPrefix+"fs-readonly (initial long line padding so copytruncate shrinks file size)")
+	if err := e.r.syncLogEvents(context.Background()); err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+
+	// Write a stale unrelated .1 file (different inode) and copytruncate live log
+	// in-place (same inode, smaller size than logOffset).
+	staleLine := e.now.Format(time.RFC3339) + " " + latchdefs.StateEnterPrefix + "disk-pre-fail (stale-dot1)\n"
+	if err := os.WriteFile(e.log+".1", []byte(strings.Repeat(" ", int(e.r.logOffset))+staleLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.log, []byte(e.now.Format(time.RFC3339)+" "+latchdefs.StateEnterPrefix+"swap-thrashing (fresh)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.r.syncLogEvents(context.Background()); err != nil {
+		t.Fatalf("post-copytruncate sync: %v", err)
+	}
+	if got := e.counter("DiskPreFail"); got != 0 {
+		t.Fatalf("DiskPreFail=%v, want 0 (must not read unrelated .1 on copytruncate)", got)
+	}
+	if got := e.counter("SwapThrashing"); got != 1 {
+		t.Fatalf("SwapThrashing=%v, want 1", got)
+	}
+
+	// M-37: Event create failure must be returned by syncLogEvents.
+	e.cs.Fake.PrependReactor("create", "events",
+		func(_ k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("apiserver down")
+		})
+	e.appendLog(t, latchdefs.StateEnterPrefix+"clock-skew (emit-error-test)")
+	if err := e.r.syncLogEvents(context.Background()); err == nil {
+		t.Fatal("expected syncLogEvents to return error when Event emission fails")
+	}
+}
