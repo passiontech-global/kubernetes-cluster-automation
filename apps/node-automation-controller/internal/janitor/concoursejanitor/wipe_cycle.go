@@ -79,10 +79,10 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 				if j.trashDraining(ctx, s.node, log) {
 					log.Info("SKIP: fresh-worker baseline stamp deferred — .trash-* async deletion still draining",
 						"pod", podName, "node", s.node)
-				} else if err := j.annotateBaseline(ctx, pod, s.usedGiB); err != nil {
+				} else if executed, err := j.annotateBaseline(ctx, pod, s.usedGiB); err != nil {
 					log.Info("WARN: fresh-worker baseline annotate failed",
 						"pod", podName, "error", err)
-				} else {
+				} else if executed {
 					if !s.fromProm {
 						s.workdirGiB, s.workdirOK = 0, true
 					}
@@ -247,10 +247,13 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 					"preUsedGiB", s.usedGiB, "postUsedGiB", s2.usedGiB)
 				wd = intOr(s2.workdirGiB, s2.workdirOK)
 			} else {
-				if err := j.annotateBaseline(ctx, np, s2.usedGiB); err != nil {
+				if executed, err := j.annotateBaseline(ctx, np, s2.usedGiB); err != nil {
 					log.Info("WARN: baseline annotate failed", "pod", podName, "error", err)
+				} else if executed {
+					wd = "0"
+				} else {
+					wd = intOr(s2.workdirGiB, s2.workdirOK)
 				}
-				wd = "0"
 			}
 		}
 		log.Info("=== after wipe ===",

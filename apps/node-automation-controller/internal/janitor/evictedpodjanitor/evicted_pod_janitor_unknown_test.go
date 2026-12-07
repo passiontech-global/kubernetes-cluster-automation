@@ -250,4 +250,23 @@ func TestEvictedPodJanitorHardeningM25M26R14(t *testing.T) {
 			t.Fatal("second unknown pod u-2 bypassed fleet heal budget=1")
 		}
 	})
+
+	t.Run("M17_evictionTime_uses_PodReady_False_transition_when_no_terminated_container", func(t *testing.T) {
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		created := now.Add(-48 * time.Hour)
+		evictedAt := now.Add(-15 * time.Minute)
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "evicted-fresh", CreationTimestamp: metav1.NewTime(created)},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodFailed, Reason: "Evicted",
+				Conditions: []corev1.PodCondition{{
+					Type: corev1.PodReady, Status: corev1.ConditionFalse,
+					LastTransitionTime: metav1.NewTime(evictedAt),
+				}},
+			},
+		}
+		if got := evictionTime(pod); !got.Equal(evictedAt) {
+			t.Fatalf("M17: evictionTime = %v, want %v (PodReady=False transition)", got, evictedAt)
+		}
+	})
 }

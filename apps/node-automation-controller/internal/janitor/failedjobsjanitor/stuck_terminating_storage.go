@@ -263,7 +263,7 @@ func (j *failedJobsJanitor) clusterPodUsesClaimRefWithCensus(ctx context.Context
 	if census == nil {
 		census = &pvcCensus{}
 	}
-	pr, err, cached := census.probeNamespacePodClaims(ctx, j, ref.Namespace)
+	pr, err, cached := census.probeNamespacePodClaimsLive(ctx, j, ref.Namespace)
 	if err != nil {
 		return true, err, cached
 	}

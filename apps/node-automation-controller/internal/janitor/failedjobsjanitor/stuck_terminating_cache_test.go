@@ -166,4 +166,52 @@ func TestDestructiveLiveConfirmGatesBypassWarmSharedCensus(t *testing.T) {
 			t.Fatalf("terminal pod must survive when live pod missing from warm SharedCensus: %v", err)
 		}
 	})
+
+	t.Run("H2_workspacePVCRefs_fails_closed_on_mixed_or_non_batch_owner", func(t *testing.T) {
+		pvcMixed := &metav1.PartialObjectMetadata{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "cicd",
+				Name:      "shared-claim",
+				OwnerReferences: []metav1.OwnerReference{
+					{APIVersion: "batch/v1", Kind: "Job", Name: "job-done"},
+					{APIVersion: "apps/v1", Kind: "StatefulSet", Name: "db"},
+				},
+			},
+		}
+		if refs := workspacePVCRefs(pvcMixed); len(refs) != 0 {
+			t.Fatalf("H2: mixed Job+StatefulSet ownerRefs yielded %+v, want nil", refs)
+		}
+		pvcCustomJob := &metav1.PartialObjectMetadata{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "cicd",
+				Name:      "custom-job-claim",
+				OwnerReferences: []metav1.OwnerReference{
+					{APIVersion: "custom.io/v1", Kind: "Job", Name: "custom-job"},
+				},
+			},
+		}
+		if refs := workspacePVCRefs(pvcCustomJob); len(refs) != 0 {
+			t.Fatalf("H2: non-batch Job ownerRef yielded %+v, want nil", refs)
+		}
+	})
+
+	t.Run("H3_pvcMountThreatenable_bypasses_warm_census_for_failed_pod_on_dead_node", func(t *testing.T) {
+		deadNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "dead-node"}}
+		pvc := stPVC("apps", "pvc-dead-failed", "")
+		cs := fake.NewSimpleClientset(deadNode, pvc)
+		census := kube.NewSharedCensus(time.Minute)
+		census.Now = func() time.Time { return now }
+		if _, err := census.Pods(t.Context(), cs); err != nil {
+			t.Fatalf("warm census: %v", err)
+		}
+		failedPod := fjjPodClaiming("apps", "late-failed", "pvc-dead-failed", corev1.PodFailed)
+		failedPod.Spec.NodeName = "dead-node"
+		if err := cs.Tracker().Add(failedPod); err != nil {
+			t.Fatalf("add failed pod: %v", err)
+		}
+		j := &failedJobsJanitor{cs: cs, census: census, queue: "failed-jobs-janitor"}
+		if !j.pvcMountThreatenableWithCensus(t.Context(), unstickPVCMeta(pvc), &pvcCensus{}) {
+			t.Fatal("H3: pvcMountThreatenableWithCensus missed Failed pod on dead node via stale WarmPods")
+		}
+	})
 }

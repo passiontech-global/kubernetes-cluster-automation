@@ -88,8 +88,11 @@ func (j *concourseWorkdirJanitor) staleWorkerReason(ctx context.Context,
 	if state, err := j.atc.workerState(ctx, podName); err != nil {
 		log.Info("WARN: worker state read failed — stalled detection degrades to the log tail",
 			"pod", podName, "error", err)
-	} else if state == "stalled" {
-		return "tsa-state-stalled"
+	} else {
+		switch state {
+		case "stalled", "landed", "landing", "retiring", "retired":
+			return "tsa-state-" + state
+		}
 	}
 	tail := j.workerLogTail
 	if tail == nil {

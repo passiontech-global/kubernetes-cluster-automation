@@ -490,3 +490,50 @@ func TestFetchWorkerLogTail(t *testing.T) {
 		}
 	})
 }
+
+func TestH5AndM15ConcourseJanitorFixes(t *testing.T) {
+	now := time.Now()
+	old := now.Add(-cjSteadyWorkerMinAge - time.Minute)
+	for _, st := range []string{"landed", "landing", "retiring", "retired"} {
+		t.Run("H5_replaces_under_cap_worker_stuck_in_"+st, func(t *testing.T) {
+			var events []string
+			cs := fake.NewSimpleClientset(
+				cjWorkerSTS(1),
+				cjSteadyWorkerPod("concourse-worker-0", "uid-0", "node-a", old),
+				cjReadySibling(),
+				cjLocalUsers(),
+			)
+			cjReplaceOnDelete(cs, &events, true)
+			stats := &cjFakeStats{events: &events, calls: map[string]int{},
+				fn: func(_ string, _ int) (int64, int64, int64, error) {
+					return 50 * gib, 200 * gib, 10 * gib, nil // well under caps
+				}}
+			atc := &cjFakeATC{events: &events, states: map[string]string{
+				"concourse-worker-0":  st,
+				"concourse-worker-99": "running",
+			}}
+			j := cjTestJanitor(cs, stats, atc)
+			if err := j.run(ctx); err != nil {
+				t.Fatalf("j.run(%s): %v", st, err)
+			}
+			if got := cjPod(t, cs, "concourse-worker-0").UID; got != "uid-new-concourse-worker-0" {
+				t.Fatalf("H5: worker-0 in TSA state %q was not replaced (UID=%s)", st, got)
+			}
+		})
+	}
+
+	t.Run("M15_annotateBaseline_reports_false_under_dryrun", func(t *testing.T) {
+		pod := cjWorkerPod("concourse-worker-0", "uid-0", "node-a", true, nil)
+		cs := fake.NewSimpleClientset(pod)
+		j := &concourseWorkdirJanitor{cs: cs, cfg: cjConfig{reqTimeout: 5 * time.Second}}
+		heal.ConfigureDryRun(true, nil)
+		t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
+		executed, err := j.annotateBaseline(ctx, pod, 42)
+		if err != nil {
+			t.Fatalf("annotateBaseline dry-run: %v", err)
+		}
+		if executed {
+			t.Fatal("M15: annotateBaseline reported executed=true under dry-run")
+		}
+	})
+}

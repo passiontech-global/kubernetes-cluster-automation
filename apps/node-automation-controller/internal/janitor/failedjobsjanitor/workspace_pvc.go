@@ -5,6 +5,7 @@ package failedjobsjanitor
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -39,7 +40,10 @@ type workspacePVCRef struct {
 	name string
 }
 
-// workspacePVCRefs harvests every batch/v1 Job ownerReference a PVC carries.
+// workspacePVCRefs harvests every batch/* Job ownerReference a PVC carries.
+// If ANY OwnerReference is non-Job or outside the batch/* API group, it fails
+// closed by returning nil so shared/multi-owner PVCs are never misclassified as
+// Job-only workspaces.
 func workspacePVCRefs(pvc *metav1.PartialObjectMetadata) []workspacePVCRef {
 	var refs []workspacePVCRef
 	seen := map[workspacePVCRef]bool{}
@@ -52,9 +56,10 @@ func workspacePVCRefs(pvc *metav1.PartialObjectMetadata) []workspacePVCRef {
 		refs = append(refs, ref)
 	}
 	for _, or := range pvc.OwnerReferences {
-		if or.Kind == "Job" {
-			add(or.Kind, or.Name)
+		if or.Kind != "Job" || !strings.HasPrefix(or.APIVersion, "batch/") {
+			return nil
 		}
+		add(or.Kind, or.Name)
 	}
 	return refs
 }

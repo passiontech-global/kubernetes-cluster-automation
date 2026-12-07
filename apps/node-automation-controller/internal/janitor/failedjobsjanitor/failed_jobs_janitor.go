@@ -96,6 +96,9 @@ func Setup(d shared.Deps) error {
 }
 
 func (j *failedJobsJanitor) run(ctx context.Context) error {
+	if j.now != nil {
+		j.stuckPVCReapHeals.PruneExpired(j.now.Now(), pvcTerminalPodReapCooldown)
+	}
 	// The failed-Job sweep historically aborted the run on a list
 	// error — keep that contract (a flap on the typed list skips the
 	// other duties rather than half-populating their ledgers).

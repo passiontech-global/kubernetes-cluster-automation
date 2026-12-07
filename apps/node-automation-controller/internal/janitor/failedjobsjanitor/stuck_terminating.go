@@ -226,9 +226,9 @@ type pvcCensus struct {
 	pvsErr            error
 	pvsSet            bool
 	nsClaims          map[string]pvcUseProbe
-	unstickFresh      map[string]pvcUseProbe
 	batchUnstickFresh bool
 	nsPodClaims       map[string]nsPodClaimsProbe
+	nsPodClaimsLive   map[string]nsPodClaimsProbe
 	vas               []storagev1.VolumeAttachment
 	vasErr            error
 	vasSet            bool
@@ -368,28 +368,22 @@ func (j *failedJobsJanitor) unstickPVCProtectionWithCensus(ctx context.Context,
 		return false // still referenced — the finalizer is doing its job
 	}
 	// Fresh re-proof right before the destructive patch. Inside a multi-PVC
-	// auditStuckTerminating sweep, cache the fresh quorum re-query per namespace
-	// so N stuck PVCs in the same namespace pay 1 fresh scan instead of N.
+	// auditStuckTerminating sweep, reuse a single live quorum per-NS scan
+	// across fresh claim checks AND pvcMountThreatenableWithCensus
+	// (bypassing WarmPods and scanning all Pod phases including Failed).
 	var freshClaims map[string]bool
 	var err error
 	if census.batchUnstickFresh {
-		if census.unstickFresh == nil {
-			census.unstickFresh = map[string]pvcUseProbe{}
-		}
-		fprobe, fok := census.unstickFresh[pvc.Namespace]
-		if !fok {
-			fprobe.claims, fprobe.err = j.claimedPVCNamesLive(ctx, pvc.Namespace)
-			if fprobe.err != nil {
+		prLive, liveErr, liveCached := census.probeNamespacePodClaimsLive(ctx, j, pvc.Namespace)
+		if liveErr != nil {
+			if !liveCached {
 				metrics.IncError(j.queue)
 			}
-			census.unstickFresh[pvc.Namespace] = fprobe
-		}
-		freshClaims, err = fprobe.claims, fprobe.err
-		if err != nil {
-			log.Error(err, "fresh pod re-query failed — keeping pvc-protection finalizer (fail closed)",
-				"pvc", pvc.Namespace+"/"+pvc.Name, "cached", fok)
+			log.Error(liveErr, "fresh pod re-query failed — keeping pvc-protection finalizer (fail closed)",
+				"pvc", pvc.Namespace+"/"+pvc.Name, "cached", liveCached)
 			return false
 		}
+		freshClaims = prLive.liveClaims
 	} else {
 		freshClaims, err = j.claimedPVCNamesLive(ctx, pvc.Namespace)
 		if err != nil {
@@ -774,6 +768,7 @@ func (j *failedJobsJanitor) reapBlockingTerminalPVCPodsWithCensus(
 		}
 
 		j.stuckPVCReapHeals.Stamp(ledgerKey, now)
+		j.census.MarkPodDeleted(live.UID)
 		deleted++
 		log.Info("REAP: deleted blocking terminal pod on Terminating PVC",
 			"pod", live.Namespace+"/"+live.Name, "phase", live.Status.Phase,
@@ -799,18 +794,38 @@ func (j *failedJobsJanitor) reapBlockingTerminalPVCPodsWithCensus(
 				"pod", live.Namespace+"/"+live.Name, "pvc", pvc.Namespace+"/"+pvc.Name)
 		}
 	}
+	if deleted > 0 && census.nsPodClaimsLive != nil {
+		delete(census.nsPodClaimsLive, pvc.Namespace)
+	}
 	return deleted
 }
 
 func (c *pvcCensus) probeNamespacePodClaims(ctx context.Context,
 	j *failedJobsJanitor, ns string) (nsPodClaimsProbe, error, bool) {
+	return c.probeNamespacePodClaimsWithMode(ctx, j, ns, false)
+}
+
+// probeNamespacePodClaimsLive performs a fresh quorum pod scan in ns (bypassing
+// SharedCensus.WarmPods and scanning all phases including Failed) for
+// destructive unstick/PV gates, memoized per census pass.
+func (c *pvcCensus) probeNamespacePodClaimsLive(ctx context.Context,
+	j *failedJobsJanitor, ns string) (nsPodClaimsProbe, error, bool) {
+	return c.probeNamespacePodClaimsWithMode(ctx, j, ns, true)
+}
+
+func (c *pvcCensus) probeNamespacePodClaimsWithMode(ctx context.Context,
+	j *failedJobsJanitor, ns string, live bool) (nsPodClaimsProbe, error, bool) {
 
 	ready, err, cached := c.readyNodes(ctx, j)
 	if err != nil {
 		return nsPodClaimsProbe{}, err, cached
 	}
-	if c.nsPodClaims != nil {
-		if pr, ok := c.nsPodClaims[ns]; ok {
+	cache := c.nsPodClaims
+	if live {
+		cache = c.nsPodClaimsLive
+	}
+	if cache != nil {
+		if pr, ok := cache[ns]; ok {
 			return pr, pr.err, true
 		}
 	}
@@ -863,7 +878,7 @@ func (c *pvcCensus) probeNamespacePodClaims(ctx context.Context,
 		}
 	}
 	var listErr error
-	if warmPods, warm := j.census.WarmPods(); warm {
+	if warmPods, warm := j.census.WarmPods(); !live && warm {
 		for i := range warmPods {
 			if warmPods[i].Namespace == ns {
 				visitPod(&warmPods[i])
@@ -889,10 +904,17 @@ func (c *pvcCensus) probeNamespacePodClaims(ctx context.Context,
 		readyNodes:         ready,
 		err:                listErr,
 	}
-	if c.nsPodClaims == nil {
-		c.nsPodClaims = map[string]nsPodClaimsProbe{}
+	if live {
+		if c.nsPodClaimsLive == nil {
+			c.nsPodClaimsLive = map[string]nsPodClaimsProbe{}
+		}
+		c.nsPodClaimsLive[ns] = pr
+	} else {
+		if c.nsPodClaims == nil {
+			c.nsPodClaims = map[string]nsPodClaimsProbe{}
+		}
+		c.nsPodClaims[ns] = pr
 	}
-	c.nsPodClaims[ns] = pr
 	return pr, pr.err, false
 }
 
@@ -901,7 +923,7 @@ func (j *failedJobsJanitor) failedPodOnDeadNodeWithCensus(ctx context.Context,
 	if census == nil {
 		census = &pvcCensus{}
 	}
-	pr, err, cached := census.probeNamespacePodClaims(ctx, j, ns)
+	pr, err, cached := census.probeNamespacePodClaimsLive(ctx, j, ns)
 	if err != nil {
 		return "", err, cached
 	}
