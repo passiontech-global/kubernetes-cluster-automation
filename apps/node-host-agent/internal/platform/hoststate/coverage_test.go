@@ -56,6 +56,66 @@ func TestReapStaleLatch(t *testing.T) {
 	}
 }
 
+func TestReapStaleLatchIfOlder(t *testing.T) {
+	var nilStore *Store
+	if nilStore.ReapStaleLatchIfOlder("x", time.Now()) {
+		t.Fatal("nil Store must return false")
+	}
+
+	s, clk, _ := newTestStore(t)
+	s.EnterFrom("shared-x", "owner-1", "entering")
+	// Rewind mtime to 25h ago.
+	old := clk.now.Add(-25 * time.Hour)
+	if err := os.Chtimes(s.Path("shared-x"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	cutoff := clk.now.Add(-24 * time.Hour)
+
+	// Simulate a concurrent refresh between ReadDir/Info and reap:
+	// EnterFrom touches the latch back to clk.now (>= cutoff).
+	s.EnterFrom("shared-x", "owner-2", "refreshing")
+	if s.ReapStaleLatchIfOlder("shared-x", cutoff) {
+		t.Fatal("ReapStaleLatchIfOlder must skip a latch refreshed past cutoff")
+	}
+	if !s.Exists("shared-x") {
+		t.Fatal("refreshed latch must remain on disk")
+	}
+	s.shared.mu.Lock()
+	owners := len(s.shared.owners["shared-x"])
+	s.shared.mu.Unlock()
+	if owners != 2 {
+		t.Fatalf("shared.owners[\"shared-x\"] count = %d, want 2 preserved after skipped reap", owners)
+	}
+
+	// Equal to cutoff (age == maxAge) must NOT reap (cutoff check is strictly before).
+	if err := os.Chtimes(s.Path("shared-x"), cutoff, cutoff); err != nil {
+		t.Fatal(err)
+	}
+	if s.ReapStaleLatchIfOlder("shared-x", cutoff) {
+		t.Fatal("ReapStaleLatchIfOlder must not reap latch whose mtime equals cutoff")
+	}
+
+	// Older than cutoff reaps both the disk file and shared.owners.
+	if err := os.Chtimes(s.Path("shared-x"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	if !s.ReapStaleLatchIfOlder("shared-x", cutoff) {
+		t.Fatal("ReapStaleLatchIfOlder must return true when mtime is before cutoff")
+	}
+	if s.Exists("shared-x") {
+		t.Fatal("stale latch must be removed")
+	}
+	s.shared.mu.Lock()
+	_, ownersLeft := s.shared.owners["shared-x"]
+	s.shared.mu.Unlock()
+	if ownersLeft {
+		t.Fatal("shared.owners entry must be wiped on reap")
+	}
+	if s.ReapStaleLatchIfOlder("shared-x", cutoff) {
+		t.Fatal("missing latch must return false")
+	}
+}
+
 func TestPruneMarkersPrunesRAMOnlyEntries(t *testing.T) {
 	s, _, _ := newTestStore(t)
 	cleanDir := filepath.Clean(s.Dir)

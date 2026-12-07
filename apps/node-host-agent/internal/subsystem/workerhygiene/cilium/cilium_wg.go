@@ -15,10 +15,10 @@ import (
 	"strconv"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
@@ -68,23 +68,39 @@ func ParseCiliumEncryptPeers(out string) (int, bool) {
 // fail-safe direction (it can only blunt a partial-drift signal,
 // never produce the repeated false kill an overcount causes).
 func readyNodeCount(d *wdeps.Deps, ctx context.Context) int {
-	if d == nil || d.Cfg.Client == nil {
+	if d == nil {
 		return 0
 	}
-	// ResourceVersion "0": serve the LIST from the apiserver's watch
-	// cache — expected-peer counting is a best-effort scan the drift
-	// guard re-evaluates every cycle (verdicts ride confirm windows,
-	// so a cache-lag view moves nothing on its own), and the
-	// per-cycle quorum read + etcd fan-out is skipped.
-	list, err := d.Cfg.Client.CoreV1().Nodes().List(ctx, metav1.ListOptions{
-		ResourceVersion: "0",
-	})
-	if err != nil {
-		return 0
+	var nodes []kubeutil.CensusNode
+	if d.Cfg.Census != nil {
+		var ok bool
+		nodes, ok = d.Cfg.Census.Nodes(ctx)
+		if !ok {
+			return 0
+		}
+	} else {
+		if d.Cfg.Client == nil {
+			return 0
+		}
+		// ResourceVersion "0": serve the LIST from the apiserver's watch
+		// cache — expected-peer counting is a best-effort scan the drift
+		// guard re-evaluates every cycle (verdicts ride confirm windows,
+		// so a cache-lag view moves nothing on its own), and the
+		// per-cycle quorum read + etcd fan-out is skipped.
+		list, err := d.Cfg.Client.CoreV1().Nodes().List(ctx, metav1.ListOptions{
+			ResourceVersion: "0",
+		})
+		if err != nil {
+			return 0
+		}
+		nodes = make([]kubeutil.CensusNode, len(list.Items))
+		for i := range list.Items {
+			nodes[i] = kubeutil.ProjectNode(&list.Items[i])
+		}
 	}
 	n := 0
-	for i := range list.Items {
-		node := &list.Items[i]
+	for i := range nodes {
+		node := &nodes[i]
 		// Virtual nodes run no cilium-agent — never peers.
 		if _, ok := node.Labels["liqo.io/type"]; ok {
 			continue
@@ -103,11 +119,8 @@ func readyNodeCount(d *wdeps.Deps, ctx context.Context) int {
 		if _, ok := node.Labels["node-role.kubernetes.io/master"]; ok {
 			continue
 		}
-		for _, cond := range node.Status.Conditions {
-			if cond.Type == corev1.NodeReady && cond.Status == corev1.ConditionTrue {
-				n++
-				break
-			}
+		if node.NodeReady {
+			n++
 		}
 	}
 	return n

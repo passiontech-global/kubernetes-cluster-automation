@@ -19,6 +19,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/cilium"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
@@ -533,5 +534,79 @@ func TestCiliumWGUsesConfiguredIfaceAndZeroContainersClearSiblingLatches(t *test
 	}
 	if e2.H.State.Exists(latchdefs.LatchCiliumBPFMapPressure) {
 		t.Fatal("LatchCiliumBPFMapPressure not cleared on zero-container path")
+	}
+}
+
+func TestWGExpectedFromReadyNodeFallbackViaClusterCensus(t *testing.T) {
+	e := fixture(t,
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "w1"},
+			Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{
+				{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+		},
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "w2"},
+			Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{
+				{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+		},
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "w3"},
+			Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{
+				{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+		},
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "w4-notready"},
+			Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{
+				{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}},
+		},
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "cp1",
+				Labels: map[string]string{"node-role.kubernetes.io/control-plane": ""}},
+			Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{
+				{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+		},
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "m1",
+				Labels: map[string]string{"node-role.kubernetes.io/master": ""}},
+			Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{
+				{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+		},
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "virt",
+				Labels: map[string]string{"type": "virtual-kubelet"}},
+			Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{
+				{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+		},
+	)
+	e.MkCiliumTask(t, 4251)
+	if err := os.MkdirAll(filepath.Join(e.SysNet, "cilium_wg0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	census := kubeutil.NewClusterCensus(e.CS, nil)
+	census.Start(ctx)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := census.Nodes(ctx); ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	e.H.Cfg.Census = census
+	e.H.Cfg.Client = nil // prove readyNodeCount reads ClusterCensus without hitting Client
+	e.UnixBody = []byte(`{}`)
+	now := time.Unix(1_800_000_000, 0)
+	e.H.Cfg.Seams.Cilium.MonotonicNow = func() time.Time { return now }
+	e.H.Cfg.Seams.Cilium.WGDump = func(_ context.Context, _ *hostexec.Runner) (string, error) {
+		// 1 healthy peer vs expected 2 (3 ready workers - 1).
+		return wgPeer("pubA", "10.0.0.2/32", now.Unix()-30, 1000, 2000), nil
+	}
+	env := &wdeps.CycleEnv{APIOK: true, WorkerActive: true}
+	if !runWGCycles(t, e, env, &now, 2) {
+		t.Fatalf("expected LatchCiliumWGPeerWipe via ClusterCensus fallback; log=\n%s", wgLog(t, e))
+	}
+	if !strings.Contains(wgLog(t, e), "allowed_ips=1 expected=2") {
+		t.Fatalf("expected allowed_ips=1 expected=2 from ClusterCensus 3 ready workers; log=\n%s", wgLog(t, e))
 	}
 }

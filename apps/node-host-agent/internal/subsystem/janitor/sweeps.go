@@ -120,14 +120,16 @@ func (j *Janitor) sweepLatches() {
 		default:
 			rule = "max-age"
 		}
-		// ReapStaleLatch removes the file AND the RAM owner holds
-		// in one critical section — a bare os.Remove would leave
-		// shared.owners claiming holds on a latch that no longer
-		// exists, so the next EnterFrom skips the post-restart seed
-		// and joins phantom holders.
-		if !j.state.ReapStaleLatch(key) {
-			j.state.AppendLog(fmt.Sprintf(
-				"suspect: rm stale latch %s failed", e.Name()))
+		cutoff := now.Add(-j.cfg.LatchMaxAge)
+		// ReapStaleLatchIfOlder re-Lstats under hoststate's shared mutex
+		// and removes the file AND RAM owner holds atomically — preventing
+		// a concurrent Enter/EnterFrom refresh between Info() and reap
+		// from losing the active latch or wiping shared.owners.
+		if !j.state.ReapStaleLatchIfOlder(key, cutoff) {
+			if fi, err := os.Lstat(j.state.Path(key)); err == nil && fi.ModTime().Before(cutoff) {
+				j.state.AppendLog(fmt.Sprintf(
+					"suspect: rm stale latch %s failed", e.Name()))
+			}
 			continue
 		}
 		j.state.AppendLog(fmt.Sprintf(

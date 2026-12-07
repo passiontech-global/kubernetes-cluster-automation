@@ -49,14 +49,16 @@ type CensusPod struct {
 	ReadySince  time.Time
 }
 
-// CensusNode retains only the Node fields needed for PodCIDR, node IP, and
-// Cilium health/host endpoint exemptions.
+// CensusNode retains only the Node fields needed for PodCIDR, node IP,
+// readiness/role classification, and Cilium/Calico exemptions/drift checks.
 type CensusNode struct {
 	Name        string
 	Addresses   []string
 	InternalIPs []string
 	PodCIDR     string
 	PodCIDRs    []string
+	NodeReady   bool
+	Labels      map[string]string
 	Annotations map[string]string
 }
 
@@ -76,11 +78,20 @@ type CensusEndpointSlice struct {
 	Endpoints   []CensusEndpoint
 }
 
+var retainedNodeLabels = []string{
+	"liqo.io/type",
+	"virtual-kubelet.io/provider",
+	"type",
+	"node-role.kubernetes.io/control-plane",
+	"node-role.kubernetes.io/master",
+}
+
 var retainedNodeAnnotations = []string{
 	"io.cilium.network.ipv4-health-ip",
 	"io.cilium.network.ipv6-health-ip",
 	"io.cilium.network.ipv4-cilium-host",
 	"io.cilium.network.ipv6-cilium-host",
+	"projectcalico.org/IPv4Address",
 	nodecond.AnnoCiliumCTFlushUntil,
 }
 
@@ -125,11 +136,27 @@ func projectNode(n *corev1.Node) (string, CensusNode) {
 			}
 		}
 	}
+	var nodeReady bool
+	for _, cond := range n.Status.Conditions {
+		if cond.Type == corev1.NodeReady && cond.Status == corev1.ConditionTrue {
+			nodeReady = true
+			break
+		}
+	}
+	var labels map[string]string
+	for _, k := range retainedNodeLabels {
+		if v, ok := n.Labels[k]; ok {
+			if labels == nil {
+				labels = make(map[string]string, len(retainedNodeLabels))
+			}
+			labels[k] = v
+		}
+	}
 	var annos map[string]string
 	for _, k := range retainedNodeAnnotations {
 		if v := n.Annotations[k]; v != "" {
 			if annos == nil {
-				annos = make(map[string]string, 4)
+				annos = make(map[string]string, len(retainedNodeAnnotations))
 			}
 			annos[k] = v
 		}
@@ -140,8 +167,17 @@ func projectNode(n *corev1.Node) (string, CensusNode) {
 		InternalIPs: internalIPs,
 		PodCIDR:     n.Spec.PodCIDR,
 		PodCIDRs:    slices.Clone(n.Spec.PodCIDRs),
+		NodeReady:   nodeReady,
+		Labels:      labels,
 		Annotations: annos,
 	}
+}
+
+// ProjectNode projects a Kubernetes Node into CensusNode for callers falling
+// back to direct list/get queries when Census is nil.
+func ProjectNode(n *corev1.Node) CensusNode {
+	_, projected := projectNode(n)
+	return projected
 }
 
 func cloneBoolPtr(b *bool) *bool {

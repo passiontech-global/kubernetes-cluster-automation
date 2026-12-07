@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
@@ -481,6 +482,28 @@ func (s *Store) ReapStaleLatch(name string) bool {
 	}
 	s.shared.mu.Lock()
 	defer s.shared.mu.Unlock()
+	if s.shared.owners != nil {
+		delete(s.shared.owners, name)
+	}
+	return s.exitLocked(name)
+}
+
+// ReapStaleLatchIfOlder removes state-<name> AND its RAM owner holds
+// only when the on-disk latch file still exists with mtime strictly
+// before cutoff — re-statting under s.shared.mu closes the TOCTOU
+// window between ReadDir/Info and reap so a concurrent Enter/EnterFrom
+// refresh cannot lose the latch or wipe shared.owners. Returns true
+// only when the stale file was removed.
+func (s *Store) ReapStaleLatchIfOlder(name string, cutoff time.Time) bool {
+	if s == nil || s.shared == nil {
+		return false
+	}
+	s.shared.mu.Lock()
+	defer s.shared.mu.Unlock()
+	fi, err := os.Lstat(s.Path(name))
+	if err != nil || !fi.ModTime().Before(cutoff) {
+		return false
+	}
 	if s.shared.owners != nil {
 		delete(s.shared.owners, name)
 	}

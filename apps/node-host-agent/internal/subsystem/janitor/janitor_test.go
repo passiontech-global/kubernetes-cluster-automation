@@ -621,6 +621,40 @@ func TestStaleLatchRemoveFailureSuspects(t *testing.T) {
 	}
 }
 
+// Concurrent Enter/EnterFrom refresh between ReadDir/Info and reap must not
+// lose the refreshed latch or log a false suspect unlink failure.
+func TestStaleLatchRefreshedConcurrentWithReapSurvivesWithoutSuspect(t *testing.T) {
+	e := jfixture(t)
+	stale := filepath.Join(e.state, "state-node-overloaded")
+	testutil.WriteFile(t, stale, "1\n")
+	ageFile(t, stale, 25*time.Hour)
+
+	// Direct ReapStaleLatchIfOlder after refresh must return false without removing.
+	e.j.state.Enter("node-overloaded", "refreshed")
+	if e.j.state.ReapStaleLatchIfOlder("node-overloaded", e.now.Add(-24*time.Hour)) {
+		t.Fatal("ReapStaleLatchIfOlder reaped a concurrently refreshed latch")
+	}
+	if !fileExists(stale) {
+		t.Fatal("refreshed latch missing from disk")
+	}
+
+	// Concurrent refresh + Sweep under -race must never emit suspect rm failure.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 50 {
+			e.j.state.Enter("node-overloaded", "active")
+		}
+	}()
+	for range 10 {
+		e.j.Sweep(context.Background())
+	}
+	<-done
+	if e.logContains(t, "suspect: rm stale latch state-node-overloaded") {
+		t.Fatal("unexpected suspect rm failure log on concurrently refreshed latch")
+	}
+}
+
 // --- B: ghost unit remedy failures ---
 
 // A ghost that is still running retired code but refuses to stop is

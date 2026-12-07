@@ -19,6 +19,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
@@ -248,22 +249,42 @@ func (c *CalicoCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 // node.Annotations["projectcalico.org/IPv4Address"] host IP != Node InternalIP
 // across ConsecNeeded cycles bounces the calico-node pod under the shared
 // last-calico-restart budget.
-func (c *CalicoCheck) checkCalicoNodeIPDrift(ctx context.Context, e *wdeps.CycleEnv, felix *corev1.Pod) {
-	if felix == nil || c.d.Cfg.Client == nil || c.d.Cfg.NodeName == "" {
-		c.ipDriftFails = 0
-		return
+func (c *CalicoCheck) localCensusNode(ctx context.Context) (kubeutil.CensusNode, bool) {
+	if c.d.Cfg.Census != nil {
+		nodes, ok := c.d.Cfg.Census.Nodes(ctx)
+		if !ok {
+			return kubeutil.CensusNode{}, false
+		}
+		for i := range nodes {
+			if nodes[i].Name == c.d.Cfg.NodeName {
+				return nodes[i], true
+			}
+		}
+		return kubeutil.CensusNode{}, false
+	}
+	if c.d.Cfg.Client == nil {
+		return kubeutil.CensusNode{}, false
 	}
 	node, err := c.d.Cfg.Client.CoreV1().Nodes().Get(ctx, c.d.Cfg.NodeName, metav1.GetOptions{ResourceVersion: "0"})
 	if err != nil {
-		// Transient API failure — inconclusive, keep streak.
+		return kubeutil.CensusNode{}, false
+	}
+	return kubeutil.ProjectNode(node), true
+}
+
+func (c *CalicoCheck) checkCalicoNodeIPDrift(ctx context.Context, e *wdeps.CycleEnv, felix *corev1.Pod) {
+	if felix == nil || c.d.Cfg.NodeName == "" || (c.d.Cfg.Client == nil && c.d.Cfg.Census == nil) {
+		c.ipDriftFails = 0
+		return
+	}
+	node, ok := c.localCensusNode(ctx)
+	if !ok {
+		// Transient API failure / census unsynced — inconclusive, keep streak.
 		return
 	}
 	var internalIP string
-	for _, addr := range node.Status.Addresses {
-		if addr.Type == corev1.NodeInternalIP && addr.Address != "" {
-			internalIP = addr.Address
-			break
-		}
+	if len(node.InternalIPs) > 0 {
+		internalIP = node.InternalIPs[0]
 	}
 	calicoIP, _, _ := strings.Cut(strings.TrimSpace(node.Annotations["projectcalico.org/IPv4Address"]), "/")
 	if internalIP == "" || calicoIP == "" || calicoIP == internalIP {
