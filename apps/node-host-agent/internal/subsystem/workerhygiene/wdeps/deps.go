@@ -265,8 +265,11 @@ type Deps struct {
 	PodEmptyDirMemoryBytes *prometheus.GaugeVec // top-10 emptyDir {medium: Memory} tmpfs usage by (namespace, pod, volume)
 	// P1-6 Cilium KPR stale-backend detector (detect-only).
 	CiliumKPRStaleBackend *prometheus.GaugeVec // 1 while Cilium KPR holds stale backend IPs by (namespace, service)
-	// Calico Felix silent watch-stall detector.
-	CalicoRouteStalledPods prometheus.Gauge // non-hostNetwork Pods >=2m with PodIP missing /32 cali* main route
+	// Calico Felix silent watch-stall & wireguard/cross-node dataplane detectors.
+	CalicoRouteStalledPods    prometheus.Gauge       // non-hostNetwork Pods >=2m with PodIP missing /32 cali* main route
+	CalicoWGPeerStalled       *prometheus.GaugeVec   // 1 when a Ready peer's wireguard.cali tunnel shows zombie flow by (node, peer)
+	CalicoRouteStallActive    *prometheus.GaugeVec   // 1 when confirmed Calico route stall active by (node, kind="local_host|cross_node_cidr")
+	CalicoRestartLockDeferred *prometheus.CounterVec // count of calico-node self-heals deferred by Lease mutex / peer readiness by (node)
 
 	taskCfgMu    sync.Mutex
 	taskCfgCache map[string]cachedTaskConfig

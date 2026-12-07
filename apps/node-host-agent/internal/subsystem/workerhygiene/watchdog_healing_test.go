@@ -336,6 +336,20 @@ func calicoPod(name, uid string) *corev1.Pod {
 func TestCheckCalicoFelixRestartDeletesPod(t *testing.T) {
 	e := fixture(t)
 	pod := calicoPod("calico-node-abc12", "uid-cal")
+	peer := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "calico-node-peer2", Namespace: "kube-system", UID: types.UID("uid-cal-peer")},
+		Spec:       corev1.PodSpec{NodeName: "node-b"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{
+				Type:   corev1.PodReady,
+				Status: corev1.ConditionTrue,
+			}},
+		},
+	}
+	if _, err := e.CS.CoreV1().Pods("kube-system").Create(context.Background(), peer, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	// cali* ifaces so the calico gate opens; felix probe fails.
 	wdepstest.WriteFile(t, filepath.Join(e.SysNet, "cali00", "carrier"), "1\n")
 	e.Status[e.H.Cfg.Calico.FelixReadyURL] = 500
