@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -138,6 +140,49 @@ func TestEdgeDifferentialProbeEmptyAndSSRFRejection(t *testing.T) {
 	if httpCalls.Load() != 0 {
 		t.Fatalf("SSRF targets must never trigger HTTP requests, got %d", httpCalls.Load())
 	}
+
+	// 3. Invalid internal service authority-hijacking specs must be rejected.
+	for _, badInternal := range []string{
+		"apps@evil.com/web:80/healthz",
+		"apps/web?redirect=1:80/healthz",
+		"apps/web#frag",
+		"BAD_NS/web:80/healthz",
+	} {
+		if _, err := parseInternalSvcTarget(badInternal); err == nil {
+			t.Fatalf("expected parseInternalSvcTarget(%q) to reject non-DNS1123 label", badInternal)
+		}
+	}
+
+	// 4. RCH-03: dial-time SSRF guard must enforce NewSSRFSafeDialContext even when deps.HTTPClient != nil.
+	var tlsHits atomic.Int32
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		tlsHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer tlsSrv.Close()
+	parsedTLS, err := url.Parse(tlsSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &edgeDiffState{}
+	depsClient := probefw.NewDeps("test", cs, nil, nil, probefw.Config{}).HTTPClient
+	if depsClient == nil {
+		t.Fatal("expected probefw.NewDeps to initialize non-nil HTTPClient")
+	}
+	side := st.probeEdgeDiffEndpoint(context.Background(), tlsSrv.Client(), edgeDiffProbeTask{
+		external:  true,
+		rawURL:    tlsSrv.URL,
+		parsedURL: parsedTLS,
+	})
+	if side.ok || tlsHits.Load() != 0 {
+		t.Fatalf("expected SSRF dial rejection with non-nil *http.Transport client, got side=%+v hits=%d", side, tlsHits.Load())
+	}
+	// Verify ssrfTransportFor reuses the same *http.Transport instance without leaking.
+	tr1 := st.edgeExternalHTTPClient(depsClient, parsedTLS).Transport
+	tr2 := st.edgeExternalHTTPClient(depsClient, parsedTLS).Transport
+	if tr1 != tr2 {
+		t.Fatal("expected external HTTP transport to be reused across calls")
+	}
 }
 
 func TestEdgeDifferentialMatrixStreakForensicsAndBackendDown(t *testing.T) {
@@ -238,6 +283,9 @@ func TestEdgeDifferentialMatrixStreakForensicsAndBackendDown(t *testing.T) {
 		t.Fatalf("expected 1 escalation, got %d (%+v)", len(escalations), escalations)
 	}
 	ev := escalations[0]
+	if ev.SourceModule != CheckNameEdgeDifferentialProbe {
+		t.Fatalf("SourceModule = %q, want %q", ev.SourceModule, CheckNameEdgeDifferentialProbe)
+	}
 	if ev.GuardrailReason != "edge_differential_outage" || ev.Forensics == nil {
 		t.Fatalf("unexpected escalation: %+v", ev)
 	}
@@ -332,6 +380,50 @@ func TestEdgeDifferentialMultiCanaryUpstreamVetoAndOptInBounce(t *testing.T) {
 		// Sweep 3 evicts once; sweep 4 is blocked by 1h cooldown.
 		if len(evictedPods) != 1 || evictedPods[0] != "edge/cf-a-pod-a" {
 			t.Fatalf("expected 1 eviction of oldest pod edge/cf-a-pod-a, got %v", evictedPods)
+		}
+		if _, cooled := d.Heals.Last(probefw.SelfHealKey(CheckNameEdgeDifferentialProbe, "edge/cf-a")); !cooled {
+			t.Fatalf("expected heal cooldown stamped under %q", CheckNameEdgeDifferentialProbe)
+		}
+	})
+
+	// Subcase C: >=2 targets sharing ONE failing Deployment must bounce (no upstream veto) and internal HTTP->HTTPS redirect must not follow to broken external edge.
+	t.Run("multi-target single deployment bounces and internal redirect is not followed", func(t *testing.T) {
+		resetEdgeDiffGauges(t)
+		t.Setenv(envEdgeDiffTargets, "a1,https://a1.example.com/healthz,apps/a1:80/healthz,edge/cf-a;a2,https://a2.example.com/healthz,apps/a2:80/healthz,edge/cf-a")
+		t.Setenv(envEdgeDiffHealEnabled, "true")
+
+		cs := fake.NewClientset(dep1, rs1, pods1[0], pods1[1])
+		var evictedPods []string
+		cs.PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() != "eviction" {
+				return false, nil, nil
+			}
+			ev := a.(ktesting.CreateAction).GetObject().(*policyv1.Eviction)
+			evictedPods = append(evictedPods, ev.Namespace+"/"+ev.Name)
+			return true, ev, nil
+		})
+
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		d.Policy = heal.NewPolicy()
+		d.HTTPClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Hostname() {
+			case "a1.apps.svc.cluster.local":
+				// Standard HTTP->HTTPS redirect to failing external edge: must NOT be followed!
+				return makeHTTPResp(301, "", map[string]string{"Location": "https://a1.example.com/healthz"}), nil
+			case "a2.apps.svc.cluster.local":
+				return makeHTTPResp(200, "ok", nil), nil
+			default:
+				return makeHTTPResp(530, "tunnel down", map[string]string{"CF-Ray": "shared-tunnel"}), nil
+			}
+		})}
+
+		chk := NewEdgeDifferentialProbe(d)
+		for i := range 3 {
+			probetest.FreezeNow(d, base.Add(time.Duration(i)*5*time.Minute))
+			_ = probetest.Drive(t, context.Background(), d, chk)
+		}
+		if len(evictedPods) != 1 || evictedPods[0] != "edge/cf-a-pod-a" {
+			t.Fatalf("expected 1 eviction when >=2 targets share one failing Deployment, got %v", evictedPods)
 		}
 	})
 }

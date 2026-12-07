@@ -24,11 +24,11 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -37,6 +37,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -95,9 +96,11 @@ type edgeDiffProbeTask struct {
 }
 
 type edgeDiffState struct {
-	rawTargets  string
-	healEnabled bool
-	streak      state.StreakLedger
+	rawTargets     string
+	healEnabled    bool
+	streak         state.StreakLedger
+	ssrfMu         sync.Mutex
+	ssrfTransports map[*http.Transport]*http.Transport
 }
 
 // NewEdgeDifferentialProbe constructs the P09 edge-ingress-differential-probe
@@ -129,7 +132,7 @@ func (st *edgeDiffState) run(ctx context.Context, sc *probefw.SweepContext) prob
 	}
 
 	now := sc.Now
-	ctx = heal.WithModuleIfUnset(ctx, sc.Check.CheckName())
+	ctx = heal.WithModuleIfUnset(ctx, sc.Check.SpecName())
 
 	tasks := make([]edgeDiffProbeTask, 0, len(targets)*2)
 	for i := range targets {
@@ -152,7 +155,7 @@ func (st *edgeDiffState) run(ctx context.Context, sc *probefw.SweepContext) prob
 	externalRes := make([]edgeDiffProbeSide, len(targets))
 
 	_ = poolx.RunBounded(ctx, edgeDiffWorkers, tasks, func(tctx context.Context, task edgeDiffProbeTask) error {
-		side := probeEdgeDiffEndpoint(tctx, sc.Deps.HTTPClient, task)
+		side := st.probeEdgeDiffEndpoint(tctx, sc.Deps.HTTPClient, task)
 		if task.external {
 			externalRes[task.targetIdx] = side
 		} else {
@@ -176,7 +179,7 @@ func (st *edgeDiffState) run(ctx context.Context, sc *probefw.SweepContext) prob
 		case in.ok && ex.ok:
 			st.streak.Reset(tgt.name)
 			if tgt.deploymentName != "" {
-				sc.Deps.RecordTargetHealthy(ctx, sc.Check.CheckName(), tgt.deploymentNS+"/"+tgt.deploymentName)
+				sc.Deps.RecordTargetHealthy(ctx, sc.Check.SpecName(), tgt.deploymentNS+"/"+tgt.deploymentName)
 			}
 		case !in.ok && !ex.ok:
 			// Both internal Service and external URL failed -> backend app outage;
@@ -203,7 +206,7 @@ func (st *edgeDiffState) run(ctx context.Context, sc *probefw.SweepContext) prob
 
 			bundle := buildEdgeForensicBundle(tgt, in, ex, streak, now)
 			heal.ResolvePolicy(ctx, sc.Deps.Policy).Escalate(ctx, heal.EscalationEvent{
-				SourceModule:      sc.Check.CheckName(),
+				SourceModule:      sc.Check.SpecName(),
 				Severity:          "critical",
 				GuardrailReason:   "edge_differential_outage",
 				TargetKind:        "Deployment",
@@ -226,7 +229,7 @@ func (st *edgeDiffState) run(ctx context.Context, sc *probefw.SweepContext) prob
 			"failingTargets", len(failingDiffTargets), "distinctDeployments", len(failingDeployKeys))
 	}
 
-	if st.healEnabled && !upstreamVeto && len(sustainedOutageTargets) == 1 {
+	if st.healEnabled && !upstreamVeto && len(sustainedOutageTargets) >= 1 && len(failingDeployKeys) == 1 {
 		tgt := &targets[sustainedOutageTargets[0]]
 		if tgt.deploymentNS != "" && tgt.deploymentName != "" {
 			st.maybeBounceDeploymentPod(ctx, sc, tgt, now)
@@ -318,8 +321,8 @@ func (st *edgeDiffState) maybeBounceDeploymentPod(
 	deployKey := tgt.deploymentNS + "/" + tgt.deploymentName
 
 	outcome := sc.Deps.EvictPodHeal(ctx, sc.Log, probefw.PodEvictOpts{
-		Check:            sc.Check.CheckName(),
-		HealKey:          probefw.SelfHealKey(sc.Check.CheckName(), deployKey),
+		Check:            sc.Check.SpecName(),
+		HealKey:          probefw.SelfHealKey(sc.Check.SpecName(), deployKey),
 		TargetKey:        deployKey,
 		Pod:              oldest,
 		Cooldown:         edgeDiffHealCooldown,
@@ -357,15 +360,48 @@ func podOwnedByDeployment(
 	return false
 }
 
-func probeEdgeDiffEndpoint(ctx context.Context, baseClient *http.Client, task edgeDiffProbeTask) edgeDiffProbeSide {
-	client := baseClient
+var (
+	edgeSharedSSRFTransport     = newEdgeSSRFTransport(nil)
+	edgeSharedInternalTransport = httpx.PooledTransport(4, nil)
+)
+
+func newEdgeSSRFTransport(base *http.Transport) *http.Transport {
+	var tr *http.Transport
+	if base != nil {
+		tr = base.Clone()
+	} else {
+		tr = httpx.PooledTransport(4, nil)
+	}
+	tr.DialContext = httpx.NewSSRFSafeDialContext(&net.Dialer{
+		Timeout:   edgeDiffHTTPTimeout,
+		KeepAlive: 30 * time.Second,
+	}, nil)
+	return tr
+}
+
+func (st *edgeDiffState) ssrfTransportFor(base *http.Transport) *http.Transport {
+	if st == nil {
+		return newEdgeSSRFTransport(base)
+	}
+	st.ssrfMu.Lock()
+	defer st.ssrfMu.Unlock()
+	if st.ssrfTransports == nil {
+		st.ssrfTransports = make(map[*http.Transport]*http.Transport)
+	}
+	if tr, ok := st.ssrfTransports[base]; ok {
+		return tr
+	}
+	tr := newEdgeSSRFTransport(base)
+	st.ssrfTransports[base] = tr
+	return tr
+}
+
+func (st *edgeDiffState) probeEdgeDiffEndpoint(ctx context.Context, baseClient *http.Client, task edgeDiffProbeTask) edgeDiffProbeSide {
+	var client *http.Client
 	if task.external && task.parsedURL != nil {
-		client = edgeExternalHTTPClient(baseClient, task.parsedURL)
-	} else if client == nil {
-		client = &http.Client{
-			Timeout:   edgeDiffHTTPTimeout,
-			Transport: httpx.PooledTransport(4, nil),
-		}
+		client = st.edgeExternalHTTPClient(baseClient, task.parsedURL)
+	} else {
+		client = edgeInternalHTTPClient(baseClient)
 	}
 
 	var side edgeDiffProbeSide
@@ -397,44 +433,52 @@ func probeEdgeDiffEndpoint(ctx context.Context, baseClient *http.Client, task ed
 	return res
 }
 
-func edgeExternalHTTPClient(base *http.Client, parsed *url.URL) *http.Client {
+func edgeInternalHTTPClient(base *http.Client) *http.Client {
+	var cloned http.Client
 	if base != nil {
-		return httpx.EnsureSameOriginClient(base, parsed, edgeDiffHTTPTimeout, 4)
+		cloned = *base
+	} else {
+		cloned = http.Client{
+			Timeout:   edgeDiffHTTPTimeout,
+			Transport: edgeSharedInternalTransport,
+		}
 	}
-	dialer := &net.Dialer{Timeout: edgeDiffHTTPTimeout}
-	transport := &http.Transport{
-		Proxy:               http.ProxyFromEnvironment,
-		TLSHandshakeTimeout: edgeDiffHTTPTimeout,
-		MaxIdleConnsPerHost: 4,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, _, err := net.SplitHostPort(addr)
-			if err != nil {
-				host = addr
-			}
-			host = strings.Trim(host, "[]")
-			if ip, perr := netip.ParseAddr(host); perr == nil {
-				if httpx.IsPrivateOrLinkLocalIP(ip) {
-					return nil, fmt.Errorf("edge probe blocked private dial IP %s", ip)
-				}
-			} else {
-				ips, lerr := net.DefaultResolver.LookupHost(ctx, host)
-				if lerr != nil {
-					return nil, lerr
-				}
-				for _, ipStr := range ips {
-					if ip, perr := netip.ParseAddr(ipStr); perr == nil && httpx.IsPrivateOrLinkLocalIP(ip) {
-						return nil, fmt.Errorf("edge probe blocked resolved private IP %s for host %s", ip, host)
-					}
-				}
-			}
-			return dialer.DialContext(ctx, network, addr)
-		},
+	if cloned.Timeout <= 0 {
+		cloned.Timeout = edgeDiffHTTPTimeout
 	}
-	return &http.Client{
-		Timeout:       edgeDiffHTTPTimeout,
-		Transport:     transport,
-		CheckRedirect: httpx.SameOriginRedirectPolicy(parsed),
+	if cloned.Transport == nil {
+		cloned.Transport = edgeSharedInternalTransport
 	}
+	// Never follow external redirects (e.g. HTTP->HTTPS 301/302) on internal
+	// Service probes: a redirect to the failing edge would misclassify the
+	// internal Service as down.
+	cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &cloned
+}
+
+func (st *edgeDiffState) edgeExternalHTTPClient(base *http.Client, parsed *url.URL) *http.Client {
+	if base == nil {
+		return &http.Client{
+			Timeout:       edgeDiffHTTPTimeout,
+			Transport:     edgeSharedSSRFTransport,
+			CheckRedirect: httpx.SameOriginRedirectPolicy(parsed),
+		}
+	}
+	cloned := *base
+	if cloned.Timeout <= 0 {
+		cloned.Timeout = edgeDiffHTTPTimeout
+	}
+	if cloned.Transport == nil {
+		cloned.Transport = edgeSharedSSRFTransport
+	} else if tr, ok := cloned.Transport.(*http.Transport); ok {
+		cloned.Transport = st.ssrfTransportFor(tr)
+	}
+	if cloned.CheckRedirect == nil {
+		cloned.CheckRedirect = httpx.SameOriginRedirectPolicy(parsed)
+	}
+	return &cloned
 }
 
 func formatSafeEdgeHeaders(h http.Header) string {
@@ -593,6 +637,9 @@ func parseInternalSvcTarget(spec string) (string, error) {
 	if !ok || ns == "" || rest == "" {
 		return "", fmt.Errorf("expected ns/name[:port][/path], got %q", spec)
 	}
+	if errs := validation.IsDNS1123Label(ns); len(errs) > 0 {
+		return "", fmt.Errorf("invalid namespace %q in %q: %s", ns, spec, strings.Join(errs, "; "))
+	}
 	svcPort := rest
 	path := "/"
 	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
@@ -606,6 +653,9 @@ func parseInternalSvcTarget(spec string) (string, error) {
 	svcName = strings.TrimSpace(svcName)
 	if svcName == "" {
 		return "", fmt.Errorf("empty service name in %q", spec)
+	}
+	if errs := validation.IsDNS1123Label(svcName); len(errs) > 0 {
+		return "", fmt.Errorf("invalid service name %q in %q: %s", svcName, spec, strings.Join(errs, "; "))
 	}
 	port := "80"
 	if hasPort {

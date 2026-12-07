@@ -170,6 +170,68 @@ func TestImagePullLiveProbeOptInAndSSRFGuard(t *testing.T) {
 			t.Fatalf("expected live_auth_401 metric for allowlisted private host, got %v", m)
 		}
 	})
+
+	t.Run("allowlist permits explicit http:// private registry", func(t *testing.T) {
+		t.Setenv(envImagePullLiveProbeEnabled, "true")
+
+		var gotScheme string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotScheme = "http"
+			if r.URL.Path == "/v2/" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		u, _ := url.Parse(srv.URL)
+		t.Setenv(envImagePullProbeAllowPrivateHosts, u.Host)
+
+		cs := fake.NewSimpleClientset(
+			pullPod("apps", "web-1", "regcred-http"),
+			dockerSecret("apps", "regcred-http", `{"auths":{"http://`+u.Host+`":{"auth":"dXNlcjpwYXNz"}}}`),
+		)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.HTTPClient = srv.Client()
+
+		res := probetest.Drive(t, t.Context(), p, NewImagePullSecretAuditorCheck(p))
+		if res.Pass || gotScheme != "http" {
+			t.Fatalf("expected explicit http:// private registry probe to fail with 401, got res=%+v scheme=%q", res, gotScheme)
+		}
+		m := probetest.FindMetric(t, "node_automation_imagepull_secret_unhealthy",
+			map[string]string{"namespace": "apps", "secret": "regcred-http", "reason": "live_auth_401"})
+		if m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected live_auth_401 metric for explicit http:// registry, got %v", m)
+		}
+	})
+
+	t.Run("SSRF dial guard blocks private IP even when HTTPClient != nil with *http.Transport", func(t *testing.T) {
+		t.Setenv(envImagePullProbeAllowPrivateHosts, "")
+		var hits atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		u, _ := url.Parse(srv.URL)
+		p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+		p.HTTPClient = srv.Client()
+		chk := &imagePullSecretAuditorCheck{Deps: p}
+		hc := chk.probeHTTPClient(u)
+		req, reqErr := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		resp, err := hc.Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if err == nil || hits.Load() != 0 {
+			t.Fatalf("expected SSRF dial rejection with non-nil *http.Transport client, got err=%v hits=%d", err, hits.Load())
+		}
+	})
 }
 
 func TestImagePullLiveProbeBearerFlowAndCooldownDedup(t *testing.T) {
@@ -323,6 +385,7 @@ func TestImagePullRefresherCronJobTrigger(t *testing.T) {
 			kube.AnnoImagePullRefresherCronJob: "ops/ecr-token-refresh",
 		}
 		cj := makeCronJob("ops", "ecr-token-refresh", false)
+		cj.Annotations = map[string]string{annoAllowRefresherTrigger: "true"}
 		cs := fake.NewSimpleClientset(pullPod("apps", "web-1", "regcred"), sec, cj)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		p.Policy = heal.NewPolicy()
@@ -370,6 +433,7 @@ func TestImagePullRefresherCronJobTrigger(t *testing.T) {
 			kube.AnnoImagePullRefresherCronJob: "ops/ecr-token-refresh",
 		}
 		cj := makeCronJob("ops", "ecr-token-refresh", false)
+		cj.Annotations = map[string]string{annoAllowRefresherTrigger: "true"}
 		cs := fake.NewSimpleClientset(pullPod("apps", "web-1", "web-cred"), sec, cj)
 		pol := heal.NewPolicy()
 		pol.ConfigureDryRun(true, nil)
@@ -391,6 +455,7 @@ func TestImagePullRefresherCronJobTrigger(t *testing.T) {
 			kube.AnnoImagePullRefresherCronJob: "ops/ecr-token-refresh",
 		}
 		cj := makeCronJob("ops", "ecr-token-refresh", false)
+		cj.Annotations = map[string]string{annoAllowRefresherTrigger: "true"}
 		cs := fake.NewSimpleClientset(pullPod("apps", "web-1", "opaque-cred"), sec, cj)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		p.Policy = heal.NewPolicy()
@@ -409,6 +474,42 @@ func TestImagePullRefresherCronJobTrigger(t *testing.T) {
 		jobs, _ := cs.BatchV1().Jobs("ops").List(t.Context(), metav1.ListOptions{})
 		if len(jobs.Items) != 1 {
 			t.Fatalf("expected 1 refresher Job created on live_auth_403, got %d", len(jobs.Items))
+		}
+	})
+
+	t.Run("rejects cross-namespace refresher CronJob without opt-in annotation and allows same-namespace", func(t *testing.T) {
+		secCross := dockerSecret("apps", "cross-cred", dockerDocWithAuth(jwtFor(now.Add(-time.Hour))))
+		secCross.Annotations = map[string]string{
+			kube.AnnoImagePullRefresherCronJob: "kube-system/admin-cron",
+		}
+		cjCross := makeCronJob("kube-system", "admin-cron", false)
+
+		secSame := dockerSecret("apps", "same-cred", dockerDocWithAuth(jwtFor(now.Add(-time.Hour))))
+		secSame.Annotations = map[string]string{
+			kube.AnnoImagePullRefresherCronJob: "apps/local-refresh",
+		}
+		cjSame := makeCronJob("apps", "local-refresh", false)
+
+		cs := fake.NewSimpleClientset(
+			pullPod("apps", "web-1", "cross-cred"),
+			pullPod("apps", "web-2", "same-cred"),
+			secCross, cjCross, secSame, cjSame,
+		)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Policy = heal.NewPolicy()
+		p.Now = func() time.Time { return now }
+
+		res := probetest.Drive(t, t.Context(), p, NewImagePullSecretAuditorCheck(p))
+		if res.Pass {
+			t.Fatal("expected FAIL for expired JWT")
+		}
+		crossJobs, _ := cs.BatchV1().Jobs("kube-system").List(t.Context(), metav1.ListOptions{})
+		if len(crossJobs.Items) != 0 {
+			t.Fatalf("expected 0 Jobs in kube-system without opt-in annotation, got %d", len(crossJobs.Items))
+		}
+		sameJobs, _ := cs.BatchV1().Jobs("apps").List(t.Context(), metav1.ListOptions{})
+		if len(sameJobs.Items) != 1 {
+			t.Fatalf("expected 1 Job for same-namespace CronJob without opt-in annotation, got %d", len(sameJobs.Items))
 		}
 	})
 

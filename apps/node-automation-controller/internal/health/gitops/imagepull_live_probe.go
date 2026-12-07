@@ -39,6 +39,7 @@ import (
 const (
 	envImagePullLiveProbeEnabled        = "NODE_AUTOMATION_IMAGEPULL_LIVE_PROBE_ENABLED"
 	envImagePullProbeAllowPrivateHosts  = "NODE_AUTOMATION_IMAGEPULL_PROBE_ALLOW_PRIVATE_HOSTS"
+	annoAllowRefresherTrigger           = "passiontech.dev/allow-refresher-trigger"
 	imagePullLiveProbeTimeout           = 5 * time.Second
 	imagePullLiveProbeCooldown          = 30 * time.Minute
 	imagePullRefresherCooldown          = 30 * time.Minute
@@ -165,7 +166,7 @@ func (p *imagePullSecretAuditorCheck) probeSecretRegistries(
 			}
 		}
 
-		reason, err := p.probeSingleRegistryV2(ctx, hostPort, entry)
+		reason, err := p.probeSingleRegistryV2(ctx, hostPort, isHTTPExplicit, entry)
 		if err != nil {
 			safeErr := httpx.StripURLError(err)
 			if errors.Is(safeErr, errSSRFBlocked) {
@@ -271,12 +272,17 @@ func resolveBasicCredentials(e dockerAuthEntry) (user, pass string, hasBasic boo
 func (p *imagePullSecretAuditorCheck) probeSingleRegistryV2(
 	ctx context.Context,
 	hostPort string,
+	isHTTPExplicit bool,
 	entry dockerAuthEntry,
 ) (string, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, imagePullLiveProbeTimeout)
 	defer cancel()
 
-	rawURL := "https://" + hostPort + "/v2/"
+	scheme := "https"
+	if isHTTPExplicit {
+		scheme = "http"
+	}
+	rawURL := scheme + "://" + hostPort + "/v2/"
 	parsedURL, err := p.validateProbeURL(probeCtx, rawURL, false)
 	if err != nil {
 		return "", err
@@ -397,57 +403,78 @@ func doRegistryGet(
 	return res.status, res.wwwAuth, nil
 }
 
-func (p *imagePullSecretAuditorCheck) probeHTTPClient(base *url.URL) *http.Client {
-	if p.HTTPClient != nil {
-		return httpx.EnsureSameOriginClient(p.HTTPClient, base, imagePullLiveProbeTimeout, 4)
+func (p *imagePullSecretAuditorCheck) newSSRFTransport(base *http.Transport) *http.Transport {
+	var tr *http.Transport
+	if base != nil {
+		tr = base.Clone()
+	} else {
+		tr = httpx.PooledTransport(4, nil)
 	}
-	dialer := &net.Dialer{Timeout: imagePullLiveProbeTimeout}
-	transport := &http.Transport{
-		Proxy:               http.ProxyFromEnvironment,
-		TLSHandshakeTimeout: imagePullLiveProbeTimeout,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if err := p.checkDialAddr(ctx, addr); err != nil {
-				return nil, err
+	dialer := &net.Dialer{
+		Timeout:   imagePullLiveProbeTimeout,
+		KeepAlive: 30 * time.Second,
+	}
+	ssrfDial := httpx.NewSSRFSafeDialContext(dialer, func(host string) bool {
+		if p.allowPrivateHosts.allowsHost(host, host) {
+			return true
+		}
+		if ip, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
+			return p.allowPrivateHosts.allowsAddr(ip)
+		}
+		return false
+	})
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if host, _, err := net.SplitHostPort(addr); err == nil {
+			if p.allowPrivateHosts.allowsHost(addr, host) {
+				return dialer.DialContext(ctx, network, addr)
 			}
-			return dialer.DialContext(ctx, network, addr)
-		},
+		}
+		return ssrfDial(ctx, network, addr)
 	}
-	return &http.Client{
-		Timeout:       imagePullLiveProbeTimeout,
-		Transport:     transport,
-		CheckRedirect: httpx.SameOriginRedirectPolicy(base),
-	}
+	return tr
 }
 
-func (p *imagePullSecretAuditorCheck) checkDialAddr(ctx context.Context, addr string) error {
-	host := stripPort(addr)
-	if p.allowPrivateHosts.allowsHost(addr, host) {
-		return nil
-	}
-	if ip, err := netip.ParseAddr(host); err == nil {
-		if isBlockedProbeIP(ip) && !p.allowPrivateHosts.allowsAddr(ip) {
-			return fmt.Errorf("%w: blocked dial IP %s", errSSRFBlocked, ip)
+func (p *imagePullSecretAuditorCheck) ssrfTransportFor(base *http.Transport) *http.Transport {
+	p.ssrfMu.Lock()
+	defer p.ssrfMu.Unlock()
+	if base == nil {
+		if p.defaultSSRFTransport == nil {
+			p.defaultSSRFTransport = p.newSSRFTransport(nil)
 		}
-		return nil
+		return p.defaultSSRFTransport
 	}
-	lookup := p.LookupHost
-	if lookup == nil {
-		lookup = net.DefaultResolver.LookupHost
+	if p.ssrfTransports == nil {
+		p.ssrfTransports = make(map[*http.Transport]*http.Transport)
 	}
-	ips, err := lookup(ctx, host)
-	if err != nil {
-		return err
+	if tr, ok := p.ssrfTransports[base]; ok {
+		return tr
 	}
-	for _, raw := range ips {
-		ip, perr := netip.ParseAddr(strings.Trim(raw, "[]"))
-		if perr != nil {
-			continue
+	tr := p.newSSRFTransport(base)
+	p.ssrfTransports[base] = tr
+	return tr
+}
+
+func (p *imagePullSecretAuditorCheck) probeHTTPClient(base *url.URL) *http.Client {
+	if p.HTTPClient == nil {
+		return &http.Client{
+			Timeout:       imagePullLiveProbeTimeout,
+			Transport:     p.ssrfTransportFor(nil),
+			CheckRedirect: httpx.SameOriginRedirectPolicy(base),
 		}
-		if isBlockedProbeIP(ip) && !p.allowPrivateHosts.allowsAddr(ip) {
-			return fmt.Errorf("%w: host %s resolved to blocked IP %s", errSSRFBlocked, host, ip)
-		}
 	}
-	return nil
+	cloned := *p.HTTPClient
+	if cloned.Timeout <= 0 {
+		cloned.Timeout = imagePullLiveProbeTimeout
+	}
+	if cloned.Transport == nil {
+		cloned.Transport = p.ssrfTransportFor(nil)
+	} else if tr, ok := cloned.Transport.(*http.Transport); ok {
+		cloned.Transport = p.ssrfTransportFor(tr)
+	}
+	if cloned.CheckRedirect == nil {
+		cloned.CheckRedirect = httpx.SameOriginRedirectPolicy(base)
+	}
+	return &cloned
 }
 
 func (p *imagePullSecretAuditorCheck) validateProbeURL(ctx context.Context, rawURL string, requireHTTPS bool) (*url.URL, error) {
@@ -621,6 +648,12 @@ func (p *imagePullSecretAuditorCheck) maybeTriggerRefresherCronJob(
 			return
 		}
 		rep.InfraErr(fmt.Errorf("get refresher cronjob %s/%s: %w", cjNS, cjName, err))
+		return
+	}
+	if cjNS != sec.Namespace && strings.TrimSpace(kube.EffectiveAnno(ctx, cj, annoAllowRefresherTrigger)) != "true" {
+		p.RefundGrant(ctx, now)
+		log.V(1).Info("WARN: cross-namespace refresher CronJob rejected without opt-in annotation",
+			"secret", sec.Namespace+"/"+sec.Name, "cronjob", cjNS+"/"+cjName)
 		return
 	}
 

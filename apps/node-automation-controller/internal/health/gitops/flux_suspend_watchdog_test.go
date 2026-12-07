@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -103,14 +104,25 @@ func TestFluxSuspendWatchdogWarnAndCriticalEscalate(t *testing.T) {
 		suspendedGitOpsObj(k8smeta.GVRFluxOCIRepository, "OCIRepository", "flux-system", "oci-young", true, nil),
 		now.Add(-1*time.Hour),
 	)
-	// 4. ArgoCD Application suspended 4h via FirstSeenLedger fallback -> warn after 2h.
-	argoApp := suspendedGitOpsObj(k8smeta.GVRArgoCDApplication, "Application", "argocd", "web-app", true, nil)
+	// 4. ArgoCD Application with disabled automated sync (spec.syncPolicy.automated == nil) -> warn after 2h via FirstSeenLedger.
+	argoApp := testutil.Unstructured(k8smeta.GVRArgoCDApplication.GroupVersion().WithKind("Application"), "argocd", "web-app", map[string]any{
+		"spec": map[string]any{
+			"syncPolicy": map[string]any{},
+		},
+	})
+	argoAppAuto := testutil.Unstructured(k8smeta.GVRArgoCDApplication.GroupVersion().WithKind("Application"), "argocd", "auto-app", map[string]any{
+		"spec": map[string]any{
+			"syncPolicy": map[string]any{
+				"automated": map[string]any{"prune": true},
+			},
+		},
+	})
 
 	// 5. GitRepository & HelmRepository non-suspended -> ignored.
 	gitOK := suspendedGitOpsObj(k8smeta.GVRFluxGitRepository, "GitRepository", "flux-system", "infra", false, nil)
 	helmOK := suspendedGitOpsObj(k8smeta.GVRFluxHelmRepository, "HelmRepository", "flux-system", "charts", false, nil)
 
-	dyn := probetest.OpDyn(ksWarn, hrCrit, ociYoung, argoApp, gitOK, helmOK)
+	dyn := probetest.OpDyn(ksWarn, hrCrit, ociYoung, argoApp, argoAppAuto, gitOK, helmOK)
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, dyn)
 	p.Policy = pol
@@ -156,6 +168,9 @@ func TestFluxSuspendWatchdogWarnAndCriticalEscalate(t *testing.T) {
 	if len(escalated) != 1 || escalated[0].TargetName != "payments" || escalated[0].Severity != "critical" {
 		t.Fatalf("unexpected escalation events: %+v", escalated)
 	}
+	if escalated[0].SourceModule != CheckNameFluxSuspendWatchdog {
+		t.Fatalf("SourceModule = %q, want %q", escalated[0].SourceModule, CheckNameFluxSuspendWatchdog)
+	}
 
 	// Advance +2h30m: argoApp passes 2h FirstSeenLedger fallback and emits warn;
 	// unannotated objects are NEVER auto-resumed.
@@ -167,6 +182,10 @@ func TestFluxSuspendWatchdogWarnAndCriticalEscalate(t *testing.T) {
 	if m := probetest.FindMetric(t, "node_automation_flux_suspend_watchdog",
 		map[string]string{"kind": "Application", "namespace": "argocd", "name": "web-app", "severity": "warn"}); m == nil || m.GetGauge().GetValue() != 1 {
 		t.Fatalf("expected warn gauge for ArgoCD Application via FirstSeenLedger fallback: %v", m)
+	}
+	if m := probetest.FindMetric(t, "node_automation_flux_suspend_watchdog",
+		map[string]string{"kind": "Application", "namespace": "argocd", "name": "auto-app", "severity": "warn"}); m != nil {
+		t.Fatalf("ArgoCD Application with automated sync enabled must not emit gauge: %v", m)
 	}
 	gotHR, _ := dyn.Resource(k8smeta.GVRHelmReleaseV2).Namespace("apps").Get(t.Context(), "payments", metav1.GetOptions{})
 	if susp, _, _ := unstructured.NestedBool(gotHR.Object, "spec", "suspend"); !susp {
@@ -348,7 +367,9 @@ func TestFluxSuspendWatchdogAutoResumeTTLAndGates(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(kuredCM)
 		pol := heal.NewPolicy()
-		pol.ConfigurePartitionGuard(heal.DefaultPartitionGuardConfig())
+		pgCfg := heal.DefaultPartitionGuardConfig()
+		pgCfg.Now = func() time.Time { return now }
+		pol.ConfigurePartitionGuard(pgCfg)
 		nodes := []corev1.Node{
 			{ObjectMeta: metav1.ObjectMeta{Name: "w1"}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse, LastTransitionTime: metav1.NewTime(now.Add(-time.Minute))}}}},
 			{ObjectMeta: metav1.ObjectMeta{Name: "w2"}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse, LastTransitionTime: metav1.NewTime(now.Add(-time.Minute))}}}},
@@ -367,5 +388,33 @@ func TestFluxSuspendWatchdogAutoResumeTTLAndGates(t *testing.T) {
 			t.Fatal("partition guard must block auto-resume")
 		}
 		_ = runtime.Object(got)
+	})
+
+	t.Run("ArgoCD Application is strictly observe-only and never patches spec.suspend", func(t *testing.T) {
+		argo := testutil.Unstructured(k8smeta.GVRArgoCDApplication.GroupVersion().WithKind("Application"), "argocd", "manual-app", map[string]any{
+			"spec": map[string]any{"syncPolicy": map[string]any{}},
+		})
+		argo.SetAnnotations(map[string]string{
+			kube.AnnoFluxAutoResumeAt: now.Add(-5 * time.Minute).Format(time.RFC3339),
+		})
+		dyn := probetest.OpDyn(argo)
+		var argoPatches int
+		dyn.PrependReactor("patch", "applications", func(ktesting.Action) (bool, runtime.Object, error) {
+			argoPatches++
+			return false, nil, nil
+		})
+		p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+		p.Policy = heal.NewPolicy()
+		p.Now = func() time.Time { return now }
+		chk := NewFluxSuspendWatchdog(p)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		now = now.Add(3 * time.Hour)
+		res := probetest.Drive(t, t.Context(), p, chk)
+		if res.Pass {
+			t.Fatal("expected observe-only warn FAIL for ArgoCD Application without automated sync")
+		}
+		if argoPatches != 0 {
+			t.Fatalf("expected 0 patches to ArgoCD Application spec.suspend, got %d", argoPatches)
+		}
 	})
 }

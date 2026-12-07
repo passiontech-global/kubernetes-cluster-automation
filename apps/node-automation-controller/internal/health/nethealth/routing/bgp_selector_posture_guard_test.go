@@ -4,10 +4,12 @@ package routing
 import (
 	"context"
 	json "encoding/json/v2"
+	"errors"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,9 +18,11 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
@@ -282,6 +286,9 @@ func TestBGPSelectorZeroMatchDeprecatedAndSuddenDrop(t *testing.T) {
 	mu.Lock()
 	hasCriticalDrop := false
 	for _, ev := range escalations {
+		if ev.SourceModule != CheckNameBGPSelectorPostureGuard {
+			t.Fatalf("SourceModule = %q, want %q", ev.SourceModule, CheckNameBGPSelectorPostureGuard)
+		}
 		if ev.GuardrailReason == "bgp_selector_sudden_match_drop" && ev.Severity == "critical" {
 			hasCriticalDrop = true
 			break
@@ -435,4 +442,97 @@ func TestBGPSelectorHeavyNetworkPolicyBlastRadiusAudit(t *testing.T) {
 	}
 
 	assertNoClusterMutations(t, cs, dyn)
+}
+
+func TestBGPSelectorCRD403AndPartialKindFailurePreservesState(t *testing.T) {
+	resetBGPPostureGauges(t)
+
+	n1 := makeBGPReadyNode("w1", map[string]string{"rack": "a"})
+	n2 := makeBGPReadyNode("w2", map[string]string{"rack": "a"})
+
+	zeroClusterCfg := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "cilium.io/v2",
+		"kind":       "CiliumBGPClusterConfig",
+		"metadata":   map[string]any{"name": "bgp-zero-cfg"},
+		"spec": map[string]any{
+			"nodeSelector": map[string]any{"matchLabels": map[string]any{"rack": "missing"}},
+		},
+	}}
+	healthyClusterCfg := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "cilium.io/v2",
+		"kind":       "CiliumBGPClusterConfig",
+		"metadata":   map[string]any{"name": "bgp-ok-cfg"},
+		"spec": map[string]any{
+			"nodeSelector": map[string]any{"matchLabels": map[string]any{"rack": "a"}},
+		},
+	}}
+	deprecatedPeer := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "cilium.io/v2alpha1",
+		"kind":       "CiliumBGPPeeringPolicy",
+		"metadata":   map[string]any{"name": "legacy-bgp"},
+		"spec": map[string]any{
+			"nodeSelector": map[string]any{"matchLabels": map[string]any{"node-role.kubernetes.io/master": ""}},
+		},
+	}}
+
+	cs := fake.NewClientset(n1, n2)
+	dyn := bgpGuardTestDyn(zeroClusterCfg, healthyClusterCfg, deprecatedPeer)
+	var failClusterCfg bool
+	dyn.PrependReactor("list", "*", func(a ktesting.Action) (bool, runtime.Object, error) {
+		res := a.GetResource().Resource
+		if res == "customresourcedefinitions" {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "apiextensions.k8s.io", Resource: "customresourcedefinitions"}, "", errors.New("forbidden"))
+		}
+		if failClusterCfg && res == "ciliumbgpclusterconfigs" {
+			return true, nil, apierrors.NewInternalError(errors.New("apiserver timeout"))
+		}
+		return false, nil, nil
+	})
+
+	d := probetest.NewDeps(cs, dyn)
+	d.Policy = heal.NewPolicy()
+	base := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	probetest.FreezeNow(d, base)
+	chk := NewBGPSelectorPostureGuard(d)
+
+	// Sweep 1 (t=0): AllCRDs returns 403 -> BGP audit MUST still run and seed prevMatches + FirstSeen!
+	res1 := probetest.Drive(t, context.Background(), d, chk)
+	if res1.Pass {
+		t.Fatal("expected deprecated_label finding even when AllCRDs returns 403")
+	}
+	if got := testutil.ToFloat64(bgpSelectorIssueGauge.WithLabelValues("CiliumBGPPeeringPolicy", "legacy-bgp", bgpReasonDeprecated)); got != 1 {
+		t.Fatalf("expected CiliumBGPPeeringPolicy deprecated_label=1 despite AllCRDs 403, got %v", got)
+	}
+
+	// Sweep 2 (t=3m): CiliumBGPClusterConfig list errors (500) while CiliumBGPPeeringPolicy succeeds.
+	// Must carry ONLY CiliumBGPClusterConfig (not double-report CiliumBGPPeeringPolicy),
+	// and must preserve prevMatches + FirstSeen for CiliumBGPClusterConfig!
+	failClusterCfg = true
+	probetest.FreezeNow(d, base.Add(3*time.Minute))
+	res2 := probetest.Drive(t, context.Background(), d, chk)
+	if res2.Infra == nil {
+		t.Fatal("expected Infra error when CiliumBGPClusterConfig list fails")
+	}
+	if strings.Contains(res2.Why, "legacy-bgp (CiliumBGPClusterConfig list error)") {
+		t.Fatalf("partial list error must NOT carry sibling CiliumBGPPeeringPolicy findings: %q", res2.Why)
+	}
+
+	// Sweep 3 (t=6m): CiliumBGPClusterConfig recovers AND 1 of 2 nodes loses rack=a.
+	// Preserved FirstSeen fires zero_match (>=5m), preserved prevMatches fires sudden_match_drop (2->1)!
+	failClusterCfg = false
+	upd := makeBGPReadyNode("w2", map[string]string{})
+	if _, err := cs.CoreV1().Nodes().Update(context.Background(), upd, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	probetest.FreezeNow(d, base.Add(6*time.Minute))
+	res3 := probetest.Drive(t, context.Background(), d, chk)
+	if res3.Pass || res3.Infra != nil {
+		t.Fatalf("expected clean FAIL on recovery sweep, got %+v", res3)
+	}
+	if got := testutil.ToFloat64(bgpSelectorIssueGauge.WithLabelValues("CiliumBGPClusterConfig", "bgp-zero-cfg", bgpReasonZeroMatch)); got != 1 {
+		t.Fatalf("expected preserved FirstSeen to fire zero_match=1 at t=6m, got %v", got)
+	}
+	if got := testutil.ToFloat64(bgpSelectorIssueGauge.WithLabelValues("CiliumBGPClusterConfig", "bgp-ok-cfg", bgpReasonSuddenDrop)); got != 1 {
+		t.Fatalf("expected preserved prevMatches to fire sudden_match_drop=1 on recovery, got %v", got)
+	}
 }

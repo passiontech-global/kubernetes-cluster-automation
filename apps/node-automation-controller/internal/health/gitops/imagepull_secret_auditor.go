@@ -14,8 +14,10 @@ import (
 	"encoding/base64"
 	json "encoding/json/v2"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -51,10 +53,13 @@ type imagePullSecretAuditorCheck struct {
 	publicPrefixes    []string
 	publicPrefixesSet bool
 
-	liveProbeEnabled  bool
-	allowPrivateHosts privateHostAllowlist
-	liveProbeCache    map[string]cachedLiveProbeResult
-	refresherHeals    state.CooldownSet
+	liveProbeEnabled     bool
+	allowPrivateHosts    privateHostAllowlist
+	liveProbeCache       map[string]cachedLiveProbeResult
+	refresherHeals       state.CooldownSet
+	ssrfMu               sync.Mutex
+	ssrfTransports       map[*http.Transport]*http.Transport
+	defaultSSRFTransport *http.Transport
 }
 
 type cachedPullSecret struct {

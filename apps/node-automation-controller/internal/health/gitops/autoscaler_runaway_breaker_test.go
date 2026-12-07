@@ -484,7 +484,9 @@ func TestAutoscalerRunawayRestoresBypassPartitionGuard(t *testing.T) {
 	})
 
 	pol := heal.NewPolicy()
-	pol.ConfigurePartitionGuard(heal.DefaultPartitionGuardConfig())
+	pgCfg := heal.DefaultPartitionGuardConfig()
+	pgCfg.Now = func() time.Time { return base }
+	pol.ConfigurePartitionGuard(pgCfg)
 	mkWorker := func(name string, ready corev1.ConditionStatus) corev1.Node {
 		return corev1.Node{
 			ObjectMeta: metav1.ObjectMeta{Name: name},

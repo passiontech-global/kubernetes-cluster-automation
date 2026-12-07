@@ -79,7 +79,6 @@ var gitopsSuspendTargets = []gitopsSuspendTarget{
 	{kind: "GitRepository", gvrs: []schema.GroupVersionResource{k8smeta.GVRFluxGitRepository}},
 	{kind: "OCIRepository", gvrs: []schema.GroupVersionResource{k8smeta.GVRFluxOCIRepository}},
 	{kind: "HelmRepository", gvrs: []schema.GroupVersionResource{k8smeta.GVRFluxHelmRepository}},
-	{kind: "Application", gvrs: []schema.GroupVersionResource{k8smeta.GVRArgoCDApplication}},
 }
 
 // NewFluxSuspendWatchdog builds the flux-suspend-watchdog check backed by
@@ -99,7 +98,7 @@ func runFluxSuspendWatchdog(ctx context.Context, sc *probefw.SweepContext) probe
 		return *r
 	}
 	now := sc.Now
-	ctx = heal.WithModuleIfUnset(ctx, sc.Check.CheckName())
+	ctx = heal.WithModuleIfUnset(ctx, sc.Check.SpecName())
 
 	for _, target := range gitopsSuspendTargets {
 		items, gvr, err := sc.Deps.AllUnstructuredFirst(ctx, target.gvrs)
@@ -158,7 +157,57 @@ func runFluxSuspendWatchdog(ctx context.Context, sc *probefw.SweepContext) probe
 		}
 	}
 
+	auditArgoCDSuspend(ctx, sc, now)
+
 	return sc.Finish()
+}
+
+// auditArgoCDSuspend observes ArgoCD Applications whose spec.syncPolicy.automated
+// is nil/disabled. ArgoCD Applications have no spec.suspend field, so this path
+// is strictly observe-only and never patches spec.suspend.
+func auditArgoCDSuspend(ctx context.Context, sc *probefw.SweepContext, now time.Time) {
+	items, _, err := sc.Deps.AllUnstructuredFirst(ctx, []schema.GroupVersionResource{k8smeta.GVRArgoCDApplication})
+	if err != nil {
+		if kube.IsCRDAbsent(err) {
+			return
+		}
+		if apierrors.IsForbidden(err) {
+			sc.Log.V(1).Info("WARN: list GitOps resource forbidden (403)",
+				"kind", "Application", "error", err)
+			sc.Report.CarryLedgerWhere(sc.Check.Emitted(), "Application list forbidden (403)",
+				suspendKindPred("Application"))
+			return
+		}
+		sc.Report.CarryLedgerWhere(sc.Check.Emitted(), "Application list error",
+			suspendKindPred("Application"))
+		sc.Report.InfraErr(fmt.Errorf("list Application: %w", err))
+		return
+	}
+
+	for i := range items {
+		u := &items[i]
+		if u.GetDeletionTimestamp() != nil {
+			continue
+		}
+		automated, hasAuto, _ := unstructured.NestedFieldNoCopy(u.Object, "spec", "syncPolicy", "automated")
+		if hasAuto && automated != nil {
+			continue
+		}
+		if isGuardedByOwnCircuitBreaker(ctx, u) || isSuspendExempt(ctx, u, now) {
+			continue
+		}
+		ns := cmp.Or(u.GetNamespace(), "default")
+		name := u.GetName()
+		key := "Application/" + ns + "/" + name
+		age, _ := suspendAge(sc, key, u, now)
+		switch {
+		case age >= fluxSuspendCritAge:
+			emitSuspendedFinding(sc, "Application", ns, name, "critical", age)
+			escalateForgottenSuspend(ctx, sc, "Application", ns, name, age)
+		case age >= fluxSuspendWarnAge:
+			emitSuspendedFinding(sc, "Application", ns, name, "warn", age)
+		}
+	}
 }
 
 func suspendKindPred(kind string) func(key string, lv []string) bool {
@@ -202,7 +251,7 @@ func tryAutoResumeGitOps(
 		return false
 	}
 
-	healKey := probefw.SelfHealKey(sc.Check.CheckName(), "auto-resume/"+kind+"/"+ns+"/"+name)
+	healKey := probefw.SelfHealKey(sc.Check.SpecName(), "auto-resume/"+kind+"/"+ns+"/"+name)
 	proceed, unverifiable := sc.Deps.HealAllowed(ctx, sc.Log, heal.GateOpts{
 		Scope:    heal.ScopeClusterWideOnly,
 		Heals:    &sc.Deps.Heals,
@@ -339,14 +388,18 @@ func emitSuspendedFinding(sc *probefw.SweepContext, kind, ns, name, severity str
 }
 
 func escalateForgottenSuspend(ctx context.Context, sc *probefw.SweepContext, kind, ns, name string, age time.Duration) {
+	reason := "spec.suspend=true"
+	if kind == "Application" {
+		reason = "spec.syncPolicy.automated disabled"
+	}
 	heal.ResolvePolicy(ctx, sc.Deps.Policy).Escalate(ctx, heal.EscalationEvent{
-		SourceModule:      sc.Check.CheckName(),
+		SourceModule:      sc.Check.SpecName(),
 		Severity:          "critical",
 		GuardrailReason:   "gitops_suspend_forgotten",
 		TargetKind:        kind,
 		TargetNamespace:   ns,
 		TargetName:        name,
-		EvidenceSummary:   fmt.Sprintf("%s %s/%s has remained spec.suspend=true for %s (>= %s)", kind, ns, name, age.Round(time.Minute), fluxSuspendCritAge),
+		EvidenceSummary:   fmt.Sprintf("%s %s/%s has remained %s for %s (>= %s)", kind, ns, name, reason, age.Round(time.Minute), fluxSuspendCritAge),
 		ManualRunbookHint: fmt.Sprintf("Verify whether %s %s/%s should stay suspended; resume it or annotate %s / %s", kind, ns, name, kube.AnnoFluxAutoResumeAt, kube.AnnoFluxSuspendExemptUntil),
 	})
 }

@@ -102,6 +102,7 @@ func init() {
 
 type bgpSelectorPostureState struct {
 	prevMatches    map[string]int
+	prevZeroKeys   map[string]bool
 	heavyCadence   probefw.HeavyCadence
 	netpolSeen     state.FirstSeenLedger
 	netpolEmitted  state.GaugeLedger[string]
@@ -122,7 +123,8 @@ type bgpNetpolFinding struct {
 // check backed by probefw.NewManagedCheck.
 func NewBGPSelectorPostureGuard(d *probefw.Deps) probefw.Check {
 	st := &bgpSelectorPostureState{
-		prevMatches: map[string]int{},
+		prevMatches:  map[string]int{},
+		prevZeroKeys: map[string]bool{},
 		heavyCadence: probefw.HeavyCadence{
 			Interval:   probefw.HeavyScanInterval,
 			StaggerKey: CheckNameBGPSelectorPostureGuard,
@@ -143,22 +145,25 @@ func NewBGPSelectorPostureGuard(d *probefw.Deps) probefw.Check {
 
 func (st *bgpSelectorPostureState) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
 	now := sc.Now
-	ctx = heal.WithModuleIfUnset(ctx, sc.Check.CheckName())
+	ctx = heal.WithModuleIfUnset(ctx, sc.Check.SpecName())
 
 	installedCRDs, crdKnown, crdErr := loadBGPAuditCRDs(ctx, sc.Deps)
 	if crdErr != nil {
-		sc.CarryAsInfra("crd list error", fmt.Errorf("list crds: %w", crdErr))
-		return sc.Finish()
+		return sc.CarryInfraFinish("crd list error", fmt.Errorf("list crds: %w", crdErr))
 	}
 
-	hasBGPCRD := crdKnown && (installedCRDs["cilium.io/ciliumbgpclusterconfigs"] ||
+	hasBGPCRD := !crdKnown ||
+		installedCRDs["cilium.io/ciliumbgpclusterconfigs"] ||
 		installedCRDs["cilium.io/ciliumbgppeeringpolicies"] ||
-		installedCRDs["crd.projectcalico.org/bgppeers"])
+		installedCRDs["crd.projectcalico.org/bgppeers"]
 
 	if hasBGPCRD && sc.Deps.Dyn != nil {
-		st.auditBGPSelPosture(ctx, sc, installedCRDs, now)
+		if abortRes := st.auditBGPSelPosture(ctx, sc, installedCRDs, crdKnown, now); abortRes != nil {
+			return *abortRes
+		}
 	} else {
 		clear(st.prevMatches)
+		clear(st.prevZeroKeys)
 	}
 
 	// HeavyCadence (30m) pass: audit NetworkPolicy / CiliumNetworkPolicy.
@@ -197,12 +202,16 @@ func (st *bgpSelectorPostureState) auditBGPSelPosture(
 	ctx context.Context,
 	sc *probefw.SweepContext,
 	installedCRDs map[string]bool,
+	crdKnown bool,
 	now time.Time,
-) {
+) *probefw.Result {
+	if st.prevZeroKeys == nil {
+		st.prevZeroKeys = make(map[string]bool)
+	}
 	nodes, err := sc.Deps.AllNodes(ctx)
 	if err != nil {
-		sc.CarryAsInfra("node list error", fmt.Errorf("list nodes: %w", err))
-		return
+		res := sc.CarryInfraFinish("node list error", fmt.Errorf("list nodes: %w", err))
+		return &res
 	}
 
 	var readyNodes []*corev1.Node
@@ -214,13 +223,16 @@ func (st *bgpSelectorPostureState) auditBGPSelPosture(
 	}
 
 	var targets []bgpPolicyTarget
-	if installedCRDs["cilium.io/ciliumbgpclusterconfigs"] {
-		items, gvr, lerr := sc.Deps.AllUnstructuredFirst(ctx, ciliumBGPClusterConfigGVRs)
+	failedKinds := make(map[string]bool)
+	if !crdKnown || installedCRDs["cilium.io/ciliumbgpclusterconfigs"] {
+		items, gvr, lerr := kube.ListFirstGVR(ctx, ciliumBGPClusterConfigGVRs, sc.Deps.SafeAllUnstructured)
 		if lerr != nil && !kube.IsCRDAbsent(lerr) {
+			failedKinds["CiliumBGPClusterConfig"] = true
 			if apierrors.IsForbidden(lerr) {
 				sc.CarryLedgerWhere("CiliumBGPClusterConfig list forbidden (403)", bgpKindPred("CiliumBGPClusterConfig"))
 			} else {
-				sc.CarryAsInfra("CiliumBGPClusterConfig list error", fmt.Errorf("list ciliumbgpclusterconfigs: %w", lerr))
+				sc.CarryLedgerWhere("CiliumBGPClusterConfig list error", bgpKindPred("CiliumBGPClusterConfig"))
+				sc.Report.InfraErr(fmt.Errorf("list ciliumbgpclusterconfigs: %w", lerr))
 			}
 		} else if lerr == nil {
 			for i := range items {
@@ -232,13 +244,15 @@ func (st *bgpSelectorPostureState) auditBGPSelPosture(
 			}
 		}
 	}
-	if installedCRDs["cilium.io/ciliumbgppeeringpolicies"] {
+	if !crdKnown || installedCRDs["cilium.io/ciliumbgppeeringpolicies"] {
 		items, lerr := sc.Deps.SafeAllUnstructured(ctx, gvrCiliumBGPPeeringPolicyV2Alpha1)
 		if lerr != nil && !kube.IsCRDAbsent(lerr) {
+			failedKinds["CiliumBGPPeeringPolicy"] = true
 			if apierrors.IsForbidden(lerr) {
 				sc.CarryLedgerWhere("CiliumBGPPeeringPolicy list forbidden (403)", bgpKindPred("CiliumBGPPeeringPolicy"))
 			} else {
-				sc.CarryAsInfra("CiliumBGPPeeringPolicy list error", fmt.Errorf("list ciliumbgppeeringpolicies: %w", lerr))
+				sc.CarryLedgerWhere("CiliumBGPPeeringPolicy list error", bgpKindPred("CiliumBGPPeeringPolicy"))
+				sc.Report.InfraErr(fmt.Errorf("list ciliumbgppeeringpolicies: %w", lerr))
 			}
 		} else if lerr == nil {
 			for i := range items {
@@ -250,13 +264,15 @@ func (st *bgpSelectorPostureState) auditBGPSelPosture(
 			}
 		}
 	}
-	if installedCRDs["crd.projectcalico.org/bgppeers"] {
+	if !crdKnown || installedCRDs["crd.projectcalico.org/bgppeers"] {
 		items, lerr := sc.Deps.SafeAllUnstructured(ctx, gvrCalicoBGPPeerV1)
 		if lerr != nil && !kube.IsCRDAbsent(lerr) {
+			failedKinds["BGPPeer"] = true
 			if apierrors.IsForbidden(lerr) {
 				sc.CarryLedgerWhere("BGPPeer list forbidden (403)", bgpKindPred("BGPPeer"))
 			} else {
-				sc.CarryAsInfra("BGPPeer list error", fmt.Errorf("list bgppeers: %w", lerr))
+				sc.CarryLedgerWhere("BGPPeer list error", bgpKindPred("BGPPeer"))
+				sc.Report.InfraErr(fmt.Errorf("list bgppeers: %w", lerr))
 			}
 		} else if lerr == nil {
 			for i := range items {
@@ -280,6 +296,7 @@ func (st *bgpSelectorPostureState) auditBGPSelPosture(
 
 		matchCount, refKeys, evalErr := evaluateBGPNodeSelector(tgt.kind, tgt.cr, readyNodes)
 		if evalErr != nil {
+			delete(st.prevZeroKeys, "bgp-zero/"+policyKey)
 			detail := fmt.Sprintf("%s/%s invalid nodeSelector: %v", tgt.kind, name, evalErr)
 			sc.Emit(policyKey+"/"+bgpReasonZeroMatch, []string{tgt.kind, name, bgpReasonZeroMatch}, detail)
 			continue
@@ -307,8 +324,10 @@ func (st *bgpSelectorPostureState) auditBGPSelPosture(
 		st.prevMatches[policyKey] = matchCount
 
 		// 3. Zero-match sustained >=5m.
+		fsKey := "bgp-zero/" + policyKey
 		if matchCount == 0 {
-			if sc.Persisted("bgp-zero/"+policyKey, bgpZeroMatchMinAge) {
+			st.prevZeroKeys[fsKey] = true
+			if sc.Persisted(fsKey, bgpZeroMatchMinAge) {
 				detail := fmt.Sprintf("%s/%s nodeSelector matches 0 Ready nodes (>=%s)", tgt.kind, name, bgpZeroMatchMinAge)
 				sc.Emit(policyKey+"/"+bgpReasonZeroMatch, []string{tgt.kind, name, bgpReasonZeroMatch}, detail)
 				emitBGPEventAndEscalate(ctx, sc, "critical", "BGPSelectorZeroMatch", "bgp_selector_zero_match",
@@ -316,14 +335,33 @@ func (st *bgpSelectorPostureState) auditBGPSelPosture(
 					fmt.Sprintf("Fix %s/%s spec.nodeSelector or restore matching Ready node labels to prevent BGP peering collapse",
 						tgt.kind, name), now)
 			}
+		} else {
+			delete(st.prevZeroKeys, fsKey)
 		}
 	}
 
 	for k := range st.prevMatches {
 		if !livePolicies[k] {
+			kind, _, _ := strings.Cut(k, "/")
+			if failedKinds[kind] {
+				continue
+			}
 			delete(st.prevMatches, k)
 		}
 	}
+	for fsKey := range st.prevZeroKeys {
+		rest := strings.TrimPrefix(fsKey, "bgp-zero/")
+		if livePolicies[rest] {
+			continue
+		}
+		kind, _, _ := strings.Cut(rest, "/")
+		if failedKinds[kind] {
+			sc.TrackFirstSeen(fsKey)
+			continue
+		}
+		delete(st.prevZeroKeys, fsKey)
+	}
+	return nil
 }
 
 func bgpKindPred(kind string) func(key string, lv []string) bool {
@@ -352,11 +390,11 @@ func emitBGPEventAndEscalate(
 				Name:       name,
 				UID:        uid,
 			},
-			ReportingInstance: sc.Check.CheckName(),
+			ReportingInstance: sc.Check.SpecName(),
 		})
 	}
 	heal.ResolvePolicy(ctx, sc.Deps.Policy).Escalate(ctx, heal.EscalationEvent{
-		SourceModule:      sc.Check.CheckName(),
+		SourceModule:      sc.Check.SpecName(),
 		Severity:          severity,
 		GuardrailReason:   guardrailReason,
 		TargetKind:        kind,
