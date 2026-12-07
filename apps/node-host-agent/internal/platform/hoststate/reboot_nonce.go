@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
@@ -87,11 +86,6 @@ func (s *Store) ClaimRebootNonce(nonce string) (bool, error) {
 	}
 
 	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
-		if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EROFS) {
-			s.log().Warn("reboot nonce state dir create failed — RAM fallback armed",
-				"dir", s.Dir, "error", err)
-			return true, nil
-		}
 		delete(s.shared.rebootNonces, nonce)
 		return false, err
 	}
@@ -102,11 +96,6 @@ func (s *Store) ClaimRebootNonce(nonce string) (bool, error) {
 	}
 	path := filepath.Join(s.Dir, rebootNonceFile)
 	if err := fsx.WriteFileAtomic(path, strings.Join(updated, "\n")+"\n"); err != nil {
-		if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EROFS) {
-			s.log().Warn("reboot nonce file write failed — RAM fallback armed",
-				"path", path, "error", err)
-			return true, nil
-		}
 		delete(s.shared.rebootNonces, nonce)
 		return false, err
 	}

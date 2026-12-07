@@ -110,6 +110,17 @@ func TestParseShellKV(t *testing.T) {
 			in:   "U=café-✓",
 			want: map[string]string{"U": "café-✓"},
 		},
+		{
+			name: "quoted and escaped leading trailing spaces preserved",
+			in:   "Q1=\"  foo  \"\nQ2=\" \"\nQ3=\"a \" # note\nE1=a\\  # note\nE2=foo\\ \n",
+			want: map[string]string{
+				"Q1": "  foo  ",
+				"Q2": " ",
+				"Q3": "a ",
+				"E1": "a ",
+				"E2": "foo ",
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := ParseShellKV(tc.in)

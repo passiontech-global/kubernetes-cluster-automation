@@ -204,7 +204,7 @@ func (c Config) DialVia(ctx context.Context, user, host string,
 		nc  net.Conn
 		err error
 	}
-	ch := make(chan dialResult, 1)
+	ch := make(chan dialResult)
 	abandoned := make(chan struct{})
 	go func() {
 		nc, derr := b.Client.Dial("tcp", addr)

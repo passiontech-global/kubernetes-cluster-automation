@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	offlineCompactTxMaxSize = 64 * 1024
+	offlineCompactTxMaxSize = 16 << 20
 	offlineCompactLockWait  = 5 * time.Second
 )
 
@@ -142,7 +142,11 @@ func compactBBoltFile(ctx context.Context, dbPath string) error {
 		perm = 0o600
 	}
 	dst, err := bbolt.Open(tmpPath, perm, &bbolt.Options{
-		Timeout: offlineCompactLockWait,
+		Timeout:      offlineCompactLockWait,
+		NoSync:       true,
+		NoGrowSync:   true,
+		PageSize:     src.Info().PageSize,
+		FreelistType: bbolt.FreelistMapType,
 	})
 	if err != nil {
 		return fmt.Errorf("open destination bbolt %s: %w", tmpPath, err)
@@ -167,6 +171,9 @@ func compactBBoltFile(ctx context.Context, dbPath string) error {
 	srcClosed = true
 	if err := src.Close(); err != nil {
 		return fmt.Errorf("close source bbolt %s: %w", dbPath, err)
+	}
+	if err := chownFromStat(tmpPath, info); err != nil {
+		return err
 	}
 	if err := os.Chmod(tmpPath, perm); err != nil {
 		return fmt.Errorf("chmod compacted bbolt %s: %w", tmpPath, err)

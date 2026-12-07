@@ -74,19 +74,16 @@ func (f FS) ClassifyDStateWchan(pids []int) DStateWchanReport {
 			continue
 		}
 		st, hasStat := f.Stat(pid)
-		if hasStat && len(st.Fields) > 0 && st.Fields[0] != "D" {
+		if !hasStat || len(st.Fields) == 0 || st.Fields[0] != "D" {
 			continue
 		}
 		rawWchan, wchanErr := os.ReadFile(f.File(pid, "wchan"))
-		if wchanErr != nil && !hasStat {
+		if wchanErr != nil && IsGone(wchanErr) {
 			continue
 		}
 		w := strings.TrimSpace(string(rawWchan))
 		if w == "0" {
 			w = ""
-		}
-		if !hasStat && w == "" {
-			continue
 		}
 		comm := st.Comm
 		if comm == "" {

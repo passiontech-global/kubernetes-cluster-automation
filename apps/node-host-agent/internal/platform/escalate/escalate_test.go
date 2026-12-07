@@ -313,3 +313,35 @@ func TestCaptureForensicsBoundsTimeoutAndRecoversPanic(t *testing.T) {
 		t.Fatalf("expected nil bundle on panic before snippets, got %+v", fbPanic)
 	}
 }
+
+func TestRedactJSONSecretsAndTruncatedPEM(t *testing.T) {
+	jsonIn := `{"token": "eyJhbGciOiJIUzI1NiJ9.secret", "password": "pw123", "api_key": "sk-test-999", "client-key-data": "b64data"}`
+	gotJSON := Redact(jsonIn)
+	for _, secret := range []string{"eyJhbGciOiJIUzI1NiJ9", "pw123", "sk-test-999", "b64data"} {
+		if strings.Contains(gotJSON, secret) {
+			t.Fatalf("JSON secret %q leaked: %s", secret, gotJSON)
+		}
+	}
+
+	pemTruncated := "prefix\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecretkeymaterial"
+	gotPEM := RedactMultiline(pemTruncated)
+	if strings.Contains(gotPEM, "MIIEowIBAAKCAQEAsecretkeymaterial") {
+		t.Fatalf("truncated PEM private key leaked: %s", gotPEM)
+	}
+	if !strings.Contains(gotPEM, "[REDACTED-KEY]") {
+		t.Fatalf("expected [REDACTED-KEY] marker, got: %s", gotPEM)
+	}
+
+	// CaptureForensics must redact BEFORE clamping so truncated secrets never leak.
+	fb := CaptureForensics(context.Background(), "test", "node-a", "node-a", time.Unix(1700000000, 0), func(_ context.Context, b *httpx.ForensicBundle) {
+		b.Snippets = map[string]string{
+			"pem": "-----BEGIN EC PRIVATE KEY-----\n" + strings.Repeat("A", httpx.ForensicMaxBytes+500),
+		}
+	})
+	if fb == nil {
+		t.Fatal("expected non-nil ForensicBundle")
+	}
+	if strings.Contains(fb.Snippets["pem"], "AAAA") {
+		t.Fatalf("CaptureForensics leaked raw PEM bytes before clamping: %q", fb.Snippets["pem"])
+	}
+}

@@ -73,6 +73,127 @@ func truncateRunes(s string, maxRunes int) string {
 	return b.String()
 }
 
+func truncateHTML(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 6 {
+		return truncateRunes(s, maxRunes)
+	}
+
+	var b strings.Builder
+	var openTags []string
+	used := 0
+	reserved := 0 // runes needed to close openTags
+
+	closeTagLen := func(name string) int {
+		return 3 + utf8.RuneCountInString(name) // "</" + name + ">"
+	}
+
+	for i := 0; i < len(s); {
+		if s[i] == '<' {
+			end := strings.IndexByte(s[i+1:], '>')
+			if end >= 0 {
+				tag := s[i : i+1+end+1]
+				// Ensure no nested '<' inside malformed tag.
+				if !strings.ContainsRune(tag[1:len(tag)-1], '<') {
+					tagRunes := utf8.RuneCountInString(tag)
+					inner := strings.TrimSpace(tag[1 : len(tag)-1])
+					isClose := strings.HasPrefix(inner, "/")
+					isSelfClose := strings.HasSuffix(inner, "/")
+					namePart := strings.TrimSpace(strings.TrimPrefix(inner, "/"))
+					if sp := strings.IndexAny(namePart, " \t\r\n/"); sp >= 0 {
+						namePart = namePart[:sp]
+					}
+					tagName := strings.ToLower(namePart)
+					if isClose && tagName != "" {
+						// Pop matching open tag if present.
+						popIdx := -1
+						for k := len(openTags) - 1; k >= 0; k-- {
+							if openTags[k] == tagName {
+								popIdx = k
+								break
+							}
+						}
+						popSaved := 0
+						if popIdx >= 0 {
+							for k := popIdx; k < len(openTags); k++ {
+								popSaved += closeTagLen(openTags[k])
+							}
+						}
+						if used+tagRunes+(reserved-popSaved)+3 > maxRunes {
+							break
+						}
+						b.WriteString(tag)
+						used += tagRunes
+						if popIdx >= 0 {
+							openTags = openTags[:popIdx]
+							reserved -= popSaved
+						}
+						i += len(tag)
+						continue
+					}
+					if !isClose && !isSelfClose && tagName != "" && tagName != "br" {
+						needClose := closeTagLen(tagName)
+						if used+tagRunes+reserved+needClose+3 > maxRunes {
+							break
+						}
+						b.WriteString(tag)
+						used += tagRunes
+						openTags = append(openTags, tagName)
+						reserved += needClose
+						i += len(tag)
+						continue
+					}
+					if used+tagRunes+reserved+3 > maxRunes {
+						break
+					}
+					b.WriteString(tag)
+					used += tagRunes
+					i += len(tag)
+					continue
+				}
+			}
+			// Incomplete '<' without '>' — stop before it so no broken tag is sent.
+			break
+		}
+
+		if s[i] == '&' {
+			if semi := strings.IndexByte(s[i+1:], ';'); semi >= 0 && semi <= 12 {
+				ent := s[i : i+1+semi+1]
+				if !strings.ContainsAny(ent, "< \t\r\n") {
+					entRunes := utf8.RuneCountInString(ent)
+					if used+entRunes+reserved+3 > maxRunes {
+						break
+					}
+					b.WriteString(ent)
+					used += entRunes
+					i += len(ent)
+					continue
+				}
+			}
+		}
+
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if used+1+reserved+3 > maxRunes {
+			break
+		}
+		b.WriteRune(r)
+		used++
+		i += size
+	}
+
+	if used+reserved+3 <= maxRunes {
+		b.WriteString("...")
+	}
+	for k := len(openTags) - 1; k >= 0; k-- {
+		b.WriteString("</")
+		b.WriteString(openTags[k])
+		b.WriteByte('>')
+	}
+	return b.String()
+}
+
 func retryDelayFromResp(hdr http.Header, attempt int) time.Duration {
 	d := 200 * time.Millisecond << attempt
 	if d > 10*time.Second || d <= 0 {
@@ -116,7 +237,7 @@ func SendHTML(
 	payload := map[string]any{
 		"chat_id":                  chatID,
 		"parse_mode":               "HTML",
-		"text":                     truncateRunes(text, maxMessageRunes),
+		"text":                     truncateHTML(text, maxMessageRunes),
 		"disable_web_page_preview": true,
 	}
 	threadID = strings.TrimSpace(threadID)
@@ -127,13 +248,14 @@ func SendHTML(
 		}
 		payload["message_thread_id"] = tid
 	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
 
 	endpoint := base + "/bot" + token + "/sendMessage"
-	for attempt := range maxSendAttempts {
+	plainFallbackUsed := false
+	for attempt := 0; attempt < maxSendAttempts; attempt++ {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
 		if err != nil {
 			return fmt.Errorf("telegram build request: %w", httpx.StripURLError(err))
@@ -146,6 +268,14 @@ func SendHTML(
 		body, _, _ := httpx.ReadBounded(resp.Body, 4096)
 		_ = resp.Body.Close()
 
+		if resp.StatusCode == http.StatusBadRequest && !plainFallbackUsed &&
+			strings.Contains(strings.ToLower(string(body)), "can't parse entities") {
+			plainFallbackUsed = true
+			delete(payload, "parse_mode")
+			payload["text"] = truncateRunes(text, maxMessageRunes)
+			attempt--
+			continue
+		}
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			if attempt+1 < maxSendAttempts {
 				t := time.NewTimer(retryDelayFromResp(resp.Header, attempt))

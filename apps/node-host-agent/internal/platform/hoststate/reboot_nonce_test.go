@@ -3,6 +3,7 @@ package hoststate
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -56,5 +57,41 @@ func TestRebootNoncePersistenceAndReplayGuard(t *testing.T) {
 	st3 := New(dir, "", nil, nil)
 	if !st3.HasRebootNonce(fmt.Sprintf("nonce-seq-%03d", maxRecordedRebootNonces+9)) {
 		t.Fatal("newest nonce missing after cap trim")
+	}
+}
+
+func TestClaimRebootNonceFailsClosedOnPersistError(t *testing.T) {
+	// Make s.Dir a regular file so os.MkdirAll fails.
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := New(blocker, "", nil, nil)
+	claimed, err := st.ClaimRebootNonce("nonce-fail")
+	if err == nil || claimed {
+		t.Fatalf("ClaimRebootNonce on bad dir = (%v, %v), want (false, error)", claimed, err)
+	}
+	if st.HasRebootNonce("nonce-fail") {
+		t.Fatal("nonce remained in RAM mirror after persistence failure")
+	}
+
+	// Also verify WriteFileAtomic failure rolls back RAM mirror (read-only dir when non-root).
+	roDir := filepath.Join(t.TempDir(), "ro")
+	if err := os.MkdirAll(roDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(roDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roDir, 0o755) })
+		stRO := New(roDir, "", nil, nil)
+		claimed, err := stRO.ClaimRebootNonce("nonce-ro")
+		if err == nil || claimed {
+			t.Fatalf("ClaimRebootNonce on read-only dir = (%v, %v), want (false, error)", claimed, err)
+		}
+		if stRO.HasRebootNonce("nonce-ro") {
+			t.Fatal("nonce remained in RAM mirror after WriteFileAtomic failure")
+		}
 	}
 }

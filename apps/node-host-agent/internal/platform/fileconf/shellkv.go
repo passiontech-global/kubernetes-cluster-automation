@@ -24,12 +24,12 @@ import "strings"
 func ParseShellKV(data string) map[string]string {
 	vars := map[string]string{}
 	for line := range strings.SplitSeq(data, "\n") {
-		line = strings.TrimSpace(line)
+		line = strings.TrimLeft(strings.TrimRight(line, "\r"), " \t")
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		if v, ok := strings.CutPrefix(line, "export "); ok {
-			line = strings.TrimSpace(v)
+			line = strings.TrimLeft(v, " \t")
 		}
 		key, val, ok := strings.Cut(line, "=")
 		if !ok {
@@ -39,7 +39,7 @@ func ParseShellKV(data string) map[string]string {
 		if key == "" {
 			continue
 		}
-		vars[key] = parseValue(strings.TrimSpace(val))
+		vars[key] = parseValue(strings.TrimLeft(val, " \t"))
 	}
 	return vars
 }
@@ -54,9 +54,16 @@ func ParseShellKV(data string) map[string]string {
 // backslashes escape the next byte (e.g. \# or \ ).
 func parseValue(val string) string {
 	var out strings.Builder
+	var pendingWS strings.Builder
 	out.Grow(len(val))
 	var quote byte
 	wordStart := true // the value itself begins a word
+	flushWS := func() {
+		if pendingWS.Len() > 0 {
+			out.WriteString(pendingWS.String())
+			pendingWS.Reset()
+		}
+	}
 	for i := 0; i < len(val); i++ {
 		ch := val[i]
 		if quote != 0 {
@@ -77,10 +84,12 @@ func parseValue(val string) string {
 		}
 		switch ch {
 		case '"', '\'':
+			flushWS()
 			quote = ch
 			wordStart = false
 			// opening quote consumed — content follows
 		case '\\':
+			flushWS()
 			wordStart = false
 			if i+1 < len(val) {
 				out.WriteByte(val[i+1])
@@ -90,16 +99,18 @@ func parseValue(val string) string {
 			}
 		case ' ', '\t':
 			wordStart = true
-			out.WriteByte(ch)
+			pendingWS.WriteByte(ch)
 		case '#':
 			if wordStart {
-				return strings.TrimSpace(out.String())
+				return out.String()
 			}
+			flushWS()
 			out.WriteByte(ch)
 		default:
+			flushWS()
 			wordStart = false
 			out.WriteByte(ch)
 		}
 	}
-	return strings.TrimSpace(out.String())
+	return out.String()
 }

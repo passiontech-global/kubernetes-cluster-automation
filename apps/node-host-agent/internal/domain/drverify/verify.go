@@ -329,8 +329,7 @@ func defaultRestoreAndVerifyPGDump(ctx context.Context, scratchDir, dumpPath, db
 	if out, err := runAsPostgres(ctx, "initdb", "-D", pgDir, "-U", "postgres"); err != nil {
 		return 0, 0, fmt.Errorf("initdb failed: %w: %s", err, hostctx.TailRunes(out, 400))
 	}
-	pgOpts := fmt.Sprintf("-c listen_addresses=127.0.0.1 -c port=%d -c unix_socket_directories=%s -c fsync=off -c synchronous_commit=off -c full_page_writes=off",
-		pgPort, pgDir)
+	pgOpts := scratchPGCtlOpts(pgPort)
 	if out, err := runAsPostgres(ctx, "pg_ctl", "-D", pgDir, "-w", "-t", "60", "-o", pgOpts, "start"); err != nil {
 		return 0, 0, fmt.Errorf("pg_ctl start failed: %w: %s", err, hostctx.TailRunes(out, 400))
 	}
@@ -371,6 +370,10 @@ func defaultRestoreAndVerifyPGDump(ctx context.Context, scratchDir, dumpPath, db
 		return 0, 0, errors.New("dem pods/secrets trong kine restore fail (table kine loi?)")
 	}
 	return pods, secrets, nil
+}
+
+func scratchPGCtlOpts(pgPort int) string {
+	return fmt.Sprintf("-c listen_addresses=127.0.0.1 -c port=%d -c unix_socket_directories='' -c fsync=off -c synchronous_commit=off -c full_page_writes=off", pgPort)
 }
 
 var (

@@ -205,6 +205,7 @@ func (l *HAProxyDrainLedger) ResetForBoot(bootID string) error {
 		return nil
 	})
 	if err != nil {
+		l.owners = map[string]map[string]map[string]struct{}{}
 		l.bootID = bootID
 		l.lastRaw = nil
 	}

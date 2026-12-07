@@ -162,3 +162,44 @@ func TestCompactBBoltFileErrorsCleanly(t *testing.T) {
 		t.Fatalf("dir db err = %v, want regular-file error", err)
 	}
 }
+
+func TestCompactBBoltFilePreservesOwnershipViaChownSeam(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "db")
+	db, err := bbolt.Open(dbPath, 0o640, &bbolt.Options{PageSize: 4096})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(func(tx *bbolt.Tx) error {
+		b, err := tx.CreateBucket([]byte("cluster"))
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte("k"), []byte("v"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	orig := chownPathFn
+	defer func() { chownPathFn = orig }()
+	var called int
+	var gotUID, gotGID int
+	chownPathFn = func(_ string, uid, gid int) error {
+		called++
+		gotUID = uid
+		gotGID = gid
+		return nil
+	}
+
+	if err := compactBBoltFile(context.Background(), dbPath); err != nil {
+		t.Fatalf("compactBBoltFile: %v", err)
+	}
+	if called != 1 {
+		t.Fatalf("chown called %d times, want 1", called)
+	}
+	if gotUID < 0 || gotGID < 0 {
+		t.Fatalf("unexpected negative uid/gid: %d:%d", gotUID, gotGID)
+	}
+}

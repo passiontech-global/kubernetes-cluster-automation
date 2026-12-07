@@ -136,3 +136,59 @@ func TestEditHostsLockedConcurrentUpdates(t *testing.T) {
 		t.Fatalf("lost concurrent update in /etc/hosts:\n%s", s)
 	}
 }
+
+func TestEditHostsLockedSymlinkAndReadOnlyDirDirectFlock(t *testing.T) {
+	dir := t.TempDir()
+	realPath := filepath.Join(dir, "real-hosts")
+	if err := os.WriteFile(realPath, []byte("127.0.0.1 localhost\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(dir, "hosts-link")
+	if err := os.Symlink(realPath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Writing via symlink must preserve the symlink and share the same mutex key.
+	if hostsMutexFor(resolveHostsPath(linkPath)) != hostsMutexFor(resolveHostsPath(realPath)) {
+		t.Fatal("symlink and target did not resolve to the same mutex")
+	}
+	err := EditHostsLocked(context.Background(), linkPath, func(cur []byte, exists bool) ([]byte, bool, error) {
+		if !exists {
+			t.Fatal("expected symlink target to exist")
+		}
+		block := "# BEGIN sym managed block\n127.0.0.1 sym.local\n# END sym managed block\n"
+		next, ch := ReplaceOrAppendHostsBlock(cur, block, AnsibleBlockSpecs("sym")...)
+		return next, ch, nil
+	})
+	if err != nil {
+		t.Fatalf("EditHostsLocked via symlink: %v", err)
+	}
+	if fi, lerr := os.Lstat(linkPath); lerr != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink was overwritten or missing: fi=%v err=%v", fi, lerr)
+	}
+
+	// Read-only parent dir (sibling .lock creation fails with EACCES): direct flock fallback must succeed for no-op read.
+	if os.Geteuid() != 0 {
+		roDir := filepath.Join(t.TempDir(), "roetc")
+		if err := os.MkdirAll(roDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		roHosts := filepath.Join(roDir, "hosts")
+		if err := os.WriteFile(roHosts, []byte("127.0.0.1 localhost\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(roDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roDir, 0o755) })
+		err := EditHostsLocked(context.Background(), roHosts, func(cur []byte, exists bool) ([]byte, bool, error) {
+			if !exists || !strings.Contains(string(cur), "localhost") {
+				t.Fatalf("unexpected hosts content: exists=%v cur=%q", exists, cur)
+			}
+			return nil, false, nil
+		})
+		if err != nil {
+			t.Fatalf("EditHostsLocked under read-only dir failed: %v", err)
+		}
+	}
+}

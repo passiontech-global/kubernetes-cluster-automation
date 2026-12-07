@@ -84,4 +84,20 @@ func TestClassifyDStateWchanLockFreeAndSkipsNonD(t *testing.T) {
 	if got := fs.ReadStack(101, 200); got != "[<0>] nfs_wait_on_request+0x12/0x40" {
 		t.Fatalf("ReadStack = %q", got)
 	}
+
+	// Missing stat (e.g. recycled PID) must be skipped even if wchan is readable.
+	noStatDir := filepath.Join(root, "201")
+	if err := os.MkdirAll(noStatDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(noStatDir, "wchan"), []byte("nfs_wait_on_request\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// D-state stat whose wchan vanished before read (IsGone) must be skipped.
+	seedProcTask(t, root, 202, "vanished", "D", "", "")
+
+	rep2 := fs.ClassifyDStateWchan([]int{201, 202})
+	if len(rep2.Tasks) != 0 {
+		t.Fatalf("expected 0 tasks for missing stat / vanished wchan, got %+v", rep2.Tasks)
+	}
 }

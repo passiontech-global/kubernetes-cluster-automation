@@ -391,12 +391,9 @@ func BuildDesiredSpecs(nodes, defaults map[string]any) ([]DesiredNodeSpec, error
 			unsafeStrs[i] = pfx.String()
 		}
 
-		rawGroups, hasGroups := entry["groups"]
-		var groupList []any
-		if gl, ok := rawGroups.([]any); ok {
-			groupList = gl
-		}
-		groups := deriveGroups(hasGroups, groupList, asBool(entry["hub"]), asString(entry["site"]), len(relays) > 0)
+		rawGroups := entry["groups"]
+		groupList, hasExplicitGroups := rawGroups.([]any)
+		groups := deriveGroups(hasExplicitGroups, groupList, asBool(entry["hub"]), asString(entry["site"]), len(relays) > 0)
 
 		specs = append(specs, DesiredNodeSpec{
 			Hostname:       hostname,

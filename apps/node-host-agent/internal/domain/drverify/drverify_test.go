@@ -467,3 +467,13 @@ func TestPickLoopbackPortAndCanceledCtxStillReports(t *testing.T) {
 		t.Fatalf("expected status ConfigMap upsert despite canceled ctx: %v", cerr)
 	}
 }
+
+func TestScratchPGCtlOptsDisablesUnixSockets(t *testing.T) {
+	opts := scratchPGCtlOpts(55432)
+	if !strings.Contains(opts, "-c unix_socket_directories=''") {
+		t.Fatalf("expected unix_socket_directories='' in %q", opts)
+	}
+	if !strings.Contains(opts, "-c port=55432") {
+		t.Fatalf("expected port in %q", opts)
+	}
+}

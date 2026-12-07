@@ -188,12 +188,9 @@ func BuildSignJobs(t *topology.Topology, only string) ([]SignJob, error) {
 			return nil, fmt.Errorf("node %s: cert name %q must not "+
 				"contain path separators or \"..\"", k, name)
 		}
-		rawGroups, hasGroups := om.Get("groups")
-		var groupList []any
-		if gl, ok := rawGroups.([]any); ok {
-			groupList = gl
-		}
-		groups := deriveGroups(hasGroups, groupList, om.Bool("hub"), om.Str("site"), len(subs) > 1)
+		rawGroups, _ := om.Get("groups")
+		groupList, hasExplicitGroups := rawGroups.([]any)
+		groups := deriveGroups(hasExplicitGroups, groupList, om.Bool("hub"), om.Str("site"), len(subs) > 1)
 		jobs = append(jobs, SignJob{
 			Hostname:  k,
 			Name:      name,
