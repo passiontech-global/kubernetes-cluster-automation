@@ -40,6 +40,10 @@ func ReclaimSelfCgroupSlab(thresholdBytes, keepBytes int64) (int64, bool) {
 }
 
 func reclaimSelfCgroupSlab(procCgroupPath, procMeminfoPath, cgroupRoot string, thresholdBytes, keepBytes int64) (int64, bool) {
+	return reclaimSelfCgroupSlabWith(procCgroupPath, procMeminfoPath, cgroupRoot, thresholdBytes, keepBytes, WriteSysctlDirect)
+}
+
+func reclaimSelfCgroupSlabWith(procCgroupPath, procMeminfoPath, cgroupRoot string, thresholdBytes, keepBytes int64, writeFn func(path, val string) error) (int64, bool) {
 	rel, ok := selfCgroupV2RelPath(procCgroupPath)
 	if !ok {
 		return 0, false
@@ -57,7 +61,7 @@ func reclaimSelfCgroupSlab(procCgroupPath, procMeminfoPath, cgroupRoot string, t
 	if want <= 0 {
 		return 0, false
 	}
-	err := WriteSysctlDirect(filepath.Join(cgDir, "memory.reclaim"), strconv.FormatInt(want, 10)+"\n")
+	err := writeFn(filepath.Join(cgDir, "memory.reclaim"), strconv.FormatInt(want, 10)+"\n")
 	if err == nil || errors.Is(err, syscall.EAGAIN) {
 		return want, true
 	}

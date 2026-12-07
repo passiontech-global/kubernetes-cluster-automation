@@ -21,7 +21,17 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/concourse"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
 )
+
+const walkHeartbeatStride = 4096
+
+func heartbeatTick(ctx context.Context, visited *int) {
+	*visited++
+	if *visited&(walkHeartbeatStride-1) == 0 {
+		cycle.Heartbeat(ctx)
+	}
+}
 
 // openDirRootNoSymlink verifies via Lstat + OpenRoot + SameFile that
 // dirPath is a real directory (never a symlink) and returns a handle
@@ -267,10 +277,12 @@ func diskUsage(ctx context.Context, rootPath string) uint64 {
 
 func diskUsageRoot(ctx context.Context, root *os.Root) uint64 {
 	var total uint64
+	var visited int
 	_ = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
 		}
+		heartbeatTick(ctx, &visited)
 		if err != nil {
 			logger().Debug("du: unreadable entry skipped",
 				"path", rel, "error", err)
@@ -294,10 +306,12 @@ func diskUsageRoot(ctx context.Context, root *os.Root) uint64 {
 // each multi-link inode at most once in seenInos.
 func diskUsageSameDevDedupeRoot(ctx context.Context, root *os.Root, expectedDev uint64, seenInos map[uint64]struct{}) uint64 {
 	var total uint64
+	var visited int
 	_ = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
 		}
+		heartbeatTick(ctx, &visited)
 		if err != nil {
 			logger().Debug("du: unreadable entry skipped",
 				"path", rel, "error", err)
@@ -356,10 +370,12 @@ func diskUsageAndTopDirsRoot(ctx context.Context, root *os.Root) (total uint64, 
 
 func diskUsageAndFilteredTopDirsRoot(ctx context.Context, root *os.Root, includeTopDir func(string) bool) (total uint64, perDir map[string]uint64, topDirs []cacheFile) {
 	perDir = map[string]uint64{}
+	var visited int
 	_ = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
 		}
+		heartbeatTick(ctx, &visited)
 		if err != nil {
 			logger().Debug("du: unreadable entry skipped",
 				"path", rel, "error", err)
@@ -397,10 +413,12 @@ func diskUsageAndFilteredTopDirsRoot(ctx context.Context, root *os.Root, include
 // non-symlink subdirectory entries in pre-order (for deepest-first
 // empty directory collapse).
 func diskUsageAndFilesRoot(ctx context.Context, root *os.Root) (total uint64, files []cacheFile, dirs []dirBlockInfo) {
+	var visited int
 	_ = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
 		}
+		heartbeatTick(ctx, &visited)
 		if err != nil {
 			logger().Debug("du: unreadable entry skipped",
 				"path", rel, "error", err)
@@ -450,6 +468,7 @@ func diskUsageExceptRoot(ctx context.Context, baseRoot *os.Root, preWalked map[s
 		if ctx.Err() != nil {
 			return total
 		}
+		cycle.Heartbeat(ctx)
 		if e.IsDir() && e.Type()&fs.ModeSymlink == 0 {
 			if pre, ok := preWalked[e.Name()]; ok {
 				total += pre
@@ -491,10 +510,12 @@ func filesByAge(ctx context.Context, rootPath string) []cacheFile {
 
 func filesByAgeRoot(ctx context.Context, root *os.Root) []cacheFile {
 	var out []cacheFile
+	var visited int
 	_ = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
 		}
+		heartbeatTick(ctx, &visited)
 		if err != nil {
 			logger().Debug("find: unreadable entry skipped",
 				"path", rel, "error", err)
