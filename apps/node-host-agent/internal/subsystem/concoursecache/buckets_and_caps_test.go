@@ -399,3 +399,62 @@ func TestGlobalSafetyCapAndBucketMetrics(t *testing.T) {
 		t.Fatalf("sharedCacheBucketBytes{bucket=other} = %v, want >= %d", gotOther, entryBlocks(fiUnknown))
 	}
 }
+
+func TestSlowScanBaggageclaimTimeoutPublishesSharedCacheAndAdvancesCycles(t *testing.T) {
+	root := t.TempDir()
+	pvc := ccPVCName("slowbc")
+	sc := mkSharedCache(t, root, pvc)
+	gb := ccFile(t, filepath.Join(sc, "go-build", "item"), 8192, time.Hour)
+	fiGB, err := os.Stat(gb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ccFile(t, filepath.Join(root, pvc, "overlays", "layer1", "blob"), 4096, time.Hour)
+
+	var bcCalls int
+	p := ccPruner(t, func(c *Config) {
+		c.BaggageclaimWalkTimeout = 15 * time.Millisecond
+		c.baggageclaimWalkFn = func(ctx context.Context, _ *os.Root, _ uint64, _ map[uint64]struct{}) uint64 {
+			bcCalls++
+			<-ctx.Done()
+			return 1234
+		}
+	})
+	// Pre-seed baggageclaim gauge so we also verify timeout does not clobber with partial 1234.
+	p.baggageclaimBytes.Set(99999)
+
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatalf("Sweep returned error on baggageclaim sub-timeout: %v", err)
+	}
+	if bcCalls != 1 {
+		t.Fatalf("baggageclaimWalkFn calls = %d, want 1", bcCalls)
+	}
+	if gotOK := testutil.ToFloat64(p.cycles.WithLabelValues("ok")); gotOK != 1 {
+		t.Fatalf("cycles{ok} = %v, want 1", gotOK)
+	}
+	if gotAbort := testutil.ToFloat64(p.cycles.WithLabelValues("abort")); gotAbort != 0 {
+		t.Fatalf("cycles{abort} = %v, want 0", gotAbort)
+	}
+	gotGB := testutil.ToFloat64(p.sharedCacheBucketBytes.WithLabelValues("go-build"))
+	if gotGB < float64(entryBlocks(fiGB)) {
+		t.Fatalf("sharedCacheBucketBytes{go-build} = %v, want >= %d", gotGB, entryBlocks(fiGB))
+	}
+	gotSC := testutil.ToFloat64(p.sharedCacheBytes)
+	if gotSC < gotGB {
+		t.Fatalf("sharedCacheBytes = %v, want >= %v", gotSC, gotGB)
+	}
+	if gotBC := testutil.ToFloat64(p.baggageclaimBytes); gotBC != 99999 {
+		t.Fatalf("baggageclaimBytes = %v on timed-out walk, want preserved 99999", gotBC)
+	}
+
+	// Next fast sweep must NOT block on baggageclaimWalkFn because lastSlowScan advanced.
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatalf("second Sweep failed: %v", err)
+	}
+	if bcCalls != 1 {
+		t.Fatalf("baggageclaimWalkFn re-ran on fast sweep: calls=%d", bcCalls)
+	}
+	if gotOK := testutil.ToFloat64(p.cycles.WithLabelValues("ok")); gotOK != 2 {
+		t.Fatalf("cycles{ok} after fast sweep = %v, want 2", gotOK)
+	}
+}
