@@ -9,6 +9,7 @@
 package jinja
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"math/bits"
@@ -540,13 +541,85 @@ func numCmp(a, b any) (int, bool) {
 	return 0, true
 }
 
-// minMaxLess is the min/max comparator: numeric when both operands
-// are numbers, lexical on the string form otherwise — a non-numeric
-// list used to keep the first element untouched (never comparing).
+func isNaNValue(v any) bool {
+	switch t := v.(type) {
+	case float64:
+		return math.IsNaN(t)
+	case float32:
+		return math.IsNaN(float64(t))
+	}
+	return false
+}
+
+func rangeLookup(r intRange, v any) (idx int, found bool, handled bool) {
+	if i, ok := asInt64(v); ok {
+		idx, ok := r.indexOf(i)
+		return idx, ok, true
+	}
+	if u, ok := asUint64(v); ok {
+		if u > math.MaxInt64 {
+			return 0, false, true
+		}
+		idx, ok := r.indexOf(int64(u))
+		return idx, ok, true
+	}
+	if b, ok := v.(bool); ok {
+		if b {
+			idx, ok := r.indexOf(1)
+			return idx, ok, true
+		}
+		idx, ok := r.indexOf(0)
+		return idx, ok, true
+	}
+	if isFloatNum(v) {
+		f, ok := finiteFloat(v)
+		if !ok || math.Trunc(f) != f || f < -9223372036854775808.0 || f >= 9223372036854775808.0 {
+			return 0, false, true
+		}
+		idx, ok := r.indexOf(int64(f))
+		return idx, ok, true
+	}
+	if s, ok := v.(string); ok {
+		f, ok := toArithFloat(s)
+		if !ok {
+			return 0, false, true
+		}
+		const two53 = 1 << 53
+		if math.Abs(f) >= two53 {
+			return 0, false, false
+		}
+		if math.Trunc(f) != f {
+			return 0, false, true
+		}
+		idx, ok := r.indexOf(int64(f))
+		return idx, ok, true
+	}
+	return 0, false, true
+}
+
+// minMaxLess is the min/max comparator: NaN never beats any value,
+// numbers compare numerically, mixed types order deterministically by
+// sortKey rank (avoiding intransitive numeric/lexicographic cycles),
+// and sequences compare element-wise.
 func minMaxLess(a, b any) bool {
+	if isNaNValue(a) || isNaNValue(b) {
+		return false
+	}
 	if isNum(a) && isNum(b) {
 		if c, ok := numCmp(a, b); ok {
 			return c < 0
+		}
+		return false
+	}
+	ra, rb := sortKeyRank(a), sortKeyRank(b)
+	if ra != rb {
+		return cmp.Compare(ra, rb) < 0
+	}
+	if ra == 2 {
+		ka, errA := newSortKeyAt(a, true, 0, new(int))
+		kb, errB := newSortKeyAt(b, true, 0, new(int))
+		if errA == nil && errB == nil {
+			return sortKeyCompare(ka, kb) < 0
 		}
 	}
 	return Stringify(a) < Stringify(b)

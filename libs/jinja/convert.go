@@ -439,7 +439,8 @@ func decodeJSON(raw string) (any, error) {
 		jsontext.AllowInvalidUTF8(true),
 		jsontext.AllowDuplicateNames(true),
 	)
-	v, err := decodeJSONValue(dec, 0)
+	steps := 0
+	v, err := decodeJSONValue(dec, 0, &steps)
 	if err != nil {
 		return nil, err
 	}
@@ -452,7 +453,10 @@ func decodeJSON(raw string) (any, error) {
 	return v, nil
 }
 
-func decodeJSONValue(dec *jsontext.Decoder, depth int) (any, error) {
+func decodeJSONValue(dec *jsontext.Decoder, depth int, steps *int) (any, error) {
+	if stepBudgetExhausted(steps) {
+		return nil, fmt.Errorf("from_json: document exceeds %d node steps", walkMaxSteps)
+	}
 	if depth > fromJSONMaxDepth {
 		return nil, fmt.Errorf("from_json: document nests past %d levels", fromJSONMaxDepth)
 	}
@@ -481,7 +485,11 @@ func decodeJSONValue(dec *jsontext.Decoder, depth int) (any, error) {
 		return f, nil
 	case '{':
 		m := NewOMap()
+		count := 0
 		for dec.PeekKind() != '}' {
+			if count >= maxSeqElems {
+				return nil, fmt.Errorf("from_json: object exceeds %d entries", maxSeqElems)
+			}
 			ktok, err := dec.ReadToken()
 			if err != nil {
 				return nil, err
@@ -490,11 +498,12 @@ func decodeJSONValue(dec *jsontext.Decoder, depth int) (any, error) {
 				return nil, fmt.Errorf("from_json: expected object key string, got %v", ktok.Kind())
 			}
 			k := ktok.String()
-			val, err := decodeJSONValue(dec, depth+1)
+			val, err := decodeJSONValue(dec, depth+1, steps)
 			if err != nil {
 				return nil, err
 			}
 			m.Set(k, val)
+			count++
 		}
 		if _, err := dec.ReadToken(); err != nil {
 			return nil, err
@@ -503,7 +512,10 @@ func decodeJSONValue(dec *jsontext.Decoder, depth int) (any, error) {
 	case '[':
 		var out []any
 		for dec.PeekKind() != ']' {
-			elem, err := decodeJSONValue(dec, depth+1)
+			if len(out) >= maxSeqElems {
+				return nil, fmt.Errorf("from_json: array exceeds %d elements", maxSeqElems)
+			}
+			elem, err := decodeJSONValue(dec, depth+1, steps)
 			if err != nil {
 				return nil, err
 			}

@@ -375,15 +375,15 @@ func TestDeepEqAtIntRangeShortcut(t *testing.T) {
 	a := intRange{lo: 0, step: 1, count: 100000}
 	b := intRange{lo: 0, step: 1, count: 100000}
 	steps := walkMaxSteps - 2
-	if !deepEqAt(a, b, 0, &steps) {
-		t.Fatalf("deepEqAt(identical intRange) = false, want true")
+	if eq, exhausted := deepEqAt(a, b, 0, &steps); !eq || exhausted {
+		t.Fatalf("deepEqAt(identical intRange) = (%v, %v), want (true, false)", eq, exhausted)
 	}
 	if advanced := steps - (walkMaxSteps - 2); advanced > 2 {
 		t.Fatalf("identical intRange advanced %d steps, want <= 2 (element walk?)", advanced)
 	}
 	steps = walkMaxSteps - 2
-	if deepEqAt(a, intRange{lo: 0, step: 2, count: 100000}, 0, &steps) {
-		t.Fatalf("deepEqAt(different intRange) = true, want false")
+	if eq, exhausted := deepEqAt(a, intRange{lo: 0, step: 2, count: 100000}, 0, &steps); eq || exhausted {
+		t.Fatalf("deepEqAt(different intRange) = (%v, %v), want (false, false)", eq, exhausted)
 	}
 }
 
@@ -392,11 +392,11 @@ func TestDeepEqAtIntRangeShortcut(t *testing.T) {
 // slices in that state (they would need real work).
 func TestDeepEqAtEmptyStringSliceExhausted(t *testing.T) {
 	steps := walkMaxSteps
-	if !deepEqAt([]string{}, []string{}, 0, &steps) {
-		t.Fatalf("deepEqAt([]string{}, []string{}) at exhausted budget = false, want true")
+	if eq, exhausted := deepEqAt([]string{}, []string{}, 0, &steps); !eq || exhausted {
+		t.Fatalf("deepEqAt([]string{}, []string{}) at exhausted budget = (%v, %v), want (true, false)", eq, exhausted)
 	}
 	steps = walkMaxSteps
-	if deepEqAt([]string{"a"}, []string{"a"}, 0, &steps) {
-		t.Fatalf("deepEqAt([\"a\"], [\"a\"]) at exhausted budget = true, want false")
+	if eq, exhausted := deepEqAt([]string{"a"}, []string{"a"}, 0, &steps); eq || !exhausted {
+		t.Fatalf("deepEqAt([\"a\"], [\"a\"]) at exhausted budget = (%v, %v), want (false, true)", eq, exhausted)
 	}
 }

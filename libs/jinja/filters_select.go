@@ -65,6 +65,11 @@ func filterMap(v any, args []any, kw map[string]any, s *scope) (any, error) {
 			if totalElems > maxSeqElems {
 				return nil, fmt.Errorf("map(%s): cumulative nested elements exceed %d", name, maxSeqElems)
 			}
+		} else if mv, ok := asMap(fv); ok && mv.len() > 0 {
+			totalElems += mv.len()
+			if totalElems > maxSeqElems {
+				return nil, fmt.Errorf("map(%s): cumulative nested elements exceed %d", name, maxSeqElems)
+			}
 		}
 		out = append(out, fv)
 	}

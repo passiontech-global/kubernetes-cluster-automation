@@ -181,7 +181,11 @@ func init() {
 		"int":    filterInt,
 		"float":  filterFloat,
 		"string": func(v any, _ []any, _ map[string]any, _ *scope) (any, error) { return Stringify(v), nil },
-		"trim": func(v any, _ []any, _ map[string]any, _ *scope) (any, error) {
+		"trim": func(v any, args []any, kw map[string]any, _ *scope) (any, error) {
+			ap := argParser{args: args, kw: kw}
+			if chars, ok := ap.raw("chars", 0); ok && !IsNilOrUndef(chars) {
+				return strings.Trim(Stringify(v), Stringify(chars)), nil
+			}
 			return strings.TrimSpace(Stringify(v)), nil
 		},
 		"split": filterSplit,
@@ -254,8 +258,8 @@ func filterDefault(v any, args []any, kw map[string]any, _ *scope) (any, error) 
 	return v, nil
 }
 
-func filterJoin(v any, args []any, _ map[string]any, _ *scope) (any, error) {
-	sep := Stringify(argParser{args: args}.anyArg("", 0, " "))
+func filterJoin(v any, args []any, kw map[string]any, _ *scope) (any, error) {
+	sep := Stringify(argParser{args: args, kw: kw}.anyArg("d", 0, ""))
 	items, err := toIterBounded(v, maxSeqElems)
 	if err != nil {
 		return nil, fmt.Errorf("join: %w", err)
@@ -318,6 +322,15 @@ func filterFirst(v any, _ []any, _ map[string]any, _ *scope) (any, error) {
 		r, _ := utf8.DecodeRuneInString(s)
 		return string(r), nil
 	}
+	if sv, ok := asSeq(v); ok {
+		if sv.len() > maxSeqElems {
+			return nil, fmt.Errorf("first: sequence exceeds max %d elements", maxSeqElems)
+		}
+		if sv.len() == 0 {
+			return Undefined{"first"}, nil
+		}
+		return sv.at(0), nil
+	}
 	l, err := toIterBounded(v, maxSeqElems)
 	if err != nil {
 		return nil, fmt.Errorf("first: %w", err)
@@ -335,6 +348,15 @@ func filterLast(v any, _ []any, _ map[string]any, _ *scope) (any, error) {
 		}
 		r, _ := utf8.DecodeLastRuneInString(s)
 		return string(r), nil
+	}
+	if sv, ok := asSeq(v); ok {
+		if sv.len() > maxSeqElems {
+			return nil, fmt.Errorf("last: sequence exceeds max %d elements", maxSeqElems)
+		}
+		if sv.len() == 0 {
+			return Undefined{"last"}, nil
+		}
+		return sv.at(sv.len() - 1), nil
 	}
 	l, err := toIterBounded(v, maxSeqElems)
 	if err != nil {
@@ -422,16 +444,8 @@ func filterFloat(v any, args []any, kw map[string]any, _ *scope) (any, error) {
 	return def, nil
 }
 
-func filterSplit(v any, args []any, _ map[string]any, _ *scope) (any, error) {
-	str := Stringify(v)
-	if len(args) == 0 {
-		parts, err := splitWSBounded(str)
-		if err != nil {
-			return nil, err
-		}
-		return &List{parts}, nil
-	}
-	parts, err := splitAnyBounded(str, Stringify(args[0]))
+func filterSplit(v any, args []any, kw map[string]any, _ *scope) (any, error) {
+	parts, err := splitStringBounded(Stringify(v), args, kw)
 	if err != nil {
 		return nil, err
 	}

@@ -88,7 +88,7 @@ func pyFormat(format string, args []any) (string, error) {
 		argi++
 		switch conv {
 		case 'd':
-			if !validFmtSpec(spec, false) {
+			if !validFmtSpec(spec, true) {
 				return "", fmt.Errorf("format: unsupported %%%s%c spec", spec, conv)
 			}
 			if u, ok := asUint64(a); ok {
@@ -160,18 +160,24 @@ func pyFormat(format string, args []any) (string, error) {
 				return "", fmt.Errorf("format: unsupported %%%s%c spec", spec, conv)
 			}
 			var ch string
-			if iv, ok := ToInt(a); ok {
+			if s, ok := a.(string); ok {
+				r, size := utf8.DecodeRuneInString(s)
+				if s == "" || size != len(s) {
+					return "", fmt.Errorf("format: %%c arg %q must be an int or single-character string", s)
+				}
+				ch = string(r)
+			} else if iv, ok := asInt64(a); ok {
 				if iv < 0 || iv > utf8.MaxRune {
 					return "", fmt.Errorf("format: %%c arg %d out of Unicode range", iv)
 				}
 				ch = string(rune(iv))
-			} else {
-				sv := Stringify(a)
-				r, size := utf8.DecodeRuneInString(sv)
-				if sv == "" || size != len(sv) {
-					return "", fmt.Errorf("format: %%c arg %q must be an int or single-character string", sv)
+			} else if u, ok := asUint64(a); ok {
+				if u > utf8.MaxRune {
+					return "", fmt.Errorf("format: %%c arg %d out of Unicode range", u)
 				}
-				ch = string(r)
+				ch = string(rune(u))
+			} else {
+				return "", fmt.Errorf("format: %%c arg %v must be an int or single-character string", a)
 			}
 			writePadded(&b, ch, spec)
 		case 's', 'v', 'r':

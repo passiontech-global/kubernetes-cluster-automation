@@ -214,8 +214,8 @@ var regexCache = newClockCache[*regexEntry](regexCacheCap)
 // regexCacheCap bounds regexCache's live entries.
 const regexCacheCap = 512
 
-func classifyRegexClass(pat string, hasExpand bool) regexClass {
-	mode, lit, isLit, isEmpty, isLinePrefix := classifyRegexReplace(pat, hasExpand)
+func classifyRegexClass(pat string, ast *syntax.Regexp, hasExpand bool) regexClass {
+	mode, lit, isLit, isEmpty, isLinePrefix := classifyRegexReplaceAST(pat, ast, hasExpand)
 	return regexClass{
 		mode:         mode,
 		lit:          lit,
@@ -233,15 +233,19 @@ func cachedRegexpEntry(pattern string) (*regexEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	ast, parseErr := syntax.Parse(pattern, syntax.Perl)
+	if parseErr != nil {
+		ast = nil
+	}
 	entry := &regexEntry{
 		re:         compiled,
-		noExpand:   classifyRegexClass(pattern, false),
-		withExpand: classifyRegexClass(pattern, true),
+		noExpand:   classifyRegexClass(pattern, ast, false),
+		withExpand: classifyRegexClass(pattern, ast, true),
 	}
-	if compiled.NumSubexp() == 1 {
-		entry.litCapture, entry.hasLitCap = singleLiteralCapture(pattern)
-	}
-	if ast, parseErr := syntax.Parse(pattern, syntax.Perl); parseErr == nil {
+	if ast != nil {
+		if compiled.NumSubexp() == 1 {
+			entry.litCapture, entry.hasLitCap = singleLiteralCaptureAST(ast)
+		}
 		entry.dotSpan = classifyDotSpan(ast, compiled.NumSubexp())
 		if !entry.dotSpan.active {
 			entry.runeSpec = classifyRuneClass(ast, compiled.NumSubexp())

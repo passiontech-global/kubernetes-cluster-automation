@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -107,6 +108,9 @@ func getIndex(v any, k any) (any, error) {
 
 func callValue(fn any, args []any, kw map[string]any, s *scope) (any, error) {
 	if m, ok := fn.(boundMethod); ok {
+		if len(kw) > 0 {
+			return nil, fmt.Errorf("%s: keyword arguments are not supported", m.name)
+		}
 		return m.call(args, s)
 	}
 	if name, ok := fn.(builtinFunc); ok {
@@ -199,6 +203,22 @@ func (m boundMethod) call(args []any, s *scope) (any, error) {
 		if len(args) == 0 {
 			return false, nil
 		}
+		if sv, ok := asSeq(args[0]); ok {
+			if sv.len() > maxSeqElems {
+				return nil, fmt.Errorf("%s: prefix/suffix sequence exceeds %d elements", m.name, maxSeqElems)
+			}
+			for i := range sv.len() {
+				pat := Stringify(sv.at(i))
+				if m.name == "endswith" {
+					if strings.HasSuffix(str, pat) {
+						return true, nil
+					}
+				} else if strings.HasPrefix(str, pat) {
+					return true, nil
+				}
+			}
+			return false, nil
+		}
 		if m.name == "endswith" {
 			return strings.HasSuffix(str, Stringify(args[0])), nil
 		}
@@ -208,14 +228,7 @@ func (m boundMethod) call(args []any, s *scope) (any, error) {
 		if !ok {
 			break
 		}
-		if len(args) == 0 {
-			parts, err := splitWSBounded(str)
-			if err != nil {
-				return nil, err
-			}
-			return &List{parts}, nil
-		}
-		parts, err := splitAnyBounded(str, Stringify(args[0]))
+		parts, err := splitStringBounded(str, args, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -224,6 +237,9 @@ func (m boundMethod) call(args []any, s *scope) (any, error) {
 		str, ok := m.obj.(string)
 		if !ok {
 			break
+		}
+		if len(args) > 0 && !IsNilOrUndef(args[0]) {
+			return strings.Trim(str, Stringify(args[0])), nil
 		}
 		return strings.TrimSpace(str), nil
 	case "index":
@@ -241,6 +257,14 @@ func (m boundMethod) call(args []any, s *scope) (any, error) {
 		if sv, ok := asSeq(m.obj); ok {
 			if sv.len() > maxSeqElems {
 				return nil, fmt.Errorf("index: sequence exceeds max %d elements", maxSeqElems)
+			}
+			if sv.kind == seqRange {
+				if idx, found, handled := rangeLookup(sv.rngVal, args[0]); handled {
+					if !found {
+						return nil, errors.New("index: not found")
+					}
+					return int64(idx), nil
+				}
 			}
 			ops := s.getBudget().seqOpsPtr()
 			for i := range sv.len() {
@@ -338,6 +362,95 @@ func splitAnyBounded(s, sep string) ([]any, error) {
 		return nil, fmt.Errorf("split: output exceeds %d elements", maxSeqElems)
 	}
 	return splitAny(s, sep), nil
+}
+
+func splitWSBoundedMax(s string, maxsplit int64) ([]any, error) {
+	if maxsplit < 0 {
+		return splitWSBounded(s)
+	}
+	var out []any
+	i := 0
+	for i < len(s) {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if !unicode.IsSpace(r) {
+			break
+		}
+		i += size
+	}
+	if i >= len(s) {
+		return nil, nil
+	}
+	for int64(len(out)) < maxsplit && i < len(s) {
+		if len(out) >= maxSeqElems {
+			return nil, fmt.Errorf("split: output exceeds %d elements", maxSeqElems)
+		}
+		j := i
+		for j < len(s) {
+			r, size := utf8.DecodeRuneInString(s[j:])
+			if unicode.IsSpace(r) {
+				break
+			}
+			j += size
+		}
+		out = append(out, s[i:j])
+		i = j
+		for i < len(s) {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if !unicode.IsSpace(r) {
+				break
+			}
+			i += size
+		}
+	}
+	if i < len(s) {
+		if len(out) >= maxSeqElems {
+			return nil, fmt.Errorf("split: output exceeds %d elements", maxSeqElems)
+		}
+		out = append(out, s[i:])
+	}
+	return out, nil
+}
+
+func splitStringBounded(s string, args []any, kw map[string]any) ([]any, error) {
+	ap := argParser{args: args, kw: kw}
+	sepVal, hasSep := ap.raw("sep", 0)
+	maxVal, hasMax := ap.raw("maxsplit", 1)
+	maxsplit := int64(-1)
+	if hasMax && !IsNilOrUndef(maxVal) {
+		ms, ok := ToInt(maxVal)
+		if !ok {
+			return nil, errors.New("split: maxsplit must be an integer")
+		}
+		maxsplit = ms
+	}
+	if !hasSep || sepVal == nil {
+		return splitWSBoundedMax(s, maxsplit)
+	}
+	sep := Stringify(sepVal)
+	if sep == "" {
+		return nil, errors.New("split: empty separator")
+	}
+	if maxsplit < 0 {
+		return splitAnyBounded(s, sep)
+	}
+	totalParts := int64(strings.Count(s, sep)) + 1
+	outCount := totalParts
+	if maxsplit < totalParts-1 {
+		outCount = maxsplit + 1
+	}
+	if outCount > maxSeqElems {
+		return nil, fmt.Errorf("split: output exceeds %d elements", maxSeqElems)
+	}
+	n := -1
+	if maxsplit <= int64(len(s)) {
+		n = int(maxsplit) + 1
+	}
+	raw := strings.SplitN(s, sep, n)
+	out := make([]any, len(raw))
+	for i, p := range raw {
+		out[i] = p
+	}
+	return out, nil
 }
 
 // isMappingValue reports whether v is any mapping shape the engine

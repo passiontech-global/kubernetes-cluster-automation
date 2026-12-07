@@ -81,11 +81,8 @@ func filterRegexSearch(v any, args []any) (any, error) {
 		return nil, fmt.Errorf("regex_search: input exceeds %d bytes", maxStringBytes)
 	}
 	if re.NumSubexp() == 0 {
-		if m := re.FindString(s); m != "" {
-			return m, nil
-		}
-		if re.MatchString(s) {
-			return "", nil
+		if loc := re.FindStringIndex(s); loc != nil {
+			return s[loc[0]:loc[1]], nil
 		}
 		return Undefined{"regex_search"}, nil
 	}
@@ -156,6 +153,18 @@ func classifyRegexReplace(pat string, hasExpand bool) (mode int, lit string, isL
 	if err != nil {
 		return regexLeftFull, "", false, false, false
 	}
+	return classifyRegexReplaceAST(pat, ast, hasExpand)
+}
+
+func classifyRegexReplaceAST(pat string, ast *syntax.Regexp, hasExpand bool) (mode int, lit string, isLit, isEmpty, isLinePrefix bool) {
+	if !hasExpand && !strings.ContainsAny(pat, `^$\.*+?()[]{}|`) {
+		if utf8.ValidString(pat) && pat != "" && !strings.ContainsRune(pat, utf8.RuneError) {
+			return regexLeftFree, pat, true, false, false
+		}
+	}
+	if ast == nil {
+		return regexLeftFull, "", false, false, false
+	}
 	if ast.Op == syntax.OpEmptyMatch {
 		return regexLeftFree, "", false, true, false
 	}
@@ -192,9 +201,8 @@ func classifyRegexReplace(pat string, hasExpand bool) (mode int, lit string, isL
 	return regexLeftFull, "", false, false, false
 }
 
-func singleLiteralCapture(pat string) (string, bool) {
-	ast, err := syntax.Parse(pat, syntax.Perl)
-	if err != nil || ast.Op != syntax.OpCapture || len(ast.Sub) != 1 {
+func singleLiteralCaptureAST(ast *syntax.Regexp) (string, bool) {
+	if ast == nil || ast.Op != syntax.OpCapture || len(ast.Sub) != 1 {
 		return "", false
 	}
 	sub := ast.Sub[0]

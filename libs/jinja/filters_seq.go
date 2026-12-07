@@ -694,18 +694,17 @@ func filterFlattenBudget(v any, steps *int) (any, error) {
 			out = append(out, x)
 			return nil
 		}
-		items := sv.sliceAny()
 		if depth >= flattenMaxDepth {
 			// Depth cap keeps a self-referential list from
 			// recursing forever — keep the tail unexpanded.
-			if len(out)+len(items) > flattenMaxOut {
+			if len(out)+sv.len() > flattenMaxOut {
 				return fmt.Errorf("flatten: output exceeds %d elements", flattenMaxOut)
 			}
-			out = append(out, items...)
+			out = sv.appendTo(out)
 			return nil
 		}
-		for _, it := range items {
-			if err := rec(it, depth+1); err != nil {
+		for i := range sv.len() {
+			if err := rec(sv.at(i), depth+1); err != nil {
 				return err
 			}
 			if len(out) > flattenMaxOut {

@@ -29,23 +29,42 @@ func (r intRange) intAt(i int) int64 {
 }
 
 func (r intRange) contains(v int64) bool {
+	_, ok := r.indexOf(v)
+	return ok
+}
+
+func (r intRange) indexOf(v int64) (int, bool) {
 	if r.count <= 0 {
-		return false
+		return 0, false
 	}
 	if r.step > 0 {
 		if v < r.lo {
-			return false
+			return 0, false
 		}
 		diff := uint64(v) - uint64(r.lo)
 		step := uint64(r.step)
-		return diff%step == 0 && diff/step < uint64(r.count)
+		if diff%step != 0 {
+			return 0, false
+		}
+		idx := diff / step
+		if idx >= uint64(r.count) {
+			return 0, false
+		}
+		return int(idx), true
 	}
 	if v > r.lo {
-		return false
+		return 0, false
 	}
 	diff := uint64(r.lo) - uint64(v)
 	step := uint64(-r.step)
-	return diff%step == 0 && diff/step < uint64(r.count)
+	if diff%step != 0 {
+		return 0, false
+	}
+	idx := diff / step
+	if idx >= uint64(r.count) {
+		return 0, false
+	}
+	return int(idx), true
 }
 
 // seqView adapts *List, []any, []string, and intRange into a uniform

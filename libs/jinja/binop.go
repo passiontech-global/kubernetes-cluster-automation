@@ -264,6 +264,9 @@ func binOpBudget(op string, l, r any, ops *int) (any, error) {
 				}
 			}
 		}
+		if isNaNValue(l) || isNaNValue(r) {
+			return false, nil
+		}
 		ls, rs := Stringify(l), Stringify(r)
 		switch op {
 		case "<":
@@ -285,6 +288,11 @@ func binOpBudget(op string, l, r any, ops *int) (any, error) {
 			return strings.Contains(rt, Stringify(l)), nil
 		}
 		if rs, ok := asSeq(r); ok {
+			if rs.kind == seqRange {
+				if _, found, handled := rangeLookup(rs.rngVal, l); handled {
+					return found, nil
+				}
+			}
 			for i := range rs.len() {
 				eq, err := deepEqBudget(rs.at(i), l, ops, "in")
 				if err != nil {

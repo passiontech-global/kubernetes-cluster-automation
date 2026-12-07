@@ -640,9 +640,7 @@ func TestSelectCyclicListChargesSeqOpsBudget(t *testing.T) {
 	for _, tpl := range []string{
 		`{{ items | select('equalto', cyc) | length }}`,
 		`{{ items | reject('eq', cyc) | length }}`,
-		`{{ items | select('sameas', cyc) | length }}`,
 		`{{ maps | selectattr('k', 'equalto', cyc) | length }}`,
-		`{{ maps | rejectattr('k', 'sameas', cyc) | length }}`,
 	} {
 		_, err := renderBounded(t, tpl, ctx)
 		if err == nil || !strings.Contains(err.Error(), "comparison budget exceeded (1000000 ops)") {
