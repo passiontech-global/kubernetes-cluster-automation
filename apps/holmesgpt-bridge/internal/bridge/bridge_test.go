@@ -2349,18 +2349,30 @@ func TestSelfHealForensicEvidenceBusAndRedaction(t *testing.T) {
 		t.Fatal("timed out waiting for HolmesGPT prompt")
 	}
 
-	var fastMsg string
-	select {
-	case fastMsg = <-tgMessages:
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for fast-path Telegram alert")
+	// Both the fast-path alert and the RCA alert are sent concurrently to Telegram;
+	// under parallel CPU load either may arrive first, so classify by content.
+	var fastMsg, rcaMsg string
+	for range 2 {
+		var msg string
+		select {
+		case msg = <-tgMessages:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for Telegram alerts")
+		}
+		switch {
+		case strings.Contains(msg, "Critical self-heal guardrail tripped"):
+			fastMsg = msg
+		case strings.Contains(msg, "Root Cause Analysis (RCA)"):
+			rcaMsg = msg
+		default:
+			t.Fatalf("unexpected Telegram message:\n%s", msg)
+		}
 	}
-
-	// Drain RCA message so worker exits cleanly.
-	select {
-	case <-tgMessages:
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for RCA Telegram message")
+	if fastMsg == "" {
+		t.Fatal("did not receive fast-path Telegram alert")
+	}
+	if rcaMsg == "" {
+		t.Fatal("did not receive RCA Telegram alert")
 	}
 
 	// Secrets must be redacted in BOTH HolmesGPT prompt and fast-path Telegram alert.
