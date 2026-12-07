@@ -6,8 +6,10 @@
 package nats
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
@@ -774,6 +777,129 @@ func TestNatsJetstreamQuorumFailClosedWithoutStatefulSetOrReplicas(t *testing.T)
 		_ = probetest.Drive(t, t.Context(), check.Deps, check)
 		if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "nats-0", metav1.GetOptions{}); err != nil {
 			t.Fatal("UID-mismatched Ready sibling must not count toward quorum")
+		}
+	})
+}
+
+func TestNatsJetstreamLogRecoveryWhenPromUnconfiguredAndPromDegraded(t *testing.T) {
+	for _, pod := range []string{"nats-0", "nats-1", "nats-2"} {
+		testutil.CleanupMetric(t, natsJetstreamUnhealthyGauge, "mq", pod, natsReasonNoMetaLeader)
+		testutil.CleanupMetric(t, natsJetstreamUnhealthyGauge, "mq", pod, natsReasonJetStreamDisabled)
+	}
+
+	t.Run("log-only alert recovers when Prometheus is unconfigured", func(t *testing.T) {
+		base := time.Now()
+		var dirty atomic.Bool
+		dirty.Store(true)
+		var call atomic.Int64
+		cs := fake.NewSimpleClientset(natsFixture()...)
+		cs.PrependReactor("get", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() != "log" {
+				return false, nil, nil
+			}
+			n := call.Add(1)
+			stamp := base.Add(time.Duration(n) * time.Second).UTC().Format(time.RFC3339)
+			body := stamp + " INFO ok\n"
+			if dirty.Load() {
+				body = stamp + " ERR no meta leader\n"
+			}
+			return true, &runtime.Unknown{Raw: []byte(body)}, nil
+		})
+
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = ""
+		p.Cfg.HTTPContent.AutoDetect = false
+		p.Cfg.HTTPContent.URLExplicit = false
+		probetest.FreezeNow(p, base)
+
+		chk := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
+		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+			t.Fatalf("first sighting must wait out window: %+v", res)
+		}
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
+		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+			t.Fatal("persisted log-only no_meta_leader must FAIL")
+		}
+		if m := probetest.FindMetric(t, "node_automation_nats_jetstream_unhealthy",
+			map[string]string{"namespace": "mq", "pod": "nats-0", "reason": natsReasonNoMetaLeader}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected no_meta_leader gauge=1, got %v", m)
+		}
+
+		// Log recovers -> must clear even with Prometheus unconfigured (never latch).
+		dirty.Store(false)
+		probetest.FreezeNow(p, base.Add(16*time.Minute))
+		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+			t.Fatalf("recovered log-only alert latched with Prometheus unconfigured: %+v", res)
+		}
+		if m := probetest.FindMetric(t, "node_automation_nats_jetstream_unhealthy",
+			map[string]string{"namespace": "mq", "pod": "nats-0", "reason": natsReasonNoMetaLeader}); m != nil {
+			t.Fatalf("recovered log-only gauge remained emitted: %v", m)
+		}
+	})
+
+	t.Run("log-only alert recovers during Prom outage while jetstream_disabled carries", func(t *testing.T) {
+		natsJetstreamUnhealthyGauge.Reset()
+		base := time.Now()
+		var promDown atomic.Bool
+		var logDirty atomic.Bool
+		logDirty.Store(true)
+		var call atomic.Int64
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if promDown.Load() {
+				http.Error(w, "prom down", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.FormValue("query"), "jetstream_disabled") {
+				_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"mq","pod":"nats-1"},"value":[1700000000,"1"]}]}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))
+		}))
+		defer srv.Close()
+
+		// Use 1-member STS so bounce is quorum-blocked and nats-0 survives across sweeps.
+		cs := fake.NewSimpleClientset(
+			natsSTSScaled("mq", "nats", 1),
+			natsMemberPod("mq", "nats", "nats-0", true),
+			natsMemberPod("mq", "nats", "nats-1", true),
+		)
+		cs.PrependReactor("get", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() != "log" {
+				return false, nil, nil
+			}
+			n := call.Add(1)
+			stamp := base.Add(time.Duration(n) * time.Second).UTC().Format(time.RFC3339)
+			body := stamp + " INFO ok\n"
+			if ga, ok := a.(ktesting.GetAction); ok && ga.GetName() == "nats-0" && logDirty.Load() {
+				body = stamp + " ERR no meta leader\n"
+			}
+			return true, &runtime.Unknown{Raw: []byte(body)}, nil
+		})
+
+		p := natsProber(cs, srv)
+		probetest.FreezeNow(p, base)
+		chk := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+
+		// Now Prom goes down and log recovers -> no_meta_leader must clear, jetstream_disabled must carry.
+		promDown.Store(true)
+		logDirty.Store(false)
+		probetest.FreezeNow(p, base.Add(16*time.Minute))
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if res.Pass {
+			t.Fatal("expected carried jetstream_disabled to keep failing during Prom outage")
+		}
+		if m := probetest.FindMetric(t, "node_automation_nats_jetstream_unhealthy",
+			map[string]string{"namespace": "mq", "pod": "nats-0", "reason": natsReasonNoMetaLeader}); m != nil {
+			t.Fatalf("log-only no_meta_leader must not be carried by promDegraded: %v", m)
+		}
+		if m := probetest.FindMetric(t, "node_automation_nats_jetstream_unhealthy",
+			map[string]string{"namespace": "mq", "pod": "nats-1", "reason": natsReasonJetStreamDisabled}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("Prom-sourced jetstream_disabled must carry during Prom outage, got %v", m)
 		}
 	})
 }

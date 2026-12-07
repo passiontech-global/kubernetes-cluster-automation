@@ -23,11 +23,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -54,8 +54,18 @@ type imagePullSecretAuditorCheck struct {
 	// (~30m) and carries the completed Result forward between scans.
 	cadence probefw.HeavyCadence
 
+	// secretCache memoizes fetched Secret payloads by (UID, RV) across
+	// HeavyScanCycles so unchanged pull secrets avoid repeated GETs.
+	secretCache map[pullSecretRef]cachedPullSecret
+
 	publicPrefixes    []string
 	publicPrefixesSet bool
+}
+
+type cachedPullSecret struct {
+	uid             types.UID
+	resourceVersion string
+	secret          *corev1.Secret
 }
 
 // NewImagePullSecretAuditorCheck builds the pullsecret-audit check — the
@@ -156,44 +166,51 @@ func (p *imagePullSecretAuditorCheck) Run(ctx context.Context) probefw.Result {
 			return probefw.Result{Infra: err}
 		}
 
-		// One paginated census of the pull-secret type replaces the
-		// per-reference Get storm — the refs set reaches ~150 entries
-		// (every pod, ServiceAccount and workload template), and each Get
-		// was a separate apiserver round trip. The type field selector
-		// keeps the payload to just the secrets this audit reads;
-		// references to any OTHER type (missing, kubernetes.io/dockercfg,
-		// unexpected_type) fall through to a single Get that resolves
-		// which.
-		secs, err := kube.ListAll(ctx,
-			metav1.ListOptions{
-				Limit:           probefw.HealthListPageSize,
-				ResourceVersion: "0",
-				FieldSelector:   "type=" + string(corev1.SecretTypeDockerConfigJson),
-			},
-			kube.Secrets(p.CS, metav1.NamespaceAll))
+		// Metadata-only census via AllSecretMeta replaces the cluster-wide
+		// full-Secret payload LIST; referenced secrets are fetched lazily
+		// via GetSecret and cached by (UID, ResourceVersion) across scans.
+		metaList, err := p.AllSecretMeta(ctx)
 		if err != nil {
 			return probefw.Result{Infra: fmt.Errorf("list pull secrets: %w", err)}
 		}
-		byRef := make(map[pullSecretRef]*corev1.Secret, len(secs))
-		for i := range secs {
-			byRef[pullSecretRef{ns: secs[i].Namespace, name: secs[i].Name}] = &secs[i]
+		metaByRef := make(map[pullSecretRef]metav1.PartialObjectMetadata, len(metaList))
+		for i := range metaList {
+			m := &metaList[i]
+			metaByRef[pullSecretRef{ns: m.Namespace, name: m.Name}] = *m
+		}
+		for ref := range p.secretCache {
+			if !census.refs[ref] {
+				delete(p.secretCache, ref)
+			} else if m, ok := metaByRef[ref]; !ok || m.UID != p.secretCache[ref].uid || m.ResourceVersion != p.secretCache[ref].resourceVersion {
+				delete(p.secretCache, ref)
+			}
 		}
 
 		var rep probefw.SweepReport
 		for ref := range census.refs {
-			sec, ok := byRef[ref]
+			meta, ok := metaByRef[ref]
 			if !ok {
-				var err error
-				sec, err = p.CS.CoreV1().Secrets(ref.ns).
-					Get(ctx, ref.name, metav1.GetOptions{})
+				rep.Emit(imagePullSecretUnhealthyGauge,
+					ref.ns+"/"+ref.name+"/missing",
+					[]string{ref.ns, ref.name, "missing"},
+					fmt.Sprintf("%s/%s(missing)", ref.ns, ref.name))
+				continue
+			}
+			var sec *corev1.Secret
+			if cached, hit := p.secretCache[ref]; hit && meta.UID != "" && meta.ResourceVersion != "" &&
+				cached.uid == meta.UID && cached.resourceVersion == meta.ResourceVersion {
+				sec = cached.secret
+			} else {
+				var gerr error
+				sec, gerr = p.GetSecret(ctx, ref.ns, ref.name)
 				switch {
-				case apierrors.IsNotFound(err):
+				case apierrors.IsNotFound(gerr):
 					rep.Emit(imagePullSecretUnhealthyGauge,
 						ref.ns+"/"+ref.name+"/missing",
 						[]string{ref.ns, ref.name, "missing"},
 						fmt.Sprintf("%s/%s(missing)", ref.ns, ref.name))
 					continue
-				case err != nil:
+				case gerr != nil:
 					// A single unreadable Secret is a tolerated
 					// sub-failure: the audit continues on the rest and the
 					// sweep still reports the Infra so the error counts.
@@ -202,7 +219,7 @@ func (p *imagePullSecretAuditorCheck) Run(ctx context.Context) probefw.Result {
 					// would prune a live series and read the flap as a
 					// healed secret.
 					rep.InfraErr(fmt.Errorf("get secret %s/%s: %w",
-						ref.ns, ref.name, err))
+						ref.ns, ref.name, gerr))
 					for k, lv := range p.emitted.Last() {
 						if len(lv) == 3 && lv[0] == ref.ns && lv[1] == ref.name {
 							rep.Carry(k, lv)
@@ -210,6 +227,16 @@ func (p *imagePullSecretAuditorCheck) Run(ctx context.Context) probefw.Result {
 						}
 					}
 					continue
+				}
+				if sec != nil && sec.UID != "" && sec.ResourceVersion != "" {
+					if p.secretCache == nil {
+						p.secretCache = map[pullSecretRef]cachedPullSecret{}
+					}
+					p.secretCache[ref] = cachedPullSecret{
+						uid:             sec.UID,
+						resourceVersion: sec.ResourceVersion,
+						secret:          sec,
+					}
 				}
 			}
 			reasons := auditPullSecret(sec, now)

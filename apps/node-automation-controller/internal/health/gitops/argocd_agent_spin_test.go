@@ -73,13 +73,21 @@ func TestScanAgentSpinLines(t *testing.T) {
 	}
 }
 
-// agentPod builds a Running argocd-agent-agent pod created at created.
+// agentPod builds a controller-owned Running argocd-agent-agent pod created at created.
 func agentPod(name string, created time.Time) *corev1.Pod {
+	ctrl := true
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace:         "argocd",
 			Name:              name,
 			CreationTimestamp: metav1.NewTime(created),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "ReplicaSet",
+				Name:       "argocd-agent-agent-rs",
+				UID:        "rs-argocd-agent",
+				Controller: &ctrl,
+			}},
 		},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}

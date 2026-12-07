@@ -45,6 +45,7 @@ type walGuardSweep struct {
 	xidRep      probefw.SweepReport
 	idleTxRep   probefw.SweepReport
 	findings    map[string]walFinding
+	promKeys    map[string]bool   // findings keys emitted from Prometheus this sweep
 	pgPVCs      map[string]string // "ns/pvc" -> owning operator cluster
 	podCluster  map[string]string // "ns/pod" -> owning operator cluster
 	clusterRefs map[string]corev1.ObjectReference
@@ -70,6 +71,7 @@ func newWALGuardSweep(p *postgresWALArchiveGuardCheck, log logr.Logger,
 		now:         now,
 		rep:         rep,
 		findings:    map[string]walFinding{},
+		promKeys:    map[string]bool{},
 		pgPVCs:      map[string]string{},
 		podCluster:  map[string]string{},
 		clusterRefs: map[string]corev1.ObjectReference{},
@@ -79,10 +81,51 @@ func newWALGuardSweep(p *postgresWALArchiveGuardCheck, log logr.Logger,
 // emit records one unhealthy tuple, deduped on "ns/cluster/reason";
 // an empty cluster reads "-" so the gauge label set stays stable.
 func (s *walGuardSweep) emit(ns, cluster, reason string) {
+	s.emitSource(ns, cluster, reason, false)
+}
+
+func (s *walGuardSweep) emitProm(ns, cluster, reason string) {
+	s.emitSource(ns, cluster, reason, true)
+}
+
+func (s *walGuardSweep) emitSource(ns, cluster, reason string, fromProm bool) {
 	if cluster == "" {
 		cluster = "-"
 	}
-	s.findings[ns+"/"+cluster+"/"+reason] = walFinding{ns, cluster, reason}
+	k := ns + "/" + cluster + "/" + reason
+	s.findings[k] = walFinding{ns, cluster, reason}
+	if fromProm {
+		s.promKeys[k] = true
+	}
+}
+
+func (s *walGuardSweep) clusterLive(ns, cluster string) bool {
+	if ns == "" || ns == "-" {
+		return len(s.clusterRefs) > 0 || len(s.podCluster) > 0
+	}
+	if cluster != "" && cluster != "-" {
+		if _, ok := s.clusterRefs[ns+"/"+cluster]; ok {
+			return true
+		}
+		for podKey, cl := range s.podCluster {
+			if cl == cluster && strings.HasPrefix(podKey, ns+"/") {
+				return true
+			}
+		}
+		return false
+	}
+	prefix := ns + "/"
+	for k := range s.clusterRefs {
+		if strings.HasPrefix(k, prefix) {
+			return true
+		}
+	}
+	for podKey := range s.podCluster {
+		if strings.HasPrefix(podKey, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // scanCRConditions runs front (a): the operator's own
@@ -235,21 +278,16 @@ func (s *walGuardSweep) scanPromSignals(ctx context.Context) {
 			{Name: "idle_tx", Query: idleTxQuery, Optional: true},
 		},
 	})
-	if sw.Skipped() {
+	if sw.Skipped() || sw.Err != nil {
+		degraded := sw.Degraded()
 		s.log.Info("WARN: postgres prom sweep skipped — evidence incomplete",
-			"circuitOpen", sw.CircuitOpen, "unconfigured", sw.Unconfigured, "error", sw.Err)
-		s.promSlotDegraded = true
-		s.promVolumeDegraded = true
-		s.promXIDDegraded = true
-		s.promIdleTxDegraded = true
-		return
-	}
-	if sw.Err != nil {
-		s.log.Info("WARN: postgres prom endpoint failed — evidence incomplete", "error", sw.Err)
-		s.promSlotDegraded = true
-		s.promVolumeDegraded = true
-		s.promXIDDegraded = true
-		s.promIdleTxDegraded = true
+			"circuitOpen", sw.CircuitOpen, "unconfigured", sw.Unconfigured, "degraded", degraded, "error", sw.Err)
+		if degraded {
+			s.promSlotDegraded = true
+			s.promVolumeDegraded = true
+			s.promXIDDegraded = true
+			s.promIdleTxDegraded = true
+		}
 		return
 	}
 
@@ -274,7 +312,7 @@ func (s *walGuardSweep) scanPromSignals(ctx context.Context) {
 				"replication_slots") ||
 				series.Label("slot_name", "slot") != "" {
 				ns := series.Namespace()
-				s.emit(ns,
+				s.emitProm(ns,
 					resolvePromPostgresCluster(ns, series, s.podCluster),
 					"inactive_slot")
 				// The `and`-joined active-flag spelling returns the
@@ -285,7 +323,7 @@ func (s *walGuardSweep) scanPromSignals(ctx context.Context) {
 				continue
 			}
 			ns := series.Namespace()
-			s.emit(ns,
+			s.emitProm(ns,
 				resolvePromPostgresCluster(ns, series, s.podCluster),
 				"archiver_failing")
 		}
@@ -309,7 +347,7 @@ func (s *walGuardSweep) scanPromSignals(ctx context.Context) {
 			// operator's volume layout (heal-budget: emitting the PVC name
 			// produced series that match no alert label set).
 			if cluster := s.pgPVCs[ns+"/"+pvc]; cluster != "" {
-				s.emit(ns, cluster, "wal_volume_pressure")
+				s.emitProm(ns, cluster, "wal_volume_pressure")
 			}
 		}
 	}

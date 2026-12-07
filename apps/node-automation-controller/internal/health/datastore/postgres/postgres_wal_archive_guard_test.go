@@ -4,8 +4,11 @@
 package postgres
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,8 +16,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
@@ -888,4 +893,119 @@ func TestPostgresWALArchiveGuardB7ExternalClusterLabelShadowing(t *testing.T) {
 		map[string]string{"namespace": "db", "cluster": "orders-pg", "slot": "slot_a"}); !ok || v != float64(8<<30) {
 		t.Fatalf("expected inactive_slot_wal_bloat cluster=orders-pg, got v=%v ok=%v", v, ok)
 	}
+}
+
+func TestPostgresWALLogReasonsRecoverWithoutPromAndDropDeletedClusters(t *testing.T) {
+	t.Run("log-detected archiver_failing recovers when Prometheus is unconfigured", func(t *testing.T) {
+		postgresWALUnhealthyGauge.Reset()
+		var dirty atomic.Bool
+		dirty.Store(true)
+		cs := fake.NewSimpleClientset(pgPod("db", "orders-pg-1", "orders-pg"))
+		cs.PrependReactor("get", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() != "log" {
+				return false, nil, nil
+			}
+			body := "INFO archive ok\n"
+			if dirty.Load() {
+				body = "ERR archive command failed\n"
+			}
+			return true, &runtime.Unknown{Raw: []byte(body)}, nil
+		})
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = ""
+		p.Cfg.HTTPContent.AutoDetect = false
+		p.Cfg.HTTPContent.URLExplicit = false
+		base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		probetest.FreezeNow(p, base)
+
+		chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+			t.Fatal("log-detected archiver_failing must FAIL")
+		}
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
+			map[string]string{"namespace": "db", "cluster": "orders-pg", "reason": "archiver_failing"}); !ok || v != 1 {
+			t.Fatalf("expected archiver_failing gauge=1, got v=%v ok=%v", v, ok)
+		}
+
+		dirty.Store(false)
+		probetest.FreezeNow(p, base.Add(5*time.Minute))
+		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+			t.Fatalf("recovered log-detected archiver_failing latched without Prom: %+v", res)
+		}
+		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
+			map[string]string{"namespace": "db", "cluster": "orders-pg", "reason": "archiver_failing"}); ok {
+			t.Fatal("recovered log-detected archiver_failing gauge leaked")
+		}
+	})
+
+	t.Run("log provenance does not latch on Prom degradation and deleted clusters drop", func(t *testing.T) {
+		postgresWALUnhealthyGauge.Reset()
+		var promDown atomic.Bool
+		var logDirty atomic.Bool
+		logDirty.Store(true)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if promDown.Load() {
+				http.Error(w, "prom down", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.FormValue("query"), "stat_archiver_failed_count") {
+				_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"db","cnpg_cluster":"prom-pg"},"value":[1700000000,"3"]}]}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))
+		}))
+		defer srv.Close()
+
+		logPod := pgPod("db", "log-pg-1", "log-pg")
+		promPod := pgPod("db", "prom-pg-1", "prom-pg")
+		cs := fake.NewSimpleClientset(logPod, promPod)
+		cs.PrependReactor("get", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() != "log" {
+				return false, nil, nil
+			}
+			body := "INFO archive ok\n"
+			if logDirty.Load() {
+				body = "ERR archive command failed\n"
+			}
+			return true, &runtime.Unknown{Raw: []byte(body)}, nil
+		})
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		probetest.FreezeNow(p, base)
+
+		chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+			t.Fatal("expected initial FAIL")
+		}
+
+		// Prom degrades and log recovers -> log-pg must clear while prom-pg carries.
+		promDown.Store(true)
+		logDirty.Store(false)
+		probetest.FreezeNow(p, base.Add(5*time.Minute))
+		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+			t.Fatal("expected carried prom-pg archiver_failing to FAIL")
+		}
+		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
+			map[string]string{"namespace": "db", "cluster": "log-pg", "reason": "archiver_failing"}); ok {
+			t.Fatal("log-detected archiver_failing must not carry on Prom degradation")
+		}
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
+			map[string]string{"namespace": "db", "cluster": "prom-pg", "reason": "archiver_failing"}); !ok || v != 1 {
+			t.Fatalf("expected prom-pg carried during Prom degradation, got v=%v ok=%v", v, ok)
+		}
+
+		// Delete prom-pg cluster while Prom is still down -> carried series must drop.
+		_ = cs.CoreV1().Pods("db").Delete(t.Context(), "prom-pg-1", metav1.DeleteOptions{})
+		probetest.FreezeNow(p, base.Add(10*time.Minute))
+		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+			t.Fatalf("deleted cluster prom-pg should have dropped from carry: %+v", res)
+		}
+		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
+			map[string]string{"namespace": "db", "cluster": "prom-pg", "reason": "archiver_failing"}); ok {
+			t.Fatal("deleted cluster prom-pg gauge leaked")
+		}
+	})
 }

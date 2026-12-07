@@ -350,7 +350,8 @@ func (p *hpaScalingGuardCheck) maybeBounceMetricsServer(ctx context.Context,
 		// killing it during rollout makes the outage worse. Reuse
 		// the same persistence window that gates the HPA finding.
 		if unreadyFor, ok := kube.PodUnreadyFor(pod, now); !ok ||
-			unreadyFor < hpaUnhealthyMinAge {
+			unreadyFor < hpaUnhealthyMinAge ||
+			metav1.GetControllerOf(pod) == nil {
 			continue
 		}
 		unready = append(unready, pod)
@@ -378,7 +379,7 @@ func (p *hpaScalingGuardCheck) emitHPAEvent(ctx context.Context,
 	em.OnError = func() { p.IncError(ctx) }
 	em.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      "hpa-scaling-guard-" + now.Format("20060102-150405"),
-		Namespace: "kube-system",
+		Namespace: metav1.NamespaceDefault,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",
 			Kind:       "Namespace",

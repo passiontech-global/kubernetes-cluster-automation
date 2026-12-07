@@ -32,6 +32,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -235,6 +236,9 @@ func (p *argoCDAgentSpinCheck) Run(ctx context.Context) probefw.Result {
 			"argocd-agent spin "+key+" ("+reason+")")
 		if !seenBefore || now.Sub(first) < argocdAgentWindow {
 			continue // first sighting — the window decides next sweep
+		}
+		if metav1.GetControllerOf(pod) == nil {
+			continue // bare unowned pod — never delete without controller recreation
 		}
 		// Cooldown keys on the pod's controller, not the pod name —
 		// a Deployment recreates the agent pod under a fresh random

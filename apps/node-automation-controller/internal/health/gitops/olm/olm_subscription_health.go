@@ -291,39 +291,27 @@ func (p *olmHealthCheck) healOLMOperator(ctx context.Context,
 			"pod", target.Namespace+"/"+target.Name)
 		return
 	}
+	p.Census.MarkPodDeleted(target.UID)
 	for _, r := range reasons {
 		olmOperatorHealsTotal.WithLabelValues(r).Inc()
 	}
 	log.Info("DELETE: olm-operator pod heal — forcing CSV/cert resync",
 		"pod", target.Namespace+"/"+target.Name)
 	// Persist the stamp on the Deployment — the durable half of the
-	// cooldown. A patch failure leaves the in-RAM half (the delivered
-	// delete already stamped olmHealed) holding; nil ledger because
-	// the in-RAM key is the per-controller cooldown stamped above.
-	// The Deployment object feeds RecordAnnoPatch so the stamp lands
-	// on the sweep overlay — later checks reading olmHealAnno via
-	// EffectiveAnno see this heal, not the pre-patch snapshot.
-	// Best-effort GET: a failure still stamps, just without overlay
-	// visibility.
-	var depObj metav1.Object
-	// Census lookup, not a live GET — the shared deployments
-	// snapshot already paid the LIST this sweep; a miss reads the
-	// same as the old NotFound (depObj stays nil, stamp lands
-	// without overlay visibility).
-	if dep, err := p.Deployment(ctx, olmOperatorNS,
-		olmOperatorPodPrefix); err == nil && dep != nil {
-		depObj = dep
-	}
-	if err := heal.StampPersisted(ctx, depObj,
-		func(ctx context.Context, data []byte) error {
-			_, err := p.CS.AppsV1().Deployments(olmOperatorNS).
-				Patch(ctx, olmOperatorPodPrefix, types.MergePatchType, data,
-					metav1.PatchOptions{})
-			return err
-		},
-		olmHealAnno, nil, "", now); err != nil {
-		p.IncError(ctx)
-		log.Error(err, "persist olm-operator heal stamp failed",
-			"deployment", olmOperatorNS+"/"+olmOperatorPodPrefix)
+	// cooldown. When dep is absent from the census (e.g. unit fixtures
+	// without the Deployment), skip the Patch to avoid a guaranteed 404.
+	if dep != nil {
+		if err := heal.StampPersisted(ctx, dep,
+			func(ctx context.Context, data []byte) error {
+				_, err := p.CS.AppsV1().Deployments(olmOperatorNS).
+					Patch(ctx, olmOperatorPodPrefix, types.MergePatchType, data,
+						metav1.PatchOptions{})
+				return err
+			},
+			olmHealAnno, nil, "", now); err != nil {
+			p.IncError(ctx)
+			log.Error(err, "persist olm-operator heal stamp failed",
+				"deployment", olmOperatorNS+"/"+olmOperatorPodPrefix)
+		}
 	}
 }

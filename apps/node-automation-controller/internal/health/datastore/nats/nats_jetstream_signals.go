@@ -90,11 +90,11 @@ func (s *natsSweep) promSignals(ctx context.Context) {
 			{Name: "ack_max", Query: `nats_consumer_max_ack_pending`, Optional: true},
 		},
 	})
-	if sw.Skipped() {
-		// No Prometheus endpoint — every prom-derived signal is
-		// unverifiable this sweep; carry last sweep's series and
-		// first-seen clocks rather than reading the gap as recovery.
-		s.promDegraded = true
+	if sw.Skipped() || sw.Err != nil {
+		// Unconfigured Prometheus is a clean skip (s.promDegraded stays
+		// false); only circuit-open or endpoint errors mark Prometheus
+		// degraded and freeze Prom-sourced series.
+		s.promDegraded = sw.Degraded()
 		return
 	}
 
@@ -447,8 +447,13 @@ func (s *natsSweep) carryUnverifiable() {
 				continue // member gone — genuinely resolved
 			}
 			// A pod with fresh evidence emits its own series; only
-			// freeze pods whose evaluation was inconclusive.
-			if !s.promDegraded && !s.inconclusive[podKey] {
+			// freeze pods whose log evaluation was inconclusive, or
+			// Prom-sourced pod series when Prometheus is degraded.
+			// Log-only reasons (no_meta_leader, raft_lost_leadership,
+			// stream_leaderless) must never latch when Prom is degraded.
+			isPromReason := parts[2] == natsReasonConsumerAckFloor ||
+				slices.Contains(strings.Split(parts[2], "+"), natsReasonJetStreamDisabled)
+			if (!s.promDegraded || !isPromReason) && !s.inconclusive[podKey] {
 				continue
 			}
 		} else {

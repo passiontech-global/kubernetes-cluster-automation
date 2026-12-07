@@ -27,6 +27,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -348,6 +349,8 @@ func crossplaneInspectPackageConditions(obj *unstructured.Unstructured) (reason,
 	return reason, detail, unhealthyCond.LastTransitionTime, true
 }
 
+var crossplaneAuthStatusCodeRe = regexp.MustCompile(`(?i)(?:(?:http(?:/[0-9.]+)?|status(?:\s+code)?|code|returned|response)[\s:=]+|(?:^|[\s(\[:=]))(?:401|403)(?:$|[\s)\],;:.])`)
+
 func crossplaneIsAuthErrorText(s string) bool {
 	if s == "" {
 		return false
@@ -357,19 +360,17 @@ func crossplaneIsAuthErrorText(s string) bool {
 		"unauthorized",
 		"forbidden",
 		"authentication",
+		"unauthenticated",
 		"credentials",
 		"invalidclienttokenid",
 		"accessdenied",
 		"expiredtoken",
-		"auth",
-		"401",
-		"403",
 	} {
 		if strings.Contains(low, tok) {
 			return true
 		}
 	}
-	return false
+	return crossplaneAuthStatusCodeRe.MatchString(s)
 }
 
 func crossplaneRecordProviderDegraded(m map[string]string, provider, reason string) {

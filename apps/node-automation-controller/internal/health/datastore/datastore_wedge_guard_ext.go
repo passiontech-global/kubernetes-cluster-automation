@@ -23,6 +23,7 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -143,11 +144,14 @@ func (c *dsWedgeGuardCheck) recordRedisBgsaveMisconf(
 	rep *probefw.SweepReport,
 ) {
 	if res.Err != nil {
+		log.Info("WARN: redis/valkey misconf prom query failed — signal skipped", "error", res.Err)
+		rep.InfraErr(res.Err)
 		rep.CarryLedgerWhere(&c.emitted, "prometheus redis/valkey misconf query failed", func(_ string, lv []string) bool {
 			return len(lv) > 3 && lv[0] == "valkey" && lv[3] == dsWedgeReasonBgsaveMisconf
 		})
 		return
 	}
+	seen := map[string]bool{}
 	for _, s := range res.Samples {
 		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value != 0 {
 			continue
@@ -157,12 +161,16 @@ func (c *dsWedgeGuardCheck) recordRedisBgsaveMisconf(
 		metricName := s.Metric["__name__"]
 
 		key := "valkey/" + ns + "/" + target + "/" + dsWedgeReasonBgsaveMisconf
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		rep.Emit(dsWedgeGauge, key,
 			[]string{"valkey", ns, target, dsWedgeReasonBgsaveMisconf},
 			fmt.Sprintf("Redis/Valkey %s/%s %s (%s=0)", ns, target, dsWedgeReasonBgsaveMisconf, cmp.Or(metricName, "bgsave/aof")))
 		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown,
 			"dswedge.redis.misconf."+ns+"."+target, dsWedgeEventCooldown, now, k8sevents.WarningEvent{
-				Namespace: ns,
+				Namespace: metav1.NamespaceDefault,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",
 					Kind:       "Namespace",
@@ -184,11 +192,14 @@ func (c *dsWedgeGuardCheck) recordClickHouseReadonly(
 	rep *probefw.SweepReport,
 ) {
 	if res.Err != nil {
+		log.Info("WARN: clickhouse prom query failed — signal skipped", "error", res.Err)
+		rep.InfraErr(res.Err)
 		rep.CarryLedgerWhere(&c.emitted, "prometheus clickhouse query failed", func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == "clickhouse"
 		})
 		return
 	}
+	seen := map[string]bool{}
 	for _, s := range res.Samples {
 		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value <= 0 {
 			continue
@@ -201,12 +212,16 @@ func (c *dsWedgeGuardCheck) recordClickHouseReadonly(
 		target := cmp.Or(s.Label("cluster", "chi", "service"), s.Pod(), s.Label("instance"), "clickhouse")
 
 		key := "clickhouse/" + ns + "/" + target + "/" + reason
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		rep.Emit(dsWedgeGauge, key,
 			[]string{"clickhouse", ns, target, reason},
 			fmt.Sprintf("ClickHouse %s/%s %s (%.2g)", ns, target, reason, s.Value))
 		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown,
 			"dswedge.clickhouse."+ns+"."+target+"."+reason, dsWedgeEventCooldown, now, k8sevents.WarningEvent{
-				Namespace: ns,
+				Namespace: metav1.NamespaceDefault,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",
 					Kind:       "Namespace",
@@ -301,11 +316,14 @@ func (c *dsWedgeGuardCheck) recordValkeyResult(
 	rep *probefw.SweepReport,
 ) {
 	if res.Err != nil {
+		log.Info("WARN: valkey prom query failed — signal skipped", "reason", reason, "error", res.Err)
+		rep.InfraErr(res.Err)
 		rep.CarryLedgerWhere(&c.emitted, "prometheus valkey query failed", func(_ string, lv []string) bool {
 			return len(lv) > 3 && lv[0] == "valkey" && lv[3] == reason
 		})
 		return
 	}
+	seen := map[string]bool{}
 	for _, s := range res.Samples {
 		if math.IsNaN(s.Value) || s.Value <= 0 {
 			continue
@@ -313,11 +331,15 @@ func (c *dsWedgeGuardCheck) recordValkeyResult(
 		ns := cmp.Or(s.Namespace(), "default")
 		target := cmp.Or(s.Label("cluster", "service"), s.Pod(), "valkey")
 		key := "valkey/" + ns + "/" + target + "/" + reason
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		rep.Emit(dsWedgeGauge, key,
 			[]string{"valkey", ns, target, reason},
 			fmt.Sprintf("Valkey/Redis %s/%s %s (%.0f)", ns, target, reason, s.Value))
 		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "dswedge.valkey."+ns+"."+target+"."+reason, dsWedgeEventCooldown, now, k8sevents.WarningEvent{
-			Namespace: ns,
+			Namespace: metav1.NamespaceDefault,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",
 				Kind:       "Namespace",

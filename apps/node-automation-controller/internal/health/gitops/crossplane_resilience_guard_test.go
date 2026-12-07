@@ -248,8 +248,8 @@ func TestCrossplaneMassDeleteCascadeAndAutoPause(t *testing.T) {
 		t.Fatalf("expected live-bucket-1 paused annotation=true, got %q", got)
 	}
 
-	// Verify Warning Event emitted.
-	evts, err := cs.EventsV1().Events("crossplane-system").List(t.Context(), metav1.ListOptions{})
+	// Verify Warning Event emitted (cluster-scoped Regarding posts in "default").
+	evts, err := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evts.Items) == 0 || evts.Items[0].Reason != crossplaneEventMassDelete {
 		t.Fatalf("expected CrossplaneMassDeleteDetected event, got len=%d err=%v", len(evts.Items), err)
 	}
@@ -836,4 +836,41 @@ func TestCrossplaneCRDIdentityFilterAndRVZeroAndSelfHealContinue(t *testing.T) {
 			t.Fatalf("expected recovered panic surfaced as Infra error, got %+v", resPanic)
 		}
 	})
+}
+
+func TestCrossplaneIsAuthErrorTextAnchoring(t *testing.T) {
+	shouldMatch := []string{
+		"HTTP 401",
+		"HTTP/1.1 403 Forbidden",
+		"status code: 401",
+		"status=403",
+		"code=403",
+		"received 401 from upstream",
+		"401",
+		"403",
+		"Unauthorized",
+		"Unauthenticated",
+		"InvalidClientTokenId",
+	}
+	for _, s := range shouldMatch {
+		if !crossplaneIsAuthErrorText(s) {
+			t.Errorf("crossplaneIsAuthErrorText(%q) = false, want true", s)
+		}
+	}
+
+	shouldNotMatch := []string{
+		"request took 401ms",
+		"403ms latency",
+		"arn:aws:iam::123401567890:role/app",
+		"arn:aws:iam::987403111222:role/app",
+		"version v1.403.0",
+		"certificate authority sync",
+		"auth-proxy deployment ready",
+		"port 4030 unreachable",
+	}
+	for _, s := range shouldNotMatch {
+		if crossplaneIsAuthErrorText(s) {
+			t.Errorf("crossplaneIsAuthErrorText(%q) = true, want false", s)
+		}
+	}
 }

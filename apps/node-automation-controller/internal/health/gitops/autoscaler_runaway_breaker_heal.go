@@ -92,6 +92,7 @@ func (c *autoscalerRunawayBreakerCheck) maybePauseRunawayScalers(
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameAutoscalerRunawayBreaker)
 	paused := 0
 	dirtyKEDA := false
+	dirtyHPA := false
 	for _, f := range findings {
 		if paused >= autoscalerMaxBreaksPerSweep {
 			log.Info("SKIP rest: autoscaler-runaway-breaker pause cap reached",
@@ -261,6 +262,7 @@ func (c *autoscalerRunawayBreakerCheck) maybePauseRunawayScalers(
 			}
 			c.Heals.Stamp(ck, now)
 			kube.RecordAnnoPatch(ctx, hpa, patch)
+			dirtyHPA = true
 			paused++
 			log.Info("ACTION: disabled scaleUp on runaway HPA",
 				"hpa", hpa.Namespace+"/"+hpa.Name,
@@ -269,6 +271,9 @@ func (c *autoscalerRunawayBreakerCheck) maybePauseRunawayScalers(
 	}
 	if dirtyKEDA {
 		c.InvalidateUnstructuredGVR(ctx, k8smeta.GVRKedaScaledObject)
+	}
+	if dirtyHPA {
+		c.InvalidateHPAs(ctx)
 	}
 }
 
@@ -317,6 +322,7 @@ func (c *autoscalerRunawayBreakerCheck) maybeAutoUnpauseScalers(
 ) {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameAutoscalerRunawayBreaker)
 
+	dirtyHPA := false
 	for i := range hpas {
 		hpa := &hpas[i]
 		if hpa.DeletionTimestamp != nil || kube.EffectiveAnno(ctx, hpa, annoAutoscalerRunawayPaused) == "" {
@@ -392,8 +398,12 @@ func (c *autoscalerRunawayBreakerCheck) maybeAutoUnpauseScalers(
 			continue
 		}
 		kube.RecordAnnoPatch(ctx, hpa, patch)
+		dirtyHPA = true
 		log.Info("ACTION: restored scaleUp on recovered HPA after autoscaler runaway",
 			"hpa", hpa.Namespace+"/"+hpa.Name, "ready", readyCount, "desired", desired)
+	}
+	if dirtyHPA {
+		c.InvalidateHPAs(ctx)
 	}
 
 	dirtyKEDA := false

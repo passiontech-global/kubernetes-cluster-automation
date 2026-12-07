@@ -285,6 +285,7 @@ func (p *rabbitMQSuspendedCheck) Run(ctx context.Context) probefw.Result {
 			p.RefundGrant(ctx, now)
 			continue
 		}
+		p.Census.MarkPodDeleted(pod.UID)
 		rabbitMQSuspendedHealsTotal.
 			WithLabelValues(pod.Namespace, pod.Name).Inc()
 		if p.emittedHeals == nil {

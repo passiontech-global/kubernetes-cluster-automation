@@ -34,6 +34,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -537,12 +538,19 @@ func (c *dsWedgeGuardCheck) evalKafkaAndValkey(
 		// Kafka / Strimzi UnderReplicatedPartitions > 0 sustained >=15m with Ready brokers.
 		kRes, ok := sw.ByName("kafka_urp")
 		if !ok || kRes.Err != nil {
+			err := kRes.Err
+			if err == nil {
+				err = errors.New("missing prometheus result kafka_urp")
+			}
+			log.Info("WARN: kafka URP prom query failed — signal skipped", "error", err)
+			rep.InfraErr(err)
 			rep.CarryLedgerWhere(&c.emitted, "prometheus kafka query failed", func(_ string, lv []string) bool {
 				return len(lv) > 0 && lv[0] == "kafka"
 			})
 		} else {
 			kafkaSamples := kRes.Samples
 			liveKafka := map[string]bool{}
+			emittedKafka := map[string]bool{}
 			if len(kafkaSamples) > 0 {
 				pods, perr := c.AllPods(ctx)
 				readyNS := map[string]bool{}
@@ -576,14 +584,15 @@ func (c *dsWedgeGuardCheck) evalKafkaAndValkey(
 					}
 					fsKey := "kafka/" + ns + "/" + target
 					liveKafka[fsKey] = true
-					if !probefw.Persisted(&c.kafkaFirstSeen, fsKey, now, dsWedgeKafkaURPMinAge, log) {
+					if emittedKafka[fsKey] || !probefw.Persisted(&c.kafkaFirstSeen, fsKey, now, dsWedgeKafkaURPMinAge, log) {
 						continue
 					}
+					emittedKafka[fsKey] = true
 					rep.Emit(dsWedgeGauge, fsKey,
 						[]string{"kafka", ns, target, "under_replicated_partitions"},
 						fmt.Sprintf("Kafka %s/%s URP=%.0f >=%s", ns, target, s.Value, dsWedgeKafkaURPMinAge))
 					probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "dswedge.kafka."+ns+"."+target, dsWedgeEventCooldown, now, k8sevents.WarningEvent{
-						Namespace: ns,
+						Namespace: metav1.NamespaceDefault,
 						Regarding: corev1.ObjectReference{
 							APIVersion: "v1",
 							Kind:       "Namespace",

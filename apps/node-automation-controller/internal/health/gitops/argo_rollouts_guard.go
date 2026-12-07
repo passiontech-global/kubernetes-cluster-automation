@@ -170,7 +170,11 @@ func (c *argoRollGuardCheck) scanRollouts(
 			if aborted || strings.EqualFold(phase, "Aborting") {
 				reason = argoRollReasonAborting
 			}
-			since := argoRollConditionSince(r, "Progressing", "Degraded", "Paused")
+			since := argoRollConditionSince(r,
+				argoRollCondWant{"Degraded", "True"},
+				argoRollCondWant{"Progressing", "False"},
+				argoRollCondWant{"Paused", "True"},
+			)
 			fsKey := "rollout/" + reason + "/" + ns + "/" + name
 			if probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, since, now, argoRollDegradedMinAge, liveFirstSeen, log) {
 				rep.Emit(argoRollUnhealthyGauge, "Rollout/"+ns+"/"+name+"/"+reason,
@@ -196,11 +200,16 @@ func (c *argoRollGuardCheck) scanRollouts(
 	return byKey, claimedCanarySvcs, true, false
 }
 
-func argoRollConditionSince(r *unstructured.Unstructured, typesWanted ...string) time.Time {
+type argoRollCondWant struct {
+	condType string
+	status   string
+}
+
+func argoRollConditionSince(r *unstructured.Unstructured, wants ...argoRollCondWant) time.Time {
 	conds := k8smeta.Conditions(r.Object, "status", "conditions")
-	for _, want := range typesWanted {
+	for _, want := range wants {
 		for _, c := range conds {
-			if c.Type == want && !c.LastTransitionTime.IsZero() {
+			if c.Type == want.condType && c.Status == want.status && !c.LastTransitionTime.IsZero() {
 				return c.LastTransitionTime
 			}
 		}
@@ -223,7 +232,7 @@ func argoRollPausedSince(r *unstructured.Unstructured) time.Time {
 			}
 		}
 	}
-	return argoRollConditionSince(r, "Paused", "Progressing")
+	return argoRollConditionSince(r, argoRollCondWant{"Paused", "True"})
 }
 
 func (c *argoRollGuardCheck) emitWarning(

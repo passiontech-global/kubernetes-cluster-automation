@@ -466,3 +466,115 @@ func TestArgoRolloutsGuardPreservesMultiStableWeightsAndRequiresProvenance(t *te
 		}
 	})
 }
+
+func TestArgoRolloutsGuardConditionStatusAndPriority(t *testing.T) {
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	t.Run("aborting rollout ignores stale Progressing=True and respects Degraded=True", func(t *testing.T) {
+		argoRollUnhealthyGauge.Reset()
+		// Progressing=True is 2h old, Progressing=False doesn't exist, Degraded=True is 5m old ->
+		// must NOT fast-trip on sweep 1!
+		freshAbort := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "argoproj.io/v1alpha1",
+			"kind":       "Rollout",
+			"metadata":   map[string]any{"namespace": "shop", "name": "abort-fresh", "uid": "ro-af"},
+			"status": map[string]any{
+				"phase": "Aborting",
+				"abort": true,
+				"conditions": []any{
+					map[string]any{
+						"type":               "Progressing",
+						"status":             "True",
+						"lastTransitionTime": base.Add(-2 * time.Hour).Format(time.RFC3339),
+					},
+					map[string]any{
+						"type":               "Degraded",
+						"status":             "True",
+						"lastTransitionTime": base.Add(-5 * time.Minute).Format(time.RFC3339),
+					},
+				},
+			},
+		}}
+		// Degraded=True is 40m old while Progressing=False is 5m old -> Degraded prioritized -> fires immediately!
+		degradedFirst := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "argoproj.io/v1alpha1",
+			"kind":       "Rollout",
+			"metadata":   map[string]any{"namespace": "shop", "name": "deg-prio", "uid": "ro-dp"},
+			"status": map[string]any{
+				"phase": "Degraded",
+				"conditions": []any{
+					map[string]any{
+						"type":               "Progressing",
+						"status":             "False",
+						"lastTransitionTime": base.Add(-5 * time.Minute).Format(time.RFC3339),
+					},
+					map[string]any{
+						"type":               "Degraded",
+						"status":             "True",
+						"lastTransitionTime": base.Add(-40 * time.Minute).Format(time.RFC3339),
+					},
+				},
+			},
+		}}
+
+		cs := fake.NewSimpleClientset()
+		dyn := probetest.OpDyn(freshAbort, degradedFirst)
+		p := probetest.NewDeps(cs, dyn)
+		probetest.FreezeNow(p, base)
+		chk := NewArgoRolloutsGuard(p).(*argoRollGuardCheck)
+
+		res := probetest.Drive(t, t.Context(), p, chk)
+		if res.Pass {
+			t.Fatal("expected deg-prio to fail")
+		}
+		if m := probetest.FindMetric(t, "node_automation_argo_rollout_unhealthy", map[string]string{
+			"namespace": "shop", "kind": "Rollout", "name": "abort-fresh", "reason": argoRollReasonAborting,
+		}); m != nil {
+			t.Fatalf("abort-fresh bypassed 30m grace using Progressing=True: %v", m)
+		}
+		if m := probetest.FindMetric(t, "node_automation_argo_rollout_unhealthy", map[string]string{
+			"namespace": "shop", "kind": "Rollout", "name": "deg-prio", "reason": argoRollReasonDegraded,
+		}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected deg-prio Degraded=True >=30m prioritized over Progressing=False, got %v", m)
+		}
+	})
+
+	t.Run("paused fallback ignores Paused=False and Progressing=True and uses firstSeen", func(t *testing.T) {
+		argoRollUnhealthyGauge.Reset()
+		pausedRollout := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "argoproj.io/v1alpha1",
+			"kind":       "Rollout",
+			"metadata":   map[string]any{"namespace": "shop", "name": "paused-fresh", "uid": "ro-pf"},
+			"spec":       map[string]any{"paused": true},
+			"status": map[string]any{
+				"phase": "Paused",
+				"conditions": []any{
+					map[string]any{
+						"type":               "Paused",
+						"status":             "False",
+						"lastTransitionTime": base.Add(-48 * time.Hour).Format(time.RFC3339),
+					},
+					map[string]any{
+						"type":               "Progressing",
+						"status":             "True",
+						"lastTransitionTime": base.Add(-48 * time.Hour).Format(time.RFC3339),
+					},
+				},
+			},
+		}}
+
+		cs := fake.NewSimpleClientset()
+		dyn := probetest.OpDyn(pausedRollout)
+		p := probetest.NewDeps(cs, dyn)
+		probetest.FreezeNow(p, base)
+		chk := NewArgoRolloutsGuard(p).(*argoRollGuardCheck)
+
+		if res1 := probetest.Drive(t, t.Context(), p, chk); !res1.Pass {
+			t.Fatalf("newly paused rollout with stale Paused=False/Progressing=True must arm firstSeen and Pass on sweep 1: %+v", res1)
+		}
+		probetest.FreezeNow(p, base.Add(argoRollPausedMinAge+time.Minute))
+		if res2 := probetest.Drive(t, t.Context(), p, chk); res2.Pass {
+			t.Fatal("expected paused rollout to FAIL after 24h firstSeen window")
+		}
+	})
+}

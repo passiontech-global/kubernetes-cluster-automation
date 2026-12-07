@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -182,11 +183,16 @@ func (p *perconaQuorumCheck) patroniLeaderVacant(ctx context.Context,
 	}
 
 	// Pooler path: when the CR deploys pgbouncer, an empty pooler
-	// Endpoints leaves clients with no route to whatever primary
-	// Patroni believes exists.
+	// EndpointSlice/Endpoints leaves clients with no route to whatever
+	// primary Patroni believes exists. Prefer the sweep-memoized
+	// EndpointSlices census and fall back to live Endpoints only when
+	// EndpointSlices are unavailable or empty.
 	if _, ok := k8smeta.NestedMap(cr.Object,
 		"spec", "proxy", "pgBouncer"); !ok {
 		return false, false
+	}
+	if slices, sliceErr := p.EndpointSlicesForService(ctx, ns, name+"-pgbouncer"); sliceErr == nil && len(slices) > 0 {
+		return endpointSlicesVacant(slices), false
 	}
 	pooler, err := p.CS.CoreV1().Endpoints(ns).Get(ctx,
 		name+"-pgbouncer", metav1.GetOptions{})
@@ -202,6 +208,18 @@ func (p *perconaQuorumCheck) patroniLeaderVacant(ctx context.Context,
 			ns, name+"-pgbouncer", err))
 		return false, true
 	}
+}
+
+func endpointSlicesVacant(slices []*discoveryv1.EndpointSlice) bool {
+	for _, sl := range slices {
+		for i := range sl.Endpoints {
+			ep := &sl.Endpoints[i]
+			if (ep.Conditions.Ready == nil || *ep.Conditions.Ready) && len(ep.Addresses) > 0 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // corev1EndpointsVacant reports whether an Endpoints object routes

@@ -276,6 +276,7 @@ func (p *perconaQuorumCheck) Run(ctx context.Context) probefw.Result {
 			wsrepOK = false
 			carryWsrep(carriedWsrep)
 		} else {
+			seenWsrepDetail := map[string]bool{}
 			for i, q := range wsrepQueries {
 				res := sw.At(i)
 				if res.Err != nil {
@@ -295,6 +296,10 @@ func (p *perconaQuorumCheck) Run(ctx context.Context) probefw.Result {
 					// signature — see the degraded branch above.
 					key := "PerconaXtraDBCluster/" + ns + "/" + name
 					detail := fmt.Sprintf("%s/%s %s", ns, name, q.detail)
+					if seenWsrepDetail[key+"\x00"+detail] {
+						continue
+					}
+					seenWsrepDetail[key+"\x00"+detail] = true
 					rep.Emit(perconaClusterDegradedGauge, key,
 						[]string{"PerconaXtraDBCluster", ns, name}, detail)
 					wsrepThis[key] = detail

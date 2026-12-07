@@ -472,4 +472,38 @@ func TestCrossplaneCRDBudgetPauseEnabledAndGuards(t *testing.T) {
 			t.Fatal("expected CRDSizeTable NOT to record stale list RV=1 when Get returned RV=2")
 		}
 	})
+
+	t.Run("M13 records overlay annotations for paused Provider and HelmRelease within sweep", func(t *testing.T) {
+		crossplaneCRDBudgetExceededGauge.Reset()
+		objs := make([]runtime.Object, 0, 405)
+		for i := range 401 {
+			objs = append(objs, crossplaneCRDBudgetObj(
+				fmt.Sprintf("r%d.aws.upbound.io", i), "aws.upbound.io", fmt.Sprintf("R%d", i), "1"))
+		}
+		hr := crossplaneTestHelmRelease("crossplane-system", "crossplane-aws-ec2", "provider-aws-ec2")
+		hr.SetUID("uid-hr-overlay")
+		prov := crossplaneHealthyProvider("provider-aws-ec2")
+		prov.SetUID("uid-prov-overlay")
+		objs = append(objs, hr, prov)
+
+		cs := fake.NewSimpleClientset()
+		dyn := crossplaneNewDyn(nil, objs...)
+		d := probetest.NewDeps(cs, dyn)
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(10, time.Hour)
+		pol.ConfigureTargetBreaker(3, time.Hour)
+		d.Policy = pol
+		chk := NewCrossplaneResilienceGuardCheck(d).(*crossplaneResilienceGuardCheck)
+		probetest.FreezeNow(chk.Deps, now)
+
+		sctx := probetest.SweepCtx(t.Context(), d)
+		_ = chk.Run(sctx)
+		if got := kube.EffectiveAnno(sctx, prov, crossplanePausedAnno); got != "true" {
+			t.Fatalf("EffectiveAnno(prov, %s) = %q, want true", crossplanePausedAnno, got)
+		}
+		if got := kube.EffectiveAnno(sctx, hr, crossplaneCRDBudgetPrevSuspendAnno); got != "false" {
+			t.Fatalf("EffectiveAnno(hr, %s) = %q, want false", crossplaneCRDBudgetPrevSuspendAnno, got)
+		}
+		probetest.VerifySweep(sctx)
+	})
 }

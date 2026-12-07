@@ -140,8 +140,8 @@ func rabbitPromFindings(ctx context.Context, d *probefw.Deps,
 		probefw.PromSweepQuery{Name: "raft_term", Query: `max by (namespace, pod) (rabbitmq_raft_term)`, Optional: true},
 	)
 	sw := probefw.PromSweep(ctx, d, probefw.PromSweepOpts{Queries: queries})
-	if sw.Skipped() {
-		return map[string]map[string]bool{}, true
+	if sw.Skipped() || sw.Err != nil {
+		return map[string]map[string]bool{}, sw.Degraded()
 	}
 	degraded := false
 	findings := rabbitAlarmFindings(log, c, alarmSpecs, sw, &degraded)

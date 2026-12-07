@@ -496,7 +496,9 @@ func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Resu
 	}
 	if p.schemaSplitHealEnabled && len(splitClusters) > 0 {
 		slices.Sort(splitClusters)
-		p.maybeHealSingleDivergentSchemaPods(ctx, log, pods, splitClusters, clusterVersions, clusterScrapeIncomplete)
+		if ensureSTS() {
+			p.maybeHealSingleDivergentSchemaPods(ctx, log, podsByCluster, stsReplicasByName, stsByCluster, splitClusters, clusterVersions, clusterScrapeIncomplete)
+		}
 	}
 
 	backlogRep.Close(&p.emittedBacklog, scyllaCompactionBacklogGauge.DeleteLabelValues)
@@ -514,7 +516,9 @@ func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Resu
 func (p *scyllaCompactionSchemaGuardCheck) maybeHealSingleDivergentSchemaPods(
 	ctx context.Context,
 	log logr.Logger,
-	allPods []corev1.Pod,
+	podsByCluster map[string]map[string]*corev1.Pod,
+	stsReplicasByName map[string]int,
+	stsByCluster map[string]map[string]int,
 	splitClusters []string,
 	clusterVersions map[string]map[string]map[float64]bool,
 	clusterScrapeIncomplete map[string]bool,
@@ -522,13 +526,6 @@ func (p *scyllaCompactionSchemaGuardCheck) maybeHealSingleDivergentSchemaPods(
 	if p.CS == nil {
 		return
 	}
-	stsList, stsErr := p.AllStatefulSets(ctx)
-	if stsErr != nil {
-		log.V(1).Info("skip scylla schema-split heal: list statefulsets failed", "error", stsErr)
-		return
-	}
-	stsReplicasByName, stsByCluster := buildScyllaSTSReplicaMaps(stsList)
-	podsByCluster := indexScyllaPodsByCluster(allPods)
 
 	if p.schemaHealBreaker == nil {
 		p.schemaHealBreaker = heal.NewTargetBreaker(scyllaSchemaHealBreakerLimit, scyllaSchemaHealBreakerWindow)

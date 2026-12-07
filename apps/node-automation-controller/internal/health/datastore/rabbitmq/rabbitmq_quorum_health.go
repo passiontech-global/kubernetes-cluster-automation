@@ -161,6 +161,14 @@ func (p *rabbitMQQuorumHealthCheck) Run(ctx context.Context) probefw.Result {
 		// quiet — clearing first-seen stamps now would read the
 		// outage as recovery and re-arm healed wedges.
 		hp.clearQuiet(ctx)
+	} else {
+		// Even while Prometheus is degraded, prune first-seen stamps
+		// for pods that are no longer in the live census.
+		p.seen.Prune(func(k string) bool {
+			podKey := strings.TrimPrefix(k, "prom/")
+			_, ok := census.byName[podKey]
+			return ok
+		})
 	}
 
 	var rep probefw.SweepReport
@@ -205,8 +213,28 @@ func (p *rabbitMQQuorumHealthCheck) Run(ctx context.Context) probefw.Result {
 		for k := range findings {
 			fresh[k] = true
 		}
+		liveNS := make(map[string]bool)
+		for _, pod := range census.members {
+			liveNS[pod.Namespace] = true
+		}
 		for k, lv := range p.emitted.Last() {
-			if i := strings.LastIndex(k, "/"); i > 0 && fresh[k[:i]] {
+			i := strings.LastIndex(k, "/")
+			if i <= 0 {
+				continue
+			}
+			subjectKey := k[:i]
+			reasonStr := k[i+1:]
+			// K8s-sourced stuck_unready is re-evaluated every sweep and
+			// must never latch under Prometheus degradation.
+			if reasonStr == "stuck_unready" || fresh[subjectKey] {
+				continue
+			}
+			if strings.HasPrefix(subjectKey, "cluster/") {
+				parts := strings.SplitN(subjectKey, "/", 3)
+				if len(parts) != 3 || !liveNS[parts[1]] {
+					continue
+				}
+			} else if _, ok := census.byName[subjectKey]; !ok {
 				continue
 			}
 			rep.Carry(k, lv)
