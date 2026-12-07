@@ -253,7 +253,7 @@ func TestRolloutRegressionBreakerPauseGuardrailsAndAutoUnpause(t *testing.T) {
 	})
 
 	// Protected workloads: kube-system, node-ops, CNI, DBQuorumLabels.
-	depKube := rrDeployment("kube-system", "dns", "dep-ks", 1, "repo/dns:v2", nil, map[string]string{annoAutoPauseBadRollout: "true"})
+	depKube := rrDeployment("kube-system", "dns", "dep-ks", 1, "repo/dns:v2", nil, map[string]string{kube.AnnoAutoPauseBadRollout: "true"})
 	rsKube1 := rrReplicaSet("kube-system", "dns-v1", "rs-k1", depKube, "1", 1, 1, base.Add(-time.Hour))
 	rsKube2 := rrReplicaSet("kube-system", "dns-v2", "rs-k2", depKube, "2", 1, 0, base.Add(-2*time.Minute))
 	pk := rrPod("kube-system", "dns-v2-a", "pk", rsKube2, corev1.ContainerStatus{
@@ -282,7 +282,7 @@ func TestRolloutRegressionBreakerPauseGuardrailsAndAutoUnpause(t *testing.T) {
 	})
 
 	// Explicit opt-out workload.
-	depOptOut := rrDeployment("apps", "optout", "dep-oo", 1, "repo/oo:v2", nil, map[string]string{annoAutoPauseBadRollout: "false"})
+	depOptOut := rrDeployment("apps", "optout", "dep-oo", 1, "repo/oo:v2", nil, map[string]string{kube.AnnoAutoPauseBadRollout: "false"})
 	rsOO1 := rrReplicaSet("apps", "oo-v1", "rs-oo1", depOptOut, "1", 1, 1, base.Add(-time.Hour))
 	rsOO2 := rrReplicaSet("apps", "oo-v2", "rs-oo2", depOptOut, "2", 1, 0, base.Add(-2*time.Minute))
 	poo := rrPod("apps", "oo-v2-a", "poo", rsOO2, corev1.ContainerStatus{
@@ -309,8 +309,8 @@ func TestRolloutRegressionBreakerPauseGuardrailsAndAutoUnpause(t *testing.T) {
 	if !gotAPI.Spec.Paused {
 		t.Fatal("expected apps/api to be paused")
 	}
-	if gotAPI.Annotations[annoRolloutRegressionPausedRev] != "2" {
-		t.Fatalf("expected paused-rev=2, got %q", gotAPI.Annotations[annoRolloutRegressionPausedRev])
+	if gotAPI.Annotations[kube.AnnoRolloutRegressionPausedRev] != "2" {
+		t.Fatalf("expected paused-rev=2, got %q", gotAPI.Annotations[kube.AnnoRolloutRegressionPausedRev])
 	}
 
 	for _, check := range []struct{ ns, name string }{
@@ -357,7 +357,7 @@ func TestRolloutRegressionBreakerPauseGuardrailsAndAutoUnpause(t *testing.T) {
 	if gotAPI.Spec.Paused {
 		t.Fatal("expected auto-unpause when generation > pausedGen AND template changed")
 	}
-	if gotAPI.Annotations[annoRolloutRegressionPausedRev] != "" {
+	if gotAPI.Annotations[kube.AnnoRolloutRegressionPausedRev] != "" {
 		t.Fatalf("expected paused annotations cleared, got %v", gotAPI.Annotations)
 	}
 }
@@ -367,7 +367,7 @@ func TestRolloutRegressionBreakerAnnotationOptInDryRunAndMaintHold(t *testing.T)
 	base := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
 
 	dep := rrDeployment("apps", "opted", "dep-opted", 1, "repo/o:v2", nil, map[string]string{
-		annoAutoPauseBadRollout: "true",
+		kube.AnnoAutoPauseBadRollout: "true",
 	})
 	rs1 := rrReplicaSet("apps", "opted-v1", "rs-1", dep, "1", 2, 2, base.Add(-time.Hour))
 	rs2 := rrReplicaSet("apps", "opted-v2", "rs-2", dep, "2", 2, 0, base.Add(-4*time.Minute))

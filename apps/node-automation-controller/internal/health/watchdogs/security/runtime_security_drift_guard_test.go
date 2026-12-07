@@ -25,6 +25,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	actest "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -133,7 +134,7 @@ func TestRuntimeSecurityDriftGuardPodViolationsAndAllowlists(t *testing.T) {
 			Namespace:   "apps",
 			Name:        "authorized-debug",
 			UID:         types.UID("p-exempt"),
-			Annotations: map[string]string{AnnoSecurityAuditExempt: "true"},
+			Annotations: map[string]string{kube.AnnoSecurityAuditExempt: "true"},
 		},
 		Spec: corev1.PodSpec{
 			HostPID:    true,
@@ -215,7 +216,7 @@ func TestRuntimeSecurityDriftGuardRBACAndImageDigestHeavyCadence(t *testing.T) {
 			Namespace:   "apps",
 			Name:        "api-v1",
 			UID:         types.UID("p-anno"),
-			Annotations: map[string]string{AnnoExpectedImageDigest: "sha256:aaaa1111"},
+			Annotations: map[string]string{kube.AnnoExpectedImageDigest: "sha256:aaaa1111"},
 		},
 		Status: corev1.PodStatus{
 			Phase: corev1.PodRunning,

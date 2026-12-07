@@ -23,6 +23,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/testhelp"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -158,7 +159,7 @@ func TestRebootOrchestratorFullStateMachine(t *testing.T) {
 	if !n1.Spec.Unschedulable {
 		t.Fatal("w1 was not cordoned")
 	}
-	if n1.Annotations[AnnoRebootOrchestratorLock] == "" {
+	if n1.Annotations[kube.AnnoRebootOrchestratorLock] == "" {
 		t.Fatal("w1 missing reboot-orchestrator-lock annotation")
 	}
 	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
@@ -178,11 +179,11 @@ func TestRebootOrchestratorFullStateMachine(t *testing.T) {
 		t.Fatalf("Lease state = %q, want %q", lease.Annotations[leaseAnnoState], StateRebooting)
 	}
 	n1 = testutil.GetNode(t, cs, "w1")
-	if n1.Annotations[AnnoRebootRequestNonce] != "test-nonce-1234" {
-		t.Fatalf("nonce = %q, want test-nonce-1234", n1.Annotations[AnnoRebootRequestNonce])
+	if n1.Annotations[kube.AnnoRebootRequestNonce] != "test-nonce-1234" {
+		t.Fatalf("nonce = %q, want test-nonce-1234", n1.Annotations[kube.AnnoRebootRequestNonce])
 	}
-	if n1.Annotations[AnnoRebootRequestBootID] != "boot-1" {
-		t.Fatalf("bootID = %q, want boot-1", n1.Annotations[AnnoRebootRequestBootID])
+	if n1.Annotations[kube.AnnoRebootRequestBootID] != "boot-1" {
+		t.Fatalf("bootID = %q, want boot-1", n1.Annotations[kube.AnnoRebootRequestBootID])
 	}
 
 	// Pass 3: Before BootID changes, stays in REBOOTING.
@@ -218,7 +219,7 @@ func TestRebootOrchestratorFullStateMachine(t *testing.T) {
 		t.Fatalf("Lease state = %q, want %q", lease.Annotations[leaseAnnoState], StateSoaking)
 	}
 	n1 = testutil.GetNode(t, cs, "w1")
-	if _, ok := n1.Annotations[AnnoRebootRequestNonce]; ok {
+	if _, ok := n1.Annotations[kube.AnnoRebootRequestNonce]; ok {
 		t.Fatal("expected reboot-request-nonce cleared on entering SOAKING")
 	}
 	if !n1.Spec.Unschedulable {
@@ -244,10 +245,10 @@ func TestRebootOrchestratorFullStateMachine(t *testing.T) {
 	if n1.Spec.Unschedulable {
 		t.Fatal("expected w1 uncordoned after 5m clean soak")
 	}
-	if _, ok := n1.Annotations[AnnoRebootOrchestratorLock]; ok {
+	if _, ok := n1.Annotations[kube.AnnoRebootOrchestratorLock]; ok {
 		t.Fatal("expected reboot-orchestrator-lock cleared after COMPLETE")
 	}
-	if n1.Annotations[AnnoLastRebootOrchestrated] == "" {
+	if n1.Annotations[kube.AnnoLastRebootOrchestrated] == "" {
 		t.Fatal("expected AnnoLastRebootOrchestrated stamped on COMPLETE")
 	}
 	if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
@@ -428,7 +429,7 @@ func TestRebootOrchestratorPDBDrainTimeoutAbortEscalatesAndReleasesLease(t *test
 		t.Fatalf("expected Lease released on drain timeout abort, got err=%v", err)
 	}
 	n1 := testutil.GetNode(t, cs, "w1")
-	if _, ok := n1.Annotations[AnnoRebootOrchestratorLock]; ok {
+	if _, ok := n1.Annotations[kube.AnnoRebootOrchestratorLock]; ok {
 		t.Fatal("expected lock annotation cleared on drain timeout abort")
 	}
 

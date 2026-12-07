@@ -99,8 +99,8 @@ func TestSliceReleaseCompletenessAST(t *testing.T) {
 		return true
 	})
 
-	if len(targets) != 152 {
-		t.Fatalf("parsed %d CheckReg targets from registry_health.go, want 152", len(targets))
+	if len(targets) != 158 {
+		t.Fatalf("parsed %d CheckReg targets from registry_health.go, want 158", len(targets))
 	}
 
 	// Cache parsed non-test files per package directory.

@@ -30,13 +30,6 @@ import (
 )
 
 const (
-	// AnnoFenceHistory persists RFC3339 fence timestamps (capped to 10) on the Node.
-	// Local constant matching Sprint 3B kube/annos.go contract.
-	AnnoFenceHistory = "passiontech.dev/fence-history"
-	// TaintHardwareFailed marks a node whose automated fence budget exhausted.
-	// Local constant matching Sprint 3B kube/annos.go contract.
-	TaintHardwareFailed = "passiontech.dev/hardware-failed"
-
 	fenceBreakerWindowShort = 60 * time.Minute
 	fenceBreakerWindowDay   = 24 * time.Hour
 	fenceBreakerMax60m      = 1
@@ -147,7 +140,7 @@ func (s *deadNodeSweeper) tripHardwareBreaker(
 		Action: "taint-node-hardware-failed",
 		Now:    now,
 	}, func(pctx context.Context) error {
-		return kube.TaintNode(pctx, s.cs, nodeName, TaintHardwareFailed,
+		return kube.TaintNode(pctx, s.cs, nodeName, kube.TaintHardwareFailed,
 			"true", corev1.TaintEffectNoSchedule)
 	})
 	if err != nil {
@@ -163,7 +156,7 @@ func (s *deadNodeSweeper) tripHardwareBreaker(
 
 	histStr, _ := formatFenceHistory(history)
 	msg := fmt.Sprintf("Dead-hardware fence-loop breaker tripped for node %s (%s; stuckPods=%d); tainted %s=true:NoSchedule and halting automated out-of-service fencing",
-		nodeName, breakerReason, stuckCount, TaintHardwareFailed)
+		nodeName, breakerReason, stuckCount, kube.TaintHardwareFailed)
 	log.Info("BREAKER: "+msg, "node", nodeName, "history", histStr)
 
 	if evErr := k8sevents.EmitWarningEvent(ctx, s.cs, k8sevents.WarningEvent{
@@ -200,7 +193,7 @@ func (s *deadNodeSweeper) tripHardwareBreaker(
 		TargetKind:        "Node",
 		TargetName:        nodeName,
 		EvidenceSummary:   msg,
-		ManualRunbookHint: fmt.Sprintf("Inspect hardware/BMC/chassis health for %s before removing %s=true:NoSchedule taint", nodeName, TaintHardwareFailed),
+		ManualRunbookHint: fmt.Sprintf("Inspect hardware/BMC/chassis health for %s before removing %s=true:NoSchedule taint", nodeName, kube.TaintHardwareFailed),
 		Forensics:         fb,
 		Node:              live,
 	})
@@ -220,7 +213,7 @@ func (s *deadNodeSweeper) recordFenceHistory(
 		return
 	}
 	payload, err := kube.MergePatchAnnos(map[string]any{
-		AnnoFenceHistory: formatted,
+		kube.AnnoFenceHistory: formatted,
 	})
 	if err != nil {
 		logf.FromContext(ctx).Error(err, "merge patch fence-history failed", "node", live.Name)

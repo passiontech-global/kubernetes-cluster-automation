@@ -329,12 +329,12 @@ func (s *deadNodeSweeper) fenceNode(ctx context.Context, node *corev1.Node,
 	now := s.now.Now()
 	var fenceHistory []time.Time
 	if !s.hardwareBreakerDisabled {
-		if kube.HasTaint(live.Spec.Taints, TaintHardwareFailed) {
+		if kube.HasTaint(live.Spec.Taints, kube.TaintHardwareFailed) {
 			log.Info("SKIP: hardware-failed breaker taint active live — out-of-service taint aborted",
 				"node", nodeName, "stuckPods", count)
 			return false, nil
 		}
-		fenceHistory = parseFenceHistory(live.Annotations[AnnoFenceHistory])
+		fenceHistory = parseFenceHistory(live.Annotations[kube.AnnoFenceHistory])
 		if tripped, breakerWhy, _, _ := fenceBreakerTripped(fenceHistory, now); tripped {
 			s.tripHardwareBreaker(ctx, live, fenceHistory, breakerWhy, count, now)
 			return false, nil

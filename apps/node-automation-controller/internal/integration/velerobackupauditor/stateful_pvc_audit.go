@@ -25,8 +25,6 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
-const annoBackupExempt = "passiontech.dev/backup-exempt"
-
 var statefulPVCUnbackedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 	Name: "node_automation_stateful_pvc_unbacked",
 	Help: "1 while a Bound StatefulSet PVC is not covered by any active Velero Schedule or CNPG ScheduledBackup (honors passiontech.dev/backup-exempt=\"true\").",
@@ -287,10 +285,10 @@ func matchStatefulSetForPVC(pvc *corev1.PersistentVolumeClaim, nsSTSs []*appsv1.
 }
 
 func isBackupExempt(pvc *corev1.PersistentVolumeClaim, sts *appsv1.StatefulSet) bool {
-	if strings.EqualFold(strings.TrimSpace(pvc.Annotations[annoBackupExempt]), "true") {
+	if strings.EqualFold(strings.TrimSpace(pvc.Annotations[kube.AnnoBackupExempt]), "true") {
 		return true
 	}
-	if sts != nil && strings.EqualFold(strings.TrimSpace(sts.Annotations[annoBackupExempt]), "true") {
+	if sts != nil && strings.EqualFold(strings.TrimSpace(sts.Annotations[kube.AnnoBackupExempt]), "true") {
 		return true
 	}
 	return false

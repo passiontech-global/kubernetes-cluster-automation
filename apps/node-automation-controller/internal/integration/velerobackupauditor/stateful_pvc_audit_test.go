@@ -10,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/kubernetes/fake"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -59,7 +60,7 @@ func TestAuditUnbackedStatefulPVCs(t *testing.T) {
 
 	// 3. Exempt via passiontech.dev/backup-exempt="true".
 	stsExempt := makeSTSWithVCT("cache", "memcached", "data", nil, nil)
-	pvcExempt := makeBoundSTSPVC("cache", "data-memcached-0", nil, map[string]string{annoBackupExempt: "true"})
+	pvcExempt := makeBoundSTSPVC("cache", "data-memcached-0", nil, map[string]string{kube.AnnoBackupExempt: "true"})
 
 	// 4. Unbacked Bound StatefulSet PVC -> MUST emit node_automation_stateful_pvc_unbacked=1.
 	stsUnbacked := makeSTSWithVCT("apps", "orders-db", "vol", map[string]string{"app": "orders"}, nil)
@@ -148,7 +149,7 @@ func TestAuditUnbackedStatefulPVCs(t *testing.T) {
 
 	// Mark orders-db backup-exempt -> gauge prunes cleanly.
 	pvcCopy := pvcUnbacked.DeepCopy()
-	pvcCopy.Annotations = map[string]string{annoBackupExempt: "true"}
+	pvcCopy.Annotations = map[string]string{kube.AnnoBackupExempt: "true"}
 	if _, err := cs.CoreV1().PersistentVolumeClaims("apps").Update(ctx, pvcCopy, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}

@@ -58,11 +58,7 @@ const (
 	statefulQuorumConfigMapNS   = "node-ops"
 	statefulQuorumConfigMapName = "stateful-quorum-gate"
 
-	// AnnoStatefulQuorumGate configures opt-out ("ignore"/"exempt"/"false")
-	// or explicit critical participation ("critical") on a cluster CR,
-	// StatefulSet, or Namespace.
-	AnnoStatefulQuorumGate = "passiontech.dev/stateful-quorum-gate"
-	labelStatefulQuorum    = "stateful-quorum-gate"
+	labelStatefulQuorum = "stateful-quorum-gate"
 
 	statefulQuorumEventCooldown = 30 * time.Minute
 	statefulQuorumEventReason   = "StatefulQuorumDegradedDuringUpgrade"
@@ -367,7 +363,7 @@ func escalateStaleStatefulVeto(ctx context.Context, sc *probefw.SweepContext, re
 		TargetKind:        "Cluster",
 		TargetName:        statefulQuorumConfigMapName,
 		EvidenceSummary:   fmt.Sprintf("stateful drain veto active continuously for %s (>= %s): %s", age.Round(time.Minute), statefulQuorumStaleVetoAge, summary),
-		ManualRunbookHint: fmt.Sprintf("Recover degraded stateful clusters or annotate non-critical clusters/namespaces with %s=ignore", AnnoStatefulQuorumGate),
+		ManualRunbookHint: fmt.Sprintf("Recover degraded stateful clusters or annotate non-critical clusters/namespaces with %s=ignore", kube.AnnoStatefulQuorumGate),
 	})
 }
 
@@ -387,7 +383,7 @@ func (st *statefulQuorumState) shouldIncludeCluster(
 }
 
 func isQuorumOptOut(m map[string]string) bool {
-	for _, k := range []string{AnnoStatefulQuorumGate, labelStatefulQuorum} {
+	for _, k := range []string{kube.AnnoStatefulQuorumGate, labelStatefulQuorum} {
 		switch strings.ToLower(strings.TrimSpace(m[k])) {
 		case "ignore", "exempt", "false", "disabled", "skip":
 			return true
@@ -397,7 +393,7 @@ func isQuorumOptOut(m map[string]string) bool {
 }
 
 func isQuorumCritical(m map[string]string) bool {
-	for _, k := range []string{AnnoStatefulQuorumGate, labelStatefulQuorum} {
+	for _, k := range []string{kube.AnnoStatefulQuorumGate, labelStatefulQuorum} {
 		if strings.EqualFold(strings.TrimSpace(m[k]), "critical") {
 			return true
 		}

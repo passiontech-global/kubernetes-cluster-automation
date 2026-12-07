@@ -90,9 +90,9 @@ func TestDeadNodeSweeperFenceBreaker60mCap(t *testing.T) {
 	if !kube.HasTaint(n1.Spec.Taints, kube.TaintNodeOutOfService) {
 		t.Fatal("expected 1st fence to apply out-of-service taint")
 	}
-	hist := parseFenceHistory(n1.Annotations[AnnoFenceHistory])
+	hist := parseFenceHistory(n1.Annotations[kube.AnnoFenceHistory])
 	if len(hist) != 1 || !hist[0].Equal(now) {
-		t.Fatalf("expected 1 entry in fence-history, got %v (raw=%q)", hist, n1.Annotations[AnnoFenceHistory])
+		t.Fatalf("expected 1 entry in fence-history, got %v (raw=%q)", hist, n1.Annotations[kube.AnnoFenceHistory])
 	}
 
 	// Simulate node recovery (Ready=True -> out-of-service removed, fence-history preserved)
@@ -126,7 +126,7 @@ func TestDeadNodeSweeperFenceBreaker60mCap(t *testing.T) {
 	if kube.HasTaint(n1.Spec.Taints, kube.TaintNodeOutOfService) {
 		t.Fatal("2nd fence inside 60m must NOT apply out-of-service taint")
 	}
-	if !kube.HasTaint(n1.Spec.Taints, TaintHardwareFailed) {
+	if !kube.HasTaint(n1.Spec.Taints, kube.TaintHardwareFailed) {
 		t.Fatal("expected passiontech.dev/hardware-failed taint on breaker trip")
 	}
 
@@ -161,7 +161,7 @@ func TestDeadNodeSweeperFenceBreaker24hCapAndDryRun(t *testing.T) {
 			now.Add(-3 * time.Hour),
 		})
 		w1 := unknownNode("w1", 45*time.Minute)
-		w1.Annotations = map[string]string{AnnoFenceHistory: histJSON}
+		w1.Annotations = map[string]string{kube.AnnoFenceHistory: histJSON}
 
 		cs := fake.NewSimpleClientset(
 			w1,
@@ -181,7 +181,7 @@ func TestDeadNodeSweeperFenceBreaker24hCapAndDryRun(t *testing.T) {
 		if kube.HasTaint(n1.Spec.Taints, kube.TaintNodeOutOfService) {
 			t.Fatal("3rd fence in 24h must be blocked")
 		}
-		if !kube.HasTaint(n1.Spec.Taints, TaintHardwareFailed) {
+		if !kube.HasTaint(n1.Spec.Taints, kube.TaintHardwareFailed) {
 			t.Fatal("expected passiontech.dev/hardware-failed taint on 24h cap exhaustion")
 		}
 	})
@@ -193,7 +193,7 @@ func TestDeadNodeSweeperFenceBreaker24hCapAndDryRun(t *testing.T) {
 			now.Add(-90 * time.Minute),
 		})
 		w1 := unknownNode("w1", 45*time.Minute)
-		w1.Annotations = map[string]string{AnnoFenceHistory: histJSON}
+		w1.Annotations = map[string]string{kube.AnnoFenceHistory: histJSON}
 
 		cs := fake.NewSimpleClientset(
 			w1,
@@ -213,7 +213,7 @@ func TestDeadNodeSweeperFenceBreaker24hCapAndDryRun(t *testing.T) {
 		if !kube.HasTaint(n1.Spec.Taints, kube.TaintNodeOutOfService) {
 			t.Fatal("expected fence allowed when <1 in 60m and <2 in 24h")
 		}
-		if kube.HasTaint(n1.Spec.Taints, TaintHardwareFailed) {
+		if kube.HasTaint(n1.Spec.Taints, kube.TaintHardwareFailed) {
 			t.Fatal("breaker must NOT trip when within limits")
 		}
 	})
@@ -223,7 +223,7 @@ func TestDeadNodeSweeperFenceBreaker24hCapAndDryRun(t *testing.T) {
 		pol.ConfigureDryRun(true, nil)
 		histJSON, _ := formatFenceHistory([]time.Time{now.Add(-20 * time.Minute)})
 		w1 := unknownNode("w1", 45*time.Minute)
-		w1.Annotations = map[string]string{AnnoFenceHistory: histJSON}
+		w1.Annotations = map[string]string{kube.AnnoFenceHistory: histJSON}
 
 		cs := fake.NewSimpleClientset(
 			w1,
@@ -239,7 +239,7 @@ func TestDeadNodeSweeperFenceBreaker24hCapAndDryRun(t *testing.T) {
 			t.Fatal(err)
 		}
 		n1 := testutil.GetNode(t, cs, "w1")
-		if kube.HasTaint(n1.Spec.Taints, TaintHardwareFailed) {
+		if kube.HasTaint(n1.Spec.Taints, kube.TaintHardwareFailed) {
 			t.Fatal("dry-run must suppress hardware-failed taint")
 		}
 	})

@@ -129,6 +129,10 @@
       "group": "integration"
     },
     {
+      "name": "node-reboot-orchestrator",
+      "group": "node"
+    },
+    {
       "name": "dns-status-internal",
       "group": "health"
     },
@@ -739,6 +743,30 @@
     {
       "name": "flux-suspend-watchdog",
       "group": "health"
+    },
+    {
+      "name": "stateful-quorum-maintenance-gate",
+      "group": "health"
+    },
+    {
+      "name": "bgp-selector-posture-guard",
+      "group": "health"
+    },
+    {
+      "name": "edge-ingress-differential-probe",
+      "group": "health"
+    },
+    {
+      "name": "rollout-regression-breaker",
+      "group": "health"
+    },
+    {
+      "name": "quota-pressure-gc",
+      "group": "health"
+    },
+    {
+      "name": "runtime-security-drift-guard",
+      "group": "health"
     }
   ],
   "checkSweepOrder": [
@@ -893,7 +921,13 @@
     "stale-mount-evict-guard",
     "apiserver-audit-pipeline-guard",
     "csi-readonly-volume-guard",
-    "flux-suspend-watchdog"
+    "flux-suspend-watchdog",
+    "stateful-quorum-maintenance-gate",
+    "bgp-selector-posture-guard",
+    "edge-ingress-differential-probe",
+    "rollout-regression-breaker",
+    "quota-pressure-gc",
+    "runtime-security-drift-guard"
   ],
   "metricFamilies": [
     "node_automation_admission_webhook_exposed",
@@ -927,6 +961,7 @@
     "node_automation_argocd_repo_server_ephemeral_oom",
     "node_automation_autoscaler_nodeclaim_stuck",
     "node_automation_autoscaler_runaway",
+    "node_automation_bgp_selector_issue",
     "node_automation_boot_webhook_failopen_total",
     "node_automation_capi_control_degraded",
     "node_automation_capi_paused_forgotten",
@@ -947,6 +982,7 @@
     "node_automation_cilium_bpf_map_pressure",
     "node_automation_cilium_datapath_degraded",
     "node_automation_cilium_egress_gateway_degraded",
+    "node_automation_cilium_endpoints_collected_total",
     "node_automation_cilium_identities_collected_total",
     "node_automation_cilium_ipam_free_ratio",
     "node_automation_cilium_l2_stale_lease",
@@ -961,6 +997,7 @@
     "node_automation_cloudflared_endpoint_bounced_total",
     "node_automation_cloudflared_tunnel_degraded",
     "node_automation_cluster_hygiene_issue",
+    "node_automation_cluster_stateful_drain_safe",
     "node_automation_cluster_topology_info",
     "node_automation_clustermesh_degraded",
     "node_automation_cnpg_cluster_unhealthy",
@@ -1001,6 +1038,7 @@
     "node_automation_datastore_wedge",
     "node_automation_db_backup_unhealthy",
     "node_automation_dead_node_fenced_without_snr_total",
+    "node_automation_dead_node_hardware_breaker_trips_total",
     "node_automation_dead_node_unfenced_stateful_skipped",
     "node_automation_deployment_antiaffinity_wedge",
     "node_automation_deployment_rollout_wedge",
@@ -1011,16 +1049,19 @@
     "node_automation_dragonfly_masterless_pod_heals_total",
     "node_automation_dragonfly_replica_sync_storm",
     "node_automation_dry_run_actions_total",
+    "node_automation_edge_differential_outage",
     "node_automation_endpointslice_terminating_stuck",
     "node_automation_env_secret_config_drift",
     "node_automation_ephemeral_reports_deleted_total",
     "node_automation_ephemeral_reports_orphaned",
     "node_automation_escalation_dropped_total",
+    "node_automation_eso_store_deletion_policy_risk",
     "node_automation_eso_store_ratelimited",
     "node_automation_etcd_cluster_issue",
     "node_automation_externaldns_unhealthy",
     "node_automation_externalsecret_empty_key",
     "node_automation_externalsecret_short_refresh_interval",
+    "node_automation_externalsecret_stale_refresh",
     "node_automation_externalsecret_storm_suppressed",
     "node_automation_fence_readiness_unhealthy",
     "node_automation_flux_image_automation_unhealthy",
@@ -1060,6 +1101,7 @@
     "node_automation_hpa_max_replicas_saturated",
     "node_automation_hpa_prometheus_adapter_bounces_total",
     "node_automation_hpa_scaling_unhealthy",
+    "node_automation_image_digest_drift",
     "node_automation_image_pull_backoff",
     "node_automation_image_pull_ratelimit",
     "node_automation_image_pull_recovery_deletes_total",
@@ -1169,6 +1211,7 @@
     "node_automation_pod_resize_wedged",
     "node_automation_pod_scheduling_gate_wedged",
     "node_automation_pod_terminating_stuck",
+    "node_automation_policy_selector_orphan",
     "node_automation_postgres_idle_in_tx_long",
     "node_automation_postgres_inactive_slot_wal_bloat",
     "node_automation_postgres_wal_archive_unhealthy",
@@ -1180,6 +1223,7 @@
     "node_automation_psa_drift_violations",
     "node_automation_pv_released_stale",
     "node_automation_pv_zone_affinity_stranded",
+    "node_automation_pvc_burn_rate_breach",
     "node_automation_pvc_fsgroup_posture_risk",
     "node_automation_pvc_low_free_inodes",
     "node_automation_pvc_low_free_space",
@@ -1192,14 +1236,21 @@
     "node_automation_pvc_runtime_fsgroup_chown_stall_risk",
     "node_automation_pvc_scaled_down_sts_posture_risk",
     "node_automation_pvc_volume_attributes_modify_stuck",
+    "node_automation_quota_pressure_gc",
     "node_automation_quota_without_limitrange",
     "node_automation_rabbitmq_quorum_unhealthy",
     "node_automation_rabbitmq_suspended_heals_total",
+    "node_automation_rbac_admin_drift",
+    "node_automation_reboot_orchestrator_active_node",
+    "node_automation_reboot_orchestrator_drain_blocks_total",
+    "node_automation_reboot_orchestrator_transitions_total",
     "node_automation_reconcile_errors_total",
     "node_automation_registry_auth_freeze",
     "node_automation_registry_pull_outage",
     "node_automation_replicated_secret_drift",
+    "node_automation_rollout_regression_breaker",
     "node_automation_root_ca_drift",
+    "node_automation_runtime_security_pod_drift",
     "node_automation_rwo_rollingupdate_deadlock",
     "node_automation_sa_token_cert_issue",
     "node_automation_scheduler_frozen",
@@ -1222,7 +1273,9 @@
     "node_automation_ssa_field_manager_war",
     "node_automation_stale_mount_detected",
     "node_automation_stale_mount_evicted_total",
+    "node_automation_stateful_drain_safe",
     "node_automation_stateful_master_site_skew",
+    "node_automation_stateful_pvc_unbacked",
     "node_automation_stateful_service_multiple_masters",
     "node_automation_stateful_service_zero_endpoints",
     "node_automation_statefulset_ondelete_dragonfly_unsynced_skipped_total",
@@ -1260,6 +1313,7 @@
     "node_automation_volumeattachments_cleaned_total",
     "node_automation_volumesnapshot_content_orphan_retain_risk",
     "node_automation_volumesnapshot_failed",
+    "node_automation_volumesnapshot_failed_collected_total",
     "node_automation_volumesnapshot_stuck",
     "node_automation_vpa_conflict_update_mode_off_total",
     "node_automation_vpa_hpa_conflict",
@@ -1630,6 +1684,66 @@
       "value": "passiontech.dev/refresher-cronjob"
     },
     {
+      "key": "AnnoRebootOrchestratorLock",
+      "value": "passiontech.dev/reboot-orchestrator-lock"
+    },
+    {
+      "key": "AnnoRebootRequestNonce",
+      "value": "passiontech.dev/reboot-request-nonce"
+    },
+    {
+      "key": "AnnoRebootRequestBootID",
+      "value": "passiontech.dev/reboot-request-boot-id"
+    },
+    {
+      "key": "AnnoLastRebootOrchestrated",
+      "value": "passiontech.dev/last-reboot-orchestrated"
+    },
+    {
+      "key": "AnnoFenceHistory",
+      "value": "passiontech.dev/fence-history"
+    },
+    {
+      "key": "AnnoSecurityAuditExempt",
+      "value": "passiontech.dev/security-audit-exempt"
+    },
+    {
+      "key": "AnnoExpectedImageDigest",
+      "value": "passiontech.dev/expected-image-digest"
+    },
+    {
+      "key": "AnnoImagePolicyRef",
+      "value": "passiontech.dev/image-policy"
+    },
+    {
+      "key": "AnnoStatefulQuorumGate",
+      "value": "passiontech.dev/stateful-quorum-gate"
+    },
+    {
+      "key": "AnnoAutoPauseBadRollout",
+      "value": "passiontech.dev/auto-pause-bad-rollout"
+    },
+    {
+      "key": "AnnoRolloutRegressionPausedRev",
+      "value": "passiontech.dev/rollout-regression-paused-rev"
+    },
+    {
+      "key": "AnnoRolloutRegressionPausedGen",
+      "value": "passiontech.dev/rollout-regression-paused-gen"
+    },
+    {
+      "key": "AnnoRolloutRegressionPausedTpl",
+      "value": "passiontech.dev/rollout-regression-paused-template"
+    },
+    {
+      "key": "AnnoPVCAutoExpandMaxSize",
+      "value": "passiontech.dev/pvc-auto-expand-max-size"
+    },
+    {
+      "key": "AnnoBackupExempt",
+      "value": "passiontech.dev/backup-exempt"
+    },
+    {
       "key": "TaintKubeletUnresponsive",
       "value": "passiontech.dev/kubelet-unresponsive"
     },
@@ -1656,6 +1770,10 @@
     {
       "key": "TaintZoneGrayFailure",
       "value": "passiontech.dev/zone-gray-failure"
+    },
+    {
+      "key": "TaintHardwareFailed",
+      "value": "passiontech.dev/hardware-failed"
     },
     {
       "key": "AnnoFluentConfigHash",

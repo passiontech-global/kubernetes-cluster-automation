@@ -43,10 +43,6 @@ const (
 	// CheckNameRuntimeSecurityDriftGuard is the registry check name for P16.
 	CheckNameRuntimeSecurityDriftGuard = "runtime-security-drift-guard"
 
-	// Annotations — local constants matching Sprint 3B kube/annos.go contract.
-	AnnoSecurityAuditExempt   = "passiontech.dev/security-audit-exempt"
-	AnnoExpectedImageDigest   = "passiontech.dev/expected-image-digest"
-	AnnoImagePolicyRef        = "passiontech.dev/image-policy"
 	fluxImagePolicyAnno       = "image.toolkit.fluxcd.io/image-policy"
 	securityDriftCadence      = 30 * time.Minute
 	securityDriftEventCool    = 6 * time.Hour
@@ -194,7 +190,7 @@ func (g *runtimeSecurityDriftGuard) namespaceAllowed(ns string) bool {
 }
 
 func isPodExempt(ctx context.Context, pod *corev1.Pod) bool {
-	return strings.EqualFold(strings.TrimSpace(kube.EffectiveAnno(ctx, pod, AnnoSecurityAuditExempt)), "true")
+	return strings.EqualFold(strings.TrimSpace(kube.EffectiveAnno(ctx, pod, kube.AnnoSecurityAuditExempt)), "true")
 }
 
 func (g *runtimeSecurityDriftGuard) auditPods(ctx context.Context, sc *probefw.SweepContext, pods []corev1.Pod) {
@@ -239,7 +235,7 @@ func (g *runtimeSecurityDriftGuard) auditPods(ctx context.Context, sc *probefw.S
 			TargetNamespace:   p.Namespace,
 			TargetName:        p.Name,
 			EvidenceSummary:   fmt.Sprintf("Non-allowlisted Pod %s/%s running with %s", p.Namespace, p.Name, joined),
-			ManualRunbookHint: fmt.Sprintf("Inspect Pod %s/%s securityContext/hostPath or annotate %s=true if intentionally authorized", p.Namespace, p.Name, AnnoSecurityAuditExempt),
+			ManualRunbookHint: fmt.Sprintf("Inspect Pod %s/%s securityContext/hostPath or annotate %s=true if intentionally authorized", p.Namespace, p.Name, kube.AnnoSecurityAuditExempt),
 		})
 	}
 }
@@ -418,9 +414,9 @@ func (g *runtimeSecurityDriftGuard) auditImageDigests(
 			continue
 		}
 
-		expectedMap := parseExpectedDigestAnno(kube.EffectiveAnno(ctx, p, AnnoExpectedImageDigest))
+		expectedMap := parseExpectedDigestAnno(kube.EffectiveAnno(ctx, p, kube.AnnoExpectedImageDigest))
 		policyName := cmp.Or(
-			strings.TrimSpace(kube.EffectiveAnno(ctx, p, AnnoImagePolicyRef)),
+			strings.TrimSpace(kube.EffectiveAnno(ctx, p, kube.AnnoImagePolicyRef)),
 			strings.TrimSpace(kube.EffectiveAnno(ctx, p, fluxImagePolicyAnno)),
 		)
 		var explicitPolicy *imagePolicyRef

@@ -51,11 +51,6 @@ const (
 
 	envRolloutRegressionPauseEnabled = "NODE_AUTOMATION_ROLLOUT_REGRESSION_PAUSE_ENABLED"
 
-	annoAutoPauseBadRollout        = "passiontech.dev/auto-pause-bad-rollout"
-	annoRolloutRegressionPausedRev = "passiontech.dev/rollout-regression-paused-rev"
-	annoRolloutRegressionPausedGen = "passiontech.dev/rollout-regression-paused-gen"
-	annoRolloutRegressionPausedTpl = "passiontech.dev/rollout-regression-paused-template"
-
 	rolloutRegressionMaxRSAge        = 15 * time.Minute
 	rolloutRegressionMinCrashRestart = int32(2)
 	rolloutRegressionHealCooldown    = 30 * time.Minute
@@ -164,7 +159,7 @@ func (c *rolloutRegressionCheck) run(ctx context.Context, sc *probefw.SweepConte
 
 		finding, ok := detectFreshRolloutRegression(dep, rsByDep[dep.UID], podsByRS, sc.Now)
 		if !ok {
-			if kube.EffectiveAnno(ctx, dep, annoRolloutRegressionPausedRev) == "" {
+			if kube.EffectiveAnno(ctx, dep, kube.AnnoRolloutRegressionPausedRev) == "" {
 				deps.RecordTargetHealthy(ctx, CheckNameRolloutRegressionBreaker, targetKey)
 			}
 			continue
@@ -444,7 +439,7 @@ func (c *rolloutRegressionCheck) shouldPauseDeployment(ctx context.Context, dep 
 	if isProtectedRolloutWorkload(dep) {
 		return false
 	}
-	optIn := strings.TrimSpace(kube.EffectiveAnno(ctx, dep, annoAutoPauseBadRollout))
+	optIn := strings.TrimSpace(kube.EffectiveAnno(ctx, dep, kube.AnnoAutoPauseBadRollout))
 	if strings.EqualFold(optIn, "false") {
 		return false
 	}
@@ -511,9 +506,9 @@ func (c *rolloutRegressionCheck) pauseDeployment(
 	patchDoc := map[string]any{
 		"metadata": map[string]any{
 			"annotations": map[string]any{
-				annoRolloutRegressionPausedRev: f.newestRS.revStr,
-				annoRolloutRegressionPausedGen: strconv.FormatInt(dep.Generation, 10),
-				annoRolloutRegressionPausedTpl: tplHash,
+				kube.AnnoRolloutRegressionPausedRev: f.newestRS.revStr,
+				kube.AnnoRolloutRegressionPausedGen: strconv.FormatInt(dep.Generation, 10),
+				kube.AnnoRolloutRegressionPausedTpl: tplHash,
 			},
 		},
 		"spec": map[string]any{
@@ -570,12 +565,12 @@ func (c *rolloutRegressionCheck) maybeAutoUnpause(
 	if isProtectedRolloutWorkload(dep) {
 		return
 	}
-	pausedRev := strings.TrimSpace(kube.EffectiveAnno(ctx, dep, annoRolloutRegressionPausedRev))
+	pausedRev := strings.TrimSpace(kube.EffectiveAnno(ctx, dep, kube.AnnoRolloutRegressionPausedRev))
 	if pausedRev == "" {
 		return
 	}
-	pausedGenStr := strings.TrimSpace(kube.EffectiveAnno(ctx, dep, annoRolloutRegressionPausedGen))
-	pausedTpl := strings.TrimSpace(kube.EffectiveAnno(ctx, dep, annoRolloutRegressionPausedTpl))
+	pausedGenStr := strings.TrimSpace(kube.EffectiveAnno(ctx, dep, kube.AnnoRolloutRegressionPausedGen))
+	pausedTpl := strings.TrimSpace(kube.EffectiveAnno(ctx, dep, kube.AnnoRolloutRegressionPausedTpl))
 	pausedGen, err := strconv.ParseInt(pausedGenStr, 10, 64)
 	if err != nil || pausedTpl == "" {
 		return
@@ -610,9 +605,9 @@ func (c *rolloutRegressionCheck) maybeAutoUnpause(
 	patchDoc := map[string]any{
 		"metadata": map[string]any{
 			"annotations": map[string]any{
-				annoRolloutRegressionPausedRev: nil,
-				annoRolloutRegressionPausedGen: nil,
-				annoRolloutRegressionPausedTpl: nil,
+				kube.AnnoRolloutRegressionPausedRev: nil,
+				kube.AnnoRolloutRegressionPausedGen: nil,
+				kube.AnnoRolloutRegressionPausedTpl: nil,
 			},
 		},
 		"spec": map[string]any{

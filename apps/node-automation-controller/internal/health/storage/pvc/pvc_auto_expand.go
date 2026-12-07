@@ -58,7 +58,6 @@ const (
 	annoPVCAutoExpand         = "passiontech.dev/pvc-auto-expand"
 	annoPVCAutoExpandBaseline = "passiontech.dev/pvc-auto-expand-baseline"
 	annoPVCAutoExpandMax      = "passiontech.dev/pvc-auto-expand-max"
-	annoPVCAutoExpandMaxSize  = "passiontech.dev/pvc-auto-expand-max-size"
 
 	pvcLowFreeEventReason      = "PVCLowFreeSpace"
 	pvcLowInodesEventReason    = "PVCLowFreeInodes"

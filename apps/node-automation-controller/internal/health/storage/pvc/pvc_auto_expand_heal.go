@@ -370,7 +370,7 @@ func pvcMaxAllowedQuantity(
 	pvc *corev1.PersistentVolumeClaim,
 	baseline resource.Quantity,
 ) (resource.Quantity, bool) {
-	for _, annoKey := range []string{annoPVCAutoExpandMaxSize, annoPVCAutoExpandMax} {
+	for _, annoKey := range []string{kube.AnnoPVCAutoExpandMaxSize, annoPVCAutoExpandMax} {
 		if raw := strings.TrimSpace(kube.EffectiveAnno(ctx, pvc, annoKey)); raw != "" {
 			q, err := resource.ParseQuantity(raw)
 			if err != nil || q.Value() <= 0 {

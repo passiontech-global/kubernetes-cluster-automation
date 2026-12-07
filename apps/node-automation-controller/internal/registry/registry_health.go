@@ -259,4 +259,12 @@ var healthRows = []shared.Module{
 	// Sprint 2 P05 standalone check — appended at end so existing check
 	// execution ordering stays byte-identical.
 	{Name: "flux-suspend-watchdog", Group: groupHealth, GateEnv: "NODE_AUTOMATION_FLUX_SUSPEND_WATCHDOG_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: gitops.CheckNameFluxSuspendWatchdog, New: gitops.NewFluxSuspendWatchdog}},
+	// Sprint 3 standalone checks — appended at end so existing check
+	// execution ordering stays byte-identical.
+	{Name: "stateful-quorum-maintenance-gate", Group: groupHealth, GateEnv: "NODE_AUTOMATION_STATEFUL_QUORUM_GATE_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: datastore.CheckNameStatefulQuorumGate, New: datastore.NewStatefulQuorumGate}},
+	{Name: "bgp-selector-posture-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_BGP_SELECTOR_POSTURE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: routing.CheckNameBGPSelectorPostureGuard, New: routing.NewBGPSelectorPostureGuard}},
+	{Name: "edge-ingress-differential-probe", Group: groupHealth, GateEnv: "NODE_AUTOMATION_EDGE_DIFFERENTIAL_PROBE_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: gateway.CheckNameEdgeDifferentialProbe, New: gateway.NewEdgeDifferentialProbe}},
+	{Name: "rollout-regression-breaker", Group: groupHealth, GateEnv: "NODE_AUTOMATION_ROLLOUT_REGRESSION_BREAKER_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: rollout.CheckNameRolloutRegressionBreaker, New: rollout.NewRolloutRegressionBreaker}},
+	{Name: "quota-pressure-gc", Group: groupHealth, GateEnv: "NODE_AUTOMATION_QUOTA_PRESSURE_GC_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: resources.CheckNameQuotaPressureGC, New: resources.NewQuotaPressureGC}},
+	{Name: "runtime-security-drift-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_RUNTIME_SECURITY_DRIFT_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: security.CheckNameRuntimeSecurityDriftGuard, New: security.NewRuntimeSecurityDriftGuard}},
 }

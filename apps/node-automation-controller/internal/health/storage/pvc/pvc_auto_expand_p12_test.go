@@ -14,6 +14,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -32,10 +33,10 @@ func TestPVCAutoExpandInodesUsedBurnRateMaxSizeAndPoolHeadroomVeto(t *testing.T)
 		t.Setenv("NODE_AUTOMATION_PVC_AUTO_EXPAND_HEAL_ENABLED", "true")
 		sc := makeExpandableSC("ceph-csi", true)
 		pvcInodes := makeBoundPVC("apps", "pvc-inodes-used", "ceph-csi", "4Gi", "4Gi", map[string]string{
-			annoPVCAutoExpandMaxSize: "5Gi",
+			kube.AnnoPVCAutoExpandMaxSize: "5Gi",
 		})
 		pvcBurn := makeBoundPVC("apps", "pvc-burn", "ceph-csi", "4Gi", "4Gi", map[string]string{
-			annoPVCAutoExpandMaxSize: "4Gi", // already at max-size cap -> must not expand
+			kube.AnnoPVCAutoExpandMaxSize: "4Gi", // already at max-size cap -> must not expand
 		})
 		cs := fake.NewSimpleClientset(sc, pvcInodes, pvcBurn)
 

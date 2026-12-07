@@ -300,8 +300,8 @@ func TestParseModulesFlag(t *testing.T) {
 }
 
 // Every runnable module registers exactly one runnable on the
-// manager — 33 runnable rows in the 184-row registry (33 + 151 health
-// CheckReg rows; the 151 contribute checks to the sweep roster, not
+// manager — 34 runnable rows in the 192-row registry (34 + 158 health
+// CheckReg rows; the 158 contribute checks to the sweep roster, not
 // runnables) — except the gate-skippers, which SetupModules hands
 // Deps.Disabled and which then skip mgr.Add entirely. Modules whose
 // flag only gates the tick body (csr-watcher approve mode,
@@ -318,8 +318,8 @@ func TestSetupModules(t *testing.T) {
 		if err := SetupModules(testDeps(m), Modules); err != nil {
 			t.Fatalf("SetupModules: %v", err)
 		}
-		if len(m.Added) != 33 {
-			t.Fatalf("registered %d runnables, want 33", len(m.Added))
+		if len(m.Added) != 34 {
+			t.Fatalf("registered %d runnables, want 34", len(m.Added))
 		}
 		for i, r := range m.Added {
 			if r == nil {
@@ -336,8 +336,8 @@ func TestSetupModules(t *testing.T) {
 		if err := SetupModules(testDeps(m), Modules); err != nil {
 			t.Fatalf("SetupModules: %v", err)
 		}
-		// 33 runnable rows minus the 19 gate-skippers = 14 runnables
-		// (the 151 CheckReg rows register nothing regardless).
+		// 34 runnable rows minus the 20 gate-skippers = 14 runnables
+		// (the 158 CheckReg rows register nothing regardless).
 		if len(m.Added) != 14 {
 			t.Fatalf("registered %d runnables, want 14", len(m.Added))
 		}

@@ -51,12 +51,6 @@ const (
 	StateSoaking   = "SOAKING"
 	StateComplete  = "COMPLETE"
 
-	// Annotations — local constants matching Sprint 3B kube/annos.go contract.
-	AnnoRebootOrchestratorLock = "passiontech.dev/reboot-orchestrator-lock"
-	AnnoRebootRequestNonce     = "passiontech.dev/reboot-request-nonce"
-	AnnoRebootRequestBootID    = "passiontech.dev/reboot-request-boot-id"
-	AnnoLastRebootOrchestrated = "passiontech.dev/last-reboot-orchestrated"
-
 	// Lease annotation keys storing durable orchestrator progress across restarts.
 	leaseAnnoState        = "passiontech.dev/reboot-state"
 	leaseAnnoStateSince   = "passiontech.dev/reboot-state-since"
@@ -355,7 +349,7 @@ func (o *Orchestrator) inCooldown(ctx context.Context, n *corev1.Node, now time.
 	if o.nodeCooldowns.CooledDown(n.Name, o.cfg.Cooldown, now) {
 		return true
 	}
-	if ts, ok := kube.AnnoTimeCtx(ctx, n, AnnoLastRebootOrchestrated); ok {
+	if ts, ok := kube.AnnoTimeCtx(ctx, n, kube.AnnoLastRebootOrchestrated); ok {
 		return now.Sub(ts) < o.cfg.Cooldown
 	}
 	return false
@@ -637,7 +631,7 @@ func (o *Orchestrator) cordonAndLockNode(ctx context.Context, node *corev1.Node,
 		return err
 	}
 	payload, err := kube.MergePatchAnnosWithFields(
-		map[string]any{AnnoRebootOrchestratorLock: string(lockVal)},
+		map[string]any{kube.AnnoRebootOrchestratorLock: string(lockVal)},
 		map[string]any{"spec": map[string]any{"unschedulable": true}},
 	)
 	if err != nil {
@@ -721,9 +715,9 @@ func (o *Orchestrator) driveActiveLease(
 			log.Info("ABORT reboot-orchestrator pre-reboot: safety gate tripped",
 				"node", targetName, "state", st, "reason", why)
 			_, _ = o.patchNodeAnnos(ctx, live, "reboot-orchestrator-abort-clear-lock", map[string]any{
-				AnnoRebootOrchestratorLock: nil,
-				AnnoRebootRequestNonce:     nil,
-				AnnoRebootRequestBootID:    nil,
+				kube.AnnoRebootOrchestratorLock: nil,
+				kube.AnnoRebootRequestNonce:     nil,
+				kube.AnnoRebootRequestBootID:    nil,
 			}, nil, now)
 			o.releaseLeaseBestEffort(ctx, log, lease, now)
 			return nil
@@ -733,7 +727,7 @@ func (o *Orchestrator) driveActiveLease(
 			if !o.cfg.AllowCP || !cpHealthy || cpCount < 3 {
 				log.Info("ABORT reboot-orchestrator: control-plane quorum/policy check failed", "node", targetName)
 				_, _ = o.patchNodeAnnos(ctx, live, "reboot-orchestrator-abort-cp", map[string]any{
-					AnnoRebootOrchestratorLock: nil,
+					kube.AnnoRebootOrchestratorLock: nil,
 				}, nil, now)
 				o.releaseLeaseBestEffort(ctx, log, lease, now)
 				return nil
@@ -883,9 +877,9 @@ func (o *Orchestrator) abortDrainTimeout(
 	})
 
 	if _, err := o.patchNodeAnnos(ctx, node, "reboot-orchestrator-abort-drain", map[string]any{
-		AnnoRebootOrchestratorLock: nil,
-		AnnoRebootRequestNonce:     nil,
-		AnnoRebootRequestBootID:    nil,
+		kube.AnnoRebootOrchestratorLock: nil,
+		kube.AnnoRebootRequestNonce:     nil,
+		kube.AnnoRebootRequestBootID:    nil,
 	}, nil, now); err != nil {
 		log.Error(err, "failed clearing reboot-orchestrator lock on drain abort", "node", node.Name)
 		metrics.IncError(o.queue)
@@ -911,8 +905,8 @@ func (o *Orchestrator) enterRebootingState(
 	}
 
 	executed, err := o.patchNodeAnnos(ctx, node, "reboot-orchestrator-stamp-nonce", map[string]any{
-		AnnoRebootRequestNonce:  nonce,
-		AnnoRebootRequestBootID: bootID,
+		kube.AnnoRebootRequestNonce:  nonce,
+		kube.AnnoRebootRequestBootID: bootID,
 	}, nil, now)
 	if err != nil {
 		return fmt.Errorf("stamp reboot request nonce on %s: %w", node.Name, err)
@@ -949,8 +943,8 @@ func (o *Orchestrator) runRebootingPass(
 		log.Info("reboot-orchestrator BootID changed + Ready=True -> SOAKING",
 			"node", node.Name, "prevBootID", recordedBootID, "newBootID", curBootID)
 		_, err := o.patchNodeAnnos(ctx, node, "reboot-orchestrator-clear-request-nonce", map[string]any{
-			AnnoRebootRequestNonce:  nil,
-			AnnoRebootRequestBootID: nil,
+			kube.AnnoRebootRequestNonce:  nil,
+			kube.AnnoRebootRequestBootID: nil,
 		}, nil, now)
 		if err != nil {
 			return fmt.Errorf("clear reboot request annotations on %s: %w", node.Name, err)
@@ -1002,10 +996,10 @@ func (o *Orchestrator) runRebootingPass(
 			Node:              node,
 		})
 		_, _ = o.patchNodeAnnos(ctx, node, "reboot-orchestrator-timeout-cleanup", map[string]any{
-			AnnoRebootOrchestratorLock: nil,
-			AnnoRebootRequestNonce:     nil,
-			AnnoRebootRequestBootID:    nil,
-			AnnoLastRebootOrchestrated: now.UTC().Format(time.RFC3339),
+			kube.AnnoRebootOrchestratorLock: nil,
+			kube.AnnoRebootRequestNonce:     nil,
+			kube.AnnoRebootRequestBootID:    nil,
+			kube.AnnoLastRebootOrchestrated: now.UTC().Format(time.RFC3339),
 		}, nil, now)
 		o.nodeCooldowns.Stamp(node.Name, now)
 		o.releaseLeaseBestEffort(ctx, log, lease, now)
@@ -1059,10 +1053,10 @@ func (o *Orchestrator) runSoakingPass(
 				Node:              node,
 			})
 			_, _ = o.patchNodeAnnos(ctx, node, "reboot-orchestrator-soak-abort", map[string]any{
-				AnnoRebootOrchestratorLock: nil,
-				AnnoRebootRequestNonce:     nil,
-				AnnoRebootRequestBootID:    nil,
-				AnnoLastRebootOrchestrated: now.UTC().Format(time.RFC3339),
+				kube.AnnoRebootOrchestratorLock: nil,
+				kube.AnnoRebootRequestNonce:     nil,
+				kube.AnnoRebootRequestBootID:    nil,
+				kube.AnnoLastRebootOrchestrated: now.UTC().Format(time.RFC3339),
 			}, nil, now)
 			o.nodeCooldowns.Stamp(node.Name, now)
 			o.releaseLeaseBestEffort(ctx, log, lease, now)
@@ -1098,10 +1092,10 @@ func (o *Orchestrator) runSoakingPass(
 	// SOAKING -> COMPLETE: uncordon, clear annotations, stamp cooldown, release Lease.
 	unschedulable := false
 	executed, perr := o.patchNodeAnnos(ctx, node, "reboot-orchestrator-complete-uncordon", map[string]any{
-		AnnoRebootOrchestratorLock: nil,
-		AnnoRebootRequestNonce:     nil,
-		AnnoRebootRequestBootID:    nil,
-		AnnoLastRebootOrchestrated: now.UTC().Format(time.RFC3339),
+		kube.AnnoRebootOrchestratorLock: nil,
+		kube.AnnoRebootRequestNonce:     nil,
+		kube.AnnoRebootRequestBootID:    nil,
+		kube.AnnoLastRebootOrchestrated: now.UTC().Format(time.RFC3339),
 	}, &unschedulable, now)
 	if perr != nil {
 		return fmt.Errorf("complete uncordon on %s: %w", node.Name, perr)

@@ -41,6 +41,8 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/node/nodelabeler"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/node/partitionevictor"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/node/pdbdeadlockwatchdog"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/node/rebootorchestrator"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/system/calicocontrollerspatcher"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/system/cftunnelproxywatchdog"
@@ -161,4 +163,17 @@ var moduleRows = []shared.Module{
 	{Name: "cilium-identity-auditor", Group: groupIntegration, GateEnv: "CILIUM_IDENTITY_AUDITOR_ENABLED", Setup: ciliumidentityauditor.Setup},
 	{Name: "cert-drift-auditor", Group: groupIntegration, GateEnv: "CERT_DRIFT_AUDITOR_ENABLED", DefaultOn: true, Setup: certdriftauditor.Setup},
 	{Name: "velero-backup-auditor", Group: groupIntegration, GateEnv: "VELERO_BACKUP_AUDITOR_ENABLED", DefaultOn: true, Setup: velerobackupauditor.Setup},
+	// Sprint 3 P13 node reboot orchestrator — appended at end of moduleRows so
+	// existing module boot ordering stays byte-identical.
+	{Name: "node-reboot-orchestrator", Group: groupNode, GateEnv: "NODE_REBOOT_ORCHESTRATOR_ENABLED", Setup: setupNodeRebootOrchestrator},
+}
+
+func setupNodeRebootOrchestrator(d shared.Deps) error {
+	if !d.Disabled {
+		rebootorchestrator.SetStatefulDrainSafeHook(func() bool {
+			safe, _ := heal.IsClusterStatefulDrainSafe()
+			return safe
+		})
+	}
+	return rebootorchestrator.Setup(d)
 }

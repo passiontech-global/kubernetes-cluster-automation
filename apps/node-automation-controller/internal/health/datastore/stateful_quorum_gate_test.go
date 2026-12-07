@@ -29,6 +29,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	internaltestutil "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
@@ -422,7 +423,7 @@ func TestStatefulQuorumGate24hStaleVetoEscalationAndOptOut(t *testing.T) {
 
 	// Opt-out annotation on the broken test DB clears the veto on recovery/immediate opt-out.
 	cnpgExempt := makeCNPGCluster("test-ns", "broken-db", 3, 1, "Failing over", nil, map[string]string{
-		AnnoStatefulQuorumGate: "ignore",
+		kube.AnnoStatefulQuorumGate: "ignore",
 	})
 	if _, err := dyn.Resource(k8smeta.GVRCNPGCluster).Namespace("test-ns").Update(context.Background(), cnpgExempt, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
