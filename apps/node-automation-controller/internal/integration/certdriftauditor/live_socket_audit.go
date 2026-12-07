@@ -223,7 +223,25 @@ func (a *certDriftAuditor) auditLiveSockets(ctx context.Context) error {
 	rolledWorkloads := map[string]bool{}
 	for i := range targets {
 		t := &targets[i]
-		if t.probeErr != nil || t.servedCert == nil || t.servedCert.SerialNumber == nil {
+		if t.probeErr != nil {
+			// H-16: transient live TLS probe error is "can't verify", not healthy —
+			// preserve liveDriftStreak and previously-emitted seenLiveDrift series.
+			prefix := t.svc.Namespace + "/" + t.svc.Name + "/"
+			if t.secret.name != "" {
+				seenStreaks[prefix+t.secret.name] = true
+			}
+			for _, sec := range t.secrets {
+				seenStreaks[prefix+sec.name] = true
+			}
+			for mk, lv := range a.seenLiveDrift.Last() {
+				if mk.namespace == t.svc.Namespace && mk.service == t.svc.Name {
+					seenStreaks[prefix+mk.secret] = true
+					a.seenLiveDrift.Emit(mk, lv...)
+				}
+			}
+			continue
+		}
+		if t.servedCert == nil || t.servedCert.SerialNumber == nil {
 			continue
 		}
 		servedSerial := t.servedCert.SerialNumber.Text(16)
@@ -304,9 +322,11 @@ func (a *certDriftAuditor) collectTLSSecretMeta(ctx context.Context) (map[secret
 			for i := range items {
 				m := &items[i]
 				key := secretMetricKey{m.Namespace, m.Name}
-				if cached, ok := a.lookupTLSSecretCache(key, m.UID, m.ResourceVersion); ok {
+				if entry, hit := a.lookupTLSSecretCacheEntry(key, m.UID, m.ResourceVersion); hit {
 					present[key] = true
-					out[key] = cached
+					if !entry.invalid {
+						out[key] = entry.meta
+					}
 					continue
 				}
 				s, getErr := a.cs.CoreV1().Secrets(m.Namespace).Get(ctx, m.Name, metav1.GetOptions{})
@@ -314,6 +334,10 @@ func (a *certDriftAuditor) collectTLSSecretMeta(ctx context.Context) (map[secret
 					if !apierrors.IsNotFound(getErr) && !apierrors.IsForbidden(getErr) {
 						metrics.IncError(a.queue)
 						log.Error(getErr, "tls secret get failed", "secret", m.Namespace+"/"+m.Name)
+						present[key] = true
+						if prev, ok := a.tlsMetaCache[key]; ok && !prev.invalid {
+							out[key] = prev.meta
+						}
 					}
 					continue
 				}
@@ -350,35 +374,50 @@ func (a *certDriftAuditor) collectTLSSecretMeta(ctx context.Context) (map[secret
 	return out, err
 }
 
-func (a *certDriftAuditor) lookupTLSSecretCache(key secretMetricKey, uid types.UID, rv string) (tlsSecretMeta, bool) {
+func (a *certDriftAuditor) lookupTLSSecretCacheEntry(key secretMetricKey, uid types.UID, rv string) (tlsSecretCacheEntry, bool) {
 	if uid == "" || rv == "" || a.tlsMetaCache == nil {
-		return tlsSecretMeta{}, false
+		return tlsSecretCacheEntry{}, false
 	}
 	entry, ok := a.tlsMetaCache[key]
 	if !ok || entry.uid != uid || entry.rv != rv {
-		return tlsSecretMeta{}, false
+		return tlsSecretCacheEntry{}, false
 	}
-	return entry.meta, true
+	return entry, true
+}
+
+func (a *certDriftAuditor) cacheTLSSecretEntry(key secretMetricKey, s *corev1.Secret, entry tlsSecretCacheEntry) {
+	if s.UID == "" || s.ResourceVersion == "" {
+		return
+	}
+	if a.tlsMetaCache == nil {
+		a.tlsMetaCache = map[secretMetricKey]tlsSecretCacheEntry{}
+	}
+	entry.uid = s.UID
+	entry.rv = s.ResourceVersion
+	a.tlsMetaCache[key] = entry
 }
 
 func (a *certDriftAuditor) extractTLSSecretMeta(log logr.Logger, s *corev1.Secret) (tlsSecretMeta, bool) {
 	key := secretMetricKey{s.Namespace, s.Name}
-	if cached, ok := a.lookupTLSSecretCache(key, s.UID, s.ResourceVersion); ok {
-		return cached, true
+	if entry, ok := a.lookupTLSSecretCacheEntry(key, s.UID, s.ResourceVersion); ok {
+		return entry.meta, !entry.invalid
 	}
 	block, _ := pem.Decode(s.Data["tls.crt"])
 	if block == nil {
 		log.Info("skip: tls secret carries no decodable tls.crt PEM",
 			"secret", s.Namespace+"/"+s.Name)
+		a.cacheTLSSecretEntry(key, s, tlsSecretCacheEntry{invalid: true})
 		return tlsSecretMeta{}, false
 	}
 	cert, err := x509.ParseCertificate(block.Bytes)
 	if err != nil {
 		log.Error(err, "tls.crt parse failed",
 			"secret", s.Namespace+"/"+s.Name)
+		a.cacheTLSSecretEntry(key, s, tlsSecretCacheEntry{invalid: true})
 		return tlsSecretMeta{}, false
 	}
 	if cert.SerialNumber == nil {
+		a.cacheTLSSecretEntry(key, s, tlsSecretCacheEntry{invalid: true})
 		return tlsSecretMeta{}, false
 	}
 	dnsName := ""
@@ -395,16 +434,7 @@ func (a *certDriftAuditor) extractTLSSecretMeta(log logr.Logger, s *corev1.Secre
 		ipNames:      certIPStrings(cert.IPAddresses),
 		commonName:   cert.Subject.CommonName,
 	}
-	if s.UID != "" && s.ResourceVersion != "" {
-		if a.tlsMetaCache == nil {
-			a.tlsMetaCache = map[secretMetricKey]tlsSecretCacheEntry{}
-		}
-		a.tlsMetaCache[key] = tlsSecretCacheEntry{
-			uid:  s.UID,
-			rv:   s.ResourceVersion,
-			meta: meta,
-		}
-	}
+	a.cacheTLSSecretEntry(key, s, tlsSecretCacheEntry{meta: meta})
 	return meta, true
 }
 

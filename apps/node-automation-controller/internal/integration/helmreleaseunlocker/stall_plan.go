@@ -43,6 +43,10 @@ type stallPlan struct {
 // wrong-target scale-down.
 func (u *helmReleaseUnlocker) deadlockPlan(ctx context.Context,
 	dep *appsv1.Deployment) (*stallPlan, string, error) {
+	if dep.Spec.Paused {
+		return nil, fmt.Sprintf("deployment %s/%s is paused — refusing scale-down",
+			dep.Namespace, dep.Name), nil
+	}
 	replicas := int(ptr.Deref(dep.Spec.Replicas, 1))
 	if replicas <= 1 {
 		return nil, fmt.Sprintf("deployment %s/%s has replicas=%d — no surge window to open",
@@ -305,23 +309,23 @@ func podBlockedByAffinity(p *corev1.Pod) bool {
 
 // requiredAntiAffinityMatches reports whether the OLD pod template's
 // requiredDuringSchedulingIgnoredDuringExecution anti-affinity has at
-// least one term whose selector matches the NEW pod labels — that is
-// what rejects the surge pod on every occupied node. A nil term
-// selector selects all pods (blocking by definition); preferred terms
-// never count.
+// least one node-scoped term (TopologyKey == corev1.LabelHostname)
+// whose selector matches the NEW pod labels — that is what rejects the
+// surge pod on every occupied node. Per Kubernetes PodAffinityTerm
+// semantics, a nil LabelSelector matches no pods; zone/region terms and
+// preferred terms never count.
 func requiredAntiAffinityMatches(tpl *corev1.PodTemplateSpec, newLabels map[string]string) bool {
 	aff := tpl.Spec.Affinity
 	if aff == nil || aff.PodAntiAffinity == nil {
 		return false
 	}
 	for _, term := range aff.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
-		sel := labels.Everything()
-		if term.LabelSelector != nil {
-			parsed, err := metav1.LabelSelectorAsSelector(term.LabelSelector)
-			if err != nil {
-				continue
-			}
-			sel = parsed
+		if term.TopologyKey != corev1.LabelHostname || term.LabelSelector == nil {
+			continue
+		}
+		sel, err := metav1.LabelSelectorAsSelector(term.LabelSelector)
+		if err != nil {
+			continue
 		}
 		if sel.Matches(labels.Set(newLabels)) {
 			return true

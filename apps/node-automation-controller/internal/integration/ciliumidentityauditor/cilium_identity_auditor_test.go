@@ -992,3 +992,46 @@ func TestH18TopLevelSecurityLabels(t *testing.T) {
 		t.Fatalf("topSecurityLabelKeys = %v, want k8s:pod(2) first", top)
 	}
 }
+
+func TestWave21CiliumWarmPodsAndLazyProfiler(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	defer metrics.CiliumActiveIdentities.Set(0)
+
+	// Warm SharedCensus with a Running pod on w1; then run Cilium auditor
+	// with a Reactor failing Pod LIST on `cs` to prove WarmPods() avoids
+	// any new apiserver Pod LIST.
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web-0"},
+		Spec:       corev1.PodSpec{NodeName: "w1"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	warmCS := fake.NewSimpleClientset(pod)
+	census := kube.NewSharedCensus(time.Minute)
+	if _, err := census.Pods(ctx, warmCS); err != nil {
+		t.Fatalf("warm census.Pods: %v", err)
+	}
+
+	var idListCalls int
+	dyn := testutil.NewDynamicClient(
+		ciliumIdentityLabeled("7001", map[string]string{"k8s:app": "web"}),
+		ciliumEndpoint("apps", "web-0", 7001),
+	)
+	dyn.PrependReactor("list", "ciliumidentities", func(clienttesting.Action) (bool, runtime.Object, error) {
+		idListCalls++
+		return false, nil, nil
+	})
+
+	csFailList := fake.NewSimpleClientset(readyNode("w1"))
+	csFailList.PrependReactor("list", "pods", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("should not list pods when WarmPods is warm")
+	})
+
+	a := newGCAuditor(csFailList, dyn, now)
+	a.census = census
+	if err := a.run(ctx); err != nil {
+		t.Fatalf("run with warm census failed: %v", err)
+	}
+	if idListCalls != 1 {
+		t.Fatalf("ciliumidentities list calls = %d, want 1 below %d threshold (no profiler re-pass)", idListCalls, ciliumActiveIdentityWarn)
+	}
+}

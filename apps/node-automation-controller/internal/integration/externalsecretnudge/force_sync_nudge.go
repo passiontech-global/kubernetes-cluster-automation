@@ -128,18 +128,18 @@ func (n *externalSecretNudge) nudge(ctx context.Context, recovered, anyReady boo
 		n.stormSince = time.Time{}
 	}
 
+	// Per-store 429 rate-limit anti-storm guard + short refreshInterval audit
+	// run BEFORE maybeHealConnect so Connect bounces never amplify a 429 storm (H-17).
+	rateLimitedStores := n.auditRateLimitsAndShortRefresh(ctx, list, now)
+
 	// externalsecret-storm-guard — connect auto-heal runs on every census, storm or not:
-	// a ClusterSecretStore down >=15m is itself a trigger.
-	n.maybeHealConnect(ctx, storm, now)
+	// a 1Password ClusterSecretStore down >=15m is itself a trigger.
+	n.maybeHealConnect(ctx, storm, list, rateLimitedStores, now)
 
 	// empty-key-audit — the empty-key audit runs on every census too: it reads
 	// Ready=True ESs only, so a storm (or a total store outage) must
 	// not blind it — the early returns below come after it.
 	n.auditEmptySecretKeys(ctx, list)
-
-	// Per-store 429 rate-limit anti-storm guard + short refreshInterval audit
-	// run on every census before storm / no-store-signal early returns.
-	rateLimitedStores := n.auditRateLimitsAndShortRefresh(ctx, list, now)
 
 	if storm {
 		log.Info("sweep done", "nudged", 0, "storm", true)

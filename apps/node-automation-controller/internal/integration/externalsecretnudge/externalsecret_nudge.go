@@ -289,6 +289,7 @@ func (n *externalSecretNudge) run(ctx context.Context) error {
 			uid:               s.GetUID(),
 			statusRateLimited: rtl,
 			statusReason:      rtlMsg,
+			isOnePassword:     storeIsOnePassword(s),
 		}
 	}
 	track := func(kind, ns, name string, isReady bool) {

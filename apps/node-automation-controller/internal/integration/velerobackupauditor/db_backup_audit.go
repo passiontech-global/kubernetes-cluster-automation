@@ -17,6 +17,7 @@ package velerobackupauditor
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -61,6 +62,9 @@ type dbBackupAudit struct {
 	// unhealthy reasons that apply (product postures, possibly
 	// several).
 	reasons func(backups []*unstructured.Unstructured, now time.Time) []string
+	// infrequent reports whether the subject's backup schedule is
+	// weekly/monthly/@every>36h, exempting it from the 36h stale check.
+	infrequent func(obj *unstructured.Unstructured) bool
 	// hasGood reports whether any backup in the history ever reached
 	// the product's good terminal state (state=Succeeded /
 	// phase=completed) — the zero-good-history half of the stale
@@ -136,7 +140,11 @@ func (a *veleroBackupAuditor) auditDBBackups(ctx context.Context,
 			continue
 		}
 		clusterBackups := byCluster[ns+"/"+cluster]
+		infreq := cfg.infrequent != nil && cfg.infrequent(obj)
 		reasons := cfg.reasons(clusterBackups, now)
+		if infreq {
+			reasons = slices.DeleteFunc(reasons, func(r string) bool { return r == "stale" })
+		}
 		// zero-backup-guard — same zero-backup blind spot as the
 		// Velero Schedule check: a subject older than 36h whose
 		// cluster produced ZERO backups is silently unprotected.
@@ -148,7 +156,7 @@ func (a *veleroBackupAuditor) auditDBBackups(ctx context.Context,
 				now.Sub(created.Time) > veleroMissingBackupMaxAge {
 				reasons = append(reasons, "missing")
 			}
-		} else if !cfg.hasGood(clusterBackups) {
+		} else if !infreq && !cfg.hasGood(clusterBackups) {
 			// selfheal-alert-coverage Schrödinger's-backup: backup
 			// objects EXIST but none ever reached the good terminal
 			// state — every attempt failed (or is wedged in

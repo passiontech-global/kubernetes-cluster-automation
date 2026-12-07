@@ -39,13 +39,20 @@ import (
 func cssObj(name, ready string) *unstructured.Unstructured {
 	return testutil.Unstructured(
 		k8smeta.GVRClusterSecretStoreV1.GroupVersion().WithKind("ClusterSecretStore"),
-		"", name, map[string]any{"status": map[string]any{
-			"conditions": []any{map[string]any{
-				"type":               "Ready",
-				"status":             ready,
-				"lastTransitionTime": time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
-			}},
-		}})
+		"", name, map[string]any{
+			"spec": map[string]any{
+				"provider": map[string]any{
+					"onepassword": map[string]any{},
+				},
+			},
+			"status": map[string]any{
+				"conditions": []any{map[string]any{
+					"type":               "Ready",
+					"status":             ready,
+					"lastTransitionTime": time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+				}},
+			},
+		})
 }
 
 func esObj(ns, name, ready string, failingFor time.Duration) *unstructured.Unstructured {

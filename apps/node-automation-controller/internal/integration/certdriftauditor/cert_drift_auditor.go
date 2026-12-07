@@ -161,9 +161,10 @@ type webhookEntry struct {
 }
 
 type tlsSecretCacheEntry struct {
-	uid  types.UID
-	rv   string
-	meta tlsSecretMeta
+	uid     types.UID
+	rv      string
+	meta    tlsSecretMeta
+	invalid bool
 }
 
 type certDriftAuditor struct {
@@ -267,9 +268,9 @@ type certDriftAuditor struct {
 	liveRunMWC           []admissionv1.MutatingWebhookConfiguration
 	liveRunVWC           []admissionv1.ValidatingWebhookConfiguration
 	liveRunWebhooksSet   bool
-	liveRunCRDRefs       map[string]int32
+	liveRunCRDRefs       map[string][]int32
 	liveRunCRDRefsSet    bool
-	liveRunAPISvcRefs    map[string]int32
+	liveRunAPISvcRefs    map[string][]int32
 	liveRunAPISvcRefsSet bool
 
 	// Shared short-TTL cluster census across periodic modules (nil falls
@@ -289,10 +290,10 @@ func (a *certDriftAuditor) cachedWebhookConfigs() (
 	return a.liveRunMWC, a.liveRunVWC, a.liveRunWebhooksSet
 }
 
-func (a *certDriftAuditor) cachedCRDRefs() map[string]int32        { return a.liveRunCRDRefs }
-func (a *certDriftAuditor) crdRefsCached() bool                    { return a.liveRunCRDRefsSet }
-func (a *certDriftAuditor) cachedAPIServiceRefs() map[string]int32 { return a.liveRunAPISvcRefs }
-func (a *certDriftAuditor) apiSvcRefsCached() bool                 { return a.liveRunAPISvcRefsSet }
+func (a *certDriftAuditor) cachedCRDRefs() map[string][]int32        { return a.liveRunCRDRefs }
+func (a *certDriftAuditor) crdRefsCached() bool                      { return a.liveRunCRDRefsSet }
+func (a *certDriftAuditor) cachedAPIServiceRefs() map[string][]int32 { return a.liveRunAPISvcRefs }
+func (a *certDriftAuditor) apiSvcRefsCached() bool                   { return a.liveRunAPISvcRefsSet }
 
 // beginLiveRun clears the per-run read-sharing cache. Called once at
 // the top of run() so a failed sweep cannot leak a previous sweep's

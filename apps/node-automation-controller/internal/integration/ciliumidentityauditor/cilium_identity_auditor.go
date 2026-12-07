@@ -178,12 +178,12 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 	log := logf.FromContext(ctx)
 	now := a.now.Now()
 
-	// Stream CiliumIdentity pages via ListEach: only totalIDs, the
-	// streaming security-label profiler, and flat (created, uid, selfHeal)
-	// metadata for non-reserved identities are retained, avoiding
-	// PartialObjectMetadata / map clones for up to 65k identities (R7b).
+	// Stream CiliumIdentity pages via ListEach: only totalIDs and flat
+	// (created, uid, selfHeal) metadata for non-reserved identities are retained
+	// on pass 1. When totalIDs > ciliumActiveIdentityWarn, a targeted streaming
+	// second pass populates securityLabelProfiler so top-3 is exact while healthy
+	// sweeps skip profiler hashing/allocations entirely (Wave 2.1).
 	var totalIDs int
-	var profiler securityLabelProfiler
 	idMeta := map[string]identitySummary{}
 	err := kube.ListEach(ctx,
 		metav1.ListOptions{Limit: kube.DefaultListPageSize},
@@ -192,7 +192,6 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 			for i := range page {
 				id := &page[i]
 				totalIDs++
-				profiler.observe(id)
 				if reservedIdentity(id) {
 					continue
 				}
@@ -207,22 +206,26 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list ciliumidentities: %w", err) // wrapper IncErrors — a returned error must not count itself
 	}
-	// Table occupancy gauge — the last-successful-list reading
-	// stays when a list fails (a failed sweep returns before this
-	// point, so the series mirrors real observed state, never a
-	// fabricated zero). Past the warn threshold the count alone is
-	// insufficient signal — profile security-label cardinality and
-	// name the keys minting identities (each distinct label SET is
-	// one identity; the top keys are the workload attributes
-	// inflating the table).
 	metrics.CiliumActiveIdentities.Set(float64(totalIDs))
 	if totalIDs > ciliumActiveIdentityWarn {
-		log.Info("CiliumIdentity count above warn threshold — top "+
-			"security-label keys by distinct values",
-			"total", totalIDs, "threshold", ciliumActiveIdentityWarn,
-			"topLabelKeys", profiler.top(3))
+		var profiler securityLabelProfiler
+		if perr := kube.ListEach(ctx,
+			metav1.ListOptions{Limit: kube.DefaultListPageSize},
+			kube.DynamicPage(a.dyn.Resource(ciliumIdentityGVR)),
+			func(page []unstructured.Unstructured) error {
+				for i := range page {
+					profiler.observe(&page[i])
+				}
+				return nil
+			}); perr != nil {
+			log.V(1).Info("cilium identity label profiler re-pass failed", "error", perr)
+		} else {
+			log.Info("CiliumIdentity count above warn threshold — top "+
+				"security-label keys by distinct values",
+				"total", totalIDs, "threshold", ciliumActiveIdentityWarn,
+				"topLabelKeys", profiler.top(3))
+		}
 	}
-	profiler = securityLabelProfiler{}
 
 	used := map[string]struct{}{}
 
@@ -246,11 +249,7 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 	// direction anyway (it can only delay a delete, never cause
 	// one). Fake clientsets ignore the field selector — harmless:
 	// fixtures carry no terminal pods with the annotation.
-	if a.census != nil {
-		pods, err := a.census.Pods(ctx, a.cs)
-		if err != nil {
-			return fmt.Errorf("list pods: %w", err)
-		}
+	if pods, warm := a.census.WarmPods(); warm {
 		for i := range pods {
 			p := &pods[i]
 			if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {

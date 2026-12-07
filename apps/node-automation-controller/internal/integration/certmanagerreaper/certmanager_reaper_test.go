@@ -9,11 +9,13 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	kfake "k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -928,4 +930,70 @@ func TestCertManagerReaperCachesChallengesPerNamespace(t *testing.T) {
 	if challengeLists != 1 {
 		t.Fatalf("challenges listed %d times for two certs in same namespace, want 1", challengeLists)
 	}
+}
+
+func TestM21M22CertManagerReaperShortLivedResetAndMaintenanceHold(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("M21_short_lived_cert_budget_clears_after_clean_renewal", func(t *testing.T) {
+		// Short-lived 7d cert always has notAfter < now + 14d; once it renews
+		// Ready=True with status.notBefore > st.last, its exhausted 3-reset
+		// budget must clear.
+		cert := cmrCert("apps", "short-tls", "True", now.Add(5*24*time.Hour).UTC().Format(time.RFC3339))
+		_ = unstructured.SetNestedField(cert.Object, now.Add(-10*time.Minute).UTC().Format(time.RFC3339), "status", "notBefore")
+		_ = unstructured.SetNestedField(cert.Object, now.Add(7*24*time.Hour).UTC().Format(time.RFC3339), "status", "notAfter")
+
+		r := &certManagerReaper{
+			dyn:   testutil.NewDynamicClient(cert),
+			queue: "certmanager-reaper",
+			now:   shared.NewClock(func() time.Time { return now }),
+			resets: map[string]*certReset{
+				"apps/short-tls": {total: 3, last: now.Add(-time.Hour)},
+			},
+		}
+		if !certIssuedAfterReset(cert, r.resets["apps/short-tls"]) {
+			t.Fatal("certIssuedAfterReset = false, want true when notBefore > st.last")
+		}
+		if err := r.run(ctx); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if _, exists := r.resets["apps/short-tls"]; exists {
+			t.Fatal("short-lived cert reset budget was NOT cleared after clean renewal")
+		}
+	})
+
+	t.Run("M22_cluster_wide_maintenance_holds_stuck_order_delete", func(t *testing.T) {
+		cert := cmrCert("apps", "site-tls", "False", "")
+		order := testutil.Unstructured(orderGVR.GroupVersion().WithKind("Order"), "apps", "site-tls-1", map[string]any{
+			"status": map[string]any{"state": "pending"},
+		})
+		order.SetOwnerReferences([]metav1.OwnerReference{{Kind: "CertificateRequest", Name: "site-tls-1"}})
+		order.SetCreationTimestamp(metav1.NewTime(now.Add(-2 * time.Hour)))
+		cr := testutil.Unstructured(certificateRequestGVR.GroupVersion().WithKind("CertificateRequest"), "apps", "site-tls-1", nil)
+		cr.SetOwnerReferences([]metav1.OwnerReference{{Kind: "Certificate", Name: "site-tls"}})
+
+		dyn := testutil.NewDynamicClient(cert, cr, order)
+		// Cluster-wide kured lock (valid JSON with empty nodeID -> unscoped ClusterWide hold).
+		kuredDS := &appsv1.DaemonSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:   "kube-system",
+				Name:        "kured",
+				Annotations: map[string]string{"weave.works/kured-node-lock": `{}`},
+			},
+		}
+		cs := kfake.NewSimpleClientset(kuredDS)
+		r := &certManagerReaper{
+			cs:     cs,
+			dyn:    dyn,
+			queue:  "certmanager-reaper",
+			now:    shared.NewClock(func() time.Time { return now }),
+			resets: map[string]*certReset{},
+		}
+		if err := r.run(ctx); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if _, err := dyn.Resource(orderGVR).Namespace("apps").Get(ctx, "site-tls-1", metav1.GetOptions{}); err != nil {
+			t.Fatalf("stuck Order was deleted despite active cluster-wide maintenance: %v", err)
+		}
+	})
 }

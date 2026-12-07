@@ -39,6 +39,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -120,6 +121,7 @@ type certManagerReaper struct {
 	// issuerBlockedCache: per-run Issuer/ClusterIssuer readiness and ACME
 	// 429/rateLimited verdict memo keyed by "<kind>/<ns>/<name>".
 	issuerBlockedCache map[string]issuerBrakeVerdict
+	verdict            *maintenance.Verdict
 }
 
 // crListResult is the cached outcome of one namespace's CR List.
@@ -148,6 +150,7 @@ func Setup(d shared.Deps) error {
 		r := &certManagerReaper{
 			cs:                  cs,
 			dyn:                 dyn,
+			verdict:             d.Maintenance,
 			queue:               d.Name,
 			resets:              map[string]*certReset{},
 			issuerBrakeDisabled: !cfg.issuerBrakeEnabled,
@@ -214,7 +217,8 @@ func (r *certManagerReaper) run(ctx context.Context) error {
 		// the annotation.
 		_, tracked := r.resets[key]
 		hasAnno := cert.GetAnnotations()[acmeResetsAnno] != ""
-		if !needsReap && !certExpiringSoon(cert, now) && certReady(cert) &&
+		issuedFresh := certReady(cert) && certIssuedAfterReset(cert, r.resets[key])
+		if ((!needsReap && !certExpiringSoon(cert, now) && certReady(cert)) || issuedFresh) &&
 			(tracked || hasAnno) {
 			delete(r.resets, key)
 			if hasAnno {

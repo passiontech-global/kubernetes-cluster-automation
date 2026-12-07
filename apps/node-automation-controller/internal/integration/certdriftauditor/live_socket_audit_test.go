@@ -1374,17 +1374,17 @@ func TestAddMutatingWebhookRefs(t *testing.T) {
 	cases := []struct {
 		name string
 		ws   []admissionv1.MutatingWebhook
-		want map[string]int32
+		want map[string][]int32
 	}{
 		{
 			name: "nil_webhooks",
 			ws:   nil,
-			want: map[string]int32{},
+			want: map[string][]int32{},
 		},
 		{
 			name: "empty_webhooks",
 			ws:   []admissionv1.MutatingWebhook{},
-			want: map[string]int32{},
+			want: map[string][]int32{},
 		},
 		{
 			name: "url_only_ignored",
@@ -1392,7 +1392,7 @@ func TestAddMutatingWebhookRefs(t *testing.T) {
 				Name:         "ext.webhook.io",
 				ClientConfig: admissionv1.WebhookClientConfig{URL: strPtr("https://ext.example/mutate")},
 			}},
-			want: map[string]int32{},
+			want: map[string][]int32{},
 		},
 		{
 			name: "service_with_port_and_path",
@@ -1404,10 +1404,10 @@ func TestAddMutatingWebhookRefs(t *testing.T) {
 					},
 				},
 			}},
-			want: map[string]int32{"apps/wh-svc": 8443},
+			want: map[string][]int32{"apps/wh-svc": {8443}},
 		},
 		{
-			name: "service_nil_port_stores_zero",
+			name: "service_nil_port_defaults_to_443",
 			ws: []admissionv1.MutatingWebhook{{
 				Name: "nilport.webhook.io",
 				ClientConfig: admissionv1.WebhookClientConfig{
@@ -1416,7 +1416,7 @@ func TestAddMutatingWebhookRefs(t *testing.T) {
 					},
 				},
 			}},
-			want: map[string]int32{"apps/wh-svc": 0},
+			want: map[string][]int32{"apps/wh-svc": {443}},
 		},
 		{
 			name: "empty_namespace_or_name_skipped",
@@ -1434,10 +1434,10 @@ func TestAddMutatingWebhookRefs(t *testing.T) {
 					},
 				},
 			},
-			want: map[string]int32{},
+			want: map[string][]int32{},
 		},
 		{
-			name: "dedup_zero_upgraded_by_nonzero_port",
+			name: "shared_service_retains_nil_443_and_secondary_ports",
 			ws: []admissionv1.MutatingWebhook{
 				{
 					Name: "first.webhook.io",
@@ -1452,10 +1452,10 @@ func TestAddMutatingWebhookRefs(t *testing.T) {
 					},
 				},
 			},
-			want: map[string]int32{"apps/wh": 9443},
+			want: map[string][]int32{"apps/wh": {443, 9443}},
 		},
 		{
-			name: "dedup_nonzero_preserved_over_nil_and_later_nonzero",
+			name: "shared_service_dedupes_identical_and_preserves_distinct_ports",
 			ws: []admissionv1.MutatingWebhook{
 				{
 					Name: "first.webhook.io",
@@ -1475,8 +1475,14 @@ func TestAddMutatingWebhookRefs(t *testing.T) {
 						Service: &admissionv1.ServiceReference{Namespace: "apps", Name: "wh", Port: portPtr(9443)},
 					},
 				},
+				{
+					Name: "dup.webhook.io",
+					ClientConfig: admissionv1.WebhookClientConfig{
+						Service: &admissionv1.ServiceReference{Namespace: "apps", Name: "wh", Port: portPtr(8443)},
+					},
+				},
 			},
-			want: map[string]int32{"apps/wh": 8443},
+			want: map[string][]int32{"apps/wh": {8443, 443, 9443}},
 		},
 		{
 			name: "multiple_services_mixed_url_and_service",
@@ -1498,13 +1504,13 @@ func TestAddMutatingWebhookRefs(t *testing.T) {
 					},
 				},
 			},
-			want: map[string]int32{"ns1/s1": 443, "ns2/s2": 0},
+			want: map[string][]int32{"ns1/s1": {443}, "ns2/s2": {443}},
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			refs := map[string]int32{}
+			refs := map[string][]int32{}
 			addMutatingWebhookRefs(refs, tc.ws)
 			if !reflect.DeepEqual(refs, tc.want) {
 				t.Fatalf("refs = %v, want %v", refs, tc.want)

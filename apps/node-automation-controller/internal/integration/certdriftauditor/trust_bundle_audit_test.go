@@ -292,3 +292,56 @@ func TestAuditTrustBundlesConcatenatesWithoutTrailingNewline(t *testing.T) {
 		})
 	}
 }
+
+func TestM30M31LinkerdIntermediateChainAndTLSCrtBundleExpiry(t *testing.T) {
+	defer metrics.TrustBundleDaysToExpiry.Reset()
+	rootKey, rootCert, rootPEM := chainCA(t, "trust-root", []byte{1, 2, 3, 4})
+	interKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(42),
+		Subject:               pkix.Name{CommonName: "intermediate-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		SubjectKeyId:          []byte{9, 9, 9},
+	}
+	interDER, err := x509.CreateCertificate(rand.Reader, interTmpl, rootCert, &interKey.PublicKey, rootKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interCert, err := x509.ParseCertificate(interDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: interDER})
+	leafPEM := chainIssue(t, interCert, interKey, "issuer-leaf", nil)
+	issuerBundle := append(append([]byte{}, leafPEM...), interPEM...)
+
+	if skew, checked := verifyLinkerdIssuerChain(rootPEM, issuerBundle); !checked || skew {
+		t.Fatalf("verifyLinkerdIssuerChain 3-tier = (skew=%v, checked=%v), want (false, true)", skew, checked)
+	}
+
+	// M-30: tls.crt expiring in 2d behind a 10y ca.crt must surface 2d.
+	metrics.TrustBundleDaysToExpiry.Reset()
+	now := time.Now()
+	sec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: kube.LinkerdNS, Name: linkerdIssuerSecret},
+		Data: map[string][]byte{
+			"tls.crt": makeCertPEM(t, now.Add(2*24*time.Hour)),
+			"ca.crt":  makeCertPEM(t, now.Add(3650*24*time.Hour)),
+		},
+	}
+	a := newCertDriftAuditor(fake.NewSimpleClientset(sec), cdaDyn(), now)
+	if err := a.auditTrustBundles(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := promtestutil.ToFloat64(metrics.TrustBundleDaysToExpiry.WithLabelValues(kube.LinkerdNS, linkerdIssuerSecret))
+	if got < 1.9 || got > 2.1 {
+		t.Fatalf("TrustBundleDaysToExpiry with tls.crt+ca.crt = %v, want ~2", got)
+	}
+}

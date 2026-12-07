@@ -251,3 +251,27 @@ func TestM23HealImmutableJobsMultiErrorDoesNotOverwriteJobName(t *testing.T) {
 		t.Fatal("immutable second-job was not deleted")
 	}
 }
+
+func TestM25ImmutableJobIgnoresImmutabilityOnDifferentSegment(t *testing.T) {
+	now := time.Now()
+	msg := `Service "apps/api" is invalid: spec.clusterIP: field is immutable; Job.batch "apps/migrate-1" is invalid: deadline exceeded`
+	ks := testutil.Unstructured(fluxKustomizationGVR.GroupVersion().WithKind("Kustomization"), "apps", "web", map[string]any{
+		"status": map[string]any{
+			"conditions": []any{map[string]any{
+				"type":               "Ready",
+				"status":             "False",
+				"message":            msg,
+				"lastTransitionTime": now.Add(-20 * time.Minute).UTC().Format(time.RFC3339),
+			}},
+		},
+	})
+	job := plainFailedJob("apps", "migrate-1")
+	cs := kfake.NewSimpleClientset(job)
+	u := newUnlocker(cs, newDynFake(ks), 0, "")
+	if err := u.run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !jobExists(t, cs, "apps", "migrate-1") {
+		t.Fatal("non-immutable Job was deleted because a different resource reported field is immutable")
+	}
+}

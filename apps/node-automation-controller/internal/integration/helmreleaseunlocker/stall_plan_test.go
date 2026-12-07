@@ -96,21 +96,36 @@ func TestRequiredAntiAffinityMatches(t *testing.T) {
 		{"nil affinity never blocks", &corev1.PodTemplateSpec{}, false},
 		{"nil anti-affinity never blocks", &corev1.PodTemplateSpec{
 			Spec: corev1.PodSpec{Affinity: &corev1.Affinity{}}}, false},
-		{"nil term selector selects all pods — blocking by definition",
-			tplWithAntiAffinity(corev1.PodAffinityTerm{}), true},
+		{"nil term selector matches no pods per Kubernetes semantics",
+			tplWithAntiAffinity(corev1.PodAffinityTerm{TopologyKey: corev1.LabelHostname}), false},
+		{"zone topology anti-affinity does not trigger node pigeonhole",
+			tplWithAntiAffinity(corev1.PodAffinityTerm{
+				LabelSelector: &matching,
+				TopologyKey:   "topology.kubernetes.io/zone",
+			}), false},
 		{"selector matching the new labels is the deadlock",
-			tplWithAntiAffinity(corev1.PodAffinityTerm{LabelSelector: &matching}), true},
+			tplWithAntiAffinity(corev1.PodAffinityTerm{
+				LabelSelector: &matching,
+				TopologyKey:   corev1.LabelHostname,
+			}), true},
 		{"selector against other labels is no deadlock",
-			tplWithAntiAffinity(corev1.PodAffinityTerm{LabelSelector: &other}), false},
+			tplWithAntiAffinity(corev1.PodAffinityTerm{
+				LabelSelector: &other,
+				TopologyKey:   corev1.LabelHostname,
+			}), false},
 		{"an unparseable selector is skipped, not counted",
-			tplWithAntiAffinity(corev1.PodAffinityTerm{LabelSelector: &invalid}), false},
+			tplWithAntiAffinity(corev1.PodAffinityTerm{
+				LabelSelector: &invalid,
+				TopologyKey:   corev1.LabelHostname,
+			}), false},
 		{"preferred terms never count", &corev1.PodTemplateSpec{
 			Spec: corev1.PodSpec{Affinity: &corev1.Affinity{
 				PodAntiAffinity: &corev1.PodAntiAffinity{
 					PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{{
 						Weight: 100,
 						PodAffinityTerm: corev1.PodAffinityTerm{
-							LabelSelector: &matching}},
+							LabelSelector: &matching,
+							TopologyKey:   corev1.LabelHostname}},
 					}}}}}, false},
 	}
 	for _, tc := range cases {

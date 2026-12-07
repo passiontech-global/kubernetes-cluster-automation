@@ -51,11 +51,11 @@ func (a *veleroBackupAuditor) auditInFlightTransfers(ctx context.Context,
 	// sweep's single streaming Backup read already collected ---
 	for _, b := range stuckBackups {
 		phase, _ := k8smeta.NestedString(b.Object, "status", "phase")
-		if phase != "InProgress" && phase != "Deleting" {
+		if veleroStuckPhases[phase] != "stuck" {
 			continue
 		}
 		since := inFlightSince(b)
-		if now.Sub(since) <= veleroStuckMaxAge {
+		if since.IsZero() || now.Sub(since) <= veleroStuckMaxAge {
 			continue
 		}
 		k := pausedKey{b.GetNamespace(), b.GetName()}
@@ -116,7 +116,7 @@ func (a *veleroBackupAuditor) auditWedgedTransferKind(ctx context.Context,
 				continue
 			}
 			since := inFlightSince(obj)
-			if now.Sub(since) <= veleroStuckMaxAge {
+			if since.IsZero() || now.Sub(since) <= veleroStuckMaxAge {
 				continue
 			}
 			ns, name := obj.GetNamespace(), obj.GetName()
@@ -209,7 +209,8 @@ func (a *veleroBackupAuditor) auditDataMovement(ctx context.Context) error {
 				if !dataMovementStuckPhases[phase] {
 					continue
 				}
-				if now.Sub(inFlightSince(u)) <= veleroStuckMaxAge {
+				since := inFlightSince(u)
+				if since.IsZero() || now.Sub(since) <= veleroStuckMaxAge {
 					continue
 				}
 				k := kind + "/" + u.GetNamespace() + "/" + u.GetName()
@@ -450,12 +451,18 @@ func (a *veleroBackupAuditor) pvbAgentPod(ctx context.Context,
 	// server pod to cleanWedgedTransfer's bounce — deleting it
 	// would abort every backup in flight.
 	for i := range pods {
-		if pods[i].Spec.NodeName != node {
+		p := &pods[i]
+		if p.Spec.NodeName != node {
 			continue
 		}
-		if pods[i].Labels["name"] == "node-agent" ||
-			strings.Contains(pods[i].Name, "node-agent") {
-			return &pods[i], nil
+		if p.DeletionTimestamp != nil ||
+			p.Status.Phase == corev1.PodFailed ||
+			p.Status.Phase == corev1.PodSucceeded {
+			continue
+		}
+		if p.Labels["name"] == "node-agent" ||
+			strings.Contains(p.Name, "node-agent") {
+			return p, nil
 		}
 	}
 	return nil, nil

@@ -272,7 +272,7 @@ func (u *helmReleaseUnlocker) unwedgeDue(ctx context.Context,
 		acted, err := u.unwedgeAct(ctx, gvr, hr, dep, plan, jobCache, now)
 		newStamp, hasNewStamp := u.stall.unwedged.Last(key)
 		rsScaled := hasNewStamp && (!hadPrevStamp || !newStamp.Equal(prevStamp))
-		if err == nil || rsScaled {
+		if acted || rsScaled {
 			att.count++
 			att.last = now
 		}

@@ -3,6 +3,7 @@ package certdriftauditor
 import (
 	"context"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"strings"
@@ -317,7 +318,7 @@ func TestM20WildcardSANDoesNotOverwriteServiceSNI(t *testing.T) {
 	}
 	targets := buildProbeTargets(
 		&svc,
-		map[string]int32{},
+		map[string][]int32{},
 		secrets,
 		map[string]*corev1.Pod{"apps/api-0": pod},
 		map[string][]*corev1.Pod{"apps": {pod}},
@@ -379,8 +380,8 @@ func TestR2bAndR14CertDriftSharedAPIServiceAndMetadataSecretCache(t *testing.T) 
 	if err != nil {
 		t.Fatalf("collectReferencedTLSServices: %v", err)
 	}
-	if refs["apps/demo-api"] != 443 {
-		t.Fatalf("apps/demo-api ref port = %d, want 443", refs["apps/demo-api"])
+	if len(refs["apps/demo-api"]) != 1 || refs["apps/demo-api"][0] != 443 {
+		t.Fatalf("apps/demo-api ref ports = %v, want [443]", refs["apps/demo-api"])
 	}
 	apiListCount := 0
 	for _, act := range dyn.Actions() {
@@ -444,4 +445,159 @@ func TestL11DistinctLiveDriftEventNamesPerSecretAndCancelledContext(t *testing.T
 	if called {
 		t.Fatal("runProbePool must not invoke prober after ctx cancellation")
 	}
+}
+
+func TestH15H16M32AndWave21CertDriftFixes(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("H15_transient_secret_get_error_preserves_cache_and_metric", func(t *testing.T) {
+		defer metrics.TLSSecretDaysToExpiry.Reset()
+		metrics.TLSSecretDaysToExpiry.Reset()
+		sec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web-tls", UID: "uid-1", ResourceVersion: "1"},
+			Type:       corev1.SecretTypeTLS,
+			Data:       map[string][]byte{"tls.crt": makeCertPEM(t, now.Add(5*24*time.Hour))},
+		}
+		cs := fake.NewSimpleClientset(sec)
+		a := newCertDriftAuditor(cs, cdaDyn(), now)
+		if err := a.auditTLSSecrets(ctx); err != nil {
+			t.Fatalf("sweep 1: %v", err)
+		}
+		// Bump RV so sweep 2 attempts Secrets.Get and fails transiently.
+		sec2 := sec.DeepCopy()
+		sec2.ResourceVersion = "2"
+		cs2 := fake.NewSimpleClientset(sec2)
+		cs2.PrependReactor("get", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("apiserver timeout")
+		})
+		a.cs = cs2
+		a.beginLiveRun()
+		if err := a.auditTLSSecrets(ctx); err != nil {
+			t.Fatalf("sweep 2: %v", err)
+		}
+		if got := promtestutil.ToFloat64(metrics.TLSSecretDaysToExpiry.WithLabelValues("apps", "web-tls")); got < 4.9 || got > 5.1 {
+			t.Fatalf("TLSSecretDaysToExpiry dropped on transient Get error: got %v", got)
+		}
+		if _, ok := a.tlsMetaCache[secretMetricKey{namespace: "apps", name: "web-tls"}]; !ok {
+			t.Fatal("tlsMetaCache evicted previous metadata on transient Get error")
+		}
+	})
+
+	t.Run("H16_live_probe_error_preserves_drift_streak", func(t *testing.T) {
+		defer metrics.TLSLiveSocketDrift.Reset()
+		metrics.TLSLiveSocketDrift.Reset()
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "api"},
+			Spec: corev1.ServiceSpec{
+				Selector: map[string]string{"app": "api"},
+				Ports:    []corev1.ServicePort{{Name: "https", Port: 443, TargetPort: intstr.FromInt32(8443)}},
+			},
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "api-0", Labels: map[string]string{"app": "api"}},
+			Spec: corev1.PodSpec{
+				Volumes: []corev1.Volume{{Name: "tls", VolumeSource: corev1.VolumeSource{
+					Secret: &corev1.SecretVolumeSource{SecretName: "api-tls"},
+				}}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.10", Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+		}
+		sec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "api-tls"},
+			Type:       corev1.SecretTypeTLS,
+			Data:       map[string][]byte{"tls.crt": makeCertPEM(t, now.Add(20*24*time.Hour))},
+		}
+		a := newCertDriftAuditor(fake.NewSimpleClientset(svc, pod, sec), cdaDyn(), now)
+		a.now = shared.NewClock(func() time.Time { return now })
+		blk, _ := pem.Decode(makeCertPEM(t, now.Add(2*24*time.Hour)))
+		driftedCert, err := x509.ParseCertificate(blk.Bytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.prober = func(context.Context, string, string) (*x509.Certificate, error) { return driftedCert, nil }
+		a.beginLiveRun()
+		_ = a.auditTLSSecrets(ctx)
+		if err := a.auditLiveSockets(ctx); err != nil {
+			t.Fatalf("sweep 1: %v", err)
+		}
+		key := "apps/api/api-tls"
+		if a.liveDriftStreak.Count(key) != 1 {
+			t.Fatalf("streak after sweep 1 = %d, want 1", a.liveDriftStreak.Count(key))
+		}
+		// Transient probe timeout must preserve streak=1 rather than resetting it.
+		a.prober = func(context.Context, string, string) (*x509.Certificate, error) {
+			return nil, errors.New("dial timeout")
+		}
+		a.beginLiveRun()
+		_ = a.auditTLSSecrets(ctx)
+		if err := a.auditLiveSockets(ctx); err != nil {
+			t.Fatalf("sweep 2: %v", err)
+		}
+		if a.liveDriftStreak.Count(key) != 1 {
+			t.Fatalf("streak reset on transient probeErr: got %d, want 1", a.liveDriftStreak.Count(key))
+		}
+	})
+
+	t.Run("M32_shared_service_probes_443_default_and_secondary_ports", func(t *testing.T) {
+		svc := corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "shared"},
+			Spec: corev1.ServiceSpec{
+				Selector: map[string]string{"app": "shared"},
+				Ports: []corev1.ServicePort{
+					{Name: "https-metrics", Port: 8443, TargetPort: intstr.FromInt32(8443)},
+					{Name: "webhook", Port: 443, TargetPort: intstr.FromInt32(9443)},
+				},
+			},
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "shared-0", Labels: map[string]string{"app": "shared"}},
+			Spec: corev1.PodSpec{
+				Volumes: []corev1.Volume{{Name: "tls", VolumeSource: corev1.VolumeSource{
+					Secret: &corev1.SecretVolumeSource{SecretName: "shared-tls"},
+				}}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.20", Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+		}
+		secrets := map[secretMetricKey]tlsSecretMeta{{namespace: "apps", name: "shared-tls"}: {name: "shared-tls", dnsName: "shared.apps.svc"}}
+		targets := buildProbeTargets(&svc, map[string][]int32{"apps/shared": {443, 8443}}, secrets,
+			map[string]*corev1.Pod{"apps/shared-0": pod}, map[string][]*corev1.Pod{"apps": {pod}},
+			map[string][]endpointAddr{"apps/shared": {{podName: "shared-0", ip: "10.0.0.20"}}})
+		if len(targets) != 2 || targets[0].port != 9443 || targets[1].port != 8443 {
+			t.Fatalf("targets ports = %v, want [9443, 8443]", targets)
+		}
+	})
+
+	t.Run("Wave21_replicated_source_secret_memoized_per_sweep", func(t *testing.T) {
+		src := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "platform", Name: "wildcard-tls", ResourceVersion: "9"},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{"tls.crt": makeCertPEM(t, now.Add(30*24*time.Hour))},
+		}
+		dst1 := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ns1", Name: "wildcard-tls", Annotations: map[string]string{
+				"replicator.v1.mittwald.de/replicated-from":         "platform/wildcard-tls",
+				"replicator.v1.mittwald.de/replicated-from-version": "1",
+			}},
+			Type: corev1.SecretTypeTLS,
+			Data: map[string][]byte{"tls.crt": makeCertPEM(t, now.Add(15*24*time.Hour))},
+		}
+		dst2 := dst1.DeepCopy()
+		dst2.Namespace = "ns2"
+		cs := fake.NewSimpleClientset(src, dst1, dst2)
+		var srcGets int
+		cs.PrependReactor("get", "secrets", func(act ktesting.Action) (bool, runtime.Object, error) {
+			ga := act.(ktesting.GetAction)
+			if ga.GetNamespace() == "platform" && ga.GetName() == "wildcard-tls" {
+				srcGets++
+			}
+			return false, nil, nil
+		})
+		a := newCertDriftAuditor(cs, cdaDyn(), now)
+		if err := a.auditTLSSecrets(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if srcGets != 1 {
+			t.Fatalf("source secret Gets = %d, want 1 (memoized across ns1 and ns2)", srcGets)
+		}
+	})
 }

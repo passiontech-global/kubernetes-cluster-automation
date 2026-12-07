@@ -61,8 +61,8 @@ func (m tlsSecretMeta) servesName(svcName, serverName string) bool {
 // HTTPRoute were deliberately dropped — NAC has no RBAC on ingresses
 // (a guaranteed 403 that tore down the whole 15m audit) and dialing a
 // proxy/L7 backend's Service port does not prove the origin's cert.
-func (a *certDriftAuditor) collectReferencedTLSServices(ctx context.Context) (map[string]int32, error) {
-	refs := map[string]int32{}
+func (a *certDriftAuditor) collectReferencedTLSServices(ctx context.Context) (map[string][]int32, error) {
+	refs := map[string][]int32{}
 	opts := metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"}
 	log := logf.FromContext(ctx)
 
@@ -102,12 +102,14 @@ func (a *certDriftAuditor) collectReferencedTLSServices(ctx context.Context) (ma
 	// called auditWebhookCABundles first; standalone unit tests fall
 	// back to listCachedCRDs or dynamic ListEach.
 	if a.crdRefsCached() {
-		for key, port := range a.cachedCRDRefs() {
+		for key, ports := range a.cachedCRDRefs() {
 			ns, name, ok := strings.Cut(key, "/")
 			if !ok {
 				continue
 			}
-			putRef(refs, ns, name, port)
+			for _, port := range ports {
+				putRef(refs, ns, name, port)
+			}
 		}
 	} else if crds, ok := a.listCachedCRDs(ctx); ok {
 		for i := range crds {
@@ -127,12 +129,14 @@ func (a *certDriftAuditor) collectReferencedTLSServices(ctx context.Context) (ma
 		}
 	}
 	if a.apiSvcRefsCached() {
-		for key, port := range a.cachedAPIServiceRefs() {
+		for key, ports := range a.cachedAPIServiceRefs() {
 			ns, name, ok := strings.Cut(key, "/")
 			if !ok {
 				continue
 			}
-			putRef(refs, ns, name, port)
+			for _, port := range ports {
+				putRef(refs, ns, name, port)
+			}
 		}
 	} else if a.dyn != nil {
 		listErr := kube.ListEach(ctx, opts,
@@ -150,17 +154,20 @@ func (a *certDriftAuditor) collectReferencedTLSServices(ctx context.Context) (ma
 	return refs, nil
 }
 
-func putRef(refs map[string]int32, ns, name string, port int32) {
+func putRef(refs map[string][]int32, ns, name string, port int32) {
 	if ns == "" || name == "" {
 		return
 	}
+	if port <= 0 {
+		port = 443
+	}
 	key := ns + "/" + name
-	if prev, exists := refs[key]; !exists || (prev == 0 && port > 0) {
-		refs[key] = port
+	if !slices.Contains(refs[key], port) {
+		refs[key] = append(refs[key], port)
 	}
 }
 
-func addWebhookRefs(refs map[string]int32,
+func addWebhookRefs(refs map[string][]int32,
 	mwcs []admissionv1.MutatingWebhookConfiguration,
 	vwcs []admissionv1.ValidatingWebhookConfiguration) {
 	for i := range mwcs {
@@ -171,44 +178,50 @@ func addWebhookRefs(refs map[string]int32,
 	}
 }
 
-func addMutatingWebhookRefs(refs map[string]int32, ws []admissionv1.MutatingWebhook) {
+func addMutatingWebhookRefs(refs map[string][]int32, ws []admissionv1.MutatingWebhook) {
 	for i := range ws {
 		addWebhookServiceRef(refs, ws[i].ClientConfig.Service)
 	}
 }
 
-func addValidatingWebhookRefs(refs map[string]int32, ws []admissionv1.ValidatingWebhook) {
+func addValidatingWebhookRefs(refs map[string][]int32, ws []admissionv1.ValidatingWebhook) {
 	for i := range ws {
 		addWebhookServiceRef(refs, ws[i].ClientConfig.Service)
 	}
 }
 
-func addWebhookServiceRef(refs map[string]int32, svc *admissionv1.ServiceReference) {
+func addWebhookServiceRef(refs map[string][]int32, svc *admissionv1.ServiceReference) {
 	if svc == nil {
 		return
 	}
-	var port int32
-	if svc.Port != nil {
+	var port int32 = 443
+	if svc.Port != nil && *svc.Port > 0 {
 		port = *svc.Port
 	}
 	putRef(refs, svc.Namespace, svc.Name, port)
 }
 
-func collectCRDConversionService(u *unstructured.Unstructured, refs map[string]int32) {
+func collectCRDConversionService(u *unstructured.Unstructured, refs map[string][]int32) {
 	strategy, _ := k8smeta.NestedString(u.Object, "spec", "conversion", "strategy")
 	if strategy != "Webhook" {
 		return
 	}
 	ns, _ := k8smeta.NestedString(u.Object, "spec", "conversion", "webhook", "clientConfig", "service", "namespace")
 	name, _ := k8smeta.NestedString(u.Object, "spec", "conversion", "webhook", "clientConfig", "service", "name")
-	port, _ := nestedInt32(u.Object, "spec", "conversion", "webhook", "clientConfig", "service", "port")
+	port, ok := nestedInt32(u.Object, "spec", "conversion", "webhook", "clientConfig", "service", "port")
+	if !ok || port <= 0 {
+		port = 443
+	}
 	putRef(refs, ns, name, port)
 }
 
-func collectAPIServiceRef(u *unstructured.Unstructured, refs map[string]int32) {
+func collectAPIServiceRef(u *unstructured.Unstructured, refs map[string][]int32) {
 	ns, _ := k8smeta.NestedString(u.Object, "spec", "service", "namespace")
 	name, _ := k8smeta.NestedString(u.Object, "spec", "service", "name")
-	port, _ := nestedInt32(u.Object, "spec", "service", "port")
+	port, ok := nestedInt32(u.Object, "spec", "service", "port")
+	if !ok || port <= 0 {
+		port = 443
+	}
 	putRef(refs, ns, name, port)
 }
 
@@ -301,7 +314,7 @@ type probeCandidate struct {
 	ip  string
 }
 
-func buildProbeTargets(svc *corev1.Service, knownTLSSvcs map[string]int32,
+func buildProbeTargets(svc *corev1.Service, knownTLSSvcs map[string][]int32,
 	secrets map[secretMetricKey]tlsSecretMeta, podsByNSName map[string]*corev1.Pod,
 	podsByNS map[string][]*corev1.Pod, epBySvc map[string][]endpointAddr) []liveProbeTarget {
 
@@ -309,7 +322,8 @@ func buildProbeTargets(svc *corev1.Service, knownTLSSvcs map[string]int32,
 		return nil
 	}
 	svcKey := svc.Namespace + "/" + svc.Name
-	pinnedPort, isKnownRef := knownTLSSvcs[svcKey]
+	pinnedPorts := knownTLSSvcs[svcKey]
+	isKnownRef := len(pinnedPorts) > 0
 
 	var candidates []probeCandidate
 	seenPod := map[string]bool{}
@@ -345,8 +359,9 @@ func buildProbeTargets(svc *corev1.Service, knownTLSSvcs map[string]int32,
 	})
 
 	var targets []liveProbeTarget
+	probedPods := 0
 	for _, cand := range candidates {
-		if len(targets) >= liveProbeMaxPodsPerService {
+		if probedPods >= liveProbeMaxPodsPerService {
 			break
 		}
 		if cand.ip == "" {
@@ -357,22 +372,32 @@ func buildProbeTargets(svc *corev1.Service, knownTLSSvcs map[string]int32,
 			continue
 		}
 
-		port, isTLSPort := resolveServiceTLSPort(svc, cand.pod)
-		// A ServiceReference.Port is a SERVICE port; the probe dials the
-		// endpoint (pod IP), so it must be translated through targetPort.
-		if pinnedPort > 0 {
-			if translated, ok := resolvePinnedServicePort(svc, cand.pod, pinnedPort); ok {
-				port, isTLSPort = translated, true
+		// Translate every pinned ServiceReference.Port (including secondary
+		// ports on shared Services) into container ports; fall back to
+		// resolveServiceTLSPort / first Service port when no pinned port matches
+		// svc.Spec.Ports.
+		var targetPorts []int32
+		seenTargetPort := map[int32]bool{}
+		for _, pinnedPort := range pinnedPorts {
+			if translated, ok := resolvePinnedServicePort(svc, cand.pod, pinnedPort); ok && translated > 0 {
+				if !seenTargetPort[translated] {
+					seenTargetPort[translated] = true
+					targetPorts = append(targetPorts, translated)
+				}
 			}
 		}
-		if !isKnownRef && !isTLSPort {
-			continue
-		}
-		if port <= 0 {
-			port = svc.Spec.Ports[0].Port
-			if svc.Spec.Ports[0].TargetPort.Type == intstr.Int && svc.Spec.Ports[0].TargetPort.IntVal > 0 {
-				port = svc.Spec.Ports[0].TargetPort.IntVal
+		if len(targetPorts) == 0 {
+			port, isTLSPort := resolveServiceTLSPort(svc, cand.pod)
+			if !isKnownRef && !isTLSPort {
+				continue
 			}
+			if port <= 0 {
+				port = svc.Spec.Ports[0].Port
+				if svc.Spec.Ports[0].TargetPort.Type == intstr.Int && svc.Spec.Ports[0].TargetPort.IntVal > 0 {
+					port = svc.Spec.Ports[0].TargetPort.IntVal
+				}
+			}
+			targetPorts = []int32{port}
 		}
 		serverName := svc.Name + "." + svc.Namespace + ".svc"
 		// pickServingSecret reports only a real SAN/CN match. The blind
@@ -386,16 +411,19 @@ func buildProbeTargets(svc *corev1.Service, knownTLSSvcs map[string]int32,
 		if secret.dnsName != "" && !strings.HasPrefix(secret.dnsName, "*.") {
 			serverName = secret.dnsName
 		}
-		targets = append(targets, liveProbeTarget{
-			svc:        *svc,
-			pod:        cand.pod,
-			ip:         cand.ip,
-			port:       port,
-			serverName: serverName,
-			isKnownRef: isKnownRef,
-			secret:     secret,
-			secrets:    mounted,
-		})
+		probedPods++
+		for _, port := range targetPorts {
+			targets = append(targets, liveProbeTarget{
+				svc:        *svc,
+				pod:        cand.pod,
+				ip:         cand.ip,
+				port:       port,
+				serverName: serverName,
+				isKnownRef: isKnownRef,
+				secret:     secret,
+				secrets:    mounted,
+			})
+		}
 	}
 	return targets
 }
