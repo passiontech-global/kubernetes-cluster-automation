@@ -2443,3 +2443,105 @@ func TestSelfHealForensicEvidenceBusAndRedaction(t *testing.T) {
 		t.Fatal("timed out waiting for oversized forensics RCA Telegram message")
 	}
 }
+
+func TestRegressionRevLibsCI_HB1_HB2_HB3(t *testing.T) {
+	// BUG-HB-1: RedactSensitiveText redacts truncated PEM blocks without -----END,
+	// and sanitizeSelfHealForensics redacts secrets straddling the 16 KiB Clamp cap.
+	truncPEM := "prefix\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtokenwithoutend"
+	if got := RedactSensitiveText(truncPEM); strings.Contains(got, "MIIEowIBAAKCAQEA") || !strings.Contains(got, "[REDACTED_PRIVATE_KEY]") {
+		t.Fatalf("truncated PEM not redacted: %q", got)
+	}
+
+	pad := strings.Repeat("a", httpx.ForensicMaxBytes-16)
+	straddlePEM := pad + "-----BEGIN EC PRIVATE KEY-----\nSECRETKEYBODY\n-----END EC PRIVATE KEY-----"
+	straddleJWT := pad + "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart12345"
+	straddleKV := pad + `password="super_secret_straddling_boundary_value"`
+	fb := &httpx.ForensicBundle{
+		Kind: "dmesg",
+		Snippets: map[string]string{
+			"a_pem": straddlePEM,
+			"b_jwt": straddleJWT,
+			"c_kv":  straddleKV,
+		},
+	}
+	sanitized := sanitizeSelfHealForensics(fb)
+	for _, leak := range []string{"SECRETKEYBODY", "eyJhbGciOiJIUzI1NiJ9", "super_secret_straddling_boundary_value"} {
+		for k, v := range sanitized.Snippets {
+			if strings.Contains(v, leak) {
+				t.Fatalf("snippet %s leaked secret %q across 16 KiB clamp boundary: %q", k, leak, v[max(0, len(v)-80):])
+			}
+		}
+	}
+	totalBytes := 0
+	for _, v := range sanitized.Snippets {
+		totalBytes += len(v)
+	}
+	if totalBytes > httpx.ForensicMaxBytes {
+		t.Fatalf("sanitized snippets exceed ForensicMaxBytes: %d > %d", totalBytes, httpx.ForensicMaxBytes)
+	}
+
+	// BUG-HB-2: Critical self-heal fast-path Telegram alert is deduped independently of
+	// queue-full RCA dedup rollback, preventing Telegram alert storms on retries while still
+	// allowing RCA queueing once capacity frees up.
+	var fastPathCalls atomic.Int32
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/sendMessage") {
+			fastPathCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer tgSrv.Close()
+
+	b := New(Config{
+		ClusterName:           "prod",
+		HolmesURL:             "http://holmes.local/api/chat",
+		TelegramAPIBase:       tgSrv.URL,
+		TelegramBotToken:      "tok",
+		TelegramChatID:        "-1001",
+		TelegramMaxRetryAfter: time.Second,
+		QueueMaxSize:          1,
+		DedupTTL:              5 * time.Minute,
+	}, tgSrv.Client())
+	b.queue <- Job{Source: "alertmanager", Title: "filler"}
+	mux := b.ServeMux()
+
+	critBody := `{"source_module":"quorum","severity":"critical","guardrail_reason":"deadlock","target_kind":"Node","target_name":"w1"}`
+	for range 3 {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", strings.NewReader(critBody)))
+		if rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"dropped_queue_full"`) {
+			t.Fatalf("expected dropped_queue_full, got %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	b.fastPathWG.Wait()
+	if got := fastPathCalls.Load(); got != 1 {
+		t.Fatalf("fastPathCalls across 3 queue-full retries = %d, want 1 (no Telegram storm)", got)
+	}
+	// Drain filler and verify RCA job can still be queued after rollback.
+	<-b.queue
+	recQ := httptest.NewRecorder()
+	mux.ServeHTTP(recQ, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", strings.NewReader(critBody)))
+	if recQ.Code != http.StatusAccepted || !strings.Contains(recQ.Body.String(), `"queued"`) {
+		t.Fatalf("expected retry after queue drain to queue RCA, got %d %s", recQ.Code, recQ.Body.String())
+	}
+	b.fastPathWG.Wait()
+	if got := fastPathCalls.Load(); got != 1 {
+		t.Fatalf("fastPathCalls after RCA queue = %d, want 1", got)
+	}
+
+	// BUG-HB-3: reserveManyLimit counts expired-but-unpruned entries as omitted when fresh.
+	var d dedupCache
+	ttl := 5 * time.Minute
+	d.configure(ttl, 100)
+	t0 := time.Unix(1_700_000_000, 0)
+	// Seed key "k6" at t0, then keep AddWithPrune's lastPrune fresh at t0+4m so t0+6m
+	// does not trigger periodic pruning yet, while "k6" itself is expired (>5m old).
+	d.reserveOne("k6", t0)
+	d.reserveOne("anchor", t0.Add(4*time.Minute))
+	keys := []string{"k1", "k2", "k3", "k4", "k5", "k6"}
+	freshIdx, omitted, _, _ := d.reserveManyLimit(keys, t0.Add(6*time.Minute), 5)
+	if len(freshIdx) != 5 || omitted != 1 {
+		t.Fatalf("reserveManyLimit with expired unpruned k6 = (fresh=%d, omitted=%d), want (5, 1)", len(freshIdx), omitted)
+	}
+}

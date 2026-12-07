@@ -186,4 +186,14 @@ Details on node-watchdog-tripped architecture.
 	if idxExact < 0 || idxExtra < 0 || idxExact > idxExtra {
 		t.Fatalf("HB-6 hyphenated exact alert did not outrank prefix match:\n%s", out)
 	}
+
+	// BUG-HB-4: even backslash runs before '|' escape the backslash, not the column delimiter.
+	cellsEven := splitMDRow(`| AlertName | expr\\| diag | rem |`)
+	if len(cellsEven) != 4 || cellsEven[1] != `expr\\` || cellsEven[2] != "diag" || cellsEven[3] != "rem" {
+		t.Fatalf("even backslash run before | mangled columns: %#v", cellsEven)
+	}
+	cellsOdd := splitMDRow(`| AlertName | expr\\\|pipe | diag | rem |`)
+	if len(cellsOdd) != 4 || cellsOdd[1] != `expr\\|pipe` || cellsOdd[2] != "diag" || cellsOdd[3] != "rem" {
+		t.Fatalf("odd backslash run before | mangled escaped pipe: %#v", cellsOdd)
+	}
 }

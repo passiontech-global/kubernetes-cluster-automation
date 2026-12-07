@@ -154,21 +154,23 @@ func FilterFluxPayload(payload map[string]any, minSeverity string) bool {
 }
 
 var (
-	privKeyRE    = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	authHdrRE    = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
-	dsnPassRE    = regexp.MustCompile(`(?i)(https?|postgres(?:ql)?|mysql|rediss?|amqps?|nats|mongodb(?:\+srv)?)://([^:\s/@]*):([^@\s/]+)@`)
-	tgBotURLRE   = regexp.MustCompile(`/bot\d+:[A-Za-z0-9_-]+`)
-	tgBotTokenRE = regexp.MustCompile(`\b(?:bot)?\d{8,12}:[A-Za-z0-9_-]{35,}`)
-	jwtRE        = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
-	awsKeyRE     = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
-	kvDoubleRE   = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token)\b(["']?\s*[:=]\s*)"(?:\\.|[^"\\\r\n]){4,}"`)
-	kvSingleRE   = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token)\b(["']?\s*[:=]\s*)'(?:\\.|[^'\\\r\n]){4,}'`)
-	kvBareRE     = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token)\b(\s*[:=]\s*)[^\s'",;}{]{4,}`)
+	privKeyRE      = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	truncPrivKeyRE = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$`)
+	authHdrRE      = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	dsnPassRE      = regexp.MustCompile(`(?i)(https?|postgres(?:ql)?|mysql|rediss?|amqps?|nats|mongodb(?:\+srv)?)://([^:\s/@]*):([^@\s/]+)@`)
+	tgBotURLRE     = regexp.MustCompile(`/bot\d+:[A-Za-z0-9_-]+`)
+	tgBotTokenRE   = regexp.MustCompile(`\b(?:bot)?\d{8,12}:[A-Za-z0-9_-]{35,}`)
+	jwtRE          = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
+	awsKeyRE       = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
+	kvDoubleRE     = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token)\b(["']?\s*[:=]\s*)"(?:\\.|[^"\\\r\n]){4,}"`)
+	kvSingleRE     = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token)\b(["']?\s*[:=]\s*)'(?:\\.|[^'\\\r\n]){4,}'`)
+	kvBareRE       = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token)\b(\s*[:=]\s*)[^\s'",;}{]{4,}`)
 )
 
 // RedactSensitiveText scrubs credentials, tokens, private keys, and DSN passwords.
 func RedactSensitiveText(text string) string {
 	s := privKeyRE.ReplaceAllString(text, "[REDACTED_PRIVATE_KEY]")
+	s = truncPrivKeyRE.ReplaceAllString(s, "[REDACTED_PRIVATE_KEY]")
 	s = authHdrRE.ReplaceAllString(s, "$1 [REDACTED]")
 	s = dsnPassRE.ReplaceAllString(s, "$1://$2:[REDACTED]@")
 	s = tgBotURLRE.ReplaceAllString(s, "/bot[REDACTED]")
@@ -365,11 +367,11 @@ func sanitizeSelfHealForensics(fb *httpx.ForensicBundle) *httpx.ForensicBundle {
 		return nil
 	}
 	cl := fb.Clone()
-	cl.Clamp()
 	cl.Redact(RedactSensitiveText)
 	cl.Kind = RedactSensitiveText(cl.Kind)
 	cl.Target = RedactSensitiveText(cl.Target)
 	cl.Node = RedactSensitiveText(cl.Node)
+	cl.Clamp()
 	return cl
 }
 

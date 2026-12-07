@@ -120,9 +120,27 @@ func splitMDRow(line string) []string {
 	var cells []string
 	var cur strings.Builder
 	for i := 0; i < len(text); i++ {
-		if text[i] == '\\' && i+1 < len(text) && text[i+1] == '|' {
-			cur.WriteByte('|')
-			i++
+		if text[i] == '\\' {
+			bs := 1
+			for i+bs < len(text) && text[i+bs] == '\\' {
+				bs++
+			}
+			if i+bs < len(text) && text[i+bs] == '|' {
+				for range bs - (bs % 2) {
+					cur.WriteByte('\\')
+				}
+				if bs%2 == 1 {
+					cur.WriteByte('|')
+					i += bs
+				} else {
+					i += bs - 1
+				}
+				continue
+			}
+			for range bs {
+				cur.WriteByte('\\')
+			}
+			i += bs - 1
 			continue
 		}
 		if text[i] == '|' {

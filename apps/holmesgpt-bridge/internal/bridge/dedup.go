@@ -105,7 +105,7 @@ func (d *dedupCache) reserveManyLimit(keys []string, now time.Time, limit int) (
 		}
 		seenBatch[k] = true
 		if limit > 0 && len(freshIdx) >= limit {
-			if !d.seen.Has(k) {
+			if !d.seen.HasFresh(k, now, d.ttl) {
 				omitted++
 			}
 			continue

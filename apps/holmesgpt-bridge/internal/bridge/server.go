@@ -179,13 +179,13 @@ func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source st
 	select {
 	case b.queue <- job:
 		if immediateCrit != nil {
-			b.sendSelfHealCriticalAlertAsync(*immediateCrit)
+			b.maybeSendSelfHealCriticalAlertAsync(*immediateCrit)
 		}
 		b.incWebhook(source, "queued")
 		writeJSONStatus(w, http.StatusAccepted, `{"status":"queued"}`+"\n")
 	default:
 		if immediateCrit != nil {
-			b.sendSelfHealCriticalAlertAsync(*immediateCrit)
+			b.maybeSendSelfHealCriticalAlertAsync(*immediateCrit)
 		}
 		b.rollbackDedup(reservedKeys, reservedAt)
 		b.incWebhook(source, "dropped_queue_full")
@@ -315,6 +315,15 @@ func (b *Bridge) prepareSelfHealJob(w http.ResponseWriter, raw []byte) (Job, []s
 		DedupKeys:       reservedKeys,
 		ReservedAt:      reservedAt,
 	}, reservedKeys, reservedAt, immediateCrit, true
+}
+
+func (b *Bridge) maybeSendSelfHealCriticalAlertAsync(p SelfHealPayload) {
+	if b.cfg.DedupTTL > 0 {
+		if ok, _ := b.fastPathDedup.reserveOne(SelfHealDedupKey(p), b.now()); !ok {
+			return
+		}
+	}
+	b.sendSelfHealCriticalAlertAsync(p)
 }
 
 func (b *Bridge) sendSelfHealCriticalAlertAsync(p SelfHealPayload) {

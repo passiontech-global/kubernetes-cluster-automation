@@ -56,6 +56,7 @@ type Bridge struct {
 	webhooksReceived map[[2]string]int64
 	investigations   map[[2]string]int64
 	dedup            dedupCache
+	fastPathDedup    dedupCache
 	rateLimitedUntil time.Time
 	lastHolmesCallAt time.Time
 	tgMu             sync.Mutex
@@ -116,6 +117,7 @@ func New(cfg Config, client *http.Client) *Bridge {
 		shutdownDrainBudget: defaultShutdownDrainBudget,
 	}
 	b.dedup.configure(cfg.DedupTTL, defaultMaxDedupEntries)
+	b.fastPathDedup.configure(cfg.DedupTTL, defaultMaxDedupEntries)
 	return b
 }
 
