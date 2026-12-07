@@ -245,7 +245,19 @@ func (j *Janitor) sweepIPMonitors() {
 			continue
 		}
 		comm, startTime := statIdentity(st, hasStat)
+		if comm == "" || startTime == "" {
+			j.state.AppendLog(fmt.Sprintf(
+				"suspect: ip monitor pid=%d (%s) — stat identity incomplete, skipping",
+				pid, cmdline))
+			continue
+		}
 		if ppid == 1 {
+			if skip, why := j.ipMonitorCgroupProtected(pid); skip {
+				j.state.AppendLog(fmt.Sprintf(
+					"suspect: ip monitor pid=%d (%s) — %s, skipping",
+					pid, cmdline, why))
+				continue
+			}
 			j.killIPMonitor(pid, cmdline, "reparented to init", comm, startTime)
 			continue
 		}
@@ -266,6 +278,12 @@ func (j *Janitor) sweepIPMonitors() {
 				"suspect: ip monitor pid=%d parented by agent pid=%d — skipping",
 				pid, ppid))
 		case isLegacyProcCmdline(parent):
+			if !hasPStat || pcomm == "" || pstart == "" {
+				j.state.AppendLog(fmt.Sprintf(
+					"suspect: legacy parent pid=%d missing stat identity — skipping",
+					ppid))
+				continue
+			}
 			// Retired script still looping (e.g. the unit was torn
 			// down but the shell survived): kill the loop first so
 			// the monitor can't be respawned, then the monitor.
@@ -286,6 +304,35 @@ func (j *Janitor) sweepIPMonitors() {
 		}
 	}
 	j.cycles.WithLabelValues(checkIPMonitor, "ok").Inc()
+}
+
+func (j *Janitor) ipMonitorCgroupProtected(pid int) (bool, string) {
+	raw, err := os.ReadFile(j.proc.File(pid, "cgroup"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, ""
+		}
+		return true, fmt.Sprintf("cgroup unreadable (%v)", err)
+	}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		idx := strings.LastIndexByte(line, ':')
+		path := line
+		if idx >= 0 {
+			path = line[idx+1:]
+		}
+		for seg := range strings.SplitSeq(path, "/") {
+			if seg == "" {
+				continue
+			}
+			if strings.Contains(seg, "kubepods") {
+				return true, "belongs to pod cgroup"
+			}
+			if strings.HasSuffix(seg, ".service") && !isLegacyUnit(seg) {
+				return true, "managed by active systemd unit " + seg
+			}
+		}
+	}
+	return false, ""
 }
 
 func (j *Janitor) killIPMonitor(pid int, cmdline, why, comm, startTime string) {

@@ -233,7 +233,11 @@ func usedBytes(path string) (uint64, error) {
 // listPVDirs returns directory names under BaseDir starting with "pvc-"
 // — the same set the shell glob "$BASE"/pvc-* yields (dirs only).
 func (s *Sweeper) listPVDirs() ([]os.DirEntry, error) {
-	entries, err := os.ReadDir(s.cfg.BaseDir)
+	return s.listPVDirsAt(s.cfg.BaseDir)
+}
+
+func (s *Sweeper) listPVDirsAt(baseDir string) ([]os.DirEntry, error) {
+	entries, err := os.ReadDir(baseDir)
 	if err != nil {
 		return nil, err
 	}
