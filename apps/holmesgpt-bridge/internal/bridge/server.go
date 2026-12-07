@@ -5,17 +5,14 @@ package bridge
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -101,27 +98,6 @@ func isBearerAuthorizedFor(r *http.Request, expected string) bool {
 	return subtle.ConstantTimeCompare(gotSum[:], expSum[:]) == 1
 }
 
-func parseWebhookSignatureHeader(hdr string) ([sha256.Size]byte, bool) {
-	var sig [sha256.Size]byte
-	rawHex, ok := strings.CutPrefix(strings.TrimSpace(hdr), "sha256=")
-	if !ok || len(rawHex) != sha256.Size*2 {
-		return sig, false
-	}
-	n, err := hex.Decode(sig[:], []byte(rawHex))
-	return sig, err == nil && n == sha256.Size
-}
-
-func verifyWebhookHMAC(secret string, body []byte, expectedSig [sha256.Size]byte) bool {
-	if secret == "" {
-		return false
-	}
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write(body)
-	var digest [sha256.Size]byte
-	mac.Sum(digest[:0])
-	return hmac.Equal(expectedSig[:], digest[:])
-}
-
 func (b *Bridge) rejectUnauthorized(w http.ResponseWriter, source string) {
 	b.incWebhook(source, "unauthorized")
 	w.Header().Set("WWW-Authenticate", "Bearer")
@@ -132,12 +108,13 @@ func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source st
 	authSecret := b.authTokenForSource(source)
 	authEnabled := authSecret != ""
 	bearerOK := false
-	var expectedSig [sha256.Size]byte
+	sigHeader := ""
 	hasSig := false
 	if authEnabled {
 		bearerOK = isBearerAuthorizedFor(r, authSecret)
 		if !bearerOK {
-			expectedSig, hasSig = parseWebhookSignatureHeader(r.Header.Get("X-Webhook-Signature-256"))
+			sigHeader = r.Header.Get("X-Webhook-Signature-256")
+			hasSig = httpx.HasHMACSHA256HeaderFormat(sigHeader)
 			if !hasSig {
 				b.rejectUnauthorized(w, source)
 				return
@@ -159,7 +136,7 @@ func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source st
 		return
 	}
 	if authEnabled && !bearerOK {
-		if !hasSig || !verifyWebhookHMAC(authSecret, raw, expectedSig) {
+		if !hasSig || !httpx.VerifyHMACSHA256Header([]byte(authSecret), raw, sigHeader) {
 			b.rejectUnauthorized(w, source)
 			return
 		}
@@ -305,6 +282,11 @@ func (b *Bridge) prepareSelfHealJob(w http.ResponseWriter, raw []byte) (Job, []s
 		b.incWebhook("selfheal", "invalid")
 		writeJSONStatus(w, http.StatusBadRequest, fmt.Sprintf(`{"error":%q}`+"\n", err.Error()))
 		return Job{}, nil, time.Time{}, nil, false
+	}
+	// Clamp and redact optional forensic snippets immediately upon ingest so
+	// unredacted secrets are never retained in queued jobs or fast-path alerts.
+	if sh.Forensics != nil {
+		sh.Forensics = sanitizeSelfHealForensics(sh.Forensics)
 	}
 	if !FilterSelfHealPayload(sh, b.cfg.MinSeverity) {
 		b.incWebhook("selfheal", "filtered")
@@ -515,11 +497,8 @@ func Run(ctx context.Context, cfg Config) error {
 }
 
 func isValidHTTPURL(raw string) bool {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
-		return false
-	}
-	return (strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) && u.Host != ""
+	_, err := httpx.ValidateHTTPURL(raw)
+	return err == nil
 }
 
 func runWithHandlerWrapper(ctx context.Context, cfg Config, wrapWebhook func(http.Handler) http.Handler) error {

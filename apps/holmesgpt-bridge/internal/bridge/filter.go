@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 )
 
@@ -346,14 +347,30 @@ func BuildFluxFallbackSummary(ev map[string]any) string {
 
 // SelfHealPayload is the direct guardrail-escalation webhook payload for POST /webhook/selfheal.
 type SelfHealPayload struct {
-	SourceModule      string `json:"source_module"`
-	Severity          string `json:"severity"`
-	GuardrailReason   string `json:"guardrail_reason"`
-	TargetKind        string `json:"target_kind"`
-	TargetNamespace   string `json:"target_namespace"`
-	TargetName        string `json:"target_name"`
-	EvidenceSummary   string `json:"evidence_summary"`
-	ManualRunbookHint string `json:"manual_runbook_hint"`
+	SourceModule      string                `json:"source_module"`
+	Severity          string                `json:"severity"`
+	GuardrailReason   string                `json:"guardrail_reason"`
+	TargetKind        string                `json:"target_kind"`
+	TargetNamespace   string                `json:"target_namespace"`
+	TargetName        string                `json:"target_name"`
+	EvidenceSummary   string                `json:"evidence_summary"`
+	ManualRunbookHint string                `json:"manual_runbook_hint"`
+	Forensics         *httpx.ForensicBundle `json:"forensics,omitempty"`
+}
+
+const selfHealTelegramForensicMaxLines = 4
+
+func sanitizeSelfHealForensics(fb *httpx.ForensicBundle) *httpx.ForensicBundle {
+	if fb == nil {
+		return nil
+	}
+	cl := fb.Clone()
+	cl.Clamp()
+	cl.Redact(RedactSensitiveText)
+	cl.Kind = RedactSensitiveText(cl.Kind)
+	cl.Target = RedactSensitiveText(cl.Target)
+	cl.Node = RedactSensitiveText(cl.Node)
+	return cl
 }
 
 func validateSelfHealPayload(p SelfHealPayload) error {
@@ -432,6 +449,11 @@ func BuildSelfHealPrompt(p SelfHealPayload, cluster string) string {
 	if hint != "" {
 		lines = append(lines, "Manual Runbook Hint: "+hint)
 	}
+	if fb := sanitizeSelfHealForensics(p.Forensics); fb != nil {
+		if fp := RedactSensitiveText(fb.FormatPrompt()); fp != "" {
+			lines = append(lines, "", fp)
+		}
+	}
 	lines = append(lines,
 		"",
 		"Investigate why this self-healing guardrail tripped using strictly READ-ONLY tools:",
@@ -469,6 +491,18 @@ func BuildSelfHealFastPathBody(p SelfHealPayload) string {
 		sb.WriteString(hint)
 		sb.WriteString("\n```")
 	}
+	if fb := sanitizeSelfHealForensics(p.Forensics); fb != nil {
+		if summaryLines := fb.SummaryLines(selfHealTelegramForensicMaxLines); len(summaryLines) > 0 {
+			sb.WriteString("\n\n### Forensic Summary\n")
+			for i, ln := range summaryLines {
+				if i > 0 {
+					sb.WriteByte('\n')
+				}
+				sb.WriteString("- ")
+				sb.WriteString(RedactSensitiveText(ln))
+			}
+		}
+	}
 	return sb.String()
 }
 
@@ -486,6 +520,11 @@ func BuildSelfHealFallbackSummary(p SelfHealPayload) string {
 	}
 	if hint := strings.TrimSpace(p.ManualRunbookHint); hint != "" {
 		lines = append(lines, "- Manual Runbook Hint: "+RedactSensitiveText(hint))
+	}
+	if fb := sanitizeSelfHealForensics(p.Forensics); fb != nil {
+		for _, ln := range fb.SummaryLines(selfHealTelegramForensicMaxLines) {
+			lines = append(lines, "- Forensic: "+RedactSensitiveText(ln))
+		}
 	}
 	return strings.Join(lines, "\n")
 }
