@@ -131,7 +131,8 @@ func (w *coreDNSWatchdog) reconcileReloadFailedMetrics(ctx context.Context) {
 	if len(failedPods) == 0 {
 		return
 	}
-	deploy, err := w.cs.AppsV1().Deployments(corednsNS).Get(ctx, "coredns", metav1.GetOptions{})
+	objReader, _ := w.nodeReader.(kube.CachedObjectReader)
+	deploy, err := kube.GetDeploymentCached(ctx, objReader, w.cs, corednsNS, "coredns")
 	if err != nil {
 		deploy = nil
 	}
@@ -189,7 +190,8 @@ func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string
 	podUID map[string]types.UID, podNode map[string]string,
 	podMap map[string]*corev1.Pod, nPods int) error {
 	log := logf.FromContext(ctx)
-	deploy, err := w.cs.AppsV1().Deployments(corednsNS).Get(ctx, "coredns", metav1.GetOptions{})
+	objReader, _ := w.nodeReader.(kube.CachedObjectReader)
+	deploy, err := kube.GetDeploymentCached(ctx, objReader, w.cs, corednsNS, "coredns")
 	if err != nil {
 		if failedPods := w.reloadFailedPodNames(); len(failedPods) > 0 {
 			log.Info("SKIP recovery: CoreDNS Corefile reload failed — refusing to restart pods running last-good config",
@@ -563,7 +565,8 @@ func (w *coreDNSWatchdog) recoverLoopCrashPodsWithPods(ctx context.Context, loop
 	podUID map[string]types.UID, loopNode map[string]string,
 	podMap map[string]*corev1.Pod, totalPods int) error {
 	log := logf.FromContext(ctx)
-	deploy, err := w.cs.AppsV1().Deployments(corednsNS).Get(ctx, "coredns", metav1.GetOptions{})
+	objReader, _ := w.nodeReader.(kube.CachedObjectReader)
+	deploy, err := kube.GetDeploymentCached(ctx, objReader, w.cs, corednsNS, "coredns")
 	if err != nil {
 		return fmt.Errorf("get deployment %s/coredns: %w", corednsNS, err)
 	}
@@ -665,25 +668,24 @@ loopPods:
 		}
 		w.loopHealedKeys[coolKey] = true
 		executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
-			CS:     w.cs,
-			Obj:    pod,
-			Action: "delete-loop-coredns-pod",
-			Now:    gateNow,
+			CS:           w.cs,
+			Obj:          pod,
+			Action:       "delete-loop-coredns-pod",
+			Now:          gateNow,
+			TargetModule: w.queue,
+			TargetKey:    coolKey,
 		}, func(ctx context.Context) error {
 			return w.cs.CoreV1().Pods(corednsNS).Delete(ctx, name,
 				kube.UIDDeleteOptions(podUID[name], metav1.DeletePropagationBackground))
 		})
 		switch {
 		case err == nil && !executed:
-			pol.RefundTarget(w.queue, coolKey, gateNow)
 			continue
 		case apierrors.IsNotFound(err), apierrors.IsConflict(err):
 			// Already gone, or a concurrent controller changed the
 			// object between our census and the preconditioned
 			// delete. Both are benign races, not heal failures —
-			// refund the per-target circuit strike so races cannot
-			// prematurely trip the breaker.
-			pol.RefundTarget(w.queue, coolKey, gateNow)
+			// heal.DeleteObject already refunded TargetBreaker.
 			continue
 		case err != nil:
 			delErr = fmt.Errorf("delete loop-crashing coredns pod %s/%s: %w", corednsNS, name, err)
@@ -695,9 +697,7 @@ loopPods:
 	}
 	if deleted == 0 {
 		pol.RefundGrant(gateNow)
-		if delErr != nil {
-			return delErr
-		}
+		return delErr
 	}
 	return delErr
 }

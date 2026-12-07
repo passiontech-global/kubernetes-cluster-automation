@@ -141,7 +141,7 @@ func (r *nodeLabeler) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.
 	for i := range nodes {
 		n := &nodes[i]
 		byName[n.Name] = n
-		if kube.IsControlPlane(n) {
+		if kube.IsControlPlane(n) || kube.IsVirtualNode(n) {
 			continue
 		}
 		if _, ok := n.Labels[workerRoleLabel]; !ok {

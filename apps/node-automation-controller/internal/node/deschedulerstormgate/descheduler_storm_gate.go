@@ -74,6 +74,7 @@ package deschedulerstormgate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -253,8 +254,8 @@ func (r *deschedulerStormGate) Reconcile(ctx context.Context, _ reconcile.Reques
 	// on a cluster without descheduler there is nothing to gate, so
 	// the kured GET + autopilot plans LIST (and their failure modes,
 	// including an unwired dyn client) must not run at all.
-	deploy, err := r.cs.AppsV1().Deployments("kube-system").
-		Get(ctx, "descheduler", metav1.GetOptions{})
+	objReader, _ := r.nodeReader.(kube.CachedObjectReader)
+	deploy, err := kube.GetDeploymentCached(ctx, objReader, r.cs, "kube-system", "descheduler")
 	if apierrors.IsNotFound(err) {
 		log.Info("SKIP: no descheduler deployment on this cluster")
 		// The stamp dies with the object — the in-RAM half of the
@@ -267,18 +268,6 @@ func (r *deschedulerStormGate) Reconcile(ctx context.Context, _ reconcile.Reques
 	}
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("get deployment kube-system/descheduler: %w", err)
-	}
-
-	// maintenance-hold-stale (NHC half): a NodeHealthCheck whose spec.pauseRequests has
-	// been non-empty past maintenanceHoldStaleAfter is a forgotten
-	// maintenance pause — warn once. It sits behind the
-	// deployment-exists skip like the mutex reads: a cluster without
-	// descheduler never pays for (or fails on) the NHC list, and a
-	// nil dynamic client errors the reconcile instead of reading as
-	// "nothing paused" (fail closed). An absent CRD is an empty
-	// scan.
-	if err := r.checkNHCPauseStale(ctx, now, log); err != nil {
-		return ctrl.Result{}, err
 	}
 
 	// 2.7 maintenance mutex (signals b + c — signal a is the
@@ -329,8 +318,12 @@ func (r *deschedulerStormGate) Reconcile(ctx context.Context, _ reconcile.Reques
 		}
 	}
 
-	if err := r.applyVerdict(ctx, deploy, ev, now, log); err != nil {
-		return ctrl.Result{}, err
+	verdictErr := r.applyVerdict(ctx, deploy, ev, now, log)
+	// maintenance-hold-stale (NHC half): run AFTER applyVerdict so an NHC list
+	// error cannot leave descheduler scaled up during an active storm.
+	nhcErr := r.checkNHCPauseStale(ctx, now, log)
+	if joined := errors.Join(verdictErr, nhcErr); joined != nil {
+		return ctrl.Result{}, joined
 	}
 	return res, nil
 }

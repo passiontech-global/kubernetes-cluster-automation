@@ -167,9 +167,9 @@ func (r *kubeletReaper) run(ctx context.Context) error {
 	probeNames := make([]string, 0, len(nodes))
 	for i := range nodes {
 		n := &nodes[i]
-		if kube.IsControlPlane(n) {
-			// k0s control planes run no kubelet — the probe would
-			// always fail and taint an innocent node.
+		if kube.IsControlPlane(n) || kube.IsVirtualNode(n) {
+			// k0s control planes and virtual nodes (e.g. Liqo virtual-kubelet)
+			// run no local kubelet — probing them would fail and false-taint.
 			log.Info("SKIP-CP", "node", n.Name)
 			continue
 		}
@@ -331,7 +331,7 @@ func (r *kubeletReaper) run(ctx context.Context) error {
 	schedulable := map[string]bool{}
 	for i := range nodes {
 		n := &nodes[i]
-		if kube.IsControlPlane(n) {
+		if kube.IsControlPlane(n) || kube.IsVirtualNode(n) {
 			continue
 		}
 		workerNodes++
@@ -344,7 +344,7 @@ func (r *kubeletReaper) run(ctx context.Context) error {
 	sweepErrs := 0
 	for i := range nodes {
 		n := &nodes[i]
-		if kube.IsControlPlane(n) {
+		if kube.IsControlPlane(n) || kube.IsVirtualNode(n) {
 			continue
 		}
 		st := states[n.Name]

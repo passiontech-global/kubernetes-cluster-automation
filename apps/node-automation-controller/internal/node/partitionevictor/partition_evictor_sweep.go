@@ -59,7 +59,7 @@ func (s *partitionSweep) census(ctx context.Context) error {
 	s.nodes = nodes
 	s.flagged = map[string]bool{}
 	for i := range nodes {
-		if kube.IsControlPlane(&nodes[i]) {
+		if kube.IsControlPlane(&nodes[i]) || kube.IsVirtualNode(&nodes[i]) {
 			continue
 		}
 		s.total++

@@ -1,6 +1,7 @@
 package corednswatchdog
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -65,7 +66,7 @@ func TestH32LogHitWatermarkedByTimestampsAndDNSHelpers(t *testing.T) {
 
 func TestM4BoundedForEachPanicRecoversSafely(t *testing.T) {
 	var okCount atomic.Int32
-	boundedForEach([]string{"a", "b", "c"}, func(i int) {
+	boundedForEach(t.Context(), []string{"a", "b", "c"}, func(i int) {
 		if i == 0 {
 			panic("probe worker panic")
 		}
@@ -96,6 +97,7 @@ func TestM37CoreDNSWatchdogAllSubDefects(t *testing.T) {
 		cs := fake.NewSimpleClientset(deploy, p1, p2, node1)
 		testutil.EmulateEviction(cs)
 		w := newCDNSWatchdog(cs)
+		w.logHitFn = nil
 		w.now = func() time.Time { return now }
 
 		overlayCtx := kube.WithSweepOverlay(ctx)
@@ -125,6 +127,7 @@ func TestM37CoreDNSWatchdogAllSubDefects(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(deploy, node1, loopPod)
 		w := newCDNSWatchdog(cs)
+		w.logHitFn = nil
 		w.now = func() time.Time { return now }
 		err := w.recoverLoopCrashPodsWithPods(ctx, []string{"cdns-loop"},
 			map[string]types.UID{"cdns-loop": loopPod.UID},
@@ -220,6 +223,7 @@ func TestM37CoreDNSWatchdogAllSubDefects(t *testing.T) {
 		cs := fake.NewSimpleClientset(deploy, p1, node1)
 		testutil.EmulateEviction(cs)
 		w := newCDNSWatchdog(cs)
+		w.logHitFn = nil
 		w.now = func() time.Time { return now }
 
 		// Should skip due to ObservedGeneration != Generation, NOT panic/mutate.
@@ -278,4 +282,98 @@ func TestH34AndL15CoreDNSWatchdog(t *testing.T) {
 		t.Fatalf("ListPodsCached error delta = %v, want 1", got)
 	}
 	_ = strings.Contains
+}
+
+func TestH8H9M10CoreDNSWatchdogFixes(t *testing.T) {
+	t.Run("H8_loop_target_breaker_resets_only_on_running_ready_or_two_absent_sweeps", func(t *testing.T) {
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		t.Cleanup(func() { heal.ConfigureTargetBreaker(0, 0) })
+		heal.ConfigureTargetBreaker(1, time.Hour)
+
+		w := &coreDNSWatchdog{
+			queue:          "coredns-stale-watchdog",
+			loopHealedKeys: map[string]bool{"loop-node/n1": true},
+		}
+		key := "loop-node/n1"
+		if ok, _ := heal.TryAcquireTarget(w.queue, key, now); !ok {
+			t.Fatal("initial TryAcquireTarget failed")
+		}
+		if ok, _ := heal.TryAcquireTarget(w.queue, key, now); ok {
+			t.Fatal("target breaker should be exhausted after limit=1")
+		}
+
+		// Scheduled but NOT Running+Ready (Pending/Unready) -> breaker stays OPEN.
+		w.resetHealthyLoopTargets(t.Context(), nil, map[string]bool{key: true}, map[string]bool{})
+		if ok, _ := heal.TryAcquireTarget(w.queue, key, now); ok {
+			t.Fatal("H8: unready scheduled pod must NOT reset TargetBreaker")
+		}
+
+		// 1st sweep with no pod scheduled -> breaker still OPEN.
+		w.resetHealthyLoopTargets(t.Context(), nil, map[string]bool{}, map[string]bool{})
+		if ok, _ := heal.TryAcquireTarget(w.queue, key, now); ok {
+			t.Fatal("H8: single absent sweep must NOT reset TargetBreaker")
+		}
+
+		// Scheduled + Running+Ready -> breaker resets!
+		w.resetHealthyLoopTargets(t.Context(), nil, map[string]bool{key: true}, map[string]bool{key: true})
+		if ok, _ := heal.TryAcquireTarget(w.queue, key, now); !ok {
+			t.Fatal("H8: Running+Ready convergence should reset TargetBreaker")
+		}
+	})
+
+	t.Run("H9_canceled_ctx_skips_layer2_streak_bump", func(t *testing.T) {
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		p1 := cdnsPod("cdns-a", "10.0.0.1")
+		deploy := cdnsDeployment(1, 1, nil)
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "app-svc", Namespace: "app", CreationTimestamp: metav1.NewTime(now.Add(-time.Hour))},
+			Spec:       corev1.ServiceSpec{ClusterIP: "10.96.0.10"},
+		}
+		epReady := true
+		slice := &discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "app-svc-1", Namespace: "app", ResourceVersion: "10",
+				Labels: map[string]string{discoveryv1.LabelServiceName: "app-svc"},
+			},
+			Endpoints: []discoveryv1.Endpoint{{Addresses: []string{"10.1.0.5"}, Conditions: discoveryv1.EndpointConditions{Ready: &epReady}}},
+		}
+		cs := fake.NewSimpleClientset(deploy, p1, svc, slice)
+		cancelCtx, cancel := context.WithCancel(t.Context())
+		w := newCDNSWatchdog(cs)
+		w.logHitFn = nil
+		w.now = func() time.Time { return now }
+		w.dnsFn = func(_ context.Context, _ string, _ string) ([]string, error) {
+			cancel()
+			return nil, context.Canceled
+		}
+		w.logHitFn = func(_ context.Context, _ string) string { return "" }
+		_ = w.run(cancelCtx)
+		if count := w.streak.Count("cdns-a"); count != 0 {
+			t.Fatalf("H9: canceled context bumped Layer-2 streak to %d, want 0", count)
+		}
+	})
+
+	t.Run("M10_inconclusive_log_read_preserves_logStreak", func(t *testing.T) {
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		p1 := cdnsPod("cdns-a", "10.0.0.1")
+		deploy := cdnsDeployment(1, 1, nil)
+		cs := fake.NewSimpleClientset(deploy, p1)
+		cs.PrependReactor("get", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() == "log" {
+				return true, nil, errors.New("log stream unavailable")
+			}
+			return false, nil, nil
+		})
+		w := newCDNSWatchdog(cs)
+		w.logHitFn = nil
+		w.now = func() time.Time { return now }
+		w.dnsFn = func(_ context.Context, _ string, _ string) ([]string, error) { return []string{"10.96.0.1"}, nil }
+		w.logStreak.Hit("cdns-a")
+		if err := w.run(t.Context()); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if got := w.logStreak.Count("cdns-a"); got != 1 {
+			t.Fatalf("M10: inconclusive log read reset logStreak to %d, want 1", got)
+		}
+	})
 }

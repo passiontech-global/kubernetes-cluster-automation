@@ -86,7 +86,7 @@ func (w *coreDNSWatchdog) sweepNXDOMAINStale(
 		err      error
 	}
 	results := make([]nxRes, len(names))
-	boundedForEach(names, func(i int) {
+	boundedForEach(ctx, names, func(i int) {
 		results[i].nxdomain, results[i].err = w.checkPodNXDOMAIN(ctx, podIP[names[i]], target.fqdn)
 	})
 

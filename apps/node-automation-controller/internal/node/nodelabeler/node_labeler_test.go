@@ -494,3 +494,21 @@ func TestNodeLabelerDeepCopiesCachedNodesBeforeMutatingLabels(t *testing.T) {
 		t.Fatalf("cached node Labels mutated in place with compat label: %v", origLabels)
 	}
 }
+
+func TestH10NodeLabelerSkipsVirtualNodes(t *testing.T) {
+	vnode := testutil.Node("vk-node", corev1.ConditionTrue, map[string]string{
+		"type": "virtual-kubelet",
+	})
+	cs := fake.NewSimpleClientset(vnode)
+	r := &nodeLabeler{
+		cs:         cs,
+		queue:      "node-labeler",
+		compatHeal: true,
+	}
+	if _, err := r.Reconcile(t.Context(), reconcile.Request{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := nodePatchActions(cs); got != 0 {
+		t.Fatalf("H10: virtual node patched %d times, want 0", got)
+	}
+}

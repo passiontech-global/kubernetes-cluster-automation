@@ -127,7 +127,7 @@ func (w *coreDNSWatchdog) dnsLayerProbe(ctx context.Context, podIP map[string]st
 		err error
 	}
 	results := make([]dnsVerdict, len(names))
-	boundedForEach(names, func(i int) {
+	boundedForEach(ctx, names, func(i int) {
 		results[i].ips, results[i].err = w.dnsFn(ctx, podIP[names[i]], fqdn)
 	})
 	res := dnsProbeResults{names: names, fresh: make(map[string]int, len(names))}

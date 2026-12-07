@@ -257,6 +257,11 @@ func (w *pdbDeadlockWatchdog) run(ctx context.Context) error {
 				continue
 			}
 			key := p.Namespace + "/" + p.Name + "/" + r.name
+			if r.name == pdbReasonCordonedNode && !podsListed {
+				if _, tracked := w.firstSeen.Seen(key, now); !tracked {
+					continue
+				}
+			}
 			seen[key] = struct{}{}
 			first, tracked := w.firstSeen.Observe(key, now)
 			if !tracked || now.Sub(first) < r.minAge {

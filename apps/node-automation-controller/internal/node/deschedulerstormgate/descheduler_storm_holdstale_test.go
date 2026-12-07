@@ -419,3 +419,27 @@ func TestStormGateNHCPauseFreshStampsFirstSeen(t *testing.T) {
 		t.Fatalf("fresh pause warned %d times, want 0", got)
 	}
 }
+
+func TestM11StormGateNHCErrorDoesNotMaskPauseAction(t *testing.T) {
+	// NodeHealthCheck returns an API error on list, while cluster nodes are storming.
+	// M-11: applyVerdict runs BEFORE checkNHCPauseStale so descheduler is still gated.
+	dyn := stormGateDynFake()
+	dyn.PrependReactor("list", "nodehealthchecks", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("nhc list failed")
+	})
+	cs := fake.NewSimpleClientset(
+		testutil.Node("n1", corev1.ConditionFalse, nil),
+		testutil.Node("n2", corev1.ConditionFalse, nil),
+		deschedulerDeploy(1, nil))
+	r := &deschedulerStormGate{cs: cs, dyn: dyn, recorder: events.NewFakeRecorder(16)}
+	if _, err := r.Reconcile(ctx, reconcile.Request{}); err == nil {
+		t.Fatal("expected NHC list error to be returned via errors.Join")
+	}
+	dep, err := cs.AppsV1().Deployments("kube-system").Get(ctx, "descheduler", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dep.Spec.Replicas == nil || *dep.Spec.Replicas != 0 {
+		t.Fatalf("M11: descheduler replicas = %v, want 0 even when NHC check fails", dep.Spec.Replicas)
+	}
+}

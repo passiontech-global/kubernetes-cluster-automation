@@ -1610,3 +1610,43 @@ func TestPDBReliefHardeningH31(t *testing.T) {
 		}
 	})
 }
+
+func TestPDBWatchdogM8M9Fixes(t *testing.T) {
+	t.Run("M8_self_heal_audit_on_pdb_suppresses_relief_pod_delete", func(t *testing.T) {
+		clock := time.Now()
+		pdb := pdwBlockedPDB("app", "audit-pdb", 3, 2, 1)
+		always := policyv1.AlwaysAllow
+		pdb.Spec.UnhealthyPodEvictionPolicy = &always
+		pdb.Annotations = map[string]string{kube.AnnoSelfHeal: heal.SelfHealModeAudit}
+		pod := pdwUnreadyPod("app", "web-0", "node-cordoned", 45*time.Minute, "CrashLoopBackOff")
+		cs := fake.NewSimpleClientset(pdb, pod, pdwStaticCordonedNode("node-cordoned"))
+		w := pdwReliefWatchdog(cs, &clock)
+
+		w.relieveCordonedBlock(context.Background(), logr.Discard(), clock,
+			pdb, map[string]bool{"node-cordoned": true})
+
+		if _, err := cs.CoreV1().Pods("app").Get(context.Background(), "web-0", metav1.GetOptions{}); err != nil {
+			t.Fatalf("M8: self-heal=audit on PDB must suppress pod delete: %v", err)
+		}
+	})
+
+	t.Run("M9_pod_list_error_does_not_fabricate_untracked_cordoned_block", func(t *testing.T) {
+		clock := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		pdb := pdwBlockedPDB("app", "fresh-pdb", 3, 2, 0)
+		cs := fake.NewSimpleClientset(pdb, pdwStaticCordonedNode("node-cordoned"))
+		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("pods list error")
+		})
+		w := &pdbDeadlockWatchdog{
+			cs:    cs,
+			queue: "pdb-deadlock-watchdog",
+			now:   func() time.Time { return clock },
+		}
+		if err := w.run(context.Background()); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if _, seen := w.firstSeen.Seen("app/fresh-pdb/"+pdbReasonCordonedNode, clock); seen {
+			t.Fatal("M9: pod list error fabricated untracked cordoned_node_blocked entry")
+		}
+	})
+}
