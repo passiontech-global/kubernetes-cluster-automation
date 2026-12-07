@@ -12,6 +12,7 @@ import (
 	"time"
 
 	ptestutil "github.com/prometheus/client_golang/prometheus/testutil"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -1584,5 +1585,58 @@ func TestCheckNodeHangDaemonFDPressureRespects35PctFleetCap(t *testing.T) {
 	}
 	if cordoned != 1 {
 		t.Fatalf("cordoned = %d, want 1 under 35%% fleet cap", cordoned)
+	}
+}
+
+func TestCheckNodeHangH9UncordonGuards(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+
+	makeStampedWorker := func(name string, taints []corev1.Taint, extraAnnos map[string]string) *corev1.Node {
+		n := probetest.ReadyWorkerNode(name, "", 0, true)
+		n.Annotations = map[string]string{nodeHangPreCordonAnno: nodeHangPreCordonValue}
+		for k, v := range extraAnnos {
+			n.Annotations[k] = v
+		}
+		n.Spec.Taints = taints
+		return n
+	}
+
+	// 1. Fence taint blocks uncordon.
+	nFence := makeStampedWorker("w-fence", []corev1.Taint{{Key: "node.kubernetes.io/out-of-service", Effect: corev1.TaintEffectNoExecute}}, nil)
+	// 2. Maintenance-until annotation blocks uncordon via EvaluateCoord.
+	nMaint := makeStampedWorker("w-maint", nil, map[string]string{
+		nodecond.AnnoClusterMaintenanceUntil: now.Add(time.Hour).UTC().Format(time.RFC3339),
+	})
+	// 3. kured DaemonSet lock holding w-kured blocks uncordon.
+	nKured := makeStampedWorker("w-kured", nil, nil)
+	// 4. Clean cleared worker uncordon proceeds normally.
+	nClear := makeStampedWorker("w-clear", nil, nil)
+
+	kuredDS := &corev1.Node{}
+	_ = kuredDS
+	cs := fake.NewSimpleClientset(nFence, nMaint, nKured, nClear, &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   kuredDaemonSetNS,
+			Name:        kuredDaemonSetName,
+			Annotations: map[string]string{nodecond.KuredLockAnno: `{"nodeID":"w-kured"}`},
+		},
+	})
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, now)
+	chk := NewNodeHangCheck(p)
+
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass || res.Infra != nil {
+		t.Fatalf("expected Pass=true with healthy workers, got %+v", res)
+	}
+
+	for _, blocked := range []string{"w-fence", "w-maint", "w-kured"} {
+		got, _ := cs.CoreV1().Nodes().Get(t.Context(), blocked, metav1.GetOptions{})
+		if !got.Spec.Unschedulable {
+			t.Fatalf("H9 expected %s to remain cordoned while guard active", blocked)
+		}
+	}
+	gotClear, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-clear", metav1.GetOptions{})
+	if gotClear.Spec.Unschedulable {
+		t.Fatal("H9 expected clean w-clear to be uncordoned")
 	}
 }

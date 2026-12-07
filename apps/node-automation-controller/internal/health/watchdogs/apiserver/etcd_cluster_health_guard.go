@@ -24,6 +24,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -164,148 +165,147 @@ func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 		if !sw.OK() {
 			c.etcdAbsentAt = time.Time{}
 			log.V(1).Info("etcd-cluster-health-guard skipped: prometheus unavailable", "error", sw.Err)
-			return rep.Result(&c.emitted, etcdClusterIssueGauge.DeleteLabelValues,
-				"etcd cluster issue: ", ", ")
-		}
-		totSamples := sw.At(0).Samples
-		useSamples := sw.At(1).Samples
-		quotaSamples := sw.At(2).Samples
-		walSamples := sw.At(3).Samples
-		leaderSamples := sw.At(4).Samples
-		lrSamples := sw.At(5).Samples
-		corruptSamples := sw.At(6).Samples
+		} else {
+			totSamples := sw.At(0).Samples
+			useSamples := sw.At(1).Samples
+			quotaSamples := sw.At(2).Samples
+			walSamples := sw.At(3).Samples
+			leaderSamples := sw.At(4).Samples
+			lrSamples := sw.At(5).Samples
+			corruptSamples := sw.At(6).Samples
 
-		hasAnySamples := len(totSamples)+len(useSamples)+len(quotaSamples)+
-			len(walSamples)+len(leaderSamples)+len(lrSamples)+len(corruptSamples) > 0
-		allClean := true
-		for i := range 7 {
-			if sw.At(i).Err != nil {
-				allClean = false
-				break
-			}
-		}
-		if hasAnySamples {
-			c.etcdAbsentAt = time.Time{}
-		} else if allClean && endpErr == nil && !c.hasEtcdPods(ctx) {
-			c.etcdAbsentAt = now
-			c.etcdAbsentEndpoint = endp
-		}
-
-		dbStats := map[string]*etcdMemberDBStats{}
-		getDB := func(s promq.Sample) *etcdMemberDBStats {
-			cluster, member := extractEtcdIdentity(s)
-			k := cluster + "/" + member
-			st := dbStats[k]
-			if st == nil {
-				st = &etcdMemberDBStats{cluster: cluster, member: member}
-				dbStats[k] = st
-			}
-			return st
-		}
-		for _, s := range totSamples {
-			st := getDB(s)
-			st.total = s.Value
-			st.hasTot = true
-		}
-		for _, s := range useSamples {
-			st := getDB(s)
-			st.inUse = s.Value
-			st.hasUse = true
-		}
-		for _, s := range quotaSamples {
-			st := getDB(s)
-			st.quota = s.Value
-			st.hasQ = true
-		}
-		for _, st := range dbStats {
-			if st.hasTot && st.hasQ && st.quota > 0 {
-				ratio := st.total / st.quota
-				switch {
-				case ratio >= etcdQuotaCritRatio:
-					addFinding(st.cluster, st.member, etcdReasonDBQuotaCrit,
-						fmt.Sprintf("etcd db size %.1f%% of backend quota (>=80%%)", ratio*100))
-				case ratio >= etcdQuotaWarnRatio:
-					addFinding(st.cluster, st.member, etcdReasonDBQuotaWarn,
-						fmt.Sprintf("etcd db size %.1f%% of backend quota (>=60%%)", ratio*100))
+			hasAnySamples := len(totSamples)+len(useSamples)+len(quotaSamples)+
+				len(walSamples)+len(leaderSamples)+len(lrSamples)+len(corruptSamples) > 0
+			allClean := true
+			for i := range 7 {
+				if sw.At(i).Err != nil {
+					allClean = false
+					break
 				}
 			}
-			if st.hasTot && st.hasUse && st.total > etcdFragMinDBBytes {
-				fragRatio := (st.total - st.inUse) / st.total
-				if fragRatio > etcdFragRatioThreshold {
-					addFinding(st.cluster, st.member, etcdReasonDBFragHigh,
-						fmt.Sprintf("etcd db fragmentation %.1f%% (>50%%, total=%.0fMiB)", fragRatio*100, st.total/(1024*1024)))
+			if hasAnySamples {
+				c.etcdAbsentAt = time.Time{}
+			} else if allClean && endpErr == nil && !c.hasEtcdPods(ctx) {
+				c.etcdAbsentAt = now
+				c.etcdAbsentEndpoint = endp
+			}
+
+			dbStats := map[string]*etcdMemberDBStats{}
+			getDB := func(s promq.Sample) *etcdMemberDBStats {
+				cluster, member := extractEtcdIdentity(s)
+				k := cluster + "/" + member
+				st := dbStats[k]
+				if st == nil {
+					st = &etcdMemberDBStats{cluster: cluster, member: member}
+					dbStats[k] = st
+				}
+				return st
+			}
+			for _, s := range totSamples {
+				st := getDB(s)
+				st.total = s.Value
+				st.hasTot = true
+			}
+			for _, s := range useSamples {
+				st := getDB(s)
+				st.inUse = s.Value
+				st.hasUse = true
+			}
+			for _, s := range quotaSamples {
+				st := getDB(s)
+				st.quota = s.Value
+				st.hasQ = true
+			}
+			for _, st := range dbStats {
+				if st.hasTot && st.hasQ && st.quota > 0 {
+					ratio := st.total / st.quota
+					switch {
+					case ratio >= etcdQuotaCritRatio:
+						addFinding(st.cluster, st.member, etcdReasonDBQuotaCrit,
+							fmt.Sprintf("etcd db size %.1f%% of backend quota (>=80%%)", ratio*100))
+					case ratio >= etcdQuotaWarnRatio:
+						addFinding(st.cluster, st.member, etcdReasonDBQuotaWarn,
+							fmt.Sprintf("etcd db size %.1f%% of backend quota (>=60%%)", ratio*100))
+					}
+				}
+				if st.hasTot && st.hasUse && st.total > etcdFragMinDBBytes {
+					fragRatio := (st.total - st.inUse) / st.total
+					if fragRatio > etcdFragRatioThreshold {
+						addFinding(st.cluster, st.member, etcdReasonDBFragHigh,
+							fmt.Sprintf("etcd db fragmentation %.1f%% (>50%%, total=%.0fMiB)", fragRatio*100, st.total/(1024*1024)))
+					}
 				}
 			}
-		}
 
-		for _, s := range walSamples {
-			if s.Value > etcdWALFsyncP99ThresholdSecs {
-				cluster, member := extractEtcdIdentity(s)
-				addFinding(cluster, member, etcdReasonWALFsyncSlow,
-					fmt.Sprintf("etcd WAL fsync p99 %.1fms (>100ms)", s.Value*1000))
+			for _, s := range walSamples {
+				if s.Value > etcdWALFsyncP99ThresholdSecs {
+					cluster, member := extractEtcdIdentity(s)
+					addFinding(cluster, member, etcdReasonWALFsyncSlow,
+						fmt.Sprintf("etcd WAL fsync p99 %.1fms (>100ms)", s.Value*1000))
+				}
 			}
-		}
 
-		for _, s := range leaderSamples {
-			if s.Value >= etcdLeaderChangesThreshold {
+			for _, s := range leaderSamples {
+				if s.Value >= etcdLeaderChangesThreshold {
+					cluster, member := extractEtcdIdentity(s)
+					detail := fmt.Sprintf("etcd leader changes %.0f in 15m (>=3)", s.Value)
+					addFinding(cluster, member, etcdReasonLeaderChurn, detail)
+					heal.ResolvePolicy(ctx, c.Policy).Escalate(ctx, heal.EscalationEvent{
+						SourceModule:      CheckNameEtcdClusterHealthGuard,
+						Severity:          "error",
+						GuardrailReason:   etcdReasonLeaderChurn,
+						TargetKind:        "EtcdMember",
+						TargetName:        cluster + "/" + member,
+						EvidenceSummary:   detail,
+						ManualRunbookHint: "Inspect etcd peer network latency, disk WAL fsync latency, and CPU throttling on control-plane nodes",
+					})
+				}
+			}
+
+			liveLearners := map[string]bool{}
+			for _, s := range lrSamples {
+				if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || !(s.Value >= 1) {
+					continue
+				}
 				cluster, member := extractEtcdIdentity(s)
-				detail := fmt.Sprintf("etcd leader changes %.0f in 15m (>=3)", s.Value)
-				addFinding(cluster, member, etcdReasonLeaderChurn, detail)
+				k := cluster + "/" + member
+				liveLearners[k] = true
+				if probefw.Persisted(&c.learnerSeen, k, now, etcdLearnerMinAge, log) {
+					detail := fmt.Sprintf("etcd member stuck as learner >=%s", etcdLearnerMinAge)
+					addFinding(cluster, member, etcdReasonLearnerStuck, detail)
+					heal.ResolvePolicy(ctx, c.Policy).Escalate(ctx, heal.EscalationEvent{
+						SourceModule:      CheckNameEtcdClusterHealthGuard,
+						Severity:          "error",
+						GuardrailReason:   etcdReasonLearnerStuck,
+						TargetKind:        "EtcdMember",
+						TargetName:        k,
+						EvidenceSummary:   detail,
+						ManualRunbookHint: "Check etcd learner promotion logs and snapshot transfer health; promote or remove wedged learner",
+					})
+				}
+			}
+			c.learnerSeen.Prune(func(k string) bool { return liveLearners[k] })
+
+			for _, s := range corruptSamples {
+				if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || !(s.Value >= 1) {
+					continue
+				}
+				cluster, member := extractEtcdIdentity(s)
+				detail := "etcd member reports CORRUPT alarm"
+				addFinding(cluster, member, etcdReasonCorrupt, detail)
 				heal.ResolvePolicy(ctx, c.Policy).Escalate(ctx, heal.EscalationEvent{
 					SourceModule:      CheckNameEtcdClusterHealthGuard,
-					Severity:          "error",
-					GuardrailReason:   etcdReasonLeaderChurn,
+					Severity:          "critical",
+					GuardrailReason:   etcdReasonCorrupt,
 					TargetKind:        "EtcdMember",
 					TargetName:        cluster + "/" + member,
 					EvidenceSummary:   detail,
-					ManualRunbookHint: "Inspect etcd peer network latency, disk WAL fsync latency, and CPU throttling on control-plane nodes",
+					ManualRunbookHint: "DO NOT restart blindly: verify healthy peer hash/revision and restore/re-add corrupted etcd member from snapshot",
 				})
 			}
-		}
-
-		liveLearners := map[string]bool{}
-		for _, s := range lrSamples {
-			if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || !(s.Value >= 1) {
-				continue
-			}
-			cluster, member := extractEtcdIdentity(s)
-			k := cluster + "/" + member
-			liveLearners[k] = true
-			if probefw.Persisted(&c.learnerSeen, k, now, etcdLearnerMinAge, log) {
-				detail := fmt.Sprintf("etcd member stuck as learner >=%s", etcdLearnerMinAge)
-				addFinding(cluster, member, etcdReasonLearnerStuck, detail)
-				heal.ResolvePolicy(ctx, c.Policy).Escalate(ctx, heal.EscalationEvent{
-					SourceModule:      CheckNameEtcdClusterHealthGuard,
-					Severity:          "error",
-					GuardrailReason:   etcdReasonLearnerStuck,
-					TargetKind:        "EtcdMember",
-					TargetName:        k,
-					EvidenceSummary:   detail,
-					ManualRunbookHint: "Check etcd learner promotion logs and snapshot transfer health; promote or remove wedged learner",
-				})
-			}
-		}
-		c.learnerSeen.Prune(func(k string) bool { return liveLearners[k] })
-
-		for _, s := range corruptSamples {
-			if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || !(s.Value >= 1) {
-				continue
-			}
-			cluster, member := extractEtcdIdentity(s)
-			detail := "etcd member reports CORRUPT alarm"
-			addFinding(cluster, member, etcdReasonCorrupt, detail)
-			heal.ResolvePolicy(ctx, c.Policy).Escalate(ctx, heal.EscalationEvent{
-				SourceModule:      CheckNameEtcdClusterHealthGuard,
-				Severity:          "critical",
-				GuardrailReason:   etcdReasonCorrupt,
-				TargetKind:        "EtcdMember",
-				TargetName:        cluster + "/" + member,
-				EvidenceSummary:   detail,
-				ManualRunbookHint: "DO NOT restart blindly: verify healthy peer hash/revision and restore/re-add corrupted etcd member from snapshot",
-			})
 		}
 	}
-	// NodeCondition checks continue to run even when Kine-only PromQL is skipped.
+	// NodeCondition checks continue to run even when Kine-only PromQL or Prometheus is unavailable.
 	if nodes, err := c.AllNodes(ctx); err == nil {
 		for i := range nodes {
 			n := &nodes[i]
@@ -376,7 +376,7 @@ func (c *etcdClusterHealthGuardCheck) emitEvents(ctx context.Context, em *k8seve
 		note := fmt.Sprintf("etcd cluster %q member %q %s: %s",
 			f.cluster, f.member, f.reason, f.detail)
 		em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
-			Namespace: etcdEventNamespace,
+			Namespace: metav1.NamespaceDefault,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",
 				Kind:       "Namespace",

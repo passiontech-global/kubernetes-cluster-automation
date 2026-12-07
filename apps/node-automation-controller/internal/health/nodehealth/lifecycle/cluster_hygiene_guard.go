@@ -233,7 +233,10 @@ func hygieneHasMaintenanceMarker(ctx context.Context, n *corev1.Node) bool {
 		}
 	}
 	annos := kube.EffectiveAnnos(ctx, n)
-	if annos[kube.AnnoPreCordonedBy] != "" || annos[nodecond.KuredLockAnno] != "" {
+	if annos[kube.AnnoPreCordonedBy] != "" ||
+		annos[nodecond.KuredLockAnno] != "" ||
+		annos["passiontech.dev/gpu-xid-cordoned-at"] != "" ||
+		annos["passiontech.dev/gpu-xid63-rma-required"] != "" {
 		return true
 	}
 	for k := range annos {
@@ -305,6 +308,7 @@ func (c *clusterHygieneGuardCheck) gcTerminalDebugPods(ctx context.Context, log 
 		switch {
 		case apierrors.IsNotFound(rawErr):
 			kube.MarkPodDeleted(ctx, pod.UID)
+			c.Census.MarkPodDeleted(pod.UID)
 		case apierrors.IsConflict(rawErr):
 			// Recreated with different UID — skip cleanly.
 		case err != nil:
@@ -312,6 +316,7 @@ func (c *clusterHygieneGuardCheck) gcTerminalDebugPods(ctx context.Context, log 
 			log.Error(err, "orphan terminal debug pod GC failed", "pod", f.target)
 		case executed:
 			kube.MarkPodDeleted(ctx, pod.UID)
+			c.Census.MarkPodDeleted(pod.UID)
 			deleted++
 			log.Info("GC: deleted terminal orphan debug pod", "pod", f.target, "phase", pod.Status.Phase)
 		}

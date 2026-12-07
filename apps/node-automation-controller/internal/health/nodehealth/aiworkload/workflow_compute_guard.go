@@ -399,7 +399,7 @@ func (c *wfCompGuardCheck) deleteAgedWorkflows(
 	deleted := 0
 	for _, cand := range cands {
 		if deleted >= wfCompMaxGCPerSweep {
-			return
+			break
 		}
 		wf := cand.wf
 		ns, name := wf.GetNamespace(), wf.GetName()
@@ -411,7 +411,7 @@ func (c *wfCompGuardCheck) deleteAgedWorkflows(
 		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: wfCompGCCooldown, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
-			return
+			break
 		}
 		if !proceed {
 			continue
@@ -447,16 +447,18 @@ func (c *wfCompGuardCheck) deleteAgedWorkflows(
 			continue
 		}
 		if !executed {
-			if heal.IsDryRunContext(ctx) {
-				return
+			if heal.ResolvePolicy(ctx, c.Policy).IsDryRunContext(ctx) {
+				break
 			}
 			continue
 		}
 		c.Heals.Stamp(healKey, now)
-		c.InvalidateUnstructuredGVR(ctx, k8smeta.GVRArgoWorkflow)
 		deleted++
 		log.Info("GC: deleted aged terminal Argo Workflow without ttlStrategy",
 			"workflow", ns+"/"+name, "uid", wf.GetUID())
+	}
+	if deleted > 0 {
+		c.InvalidateUnstructuredGVR(ctx, k8smeta.GVRArgoWorkflow)
 	}
 }
 

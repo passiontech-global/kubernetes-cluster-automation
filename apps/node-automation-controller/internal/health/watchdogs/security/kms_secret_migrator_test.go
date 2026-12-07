@@ -344,3 +344,70 @@ func TestKMSSecretMigratorHealthyCluster403PreservesProgressAndPass(t *testing.T
 		t.Fatalf("403 secrets must preserve progress=1, got %v", m)
 	}
 }
+
+func TestKMSSecretMigratorH6ForbiddenBreakAndDryRunCap(t *testing.T) {
+	t.Run("403 Forbidden breaks immediately without hitting subsequent secrets", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_KMS_MIGRATION_TARGET_KEY_ID", "kek-v2")
+		t.Setenv("NODE_AUTOMATION_KMS_MIGRATION_HEAL_ENABLED", "true")
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+		s1 := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "s1", CreationTimestamp: metav1.NewTime(now.Add(-time.Hour))}}
+		s2 := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "s2", CreationTimestamp: metav1.NewTime(now.Add(-time.Hour))}}
+		cs := fake.NewSimpleClientset(s1, s2)
+		var patched []string
+		cs.PrependReactor("patch", "secrets", func(a ktesting.Action) (bool, runtime.Object, error) {
+			pa := a.(ktesting.PatchAction)
+			patched = append(patched, pa.GetName())
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, pa.GetName(), errors.New("forbidden"))
+		})
+
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, now)
+		chk := NewKMSSecretMigrator(p).(*kmsSecretMigratorCheck)
+		beforeErr := probetest.CounterSnapshot(t, p.Name)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if len(patched) != 1 || patched[0] != "s1" {
+			t.Fatalf("expected break after 1st 403 patch attempt, got %v", patched)
+		}
+		probetest.AssertCounterDelta(t, p.Name, beforeErr, 0)
+	})
+
+	t.Run("dry-run suppressions count toward kmsMigMaxPatchesPerPass cap", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_KMS_MIGRATION_TARGET_KEY_ID", "kek-v2")
+		t.Setenv("NODE_AUTOMATION_KMS_MIGRATION_HEAL_ENABLED", "true")
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+		objs := make([]runtime.Object, 0, kmsMigMaxPatchesPerPass+2)
+		for i := range kmsMigMaxPatchesPerPass {
+			objs = append(objs, &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:         "default",
+					Name:              fmt.Sprintf("a-dry-%02d", i),
+					CreationTimestamp: metav1.NewTime(now.Add(-time.Hour)),
+					Annotations:       map[string]string{kube.AnnoSelfHeal: "audit"},
+				},
+			})
+		}
+		objs = append(objs, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "default",
+				Name:              "z-live-after-cap",
+				CreationTimestamp: metav1.NewTime(now.Add(-time.Hour)),
+			},
+		})
+		cs := fake.NewSimpleClientset(objs...)
+		var livePatched []string
+		cs.PrependReactor("patch", "secrets", func(a ktesting.Action) (bool, runtime.Object, error) {
+			livePatched = append(livePatched, a.(ktesting.PatchAction).GetName())
+			return false, nil, nil
+		})
+
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, now)
+		chk := NewKMSSecretMigrator(p).(*kmsSecretMigratorCheck)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if len(livePatched) != 0 {
+			t.Fatalf("expected 0 live patches after %d dry-run suppressions reached pass cap, got %v", kmsMigMaxPatchesPerPass, livePatched)
+		}
+	})
+}

@@ -132,6 +132,12 @@ func (c *nativeSidecarHealthGuardCheck) tryResizeSidecar(
 	case probefw.ResizeDryRun:
 		return nativeSidecarResizeDryRun
 	case probefw.ResizeCapReached:
+		resizeKey := probefw.SelfHealKey(CheckNameNativeSidecarHealthGuard, podKey+"/"+sidecar)
+		if c.Heals.CooledDown(resizeKey, nativeSidecarCooldown, now) {
+			log.V(1).Info("native-sidecar 2x memory limit cap reached — still in resize cooldown, skipping bounce",
+				"pod", podKey, "sidecar", sidecar, "limit", curLimit.String())
+			return nativeSidecarResizeSkipped
+		}
 		log.V(1).Info("native-sidecar 2x memory limit cap reached — falling back to pod bounce",
 			"pod", podKey, "sidecar", sidecar, "limit", curLimit.String())
 		return nativeSidecarResizeFallback
@@ -139,7 +145,11 @@ func (c *nativeSidecarHealthGuardCheck) tryResizeSidecar(
 		log.Info("SKIP: native-sidecar resize — insufficient node memory headroom, falling back",
 			"pod", podKey, "node", pod.Spec.NodeName, "neededBytes", newLimit.Value()-curLimit.Value())
 		return nativeSidecarResizeFallback
-	case probefw.ResizeActivePending, probefw.ResizeContainerMissing:
+	case probefw.ResizeActivePending:
+		log.V(1).Info("native-sidecar in-place resize active/pending — skipping bounce",
+			"pod", podKey, "sidecar", sidecar)
+		return nativeSidecarResizeSkipped
+	case probefw.ResizeContainerMissing:
 		return nativeSidecarResizeFallback
 	case probefw.ResizeUnsupportedOrGone:
 		log.Info("SKIP: native-sidecar /resize unsupported or rejected — falling back to bounce",

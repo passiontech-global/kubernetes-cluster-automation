@@ -528,12 +528,53 @@ func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
 // ratio. Returns the updated cordoned-worker count.
 func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
 	uncordon []string, cordoned int, nodes []corev1.Node) int {
+	if len(uncordon) == 0 {
+		return cordoned
+	}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameNodeHang)
 	now := p.Now()
+	ds, dsErr := p.DaemonSet(ctx, kuredDaemonSetNS, kuredDaemonSetName)
+	if dsErr != nil {
+		log.Info("WARN: kured DaemonSet lookup failed — deferring hang precordon uncordon",
+			"error", dsErr)
+		p.IncError(ctx)
+		return cordoned
+	}
+	var dsLockRaw string
+	if ds != nil {
+		dsLockRaw = ds.Annotations[nodecond.KuredLockAnno]
+	}
 	slices.Sort(uncordon)
 	nodesDirty := false
 	for _, name := range uncordon {
 		target := kube.NodeByName(nodes, name)
+		if target == nil {
+			continue
+		}
+		if kube.HasRemediationOrFenceTaint(target) ||
+			nodecond.EvaluateCoord(kube.EffectiveAnnos(ctx, target), nodeTaintKeys(target), now).Active ||
+			kuredLockBlocksNode(dsLockRaw, name) {
+			log.V(1).Info("DEFER: skip hang precordon uncordon while remediation/maintenance lock active", "node", name)
+			continue
+		}
+		ck := probefw.SelfHealKey(CheckNameNodeHang, "uncordon/"+name)
+		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{
+			Key:                ck,
+			Now:                now,
+			Scope:              heal.ScopeClusterWideOnly,
+			SkipBudget:         true,
+			SkipPartitionGuard: true,
+		})
+		if unverifiable {
+			p.IncError(ctx)
+			if nodesDirty {
+				p.InvalidateNodes(ctx)
+			}
+			return cordoned
+		}
+		if !proceed {
+			continue
+		}
 		payload, err := kube.MergePatchAnnos(map[string]any{
 			nodeHangPreCordonAnno: nil, // merge-patch delete — lift our stamp
 		})
@@ -549,10 +590,7 @@ func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
 			log.Error(err, "hang precordon uncordon patch marshal failed", "node", name)
 			continue
 		}
-		var obj metav1.Object
-		if target != nil {
-			obj = target
-		}
+		var obj metav1.Object = target
 		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
 			CS:     p.CS,
 			Obj:    obj,

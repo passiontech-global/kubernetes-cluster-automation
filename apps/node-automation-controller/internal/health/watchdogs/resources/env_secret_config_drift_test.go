@@ -233,7 +233,7 @@ func TestEnvDriftDetectObserveAndFreshPodSelfResolve(t *testing.T) {
 	if patchCount != 0 {
 		t.Fatalf("opt-out/default reload patched deployment (%d)", patchCount)
 	}
-	evs, _ := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
+	evs, _ := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
 	if len(evs.Items) != 1 || evs.Items[0].Reason != envDriftEventReason {
 		t.Fatalf("expected 1 Warning Event %s, got %+v", envDriftEventReason, evs.Items)
 	}

@@ -577,7 +577,7 @@ func (c *imageResilienceAuditorCheck) evictGhostEphemeralOffenders(
 		}) {
 		case probefw.EvictUnverifiable:
 			return
-		case probefw.EvictApplied:
+		case probefw.EvictApplied, probefw.EvictDryRun:
 			evictedNodes[pod.Spec.NodeName] = true
 		}
 	}

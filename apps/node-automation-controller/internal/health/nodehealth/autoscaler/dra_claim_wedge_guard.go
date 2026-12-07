@@ -179,6 +179,7 @@ func (c *draClaimWedgeGuardCheck) auditWedgedResourceClaims(
 	liveFirstSeen := map[string]bool{}
 	driverBounces := 0
 
+	claimsMutated := false
 	for i := range rawClaims {
 		var claim resourcev1.ResourceClaim
 		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(rawClaims[i].Object, &claim); err != nil {
@@ -213,12 +214,8 @@ func (c *draClaimWedgeGuardCheck) auditWedgedResourceClaims(
 			if !allReservedConsumersDead(&claim, podByKey, nodeByName, nodesKnown, now, minAge) {
 				continue
 			}
-			refTime := claim.CreationTimestamp.Time
-			if claim.Status.Allocation.AllocationTimestamp != nil && !claim.Status.Allocation.AllocationTimestamp.IsZero() {
-				refTime = claim.Status.Allocation.AllocationTimestamp.Time
-			}
 			fsKey := claimKey + "/" + draReasonZombieReserved
-			if !c.claimPersisted(log, now, minAge, fsKey, refTime, liveFirstSeen) {
+			if !c.claimPersisted(log, now, minAge, fsKey, time.Time{}, liveFirstSeen) {
 				continue
 			}
 			reason = draReasonZombieReserved
@@ -230,12 +227,8 @@ func (c *draClaimWedgeGuardCheck) auditWedgedResourceClaims(
 			}
 			node := nodeByName[pinned]
 			if node == nil {
-				refTime := claim.CreationTimestamp.Time
-				if claim.Status.Allocation.AllocationTimestamp != nil && !claim.Status.Allocation.AllocationTimestamp.IsZero() {
-					refTime = claim.Status.Allocation.AllocationTimestamp.Time
-				}
 				fsKey := claimKey + "/" + draReasonDeadNodeAllocation
-				if !c.claimPersisted(log, now, minAge, fsKey, refTime, liveFirstSeen) {
+				if !c.claimPersisted(log, now, minAge, fsKey, time.Time{}, liveFirstSeen) {
 					continue
 				}
 			} else if !nodeDeadPastAge(node, now, minAge) {
@@ -255,11 +248,16 @@ func (c *draClaimWedgeGuardCheck) auditWedgedResourceClaims(
 		}
 		switch reason {
 		case draReasonZombieReserved:
-			c.clearReservedFor(ctx, log, now, &claim)
+			if c.clearReservedFor(ctx, log, now, &claim) {
+				claimsMutated = true
+			}
 		case draReasonTerminatingStuck:
 			cleared := false
 			if len(claim.Status.ReservedFor) > 0 && allReservedConsumersDead(&claim, podByKey, nodeByName, nodesKnown, now, minAge) {
 				cleared = c.clearReservedFor(ctx, log, now, &claim)
+				if cleared {
+					claimsMutated = true
+				}
 			}
 			if !cleared && driverBounces < draClaimMaxDriverBouncesPerSweep {
 				if pinned := pinnedNodeName(&claim); pinned != "" && (!nodesKnown || (nodeByName[pinned] != nil && !nodeDeadPastAge(nodeByName[pinned], now, minAge))) {
@@ -269,6 +267,9 @@ func (c *draClaimWedgeGuardCheck) auditWedgedResourceClaims(
 		}
 	}
 
+	if claimsMutated {
+		c.InvalidateUnstructuredGVR(ctx, k8smeta.GVRResourceClaim)
+	}
 	c.firstSeen.Prune(func(k string) bool { return liveFirstSeen[k] })
 	return nil
 }
@@ -496,7 +497,6 @@ func (c *draClaimWedgeGuardCheck) clearReservedFor(
 
 	c.Heals.Stamp(ck, now)
 	draClaimHealsTotal.WithLabelValues("clear_reserved_for").Inc()
-	c.InvalidateUnstructuredGVR(ctx, k8smeta.GVRResourceClaim)
 	log.Info("PATCH: cleared dead status.reservedFor on wedged ResourceClaim", "claim", claimKey)
 	return true
 }

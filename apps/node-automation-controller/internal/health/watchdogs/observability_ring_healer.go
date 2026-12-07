@@ -130,29 +130,24 @@ func (p *observabilityPipelineCheck) reconcileObsRings(
 		return
 	}
 
-	pods, err := p.AllPods(ctx)
-	if err != nil {
-		log.V(1).Info("observability ring check: list pods failed — skipping", "error", err)
-		return
-	}
-	podsByNS := map[string][]*corev1.Pod{}
-	for i := range pods {
-		podsByNS[pods[i].Namespace] = append(podsByNS[pods[i].Namespace], &pods[i])
-	}
-
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameObservabilityPipelineGuard)
 	p.ringEmitted.Begin()
 	liveSeen := map[string]bool{}
-	allQueriesOK := true
+	failedComponents := map[string]bool{}
 
 	for _, ep := range endpoints {
 		peers, ferr := p.fetchRingPeers(ctx, ep.url)
 		if ferr != nil {
-			allQueriesOK = false
+			failedComponents[ep.component] = true
 			log.Info("WARN: observability ring fetch failed", "component", ep.component, "url", ep.url, "error", ferr)
 			continue
 		}
-		nsPods := podsByNS[ep.namespace]
+		nsPods, perr := p.PodsIn(ctx, ep.namespace)
+		if perr != nil {
+			failedComponents[ep.component] = true
+			log.V(1).Info("observability ring check: list pods failed — carrying", "namespace", ep.namespace, "error", perr)
+			continue
+		}
 		for _, peer := range peers {
 			st := strings.ToUpper(strings.TrimSpace(peer.State))
 			if st != "UNHEALTHY" && st != "LEAVING" {
@@ -193,7 +188,7 @@ func (p *observabilityPipelineCheck) reconcileObsRings(
 			if svc, serr := p.Service(ctx, ep.namespace, ep.svcName); serr == nil && svc != nil {
 				targetObj = svc
 			}
-			if heal.CheckDryRunAt(ctx, p.CS, targetObj, "forget-ring-peer", now) {
+			if heal.ResolvePolicy(ctx, p.Policy).CheckDryRunAt(ctx, p.CS, targetObj, "forget-ring-peer", now) {
 				p.RefundGrant(ctx, now)
 				continue
 			}
@@ -224,10 +219,22 @@ func (p *observabilityPipelineCheck) reconcileObsRings(
 		}
 	}
 
-	if allQueriesOK {
-		p.ringPeerSeen.Prune(func(k string) bool { return liveSeen[k] })
-		p.ringEmitted.Prune(obsRingStalePeersGauge.DeleteLabelValues)
+	if len(failedComponents) > 0 {
+		for mk, lv := range p.ringEmitted.Last() {
+			if failedComponents[mk.component] {
+				p.ringEmitted.Set(obsRingStalePeersGauge, 1, mk, lv...)
+				rep.Find(fmt.Sprintf("%s_ring_stale(%s:%s)", mk.component, mk.peer, mk.state))
+			}
+		}
 	}
+	p.ringPeerSeen.Prune(func(k string) bool {
+		if liveSeen[k] {
+			return true
+		}
+		comp, _, _ := strings.Cut(k, "/")
+		return failedComponents[comp]
+	})
+	p.ringEmitted.Prune(obsRingStalePeersGauge.DeleteLabelValues)
 }
 
 func (p *observabilityPipelineCheck) httpClientOrDefault() *http.Client {

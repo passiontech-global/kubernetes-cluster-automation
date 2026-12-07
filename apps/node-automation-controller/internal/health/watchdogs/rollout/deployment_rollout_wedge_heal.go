@@ -79,10 +79,10 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 			continue
 		}
 		deletedPods++
-		// Tombstone the UID in the sweep overlay: later checks in the
-		// same sweep must not act on (or re-delete) this pod without
-		// paying for another pod census LIST.
+		// Tombstone the UID in the sweep overlay and shared census: later
+		// checks in the same sweep must not act on (or re-delete) this pod.
 		kube.MarkPodDeleted(ctx, pod.UID)
+		p.Census.MarkPodDeleted(pod.UID)
 		log.Info("GC: deleted terminal pod blocking rollout",
 			"pod", ns+"/"+pod.Name, "deployment", ns+"/"+name)
 	}
@@ -274,7 +274,7 @@ func (p *deploymentRolloutWedgeCheck) emitWedgeEvent(ctx context.Context,
 	em.OnError = func() { p.IncError(ctx) }
 	em.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      "deployment-rollout-wedge-" + now.Format("20060102-150405"),
-		Namespace: "kube-system",
+		Namespace: metav1.NamespaceDefault,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",
 			Kind:       "Namespace",

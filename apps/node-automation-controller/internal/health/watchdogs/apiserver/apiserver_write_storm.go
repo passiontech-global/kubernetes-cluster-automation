@@ -25,6 +25,7 @@
 package apiserver
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -140,14 +141,14 @@ func init() {
 // from: mutating-request rate, write-path p99 latency, and the top
 // write talkers that name the offender.
 const (
-	writeStormRateQuery = `sum(rate(apiserver_request_total{verb=~"PUT|PATCH|CREATE"}[5m]))`
+	writeStormRateQuery = `sum(rate(apiserver_request_total{verb=~"PUT|PATCH|POST"}[5m]))`
 	writeStormP99Query  = `histogram_quantile(0.99, sum by (le) ` +
-		`(rate(apiserver_request_duration_seconds_bucket{verb=~"PUT|PATCH|CREATE",code=~"2.."}[5m])))`
-	// apiserver_request_total labels the caller "client" (the
-	// impersonated username), NOT "user" — grouping by user yields
-	// an empty label and every offender reports as "-/resource".
+		`(rate(apiserver_request_duration_seconds_bucket{verb=~"PUT|PATCH|POST"}[5m])))`
+	// Stock kube-apiserver (1.14+) omits the "client" label on
+	// apiserver_request_total; Prometheus sum by (client, resource)
+	// still preserves "resource" and Go maps empty client to "-".
 	writeStormTopQuery = `topk(5, sum by (client, resource) ` +
-		`(rate(apiserver_request_total{verb=~"PUT|PATCH|CREATE"}[5m])))`
+		`(rate(apiserver_request_total{verb=~"PUT|PATCH|POST"}[5m])))`
 )
 
 // Run evaluates the write-storm signature: mutating rate above
@@ -267,17 +268,19 @@ func (p *apiserverWriteStormCheck) emitWriteStormEvent(ctx context.Context,
 	log logr.Logger, top []promq.Sample, now time.Time) {
 
 	ck := probefw.SelfHealKey(CheckNameAPIServerWriteStorm, "event")
-	msg := "apiserver write storm: PUT/PATCH/CREATE rate + write p99 sustained"
+	msg := "apiserver write storm: PUT/PATCH/POST rate + write p99 sustained"
 	if len(top) > 0 {
 		s := top[0]
+		client := cmp.Or(s.Label("client"), "-")
+		resource := cmp.Or(s.Label("resource"), "-")
 		msg = fmt.Sprintf("apiserver write storm: top write offender %s/%s",
-			s.Label("client"), s.Label("resource"))
+			client, resource)
 	}
 	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, writeStormEventCooldown, 20, p.Name, now)
 	em.OnError = func() { p.IncError(ctx) }
 	em.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      "apiserver-write-storm-" + now.Format("20060102-150405"),
-		Namespace: "kube-system",
+		Namespace: metav1.NamespaceDefault,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",
 			Kind:       "Namespace",

@@ -347,7 +347,9 @@ func (c *aiInfGuardCheck) evaluateLWS(
 			groupsByLWS[lwsKey][groupIdx] = grp
 		}
 		if aiInfIsLeaderPod(p, lwsName, groupIdx) {
-			grp.leader = p
+			if aiInfBetterLeaderPod(p, grp.leader) {
+				grp.leader = p
+			}
 		} else {
 			grp.workers = append(grp.workers, p)
 		}
@@ -645,4 +647,24 @@ func (c *aiInfGuardCheck) evictOneDegradedLeader(
 			return
 		}
 	}
+}
+
+func aiInfBetterLeaderPod(cand, cur *corev1.Pod) bool {
+	if cur == nil {
+		return true
+	}
+	candLive := cand.DeletionTimestamp == nil
+	curLive := cur.DeletionTimestamp == nil
+	if candLive != curLive {
+		return candLive
+	}
+	candReady := probefw.PodRunningReady(cand)
+	curReady := probefw.PodRunningReady(cur)
+	if candReady != curReady {
+		return candReady
+	}
+	if !cand.CreationTimestamp.Equal(&cur.CreationTimestamp) {
+		return cand.CreationTimestamp.After(cur.CreationTimestamp.Time)
+	}
+	return cand.Name < cur.Name
 }

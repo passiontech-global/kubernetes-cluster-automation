@@ -248,6 +248,7 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Log
 	}
 
 	clearKeep := map[string]bool{}
+	nodesDirty := false
 	var rep probefw.SweepReport
 	for i := range nodes {
 		n := &nodes[i]
@@ -321,7 +322,7 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Log
 							} else if !executed {
 								p.RefundTarget(ctx, CheckNameCPUStealTaintSync, breakerKey, now)
 							} else {
-								p.InvalidateNodes(ctx) // node taints changed
+								nodesDirty = true
 								p.Heals.Stamp(axis.healKeyPrefix+n.Name, now)
 								tainted = true
 								taintedCount++
@@ -362,7 +363,7 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Log
 							p.IncError(ctx)
 							log.Error(err, axis.label+" untaint failed", "node", n.Name)
 						} else if executed {
-							p.InvalidateNodes(ctx) // node taints changed
+							nodesDirty = true
 							tainted = false
 							taintedCount--
 							_ = heal.ClearPersistedFirstSeen(ctx,
@@ -380,6 +381,9 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Log
 		if tainted {
 			rep.Flag(axis.gauge, n.Name, []string{n.Name})
 		}
+	}
+	if nodesDirty {
+		p.InvalidateNodes(ctx) // node taints changed
 	}
 	axis.clearLedger.Prune(func(k string) bool { return clearKeep[k] })
 	return rep.Result(axis.emittedLedger, axis.gauge.DeleteLabelValues,

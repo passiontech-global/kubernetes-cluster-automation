@@ -190,8 +190,8 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 			t.Fatalf("finding must preserve full Kind/ns/name, got %q", res.Why)
 		}
 
-		// Warning Event emitted in kube-system (ignoring initial seed events).
-		evs, _ := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
+		// Warning Event emitted in default for cluster-scoped Namespace regarding.
+		evs, _ := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
 		if len(evs.Items) != 1 || evs.Items[0].Reason != eventChurnEventReason {
 			t.Fatalf("expected 1 APIServerEventChurn Warning Event, got %+v", evs.Items)
 		}

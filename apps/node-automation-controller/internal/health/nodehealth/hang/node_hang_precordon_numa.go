@@ -154,6 +154,7 @@ func (p *nodeHangCheck) reconcileNUMATopologyTaints(
 	}
 
 	// Step 2: opt-in short-lived PreferNoSchedule taint on newly fragmented nodes.
+	nodesDirty := len(untaintedNow) > 0
 	if len(burstNodes) > 0 {
 		candidateNodes := make([]string, 0, len(burstNodes))
 		for nodeName := range burstNodes {
@@ -184,10 +185,17 @@ func (p *nodeHangCheck) reconcileNUMATopologyTaints(
 				continue
 			}
 
-			taintedCount = p.tryApplyNUMATaint(ctx, log, em, n, ownerSummary, eligibleCount, taintedCount, now)
+			nextTainted := p.tryApplyNUMATaint(ctx, log, em, n, ownerSummary, eligibleCount, taintedCount, now)
+			if nextTainted > taintedCount {
+				nodesDirty = true
+			}
+			taintedCount = nextTainted
 		}
 	}
 
+	if nodesDirty {
+		p.InvalidateNodes(ctx)
+	}
 	if len(rep.Findings()) == 0 {
 		return ""
 	}
@@ -273,7 +281,6 @@ func (p *nodeHangCheck) reconcileNUMAUntaints(
 		}
 
 		untainted[n.Name] = true
-		p.InvalidateNodes(ctx)
 		nodeHangNUMATaintsTotal.WithLabelValues(action).Inc()
 		if !hasBurst {
 			p.RecordTargetHealthy(ctx, CheckNameNodeHang, breakerKey)
@@ -373,7 +380,6 @@ func (p *nodeHangCheck) tryApplyNUMATaint(
 	}
 
 	p.numaTaintCooldown.Stamp(cooldownKey, now)
-	p.InvalidateNodes(ctx)
 	nodeHangNUMATaintsTotal.WithLabelValues("taint").Inc()
 	_ = em.Emit(ctx, "numa-taint/"+n.Name, k8sevents.WarningEvent{
 		Name:      k8sevents.TruncatedEventName("numa-taint", n.Name, now),

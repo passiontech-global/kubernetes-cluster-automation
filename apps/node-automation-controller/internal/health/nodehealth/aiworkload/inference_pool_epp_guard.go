@@ -69,7 +69,7 @@ var (
 	infEPPPromQueries = []probefw.PromSweepQuery{
 		{
 			Name:     "ext_proc_errors",
-			Query:    `sum by (namespace, pod, pool, service) (rate(inference_pool_ext_proc_errors_total[5m])) > 0.1`,
+			Query:    `sum by (namespace, pod, pool, inference_pool, service) (rate(inference_pool_ext_proc_errors_total[5m])) > 0.1`,
 			Optional: true,
 		},
 	}
@@ -144,6 +144,12 @@ func (c *infEPPGuardCheck) Run(ctx context.Context) probefw.Result {
 	podsByNS := infEPPGroupPodsByNS(pods)
 
 	liveFirstSeen := map[string]bool{}
+	nsPoolCount := make(map[string]int, len(pools))
+	for i := range pools {
+		if pools[i].GetDeletionTimestamp() == nil {
+			nsPoolCount[pools[i].GetNamespace()]++
+		}
+	}
 	var findings []infEPPFinding
 	var healCandidates []infEPPHealCandidate
 
@@ -152,8 +158,8 @@ func (c *infEPPGuardCheck) Run(ctx context.Context) probefw.Result {
 		if pool.GetDeletionTimestamp() != nil {
 			continue
 		}
-		f, hc := c.evaluatePool(ctx, log, now, pool, podsByNS, svcIndex, sliceIndex,
-			promSpikes, podsOK && svcsOK && slicesOK, liveFirstSeen)
+		f, hc := c.evaluatePool(ctx, log, now, pool, nsPoolCount[pool.GetNamespace()] == 1,
+			podsByNS, svcIndex, sliceIndex, promSpikes, podsOK && svcsOK && slicesOK, liveFirstSeen)
 		findings = append(findings, f...)
 		healCandidates = append(healCandidates, hc...)
 	}
@@ -296,6 +302,7 @@ func (c *infEPPGuardCheck) evaluatePool(
 	log logr.Logger,
 	now time.Time,
 	pool *unstructured.Unstructured,
+	singlePoolInNS bool,
 	podsByNS map[string][]*corev1.Pod,
 	svcIndex map[string]*corev1.Service,
 	sliceIndex map[string][]*discoveryv1.EndpointSlice,
@@ -401,7 +408,7 @@ func (c *infEPPGuardCheck) evaluatePool(
 
 	if backendHealthy {
 		for _, sp := range spikes {
-			if infEPPSpikeMatches(sp, ns, name, eppNS, eppSvcName, eppPodNames) {
+			if infEPPSpikeMatches(sp, ns, name, eppNS, eppSvcName, eppPodNames, singlePoolInNS) {
 				findings = append(findings, infEPPFinding{
 					apiVersion: apiVersion,
 					ns:         ns,
@@ -467,7 +474,7 @@ func (c *infEPPGuardCheck) evictOneWedgedEPP(
 			Pod:              pod,
 			Cooldown:         infEPPHealCooldown,
 			Now:              now,
-			AllowUnowned:     true,
+			AllowUnowned:     false,
 			UseTargetBreaker: true,
 		})
 		switch outcome {
@@ -649,7 +656,7 @@ func infEPPCountReadyEndpoints(slicesList []*discoveryv1.EndpointSlice) int {
 	return ready
 }
 
-func infEPPSpikeMatches(sp infEPPSpike, poolNS, poolName, eppNS, eppSvcName string, eppPods map[string]bool) bool {
+func infEPPSpikeMatches(sp infEPPSpike, poolNS, poolName, eppNS, eppSvcName string, eppPods map[string]bool, singlePoolInNS bool) bool {
 	if sp.ns != "" && sp.ns != poolNS && sp.ns != eppNS {
 		return false
 	}
@@ -662,7 +669,7 @@ func infEPPSpikeMatches(sp infEPPSpike, poolNS, poolName, eppNS, eppSvcName stri
 	if sp.pod != "" && eppPods[sp.pod] {
 		return true
 	}
-	return sp.pool == "" && sp.svc == "" && sp.pod == ""
+	return sp.pool == "" && sp.svc == "" && sp.pod == "" && sp.ns != "" && singlePoolInNS
 }
 
 func infEPPDedupAndSort(findings []infEPPFinding) []infEPPFinding {

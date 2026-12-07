@@ -168,7 +168,7 @@ func TestAutoscalerQuotaPostureGuardVPAConflicts(t *testing.T) {
 	})
 
 	t.Run("KEDA cpu trigger + VPA flagged, prometheus trigger skipped", func(t *testing.T) {
-		vpaCPU := autoscalerPostureTestVPA("keda-ns", "vpa-worker", "InPlaceOrRecreate", "Deployment", "worker", []string{})
+		vpaCPU := autoscalerPostureTestVPA("keda-ns", "vpa-worker", "InPlaceOrRecreate", "Deployment", "worker", nil)
 		vpaProm := autoscalerPostureTestVPA("keda-ns", "vpa-queue", "", "Deployment", "queue-worker", nil)
 		soCPU := autoscalerPostureTestScaledObj("keda-ns", "so-worker", "Deployment", "worker", "cpu")
 		soProm := autoscalerPostureTestScaledObj("keda-ns", "so-queue", "Deployment", "queue-worker", "prometheus")
@@ -891,5 +891,47 @@ func TestAutoscalerPostureOptionalCRD403CarriesLedgerGauges(t *testing.T) {
 		"namespace": "prod", "vpa": "web-vpa", "reason": vpaReasonCPUExceedsAlloc,
 	}); m == nil || m.GetGauge().GetValue() != 1 {
 		t.Fatalf("403 VPA list must carry vpa_unschedulable_recommendation gauge=1 via Ledger, got %v", m)
+	}
+}
+
+func TestAutoscalerQuotaPostureGuardM38EmptyControlledResources(t *testing.T) {
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "w1", Labels: map[string]string{"node-role.kubernetes.io/worker": ""}},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("2"),
+				corev1.ResourceMemory: resource.MustParse("4Gi"),
+			},
+		},
+	}
+	// controlledResources: [] explicitly opts out of container CPU/memory management.
+	vpa := autoscalerPostureTestVPA("prod", "empty-res-vpa", "Auto", "Deployment", "web", []string{})
+	_ = unstructured.SetNestedSlice(vpa.Object, []any{
+		map[string]any{
+			"containerName": "app",
+			"target":        map[string]any{"cpu": "500m", "memory": "512Mi"},
+		},
+	}, "status", "recommendation", "containerRecommendations")
+
+	hpa := &autoscalingv2.HorizontalPodAutoscaler{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "web-hpa"},
+		Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
+			ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{Kind: "Deployment", Name: "web"},
+			Metrics: []autoscalingv2.MetricSpec{{
+				Type:     autoscalingv2.ResourceMetricSourceType,
+				Resource: &autoscalingv2.ResourceMetricSource{Name: corev1.ResourceCPU},
+			}},
+		},
+	}
+
+	kinds := maps.Clone(testutil.DynListKinds())
+	kinds[autoscalerPostureVPAGVR] = "VerticalPodAutoscalerList"
+	dyn := testutil.NewFakeDyn(kinds, vpa)
+	cs := fake.NewSimpleClientset(node, hpa)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewAutoscalerQuotaPostureGuardCheck(p).(*autoscalerPostureCheck)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass || res.Infra != nil {
+		t.Fatalf("M38 expected Pass=true when VPA has controlledResources:[], got %+v", res)
 	}
 }

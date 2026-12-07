@@ -38,6 +38,10 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 
 	var quarantineReady []*apfSAStats
 	for _, st := range stormTargets {
+		if st.observeOnly {
+			// FlowSchema creation requires verified ServiceAccount attribution.
+			continue
+		}
 		if c.streaks.Count(st.key()) >= apfQuarantineConsecutiveReq {
 			quarantineReady = append(quarantineReady, st)
 		}
@@ -55,6 +59,10 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 				}
 			}
 		}
+		return active
+	}
+
+	if len(quarantineReady) == 0 && len(c.activeEmitted.Last()) == 0 && !c.cleanupDue {
 		return active
 	}
 

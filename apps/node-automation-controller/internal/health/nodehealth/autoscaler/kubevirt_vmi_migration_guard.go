@@ -497,6 +497,9 @@ func (c *kubevirtGuardCheck) remediateFindings(
 			}
 		}
 	}
+	if migCancels > 0 {
+		c.InvalidateUnstructuredGVR(ctx, kubevirtGVRVMIMigration)
+	}
 }
 
 func (c *kubevirtGuardCheck) cancelStuckMigration(
@@ -546,7 +549,6 @@ func (c *kubevirtGuardCheck) cancelStuckMigration(
 	}
 	if executed {
 		c.Heals.Stamp(healKey, now)
-		c.InvalidateUnstructuredGVR(ctx, kubevirtGVRVMIMigration)
 		log.Info("DELETE: cancelled stuck VirtualMachineInstanceMigration CR",
 			"migration", mig.GetNamespace()+"/"+mig.GetName())
 		return true

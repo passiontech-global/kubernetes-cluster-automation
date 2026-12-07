@@ -40,6 +40,7 @@ func (c *gpuFleetStragglerGuardCheck) reconcileStragglerTaints(
 	}
 	slices.Sort(names)
 
+	nodesDirty := false
 	for _, nodeName := range names {
 		n := nodeByName[nodeName]
 		if n == nil || n.DeletionTimestamp != nil || kube.IsControlPlane(n) {
@@ -83,9 +84,13 @@ func (c *gpuFleetStragglerGuardCheck) reconcileStragglerTaints(
 		if !executed {
 			continue
 		}
-		c.InvalidateNodes(ctx)
+		nodesDirty = true
 		c.Heals.Stamp(healKey, now)
 		log.Info("TAINT: GPU straggler node tainted PreferNoSchedule", "node", nodeName)
+	}
+	if nodesDirty {
+		c.InvalidateNodes(ctx)
+		nodesDirty = false
 	}
 
 	// Auto-remove taint when a previously tainted node recovers cleanly.
@@ -134,9 +139,12 @@ func (c *gpuFleetStragglerGuardCheck) reconcileStragglerTaints(
 		if !executed {
 			continue
 		}
-		c.InvalidateNodes(ctx)
+		nodesDirty = true
 		c.RecordTargetHealthy(ctx, CheckNameGPUFleetStragglerGuard, n.Name)
 		log.Info("UNTAINT: GPU straggler node recovered cleanly — removed PreferNoSchedule taint", "node", n.Name)
+	}
+	if nodesDirty {
+		c.InvalidateNodes(ctx)
 	}
 }
 
@@ -299,7 +307,7 @@ func (c *gpuFleetStragglerGuardCheck) evaluateZombieGPUWorkloads(
 		deleted := c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameGPUFleetStragglerGuard, TargetKey: targetKey, Pod: pod, Cooldown: gpuStragglerZombieCooldown, Now: now})
 		if !deleted {
 			c.RefundTarget(ctx, CheckNameGPUFleetStragglerGuard, targetKey, now)
-			if heal.IsDryRunContext(ctx) {
+			if heal.ResolvePolicy(ctx, c.Policy).IsDryRunContext(ctx) {
 				return
 			}
 			continue

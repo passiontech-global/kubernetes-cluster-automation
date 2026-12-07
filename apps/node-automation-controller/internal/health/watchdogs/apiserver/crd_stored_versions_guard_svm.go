@@ -298,6 +298,7 @@ func (c *crdStoredVerCheck) maybeRetryFailedSVMs(
 			return err
 		})
 		if cerr != nil {
+			c.InvalidateUnstructuredGVR(ctx, gvr)
 			if !apierrors.IsAlreadyExists(cerr) && !apierrors.IsForbidden(cerr) {
 				c.IncError(ctx)
 				log.Error(cerr, "recreate StorageVersionMigration failed", "svm", name)
@@ -305,6 +306,7 @@ func (c *crdStoredVerCheck) maybeRetryFailedSVMs(
 			continue
 		}
 		if !created {
+			c.InvalidateUnstructuredGVR(ctx, gvr)
 			continue
 		}
 		c.svmRetryCooldown.Stamp(ck, now)

@@ -22,6 +22,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -101,8 +102,12 @@ func runAPIServerAdmissionTokenGuard(ctx context.Context, sc *probefw.SweepConte
 		},
 	})
 	if !sw.OK() {
-		sc.Log.V(1).Info("apiserver-admission-token-guard skipped: prometheus unavailable", "error", sw.Err)
-		return sc.CarryFinish("prometheus unavailable")
+		if sw.Degraded() {
+			sc.Log.V(1).Info("apiserver-admission-token-guard skipped: prometheus unavailable", "error", sw.Err)
+			return sc.CarryInfraFinish("prometheus unavailable", cmp.Or(sw.Err, errors.New("prometheus circuit open")))
+		}
+		sc.Log.V(1).Info("apiserver-admission-token-guard skipped: prometheus unconfigured")
+		return sc.CarryFinish("prometheus unconfigured")
 	}
 	webhookSamples := sw.At(0).Samples
 	tokenSamples := sw.At(1).Samples
@@ -175,7 +180,7 @@ func emitAdmissionTokenEvents(ctx context.Context, em *k8sevents.EventEmitter, f
 		note := fmt.Sprintf("API server %s anomaly on %q sustained >=%s (value=%.2f)",
 			f.kind, f.target, admissionTokenMinAge, f.value)
 		em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
-			Namespace: admissionTokenEventNamespace,
+			Namespace: metav1.NamespaceDefault,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",
 				Kind:       "Namespace",

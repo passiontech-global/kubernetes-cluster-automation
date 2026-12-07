@@ -262,6 +262,12 @@ func (c *podTerminatingSigkillGuardCheck) reconcilePodSandboxNoIP(
 		if c.sandboxNoIPHealDisabled {
 			continue
 		}
+		if probefw.IsProtectedSystemNamespace(pod.Namespace) ||
+			probefw.IsK0smotronHostedCPNamespace(pod.Namespace) {
+			log.V(1).Info("SKIP delete for PodSandboxNotReady pod due to protected system namespace guard",
+				"pod", podKey, "namespace", pod.Namespace)
+			continue
+		}
 		if healedWorkloads[cand.workloadKey] || healsThisSweep >= podSandboxNoIPMaxHealsSweep {
 			continue
 		}
@@ -297,6 +303,7 @@ func (c *podTerminatingSigkillGuardCheck) forceDeleteSandboxNoIPPod(
 		Cooldown: podSandboxNoIPHealCooldown,
 		Now:      now,
 		Scope:    probefw.ScopeForPodOwner(pod),
+		NodeName: pod.Spec.NodeName,
 	})
 	if unverifiable {
 		c.IncError(ctx)
@@ -312,7 +319,7 @@ func (c *podTerminatingSigkillGuardCheck) forceDeleteSandboxNoIPPod(
 		return false
 	}
 
-	deleted, err := heal.ForceDeletePod(ctx, c.CS, &c.Heals, ck, pod, now)
+	deleted, err := heal.ForceDeletePod(heal.WithPolicy(ctx, c.Policy), c.CS, &c.Heals, ck, pod, now)
 	if err != nil {
 		if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
 			c.RefundTarget(ctx, CheckNamePodTerminatingSigkillGuard, targetKey, now)
@@ -329,7 +336,7 @@ func (c *podTerminatingSigkillGuardCheck) forceDeleteSandboxNoIPPod(
 		c.RefundGrant(ctx, now)
 		return false
 	}
-	c.InvalidatePods(ctx)
+	c.Census.MarkPodDeleted(pod.UID)
 	log.Info("FORCE_DELETE: unblocked Terminating controller pod stuck with IP-less PodSandboxNotReady",
 		"pod", podKey, "node", cand.node.Name, "reason", cand.stuckReason, "terminatingAge", cand.terminatingD.Round(time.Second))
 	return true
@@ -357,7 +364,7 @@ func normalizedSandboxWorkloadKey(pod *corev1.Pod) string {
 }
 
 func isCNIAgentPod(pod *corev1.Pod) bool {
-	if pod.Namespace != "kube-system" {
+	if pod.Namespace != "kube-system" && pod.Namespace != "cilium" {
 		return false
 	}
 	return strings.HasPrefix(pod.Name, "cilium-") ||

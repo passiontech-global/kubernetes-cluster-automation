@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -561,7 +562,7 @@ func (c *HCPGuardianCheck) auditKMCMemoryPressure(
 	if len(c.targetNamespaces) > 0 {
 		nsList := make([]string, 0, len(c.targetNamespaces))
 		for ns := range c.targetNamespaces {
-			nsList = append(nsList, ns)
+			nsList = append(nsList, regexp.QuoteMeta(ns))
 		}
 		slices.Sort(nsList)
 		nsFilter = fmt.Sprintf(`namespace=~"%s"`, strings.Join(nsList, "|"))

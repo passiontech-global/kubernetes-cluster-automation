@@ -132,6 +132,7 @@ func (p *schedulerWatchdogCheck) suspendPreemptingJob(
 		return
 	}
 	p.Heals.Stamp(healKey, now)
+	p.preemptionRestoreDue = true
 	kube.RecordAnnoPatch(ctx, job, patch)
 	p.InvalidateJobs(ctx)
 	log.Info("ACTION: suspended preempting Job with 30m TTL",
@@ -238,6 +239,7 @@ func (p *schedulerWatchdogCheck) trimPreemptingDeployment(
 	}
 
 	p.Heals.Stamp(healKey, now)
+	p.preemptionRestoreDue = true
 	kube.RecordAnnoPatch(ctx, dep, patch)
 	p.InvalidateDeployments(ctx)
 	log.Info("ACTION: trimmed Pending surplus replicas on preempting Deployment",
@@ -252,8 +254,9 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 	jobs []batchv1.Job,
 	deps []appsv1.Deployment,
 	activeKeys map[string]bool,
-) {
+) bool {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameSchedulerWatchdog)
+	stillPending := false
 
 	// Jobs: clear annotation on manual resume, or auto-unsuspend when 30m TTL expires.
 	dirtyJobs := false
@@ -273,6 +276,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 		if job.Spec.Suspend == nil || !*job.Spec.Suspend {
 			patch, err := kube.MergePatchAnnos(map[string]any{annoPreemptionSuspendedUntil: nil})
 			if err != nil {
+				stillPending = true
 				continue
 			}
 			executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
@@ -288,41 +292,50 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 				return err
 			})
 			if perr != nil {
+				stillPending = true
 				log.V(1).Info("WARN: clear Job preemption annotation failed", "job", job.Namespace+"/"+job.Name, "error", perr)
 				continue
 			}
-			if executed {
-				kube.RecordAnnoPatch(ctx, job, patch)
-				dirtyJobs = true
-				if !activeKeys[key] {
-					p.RecordTargetHealthy(ctx, CheckNameSchedulerWatchdog, targetKey)
-				}
+			if !executed {
+				stillPending = true
+				continue
+			}
+			kube.RecordAnnoPatch(ctx, job, patch)
+			dirtyJobs = true
+			if !activeKeys[key] {
+				p.RecordTargetHealthy(ctx, CheckNameSchedulerWatchdog, targetKey)
 			}
 			continue
 		}
 
 		if activeKeys[key] {
+			stillPending = true
 			continue
 		}
 		until, ok := kube.ParseAnnoTime(untilStr)
 		if !ok || now.Before(until) {
+			stillPending = true
 			continue
 		}
 		// M14: do not unsuspend a Job while scheduler-preemption-storm-guard's TTL pause is still active.
 		if kube.PreemptionPauseHeldByOther(ctx, job, annoPreemptionSuspendedUntil, now) {
+			stillPending = true
 			continue
 		}
 
 		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameSchedulerWatchdog, "restore-job/"+job.Namespace+"/"+job.Name), Now: now, SkipPartitionGuard: true})
 		if unverifiable {
+			stillPending = true
 			p.IncError(ctx)
 			break
 		}
 		if !proceed {
+			stillPending = true
 			continue
 		}
 		allowed, _ := p.TryAcquireTarget(ctx, CheckNameSchedulerWatchdog, targetKey, now)
 		if !allowed {
+			stillPending = true
 			p.RefundGrant(ctx, now)
 			continue
 		}
@@ -331,6 +344,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 			map[string]any{"spec": map[string]any{"suspend": false}},
 		)
 		if err != nil {
+			stillPending = true
 			p.RefundGrant(ctx, now)
 			p.RefundTarget(ctx, CheckNameSchedulerWatchdog, targetKey, now)
 			continue
@@ -353,18 +367,21 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 			return err
 		})
 		if perr != nil {
+			stillPending = true
 			if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
 				p.IncError(ctx)
 			}
 			log.Error(perr, "restore preempting Job failed", "job", job.Namespace+"/"+job.Name)
 			continue
 		}
-		if executed {
-			kube.RecordAnnoPatch(ctx, job, patch)
-			dirtyJobs = true
-			p.RecordTargetHealthy(ctx, CheckNameSchedulerWatchdog, targetKey)
-			log.Info("ACTION: auto-restored preempting Job after TTL", "job", job.Namespace+"/"+job.Name)
+		if !executed {
+			stillPending = true
+			continue
 		}
+		kube.RecordAnnoPatch(ctx, job, patch)
+		dirtyJobs = true
+		p.RecordTargetHealthy(ctx, CheckNameSchedulerWatchdog, targetKey)
+		log.Info("ACTION: auto-restored preempting Job after TTL", "job", job.Namespace+"/"+job.Name)
 	}
 	if dirtyJobs {
 		p.InvalidateJobs(ctx)
@@ -401,6 +418,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 				annoPreemptionSuspendedUntil:  nil,
 			})
 			if err != nil {
+				stillPending = true
 				continue
 			}
 			executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
@@ -415,7 +433,9 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 				)
 				return err
 			})
-			if perr == nil && executed {
+			if perr != nil || !executed {
+				stillPending = true
+			} else {
 				kube.RecordAnnoPatch(ctx, dep, patch)
 				dirtyDeps = true
 				if !activeKeys[key] {
@@ -426,28 +446,34 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 		}
 
 		if activeKeys[key] {
+			stillPending = true
 			continue
 		}
 		until, ok := kube.ParseAnnoTime(untilStr)
 		if !ok || now.Before(until) {
+			stillPending = true
 			continue
 		}
 
 		if !kube.TryReserveWorkloadKey(ctx, key) {
+			stillPending = true
 			continue
 		}
 		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameSchedulerWatchdog, "restore-deploy/"+dep.Namespace+"/"+dep.Name), Now: now, SkipPartitionGuard: true})
 		if unverifiable {
+			stillPending = true
 			kube.ReleaseWorkloadKey(ctx, key)
 			p.IncError(ctx)
 			break
 		}
 		if !proceed {
+			stillPending = true
 			kube.ReleaseWorkloadKey(ctx, key)
 			continue
 		}
 		allowed, _ := p.TryAcquireTarget(ctx, CheckNameSchedulerWatchdog, targetKey, now)
 		if !allowed {
+			stillPending = true
 			kube.ReleaseWorkloadKey(ctx, key)
 			p.RefundGrant(ctx, now)
 			continue
@@ -462,6 +488,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 			map[string]any{"spec": map[string]any{"replicas": origReplicas}},
 		)
 		if err != nil {
+			stillPending = true
 			kube.ReleaseWorkloadKey(ctx, key)
 			p.RefundGrant(ctx, now)
 			p.RefundTarget(ctx, CheckNameSchedulerWatchdog, targetKey, now)
@@ -485,6 +512,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 			return err
 		})
 		if perr != nil {
+			stillPending = true
 			kube.ReleaseWorkloadKey(ctx, key)
 			if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
 				p.IncError(ctx)
@@ -493,6 +521,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 			continue
 		}
 		if !executed {
+			stillPending = true
 			kube.ReleaseWorkloadKey(ctx, key)
 			continue
 		}
@@ -505,6 +534,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 	if dirtyDeps {
 		p.InvalidateDeployments(ctx)
 	}
+	return stillPending
 }
 
 func parsePositiveInt32(s string) (int32, bool) {

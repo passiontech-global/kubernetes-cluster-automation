@@ -280,6 +280,9 @@ func (c *draClaimWedgeGuardCheck) remediateStaleResourceSlices(
 		ck := probefw.SelfHealKey(CheckNameDRAClaimWedgeGuard, "slice-delete/"+f.slice.Name)
 		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.sliceHeals, Key: ck, Cooldown: draClaimHealCooldown, Now: now})
 		if unverifiable {
+			if deleted > 0 {
+				c.InvalidateUnstructuredGVR(ctx, k8smeta.GVRResourceSlice)
+			}
 			c.IncError(ctx)
 			return
 		}
@@ -314,10 +317,12 @@ func (c *draClaimWedgeGuardCheck) remediateStaleResourceSlices(
 		}
 		c.sliceHeals.Stamp(ck, now)
 		draClaimHealsTotal.WithLabelValues("delete_stale_slice").Inc()
-		c.InvalidateUnstructuredGVR(ctx, k8smeta.GVRResourceSlice)
 		deleted++
 		log.Info("DELETE: removed stale DRA ResourceSlice",
 			"slice", sliceObj.Name, "driver", f.driver, "node", f.node, "reason", f.reason)
+	}
+	if deleted > 0 {
+		c.InvalidateUnstructuredGVR(ctx, k8smeta.GVRResourceSlice)
 	}
 
 	bouncedNodes := map[string]bool{}

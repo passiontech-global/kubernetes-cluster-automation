@@ -143,6 +143,7 @@ func (p *operatorWorkqueueCheck) scanCSISidecarLeases(
 
 	liveTrackKeys := map[string]bool{}
 	liveObjFSKeys := map[string]bool{}
+	var failedFSPrefixes []string
 
 	needAttacher := false
 	needPVC := false
@@ -241,12 +242,22 @@ func (p *operatorWorkqueueCheck) scanCSISidecarLeases(
 
 		if evalFailed {
 			p.carryFrozen(rep, entry.opName)
-			// Keep existing tracks for this lease on incomplete scan.
+			// Keep existing tracks and first-seen timers for this lease/kind on incomplete scan.
 			prefix := entry.lease.Namespace + "/" + entry.lease.Name + "/"
 			for k := range p.csiZeroProg {
 				if strings.HasPrefix(k, prefix) {
 					liveTrackKeys[k] = true
 				}
+			}
+			switch entry.kind {
+			case csiKindAttacher:
+				failedFSPrefixes = append(failedFSPrefixes, "csi/va/")
+			case csiKindProvisioner:
+				failedFSPrefixes = append(failedFSPrefixes, "csi/pvc-pending/")
+			case csiKindResizer:
+				failedFSPrefixes = append(failedFSPrefixes, "csi/pvc-resize/")
+			case csiKindSnapshotter:
+				failedFSPrefixes = append(failedFSPrefixes, "csi/vs/")
 			}
 			continue
 		}
@@ -294,7 +305,17 @@ func (p *operatorWorkqueueCheck) scanCSISidecarLeases(
 			delete(p.csiZeroProg, k)
 		}
 	}
-	p.csiObjFirstSeen.Prune(func(k string) bool { return liveObjFSKeys[k] })
+	p.csiObjFirstSeen.Prune(func(k string) bool {
+		if liveObjFSKeys[k] {
+			return true
+		}
+		for _, pfx := range failedFSPrefixes {
+			if strings.HasPrefix(k, pfx) {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 func (p *operatorWorkqueueCheck) emitCSISidecarEvent(

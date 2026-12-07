@@ -251,7 +251,7 @@ func (c *workloadAdmissionBlockGuardCheck) Run(ctx context.Context) probefw.Resu
 				ev := &evs[i]
 				evTime := k8sevents.EventTime(ev)
 				d := now.Sub(evTime)
-				if d < 0 || d > admissionBlockEventMaxAge {
+				if d < -time.Minute || d > admissionBlockEventMaxAge {
 					continue
 				}
 				ns := ev.InvolvedObject.Namespace

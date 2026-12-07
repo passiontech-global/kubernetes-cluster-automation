@@ -486,6 +486,7 @@ func (p *dsRolloutWedgeCheck) maybeHealPod(ctx context.Context,
 		p.RefundGrant(ctx, now)
 		return
 	}
+	p.Census.MarkPodDeleted(pod.UID)
 	healed[dsKey] = true
 	rep.Find("healed: deleted wedging pod " + pod.Namespace + "/" +
 		pod.Name + " on " + dsKey)

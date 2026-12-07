@@ -39,6 +39,7 @@ type schedulerWatchdogCheck struct {
 	*probefw.Deps
 
 	preemptionBreakerEnabled bool
+	preemptionRestoreDue     bool
 
 	emittedPreemptionLoop   state.GaugeLedger[string]
 	preemptionEventCooldown state.CooldownSet
@@ -50,6 +51,7 @@ func NewSchedulerWatchdogCheck(d *probefw.Deps) probefw.Check {
 	return &schedulerWatchdogCheck{
 		Deps:                     d,
 		preemptionBreakerEnabled: envx.Gate("NODE_AUTOMATION_PREEMPTION_BREAKER_ENABLED", false),
+		preemptionRestoreDue:     true,
 	}
 }
 

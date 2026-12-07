@@ -143,7 +143,7 @@ func TestAutoscalerNodeClaimGuardNodeClassAndDrift(t *testing.T) {
 		}
 	}
 
-	evs, err := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) == 0 {
 		t.Fatalf("expected KarpenterNodeClassDegraded Warning Events, got %d (err=%v)", len(evs.Items), err)
 	}

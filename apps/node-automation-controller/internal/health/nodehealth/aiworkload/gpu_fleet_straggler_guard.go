@@ -86,8 +86,8 @@ const (
 	gpuStragglerEventNode   = "GPUStragglerDetected"
 	gpuStragglerEventZombie = "GPUZombieWorkloadDetected"
 
-	gpuDCGMClockThrottleQuery = `DCGM_FI_DEV_CLOCK_THROTTLE_REASONS`
-	gpuDCGMRowRemapQuery      = `DCGM_FI_DEV_ROW_REMAP_FAILURE`
+	gpuDCGMClockThrottleQuery = `DCGM_FI_DEV_CLOCK_THROTTLE_REASONS > 0`
+	gpuDCGMRowRemapQuery      = `DCGM_FI_DEV_ROW_REMAP_FAILURE > 0`
 	gpuDCGMGPUUtilQuery       = `DCGM_FI_DEV_GPU_UTIL`
 	gpuDCGMFBUsedQuery        = `DCGM_FI_DEV_FB_USED`
 )

@@ -397,8 +397,12 @@ func (c *cloudWorkloadIdentityGuardCheck) emitWarning(
 	f cloudWIFinding,
 ) bool {
 	cdKey := "cloudwi." + f.component + "." + f.node + "." + f.reason
+	evNS := cmp.Or(f.ns, metav1.NamespaceSystem)
+	if f.regarding.Namespace == "" {
+		evNS = metav1.NamespaceDefault
+	}
 	return em.Emit(ctx, cdKey, k8sevents.WarningEvent{
-		Namespace: cmp.Or(f.ns, metav1.NamespaceSystem),
+		Namespace: evNS,
 		Regarding: f.regarding,
 		Reason:    cloudWIEventReason,
 		Note:      f.detail,
@@ -446,7 +450,7 @@ func (c *cloudWorkloadIdentityGuardCheck) maybeBounceProxyPod(
 			return
 		}
 		c.RefundTarget(ctx, CheckNameCloudWorkloadIdentityGuard, targetKey, now)
-		if heal.IsDryRunContext(heal.WithModuleIfUnset(ctx, CheckNameCloudWorkloadIdentityGuard)) {
+		if heal.ResolvePolicy(ctx, c.Policy).IsDryRunContext(heal.WithModuleIfUnset(ctx, CheckNameCloudWorkloadIdentityGuard)) {
 			return
 		}
 	}

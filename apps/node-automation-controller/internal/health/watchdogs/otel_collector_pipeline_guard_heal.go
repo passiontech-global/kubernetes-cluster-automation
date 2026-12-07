@@ -47,8 +47,9 @@ func (c *otelColGuardCheck) healDegradedPods(
 	findings []otelColFinding,
 	promRes probefw.PromSweepResult,
 ) {
-	if otelColPromHasAuthError(promRes) {
-		log.Info("SKIP: otel collector heal suppressed — PromQL indicates 401/403 auth error")
+	authErrWorkloads, authErrPods, authErrNS, authErrGlobal := otelColPromAuthErrors(promRes)
+	if authErrGlobal {
+		log.Info("SKIP: otel collector heal suppressed — unscoped PromQL indicates 401/403 auth error")
 		return
 	}
 
@@ -105,12 +106,18 @@ func (c *otelColGuardCheck) healDegradedPods(
 		if pod.DeletionTimestamp != nil || pod.Spec.NodeName == "" {
 			continue
 		}
-		if probefw.ReadySiblings(readyByOwner, pod) < 1 {
-			log.Info("SKIP: otel collector pod heal — ReadySiblings < 1",
-				"pod", pod.Namespace+"/"+pod.Name)
+		targetKey := pod.Namespace + "/" + otelColPodWorkload(pod)
+		podKey := pod.Namespace + "/" + pod.Name
+		if authErrWorkloads[targetKey] || authErrPods[podKey] || authErrNS[pod.Namespace] {
+			log.Info("SKIP: otel collector pod heal suppressed — PromQL indicates 401/403 auth error for workload",
+				"pod", podKey, "workload", targetKey)
 			continue
 		}
-		targetKey := pod.Namespace + "/" + otelColPodWorkload(pod)
+		if probefw.ReadySiblings(readyByOwner, pod) < 1 {
+			log.Info("SKIP: otel collector pod heal — ReadySiblings < 1",
+				"pod", podKey)
+			continue
+		}
 		healKey := probefw.SelfHealKey(CheckNameOTelCollectorPipelineGuard, targetKey)
 		// Check cooldown before fetching pod logs so cooled-down pods do not incur kubelet log reads.
 		if c.Heals.CooledDown(healKey, otelColHealCooldown, now) {
@@ -118,7 +125,7 @@ func (c *otelColGuardCheck) healDegradedPods(
 		}
 		if c.podHasAuthError(ctx, log, pod) {
 			log.Info("SKIP: otel collector pod heal — 401/403 auth error detected in pod logs",
-				"pod", pod.Namespace+"/"+pod.Name)
+				"pod", podKey)
 			continue
 		}
 
@@ -138,19 +145,43 @@ func (c *otelColGuardCheck) healDegradedPods(
 	}
 }
 
-func otelColPromHasAuthError(promRes probefw.PromSweepResult) bool {
+func otelColPromAuthErrors(promRes probefw.PromSweepResult) (workloads, pods, namespaces map[string]bool, global bool) {
+	workloads = map[string]bool{}
+	pods = map[string]bool{}
+	namespaces = map[string]bool{}
 	for _, qr := range promRes.Results {
 		for _, s := range qr.Samples {
+			hasAuth := false
 			for _, k := range []string{"status_code", "http_status_code", "http.status_code", "code", "reason", "error"} {
 				v := strings.ToLower(s.Label(k))
 				if strings.Contains(v, "401") || strings.Contains(v, "403") ||
 					strings.Contains(v, "unauthorized") || strings.Contains(v, "forbidden") {
-					return true
+					hasAuth = true
+					break
 				}
+			}
+			if !hasAuth {
+				continue
+			}
+			ns := cmp.Or(s.Label("exported_namespace"), s.Label("namespace"))
+			podName := cmp.Or(s.Label("exported_pod"), s.Label("pod"))
+			wl := cmp.Or(s.Label("otelcol_instance"), s.Label("service"), s.Label("exported_job"), s.Label("job"))
+			switch {
+			case ns != "" && podName != "":
+				pods[ns+"/"+podName] = true
+				if wl != "" {
+					workloads[ns+"/"+wl] = true
+				}
+			case ns != "" && wl != "":
+				workloads[ns+"/"+wl] = true
+			case ns != "":
+				namespaces[ns] = true
+			default:
+				global = true
 			}
 		}
 	}
-	return false
+	return workloads, pods, namespaces, global
 }
 
 func (c *otelColGuardCheck) podHasAuthError(ctx context.Context, log logr.Logger, pod *corev1.Pod) bool {

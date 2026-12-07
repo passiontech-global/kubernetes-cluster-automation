@@ -1186,7 +1186,7 @@ func TestSubPathEmitDriftEvent(t *testing.T) {
 
 				chk.emitDriftEvent(t.Context(), logr.Discard(), tc.findings, base)
 
-				evs, err := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
+				evs, err := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1205,7 +1205,7 @@ func TestSubPathEmitDriftEvent(t *testing.T) {
 
 				// Within cooldown -> suppressed.
 				chk.emitDriftEvent(t.Context(), logr.Discard(), tc.findings, base.Add(30*time.Minute))
-				evs2, _ := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
+				evs2, _ := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
 				if len(evs2.Items) != 1 {
 					t.Fatalf("expected cooldown suppression, got %d events", len(evs2.Items))
 				}
@@ -1213,7 +1213,7 @@ func TestSubPathEmitDriftEvent(t *testing.T) {
 				// At cooldown boundary -> 2nd event emitted.
 				later := base.Add(subPathEventCooldown)
 				chk.emitDriftEvent(t.Context(), logr.Discard(), tc.findings, later)
-				evs3, _ := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
+				evs3, _ := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
 				if len(evs3.Items) != 2 {
 					t.Fatalf("expected 2nd event after cooldown expiry, got %d", len(evs3.Items))
 				}
@@ -1242,7 +1242,7 @@ func TestSubPathEmitDriftEvent(t *testing.T) {
 		cs.ReactionChain = cs.ReactionChain[1:]
 		chk.emitDriftEvent(t.Context(), logr.Discard(), []string{"Deployment/apps/a"}, base.Add(time.Minute))
 		var list *eventsv1.EventList
-		list, err := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
+		list, err := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
 		if err != nil || len(list.Items) != 1 {
 			t.Fatalf("expected 1 event after transient failure cleared, got %d (err=%v)", len(list.Items), err)
 		}

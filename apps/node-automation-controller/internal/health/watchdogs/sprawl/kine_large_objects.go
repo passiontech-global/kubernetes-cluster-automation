@@ -326,7 +326,7 @@ func (p *apiObjectSprawlReportGCCheck) evaluateKineCRDOpenAPIBudget(
 		probefw.EmitWarningDeduped(ctx, p.CS, log, &p.kineBudgetEventCooldown,
 			"tier1-crd-budget", kineCRDBudgetEventCooldown, now, k8sevents.WarningEvent{
 				Name:      k8sevents.TruncatedEventName("kine-crd-budget", "tier1", now),
-				Namespace: "kube-system",
+				Namespace: metav1.NamespaceDefault,
 				Reason:    kineCRDBudgetEventReason,
 				Note:      detail,
 				Regarding: corev1.ObjectReference{

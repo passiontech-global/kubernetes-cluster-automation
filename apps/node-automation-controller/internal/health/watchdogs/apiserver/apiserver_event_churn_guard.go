@@ -399,6 +399,7 @@ func (p *apiserverEventChurnGuardCheck) gcStaleEvents(ctx context.Context,
 
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameAPIServerEventChurnGuard)
 	deleted := 0
+gcLoop:
 	for _, c := range candidates {
 		executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
 			CS:     p.CS,
@@ -416,7 +417,7 @@ func (p *apiserverEventChurnGuardCheck) gcStaleEvents(ctx context.Context,
 		case apierrors.IsForbidden(err):
 			log.Info("WARN: event storm GC delete forbidden (RBAC)",
 				"event", c.ev.Namespace+"/"+c.ev.Name)
-			return
+			break gcLoop
 		case err != nil:
 			p.IncError(ctx)
 			log.Error(err, "event storm GC delete failed",
@@ -430,6 +431,7 @@ func (p *apiserverEventChurnGuardCheck) gcStaleEvents(ctx context.Context,
 	}
 
 	if deleted > 0 {
+		p.InvalidateEvents(ctx)
 		p.Heals.Stamp(gcKey, now)
 		rep.Find(fmt.Sprintf("healed: gc'd %d stale events", deleted))
 		log.Info("ACTION: emergency GC'd stale cluster Events", "deleted", deleted)
@@ -451,7 +453,7 @@ func (p *apiserverEventChurnGuardCheck) emitEventChurnEvent(ctx context.Context,
 	em.OnError = func() { p.IncError(ctx) }
 	em.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      "apiserver-event-churn-" + now.Format("20060102-150405"),
-		Namespace: "kube-system",
+		Namespace: metav1.NamespaceDefault,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",
 			Kind:       "Namespace",

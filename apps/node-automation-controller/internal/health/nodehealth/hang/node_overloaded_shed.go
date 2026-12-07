@@ -265,9 +265,9 @@ func (p *nodeHangCheck) shedOverloadedNodes(ctx context.Context, log logr.Logger
 				Now:       now,
 			})
 			switch res {
-			case probefw.EvictUnverifiable, probefw.EvictError, probefw.EvictSkipped, probefw.EvictForbidden, probefw.EvictTargetCircuitOpen:
+			case probefw.EvictUnverifiable, probefw.EvictError, probefw.EvictSkipped, probefw.EvictForbidden, probefw.EvictTargetCircuitOpen, probefw.EvictDryRun:
 				goto nextNode
-			case probefw.EvictNotFound, probefw.EvictDeferred, probefw.EvictDryRun, probefw.EvictSelfHealDisabled:
+			case probefw.EvictNotFound, probefw.EvictDeferred, probefw.EvictSelfHealDisabled:
 				continue
 			case probefw.EvictApplied:
 				log.Info("EVICT: shed stateless workload pod from sustained NodeOverloaded worker",

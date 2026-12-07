@@ -300,6 +300,12 @@ func (c *ssaWarCheck) evaluateWorkload(now time.Time, w ssaWarWorkload) (ssaWarF
 		for _, m := range recentMgrs {
 			tr.recentManagers[m] = true
 		}
+		if c.tracks == nil {
+			c.tracks = map[string]*ssaWarTrack{}
+		}
+		if c.flaggedSweeps == nil {
+			c.flaggedSweeps = map[string]int{}
+		}
 		c.tracks[objKey] = tr
 		if len(overlapMgrs) >= 2 {
 			tr.flaggedLastSweep = true

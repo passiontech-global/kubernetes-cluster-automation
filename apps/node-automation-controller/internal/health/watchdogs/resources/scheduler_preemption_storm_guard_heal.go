@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -208,6 +209,7 @@ func (c *schedPreemptGuardCheck) suspendBatchObject(
 	}
 	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
 		CS: c.CS, Obj: obj, Action: action, Now: now, Policy: c.Policy,
+		FluxKind: strings.ToLower(kind), FluxKey: ns + "/" + name,
 		BudgetGranted: true, TargetModule: CheckNameSchedulerPreemptionStormGuard, TargetKey: targetKey,
 	}, func(pctx context.Context) error {
 		if kind == "CronJob" {

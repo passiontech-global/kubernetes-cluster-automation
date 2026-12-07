@@ -198,7 +198,7 @@ func TestKyvernoUpdateRequestObserveAndHeal(t *testing.T) {
 		// Second sweep within 1h -> event stays deduped, pod & URs untouched.
 		probetest.FreezeNow(d, base.Add(10*time.Minute))
 		probetest.Drive(t, t.Context(), d, chk)
-		evs, _ := cs.EventsV1().Events("kyverno").List(t.Context(), metav1.ListOptions{})
+		evs, _ := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
 		if len(evs.Items) != 1 || evs.Items[0].Reason != kyvernoUREventReason {
 			t.Fatalf("expected 1 deduped event, got %+v", evs.Items)
 		}

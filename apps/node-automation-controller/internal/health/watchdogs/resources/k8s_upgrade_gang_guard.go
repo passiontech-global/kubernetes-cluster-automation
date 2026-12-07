@@ -109,23 +109,31 @@ func (c *k8sUpgradeGangGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	liveFirstSeen := map[string]bool{}
 	var pgErr, kwErr, kqErr error
-	var kqForbidden bool
+	var pgForbidden, kwForbidden, kqForbidden bool
 	if c.Dyn != nil {
 		var pgFindings []upgradeGangFinding
-		pgFindings, pgErr = c.scanPodGroups(ctx, log, now, liveFirstSeen)
+		pgFindings, pgForbidden, pgErr = c.scanPodGroups(ctx, log, now, liveFirstSeen)
 		if pgErr != nil {
 			rep.InfraErr(pgErr)
 			rep.CarryLedgerWhere(&c.emitted, "podgroup scan error", func(_ string, lv []string) bool {
+				return len(lv) > 1 && lv[1] == "PodGroup"
+			})
+		} else if pgForbidden {
+			rep.CarryLedgerWhere(&c.emitted, "podgroup list forbidden (403)", func(_ string, lv []string) bool {
 				return len(lv) > 1 && lv[1] == "PodGroup"
 			})
 		}
 		findings = append(findings, pgFindings...)
 
 		var kwFindings []upgradeGangFinding
-		kwFindings, kwErr = c.scanKueueWorkloads(ctx, log, now, liveFirstSeen)
+		kwFindings, kwForbidden, kwErr = c.scanKueueWorkloads(ctx, log, now, liveFirstSeen)
 		if kwErr != nil {
 			rep.InfraErr(kwErr)
 			rep.CarryLedgerWhere(&c.emitted, "kueue workload scan error", func(_ string, lv []string) bool {
+				return len(lv) > 1 && lv[1] == "Workload"
+			})
+		} else if kwForbidden {
+			rep.CarryLedgerWhere(&c.emitted, "kueue workload list forbidden (403)", func(_ string, lv []string) bool {
 				return len(lv) > 1 && lv[1] == "Workload"
 			})
 		}
@@ -150,10 +158,10 @@ func (c *k8sUpgradeGangGuardCheck) Run(ctx context.Context) probefw.Result {
 		if liveFirstSeen[k] {
 			return true
 		}
-		if pgErr != nil && strings.HasPrefix(k, "podgroup/") {
+		if (pgErr != nil || pgForbidden) && strings.HasPrefix(k, "podgroup/") {
 			return true
 		}
-		if kwErr != nil && strings.HasPrefix(k, "kueue/") {
+		if (kwErr != nil || kwForbidden) && strings.HasPrefix(k, "kueue/") {
 			return true
 		}
 		if (kqErr != nil || kqForbidden) && strings.HasPrefix(k, "kueue-cohort/") {
@@ -303,14 +311,18 @@ func hasGitRepoVolume(volumes []corev1.Volume) bool {
 	return false
 }
 
-func (c *k8sUpgradeGangGuardCheck) scanPodGroups(ctx context.Context, log logr.Logger, now time.Time, liveFirstSeen map[string]bool) ([]upgradeGangFinding, error) {
+func (c *k8sUpgradeGangGuardCheck) scanPodGroups(ctx context.Context, log logr.Logger, now time.Time, liveFirstSeen map[string]bool) ([]upgradeGangFinding, bool, error) {
 	items, gvr, err := kube.ListFirstGVR(ctx, podGroupGVRs, c.SafeAllUnstructured)
 	if err != nil {
-		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
+		if kube.IsCRDAbsent(err) {
 			log.V(1).Info("PodGroup list skipped", "error", err)
-			return nil, nil
+			return nil, false, nil
 		}
-		return nil, fmt.Errorf("list podgroups: %w", err)
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("PodGroup list skipped (403)", "error", err)
+			return nil, true, nil
+		}
+		return nil, false, fmt.Errorf("list podgroups: %w", err)
 	}
 
 	apiVersion := gvr.Group + "/" + gvr.Version
@@ -337,17 +349,21 @@ func (c *k8sUpgradeGangGuardCheck) scanPodGroups(ctx context.Context, log logr.L
 			detail:     fmt.Sprintf("PodGroup %s/%s stuck >=%s (%s)", u.GetNamespace(), u.GetName(), gangStuckMinAge, detail),
 		})
 	}
-	return out, nil
+	return out, false, nil
 }
 
-func (c *k8sUpgradeGangGuardCheck) scanKueueWorkloads(ctx context.Context, log logr.Logger, now time.Time, liveFirstSeen map[string]bool) ([]upgradeGangFinding, error) {
+func (c *k8sUpgradeGangGuardCheck) scanKueueWorkloads(ctx context.Context, log logr.Logger, now time.Time, liveFirstSeen map[string]bool) ([]upgradeGangFinding, bool, error) {
 	items, gvr, err := kube.ListFirstGVR(ctx, kueueWorkloadGVRs, c.SafeAllUnstructured)
 	if err != nil {
-		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
+		if kube.IsCRDAbsent(err) {
 			log.V(1).Info("Kueue Workload list skipped", "error", err)
-			return nil, nil
+			return nil, false, nil
 		}
-		return nil, fmt.Errorf("list kueue workloads: %w", err)
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("Kueue Workload list skipped (403)", "error", err)
+			return nil, true, nil
+		}
+		return nil, false, fmt.Errorf("list kueue workloads: %w", err)
 	}
 
 	apiVersion := gvr.Group + "/" + gvr.Version
@@ -374,7 +390,7 @@ func (c *k8sUpgradeGangGuardCheck) scanKueueWorkloads(ctx context.Context, log l
 			detail:     fmt.Sprintf("Kueue Workload %s/%s stuck >=%s (%s)", u.GetNamespace(), u.GetName(), gangStuckMinAge, detail),
 		})
 	}
-	return out, nil
+	return out, false, nil
 }
 
 func (c *k8sUpgradeGangGuardCheck) gangAgedAtLeast(since time.Time, u *unstructured.Unstructured, prefix string, now time.Time, liveFirstSeen map[string]bool, log logr.Logger) bool {

@@ -21,12 +21,14 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -64,8 +66,8 @@ const (
 	apfQuarantineHighRespBytesThreshold = 20 * 1024 * 1024 // 20 MiB/s standalone
 	apfQuarantineRejectedSoloThreshold  = 1.0              // req/s standalone
 
-	apfQuarantineListWatchQuery = `sum by (user, service_account, namespace, client) (rate(apiserver_request_total{verb=~"LIST|WATCH"}[5m]))`
-	apfQuarantineRespBytesQuery = `sum by (user, service_account, namespace, client) (rate(apiserver_response_sizes_bytes_sum[5m]))`
+	apfQuarantineListWatchQuery = `sum by (user, service_account, namespace, client, flow_schema, priority_level) (rate(apiserver_request_total{verb=~"LIST|WATCH"}[5m]))`
+	apfQuarantineRespBytesQuery = `sum by (user, service_account, namespace, client, flow_schema, priority_level) (rate(apiserver_response_sizes_sum[5m])) or sum by (user, service_account, namespace, client, flow_schema, priority_level) (rate(apiserver_response_sizes_bytes_sum[5m]))`
 	apfQuarantineRejectedQuery  = `sum by (user, service_account, namespace, client, flow_schema, priority_level) (rate(apiserver_flowcontrol_rejected_requests_total[5m]))`
 )
 
@@ -131,12 +133,18 @@ func NewAPFQuarantineBreakerCheck(d *probefw.Deps) probefw.Check {
 type apfSAStats struct {
 	namespace     string
 	sa            string
+	observeOnly   bool
+	flowSchema    string
+	priorityLevel string
 	listWatchRate float64
 	respBytesRate float64
 	rejectedRate  float64
 }
 
 func (s *apfSAStats) key() string {
+	if s.observeOnly {
+		return "apf/" + s.namespace + "/" + s.sa
+	}
 	return s.namespace + "/" + s.sa
 }
 
@@ -219,18 +227,42 @@ func (c *apfQuarantineBreakerCheck) Run(ctx context.Context) probefw.Result {
 				k, st.listWatchRate, st.respBytesRate, st.rejectedRate, c.streaks.Count(k)))
 
 		if !em.Capped() {
-			note := fmt.Sprintf("ServiceAccount %s/%s triggered APF quarantine storm (list/watch=%.1f req/s, resp=%.0f B/s, rejected=%.2f req/s, streak=%d)",
-				st.namespace, st.sa, st.listWatchRate, st.respBytesRate, st.rejectedRate, c.streaks.Count(k))
-			em.Emit(ctx, "storm:"+k, k8sevents.WarningEvent{
-				Namespace: apfQuarantineEventNamespace,
-				Regarding: corev1.ObjectReference{
+			var note string
+			var evNS string
+			var regarding corev1.ObjectReference
+			if st.observeOnly {
+				note = fmt.Sprintf("APF flow_schema=%q priority_level=%q triggered storm (list/watch=%.1f req/s, resp=%.0f B/s, rejected=%.2f req/s, streak=%d; observe-only without SA attribution)",
+					st.flowSchema, st.priorityLevel, st.listWatchRate, st.respBytesRate, st.rejectedRate, c.streaks.Count(k))
+				evNS = metav1.NamespaceDefault
+				if st.flowSchema != "" {
+					regarding = corev1.ObjectReference{
+						APIVersion: "flowcontrol.apiserver.k8s.io/v1",
+						Kind:       "FlowSchema",
+						Name:       st.flowSchema,
+					}
+				} else {
+					regarding = corev1.ObjectReference{
+						APIVersion: "flowcontrol.apiserver.k8s.io/v1",
+						Kind:       "PriorityLevelConfiguration",
+						Name:       st.priorityLevel,
+					}
+				}
+			} else {
+				note = fmt.Sprintf("ServiceAccount %s/%s triggered APF quarantine storm (list/watch=%.1f req/s, resp=%.0f B/s, rejected=%.2f req/s, streak=%d)",
+					st.namespace, st.sa, st.listWatchRate, st.respBytesRate, st.rejectedRate, c.streaks.Count(k))
+				evNS = st.namespace
+				regarding = corev1.ObjectReference{
 					APIVersion: "v1",
 					Kind:       "ServiceAccount",
 					Namespace:  st.namespace,
 					Name:       st.sa,
-				},
-				Reason: apfQuarantineEventReason,
-				Note:   note,
+				}
+			}
+			em.Emit(ctx, "storm:"+k, k8sevents.WarningEvent{
+				Namespace: evNS,
+				Regarding: regarding,
+				Reason:    apfQuarantineEventReason,
+				Note:      note,
 			})
 		}
 	}
@@ -259,14 +291,44 @@ func (c *apfQuarantineBreakerCheck) carryForwardResult(qerr error) probefw.Resul
 func (c *apfQuarantineBreakerCheck) aggregateStats(lwSamples, respSamples, rejSamples []promq.Sample) []*apfSAStats {
 	bySA := map[string]*apfSAStats{}
 	get := func(s promq.Sample) *apfSAStats {
-		ns, sa, user, ok := extractQuarantineActor(s)
-		if !ok || c.isExempt(ns, sa, user) {
+		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value <= 0 {
 			return nil
 		}
-		k := ns + "/" + sa
+		ns, sa, user, ok := extractQuarantineActor(s)
+		if ok {
+			if c.isExempt(ns, sa, user) {
+				return nil
+			}
+			k := ns + "/" + sa
+			st := bySA[k]
+			if st == nil {
+				st = &apfSAStats{namespace: ns, sa: sa}
+				bySA[k] = st
+			}
+			return st
+		}
+		// Stock kube-apiserver omits custom actor labels; fall back to
+		// observe-only APF labels (flow_schema / priority_level) when present.
+		fs := strings.TrimSpace(s.Label("flow_schema"))
+		pl := strings.TrimSpace(s.Label("priority_level"))
+		if fs == "" && pl == "" {
+			return nil
+		}
+		if pl == "exempt" || fs == "exempt" {
+			return nil
+		}
+		nsLabel := cmp.Or(pl, "apf")
+		saLabel := cmp.Or(fs, pl)
+		k := "apf/" + nsLabel + "/" + saLabel
 		st := bySA[k]
 		if st == nil {
-			st = &apfSAStats{namespace: ns, sa: sa}
+			st = &apfSAStats{
+				namespace:     nsLabel,
+				sa:            saLabel,
+				observeOnly:   true,
+				flowSchema:    fs,
+				priorityLevel: pl,
+			}
 			bySA[k] = st
 		}
 		return st

@@ -232,7 +232,7 @@ func TestAutoscalerNodeClaimGuardNodePoolLimitSaturated(t *testing.T) {
 		map[string]string{"nodepool": "general", "resource": "memory"}); g != nil {
 		t.Fatalf("expected memory gauge absent (<95%%), got %v", g)
 	}
-	evs, err := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) == 0 || evs.Items[0].Reason != nodeClaimPoolSaturatedEventReason {
 		t.Fatalf("expected KarpenterNodePoolLimitSaturated event, got %+v (err=%v)", evs, err)
 	}

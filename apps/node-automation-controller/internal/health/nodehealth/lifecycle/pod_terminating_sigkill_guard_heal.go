@@ -354,6 +354,7 @@ func (c *podTerminatingSigkillGuardCheck) maybeForceDeleteStuckTerminatingPods(
 		}
 
 		kube.MarkPodDeleted(ctx, f.pod.UID)
+		c.Census.MarkPodDeleted(f.pod.UID)
 		c.Heals.Stamp(ck, now)
 		metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNamePodTerminatingSigkillGuard).Inc()
 		cleaned++
@@ -558,11 +559,14 @@ func podJobOwnerName(pod *corev1.Pod) string {
 
 func findStuckIndexedJobPod(pods []*corev1.Pod, now time.Time, minAge time.Duration) string {
 	for _, p := range pods {
+		if p.DeletionTimestamp != nil || p.CreationTimestamp.IsZero() || now.Sub(p.CreationTimestamp.Time) < minAge {
+			continue
+		}
 		idx := p.Annotations[jobTrackingCompletionIndex]
 		if idx == "" {
 			idx = p.Labels[jobTrackingCompletionIndex]
 		}
-		if p.Status.Phase == corev1.PodPending && !p.CreationTimestamp.IsZero() && now.Sub(p.CreationTimestamp.Time) >= minAge {
+		if p.Status.Phase == corev1.PodPending {
 			return cmp.Or(idx, p.Name)
 		}
 		for _, cs := range allContainerStatuses(p) {
@@ -593,6 +597,9 @@ func (c *podTerminatingSigkillGuardCheck) stripOrphanJobTrackingFinalizers(
 		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: ck, Cooldown: podTerminatingHealCooldown, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
+			if stripped > 0 {
+				c.InvalidatePods(ctx)
+			}
 			return
 		}
 		if !proceed {
@@ -654,9 +661,11 @@ func (c *podTerminatingSigkillGuardCheck) stripOrphanJobTrackingFinalizers(
 			continue
 		}
 		c.Heals.Stamp(ck, now)
-		c.InvalidatePods(ctx)
 		stripped++
 		log.Info("PATCH: stripped orphaned batch.kubernetes.io/job-tracking finalizer",
 			"pod", f.ns+"/"+f.name, "missingJob", f.jobName)
+	}
+	if stripped > 0 {
+		c.InvalidatePods(ctx)
 	}
 }

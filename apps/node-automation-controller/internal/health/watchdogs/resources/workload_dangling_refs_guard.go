@@ -446,12 +446,12 @@ func (c *workloadDanglingRefsGuardCheck) loadNamespacedMetaSet(ctx context.Conte
 		items []metav1.PartialObjectMetadata
 		err   error
 	)
-	if resource == "secrets" {
+	switch resource {
+	case "secrets":
 		items, err = c.AllSecretMeta(ctx)
-	} else {
-		// Pass nil for fallbackDyn: configmaps and secrets are always covered by
-		// typedMetaListers on c.CS, so a 403 from c.CS must surface rather than
-		// falling through to an un-reactored dynamic client in tests.
+	case "configmaps":
+		items, err = c.AllConfigMapMeta(ctx)
+	default:
 		items, err = k8smeta.ListPartialOrFallback(ctx, c.Meta, c.CS, nil,
 			corev1.SchemeGroupVersion.WithResource(resource),
 			metav1.NamespaceAll,

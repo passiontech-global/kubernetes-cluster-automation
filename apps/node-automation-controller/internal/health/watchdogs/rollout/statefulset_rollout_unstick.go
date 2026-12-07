@@ -367,6 +367,7 @@ func (p *stsRolloutUnstickCheck) maybeHealPod(ctx context.Context,
 		p.RefundGrant(ctx, now)
 		return
 	}
+	p.Census.MarkPodDeleted(pod.UID)
 	healed[stsKey] = true
 	rep.Find("healed: deleted wedged pod " + pod.Namespace + "/" +
 		pod.Name + " on " + stsKey)

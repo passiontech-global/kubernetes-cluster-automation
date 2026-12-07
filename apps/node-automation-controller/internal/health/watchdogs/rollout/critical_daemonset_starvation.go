@@ -403,7 +403,7 @@ func (p *criticalDaemonSetStarvationCheck) emitStarvationEvent(ctx context.Conte
 	em.OnError = func() { p.IncError(ctx) }
 	em.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      "critical-ds-starvation-" + now.Format("20060102-150405"),
-		Namespace: "kube-system",
+		Namespace: "default",
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",
 			Kind:       "Namespace",

@@ -54,6 +54,7 @@ const (
 	cloudNodeStaleCATaintMinAge      = 30 * time.Minute
 	cloudNodeStaleCATaintReapMinAge  = 2 * time.Hour
 	cloudNodeStaleCAReapCooldown     = 30 * time.Minute
+	cloudNodeCAStatusMaxAge          = 15 * time.Minute
 	cloudNodeUninitMinAge            = 15 * time.Minute
 	cloudNodeZombieNotReadyMinAge    = 6 * time.Hour
 	cloudNodeEventCooldown           = 30 * time.Minute
@@ -444,10 +445,14 @@ func (c *nodeClaimGuardCheck) reapStrandedCATaints(
 	scheduledPodsByNode map[string]bool,
 ) {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameAutoscalerNodeClaimGuard)
+	caActive := hasReadyCAPod
+	if !caActive {
+		caActive = c.hasFreshCAStatusConfigMap(ctx, now) || c.ClusterTopology(ctx).IsHostedControlPlane()
+	}
 	for _, cand := range candidates {
-		// Safety precondition: untaint ONLY when no Ready cluster-autoscaler pod
-		// exists OR the taint is >2h old while non-DaemonSet pods remain scheduled.
-		eligible := !hasReadyCAPod ||
+		// Safety precondition: untaint ONLY when no Ready/off-cluster CA
+		// is active OR the taint is >=2h old while non-DaemonSet pods remain scheduled.
+		eligible := !caActive ||
 			(cand.maxAge >= cloudNodeStaleCATaintReapMinAge && scheduledPodsByNode[cand.node.Name])
 		if !eligible {
 			continue
@@ -500,6 +505,61 @@ func (c *nodeClaimGuardCheck) reapStrandedCATaints(
 			"node", cand.node.Name, "taints", taintKeys, "hasReadyCAPod", hasReadyCAPod)
 		return // Hard cap: 1 node per sweep.
 	}
+}
+
+func (c *nodeClaimGuardCheck) hasFreshCAStatusConfigMap(ctx context.Context, now time.Time) bool {
+	cm, err := c.GetConfigMap(ctx, nodeClaimCASConfigMapNS, nodeClaimCASConfigMapName)
+	if err != nil {
+		// Fail closed on non-NotFound errors (e.g. 403/transient) so we do not
+		// assume an off-cluster CA is absent when its status ConfigMap is unreadable.
+		return !apierrors.IsNotFound(err)
+	}
+	if cm == nil {
+		return false
+	}
+	ts := parseCAStatusTimestamp(cm.Data["status"])
+	if ts.IsZero() {
+		for i := range cm.ManagedFields {
+			if t := cm.ManagedFields[i].Time; t != nil && t.Time.After(ts) {
+				ts = t.Time
+			}
+		}
+	}
+	if ts.IsZero() && !cm.CreationTimestamp.IsZero() {
+		ts = cm.CreationTimestamp.Time
+	}
+	if ts.IsZero() {
+		return strings.TrimSpace(cm.Data["status"]) != ""
+	}
+	return now.Sub(ts) <= cloudNodeCAStatusMaxAge
+}
+
+func parseCAStatusTimestamp(status string) time.Time {
+	const marker = "status at "
+	idx := strings.Index(strings.ToLower(status), marker)
+	if idx < 0 {
+		return time.Time{}
+	}
+	line := status[idx+len(marker):]
+	if nl := strings.IndexByte(line, '\n'); nl >= 0 {
+		line = line[:nl]
+	}
+	line = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(line), ":"))
+	if mono := strings.Index(line, " m="); mono >= 0 {
+		line = strings.TrimSpace(line[:mono])
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999 -0700 MST",
+		"2006-01-02 15:04:05 -0700 MST",
+		"2006-01-02 15:04:05 -0700",
+	} {
+		if t, err := time.Parse(layout, line); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
 }
 
 func (c *nodeClaimGuardCheck) emitCloudNodeFinding(

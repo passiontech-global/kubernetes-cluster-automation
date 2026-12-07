@@ -178,7 +178,7 @@ func TestRelistStormEmitsGaugeAndDedupedEvent(t *testing.T) {
 			t.Fatalf("offender gauge %v/%v missing", lv[0], lv[1])
 		}
 	}
-	events, err := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
+	events, err := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +191,7 @@ func TestRelistStormEmitsGaugeAndDedupedEvent(t *testing.T) {
 	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass {
 		t.Fatal("still-storming sweep must fail")
 	}
-	events, _ = cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
+	events, _ = cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
 	if len(events.Items) != 1 {
 		t.Fatalf("event cooldown leaked: %d events", len(events.Items))
 	}

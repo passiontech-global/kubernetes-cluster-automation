@@ -163,7 +163,7 @@ func (c *k8sVersionSkewAPIGuardCheck) Run(ctx context.Context) probefw.Result {
 			summaryRep.Find(f.node + " (" + f.reason + ": " + f.detail + ")")
 			if !skewEM.Capped() {
 				skewEM.Emit(ctx, "skew:"+k, k8sevents.WarningEvent{
-					Namespace: k8sSkewEventNamespace,
+					Namespace: "default",
 					Regarding: corev1.ObjectReference{
 						APIVersion: "v1",
 						Kind:       "Node",
@@ -194,7 +194,7 @@ func (c *k8sVersionSkewAPIGuardCheck) Run(ctx context.Context) probefw.Result {
 					note := fmt.Sprintf("Helm release %s/%s manifest contains Kubernetes API %s removed in %s (target %d.%d)",
 						f.namespace, f.release, f.gvk, f.removedIn, target.major, target.minor)
 					helmEM.Emit(ctx, "helm:"+k, k8sevents.WarningEvent{
-						Namespace: f.namespace,
+						Namespace: "default",
 						Regarding: corev1.ObjectReference{
 							APIVersion: "v1",
 							Kind:       "Namespace",

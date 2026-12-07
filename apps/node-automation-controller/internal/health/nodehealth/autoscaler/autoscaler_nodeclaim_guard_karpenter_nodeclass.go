@@ -434,7 +434,10 @@ func (c *nodeClaimGuardCheck) scanKarpenterNodeClassAndDrift(
 		}
 	}
 
-	pools, err := c.SafeAllUnstructured(ctx, nodeClaimGVRNodePool)
+	pools, _, err := kube.ListFirstGVR(ctx, []schema.GroupVersionResource{
+		nodeClaimGVRNodePool,
+		{Group: "karpenter.sh", Version: "v1beta1", Resource: "nodepools"},
+	}, c.SafeAllUnstructured)
 	switch {
 	case err == nil:
 		if len(pools) > 0 {
@@ -592,7 +595,7 @@ func (c *nodeClaimGuardCheck) emitNodeClassWarning(
 ) {
 	cdKey := "nodeclass." + kind + "." + name
 	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, nodeClaimEventCooldown, now, k8sevents.WarningEvent{
-		Namespace: "kube-system",
+		Namespace: metav1.NamespaceDefault,
 		Regarding: corev1.ObjectReference{
 			APIVersion: apiVersion,
 			Kind:       kind,

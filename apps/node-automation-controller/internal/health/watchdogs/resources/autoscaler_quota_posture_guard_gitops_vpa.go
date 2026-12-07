@@ -124,9 +124,13 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditGitOpsConflicts(
 
 	liveClampKeys := map[string]bool{}
 	coveredByAutoscaler := map[autoscalerPostureTargetKey]bool{}
-	if hpaBlocked {
+	if hpaBlocked || kedaBlocked {
 		for _, lv := range c.gitopsEmitted.Last() {
-			if len(lv) >= 5 && strings.HasPrefix(lv[4], "HPA/") {
+			if len(lv) < 5 {
+				continue
+			}
+			if (hpaBlocked && strings.HasPrefix(lv[4], "HPA/")) ||
+				(kedaBlocked && strings.HasPrefix(lv[4], "ScaledObject/")) {
 				coveredByAutoscaler[autoscalerPostureTargetKey{
 					namespace: lv[0],
 					kind:      lv[2],

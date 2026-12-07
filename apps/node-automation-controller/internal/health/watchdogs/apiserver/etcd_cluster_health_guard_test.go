@@ -151,7 +151,7 @@ func TestEtcdClusterHealthGuardAllSignaturesAndRecovery(t *testing.T) {
 		t.Fatalf("expected learner_stuck gauge=1 after 16m, got %v", got)
 	}
 
-	evs, err := cs.EventsV1().Events(etcdEventNamespace).List(context.Background(), metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events(metav1.NamespaceDefault).List(context.Background(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 6 {
 		t.Fatalf("expected 6 EtcdClusterIssue Warning events, got %d err=%v", len(evs.Items), err)
 	}

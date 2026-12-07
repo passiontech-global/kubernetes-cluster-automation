@@ -72,7 +72,10 @@ func (c *nodeClaimGuardCheck) scanKarpenterNodePoolsAndThrash(
 	var poolRep probefw.SweepReport
 	var thrashRep probefw.SweepReport
 
-	pools, err := c.safeAllUnstructured(ctx, nodeClaimGVRNodePool)
+	pools, poolGVR, err := kube.ListFirstGVR(ctx, []schema.GroupVersionResource{
+		nodeClaimGVRNodePool,
+		{Group: "karpenter.sh", Version: "v1beta1", Resource: "nodepools"},
+	}, c.safeAllUnstructured)
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
 			poolRep.Close(&c.emittedPoolSat, nodeClaimPoolSaturatedGauge.DeleteLabelValues)
@@ -101,7 +104,7 @@ func (c *nodeClaimGuardCheck) scanKarpenterNodePoolsAndThrash(
 			rep.InfraErr(fmt.Errorf("list pods: %w", podErr))
 		}
 	} else {
-		c.scanNodePoolLimits(ctx, log, now, pools, pods, &poolRep, rep)
+		c.scanNodePoolLimits(ctx, log, now, poolGVR, pools, pods, &poolRep, rep)
 	}
 	poolRep.Close(&c.emittedPoolSat, nodeClaimPoolSaturatedGauge.DeleteLabelValues)
 
@@ -114,6 +117,7 @@ func (c *nodeClaimGuardCheck) scanNodePoolLimits(
 	ctx context.Context,
 	log logr.Logger,
 	now time.Time,
+	poolGVR schema.GroupVersionResource,
 	pools []unstructured.Unstructured,
 	pods []corev1.Pod,
 	poolRep *probefw.SweepReport,
@@ -150,9 +154,9 @@ func (c *nodeClaimGuardCheck) scanNodePoolLimits(
 
 			cdKey := "nodepool.sat." + np.GetName() + "." + resName
 			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, nodeClaimEventCooldown, now, k8sevents.WarningEvent{
-				Namespace: "kube-system",
+				Namespace: metav1.NamespaceDefault,
 				Regarding: corev1.ObjectReference{
-					APIVersion: nodeClaimGVRNodePool.GroupVersion().String(),
+					APIVersion: poolGVR.GroupVersion().String(),
 					Kind:       "NodePool",
 					Name:       np.GetName(),
 					UID:        np.GetUID(),
@@ -354,7 +358,7 @@ func (c *nodeClaimGuardCheck) scanConsolidationThrash(
 
 		eventNS := t.ns
 		if eventNS == "" {
-			eventNS = "kube-system"
+			eventNS = metav1.NamespaceDefault
 		}
 		regarding := thrashRegardingRef(t, poolByName, depByKey)
 		cdKey := "nodeclaim.thrash." + t.ns + "." + t.kind + "." + t.workload

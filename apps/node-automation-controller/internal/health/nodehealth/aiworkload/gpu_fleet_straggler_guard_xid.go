@@ -147,7 +147,7 @@ func (c *gpuFleetStragglerGuardCheck) fastEvictFatalXidNode(
 	if c.xidEvictCooldown.CooledDown("xid-evict-node/"+n.Name, gpuXidEvictCooldown, now) {
 		return false
 	}
-	if nodeHasKuredLock(n, now) {
+	if nodeHasKuredLock(ctx, n, now) {
 		log.Info("DEFER: kured lock active on fatal-Xid GPU node — fast-evict deferred", "node", n.Name)
 		return false
 	}
@@ -243,9 +243,12 @@ func (c *gpuFleetStragglerGuardCheck) handleXid63Node(
 	n *corev1.Node,
 	em *k8sevents.EventEmitter,
 ) bool {
-	prevBootID := n.Annotations[gpuXidRebootBootIDAnno]
+	if kube.IsControlPlane(n) || n.DeletionTimestamp != nil {
+		return false
+	}
+	prevBootID := kube.EffectiveAnno(ctx, n, gpuXidRebootBootIDAnno)
 	curBootID := n.Status.NodeInfo.BootID
-	recurredAfterReboot := n.Annotations[gpuXidRMARequiredAnno] != "" ||
+	recurredAfterReboot := kube.EffectiveAnno(ctx, n, gpuXidRMARequiredAnno) != "" ||
 		(prevBootID != "" && curBootID != "" && prevBootID != curBootID)
 
 	if recurredAfterReboot {
@@ -254,7 +257,7 @@ func (c *gpuFleetStragglerGuardCheck) handleXid63Node(
 
 	// Already cordoned and reboot-requested on the SAME boot -> wait for kured/operator reboot
 	// without burning TargetBreaker or budget slots across consecutive sweeps.
-	if n.Spec.Unschedulable && n.Annotations[gpuXidRebootRequestedAnno] != "" {
+	if n.Spec.Unschedulable && kube.EffectiveAnno(ctx, n, gpuXidRebootRequestedAnno) != "" {
 		return false
 	}
 
@@ -352,7 +355,10 @@ func (c *gpuFleetStragglerGuardCheck) handleXid63RMARecurrence(
 	prevBootID, curBootID string,
 	em *k8sevents.EventEmitter,
 ) bool {
-	needPatch := !n.Spec.Unschedulable || n.Annotations[gpuXidRMARequiredAnno] == ""
+	if kube.IsControlPlane(n) || n.DeletionTimestamp != nil {
+		return false
+	}
+	needPatch := !n.Spec.Unschedulable || kube.EffectiveAnno(ctx, n, gpuXidRMARequiredAnno) == ""
 	mutated := false
 	if needPatch {
 		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{
@@ -453,7 +459,7 @@ func isExplicitGPUJobPod(pod *corev1.Pod) bool {
 	return false
 }
 
-func nodeHasKuredLock(n *corev1.Node, now time.Time) bool {
+func nodeHasKuredLock(ctx context.Context, n *corev1.Node, now time.Time) bool {
 	if n == nil {
 		return false
 	}
@@ -461,5 +467,5 @@ func nodeHasKuredLock(n *corev1.Node, now time.Time) bool {
 	for _, t := range n.Spec.Taints {
 		taintKeys = append(taintKeys, t.Key)
 	}
-	return nodecond.EvaluateCoord(n.Annotations, taintKeys, now).KuredLocked
+	return nodecond.EvaluateCoord(kube.EffectiveAnnos(ctx, n), taintKeys, now).KuredLocked
 }

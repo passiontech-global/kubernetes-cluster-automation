@@ -11,6 +11,8 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -103,7 +105,9 @@ func (p *subpathConfigDriftCheck) reloadWorkload(ctx context.Context,
 		StampAnno:     kube.AnnoLastSubPathReload,
 	})
 	if err != nil {
-		p.IncError(ctx)
+		if !apierrors.IsForbidden(err) && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+			p.IncError(ctx)
+		}
 		log.Error(err, "subpath drift restart-template patch failed",
 			"workload", key)
 		return false, attempted
@@ -127,7 +131,7 @@ func (p *subpathConfigDriftCheck) emitDriftEvent(ctx context.Context,
 	em.OnError = func() { p.IncError(ctx) }
 	em.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      "subpath-config-drift-" + now.Format("20060102-150405"),
-		Namespace: "kube-system",
+		Namespace: metav1.NamespaceDefault,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",
 			Kind:       "Namespace",

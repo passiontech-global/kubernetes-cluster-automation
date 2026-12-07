@@ -187,7 +187,9 @@ func (c *wfCompGuardCheck) evaluateFlinks(
 			}
 		}
 
-		jmDead := wfCompIsFlinkJMOrJobDead(jmStatus, jobState) || (!hasLiveJM && len(tmPods) > 0)
+		specJobState, _ := k8smeta.NestedString(fd.Object, "spec", "job", "state")
+		suspended := strings.EqualFold(specJobState, "suspended") || strings.EqualFold(jobState, "SUSPENDED")
+		jmDead := !suspended && (wfCompIsFlinkJMOrJobDead(jmStatus, jobState) || (!hasLiveJM && len(tmPods) > 0))
 		if hasLiveJM && !wfCompIsFlinkJMOrJobDead(jmStatus, jobState) {
 			jmDead = false
 		}
@@ -390,13 +392,14 @@ func (c *wfCompGuardCheck) deleteOrphanExecutorPods(
 			continue
 		}
 		if !executed {
-			if heal.IsDryRunContext(ctx) {
+			if heal.ResolvePolicy(ctx, c.Policy).IsDryRunContext(ctx) {
 				return
 			}
 			continue
 		}
 		c.Heals.Stamp(healKey, now)
 		c.Census.MarkPodDeleted(pod.UID)
+		kube.MarkPodDeleted(ctx, pod.UID)
 		metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameWorkflowComputeGuard).Inc()
 		deleted++
 		log.Info("GC: deleted orphan compute executor/taskmanager pod",
@@ -494,11 +497,12 @@ func (c *wfCompGuardCheck) confirmOwnerStillDead(ctx context.Context, cache *wfC
 
 	jmStatus, _ := k8smeta.NestedString(cr.Object, "status", "jobManagerDeploymentStatus")
 	jobState, _ := k8smeta.NestedString(cr.Object, "status", "jobStatus", "state")
+	specJobState, _ := k8smeta.NestedString(cr.Object, "spec", "job", "state")
+	if strings.EqualFold(specJobState, "suspended") || strings.EqualFold(jobState, "SUSPENDED") {
+		return false
+	}
 	if wfCompIsFlinkJMOrJobDead(jmStatus, jobState) {
 		return true
-	}
-	if strings.EqualFold(jobState, "SUSPENDED") {
-		return false
 	}
 	pods, perr := cache.livePods(ctx, c, cand.ownerNS)
 	if perr != nil {

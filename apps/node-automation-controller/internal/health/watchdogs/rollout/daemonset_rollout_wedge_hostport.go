@@ -11,6 +11,7 @@ import (
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -21,7 +22,8 @@ func dsHasHostPortMaxSurge(ds *appsv1.DaemonSet) bool {
 	if !dsIsRollingUpdate(ds) {
 		return false
 	}
-	if ds.Status.UpdatedNumberScheduled >= ds.Status.DesiredNumberScheduled {
+	if ds.Status.UpdatedNumberScheduled >= ds.Status.DesiredNumberScheduled &&
+		ds.Status.NumberReady >= ds.Status.DesiredNumberScheduled {
 		return false
 	}
 	ru := ds.Spec.UpdateStrategy.RollingUpdate
@@ -91,7 +93,11 @@ func (p *dsRolloutWedgeCheck) scanHostPortMaxSurgeDeadlocks(
 
 	events, err := p.AllEvents(ctx)
 	if err != nil {
-		summaryRep.InfraErr(fmt.Errorf("list events for hostport deadlock: %w", err))
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("list events for hostport deadlock skipped (403)", "error", err)
+		} else {
+			summaryRep.InfraErr(fmt.Errorf("list events for hostport deadlock: %w", err))
+		}
 		for k, lv := range p.hostPortEmitted.Last() {
 			hostPortRep.Carry(k, lv)
 		}

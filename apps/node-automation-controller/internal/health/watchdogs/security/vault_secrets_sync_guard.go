@@ -63,6 +63,7 @@ const (
 	vaultSyncEventCooldown  = 30 * time.Minute
 	vaultSyncMaxEventsSweep = 20
 	vaultSyncNudgeCooldown  = 30 * time.Minute
+	vaultSyncMaxNudgesSweep = 10
 	vaultSyncNudgeAnno      = "passiontech.dev/vault-sync-nudge"
 	vaultSyncEventReason    = "VaultSecretsDegraded"
 
@@ -216,7 +217,7 @@ func (c *vaultSyncGuardCheck) Run(ctx context.Context) probefw.Result {
 					return true
 				}
 			}
-			return false
+			return podErr != nil && strings.HasPrefix(k, "init/")
 		})
 		return rep.Result(&c.emitted, vaultSyncDegradedGauge.DeleteLabelValues,
 			"vault secrets sync degraded: ", ", ")
@@ -354,14 +355,27 @@ func vaultSyncIsServerPod(p *corev1.Pod) bool {
 		return true
 	}
 	name := strings.ToLower(p.Name)
-	if strings.Contains(name, "agent-injector") || strings.Contains(name, "secrets-operator") {
+	if strings.Contains(name, "agent-injector") || strings.Contains(name, "secrets-operator") ||
+		strings.Contains(name, "csi-provider") || strings.Contains(name, "config-operator") {
 		return false
 	}
 	appLabel := strings.ToLower(cmp.Or(p.Labels["app.kubernetes.io/name"], p.Labels["app"]))
-	if appLabel == "vault" {
+	if appLabel == "vault" || strings.EqualFold(p.Labels["component"], "server") {
 		return true
 	}
-	return name == "vault" || (strings.HasPrefix(name, "vault-") && p.Labels["component"] != "webhook")
+	if appLabel != "" && appLabel != "vault" {
+		return false
+	}
+	if name == "vault" || strings.HasPrefix(name, "vault-server") {
+		return true
+	}
+	if strings.HasPrefix(name, "vault-") && p.Labels["component"] != "webhook" {
+		rest := strings.TrimPrefix(name, "vault-")
+		if len(rest) > 0 && rest[0] >= '0' && rest[0] <= '9' {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *vaultSyncGuardCheck) evaluateVaultCR(
@@ -511,7 +525,11 @@ func (c *vaultSyncGuardCheck) nudgeWedgedCRs(
 		return
 	}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameVaultSecretsSyncGuard)
+	nudged := 0
 	for _, f := range findings {
+		if nudged >= vaultSyncMaxNudgesSweep {
+			break
+		}
 		if f.nudgeCR == nil {
 			continue
 		}
@@ -522,7 +540,7 @@ func (c *vaultSyncGuardCheck) nudgeWedgedCRs(
 		if c.nudgeCooldown.CooledDown(healKey, vaultSyncNudgeCooldown, now) {
 			continue
 		}
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Key: healKey, Now: now})
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Key: healKey, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			return
@@ -531,6 +549,7 @@ func (c *vaultSyncGuardCheck) nudgeWedgedCRs(
 			continue
 		}
 		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameVaultSecretsSyncGuard, targetKey, now); !allowed {
+			c.RefundGrant(ctx, now)
 			log.Info("DEFER: vault sync nudge target circuit open", "target", targetKey, "reason", reason)
 			continue
 		}
@@ -543,18 +562,22 @@ func (c *vaultSyncGuardCheck) nudgeWedgedCRs(
 			},
 		})
 		if err != nil {
+			c.RefundGrant(ctx, now)
 			c.RefundTarget(ctx, CheckNameVaultSecretsSyncGuard, targetKey, now)
 			continue
 		}
 
 		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:           c.CS,
-			Obj:          u,
-			Action:       "nudge-vault-sync",
-			Now:          now,
-			TargetModule: CheckNameVaultSecretsSyncGuard,
-			TargetKey:    targetKey,
-			Policy:       c.Policy,
+			CS:            c.CS,
+			Obj:           u,
+			Action:        "nudge-vault-sync",
+			Now:           now,
+			BudgetGranted: true,
+			FluxKind:      strings.ToLower(cr.kind),
+			FluxKey:       u.GetNamespace() + "/" + u.GetName(),
+			TargetModule:  CheckNameVaultSecretsSyncGuard,
+			TargetKey:     targetKey,
+			Policy:        c.Policy,
 		}, func(pctx context.Context) error {
 			_, err := c.Dyn.Resource(cr.gvr).Namespace(u.GetNamespace()).Patch(
 				pctx, u.GetName(), types.MergePatchType, patchBytes, metav1.PatchOptions{})
@@ -568,6 +591,7 @@ func (c *vaultSyncGuardCheck) nudgeWedgedCRs(
 			continue
 		}
 		if executed {
+			nudged++
 			c.nudgeCooldown.Stamp(healKey, now)
 			probefw.MergeAnnoPatchLocally(ctx, u, patchBytes)
 			log.Info("PATCH: stamped sync-nudge annotation on wedged Vault CR", "target", targetKey)

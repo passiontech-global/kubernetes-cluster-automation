@@ -337,8 +337,16 @@ func TestDRAClaimWedgeGuardDetectionAndSharedSafety(t *testing.T) {
 			})
 			p := probetest.NewDeps(cs, dyn)
 			chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
-			probetest.FreezeNow(p, now)
 			chk := chkPDraClaimWedgeGuardCheck
+			firstSeenTwoPass := tc.wantReason == draReasonZombieReserved || tc.name == "dead node allocation missing node flagged"
+			if firstSeenTwoPass {
+				probetest.FreezeNow(p, now.Add(-draClaimDefaultMinAge))
+				firstRes := probetest.Drive(t, t.Context(), chk.Deps, chk)
+				if !firstRes.Pass || firstRes.Infra != nil {
+					t.Fatalf("T0 first-seen warmup Run = %+v, want Pass=true Infra=nil", firstRes)
+				}
+			}
+			probetest.FreezeNow(p, now)
 			res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 			if res.Pass != tc.wantPass || res.Infra != nil {
 				t.Fatalf("Run = %+v, want Pass=%v Infra=nil", res, tc.wantPass)
@@ -409,8 +417,12 @@ func TestDRAClaimWedgeGuardRemediation(t *testing.T) {
 		})
 		p := probetest.NewDeps(cs, dyn)
 		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
-		probetest.FreezeNow(p, now)
 		chk := chkPDraClaimWedgeGuardCheck
+		probetest.FreezeNow(p, now.Add(-draClaimDefaultMinAge))
+		if warmup := probetest.Drive(t, t.Context(), chk.Deps, chk); !warmup.Pass || warmup.Infra != nil {
+			t.Fatalf("warmup Run = %+v, want Pass=true", warmup)
+		}
+		probetest.FreezeNow(p, now)
 		before := ptestutil.ToFloat64(draClaimHealsTotal.WithLabelValues("clear_reserved_for"))
 		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass || res.Infra != nil {
@@ -456,8 +468,10 @@ func TestDRAClaimWedgeGuardRemediation(t *testing.T) {
 			return false, nil, nil
 		})
 		p := probetest.NewDeps(cs, dyn)
-		probetest.FreezeNow(p, now)
 		chk := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
+		probetest.FreezeNow(p, now.Add(-draClaimDefaultMinAge))
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		probetest.FreezeNow(p, now)
 		sctx := probetest.SweepCtx(t.Context(), p)
 		_ = chk.Run(sctx)
 		probetest.VerifySweep(sctx)
@@ -486,8 +500,10 @@ func TestDRAClaimWedgeGuardRemediation(t *testing.T) {
 			return false, nil, nil
 		})
 		pHold := probetest.NewDeps(csHold, dynHold)
-		probetest.FreezeNow(pHold, now)
 		chkHold := NewDRAClaimWedgeGuardCheck(pHold).(*draClaimWedgeGuardCheck)
+		probetest.FreezeNow(pHold, now.Add(-draClaimDefaultMinAge))
+		_ = probetest.Drive(t, t.Context(), chkHold.Deps, chkHold)
+		probetest.FreezeNow(pHold, now)
 		_ = probetest.Drive(t, t.Context(), chkHold.Deps, chkHold)
 		if patchedHold != 0 {
 			t.Fatalf("maintenance hold must defer patch, got %d", patchedHold)
@@ -503,8 +519,10 @@ func TestDRAClaimWedgeGuardRemediation(t *testing.T) {
 			return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "resource.k8s.io", Resource: "resourceclaims"}, "z-404")
 		})
 		p404 := probetest.NewDeps(cs404, dyn404)
-		probetest.FreezeNow(p404, now)
 		chk404 := NewDRAClaimWedgeGuardCheck(p404).(*draClaimWedgeGuardCheck)
+		probetest.FreezeNow(p404, now.Add(-draClaimDefaultMinAge))
+		_ = probetest.Drive(t, t.Context(), p404, chk404)
+		probetest.FreezeNow(p404, now)
 		beforeErr := probetest.CounterSnapshot(t, p404.Name)
 		sctx404 := probetest.SweepCtx(t.Context(), p404)
 		_ = chk404.Run(sctx404)
@@ -523,8 +541,10 @@ func TestDRAClaimWedgeGuardRemediation(t *testing.T) {
 			return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "resource.k8s.io", Resource: "resourceclaims"}, "z-409", errors.New("rv mismatch"))
 		})
 		p409 := probetest.NewDeps(cs409, dyn409)
-		probetest.FreezeNow(p409, now)
 		chk409 := NewDRAClaimWedgeGuardCheck(p409).(*draClaimWedgeGuardCheck)
+		probetest.FreezeNow(p409, now.Add(-draClaimDefaultMinAge))
+		_ = probetest.Drive(t, t.Context(), p409, chk409)
+		probetest.FreezeNow(p409, now)
 		before409 := probetest.CounterSnapshot(t, p409.Name)
 		sctx409 := probetest.SweepCtx(t.Context(), p409)
 		_ = chk409.Run(sctx409)
@@ -832,4 +852,42 @@ func TestDRAClaimWedgeGuardDoesNotDeleteUnrelatedDaemonSetPods(t *testing.T) {
 			t.Fatalf("unrelated DaemonSet pods deleted: %v, want none", deleted)
 		}
 	})
+}
+
+func TestDRAClaimWedgeGuardH7DeathGraceIgnoresOldAllocationTimestamp(t *testing.T) {
+	draClaimWedgedGauge.Reset()
+	t.Cleanup(draClaimWedgedGauge.Reset)
+
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	allocTime := now.Add(-2 * time.Hour)
+	rcZombie := makeResourceClaim("gpu-ns", "z-h7", "rc-zh7", "1", &allocTime, nil, true, "",
+		resourcev1.ResourceClaimConsumerReference{Resource: "pods", Name: "dead-pod", UID: "dead-uid"})
+	rcMissNode := makeResourceClaim("gpu-ns", "m-h7", "rc-mh7", "1", &allocTime, nil, true, "gone-node")
+
+	cs := fake.NewSimpleClientset(makeDRANode("live-node", corev1.ConditionTrue, allocTime))
+	dyn := probetest.OpDyn(rcZombie, rcMissNode)
+	patched := 0
+	dyn.PrependReactor("patch", "resourceclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+		patched++
+		return false, nil, nil
+	})
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
+
+	// Sweep 1 at death observation: even with 2h-old AllocationTimestamp, neither should fire or patch yet.
+	probetest.FreezeNow(p, now)
+	if res1 := probetest.Drive(t, t.Context(), p, chk); !res1.Pass || patched != 0 {
+		t.Fatalf("sweep 1 at death must Pass with 0 patches, got res=%+v patched=%d", res1, patched)
+	}
+	// Sweep 2 at +14m: still within 15m post-death grace.
+	probetest.FreezeNow(p, now.Add(14*time.Minute))
+	if res2 := probetest.Drive(t, t.Context(), p, chk); !res2.Pass || patched != 0 {
+		t.Fatalf("sweep 2 at +14m must Pass with 0 patches, got res=%+v patched=%d", res2, patched)
+	}
+	// Sweep 3 at +15m: now sustained >=15m since death observation -> both flagged and zombie cleared.
+	probetest.FreezeNow(p, now.Add(15*time.Minute))
+	res3 := probetest.Drive(t, t.Context(), p, chk)
+	if res3.Pass || patched != 1 {
+		t.Fatalf("sweep 3 at +15m expected Pass=false and 1 patch, got res=%+v patched=%d", res3, patched)
+	}
 }

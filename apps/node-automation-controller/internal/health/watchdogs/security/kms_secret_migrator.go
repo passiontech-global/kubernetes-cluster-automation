@@ -328,6 +328,7 @@ func (c *kmsSecretMigratorCheck) reencryptBatch(
 
 	patched := 0
 	attempted := 0
+	hadErr := false
 	for i := 0; i < len(pending) && attempted < kmsMigMaxPatchesPerPass; i++ {
 		item := &pending[i]
 		sec := &item.meta
@@ -351,8 +352,14 @@ func (c *kmsSecretMigratorCheck) reencryptBatch(
 			return err
 		})
 		if perr != nil {
-			if !apierrors.IsNotFound(perr) && !apierrors.IsForbidden(perr) && !apierrors.IsConflict(perr) {
+			if apierrors.IsForbidden(perr) {
+				log.V(1).Info("kms secret re-encrypt patch forbidden (RBAC) — stopping pass",
+					"secret", sec.Namespace+"/"+sec.Name, "error", perr)
+				break
+			}
+			if !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
 				attempted++
+				hadErr = true
 				c.IncError(ctx)
 				log.Error(perr, "kms secret re-encrypt patch failed",
 					"secret", sec.Namespace+"/"+sec.Name)
@@ -363,9 +370,12 @@ func (c *kmsSecretMigratorCheck) reencryptBatch(
 			attempted++
 			patched++
 			kube.RecordAnnoPatch(ctx, sec, payload)
+		} else if heal.ResolvePolicy(ctx, c.Policy).IsDryRunContext(ctx) ||
+			heal.ObjectSelfHealMode(ctx, sec) == heal.SelfHealModeAudit {
+			attempted++
 		}
 	}
-	if attempted == 0 {
+	if patched == 0 && !hadErr {
 		c.RefundGrant(ctx, now)
 		return
 	}

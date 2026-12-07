@@ -393,6 +393,7 @@ func (p *kyvernoUpdateRequestGuardCheck) bounceBackgroundController(ctx context.
 		p.RefundGrant(ctx, now)
 		return
 	}
+	p.Census.MarkPodDeleted(target.UID)
 	if p.bouncedTargets == nil {
 		p.bouncedTargets = map[string]bool{}
 	}
@@ -411,7 +412,7 @@ func (p *kyvernoUpdateRequestGuardCheck) emitKyvernoUREvent(ctx context.Context,
 	em.OnError = func() { p.IncError(ctx) }
 	em.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      k8sevents.TruncatedEventName("kyverno-updaterequest-stuck", ns, now),
-		Namespace: ns,
+		Namespace: metav1.NamespaceDefault,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",
 			Kind:       "Namespace",

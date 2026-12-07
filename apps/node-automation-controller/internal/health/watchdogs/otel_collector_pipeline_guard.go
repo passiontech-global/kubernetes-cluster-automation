@@ -89,7 +89,7 @@ var otelColPromQueries = []probefw.PromSweepQuery{
 	},
 	{
 		Name:     "queue_sat",
-		Query:    `sum by (namespace, exported_namespace, pod, job, service) (otelcol_exporter_queue_size) / clamp_min(sum by (namespace, exported_namespace, pod, job, service) (otelcol_exporter_queue_capacity), 1) > 0.9`,
+		Query:    `max by (namespace, exported_namespace, pod, job, service) (otelcol_exporter_queue_size / (otelcol_exporter_queue_capacity > 0)) > 0.9`,
 		Optional: false,
 	},
 	{

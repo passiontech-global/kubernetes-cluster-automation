@@ -364,8 +364,11 @@ func autoscalerPostureVPAControlledResources(vpa *unstructured.Unstructured) aut
 			continue
 		}
 		resList, hasRes := k8smeta.NestedStringSlice(pm, "controlledResources")
-		if !hasRes || len(resList) == 0 {
+		if !hasRes {
 			return autoscalerPostureResourceMask{cpu: true, memory: true}
+		}
+		if len(resList) == 0 {
+			continue
 		}
 		for _, r := range resList {
 			switch strings.ToLower(r) {

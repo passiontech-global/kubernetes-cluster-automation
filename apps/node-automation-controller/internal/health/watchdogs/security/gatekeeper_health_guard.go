@@ -138,19 +138,13 @@ func (p *gatekeeperHealthCheck) Run(ctx context.Context) probefw.Result {
 	var findings []gatekeeperFinding
 	templateStalled := false
 
-	constraintResources := make([]string, 0, len(templates))
-	seenRes := map[string]bool{}
+	var constraintTemplates []*unstructured.Unstructured
 	for i := range templates {
 		ct := &templates[i]
 		if ct.GetDeletionTimestamp() != nil {
 			continue
 		}
-		for _, res := range gatekeeperConstraintResources(ct) {
-			if !seenRes[res] {
-				seenRes[res] = true
-				constraintResources = append(constraintResources, res)
-			}
-		}
+		constraintTemplates = append(constraintTemplates, ct)
 		created, found, _ := unstructured.NestedBool(ct.Object, "status", "created")
 		if found && created {
 			continue
@@ -224,7 +218,7 @@ func (p *gatekeeperHealthCheck) Run(ctx context.Context) probefw.Result {
 		return len(lv) >= 4 && lv[3] == gatekeeperReasonAuditStale
 	}
 	switch {
-	case podErr != nil || !auditRunning || len(constraintResources) == 0:
+	case podErr != nil || !auditRunning || len(constraintTemplates) == 0:
 		p.lastAuditStale = false
 	default:
 		due, _ := p.auditCadence.DueIn(ctx, now)
@@ -232,6 +226,29 @@ func (p *gatekeeperHealthCheck) Run(ctx context.Context) probefw.Result {
 			auditStale = p.lastAuditStale
 			rep.CarryLedgerWhere(&p.emitted, "constraint audit cadence", auditPred)
 		} else {
+			crdPluralByKind := map[string]string{}
+			if crds, crdErr := p.AllCRDs(ctx); crdErr == nil {
+				for i := range crds {
+					crd := &crds[i]
+					if crd.Spec.Group != "constraints.gatekeeper.sh" || crd.Spec.Names.Plural == "" {
+						continue
+					}
+					if crd.Spec.Names.Kind != "" {
+						crdPluralByKind[strings.ToLower(crd.Spec.Names.Kind)] = strings.ToLower(crd.Spec.Names.Plural)
+					}
+					crdPluralByKind[strings.ToLower(crd.Name)] = strings.ToLower(crd.Spec.Names.Plural)
+				}
+			}
+			constraintResources := make([]string, 0, len(constraintTemplates))
+			seenRes := map[string]bool{}
+			for _, ct := range constraintTemplates {
+				for _, res := range gatekeeperConstraintResources(ct, crdPluralByKind) {
+					if !seenRes[res] {
+						seenRes[res] = true
+						constraintResources = append(constraintResources, res)
+					}
+				}
+			}
 			slices.Sort(constraintResources)
 			type constraintScanSlot struct {
 				resName string
@@ -415,7 +432,7 @@ func (p *gatekeeperHealthCheck) remediatePods(
 	}
 }
 
-func gatekeeperConstraintResources(ct *unstructured.Unstructured) []string {
+func gatekeeperConstraintResources(ct *unstructured.Unstructured, crdPluralByKind map[string]string) []string {
 	if plural, ok := k8smeta.NestedString(ct.Object, "spec", "crd", "spec", "names", "plural"); ok && plural != "" {
 		return []string{strings.ToLower(plural)}
 	}
@@ -427,6 +444,18 @@ func gatekeeperConstraintResources(ct *unstructured.Unstructured) []string {
 	}
 	if base == "" {
 		return nil
+	}
+	if len(crdPluralByKind) > 0 {
+		if plural := crdPluralByKind[base]; plural != "" {
+			return []string{plural}
+		}
+		if plural := crdPluralByKind[strings.ToLower(ct.GetName())]; plural != "" {
+			return []string{plural}
+		}
+		if strings.HasSuffix(base, "s") {
+			return []string{base}
+		}
+		return []string{base}
 	}
 	if strings.HasSuffix(base, "s") {
 		return []string{base}

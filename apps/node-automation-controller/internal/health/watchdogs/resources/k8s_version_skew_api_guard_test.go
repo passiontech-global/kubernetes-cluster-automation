@@ -105,7 +105,7 @@ func TestK8sVersionSkewAPIGuardNodeSkewAndFleetDrift(t *testing.T) {
 		t.Fatal("kubelet 1.31 with apiserver 1.33 (lag=2) must be allowed")
 	}
 
-	evs, err := cs.EventsV1().Events(k8sSkewEventNamespace).List(context.Background(), metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events(metav1.NamespaceDefault).List(context.Background(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 4 {
 		t.Fatalf("expected 4 K8sVersionSkewDetected events, got %d err=%v", len(evs.Items), err)
 	}

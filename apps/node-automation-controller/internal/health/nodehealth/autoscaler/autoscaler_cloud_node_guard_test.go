@@ -437,4 +437,88 @@ func TestCloudNodeOptInStrandedCATaintReapGuardsAndCap(t *testing.T) {
 			t.Fatalf("expected exactly 1 grant remaining in budget (single refund on dry-run), got %d (%+v)", len(st.Budget), st.Budget)
 		}
 	})
+
+	t.Run("H11 fresh cluster-autoscaler-status ConfigMap blocks 45m untaint; stale allows untaint", func(t *testing.T) {
+		n1 := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "n1"},
+			Spec: corev1.NodeSpec{
+				Taints: []corev1.Taint{{
+					Key:    cloudNodeCATaintToBeDeleted,
+					Value:  strconv.FormatInt(base.Add(-45*time.Minute).Unix(), 10),
+					Effect: corev1.TaintEffectNoSchedule,
+				}},
+			},
+		}
+		freshCM := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: nodeClaimCASConfigMapNS, Name: nodeClaimCASConfigMapName},
+			Data:       map[string]string{"status": "Cluster-autoscaler status at " + base.Add(-2*time.Minute).UTC().Format("2006-01-02 15:04:05 -0700 MST") + ":"},
+		}
+		csFresh := fake.NewSimpleClientset(n1, freshCM)
+		pFresh := probetest.NewDeps(csFresh, probetest.OpDyn())
+		probetest.FreezeNow(pFresh, base)
+		_ = probetest.Drive(t, t.Context(), pFresh, NewAutoscalerNodeClaimGuard(pFresh).(*nodeClaimGuardCheck))
+		gotFresh, _ := csFresh.CoreV1().Nodes().Get(t.Context(), "n1", metav1.GetOptions{})
+		if !kube.HasTaint(gotFresh.Spec.Taints, cloudNodeCATaintToBeDeleted) {
+			t.Fatal("fresh cluster-autoscaler-status ConfigMap must block 45m untaint")
+		}
+
+		staleCM := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         nodeClaimCASConfigMapNS,
+				Name:              nodeClaimCASConfigMapName,
+				CreationTimestamp: metav1.NewTime(base.Add(-time.Hour)),
+			},
+			Data: map[string]string{"status": "Cluster-autoscaler status at " + base.Add(-time.Hour).UTC().Format("2006-01-02 15:04:05 -0700 MST") + ":"},
+		}
+		csStale := fake.NewSimpleClientset(n1.DeepCopy(), staleCM)
+		pStale := probetest.NewDeps(csStale, probetest.OpDyn())
+		probetest.FreezeNow(pStale, base)
+		_ = probetest.Drive(t, t.Context(), pStale, NewAutoscalerNodeClaimGuard(pStale).(*nodeClaimGuardCheck))
+		gotStale, _ := csStale.CoreV1().Nodes().Get(t.Context(), "n1", metav1.GetOptions{})
+		if kube.HasTaint(gotStale.Spec.Taints, cloudNodeCATaintToBeDeleted) {
+			t.Fatal("stale cluster-autoscaler-status ConfigMap on self-hosted cluster should allow 45m untaint")
+		}
+	})
+
+	t.Run("H11 hosted control plane enforces conservative >=2h guard even without CA pod or status CM", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_CLUSTER_TOPOLOGY_MODE", "k0smotron-child")
+		n45 := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "n45"},
+			Spec: corev1.NodeSpec{
+				Taints: []corev1.Taint{{
+					Key:    cloudNodeCATaintToBeDeleted,
+					Value:  strconv.FormatInt(base.Add(-45*time.Minute).Unix(), 10),
+					Effect: corev1.TaintEffectNoSchedule,
+				}},
+			},
+		}
+		n150 := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "n150"},
+			Spec: corev1.NodeSpec{
+				Taints: []corev1.Taint{{
+					Key:    cloudNodeCATaintToBeDeleted,
+					Value:  strconv.FormatInt(base.Add(-150*time.Minute).Unix(), 10),
+					Effect: corev1.TaintEffectNoSchedule,
+				}},
+			},
+		}
+		appPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web-0"},
+			Spec:       corev1.PodSpec{NodeName: "n150"},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		cs := fake.NewSimpleClientset(n45, n150, appPod)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, base)
+		_ = probetest.Drive(t, t.Context(), p, NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck))
+
+		got45, _ := cs.CoreV1().Nodes().Get(t.Context(), "n45", metav1.GetOptions{})
+		if !kube.HasTaint(got45.Spec.Taints, cloudNodeCATaintToBeDeleted) {
+			t.Fatal("hosted CP must block <2h CA taint untaint when no CA pod exists")
+		}
+		got150, _ := cs.CoreV1().Nodes().Get(t.Context(), "n150", metav1.GetOptions{})
+		if kube.HasTaint(got150.Spec.Taints, cloudNodeCATaintToBeDeleted) {
+			t.Fatal("hosted CP should untaint >=2h CA taint with scheduled workload pod")
+		}
+	})
 }

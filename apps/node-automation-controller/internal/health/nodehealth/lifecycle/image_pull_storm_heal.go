@@ -180,7 +180,7 @@ func (p *imagePullStormCheck) recoverTransientImagePullBackOff(
 		if !proceed {
 			continue
 		}
-		deleted, err := heal.DeletePod(ctx, p.CS, &p.recoveryHeals, ck, pod, now)
+		deleted, err := heal.DeletePod(heal.WithPolicy(ctx, p.Policy), p.CS, &p.recoveryHeals, ck, pod, now)
 		if err != nil {
 			if apierrors.IsForbidden(err) {
 				p.RefundGrant(ctx, now)
@@ -197,6 +197,7 @@ func (p *imagePullStormCheck) recoverTransientImagePullBackOff(
 			p.RefundGrant(ctx, now)
 			continue
 		}
+		p.Census.MarkPodDeleted(pod.UID)
 		deletes++
 		imagePullRecoveryDeletesTotal.WithLabelValues(pod.Namespace, reason).Inc()
 		log.Info("ACTION: deleted ImagePullBackOff pod for fast recovery",

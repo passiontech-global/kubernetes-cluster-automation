@@ -161,26 +161,26 @@ func (p *schedulerWatchdogCheck) scanPreemptionLoops(
 	})
 
 	// Load Jobs/Deployments when loops are active (for Event ObjectReference + remediation)
-	// or when breaker is enabled (for TTL auto-restore / manual-resume cleanup).
+	// or when breaker/pending-restore is active (for TTL auto-restore / manual-resume cleanup).
 	var jobs []batchv1.Job
 	var deps []appsv1.Deployment
 	var jobByKey map[string]*batchv1.Job
 	var depByKey map[string]*appsv1.Deployment
-	needWorkloads := len(active) > 0 || p.preemptionBreakerEnabled
+	var jobsErr, depsErr error
+	needWorkloads := len(active) > 0 || p.preemptionBreakerEnabled || p.preemptionRestoreDue
 	if needWorkloads {
-		var err error
-		jobs, err = p.AllJobs(ctx)
-		if err != nil {
-			log.Info("WARN: jobs list failed during preemption loop check", "error", err)
+		jobs, jobsErr = p.AllJobs(ctx)
+		if jobsErr != nil {
+			log.Info("WARN: jobs list failed during preemption loop check", "error", jobsErr)
 		} else {
 			jobByKey = make(map[string]*batchv1.Job, len(jobs))
 			for i := range jobs {
 				jobByKey[jobs[i].Namespace+"/"+jobs[i].Name] = &jobs[i]
 			}
 		}
-		deps, err = p.AllDeployments(ctx)
-		if err != nil {
-			log.Info("WARN: deployments list failed during preemption loop check", "error", err)
+		deps, depsErr = p.AllDeployments(ctx)
+		if depsErr != nil {
+			log.Info("WARN: deployments list failed during preemption loop check", "error", depsErr)
 		} else {
 			depByKey = make(map[string]*appsv1.Deployment, len(deps))
 			for i := range deps {
@@ -224,6 +224,13 @@ func (p *schedulerWatchdogCheck) scanPreemptionLoops(
 		})
 	}
 
+	if p.preemptionBreakerEnabled || p.preemptionRestoreDue {
+		stillPending := p.reconcilePreemptionRestores(ctx, log, now, jobs, deps, activeKeys)
+		if jobsErr == nil && depsErr == nil && !stillPending {
+			p.preemptionRestoreDue = false
+		}
+	}
+
 	if !p.preemptionBreakerEnabled {
 		return
 	}
@@ -242,7 +249,6 @@ func (p *schedulerWatchdogCheck) scanPreemptionLoops(
 	// Count Running pods per Deployment so we NEVER scale below Running pods.
 	runningByDep := countRunningPodsByDeployment(pods, rsOwnerByKey)
 
-	p.reconcilePreemptionRestores(ctx, log, now, jobs, deps, activeKeys)
 	p.remediatePreemptionLoops(ctx, log, now, active, nsByName, jobByKey, depByKey, runningByDep)
 }
 
