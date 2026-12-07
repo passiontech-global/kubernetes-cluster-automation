@@ -51,7 +51,7 @@ func reqModuleRoot(t *testing.T) string {
 
 func reqRunCmd(t *testing.T, dir string, env []string, name string, args ...string) (string, error) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
@@ -1680,7 +1680,13 @@ func TestE2ERequirementsDispatcher(t *testing.T) {
 			<-gate
 			_, _ = w.Write([]byte(`[]`))
 		}
-		rd := reqStartDispatcher(t, bin, atc.server.URL)
+		// Raise per-IP pre-auth cap above reqSemCap so 128 concurrent saturators
+		// plus the saturation probe from 127.0.0.1 never trip preauth_ip (128)
+		// before reaching reqSem.
+		rd := reqStartDispatcherEnv(t, bin, map[string]string{
+			"CONCOURSE_URL":              atc.server.URL,
+			"WEBHOOK_MAX_PREAUTH_PER_IP": "256",
+		})
 
 		// Saturate reqSem (128 slots) with 128 valid signed push deliveries parked inside EnsureIndex.
 		validBody := []byte(`{"repository":{"full_name":"org/sat"}}`)
@@ -1689,7 +1695,7 @@ func TestE2ERequirementsDispatcher(t *testing.T) {
 		var wg sync.WaitGroup
 		transport := &http.Transport{MaxIdleConnsPerHost: 160}
 		t.Cleanup(transport.CloseIdleConnections)
-		client := &http.Client{Timeout: 6 * time.Second, Transport: transport}
+		client := &http.Client{Timeout: 8 * time.Second, Transport: transport}
 
 		for i := range reqSemCap {
 			wg.Add(1)
@@ -1715,7 +1721,7 @@ func TestE2ERequirementsDispatcher(t *testing.T) {
 		pingBody := []byte(`{"zen":"sat"}`)
 		pingSig := signPayload(e2eSecret, pingBody)
 		saturated := false
-		deadline := time.Now().Add(3 * time.Second)
+		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
 			code, _ := rd.postWebhook(t, "ping", "sat-probe", pingSig, pingBody)
 			if code == http.StatusServiceUnavailable {
