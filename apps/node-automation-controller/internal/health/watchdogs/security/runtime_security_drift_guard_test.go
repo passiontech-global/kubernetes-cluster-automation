@@ -1,0 +1,345 @@
+package security
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
+	actest "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+)
+
+func secTestDyn(objs ...runtime.Object) dynamic.Interface {
+	kinds := actest.DynListKinds()
+	kinds[k8smeta.GVRFluxImagePolicyV1] = "ImagePolicyList"
+	kinds[k8smeta.GVRFluxImagePolicyV1Beta2] = "ImagePolicyList"
+	return actest.NewFakeDyn(kinds, objs...)
+}
+
+func TestRuntimeSecurityDriftGuardPodViolationsAndAllowlists(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_SECURITY_DRIFT_ALLOW_NAMESPACES", "custom-infra-*")
+
+	var (
+		mu   sync.Mutex
+		evts []heal.EscalationEvent
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ev heal.EscalationEvent
+		if json.NewDecoder(r.Body).Decode(&ev) == nil {
+			mu.Lock()
+			evts = append(evts, ev)
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	pol := heal.NewPolicy()
+	if err := pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: srv.URL}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Offending pod in user namespace: privileged + hostPID + CAP_SYS_ADMIN + sensitive hostPath.
+	badPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "evil-pod", UID: types.UID("p-evil")},
+		Spec: corev1.PodSpec{
+			HostPID: true,
+			Containers: []corev1.Container{{
+				Name: "main",
+				SecurityContext: &corev1.SecurityContext{
+					Privileged: ptr.To(true),
+					Capabilities: &corev1.Capabilities{
+						Add: []corev1.Capability{"CAP_SYS_ADMIN"},
+					},
+				},
+			}},
+			Volumes: []corev1.Volume{{
+				Name:         "sock",
+				VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/var/run/docker.sock"}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	// InitContainer hostIPC + /etc hostPath.
+	initBad := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "init-bad", UID: types.UID("p-init")},
+		Spec: corev1.PodSpec{
+			HostIPC: true,
+			InitContainers: []corev1.Container{{
+				Name: "setup",
+				SecurityContext: &corev1.SecurityContext{
+					Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"SYS_ADMIN"}},
+				},
+			}},
+			Volumes: []corev1.Volume{{
+				Name:         "etc",
+				VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/etc/ssl"}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	// Safe non-sensitive hostPath pod.
+	safePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "safe-pod", UID: types.UID("p-safe")},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "app"}},
+			Volumes: []corev1.Volume{{
+				Name:         "logs",
+				VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/var/log/app"}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	// Exempted via default allowlist (csi-ceph, node-ops), env allowlist (custom-infra-1), and annotation.
+	csiPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "csi-ceph", Name: "nodeplugin", UID: types.UID("p-csi")},
+		Spec: corev1.PodSpec{
+			HostPID:    true,
+			Containers: []corev1.Container{{Name: "csi", SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)}}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	envAllowPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "custom-infra-1", Name: "agent", UID: types.UID("p-env")},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "agent", SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)}}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	annoExemptPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   "apps",
+			Name:        "authorized-debug",
+			UID:         types.UID("p-exempt"),
+			Annotations: map[string]string{AnnoSecurityAuditExempt: "true"},
+		},
+		Spec: corev1.PodSpec{
+			HostPID:    true,
+			Containers: []corev1.Container{{Name: "dbg", SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)}}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	terminalPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "done-pod", UID: types.UID("p-done")},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "job", SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)}}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+	}
+
+	cs := fake.NewSimpleClientset(badPod, initBad, safePod, csiPod, envAllowPod, annoExemptPod, terminalPod)
+	mutated := false
+	cs.PrependReactor("delete", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		mutated = true
+		return false, nil, nil
+	})
+
+	p := probetest.NewDeps(cs, secTestDyn())
+	p.Policy = pol
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	probetest.FreezeNow(p, now)
+
+	res := probetest.Drive(t, t.Context(), p, NewRuntimeSecurityDriftGuard(p))
+	pol.ShutdownEscalation(t.Context())
+	if res.Pass {
+		t.Fatal("expected check to fail when non-allowlisted pods violate security baseline")
+	}
+	if mutated {
+		t.Fatal("runtime-security-drift-guard must be strictly observe-only (no pod deletes)")
+	}
+
+	wantBadReason := "CAP_SYS_ADMIN+hostIPC+SYS_ADMIN" // check actual sorted reasons below
+	_ = wantBadReason
+	if got := testutil.ToFloat64(runtimeSecurityPodDriftGauge.WithLabelValues("apps", "evil-pod", "CAP_SYS_ADMIN+hostPID+hostPath:/var/run/docker.sock+privileged")); got != 1 {
+		t.Fatalf("evil-pod gauge = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(runtimeSecurityPodDriftGauge.WithLabelValues("apps", "init-bad", "CAP_SYS_ADMIN+hostIPC+hostPath:/etc/ssl")); got != 1 {
+		t.Fatalf("init-bad gauge = %v, want 1", got)
+	}
+	if runtimeSecurityPodDriftGauge.DeleteLabelValues("apps", "safe-pod", "") {
+		t.Fatal("safe-pod should not be flagged")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(evts) != 2 {
+		t.Fatalf("expected 2 escalations (evil-pod, init-bad), got %d: %+v", len(evts), evts)
+	}
+}
+
+func TestRuntimeSecurityDriftGuardRBACAndImageDigestHeavyCadence(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_SECURITY_DRIFT_ALLOW_ADMINS", "User:breakglass-admin")
+
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+
+	crbAllowed := &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "masters-admin", UID: types.UID("crb-1")},
+		RoleRef:    rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: "cluster-admin"},
+		Subjects: []rbacv1.Subject{
+			{Kind: rbacv1.GroupKind, Name: "system:masters"},
+			{Kind: rbacv1.UserKind, Name: "breakglass-admin"},
+		},
+	}
+	crbRogue := &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "rogue-admin-binding", UID: types.UID("crb-2")},
+		RoleRef:    rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: "cluster-admin"},
+		Subjects: []rbacv1.Subject{
+			{Kind: rbacv1.ServiceAccountKind, Namespace: "apps", Name: "ci-deployer"},
+		},
+	}
+
+	podAnnoDrift := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   "apps",
+			Name:        "api-v1",
+			UID:         types.UID("p-anno"),
+			Annotations: map[string]string{AnnoExpectedImageDigest: "sha256:aaaa1111"},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:    "api",
+				Image:   "ghcr.io/org/api:v1",
+				ImageID: "docker-pullable://ghcr.io/org/api@sha256:bbbb2222",
+			}},
+		},
+	}
+
+	podPolicyDrift := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps",
+			Name:      "worker-v1",
+			UID:       types.UID("p-pol"),
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:    "worker",
+				Image:   "ghcr.io/org/worker:1.0.0",
+				ImageID: "docker-pullable://ghcr.io/org/worker@sha256:9999dead",
+			}},
+		},
+	}
+
+	imgPolicy := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "image.toolkit.fluxcd.io/v1",
+		"kind":       "ImagePolicy",
+		"metadata":   map[string]any{"namespace": "apps", "name": "worker-policy"},
+		"status": map[string]any{
+			"latestRef": map[string]any{
+				"name":   "ghcr.io/org/worker",
+				"tag":    "1.0.1",
+				"digest": "sha256:1111beef",
+			},
+			"conditions": []any{
+				map[string]any{"type": "Ready", "status": "True"},
+			},
+		},
+	}}
+
+	cs := fake.NewSimpleClientset(crbAllowed, crbRogue, podAnnoDrift, podPolicyDrift)
+	crbListCalls := 0
+	cs.PrependReactor("list", "clusterrolebindings", func(ktesting.Action) (bool, runtime.Object, error) {
+		crbListCalls++
+		return false, nil, nil
+	})
+	rbacMutated := false
+	cs.PrependReactor("delete", "clusterrolebindings", func(ktesting.Action) (bool, runtime.Object, error) {
+		rbacMutated = true
+		return false, nil, nil
+	})
+
+	p := probetest.NewDeps(cs, secTestDyn(imgPolicy))
+	probetest.FreezeNow(p, now)
+	chk := NewRuntimeSecurityDriftGuard(p)
+
+	// Sweep 1 (T=0): HeavyCadence runs and detects RBAC + both digest drifts.
+	res1 := probetest.Drive(t, t.Context(), p, chk)
+	if res1.Pass {
+		t.Fatal("expected check to fail on RBAC and image digest drift")
+	}
+	if rbacMutated {
+		t.Fatal("must never mutate ClusterRoleBindings")
+	}
+	if crbListCalls != 1 {
+		t.Fatalf("crbListCalls = %d, want 1", crbListCalls)
+	}
+	if got := testutil.ToFloat64(rbacAdminDriftGauge.WithLabelValues("rogue-admin-binding", "ServiceAccount:apps/ci-deployer")); got != 1 {
+		t.Fatalf("rbacAdminDriftGauge = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(imageDigestDriftGauge.WithLabelValues("apps", "api-v1", "api")); got != 1 {
+		t.Fatalf("api-v1 imageDigestDriftGauge = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(imageDigestDriftGauge.WithLabelValues("apps", "worker-v1", "worker")); got != 1 {
+		t.Fatalf("worker-v1 imageDigestDriftGauge = %v, want 1", got)
+	}
+
+	// Sweep 2 (T+5m): HeavyCadence NOT due -> ClusterRoleBindings NOT re-listed, cached tuples preserved.
+	probetest.FreezeNow(p, now.Add(5*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
+	if res2.Pass {
+		t.Fatal("expected cached heavy cadence failure to remain FAIL between 30m sweeps")
+	}
+	if crbListCalls != 1 {
+		t.Fatalf("expected crbListCalls still 1 within 30m HeavyCadence, got %d", crbListCalls)
+	}
+	if got := testutil.ToFloat64(rbacAdminDriftGauge.WithLabelValues("rogue-admin-binding", "ServiceAccount:apps/ci-deployer")); got != 1 {
+		t.Fatalf("cached rbacAdminDriftGauge dropped early: %v", got)
+	}
+
+	// Remediate drift and advance past 30m HeavyCadence -> next scan clears gauges and passes.
+	_ = cs.RbacV1().ClusterRoleBindings().Delete(t.Context(), "rogue-admin-binding", metav1.DeleteOptions{})
+	podAnnoDrift.Status.ContainerStatuses[0].ImageID = "docker-pullable://ghcr.io/org/api@sha256:aaaa1111"
+	_, _ = cs.CoreV1().Pods("apps").UpdateStatus(t.Context(), podAnnoDrift, metav1.UpdateOptions{})
+	podPolicyDrift.Status.ContainerStatuses[0].ImageID = "docker-pullable://ghcr.io/org/worker@sha256:1111beef"
+	_, _ = cs.CoreV1().Pods("apps").UpdateStatus(t.Context(), podPolicyDrift, metav1.UpdateOptions{})
+
+	probetest.FreezeNow(p, now.Add(31*time.Minute))
+	res3 := probetest.Drive(t, t.Context(), p, chk)
+	if !res3.Pass {
+		t.Fatalf("expected check to pass after remediation at T+31m: %+v", res3)
+	}
+	if crbListCalls != 2 {
+		t.Fatalf("expected crbListCalls=2 after 30m HeavyCadence, got %d", crbListCalls)
+	}
+	if rbacAdminDriftGauge.DeleteLabelValues("rogue-admin-binding", "ServiceAccount:apps/ci-deployer") {
+		t.Fatal("expected stale RBAC drift gauge deleted after remediation")
+	}
+	if imageDigestDriftGauge.DeleteLabelValues("apps", "api-v1", "api") {
+		t.Fatal("expected stale digest drift gauge deleted after remediation")
+	}
+}
+
+func TestRuntimeSecurityDriftGuard403RBACGraceful(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	cs.PrependReactor("list", "clusterrolebindings", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "rbac.authorization.k8s.io", Resource: "clusterrolebindings"}, "", nil)
+	})
+	p := probetest.NewDeps(cs, secTestDyn())
+	res := probetest.Drive(t, t.Context(), p, NewRuntimeSecurityDriftGuard(p))
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("403 RBAC on ClusterRoleBinding list must degrade gracefully: %+v", res)
+	}
+}
