@@ -363,6 +363,13 @@ func (f *fakeRouteHandle) LinkByName(name string) (netlink.Link, error) {
 	}
 	return nil, netlink.LinkNotFoundError{}
 }
+func (f *fakeRouteHandle) LinkList() ([]netlink.Link, error) {
+	out := make([]netlink.Link, 0, len(f.links))
+	for _, l := range f.links {
+		out = append(out, l)
+	}
+	return out, nil
+}
 func (f *fakeRouteHandle) LinkDel(netlink.Link) error                         { f.mutCalls++; return nil }
 func (f *fakeRouteHandle) LinkSetTxQLen(netlink.Link, int) error              { f.mutCalls++; return nil }
 func (f *fakeRouteHandle) AddrList(netlink.Link, int) ([]netlink.Addr, error) { return nil, nil }
@@ -633,4 +640,49 @@ func TestRouteSession_NetnsRestoreAndCleanupOnError(t *testing.T) {
 			t.Fatalf("WithRouteSession(%d): %v", pid, err)
 		}
 	})
+}
+
+func TestMainHostRouteIfacesFromHandle(t *testing.T) {
+	_, ip1, _ := net.ParseCIDR("10.244.1.10/32")
+	_, ip2, _ := net.ParseCIDR("10.244.1.11/32")
+	_, ip3, _ := net.ParseCIDR("10.244.1.12/32")
+	_, cidr24, _ := net.ParseCIDR("10.244.2.0/24")
+	_, ip6Host, _ := net.ParseCIDR("fd00::1/128")
+
+	fh := &fakeRouteHandle{
+		links: map[string]netlink.Link{
+			"eth0":     fakeRouteLink{attrs: netlink.LinkAttrs{Index: 1, Name: "eth0"}},
+			"cali1111": fakeRouteLink{attrs: netlink.LinkAttrs{Index: 2, Name: "cali1111"}},
+			"cali2222": fakeRouteLink{attrs: netlink.LinkAttrs{Index: 3, Name: "cali2222"}},
+		},
+		routes: []netlink.Route{
+			{Table: unix.RT_TABLE_MAIN, Dst: ip1, LinkIndex: 1},
+			{Table: unix.RT_TABLE_MAIN, Dst: ip1, LinkIndex: 2},      // cali* overrides eth0
+			{Table: unix.RT_TABLE_MAIN, Dst: ip2, LinkIndex: 3},      // cali* first
+			{Table: unix.RT_TABLE_MAIN, Dst: ip2, LinkIndex: 1},      // eth0 must not overwrite cali*
+			{Table: unix.RT_TABLE_MAIN, Dst: ip3, LinkIndex: 1},      // non-cali /32 kept if sole match
+			{Table: unix.RT_TABLE_MAIN, Dst: cidr24, LinkIndex: 2},   // non-/32 ignored
+			{Table: unix.RT_TABLE_MAIN, Dst: ip6Host, LinkIndex: 2},  // IPv6 ignored
+			{Table: unix.RT_TABLE_MAIN, Dst: nil, LinkIndex: 2},      // default route ignored
+			{Table: unix.RT_TABLE_LOCAL, Dst: ip3, LinkIndex: 2},     // non-main table ignored
+			{Table: unix.RT_TABLE_MAIN, Dst: ip3, LinkIndex: 999999}, // unknown ifindex ignored
+		},
+	}
+
+	got, err := mainHostRouteIfacesFromHandle(fh)
+	if err != nil {
+		t.Fatalf("mainHostRouteIfacesFromHandle: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("len(got)=%d want 3 (%v)", len(got), got)
+	}
+	if got["10.244.1.10"] != "cali1111" {
+		t.Errorf("10.244.1.10 = %q, want cali1111", got["10.244.1.10"])
+	}
+	if got["10.244.1.11"] != "cali2222" {
+		t.Errorf("10.244.1.11 = %q, want cali2222", got["10.244.1.11"])
+	}
+	if got["10.244.1.12"] != "eth0" {
+		t.Errorf("10.244.1.12 = %q, want eth0", got["10.244.1.12"])
+	}
 }

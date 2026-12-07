@@ -6,6 +6,7 @@ package guards
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -24,8 +26,11 @@ const (
 	// Guard knobs: felix restart after the latch persisted this
 	// many consecutive failed cycles, and the orphan-veth down-age
 	// for the cali* GC.
-	CalicoFelixRestartFails = 3
-	calicoVethGCMinAge      = 15 * time.Minute
+	CalicoFelixRestartFails      = 3
+	calicoRouteStallRestartFails = 2
+	calicoRouteStallPodGrace     = 2 * time.Minute
+	calicoRouteStallAgentMinAge  = 5 * time.Minute
+	calicoVethGCMinAge           = 15 * time.Minute
 	// calicoProbeTimeout is the felix readiness probe deadline (5s,
 	// curl --max-time 5 parity with the other admin probes).
 	calicoProbeTimeout = 5 * time.Second
@@ -73,13 +78,15 @@ func calicoIfaceCount(d *wdeps.Deps) int {
 }
 
 // CalicoCheck is the calico-hygiene calico guard as a Check; it owns the
-// veth-leak, felix readiness, wireguard.cali, and node-IP drift streaks.
+// veth-leak, felix readiness, wireguard.cali, node-IP drift, and
+// silent datastore watch-stall (/32 route missing) streaks.
 type CalicoCheck struct {
-	d            *wdeps.Deps
-	VethFails    int
-	felixFails   int
-	wgFails      int
-	ipDriftFails int
+	d               *wdeps.Deps
+	VethFails       int
+	felixFails      int
+	wgFails         int
+	ipDriftFails    int
+	routeStallFails int
 }
 
 // Name returns the check label / WD_SIG key.
@@ -97,6 +104,10 @@ func (c *CalicoCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.felixFails = 0
 		c.wgFails = 0
 		c.ipDriftFails = 0
+		c.routeStallFails = 0
+		if c.d.CalicoRouteStalledPods != nil {
+			c.d.CalicoRouteStalledPods.Set(0)
+		}
 		exitCalicoVethLeakLatch(c.d)
 		c.d.State.Exit(latchdefs.LatchCalicoFelixDown, nil)
 		c.d.CycleResult(wdeps.CheckCalico, "ok")
@@ -116,6 +127,10 @@ func (c *CalicoCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.felixFails = 0
 		c.wgFails = 0
 		c.ipDriftFails = 0
+		c.routeStallFails = 0
+		if c.d.CalicoRouteStalledPods != nil {
+			c.d.CalicoRouteStalledPods.Set(0)
+		}
 		exitCalicoVethLeakLatch(c.d)
 		c.d.State.Exit(latchdefs.LatchCalicoFelixDown, nil)
 		c.d.CycleResult(wdeps.CheckCalico, "ok")
@@ -234,7 +249,140 @@ func (c *CalicoCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// gates as the felix remedy.
 	c.checkWireguardCali(ctx, felix)
 	c.checkCalicoNodeIPDrift(ctx, felix)
+	c.checkCalicoRouteStall(ctx, e, felix)
 	c.d.CycleResult(wdeps.CheckCalico, "ok")
+}
+
+// checkCalicoRouteStall detects a silent Calico Felix K8s-datastore watch
+// freeze: pods on this node have assigned PodIPs and existed past
+// calicoRouteStallPodGrace (2m), yet their /32 dev cali* host route is
+// absent from the kernel main routing table. After 2 consecutive failing
+// sweeps (outside maintenance and subject to last-calico-restart cooldown
+// and young calico-node guard), deletes the local calico-node pod so
+// Kubernetes rebuilds Felix and restores all pending /32 routes.
+func (c *CalicoCheck) checkCalicoRouteStall(ctx context.Context, e *wdeps.CycleEnv, felix *corev1.Pod) {
+	now := c.d.Cfg.Seams.Host.Clock.Now()
+	type routeCandidate struct {
+		podKey string
+		ip     string
+	}
+	var candidates []routeCandidate
+	for i := range e.Pods {
+		p := &e.Pods[i]
+		if p.Spec.HostNetwork || p.DeletionTimestamp != nil ||
+			p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed ||
+			p.Status.PodIP == "" || podSandboxConditionFalse(p) {
+			continue
+		}
+		ip := net.ParseIP(strings.TrimSpace(p.Status.PodIP))
+		ip4 := ip.To4()
+		if ip4 == nil {
+			continue
+		}
+		since := podRouteBaselineTime(p)
+		if since.IsZero() || now.Sub(since) < calicoRouteStallPodGrace {
+			continue
+		}
+		candidates = append(candidates, routeCandidate{
+			podKey: p.Namespace + "/" + p.Name,
+			ip:     ip4.String(),
+		})
+	}
+	if len(candidates) == 0 {
+		c.routeStallFails = 0
+		if c.d.CalicoRouteStalledPods != nil {
+			c.d.CalicoRouteStalledPods.Set(0)
+		}
+		return
+	}
+	if c.d.Cfg.Seams.Host.CalicoHostRoutesFn == nil {
+		return
+	}
+	routes, err := c.d.Cfg.Seams.Host.CalicoHostRoutesFn(1)
+	if err != nil {
+		// Inconclusive route read — preserve streak.
+		return
+	}
+	var missing []string
+	for _, cand := range candidates {
+		if ifName := routes[cand.ip]; !strings.HasPrefix(ifName, "cali") {
+			missing = append(missing, cand.podKey+"="+cand.ip)
+		}
+	}
+	if c.d.CalicoRouteStalledPods != nil {
+		c.d.CalicoRouteStalledPods.Set(float64(len(missing)))
+	}
+	if len(missing) == 0 {
+		c.routeStallFails = 0
+		return
+	}
+	need := max(calicoRouteStallRestartFails, c.d.Cfg.ConsecNeeded)
+	sample := strings.Join(missing[:min(3, len(missing))], ",")
+	if subframe.Pending(need, &c.routeStallFails, fmt.Sprintf(
+		"suspect: calico-hygiene missing /32 cali* host route(s) (count=%d sample=%s)",
+		len(missing), sample), c.d.State.AppendLog) {
+		return
+	}
+	switch {
+	case felix == nil:
+		c.d.State.AppendLog(
+			"suspect: calico-hygiene route-stall detected but no Running calico-node pod — skip restart")
+	case c.d.Cfg.Client == nil:
+		c.d.State.AppendLog(
+			"suspect: calico-hygiene route-stall pod delete skipped — kubernetes client nil")
+	case podTooYoungForRestart(felix, now, calicoRouteStallAgentMinAge):
+		c.d.State.AppendLog(
+			"suspect: calico-hygiene route-stall detected but calico-node pod young (<5m) — skip restart")
+	case c.d.CycleHoldEmergencyHeal(ctx, e):
+		c.d.State.AppendLog(
+			"suspect: calico-hygiene route-stall pod delete held — cluster maintenance in progress")
+	case !c.d.State.RateTrySpend("last-calico-restart", c.d.Cfg.MinRestartInterval):
+		c.d.State.AppendLog(
+			"suspect: calico-hygiene route-stall but pod restart in cooldown — skip")
+	default:
+		c.d.State.AppendLog(fmt.Sprintf(
+			"ACTION: calico-hygiene deleted pod %s/%s - missing /32 cali* host routes (%d pod(s), sample=%s)",
+			felix.Namespace, felix.Name, len(missing), sample))
+		if derr := c.d.DeletePodGraceful(ctx, felix); derr != nil {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: calico-hygiene delete %s/%s failed: %v",
+				felix.Namespace, felix.Name, derr))
+		} else {
+			c.routeStallFails = 0
+			c.d.Actions.WithLabelValues(wdeps.CheckCalico, "route_stall_pod_delete").Inc()
+		}
+	}
+}
+
+func podSandboxConditionFalse(p *corev1.Pod) bool {
+	for _, cond := range p.Status.Conditions {
+		if cond.Type == corev1.PodReadyToStartContainers && cond.Status == corev1.ConditionFalse {
+			return true
+		}
+	}
+	return false
+}
+
+func podRouteBaselineTime(p *corev1.Pod) time.Time {
+	for _, cond := range p.Status.Conditions {
+		if cond.Type == corev1.PodReadyToStartContainers && cond.Status == corev1.ConditionTrue && !cond.LastTransitionTime.IsZero() {
+			return cond.LastTransitionTime.Time
+		}
+	}
+	if p.Status.StartTime != nil && !p.Status.StartTime.IsZero() {
+		return p.Status.StartTime.Time
+	}
+	return p.CreationTimestamp.Time
+}
+
+func podTooYoungForRestart(p *corev1.Pod, now time.Time, minAge time.Duration) bool {
+	var start time.Time
+	if p.Status.StartTime != nil && !p.Status.StartTime.IsZero() {
+		start = p.Status.StartTime.Time
+	} else {
+		start = p.CreationTimestamp.Time
+	}
+	return !start.IsZero() && now.Sub(start) < minAge
 }
 
 // checkCalicoNodeIPDrift detects when calico-node auto-detected the wrong

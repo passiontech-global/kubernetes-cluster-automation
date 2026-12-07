@@ -36,6 +36,9 @@ func LinkDel(int, string) error { return errNotLinux }
 // LinkSetTxQLen refuses off Linux.
 func LinkSetTxQLen(int, string, int) error { return errNotLinux }
 
+// MainHostRouteIfaces refuses off Linux.
+func MainHostRouteIfaces(int) (map[string]string, error) { return nil, errNotLinux }
+
 // Sockstat reads refuse off Linux.
 func Sockstat(int) (SockstatV4, SockstatV6, error) {
 	return SockstatV4{}, SockstatV6{}, errNotLinux
