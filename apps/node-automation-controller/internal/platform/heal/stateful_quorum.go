@@ -6,11 +6,16 @@ package heal
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 )
+
+// DefaultStatefulQuorumMaxAge bounds how long a Safe=true stateful quorum
+// verdict remains valid without a fresh P07 sweep update before failing closed.
+const DefaultStatefulQuorumMaxAge = 15 * time.Minute
 
 // StatefulQuorumStatus captures the latest cluster-wide stateful quorum
 // drain-safety verdict published by P07.
@@ -75,6 +80,22 @@ func (g *StatefulQuorumGate) IsSafe() (bool, []string) {
 	return st.Safe, st.Reasons
 }
 
+// IsSafeAt reports whether stateful clusters are drain-safe at now, failing
+// closed when an observed Safe=true verdict is older than maxAge.
+func (g *StatefulQuorumGate) IsSafeAt(now time.Time, maxAge time.Duration) (bool, []string) {
+	st := g.Status()
+	if !st.Observed {
+		return true, nil // P07 not enabled / never ran
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if st.Safe && maxAge > 0 && now.Sub(st.UpdatedAt) > maxAge {
+		return false, []string{fmt.Sprintf("stateful_quorum_verdict_stale(%s)", now.Sub(st.UpdatedAt).Truncate(time.Second))}
+	}
+	return st.Safe, st.Reasons
+}
+
 // StatefulQuorumGate returns the StatefulQuorumGate bound to p, falling back
 // to the process-wide default gate when p is nil or DefaultPolicy().
 func (p *Policy) StatefulQuorumGate() *StatefulQuorumGate {
@@ -114,6 +135,12 @@ func SetClusterStatefulDrainSafe(safe bool, reasons []string, now time.Time) {
 // considers stateful workloads drain-safe.
 func IsClusterStatefulDrainSafe() (bool, []string) {
 	return defaultStatefulQuorumGate.IsSafe()
+}
+
+// IsClusterStatefulDrainSafeAt reports whether the process-default Policy
+// considers stateful workloads drain-safe at now within maxAge.
+func IsClusterStatefulDrainSafeAt(now time.Time, maxAge time.Duration) (bool, []string) {
+	return defaultStatefulQuorumGate.IsSafeAt(now, maxAge)
 }
 
 // ClusterStatefulQuorumStatus returns the full stateful quorum status snapshot

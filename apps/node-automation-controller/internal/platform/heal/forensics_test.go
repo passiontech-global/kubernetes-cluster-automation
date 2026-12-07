@@ -283,3 +283,54 @@ func TestEscalationForensicsBoundedRedactionAndJSONDelivery(t *testing.T) {
 		t.Fatalf("total forensic snippet bytes = %d > %d", totalBytes, httpx.ForensicMaxBytes)
 	}
 }
+
+func TestCaptureTargetBreakerForensicsNamespacedAndWarningFieldSelector(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+
+	warnEv := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Namespace: "prod", Name: "ev-hr-warn"},
+		InvolvedObject: corev1.ObjectReference{Kind: "HelmRelease", Namespace: "prod", Name: "app-hr"},
+		Type:           corev1.EventTypeWarning,
+		Reason:         "ReconciliationFailed",
+		Message:        "helm upgrade failed",
+		LastTimestamp:  metav1.NewTime(now.Add(-time.Minute)),
+	}
+	cs := fake.NewSimpleClientset(warnEv)
+	var eventFieldSelectors []string
+	cs.PrependReactor("get", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+		t.Fatal("CaptureTargetBreakerForensics must NEVER call Nodes().Get for namespaced target prod/app-hr")
+		return true, nil, nil
+	})
+	cs.PrependReactor("list", "events", func(a ktesting.Action) (bool, runtime.Object, error) {
+		if la, ok := a.(ktesting.ListAction); ok {
+			eventFieldSelectors = append(eventFieldSelectors, la.GetListRestrictions().Fields.String())
+		}
+		return false, nil, nil
+	})
+
+	fb := CaptureTargetBreakerForensics(t.Context(), cs, "helmrelease-unlocker", "prod/app-hr", "max_attempts", now)
+	if fb == nil {
+		t.Fatal("expected non-nil ForensicBundle for namespaced target")
+	}
+	if fb.Node != "" {
+		t.Fatalf("expected empty Node for namespaced non-pod target, got %q", fb.Node)
+	}
+	if !strings.Contains(fb.Snippets["breaker_trip"], "target=prod/app-hr") {
+		t.Fatalf("expected breaker_trip snippet, got %+v", fb.Snippets)
+	}
+	if !strings.Contains(fb.Snippets["warning_events"], "ReconciliationFailed") {
+		t.Fatalf("expected namespaced warning_events snippet, got %+v", fb.Snippets)
+	}
+	if len(eventFieldSelectors) == 0 || !strings.Contains(eventFieldSelectors[0], "type=Warning") ||
+		!strings.Contains(eventFieldSelectors[0], "involvedObject.name=app-hr") {
+		t.Fatalf("expected FieldSelector with type=Warning and involvedObject.name=app-hr, got %v", eventFieldSelectors)
+	}
+
+	// CapturePartitionForensics also includes type=Warning in cluster-wide event list.
+	eventFieldSelectors = nil
+	_ = CapturePartitionForensics(t.Context(), cs, PartitionGuardSignal{Reason: "not_ready", Affected: 2, Total: 3}, now)
+	if len(eventFieldSelectors) == 0 || !strings.Contains(eventFieldSelectors[0], "type=Warning") {
+		t.Fatalf("expected partition forensics event list to filter type=Warning, got %v", eventFieldSelectors)
+	}
+}

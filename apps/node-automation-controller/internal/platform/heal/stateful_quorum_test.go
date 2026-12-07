@@ -106,3 +106,34 @@ func TestStatefulQuorumDefaultAndConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestStatefulQuorumStalenessFailClosed(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+
+	// Unobserved zero-value gate stays safe=true regardless of age.
+	var g StatefulQuorumGate
+	if safe, reasons := g.IsSafeAt(now.Add(2*time.Hour), DefaultStatefulQuorumMaxAge); !safe || len(reasons) != 0 {
+		t.Fatalf("unobserved gate = (%v, %v), want (true, nil)", safe, reasons)
+	}
+
+	// Fresh Safe=true within maxAge -> safe=true.
+	g.Set(true, nil, now)
+	if safe, reasons := g.IsSafeAt(now.Add(DefaultStatefulQuorumMaxAge), DefaultStatefulQuorumMaxAge); !safe || len(reasons) != 0 {
+		t.Fatalf("fresh gate at boundary = (%v, %v), want (true, nil)", safe, reasons)
+	}
+
+	// Stale Safe=true beyond maxAge -> fails closed!
+	safe, reasons := g.IsSafeAt(now.Add(DefaultStatefulQuorumMaxAge+time.Second), DefaultStatefulQuorumMaxAge)
+	if safe || len(reasons) != 1 || reasons[0] == "" {
+		t.Fatalf("stale gate = (%v, %v), want (false, [stateful_quorum_verdict_stale(...)])", safe, reasons)
+	}
+
+	// Process-default helper respects staleness too.
+	SetClusterStatefulDrainSafe(true, nil, now)
+	if defSafe, _ := IsClusterStatefulDrainSafeAt(now.Add(DefaultStatefulQuorumMaxAge+time.Minute), DefaultStatefulQuorumMaxAge); defSafe {
+		t.Fatal("expected IsClusterStatefulDrainSafeAt to fail closed when stale")
+	}
+	SetClusterStatefulDrainSafe(true, nil, time.Now())
+}

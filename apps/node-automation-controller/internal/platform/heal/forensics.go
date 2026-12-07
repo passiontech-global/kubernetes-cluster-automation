@@ -166,10 +166,12 @@ func CaptureTargetBreakerForensics(
 	extra := map[string]string{
 		"breaker_trip": fmt.Sprintf("module=%s target=%s reason=%s", module, target, reason),
 	}
-	if cs != nil {
-		fctx, cancel := context.WithTimeout(ctx, DefaultForensicCaptureTimeout)
-		defer cancel()
-		if ns, name, ok := strings.Cut(target, "/"); ok && ns != "" && name != "" {
+	if ns, name, ok := strings.Cut(target, "/"); ok && ns != "" && name != "" {
+		b := httpx.NewForensicBundle("target-breaker", target, "", now)
+		b.AddSnippet("breaker_trip", extra["breaker_trip"])
+		if cs != nil {
+			fctx, cancel := context.WithTimeout(ctx, DefaultForensicCaptureTimeout)
+			defer cancel()
 			if pod, err := cs.CoreV1().Pods(ns).Get(fctx, name, metav1.GetOptions{}); err == nil && pod != nil {
 				if fb := CapturePodForensics(fctx, cs, pod, now); fb != nil {
 					fb.Kind = "target-breaker"
@@ -177,7 +179,17 @@ func CaptureTargetBreakerForensics(
 					return sanitizeForensicBundle(fb)
 				}
 			}
+			if fctx.Err() == nil {
+				if evSummary := fetchWarningEventsSummary(fctx, cs, ns, name, ""); evSummary != "" {
+					b.AddSnippet("warning_events", evSummary)
+				}
+			}
 		}
+		return sanitizeForensicBundle(b)
+	}
+	if cs != nil {
+		fctx, cancel := context.WithTimeout(ctx, DefaultForensicCaptureTimeout)
+		defer cancel()
 		return CaptureNodeForensics(fctx, cs, "target-breaker", nil, target, now, extra)
 	}
 	return CaptureNodeForensics(ctx, nil, "target-breaker", nil, target, now, extra)
@@ -322,9 +334,13 @@ func fetchWarningEventsSummary(
 	cs kubernetes.Interface,
 	namespace, involvedName, involvedKind string,
 ) string {
-	opts := metav1.ListOptions{Limit: forensicEventListLimit}
+	selectors := []string{"type=Warning"}
 	if involvedName != "" {
-		opts.FieldSelector = "involvedObject.name=" + involvedName
+		selectors = append(selectors, "involvedObject.name="+involvedName)
+	}
+	opts := metav1.ListOptions{
+		FieldSelector: strings.Join(selectors, ","),
+		Limit:         forensicEventListLimit,
 	}
 	list, err := cs.CoreV1().Events(namespace).List(ctx, opts)
 	if err != nil || list == nil || len(list.Items) == 0 {

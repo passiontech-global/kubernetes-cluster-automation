@@ -626,3 +626,56 @@ func TestControlPlaneTripAndClearHysteresisTTLAndWorkerIsolation(t *testing.T) {
 		t.Fatalf("expected TTL expiry to clear stale trip, still frozen (%q)", reason)
 	}
 }
+
+func TestPartitionGuardIsFrozenAndStatusExpireWithNilNowAndDeliverClearHook(t *testing.T) {
+	t.Parallel()
+
+	// 1. Production config (Now == nil): expired cpTrip must expire on IsFrozen()/Status()
+	//    and deliver the clear signal to hook outside the lock.
+	gProd := NewPartitionGuard(PartitionGuardConfig{
+		Enabled:    true,
+		TripRatio:  DefaultPartitionTripRatio,
+		ClearRatio: DefaultPartitionClearRatio,
+		Window:     DefaultPartitionWindow,
+		MinNodes:   DefaultPartitionMinNodes,
+	})
+	var signals []PartitionGuardSignal
+	gProd.SetHook(func(sig PartitionGuardSignal) {
+		signals = append(signals, sig)
+		// Re-entrant read inside hook must NOT deadlock (no obsMu / mu held).
+		_, _ = gProd.Status()
+		_ = gProd.IsFrozen()
+	})
+	gProd.TripControlPlane("etcd_no_leader", 15*time.Millisecond, time.Now())
+	time.Sleep(30 * time.Millisecond)
+	if gProd.IsFrozen() {
+		t.Fatal("expected expired CP trip to unfreeze on IsFrozen() even when Now == nil")
+	}
+	if len(signals) != 2 || !signals[0].Frozen || signals[1].Frozen {
+		t.Fatalf("expected trip then clear signal on IsFrozen() expiry, got %+v", signals)
+	}
+
+	// 2. Status() expiry also delivers clear hook outside lock.
+	cur := time.Unix(1_700_000_000, 0).UTC()
+	gClock := NewPartitionGuard(PartitionGuardConfig{
+		Enabled:    true,
+		TripRatio:  DefaultPartitionTripRatio,
+		ClearRatio: DefaultPartitionClearRatio,
+		Window:     DefaultPartitionWindow,
+		MinNodes:   DefaultPartitionMinNodes,
+		Now:        func() time.Time { return cur },
+	})
+	var clockSignals []PartitionGuardSignal
+	gClock.SetHook(func(sig PartitionGuardSignal) {
+		_ = gClock.IsFrozen()
+		clockSignals = append(clockSignals, sig)
+	})
+	gClock.TripControlPlane("apiserver_quorum", 10*time.Minute, cur)
+	cur = cur.Add(15 * time.Minute)
+	if frozen, reason := gClock.Status(); frozen || reason != "" {
+		t.Fatalf("expected Status() to expire trip, got (%v, %q)", frozen, reason)
+	}
+	if len(clockSignals) != 2 || !clockSignals[0].Frozen || clockSignals[1].Frozen {
+		t.Fatalf("expected trip then clear signal on Status() expiry, got %+v", clockSignals)
+	}
+}

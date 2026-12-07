@@ -183,14 +183,18 @@ func (g *PartitionGuard) IsFrozen() bool {
 		return false
 	}
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if !g.cfg.Enabled {
+		g.mu.Unlock()
 		return false
 	}
-	if g.cfg.Now != nil {
-		g.recomputeFreezeLocked(g.cfg.Now())
+	sig := g.recomputeFreezeLocked(g.nowTime())
+	frozen := g.frozen
+	hook := g.hook
+	g.mu.Unlock()
+	if sig != nil && hook != nil {
+		hook(*sig)
 	}
-	return g.frozen
+	return frozen
 }
 
 // Status returns the current frozen state and trip reason.
@@ -199,14 +203,18 @@ func (g *PartitionGuard) Status() (frozen bool, reason string) {
 		return false, ""
 	}
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if !g.cfg.Enabled {
+		g.mu.Unlock()
 		return false, ""
 	}
-	if g.cfg.Now != nil {
-		g.recomputeFreezeLocked(g.cfg.Now())
+	sig := g.recomputeFreezeLocked(g.nowTime())
+	frozen, reason = g.frozen, g.reason
+	hook := g.hook
+	g.mu.Unlock()
+	if sig != nil && hook != nil {
+		hook(*sig)
 	}
-	return g.frozen, g.reason
+	return frozen, reason
 }
 
 // ObserveNodes evaluates a fresh cluster node snapshot against prior

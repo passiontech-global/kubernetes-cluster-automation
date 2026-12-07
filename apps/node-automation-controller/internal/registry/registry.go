@@ -16,6 +16,7 @@ package registry
 
 import (
 	"slices"
+	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/apiserverendpointguard"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/apiserviceguard"
@@ -171,7 +172,7 @@ var moduleRows = []shared.Module{
 func setupNodeRebootOrchestrator(d shared.Deps) error {
 	if !d.Disabled {
 		rebootorchestrator.SetStatefulDrainSafeHook(func() bool {
-			safe, _ := heal.IsClusterStatefulDrainSafe()
+			safe, _ := heal.IsClusterStatefulDrainSafeAt(time.Now(), heal.DefaultStatefulQuorumMaxAge)
 			return safe
 		})
 	}
