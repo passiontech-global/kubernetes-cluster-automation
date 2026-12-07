@@ -1,23 +1,29 @@
 package resources
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 func qpQuota(ns, name string, used, hard map[corev1.ResourceName]string) *corev1.ResourceQuota {
@@ -60,19 +66,25 @@ func qpPod(ns, name, uid string, phase corev1.PodPhase, reason string, finishedA
 	return p
 }
 
-func qpJob(ns, name, uid string, condType batchv1.JobConditionType, ttl *int32, owners []metav1.OwnerReference) *batchv1.Job {
+func qpJob(ns, name, uid string, condType batchv1.JobConditionType, completedAt time.Time, ttl *int32, owners []metav1.OwnerReference) *batchv1.Job {
 	return &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace:       ns,
-			Name:            name,
-			UID:             types.UID(uid),
-			OwnerReferences: owners,
+			Namespace:         ns,
+			Name:              name,
+			UID:               types.UID(uid),
+			OwnerReferences:   owners,
+			CreationTimestamp: metav1.NewTime(completedAt.Add(-time.Minute)),
 		},
 		Spec: batchv1.JobSpec{
 			TTLSecondsAfterFinished: ttl,
 		},
 		Status: batchv1.JobStatus{
-			Conditions: []batchv1.JobCondition{{Type: condType, Status: corev1.ConditionTrue}},
+			CompletionTime: &metav1.Time{Time: completedAt},
+			Conditions: []batchv1.JobCondition{{
+				Type:               condType,
+				Status:             corev1.ConditionTrue,
+				LastTransitionTime: metav1.NewTime(completedAt),
+			}},
 		},
 	}
 }
@@ -134,20 +146,22 @@ func TestQuotaPressureGCDefaultOnReapsTerminalAndPreservesActive(t *testing.T) {
 		qpPod("low-ns", "low-old-term", "p-low", corev1.PodSucceeded, "", base.Add(-time.Hour)),
 	)
 
-	// 22 eligible terminal Jobs + protected Jobs -> cap 20 reaped, 2 remain + protected remain.
+	// 22 eligible terminal Jobs (>15m) + 1 fresh terminal Job (<15m) + protected Jobs -> cap 20 reaped, 3 + 3 remain.
+	oldJobDoneAt := base.Add(-30 * time.Minute)
 	for i := range 22 {
 		cond := batchv1.JobComplete
 		if i%2 == 1 {
 			cond = batchv1.JobFailed
 		}
-		objs = append(objs, qpJob("apps", fmt.Sprintf("term-job-%02d", i), fmt.Sprintf("job-%02d", i), cond, nil, nil))
+		objs = append(objs, qpJob("apps", fmt.Sprintf("term-job-%02d", i), fmt.Sprintf("job-%02d", i), cond, oldJobDoneAt, nil, nil))
 	}
 	liveCJ := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "nightly"}}
 	objs = append(objs, liveCJ)
 	objs = append(objs,
-		qpJob("apps", "ttl-job", "job-ttl", batchv1.JobComplete, ptr.To(int32(3600)), nil),
-		qpJob("apps", "cj-job", "job-cj", batchv1.JobComplete, nil, []metav1.OwnerReference{{Kind: "CronJob", Name: "nightly"}}),
-		qpJob("apps", "wf-job", "job-wf", batchv1.JobComplete, nil, []metav1.OwnerReference{{Kind: "Workflow", Name: "wf"}}),
+		qpJob("apps", "fresh-term-job", "job-fresh", batchv1.JobComplete, base.Add(-5*time.Minute), nil, nil),
+		qpJob("apps", "ttl-job", "job-ttl", batchv1.JobComplete, oldJobDoneAt, ptr.To(int32(3600)), nil),
+		qpJob("apps", "cj-job", "job-cj", batchv1.JobComplete, oldJobDoneAt, nil, []metav1.OwnerReference{{Kind: "CronJob", Name: "nightly"}}),
+		qpJob("apps", "wf-job", "job-wf", batchv1.JobComplete, oldJobDoneAt, nil, []metav1.OwnerReference{{Kind: "Workflow", Name: "wf"}}),
 	)
 
 	// Helm secrets: 6 superseded + 1 failed + 1 pending-upgrade + 1 deployed -> 3 oldest superseded reaped.
@@ -182,9 +196,9 @@ func TestQuotaPressureGCDefaultOnReapsTerminalAndPreservesActive(t *testing.T) {
 	}
 
 	jobsAfter, _ := cs.BatchV1().Jobs("apps").List(t.Context(), metav1.ListOptions{})
-	// 22 - 20 = 2 eligible + 3 protected = 5.
-	if len(jobsAfter.Items) != 5 {
-		t.Fatalf("expected 5 jobs remaining in apps (20 reaped), got %d", len(jobsAfter.Items))
+	// 22 - 20 = 2 eligible + 1 fresh (<15m) + 3 protected = 6.
+	if len(jobsAfter.Items) != 6 {
+		t.Fatalf("expected 6 jobs remaining in apps (20 reaped, fresh-term-job preserved), got %d", len(jobsAfter.Items))
 	}
 
 	secretsAfter, _ := cs.CoreV1().Secrets("apps").List(t.Context(), metav1.ListOptions{})
@@ -263,5 +277,72 @@ func TestQuotaPressureGCDryRunAndMaintenanceHold(t *testing.T) {
 	podsHold, _ := csHold.CoreV1().Pods("apps").List(t.Context(), metav1.ListOptions{})
 	if len(podsHold.Items) != 1 {
 		t.Fatalf("maintenance hold must block GC, got %d", len(podsHold.Items))
+	}
+}
+
+func TestQuotaPressureGCListErrorGaugeRecoveryAndCountJobsBatch(t *testing.T) {
+	quotaPressureGCGauge.Reset()
+	t.Cleanup(quotaPressureGCGauge.Reset)
+	base := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+
+	rq := qpQuota("apps", "job-quota",
+		map[corev1.ResourceName]string{"count/jobs.batch": "90"},
+		map[corev1.ResourceName]string{"count/jobs.batch": "100"},
+	)
+	oldPod := qpPod("apps", "old-p", "uid-old-p", corev1.PodSucceeded, "", base.Add(-30*time.Minute))
+	oldJob := qpJob("apps", "old-j", "uid-old-j", batchv1.JobComplete, base.Add(-30*time.Minute), nil, nil)
+
+	cs := fake.NewSimpleClientset(rq, oldPod, oldJob)
+	failPods := true
+	cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		if failPods {
+			return true, nil, apierrors.NewInternalError(errors.New("pod list error"))
+		}
+		return false, nil, nil
+	})
+
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	d.Policy = heal.NewPolicy()
+	probetest.FreezeNow(d, base)
+	chk := NewQuotaPressureGC(d)
+
+	// Sweep 1: AllPods errors AFTER sc.Emit -> Infra error returned, and emitted gauge stays tracked!
+	sctx1 := probetest.SweepCtx(context.Background(), d)
+	res1 := chk.Run(sctx1)
+	if res1.Infra == nil {
+		t.Fatalf("expected Infra error on AllPods failure, got %+v", res1)
+	}
+
+	// Sweep 2: AllPods recovers AND count/jobs.batch triggers GC + overlay tombstoning.
+	failPods = false
+	probetest.FreezeNow(d, base.Add(time.Minute))
+	sctx2 := probefw.WithSweepSnapshot(context.Background(), d)
+	res2 := chk.Run(sctx2)
+	if res2.Pass || res2.Infra != nil || !strings.Contains(res2.Why, "count/jobs.batch") {
+		t.Fatalf("expected count/jobs.batch quota pressure finding, got %+v", res2)
+	}
+	if !kube.IsPodDeleted(sctx2, oldPod.UID) {
+		t.Fatal("expected kube.MarkPodDeleted tombstone on sweep context after reapQuotaPods")
+	}
+	jobsAfterGC, err := d.AllJobs(sctx2)
+	if err != nil || len(jobsAfterGC) != 0 {
+		t.Fatalf("expected InvalidateJobs to reflect deleted job in sweep snapshot, got len=%d err=%v", len(jobsAfterGC), err)
+	}
+
+	// Sweep 3: quota drops below 85% -> gauge emitted during sweep 1 & 2 MUST be cleanly deleted (no leak)!
+	rqHealthy := qpQuota("apps", "job-quota",
+		map[corev1.ResourceName]string{"count/jobs.batch": "10"},
+		map[corev1.ResourceName]string{"count/jobs.batch": "100"},
+	)
+	if _, err := cs.CoreV1().ResourceQuotas("apps").UpdateStatus(t.Context(), rqHealthy, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	probetest.FreezeNow(d, base.Add(2*time.Minute))
+	res3 := probetest.Drive(t, t.Context(), d, chk)
+	if !res3.Pass || res3.Infra != nil {
+		t.Fatalf("expected Pass after quota recovery, got %+v", res3)
+	}
+	if cnt := testutil.CollectAndCount(quotaPressureGCGauge); cnt != 0 {
+		t.Fatalf("expected 0 quotaPressureGCGauge series after recovery (no gauge leak), got %d", cnt)
 	}
 }

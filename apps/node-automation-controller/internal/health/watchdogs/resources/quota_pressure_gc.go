@@ -66,12 +66,13 @@ const (
 )
 
 var quotaPressureWatchedResources = map[corev1.ResourceName]bool{
-	corev1.ResourcePods:                  true,
-	corev1.ResourceName("count/pods"):    true,
-	corev1.ResourceSecrets:               true,
-	corev1.ResourceName("count/secrets"): true,
-	corev1.ResourceName("jobs.batch"):    true,
-	corev1.ResourceName("count/jobs"):    true,
+	corev1.ResourcePods:                     true,
+	corev1.ResourceName("count/pods"):       true,
+	corev1.ResourceSecrets:                  true,
+	corev1.ResourceName("count/secrets"):    true,
+	corev1.ResourceName("jobs.batch"):       true,
+	corev1.ResourceName("count/jobs"):       true,
+	corev1.ResourceName("count/jobs.batch"): true,
 }
 
 var quotaPressureGCGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -148,11 +149,13 @@ func (c *quotaPressureGCCheck) run(ctx context.Context, sc *probefw.SweepContext
 
 	allPods, err := deps.AllPods(ctx)
 	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
+		sc.Report.InfraErr(fmt.Errorf("list pods: %w", err))
+		return sc.Finish()
 	}
 	allJobs, err := deps.AllJobs(ctx)
 	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list jobs: %w", err)}
+		sc.Report.InfraErr(fmt.Errorf("list jobs: %w", err))
+		return sc.Finish()
 	}
 	allCronJobs, cronErr := deps.AllCronJobs(ctx)
 	liveCronJobs := map[string]bool{}
@@ -245,7 +248,7 @@ func (c *quotaPressureGCCheck) gcNamespace(
 	}
 
 	podTargets := selectTerminalQuotaPods(nsPods, sc.Now)
-	jobTargets := selectTerminalQuotaJobs(nsJobs, liveCronJobs, cronJobsKnown)
+	jobTargets := selectTerminalQuotaJobs(nsJobs, liveCronJobs, cronJobsKnown, sc.Now)
 	secretTargets := listSupersededHelmTargets(ctx, sc, ns)
 
 	if len(podTargets) == 0 && len(jobTargets) == 0 && len(secretTargets) == 0 {
@@ -345,6 +348,7 @@ func selectTerminalQuotaJobs(
 	jobs []*batchv1.Job,
 	liveCronJobs map[string]bool,
 	cronJobsKnown bool,
+	now time.Time,
 ) []*batchv1.Job {
 	var out []*batchv1.Job
 	for _, job := range jobs {
@@ -360,9 +364,28 @@ func selectTerminalQuotaJobs(
 		if hasActiveJobOwnerRetention(job, liveCronJobs, cronJobsKnown) {
 			continue
 		}
+		termTime := quotaJobTerminalTime(job)
+		if termTime.IsZero() || now.Sub(termTime) <= quotaPressurePodMinAge {
+			continue
+		}
 		out = append(out, job)
 	}
 	return out
+}
+
+func quotaJobTerminalTime(job *batchv1.Job) time.Time {
+	if job.Status.CompletionTime != nil && !job.Status.CompletionTime.IsZero() {
+		return job.Status.CompletionTime.Time
+	}
+	for _, c := range job.Status.Conditions {
+		if c.Status == corev1.ConditionTrue && (c.Type == batchv1.JobComplete || c.Type == batchv1.JobFailed) && !c.LastTransitionTime.IsZero() {
+			return c.LastTransitionTime.Time
+		}
+	}
+	if job.Status.StartTime != nil && !job.Status.StartTime.IsZero() {
+		return job.Status.StartTime.Time
+	}
+	return job.CreationTimestamp.Time
 }
 
 func isStrictlyTerminalJob(job *batchv1.Job) bool {
@@ -498,6 +521,7 @@ func reapQuotaPods(ctx context.Context, sc *probefw.SweepContext, targets []quot
 			})
 			if err == nil {
 				deps.Census.MarkPodDeleted(t.pod.UID)
+				kube.MarkPodDeleted(ctx, t.pod.UID)
 			}
 			return err
 		},
@@ -545,6 +569,9 @@ func reapQuotaJobs(ctx context.Context, sc *probefw.SweepContext, targets []*bat
 			func(job *batchv1.Job) string { return job.Namespace + "/" + job.Name },
 			func() { deps.IncError(ctx) }),
 	})
+	if deleted > 0 {
+		deps.InvalidateJobs(ctx)
+	}
 	return deleted
 }
 

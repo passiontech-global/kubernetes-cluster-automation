@@ -59,12 +59,13 @@ var defaultAllowNamespaces = []string{
 }
 
 var defaultAllowClusterAdmins = []string{
-	"system:masters",
+	"Group:system:masters",
 }
 
 var sensitiveHostPathPrefixes = []string{
 	"/etc",
 	"/var/run",
+	"/run",
 	"/proc",
 }
 
@@ -228,7 +229,7 @@ func (g *runtimeSecurityDriftGuard) auditPods(ctx context.Context, sc *probefw.S
 		}
 
 		pol.Escalate(ctx, heal.EscalationEvent{
-			SourceModule:      sc.Check.CheckName(),
+			SourceModule:      sc.Check.SpecName(),
 			Severity:          "warning",
 			GuardrailReason:   "runtime_security_pod_drift",
 			TargetKind:        "Pod",
@@ -355,7 +356,7 @@ func (g *runtimeSecurityDriftGuard) auditClusterAdminRBAC(
 			}
 
 			pol.Escalate(ctx, heal.EscalationEvent{
-				SourceModule:      sc.Check.CheckName(),
+				SourceModule:      sc.Check.SpecName(),
 				Severity:          "critical",
 				GuardrailReason:   "rbac_admin_drift",
 				TargetKind:        "ClusterRoleBinding",
@@ -376,19 +377,7 @@ func formatRBACSubject(s rbacv1.Subject) string {
 }
 
 func (g *runtimeSecurityDriftGuard) subjectAllowed(s rbacv1.Subject) bool {
-	candidates := []string{
-		formatRBACSubject(s),
-		s.Name,
-	}
-	if s.Kind == rbacv1.ServiceAccountKind && s.Namespace != "" {
-		candidates = append(candidates, s.Namespace+"/"+s.Name)
-	}
-	for _, c := range candidates {
-		if g.allowAdmins[c] {
-			return true
-		}
-	}
-	return false
+	return g.allowAdmins[formatRBACSubject(s)]
 }
 
 type imagePolicyRef struct {
@@ -428,13 +417,13 @@ func (g *runtimeSecurityDriftGuard) auditImageDigests(
 			explicitPolicy = byKey[key]
 		}
 
-		checkStatuses := func(statuses []corev1.ContainerStatus) {
+		checkStatuses := func(statuses []corev1.ContainerStatus, allowBareStar bool) {
 			for _, cs := range statuses {
 				runningDigest := extractImageDigest(cs.ImageID)
 				if runningDigest == "" {
 					continue
 				}
-				expectedDigest, source := resolveExpectedDigest(cs.Name, cs.Image, p.Namespace, expectedMap, explicitPolicy, byNSRepo)
+				expectedDigest, source := resolveExpectedDigest(cs.Name, cs.Image, p.Namespace, allowBareStar, expectedMap, explicitPolicy, byNSRepo)
 				if expectedDigest == "" || strings.EqualFold(runningDigest, expectedDigest) {
 					continue
 				}
@@ -461,7 +450,7 @@ func (g *runtimeSecurityDriftGuard) auditImageDigests(
 				}
 
 				pol.Escalate(ctx, heal.EscalationEvent{
-					SourceModule:      sc.Check.CheckName(),
+					SourceModule:      sc.Check.SpecName(),
 					Severity:          "warning",
 					GuardrailReason:   "image_digest_drift",
 					TargetKind:        "Pod",
@@ -473,8 +462,10 @@ func (g *runtimeSecurityDriftGuard) auditImageDigests(
 			}
 		}
 
-		checkStatuses(p.Status.ContainerStatuses)
-		checkStatuses(p.Status.InitContainerStatuses)
+		allowBareStar := len(p.Spec.Containers) <= 1 && len(p.Status.ContainerStatuses) == 1
+		checkStatuses(p.Status.ContainerStatuses, allowBareStar)
+		checkStatuses(p.Status.InitContainerStatuses, false)
+		checkStatuses(p.Status.EphemeralContainerStatuses, false)
 	}
 }
 
@@ -584,6 +575,7 @@ func parseExpectedDigestAnno(raw string) map[string]string {
 
 func resolveExpectedDigest(
 	containerName, image, namespace string,
+	allowBareStar bool,
 	expectedMap map[string]string,
 	explicitPolicy *imagePolicyRef,
 	byNSRepo map[string]*imagePolicyRef,
@@ -591,13 +583,16 @@ func resolveExpectedDigest(
 	if d := expectedMap[containerName]; d != "" {
 		return d, "annotation"
 	}
-	if d := expectedMap["*"]; d != "" {
-		return d, "annotation"
-	}
-	if explicitPolicy != nil && explicitPolicy.digest != "" {
-		return explicitPolicy.digest, "ImagePolicy"
+	if allowBareStar {
+		if d := expectedMap["*"]; d != "" {
+			return d, "annotation"
+		}
 	}
 	repo := stripImageTagAndDigest(image)
+	if explicitPolicy != nil && explicitPolicy.digest != "" &&
+		(explicitPolicy.repo == "" || repo == explicitPolicy.repo) {
+		return explicitPolicy.digest, "ImagePolicy"
+	}
 	if repo != "" {
 		if ref := byNSRepo[namespace+"/"+repo]; ref != nil && ref.digest != "" {
 			return ref.digest, "ImagePolicy"

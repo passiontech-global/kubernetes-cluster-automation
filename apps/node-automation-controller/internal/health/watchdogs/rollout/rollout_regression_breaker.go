@@ -651,7 +651,7 @@ func (c *rolloutRegressionCheck) maybeAutoUnpause(
 }
 
 func rolloutTemplateHash(tpl *corev1.PodTemplateSpec) string {
-	b, err := json.Marshal(tpl)
+	b, err := json.Marshal(tpl, json.Deterministic(true))
 	if err != nil {
 		return ""
 	}

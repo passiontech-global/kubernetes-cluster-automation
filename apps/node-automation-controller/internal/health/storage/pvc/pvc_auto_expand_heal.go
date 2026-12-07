@@ -421,17 +421,20 @@ func computeExpandedStorage(cur, maxQty resource.Quantity) resource.Quantity {
 }
 
 type storagePoolHeadroomGate struct {
-	degraded      bool
-	lowByPool     map[string]float64
-	cephLowMsg    string
-	openebsLowMsg string
-	anyLowMsg     string
+	degraded          bool
+	cephHasNamedPools bool
+	cephLowByPool     map[string]float64
+	cephLowMsg        string
+	openebsLowByPool  map[string]float64
+	openebsLowMsg     string
 }
 
 func (c *pvcAutoExpandCheck) queryStoragePoolHeadroom(ctx context.Context, log logr.Logger) storagePoolHeadroomGate {
 	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{
-			{Name: "pool_headroom", Query: pvcPoolHeadroomQuery},
+			{Name: "ceph_headroom", Query: pvcCephPoolHeadroomQuery},
+			{Name: "ceph_headroom_raw", Query: pvcCephPoolRawHeadroomQuery, Optional: true},
+			{Name: "openebs_headroom", Query: pvcOpenEBSPoolHeadroomQuery},
 		},
 	})
 	if sw.Degraded() {
@@ -441,40 +444,84 @@ func (c *pvcAutoExpandCheck) queryStoragePoolHeadroom(ctx context.Context, log l
 	if sw.Skipped() {
 		return storagePoolHeadroomGate{}
 	}
-	gate := storagePoolHeadroomGate{lowByPool: make(map[string]float64)}
-	for _, s := range sw.At(0).Samples {
-		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value < 0 || s.Value >= pvcPoolMinFreeRatio {
-			continue
-		}
-		poolName := s.Label("pool", "ceph_pool", "storage_pool", "pool_name", "openebs_pool", "pool_id")
-		// Ignore PVC-level metrics (e.g. space mocks without any pool label).
-		if poolName == "" && s.Label("persistentvolumeclaim", "pvc") != "" {
-			continue
-		}
-		if poolName != "" {
-			key := strings.ToLower(poolName)
-			if prev, ok := gate.lowByPool[key]; !ok || s.Value < prev {
-				gate.lowByPool[key] = s.Value
+	gate := storagePoolHeadroomGate{
+		cephLowByPool:    make(map[string]float64),
+		openebsLowByPool: make(map[string]float64),
+	}
+
+	if cephJoined, ok := sw.ByName("ceph_headroom"); ok && cephJoined.Err == nil {
+		for _, s := range cephJoined.Samples {
+			// Ignore PVC-level metrics (e.g. generic test mocks matching all queries).
+			if s.Label("persistentvolumeclaim", "pvc") != "" {
+				continue
 			}
-		}
-		label := poolName
-		if label == "" {
-			label = "storage-pool"
-		}
-		msg := fmt.Sprintf("%s free=%.1f%%", label, s.Value*100)
-		metricName := strings.ToLower(s.Label("__name__"))
-		switch {
-		case s.Label("ceph_pool") != "" || strings.Contains(metricName, "ceph") || strings.Contains(strings.ToLower(poolName), "ceph") || s.Label("pool") != "":
+			poolName := s.Label("name", "pool", "ceph_pool", "storage_pool", "pool_name")
+			if poolName != "" {
+				gate.cephHasNamedPools = true
+			}
+			if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value < 0 || s.Value >= pvcPoolMinFreeRatio {
+				continue
+			}
+			key := strings.ToLower(cmp.Or(poolName, s.Label("pool_id")))
+			if key != "" {
+				if prev, exists := gate.cephLowByPool[key]; !exists || s.Value < prev {
+					gate.cephLowByPool[key] = s.Value
+				}
+			}
+			label := cmp.Or(poolName, s.Label("pool_id"), "ceph-pool")
 			if gate.cephLowMsg == "" {
-				gate.cephLowMsg = msg
+				gate.cephLowMsg = fmt.Sprintf("%s free=%.1f%%", label, s.Value*100)
 			}
-		case s.Label("openebs_pool") != "" || strings.Contains(metricName, "openebs") || strings.Contains(strings.ToLower(poolName), "openebs"):
+		}
+	}
+
+	// Fallback to raw Ceph headroom when ceph_pool_metadata join returned no
+	// named pools (e.g. metadata exporter absent) so low Ceph pools fail closed.
+	if !gate.cephHasNamedPools {
+		if cephRaw, ok := sw.ByName("ceph_headroom_raw"); ok && cephRaw.Err == nil {
+			for _, s := range cephRaw.Samples {
+				if s.Label("persistentvolumeclaim", "pvc") != "" {
+					continue
+				}
+				poolName := s.Label("name", "pool", "ceph_pool", "storage_pool", "pool_name")
+				if poolName != "" {
+					gate.cephHasNamedPools = true
+				}
+				if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value < 0 || s.Value >= pvcPoolMinFreeRatio {
+					continue
+				}
+				key := strings.ToLower(cmp.Or(poolName, s.Label("pool_id")))
+				if key != "" {
+					if prev, exists := gate.cephLowByPool[key]; !exists || s.Value < prev {
+						gate.cephLowByPool[key] = s.Value
+					}
+				}
+				label := cmp.Or(poolName, s.Label("pool_id"), "ceph-pool")
+				if gate.cephLowMsg == "" {
+					gate.cephLowMsg = fmt.Sprintf("%s free=%.1f%%", label, s.Value*100)
+				}
+			}
+		}
+	}
+
+	if openebsRes, ok := sw.ByName("openebs_headroom"); ok && openebsRes.Err == nil {
+		for _, s := range openebsRes.Samples {
+			if s.Label("persistentvolumeclaim", "pvc") != "" {
+				continue
+			}
+			if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value < 0 || s.Value >= pvcPoolMinFreeRatio {
+				continue
+			}
+			poolName := s.Label("openebs_pool", "pool", "storage_pool", "pool_name")
+			if poolName != "" {
+				key := strings.ToLower(poolName)
+				if prev, exists := gate.openebsLowByPool[key]; !exists || s.Value < prev {
+					gate.openebsLowByPool[key] = s.Value
+				}
+			}
+			label := cmp.Or(poolName, "openebs-pool")
 			if gate.openebsLowMsg == "" {
-				gate.openebsLowMsg = msg
-			}
-		default:
-			if gate.anyLowMsg == "" {
-				gate.anyLowMsg = msg
+				gate.openebsLowMsg = fmt.Sprintf("%s free=%.1f%%", label, s.Value*100)
 			}
 		}
 	}
@@ -489,40 +536,55 @@ func (g storagePoolHeadroomGate) vetoForPVC(
 	if g.degraded {
 		return true, "prometheus degraded"
 	}
-	if len(g.lowByPool) == 0 && g.cephLowMsg == "" && g.openebsLowMsg == "" && g.anyLowMsg == "" {
+	if len(g.cephLowByPool) == 0 && g.cephLowMsg == "" && len(g.openebsLowByPool) == 0 && g.openebsLowMsg == "" {
 		return false, ""
 	}
 	sc := pvcStorageClassFor(pvc, scMap, defaultSC)
-	if sc != nil {
-		for _, paramKey := range []string{"pool", "poolName", "StoragePool", "storagePool", "dataPool"} {
-			if pName := strings.ToLower(strings.TrimSpace(sc.Parameters[paramKey])); pName != "" {
-				if ratio, ok := g.lowByPool[pName]; ok {
-					return true, fmt.Sprintf("%s free=%.1f%%", pName, ratio*100)
-				}
-				if len(g.lowByPool) > 0 {
-					return false, ""
-				}
+	if sc == nil {
+		return false, ""
+	}
+	prov := strings.ToLower(sc.Provisioner)
+	isCeph := strings.Contains(prov, "ceph") || strings.Contains(prov, "rbd")
+	isOpenEBS := strings.Contains(prov, "openebs") || strings.Contains(prov, "mayastor")
+	if !isCeph && !isOpenEBS {
+		return false, ""
+	}
+
+	var poolParam string
+	for _, paramKey := range []string{"pool", "poolName", "StoragePool", "storagePool", "dataPool"} {
+		if pName := strings.ToLower(strings.TrimSpace(sc.Parameters[paramKey])); pName != "" {
+			poolParam = pName
+			break
+		}
+	}
+
+	if isCeph {
+		if poolParam != "" {
+			if ratio, ok := g.cephLowByPool[poolParam]; ok {
+				return true, fmt.Sprintf("%s free=%.1f%%", poolParam, ratio*100)
 			}
-		}
-		prov := strings.ToLower(sc.Provisioner)
-		if (strings.Contains(prov, "ceph") || strings.Contains(prov, "rbd")) && g.cephLowMsg != "" {
-			return true, g.cephLowMsg
-		}
-		if (strings.Contains(prov, "openebs") || strings.Contains(prov, "mayastor")) && g.openebsLowMsg != "" {
-			return true, g.openebsLowMsg
-		}
-		if strings.Contains(prov, "openebs") || strings.Contains(prov, "mayastor") || strings.Contains(prov, "ceph") || strings.Contains(prov, "rbd") {
-			if g.anyLowMsg != "" {
-				return true, g.anyLowMsg
+			if g.cephHasNamedPools {
+				return false, ""
+			}
+			// Pool-name mapping is unavailable (e.g. only numeric pool_id exists): fail closed.
+			if g.cephLowMsg != "" {
+				return true, g.cephLowMsg
 			}
 			return false, ""
 		}
+		if g.cephLowMsg != "" {
+			return true, g.cephLowMsg
+		}
+		return false, ""
 	}
-	if g.anyLowMsg != "" {
-		return true, g.anyLowMsg
-	}
-	if g.cephLowMsg != "" {
-		return true, g.cephLowMsg
+
+	if poolParam != "" {
+		if ratio, ok := g.openebsLowByPool[poolParam]; ok {
+			return true, fmt.Sprintf("%s free=%.1f%%", poolParam, ratio*100)
+		}
+		if len(g.openebsLowByPool) > 0 {
+			return false, ""
+		}
 	}
 	if g.openebsLowMsg != "" {
 		return true, g.openebsLowMsg

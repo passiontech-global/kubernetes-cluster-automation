@@ -130,3 +130,80 @@ func TestNamespaceTerminatingWedgedOrphanedOperatorAttribution(t *testing.T) {
 		t.Fatalf("expected 1 escalation for stuck-orphan with orphaned_operator=widgethub.io, got %+v", escalations)
 	}
 }
+
+func TestNamespaceTerminatingWedgedAvoidsGenericCRDSubstringFalseNegatives(t *testing.T) {
+	base := time.Date(2026, 12, 7, 15, 0, 0, 0, time.UTC)
+
+	nsStuck := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "stuck-acme",
+			DeletionTimestamp: new(metav1.NewTime(base.Add(-30 * time.Minute))),
+		},
+		Status: corev1.NamespaceStatus{
+			Conditions: []corev1.NamespaceCondition{
+				{
+					Type:    corev1.NamespaceFinalizersRemaining,
+					Status:  corev1.ConditionTrue,
+					Message: "Some content in the namespace has finalizers remaining: acme-db.example.io/finalizer in 1 resource instances",
+				},
+			},
+		},
+	}
+
+	crdGVR := apiextensionsv1.SchemeGroupVersion.WithResource("customresourcedefinitions")
+	kinds := testutil.DynListKinds()
+	kinds[crdGVR] = "CustomResourceDefinitionList"
+
+	crdCluster := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "apiextensions.k8s.io/v1",
+		"kind":       "CustomResourceDefinition",
+		"metadata":   map[string]any{"name": "clusters.acme-db.example.io"},
+		"spec": map[string]any{
+			"group": "acme-db.example.io",
+			"names": map[string]any{"plural": "clusters", "kind": "Cluster"},
+		},
+	}}
+	crdBackup := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "apiextensions.k8s.io/v1",
+		"kind":       "CustomResourceDefinition",
+		"metadata":   map[string]any{"name": "backups.acme-db.example.io"},
+		"spec": map[string]any{
+			"group": "acme-db.example.io",
+			"names": map[string]any{"plural": "backups", "kind": "Backup"},
+		},
+	}}
+
+	// Unrelated running workloads whose names/images contain generic words "cluster",
+	// "backup", and substring traps like "art" inside "start-worker" (for "acme-art" if any).
+	unrelatedController := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "node-ops", Name: "node-automation-controller"},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(1)),
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "ctrl", Image: "ghcr.io/passiontech/kubernetes-cluster-automation:v1.0.0"}},
+				},
+			},
+		},
+		Status: appsv1.DeploymentStatus{ReadyReplicas: 1, AvailableReplicas: 1},
+	}
+	unrelatedBackup := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ops", Name: "nightly-backup-runner"},
+		Spec:       appsv1.DeploymentSpec{Replicas: ptr.To(int32(1))},
+		Status:     appsv1.DeploymentStatus{ReadyReplicas: 1, AvailableReplicas: 1},
+	}
+
+	cs := fake.NewSimpleClientset(nsStuck, unrelatedController, unrelatedBackup)
+	dyn := testutil.NewFakeDyn(kinds, crdCluster, crdBackup)
+	p := probetest.NewDeps(cs, dyn)
+	p.Policy = heal.NewPolicy()
+	probetest.FreezeNow(p, base)
+
+	res := probetest.Drive(t, t.Context(), p, NewNamespaceTerminatingWedgedCheck(p))
+	if res.Pass {
+		t.Fatal("expected wedged namespace failure")
+	}
+	if !strings.Contains(res.Why, "orphaned_operator=acme-db.example.io") {
+		t.Fatalf("generic CRD Kind/Plural words must not suppress orphaned_operator=acme-db.example.io in Why=%q", res.Why)
+	}
+}

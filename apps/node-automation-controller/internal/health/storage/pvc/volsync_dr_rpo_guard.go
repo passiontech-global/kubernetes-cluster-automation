@@ -152,12 +152,15 @@ func (c *volsyncDRRPOGuardCheck) run(ctx context.Context, sc *probefw.SweepConte
 	}
 	sc.Check.FirstSeen().Prune(func(k string) bool {
 		if liveSyncFail[k] {
+			sc.TrackFirstSeen(k)
 			return true
 		}
 		if !srcOK && strings.HasPrefix(k, volsyncKindRepSource+"/") {
+			sc.TrackFirstSeen(k)
 			return true
 		}
 		if !dstOK && strings.HasPrefix(k, volsyncKindRepDest+"/") {
+			sc.TrackFirstSeen(k)
 			return true
 		}
 		return false

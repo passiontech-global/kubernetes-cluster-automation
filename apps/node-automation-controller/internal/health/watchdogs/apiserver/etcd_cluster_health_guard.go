@@ -75,6 +75,7 @@ const (
 	etcdCorruptAlarmQuery     = `etcd_server_has_alarm{alarm="CORRUPT"}`
 	etcdHasLeaderZeroQuery    = `etcd_server_has_leader == 0`
 	etcdUpSumQuery            = `sum(up{job=~".*etcd.*"})`
+	etcdTargetCountQuery      = `count(up{job=~".*etcd.*"})`
 )
 
 var etcdClusterIssueGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -92,7 +93,6 @@ type etcdClusterHealthGuardCheck struct {
 	learnerSeen        state.FirstSeenLedger
 	etcdAbsentAt       time.Time
 	etcdAbsentEndpoint string
-	maxSeenUpMembers   int
 }
 
 // NewEtcdClusterHealthGuardCheck constructs the etcd-cluster-health-guard check.
@@ -341,6 +341,7 @@ func (c *etcdClusterHealthGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 					Queries: []probefw.PromSweepQuery{
 						{Name: "has_leader_zero", Query: etcdHasLeaderZeroQuery, Optional: true},
 						{Name: "etcd_up_sum", Query: etcdUpSumQuery, Optional: true},
+						{Name: "etcd_target_count", Query: etcdTargetCountQuery, Optional: true},
 					},
 				})
 				if swQuorum.Degraded() {
@@ -386,10 +387,15 @@ func (c *etcdClusterHealthGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 							validUp = true
 						}
 						if validUp {
-							if int(upCount) > c.maxSeenUpMembers {
-								c.maxSeenUpMembers = int(upCount)
+							configuredTargets := 0
+							if targetQ := swQuorum.At(2); targetQ.Err == nil && len(targetQ.Samples) > 0 {
+								for _, s := range targetQ.Samples {
+									if !math.IsNaN(s.Value) && !math.IsInf(s.Value, 0) && s.Value > 0 {
+										configuredTargets += int(math.Round(s.Value))
+									}
+								}
 							}
-							expectedMembers := max(cpNodes, max(c.maxSeenUpMembers, len(dbStats)))
+							expectedMembers := max(cpNodes, max(configuredTargets, len(dbStats)))
 							quorum := expectedMembers/2 + 1
 							if upCount == 0 || (expectedMembers >= 1 && upCount < float64(quorum)) {
 								detail := fmt.Sprintf("etcd up targets %.0f below quorum %d (expected=%d)", upCount, quorum, expectedMembers)

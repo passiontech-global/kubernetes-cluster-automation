@@ -42,7 +42,9 @@ const (
 	pvcInodeMinFreeRatio         = 0.10
 	pvcInodeUsedMinRatio         = 0.85
 	pvcBurnRateQuery             = `predict_linear(kubelet_volume_stats_available_bytes[6h], 4*3600) < 0`
-	pvcPoolHeadroomQuery         = `(ceph_pool_avail_bytes / ceph_pool_total_bytes) or (ceph_pool_max_avail / (ceph_pool_max_avail + ceph_pool_bytes_used)) or (openebs_pool_free_size / openebs_pool_size)`
+	pvcCephPoolHeadroomQuery     = `((ceph_pool_avail_bytes / ceph_pool_total_bytes) or (ceph_pool_max_avail / (ceph_pool_max_avail + ceph_pool_bytes_used))) * on(pool_id) group_left(name) ceph_pool_metadata`
+	pvcCephPoolRawHeadroomQuery  = `(ceph_pool_avail_bytes / ceph_pool_total_bytes) or (ceph_pool_max_avail / (ceph_pool_max_avail + ceph_pool_bytes_used))`
+	pvcOpenEBSPoolHeadroomQuery  = `openebs_pool_free_size / openebs_pool_size`
 	pvcPoolMinFreeRatio          = 0.20
 	pvcAutoExpandMinDuration     = 10 * time.Minute
 	pvcAutoExpandCooldown        = 6 * time.Hour

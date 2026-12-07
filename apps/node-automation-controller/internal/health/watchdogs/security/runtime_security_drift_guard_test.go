@@ -188,6 +188,11 @@ func TestRuntimeSecurityDriftGuardPodViolationsAndAllowlists(t *testing.T) {
 	if len(evts) != 2 {
 		t.Fatalf("expected 2 escalations (evil-pod, init-bad), got %d: %+v", len(evts), evts)
 	}
+	for _, ev := range evts {
+		if ev.SourceModule != CheckNameRuntimeSecurityDriftGuard {
+			t.Fatalf("SourceModule = %q, want %q", ev.SourceModule, CheckNameRuntimeSecurityDriftGuard)
+		}
+	}
 }
 
 func TestRuntimeSecurityDriftGuardRBACAndImageDigestHeavyCadence(t *testing.T) {
@@ -342,5 +347,133 @@ func TestRuntimeSecurityDriftGuard403RBACGraceful(t *testing.T) {
 	res := probetest.Drive(t, t.Context(), p, NewRuntimeSecurityDriftGuard(p))
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("403 RBAC on ClusterRoleBinding list must degrade gracefully: %+v", res)
+	}
+}
+
+func TestRuntimeSecurityDriftGuardMeshedSidecarRBACAndRunHostPath(t *testing.T) {
+	runtimeSecurityPodDriftGauge.Reset()
+	rbacAdminDriftGauge.Reset()
+	imageDigestDriftGauge.Reset()
+	t.Cleanup(func() {
+		runtimeSecurityPodDriftGauge.Reset()
+		rbacAdminDriftGauge.Reset()
+		imageDigestDriftGauge.Reset()
+	})
+	t.Setenv("NODE_AUTOMATION_SECURITY_DRIFT_ALLOW_ADMINS", "User:breakglass-admin,ServiceAccount:ops/deployer")
+
+	// 1. /run hostPath must be flagged (e.g. /run/k0s/containerd.sock).
+	runSockPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "run-sock", UID: "p-run"},
+		Spec: corev1.PodSpec{
+			Volumes: []corev1.Volume{{
+				Name:         "cri",
+				VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/run/k0s/containerd.sock"}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	// 2. Linkerd-meshed Pod with explicit ImagePolicy + bare "*" annotation:
+	// sidecar linkerd-proxy & initContainer linkerd-init must NOT false-positive,
+	// while EphemeralContainerStatuses with a repo-matched ImagePolicy drift MUST fire!
+	meshedPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps",
+			Name:      "meshed-web",
+			UID:       "p-mesh",
+			Annotations: map[string]string{
+				fluxImagePolicyAnno:          "apps/web-policy",
+				kube.AnnoExpectedImageDigest: "sha256:aaaa1111",
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{Name: "web", Image: "ghcr.io/org/web:v1"},
+				{Name: "linkerd-proxy", Image: "cr.l5d.io/linkerd/proxy:edge-24"},
+			},
+			InitContainers: []corev1.Container{
+				{Name: "linkerd-init", Image: "cr.l5d.io/linkerd/proxy-init:v2"},
+			},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{
+				{Name: "web", Image: "ghcr.io/org/web:v1", ImageID: "docker-pullable://ghcr.io/org/web@sha256:aaaa1111"},
+				{Name: "linkerd-proxy", Image: "cr.l5d.io/linkerd/proxy:edge-24", ImageID: "docker-pullable://cr.l5d.io/linkerd/proxy@sha256:cccc3333"},
+			},
+			InitContainerStatuses: []corev1.ContainerStatus{
+				{Name: "linkerd-init", Image: "cr.l5d.io/linkerd/proxy-init:v2", ImageID: "docker-pullable://cr.l5d.io/linkerd/proxy-init@sha256:dddd4444"},
+			},
+			EphemeralContainerStatuses: []corev1.ContainerStatus{
+				{Name: "debug", Image: "ghcr.io/org/debug:v1", ImageID: "docker-pullable://ghcr.io/org/debug@sha256:bad00000"},
+			},
+		},
+	}
+
+	webPolicy := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "image.toolkit.fluxcd.io/v1",
+		"kind":       "ImagePolicy",
+		"metadata":   map[string]any{"namespace": "apps", "name": "web-policy"},
+		"status": map[string]any{
+			"latestRef": map[string]any{
+				"name":   "ghcr.io/org/web",
+				"digest": "sha256:aaaa1111",
+			},
+			"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
+		},
+	}}
+	debugPolicy := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "image.toolkit.fluxcd.io/v1",
+		"kind":       "ImagePolicy",
+		"metadata":   map[string]any{"namespace": "apps", "name": "debug-policy"},
+		"status": map[string]any{
+			"latestRef": map[string]any{
+				"name":   "ghcr.io/org/debug",
+				"digest": "sha256:9999good",
+			},
+			"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
+		},
+	}}
+
+	// 3. RBAC bare-name bypass check: ServiceAccount named "system:masters" or "breakglass-admin" MUST be flagged,
+	// while Kind-qualified Group:system:masters and ServiceAccount:ops/deployer are allowed.
+	crbRogueBare := &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "rogue-sa-bypass", UID: "crb-bypass"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: "cluster-admin"},
+		Subjects: []rbacv1.Subject{
+			{Kind: rbacv1.ServiceAccountKind, Namespace: "evil", Name: "system:masters"},
+			{Kind: rbacv1.ServiceAccountKind, Namespace: "evil", Name: "breakglass-admin"},
+			{Kind: rbacv1.ServiceAccountKind, Namespace: "ops", Name: "deployer"},
+		},
+	}
+
+	cs := fake.NewSimpleClientset(runSockPod, meshedPod, crbRogueBare)
+	p := probetest.NewDeps(cs, secTestDyn(webPolicy, debugPolicy))
+	probetest.FreezeNow(p, time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC))
+
+	res := probetest.Drive(t, t.Context(), p, NewRuntimeSecurityDriftGuard(p))
+	if res.Pass {
+		t.Fatal("expected FAIL for /run hostPath, RBAC SA bypass, and ephemeral container digest drift")
+	}
+	if got := testutil.ToFloat64(runtimeSecurityPodDriftGauge.WithLabelValues("apps", "run-sock", "hostPath:/run/k0s/containerd.sock")); got != 1 {
+		t.Fatalf("/run hostPath gauge = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(rbacAdminDriftGauge.WithLabelValues("rogue-sa-bypass", "ServiceAccount:evil/system:masters")); got != 1 {
+		t.Fatalf("SA named system:masters must be flagged, got %v", got)
+	}
+	if got := testutil.ToFloat64(rbacAdminDriftGauge.WithLabelValues("rogue-sa-bypass", "ServiceAccount:evil/breakglass-admin")); got != 1 {
+		t.Fatalf("SA named breakglass-admin must be flagged, got %v", got)
+	}
+	if rbacAdminDriftGauge.DeleteLabelValues("rogue-sa-bypass", "ServiceAccount:ops/deployer") {
+		t.Fatal("allowlisted ServiceAccount:ops/deployer must not be flagged")
+	}
+	if imageDigestDriftGauge.DeleteLabelValues("apps", "meshed-web", "linkerd-proxy") {
+		t.Fatal("linkerd-proxy sidecar must NOT false-positive on app ImagePolicy or bare * annotation")
+	}
+	if imageDigestDriftGauge.DeleteLabelValues("apps", "meshed-web", "linkerd-init") {
+		t.Fatal("linkerd-init initContainer must NOT false-positive on app ImagePolicy")
+	}
+	if got := testutil.ToFloat64(imageDigestDriftGauge.WithLabelValues("apps", "meshed-web", "debug")); got != 1 {
+		t.Fatalf("ephemeral container digest drift gauge = %v, want 1", got)
 	}
 }

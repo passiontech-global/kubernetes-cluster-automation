@@ -11,6 +11,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -426,5 +427,85 @@ func TestRolloutRegressionBreakerAnnotationOptInDryRunAndMaintHold(t *testing.T)
 	gotLive, _ := csLive.AppsV1().Deployments("apps").Get(t.Context(), "opted", metav1.GetOptions{})
 	if !gotLive.Spec.Paused {
 		t.Fatal("expected annotation opt-in to pause Deployment once maintenance hold cleared")
+	}
+}
+
+func TestRolloutRegressionBreakerDeterministicTemplateHashWithMaps(t *testing.T) {
+	t.Setenv(envRolloutRegressionPauseEnabled, "true")
+	base := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+
+	dep := rrDeployment("apps", "multi-map", "dep-mm", 2, "repo/mm:v2", nil, nil)
+	dep.Spec.Template.Labels = map[string]string{
+		"app":     "multi-map",
+		"tier":    "backend",
+		"version": "v2",
+		"env":     "prod",
+	}
+	dep.Spec.Template.Annotations = map[string]string{
+		"prometheus.io/scrape": "true",
+		"prometheus.io/port":   "9090",
+		"config-hash":          "abc123",
+	}
+	dep.Spec.Template.Spec.NodeSelector = map[string]string{
+		"kubernetes.io/os":   "linux",
+		"kubernetes.io/arch": "amd64",
+		"node-pool":          "general",
+	}
+	dep.Spec.Template.Spec.Containers[0].Resources = corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:              resource.MustParse("100m"),
+			corev1.ResourceMemory:           resource.MustParse("128Mi"),
+			corev1.ResourceEphemeralStorage: resource.MustParse("256Mi"),
+		},
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU:              resource.MustParse("500m"),
+			corev1.ResourceMemory:           resource.MustParse("512Mi"),
+			corev1.ResourceEphemeralStorage: resource.MustParse("1Gi"),
+		},
+	}
+
+	firstHash := rolloutTemplateHash(&dep.Spec.Template)
+	if firstHash == "" {
+		t.Fatal("rolloutTemplateHash returned empty hash")
+	}
+	for i := range 25 {
+		if got := rolloutTemplateHash(&dep.Spec.Template); got != firstHash {
+			t.Fatalf("iteration %d: rolloutTemplateHash non-deterministic: got %q, want %q", i, got, firstHash)
+		}
+	}
+
+	rs1 := rrReplicaSet("apps", "mm-v1", "rs-1", dep, "1", 2, 2, base.Add(-time.Hour))
+	rs2 := rrReplicaSet("apps", "mm-v2", "rs-2", dep, "2", 2, 0, base.Add(-3*time.Minute))
+	pa := rrPod("apps", "mm-v2-a", "pa", rs2, corev1.ContainerStatus{
+		Name: "app", RestartCount: 3, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+	})
+	pb := rrPod("apps", "mm-v2-b", "pb", rs2, corev1.ContainerStatus{
+		Name: "app", RestartCount: 3, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+	})
+
+	cs := fake.NewSimpleClientset(dep, rs1, rs2, pa, pb)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Policy = heal.NewPolicy()
+	probetest.FreezeNow(p, base)
+	chk := NewRolloutRegressionBreaker(p)
+
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	gotDep, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "multi-map", metav1.GetOptions{})
+	if !gotDep.Spec.Paused {
+		t.Fatal("expected multi-map Deployment to be paused")
+	}
+
+	// Simulate apiserver generation bump on spec.paused=true without template change.
+	gotDep.Generation = 3
+	if _, err := cs.AppsV1().Deployments("apps").Update(t.Context(), gotDep, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		probetest.FreezeNow(p, base.Add(time.Duration(i+1)*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		after, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "multi-map", metav1.GetOptions{})
+		if !after.Spec.Paused {
+			t.Fatalf("sweep %d: Deployment spuriously auto-unpaused due to non-deterministic template hash", i+1)
+		}
 	}
 }

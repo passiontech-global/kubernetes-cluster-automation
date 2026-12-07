@@ -673,7 +673,9 @@ func TestSSAWarGuardArgoRolloutPresenceAndWar(t *testing.T) {
 
 func apiserverFrozenPartitionPolicy(now time.Time) *heal.Policy {
 	pol := heal.NewPolicy()
-	pol.ConfigurePartitionGuard(heal.DefaultPartitionGuardConfig())
+	pgCfg := heal.DefaultPartitionGuardConfig()
+	pgCfg.Now = func() time.Time { return now }
+	pol.ConfigurePartitionGuard(pgCfg)
 	mkWorker := func(name string, ready corev1.ConditionStatus) corev1.Node {
 		return corev1.Node{
 			ObjectMeta: metav1.ObjectMeta{Name: name},

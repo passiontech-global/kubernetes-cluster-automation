@@ -419,6 +419,9 @@ func TestStatefulQuorumGate24hStaleVetoEscalationAndOptOut(t *testing.T) {
 	if len(events) != 1 || events[0].GuardrailReason != "stateful_quorum_veto_stale" || events[0].Severity != "critical" {
 		t.Fatalf("events = %+v, want 1 critical stateful_quorum_veto_stale", events)
 	}
+	if events[0].SourceModule != CheckNameStatefulQuorumGate {
+		t.Fatalf("SourceModule = %q, want %q", events[0].SourceModule, CheckNameStatefulQuorumGate)
+	}
 	mu.Unlock()
 
 	// Opt-out annotation on the broken test DB clears the veto on recovery/immediate opt-out.
@@ -486,4 +489,148 @@ func TestStatefulQuorumGate403ForbiddenConfigMapGraceful(t *testing.T) {
 	if got := testutil.ToFloat64(clusterStatefulDrainSafeGauge); got != 1 {
 		t.Fatalf("cluster gauge = %v, want 1", got)
 	}
+}
+
+func TestStatefulQuorumGateFailClosedOmitEmptyAndNotReadyCP(t *testing.T) {
+	resetStatefulQuorumGauges(t)
+
+	t.Run("fails closed on core node list error and CNPG Backup 500 error", func(t *testing.T) {
+		resetStatefulQuorumGauges(t)
+		cs := fake.NewClientset(makeStatefulCPNode("cp-1", false))
+		cnpgOK := makeCNPGCluster("db", "pg-ok", 3, 3, "Cluster in healthy state", nil, nil)
+		dyn := statefulQuorumTestDyn(
+			crdMarker("postgresql.cnpg.io", "clusters", "Cluster"),
+			crdMarker("postgresql.cnpg.io", "backups", "Backup"),
+			cnpgOK,
+		)
+		var failBackups, failNodes bool
+		dyn.PrependReactor("list", "backups", func(ktesting.Action) (bool, runtime.Object, error) {
+			if failBackups {
+				return true, nil, apierrors.NewInternalError(errors.New("backup api error"))
+			}
+			return false, nil, nil
+		})
+		cs.PrependReactor("list", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+			if failNodes {
+				return true, nil, apierrors.NewInternalError(errors.New("nodes api error"))
+			}
+			return false, nil, nil
+		})
+
+		d := probetest.NewDeps(cs, dyn)
+		d.Policy = heal.NewPolicy()
+		base := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+		probetest.FreezeNow(d, base)
+		chk := NewStatefulQuorumGate(d)
+
+		// Initially safe.
+		res := probetest.Drive(t, context.Background(), d, chk)
+		if !res.Pass {
+			t.Fatalf("expected initial Pass, got %+v", res)
+		}
+
+		// CNPG Backup list 500 -> must fail closed even though previously clusterSafe=true!
+		failBackups = true
+		probetest.FreezeNow(d, base.Add(2*time.Minute))
+		resBackup := probetest.Drive(t, context.Background(), d, chk)
+		if resBackup.Pass || resBackup.Infra == nil {
+			t.Fatalf("CNPG Backup 500 must fail check with Infra error, got %+v", resBackup)
+		}
+		if safe, reasons := d.Policy.IsStatefulDrainSafe(); safe || len(reasons) == 0 || !strings.Contains(reasons[0], "scan_unverifiable") {
+			t.Fatalf("CNPG Backup 500 must fail closed drain safety, got safe=%v reasons=%v", safe, reasons)
+		}
+		if got := testutil.ToFloat64(clusterStatefulDrainSafeGauge); got != 0 {
+			t.Fatalf("cluster gauge = %v, want 0", got)
+		}
+
+		// Recover and verify 10m hysteresis brings it back to safe, then test core node list error.
+		failBackups = false
+		probetest.FreezeNow(d, base.Add(3*time.Minute))
+		_ = probetest.Drive(t, context.Background(), d, chk)
+		probetest.FreezeNow(d, base.Add(14*time.Minute))
+		if resOK := probetest.Drive(t, context.Background(), d, chk); !resOK.Pass {
+			t.Fatalf("expected Pass after recovery hysteresis, got %+v", resOK)
+		}
+
+		failNodes = true
+		probetest.FreezeNow(d, base.Add(15*time.Minute))
+		resNodes := probetest.Drive(t, context.Background(), d, chk)
+		if resNodes.Infra == nil {
+			t.Fatalf("expected Infra error on core node list failure, got %+v", resNodes)
+		}
+		if safe, reasons := d.Policy.IsStatefulDrainSafe(); safe || len(reasons) == 0 || !strings.Contains(reasons[0], "scan_unverifiable") {
+			t.Fatalf("core node list failure must fail closed drain safety, got safe=%v reasons=%v", safe, reasons)
+		}
+		if got := testutil.ToFloat64(clusterStatefulDrainSafeGauge); got != 0 {
+			t.Fatalf("cluster gauge = %v, want 0", got)
+		}
+	})
+
+	t.Run("detects omitempty zero-ready outages, Scylla slice replacingMembers, and NotReady CP nodes", func(t *testing.T) {
+		resetStatefulQuorumGauges(t)
+		notReadyCP := makeStatefulCPNode("cp-dead", false)
+		notReadyCP.Status.Conditions[0].Status = corev1.ConditionFalse
+
+		cnpgZero := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "postgresql.cnpg.io/v1",
+			"kind":       "Cluster",
+			"metadata":   map[string]any{"namespace": "db", "name": "pg-zero"},
+			"spec":       map[string]any{"instances": int64(3)},
+			"status":     map[string]any{"instances": int64(3), "phase": "Cluster in healthy state"},
+		}}
+		pxcZero := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "pxc.percona.com/v1",
+			"kind":       "PerconaXtraDBCluster",
+			"metadata":   map[string]any{"namespace": "db", "name": "pxc-zero"},
+			"status":     map[string]any{"state": "ready", "size": int64(3)},
+		}}
+		scyllaMapZero := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "scylla.scylladb.com/v1",
+			"kind":       "ScyllaCluster",
+			"metadata":   map[string]any{"namespace": "scylla", "name": "sc-map"},
+			"status": map[string]any{
+				"racks": map[string]any{
+					"rack-b": map[string]any{"members": int64(3)},
+					"rack-a": map[string]any{"members": int64(3)},
+				},
+			},
+		}}
+		scyllaSliceReplacing := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "scylla.scylladb.com/v1",
+			"kind":       "ScyllaCluster",
+			"metadata":   map[string]any{"namespace": "scylla", "name": "sc-slice"},
+			"status": map[string]any{
+				"racks": []any{
+					map[string]any{"name": "us-east", "members": int64(3), "readyMembers": int64(3), "replacingMembers": int64(1)},
+				},
+			},
+		}}
+
+		cs := fake.NewClientset(notReadyCP)
+		dyn := statefulQuorumTestDyn(
+			crdMarker("postgresql.cnpg.io", "clusters", "Cluster"),
+			crdMarker("pxc.percona.com", "perconaxtradbclusters", "PerconaXtraDBCluster"),
+			crdMarker("scylla.scylladb.com", "scyllaclusters", "ScyllaCluster"),
+			cnpgZero, pxcZero, scyllaMapZero, scyllaSliceReplacing,
+		)
+		d := probetest.NewDeps(cs, dyn)
+		d.Policy = heal.NewPolicy()
+		probetest.FreezeNow(d, time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC))
+
+		res := probetest.Drive(t, context.Background(), d, NewStatefulQuorumGate(d))
+		if res.Pass {
+			t.Fatal("expected unsafe verdict for NotReady CP node and 0/N omitempty outages")
+		}
+		for _, substr := range []string{
+			"etcd:kube-system/cp-dead(cp_node_not_ready)",
+			"cnpg:db/pg-zero(under_replicated(0/3))",
+			"percona-pxc:db/pxc-zero(under_replicated(0/3))",
+			"scylla:scylla/sc-map(rack_rack-a(0/3)+rack_rack-b(0/3))",
+			"scylla:scylla/sc-slice(rack_us-east_replacing(1))",
+		} {
+			if !strings.Contains(res.Why, substr) {
+				t.Fatalf("expected %q in Why = %q", substr, res.Why)
+			}
+		}
+	})
 }

@@ -27,6 +27,23 @@ var genericFinalizerTokens = map[string]bool{
 	"api": true, "apis": true, "operator": true, "controller": true,
 	"finalizer": true, "finalizers": true, "cleanup": true,
 	"toolkit": true, "system": true, "resources": true,
+	"cluster": true, "clusters": true, "backup": true, "backups": true,
+	"volume": true, "volumes": true, "service": true, "services": true,
+	"policy": true, "policies": true, "manager": true, "managers": true,
+	"certificate": true, "certificates": true, "cert": true, "certs": true,
+	"secret": true, "secrets": true, "config": true, "configs": true,
+	"database": true, "databases": true, "db": true,
+	"node": true, "nodes": true, "pod": true, "pods": true,
+	"network": true, "networks": true, "storage": true,
+	"ingress": true, "route": true, "routes": true,
+	"job": true, "jobs": true, "cronjob": true,
+	"snapshot": true, "snapshots": true, "replication": true,
+	"webhook": true, "webhooks": true, "cloud": true, "core": true,
+	"data": true, "infra": true, "platform": true, "auth": true,
+	"security": true, "monitor": true, "monitoring": true, "metrics": true,
+	"alert": true, "alerts": true, "log": true, "logs": true,
+	"group": true, "groups": true, "v1": true, "v2": true,
+	"alpha": true, "beta": true,
 }
 
 func isCoreFinalizerDomain(domain string) bool {
@@ -230,12 +247,6 @@ func operatorMatchTokens(group, cand string, crds []apiextensionsv1.CustomResour
 	addRaw(cand)
 	for i := range crds {
 		crd := &crds[i]
-		if crd.Spec.Names.Plural != "" {
-			addRaw(crd.Spec.Names.Plural)
-		}
-		if crd.Spec.Names.Kind != "" {
-			addRaw(crd.Spec.Names.Kind)
-		}
 		if partOf := crd.Labels["app.kubernetes.io/part-of"]; partOf != "" {
 			addRaw(partOf)
 		}
@@ -244,6 +255,31 @@ func operatorMatchTokens(group, cand string, crds []apiextensionsv1.CustomResour
 		}
 	}
 	return slices.Sorted(maps.Keys(set))
+}
+
+func isTokenBoundaryChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+func containsTokenBoundary(haystack, tok string) bool {
+	if tok == "" || len(haystack) < len(tok) {
+		return false
+	}
+	start := 0
+	for {
+		idx := strings.Index(haystack[start:], tok)
+		if idx < 0 {
+			return false
+		}
+		abs := start + idx
+		end := abs + len(tok)
+		leftOK := abs == 0 || !isTokenBoundaryChar(haystack[abs-1])
+		rightOK := end == len(haystack) || !isTokenBoundaryChar(haystack[end])
+		if leftOK && rightOK {
+			return true
+		}
+		start = abs + 1
+	}
 }
 
 func workloadMatchesOperatorTokens(meta metav1.ObjectMeta, containers []corev1.Container, tokens []string) bool {
@@ -259,7 +295,7 @@ func workloadMatchesOperatorTokens(meta metav1.ObjectMeta, containers []corev1.C
 	}
 	for _, tok := range tokens {
 		for _, h := range haystack {
-			if strings.Contains(h, tok) {
+			if containsTokenBoundary(h, tok) {
 				return true
 			}
 		}

@@ -21,6 +21,7 @@ import (
 	"context"
 	json "encoding/json/v2"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -129,29 +130,25 @@ func NewStatefulQuorumGate(d *probefw.Deps) probefw.Check {
 
 func (st *statefulQuorumState) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
 	now := sc.Now
-	ctx = heal.WithModuleIfUnset(ctx, sc.Check.CheckName())
+	ctx = heal.WithModuleIfUnset(ctx, sc.Check.SpecName())
 
 	nodes, err := sc.Deps.AllNodes(ctx)
 	if err != nil {
-		sc.CarryAsInfra("node list error", fmt.Errorf("list nodes: %w", err))
-		return sc.Finish()
+		return st.failClosedOnCoreErr(ctx, sc, "node list error", "list_nodes", fmt.Errorf("list nodes: %w", err), now)
 	}
 	pods, err := sc.Deps.AllPods(ctx)
 	if err != nil {
-		sc.CarryAsInfra("pod list error", fmt.Errorf("list pods: %w", err))
-		return sc.Finish()
+		return st.failClosedOnCoreErr(ctx, sc, "pod list error", "list_pods", fmt.Errorf("list pods: %w", err), now)
 	}
 	stss, err := sc.Deps.AllStatefulSets(ctx)
 	if err != nil {
-		sc.CarryAsInfra("statefulset list error", fmt.Errorf("list statefulsets: %w", err))
-		return sc.Finish()
+		return st.failClosedOnCoreErr(ctx, sc, "statefulset list error", "list_statefulsets", fmt.Errorf("list statefulsets: %w", err), now)
 	}
 
 	nsLabels, nsAnnos := loadNamespacePolicies(ctx, sc.Deps)
 	installedCRDs, crdKnown, crdErr := loadInstalledCRDs(ctx, sc.Deps)
 	if crdErr != nil {
-		sc.CarryAsInfra("crd list error", fmt.Errorf("list crds: %w", crdErr))
-		return sc.Finish()
+		return st.failClosedOnCoreErr(ctx, sc, "crd list error", "list_crds", fmt.Errorf("list crds: %w", crdErr), now)
 	}
 
 	policyFilter := func(ns string, labels, annos map[string]string) bool {
@@ -267,12 +264,21 @@ func (st *statefulQuorumState) run(ctx context.Context, sc *probefw.SweepContext
 		unsafeReasons = append(unsafeReasons, detail)
 	}
 
-	// If a transient CRD list error occurred alongside no detected failures,
-	// fail closed for drain safety by preserving unsafe status if already unsafe.
-	if len(scanErrors) > 0 && len(unsafeReasons) == 0 && st.initialized && !st.clusterSafe {
-		unsafeReasons = slices.Clone(st.lastUnsafeReasons)
-		for _, r := range unsafeReasons {
+	// Fail closed whenever any engine scan failed so drains are never permitted
+	// while stateful quorum state is unverifiable.
+	if len(scanErrors) > 0 {
+		for _, serr := range scanErrors {
+			r := "scan_unverifiable: " + serr.Error()
+			unsafeReasons = append(unsafeReasons, r)
 			sc.Report.Find(r)
+		}
+		if st.initialized && !st.clusterSafe {
+			for _, r := range st.lastUnsafeReasons {
+				if !slices.Contains(unsafeReasons, r) {
+					unsafeReasons = append(unsafeReasons, r)
+					sc.Report.Find(r)
+				}
+			}
 		}
 	}
 
@@ -295,6 +301,35 @@ func (st *statefulQuorumState) run(ctx context.Context, sc *probefw.SweepContext
 	updateAdvisoryQuorumConfigMap(ctx, sc, effectiveSafe, effectiveReasons, len(statuses), now)
 
 	return sc.Finish()
+}
+
+func (st *statefulQuorumState) failClosedOnCoreErr(
+	ctx context.Context,
+	sc *probefw.SweepContext,
+	carryMsg, reason string,
+	err error,
+	now time.Time,
+) probefw.Result {
+	reasons := []string{"scan_unverifiable: " + reason + ": " + err.Error()}
+	if st.initialized && !st.clusterSafe {
+		for _, r := range st.lastUnsafeReasons {
+			if !slices.Contains(reasons, r) {
+				reasons = append(reasons, r)
+			}
+		}
+	}
+	st.initialized = true
+	st.clusterSafe = false
+	if st.unsafeSince.IsZero() {
+		st.unsafeSince = now
+	}
+	st.cleanSince = time.Time{}
+	st.lastUnsafeReasons = slices.Clone(reasons)
+
+	clusterStatefulDrainSafeGauge.Set(0)
+	heal.SetStatefulDrainSafe(ctx, sc.Deps.Policy, false, reasons, now)
+	updateAdvisoryQuorumConfigMap(ctx, sc, false, reasons, len(sc.Check.Emitted().Last()), now)
+	return sc.CarryInfraFinish(carryMsg, err)
 }
 
 func (st *statefulQuorumState) updateHysteresis(
@@ -357,7 +392,7 @@ func escalateStaleStatefulVeto(ctx context.Context, sc *probefw.SweepContext, re
 		summary = summary[:509] + "..."
 	}
 	heal.ResolvePolicy(ctx, sc.Deps.Policy).Escalate(ctx, heal.EscalationEvent{
-		SourceModule:      sc.Check.CheckName(),
+		SourceModule:      sc.Check.SpecName(),
 		Severity:          "critical",
 		GuardrailReason:   "stateful_quorum_veto_stale",
 		TargetKind:        "Cluster",
@@ -464,12 +499,16 @@ func evalEtcdQuorum(
 		if !include("kube-system", n.Labels, n.Annotations) {
 			continue
 		}
-		cond := kube.NodeCondition(n, corev1.NodeConditionType(nodecond.EtcdQuorumDegraded))
-		safe := cond == nil || cond.Status != corev1.ConditionTrue
-		reason := ""
-		if !safe {
-			reason = "EtcdQuorumDegraded"
+		var nodeReasons []string
+		if !kube.NodeReady(n) {
+			nodeReasons = append(nodeReasons, "cp_node_not_ready")
 		}
+		cond := kube.NodeCondition(n, corev1.NodeConditionType(nodecond.EtcdQuorumDegraded))
+		if cond != nil && cond.Status == corev1.ConditionTrue {
+			nodeReasons = append(nodeReasons, "EtcdQuorumDegraded")
+		}
+		safe := len(nodeReasons) == 0
+		reason := strings.Join(nodeReasons, "+")
 		out = append(out, statefulClusterStatus{
 			engine:    "etcd",
 			namespace: "kube-system",
@@ -496,9 +535,12 @@ func evalCNPGQuorum(
 	}
 
 	activeBackupByCluster := map[string]string{}
+	var backupErr error
 	if hasCRD(k8smeta.GVRCNPGBackup) {
 		backups, berr := listEngineCRs(ctx, d, k8smeta.GVRCNPGBackup)
-		if berr == nil {
+		if berr != nil {
+			backupErr = berr
+		} else {
 			for i := range backups {
 				b := &backups[i]
 				if b.GetDeletionTimestamp() != nil {
@@ -539,8 +581,13 @@ func evalCNPGQuorum(
 		var reasons []string
 		instances, iok := k8smeta.NestedNumber(cr.Object, "status", "instances")
 		ready, rok := k8smeta.NestedNumber(cr.Object, "status", "readyInstances")
-		if iok && rok && instances > 0 && ready < instances {
-			reasons = append(reasons, fmt.Sprintf("under_replicated(%d/%d)", ready, instances))
+		if iok && instances > 0 {
+			if !rok {
+				ready = 0
+			}
+			if ready < instances {
+				reasons = append(reasons, fmt.Sprintf("under_replicated(%d/%d)", ready, instances))
+			}
 		}
 		phase, _ := k8smeta.NestedString(cr.Object, "status", "phase")
 		phaseNorm := strings.ToLower(strings.TrimSpace(phase))
@@ -563,7 +610,7 @@ func evalCNPGQuorum(
 			reason:    strings.Join(reasons, "+"),
 		})
 	}
-	return out, nil
+	return out, backupErr
 }
 
 var perconaEngineNames = map[schema.GroupVersionResource]string{
@@ -628,15 +675,19 @@ func evalPerconaQuorum(
 }
 
 func perconaReadyCounts(cr *unstructured.Unstructured) (ready, size int64, ok bool) {
-	if r, rok := k8smeta.NestedNumber(cr.Object, "status", "ready"); rok {
-		if s, sok := k8smeta.NestedNumber(cr.Object, "status", "size"); sok {
-			return r, s, true
+	if s, sok := k8smeta.NestedNumber(cr.Object, "status", "size"); sok && s > 0 {
+		r, rok := k8smeta.NestedNumber(cr.Object, "status", "ready")
+		if !rok {
+			r = 0
 		}
+		return r, s, true
 	}
-	if r, rok := k8smeta.NestedNumber(cr.Object, "status", "postgres", "ready"); rok {
-		if s, sok := k8smeta.NestedNumber(cr.Object, "status", "postgres", "size"); sok {
-			return r, s, true
+	if s, sok := k8smeta.NestedNumber(cr.Object, "status", "postgres", "size"); sok && s > 0 {
+		r, rok := k8smeta.NestedNumber(cr.Object, "status", "postgres", "ready")
+		if !rok {
+			r = 0
 		}
+		return r, s, true
 	}
 	return 0, 0, false
 }
@@ -673,15 +724,20 @@ func evalScyllaQuorum(
 			reasons = append(reasons, "Progressing=True")
 		}
 		if racksRaw, ok := k8smeta.NestedMap(cr.Object, "status", "racks"); ok {
-			for rackName, raw := range racksRaw {
-				m, mok := raw.(map[string]any)
+			for _, rackName := range slices.Sorted(maps.Keys(racksRaw)) {
+				m, mok := racksRaw[rackName].(map[string]any)
 				if !mok {
 					continue
 				}
 				members, mok := k8smeta.NestedNumber(m, "members")
 				ready, rok := k8smeta.NestedNumber(m, "readyMembers")
-				if mok && rok && members > 0 && ready < members {
-					reasons = append(reasons, fmt.Sprintf("rack_%s(%d/%d)", rackName, ready, members))
+				if mok && members > 0 {
+					if !rok {
+						ready = 0
+					}
+					if ready < members {
+						reasons = append(reasons, fmt.Sprintf("rack_%s(%d/%d)", rackName, ready, members))
+					}
 				}
 				if replacing, ok := k8smeta.NestedNumber(m, "replacingMembers"); ok && replacing > 0 {
 					reasons = append(reasons, fmt.Sprintf("rack_%s_replacing(%d)", rackName, replacing))
@@ -694,10 +750,19 @@ func evalScyllaQuorum(
 					continue
 				}
 				rackName, _ := k8smeta.NestedString(m, "name")
+				rLabel := cmp.Or(rackName, "rack")
 				members, mok := k8smeta.NestedNumber(m, "members")
 				ready, rok := k8smeta.NestedNumber(m, "readyMembers")
-				if mok && rok && members > 0 && ready < members {
-					reasons = append(reasons, fmt.Sprintf("rack_%s(%d/%d)", cmp.Or(rackName, "rack"), ready, members))
+				if mok && members > 0 {
+					if !rok {
+						ready = 0
+					}
+					if ready < members {
+						reasons = append(reasons, fmt.Sprintf("rack_%s(%d/%d)", rLabel, ready, members))
+					}
+				}
+				if replacing, ok := k8smeta.NestedNumber(m, "replacingMembers"); ok && replacing > 0 {
+					reasons = append(reasons, fmt.Sprintf("rack_%s_replacing(%d)", rLabel, replacing))
 				}
 			}
 		}
