@@ -630,9 +630,9 @@ func (p *apiObjectSprawlReportGCCheck) probeOpenAPIV3Budget(ctx context.Context)
 		return openAPIV3ProbeOutcome{}
 	}
 	timeout := cmp.Or(p.openAPIV3ProbeTimeout, kineOpenAPIV3ProbeTimeout)
+	t0 := time.Now()
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	t0 := time.Now()
 	raw, err := rc.Get().AbsPath("/openapi/v3").DoRaw(probeCtx)
 	if err == nil {
 		return openAPIV3ProbeOutcome{
@@ -644,7 +644,7 @@ func (p *apiObjectSprawlReportGCCheck) probeOpenAPIV3Budget(ctx context.Context)
 	}
 	if (errors.Is(err, context.DeadlineExceeded) || probeCtx.Err() == context.DeadlineExceeded) && ctx.Err() == nil {
 		return openAPIV3ProbeOutcome{
-			latency:    time.Since(t0),
+			latency:    max(time.Since(t0), timeout),
 			hasLatency: true,
 		}
 	}
