@@ -9,12 +9,12 @@ import (
 // allConditionNames enumerates every exported condition constant BY
 // IDENTIFIER — a renamed or deleted constant breaks this file's
 // compilation instead of silently drifting out of the test's reach.
-// 91 latch-backed + 7 non-heartbeat-owned (4 kubelet/permanent +
+// 95 latch-backed + 7 non-heartbeat-owned (4 kubelet/permanent +
 // ReadonlyFilesystem + LocalRemediationInProgress +
-// SpotTerminationPending) = 98. The constant must be enumerated here
+// SpotTerminationPending) = 102. The constant must be enumerated here
 // or it silently escapes every coverage assertion below.
 var allConditionNames = []string{
-	// Latch-backed (91).
+	// Latch-backed (95).
 	NodeOverloaded, WatchdogStale,
 	CiliumAgentDown, CiliumInitStuck,
 	KubeletRuntimeStall, DNSFallbackActive, DNSResolvStale,
@@ -65,6 +65,10 @@ var allConditionNames = []string{
 	WorkloadIdentityProxyDegraded,
 	CondDaemonFDPressure,
 	GPURowRemapPending,
+	NetworkMountStale,
+	KubeletCheckpointMismatch,
+	CNIDataplaneConflict,
+	XFSFragmentationPressure,
 	// Monitor- and kubelet-owned (6) — HostNetworkProblems sits here
 	// by declaration block but IS heartbeat-managed now that the
 	// kernelfail NIC-health guard latches it (see notHeartbeatManaged).
@@ -107,8 +111,8 @@ var legacyControllerSpellings = []string{
 }
 
 func TestConstantsNonEmptyAndUnique(t *testing.T) {
-	if len(allConditionNames) != 98 {
-		t.Fatalf("allConditionNames = %d entries, want 98 (91 latch-backed + 7 non-heartbeat-owned)",
+	if len(allConditionNames) != 102 {
+		t.Fatalf("allConditionNames = %d entries, want 102 (95 latch-backed + 7 non-heartbeat-owned)",
 			len(allConditionNames))
 	}
 	seen := make(map[string]bool, len(allConditionNames))
@@ -289,6 +293,12 @@ var conditionClasses = map[string]conditionClass{
 	// Phase 3 self-healing classification: GPURowRemapPending gates
 	// descheduler storms without triggering 2m hang precordon.
 	GPURowRemapPending: {stormGate: true},
+	// Wave 4-6 self-healing classifications: heartbeat-swept by the controller
+	// node-condition-sweeper (dedicated checks handle reaction fuses/evictions).
+	NetworkMountStale:         {},
+	KubeletCheckpointMismatch: {},
+	CNIDataplaneConflict:      {},
+	XFSFragmentationPressure:  {},
 }
 
 // TestAllConditionsExplicitlyClassified replaces the old
@@ -438,8 +448,8 @@ func TestHeartbeatSweptCoversLatchBackedExactly(t *testing.T) {
 			t.Errorf("HeartbeatSweptNames must contain latch-backed condition %q", name)
 		}
 	}
-	if latchBacked != 91 {
-		t.Fatalf("latch-backed constants enumerated = %d, want 91", latchBacked)
+	if latchBacked != 95 {
+		t.Fatalf("latch-backed constants enumerated = %d, want 95", latchBacked)
 	}
 }
 
@@ -702,8 +712,8 @@ func TestSpotTerminationPendingAndWave13AContract(t *testing.T) {
 	if !reflect.DeepEqual(StorageFabricPreCordonNames, []string{StorageFabricDegraded}) {
 		t.Fatalf("StorageFabricPreCordonNames = %v, want [%s]", StorageFabricPreCordonNames, StorageFabricDegraded)
 	}
-	if len(HeartbeatSweptNames) != 92 {
-		t.Fatalf("len(HeartbeatSweptNames) = %d, want 92", len(HeartbeatSweptNames))
+	if len(HeartbeatSweptNames) != 96 {
+		t.Fatalf("len(HeartbeatSweptNames) = %d, want 96", len(HeartbeatSweptNames))
 	}
 	if CondDaemonFDPressure != "DaemonFDPressure" {
 		t.Fatalf("CondDaemonFDPressure = %q, want DaemonFDPressure", CondDaemonFDPressure)

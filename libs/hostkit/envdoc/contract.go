@@ -180,24 +180,35 @@ func (s *fileScan) scanContractDupDecls(f *ast.File) {
 		if !ok || gen.Tok != token.CONST {
 			continue
 		}
+		var vals []ast.Expr
 		for _, spec := range gen.Specs {
 			vs, ok := spec.(*ast.ValueSpec)
 			if !ok {
 				continue
 			}
-			for i, v := range vs.Values {
-				lit, ok := v.(*ast.BasicLit)
-				if !ok || lit.Kind != token.STRING {
+			if len(vs.Values) > 0 {
+				vals = vs.Values
+			}
+			for i, n := range vs.Names {
+				if i >= len(vals) {
 					continue
 				}
-				if val, err := strconv.Unquote(lit.Value); err == nil && s.contractRE.MatchString(val) {
-					who := "const"
-					if i < len(vs.Names) {
-						who = vs.Names[i].Name
+				var val string
+				var resolved bool
+				if n.Name != "_" {
+					val, resolved = s.consts[n.Name]
+				}
+				if !resolved {
+					if lit, ok := vals[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						if u, err := strconv.Unquote(lit.Value); err == nil {
+							val, resolved = u, true
+						}
 					}
+				}
+				if resolved && s.contractRE.MatchString(val) {
 					s.res.DupDecls = append(s.res.DupDecls,
-						fmt.Sprintf("%s (%s)", s.site(s.fset, lit.Pos()), who))
-					s.addPackageRef(s.pkgDir, val, lit.Pos())
+						fmt.Sprintf("%s (%s)", s.site(s.fset, n.Pos()), n.Name))
+					s.addPackageRef(s.pkgDir, val, n.Pos())
 				}
 			}
 		}

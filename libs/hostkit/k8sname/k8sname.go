@@ -174,10 +174,7 @@ func TruncateLabelWithSuffix(name, suffix string, maxLen int) string {
 	return truncateCleanLabelWithHash(cleanName, name, avail) + "-" + suf
 }
 
-// SanitizeSubdomain converts s into a lowercase DNS-1123 subdomain, sanitizing
-// each dot-separated segment and capping any overlong segment to MaxLabelLen
-// via DNSLabelWithHash. Falls back to fallback (or "item") if empty.
-func SanitizeSubdomain(s, fallback string) string {
+func sanitizeSubdomainRaw(s string) string {
 	var labels []string
 	for raw := range strings.SplitSeq(s, ".") {
 		clean := sanitizeLabelRaw(raw)
@@ -189,10 +186,20 @@ func SanitizeSubdomain(s, fallback string) string {
 		}
 		labels = append(labels, clean)
 	}
-	if len(labels) == 0 {
-		return SanitizeLabel(fallback, defaultFallback)
-	}
 	return strings.Join(labels, ".")
+}
+
+// SanitizeSubdomain converts s into a lowercase DNS-1123 subdomain, sanitizing
+// each dot-separated segment and capping any overlong segment to MaxLabelLen
+// via DNSLabelWithHash. Falls back to fallback (or "item") if empty.
+func SanitizeSubdomain(s, fallback string) string {
+	if out := sanitizeSubdomainRaw(s); out != "" {
+		return out
+	}
+	if out := sanitizeSubdomainRaw(fallback); out != "" {
+		return out
+	}
+	return defaultFallback
 }
 
 // TruncateSubdomain sanitizes name to a valid DNS-1123 subdomain bounded to

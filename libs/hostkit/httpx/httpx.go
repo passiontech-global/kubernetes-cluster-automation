@@ -421,20 +421,26 @@ func stripURLError(err error, depth int) error {
 	if u, ok := err.(interface{ Unwrap() error }); ok {
 		inner := u.Unwrap()
 		if inner != nil {
-			stripped := stripURLError(inner, depth+1)
 			var check *url.Error
-			if errors.As(err, &check) {
-				// Defensive: if err itself matched *url.Error via custom As(), fall through below.
+			if !errors.As(err, &check) {
+				return err
+			}
+			if errors.As(inner, &check) {
+				stripped := stripURLError(inner, depth+1)
 				if !errors.As(stripped, &check) {
 					msg := err.Error()
-					if innerMsg := inner.Error(); innerMsg != "" {
+					innerMsg := inner.Error()
+					if innerMsg != stripped.Error() && (innerMsg == "" || !strings.Contains(msg, innerMsg)) {
+						return stripped
+					}
+					if innerMsg != "" {
 						msg = strings.ReplaceAll(msg, innerMsg, stripped.Error())
 					}
 					return &strippedURLError{msg: msg, err: stripped}
 				}
-			} else {
-				return err
 			}
+			// Fall through when err itself matched *url.Error via custom As()
+			// or when stripped still matched *url.Error.
 		}
 	}
 	if u, ok := err.(interface{ Unwrap() []error }); ok {

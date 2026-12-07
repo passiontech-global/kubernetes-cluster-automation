@@ -19,6 +19,8 @@ import (
 const DefaultDatahubAPIURL = "https://thuemaychu.vn/api/v1"
 
 var tmcStatusOff = map[string]bool{
+	"0":          true,
+	"false":      true,
 	"stopped":    true,
 	"stop":       true,
 	"off":        true,
@@ -29,6 +31,8 @@ var tmcStatusOff = map[string]bool{
 }
 
 var tmcStatusOn = map[string]bool{
+	"1":       true,
+	"true":    true,
 	"running": true,
 	"started": true,
 	"start":   true,
@@ -163,6 +167,9 @@ func isLastTMCPage(decoded any, page int) bool {
 func (c *DatahubClient) listServicesRaw(ctx context.Context) ([]map[string]any, error) {
 	var all []map[string]any
 	for page := 1; ; page++ {
+		if page > maxPaginationPages {
+			return nil, fmt.Errorf("datahub pagination exceeded %d pages", maxPaginationPages)
+		}
 		decoded, err := c.get(ctx, fmt.Sprintf("/portal/vps/services?page=%d", page))
 		if err != nil {
 			return nil, err
@@ -239,67 +246,65 @@ func classifyTMCStatusStr(s string) PowerState {
 	}
 }
 
-func tmcPowerState(svc map[string]any) PowerState {
-	for _, key := range []string{"power_state", "powerStatus"} {
-		if v := svc[key]; v != nil {
-			if s := strings.ToLower(strings.TrimSpace(AnyToString(v))); s != "" {
-				return classifyTMCStatusStr(s)
-			}
-		}
+func classifyTMCPowerValue(v any) (PowerState, bool) {
+	if v == nil {
+		return PowerUnknown, false
 	}
-	if st, exists := svc["status"]; exists && st != nil {
-		switch t := st.(type) {
-		case bool:
-			if t {
-				return PowerOn
-			}
-			return PowerOff
-		case float64:
-			switch t {
-			case 0:
-				return PowerOff
-			case 1:
-				return PowerOn
-			default:
-				return PowerUnknown
-			}
-		case int:
-			switch t {
-			case 0:
-				return PowerOff
-			case 1:
-				return PowerOn
-			default:
-				return PowerUnknown
-			}
-		case int64:
-			switch t {
-			case 0:
-				return PowerOff
-			case 1:
-				return PowerOn
-			default:
-				return PowerUnknown
-			}
+	switch t := v.(type) {
+	case bool:
+		if t {
+			return PowerOn, true
+		}
+		return PowerOff, true
+	case float64:
+		switch t {
+		case 0:
+			return PowerOff, true
+		case 1:
+			return PowerOn, true
 		default:
-			if s := strings.ToLower(strings.TrimSpace(AnyToString(t))); s != "" {
-				return classifyTMCStatusStr(s)
-			}
+			return PowerUnknown, true
 		}
+	case int:
+		switch t {
+		case 0:
+			return PowerOff, true
+		case 1:
+			return PowerOn, true
+		default:
+			return PowerUnknown, true
+		}
+	case int64:
+		switch t {
+		case 0:
+			return PowerOff, true
+		case 1:
+			return PowerOn, true
+		default:
+			return PowerUnknown, true
+		}
+	default:
+		if s := strings.ToLower(strings.TrimSpace(AnyToString(t))); s != "" {
+			return classifyTMCStatusStr(s), true
+		}
+		return PowerUnknown, false
 	}
-	for _, key := range []string{"state", "power_status", "powerState"} {
-		if v := svc[key]; v != nil {
-			if s := strings.ToLower(strings.TrimSpace(AnyToString(v))); s != "" {
-				return classifyTMCStatusStr(s)
-			}
+}
+
+func tmcPowerState(svc map[string]any) PowerState {
+	// Explicit power-state keys take precedence over billing/service status/state
+	// (e.g. WHMCS/TMC billing status=1/"active" while power_status="stopped").
+	for _, key := range []string{"power_state", "powerStatus", "power_status", "powerState", "status", "state"} {
+		if st, ok := classifyTMCPowerValue(svc[key]); ok {
+			return st
 		}
 	}
 	return PowerUnknown
 }
 
 // TMCIsOff reports whether TMC service status fields explicitly indicate an OFF
-// state across power_state, powerStatus, status, state, power_status, and
-// powerState, falling through empty values and returning false for ON or
+// state across power_state, powerStatus, power_status, powerState, status, and
+// state, falling through empty values and returning false for ON or
 // unknown/transitional states.
 func TMCIsOff(svc map[string]any) bool {
 	return tmcPowerState(svc) == PowerOff

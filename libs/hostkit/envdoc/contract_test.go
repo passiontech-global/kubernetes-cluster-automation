@@ -172,3 +172,30 @@ var _ = EnvFoo
 	}
 	_ = os.RemoveAll(root)
 }
+
+func TestScanTreeDupDeclsCatchesConcatParensAndRepeatedRows(t *testing.T) {
+	const contractImport = "example.com/app/internal/envnames"
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "internal", "envnames", "envnames.go"), `package envnames
+const EnvFoo = "NODE_HOST_AGENT_FOO"
+`)
+	writeFile(t, filepath.Join(root, "internal", "other", "other.go"), `package other
+const (
+	dupConcat = "NODE_HOST_AGENT_" + "CONCAT"
+	dupRepeat
+	dupParen = ("NODE_HOST_AGENT_PAREN")
+)
+`)
+	res, err := ScanTree(Options{
+		Root:               root,
+		ContractDir:        filepath.Join("internal", "envnames"),
+		ContractImportPath: contractImport,
+		ContractPrefix:     "NODE_HOST_AGENT_",
+	})
+	if err != nil {
+		t.Fatalf("ScanTree: %v", err)
+	}
+	if len(res.DupDecls) != 3 {
+		t.Fatalf("DupDecls = %v (count=%d), want 3 (dupConcat, dupRepeat, dupParen)", res.DupDecls, len(res.DupDecls))
+	}
+}

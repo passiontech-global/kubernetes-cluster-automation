@@ -578,6 +578,22 @@ func TestTimeoutNonPositiveDisabled(t *testing.T) {
 	}
 }
 
+type customURLErrorAsWrapper struct {
+	msg   string
+	inner error
+	ue    *url.Error
+}
+
+func (e *customURLErrorAsWrapper) Error() string { return e.msg }
+func (e *customURLErrorAsWrapper) Unwrap() error { return e.inner }
+func (e *customURLErrorAsWrapper) As(target any) bool {
+	if p, ok := target.(**url.Error); ok && e.ue != nil {
+		*p = e.ue
+		return true
+	}
+	return false
+}
+
 func TestStripURLError(t *testing.T) {
 	if StripURLError(nil) != nil {
 		t.Fatal("StripURLError(nil) != nil")
@@ -661,6 +677,33 @@ func TestStripURLError(t *testing.T) {
 	}
 	if gotNestedNil := StripURLError(nestedNil); gotNestedNil == nil || strings.Contains(gotNestedNil.Error(), "secret") {
 		t.Fatalf("StripURLError(nestedNil) = %v", gotNestedNil)
+	}
+
+	// HK-3: custom Unwrap() + As(*url.Error) wrapper must not leak URL credentials.
+	customAs := &customURLErrorAsWrapper{
+		msg:   `outer Get "https://user:supersecret@atc.internal/bot123": dial failed`,
+		inner: inner,
+		ue:    &url.Error{Op: "Get", URL: "https://user:supersecret@atc.internal/bot123", Err: inner},
+	}
+	gotCustomAs := StripURLError(customAs)
+	if !errors.Is(gotCustomAs, inner) {
+		t.Fatalf("StripURLError(customAs) lost inner: %v", gotCustomAs)
+	}
+	if errors.As(gotCustomAs, &leakedUE) {
+		t.Fatalf("StripURLError(customAs) retained *url.Error: %v", leakedUE)
+	}
+	if strings.Contains(gotCustomAs.Error(), "supersecret") || strings.Contains(gotCustomAs.Error(), "atc.internal") {
+		t.Fatalf("StripURLError(customAs) leaked credentials: %v", gotCustomAs)
+	}
+
+	// Wrapper formatting inner *url.Error without embedding inner.Error() verbatim must fail closed.
+	customFmt := &customURLErrorAsWrapper{
+		msg:   `reformatted failure for https://user:supersecret@atc.internal/`,
+		inner: uerr,
+	}
+	gotCustomFmt := StripURLError(customFmt)
+	if strings.Contains(gotCustomFmt.Error(), "supersecret") || strings.Contains(gotCustomFmt.Error(), "atc.internal") {
+		t.Fatalf("StripURLError(customFmt) leaked credentials: %v", gotCustomFmt)
 	}
 }
 

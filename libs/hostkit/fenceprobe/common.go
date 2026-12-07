@@ -12,15 +12,17 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
@@ -32,6 +34,8 @@ const (
 	// DefaultMaxBodyBytes caps decoded provider API response bodies (4 MiB).
 	DefaultMaxBodyBytes int64 = 4 << 20
 	maxDrainBytes       int64 = 64 << 10
+	maxPaginationPages        = 1000
+	maxErrBodyBytes           = 512
 )
 
 // PowerState represents an instance's observed power state ("on", "off", or "unknown").
@@ -91,13 +95,28 @@ func IsDigits(s string) bool {
 }
 
 // ToIntAny converts common JSON numeric/string representations into an int.
+// Non-finite, non-integral, or out-of-range float64 values are rejected.
 func ToIntAny(v any) (int, bool) {
 	switch t := v.(type) {
 	case float64:
-		return int(t), true
+		const (
+			minI64Float = -0x1p63
+			maxI64Bound = 0x1p63
+		)
+		if math.IsNaN(t) || math.IsInf(t, 0) || math.Trunc(t) != t || t < minI64Float || t >= maxI64Bound {
+			return 0, false
+		}
+		i64 := int64(t)
+		if i64 < math.MinInt || i64 > math.MaxInt {
+			return 0, false
+		}
+		return int(i64), true
 	case int:
 		return t, true
 	case int64:
+		if t < math.MinInt || t > math.MaxInt {
+			return 0, false
+		}
 		return int(t), true
 	case string:
 		n, err := strconv.Atoi(strings.TrimSpace(t))
@@ -108,7 +127,8 @@ func ToIntAny(v any) (int, bool) {
 }
 
 // AnyToString converts arbitrary decoded JSON values to their string form
-// (returning "" for nil).
+// (returning "" for nil). Integral finite float64 values format without a
+// decimal point; fractional or non-finite floats preserve their full value.
 func AnyToString(v any) string {
 	switch t := v.(type) {
 	case nil:
@@ -116,7 +136,14 @@ func AnyToString(v any) string {
 	case string:
 		return t
 	case float64:
-		return strconv.FormatInt(int64(t), 10)
+		const (
+			minI64Float = -0x1p63
+			maxI64Bound = 0x1p63
+		)
+		if !math.IsNaN(t) && !math.IsInf(t, 0) && math.Trunc(t) == t && t >= minI64Float && t < maxI64Bound {
+			return strconv.FormatInt(int64(t), 10)
+		}
+		return strconv.FormatFloat(t, 'g', -1, 64)
 	case int:
 		return strconv.Itoa(t)
 	case int64:
@@ -248,21 +275,34 @@ func doReadBounded(client *http.Client, req *http.Request, maxBodyBytes int64, i
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		if includeErrBody {
-			return resp.StatusCode, nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+			return resp.StatusCode, nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncateErrBody(raw))
 		}
 		return resp.StatusCode, nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	return resp.StatusCode, raw, nil
 }
 
+func truncateErrBody(raw []byte) string {
+	s := strings.TrimSpace(string(raw))
+	if len(s) <= maxErrBodyBytes {
+		return s
+	}
+	n := maxErrBodyBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "..."
+}
+
 func parseHTTPURL(raw, fieldName string) (*url.URL, string, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return nil, "", fmt.Errorf("fenceprobe: invalid %s %q: %w", fieldName, raw, err)
+		return nil, "", fmt.Errorf("fenceprobe: invalid %s: %w", fieldName, httpx.StripURLError(err))
 	}
-	if u.Scheme == "" || u.Host == "" {
-		return nil, "", fmt.Errorf("fenceprobe: invalid %s %q: scheme and host required", fieldName, raw)
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Host == "" {
+		return nil, "", fmt.Errorf("fenceprobe: invalid %s %q: http/https scheme and host required", fieldName, u.Redacted())
 	}
 	return u, trimmed, nil
 }

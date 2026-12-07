@@ -130,4 +130,15 @@ func TestTruncateSubdomainAndEventName(t *testing.T) {
 	if IsValidDNS1123Subdomain("a..b") || IsValidDNS1123Subdomain("a.-b") || IsValidDNS1123Subdomain(strings.Repeat("a", 64)) {
 		t.Fatal("IsValidDNS1123Subdomain accepted invalid input")
 	}
+
+	// HK-6: SanitizeSubdomain fallback preserves dots and caps each label at 63 bytes.
+	if got := SanitizeSubdomain("", "My.Fallback_Sub"); got != "my.fallback-sub" {
+		t.Fatalf("SanitizeSubdomain fallback dots = %q, want my.fallback-sub", got)
+	}
+	if got := SanitizeSubdomain("!!!", strings.Repeat("a", 70)); !IsValidDNS1123Subdomain(got) {
+		t.Fatalf("SanitizeSubdomain overlong fallback invalid: %q (len=%d)", got, len(got))
+	}
+	if got := SanitizeSubdomain("...", "..."); got != "item" {
+		t.Fatalf("SanitizeSubdomain empty+empty = %q, want item", got)
+	}
 }

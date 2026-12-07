@@ -5,7 +5,7 @@ package fenceprobe
 
 import (
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
@@ -164,7 +164,7 @@ func (c *ContaboClient) fetchToken(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("token request HTTP %d: %w", resp.StatusCode, httpx.ErrBodyTooLarge)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("token request HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return "", fmt.Errorf("token request HTTP %d: %s", resp.StatusCode, truncateErrBody(body))
 	}
 	var tok struct {
 		AccessToken string `json:"access_token"`
@@ -219,15 +219,20 @@ func (c *ContaboClient) CheckAuth(ctx context.Context) error {
 func (c *ContaboClient) listInstancesRaw(ctx context.Context) ([]map[string]any, error) {
 	var all []map[string]any
 	for page := 1; ; page++ {
+		if page > maxPaginationPages {
+			return nil, fmt.Errorf("contabo pagination exceeded %d pages", maxPaginationPages)
+		}
 		res, err := c.get(ctx, fmt.Sprintf("/compute/instances?page=%d&size=100", page))
 		if err != nil {
 			return nil, err
 		}
-		if data, ok := res["data"].([]any); ok {
-			for _, item := range data {
-				if m, ok := item.(map[string]any); ok {
-					all = append(all, m)
-				}
+		data, _ := res["data"].([]any)
+		if len(data) == 0 {
+			return all, nil
+		}
+		for _, item := range data {
+			if m, ok := item.(map[string]any); ok {
+				all = append(all, m)
 			}
 		}
 		totalPages := page
