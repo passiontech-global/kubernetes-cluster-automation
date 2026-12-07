@@ -4,6 +4,8 @@
 // breakers from Tier1 core checks and Tier2 posture/audit checks.
 package probefw
 
+import "maps"
+
 // ShedTier classifies a cluster-health check's priority during apiserver
 // throttling or latency spikes.
 type ShedTier uint8
@@ -42,31 +44,30 @@ type ShedTierProvider interface {
 
 var defaultCheckShedTiers = map[string]ShedTier{
 	// Tier0Emergency — breakers, control-plane/DNS/hang guards: NEVER shed.
-	"apf-selfheal-shield":             Tier0Emergency,
-	"apf-quarantine-breaker":          Tier0Emergency,
-	"admission-webhook-guard":         Tier0Emergency,
-	"apiserver-endpoint-guard":        Tier0Emergency,
-	"apiserver-write-storm-breaker":   Tier0Emergency,
-	"apiserver-relist-storm-breaker":  Tier0Emergency,
-	"apiserver-admission-token-guard": Tier0Emergency,
-	"apiserver-node-reachability":     Tier0Emergency,
-	"apiserver-audit-pipeline-guard":  Tier0Emergency,
-	"etcd-cluster-health-guard":       Tier0Emergency,
-	"dns-status-internal":             Tier0Emergency,
-	"coredns-upstream":                Tier0Emergency,
-	"coredns-forward-saturation":      Tier0Emergency,
-	"node-hang-precordon":             Tier0Emergency,
-	"zone-gray-failure-guard":         Tier0Emergency,
-	"cilium-datapath-map-guard":       Tier0Emergency,
-	"cilium-bpf-map-pressure":         Tier0Emergency,
-	"mesh-controlplane-watchdog":      Tier0Emergency,
-	"scheduler-watchdog":              Tier0Emergency,
-	"kcm-workqueue-watchdog":          Tier0Emergency,
-	"operator-workqueue-watchdog":     Tier0Emergency,
-	"controller-lease-guard":          Tier0Emergency,
-	"kube-proxy-sync-guard":           Tier0Emergency,
-	"fence-readiness-guard":           Tier0Emergency,
-	"image-pull-storm":                Tier0Emergency,
+	"apf-selfheal-shield":              Tier0Emergency,
+	"apf-quarantine-breaker":           Tier0Emergency,
+	"apiserver-write-storm-breaker":    Tier0Emergency,
+	"apiserver-relist-storm-breaker":   Tier0Emergency,
+	"apiserver-admission-token-guard":  Tier0Emergency,
+	"apiserver-node-reachability":      Tier0Emergency,
+	"apiserver-audit-pipeline-guard":   Tier0Emergency,
+	"etcd-cluster-health-guard":        Tier0Emergency,
+	"stateful-quorum-maintenance-gate": Tier0Emergency,
+	"dns-status-internal":              Tier0Emergency,
+	"coredns-upstream":                 Tier0Emergency,
+	"coredns-forward-saturation":       Tier0Emergency,
+	"node-hang-precordon":              Tier0Emergency,
+	"zone-gray-failure-guard":          Tier0Emergency,
+	"cilium-datapath-map-guard":        Tier0Emergency,
+	"cilium-bpf-map-pressure":          Tier0Emergency,
+	"mesh-controlplane-watchdog":       Tier0Emergency,
+	"scheduler-watchdog":               Tier0Emergency,
+	"kcm-workqueue-watchdog":           Tier0Emergency,
+	"operator-workqueue-watchdog":      Tier0Emergency,
+	"controller-lease-guard":           Tier0Emergency,
+	"kube-proxy-sync-guard":            Tier0Emergency,
+	"fence-readiness-guard":            Tier0Emergency,
+	"image-pull-storm":                 Tier0Emergency,
 
 	// Tier2Posture — heavy audits, posture checks, and drift scans: shed under API pressure.
 	"api-object-sprawl-report-gc":        Tier2Posture,
@@ -96,8 +97,10 @@ var defaultCheckShedTiers = map[string]ShedTier{
 	"service-traffic-policy-guard":       Tier2Posture,
 	"service-endpoints-hygiene-guard":    Tier2Posture,
 	"service-cidr-exhaustion-guard":      Tier2Posture,
-	"cilium-identity-auditor":            Tier2Posture,
 	"cilium-policy-bgp-guard":            Tier2Posture,
+	"bgp-selector-posture-guard":         Tier2Posture,
+	"runtime-security-drift-guard":       Tier2Posture,
+	"flux-suspend-watchdog":              Tier2Posture,
 	"multicluster-mesh-trust-guard":      Tier2Posture,
 	"workload-connection-skew-guard":     Tier2Posture,
 	"k8s-upgrade-gang-guard":             Tier2Posture,
@@ -127,6 +130,12 @@ var defaultCheckShedTiers = map[string]ShedTier{
 	"apiserver-event-churn-guard":        Tier2Posture,
 	"kyverno-updaterequest-guard":        Tier2Posture,
 	"volsync-dr-rpo-guard":               Tier2Posture,
+}
+
+// DefaultCheckShedTiers returns a read-only copy of the default check-name ->
+// ShedTier classification table for contract verification.
+func DefaultCheckShedTiers() map[string]ShedTier {
+	return maps.Clone(defaultCheckShedTiers)
 }
 
 // DefaultShedTier returns the default ShedTier for checkName, defaulting

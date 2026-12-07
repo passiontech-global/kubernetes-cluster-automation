@@ -8,10 +8,14 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
@@ -147,5 +151,123 @@ func TestCorrelateFleetFaultsAllDomainsAndSweepMemoization(t *testing.T) {
 	}
 	if listCalls.Load() != 1 {
 		t.Fatalf("expected 1 memoized node list per sweep, got %d", listCalls.Load())
+	}
+}
+
+func TestCorrelateFleetFaultsNodeReporterFormatAndCiliumBGP(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+
+	// Cross-format regression: nodereporter's KernelHungTasks condition message
+	// persists wchan_class=remote_storage alongside the epoch timestamp.
+	rep := CorrelateFleetFaults([]corev1.Node{
+		makeCorrelatorWorker("w1", "az-a", true, corev1.NodeCondition{
+			Type:               corev1.NodeConditionType(nodecond.KernelHungTasks),
+			Status:             corev1.ConditionTrue,
+			Reason:             "KernelHungTasksDetected",
+			Message:            "watchdog state d-state-storm active since 1700000000 wchan_class=remote_storage",
+			LastHeartbeatTime:  metav1.NewTime(now.Add(-30 * time.Second)),
+			LastTransitionTime: metav1.NewTime(now.Add(-2 * time.Minute)),
+		}),
+		makeCorrelatorWorker("w2", "az-b", true, corev1.NodeCondition{
+			Type:               corev1.NodeConditionType(nodecond.KernelHungTasks),
+			Status:             corev1.ConditionTrue,
+			Reason:             "KernelHungTasksDetected",
+			Message:            "watchdog state d-state-storm active since 1700000000 wchan_class=local_disk",
+			LastHeartbeatTime:  metav1.NewTime(now.Add(-30 * time.Second)),
+			LastTransitionTime: metav1.NewTime(now.Add(-2 * time.Minute)),
+		}),
+	}, now)
+	if !rep.SharedStorageFault || !rep.StorageRemoteWchan {
+		t.Fatalf("expected SharedStorageFault and StorageRemoteWchan for nodereporter format, got %+v", rep)
+	}
+
+	// CiliumBGPNodeConfig peer-down state wired through Deps.FleetFaultCorrelator(ctx).
+	workers := []corev1.Node{
+		makeCorrelatorWorker("w1", "az-a", true),
+		makeCorrelatorWorker("w2", "az-a", true),
+		makeCorrelatorWorker("w3", "az-b", true),
+		makeCorrelatorWorker("w4", "az-b", true),
+	}
+	cs := fake.NewSimpleClientset(&workers[0], &workers[1], &workers[2], &workers[3])
+	scheme := runtime.NewScheme()
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+		k8smeta.GVRCiliumBGPNodeConfigV2:       "CiliumBGPNodeConfigList",
+		k8smeta.GVRCiliumBGPNodeConfigV2Alpha1: "CiliumBGPNodeConfigList",
+	},
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "cilium.io/v2",
+				"kind":       "CiliumBGPNodeConfig",
+				"metadata":   map[string]any{"name": "w1"},
+				"status": map[string]any{
+					"bgpInstances": []any{
+						map[string]any{
+							"localASN": int64(65001),
+							"peers": []any{
+								map[string]any{"peerAddress": "10.0.0.1", "sessionState": "active"},
+							},
+						},
+					},
+				},
+			},
+		},
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "cilium.io/v2",
+				"kind":       "CiliumBGPNodeConfig",
+				"metadata":   map[string]any{"name": "w2"},
+				"status": map[string]any{
+					"bgpInstances": []any{
+						map[string]any{
+							"localASN": int64(65001),
+							"peers": []any{
+								map[string]any{"peerAddress": "10.0.0.2", "sessionState": "connect"},
+							},
+						},
+					},
+				},
+			},
+		},
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "cilium.io/v2",
+				"kind":       "CiliumBGPNodeConfig",
+				"metadata":   map[string]any{"name": "w3"},
+				"status": map[string]any{
+					"bgpInstances": []any{
+						map[string]any{
+							"localASN": int64(65001),
+							"peers": []any{
+								map[string]any{"peerAddress": "10.0.0.3", "sessionState": "established"},
+							},
+						},
+					},
+				},
+			},
+		},
+	)
+	d := NewDeps("test", cs, dyn, nil, Config{})
+	d.Now = func() time.Time { return now }
+	sctx := WithSweepSnapshot(t.Context(), d)
+	bgpRep, err := d.FleetFaultCorrelator(sctx)
+	if err != nil {
+		t.Fatalf("FleetFaultCorrelator: %v", err)
+	}
+	if !bgpRep.SharedNetworkFault || len(bgpRep.NetworkWorkers) != 2 {
+		t.Fatalf("expected SharedNetworkFault across w1,w2 from CiliumBGPNodeConfig, got %+v", bgpRep)
+	}
+	if !bgpRep.HasZoneFault("az-a") || bgpRep.HasZoneFault("az-b") {
+		t.Fatalf("expected ZoneFault(az-a) from CiliumBGPNodeConfig, got %+v", bgpRep)
+	}
+
+	// Unregistered dynamic client (absent CRD) must be quietly ignored without error.
+	emptyDyn := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	dNoCRD := NewDeps("test", cs, emptyDyn, nil, Config{})
+	dNoCRD.Now = func() time.Time { return now }
+	noCRDRep, err := dNoCRD.FleetFaultCorrelator(WithSweepSnapshot(t.Context(), dNoCRD))
+	if err != nil || noCRDRep.SharedNetworkFault {
+		t.Fatalf("absent CiliumBGPNodeConfig CRD should be ignored cleanly, got (%+v, %v)", noCRDRep, err)
 	}
 }

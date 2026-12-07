@@ -13,7 +13,9 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
@@ -88,7 +90,7 @@ func (r FleetFaultReport) AnyCorrelatedFault() bool {
 }
 
 // FleetFaultCorrelator returns the memoized per-sweep FleetFaultReport computed
-// from AllNodes(ctx).
+// from AllNodes(ctx) and (best-effort) CiliumBGPNodeConfig peer-down states.
 func (d *Deps) FleetFaultCorrelator(ctx context.Context) (FleetFaultReport, error) {
 	if d == nil {
 		return FleetFaultReport{}, nil
@@ -102,17 +104,79 @@ func (d *Deps) FleetFaultCorrelator(ctx context.Context) (FleetFaultReport, erro
 		if nerr != nil {
 			return nil, nerr
 		}
+		var bgpDownNodes map[string]bool
+		if d.Dyn != nil {
+			if cfgs, _, berr := kube.ListFirstGVR(lctx, k8smeta.CiliumBGPNodeConfigGVRs, d.SafeAllUnstructured); berr == nil {
+				bgpDownNodes = bgpDownNodesFromCiliumConfigs(cfgs)
+			}
+		}
 		now := time.Now()
 		if d.Now != nil {
 			now = d.Now()
 		}
-		return CorrelateFleetFaults(nodes, now), nil
+		return CorrelateFleetFaultsWithBGP(nodes, bgpDownNodes, now), nil
 	})
 	if err != nil {
 		return FleetFaultReport{}, err
 	}
 	rep, _ := val.(FleetFaultReport)
 	return rep, nil
+}
+
+func bgpDownNodesFromCiliumConfigs(cfgs []unstructured.Unstructured) map[string]bool {
+	if len(cfgs) == 0 {
+		return nil
+	}
+	var down map[string]bool
+	mark := func(node string) {
+		if node == "" {
+			return
+		}
+		if down == nil {
+			down = make(map[string]bool)
+		}
+		down[node] = true
+	}
+	for i := range cfgs {
+		cfg := &cfgs[i]
+		node := cfg.GetName()
+		if node == "" {
+			continue
+		}
+		if cond, ok := k8smeta.ConditionOf(cfg.Object, CondBGPPeerDown); ok && strings.EqualFold(cond.Status, "True") {
+			mark(node)
+			continue
+		}
+		instances, ok := k8smeta.NestedSlice(cfg.Object, "status", "bgpInstances")
+		if !ok {
+			continue
+		}
+		for _, instRaw := range instances {
+			inst, ok := instRaw.(map[string]any)
+			if !ok {
+				continue
+			}
+			peers, ok := k8smeta.NestedSlice(inst, "peers")
+			if !ok {
+				continue
+			}
+			for _, peerRaw := range peers {
+				peerMap, ok := peerRaw.(map[string]any)
+				if !ok {
+					continue
+				}
+				sessionState, _ := k8smeta.NestedString(peerMap, "sessionState")
+				if !strings.EqualFold(sessionState, "established") {
+					mark(node)
+					break
+				}
+			}
+			if down[node] {
+				break
+			}
+		}
+	}
+	return down
 }
 
 func nodeTopologyZone(n *corev1.Node) string {
@@ -201,6 +265,13 @@ func isWorkerZoneDegraded(n *corev1.Node, now time.Time) bool {
 // CorrelateFleetFaults computes correlated fault domains across worker nodes
 // in nodes at now.
 func CorrelateFleetFaults(nodes []corev1.Node, now time.Time) FleetFaultReport {
+	return CorrelateFleetFaultsWithBGP(nodes, nil, now)
+}
+
+// CorrelateFleetFaultsWithBGP computes correlated fault domains across worker
+// nodes in nodes at now, incorporating externally observed BGP peer-down node
+// states (e.g., from CiliumBGPNodeConfig CR statuses).
+func CorrelateFleetFaultsWithBGP(nodes []corev1.Node, bgpDownNodes map[string]bool, now time.Time) FleetFaultReport {
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -247,6 +318,10 @@ func CorrelateFleetFaults(nodes []corev1.Node, now time.Time) FleetFaultReport {
 				netCondSet[string(ct)] = true
 			}
 		}
+		if bgpDownNodes[n.Name] {
+			netSeen[n.Name] = true
+			netCondSet[CondBGPPeerDown] = true
+		}
 
 		if z := nodeTopologyZone(n); z != "" {
 			b := zones[z]
@@ -255,7 +330,7 @@ func CorrelateFleetFaults(nodes []corev1.Node, now time.Time) FleetFaultReport {
 				zones[z] = b
 			}
 			b.total++
-			if isWorkerZoneDegraded(n, now) {
+			if bgpDownNodes[n.Name] || isWorkerZoneDegraded(n, now) {
 				b.degraded = append(b.degraded, n.Name)
 			}
 		}

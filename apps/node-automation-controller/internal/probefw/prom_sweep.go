@@ -182,11 +182,24 @@ func PromSweep(ctx context.Context, d *Deps, opts PromSweepOpts) PromSweepResult
 
 	var reqErrs []error
 	anySucceeded := false
+	reqCircuitOpen := false
+	anyOptSucceeded := false
+	anyOptCircuitOpen := false
+	optCount := 0
 	for i, q := range opts.Queries {
 		if q.Optional {
+			optCount++
+			if results[i].Err == nil {
+				anyOptSucceeded = true
+			} else if errors.Is(results[i].Err, errPromCircuitOpen) {
+				anyOptCircuitOpen = true
+			}
 			continue
 		}
 		if err := results[i].Err; err != nil {
+			if errors.Is(err, errPromCircuitOpen) {
+				reqCircuitOpen = true
+			}
 			label := cmp.Or(q.Name, fmt.Sprintf("query[%d]", i))
 			reqErrs = append(reqErrs, fmt.Errorf("%s: %w", label, err))
 		} else {
@@ -194,16 +207,8 @@ func PromSweep(ctx context.Context, d *Deps, opts PromSweepOpts) PromSweepResult
 		}
 	}
 
-	circuitTripped := false
-	for i := range results {
-		if errors.Is(results[i].Err, errPromCircuitOpen) {
-			circuitTripped = true
-			break
-		}
-	}
-	if !circuitTripped && sweepSnap(ctx).promCircuitOpen() {
-		circuitTripped = true
-	}
+	reqCount := len(opts.Queries) - optCount
+	circuitTripped := reqCircuitOpen || (reqCount == 0 && optCount > 0 && !anyOptSucceeded && anyOptCircuitOpen)
 
 	joined := errors.Join(reqErrs...)
 	if joined != nil {

@@ -15,11 +15,10 @@ func TestDefaultAndResolveShedTier(t *testing.T) {
 
 	for _, name := range []string{
 		"apf-selfheal-shield",
-		"admission-webhook-guard",
-		"apiserver-endpoint-guard",
 		"apiserver-write-storm-breaker",
 		"apiserver-relist-storm-breaker",
 		"etcd-cluster-health-guard",
+		"stateful-quorum-maintenance-gate",
 		"node-hang-precordon",
 	} {
 		if got := DefaultShedTier(name); got != Tier0Emergency {
@@ -30,6 +29,9 @@ func TestDefaultAndResolveShedTier(t *testing.T) {
 		"api-object-sprawl-report-gc",
 		"imagepull-secret-auditor",
 		"cluster-hygiene-guard",
+		"bgp-selector-posture-guard",
+		"runtime-security-drift-guard",
+		"flux-suspend-watchdog",
 	} {
 		if got := DefaultShedTier(name); got != Tier2Posture {
 			t.Fatalf("DefaultShedTier(%q) = %v, want Tier2Posture", name, got)

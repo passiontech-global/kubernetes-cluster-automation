@@ -70,6 +70,39 @@ func (d *Deps) ObsTarget(ctx context.Context) (promq.ObsTarget, bool) {
 	return target, res.detected
 }
 
+// resolvePromEndpoint resolves the /api/v1/query URL for ctx without gating
+// on the sweep's Prometheus circuit breaker, allowing PromQuery to check
+// already-memoized responses before enforcing circuit-open fast-fail.
+func (d *Deps) resolvePromEndpoint(ctx context.Context) (string, error) {
+	if d.promEndpointOverride == "" &&
+		!d.Cfg.HTTPContent.AutoDetect &&
+		!d.Cfg.HTTPContent.URLExplicit &&
+		d.Cfg.HTTPContent.URL == "" {
+		return "", errNoPromEndpoint
+	}
+	if d.promEndpointOverride != "" {
+		return d.promEndpointOverride, nil
+	}
+	if d.Cfg.HTTPContent.AutoDetect && !d.Cfg.HTTPContent.URLExplicit {
+		s := sweepSnap(ctx)
+		if s.promCircuitOpen() {
+			if res, ok := s.obsTarget.peek(); ok {
+				if res.target.QueryURL != "" {
+					return res.target.QueryURL, nil
+				}
+				return promq.ResolveEndpoint("", res.target.HealthURL)
+			}
+			return "", errPromCircuitOpen
+		}
+		target, _ := d.ObsTarget(ctx)
+		if target.QueryURL != "" {
+			return target.QueryURL, nil
+		}
+		return promq.ResolveEndpoint("", target.HealthURL)
+	}
+	return d.promEndpoint()
+}
+
 // PromEndpointCtx resolves the /api/v1/query URL for ctx: an explicit
 // HEALTH_PROMETHEUS_QUERY_URL override wins verbatim, else when
 // auto-detection is active it uses ObsTarget(ctx), otherwise it falls
@@ -85,17 +118,7 @@ func (d *Deps) PromEndpointCtx(ctx context.Context) (string, error) {
 	if sweepSnap(ctx).promCircuitOpen() {
 		return "", errPromCircuitOpen
 	}
-	if d.promEndpointOverride != "" {
-		return d.promEndpointOverride, nil
-	}
-	if d.Cfg.HTTPContent.AutoDetect && !d.Cfg.HTTPContent.URLExplicit {
-		target, _ := d.ObsTarget(ctx)
-		if target.QueryURL != "" {
-			return target.QueryURL, nil
-		}
-		return promq.ResolveEndpoint("", target.HealthURL)
-	}
-	return d.promEndpoint()
+	return d.resolvePromEndpoint(ctx)
 }
 
 // PromBackend returns the detected observability backend for the sweep,
@@ -165,7 +188,7 @@ func (d *Deps) PromBackend(ctx context.Context) promq.BackendKind {
 // sweep the per-call snapshot means no dedup — the pre-cache
 // semantics.
 func (d *Deps) PromQuery(ctx context.Context, query string) ([]promq.Sample, error) {
-	endpoint, err := d.PromEndpointCtx(ctx)
+	endpoint, err := d.resolvePromEndpoint(ctx)
 	if err != nil {
 		return nil, err
 	}
