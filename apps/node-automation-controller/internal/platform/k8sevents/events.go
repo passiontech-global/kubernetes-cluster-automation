@@ -163,7 +163,21 @@ func EmitNormalEvent(ctx context.Context, cs kubernetes.Interface,
 func emitEvent(ctx context.Context, cs kubernetes.Interface,
 	we WarningEvent, eventType string) error {
 
+	// Enforce events.k8s.io/v1 namespace invariants so real kube-apiservers
+	// never reject with 422 Invalid: cluster-scoped Regarding objects
+	// (Regarding.Namespace == "") must post in "default", except when
+	// Regarding.Kind == "Namespace" explicitly scopes the event to ns.
+	regarding := we.Regarding
 	ns := we.Namespace
+	if regarding.Namespace == "" {
+		if regarding.Kind == "Namespace" && ns != "" {
+			regarding.Namespace = ns
+		} else {
+			ns = metav1.NamespaceDefault
+		}
+	} else if ns == "" || ns != regarding.Namespace {
+		ns = regarding.Namespace
+	}
 	if ns == "" {
 		ns = metav1.NamespaceDefault
 	}
@@ -177,12 +191,12 @@ func emitEvent(ctx context.Context, cs kubernetes.Interface,
 		if prefix == "" {
 			prefix = "event"
 		}
-		key := we.Reason + "/" + we.Regarding.Kind + "/" + we.Regarding.Namespace + "/" + we.Regarding.Name + "/" + string(we.Regarding.UID)
+		key := we.Reason + "/" + regarding.Kind + "/" + regarding.Namespace + "/" + regarding.Name + "/" + string(regarding.UID)
 		name = TruncatedEventName(prefix, key, now)
 	}
-	eventName := clipEventName(name, 253)
-	if eventName == "" {
-		eventName = TruncatedEventName("event", we.Reason+"/"+we.Regarding.Name, now)
+	eventName := clipEventName(k8sname.SanitizeSubdomain(name, "event"), k8sname.MaxSubdomainLen)
+	if !k8sname.IsValidDNS1123Subdomain(eventName) {
+		eventName = k8sname.TruncateSubdomain(name, k8sname.MaxSubdomainLen)
 	}
 	reportingInstance := we.ReportingInstance
 	if reportingInstance == "" {
@@ -200,7 +214,7 @@ func emitEvent(ctx context.Context, cs kubernetes.Interface,
 		ReportingController: "node-automation-controller",
 		ReportingInstance:   reportingInstance,
 		Action:              we.Reason,
-		Regarding:           we.Regarding,
+		Regarding:           regarding,
 	}
 	_, err := cs.EventsV1().Events(ns).Create(ctx, ev, metav1.CreateOptions{})
 	return err

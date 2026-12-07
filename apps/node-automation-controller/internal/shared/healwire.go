@@ -86,6 +86,9 @@ func circuitOpenEventName(target string, now time.Time) string {
 }
 
 func emitCircuitOpenEvent(cs kubernetes.Interface, module, target, reason string) {
+	if cs == nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	now := time.Now()
@@ -268,6 +271,7 @@ func WirePartitionGuard(cs kubernetes.Interface, namespace string) {
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",
 				Kind:       "Namespace",
+				Namespace:  namespace,
 				Name:       namespace,
 			},
 			Now: now,

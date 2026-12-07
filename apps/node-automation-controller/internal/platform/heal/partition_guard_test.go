@@ -390,3 +390,50 @@ func TestPartitionGuardSerializesConcurrentHookDelivery(t *testing.T) {
 		t.Fatalf("IsFrozen observed inside hooks = %v, want [true false]", observedFrozen)
 	}
 }
+
+func TestPartitionGuardCascadingClearReTripsWithoutUnfreezing(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	g := NewPartitionGuard(DefaultPartitionGuardConfig())
+	var hooks []PartitionGuardSignal
+	g.SetHook(func(sig PartitionGuardSignal) { hooks = append(hooks, sig) })
+
+	workers := []corev1.Node{
+		makePartitionWorker("w0", true),
+		makePartitionWorker("w1", true),
+		makePartitionWorker("w2", true),
+		makePartitionWorker("w3", true),
+	}
+	g.ObserveNodes(workers, now)
+
+	// Trip on MemoryPressure.
+	for i := range 2 {
+		workers[i] = makePartitionWorker(workers[i].Name, true, corev1.NodeCondition{
+			Type: corev1.NodeMemoryPressure, Status: corev1.ConditionTrue,
+			LastTransitionTime: metav1.NewTime(now.Add(time.Minute)),
+		})
+	}
+	g.ObserveNodes(workers, now.Add(time.Minute))
+	if frozen, reason := g.Status(); !frozen || reason != "condition:MemoryPressure" {
+		t.Fatalf("Status = (%v, %q), want (true, condition:MemoryPressure)", frozen, reason)
+	}
+
+	// MemoryPressure clears while 2/4 workers simultaneously transition NotReady:
+	// guard must stay frozen and transition directly to not_ready without unfreezing.
+	for i := range 2 {
+		workers[i] = makePartitionWorker(workers[i].Name, false)
+	}
+	g.ObserveNodes(workers, now.Add(2*time.Minute))
+	if frozen, reason := g.Status(); !frozen || reason != "not_ready" {
+		t.Fatalf("Status after cascade = (%v, %q), want (true, not_ready)", frozen, reason)
+	}
+	for _, h := range hooks {
+		if !h.Frozen {
+			t.Fatalf("unexpected unfreeze hook during cascading transition: %+v", hooks)
+		}
+	}
+	if len(hooks) != 2 || hooks[1].Reason != "not_ready" {
+		t.Fatalf("hooks = %+v, want [condition:MemoryPressure, not_ready]", hooks)
+	}
+}

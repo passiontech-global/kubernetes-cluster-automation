@@ -167,4 +167,6 @@ var Specs = []CRDSpec{
 	{GVR: schema.GroupVersionResource{Group: "sparkoperator.k8s.io", Version: "v1beta2", Resource: "sparkapplications"}, Kind: "SparkApplication", ListKind: "SparkApplicationList"},
 	{GVR: schema.GroupVersionResource{Group: "flink.apache.org", Version: "v1beta1", Resource: "flinkdeployments"}, Kind: "FlinkDeployment", ListKind: "FlinkDeploymentList"},
 	{GVR: schema.GroupVersionResource{Group: "autoscaling.k8s.io", Version: "v1", Resource: "verticalpodautoscalers"}, Kind: "VerticalPodAutoscaler", ListKind: "VerticalPodAutoscalerList"},
+	{GVR: schema.GroupVersionResource{Group: "kyverno.io", Version: "v1", Resource: "clusterpolicies"}, Kind: "ClusterPolicy", ListKind: "ClusterPolicyList"},
+	{GVR: schema.GroupVersionResource{Group: "kyverno.io", Version: "v1", Resource: "policies"}, Kind: "Policy", ListKind: "PolicyList"},
 }

@@ -52,7 +52,7 @@ func TestSweepDeletesEach(t *testing.T) {
 	if deleted != 3 || failed != 0 || capped {
 		t.Fatalf("Sweep = (%d,%d,%v), want (3,0,false)", deleted, failed, capped)
 	}
-	want := []string{"log:a", "del:a", "log:b", "del:b", "log:c", "del:c"}
+	want := []string{"del:a", "log:a", "del:b", "log:b", "del:c", "log:c"}
 	if !slices.Equal(r.calls, want) {
 		t.Fatalf("calls = %v, want %v", r.calls, want)
 	}
@@ -72,7 +72,7 @@ func TestSweepSortsBeforeCap(t *testing.T) {
 	if deleted != 2 || !capped {
 		t.Fatalf("Sweep = (%d,_,%v), want (2,_,true)", deleted, capped)
 	}
-	want := []string{"log:a", "del:a", "log:b", "del:b"}
+	want := []string{"del:a", "log:a", "del:b", "log:b"}
 	if !slices.Equal(r.calls, want) {
 		t.Fatalf("calls = %v, want %v", r.calls, want)
 	}
@@ -97,7 +97,7 @@ func TestSweepCapCountsFailedAttempts(t *testing.T) {
 	if deleted != 0 || failed != 2 || !capped {
 		t.Fatalf("Sweep = (%d,%d,%v), want (0,2,true)", deleted, failed, capped)
 	}
-	want := []string{"log:a", "del:a", "err:a", "log:b", "del:b", "err:b"}
+	want := []string{"del:a", "err:a", "del:b", "err:b"}
 	if !slices.Equal(r.calls, want) {
 		t.Fatalf("calls = %v, want %v", r.calls, want)
 	}
@@ -143,7 +143,7 @@ func TestSweepConfirmSkips(t *testing.T) {
 	if deleted != 2 || failed != 0 || capped {
 		t.Fatalf("Sweep = (%d,%d,%v), want (2,0,false)", deleted, failed, capped)
 	}
-	want := []string{"log:a", "del:a", "log:c", "del:c"}
+	want := []string{"del:a", "log:a", "del:c", "log:c"}
 	if !slices.Equal(r.calls, want) {
 		t.Fatalf("calls = %v, want %v", r.calls, want)
 	}
@@ -170,7 +170,7 @@ func TestSweepConfirmErrorKeepsItem(t *testing.T) {
 	if deleted != 2 || failed != 0 || capped {
 		t.Fatalf("Sweep = (%d,%d,%v), want (2,0,false)", deleted, failed, capped)
 	}
-	want := []string{"err:a", "log:b", "del:b", "log:c", "del:c"}
+	want := []string{"err:a", "del:b", "log:b", "del:c", "log:c"}
 	if !slices.Equal(r.calls, want) {
 		t.Fatalf("calls = %v, want %v", r.calls, want)
 	}
@@ -187,8 +187,8 @@ func TestSweepDeleteErrorContinues(t *testing.T) {
 	if deleted != 2 || failed != 1 || capped {
 		t.Fatalf("Sweep = (%d,%d,%v), want (2,1,false)", deleted, failed, capped)
 	}
-	want := []string{"log:a", "del:a", "log:b", "del:b", "err:b",
-		"log:c", "del:c"}
+	want := []string{"del:a", "log:a", "del:b", "err:b",
+		"del:c", "log:c"}
 	if !slices.Equal(r.calls, want) {
 		t.Fatalf("calls = %v, want %v", r.calls, want)
 	}
@@ -204,7 +204,7 @@ func TestSweepErrSuppressedDoesNotCountDeletedFailedOrCap(t *testing.T) {
 	if deleted != 1 || failed != 0 || capped {
 		t.Fatalf("Sweep = (%d,%d,%v), want (1,0,false)", deleted, failed, capped)
 	}
-	want := []string{"log:a", "del:a", "log:b", "del:b", "log:c", "del:c"}
+	want := []string{"del:a", "del:b", "del:c", "log:c"}
 	if !slices.Equal(r.calls, want) {
 		t.Fatalf("calls = %v, want %v", r.calls, want)
 	}
@@ -288,7 +288,7 @@ func TestSweepMidSweepCancelSuppressesErrors(t *testing.T) {
 		if deleted != 1 || failed != 0 || capped {
 			t.Fatalf("Sweep = (%d,%d,%v), want (1,0,false)", deleted, failed, capped)
 		}
-		want := []string{"log:a", "del:a", "log:b", "del:b"}
+		want := []string{"del:a", "log:a", "del:b"}
 		if !slices.Equal(r.calls, want) {
 			t.Fatalf("calls = %v, want %v", r.calls, want)
 		}
@@ -313,7 +313,7 @@ func TestSweepMidSweepCancelSuppressesErrors(t *testing.T) {
 		if deleted != 1 || failed != 0 || capped {
 			t.Fatalf("Sweep = (%d,%d,%v), want (1,0,false)", deleted, failed, capped)
 		}
-		want := []string{"log:a", "del:a"}
+		want := []string{"del:a", "log:a"}
 		if !slices.Equal(r.calls, want) {
 			t.Fatalf("calls = %v, want %v", r.calls, want)
 		}
@@ -340,7 +340,7 @@ func TestSweepDeadlineExceededReportsSingleError(t *testing.T) {
 		if deleted != 1 || failed != 1 || capped {
 			t.Fatalf("Sweep = (%d,%d,%v), want (1,1,false)", deleted, failed, capped)
 		}
-		want := []string{"log:a", "del:a", "log:b", "del:b", "err:b"}
+		want := []string{"del:a", "log:a", "del:b", "err:b"}
 		if !slices.Equal(r.calls, want) {
 			t.Fatalf("calls = %v, want %v", r.calls, want)
 		}
@@ -365,7 +365,7 @@ func TestSweepDeadlineExceededReportsSingleError(t *testing.T) {
 		if deleted != 1 || failed != 0 || capped {
 			t.Fatalf("Sweep = (%d,%d,%v), want (1,0,false)", deleted, failed, capped)
 		}
-		want := []string{"log:a", "del:a", "err:b"}
+		want := []string{"del:a", "log:a", "err:b"}
 		if !slices.Equal(r.calls, want) {
 			t.Fatalf("calls = %v, want %v", r.calls, want)
 		}

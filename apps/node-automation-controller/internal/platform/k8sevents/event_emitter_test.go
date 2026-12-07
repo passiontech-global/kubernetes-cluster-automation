@@ -13,6 +13,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/testhelp"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/ledger"
 )
 
@@ -22,6 +23,7 @@ func TestEventEmitterPruneCapCooldownAndError(t *testing.T) {
 	cd.Stamp("stale", now.Add(-2*time.Hour))
 
 	cs := fake.NewSimpleClientset()
+	testhelp.EmulateEventsV1Validation(cs)
 	var failCreate bool
 	cs.PrependReactor("create", "events", func(ktesting.Action) (bool, runtime.Object, error) {
 		if failCreate {

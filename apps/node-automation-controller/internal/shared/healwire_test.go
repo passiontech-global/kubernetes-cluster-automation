@@ -22,6 +22,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/testhelp"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
@@ -193,6 +194,7 @@ func TestEmitCircuitOpenEventSanitizesTargetInName(t *testing.T) {
 
 func TestWirePartitionGuardEmitsMetricAndDedupedWarningEvent(t *testing.T) {
 	cs := fake.NewSimpleClientset()
+	testhelp.EmulateEventsV1Validation(cs)
 	heal.ConfigurePartitionGuard(heal.DefaultPartitionGuardConfig())
 	WirePartitionGuard(cs, "node-ops")
 	t.Cleanup(func() {
