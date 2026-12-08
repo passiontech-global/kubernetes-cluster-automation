@@ -6,6 +6,7 @@
 package hostconfig
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 const (
 	apparmorUsernsRestrictRel    = "sys/kernel/apparmor_restrict_unprivileged_userns"
+	apparmorProfilesKernelPath   = "/sys/kernel/security/apparmor/profiles"
 	buildkitRootlessAppArmorPath = "/etc/apparmor.d/buildkit-rootless"
 	buildkitRootlessProfileName  = "buildkit-rootless"
 	buildkitRootlessAppArmorBody = managedDropInPrefix + ` - rootless BuildKit AppArmor profile (Ubuntu 24.04 userns).
@@ -97,10 +99,33 @@ var (
 	}
 )
 
-func (r *Reconciler) apparmorParserAvailable() bool {
-	return r.fileExists("/usr/sbin/apparmor_parser") ||
+func (r *Reconciler) apparmorParserAvailable(ctx context.Context) bool {
+	if r.fileExists("/usr/sbin/apparmor_parser") ||
 		r.fileExists("/sbin/apparmor_parser") ||
-		r.fileExists("/usr/bin/apparmor_parser")
+		r.fileExists("/usr/bin/apparmor_parser") {
+		return true
+	}
+	// In DaemonSet mode /host mounts /etc, /var, /sys, /run, /dev, /usr/local
+	// (not /usr/sbin) while r.run() executes inside the host mount namespace
+	// via nsenter. Probe the host PATH so apparmor_parser is detected reliably.
+	out, err := r.run(ctx, "sh", "-c", "command -v apparmor_parser")
+	return err == nil && strings.TrimSpace(out) != ""
+}
+
+func (r *Reconciler) apparmorProfileLoaded(name string) bool {
+	b, err := os.ReadFile(r.hp(apparmorProfilesKernelPath))
+	if err != nil {
+		// AppArmorFS absent (e.g. unit tests without /sys mounted): rely on file change.
+		return true
+	}
+	prefix := name + " ("
+	for _, line := range strings.Split(string(b), "\n") {
+		l := strings.TrimSpace(line)
+		if l == name || strings.HasPrefix(l, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *cyc) convergeAppArmor() {
@@ -124,14 +149,14 @@ func (c *cyc) convergeAppArmorProfile(p apparmorProfile) {
 				"profile", p.name, "path", filepath.Join(r.cfg.ProcRoot, apparmorUsernsRestrictRel))
 			return
 		}
-		if !r.apparmorParserAvailable() {
+		if !r.apparmorParserAvailable(ctx) {
 			logger().Debug("security: apparmor_parser unavailable — skipping AppArmor profile",
 				"profile", p.name)
 			return
 		}
 		_ = r.ensureDir("/etc/apparmor.d", 0o755)
 		ch, err := r.writeManaged(p.path, []byte(p.body), 0o644)
-		if err == nil && ch {
+		if err == nil && (ch || !r.apparmorProfileLoaded(p.name)) {
 			r.actions.WithLabelValues("apparmor_parser -r " + p.path).Inc()
 			if out, rerr := r.run(ctx, "apparmor_parser", "-r", p.path); rerr != nil {
 				c.err("security: apparmor_parser -r failed",
@@ -146,7 +171,7 @@ func (c *cyc) convergeAppArmorProfile(p apparmorProfile) {
 			// Unload the kernel profile using its file path BEFORE removing
 			// the file from /etc/apparmor.d (apparmor_parser -R requires a
 			// file path or stdin, not a bare profile name).
-			if r.apparmorParserAvailable() {
+			if r.apparmorParserAvailable(ctx) {
 				if out, rerr := r.run(ctx, "apparmor_parser", "-R", p.path); rerr != nil {
 					c.err("security: apparmor_parser -R failed",
 						"profile", p.name, "path", p.path, "out", out, "error", rerr)

@@ -298,3 +298,47 @@ buildkit_rootless_apparmor_enabled: false
 		t.Fatalf("unexpected apparmor_parser calls on buildkit disable: %v", sr.Calls())
 	}
 }
+
+func TestAppArmorDaemonSetHostProbeAndKernelReload(t *testing.T) {
+	vars := writeVarsDir(t, "nativelink_sandbox_apparmor_enabled: true\n")
+	sr := newScripted(map[string]string{
+		"sh -c command -v apparmor_parser": "/usr/sbin/apparmor_parser\n",
+	}, nil)
+	r, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
+		VarsDir: vars, Runner: sr}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate DaemonSet mode: /host/usr/sbin is NOT mounted, only /proc and /sys.
+	hostWrite(t, r, filepath.Join("proc", apparmorUsernsRestrictRel), "1\n")
+	hostWrite(t, r, apparmorProfilesKernelPath, "cri-containerd.apparmor.d (enforce)\n")
+
+	c := loadCyc(t, r, vars, "node-b")
+	c.convergeNativelinkSandboxAppArmor()
+	if c.errs != 0 {
+		t.Fatalf("errs=%d, want 0", c.errs)
+	}
+	if !hostExists(r, nativelinkSandboxAppArmorPath) {
+		t.Fatal("expected profile written via host PATH probe")
+	}
+	if len(sr.CallsMatching("apparmor_parser -r "+nativelinkSandboxAppArmorPath)) != 1 {
+		t.Fatalf("expected 1 reload call, got %v", sr.Calls())
+	}
+
+	// File already present, but profile still absent from kernel profiles -> reload.
+	sr.ClearLog()
+	c2 := loadCyc(t, r, vars, "node-b")
+	c2.convergeNativelinkSandboxAppArmor()
+	if len(sr.CallsMatching("apparmor_parser -r "+nativelinkSandboxAppArmorPath)) != 1 {
+		t.Fatalf("expected kernel-missing reload call, got %v", sr.Calls())
+	}
+
+	// Once profile appears in /sys/kernel/security/apparmor/profiles -> no-op.
+	sr.ClearLog()
+	hostWrite(t, r, apparmorProfilesKernelPath, "cri-containerd.apparmor.d (enforce)\nnativelink-sandbox (enforce)\n")
+	c3 := loadCyc(t, r, vars, "node-b")
+	c3.convergeNativelinkSandboxAppArmor()
+	if len(sr.CallsMatching("apparmor_parser -r ")) != 0 {
+		t.Fatalf("unexpected reload once kernel profile is loaded: %v", sr.Calls())
+	}
+}
