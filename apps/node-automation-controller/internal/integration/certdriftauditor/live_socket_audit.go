@@ -254,16 +254,17 @@ func (a *certDriftAuditor) auditLiveSockets(ctx context.Context) error {
 			continue
 		}
 		// The socket serves a serial no mounted Secret holds. Identify the
-		// port's Secret from the served certificate's Subject/SAN rather
-		// than a blind mounted[0]: a same-name cert with a new serial is
-		// real drift (Secret rotated, Pod still serves the old one).
+		// port's Secret from the served certificate's Subject/SAN or from
+		// pickServingSecret's Service-name/SAN match; never guess mounted[0],
+		// even when isKnownRef is true.
 		if servedSecret, ok := matchServedSecret(t.secrets, t.servedCert); ok {
 			t.secret = servedSecret
-		} else if !t.isKnownRef {
-			// A TLS-port-only Service with no mounted Secret bearing the
-			// served identity gives no proof a mounted Secret serves this
-			// port — e.g. the Pod mounts a client mTLS Secret for an
-			// unrelated upstream. Never page/restart it on a guess.
+		} else if !t.isKnownRef || t.secret.name == "" {
+			// Neither a served-cert identity match nor (for known refs) a
+			// Service-name/SAN match identified a mounted Secret for this port
+			// — e.g. the Pod mounts a client mTLS Secret for an unrelated
+			// upstream while serving an in-memory/Opaque cert. Never page or
+			// restart it on a guess.
 			continue
 		}
 		if !t.secret.creationTime.IsZero() && now.Sub(t.secret.creationTime) < liveSecretStableMinAge {
@@ -320,6 +321,10 @@ func (a *certDriftAuditor) collectTLSSecretMeta(ctx context.Context) (map[secret
 			metav1.NamespaceAll, opts)
 		if err == nil {
 			for i := range items {
+				if cerr := ctx.Err(); cerr != nil {
+					err = cerr
+					break
+				}
 				m := &items[i]
 				key := secretMetricKey{m.Namespace, m.Name}
 				if entry, hit := a.lookupTLSSecretCacheEntry(key, m.UID, m.ResourceVersion); hit {
@@ -331,6 +336,10 @@ func (a *certDriftAuditor) collectTLSSecretMeta(ctx context.Context) (map[secret
 				}
 				s, getErr := a.cs.CoreV1().Secrets(m.Namespace).Get(ctx, m.Name, metav1.GetOptions{})
 				if getErr != nil {
+					if cerr := ctx.Err(); cerr != nil {
+						err = cerr
+						break
+					}
 					if !apierrors.IsNotFound(getErr) && !apierrors.IsForbidden(getErr) {
 						metrics.IncError(a.queue)
 						log.Error(getErr, "tls secret get failed", "secret", m.Namespace+"/"+m.Name)

@@ -12,6 +12,7 @@ import (
 	"cmp"
 	"context"
 	json "encoding/json/v2"
+	"regexp"
 	"strings"
 	"time"
 
@@ -66,6 +67,55 @@ func parseLiteralReplicateTo(srcNS, raw string) []string {
 		out = append(out, ns)
 	}
 	return out
+}
+
+// matchesReplicationNamespaceList evaluates kubernetes-replicator CSV/regex
+// namespace patterns against destNS. Each comma-separated token is trimmed and
+// anchored (^...$) so a literal "app" never matches "app-evil", and invalid
+// regex tokens fail closed.
+func matchesReplicationNamespaceList(raw, destNS string) bool {
+	if raw == "" || destNS == "" {
+		return false
+	}
+	for tok := range strings.SplitSeq(raw, ",") {
+		pat := strings.TrimSpace(tok)
+		if pat == "" {
+			continue
+		}
+		if !strings.ContainsAny(pat, ".*?+[]()^$|\\{}") {
+			if pat == destNS {
+				return true
+			}
+			continue
+		}
+		re, err := regexp.Compile(`\A(?:` + pat + `)\z`)
+		if err != nil {
+			continue
+		}
+		if re.MatchString(destNS) {
+			return true
+		}
+	}
+	return false
+}
+
+// sourceAuthorizesReplication enforces kubernetes-replicator's cross-namespace
+// authorization policy fail-closed before any resync or direct-sync mutation:
+// the source Secret must be kubernetes.io/tls and explicitly authorize destNS
+// via push (replicate-to) or pull (replication-allowed == "true" AND
+// replication-allowed-namespaces matching destNS).
+func sourceAuthorizesReplication(src *corev1.Secret, destNS string) bool {
+	if src == nil || destNS == "" || src.Type != corev1.SecretTypeTLS {
+		return false
+	}
+	if matchesReplicationNamespaceList(src.Annotations[replicateToAnno], destNS) {
+		return true
+	}
+	if strings.TrimSpace(src.Annotations[replicationAllowedAnno]) == "true" &&
+		matchesReplicationNamespaceList(src.Annotations[replicationAllowedNamespacesAnno], destNS) {
+		return true
+	}
+	return false
 }
 
 // auditReplicatedSecrets diffs each replicated TLS secret's tls.crt
@@ -163,6 +213,11 @@ func (a *certDriftAuditor) auditReplicatedSecrets(ctx context.Context,
 		log.Info("replicated tls secret drifted from source across scans",
 			"secret", d.namespace+"/"+d.name, "source", d.source,
 			"consecutiveScans", streak)
+		if !sourceAuthorizesReplication(srcSecret, d.namespace) {
+			log.Info("WARN: skip replicated secret remediation: source secret does not authorize destination namespace or is not kubernetes.io/tls",
+				"secret", d.namespace+"/"+d.name, "source", d.source, "sourceType", srcSecret.Type)
+			continue
+		}
 		// Escalate to direct data fallback sync if kubernetes-replicator did
 		// not converge 2+ sweeps after stripping replicated-from-version.
 		if streak >= replicationDirectSyncScans && !a.disableReplicatedDirectSync {
@@ -172,7 +227,7 @@ func (a *certDriftAuditor) auditReplicatedSecrets(ctx context.Context,
 		// issuer-serial-watch: a confirmed drift means the replicator missed the
 		// update — stripping the replicated-from-version stamp
 		// makes it resync on its next reconcile (1h cooldown).
-		a.forceReplicationResync(ctx, d, k)
+		a.forceReplicationResync(ctx, d, k, srcSecret)
 	}
 
 	if len(replicateToSources) > 0 {
@@ -261,10 +316,12 @@ func (a *certDriftAuditor) auditMissingReplicateToTargets(ctx context.Context,
 // replicated-from-version stripping (rate-limited to 1h per destination).
 func (a *certDriftAuditor) directSyncReplicatedSecret(ctx context.Context,
 	d replicatedSecretRef, k replicationMetricKey, srcSecret *corev1.Secret) {
-	if srcSecret == nil {
+	log := logf.FromContext(ctx)
+	if !sourceAuthorizesReplication(srcSecret, d.namespace) {
+		log.Info("WARN: refuse direct sync of replicated secret: unauthorized cross-namespace source or non-TLS type",
+			"secret", d.namespace+"/"+d.name, "source", d.source)
 		return
 	}
-	log := logf.FromContext(ctx)
 	now := a.now.Now()
 	if last, ok := a.directSyncHeals.Last(replStreakKey(k)); ok &&
 		now.Sub(last) < replicationResyncCooldown {
@@ -298,8 +355,13 @@ func (a *certDriftAuditor) directSyncReplicatedSecret(ctx context.Context,
 // destination per hour (in-RAM: the annotation removal is the heal;
 // CooldownSet arms itself lazily for literal-constructed fixtures).
 func (a *certDriftAuditor) forceReplicationResync(ctx context.Context,
-	d replicatedSecretRef, k replicationMetricKey) {
+	d replicatedSecretRef, k replicationMetricKey, srcSecret *corev1.Secret) {
 	log := logf.FromContext(ctx)
+	if !sourceAuthorizesReplication(srcSecret, d.namespace) {
+		log.Info("WARN: refuse forced replication resync: unauthorized cross-namespace source or non-TLS type",
+			"secret", d.namespace+"/"+d.name, "source", d.source)
+		return
+	}
 	now := a.now.Now()
 	if last, ok := a.resyncHeals.Last(replStreakKey(k)); ok &&
 		now.Sub(last) < replicationResyncCooldown {

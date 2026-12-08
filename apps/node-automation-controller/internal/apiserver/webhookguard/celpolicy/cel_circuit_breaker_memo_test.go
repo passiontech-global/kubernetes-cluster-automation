@@ -103,7 +103,7 @@ func TestH7CELBreakerSkipsAllowlistedAndRestoresBrokenAllowlisted(t *testing.T) 
 		},
 	}
 
-	// Already-broken policy carrying SecurityCriticalAnnoKey (or in SecurityAllowlist)
+	// Already-broken policy carrying SecurityCriticalAnnoKey
 	// must stop re-asserting Ignore and restore to Fail even while ParamRef is still missing.
 	vapSec := testVAP("vap-sec", ptr.To(admissionv1.Ignore), critNSExcludedSelector())
 	vapSec.Annotations = map[string]string{
@@ -119,12 +119,24 @@ func TestH7CELBreakerSkipsAllowlistedAndRestoresBrokenAllowlisted(t *testing.T) 
 		},
 	}
 
-	cs := fake.NewSimpleClientset(vapNever, vapbNever, vapSec, vapbSec)
+	// Fresh policy named in Guard.SecurityAllowlist must never trip even with missing ParamRef.
+	vapList := testVAP("vap-allowlisted", ptr.To(admissionv1.Fail), critNSExcludedSelector())
+	vapList.Spec.ParamKind = pk
+	vapbList := &admissionv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "vapb-allowlisted"},
+		Spec: admissionv1.ValidatingAdmissionPolicyBindingSpec{
+			PolicyName: "vap-allowlisted",
+			ParamRef:   &admissionv1.ParamRef{Name: "missing"},
+		},
+	}
+
+	cs := fake.NewSimpleClientset(vapNever, vapbNever, vapSec, vapbSec, vapList, vapbList)
 	cs.Resources = []*metav1.APIResourceList{{
 		GroupVersion: "example.com/v1",
 		APIResources: []metav1.APIResource{{Name: "clusterpolicyparams", Namespaced: false, Kind: "ClusterPolicyParam"}},
 	}}
 	s, g, now := newTestSweeperAndGuard(t, cs)
+	g.SecurityAllowlist = map[string]bool{"vap-allowlisted": true}
 	s.tripWindow = 5 * time.Minute
 	s.minMissingCycles = 2
 	s.recoverCycles = 2
@@ -143,6 +155,10 @@ func TestH7CELBreakerSkipsAllowlistedAndRestoresBrokenAllowlisted(t *testing.T) 
 	gotSec, _ := cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, "vap-sec", metav1.GetOptions{})
 	if *gotSec.Spec.FailurePolicy != admissionv1.Fail || gotSec.Annotations[kube.AnnoCircuitBrokenCELPolicy] != "" {
 		t.Fatalf("already-broken allowlisted vap-sec was not restored: fp=%v annos=%v", *gotSec.Spec.FailurePolicy, gotSec.Annotations)
+	}
+	gotList, _ := cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, "vap-allowlisted", metav1.GetOptions{})
+	if *gotList.Spec.FailurePolicy != admissionv1.Fail || gotList.Annotations[kube.AnnoCircuitBrokenCELPolicy] != "" {
+		t.Fatalf("SecurityAllowlist vap-allowlisted was tripped: fp=%v annos=%v", *gotList.Spec.FailurePolicy, gotList.Annotations)
 	}
 }
 

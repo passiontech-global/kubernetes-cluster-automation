@@ -19,7 +19,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/certx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -87,6 +86,10 @@ func (a *certDriftAuditor) auditTLSSecrets(ctx context.Context) error {
 			metav1.NamespaceAll, opts)
 		if err == nil {
 			for i := range items {
+				if cerr := ctx.Err(); cerr != nil {
+					err = cerr
+					break
+				}
 				m := &items[i]
 				key := secretMetricKey{m.Namespace, m.Name}
 				src := strings.TrimSpace(m.Annotations[replicatedFromAnno])
@@ -109,6 +112,10 @@ func (a *certDriftAuditor) auditTLSSecrets(ctx context.Context) error {
 				}
 				s, getErr := a.cs.CoreV1().Secrets(m.Namespace).Get(ctx, m.Name, metav1.GetOptions{})
 				if getErr != nil {
+					if cerr := ctx.Err(); cerr != nil {
+						err = cerr
+						break
+					}
 					if !apierrors.IsNotFound(getErr) && !apierrors.IsForbidden(getErr) {
 						metrics.IncError(a.queue)
 						log.Error(getErr, "tls secret get failed", "secret", m.Namespace+"/"+m.Name)
@@ -120,6 +127,13 @@ func (a *certDriftAuditor) auditTLSSecrets(ctx context.Context) error {
 						}
 						if prev, ok := a.tlsMetaCache[key]; ok && !prev.invalid {
 							secretMeta[key] = prev.meta
+							if len(targets) > 0 {
+								replicateToSources = append(replicateToSources, replicateToSourceRef{
+									namespace: m.Namespace,
+									name:      m.Name,
+									targets:   targets,
+								})
+							}
 						}
 					}
 					continue
@@ -185,18 +199,17 @@ func (a *certDriftAuditor) recordTLSSecretMeta(out map[secretMetricKey]tlsSecret
 // annotation on Deployment/linkerd-identity (30m cooldown).
 func (a *certDriftAuditor) auditLinkerdIssuer(ctx context.Context, s *corev1.Secret) {
 	log := logf.FromContext(ctx)
-	var serial string
-	for _, key := range linkerdIssuerCertKeys {
-		certs := certx.ParsePEMChain(s.Data[key]).Certs
-		if len(certs) > 0 {
-			serials := make([]string, 0, len(certs))
-			for _, cert := range certs {
-				serials = append(serials, cert.SerialNumber.String())
-			}
-			serial = strings.Join(serials, ",")
-			break
+	_, certs := extractLinkerdIssuerPEM(s)
+	if len(certs) == 0 {
+		return
+	}
+	serials := make([]string, 0, len(certs))
+	for _, cert := range certs {
+		if cert.SerialNumber != nil {
+			serials = append(serials, cert.SerialNumber.String())
 		}
 	}
+	serial := strings.Join(serials, ",")
 	if serial == "" {
 		return
 	}

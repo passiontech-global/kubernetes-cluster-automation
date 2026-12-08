@@ -321,22 +321,16 @@ func ParseTemplate(obj *unstructured.Unstructured) Template {
 	}
 
 	if npRaw, ok := tmplSpecMap["nodeparameters"].(map[string]any); ok {
-		plugParamOrder := []string{"--plug", "plug", "-n", "--ip", "ip"}
-		seenParam := map[string]bool{}
+		// Explicit allowlist of node-identifying plug/address parameters so
+		// non-plug per-node knobs (--delay, --action, --ipport, etc.) never
+		// populate NodePlugMap and mask ErrMissingNodeMapping.
+		plugParamOrder := []string{
+			"--plug", "plug", "-n",
+			"--port", "port",
+			"--ip", "ip",
+			"--instance-id", "--vps-id",
+		}
 		for _, pk := range plugParamOrder {
-			seenParam[pk] = true
-			if inner, ok := npRaw[pk].(map[string]any); ok {
-				mergeNodePlugMap(out.NodePlugMap, inner)
-			}
-		}
-		extraKeys := make([]string, 0, len(npRaw))
-		for pk := range npRaw {
-			if !seenParam[pk] {
-				extraKeys = append(extraKeys, pk)
-			}
-		}
-		slices.Sort(extraKeys)
-		for _, pk := range extraKeys {
 			if inner, ok := npRaw[pk].(map[string]any); ok {
 				mergeNodePlugMap(out.NodePlugMap, inner)
 			}

@@ -23,7 +23,6 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
 
@@ -90,7 +89,7 @@ func (s *Sweeper) Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 
 	var failed []string
 	snap.ForEachWebhookConfig(func(cfg guardstate.WebhookConfigView) {
-		neverFailOpen := kube.EffectiveAnnos(ctx, cfg.Object)[kube.AnnoWebhookNeverFailOpen] == "true"
+		neverFailOpen := guardstate.IsSecurityAllowlistedObject(ctx, g.SecurityAllowlist, cfg.Object, cfg.Name, cfg.Kind+"/"+cfg.Name)
 		var merges []map[string]any
 		var excessive []timeoutKey
 		for _, h := range cfg.Hooks {
@@ -103,7 +102,9 @@ func (s *Sweeper) Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 				continue
 			}
 			excessive = append(excessive, timeoutKey{kind: cfg.Kind, config: cfg.Name, webhook: h.Name})
-			if g.TimeoutClampEnabled && !neverFailOpen {
+			hookAllowlisted := neverFailOpen || guardstate.IsSecurityAllowlistedObject(
+				ctx, g.SecurityAllowlist, nil, cfg.Kind+"/"+cfg.Name+"/"+h.Name, cfg.Name+"/"+h.Name, h.Name)
+			if g.TimeoutClampEnabled && !hookAllowlisted {
 				merges = append(merges, map[string]any{
 					"name":           h.Name,
 					"timeoutSeconds": target,

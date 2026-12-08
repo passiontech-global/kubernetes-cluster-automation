@@ -18,7 +18,6 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
 const (
@@ -181,25 +180,37 @@ func (b *Breaker) queryLatencySignals(ctx context.Context, g *guardstate.Guard) 
 // latencyVerdict summarizes metric-driven degradation decisions for a single
 // webhook configuration sweep.
 type latencyVerdict struct {
-	holdForMetrics map[string]bool   // sub-webhook names blocked from Ignore->Fail recover
-	tripForMetrics map[string]string // sub-webhook names >=15m eligible to trip -> reason
-	bounceServices []string          // backend ns/name services >=10m to bounce
-	neverFailOpen  bool              // config opted out via AnnoWebhookNeverFailOpen
+	holdForMetrics   map[string]bool   // sub-webhook names blocked from Ignore->Fail recover
+	tripForMetrics   map[string]string // sub-webhook names >=15m eligible to trip -> reason
+	bounceServices   []string          // backend ns/name services >=10m to bounce
+	neverFailOpen    bool              // config opted out via IsSecurityAllowlistedObject
+	allowlistedHooks map[string]bool   // sub-webhook names matched via SecurityAllowlist/default allowlist
 }
 
 func (s *circuitSweep) evaluateLatency(ctx context.Context, cfg guardstate.WebhookConfigView) latencyVerdict {
 	var out latencyVerdict
-	// The opt-out must be read through the sweep overlay: a recorded
-	// annotation patch earlier in the same sweep (or an object whose
-	// snapshot copy predates the write) is visible here, not just the
-	// raw snapshot map.
-	neverFailOpen := kube.EffectiveAnnos(ctx, cfg.Object)[kube.AnnoWebhookNeverFailOpen] == "true"
+	// Enforce the shared security allowlist (AnnoWebhookNeverFailOpen,
+	// passiontech.dev/security-critical, Guard.SecurityAllowlist, and
+	// DefaultSecurityPolicyAllowlist) via EffectiveAnnos + Guard allowlist.
+	var extraAllow map[string]bool
+	if s.g != nil {
+		extraAllow = s.g.SecurityAllowlist
+	}
+	neverFailOpen := guardstate.IsSecurityAllowlistedObject(ctx, extraAllow, cfg.Object, cfg.Name, cfg.Kind+"/"+cfg.Name)
 	out.neverFailOpen = neverFailOpen
 	broken := guardstate.ParseCircuitAnnotation(cfg.Anno)
 	degradedWindow := s.b.effDegradedThreshold()
 	tripWindow := s.b.effLatencyTripThreshold()
 
 	for _, h := range cfg.Hooks {
+		hookAllowlisted := neverFailOpen || guardstate.IsSecurityAllowlistedObject(
+			ctx, extraAllow, nil, cfg.Kind+"/"+cfg.Name+"/"+h.Name, cfg.Name+"/"+h.Name, h.Name)
+		if hookAllowlisted && !neverFailOpen {
+			if out.allowlistedHooks == nil {
+				out.allowlistedHooks = map[string]bool{}
+			}
+			out.allowlistedHooks[h.Name] = true
+		}
 		key := cfg.Kind + "/" + cfg.Name + "/" + h.Name
 		// A latency trip must only ever apply to Service-backed
 		// webhooks: a URL webhook's census ref is unmeasurable
@@ -257,7 +268,7 @@ func (s *circuitSweep) evaluateLatency(ctx context.Context, cfg guardstate.Webho
 			out.bounceServices = append(out.bounceServices, h.Service.Namespace+"/"+h.Service.Name)
 		}
 		if s.allowTrips && serviceBacked && elapsed >= tripWindow && !broken[h.Name] &&
-			s.g.LatencyBreakerTripEnabled && !neverFailOpen {
+			s.g.LatencyBreakerTripEnabled && !hookAllowlisted {
 			if out.tripForMetrics == nil {
 				out.tripForMetrics = map[string]string{}
 			}

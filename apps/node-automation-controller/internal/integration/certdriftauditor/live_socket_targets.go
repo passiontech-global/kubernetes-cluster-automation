@@ -185,14 +185,11 @@ func buildProbeTargets(svc *corev1.Service, knownTLSSvcs map[string][]int32,
 			targetPorts = []int32{port}
 		}
 		serverName := svc.Name + "." + svc.Namespace + ".svc"
-		// pickServingSecret reports only a real SAN/CN match. The blind
-		// mounted[0] fallback is confined to known TLS references: for a
-		// TLS-port-only Service we cannot prove a mounted Secret serves the
-		// port, so the audit loop re-resolves it from the served certificate.
-		secret, nameMatched := pickServingSecret(mounted, svc.Name, serverName)
-		if isKnownRef && !nameMatched {
-			secret = mounted[0]
-		}
+		// pickServingSecret reports only a real SAN/CN match. Never fall
+		// back blindly to mounted[0] even when isKnownRef is true: a pod may
+		// mount an unrelated client mTLS Secret while serving an in-memory or
+		// Opaque cert; the audit loop still checks matchServedSecret.
+		secret, _ := pickServingSecret(mounted, svc.Name, serverName)
 		if secret.dnsName != "" && !strings.HasPrefix(secret.dnsName, "*.") {
 			serverName = secret.dnsName
 		}

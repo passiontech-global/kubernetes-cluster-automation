@@ -70,6 +70,11 @@ const (
 	// replicateToAnno carries a comma-separated list of target
 	// namespaces (or regexes) on a push-source Secret.
 	replicateToAnno = "replicator.v1.mittwald.de/replicate-to"
+	// replicationAllowedAnno and replicationAllowedNamespacesAnno
+	// control pull-based cross-namespace authorization on the source
+	// Secret in kubernetes-replicator.
+	replicationAllowedAnno           = "replicator.v1.mittwald.de/replication-allowed"
+	replicationAllowedNamespacesAnno = "replicator.v1.mittwald.de/replication-allowed-namespaces"
 	// replicationDriftScans is how many consecutive sweeps a tls.crt
 	// mismatch (or missing replicate-to target) must persist before the
 	// drift gauge fires — a single-scan diff just catches the

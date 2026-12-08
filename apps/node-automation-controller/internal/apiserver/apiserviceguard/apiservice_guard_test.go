@@ -925,3 +925,76 @@ func TestOrphanSweepConflictIsBenignSkip(t *testing.T) {
 		t.Fatalf("conflict on orphan APIService delete incremented queue errors by %v, want 0", got)
 	}
 }
+
+func TestH3OrphanSweepLiveConfirmAndRVPrecondition(t *testing.T) {
+	t.Run("in-place migration between RV=0 list and live Get prevents delete", func(t *testing.T) {
+		stale := asgObj("v1alpha1.migrated.example.com", "dead-ns", "old-svc")
+		stale.SetUID(types.UID("uid-migrated"))
+		stale.SetResourceVersion("10")
+
+		migratedLive := asgObj("v1alpha1.migrated.example.com", "alive", "healthy-svc")
+		migratedLive.SetUID(types.UID("uid-migrated"))
+		migratedLive.SetResourceVersion("11")
+
+		cs := fake.NewSimpleClientset(testutil.Namespace("kube-system"), testutil.Namespace("alive"))
+		dyn := asgDynFake(migratedLive)
+		// Snapshot RV="0" list sees the pre-migration object with dead-ns/old-svc,
+		// while the live Get sees migratedLive (same UID, RV=11, alive/healthy-svc).
+		dyn.PrependReactor("list", "apiservices", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, &unstructured.UnstructuredList{Items: []unstructured.Unstructured{*stale}}, nil
+		})
+		deleteCalled := false
+		dyn.PrependReactor("delete", "apiservices", func(ktesting.Action) (bool, runtime.Object, error) {
+			deleteCalled = true
+			return false, nil, nil
+		})
+
+		g := asgGuard(cs, dyn)
+		if err := g.run(ctx); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if deleteCalled {
+			t.Fatal("orphanSweep deleted an APIService that migrated in-place before live Get")
+		}
+		if !asgExists(t, dyn, "v1alpha1.migrated.example.com") {
+			t.Fatal("migrated APIService disappeared")
+		}
+	})
+
+	t.Run("delete passes both live UID and live ResourceVersion preconditions", func(t *testing.T) {
+		orphan := asgObj("v1alpha1.dead.example.com", "dead-ns", "svc")
+		orphan.SetUID(types.UID("uid-rv-check"))
+		orphan.SetResourceVersion("42")
+
+		cs := fake.NewSimpleClientset(testutil.Namespace("kube-system"))
+		dyn := asgDynFake(orphan)
+		var gotUID types.UID
+		var gotRV string
+		dyn.PrependReactor("delete", "apiservices", func(a ktesting.Action) (bool, runtime.Object, error) {
+			opts := a.(ktesting.DeleteAction).GetDeleteOptions()
+			if opts.Preconditions != nil {
+				if opts.Preconditions.UID != nil {
+					gotUID = *opts.Preconditions.UID
+				}
+				if opts.Preconditions.ResourceVersion != nil {
+					gotRV = *opts.Preconditions.ResourceVersion
+				}
+			}
+			return false, nil, nil
+		})
+
+		g := asgGuard(cs, dyn)
+		if err := g.run(ctx); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if gotUID != "uid-rv-check" {
+			t.Fatalf("delete precondition UID = %q, want uid-rv-check", gotUID)
+		}
+		if gotRV != "42" {
+			t.Fatalf("delete precondition ResourceVersion = %q, want 42", gotRV)
+		}
+		if asgExists(t, dyn, "v1alpha1.dead.example.com") {
+			t.Fatal("orphan APIService not deleted")
+		}
+	})
+}
