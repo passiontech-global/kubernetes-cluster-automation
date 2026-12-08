@@ -434,6 +434,88 @@ func (c *GuardCheck) renewDefragLeaseOnce(
 	return false, errors.New("renew defrag Lease: conflict retries exhausted")
 }
 
+// startDefragLeaseRenewer spawns the HA defrag Lease renewal loop and returns a
+// deterministic cleanup function that stops and joins the renewal goroutine
+// before releasing the Lease.
+func (c *GuardCheck) startDefragLeaseRenewer(
+	ctx, gctx context.Context, gcancel context.CancelFunc,
+) func(rescueAttempted bool) {
+	rctx, rcancel := context.WithCancel(gctx)
+	renewDone := make(chan struct{})
+	nodeName := strings.TrimSpace(c.d.Cfg.NodeName)
+	interval := c.d.Cfg.EtcdGuard.DefragLeaseRenewInterval
+	if cs, cerr := c.d.EnsureKubeClient(); cerr != nil {
+		close(renewDone)
+	} else {
+		go c.renewDefragLeaseLoop(rctx, gcancel, renewDone, cs, nodeName, interval)
+	}
+	return func(rescueAttempted bool) {
+		// Deterministically stop and join renewal before releasing the Lease.
+		rcancel()
+		<-renewDone
+		c.releaseDefragLease(ctx, rescueAttempted)
+	}
+}
+
+func (c *GuardCheck) moveLeaderBeforeDefrag(ctx context.Context, st etcdStatusInfo, followerID uint64) {
+	if st.memberID == 0 || st.memberID != st.leader || followerID == 0 {
+		return
+	}
+	followerHex := etcdmaint.FormatMemberID(followerID)
+	if _, err := c.d.Cfg.EtcdctlFn(ctx, "move-leader", followerHex); err != nil {
+		c.d.State.AppendLogWarn(fmt.Sprintf(
+			"etcdguard: move-leader -> %s failed (continuing with Lease lock): %v", followerHex, err))
+		return
+	}
+	c.d.State.AppendLog(fmt.Sprintf(
+		"ACTION: etcdguard move-leader -> %s before leader online defrag", followerHex))
+	c.d.Actions.WithLabelValues(cdeps.CheckEtcd, "move_leader").Inc()
+}
+
+func (c *GuardCheck) pickHealthyFollowerForMoveLeader(
+	ctx context.Context, st etcdStatusInfo, members []etcdmaint.MemberInfo,
+) uint64 {
+	if st.memberID == 0 || st.memberID != st.leader {
+		return 0
+	}
+	var fallback uint64
+	for _, m := range members {
+		if !m.IsLearner && m.ID != st.memberID {
+			fallback = m.ID
+			break
+		}
+	}
+	if fallback == 0 {
+		return 0
+	}
+	healthEntries, err := c.etcdClusterHealth(ctx)
+	if err != nil {
+		return fallback
+	}
+	healthByURL := make(map[string]etcdmaint.EndpointHealth, len(healthEntries))
+	for _, h := range healthEntries {
+		healthByURL[normalizeEndpointURL(h.Endpoint)] = h
+	}
+	sawAnyPeerHealth := false
+	for _, m := range members {
+		if m.IsLearner || m.ID == st.memberID {
+			continue
+		}
+		for _, cu := range m.ClientURLs {
+			if h, ok := healthByURL[normalizeEndpointURL(cu)]; ok {
+				sawAnyPeerHealth = true
+				if h.Health {
+					return m.ID
+				}
+			}
+		}
+	}
+	if sawAnyPeerHealth {
+		return 0
+	}
+	return fallback
+}
+
 // waitNospaceHAStagger returns true if this member's deterministic sorted
 // memberID slot (idx * 90s) is ready for NOSPACE recovery. Never calls K8s
 // apiserver because Lease writes fail while etcd holds NOSPACE.
@@ -443,6 +525,13 @@ func (c *GuardCheck) waitNospaceHAStagger(ctx context.Context, st etcdStatusInfo
 	}
 	members, err := c.etcdMembers(ctx)
 	if err != nil || len(members) <= 1 {
+		return true
+	}
+	return c.waitHAStaggerWithMembers(st, members)
+}
+
+func (c *GuardCheck) waitHAStaggerWithMembers(st etcdStatusInfo, members []etcdmaint.MemberInfo) bool {
+	if st.memberID == 0 || len(members) <= 1 {
 		return true
 	}
 	sorted := slices.Clone(members)

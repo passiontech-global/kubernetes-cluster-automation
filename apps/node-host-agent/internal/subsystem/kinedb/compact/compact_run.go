@@ -51,6 +51,9 @@ func (g *Guard) guardRun(ctx context.Context, pg, user, pass string,
 	trig, reason := g.guardTrigger(head, crev, rows, retained, res.frozen, prev)
 	g.writeGuardState(head, crev, res.frozen)
 	if !trig {
+		if rows <= g.d.Cfg.RowsMax {
+			g.clearSweepCursor()
+		}
 		return
 	}
 	res.reason = reason
@@ -142,6 +145,9 @@ func (g *Guard) guardRun(ctx context.Context, pg, user, pass string,
 		}
 		target = g.clampStepTarget(crev, target)
 		if !sweepBelow && crev >= target {
+			if rows <= g.d.Cfg.RowsMax {
+				g.clearSweepCursor()
+			}
 			skipped = true
 			res.fired = false
 			note(fmt.Sprintf("compact skipped: compact_rev=%d already >= target=%d", crev, target))
@@ -198,6 +204,8 @@ func (g *Guard) guardRun(ctx context.Context, pg, user, pass string,
 			} else {
 				g.writeSweepCursor(sweepLo)
 			}
+		} else {
+			g.clearSweepCursor()
 		}
 		// The bash re-read compact_rev + rows after the loop —
 		// how far the chunks actually got and the post-VACUUM
@@ -207,9 +215,12 @@ func (g *Guard) guardRun(ctx context.Context, pg, user, pass string,
 			"SELECT COALESCE((SELECT MAX(prev_revision) FROM %s WHERE name='%s'),0), "+
 				"COUNT(*) FROM %[1]s",
 			kdeps.SQLIdent(g.d.Cfg.Table), kdeps.CompactRevKey)); aerr == nil {
-			if after, rows, perr := kdeps.ParsePair(aout); perr == nil {
+			if after, afterRows, perr := kdeps.ParsePair(aout); perr == nil {
 				res.revAfter, res.revSeen = after, true
-				res.rows = rows
+				res.rows = afterRows
+				if afterRows <= g.d.Cfg.RowsMax {
+					g.clearSweepCursor()
+				}
 			}
 		}
 	}

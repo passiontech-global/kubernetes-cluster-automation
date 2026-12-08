@@ -642,3 +642,80 @@ func TestGuardCycleSweepStartsFromCrevDownward(t *testing.T) {
 		t.Fatalf("cycle 2 sweep-cursor = (%d, %v), want 44000000", cur, cerr)
 	}
 }
+
+func TestGuardCycleSweepCursorResetsAtMinIDAndOnHealthyRows(t *testing.T) {
+	t.Run("resets_when_reaching_min_id", func(t *testing.T) {
+		k, fr, dir := fixture(t, []testutil.ExecRule{
+			{Substr: "inspect", Out: "true"},
+			{Substr: "-d postgres -v ON_ERROR_STOP=1", Out: "NOTICE:  deleted=10\n"},
+			guardAfterRule,
+			{Substr: "MAX(id)", Out: "5000500|5000000|500000|1\n"},
+		})
+		// Cycle 1: sweeps [2000000, 5000000], writes sweep-cursor=2000000.
+		res1 := k.Cycle(context.Background())
+		if !res1.ok || !res1.fired {
+			t.Fatalf("cycle 1: res=%+v", res1)
+		}
+		cursorPath := filepath.Join(dir, "guard", guardFileSweepCursor)
+		if cur, cerr := kdeps.ReadIntFile(cursorPath); cerr != nil || cur != 2000000 {
+			t.Fatalf("cycle 1 sweep-cursor = (%d, %v), want 2000000", cur, cerr)
+		}
+
+		// Cycle 2: sweeps [1, 2000000] (sweepLo == minID), clears cursor!
+		fr.ClearLog()
+		res2 := k.Cycle(context.Background())
+		if !res2.ok || !res2.fired {
+			t.Fatalf("cycle 2: res=%+v", res2)
+		}
+		if j2 := fr.Joined(); !strings.Contains(j2, "kp.id >= 1 AND kp.id <= 150001") {
+			t.Fatalf("cycle 2 did not sweep down to minID:\n%s", j2)
+		}
+		if _, err := os.Stat(cursorPath); !os.IsNotExist(err) {
+			t.Fatalf("sweep-cursor not cleared at minID: err=%v", err)
+		}
+
+		// Cycle 3: starts fresh from crev=5000000 ([2000000, 5000000]).
+		fr.ClearLog()
+		res3 := k.Cycle(context.Background())
+		if !res3.ok || !res3.fired {
+			t.Fatalf("cycle 3: res=%+v", res3)
+		}
+		if j3 := fr.Joined(); !strings.Contains(j3, "kp.id >= 2000000 AND kp.id <= 2150000") {
+			t.Fatalf("cycle 3 did not restart from crev:\n%s", j3)
+		}
+	})
+
+	t.Run("resets_when_rows_drop_below_RowsMax", func(t *testing.T) {
+		k, fr, dir := fixture(t, []testutil.ExecRule{
+			{Substr: "inspect", Out: "true"},
+			{Substr: "MAX(id)", Out: "50000500|50000000|100000|1\n"}, // rows <= RowsMax (400000)
+		})
+		cursorPath := filepath.Join(dir, "guard", guardFileSweepCursor)
+		kdeps.WriteIntFile(cursorPath, 44000000)
+
+		res := k.Cycle(context.Background())
+		if !res.ok || res.fired {
+			t.Fatalf("quiet cycle: res=%+v", res)
+		}
+		if _, err := os.Stat(cursorPath); !os.IsNotExist(err) {
+			t.Fatalf("sweep-cursor not cleared when rows <= RowsMax: err=%v", err)
+		}
+
+		// Post-sweep re-read dropping rows <= RowsMax also clears cursor.
+		kdeps.WriteIntFile(cursorPath, 44000000)
+		fr.ClearLog()
+		k.d.Cfg.Run = kdepstest.RunWithStdin(testutil.NewFakeExec(
+			testutil.ExecRule{Substr: "inspect", Out: "true"},
+			testutil.ExecRule{Substr: "-d postgres -v ON_ERROR_STOP=1", Out: "NOTICE:  deleted=200000\n"},
+			testutil.ExecRule{Substr: "SELECT COALESCE((SELECT MAX(prev_revision)", Out: "50000000|250000\n"},
+			testutil.ExecRule{Substr: "MAX(id)", Out: "50000500|50000000|500000|1\n"},
+		))
+		res2 := k.Cycle(context.Background())
+		if !res2.ok || !res2.fired {
+			t.Fatalf("post-sweep cycle: res=%+v", res2)
+		}
+		if _, err := os.Stat(cursorPath); !os.IsNotExist(err) {
+			t.Fatalf("sweep-cursor not cleared when post-sweep rows <= RowsMax: err=%v", err)
+		}
+	})
+}

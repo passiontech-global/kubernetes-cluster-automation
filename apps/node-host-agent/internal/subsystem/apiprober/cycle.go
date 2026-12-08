@@ -100,7 +100,7 @@ func (p *Prober) Cycle(ctx context.Context) {
 		}
 	}()
 
-	fresh, primaryFresh, stale, statusByName, aborted := p.probeBackends(ctx,
+	fresh, primaryFresh, probeErrPrimary, stale, statusByName, aborted := p.probeBackends(ctx,
 		backends, wdir, svnameByAddr)
 	if aborted || ctx.Err() != nil {
 		return
@@ -129,8 +129,11 @@ func (p *Prober) Cycle(ctx context.Context) {
 	// discovered direct controller is fresh, disable the VIP entry so
 	// traffic goes straight to the healthy controller(s). Re-enable
 	// when all direct controllers are healthy again, or when
-	// primaryFresh == 0 (least-bad).
-	p.syncVIP(ctx, backends, stale, usablePrimaryFresh, primaryFresh)
+	// primaryFresh == 0 && probeErrPrimary == 0 (least-bad). When
+	// probeErrPrimary > 0 prevents verifying healthy fallbacks, hold
+	// the VIP's current drained state instead of routing back onto a
+	// known-wedged controller (H-11).
+	p.syncVIP(ctx, backends, stale, usablePrimaryFresh, primaryFresh, probeErrPrimary)
 
 	// Export per-backend enabled state after all transitions.
 	p.exportEnabled(backends)
