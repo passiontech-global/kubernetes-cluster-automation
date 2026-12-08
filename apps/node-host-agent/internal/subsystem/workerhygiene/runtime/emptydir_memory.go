@@ -93,7 +93,10 @@ func (c *EmptyDirMemoryCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		if err := c.d.Cfg.Seams.Host.StatfsFn(statPath, &st); err != nil {
 			continue
 		}
-		used := tmpfsUsedBytes(st)
+		used, isTmpfs := tmpfsUsedBytes(st)
+		if !isTmpfs {
+			continue
+		}
 		pod := podByUID[uid]
 		ns, podName := "unknown", uid
 		var sizeLimit int64
@@ -192,9 +195,15 @@ func emptyDirSizeLimit(pod *corev1.Pod, volName string) int64 {
 	return 0
 }
 
-func tmpfsUsedBytes(st unix.Statfs_t) int64 {
-	if st.Bsize <= 0 || st.Blocks <= st.Bfree {
-		return 0
+// tmpfsUsedBytes returns used bytes for a tmpfs mount, or ok=false when st
+// describes a non-tmpfs filesystem (such as the underlying host ext4/xfs rootfs
+// when container mountPropagation misses the pod tmpfs mount).
+func tmpfsUsedBytes(st unix.Statfs_t) (int64, bool) {
+	if uint64(st.Type) != unix.TMPFS_MAGIC {
+		return 0, false
 	}
-	return int64(st.Blocks-st.Bfree) * st.Bsize
+	if st.Bsize <= 0 || st.Blocks <= st.Bfree {
+		return 0, true
+	}
+	return int64(st.Blocks-st.Bfree) * st.Bsize, true
 }

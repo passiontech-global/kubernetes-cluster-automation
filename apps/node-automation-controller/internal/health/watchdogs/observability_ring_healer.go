@@ -19,6 +19,7 @@ package watchdogs
 import (
 	"context"
 	json "encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -51,6 +52,8 @@ const (
 	obsRingEventReasonForget = "ObservabilityRingPeerForgotten"
 	obsVMAgentEventReason    = "VMAgentPersistentQueueEvicted"
 )
+
+var errRingNotConfigured = errors.New("observability ring endpoint not configured (HTTP 404)")
 
 type obsRingEndpoint struct {
 	component string
@@ -138,6 +141,11 @@ func (p *observabilityPipelineCheck) reconcileObsRings(
 	for _, ep := range endpoints {
 		peers, ferr := p.fetchRingPeers(ctx, ep.url)
 		if ferr != nil {
+			if errors.Is(ferr, errRingNotConfigured) {
+				log.V(1).Info("observability ring endpoint not configured (HTTP 404) — skipping",
+					"component", ep.component, "url", ep.url)
+				continue
+			}
 			failedComponents[ep.component] = true
 			log.Info("WARN: observability ring fetch failed", "component", ep.component, "url", ep.url, "error", ferr)
 			continue
@@ -257,6 +265,9 @@ func (p *observabilityPipelineCheck) fetchRingPeers(ctx context.Context, ringURL
 		return nil, err
 	}
 	defer httpx.DrainAndClose(resp.Body, 4096)
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, errRingNotConfigured
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("GET %s returned HTTP %d", ringURL, resp.StatusCode)
 	}

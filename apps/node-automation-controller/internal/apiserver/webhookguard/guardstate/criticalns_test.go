@@ -183,6 +183,115 @@ func TestCriticalNSMatcherFilteringAndMerge(t *testing.T) {
 		t.Fatalf("ExposedCriticalNamespacesForRules = %v", exposed)
 	}
 
+	// CNPG, cert-manager (+ acme.cert-manager.io), ESO, and *.medik8s.io CRD-only
+	// rules must exempt kmc-* tenant namespaces while still enforcing all 7 base
+	// CriticalSelfHealingNamespaces.
+	safeSnap := &Snapshot{
+		G: &Guard{ExtraCriticalSelfHealingNamespaces: ParseExtraCriticalNamespaces("kmc-cicd")},
+		NS: &corev1.NamespaceList{Items: []corev1.Namespace{
+			{ObjectMeta: metav1.ObjectMeta{Name: "kube-system"}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "kmc-nonprod", Labels: map[string]string{LabelK0smotronCP: "true"}}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "kmc-production", Labels: map[string]string{LabelK0smotronCP: "true"}}},
+		}},
+	}
+	baseOnlySel := &metav1.LabelSelector{
+		MatchExpressions: []metav1.LabelSelectorRequirement{{
+			Key:      "kubernetes.io/metadata.name",
+			Operator: metav1.LabelSelectorOpNotIn,
+			Values:   slices.Clone(CriticalSelfHealingNamespaces),
+		}},
+	}
+	safeMatched, ok := MatchedCriticalNamespaces(safeSnap)
+	if !ok {
+		t.Fatal("expected safeMatched ok=true")
+	}
+
+	safeCRDGroupCases := []struct {
+		name  string
+		rules []admissionv1.RuleWithOperations
+	}{
+		{
+			name:  "cnpg",
+			rules: []admissionv1.RuleWithOperations{{Rule: admissionv1.Rule{APIGroups: []string{"postgresql.cnpg.io"}, Resources: []string{"clusters", "poolers"}}}},
+		},
+		{
+			name:  "cert-manager_and_acme",
+			rules: []admissionv1.RuleWithOperations{{Rule: admissionv1.Rule{APIGroups: []string{"cert-manager.io", "acme.cert-manager.io"}, Resources: []string{"certificates", "challenges"}}}},
+		},
+		{
+			name:  "external-secrets",
+			rules: []admissionv1.RuleWithOperations{{Rule: admissionv1.Rule{APIGroups: []string{"external-secrets.io"}, Resources: []string{"externalsecrets", "secretstores"}}}},
+		},
+		{
+			name: "medik8s_subdomains",
+			rules: []admissionv1.RuleWithOperations{
+				{Rule: admissionv1.Rule{APIGroups: []string{"self-node-remediation.medik8s.io"}, Resources: []string{"selfnoderemediationtemplates"}}},
+				{Rule: admissionv1.Rule{APIGroups: []string{"fence-agents-remediation.medik8s.io"}, Resources: []string{"fenceagentsremediations"}}},
+			},
+		},
+	}
+	for _, tc := range safeCRDGroupCases {
+		t.Run("kmc_exempt_"+tc.name, func(t *testing.T) {
+			if !IsKMCTenantSafeCRDOnlyRules(tc.rules) {
+				t.Fatalf("expected IsKMCTenantSafeCRDOnlyRules=true for %s", tc.name)
+			}
+			gotFiltered := FilterCriticalNamespacesForRules(safeSnap, safeSnap.CriticalNamespaces(), tc.rules)
+			for _, kmc := range []string{"kmc-nonprod", "kmc-production", "kmc-cicd"} {
+				if slices.Contains(gotFiltered, kmc) {
+					t.Fatalf("%s must not require %s exclusion: %v", tc.name, kmc, gotFiltered)
+				}
+			}
+			for _, base := range CriticalSelfHealingNamespaces {
+				if !slices.Contains(gotFiltered, base) {
+					t.Fatalf("%s missing base namespace %q in filtered=%v", tc.name, base, gotFiltered)
+				}
+			}
+			if gotExp := ExposedCriticalNamespacesForRules(safeMatched, safeSnap, safeSnap.CriticalNamespaces(), tc.rules, baseOnlySel); len(gotExp) != 0 {
+				t.Fatalf("%s with base exclusions still exposed: %v", tc.name, gotExp)
+			}
+			// Missing a base namespace must still expose all 7 base namespaces (and never kmc-*).
+			if gotNilExp := ExposedCriticalNamespacesForRules(safeMatched, safeSnap, safeSnap.CriticalNamespaces(), tc.rules, nil); len(gotNilExp) != len(CriticalSelfHealingNamespaces) {
+				t.Fatalf("%s nil selector exposed=%v, want %v", tc.name, gotNilExp, CriticalSelfHealingNamespaces)
+			}
+		})
+	}
+
+	mustExcludeKMCCases := []struct {
+		name  string
+		rules []admissionv1.RuleWithOperations
+	}{
+		{name: "core", rules: []admissionv1.RuleWithOperations{{Rule: admissionv1.Rule{APIGroups: []string{""}, Resources: []string{"pods"}}}}},
+		{name: "apps", rules: []admissionv1.RuleWithOperations{{Rule: admissionv1.Rule{APIGroups: []string{"apps"}, Resources: []string{"deployments"}}}}},
+		{name: "batch", rules: []admissionv1.RuleWithOperations{{Rule: admissionv1.Rule{APIGroups: []string{"batch"}, Resources: []string{"jobs"}}}}},
+		{name: "wildcard", rules: []admissionv1.RuleWithOperations{{Rule: admissionv1.Rule{APIGroups: []string{"*"}, Resources: []string{"*"}}}}},
+		{name: "mixed_cnpg_and_core", rules: []admissionv1.RuleWithOperations{
+			{Rule: admissionv1.Rule{APIGroups: []string{"postgresql.cnpg.io"}, Resources: []string{"clusters"}}},
+			{Rule: admissionv1.Rule{APIGroups: []string{""}, Resources: []string{"pods"}}},
+		}},
+		{name: "bare_medik8s_dot", rules: []admissionv1.RuleWithOperations{{Rule: admissionv1.Rule{APIGroups: []string{".medik8s.io"}, Resources: []string{"*"}}}}},
+		{name: "bare_medik8s_root", rules: []admissionv1.RuleWithOperations{{Rule: admissionv1.Rule{APIGroups: []string{"medik8s.io"}, Resources: []string{"*"}}}}},
+		{name: "empty_rules", rules: nil},
+	}
+	for _, tc := range mustExcludeKMCCases {
+		t.Run("kmc_required_"+tc.name, func(t *testing.T) {
+			if IsKMCTenantSafeCRDOnlyRules(tc.rules) {
+				t.Fatalf("expected IsKMCTenantSafeCRDOnlyRules=false for %s", tc.name)
+			}
+			gotFiltered := FilterCriticalNamespacesForRules(safeSnap, safeSnap.CriticalNamespaces(), tc.rules)
+			for _, kmc := range []string{"kmc-nonprod", "kmc-production", "kmc-cicd"} {
+				if !slices.Contains(gotFiltered, kmc) {
+					t.Fatalf("%s must still require %s exclusion: %v", tc.name, kmc, gotFiltered)
+				}
+			}
+			gotExp := ExposedCriticalNamespacesForRules(safeMatched, safeSnap, safeSnap.CriticalNamespaces(), tc.rules, baseOnlySel)
+			for _, kmc := range []string{"kmc-nonprod", "kmc-production", "kmc-cicd"} {
+				if !slices.Contains(gotExp, kmc) {
+					t.Fatalf("%s with base-only selector must flag missing %s, got %v", tc.name, kmc, gotExp)
+				}
+			}
+		})
+	}
+
 	merged := MergeCriticalNSExclusion(&metav1.LabelSelector{
 		MatchLabels: map[string]string{"team": "a"},
 		MatchExpressions: []metav1.LabelSelectorRequirement{{
