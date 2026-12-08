@@ -67,7 +67,7 @@ const (
 
 	apfQuarantineListWatchQuery = `sum by (user, service_account, namespace, client, flow_schema, priority_level) (rate(apiserver_request_total{verb=~"LIST|WATCH"}[5m]))`
 	apfQuarantineRespBytesQuery = `sum by (user, service_account, namespace, client, flow_schema, priority_level) (rate(apiserver_response_sizes_sum[5m])) or sum by (user, service_account, namespace, client, flow_schema, priority_level) (rate(apiserver_response_sizes_bytes_sum[5m]))`
-	apfQuarantineRejectedQuery  = `sum by (user, service_account, namespace, client, flow_schema, priority_level) (rate(apiserver_flowcontrol_rejected_requests_total[5m]))`
+	apfQuarantineRejectedQuery  = `sum by (user, service_account, namespace, client, flow_schema, priority_level) (rate(apiserver_flowcontrol_rejected_requests_total{priority_level!="selfheal-quarantine",flow_schema!~"selfheal-quarantine-.*"}[5m]))`
 )
 
 var (
@@ -349,6 +349,9 @@ func (c *apfQuarantineBreakerCheck) aggregateStats(lwSamples, respSamples, rejSa
 		}
 	}
 	for _, s := range rejSamples {
+		if isQuarantineAPFLabel(s) {
+			continue
+		}
 		if st := get(s); st != nil {
 			st.rejectedRate += s.Value
 		}
@@ -358,6 +361,12 @@ func (c *apfQuarantineBreakerCheck) aggregateStats(lwSamples, respSamples, rejSa
 		out = append(out, st)
 	}
 	return out
+}
+
+func isQuarantineAPFLabel(s promq.Sample) bool {
+	pl := strings.TrimSpace(s.Label("priority_level"))
+	fs := strings.TrimSpace(s.Label("flow_schema"))
+	return pl == apfQuarantinePLCName || strings.HasPrefix(fs, apfQuarantineFSPrefix)
 }
 
 func isValidQuarantineSA(ns, sa string) bool {

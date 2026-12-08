@@ -307,14 +307,24 @@ func (c *kmsSecretMigratorCheck) reencryptBatch(
 
 	patched := 0
 	attempted := 0
+	disabledSuppressed := 0
 	hadErr := false
 	for i := 0; i < len(pending) && attempted < kmsMigMaxPatchesPerPass; i++ {
 		item := &pending[i]
 		sec := &item.meta
+		if heal.ObjectSelfHealMode(ctx, sec) == heal.SelfHealModeDisabled {
+			// Bound SelfHealDryRun Event/log emission for permanently opted-out
+			// Secrets without starving eligible Secrets behind them.
+			if disabledSuppressed >= kmsMigMaxPatchesPerPass {
+				continue
+			}
+			disabledSuppressed++
+		}
 		payload, err := kube.MergePatchAnnos(map[string]any{
 			kube.AnnoKMSKeyGeneration: item.targetKey,
 		})
 		if err != nil {
+			attempted++
 			d.IncError(ctx)
 			continue
 		}
@@ -336,8 +346,8 @@ func (c *kmsSecretMigratorCheck) reencryptBatch(
 					"secret", sec.Namespace+"/"+sec.Name, "error", perr)
 				break
 			}
+			attempted++
 			if !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
-				attempted++
 				hadErr = true
 				d.IncError(ctx)
 				log.Error(perr, "kms secret re-encrypt patch failed",

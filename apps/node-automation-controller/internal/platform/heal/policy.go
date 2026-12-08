@@ -315,6 +315,9 @@ func (p *Policy) SetFluxConflictHook(fn func(FluxConflictSignal)) {
 
 // FluxPatchGate evaluates whether a desired-state heal patch may write obj under p.
 func (p *Policy) FluxPatchGate(kind string, obj metav1.Object, key string, now time.Time) bool {
+	if obj == nil {
+		return true
+	}
 	loop := p.fluxConflicts.Load()
 	if loop == nil {
 		return true

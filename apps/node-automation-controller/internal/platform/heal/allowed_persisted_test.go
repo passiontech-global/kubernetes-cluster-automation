@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/testhelp"
@@ -187,5 +188,60 @@ func TestAllowedOnNodeAndUpgradeOnlyPersistedNilObjEnforcesHeals(t *testing.T) {
 	}
 	if proceed, unver := Allowed(t.Context(), logr.Discard(), GateOpts{Scope: ScopeClusterWideOnly, SkipBudget: true, Obj: nil, AnnoKey: "passiontech.dev/last-heal", Verdict: nil, CS: cs, Dyn: dyn, Heals: &clear, Key: "k", Cooldown: time.Hour, Now: now}); !proceed || unver {
 		t.Fatalf("AllowedUpgradeOnlyPersisted(nil obj, clear, ok dyn) = (%v,%v), want (true,false)", proceed, unver)
+	}
+}
+
+func TestAllowedSelfHealOptOutWithoutAnnoKey(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+
+	for _, mode := range []string{SelfHealModeDisabled, SelfHealModeAudit} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			pol := NewPolicy()
+			pol.ConfigureBudget(1, time.Hour)
+			var signals []DryRunSignal
+			pol.SetDryRunHook(func(sig DryRunSignal) { signals = append(signals, sig) })
+
+			obj := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:   "apps",
+					Name:        "optout-cm",
+					UID:         "uid-optout",
+					Annotations: map[string]string{kube.AnnoSelfHeal: mode},
+				},
+			}
+			cs := fake.NewSimpleClientset(obj)
+			ctx := WithModule(WithPolicy(t.Context(), pol), "test-mod")
+
+			// Dyn is nil on purpose: Allowed must short-circuit on ObjectSelfHealMode
+			// BEFORE touching the maintenance verdict even when AnnoKey == "".
+			proceed, unver := Allowed(ctx, logr.Discard(), GateOpts{
+				Scope:    ScopeClusterWideOnly,
+				Obj:      obj,
+				AnnoKey:  "",
+				Heals:    &state.CooldownSet{},
+				Key:      "k",
+				Cooldown: time.Hour,
+				CS:       cs,
+				Dyn:      nil,
+				Now:      now,
+				Policy:   pol,
+			})
+			if proceed || unver {
+				t.Fatalf("Allowed(self-heal=%s, AnnoKey=%q) = (%v,%v), want (false,false)", mode, "", proceed, unver)
+			}
+			if len(signals) != 1 || signals[0].Reason != mode {
+				t.Fatalf("dry-run hook signals = %+v, want 1 signal with reason=%q", signals, mode)
+			}
+			evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+			if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != EventReasonDryRun {
+				t.Fatalf("expected 1 %s event, got %+v err=%v", EventReasonDryRun, evs.Items, err)
+			}
+			// Budget grant must remain unspent.
+			if !pol.budgetGate(now) {
+				t.Fatal("budget grant was consumed despite ObjectSelfHealMode suppression")
+			}
+		})
 	}
 }

@@ -39,8 +39,8 @@ const (
 
 // GateOpts configures the unified heal preflight check Allowed:
 // optional wider-of RAM+annotation cooldown (when Obj != nil && AnnoKey != ""),
-// optional object self-heal dry-run check, maintenance-mutex Scope evaluation,
-// and optional fleet Budget gate (unless SkipBudget is true).
+// optional object self-heal dry-run check (when Obj != nil), maintenance-mutex
+// Scope evaluation, and optional fleet Budget gate (unless SkipBudget is true).
 type GateOpts struct {
 	Scope                  MaintenanceScope
 	NodeName               string
@@ -76,12 +76,12 @@ func Allowed(ctx context.Context, log logr.Logger, opts GateOpts) (proceed bool,
 			log.Info("skip heal: persisted stamp inside cooldown", "target", opts.Key)
 			return false, false
 		}
-		if ObjectSelfHealMode(ctx, opts.Obj) != "" {
-			pol.CheckDryRunAt(ctx, opts.CS, opts.Obj, "heal", now)
-			return false, false
-		}
 	} else if opts.Heals != nil && opts.Heals.CooledDown(opts.Key, opts.Cooldown, now) {
 		log.Info("skip heal: inside cooldown", "target", opts.Key)
+		return false, false
+	}
+	if opts.Obj != nil && ObjectSelfHealMode(ctx, opts.Obj) != "" {
+		pol.CheckDryRunAt(ctx, opts.CS, opts.Obj, "heal", now)
 		return false, false
 	}
 

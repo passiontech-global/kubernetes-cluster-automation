@@ -152,3 +152,16 @@ func TestFluxPatchGateNilHookAndConcurrentAllow(t *testing.T) {
 		t.Fatalf("concurrent allowed = %d, want exactly 2 (max=3)", got)
 	}
 }
+
+func TestFluxManagerOfNilAndFluxPatchGateNil(t *testing.T) {
+	t.Parallel()
+	if got := FluxManagerOf(nil); got != "" {
+		t.Fatalf("FluxManagerOf(nil) = %q, want empty", got)
+	}
+	pol := NewPolicy()
+	pol.ConfigureFluxConflictLoop(2, time.Hour)
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	if !pol.FluxPatchGate("Pod", nil, "pod/default/missing", now) {
+		t.Fatal("FluxPatchGate with nil obj returned false, want true")
+	}
+}

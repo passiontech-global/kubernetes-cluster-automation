@@ -82,6 +82,7 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 	c.cleanupDue = false
 
 	existingByName := map[string]*flowcontrolv1.FlowSchema{}
+	expiredThisSweep := map[string]bool{}
 	for i := range existingFSs {
 		fs := &existingFSs[i]
 		ns, sa, ok := parseQuarantineFlowSchemaSA(fs)
@@ -97,6 +98,10 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 				why = "expired"
 			}
 			if c.deleteQuarantineFlowSchema(ctx, log, fs, why, now) {
+				if expired {
+					expiredThisSweep[key] = true
+					c.streaks.Reset(key)
+				}
 				continue
 			}
 		}
@@ -104,7 +109,13 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 		active[key] = apfQuarantineActor{namespace: ns, sa: sa}
 	}
 
-	if len(quarantineReady) == 0 {
+	var toReconcile []*apfSAStats
+	for _, st := range quarantineReady {
+		if !expiredThisSweep[st.key()] {
+			toReconcile = append(toReconcile, st)
+		}
+	}
+	if len(toReconcile) == 0 {
 		return active
 	}
 
@@ -117,7 +128,7 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 	}
 
 	applied := 0
-	for _, st := range quarantineReady {
+	for _, st := range toReconcile {
 		if applied >= apfQuarantineMaxPerSweep {
 			break
 		}

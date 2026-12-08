@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -783,5 +784,59 @@ func TestDaemonSetRolloutWedgeRefundsTargetBreakerOnDeferralAndEmptyStrategyType
 	probetest.Drive(t, t.Context(), chk.Deps(), chk)
 	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), blocker.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("target circuit breaker leaked on dry-run deferrals and blocked real heal")
+	}
+}
+
+func TestDaemonSetRolloutWedgeRespectsParentSelfHealOptOut(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		anno        string
+		dryRun      bool
+		terminating bool
+	}{
+		{name: "parent self-heal=disabled cordoned", anno: heal.SelfHealModeDisabled},
+		{name: "parent self-heal=disabled terminating", anno: heal.SelfHealModeDisabled, terminating: true},
+		{name: "parent self-heal=audit", anno: heal.SelfHealModeAudit},
+		{name: "module dry-run", dryRun: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dsRolloutWedgedGauge.Reset()
+			now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+			ds := wedgedDS("kube-system", "agent-optout")
+			if tc.anno != "" {
+				ds.Annotations = map[string]string{kube.AnnoSelfHeal: tc.anno}
+			}
+			var blocker *corev1.Pod
+			var node *corev1.Node
+			if tc.terminating {
+				blocker = dsPod("kube-system", "agent-optout", "agent-optout-x1", "node-dead", true, "", false)
+				node = dsFencedNode("node-dead")
+			} else {
+				blocker = dsPod("kube-system", "agent-optout", "agent-optout-x1", "node-c1", false, "ImagePullBackOff", false)
+				node = dsStaticCordonedNode("node-c1")
+			}
+			cs, chk := dsWedgeFixture(t, now, ds, blocker, node, dsNode("node-1", true, false))
+			pol := heal.NewPolicy()
+			pol.ConfigureBudget(1, time.Hour)
+			if tc.dryRun {
+				pol.ConfigureDryRun(false, map[string]bool{CheckNameDaemonSetRolloutWedge: true})
+			}
+			chk.Deps().Policy = pol
+
+			ctx := t.Context()
+			probetest.Drive(t, ctx, chk.Deps(), chk)
+			t2 := now.Add(31 * time.Minute)
+			probetest.FreezeNow(chk.Deps(), t2)
+			res := probetest.Drive(t, ctx, chk.Deps(), chk)
+			if res.Pass {
+				t.Fatalf("opted-out DaemonSet wedge must still flag: %+v", res)
+			}
+			if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, blocker.Name, metav1.GetOptions{}); err != nil {
+				t.Fatalf("child pod deleted despite %s: %v", tc.name, err)
+			}
+			if proceed, _ := chk.Deps().HealAllowed(ctx, logr.Discard(), heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Key: "verify-budget", Now: t2}); !proceed {
+				t.Fatalf("budget grant was consumed despite %s", tc.name)
+			}
+		})
 	}
 }

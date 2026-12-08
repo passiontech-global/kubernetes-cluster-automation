@@ -411,3 +411,111 @@ func TestKMSSecretMigratorH6ForbiddenBreakAndDryRunCap(t *testing.T) {
 		}
 	})
 }
+
+func TestKMSSecretMigratorH10ConflictNotFoundAndDisabledCap(t *testing.T) {
+	t.Run("409 Conflict and 404 NotFound increment attempted to bound pass and refund grant", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  func(name string) error
+		}{
+			{
+				name: "409 Conflict",
+				err: func(name string) error {
+					return apierrors.NewConflict(schema.GroupResource{Resource: "secrets"}, name, errors.New("conflict"))
+				},
+			},
+			{
+				name: "404 NotFound",
+				err: func(name string) error {
+					return apierrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, name)
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("NODE_AUTOMATION_KMS_MIGRATION_TARGET_KEY_ID", "kek-v2")
+				t.Setenv("NODE_AUTOMATION_KMS_MIGRATION_HEAL_ENABLED", "true")
+				now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+				total := kmsMigMaxPatchesPerPass + 5
+				objs := make([]runtime.Object, 0, total)
+				for i := range total {
+					objs = append(objs, &corev1.Secret{
+						ObjectMeta: metav1.ObjectMeta{
+							Namespace:         "default",
+							Name:              fmt.Sprintf("sec-%02d", i),
+							CreationTimestamp: metav1.NewTime(now.Add(-time.Hour)),
+						},
+					})
+				}
+				cs := fake.NewSimpleClientset(objs...)
+				var patchCalls atomic.Int32
+				cs.PrependReactor("patch", "secrets", func(a ktesting.Action) (bool, runtime.Object, error) {
+					patchCalls.Add(1)
+					pa := a.(ktesting.PatchAction)
+					return true, nil, tc.err(pa.GetName())
+				})
+
+				p := probetest.NewDeps(cs, probetest.OpDyn())
+				pol := heal.NewPolicy()
+				pol.ConfigureBudget(1, time.Hour)
+				p.Policy = pol
+				probetest.FreezeNow(p, now)
+				chk := NewKMSSecretMigrator(p)
+
+				beforeErr := probetest.CounterSnapshot(t, p.Name)
+				_ = probetest.Drive(t, t.Context(), p, chk)
+				if got := int(patchCalls.Load()); got != kmsMigMaxPatchesPerPass {
+					t.Fatalf("%s patch calls = %d, want cap %d", tc.name, got, kmsMigMaxPatchesPerPass)
+				}
+				probetest.AssertCounterDelta(t, p.Name, beforeErr, 0)
+				if proceed, _ := p.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "verify-refund", Now: now}); !proceed {
+					t.Fatalf("%s must refund fleet budget grant when patched==0", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("self-heal=disabled dry-run event emission is bounded and refunds grant", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_KMS_MIGRATION_TARGET_KEY_ID", "kek-v2")
+		t.Setenv("NODE_AUTOMATION_KMS_MIGRATION_HEAL_ENABLED", "true")
+		now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+		total := kmsMigMaxPatchesPerPass + 10
+		objs := make([]runtime.Object, 0, total)
+		for i := range total {
+			objs = append(objs, &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:         "default",
+					Name:              fmt.Sprintf("disabled-%02d", i),
+					CreationTimestamp: metav1.NewTime(now.Add(-time.Hour)),
+					Annotations:       map[string]string{kube.AnnoSelfHeal: heal.SelfHealModeDisabled},
+				},
+			})
+		}
+		cs := fake.NewSimpleClientset(objs...)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(1, time.Hour)
+		p.Policy = pol
+		probetest.FreezeNow(p, now)
+		chk := NewKMSSecretMigrator(p)
+
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		evs, err := cs.EventsV1().Events("default").List(t.Context(), metav1.ListOptions{})
+		if err != nil {
+			t.Fatalf("list events: %v", err)
+		}
+		dryRunCount := 0
+		for _, ev := range evs.Items {
+			if ev.Reason == heal.EventReasonDryRun {
+				dryRunCount++
+			}
+		}
+		if dryRunCount > kmsMigMaxPatchesPerPass {
+			t.Fatalf("SelfHealDryRun events = %d, want <= %d", dryRunCount, kmsMigMaxPatchesPerPass)
+		}
+		if proceed, _ := p.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "verify-refund", Now: now}); !proceed {
+			t.Fatal("self-heal=disabled sweep with patched==0 must refund fleet budget grant")
+		}
+	})
+}

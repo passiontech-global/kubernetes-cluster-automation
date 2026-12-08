@@ -276,17 +276,11 @@ func TestAPFQuarantineBreakerTTLExpiryAndDryRun(t *testing.T) {
 		t.Fatalf("dry-run must not delete expired FlowSchema: %v", err)
 	}
 
-	// Non-dry-run deletes expired FlowSchema (and re-quarantines with fresh TTL while storm persists).
+	// Non-dry-run deletes expired FlowSchema, resets streak, and does NOT recreate it in the same sweep (H8).
 	probetest.FreezeNow(d, base.Add(time.Minute))
 	_ = probetest.Drive(t, context.Background(), d, chk)
-	gotFS, err := cs.FlowcontrolV1().FlowSchemas().Get(context.Background(), fsName, metav1.GetOptions{})
-	if err != nil {
-		t.Fatalf("expected refreshed FlowSchema while storm active: %v", err)
-	}
-	wantRefreshedUntil := base.Add(time.Minute + apfQuarantineTTL).UTC().Format(time.RFC3339)
-	if gotFS.Annotations[apfQuarantineUntilAnno] != wantRefreshedUntil {
-		t.Fatalf("expected expired FlowSchema deleted and re-created with TTL %q, got %q",
-			wantRefreshedUntil, gotFS.Annotations[apfQuarantineUntilAnno])
+	if _, err := cs.FlowcontrolV1().FlowSchemas().Get(context.Background(), fsName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected expired FlowSchema deleted and not recreated in same sweep, got err=%v", err)
 	}
 	sawDelete := false
 	for _, act := range cs.Actions() {
@@ -297,6 +291,26 @@ func TestAPFQuarantineBreakerTTLExpiryAndDryRun(t *testing.T) {
 	}
 	if !sawDelete {
 		t.Fatal("expected delete action for expired FlowSchema")
+	}
+
+	// Next sweep (+5m) is the unquarantined observation window (streak=1 < 2): still no FlowSchema.
+	probetest.FreezeNow(d, base.Add(6*time.Minute))
+	_ = probetest.Drive(t, context.Background(), d, chk)
+	if _, err := cs.FlowcontrolV1().FlowSchemas().Get(context.Background(), fsName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected >=1 unquarantined observation sweep before re-quarantine, got err=%v", err)
+	}
+
+	// Following sweep (+10m, streak=2 >= 2): persistent storm re-creates FlowSchema with fresh TTL.
+	probetest.FreezeNow(d, base.Add(11*time.Minute))
+	_ = probetest.Drive(t, context.Background(), d, chk)
+	gotFS, err := cs.FlowcontrolV1().FlowSchemas().Get(context.Background(), fsName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("expected re-quarantined FlowSchema after persistent storm, got err=%v", err)
+	}
+	wantRefreshedUntil := base.Add(11*time.Minute + apfQuarantineTTL).UTC().Format(time.RFC3339)
+	if gotFS.Annotations[apfQuarantineUntilAnno] != wantRefreshedUntil {
+		t.Fatalf("expected re-created FlowSchema TTL %q, got %q",
+			wantRefreshedUntil, gotFS.Annotations[apfQuarantineUntilAnno])
 	}
 
 	// Ensure WarningEvent emitted has valid namespace and reason.
@@ -474,4 +488,149 @@ func TestAPFQuarantineBreakerCircuitOpenPreservesInfraErr(t *testing.T) {
 	if apiQueries.Load() != beforeQueries {
 		t.Fatalf("expected 0 extra PromQL queries when circuit is open, got %d", apiQueries.Load()-beforeQueries)
 	}
+}
+
+func TestAPFQuarantineBreakerH8SelfFeedbackAndTTLObservationSweep(t *testing.T) {
+	apfQuarantineStormGauge.Reset()
+	apfQuarantineActiveGauge.Reset()
+	t.Cleanup(func() {
+		apfQuarantineStormGauge.Reset()
+		apfQuarantineActiveGauge.Reset()
+	})
+
+	t.Run("PromQL and aggregateStats exclude selfheal-quarantine rejections", func(t *testing.T) {
+		if !strings.Contains(apfQuarantineRejectedQuery, `priority_level!="selfheal-quarantine"`) ||
+			!strings.Contains(apfQuarantineRejectedQuery, `flow_schema!~"selfheal-quarantine-.*"`) {
+			t.Fatalf("apfQuarantineRejectedQuery must exclude selfheal-quarantine rejections: %s", apfQuarantineRejectedQuery)
+		}
+
+		chk := &apfQuarantineBreakerCheck{cfg: apfQuarantineConfigFromEnv()}
+		rejSamples := []promq.Sample{
+			// Quarantined SA's own rejections under selfheal-quarantine PLC/FlowSchema must be ignored.
+			{Metric: map[string]string{
+				"user":           "system:serviceaccount:apps:chatty",
+				"priority_level": apfQuarantinePLCName,
+				"flow_schema":    quarantineFlowSchemaName("apps", "chatty"),
+			}, Value: 20},
+			// FlowSchema prefix alone without priority_level label must also be ignored.
+			{Metric: map[string]string{
+				"user":        "system:serviceaccount:apps:chatty-fs",
+				"flow_schema": apfQuarantineFSPrefix + "deadbeef",
+			}, Value: 20},
+			// Observe-only sample under selfheal-quarantine must also be ignored.
+			{Metric: map[string]string{
+				"priority_level": apfQuarantinePLCName,
+				"flow_schema":    apfQuarantineFSPrefix + "observe",
+			}, Value: 20},
+			// Real rejection on non-quarantine PLC must still count.
+			{Metric: map[string]string{
+				"user":           "system:serviceaccount:apps:real-storm",
+				"priority_level": "workload-low",
+				"flow_schema":    "service-accounts",
+			}, Value: 2.5},
+		}
+		stats := chk.aggregateStats(nil, nil, rejSamples)
+		if len(stats) != 1 || stats[0].key() != "apps/real-storm" || stats[0].rejectedRate != 2.5 {
+			t.Fatalf("unexpected aggregated stats: %+v", stats)
+		}
+	})
+
+	t.Run("quarantine rejections do not block recovery or trigger TTL feedback loop", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_APF_QUARANTINE_HEAL_ENABLED", "true")
+		heal.ConfigureBudget(10, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		base := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+		var lwRate atomic.Int64
+		var selfRejRate atomic.Int64
+		lwRate.Store(40)
+
+		srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			switch {
+			case strings.Contains(query, "apiserver_request_total"):
+				if r := lwRate.Load(); r > 0 {
+					return []probetest.PromTestSample{{
+						Labels: map[string]string{
+							"user":           "system:serviceaccount:apps:noisy",
+							"priority_level": apfQuarantinePLCName,
+							"flow_schema":    quarantineFlowSchemaName("apps", "noisy"),
+						},
+						Value: float64(r),
+					}}
+				}
+			case strings.Contains(query, "apiserver_flowcontrol_rejected_requests_total"):
+				if r := selfRejRate.Load(); r > 0 {
+					return []probetest.PromTestSample{{
+						Labels: map[string]string{
+							"user":           "system:serviceaccount:apps:noisy",
+							"priority_level": apfQuarantinePLCName,
+							"flow_schema":    quarantineFlowSchemaName("apps", "noisy"),
+						},
+						Value: float64(r),
+					}}
+				}
+			}
+			return nil
+		})
+
+		cs := fake.NewSimpleClientset()
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		d.Cfg.HTTPContent.URL = srv.URL
+		d.HTTPClient = srv.Client()
+		chk := NewAPFQuarantineBreakerCheck(d)
+		fsName := quarantineFlowSchemaName("apps", "noisy")
+
+		// Sweep 1 & 2: LIST/WATCH storm creates quarantine FlowSchema.
+		probetest.FreezeNow(d, base)
+		_ = probetest.Drive(t, context.Background(), d, chk)
+		probetest.FreezeNow(d, base.Add(5*time.Minute))
+		_ = probetest.Drive(t, context.Background(), d, chk)
+		if _, err := cs.FlowcontrolV1().FlowSchemas().Get(context.Background(), fsName, metav1.GetOptions{}); err != nil {
+			t.Fatalf("expected quarantine FlowSchema created: %v", err)
+		}
+
+		// Sweep 3: real LIST/WATCH storm drops to 0, but selfheal-quarantine rejections persist at 5/s.
+		// Because selfheal-quarantine rejections are excluded, SA recovers and FlowSchema is deleted.
+		lwRate.Store(0)
+		selfRejRate.Store(5)
+		probetest.FreezeNow(d, base.Add(10*time.Minute))
+		res := probetest.Drive(t, context.Background(), d, chk)
+		if !res.Pass {
+			t.Fatalf("expected recovery pass despite selfheal-quarantine rejections, got %+v", res)
+		}
+		if _, err := cs.FlowcontrolV1().FlowSchemas().Get(context.Background(), fsName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected FlowSchema deleted upon recovery, got err=%v", err)
+		}
+	})
+
+	t.Run("reconcileQuarantine resets streak on TTL expiry and grants observation sweep", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_APF_QUARANTINE_HEAL_ENABLED", "true")
+		heal.ConfigureBudget(10, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		now := time.Date(2026, 12, 8, 13, 0, 0, 0, time.UTC)
+		expiredFS := desiredQuarantineFlowSchema("apps", "burst", now.Add(-40*time.Minute))
+		expiredFS.UID = "uid-expired"
+		cs := fake.NewSimpleClientset(expiredFS)
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := &apfQuarantineBreakerCheck{
+			Deps: d,
+			cfg:  apfQuarantineConfigFromEnv(),
+		}
+		key := "apps/burst"
+		chk.streaks.Hit(key)
+		chk.streaks.Hit(key)
+		st := &apfSAStats{namespace: "apps", sa: "burst", listWatchRate: 40}
+
+		active := chk.reconcileQuarantine(context.Background(), logr.Discard(), now, []*apfSAStats{st}, map[string]bool{key: true})
+		if len(active) != 0 {
+			t.Fatalf("expected expired FlowSchema not active in expiry sweep, got %+v", active)
+		}
+		if chk.streaks.Count(key) != 0 {
+			t.Fatalf("expected streak reset to 0 on TTL expiry, got %d", chk.streaks.Count(key))
+		}
+		if _, err := cs.FlowcontrolV1().FlowSchemas().Get(context.Background(), expiredFS.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected expired FlowSchema deleted and not recreated in same sweep, got err=%v", err)
+		}
+	})
 }
