@@ -287,6 +287,56 @@ func journalShowsHostconfigOff(trimmed string) bool {
 	return false
 }
 
+func isRolloutRelevantErrorLine(trimmed string) bool {
+	if idx := strings.IndexByte(trimmed, '{'); idx >= 0 {
+		var rec struct {
+			Level  string `json:"level"`
+			Logger string `json:"logger"`
+			Msg    string `json:"msg"`
+		}
+		if err := json.Unmarshal([]byte(trimmed[idx:]), &rec); err == nil {
+			if rec.Logger != "" {
+				switch rec.Logger {
+				case "hostconfig", "agent", "main", "hubsync":
+					return true
+				default:
+					return false
+				}
+			}
+			return !hasUnrelatedSubsystemPrefix(rec.Msg)
+		}
+	}
+	for tok := range strings.FieldsSeq(trimmed) {
+		if raw, ok := strings.CutPrefix(tok, "logger="); ok {
+			val := strings.Trim(raw, `"'`)
+			switch val {
+			case "", "hostconfig", "agent", "main", "hubsync":
+				return true
+			default:
+				return false
+			}
+		}
+	}
+	if strings.Contains(trimmed, "hostconfig") {
+		return true
+	}
+	return !hasUnrelatedSubsystemPrefix(trimmed)
+}
+
+func hasUnrelatedSubsystemPrefix(s string) bool {
+	lower := strings.ToLower(s)
+	for _, sub := range []string{
+		"nethealth:", "apiprober:", "kinedb:", "controllerhygiene:",
+		"hostmetrics:", "janitor:", "nodereporter:", "workerhygiene:",
+		"sweeper:", "concoursecache:", "escalate:",
+	} {
+		if strings.Contains(lower, sub) {
+			return true
+		}
+	}
+	return false
+}
+
 func verifyCanaryJournal(journalOut string, hostconfigEnabled bool) error {
 	errorLines := 0
 	hostconfigClean := false
@@ -305,9 +355,10 @@ func verifyCanaryJournal(journalOut string, hostconfigEnabled bool) error {
 			strings.Contains(trimmed, "status=1/FAILURE") {
 			return fmt.Errorf("canary journal contains fatal failure: %s", trimmed)
 		}
-		if strings.Contains(trimmed, "level=ERROR") ||
+		if (strings.Contains(trimmed, "level=ERROR") ||
 			strings.Contains(trimmed, `"level":"ERROR"`) ||
-			strings.Contains(trimmed, " ERROR ") {
+			strings.Contains(trimmed, " ERROR ")) &&
+			isRolloutRelevantErrorLine(trimmed) {
 			errorLines++
 		}
 		if isHostconfigCycleClean(trimmed) {

@@ -64,6 +64,8 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 #     zoneinfo that lookup always fails and the fallback reports the
 #     wall clock as UTC, skewing k0scontroller.service's age by the
 #     host's UTC offset.
+#   ca-certificates      — system CA trust store for outbound HTTPS
+#     (s3v4 R2 backups, dr-verify, Telegram).
 # Host tools (systemctl, journalctl, nft, sshd, apt-get, haproxy, chronyc, ...)
 # are exec'd via `nsenter -m` → they resolve in the HOST mount ns and
 # intentionally do NOT ship here.
@@ -72,7 +74,7 @@ FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5
 # the floating alpine:3.24 tag would break the build whenever upstream
 # bumps a package.
 # hadolint ignore=DL3018
-RUN apk add --no-cache util-linux iproute2-minimal iproute2-ss iputils-ping conntrack-tools tini tzdata
+RUN apk add --no-cache util-linux iproute2-minimal iproute2-ss iputils-ping conntrack-tools tini tzdata ca-certificates
 COPY --from=build /out/node-host-agent /node-host-agent
 USER 65532:65532
 # tini -s: the DaemonSet runs hostPID:true, so tini shares the HOST pid

@@ -5,17 +5,24 @@ package kernelfail
 import (
 	"context"
 	"errors"
+	"io"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/escalate"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 func TestParseTimesyncStatusOffset(t *testing.T) {
@@ -378,7 +385,7 @@ func TestClockSkewProbeTimesyncdFallback(t *testing.T) {
 	t.Run("prefers systemd.Client over RunHostCmd systemctl forks", func(t *testing.T) {
 		f := kfixture(t)
 		f.r.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
-			tx.Offset = 2_000_000 // +2s in us (> 0.5s)
+			tx.Offset = -2_000_000 // -2s in us (bounded forward step > 0.5s)
 			tx.Status = 0
 			return 0, nil
 		}
@@ -481,5 +488,262 @@ func TestClockSkewProbeTimesyncdFallback(t *testing.T) {
 		if forks != 2 {
 			t.Fatalf("forks=%d want 2 after 5m backoff", forks)
 		}
+	})
+}
+
+func TestClockSkewINC11SlewVsStepGuards(t *testing.T) {
+	t.Run("control-plane, etcd, and kine DB hosts are strictly slew-only even on forward skew or unsynced", func(t *testing.T) {
+		roles := []struct {
+			name string
+			file string
+		}{
+			{name: "k0scontroller", file: filepath.Join("etc", "systemd", "system", "k0scontroller.service")},
+			{name: "kine_unit", file: filepath.Join("etc", "systemd", "system", "kine.service")},
+			{name: "etcd_unit", file: filepath.Join("etc", "systemd", "system", "etcd.service")},
+			{name: "kine_db_env", file: filepath.Join("opt", "apps", "postgres", ".env")},
+		}
+		for _, role := range roles {
+			t.Run(role.name, func(t *testing.T) {
+				f := kfixture(t)
+				testutil.WriteFile(t, filepath.Join(f.deps.HostRoot, role.file), "role=true\n")
+				testutil.WriteFile(t, filepath.Join(f.deps.HostRoot, "usr", "bin", "chronyc"), "#!/bin/sh\n")
+				var stepped bool
+				var escalated atomic.Int32
+				var escBody string
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					b, _ := io.ReadAll(r.Body)
+					escBody = string(b)
+					escalated.Add(1)
+					w.WriteHeader(http.StatusOK)
+				}))
+				defer srv.Close()
+				esc := escalate.New(escalate.Config{
+					WebhookURL: srv.URL,
+					NodeName:   "cp-01",
+					Timeout:    time.Second,
+					Cooldown:   time.Minute,
+				})
+				defer esc.Close()
+				f.r.deps.Escalate = esc
+				f.r.deps.NodeName = "cp-01"
+				f.r.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
+					tx.Offset = -3_000_000 // -3s slow (would step on unheld worker)
+					tx.Status = unix.STA_UNSYNC
+					return 0, nil
+				}
+				f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
+					switch strings.Join(argv, " ") {
+					case "chronyc tracking":
+						return "System time     : 3.0 seconds slow of NTP time\n" +
+							"Leap status     : Not synchronised\n", nil
+					case "chronyc makestep":
+						stepped = true
+						return "", nil
+					default:
+						stepped = true
+						return "", errors.New("unexpected command: " + strings.Join(argv, " "))
+					}
+				}
+				for i := 0; i < clockSkewLatchNeeded; i++ {
+					f.r.checkClockSkew(context.Background())
+				}
+				if stepped {
+					t.Fatalf("%s must be strictly slew-only (never run makestep or restart timesyncd)", role.name)
+				}
+				if _, err := os.Stat(filepath.Join(f.deps.StateDir, "state-clock-skew")); err != nil {
+					t.Fatalf("%s missing ClockSkewDetected latch: %v", role.name, err)
+				}
+				if _, err := os.Stat(f.r.statePath(clockSteppedMarkerFile)); !os.IsNotExist(err) {
+					t.Fatalf("%s wrote clock-stepped-at despite slew-only", role.name)
+				}
+				deadline := time.Now().Add(2 * time.Second)
+				for escalated.Load() == 0 && time.Now().Before(deadline) {
+					time.Sleep(10 * time.Millisecond)
+				}
+				if escalated.Load() == 0 || !strings.Contains(escBody, "ClockSkewDetected") {
+					t.Fatalf("%s expected ClockSkewDetected escalation, count=%d body=%q", role.name, escalated.Load(), escBody)
+				}
+			})
+		}
+	})
+
+	t.Run("worker forbids backward step >1.0s unless cordoned (fail-closed on nil/error/uncordoned)", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			coord       *nodecoord.Coord
+			wantStepped bool
+		}{
+			{
+				name:        "coord_nil_fail_closed",
+				coord:       nil,
+				wantStepped: false,
+			},
+			{
+				name: "coord_getnode_error_fail_closed",
+				coord: &nodecoord.Coord{
+					GetNode: func(context.Context) (map[string]string, []string, error) {
+						return nil, nil, errors.New("apiserver timeout")
+					},
+				},
+				wantStepped: false,
+			},
+			{
+				name: "worker_uncordoned_forbids_backward_step",
+				coord: &nodecoord.Coord{
+					GetNode: func(context.Context) (map[string]string, []string, error) {
+						return nil, []string{"node.kubernetes.io/disk-pressure"}, nil
+					},
+				},
+				wantStepped: false,
+			},
+			{
+				name: "worker_cordoned_allows_backward_step",
+				coord: &nodecoord.Coord{
+					GetNode: func(context.Context) (map[string]string, []string, error) {
+						return nil, []string{taintNodeUnschedulable}, nil
+					},
+				},
+				wantStepped: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := kfixture(t)
+				testutil.WriteFile(t, filepath.Join(f.deps.HostRoot, "usr", "bin", "chronyc"), "#!/bin/sh\n")
+				f.r.deps.Coord = tc.coord
+				f.r.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
+					tx.Offset = 3_000_000 // +3s fast (backward step)
+					tx.Status = 0
+					return 0, nil
+				}
+				var stepped bool
+				f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
+					switch strings.Join(argv, " ") {
+					case "chronyc tracking":
+						return "System time     : 3.0 seconds fast of NTP time\nLeap status     : Normal\n", nil
+					case "chronyc makestep":
+						stepped = true
+						return "", nil
+					default:
+						return "", errors.New("unexpected: " + strings.Join(argv, " "))
+					}
+				}
+				for i := 0; i < clockSkewLatchNeeded; i++ {
+					f.r.checkClockSkew(context.Background())
+				}
+				if stepped != tc.wantStepped {
+					t.Fatalf("stepped=%v want %v", stepped, tc.wantStepped)
+				}
+				if _, err := os.Stat(filepath.Join(f.deps.StateDir, "state-clock-skew")); err != nil {
+					t.Fatalf("state-clock-skew latch missing: %v", err)
+				}
+				_, markerErr := os.Stat(f.r.statePath(clockSteppedMarkerFile))
+				if tc.wantStepped && markerErr != nil {
+					t.Fatalf("clock-stepped-at marker missing after step: %v", markerErr)
+				}
+				if !tc.wantStepped && !os.IsNotExist(markerErr) {
+					t.Fatalf("clock-stepped-at marker written when step suppressed")
+				}
+			})
+		}
+	})
+
+	t.Run("worker bounded forward step gated behind HoldLocalAction and <=10s bound", func(t *testing.T) {
+		now := time.Unix(1_700_000_000, 0)
+
+		t.Run("held_by_maintenance_suppresses_forward_step", func(t *testing.T) {
+			f := kfixture(t)
+			testutil.WriteFile(t, filepath.Join(f.deps.HostRoot, "usr", "bin", "chronyc"), "#!/bin/sh\n")
+			f.r.deps.Coord = &nodecoord.Coord{
+				Now: func() time.Time { return now },
+				GetNode: func(context.Context) (map[string]string, []string, error) {
+					return map[string]string{
+						nodecond.AnnoClusterMaintenanceUntil: now.Add(5 * time.Minute).UTC().Format(time.RFC3339),
+					}, nil, nil
+				},
+			}
+			f.r.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
+				tx.Offset = -4_000_000 // -4s slow (inside 0.5..10s)
+				tx.Status = 0
+				return 0, nil
+			}
+			var stepped bool
+			f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
+				if strings.Join(argv, " ") == "chronyc tracking" {
+					return "System time     : 4.0 seconds slow of NTP time\nLeap status     : Normal\n", nil
+				}
+				if strings.Join(argv, " ") == "chronyc makestep" {
+					stepped = true
+				}
+				return "", nil
+			}
+			f.r.checkClockSkew(context.Background())
+			if stepped {
+				t.Fatal("forward step must be suppressed when HoldLocalAction is active")
+			}
+		})
+
+		t.Run("unheld_worker_steps_forward_inside_10s_bound", func(t *testing.T) {
+			f := kfixture(t)
+			testutil.WriteFile(t, filepath.Join(f.deps.HostRoot, "usr", "bin", "chronyc"), "#!/bin/sh\n")
+			f.r.deps.Coord = &nodecoord.Coord{
+				Now: func() time.Time { return now },
+				GetNode: func(context.Context) (map[string]string, []string, error) {
+					return map[string]string{}, nil, nil
+				},
+			}
+			f.r.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
+				tx.Offset = -4_000_000 // -4s slow
+				tx.Status = 0
+				return 0, nil
+			}
+			var stepped bool
+			f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
+				if strings.Join(argv, " ") == "chronyc tracking" {
+					return "System time     : 4.0 seconds slow of NTP time\nLeap status     : Normal\n", nil
+				}
+				if strings.Join(argv, " ") == "chronyc makestep" {
+					stepped = true
+					return "", nil
+				}
+				return "", nil
+			}
+			f.r.checkClockSkew(context.Background())
+			if !stepped {
+				t.Fatal("bounded forward step (-4s) on unheld worker did not run makestep")
+			}
+			if _, err := os.Stat(f.r.statePath(clockSteppedMarkerFile)); err != nil {
+				t.Fatalf("clock-stepped-at missing after forward step: %v", err)
+			}
+		})
+
+		t.Run("uncordoned_worker_rejects_forward_step_over_10s", func(t *testing.T) {
+			f := kfixture(t)
+			testutil.WriteFile(t, filepath.Join(f.deps.HostRoot, "usr", "bin", "chronyc"), "#!/bin/sh\n")
+			f.r.deps.Coord = &nodecoord.Coord{
+				Now: func() time.Time { return now },
+				GetNode: func(context.Context) (map[string]string, []string, error) {
+					return map[string]string{}, nil, nil
+				},
+			}
+			f.r.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
+				tx.Offset = -15_000_000 // -15s slow (> 10s bound)
+				tx.Status = 0
+				return 0, nil
+			}
+			var stepped bool
+			f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
+				if strings.Join(argv, " ") == "chronyc tracking" {
+					return "System time     : 15.0 seconds slow of NTP time\nLeap status     : Normal\n", nil
+				}
+				if strings.Join(argv, " ") == "chronyc makestep" {
+					stepped = true
+				}
+				return "", nil
+			}
+			f.r.checkClockSkew(context.Background())
+			if stepped {
+				t.Fatal("forward step >10s on uncordoned worker must be slew-only")
+			}
+		})
 	})
 }

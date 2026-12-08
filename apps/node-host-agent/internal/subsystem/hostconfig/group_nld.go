@@ -17,6 +17,7 @@ import (
 func (c *cyc) groupNLD() {
 	r, ctx := c.r, c.ctx
 	stubListening := false
+	probeErr := false
 	// netlinkx sock_diag replaces the `ss -lntu` fork — pid 1 is
 	// host init, so its netns is the host table systemd-resolved
 	// binds. The resolved stub always binds TCP+UDP :53 together,
@@ -27,17 +28,20 @@ func (c *cyc) groupNLD() {
 			_, stubListening = addrs["127.0.0.54:53"]
 		}
 	} else {
-		// Best-effort detection — a failed probe leaves
-		// stubListening=false and the rest of T4 still converges.
-		logger().Warn("T4: listener census failed — cannot detect resolved stub listener; continuing",
+		// Fail closed on stub-disable when the listener probe errors
+		// so we never write DNSStubListener=no while /etc/resolv.conf
+		// still targets 127.0.0.53:53 (H-01); nft guard still converges.
+		probeErr = true
+		logger().Warn("T4: listener census failed — cannot detect resolved stub listener; refusing stub disable",
 			"error", err)
 	}
 	if c.resolvedRunning() {
 		// ansible.builtin.fail parity: stub listening but no real
-		// resolv.conf to repoint to => refuse the whole stub-disable
-		// path (writing DNSStubListener=no here would black out DNS).
-		refuse := false
-		if stubListening {
+		// resolv.conf to repoint to (or probe/repoint error) => refuse
+		// the whole stub-disable path (writing DNSStubListener=no here
+		// would black out DNS).
+		refuse := probeErr
+		if !refuse && stubListening {
 			if !r.fileExists("/run/systemd/resolve/resolv.conf") {
 				c.err("T4: resolved stub listening but no real resolv.conf — refusing to disable stub",
 					"path", "/run/systemd/resolve/resolv.conf")
@@ -55,10 +59,12 @@ func (c *cyc) groupNLD() {
 					if err := os.Symlink("/run/systemd/resolve/resolv.conf", tmp); err != nil {
 						c.err("T4: resolv.conf temp symlink failed — DNS not repointed",
 							"path", dst, "error", err)
+						refuse = true
 					} else if err := os.Rename(tmp, dst); err != nil {
 						_ = os.Remove(tmp)
 						c.err("T4: resolv.conf symlink repoint failed — DNS not repointed",
 							"path", dst, "error", err)
+						refuse = true
 					}
 				}
 			}

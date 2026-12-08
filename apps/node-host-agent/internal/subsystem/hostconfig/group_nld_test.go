@@ -152,6 +152,12 @@ func TestNLDRepointFailureArms(t *testing.T) {
 		if _, err := os.Lstat(filepath.Join(etc, "resolv.conf.hostconfig.tmp")); !os.IsNotExist(err) {
 			t.Fatal("temp symlink lingered after the failure")
 		}
+		if hostExists(r, "/etc/systemd/resolved.conf.d/99-nodelocal-stub.conf") {
+			t.Fatal("stub-off drop-in written despite symlink creation failure")
+		}
+		if len(sr.CallsMatching("systemctl restart systemd-resolved.service")) > 0 {
+			t.Fatal("systemd-resolved restarted despite symlink creation failure")
+		}
 	})
 	t.Run("rename_onto_dir_failed", func(t *testing.T) {
 		r, sr, c := nldFixture(t)
@@ -168,7 +174,48 @@ func TestNLDRepointFailureArms(t *testing.T) {
 		if _, err := os.Lstat(filepath.Join(r.cfg.HostRoot, "/etc/resolv.conf.hostconfig.tmp")); !os.IsNotExist(err) {
 			t.Fatal("temp symlink lingered after the rename failure")
 		}
+		if hostExists(r, "/etc/systemd/resolved.conf.d/99-nodelocal-stub.conf") {
+			t.Fatal("stub-off drop-in written despite resolv.conf rename failure")
+		}
+		if len(sr.CallsMatching("systemctl restart systemd-resolved.service")) > 0 {
+			t.Fatal("systemd-resolved restarted despite resolv.conf rename failure")
+		}
 	})
+}
+
+func TestNLDListenAddrsErrorRefusesStubDisable(t *testing.T) {
+	vars := writeVarsDir(t, "")
+	sr := newScripted(map[string]string{
+		"systemctl show systemd-resolved.service": "active",
+	}, nil)
+	r, err := New(Config{
+		NodeName:      "node-b",
+		HostRoot:      t.TempDir(),
+		VarsDir:       vars,
+		Runner:        sr,
+		ListenAddrsFn: listenAddrsErr(errors.New("sock_diag timeout")),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostWrite(t, r, "/run/systemd/resolve/resolv.conf", "nameserver 10.0.0.2\n")
+	hostWrite(t, r, "/etc/resolv.conf", "nameserver 127.0.0.53\n")
+	c := loadCyc(t, r, vars, "node-b")
+	c.groupNLD()
+
+	if hostExists(r, "/etc/systemd/resolved.conf.d/99-nodelocal-stub.conf") {
+		t.Fatal("DNSStubListener=no written despite ListenAddrsFn error — host DNS blackout risk")
+	}
+	if len(sr.CallsMatching("systemctl restart systemd-resolved.service")) > 0 {
+		t.Fatal("systemd-resolved restarted despite ListenAddrsFn error")
+	}
+	if !hostExists(r, "/etc/nodelocaldns-guard.nft") {
+		t.Fatal("nodelocaldns guard nft not converged when ListenAddrsFn failed")
+	}
+	nft := hostRead(t, r, "/etc/nodelocaldns-guard.nft")
+	if !strings.Contains(nft, `iifname "lo" accept`) {
+		t.Fatalf("nodelocaldns guard missing loopback accept:\n%s", nft)
+	}
 }
 
 // TestNLDAllowSourcesScalarNode — a scalar (non-mapping) registry

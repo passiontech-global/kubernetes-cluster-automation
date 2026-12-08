@@ -19,6 +19,7 @@ import (
 
 const (
 	breakerAnnotationKey          = "hubsync.node-ops.io/rollout-breaker-sha256"
+	breakerVarsFPAnnotationKey    = "hubsync.node-ops.io/rollout-breaker-vars-fp"
 	breakerReasonAnnotationKey    = "hubsync.node-ops.io/rollout-breaker-reason"
 	breakerResetAnnotationKey     = "hubsync.node-ops.io/rollout-breaker-reset"
 	breakerEpochAnnotationKey     = "hubsync.node-ops.io/rollout-breaker-epoch"
@@ -71,7 +72,7 @@ func appendHaltedSHA(raw, sha string) string {
 	return strings.Join(shas, ",")
 }
 
-func (s *Syncer) checkRolloutBreaker(ctx context.Context, localSum string) (bool, error) {
+func (s *Syncer) checkRolloutBreaker(ctx context.Context, localSum, varsFP string) (bool, error) {
 	s.lease.opMu.Lock()
 	defer s.lease.opMu.Unlock()
 
@@ -83,6 +84,7 @@ func (s *Syncer) checkRolloutBreaker(ctx context.Context, localSum string) (bool
 		return false, err
 	}
 	haltedSHA := strings.TrimSpace(cur.Annotations[breakerAnnotationKey])
+	haltedVarsFP := strings.TrimSpace(cur.Annotations[breakerVarsFPAnnotationKey])
 	haltedSet := parseHaltedSHASet(cur.Annotations[breakerHaltedSetAnnotationKey])
 	if haltedSHA == "" && len(haltedSet) == 0 {
 		return false, nil
@@ -93,7 +95,18 @@ func (s *Syncer) checkRolloutBreaker(ctx context.Context, localSum string) (bool
 		}
 		return false, nil
 	}
-	if (haltedSHA != "" && haltedSHA == localSum) || (localSum != "" && slices.Contains(haltedSet, localSum)) {
+	if localSum != "" && slices.Contains(haltedSet, localSum) {
+		s.rolloutHalted.WithLabelValues(localSum).Set(1)
+		return true, nil
+	}
+	if haltedSHA != "" && haltedSHA == localSum {
+		if haltedVarsFP != "" && varsFP != "" && varsFP != haltedVarsFP {
+			// Vars-only failure cleared automatically when vars/certs changed.
+			if err := s.clearRolloutBreakerLocked(ctx, haltedSHA, false); err != nil {
+				return false, err
+			}
+			return false, nil
+		}
 		s.rolloutHalted.WithLabelValues(localSum).Set(1)
 		return true, nil
 	}
@@ -133,6 +146,7 @@ func (s *Syncer) clearRolloutBreakerLocked(ctx context.Context, prevSHA string, 
 			return nil
 		}
 		delete(cur.Annotations, breakerAnnotationKey)
+		delete(cur.Annotations, breakerVarsFPAnnotationKey)
 		delete(cur.Annotations, breakerReasonAnnotationKey)
 		delete(cur.Annotations, breakerResetAnnotationKey)
 		delete(cur.Annotations, breakerEpochAnnotationKey)
@@ -152,7 +166,7 @@ func (s *Syncer) clearRolloutBreakerLocked(ctx context.Context, prevSHA string, 
 	return errors.New("clear rollout breaker: conflict retries exhausted")
 }
 
-func (s *Syncer) tripRolloutBreaker(ctx context.Context, localSum, reason string) error {
+func (s *Syncer) tripRolloutBreaker(ctx context.Context, localSum, varsFP, reason string, binaryInvolved bool) error {
 	if ctx.Err() != nil || !s.leaseHeld() {
 		return fmt.Errorf("%w: refusing rollout breaker update without active lease", errCanaryAborted)
 	}
@@ -175,9 +189,14 @@ func (s *Syncer) tripRolloutBreaker(ctx context.Context, localSum, reason string
 				dur = 1
 			}
 			ann := map[string]string{
-				breakerAnnotationKey:          localSum,
-				breakerReasonAnnotationKey:    reason,
-				breakerHaltedSetAnnotationKey: localSum,
+				breakerAnnotationKey:       localSum,
+				breakerReasonAnnotationKey: reason,
+			}
+			if varsFP != "" {
+				ann[breakerVarsFPAnnotationKey] = varsFP
+			}
+			if binaryInvolved {
+				ann[breakerHaltedSetAnnotationKey] = localSum
 			}
 			if localEpoch > 0 {
 				ann[breakerEpochAnnotationKey] = strconv.FormatInt(localEpoch, 10)
@@ -209,8 +228,15 @@ func (s *Syncer) tripRolloutBreaker(ctx context.Context, localSum, reason string
 			cur.Annotations = map[string]string{}
 		}
 		cur.Annotations[breakerAnnotationKey] = localSum
+		if varsFP != "" {
+			cur.Annotations[breakerVarsFPAnnotationKey] = varsFP
+		} else {
+			delete(cur.Annotations, breakerVarsFPAnnotationKey)
+		}
 		cur.Annotations[breakerReasonAnnotationKey] = reason
-		cur.Annotations[breakerHaltedSetAnnotationKey] = appendHaltedSHA(cur.Annotations[breakerHaltedSetAnnotationKey], localSum)
+		if binaryInvolved {
+			cur.Annotations[breakerHaltedSetAnnotationKey] = appendHaltedSHA(cur.Annotations[breakerHaltedSetAnnotationKey], localSum)
+		}
 		if localEpoch > 0 {
 			cur.Annotations[breakerEpochAnnotationKey] = strconv.FormatInt(localEpoch, 10)
 		}

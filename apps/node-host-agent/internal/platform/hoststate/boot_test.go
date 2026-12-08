@@ -220,6 +220,70 @@ func TestReconcileBootEdgeCases(t *testing.T) {
 		}
 	})
 
+	t.Run("H-12 repeated ReconcileBoot under ENOSPC/EROFS does not re-wipe live post-reboot RAM latches", func(t *testing.T) {
+		s, _, _ := newTestStore(t)
+		testutil.WriteFile(t, filepath.Join(s.Dir, bootIDFile), "boot-old\n")
+		s.Enter(latchdefs.LatchKernelSoftLockup, "pre-reboot")
+
+		// Block atomic rename onto rebootPendingFile (simulates ENOSPC/EROFS failure).
+		blocker := filepath.Join(s.Dir, rebootPendingFile)
+		if err := os.MkdirAll(filepath.Join(blocker, "nested"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		res1 := s.ReconcileBoot("boot-new")
+		if !res1.Rebooted {
+			t.Fatal("first ReconcileBoot expected Rebooted=true")
+		}
+		if s.Exists(latchdefs.LatchKernelSoftLockup) {
+			t.Fatal("pre-reboot latch survived first ReconcileBoot")
+		}
+
+		// Simulate post-reboot boot-scoped latch falling back to in-RAM ramEpochs
+		// while disk is still blocked/RO (remove disk write permission so Enter
+		// falls back to ramEpochs, or seed ramEpochs directly via RO dir).
+		s.shared.mu.Lock()
+		s.shared.ramMu.Lock()
+		if s.shared.ramEpochs == nil {
+			s.shared.ramEpochs = map[string]int64{}
+		}
+		s.shared.ramEpochs[filepath.Clean(s.Path(latchdefs.LatchKernelSoftLockup))] = 1700000001
+		s.shared.ramMu.Unlock()
+		s.shared.mu.Unlock()
+		if !s.Exists(latchdefs.LatchKernelSoftLockup) {
+			t.Fatal("expected post-reboot RAM latch to exist")
+		}
+
+		// Second ReconcileBoot (e.g. janitor 10m sweep) while disk boot-id still lags
+		// must NOT re-wipe live post-reboot RAM latches.
+		res2 := s.ReconcileBoot("boot-new")
+		if res2.Rebooted {
+			t.Fatalf("second ReconcileBoot for same boot unexpectedly reported Rebooted=true: %+v", res2)
+		}
+		if !s.Exists(latchdefs.LatchKernelSoftLockup) {
+			t.Fatal("H-12 regression: second ReconcileBoot wiped post-reboot RAM latch!")
+		}
+
+		// Simulate disk recovery (blocker removed) and ClearRebootPending already called.
+		if err := os.RemoveAll(blocker); err != nil {
+			t.Fatal(err)
+		}
+		s.ClearRebootPending()
+		res3 := s.ReconcileBoot("boot-new")
+		if res3.Rebooted {
+			t.Fatalf("third ReconcileBoot unexpectedly reported Rebooted=true: %+v", res3)
+		}
+		if !s.Exists(latchdefs.LatchKernelSoftLockup) {
+			t.Fatal("H-12 regression: third ReconcileBoot wiped post-reboot RAM latch!")
+		}
+		if got := strings.TrimSpace(testutil.ReadFile(t, filepath.Join(s.Dir, bootIDFile))); got != "boot-new" {
+			t.Fatalf("boot-id=%q want boot-new after disk recovery", got)
+		}
+		if _, err := os.Stat(blocker); !os.IsNotExist(err) {
+			t.Fatalf("npd-reboot-pending re-created after ClearRebootPending: err=%v", err)
+		}
+	})
+
 	t.Run("missing state dir is created and records boot-id on fresh boot", func(t *testing.T) {
 		s, _, _ := newTestStore(t)
 		s.Dir = filepath.Join(t.TempDir(), "nested", "watchdog")

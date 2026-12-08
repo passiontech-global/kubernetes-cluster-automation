@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -26,13 +27,17 @@ import (
 )
 
 // clockSkew thresholds (clock-skew): makestep fires above 0.5s or
-// on "Not synchronised"; the latch needs >2.0s for 5 ticks.
+// on "Not synchronised" when permitted by INC-1.1 role/cordon/hold guards;
+// the latch needs >2.0s for 5 ticks.
 const (
 	clockSkewStepOffset            = 0.5
+	clockSkewBackwardMaxOffset     = 1.0
+	clockSkewForwardMaxOffset      = 10.0
 	clockSkewLatchOffset           = 2.0
 	clockSkewLatchNeeded           = 5
 	clockSkewMakestepGap           = 10 * time.Minute
 	clockSkewTimesyncCrossCheckGap = 5 * time.Minute
+	taintNodeUnschedulable         = "node.kubernetes.io/unschedulable"
 )
 
 // Marker/state file names inside the watchdog state dir.
@@ -349,103 +354,197 @@ func parseChronycTracking(out string) (float64, bool, bool) {
 	return off, synced, true
 }
 
+// effectiveHostRoot resolves HostRoot matching hostHasBinary.
+func (r *Runner) effectiveHostRoot() string {
+	if r.deps.HostRoot == "/" {
+		return "/"
+	}
+	root := strings.TrimRight(r.deps.HostRoot, "/")
+	if root == "" {
+		return "/host"
+	}
+	return root
+}
+
+// clockSkewHostRole identifies control-plane / etcd / Kine DB hosts where
+// abrupt clock steps (chronyc makestep / systemd-timesyncd restart) are
+// strictly forbidden (INC-1.1: k8s#125761 lease split-brain, #132993 JWT/cert
+// NotYetValid). Returns "" for ordinary worker nodes.
+func (r *Runner) clockSkewHostRole() string {
+	root := r.effectiveHostRoot()
+	markers := []struct {
+		rel  string
+		role string
+	}{
+		{filepath.Join("etc", "systemd", "system", "k0scontroller.service"), "k0scontroller"},
+		{filepath.Join("etc", "systemd", "system", "kine.service"), "kine"},
+		{filepath.Join("etc", "systemd", "system", "etcd.service"), "etcd"},
+		{filepath.Join("lib", "systemd", "system", "etcd.service"), "etcd"},
+		{filepath.Join("usr", "lib", "systemd", "system", "etcd.service"), "etcd"},
+		{filepath.Join("opt", "apps", "postgres", ".env"), "kinedb"},
+	}
+	for _, m := range markers {
+		if fi, err := os.Stat(filepath.Join(root, m.rel)); err == nil && !fi.IsDir() {
+			return m.role
+		}
+	}
+	return ""
+}
+
+// workerNodeCordoned checks whether the local Kubernetes Node is already
+// cordoned (carries node.kubernetes.io/unschedulable taint). Fails closed
+// (false) whenever Coord/GetNode is unavailable or returns an error.
+func (r *Runner) workerNodeCordoned(ctx context.Context) bool {
+	if r.deps.Coord == nil || r.deps.Coord.GetNode == nil {
+		return false
+	}
+	_, taintKeys, err := r.deps.Coord.GetNode(ctx)
+	if err != nil {
+		return false
+	}
+	return slices.Contains(taintKeys, taintNodeUnschedulable)
+}
+
+// shouldStepClock enforces the INC-1.1 slew-vs-step safety policy:
+//   - Control-plane / etcd / Kine DB hosts: strictly slew-only (never step).
+//   - Worker hosts: forbid backward clock steps (off > 1.0s) unless already
+//     cordoned (fail-closed slew-only when uncheckable); allow bounded forward
+//     steps (0.5s < -off <= 10.0s) gated behind HoldLocalAction.
+func (r *Runner) shouldStepClock(ctx context.Context, off float64) (allow bool, role string, reason string) {
+	if role = r.clockSkewHostRole(); role != "" {
+		return false, role, "control-plane-or-db-slew-only"
+	}
+	if off > clockSkewBackwardMaxOffset {
+		if !r.workerNodeCordoned(ctx) {
+			return false, "", "backward-step-uncordoned"
+		}
+		return true, "", ""
+	}
+	if -off > clockSkewForwardMaxOffset {
+		if !r.workerNodeCordoned(ctx) {
+			return false, "", "forward-step-exceeds-bound"
+		}
+		return true, "", ""
+	}
+	if r.deps.Coord != nil && r.deps.Coord.HoldLocalAction(ctx) {
+		return false, "", "maintenance-hold"
+	}
+	return true, "", ""
+}
+
 // checkClockSkew drives state-clock-skew (clock-skew →
 // ClockSkewDetected): |offset| > 2.0s for clockSkewLatchNeeded
 // consecutive ticks. A >0.5s offset OR an unsynchronised clock earns
-// a `chronyc makestep` — rate-limited to one per 10m. Inconclusive
-// probes (no chronyc, adjtimex failure) leave count+latch alone.
+// a `chronyc makestep` (or systemd-timesyncd restart) ONLY when
+// permitted by shouldStepClock (INC-1.1), rate-limited to one per 10m.
+// Inconclusive probes (no chronyc/timedatectl, adjtimex failure) leave
+// count+latch alone.
 func (r *Runner) checkClockSkew(ctx context.Context) {
 	off, synced, ok := r.clockSkewProbe(ctx)
 	if !ok {
 		return
 	}
-	if (!synced || math.Abs(off) > clockSkewStepOffset) &&
-		r.deps.Store.RateTrySpend(clockStepBudgetFile, clockSkewMakestepGap) {
-		var (
-			out         string
-			err         error
-			triedChrony bool
-		)
-		if r.hostHasChronyc() {
-			triedChrony = true
-			out, err = r.deps.RunHostCmd(ctx, "chronyc", "makestep")
-		}
-		if !triedChrony || err != nil {
-			// On hosts running systemd-timesyncd instead of chrony,
-			// chronyc is absent or fails — fall back to restarting
-			// systemd-timesyncd ONLY when it is active or enabled so we
-			// never start a dormant timesyncd alongside chrony.
-			// Prefer systemd.Client (D-Bus) over forking 3 nsenter
-			// systemctl processes when available.
-			const timesyncdUnit = "systemd-timesyncd.service"
-			var (
-				timesyncdManaged bool
-				rerr             error
-			)
-			sd := r.deps.Systemd
-			if sd == nil && r.deps.RunHostCmd != nil {
-				run := r.deps.RunHostCmd
-				sd = systemd.New(systemd.Config{
-					HostRoot: "/",
-					RunCmd: func(ctx context.Context, argv []string) (string, error) {
-						return run(ctx, argv...)
-					},
-				})
-				defer sd.Close()
+	var hostRole string
+	if !synced || math.Abs(off) > clockSkewStepOffset {
+		var allow bool
+		var suppressReason string
+		allow, hostRole, suppressReason = r.shouldStepClock(ctx, off)
+		if !allow {
+			msg := fmt.Sprintf(
+				"hostmetrics: clock skew step suppressed (slew-only: reason=%s role=%s offset=%.3fs synced=%v)",
+				suppressReason, hostRole, off, synced)
+			logger().Warn("hostmetrics: clock skew step suppressed — slew-only",
+				"reason", suppressReason, "role", hostRole, "offset", off, "synced", synced)
+			if r.deps.Store != nil {
+				r.deps.Store.SuspectLog("clock-skew-suppressed-"+suppressReason, msg, clockSkewMakestepGap)
 			}
-			if sd != nil {
-				act, aerr := sd.Active(ctx, timesyncdUnit)
-				timesyncdManaged = aerr == nil && act
-				if !timesyncdManaged {
-					en, eerr := sd.Enabled(ctx, timesyncdUnit)
-					timesyncdManaged = eerr == nil && en
+		} else if r.deps.Store.RateTrySpend(clockStepBudgetFile, clockSkewMakestepGap) {
+			var (
+				out         string
+				err         error
+				triedChrony bool
+			)
+			if r.hostHasChronyc() {
+				triedChrony = true
+				out, err = r.deps.RunHostCmd(ctx, "chronyc", "makestep")
+			}
+			if !triedChrony || err != nil {
+				// On hosts running systemd-timesyncd instead of chrony,
+				// chronyc is absent or fails — fall back to restarting
+				// systemd-timesyncd ONLY when it is active or enabled so we
+				// never start a dormant timesyncd alongside chrony.
+				// Prefer systemd.Client (D-Bus) over forking 3 nsenter
+				// systemctl processes when available.
+				const timesyncdUnit = "systemd-timesyncd.service"
+				var (
+					timesyncdManaged bool
+					rerr             error
+				)
+				sd := r.deps.Systemd
+				if sd == nil && r.deps.RunHostCmd != nil {
+					run := r.deps.RunHostCmd
+					sd = systemd.New(systemd.Config{
+						HostRoot: "/",
+						RunCmd: func(ctx context.Context, argv []string) (string, error) {
+							return run(ctx, argv...)
+						},
+					})
+					defer sd.Close()
+				}
+				if sd != nil {
+					act, aerr := sd.Active(ctx, timesyncdUnit)
+					timesyncdManaged = aerr == nil && act
+					if !timesyncdManaged {
+						en, eerr := sd.Enabled(ctx, timesyncdUnit)
+						timesyncdManaged = eerr == nil && en
+					}
+					if timesyncdManaged {
+						rerr = sd.Restart(ctx, timesyncdUnit)
+					}
 				}
 				if timesyncdManaged {
-					rerr = sd.Restart(ctx, timesyncdUnit)
-				}
-			}
-			if timesyncdManaged {
-				if rerr != nil {
-					attrs := []any{
-						"triedChronyc", triedChrony,
-						"restartError", rerr,
+					if rerr != nil {
+						attrs := []any{
+							"triedChronyc", triedChrony,
+							"restartError", rerr,
+						}
+						if triedChrony {
+							attrs = append(attrs, "chronycError", err, "chronycOut", strings.TrimSpace(out))
+						}
+						logger().Warn("hostmetrics: systemd-timesyncd restart failed", attrs...)
+					} else {
+						attrs := []any{
+							"offset", off, "synced", synced,
+							"triedChronyc", triedChrony,
+						}
+						if triedChrony {
+							attrs = append(attrs, "chronycError", err)
+						}
+						logger().Warn("hostmetrics: ACTION systemctl restart systemd-timesyncd — "+
+							"clock offset beyond step threshold", attrs...)
+						r.deps.Store.WriteEpochFile(
+							r.statePath(clockSteppedMarkerFile), r.deps.Clock.Now().Unix())
 					}
-					if triedChrony {
-						attrs = append(attrs, "chronycError", err, "chronycOut", strings.TrimSpace(out))
-					}
-					logger().Warn("hostmetrics: systemd-timesyncd restart failed", attrs...)
+				} else if triedChrony {
+					logger().Warn("hostmetrics: chronyc makestep failed",
+						"error", err, "out", strings.TrimSpace(out))
 				} else {
-					attrs := []any{
-						"offset", off, "synced", synced,
-						"triedChronyc", triedChrony,
-					}
-					if triedChrony {
-						attrs = append(attrs, "chronycError", err)
-					}
-					logger().Warn("hostmetrics: ACTION systemctl restart systemd-timesyncd — "+
-						"clock offset beyond step threshold", attrs...)
-					r.deps.Store.WriteEpochFile(
-						r.statePath(clockSteppedMarkerFile), r.deps.Clock.Now().Unix())
+					logger().Warn("hostmetrics: clock offset beyond step threshold — neither chronyc nor systemd-timesyncd available",
+						"offset", off, "synced", synced)
 				}
-			} else if triedChrony {
-				logger().Warn("hostmetrics: chronyc makestep failed",
-					"error", err, "out", strings.TrimSpace(out))
 			} else {
-				logger().Warn("hostmetrics: clock offset beyond step threshold — neither chronyc nor systemd-timesyncd available",
+				logger().Warn("hostmetrics: ACTION chronyc makestep — "+
+					"clock offset beyond step threshold",
 					"offset", off, "synced", synced)
+				// clock-jump-session-healer marker: a stepped clock
+				// breaks cached ServiceAccount tokens and TLS sessions
+				// (konnectivity 401/x509 bursts right after a jump) —
+				// the healer pairs fresh auth failures with this stamp.
+				// Written on SUCCESS only: a failed makestep stepped
+				// nothing and must not arm the correlation window.
+				r.deps.Store.WriteEpochFile(
+					r.statePath(clockSteppedMarkerFile), r.deps.Clock.Now().Unix())
 			}
-		} else {
-			logger().Warn("hostmetrics: ACTION chronyc makestep — "+
-				"clock offset beyond step threshold",
-				"offset", off, "synced", synced)
-			// clock-jump-session-healer marker: a stepped clock
-			// breaks cached ServiceAccount tokens and TLS sessions
-			// (konnectivity 401/x509 bursts right after a jump) —
-			// the healer pairs fresh auth failures with this stamp.
-			// Written on SUCCESS only: a failed makestep stepped
-			// nothing and must not arm the correlation window.
-			r.deps.Store.WriteEpochFile(
-				r.statePath(clockSteppedMarkerFile), r.deps.Clock.Now().Unix())
 		}
 	}
 	latchPath := r.deps.Store.Path(latchdefs.LatchClockSkew)
@@ -457,8 +556,22 @@ func (r *Runner) checkClockSkew(ctx context.Context) {
 		// Store logs the failure.
 		n := r.deps.Store.Incr(clockSkewCountFile)
 		if n >= clockSkewLatchNeeded {
-			r.ensureStateLatch(latchPath, latchdefs.LatchFilePrefix+latchdefs.LatchClockSkew,
-				fmt.Sprintf("offset=%.3fs synced=%v", off, synced))
+			ev := fmt.Sprintf("offset=%.3fs synced=%v", off, synced)
+			r.ensureStateLatch(latchPath, latchdefs.LatchFilePrefix+latchdefs.LatchClockSkew, ev)
+			if r.deps.Escalate != nil {
+				if hostRole == "" {
+					hostRole = r.clockSkewHostRole()
+				}
+				if hostRole != "" {
+					r.deps.Escalate.ReportLatch(
+						"hostmetrics",
+						"ClockSkewDetected",
+						r.deps.NodeName,
+						fmt.Sprintf("role=%s %s (slew-only; makestep suppressed)", hostRole, ev),
+						"Inspect NTP/chrony/timesyncd discipline on control-plane/DB host; never step backward on live etcd/kine.",
+					)
+				}
+			}
 		}
 		return
 	}
