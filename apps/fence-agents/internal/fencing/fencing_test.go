@@ -426,3 +426,173 @@ func TestWaitAndPollReservesPollGraceWhenRemainingInOneToOnePointTwoFiveSeconds(
 		t.Fatalf("2nd poll margin = %v, want >= 150ms (pollGrace=250ms not reserved)", sess.pollMargins[1])
 	}
 }
+
+type idempotentRejectSession struct {
+	state      PowerState
+	rejectSame bool
+	setErr     error
+	setCalls   []string
+	flipOnOn   bool
+}
+
+func (s *idempotentRejectSession) GetPowerStatus(_ context.Context, _ string) (PowerState, error) {
+	return s.state, nil
+}
+
+func (s *idempotentRejectSession) SetPowerStatus(_ context.Context, _ string, action string) error {
+	s.setCalls = append(s.setCalls, action)
+	if s.setErr != nil {
+		return s.setErr
+	}
+	if s.rejectSame {
+		if action == "off" && s.state == PowerOff {
+			return errors.New("HTTP 409: instance already stopped")
+		}
+		if action == "on" && s.state == PowerOn {
+			return errors.New("HTTP 409: instance already running")
+		}
+	}
+	if action == "off" {
+		s.state = PowerOff
+	} else if action == "on" && (s.flipOnOn || !s.rejectSame) {
+		s.state = PowerOn
+	}
+	return nil
+}
+
+func (s *idempotentRejectSession) List(_ context.Context) ([]Outlet, error) {
+	return nil, nil
+}
+
+func (s *idempotentRejectSession) Close() error { return nil }
+
+type deadlineCaptureSession struct {
+	connectHasDeadline bool
+	listHasDeadline    bool
+	statusHasDeadline  bool
+	setHasDeadline     bool
+}
+
+func (s *deadlineCaptureSession) GetPowerStatus(ctx context.Context, _ string) (PowerState, error) {
+	_, s.statusHasDeadline = ctx.Deadline()
+	return PowerOff, nil
+}
+
+func (s *deadlineCaptureSession) SetPowerStatus(ctx context.Context, _ string, _ string) error {
+	_, s.setHasDeadline = ctx.Deadline()
+	return nil
+}
+
+func (s *deadlineCaptureSession) List(ctx context.Context) ([]Outlet, error) {
+	_, s.listHasDeadline = ctx.Deadline()
+	return []Outlet{{ID: "1", Alias: "n1", Status: PowerOn}}, nil
+}
+
+func (s *deadlineCaptureSession) Close() error { return nil }
+
+func TestRegressionFA2FA3FA4FA5(t *testing.T) {
+	t.Run("FA-2_idempotent_off_on_reboot_and_fail_on_wrong_state", func(t *testing.T) {
+		// off on already-stopped target succeeds idempotently.
+		offSess := &idempotentRejectSession{state: PowerOff, rejectSame: true}
+		var out, errBuf bytes.Buffer
+		if code := Run(t.Context(), testSpec(offSess), []string{"--api-key=k", "--plug=n1", "-o", "off", "--power-wait=0"}, "v1.0.0", nil, &out, &errBuf); code != ExitOK {
+			t.Fatalf("idempotent off failed: code=%d err=%s", code, errBuf.String())
+		}
+
+		// on on already-running target succeeds idempotently.
+		onSess := &idempotentRejectSession{state: PowerOn, rejectSame: true}
+		out.Reset()
+		errBuf.Reset()
+		if code := Run(t.Context(), testSpec(onSess), []string{"--api-key=k", "--plug=n1", "-o", "on", "--power-wait=0"}, "v1.0.0", nil, &out, &errBuf); code != ExitOK {
+			t.Fatalf("idempotent on failed: code=%d err=%s", code, errBuf.String())
+		}
+
+		// reboot starting from already-stopped tolerates 409 on off phase and powers on.
+		rebootSess := &idempotentRejectSession{state: PowerOff, rejectSame: true, flipOnOn: true}
+		out.Reset()
+		errBuf.Reset()
+		if code := Run(t.Context(), testSpec(rebootSess), []string{"--api-key=k", "--plug=n1", "-o", "reboot", "--power-wait=0"}, "v1.0.0", nil, &out, &errBuf); code != ExitOK || rebootSess.state != PowerOn {
+			t.Fatalf("idempotent reboot failed: code=%d state=%q err=%s", code, rebootSess.state, errBuf.String())
+		}
+
+		// SetPowerStatus error when still in opposite state must fail closed.
+		failSess := &idempotentRejectSession{state: PowerOn, setErr: errors.New("HTTP 409: conflict")}
+		out.Reset()
+		errBuf.Reset()
+		if code := Run(t.Context(), testSpec(failSess), []string{"--api-key=k", "--plug=n1", "-o", "off", "--power-wait=0"}, "v1.0.0", nil, &out, &errBuf); code != ExitError {
+			t.Fatalf("expected ExitError when off fails and target is still PowerOn, got %d", code)
+		}
+	})
+
+	t.Run("FA-3_shell_timeout_bounds_non_poll_ops", func(t *testing.T) {
+		capSess := &deadlineCaptureSession{}
+		spec := AgentSpec{
+			Name:   "fence_test",
+			Params: []ParamSpec{{Name: "api_key", LongOpt: "api-key", Required: true}},
+			Connect: func(ctx context.Context, _ map[string]string) (Session, error) {
+				_, capSess.connectHasDeadline = ctx.Deadline()
+				return capSess, nil
+			},
+		}
+		var out, errBuf bytes.Buffer
+		if code := Run(t.Context(), spec, []string{"--api-key=k", "-o", "list", "--shell-timeout=3"}, "v1.0.0", nil, &out, &errBuf); code != ExitOK {
+			t.Fatalf("list failed: code=%d err=%s", code, errBuf.String())
+		}
+		if code := Run(t.Context(), spec, []string{"--api-key=k", "--plug=1", "-o", "off", "--power-wait=0", "--shell-timeout=3"}, "v1.0.0", nil, &out, &errBuf); code != ExitOK {
+			t.Fatalf("off failed: code=%d err=%s", code, errBuf.String())
+		}
+		if !capSess.connectHasDeadline || !capSess.listHasDeadline || !capSess.statusHasDeadline || !capSess.setHasDeadline {
+			t.Fatalf("missing ShellTimeout deadline: %+v", capSess)
+		}
+	})
+
+	t.Run("FA-4_power_timeout_zero_fails_closed_on_wrong_state", func(t *testing.T) {
+		// Use sequenceStatusSession so SetPowerStatus doesn't overwrite state to PowerOff.
+		wrongSess := &sequenceStatusSession{
+			fakeSession: fakeSession{state: PowerOn},
+			states:      []PowerState{PowerOn},
+		}
+		var out, errBuf bytes.Buffer
+		code := Run(t.Context(), testSpec(wrongSess), []string{
+			"--api-key=k", "--plug=n1", "-o", "off",
+			"--power-wait=0", "--power-timeout=0", "--shell-timeout=2",
+		}, "v1.0.0", nil, &out, &errBuf)
+		if code != ExitError || wrongSess.statusCalls != 1 || !strings.Contains(errBuf.String(), "last=on") {
+			t.Fatalf("FA-4 power-timeout=0 wrong state: code=%d calls=%d err=%q", code, wrongSess.statusCalls, errBuf.String())
+		}
+	})
+
+	t.Run("FA-5_open_stdin_pipe_does_not_block_help_version_or_metadata", func(t *testing.T) {
+		spec := testSpec(&fakeSession{state: PowerOn})
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{"help", []string{"--help"}},
+			{"version", []string{"--version"}},
+			{"metadata_short", []string{"-o", "metadata"}},
+			{"metadata_long", []string{"--action=metadata"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				pr, pw := io.Pipe()
+				t.Cleanup(func() {
+					_ = pw.Close()
+					_ = pr.Close()
+				})
+				done := make(chan int, 1)
+				var out, errBuf bytes.Buffer
+				go func() {
+					done <- Run(t.Context(), spec, tc.args, "v1.2.3", pr, &out, &errBuf)
+				}()
+				select {
+				case code := <-done:
+					if code != ExitOK {
+						t.Fatalf("%s returned code=%d err=%q", tc.name, code, errBuf.String())
+					}
+				case <-time.After(time.Second):
+					t.Fatalf("%s blocked waiting on open stdin pipe", tc.name)
+				}
+			})
+		}
+	})
+}

@@ -24,9 +24,7 @@ var tmcStatusOff = map[string]bool{
 	"stopped":    true,
 	"stop":       true,
 	"off":        true,
-	"shutdown":   true,
 	"shutoff":    true,
-	"suspended":  true,
 	"terminated": true,
 }
 
@@ -167,8 +165,8 @@ func isLastTMCPage(decoded any, page int) bool {
 func (c *DatahubClient) listServicesRaw(ctx context.Context) ([]map[string]any, error) {
 	var all []map[string]any
 	for page := 1; ; page++ {
-		if page > maxPaginationPages {
-			return nil, fmt.Errorf("datahub pagination exceeded %d pages", maxPaginationPages)
+		if page > maxListPages {
+			return nil, fmt.Errorf("datahub pagination exceeded %d pages", maxListPages)
 		}
 		decoded, err := c.get(ctx, fmt.Sprintf("/portal/vps/services?page=%d", page))
 		if err != nil {

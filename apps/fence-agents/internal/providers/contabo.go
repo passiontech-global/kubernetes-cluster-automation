@@ -99,7 +99,12 @@ func (s *contaboSession) SetPowerStatus(ctx context.Context, plug, action string
 	if err != nil {
 		return err
 	}
-	return s.postAction(ctx, fmt.Sprintf("/compute/instances/%s/actions/%s", id, actName))
+	if err := s.postAction(ctx, fmt.Sprintf("/compute/instances/%s/actions/%s", id, actName)); err != nil {
+		return tolerateAlreadyInState(ctx, action, err, func(gctx context.Context) (fencing.PowerState, error) {
+			return s.GetPowerStatus(gctx, plug)
+		})
+	}
+	return nil
 }
 
 func (s *contaboSession) List(ctx context.Context) ([]fencing.Outlet, error) {

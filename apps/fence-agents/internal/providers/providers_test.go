@@ -1023,3 +1023,196 @@ func TestConnectSkipsRedundantListCheckAuthForNonMonitorActions(t *testing.T) {
 		}
 	})
 }
+
+func TestProvidersIdempotentSetPowerStatusFA2(t *testing.T) {
+	t.Run("contabo_already_stopped_and_reboot", func(t *testing.T) {
+		var mu sync.Mutex
+		status := "stopped"
+
+		authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"access_token":"tok"}`))
+		}))
+		defer authSrv.Close()
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			st := status
+			mu.Unlock()
+
+			switch r.URL.Path {
+			case "/compute/instances":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"_pagination": map[string]any{"totalPages": 1},
+					"data":        []map[string]any{{"instanceId": 100, "name": "n1", "status": st}},
+				})
+			case "/compute/instances/100":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": []map[string]any{{"instanceId": 100, "name": "n1", "status": st}},
+				})
+			case "/compute/instances/100/actions/stop":
+				if st == "stopped" {
+					http.Error(w, `{"message":"instance already stopped"}`, http.StatusConflict)
+					return
+				}
+				mu.Lock()
+				status = "stopped"
+				mu.Unlock()
+				w.WriteHeader(http.StatusCreated)
+			case "/compute/instances/100/actions/start":
+				if st == "running" {
+					http.Error(w, `{"message":"instance already running"}`, http.StatusConflict)
+					return
+				}
+				mu.Lock()
+				status = "running"
+				mu.Unlock()
+				w.WriteHeader(http.StatusCreated)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer apiSrv.Close()
+
+		// Full reboot from already-stopped must tolerate 409 on stop and proceed to start.
+		var out, errBuf bytes.Buffer
+		code := fencing.Run(t.Context(), ContaboSpec(), []string{
+			"--api-url", apiSrv.URL,
+			"--auth-url", authSrv.URL,
+			"--client-id", "cid",
+			"--client-secret", "csec",
+			"--username", "u",
+			"--password", "p",
+			"--plug", "n1",
+			"--power-wait=0",
+			"-o", "reboot",
+		}, "v1.0.0", nil, &out, &errBuf)
+		if code != fencing.ExitOK {
+			t.Fatalf("contabo idempotent reboot failed: code=%d err=%s", code, errBuf.String())
+		}
+
+		// Now running: SetPowerStatus("on") tolerates 409 already-running.
+		sess, err := ContaboSpec().Connect(t.Context(), map[string]string{
+			"api-url": apiSrv.URL, "auth-url": authSrv.URL,
+			"client-id": "cid", "client-secret": "csec", "username": "u", "password": "p",
+		})
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+		if err := sess.SetPowerStatus(t.Context(), "n1", "on"); err != nil {
+			t.Fatalf("idempotent on failed: %v", err)
+		}
+	})
+
+	t.Run("contabo_error_when_not_in_target_state_fails", func(t *testing.T) {
+		authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"access_token":"tok"}`))
+		}))
+		defer authSrv.Close()
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/compute/instances":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"_pagination": map[string]any{"totalPages": 1},
+					"data":        []map[string]any{{"instanceId": 100, "name": "n1", "status": "running"}},
+				})
+			case "/compute/instances/100":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": []map[string]any{{"instanceId": 100, "name": "n1", "status": "running"}},
+				})
+			case "/compute/instances/100/actions/stop":
+				http.Error(w, `{"message":"server error"}`, http.StatusInternalServerError)
+			}
+		}))
+		defer apiSrv.Close()
+
+		sess, err := ContaboSpec().Connect(t.Context(), map[string]string{
+			"api-url": apiSrv.URL, "auth-url": authSrv.URL,
+			"client-id": "cid", "client-secret": "csec", "username": "u", "password": "p",
+		})
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+		if err := sess.SetPowerStatus(t.Context(), "n1", "off"); err == nil {
+			t.Fatal("expected error when stop fails and instance is still running")
+		}
+	})
+
+	t.Run("datahub_already_stopped_tolerated_running_rejected", func(t *testing.T) {
+		var mu sync.Mutex
+		ps := "stopped"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			cur := ps
+			mu.Unlock()
+			switch r.URL.Path {
+			case "/portal/vps/services":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items": []map[string]any{{"vpsid": 52, "hostname": "n1", "power_state": cur}},
+				})
+			case "/portal/vps/services/52":
+				_ = json.NewEncoder(w).Encode(map[string]any{"vpsid": 52, "hostname": "n1", "power_state": cur})
+			case "/portal/vps/services/52/action":
+				http.Error(w, `{"error":"already in requested state"}`, http.StatusUnprocessableEntity)
+			}
+		}))
+		defer srv.Close()
+
+		sess, err := DatahubSpec().Connect(t.Context(), map[string]string{"api-url": srv.URL, "api-key": "k"})
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		if err := sess.SetPowerStatus(t.Context(), "n1", "off"); err != nil {
+			t.Fatalf("expected idempotent off to succeed when power_state=stopped: %v", err)
+		}
+		mu.Lock()
+		ps = "running"
+		mu.Unlock()
+		if err := sess.SetPowerStatus(t.Context(), "n1", "off"); err == nil {
+			t.Fatal("expected error when power_state=running and action fails")
+		}
+	})
+
+	t.Run("virtualizor_done_false_tolerated_when_already_off", func(t *testing.T) {
+		var mu sync.Mutex
+		status := "0"
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			cur := status
+			mu.Unlock()
+			switch r.URL.Query().Get("act") {
+			case "listvs":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"vs": map[string]any{"54": map[string]any{"vpsid": "54", "hostname": "n1", "status": cur}},
+				})
+			case "start":
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": cur})
+			case "poweroff":
+				_ = json.NewEncoder(w).Encode(map[string]any{"done": false})
+			}
+		}))
+		defer srv.Close()
+
+		sess, err := VirtualizorSpec().Connect(t.Context(), map[string]string{
+			"api-url": srv.URL, "api-key": "vk", "api-pass": "vp", "insecure": "true",
+		})
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		if err := sess.SetPowerStatus(t.Context(), "n1", "off"); err != nil {
+			t.Fatalf("expected idempotent off when status=0 and done=false: %v", err)
+		}
+		mu.Lock()
+		status = "1"
+		mu.Unlock()
+		if err := sess.SetPowerStatus(t.Context(), "n1", "off"); err == nil {
+			t.Fatal("expected error when status=1 and done=false")
+		}
+	})
+}

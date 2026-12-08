@@ -162,16 +162,10 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 			vals[p.LongOpt] = p.Default
 		}
 	}
-	if stdin != nil {
-		stdinVals, err := ParseStdin(stdin)
-		if err != nil {
-			return Options{}, err
-		}
-		for k, v := range stdinVals {
-			vals[k] = v
-		}
-	}
-
+	// Parse CLI arguments first so metadata/help/version queries never block
+	// reading an open stdin pipe, while still keeping CLI > stdin > defaults
+	// precedence.
+	cliVals := map[string]string{}
 	var showHelp, showVersion bool
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -183,10 +177,10 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 			showVersion = true
 			continue
 		case "-v", "--verbose":
-			vals["verbose"] = "true"
+			cliVals["verbose"] = "true"
 			continue
 		case "-q", "--quiet":
-			vals["quiet"] = "true"
+			cliVals["quiet"] = "true"
 			continue
 		case "--":
 			continue
@@ -194,15 +188,15 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 		if strings.HasPrefix(a, "--") {
 			raw := a[2:]
 			if k, v, ok := strings.Cut(raw, "="); ok {
-				vals[NormalizeKey(k)] = v
+				cliVals[NormalizeKey(k)] = v
 			} else {
 				key := NormalizeKey(raw)
 				if key == "insecure" {
 					if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 						i++
-						vals[key] = args[i]
+						cliVals[key] = args[i]
 					} else {
-						vals[key] = "true"
+						cliVals[key] = "true"
 					}
 					continue
 				}
@@ -210,7 +204,7 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 					return Options{}, fmt.Errorf("missing value for %s", a)
 				}
 				i++
-				vals[key] = args[i]
+				cliVals[key] = args[i]
 			}
 			continue
 		}
@@ -220,16 +214,30 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 				return Options{}, fmt.Errorf("missing value for %s", a)
 			}
 			i++
-			vals[key] = args[i]
+			cliVals[key] = args[i]
 			continue
 		}
 		if strings.HasPrefix(a, "-") && len(a) > 2 {
 			// Handle -oVALUE and -o=VALUE short forms.
 			key := NormalizeKey(a[1:2])
-			vals[key] = strings.TrimPrefix(a[2:], "=")
+			cliVals[key] = strings.TrimPrefix(a[2:], "=")
 			continue
 		}
 		return Options{}, fmt.Errorf("unexpected positional argument %q", a)
+	}
+
+	cliAction := strings.ToLower(strings.TrimSpace(cliVals["action"]))
+	if stdin != nil && !showHelp && !showVersion && cliAction != "metadata" {
+		stdinVals, err := ParseStdin(stdin)
+		if err != nil {
+			return Options{}, err
+		}
+		for k, v := range stdinVals {
+			vals[k] = v
+		}
+	}
+	for k, v := range cliVals {
+		vals[k] = v
 	}
 
 	parseSec := func(key string, def int) (time.Duration, error) {
@@ -429,14 +437,25 @@ func Run(ctx context.Context, spec AgentSpec, args []string, version string, std
 	}
 
 	if opts.Delay > 0 && (opts.Action == "off" || opts.Action == "reboot") {
+		t := time.NewTimer(opts.Delay)
 		select {
-		case <-time.After(opts.Delay):
+		case <-t.C:
 		case <-ctx.Done():
+			t.Stop()
 			return ExitError
 		}
 	}
 
-	sess, err := spec.Connect(WithStderr(ctx, stderr), opts.Values)
+	withShellTimeout := func(parent context.Context) (context.Context, context.CancelFunc) {
+		if opts.ShellTimeout > 0 {
+			return context.WithTimeout(parent, opts.ShellTimeout)
+		}
+		return context.WithCancel(parent)
+	}
+
+	connCtx, connCancel := withShellTimeout(ctx)
+	sess, err := spec.Connect(WithStderr(connCtx, stderr), opts.Values)
+	connCancel()
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: connect failed: %v\n", spec.Name, err)
 		return ExitError
@@ -448,7 +467,9 @@ func Run(ctx context.Context, spec AgentSpec, args []string, version string, std
 	}
 
 	if opts.Action == "list" {
-		outlets, err := sess.List(ctx)
+		opCtx, opCancel := withShellTimeout(ctx)
+		outlets, err := sess.List(opCtx)
+		opCancel()
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "%s: list failed: %v\n", spec.Name, err)
 			return ExitError
@@ -460,7 +481,9 @@ func Run(ctx context.Context, spec AgentSpec, args []string, version string, std
 	}
 
 	if opts.Action == "status" {
-		st, err := sess.GetPowerStatus(ctx, opts.Plug)
+		opCtx, opCancel := withShellTimeout(ctx)
+		st, err := sess.GetPowerStatus(opCtx, opts.Plug)
+		opCancel()
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "%s: status failed: %v\n", spec.Name, err)
 			return ExitError
@@ -537,9 +560,28 @@ func Run(ctx context.Context, spec AgentSpec, args []string, version string, std
 		}
 	}
 
+	setPower := func(action string, target PowerState) error {
+		opCtx, opCancel := withShellTimeout(ctx)
+		err := sess.SetPowerStatus(opCtx, opts.Plug, action)
+		opCancel()
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return err
+		}
+		checkCtx, checkCancel := withShellTimeout(ctx)
+		st, gerr := sess.GetPowerStatus(checkCtx, opts.Plug)
+		checkCancel()
+		if gerr == nil && st == target {
+			return nil
+		}
+		return err
+	}
+
 	switch opts.Action {
 	case "off":
-		if err := sess.SetPowerStatus(ctx, opts.Plug, "off"); err != nil {
+		if err := setPower("off", PowerOff); err != nil {
 			_, _ = fmt.Fprintf(stderr, "%s: off failed: %v\n", spec.Name, err)
 			return ExitError
 		}
@@ -553,7 +595,7 @@ func Run(ctx context.Context, spec AgentSpec, args []string, version string, std
 		return ExitOK
 
 	case "on":
-		if err := sess.SetPowerStatus(ctx, opts.Plug, "on"); err != nil {
+		if err := setPower("on", PowerOn); err != nil {
 			_, _ = fmt.Fprintf(stderr, "%s: on failed: %v\n", spec.Name, err)
 			return ExitError
 		}
@@ -567,7 +609,7 @@ func Run(ctx context.Context, spec AgentSpec, args []string, version string, std
 		return ExitOK
 
 	case "reboot":
-		if err := sess.SetPowerStatus(ctx, opts.Plug, "off"); err != nil {
+		if err := setPower("off", PowerOff); err != nil {
 			_, _ = fmt.Fprintf(stderr, "%s: reboot (off) failed: %v\n", spec.Name, err)
 			return ExitError
 		}
@@ -575,7 +617,7 @@ func Run(ctx context.Context, spec AgentSpec, args []string, version string, std
 			_, _ = fmt.Fprintf(stderr, "%s: reboot (off verify) failed: %v\n", spec.Name, err)
 			return ExitError
 		}
-		if err := sess.SetPowerStatus(ctx, opts.Plug, "on"); err != nil {
+		if err := setPower("on", PowerOn); err != nil {
 			_, _ = fmt.Fprintf(stderr, "%s: reboot (on) failed: %v\n", spec.Name, err)
 			return ExitError
 		}

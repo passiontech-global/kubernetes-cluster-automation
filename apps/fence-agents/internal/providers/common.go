@@ -91,6 +91,39 @@ func powerActionName(action, onName, offName string) (string, error) {
 	}
 }
 
+func targetPowerState(action string) (fencing.PowerState, bool) {
+	switch action {
+	case "off":
+		return fencing.PowerOff, true
+	case "on":
+		return fencing.PowerOn, true
+	default:
+		return fencing.PowerUnknown, false
+	}
+}
+
+// tolerateAlreadyInState implements ClusterLabs fencing.py idempotent on/off
+// semantics when a provider rejects a transition because the instance is
+// already in the desired power state.
+func tolerateAlreadyInState(
+	ctx context.Context,
+	action string,
+	origErr error,
+	getStatus func(context.Context) (fencing.PowerState, error),
+) error {
+	if ctx.Err() != nil {
+		return origErr
+	}
+	want, ok := targetPowerState(action)
+	if !ok {
+		return origErr
+	}
+	if st, err := getStatus(ctx); err == nil && st == want {
+		return nil
+	}
+	return origErr
+}
+
 func toFencingPowerState(st fenceprobe.PowerState) fencing.PowerState {
 	switch st {
 	case fenceprobe.PowerOff:

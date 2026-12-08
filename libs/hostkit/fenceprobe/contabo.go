@@ -219,8 +219,8 @@ func (c *ContaboClient) CheckAuth(ctx context.Context) error {
 func (c *ContaboClient) listInstancesRaw(ctx context.Context) ([]map[string]any, error) {
 	var all []map[string]any
 	for page := 1; ; page++ {
-		if page > maxPaginationPages {
-			return nil, fmt.Errorf("contabo pagination exceeded %d pages", maxPaginationPages)
+		if page > maxListPages {
+			return nil, fmt.Errorf("contabo pagination exceeded %d pages", maxListPages)
 		}
 		res, err := c.get(ctx, fmt.Sprintf("/compute/instances?page=%d&size=100", page))
 		if err != nil {
@@ -277,7 +277,7 @@ func contaboPowerState(raw any) PowerState {
 	switch strings.ToLower(strings.TrimSpace(AnyToString(raw))) {
 	case "running", "on", "started":
 		return PowerOn
-	case "stopped", "off", "shutoff", "shutdown":
+	case "stopped", "off", "shutoff":
 		return PowerOff
 	default:
 		return PowerUnknown

@@ -123,10 +123,15 @@ func (s *virtualizorSession) SetPowerStatus(ctx context.Context, plug, action st
 		"do":  "1",
 	})
 	if err != nil {
-		return err
+		return tolerateAlreadyInState(ctx, action, err, func(gctx context.Context) (fencing.PowerState, error) {
+			return s.GetPowerStatus(gctx, plug)
+		})
 	}
 	if !isVirtualizorDone(res["done"]) {
-		return fmt.Errorf("virtualizor action did not succeed (done=%v)", res["done"])
+		origErr := fmt.Errorf("virtualizor action did not succeed (done=%v)", res["done"])
+		return tolerateAlreadyInState(ctx, action, origErr, func(gctx context.Context) (fencing.PowerState, error) {
+			return s.GetPowerStatus(gctx, plug)
+		})
 	}
 	return nil
 }
