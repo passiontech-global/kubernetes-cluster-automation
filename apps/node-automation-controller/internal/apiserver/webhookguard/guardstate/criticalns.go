@@ -287,13 +287,24 @@ func CriticalNSMatcher(snap *Snapshot) (matches func(*metav1.LabelSelector) bool
 	}, true
 }
 
-// IsK0smotronOrCAPICRDOnlyRules reports whether every rule exclusively targets
-// k0smotron / Cluster API CRDs (k0smotron.io, *.k0smotron.io, cluster.x-k8s.io,
-// *.cluster.x-k8s.io) without core (""), apps, or wildcard ("*") groups.
-// Those webhooks must remain active on kmc-* hosted control-plane namespaces
-// where CAPI/k0smotron custom resources live, while still excluding base
-// control-plane namespaces (kube-system, node-ops, medik8s, etc.).
-func IsK0smotronOrCAPICRDOnlyRules(rules []admissionv1.RuleWithOperations) bool {
+func matchesDomainOrSubdomain(group, base string) bool {
+	return group == base || (len(group) > len(base)+1 && strings.HasSuffix(group, "."+base))
+}
+
+func isK0smotronOrCAPIGroup(group string) bool {
+	return matchesDomainOrSubdomain(group, "k0smotron.io") ||
+		matchesDomainOrSubdomain(group, "cluster.x-k8s.io")
+}
+
+func isKMCTenantSafeCRDGroup(group string) bool {
+	return isK0smotronOrCAPIGroup(group) ||
+		matchesDomainOrSubdomain(group, "postgresql.cnpg.io") ||
+		matchesDomainOrSubdomain(group, "cert-manager.io") ||
+		matchesDomainOrSubdomain(group, "external-secrets.io") ||
+		(len(group) > len(".medik8s.io") && strings.HasSuffix(group, ".medik8s.io"))
+}
+
+func allRulesMatchAPIGroup(rules []admissionv1.RuleWithOperations, match func(string) bool) bool {
 	if len(rules) == 0 {
 		return false
 	}
@@ -303,13 +314,32 @@ func IsK0smotronOrCAPICRDOnlyRules(rules []admissionv1.RuleWithOperations) bool 
 		}
 		for _, g := range r.APIGroups {
 			g = strings.ToLower(strings.TrimSpace(g))
-			if g != "k0smotron.io" && !strings.HasSuffix(g, ".k0smotron.io") &&
-				g != "cluster.x-k8s.io" && !strings.HasSuffix(g, ".cluster.x-k8s.io") {
+			if !match(g) {
 				return false
 			}
 		}
 	}
 	return true
+}
+
+// IsK0smotronOrCAPICRDOnlyRules reports whether every rule exclusively targets
+// k0smotron / Cluster API CRDs (k0smotron.io, *.k0smotron.io, cluster.x-k8s.io,
+// *.cluster.x-k8s.io) without core (""), apps, or wildcard ("*") groups.
+// Those webhooks must remain active on kmc-* hosted control-plane namespaces
+// where CAPI/k0smotron custom resources live, while still excluding base
+// control-plane namespaces (kube-system, node-ops, medik8s, etc.).
+func IsK0smotronOrCAPICRDOnlyRules(rules []admissionv1.RuleWithOperations) bool {
+	return allRulesMatchAPIGroup(rules, isK0smotronOrCAPIGroup)
+}
+
+// IsKMCTenantSafeCRDOnlyRules reports whether every rule exclusively targets
+// operator CRD groups whose resources legitimately live in kmc-* hosted
+// control-plane namespaces (k0smotron.io, cluster.x-k8s.io,
+// postgresql.cnpg.io, cert-manager.io / *.cert-manager.io,
+// external-secrets.io, and *.medik8s.io) without core (""), apps, batch,
+// or wildcard ("*") groups.
+func IsKMCTenantSafeCRDOnlyRules(rules []admissionv1.RuleWithOperations) bool {
+	return allRulesMatchAPIGroup(rules, isKMCTenantSafeCRDGroup)
 }
 
 func isK0smotronTenantNamespace(snap *Snapshot, ns string) bool {
@@ -329,12 +359,13 @@ func isK0smotronTenantNamespace(snap *Snapshot, ns string) bool {
 	return false
 }
 
-// FilterCriticalNamespacesForRules narrows critNS for CRD-only k0smotron/CAPI
-// webhooks so hosted control-plane tenant namespaces (kmc-* / non-system
-// k0smotron-cp=true namespaces) are not required to be excluded, preventing
-// k0smotron/CAPI webhooks from self-blocking on their own CRDs.
+// FilterCriticalNamespacesForRules narrows critNS for CRD-only operator
+// webhooks (k0smotron/CAPI, CNPG, cert-manager, ESO, medik8s) so hosted
+// control-plane tenant namespaces (kmc-* / non-system k0smotron-cp=true
+// namespaces) are not required to be excluded, while strictly enforcing all 7
+// base CriticalSelfHealingNamespaces.
 func FilterCriticalNamespacesForRules(snap *Snapshot, critNS []string, rules []admissionv1.RuleWithOperations) []string {
-	if !IsK0smotronOrCAPICRDOnlyRules(rules) {
+	if !IsKMCTenantSafeCRDOnlyRules(rules) {
 		return critNS
 	}
 	out := make([]string, 0, len(critNS))

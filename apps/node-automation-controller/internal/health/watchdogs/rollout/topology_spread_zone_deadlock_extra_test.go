@@ -1476,3 +1476,171 @@ func TestTopologyPatchAbsorbs403And404And409WithoutInfraErr(t *testing.T) {
 		})
 	}
 }
+
+func TestRestoreZoneConstraintsDropsRedundantRelaxedEntryWhenSSAReaddedDoNotSchedule(t *testing.T) {
+	md := int32(2)
+	rec := topologyRelaxRecord{
+		By:    topologyRelaxedMarkerValue,
+		Zones: []string{"az-b"},
+		Relaxed: []topologyRelaxEntry{
+			{Index: 0, MinDomains: &md},
+		},
+	}
+	anno, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate Flux/Helm SSA re-adding (topology.kubernetes.io/zone, DoNotSchedule)
+	// at index 1 alongside the relaxed ScheduleAnyway entry at index 0.
+	tscs := []corev1.TopologySpreadConstraint{
+		{
+			TopologyKey:       corev1.LabelTopologyZone,
+			WhenUnsatisfiable: corev1.ScheduleAnyway,
+			MaxSkew:           1,
+		},
+		{
+			TopologyKey:       corev1.LabelTopologyZone,
+			WhenUnsatisfiable: corev1.DoNotSchedule,
+			MaxSkew:           1,
+			MinDomains:        &md,
+		},
+		{
+			TopologyKey:       corev1.LabelHostname,
+			WhenUnsatisfiable: corev1.DoNotSchedule,
+			MaxSkew:           1,
+		},
+	}
+
+	payload, ok := restoreZoneConstraintsPatch(tscs, string(anno), 2)
+	if !ok || payload == nil {
+		t.Fatal("expected restore patch to drop redundant ScheduleAnyway entry")
+	}
+
+	var doc struct {
+		Metadata struct {
+			Annotations map[string]*string `json:"annotations"`
+		} `json:"metadata"`
+		Spec struct {
+			Template struct {
+				Spec struct {
+					Constraints []corev1.TopologySpreadConstraint `json:"topologySpreadConstraints"`
+				} `json:"spec"`
+			} `json:"template"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(payload, &doc); err != nil {
+		t.Fatalf("decode restore patch: %v", err)
+	}
+	if v, exists := doc.Metadata.Annotations[kube.AnnoTopologyRelaxedBy]; !exists || v != nil {
+		t.Fatalf("expected AnnoTopologyRelaxedBy deleted, got %v (exists=%v)", v, exists)
+	}
+	got := doc.Spec.Template.Spec.Constraints
+	if len(got) != 2 {
+		t.Fatalf("constraints len = %d, want 2 (redundant ScheduleAnyway removed): %+v", len(got), got)
+	}
+	if got[0].TopologyKey != corev1.LabelTopologyZone || got[0].WhenUnsatisfiable != corev1.DoNotSchedule ||
+		got[0].MinDomains == nil || *got[0].MinDomains != 2 {
+		t.Fatalf("expected SSA DoNotSchedule constraint preserved, got %+v", got[0])
+	}
+	if got[1].TopologyKey != corev1.LabelHostname || got[1].WhenUnsatisfiable != corev1.DoNotSchedule {
+		t.Fatalf("expected hostname constraint preserved, got %+v", got[1])
+	}
+
+	// When multiple relaxed zone entries coexist with an SSA-re-added
+	// (topologyKey, DoNotSchedule) entry, all redundant zone ScheduleAnyway
+	// entries are dropped while preserving non-zone constraints and clearing
+	// AnnoTopologyRelaxedBy.
+	md3 := int32(3)
+	recMulti := topologyRelaxRecord{
+		By:    topologyRelaxedMarkerValue,
+		Zones: []string{"az-b", "az-c"},
+		Relaxed: []topologyRelaxEntry{
+			{Index: 0, MinDomains: &md},
+			{Index: 1, MinDomains: &md3},
+		},
+	}
+	annoMulti, err := json.Marshal(recMulti)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tscsMulti := []corev1.TopologySpreadConstraint{
+		{TopologyKey: corev1.LabelTopologyZone, WhenUnsatisfiable: corev1.ScheduleAnyway, MaxSkew: 1},
+		{TopologyKey: corev1.LabelTopologyZone, WhenUnsatisfiable: corev1.ScheduleAnyway, MaxSkew: 2},
+		{TopologyKey: corev1.LabelTopologyZone, WhenUnsatisfiable: corev1.DoNotSchedule, MaxSkew: 1},
+		{TopologyKey: corev1.LabelHostname, WhenUnsatisfiable: corev1.DoNotSchedule, MaxSkew: 1},
+	}
+	multiPayload, ok := restoreZoneConstraintsPatch(tscsMulti, string(annoMulti), 2)
+	if !ok || multiPayload == nil {
+		t.Fatal("expected multi-entry restore patch")
+	}
+	var multiDoc struct {
+		Metadata struct {
+			Annotations map[string]*string `json:"annotations"`
+		} `json:"metadata"`
+		Spec struct {
+			Template struct {
+				Spec struct {
+					Constraints []corev1.TopologySpreadConstraint `json:"topologySpreadConstraints"`
+				} `json:"spec"`
+			} `json:"template"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(multiPayload, &multiDoc); err != nil {
+		t.Fatalf("decode multi restore patch: %v", err)
+	}
+	if gotMulti := multiDoc.Spec.Template.Spec.Constraints; len(gotMulti) != 2 ||
+		gotMulti[0].TopologyKey != corev1.LabelTopologyZone || gotMulti[0].WhenUnsatisfiable != corev1.DoNotSchedule ||
+		gotMulti[1].TopologyKey != corev1.LabelHostname {
+		t.Fatalf("expected SSA zone DoNotSchedule + hostname preserved, got %+v", gotMulti)
+	}
+	if v, exists := multiDoc.Metadata.Annotations[kube.AnnoTopologyRelaxedBy]; !exists || v != nil {
+		t.Fatalf("expected AnnoTopologyRelaxedBy cleared on multi-entry duplicate drop, got %v (exists=%v)", v, exists)
+	}
+
+	// End-to-end sweep test via restoreRelaxedWorkloads on Deployment with SSA duplicate.
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   "cloudflare-tunnel-system",
+			Name:        "cloudflare-tunnel-gateway-controller-proxy",
+			UID:         "cf-proxy-uid",
+			Annotations: map[string]string{kube.AnnoTopologyRelaxedBy: string(anno)},
+		},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					TopologySpreadConstraints: []corev1.TopologySpreadConstraint{
+						{TopologyKey: corev1.LabelTopologyZone, WhenUnsatisfiable: corev1.ScheduleAnyway, MaxSkew: 1},
+						{TopologyKey: corev1.LabelTopologyZone, WhenUnsatisfiable: corev1.DoNotSchedule, MaxSkew: 1, MinDomains: &md},
+					},
+				},
+			},
+		},
+	}
+	cs := fake.NewSimpleClientset(
+		zoneWorkerNode("worker-a", "az-a", true, false),
+		zoneWorkerNode("worker-b", "az-b", true, false),
+		dep,
+	)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := &topologySpreadZoneDeadlockCheck{deps: p}
+	sctx := probetest.SweepCtx(t.Context(), p)
+	defer probetest.VerifySweep(sctx)
+
+	var rep probefw.SweepReport
+	chk.restoreRelaxedWorkloads(sctx, logr.Discard(), &rep, []appsv1.Deployment{*dep}, nil, 2, now)
+	if res := rep.Verdict("topology: ", ", "); res.Infra != nil {
+		t.Fatalf("unexpected Infra error: %v", res.Infra)
+	}
+	gotDep, err := cs.AppsV1().Deployments("cloudflare-tunnel-system").Get(t.Context(), "cloudflare-tunnel-gateway-controller-proxy", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := gotDep.Annotations[kube.AnnoTopologyRelaxedBy]; exists {
+		t.Fatal("expected AnnoTopologyRelaxedBy cleared after restore")
+	}
+	if gotTSCs := gotDep.Spec.Template.Spec.TopologySpreadConstraints; len(gotTSCs) != 1 || gotTSCs[0].WhenUnsatisfiable != corev1.DoNotSchedule {
+		t.Fatalf("expected single DoNotSchedule constraint after restore, got %+v", gotTSCs)
+	}
+}

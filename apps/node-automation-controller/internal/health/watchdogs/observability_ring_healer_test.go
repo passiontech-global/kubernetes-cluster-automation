@@ -6,10 +6,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -17,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -361,4 +364,164 @@ func TestObservabilityRingHealer(t *testing.T) {
 			t.Fatalf("recovered cortex gauge must be pruned to 0, got %v", v)
 		}
 	})
+
+	t.Run("HTTP 404 on /ring logs V(1) only, skips failedComponents, while 5xx and network errors still warn", func(t *testing.T) {
+		obsRingStalePeersGauge.Reset()
+		t.Cleanup(obsRingStalePeersGauge.Reset)
+
+		staleTS := now.Add(-20 * time.Minute).UTC().Format(time.RFC3339)
+		var tempoStatus atomic.Int32
+		tempoStatus.Store(http.StatusNotFound)
+		tempoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			st := int(tempoStatus.Load())
+			if st == http.StatusOK {
+				_, _ = fmt.Fprintf(w, `{"shards":[{"id":"tempo-stale-0","state":"UNHEALTHY","address":"10.0.0.30:9095","timestamp":%q}]}`, staleTS)
+				return
+			}
+			http.Error(w, "status", st)
+		}))
+		defer tempoSrv.Close()
+
+		promSrv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			if strings.Contains(query, "Watchdog") {
+				return []probetest.PromTestSample{{Value: 1}}
+			}
+			return nil
+		})
+
+		cs := fake.NewSimpleClientset()
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = promSrv.URL
+		p.HTTPClient = tempoSrv.Client()
+		probetest.FreezeNow(p, now)
+
+		chk, mc := newObsPipelineTestPair(p)
+		chk.ringEndpoints = []obsRingEndpoint{{
+			component: "tempo", namespace: "tempo", svcName: "tempo", url: tempoSrv.URL,
+		}}
+
+		sink := &ringLogCaptureSink{}
+		lctx := logf.IntoContext(t.Context(), logr.New(sink))
+
+		// Monolithic Tempo returns 404: must pass, emit zero WARN logs, log at V(1), and NOT carry failedComponents.
+		res404 := probetest.Drive(t, lctx, p, mc)
+		if !res404.Pass {
+			t.Fatalf("expected HTTP 404 monolithic Tempo /ring to pass, got %+v", res404)
+		}
+		if sink.hasWarn() {
+			t.Fatalf("expected zero WARN logs on HTTP 404 /ring, got %+v", sink.entries)
+		}
+		if !sink.hasLevelMsg(1, "observability ring endpoint not configured") {
+			t.Fatalf("expected V(1) debug log on HTTP 404 /ring, got %+v", sink.entries)
+		}
+
+		// Seed a stale peer on distributed Tempo, then switch to 404 -> must prune (not carry as failedComponents).
+		tempoStatus.Store(http.StatusOK)
+		resStale := probetest.Drive(t, lctx, p, mc)
+		if resStale.Pass {
+			t.Fatal("expected stale peer to fail before 404 switch")
+		}
+		if v := testutil.ToFloat64(obsRingStalePeersGauge.WithLabelValues("tempo", "tempo-stale-0", "UNHEALTHY")); v != 1 {
+			t.Fatalf("tempo gauge = %v, want 1", v)
+		}
+		sink.reset()
+		tempoStatus.Store(http.StatusNotFound)
+		probetest.FreezeNow(p, now.Add(time.Minute))
+		resAfter404 := probetest.Drive(t, lctx, p, mc)
+		if !resAfter404.Pass {
+			t.Fatalf("expected HTTP 404 to clear stale ring state rather than carry failedComponents, got %+v", resAfter404)
+		}
+		if v := testutil.ToFloat64(obsRingStalePeersGauge.WithLabelValues("tempo", "tempo-stale-0", "UNHEALTHY")); v != 0 {
+			t.Fatalf("expected tempo stale gauge pruned to 0 on 404, got %v", v)
+		}
+		if sink.hasWarn() {
+			t.Fatalf("expected zero WARN logs on HTTP 404 transition, got %+v", sink.entries)
+		}
+
+		// Re-seed stale peer, then return 503 -> must WARN at V(0) and carry failedComponents.
+		tempoStatus.Store(http.StatusOK)
+		probetest.FreezeNow(p, now.Add(2*time.Minute))
+		_ = probetest.Drive(t, lctx, p, mc)
+		sink.reset()
+		tempoStatus.Store(http.StatusServiceUnavailable)
+		probetest.FreezeNow(p, now.Add(3*time.Minute))
+		res503 := probetest.Drive(t, lctx, p, mc)
+		if res503.Pass {
+			t.Fatal("expected 503 to carry failedComponents failure")
+		}
+		if !sink.hasWarn() {
+			t.Fatalf("expected WARN log on HTTP 503 /ring, got %+v", sink.entries)
+		}
+		if v := testutil.ToFloat64(obsRingStalePeersGauge.WithLabelValues("tempo", "tempo-stale-0", "UNHEALTHY")); v != 1 {
+			t.Fatalf("expected tempo stale gauge carried on 503, got %v", v)
+		}
+
+		// Network error (closed server) -> must WARN at V(0) and carry failedComponents.
+		sink.reset()
+		tempoSrv.Close()
+		probetest.FreezeNow(p, now.Add(4*time.Minute))
+		resNetErr := probetest.Drive(t, lctx, p, mc)
+		if resNetErr.Pass {
+			t.Fatal("expected network error to carry failedComponents failure")
+		}
+		if !sink.hasWarn() {
+			t.Fatalf("expected WARN log on network error /ring, got %+v", sink.entries)
+		}
+		if v := testutil.ToFloat64(obsRingStalePeersGauge.WithLabelValues("tempo", "tempo-stale-0", "UNHEALTHY")); v != 1 {
+			t.Fatalf("expected tempo stale gauge carried on network error, got %v", v)
+		}
+	})
+}
+
+type ringLogEntry struct {
+	level int
+	msg   string
+}
+
+type ringLogCaptureSink struct {
+	mu      sync.Mutex
+	entries []ringLogEntry
+}
+
+func (s *ringLogCaptureSink) Init(logr.RuntimeInfo) {}
+func (s *ringLogCaptureSink) Enabled(int) bool      { return true }
+func (s *ringLogCaptureSink) Info(level int, msg string, _ ...any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entries = append(s.entries, ringLogEntry{level: level, msg: msg})
+}
+func (s *ringLogCaptureSink) Error(_ error, msg string, _ ...any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entries = append(s.entries, ringLogEntry{level: 0, msg: msg})
+}
+func (s *ringLogCaptureSink) WithValues(...any) logr.LogSink { return s }
+func (s *ringLogCaptureSink) WithName(string) logr.LogSink   { return s }
+
+func (s *ringLogCaptureSink) reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entries = nil
+}
+
+func (s *ringLogCaptureSink) hasWarn() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, e := range s.entries {
+		if e.level == 0 && strings.Contains(e.msg, "WARN: observability ring fetch failed") {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *ringLogCaptureSink) hasLevelMsg(level int, substr string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, e := range s.entries {
+		if e.level == level && strings.Contains(e.msg, substr) {
+			return true
+		}
+	}
+	return false
 }

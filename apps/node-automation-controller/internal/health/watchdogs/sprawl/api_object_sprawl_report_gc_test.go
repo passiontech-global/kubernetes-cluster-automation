@@ -1515,3 +1515,60 @@ func TestKineLargeObjectsCRDFourOhThreeTier2LimitErrAndOpenAPITimeout(t *testing
 		}
 	})
 }
+
+func TestSprawlGCSkipsAnalysisRunStillReferencedByRollout(t *testing.T) {
+	arBG := sprawlArgoCR(k8smeta.GVRArgoAnalysisRun, "AnalysisRun",
+		"passiontech-production", "passiontech-auth-7f9fdbd46f-5", 3*time.Hour, "Successful")
+	arStep := sprawlArgoCR(k8smeta.GVRArgoAnalysisRun, "AnalysisRun",
+		"passiontech-production", "passiontech-step-1", 4*time.Hour, "Failed")
+	arOrphan := sprawlArgoCR(k8smeta.GVRArgoAnalysisRun, "AnalysisRun",
+		"passiontech-production", "passiontech-auth-old-1", 5*time.Hour, "Successful")
+
+	ro := testutil.Unstructured(k8smeta.GVRArgoRollout.GroupVersion().WithKind("Rollout"),
+		"passiontech-production", "passiontech-auth", map[string]any{
+			"status": map[string]any{
+				"canary": map[string]any{
+					"currentBackgroundAnalysisRunStatus": map[string]any{
+						"name":   "passiontech-auth-7f9fdbd46f-5",
+						"status": "Successful",
+					},
+					"currentStepAnalysisRunStatus": map[string]any{
+						"name":   "passiontech-step-1",
+						"status": "Failed",
+					},
+				},
+			},
+		})
+
+	testutil.CleanupMetric(t, ephemeralReportsOrphanedGauge, "analysisrun")
+	testutil.CleanupMetric(t, apiObjectCountGauge, "analysisruns", "passiontech-production")
+
+	p := probetest.NewDeps(fake.NewSimpleClientset(), sprawlDyn(arBG, arStep, arOrphan, ro))
+	res := probetest.Drive(t, t.Context(), p, NewAPIObjectSprawlReportGCCheck(p))
+	if res.Pass {
+		t.Fatalf("unreferenced completed AnalysisRun arOrphan should fail while GC'ing, got %+v", res)
+	}
+
+	// Both Rollout-referenced AnalysisRuns must survive.
+	for _, keep := range []string{"passiontech-auth-7f9fdbd46f-5", "passiontech-step-1"} {
+		if _, err := p.Dyn.Resource(k8smeta.GVRArgoAnalysisRun).Namespace("passiontech-production").
+			Get(t.Context(), keep, metav1.GetOptions{}); err != nil {
+			t.Fatalf("Rollout-referenced AnalysisRun %s must survive: %v", keep, err)
+		}
+	}
+	// Unreferenced aged terminal AnalysisRun must still be GC'd.
+	if _, err := p.Dyn.Resource(k8smeta.GVRArgoAnalysisRun).Namespace("passiontech-production").
+		Get(t.Context(), "passiontech-auth-old-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("unreferenced completed AnalysisRun should be GC'd, err=%v", err)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_ephemeral_reports_orphaned",
+		map[string]string{"kind": "analysisrun"}); !ok || v != 1 {
+		t.Fatalf("orphan gauge = %v,%v want 1,true (only unreferenced arOrphan)", v, ok)
+	}
+
+	// Second sweep with only Rollout-referenced AnalysisRuns left must pass cleanly (no false budget-exhausted finding).
+	res2 := probetest.Drive(t, t.Context(), p, NewAPIObjectSprawlReportGCCheck(p))
+	if !res2.Pass {
+		t.Fatalf("sweep with only Rollout-referenced AnalysisRuns must pass, got %+v", res2)
+	}
+}

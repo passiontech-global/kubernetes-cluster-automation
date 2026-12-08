@@ -77,6 +77,21 @@ func relaxZoneConstraintsPatch(tscs []corev1.TopologySpreadConstraint,
 	return payload, rec, ok
 }
 
+func hasMatchingDoNotScheduleConstraint(tscs []corev1.TopologySpreadConstraint,
+	skipIdx int, topologyKey string) bool {
+
+	for i := range tscs {
+		if i == skipIdx {
+			continue
+		}
+		if tscs[i].TopologyKey == topologyKey &&
+			tscs[i].WhenUnsatisfiable == corev1.DoNotSchedule {
+			return true
+		}
+	}
+	return false
+}
+
 func restoreZoneConstraintsPatch(tscs []corev1.TopologySpreadConstraint,
 	anno string, healthyZoneCount int) ([]byte, bool) {
 
@@ -86,18 +101,27 @@ func restoreZoneConstraintsPatch(tscs []corev1.TopologySpreadConstraint,
 	}
 	updated := make([]corev1.TopologySpreadConstraint, len(tscs))
 	copy(updated, tscs)
+	removed := make([]bool, len(updated))
 	deferred := make([]topologyRelaxEntry, 0, len(rec.Relaxed))
 	restored := 0
 	for _, e := range rec.Relaxed {
-		if e.Index < 0 || e.Index >= len(updated) {
-			continue
-		}
-		if e.MinDomains != nil && *e.MinDomains > int32(healthyZoneCount) {
-			deferred = append(deferred, e)
+		if e.Index < 0 || e.Index >= len(updated) || removed[e.Index] {
 			continue
 		}
 		c := &updated[e.Index]
 		if c.TopologyKey != topologyZoneKey || c.WhenUnsatisfiable != corev1.ScheduleAnyway {
+			continue
+		}
+		// If GitOps SSA already re-added a matching (topologyKey, DoNotSchedule)
+		// constraint in tscs alongside the relaxed ScheduleAnyway entry, drop the
+		// redundant relaxed entry instead of mutating it into a duplicate.
+		if hasMatchingDoNotScheduleConstraint(tscs, e.Index, c.TopologyKey) {
+			removed[e.Index] = true
+			restored++
+			continue
+		}
+		if e.MinDomains != nil && *e.MinDomains > int32(healthyZoneCount) {
+			deferred = append(deferred, e)
 			continue
 		}
 		c.WhenUnsatisfiable = corev1.DoNotSchedule
@@ -110,6 +134,20 @@ func restoreZoneConstraintsPatch(tscs []corev1.TopologySpreadConstraint,
 		}
 		return nil, false
 	}
+	removedBefore := make([]int, len(updated))
+	removedCount := 0
+	compacted := make([]corev1.TopologySpreadConstraint, 0, len(updated))
+	for i := range updated {
+		removedBefore[i] = removedCount
+		if removed[i] {
+			removedCount++
+			continue
+		}
+		compacted = append(compacted, updated[i])
+	}
+	for i := range deferred {
+		deferred[i].Index -= removedBefore[deferred[i].Index]
+	}
 	var annoVal any
 	if len(deferred) > 0 {
 		rec.Relaxed = deferred
@@ -119,7 +157,7 @@ func restoreZoneConstraintsPatch(tscs []corev1.TopologySpreadConstraint,
 		}
 		annoVal = string(kept)
 	}
-	return zoneConstraintsPatch(updated, annoVal)
+	return zoneConstraintsPatch(compacted, annoVal)
 }
 
 func dropTopologyRelaxAnno() ([]byte, bool) {

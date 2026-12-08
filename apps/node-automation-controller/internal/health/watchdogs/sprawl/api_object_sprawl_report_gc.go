@@ -288,6 +288,8 @@ func (p *apiObjectSprawlReportGCCheck) run(ctx context.Context, sc *probefw.Swee
 	// finding fires when the combined build-system CR population
 	// crosses the sprawl ceiling (retention knobs missing upstream).
 	ciTotal := 0
+	var argoRolloutsLoaded bool
+	var referencedARs, referencedExps map[string]bool
 	for _, rk := range sprawlCIKinds {
 		if !rk.gcCompleted {
 			// Census-only kinds need nothing but ObjectMeta — same
@@ -343,6 +345,19 @@ func (p *apiObjectSprawlReportGCCheck) run(ctx context.Context, sc *probefw.Swee
 			}
 			phase, _ := k8smeta.NestedString(fullObj.Object, "status", "phase")
 			if !argoCompletedPhases[phase] {
+				continue
+			}
+			if !argoRolloutsLoaded {
+				var roErr error
+				referencedARs, referencedExps, roErr = p.argoRolloutReferencedChildren(ctx)
+				if roErr != nil {
+					return probefw.Result{Infra: roErr}
+				}
+				argoRolloutsLoaded = true
+			}
+			refKey := fullObj.GetNamespace() + "/" + fullObj.GetName()
+			if (rk.gvr == k8smeta.GVRArgoAnalysisRun && referencedARs[refKey]) ||
+				(rk.gvr == k8smeta.GVRArgoExperiment && referencedExps[refKey]) {
 				continue
 			}
 			completed++
@@ -461,6 +476,42 @@ func (p *apiObjectSprawlReportGCCheck) run(ctx context.Context, sc *probefw.Swee
 	historyRep.Close(&p.emittedHistorySprawl, apiObjectSprawlCountGauge.DeleteLabelValues)
 	orphanScrapeRep.Close(&p.emittedOrphanScrapes, orphanScrapeCRDCountGauge.DeleteLabelValues)
 	return sc.Finish()
+}
+
+// argoRolloutReferencedChildren returns "<ns>/<name>" sets of AnalysisRuns and
+// Experiments currently referenced by any live Rollout's status so sprawl GC
+// never deletes a still-referenced terminal record (which causes Argo Rollouts
+// to immediately recreate a fresh Running AnalysisRun).
+func (p *apiObjectSprawlReportGCCheck) argoRolloutReferencedChildren(
+	ctx context.Context,
+) (analysisRuns, experiments map[string]bool, err error) {
+	rollouts, err := p.AllUnstructured(ctx, k8smeta.GVRArgoRollout)
+	if kube.IsCRDAbsent(err) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("list rollouts: %w", err)
+	}
+	analysisRuns = map[string]bool{}
+	experiments = map[string]bool{}
+	for i := range rollouts {
+		ro := &rollouts[i]
+		ns := ro.GetNamespace()
+		for _, path := range [][]string{
+			{"status", "canary", "currentBackgroundAnalysisRunStatus", "name"},
+			{"status", "canary", "currentStepAnalysisRunStatus", "name"},
+			{"status", "blueGreen", "prePromotionAnalysisRunStatus", "name"},
+			{"status", "blueGreen", "postPromotionAnalysisRunStatus", "name"},
+		} {
+			if name, ok := k8smeta.NestedString(ro.Object, path...); ok && name != "" {
+				analysisRuns[ns+"/"+name] = true
+			}
+		}
+		if expName, ok := k8smeta.NestedString(ro.Object, "status", "canary", "currentExperiment"); ok && expName != "" {
+			experiments[ns+"/"+expName] = true
+		}
+	}
+	return analysisRuns, experiments, nil
 }
 
 // reportOwnerGone reports whether the report's controller owner is a
