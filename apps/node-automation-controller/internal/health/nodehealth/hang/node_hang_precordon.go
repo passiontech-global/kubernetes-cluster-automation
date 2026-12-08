@@ -662,17 +662,21 @@ func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
 		if target == nil {
 			continue
 		}
-		if kube.HasRemediationOrFenceTaint(target) ||
+		if !kube.NodeReady(target) ||
+			kube.HasRemediationOrFenceTaint(target) ||
+			nodeLocalRemediationActive(ctx, target, now) ||
 			nodecond.EvaluateCoord(kube.EffectiveAnnos(ctx, target), nodeTaintKeys(target), now).Active ||
 			kuredLockBlocksNode(dsLockRaw, name) {
-			log.V(1).Info("DEFER: skip hang precordon uncordon while remediation/maintenance lock active", "node", name)
+			log.V(1).Info("DEFER: skip hang precordon uncordon while node not ready or remediation/maintenance lock active", "node", name)
 			continue
 		}
 		ck := probefw.SelfHealKey(CheckNameNodeHang, "uncordon/"+name)
 		proceed, unverifiable := p.deps.HealAllowed(ctx, log, heal.GateOpts{
 			Key:                ck,
 			Now:                now,
-			Scope:              heal.ScopeClusterWideOnly,
+			Scope:              heal.ScopeNode,
+			NodeName:           name,
+			Obj:                target,
 			SkipBudget:         true,
 			SkipPartitionGuard: true,
 		})

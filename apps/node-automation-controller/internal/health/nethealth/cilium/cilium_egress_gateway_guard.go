@@ -52,6 +52,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -64,9 +65,11 @@ const (
 	ciliumEgressGWReasonSPOF      = "single_gateway_spof"
 	ciliumEgressGWReasonMissingIP = "egress_ip_missing"
 
-	ciliumEgressGWEventReason   = "CiliumEgressGatewayDegraded"
-	ciliumEgressGWEventCooldown = 30 * time.Minute
-	ciliumEgressGWHealCooldown  = 30 * time.Minute
+	ciliumEgressGWEventReason    = "CiliumEgressGatewayDegraded"
+	ciliumEgressGWEventCooldown  = 30 * time.Minute
+	ciliumEgressGWHealCooldown   = 30 * time.Minute
+	ciliumEgressGWAgentMinAge    = 5 * time.Minute
+	ciliumEgressGWAgentMinStreak = 2
 )
 
 var (
@@ -91,6 +94,7 @@ type ciliumEgressGWGuardCheck struct {
 	*probefw.Deps
 
 	healEnabled bool
+	agentStreak state.StreakLedger
 }
 
 func loadCiliumEgressGWHealEnabled() bool {
@@ -140,6 +144,9 @@ func (c *ciliumEgressGWGuardCheck) run(ctx context.Context, sc *probefw.SweepCon
 		Ledger:     sc.Check.Emitted(),
 	})
 	if !polAvail || polBlocked || len(policies) == 0 {
+		if polAvail && !polBlocked && len(policies) == 0 {
+			c.agentStreak.Clear()
+		}
 		return sc.Finish()
 	}
 
@@ -271,11 +278,48 @@ func (c *ciliumEgressGWGuardCheck) run(ctx context.Context, sc *probefw.SweepCon
 		}
 	}
 
-	if c.healEnabled && len(healCands) > 0 {
-		c.healWedgedAgents(ctx, log, healCands, now)
+	if podsErr == nil {
+		seenWedged := map[string]bool{}
+		var matureCands []ciliumEgressGWHealCand
+		for _, cand := range healCands {
+			if !ciliumEgressGWAgentAgeReadyForHeal(cand.pod, now) {
+				continue
+			}
+			sk := cand.pod.Namespace + "/" + cand.pod.Name + "/" + string(cand.pod.UID)
+			seenWedged[sk] = true
+			if c.agentStreak.Hit(sk) >= ciliumEgressGWAgentMinStreak {
+				matureCands = append(matureCands, cand)
+			}
+		}
+		c.agentStreak.Prune(func(k string) bool { return seenWedged[k] })
+		if c.healEnabled && len(matureCands) > 0 {
+			c.healWedgedAgents(ctx, log, matureCands, now)
+		}
 	}
 
 	return sc.Finish()
+}
+
+func ciliumEgressGWAgentAgeReadyForHeal(pod *corev1.Pod, now time.Time) bool {
+	if pod == nil || pod.Status.Phase != corev1.PodRunning {
+		return false
+	}
+	if pod.CreationTimestamp.IsZero() || now.Sub(pod.CreationTimestamp.Time) < ciliumEgressGWAgentMinAge {
+		return false
+	}
+	for i := range pod.Status.Conditions {
+		cond := &pod.Status.Conditions[i]
+		if cond.Type != corev1.PodReady {
+			continue
+		}
+		if cond.Status == corev1.ConditionTrue {
+			return false
+		}
+		if !cond.LastTransitionTime.IsZero() && now.Sub(cond.LastTransitionTime.Time) < ciliumEgressGWAgentMinAge {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *ciliumEgressGWGuardCheck) emitWarning(

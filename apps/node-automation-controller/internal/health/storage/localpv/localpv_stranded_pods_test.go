@@ -658,4 +658,40 @@ func TestLocalPVStrandedMultiNodeAffinityAndNonLocalCSIGuards(t *testing.T) {
 	if _, err := cs3.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "pvc-multi-dead", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("ephemeral Local PV with all nodes unavailable must be deleted, err=%v", err)
 	}
+
+	// Case 4 (H6): Multi-node NodeAffinity [dead-a, notready-b] where one sibling is
+	// only NotReady (not confirmed dead) -> must NOT delete ephemeral PVC+pod!
+	notReadyNode := testutil.Node("notready-b", corev1.ConditionFalse, nil)
+	mixedPV := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pv-multi-mixed"},
+		Spec: corev1.PersistentVolumeSpec{
+			PersistentVolumeSource: corev1.PersistentVolumeSource{
+				Local: &corev1.LocalVolumeSource{Path: "/mnt/local-pv"},
+			},
+			NodeAffinity: &corev1.VolumeNodeAffinity{
+				Required: &corev1.NodeSelector{
+					NodeSelectorTerms: []corev1.NodeSelectorTerm{
+						{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{"dead-a"}}}},
+						{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{"notready-b"}}}},
+					},
+				},
+			},
+		},
+	}
+	pvcMixed := testPVC("apps", "pvc-multi-mixed", "pv-multi-mixed", "local-path", corev1.ClaimBound)
+	pvcMixed.Annotations = map[string]string{localPVEphemeralAnno: "true"}
+	podMixed := pendingPodForPVC("apps", "pod-multi-mixed", "pvc-multi-mixed", 20*time.Minute, base)
+	cs4 := fake.NewSimpleClientset(notReadyNode, mixedPV, pvcMixed, podMixed)
+	p4 := probetest.NewDeps(cs4, probetest.OpDyn())
+	p4.Now = func() time.Time { return base }
+	res4 := probetest.Drive(t, t.Context(), p4, NewLocalPVStrandedCheck(p4))
+	if res4.Pass {
+		t.Fatalf("unavailable nodes must still fail stranded check: %+v", res4)
+	}
+	if _, err := cs4.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "pvc-multi-mixed", metav1.GetOptions{}); err != nil {
+		t.Fatalf("H6: ephemeral PVC must NOT be deleted when sibling node is only NotReady: %v", err)
+	}
+	if _, err := cs4.CoreV1().Pods("apps").Get(t.Context(), "pod-multi-mixed", metav1.GetOptions{}); err != nil {
+		t.Fatalf("H6: pod must NOT be deleted when sibling node is only NotReady: %v", err)
+	}
 }

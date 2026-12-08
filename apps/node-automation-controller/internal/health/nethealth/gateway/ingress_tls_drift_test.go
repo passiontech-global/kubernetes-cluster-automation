@@ -31,11 +31,13 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -88,8 +90,9 @@ func ingressNginxControllerFixtures(base time.Time) (*networkingv1.IngressClass,
 			Name:              "ingress-nginx-controller-0",
 			CreationTimestamp: metav1.NewTime(base.Add(-2 * time.Hour)),
 			Labels:            map[string]string{"app.kubernetes.io/name": "ingress-nginx", "app.kubernetes.io/component": "controller"},
-			OwnerReferences:   []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "ingress-nginx-controller-rs", Controller: ptr.To(true)}},
+			OwnerReferences:   []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "ingress-nginx-controller-rs", UID: "rs-nginx-uid", Controller: ptr.To(true)}},
 		},
+		Spec: corev1.PodSpec{NodeName: "worker-1"},
 		Status: corev1.PodStatus{
 			Phase:      corev1.PodRunning,
 			PodIP:      "10.244.1.5",
@@ -320,7 +323,7 @@ func TestIngressTLSServingDriftOptInHealReloadGatedAndGatewaySupport(t *testing.
 		return nil
 	})
 
-	cs := fake.NewSimpleClientset(ic, ctrlSvc, ctrlPod, ing, sec, svcExt, gwSvc)
+	cs := fake.NewSimpleClientset(ic, ctrlSvc, ctrlPod, ctrlPodSibling(ctrlPod, "ingress-nginx-controller-1", "worker-2", "10.244.2.5", base.Add(-time.Hour)), ing, sec, svcExt, gwSvc)
 	var evictions atomic.Int32
 	cs.PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
 		if a.GetSubresource() == "eviction" {
@@ -740,4 +743,209 @@ func TestIngressTLSDriftContextCanceledCarriesActiveGauge(t *testing.T) {
 	}); !ok || v != 1 {
 		t.Fatalf("canceled due TLS probe must carry drift gauge=1, got (%v, %v)", v, ok)
 	}
+}
+
+func ctrlPodSibling(basePod *corev1.Pod, name, nodeName, podIP string, created time.Time) *corev1.Pod {
+	p := basePod.DeepCopy()
+	p.Name = name
+	p.UID = types.UID("uid-" + name)
+	p.Spec.NodeName = nodeName
+	p.Status.PodIP = podIP
+	p.CreationTimestamp = metav1.NewTime(created)
+	return p
+}
+
+func TestIngressTLSDriftHealGuardsH9(t *testing.T) {
+	t.Cleanup(func() {
+		ingressTLSServingDriftGauge.Reset()
+		metrics.ControlPlanePodHealsTotal.DeleteLabelValues(CheckNameIngressHealthGuard)
+	})
+	base := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	_, newCrt, newKey := makeTestCertWithSerial(t, 700, "h9.example.com", []string{"h9.example.com"}, base.Add(-time.Hour), base.Add(90*24*time.Hour))
+	fakeCert, _, _ := makeTestCertWithSerial(t, 1, "Kubernetes Ingress Controller Fake Certificate", []string{"ingress.local"}, base.Add(-time.Hour), base.Add(365*24*time.Hour))
+
+	t.Run("singleton controller (ReadySiblings < 1) is never evicted", func(t *testing.T) {
+		t.Setenv(EnvIngressTLSDriftHealEnabled, "true")
+		heal.ConfigureBudget(5, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			if query == ingressNginxReloadSuccessQuery {
+				return []probetest.PromTestSample{{Value: 1.0}}
+			}
+			return nil
+		})
+		ic, ctrlSvc, ctrlPod := ingressNginxControllerFixtures(base)
+		ing := makeTestIngress("apps", "solo-ing", "tls-solo", "svc-ext")
+		ing.Spec.IngressClassName = ptr.To("nginx")
+		ing.Spec.TLS[0].Hosts = []string{"solo.example.com"}
+		sec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "tls-solo", UID: "sec-solo", ResourceVersion: "1"},
+			Data:       map[string][]byte{"tls.crt": newCrt, "tls.key": newKey},
+		}
+		svcExt := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "svc-ext"},
+			Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeExternalName, ExternalName: "svc.local"},
+		}
+		cs := fake.NewSimpleClientset(ic, ctrlSvc, ctrlPod, ing, sec, svcExt)
+		var evictions atomic.Int32
+		cs.PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() == "eviction" {
+				evictions.Add(1)
+				return true, nil, nil
+			}
+			return false, nil, nil
+		})
+		p := probetest.NewDeps(cs, gwOpDyn(t))
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		probetest.FreezeNow(p, base)
+		chk := newIngressTLSDriftTestCheck(p, func(context.Context, string, string) (*x509.Certificate, error) {
+			return fakeCert, nil
+		})
+
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		probetest.FreezeNow(p, base.Add(16*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if evictions.Load() != 0 {
+			t.Fatalf("H9: singleton controller must NEVER be evicted, got %d evictions", evictions.Load())
+		}
+	})
+
+	t.Run("non-nginx controller (Traefik) is not unlocked by healthy nginx reload metric", func(t *testing.T) {
+		t.Setenv(EnvIngressTLSDriftHealEnabled, "true")
+		heal.ConfigureBudget(5, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			if query == ingressNginxReloadSuccessQuery {
+				return []probetest.PromTestSample{{Value: 1.0}}
+			}
+			return nil
+		})
+		ic := &networkingv1.IngressClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "traefik"},
+			Spec:       networkingv1.IngressClassSpec{Controller: "traefik.io/ingress-controller"},
+		}
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "traefik", Name: "traefik"},
+			Spec: corev1.ServiceSpec{
+				ClusterIP: "10.96.55.10",
+				Selector:  map[string]string{"app.kubernetes.io/name": "traefik"},
+				Ports:     []corev1.ServicePort{{Name: "https", Port: 443, Protocol: corev1.ProtocolTCP}},
+			},
+		}
+		pod1 := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "traefik",
+				Name:              "traefik-0",
+				UID:               "t-0",
+				CreationTimestamp: metav1.NewTime(base.Add(-2 * time.Hour)),
+				Labels:            map[string]string{"app.kubernetes.io/name": "traefik"},
+				OwnerReferences:   []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "traefik-rs", UID: "rs-traefik-uid", Controller: ptr.To(true)}},
+			},
+			Spec: corev1.PodSpec{NodeName: "worker-1"},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				PodIP:      "10.244.3.5",
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			},
+		}
+		pod2 := ctrlPodSibling(pod1, "traefik-1", "worker-2", "10.244.3.6", base.Add(-time.Hour))
+		ing := makeTestIngress("apps", "tr-ing", "tls-tr", "svc-ext")
+		ing.Spec.IngressClassName = ptr.To("traefik")
+		ing.Spec.TLS[0].Hosts = []string{"tr.example.com"}
+		sec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "tls-tr", UID: "sec-tr", ResourceVersion: "1"},
+			Data:       map[string][]byte{"tls.crt": newCrt, "tls.key": newKey},
+		}
+		svcExt := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "svc-ext"},
+			Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeExternalName, ExternalName: "svc.local"},
+		}
+		cs := fake.NewSimpleClientset(ic, svc, pod1, pod2, ing, sec, svcExt)
+		var evictions atomic.Int32
+		cs.PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() == "eviction" {
+				evictions.Add(1)
+				return true, nil, nil
+			}
+			return false, nil, nil
+		})
+		p := probetest.NewDeps(cs, gwOpDyn(t))
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		probetest.FreezeNow(p, base)
+		chk := newIngressTLSDriftTestCheck(p, func(context.Context, string, string) (*x509.Certificate, error) {
+			return fakeCert, nil
+		})
+
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		probetest.FreezeNow(p, base.Add(16*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if evictions.Load() != 0 {
+			t.Fatalf("H9: non-nginx Traefik controller must NOT be evicted via nginx reload metric, got %d", evictions.Load())
+		}
+	})
+
+	t.Run("TargetBreaker blocks repeated evictions via EvictPodHeal", func(t *testing.T) {
+		t.Setenv(EnvIngressTLSDriftHealEnabled, "true")
+		heal.ConfigureBudget(10, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			if query == ingressNginxReloadSuccessQuery {
+				return []probetest.PromTestSample{{Value: 1.0}}
+			}
+			return nil
+		})
+		ic, ctrlSvc, ctrlPod := ingressNginxControllerFixtures(base)
+		ctrlPod2 := ctrlPodSibling(ctrlPod, "ingress-nginx-controller-1", "worker-2", "10.244.2.5", base.Add(-time.Hour))
+		ing := makeTestIngress("apps", "tb-ing", "tls-tb", "svc-ext")
+		ing.Spec.IngressClassName = ptr.To("nginx")
+		ing.Spec.TLS[0].Hosts = []string{"tb.example.com"}
+		sec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "tls-tb", UID: "sec-tb", ResourceVersion: "1"},
+			Data:       map[string][]byte{"tls.crt": newCrt, "tls.key": newKey},
+		}
+		svcExt := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "svc-ext"},
+			Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeExternalName, ExternalName: "svc.local"},
+		}
+		cs := fake.NewSimpleClientset(ic, ctrlSvc, ctrlPod, ctrlPod2, ing, sec, svcExt)
+		var evictions atomic.Int32
+		cs.PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() == "eviction" {
+				evictions.Add(1)
+				return true, nil, nil
+			}
+			return false, nil, nil
+		})
+		p := probetest.NewDeps(cs, gwOpDyn(t))
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(10, time.Hour)
+		pol.ConfigureTargetBreaker(1, 3*time.Hour)
+		p.Policy = pol
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		probetest.FreezeNow(p, base)
+		chk := newIngressTLSDriftTestCheck(p, func(context.Context, string, string) (*x509.Certificate, error) {
+			return fakeCert, nil
+		})
+
+		// Sweep 1 (t=0) + Sweep 2 (+16m): 1st eviction succeeds (consumes 1/1 breaker strike).
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		probetest.FreezeNow(p, base.Add(16*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if evictions.Load() != 1 {
+			t.Fatalf("expected 1st eviction to succeed, got %d", evictions.Load())
+		}
+
+		// Sweep 3 (+80m, past 1h heal cooldown but within 3h TargetBreaker window): breaker stops 2nd eviction!
+		probetest.FreezeNow(p, base.Add(80*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if evictions.Load() != 1 {
+			t.Fatalf("H9: TargetBreaker must block 2nd eviction past cooldown, got %d", evictions.Load())
+		}
+	})
 }

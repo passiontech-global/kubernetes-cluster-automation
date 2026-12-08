@@ -464,3 +464,98 @@ func TestHealLocalPVProvisionerHonorsSelfHealDisabled(t *testing.T) {
 		t.Fatalf("provisioner pod must NOT bounce when Deployment carries self-heal=disabled (L9): %v", err)
 	}
 }
+
+func TestHealStrandedEphemeralLiveConfirmBeforePVCDeleteH6(t *testing.T) {
+	t.Run("rescheduled pod aborts BEFORE deleting PVC", func(t *testing.T) {
+		pod, pvc := strandedFixture("app", "sched-0")
+		pod.Spec.NodeName = "live-1"
+		cs := fake.NewSimpleClientset(
+			probetest.ReadyWorkerNode("w1", "", 0, false), pod, pvc)
+		p, ch := strandedProber(cs)
+		before := strandedRunErrors(t, p)
+		ch.healStrandedEphemeral(t.Context(), logr.Discard(),
+			[]strandedHeal{{pod: pod, pvc: pvc, node: "dead-1", reason: "missing-node"}}, time.Now())
+
+		if _, err := cs.CoreV1().PersistentVolumeClaims("app").Get(t.Context(), pvc.Name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("H6: PVC was deleted even though live confirm showed pod scheduled on %s: %v", pod.Spec.NodeName, err)
+		}
+		if _, err := cs.CoreV1().Pods("app").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("pod was deleted: %v", err)
+		}
+		if got := strandedRunErrors(t, p) - before; got != 0 {
+			t.Fatalf("run_errors delta = %v, want 0", got)
+		}
+	})
+
+	t.Run("pod live confirm failure aborts BEFORE deleting PVC", func(t *testing.T) {
+		pod, pvc := strandedFixture("app", "err-0")
+		cs := fake.NewSimpleClientset(
+			probetest.ReadyWorkerNode("w1", "", 0, false), pod, pvc)
+		cs.PrependReactor("get", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("apiserver timeout")
+		})
+		p, ch := strandedProber(cs)
+		before := strandedRunErrors(t, p)
+		ch.healStrandedEphemeral(t.Context(), logr.Discard(),
+			[]strandedHeal{{pod: pod, pvc: pvc, node: "dead-1", reason: "missing-node"}}, time.Now())
+
+		if _, err := cs.CoreV1().PersistentVolumeClaims("app").Get(t.Context(), pvc.Name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("H6: PVC was deleted when live pod confirm failed: %v", err)
+		}
+		if got := strandedRunErrors(t, p) - before; got != 1 {
+			t.Fatalf("run_errors delta = %v, want 1", got)
+		}
+	})
+
+	t.Run("PVC UID mismatch aborts BEFORE deleting PVC or pod", func(t *testing.T) {
+		pod, pvc := strandedFixture("app", "pvc-uid-0")
+		cs := fake.NewSimpleClientset(
+			probetest.ReadyWorkerNode("w1", "", 0, false), pod, pvc)
+		cs.PrependReactor("get", "persistentvolumeclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+			live := pvc.DeepCopy()
+			live.UID = types.UID("pvc-recreated")
+			return true, live, nil
+		})
+		p, ch := strandedProber(cs)
+		before := strandedRunErrors(t, p)
+		ch.healStrandedEphemeral(t.Context(), logr.Discard(),
+			[]strandedHeal{{pod: pod, pvc: pvc, node: "dead-1", reason: "missing-node"}}, time.Now())
+
+		for _, act := range cs.Actions() {
+			if act.GetVerb() == "delete" {
+				t.Fatalf("H6: unexpected delete %s/%s after PVC UID mismatch", act.GetResource().Resource, act.(ktesting.DeleteAction).GetName())
+			}
+		}
+		if got := strandedRunErrors(t, p) - before; got != 0 {
+			t.Fatalf("run_errors delta = %v, want 0", got)
+		}
+	})
+
+	t.Run("absent provisioner Deployment skips StampPersisted without Patch or IncError", func(t *testing.T) {
+		t.Cleanup(func() { pvcProvisionerHealsTotal.DeleteLabelValues(openebsProvisionerName) })
+		owner := []metav1.OwnerReference{{
+			APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "openebs-localpv-provisioner-7d9f", UID: "rs-p1", Controller: ptr.To(true),
+		}}
+		provPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: openebsProvisionerNS, Name: openebsProvisionerPrefix + "abc", UID: "u-prov",
+				OwnerReferences: owner,
+			},
+			Spec:   corev1.PodSpec{NodeName: "worker-1"},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		cs := fake.NewSimpleClientset(probetest.ReadyWorkerNode("w1", "", 0, false), provPod)
+		p, ch := strandedProber(cs)
+		before := strandedRunErrors(t, p)
+		ch.healLocalPVProvisioner(t.Context(), logr.Discard(), time.Now())
+
+		for _, act := range cs.Actions() {
+			if act.GetVerb() == "patch" && act.GetResource().Resource == "deployments" {
+				t.Fatalf("H6: unexpected deployment patch when Deployment is nil: %+v", act)
+			}
+		}
+		if got := strandedRunErrors(t, p) - before; got != 0 {
+			t.Fatalf("run_errors delta = %v, want 0 when Deployment is nil", got)
+		}
+	})
+}
