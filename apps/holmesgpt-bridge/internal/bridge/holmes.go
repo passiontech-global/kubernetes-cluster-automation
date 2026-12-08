@@ -16,7 +16,10 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 )
 
-const maxRateLimitCooldownSec = 3600.0
+const (
+	maxRateLimitCooldownSec = 3600.0
+	telegramFailureCooldown = 60 * time.Second
+)
 
 func (b *Bridge) activeRateLimit() (time.Duration, time.Time) {
 	now := b.now()
@@ -111,6 +114,28 @@ func (b *Bridge) telegramDeliveryContext(ctx context.Context) (context.Context, 
 	return context.WithTimeout(context.WithoutCancel(ctx), grace)
 }
 
+func (b *Bridge) shortenDedupForTelegramFailure(keys []string) {
+	if b.cfg.DedupTTL <= 0 || len(keys) == 0 {
+		return
+	}
+	cooldown := min(telegramFailureCooldown, b.cfg.DedupTTL)
+	b.shortenDedupToCooldown(keys, b.now().Add(cooldown))
+}
+
+func (b *Bridge) handleTelegramFailure(ctx context.Context, job Job, logMsg string, err error) {
+	if ctx.Err() != nil {
+		b.rollbackDedup(job.DedupKeys, job.ReservedAt)
+	} else {
+		b.shortenDedupForTelegramFailure(job.DedupKeys)
+	}
+	b.incInvestigation(job.Source, "telegram_error")
+	logx.For("holmesgpt-bridge").Warn(logMsg,
+		"source", job.Source,
+		"title", job.Title,
+		"error", RedactSensitiveText(err.Error()),
+	)
+}
+
 func (b *Bridge) handleHolmesRateLimited(ctx context.Context, job Job, cooldownUntil time.Time, reason string) {
 	b.incInvestigation(job.Source, "rate_limited")
 	b.shortenDedupToCooldown(job.DedupKeys, cooldownUntil)
@@ -191,15 +216,7 @@ func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
 		tgCtx, tgCancel := b.telegramDeliveryContext(ctx)
 		defer tgCancel()
 		if serr := b.sendTelegramWithFallback(tgCtx, job.Title, fallbackBody, true); serr != nil {
-			if ctx.Err() != nil {
-				b.rollbackDedup(job.DedupKeys, job.ReservedAt)
-			}
-			b.incInvestigation(job.Source, "telegram_error")
-			log.Warn("telegram error-fallback delivery failed",
-				"source", job.Source,
-				"title", job.Title,
-				"error", RedactSensitiveText(serr.Error()),
-			)
+			b.handleTelegramFailure(ctx, job, "telegram error-fallback delivery failed", serr)
 		}
 		return
 	}
@@ -208,15 +225,7 @@ func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
 	tgCtx, tgCancel := b.telegramDeliveryContext(ctx)
 	defer tgCancel()
 	if serr := b.sendTelegramWithFallback(tgCtx, job.Title, redactedAnalysis, false); serr != nil {
-		if ctx.Err() != nil {
-			b.rollbackDedup(job.DedupKeys, job.ReservedAt)
-		}
-		b.incInvestigation(job.Source, "telegram_error")
-		log.Warn("telegram delivery failed",
-			"source", job.Source,
-			"title", job.Title,
-			"error", RedactSensitiveText(serr.Error()),
-		)
+		b.handleTelegramFailure(ctx, job, "telegram delivery failed", serr)
 		return
 	}
 	b.incInvestigation(job.Source, "ok")

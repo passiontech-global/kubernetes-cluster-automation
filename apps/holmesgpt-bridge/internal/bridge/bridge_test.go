@@ -2545,3 +2545,237 @@ func TestRegressionRevLibsCI_HB1_HB2_HB3(t *testing.T) {
 		t.Fatalf("reserveManyLimit with expired unpruned k6 = (fresh=%d, omitted=%d), want (5, 1)", len(freshIdx), omitted)
 	}
 }
+
+func TestHB1TelegramFailureShortensDedupCooldown(t *testing.T) {
+	var holmesFail atomic.Bool
+	var tgFail atomic.Bool
+	var tgCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/api/chat"):
+			if holmesFail.Load() {
+				http.Error(w, "holmes down", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"analysis":"root cause"}`))
+		case strings.Contains(r.URL.Path, "/sendMessage"):
+			tgCalls.Add(1)
+			if tgFail.Load() {
+				http.Error(w, "telegram unavailable", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer srv.Close()
+
+	now := time.Unix(1_700_000_000, 0)
+	b := New(Config{
+		ClusterName:           "prod",
+		TelegramChatID:        "-1001",
+		TelegramBotToken:      "tok",
+		TelegramAPIBase:       srv.URL,
+		HolmesURL:             srv.URL + "/api/chat",
+		HolmesTimeout:         5 * time.Second,
+		DedupTTL:              30 * time.Minute,
+		QueueMaxSize:          8,
+		TelegramMaxRetryAfter: time.Second,
+		IgnoredAlertnames:     map[string]bool{},
+	}, srv.Client())
+	b.now = func() time.Time { return now }
+	mux := b.ServeMux()
+
+	// 1. Primary Telegram failure during normal runtime (ctx.Err() == nil):
+	//    shortens dedup TTL to min(60s, 30m) = 60s instead of locking out for 30m.
+	tgFail.Store(true)
+	p1 := `{"alerts":[{"status":"firing","fingerprint":"hb1-primary","labels":{"alertname":"PodCrash","severity":"warning"}}]}`
+	rec1 := httptest.NewRecorder()
+	mux.ServeHTTP(rec1, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(p1)))
+	if !strings.Contains(rec1.Body.String(), `"queued"`) {
+		t.Fatalf("expected queued, got %s", rec1.Body.String())
+	}
+	b.ProcessJob(t.Context(), <-b.queue)
+
+	// Within 60s (now+30s): still deduplicated to protect HolmesGPT quota.
+	now = now.Add(30 * time.Second)
+	recMid := httptest.NewRecorder()
+	mux.ServeHTTP(recMid, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(p1)))
+	if !strings.Contains(recMid.Body.String(), `"deduplicated"`) {
+		t.Fatalf("expected deduplicated at +30s, got %s", recMid.Body.String())
+	}
+
+	// Past 60s (now+61s from failure): dedup expires and alert retries cleanly.
+	tgFail.Store(false)
+	now = now.Add(31 * time.Second)
+	recRetry := httptest.NewRecorder()
+	mux.ServeHTTP(recRetry, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(p1)))
+	if !strings.Contains(recRetry.Body.String(), `"queued"`) {
+		t.Fatalf("expected queued retry after 60s cooldown, got %s", recRetry.Body.String())
+	}
+	b.ProcessJob(t.Context(), <-b.queue)
+
+	// 2. Fallback Telegram failure after Holmes error during normal runtime:
+	//    also shortens dedup TTL to 60s.
+	holmesFail.Store(true)
+	tgFail.Store(true)
+	p2 := `{"alerts":[{"status":"firing","fingerprint":"hb1-fallback","labels":{"alertname":"NodeDown","severity":"critical"}}]}`
+	rec2 := httptest.NewRecorder()
+	mux.ServeHTTP(rec2, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(p2)))
+	if !strings.Contains(rec2.Body.String(), `"queued"`) {
+		t.Fatalf("expected queued, got %s", rec2.Body.String())
+	}
+	b.ProcessJob(t.Context(), <-b.queue)
+
+	now = now.Add(30 * time.Second)
+	rec2Mid := httptest.NewRecorder()
+	mux.ServeHTTP(rec2Mid, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(p2)))
+	if !strings.Contains(rec2Mid.Body.String(), `"deduplicated"`) {
+		t.Fatalf("expected fallback failure deduplicated at +30s, got %s", rec2Mid.Body.String())
+	}
+
+	now = now.Add(31 * time.Second)
+	rec2Retry := httptest.NewRecorder()
+	mux.ServeHTTP(rec2Retry, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(p2)))
+	if !strings.Contains(rec2Retry.Body.String(), `"queued"`) {
+		t.Fatalf("expected fallback retry queued after 60s, got %s", rec2Retry.Body.String())
+	}
+	<-b.queue
+
+	// 3. When DedupTTL < 60s (e.g. 20s), min(60s, DedupTTL) keeps the shorter 20s TTL.
+	bShort := New(Config{
+		ClusterName:           "prod",
+		TelegramChatID:        "-1001",
+		TelegramBotToken:      "tok",
+		TelegramAPIBase:       srv.URL,
+		HolmesURL:             srv.URL + "/api/chat",
+		HolmesTimeout:         5 * time.Second,
+		DedupTTL:              20 * time.Second,
+		QueueMaxSize:          4,
+		TelegramMaxRetryAfter: time.Second,
+	}, srv.Client())
+	nowShort := time.Unix(1_700_001_000, 0)
+	bShort.now = func() time.Time { return nowShort }
+	holmesFail.Store(false)
+	tgFail.Store(true)
+	okShort, tsShort := bShort.reserveDedupKey("am:fp:short-ttl")
+	if !okShort {
+		t.Fatal("expected initial reservation on bShort")
+	}
+	bShort.ProcessJob(t.Context(), Job{
+		Source:     "alertmanager",
+		Title:      "Short",
+		Prompt:     "check",
+		DedupKeys:  []string{"am:fp:short-ttl"},
+		ReservedAt: tsShort,
+	})
+	nowShort = nowShort.Add(21 * time.Second)
+	if okAfter, _ := bShort.reserveDedupKey("am:fp:short-ttl"); !okAfter {
+		t.Fatal("expected 20s DedupTTL to expire after 21s (not extended to 60s)")
+	}
+}
+
+func TestHB4TelegramPlainFallbackOnlyOn400ParseError(t *testing.T) {
+	cases := []struct {
+		name      string
+		status    int
+		body      string
+		timeout   bool
+		wantCalls int32
+		wantErr   bool
+	}{
+		{
+			name:      "http400_parse_entities_falls_back_to_plain",
+			status:    http.StatusBadRequest,
+			body:      `{"ok":false,"description":"Bad Request: can't parse entities: Unclosed end tag"}`,
+			wantCalls: 2,
+			wantErr:   false,
+		},
+		{
+			name:      "http400_non_parse_no_fallback",
+			status:    http.StatusBadRequest,
+			body:      `{"ok":false,"description":"Bad Request: chat not found"}`,
+			wantCalls: 1,
+			wantErr:   true,
+		},
+		{
+			name:      "http401_no_fallback",
+			status:    http.StatusUnauthorized,
+			body:      `{"ok":false,"description":"Unauthorized"}`,
+			wantCalls: 1,
+			wantErr:   true,
+		},
+		{
+			name:      "http403_no_fallback",
+			status:    http.StatusForbidden,
+			body:      `{"ok":false,"description":"Forbidden: bot was kicked"}`,
+			wantCalls: 1,
+			wantErr:   true,
+		},
+		{
+			name:      "http502_no_fallback",
+			status:    http.StatusBadGateway,
+			body:      "bad gateway",
+			wantCalls: 1,
+			wantErr:   true,
+		},
+		{
+			name:      "timeout_no_fallback",
+			timeout:   true,
+			wantCalls: 1,
+			wantErr:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			release := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				if tc.timeout {
+					select {
+					case <-r.Context().Done():
+					case <-release:
+					}
+					return
+				}
+				if n == 1 {
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			}))
+			defer srv.Close()
+			defer close(release)
+
+			b := New(Config{
+				ClusterName:           "prod",
+				TelegramChatID:        "-1001",
+				TelegramBotToken:      "tok",
+				TelegramAPIBase:       srv.URL,
+				TelegramMaxRetryAfter: time.Second,
+			}, srv.Client())
+
+			ctx := t.Context()
+			if tc.timeout {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 30*time.Millisecond)
+				defer cancel()
+			}
+			err := b.sendTelegramWithFallback(ctx, "Alert", "Body", false)
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected error, got nil")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if calls.Load() != tc.wantCalls {
+				t.Fatalf("calls = %d, want %d", calls.Load(), tc.wantCalls)
+			}
+		})
+	}
+}

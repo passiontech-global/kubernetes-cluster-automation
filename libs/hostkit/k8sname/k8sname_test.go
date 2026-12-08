@@ -138,6 +138,12 @@ func TestTruncateSubdomainAndEventName(t *testing.T) {
 	if got := SanitizeSubdomain("!!!", strings.Repeat("a", 70)); !IsValidDNS1123Subdomain(got) {
 		t.Fatalf("SanitizeSubdomain overlong fallback invalid: %q (len=%d)", got, len(got))
 	}
+	if got := SanitizeSubdomain("", strings.Repeat("a", 80)); !IsValidDNS1123Subdomain(got) || len(got) > MaxLabelLen {
+		t.Fatalf("SanitizeSubdomain 80-byte fallback invalid: %q (len=%d)", got, len(got))
+	}
+	if got := SanitizeSubdomain("...", "prefix."+strings.Repeat("b", 80)); !IsValidDNS1123Subdomain(got) {
+		t.Fatalf("SanitizeSubdomain multi-label overlong fallback invalid: %q", got)
+	}
 	if got := SanitizeSubdomain("...", "..."); got != "item" {
 		t.Fatalf("SanitizeSubdomain empty+empty = %q, want item", got)
 	}

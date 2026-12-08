@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -195,5 +196,44 @@ Details on node-watchdog-tripped architecture.
 	cellsOdd := splitMDRow(`| AlertName | expr\\\|pipe | diag | rem |`)
 	if len(cellsOdd) != 4 || cellsOdd[1] != `expr\\|pipe` || cellsOdd[2] != "diag" || cellsOdd[3] != "rem" {
 		t.Fatalf("odd backslash run before | mangled escaped pipe: %#v", cellsOdd)
+	}
+}
+
+func TestHB2NonRegularAndBoundedRead(t *testing.T) {
+	dir := t.TempDir()
+
+	// Reject directories and FIFOs immediately without hanging.
+	if _, err := LookupAlert(dir, "FooAlert"); err == nil {
+		t.Fatal("expected directory to be rejected by LookupAlert")
+	}
+	fifoPath := filepath.Join(dir, "runbook.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	if _, err := LookupAlert(fifoPath, "FooAlert"); err == nil {
+		t.Fatal("expected FIFO to be rejected by LookupAlert")
+	}
+	if _, err := SearchRunbook(fifoPath, "cilium", 3); err == nil {
+		t.Fatal("expected FIFO to be rejected by SearchRunbook")
+	}
+
+	// Cap reads via io.LimitReader(..., 4<<20): bytes past MaxRunbookBytes are not read.
+	largePath := filepath.Join(dir, "large.md")
+	head := "## 3. Architecture\n\n### 3.1 Head Section\n\nheadmarker\n"
+	tail := "\n### 3.2 Tail Section\n\ntailmarkerbeyondlimit\n"
+	pad := strings.Repeat("x", MaxRunbookBytes-len(head)+128)
+	if err := os.WriteFile(largePath, []byte(head+pad+tail), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outHead, err := SearchRunbook(largePath, "headmarker", 3)
+	if err != nil || !strings.Contains(outHead, "3.1 Head Section") {
+		t.Fatalf("expected head section within limit: out=%q err=%v", outHead, err)
+	}
+	outTail, err := SearchRunbook(largePath, "tailmarkerbeyondlimit", 3)
+	if err != nil {
+		t.Fatalf("SearchRunbook large file err: %v", err)
+	}
+	if !strings.Contains(outTail, "No runbook sections matched") {
+		t.Fatalf("expected content past MaxRunbookBytes (%d) to be unread, got:\n%s", MaxRunbookBytes, outTail)
 	}
 }

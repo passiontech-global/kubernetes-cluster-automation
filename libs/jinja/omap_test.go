@@ -297,7 +297,7 @@ func TestScalarStrAtNestedSliceBudgetExhaustion(t *testing.T) {
 	nested := [][]int{{1}, {2, 3}}
 	for _, startSteps := range []int{walkMaxSteps - 4, walkMaxSteps - 3, walkMaxSteps - 2, walkMaxSteps - 1} {
 		steps := startSteps
-		got := scalarStrAt(nested, 0, &steps)
+		got, _ := scalarStrAt(nested, 0, &steps)
 		if strings.HasSuffix(got, ",") {
 			t.Fatalf("startSteps=%d: got %q with trailing comma", startSteps, got)
 		}
@@ -305,11 +305,47 @@ func TestScalarStrAtNestedSliceBudgetExhaustion(t *testing.T) {
 	// At walkMaxSteps-4, first inner slice completes ("1"), second inner
 	// slice exhausts the budget before any element — must return "1", not "1,".
 	steps := walkMaxSteps - 4
-	if got := scalarStrAt(nested, 0, &steps); got != "1" {
-		t.Fatalf("startSteps=walkMaxSteps-4: got %q, want %q", got, "1")
+	if got, ok := scalarStrAt(nested, 0, &steps); !ok || got != "1" {
+		t.Fatalf("startSteps=walkMaxSteps-4: got (%q, %v), want (%q, true)", got, ok, "1")
 	}
 	steps = walkMaxSteps - 2
-	if got := scalarStrAt(nested, 0, &steps); got != "" {
-		t.Fatalf("startSteps=walkMaxSteps-2: got %q, want %q", got, "")
+	if got, ok := scalarStrAt(nested, 0, &steps); ok || got != "" {
+		t.Fatalf("startSteps=walkMaxSteps-2: got (%q, %v), want (\"\", false)", got, ok)
+	}
+
+	// JJ-2: valid empty element landing on exact walkMaxSteps must NOT be dropped.
+	type myStr string
+	withEmpty := []myStr{"a", ""}
+	steps = walkMaxSteps - 3
+	if got, ok := scalarStrAt(withEmpty, 0, &steps); !ok || got != "a," || steps != walkMaxSteps {
+		t.Fatalf("valid empty element at walkMaxSteps: got (%q, %v) steps=%d, want (\"a,\", true) steps=%d", got, ok, steps, walkMaxSteps)
+	}
+
+	// JJ-2: []string exceeding maxSeqElems or maxStringBytes returns "" without unbounded allocation.
+	m := NewOMap()
+	tooMany := make([]string, maxSeqElems+1)
+	m.Set("too_many", tooMany)
+	if got := m.Str("too_many"); got != "" {
+		t.Fatalf("[]string > maxSeqElems = %q, want empty", got)
+	}
+
+	chunk := strings.Repeat("x", 1<<20) // 1 MiB
+	tooBigStrs := make([]string, (maxStringBytes/(1<<20))+1)
+	for i := range tooBigStrs {
+		tooBigStrs[i] = chunk
+	}
+	m.Set("too_big_strs", tooBigStrs)
+	if got := m.Str("too_big_strs"); got != "" {
+		t.Fatalf("[]string > maxStringBytes = len(%d), want empty", len(got))
+	}
+
+	// JJ-2: reflected slice exceeding maxStringBytes returns "" without unbounded allocation.
+	tooBigRefl := make([]myStr, (maxStringBytes/(1<<20))+1)
+	for i := range tooBigRefl {
+		tooBigRefl[i] = myStr(chunk)
+	}
+	m.Set("too_big_refl", tooBigRefl)
+	if got := m.Str("too_big_refl"); got != "" {
+		t.Fatalf("[]myStr > maxStringBytes = len(%d), want empty", len(got))
 	}
 }
