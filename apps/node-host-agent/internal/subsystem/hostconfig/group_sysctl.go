@@ -181,6 +181,25 @@ func (c *cyc) t16Pairs() [][2]string {
 			p = append(p, [2]string{"kernel.pty.max", ptyMax})
 		}
 	}
+	// netstack-drop-pressure: raise per-NAPI softirq budget and RFS flow table
+	// ceiling when exposed by the kernel — stock netdev_budget=300 /
+	// netdev_budget_usecs=2000 / dev_weight=64 squeeze single-queue NIC /
+	// WireGuard softirqs under pod overlay bursts, while rps_sock_flow_entries
+	// enables RFS steering alongside per-queue rps_flow_cnt in nethealth.
+	// Existence-gated per key so older kernels missing a knob don't fail
+	// sysctl --system.
+	netstackTuning := [][2]string{
+		{"net.core.netdev_budget", "600"},
+		{"net.core.netdev_budget_usecs", "8000"},
+		{"net.core.dev_weight", "128"},
+		{"net.core.rps_sock_flow_entries", "32768"},
+	}
+	for _, kv := range netstackTuning {
+		procPath := "/proc/sys/" + strings.ReplaceAll(kv[0], ".", "/")
+		if c.r.fileExists(procPath) || fileExistsNoRoot(procPath) {
+			p = append(p, kv)
+		}
+	}
 	return p
 }
 

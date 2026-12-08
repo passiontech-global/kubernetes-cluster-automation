@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -124,6 +125,55 @@ func TestT16PairsAIOMaxGated(t *testing.T) {
 		for _, kv := range c.t16Pairs() {
 			if kv[0] == "fs.aio-max-nr" {
 				t.Fatal("fs.aio-max-nr emitted without a kernel knob")
+			}
+		}
+	}
+}
+
+// netstack-drop-pressure: net.core softirq budget and RFS flow sysctls join
+// the T16 pair list only when exposed by the kernel, preventing sysctl --system
+// errors on stripped-down kernels.
+func TestT16PairsNetstackTuningGated(t *testing.T) {
+	hr := t.TempDir()
+	r := &Reconciler{}
+	r.cfg.HostRoot = hr
+	c := &cyc{r: r}
+	coreDir := filepath.Join(hr, "proc/sys/net/core")
+	if err := os.MkdirAll(coreDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"net.core.netdev_budget":         "600",
+		"net.core.netdev_budget_usecs":   "8000",
+		"net.core.dev_weight":            "128",
+		"net.core.rps_sock_flow_entries": "32768",
+	}
+	for key := range want {
+		knob := strings.TrimPrefix(key, "net.core.")
+		if err := os.WriteFile(filepath.Join(coreDir, knob), []byte("0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := map[string]string{}
+	for _, kv := range c.t16Pairs() {
+		got[kv[0]] = kv[1]
+	}
+	for key, wantVal := range want {
+		if got[key] != wantVal {
+			t.Fatalf("%s = %q, want %q with knob present", key, got[key], wantVal)
+		}
+	}
+	if err := os.RemoveAll(coreDir); err != nil {
+		t.Fatal(err)
+	}
+	for key := range want {
+		procPath := "/proc/sys/" + strings.ReplaceAll(key, ".", "/")
+		if fileExistsNoRoot(procPath) {
+			continue
+		}
+		for _, kv := range c.t16Pairs() {
+			if kv[0] == key {
+				t.Fatalf("%s emitted without a kernel knob", key)
 			}
 		}
 	}

@@ -267,6 +267,8 @@ type routeHandleOps interface {
 	RuleDel(rule *netlink.Rule) error
 	NeighList(linkIndex, family int) ([]netlink.Neigh, error)
 	NeighDel(neigh *netlink.Neigh) error
+	QdiscList(link netlink.Link) ([]netlink.Qdisc, error)
+	QdiscReplace(qdisc netlink.Qdisc) error
 	SetSocketTimeout(to time.Duration) error
 	Close()
 }
