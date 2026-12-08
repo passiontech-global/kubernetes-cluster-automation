@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -175,4 +176,102 @@ func mustOpenDirRoot(t *testing.T, p string) *os.Root {
 	}
 	t.Cleanup(func() { _ = r.Close() })
 	return r
+}
+
+func TestCasPkgLockCreateSetsMode0664AndFchownsToShardOwner(t *testing.T) {
+	// H-15: Newly created <sha>.lock must be fchmod 0664 (ignoring umask 0022)
+	// and fchowned to the shard directory's Uid/Gid.
+	oldMask := unix.Umask(0o022)
+	defer unix.Umask(oldMask)
+
+	dir := t.TempDir()
+	shardDir := filepath.Join(dir, "ab")
+	if err := os.MkdirAll(shardDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	shardInfo, err := os.Stat(shardDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shardSt := shardInfo.Sys().(*syscall.Stat_t)
+
+	shardRoot := mustOpenDirRoot(t, shardDir)
+	var gotUID, gotGID int
+	var chownCalls int
+	locked, err := withCasPkgExLockOpts(shardRoot, "deadbeef.lock", true,
+		func(fd, uid, gid int) error {
+			chownCalls++
+			gotUID = uid
+			gotGID = gid
+			return unix.Fchown(fd, uid, gid)
+		},
+		nil,
+		func() error { return nil },
+	)
+	if err != nil || !locked {
+		t.Fatalf("withCasPkgExLockOpts=(%v, %v), want (true, nil)", locked, err)
+	}
+	if chownCalls != 1 || gotUID != int(shardSt.Uid) || gotGID != int(shardSt.Gid) {
+		t.Fatalf("fchown calls=%d uid=%d gid=%d, want 1 (%d:%d)", chownCalls, gotUID, gotGID, shardSt.Uid, shardSt.Gid)
+	}
+	lockInfo, err := os.Stat(filepath.Join(shardDir, "deadbeef.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lockInfo.Mode().Perm(); got != 0o664 {
+		t.Fatalf("lock mode = %#o, want 0664", got)
+	}
+
+	// Opening an already-existing lock file must NOT fchown/overwrite mode.
+	chownCalls = 0
+	locked, err = withCasPkgExLockOpts(shardRoot, "deadbeef.lock", true,
+		func(_, _, _ int) error {
+			chownCalls++
+			return nil
+		},
+		nil,
+		func() error { return nil },
+	)
+	if err != nil || !locked || chownCalls != 0 {
+		t.Fatalf("existing lock open: locked=%v err=%v chownCalls=%d, want (true, nil, 0)", locked, err, chownCalls)
+	}
+}
+
+func TestCasPkgLockInodeSplitRaceSkipsUnlink(t *testing.T) {
+	// H-15: If <sha>.lock is unlinked and recreated between Openat and Flock,
+	// fstat vs lstat (Dev+Ino) mismatch must abort without invoking fn/unlink.
+	dir := t.TempDir()
+	shardRoot := mustOpenDirRoot(t, dir)
+	lockPath := filepath.Join(dir, "race.lock")
+	if err := os.WriteFile(lockPath, nil, 0o664); err != nil {
+		t.Fatal(err)
+	}
+	origInfo, err := os.Lstat(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origIno := origInfo.Sys().(*syscall.Stat_t).Ino
+
+	called := false
+	locked, err := withCasPkgExLockOpts(shardRoot, "race.lock", false, nil, func() {
+		if err := os.Remove(lockPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(lockPath, []byte("new"), 0o664); err != nil {
+			t.Fatal(err)
+		}
+	}, func() error {
+		called = true
+		return os.Remove(lockPath)
+	})
+	if err != nil || locked || called {
+		t.Fatalf("inode-split race: locked=%v err=%v called=%v, want (false, nil, false)", locked, err, called)
+	}
+	newInfo, err := os.Lstat(lockPath)
+	if err != nil {
+		t.Fatalf("replacement lock file was wrongly unlinked: %v", err)
+	}
+	if newInfo.Sys().(*syscall.Stat_t).Ino == origIno {
+		t.Fatal("test setup error: replacement lock kept same inode")
+	}
 }

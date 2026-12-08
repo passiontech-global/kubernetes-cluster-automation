@@ -251,3 +251,56 @@ func TestCiliumInitIgnoresPolicyLogMentionsAndAbortsMalformedJSON(t *testing.T) 
 		t.Fatalf("Fails=%d want 1 preserved on malformed /v1/endpoint JSON", c.Fails)
 	}
 }
+
+func TestCiliumInitFiltersReadyDisconnectingAndCountsNumericID5(t *testing.T) {
+	// H-14: Endpoints in ready/disconnecting state must NOT count even if
+	// identity.labels or id==5 or status.log mentions reserved:init.
+	e := fixture(t)
+	e.MkCiliumTask(t, 9450)
+	e.UnixBody = []byte(`[
+		{
+			"id": 10,
+			"status": {
+				"state": "ready",
+				"identity": {"id": 5, "labels": ["reserved:init"]},
+				"log": [{"state": "waiting-for-identity", "message": "Identity of endpoint changed from reserved:init"}]
+			}
+		},
+		{
+			"id": 11,
+			"status": {
+				"state": "disconnecting",
+				"identity": {"id": 5, "labels": ["reserved:init"]}
+			}
+		},
+		{
+			"id": 12,
+			"status": {
+				"state": "Ready",
+				"identity": {"id": 500, "labels": ["k8s:app=web"]},
+				"log": [{"message": "reserved:init"}]
+			}
+		}
+	]`)
+	c := wdepstest.Check[*cilium.CiliumInitCheck](e.H, wdeps.CheckCiliumInit)
+	c.Run(context.Background(), initCycle(true))
+	c.Run(context.Background(), initCycle(true))
+	if c.Fails != 0 || len(e.Kills) != 0 {
+		t.Fatalf("ready/disconnecting endpoints triggered false positive: fails=%d kills=%v", c.Fails, e.Kills)
+	}
+
+	// Endpoint with numeric identity id==5 (omitting labels) in waiting-for-identity
+	// MUST count and kill cilium-agent after confirmation.
+	e.UnixBody = []byte(`[{
+		"id": 13,
+		"status": {
+			"state": "waiting-for-identity",
+			"identity": {"id": 5}
+		}
+	}]`)
+	c.Run(context.Background(), initCycle(true))
+	c.Run(context.Background(), initCycle(true))
+	if len(e.Kills) != 1 || e.Kills[0].PID != 9450 {
+		t.Fatalf("numeric id==5 stuck endpoint did not kill agent: kills=%+v", e.Kills)
+	}
+}

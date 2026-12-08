@@ -206,6 +206,22 @@ func (b *dirFDBatch) chmodDirWritable(dir string) {
 	_ = unix.Fchmod(fd, (st.Mode&0o7777)|0o200)
 }
 
+func (b *dirFDBatch) fstatat(rel string) (unix.Stat_t, error) {
+	_, dir, base, err := cleanRootRelPath(rel)
+	if err != nil {
+		return unix.Stat_t{}, err
+	}
+	parentFd, err := b.dirFD(dir)
+	if err != nil {
+		return unix.Stat_t{}, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstatat(parentFd, base, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return unix.Stat_t{}, err
+	}
+	return st, nil
+}
+
 func (b *dirFDBatch) openNoFollowFile(rel string, fn func(fd int, st *unix.Stat_t) error) error {
 	_, dir, base, err := cleanRootRelPath(rel)
 	if err != nil {

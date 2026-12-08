@@ -82,150 +82,8 @@ func (p *Pruner) pruneGoBuildRoot(ctx context.Context, scRoot *os.Root, cfg Conf
 
 	overAggregateCap := int64(totalSz) > cfg.GoBuildHighMark
 	for dirIdx, ds := range dirs {
-		if ctx.Err() != nil {
+		if !p.pruneGoBuildDirPass1(ctx, ds, dirIdx, cfg, now, overAggregateCap, &totalSz, &globalCandidates, log) {
 			return
-		}
-		batch := newDirFDBatch(ds.root, goBuildBatchDirLimit)
-		cycle.Heartbeat(ctx)
-		// Standard -a/-d ref-aware pruning: fast-path skips reading -a
-		// when this dir has no expired -d AND aggregate size is within cap.
-		if (ds.hasExpiredData || overAggregateCap) && len(ds.dataFiles) > 0 {
-			protected := make(map[string]struct{}, len(ds.indexFiles))
-			var indexReadErr error
-			for _, ip := range ds.indexFiles {
-				if ctx.Err() != nil {
-					batch.close()
-					return
-				}
-				dpath, ok, rerr := goBuildReferencedOutputBatch(batch, ip)
-				if rerr != nil {
-					if !errors.Is(rerr, fs.ErrNotExist) {
-						indexReadErr = rerr
-						break
-					}
-					continue
-				}
-				if ok {
-					protected[dpath] = struct{}{}
-				}
-			}
-			if indexReadErr != nil {
-				log.Warn("go-build prune: index read error — preserving all -d outputs",
-					"bucket", ds.bucket, "error", indexReadErr)
-				for _, df := range ds.dataFiles {
-					ds.protectedBytes += df.size
-				}
-			} else {
-				for _, df := range ds.dataFiles {
-					if ctx.Err() != nil {
-						batch.close()
-						return
-					}
-					if _, ok := protected[df.path]; ok {
-						ds.protectedBytes += df.size
-						continue
-					}
-					if now.Sub(df.modTime) > cfg.GoBuildMaxAge {
-						if rerr := batch.unlink(df.path, 0); rerr == nil {
-							ds.ageDeleted++
-							ds.ageFreed += df.size
-							ds.sz = subSat(ds.sz, df.size)
-							totalSz = subSat(totalSz, df.size)
-						} else {
-							ds.ageFailed++
-							ds.ageErr = rerr
-						}
-						continue
-					}
-					globalCandidates = append(globalCandidates, goBuildCandidate{dirIdx: dirIdx, cf: df})
-				}
-			}
-		}
-
-		// gocacheprog L1 ref-aware pruning (ac/ <-> cas/).
-		if len(ds.acFiles) > 0 || (len(ds.casFiles) > 0 && (ds.hasExpiredData || overAggregateCap)) {
-			protectedCas := make(map[string]struct{}, len(ds.acFiles))
-			var acReadErr error
-			for _, ac := range ds.acFiles {
-				if ctx.Err() != nil {
-					batch.close()
-					return
-				}
-				casHex, ok, rerr := gocacheAcCasIDBatch(batch, ac.path)
-				if rerr != nil {
-					if errors.Is(rerr, fs.ErrNotExist) {
-						continue
-					}
-					// Fail closed on EMFILE/EACCES/EIO: never unlink live ac/ entries
-					// or drop CAS protection on I/O errors.
-					acReadErr = rerr
-					continue
-				}
-				_, casExists := ds.casPresent[casHex]
-				if ok && casExists {
-					protectedCas[casHex] = struct{}{}
-					if !ac.inGrace {
-						globalCandidates = append(globalCandidates, goBuildCandidate{dirIdx: dirIdx, cf: ac.cf})
-					}
-					continue
-				}
-				if ac.inGrace {
-					continue
-				}
-				// Orphan ac/ entry whose CAS blob is missing (or malformed JSON).
-				if rerr := batch.unlink(ac.path, 0); rerr == nil {
-					ds.ageDeleted++
-					ds.ageFreed += ac.cf.size
-					ds.sz = subSat(ds.sz, ac.cf.size)
-					totalSz = subSat(totalSz, ac.cf.size)
-				} else {
-					ds.ageFailed++
-					ds.ageErr = rerr
-				}
-			}
-			if acReadErr != nil {
-				log.Warn("gocacheprog prune: ac/ read error — preserving CAS entries",
-					"bucket", ds.bucket, "error", acReadErr)
-				for _, cf := range ds.casFiles {
-					ds.protectedBytes += cf.size
-				}
-			} else {
-				for _, cf := range ds.casFiles {
-					if ctx.Err() != nil {
-						batch.close()
-						return
-					}
-					if _, ok := protectedCas[path.Base(cf.path)]; ok {
-						ds.protectedBytes += cf.size
-						continue
-					}
-					if now.Sub(cf.modTime) > cfg.GoBuildMaxAge {
-						if rerr := batch.unlink(cf.path, 0); rerr == nil {
-							ds.ageDeleted++
-							ds.ageFreed += cf.size
-							ds.sz = subSat(ds.sz, cf.size)
-							totalSz = subSat(totalSz, cf.size)
-						} else {
-							ds.ageFailed++
-							ds.ageErr = rerr
-						}
-						continue
-					}
-					globalCandidates = append(globalCandidates, goBuildCandidate{dirIdx: dirIdx, cf: cf})
-				}
-			}
-		}
-		batch.close()
-
-		if ds.ageDeleted > 0 {
-			p.filesDeleted.WithLabelValues(ds.bucket).Add(float64(ds.ageDeleted))
-			p.bytesFreed.Add(float64(ds.ageFreed))
-			log.Info("age prune", "bucket", ds.bucket,
-				"files", ds.ageDeleted, "freedGiB", float64(ds.ageFreed)/(1<<30))
-		}
-		if ds.ageFailed > 0 {
-			log.Warn("age prune removals failed",
-				"bucket", ds.bucket, "files", ds.ageFailed, "error", ds.ageErr)
 		}
 	}
 
@@ -310,6 +168,155 @@ func (p *Pruner) pruneGoBuildRoot(ctx context.Context, scRoot *os.Root, cfg Conf
 			walked[ds.bucket] = ds.sz
 		}
 	}
+}
+
+// pruneGoBuildDirPass1 runs ref-aware age pruning for one go-build* directory
+// with a scoped dirFDBatch closed via defer so directory FDs never accumulate
+// across sibling go-build* caches.
+func (p *Pruner) pruneGoBuildDirPass1(ctx context.Context, ds *goBuildDirState, dirIdx int, cfg Config, now time.Time, overAggregateCap bool, totalSz *uint64, globalCandidates *[]goBuildCandidate, log *slog.Logger) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	batch := newDirFDBatch(ds.root, goBuildBatchDirLimit)
+	defer batch.close()
+	cycle.Heartbeat(ctx)
+
+	// Standard -a/-d ref-aware pruning: fast-path skips reading -a
+	// when this dir has no expired -d AND aggregate size is within cap.
+	if (ds.hasExpiredData || overAggregateCap) && len(ds.dataFiles) > 0 {
+		protected := make(map[string]struct{}, len(ds.indexFiles))
+		var indexReadErr error
+		for _, ip := range ds.indexFiles {
+			if ctx.Err() != nil {
+				return false
+			}
+			dpath, ok, rerr := goBuildReferencedOutputBatch(batch, ip)
+			if rerr != nil {
+				if !errors.Is(rerr, fs.ErrNotExist) {
+					indexReadErr = rerr
+					break
+				}
+				continue
+			}
+			if ok {
+				protected[dpath] = struct{}{}
+			}
+		}
+		if indexReadErr != nil {
+			log.Warn("go-build prune: index read error — preserving all -d outputs",
+				"bucket", ds.bucket, "error", indexReadErr)
+			for _, df := range ds.dataFiles {
+				ds.protectedBytes += df.size
+			}
+		} else {
+			for _, df := range ds.dataFiles {
+				if ctx.Err() != nil {
+					return false
+				}
+				if _, ok := protected[df.path]; ok {
+					ds.protectedBytes += df.size
+					continue
+				}
+				if now.Sub(df.modTime) > cfg.GoBuildMaxAge {
+					if rerr := batch.unlink(df.path, 0); rerr == nil {
+						ds.ageDeleted++
+						ds.ageFreed += df.size
+						ds.sz = subSat(ds.sz, df.size)
+						*totalSz = subSat(*totalSz, df.size)
+					} else {
+						ds.ageFailed++
+						ds.ageErr = rerr
+					}
+					continue
+				}
+				*globalCandidates = append(*globalCandidates, goBuildCandidate{dirIdx: dirIdx, cf: df})
+			}
+		}
+	}
+
+	// gocacheprog L1 ref-aware pruning (ac/ <-> cas/).
+	if len(ds.acFiles) > 0 || (len(ds.casFiles) > 0 && (ds.hasExpiredData || overAggregateCap)) {
+		protectedCas := make(map[string]struct{}, len(ds.acFiles))
+		var acReadErr error
+		for _, ac := range ds.acFiles {
+			if ctx.Err() != nil {
+				return false
+			}
+			casHex, ok, rerr := gocacheAcCasIDBatch(batch, ac.path)
+			if rerr != nil {
+				if errors.Is(rerr, fs.ErrNotExist) {
+					continue
+				}
+				// Fail closed on EMFILE/EACCES/EIO: never unlink live ac/ entries
+				// or drop CAS protection on I/O errors.
+				acReadErr = rerr
+				continue
+			}
+			_, casExists := ds.casPresent[casHex]
+			if ok && casExists {
+				protectedCas[casHex] = struct{}{}
+				if !ac.inGrace {
+					*globalCandidates = append(*globalCandidates, goBuildCandidate{dirIdx: dirIdx, cf: ac.cf})
+				}
+				continue
+			}
+			if ac.inGrace {
+				continue
+			}
+			// Orphan ac/ entry whose CAS blob is missing (or malformed JSON).
+			if rerr := batch.unlink(ac.path, 0); rerr == nil {
+				ds.ageDeleted++
+				ds.ageFreed += ac.cf.size
+				ds.sz = subSat(ds.sz, ac.cf.size)
+				*totalSz = subSat(*totalSz, ac.cf.size)
+			} else {
+				ds.ageFailed++
+				ds.ageErr = rerr
+			}
+		}
+		if acReadErr != nil {
+			log.Warn("gocacheprog prune: ac/ read error — preserving CAS entries",
+				"bucket", ds.bucket, "error", acReadErr)
+			for _, cf := range ds.casFiles {
+				ds.protectedBytes += cf.size
+			}
+		} else {
+			for _, cf := range ds.casFiles {
+				if ctx.Err() != nil {
+					return false
+				}
+				if _, ok := protectedCas[path.Base(cf.path)]; ok {
+					ds.protectedBytes += cf.size
+					continue
+				}
+				if now.Sub(cf.modTime) > cfg.GoBuildMaxAge {
+					if rerr := batch.unlink(cf.path, 0); rerr == nil {
+						ds.ageDeleted++
+						ds.ageFreed += cf.size
+						ds.sz = subSat(ds.sz, cf.size)
+						*totalSz = subSat(*totalSz, cf.size)
+					} else {
+						ds.ageFailed++
+						ds.ageErr = rerr
+					}
+					continue
+				}
+				*globalCandidates = append(*globalCandidates, goBuildCandidate{dirIdx: dirIdx, cf: cf})
+			}
+		}
+	}
+
+	if ds.ageDeleted > 0 {
+		p.filesDeleted.WithLabelValues(ds.bucket).Add(float64(ds.ageDeleted))
+		p.bytesFreed.Add(float64(ds.ageFreed))
+		log.Info("age prune", "bucket", ds.bucket,
+			"files", ds.ageDeleted, "freedGiB", float64(ds.ageFreed)/(1<<30))
+	}
+	if ds.ageFailed > 0 {
+		log.Warn("age prune removals failed",
+			"bucket", ds.bucket, "files", ds.ageFailed, "error", ds.ageErr)
+	}
+	return true
 }
 
 type goModModuleDir struct {

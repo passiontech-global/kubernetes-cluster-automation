@@ -59,18 +59,47 @@ func isCasPkgStagingName(name string) bool {
 // attempts non-blocking LOCK_EX | LOCK_NB. Returns locked=false when the
 // lock is currently held by a container reader/writer (EWOULDBLOCK/EAGAIN).
 func withCasPkgExLock(shardRoot *os.Root, lockName string, create bool, fn func() error) (locked bool, err error) {
+	return withCasPkgExLockOpts(shardRoot, lockName, create, nil, nil, fn)
+}
+
+func withCasPkgExLockOpts(shardRoot *os.Root, lockName string, create bool, fchownFn func(fd, uid, gid int) error, beforeFlock func(), fn func() error) (locked bool, err error) {
 	if strings.ContainsRune(lockName, '/') || lockName == "." || lockName == ".." {
 		return false, fmt.Errorf("invalid lock name %q", lockName)
 	}
-	flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
-	if create {
-		flags |= unix.O_CREAT
+	if fchownFn == nil {
+		fchownFn = unix.Fchown
 	}
+	baseFlags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
 	var fd = -1
-	oerr := concourse.WithNoFollowRootFD(shardRoot, ".", false, func(dirFD int, _ *unix.Stat_t) error {
-		var uerr error
-		fd, uerr = unix.Openat(dirFD, lockName, flags, 0o644)
-		return uerr
+	var shardUID, shardGID uint32
+	var created bool
+	oerr := concourse.WithNoFollowRootFD(shardRoot, ".", false, func(dirFD int, dirSt *unix.Stat_t) error {
+		shardUID, shardGID = dirSt.Uid, dirSt.Gid
+		if !create {
+			var uerr error
+			fd, uerr = unix.Openat(dirFD, lockName, baseFlags, 0)
+			return uerr
+		}
+		for range 3 {
+			var uerr error
+			fd, uerr = unix.Openat(dirFD, lockName, baseFlags|unix.O_CREAT|unix.O_EXCL, 0o664)
+			if uerr == nil {
+				created = true
+				return nil
+			}
+			if !errors.Is(uerr, unix.EEXIST) {
+				return uerr
+			}
+			fd, uerr = unix.Openat(dirFD, lockName, baseFlags, 0)
+			if uerr == nil {
+				created = false
+				return nil
+			}
+			if !errors.Is(uerr, unix.ENOENT) {
+				return uerr
+			}
+		}
+		return unix.EEXIST
 	})
 	if oerr != nil {
 		return false, oerr
@@ -87,6 +116,15 @@ func withCasPkgExLock(shardRoot *os.Root, lockName string, create bool, fn func(
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return false, fmt.Errorf("%s: lock is not a regular file", lockName)
+	}
+	if created {
+		// Match shard directory owner (concourse.CacheOwner) and mode 0664
+		// regardless of process umask so userns ci-tool never hits EACCES.
+		_ = fchownFn(fd, int(shardUID), int(shardGID))
+		_ = unix.Fchmod(fd, 0o664)
+	}
+	if beforeFlock != nil {
+		beforeFlock()
 	}
 	if ferr := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); ferr != nil {
 		if errors.Is(ferr, unix.EWOULDBLOCK) || errors.Is(ferr, unix.EAGAIN) {
@@ -432,6 +470,11 @@ func (p *Pruner) pruneCasPkgsRoot(ctx context.Context, scRoot *os.Root, cfg Conf
 			}
 			locked, lerr := withCasPkgExLock(shardRoot, name, false, func() error {
 				if _, serr := shardRoot.Lstat(pkgName); !os.IsNotExist(serr) {
+					return errCasPkgRefreshed
+				}
+				if fi, serr := shardRoot.Lstat(name); serr != nil {
+					return serr
+				} else if now.Sub(fi.ModTime()) <= cfg.NodeDepsLockAge {
 					return errCasPkgRefreshed
 				}
 				return unlinkRootNoFollow(shardRoot, name, 0)

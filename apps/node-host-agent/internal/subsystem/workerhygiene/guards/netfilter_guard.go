@@ -86,16 +86,10 @@ func (c *NetfilterGuardCheck) Name() string { return wdeps.CheckNetfilterGuard }
 // for the xtables.lock wedge latch — the plan's ">= 3 cycles".
 const netfilterLockStreakCycles = 3
 
-// netfilterComm reports whether comm names a netfilter-mutating
-// tool — iptables/ip6tables/iptables-restore/nft and the legacy
-// xtables-multi variants. Read-only tools (iptables -L wrappers)
-// share comms with mutating ones, so the age+state filter below
-// does the discriminating: a -L finishes in ms, a wedged one sits
-// for minutes. `nft monitor` shares the "nft" comm but is a
-// legitimate long-running process — scanStuck excludes it via
-// cmdline, not here (comm alone cannot tell them apart).
-func netfilterComm(comm string) bool {
-	switch comm {
+// netfilterFullComm reports whether name is an untruncated netfilter-mutating
+// tool binary name.
+func netfilterFullComm(name string) bool {
+	switch name {
 	case "iptables", "ip6tables", "iptables-restore", "ip6tables-restore",
 		"iptables-save", "ip6tables-save", "nft", "xtables-nft-multi",
 		"iptables-legacy", "ip6tables-legacy", "iptables-legacy-restore",
@@ -103,6 +97,74 @@ func netfilterComm(comm string) bool {
 		return true
 	}
 	return false
+}
+
+// netfilterComm reports whether comm names a netfilter-mutating
+// tool — iptables/ip6tables/iptables-restore/nft and the legacy
+// xtables-multi variants — including Linux TASK_COMM_LEN-1 (15-char)
+// kernel-truncated prefixes. Read-only tools (iptables -L wrappers)
+// share comms with mutating ones, so the age+state filter below
+// does the discriminating: a -L finishes in ms, a wedged one sits
+// for minutes. `nft monitor` shares the "nft" comm but is a
+// legitimate long-running process — scanStuck excludes it via
+// cmdline, not here (comm alone cannot tell them apart).
+func netfilterComm(comm string) bool {
+	if netfilterFullComm(comm) {
+		return true
+	}
+	switch comm {
+	case "iptables-restor", // iptables-restore (16)
+		"ip6tables-resto", // ip6tables-restore (17)
+		"xtables-nft-mul", // xtables-nft-multi (17)
+		"ip6tables-legac": // ip6tables-legacy* (16, 21, 24)
+		// iptables-legacy (15) is already in netfilterFullComm and also
+		// covers iptables-legacy-restore (23) / iptables-legacy-save (20).
+		return true
+	}
+	return false
+}
+
+type commCheckResult uint8
+
+const (
+	commCheckOK commCheckResult = iota
+	commCheckSkip
+	commCheckStateD
+	commCheckReadErr
+)
+
+// confirmTruncatedComm verifies filepath.Base(argv[0]) via
+// CmdlineIfUnblocked when /proc/<pid>/stat comm hits Linux's 15-char
+// TASK_COMM_LEN-1 limit, avoiding false positives on unrelated binaries
+// sharing the prefix and never opening mm-backed cmdline in D/Z/X/x/R.
+func (c *NetfilterGuardCheck) confirmTruncatedComm(pid int, st procfs.Stat) commCheckResult {
+	args := c.d.Proc.CmdlineIfUnblocked(pid, st, true)
+	if len(args) == 0 {
+		curSt, ok := c.d.Proc.Stat(pid)
+		if !ok {
+			if statNonENOENT(c.d, pid) {
+				return commCheckReadErr
+			}
+			return commCheckSkip
+		}
+		if len(curSt.Fields) == 0 {
+			return commCheckSkip
+		}
+		switch curSt.Fields[0] {
+		case "D":
+			return commCheckStateD
+		case "Z", "X", "x", "R":
+			return commCheckSkip
+		}
+		if procFileNonENOENT(c.d, pid, "cmdline") {
+			return commCheckReadErr
+		}
+		return commCheckSkip
+	}
+	if !netfilterFullComm(filepath.Base(args[0])) {
+		return commCheckSkip
+	}
+	return commCheckOK
 }
 
 type nftMonitorResult uint8
@@ -219,6 +281,22 @@ func (c *NetfilterGuardCheck) scanStuck(e *wdeps.CycleEnv, now time.Time,
 		state := st.Fields[0]
 		if state == "R" || state == "Z" || state == "X" || state == "x" {
 			continue // running or dead/zombie — SIGKILL cannot clear Z/X or busy R
+		}
+		if len(st.Comm) == 15 && state != "D" {
+			switch c.confirmTruncatedComm(pid, st) {
+			case commCheckReadErr:
+				if unreadable == nil {
+					unreadable = map[int]bool{}
+				}
+				unreadable[pid] = true
+				inconclusive = true
+				continue
+			case commCheckSkip:
+				continue
+			case commCheckStateD:
+				state = "D"
+			case commCheckOK:
+			}
 		}
 		if st.Comm == "nft" && state != "D" {
 			switch c.nftMonitor(pid) {
@@ -424,6 +502,18 @@ func (c *NetfilterGuardCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 						sp.pid, st.Comm))
 				}
 				continue
+			}
+			if len(st.Comm) == 15 {
+				switch c.confirmTruncatedComm(sp.pid, st) {
+				case commCheckStateD:
+					c.d.State.AppendLog(fmt.Sprintf(
+						"suspect: netfilter-guard pid=%d comm=%s uninterruptible D-state (SIGKILL ineffective)",
+						sp.pid, st.Comm))
+					continue
+				case commCheckOK:
+				default:
+					continue
+				}
 			}
 			if sp.start >= 0 {
 				var curStart int64 = -1
