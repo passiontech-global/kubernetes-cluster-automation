@@ -368,6 +368,8 @@ type fakeRouteHandle struct {
 	addedRules []netlink.Rule
 	delRoutes  []netlink.Route
 	replRoutes []netlink.Route
+	qdiscs     []netlink.Qdisc
+	replQdiscs []netlink.Qdisc
 }
 
 func (f *fakeRouteHandle) LinkByName(name string) (netlink.Link, error) {
@@ -386,6 +388,24 @@ func (f *fakeRouteHandle) LinkList() ([]netlink.Link, error) {
 func (f *fakeRouteHandle) LinkDel(netlink.Link) error                         { f.mutCalls++; return nil }
 func (f *fakeRouteHandle) LinkSetTxQLen(netlink.Link, int) error              { f.mutCalls++; return nil }
 func (f *fakeRouteHandle) AddrList(netlink.Link, int) ([]netlink.Addr, error) { return nil, nil }
+func (f *fakeRouteHandle) QdiscList(link netlink.Link) ([]netlink.Qdisc, error) {
+	if link == nil {
+		return slices.Clone(f.qdiscs), nil
+	}
+	idx := link.Attrs().Index
+	var out []netlink.Qdisc
+	for _, q := range f.qdiscs {
+		if q != nil && q.Attrs() != nil && q.Attrs().LinkIndex == idx {
+			out = append(out, q)
+		}
+	}
+	return out, nil
+}
+func (f *fakeRouteHandle) QdiscReplace(qdisc netlink.Qdisc) error {
+	f.mutCalls++
+	f.replQdiscs = append(f.replQdiscs, qdisc)
+	return nil
+}
 func (f *fakeRouteHandle) RouteListFiltered(_ int, filter *netlink.Route, mask uint64) ([]netlink.Route, error) {
 	var out []netlink.Route
 	for _, r := range f.routes {

@@ -68,6 +68,8 @@ type env struct {
 	nlDelFail   func(netlinkx.Rule) error
 	txqLenCalls []string
 	txqLenFail  func(dev string, qlen int) error
+	qdiscCalls  []string
+	qdiscFail   func(dev string) error
 }
 
 func fixture(t *testing.T, wd *watchdogconf.Config) *env {
@@ -191,6 +193,20 @@ func fixture(t *testing.T, wd *watchdogconf.Config) *env {
 		return nil
 	}
 	n.cfg.sysClassNet = t.TempDir()
+	n.cfg.sysCPUOnline = filepath.Join(root, "cpu_online")
+	n.cfg.rootQdiscTypeFn = func(int, string) (string, error) {
+		return "", nil
+	}
+	n.cfg.ensureRootQdiscFqFn = func(_ int, dev string) (bool, error) {
+		e.nlMu.Lock()
+		e.qdiscCalls = append(e.qdiscCalls, dev)
+		fail := e.qdiscFail
+		e.nlMu.Unlock()
+		if fail != nil {
+			return false, fail(dev)
+		}
+		return true, nil
+	}
 	n.cfg.ciliumSocket = filepath.Join(root, "cilium.sock")
 	n.cfg.linkAddrsFn = func(int, string) ([]netlink.Addr, error) {
 		return nil, netlink.LinkNotFoundError{}
@@ -458,12 +474,17 @@ func TestApplyDefaultsZeroConfig(t *testing.T) {
 	if c.routeSessionFn == nil || c.rulesFn == nil || c.ruleAddFn == nil || c.ruleDelFn == nil ||
 		c.linkSetTxQLenFn == nil || c.linkAddrsFn == nil ||
 		c.routesFn == nil || c.routeReplaceDefaultFn == nil || c.linkIndexFn == nil ||
-		c.conntrackListFn == nil || c.conntrackDeleteFn == nil {
-		t.Fatalf("default netlink seam missing: session=%v rules=%v ruleAdd=%v ruleDel=%v linkSetTxQLen=%v linkAddrs=%v routes=%v routeReplace=%v linkIndex=%v ctList=%v ctDel=%v",
+		c.conntrackListFn == nil || c.conntrackDeleteFn == nil ||
+		c.rootQdiscTypeFn == nil || c.ensureRootQdiscFqFn == nil || c.writeSysfsFn == nil {
+		t.Fatalf("default netlink/sysfs seam missing: session=%v rules=%v ruleAdd=%v ruleDel=%v linkSetTxQLen=%v linkAddrs=%v routes=%v routeReplace=%v linkIndex=%v ctList=%v ctDel=%v qdiscType=%v qdiscFq=%v writeSysfs=%v",
 			c.routeSessionFn != nil, c.rulesFn != nil, c.ruleAddFn != nil, c.ruleDelFn != nil,
 			c.linkSetTxQLenFn != nil, c.linkAddrsFn != nil,
 			c.routesFn != nil, c.routeReplaceDefaultFn != nil, c.linkIndexFn != nil,
-			c.conntrackListFn != nil, c.conntrackDeleteFn != nil)
+			c.conntrackListFn != nil, c.conntrackDeleteFn != nil,
+			c.rootQdiscTypeFn != nil, c.ensureRootQdiscFqFn != nil, c.writeSysfsFn != nil)
+	}
+	if c.sysCPUOnline == "" {
+		t.Fatal("sysCPUOnline default missing")
 	}
 	if c.adjtimexFn == nil {
 		t.Fatal("adjtimexFn default missing")

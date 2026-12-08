@@ -258,6 +258,16 @@ type Config struct {
 	journalExecFn func(ctx context.Context, args ...string) (string, error)
 	// readFileFn overrides os.ReadFile in sysfs probes (tests simulate EINVAL).
 	readFileFn func(string) ([]byte, error)
+	// sysCPUOnline points at <HostRoot>/sys/devices/system/cpu/online
+	// for RPS mask computation (tests inject deterministic CPU counts).
+	sysCPUOnline string
+	// rootQdiscTypeFn / ensureRootQdiscFqFn inspect and replace an empty
+	// or "noqueue" root qdisc on WireGuard overlay interfaces with fq.
+	rootQdiscTypeFn     func(pid int, name string) (string, error)
+	ensureRootQdiscFqFn func(pid int, name string) (bool, error)
+	// writeSysfsFn writes sysfs control files (rps_cpus, rps_flow_cnt)
+	// via hostexec.SysctlWriter (/proc/1/root + nsenter fallback).
+	writeSysfsFn func(ctx context.Context, path, value string) error
 }
 
 func (c *Config) applyDefaults() {
@@ -437,6 +447,15 @@ func (c *Config) applyDefaults() {
 	if c.linkSetTxQLenFn == nil {
 		c.linkSetTxQLenFn = netlinkx.LinkSetTxQLen
 	}
+	if c.rootQdiscTypeFn == nil {
+		c.rootQdiscTypeFn = netlinkx.RootQdiscType
+	}
+	if c.ensureRootQdiscFqFn == nil {
+		c.ensureRootQdiscFqFn = netlinkx.EnsureRootQdiscFq
+	}
+	if c.sysCPUOnline == "" {
+		c.sysCPUOnline = filepath.Join(c.HostRoot, "sys", "devices", "system", "cpu", "online")
+	}
 	if c.linkAddrsFn == nil {
 		c.linkAddrsFn = netlinkx.LinkAddrs
 	}
@@ -509,6 +528,31 @@ func (c *Config) applyDefaults() {
 				return run(ctx, append([]string{"journalctl"}, args...))
 			}
 		}
+	}
+	if c.writeSysfsFn == nil {
+		var runHostCmd func(context.Context, ...string) (string, error)
+		if c.HostExec != nil {
+			hx := c.HostExec
+			runHostCmd = func(ctx context.Context, argv ...string) (string, error) {
+				if len(argv) == 0 {
+					return "", errors.New("nethealth: empty sysfs argv")
+				}
+				return hx.ExecCombined(ctx, hostexec.NSAll, argv[0], argv[1:]...)
+			}
+		} else {
+			runHostCmd = func(ctx context.Context, argv ...string) (string, error) {
+				if len(argv) == 0 {
+					return "", errors.New("nethealth: empty sysfs argv")
+				}
+				return hostRunner.ExecCombined(ctx, hostexec.NSAll, argv[0], argv[1:]...)
+			}
+		}
+		w := hostexec.SysctlWriter{
+			HostRoot:   c.HostRoot,
+			ProcRoot:   c.procRoot,
+			RunHostCmd: runHostCmd,
+		}
+		c.writeSysfsFn = w.Write
 	}
 }
 

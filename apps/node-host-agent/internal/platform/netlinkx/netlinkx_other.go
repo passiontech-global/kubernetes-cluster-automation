@@ -100,6 +100,12 @@ func RouteFlushTable(int, int) error { return errNotLinux }
 // RouteTablesForDev refuses off Linux.
 func RouteTablesForDev(int, string) ([]int, error) { return nil, errNotLinux }
 
+// RootQdiscType refuses off Linux.
+func RootQdiscType(int, string) (string, error) { return "", errNotLinux }
+
+// EnsureRootQdiscFq refuses off Linux.
+func EnsureRootQdiscFq(int, string) (bool, error) { return false, errNotLinux }
+
 // RouteSession is the non-Linux stub for scoped NETLINK_ROUTE sessions.
 type RouteSession struct{}
 
@@ -162,3 +168,9 @@ func (*RouteSession) RouteFlushTable(int) error { return errNotLinux }
 
 // RouteTablesForDev refuses off Linux.
 func (*RouteSession) RouteTablesForDev(string) ([]int, error) { return nil, errNotLinux }
+
+// RootQdiscType refuses off Linux.
+func (*RouteSession) RootQdiscType(string) (string, error) { return "", errNotLinux }
+
+// EnsureRootQdiscFq refuses off Linux.
+func (*RouteSession) EnsureRootQdiscFq(string) (bool, error) { return false, errNotLinux }

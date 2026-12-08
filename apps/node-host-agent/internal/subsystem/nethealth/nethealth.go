@@ -81,6 +81,7 @@ const (
 	checkCNIReclaim      = "cni-interface-reclaimed"
 	checkCNIPMTU         = "cni-pmtu-guard"
 	checkOrphanKubeProxy = "orphan-kube-proxy"
+	checkNetstackTuning  = "netstack-tuning"
 )
 
 // NetHealth runs the network checks on one ticker.
@@ -274,6 +275,11 @@ func (n *NetHealth) initChecks() {
 		{
 			Entries: []subframe.Entry{
 				{Name: checkOrphanKubeProxy, Run: n.checkOrphanKubeProxy},
+			},
+		},
+		{
+			Entries: []subframe.Entry{
+				{Name: checkNetstackTuning, Run: n.checkNetstackTuning},
 			},
 		},
 	}
