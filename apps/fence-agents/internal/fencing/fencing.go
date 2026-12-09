@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"strconv"
 	"strings"
 	"time"
 
@@ -70,19 +71,26 @@ type Session interface {
 	Close() error
 }
 
+const (
+	defaultOffConfirmCount    = 1
+	defaultOffConfirmInterval = 1 * time.Second
+)
+
 // Options holds parsed CLI + stdin options.
 type Options struct {
-	Values       map[string]string
-	Action       string
-	Plug         string
-	ShellTimeout time.Duration
-	PowerWait    time.Duration
-	PowerTimeout time.Duration
-	Delay        time.Duration
-	Verbose      bool
-	Quiet        bool
-	ShowHelp     bool
-	ShowVersion  bool
+	Values          map[string]string
+	Action          string
+	Plug            string
+	ShellTimeout    time.Duration
+	PowerWait       time.Duration
+	PowerTimeout    time.Duration
+	Delay           time.Duration
+	OffConfirmCount int
+	RebootOffDwell  time.Duration
+	Verbose         bool
+	Quiet           bool
+	ShowHelp        bool
+	ShowVersion     bool
 }
 
 // NormalizeKey maps ClusterLabs option aliases to canonical longopt keys.
@@ -174,11 +182,13 @@ func CallerChecksIdempotency(ctx context.Context) bool {
 // ParseArgs merges defaults, optional stdin key=value pairs, and CLI args.
 func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) {
 	vals := map[string]string{
-		"action":        "reboot",
-		"shell-timeout": "20",
-		"power-wait":    "5",
-		"power-timeout": "20",
-		"delay":         "0",
+		"action":            "reboot",
+		"shell-timeout":     "20",
+		"power-wait":        "5",
+		"power-timeout":     "20",
+		"delay":             "0",
+		"off-confirm-count": strconv.Itoa(defaultOffConfirmCount),
+		"reboot-off-dwell":  "0",
 	}
 	for _, p := range spec.Params {
 		if p.Default != "" {
@@ -290,6 +300,32 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 	if err != nil {
 		return Options{}, err
 	}
+	offConfirmCount := defaultOffConfirmCount
+	if raw := strings.TrimSpace(vals["off-confirm-count"]); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 {
+			return Options{}, fmt.Errorf("invalid integer for --off-confirm-count: %q", raw)
+		}
+		offConfirmCount = n
+	}
+	parseDurationOrSec := func(key string, def int) (time.Duration, error) {
+		raw := strings.TrimSpace(vals[key])
+		if raw == "" {
+			return time.Duration(def) * time.Second, nil
+		}
+		if d, err := envx.ParseFloatSeconds(raw); err == nil {
+			return d, nil
+		}
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < 0 {
+			return 0, fmt.Errorf("invalid duration for --%s: %q", key, raw)
+		}
+		return d, nil
+	}
+	rebootOffDwell, err := parseDurationOrSec("reboot-off-dwell", 0)
+	if err != nil {
+		return Options{}, err
+	}
 	parseBool := func(raw string) bool {
 		switch strings.ToLower(strings.TrimSpace(raw)) {
 		case "1", "true", "yes", "on":
@@ -300,17 +336,19 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 	}
 
 	return Options{
-		Values:       vals,
-		Action:       strings.ToLower(strings.TrimSpace(vals["action"])),
-		Plug:         strings.TrimSpace(vals["plug"]),
-		ShellTimeout: shellTimeout,
-		PowerWait:    powerWait,
-		PowerTimeout: powerTimeout,
-		Delay:        delay,
-		Verbose:      parseBool(vals["verbose"]),
-		Quiet:        parseBool(vals["quiet"]),
-		ShowHelp:     showHelp,
-		ShowVersion:  showVersion,
+		Values:          vals,
+		Action:          strings.ToLower(strings.TrimSpace(vals["action"])),
+		Plug:            strings.TrimSpace(vals["plug"]),
+		ShellTimeout:    shellTimeout,
+		PowerWait:       powerWait,
+		PowerTimeout:    powerTimeout,
+		Delay:           delay,
+		OffConfirmCount: offConfirmCount,
+		RebootOffDwell:  rebootOffDwell,
+		Verbose:         parseBool(vals["verbose"]),
+		Quiet:           parseBool(vals["quiet"]),
+		ShowHelp:        showHelp,
+		ShowVersion:     showVersion,
 	}, nil
 }
 
@@ -365,7 +403,7 @@ func MetadataXML(spec AgentSpec) string {
 		Actions    []action    `xml:"actions>action"`
 	}
 
-	params := make([]parameter, 0, len(spec.Params)+5)
+	params := make([]parameter, 0, len(spec.Params)+7)
 	for _, p := range spec.Params {
 		req := "0"
 		if p.Required {
@@ -390,6 +428,8 @@ func MetadataXML(spec AgentSpec) string {
 		parameter{Name: "shell-timeout", Unique: "0", Required: "0", Getopt: "--shell-timeout", Content: content{Type: "second", Default: "20"}, ShortDesc: "Wait X seconds for cmd prompt"},
 		parameter{Name: "power-wait", Unique: "0", Required: "0", Getopt: "--power-wait", Content: content{Type: "second", Default: "5"}, ShortDesc: "Wait X seconds after issuing ON/OFF"},
 		parameter{Name: "power-timeout", Unique: "0", Required: "0", Getopt: "--power-timeout", Content: content{Type: "second", Default: "20"}, ShortDesc: "Test X seconds for status change"},
+		parameter{Name: "off-confirm-count", Unique: "0", Required: "0", Getopt: "--off-confirm-count", Content: content{Type: "integer", Default: "1"}, ShortDesc: "Consecutive OFF status reads required to confirm power off"},
+		parameter{Name: "reboot-off-dwell", Unique: "0", Required: "0", Getopt: "--reboot-off-dwell", Content: content{Type: "second", Default: "0"}, ShortDesc: "Wait X seconds after confirmed OFF before issuing ON during reboot"},
 	)
 
 	actions := []action{
@@ -425,6 +465,22 @@ func isCharDevice(r io.Reader) bool {
 
 // Run executes the fence agent CLI lifecycle and returns a ClusterLabs exit code.
 func Run(ctx context.Context, spec AgentSpec, args []string, version string, stdin io.Reader, stdout, stderr io.Writer) int {
+	return runWithHooks(ctx, spec, args, version, stdin, stdout, stderr, timex.SleepContext, defaultOffConfirmInterval)
+}
+
+func runWithHooks(
+	ctx context.Context,
+	spec AgentSpec,
+	args []string,
+	version string,
+	stdin io.Reader,
+	stdout, stderr io.Writer,
+	sleepFn func(context.Context, time.Duration) error,
+	confirmInterval time.Duration,
+) int {
+	if sleepFn == nil {
+		sleepFn = timex.SleepContext
+	}
 	var stdinReader io.Reader
 	if stdin != nil && !isCharDevice(stdin) {
 		stdinReader = stdin
@@ -445,6 +501,8 @@ func Run(ctx context.Context, spec AgentSpec, args []string, version string, std
 		}
 		_, _ = fmt.Fprintln(stdout, "  -o, --action           Fencing action (on|off|reboot|status|list|monitor|metadata|validate-all)")
 		_, _ = fmt.Fprintln(stdout, "  -n, --plug             Target instance ID, hostname, or IP")
+		_, _ = fmt.Fprintln(stdout, "  --off-confirm-count    Consecutive OFF status reads required to confirm off (default 1)")
+		_, _ = fmt.Fprintln(stdout, "  --reboot-off-dwell     Seconds/duration to wait after confirmed off before on during reboot (default 0)")
 		return ExitOK
 	}
 	if err := Validate(spec, opts); err != nil {
@@ -460,7 +518,7 @@ func Run(ctx context.Context, spec AgentSpec, args []string, version string, std
 	}
 
 	if opts.Delay > 0 && (opts.Action == "off" || opts.Action == "reboot") {
-		if err := timex.SleepContext(ctx, opts.Delay); err != nil {
+		if err := sleepFn(ctx, opts.Delay); err != nil {
 			return ExitError
 		}
 	}
@@ -524,23 +582,40 @@ func Run(ctx context.Context, spec AgentSpec, args []string, version string, std
 		}
 	}
 
+	confirmOffReads := func() error {
+		for read := 2; read <= opts.OffConfirmCount; read++ {
+			if confirmInterval > 0 {
+				if err := sleepFn(ctx, confirmInterval); err != nil {
+					return fmt.Errorf("off confirmation sleep %d/%d cancelled: %w", read, opts.OffConfirmCount, err)
+				}
+			}
+			confirmCtx, confirmCancel := withShellTimeout(ctx)
+			st, err := sess.GetPowerStatus(confirmCtx, opts.Plug)
+			confirmCancel()
+			if err != nil {
+				return fmt.Errorf("off confirmation read %d/%d failed: %w", read, opts.OffConfirmCount, err)
+			}
+			if st != PowerOff {
+				return fmt.Errorf("off confirmation read %d/%d failed: power state=%s (expected off)", read, opts.OffConfirmCount, st)
+			}
+		}
+		return nil
+	}
+
 	waitAndPoll := func(target PowerState) error {
 		if opts.PowerWait > 0 {
-			if err := timex.SleepContext(ctx, opts.PowerWait); err != nil {
+			if err := sleepFn(ctx, opts.PowerWait); err != nil {
 				return err
 			}
 		}
 		if opts.PowerTimeout <= 0 {
-			var pollCtx context.Context
-			var cancel context.CancelFunc
-			if opts.ShellTimeout > 0 {
-				pollCtx, cancel = context.WithTimeout(ctx, opts.ShellTimeout)
-			} else {
-				pollCtx, cancel = context.WithCancel(ctx)
-			}
+			pollCtx, cancel := withShellTimeout(ctx)
 			st, err := sess.GetPowerStatus(pollCtx, opts.Plug)
 			cancel()
 			if err == nil && st == target {
+				if target == PowerOff && opts.OffConfirmCount > 1 {
+					return confirmOffReads()
+				}
 				return nil
 			}
 			if err != nil {
@@ -555,6 +630,9 @@ func Run(ctx context.Context, spec AgentSpec, args []string, version string, std
 			st, err := sess.GetPowerStatus(pollCtx, opts.Plug)
 			cancel()
 			if err == nil && st == target {
+				if target == PowerOff && opts.OffConfirmCount > 1 {
+					return confirmOffReads()
+				}
 				return nil
 			}
 			rem := time.Until(deadline)
@@ -565,7 +643,7 @@ func Run(ctx context.Context, spec AgentSpec, args []string, version string, std
 				return fmt.Errorf("timed out waiting for power %s (last=%s)", target, st)
 			}
 			sleepDur := min(time.Second, rem-pollGrace)
-			if err := timex.SleepContext(ctx, sleepDur); err != nil {
+			if err := sleepFn(ctx, sleepDur); err != nil {
 				return err
 			}
 		}
@@ -627,6 +705,12 @@ func Run(ctx context.Context, spec AgentSpec, args []string, version string, std
 		if err := waitAndPoll(PowerOff); err != nil {
 			_, _ = fmt.Fprintf(stderr, "%s: reboot (off verify) failed: %v\n", spec.Name, err)
 			return ExitError
+		}
+		if opts.RebootOffDwell > 0 {
+			if err := sleepFn(ctx, opts.RebootOffDwell); err != nil {
+				_, _ = fmt.Fprintf(stderr, "%s: reboot (off dwell) failed: %v\n", spec.Name, err)
+				return ExitError
+			}
 		}
 		if err := setPower("on", PowerOn); err != nil {
 			_, _ = fmt.Fprintf(stderr, "%s: reboot (on) failed: %v\n", spec.Name, err)

@@ -604,3 +604,221 @@ func TestRegressionFA2FA3FA4FA5(t *testing.T) {
 		}
 	})
 }
+
+type orderedConfirmSession struct {
+	events       []string
+	statusStates []PowerState
+	statusErrs   []error
+	statusIdx    int
+	setErrs      map[string]error
+}
+
+func (s *orderedConfirmSession) GetPowerStatus(_ context.Context, _ string) (PowerState, error) {
+	idx := s.statusIdx
+	s.statusIdx++
+	st := PowerOff
+	if len(s.statusStates) > 0 {
+		if idx < len(s.statusStates) {
+			st = s.statusStates[idx]
+		} else {
+			st = s.statusStates[len(s.statusStates)-1]
+		}
+	}
+	var err error
+	if idx < len(s.statusErrs) {
+		err = s.statusErrs[idx]
+	}
+	s.events = append(s.events, "status:"+string(st))
+	return st, err
+}
+
+func (s *orderedConfirmSession) SetPowerStatus(_ context.Context, _ string, action string) error {
+	s.events = append(s.events, "set:"+action)
+	if s.setErrs != nil {
+		return s.setErrs[action]
+	}
+	return nil
+}
+
+func (s *orderedConfirmSession) List(_ context.Context) ([]Outlet, error) { return nil, nil }
+func (s *orderedConfirmSession) Close() error                             { return nil }
+
+func TestOffConfirmCountAndRebootOffDwellOptionsAndMetadata(t *testing.T) {
+	spec := testSpec(&fakeSession{state: PowerOn})
+
+	// Defaults match ClusterLabs parity.
+	opts, err := ParseArgs(spec, []string{"--api-key=k", "--plug=n1"}, nil)
+	if err != nil {
+		t.Fatalf("default ParseArgs failed: %v", err)
+	}
+	if opts.OffConfirmCount != 1 || opts.RebootOffDwell != 0 {
+		t.Fatalf("defaults = (%d, %v), want (1, 0s)", opts.OffConfirmCount, opts.RebootOffDwell)
+	}
+
+	// Stdin + CLI override for both options.
+	stdin := strings.NewReader("api_key=k\nplug=n1\noff_confirm_count=3\nreboot_off_dwell=10\n")
+	opts, err = ParseArgs(spec, []string{"--off-confirm-count=2", "--reboot-off-dwell=5s"}, stdin)
+	if err != nil {
+		t.Fatalf("ParseArgs stdin/CLI failed: %v", err)
+	}
+	if opts.OffConfirmCount != 2 || opts.RebootOffDwell != 5*time.Second {
+		t.Fatalf("parsed = (%d, %v), want (2, 5s)", opts.OffConfirmCount, opts.RebootOffDwell)
+	}
+
+	// Bounds validation rejects negative/invalid values.
+	for _, badArgs := range [][]string{
+		{"--off-confirm-count=0"},
+		{"--off-confirm-count=-1"},
+		{"--off-confirm-count=abc"},
+		{"--reboot-off-dwell=-1"},
+		{"--reboot-off-dwell=-5s"},
+		{"--reboot-off-dwell=NaN"},
+	} {
+		if _, err := ParseArgs(spec, badArgs, nil); err == nil {
+			t.Fatalf("expected error for %v", badArgs)
+		}
+	}
+
+	// Metadata XML exposes both parameters.
+	meta := MetadataXML(spec)
+	for _, needle := range []string{
+		`name="off-confirm-count"`,
+		`name="reboot-off-dwell"`,
+		`getopt="--off-confirm-count"`,
+		`getopt="--reboot-off-dwell"`,
+	} {
+		if !strings.Contains(meta, needle) {
+			t.Fatalf("MetadataXML missing %q:\n%s", needle, meta)
+		}
+	}
+}
+
+func TestOffConfirmCountTwoCatchesTransientOffAndFailsClosed(t *testing.T) {
+	t.Run("2nd read PowerOn fails closed", func(t *testing.T) {
+		sess := &orderedConfirmSession{statusStates: []PowerState{PowerOff, PowerOn}}
+		var sleeps []time.Duration
+		var out, errBuf bytes.Buffer
+		code := runWithHooks(t.Context(), testSpec(sess), []string{
+			"--api-key=k", "--plug=n1", "-o", "off",
+			"--power-wait=0", "--off-confirm-count=2",
+		}, "v1.0.0", nil, &out, &errBuf, func(_ context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			return nil
+		}, time.Second)
+		if code != ExitError || len(sleeps) != 1 || sleeps[0] != time.Second {
+			t.Fatalf("expected ExitError with 1s confirm sleep, got code=%d sleeps=%v err=%q", code, sleeps, errBuf.String())
+		}
+	})
+
+	t.Run("2nd read PowerUnknown fails closed", func(t *testing.T) {
+		sess := &orderedConfirmSession{statusStates: []PowerState{PowerOff, PowerUnknown}}
+		var out, errBuf bytes.Buffer
+		code := runWithHooks(t.Context(), testSpec(sess), []string{
+			"--api-key=k", "--plug=n1", "-o", "off",
+			"--power-wait=0", "--off-confirm-count=2",
+		}, "v1.0.0", nil, &out, &errBuf, func(context.Context, time.Duration) error { return nil }, time.Second)
+		if code != ExitError || !strings.Contains(errBuf.String(), "expected off") {
+			t.Fatalf("expected ExitError on PowerUnknown confirm read, got code=%d err=%q", code, errBuf.String())
+		}
+	})
+
+	t.Run("2nd read 429 API error fails closed", func(t *testing.T) {
+		sess := &orderedConfirmSession{
+			statusStates: []PowerState{PowerOff, PowerOff},
+			statusErrs:   []error{nil, errors.New("HTTP 429 Too Many Requests")},
+		}
+		var out, errBuf bytes.Buffer
+		code := runWithHooks(t.Context(), testSpec(sess), []string{
+			"--api-key=k", "--plug=n1", "-o", "off",
+			"--power-wait=0", "--off-confirm-count=2",
+		}, "v1.0.0", nil, &out, &errBuf, func(context.Context, time.Duration) error { return nil }, time.Second)
+		if code != ExitError || !strings.Contains(errBuf.String(), "HTTP 429") {
+			t.Fatalf("expected ExitError on 429 confirm read, got code=%d err=%q", code, errBuf.String())
+		}
+	})
+
+	t.Run("2 consecutive PowerOff reads succeed", func(t *testing.T) {
+		sess := &orderedConfirmSession{statusStates: []PowerState{PowerOff, PowerOff}}
+		var sleeps []time.Duration
+		var out, errBuf bytes.Buffer
+		code := runWithHooks(t.Context(), testSpec(sess), []string{
+			"--api-key=k", "--plug=n1", "-o", "off",
+			"--power-wait=0", "--off-confirm-count=2",
+		}, "v1.0.0", nil, &out, &errBuf, func(_ context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			return nil
+		}, time.Second)
+		if code != ExitOK || len(sleeps) != 1 || sess.statusIdx != 2 {
+			t.Fatalf("expected ExitOK with 2 status reads, got code=%d idx=%d sleeps=%v err=%q", code, sess.statusIdx, sleeps, errBuf.String())
+		}
+	})
+}
+
+func TestRebootOffConfirmAndDwellOrderingAndCancel(t *testing.T) {
+	t.Run("reboot enforces 2-read off confirm then off-dwell before on", func(t *testing.T) {
+		sess := &orderedConfirmSession{
+			statusStates: []PowerState{PowerOff, PowerOff, PowerOn},
+		}
+		var sleeps []time.Duration
+		var out, errBuf bytes.Buffer
+		code := runWithHooks(t.Context(), testSpec(sess), []string{
+			"--api-key=k", "--plug=n1", "-o", "reboot",
+			"--power-wait=0", "--off-confirm-count=2", "--reboot-off-dwell=7",
+		}, "v1.0.0", nil, &out, &errBuf, func(_ context.Context, d time.Duration) error {
+			sess.events = append(sess.events, "sleep:"+d.String())
+			sleeps = append(sleeps, d)
+			return nil
+		}, time.Second)
+		if code != ExitOK {
+			t.Fatalf("reboot failed: code=%d err=%q", code, errBuf.String())
+		}
+		wantEvents := "set:off,status:off,sleep:1s,status:off,sleep:7s,set:on,status:on"
+		if got := strings.Join(sess.events, ","); got != wantEvents {
+			t.Fatalf("events = %q, want %q", got, wantEvents)
+		}
+		if len(sleeps) != 2 || sleeps[0] != time.Second || sleeps[1] != 7*time.Second {
+			t.Fatalf("sleeps = %v, want [1s 7s]", sleeps)
+		}
+	})
+
+	t.Run("reboot aborted on failed 2nd confirm read never issues on", func(t *testing.T) {
+		sess := &orderedConfirmSession{
+			statusStates: []PowerState{PowerOff, PowerOn},
+		}
+		var out, errBuf bytes.Buffer
+		code := runWithHooks(t.Context(), testSpec(sess), []string{
+			"--api-key=k", "--plug=n1", "-o", "reboot",
+			"--power-wait=0", "--off-confirm-count=2", "--reboot-off-dwell=5",
+		}, "v1.0.0", nil, &out, &errBuf, func(context.Context, time.Duration) error { return nil }, time.Second)
+		if code != ExitError {
+			t.Fatalf("expected ExitError, got %d", code)
+		}
+		if strings.Contains(strings.Join(sess.events, ","), "set:on") {
+			t.Fatalf("set:on must NOT be issued after failed off confirm: %v", sess.events)
+		}
+	})
+
+	t.Run("reboot cancelled during off-dwell never issues on", func(t *testing.T) {
+		sess := &orderedConfirmSession{
+			statusStates: []PowerState{PowerOff, PowerOff, PowerOn},
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		var out, errBuf bytes.Buffer
+		code := runWithHooks(ctx, testSpec(sess), []string{
+			"--api-key=k", "--plug=n1", "-o", "reboot",
+			"--power-wait=0", "--off-confirm-count=2", "--reboot-off-dwell=5",
+		}, "v1.0.0", nil, &out, &errBuf, func(c context.Context, d time.Duration) error {
+			if d == 5*time.Second {
+				cancel()
+				return c.Err()
+			}
+			return nil
+		}, time.Second)
+		if code != ExitError {
+			t.Fatalf("expected ExitError on ctx cancel during dwell, got %d", code)
+		}
+		if strings.Contains(strings.Join(sess.events, ","), "set:on") {
+			t.Fatalf("set:on must NOT be issued after dwell cancellation: %v", sess.events)
+		}
+	})
+}

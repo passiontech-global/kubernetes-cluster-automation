@@ -41,6 +41,8 @@ type nodeHangCheck struct {
 	numaTaintCooldown state.CooldownSet
 	numaEventCooldown state.CooldownSet
 	numaEmitted       state.GaugeLedger[string]
+
+	recoveryPacer *heal.RecoveryPacer
 }
 
 func resolveNodeHangOpts() (overloadEvict, numaTaint bool) {
@@ -56,6 +58,15 @@ func NewNodeHangCheck(d *probefw.Deps) probefw.Check {
 		deps:                 d,
 		overloadEvictEnabled: overloadEvict,
 		numaTaintEnabled:     numaTaint,
+		recoveryPacer: heal.NewRecoveryPacer(heal.RecoveryPacerConfig{
+			Clock: func() time.Time {
+				if d != nil {
+					return d.Now.Now()
+				}
+				return time.Now()
+			},
+			StormCheck: heal.ActiveStormSignals,
+		}),
 	}
 	return probefw.NewManagedCheck(d, probefw.CheckSpec{
 		Name:      CheckNameNodeHang,

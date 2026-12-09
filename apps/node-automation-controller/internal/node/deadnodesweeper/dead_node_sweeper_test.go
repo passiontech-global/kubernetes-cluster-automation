@@ -2028,3 +2028,72 @@ func TestDeadNodeSweeperFleetFaultCorrelatorVetoesAndOrthogonalPassthrough(t *te
 		}
 	})
 }
+
+func TestDeadNodeSweeperMultiNodeRecoveryPacer(t *testing.T) {
+	t.Run("paces >=3 recovered out-of-service nodes in 10pct/5m alphabetical waves", func(t *testing.T) {
+		now := time.Date(2026, 12, 9, 13, 0, 0, 0, time.UTC)
+		var objs []runtime.Object
+		// 20 workers total: 4 recovered Ready nodes with out-of-service taint (w-01..w-04) + 16 Ready healthy workers.
+		// Ready schedulable = 16/20 = 80%, waveSize = ceil(20*0.10) = 2.
+		for i := 1; i <= 4; i++ {
+			objs = append(objs, testutil.Node(fmt.Sprintf("w-%02d", i), corev1.ConditionTrue, nil, outOfServiceTaint))
+		}
+		for i := 5; i <= 20; i++ {
+			objs = append(objs, testutil.Node(fmt.Sprintf("w-%02d", i), corev1.ConditionTrue, nil))
+		}
+		cs := fake.NewSimpleClientset(objs...)
+		s := deadNodeSweeperFor(cs, deadNodeDynFake(), nil)
+		s.now = func() time.Time { return now }
+
+		// Wave 1 (t=0): w-01, w-02 untainted; w-03, w-04 deferred.
+		if err := s.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"w-01", "w-02"} {
+			if kube.HasTaint(testutil.GetNode(t, cs, name).Spec.Taints, kube.TaintNodeOutOfService) {
+				t.Fatalf("expected %s untainted in wave 1", name)
+			}
+		}
+		for _, name := range []string{"w-03", "w-04"} {
+			if !kube.HasTaint(testutil.GetNode(t, cs, name).Spec.Taints, kube.TaintNodeOutOfService) {
+				t.Fatalf("expected %s deferred in wave 1", name)
+			}
+		}
+
+		// Wave 2 (t=5m): w-03, w-04 untainted.
+		now = now.Add(5 * time.Minute)
+		if err := s.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"w-03", "w-04"} {
+			if kube.HasTaint(testutil.GetNode(t, cs, name).Spec.Taints, kube.TaintNodeOutOfService) {
+				t.Fatalf("expected %s untainted in wave 2", name)
+			}
+		}
+	})
+
+	t.Run("emergency capacity override <50pct untaints all immediately", func(t *testing.T) {
+		now := time.Date(2026, 12, 9, 13, 0, 0, 0, time.UTC)
+		var objs []runtime.Object
+		// 10 workers total: 6 recovered out-of-service nodes (40% Ready schedulable < 50%).
+		for i := 1; i <= 6; i++ {
+			objs = append(objs, testutil.Node(fmt.Sprintf("w-%02d", i), corev1.ConditionTrue, nil, outOfServiceTaint))
+		}
+		for i := 7; i <= 10; i++ {
+			objs = append(objs, testutil.Node(fmt.Sprintf("w-%02d", i), corev1.ConditionTrue, nil))
+		}
+		cs := fake.NewSimpleClientset(objs...)
+		s := deadNodeSweeperFor(cs, deadNodeDynFake(), nil)
+		s.now = func() time.Time { return now }
+
+		if err := s.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for i := 1; i <= 6; i++ {
+			name := fmt.Sprintf("w-%02d", i)
+			if kube.HasTaint(testutil.GetNode(t, cs, name).Spec.Taints, kube.TaintNodeOutOfService) {
+				t.Fatalf("expected %s untainted immediately under <50%% emergency bypass", name)
+			}
+		}
+	})
+}

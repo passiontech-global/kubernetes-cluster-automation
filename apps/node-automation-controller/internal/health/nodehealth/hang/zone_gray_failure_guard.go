@@ -128,6 +128,7 @@ type zoneGrayFailureGuardCheck struct {
 	shedEmitted         state.GaugeLedger[string]
 	stickyEmitted       state.GaugeLedger[string]
 	stickyEventCooldown state.CooldownSet
+	recoveryPacer       *heal.RecoveryPacer
 }
 
 func resolveZoneGrayOpts() (hold, recoverDur time.Duration, shedEnabled bool) {
@@ -149,6 +150,15 @@ func NewZoneGrayFailureGuardCheck(d *probefw.Deps) probefw.Check {
 		holdDuration:    hold,
 		recoverDuration: recoverDur,
 		shedEnabled:     shedEnabled,
+		recoveryPacer: heal.NewRecoveryPacer(heal.RecoveryPacerConfig{
+			Clock: func() time.Time {
+				if d != nil {
+					return d.Now.Now()
+				}
+				return time.Now()
+			},
+			StormCheck: heal.ActiveStormSignals,
+		}),
 	}
 	return probefw.NewManagedCheck(d, probefw.CheckSpec{
 		Name:            CheckNameZoneGrayFailureGuard,
@@ -263,7 +273,7 @@ func (c *zoneGrayFailureGuardCheck) run(ctx context.Context, sc *probefw.SweepCo
 			if b.ratio < zoneGrayHealthyRatioThreshold {
 				liveRecover[z] = true
 				if probefw.Persisted(&c.recoverSince, z, now, c.recoverDuration, log) {
-					if c.zoneGrayUntaintZone(ctx, sc.Deps, log, b) {
+					if c.zoneGrayUntaintZoneWithNodes(ctx, sc.Deps, log, b, nodes) {
 						delete(taintedZones, z)
 						liveRecover[z] = false
 					}
@@ -507,11 +517,36 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 	return true
 }
 
+func (c *zoneGrayFailureGuardCheck) pacer(d *probefw.Deps) *heal.RecoveryPacer {
+	if c.recoveryPacer == nil {
+		c.recoveryPacer = heal.NewRecoveryPacer(heal.RecoveryPacerConfig{
+			Clock: func() time.Time {
+				if d != nil {
+					return d.Now.Now()
+				}
+				return time.Now()
+			},
+			StormCheck: heal.ActiveStormSignals,
+		})
+	}
+	return c.recoveryPacer
+}
+
 func (c *zoneGrayFailureGuardCheck) zoneGrayUntaintZone(
 	ctx context.Context,
 	d *probefw.Deps,
 	log logr.Logger,
 	b *zoneGrayZoneBucket,
+) bool {
+	return c.zoneGrayUntaintZoneWithNodes(ctx, d, log, b, nil)
+}
+
+func (c *zoneGrayFailureGuardCheck) zoneGrayUntaintZoneWithNodes(
+	ctx context.Context,
+	d *probefw.Deps,
+	log logr.Logger,
+	b *zoneGrayZoneBucket,
+	nodes []corev1.Node,
 ) bool {
 	if len(b.taintedWorkers) == 0 {
 		return true
@@ -536,10 +571,39 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayUntaintZone(
 			"zone", b.zone)
 		return false
 	}
-	allUntainted := true
-	untaintedAny := false
+	eligible := make([]string, 0, len(b.taintedWorkers))
+	byName := make(map[string]*corev1.Node, len(b.taintedWorkers))
 	for _, w := range b.taintedWorkers {
 		if zoneGrayIsControlPlane(w) {
+			continue
+		}
+		eligible = append(eligible, w.Name)
+		byName[w.Name] = w
+	}
+	if len(eligible) == 0 {
+		return true
+	}
+	if len(nodes) == 0 && d != nil {
+		if listed, lerr := d.AllNodes(ctx); lerr == nil {
+			nodes = listed
+		}
+	}
+	workerFleet, readySchedulable := heal.FleetCapacityFromNodes(nodes)
+	if workerFleet == 0 {
+		workerFleet = len(eligible)
+		readySchedulable = len(eligible)
+	}
+	paceRes := c.pacer(d).Plan(ctx, log, heal.RecoveryPaceInput{
+		Eligible:         eligible,
+		WorkerFleet:      workerFleet,
+		ReadySchedulable: readySchedulable,
+	})
+
+	allUntainted := len(paceRes.Deferred) == 0
+	untaintedAny := false
+	for _, name := range paceRes.Allowed {
+		w := byName[name]
+		if w == nil {
 			continue
 		}
 		executed, err := heal.PatchObject(ctx, heal.MutationOpts{

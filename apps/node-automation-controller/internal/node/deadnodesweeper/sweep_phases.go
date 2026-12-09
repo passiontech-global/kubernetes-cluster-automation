@@ -39,6 +39,16 @@ const (
 // lag window. A node that vanished, is not Ready live, or fails to
 // confirm keeps its fence this cycle. An untaint failure is tolerated
 // (log + IncError + skip that node): the next cycle retries.
+func (s *deadNodeSweeper) pacer() *heal.RecoveryPacer {
+	if s.recoveryPacer == nil {
+		s.recoveryPacer = heal.NewRecoveryPacer(heal.RecoveryPacerConfig{
+			Clock:      func() time.Time { return s.now.Now() },
+			StormCheck: heal.ActiveStormSignals,
+		})
+	}
+	return s.recoveryPacer
+}
+
 func (s *deadNodeSweeper) reconcileRecoveredNodes(ctx context.Context,
 	nodes []corev1.Node) (nodeByName map[string]*corev1.Node,
 	nodeNames map[string]bool, notReadyNodes []string, untainted int) {
@@ -46,6 +56,7 @@ func (s *deadNodeSweeper) reconcileRecoveredNodes(ctx context.Context,
 
 	nodeByName = make(map[string]*corev1.Node, len(nodes))
 	nodeNames = make(map[string]bool, len(nodes))
+	var recoveredNames []string
 	for i := range nodes {
 		n := &nodes[i]
 		nodeByName[n.Name] = n
@@ -56,10 +67,25 @@ func (s *deadNodeSweeper) reconcileRecoveredNodes(ctx context.Context,
 
 		// Recovery first: a node back to Ready=True must not keep
 		// the out-of-service taint or it stays unschedulable.
-		if !kube.HasTaint(n.Spec.Taints, kube.TaintNodeOutOfService) || !kube.NodeReady(n) {
-			continue
+		if kube.HasTaint(n.Spec.Taints, kube.TaintNodeOutOfService) && kube.NodeReady(n) {
+			recoveredNames = append(recoveredNames, n.Name)
 		}
-		live, err := s.cs.CoreV1().Nodes().Get(ctx, n.Name, metav1.GetOptions{})
+	}
+	slices.Sort(notReadyNodes)
+
+	if len(recoveredNames) == 0 {
+		return nodeByName, nodeNames, notReadyNodes, 0
+	}
+
+	workerFleet, readySchedulable := heal.FleetCapacityFromNodes(nodes)
+	paceRes := s.pacer().Plan(ctx, log, heal.RecoveryPaceInput{
+		Eligible:         recoveredNames,
+		WorkerFleet:      workerFleet,
+		ReadySchedulable: readySchedulable,
+	})
+
+	for _, name := range paceRes.Allowed {
+		live, err := s.cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
 			// Node deleted since the census — its fence died
 			// with it; nothing to lift.
@@ -68,14 +94,14 @@ func (s *deadNodeSweeper) reconcileRecoveredNodes(ctx context.Context,
 		if err != nil {
 			// Fail closed: unconfirmable means the fence stays up
 			// this cycle — the next cycle retries.
-			log.Error(err, "live node get failed — untaint skipped this cycle", "node", n.Name)
+			log.Error(err, "live node get failed — untaint skipped this cycle", "node", name)
 			metrics.IncError(s.queue)
 			continue
 		}
 		if !kube.NodeReady(live) {
 			// Live truth overrides the cache: the Ready flip is
 			// stale — the node is dead again. Keep the fence.
-			log.Info("node not Ready live — untaint skipped", "node", n.Name)
+			log.Info("node not Ready live — untaint skipped", "node", name)
 			continue
 		}
 		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
@@ -84,10 +110,10 @@ func (s *deadNodeSweeper) reconcileRecoveredNodes(ctx context.Context,
 			Action: "untaint-recovered-dead-node",
 			Now:    s.now.Now(),
 		}, func(ctx context.Context) error {
-			return kube.UntaintNode(ctx, s.cs, n.Name, kube.TaintNodeOutOfService)
+			return kube.UntaintNode(ctx, s.cs, name, kube.TaintNodeOutOfService)
 		})
 		if err != nil {
-			log.Error(err, "untaint failed", "node", n.Name)
+			log.Error(err, "untaint failed", "node", name)
 			metrics.IncError(s.queue)
 			continue
 		}
@@ -97,10 +123,9 @@ func (s *deadNodeSweeper) reconcileRecoveredNodes(ctx context.Context,
 		untainted++
 		// A recovered node's stale skip flag reads as
 		// an unfenced dead node forever; clear it with the taint.
-		metrics.DeadNodeUnfencedStatefulSkipped.DeleteLabelValues(n.Name)
-		log.Info("UNTAINT: node Ready again -> out-of-service removed", "node", n.Name)
+		metrics.DeadNodeUnfencedStatefulSkipped.DeleteLabelValues(name)
+		log.Info("UNTAINT: node Ready again -> out-of-service removed", "node", name)
 	}
-	slices.Sort(notReadyNodes)
 	return nodeByName, nodeNames, notReadyNodes, untainted
 }
 

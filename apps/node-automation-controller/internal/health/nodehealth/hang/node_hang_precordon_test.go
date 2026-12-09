@@ -1829,3 +1829,92 @@ func TestNodeHangPrecordonFleetCorrelatorVetoesAndOrthogonalPassthrough(t *testi
 		}
 	})
 }
+
+func TestNodeHangAutoUncordonRecoveryPacerWavesAndEmergencyBypass(t *testing.T) {
+	t.Run("paces >=3 cleared workers in 10pct/5m alphabetical waves", func(t *testing.T) {
+		now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+		var objs []runtime.Object
+		// 20 workers total: 15 healthy Ready, 5 cleared precordoned (w-01..w-05).
+		// Ready schedulable = 15/20 = 75% (>=50%), waveSize = ceil(20*0.10) = 2.
+		for i := 1; i <= 5; i++ {
+			objs = append(objs, precordonedWorkerNode(fmt.Sprintf("w-%02d", i), true))
+		}
+		for i := 6; i <= 20; i++ {
+			objs = append(objs, probetest.ReadyWorkerNode(fmt.Sprintf("w-%02d", i), "", 0, false))
+		}
+		cs := fake.NewSimpleClientset(objs...)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, now)
+		chk := NewNodeHangCheck(p)
+
+		// Wave 1 (t=0): w-01, w-02 uncordoned; w-03..w-05 deferred.
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+			t.Fatalf("wave 1 failed: %+v", res)
+		}
+		for _, name := range []string{"w-01", "w-02"} {
+			n, _ := cs.CoreV1().Nodes().Get(t.Context(), name, metav1.GetOptions{})
+			if n.Spec.Unschedulable {
+				t.Fatalf("expected %s uncordoned in wave 1", name)
+			}
+		}
+		for _, name := range []string{"w-03", "w-04", "w-05"} {
+			n, _ := cs.CoreV1().Nodes().Get(t.Context(), name, metav1.GetOptions{})
+			if !n.Spec.Unschedulable {
+				t.Fatalf("expected %s deferred in wave 1", name)
+			}
+		}
+
+		// Wave 2 (t=5m): w-03, w-04 uncordoned; w-05 deferred.
+		probetest.FreezeNow(p, now.Add(5*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+			t.Fatalf("wave 2 failed: %+v", res)
+		}
+		for _, name := range []string{"w-03", "w-04"} {
+			n, _ := cs.CoreV1().Nodes().Get(t.Context(), name, metav1.GetOptions{})
+			if n.Spec.Unschedulable {
+				t.Fatalf("expected %s uncordoned in wave 2", name)
+			}
+		}
+		n5, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-05", metav1.GetOptions{})
+		if !n5.Spec.Unschedulable {
+			t.Fatal("expected w-05 still deferred until wave 3")
+		}
+
+		// Wave 3 (t=10m): w-05 uncordoned.
+		probetest.FreezeNow(p, now.Add(10*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+			t.Fatalf("wave 3 failed: %+v", res)
+		}
+		n5, _ = cs.CoreV1().Nodes().Get(t.Context(), "w-05", metav1.GetOptions{})
+		if n5.Spec.Unschedulable {
+			t.Fatal("expected w-05 uncordoned in wave 3")
+		}
+	})
+
+	t.Run("emergency capacity override <50pct uncordons all immediately", func(t *testing.T) {
+		now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+		var objs []runtime.Object
+		// 10 workers total: 6 cleared precordoned (40% Ready schedulable < 50%).
+		for i := 1; i <= 6; i++ {
+			objs = append(objs, precordonedWorkerNode(fmt.Sprintf("w-%02d", i), true))
+		}
+		for i := 7; i <= 10; i++ {
+			objs = append(objs, probetest.ReadyWorkerNode(fmt.Sprintf("w-%02d", i), "", 0, false))
+		}
+		cs := fake.NewSimpleClientset(objs...)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, now)
+		chk := NewNodeHangCheck(p)
+
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+			t.Fatalf("emergency bypass sweep failed: %+v", res)
+		}
+		for i := 1; i <= 6; i++ {
+			name := fmt.Sprintf("w-%02d", i)
+			n, _ := cs.CoreV1().Nodes().Get(t.Context(), name, metav1.GetOptions{})
+			if n.Spec.Unschedulable {
+				t.Fatalf("expected %s uncordoned immediately under <50%% emergency capacity override", name)
+			}
+		}
+	})
+}
