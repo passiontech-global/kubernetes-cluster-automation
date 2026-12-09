@@ -495,6 +495,50 @@ func TestSpegelRunStaleSockUsesCfgCtrSocket(t *testing.T) {
 	}
 }
 
+func TestSpegelUsesContainerStartedAtOverPodStartTime(t *testing.T) {
+	ctx := context.Background()
+	d, f := gDeps(t)
+	// Pod scheduled 30m ago, socket recreated 5m ago, but container restarted 1m ago -> NOT stale!
+	podAge30m := f.Now.Add(-30 * time.Minute)
+	sockTime5m := f.Now.Add(-5 * time.Minute)
+	containerStarted1m := f.Now.Add(-1 * time.Minute)
+
+	sp := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "spegel-restarted-ctr", Namespace: "spegel", UID: types.UID("uid-spegel-ctr"),
+			CreationTimestamp: metav1.Time{Time: podAge30m},
+		},
+		Spec: corev1.PodSpec{NodeName: d.Cfg.NodeName},
+		Status: corev1.PodStatus{
+			Phase:     corev1.PodRunning,
+			StartTime: &metav1.Time{Time: podAge30m},
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: "spegel",
+				State: corev1.ContainerState{
+					Running: &corev1.ContainerStateRunning{
+						StartedAt: metav1.Time{Time: containerStarted1m},
+					},
+				},
+			}},
+		},
+	}
+	if _, err := f.CS.CoreV1().Pods("spegel").Create(ctx, &sp, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	customSock := filepath.Join(t.TempDir(), "containerd.sock")
+	d.Cfg.CtrSocket = customSock
+	wdepstest.WriteFile(t, customSock, "")
+	if err := os.Chtimes(customSock, sockTime5m, sockTime5m); err != nil {
+		t.Fatal(err)
+	}
+
+	c := &SpegelCheck{d: d}
+	c.Run(ctx, runEnv(sp))
+	if got := wdepstest.DeleteActions(f.CS); len(got) != 0 {
+		t.Fatalf("expected 0 deletes when container StartedAt is newer than socket mtime, got %v", got)
+	}
+}
+
 // --- calico.go Run ---
 
 // mkCalicoIface creates a cali* sysfs dir carrying the given carrier.

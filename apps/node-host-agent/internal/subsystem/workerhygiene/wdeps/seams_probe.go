@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"io"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -143,13 +144,19 @@ func (s *Probe) applyDefaults(c *Config) {
 		s.SnapshotterProbeFn = ProbeSnapshotter
 	}
 	if s.PodLogFn == nil {
+		const maxPodLogBytes int64 = 256 << 10
 		s.PodLogFn = func(ctx context.Context, ns, name string, tail int64) (string, error) {
 			if c.Client == nil {
 				return "", errors.New("no kube client wired")
 			}
-			res := c.Client.CoreV1().Pods(ns).GetLogs(name,
-				&corev1.PodLogOptions{TailLines: &tail}).Do(ctx)
-			b, err := res.Raw()
+			limit := maxPodLogBytes
+			rc, err := c.Client.CoreV1().Pods(ns).GetLogs(name,
+				&corev1.PodLogOptions{TailLines: &tail, LimitBytes: &limit}).Stream(ctx)
+			if err != nil {
+				return "", err
+			}
+			defer func() { _ = rc.Close() }()
+			b, err := io.ReadAll(io.LimitReader(rc, maxPodLogBytes))
 			return string(b), err
 		}
 	}

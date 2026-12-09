@@ -219,4 +219,11 @@ func TestDirFDBatchCachesEvictsAndRejectsSymlinks(t *testing.T) {
 			t.Fatalf("dir %s still cached after AT_REMOVEDIR", sub)
 		}
 	}
+	if len(batch.order) != len(batch.fds) {
+		t.Fatalf("L-30: batch.order (%v) out of sync with batch.fds (%d)", batch.order, len(batch.fds))
+	}
+	batch.evict(".")
+	if len(batch.order) != 0 || len(batch.fds) != 0 {
+		t.Fatalf("L-30: batch.order/fds leaked after evict(.): order=%v fds=%d", batch.order, len(batch.fds))
+	}
 }

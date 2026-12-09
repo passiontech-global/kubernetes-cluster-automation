@@ -523,66 +523,169 @@ func removeDirOneFilesystem(baseDir, name string) error {
 	return removeDirWithDev(baseFD, name, baseSt.Dev)
 }
 
+const maxOpenRemoveDirFDs = 64
+
+type removeDirFrame struct {
+	name            string
+	fd              int
+	pendingChildren []string
+}
+
+func closeRemoveDirStackFDs(stack []removeDirFrame) {
+	for i := range stack {
+		if stack[i].fd >= 0 {
+			_ = unix.Close(stack[i].fd)
+			stack[i].fd = -1
+		}
+	}
+}
+
+func openCheckedDirFD(parentFD int, name string, expectedDev uint64) (int, error) {
+	fd, err := unix.Openat(parentFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return -1, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return -1, err
+	}
+	if st.Dev != expectedDev {
+		_ = unix.Close(fd)
+		return -1, fmt.Errorf("cross-device mount detected at %q (dev=%d expected=%d)", name, st.Dev, expectedDev)
+	}
+	return fd, nil
+}
+
+func ensureRemoveDirFD(baseFD int, stack []removeDirFrame, idx int, expectedDev uint64) (int, error) {
+	if stack[idx].fd >= 0 {
+		return stack[idx].fd, nil
+	}
+	start := idx
+	for start > 0 && stack[start-1].fd < 0 {
+		start--
+	}
+	parentFD := baseFD
+	if start > 0 {
+		parentFD = stack[start-1].fd
+	}
+	openCount := 0
+	for i := range stack {
+		if stack[i].fd >= 0 {
+			openCount++
+		}
+	}
+	for k := start; k <= idx; k++ {
+		fd, err := openCheckedDirFD(parentFD, stack[k].name, expectedDev)
+		if err != nil {
+			return -1, err
+		}
+		// Keep open FDs bounded at maxOpenRemoveDirFDs regardless of tree depth.
+		for openCount >= maxOpenRemoveDirFDs {
+			evicted := false
+			for j := 0; j < k; j++ {
+				if stack[j].fd >= 0 {
+					_ = unix.Close(stack[j].fd)
+					stack[j].fd = -1
+					openCount--
+					evicted = true
+					break
+				}
+			}
+			if !evicted {
+				break
+			}
+		}
+		stack[k].fd = fd
+		openCount++
+		parentFD = fd
+	}
+	return stack[idx].fd, nil
+}
+
 func removeDirWithDev(parentFD int, name string, expectedDev uint64) error {
-	for {
-		fd, err := unix.Openat(parentFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	stack := []removeDirFrame{{name: name, fd: -1}}
+	defer func() { closeRemoveDirStackFDs(stack) }()
+
+	for len(stack) > 0 {
+		top := len(stack) - 1
+		if len(stack[top].pendingChildren) > 0 {
+			n := len(stack[top].pendingChildren) - 1
+			child := stack[top].pendingChildren[n]
+			stack[top].pendingChildren[n] = ""
+			stack[top].pendingChildren = stack[top].pendingChildren[:n]
+			stack = append(stack, removeDirFrame{name: child, fd: -1})
+			continue
+		}
+
+		curFD, err := ensureRemoveDirFD(parentFD, stack, top, expectedDev)
 		if err != nil {
 			return err
 		}
-		var st unix.Stat_t
-		if err := unix.Fstat(fd, &st); err != nil {
-			_ = unix.Close(fd)
+		dupFD, err := unix.FcntlInt(uintptr(curFD), unix.F_DUPFD_CLOEXEC, 0)
+		if err != nil {
 			return err
 		}
-		if st.Dev != expectedDev {
-			_ = unix.Close(fd)
-			return fmt.Errorf("cross-device mount detected at %q (dev=%d expected=%d)", name, st.Dev, expectedDev)
+		if _, serr := unix.Seek(dupFD, 0, io.SeekStart); serr != nil {
+			_ = unix.Close(dupFD)
+			return serr
 		}
-		f := os.NewFile(uintptr(fd), name)
+		f := os.NewFile(uintptr(dupFD), stack[top].name)
 		names, rerr := f.Readdirnames(256)
-		var delErr error
+		_ = f.Close()
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			return rerr
+		}
+
 		processed := 0
+		var childDirs []string
 		for _, ename := range names {
 			if ename == "." || ename == ".." {
 				continue
 			}
 			processed++
 			var est unix.Stat_t
-			if err := unix.Fstatat(fd, ename, &est, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			if err := unix.Fstatat(curFD, ename, &est, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 				if errors.Is(err, unix.ENOENT) {
 					continue
 				}
-				delErr = err
-				break
+				return err
 			}
 			if est.Mode&unix.S_IFMT == unix.S_IFDIR {
 				if est.Dev != expectedDev {
-					delErr = fmt.Errorf("cross-device mount detected at %q (dev=%d expected=%d)", ename, est.Dev, expectedDev)
-					break
+					return fmt.Errorf("cross-device mount detected at %q (dev=%d expected=%d)", ename, est.Dev, expectedDev)
 				}
-				if err := removeDirWithDev(fd, ename, expectedDev); err != nil {
-					delErr = err
-					break
-				}
+				childDirs = append(childDirs, ename)
 				continue
 			}
-			if err := unix.Unlinkat(fd, ename, 0); err != nil && !errors.Is(err, unix.ENOENT) {
-				delErr = err
-				break
+			if err := unix.Unlinkat(curFD, ename, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+				return err
 			}
 		}
-		_ = f.Close()
-		if delErr != nil {
-			return delErr
-		}
-		if rerr != nil && !errors.Is(rerr, io.EOF) {
-			return rerr
+
+		if len(childDirs) > 0 {
+			stack[top].pendingChildren = childDirs
+			continue
 		}
 		if processed == 0 {
-			break
+			frame := stack[top]
+			stack = stack[:top]
+			if frame.fd >= 0 {
+				_ = unix.Close(frame.fd)
+			}
+			rmParentFD := parentFD
+			if len(stack) > 0 {
+				rmParentFD, err = ensureRemoveDirFD(parentFD, stack, len(stack)-1, expectedDev)
+				if err != nil {
+					return err
+				}
+			}
+			if err := unix.Unlinkat(rmParentFD, frame.name, unix.AT_REMOVEDIR); err != nil {
+				return err
+			}
 		}
 	}
-	return unix.Unlinkat(parentFD, name, unix.AT_REMOVEDIR)
+	return nil
 }
 
 func orDash(s string) string {

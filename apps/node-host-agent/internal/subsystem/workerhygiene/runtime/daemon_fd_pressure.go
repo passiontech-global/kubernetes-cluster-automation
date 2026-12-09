@@ -59,6 +59,7 @@ type DaemonFDPressureCheck struct {
 	d              *wdeps.Deps
 	fdHighStreak   int
 	fdLatched      bool
+	fdRehydrated   bool
 	metaBloatSince time.Time
 }
 
@@ -94,29 +95,39 @@ func (c *DaemonFDPressureCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 
 	now := c.d.Cfg.Seams.Host.Clock.Now()
+	metaBytes, metaLatSec, metaLatched := c.evaluateMetaDB(ctx, now)
 	worst, scanOK := c.scanWorstDaemonFD(e)
-	if scanOK && worst.daemon != "" {
-		switch {
-		case worst.ratio >= daemonFDEnterRatio:
-			c.fdHighStreak++
-			if c.fdHighStreak >= daemonFDConfirmTicks {
+	if scanOK {
+		rehydrating := !c.fdRehydrated
+		c.fdRehydrated = true
+		if worst.daemon != "" {
+			// Rehydrate RAM hysteresis once on cold start from the persisted
+			// state-daemon-fd-pressure latch only when meta.db did not alone hold
+			// that shared latch, so a meta.db-only latch cannot arm FD hysteresis
+			// in the [75%, 85%) band.
+			if rehydrating && !metaLatched && !c.fdLatched && c.d.State.Exists(latchdefs.LatchDaemonFDPressure) {
 				c.fdLatched = true
 			}
-		case worst.ratio < daemonFDClearRatio:
+			switch {
+			case worst.ratio >= daemonFDEnterRatio:
+				c.fdHighStreak++
+				if c.fdHighStreak >= daemonFDConfirmTicks {
+					c.fdLatched = true
+				}
+			case worst.ratio < daemonFDClearRatio:
+				c.fdHighStreak = 0
+				c.fdLatched = false
+			default:
+				// Between 75% and 85%: require 3 consecutive >=85% ticks to enter,
+				// but hold an already-armed latch until utilization drops <75%.
+				c.fdHighStreak = 0
+			}
+		} else {
+			// No watched daemons found on this scan — clear FD pressure.
 			c.fdHighStreak = 0
 			c.fdLatched = false
-		default:
-			// Between 75% and 85%: require 3 consecutive >=85% ticks to enter,
-			// but hold an already-armed latch until utilization drops <75%.
-			c.fdHighStreak = 0
 		}
-	} else if scanOK {
-		// No watched daemons found on this scan — clear FD pressure.
-		c.fdHighStreak = 0
-		c.fdLatched = false
 	}
-
-	metaBytes, metaLatSec, metaLatched := c.evaluateMetaDB(ctx, now)
 
 	if c.fdLatched || metaLatched {
 		var parts []string

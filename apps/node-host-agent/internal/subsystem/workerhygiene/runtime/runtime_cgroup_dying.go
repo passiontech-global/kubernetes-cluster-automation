@@ -142,13 +142,18 @@ func (c *CgroupDyingCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 // turns the cycle into a failure, and the budget was already
 // spent (rate_spend parity).
 func (c *CgroupDyingCheck) reclaim(ctx context.Context, root string, dying int64) {
+	anyOK := false
 	p := filepath.Join(c.d.Cfg.ProcRoot, "sys", "vm", "drop_caches")
 	if err := c.d.WriteSysctl(ctx, p, "2\n"); err != nil {
 		if err2 := c.d.WriteSysctl(ctx, p, "1\n"); err2 != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: cgroup-dying-leak drop_caches writes failed: %v / %v",
 				err, err2))
+		} else {
+			anyOK = true
 		}
+	} else {
+		anyOK = true
 	}
 	for _, rec := range []string{
 		filepath.Join(root, "memory.reclaim"),
@@ -158,6 +163,8 @@ func (c *CgroupDyingCheck) reclaim(ctx context.Context, root string, dying int64
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: cgroup-dying-leak memory.reclaim write %s failed: %v",
 				rec, err))
+		} else {
+			anyOK = true
 		}
 	}
 	// targeted-memory-reclaim: targeted reclaim on the first-level kubepods.slice
@@ -184,11 +191,15 @@ func (c *CgroupDyingCheck) reclaim(ctx context.Context, root string, dying int64
 					rec, err))
 				continue
 			}
+			anyOK = true
 			c.d.State.AppendLog(fmt.Sprintf(
 				"ACTION: cgroup-dying-leak targeted memory.reclaim %s - child nr_dying_descendants=%d",
 				e.Name(), childDying))
 			c.d.Actions.WithLabelValues(wdeps.CheckCgroupDying, "reclaim_child").Inc()
 		}
+	}
+	if !anyOK {
+		return
 	}
 	c.d.State.AppendLog(fmt.Sprintf(
 		"ACTION: cgroup-dying-leak reclaim - nr_dying_descendants=%d, wrote drop_caches + memory.reclaim",

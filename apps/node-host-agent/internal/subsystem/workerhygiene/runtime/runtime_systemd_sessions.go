@@ -100,7 +100,7 @@ func (c *SystemdSessionCheck) scanSessions() (total int, stale []string, err err
 	}
 	now := c.d.Cfg.Seams.Host.Clock.Now()
 	for _, en := range ents {
-		if en.IsDir() || strings.HasSuffix(en.Name(), ".ref") {
+		if !en.Type().IsRegular() || strings.HasSuffix(en.Name(), ".ref") {
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(dir, en.Name()))
@@ -271,7 +271,7 @@ func (c *SystemdSessionCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			break
 		}
 		attempted++
-		if _, err := hx.Exec(ctx, hostexec.NSAll, "loginctl", "terminate-session", id); err != nil {
+		if _, err := hx.Exec(ctx, hostexec.NSAll, "loginctl", "terminate-session", "--", id); err != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: systemd-session-hygiene terminate-session %s failed: %v",
 				id, err))

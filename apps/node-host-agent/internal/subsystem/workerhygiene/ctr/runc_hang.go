@@ -94,6 +94,7 @@ var (
 	runcValueFlags = map[string]bool{
 		"--root": true, "--log": true, "--log-format": true,
 		"--criu": true, "-r": true, "-l": true,
+		"--cgroup-manager": true, "-f": true, "--config": true,
 	}
 )
 

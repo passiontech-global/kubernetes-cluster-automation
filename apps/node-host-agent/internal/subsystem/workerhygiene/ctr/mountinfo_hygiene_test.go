@@ -171,7 +171,7 @@ func TestMountinfoTaskRootfsOrphanConfirmedThenReaped(t *testing.T) {
 
 	e.Now = e.Now.Add(21 * time.Minute) // 31m total
 	miCycle(e)
-	if !e.SDRan("umount -l " + mount) {
+	if !e.SDRan("umount -l -- " + mount) {
 		t.Fatalf("no lazy umount of the orphan rootfs; sdcmds=%v", e.SDCmds)
 	}
 	if _, err := os.Stat(filepath.Join(e.StateDir, "mi-task-seen-"+id)); !os.IsNotExist(err) {
@@ -277,7 +277,7 @@ func TestMountinfoPodVolumeOrphanReaped(t *testing.T) {
 	}
 	e.Now = e.Now.Add(31 * time.Minute)
 	miCycle(e) // confirmed past 30m → umount + prune marker
-	if !e.SDRan("umount -l " + mount) {
+	if !e.SDRan("umount -l -- " + mount) {
 		t.Fatalf("no umount of the orphan pod volume; sdcmds=%v", e.SDCmds)
 	}
 	if _, err := os.Stat(filepath.Join(e.StateDir, "mi-vol-seen-"+uid)); !os.IsNotExist(err) {
@@ -461,7 +461,7 @@ func TestMountinfoEscapedMountPoints(t *testing.T) {
 	}
 	e.Now = e.Now.Add(31 * time.Minute)
 	miCycle(e)
-	if !e.SDRan("umount -l " + vol) {
+	if !e.SDRan("umount -l -- " + vol) {
 		t.Fatalf("escaped mount point not decoded for the reaper; sdcmds=%v", e.SDCmds)
 	}
 }
@@ -562,7 +562,7 @@ func TestMountinfoPodVolumeMultiVolumeAllReapedAfterConfirm(t *testing.T) {
 	}
 	e.Now = e.Now.Add(31 * time.Minute)
 	miCycle(e)
-	if !e.SDRan("umount -l "+vol1) || !e.SDRan("umount -l "+vol2) {
+	if !e.SDRan("umount -l -- "+vol1) || !e.SDRan("umount -l -- "+vol2) {
 		t.Fatalf("both volumes should be unmounted after confirm; sdcmds=%v", e.SDCmds)
 	}
 	if _, err := os.Stat(filepath.Join(e.StateDir, "mi-vol-seen-"+uid)); !os.IsNotExist(err) {
@@ -833,7 +833,7 @@ func TestMountinfoTaskRootfsRAMFallbackMarkerConfirmsAndReaps(t *testing.T) {
 
 	e.Now = e.Now.Add(16 * time.Minute) // 31m total since first sighting
 	miCycle(e)
-	if !e.SDRan("umount -l " + mount) {
+	if !e.SDRan("umount -l -- " + mount) {
 		t.Fatalf("RAM-fallback mi-task-seen marker did not confirm and reap; sdcmds=%v", e.SDCmds)
 	}
 }

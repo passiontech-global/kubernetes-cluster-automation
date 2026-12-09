@@ -250,17 +250,13 @@ func (c *CSIGlobalMountCheck) openFDGlobalMountSet(e *wdeps.CycleEnv, targets []
 	if len(targets) == 0 {
 		return nil, false
 	}
-	pids, pidsOK := c.d.CyclePIDs(e)
+	pids, pidsOK := c.d.FreshPIDs(e)
 	if !pidsOK {
 		return nil, true
 	}
-	fdSnap := c.d.CycleProcFDs(e)
+	fdSnap := c.d.FreshProcFDs(e)
 	if !fdSnap.OK {
 		return nil, true
-	}
-	var stats map[int]procfs.Stat
-	if e != nil && e.StatsOnce != nil {
-		stats = e.StatsOnce()
 	}
 	pinned := make(map[string]int, len(targets))
 	inconclusive := fdSnap.NonGone
@@ -272,13 +268,7 @@ func (c *CSIGlobalMountCheck) openFDGlobalMountSet(e *wdeps.CycleEnv, targets []
 		if pid <= 1 {
 			continue
 		}
-		var st procfs.Stat
-		var sok bool
-		if stats != nil {
-			st, sok = stats[pid]
-		} else {
-			st, sok = c.d.Proc.Stat(pid)
-		}
+		st, sok := c.d.Proc.Stat(pid)
 		if sok && len(st.Fields) > 0 && (st.Fields[0] == "Z" || st.Fields[0] == "X" || st.Fields[0] == "x") {
 			continue
 		}

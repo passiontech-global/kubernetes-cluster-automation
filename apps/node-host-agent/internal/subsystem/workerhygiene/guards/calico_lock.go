@@ -134,6 +134,8 @@ func (c *CalicoCheck) tryRestartCalicoPod(ctx context.Context, e *wdeps.CycleEnv
 		return false
 	}
 
+	c.d.StampPodHealed(ctx, felix.Namespace, felix.Name)
+
 	deleteOpts := kubeutil.UIDDeleteOptions(felix.UID, "")
 	grace := calicoRestartGraceSeconds
 	deleteOpts.GracePeriodSeconds = &grace
@@ -149,7 +151,6 @@ func (c *CalicoCheck) tryRestartCalicoPod(ctx context.Context, e *wdeps.CycleEnv
 	// conflicts never burn this node's local restart budget.
 	c.d.State.RateSpend("last-calico-restart")
 	c.recordBreakerEpoch(now)
-	c.d.StampPodHealed(ctx, felix.Namespace, felix.Name)
 
 	c.d.State.AppendLog(fmt.Sprintf(
 		"ACTION: calico-hygiene deleted pod %s/%s - %s",

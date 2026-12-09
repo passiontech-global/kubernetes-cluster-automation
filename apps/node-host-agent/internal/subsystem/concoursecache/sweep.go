@@ -128,7 +128,7 @@ func (p *Pruner) Sweep(ctx context.Context, openebsRoot string) error {
 		for b, v := range bucketTotals {
 			p.sharedCacheBucketBytes.WithLabelValues(b).Set(float64(v))
 		}
-		p.markSlowScan(now)
+		p.markSlowScanIfUnchanged(now, genBefore)
 	}
 	p.setTrashBytesIfUnchanged(trashIndicatorTotal, genBefore)
 
@@ -178,6 +178,15 @@ func (p *Pruner) shouldRunSlowScanWith(cfg Config, now time.Time, pressure float
 	p.slowScanMu.Lock()
 	defer p.slowScanMu.Unlock()
 	return p.lastSlowScan.IsZero() || now.Sub(p.lastSlowScan) >= cfg.SlowScanInterval
+}
+
+func (p *Pruner) markSlowScanIfUnchanged(now time.Time, genBefore uint64) {
+	p.trashGaugeMu.Lock()
+	defer p.trashGaugeMu.Unlock()
+	if p.trashGen.Load() != genBefore {
+		return
+	}
+	p.markSlowScan(now)
 }
 
 func (p *Pruner) markSlowScan(now time.Time) {

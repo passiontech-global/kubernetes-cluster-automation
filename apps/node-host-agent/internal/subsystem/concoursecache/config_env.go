@@ -48,16 +48,16 @@ func defaultGlobalLowBytes(highGiB int) int64 {
 		return ccGlobalLow
 	}
 	if highGiB > 10 {
-		return int64(highGiB-10) << 30
+		return shiftBytesClamped(int64(highGiB-10), 30)
 	}
-	return max(1<<30, int64(highGiB/2)<<30)
+	return max(1<<30, shiftBytesClamped(int64(highGiB/2), 30))
 }
 
 func defaultCasPkgsLowBytes(highGiB int) int64 {
 	if highGiB == defaultCasPkgsCapGiB {
 		return ccCasPkgsLow
 	}
-	high := int64(highGiB) << 30
+	high := shiftBytesClamped(int64(highGiB), 30)
 	low := max(1, (high/3)*2)
 	if low >= high {
 		return halfMark(high)
@@ -75,37 +75,32 @@ func defaultCasPkgsLowBytes(highGiB int) int64 {
 // (NODE_HOST_AGENT_CONCOURSE_CACHE_CONFIG_PATH) < explicit
 // NODE_HOST_AGENT_CONCOURSE_*_GIB environment overrides.
 func ConfigFromEnv() Knobs {
+	envOverrideGiB := func(key string) (int, bool) {
+		if !envx.IsSet(key) {
+			return 0, false
+		}
+		if v := positiveEnvInt(key, 0); v > 0 {
+			return v, true
+		}
+		return 0, false
+	}
 	var env envPolicyOverrides
-	if envx.IsSet(envnames.EnvConcourseCacheGlobalCapGiB) {
-		if v := envx.Int(envnames.EnvConcourseCacheGlobalCapGiB, 0); v > 0 {
-			env.hasGlobalHigh = true
-			env.globalHighGiB = v
-		}
+	if v, ok := envOverrideGiB(envnames.EnvConcourseCacheGlobalCapGiB); ok {
+		env.hasGlobalHigh = true
+		env.globalHighGiB = v
 	}
-	if envx.IsSet(envnames.EnvConcourseCacheGlobalLowGiB) {
-		if v := envx.Int(envnames.EnvConcourseCacheGlobalLowGiB, 0); v > 0 {
-			env.hasGlobalLow = true
-			env.globalLowGiB = v
-		}
+	if v, ok := envOverrideGiB(envnames.EnvConcourseCacheGlobalLowGiB); ok {
+		env.hasGlobalLow = true
+		env.globalLowGiB = v
 	}
-	if envx.IsSet(envnames.EnvConcourseGoBuildCapGiB) {
-		if v := envx.Int(envnames.EnvConcourseGoBuildCapGiB, 0); v > 0 {
-			env.hasGoBuild = true
-			env.goBuildCapGiB = v
-		}
+	if v, ok := envOverrideGiB(envnames.EnvConcourseGoBuildCapGiB); ok {
+		env.hasGoBuild = true
+		env.goBuildCapGiB = v
 	}
-	if envx.IsSet(envnames.EnvConcourseCasPkgsCapGiB) {
-		if v := envx.Int(envnames.EnvConcourseCasPkgsCapGiB, 0); v > 0 {
-			env.hasCasPkgs = true
-			env.casPkgsCapGiB = v
-		}
+	if v, ok := envOverrideGiB(envnames.EnvConcourseCasPkgsCapGiB); ok {
+		env.hasCasPkgs = true
+		env.casPkgsCapGiB = v
 	}
-
-	// Still invoke positiveEnvInt on the default path so invalid env
-	// logs/parsing stay identical.
-	_ = positiveEnvInt(envnames.EnvConcourseCacheGlobalCapGiB, defaultGlobalCapGiB)
-	_ = positiveEnvInt(envnames.EnvConcourseGoBuildCapGiB, defaultGoBuildCapGiB)
-	_ = positiveEnvInt(envnames.EnvConcourseCasPkgsCapGiB, defaultCasPkgsCapGiB)
 
 	configPath := strings.TrimSpace(envx.String(envnames.EnvConcourseCacheConfigPath, ""))
 	baseCfg := applyPolicy(Config{ConfigPath: configPath}, nil, env)

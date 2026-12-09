@@ -98,6 +98,30 @@ func TestRuncCmdlineQualifiesGlobalFlags(t *testing.T) {
 			want:    true,
 		},
 		{
+			name:    "crun lifecycle with --cgroup-manager",
+			comm:    "crun",
+			cmdline: "crun\x00--root\x00/run/crun\x00--cgroup-manager\x00systemd\x00delete\x00abc123\x00",
+			want:    true,
+		},
+		{
+			name:    "crun lifecycle with -f config",
+			comm:    "crun",
+			cmdline: "crun\x00-f\x00/etc/crun.json\x00create\x00abc123\x00",
+			want:    true,
+		},
+		{
+			name:    "crun exec with --config is not lifecycle",
+			comm:    "crun",
+			cmdline: "crun\x00--config\x00/etc/crun.json\x00exec\x00abc123\x00sh\x00",
+			want:    false,
+		},
+		{
+			name:    "crun run with --cgroup-manager is not lifecycle",
+			comm:    "crun",
+			cmdline: "crun\x00--cgroup-manager\x00systemd\x00run\x00abc123\x00",
+			want:    false,
+		},
+		{
 			name:    "bracket comm shortcut wins over an exec argv",
 			comm:    "runc:[2:INIT]",
 			cmdline: "runc\x00exec\x00abc123\x00sh\x00",

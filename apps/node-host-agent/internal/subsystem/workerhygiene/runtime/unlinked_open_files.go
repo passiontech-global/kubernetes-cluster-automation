@@ -94,7 +94,7 @@ func (c *UnlinkedOpenFilesCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// once per BloatScanInterval while over the watermark; the last
 	// exported series values persist meanwhile.
 	now := c.d.Cfg.Seams.Host.Clock.Now()
-	if now.Sub(c.lastScan) < c.d.Cfg.Disk.BloatScanInterval {
+	if age := now.Sub(c.lastScan); !c.lastScan.IsZero() && age >= 0 && age < c.d.Cfg.Disk.BloatScanInterval {
 		c.d.CycleResult(wdeps.CheckUnlinkedOpenFiles, "ok")
 		return
 	}

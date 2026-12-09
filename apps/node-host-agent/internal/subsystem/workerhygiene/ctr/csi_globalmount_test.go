@@ -163,7 +163,7 @@ func TestCSIGlobalMountDetectConfirmAndOptInUnmount(t *testing.T) {
 		// Close the FD -> umount -l fires and latch clears.
 		_ = os.Remove(filepath.Join(fdDir, "3"))
 		chk.Run(context.Background(), ce)
-		if !e.SDRan("umount -l " + gmPath) {
+		if !e.SDRan("umount -l -- " + gmPath) {
 			t.Fatalf("expected umount -l %s, sdcmds=%v", gmPath, e.SDCmds)
 		}
 		if e.H.State.Exists(latchdefs.LatchCSIStaleGlobalMount) {
@@ -256,7 +256,7 @@ func TestCSIGlobalMountDetectConfirmAndOptInUnmount(t *testing.T) {
 
 				_ = os.Remove(targetFile)
 				chk.Run(context.Background(), ce)
-				if !e.SDRan("umount -l " + gmPath) {
+				if !e.SDRan("umount -l -- " + gmPath) {
 					t.Fatalf("%s: expected umount -l %s after reference released, sdcmds=%v", kind, gmPath, e.SDCmds)
 				}
 			})
@@ -539,6 +539,83 @@ func TestCSIGlobalMountDStateMapsFIFOAndNilHostExec(t *testing.T) {
 		chk.Run(context.Background(), ce)
 		if !strings.Contains(e.LogLines(t), "no hostexec runner") {
 			t.Fatalf("expected no hostexec runner log:\n%s", e.LogLines(t))
+		}
+	})
+}
+
+func TestCSIGlobalMountFreshVerifyBeforeLazyUmount(t *testing.T) {
+	t.Run("fresh_mountinfo_empty_fails_closed", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.Ctr.CSIGlobalMountUnmountEnabled = true
+		kubeletRoot := filepath.Dir(e.H.Cfg.PodsDir)
+		gmPath := filepath.Join(kubeletRoot, "plugins", "kubernetes.io", "csi", "ebs.csi.aws.com", "volhash-empty", "globalmount")
+
+		// Seed empty MountinfoFile on disk while CycleEnv supplies cached entries.
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "")
+		cachedMI := "200 1 259:1 / " + gmPath + " rw - ext4 /dev/nvme1n1 rw\n"
+		ce := &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			MountinfoOnce: func() ([]byte, error) {
+				return []byte(cachedMI), nil
+			},
+		}
+
+		var cmds [][]string
+		e.H.Cfg.Seams.Host.HostExecFn = func(_ context.Context, _ time.Duration, name string, args ...string) (string, error) {
+			cmds = append(cmds, append([]string{name}, args...))
+			return "", nil
+		}
+
+		chk := e.H.Check(wdeps.CheckCSIGlobalMount)
+		chk.Run(context.Background(), ce)
+		chk.Run(context.Background(), ce)
+		e.Now = e.Now.Add(31 * time.Minute)
+		chk.Run(context.Background(), ce)
+
+		if len(cmds) != 0 {
+			t.Fatalf("expected fail-closed 0 umount commands when fresh mountinfo is empty, got %v", cmds)
+		}
+	})
+
+	t.Run("fresh_proc_fd_opened_after_pids_cache_aborts_umount", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.Ctr.CSIGlobalMountUnmountEnabled = true
+		kubeletRoot := filepath.Dir(e.H.Cfg.PodsDir)
+		gmPath := filepath.Join(kubeletRoot, "plugins", "kubernetes.io", "csi", "ebs.csi.aws.com", "volhash-fd", "globalmount")
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile,
+			"200 1 259:1 / "+gmPath+" rw - ext4 /dev/nvme1n1 rw\n")
+
+		// Real proc FD symlink on disk referencing gmPath, hidden behind stale PidsOnce cache!
+		fdDir := filepath.Join(e.ProcDir, "7777", "fd")
+		if err := os.MkdirAll(fdDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(gmPath, "data"), filepath.Join(fdDir, "0")); err != nil {
+			t.Fatal(err)
+		}
+
+		var cmds [][]string
+		e.H.Cfg.Seams.Host.HostExecFn = func(_ context.Context, _ time.Duration, name string, args ...string) (string, error) {
+			cmds = append(cmds, append([]string{name}, args...))
+			return "", nil
+		}
+
+		ce := &wdeps.CycleEnv{
+			WorkerActive:  true,
+			APIOK:         true,
+			MemoPodCgroup: true,
+			PidsOnce:      func() []int { return nil },
+			PidsOK:        func() bool { return true },
+		}
+		chk := e.H.Check(wdeps.CheckCSIGlobalMount)
+		chk.Run(context.Background(), ce)
+		chk.Run(context.Background(), ce)
+		e.Now = e.Now.Add(31 * time.Minute)
+		chk.Run(context.Background(), ce)
+
+		if len(cmds) != 0 {
+			t.Fatalf("expected fresh /proc/*/fd recheck to abort umount, got %v", cmds)
 		}
 	})
 }

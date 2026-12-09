@@ -9,8 +9,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -30,13 +32,23 @@ func snapshotProbePIDs(fs procfs.FS) map[int]leakedPID {
 	if err != nil {
 		return nil
 	}
+	selfPID := os.Getpid()
 	out := make(map[int]leakedPID)
 	for _, pid := range pids {
 		st, ok := fs.Stat(pid)
-		if !ok {
+		if !ok || len(st.Fields) < 2 {
 			continue
 		}
 		if st.Comm != "stat" && st.Comm != "nsenter" {
+			continue
+		}
+		ppid, perr := strconv.Atoi(st.Fields[1])
+		if perr != nil {
+			continue
+		}
+		// Match only children of this agent process or D-state stat children
+		// reparented to PID 1 after ErrWaitDelay killed nsenter.
+		if ppid != selfPID && !(ppid == 1 && st.Fields[0] == "D") {
 			continue
 		}
 		out[pid] = leakedPID{pid: pid, comm: st.Comm, start: procfs.StatStartTime(st)}

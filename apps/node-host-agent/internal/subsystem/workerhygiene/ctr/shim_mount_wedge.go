@@ -378,7 +378,7 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 			}
 			continue
 		}
-		minAge := time.Duration(max(need-2, 0)) * c.d.Cfg.Interval
+		minAge := time.Duration(max(need-1, 1))*c.d.Cfg.Interval - c.d.Cfg.Interval/4
 		_, confirmed := c.d.State.ConfirmMarker(shimWedgeMarkerPrefix+inc.mountKey, minAge)
 		confirmedMount[inc.mountKey] = confirmed
 		if confirmed {

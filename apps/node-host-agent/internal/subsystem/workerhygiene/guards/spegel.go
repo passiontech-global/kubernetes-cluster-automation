@@ -58,7 +58,7 @@ func (c *SpegelCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			!spegelPodRe.MatchString(p.Name) ||
 			p.DeletionTimestamp != nil ||
 			p.Status.Phase != corev1.PodRunning ||
-			c.d.Cfg.Seams.Host.Clock.Now().Sub(p.CreationTimestamp.Time) < spegelMinPodAge {
+			c.d.Cfg.Seams.Host.Clock.Now().Sub(spegelContainerStartTime(p)) < spegelMinPodAge {
 			continue
 		}
 		sp = p
@@ -74,13 +74,13 @@ func (c *SpegelCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 	// spegel-stale-socket-guard stale socket inode: the pod can read Ready while its
 	// bind-mounted /run/k0s/containerd.sock points at a dead inode —
-	// k0sworker/containerd restarted AFTER the pod started, so the
+	// k0sworker/containerd restarted AFTER the container started, so the
 	// mirror serves a socket that no longer exists. ModTime newer
-	// than pod creation + margin is the proof; a missing/unreadable
+	// than container StartedAt + margin is the proof; a missing/unreadable
 	// socket is inconclusive and skips (pod-mode agents without a
 	// host /run view land here too).
 	if spegelSocketStale(c.d.Cfg.Seams.Host.StatFn,
-		spegelSockPath(c.d.Cfg.CtrSocket), sp.CreationTimestamp.Time) {
+		spegelSockPath(c.d.Cfg.CtrSocket), spegelContainerStartTime(sp)) {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: spegel-mirror %s/%s holds stale containerd.sock inode (socket recreated after pod start)",
 			sp.Namespace, sp.Name))
@@ -190,6 +190,30 @@ func spegelSockPath(ctrSocket string) string {
 		return spegelContainerdSock
 	}
 	return ctrSocket
+}
+
+// spegelContainerStartTime returns the earliest running container StartedAt
+// (the instant the container opened its bind-mounted containerd.sock),
+// falling back to Status.StartTime and then CreationTimestamp when container
+// statuses are absent (such as minimal test fixtures).
+func spegelContainerStartTime(sp *corev1.Pod) time.Time {
+	var earliest time.Time
+	for i := range sp.Status.ContainerStatuses {
+		cs := &sp.Status.ContainerStatuses[i]
+		if cs.State.Running != nil && !cs.State.Running.StartedAt.IsZero() {
+			t := cs.State.Running.StartedAt.Time
+			if earliest.IsZero() || t.Before(earliest) {
+				earliest = t
+			}
+		}
+	}
+	if !earliest.IsZero() {
+		return earliest
+	}
+	if sp.Status.StartTime != nil && !sp.Status.StartTime.IsZero() {
+		return sp.Status.StartTime.Time
+	}
+	return sp.CreationTimestamp.Time
 }
 
 // spegelSocketStale reports whether the host's containerd socket was

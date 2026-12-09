@@ -26,11 +26,11 @@ func (c *NetworkMountHungCheck) staleMountUmountEnabled() bool {
 }
 
 func (c *NetworkMountHungCheck) scanPinnedStaleMounts(e *wdeps.CycleEnv, mounts map[string]bool) (map[string]int, bool) {
-	fdSnap := c.d.CycleProcFDs(e)
+	fdSnap := c.d.FreshProcFDs(e)
 	if !fdSnap.OK || fdSnap.NonGone {
 		return nil, true
 	}
-	pids, pidsOK := c.d.CyclePIDs(e)
+	pids, pidsOK := c.d.FreshPIDs(e)
 	if !pidsOK {
 		return nil, true
 	}
@@ -141,6 +141,19 @@ func (c *NetworkMountHungCheck) tryUmountOrphanStaleMounts(
 		return confirmed
 	}
 
+	freshEntries, ferr := c.d.FreshMountinfoEntries()
+	if ferr != nil {
+		c.d.State.SuspectLog(wdeps.CheckNetworkMountHung+"-stale-freshmountinfo",
+			fmt.Sprintf("suspect: network-mount-stale fresh mountinfo read %s failed before umount: %v — fail closed",
+				c.d.Cfg.MountinfoFile, ferr),
+			mountHungSuspectGap)
+		return confirmed
+	}
+	freshMounts := make(map[string]bool)
+	for _, t := range parseNetworkMounts(freshEntries) {
+		freshMounts[t.Mountpoint] = true
+	}
+
 	c.d.State.PruneExpiredBudgets(staleMountUmountCooldownPrefix, staleMountUmountCooldown)
 
 	remaining := make([]wdeps.NetworkMountStaleEntry, 0, len(confirmed))
@@ -148,6 +161,10 @@ func (c *NetworkMountHungCheck) tryUmountOrphanStaleMounts(
 	for _, m := range confirmed {
 		if unmounted >= staleMountUmountMaxPerCycle || !orphanMounts[m.Mountpoint] {
 			remaining = append(remaining, m)
+			continue
+		}
+		if !freshMounts[m.Mountpoint] {
+			// Disappeared or remounted as non-network FS mid-cycle — skip umount.
 			continue
 		}
 		if holderPID, pinned := pinnedByFD[m.Mountpoint]; pinned {

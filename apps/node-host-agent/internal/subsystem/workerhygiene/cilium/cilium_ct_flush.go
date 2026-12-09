@@ -195,22 +195,25 @@ func (c *CiliumCTFlushCheck) clearAnnotation(ctx context.Context, rawVal string)
 	if c.hasForbiddenVal(rawVal) {
 		return
 	}
-	patch, err := json.Marshal(map[string]any{
-		"metadata": map[string]any{
-			"annotations": map[string]any{
-				nodecond.AnnoCiliumCTFlushUntil: nil,
-			},
-		},
+	escapedKey := strings.NewReplacer("~", "~0", "/", "~1").Replace(nodecond.AnnoCiliumCTFlushUntil)
+	patch, err := json.Marshal([]map[string]any{
+		{"op": "test", "path": "/metadata/annotations/" + escapedKey, "value": rawVal},
+		{"op": "remove", "path": "/metadata/annotations/" + escapedKey},
 	})
 	if err != nil {
 		return
 	}
 	if _, err := c.d.Cfg.Client.CoreV1().Nodes().Patch(ctx, c.d.Cfg.NodeName,
-		types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+		types.JSONPatchType, patch, metav1.PatchOptions{}); err != nil {
 		if apierrors.IsForbidden(err) {
 			c.recordForbiddenVal(rawVal)
 			ctFlushLogger().Warn("cilium-ct-flush: annotation clear forbidden (RBAC) — awaiting controller GC",
 				"node", c.d.Cfg.NodeName, "value", rawVal, "error", err)
+			return
+		}
+		if apierrors.IsConflict(err) || apierrors.IsInvalid(err) {
+			ctFlushLogger().Info("cilium-ct-flush: annotation changed concurrently — preserving newer stamp",
+				"node", c.d.Cfg.NodeName, "observed", rawVal)
 			return
 		}
 		ctFlushLogger().Warn("cilium-ct-flush: failed to clear annotation",

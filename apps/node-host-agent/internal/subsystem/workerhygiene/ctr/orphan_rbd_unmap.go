@@ -169,8 +169,8 @@ func (c *OrphanRBDUnmapCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 
-	// Invariant 3: Zero open FDs referencing /dev/rbd<id> across /proc/*/fd (fail-closed).
-	fdSnap := c.d.CycleProcFDs(e)
+	// Invariant 3: Zero open FDs referencing /dev/rbd<id> across /proc/*/fd (fail-closed, uncached).
+	fdSnap := c.d.FreshProcFDs(e)
 	if !fdSnap.OK || fdSnap.NonGone {
 		c.d.State.SuspectLog(wdeps.CheckOrphanRBDUnmap+"-fdscan",
 			fmt.Sprintf("suspect: %s /proc/*/fd scan incomplete — fail closed, unmap aborted",
@@ -188,10 +188,40 @@ func (c *OrphanRBDUnmapCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 
+	// Re-verify uncached mountinfo + podsDir immediately before rbd unmap (fail closed on error or 0-entry mountinfo).
+	freshMI, _, ferr := c.d.FreshMountinfoRaw()
+	if ferr != nil {
+		c.d.State.SuspectLog(wdeps.CheckOrphanRBDUnmap+"-freshmountinfo",
+			fmt.Sprintf("suspect: %s fresh mountinfo read %s failed before unmap: %v — fail closed",
+				wdeps.CheckOrphanRBDUnmap, c.d.Cfg.MountinfoFile, ferr),
+			orphanRBDLogCadence)
+		c.d.CycleResult(wdeps.CheckOrphanRBDUnmap, "abort")
+		return
+	}
+	freshReferenced, freshRefOK := procfs.CollectReferencedRBDDevicesFromBytes(
+		c.d.Cfg.Ctr.SysRBDDevicesDir, freshMI, c.d.Cfg.PodsDir, candidates)
+	if !freshRefOK {
+		c.d.State.SuspectLog(wdeps.CheckOrphanRBDUnmap+"-freshpodsdir",
+			fmt.Sprintf("suspect: %s fresh pod/mountinfo scan failed — fail closed, unmap aborted",
+				wdeps.CheckOrphanRBDUnmap),
+			orphanRBDLogCadence)
+		c.d.CycleResult(wdeps.CheckOrphanRBDUnmap, "abort")
+		return
+	}
+
 	unmapped := 0
 	for _, id := range candidates {
 		if unmapped >= orphanRBDMaxUnmapsPerCycle {
 			break
+		}
+		if freshReferenced[id] {
+			c.d.State.SuspectLog(wdeps.CheckOrphanRBDUnmap+"-freshref-"+id,
+				fmt.Sprintf("suspect: %s skip /dev/rbd%s — became referenced in fresh mountinfo/pods",
+					wdeps.CheckOrphanRBDUnmap, id),
+				orphanRBDLogCadence)
+			delete(c.streak, id)
+			c.d.State.ClearBudget(orphanRBDMarkerPrefix + id)
+			continue
 		}
 		cdKey := orphanRBDCooldownPrefix + id
 		if !c.d.State.RateOK(cdKey, orphanRBDUnmapCooldown) {

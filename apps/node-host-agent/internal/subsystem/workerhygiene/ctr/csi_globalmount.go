@@ -231,11 +231,46 @@ func (c *CSIGlobalMountCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 
+	freshEntries, ferr := c.d.FreshMountinfoEntries()
+	if ferr != nil {
+		c.d.State.SuspectLog(wdeps.CheckCSIGlobalMount+"-freshmountinfo",
+			fmt.Sprintf("suspect: %s fresh mountinfo read %s failed before umount: %v — fail closed",
+				wdeps.CheckCSIGlobalMount, c.d.Cfg.MountinfoFile, ferr),
+			csiGlobalMountLogCadence)
+		c.d.CycleResult(wdeps.CheckCSIGlobalMount, "abort")
+		return
+	}
+	freshGMs, freshSubs := collectCSIMounts(freshEntries, hostCSIRoot, hostPodsDir)
+	freshGMSet := make(map[string]bool, len(freshGMs))
+	for _, fgm := range freshGMs {
+		freshGMSet[fgm.mount] = true
+	}
+
 	remaining := len(confirmed)
 	unmounted := 0
 	for _, gm := range confirmed {
 		if unmounted >= csiGlobalMountMaxUmountCycle {
 			break
+		}
+		if !freshGMSet[gm.mount] {
+			remaining--
+			c.d.State.ClearBudget(csiGlobalMountMarkerPrefix + gm.key)
+			continue
+		}
+		if ref, rerr := csiMountReferenced(gm, containerCSIRoot, freshSubs, activeInfo); rerr != nil {
+			c.d.State.SuspectLog(wdeps.CheckCSIGlobalMount+"-freshgmmeta-"+gm.key,
+				fmt.Sprintf("suspect: %s fresh inspect %s vol_data failed: %v — skip umount",
+					wdeps.CheckCSIGlobalMount, gm.mount, rerr),
+				csiGlobalMountLogCadence)
+			continue
+		} else if ref {
+			c.d.State.SuspectLog(wdeps.CheckCSIGlobalMount+"-freshref-"+gm.key,
+				fmt.Sprintf("suspect: %s skip umount %s — became referenced in fresh mountinfo",
+					wdeps.CheckCSIGlobalMount, gm.mount),
+				csiGlobalMountLogCadence)
+			remaining--
+			c.d.State.ClearBudget(csiGlobalMountMarkerPrefix + gm.key)
+			continue
 		}
 		if holderPID, pinned := pinnedByFD[gm.mount]; pinned {
 			c.d.State.SuspectLog(wdeps.CheckCSIGlobalMount+"-pinned-"+gm.key,

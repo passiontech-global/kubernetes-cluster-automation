@@ -14,8 +14,12 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
@@ -605,4 +609,101 @@ func TestBuildTaskMapConfigJSONUnreadableMarksIncomplete(t *testing.T) {
 			t.Fatal("BuildTaskMap returned complete=false on benign ENOENT config.json")
 		}
 	})
+}
+
+func TestEmitCheckEventBoundsNameAndNote(t *testing.T) {
+	// L-29: Event Name must stay <= 253 chars and Note <= 1024 bytes (UTF-8 safe).
+	e := fixture(t)
+	ctx := context.Background()
+	longPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      strings.Repeat("a", 250),
+			Namespace: "default",
+			UID:       types.UID("uid-long"),
+		},
+	}
+	longNote := strings.Repeat("é", 600) // 1200 UTF-8 bytes
+	if err := e.D.EmitPodEvent(ctx, longPod, "suffix", "TestReason", longNote); err != nil {
+		t.Fatalf("EmitPodEvent: %v", err)
+	}
+	evs, err := e.CS.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs.Items) != 1 {
+		t.Fatalf("events=%d want 1", len(evs.Items))
+	}
+	ev := evs.Items[0]
+	if len(ev.Name) > 253 {
+		t.Fatalf("event name len=%d > 253 (%q)", len(ev.Name), ev.Name)
+	}
+	if len(ev.Note) > 1024 {
+		t.Fatalf("event note bytes=%d > 1024", len(ev.Note))
+	}
+	if !strings.HasSuffix(ev.Note, "...") {
+		t.Fatalf("expected truncated note suffix, got %q", ev.Note)
+	}
+
+	// Invalid UTF-8 byte right before multi-byte runes must step by actual byte size (1),
+	// never utf8.RuneLen(utf8.RuneError) == 3 which could split the trailing rune mid-sequence.
+	invalidNote := strings.Repeat("a", 1018) + "\xffééé"
+	if err := e.D.EmitPodEvent(ctx, longPod, "suffix2", "TestReason", invalidNote); err != nil {
+		t.Fatalf("EmitPodEvent invalid UTF-8: %v", err)
+	}
+	evs2, err := e.CS.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotNote := evs2.Items[len(evs2.Items)-1].Note
+	if len(gotNote) > 1024 || !strings.HasSuffix(gotNote, "...") {
+		t.Fatalf("unexpected bounded note len=%d note=%q", len(gotNote), gotNote)
+	}
+	// Prefix "aaaa...a" (1018) + "\xff" (1) = 1019 bytes; next "é" (2 bytes) fits at 1021!
+	tail := strings.TrimSuffix(gotNote[1019:], "...")
+	if !utf8.ValidString(tail) {
+		t.Fatalf("truncated tail split multi-byte rune after invalid UTF-8 byte: %q", tail)
+	}
+}
+
+func TestLazyUmountOptionTerminatorAndFreshHelpers(t *testing.T) {
+	// L-28: LazyUmount must include `--` before target.
+	e := fixture(t)
+	e.SDReply.Set("umount", "")
+	if _, err := e.D.LazyUmount(context.Background(), "/mnt/--tricky"); err != nil {
+		t.Fatalf("LazyUmount: %v", err)
+	}
+	if !e.SDRan("umount -l -- /mnt/--tricky") {
+		t.Fatalf("expected -- option terminator in umount argv, cmds=%v", e.SDCmds)
+	}
+
+	// M-29: FreshMountinfoRaw fails closed on 0-entry mountinfo and bypasses MountinfoOnce.
+	wdepstest.WriteFile(t, e.D.Cfg.MountinfoFile, "")
+	if _, _, err := e.D.FreshMountinfoRaw(); err == nil {
+		t.Fatal("expected FreshMountinfoRaw to fail closed on 0-entry mountinfo")
+	}
+	wdepstest.WriteFile(t, e.D.Cfg.MountinfoFile, "10 1 0:1 / / rw - ext4 /dev/sda1 rw\n")
+	if entries, err := e.D.FreshMountinfoEntries(); err != nil || len(entries) != 1 {
+		t.Fatalf("FreshMountinfoEntries = %d, err=%v", len(entries), err)
+	}
+
+	// M-29: FreshProcFDs bypasses CycleEnv.MemoPodCgroup cache.
+	ce := &wdeps.CycleEnv{
+		MemoPodCgroup: true,
+		PidsOnce:      func() []int { return nil },
+		PidsOK:        func() bool { return true },
+	}
+	if snap := e.D.CycleProcFDs(ce); !snap.OK || len(snap.ByPID) != 0 {
+		t.Fatalf("expected empty memoized CycleProcFDs, got %+v", snap)
+	}
+	fdDir := filepath.Join(e.ProcDir, "909", "fd")
+	if err := os.MkdirAll(fdDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/mnt/live", filepath.Join(fdDir, "3")); err != nil {
+		t.Fatal(err)
+	}
+	fresh := e.D.FreshProcFDs(ce)
+	if !fresh.OK || len(fresh.ByPID[909]) != 1 || fresh.ByPID[909][0].Target != "/mnt/live" {
+		t.Fatalf("FreshProcFDs did not bypass CycleEnv cache: %+v", fresh)
+	}
 }

@@ -20,6 +20,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
@@ -348,6 +349,62 @@ func TestCiliumCTFlushAuthorization(t *testing.T) {
 
 		if len(*calls) != 1 || (*calls)[0][8] != "ciliumns999" {
 			t.Fatalf("expected flush for cilium namespace pod container ciliumns999, got %v", *calls)
+		}
+	})
+
+	t.Run("concurrent_stamp_overwrite_preserved_by_json_patch_test", func(t *testing.T) {
+		e, calls := ctFlushSetup(t, "", nil)
+		until1 := e.Now.Add(10 * time.Minute).UTC().Format(time.RFC3339)
+		until2 := e.Now.Add(25 * time.Minute).UTC().Format(time.RFC3339)
+		n, _ := e.CS.CoreV1().Nodes().Get(context.Background(), e.H.Cfg.NodeName, metav1.GetOptions{})
+		n.Annotations[nodecond.AnnoCiliumCTFlushUntil] = until1
+		_, _ = e.CS.CoreV1().Nodes().Update(context.Background(), n, metav1.UpdateOptions{})
+
+		// Simulate a concurrent controller/operator re-stamping AnnoCiliumCTFlushUntil while ctr exec runs.
+		origExec := e.H.Cfg.Seams.Ctr.Exec
+		e.H.Cfg.Seams.Ctr.Exec = func(ctx context.Context, args ...string) error {
+			err := origExec(ctx, args...)
+			cur, gerr := e.CS.CoreV1().Nodes().Get(ctx, e.H.Cfg.NodeName, metav1.GetOptions{})
+			if gerr == nil {
+				cur.Annotations[nodecond.AnnoCiliumCTFlushUntil] = until2
+				_, _ = e.CS.CoreV1().Nodes().Update(ctx, cur, metav1.UpdateOptions{})
+			}
+			return err
+		}
+
+		chk := wdepstest.Check[*cilium.CiliumCTFlushCheck](e.H, wdeps.CheckCiliumCTFlush)
+		chk.Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			Pods:         []corev1.Pod{ciliumAgentPod(e.H.Cfg.NodeName, "containerd://abcdef1234567890")},
+		})
+		if len(*calls) != 1 {
+			t.Fatalf("expected 1 ctr exec call, got %d", len(*calls))
+		}
+
+		var sawJSONPatch bool
+		for _, a := range e.CS.Actions() {
+			if pa, ok := a.(ktesting.PatchAction); ok && pa.GetResource().Resource == "nodes" {
+				if pa.GetPatchType() != types.JSONPatchType {
+					t.Fatalf("patch type = %s, want %s", pa.GetPatchType(), types.JSONPatchType)
+				}
+				body := string(pa.GetPatch())
+				if !strings.Contains(body, `"op":"test"`) || !strings.Contains(body, until1) {
+					t.Fatalf("JSONPatch body missing test op on observed value %q: %s", until1, body)
+				}
+				sawJSONPatch = true
+			}
+		}
+		if !sawJSONPatch {
+			t.Fatal("expected JSONPatch node action")
+		}
+
+		updated, err := e.CS.CoreV1().Nodes().Get(context.Background(), e.H.Cfg.NodeName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := updated.Annotations[nodecond.AnnoCiliumCTFlushUntil]; got != until2 {
+			t.Fatalf("concurrent stamp %q was clobbered, got %q", until2, got)
 		}
 	})
 }

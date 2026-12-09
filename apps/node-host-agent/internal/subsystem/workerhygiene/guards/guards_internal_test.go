@@ -327,6 +327,16 @@ func TestHighestRSSPodTiersAndRails(t *testing.T) {
 	if victim != nil {
 		t.Fatal("no pids must yield no victim")
 	}
+
+	// Empty cgroup rel on PID 1 does not poison subsequent PIDs for the same pod.
+	d5, _ := gDeps(t)
+	podA := psiPod("pod-a", "app", wdepstest.UIDA, string(corev1.PodQOSBurstable))
+	// Seed valid cgroup + memory.current for PID 41 (second PID) and non-existent cgroup for PID 40.
+	mkPodMemProc(t, d5, 41, wdepstest.UIDA, big)
+	victim, rss := highestRSSPod(d5, []corev1.Pod{podA}, []int{40, 41})
+	if victim == nil || victim.Name != "pod-a" || rss != big<<10 {
+		t.Fatalf("highestRSSPod skipped failed first PID failed: victim=%v rss=%d", victim, rss)
+	}
 }
 
 func TestGuardKernelSlabLeakEnterClearHysteresis(t *testing.T) {
@@ -381,6 +391,23 @@ func TestGuardKernelSlabLeakEnterClearHysteresis(t *testing.T) {
 	}
 	if d.State.Exists(latch) {
 		t.Fatal("kernel-slab-leak latch must be exited on clear")
+	}
+
+	// Verify pagetables_kb is emitted in the ACTION log when guardKernelSlabLeak triggers drop_caches.
+	dPT, fPT := gDeps(t)
+	dropPT := filepath.Join(dPT.Cfg.ProcRoot, "sys", "vm", "drop_caches")
+	if err := os.MkdirAll(filepath.Dir(dropPT), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !guardKernelSlabLeak(dPT, memInfo{totalKB: 1000, slabUnrecKB: 400, pageTablesKB: 12345, parsed: true}) {
+		t.Fatal("expected latch on slab ratio 0.40")
+	}
+	logBytes, err := os.ReadFile(fPT.Cfg.WatchdogLogFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(logBytes), "pagetables_kb=12345") {
+		t.Fatalf("expected pagetables_kb=12345 in watchdog log, got:\n%s", string(logBytes))
 	}
 }
 

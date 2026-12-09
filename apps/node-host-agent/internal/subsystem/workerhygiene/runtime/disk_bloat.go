@@ -396,7 +396,8 @@ func (c *DiskBloatCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 	// The walk is IO on the disk that is full — at most once per
 	// DiskBloatScanInterval; an existing latch persists meanwhile.
-	if c.d.Cfg.Seams.Host.Clock.Now().Sub(c.lastScan) < c.d.Cfg.Disk.BloatScanInterval {
+	// Guard against negative age on backward wall-clock steps.
+	if age := c.d.Cfg.Seams.Host.Clock.Now().Sub(c.lastScan); !c.lastScan.IsZero() && age >= 0 && age < c.d.Cfg.Disk.BloatScanInterval {
 		c.d.CycleResult(wdeps.CheckDiskBloat, "ok")
 		return
 	}

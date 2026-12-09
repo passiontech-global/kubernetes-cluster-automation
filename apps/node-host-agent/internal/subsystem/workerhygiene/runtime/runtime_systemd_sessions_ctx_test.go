@@ -443,3 +443,34 @@ func TestSystemdSession50FailingSessionsCappedAndNilSDPreservesLatch(t *testing.
 		}
 	})
 }
+
+func TestSystemdSessionPassesEndOfOptionsAndSkipsFIFO(t *testing.T) {
+	e := fixture(t)
+	h := e.H
+	dir := t.TempDir()
+	h.Cfg.Runtime.SessionsDir = dir
+	plantStaleSessions(t, e, dir, 25)
+	fifoPath := filepath.Join(dir, "fifo-trap")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.SDReply.Set("systemctl is-system-running", "running\n")
+	e.SDReply.Set("systemctl reset-failed", "")
+
+	wdepstest.Check[*runtime.SystemdSessionCheck](h, wdeps.CheckSystemdSessions).
+		Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+
+	var sawTerminator bool
+	for _, argv := range e.SDCmds {
+		joined := strings.Join(argv, " ")
+		if strings.Contains(joined, "loginctl terminate-session -- ") {
+			sawTerminator = true
+		}
+		if strings.Contains(joined, "fifo-trap") {
+			t.Fatalf("FIFO session file must be skipped, got cmd %v", argv)
+		}
+	}
+	if !sawTerminator {
+		t.Fatalf("expected 'loginctl terminate-session -- <id>', cmds=%v", e.SDCmds)
+	}
+}
