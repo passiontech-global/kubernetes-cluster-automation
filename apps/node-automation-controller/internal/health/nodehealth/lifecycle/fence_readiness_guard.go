@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/fencecfg"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -41,6 +42,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fenceprobe"
 )
 
@@ -78,14 +80,29 @@ func init() {
 }
 
 type fenceReadinessGuard struct {
-	newLister   fencecfg.ClientFactory
-	escCooldown state.CooldownSet
+	newLister               fencecfg.ClientFactory
+	escCooldown             state.CooldownSet
+	nhcBreakerEnabled       bool
+	heavyCadence            probefw.HeavyCadence
+	lastFenceBlocked        bool
+	lastFenceFindings       []fenceFinding
+	nhcPostureEmitted       state.GaugeLedger[string]
+	lastNHCBlocked          bool
+	lastNHCPostureFindings  []nhcPostureFinding
+	nhcBreakerPausedEmitted state.GaugeLedger[string]
+	prevWorkerReady         map[string]bool
+	notReadyFlipAt          map[string]time.Time
+	nhcCleanSince           time.Time
 }
 
-// NewFenceReadinessGuardCheck constructs the HeavyCadence (30m)
-// fence-readiness-guard check.
+// NewFenceReadinessGuardCheck constructs the fence-readiness-guard check
+// (HeavyCadence 30m FAR readiness + NHC posture audit, plus 5m opt-in
+// NHC global partition pause breaker).
 func NewFenceReadinessGuardCheck(d *probefw.Deps) probefw.Check {
-	g := &fenceReadinessGuard{newLister: fencecfg.NewClient}
+	g := &fenceReadinessGuard{
+		newLister:         fencecfg.NewClient,
+		nhcBreakerEnabled: envx.Gate(EnvNHCCircuitBreakerEnabled, false),
+	}
 	return newFenceReadinessGuardCheckWithFactory(d, g)
 }
 
@@ -93,16 +110,18 @@ func newFenceReadinessGuardCheckWithFactory(d *probefw.Deps, g *fenceReadinessGu
 	if g.newLister == nil {
 		g.newLister = fencecfg.NewClient
 	}
+	if g.heavyCadence.Interval <= 0 && g.heavyCadence.Cycles <= 0 {
+		g.heavyCadence.Interval = probefw.HeavyScanInterval
+	}
+	if g.heavyCadence.StaggerKey == "" {
+		g.heavyCadence.StaggerKey = CheckNameFenceReadinessGuard
+	}
 	return probefw.NewManagedCheck(d, probefw.CheckSpec{
-		Name:          CheckNameFenceReadinessGuard,
-		Gauge:         fenceReadinessUnhealthyGauge,
-		WhyPrefix:     "fence readiness unhealthy: ",
-		EventCooldown: fenceEventCooldown,
-		EventMaxSweep: fenceMaxEventsSweep,
-		HeavyCadence: &probefw.HeavyCadence{
-			Interval:   probefw.HeavyScanInterval,
-			StaggerKey: CheckNameFenceReadinessGuard,
-		},
+		Name:            CheckNameFenceReadinessGuard,
+		Gauge:           fenceReadinessUnhealthyGauge,
+		WhyPrefix:       "fence readiness unhealthy: ",
+		EventCooldown:   fenceEventCooldown,
+		EventMaxSweep:   fenceMaxEventsSweep,
 		FirstSeenMinAge: fenceEscalationMinAge,
 		Run:             g.run,
 	})
@@ -118,35 +137,148 @@ type fenceFinding struct {
 }
 
 func (g *fenceReadinessGuard) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	var (
+		allNodes     []corev1.Node
+		workers      []corev1.Node
+		readyWorkers []corev1.Node
+		nodesLoaded  bool
+	)
+	loadNodes := func() ([]corev1.Node, []corev1.Node, []corev1.Node, error) {
+		if nodesLoaded {
+			return allNodes, workers, readyWorkers, nil
+		}
+		ns, err := sc.Deps.AllNodes(ctx)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("list nodes: %w", err)
+		}
+		allNodes = ns
+		for i := range ns {
+			n := &ns[i]
+			if !kube.IsWorkerNode(n) {
+				continue
+			}
+			workers = append(workers, *n)
+			if kube.NodeReady(n) {
+				readyWorkers = append(readyWorkers, *n)
+			}
+		}
+		slices.SortFunc(workers, func(a, b corev1.Node) int {
+			return cmp.Compare(a.Name, b.Name)
+		})
+		slices.SortFunc(readyWorkers, func(a, b corev1.Node) int {
+			return cmp.Compare(a.Name, b.Name)
+		})
+		nodesLoaded = true
+		return allNodes, workers, readyWorkers, nil
+	}
+
+	var (
+		ranHeavyScan  bool
+		fenceScanErr  error
+		nhcPostureErr error
+		nhcPostureRep probefw.SweepReport
+		nhcBreakerRep probefw.SweepReport
+	)
+
+	g.heavyCadence.RunIn(ctx, sc.Now, func() probefw.Result {
+		ranHeavyScan = true
+		_, wkrs, readyWkrs, nerr := loadNodes()
+
+		// 1. FAR template readiness scan (when FenceAgentsRemediationTemplate exists).
+		var fFindings []fenceFinding
+		var fBlocked bool
+		fFindings, fBlocked, fenceScanErr = g.scanFenceReadiness(ctx, sc, readyWkrs, nerr)
+		if fenceScanErr == nil {
+			g.lastFenceBlocked = fBlocked
+			if !fBlocked {
+				g.lastFenceFindings = fFindings
+			} else {
+				g.lastFenceFindings = nil
+			}
+		}
+
+		// 2. Medik8s NodeHealthCheck static posture audit (Default-ON).
+		if nerr != nil {
+			nhcPostureErr = nerr
+		} else {
+			var nFindings []nhcPostureFinding
+			var nBlocked bool
+			nFindings, nBlocked, nhcPostureErr = g.scanNHCPosture(ctx, sc, &nhcPostureRep, wkrs)
+			if nhcPostureErr == nil {
+				g.lastNHCBlocked = nBlocked
+				if !nBlocked {
+					g.lastNHCPostureFindings = nFindings
+				} else {
+					g.lastNHCPostureFindings = nil
+				}
+			}
+		}
+
+		if err := cmp.Or(fenceScanErr, nhcPostureErr); err != nil {
+			return probefw.Result{Infra: err}
+		}
+		return probefw.Result{Pass: true}
+	})
+
+	switch {
+	case fenceScanErr != nil:
+		sc.CarryAsInfra("fence readiness scan error", fenceScanErr)
+	case g.lastFenceBlocked:
+		sc.CarryLedger("FenceAgentsRemediationTemplate list blocked")
+	default:
+		g.recordFindings(ctx, sc, g.lastFenceFindings, ranHeavyScan)
+	}
+
+	switch {
+	case nhcPostureErr != nil:
+		nhcPostureRep.CarryLedgerTo(&g.nhcPostureEmitted, "NodeHealthCheck posture scan error", &sc.Report, nil)
+		sc.Report.InfraErr(nhcPostureErr)
+	case g.lastNHCBlocked:
+		nhcPostureRep.CarryLedgerTo(&g.nhcPostureEmitted, "NodeHealthCheck list blocked", &sc.Report, nil)
+	default:
+		g.recordNHCPostureFindings(ctx, sc, &nhcPostureRep, g.lastNHCPostureFindings, ranHeavyScan)
+	}
+	nhcPostureRep.Close(&g.nhcPostureEmitted, metrics.NHCUnsafePosture.DeleteLabelValues)
+
+	// 3. Opt-in Medik8s NHC global partition pause breaker (5m cadence).
+	if g.nhcBreakerEnabled {
+		ns, wkrs, _, nerr := loadNodes()
+		if nerr != nil {
+			nhcBreakerRep.CarryLedgerTo(&g.nhcBreakerPausedEmitted, "list nodes error", &sc.Report, nil)
+			sc.Report.InfraErr(nerr)
+		} else {
+			g.reconcileNHCPartitionBreaker(ctx, sc, &nhcBreakerRep, ns, wkrs)
+		}
+	}
+	nhcBreakerRep.Close(&g.nhcBreakerPausedEmitted, metrics.NHCCircuitBreakerPaused.DeleteLabelValues)
+
+	if fenceScanErr != nil || g.lastFenceBlocked {
+		return sc.Report.Result(sc.Check.Emitted(), fenceReadinessUnhealthyGauge.DeleteLabelValues,
+			"fence readiness unhealthy: ", ", ")
+	}
+	return sc.Finish()
+}
+
+func (g *fenceReadinessGuard) scanFenceReadiness(
+	ctx context.Context,
+	sc *probefw.SweepContext,
+	readyWorkers []corev1.Node,
+	nodesErr error,
+) (findings []fenceFinding, blocked bool, infraErr error) {
 	templates, avail, blocked := sc.Deps.ListOptionalCRD(ctx, sc.Log, k8smeta.GVRFenceAgentsRemediationTemplate, probefw.OptionalCRDOpts{
 		Kind:   "FenceAgentsRemediationTemplate",
 		Rep:    &sc.Report,
 		Ledger: sc.Check.Emitted(),
 	})
 	if blocked {
-		return sc.Report.Result(sc.Check.Emitted(), fenceReadinessUnhealthyGauge.DeleteLabelValues,
-			"fence readiness unhealthy: ", ", ")
+		return nil, true, nil
 	}
 	if !avail || len(templates) == 0 {
-		return sc.Finish()
+		return nil, false, nil
 	}
-
-	nodes, err := sc.Deps.AllNodes(ctx)
-	if err != nil {
-		return sc.CarryInfraFinish("list nodes error", fmt.Errorf("list nodes: %w", err))
+	if nodesErr != nil {
+		return nil, false, nodesErr
 	}
-
-	var readyWorkers []corev1.Node
-	for i := range nodes {
-		n := &nodes[i]
-		if !kube.IsWorkerNode(n) || !kube.NodeReady(n) {
-			continue
-		}
-		readyWorkers = append(readyWorkers, *n)
-	}
-	slices.SortFunc(readyWorkers, func(a, b corev1.Node) int {
-		return cmp.Compare(a.Name, b.Name)
-	})
 
 	parsedTemplates := fencecfg.ParseTemplates(templates)
 	secretCache := make(map[fencecfg.SecretRef]*corev1.Secret)
@@ -155,7 +287,6 @@ func (g *fenceReadinessGuard) run(ctx context.Context, sc *probefw.SweepContext)
 		getSecret = sc.Deps.GetSecret
 	}
 
-	var findings []fenceFinding
 	for i := range readyWorkers {
 		w := &readyWorkers[i]
 		if _, matchErr := fencecfg.MatchNode(parsedTemplates, w); errors.Is(matchErr, fencecfg.ErrAmbiguousTemplate) {
@@ -201,7 +332,7 @@ func (g *fenceReadinessGuard) run(ctx context.Context, sc *probefw.SweepContext)
 				})
 				continue
 			}
-			return sc.CarryInfraFinish("secret read error", err)
+			return nil, false, err
 		}
 
 		lister, err := g.newLister(tmpl.Provider, params)
@@ -265,11 +396,10 @@ func (g *fenceReadinessGuard) run(ctx context.Context, sc *probefw.SweepContext)
 		}
 	}
 
-	g.recordFindings(ctx, sc, findings)
-	return sc.Finish()
+	return findings, false, nil
 }
 
-func (g *fenceReadinessGuard) recordFindings(ctx context.Context, sc *probefw.SweepContext, findings []fenceFinding) {
+func (g *fenceReadinessGuard) recordFindings(ctx context.Context, sc *probefw.SweepContext, findings []fenceFinding, emitSideEffects bool) {
 	seen := make(map[string]bool, len(findings))
 	for _, f := range findings {
 		tupleKey := f.template + "\x00" + f.node + "\x00" + f.provider + "\x00" + f.reason
@@ -278,6 +408,11 @@ func (g *fenceReadinessGuard) recordFindings(ctx context.Context, sc *probefw.Sw
 		}
 		seen[tupleKey] = true
 		sc.Emit(tupleKey, []string{f.template, f.node, f.provider, f.reason}, f.detail)
+
+		if !emitSideEffects {
+			sc.TrackFirstSeen("escalate/" + tupleKey)
+			continue
+		}
 
 		if sc.Events != nil && !sc.Events.Capped() && f.tmplObj != nil {
 			sc.Events.Emit(ctx, "fence."+tupleKey, k8sevents.WarningEvent{
@@ -329,7 +464,9 @@ func (g *fenceReadinessGuard) recordFindings(ctx context.Context, sc *probefw.Sw
 			})
 		}
 	}
-	g.escCooldown.PruneExpired(sc.Now, fenceEscalationMinAge)
+	if emitSideEffects {
+		g.escCooldown.PruneExpired(sc.Now, fenceEscalationMinAge)
+	}
 }
 
 func buildAmbiguousTemplateFinding(templates []fencecfg.Template, node *corev1.Node) (fenceFinding, bool) {

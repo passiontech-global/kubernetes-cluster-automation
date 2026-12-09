@@ -71,6 +71,9 @@ type deadNodeSweeper struct {
 	// without this the vec grows monotonically on node-pool rotation.
 	// Zero value ready.
 	fencedWithoutSNREmitted state.GaugeLedger[string]
+	// clockWarpEventCooldown deduplicates ClockWarpOutOfServiceSkipped
+	// Warning Events per node across 5m sweeps. Zero value ready.
+	clockWarpEventCooldown state.CooldownSet
 }
 
 type deadNodeSweeperConfig struct {
