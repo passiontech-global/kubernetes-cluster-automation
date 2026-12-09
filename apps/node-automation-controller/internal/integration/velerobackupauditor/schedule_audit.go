@@ -48,6 +48,13 @@ func (a *veleroBackupAuditor) auditSchedules(ctx context.Context,
 	}
 	count := 0
 	err := a.veleroListEach(ctx, veleroScheduleGVR,
+		func() {
+			clear(pausedNow)
+			a.veleroCoverages = a.veleroCoverages[:0]
+			count = 0
+			a.seenPaused.Begin()
+			a.seenBad.Begin()
+		},
 		func(page []unstructured.Unstructured) error {
 			for i := range page {
 				s := &page[i]
@@ -424,7 +431,7 @@ func (a *veleroBackupAuditor) resolveScheduleBSL(ctx context.Context,
 	}
 	if _, knownDefault := bslCache[ns+"/default"]; !knownDefault && a.dyn != nil {
 		var defName string
-		err := a.veleroListEach(ctx, veleroBSLGVR,
+		err := a.veleroListEach(ctx, veleroBSLGVR, func() { defName = "" },
 			func(page []unstructured.Unstructured) error {
 				for i := range page {
 					bsl := &page[i]

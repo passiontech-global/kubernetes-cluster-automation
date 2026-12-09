@@ -164,11 +164,11 @@ func (u *helmReleaseUnlocker) healImmutableJobs(ctx context.Context,
 				kube.UIDDeleteOptions(job.UID, metav1.DeletePropagationBackground))
 		})
 		if err != nil {
-			if apierrors.IsNotFound(err) {
+			if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
 				// Raced with kustomize-controller's own recreate or a
 				// prior heal — the apply is already unblocked. Benign:
 				// a skip, not an error (cilium-identity janitor parity).
-				log.Info("skip: immutable Job already gone — raced with its own cleanup",
+				log.Info("skip: immutable Job already gone or changed concurrently — raced with its own cleanup",
 					"kustomization", key, "job", jobNS+"/"+job.Name)
 				continue
 			}

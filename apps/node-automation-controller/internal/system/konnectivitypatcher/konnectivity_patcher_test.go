@@ -7,12 +7,17 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
 // konnectivityDS builds a rollout-settled konnectivity-agent DaemonSet
@@ -239,5 +244,30 @@ func TestKonnectivityPatcherPatchError(t *testing.T) {
 	}
 	if got := getKonnectivityDS(t, cs).Spec.Template.Spec.PriorityClassName; got != "" {
 		t.Fatalf("DS mutated despite the failed patch: %q", got)
+	}
+}
+
+func TestKonnectivityPatcherInvalid422ReturnsErrorForBackoffAndIncError(t *testing.T) {
+	cs := fake.NewSimpleClientset(konnectivityDS("", "", ""))
+	cs.PrependReactor("patch", "daemonsets",
+		func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewInvalid(
+				appsv1.SchemeGroupVersion.WithKind("DaemonSet").GroupKind(),
+				konnectivityName,
+				field.ErrorList{field.Invalid(field.NewPath("spec"), "", "schema rejected")},
+			)
+		})
+	r := &konnectivityPatcher{cs: cs}
+	wrapped := shared.CountReconcile("konnectivity-patcher-422-test", r.Reconcile)
+	before := testutil.QueueErrorCount(t, "konnectivity-patcher-422-test")
+	res, err := wrapped.Reconcile(t.Context(), reconcile.Request{})
+	if err == nil || !apierrors.IsInvalid(err) {
+		t.Fatalf("expected 422 IsInvalid error returned for exponential backoff, got res=%+v err=%v", res, err)
+	}
+	if res.RequeueAfter != 0 {
+		t.Fatalf("expected zero RequeueAfter so controller-runtime uses exponential backoff, got %s", res.RequeueAfter)
+	}
+	if got := testutil.QueueErrorCount(t, "konnectivity-patcher-422-test") - before; got != 1 {
+		t.Fatalf("IncError delta = %v, want 1", got)
 	}
 }

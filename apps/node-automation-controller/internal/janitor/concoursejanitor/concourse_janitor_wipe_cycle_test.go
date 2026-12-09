@@ -1098,3 +1098,69 @@ func (s *cjSliceSink) Error(_ error, msg string, _ ...any) {
 }
 func (s *cjSliceSink) WithValues(...any) logr.LogSink { return s }
 func (s *cjSliceSink) WithName(string) logr.LogSink   { return s }
+
+func TestConcourseJanitorPostDrainUIDMismatchSkipsAndRefunds(t *testing.T) {
+	now := time.Now()
+	pol := heal.NewPolicy()
+	pol.ConfigureBudget(1, time.Hour)
+
+	var events []string
+	oldPod := cjSettledWorkerPod("concourse-worker-0", "uid-old", "node-a", nil)
+	cs := fake.NewSimpleClientset(cjWorkerSTS(1), oldPod, cjReadySibling(), cjLocalUsers())
+
+	var deleted bool
+	cs.PrependReactor("delete", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		deleted = true
+		return false, nil, nil
+	})
+
+	swapped := false
+	atc := &cjFakeATC{
+		events: &events,
+		states: map[string]string{},
+		stateFn: func(name string) (string, error) {
+			if !swapped {
+				swapped = true
+				// Simulate external pod replacement mid-drain: same name, new UID.
+				if err := cs.Tracker().Delete(cjPodsGVR, cjNamespace, name); err != nil {
+					return "", err
+				}
+				rep := cjSettledWorkerPod(name, "uid-replaced", "node-a", nil)
+				if err := cs.Tracker().Add(rep); err != nil {
+					return "", err
+				}
+			}
+			return "landed", nil
+		},
+	}
+	st := &cjFakeStats{
+		events: &events,
+		calls:  map[string]int{},
+		fn: func(string, int) (int64, int64, int64, error) {
+			return 160 * gib, 200 * gib, 10 * gib, nil // 80% -> trigger wipe
+		},
+	}
+	j := cjTestJanitor(cs, st, atc)
+	j.now = func() time.Time { return now }
+
+	pCtx := heal.WithPolicy(ctx, pol)
+	replaced, err := j.processPod(pCtx, "concourse-worker-0", true, logr.Discard())
+	if err != nil {
+		t.Fatalf("processPod error = %v, want nil", err)
+	}
+	if replaced {
+		t.Fatal("expected replaced=false when pod UID changed during drain")
+	}
+	if deleted {
+		t.Fatal("replacement pod was deleted despite UID mismatch")
+	}
+	if got := cjPod(t, cs, "concourse-worker-0").UID; got != "uid-replaced" {
+		t.Fatalf("replacement pod UID = %q, want uid-replaced", got)
+	}
+	// Budget grant (limit=1) must be refunded when delete is skipped.
+	if ok, _ := heal.Allowed(pCtx, logr.Discard(), heal.GateOpts{
+		Policy: pol, CS: cs, Dyn: j.dyn, Key: "verify-refund", Now: now,
+	}); !ok {
+		t.Fatal("budget grant was not refunded on post-drain UID mismatch")
+	}
+}

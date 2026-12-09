@@ -9,8 +9,10 @@ package shared
 import (
 	"context"
 	"fmt"
+	"runtime/debug"
 
 	ctrl "sigs.k8s.io/controller-runtime"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
@@ -46,7 +48,10 @@ func (r countedReconciler) Reconcile(ctx context.Context, req reconcile.Request)
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			metrics.IncError(r.queue)
-			res, err = ctrl.Result{}, fmt.Errorf("panic in reconcile: %v", recovered)
+			rerr := fmt.Errorf("panic in reconcile: %v", recovered)
+			logf.FromContext(ctx).Error(rerr, "reconcile panicked",
+				"queue", r.queue, "request", req.NamespacedName, "stack", string(debug.Stack()))
+			res, err = ctrl.Result{}, rerr
 		}
 	}()
 	res, err = r.fn(heal.WithModule(ctx, r.queue), req)

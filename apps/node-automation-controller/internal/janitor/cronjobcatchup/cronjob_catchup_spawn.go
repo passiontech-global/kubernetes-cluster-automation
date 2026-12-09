@@ -5,6 +5,7 @@ package cronjobcatchup
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -45,9 +46,11 @@ func (c *cronJobCatchup) spawn(ctx context.Context, log logr.Logger, cj *batchv1
 		return false
 	}
 	if err != nil {
-		metrics.IncError(c.queue)
-		log.Error(err, "live cronjob get failed — catch-up spawn skipped (fail closed)",
-			"cronjob", key)
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			metrics.IncError(c.queue)
+			log.Error(err, "live cronjob get failed — catch-up spawn skipped (fail closed)",
+				"cronjob", key)
+		}
 		return false
 	}
 	if liveCJ.DeletionTimestamp != nil ||
@@ -73,7 +76,9 @@ func (c *cronJobCatchup) spawn(ctx context.Context, log logr.Logger, cj *batchv1
 			Now:     now,
 		})
 		if unverifiable {
-			metrics.IncError(c.queue)
+			if ctx.Err() == nil {
+				metrics.IncError(c.queue)
+			}
 			return false
 		}
 		if !proceed {
@@ -97,9 +102,11 @@ func (c *cronJobCatchup) spawn(ctx context.Context, log logr.Logger, cj *batchv1
 		return cerr
 	})
 	if err != nil {
-		metrics.IncError(c.queue)
-		log.Error(err, "create catch-up job failed",
-			"cronjob", liveCJ.Namespace+"/"+liveCJ.Name, "job", job.Name)
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			metrics.IncError(c.queue)
+			log.Error(err, "create catch-up job failed",
+				"cronjob", liveCJ.Namespace+"/"+liveCJ.Name, "job", job.Name)
+		}
 		return false
 	}
 	if !executed {

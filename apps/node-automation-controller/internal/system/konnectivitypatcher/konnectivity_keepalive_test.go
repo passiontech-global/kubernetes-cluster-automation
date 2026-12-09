@@ -227,20 +227,21 @@ func TestKonnectivityConfirmDirectAndPreconditionRace(t *testing.T) {
 		t.Fatal("stale cache drift triggered patch when direct CS was already pinned")
 	}
 
-	// Precondition Invalid/Conflict retries cleanly without error propagation.
+	// Precondition 409 Conflict retries cleanly without error propagation;
+	// 422 Invalid returns err for exponential backoff + IncError (M5).
 	ds := konnectivityDS("system-node-critical", "25m", "32Mi")
 	ds.Spec.Template.Spec.Containers[0].Args = []string{"--keepalive-time=1h"}
 	csRace := fake.NewSimpleClientset(ds)
 	csRace.PrependReactor("patch", "daemonsets", func(_ ktesting.Action) (bool, runtime.Object, error) {
-		return true, nil, apierrors.NewInvalid(
-			schema.GroupKind{Group: "apps", Kind: "DaemonSet"}, "konnectivity-agent", nil)
+		return true, nil, apierrors.NewConflict(
+			schema.GroupResource{Group: "apps", Resource: "daemonsets"}, "konnectivity-agent", nil)
 	})
 	rRace := &konnectivityPatcher{cs: csRace}
 	res, err := rRace.Reconcile(t.Context(), reconcile.Request{})
 	if err != nil {
-		t.Fatalf("expected nil error on test-op Invalid race, got %v", err)
+		t.Fatalf("expected nil error on 409 Conflict race, got %v", err)
 	}
 	if res.RequeueAfter != time.Second {
-		t.Fatalf("expected 1s retry on race, got %s", res.RequeueAfter)
+		t.Fatalf("expected 1s retry on 409 race, got %s", res.RequeueAfter)
 	}
 }

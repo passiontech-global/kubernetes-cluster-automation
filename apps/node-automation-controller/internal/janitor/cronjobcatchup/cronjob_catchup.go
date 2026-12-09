@@ -32,6 +32,7 @@ package cronjobcatchup
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -134,7 +135,12 @@ func (c *cronJobCatchup) run(ctx context.Context) error {
 	// dedupeIdx is the sweep's lazily-built cluster-wide Job index
 	// (nil until the first dedupe check needs it).
 	var dedupeIdx *jobDedupeIndex
+	aborted := false
 	for i := range cronjobs {
+		if ctx.Err() != nil {
+			aborted = true
+			break
+		}
 		cj := &cronjobs[i]
 		if cj.Spec.Suspend != nil && *cj.Spec.Suspend {
 			continue // deliberately paused — honor the operator's intent
@@ -156,6 +162,10 @@ func (c *cronJobCatchup) run(ctx context.Context) error {
 			}
 			if missedOver100(sched, anchor, now) {
 				patched, stillMissed := c.unfreezeDeadline(ctx, log, cj, now)
+				if ctx.Err() != nil {
+					aborted = true
+					break
+				}
 				if stillMissed {
 					c.missedEmitted.Set(metrics.CronJobTooManyMissedStarts, 1,
 						cj.Namespace+"/"+cj.Name, cj.Namespace, cj.Name)
@@ -186,6 +196,10 @@ func (c *cronJobCatchup) run(ctx context.Context) error {
 		// dedupe check (no opted-in stale CronJob) pay no Jobs List.
 		if dedupeIdx == nil {
 			dedupeIdx = c.buildJobDedupeIndex(ctx, log)
+			if ctx.Err() != nil {
+				aborted = true
+				break
+			}
 		}
 		if c.deduped(log, cj, dedupeIdx, dedupeWindow) {
 			continue
@@ -193,6 +207,12 @@ func (c *cronJobCatchup) run(ctx context.Context) error {
 		if c.spawn(ctx, log, cj, key) {
 			spawned++
 		}
+	}
+	if aborted || ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil
+		}
+		return ctx.Err()
 	}
 	// Drop cooldown entries for CronJobs that no longer exist — the
 	// ledger is otherwise append-only per opted-in job ever caught up.

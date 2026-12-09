@@ -185,8 +185,8 @@ func (r *konnectivityPatcher) Reconcile(ctx context.Context, _ reconcile.Request
 		return perr
 	})
 	if err != nil {
-		if apierrors.IsInvalid(err) || apierrors.IsConflict(err) {
-			log.Info("konnectivity-agent patch raced on test precondition — retrying",
+		if apierrors.IsConflict(err) {
+			log.Info("konnectivity-agent patch raced on resourceVersion — retrying",
 				"err", err)
 			return ctrl.Result{RequeueAfter: time.Second}, nil
 		}

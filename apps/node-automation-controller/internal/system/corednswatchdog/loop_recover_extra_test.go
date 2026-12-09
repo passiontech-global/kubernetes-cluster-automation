@@ -262,3 +262,56 @@ func TestCoreDNSDryRunSuppressesRolloutAndLoopDelete(t *testing.T) {
 		t.Fatal("expected live delete to succeed when budget & target breaker were refunded during dry-run")
 	}
 }
+
+func TestLoopRecoverRefundsTargetBreakerOn403_404_409(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name    string
+		apiErr  error
+		wantErr bool
+	}{
+		{name: "403 Forbidden", apiErr: apierrors.NewForbidden(corev1.Resource("pods"), "p1", nil), wantErr: true},
+		{name: "404 NotFound", apiErr: apierrors.NewNotFound(corev1.Resource("pods"), "p1"), wantErr: false},
+		{name: "409 Conflict", apiErr: apierrors.NewConflict(corev1.Resource("pods"), "p1", nil), wantErr: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			heal.ConfigureDryRun(false, nil)
+			heal.ConfigureBudget(2, time.Hour)
+			heal.ConfigureTargetBreaker(1, time.Hour)
+			t.Cleanup(func() {
+				heal.ConfigureBudget(0, 0)
+				heal.ConfigureTargetBreaker(0, 0)
+			})
+
+			cs, w := loopRecoveryFixture(now, 2, readyLoopNode("node-1"))
+			p := loopPod("p1", "uid-1", "node-1")
+			_, _ = cs.CoreV1().Pods(corednsNS).Create(t.Context(), p, metav1.CreateOptions{})
+
+			failOnce := true
+			cs.PrependReactor("delete", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+				if failOnce {
+					failOnce = false
+					return true, nil, tc.apiErr
+				}
+				return false, nil, nil
+			})
+
+			ctx := heal.WithModule(t.Context(), w.queue)
+			err := w.recoverLoopCrashPodsWithPods(ctx, []string{"p1"},
+				map[string]types.UID{"p1": p.UID}, map[string]string{"p1": "node-1"},
+				map[string]*corev1.Pod{"p1": p}, 2)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("first call err = %v, wantErr = %v", err, tc.wantErr)
+			}
+			// TargetBreaker limit=1 must have been refunded on 403/404/409 so a retry at same `now` succeeds.
+			if err := w.recoverLoopCrashPodsWithPods(ctx, []string{"p1"},
+				map[string]types.UID{"p1": p.UID}, map[string]string{"p1": "node-1"},
+				map[string]*corev1.Pod{"p1": p}, 2); err != nil {
+				t.Fatalf("second call err = %v", err)
+			}
+			if !podGone(t, cs, "p1") {
+				t.Fatal("TargetBreaker was not refunded after non-executed API error")
+			}
+		})
+	}
+}

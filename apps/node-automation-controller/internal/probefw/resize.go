@@ -436,6 +436,9 @@ func (d *Deps) recordOrigLimit(ctx context.Context, pod *corev1.Pod, container s
 func (d *Deps) ResizeContainerInPlace(ctx context.Context, log logr.Logger,
 	opts ResizeContainerOpts) (outcome ResizeOutcome, fromQty, toQty, origQty resource.Quantity, err error) {
 
+	if opts.Now.IsZero() {
+		opts.Now = d.Now.Now()
+	}
 	plan := CanResizeContainerInPlace(ctx, opts)
 	if !plan.Eligible {
 		return plan.Outcome, plan.From, plan.To, plan.Orig, nil

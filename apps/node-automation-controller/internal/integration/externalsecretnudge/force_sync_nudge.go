@@ -14,6 +14,7 @@ package externalsecretnudge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -156,6 +157,9 @@ func (n *externalSecretNudge) nudge(ctx context.Context, recovered, anyReady boo
 
 	nudgedNow := 0
 	for i := range list.Items {
+		if ctx.Err() != nil {
+			break
+		}
 		es := &list.Items[i]
 		key := es.GetNamespace() + "/" + es.GetName()
 		c, _ := k8smeta.ConditionOf(es.Object, "Ready")
@@ -201,16 +205,25 @@ func (n *externalSecretNudge) nudge(ctx context.Context, recovered, anyReady boo
 		// the patch below.
 		proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Verdict: n.verdict, CS: n.cs, Dyn: n.dyn, Key: key, Now: now})
 		if unverifiable {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				break
+			}
 			metrics.IncError(n.queue)
 			continue
 		}
 		if !proceed {
+			if ctx.Err() != nil {
+				break
+			}
 			continue
 		}
 		// empty-key-audit — clear the empty skeleton BEFORE stamping: ESO can
 		// leave a len(Data)==0 target Secret behind after a failed
 		// sync, and the forced reconcile recreates it populated.
 		n.deleteEmptySkeletonSecret(ctx, es, now)
+		if ctx.Err() != nil {
+			break
+		}
 		patch, err := kube.MergePatchAnnos(map[string]any{
 			esForceSyncAnno: strconv.FormatInt(now.Unix(), 10),
 			// Same moment in RFC3339 — the persisted cooldown
@@ -231,6 +244,9 @@ func (n *externalSecretNudge) nudge(ctx context.Context, recovered, anyReady boo
 			return perr
 		})
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+				break
+			}
 			// Tolerated per-ES failure: absorbed (log + continue,
 			// nil return) so it never reaches the periodic wrapper —
 			// IncError here keeps it on the alert path.
@@ -298,6 +314,9 @@ func (n *externalSecretNudge) auditEmptySecretKeys(ctx context.Context,
 	}
 	log := logf.FromContext(ctx)
 	for i := range list.Items {
+		if ctx.Err() != nil {
+			return
+		}
 		es := &list.Items[i]
 		c, _ := k8smeta.ConditionOf(es.Object, "Ready")
 		if c.Status != "True" {
@@ -313,6 +332,9 @@ func (n *externalSecretNudge) auditEmptySecretKeys(ctx context.Context,
 		case probeNotFound:
 			continue // no Secret yet — nothing to audit, not an error
 		case probeError:
+			if errors.Is(perr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+				return
+			}
 			// Unverifiable is not "clean": re-emit this ES's last-sweep
 			// keys so a transient read flap doesn't drop a live alert.
 			metrics.IncError(n.queue)
@@ -436,6 +458,9 @@ func (n *externalSecretNudge) deleteEmptySkeletonSecret(ctx context.Context,
 	case probeNotFound:
 		return // no skeleton at all — the common path
 	case probeError:
+		if errors.Is(perr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return
+		}
 		metrics.IncError(n.queue)
 		log.Error(perr, "target secret probe failed — skeleton kept (fail closed)",
 			"es", ns+"/"+name, "secret", target)
@@ -449,7 +474,7 @@ func (n *externalSecretNudge) deleteEmptySkeletonSecret(ctx context.Context,
 	// .Data in place while preserving UID.
 	liveSec, rerr := n.cs.CoreV1().Secrets(ns).Get(ctx, target, metav1.GetOptions{})
 	if rerr != nil {
-		if apierrors.IsNotFound(rerr) {
+		if apierrors.IsNotFound(rerr) || errors.Is(rerr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 			return
 		}
 		metrics.IncError(n.queue)
@@ -481,6 +506,9 @@ func (n *externalSecretNudge) deleteEmptySkeletonSecret(ctx context.Context,
 		return n.cs.CoreV1().Secrets(ns).Delete(ctx, target, delOpts)
 	})
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return
+		}
 		if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
 			log.Info("skip: empty skeleton secret changed concurrently",
 				"es", ns+"/"+name, "secret", target, "error", err)

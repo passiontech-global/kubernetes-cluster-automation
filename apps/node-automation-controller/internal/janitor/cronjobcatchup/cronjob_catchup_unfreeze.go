@@ -6,6 +6,7 @@ package cronjobcatchup
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -41,10 +42,12 @@ func (c *cronJobCatchup) unfreezeDeadline(ctx context.Context, log logr.Logger, 
 		return false, false
 	}
 	if err != nil {
-		metrics.IncError(c.queue)
-		log.Error(err, "live cronjob get failed — deadline patch skipped (fail closed)",
-			"cronjob", cj.Namespace+"/"+cj.Name)
-		return false, false
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			metrics.IncError(c.queue)
+			log.Error(err, "live cronjob get failed — deadline patch skipped (fail closed)",
+				"cronjob", cj.Namespace+"/"+cj.Name)
+		}
+		return false, true
 	}
 	if liveCJ.DeletionTimestamp != nil ||
 		(liveCJ.Spec.Suspend != nil && *liveCJ.Spec.Suspend) ||
@@ -78,7 +81,9 @@ func (c *cronJobCatchup) unfreezeDeadline(ctx context.Context, log logr.Logger, 
 			SkipPartitionGuard: true,
 		})
 		if unverifiable {
-			metrics.IncError(c.queue)
+			if ctx.Err() == nil {
+				metrics.IncError(c.queue)
+			}
 			return false, true
 		}
 		if !proceed {
@@ -119,9 +124,11 @@ func (c *cronJobCatchup) unfreezeDeadline(ctx context.Context, log logr.Logger, 
 		return perr
 	})
 	if err != nil {
-		metrics.IncError(c.queue)
-		log.Error(err, "startingDeadlineSeconds patch failed",
-			"cronjob", liveCJ.Namespace+"/"+liveCJ.Name)
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			metrics.IncError(c.queue)
+			log.Error(err, "startingDeadlineSeconds patch failed",
+				"cronjob", liveCJ.Namespace+"/"+liveCJ.Name)
+		}
 		return false, true
 	}
 	if !executed {

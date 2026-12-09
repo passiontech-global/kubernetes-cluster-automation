@@ -147,3 +147,68 @@ func TestCanResizeContainerInPlaceAndNodeResizeContext(t *testing.T) {
 		t.Fatalf("no-headroom plan = %+v, want ResizeNoHeadroom", got)
 	}
 }
+
+func TestResizeContainerInPlaceNormalizesZeroNow(t *testing.T) {
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "web-0", UID: "pod-zero-now",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "web-rs", UID: "ctrl-1",
+			}},
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "w1",
+			Containers: []corev1.Container{{
+				Name: "app",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m")},
+					Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m")},
+				},
+			}},
+		},
+	}
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "w1"},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2000m")},
+		},
+	}
+	cs := fake.NewSimpleClientset(pod, node)
+	pol := heal.NewPolicy()
+	pol.ConfigureBudget(1, time.Hour)
+	pol.ConfigureTargetBreaker(1, time.Hour)
+	d := NewDeps("test", cs, testhelp.NewDynamicClient(), nil, Config{})
+	d.Now = func() time.Time { return now }
+	d.Policy = pol
+
+	var heals state.CooldownSet
+	opts := ResizeContainerOpts{
+		CheckName:     "test-resize",
+		Pod:           pod,
+		Container:     "app",
+		Resource:      corev1.ResourceCPU,
+		Now:           time.Time{}, // deliberately zero (L2)
+		MinBump:       50,
+		RoundStep:     25,
+		MaxMultiplier: 2,
+		NodeByName:    map[string]*corev1.Node{"w1": node},
+		NodeUsed:      NodeAllocatedResource([]corev1.Pod{*pod}, corev1.ResourceCPU),
+		Heals:         &heals,
+		HealKey:       "apps/web-0/app",
+		Cooldown:      30 * time.Minute,
+		OrigLimits:    map[string]resource.Quantity{},
+		BaselineKey:   "apps/web-0/pod-zero-now/app",
+		OrigAnno:      "passiontech.dev/orig-cpu",
+		RecordAct:     "record-orig",
+		ResizeAct:     "inplace-resize",
+	}
+	out, _, _, _, err := d.ResizeContainerInPlace(WithSweepSnapshot(t.Context(), d), logr.Discard(), opts)
+	if err != nil || out != ResizeApplied {
+		t.Fatalf("ResizeContainerInPlace(zero Now) = (%v, %v), want (ResizeApplied, nil)", out, err)
+	}
+	stamped, ok := heals.Last(opts.HealKey)
+	if !ok || !stamped.Equal(now) {
+		t.Fatalf("CooldownSet stamped at (%v, %v), want %v", stamped, ok, now)
+	}
+}

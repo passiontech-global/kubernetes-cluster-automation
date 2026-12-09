@@ -1,6 +1,8 @@
 package externalsecretnudge
 
 import (
+	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -145,4 +147,61 @@ func TestL12EsNudgeStampFutureSkewBounded(t *testing.T) {
 	if got := esAnnotation(t, dyn, externalSecretGVRs[0], "apps", "es-minor-skew", esForceSyncAnno); got != "" {
 		t.Fatalf("minor clock skew (<=1m ahead) should still respect cooldown, got force-sync=%q", got)
 	}
+}
+
+func TestExternalSecretNudgeCanceledCtxShortCircuitsLoopsWithoutIncError(t *testing.T) {
+	t.Run("buildSecretIndex stops on canceled ctx", func(t *testing.T) {
+		cs := kfake.NewSimpleClientset()
+		cctx, cancel := context.WithCancel(ctx)
+		var listCalls atomic.Int32
+		cs.PrependReactor("list", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
+			listCalls.Add(1)
+			cancel()
+			return true, nil, context.Canceled
+		})
+		n := &externalSecretNudge{
+			cs:    cs,
+			queue: "es-nudge-l12-index",
+		}
+		before := testutil.QueueErrorCount(t, n.queue)
+		n.buildSecretIndex(cctx, map[string]bool{"ns1": true, "ns2": true, "ns3": true})
+		if got := listCalls.Load(); got != 1 {
+			t.Fatalf("secret list calls after ctx cancel = %d, want 1", got)
+		}
+		if got := testutil.QueueErrorCount(t, n.queue) - before; got != 0 {
+			t.Fatalf("canceled buildSecretIndex bumped IncError by %v, want 0", got)
+		}
+	})
+
+	t.Run("nudge loop stops on canceled ctx without IncError", func(t *testing.T) {
+		es1 := esObj("apps", "es-1", "False", time.Hour)
+		esStoreRef(es1, "ClusterSecretStore", "css1")
+		es2 := esObj("apps", "es-2", "False", time.Hour)
+		esStoreRef(es2, "ClusterSecretStore", "css1")
+		dyn := newDynFake(es1, es2)
+
+		cctx, cancel := context.WithCancel(ctx)
+		var patchCalls atomic.Int32
+		dyn.PrependReactor("patch", "externalsecrets", func(ktesting.Action) (bool, runtime.Object, error) {
+			patchCalls.Add(1)
+			cancel()
+			return true, nil, context.Canceled
+		})
+
+		n := newNudge(dyn)
+		n.queue = "es-nudge-l12-loop"
+		n.storeReady = map[string]bool{"ClusterSecretStore//css1": true}
+		// Seed empty list for secret probe so auditEmptySecretKeys doesn't error.
+		n.cs = kfake.NewSimpleClientset()
+		before := testutil.QueueErrorCount(t, n.queue)
+		if err := n.nudge(cctx, true, true); err != nil {
+			t.Fatalf("nudge err = %v", err)
+		}
+		if got := patchCalls.Load(); got != 1 {
+			t.Fatalf("es patch calls after ctx cancel = %d, want 1", got)
+		}
+		if got := testutil.QueueErrorCount(t, n.queue) - before; got != 0 {
+			t.Fatalf("canceled nudge bumped IncError by %v, want 0", got)
+		}
+	})
 }

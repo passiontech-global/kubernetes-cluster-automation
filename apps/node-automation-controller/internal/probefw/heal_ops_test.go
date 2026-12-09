@@ -464,6 +464,41 @@ func TestEvictPodHealOutcomesAndRefunds(t *testing.T) {
 		}
 	})
 
+	t.Run("403 forbidden with sweep overlay releases workload disruption once and allows sibling", func(t *testing.T) {
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(2, time.Hour)
+		pol.ConfigureTargetBreaker(1, time.Hour)
+		p1 := ownedPod("apps", "web-1", "u-403-1", true, false)
+		p1.Spec.NodeName = "n1"
+		p2 := ownedPod("apps", "web-2", "u-403-2", true, false)
+		p2.Spec.NodeName = "n2"
+		cs := fake.NewSimpleClientset(&p1, &p2)
+		cs.PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() == "eviction" {
+				obj, ok := a.(ktesting.CreateAction).GetObject().(metav1.Object)
+				if ok && obj.GetName() == "web-1" {
+					return true, nil, apierrors.NewForbidden(corev1.Resource("pods"), p1.Name, errors.New("denied"))
+				}
+			}
+			return false, nil, nil
+		})
+		d := safePodDeleteDeps(cs)
+		d.Policy = pol
+		sctx := WithSweepSnapshot(t.Context(), d)
+		if out := d.EvictPodHeal(sctx, logr.Discard(), PodEvictOpts{
+			Check: "evict-check", Pod: &p1, Cooldown: time.Hour, Now: now, UseTargetBreaker: true,
+		}); out != EvictForbidden {
+			t.Fatalf("EvictPodHeal(p1) = %v, want EvictForbidden", out)
+		}
+		// Workload disruption slot was released by heal.EvictPodNotFound on 403,
+		// so sibling p2 of the same ReplicaSet can still be evicted in this sweep.
+		if out := d.EvictPodHeal(sctx, logr.Discard(), PodEvictOpts{
+			Check: "evict-check", Pod: &p2, TargetKey: "apps/web-2", Cooldown: time.Hour, Now: now, UseTargetBreaker: true,
+		}); out != EvictApplied {
+			t.Fatalf("EvictPodHeal(p2) after p1 403 = %v, want EvictApplied", out)
+		}
+	})
+
 	t.Run("dry-run returns EvictDryRun and refunds", func(t *testing.T) {
 		pol := heal.NewPolicy()
 		pol.ConfigureDryRun(false, map[string]bool{"evict-check": true})

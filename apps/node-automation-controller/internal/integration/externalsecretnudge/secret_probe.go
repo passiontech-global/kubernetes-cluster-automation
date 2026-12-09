@@ -19,6 +19,7 @@ package externalsecretnudge
 import (
 	"bytes"
 	"context"
+	"errors"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -112,10 +113,16 @@ func (n *externalSecretNudge) buildSecretIndex(ctx context.Context,
 	n.secretIndex = map[string]secretMeta{}
 	n.secretIndexOK = map[string]bool{}
 	for ns := range namespaces {
+		if ctx.Err() != nil {
+			break
+		}
 		items, err := k8smeta.ListPartialOrFallback(ctx, n.meta, n.cs, n.dyn,
 			secretGVR, ns,
 			metav1.ListOptions{ResourceVersion: "0", Limit: kube.DefaultListPageSize})
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+				break
+			}
 			metrics.IncError(n.queue)
 			log.Error(err, "secret index list failed — target-secret probes fall back to live GETs",
 				"namespace", ns)

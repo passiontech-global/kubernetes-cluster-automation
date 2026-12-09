@@ -275,3 +275,24 @@ func TestM25ImmutableJobIgnoresImmutabilityOnDifferentSegment(t *testing.T) {
 		t.Fatal("non-immutable Job was deleted because a different resource reported field is immutable")
 	}
 }
+
+func TestImmutableJobHealer409ConflictSkipsWithoutIncError(t *testing.T) {
+	k := immutableKust("apps", "web", "web-migrate")
+	job := plainFailedJob("apps", "web-migrate")
+	job.UID = "uid-job-1"
+	cs := kfake.NewSimpleClientset(job)
+	cs.PrependReactor("delete", "jobs", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewConflict(batchv1.Resource("jobs"), "web-migrate", nil)
+	})
+	u := newUnlocker(cs, newDynFake(k), 0, "")
+	before := testutil.QueueErrorCount(t, u.queue)
+	if err := u.run(ctx); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if got := testutil.QueueErrorCount(t, u.queue) - before; got != 0 {
+		t.Fatalf("409 Conflict incremented error counter by %v, want 0", got)
+	}
+	if _, ok := u.immutableJob.healed.Last("apps/web"); ok {
+		t.Fatal("409 Conflict must not stamp immutableJob healed cooldown")
+	}
+}
