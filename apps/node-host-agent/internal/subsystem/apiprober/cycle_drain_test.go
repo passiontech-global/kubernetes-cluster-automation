@@ -617,3 +617,162 @@ func TestVIPReEnablesWhenOnlyDrainedControllerHasProbeErrAndLiveControllerDies(t
 		t.Fatal("api_lb drained remained true on genuine least-bad")
 	}
 }
+
+func TestEmergencyUndrainWhenUPCountDropsToZeroAndNoOscillation(t *testing.T) {
+	// hub1 is drained by apiprober; hub2 then goes DOWN in HAProxy so
+	// HAProxy UP count drops to 0 (<NOSRV>). Even while hub1 is still
+	// wedged (not recovering normally), emergencyUndrain immediately
+	// re-enables hub1, and on the next cycle fence_skip keeps hub1 UP.
+	bad := newAPIStub(t)
+	good := newAPIStub(t)
+	ha := newFakeHAProxy(t,
+		[2]string{"hub1", bad.addr()},
+		[2]string{"hub2", good.addr()},
+	)
+	p := fixture(t, ha, ModeEnforce, nil)
+
+	bad.set(100, 3000)
+	good.set(50, 50)
+	for range 2 { // FailCycles=2 -> drained on cycle 2
+		p.Cycle(context.Background())
+	}
+	if !p.states["hub1"].drained || !ha.isDisabled("hub1") {
+		t.Fatalf("expected hub1 drained by apiprober; state=%+v disabled=%v", p.states["hub1"], ha.isDisabled("hub1"))
+	}
+
+	// hub2 dies in HAProxy (e.g. tcp-check failed -> DOWN).
+	ha.mu.Lock()
+	ha.statuses["hub2"] = "DOWN"
+	ha.mu.Unlock()
+
+	before := len(ha.commands())
+	p.Cycle(context.Background())
+	cmds := ha.commands()[before:]
+	if !hasCmd(cmds, "enable server kube_apiserver/hub1") {
+		t.Fatalf("expected emergency enable for hub1 when UP count dropped to 0, cmds=%v", cmds)
+	}
+	if ha.isDisabled("hub1") || p.states["hub1"].drained {
+		t.Fatalf("expected hub1 enabled after emergency un-drain: disabled=%v drained=%v", ha.isDisabled("hub1"), p.states["hub1"].drained)
+	}
+	if got := promtest.ToFloat64(p.enabled.WithLabelValues("hub1")); got != 1 {
+		t.Fatalf("enabled{hub1}=%v want 1 after emergency un-drain", got)
+	}
+
+	// Next cycle: hub1 is still wedged and hub2 is still DOWN -> fence skips drain, no oscillation.
+	before = len(ha.commands())
+	p.Cycle(context.Background())
+	cmds = ha.commands()[before:]
+	if hasCmd(cmds, "disable server kube_apiserver/hub1") {
+		t.Fatalf("emergency un-drain oscillated back into MAINT on next cycle: cmds=%v", cmds)
+	}
+	if ha.isDisabled("hub1") {
+		t.Fatal("hub1 unexpectedly disabled despite last-standing fence")
+	}
+}
+
+func TestEmergencyUndrainSkipsManualMaintWithoutDrainedFlag(t *testing.T) {
+	// Operator manually put hub1 in MAINT (st.drained == false, no ledger).
+	// When hub2 is DOWN (0 UP backends), apiprober must NOT touch manual MAINT.
+	s1 := newAPIStub(t)
+	s2 := newAPIStub(t)
+	s1.set(100, 3000)
+	s2.set(50, 50)
+	ha := newFakeHAProxy(t,
+		[2]string{"hub1", s1.addr()},
+		[2]string{"hub2", s2.addr()},
+	)
+	ha.disabled["hub1"] = true
+	ha.statuses["hub2"] = "DOWN"
+	p := fixture(t, ha, ModeEnforce, nil)
+
+	p.Cycle(context.Background())
+
+	if hasCmd(ha.commands(), "enable server kube_apiserver/hub1") {
+		t.Fatalf("emergencyUndrain touched manual MAINT backend without apiprober ownership: cmds=%v", ha.commands())
+	}
+	if !ha.isDisabled("hub1") {
+		t.Fatal("manual MAINT cleared unexpectedly")
+	}
+}
+
+func TestEmergencyUndrainDryRunDoesNotEnableSocket(t *testing.T) {
+	s1 := newAPIStub(t)
+	s2 := newAPIStub(t)
+	s1.set(100, 3000)
+	s2.set(50, 50)
+	ha := newFakeHAProxy(t,
+		[2]string{"hub1", s1.addr()},
+		[2]string{"hub2", s2.addr()},
+	)
+	ha.disabled["hub1"] = true
+	ha.statuses["hub2"] = "DOWN"
+	p := fixture(t, ha, ModeDryRun, nil)
+	p.stateFor("hub1").drained = true
+
+	p.Cycle(context.Background())
+
+	if hasCmd(ha.commands(), "enable server kube_apiserver/hub1") {
+		t.Fatalf("dry-run sent enable command: cmds=%v", ha.commands())
+	}
+	if got := promtest.ToFloat64(p.actions.WithLabelValues("hub1", "dryrun_enable")); got != 1 {
+		t.Fatalf("dryrun_enable=%v want 1", got)
+	}
+}
+
+func TestEmergencyUndrainRespectsVIPUp(t *testing.T) {
+	// ctrl1 drained (MAINT), ctrl2 DOWN, api_lb UP -> HAProxy still has
+	// 1 UP server (api_lb), so emergencyUndrain must NOT fire.
+	ctrl1 := newAPIStub(t)
+	ctrl2 := newAPIStub(t)
+	ctrl1.set(100, 3000)
+	ctrl2.set(50, 50)
+	ha := newFakeHAProxy(t,
+		[2]string{"ctrl1", ctrl1.addr()},
+		[2]string{"ctrl2", ctrl2.addr()},
+		[2]string{"api_lb", "127.0.0.1:1"},
+	)
+	ha.disabled["ctrl1"] = true
+	ha.statuses["ctrl2"] = "DOWN"
+	p := fixture(t, ha, ModeEnforce, nil)
+	p.stateFor("ctrl1").drained = true
+
+	p.Cycle(context.Background())
+
+	if hasCmd(ha.commands(), "enable server kube_apiserver/ctrl1") {
+		t.Fatalf("emergencyUndrain fired while api_lb VIP was UP: cmds=%v", ha.commands())
+	}
+}
+
+func TestEmergencyUndrainPicksHealthiestCandidate(t *testing.T) {
+	// hub1 (wedged, fail streak reached) and hub2 (fresh, ok < RecoverCycles)
+	// are both apiprober-drained MAINT while hub3 goes DOWN (UP=0). Only hub2
+	// (healthier non-stale) is re-enabled.
+	s1 := newAPIStub(t)
+	s2 := newAPIStub(t)
+	s3 := newAPIStub(t)
+	s1.set(100, 3000) // stale (gap=2900 > GapMin=1000)
+	s2.set(50, 50)    // fresh (1 < RecoverCycles=3)
+	s3.set(50, 50)
+	ha := newFakeHAProxy(t,
+		[2]string{"hub1", s1.addr()},
+		[2]string{"hub2", s2.addr()},
+		[2]string{"hub3", s3.addr()},
+	)
+	ha.disabled["hub1"] = true
+	ha.disabled["hub2"] = true
+	ha.statuses["hub3"] = "DOWN"
+	p := fixture(t, ha, ModeEnforce, nil)
+	st1 := p.stateFor("hub1")
+	st1.drained = true
+	st1.fail = 1 // reaches FailCycles=2 on first probe -> stale
+	p.stateFor("hub2").drained = true
+
+	p.Cycle(context.Background())
+
+	if !hasCmd(ha.commands(), "enable server kube_apiserver/hub2") {
+		t.Fatalf("expected healthiest candidate hub2 re-enabled: cmds=%v", ha.commands())
+	}
+	if hasCmd(ha.commands(), "enable server kube_apiserver/hub1") {
+		t.Fatalf("expected stale hub1 kept MAINT once hub2 restored UP=1: cmds=%v", ha.commands())
+	}
+}

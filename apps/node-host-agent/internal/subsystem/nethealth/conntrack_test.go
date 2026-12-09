@@ -246,6 +246,7 @@ func TestEgressRecoveryFlushesPeerConntrack(t *testing.T) {
 	e.nlRules = []netlink.Rule{nlRule(1500, 100, "8.8.8.8")}
 	testutil.WriteFile(t, filepath.Join(e.state, "egress-state-8.8.8.8"), "relay\n")
 	e.pingOK["8.8.8.8|true"] = true // underlay back
+	e.tcpOK["8.8.8.8:53"] = true
 	e.n.Cycle(context.Background())
 	e.n.Cycle(context.Background()) // 2nd fresh probe → flip to direct
 	if got := fsx.ReadTrimmed(filepath.Join(e.state, "egress-state-8.8.8.8")); got != "direct" {

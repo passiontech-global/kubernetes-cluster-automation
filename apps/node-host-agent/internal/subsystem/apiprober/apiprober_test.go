@@ -38,6 +38,7 @@ type fakeHAProxy struct {
 	servers  map[string]string
 	order    []string
 	disabled map[string]bool
+	statuses map[string]string
 	// failReply maps a command to a reply body — the full command
 	// string first ("disable server kube_apiserver/hub1" for a
 	// per-server failure), then the two-word prefix ("enable server")
@@ -72,6 +73,7 @@ func newFakeHAProxy(t *testing.T, rows ...[2]string) *fakeHAProxy {
 		sockPath: filepath.Join(unixSockDir(t), "haproxy.sock"),
 		servers:  map[string]string{},
 		disabled: map[string]bool{},
+		statuses: map[string]string{},
 	}
 	for _, r := range rows {
 		f.servers[r[0]] = r[1]
@@ -95,6 +97,12 @@ func newFakeHAProxy(t *testing.T, rows ...[2]string) *fakeHAProxy {
 	return f
 }
 
+func (f *fakeHAProxy) isDisabled(name string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.disabled[name]
+}
+
 // statCSV renders `show stat` output for the kube_apiserver backend.
 func (f *fakeHAProxy) statCSV() string {
 	var b strings.Builder
@@ -102,6 +110,9 @@ func (f *fakeHAProxy) statCSV() string {
 	b.WriteString("api_local,FRONTEND,OPEN,\n")
 	for _, name := range f.order {
 		status := "UP"
+		if s, ok := f.statuses[name]; ok {
+			status = s
+		}
 		if f.disabled[name] {
 			status = "MAINT"
 		}

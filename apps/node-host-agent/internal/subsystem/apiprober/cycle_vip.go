@@ -51,6 +51,7 @@ func (p *Prober) syncVIP(ctx context.Context, backends []backend,
 						continue
 					}
 					st.drained = true
+					vip.Status = "MAINT"
 					p.actions.WithLabelValues(vip.Name, "disable").Inc()
 					log.Info("ACTION: disabled VIP backend — direct controller wedged while fresh controller available",
 						"backend", vip.Name, "staleCtrls", staleCtrlCount, "freshCtrls", primaryFresh)

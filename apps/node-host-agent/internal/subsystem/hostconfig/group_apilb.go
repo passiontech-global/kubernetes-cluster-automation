@@ -4,6 +4,7 @@
 package hostconfig
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -12,13 +13,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/k0sconfig"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostconfig/converge"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/jinja"
 )
 
 // ---------- T12 api-local-lb ----------
 
+const kubeletKubeconfigPath = "/var/lib/k0s/kubelet.conf"
+
 var kubeletServerHostRe = regexp.MustCompile(`server:\s*https://([^:/\s]+)`)
+var kubeletServerLineRe = regexp.MustCompile(`(?m)^([ \t]*server:[ \t]*["']?)https://([^:/\s"']+)(?::\d+)?(["']?[ \t]*\r?)$`)
 
 func (c *cyc) groupAPILB() {
 	r, ctx := c.r, c.ctx
@@ -226,6 +231,89 @@ table ip api_local_dnat {
 	c.pinHosts()
 	if c.hasAPILBPin() {
 		c.stripHostFromManagedBlock("interdc-zone-pins", c.v("cp_endpoint"))
+		c.rewriteKubeletServer()
+	}
+}
+
+// rewriteKubeletServer (opt-in via api_lb_rewrite_kubelet_server: true)
+// migrates /var/lib/k0s/kubelet.conf from a fallback endpoint listed in
+// cp_endpoint_fallback_names to https://<cp_endpoint>:6443 once local
+// 127.0.0.1:6443 is healthy and /etc/hosts carries the api-local-lb pin.
+// Never restarts k0sworker.service.
+func (c *cyc) rewriteKubeletServer() {
+	if !c.vb("api_lb_rewrite_kubelet_server") || !c.hasAPILBPin() {
+		return
+	}
+	ep := strings.TrimSpace(c.v("cp_endpoint"))
+	if ep == "" || !c.cfgScalar("cp_endpoint", ep) {
+		return
+	}
+	fallbacks := c.vs("cp_endpoint_fallback_names")
+	if len(fallbacks) == 0 {
+		return
+	}
+
+	r := c.r
+	rawPath := r.hp(kubeletKubeconfigPath)
+	fi, lerr := os.Lstat(rawPath)
+	if lerr != nil {
+		if !errors.Is(lerr, os.ErrNotExist) {
+			c.err("T12: kubelet.conf stat failed", "path", kubeletKubeconfigPath, "error", lerr)
+		}
+		return
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		c.err("T12: refusing symlink kubelet.conf", "path", kubeletKubeconfigPath)
+		return
+	}
+	resolved, cerr := k0sconfig.ConfinedHostPath(r.cfg.HostRoot, rawPath)
+	if cerr != nil {
+		c.err("T12: kubelet.conf path confinement failed", "path", kubeletKubeconfigPath, "error", cerr)
+		return
+	}
+	kb, err := k0sconfig.ReadConfigBounded(resolved, maxKubeletCfgBytes)
+	if err != nil {
+		c.err("T12: kubelet.conf unreadable — skipping server rewrite", "path", kubeletKubeconfigPath, "error", err)
+		return
+	}
+
+	isFallback := func(host string) bool {
+		if strings.EqualFold(host, ep) {
+			return false
+		}
+		return slices.ContainsFunc(fallbacks, func(fb string) bool {
+			fb = strings.TrimSpace(fb)
+			return fb != "" && strings.EqualFold(fb, host)
+		})
+	}
+
+	var matchedHost string
+	rewritten := kubeletServerLineRe.ReplaceAllFunc(kb, func(line []byte) []byte {
+		sub := kubeletServerLineRe.FindSubmatch(line)
+		if sub == nil {
+			return line
+		}
+		host := string(sub[2])
+		if !isFallback(host) {
+			return line
+		}
+		matchedHost = host
+		out := make([]byte, 0, len(sub[1])+len("https://")+len(ep)+len(":6443")+len(sub[3]))
+		out = append(out, sub[1]...)
+		out = append(out, "https://"...)
+		out = append(out, ep...)
+		out = append(out, ":6443"...)
+		out = append(out, sub[3]...)
+		return out
+	})
+	if matchedHost == "" || string(rewritten) == string(kb) {
+		return
+	}
+
+	changed, err := r.writeManaged(kubeletKubeconfigPath, rewritten, 0o600)
+	if err == nil && changed {
+		logger().Info("T12: rewrote kubelet.conf server from fallback name to cp_endpoint",
+			"path", kubeletKubeconfigPath, "from", matchedHost, "to", "https://"+ep+":6443")
 	}
 }
 

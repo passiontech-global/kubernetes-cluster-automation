@@ -5,7 +5,6 @@ package apiprober
 
 import (
 	"context"
-	"slices"
 	"sync"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
@@ -317,33 +316,14 @@ func (p *Prober) probeOne(ctx context.Context, b *backend,
 					svname, inPrimary := actionTarget(*b, svnameByAddr)
 					// Skip ArbitrateEnable (flock + disk reload + log spam) when
 					// foreign owner(s) hold primary MAINT and apiprober holds no claim (M-01).
-					if !st.drained && p.drainArbitrationEnabled() && p.drainLedger != nil {
-						if owners := p.drainLedger.Owners(p.eff.backend, svname); len(owners) > 0 && !slices.Contains(owners, hoststate.HAProxyOwnerAPIProber) {
-							return v
-						}
+					if !st.drained && p.hasForeignDrainOwner(svname) {
+						return v
 					}
-					enabled, heldByOwners, err := p.tryArbitratedEnable(ctx, svname, !inPrimary)
-					switch {
-					case err != nil:
-						log.Error("enable via HAProxy socket failed",
-							"backend", b.Name, "server", svname, "error", err)
-					case enabled:
-						st.drained = false
-						st.ok = 0
-						b.Status = "UP"
-						p.actions.WithLabelValues(b.Name, "enable").Inc()
-						if b.up() {
-							v.fresh = true
-						}
-						log.Info("ACTION: enabled backend — fresh again",
-							"backend", b.Name, "haproxyBackend", p.eff.backend,
-							"ok", p.eff.recoverC, "gap", gap)
-					default:
-						// Another owner (e.g. ccm_lease_loss) still holds MAINT.
-						st.drained = false
-						log.Info("drain arbitration: holding HAProxy server in MAINT — other owners remain",
-							"backend", b.Name, "haproxyBackend", p.eff.backend,
-							"server", svname, "owners", heldByOwners)
+					enabled, _ := p.enableMaintBackend(ctx, b, st, svname, inPrimary,
+						"ACTION: enabled backend — fresh again",
+						"ok", p.eff.recoverC, "gap", gap)
+					if enabled && b.up() {
+						v.fresh = true
 					}
 				} else {
 					log.Info("DRY-RUN: would enable backend",
@@ -358,4 +338,62 @@ func (p *Prober) probeOne(ctx context.Context, b *backend,
 		}
 	}
 	return v
+}
+
+func (p *Prober) hasForeignDrainOwner(svname string) bool {
+	if !p.drainArbitrationEnabled() || p.drainLedger == nil {
+		return false
+	}
+	for _, owner := range p.drainLedger.Owners(p.eff.backend, svname) {
+		if owner != hoststate.HAProxyOwnerAPIProber {
+			return true
+		}
+	}
+	return false
+}
+
+// ownsMaintOnlyByAPIProber reports whether apiprober owns MAINT for svname with
+// zero foreign owners (never touches manual MAINT or ccm_lease_loss MAINT).
+func (p *Prober) ownsMaintOnlyByAPIProber(st *backendState, svname string) bool {
+	if p.drainArbitrationEnabled() && p.drainLedger != nil {
+		owners := p.drainLedger.Owners(p.eff.backend, svname)
+		hasAPIProber := false
+		for _, owner := range owners {
+			if owner != hoststate.HAProxyOwnerAPIProber {
+				return false
+			}
+			hasAPIProber = true
+		}
+		return hasAPIProber || (len(owners) == 0 && st.drained)
+	}
+	return st.drained
+}
+
+func (p *Prober) enableMaintBackend(ctx context.Context, b *backend,
+	st *backendState, svname string, inPrimary bool,
+	actionMsg string, logAttrs ...any) (bool, error) {
+
+	log := logger()
+	enabled, heldByOwners, err := p.tryArbitratedEnable(ctx, svname, !inPrimary)
+	switch {
+	case err != nil:
+		log.Error("enable via HAProxy socket failed",
+			"backend", b.Name, "server", svname, "error", err)
+		return false, err
+	case enabled:
+		st.drained = false
+		st.ok = 0
+		b.Status = "UP"
+		p.actions.WithLabelValues(b.Name, "enable").Inc()
+		attrs := append([]any{"backend", b.Name, "haproxyBackend", p.eff.backend, "server", svname}, logAttrs...)
+		log.Info(actionMsg, attrs...)
+		return true, nil
+	default:
+		// Another owner (e.g. ccm_lease_loss) still holds MAINT.
+		st.drained = false
+		log.Info("drain arbitration: holding HAProxy server in MAINT — other owners remain",
+			"backend", b.Name, "haproxyBackend", p.eff.backend,
+			"server", svname, "owners", heldByOwners)
+		return false, nil
+	}
 }

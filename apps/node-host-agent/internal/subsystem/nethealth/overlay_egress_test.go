@@ -17,6 +17,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
@@ -45,7 +46,14 @@ func TestEgressRecoveryNeedsTwoFreshProbes(t *testing.T) {
 	e := overlayEnv(t, nil)
 	e.nlRules = []netlink.Rule{nlRule(1500, 100, "8.8.8.8")}
 	testutil.WriteFile(t, filepath.Join(e.state, "egress-state-8.8.8.8"), "relay\n")
-	e.pingOK["8.8.8.8|true"] = true // underlay back
+	e.pingOK["8.8.8.8|true"] = true // underlay back (ICMP + TCP)
+	e.tcpOK["8.8.8.8:53"] = true
+	e.n.cfg.tcpProbeMarked = func(_ context.Context, ip, port string, _ time.Duration) (error, error) {
+		if e.tcpOK[net.JoinHostPort(ip, port)] {
+			return nil, nil
+		}
+		return errors.New("mock tcp fail"), nil
+	}
 	// Cycle 1: probe=direct, ctr 1 < 2 → stays relay.
 	e.n.Cycle(context.Background())
 	if e.hasDeletedRule(func(r netlinkx.Rule) bool { return isRelayRule(r, 1500, 100, "8.8.8.8") }) {
@@ -209,6 +217,7 @@ func TestEgressStaleTableRulePruned(t *testing.T) {
 	e.nlRules = []netlink.Rule{nlRule(1500, 102, "8.8.8.8")}
 	testutil.WriteFile(t, filepath.Join(e.state, "egress-state-8.8.8.8"), "relay\n")
 	e.pingOK["8.8.8.8|true"] = true
+	e.tcpOK["8.8.8.8:53"] = true
 	e.n.checkOverlayEgress(context.Background())
 	if !e.hasDeletedRule(func(r netlinkx.Rule) bool { return isRelayRule(r, 1500, 102, "8.8.8.8") }) {
 		t.Fatalf("stale-table rule not pruned: deleted=%+v", e.nlDeleted)
@@ -231,6 +240,7 @@ func TestEgressStaleTableOnlyRuleNotHealFailed(t *testing.T) {
 	e.nlRules = []netlink.Rule{nlRule(1500, 102, "8.8.8.8")}
 	testutil.WriteFile(t, filepath.Join(e.state, "egress-state-8.8.8.8"), "direct\n")
 	e.pingOK["8.8.8.8|true"] = true
+	e.tcpOK["8.8.8.8:53"] = true
 	e.n.checkOverlayEgress(context.Background())
 	if !e.hasDeletedRule(func(r netlinkx.Rule) bool { return isRelayRule(r, 1500, 102, "8.8.8.8") }) {
 		t.Fatalf("stale-table rule not pruned: deleted=%+v", e.nlDeleted)
@@ -333,8 +343,8 @@ func TestEgressMarkedTCPProbeSkipsRuleDrop(t *testing.T) {
 	}
 	e.n.Cycle(context.Background())
 
-	if markedCalls != 1 {
-		t.Fatalf("tcpProbeMarked calls = %d, want 1", markedCalls)
+	if markedCalls != egressTCPProbeCount {
+		t.Fatalf("tcpProbeMarked calls = %d, want %d", markedCalls, egressTCPProbeCount)
 	}
 	isPref1500 := func(r netlinkx.Rule) bool { return r.Priority == 1500 }
 	if e.hasAddedRule(isPref1500) || e.hasDeletedRule(isPref1500) {
@@ -426,6 +436,7 @@ func TestEgressRuleMutationErrorSuppressesActionAndMetric(t *testing.T) {
 		}
 		testutil.WriteFile(t, filepath.Join(e.state, "egress-state-8.8.8.8"), "relay\n")
 		e.pingOK["8.8.8.8|true"] = true
+		e.tcpOK["8.8.8.8:53"] = true
 		e.nlDelFail = func(netlinkx.Rule) error { return errCmdFail }
 
 		// Reach ConsecNeeded=2 so recovery tries rule del.
@@ -514,5 +525,160 @@ func TestOverlayEgressMixedIPv4IPv6KernelDumpAndFwmarkFamily(t *testing.T) {
 		if netlinkx.IsProtectedKernelRule(r) || netlinkx.IsReservedRouteTable(r.Table) {
 			t.Fatalf("overlay_egress deleted protected/reserved rule: %+v", r)
 		}
+	}
+}
+
+func TestEgressTCPFirstIgnoresICMPSuccessAndFailsOver(t *testing.T) {
+	// LANIT transit TCP-SYN-only scrubbing: ICMP passes while TCP fails.
+	// Must NOT short-circuit on ICMP success — immediately fails over to relay.
+	e := overlayEnv(t, nil)
+	e.pingOK["8.8.8.8|true"] = true
+	e.tcpOK["8.8.8.8:53"] = false
+
+	e.n.Cycle(context.Background())
+
+	if !e.hasAddedRule(func(r netlinkx.Rule) bool { return isRelayRule(r, 1500, 100, "8.8.8.8") }) {
+		t.Fatalf("expected failover to relay when TCP fails despite ICMP passing, added=%+v", e.nlAdded)
+	}
+	if got := fsx.ReadTrimmed(filepath.Join(e.state, "egress-state-8.8.8.8")); got != "relay" {
+		t.Fatalf("committed=%q want relay", got)
+	}
+}
+
+func TestEgressPartialTCPFailureTriggersRelayOnDirect(t *testing.T) {
+	// Direct mode with 2/3 clean TCP connects and 3rd failing (partial SYN loss):
+	// must fail over to relay even when ICMP succeeds.
+	e := overlayEnv(t, nil)
+	e.pingOK["8.8.8.8|true"] = true
+	attempts := 0
+	e.n.cfg.tcpProbe = func(_ context.Context, _, _ string, _ time.Duration) error {
+		attempts++
+		if attempts < 3 {
+			return nil
+		}
+		return errors.New("i/o timeout")
+	}
+
+	e.n.Cycle(context.Background())
+
+	if attempts != 3 {
+		t.Fatalf("tcpProbe attempts = %d, want 3", attempts)
+	}
+	if !e.hasAddedRule(func(r netlinkx.Rule) bool { return isRelayRule(r, 1500, 100, "8.8.8.8") }) {
+		t.Fatalf("partial TCP SYN loss did not fail over to relay, added=%+v", e.nlAdded)
+	}
+}
+
+func TestEgressRecoveryRequiresThreeCleanTCPConnectsPerCycle(t *testing.T) {
+	t.Run("marked_probe_2_of_3_clean_stays_relay_and_resets_counter", func(t *testing.T) {
+		e := overlayEnv(t, nil)
+		e.nlRules = []netlink.Rule{nlRule(1500, 100, "8.8.8.8")}
+		testutil.WriteFile(t, filepath.Join(e.state, "egress-state-8.8.8.8"), "relay\n")
+		e.pingOK["8.8.8.8|true"] = true
+
+		cycleCall := 0
+		failOnThird := true
+		e.n.cfg.tcpProbeMarked = func(_ context.Context, _, _ string, _ time.Duration) (error, error) {
+			cycleCall++
+			if failOnThird && cycleCall == 3 {
+				return errors.New("syn timeout"), nil
+			}
+			return nil, nil
+		}
+
+		// Cycle 1: all 3 clean -> ctr = 1 < 2 (stays relay).
+		failOnThird = false
+		cycleCall = 0
+		e.n.Cycle(context.Background())
+		if cycleCall != 3 {
+			t.Fatalf("cycle 1 tcpProbeMarked calls = %d, want 3", cycleCall)
+		}
+		if e.hasDeletedRule(func(r netlinkx.Rule) bool { return isRelayRule(r, 1500, 100, "8.8.8.8") }) {
+			t.Fatal("recovered after only 1 cycle")
+		}
+
+		// Cycle 2: 2 succeed, 3rd fails -> stays relay and resets ctr to 0!
+		failOnThird = true
+		cycleCall = 0
+		e.n.Cycle(context.Background())
+		if cycleCall != 3 {
+			t.Fatalf("cycle 2 tcpProbeMarked calls = %d, want 3", cycleCall)
+		}
+		if got := fsx.ReadTrimmed(filepath.Join(e.state, "egress-state-8.8.8.8")); got != "relay" {
+			t.Fatalf("committed=%q want relay after 2/3 TCP connects", got)
+		}
+
+		// Cycle 3: 3/3 clean -> ctr = 1 (was reset by cycle 2!) -> still relay.
+		failOnThird = false
+		cycleCall = 0
+		e.n.Cycle(context.Background())
+		if got := fsx.ReadTrimmed(filepath.Join(e.state, "egress-state-8.8.8.8")); got != "relay" {
+			t.Fatalf("committed=%q want relay (counter should have reset on cycle 2)", got)
+		}
+
+		// Cycle 4: 3/3 clean -> ctr = 2 -> recovers to direct.
+		cycleCall = 0
+		e.n.Cycle(context.Background())
+		if got := fsx.ReadTrimmed(filepath.Join(e.state, "egress-state-8.8.8.8")); got != "direct" {
+			t.Fatalf("committed=%q want direct after 2 consecutive 3/3 cycles", got)
+		}
+		if !e.hasDeletedRule(func(r netlinkx.Rule) bool { return isRelayRule(r, 1500, 100, "8.8.8.8") }) {
+			t.Fatalf("relay rule not deleted on recovery, deleted=%+v", e.nlDeleted)
+		}
+	})
+
+	t.Run("rule_drop_fallback_runs_3_probes_inside_single_drop_window", func(t *testing.T) {
+		e := overlayEnv(t, nil)
+		e.nlRules = []netlink.Rule{
+			{Family: unix.AF_INET, Priority: 1390, Table: unix.RT_TABLE_MAIN, Mark: 0x2000},
+			nlRule(1500, 100, "8.8.8.8"),
+		}
+		testutil.WriteFile(t, filepath.Join(e.state, "egress-state-8.8.8.8"), "relay\n")
+		e.pingOK["8.8.8.8|true"] = true
+
+		calls := 0
+		e.n.cfg.tcpProbe = func(_ context.Context, _, _ string, _ time.Duration) error {
+			calls++
+			if calls == 2 {
+				return errors.New("transient syn drop")
+			}
+			return nil
+		}
+
+		e.n.Cycle(context.Background())
+
+		// Stopped immediately on 2nd failure; rule dropped & restored exactly once.
+		if calls != 2 {
+			t.Fatalf("tcpProbe calls = %d, want 2 (fail-fast inside 3-attempt check)", calls)
+		}
+		isRelay := func(r netlinkx.Rule) bool { return isRelayRule(r, 1500, 100, "8.8.8.8") }
+		if !e.hasDeletedRule(isRelay) {
+			t.Fatal("relay rule not dropped for fallback probe window")
+		}
+		if got := e.countAddedRules(isRelay); got != 1 {
+			t.Fatalf("relay rule restore count = %d, want 1", got)
+		}
+		if got := fsx.ReadTrimmed(filepath.Join(e.state, "egress-state-8.8.8.8")); got != "relay" {
+			t.Fatalf("committed=%q want relay", got)
+		}
+	})
+}
+
+func TestEgressEmptyTCPPortUsesICMPOnly(t *testing.T) {
+	e := overlayEnv(t, func(wd *watchdogconf.Config) {
+		wd.OverlayEgressTCP = map[string]string{}
+	})
+	e.nlRules = []netlink.Rule{
+		{Family: unix.AF_INET, Priority: 1390, Table: unix.RT_TABLE_MAIN, Mark: 0x2000},
+		nlRule(1500, 100, "8.8.8.8"),
+	}
+	testutil.WriteFile(t, filepath.Join(e.state, "egress-state-8.8.8.8"), "relay\n")
+	e.pingOK["8.8.8.8|true"] = true
+
+	e.n.Cycle(context.Background())
+	e.n.Cycle(context.Background())
+
+	if got := fsx.ReadTrimmed(filepath.Join(e.state, "egress-state-8.8.8.8")); got != "direct" {
+		t.Fatalf("committed=%q want direct for ICMP-only relay", got)
 	}
 }

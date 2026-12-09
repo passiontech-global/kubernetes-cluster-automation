@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -965,4 +967,95 @@ func TestAPILBStoppedUnitStartsWithoutDoubleBounce(t *testing.T) {
 	if len(sr.CallsMatching("systemctl restart api-local-lb.service")) != 0 {
 		t.Fatalf("stopped api-local-lb double-bounced with restart: %v", sr.CallsMatching("api-local-lb"))
 	}
+}
+
+func TestAPILBRewriteKubeletServer(t *testing.T) {
+	const fallbackKubeconfig = "apiVersion: v1\n" +
+		"kind: Config\n" +
+		"clusters:\n" +
+		"- cluster:\n" +
+		"    certificate-authority-data: LS0tCg==\n" +
+		"    server: https://api2.test.internal:6443\n" +
+		"  name: k0s\n"
+
+	t.Run("default_opt_in_false_does_not_rewrite", func(t *testing.T) {
+		r, _, c := apilbFixture(t, "")
+		hostWrite(t, r, "/var/lib/k0s/kubelet.conf", fallbackKubeconfig)
+		c.groupAPILB()
+		if got := hostRead(t, r, "/var/lib/k0s/kubelet.conf"); got != fallbackKubeconfig {
+			t.Fatalf("unexpected rewrite when api_lb_rewrite_kubelet_server is unset:\n%s", got)
+		}
+	})
+
+	t.Run("opt_in_rewrites_fallback_when_local_lb_healthy_without_k0sworker_restart", func(t *testing.T) {
+		r, sr, c := apilbFixture(t, "api_lb_rewrite_kubelet_server: true\n")
+		hostWrite(t, r, "/var/lib/k0s/kubelet.conf", fallbackKubeconfig)
+		sr.On("dpkg-query -W -f=${Status} ${Version} haproxy", "install ok installed 2.8.30-0ubuntu0.24.04.2")
+		c.groupAPILB()
+		if c.errs != 0 {
+			t.Fatalf("happy rewrite counted errors: %d", c.errs)
+		}
+		got := hostRead(t, r, "/var/lib/k0s/kubelet.conf")
+		if !strings.Contains(got, "    server: https://api.test.internal:6443\n") {
+			t.Fatalf("server URL not rewritten to cp_endpoint:\n%s", got)
+		}
+		if strings.Contains(got, "api2.test.internal") {
+			t.Fatalf("fallback host remained after rewrite:\n%s", got)
+		}
+		if !strings.Contains(got, "certificate-authority-data: LS0tCg==") {
+			t.Fatalf("CA data lost in rewrite:\n%s", got)
+		}
+		if calls := sr.CallsMatching("k0sworker"); len(calls) != 0 {
+			t.Fatalf("kubelet rewrite must not restart k0sworker: %v", calls)
+		}
+	})
+
+	t.Run("probe_failure_does_not_rewrite", func(t *testing.T) {
+		r, sr, c := apilbFixture(t, "api_lb_rewrite_kubelet_server: true\n")
+		hostWrite(t, r, "/var/lib/k0s/kubelet.conf", fallbackKubeconfig)
+		sr.On("dpkg-query -W -f=${Status} ${Version} haproxy", "install ok installed 2.8.30-0ubuntu0.24.04.2")
+		r.cfg.TCPProbe = tcpProbeFake(map[string]bool{})
+		c.groupAPILB()
+		if got := hostRead(t, r, "/var/lib/k0s/kubelet.conf"); got != fallbackKubeconfig {
+			t.Fatalf("rewrote kubelet.conf despite dead 127.0.0.1:6443:\n%s", got)
+		}
+	})
+
+	t.Run("non_fallback_static_ip_not_rewritten", func(t *testing.T) {
+		staticCfg := strings.ReplaceAll(fallbackKubeconfig, "api2.test.internal", "10.0.1.50")
+		r, sr, c := apilbFixture(t, "api_lb_rewrite_kubelet_server: true\n")
+		hostWrite(t, r, "/var/lib/k0s/kubelet.conf", staticCfg)
+		sr.On("dpkg-query -W -f=${Status} ${Version} haproxy", "install ok installed 2.8.30-0ubuntu0.24.04.2")
+		c.groupAPILB()
+		if got := hostRead(t, r, "/var/lib/k0s/kubelet.conf"); got != staticCfg {
+			t.Fatalf("rewrote non-fallback static IP server:\n%s", got)
+		}
+	})
+
+	t.Run("symlink_kubelet_conf_refused_with_error", func(t *testing.T) {
+		r, sr, c := apilbFixture(t, "api_lb_rewrite_kubelet_server: true\n")
+		sr.On("dpkg-query -W -f=${Status} ${Version} haproxy", "install ok installed 2.8.30-0ubuntu0.24.04.2")
+		target := filepath.Join(t.TempDir(), "outside.conf")
+		if err := os.WriteFile(target, []byte(fallbackKubeconfig), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		linkPath := r.hp("/var/lib/k0s/kubelet.conf")
+		if err := os.MkdirAll(filepath.Dir(linkPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, linkPath); err != nil {
+			t.Fatal(err)
+		}
+		c.groupAPILB()
+		if c.errs == 0 {
+			t.Fatal("expected cycle error when kubelet.conf is a symlink")
+		}
+		got, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != fallbackKubeconfig {
+			t.Fatalf("symlink target was modified:\n%s", got)
+		}
+	})
 }

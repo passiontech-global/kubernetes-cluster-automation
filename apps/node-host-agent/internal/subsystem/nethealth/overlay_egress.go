@@ -356,6 +356,105 @@ func (n *NetHealth) healEgressRelayDrift(
 	return comm
 }
 
+const (
+	egressTCPProbeCount   = 3
+	egressTCPProbeTimeout = 5 * time.Second
+)
+
+func (n *NetHealth) markEgressICMPBlocked(icmpBlk, r, tcpPort string) {
+	if _, err := os.Stat(icmpBlk); err != nil {
+		if werr := fsx.WriteFileAtomic(icmpBlk,
+			strconv.FormatInt(n.cfg.Clock.Now().Unix(), 10)+"\n"); werr != nil {
+			logger().Warn("nethealth: egress "+
+				"icmp-blocked marker write failed",
+				"path", icmpBlk, "error", werr)
+		}
+		n.state.AppendLog(fmt.Sprintf(
+			"egress %s: ICMP blocked but tcp/%s alive — treat as direct (provider blocks ICMP?)", r, tcpPort))
+	}
+}
+
+func (n *NetHealth) probeEgressTCP(
+	ctx context.Context,
+	r, live string,
+	table int,
+	tcpPort string,
+) (clean, unprobeable bool) {
+	if live != "relay" {
+		for range egressTCPProbeCount {
+			if ctx.Err() != nil {
+				return false, false
+			}
+			if err := n.cfg.tcpProbe(ctx, r, tcpPort, egressTCPProbeTimeout); err != nil {
+				return false, false
+			}
+		}
+		return ctx.Err() == nil, false
+	}
+
+	// live == "relay": try SO_MARK=0x2000 first so all 3 clean connects run
+	// without dropping the live pref-1500 relay rule.
+	markedClean := 0
+	for range egressTCPProbeCount {
+		if ctx.Err() != nil {
+			return false, false
+		}
+		probeErr, markErr := n.cfg.tcpProbeMarked(ctx, r, tcpPort, egressTCPProbeTimeout)
+		if markErr != nil {
+			if !errors.Is(markErr, unix.EPERM) && !errors.Is(markErr, unix.EACCES) && !errors.Is(markErr, unix.ENOPROTOOPT) {
+				logger().Debug("nethealth: marked tcp probe failed to set SO_MARK — falling back to rule drop",
+					"relay", r, "error", markErr)
+			}
+			break
+		}
+		if probeErr != nil {
+			return false, false
+		}
+		markedClean++
+	}
+	if markedClean == egressTCPProbeCount {
+		return ctx.Err() == nil, false
+	}
+
+	relayRule, derr := egressRelayRule(r, table)
+	if derr == nil {
+		derr = n.ruleDel(relayRule)
+	}
+	if derr != nil {
+		logger().Warn("nethealth: probe-window rule del "+
+			"failed — skipping TCP fallback probe this cycle",
+			"relay", r, "table", table, "error", derr)
+		return false, true
+	}
+
+	fallbackClean := true
+	for range egressTCPProbeCount {
+		if ctx.Err() != nil {
+			fallbackClean = false
+			break
+		}
+		if err := n.cfg.tcpProbe(ctx, r, tcpPort, egressTCPProbeTimeout); err != nil {
+			fallbackClean = false
+			break
+		}
+	}
+	if ctx.Err() != nil {
+		fallbackClean = false
+	}
+
+	aerr := n.ruleAdd(relayRule)
+	if aerr != nil {
+		aerr = n.ruleAdd(relayRule)
+	}
+	if aerr != nil {
+		logger().Warn("nethealth: probe-window rule "+
+			"restore failed — relay rule left removed "+
+			"until next cycle's drift heal",
+			"relay", r, "table", table, "error", aerr)
+	}
+	return fallbackClean, false
+}
+
 func (n *NetHealth) probeEgressUnderlay(
 	ctx context.Context,
 	r, live string,
@@ -363,72 +462,26 @@ func (n *NetHealth) probeEgressUnderlay(
 	tcpPort string,
 ) (probe string, unprobeable bool) {
 	icmpBlk := filepath.Join(n.cfg.WatchdogStateDir, "egress-icmpblk-"+r)
+	if tcpPort != "" {
+		tcpClean, unprobe := n.probeEgressTCP(ctx, r, live, table, tcpPort)
+		if unprobe {
+			return "relay", true
+		}
+		if !tcpClean {
+			return "relay", false
+		}
+		if ok, _ := n.cfg.ping(ctx, r, 2, 4, true); ok {
+			_ = os.Remove(icmpBlk)
+		} else {
+			n.markEgressICMPBlocked(icmpBlk, r, tcpPort)
+		}
+		return "direct", false
+	}
 	if ok, _ := n.cfg.ping(ctx, r, 2, 4, true); ok {
 		_ = os.Remove(icmpBlk)
 		return "direct", false
 	}
-	if tcpPort == "" {
-		return "relay", false
-	}
-	hadRule := live == "relay"
-	markDirect := func() {
-		if _, err := os.Stat(icmpBlk); err != nil {
-			if werr := fsx.WriteFileAtomic(icmpBlk,
-				strconv.FormatInt(n.cfg.Clock.Now().Unix(), 10)+"\n"); werr != nil {
-				logger().Warn("nethealth: egress "+
-					"icmp-blocked marker write failed",
-					"path", icmpBlk, "error", werr)
-			}
-			n.state.AppendLog(fmt.Sprintf(
-				"egress %s: ICMP blocked but tcp/%s alive — treat as direct (provider blocks ICMP?)", r, tcpPort))
-		}
-	}
-	ruleDropped := false
-	var relayRule netlinkx.Rule
-	if hadRule {
-		probeErr, markErr := n.cfg.tcpProbeMarked(ctx, r, tcpPort, 5*time.Second)
-		if markErr == nil {
-			if probeErr == nil {
-				markDirect()
-				return "direct", false
-			}
-			return "relay", false
-		}
-		if !errors.Is(markErr, unix.EPERM) && !errors.Is(markErr, unix.EACCES) && !errors.Is(markErr, unix.ENOPROTOOPT) {
-			logger().Debug("nethealth: marked tcp probe failed to set SO_MARK — falling back to rule drop",
-				"relay", r, "error", markErr)
-		}
-		var derr error
-		relayRule, derr = egressRelayRule(r, table)
-		if derr == nil {
-			derr = n.ruleDel(relayRule)
-		}
-		if derr != nil {
-			logger().Warn("nethealth: probe-window rule del "+
-				"failed — skipping TCP fallback probe this cycle",
-				"relay", r, "table", table, "error", derr)
-			return "relay", true
-		}
-		ruleDropped = true
-	}
-	probe = "relay"
-	if n.cfg.tcpProbe(ctx, r, tcpPort, 5*time.Second) == nil {
-		probe = "direct"
-		markDirect()
-	}
-	if ruleDropped {
-		aerr := n.ruleAdd(relayRule)
-		if aerr != nil {
-			aerr = n.ruleAdd(relayRule)
-		}
-		if aerr != nil {
-			logger().Warn("nethealth: probe-window rule "+
-				"restore failed — relay rule left removed "+
-				"until next cycle's drift heal",
-				"relay", r, "table", table, "error", aerr)
-		}
-	}
-	return probe, false
+	return "relay", false
 }
 
 func (n *NetHealth) applyEgressProbeResult(

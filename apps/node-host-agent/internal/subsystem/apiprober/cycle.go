@@ -107,13 +107,18 @@ func (p *Prober) Cycle(ctx context.Context) {
 	}
 	_ = fresh
 
+	idxByName := make(map[string]int, len(backends))
+	for i := range backends {
+		idxByName[backends[i].Name] = i
+	}
+
 	// Re-apply drains HAProxy forgot — runtime disables are not
 	// persistent, so after a HAProxy restart a previously-drained
 	// wedged backend shows UP again. Runs before the drain phase:
 	// the stale loop below owns re-apply for its own entries (skip
 	// duplicates). Only discovered rows can show UP again — statics
 	// are constants with no HAProxy state to forget.
-	p.reapplyDrains(ctx, stale, statusByName, svnameByAddr, primaryFresh)
+	p.reapplyDrains(ctx, backends, idxByName, stale, statusByName, svnameByAddr, primaryFresh)
 
 	// Drain phase — after the fresh count for this cycle is final.
 	// usablePrimaryFresh snapshots the pre-drain discovered fresh
@@ -122,7 +127,7 @@ func (p *Prober) Cycle(ctx context.Context) {
 	// for the VIP bypass decision — unlike the decremented fence
 	// budget below.
 	usablePrimaryFresh := primaryFresh
-	p.drainStale(ctx, stale, statusByName, svnameByAddr, wdir, &primaryFresh)
+	p.drainStale(ctx, backends, idxByName, stale, statusByName, svnameByAddr, wdir, &primaryFresh)
 
 	// VIP phase (sig14b): *_lb entries round-robin across controllers,
 	// so when any direct controller is wedged/drained AND >=1
@@ -134,6 +139,12 @@ func (p *Prober) Cycle(ctx context.Context) {
 	// the VIP's current drained state instead of routing back onto a
 	// known-wedged controller (H-11).
 	p.syncVIP(ctx, backends, stale, usablePrimaryFresh, primaryFresh, probeErrPrimary)
+
+	// Emergency un-drain guard (<NOSRV> prevention): if HAProxy UP count
+	// drops to 0 while an apiprober-owned backend sits in MAINT with zero
+	// foreign owners, re-enable it immediately rather than starving kubelet
+	// TokenReview/SAR.
+	p.emergencyUndrain(ctx, backends, stale, svnameByAddr)
 
 	// Export per-backend enabled state after all transitions.
 	p.exportEnabled(backends)

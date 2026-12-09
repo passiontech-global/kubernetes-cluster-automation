@@ -350,3 +350,95 @@ func TestDrainArbitrationSkipsCompanionsAndBusyLoopWhileForeignOwnerHolds(t *tes
 		t.Fatalf("enabled primary while ccm_lease_loss holds primary: %v", ha.commands())
 	}
 }
+
+func TestEmergencyUndrainBlockedByForeignOwnerAndAllowedWhenOnlyAPIProber(t *testing.T) {
+	t.Run("foreign_owner_blocks_emergency_undrain", func(t *testing.T) {
+		dir := t.TempDir()
+		ledger := hoststate.NewHAProxyDrainLedger(dir)
+		if err := ledger.EnterFrom("kube_apiserver", "hub1", hoststate.HAProxyOwnerAPIProber); err != nil {
+			t.Fatal(err)
+		}
+		if err := ledger.EnterFrom("kube_apiserver", "hub1", hoststate.HAProxyOwnerCCMLeaseLoss); err != nil {
+			t.Fatal(err)
+		}
+
+		s1 := newAPIStub(t)
+		s2 := newAPIStub(t)
+		s1.set(100, 200)
+		s2.set(50, 50)
+		ha := newFakeHAProxy(t, [2]string{"hub1", s1.addr()}, [2]string{"hub2", s2.addr()})
+		ha.disabled["hub1"] = true
+		ha.statuses["hub2"] = "DOWN"
+
+		p, err := New(Config{
+			SocketPath:       ha.sockPath,
+			BackendName:      "kube_apiserver",
+			WatchdogStateDir: dir,
+			DrainLedger:      ledger,
+			Mode:             ModeEnforce,
+			FailCycles:       1,
+			FrozenCycles:     1,
+			RecoverCycles:    3,
+			GapMin:           10,
+			HTTPClient:       s1.srv.Client(),
+			GuardSrc:         NewGuardReloader(t.TempDir()+"/absent.conf", GuardDefaults{}),
+		}, prometheus.NewRegistry())
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.stateFor("hub1").drained = true
+
+		p.Cycle(context.Background())
+
+		if hasCmd(ha.commands(), "enable server kube_apiserver/hub1") {
+			t.Fatalf("emergencyUndrain bypassed foreign owner ccm_lease_loss: %v", ha.commands())
+		}
+		if got := ledger.Owners("kube_apiserver", "hub1"); !slices.Contains(got, hoststate.HAProxyOwnerCCMLeaseLoss) {
+			t.Fatalf("expected ccm_lease_loss owner preserved, got %v", got)
+		}
+	})
+
+	t.Run("only_apiprober_owner_allows_emergency_undrain_even_after_restart", func(t *testing.T) {
+		dir := t.TempDir()
+		ledger := hoststate.NewHAProxyDrainLedger(dir)
+		if err := ledger.EnterFrom("kube_apiserver", "hub1", hoststate.HAProxyOwnerAPIProber); err != nil {
+			t.Fatal(err)
+		}
+
+		s1 := newAPIStub(t)
+		s2 := newAPIStub(t)
+		s1.set(100, 200)
+		s2.set(50, 50)
+		ha := newFakeHAProxy(t, [2]string{"hub1", s1.addr()}, [2]string{"hub2", s2.addr()})
+		ha.disabled["hub1"] = true
+		ha.statuses["hub2"] = "DOWN"
+
+		p, err := New(Config{
+			SocketPath:        ha.sockPath,
+			BackendName:       "kube_apiserver",
+			CompanionBackends: []string{"konn_back"},
+			WatchdogStateDir:  dir,
+			DrainLedger:       ledger,
+			Mode:              ModeEnforce,
+			FailCycles:        1,
+			FrozenCycles:      1,
+			RecoverCycles:     3,
+			GapMin:            10,
+			HTTPClient:        s1.srv.Client(),
+			GuardSrc:          NewGuardReloader(t.TempDir()+"/absent.conf", GuardDefaults{}),
+		}, prometheus.NewRegistry())
+		if err != nil {
+			t.Fatal(err)
+		}
+		// st.drained deliberately left false (e.g., fresh process restart where
+		// only drainLedger persisted apiprober ownership).
+		p.Cycle(context.Background())
+
+		if !hasCmd(ha.commands(), "enable server kube_apiserver/hub1") {
+			t.Fatalf("expected emergency enable for apiprober-owned hub1: %v", ha.commands())
+		}
+		if got := ledger.Owners("kube_apiserver", "hub1"); len(got) != 0 {
+			t.Fatalf("expected apiprober claim released after emergency enable, got %v", got)
+		}
+	})
+}
