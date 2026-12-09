@@ -149,5 +149,18 @@ func (p *Probe) emitXactTextfile(h *hygieneResult) {
 		b.Header("kine_db_sequence_utilization_ratio", seqUtilHelp)
 		b.Header("kine_db_id_int4_hazard", idHazardHelp)
 	}
+	// W17-P0-3: Kine HA sequence-hole burn & rollback telemetry.
+	xactRateHelp := "Per-cycle delta transaction rollback rate delta(xact_rollback) / (delta(xact_commit) + delta(xact_rollback)) on the kine database, clamped [0, 1]."
+	if h.xactSeen {
+		b.Gauge("kine_db_xact_rollback_rate", xactRateHelp, h.xactRollbackRate)
+	} else {
+		b.Header("kine_db_xact_rollback_rate", xactRateHelp)
+	}
+	seqBurnHelp := "Per-cycle sequence-hole burn ratio delta(kine_id_seq.last_value) / max(delta(n_tup_ins), 1) when delta(last_value) >= 1000, else 0."
+	if h.seqHoleSeen {
+		b.Gauge("kine_db_sequence_hole_burn_ratio", seqBurnHelp, h.seqHoleBurnRatio)
+	} else {
+		b.Header("kine_db_sequence_hole_burn_ratio", seqBurnHelp)
+	}
 	p.d.EmitTextfile(xactPromFile, &b)
 }

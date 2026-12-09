@@ -60,8 +60,13 @@ const remediationNodeNameAnno = "remediation.medik8s.io/node-name"
 // (even those <= 16m) or values overwritten by an operator.
 // Zero value is ready for use.
 type StampTracker struct {
-	mu    sync.Mutex
-	owned map[string]string
+	// FreezeNamespace overrides the namespace holding
+	// node-automation-freeze (empty defaults to DefaultFreezeNamespace).
+	FreezeNamespace string
+
+	mu     sync.Mutex
+	owned  map[string]string
+	freeze FreezeReader
 }
 
 var defaultStampTracker StampTracker
@@ -150,25 +155,56 @@ func (t *StampTracker) StampMaintenanceTargets(ctx context.Context, cs kubernete
 	}
 	t.pruneMissing(nodes)
 	all, names, readErr := maintenanceStampTargets(ctx, cs, dyn, nodes, now)
+	fs, freezeErr := t.freeze.ReadFresh(ctx, cs, t.FreezeNamespace, now)
+	if freezeErr != nil {
+		readErr = errors.Join(readErr, fmt.Errorf("read %s/%s: %w", t.freeze.ns(t.FreezeNamespace), FreezeConfigMapName, freezeErr))
+	}
 	if readErr != nil {
 		logf.FromContext(ctx).Info("WARN: maintenance signal read failed — skipping unstamp of active holds (fail closed)",
 			"error", readErr)
 	}
-	stamp := now.Add(maintenanceStampTTL).UTC().Format(time.RFC3339)
+	maintUntil := now.Add(maintenanceStampTTL).UTC()
+	stamp := maintUntil.Format(time.RFC3339)
 	floor := now.Add(maintenanceStampRefreshFloor)
+	freezeFloor := now.Add(freezeRefreshFloor)
+	var freezeUntil time.Time
+	var freezeStamp string
+	if fs.Active {
+		// Cap node annotation stamps at <=10m rolling even when expiresAt is
+		// far in the future so an operator deleting the freeze ConfigMap
+		// after a controller restart never leaves L1 agents frozen for hours.
+		freezeUntil = now.Add(freezeRollingTTL).UTC()
+		if fs.HasExpiry && fs.ExpiresAt.UTC().Before(freezeUntil) {
+			freezeUntil = fs.ExpiresAt.UTC()
+		}
+		freezeStamp = freezeUntil.Format(time.RFC3339)
+	}
 	var stampPatch, unstampPatch []byte
+	stampPatches := map[string][]byte{}
+	patchStamp := func(val string) ([]byte, error) {
+		if p, ok := stampPatches[val]; ok {
+			return p, nil
+		}
+		p, perr := kube.MergePatchAnnos(map[string]any{
+			nodecond.AnnoClusterMaintenanceUntil: val,
+		})
+		if perr != nil {
+			return nil, perr
+		}
+		stampPatches[val] = p
+		return p, nil
+	}
 	for i := range nodes {
 		n := &nodes[i]
-		if all || names[n.Name] {
+		normalHeld := all || names[n.Name]
+		if normalHeld && !fs.Active {
 			if parsed, ok := kube.ParseAnnoTime(n.Annotations[nodecond.AnnoClusterMaintenanceUntil]); ok &&
 				parsed.After(floor) {
 				continue // stamp fresh enough — skip the write without claiming foreign stamps
 			}
 			if stampPatch == nil {
 				var perr error
-				stampPatch, perr = kube.MergePatchAnnos(map[string]any{
-					nodecond.AnnoClusterMaintenanceUntil: stamp,
-				})
+				stampPatch, perr = patchStamp(stamp)
 				if perr != nil {
 					return
 				}
@@ -176,6 +212,41 @@ func (t *StampTracker) StampMaintenanceTargets(ctx context.Context, cs kubernete
 			if _, err := cs.CoreV1().Nodes().Patch(ctx, n.Name,
 				types.MergePatchType, stampPatch, metav1.PatchOptions{}); err == nil {
 				t.record(n.Name, stamp)
+			}
+			continue
+		}
+		if fs.Active {
+			targetTime := freezeUntil
+			targetVal := freezeStamp
+			if normalHeld && maintUntil.After(targetTime) {
+				targetTime = maintUntil
+				targetVal = stamp
+			}
+			v, hasAnno := n.Annotations[nodecond.AnnoClusterMaintenanceUntil]
+			if hasAnno {
+				if parsed, parsedOK := kube.ParseAnnoTime(v); parsedOK {
+					if !t.owns(n.Name, v) && parsed.After(targetTime) {
+						continue // never shorten a longer manual operator stamp
+					}
+					shortenedExpiry := !normalHeld && fs.HasExpiry && t.owns(n.Name, v) && parsed.After(fs.ExpiresAt)
+					if !shortenedExpiry {
+						effFloor := freezeFloor
+						if normalHeld {
+							effFloor = floor
+						}
+						if parsed.Equal(targetTime) || (parsed.After(effFloor) && (!fs.HasExpiry || normalHeld || !parsed.After(fs.ExpiresAt))) {
+							continue
+						}
+					}
+				}
+			}
+			p, perr := patchStamp(targetVal)
+			if perr != nil {
+				return
+			}
+			if _, err := cs.CoreV1().Nodes().Patch(ctx, n.Name,
+				types.MergePatchType, p, metav1.PatchOptions{}); err == nil {
+				t.record(n.Name, targetVal)
 			}
 			continue
 		}

@@ -20,6 +20,8 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/testhelp"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
@@ -167,5 +169,54 @@ func TestMaintenanceStamperFeedsPartitionGuardIndependentlyOfHealthProbes(t *tes
 	r.stamp(t.Context())
 	if frozen, reason := pol.PartitionFrozen(); !frozen || reason != "not_ready" {
 		t.Fatalf("expected maintenanceStamperRunnable to feed PartitionGuard freeze without cluster-health-probes, got (%v, %q)", frozen, reason)
+	}
+}
+
+func TestMaintenanceStamperPropagatesEmergencyFreezeConfigMap(t *testing.T) {
+	base := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	w1 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "w1"}}
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "custom-ops",
+			Name:      maintenance.FreezeConfigMapName,
+		},
+		Data: map[string]string{
+			"freeze": "true",
+			"reason": "emergency",
+		},
+	}
+	cs := fake.NewSimpleClientset(w1, cm)
+	cur := base
+	r := &maintenanceStamperRunnable{
+		cs:      cs,
+		dyn:     nil,
+		now:     func() time.Time { return cur },
+		tracker: maintenance.StampTracker{FreezeNamespace: "custom-ops"},
+	}
+
+	r.stamp(t.Context())
+	got, err := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := base.Add(10 * time.Minute).UTC().Format(time.RFC3339)
+	if got.Annotations[nodecond.AnnoClusterMaintenanceUntil] != want {
+		t.Fatalf("freeze stamp = %q, want %q", got.Annotations[nodecond.AnnoClusterMaintenanceUntil], want)
+	}
+
+	// Delete ConfigMap and verify stamp clears cleanly.
+	if err := cs.CoreV1().ConfigMaps("custom-ops").Delete(t.Context(), maintenance.FreezeConfigMapName, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// Note: dyn=nil fails maintenance targets read, so pass a minimal fake dyn for clean unstamp.
+	r.dyn = testhelp.NewDynamicClient()
+	cur = base.Add(time.Minute)
+	r.stamp(t.Context())
+	got2, err := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if val, ok := got2.Annotations[nodecond.AnnoClusterMaintenanceUntil]; ok {
+		t.Fatalf("expected freeze stamp cleared after unfreeze, still %q", val)
 	}
 }

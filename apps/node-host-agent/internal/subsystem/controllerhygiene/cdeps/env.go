@@ -88,6 +88,9 @@ func ConfigFromEnv(d EnvDeps) Config {
 		// applyPKIDriftDefaults prefix ("/host/etc/kine/pki") would
 		// 404 a standalone host (hostRoot "/").
 		K0sRunDir: d.PathJoin("/run/k0s"),
+		KineSeqHole: KineSeqHoleConfig{
+			GuardStateDir: d.PathJoin("/var/lib/kine-compact-guard"),
+		},
 		PKIDrift: PKIDriftConfig{
 			KinePKIDir: d.PathJoin("/etc/kine/pki"),
 		},
@@ -224,6 +227,7 @@ func ConfigFromEnv(d EnvDeps) Config {
 			}
 		}},
 		envx.DurationKnob(envnames.EnvKineRSSCooldown, &cfg.KineRSS.Cooldown, DefaultKineRSSCooldown),
+		envx.BoolKnob(envnames.EnvKineSeqHoleRecoverEnabled, &cfg.KineSeqHole.RecoverEnabled, false),
 		// spof-streak + backup-health: the single-controller SPOF override
 		// (0 = auto — an unset PeerAPI means single-controller) and
 		// the etcd snapshot verifier dir ("" = the k0s defaults).

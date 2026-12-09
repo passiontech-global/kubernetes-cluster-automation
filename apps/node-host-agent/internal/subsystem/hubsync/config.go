@@ -14,6 +14,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/fileconf"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
@@ -66,10 +67,11 @@ type Config struct {
 	// API. Required.
 	Identity string
 
-	LeaseNamespace string        // default node-ops
-	LeaseName      string        // default node-host-agent-hubsync
-	LeaseDuration  time.Duration // advertised LeaseDurationSeconds
-	RenewInterval  time.Duration // acquire/renew cadence
+	LeaseNamespace  string        // default node-ops
+	LeaseName       string        // default node-host-agent-hubsync
+	FreezeNamespace string        // default LeaseNamespace (node-ops)
+	LeaseDuration   time.Duration // advertised LeaseDurationSeconds
+	RenewInterval   time.Duration // acquire/renew cadence
 
 	SyncInterval  time.Duration // full converge cadence (default 10m)
 	WatchInterval time.Duration // how often the dir fingerprint is polled
@@ -133,11 +135,16 @@ type Config struct {
 	BuildEpoch int64
 	// SleepFn overrides ctx-aware soak sleep — test seam.
 	SleepFn func(ctx context.Context, d time.Duration) error
+	// Coord optionally holds convergence when AnnoClusterMaintenanceUntil is set.
+	Coord *nodecoord.Coord
 }
 
 func (c *Config) applyDefaults() {
 	if c.LeaseNamespace == "" {
 		c.LeaseNamespace = defaultLeaseNamespace
+	}
+	if c.FreezeNamespace == "" {
+		c.FreezeNamespace = c.LeaseNamespace
 	}
 	if c.LeaseName == "" {
 		c.LeaseName = defaultLeaseName

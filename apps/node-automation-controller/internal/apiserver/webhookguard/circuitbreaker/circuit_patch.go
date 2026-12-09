@@ -17,6 +17,7 @@ import (
 
 	"github.com/go-logr/logr"
 	admissionv1 "k8s.io/api/admissionregistration/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
@@ -51,6 +52,7 @@ type circuitEval struct {
 	log         logr.Logger
 	kind        string
 	cfgName     string
+	obj         metav1.Object
 	hooks       []guardstate.WebhookView
 	ready       guardstate.EndpointCensus
 	now         time.Time
@@ -71,6 +73,18 @@ type circuitEval struct {
 	recovered        []string
 	stillBroken      []string
 	dropped          []string
+	reasserted       []string
+	reversionWars    []reversionWarEvent
+}
+
+type circuitPatchResult struct {
+	payload       []byte
+	trips         []string
+	recovered     []string
+	stillBroken   []string
+	dropped       []string
+	reasserted    []string
+	reversionWars []reversionWarEvent
 }
 
 // circuitPatch evaluates one config's sub-webhooks against the ready
@@ -109,10 +123,18 @@ func (b *Breaker) circuitPatch(log logr.Logger, queue, kind, cfgName, annoVal st
 func (b *Breaker) circuitPatchWithLatency(log logr.Logger, queue, kind, cfgName, annoVal string,
 	hooks []guardstate.WebhookView, ready guardstate.EndpointCensus, now time.Time,
 	seen, recoverSeen map[string]bool, allowTrips bool, lv latencyVerdict) (payload []byte, trips, recovered, stillBroken, dropped []string) {
+	res := b.circuitPatchEval(log, queue, kind, cfgName, annoVal, nil, hooks, ready, now,
+		seen, recoverSeen, allowTrips, lv)
+	return res.payload, res.trips, res.recovered, res.stillBroken, res.dropped
+}
+
+func (b *Breaker) circuitPatchEval(log logr.Logger, queue, kind, cfgName, annoVal string,
+	obj metav1.Object, hooks []guardstate.WebhookView, ready guardstate.EndpointCensus, now time.Time,
+	seen, recoverSeen map[string]bool, allowTrips bool, lv latencyVerdict) circuitPatchResult {
 
 	e := &circuitEval{
 		b: b, log: log,
-		kind: kind, cfgName: cfgName, hooks: hooks,
+		kind: kind, cfgName: cfgName, obj: obj, hooks: hooks,
 		ready: ready, now: now,
 		seen: seen, recoverSeen: recoverSeen, allowTrips: allowTrips,
 		broken:  guardstate.ParseCircuitAnnotation(annoVal),
@@ -141,12 +163,20 @@ func (b *Breaker) circuitPatchWithLatency(log logr.Logger, queue, kind, cfgName,
 		// metered so the dropped work is still counted.
 		metrics.IncError(queue)
 		log.Error(err, "marshal circuit breaker patch", "config", cfgName)
-		return nil, nil, nil, e.stillBroken, nil
+		return circuitPatchResult{stillBroken: e.stillBroken}
 	}
 	if payload == nil {
-		return nil, nil, nil, e.stillBroken, nil
+		return circuitPatchResult{stillBroken: e.stillBroken}
 	}
-	return payload, e.trips, e.recovered, e.stillBroken, e.dropped
+	return circuitPatchResult{
+		payload:       payload,
+		trips:         e.trips,
+		recovered:     e.recovered,
+		stillBroken:   e.stillBroken,
+		dropped:       e.dropped,
+		reasserted:    e.reasserted,
+		reversionWars: e.reversionWars,
+	}
 }
 
 // evalHook runs one sub-webhook through the four verdict branches —
@@ -206,10 +236,10 @@ func (e *circuitEval) evalHook(h guardstate.WebhookView) {
 	case isBroken && svcEffective > 0 && svcRaw > 0 && !unresponsive && !e.blind && !e.latencyHold[h.Name]:
 		e.evalRecover(h, key, svc)
 	case isBroken:
-		e.evalStillBroken(h, key)
+		e.evalStillBroken(h, key, svcEffective)
 	case (svcEffective == 0 || unresponsive) && guardstate.FailClosed(h.FailurePolicy) &&
 		e.allowTrips && !hookAllowlisted:
-		e.evalTrip(h, key, svc, svcRaw, unresponsive)
+		e.evalTrip(h, key, svc, svcEffective, svcRaw, unresponsive)
 	case e.latencyTrip[h.Name] != "" && guardstate.FailClosed(h.FailurePolicy) &&
 		e.allowTrips && !hookAllowlisted && svcEffective >= 0:
 		e.flip(h, admissionv1.Ignore)
@@ -272,10 +302,17 @@ func (e *circuitEval) evalRecover(h guardstate.WebhookView, key, svc string) {
 // The series re-asserts post-patch via stillBroken: a failed patch
 // leaves the annotation unverifiable, so marking it emitted here
 // would let the prune keep (or drop) the wrong set.
-func (e *circuitEval) evalStillBroken(h guardstate.WebhookView, key string) {
+func (e *circuitEval) evalStillBroken(h guardstate.WebhookView, key string, svcEffective int) {
 	e.b.clearHealthyStreak(key) // the healthy streak must be CONSECUTIVE
-	if h.FailurePolicy == nil || *h.FailurePolicy != admissionv1.Ignore {
+	if guardstate.FailClosed(h.FailurePolicy) {
 		e.flip(h, admissionv1.Ignore)
+		e.reasserted = append(e.reasserted, h.Name)
+		if svcEffective == 0 && e.b.isRecentTrip(key, e.obj, e.now) {
+			e.reversionWars = append(e.reversionWars, reversionWarEvent{
+				Webhook: h.Name,
+				Manager: revertingManagerFromManagedFields(e.obj, h.Name),
+			})
+		}
 	}
 	e.stillBroken = append(e.stillBroken, h.Name)
 }
@@ -288,7 +325,7 @@ func (e *circuitEval) evalStillBroken(h guardstate.WebhookView, key string) {
 // sweep retry immediately instead of re-opening a fresh window.
 // Once the entry is broken it no longer marks seen[key], so the
 // ledger prunes itself.
-func (e *circuitEval) evalTrip(h guardstate.WebhookView, key, svc string, svcRaw int, unresponsive bool) {
+func (e *circuitEval) evalTrip(h guardstate.WebhookView, key, svc string, svcEffective, svcRaw int, unresponsive bool) {
 	e.seen[key] = true
 	first, tracked := e.b.deadSince.Observe(key, e.now)
 	if !tracked {
@@ -305,6 +342,12 @@ func (e *circuitEval) evalTrip(h guardstate.WebhookView, key, svc string, svcRaw
 	e.flip(h, admissionv1.Ignore)
 	e.broken[h.Name] = true
 	e.trips = append(e.trips, h.Name)
+	if svcEffective == 0 && e.b.hasRecentInMemTrip(key, e.now) {
+		e.reversionWars = append(e.reversionWars, reversionWarEvent{
+			Webhook: h.Name,
+			Manager: revertingManagerFromManagedFields(e.obj, h.Name),
+		})
+	}
 	switch {
 	case unresponsive:
 		// circuit-breaker-bounce — every probed Ready endpoint failed the

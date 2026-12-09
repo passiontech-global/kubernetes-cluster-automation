@@ -119,6 +119,7 @@ func (s *deadNodeSweeper) run(ctx context.Context) error {
 
 	canaries := healthyCanaryNames(nodes, 2)
 	fleetCorr := probefw.CorrelateFleetFaults(nodes, now)
+	probes := make(probeMemo)
 	tainted := 0
 	for _, nodeName := range names {
 		count := stuck[nodeName]
@@ -147,13 +148,17 @@ func (s *deadNodeSweeper) run(ctx context.Context) error {
 				"node", nodeName, "stuckPods", count)
 			continue
 		}
+		if skip, cwCond := s.checkClockWarpLeaseRegression(ctx, n, now, probes); skip {
+			s.emitClockWarpSkip(ctx, n, cwCond, count, now)
+			continue
+		}
 		if tainted >= deadNodeCap {
 			carryStatefulSkip(nodeName)
 			log.Info("SKIP rest: cap reached", "cap", deadNodeCap, "node", nodeName, "stuckPods", count)
 			continue
 		}
 
-		dead, viaSNR, reason, err := s.confirmedDead(ctx, n, remCache, nodeNames, canaries...)
+		dead, viaSNR, reason, err := s.confirmedDeadWithProbes(ctx, n, remCache, nodeNames, probes, canaries...)
 		if err != nil {
 			carryStatefulSkip(nodeName)
 			log.Error(err, "death check failed — node skipped (fail closed)",

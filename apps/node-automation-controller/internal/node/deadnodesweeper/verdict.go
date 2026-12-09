@@ -153,7 +153,16 @@ func proxyUnreachableKubelet(err error) bool {
 // the evidence for the caller's logs; a dead=false result leaves it empty.
 func (s *deadNodeSweeper) confirmedDead(ctx context.Context, n *corev1.Node,
 	rem *remediationCache, nodeNames map[string]bool, canaries ...string) (dead, viaSNR bool, reason string, err error) {
+	return s.confirmedDeadWithProbes(ctx, n, rem, nodeNames, nil, canaries...)
+}
+
+func (s *deadNodeSweeper) confirmedDeadWithProbes(ctx context.Context, n *corev1.Node,
+	rem *remediationCache, nodeNames map[string]bool, memo probeMemo, canaries ...string) (dead, viaSNR bool, reason string, err error) {
 	log := logf.FromContext(ctx)
+
+	if skip, _ := s.checkClockWarpLeaseRegression(ctx, n, s.now.Now(), memo); skip {
+		return false, false, "", nil
+	}
 
 	// Path (a): a fencer CR exists for the node.
 	fenced, err := s.hasRemediationCR(ctx, n, rem, nodeNames)
@@ -188,7 +197,7 @@ func (s *deadNodeSweeper) confirmedDead(ctx context.Context, n *corev1.Node,
 			"node", n.Name, "why", scope.Why)
 		return false, false, "", nil
 	}
-	ok, err := s.probeFn(ctx, n.Name)
+	ok, err := s.probeWithMemo(ctx, memo, n.Name)
 	if err != nil {
 		// The apiserver's tunnel demonstrably failed while asking
 		// THIS kubelet to answer — but only a canary that still gets

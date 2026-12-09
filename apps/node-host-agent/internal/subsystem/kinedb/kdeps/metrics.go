@@ -84,6 +84,10 @@ type Metrics struct {
 	SeqUtilRatio prometheus.Gauge // kine_db_sequence_utilization_ratio
 	IDInt4Hazard prometheus.Gauge // kine_db_id_int4_hazard
 
+	// W17-P0-3: Kine HA PostgreSQL sequence-hole burn & rollback telemetry (k3s-io/kine#754).
+	XactRollbackRate prometheus.Gauge // kine_db_xact_rollback_rate
+	SeqHoleBurnRatio prometheus.Gauge // kine_db_sequence_hole_burn_ratio
+
 	Cycles *prometheus.CounterVec // loop, result
 }
 
@@ -239,6 +243,14 @@ func NewMetrics() *Metrics {
 			Name: "kine_db_id_int4_hazard",
 			Help: "1 when kine.id column is int4 (atttypid=23) or its backing sequence is non-bigint (max_value <= 2147483647); 0 when both are bigint.",
 		}),
+		XactRollbackRate: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "kine_db_xact_rollback_rate",
+			Help: "Per-cycle delta transaction rollback rate delta(xact_rollback) / (delta(xact_commit) + delta(xact_rollback)) on the kine database, clamped [0, 1].",
+		}),
+		SeqHoleBurnRatio: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "kine_db_sequence_hole_burn_ratio",
+			Help: "Per-cycle sequence-hole burn ratio delta(kine_id_seq.last_value) / max(delta(n_tup_ins), 1) when delta(last_value) >= 1000, else 0.",
+		}),
 		Cycles: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "node_host_agent_kinedb_cycles_total",
 			Help: "kinedb loop cycles by loop and result.",
@@ -275,6 +287,7 @@ func (m *Metrics) Collectors() []prometheus.Collector {
 		m.SeqScans, m.SeqTupRead,
 		m.TopChurn, m.TopHotkey, m.BackupAge, m.BackupValid,
 		m.SeqUtilRatio, m.IDInt4Hazard,
+		m.XactRollbackRate, m.SeqHoleBurnRatio,
 		m.Cycles,
 	}
 }

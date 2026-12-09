@@ -236,6 +236,7 @@ func run(sigCtx context.Context, args []string) error {
 	// is refused instead of wiping the new leader's Lease record.
 	var leaseStolen atomic.Bool
 	leaderNS := resolveLeaderNamespace()
+	freezeNS := envx.Getenv("POD_NAMESPACE", leaderNS)
 
 	// workCtx wraps the signal context so the LeaseLossWatchdog can
 	// stop the entire manager on a proven foreign lease holder —
@@ -421,7 +422,8 @@ func run(sigCtx context.Context, args []string) error {
 	deps := shared.Deps{Mgr: mgr, CS: cs, Dyn: dyn, Meta: meta,
 		ProbeCS: probeCS, ProbeDyn: probeDyn, ProbeMeta: probeMeta,
 		Maintenance: &maintenance.Verdict{
-			NodeReader: nodeReader,
+			NodeReader:      nodeReader,
+			FreezeNamespace: freezeNS,
 		},
 		CRDSize:  crdSize,
 		Census:   census,
@@ -479,7 +481,8 @@ func run(sigCtx context.Context, args []string) error {
 	// single-replica mode.
 	if err := mgr.Add(&maintenanceStamperRunnable{
 		cs: cs, dyn: dyn, nodeReader: mgr.GetClient(),
-		log: ctrl.Log.WithName("cluster-maintenance-stamper"),
+		log:     ctrl.Log.WithName("cluster-maintenance-stamper"),
+		tracker: maintenance.StampTracker{FreezeNamespace: freezeNS},
 	}); err != nil {
 		log.Error(err, "unable to add cluster maintenance stamper")
 		return err

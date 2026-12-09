@@ -55,6 +55,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 )
 
@@ -118,6 +119,8 @@ type Syncer struct {
 	lastVarsFP       string
 	lastConvergedSum string
 
+	freeze *nodecoord.FreezeWatcher
+
 	lastSuccess   *prometheus.GaugeVec   // labels: target
 	targetUp      *prometheus.GaugeVec   // labels: target
 	cycles        *prometheus.CounterVec // labels: target, result
@@ -135,7 +138,15 @@ func New(cfg Config, reg prometheus.Registerer) (*Syncer, error) {
 		return nil, errors.New("hubsync: Identity is required")
 	}
 
-	s := &Syncer{cfg: cfg, cycleCh: make(chan struct{}, 1)}
+	s := &Syncer{
+		cfg:     cfg,
+		cycleCh: make(chan struct{}, 1),
+		freeze: &nodecoord.FreezeWatcher{
+			Client:    cfg.Client,
+			Namespace: cfg.FreezeNamespace,
+			Now:       cfg.Clock.Now,
+		},
+	}
 	s.dialer = cfg.Dialer
 	if s.dialer == nil {
 		d, err := newSSHDialer(cfg.SSHKeyPath, cfg.SSHPort, cfg.SSHTimeout,
@@ -184,6 +195,47 @@ func New(cfg Config, reg prometheus.Registerer) (*Syncer, error) {
 
 // Name identifies the subsystem for logging.
 func (s *Syncer) Name() string { return "hubsync" }
+
+func (s *Syncer) isFrozen(ctx context.Context) (bool, string) {
+	s.mu.Lock()
+	fw := s.freeze
+	if fw == nil && s.cfg.Client != nil {
+		ns := s.cfg.FreezeNamespace
+		if ns == "" {
+			ns = s.cfg.LeaseNamespace
+		}
+		if ns == "" {
+			ns = nodecoord.DefaultFreezeNamespace
+		}
+		var nowFn func() time.Time
+		if s.cfg.Clock != nil {
+			nowFn = s.cfg.Clock.Now
+		}
+		fw = &nodecoord.FreezeWatcher{
+			Client:    s.cfg.Client,
+			Namespace: ns,
+			Now:       nowFn,
+		}
+		s.freeze = fw
+	}
+	s.mu.Unlock()
+	if fw != nil {
+		st, err := fw.State(ctx)
+		if err != nil && s.cfg.Log != nil {
+			s.cfg.Log.Warn("hubsync: freeze ConfigMap check failed", "error", err)
+		}
+		if st.Active {
+			if st.Reason != "" {
+				return true, "emergency-freeze:" + st.Reason
+			}
+			return true, "emergency-freeze"
+		}
+	}
+	if s.cfg.Coord != nil && s.cfg.Coord.HoldEmergencyHeal(ctx) {
+		return true, "cluster-maintenance"
+	}
+	return false, ""
+}
 
 func (s *Syncer) closeBastions() {
 	if closer, ok := s.dialer.(interface{ closeBastions() }); ok {

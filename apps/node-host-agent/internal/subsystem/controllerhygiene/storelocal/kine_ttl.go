@@ -69,6 +69,7 @@ func (c *TTLCheck) Run(ctx context.Context) {
 		if c.d.FindProcByCommInCgroup("kine", cdeps.KineServiceCgroupSubstr) != 0 {
 			c.d.StateExit(cdeps.StateKineDown)
 			c.exitTTLLatches()
+			c.checkKineSeqHoleRecovery(ctx)
 			c.d.Cycles.WithLabelValues(cdeps.CheckKineTTL, "ok").Inc()
 			return
 		}
@@ -187,6 +188,7 @@ func (c *TTLCheck) Run(ctx context.Context) {
 		if jerr != nil {
 			// Journal unreadable → inconclusive: keep the existing
 			// latch verdicts instead of clearing them on "0 hits".
+			c.checkKineSeqHoleRecovery(ctx)
 			c.d.Cycles.WithLabelValues(cdeps.CheckKineTTL, "ok").Inc()
 			return
 		}
@@ -198,6 +200,7 @@ func (c *TTLCheck) Run(ctx context.Context) {
 		c.d.State.ResetCounter(cdeps.FileCtrTTLRewedge)
 		c.d.State.ResetCounter(cdeps.FileTTLWedgedPID)
 		c.exitTTLLatches()
+		c.checkKineSeqHoleRecovery(ctx)
 		c.d.Cycles.WithLabelValues(cdeps.CheckKineTTL, "ok").Inc()
 		return
 	}
@@ -221,6 +224,7 @@ func (c *TTLCheck) Run(ctx context.Context) {
 		rew = c.d.State.Counter(cdeps.FileCtrTTLRewedge)
 	}
 
+	killedThisCycle := false
 	switch {
 	case rew >= c.d.Cfg.KineTTL.RewedgeCycles:
 		wasLoop := c.d.State.Exists(cdeps.StateKineTTLLoop)
@@ -268,6 +272,7 @@ func (c *TTLCheck) Run(ctx context.Context) {
 				"ACTION: kill kine pid=%d — recovery probe kine-ttl-loop (rewedge=%dx, cadence %ds)",
 				kpid, rew, int(c.d.Cfg.KineTTL.CtlRestart.Seconds())))
 			c.d.Actions.WithLabelValues(cdeps.CheckKineTTL, "kill_kine").Inc()
+			killedThisCycle = true
 		case cdeps.ModeDryRun:
 			c.d.State.AppendLog(fmt.Sprintf(
 				"DRY-RUN: would kill kine pid=%d — kine-ttl-loop rewedge=%dx", kpid, rew))
@@ -305,11 +310,15 @@ func (c *TTLCheck) Run(ctx context.Context) {
 				"ACTION: kill kine pid=%d — TTL workqueue dead — k0s supervisor respawns",
 				kpid))
 			c.d.Actions.WithLabelValues(cdeps.CheckKineTTL, "kill_kine").Inc()
+			killedThisCycle = true
 		case cdeps.ModeDryRun:
 			c.d.State.AppendLog(fmt.Sprintf(
 				"DRY-RUN: would kill kine pid=%d — TTL dead", kpid))
 			c.d.Actions.WithLabelValues(cdeps.CheckKineTTL, "dryrun_kill").Inc()
 		}
+	}
+	if !killedThisCycle {
+		c.checkKineSeqHoleRecovery(ctx)
 	}
 	c.d.Cycles.WithLabelValues(cdeps.CheckKineTTL, "ok").Inc()
 }

@@ -194,6 +194,13 @@ type hygieneResult struct {
 	seqUtilRatio float64
 	idInt4Hazard float64
 	seqCliffSeen bool
+	// W17-P0-3: Kine HA sequence-hole burn & rollback telemetry.
+	xactRollbackRate float64
+	xactSeen         bool
+	seqHoleBurnRatio float64
+	seqHoleSeen      bool
+	seqHoleStreak    int64
+	seqHoleStorm     bool
 }
 
 // largeKeyRow is one census hit: the kine key path (name column —
@@ -230,6 +237,7 @@ func (p *Probe) pgHygiene(ctx context.Context, pg, user, pass string,
 	p.hygieneDeadTuple(ctx, pg, user, pass, h, note)
 	p.hygieneWALWithBatch(ctx, pg, user, pass, h, batch, backendEnv, note)
 	p.hygieneCatalogWithBatch(ctx, pg, user, pass, h, batch, backendEnv, note)
+	p.hygieneSeqHoleWithBatch(ctx, pg, user, pass, h, batch, backendEnv, note)
 	p.hygienePreparedXactsWithBatch(ctx, pg, user, pass, h, batch, backendEnv, note)
 	p.hygieneSeqScan(ctx, pg, user, pass, h, note)
 	p.hygieneLargeKeys(ctx, pg, user, pass, h, note)
