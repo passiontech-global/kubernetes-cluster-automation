@@ -605,3 +605,24 @@ func TestListRVStreamingEdges(t *testing.T) {
 		}
 	})
 }
+
+// L-18: buildClient clears Proxy so HTTPS_PROXY/HTTP_PROXY cannot hijack
+// loopback or peer apiserver probes.
+func TestBuildClientDisablesProxy(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:3128")
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:3128")
+	d := newKubeDeps(t)
+	certPEM, keyPEM, caPEM := genTestCert(t, "admin")
+	writePEMs(t, d, certPEM, keyPEM, caPEM)
+	c, err := d.buildClient()
+	if err != nil || c == nil {
+		t.Fatalf("buildClient()=(%v,%v)", c, err)
+	}
+	tr, ok := c.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("Transport=%T want *http.Transport", c.Transport)
+	}
+	if tr.Proxy != nil {
+		t.Fatal("L-18: buildClient left Transport.Proxy non-nil")
+	}
+}

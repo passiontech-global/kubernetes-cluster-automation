@@ -60,8 +60,21 @@ func (p *Probe) hygieneSeqScan(ctx context.Context, pg, user, pass string,
 		note("kine-analyze cooldown (<30m)")
 		return
 	}
+	t0 := p.d.Cfg.Clock.Now()
 	if _, aerr := p.d.ExecLongEnv(ctx, p.d.PsqlMaintEnv(pass, kdeps.AppNameProbe), p.d.PsqlMaintArgs(pg, user, false,
 		"-qc", "ANALYZE "+kdeps.SQLIdent(p.d.Cfg.Table)), ""); aerr != nil {
+		if p.d.LongBudgetExceeded(t0, aerr) {
+			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), p.d.Cfg.CmdTimeout)
+			n, rerr := p.d.ReapOrphanedMaintSessions(rctx, pg, user, pass, kdeps.AppNameProbe)
+			rcancel()
+			if rerr != nil {
+				note(fmt.Sprintf("orphan-reap-fail: %v", rerr))
+			} else if n > 0 {
+				note(fmt.Sprintf("terminated %d orphaned probe analyze backend(s) after exec timeout", n))
+				logger().Warn("kinedb: terminated orphaned probe analyze backends after exec timeout",
+					"count", n)
+			}
+		}
 		note(fmt.Sprintf("kine-analyze-fail: %v", aerr))
 		return
 	}

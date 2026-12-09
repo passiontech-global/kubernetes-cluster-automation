@@ -162,23 +162,52 @@ func (c *CCMLeaseLossCheck) haproxyClient(cfg cdeps.CCMLeaseLossConfig) haproxy.
 
 func (c *CCMLeaseLossCheck) enforceDrain(ctx context.Context, cfg cdeps.CCMLeaseLossConfig) {
 	if target := c.d.State.ReadString(cdeps.FileCCMLeaseDrained); target != "" {
-		// Already drained by us in an earlier cycle — keep drained unless a
-		// partial recovery released primary while a companion stayed owned.
-		if cfg.DrainArbitration() && c.d.DrainLedger != nil {
+		// Verify live HAProxy state before short-circuiting or reseeding:
+		// post-reboot FileCCMLeaseDrained or an HAProxy restart leaves the
+		// server UP, so we must not record phantom MAINT claims or skip drain.
+		statOut, err := c.haproxyClient(cfg).SocketCmd(ctx, "show stat")
+		if err != nil {
+			if isSocketAbsent(err) {
+				if !c.missingSock {
+					c.missingSock = true
+					c.d.State.AppendLog(fmt.Sprintf(
+						"ccm-lease-loss: HAProxy admin socket %s absent — keeping drain state", cfg.SocketPath))
+				}
+				return
+			}
+			c.d.State.SuspectLog(cdeps.StateCCMLeaseLoss+"-sockerr",
+				fmt.Sprintf("suspect: ccm-lease-loss HAProxy show stat failed (%s): %v", cfg.SocketPath, err),
+				c.d.Cfg.SuspectLogCadence)
+			return
+		}
+		c.missingSock = false
+		rows, perr := haproxy.ParseShowStat(statOut, cfg.BackendName, nil, true, nil)
+		if perr != nil {
+			c.d.State.SuspectLog(cdeps.StateCCMLeaseLoss+"-sockerr",
+				fmt.Sprintf("suspect: ccm-lease-loss HAProxy parse stat failed (%s): %v", cfg.SocketPath, perr),
+				c.d.Cfg.SuspectLogCadence)
+			return
+		}
+		if isHAProxyServerMaint(rows, target) {
+			if !cfg.DrainArbitration() || c.d.DrainLedger == nil {
+				return
+			}
 			primaryOwned := slices.Contains(c.d.DrainLedger.Owners(cfg.BackendName, target), hoststate.HAProxyOwnerCCMLeaseLoss)
 			if primaryOwned {
 				return
 			}
-			if c.hasOwnedCompanion(cfg, target) {
-				// Partial recovery released primary while a companion remained
-				// owned — fall through to normal fence + ArbitrateDrain so primary
-				// is actually re-disabled in HAProxy.
-			} else {
-				c.reseedUpgradeDrainClaims(ctx, cfg, target)
+			if !c.hasOwnedCompanion(cfg, target) {
+				c.reseedUpgradeDrainClaims(cfg, target, statOut)
 				return
 			}
+			// Partial recovery released primary while a companion remained
+			// owned — fall through to normal fence + ArbitrateDrain so primary
+			// is actually re-disabled in HAProxy.
 		} else {
-			return
+			c.d.State.ClearFile(cdeps.FileCCMLeaseDrained)
+			if cfg.DrainArbitration() && c.d.DrainLedger != nil {
+				c.clearAllDrainClaims(cfg, target)
+			}
 		}
 	}
 	if c.d.HoldEmergencyHeal(ctx) {
@@ -295,18 +324,20 @@ func (c *CCMLeaseLossCheck) hasOwnedCompanion(cfg cdeps.CCMLeaseLossConfig, targ
 	return false
 }
 
-func (c *CCMLeaseLossCheck) reseedUpgradeDrainClaims(ctx context.Context, cfg cdeps.CCMLeaseLossConfig, target string) {
+func isHAProxyServerMaint(rows []haproxy.StatRow, target string) bool {
+	for _, r := range rows {
+		if r.Name == target {
+			return strings.HasPrefix(r.Status, "MAINT")
+		}
+	}
+	return false
+}
+
+func (c *CCMLeaseLossCheck) reseedUpgradeDrainClaims(cfg cdeps.CCMLeaseLossConfig, target, statOut string) {
 	if c.d.DrainLedger == nil {
 		return
 	}
 	_ = c.d.DrainLedger.EnterFrom(cfg.BackendName, target, hoststate.HAProxyOwnerCCMLeaseLoss)
-	if len(cfg.CompanionBackends) == 0 {
-		return
-	}
-	statOut, err := c.haproxyClient(cfg).SocketCmd(ctx, "show stat")
-	if err != nil {
-		return
-	}
 	for _, be := range cfg.CompanionBackends {
 		if be == "" {
 			continue
@@ -315,11 +346,8 @@ func (c *CCMLeaseLossCheck) reseedUpgradeDrainClaims(ctx context.Context, cfg cd
 		if perr != nil {
 			continue
 		}
-		for _, r := range rows {
-			if r.Name == target {
-				_ = c.d.DrainLedger.EnterFrom(be, target, hoststate.HAProxyOwnerCCMLeaseLoss)
-				break
-			}
+		if isHAProxyServerMaint(rows, target) {
+			_ = c.d.DrainLedger.EnterFrom(be, target, hoststate.HAProxyOwnerCCMLeaseLoss)
 		}
 	}
 }

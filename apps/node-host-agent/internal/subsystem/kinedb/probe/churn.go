@@ -52,11 +52,13 @@ func (p *Probe) probeTopChurn(ctx context.Context, pg, user, pass string,
 	prevTS, tsErr := kdeps.ReadIntFile(filepath.Join(dir, churnFileTS))
 	now := p.d.Cfg.Clock.Now().Unix()
 	delta := now - prevTS
-	if tsErr != nil || prevTS <= 0 || headErr != nil || prevHead < 0 || delta < -60 {
-		// First sighting (missing/corrupt watermark or backward clock
-		// jump >60s) — seed the watermark only. A missing watermark
-		// treated as head=0 would group-by the WHOLE table (the
-		// COUNT(*) the probe budget forbids).
+	maxChurnAge := int64((3 * defaultChurnWindow).Seconds())
+	if tsErr != nil || prevTS <= 0 || headErr != nil || prevHead < 0 || delta < -60 || delta > maxChurnAge {
+		// First sighting (missing/corrupt watermark, backward clock jump >60s,
+		// or stale watermark >3x defaultChurnWindow / 15m) — seed the watermark
+		// only. A missing watermark treated as head=0 would group-by the WHOLE
+		// table (the COUNT(*) the probe budget forbids), and a multi-hour
+		// lookback would time out or fire false spikes on _5m metrics.
 		head, herr := p.resHead(ctx, pg, user, pass)
 		if herr != nil {
 			note(fmt.Sprintf("churn-head-query-fail: %v", herr))

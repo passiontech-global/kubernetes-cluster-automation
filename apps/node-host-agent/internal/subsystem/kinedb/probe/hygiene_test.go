@@ -533,6 +533,38 @@ func TestProbeSeqScanBelowDeltaNoAnalyze(t *testing.T) {
 	}
 }
 
+// L-11: timed-out ANALYZE in hygieneSeqScan reaps orphaned AppNameProbe backends.
+func TestProbeSeqScanAnalyzeTimeoutReapsOrphan(t *testing.T) {
+	now := time.Unix(kdepstest.TestNow, 0)
+	k, fr, dir := fixture(t, hygieneRules)
+	k.d.Cfg.LongCmdTimeout = 10 * time.Second
+	k.d.Cfg.Clock.Set(func() time.Time { return now })
+	kdeps.WriteIntFile(filepath.Join(dir, "guard", seqTupReadFile), 100000)
+
+	var reaped bool
+	origRun := k.d.Cfg.Run
+	k.d.Cfg.Run = func(ctx context.Context, env, argv []string, stdin string) (string, error) {
+		if strings.Contains(strings.Join(argv, " "), "ANALYZE") {
+			now = now.Add(11 * time.Second)
+			return "", context.DeadlineExceeded
+		}
+		if strings.Contains(stdin, "pg_terminate_backend") && strings.Contains(stdin, kdeps.AppNameProbe) {
+			reaped = true
+			return "t\n", nil
+		}
+		return origRun(ctx, env, argv, stdin)
+	}
+	_ = fr
+
+	var notes []string
+	k.hygieneSeqScan(context.Background(), "pg", "postgres", "secret",
+		&hygieneResult{seqSeen: true, seqTupRead: 700000},
+		func(s string) { notes = append(notes, s) })
+	if !reaped {
+		t.Fatalf("expected ReapOrphanedMaintSessions on ANALYZE LongBudgetExceeded, notes=%v", notes)
+	}
+}
+
 // A failed catalog exec gates all three censuses it carries — the
 // probe still succeeds and no fabricated counters land in the
 // textfile.

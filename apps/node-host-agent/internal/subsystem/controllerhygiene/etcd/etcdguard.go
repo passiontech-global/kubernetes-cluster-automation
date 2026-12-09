@@ -384,15 +384,14 @@ func (c *GuardCheck) maybeFragDefrag(ctx context.Context, st etcdStatusInfo, aer
 		defer gcancel()
 	}
 
-	c.d.State.AppendLog(fmt.Sprintf(
-		"ACTION: etcdguard frag defrag — db_size=%dMiB in_use=%dMiB frag_ratio=%.2f (>=%.2f) — ONLINE-ONLY compact+defrag",
-		st.dbSize>>20, st.dbUse>>20, fragRatio, c.d.Cfg.EtcdGuard.DefragFragRatio))
-	c.d.State.RateSpend(cdeps.FileRateEtcdFragDefrag)
-
 	if !c.savePreMaintSnapshot(gctx, st.dbSize) {
 		c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "snapshot_error").Inc()
 		return
 	}
+	c.d.State.AppendLog(fmt.Sprintf(
+		"ACTION: etcdguard frag defrag — db_size=%dMiB in_use=%dMiB frag_ratio=%.2f (>=%.2f) — ONLINE-ONLY compact+defrag",
+		st.dbSize>>20, st.dbUse>>20, fragRatio, c.d.Cfg.EtcdGuard.DefragFragRatio))
+	c.d.State.RateSpend(cdeps.FileRateEtcdFragDefrag)
 	if haMode {
 		c.moveLeaderBeforeDefrag(gctx, st, healthyFollowerID)
 	}
@@ -443,7 +442,7 @@ func (c *GuardCheck) VerifySnapshots() {
 			continue
 		}
 		for _, ent := range ents {
-			if ent.IsDir() {
+			if ent.IsDir() || strings.HasSuffix(ent.Name(), ".tmp") {
 				continue
 			}
 			fi, err := ent.Info()

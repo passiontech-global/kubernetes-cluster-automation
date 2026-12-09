@@ -345,13 +345,21 @@ func (c *FreezeCheck) verifyKonnectivityPID(pid int, origStart string) bool {
 	if !c.d.Proc.CgroupContains(pid, cdeps.K0sControllerCgroupSubstr) {
 		return false
 	}
-	if origStart != "" {
-		st, ok := c.d.Proc.Stat(pid)
-		if !ok || len(st.Fields) <= 19 || st.Fields[19] != origStart {
-			return false
-		}
+	st, ok := c.d.Proc.Stat(pid)
+	if !ok || len(st.Fields) == 0 {
+		return false
 	}
-	args := c.d.Proc.Cmdline(pid)
+	switch st.Fields[0] {
+	case "D", "Z", "X", "x":
+		return false
+	}
+	if origStart != "" && (len(st.Fields) <= 19 || st.Fields[19] != origStart) {
+		return false
+	}
+	if st.HasComm && !strings.HasPrefix(st.Comm, "konnectivity-s") {
+		return false
+	}
+	args := c.d.Proc.CmdlineIfUnblocked(pid, st, ok)
 	if len(args) == 0 {
 		return false
 	}

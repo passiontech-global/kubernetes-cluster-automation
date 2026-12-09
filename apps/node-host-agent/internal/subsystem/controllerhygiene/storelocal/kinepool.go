@@ -168,25 +168,29 @@ func (c *PoolCheck) Run(ctx context.Context) {
 
 	switch c.d.Cfg.KinePool.Mode {
 	case cdeps.ModeEnforce:
-		c.d.State.RateSpend(cdeps.FileRatePoolKill)
-		c.d.State.ResetCounter(cdeps.FileCtrPool)
 		if standalone {
-			c.d.State.AppendLog(fmt.Sprintf(
-				"ACTION: restart %s (pid=%d) — conns-to-db=%d > %d x%d",
-				cdeps.KineServiceCgroupSubstr, kpid, conns, c.d.Cfg.KinePool.MaxConns, n))
 			if err := c.d.Restart(ctx, cdeps.KineServiceCgroupSubstr); err != nil {
 				c.d.State.AppendLogWarn(fmt.Sprintf(
 					"suspect: restart %s failed: %v", cdeps.KineServiceCgroupSubstr, err))
+				break
 			}
+			c.d.State.RateSpend(cdeps.FileRatePoolKill)
+			c.d.State.ResetCounter(cdeps.FileCtrPool)
+			c.d.State.AppendLog(fmt.Sprintf(
+				"ACTION: restart %s (pid=%d) — conns-to-db=%d > %d x%d",
+				cdeps.KineServiceCgroupSubstr, kpid, conns, c.d.Cfg.KinePool.MaxConns, n))
 			c.d.Actions.WithLabelValues(cdeps.CheckKinePool, "kill_kine").Inc()
 		} else {
-			c.d.State.AppendLog(fmt.Sprintf(
-				"ACTION: kill kine pid=%d — conns-to-db=%d > %d x%d (k0s supervisor respawns with a clean pool)",
-				kpid, conns, c.d.Cfg.KinePool.MaxConns, n))
 			if err := c.d.KillPIDVerified(kpid, syscall.SIGTERM, kcomm, kstart); err != nil {
 				c.d.State.AppendLogWarn(fmt.Sprintf(
 					"suspect: kill kine pid=%d failed: %v", kpid, err))
+				break
 			}
+			c.d.State.RateSpend(cdeps.FileRatePoolKill)
+			c.d.State.ResetCounter(cdeps.FileCtrPool)
+			c.d.State.AppendLog(fmt.Sprintf(
+				"ACTION: kill kine pid=%d — conns-to-db=%d > %d x%d (k0s supervisor respawns with a clean pool)",
+				kpid, conns, c.d.Cfg.KinePool.MaxConns, n))
 			c.d.Actions.WithLabelValues(cdeps.CheckKinePool, "kill_kine").Inc()
 		}
 	case cdeps.ModeDryRun:

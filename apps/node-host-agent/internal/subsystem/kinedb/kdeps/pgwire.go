@@ -9,8 +9,11 @@ import (
 	"os"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
 )
 
 var wireStaleCloseTimeout = pgWireDialTimeout
@@ -201,88 +204,109 @@ func (d *Deps) wireScript(ctx context.Context, user, pass, appName, script strin
 			hasSet = true
 		}
 	}
-	// Never mix non-tx statements (VACUUM/REINDEX) with session SET over
-	// PgBouncer transaction pooling — route direct if enabled, else exec psql.
+	// Never run non-tx statements (VACUUM/REINDEX) or session SET over
+	// PgBouncer transaction pooling (AfterConnect skips session-level
+	// statement_timeout/lock_timeout on WireAddr) — require DirectWireAddr
+	// without pooled-session SET mutation, else fall back to `exec psql`.
 	addr, isDirect := d.Cfg.WireAddr, false
-	if hasNonTx && d.directWireEnabled() {
-		addr, isDirect = d.Cfg.DirectWireAddr, true
-	} else {
-		if !d.wireEnabled() || (hasNonTx && hasSet) {
-			return "", false, nil
-		}
-	}
-
-	acqCtx, acqCancel := context.WithTimeout(ctx, d.wireAttemptTimeout(d.Cfg.LongCmdTimeout))
-	defer acqCancel()
-
-	conn, err := d.pgAcquire(acqCtx, addr, user, pass, appName, true, isDirect)
-	if err != nil {
-		if ctx.Err() != nil {
-			return "", true, ctx.Err()
-		}
-		if wireShouldFallbackConn(ctx, isDirect, err) {
-			d.warnWireFallback(err)
-			return "", false, nil
-		}
-		return "", true, err
-	}
-	defer conn.Release()
-
-	cctx, cancel := context.WithTimeout(ctx, d.Cfg.LongCmdTimeout)
-	defer cancel()
-
 	if hasNonTx {
+		if !d.directWireEnabled() || hasSet {
+			return "", false, nil
+		}
+		addr, isDirect = d.Cfg.DirectWireAddr, true
+	} else if !d.wireEnabled() {
+		return "", false, nil
+	}
+
+	var (
+		resOut  string
+		resUsed bool
+		resErr  error
+	)
+	cycle.RunWithHeartbeat(ctx, time.Minute, func(hctx context.Context) {
+		acqCtx, acqCancel := context.WithTimeout(hctx, d.wireAttemptTimeout(d.Cfg.LongCmdTimeout))
+		defer acqCancel()
+
+		conn, err := d.pgAcquire(acqCtx, addr, user, pass, appName, true, isDirect)
+		if err != nil {
+			if hctx.Err() != nil {
+				resOut, resUsed, resErr = "", true, hctx.Err()
+				return
+			}
+			if wireShouldFallbackConn(hctx, isDirect, err) {
+				d.warnWireFallback(err)
+				return
+			}
+			resOut, resUsed, resErr = "", true, err
+			return
+		}
+		defer conn.Release()
+
+		cctx, cancel := context.WithTimeout(hctx, d.Cfg.LongCmdTimeout)
+		defer cancel()
+
+		if hasNonTx {
+			var out strings.Builder
+			for _, stmt := range stmts {
+				if err := cctx.Err(); err != nil {
+					cancelAndCloseTimedOutConn(cctx, conn)
+					resOut, resUsed, resErr = out.String(), true, err
+					return
+				}
+				results, serr := conn.Conn().PgConn().Exec(cctx, stmt).ReadAll()
+				if serr != nil {
+					cancelAndCloseTimedOutConn(cctx, conn)
+					resOut, resUsed, resErr = out.String(), true, serr
+					return
+				}
+				out.WriteString(formatPGResults(results))
+			}
+			resOut, resUsed, resErr = out.String(), true, nil
+			return
+		}
+
+		tx, err := conn.Begin(acqCtx)
+		if err != nil {
+			cancelAndCloseTimedOutConn(acqCtx, conn)
+			if wireShouldFallbackConn(hctx, isDirect, err) {
+				d.warnWireFallback(err)
+				return
+			}
+			resOut, resUsed, resErr = d.wireHandleErr(hctx, err)
+			return
+		}
+		stmtMS, lockMS := d.maintTimeoutsMS()
+		setSQL := fmt.Sprintf("SET LOCAL statement_timeout = '%d'; SET LOCAL lock_timeout = '%d';", stmtMS, lockMS)
+		if _, serr := tx.Conn().PgConn().Exec(cctx, setSQL).ReadAll(); serr != nil {
+			rollbackOrCloseTx(hctx, cctx, conn, tx)
+			resOut, resUsed, resErr = d.wireHandleErr(hctx, serr)
+			return
+		}
+
 		var out strings.Builder
 		for _, stmt := range stmts {
 			if err := cctx.Err(); err != nil {
-				cancelAndCloseTimedOutConn(cctx, conn)
-				return out.String(), true, err
+				rollbackOrCloseTx(hctx, cctx, conn, tx)
+				resOut, resUsed, resErr = d.wireHandleErr(hctx, err)
+				return
 			}
-			results, serr := conn.Conn().PgConn().Exec(cctx, stmt).ReadAll()
+			stmt = rewriteSetToLocal(stmt)
+			results, serr := tx.Conn().PgConn().Exec(cctx, stmt).ReadAll()
 			if serr != nil {
-				cancelAndCloseTimedOutConn(cctx, conn)
-				return out.String(), true, serr
+				rollbackOrCloseTx(hctx, cctx, conn, tx)
+				resOut, resUsed, resErr = d.wireHandleErr(hctx, serr)
+				return
 			}
 			out.WriteString(formatPGResults(results))
 		}
-		return out.String(), true, nil
-	}
-
-	tx, err := conn.Begin(acqCtx)
-	if err != nil {
-		cancelAndCloseTimedOutConn(acqCtx, conn)
-		if wireShouldFallbackConn(ctx, isDirect, err) {
-			d.warnWireFallback(err)
-			return "", false, nil
+		if cerr := tx.Commit(cctx); cerr != nil {
+			rollbackOrCloseTx(hctx, cctx, conn, tx)
+			resOut, resUsed, resErr = d.wireHandleErr(hctx, cerr)
+			return
 		}
-		return d.wireHandleErr(ctx, err)
-	}
-	stmtMS, lockMS := d.maintTimeoutsMS()
-	setSQL := fmt.Sprintf("SET LOCAL statement_timeout = '%d'; SET LOCAL lock_timeout = '%d';", stmtMS, lockMS)
-	if _, serr := tx.Conn().PgConn().Exec(cctx, setSQL).ReadAll(); serr != nil {
-		rollbackOrCloseTx(ctx, cctx, conn, tx)
-		return d.wireHandleErr(ctx, serr)
-	}
-
-	var out strings.Builder
-	for _, stmt := range stmts {
-		if err := cctx.Err(); err != nil {
-			rollbackOrCloseTx(ctx, cctx, conn, tx)
-			return d.wireHandleErr(ctx, err)
-		}
-		stmt = rewriteSetToLocal(stmt)
-		results, serr := tx.Conn().PgConn().Exec(cctx, stmt).ReadAll()
-		if serr != nil {
-			rollbackOrCloseTx(ctx, cctx, conn, tx)
-			return d.wireHandleErr(ctx, serr)
-		}
-		out.WriteString(formatPGResults(results))
-	}
-	if cerr := tx.Commit(cctx); cerr != nil {
-		rollbackOrCloseTx(ctx, cctx, conn, tx)
-		return d.wireHandleErr(ctx, cerr)
-	}
-	return out.String(), true, nil
+		resOut, resUsed, resErr = out.String(), true, nil
+	})
+	return resOut, resUsed, resErr
 }
 
 // wireDirectLockedScript runs an advisory-locked multi-statement script on a
@@ -295,79 +319,95 @@ func (d *Deps) wireDirectLockedScript(ctx context.Context, user, pass, appName s
 		d.warnWireFallback(err)
 		return "", false, nil
 	}
-	acqCtx, acqCancel := context.WithTimeout(ctx, d.wireAttemptTimeout(d.Cfg.LongCmdTimeout))
-	defer acqCancel()
+	var (
+		resOut  string
+		resUsed bool
+		resErr  error
+	)
+	cycle.RunWithHeartbeat(ctx, time.Minute, func(hctx context.Context) {
+		acqCtx, acqCancel := context.WithTimeout(hctx, d.wireAttemptTimeout(d.Cfg.LongCmdTimeout))
+		defer acqCancel()
 
-	conn, err := pgx.ConnectConfig(acqCtx, connCfg)
-	if err != nil {
-		if ctx.Err() != nil {
-			return "", true, ctx.Err()
-		}
-		d.warnWireFallback(err)
-		return "", false, nil
-	}
-	defer func() {
-		closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(ctx), wireStaleCloseTimeout)
-		defer closeCancel()
-		_ = conn.Close(closeCtx)
-	}()
-
-	cctx, cancel := context.WithTimeout(ctx, d.Cfg.LongCmdTimeout)
-	defer cancel()
-
-	var cancelSent bool
-	cancelOnce := func() {
-		if !cancelSent && cctx.Err() != nil {
-			cancelSent = true
-			cancelTimedOutPGXConn(cctx, conn)
-		}
-	}
-
-	stmtMS, lockMS := d.maintTimeoutsMS()
-	setSQL := fmt.Sprintf("SET statement_timeout = '%d'; SET lock_timeout = '%d';", stmtMS, lockMS)
-	if _, serr := conn.PgConn().Exec(cctx, setSQL).ReadAll(); serr != nil {
-		cancelOnce()
-		if ctx.Err() != nil && !isWireQueryServerErr(serr) {
-			return "", true, ctx.Err()
-		}
-		return "", true, serr
-	}
-
-	lres, lerr := conn.PgConn().Exec(cctx, fmt.Sprintf("SELECT pg_try_advisory_lock(%d)", lockID)).ReadAll()
-	if lerr != nil {
-		cancelOnce()
-		if ctx.Err() != nil && !isWireQueryServerErr(lerr) {
-			return "", true, ctx.Err()
-		}
-		return "", true, lerr
-	}
-	if !pgResultBoolTrue(lres) {
-		return LockBusyMarker + "\n", true, nil
-	}
-	defer func() {
-		if cctx.Err() != nil {
-			cancelOnce()
+		conn, cerr := pgx.ConnectConfig(acqCtx, connCfg)
+		if cerr != nil {
+			if hctx.Err() != nil {
+				resOut, resUsed, resErr = "", true, hctx.Err()
+				return
+			}
+			d.warnWireFallback(cerr)
 			return
 		}
-		uctx, ucancel := context.WithTimeout(context.WithoutCancel(ctx), d.Cfg.CmdTimeout)
-		defer ucancel()
-		_, _ = conn.PgConn().Exec(uctx, fmt.Sprintf("SELECT pg_advisory_unlock(%d)", lockID)).ReadAll()
-	}()
+		defer func() {
+			closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(hctx), wireStaleCloseTimeout)
+			defer closeCancel()
+			_ = conn.Close(closeCtx)
+		}()
 
-	var out strings.Builder
-	for _, stmt := range splitSQLStatements(body) {
-		if err := cctx.Err(); err != nil {
-			cancelOnce()
-			return out.String(), true, err
+		cctx, cancel := context.WithTimeout(hctx, d.Cfg.LongCmdTimeout)
+		defer cancel()
+
+		var cancelSent bool
+		cancelOnce := func() {
+			if !cancelSent && cctx.Err() != nil {
+				cancelSent = true
+				cancelTimedOutPGXConn(cctx, conn)
+			}
 		}
-		results, serr := conn.PgConn().Exec(cctx, stmt).ReadAll()
-		if serr != nil {
+
+		stmtMS, lockMS := d.maintTimeoutsMS()
+		setSQL := fmt.Sprintf("SET statement_timeout = '%d'; SET lock_timeout = '%d';", stmtMS, lockMS)
+		if _, serr := conn.PgConn().Exec(cctx, setSQL).ReadAll(); serr != nil {
 			cancelOnce()
-			return out.String(), true, serr
+			if hctx.Err() != nil && !isWireQueryServerErr(serr) {
+				resOut, resUsed, resErr = "", true, hctx.Err()
+				return
+			}
+			resOut, resUsed, resErr = "", true, serr
+			return
 		}
-		out.WriteString(formatPGResults(results))
-	}
-	return out.String(), true, nil
+
+		lres, lerr := conn.PgConn().Exec(cctx, fmt.Sprintf("SELECT pg_try_advisory_lock(%d)", lockID)).ReadAll()
+		if lerr != nil {
+			cancelOnce()
+			if hctx.Err() != nil && !isWireQueryServerErr(lerr) {
+				resOut, resUsed, resErr = "", true, hctx.Err()
+				return
+			}
+			resOut, resUsed, resErr = "", true, lerr
+			return
+		}
+		if !pgResultBoolTrue(lres) {
+			resOut, resUsed, resErr = LockBusyMarker+"\n", true, nil
+			return
+		}
+		defer func() {
+			if cctx.Err() != nil {
+				cancelOnce()
+				return
+			}
+			uctx, ucancel := context.WithTimeout(context.WithoutCancel(hctx), d.Cfg.CmdTimeout)
+			defer ucancel()
+			_, _ = conn.PgConn().Exec(uctx, fmt.Sprintf("SELECT pg_advisory_unlock(%d)", lockID)).ReadAll()
+		}()
+
+		var out strings.Builder
+		for _, stmt := range splitSQLStatements(body) {
+			if err := cctx.Err(); err != nil {
+				cancelOnce()
+				resOut, resUsed, resErr = out.String(), true, err
+				return
+			}
+			results, serr := conn.PgConn().Exec(cctx, stmt).ReadAll()
+			if serr != nil {
+				cancelOnce()
+				resOut, resUsed, resErr = out.String(), true, serr
+				return
+			}
+			out.WriteString(formatPGResults(results))
+		}
+		resOut, resUsed, resErr = out.String(), true, nil
+	})
+	return resOut, resUsed, resErr
 }
 
 func cancelTimedOutPGXConn(cctx context.Context, conn *pgx.Conn) {

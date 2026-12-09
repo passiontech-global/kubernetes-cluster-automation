@@ -116,36 +116,20 @@ func (p *Prober) tryArbitratedEnable(ctx context.Context, svname string,
 }
 
 func (p *Prober) companionTargetsForEnable(svname string) []string {
-	seen := make(map[string]struct{}, len(p.eff.companions))
-	targets := make([]string, 0, len(p.eff.companions))
-	for _, be := range p.eff.companions {
-		if be == "" || be == p.eff.backend {
+	snap := p.drainLedger.Snapshot()
+	if len(snap) == 0 {
+		return nil
+	}
+	var targets []string
+	for be, srvs := range snap {
+		if be == p.eff.backend {
 			continue
 		}
-		if _, dup := seen[be]; dup {
-			continue
+		if slices.Contains(srvs[svname], hoststate.HAProxyOwnerAPIProber) {
+			targets = append(targets, be)
 		}
-		seen[be] = struct{}{}
-		targets = append(targets, be)
 	}
-	// Also recover any stale companion claim recorded earlier (e.g. if
-	// CompanionBackends changed across reload/restart).
-	if snap := p.drainLedger.Snapshot(); len(snap) > 0 {
-		extra := make([]string, 0)
-		for be, srvs := range snap {
-			if be == p.eff.backend {
-				continue
-			}
-			if _, ok := seen[be]; ok {
-				continue
-			}
-			if slices.Contains(srvs[svname], hoststate.HAProxyOwnerAPIProber) {
-				extra = append(extra, be)
-			}
-		}
-		slices.Sort(extra)
-		targets = append(targets, extra...)
-	}
+	slices.Sort(targets)
 	return targets
 }
 

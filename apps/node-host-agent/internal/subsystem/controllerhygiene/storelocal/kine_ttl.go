@@ -258,14 +258,15 @@ func (c *TTLCheck) Run(ctx context.Context) {
 		}
 		switch c.d.Cfg.KineTTL.Mode {
 		case cdeps.ModeEnforce:
-			c.d.State.AppendLog(fmt.Sprintf(
-				"ACTION: kill kine pid=%d — recovery probe kine-ttl-loop (rewedge=%dx, cadence %ds)",
-				kpid, rew, int(c.d.Cfg.KineTTL.CtlRestart.Seconds())))
-			c.d.State.RateSpend(cdeps.FileRateTTLKill)
 			if err := c.d.KillPIDVerified(kpid, syscall.SIGTERM, kcomm, kstart); err != nil {
 				c.d.State.AppendLogWarn(fmt.Sprintf(
 					"suspect: kill kine pid=%d failed: %v", kpid, err))
+				break
 			}
+			c.d.State.RateSpend(cdeps.FileRateTTLKill)
+			c.d.State.AppendLog(fmt.Sprintf(
+				"ACTION: kill kine pid=%d — recovery probe kine-ttl-loop (rewedge=%dx, cadence %ds)",
+				kpid, rew, int(c.d.Cfg.KineTTL.CtlRestart.Seconds())))
 			c.d.Actions.WithLabelValues(cdeps.CheckKineTTL, "kill_kine").Inc()
 		case cdeps.ModeDryRun:
 			c.d.State.AppendLog(fmt.Sprintf(
@@ -294,14 +295,15 @@ func (c *TTLCheck) Run(ctx context.Context) {
 		}
 		switch c.d.Cfg.KineTTL.Mode {
 		case cdeps.ModeEnforce:
-			c.d.State.AppendLog(fmt.Sprintf(
-				"ACTION: kill kine pid=%d — TTL workqueue dead — k0s supervisor respawns",
-				kpid))
-			c.d.State.RateSpend(cdeps.FileRateTTLKill)
 			if err := c.d.KillPIDVerified(kpid, syscall.SIGTERM, kcomm, kstart); err != nil {
 				c.d.State.AppendLogWarn(fmt.Sprintf(
 					"suspect: kill kine pid=%d failed: %v", kpid, err))
+				break
 			}
+			c.d.State.RateSpend(cdeps.FileRateTTLKill)
+			c.d.State.AppendLog(fmt.Sprintf(
+				"ACTION: kill kine pid=%d — TTL workqueue dead — k0s supervisor respawns",
+				kpid))
 			c.d.Actions.WithLabelValues(cdeps.CheckKineTTL, "kill_kine").Inc()
 		case cdeps.ModeDryRun:
 			c.d.State.AppendLog(fmt.Sprintf(

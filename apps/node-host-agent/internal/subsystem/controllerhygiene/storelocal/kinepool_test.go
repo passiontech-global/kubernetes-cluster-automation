@@ -207,6 +207,15 @@ func TestKinePoolKillFailureWarns(t *testing.T) {
 	if n := e.CountLogLines("suspect: kill kine pid="); n != 1 {
 		t.Fatalf("kill-failure warn lines=%d want 1", n)
 	}
+	if n := e.CountLogLines("ACTION: kill kine"); n != 0 {
+		t.Fatalf("L-15: logged ACTION on failed kill: %d", n)
+	}
+	if v := promtest.ToFloat64(e.H.Actions.WithLabelValues(cdeps.CheckKinePool, "kill_kine")); v != 0 {
+		t.Fatalf("L-15: kill_kine=%v want 0 on failed kill", v)
+	}
+	if got := e.H.State.Epoch(filepath.Join(e.State, cdeps.FileRatePoolKill)); got != 0 {
+		t.Fatalf("L-15: FileRatePoolKill spent (%d) on failed kill", got)
+	}
 }
 
 // Dry-run mode latches and logs the intent but never signals.

@@ -103,6 +103,9 @@ func (d *Deps) buildClient() (*http.Client, error) {
 		tlsCfg.RootCAs = pool
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	// Local/peer apiserver probes dial direct IPs; clear Proxy so
+	// HTTP_PROXY/HTTPS_PROXY cannot hijack loopback/peer probes.
+	tr.Proxy = nil
 	tr.TLSClientConfig = tlsCfg
 	tr.IdleConnTimeout = 90 * time.Second
 	return &http.Client{Transport: tr}, nil

@@ -417,13 +417,30 @@ func pipeDial(reply string) func(context.Context, string) (net.Conn, error) {
 // captureSlog swaps the default slog logger for a text handler
 // writing to the returned buffer — Cycle logs via the package
 // logger, so this sees every line. Restored on test cleanup.
-func captureSlog(t *testing.T) *bytes.Buffer {
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *syncLogBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *syncLogBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+func captureSlog(t *testing.T) *syncLogBuffer {
 	t.Helper()
-	var buf bytes.Buffer
+	s := &syncLogBuffer{}
 	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	slog.SetDefault(slog.New(slog.NewTextHandler(s, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })
-	return &buf
+	return s
 }
 
 func TestRunTicksCycles(t *testing.T) {

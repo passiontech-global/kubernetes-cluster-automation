@@ -2,6 +2,7 @@ package etcd_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -208,5 +209,95 @@ func TestEtcdWALFsyncP99AndLeaderStormHysteresis(t *testing.T) {
 	e.H.Cycle(context.Background())
 	if !e.H.State.Exists(cdeps.StateEtcdQuorumDegraded) {
 		t.Fatal("expected StateEtcdQuorumDegraded on >= 3 leader changes in 10m")
+	}
+}
+
+// M-20: transient EtcdMetricsFn errors must preserve fsyncHighStreak and keep
+// cleanStreak at 0 instead of clearing StateEtcdQuorumDegraded.
+func TestEtcdQuorumMetricsScrapeErrorPreservesStreakAndLatch(t *testing.T) {
+	e := fixture(t)
+	now := time.Unix(1700000000, 0)
+	e.H.Cfg.Clock.Set(func() time.Time { return now })
+	g := &etcdGuardFake{
+		status: etcdStatusFullJSON(1<<20, 1<<19, 123, false),
+	}
+	e.wireEtcdGuard(t, g)
+
+	fmtHistogram := func(b008, b1, b25, inf int) string {
+		return strings.Join([]string{
+			fmt.Sprintf(`etcd_disk_wal_fsync_duration_seconds_bucket{le="0.008"} %d`, b008),
+			fmt.Sprintf(`etcd_disk_wal_fsync_duration_seconds_bucket{le="0.1"} %d`, b1),
+			fmt.Sprintf(`etcd_disk_wal_fsync_duration_seconds_bucket{le="0.25"} %d`, b25),
+			fmt.Sprintf(`etcd_disk_wal_fsync_duration_seconds_bucket{le="+Inf"} %d`, inf),
+			`etcd_server_leader_changes_seen_total 1`,
+		}, "\n")
+	}
+
+	b008, b1, b25, inf := 50, 90, 100, 100
+	metricsBody := fmtHistogram(b008, b1, b25, inf)
+	var scrapeErr error
+	e.H.Cfg.EtcdMetricsFn = func(context.Context, string) (string, error) {
+		if scrapeErr != nil {
+			return "", scrapeErr
+		}
+		return metricsBody, nil
+	}
+
+	// Cycle 0: baseline observation.
+	e.H.Cycle(context.Background())
+
+	// Cycles 1 and 2: two consecutive high fsync readings (streak=2).
+	for range 2 {
+		b008 += 50
+		b1 += 90
+		b25 += 100
+		inf += 100
+		metricsBody = fmtHistogram(b008, b1, b25, inf)
+		now = now.Add(time.Minute)
+		e.H.Cycle(context.Background())
+	}
+	if e.H.State.Exists(cdeps.StateEtcdQuorumDegraded) {
+		t.Fatal("latched before 3rd high fsync reading")
+	}
+
+	// Transient /metrics error must preserve fsyncHighStreak=2 (not reset to 0).
+	scrapeErr = errors.New("metrics timeout")
+	now = now.Add(time.Minute)
+	e.H.Cycle(context.Background())
+	if e.H.State.Exists(cdeps.StateEtcdQuorumDegraded) {
+		t.Fatal("latched on scrape error before 3rd valid high fsync")
+	}
+
+	// Next valid high fsync reading completes streak=3 and enters degraded latch.
+	scrapeErr = nil
+	b008 += 50
+	b1 += 90
+	b25 += 100
+	inf += 100
+	metricsBody = fmtHistogram(b008, b1, b25, inf)
+	now = now.Add(time.Minute)
+	e.H.Cycle(context.Background())
+	if !e.H.State.Exists(cdeps.StateEtcdQuorumDegraded) {
+		t.Fatal("M-20: scrape error reset fsyncHighStreak — 3rd high fsync did not latch")
+	}
+
+	// Four consecutive /metrics scrape errors must NEVER advance cleanStreak or clear latch.
+	scrapeErr = errors.New("metrics timeout")
+	for range 4 {
+		now = now.Add(time.Minute)
+		e.H.Cycle(context.Background())
+	}
+	if !e.H.State.Exists(cdeps.StateEtcdQuorumDegraded) {
+		t.Fatal("M-20: /metrics scrape errors falsely cleared StateEtcdQuorumDegraded")
+	}
+
+	// Once /metrics recovers and reports 3 clean cycles, latch exits cleanly.
+	scrapeErr = nil
+	for range 3 {
+		now = now.Add(time.Minute)
+		e.H.Cycle(context.Background())
+	}
+	if e.H.State.Exists(cdeps.StateEtcdQuorumDegraded) {
+		t.Fatal("latch did not exit after 3 clean cycles post-scrape-recovery")
 	}
 }

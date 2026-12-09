@@ -379,10 +379,19 @@ func TestPGWireQueryScriptHoldAndFallback(t *testing.T) {
 		fr.ClearLog()
 		fr.Reset()
 
-		// Non-tx unlocked script (VACUUM) runs outside BEGIN/COMMIT.
+		// Non-tx unlocked script (VACUUM) must NEVER route over PgBouncer WireAddr
+		// when DirectWireAddr is unset (AfterConnect skips session timeouts there) —
+		// it falls back to exec psql instead (M-18).
+		fr.On("-v ON_ERROR_STOP=1 -f -", "VACUUM\n")
 		if _, err := d.PsqlScript(ctx, "pg", "postgres", "pw", AppNameMaint, "VACUUM kine;"); err != nil {
-			t.Fatalf("PsqlScript(VACUUM) = %v", err)
+			t.Fatalf("PsqlScript(VACUUM fallback) = %v", err)
 		}
+		if fr.Count() != 1 || !strings.Contains(fr.LastStdin(), "VACUUM kine;") {
+			t.Fatalf("expected non-tx script to skip WireAddr and fall back to CLI, calls=%d stdin=%q",
+				fr.Count(), fr.LastStdin())
+		}
+		fr.ClearLog()
+		fr.Reset()
 
 		// ReapOrphanedMaintSessions uses PsqlDirectQuery (bypasses WireAddr).
 		fr.On("-tA -v ON_ERROR_STOP=1 -f -", "t\nt\n")
@@ -415,8 +424,8 @@ func TestPGWireQueryScriptHoldAndFallback(t *testing.T) {
 		if !slices.Contains(srv.queries, "SET LOCAL lock_timeout = '5s'") {
 			t.Fatalf("expected SET LOCAL lock_timeout rewrite in queries: %v", srv.queries)
 		}
-		if !slices.Contains(srv.queries, "VACUUM kine") {
-			t.Fatalf("VACUUM statement missing from queries: %v", srv.queries)
+		if slices.Contains(srv.queries, "VACUUM kine") {
+			t.Fatalf("non-tx VACUUM script unexpectedly routed over PgBouncer WireAddr: %v", srv.queries)
 		}
 		if slices.Contains(srv.queries, "ROLLBACK PREPARED 'gid1'") {
 			t.Fatalf("non-tx ROLLBACK PREPARED unexpectedly routed over PgBouncer WireAddr: %v", srv.queries)
@@ -1539,5 +1548,62 @@ func TestWireDirectLockedScriptSendsCancelRequestOnTimeout(t *testing.T) {
 	}
 	if got := srv.cancelReqs.Load(); got < 1 {
 		t.Fatalf("expected PostgreSQL CancelRequest on timeout, got cancelReqs=%d", got)
+	}
+}
+
+func TestWireScriptDirectNonTxAndHeartbeat(t *testing.T) {
+	ctx := context.Background()
+	pgbSrv := startFakePG(t, func(_, sql string) fakePGReply {
+		t.Errorf("PgBouncer WireAddr unexpectedly received non-tx script: %q", sql)
+		return fakePGReply{errMsg: "unexpected wire query"}
+	})
+	directSrv := startFakePG(t, func(_, sql string) fakePGReply {
+		if strings.Contains(sql, "VACUUM") {
+			return fakePGReply{tag: "VACUUM"}
+		}
+		return fakePGReply{tag: "OK"}
+	})
+
+	// When DirectWireAddr IS set, unlocked non-tx script routes via DirectWireAddr
+	// (with AfterConnect SET statement_timeout/lock_timeout), never PgBouncer WireAddr.
+	fr := testutil.NewFakeExec()
+	cfg := Config{
+		GuardStateDir:  t.TempDir(),
+		TextfileDir:    t.TempDir(),
+		Runtime:        "docker",
+		WireAddr:       pgbSrv.lis.Addr().String(),
+		DirectWireAddr: directSrv.lis.Addr().String(),
+		UseWire:        true,
+		Run:            fr.RunStdin,
+		CmdTimeout:     2 * time.Second,
+		LongCmdTimeout: 2 * time.Second,
+	}
+	if err := cfg.ApplyDefaults(); err != nil {
+		t.Fatal(err)
+	}
+	d, err := NewDeps(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Close)
+
+	if _, err := d.PsqlScript(ctx, "pg", "postgres", "pw", AppNameMaint, "VACUUM kine;"); err != nil {
+		t.Fatalf("PsqlScript(VACUUM direct) = %v", err)
+	}
+	if fr.Count() != 0 {
+		t.Fatalf("unexpected CLI fallback when DirectWireAddr set: %v", fr.Cmds())
+	}
+	directSrv.mu.Lock()
+	sawTimeout := false
+	for _, q := range directSrv.queries {
+		if strings.Contains(q, "SET statement_timeout") {
+			sawTimeout = true
+			break
+		}
+	}
+	hasVacuum := slices.Contains(directSrv.queries, "VACUUM kine")
+	directSrv.mu.Unlock()
+	if !sawTimeout || !hasVacuum {
+		t.Fatalf("directSrv queries=%v want SET statement_timeout and VACUUM kine", directSrv.queries)
 	}
 }

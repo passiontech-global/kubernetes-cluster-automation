@@ -81,8 +81,8 @@ func (p *Prober) refreshGuardWithWatchdog() (wdStatics []StaticBackend, hasWD bo
 	}
 	if s.companions {
 		e.companions = filterCompanions(p.cfg.CompanionBackends, e.backend)
-	} else if len(g.CompanionBackends) > 0 {
-		e.companions = filterCompanions(g.CompanionBackends, e.backend)
+	} else if compSrc := g.companionSource(); len(compSrc) > 0 {
+		e.companions = filterCompanions(compSrc, e.backend)
 	} else {
 		e.companions = filterCompanions(p.cfg.CompanionBackends, e.backend)
 	}

@@ -125,6 +125,11 @@ func (g *Guard) backupVerify(ctx context.Context, pg, user, pass string,
 				[]string{"PGSSLMODE", "PGPASSWORD", "PGAPPNAME"},
 				"sh", "-c", `umask 077 && exec pg_dump -Fc -h 127.0.0.1 -U "$1" -d postgres -f "$2"`,
 				"pg_dump", user, tmp), "")
+			if dumpErr != nil && g.d.LongBudgetExceeded(t0, dumpErr) {
+				rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), g.d.Cfg.CmdTimeout)
+				_, _ = g.d.ReapOrphanedMaintSessions(rctx, pg, user, pass, kdeps.AppNameCompact, "pg_dump")
+				rcancel()
+			}
 			return nil
 		})
 	if lockErr != nil {
@@ -144,11 +149,6 @@ func (g *Guard) backupVerify(ctx context.Context, pg, user, pass string,
 		_, _ = g.d.Exec(rctx, []string{g.d.Cfg.Runtime, "exec", pg, "rm", "-rf", tmpDir}, "")
 	}()
 	if dumpErr != nil {
-		if g.d.LongBudgetExceeded(t0, dumpErr) {
-			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), g.d.Cfg.CmdTimeout)
-			_, _ = g.d.ReapOrphanedMaintSessions(rctx, pg, user, pass, kdeps.AppNameCompact, "pg_dump")
-			rcancel()
-		}
 		note(fmt.Sprintf("pg_dump-fail: %v", dumpErr))
 		return
 	}

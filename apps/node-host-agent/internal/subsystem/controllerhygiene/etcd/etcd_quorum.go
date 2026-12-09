@@ -75,12 +75,15 @@ func (c *GuardCheck) evalQuorumAndMetrics(ctx context.Context, st etcdStatusInfo
 	var (
 		fsyncP99      float64
 		fsyncMeasured bool
+		metricsErr    bool
 		leaderMetric  float64
 		hasLeaderChg  bool
 	)
 	if !corrupt && alarmReadOK && c.d.Cfg.EtcdMetricsFn != nil &&
 		c.d.Cfg.EtcdGuard.MetricsURL != "" {
-		if body, err := c.d.Cfg.EtcdMetricsFn(ctx, c.d.Cfg.EtcdGuard.MetricsURL); err == nil {
+		if body, err := c.d.Cfg.EtcdMetricsFn(ctx, c.d.Cfg.EtcdGuard.MetricsURL); err != nil {
+			metricsErr = true
+		} else {
 			buckets, total := parseFsyncBuckets(body)
 			if len(buckets) > 0 {
 				fsyncP99, fsyncMeasured = c.qt.computeFsyncP99(buckets, total)
@@ -161,10 +164,10 @@ func (c *GuardCheck) evalQuorumAndMetrics(ctx context.Context, st etcdStatusInfo
 	fsyncHigh := fsyncMeasured && fsyncP99 > c.d.Cfg.EtcdGuard.FsyncP99MaxSeconds
 	if fsyncHigh {
 		c.qt.fsyncHighStreak++
-	} else {
+	} else if !metricsErr {
 		c.qt.fsyncHighStreak = 0
 	}
-	fsyncStorm := c.qt.fsyncHighStreak >= etcdQuorumConfirmCycles
+	fsyncStorm := fsyncHigh && c.qt.fsyncHighStreak >= etcdQuorumConfirmCycles
 
 	var enterReason string
 	switch {
@@ -190,9 +193,9 @@ func (c *GuardCheck) evalQuorumAndMetrics(ctx context.Context, st etcdStatusInfo
 		if !wasActive {
 			escalateReason = enterReason
 		}
-	} else if !alarmReadOK {
-		// An inconclusive alarm read can never be the evidence that CLEARS
-		// the degraded latch — no cleanStreak advance, no exit.
+	} else if !alarmReadOK || metricsErr {
+		// An inconclusive alarm or /metrics read can never be the evidence
+		// that CLEARS the degraded latch — no cleanStreak advance, no exit.
 		c.qt.cleanStreak = 0
 	} else if !anyDegradedSignal {
 		c.qt.cleanStreak++

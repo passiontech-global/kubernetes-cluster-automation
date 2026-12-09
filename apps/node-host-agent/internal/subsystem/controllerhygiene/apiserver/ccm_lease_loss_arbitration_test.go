@@ -316,3 +316,121 @@ func TestCCMLeaseLossPreS1UpgradeReseedIncludesPresentCompanions(t *testing.T) {
 		t.Fatalf("absent companion must not be seeded, got %v", got)
 	}
 }
+
+// M-21: enforceDrain must verify live HAProxy `show stat` before short-circuiting
+// or reseeding DrainLedger — post-reboot stale FileCCMLeaseDrained or HAProxy restarts
+// leave the server UP and must not record phantom MAINT claims.
+func TestCCMLeaseLossPostRebootAndHAProxyRestartLiveStatCheck(t *testing.T) {
+	t.Run("post_reboot_stale_marker_with_UP_server_and_fence_leaves_ledger_empty", func(t *testing.T) {
+		e := fixture(t)
+		ledger := hoststate.NewHAProxyDrainLedger(e.Cfg.WatchdogStateDir)
+		e.H.DrainLedger = ledger
+		// Pre-reboot stale FileCCMLeaseDrained on disk while ctl-01 is UP in HAProxy
+		// and peer ctl-02 is DOWN (last-standing fence blocks draining).
+		if err := e.H.State.WriteString(cdeps.FileCCMLeaseDrained, "ctl-01"); err != nil {
+			t.Fatal(err)
+		}
+		csv := "# pxname,svname,status,addr\n" +
+			"api_local_back,ctl-01,UP,10.0.0.1:6443\n" +
+			"api_local_back,ctl-02,DOWN,10.0.0.2:6443\n"
+		e.H.Cfg.HAProxyDialFn = func(_ context.Context, _ string) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			go func() {
+				defer func() { _ = c2.Close() }()
+				line, err := bufio.NewReader(c2).ReadString('\n')
+				if err == nil && strings.TrimSpace(line) == "show stat" {
+					_, _ = c2.Write([]byte(csv))
+				}
+			}()
+			return c1, nil
+		}
+		e.H.Cfg.CCMLeaseLoss = cdeps.CCMLeaseLossConfig{
+			Enabled:     true,
+			Window:      30 * time.Minute,
+			MaxFailures: 2,
+			Mode:        "enforce",
+			SocketPath:  "/unused",
+			BackendName: "api_local_back",
+			ServerName:  "ctl-01",
+			DrainLedger: ledger,
+		}
+		e.Journal = "cloud-controller-manager: Failed to renew lease kube-system/cloud-controller-manager: err\n" +
+			"cloud-controller-manager: Failed to renew lease kube-system/cloud-controller-manager: err\n"
+
+		chk := cdepstest.Check[*apiserver.CCMLeaseLossCheck](e.H, cdeps.CheckCCMLeaseLoss)
+		chk.Run(context.Background())
+
+		if got := e.H.State.ReadString(cdeps.FileCCMLeaseDrained); got != "" {
+			t.Fatalf("stale FileCCMLeaseDrained=%q was not cleared when server is UP", got)
+		}
+		if got := ledger.Snapshot(); len(got) != 0 {
+			t.Fatalf("phantom MAINT reseeded into DrainLedger on UP server: %v", got)
+		}
+	})
+
+	t.Run("primary_owned_re_drains_after_haproxy_restart", func(t *testing.T) {
+		e := fixture(t)
+		ledger := hoststate.NewHAProxyDrainLedger(e.Cfg.WatchdogStateDir)
+		e.H.DrainLedger = ledger
+		var mu sync.Mutex
+		var cmds []string
+		maint := false
+		e.H.Cfg.HAProxyDialFn = func(_ context.Context, _ string) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			go func() {
+				defer func() { _ = c2.Close() }()
+				line, err := bufio.NewReader(c2).ReadString('\n')
+				if err != nil {
+					return
+				}
+				cmd := strings.TrimSpace(line)
+				mu.Lock()
+				cmds = append(cmds, cmd)
+				if strings.HasPrefix(cmd, "disable server api_local_back/ctl-01") {
+					maint = true
+				}
+				status := "UP"
+				if maint {
+					status = "MAINT"
+				}
+				mu.Unlock()
+				if cmd == "show stat" {
+					_, _ = c2.Write([]byte("# pxname,svname,status,addr\n" +
+						"api_local_back,ctl-01," + status + ",10.0.0.1:6443\n" +
+						"api_local_back,ctl-02,UP,10.0.0.2:6443\n"))
+				}
+			}()
+			return c1, nil
+		}
+		e.H.Cfg.CCMLeaseLoss = cdeps.CCMLeaseLossConfig{
+			Enabled:     true,
+			Window:      30 * time.Minute,
+			MaxFailures: 2,
+			Mode:        "enforce",
+			SocketPath:  "/unused",
+			BackendName: "api_local_back",
+			ServerName:  "ctl-01",
+			DrainLedger: ledger,
+		}
+		e.Journal = "cloud-controller-manager: Failed to renew lease kube-system/cloud-controller-manager: err\n" +
+			"cloud-controller-manager: Failed to renew lease kube-system/cloud-controller-manager: err\n"
+
+		chk := cdepstest.Check[*apiserver.CCMLeaseLossCheck](e.H, cdeps.CheckCCMLeaseLoss)
+		chk.Run(context.Background())
+
+		// Simulate HAProxy restart dropping MAINT back to UP while primaryOwned==true.
+		mu.Lock()
+		maint = false
+		before := len(cmds)
+		mu.Unlock()
+
+		chk.Run(context.Background())
+
+		mu.Lock()
+		afterCmds := cmds[before:]
+		mu.Unlock()
+		if !slices.Contains(afterCmds, "disable server api_local_back/ctl-01") {
+			t.Fatalf("expected re-disable after HAProxy restart cleared MAINT, cmds=%v", afterCmds)
+		}
+	})
+}

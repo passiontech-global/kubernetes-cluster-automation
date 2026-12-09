@@ -2561,3 +2561,67 @@ func TestEtcdGuardHAProactiveSizeLimitCoordination(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+// L-14: VerifySnapshots ignores *.tmp partials and maybeFragDefrag does not
+// spend the 6h FileRateEtcdFragDefrag cooldown when savePreMaintSnapshot fails.
+func TestEtcdGuardL14TmpSnapshotsAndFragCooldown(t *testing.T) {
+	t.Run("VerifySnapshots_skips_tmp_partials", func(t *testing.T) {
+		e := fixture(t)
+		snapDir := t.TempDir()
+		e.H.Cfg.EtcdSnapshotDir = snapDir
+		c := etcd.NewGuard(e.H.Deps)
+
+		// Real snapshot is 2h old.
+		realSnap := filepath.Join(snapDir, "premaint-100.db")
+		if err := os.WriteFile(realSnap, []byte("real"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		old := e.Now.Add(-2 * time.Hour)
+		_ = os.Chtimes(realSnap, old, old)
+
+		// A fresh (now) .tmp partial must be ignored, so age remains ~7200s.
+		tmpSnap := filepath.Join(snapDir, "premaint-200.db.tmp")
+		if err := os.WriteFile(tmpSnap, []byte("partial"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(tmpSnap, e.Now, e.Now)
+
+		c.VerifySnapshots()
+		got := promtest.ToFloat64(e.H.Deps.EtcdSnapAge)
+		if got < 7100 || got > 7300 {
+			t.Fatalf("EtcdSnapAge=%v want ~7200 (must skip *.tmp partial)", got)
+		}
+	})
+
+	t.Run("frag_defrag_does_not_spend_6h_cooldown_when_snapshot_fails", func(t *testing.T) {
+		e := fixture(t)
+		g := &etcdGuardFake{
+			status: etcdStatusJSON(824<<20, 197<<20),
+		}
+		e.wireEtcdGuard(t, g)
+		origCtl := e.H.Cfg.EtcdctlFn
+		failSnap := true
+		e.H.Cfg.EtcdctlFn = func(ctx context.Context, args ...string) ([]byte, error) {
+			if failSnap && len(args) >= 2 && args[0] == "snapshot" && args[1] == "save" {
+				return nil, errors.New("snapshot I/O error")
+			}
+			return origCtl(ctx, args...)
+		}
+
+		e.H.Cycle(context.Background())
+		if len(g.rescues) != 0 {
+			t.Fatalf("frag defrag ran despite snapshot failure: %d", len(g.rescues))
+		}
+		if got := e.H.State.Epoch(filepath.Join(e.State, cdeps.FileRateEtcdFragDefrag)); got != 0 {
+			t.Fatalf("FileRateEtcdFragDefrag spent (%d) despite failed snapshot", got)
+		}
+
+		// Once snapshot succeeds on a subsequent cycle (still inside 6h), frag defrag runs.
+		failSnap = false
+		e.Now = e.Now.Add(61 * time.Minute) // past 1h pre-maint snap budget
+		e.H.Cycle(context.Background())
+		if len(g.rescues) != 1 {
+			t.Fatalf("frag defrag blocked by wrongly spent cooldown: rescues=%d", len(g.rescues))
+		}
+	})
+}

@@ -218,3 +218,38 @@ func TestProbeTopChurnMissingOrCorruptHeadReseeds(t *testing.T) {
 		t.Fatalf("churn head=%d err=%v want 9500", h, err)
 	}
 }
+
+// M-25: a stale watermark older than 3 * defaultChurnWindow (15m) must
+// re-baseline instead of scanning hours of history or emitting inflated _5m spikes.
+func TestProbeTopChurnStaleWatermarkReseeds(t *testing.T) {
+	now := time.Unix(kdepstest.TestNow, 0)
+	k, fr, dir := fixture(t, []testutil.ExecRule{
+		{Substr: "split_part(name", Out: "pods|42\n"},
+		{Substr: "MAX(id)", Out: "9500\n"},
+	})
+	k.d.Cfg.Clock.Set(func() time.Time { return now })
+	gdir := filepath.Join(dir, "guard")
+	kdeps.WriteIntFile(filepath.Join(gdir, churnFileHead), 1000)
+	kdeps.WriteIntFile(filepath.Join(gdir, churnFileTS), now.Add(-16*time.Minute).Unix())
+
+	k.probeTopChurn(context.Background(), "pg", "postgres", "secret", func(string) {})
+	if strings.Contains(fr.Joined(), "split_part(name") {
+		t.Fatalf("stale >15m watermark ran full-range churn query instead of re-seeding:\n%s", fr.Joined())
+	}
+	if len(k.d.ChurnTop) != 0 {
+		t.Fatalf("stale watermark fabricated churn sample: %+v", k.d.ChurnTop)
+	}
+	if ts, _ := kdeps.ReadIntFile(filepath.Join(gdir, churnFileTS)); ts != now.Unix() {
+		t.Fatalf("churn ts not re-seeded to now: got %d want %d", ts, now.Unix())
+	}
+	if h, _ := kdeps.ReadIntFile(filepath.Join(gdir, churnFileHead)); h != 9500 {
+		t.Fatalf("churn head not re-seeded to resHead: got %d want 9500", h)
+	}
+
+	// Subsequent 5m window samples normally from the new baseline.
+	now = now.Add(defaultChurnWindow + time.Second)
+	k.probeTopChurn(context.Background(), "pg", "postgres", "secret", func(string) {})
+	if len(k.d.ChurnTop) != 1 || k.d.ChurnTop[0].Resource != "pods" {
+		t.Fatalf("churn sampling did not resume after stale re-seed: %+v", k.d.ChurnTop)
+	}
+}
