@@ -300,3 +300,21 @@ func TestConfigFromEnvNodeNameAndLazyKubeClient(t *testing.T) {
 		t.Fatalf("memoized EnsureKubeClient calls=%d got=%v err=%v", calls, got2, err)
 	}
 }
+
+func TestConfigFromEnvKineSeqHoleRecoverOptIn(t *testing.T) {
+	cfg := cdeps.ConfigFromEnv(envDeps(nil, nil))
+	cfg.ApplyDefaults()
+	if cfg.KineSeqHole.RecoverEnabled {
+		t.Fatal("expected KineSeqHole.RecoverEnabled default false")
+	}
+	if cfg.KineSeqHole.Cooldown != cdeps.DefaultKineSeqHoleRecoverCooldown {
+		t.Fatalf("Cooldown=%v want %v", cfg.KineSeqHole.Cooldown, cdeps.DefaultKineSeqHoleRecoverCooldown)
+	}
+
+	t.Setenv(envnames.EnvKineSeqHoleRecoverEnabled, "true")
+	cfg2 := cdeps.ConfigFromEnv(envDeps(nil, nil))
+	cfg2.ApplyDefaults()
+	if !cfg2.KineSeqHole.RecoverEnabled {
+		t.Fatal("expected KineSeqHole.RecoverEnabled=true when env set")
+	}
+}

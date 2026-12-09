@@ -91,3 +91,21 @@ func (c *Config) applyKineRSSDefaults() {
 		c.KineRSS.Cycles = defaultKineRSSCycles
 	}
 }
+
+// DefaultKineSeqHoleRecoverCooldown is the per-node cooldown between
+// Lease-serialized k0scontroller restarts for KineSequenceHoleBurnStorm.
+const DefaultKineSeqHoleRecoverCooldown = 30 * time.Minute
+
+// KineSeqHoleConfig configures opt-in Lease-serialized k0scontroller
+// recovery when KineSequenceHoleBurnStorm pairs with ApiserverWatchCacheWedged.
+type KineSeqHoleConfig struct {
+	RecoverEnabled bool          // NODE_HOST_AGENT_KINE_SEQHOLE_RECOVER_ENABLED (default false)
+	Cooldown       time.Duration // per-node restart cooldown (default 30m)
+	GuardStateDir  string        // optional co-located kinedb GuardStateDir
+}
+
+func (c *Config) applyKineSeqHoleDefaults() {
+	if c.KineSeqHole.Cooldown <= 0 {
+		c.KineSeqHole.Cooldown = DefaultKineSeqHoleRecoverCooldown
+	}
+}

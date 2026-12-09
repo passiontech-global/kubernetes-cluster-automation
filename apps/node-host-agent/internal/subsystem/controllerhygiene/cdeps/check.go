@@ -122,19 +122,26 @@ const (
 	// FileRateKineRSSHeal is the HA-gated kine RSS leak heal budget
 	// (default 1h).
 	FileRateKineRSSHeal = "last-kine-rss-heal"
-	FileCtrGap          = "consecutive-sig13-gap"
-	FileCtrFrozen       = "consecutive-sig13-frozen"
-	FileCtrPeerFrozen   = "consecutive-sig13-peer-frozen"
-	FileCtrDead         = "consecutive-sig13-dead"
-	FileCtrPool         = "consecutive-kine-pool"
-	FileCtrKineRSS      = "consecutive-kine-rss"
-	FileCtrTTLRewedge   = "consecutive-ttl-rewedge"
-	FileLastRVC         = "last-rvc"
-	FileLastPRVC        = "last-prvc"
-	FileTTLWedgedPID    = "ttl-last-wedged-pid"
-	FileOOMSeen         = "oomloop-seen"
-	FileOOMKills        = "oomloop-kills"
-	FileOOMShielded     = "oomloop-shielded"
+	// FileRateKineSeqHoleRecover is the 30m per-node cooldown for
+	// opt-in Lease-serialized k0scontroller recovery on
+	// KineSequenceHoleBurnStorm + ApiserverWatchCacheWedged (W17-P0-3).
+	FileRateKineSeqHoleRecover = "last-kine-seqhole-recover"
+	// FileKineSeqHoleBurnStorm is the local WatchdogStateDir marker for
+	// KineSequenceHoleBurnStorm (non-state-* so janitor never reaps it).
+	FileKineSeqHoleBurnStorm = "kine-sequence-hole-burn-storm"
+	FileCtrGap               = "consecutive-sig13-gap"
+	FileCtrFrozen            = "consecutive-sig13-frozen"
+	FileCtrPeerFrozen        = "consecutive-sig13-peer-frozen"
+	FileCtrDead              = "consecutive-sig13-dead"
+	FileCtrPool              = "consecutive-kine-pool"
+	FileCtrKineRSS           = "consecutive-kine-rss"
+	FileCtrTTLRewedge        = "consecutive-ttl-rewedge"
+	FileLastRVC              = "last-rvc"
+	FileLastPRVC             = "last-prvc"
+	FileTTLWedgedPID         = "ttl-last-wedged-pid"
+	FileOOMSeen              = "oomloop-seen"
+	FileOOMKills             = "oomloop-kills"
+	FileOOMShielded          = "oomloop-shielded"
 	// cp-freeze-heal (KCM/scheduler freeze auto-heal) + pki-cert-drift (PKI reload
 	// drift) bookkeeping. cp-freeze restarts RestartUnit and therefore
 	// spends FileRateRestart — the shared controller budget — not a

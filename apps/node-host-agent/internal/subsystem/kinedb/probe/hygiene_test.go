@@ -45,7 +45,9 @@ func hygieneBatchOut(idle, deadLive, xid, wal, arch string) string {
 		"idtype|20\n" +
 		"seqcliff|1000|9223372036854775807|bigint\n" +
 		"xmin|activity|10\n" +
-		"xmin|replication|0\n"
+		"xmin|replication|0\n" +
+		"xact|1000|10\n" +
+		"tupins|500\n"
 }
 
 // hygieneRules replaces ProbeOKRules's ProbeBatchSubstr with a

@@ -129,7 +129,9 @@ const ProbeBatchOKOut = "rev|1000|200|290\n" +
 	"idtype|20\n" +
 	"seqcliff|1000|9223372036854775807|bigint\n" +
 	"xmin|activity|10\n" +
-	"xmin|replication|0\n"
+	"xmin|replication|0\n" +
+	"xact|1000|10\n" +
+	"tupins|500\n"
 
 // ProbeOKRules is the full-success command set. The revision query
 // answers head|compact_rev|live_tup — no COUNT(*) (the row count is

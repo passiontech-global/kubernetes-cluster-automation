@@ -54,6 +54,11 @@ type probeBatch struct {
 
 	xminLines []string
 	xminSeen  bool
+
+	xactLine   string
+	xactSeen   bool
+	tupinsLine string
+	tupinsSeen bool
 }
 
 func probeBatchSQL(table string) string {
@@ -98,7 +103,11 @@ func probeBatchSQL(table string) string {
 		"AND prepared < now() - interval '" + preparedXactOrphanAge + "'; " +
 		"SELECT 'xmin', 'activity', COALESCE(MAX(age(backend_xmin)), 0) FROM pg_stat_activity " +
 		"UNION ALL SELECT 'xmin', 'replication', COALESCE(MAX(age(backend_xmin)), 0) " +
-		"FROM pg_stat_replication;"
+		"FROM pg_stat_replication; " +
+		"SELECT 'xact', COALESCE(MAX(xact_commit),0), COALESCE(MAX(xact_rollback),0) " +
+		"FROM pg_stat_database WHERE datname = current_database(); " +
+		"SELECT 'tupins', COALESCE(MAX(n_tup_ins),0) " +
+		"FROM pg_stat_user_tables WHERE schemaname = current_schema() AND relname=" + tblQ + ";"
 }
 
 func (p *Probe) runProbeBatch(ctx context.Context, pg, user, pass string) *probeBatch {
@@ -152,6 +161,10 @@ func parseProbeBatch(out string) *probeBatch {
 		case "xmin":
 			b.xminLines = append(b.xminLines, rest)
 			b.xminSeen, b.hasTags = true, true
+		case "xact":
+			b.xactLine, b.xactSeen, b.hasTags = rest, true, true
+		case "tupins":
+			b.tupinsLine, b.tupinsSeen, b.hasTags = rest, true, true
 		}
 	}
 	if b.revSeen && b.xminSeen {

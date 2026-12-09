@@ -61,4 +61,7 @@ const (
 	EnvAuditLogDir    = "NODE_HOST_AGENT_AUDIT_LOG_DIR"
 	// O2H-3 opt-in dead etcd learner removal (default false).
 	EnvEtcdDeadLearnerRemoveEnabled = "NODE_HOST_AGENT_ETCD_DEAD_LEARNER_REMOVE_ENABLED"
+	// W17-P0-3 opt-in Lease-serialized k0scontroller recovery when
+	// KineSequenceHoleBurnStorm coincides with ApiserverWatchCacheWedged (default false).
+	EnvKineSeqHoleRecoverEnabled = "NODE_HOST_AGENT_KINE_SEQHOLE_RECOVER_ENABLED"
 )

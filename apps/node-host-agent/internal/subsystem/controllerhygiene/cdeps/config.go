@@ -246,6 +246,9 @@ type Config struct {
 	// KineRSS is the HA-gated kine RSS leak guard
 	// (NODE_HOST_AGENT_KINE_MAX_RSS_MIB / NODE_HOST_AGENT_KINE_RSS_COOLDOWN).
 	KineRSS KineRSSConfig
+	// KineSeqHole configures opt-in Lease-serialized k0scontroller
+	// recovery on KineSequenceHoleBurnStorm + ApiserverWatchCacheWedged.
+	KineSeqHole KineSeqHoleConfig
 	// OOMLoop is the cgroup OOM-loop detector + shield
 	// (NODE_HOST_AGENT_OOMLOOP_*).
 	OOMLoop OOMLoopConfig
@@ -343,6 +346,7 @@ func (c *Config) ApplyDefaults() {
 	c.applyKineTTLDefaults()
 	c.applyKinePoolDefaults()
 	c.applyKineRSSDefaults()
+	c.applyKineSeqHoleDefaults()
 	c.applyOOMLoopDefaults()
 	c.applyFeederDefaults()
 	if c.K0sDir == "" {
