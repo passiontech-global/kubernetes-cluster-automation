@@ -23,6 +23,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -165,6 +166,12 @@ type Breaker struct {
 	kyvernoBrokenEmitted state.GaugeLedger[kyvernoKey]
 	kyvernoRecoverStreak state.StreakLedger
 	kyvernoEverBroken    bool
+
+	// lastTrippedAt records the most recent Fail -> Ignore trip/re-assertion
+	// timestamp per kind/config/webhook key to detect <10m GitOps reversion wars.
+	lastTrippedAt map[string]time.Time
+	// reversionWarEvents rate-limits WebhookGitOpsReversionWar Warning Events.
+	reversionWarEvents state.CooldownSet
 }
 
 // Sweep trips fail-closed sub-webhooks whose backend
@@ -205,10 +212,12 @@ func (b *Breaker) sweep(ctx context.Context, snap *guardstate.Snapshot,
 		recoverSeen: map[string]bool{},
 		latencySeen: map[string]bool{},
 		allowTrips:  allowTrips,
+		warEmitter:  k8sevents.NewEventEmitter(g.CS, logf.FromContext(ctx), &b.reversionWarEvents, warEventCooldown, warEventMaxPerSweep, g.Queue, g.Now.Now()),
 	}
 	// bounceAt keys on backend Service names that die with the
 	// Service — bound the map so stale stamps cannot accumulate.
 	b.bounceAt.PruneExpired(s.now, BounceCooldown)
+	b.pruneTripped(s.now)
 
 	// The two streak ledgers prune on EVERY cycle — declared up front
 	// so the defers also fire on the census/config-list failures that

@@ -580,11 +580,16 @@ func (w *wiring) descriptors() []Descriptor {
 			Default: envx.ModeOn,
 			Needs:   Needs{Kube: true, PodName: true, PodModeOnly: true},
 			Build: func(w *wiring, cs kubernetes.Interface) ([]agent.Subsystem, error) {
+				var coord *nodecoord.Coord
+				if w.NodeName != "" {
+					coord = w.coordOnce(cs)
+				}
 				hsCfg := hubsync.ConfigFromEnv(hubsync.EnvDeps{
 					Deps:        w.Deps,
 					Client:      cs,
 					Identity:    w.podName,
 					LocalBinary: resolveLocalBinary(),
+					Coord:       coord,
 				})
 				if !hubsync.Enabled(hsCfg.SSHKeyPath) {
 					logger().Info("hubsync: converge key not mounted yet — polling until it appears",

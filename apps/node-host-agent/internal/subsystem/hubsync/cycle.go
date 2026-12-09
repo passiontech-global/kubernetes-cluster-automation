@@ -40,6 +40,11 @@ func (s *Syncer) Cycle(ctx context.Context) {
 		s.mu.Unlock()
 		ccancel()
 	}()
+	if frozen, reason := s.isFrozen(cctx); frozen {
+		s.cfg.Log.Warn("hubsync: converge held by emergency freeze", "reason", reason)
+		s.cycles.WithLabelValues("all", "freeze_held").Inc()
+		return
+	}
 	targets, dropped, notes, err := loadTargets(s.cfg.VarsDir)
 	if err != nil {
 		s.cfg.Log.Error("hubsync: target aggregation failed", "error", err)
@@ -302,6 +307,12 @@ func (s *Syncer) convergeVerifiedTail(ctx context.Context, targets []Target,
 		if ctx.Err() != nil {
 			return
 		}
+		if frozen, reason := s.isFrozen(ctx); frozen {
+			s.cfg.Log.Warn("hubsync: emergency freeze activated mid-cycle — halting remaining targets",
+				"reason", reason, "done", i, "remaining", len(targets)-i)
+			s.cycles.WithLabelValues("all", "freeze_held").Inc()
+			return
+		}
 		if !s.leaseHeld() {
 			s.cfg.Log.Warn("hubsync: lease lost or lapsed mid-cycle — "+
 				"aborting converge", "done", i+1, "remaining",
@@ -382,6 +393,12 @@ func (s *Syncer) convergeTargetsSerial(ctx context.Context, targets []Target,
 	token, ca []byte, localSum string, guardOK bool) (converged, skipped, failed int, complete bool) {
 	for i, t := range targets {
 		if ctx.Err() != nil {
+			return
+		}
+		if frozen, reason := s.isFrozen(ctx); frozen {
+			s.cfg.Log.Warn("hubsync: emergency freeze activated mid-cycle — halting remaining targets",
+				"reason", reason, "done", i, "remaining", len(targets)-i)
+			s.cycles.WithLabelValues("all", "freeze_held").Inc()
 			return
 		}
 		// Re-check the hold before EVERY target — a multi-minute

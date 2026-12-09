@@ -16,6 +16,7 @@ import (
 
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
@@ -43,6 +44,7 @@ const (
 	SignalKuredLock
 	SignalAutopilotPlan
 	SignalMedik8sRemediation
+	SignalEmergencyFreeze
 )
 
 // Scope is the tiered maintenance verdict: Held is the boolean the
@@ -98,6 +100,10 @@ type Verdict struct {
 	// the per-module fallback verdicts) keeps the direct ListNodes
 	// read — ListNodesCached's documented nil-reader fallback.
 	NodeReader kube.CachedNodeReader
+	// FreezeNamespace overrides the namespace holding
+	// node-automation-freeze (empty defaults to DefaultFreezeNamespace).
+	FreezeNamespace string
+	freeze          FreezeReader
 }
 
 // Active returns the maintenance verdict, evaluating Scope only
@@ -138,12 +144,23 @@ func (v *Verdict) Scope(ctx context.Context, cs kubernetes.Interface,
 		// (unmemoized but correct) instead of panicking.
 		v = &Verdict{}
 	}
+	if fs, ferr := v.freeze.Read(ctx, cs, v.FreezeNamespace, now); fs.Active {
+		return Scope{
+			Held:        true,
+			ClusterWide: true,
+			Why:         FormatFreezeWhy(fs.Reason),
+			Signal:      SignalEmergencyFreeze,
+		}, nil
+	} else if ferr != nil {
+		logf.FromContext(ctx).Info("WARN: emergency freeze ConfigMap read failed — continuing normal maintenance check",
+			"error", ferr)
+	}
 	v.mu.Lock()
 	ttl := verdictTTL
 	if v.err != nil {
 		ttl = verdictErrorTTL
 	}
-	if !now.Before(v.at) && now.Sub(v.at) < ttl {
+	if v.scope.Signal != SignalEmergencyFreeze && !now.Before(v.at) && now.Sub(v.at) < ttl {
 		s, err := v.scope, v.err
 		v.mu.Unlock()
 		return s, err

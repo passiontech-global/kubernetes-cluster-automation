@@ -7,6 +7,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
@@ -23,6 +24,7 @@ type EnvDeps struct {
 	Client      kubernetes.Interface
 	Identity    string
 	LocalBinary string
+	Coord       *nodecoord.Coord
 }
 
 // ConfigFromEnv resolves every NODE_HOST_AGENT_* knob hubsync reads
@@ -39,6 +41,7 @@ func ConfigFromEnv(d EnvDeps) Config {
 		LocalBinary: d.LocalBinary,
 		StateDir:    d.WatchdogStateDir,
 		Clock:       d.Clock,
+		Coord:       d.Coord,
 	}
 	// The env surface, one row per knob in declaration order.
 	envx.Apply([]envx.Knob{

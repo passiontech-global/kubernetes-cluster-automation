@@ -21,6 +21,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 )
 
 // circuitSweep carries one Breaker.sweep's working state — the armed
@@ -47,6 +48,7 @@ type circuitSweep struct {
 	allowTrips        bool
 	failed            []string
 	jobs              []guardstate.WebhookConfigView
+	warEmitter        *k8sevents.EventEmitter
 }
 
 // loadInputs runs the sweep's census half: the shared
@@ -94,13 +96,17 @@ func (s *circuitSweep) runJobs(ctx context.Context) {
 	for _, job := range s.jobs {
 		lv := s.evaluateLatency(ctx, job)
 		s.latencyBounce = appendUniqueServices(s.latencyBounce, s.latencyBounceSeen, lv.bounceServices)
-		payload, trips, recovered, stillBroken, dropped := s.b.circuitPatchWithLatency(s.log, s.g.Queue,
-			job.Kind, job.Name, job.Anno, job.Hooks, s.ready, s.now, s.seen, s.recoverSeen,
+		res := s.b.circuitPatchEval(s.log, s.g.Queue,
+			job.Kind, job.Name, job.Anno, job.Object, job.Hooks, s.ready, s.now, s.seen, s.recoverSeen,
 			s.allowTrips, lv)
+		payload := res.payload
 		if payload == nil {
-			circuitMetrics(&s.b.brokenEmitted, job.Kind, job.Name, nil, nil, stillBroken)
+			circuitMetrics(&s.b.brokenEmitted, job.Kind, job.Name, nil, nil, res.stillBroken)
 			continue
 		}
+		// Telemetry + escalation for GitOps reversion wars run alongside
+		// uninterrupted anti-deadlock protection (Fail -> Ignore NEVER backs off).
+		reportReversionWars(ctx, s.g.Queue, job, res.reversionWars, s.warEmitter, s.now)
 		// SSA ping-pong defense: a Git-owned config (a HelmRelease-
 		// applied webhook with driftDetection) re-asserts the Git
 		// failurePolicy every reconcile — re-flipping it past the
@@ -167,13 +173,20 @@ func (s *circuitSweep) runJobs(ctx context.Context) {
 		// BEFORE the write, and clearing inside it would let a
 		// failed patch reset confirmation progress the sweep had
 		// already earned.
-		for _, name := range dropped {
+		for _, name := range res.dropped {
 			metrics.WebhookCircuitBroken.DeleteLabelValues(job.Kind, job.Name, name)
 		}
-		for _, name := range recovered {
-			s.b.clearHealthyStreak(job.Kind + "/" + job.Name + "/" + name)
+		for _, name := range res.trips {
+			s.b.recordTripped(job.Kind+"/"+job.Name+"/"+name, s.now)
 		}
-		circuitMetrics(&s.b.brokenEmitted, job.Kind, job.Name, trips, recovered, stillBroken)
+		for _, name := range res.reasserted {
+			s.b.recordTripped(job.Kind+"/"+job.Name+"/"+name, s.now)
+		}
+		for _, name := range res.recovered {
+			s.b.clearHealthyStreak(job.Kind + "/" + job.Name + "/" + name)
+			s.b.clearTripped(job.Kind + "/" + job.Name + "/" + name)
+		}
+		circuitMetrics(&s.b.brokenEmitted, job.Kind, job.Name, res.trips, res.recovered, res.stillBroken)
 	}
 }
 

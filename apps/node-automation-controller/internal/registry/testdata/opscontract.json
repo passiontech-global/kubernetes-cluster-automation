@@ -1332,6 +1332,7 @@
     "node_automation_webhook_circuit_breaker_trips_total",
     "node_automation_webhook_circuit_broken",
     "node_automation_webhook_excessive_timeout",
+    "node_automation_webhook_gitops_reversion_war_total",
     "node_automation_webhook_heartbeat_resource_exposed",
     "node_automation_webhook_missing_critical_ns_exclusion",
     "node_automation_webhook_posture_risk",

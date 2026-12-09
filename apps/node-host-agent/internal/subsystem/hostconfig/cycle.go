@@ -42,6 +42,12 @@ func (r *Reconciler) CycleWithErrors(ctx context.Context) int {
 		ctx, cancel = context.WithTimeout(ctx, r.cfg.CycleTimeout)
 		defer cancel()
 	}
+	if r.holdEmergencyHeal(ctx) {
+		r.cycles.WithLabelValues("all", "held").Inc()
+		logger().Info("hostconfig: converge held — cluster maintenance or emergency freeze active",
+			"node", r.cfg.NodeName)
+		return 0
+	}
 	start := time.Now()
 	t, err := topology.Load(topology.Config{VarsDir: r.cfg.VarsDir, NodeName: r.cfg.NodeName, Clock: r.cfg.Clock})
 	if err != nil {

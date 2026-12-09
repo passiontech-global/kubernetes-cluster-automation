@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -294,6 +295,20 @@ func MaintenanceActiveWithClock(ctx context.Context, cs kubernetes.Interface,
 func maintenanceActive(ctx context.Context, cs kubernetes.Interface,
 	dyn dynamic.Interface, nodeReader kube.CachedNodeReader,
 	now time.Time) (bool, string, error) {
+	if cs != nil {
+		gctx, cancel := context.WithTimeout(ctx, freezeGetTimeout)
+		cm, err := cs.CoreV1().ConfigMaps(DefaultFreezeNamespace).Get(gctx, FreezeConfigMapName, metav1.GetOptions{})
+		cancel()
+		if err == nil {
+			if fs, perr := EvaluateFreezeConfigMap(cm, now); perr == nil && fs.Active {
+				return true, FormatFreezeWhy(fs.Reason), nil
+			}
+		} else if !apierrors.IsNotFound(err) {
+			// Fail open on transient freeze ConfigMap error when stateless,
+			// falling through to normal maintenance signals.
+			_ = err
+		}
+	}
 	for _, signal := range []func() ([]string, error){
 		func() ([]string, error) { return nodeCordonEvidence(ctx, cs, nodeReader, now) },
 		func() ([]string, error) { return KuredLockEvidence(ctx, cs) },
