@@ -6,6 +6,8 @@ golangci-lint = "2.15.0"
 hadolint = "2.15.1"
 lefthook = "2.2.4"
 "github:moonrepo/moon" = "2.6.5"
+shellcheck = "0.12.0"
+jq = "1.8.2"
 "go:golang.org/x/vuln/cmd/govulncheck" = "1.10.0"
 
 [tasks.setup]

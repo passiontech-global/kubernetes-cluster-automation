@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# ci-local.sh — the CI gates that moon's task set does not cover, so a
+# local pre-commit/pre-push run reproduces every check
+# .github/workflows/ci.yml performs.
+#
+#   shell        bash -n, sh -n and shellcheck over scripts/
+#   go-work      `go work sync` leaves go.work / go.work.sum unchanged
+#   ko           ko build for every affected ko app (.ko.yaml ldflags)
+#   govulncheck  govulncheck for every affected module
+#   docker       buildx build for every affected Dockerfile (no push)
+#   all          every gate above
+#
+# Affected targets come from libs/hostkit/releaseglob/cmd/cidetect — the
+# same resolver ci.yml's `detect` job feeds with the PR diff — scoped by
+# CI_LOCAL_SCOPE:
+#   staged   (pre-commit) the files in the index, i.e. what the commit
+#            delivers
+#   push     (pre-push)   merge-base(origin/main, HEAD)..HEAD, i.e. what
+#            the PR delivers
+#   worktree (default)    staged + unpushed + working-tree changes, a
+#            strict superset of both
+#
+# Every gate runs through the mise-pinned toolchain when invoked under
+# `mise exec --`; missing tools are errors, never silent skips.
+#
+# Escape hatches (each skip prints itself):
+#   CI_LOCAL_SKIP="docker ko" scripts/ci-local.sh all
+#   LEFTHOOK_EXCLUDE=gates git commit …     # drop the hook job entirely
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+all_gates=(shell go-work ko govulncheck docker)
+scope="${CI_LOCAL_SCOPE:-worktree}"
+
+workdir=$(mktemp -d)
+trap 'rm -rf "$workdir"' EXIT
+
+skip_requested() {
+  local needle
+  needle=" $1 "
+  case " $(printf '%s' "${CI_LOCAL_SKIP:-}" | tr ',' ' ') " in
+    *"$needle"*) return 0 ;;
+  esac
+  return 1
+}
+
+push_base() {
+  git merge-base origin/main HEAD 2>/dev/null || true
+}
+
+changed_paths() {
+  case "$scope" in
+    staged)
+      git diff --name-only --cached
+      ;;
+    push)
+      local base
+      base=$(push_base)
+      if [ -n "$base" ]; then
+        git diff --name-only "$base"..HEAD
+      else
+        echo "ci-local: no origin/main; falling back to worktree scope" >&2
+        git diff --name-only --cached
+        git ls-files --others --exclude-standard
+      fi
+      ;;
+    worktree)
+      git diff --name-only HEAD || true
+      git diff --name-only --cached || true
+      git ls-files --others --exclude-standard
+      ;;
+    *)
+      echo "ci-local: unknown CI_LOCAL_SCOPE=$scope (want staged, push, worktree)" >&2
+      exit 2
+      ;;
+  esac | sed '/^$/d' | sort -u
+}
+
+affected() {
+  changed_paths | (cd libs/hostkit && GOWORK=off go run ./releaseglob/cmd/cidetect -root ../.. -mode "$1")
+}
+
+require_tool() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    echo "ci-local: $1 not in PATH — run under 'mise exec --' (or LEFTHOOK_EXCLUDE=gates)" >&2
+    return 1
+  fi
+}
+
+gate_shell() {
+  local f
+  require_tool shellcheck
+  for f in scripts/*.sh; do
+    bash -n "$f"
+  done
+  sh -n scripts/gen-golangci.sh
+  shellcheck scripts/*.sh
+}
+
+gate_go_work() {
+  # `go work sync` is a no-op under GOWORK=off, which the hooks export.
+  env -u GOWORK go work sync
+  git diff --exit-code -- go.work go.work.sum
+}
+
+gate_ko() {
+  local apps app
+  require_tool ko
+  apps=$(affected ko)
+  if [ -z "$apps" ]; then
+    echo "ko: no affected apps"
+    return 0
+  fi
+  while IFS= read -r app; do
+    echo "ko: $app"
+    ( cd "apps/$app" && KO_DOCKER_REPO=kca-ci.invalid VERSION=ci \
+        ko build --bare --sbom=none --push=false --tarball "$workdir/$app.tar" ./cmd/... )
+  done <<<"$apps"
+}
+
+gate_govulncheck() {
+  local modules m
+  require_tool govulncheck
+  modules=$(affected govulncheck)
+  if [ -z "$modules" ]; then
+    echo "govulncheck: no affected modules"
+    return 0
+  fi
+  while IFS= read -r m; do
+    echo "govulncheck: $m"
+    ( cd "$m" && GOWORK=off govulncheck ./... )
+  done <<<"$modules"
+}
+
+gate_docker() {
+  local apps app
+  require_tool docker
+  require_tool jq
+  # cidetect -mode docker emits the matrix JSON ci.yml hands to
+  # `fromJSON(...).app`.
+  apps=$(affected docker | jq -r '.app[]')
+  if [ -z "$apps" ]; then
+    echo "docker: no affected apps"
+    return 0
+  fi
+  if ! docker buildx version >/dev/null 2>&1; then
+    echo "docker: buildx unavailable — CI builds every affected image" >&2
+    return 1
+  fi
+  while IFS= read -r app; do
+    echo "docker: $app"
+    docker buildx build --output type=cacheonly -f "apps/$app/Dockerfile" .
+  done <<<"$apps"
+}
+
+gates=()
+for arg in "$@"; do
+  case "$arg" in
+    all) gates+=("${all_gates[@]}") ;;
+    shell | go-work | ko | govulncheck | docker) gates+=("$arg") ;;
+    *)
+      echo "ci-local: unknown gate $arg (want shell, go-work, ko, govulncheck, docker, all)" >&2
+      exit 2
+      ;;
+  esac
+done
+
+for gate in "${gates[@]}"; do
+  if skip_requested "$gate"; then
+    echo "ci-local: SKIPPED $gate (CI_LOCAL_SKIP)" >&2
+    continue
+  fi
+  echo "==> $gate ($scope)"
+  "gate_${gate//-/_}"
+done

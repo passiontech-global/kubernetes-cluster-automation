@@ -1,16 +1,24 @@
 # Git hooks — mirror of the CI gate (.github/workflows/ci.yml), run through
-# the same moon tasks, so a passing hook means a passing PR gate.
+# the same moon tasks plus scripts/ci-local.sh, so a passing hook means a
+# passing PR gate.
 #
-#   pre-commit  format + lint (+ hadolint) + vet + build + test
-#   pre-push    same six, unconditionally (commits made with LEFTHOOK=0 or in
-#               a GUI client never ran pre-commit)
+#   pre-commit  format + lint (+ hadolint) + vet + build + test, plus the
+#               offline CI gates (shellcheck, go.work sync drift)
+#   pre-push    same, plus the network/Docker gates CI runs for the pushed
+#               range: ko builds, govulncheck, Dockerfile builds
+#               (commits made with LEFTHOOK=0 or in a GUI client never ran
+#               pre-commit)
 #   post-merge  mise install + per-module `go mod download` + hook sync
 #
 # Cost is bounded by moon's task cache: a run with nothing changed is ~1s, an
-# edit re-executes only the affected projects (and their dependents).
-# `mise exec --` resolves the pinned go/moon/golangci-lint/hadolint instead
-# of trusting the caller's PATH, so hooks also work from GUI git clients.
+# edit re-executes only the affected projects (and their dependents);
+# ci-local.sh resolves ko/govulncheck/docker targets from the same cidetect
+# resolver CI's `detect` job uses.
+# `mise exec --` resolves the pinned go/moon/golangci-lint/hadolint/shellcheck/
+# ko/govulncheck instead of trusting the caller's PATH, so hooks also work
+# from GUI git clients.
 # One-off skip: `LEFTHOOK=0 git commit ...` / `LEFTHOOK=0 git push`.
+# Single gate skip: `CI_LOCAL_SKIP="docker ko" git push` (prints the skip).
 # Install: `mise install` (mise postinstall hook) or `mise run setup`.
 
 min_version: 2.2.4
@@ -56,6 +64,15 @@ pre-commit:
       env:
         GOWORK: "off"
       run: mise exec -- moon run :test :test-repo-guards
+    # The CI gates moon cannot express (shellcheck, go.work sync drift).
+    # Staged-file scope: the tree this commit will deliver.
+    - name: gates
+      env:
+        CI_LOCAL_SCOPE: staged
+      run: mise exec -- scripts/ci-local.sh shell go-work
+      fail_text: |
+        Shell-script or go.work drift findings. Reproduce with:
+        CI_LOCAL_SCOPE=staged mise exec -- scripts/ci-local.sh shell go-work
 
 pre-push:
   jobs:
@@ -88,6 +105,19 @@ pre-push:
       env:
         GOWORK: "off"
       run: mise exec -- moon run :test :test-repo-guards
+    # Everything ci.yml runs beyond the moon tasks, scoped to the range
+    # this push delivers (merge-base(origin/main)..HEAD): shellcheck,
+    # go.work sync, ko builds, govulncheck, Dockerfile builds.
+    - name: gates
+      env:
+        CI_LOCAL_SCOPE: push
+      run: mise exec -- scripts/ci-local.sh all
+      fail_text: |
+        A CI gate failed (shellcheck / go.work sync / ko / govulncheck /
+        Dockerfile build). Reproduce with:
+        CI_LOCAL_SCOPE=push mise exec -- scripts/ci-local.sh all
+        Skip Docker-only gates on a machine without it:
+        CI_LOCAL_SKIP=docker git push
 
 # Fires after a merge or a non-rebase `git pull` — the points where the
 # working tree changes without the developer running anything. Idempotent:
@@ -99,9 +129,10 @@ post-merge:
       run: mise install
       fail_text: |
         `mise install` failed — the pinned toolchain (go, moon,
-        golangci-lint, hadolint, lefthook, ko, git-cliff) is incomplete,
-        so the hook gate cannot run. Re-run `mise install` and check the
-        error (network/proxy or a bad version pin in mise.toml).
+        golangci-lint, hadolint, shellcheck, lefthook, ko, govulncheck,
+        git-cliff) is incomplete, so the hook gate cannot run. Re-run
+        `mise install` and check the error (network/proxy or a bad
+        version pin in mise.toml).
     - name: go-modules
       run: |
         # One independent module per app/lib (committed go.work). Download

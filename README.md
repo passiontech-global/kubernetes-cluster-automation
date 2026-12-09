@@ -39,7 +39,11 @@ libs/
   ci.yml                         PR gate — moon ci on affected projects
   release-app.yml                reusable release pipeline
   release-<app>.yml              per-app release triggers
-mise.toml                      tool pins: go, git-cliff, ko, golangci-lint, hadolint, moon
+mise.toml                      tool pins: go, git-cliff, ko, golangci-lint,
+                               hadolint, shellcheck, jq, moon, govulncheck
+scripts/ci-local.sh            CI gates moon cannot express, driven by the
+                               git hooks (shellcheck, go.work sync, ko,
+                               govulncheck, Dockerfile buildx builds)
 ```
 
 Each app is an independent Go module with its own dependencies, image
@@ -80,17 +84,22 @@ mise install                 # also runs `lefthook install` (mise postinstall ho
 mise run setup               # re-install .git/hooks after cloning/upgrading
 ```
 
-| Hook         | Runs (moon targets, as CI does)                                |
+| Hook         | Runs                                                           |
 | ------------ | -------------------------------------------------------------- |
-| `pre-commit` | `:format`, `:lint`, `:lint-dockerfile`, `:vet`, `:build`, `:test` |
-| `pre-push`   | same six — catches commits made with `LEFTHOOK=0` / GUI clients    |
+| `pre-commit` | `:format`, `:lint`, `:lint-dockerfile`, `:vet`, `:build`, `:test`, `:test-repo-guards` + `scripts/ci-local.sh shell go-work` |
+| `pre-push`   | the same moon targets + `scripts/ci-local.sh all` (shellcheck, `go.work` sync drift, `ko build`, `govulncheck`, Dockerfile `buildx` build) |
 | `post-merge` | `mise install` + `GOWORK=off go mod download` in each module + `lefthook install` |
 
 moon's task cache keeps a clean run near-instant and re-executes only
 affected projects after an edit (a full cold six-target pass is ~2 min).
-Hooks run through `mise exec --`, so the pinned toolchain is used even when
-the invoking shell has none activated. Skip once with `LEFTHOOK=0 git
-commit …`.
+The extra CI gates run through `mise exec --` on the pinned toolchain and
+are resolved by the same `cidetect` graph CI's `detect` job uses:
+`pre-commit` covers the staged files, `pre-push` the
+`merge-base(origin/main)..HEAD` range, so nothing a push delivers is
+checked locally for the first time in CI. Skip everything once with
+`LEFTHOOK=0 git commit …`, or a single gate with
+`CI_LOCAL_SKIP="docker ko" git push`; reproduce the whole set with
+`CI_LOCAL_SCOPE=push mise exec -- scripts/ci-local.sh all`.
 
 ## Releases
 

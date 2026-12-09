@@ -96,11 +96,12 @@ jobs:
       - name: Check shell scripts
         run: |
           set -euo pipefail
+          # shellcheck is pinned in mise.toml, so the toolchain action
+          # always provides it; no `command -v` escape hatch (a missing
+          # linter must fail the gate, not silently shrink it).
           bash -n scripts/*.sh
           sh -n scripts/gen-golangci.sh
-          if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck scripts/*.sh
-          fi
+          shellcheck scripts/*.sh
 
       # Verify the ko image builds the release pipeline performs —
       # `moon run <app>:image` runs the same `ko build` flags below.
@@ -173,9 +174,7 @@ jobs:
           set -euo pipefail
           bash -n scripts/*.sh
           sh -n scripts/gen-golangci.sh
-          if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck scripts/*.sh
-          fi
+          shellcheck scripts/*.sh
 
       # Release workflows skip **/*.md, libs/hostkit/envdoc/**,
       # .golangci.yml, and ci.yml; running :test across all projects

@@ -71,8 +71,16 @@ moon run :format :vet :lint :lint-dockerfile :test :build
 ```
 
 `lefthook.yml` runs the same six targets as `pre-commit`/`pre-push` hooks
-through `mise exec --`; `post-merge` reinstalls the mise toolchain, each
-module's Go deps, and the hooks themselves.
+through `mise exec --`, plus `scripts/ci-local.sh` for what moon cannot
+express: `pre-commit` adds shellcheck + `go.work` sync drift on the staged
+files; `pre-push` adds shellcheck, `go.work` sync drift, `ko build`,
+`govulncheck`, and Dockerfile `buildx` builds over
+`merge-base(origin/main)..HEAD`. Affected targets come from
+`libs/hostkit/releaseglob/cmd/cidetect`, the resolver `ci.yml`'s `detect`
+job uses. `post-merge` reinstalls the mise toolchain, each module's Go
+deps, and the hooks themselves. Reproduce a full run with
+`CI_LOCAL_SCOPE=push mise exec -- scripts/ci-local.sh all`; a single gate
+can be skipped with `CI_LOCAL_SKIP=<gate> …` (the skip prints itself).
 
 Release: per-app, tag `<app>/vX.Y.Z`; workflows under
 `.github/workflows/release-<app>.yml` fire on `apps/<app>/**` (plus
