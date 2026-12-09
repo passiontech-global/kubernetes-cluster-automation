@@ -372,13 +372,13 @@ func TestKMSSecretMigratorH6ForbiddenBreakAndDryRunCap(t *testing.T) {
 		probetest.AssertCounterDelta(t, p.Name, beforeErr, 0)
 	})
 
-	t.Run("dry-run suppressions count toward kmsMigMaxPatchesPerPass cap", func(t *testing.T) {
+	t.Run("self-heal=audit does not starve trailing eligible Secrets while module dry-run bounds pass", func(t *testing.T) {
 		t.Setenv("NODE_AUTOMATION_KMS_MIGRATION_TARGET_KEY_ID", "kek-v2")
 		t.Setenv("NODE_AUTOMATION_KMS_MIGRATION_HEAL_ENABLED", "true")
 		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 
-		objs := make([]runtime.Object, 0, kmsMigMaxPatchesPerPass+2)
-		for i := range kmsMigMaxPatchesPerPass {
+		objs := make([]runtime.Object, 0, kmsMigMaxPatchesPerPass+3)
+		for i := range kmsMigMaxPatchesPerPass + 2 {
 			objs = append(objs, &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{
 					Namespace:         "default",
@@ -406,8 +406,53 @@ func TestKMSSecretMigratorH6ForbiddenBreakAndDryRunCap(t *testing.T) {
 		probetest.FreezeNow(p, now)
 		chk := NewKMSSecretMigrator(p)
 		_ = probetest.Drive(t, t.Context(), p, chk)
-		if len(livePatched) != 0 {
-			t.Fatalf("expected 0 live patches after %d dry-run suppressions reached pass cap, got %v", kmsMigMaxPatchesPerPass, livePatched)
+		if len(livePatched) != 1 || livePatched[0] != "z-live-after-cap" {
+			t.Fatalf("H10: expected trailing eligible Secret z-live-after-cap patched after %d audit Secrets, got %v",
+				kmsMigMaxPatchesPerPass+2, livePatched)
+		}
+		evs, err := cs.EventsV1().Events("default").List(t.Context(), metav1.ListOptions{})
+		if err != nil {
+			t.Fatalf("list events: %v", err)
+		}
+		auditDryRunCount := 0
+		for _, ev := range evs.Items {
+			if ev.Reason == heal.EventReasonDryRun {
+				auditDryRunCount++
+			}
+		}
+		if auditDryRunCount != kmsMigMaxPatchesPerPass {
+			t.Fatalf("H10: SelfHealDryRun events = %d, want exactly %d", auditDryRunCount, kmsMigMaxPatchesPerPass)
+		}
+
+		// Under module-wide dry-run (WithForceDryRun), attempted++ caps dry-run suppressions at kmsMigMaxPatchesPerPass.
+		var dryPatched []string
+		cs2 := fake.NewSimpleClientset(objs...)
+		cs2.PrependReactor("patch", "secrets", func(a ktesting.Action) (bool, runtime.Object, error) {
+			dryPatched = append(dryPatched, a.(ktesting.PatchAction).GetName())
+			return false, nil, nil
+		})
+		p2 := probetest.NewDeps(cs2, probetest.OpDyn())
+		p2.Policy = heal.NewPolicy()
+		probetest.FreezeNow(p2, now)
+		chk2 := NewKMSSecretMigrator(p2)
+		sctx := heal.WithForceDryRun(probetest.SweepCtx(t.Context(), p2))
+		_ = chk2.Run(sctx)
+		probetest.VerifySweep(sctx)
+		if len(dryPatched) != 0 {
+			t.Fatalf("expected 0 live patches under ForceDryRun, got %v", dryPatched)
+		}
+		evs2, err := cs2.EventsV1().Events("default").List(t.Context(), metav1.ListOptions{})
+		if err != nil {
+			t.Fatalf("list events2: %v", err)
+		}
+		forceDryRunCount := 0
+		for _, ev := range evs2.Items {
+			if ev.Reason == heal.EventReasonDryRun {
+				forceDryRunCount++
+			}
+		}
+		if forceDryRunCount != kmsMigMaxPatchesPerPass {
+			t.Fatalf("ForceDryRun events = %d, want %d", forceDryRunCount, kmsMigMaxPatchesPerPass)
 		}
 	})
 }
@@ -511,8 +556,8 @@ func TestKMSSecretMigratorH10ConflictNotFoundAndDisabledCap(t *testing.T) {
 				dryRunCount++
 			}
 		}
-		if dryRunCount > kmsMigMaxPatchesPerPass {
-			t.Fatalf("SelfHealDryRun events = %d, want <= %d", dryRunCount, kmsMigMaxPatchesPerPass)
+		if dryRunCount != kmsMigMaxPatchesPerPass {
+			t.Fatalf("SelfHealDryRun events = %d, want %d", dryRunCount, kmsMigMaxPatchesPerPass)
 		}
 		if proceed, _ := p.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "verify-refund", Now: now}); !proceed {
 			t.Fatal("self-heal=disabled sweep with patched==0 must refund fleet budget grant")

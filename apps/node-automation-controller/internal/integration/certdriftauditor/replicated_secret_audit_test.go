@@ -234,6 +234,7 @@ func TestDirectSyncReplicatedSecretCooldownDisabledAndError(t *testing.T) {
 	t.Run("disabled flag skips direct sync at scan 4", func(t *testing.T) {
 		testutil.CleanupMetric(t, metrics.ReplicatedSecretDrift, "app", "dest-tls", "default/src-tls")
 		src := replicatedSecret("default", "src-tls", "", "NEW")
+		src.Annotations[replicateToAnno] = "app"
 		dest := replicatedSecret("app", "dest-tls", "default/src-tls", "OLD")
 		cs := fake.NewSimpleClientset(src, dest)
 		a := newCertDriftAuditor(cs, cdaDyn(), time.Now())
@@ -567,6 +568,8 @@ func TestC1SourceAuthorizesReplicationMatrix(t *testing.T) {
 		{"literal replicate-to must not prefix-match app-evil", mkSrc(corev1.SecretTypeTLS, map[string]string{replicateToAnno: "app"}), "app-evil", false},
 		{"literal replicate-to must not suffix-match my-app", mkSrc(corev1.SecretTypeTLS, map[string]string{replicateToAnno: "app"}), "my-app", false},
 		{"regex replicate-to anchored match", mkSrc(corev1.SecretTypeTLS, map[string]string{replicateToAnno: "team-[a-z]+, app-[0-9]+"}), "app-42", true},
+		{"regex replicate-to quantifier with comma", mkSrc(corev1.SecretTypeTLS, map[string]string{replicateToAnno: "other, app-[0-9]{1,2}"}), "app-42", true},
+		{"regex replicate-to quantifier with comma rejects overflow", mkSrc(corev1.SecretTypeTLS, map[string]string{replicateToAnno: "other, app-[0-9]{1,2}"}), "app-420", false},
 		{"regex replicate-to anchored mismatch", mkSrc(corev1.SecretTypeTLS, map[string]string{replicateToAnno: "app-[0-9]+"}), "app-42-evil", false},
 		{"regex alternation anchored", mkSrc(corev1.SecretTypeTLS, map[string]string{replicateToAnno: "foo|bar"}), "foo-evil", false},
 		{"invalid regex fails closed", mkSrc(corev1.SecretTypeTLS, map[string]string{replicateToAnno: "[invalid"}), "app", false},
@@ -671,6 +674,22 @@ func TestC1ReplicatedDriftRefusesUnauthorizedCrossNamespaceSyncAndAllowsPullAuth
 		}
 		if patchCalls != 0 {
 			t.Fatalf("unauthorized cross-ns replicated secrets triggered %d patch calls, want 0", patchCalls)
+		}
+		for _, tc := range []struct{ ns, name, src string }{
+			{"tenant-a", "stolen-ca", "cert-manager/root-ca"},
+			{"tenant-b", "wrong-ns", "cert-manager/pull-ca"},
+			{"tenant-c", "opaque-src", "cert-manager/opaque-ca"},
+		} {
+			if got := driftGauge(tc.ns, tc.name, tc.src); got != 0 {
+				t.Fatalf("C1 oracle/cardinality leak: ReplicatedSecretDrift(%s,%s,%s) = %v, want 0", tc.ns, tc.name, tc.src, got)
+			}
+			k := replicationMetricKey{namespace: tc.ns, name: tc.name, source: tc.src}
+			if _, ok := a.seenReplication.Last()[k]; ok {
+				t.Fatalf("C1 leak: seenReplication retained unauthorized key %+v", k)
+			}
+			if streak := a.replicationMismatch.Count(replStreakKey(k)); streak != 0 {
+				t.Fatalf("C1 leak: replicationMismatch streak=%d for unauthorized key %+v, want 0", streak, k)
+			}
 		}
 		for _, check := range []struct{ ns, name string }{
 			{"tenant-a", "stolen-ca"},

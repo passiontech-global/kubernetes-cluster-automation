@@ -245,3 +245,90 @@ func TestAllowedSelfHealOptOutWithoutAnnoKey(t *testing.T) {
 		})
 	}
 }
+
+func TestAllowedPodOptOutAndTypedNilObjectSafety(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 8, 11, 0, 0, 0, time.UTC)
+
+	t.Run("Allowed honors opts.Pod self-heal opt-out when opts.Obj is nil", func(t *testing.T) {
+		t.Parallel()
+		for _, mode := range []string{SelfHealModeDisabled, SelfHealModeAudit} {
+			pol := NewPolicy()
+			pol.ConfigureBudget(1, time.Hour)
+			var signals []DryRunSignal
+			pol.SetDryRunHook(func(sig DryRunSignal) { signals = append(signals, sig) })
+
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:   "apps",
+					Name:        "optout-pod",
+					UID:         "uid-pod-optout",
+					Annotations: map[string]string{kube.AnnoSelfHeal: mode},
+				},
+			}
+			cs := fake.NewSimpleClientset(pod)
+			ctx := WithModule(WithPolicy(t.Context(), pol), "pod-mod")
+
+			// Dyn is nil on purpose: Allowed must short-circuit on opts.Pod BEFORE maintenance or budget.
+			proceed, unver := Allowed(ctx, logr.Discard(), GateOpts{
+				Scope:    ScopeNode,
+				NodeName: "w1",
+				Pod:      pod,
+				Action:   "delete-pod",
+				Key:      "k-pod",
+				Cooldown: time.Hour,
+				CS:       cs,
+				Dyn:      nil,
+				Now:      now,
+				Policy:   pol,
+			})
+			if proceed || unver {
+				t.Fatalf("Allowed(pod self-heal=%s) = (%v,%v), want (false,false)", mode, proceed, unver)
+			}
+			if len(signals) != 1 || signals[0].Reason != mode || signals[0].Action != "delete-pod" {
+				t.Fatalf("signals = %+v, want 1 signal with reason=%q action=delete-pod", signals, mode)
+			}
+			if !pol.budgetGate(now) {
+				t.Fatalf("budget grant was consumed despite opts.Pod self-heal=%s", mode)
+			}
+		}
+	})
+
+	t.Run("typed-nil metav1.Object never panics across heal helpers", func(t *testing.T) {
+		t.Parallel()
+		var typedNilCM *corev1.ConfigMap
+		var typedNilPod *corev1.Pod
+
+		if got := ObjectSelfHealMode(t.Context(), typedNilCM); got != "" {
+			t.Fatalf("ObjectSelfHealMode(typed-nil) = %q, want empty", got)
+		}
+		if got := FluxManagerOf(typedNilCM); got != "" {
+			t.Fatalf("FluxManagerOf(typed-nil) = %q, want empty", got)
+		}
+		pol := NewPolicy()
+		pol.ConfigureFluxConflictLoop(2, time.Hour)
+		if !pol.FluxPatchGate("ConfigMap", typedNilCM, "cm/nil", now) {
+			t.Fatal("FluxPatchGate(typed-nil) = false, want true")
+		}
+		pol.ConfigureDryRun(true, nil)
+		if !pol.CheckDryRunAt(WithModule(t.Context(), "nil-mod"), nil, typedNilCM, "patch", now) {
+			t.Fatal("CheckDryRunAt(typed-nil) with dry-run=true returned false")
+		}
+		pol.ConfigureDryRun(false, nil)
+		dyn := testhelp.NewDynamicClient()
+		proceed, unver := Allowed(t.Context(), logr.Discard(), GateOpts{
+			Obj:      typedNilCM,
+			Pod:      typedNilPod,
+			AnnoKey:  kube.AnnoLastDeploymentUnstick,
+			Key:      "k-nil",
+			Cooldown: time.Hour,
+			CS:       fake.NewSimpleClientset(),
+			Dyn:      dyn,
+			Now:      now,
+			Policy:   pol,
+		})
+		if !proceed || unver {
+			t.Fatalf("Allowed(typed-nil) = (%v,%v), want (true,false)", proceed, unver)
+		}
+	})
+}

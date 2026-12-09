@@ -41,6 +41,7 @@ func (a *certDriftAuditor) auditTLSSecrets(ctx context.Context) error {
 	// the whole audit was the map this used to keep).
 	var replicated []replicatedSecretRef
 	var replicateToSources []replicateToSourceRef
+	transientReplFailed := map[replicationMetricKey]bool{}
 	presentTLS := map[secretMetricKey]bool{}
 	secretMeta := map[secretMetricKey]tlsSecretMeta{}
 	opts := metav1.ListOptions{
@@ -97,14 +98,14 @@ func (a *certDriftAuditor) auditTLSSecrets(ctx context.Context) error {
 				if src == "" {
 					if entry, hit := a.lookupTLSSecretCacheEntry(key, m.UID, m.ResourceVersion); hit {
 						presentTLS[key] = true
+						if len(targets) > 0 {
+							replicateToSources = append(replicateToSources, replicateToSourceRef{
+								namespace: m.Namespace,
+								name:      m.Name,
+								targets:   targets,
+							})
+						}
 						if !entry.invalid {
-							if len(targets) > 0 {
-								replicateToSources = append(replicateToSources, replicateToSourceRef{
-									namespace: m.Namespace,
-									name:      m.Name,
-									targets:   targets,
-								})
-							}
 							a.recordTLSSecretMeta(secretMeta, key, entry.meta)
 						}
 						continue
@@ -119,21 +120,29 @@ func (a *certDriftAuditor) auditTLSSecrets(ctx context.Context) error {
 					if !apierrors.IsNotFound(getErr) && !apierrors.IsForbidden(getErr) {
 						metrics.IncError(a.queue)
 						log.Error(getErr, "tls secret get failed", "secret", m.Namespace+"/"+m.Name)
-						// H-15: preserve presentTLS, tlsMetaCache, seenSecrets, and liveRunSecretMeta
-						// on transient Secret.Get failure instead of dropping live gauges/caches.
+						// H-15: preserve presentTLS, tlsMetaCache, seenSecrets, liveRunSecretMeta,
+						// replicateToSources, and replicated destination drift state on transient
+						// Secret.Get failure instead of dropping live gauges/caches.
 						presentTLS[key] = true
+						if len(targets) > 0 {
+							replicateToSources = append(replicateToSources, replicateToSourceRef{
+								namespace: m.Namespace,
+								name:      m.Name,
+								targets:   targets,
+							})
+						}
+						if src != "" {
+							transientReplFailed[replicationMetricKey{
+								namespace: m.Namespace,
+								name:      m.Name,
+								source:    src,
+							}] = true
+						}
 						if lv, ok := a.seenSecrets.Last()[key]; ok {
 							a.seenSecrets.Emit(key, lv...)
 						}
 						if prev, ok := a.tlsMetaCache[key]; ok && !prev.invalid {
 							secretMeta[key] = prev.meta
-							if len(targets) > 0 {
-								replicateToSources = append(replicateToSources, replicateToSourceRef{
-									namespace: m.Namespace,
-									name:      m.Name,
-									targets:   targets,
-								})
-							}
 						}
 					}
 					continue
@@ -175,7 +184,7 @@ func (a *certDriftAuditor) auditTLSSecrets(ctx context.Context) error {
 	// cluster-wide tls.crt byte map was not worth retaining), and
 	// missing literal replicate-to targets are checked against active
 	// namespaces.
-	a.auditReplicatedSecrets(ctx, replicated, replicateToSources, presentTLS)
+	a.auditReplicatedSecrets(ctx, replicated, replicateToSources, presentTLS, transientReplFailed)
 	return nil
 }
 

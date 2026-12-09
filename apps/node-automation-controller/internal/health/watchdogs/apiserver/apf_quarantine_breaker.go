@@ -65,6 +65,11 @@ const (
 	apfQuarantineHighRespBytesThreshold = 20 * 1024 * 1024 // 20 MiB/s standalone
 	apfQuarantineRejectedSoloThreshold  = 1.0              // req/s standalone
 
+	// Intentionally keeps code="429" in apiserver_request_total: excluding 429s
+	// would drop listWatchRate to 0 as soon as selfheal-quarantine sheds requests,
+	// causing recovered := !liveStorm[key] to prematurely delete the active
+	// FlowSchema before TTL expiry. Persistent 429 retry loops stay flagged until
+	// TTL expiry resets the streak for a 1-sweep unquarantined observation window.
 	apfQuarantineListWatchQuery = `sum by (user, service_account, namespace, client, flow_schema, priority_level) (rate(apiserver_request_total{verb=~"LIST|WATCH"}[5m]))`
 	apfQuarantineRespBytesQuery = `sum by (user, service_account, namespace, client, flow_schema, priority_level) (rate(apiserver_response_sizes_sum[5m])) or sum by (user, service_account, namespace, client, flow_schema, priority_level) (rate(apiserver_response_sizes_bytes_sum[5m]))`
 	apfQuarantineRejectedQuery  = `sum by (user, service_account, namespace, client, flow_schema, priority_level) (rate(apiserver_flowcontrol_rejected_requests_total{priority_level!="selfheal-quarantine",flow_schema!~"selfheal-quarantine-.*"}[5m]))`
@@ -319,7 +324,7 @@ func (c *apfQuarantineBreakerCheck) aggregateStats(lwSamples, respSamples, rejSa
 		if fs == "" && pl == "" {
 			return nil
 		}
-		if pl == "exempt" || fs == "exempt" {
+		if pl == "exempt" || fs == "exempt" || isQuarantineAPFLabel(s) {
 			return nil
 		}
 		nsLabel := cmp.Or(pl, "apf")

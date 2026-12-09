@@ -92,7 +92,7 @@ func TestDryRunSuppressesPodMutationsAndEmitsEvent(t *testing.T) {
 		}
 	})
 
-	t.Run("self-heal=audit annotation suppresses EvictPodV and refunds budget", func(t *testing.T) {
+	t.Run("self-heal=audit annotation suppresses EvictPodV without spending budget", func(t *testing.T) {
 		signals = nil
 		ConfigureDryRun(false, nil)
 		ConfigureBudget(1, time.Minute)
@@ -107,8 +107,8 @@ func TestDryRunSuppressesPodMutationsAndEmitsEvent(t *testing.T) {
 		ctx := WithModule(t.Context(), "evict-mod")
 
 		proceed, unver, evicted, refused, err := EvictPodV(ctx, logr.Discard(), nil, cs, dyn, nil, "k", time.Minute, pod, now)
-		if !proceed || unver || evicted || !refused || err != nil {
-			t.Fatalf("EvictPodV = (%v,%v,%v,%v,%v), want (true,false,false,true,nil)", proceed, unver, evicted, refused, err)
+		if proceed || unver || evicted || refused || err != nil {
+			t.Fatalf("EvictPodV = (%v,%v,%v,%v,%v), want (false,false,false,false,nil)", proceed, unver, evicted, refused, err)
 		}
 		if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-audit", metav1.GetOptions{}); err != nil {
 			t.Fatalf("audited pod should still exist: %v", err)
@@ -116,9 +116,18 @@ func TestDryRunSuppressesPodMutationsAndEmitsEvent(t *testing.T) {
 		if len(signals) != 1 || signals[0].Reason != "audit" || signals[0].Action != "evict-pod" {
 			t.Fatalf("signals = %+v", signals)
 		}
-		// Budget grant must have been refunded so a non-dry-run target can still proceed.
+		// Budget grant must remain unspent so a non-dry-run target can still proceed.
 		if !defaultPolicy.budgetGate(now) {
-			t.Fatal("budget grant was not refunded after dry-run eviction suppression")
+			t.Fatal("budget grant was consumed despite self-heal=audit suppression in Allowed")
+		}
+		// Direct EvictPod also suppresses with refused=true.
+		signals = nil
+		evicted, refused, err = EvictPod(ctx, cs, nil, "k", pod, now)
+		if evicted || !refused || err != nil {
+			t.Fatalf("EvictPod = (%v,%v,%v), want (false,true,nil)", evicted, refused, err)
+		}
+		if len(signals) != 1 || signals[0].Reason != "audit" || signals[0].Action != "evict-pod" {
+			t.Fatalf("EvictPod signals = %+v", signals)
 		}
 	})
 

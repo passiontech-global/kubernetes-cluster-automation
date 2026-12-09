@@ -33,6 +33,10 @@ import (
 func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 	log logr.Logger, heals []strandedHeal, now time.Time) {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameLocalPVStranded)
+	if p.deps.Policy != nil {
+		ctx = heal.WithPolicy(ctx, p.deps.Policy)
+	}
+	pol := heal.ResolvePolicy(ctx, p.deps.Policy)
 	for i := range heals {
 		h := &heals[i]
 		pvcKey := h.pvc.Namespace + "/" + h.pvc.Name
@@ -40,7 +44,14 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 		if p.localPVHealed.CooledDown(pvcKey, localPVEphemeralHealCooldown, now) {
 			continue
 		}
-		proceed, unverifiable := p.deps.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.localPVHealed, Key: pvcKey, Cooldown: localPVEphemeralHealCooldown, Now: now})
+		proceed, unverifiable := p.deps.HealAllowed(ctx, log, heal.GateOpts{
+			Obj:      h.pvc,
+			Pod:      h.pod,
+			Heals:    &p.localPVHealed,
+			Key:      pvcKey,
+			Cooldown: localPVEphemeralHealCooldown,
+			Now:      now,
+		})
 		if unverifiable {
 			p.deps.IncError(ctx)
 			continue
@@ -50,9 +61,9 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 		}
 		// Re-confirm BOTH the pod and the PVC on the live apiserver BEFORE
 		// deleting the PVC: the sweep snapshot can go stale if the pod got
-		// scheduled onto a live node or recreated, and deleting the PVC first
-		// would strand a live workload on a Terminating claim.
-		vetted, gone, err := p.strandedPodStillVetted(ctx, log, h)
+		// scheduled onto a live node or recreated, or if self-heal/ephemeral
+		// annotations changed mid-sweep.
+		livePod, vetted, gone, err := p.strandedPodStillVetted(ctx, log, h)
 		if err != nil {
 			p.deps.RefundGrant(ctx, now)
 			p.deps.IncError(ctx)
@@ -65,7 +76,7 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 			continue
 		}
 
-		pvcAlreadyGone, pvcLiveOK, err := p.strandedPVCStillVetted(ctx, log, h)
+		livePVC, pvcAlreadyGone, pvcLiveOK, err := p.strandedPVCStillVetted(ctx, log, h)
 		if err != nil {
 			p.deps.RefundGrant(ctx, now)
 			p.deps.IncError(ctx)
@@ -77,8 +88,27 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 			p.deps.RefundGrant(ctx, now)
 			continue
 		}
+		if !pvcAlreadyGone && !ephemeralLocalPV(livePod, livePVC) {
+			p.deps.RefundGrant(ctx, now)
+			log.Info("SKIP: stranded pod/pvc no longer marked ephemeral-localpv on live objects",
+				"pvc", pvcKey, "pod", livePod.Namespace+"/"+livePod.Name)
+			continue
+		}
+		if !pvcAlreadyGone && heal.ObjectSelfHealMode(ctx, livePVC) != "" {
+			_ = pol.CheckDryRunAt(ctx, p.deps.CS, livePVC, "delete-stranded-localpv-pvc", now)
+			p.deps.RefundGrant(ctx, now)
+			continue
+		}
+		if heal.ObjectSelfHealMode(ctx, livePod) != "" {
+			_ = pol.CheckDryRunAt(ctx, p.deps.CS, livePod, "delete-pod", now)
+			p.deps.RefundGrant(ctx, now)
+			continue
+		}
 
 		pvcUID := h.pvc.UID
+		if livePVC != nil {
+			pvcUID = livePVC.UID
+		}
 		// mutated tracks whether WE executed a write after the heal
 		// gate consumed its grant. Every clean bailout that ran no
 		// mutation hands the grant back (heal.DeletePod is a leaf and
@@ -90,13 +120,13 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 			var pvcErr error
 			executed, derr := heal.DeleteObject(ctx, heal.MutationOpts{
 				CS:     p.deps.CS,
-				Obj:    h.pvc,
+				Obj:    livePVC,
 				Action: "delete-stranded-localpv-pvc",
 				Now:    now,
 				Policy: p.deps.Policy,
 			}, func(dctx context.Context) error {
-				pvcErr = p.deps.CS.CoreV1().PersistentVolumeClaims(h.pvc.Namespace).
-					Delete(dctx, h.pvc.Name, metav1.DeleteOptions{
+				pvcErr = p.deps.CS.CoreV1().PersistentVolumeClaims(livePVC.Namespace).
+					Delete(dctx, livePVC.Name, metav1.DeleteOptions{
 						Preconditions: &metav1.Preconditions{UID: &pvcUID},
 					})
 				return pvcErr
@@ -133,18 +163,18 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 			}
 		}
 		var didDelete bool
-		didDelete, err = heal.DeletePod(ctx, p.deps.CS, nil, "", h.pod, now)
+		didDelete, err = heal.DeletePod(ctx, p.deps.CS, nil, "", livePod, now)
 		if err != nil && !apierrors.IsNotFound(err) {
 			if !mutated {
 				p.deps.RefundGrant(ctx, now)
 			}
 			p.deps.IncError(ctx)
 			log.Error(err, "stranded pod delete failed",
-				"pod", h.pod.Namespace+"/"+h.pod.Name)
+				"pod", livePod.Namespace+"/"+livePod.Name)
 			continue
 		}
 		if didDelete {
-			p.deps.Census.MarkPodDeleted(h.pod.UID)
+			p.deps.Census.MarkPodDeleted(livePod.UID)
 		}
 		if !mutated && !didDelete {
 			p.deps.RefundGrant(ctx, now)
@@ -158,7 +188,7 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 		}
 		p.ephemeralHealSeries[h.pvc.Namespace+"/"+h.pvc.Name+"/"+h.node] = [3]string{h.pvc.Namespace, h.pvc.Name, h.node}
 		log.Info("DELETE: ephemeral localpv pvc+pod stranded on a confirmed-dead node — StatefulSet rebinds on a live node",
-			"pvc", pvcKey, "pod", h.pod.Namespace+"/"+h.pod.Name,
+			"pvc", pvcKey, "pod", livePod.Namespace+"/"+livePod.Name,
 			"node", h.node, "reason", h.reason,
 			"podDeleted", didDelete, "pvcAlreadyGone", pvcAlreadyGone)
 	}
@@ -269,7 +299,7 @@ func (p *localPVStrandedCheck) healLocalPVProvisioner(ctx context.Context,
 // deleting it so a claim recreated under a new UID, already terminating,
 // unbound, or rebound to a different PV is never deleted on stale snapshot data.
 func (p *localPVStrandedCheck) strandedPVCStillVetted(ctx context.Context,
-	log logr.Logger, h *strandedHeal) (alreadyGone, vetted bool, err error) {
+	log logr.Logger, h *strandedHeal) (livePVC *corev1.PersistentVolumeClaim, alreadyGone, vetted bool, err error) {
 
 	live, err := p.deps.CS.CoreV1().PersistentVolumeClaims(h.pvc.Namespace).
 		Get(ctx, h.pvc.Name, metav1.GetOptions{})
@@ -277,15 +307,15 @@ func (p *localPVStrandedCheck) strandedPVCStillVetted(ctx context.Context,
 		if apierrors.IsNotFound(err) {
 			log.Info("SKIP: stranded pvc already gone — proceeding to pod cleanup",
 				"pvc", h.pvc.Namespace+"/"+h.pvc.Name)
-			return true, true, nil
+			return nil, true, true, nil
 		}
-		return false, false, err
+		return nil, false, false, err
 	}
 	if h.pvc.UID != "" && live.UID != h.pvc.UID {
 		log.Info("SKIP: stranded pvc recreated since the census — UID mismatch",
 			"pvc", h.pvc.Namespace+"/"+h.pvc.Name,
 			"listed", h.pvc.UID, "live", live.UID)
-		return false, false, nil
+		return nil, false, false, nil
 	}
 	if live.DeletionTimestamp != nil ||
 		live.Status.Phase != corev1.ClaimBound ||
@@ -293,9 +323,9 @@ func (p *localPVStrandedCheck) strandedPVCStillVetted(ctx context.Context,
 		log.Info("SKIP: stranded pvc changed state since the census",
 			"pvc", h.pvc.Namespace+"/"+h.pvc.Name,
 			"phase", live.Status.Phase, "volume", live.Spec.VolumeName)
-		return false, false, nil
+		return nil, false, false, nil
 	}
-	return false, true, nil
+	return live, false, true, nil
 }
 
 // strandedPodStillVetted re-reads the heal target on the direct
@@ -305,13 +335,13 @@ func (p *localPVStrandedCheck) strandedPVCStillVetted(ctx context.Context,
 // terminating in the minutes since detection. None of those is a
 // stranded disposable volume any more, so the pod half must defer.
 // UID preconditions on both deletes close the write-side TOCTOU; this
-// confirm closes the verdict-side one. Returns (vetted, gone, err):
+// confirm closes the verdict-side one. Returns (livePod, vetted, gone, err):
 // NotFound is NOT a deferral — the pod already vanished after the
 // claim release, which still counts as a delivered heal; a failed Get
 // is an error (fail closed — the caller meters it); the other
 // refusals are clean skips with no cooldown stamp.
 func (p *localPVStrandedCheck) strandedPodStillVetted(ctx context.Context,
-	log logr.Logger, h *strandedHeal) (vetted, gone bool, err error) {
+	log logr.Logger, h *strandedHeal) (livePod *corev1.Pod, vetted, gone bool, err error) {
 
 	live, err := p.deps.CS.CoreV1().Pods(h.pod.Namespace).
 		Get(ctx, h.pod.Name, metav1.GetOptions{})
@@ -319,22 +349,22 @@ func (p *localPVStrandedCheck) strandedPodStillVetted(ctx context.Context,
 		if apierrors.IsNotFound(err) {
 			log.Info("SKIP: stranded pod already gone — claim release still counts",
 				"pod", h.pod.Namespace+"/"+h.pod.Name)
-			return false, true, nil
+			return nil, false, true, nil
 		}
-		return false, false, err
+		return nil, false, false, err
 	}
 	if h.pod.UID != "" && live.UID != h.pod.UID {
 		log.Info("SKIP: stranded pod recreated since the census — UID mismatch",
 			"pod", h.pod.Namespace+"/"+h.pod.Name,
 			"listed", h.pod.UID, "live", live.UID)
-		return false, false, nil
+		return nil, false, false, nil
 	}
 	if live.DeletionTimestamp != nil ||
 		live.Status.Phase == corev1.PodSucceeded ||
 		live.Status.Phase == corev1.PodFailed {
 		log.Info("SKIP: stranded pod now terminating or terminal",
 			"pod", h.pod.Namespace+"/"+h.pod.Name, "phase", live.Status.Phase)
-		return false, false, nil
+		return nil, false, false, nil
 	}
 	if live.Spec.NodeName != "" {
 		// The scheduler placed it in the meantime — this is a live
@@ -342,7 +372,7 @@ func (p *localPVStrandedCheck) strandedPodStillVetted(ctx context.Context,
 		// node. Killing it would be a needless disruption.
 		log.Info("SKIP: stranded pod got scheduled — no longer an orphan of the dead node",
 			"pod", h.pod.Namespace+"/"+h.pod.Name, "node", live.Spec.NodeName)
-		return false, false, nil
+		return nil, false, false, nil
 	}
-	return true, false, nil
+	return live, true, false, nil
 }

@@ -780,4 +780,95 @@ func TestH4MetadataGetLoopsExitOnContextCancelAndPreserveState(t *testing.T) {
 			t.Fatalf("missing replicate-to alert dropped on transient Get error: %v", v)
 		}
 	})
+
+	t.Run("H4 transient Get error in metadata mode preserves replicate-to without cache hit and replicated destination drift", func(t *testing.T) {
+		defer metrics.TLSSecretDaysToExpiry.Reset()
+		defer metrics.ReplicatedSecretDrift.Reset()
+		metrics.TLSSecretDaysToExpiry.Reset()
+		metrics.ReplicatedSecretDrift.Reset()
+
+		// 1) Invalid-cert source with replicate-to (never populates valid tlsMetaCache)
+		// plus 2) authorized source + drifted replicated destination.
+		invalidSrc := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "platform", Name: "bad-pem", UID: "u-bad", ResourceVersion: "1",
+				Annotations: map[string]string{replicateToAnno: "missing-ns"},
+			},
+			Type: corev1.SecretTypeTLS,
+			Data: map[string][]byte{"tls.crt": []byte("not-a-pem")},
+		}
+		goodSrc := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "platform", Name: "good-src", UID: "u-good", ResourceVersion: "1",
+				Annotations: map[string]string{replicateToAnno: "apps"},
+			},
+			Type: corev1.SecretTypeTLS,
+			Data: map[string][]byte{"tls.crt": makeCertPEM(t, now.Add(30*24*time.Hour))},
+		}
+		destCopy := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps", Name: "good-copy", UID: "u-copy", ResourceVersion: "1",
+				Annotations: map[string]string{replicatedFromAnno: "platform/good-src"},
+			},
+			Type: corev1.SecretTypeTLS,
+			Data: map[string][]byte{"tls.crt": makeCertPEM(t, now.Add(5*24*time.Hour))},
+		}
+		nsPlatform := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "platform"}, Status: corev1.NamespaceStatus{Phase: corev1.NamespaceActive}}
+		nsMissing := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "missing-ns"}, Status: corev1.NamespaceStatus{Phase: corev1.NamespaceActive}}
+		nsApps := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps"}, Status: corev1.NamespaceStatus{Phase: corev1.NamespaceActive}}
+
+		cs := fake.NewSimpleClientset(invalidSrc, goodSrc, destCopy, nsPlatform, nsMissing, nsApps)
+		a := newCertDriftAuditor(cs, cdaDyn(), now)
+		a.meta = testutil.NewMetaClient(
+			testutil.MetaObj("v1", "Secret", invalidSrc.ObjectMeta),
+			testutil.MetaObj("v1", "Secret", goodSrc.ObjectMeta),
+			testutil.MetaObj("v1", "Secret", destCopy.ObjectMeta),
+		)
+		a.queue = "cert-drift-auditor-h4-dest"
+
+		for range 2 {
+			if err := a.auditTLSSecrets(ctx); err != nil {
+				t.Fatalf("warmup: %v", err)
+			}
+		}
+		if v := driftGauge("missing-ns", "bad-pem", "platform/bad-pem"); v != 1 {
+			t.Fatalf("precondition bad-pem missing-target drift = %v, want 1", v)
+		}
+		if v := driftGauge("apps", "good-copy", "platform/good-src"); v != 1 {
+			t.Fatalf("precondition good-copy drift = %v, want 1", v)
+		}
+
+		// Bump RVs and fail Secrets.Get for both invalidSrc (no valid tlsMetaCache entry)
+		// and destCopy (replicated destination).
+		invalidSrc.ResourceVersion = "2"
+		destCopy.ResourceVersion = "2"
+		_ = cs.Tracker().Update(corev1.SchemeGroupVersion.WithResource("secrets"), invalidSrc, "platform")
+		_ = cs.Tracker().Update(corev1.SchemeGroupVersion.WithResource("secrets"), destCopy, "apps")
+		a.meta = testutil.NewMetaClient(
+			testutil.MetaObj("v1", "Secret", invalidSrc.ObjectMeta),
+			testutil.MetaObj("v1", "Secret", goodSrc.ObjectMeta),
+			testutil.MetaObj("v1", "Secret", destCopy.ObjectMeta),
+		)
+		cs.PrependReactor("get", "secrets", func(act ktesting.Action) (bool, runtime.Object, error) {
+			ga := act.(ktesting.GetAction)
+			if (ga.GetNamespace() == "platform" && ga.GetName() == "bad-pem") ||
+				(ga.GetNamespace() == "apps" && ga.GetName() == "good-copy") {
+				return true, nil, errors.New("apiserver 503")
+			}
+			return false, nil, nil
+		})
+		if err := a.auditTLSSecrets(ctx); err != nil {
+			t.Fatalf("transient Get sweep: %v", err)
+		}
+		if v := driftGauge("missing-ns", "bad-pem", "platform/bad-pem"); v != 1 {
+			t.Fatalf("H4: replicate-to alert dropped on transient Get without valid tlsMetaCache: %v", v)
+		}
+		if v := driftGauge("apps", "good-copy", "platform/good-src"); v != 1 {
+			t.Fatalf("H4: replicated destination drift dropped on transient Get error: %v", v)
+		}
+		k := replicationMetricKey{namespace: "apps", name: "good-copy", source: "platform/good-src"}
+		if streak := a.replicationMismatch.Count(replStreakKey(k)); streak != 2 {
+			t.Fatalf("H4: replicated destination streak = %d, want 2 preserved", streak)
+		}
+	})
 }

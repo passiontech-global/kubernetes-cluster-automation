@@ -17,6 +17,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"reflect"
 	"strings"
 	"time"
 
@@ -217,11 +218,26 @@ func IsDryRunContext(ctx context.Context) bool {
 	return ResolvePolicy(ctx, nil).IsDryRunContext(ctx)
 }
 
+// isNilObject reports whether obj is nil or an interface wrapping a typed-nil
+// pointer/reference so metav1.Object callers never panic on nil receivers.
+func isNilObject(obj metav1.Object) bool {
+	if obj == nil {
+		return true
+	}
+	v := reflect.ValueOf(obj)
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Chan, reflect.Func:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
 // ObjectSelfHealMode returns "audit" or "disabled" when obj carries
 // passiontech.dev/self-heal set to one of those modes (via EffectiveAnno),
 // or "" otherwise.
 func ObjectSelfHealMode(ctx context.Context, obj metav1.Object) string {
-	if obj == nil {
+	if isNilObject(obj) {
 		return ""
 	}
 	v := strings.ToLower(strings.TrimSpace(kube.EffectiveAnno(ctx, obj, kube.AnnoSelfHeal)))
@@ -261,6 +277,9 @@ func CheckDryRun(ctx context.Context, cs kubernetes.Interface,
 // timestamps and rate-limiting.
 func (p *Policy) CheckDryRunAt(ctx context.Context, cs kubernetes.Interface,
 	obj metav1.Object, action string, now time.Time) bool {
+	if isNilObject(obj) {
+		obj = nil
+	}
 	reason, active := p.DryRunReason(ctx, obj)
 	if !active {
 		return false
@@ -305,7 +324,7 @@ func checkDryRunAt(ctx context.Context, cs kubernetes.Interface,
 }
 
 func dryRunTarget(obj metav1.Object) string {
-	if obj == nil {
+	if isNilObject(obj) {
 		return "cluster"
 	}
 	if ns := obj.GetNamespace(); ns != "" {
@@ -331,7 +350,7 @@ func (p *Policy) emitDryRunEvent(ctx context.Context, cs kubernetes.Interface,
 	}
 	ns := "default"
 	var regarding corev1.ObjectReference
-	if obj != nil {
+	if !isNilObject(obj) {
 		if objNS := obj.GetNamespace(); objNS != "" {
 			ns = objNS
 		}

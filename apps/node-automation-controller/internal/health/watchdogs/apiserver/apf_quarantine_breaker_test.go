@@ -533,6 +533,19 @@ func TestAPFQuarantineBreakerH8SelfFeedbackAndTTLObservationSweep(t *testing.T) 
 		if len(stats) != 1 || stats[0].key() != "apps/real-storm" || stats[0].rejectedRate != 2.5 {
 			t.Fatalf("unexpected aggregated stats: %+v", stats)
 		}
+
+		// Observe-only samples on lwSamples / respSamples carrying selfheal-quarantine
+		// labels must also be excluded so custom recording rules never self-feed apf/ storms.
+		lwSamples := []promq.Sample{
+			{Metric: map[string]string{"priority_level": apfQuarantinePLCName, "flow_schema": apfQuarantineFSPrefix + "obs"}, Value: 100},
+			{Metric: map[string]string{"flow_schema": apfQuarantineFSPrefix + "only"}, Value: 100},
+		}
+		respSamples := []promq.Sample{
+			{Metric: map[string]string{"priority_level": apfQuarantinePLCName}, Value: 50 * 1024 * 1024},
+		}
+		if obsStats := chk.aggregateStats(lwSamples, respSamples, nil); len(obsStats) != 0 {
+			t.Fatalf("H8: observe-only selfheal-quarantine samples leaked into aggregateStats: %+v", obsStats)
+		}
 	})
 
 	t.Run("quarantine rejections do not block recovery or trigger TTL feedback loop", func(t *testing.T) {

@@ -523,6 +523,9 @@ func isUrgentIndexBloat(heap, idx int64) bool {
 // maintenance/heal budget gate before opening any SQL advisory lock or executing
 // DDL/DML writes on CNPG.
 func (c *KineCNPGMaintCheck) allowSQLMaint(ctx context.Context, log logr.Logger, action, gateSuffix string, cooldown time.Duration, now time.Time) bool {
+	if c.Policy != nil {
+		ctx = heal.WithPolicy(ctx, c.Policy)
+	}
 	if _, dry := heal.DryRunReason(ctx, nil); dry {
 		_ = heal.ResolvePolicy(ctx, c.Policy).CheckDryRunAt(ctx, c.CS, nil, action, now)
 		return false
@@ -561,6 +564,7 @@ func (c *KineCNPGMaintCheck) runCompaction(
 
 	acquired, err := sess.TryAdvisoryLock(lockCtx, int64(kineAdvisoryLockID))
 	if err != nil {
+		c.RefundGrant(ctx, gateNow)
 		kineCNPGCompactionRunsTotal.WithLabelValues(key, "error").Inc()
 		summaryRep.InfraErr(fmt.Errorf("cluster %s advisory lock: %w", key, err))
 		return false
@@ -582,6 +586,7 @@ func (c *KineCNPGMaintCheck) runCompaction(
 	// Re-read stats AFTER acquiring advisory lock so concurrent Kine compaction is observed cleanly.
 	cur, err := sess.ReadKineStats(lockCtx, tgt.table)
 	if err != nil {
+		c.RefundGrant(ctx, gateNow)
 		kineCNPGCompactionRunsTotal.WithLabelValues(key, "error").Inc()
 		summaryRep.InfraErr(fmt.Errorf("cluster %s re-read stats under lock: %w", key, err))
 		return false
@@ -617,7 +622,7 @@ func (c *KineCNPGMaintCheck) runCompaction(
 			} else {
 				if last, ok := c.lastHistoryClean[key]; ok && last.compactRev == cur.compactRev && gateNow.Sub(last.at) < historyCleanCooldown {
 					c.RefundGrant(ctx, gateNow)
-					log.Info("skip kine-cnpg below-horizon history sweep: cooled down after 0-row pass",
+					log.Info("skip kine-cnpg below-horizon history sweep: inside history-clean cooldown",
 						"cluster", key, "compactRev", cur.compactRev)
 					return false
 				}
@@ -672,9 +677,7 @@ func (c *KineCNPGMaintCheck) runCompaction(
 			at:         c.Now(),
 		}
 	}
-	if curLo >= target {
-		c.Heals.Stamp(healKey, gateNow)
-	}
+	c.Heals.Stamp(healKey, gateNow)
 	if totalDeleted == 0 {
 		kineCNPGCompactionRunsTotal.WithLabelValues(key, "ok").Inc()
 		log.Info("kine-cnpg compaction sweep completed with 0 rows deleted",
@@ -745,6 +748,7 @@ func (c *KineCNPGMaintCheck) runReindex(
 
 	acquired, err := sess.TryAdvisoryLock(rCtx, int64(kineAdvisoryLockID))
 	if err != nil {
+		c.RefundGrant(ctx, gateNow)
 		kineCNPGReindexRunsTotal.WithLabelValues(key, "error").Inc()
 		summaryRep.InfraErr(fmt.Errorf("cluster %s reindex lock: %w", key, err))
 		return false

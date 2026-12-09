@@ -307,18 +307,18 @@ func (c *kmsSecretMigratorCheck) reencryptBatch(
 
 	patched := 0
 	attempted := 0
-	disabledSuppressed := 0
+	optedOutSuppressed := 0
 	hadErr := false
 	for i := 0; i < len(pending) && attempted < kmsMigMaxPatchesPerPass; i++ {
 		item := &pending[i]
 		sec := &item.meta
-		if heal.ObjectSelfHealMode(ctx, sec) == heal.SelfHealModeDisabled {
-			// Bound SelfHealDryRun Event/log emission for permanently opted-out
-			// Secrets without starving eligible Secrets behind them.
-			if disabledSuppressed >= kmsMigMaxPatchesPerPass {
+		if heal.ObjectSelfHealMode(ctx, sec) != "" {
+			// Bound SelfHealDryRun Event/log emission for per-object opted-out
+			// Secrets (disabled or audit) without starving eligible Secrets behind them.
+			if optedOutSuppressed >= kmsMigMaxPatchesPerPass {
 				continue
 			}
-			disabledSuppressed++
+			optedOutSuppressed++
 		}
 		payload, err := kube.MergePatchAnnos(map[string]any{
 			kube.AnnoKMSKeyGeneration: item.targetKey,
@@ -359,8 +359,7 @@ func (c *kmsSecretMigratorCheck) reencryptBatch(
 			attempted++
 			patched++
 			kube.RecordAnnoPatch(ctx, sec, payload)
-		} else if heal.ResolvePolicy(ctx, d.Policy).IsDryRunContext(ctx) ||
-			heal.ObjectSelfHealMode(ctx, sec) == heal.SelfHealModeAudit {
+		} else if heal.ResolvePolicy(ctx, d.Policy).IsDryRunContext(ctx) {
 			attempted++
 		}
 	}

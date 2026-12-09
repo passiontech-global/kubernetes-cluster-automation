@@ -105,7 +105,7 @@ func SetFluxConflictHook(fn func(FluxConflictSignal)) {
 // on the object), or "" when none — the caller's signal the object
 // is not Git-owned and the patch needs no loop defense.
 func FluxManagerOf(obj metav1.Object) string {
-	if obj == nil {
+	if isNilObject(obj) {
 		return ""
 	}
 	for _, mf := range obj.GetManagedFields() {

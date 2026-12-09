@@ -484,9 +484,6 @@ func (p *ingressHealthGuardCheck) buildIngressTLSProbeTargets(
 			className = defaultClass
 		}
 		controllerName := classControllers[className]
-		if controllerName == "" && className == "nginx" {
-			controllerName = "k8s.io/ingress-nginx"
-		}
 
 		ctrlPods := matchIngressControllerPods(pods, className, controllerName)
 		dialAddr := resolveControllerDialAddr(svcs, ctrlPods, 443)
@@ -866,6 +863,18 @@ func (p *ingressHealthGuardCheck) confirmControllerReloadHealthy(ctx context.Con
 	return true
 }
 
+func isKnownNonNginxIngressController(ctrlLower, classLower string) bool {
+	for _, token := range []string{
+		"traefik", "haproxy", "cilium", "envoy", "nginx.org",
+		"kong", "contour", "istio", "aws.amazon.com", "cloud.google.com", "gce", "cloudflare",
+	} {
+		if strings.Contains(ctrlLower, token) || classLower == token {
+			return true
+		}
+	}
+	return false
+}
+
 func isNginxIngressControllerTarget(t *ingressTLSProbeTarget) bool {
 	if t == nil {
 		return false
@@ -873,12 +882,14 @@ func isNginxIngressControllerTarget(t *ingressTLSProbeTarget) bool {
 	if t.kind == "Ingress" {
 		ctrlLower := strings.ToLower(t.controllerName)
 		classLower := strings.ToLower(t.className)
-		if strings.Contains(ctrlLower, "ingress-nginx") || (t.controllerName == "" && classLower == "nginx") {
+		if strings.Contains(ctrlLower, "ingress-nginx") {
 			return true
 		}
-		if ctrlLower != "" || classLower != "" {
-			// Explicitly identified non-nginx IngressClass (traefik, haproxy, cilium, envoy, etc.).
+		if isKnownNonNginxIngressController(ctrlLower, classLower) {
 			return false
+		}
+		if len(t.controllerPods) == 0 {
+			return t.controllerName == "" && classLower == "nginx"
 		}
 	}
 	for _, pod := range t.controllerPods {
@@ -958,7 +969,7 @@ func (p *ingressHealthGuardCheck) maybeHealIngressTLSDrift(
 		case probefw.EvictUnverifiable:
 			return
 		case probefw.EvictDeferred:
-			log.Info("DEFER: ingress/gateway controller pod eviction refused by PDB", "pod", pod.Namespace+"/"+pod.Name)
+			log.Info("DEFER: ingress/gateway controller pod eviction deferred (PDB/quorum/L1 hold)", "pod", pod.Namespace+"/"+pod.Name)
 		}
 	}
 }

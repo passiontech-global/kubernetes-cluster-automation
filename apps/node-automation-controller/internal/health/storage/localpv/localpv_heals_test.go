@@ -35,7 +35,10 @@ import (
 func strandedFixture(ns, name string) (*corev1.Pod, *corev1.PersistentVolumeClaim) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: ns, Name: name, UID: types.UID("pod-" + name),
+			Namespace:   ns,
+			Name:        name,
+			UID:         types.UID("pod-" + name),
+			Annotations: map[string]string{localPVEphemeralAnno: "true"},
 		},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
@@ -327,6 +330,117 @@ func TestHealStrandedEphemeralPodVanishesStillCounts(t *testing.T) {
 		localPVEphemeralHealsTotal.WithLabelValues("app", "gone-0", "dead-1")) - before; got != 1 {
 		t.Fatalf("vanished pod heal not counted: delta = %v", got)
 	}
+}
+
+func TestHealStrandedEphemeralSelfHealOptOutAndLiveAnnotationReconfirm(t *testing.T) {
+	t.Run("pod self-heal=disabled or audit prevents PVC deletion and leaves budget unspent", func(t *testing.T) {
+		for _, mode := range []string{heal.SelfHealModeDisabled, heal.SelfHealModeAudit} {
+			t.Run(mode, func(t *testing.T) {
+				pod, pvc := strandedFixture("app", "optout-0")
+				pod.Annotations = map[string]string{kube.AnnoSelfHeal: mode}
+				pvc.Annotations = map[string]string{localPVEphemeralAnno: "true"}
+
+				cs := fake.NewSimpleClientset(probetest.ReadyWorkerNode("w1", "", 0, false), pod, pvc)
+				p, ch := strandedProber(cs)
+				pol := heal.NewPolicy()
+				pol.ConfigureBudget(1, time.Hour)
+				p.Policy = pol
+				now := time.Now()
+
+				ch.healStrandedEphemeral(t.Context(), logr.Discard(),
+					[]strandedHeal{{pod: pod, pvc: pvc, node: "dead-1", reason: "missing_node"}}, now)
+
+				if _, err := cs.CoreV1().PersistentVolumeClaims("app").Get(t.Context(), pvc.Name, metav1.GetOptions{}); err != nil {
+					t.Fatalf("H6: PVC deleted despite pod self-heal=%s: %v", mode, err)
+				}
+				if _, err := cs.CoreV1().Pods("app").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
+					t.Fatalf("H6: pod deleted despite pod self-heal=%s: %v", mode, err)
+				}
+				if proceed, _ := p.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "after-optout", Now: now}); !proceed {
+					t.Fatalf("H6: budget grant was consumed on pod self-heal=%s", mode)
+				}
+			})
+		}
+	})
+
+	t.Run("live confirm rejects stale snapshot when ephemeral removed or self-heal added mid-sweep", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			mutate func(livePod *corev1.Pod, livePVC *corev1.PersistentVolumeClaim)
+		}{
+			{
+				name: "ephemeral-localpv removed on live pod and pvc",
+				mutate: func(livePod *corev1.Pod, livePVC *corev1.PersistentVolumeClaim) {
+					delete(livePod.Annotations, localPVEphemeralAnno)
+					delete(livePVC.Annotations, localPVEphemeralAnno)
+				},
+			},
+			{
+				name: "self-heal=disabled added on live pod mid-sweep",
+				mutate: func(livePod *corev1.Pod, _ *corev1.PersistentVolumeClaim) {
+					livePod.Annotations[kube.AnnoSelfHeal] = heal.SelfHealModeDisabled
+				},
+			},
+			{
+				name: "self-heal=audit added on live pvc mid-sweep",
+				mutate: func(_ *corev1.Pod, livePVC *corev1.PersistentVolumeClaim) {
+					if livePVC.Annotations == nil {
+						livePVC.Annotations = map[string]string{}
+					}
+					livePVC.Annotations[kube.AnnoSelfHeal] = heal.SelfHealModeAudit
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				snapPod, snapPVC := strandedFixture("app", "stale-0")
+				livePod := snapPod.DeepCopy()
+				livePVC := snapPVC.DeepCopy()
+				tc.mutate(livePod, livePVC)
+
+				cs := fake.NewSimpleClientset(probetest.ReadyWorkerNode("w1", "", 0, false), livePod, livePVC)
+				p, ch := strandedProber(cs)
+				pol := heal.NewPolicy()
+				pol.ConfigureBudget(1, time.Hour)
+				p.Policy = pol
+				now := time.Now()
+
+				ch.healStrandedEphemeral(t.Context(), logr.Discard(),
+					[]strandedHeal{{pod: snapPod, pvc: snapPVC, node: "dead-1", reason: "missing_node"}}, now)
+
+				if _, err := cs.CoreV1().PersistentVolumeClaims("app").Get(t.Context(), livePVC.Name, metav1.GetOptions{}); err != nil {
+					t.Fatalf("H6: live PVC deleted on stale snapshot (%s): %v", tc.name, err)
+				}
+				if _, err := cs.CoreV1().Pods("app").Get(t.Context(), livePod.Name, metav1.GetOptions{}); err != nil {
+					t.Fatalf("H6: live pod deleted on stale snapshot (%s): %v", tc.name, err)
+				}
+				if proceed, _ := p.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "after-stale", Now: now}); !proceed {
+					t.Fatalf("H6: budget grant was not refunded (%s)", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("healStrandedEphemeral wires p.deps.Policy via WithPolicy before DeletePod", func(t *testing.T) {
+		pod, pvc := strandedFixture("app", "pol-dry-0")
+		// Simulate PVC already gone so execution reaches heal.DeletePod directly.
+		cs := fake.NewSimpleClientset(probetest.ReadyWorkerNode("w1", "", 0, false), pod)
+		p, ch := strandedProber(cs)
+		pol := heal.NewPolicy()
+		pol.ConfigureDryRun(true, nil)
+		pol.ConfigureBudget(1, time.Hour)
+		p.Policy = pol
+		now := time.Now()
+
+		ch.healStrandedEphemeral(t.Context(), logr.Discard(),
+			[]strandedHeal{{pod: pod, pvc: pvc, node: "dead-1", reason: "missing_node"}}, now)
+
+		if _, err := cs.CoreV1().Pods("app").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("H6: pod deleted despite isolated p.deps.Policy dry-run: %v", err)
+		}
+		if proceed, _ := p.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "after-dry", Now: now}); !proceed {
+			t.Fatal("H6: budget grant not refunded when DeletePod suppressed by p.deps.Policy dry-run")
+		}
+	})
 }
 
 // A provisioner pod that is still Pending (or already terminal) is

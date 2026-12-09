@@ -69,6 +69,49 @@ func parseLiteralReplicateTo(srcNS, raw string) []string {
 	return out
 }
 
+// splitReplicationNamespacePatterns splits a comma-separated pattern list
+// without breaking on commas inside regex quantifiers ({m,n}) or character
+// classes ([...]).
+func splitReplicationNamespacePatterns(raw string) []string {
+	var out []string
+	start := 0
+	braceDepth := 0
+	bracketDepth := 0
+	escaped := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		switch c {
+		case '\\':
+			escaped = true
+		case '[':
+			bracketDepth++
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+		case '{':
+			if bracketDepth == 0 {
+				braceDepth++
+			}
+		case '}':
+			if bracketDepth == 0 && braceDepth > 0 {
+				braceDepth--
+			}
+		case ',':
+			if braceDepth == 0 && bracketDepth == 0 {
+				out = append(out, raw[start:i])
+				start = i + 1
+			}
+		}
+	}
+	out = append(out, raw[start:])
+	return out
+}
+
 // matchesReplicationNamespaceList evaluates kubernetes-replicator CSV/regex
 // namespace patterns against destNS. Each comma-separated token is trimmed and
 // anchored (^...$) so a literal "app" never matches "app-evil", and invalid
@@ -77,7 +120,7 @@ func matchesReplicationNamespaceList(raw, destNS string) bool {
 	if raw == "" || destNS == "" {
 		return false
 	}
-	for tok := range strings.SplitSeq(raw, ",") {
+	for _, tok := range splitReplicationNamespacePatterns(raw) {
 		pat := strings.TrimSpace(tok)
 		if pat == "" {
 			continue
@@ -133,9 +176,16 @@ func sourceAuthorizesReplication(src *corev1.Secret, destNS string) bool {
 func (a *certDriftAuditor) auditReplicatedSecrets(ctx context.Context,
 	replicated []replicatedSecretRef,
 	replicateToSources []replicateToSourceRef,
-	presentTLS map[secretMetricKey]bool) {
+	presentTLS map[secretMetricKey]bool,
+	transientReplFailed map[replicationMetricKey]bool) {
 	a.seenReplication.Begin() // drop any aborted sweep's leftover emissions
 	log := logf.FromContext(ctx)
+
+	for k := range transientReplFailed {
+		if lv, ok := a.seenReplication.Last()[k]; ok {
+			a.seenReplication.Emit(k, lv...)
+		}
+	}
 
 	type srcFetch struct {
 		secret *corev1.Secret
@@ -169,6 +219,15 @@ func (a *certDriftAuditor) auditReplicatedSecrets(ctx context.Context,
 			}
 			switch {
 			case res.err == nil:
+				// Enforce source replication authorization + TLS type BEFORE
+				// inspecting tls.crt or mutating seenReplication / streaks /
+				// ReplicatedSecretDrift so unauthorized cross-namespace refs
+				// cannot serve as a tls.crt oracle or inject Prometheus series.
+				if !sourceAuthorizesReplication(res.secret, d.namespace) {
+					log.Info("WARN: skip replicated secret audit: source secret does not authorize destination namespace or is not kubernetes.io/tls",
+						"secret", d.namespace+"/"+d.name, "source", d.source, "sourceType", res.secret.Type)
+					continue
+				}
 				srcSecret = res.secret
 				src = res.secret.Data["tls.crt"]
 				if len(src) == 0 {
@@ -213,11 +272,6 @@ func (a *certDriftAuditor) auditReplicatedSecrets(ctx context.Context,
 		log.Info("replicated tls secret drifted from source across scans",
 			"secret", d.namespace+"/"+d.name, "source", d.source,
 			"consecutiveScans", streak)
-		if !sourceAuthorizesReplication(srcSecret, d.namespace) {
-			log.Info("WARN: skip replicated secret remediation: source secret does not authorize destination namespace or is not kubernetes.io/tls",
-				"secret", d.namespace+"/"+d.name, "source", d.source, "sourceType", srcSecret.Type)
-			continue
-		}
 		// Escalate to direct data fallback sync if kubernetes-replicator did
 		// not converge 2+ sweeps after stripping replicated-from-version.
 		if streak >= replicationDirectSyncScans && !a.disableReplicatedDirectSync {

@@ -327,8 +327,10 @@ func ParseTemplate(obj *unstructured.Unstructured) Template {
 		plugParamOrder := []string{
 			"--plug", "plug", "-n",
 			"--port", "port",
+			"--ipaddr", "ipaddr", "-a",
 			"--ip", "ip",
-			"--instance-id", "--vps-id",
+			"--instance-id", "instance-id", "instance_id",
+			"--vps-id", "vps-id", "vps_id",
 		}
 		for _, pk := range plugParamOrder {
 			if inner, ok := npRaw[pk].(map[string]any); ok {

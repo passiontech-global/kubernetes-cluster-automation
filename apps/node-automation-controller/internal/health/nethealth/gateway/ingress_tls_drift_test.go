@@ -948,4 +948,109 @@ func TestIngressTLSDriftHealGuardsH9(t *testing.T) {
 			t.Fatalf("H9: TargetBreaker must block 2nd eviction past cooldown, got %d", evictions.Load())
 		}
 	})
+
+	t.Run("custom IngressClass with ingress-nginx pods matches while legacy nginx class with F5 pods does not", func(t *testing.T) {
+		nginxPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "ingress-nginx",
+				Name:      "internal-nginx-0",
+				Labels: map[string]string{
+					"app.kubernetes.io/name":     "ingress-nginx",
+					"app.kubernetes.io/instance": "internal-nginx",
+				},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "controller", Image: "registry.k8s.io/ingress-nginx/controller:v1.11.0"}},
+			},
+		}
+		customTarget := &ingressTLSProbeTarget{
+			kind:           "Ingress",
+			ns:             "apps",
+			name:           "custom-ing",
+			className:      "internal-nginx",
+			controllerName: "company.io/internal-nginx",
+			controllerPods: []*corev1.Pod{nginxPod},
+		}
+		if !isNginxIngressControllerTarget(customTarget) {
+			t.Fatal("H9: custom IngressClass with ingress-nginx pods must be recognized")
+		}
+
+		f5Pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "nginx-ingress",
+				Name:      "f5-nginx-0",
+				Labels:    map[string]string{"app.kubernetes.io/name": "nginx-ingress"},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "nginx-ingress", Image: "nginx/nginx-ingress:3.5.0"}},
+			},
+		}
+		legacyF5Target := &ingressTLSProbeTarget{
+			kind:           "Ingress",
+			ns:             "apps",
+			name:           "legacy-f5",
+			className:      "nginx",
+			controllerName: "",
+			controllerPods: []*corev1.Pod{f5Pod},
+		}
+		if isNginxIngressControllerTarget(legacyF5Target) {
+			t.Fatal("H9: legacy className=nginx without IngressClass and non-ingress-nginx pods must NOT match")
+		}
+	})
+
+	t.Run("EvictDeferred on L1 hold handles cleanly without PDB-only misattribution", func(t *testing.T) {
+		t.Setenv(EnvIngressTLSDriftHealEnabled, "true")
+		heal.ConfigureBudget(5, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			if query == ingressNginxReloadSuccessQuery {
+				return []probetest.PromTestSample{{Value: 1.0}}
+			}
+			return nil
+		})
+		ic, ctrlSvc, ctrlPod := ingressNginxControllerFixtures(base)
+		ctrlPod2 := ctrlPodSibling(ctrlPod, "ingress-nginx-controller-1", "worker-2", "10.244.2.5", base.Add(-time.Hour))
+		// Mark both controller pods with recent node-host-agent L1 heal stamp so EvictPodHeal returns EvictDeferred.
+		for _, cp := range []*corev1.Pod{ctrlPod, ctrlPod2} {
+			if cp.Annotations == nil {
+				cp.Annotations = map[string]string{}
+			}
+			cp.Annotations["passiontech.dev/last-pod-healed-at"] = base.Add(15 * time.Minute).UTC().Format(time.RFC3339)
+		}
+		ing := makeTestIngress("apps", "l1-ing", "tls-l1", "svc-ext")
+		ing.Spec.IngressClassName = ptr.To("nginx")
+		ing.Spec.TLS[0].Hosts = []string{"l1.example.com"}
+		sec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "tls-l1", UID: "sec-l1", ResourceVersion: "1"},
+			Data:       map[string][]byte{"tls.crt": newCrt, "tls.key": newKey},
+		}
+		svcExt := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "svc-ext"},
+			Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeExternalName, ExternalName: "svc.local"},
+		}
+		cs := fake.NewSimpleClientset(ic, ctrlSvc, ctrlPod, ctrlPod2, ing, sec, svcExt)
+		var evictions atomic.Int32
+		cs.PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() == "eviction" {
+				evictions.Add(1)
+				return true, nil, nil
+			}
+			return false, nil, nil
+		})
+		p := probetest.NewDeps(cs, gwOpDyn(t))
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		probetest.FreezeNow(p, base)
+		chk := newIngressTLSDriftTestCheck(p, func(context.Context, string, string) (*x509.Certificate, error) {
+			return fakeCert, nil
+		})
+
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		probetest.FreezeNow(p, base.Add(16*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if evictions.Load() != 0 {
+			t.Fatalf("expected 0 evictions during L1 hold, got %d", evictions.Load())
+		}
+	})
 }

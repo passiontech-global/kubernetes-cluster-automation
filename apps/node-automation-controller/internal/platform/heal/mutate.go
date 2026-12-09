@@ -228,7 +228,7 @@ func WorkloadPatchAndStamp(ctx context.Context, opts WorkloadPatchOpts) Workload
 		}
 		return WorkloadPatchResult{SkipReason: "dry_run"}
 	}
-	if opts.RecordAnnoPatch && opts.Obj != nil && len(opts.RecordPayload) > 0 {
+	if opts.RecordAnnoPatch && !isNilObject(opts.Obj) && len(opts.RecordPayload) > 0 {
 		kube.RecordAnnoPatch(ctx, opts.Obj, opts.RecordPayload)
 	}
 	// Always stamp the in-RAM cooldown ledger once the workload patch itself
