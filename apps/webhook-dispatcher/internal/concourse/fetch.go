@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/poolx"
 )
 
 // pipelineKey identifies a pipeline instance across index refreshes.
@@ -150,69 +152,66 @@ func (c *Client) fetchIndexWithState(ctx context.Context,
 	// writes its result slot; results stay indexed by pipeline, so
 	// order and dedup are unchanged.
 	if len(toFetch) > 0 {
-		workers := min(fetchIndexWorkers, len(toFetch))
-		jobs := make(chan int, workers)
-		var wg sync.WaitGroup
-		for range workers {
-			wg.Go(func() {
-				for i := range jobs {
-					p := pipelines[i]
-					if keys[i].name == "" {
-						varsQuery[i] = instanceVarsQuery(p.InstanceVars)
-						keys[i] = pipelineKey{name: p.Name, varsQuery: varsQuery[i]}
-					}
-					res, err := c.fetchPipelineConfig(ctx, p.Name, varsQuery[i])
-					if err != nil {
-						var se *statusError
-						if errors.As(err, &se) && se.status == http.StatusNotFound {
-							// The pipeline was deleted between the pipeline
-							// listing and this fetch — it has no resources.
-							// Carrying prevByPipeline entries over would keep
-							// ghost resources of a dead pipeline in the index.
-							// Must NOT return: with >workers pipelines a batch
-							// of failures would retire every worker and the
-							// jobs feed below would deadlock.
-							continue
-						}
-						// One unreadable pipeline must not lose the whole
-						// index — and must not lose its own resources either:
-						// retain the previous index's entries for it (the
-						// pipeline still exists — only its listing failed).
-						// Pipelines truly gone drop out via the pipeline list
-						// itself, not through this path. The carry-over key
-						// includes the vars fragment — resources of a
-						// re-instanced pipeline under different vars must
-						// not leak into the new instance's index.
-						carryKey := keys[i]
-						carried := getPrevByPipeline()[carryKey]
-						results[i] = append(results[i], carried...)
-						failed[i] = true
-						prevTS, hadPrior := prevUpdated[carryKey]
-						if hadPrior {
-							nextUpdated[i] = prevTS
-						}
-						if len(carried) == 0 && !hadPrior {
-							// Nothing to carry over and no prior scan —
-							// the new index would silently lack this
-							// pipeline's resources.
-							lost[i] = p.Name
-						}
-						logger().Warn("pipeline resource listing failed — keeping last-known resources",
-							"concourse_url", c.safeBaseURL(), "team", c.cfg.Team,
-							"pipeline", p.Name, "error", err)
-						continue
-					}
-					succeeded[i] = true
-					nextUpdated[i] = p.LastUpdated
-					results[i] = res
-				}
-			})
+		errs := poolx.RunBounded(ctx, fetchIndexWorkers, toFetch, func(workerCtx context.Context, i int) error {
+			p := pipelines[i]
+			if keys[i].name == "" {
+				varsQuery[i] = instanceVarsQuery(p.InstanceVars)
+				keys[i] = pipelineKey{name: p.Name, varsQuery: varsQuery[i]}
+			}
+			res, err := c.fetchPipelineConfig(workerCtx, p.Name, varsQuery[i])
+			if err != nil {
+				return err
+			}
+			succeeded[i] = true
+			nextUpdated[i] = p.LastUpdated
+			results[i] = res
+			return nil
+		})
+		for pos, i := range toFetch {
+			err := errs[pos]
+			if err == nil {
+				continue
+			}
+			var se *statusError
+			if errors.As(err, &se) && se.status == http.StatusNotFound {
+				// The pipeline was deleted between the pipeline
+				// listing and this fetch — it has no resources.
+				// Carrying prevByPipeline entries over would keep
+				// ghost resources of a dead pipeline in the index.
+				continue
+			}
+			p := pipelines[i]
+			if keys[i].name == "" {
+				varsQuery[i] = instanceVarsQuery(p.InstanceVars)
+				keys[i] = pipelineKey{name: p.Name, varsQuery: varsQuery[i]}
+			}
+			// One unreadable pipeline must not lose the whole
+			// index — and must not lose its own resources either:
+			// retain the previous index's entries for it (the
+			// pipeline still exists — only its listing failed).
+			// Pipelines truly gone drop out via the pipeline list
+			// itself, not through this path. The carry-over key
+			// includes the vars fragment — resources of a
+			// re-instanced pipeline under different vars must
+			// not leak into the new instance's index.
+			carryKey := keys[i]
+			carried := getPrevByPipeline()[carryKey]
+			results[i] = append(results[i], carried...)
+			failed[i] = true
+			prevTS, hadPrior := prevUpdated[carryKey]
+			if hadPrior {
+				nextUpdated[i] = prevTS
+			}
+			if len(carried) == 0 && !hadPrior {
+				// Nothing to carry over and no prior scan —
+				// the new index would silently lack this
+				// pipeline's resources.
+				lost[i] = p.Name
+			}
+			logger().Warn("pipeline resource listing failed — keeping last-known resources",
+				"concourse_url", c.safeBaseURL(), "team", c.cfg.Team,
+				"pipeline", p.Name, "error", err)
 		}
-		for _, i := range toFetch {
-			jobs <- i
-		}
-		close(jobs)
-		wg.Wait()
 	}
 
 	// A pipeline whose listing failed with no last-known resources to

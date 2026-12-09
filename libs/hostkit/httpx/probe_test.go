@@ -151,3 +151,49 @@ func TestGetTimeoutNotClampedWhenClientNil(t *testing.T) {
 		t.Fatalf("default timeout out of range: hasDeadline=%v remaining=%v", defHasDeadline, rem)
 	}
 }
+
+func TestDefaultProbeClientSameOriginRedirect(t *testing.T) {
+	t.Parallel()
+	var evilHit atomic.Bool
+	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		evilHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evilSrv.Close()
+
+	var authOnSameOrigin atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/same":
+			http.Redirect(w, r, "/ok", http.StatusFound)
+		case "/ok":
+			authOnSameOrigin.Store(r.Header.Get("X-API-Key"))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		case "/cross":
+			http.Redirect(w, r, evilSrv.URL+"/steal", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	code, body, _, err := httpx.GetBounded(context.Background(), nil, srv.URL+"/same", 2*time.Second, 1024, func(r *http.Request) {
+		r.Header.Set("X-API-Key", "secret-key")
+	})
+	if err != nil || code != http.StatusOK || string(body) != "ok" {
+		t.Fatalf("same-origin redirect = (%d, %q, %v), want (200, ok, nil)", code, body, err)
+	}
+	if got, _ := authOnSameOrigin.Load().(string); got != "secret-key" {
+		t.Fatalf("same-origin redirect X-API-Key = %q, want secret-key", got)
+	}
+
+	if _, _, _, err := httpx.GetBounded(context.Background(), nil, srv.URL+"/cross", 2*time.Second, 1024, func(r *http.Request) {
+		r.Header.Set("X-API-Key", "secret-key")
+	}); err == nil {
+		t.Fatal("expected cross-origin redirect to be refused by defaultProbeClient")
+	}
+	if evilHit.Load() {
+		t.Fatal("cross-origin redirect target was contacted")
+	}
+}

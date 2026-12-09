@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 func TestFilterAlertmanagerPayload(t *testing.T) {
@@ -215,7 +216,7 @@ func TestProcessJobHolmes429AndTelegramPlainFallback(t *testing.T) {
 		TelegramMaxRetryAfter: 5 * time.Second,
 	}
 	b := New(cfg, srv.Client())
-	b.now = func() time.Time { return now }
+	b.now = timex.Clock(func() time.Time { return now })
 
 	// 1. Holmes returns 429 -> cooldown opens, next call skips Holmes.
 	b.ProcessJob(t.Context(), Job{Source: "alertmanager", Title: "Alert A", Prompt: "Authorization: Bearer abcdef123456"})
@@ -667,7 +668,7 @@ func TestBUG17RateLimitShortensDedupToCooldownAndSendsCriticalFallback(t *testin
 		TelegramMaxRetryAfter: 2 * time.Second,
 		IgnoredAlertnames:     map[string]bool{},
 	}, srv.Client())
-	b.now = func() time.Time { return now }
+	b.now = timex.Clock(func() time.Time { return now })
 	mux := b.ServeMux()
 
 	critPayload := `{"alerts":[{"status":"firing","fingerprint":"crit-429","labels":{"alertname":"EtcdDown","severity":"critical","namespace":"kube-system"},"annotations":{"summary":"password=supersecret"}}]}`
@@ -2588,7 +2589,7 @@ func TestHB1TelegramFailureShortensDedupCooldown(t *testing.T) {
 		TelegramMaxRetryAfter: time.Second,
 		IgnoredAlertnames:     map[string]bool{},
 	}, srv.Client())
-	b.now = func() time.Time { return now }
+	b.now = timex.Clock(func() time.Time { return now })
 	mux := b.ServeMux()
 
 	// 1. Primary Telegram failure during normal runtime (ctx.Err() == nil):
@@ -2660,7 +2661,7 @@ func TestHB1TelegramFailureShortensDedupCooldown(t *testing.T) {
 		TelegramMaxRetryAfter: time.Second,
 	}, srv.Client())
 	nowShort := time.Unix(1_700_001_000, 0)
-	bShort.now = func() time.Time { return nowShort }
+	bShort.now = timex.Clock(func() time.Time { return nowShort })
 	holmesFail.Store(false)
 	tgFail.Store(true)
 	okShort, tsShort := bShort.reserveDedupKey("am:fp:short-ttl")
@@ -2824,7 +2825,7 @@ func TestHB1StaleJobDoesNotShortenNewerReservation(t *testing.T) {
 		TelegramMaxRetryAfter: time.Second,
 		IgnoredAlertnames:     map[string]bool{},
 	}, srv.Client())
-	b.now = func() time.Time { return now }
+	b.now = timex.Clock(func() time.Time { return now })
 	mux := b.ServeMux()
 
 	payload := `{"alerts":[{"status":"firing","fingerprint":"hb1-stale","labels":{"alertname":"NodeReady","severity":"critical"}}]}`
@@ -2904,7 +2905,7 @@ func TestHB1StaleJobDoesNotShortenNewerReservation(t *testing.T) {
 		TelegramMaxRetryAfter: time.Second,
 		IgnoredAlertnames:     map[string]bool{},
 	}, srv.Client())
-	bZero.now = func() time.Time { return now }
+	bZero.now = timex.Clock(func() time.Time { return now })
 	muxZero := bZero.ServeMux()
 	recZero1 := httptest.NewRecorder()
 	muxZero.ServeHTTP(recZero1, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(payload)))
@@ -2917,5 +2918,27 @@ func TestHB1StaleJobDoesNotShortenNewerReservation(t *testing.T) {
 	bZero.ProcessJob(t.Context(), zeroJob) // 429 rate limit with DedupTTL=0
 	if bZero.dedup.len() != 0 {
 		t.Fatalf("expected DedupTTL=0 cache len 0, got %d", bZero.dedup.len())
+	}
+}
+
+func TestHB6ManualRunbookHintFenceEscaping(t *testing.T) {
+	p := SelfHealPayload{
+		SourceModule:      "etcd-guard",
+		Severity:          "critical",
+		GuardrailReason:   "quorum_loss",
+		TargetKind:        "Node",
+		TargetName:        "cp-1",
+		ManualRunbookHint: "step 1\n```\n<b>injected</b>\n**bold**\n```",
+	}
+	body := BuildSelfHealFastPathBody(p)
+	if !strings.Contains(body, "\n````\n") {
+		t.Fatalf("expected 4-backtick outer fence around hint containing ```, got:\n%s", body)
+	}
+	rendered := FormatTelegramHTML("SelfHeal etcd-guard", "prod", body, false)
+	if strings.Contains(rendered, "<b>injected</b>") || strings.Contains(rendered, "<b>bold</b>") {
+		t.Fatalf("embedded code fence broke out of <pre><code> block:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "<pre><code>step 1\n```\n&lt;b&gt;injected&lt;/b&gt;\n**bold**\n```</code></pre>") {
+		t.Fatalf("expected escaped hint inside single <pre><code> block, got:\n%s", rendered)
 	}
 }

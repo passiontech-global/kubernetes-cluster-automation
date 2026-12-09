@@ -49,10 +49,7 @@ const fetchFlightBudget = 30 * time.Second
 // negative-cache and refresh windows together instead of racing the
 // wall clock.
 func (c *Client) clock() time.Time {
-	if c.cfg.now != nil {
-		return c.cfg.now()
-	}
-	return time.Now()
+	return c.now.Now()
 }
 
 // since is clock().Sub(t) — the age check every TTL/backoff branch

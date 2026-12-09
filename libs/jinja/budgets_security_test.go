@@ -888,6 +888,19 @@ func TestWideFlatChainsEvalIteratively(t *testing.T) {
 	if _, err := Render(over, nil, nil); err == nil {
 		t.Fatal("expected parse error for chain exceeding exprMaxChain")
 	}
+	for _, tc := range []struct {
+		name string
+		expr string
+	}{
+		{"is_test_args", "x is in(1" + strings.Repeat(", 1", exprMaxChain) + ")"},
+		{"call_args", "f(1" + strings.Repeat(", 1", exprMaxChain) + ")"},
+		{"list_literal", "[1" + strings.Repeat(", 1", exprMaxChain) + "]"},
+		{"dict_literal", "{'a': 1" + strings.Repeat(", 'b': 1", exprMaxChain) + "}"},
+	} {
+		if _, err := parseExpr(tc.expr); err == nil {
+			t.Fatalf("%s: expected parse error exceeding exprMaxChain", tc.name)
+		}
+	}
 }
 
 func TestFilterZipAndMapBudgets(t *testing.T) {

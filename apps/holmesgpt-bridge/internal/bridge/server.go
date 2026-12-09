@@ -506,7 +506,7 @@ func Run(ctx context.Context, cfg Config) error {
 }
 
 func isValidHTTPURL(raw string) bool {
-	_, err := httpx.ValidateHTTPURL(raw)
+	_, err := httpx.ParseHTTPBaseURL(raw)
 	return err == nil
 }
 

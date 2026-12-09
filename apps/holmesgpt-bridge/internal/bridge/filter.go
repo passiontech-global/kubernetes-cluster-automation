@@ -72,14 +72,6 @@ func FilterAlertmanagerPayload(payload map[string]any, ignored map[string]bool, 
 	if topStatus == "" {
 		topStatus = "firing"
 	}
-	minSev := strings.ToLower(strings.TrimSpace(minSeverity))
-	minRank, hasMin := severityRank[minSev]
-	if minSev != "" && !hasMin {
-		logx.For("holmesgpt-bridge").Warn("unknown MIN_SEVERITY; failing open",
-			"source", "alertmanager",
-			"min_severity", RedactSensitiveText(minSev),
-		)
-	}
 	var kept []map[string]any
 	for _, item := range rawAlerts {
 		alert, ok := item.(map[string]any)
@@ -95,42 +87,10 @@ func FilterAlertmanagerPayload(payload map[string]any, ignored map[string]bool, 
 		}
 		labels, _ := alert["labels"].(map[string]any)
 		alertname := strings.TrimSpace(strVal(labels["alertname"]))
-		severity := strings.ToLower(strings.TrimSpace(strVal(labels["severity"])))
 		if alertname == "" || ignored[alertname] {
 			continue
 		}
-		if minSev == "" {
-			if severity == "info" {
-				continue
-			}
-			if severity != "" {
-				if _, known := severityRank[severity]; !known {
-					logx.For("holmesgpt-bridge").Warn("unknown alert severity; failing open",
-						"source", "alertmanager",
-						"item", RedactSensitiveText(alertname),
-						"severity", RedactSensitiveText(severity),
-					)
-				}
-			}
-			kept = append(kept, alert)
-			continue
-		}
-		if !hasMin {
-			kept = append(kept, alert)
-			continue
-		}
-		sevRank, known := severityRank[severity]
-		if !known {
-			logx.For("holmesgpt-bridge").Warn("unknown alert severity; failing open",
-				"source", "alertmanager",
-				"item", RedactSensitiveText(alertname),
-				"severity", RedactSensitiveText(severity),
-				"min_severity", minSev,
-			)
-			kept = append(kept, alert)
-			continue
-		}
-		if sevRank < minRank {
+		if !meetsMinSeverity("alertmanager", alertname, strVal(labels["severity"]), minSeverity, true) {
 			continue
 		}
 		kept = append(kept, alert)
@@ -468,6 +428,25 @@ func BuildSelfHealPrompt(p SelfHealPayload, cluster string) string {
 	return strings.Join(lines, "\n")
 }
 
+// codeFenceFor returns a backtick fence strictly longer than any consecutive
+// backtick run inside s (at least 3 backticks) so embedded ``` lines cannot
+// break out of the Markdown code block.
+func codeFenceFor(s string) string {
+	maxRun := 0
+	cur := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			cur++
+			if cur > maxRun {
+				maxRun = cur
+			}
+		} else {
+			cur = 0
+		}
+	}
+	return strings.Repeat("`", max(3, maxRun+1))
+}
+
 // BuildSelfHealFastPathBody formats an immediate redacted Telegram alert for critical self-heal escalations.
 func BuildSelfHealFastPathBody(p SelfHealPayload) string {
 	sev := RedactSensitiveText(normalizedSelfHealSeverity(p.Severity))
@@ -489,9 +468,13 @@ func BuildSelfHealFastPathBody(p SelfHealPayload) string {
 		sb.WriteString(evidence)
 	}
 	if hint != "" {
-		sb.WriteString("\n\n### Manual Runbook Hint\n```\n")
+		fence := codeFenceFor(hint)
+		sb.WriteString("\n\n### Manual Runbook Hint\n")
+		sb.WriteString(fence)
+		sb.WriteByte('\n')
 		sb.WriteString(hint)
-		sb.WriteString("\n```")
+		sb.WriteByte('\n')
+		sb.WriteString(fence)
 	}
 	if fb := sanitizeSelfHealForensics(p.Forensics); fb != nil {
 		if summaryLines := fb.SummaryLines(selfHealTelegramForensicMaxLines); len(summaryLines) > 0 {

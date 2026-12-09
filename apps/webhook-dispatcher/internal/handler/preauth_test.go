@@ -85,13 +85,22 @@ func TestClientIPMalformedXFFAfterTrustedProxyFallsBack(t *testing.T) {
 		t.Fatalf("clientIP without CF-Connecting-IP = %q, want 10.0.0.1 (peerAddr)", got)
 	}
 
-	// With valid CF-Connecting-IP, malformed XFF falls back to CF-Connecting-IP.
+	// Malformed XFF must NOT fall back to CF-Connecting-IP; it falls back directly to peerAddr.
 	req2 := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook", nil)
 	req2.RemoteAddr = "10.0.0.1:443"
 	req2.Header.Set("X-Forwarded-For", "203.0.113.5, [10.0.0.9], 10.0.0.2")
 	req2.Header.Set("CF-Connecting-IP", "198.51.100.77")
-	if got := h.ipResolver.ClientIP(req2); got != "198.51.100.77" {
-		t.Fatalf("clientIP with CF-Connecting-IP = %q, want 198.51.100.77", got)
+	if got := h.ipResolver.ClientIP(req2); got != "10.0.0.1" {
+		t.Fatalf("clientIP with malformed XFF and CF-Connecting-IP = %q, want 10.0.0.1 (peerAddr)", got)
+	}
+
+	// Whitespace-only XFF is treated as absent -> CF-Connecting-IP fallback applies.
+	req3 := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook", nil)
+	req3.RemoteAddr = "10.0.0.1:443"
+	req3.Header.Set("X-Forwarded-For", "   ")
+	req3.Header.Set("CF-Connecting-IP", "198.51.100.77")
+	if got := h.ipResolver.ClientIP(req3); got != "198.51.100.77" {
+		t.Fatalf("clientIP with empty XFF and CF-Connecting-IP = %q, want 198.51.100.77", got)
 	}
 }
 

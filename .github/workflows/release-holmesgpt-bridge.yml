@@ -10,6 +10,7 @@ on:
       - "libs/hostkit/httpx/**"
       - "libs/hostkit/ledger/**"
       - "libs/hostkit/logx/**"
+      - "libs/hostkit/timex/**"
       - "libs/hostkit/go.mod"
       - "libs/hostkit/go.sum"
       - ".moon/workspace.yml"
@@ -49,4 +50,4 @@ jobs:
       version: ${{ inputs.version || '' }}
       prerelease: ${{ inputs.prerelease || false }}
       uses_buildx: true
-      lib_paths: "libs/hostkit/envx/** libs/hostkit/fsx/** libs/hostkit/httpx/** libs/hostkit/ledger/** libs/hostkit/logx/** libs/hostkit/go.mod libs/hostkit/go.sum"
+      lib_paths: "libs/hostkit/envx/** libs/hostkit/fsx/** libs/hostkit/httpx/** libs/hostkit/ledger/** libs/hostkit/logx/** libs/hostkit/timex/** libs/hostkit/go.mod libs/hostkit/go.sum"

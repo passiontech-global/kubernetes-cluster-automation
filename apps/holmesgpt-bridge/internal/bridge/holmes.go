@@ -14,6 +14,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 const (
@@ -169,7 +170,7 @@ func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
 		b.mu.Unlock()
 		if !lastCall.IsZero() {
 			if wait := b.cfg.MinInvestigationInterval - b.now().Sub(lastCall); wait > 0 {
-				if err := sleepWithContext(ctx, wait); err != nil {
+				if err := timex.SleepContext(ctx, wait); err != nil {
 					b.rollbackDedup(job.DedupKeys, job.ReservedAt)
 					return
 				}

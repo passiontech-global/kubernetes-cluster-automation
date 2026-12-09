@@ -243,10 +243,14 @@ func resolveLibPath(p string, g WorkspaceGraph, koSet, dockerSet, vulnLibs, vuln
 		vulnLibs[libMod] = true
 	}
 
-	// Module-level files (go.mod, go.sum, or root-package files such as
+	// Module-level files (go.mod, go.sum, or root-package Go files such as
 	// libs/jinja/*.go) affect every app that imports any package from
-	// this library module.
-	isModuleLevel := fileRel == "go.mod" || fileRel == "go.sum" || !strings.Contains(fileRel, "/")
+	// this library module. Non-Go root files (e.g. moon.yml) do not.
+	hasSlashSub := strings.Contains(fileRel, "/")
+	isModuleLevel := fileRel == "go.mod" || fileRel == "go.sum" || (!hasSlashSub && strings.HasSuffix(fileRel, ".go"))
+	if !hasSlashSub && !isModuleLevel {
+		return
+	}
 	pkg, _, _ := strings.Cut(fileRel, "/")
 	pkgKey := libMod + "/" + pkg
 

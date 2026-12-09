@@ -676,3 +676,46 @@ func TestOpenDirectWriteCreatesOwnerOnlyBeforeChmod(t *testing.T) {
 		t.Fatalf("pDefault stat = (%v, %v), want 0o644", fi.Mode().Perm(), err)
 	}
 }
+
+func TestOpenDirectWriteRejectsFIFO(t *testing.T) {
+	resetBindMountMemoForTest(t)
+	dir := t.TempDir()
+	fifoPath := filepath.Join(dir, "pipe")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+
+	// 1. Reader-less FIFO must fail immediately (ENXIO) instead of blocking.
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := openDirectWrite(fifoPath)
+		done <- err
+	}()
+	err := <-done
+	if err == nil {
+		t.Fatal("expected openDirectWrite on reader-less FIFO to fail")
+	}
+
+	// 2. FIFO with an active reader must still be rejected as non-regular.
+	readerReady := make(chan struct{})
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		rf, rerr := os.OpenFile(fifoPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		if rerr == nil {
+			defer rf.Close()
+		}
+		close(readerReady)
+		// Keep reader fd open until test finishes check.
+		<-done
+	}()
+	<-readerReady
+	if f, _, rerr := openDirectWrite(fifoPath); rerr == nil {
+		_ = f.Close()
+		close(done)
+		<-readerDone
+		t.Fatal("expected openDirectWrite on open-reader FIFO to fail")
+	}
+	close(done)
+	<-readerDone
+}

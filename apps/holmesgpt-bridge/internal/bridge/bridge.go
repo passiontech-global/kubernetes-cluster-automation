@@ -5,7 +5,6 @@
 package bridge
 
 import (
-	"context"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 const (
@@ -50,7 +50,7 @@ type Bridge struct {
 	cfg      Config
 	client   *http.Client
 	tgClient *http.Client
-	now      func() time.Time
+	now      timex.Clock
 
 	mu               sync.Mutex
 	webhooksReceived map[[2]string]int64
@@ -72,7 +72,7 @@ type Bridge struct {
 }
 
 func parseBaseURL(raw string) *url.URL {
-	u, err := url.Parse(strings.TrimSpace(raw))
+	u, err := httpx.ParseHTTPBaseURL(raw)
 	if err != nil {
 		return nil
 	}
@@ -110,7 +110,7 @@ func New(cfg Config, client *http.Client) *Bridge {
 		cfg:                 cfg,
 		client:              holmesClient,
 		tgClient:            tgClient,
-		now:                 time.Now,
+		now:                 timex.SystemClock,
 		webhooksReceived:    map[[2]string]int64{},
 		investigations:      map[[2]string]int64{},
 		queue:               make(chan Job, cfg.QueueMaxSize),
@@ -121,18 +121,15 @@ func New(cfg Config, client *http.Client) *Bridge {
 	return b
 }
 
-func sleepWithContext(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return nil
+func leadingBacktickFence(trimmed string) int {
+	n := 0
+	for n < len(trimmed) && trimmed[n] == '`' {
+		n++
 	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
+	if n < 3 {
+		return 0
 	}
+	return n
 }
 
 func parseRetryAfterHeader(hdr http.Header, now time.Time) time.Duration {

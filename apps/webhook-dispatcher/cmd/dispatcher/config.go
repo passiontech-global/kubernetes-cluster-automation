@@ -148,9 +148,9 @@ func parseTrustedProxyCIDRs(raw string) ([]netip.Prefix, error) {
 // legacy/redaction configs (SafeBaseURL strips it from logs and from
 // CheckWebhook requests).
 func validateConcourseURL(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if _, err := httpx.ValidateHTTPURL(trimmed, httpx.WithRejectQueryOrFragment()); err != nil {
+	u, err := httpx.ParseHTTPBaseURL(raw, httpx.AllowUserinfo())
+	if err != nil {
 		return "", fmt.Errorf("CONCOURSE_URL invalid: %w", err)
 	}
-	return strings.TrimRight(trimmed, "/"), nil
+	return u.String(), nil
 }
