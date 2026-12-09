@@ -295,12 +295,11 @@ func truncateErrBody(raw []byte) string {
 }
 
 func parseHTTPURL(raw, fieldName string) (*url.URL, string, error) {
-	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
-	u, err := httpx.ValidateHTTPURL(trimmed)
+	u, err := httpx.ParseHTTPBaseURL(raw)
 	if err != nil {
 		return nil, "", fmt.Errorf("fenceprobe: invalid %s: %w", fieldName, err)
 	}
-	return u, trimmed, nil
+	return u, u.String(), nil
 }
 
 func appendUniqueNonEmpty(dst []string, vals ...string) []string {

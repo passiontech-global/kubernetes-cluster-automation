@@ -314,7 +314,7 @@ func (c *Collector) collectUserNS(ch chan<- prometheus.Metric) {
 // "TCP: inuse 25 orphan 0 tw 4 alloc 1200 mem 456"). Each gauge
 // emits only when its key parsed — a node missing a section keeps
 // that series absent rather than 0.
-func (c *Collector) collectSockstat(ch chan<- prometheus.Metric) {
+func (c *Collector) collectSockstat(ch chan<- prometheus.Metric, sctx scrapeCtx) {
 	// One 1-pass NETLINK_SOCK_DIAG census (state histogram + CLOSE_WAIT
 	// + the roadmap A6 per-tuple hot-spot) replaces the per-cycle
 	// /proc/net/tcp{,6} table scan AND the two-socket-per-family dump
@@ -324,7 +324,7 @@ func (c *Collector) collectSockstat(ch chan<- prometheus.Metric) {
 	// the sockstat file — it must emit (or stay absent) regardless of
 	// the file read, so it runs before the sockstat file's early
 	// return.
-	c.collectTCPCensus(ch)
+	c.collectTCPCensus(ch, sctx)
 	f, err := os.Open(c.cfg.SockstatFile)
 	if err != nil {
 		return

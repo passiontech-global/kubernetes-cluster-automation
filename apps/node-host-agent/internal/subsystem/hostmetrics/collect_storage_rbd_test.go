@@ -6,14 +6,12 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
-
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 func TestOrphanRBDMetricEndToEnd(t *testing.T) {
 	cfg, _ := fixture(t)
-	now := time.Unix(1_700_000_000, 0)
-	cfg.Clock = timex.NewCell(func() time.Time { return now })
+	fc, cell := newFakeClock(time.Unix(1_700_000_000, 0))
+	cfg.Clock = cell
 
 	rbdDir := filepath.Join(cfg.HostRoot, "sys", "bus", "rbd", "devices", "0")
 	if err := os.MkdirAll(rbdDir, 0o755); err != nil {
@@ -37,7 +35,7 @@ func TestOrphanRBDMetricEndToEnd(t *testing.T) {
 		t.Fatalf("t=0 orphan_rbd_devices=%v ok=%v want 0", v, ok)
 	}
 
-	now = now.Add(31 * time.Minute)
+	fc.Advance(31 * time.Minute)
 	l.refreshLatches(context.Background())
 
 	if v, ok := metricValue(t, c, "node_host_agent_orphan_rbd_devices", map[string]string{"node": "node-a"}); !ok || v != 1 {

@@ -20,7 +20,11 @@
 // prometheus.Collector path, so they never had a desc to register.
 package hostmetrics
 
-import "github.com/prometheus/client_golang/prometheus"
+import (
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
+)
 
 // scrapeCtx carries the probe results Collect computes once per
 // scrape and shares across domains — psiAvg60 (the same value the
@@ -41,6 +45,16 @@ type scrapeCtx struct {
 	fs map[string]fsProbe
 	// localpv holds per-PVC dir byte sums from the background/fresh walk.
 	localpv map[string]int64
+	// Background-refreshed 60s walk snapshots (offloaded from /metrics Collect).
+	procs          map[string]procScan
+	procsOK        bool
+	scopes         float64
+	scopesOK       bool
+	tcpCensus      netlinkx.TCPCensus
+	tcpCensusOK    bool
+	tcpCensusFresh bool
+	inotify        inotifySnapshotData
+	ebpf           ebpfSnapshotData
 }
 
 // SAPubHashHelp is the canonical # HELP text for node_k0s_sa_pub_fingerprint_hash,
@@ -230,7 +244,7 @@ var domainTable = []domainEntry{
 				"user.max_user_namespaces — userns creation ceiling."},
 		}},
 	{name: "sockstat",
-		emit: (*Collector).collectSockstat,
+		emitCtx: (*Collector).collectSockstat,
 		families: []descMeta{
 			{descSockTCPInuse, "node_host_agent_sockstat_tcp_inuse",
 				"sockstat TCP inuse — TCP sockets in use."},
@@ -262,7 +276,7 @@ var domainTable = []domainEntry{
 			{descFrontProxyCAHash, "node_k0s_front_proxy_ca_fingerprint_hash", FrontProxyCAHashHelp},
 		}},
 	{name: "inotify",
-		emit: (*Collector).collectInotify,
+		emitCtx: (*Collector).collectInotify,
 		families: []descMeta{
 			{descInotifyInst, "node_host_agent_inotify_instances_used_ratio",
 				"inotify fds in use / max_user_instances."},
@@ -270,7 +284,7 @@ var domainTable = []domainEntry{
 				"inotify watches in use / max_user_watches."},
 		}},
 	{name: "zombies",
-		emit: (*Collector).collectZombies,
+		emitCtx: (*Collector).collectZombies,
 		families: []descMeta{
 			{descZombies, "node_host_agent_processes_zombie_count",
 				"Processes in state Z under the host proc root."},
@@ -306,7 +320,7 @@ var domainTable = []domainEntry{
 				"/proc/vmstat pswpout — cumulative pages swapped out."},
 		}},
 	{name: "systemd-scopes",
-		emit: (*Collector).collectSystemdScopes,
+		emitCtx: (*Collector).collectSystemdScopes,
 		families: []descMeta{
 			{descSystemdScopes, "node_host_agent_systemd_scopes_count",
 				"cri-containerd-*.scope dirs under the kubepods cgroup slice."},
@@ -358,7 +372,7 @@ var domainTable = []domainEntry{
 				"Udp RcvbufErrors — UDP datagrams dropped on a full receive buffer."},
 		}},
 	{name: "daemon-fd",
-		emit: (*Collector).collectDaemonFD,
+		emitCtx: (*Collector).collectDaemonFD,
 		families: []descMeta{
 			{descDaemonFDRatio, "node_host_agent_daemon_fd_used_ratio",
 				"Open fds / RLIMIT_NOFILE(soft) of the worst-off matching process per daemon."},
@@ -382,7 +396,7 @@ var domainTable = []domainEntry{
 				"Used-block share of the probed mount (1 - Bavail/Blocks via statfs)."},
 		}},
 	{name: "ebpf",
-		emit: (*Collector).collectEBPF,
+		emitCtx: (*Collector).collectEBPF,
 		families: []descMeta{
 			{descEBPFProgs, "node_host_agent_ebpf_programs_count",
 				"Unique eBPF prog_id referenced by proc fdinfo plus bpffs pins."},

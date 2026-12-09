@@ -128,8 +128,9 @@ type Reporter struct {
 	spotProviderFound    bool
 	spotProvider         string
 	spotCoordUntil       time.Time
-	spotConditionChecked bool
-	spotConditionTrue    bool
+	spotObserved         bool
+	spotImminent         bool
+	spotNote             string
 }
 
 func (r *Reporter) hostBootID() string {
@@ -330,20 +331,24 @@ func (r *Reporter) Cycle(ctx context.Context) {
 			}
 		}
 	}
+	// Poll spot IMDS (strictly 2s-bounded and bare-metal no-op) BEFORE
+	// syncConditions so SpotTerminationPending folds into the same single
+	// Node GET + status PATCH pass.
+	r.pollSpotIMDS(ctx)
 	// One Node GET + at most one merged status PATCH per cycle —
-	// syncConditions covers the watchdog latch conditions AND the
-	// two NPD monitor conditions (the former split issued a
-	// GET+PATCH each). It runs FIRST, right after heartbeatInit:
-	// 2026-11-07 a Cycle wedged before ever reaching it (stuck in
-	// one of the monitor steps below on a call the CycleTimeout
-	// can't preempt) left every managed condition a frozen zombie —
-	// KubeletPLEGUnhealthy stayed True ~20min after the latch
-	// cleared until it was patched by hand. Latch→condition truth
-	// and heartbeat freshness are the critical path consumers like
+	// syncConditions covers the watchdog latch conditions, the two NPD
+	// monitor conditions, and SpotTerminationPending (the former split
+	// issued extra GET+PATCH round-trips). It runs right after
+	// heartbeatInit: 2026-11-07 a Cycle wedged before ever reaching it
+	// (stuck in one of the monitor steps below on a call the
+	// CycleTimeout can't preempt) left every managed condition a frozen
+	// zombie — KubeletPLEGUnhealthy stayed True ~20min after the latch
+	// cleared until it was patched by hand. Latch→condition truth and
+	// heartbeat freshness are the critical path consumers like
 	// node-hang-precordon rely on; the NPD monitor conditions
-	// (kernelDeadlock/readonlyFS) now ship the PREVIOUS cycle's
-	// computed state — one Interval of lag, an acceptable trade for
-	// a sync that a sick monitor can't starve.
+	// (kernelDeadlock/readonlyFS) now ship the PREVIOUS cycle's computed
+	// state — one Interval of lag, an acceptable trade for a sync that
+	// a sick monitor can't starve.
 	if err := r.syncConditions(ctx); err != nil {
 		logger().Error("nodereporter: condition sync failed",
 			"node", r.cfg.NodeName, "error", err)
@@ -373,7 +378,6 @@ func (r *Reporter) Cycle(ctx context.Context) {
 			"node", r.cfg.NodeName, "error", err)
 		ok = false
 	}
-	r.pollSpotIMDS(ctx)
 	result := "ok"
 	if !ok {
 		result = "error"

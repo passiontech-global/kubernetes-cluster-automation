@@ -18,11 +18,8 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 const (
@@ -110,11 +107,17 @@ func detectCloudVendorFromDMI(dmiDir string) string {
 
 func (r *Reporter) pollSpotIMDS(ctx context.Context) {
 	if !r.cfg.SpotIMDSEnabled {
+		r.spotObserved = false
+		r.spotImminent = false
+		r.spotNote = ""
 		return
 	}
 	provider := r.resolveSpotProvider()
 	if provider == "" {
 		// Bare-metal / unknown vendor: NEVER send outbound HTTP.
+		r.spotObserved = false
+		r.spotImminent = false
+		r.spotNote = ""
 		return
 	}
 
@@ -124,15 +127,12 @@ func (r *Reporter) pollSpotIMDS(ctx context.Context) {
 			"provider", provider, "error", err)
 		return
 	}
+	r.spotObserved = true
 	if !imminent {
 		r.spotTerminationGauge.Set(0)
 		r.spotCoordUntil = time.Time{}
-		if !r.spotConditionChecked || r.spotConditionTrue {
-			if r.clearSpotMaintenance(ctx) {
-				r.spotConditionChecked = true
-				r.spotConditionTrue = false
-			}
-		}
+		r.spotImminent = false
+		r.spotNote = ""
 		return
 	}
 
@@ -141,10 +141,8 @@ func (r *Reporter) pollSpotIMDS(ctx context.Context) {
 	if eerr := r.emitEvent(ctx, "SpotTerminationNotice", note, corev1.EventTypeWarning); eerr != nil {
 		logger().Warn("nodereporter: spot termination event emit failed", "error", eerr)
 	}
-	if r.stampSpotMaintenance(ctx, note) {
-		r.spotConditionChecked = true
-		r.spotConditionTrue = true
-	}
+	r.spotImminent = true
+	r.spotNote = note
 }
 
 func (r *Reporter) querySpotTermination(ctx context.Context, provider string) (imminent bool, detail string, err error) {
@@ -265,84 +263,6 @@ func (r *Reporter) queryAzureSpotIMDS(ctx context.Context, base string) (bool, s
 	return false, "", nil
 }
 
-// stampSpotMaintenance signals spot termination via the RBAC-permitted
-// nodes/status subresource (SpotTerminationPending=True) rather than
-// patching metadata.annotations (the agent ClusterRole grants
-// nodes/status patch and pods patch, never nodes metadata patch;
-// node-automation-controller's spot-termination-coord-guard observes the
-// condition and stamps AnnoClusterMaintenanceUntil).
-func (r *Reporter) stampSpotMaintenance(ctx context.Context, note string) bool {
-	now := r.cfg.Clock.Now()
-	if !r.spotCoordUntil.IsZero() && now.Before(r.spotCoordUntil) {
-		return true
-	}
-	transitionTime := metav1.NewTime(now)
-	if existing, gerr := r.cfg.Client.CoreV1().Nodes().Get(ctx, r.cfg.NodeName,
-		metav1.GetOptions{ResourceVersion: "0"}); gerr == nil {
-		for _, c := range existing.Status.Conditions {
-			if string(c.Type) == nodecond.SpotTerminationPending &&
-				c.Status == corev1.ConditionTrue &&
-				!c.LastTransitionTime.IsZero() {
-				transitionTime = c.LastTransitionTime
-				break
-			}
-		}
-	}
-	if !r.patchSpotCondition(ctx, corev1.ConditionTrue, "SpotTerminationNotice", note, now, transitionTime) {
-		return false
-	}
-	r.spotCoordUntil = now.Add(spotMaintenanceRefresh)
-	return true
-}
-
-// clearSpotMaintenance clears SpotTerminationPending back to False on
-// nodes/status when IMDS reports no active termination notice so a cancelled
-// preemption or surviving node never remains locked in maintenance.
-func (r *Reporter) clearSpotMaintenance(ctx context.Context) bool {
-	existing, gerr := r.cfg.Client.CoreV1().Nodes().Get(ctx, r.cfg.NodeName,
-		metav1.GetOptions{ResourceVersion: "0"})
-	if gerr != nil {
-		logger().Warn("nodereporter: spot termination status clear GET failed",
-			"node", r.cfg.NodeName, "error", gerr)
-		return false
-	}
-	var cur *corev1.NodeCondition
-	for i := range existing.Status.Conditions {
-		if string(existing.Status.Conditions[i].Type) == nodecond.SpotTerminationPending {
-			cur = &existing.Status.Conditions[i]
-			break
-		}
-	}
-	if cur == nil || cur.Status != corev1.ConditionTrue {
-		return true
-	}
-	now := r.cfg.Clock.Now()
-	// Status is transitioning True -> False, so LastTransitionTime advances to now.
-	return r.patchSpotCondition(ctx, corev1.ConditionFalse, "NoSpotTerminationNotice",
-		"no active spot/preemptible termination notice", now, metav1.NewTime(now))
-}
-
-func (r *Reporter) patchSpotCondition(ctx context.Context, status corev1.ConditionStatus, reason, note string, now time.Time, transitionTime metav1.Time) bool {
-	patch, err := json.Marshal(map[string]any{
-		"status": map[string]any{
-			"conditions": []map[string]any{{
-				"type":               nodecond.SpotTerminationPending,
-				"status":             string(status),
-				"reason":             reason,
-				"message":            note,
-				"lastHeartbeatTime":  now.UTC().Format(time.RFC3339),
-				"lastTransitionTime": transitionTime.UTC().Format(time.RFC3339),
-			}},
-		},
-	})
-	if err != nil {
-		return false
-	}
-	if _, err := r.cfg.Client.CoreV1().Nodes().Patch(ctx, r.cfg.NodeName,
-		types.StrategicMergePatchType, patch, metav1.PatchOptions{}, "status"); err != nil {
-		logger().Warn("nodereporter: spot termination status condition patch failed",
-			"node", r.cfg.NodeName, "error", err)
-		return false
-	}
-	return true
-}
+// SpotTerminationPending state is reconciled directly inside syncConditions
+// via Reporter.spotObserved / spotImminent / spotNote / spotCoordUntil so IMDS
+// transitions ride the single Node GET + status PATCH pass per cycle.

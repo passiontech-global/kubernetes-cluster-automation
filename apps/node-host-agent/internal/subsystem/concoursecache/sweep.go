@@ -323,59 +323,86 @@ func (p *Pruner) pruneSharedCacheRootWith(ctx context.Context, cfg Config, scRoo
 	if prRoot != nil {
 		defer func() { _ = prRoot.Close() }()
 	}
-	mainBytes, mainBuckets := p.prunePartitionBucketsRoot(ctx, scRoot, eff, doSlowScan, prErr == nil, log)
+	mainRes := p.prunePartitionBucketsRoot(ctx, scRoot, eff, doSlowScan, prErr == nil, nil, log)
 	if stepHeartbeat(ctx) {
 		return 0
 	}
 
-	var prBytes uint64
-	var prBuckets map[string]uint64
+	var prRes partitionPruneResult
 	if prErr == nil {
 		prLog := log.With("partition", "pr")
 		enforcePermsRootWith(cfg, prRoot, prLog)
-		prBytes, prBuckets = p.prunePartitionBucketsRoot(ctx, prRoot, prPartitionLimits(eff), doSlowScan, false, prLog)
+		prRes = p.prunePartitionBucketsRoot(ctx, prRoot, prPartitionLimits(eff), doSlowScan, false, nil, prLog)
 	}
 	if !doSlowScan || stepHeartbeat(ctx) {
 		return 0
 	}
 
-	total := mainBytes + prBytes
+	total := mainRes.total + prRes.total
 	// Global safety cap: even when nodefs < 75%, if total shared-cache
-	// exceeds GlobalHighMark (default 45 GiB), run a local DiskHigh pass
-	// targeting GlobalLowMark (default 35 GiB).
+	// exceeds GlobalHighMark (default 45 GiB), run at most ONE targeted
+	// safety trim pass reusing Pass 1's unwalked ("other") totals instead of
+	// re-walking shared-cache 3x.
 	if cfg.GlobalHighMark > 0 && int64(total) > cfg.GlobalHighMark && ctx.Err() == nil {
 		log.Warn("shared-cache exceeds global safety cap — running local DiskHigh pass",
 			"totalGiB", float64(total)/(1<<30),
 			"globalHighGiB", float64(cfg.GlobalHighMark)/(1<<30),
 			"globalLowGiB", float64(cfg.GlobalLowMark)/(1<<30))
 		crit := pressured && pct >= cfg.DiskCritPct
-		if !pressured {
-			highEff := applyPressureLimits(cfg, false)
-			mainBytes, mainBuckets = p.prunePartitionBucketsRoot(ctx, scRoot, highEff, true, prErr == nil, log)
-			if prErr == nil && !stepHeartbeat(ctx) {
-				prLog := log.With("partition", "pr")
-				prBytes, prBuckets = p.prunePartitionBucketsRoot(ctx, prRoot, prPartitionLimits(highEff), true, false, prLog)
-			}
-			total = mainBytes + prBytes
+		trimEff := applyPressureLimits(cfg, crit)
+		estTotal := estimatePartitionAfterCap(mainRes.buckets, trimEff)
+		if prErr == nil {
+			estTotal += estimatePartitionAfterCap(prRes.buckets, prPartitionLimits(trimEff))
 		}
-		if cfg.GlobalLowMark > 0 && int64(total) > cfg.GlobalLowMark && !stepHeartbeat(ctx) {
-			targetEff := scaleMarksForTarget(applyPressureLimits(cfg, crit), total, uint64(cfg.GlobalLowMark))
-			mainBytes, mainBuckets = p.prunePartitionBucketsRoot(ctx, scRoot, targetEff, true, prErr == nil, log)
-			if prErr == nil && !stepHeartbeat(ctx) {
-				prLog := log.With("partition", "pr")
-				prBytes, prBuckets = p.prunePartitionBucketsRoot(ctx, prRoot, prPartitionLimits(targetEff), true, false, prLog)
-			}
-			total = mainBytes + prBytes
+		if cfg.GlobalLowMark > 0 && int64(estTotal) > cfg.GlobalLowMark {
+			trimEff = scaleMarksForTarget(trimEff, estTotal, uint64(cfg.GlobalLowMark))
 		}
+		mainRes = p.prunePartitionBucketsRoot(ctx, scRoot, trimEff, true, prErr == nil, mainRes.unwalked, log)
+		if prErr == nil && !stepHeartbeat(ctx) {
+			prLog := log.With("partition", "pr")
+			prRes = p.prunePartitionBucketsRoot(ctx, prRoot, prPartitionLimits(trimEff), true, false, prRes.unwalked, prLog)
+		}
+		total = mainRes.total + prRes.total
 	}
 
 	if bucketTotals != nil {
-		for b, v := range mainBuckets {
+		for b, v := range mainRes.buckets {
 			bucketTotals[b] += v
 		}
-		for b, v := range prBuckets {
+		for b, v := range prRes.buckets {
 			bucketTotals[b] += v
 		}
 	}
 	return total
+}
+
+func estimatePartitionAfterCap(buckets map[string]uint64, lim Config) uint64 {
+	caps := map[string][2]int64{
+		"go-build":  {lim.GoBuildHighMark, lim.GoBuildLowMark},
+		"cas-pkgs":  {lim.CasPkgsHighMark, lim.CasPkgsLowMark},
+		"turbo":     {lim.TurboHighMark, lim.TurboLowMark},
+		"go":        {lim.GoPathHighMark, lim.GoPathLowMark},
+		"bun":       {lim.BunHighMark, lim.BunLowMark},
+		"node-deps": {lim.NodeDepsHighMark, lim.NodeDepsLowMark},
+		"mise":      {lim.MiseHighMark, lim.MiseLowMark},
+		"go-mod":    {lim.GoModHighMark, lim.GoModLowMark},
+	}
+	var est uint64
+	buildSum := buckets["build"] + buckets["build-app"]
+	if lim.BuildHighMark > 0 && lim.BuildLowMark >= 0 && int64(buildSum) > lim.BuildHighMark {
+		est += uint64(lim.BuildLowMark)
+	} else {
+		est += buildSum
+	}
+	for b, sz := range buckets {
+		if b == "build" || b == "build-app" {
+			continue
+		}
+		if pair, ok := caps[b]; ok && pair[0] > 0 && pair[1] >= 0 && int64(sz) > pair[0] {
+			est += uint64(pair[1])
+			continue
+		}
+		est += sz
+	}
+	return est
 }

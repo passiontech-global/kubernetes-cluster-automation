@@ -103,13 +103,12 @@ func procLimitsSoftFD(path string) (uint64, bool) {
 // the limits read. Several procs share a comm (postgres workers,
 // pgbouncer) — the max ratio is the exhaustion signal, so per-daemon
 // series report it rather than an arbitrary pid's value.
-func (c *Collector) collectDaemonFD(ch chan<- prometheus.Metric) {
-	procs, ok := c.procSnapshot()
-	if !ok {
+func (c *Collector) collectDaemonFD(ch chan<- prometheus.Metric, sc scrapeCtx) {
+	if !sc.procsOK {
 		return
 	}
 	worst := map[string]float64{}
-	for pid, ps := range procs {
+	for pid, ps := range sc.procs {
 		daemon := matchDaemon(ps.comm, ps.cmdline)
 		if daemon == "" || ps.fds < 0 {
 			continue

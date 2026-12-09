@@ -15,8 +15,16 @@ const (
 // defaultProbeClient omits http.Client.Timeout so caller-supplied timeouts
 // larger than defaultProbeTimeout are not silently clamped; Get enforces
 // defaultProbeTimeout via context when client == nil and timeout <= 0.
+// Redirects are restricted to the initial request's origin so custom headers
+// or query credentials passed via reqMutators are never replayed cross-origin.
 var defaultProbeClient = &http.Client{
 	Transport: PooledTransport(4, nil),
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) == 0 || via[0] == nil {
+			return errors.New("refusing redirect: invalid origin")
+		}
+		return SameOriginRedirectPolicy(via[0].URL)(req, via)
+	},
 }
 
 // Get issues a GET request to rawURL using client (defaulting to a

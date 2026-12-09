@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	json "encoding/json/v2"
 	"regexp"
 	"strings"
@@ -188,8 +189,9 @@ func (a *certDriftAuditor) auditReplicatedSecrets(ctx context.Context,
 	}
 
 	type srcFetch struct {
-		secret *corev1.Secret
-		err    error
+		secret    *corev1.Secret
+		crtSHA256 [32]byte
+		err       error
 	}
 	srcCache := map[string]srcFetch{}
 
@@ -204,6 +206,7 @@ func (a *certDriftAuditor) auditReplicatedSecrets(ctx context.Context,
 		// drift. A transient Get failure carries the last verdict forward.
 		var srcSecret *corev1.Secret
 		var src []byte
+		var srcSHA256 [32]byte
 		{
 			srcNS, srcName, refOK := splitNSName(d.source)
 			if !refOK {
@@ -215,6 +218,9 @@ func (a *certDriftAuditor) auditReplicatedSecrets(ctx context.Context,
 			res, cached := srcCache[cacheKey]
 			if !cached {
 				res.secret, res.err = a.cs.CoreV1().Secrets(srcNS).Get(ctx, srcName, metav1.GetOptions{})
+				if res.err == nil && res.secret != nil {
+					res.crtSHA256 = sha256.Sum256(res.secret.Data["tls.crt"])
+				}
 				srcCache[cacheKey] = res
 			}
 			switch {
@@ -230,6 +236,7 @@ func (a *certDriftAuditor) auditReplicatedSecrets(ctx context.Context,
 				}
 				srcSecret = res.secret
 				src = res.secret.Data["tls.crt"]
+				srcSHA256 = res.crtSHA256
 				if len(src) == 0 {
 					continue // source has no tls.crt — nothing to compare
 				}
@@ -247,7 +254,13 @@ func (a *certDriftAuditor) auditReplicatedSecrets(ctx context.Context,
 				continue
 			}
 		}
-		if bytes.Equal(d.dest, src) {
+		var inSync bool
+		if d.hasSHA256 {
+			inSync = d.destSHA256 == srcSHA256
+		} else {
+			inSync = bytes.Equal(d.dest, src)
+		}
+		if inSync {
 			a.replicationMismatch.Reset(replStreakKey(k))
 			if _, ok := a.seenReplication.Last()[k]; ok {
 				metrics.ReplicatedSecretDrift.

@@ -85,3 +85,28 @@ func TestLogScanWatermarkHelpers(t *testing.T) {
 		t.Fatalf("PruneLogScanAt left %d entries, want 0", len(m))
 	}
 }
+
+func TestLogHasHTTPStatus(t *testing.T) {
+	opts := HTTPStatusScanOpts{
+		NonHTTPNouns: []string{"record", "ms", "port"},
+		PrefixCues:   []string{"http", "status", "err="},
+		SuffixCues:   []string{"unauthorized", "rate limit"},
+	}
+	cases := []struct {
+		line string
+		code string
+		want bool
+	}{
+		{"http response status 401 from provider", "401", true},
+		{"429 rate limit exceeded", "429", true},
+		{"synced 429 records in 120ms", "429", false},
+		{"latency 403ms on port 4030", "403", false},
+		{"version 1.401.2", "401", false},
+		{"err=403", "403", true},
+	}
+	for _, tc := range cases {
+		if got := LogHasHTTPStatus(tc.line, tc.code, opts); got != tc.want {
+			t.Errorf("LogHasHTTPStatus(%q, %q) = %v, want %v", tc.line, tc.code, got, tc.want)
+		}
+	}
+}

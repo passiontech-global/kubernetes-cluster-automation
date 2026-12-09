@@ -13,10 +13,8 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
@@ -242,7 +240,6 @@ func fluxHRReadyStrings(obj *unstructured.Unstructured) (status, reason, message
 // its marshal cannot fail), so no grant is ever burned before the
 // API send and a failed patch keeps its spent grant (the
 // attempted-mutation rule).
-var errHRRetryPatchSuppressed = errors.New("helmrelease retry patch suppressed")
 
 func (p *fluxHRRetriesCheck) maybePatchHRRetry(ctx context.Context, log logr.Logger,
 	gvr schema.GroupVersionResource, hr *unstructured.Unstructured,
@@ -258,27 +255,7 @@ func (p *fluxHRRetriesCheck) maybePatchHRRetry(ctx context.Context, log logr.Log
 	}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameFluxHRRetries)
 	if err := heal.StampPersistedMulti(ctx, hr,
-		func(ctx context.Context, data []byte) error {
-			executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-				CS:     p.CS,
-				Obj:    hr,
-				Action: "helmrelease-retry-stamp",
-				Now:    now,
-				Policy: p.Policy,
-			}, func(pctx context.Context) error {
-				_, perr := p.Dyn.Resource(gvr).Namespace(hr.GetNamespace()).
-					Patch(pctx, hr.GetName(), types.MergePatchType, data,
-						metav1.PatchOptions{})
-				return perr
-			})
-			if err != nil {
-				return err
-			}
-			if !executed {
-				return errHRRetryPatchSuppressed
-			}
-			return nil
-		},
+		p.PersistedDynMergePatchFunc(CheckNameFluxHRRetries, gvr, hr, "helmrelease-retry-stamp", now),
 		// requestedAt asks for a reconcile, forceAt skips the
 		// artifact-cache freshness check (same pair the flux CLI
 		// `reconcile --with-source` writes), and resetAt clears the
@@ -289,7 +266,7 @@ func (p *fluxHRRetriesCheck) maybePatchHRRetry(ctx context.Context, log logr.Log
 		[]string{kube.AnnoFluxRequestedAt, kube.AnnoFluxForceAt,
 			kube.AnnoFluxResetAt},
 		&p.hrRetryHealed, ck, now); err != nil {
-		if errors.Is(err, errHRRetryPatchSuppressed) {
+		if errors.Is(err, probefw.ErrHealSuppressed) {
 			return
 		}
 		p.IncError(ctx)

@@ -421,3 +421,13 @@ func TestInstantQueryAllowsInvalidUTF8AndDuplicateNames(t *testing.T) {
 		}
 	})
 }
+
+func TestSumSamples(t *testing.T) {
+	if got := SumSamples(nil); got != 0 {
+		t.Fatalf("SumSamples(nil) = %v, want 0", got)
+	}
+	got := SumSamples([]Sample{{Value: 1.5}, {Value: 2.25}})
+	if got != 3.75 {
+		t.Fatalf("SumSamples = %v, want 3.75", got)
+	}
+}

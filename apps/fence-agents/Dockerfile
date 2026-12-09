@@ -15,6 +15,7 @@ COPY libs/hostkit/fenceprobe/ /src/libs/hostkit/fenceprobe/
 COPY libs/hostkit/fsx/ /src/libs/hostkit/fsx/
 COPY libs/hostkit/httpx/ /src/libs/hostkit/httpx/
 COPY libs/hostkit/logx/ /src/libs/hostkit/logx/
+COPY libs/hostkit/timex/ /src/libs/hostkit/timex/
 COPY apps/fence-agents/ /src/apps/fence-agents/
 ARG VERSION=dev
 ARG TARGETOS=linux

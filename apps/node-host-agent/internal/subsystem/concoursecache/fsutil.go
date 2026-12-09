@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -559,20 +560,198 @@ func removeTree(targetPath string) error {
 	return removeTreeRoot(parent, filepath.Base(targetPath))
 }
 
-func removeTreeRoot(parent *os.Root, rel string) error {
-	if err := parent.RemoveAll(rel); err == nil {
-		return nil
-	}
-	makeWritableDirsRoot(parent, rel)
-	return parent.RemoveAll(rel)
+type subtreeRemoveOpts struct {
+	parentDev        uint64
+	requireParentDev bool
+	allowChmod       bool
+	chmodOuterParent bool
+	freed            *atomic.Int64
+	yieldCount       *int
+	fstatatFn        func(*dirFDBatch, string) (unix.Stat_t, error)
 }
 
-// makeWritableDirs adds u+w to every DIRECTORY under root —
-// node-deps subdirs can be read-only (bun install chmod a-w), which
-// defeats rm -rf. WalkDir over *os.Root never descends into symlinked
-// dirs, and chmodDirWritableRootFD opens each dir via O_NOFOLLOW
-// relative to the pinned root so neither escaping nor intra-root
-// symlinks can ever be followed or chmodded.
+// removeSubtreeOneFS recursively removes rel under root on a single
+// filesystem (failing closed with errCrossDeviceMount whenever any stat
+// fails to match st_dev or encounters a cross-device mount boundary).
+func removeSubtreeOneFS(ctx context.Context, root *os.Root, rel string, opts subtreeRemoveOpts) error {
+	fi, err := root.Lstat(rel)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	expectedOuterDev := opts.parentDev
+	if opts.requireParentDev && expectedOuterDev == 0 {
+		return fmt.Errorf("%w: fstat parent for %s", errCrossDeviceMount, rel)
+	}
+	if expectedOuterDev != 0 {
+		if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Dev != expectedOuterDev {
+			return fmt.Errorf("%w: %s", errCrossDeviceMount, rel)
+		}
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		if uerr := unlinkRootNoFollow(root, rel, 0); uerr != nil && !errors.Is(uerr, fs.ErrNotExist) {
+			return uerr
+		}
+		if opts.freed != nil {
+			opts.freed.Add(int64(entryBlocks(fi)))
+		}
+		if opts.yieldCount != nil {
+			return yieldEvery(ctx, opts.yieldCount)
+		}
+		return nil
+	}
+
+	sub, err := openSubRootNoSymlink(root, rel)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	rootDev, devOK := rootDevID(sub)
+	if !devOK {
+		_ = sub.Close()
+		return fmt.Errorf("%w: fstat %s", errCrossDeviceMount, rel)
+	}
+	if expectedOuterDev != 0 && rootDev != expectedOuterDev {
+		_ = sub.Close()
+		return fmt.Errorf("%w: %s (dev=%d want=%d)", errCrossDeviceMount, rel, rootDev, expectedOuterDev)
+	}
+	fstatatFn := opts.fstatatFn
+	if fstatatFn == nil {
+		fstatatFn = func(b *dirFDBatch, p string) (unix.Stat_t, error) {
+			return b.fstatat(p)
+		}
+	}
+	batch := newDirFDBatch(sub, 64)
+	var dirs []string
+	var walkErr error
+	_ = fs.WalkDir(sub.FS(), ".", func(subRel string, d fs.DirEntry, werr error) error {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		if werr != nil {
+			if walkErr == nil {
+				walkErr = werr
+			}
+			if d != nil && d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() && d.Type()&fs.ModeSymlink == 0 {
+			if subRel != "." {
+				st, serr := fstatatFn(batch, subRel)
+				if serr != nil {
+					if walkErr == nil {
+						walkErr = fmt.Errorf("%w: fstatat %s/%s: %w", errCrossDeviceMount, rel, subRel, serr)
+					}
+					return fs.SkipDir
+				}
+				if st.Dev != rootDev {
+					if walkErr == nil {
+						walkErr = fmt.Errorf("%w: %s/%s (dev=%d want=%d)", errCrossDeviceMount, rel, subRel, st.Dev, rootDev)
+					}
+					return fs.SkipDir
+				}
+				dirs = append(dirs, subRel)
+			}
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			if errors.Is(ierr, fs.ErrNotExist) {
+				return nil
+			}
+			if walkErr == nil {
+				walkErr = ierr
+			}
+			return nil
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Dev != rootDev {
+			if walkErr == nil {
+				walkErr = fmt.Errorf("%w: %s/%s", errCrossDeviceMount, rel, subRel)
+			}
+			return nil
+		}
+		uerr := batch.unlink(subRel, 0)
+		if opts.allowChmod && isPermErr(uerr) {
+			batch.chmodDirWritable(path.Dir(subRel))
+			uerr = batch.unlink(subRel, 0)
+		}
+		if uerr == nil {
+			if opts.freed != nil {
+				opts.freed.Add(int64(entryBlocks(info)))
+			}
+		} else if !errors.Is(uerr, fs.ErrNotExist) && walkErr == nil {
+			walkErr = uerr
+		}
+		if opts.yieldCount != nil {
+			return yieldEvery(ctx, opts.yieldCount)
+		}
+		return nil
+	})
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if ctx.Err() != nil {
+			batch.close()
+			_ = sub.Close()
+			return ctx.Err()
+		}
+		rerr := batch.unlink(dirs[i], unix.AT_REMOVEDIR)
+		if opts.allowChmod && isPermErr(rerr) {
+			batch.chmodDirWritable(path.Dir(dirs[i]))
+			rerr = batch.unlink(dirs[i], unix.AT_REMOVEDIR)
+		}
+		if rerr != nil && !errors.Is(rerr, fs.ErrNotExist) && walkErr == nil {
+			walkErr = rerr
+		}
+	}
+	batch.close()
+	_ = sub.Close()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if walkErr != nil {
+		return walkErr
+	}
+	if opts.chmodOuterParent {
+		return removeEmptyDirAT(root, rel)
+	}
+	if rerr := unlinkRootNoFollow(root, rel, unix.AT_REMOVEDIR); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+		return rerr
+	}
+	return nil
+}
+
+func removeTreeRootWithStat(parent *os.Root, rel string, allowChmod bool, fstatatFn func(*dirFDBatch, string) (unix.Stat_t, error)) error {
+	parentDev, ok := rootDevID(parent)
+	if !ok {
+		return fmt.Errorf("%w: fstat parent for %s", errCrossDeviceMount, rel)
+	}
+	return removeSubtreeOneFS(context.Background(), parent, rel, subtreeRemoveOpts{
+		parentDev:        parentDev,
+		requireParentDev: true,
+		allowChmod:       allowChmod,
+		fstatatFn:        fstatatFn,
+	})
+}
+
+func removeTreeRootNoChmod(parent *os.Root, rel string) error {
+	return removeTreeRootWithStat(parent, rel, false, nil)
+}
+
+func removeTreeRoot(parent *os.Root, rel string) error {
+	return removeTreeRootWithStat(parent, rel, true, nil)
+}
+
+// makeWritableDirs adds u+w to every DIRECTORY under root on the same
+// filesystem — node-deps subdirs can be read-only (bun install chmod a-w),
+// which defeats rm. WalkDir over *os.Root never descends into symlinked
+// dirs, and chmodDirWritableRootFD checks st_dev and opens each dir via
+// O_NOFOLLOW relative to the pinned root so neither escaping/intra-root
+// symlinks nor cross-device mounts can ever be followed or chmodded.
 func makeWritableDirs(rootPath string) {
 	parent, err := openDirRootNoSymlink(filepath.Dir(rootPath))
 	if err != nil {
@@ -583,11 +762,26 @@ func makeWritableDirs(rootPath string) {
 }
 
 func makeWritableDirsRoot(parent *os.Root, rel string) {
+	parentDev, ok := rootDevID(parent)
+	if !ok {
+		return
+	}
+	fi, err := parent.Lstat(rel)
+	if err != nil {
+		return
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Dev != parentDev {
+		return
+	}
 	sub, err := openSubRootNoSymlink(parent, rel)
 	if err != nil {
 		return
 	}
 	defer func() { _ = sub.Close() }()
+	subDev, ok := rootDevID(sub)
+	if !ok || subDev != parentDev {
+		return
+	}
 	_ = fs.WalkDir(sub.FS(), ".", func(subRel string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil //nolint:nilerr // unreadable entries are skipped, never fatal
@@ -595,16 +789,33 @@ func makeWritableDirsRoot(parent *os.Root, rel string) {
 		if !d.IsDir() {
 			return nil
 		}
-		chmodDirWritableRootFD(sub, subRel)
+		if cerr := chmodDirWritableRootFDSameDev(sub, subRel, subDev); errors.Is(cerr, errCrossDeviceMount) {
+			return fs.SkipDir
+		}
 		return nil
 	})
 }
 
 // chmodDirWritableRootFD adds u+w to a directory WITHOUT re-resolving
 // the path or following any symlink (escaping or intra-root) via
-// concourse.WithNoFollowRootFD + unix.Fchmod.
+// concourse.WithNoFollowRootFD + unix.Fchmod, failing closed on any
+// cross-device boundary.
 func chmodDirWritableRootFD(root *os.Root, rel string) {
-	_ = concourse.WithNoFollowRootFD(root, rel, false, func(fd int, st *unix.Stat_t) error {
+	expectedDev, ok := rootDevID(root)
+	if !ok {
+		return
+	}
+	_ = chmodDirWritableRootFDSameDev(root, rel, expectedDev)
+}
+
+func chmodDirWritableRootFDSameDev(root *os.Root, rel string, expectedDev uint64) error {
+	if expectedDev == 0 {
+		return fmt.Errorf("%w: missing device id for %s", errCrossDeviceMount, rel)
+	}
+	return concourse.WithNoFollowRootFD(root, rel, false, func(fd int, st *unix.Stat_t) error {
+		if st.Dev != expectedDev {
+			return fmt.Errorf("%w: %s (dev=%d want=%d)", errCrossDeviceMount, rel, st.Dev, expectedDev)
+		}
 		return unix.Fchmod(fd, (st.Mode&0o7777)|0o200)
 	})
 }

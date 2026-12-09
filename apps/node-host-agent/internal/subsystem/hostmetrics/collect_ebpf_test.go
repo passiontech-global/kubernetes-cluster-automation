@@ -12,7 +12,6 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 func TestCollectEBPFCounts(t *testing.T) {
@@ -110,8 +109,8 @@ func TestEBPFPinsWalkedWithoutOpen(t *testing.T) {
 
 func TestEBPFScanCache(t *testing.T) {
 	cfg, _ := fixture(t)
-	now := time.Unix(1760000000, 0)
-	cfg.Clock = timex.NewCell(func() time.Time { return now })
+	fc, cell := newFakeClock(time.Unix(1760000000, 0))
+	cfg.Clock = cell
 	cfg.BpffsDir = filepath.Join(t.TempDir(), "nope")
 	c := New(cfg)
 	// First snapshot sweeps (empty proc → counts 0, scanned ok).
@@ -134,7 +133,7 @@ func TestEBPFScanCache(t *testing.T) {
 	if !at2.Equal(at1) {
 		t.Fatalf("cached snapshot stamp changed: %v -> %v", at1, at2)
 	}
-	now = now.Add(2 * defaultEBPFScanInterval)
+	fc.Advance(2 * defaultEBPFScanInterval)
 	progs, _, _, at3 := c.ebpfSnapshotAt()
 	if progs != 1 {
 		t.Fatalf("post-expiry progs=%d want 1", progs)
@@ -175,8 +174,8 @@ func TestScanBPFIDLinesJunk(t *testing.T) {
 
 func TestSharedFDCacheReuse(t *testing.T) {
 	cfg, _ := fixture(t)
-	now := time.Unix(1760001000, 0)
-	cfg.Clock = timex.NewCell(func() time.Time { return now })
+	fc, cell := newFakeClock(time.Unix(1760001000, 0))
+	cfg.Clock = cell
 	cfg.BpffsDir = filepath.Join(t.TempDir(), "nope")
 
 	// Seed an initial fd under ProcRoot and warm procfs.SharedFDCache directly
@@ -211,7 +210,7 @@ func TestSharedFDCacheReuse(t *testing.T) {
 	}
 
 	// Advance clock past TTL: fresh walk picks up PID 22's inotify + eBPF fds.
-	now = now.Add(2 * time.Minute)
+	fc.Advance(2 * time.Minute)
 	inst, watch, _, ok = c.inotifySnapshot()
 	if !ok || inst != 2 || watch != 14 {
 		t.Fatalf("post-TTL inotify: inst=%d watch=%d ok=%v want 2, 14, true", inst, watch, ok)
@@ -231,8 +230,8 @@ func TestEBPFPartialProcFD0000PreservesLatch(t *testing.T) {
 		t.Skip("chmod 0000 does not block root")
 	}
 	cfg, _ := fixture(t)
-	now := time.Unix(1760002000, 0)
-	cfg.Clock = timex.NewCell(func() time.Time { return now })
+	fc, cell := newFakeClock(time.Unix(1760002000, 0))
+	cfg.Clock = cell
 	cfg.EBPFProgsMax = 2
 	// Readable bpffs dir (0 pins): bpffsOK=true must NOT override snap.Partial=true.
 	bpf := filepath.Join(t.TempDir(), "bpf")
@@ -254,7 +253,7 @@ func TestEBPFPartialProcFD0000PreservesLatch(t *testing.T) {
 	c := New(cfg)
 	l := c.Latches()
 	for range 3 {
-		now = now.Add(2 * defaultEBPFScanInterval)
+		fc.Advance(2 * defaultEBPFScanInterval)
 		l.refreshLatches(context.Background())
 	}
 	latchPath := filepath.Join(cfg.WatchdogStateDir,
@@ -269,7 +268,7 @@ func TestEBPFPartialProcFD0000PreservesLatch(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(fdDir, 0o755) })
 
-	now = now.Add(2 * defaultEBPFScanInterval)
+	fc.Advance(2 * defaultEBPFScanInterval)
 	_, _, scanned, _ := c.ebpfSnapshotAt()
 	if scanned {
 		t.Fatal("ebpfSnapshotAt returned scanned=true on Partial /proc walk")
@@ -288,7 +287,7 @@ func TestEBPFPartialProcFD0000PreservesLatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = os.RemoveAll(filepath.Join(cfg.ProcRoot, "10"))
-	now = now.Add(2 * defaultEBPFScanInterval)
+	fc.Advance(2 * defaultEBPFScanInterval)
 	l.refreshLatches(context.Background())
 	if _, err := os.Stat(latchPath); !os.IsNotExist(err) {
 		t.Fatalf("LatchEBPFPressure did not exit after recovery: err=%v", err)
@@ -320,8 +319,8 @@ func TestVMallocInfoShared60sCache(t *testing.T) {
 	// cache across collectEBPF scrapes and kernelfail's EBPFJITSnapshot.
 	cfg, _ := fixture(t)
 	cfg.BpffsDir = filepath.Join(t.TempDir(), "no-bpffs")
-	now := time.Unix(1760000000, 0)
-	cfg.Clock = timex.NewCell(func() time.Time { return now })
+	fc, cell := newFakeClock(time.Unix(1760000000, 0))
+	cfg.Clock = cell
 	limitFile := filepath.Join(cfg.ProcRoot, "sys", "net", "core", "bpf_jit_limit")
 	vmallocFile := filepath.Join(cfg.ProcRoot, "vmallocinfo")
 	testutil.WriteFile(t, limitFile, "524288000\n")
@@ -335,14 +334,14 @@ func TestVMallocInfoShared60sCache(t *testing.T) {
 
 	// Mutate vmallocinfo within 60s window: cached value must be served without re-scanning.
 	testutil.WriteFile(t, vmallocFile, "0xffffffffc0001000-0xffffffffc0005000 32768 bpf_jit_alloc_exec+0x10/0x20\n")
-	now = now.Add(30 * time.Second)
+	fc.Advance(30 * time.Second)
 	alloc2, _, ok2, at2, err2 := c.ebpfJITUsage()
 	if !ok2 || err2 != nil || alloc2 != 16384 || !at2.Equal(at1) {
 		t.Fatalf("within 60s cache ebpfJITUsage=(%d,%v,%v,%v) want cached 16384 at %v", alloc2, ok2, at2, err2, at1)
 	}
 
 	// Past 60s EBPFScanInterval: cache refreshes and sees 32768.
-	now = now.Add(35 * time.Second)
+	fc.Advance(35 * time.Second)
 	alloc3, _, ok3, at3, err3 := c.ebpfJITUsage()
 	if !ok3 || err3 != nil || alloc3 != 32768 || !at3.After(at1) {
 		t.Fatalf("after 60s cache ebpfJITUsage=(%d,%v,%v,%v) want 32768 after %v", alloc3, ok3, at3, err3, at1)

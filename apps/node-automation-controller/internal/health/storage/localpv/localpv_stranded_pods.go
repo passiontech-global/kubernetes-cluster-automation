@@ -168,65 +168,7 @@ type strandedHeal struct {
 	reason string
 }
 
-// localPVNodeNames extracts the hostnames a PV's required
-// nodeAffinity pins it to — the local volume can only ever exist on
-// those nodes. Within a single NodeSelectorTerm, multiple hostname In
-// MatchExpressions are ANDed (intersected); across NodeSelectorTerms,
-// candidate hostnames are ORed (unioned). If any NodeSelectorTerm lacks
-// a hostname In constraint (e.g., zone-only affinity), we cannot safely
-// enumerate all candidate nodes by hostname, so return nil (fail closed).
-func localPVNodeNames(pv *corev1.PersistentVolume) []string {
-	na := pv.Spec.NodeAffinity
-	if na == nil || na.Required == nil || len(na.Required.NodeSelectorTerms) == 0 {
-		return nil
-	}
-	var out []string
-	seen := map[string]bool{}
-	for _, term := range na.Required.NodeSelectorTerms {
-		termPinned := false
-		var termOrder []string
-		var termNodes map[string]bool
-		for _, expr := range term.MatchExpressions {
-			if expr.Key != corev1.LabelHostname ||
-				expr.Operator != corev1.NodeSelectorOpIn ||
-				len(expr.Values) == 0 {
-				continue
-			}
-			exprSet := make(map[string]bool, len(expr.Values))
-			for _, v := range expr.Values {
-				exprSet[v] = true
-			}
-			if !termPinned {
-				termPinned = true
-				termNodes = exprSet
-				termOrder = make([]string, 0, len(expr.Values))
-				seenOrder := make(map[string]bool, len(expr.Values))
-				for _, v := range expr.Values {
-					if !seenOrder[v] {
-						seenOrder[v] = true
-						termOrder = append(termOrder, v)
-					}
-				}
-			} else {
-				for n := range termNodes {
-					if !exprSet[n] {
-						delete(termNodes, n)
-					}
-				}
-			}
-		}
-		if !termPinned {
-			return nil
-		}
-		for _, v := range termOrder {
-			if termNodes[v] && !seen[v] {
-				seen[v] = true
-				out = append(out, v)
-			}
-		}
-	}
-	return out
-}
+// localPVNodeNames was unified into kube.PVPinnedNodes; retained inline-free.
 
 // strandedNodeReason classifies a PV-pinned node that can never host
 // the pod again — "" when the node is fine (the pod pends for some
@@ -465,7 +407,7 @@ func scanStrandedPods(snap *localPVSnapshot, now time.Time,
 				pvc.Status.Phase == corev1.ClaimBound &&
 				pvc.Spec.VolumeName != "" {
 				if pv := snap.pvsByName[pvc.Spec.VolumeName]; pv != nil {
-					nodeNames := localPVNodeNames(pv)
+					nodeNames := kube.PVPinnedNodes(pv)
 					if len(nodeNames) == 0 {
 						continue
 					}

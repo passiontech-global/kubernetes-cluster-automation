@@ -139,6 +139,8 @@ type replicationMetricKey struct{ namespace, name, source string }
 type replicatedSecretRef struct {
 	namespace, name, source string
 	dest                    []byte
+	destSHA256              [32]byte
+	hasSHA256               bool
 	obj                     *corev1.Secret
 }
 
@@ -165,10 +167,12 @@ type webhookEntry struct {
 }
 
 type tlsSecretCacheEntry struct {
-	uid     types.UID
-	rv      string
-	meta    tlsSecretMeta
-	invalid bool
+	uid       types.UID
+	rv        string
+	meta      tlsSecretMeta
+	invalid   bool
+	crtSHA256 [32]byte
+	hasDigest bool
 }
 
 type certDriftAuditor struct {
@@ -281,11 +285,14 @@ type certDriftAuditor struct {
 	// back to direct ListAll/ListEach).
 	census *kube.SharedCensus
 
-	// tlsMetaCache memoizes parsed TLS Secret X.509 metadata keyed by
-	// namespace/name + (UID, ResourceVersion) so unchanged Secrets skip
-	// re-reading data (via ListPartialOrFallback when Meta is set) and skip
-	// re-parsing PEM/X.509 certificates every 15m sweep.
-	tlsMetaCache map[secretMetricKey]tlsSecretCacheEntry
+	// tlsMetaCache memoizes parsed TLS Secret X.509 metadata and tls.crt
+	// SHA-256 digests keyed by namespace/name + (UID, ResourceVersion) so
+	// unchanged Secrets skip re-reading data (via ListPartialOrFallback when
+	// Meta is set) and skip re-parsing PEM/X.509 certificates every 15m sweep.
+	// tlsMetaCacheWarmed records that the initial streamed kube.ListEach warmup
+	// succeeded so subsequent sweeps stay on the metadata-only path.
+	tlsMetaCache       map[secretMetricKey]tlsSecretCacheEntry
+	tlsMetaCacheWarmed bool
 }
 
 func (a *certDriftAuditor) cachedWebhookConfigs() (

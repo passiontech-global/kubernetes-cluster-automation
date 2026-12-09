@@ -75,8 +75,11 @@ type urlValidateConfig struct {
 	httpsOnly        bool
 }
 
-// URLOption configures ValidateHTTPURL.
+// URLOption configures ValidateHTTPURL and ParseHTTPBaseURL.
 type URLOption func(*urlValidateConfig)
+
+// URLOpt is an alias for URLOption.
+type URLOpt = URLOption
 
 // WithRejectPrivateIPs rejects literal private, loopback, link-local,
 // unspecified, multicast IPs and localhost hostnames to guard against SSRF.
@@ -94,7 +97,12 @@ func WithRejectUserinfo() URLOption {
 	return func(c *urlValidateConfig) { c.rejectUserinfo = true }
 }
 
-// WithHTTPSOnly restricts ValidateHTTPURL to the https scheme.
+// AllowUserinfo permits embedded username/password credentials in ParseHTTPBaseURL.
+func AllowUserinfo() URLOption {
+	return func(c *urlValidateConfig) { c.rejectUserinfo = false }
+}
+
+// WithHTTPSOnly restricts ValidateHTTPURL/ParseHTTPBaseURL to the https scheme.
 func WithHTTPSOnly() URLOption {
 	return func(c *urlValidateConfig) { c.httpsOnly = true }
 }
@@ -103,7 +111,26 @@ func WithHTTPSOnly() URLOption {
 // non-empty hostname and valid port (1..65535 when present), applying opts.
 // Returned errors never expose embedded URL credentials.
 func ValidateHTTPURL(raw string, opts ...URLOption) (*url.URL, error) {
-	var cfg urlValidateConfig
+	return validateHTTPURLWithConfig(raw, urlValidateConfig{}, opts...)
+}
+
+// ParseHTTPBaseURL validates raw as an http/https base URL (rejecting queries,
+// fragments, and embedded userinfo by default unless AllowUserinfo() is passed)
+// and strips trailing slashes from the path.
+func ParseHTTPBaseURL(raw string, opts ...URLOpt) (*url.URL, error) {
+	u, err := validateHTTPURLWithConfig(raw, urlValidateConfig{
+		rejectQueryFrag: true,
+		rejectUserinfo:  true,
+	}, opts...)
+	if err != nil {
+		return nil, err
+	}
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.RawPath = strings.TrimRight(u.RawPath, "/")
+	return u, nil
+}
+
+func validateHTTPURLWithConfig(raw string, cfg urlValidateConfig, opts ...URLOption) (*url.URL, error) {
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
@@ -173,6 +200,18 @@ func ParseHMACSHA256Header(header string) ([sha256.Size]byte, bool) {
 	return sig, err == nil && n == sha256.Size
 }
 
+// ParseSHA256Signature parses a "sha256=<64-hex>" signature header and returns
+// the decoded 32-byte digest slice.
+func ParseSHA256Signature(header string) ([]byte, bool) {
+	sig, ok := ParseHMACSHA256Header(header)
+	if !ok {
+		return nil, false
+	}
+	out := make([]byte, sha256.Size)
+	copy(out, sig[:])
+	return out, true
+}
+
 // HasHMACSHA256HeaderFormat reports whether header matches "sha256=<64-hex>".
 func HasHMACSHA256HeaderFormat(header string) bool {
 	_, ok := ParseHMACSHA256Header(header)
@@ -195,6 +234,11 @@ func VerifyHMACSHA256Header(secret, body []byte, header string) bool {
 	var digest [sha256.Size]byte
 	mac.Sum(digest[:0])
 	return hmac.Equal(expected[:], digest[:])
+}
+
+// VerifyHMACSHA256 is an alias for VerifyHMACSHA256Header.
+func VerifyHMACSHA256(secret, body []byte, header string) bool {
+	return VerifyHMACSHA256Header(secret, body, header)
 }
 
 // SplitHostPortIPv6Safe splits addr into host and port, handling hostnames,

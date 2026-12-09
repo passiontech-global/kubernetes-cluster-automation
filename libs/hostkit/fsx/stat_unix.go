@@ -86,8 +86,26 @@ func openDirectWriteWithRemove(path string, remove func(string) error) (*os.File
 		if !errors.Is(err, fs.ErrExist) {
 			return nil, false, err
 		}
-		f, err = os.OpenFile(path, os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
+		// Open with O_NONBLOCK so a FIFO target with no reader fails
+		// immediately (ENXIO) instead of blocking indefinitely, then verify
+		// via f.Stat() that the opened fd is a regular file (rejecting FIFOs
+		// that already have a reader or other non-regular targets).
+		f, err = os.OpenFile(path, os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
 		if err == nil {
+			fi, statErr := f.Stat()
+			if statErr != nil {
+				_ = f.Close()
+				return nil, false, statErr
+			}
+			if !fi.Mode().IsRegular() {
+				_ = f.Close()
+				return nil, false, fmt.Errorf("open direct write %s: target is not a regular file (mode %s)", path, fi.Mode())
+			}
+			if rc, rcErr := f.SyscallConn(); rcErr == nil {
+				_ = rc.Control(func(fd uintptr) {
+					_ = syscall.SetNonblock(int(fd), false)
+				})
+			}
 			return f, false, nil
 		}
 		if errors.Is(err, syscall.ELOOP) {

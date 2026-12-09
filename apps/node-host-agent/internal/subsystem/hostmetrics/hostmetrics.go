@@ -190,6 +190,7 @@ type Collector struct {
 	ebpf       ebpfJITCache                              // collect_ebpf.go — 60s singleflight /proc/vmallocinfo cache
 	proc       procScanCache                             // collect_procs_scan.go — shared /proc walk (daemon-fd + zombies)
 	scopes     scopesCache                               // collect_procs_cgroup.go — systemd scope-count TTL cache
+	tcp        tcpCensusCache                            // collect_tcp_tables.go — 60s TCP netlink census cache
 	k8s135     k8s135Cache                               // collect_k8s135_readiness.go — k8s 1.35 readiness cache
 	certs      certNotAfterCache                         // certcache.go — stat-key memoized X.509 notAfter (pki + nebula)
 	kubeletCfg procfs.PinnedFileCache[kubeletYAMLResult] // stat-key memoized kubelet config.yaml (posture + k8s135)
@@ -205,11 +206,16 @@ type Collector struct {
 	// fresh-enough snapshot is replayed instead of re-measuring
 	// the host. snapMu serializes Collect — concurrent scrapes
 	// must not run duplicate passes nor race the snapshot swap.
-	snapMu      sync.Mutex
-	snapAt      time.Time
-	snapMetrics []prometheus.Metric
-	fsCached    atomic.Pointer[fsProbeSnapshot]
-	lpvCached   atomic.Pointer[localpvSnapshot]
+	snapMu        sync.Mutex
+	snapAt        time.Time
+	snapMetrics   []prometheus.Metric
+	fsCached      atomic.Pointer[fsProbeSnapshot]
+	lpvCached     atomic.Pointer[localpvSnapshot]
+	procCached    atomic.Pointer[procScanSnapshot]
+	scopesCached  atomic.Pointer[scopesSnapshot]
+	tcpCached     atomic.Pointer[tcpCensusSnapshot]
+	inotifyCached atomic.Pointer[inotifySnapshotData]
+	ebpfCached    atomic.Pointer[ebpfSnapshotData]
 	// kf is the kernel deep-failure engine (kernelfail
 	// subpackage) — the kmsg tail session + the steal jiffie
 	// baseline live inside it. Owned by the Collector directly:
@@ -329,9 +335,19 @@ func (c *Collector) collect(ch chan<- prometheus.Metric, fresh bool) {
 	if fresh || c.cfg.collectCacheTTL < 0 {
 		sc.fs = c.refreshFSProbes()
 		sc.localpv = c.refreshLocalPV()
+		sc.procs, sc.procsOK = c.refreshProcSnapshot()
+		sc.scopes, sc.scopesOK = c.refreshSystemdScopes()
+		sc.tcpCensusFresh = true
+		sc.inotify = c.refreshInotifySnapshot()
+		sc.ebpf = c.refreshEBPFSnapshot()
 	} else {
 		sc.fs = c.cachedFSProbes()
 		sc.localpv = c.cachedLocalPV()
+		sc.procs, sc.procsOK = c.cachedProcSnapshot()
+		sc.scopes, sc.scopesOK = c.cachedSystemdScopes()
+		sc.tcpCensus, sc.tcpCensusOK = c.cachedTCPCensus()
+		sc.inotify = c.cachedInotifySnapshot()
+		sc.ebpf = c.cachedEBPFSnapshot()
 	}
 	for _, d := range domainTable {
 		d.run(c, ch, sc)

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 // Exit codes matching ClusterLabs fence-agents fencing.py.
@@ -459,11 +460,7 @@ func Run(ctx context.Context, spec AgentSpec, args []string, version string, std
 	}
 
 	if opts.Delay > 0 && (opts.Action == "off" || opts.Action == "reboot") {
-		t := time.NewTimer(opts.Delay)
-		select {
-		case <-t.C:
-		case <-ctx.Done():
-			t.Stop()
+		if err := timex.SleepContext(ctx, opts.Delay); err != nil {
 			return ExitError
 		}
 	}
@@ -529,12 +526,8 @@ func Run(ctx context.Context, spec AgentSpec, args []string, version string, std
 
 	waitAndPoll := func(target PowerState) error {
 		if opts.PowerWait > 0 {
-			t := time.NewTimer(opts.PowerWait)
-			select {
-			case <-t.C:
-			case <-ctx.Done():
-				t.Stop()
-				return ctx.Err()
+			if err := timex.SleepContext(ctx, opts.PowerWait); err != nil {
+				return err
 			}
 		}
 		if opts.PowerTimeout <= 0 {
@@ -572,12 +565,8 @@ func Run(ctx context.Context, spec AgentSpec, args []string, version string, std
 				return fmt.Errorf("timed out waiting for power %s (last=%s)", target, st)
 			}
 			sleepDur := min(time.Second, rem-pollGrace)
-			t := time.NewTimer(sleepDur)
-			select {
-			case <-t.C:
-			case <-ctx.Done():
-				t.Stop()
-				return ctx.Err()
+			if err := timex.SleepContext(ctx, sleepDur); err != nil {
+				return err
 			}
 		}
 	}

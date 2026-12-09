@@ -208,6 +208,8 @@ func yamlNodeAt(n *yaml3.Node, depth int, steps *int) (any, error) {
 			}
 			return n.Value, nil
 		case "!!bool":
+			// Strict YAML 1.2 Core Schema: only true/True/TRUE are true;
+			// YAML 1.1 scalars (yes/on) intentionally decode as false under !!bool.
 			return n.Value == "true" || n.Value == "True" || n.Value == "TRUE", nil
 		case "!!null":
 			// Every YAML null spelling (~, null, Null, NULL, empty)

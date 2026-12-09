@@ -497,21 +497,19 @@ func (p *observabilityPipelineCheck) reconcileVMAgentQueue(
 			ctrlKey += "/" + pod.Spec.NodeName
 		}
 		healKey := probefw.SelfHealKey(CheckNameObservabilityPipelineGuard, "vmagent-queue/"+ctrlKey)
-		proceed, unverifiable, evicted, refused, evictErr := p.EvictPodV(
-			ctx, log, &p.vmQueueHeals, healKey, obsVMAgentEvictCooldown, pod, now)
-		if unverifiable {
-			p.IncError(ctx)
-			continue
-		}
-		if !proceed || refused {
-			continue
-		}
-		if evictErr != nil {
-			p.IncError(ctx)
-			log.Error(evictErr, "vmagent persistentqueue pod eviction failed", "pod", key)
-			continue
-		}
-		if evicted {
+		outcome := p.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+			Check:             CheckNameObservabilityPipelineGuard,
+			HealKey:           healKey,
+			TargetKey:         ctrlKey,
+			Pod:               pod,
+			Heals:             &p.vmQueueHeals,
+			Cooldown:          obsVMAgentEvictCooldown,
+			Now:               now,
+			Scope:             probefw.ScopeForPodOwner(pod),
+			AllowUnowned:      true,
+			SkipDefaultMetric: true,
+		})
+		if outcome == probefw.EvictApplied {
 			obsVMAgentQueueEvictionsTotal.WithLabelValues(pod.Namespace, vmAgentWorkloadName(pod)).Inc()
 			_ = k8sevents.EmitWarningEvent(ctx, p.CS, k8sevents.WarningEvent{
 				Name:      k8sevents.TruncatedEventName("vmagent-queue-evict."+pod.Name, key, now),

@@ -74,6 +74,9 @@ func (r *ClientIPResolver) ClientIP(req *http.Request) string {
 		if ip, ok := r.clientIPFromXFF(xff); ok {
 			return ip.String()
 		}
+		// Malformed X-Forwarded-For must fail back to peerAddr rather than
+		// trusting CF-Connecting-IP (non-Cloudflare proxies do not strip it).
+		return peerAddr.String()
 	}
 	if cf := strings.TrimSpace(req.Header.Get("CF-Connecting-IP")); cf != "" {
 		if addr, ok := parseClientAddr(cf); ok {
@@ -86,9 +89,8 @@ func (r *ClientIPResolver) ClientIP(req *http.Request) string {
 // clientIPFromXFF walks X-Forwarded-For hops right-to-left without
 // allocating a hop slice, stripping trusted proxy hops until the first
 // untrusted client IP is reached. An invalid or empty segment fails
-// closed (returns false) so the caller falls back to
-// CF-Connecting-IP/peerAddr instead of bucketing traffic onto a
-// trusted proxy IP.
+// closed (returns false) so the caller falls back to peerAddr instead
+// of bucketing traffic onto a trusted proxy IP.
 func (r *ClientIPResolver) clientIPFromXFF(values []string) (netip.Addr, bool) {
 	var lastTrusted netip.Addr
 	haveTrusted := false

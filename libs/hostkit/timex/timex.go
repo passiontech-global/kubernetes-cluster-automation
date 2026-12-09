@@ -69,3 +69,8 @@ func Sleep(ctx context.Context, d time.Duration) error {
 		return nil
 	}
 }
+
+// SleepContext is an alias for Sleep, sleeping for d or until ctx is cancelled.
+func SleepContext(ctx context.Context, d time.Duration) error {
+	return Sleep(ctx, d)
+}

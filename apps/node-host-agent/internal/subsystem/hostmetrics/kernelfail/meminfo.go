@@ -3,10 +3,9 @@
 package kernelfail
 
 import (
-	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 )
 
 type meminfoSample struct {
@@ -22,42 +21,27 @@ type meminfoSample struct {
 	hasHWCorrupted      bool
 }
 
-func parseMeminfoData(data []byte) meminfoSample {
-	var s meminfoSample
-	for line := range strings.SplitSeq(string(data), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 2 {
-			continue
-		}
-		v, err := strconv.ParseUint(f[1], 10, 64)
-		if err != nil {
-			continue
-		}
-		switch f[0] {
-		case "MemTotal:":
-			s.memTotalKB, s.hasMemTotal = v, true
-		case "MemAvailable:":
-			s.memAvailableKB, s.hasMemAvailable = v, true
-		case "SwapTotal:":
-			s.swapTotalKB, s.hasSwapTotal = v, true
-		case "SwapFree:":
-			s.swapFreeKB, s.hasSwapFree = v, true
-		case "HardwareCorrupted:":
-			s.hardwareCorruptedKB, s.hasHWCorrupted = v, true
-		}
+func fromProcfsMeminfo(m procfs.Meminfo) meminfoSample {
+	return meminfoSample{
+		memTotalKB:          m.MemTotalKB,
+		hasMemTotal:         m.HasMemTotal,
+		memAvailableKB:      m.MemAvailableKB,
+		hasMemAvailable:     m.HasMemAvailable,
+		swapTotalKB:         m.SwapTotalKB,
+		hasSwapTotal:        m.HasSwapTotal,
+		swapFreeKB:          m.SwapFreeKB,
+		hasSwapFree:         m.HasSwapFree,
+		hardwareCorruptedKB: m.HardwareCorruptedKB,
+		hasHWCorrupted:      m.HasHWCorrupted,
 	}
-	return s
 }
 
 func readMeminfoFile(path string) meminfoSample {
-	if path == "" {
-		return meminfoSample{}
-	}
-	data, err := os.ReadFile(path)
+	m, err := procfs.ReadMeminfo(path)
 	if err != nil {
 		return meminfoSample{}
 	}
-	return parseMeminfoData(data)
+	return fromProcfsMeminfo(m)
 }
 
 func (r *Runner) readProcMeminfo() meminfoSample {

@@ -1689,7 +1689,7 @@ func TestCollectTLSSecretMetaUIDRVCache(t *testing.T) {
 	)
 	a := &certDriftAuditor{cs: cs, meta: meta, queue: "cert-drift-auditor"}
 
-	// 1. Cold cache: metadata list + 1 GET per unseen secret; caches serial 1001 ("3e9").
+	// 1. Cold cache: single streamed kube.ListEach warmup (0 per-secret GETs); caches serial 1001 ("3e9").
 	got1, err := a.collectTLSSecretMeta(ctx)
 	if err != nil {
 		t.Fatalf("collect 1: %v", err)
@@ -1697,8 +1697,8 @@ func TestCollectTLSSecretMetaUIDRVCache(t *testing.T) {
 	if len(got1) != 1 || got1[secretMetricKey{"apps", "sec-a"}].serialHex != "3e9" {
 		t.Fatalf("collect 1 = %+v", got1)
 	}
-	if getCalls != 2 {
-		t.Fatalf("cold getCalls = %d, want 2 (1 TLS + 1 opaque)", getCalls)
+	if getCalls != 0 {
+		t.Fatalf("cold warmup getCalls = %d, want 0 (streamed ListEach warmup)", getCalls)
 	}
 
 	// 2. Unchanged (UID, RV): 0 GETs and returns cached metadata even if backing Secret bytes mutate without RV bump.

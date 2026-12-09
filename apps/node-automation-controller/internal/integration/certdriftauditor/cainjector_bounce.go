@@ -39,7 +39,7 @@ func (a *certDriftAuditor) maybeBounceCAInjector(ctx context.Context, drifted ma
 
 	if confirmed < caInjectorMinDriftCount {
 		if len(drifted) == 0 && a.queue != "" {
-			heal.RecordTargetHealthy(a.queue, caInjectorTargetKey)
+			heal.ResolvePolicy(ctx, nil).RecordTargetHealthy(a.queue, caInjectorTargetKey)
 		}
 		return
 	}

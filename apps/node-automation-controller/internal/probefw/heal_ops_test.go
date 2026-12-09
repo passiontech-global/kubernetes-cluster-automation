@@ -514,3 +514,118 @@ func TestEvictPodHealOutcomesAndRefunds(t *testing.T) {
 		}
 	})
 }
+
+func TestDeletePodHealOutcome(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+
+	t.Run("self-heal disabled on OwnerObj returns DeleteSelfHealDisabled without spending budget", func(t *testing.T) {
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(1, time.Hour)
+		owner := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+			Namespace:   "apps",
+			Name:        "owner",
+			Annotations: map[string]string{kube.AnnoSelfHeal: "disabled"},
+		}}
+		p := ownedPod("apps", "web-owner-off", "u-owner-off", true, false)
+		d := safePodDeleteDeps(fake.NewSimpleClientset(&p))
+		d.Policy = pol
+		if out := d.DeletePodHealOutcome(t.Context(), logr.Discard(), PodHealOpts{
+			Check: "del-check", Pod: &p, OwnerObj: owner, Cooldown: time.Hour, Now: now,
+		}); out != DeleteSelfHealDisabled {
+			t.Fatalf("DeletePodHealOutcome(owner self-heal=disabled) = %v, want DeleteSelfHealDisabled", out)
+		}
+		if proceed, _ := d.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "k", Now: now}); !proceed {
+			t.Fatal("budget grant must not be spent when OwnerObj self-heal=disabled")
+		}
+	})
+
+	t.Run("self-heal disabled on Pod returns DeleteSelfHealDisabled without spending budget", func(t *testing.T) {
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(1, time.Hour)
+		p := ownedPod("apps", "web-pod-off", "u-pod-off", true, false)
+		p.Annotations = map[string]string{kube.AnnoSelfHeal: "disabled"}
+		d := safePodDeleteDeps(fake.NewSimpleClientset(&p))
+		d.Policy = pol
+		if out := d.DeletePodHealOutcome(t.Context(), logr.Discard(), PodHealOpts{
+			Check: "del-check", Pod: &p, Cooldown: time.Hour, Now: now,
+		}); out != DeleteSelfHealDisabled {
+			t.Fatalf("DeletePodHealOutcome(pod self-heal=disabled) = %v, want DeleteSelfHealDisabled", out)
+		}
+		if proceed, _ := d.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "k", Now: now}); !proceed {
+			t.Fatal("budget grant must not be spent when Pod self-heal=disabled")
+		}
+	})
+
+	t.Run("dry-run returns DeleteDryRun and refunds budget and target breaker", func(t *testing.T) {
+		pol := heal.NewPolicy()
+		pol.ConfigureDryRun(false, map[string]bool{"del-check": true})
+		pol.ConfigureBudget(1, time.Hour)
+		pol.ConfigureTargetBreaker(1, time.Hour)
+		p := ownedPod("apps", "web-dry", "u-del-dry", true, false)
+		d := safePodDeleteDeps(fake.NewSimpleClientset(&p))
+		d.Policy = pol
+		if out := d.DeletePodHealOutcome(t.Context(), logr.Discard(), PodHealOpts{
+			Check: "del-check", Pod: &p, Cooldown: time.Hour, Now: now, UseTargetBreaker: true,
+		}); out != DeleteDryRun {
+			t.Fatalf("DeletePodHealOutcome dry-run = %v, want DeleteDryRun", out)
+		}
+		if ok, reason := pol.TryAcquireTarget("del-check", kube.PodControllerKey(&p), now); !ok {
+			t.Fatalf("target breaker not refunded on dry-run: %s", reason)
+		}
+		if proceed, _ := d.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "k", Now: now}); !proceed {
+			t.Fatal("budget grant not refunded on dry-run")
+		}
+	})
+
+	t.Run("open target circuit returns DeleteTargetCircuitOpen and refunds budget", func(t *testing.T) {
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(1, time.Hour)
+		pol.ConfigureTargetBreaker(1, time.Hour)
+		p := ownedPod("apps", "web-cb", "u-del-cb", true, false)
+		targetKey := kube.PodControllerKey(&p)
+		if ok, _ := pol.TryAcquireTarget("del-check", targetKey, now); !ok {
+			t.Fatal("expected initial target breaker acquisition to succeed")
+		}
+		d := safePodDeleteDeps(fake.NewSimpleClientset(&p))
+		d.Policy = pol
+		if out := d.DeletePodHealOutcome(t.Context(), logr.Discard(), PodHealOpts{
+			Check: "del-check", Pod: &p, TargetKey: targetKey, Cooldown: time.Hour, Now: now, UseTargetBreaker: true,
+		}); out != DeleteTargetCircuitOpen {
+			t.Fatalf("DeletePodHealOutcome open circuit = %v, want DeleteTargetCircuitOpen", out)
+		}
+		if proceed, _ := d.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "k", Now: now}); !proceed {
+			t.Fatal("budget grant not refunded when target circuit is open")
+		}
+	})
+
+	t.Run("403 forbidden honors RefundOnForbidden", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			refund     bool
+			wantBudget bool
+		}{
+			{name: "without refund", refund: false, wantBudget: false},
+			{name: "with refund", refund: true, wantBudget: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				pol := heal.NewPolicy()
+				pol.ConfigureBudget(1, time.Hour)
+				p := ownedPod("apps", "web-403", "u-del-403", true, false)
+				cs := fake.NewSimpleClientset(&p)
+				cs.PrependReactor("delete", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+					return true, nil, apierrors.NewForbidden(corev1.Resource("pods"), p.Name, errors.New("denied"))
+				})
+				d := safePodDeleteDeps(cs)
+				d.Policy = pol
+				if out := d.DeletePodHealOutcome(t.Context(), logr.Discard(), PodHealOpts{
+					Check: "del-check", Pod: &p, Cooldown: time.Hour, Now: now, RefundOnForbidden: tc.refund,
+				}); out != DeleteForbidden {
+					t.Fatalf("DeletePodHealOutcome 403 = %v, want DeleteForbidden", out)
+				}
+				if got, _ := d.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "k", Now: now}); got != tc.wantBudget {
+					t.Fatalf("post-403 HealAllowed = %v, want %v", got, tc.wantBudget)
+				}
+			})
+		}
+	})
+}

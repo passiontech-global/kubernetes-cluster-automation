@@ -48,7 +48,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -325,40 +324,22 @@ func (p *stsRolloutUnstickCheck) maybeHealPod(ctx context.Context,
 		// enforces the same bound across sweeps.
 	}
 	healKey := probefw.SelfHealKey(CheckNameStatefulSetRolloutUnstick, stsKey)
-	proceed, unverifiable := deps.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Obj: sts, Heals: &deps.Heals, Key: healKey, Cooldown: stsUnstickHealCooldown, Now: now})
-	switch {
-	case unverifiable:
-		// Tolerated sub-failure: the sweep continues and the run
-		// does not fail — IncError keeps the queue-health metric
-		// honest about the unverifiable gate.
-		deps.IncError(ctx)
-		return
-	case !proceed:
-		return
-	}
-	deleted, err := heal.DeletePod(ctx, deps.CS, &deps.Heals, healKey, pod, now)
-	if err != nil {
-		if apierrors.IsForbidden(err) {
-			deps.RefundGrant(ctx, now)
-			log.V(1).Info("statefulset unstick pod delete forbidden (403) — deferred",
-				"statefulset", stsKey, "pod", pod.Namespace+"/"+pod.Name)
-			return
-		}
-		deps.IncError(ctx)
-		log.Error(err, "statefulset unstick pod delete failed",
+	if deps.DeletePodHealOutcome(ctx, log, probefw.PodHealOpts{
+		Check:             CheckNameStatefulSetRolloutUnstick,
+		HealKey:           healKey,
+		TargetKey:         stsKey,
+		Pod:               pod,
+		OwnerObj:          sts,
+		Cooldown:          stsUnstickHealCooldown,
+		Now:               now,
+		Scope:             heal.ScopeClusterWideOnly,
+		SkipDefaultMetric: true,
+		RefundOnForbidden: true,
+	}) == probefw.DeleteApplied {
+		healed[stsKey] = true
+		sc.Report.Find("healed: deleted wedged pod " + pod.Namespace + "/" +
+			pod.Name + " on " + stsKey)
+		log.Info("ACTION: deleted wedged StatefulSet pod to unstick rollout",
 			"statefulset", stsKey, "pod", pod.Namespace+"/"+pod.Name)
-		return
 	}
-	if !deleted {
-		// Clean deferral (L1 hold, quorum reservation, 404/409) — no
-		// mutation executed; hand the grant back exactly once.
-		deps.RefundGrant(ctx, now)
-		return
-	}
-	deps.Census.MarkPodDeleted(pod.UID)
-	healed[stsKey] = true
-	sc.Report.Find("healed: deleted wedged pod " + pod.Namespace + "/" +
-		pod.Name + " on " + stsKey)
-	log.Info("ACTION: deleted wedged StatefulSet pod to unstick rollout",
-		"statefulset", stsKey, "pod", pod.Namespace+"/"+pod.Name)
 }

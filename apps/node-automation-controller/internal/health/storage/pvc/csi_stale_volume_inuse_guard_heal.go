@@ -11,10 +11,8 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -57,48 +55,28 @@ func (c *csiStaleVolumeInUseGuardCheck) maybeBounceCSINodePlugins(
 		}
 
 		ck := probefw.SelfHealKey(CheckNameCSIStaleVolumeInUseGuard, targetKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeNode, NodeName: f.node.Name, Heals: &c.Heals, Key: ck, Cooldown: csiStaleVolumeHealCooldown, Now: now})
-		switch {
-		case unverifiable:
-			c.IncError(ctx)
+		outcome := c.DeletePodHealOutcome(ctx, log, probefw.PodHealOpts{
+			Check:             CheckNameCSIStaleVolumeInUseGuard,
+			HealKey:           ck,
+			TargetKey:         targetKey,
+			Pod:               csiPod,
+			Cooldown:          csiStaleVolumeHealCooldown,
+			Now:               now,
+			Scope:             heal.ScopeNode,
+			UseTargetBreaker:  true,
+			RefundOnForbidden: true,
+		})
+		if outcome == probefw.DeleteUnverifiable {
 			return
-		case !proceed:
+		}
+		if outcome != probefw.DeleteApplied {
 			continue
 		}
-
-		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameCSIStaleVolumeInUseGuard, targetKey, now); !allowed {
-			c.RefundGrant(ctx, now)
-			log.Info("DEFER: CSI stale-volume target circuit open — pod bounce skipped",
-				"target", targetKey, "reason", reason)
-			continue
-		}
-
-		deleted, err := heal.DeletePod(ctx, c.CS, &c.Heals, ck, csiPod, now)
-		if err != nil {
-			if apierrors.IsForbidden(err) {
-				c.RefundTarget(ctx, CheckNameCSIStaleVolumeInUseGuard, targetKey, now)
-				c.RefundGrant(ctx, now)
-				log.V(1).Info("WARN: CSI node-plugin pod delete forbidden",
-					"pod", csiPod.Namespace+"/"+csiPod.Name, "error", err)
-				continue
-			}
-			c.IncError(ctx)
-			log.Error(err, "CSI node-plugin pod delete failed",
-				"pod", csiPod.Namespace+"/"+csiPod.Name, "node", f.node.Name, "driver", f.driver)
-			continue
-		}
-		if !deleted {
-			c.RefundTarget(ctx, CheckNameCSIStaleVolumeInUseGuard, targetKey, now)
-			c.RefundGrant(ctx, now)
-			continue
-		}
-		c.Census.MarkPodDeleted(csiPod.UID)
 
 		if c.healedTargets == nil {
 			c.healedTargets = map[string]bool{}
 		}
 		c.healedTargets[targetKey] = true
-		metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameCSIStaleVolumeInUseGuard).Inc()
 		healed++
 		log.Info("ACTION: bounced CSI node-plugin pod for stale volume in-use",
 			"pod", csiPod.Namespace+"/"+csiPod.Name,

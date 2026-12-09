@@ -59,13 +59,12 @@ var (
 // shared procSnapshot (collect_procs_scan.go), so the daemon-fd
 // collector and this one cost ONE /proc walk per scan interval.
 // Emits only when the proc root scans.
-func (c *Collector) collectZombies(ch chan<- prometheus.Metric) {
-	procs, ok := c.procSnapshot()
-	if !ok {
+func (c *Collector) collectZombies(ch chan<- prometheus.Metric, sc scrapeCtx) {
+	if !sc.procsOK {
 		return
 	}
 	var n, dstate float64
-	for _, ps := range procs {
+	for _, ps := range sc.procs {
 		switch ps.state {
 		case 'Z':
 			n++
@@ -247,14 +246,32 @@ func walkSystemdScopes(root string) (float64, bool) {
 // root exists; the walk is TTL-cached (scopesCache) so a leak
 // doesn't pay a full dir walk every 15s scrape. Per-pid cgroup
 // reads stay live — only the scope LIST is cached.
-func (c *Collector) collectSystemdScopes(ch chan<- prometheus.Metric) {
+type scopesSnapshot struct {
+	count float64
+	ok    bool
+}
+
+func (c *Collector) refreshSystemdScopes() (float64, bool) {
 	root := filepath.Join(c.cfg.CgroupRoot, "kubepods.slice")
 	n, ok := c.scopes.get(c.cfg.Clock.Now(), root)
-	if !ok {
+	c.scopesCached.Store(&scopesSnapshot{count: n, ok: ok})
+	return n, ok
+}
+
+func (c *Collector) cachedSystemdScopes() (float64, bool) {
+	snap := c.scopesCached.Load()
+	if snap == nil {
+		return 0, false
+	}
+	return snap.count, snap.ok
+}
+
+func (c *Collector) collectSystemdScopes(ch chan<- prometheus.Metric, sc scrapeCtx) {
+	if !sc.scopesOK {
 		return
 	}
 	ch <- prometheus.MustNewConstMetric(descSystemdScopes,
-		prometheus.GaugeValue, n, c.cfg.NodeName)
+		prometheus.GaugeValue, sc.scopes, c.cfg.NodeName)
 }
 
 // collectCgroupMemEvents reads memory.events of the configured

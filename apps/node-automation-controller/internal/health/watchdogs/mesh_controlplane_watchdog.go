@@ -17,7 +17,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -319,28 +318,18 @@ func (p *meshControlPlaneCheck) healNamedPod(ctx context.Context, log logr.Logge
 		return
 	}
 	p.gateEvals++
-	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: component, Cooldown: cooldown, Now: now})
-	if unverifiable {
-		p.IncError(ctx)
-		return
-	}
-	if !proceed {
-		return
-	}
-	deleted, err := heal.DeletePod(ctx, p.CS, &p.Heals, component, pod, now)
-	if err != nil {
-		p.IncError(ctx)
-		log.Error(err, "control-plane pod delete failed", "pod", key)
-		return
-	}
-	if !deleted {
-		p.RefundGrant(ctx, now)
-		log.Info("DEFER: workload disruption already reserved this sweep",
+	if p.DeletePodHealOutcome(ctx, log, probefw.PodHealOpts{
+		Check:             CheckNameMeshWatchdog,
+		HealKey:           component,
+		TargetKey:         component,
+		Pod:               pod,
+		Heals:             &p.Heals,
+		Cooldown:          cooldown,
+		Now:               now,
+		SkipDefaultMetric: true,
+	}) == probefw.DeleteApplied {
+		metrics.ControlPlanePodHealsTotal.WithLabelValues(component).Inc()
+		log.Info("DELETE: wedged control-plane pod — forcing re-roll",
 			"component", component, "pod", key)
-		return
 	}
-	p.Census.MarkPodDeleted(pod.UID)
-	metrics.ControlPlanePodHealsTotal.WithLabelValues(component).Inc()
-	log.Info("DELETE: wedged control-plane pod — forcing re-roll",
-		"component", component, "pod", key)
 }

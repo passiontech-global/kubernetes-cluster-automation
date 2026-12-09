@@ -15,6 +15,7 @@ COPY libs/hostkit/fsx/ /src/libs/hostkit/fsx/
 COPY libs/hostkit/httpx/ /src/libs/hostkit/httpx/
 COPY libs/hostkit/ledger/ /src/libs/hostkit/ledger/
 COPY libs/hostkit/logx/ /src/libs/hostkit/logx/
+COPY libs/hostkit/timex/ /src/libs/hostkit/timex/
 COPY apps/holmesgpt-bridge/ /src/apps/holmesgpt-bridge/
 ARG VERSION=dev
 ARG TARGETOS=linux

@@ -102,4 +102,10 @@ func TestSleep(t *testing.T) {
 	if err := Sleep(dctx, time.Hour); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Sleep(timeout, 1h) = %v, want context.DeadlineExceeded", err)
 	}
+	if err := SleepContext(ctx, time.Hour); !errors.Is(err, context.Canceled) {
+		t.Fatalf("SleepContext(cancelled, 1h) = %v, want context.Canceled", err)
+	}
+	if err := SleepContext(t.Context(), time.Millisecond); err != nil {
+		t.Fatalf("SleepContext(1ms) = %v, want nil", err)
+	}
 }

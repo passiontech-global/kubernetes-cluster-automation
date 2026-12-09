@@ -707,3 +707,42 @@ func TestVolSyncAutoUnlockInvalidatesReplicationSourceGVR(t *testing.T) {
 		t.Fatal("M19 expected InvalidateUnstructuredGVR after ReplicationSource spec.restic.unlock patch")
 	}
 }
+
+func TestVolSyncHasActiveMoverPodPaginates(t *testing.T) {
+	cs := k8sfake.NewSimpleClientset()
+	page := 0
+	cs.PrependReactor("list", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+		la := a.(ktesting.ListAction)
+		if la.GetListRestrictions().Fields != nil {
+			_ = la
+		}
+		page++
+		if page == 1 {
+			return true, &corev1.PodList{
+				ListMeta: metav1.ListMeta{Continue: "tok-2"},
+				Items: []corev1.Pod{{
+					ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "other-pod"},
+					Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+				}},
+			}, nil
+		}
+		return true, &corev1.PodList{
+			ListMeta: metav1.ListMeta{Continue: "tok-3"},
+			Items: []corev1.Pod{{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "apps",
+					Name:      "volsync-src-db-src-abc",
+					Labels:    map[string]string{"job-name": "volsync-src-db-src"},
+				},
+				Status: corev1.PodStatus{Phase: corev1.PodRunning},
+			}},
+		}, nil
+	})
+	active, err := volsyncHasActiveMoverPod(t.Context(), cs, "apps", "db-src")
+	if err != nil || !active {
+		t.Fatalf("volsyncHasActiveMoverPod = (%v, %v), want (true, nil)", active, err)
+	}
+	if page != 2 {
+		t.Fatalf("paginated pages fetched = %d, want 2 (stopped early before tok-3)", page)
+	}
+}

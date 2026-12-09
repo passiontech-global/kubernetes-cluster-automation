@@ -277,33 +277,20 @@ func (p *olmHealthCheck) healOLMOperator(ctx context.Context,
 	// maintenance mutex (memoized on the Deps-wide verdict), fail
 	// closed on unverifiable.
 	key := kube.PodControllerKey(target)
-	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Obj: obj, AnnoKey: olmHealAnno, Heals: &p.olmHealed, Key: key, Cooldown: olmHealCooldown, Now: now})
-	if unverifiable {
-		p.IncError(ctx)
+	if p.DeletePodHealOutcome(ctx, log, probefw.PodHealOpts{
+		Check:             CheckNameOLMHealth,
+		HealKey:           key,
+		TargetKey:         key,
+		Pod:               target,
+		OwnerObj:          obj,
+		AnnoKey:           olmHealAnno,
+		Heals:             &p.olmHealed,
+		Cooldown:          olmHealCooldown,
+		Now:               now,
+		SkipDefaultMetric: true,
+	}) != probefw.DeleteApplied {
 		return
 	}
-	if !proceed {
-		return
-	}
-	didDelete, err := heal.DeletePod(ctx, p.CS, &p.olmHealed, key, target,
-		now)
-	if err != nil {
-		p.IncError(ctx)
-		log.Error(err, "olm-operator pod delete failed",
-			"pod", target.Namespace+"/"+target.Name)
-		return
-	}
-	if !didDelete {
-		// Quorum reservation denied — a sibling check already spent
-		// this workload's one-disruption slot this sweep. Clean
-		// deferral: no mutation ran, so the grant HealAllowedPersisted
-		// consumed bought no heal — hand it back (budget.go contract).
-		p.RefundGrant(ctx, now)
-		log.Info("DEFER: workload disruption already reserved this sweep",
-			"pod", target.Namespace+"/"+target.Name)
-		return
-	}
-	p.Census.MarkPodDeleted(target.UID)
 	for _, r := range reasons {
 		olmOperatorHealsTotal.WithLabelValues(r).Inc()
 	}

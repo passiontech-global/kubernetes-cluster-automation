@@ -152,7 +152,7 @@ func (h *Handler) checkDuplicateDelivery(w http.ResponseWriter, r *http.Request,
 	if h.deduper == nil || rawGUID == "" {
 		return false
 	}
-	now := h.now()
+	now := h.now.Now()
 	var seen bool
 	if mark {
 		seen = h.deduper.SeenOrMark(rawGUID, now)

@@ -18,6 +18,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/puddle/v2"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 const (
@@ -50,15 +52,54 @@ func normalizeSSLMode(v string) string {
 	}
 }
 
-func (d *Deps) envFileValue(key string) string {
+func (d *Deps) readEnvFileCached() (string, error) {
 	if d == nil || d.Cfg.EnvFile == "" {
-		return ""
+		return "", os.ErrNotExist
 	}
-	data, err := os.ReadFile(d.Cfg.EnvFile)
+	path := d.Cfg.EnvFile
+	statKey, err := fsx.FileStatKey(path)
+	if err != nil {
+		d.envMu.Lock()
+		if d.envPath == path {
+			d.envPath = ""
+			d.envStatKey = ""
+			d.envData = ""
+		}
+		d.envMu.Unlock()
+		return "", err
+	}
+	d.envMu.Lock()
+	if d.envPath == path && d.envStatKey == statKey {
+		cached := d.envData
+		d.envMu.Unlock()
+		return cached, nil
+	}
+	d.envMu.Unlock()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	content := string(data)
+	// Confirm the file was not rotated between pre-stat and ReadFile; if it
+	// shifted mid-read, return the bytes for this call without caching them
+	// so the next caller re-reads and settles on the new generation cleanly.
+	if sk2, kerr := fsx.FileStatKey(path); kerr == nil && sk2 == statKey {
+		d.envMu.Lock()
+		d.envPath = path
+		d.envStatKey = statKey
+		d.envData = content
+		d.envMu.Unlock()
+	}
+	return content, nil
+}
+
+func (d *Deps) envFileValue(key string) string {
+	data, err := d.readEnvFileCached()
 	if err != nil {
 		return ""
 	}
-	return EnvValue(string(data), key)
+	return EnvValue(data, key)
 }
 
 func (d *Deps) explicitPGSSLMode() string {

@@ -14,7 +14,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -156,27 +155,15 @@ func (p *gatewayRouteHealthCheck) maybeBounceGatewayController(ctx context.Conte
 		return
 	}
 	ck := probefw.SelfHealKey(CheckNameGatewayRouteHealth, "gw-controller/"+kube.PodControllerKey(target))
-	proceed, unverifiable, evicted, refused, err := p.EvictPodV(
-		ctx, log, &p.Heals, ck, gwControllerHealCooldown, target, now)
-	if !proceed {
-		if unverifiable {
-			p.IncError(ctx)
-		}
-		return
-	}
-	if refused {
-		log.Info("DEFER: hung gateway controller pod eviction refused",
-			"gateway", cand.gwKey, "pod", target.Namespace+"/"+target.Name)
-		return
-	}
-	if err != nil {
-		p.IncError(ctx)
-		log.Error(err, "hung gateway controller pod eviction failed",
-			"gateway", cand.gwKey, "pod", target.Namespace+"/"+target.Name)
-		return
-	}
-	if evicted {
-		metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameGatewayRouteHealth).Inc()
+	if p.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+		Check:     CheckNameGatewayRouteHealth,
+		HealKey:   ck,
+		TargetKey: "gw-controller/" + kube.PodControllerKey(target),
+		Pod:       target,
+		Heals:     &p.Heals,
+		Cooldown:  gwControllerHealCooldown,
+		Now:       now,
+	}) == probefw.EvictApplied {
 		log.Info("EVICT: hung gateway controller pod — forcing reconcile",
 			"gateway", cand.gwKey, "pod", target.Namespace+"/"+target.Name)
 	}

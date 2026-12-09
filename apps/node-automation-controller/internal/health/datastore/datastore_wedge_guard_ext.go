@@ -20,7 +20,6 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -38,65 +37,6 @@ const (
 	dsWedgeEventRedisMisconf       = "DatastoreRedisBgsaveMisconf"
 	dsWedgeEventClickHouseReadonly = "DatastoreClickHouseReadonly"
 )
-
-func (c *dsWedgeGuardCheck) discoverRedisAndClickHouse(
-	ctx context.Context,
-	sc *probefw.SweepContext,
-) (bool, bool) {
-	svcs, svcErr := sc.Deps.AllServices(ctx)
-	pods, podErr := sc.Deps.AllPods(ctx)
-
-	hasRedis := false
-	hasClickHouse := false
-	if svcErr == nil {
-		for i := range svcs {
-			svc := &svcs[i]
-			if svc.DeletionTimestamp != nil {
-				continue
-			}
-			if dsWedgeMatchesWorkload(svc.Name, svc.Labels, nil, "redis", "valkey") {
-				hasRedis = true
-			}
-			if dsWedgeMatchesWorkload(svc.Name, svc.Labels, nil, "clickhouse") ||
-				svc.Labels["clickhouse.altinity.com/chi"] != "" {
-				hasClickHouse = true
-			}
-		}
-	} else if !apierrors.IsForbidden(svcErr) {
-		sc.Report.InfraErr(fmt.Errorf("list services: %w", svcErr))
-	}
-
-	if podErr == nil {
-		for i := range pods {
-			pod := &pods[i]
-			if pod.DeletionTimestamp != nil {
-				continue
-			}
-			if dsWedgeMatchesWorkload(pod.Name, pod.Labels, pod.Spec.Containers, "redis", "valkey") {
-				hasRedis = true
-			}
-			if dsWedgeMatchesWorkload(pod.Name, pod.Labels, pod.Spec.Containers, "clickhouse") ||
-				pod.Labels["clickhouse.altinity.com/chi"] != "" {
-				hasClickHouse = true
-			}
-		}
-	} else if !apierrors.IsForbidden(podErr) {
-		sc.Report.InfraErr(fmt.Errorf("list pods: %w", podErr))
-	}
-
-	if svcErr != nil || podErr != nil {
-		carryRedis := !hasRedis
-		carryCH := !hasClickHouse
-		if carryRedis || carryCH {
-			sc.CarryLedgerWhere("datastore presence list failed", func(_ string, lv []string) bool {
-				return len(lv) > 3 && ((carryRedis && lv[0] == "valkey" && lv[3] == dsWedgeReasonBgsaveMisconf) ||
-					(carryCH && lv[0] == "clickhouse"))
-			})
-		}
-	}
-
-	return hasRedis, hasClickHouse
-}
 
 func (c *dsWedgeGuardCheck) evalRedisPersistenceAndClickHouse(
 	ctx context.Context,
@@ -255,46 +195,6 @@ func dsWedgeMatchesWorkload(name string, labels map[string]string, ctrs []corev1
 		}
 	}
 	return false
-}
-
-func (c *dsWedgeGuardCheck) detectKafkaAndValkeyPresence(ctx context.Context, d *probefw.Deps) (hasKafka, hasValkey bool, podErr, svcErr error) {
-	pods, podErr := d.AllPods(ctx)
-	if podErr == nil {
-		for i := range pods {
-			p := &pods[i]
-			if p.DeletionTimestamp != nil {
-				continue
-			}
-			if !hasKafka && dsWedgeMatchesWorkload(p.Name, p.Labels, p.Spec.Containers, "kafka", "strimzi") {
-				hasKafka = true
-			}
-			if !hasValkey && dsWedgeMatchesWorkload(p.Name, p.Labels, p.Spec.Containers, "redis", "valkey") {
-				hasValkey = true
-			}
-			if hasKafka && hasValkey {
-				return true, true, nil, nil
-			}
-		}
-	}
-	svcs, svcErr := d.AllServices(ctx)
-	if svcErr == nil {
-		for i := range svcs {
-			svc := &svcs[i]
-			if svc.DeletionTimestamp != nil {
-				continue
-			}
-			if !hasKafka && dsWedgeMatchesWorkload(svc.Name, svc.Labels, nil, "kafka", "strimzi") {
-				hasKafka = true
-			}
-			if !hasValkey && dsWedgeMatchesWorkload(svc.Name, svc.Labels, nil, "redis", "valkey") {
-				hasValkey = true
-			}
-			if hasKafka && hasValkey {
-				return true, true, podErr, nil
-			}
-		}
-	}
-	return hasKafka, hasValkey, podErr, svcErr
 }
 
 func (c *dsWedgeGuardCheck) recordValkeyResult(

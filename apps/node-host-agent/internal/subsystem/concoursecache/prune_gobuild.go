@@ -234,8 +234,9 @@ func (p *Pruner) pruneGoBuildDirPass1(ctx context.Context, ds *goBuildDirState, 
 		}
 	}
 
-	// gocacheprog L1 ref-aware pruning (ac/ <-> cas/).
-	if len(ds.acFiles) > 0 || (len(ds.casFiles) > 0 && (ds.hasExpiredData || overAggregateCap)) {
+	// gocacheprog L1 ref-aware pruning (ac/ <-> cas/): match the -a/-d fast path
+	// by gating JSON decode + ref walk on ds.hasExpiredData || overAggregateCap.
+	if (ds.hasExpiredData || overAggregateCap) && (len(ds.acFiles) > 0 || len(ds.casFiles) > 0) {
 		protectedCas := make(map[string]struct{}, len(ds.acFiles))
 		var acReadErr error
 		for _, ac := range ds.acFiles {

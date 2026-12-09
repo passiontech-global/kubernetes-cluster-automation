@@ -83,6 +83,24 @@ type gpuNodeCapacity struct {
 }
 
 func (c *GPUGuardCheck) nodeGPUCapacity(ctx context.Context) (gpuNodeCapacity, bool) {
+	if c.d.Cfg.Census != nil {
+		nodes, ok := c.d.Cfg.Census.Nodes(ctx)
+		if !ok {
+			return gpuNodeCapacity{}, false
+		}
+		for i := range nodes {
+			if nodes[i].Name == c.d.Cfg.NodeName {
+				return gpuNodeCapacity{
+					allocatable: nodes[i].GPUAllocatable,
+					capacity:    nodes[i].GPUCapacity,
+					migAlloc:    nodes[i].MIGAllocatable,
+					migCapacity: nodes[i].MIGCapacity,
+					isMIG:       nodes[i].IsMIG,
+				}, true
+			}
+		}
+		return gpuNodeCapacity{}, false
+	}
 	if c.d.Cfg.Client == nil {
 		return gpuNodeCapacity{}, false
 	}

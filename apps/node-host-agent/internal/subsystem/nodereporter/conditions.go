@@ -311,9 +311,31 @@ func (r *Reporter) syncConditions(ctx context.Context) error {
 	for _, c := range node.Status.Conditions {
 		live[c.Type] = c
 	}
-	r.spotConditionChecked = true
-	r.spotConditionTrue = live[nodecond.SpotTerminationPending].Status == corev1.ConditionTrue
 	now := metav1.NewTime(r.cfg.Clock.Now())
+	spotIncluded := false
+	spotRefreshDue := false
+	if r.spotObserved {
+		if r.spotImminent {
+			all = append(all, wantedCond{
+				typ:     nodecond.SpotTerminationPending,
+				status:  corev1.ConditionTrue,
+				reason:  "SpotTerminationNotice",
+				message: r.spotNote,
+			})
+			spotIncluded = true
+			if r.spotCoordUntil.IsZero() || !now.Time.Before(r.spotCoordUntil) {
+				spotRefreshDue = true
+			}
+		} else if cur, ok := live[nodecond.SpotTerminationPending]; ok && cur.Status == corev1.ConditionTrue {
+			all = append(all, wantedCond{
+				typ:     nodecond.SpotTerminationPending,
+				status:  corev1.ConditionFalse,
+				reason:  "NoSpotTerminationNotice",
+				message: "no active spot/preemptible termination notice",
+			})
+			spotIncluded = true
+		}
+	}
 
 	// Zero-churn gate: PATCH only when a Status or Reason differs —
 	// message-only drift (e.g. the WatchdogStale age counter ticking)
@@ -341,7 +363,7 @@ func (r *Reporter) syncConditions(ctx context.Context) error {
 			heartbeatDue = true
 		}
 	}
-	if !changed && !heartbeatDue {
+	if !changed && !heartbeatDue && !spotRefreshDue {
 		if rebootPending {
 			r.state.ClearRebootPending()
 			r.rebootCleared = true
@@ -378,7 +400,14 @@ func (r *Reporter) syncConditions(ctx context.Context) error {
 	}
 	if _, err := r.cfg.Client.CoreV1().Nodes().Patch(ctx, r.cfg.NodeName,
 		types.StrategicMergePatchType, payload, metav1.PatchOptions{}, "status"); err != nil {
+		if spotIncluded {
+			logger().Warn("nodereporter: spot termination status condition patch failed",
+				"node", r.cfg.NodeName, "error", err)
+		}
 		return fmt.Errorf("patch node %s status: %w", r.cfg.NodeName, err)
+	}
+	if spotIncluded && r.spotImminent {
+		r.spotCoordUntil = now.Time.Add(spotMaintenanceRefresh)
 	}
 	if len(changedList) > 0 {
 		logger().Info("nodereporter: node conditions updated",

@@ -14,10 +14,8 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
@@ -108,37 +106,12 @@ func (p *olmHealthCheck) collectOLMSignatures(ctx context.Context,
 	return scan, nil
 }
 
-// errOLMPatchSuppressed signals that heal.PatchObject suppressed a write
-// (dry-run or passiontech.dev/self-heal), so FirstSeenPersisted /
-// ClearPersistedFirstSeen do not record unwritten annotations onto the overlay.
-var errOLMPatchSuppressed = errors.New("olm patch suppressed (dry-run or self-heal disabled)")
-
 // olmCRPatch builds the durable merge-patch callback used by heal's persisted
 // first-seen helpers (which mirror landed patches onto the sweep overlay).
 func (p *olmHealthCheck) olmCRPatch(gvr schema.GroupVersionResource,
 	o *unstructured.Unstructured) func(context.Context, []byte) error {
 
-	return func(ctx context.Context, data []byte) error {
-		ctx = heal.WithModuleIfUnset(ctx, CheckNameOLMHealth)
-		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:     p.CS,
-			Obj:    o,
-			Action: "stamp-olm-unhealthy",
-			Now:    p.Now(),
-			Policy: p.Policy,
-		}, func(pctx context.Context) error {
-			_, perr := p.Dyn.Resource(gvr).Namespace(o.GetNamespace()).Patch(pctx,
-				o.GetName(), types.MergePatchType, data, metav1.PatchOptions{})
-			return perr
-		})
-		if err != nil {
-			return err
-		}
-		if !executed {
-			return errOLMPatchSuppressed
-		}
-		return nil
-	}
+	return p.PersistedDynMergePatchFunc(CheckNameOLMHealth, gvr, o, "stamp-olm-unhealthy", p.Now())
 }
 
 // evaluateOLMUnhealthy persists each live signature's unhealthy
@@ -205,7 +178,7 @@ func (p *olmHealthCheck) clearOLMResolvedStamps(ctx context.Context,
 			}
 			if err := heal.ClearPersistedFirstSeen(ctx, log,
 				&p.olmFirstSeen, obj, kube.AnnoFirstSeenOLMUnhealthy, k,
-				p.olmCRPatch(gvr, obj)); err != nil && !errors.Is(err, errOLMPatchSuppressed) {
+				p.olmCRPatch(gvr, obj)); err != nil && !errors.Is(err, probefw.ErrHealSuppressed) {
 				log.Info("WARN: olm first-seen clear failed — "+
 					"a stale stamp could fast-trip a recurrence",
 					"key", k, "error", err)

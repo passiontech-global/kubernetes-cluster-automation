@@ -33,8 +33,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -429,29 +427,12 @@ func (c *extDNSGuardCheck) maybeBouncePod(
 	if metav1.GetControllerOf(f.pod) == nil {
 		return
 	}
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameExternalDNSHealthGuard)
-	healKey := probefw.SelfHealKey(CheckNameExternalDNSHealthGuard, kube.PodControllerKey(f.pod))
-	proceed, unverifiable, evicted, refused, err := c.EvictPodV(
-		ctx, log, &c.Heals, healKey, extDNSHealCooldown, f.pod, now)
-	if !proceed {
-		if unverifiable {
-			c.IncError(ctx)
-		}
-		return
-	}
-	if refused {
-		log.Info("DEFER: external-dns eviction refused",
-			"pod", f.ns+"/"+f.pod.Name, "reason", f.reason)
-		return
-	}
-	if err != nil {
-		c.IncError(ctx)
-		log.Error(err, "external-dns pod eviction failed",
-			"pod", f.ns+"/"+f.pod.Name, "reason", f.reason)
-		return
-	}
-	if evicted {
-		metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameExternalDNSHealthGuard).Inc()
+	if c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+		Check:    CheckNameExternalDNSHealthGuard,
+		Pod:      f.pod,
+		Cooldown: extDNSHealCooldown,
+		Now:      now,
+	}) == probefw.EvictApplied {
 		log.Info("EVICT: bounced wedged external-dns pod",
 			"pod", f.ns+"/"+f.pod.Name, "reason", f.reason)
 	}
@@ -549,14 +530,14 @@ func extDNSClassifyLine(line string) (string, string) {
 				strings.Contains(low, "not owned") || strings.Contains(low, "wrong owner") ||
 				strings.Contains(low, "cannot") || strings.Contains(low, "denied"))):
 		return extDNSReasonTXTConflict, "TXT record ownership conflict"
-	case extDNSHasHTTPStatus(low, "401") ||
-		extDNSHasHTTPStatus(low, "403") ||
+	case probefw.LogHasHTTPStatus(low, "401", extDNSHTTPStatusOpts) ||
+		probefw.LogHasHTTPStatus(low, "403", extDNSHTTPStatusOpts) ||
 		strings.Contains(low, "unauthorized") ||
 		strings.Contains(low, "forbidden") ||
 		strings.Contains(low, "invalid token") ||
 		strings.Contains(low, "authentication failed"):
 		return extDNSReasonAuthError, "provider authentication/authorization error (401/403)"
-	case extDNSHasHTTPStatus(low, "429") ||
+	case probefw.LogHasHTTPStatus(low, "429", extDNSHTTPStatusOpts) ||
 		strings.Contains(low, "too many requests") ||
 		strings.Contains(low, "rate limit"):
 		return extDNSReasonRateLimited, "provider rate limit (429)"
@@ -572,56 +553,14 @@ func extDNSClassifyLine(line string) (string, string) {
 	}
 }
 
-func extDNSHasHTTPStatus(low, code string) bool {
-	for idx := 0; idx < len(low); {
-		pos := strings.Index(low[idx:], code)
-		if pos < 0 {
-			return false
-		}
-		abs := idx + pos
-		end := abs + len(code)
-		prevOK := abs == 0 || !extDNSIsCodeBoundaryChar(low[abs-1])
-		nextOK := end == len(low) || !extDNSIsCodeBoundaryChar(low[end])
-		if prevOK && nextOK && extDNSHasHTTPContext(low, abs, end) {
-			return true
-		}
-		idx = end
-	}
-	return false
-}
-
-func extDNSIsCodeBoundaryChar(b byte) bool {
-	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || b == '.'
-}
-
-func extDNSHasHTTPContext(low string, start, end int) bool {
-	after := strings.TrimLeft(low[end:], " :=")
-	for _, noun := range []string{"record", "change", "entr", "item", "zone", "dns", "host", "ip", "port", "ms", "sec"} {
-		if strings.HasPrefix(after, noun) {
-			return false
-		}
-	}
-
-	prefixStart := max(0, start-32)
-	prefix := low[prefixStart:start]
-	for _, cue := range []string{
+var extDNSHTTPStatusOpts = probefw.HTTPStatusScanOpts{
+	NonHTTPNouns: []string{"record", "change", "entr", "item", "zone", "dns", "host", "ip", "port", "ms", "sec"},
+	PrefixCues: []string{
 		"http", "status", "code", "returned", "response", "replied", "responded",
 		"api error", "err:", "err=", "error:", "error=",
-	} {
-		if strings.Contains(prefix, cue) {
-			return true
-		}
-	}
-
-	suffixEnd := min(len(low), end+32)
-	suffix := low[end:suffixEnd]
-	for _, cue := range []string{
+	},
+	SuffixCues: []string{
 		"unauthorized", "forbidden", "too many requests", "rate limit",
 		"ratelimit", "throttl", "access denied", "auth",
-	} {
-		if strings.Contains(suffix, cue) {
-			return true
-		}
-	}
-	return false
+	},
 }

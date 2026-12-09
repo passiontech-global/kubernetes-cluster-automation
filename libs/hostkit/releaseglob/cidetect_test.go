@@ -196,6 +196,11 @@ func TestResolveAffected(t *testing.T) {
 			wantVuln:   []string{"libs/hostkit", "apps/fence-agents", "apps/holmesgpt-bridge", "apps/node-automation-controller", "apps/node-host-agent", "apps/webhook-dispatcher"},
 		},
 		{
+			name:       "hostkit non-Go root files do not trigger app rebuilds",
+			changed:    []string{"libs/hostkit/moon.yml", "libs/jinja/moon.yml"},
+			wantMatrix: `{"app":[]}`,
+		},
+		{
 			name:       "libs/jinja affects only node-host-agent",
 			changed:    []string{"libs/jinja/jinja.go"},
 			wantDocker: []string{"node-host-agent"},

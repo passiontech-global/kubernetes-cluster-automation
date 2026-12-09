@@ -28,6 +28,8 @@ COPY libs/hostkit/envx/ /src/libs/hostkit/envx/
 COPY libs/hostkit/httpx/ /src/libs/hostkit/httpx/
 COPY libs/hostkit/ledger/ /src/libs/hostkit/ledger/
 COPY libs/hostkit/logx/ /src/libs/hostkit/logx/
+COPY libs/hostkit/poolx/ /src/libs/hostkit/poolx/
+COPY libs/hostkit/timex/ /src/libs/hostkit/timex/
 COPY apps/webhook-dispatcher/ /src/apps/webhook-dispatcher/
 ARG VERSION=dev
 ARG TARGETOS=linux

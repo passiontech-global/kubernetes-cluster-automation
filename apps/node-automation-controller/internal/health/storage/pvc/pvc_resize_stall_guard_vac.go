@@ -26,8 +26,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -141,46 +139,18 @@ func (p *pvcResizeStallGuardCheck) bounceWedgedCSIResizerLeader(
 
 	podKey := target.Namespace + "/" + target.Name
 	targetKey := "csi-resizer/" + kube.PodControllerKey(target)
-	ck := probefw.SelfHealKey(CheckNamePVCResizeStallGuard, targetKey)
-	ctx = heal.WithModuleIfUnset(ctx, CheckNamePVCResizeStallGuard)
-
-	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: ck, Cooldown: pvcModifyResizerBounceCooldown, Now: now})
-	if unverifiable {
-		p.IncError(ctx)
-		return
+	if p.DeletePodHealOutcome(ctx, log, probefw.PodHealOpts{
+		Check:             CheckNamePVCResizeStallGuard,
+		TargetKey:         targetKey,
+		Pod:               target,
+		Cooldown:          pvcModifyResizerBounceCooldown,
+		Now:               now,
+		UseTargetBreaker:  true,
+		RefundOnForbidden: true,
+	}) == probefw.DeleteApplied {
+		log.Info("DELETE: bounced wedged csi-resizer leader pod for stuck VolumeAttributesClass modification",
+			"pod", podKey, "target", targetKey)
 	}
-	if !proceed {
-		return
-	}
-
-	if allowed, reason := p.TryAcquireTarget(ctx, CheckNamePVCResizeStallGuard, targetKey, now); !allowed {
-		p.RefundGrant(ctx, now)
-		log.Info("DEFER: csi-resizer bounce target circuit open",
-			"pod", podKey, "target", targetKey, "reason", reason)
-		return
-	}
-	deleted, derr := heal.DeletePod(ctx, p.CS, &p.Heals, ck, target, now)
-	if derr != nil {
-		p.IncError(ctx)
-		log.Error(derr, "csi-resizer leader pod delete failed", "pod", podKey)
-		if apierrors.IsForbidden(derr) || apierrors.IsNotFound(derr) || apierrors.IsConflict(derr) {
-			p.RefundTarget(ctx, CheckNamePVCResizeStallGuard, targetKey, now)
-		}
-		if apierrors.IsForbidden(derr) {
-			p.RefundGrant(ctx, now)
-		}
-		return
-	}
-	if !deleted {
-		p.RefundTarget(ctx, CheckNamePVCResizeStallGuard, targetKey, now)
-		p.RefundGrant(ctx, now)
-		log.Info("DEFER: csi-resizer leader pod delete deferred (dry-run/L1/quorum/gone)", "pod", podKey)
-		return
-	}
-	p.Census.MarkPodDeleted(target.UID)
-	metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNamePVCResizeStallGuard).Inc()
-	log.Info("DELETE: bounced wedged csi-resizer leader pod for stuck VolumeAttributesClass modification",
-		"pod", podKey, "target", targetKey)
 }
 
 func (p *pvcResizeStallGuardCheck) wedgedPVCProvisioners(

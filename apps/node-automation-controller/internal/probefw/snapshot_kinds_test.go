@@ -657,6 +657,42 @@ func TestAllTypedReplicaSets(t *testing.T) {
 		}
 	})
 
+	t.Run("AllReplicaSets derives metadata view from typedReplicaSets when already populated", func(t *testing.T) {
+		rs := rsFixture("web-derived", 3, 2)
+		rs.UID = "uid-web-derived"
+		rs.Labels = map[string]string{"app": "web"}
+		rs.Annotations = map[string]string{"note": "v1"}
+		cs := fake.NewSimpleClientset(rs)
+		var rsLists atomic.Int32
+		cs.PrependReactor("list", "replicasets",
+			func(ktesting.Action) (bool, runtime.Object, error) {
+				rsLists.Add(1)
+				return false, nil, nil
+			})
+		d := &Deps{CS: cs}
+		ctx := WithSweepSnapshot(t.Context(), d)
+
+		typed, err := d.AllTypedReplicaSets(ctx)
+		if err != nil || len(typed) != 1 {
+			t.Fatalf("AllTypedReplicaSets = (%d, %v)", len(typed), err)
+		}
+		if got := rsLists.Load(); got != 1 {
+			t.Fatalf("after AllTypedReplicaSets, lists = %d, want 1", got)
+		}
+
+		metaRS, err := d.AllReplicaSets(ctx)
+		if err != nil || len(metaRS) != 1 {
+			t.Fatalf("AllReplicaSets = (%d, %v)", len(metaRS), err)
+		}
+		if got := rsLists.Load(); got != 1 {
+			t.Fatalf("AllReplicaSets must reuse typedReplicaSets with 0 extra LISTs, got lists=%d", got)
+		}
+		if metaRS[0].Name != "web-derived" || metaRS[0].UID != "uid-web-derived" ||
+			metaRS[0].Labels["app"] != "web" || metaRS[0].Annotations["note"] != "v1" {
+			t.Fatalf("derived PartialObjectMetadata mismatch: %+v", metaRS[0])
+		}
+	})
+
 	t.Run("wire request carries ResourceVersion=0 and no Limit", func(t *testing.T) {
 		var gotQuery url.Values
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

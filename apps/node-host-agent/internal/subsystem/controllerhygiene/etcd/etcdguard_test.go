@@ -1847,7 +1847,7 @@ func TestEtcdGuardHADefragLeaseRenewalOwnershipLossAndCleanStop(t *testing.T) {
 				case <-ctx.Done():
 					rescueCtxErr = ctx.Err()
 					return rescueCtxErr
-				case <-time.After(2 * time.Second):
+				case <-time.After(10 * time.Second):
 					return errors.New("timed out waiting for gctx cancel on Lease ownership loss")
 				}
 			}

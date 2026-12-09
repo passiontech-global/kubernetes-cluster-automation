@@ -112,6 +112,38 @@ func (n *externalSecretNudge) buildSecretIndex(ctx context.Context,
 	log := logf.FromContext(ctx)
 	n.secretIndex = map[string]secretMeta{}
 	n.secretIndexOK = map[string]bool{}
+	if len(namespaces) == 0 {
+		return
+	}
+	if len(namespaces) > 5 {
+		if ctx.Err() != nil {
+			return
+		}
+		items, err := k8smeta.ListPartialOrFallback(ctx, n.meta, n.cs, n.dyn,
+			secretGVR, metav1.NamespaceAll,
+			metav1.ListOptions{ResourceVersion: "0", Limit: kube.DefaultListPageSize})
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+				return
+			}
+			metrics.IncError(n.queue)
+			log.Error(err, "cluster-wide secret index list failed — target-secret probes fall back to live GETs",
+				"namespaces", len(namespaces))
+			return
+		}
+		for ns := range namespaces {
+			n.secretIndexOK[ns] = true
+		}
+		for i := range items {
+			p := &items[i]
+			if !namespaces[p.GetNamespace()] {
+				continue
+			}
+			n.secretIndex[p.GetNamespace()+"/"+p.GetName()] =
+				secretMeta{uid: p.GetUID(), rv: p.GetResourceVersion()}
+		}
+		return
+	}
 	for ns := range namespaces {
 		if ctx.Err() != nil {
 			break

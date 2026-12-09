@@ -236,7 +236,14 @@ func TestSpotIMDSPollerPresenceGateAndNotice(t *testing.T) {
 		}
 
 		var spotPatches atomic.Int32
+		var nodeGets atomic.Int32
+		var nodePatches atomic.Int32
+		e.cs.PrependReactor("get", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+			nodeGets.Add(1)
+			return false, nil, nil
+		})
 		e.cs.PrependReactor("patch", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			nodePatches.Add(1)
 			pa := action.(k8stesting.PatchAction)
 			if pa.GetSubresource() == "status" && bytes.Contains(pa.GetPatch(), []byte(nodecond.SpotTerminationPending)) {
 				spotPatches.Add(1)
@@ -247,6 +254,12 @@ func TestSpotIMDSPollerPresenceGateAndNotice(t *testing.T) {
 		// Cycle 1: notice arrives -> True with LTT = T0.
 		t0 := e.now
 		e.cycle()
+		if got := nodeGets.Load(); got != 1 {
+			t.Fatalf("nodeGets after cycle 1 = %d, want 1 (folded into syncConditions)", got)
+		}
+		if got := nodePatches.Load(); got != 1 {
+			t.Fatalf("nodePatches after cycle 1 = %d, want 1 (folded into syncConditions)", got)
+		}
 		c1 := e.cond(t, nodecond.SpotTerminationPending)
 		if c1.Status != corev1.ConditionTrue || c1.Reason != "SpotTerminationNotice" {
 			t.Fatalf("cycle 1 cond = %+v, want True/SpotTerminationNotice", c1)

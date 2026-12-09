@@ -31,6 +31,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/ledger"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 const (
@@ -120,7 +121,7 @@ type TokenSource struct {
 	user        string
 	pass        string
 	form        string
-	now         func() time.Time
+	now         timex.Clock
 	logger      *slog.Logger
 
 	flight ledger.Singleflight[mintOutcome]
@@ -155,7 +156,7 @@ func NewTokenSource(cfg Config) *TokenSource {
 		safeBaseURL: base,
 		user:        cfg.User,
 		pass:        cfg.Password,
-		now:         cfg.Now,
+		now:         timex.NewClock(cfg.Now),
 		logger:      cfg.Logger,
 		form: url.Values{
 			"grant_type": {"password"},
@@ -167,10 +168,7 @@ func NewTokenSource(cfg Config) *TokenSource {
 }
 
 func (ts *TokenSource) clock() time.Time {
-	if ts.now != nil {
-		return ts.now()
-	}
-	return time.Now()
+	return ts.now.Now()
 }
 
 func (ts *TokenSource) log() *slog.Logger {

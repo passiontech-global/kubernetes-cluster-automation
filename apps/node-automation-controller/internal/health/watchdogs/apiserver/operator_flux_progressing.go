@@ -21,7 +21,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -88,6 +87,11 @@ var fluxProgTargets = []fluxProgTargetSpec{
 	},
 }
 
+type fluxProgSecretMemoEntry struct {
+	items []metav1.PartialObjectMetadata
+	err   error
+}
+
 func (p *operatorWorkqueueCheck) ensureFluxProgState() {
 	if p.fluxProgState == nil {
 		p.fluxProgState = map[string]*fluxProgTrack{}
@@ -126,6 +130,7 @@ func (p *operatorWorkqueueCheck) scanFluxProgressingStuck(
 	liveKeys := map[string]bool{}
 	liveObjects := map[string]bool{}
 	stuckOps := map[string][]string{}
+	secretMemo := map[string]fluxProgSecretMemoEntry{}
 
 	for _, spec := range fluxProgTargets {
 		items, _, err := kube.ListFirstGVR(ctx, spec.gvrs, p.SafeAllUnstructured)
@@ -150,7 +155,7 @@ func (p *operatorWorkqueueCheck) scanFluxProgressingStuck(
 			objKey := spec.kind + "/" + ns + "/" + name
 			liveObjects[objKey] = true
 
-			stuck, detail, unverifiable, uErr := p.fluxStuckProgressing(ctx, obj, spec, now, liveKeys)
+			stuck, detail, unverifiable, uErr := p.fluxStuckProgressing(ctx, obj, spec, now, liveKeys, secretMemo)
 			if unverifiable {
 				log.V(1).Info("fluxStuckProgressing unverifiable — failing closed",
 					"object", objKey, "err", uErr)
@@ -221,6 +226,7 @@ func (p *operatorWorkqueueCheck) fluxStuckProgressing(
 	spec fluxProgTargetSpec,
 	now time.Time,
 	liveKeys map[string]bool,
+	secretMemo map[string]fluxProgSecretMemoEntry,
 ) (stuck bool, detail string, unverifiable bool, err error) {
 	ns, name := obj.GetNamespace(), obj.GetName()
 	objKey := spec.kind + "/" + ns + "/" + name
@@ -290,7 +296,7 @@ func (p *operatorWorkqueueCheck) fluxStuckProgressing(
 	// Gate 5: HelmRelease only — no recent sh.helm.release.v1.<release>.* Secret
 	// in pending-install/pending-upgrade/pending-rollback within effectiveTimeout.
 	if spec.isHelmRelease {
-		pending, perr := p.hasRecentPendingHelmSecret(ctx, obj, effTimeout, now)
+		pending, perr := p.hasRecentPendingHelmSecret(ctx, obj, effTimeout, now, secretMemo)
 		if perr != nil {
 			return false, "", true, perr
 		}
@@ -350,11 +356,36 @@ func fluxHRStorageNS(hr *unstructured.Unstructured) string {
 	return hr.GetNamespace()
 }
 
+func (p *operatorWorkqueueCheck) listHelmReleaseSecretsMemo(
+	ctx context.Context,
+	storageNS string,
+	memo map[string]fluxProgSecretMemoEntry,
+) ([]metav1.PartialObjectMetadata, error) {
+	if memo != nil {
+		if entry, ok := memo[storageNS]; ok {
+			return entry.items, entry.err
+		}
+	}
+	items, err := k8smeta.ListPartialOrFallback(ctx, p.Meta, p.CS, p.Dyn,
+		corev1.SchemeGroupVersion.WithResource("secrets"),
+		storageNS,
+		metav1.ListOptions{
+			ResourceVersion: "0",
+			FieldSelector:   "type=helm.sh/release.v1",
+			Limit:           kube.DefaultListPageSize,
+		})
+	if memo != nil {
+		memo[storageNS] = fluxProgSecretMemoEntry{items: items, err: err}
+	}
+	return items, err
+}
+
 func (p *operatorWorkqueueCheck) hasRecentPendingHelmSecret(
 	ctx context.Context,
 	hr *unstructured.Unstructured,
 	effectiveTimeout time.Duration,
 	now time.Time,
+	secretMemo map[string]fluxProgSecretMemoEntry,
 ) (bool, error) {
 	if p.CS == nil {
 		return false, errors.New("nil kubernetes clientset")
@@ -363,39 +394,33 @@ func (p *operatorWorkqueueCheck) hasRecentPendingHelmSecret(
 	storageNS := fluxHRStorageNS(hr)
 	prefix := "sh.helm.release.v1." + release + "."
 
-	var found bool
-	err := kube.ListEach(ctx, metav1.ListOptions{
-		Limit: kube.DefaultListPageSize,
-	}, kube.Secrets(p.CS, storageNS), func(page []corev1.Secret) error {
-		for i := range page {
-			sec := &page[i]
-			if found {
-				return nil
-			}
-			matchesName := strings.HasPrefix(sec.Name, prefix)
-			matchesLabels := sec.Labels["owner"] == "helm" && sec.Labels["name"] == release
-			if !matchesName && !matchesLabels {
-				continue
-			}
-			switch sec.Labels["status"] {
-			case "pending-install", "pending-upgrade", "pending-rollback":
-			default:
-				continue
-			}
-			ts := secretLatestTimestamp(sec)
-			if !ts.IsZero() && now.Sub(ts) <= effectiveTimeout {
-				found = true
-				return nil
-			}
+	items, err := p.listHelmReleaseSecretsMemo(ctx, storageNS, secretMemo)
+	if err != nil {
+		return false, err
+	}
+	for i := range items {
+		sec := &items[i]
+		matchesName := strings.HasPrefix(sec.Name, prefix)
+		matchesLabels := sec.Labels["owner"] == "helm" && sec.Labels["name"] == release
+		if !matchesName && !matchesLabels {
+			continue
 		}
-		return nil
-	})
-	return found, err
+		switch sec.Labels["status"] {
+		case "pending-install", "pending-upgrade", "pending-rollback":
+		default:
+			continue
+		}
+		ts := secretLatestTimestamp(&sec.ObjectMeta)
+		if !ts.IsZero() && now.Sub(ts) <= effectiveTimeout {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
-func secretLatestTimestamp(sec *corev1.Secret) time.Time {
-	latest := sec.CreationTimestamp.Time
-	for _, mf := range sec.ManagedFields {
+func secretLatestTimestamp(meta *metav1.ObjectMeta) time.Time {
+	latest := meta.CreationTimestamp.Time
+	for _, mf := range meta.ManagedFields {
 		if mf.Time != nil && !mf.Time.IsZero() && mf.Time.Time.After(latest) {
 			latest = mf.Time.Time
 		}
@@ -478,46 +503,23 @@ func (p *operatorWorkqueueCheck) tryHealFluxController(
 	}
 	isDryRun := heal.ResolvePolicy(fluxCtx, p.Policy).IsDryRunContext(fluxCtx)
 
-	proceed, unverifiable := p.HealAllowed(fluxCtx, log, heal.GateOpts{
-		Scope:      heal.ScopeClusterWideOnly,
-		Obj:        lease,
-		AnnoKey:    operatorHealAnno,
-		Heals:      &p.opHealed,
-		Key:        podKey,
-		Cooldown:   operatorHealCooldown,
-		SkipBudget: isDryRun,
-		Now:        now,
-	})
-	if unverifiable {
-		p.IncError(fluxCtx)
+	if p.DeletePodHealOutcome(fluxCtx, log, probefw.PodHealOpts{
+		Check:             FluxProgressingDryRunModule,
+		HealKey:           podKey,
+		TargetKey:         podKey,
+		Pod:               target,
+		OwnerObj:          lease,
+		AnnoKey:           operatorHealAnno,
+		Heals:             &p.opHealed,
+		Cooldown:          operatorHealCooldown,
+		Now:               now,
+		Scope:             heal.ScopeClusterWideOnly,
+		SkipBudget:        isDryRun,
+		SkipDefaultMetric: true,
+		RefundOnForbidden: !isDryRun,
+	}) != probefw.DeleteApplied {
 		return
 	}
-	if !proceed {
-		return
-	}
-
-	if p.CS == nil {
-		if !isDryRun {
-			p.RefundGrant(fluxCtx, now)
-		}
-		return
-	}
-	didDelete, delErr := heal.DeletePod(fluxCtx, p.CS, &p.opHealed, podKey, target, now)
-	if delErr != nil {
-		if !apierrors.IsForbidden(delErr) && !apierrors.IsNotFound(delErr) && !apierrors.IsConflict(delErr) {
-			p.IncError(fluxCtx)
-		}
-		log.Error(delErr, "fluxStuckProgressing leader pod delete failed",
-			"operator", op.name, "pod", target.Namespace+"/"+target.Name)
-		return
-	}
-	if !didDelete {
-		if !isDryRun {
-			p.RefundGrant(fluxCtx, now)
-		}
-		return
-	}
-	p.Census.MarkPodDeleted(target.UID)
 
 	operatorWorkqueueHealsTotal.WithLabelValues(op.name, fluxProgReasonLabel).Inc()
 	log.Info("HEAL: deleted Flux controller leader pod for stuck progressing resources",

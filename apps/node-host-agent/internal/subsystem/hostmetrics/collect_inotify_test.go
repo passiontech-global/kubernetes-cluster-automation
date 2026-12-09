@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 // mkFdLink creates a fake /proc/<pid>/fd/<fd> symlink with the
@@ -169,8 +168,8 @@ func TestInotifyPartialOrFailedProcSuppressesMetricsAndPreservesWarn(t *testing.
 		t.Skip("chmod 0000 does not block root")
 	}
 	cfg, _ := fixture(t)
-	now := time.Unix(1760003000, 0)
-	cfg.Clock = timex.NewCell(func() time.Time { return now })
+	fc, cell := newFakeClock(time.Unix(1760003000, 0))
+	cfg.Clock = cell
 	testutil.WriteFile(t, cfg.InotifyMaxInstancesFile, "10\n")
 	testutil.WriteFile(t, cfg.InotifyMaxWatchesFile, "10\n")
 	for fd := 3; fd <= 10; fd++ {
@@ -194,7 +193,7 @@ func TestInotifyPartialOrFailedProcSuppressesMetricsAndPreservesWarn(t *testing.
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(fdDir, 0o755) })
-	now = now.Add(2 * defaultInotifyScanInterval)
+	fc.Advance(2 * defaultInotifyScanInterval)
 	if _, ok := metricValue(t, c, "node_host_agent_inotify_instances_used_ratio",
 		map[string]string{"node": "node-a"}); ok {
 		t.Fatal("emitted instances ratio on Partial /proc walk")
@@ -218,7 +217,7 @@ func TestInotifyPartialOrFailedProcSuppressesMetricsAndPreservesWarn(t *testing.
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(cfg.ProcRoot, 0o755) })
-	now = now.Add(2 * defaultInotifyScanInterval)
+	fc.Advance(2 * defaultInotifyScanInterval)
 	if _, ok := metricValue(t, c, "node_host_agent_inotify_instances_used_ratio",
 		map[string]string{"node": "node-a"}); ok {
 		t.Fatal("emitted instances ratio on !ProcOK walk")
@@ -234,7 +233,7 @@ func TestInotifyPartialOrFailedProcSuppressesMetricsAndPreservesWarn(t *testing.
 	if err := os.Chmod(cfg.ProcRoot, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	now = now.Add(2 * defaultInotifyScanInterval)
+	fc.Advance(2 * defaultInotifyScanInterval)
 	if got, ok := metricValue(t, c, "node_host_agent_inotify_instances_used_ratio",
 		map[string]string{"node": "node-a"}); !ok || got != 0.8 {
 		t.Fatalf("recovered instances ratio=%v ok=%v want 0.8", got, ok)

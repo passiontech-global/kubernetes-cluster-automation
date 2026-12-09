@@ -250,8 +250,9 @@ func pausedLedgerKey(uid, namespace, schedule string) string {
 }
 
 type veleroBackupAuditor struct {
-	cs  kubernetes.Interface // reserved for future typed reads
-	dyn dynamic.Interface
+	cs     kubernetes.Interface // reserved for future typed reads
+	dyn    dynamic.Interface
+	census *kube.SharedCensus
 	// veleroNS is the namespace velero itself is installed in —
 	// where the node-agent DaemonSet runs, resolved from
 	// VELERO_NAMESPACE at Setup (zero value = the default, so the
@@ -379,6 +380,7 @@ func Setup(d shared.Deps) error {
 			verdict:       d.Maintenance,
 			cs:            cs,
 			dyn:           dyn,
+			census:        d.Census,
 			veleroNS:      cfg.veleroNS,
 			retryEnabled:  cfg.retryEnabled,
 			retryCooldown: cfg.retryCooldown,

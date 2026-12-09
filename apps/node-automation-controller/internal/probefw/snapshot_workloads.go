@@ -97,6 +97,16 @@ func (d *Deps) AllDaemonSets(ctx context.Context) ([]appsv1.DaemonSet, error) {
 func (d *Deps) AllReplicaSets(ctx context.Context) ([]metav1.PartialObjectMetadata, error) {
 	s := sweepSnap(ctx)
 	return s.replicaSets.get(ctx, func(bool) ([]metav1.PartialObjectMetadata, error) {
+		if typed, ok := s.typedReplicaSets.peek(); ok {
+			out := make([]metav1.PartialObjectMetadata, len(typed))
+			for i := range typed {
+				out[i] = metav1.PartialObjectMetadata{
+					TypeMeta:   typed[i].TypeMeta,
+					ObjectMeta: typed[i].ObjectMeta,
+				}
+			}
+			return out, nil
+		}
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return k8smeta.ListPartialOrFallback(lctx, d.Meta, d.CS, d.Dyn,

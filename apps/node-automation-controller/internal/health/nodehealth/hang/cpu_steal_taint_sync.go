@@ -8,7 +8,6 @@ package hang
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -16,7 +15,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -49,8 +47,6 @@ func NewCPUStealTaintSyncCheck(d *probefw.Deps) probefw.Check {
 		Run:    c.run,
 	})
 }
-
-var errCPUStealPatchSuppressed = errors.New("cpu-steal annotation patch suppressed")
 
 const (
 	CheckNameCPUStealTaintSync = "cpu-steal-taint-sync"
@@ -257,20 +253,7 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, sc *probefw.
 		// Node for a restarted operator to resume (a restart that
 		// re-armed the window would keep an already-quiet worker
 		// tainted a full extra 10m).
-		annoPatch := func(ctx context.Context, data []byte) error {
-			executed, err := p.applyMutation(ctx, sc.Deps, n, "stamp-clear-window", now, false, func(pctx context.Context) error {
-				_, perr := sc.Deps.CS.CoreV1().Nodes().Patch(pctx, n.Name,
-					types.MergePatchType, data, metav1.PatchOptions{})
-				return perr
-			})
-			if err != nil {
-				return err
-			}
-			if !executed {
-				return errCPUStealPatchSuppressed
-			}
-			return nil
-		}
+		annoPatch := sc.Deps.PersistedNodeMergePatchFunc(CheckNameCPUStealTaintSync, n, "stamp-clear-window", now)
 		if condTrue[n.Name] {
 			// Condition still active — the clear clock re-arms.
 			clearKeep[n.Name] = false

@@ -115,33 +115,20 @@ func (p *statefulMasterlessCheck) healDragonflyOperator(ctx context.Context, d *
 	// healOperatorLeader (operator-workqueue-watchdog).
 	stsKey := sig.sts.Namespace + "/" + sig.sts.Name
 	key := kube.PodControllerKey(target)
-	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Obj: sig.sts, AnnoKey: dragonflyHealAnno, Heals: &p.drHealed, Key: key, Cooldown: dragonflyHealCooldown, Now: now})
-	if unverifiable {
-		d.IncError(ctx)
+	if d.DeletePodHealOutcome(ctx, log, probefw.PodHealOpts{
+		Check:             CheckNameStatefulMasterless,
+		HealKey:           key,
+		TargetKey:         key,
+		Pod:               target,
+		OwnerObj:          sig.sts,
+		AnnoKey:           dragonflyHealAnno,
+		Heals:             &p.drHealed,
+		Cooldown:          dragonflyHealCooldown,
+		Now:               now,
+		SkipDefaultMetric: true,
+	}) != probefw.DeleteApplied {
 		return
 	}
-	if !proceed {
-		return
-	}
-	didDelete, err := heal.DeletePod(ctx, d.CS, &p.drHealed, key, target,
-		now)
-	if err != nil {
-		d.IncError(ctx)
-		log.Error(err, "dragonfly operator delete failed",
-			"pod", target.Namespace+"/"+target.Name)
-		return
-	}
-	if !didDelete {
-		// Quorum reservation denied — a sibling check already spent
-		// this workload's one-disruption slot this sweep. Clean
-		// deferral: no mutation ran, so the grant HealAllowedPersisted
-		// consumed bought no heal — hand it back (budget.go contract).
-		d.RefundGrant(ctx, now)
-		log.Info("DEFER: workload disruption already reserved this sweep",
-			"pod", target.Namespace+"/"+target.Name)
-		return
-	}
-	d.Census.MarkPodDeleted(target.UID)
 	p.drOpHealed.Stamp(stsKey, now)
 	log.Info("DELETE: dragonfly operator pod — masterless service, forcing re-election",
 		"pod", target.Namespace+"/"+target.Name, "service", sig.ns+"/"+sig.svc,
@@ -329,35 +316,20 @@ func (p *statefulMasterlessCheck) healDragonflyReplicaDeadlock(ctx context.Conte
 	// persisted cooldown with the mutex, on the Deps-wide memoized
 	// verdict): never kill a stateful pod mid-drain/upgrade; "cannot
 	// verify" fails closed like every other caller.
-	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Obj: sig.sts, AnnoKey: dragonflyPodHealAnno, Heals: &p.drPodHealed, Key: stsKey, Cooldown: dragonflyPodHealCooldown, Now: now})
-	if unverifiable {
-		d.IncError(ctx)
+	if d.DeletePodHealOutcome(ctx, log, probefw.PodHealOpts{
+		Check:             CheckNameStatefulMasterless,
+		HealKey:           stsKey,
+		TargetKey:         stsKey,
+		Pod:               target,
+		OwnerObj:          sig.sts,
+		AnnoKey:           dragonflyPodHealAnno,
+		Heals:             &p.drPodHealed,
+		Cooldown:          dragonflyPodHealCooldown,
+		Now:               now,
+		SkipDefaultMetric: true,
+	}) != probefw.DeleteApplied {
 		return
 	}
-	if !proceed {
-		return
-	}
-
-	// UID precondition (inside heal.DeletePod) closes the list→delete
-	// TOCTOU: a same-named replacement pod is not ours to reap.
-	didDelete, err := heal.DeletePod(ctx, d.CS, &p.drPodHealed, stsKey, target, now)
-	if err != nil {
-		d.IncError(ctx)
-		log.Error(err, "dragonfly dual-replica pod delete failed",
-			"pod", target.Namespace+"/"+target.Name)
-		return
-	}
-	if !didDelete {
-		// Quorum reservation denied — a sibling check already spent
-		// this workload's one-disruption slot this sweep. Clean
-		// deferral: no mutation ran, so the grant HealAllowedPersisted
-		// consumed bought no heal — hand it back (budget.go contract).
-		d.RefundGrant(ctx, now)
-		log.Info("DEFER: workload disruption already reserved this sweep",
-			"pod", target.Namespace+"/"+target.Name)
-		return
-	}
-	d.Census.MarkPodDeleted(target.UID)
 	dragonflyMasterlessPodHealsTotal.
 		WithLabelValues(sig.sts.Namespace, sig.sts.Name).Inc()
 	log.Info("DELETE: dragonfly dual-replica deadlock — lowest-ordinal pod deleted to force master re-election",

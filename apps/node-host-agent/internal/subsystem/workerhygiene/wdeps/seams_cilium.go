@@ -6,9 +6,11 @@ package wdeps
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/probee"
 )
 
@@ -27,10 +29,12 @@ type Cilium struct {
 	// Seam (default probee.UnixDelete).
 	UnixDelete func(ctx context.Context, socket, path string) error
 	// WGDump returns the raw `wg show cilium_wg0 dump` output —
-	// the zombie-peer evidence source (TSV: one interface
-	// line, then one 8-column line per peer). Seam (default execs
-	// wg through the hostexec runner).
+	// the legacy TSV zombie-peer test seam. Production uses WGPeersFn
+	// (NETLINK_GENERIC) whenever set.
 	WGDump func(ctx context.Context, hx *hostexec.Runner) (string, error)
+	// WGPeersFn queries WireGuard peer runtime statistics via
+	// NETLINK_GENERIC WG_CMD_GET_DEVICE (default netlinkx.WGDevicePeers).
+	WGPeersFn func(pid int, iface string) ([]netlinkx.WGPeer, error)
 	// MonotonicNow supplies "now" to the per-peer zombie state
 	// machine — seam so tests drive cycles (default time.Now).
 	MonotonicNow func() time.Time
@@ -67,6 +71,36 @@ type WGDumpPeer struct {
 	Handshake  int64  // latest handshake, unix seconds (0 = never)
 	RX         int64  // received bytes
 	TX         int64  // sent bytes
+}
+
+// NetlinkWGPeersToDump adapts netlinkx.WGPeer slices returned by
+// NETLINK_GENERIC WG_CMD_GET_DEVICE into WGDumpPeer records. Always returns a
+// non-nil slice so a zero-peer WireGuard interface stays distinguishable from a
+// probe error.
+func NetlinkWGPeersToDump(peers []netlinkx.WGPeer) []WGDumpPeer {
+	out := make([]WGDumpPeer, 0, len(peers))
+	for _, p := range peers {
+		allowed := "(none)"
+		if len(p.AllowedIPs) > 0 {
+			cidrs := make([]string, len(p.AllowedIPs))
+			for i, ipn := range p.AllowedIPs {
+				cidrs[i] = ipn.String()
+			}
+			allowed = strings.Join(cidrs, ",")
+		}
+		var hs int64
+		if !p.LastHandshake.IsZero() {
+			hs = p.LastHandshake.Unix()
+		}
+		out = append(out, WGDumpPeer{
+			Pub:        p.PublicKey,
+			AllowedIPs: allowed,
+			Handshake:  hs,
+			RX:         int64(p.RxBytes),
+			TX:         int64(p.TxBytes),
+		})
+	}
+	return out
 }
 
 // WGDumpPeers returns the parsed cilium_wg0 dump peer rows — the
@@ -211,6 +245,9 @@ func (s *Cilium) applyDefaults(c *Config) {
 			}
 			return hx.Exec(ctx, hostexec.NSAll, "wg", "show", iface, "dump")
 		}
+	}
+	if s.WGPeersFn == nil {
+		s.WGPeersFn = netlinkx.WGDevicePeers
 	}
 	if s.MonotonicNow == nil {
 		s.MonotonicNow = time.Now

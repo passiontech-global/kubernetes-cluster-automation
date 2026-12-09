@@ -13,11 +13,63 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 )
+
+const defaultTCPScanInterval = 60 * time.Second
+
+type tcpCensusCache struct {
+	mu      sync.Mutex
+	at      time.Time
+	scanned bool
+	census  netlinkx.TCPCensus
+	ok      bool
+}
+
+type tcpCensusSnapshot struct {
+	census netlinkx.TCPCensus
+	ok     bool
+}
+
+func (c *Collector) refreshTCPCensus(force bool) (netlinkx.TCPCensus, bool) {
+	now := c.cfg.Clock.Now()
+	c.tcp.mu.Lock()
+	if !force {
+		if age := now.Sub(c.tcp.at); c.cfg.collectCacheTTL >= 0 && c.tcp.scanned && age >= 0 && age < defaultTCPScanInterval {
+			census, ok := c.tcp.census, c.tcp.ok
+			c.tcp.mu.Unlock()
+			c.tcpCached.Store(&tcpCensusSnapshot{census: census, ok: ok})
+			return census, ok
+		}
+	}
+	c.tcp.mu.Unlock()
+
+	census, err := c.cfg.TCPCensusFn(1)
+	ok := err == nil
+
+	c.tcp.mu.Lock()
+	c.tcp.at = c.cfg.Clock.Now()
+	c.tcp.scanned = true
+	c.tcp.census = census
+	c.tcp.ok = ok
+	c.tcp.mu.Unlock()
+
+	c.tcpCached.Store(&tcpCensusSnapshot{census: census, ok: ok})
+	return census, ok
+}
+
+func (c *Collector) cachedTCPCensus() (netlinkx.TCPCensus, bool) {
+	snap := c.tcpCached.Load()
+	if snap == nil {
+		return netlinkx.TCPCensus{}, false
+	}
+	return snap.census, snap.ok
+}
 
 // tcpStateNames maps the kernel idiag_state ids the sock_diag dump
 // reports (include/net/tcp_states.h — the same numbering
@@ -41,9 +93,12 @@ var tcpStateNames = []struct {
 // the per-tuple hot-spot gauges all fold from the same
 // TCPCensus. A failed dump emits nothing: inconclusive, never a
 // fabricated zero census.
-func (c *Collector) collectTCPCensus(ch chan<- prometheus.Metric) {
-	census, err := c.cfg.TCPCensusFn(1)
-	if err != nil {
+func (c *Collector) collectTCPCensus(ch chan<- prometheus.Metric, sc scrapeCtx) {
+	census, ok := sc.tcpCensus, sc.tcpCensusOK
+	if sc.tcpCensusFresh {
+		census, ok = c.refreshTCPCensus(true)
+	}
+	if !ok {
 		return
 	}
 	// conntrack-port-pressure: the CLOSE_WAIT count rides the same

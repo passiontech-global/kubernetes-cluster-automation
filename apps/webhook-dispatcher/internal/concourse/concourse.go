@@ -24,6 +24,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/concourseauth"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 // Resource is one Concourse resource pinned to a GitHub repo. Repo is
@@ -85,6 +86,7 @@ type Config struct {
 type Client struct {
 	cfg  Config
 	http *http.Client
+	now  timex.Clock
 
 	// Precomputed URL prefixes derived from cfg in NewClient so
 	// CheckWebhook and getJSON never re-parse BaseURL or re-escape
@@ -159,18 +161,9 @@ func NewClient(cfg Config) (*Client, error) {
 	if base == "" {
 		return nil, errors.New("concourse: BaseURL is required")
 	}
-	u, err := url.Parse(base)
+	u, err := httpx.ParseHTTPBaseURL(base, httpx.AllowUserinfo())
 	if err != nil {
 		return nil, fmt.Errorf("concourse: invalid BaseURL: %w", err)
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return nil, fmt.Errorf("concourse: BaseURL must use http or https scheme, got %q", u.Scheme)
-	}
-	if u.Hostname() == "" {
-		return nil, errors.New("concourse: BaseURL must include a host")
-	}
-	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" {
-		return nil, errors.New("concourse: BaseURL must not include query parameters or a fragment")
 	}
 	if cfg.IndexTTL < 0 {
 		return nil, fmt.Errorf("concourse: IndexTTL must not be negative (%v)", cfg.IndexTTL)
@@ -190,8 +183,9 @@ func NewClient(cfg Config) (*Client, error) {
 	return &Client{
 		cfg:               cfg,
 		http:              hc,
+		now:               timex.NewClock(cfg.now),
 		cachedSafeBaseURL: safe,
-		cachedTrimmedBase: strings.TrimRight(safe, "/"),
+		cachedTrimmedBase: baseURL.String(),
 		cachedTeamPrefix:  "/api/v1/teams/" + url.PathEscape(cfg.Team) + "/",
 		cachedTokenQuery:  "?webhook_token=" + url.QueryEscape(cfg.WebhookToken),
 	}, nil

@@ -194,14 +194,36 @@ var (
 		[]string{"node"}, nil)
 )
 
+type inotifySnapshotData struct {
+	inst  uint64
+	watch uint64
+	top   []inotifyConsumer
+	ok    bool
+}
+
+func (c *Collector) refreshInotifySnapshot() inotifySnapshotData {
+	inst, watch, top, ok := c.inotifySnapshot()
+	d := inotifySnapshotData{inst: inst, watch: watch, top: top, ok: ok}
+	c.inotifyCached.Store(&d)
+	return d
+}
+
+func (c *Collector) cachedInotifySnapshot() inotifySnapshotData {
+	snap := c.inotifyCached.Load()
+	if snap == nil {
+		return inotifySnapshotData{}
+	}
+	return *snap
+}
+
 // collectInotify emits the two fill ratios — each only when the proc
 // walk succeeded cleanly AND its own limit file parses (same per-source
 // rule as conntrack).
-func (c *Collector) collectInotify(ch chan<- prometheus.Metric) {
-	inst, watch, top, ok := c.inotifySnapshot()
-	if !ok {
+func (c *Collector) collectInotify(ch chan<- prometheus.Metric, sc scrapeCtx) {
+	if !sc.inotify.ok {
 		return
 	}
+	inst, watch, top := sc.inotify.inst, sc.inotify.watch, sc.inotify.top
 	maxI, instOK := fsx.ReadUintFile(c.cfg.InotifyMaxInstancesFile)
 	maxW, watchOK := fsx.ReadUintFile(c.cfg.InotifyMaxWatchesFile)
 	if instOK && maxI > 0 {

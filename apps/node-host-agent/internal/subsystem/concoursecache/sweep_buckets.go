@@ -14,9 +14,20 @@ import (
 	"time"
 )
 
-func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, eff Config, doSlowScan, skipPR bool, log *slog.Logger) (uint64, map[string]uint64) {
+type partitionUnwalked struct {
+	rootBlocks uint64
+	entries    map[string]uint64
+}
+
+type partitionPruneResult struct {
+	total    uint64
+	buckets  map[string]uint64
+	unwalked *partitionUnwalked
+}
+
+func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, eff Config, doSlowScan, skipPR bool, priorUnwalked *partitionUnwalked, log *slog.Logger) partitionPruneResult {
 	if stepHeartbeat(ctx) {
-		return 0, nil
+		return partitionPruneResult{}
 	}
 	var walked map[string]uint64
 	if doSlowScan {
@@ -34,14 +45,14 @@ func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, e
 	// go-build + go-build-*: aggregate cap per partition + gocacheprog L1 ref-aware prune.
 	p.pruneGoBuildRoot(ctx, root, eff, walked, log)
 	if stepHeartbeat(ctx) {
-		return 0, nil
+		return partitionPruneResult{}
 	}
 
 	// cas-pkgs: flock-protected hardlink pool TTL + LRU cap.
 	sz, ok := p.pruneCasPkgsRoot(ctx, root, eff, log)
 	record("cas-pkgs", sz, ok)
 	if stepHeartbeat(ctx) {
-		return 0, nil
+		return partitionPruneResult{}
 	}
 	p.reclaimSlab()
 
@@ -53,18 +64,18 @@ func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, e
 	}
 	for _, b := range []string{"coverage", "sarif"} {
 		if stepHeartbeat(ctx) {
-			return 0, nil
+			return partitionPruneResult{}
 		}
 		sz, ok = p.pruneAgeBucketRoot(ctx, root, b, eff.ArtifactMaxAge, true, doSlowScan, log)
 		record(b, sz, ok)
 	}
 	if stepHeartbeat(ctx) {
-		return 0, nil
+		return partitionPruneResult{}
 	}
 	sz, ok = p.pruneCtrfRoot(ctx, root, eff.ArtifactMaxAge, eff.CtrfLedgerMaxBytes, doSlowScan, log)
 	record("ctrf", sz, ok)
 	if stepHeartbeat(ctx) {
-		return 0, nil
+		return partitionPruneResult{}
 	}
 	p.reclaimSlab()
 
@@ -72,14 +83,14 @@ func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, e
 	sz, ok = p.pruneAgeBucketRoot(ctx, root, "affected", eff.StaleMaxAge, false, doSlowScan, log)
 	record("affected", sz, ok)
 	if stepHeartbeat(ctx) {
-		return 0, nil
+		return partitionPruneResult{}
 	}
 
 	// go (GOPATH): 72h files + 2->1 GiB cap.
 	sz, ok = p.pruneAndCapBucketFilesRoot(ctx, root, "go", eff.GoPathMaxAge, eff.GoPathHighMark, eff.GoPathLowMark, log)
 	record("go", sz, ok)
 	if stepHeartbeat(ctx) {
-		return 0, nil
+		return partitionPruneResult{}
 	}
 
 	// ci-tool: keep latest 3 ci-tool-* binaries, prune older excess >60m.
@@ -90,19 +101,19 @@ func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, e
 	// turbo also enforces its 4GiB -> 2GiB file cap in one pass.
 	for _, b := range []string{"nx", "moon"} {
 		if stepHeartbeat(ctx) {
-			return 0, nil
+			return partitionPruneResult{}
 		}
 		sz, ok = p.pruneAgeBucketRoot(ctx, root, b, eff.GraphMaxAge, true, doSlowScan, log)
 		record(b, sz, ok)
 	}
 	if stepHeartbeat(ctx) {
-		return 0, nil
+		return partitionPruneResult{}
 	}
 	sz, ok = p.pruneAndCapBucketFilesRoot(ctx, root, "turbo",
 		eff.GraphMaxAge, eff.TurboHighMark, eff.TurboLowMark, log)
 	record("turbo", sz, ok)
 	if stepHeartbeat(ctx) {
-		return 0, nil
+		return partitionPruneResult{}
 	}
 	p.reclaimSlab()
 
@@ -111,55 +122,55 @@ func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, e
 	sz, ok = p.pruneBunRoot(ctx, root, eff, log)
 	record("bun", sz, ok)
 	if stepHeartbeat(ctx) {
-		return 0, nil
+		return partitionPruneResult{}
 	}
 	for _, b := range []string{"trivy", "sonar", "golangci-lint",
 		"uv", "pip", "bin", "py-tools", "uv-tools",
 		"npm", "pnpm", "cargo"} {
 		if stepHeartbeat(ctx) {
-			return 0, nil
+			return partitionPruneResult{}
 		}
 		sz, ok = p.pruneAgeBucketRoot(ctx, root, b, eff.ToolMaxAge, true, doSlowScan, log)
 		record(b, sz, ok)
 	}
 	if stepHeartbeat(ctx) {
-		return 0, nil
+		return partitionPruneResult{}
 	}
 	sz, ok = p.pruneProtoRoot(ctx, root, eff, doSlowScan, log)
 	record("proto", sz, ok)
 	if stepHeartbeat(ctx) {
-		return 0, nil
+		return partitionPruneResult{}
 	}
 	p.reclaimSlab()
 
 	sz, ok = p.pruneNodeDepsRoot(ctx, root, eff, doSlowScan, log)
 	record("node-deps", sz, ok)
 	if stepHeartbeat(ctx) {
-		return 0, nil
+		return partitionPruneResult{}
 	}
 	p.reclaimSlab()
 
 	if !doSlowScan {
-		return 0, nil
+		return partitionPruneResult{}
 	}
 	sz, ok = p.pruneMiseRoot(ctx, root, eff, log)
 	record("mise", sz, ok)
 	if stepHeartbeat(ctx) {
-		return 0, nil
+		return partitionPruneResult{}
 	}
 	p.reclaimSlab()
 
 	sz, ok = p.pruneGoModRoot(ctx, root, eff, log)
 	record("go-mod", sz, ok)
 	if stepHeartbeat(ctx) {
-		return 0, nil
+		return partitionPruneResult{}
 	}
 	p.reclaimSlab()
 
-	return summarizePartitionUsageRoot(ctx, root, walked, skipPR)
+	return summarizePartitionUsageRoot(ctx, root, walked, skipPR, priorUnwalked)
 }
 
-func summarizePartitionUsageRoot(ctx context.Context, root *os.Root, walked map[string]uint64, skipPR bool) (uint64, map[string]uint64) {
+func summarizePartitionUsageRoot(ctx context.Context, root *os.Root, walked map[string]uint64, skipPR bool, priorUnwalked *partitionUnwalked) partitionPruneResult {
 	buckets := make(map[string]uint64, len(walked)+1)
 	var total uint64
 	for k, v := range walked {
@@ -170,18 +181,36 @@ func summarizePartitionUsageRoot(ctx context.Context, root *os.Root, walked map[
 		buckets[canonicalSharedCacheBucket(k)] += v
 	}
 
+	if priorUnwalked != nil {
+		total += priorUnwalked.rootBlocks
+		buckets["other"] += priorUnwalked.rootBlocks
+		for name, sz := range priorUnwalked.entries {
+			if skipPR && name == "pr" {
+				continue
+			}
+			if _, done := walked[name]; done {
+				continue
+			}
+			total += sz
+			buckets[canonicalSharedCacheBucket(name)] += sz
+		}
+		return partitionPruneResult{total: total, buckets: buckets, unwalked: priorUnwalked}
+	}
+
+	unwalked := &partitionUnwalked{entries: make(map[string]uint64)}
 	if fi, err := root.Stat("."); err == nil {
 		b := entryBlocks(fi)
 		total += b
 		buckets["other"] += b
+		unwalked.rootBlocks = b
 	}
 	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
-		return total, buckets
+		return partitionPruneResult{total: total, buckets: buckets, unwalked: unwalked}
 	}
 	for _, e := range entries {
 		if stepHeartbeat(ctx) {
-			return total, buckets
+			return partitionPruneResult{total: total, buckets: buckets, unwalked: unwalked}
 		}
 		name := e.Name()
 		if _, done := walked[name]; done {
@@ -198,8 +227,9 @@ func summarizePartitionUsageRoot(ctx context.Context, root *os.Root, walked map[
 		}
 		total += sz
 		buckets[canonicalSharedCacheBucket(name)] += sz
+		unwalked.entries[name] = sz
 	}
-	return total, buckets
+	return partitionPruneResult{total: total, buckets: buckets, unwalked: unwalked}
 }
 
 func isCtrfExemptName(name string) bool {

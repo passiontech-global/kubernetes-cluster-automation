@@ -233,7 +233,10 @@ func (p *parser) parseTest() (expr, error) {
 		var args []expr
 		if p.at("(") {
 			p.next()
-			for !p.at(")") {
+			for n := 0; !p.at(")"); n++ {
+				if n >= exprMaxChain {
+					return nil, fmt.Errorf("expression chain exceeds %d links", exprMaxChain)
+				}
 				a, err := p.parseTernary()
 				if err != nil {
 					return nil, err
@@ -436,7 +439,10 @@ func (p *parser) parsePostfix() (expr, error) {
 func (p *parser) parseCallArgs(what string) ([]expr, []kwarg, error) {
 	var args []expr
 	var kw []kwarg
-	for !p.at(")") {
+	for n := 0; !p.at(")"); n++ {
+		if n >= exprMaxChain {
+			return nil, nil, fmt.Errorf("expression chain exceeds %d links", exprMaxChain)
+		}
 		if p.tok(0).kind == tokName && p.tok(1).kind == tokOp && p.tok(1).val == "=" {
 			kn := p.next().val
 			p.next()
@@ -521,7 +527,10 @@ func (p *parser) parsePrimary() (expr, error) {
 			// `[1 2]` as `[1, 2]`), while a trailing comma is legal —
 			// after a comma, `]` closes the list.
 			var items []expr
-			for !p.at("]") {
+			for n := 0; !p.at("]"); n++ {
+				if n >= exprMaxChain {
+					return nil, fmt.Errorf("expression chain exceeds %d links", exprMaxChain)
+				}
 				a, err := p.parseTernary()
 				if err != nil {
 					return nil, err
@@ -539,7 +548,10 @@ func (p *parser) parsePrimary() (expr, error) {
 			return listExpr(items), nil
 		case "{":
 			var pairs [][2]expr
-			for !p.at("}") {
+			for n := 0; !p.at("}"); n++ {
+				if n >= exprMaxChain {
+					return nil, fmt.Errorf("expression chain exceeds %d links", exprMaxChain)
+				}
 				k, err := p.parseTernary()
 				if err != nil {
 					return nil, err

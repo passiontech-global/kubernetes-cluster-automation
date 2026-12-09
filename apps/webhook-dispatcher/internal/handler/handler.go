@@ -28,6 +28,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/webhook-dispatcher/internal/concourse"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/webhook-dispatcher/internal/verify"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 // maxBodyBytes caps the webhook payload — GitHub deliveries are far
@@ -192,7 +193,7 @@ type Handler struct {
 	ipResolver *ClientIPResolver
 	preAuth    *preAuthLimiter
 	deduper    DeliveryDeduper
-	now        func() time.Time
+	now        timex.Clock
 	// drainMu guards draining + the request-scope wg.Add: Wait sets
 	// draining under this lock, and admit() takes the same lock to
 	// register — so once draining flips, no new request can slip a
@@ -224,7 +225,7 @@ func NewWithOptions(secret string, b Backend, opts Options) *Handler {
 		ipResolver: NewClientIPResolver(opts.TrustedProxyCIDRs),
 		preAuth:    newPreAuthLimiter(opts.MaxPreAuthPerIP),
 		deduper:    opts.Deduper,
-		now:        time.Now,
+		now:        timex.SystemClock,
 	}
 }
 

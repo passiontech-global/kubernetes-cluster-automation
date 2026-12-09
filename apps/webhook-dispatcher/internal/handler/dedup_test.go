@@ -15,6 +15,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/ledger"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 type spyDeduper struct {
@@ -177,7 +178,7 @@ func TestHandlerPostHMACDedupAndBadHMACIsolation(t *testing.T) {
 	spy := &spyDeduper{inner: NewDeliveryDeduper(5 * time.Minute)}
 	b := &fakeBackend{resources: testIndex(), status: http.StatusOK}
 	h := NewWithOptions(testSecret, b, Options{Deduper: spy})
-	h.now = curNow
+	h.now = timex.Clock(curNow)
 
 	dispatchedBefore := testutil.ToFloat64(deliveriesTotal.WithLabelValues("push", "dispatched"))
 	ignoredBefore := testutil.ToFloat64(deliveriesTotal.WithLabelValues("push", "ignored"))
@@ -391,7 +392,7 @@ func TestHandlerDedupDoesNotPoisonOn502(t *testing.T) {
 		},
 	}
 	h := NewWithOptions(testSecret, b, Options{Deduper: spy})
-	h.now = curNow
+	h.now = timex.Clock(curNow)
 
 	dedupBefore := testutil.ToFloat64(deliveriesDeduplicatedTotal)
 	const retryGUID = "50250250-2502-5025-0250-250250250250"

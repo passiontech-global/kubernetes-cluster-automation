@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 const (
@@ -373,6 +374,7 @@ func parseMarkdownHTMLChunks(text string, prefixUTF16, maxUTF16 int) (chunks []s
 	var codeBuf []string
 	codeUnits := 0
 	inCode := false
+	codeFenceLen := 0
 
 	flushCode := func() bool {
 		c := "<pre><code>" + html.EscapeString(strings.Join(codeBuf, "\n")) + "</code></pre>"
@@ -382,23 +384,29 @@ func parseMarkdownHTMLChunks(text string, prefixUTF16, maxUTF16 int) (chunks []s
 	}
 
 	for line := range strings.SplitSeq(text, "\n") {
-		if strings.HasPrefix(strings.TrimLeft(line, " \t"), "```") {
+		trimmedLeft := strings.TrimLeft(line, " \t")
+		if n := leadingBacktickFence(trimmedLeft); n > 0 {
 			if inCode {
-				inCode = false
-				proseHasLines = false
-				lastProseEmpty = false
-				if flushCode() {
-					return chunks, totalUTF16, true
+				if n >= codeFenceLen && strings.TrimSpace(trimmedLeft[n:]) == "" {
+					inCode = false
+					codeFenceLen = 0
+					proseHasLines = false
+					lastProseEmpty = false
+					if flushCode() {
+						return chunks, totalUTF16, true
+					}
+					continue
 				}
 			} else {
 				if flushQuote() {
 					return chunks, totalUTF16, true
 				}
 				inCode = true
+				codeFenceLen = n
 				proseHasLines = false
 				lastProseEmpty = false
+				continue
 			}
-			continue
 		}
 		if inCode {
 			if len(codeBuf) > 0 {
@@ -630,7 +638,7 @@ func (b *Bridge) paceTelegram(ctx context.Context) error {
 		wait := b.lastTelegramSent.Add(interval).Sub(now)
 		b.tgMu.Unlock()
 
-		if err := sleepWithContext(ctx, wait); err != nil {
+		if err := timex.SleepContext(ctx, wait); err != nil {
 			return err
 		}
 	}
@@ -704,7 +712,7 @@ func (b *Bridge) sendTelegramMessage(ctx context.Context, text, parseMode string
 		if resp.StatusCode == http.StatusTooManyRequests {
 			ra := b.extractTelegramRetryAfter(resp.Header, body)
 			if attempt == 0 {
-				if err := sleepWithContext(ctx, ra); err != nil {
+				if err := timex.SleepContext(ctx, ra); err != nil {
 					return err
 				}
 				continue

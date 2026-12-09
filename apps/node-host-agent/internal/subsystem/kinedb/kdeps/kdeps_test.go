@@ -971,3 +971,68 @@ func TestSSLModeResolutionAndPsqlPropagation(t *testing.T) {
 		t.Fatalf("env PGSSLMODE override DirectSSLMode = %q, want verify-full", got)
 	}
 }
+
+func TestEnvFileStatKeyCacheHitAndInvalidation(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not block root reads")
+	}
+	dir := t.TempDir()
+	envPath := filepath.Join(dir, "stack.env")
+	if err := os.WriteFile(envPath, []byte("POSTGRES_USER=kine\nPOSTGRES_PASSWORD=pw1\nPGSSLMODE=require\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := &Deps{Cfg: Config{EnvFile: envPath}}
+	if err := d.Cfg.ApplyDefaults(); err != nil {
+		t.Fatal(err)
+	}
+
+	u, p, ok := d.Creds()
+	if !ok || u != "kine" || p != "pw1" {
+		t.Fatalf("initial Creds = (%q, %q, %v)", u, p, ok)
+	}
+	if m := d.DirectSSLMode(); m != "require" {
+		t.Fatalf("initial DirectSSLMode = %q, want require", m)
+	}
+
+	// Revoke read permissions without changing dev:ino:size:mtime_ns; cached calls
+	// must still hit without reopening the file.
+	if err := os.Chmod(envPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(envPath, 0o600) }()
+
+	u2, p2, ok2 := d.Creds()
+	if !ok2 || u2 != "kine" || p2 != "pw1" {
+		t.Fatalf("cached Creds = (%q, %q, %v)", u2, p2, ok2)
+	}
+	if m2 := d.DirectSSLMode(); m2 != "require" {
+		t.Fatalf("cached DirectSSLMode = %q, want require", m2)
+	}
+
+	// Atomic replacement updates dev:ino:size:mtime_ns -> invalidates cache.
+	if err := os.Chmod(envPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tmpPath := envPath + ".tmp"
+	if err := os.WriteFile(tmpPath, []byte("POSTGRES_USER=kine2\nPOSTGRES_PASSWORD=pw2_rotated\nPGSSLMODE=verify-full\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpPath, envPath); err != nil {
+		t.Fatal(err)
+	}
+	u3, p3, ok3 := d.Creds()
+	if !ok3 || u3 != "kine2" || p3 != "pw2_rotated" {
+		t.Fatalf("post-rotate Creds = (%q, %q, %v)", u3, p3, ok3)
+	}
+	if m3 := d.DirectSSLMode(); m3 != "verify-full" {
+		t.Fatalf("post-rotate DirectSSLMode = %q, want verify-full", m3)
+	}
+
+	// Removal invalidates cache immediately.
+	if err := os.Remove(envPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok4 := d.Creds(); ok4 {
+		t.Fatal("expected Creds ok=false after .env removal")
+	}
+}

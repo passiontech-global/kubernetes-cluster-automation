@@ -624,4 +624,112 @@ func TestFluxStuckProgressingDedicatedEnvDryRunAndRefund(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("Gate 5: per-storageNS memo issues single RV=0 FieldSelector Secret LIST for multiple stuck HelmReleases", func(t *testing.T) {
+		testutil.CleanupMetric(t, fluxProgressingStuckGauge, "HelmRelease", "flux-system", "hr-alpha")
+		testutil.CleanupMetric(t, fluxProgressingStuckGauge, "HelmRelease", "flux-system", "hr-beta")
+
+		hrAlpha := makeFluxProgressingHR("flux-system", "hr-alpha", "10", "1.0.0", "10m", "", now.Add(-30*time.Minute))
+		_ = unstructured.SetNestedField(hrAlpha.Object, "alpha", "spec", "releaseName")
+		_ = unstructured.SetNestedField(hrAlpha.Object, "helm-storage", "spec", "storageNamespace")
+
+		hrBeta := makeFluxProgressingHR("flux-system", "hr-beta", "11", "1.0.0", "10m", "", now.Add(-30*time.Minute))
+		_ = unstructured.SetNestedField(hrBeta.Object, "beta", "spec", "releaseName")
+		_ = unstructured.SetNestedField(hrBeta.Object, "helm-storage", "spec", "storageNamespace")
+
+		recentAlphaPending := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "helm-storage",
+				Name:              "sh.helm.release.v1.alpha.v2",
+				CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Minute)),
+				Labels: map[string]string{
+					"owner":  "helm",
+					"name":   "alpha",
+					"status": "pending-upgrade",
+				},
+			},
+			Type: "helm.sh/release.v1",
+		}
+		deploy, pod, lease := makeFluxControllerInfra("helm-controller", "helm-controller-leader-election", "helm-controller-1", 2, 2*time.Second, now)
+		cs := fake.NewSimpleClientset(deploy, pod, lease, recentAlphaPending)
+
+		var secretListCount int
+		var sawTypeSelector bool
+		cs.PrependReactor("list", "secrets", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			secretListCount++
+			if la, ok := a.(k8stesting.ListAction); ok {
+				if la.GetListRestrictions().Fields != nil &&
+					la.GetListRestrictions().Fields.String() == "type=helm.sh/release.v1" {
+					sawTypeSelector = true
+				}
+			}
+			return false, nil, nil
+		})
+
+		dyn := testutil.NewDynWithCRDs(hrAlpha, hrBeta)
+		d := probetest.NewDeps(cs, dyn)
+		chk := newOpWorkqueueTestHarness(d)
+
+		for i := range 2 {
+			sweepTime := now.Add(time.Duration(i) * time.Minute)
+			renewFluxLease(t, cs, "helm-controller-leader-election", sweepTime.Add(-2*time.Second))
+			probetest.FreezeNow(d, sweepTime)
+			_ = probetest.Drive(t, t.Context(), d, chk)
+		}
+		if secretListCount != 0 {
+			t.Fatalf("expected 0 Secret LISTs before 3rd frozen sweep, got %d", secretListCount)
+		}
+
+		// Sweep 3: both HelmReleases hit Gate 5 in the same storageNS -> only 1 Secret LIST!
+		lastSweep := now.Add(2 * time.Minute)
+		renewFluxLease(t, cs, "helm-controller-leader-election", lastSweep.Add(-2*time.Second))
+		probetest.FreezeNow(d, lastSweep)
+		res := probetest.Drive(t, t.Context(), d, chk)
+		if res.Pass {
+			t.Fatal("expected hr-beta (no pending Secret) to trigger failure while hr-alpha is suppressed")
+		}
+		if secretListCount != 1 {
+			t.Fatalf("Secret LIST count across 2 HelmReleases in same storageNS = %d, want 1", secretListCount)
+		}
+		if !sawTypeSelector {
+			t.Fatal("expected FieldSelector type=helm.sh/release.v1 on Helm release Secret LIST")
+		}
+		if v := promtestutil.ToFloat64(fluxProgressingStuckGauge.WithLabelValues("HelmRelease", "flux-system", "hr-alpha")); v != 0 {
+			t.Fatalf("hr-alpha gauge = %v, want 0 (suppressed by recent pending Secret)", v)
+		}
+		if v := promtestutil.ToFloat64(fluxProgressingStuckGauge.WithLabelValues("HelmRelease", "flux-system", "hr-beta")); v != 1 {
+			t.Fatalf("hr-beta gauge = %v, want 1", v)
+		}
+
+		// Verify Meta client path and ResourceVersion="0" + memoization across repeated lookups.
+		metaClient := testutil.NewMetaClient(testutil.MetaObj("v1", "Secret", recentAlphaPending.ObjectMeta))
+		metaLists := 0
+		metaClient.(interface {
+			PrependReactor(string, string, k8stesting.ReactionFunc)
+		}).PrependReactor("list", "secrets", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			metaLists++
+			if la, ok := a.(k8stesting.ListAction); ok {
+				if la.GetListRestrictions().Fields == nil ||
+					la.GetListRestrictions().Fields.String() != "type=helm.sh/release.v1" {
+					t.Fatalf("meta FieldSelector = %v, want type=helm.sh/release.v1", la.GetListRestrictions().Fields)
+				}
+			}
+			return false, nil, nil
+		})
+		dMeta := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+		dMeta.Meta = metaClient
+		opChk := &operatorWorkqueueCheck{Deps: dMeta}
+		memo := map[string]fluxProgSecretMemoEntry{}
+		items1, err := opChk.listHelmReleaseSecretsMemo(t.Context(), "helm-storage", memo)
+		if err != nil || len(items1) != 1 {
+			t.Fatalf("listHelmReleaseSecretsMemo #1 = (%d, %v), want (1, nil)", len(items1), err)
+		}
+		items2, err := opChk.listHelmReleaseSecretsMemo(t.Context(), "helm-storage", memo)
+		if err != nil || len(items2) != 1 {
+			t.Fatalf("listHelmReleaseSecretsMemo #2 = (%d, %v), want (1, nil)", len(items2), err)
+		}
+		if metaLists != 1 {
+			t.Fatalf("meta Secret LIST count with memo = %d, want 1", metaLists)
+		}
+	})
 }

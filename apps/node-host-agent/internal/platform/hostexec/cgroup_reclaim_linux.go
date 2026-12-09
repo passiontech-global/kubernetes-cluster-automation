@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 )
 
 const (
@@ -97,8 +99,8 @@ func selfCgroupSwapDisabled(cgDir, procMeminfoPath string) bool {
 			return true
 		}
 	}
-	swapKB, ok := readMeminfoFieldKB(procMeminfoPath, "SwapTotal:")
-	return ok && swapKB == 0
+	mi, err := procfs.ReadMeminfo(procMeminfoPath)
+	return err == nil && mi.HasSwapTotal && mi.SwapTotalKB == 0
 }
 
 func readMemoryStatField(statPath, key string) (int64, bool) {
@@ -109,24 +111,6 @@ func readMemoryStatField(statPath, key string) (int64, bool) {
 	for line := range strings.SplitSeq(string(data), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) == 2 && fields[0] == key {
-			v, perr := strconv.ParseInt(fields[1], 10, 64)
-			return v, perr == nil
-		}
-	}
-	return 0, false
-}
-
-func readMeminfoFieldKB(meminfoPath, prefix string) (int64, bool) {
-	data, err := os.ReadFile(meminfoPath)
-	if err != nil {
-		return 0, false
-	}
-	for line := range strings.SplitSeq(string(data), "\n") {
-		if !strings.HasPrefix(line, prefix) {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) >= 2 {
 			v, perr := strconv.ParseInt(fields[1], 10, 64)
 			return v, perr == nil
 		}

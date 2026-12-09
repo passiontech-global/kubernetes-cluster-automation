@@ -157,6 +157,9 @@ func TestApplyDefaultsSystemdDelegation(t *testing.T) {
 	if !f.Ran("wg show cilium_wg0 dump") {
 		t.Fatalf("wg argv wrong: %s", f.Joined())
 	}
+	if cfg.Seams.Cilium.WGPeersFn == nil {
+		t.Fatal("Cilium.WGPeersFn not defaulted to netlinkx.WGDevicePeers")
+	}
 }
 
 // TestApplyDefaultsPodLogFnDelegation: with a kube client wired the

@@ -22,17 +22,12 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/certx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/poolx"
 )
@@ -304,172 +299,30 @@ func (a *certDriftAuditor) auditLiveSockets(ctx context.Context) error {
 func (a *certDriftAuditor) collectTLSSecretMeta(ctx context.Context) (map[secretMetricKey]tlsSecretMeta, error) {
 	log := logf.FromContext(ctx)
 	out := map[secretMetricKey]tlsSecretMeta{}
-	present := map[secretMetricKey]bool{}
-	opts := metav1.ListOptions{
-		FieldSelector:   "type=kubernetes.io/tls",
-		Limit:           kube.DefaultListPageSize,
-		ResourceVersion: "0",
-	}
-
-	var err error
-	if a.meta != nil {
-		// Metadata-first path: avoid pulling Secret bodies across the wire and
-		// re-parsing tls.crt whenever (UID, ResourceVersion) is unchanged.
-		var items []metav1.PartialObjectMetadata
-		items, err = k8smeta.ListPartialOrFallback(ctx, a.meta, a.cs, a.dyn,
-			corev1.SchemeGroupVersion.WithResource("secrets"),
-			metav1.NamespaceAll, opts)
-		if err == nil {
-			for i := range items {
-				if cerr := ctx.Err(); cerr != nil {
-					err = cerr
-					break
-				}
-				m := &items[i]
-				key := secretMetricKey{m.Namespace, m.Name}
-				if entry, hit := a.lookupTLSSecretCacheEntry(key, m.UID, m.ResourceVersion); hit {
-					present[key] = true
-					if !entry.invalid {
-						out[key] = entry.meta
-					}
-					continue
-				}
-				s, getErr := a.cs.CoreV1().Secrets(m.Namespace).Get(ctx, m.Name, metav1.GetOptions{})
-				if getErr != nil {
-					if cerr := ctx.Err(); cerr != nil {
-						err = cerr
-						break
-					}
-					if !apierrors.IsNotFound(getErr) && !apierrors.IsForbidden(getErr) {
-						metrics.IncError(a.queue)
-						log.Error(getErr, "tls secret get failed", "secret", m.Namespace+"/"+m.Name)
-						present[key] = true
-						if prev, ok := a.tlsMetaCache[key]; ok && !prev.invalid {
-							out[key] = prev.meta
-						}
-					}
-					continue
-				}
-				if s.Type != corev1.SecretTypeTLS {
-					continue
-				}
-				present[key] = true
-				if meta, ok := a.extractTLSSecretMeta(log, s); ok {
-					out[key] = meta
-				}
+	present, err := a.scanTLSSecrets(
+		ctx,
+		func(m *metav1.PartialObjectMetadata, entry tlsSecretCacheEntry) {
+			if !entry.invalid {
+				out[secretMetricKey{m.Namespace, m.Name}] = entry.meta
 			}
-		}
-	} else {
-		err = kube.ListEach(ctx, opts, kube.Secrets(a.cs, metav1.NamespaceAll), func(items []corev1.Secret) error {
-			for i := range items {
-				s := &items[i]
-				if s.Type != corev1.SecretTypeTLS {
-					continue
-				}
-				key := secretMetricKey{s.Namespace, s.Name}
-				present[key] = true
-				if meta, ok := a.extractTLSSecretMeta(log, s); ok {
-					out[key] = meta
-				}
+		},
+		func(s *corev1.Secret) {
+			if meta, ok := a.extractTLSSecretMeta(log, s); ok {
+				out[secretMetricKey{s.Namespace, s.Name}] = meta
 			}
-			return nil
-		})
-	}
+		},
+		func(_ *metav1.PartialObjectMetadata, key secretMetricKey) {
+			if prev, ok := a.tlsMetaCache[key]; ok && !prev.invalid {
+				out[key] = prev.meta
+			}
+		},
+	)
 	if err == nil {
 		a.pruneTLSSecretMetaCache(present)
 		a.liveRunSecretMeta = out
 		a.liveRunSecretSet = true
 	}
 	return out, err
-}
-
-func (a *certDriftAuditor) lookupTLSSecretCacheEntry(key secretMetricKey, uid types.UID, rv string) (tlsSecretCacheEntry, bool) {
-	if uid == "" || rv == "" || a.tlsMetaCache == nil {
-		return tlsSecretCacheEntry{}, false
-	}
-	entry, ok := a.tlsMetaCache[key]
-	if !ok || entry.uid != uid || entry.rv != rv {
-		return tlsSecretCacheEntry{}, false
-	}
-	return entry, true
-}
-
-func (a *certDriftAuditor) cacheTLSSecretEntry(key secretMetricKey, s *corev1.Secret, entry tlsSecretCacheEntry) {
-	if s.UID == "" || s.ResourceVersion == "" {
-		return
-	}
-	if a.tlsMetaCache == nil {
-		a.tlsMetaCache = map[secretMetricKey]tlsSecretCacheEntry{}
-	}
-	entry.uid = s.UID
-	entry.rv = s.ResourceVersion
-	a.tlsMetaCache[key] = entry
-}
-
-func (a *certDriftAuditor) extractTLSSecretMeta(log logr.Logger, s *corev1.Secret) (tlsSecretMeta, bool) {
-	key := secretMetricKey{s.Namespace, s.Name}
-	if entry, ok := a.lookupTLSSecretCacheEntry(key, s.UID, s.ResourceVersion); ok {
-		return entry.meta, !entry.invalid
-	}
-	chain := certx.ParsePEMChain(s.Data["tls.crt"])
-	if chain.LeafErr != nil {
-		log.Error(chain.LeafErr, "tls.crt parse failed",
-			"secret", s.Namespace+"/"+s.Name)
-		a.cacheTLSSecretEntry(key, s, tlsSecretCacheEntry{invalid: true})
-		return tlsSecretMeta{}, false
-	}
-	if !chain.HasCert {
-		log.Info("skip: tls secret carries no decodable tls.crt PEM",
-			"secret", s.Namespace+"/"+s.Name)
-		a.cacheTLSSecretEntry(key, s, tlsSecretCacheEntry{invalid: true})
-		return tlsSecretMeta{}, false
-	}
-	for _, perr := range chain.ParseErrors {
-		log.V(1).Info("skip: unparseable chain certificate in tls.crt",
-			"secret", s.Namespace+"/"+s.Name, "error", perr)
-	}
-	leafCert := chain.Leaf
-	earliestNotAfter := chain.EarliestNotAfter
-	if leafCert.SerialNumber == nil {
-		a.cacheTLSSecretEntry(key, s, tlsSecretCacheEntry{invalid: true})
-		return tlsSecretMeta{}, false
-	}
-	dnsName := ""
-	if len(leafCert.DNSNames) > 0 {
-		dnsName = leafCert.DNSNames[0]
-	}
-	meta := tlsSecretMeta{
-		name:         s.Name,
-		serialHex:    leafCert.SerialNumber.Text(16),
-		notAfter:     earliestNotAfter,
-		creationTime: s.CreationTimestamp.Time,
-		dnsName:      dnsName,
-		dnsNames:     append([]string(nil), leafCert.DNSNames...),
-		ipNames:      certIPStrings(leafCert.IPAddresses),
-		commonName:   leafCert.Subject.CommonName,
-	}
-	a.cacheTLSSecretEntry(key, s, tlsSecretCacheEntry{meta: meta})
-	return meta, true
-}
-
-func (a *certDriftAuditor) pruneTLSSecretMetaCache(present map[secretMetricKey]bool) {
-	for k := range a.tlsMetaCache {
-		if !present[k] {
-			delete(a.tlsMetaCache, k)
-		}
-	}
-}
-
-// cachedTLSSecretMeta returns the TLS-Secret census Check B built this
-// sweep. run() orders auditTLSSecrets before auditLiveSockets, so the
-// live-socket audit reuses it instead of listing all TLS Secrets a
-// second time. Unit tests that drive auditLiveSockets directly see an
-// empty cache and fall back to their own list.
-func (a *certDriftAuditor) cachedTLSSecretMeta() map[secretMetricKey]tlsSecretMeta {
-	if !a.liveRunSecretSet {
-		return nil
-	}
-	return a.liveRunSecretMeta
 }
 
 func runProbePool(ctx context.Context, prober liveCertProber, targets []liveProbeTarget) {

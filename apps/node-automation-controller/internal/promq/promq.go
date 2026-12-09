@@ -229,3 +229,12 @@ func (c *Client) InstantQuery(ctx context.Context, endpoint, query string) ([]Sa
 	}
 	return out, nil
 }
+
+// SumSamples totals the Sample values in a slice (returning 0 on empty).
+func SumSamples(samples []Sample) float64 {
+	total := 0.0
+	for _, s := range samples {
+		total += s.Value
+	}
+	return total
+}

@@ -791,10 +791,15 @@ func runTier2Tests(t *testing.T, binPath string, sem chan struct{}) {
 				},
 				Status: corev1.PodStatus{Phase: corev1.PodRunning},
 			})
-			// Ensure linkerd-protocol-detection-stall (which uses metadata-only AllReplicaSets) finishes its
-			// census after deployment-rollout-wedge (which uses typed AllTypedReplicaSets) hits FluxPatchGate
-			// in the same sweep, so linkerd exercises the released workload reservation & refunded grant.
-			srv.addDelayRule(http.MethodGet, "/apis/apps/v1/replicasets", "PartialObjectMetadataList", 150*time.Millisecond)
+			// Ensure linkerd-protocol-detection-stall finishes its census after deployment-rollout-wedge
+			// hits FluxPatchGate in the same sweep, so linkerd exercises the released workload reservation
+			// & refunded grant. Because AllReplicaSets now reuses AllTypedReplicaSets when already
+			// populated, delay AllDeployments (which deployment-rollout-wedge reads before
+			// AllTypedReplicaSets) by 80ms so linkerd reaches AllReplicaSets while typedReplicaSets is
+			// still unpopulated and pays the 250ms PartialObjectMetadataList delay, giving
+			// deployment-rollout-wedge plenty of headroom after 80ms to hit FluxPatchGate and refund.
+			srv.addDelayRule(http.MethodGet, "/apis/apps/v1/deployments", "", 80*time.Millisecond)
+			srv.addDelayRule(http.MethodGet, "/apis/apps/v1/replicasets", "PartialObjectMetadataList", 250*time.Millisecond)
 			proc, metricsURL, _ := startReqManager(t, binPath, srv, []string{
 				"CLUSTER_HEALTH_PROBES_INTERVAL=5s",
 				"NODE_AUTOMATION_HEAL_BUDGET_MAX=1",

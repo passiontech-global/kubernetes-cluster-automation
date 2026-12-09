@@ -417,136 +417,14 @@ func removeSubtreeGentleRoot(ctx context.Context, root *os.Root, rel string, pvc
 }
 
 func removeSubtreeGentleRootWithStat(ctx context.Context, root *os.Root, rel string, pvcDev uint64, freed *atomic.Int64, count *int, fstatatFn func(*dirFDBatch, string) (unix.Stat_t, error)) error {
-	fi, err := root.Lstat(rel)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	if pvcDev != 0 {
-		if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Dev != pvcDev {
-			return fmt.Errorf("%w: %s", errCrossDeviceMount, rel)
-		}
-	}
-	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-		if err := unlinkRootNoFollow(root, rel, 0); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-		freed.Add(int64(entryBlocks(fi)))
-		return yieldEvery(ctx, count)
-	}
-
-	sub, err := openSubRootNoSymlink(root, rel)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	rootDev, devOK := rootDevID(sub)
-	if !devOK {
-		_ = sub.Close()
-		return fmt.Errorf("%w: fstat %s", errCrossDeviceMount, rel)
-	}
-	if pvcDev != 0 && rootDev != pvcDev {
-		_ = sub.Close()
-		return fmt.Errorf("%w: %s (dev=%d want=%d)", errCrossDeviceMount, rel, rootDev, pvcDev)
-	}
-	if fstatatFn == nil {
-		fstatatFn = func(b *dirFDBatch, p string) (unix.Stat_t, error) {
-			return b.fstatat(p)
-		}
-	}
-	batch := newDirFDBatch(sub, 64)
-	var dirs []string
-	var walkErr error
-	_ = fs.WalkDir(sub.FS(), ".", func(subRel string, d fs.DirEntry, werr error) error {
-		if cerr := ctx.Err(); cerr != nil {
-			return cerr
-		}
-		if werr != nil {
-			if walkErr == nil {
-				walkErr = werr
-			}
-			if d != nil && d.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if d.IsDir() && d.Type()&fs.ModeSymlink == 0 {
-			if subRel != "." {
-				st, serr := fstatatFn(batch, subRel)
-				if serr != nil {
-					if walkErr == nil {
-						walkErr = fmt.Errorf("%w: fstatat %s/%s: %w", errCrossDeviceMount, rel, subRel, serr)
-					}
-					return fs.SkipDir
-				}
-				if st.Dev != rootDev {
-					if walkErr == nil {
-						walkErr = fmt.Errorf("%w: %s/%s (dev=%d want=%d)", errCrossDeviceMount, rel, subRel, st.Dev, rootDev)
-					}
-					return fs.SkipDir
-				}
-				dirs = append(dirs, subRel)
-			}
-			return nil
-		}
-		var blocks int64
-		info, ierr := d.Info()
-		if ierr != nil {
-			if errors.Is(ierr, fs.ErrNotExist) {
-				return nil
-			}
-			if walkErr == nil {
-				walkErr = ierr
-			}
-			return nil
-		}
-		if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Dev != rootDev {
-			if walkErr == nil {
-				walkErr = fmt.Errorf("%w: %s/%s", errCrossDeviceMount, rel, subRel)
-			}
-			return nil
-		}
-		blocks = int64(entryBlocks(info))
-		uerr := batch.unlink(subRel, 0)
-		if isPermErr(uerr) {
-			batch.chmodDirWritable(path.Dir(subRel))
-			uerr = batch.unlink(subRel, 0)
-		}
-		if uerr == nil {
-			freed.Add(blocks)
-		} else if !errors.Is(uerr, fs.ErrNotExist) && walkErr == nil {
-			walkErr = uerr
-		}
-		return yieldEvery(ctx, count)
+	return removeSubtreeOneFS(ctx, root, rel, subtreeRemoveOpts{
+		parentDev:        pvcDev,
+		allowChmod:       true,
+		chmodOuterParent: true,
+		freed:            freed,
+		yieldCount:       count,
+		fstatatFn:        fstatatFn,
 	})
-	for i := len(dirs) - 1; i >= 0; i-- {
-		if ctx.Err() != nil {
-			batch.close()
-			_ = sub.Close()
-			return ctx.Err()
-		}
-		rerr := batch.unlink(dirs[i], unix.AT_REMOVEDIR)
-		if isPermErr(rerr) {
-			batch.chmodDirWritable(path.Dir(dirs[i]))
-			rerr = batch.unlink(dirs[i], unix.AT_REMOVEDIR)
-		}
-		if rerr != nil && !errors.Is(rerr, fs.ErrNotExist) && walkErr == nil {
-			walkErr = rerr
-		}
-	}
-	batch.close()
-	_ = sub.Close()
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if walkErr != nil {
-		return walkErr
-	}
-	return removeEmptyDirAT(root, rel)
 }
 
 func yieldEvery(ctx context.Context, count *int) error {

@@ -145,6 +145,29 @@ func TestValidateHTTPURL(t *testing.T) {
 	}
 }
 
+func TestParseHTTPBaseURL(t *testing.T) {
+	u, err := ParseHTTPBaseURL("  https://api.example.com:8443/v2///  ")
+	if err != nil || u.String() != "https://api.example.com:8443/v2" {
+		t.Fatalf("ParseHTTPBaseURL = (%v, %v), want https://api.example.com:8443/v2", u, err)
+	}
+	if _, err := ParseHTTPBaseURL("https://user:supersecret@example.com/api"); err == nil || strings.Contains(err.Error(), "supersecret") {
+		t.Fatalf("expected ParseHTTPBaseURL to reject userinfo by default without leaking secret, got %v", err)
+	}
+	uAuth, err := ParseHTTPBaseURL("https://user:pass@example.com/prefix/", AllowUserinfo())
+	if err != nil || uAuth.String() != "https://user:pass@example.com/prefix" {
+		t.Fatalf("ParseHTTPBaseURL(AllowUserinfo) = (%v, %v)", uAuth, err)
+	}
+	for _, bad := range []string{
+		"https://example.com/api?q=1",
+		"https://example.com/api#frag",
+		"http://example.com:0",
+	} {
+		if _, err := ParseHTTPBaseURL(bad, AllowUserinfo()); err == nil {
+			t.Fatalf("expected ParseHTTPBaseURL(%q) to fail", bad)
+		}
+	}
+}
+
 func TestVerifyHMACSHA256Header(t *testing.T) {
 	secret := []byte("top-secret-key")
 	body := []byte(`{"hello":"world"}`)
@@ -175,6 +198,17 @@ func TestVerifyHMACSHA256Header(t *testing.T) {
 	}
 	if VerifyHMACSHA256Header([]byte("wrong"), body, sig) {
 		t.Fatal("wrong secret must fail verification")
+	}
+
+	rawSig, ok := ParseSHA256Signature(sig)
+	if !ok || len(rawSig) != sha256.Size {
+		t.Fatalf("ParseSHA256Signature(%q) = (%x, %v)", sig, rawSig, ok)
+	}
+	if _, ok := ParseSHA256Signature("sha1=deadbeef"); ok {
+		t.Fatal("ParseSHA256Signature accepted non-sha256 header")
+	}
+	if !VerifyHMACSHA256(secret, body, sig) || VerifyHMACSHA256(nil, body, sig) {
+		t.Fatal("VerifyHMACSHA256 unexpected result")
 	}
 }
 

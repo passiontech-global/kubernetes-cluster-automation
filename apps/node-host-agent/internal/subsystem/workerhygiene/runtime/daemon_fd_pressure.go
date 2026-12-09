@@ -17,7 +17,9 @@ package runtime
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -328,15 +330,22 @@ func (c *DaemonFDPressureCheck) evaluateMetaDB(ctx context.Context, now time.Tim
 }
 
 func (c *DaemonFDPressureCheck) sampleFDCategories(pid, capEntries int) []fdCategoryCount {
+	if capEntries <= 0 {
+		return nil
+	}
 	fdDir := c.d.Proc.File(pid, "fd")
-	entries, err := os.ReadDir(fdDir)
+	f, err := os.Open(fdDir)
 	if err != nil {
 		return nil
 	}
+	defer func() { _ = f.Close() }()
+	names, err := f.Readdirnames(capEntries)
+	if len(names) == 0 && err != nil && !errors.Is(err, io.EOF) {
+		return nil
+	}
 	counts := map[string]int{}
-	n := min(len(entries), capEntries)
-	for _, ent := range entries[:n] {
-		target, err := os.Readlink(filepath.Join(fdDir, ent.Name()))
+	for _, name := range names {
+		target, err := os.Readlink(filepath.Join(fdDir, name))
 		if err != nil {
 			continue
 		}

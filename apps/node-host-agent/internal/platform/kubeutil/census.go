@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,7 +37,8 @@ const (
 	censusShortWatchMaxCloses = 3
 )
 
-// CensusPod retains only the Pod fields needed for dead-pod IP classification.
+// CensusPod retains only the Pod fields needed for dead-pod IP classification
+// and Calico peer readiness checks.
 type CensusPod struct {
 	Namespace   string
 	Name        string
@@ -44,6 +46,7 @@ type CensusPod struct {
 	K8sApp      string
 	Phase       corev1.PodPhase
 	HostNetwork bool
+	Deleting    bool
 	PodIP       string
 	PodIPs      []string
 	Ready       bool
@@ -51,16 +54,22 @@ type CensusPod struct {
 }
 
 // CensusNode retains only the Node fields needed for PodCIDR, node IP,
-// readiness/role classification, and Cilium/Calico exemptions/drift checks.
+// readiness/role classification, GPU capacity, and Cilium/Calico checks.
 type CensusNode struct {
-	Name        string
-	Addresses   []string
-	InternalIPs []string
-	PodCIDR     string
-	PodCIDRs    []string
-	NodeReady   bool
-	Labels      map[string]string
-	Annotations map[string]string
+	Name           string
+	Addresses      []string
+	InternalIPs    []string
+	PodCIDR        string
+	PodCIDRs       []string
+	NodeReady      bool
+	Deleting       bool
+	Labels         map[string]string
+	Annotations    map[string]string
+	GPUAllocatable int64
+	GPUCapacity    int64
+	MIGAllocatable int64
+	MIGCapacity    int64
+	IsMIG          bool
 }
 
 // CensusEndpoint retains only the EndpointSlice endpoint addresses and readiness.
@@ -93,6 +102,9 @@ var retainedNodeAnnotations = []string{
 	"io.cilium.network.ipv4-cilium-host",
 	"io.cilium.network.ipv6-cilium-host",
 	"projectcalico.org/IPv4Address",
+	"projectcalico.org/WireguardPublicKey",
+	"projectcalico.org/IPv4VXLANTunnelAddr",
+	"projectcalico.org/IPv4IPIPTunnelAddr",
 	nodecond.AnnoCiliumCTFlushUntil,
 }
 
@@ -119,6 +131,7 @@ func projectPod(p *corev1.Pod) (string, CensusPod) {
 		K8sApp:      p.Labels["k8s-app"],
 		Phase:       p.Status.Phase,
 		HostNetwork: p.Spec.HostNetwork,
+		Deleting:    p.DeletionTimestamp != nil,
 		PodIP:       p.Status.PodIP,
 		PodIPs:      ips,
 		Ready:       ready,
@@ -162,15 +175,41 @@ func projectNode(n *corev1.Node) (string, CensusNode) {
 			annos[k] = v
 		}
 	}
+	var gpuAlloc, gpuCap, migAlloc, migCap int64
+	var isMIG bool
+	if q, has := n.Status.Allocatable["nvidia.com/gpu"]; has {
+		gpuAlloc = q.Value()
+	}
+	if q, has := n.Status.Capacity["nvidia.com/gpu"]; has {
+		gpuCap = q.Value()
+	}
+	for resName, q := range n.Status.Capacity {
+		if strings.HasPrefix(string(resName), "nvidia.com/mig-") && q.Value() > 0 {
+			isMIG = true
+			migCap += q.Value()
+		}
+	}
+	for resName, q := range n.Status.Allocatable {
+		if strings.HasPrefix(string(resName), "nvidia.com/mig-") && q.Value() > 0 {
+			isMIG = true
+			migAlloc += q.Value()
+		}
+	}
 	return n.Name, CensusNode{
-		Name:        n.Name,
-		Addresses:   addrs,
-		InternalIPs: internalIPs,
-		PodCIDR:     n.Spec.PodCIDR,
-		PodCIDRs:    slices.Clone(n.Spec.PodCIDRs),
-		NodeReady:   nodeReady,
-		Labels:      labels,
-		Annotations: annos,
+		Name:           n.Name,
+		Addresses:      addrs,
+		InternalIPs:    internalIPs,
+		PodCIDR:        n.Spec.PodCIDR,
+		PodCIDRs:       slices.Clone(n.Spec.PodCIDRs),
+		NodeReady:      nodeReady,
+		Deleting:       n.DeletionTimestamp != nil,
+		Labels:         labels,
+		Annotations:    annos,
+		GPUAllocatable: gpuAlloc,
+		GPUCapacity:    gpuCap,
+		MIGAllocatable: migAlloc,
+		MIGCapacity:    migCap,
+		IsMIG:          isMIG,
 	}
 }
 
@@ -237,6 +276,7 @@ func ProjectEndpointSlice(sl *discoveryv1.EndpointSlice) CensusEndpointSlice {
 type censusStore[T any] struct {
 	mu             sync.RWMutex
 	items          map[string]T
+	cached         []T // immutable CoW snapshot; invalidated on replace/upsert/remove
 	synced         bool
 	healthy        bool
 	forbiddenUntil time.Time
@@ -263,6 +303,7 @@ func (s *censusStore[T]) settle() {
 func (s *censusStore[T]) replace(next map[string]T) {
 	s.mu.Lock()
 	s.items = next
+	s.cached = nil
 	s.synced = true
 	s.healthy = true
 	s.forbiddenUntil = time.Time{}
@@ -273,13 +314,17 @@ func (s *censusStore[T]) replace(next map[string]T) {
 func (s *censusStore[T]) upsert(key string, val T) {
 	s.mu.Lock()
 	s.items[key] = val
+	s.cached = nil
 	s.healthy = true
 	s.mu.Unlock()
 }
 
 func (s *censusStore[T]) remove(key string) {
 	s.mu.Lock()
-	delete(s.items, key)
+	if _, ok := s.items[key]; ok {
+		delete(s.items, key)
+		s.cached = nil
+	}
 	s.healthy = true
 	s.mu.Unlock()
 }
@@ -336,18 +381,33 @@ func (s *censusStore[T]) snapshot(ctx context.Context, started bool) ([]T, bool)
 	}
 	now := s.now()
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if !s.synced || !s.healthy {
+	if !s.synced || !s.healthy || (!s.forbiddenUntil.IsZero() && now.Before(s.forbiddenUntil) && s.forbiddenUntil.Sub(now) <= censusForbiddenBackoff) {
+		s.mu.RUnlock()
 		return nil, false
 	}
-	if !s.forbiddenUntil.IsZero() && now.Before(s.forbiddenUntil) && s.forbiddenUntil.Sub(now) <= censusForbiddenBackoff {
+	if cached := s.cached; cached != nil {
+		s.mu.RUnlock()
+		return cached, true
+	}
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.synced || !s.healthy || (!s.forbiddenUntil.IsZero() && now.Before(s.forbiddenUntil) && s.forbiddenUntil.Sub(now) <= censusForbiddenBackoff) {
 		return nil, false
 	}
-	out := make([]T, 0, len(s.items))
+	if s.cached != nil {
+		return s.cached, true
+	}
+	snap := make([]T, 0, len(s.items))
 	for _, v := range s.items {
-		out = append(out, v)
+		snap = append(snap, v)
 	}
-	return out, true
+	// Clip cap == len so callers appending to the snapshot cannot overwrite the
+	// shared backing array.
+	snap = snap[:len(snap):len(snap)]
+	s.cached = snap
+	return snap, true
 }
 
 // ClusterCensus maintains shared, minimal-projection reflector stores for
@@ -764,7 +824,8 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	return timex.Sleep(ctx, d) == nil
 }
 
-// Pods returns the projected Pod snapshot and true when synced and healthy.
+// Pods returns an immutable copy-on-write snapshot of projected Pods and true
+// when synced and healthy. Callers MUST NOT mutate the returned slice.
 func (c *ClusterCensus) Pods(ctx context.Context) ([]CensusPod, bool) {
 	if c == nil || !c.started.Load() {
 		return nil, false
@@ -773,7 +834,8 @@ func (c *ClusterCensus) Pods(ctx context.Context) ([]CensusPod, bool) {
 	return c.pods.snapshot(ctx, true)
 }
 
-// Nodes returns the projected Node snapshot and true when synced and healthy.
+// Nodes returns an immutable copy-on-write snapshot of projected Nodes and true
+// when synced and healthy. Callers MUST NOT mutate the returned slice.
 func (c *ClusterCensus) Nodes(ctx context.Context) ([]CensusNode, bool) {
 	if c == nil || !c.started.Load() {
 		return nil, false
@@ -782,7 +844,9 @@ func (c *ClusterCensus) Nodes(ctx context.Context) ([]CensusNode, bool) {
 	return c.nodes.snapshot(ctx, true)
 }
 
-// EndpointSlices returns the projected EndpointSlice snapshot and true when synced and healthy.
+// EndpointSlices returns an immutable copy-on-write snapshot of projected
+// EndpointSlices and true when synced and healthy. Callers MUST NOT mutate
+// the returned slice.
 func (c *ClusterCensus) EndpointSlices(ctx context.Context) ([]CensusEndpointSlice, bool) {
 	if c == nil || !c.started.Load() {
 		return nil, false

@@ -9,13 +9,12 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 func TestCollectXFSFragmentationMetricEndToEnd(t *testing.T) {
 	cfg, _ := fixture(t)
-	now := time.Unix(1760000000, 0)
-	cfg.Clock = timex.NewCell(func() time.Time { return now })
+	fc, cell := newFakeClock(time.Unix(1760000000, 0))
+	cfg.Clock = cell
 	testutil.WriteFile(t, cfg.MountinfoFile,
 		"36 1 259:1 / /var/lib/k0s rw - xfs /dev/nvme0n1p1 rw\n")
 
@@ -45,7 +44,7 @@ total free blocks 100000
 	}
 
 	// Sample 2 (+30m): confirmed -> exports 0.90.
-	now = now.Add(30 * time.Minute)
+	fc.Advance(30 * time.Minute)
 	c.Latches().refreshLatches(context.Background())
 	v, ok := metricValue(t, c, "node_host_agent_xfs_free_fragmentation_ratio", lbl)
 	if !ok || math.Abs(v-0.90) > 1e-6 {
@@ -53,7 +52,7 @@ total free blocks 100000
 	}
 
 	// Recovery (+30m): pruned cleanly.
-	now = now.Add(30 * time.Minute)
+	fc.Advance(30 * time.Minute)
 	freeBlocks = 500
 	c.Latches().refreshLatches(context.Background())
 	if _, ok := metricValue(t, c, "node_host_agent_xfs_free_fragmentation_ratio", lbl); ok {

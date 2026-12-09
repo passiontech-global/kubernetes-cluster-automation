@@ -380,20 +380,16 @@ func (c *csiReadonlyVolumeCheck) run(ctx context.Context, sc *probefw.SweepConte
 			continue
 		}
 
-		proceed, unverifiable, evicted, refused, evErr := sc.Deps.EvictPodV(
-			ctx, sc.Log, &sc.Deps.Heals, healKey, csiReadonlyPVCCooldown, pod, sc.Now)
-		if unverifiable || evErr != nil {
-			sc.Deps.IncError(ctx)
-			if evErr != nil {
-				sc.Log.Error(evErr, "csi-readonly pod eviction failed",
-					"pod", pod.Namespace+"/"+pod.Name, "pvc", cand.pvcKey)
-			}
-			continue
-		}
-		if !proceed || refused {
-			continue
-		}
-		if evicted {
+		outcome := sc.Deps.EvictPodHeal(ctx, sc.Log, probefw.PodEvictOpts{
+			Check:             CheckNameCSIReadonlyVolumeGuard,
+			HealKey:           healKey,
+			TargetKey:         cand.pvcKey,
+			Pod:               pod,
+			Cooldown:          csiReadonlyPVCCooldown,
+			Now:               sc.Now,
+			SkipDefaultMetric: true,
+		})
+		if outcome == probefw.EvictApplied {
 			evictedCount++
 			c.pvcEvicted6h.Stamp(cand.pvcKey, sc.Now)
 			csiReadonlyEvictedTotal.WithLabelValues(pod.Namespace).Inc()
