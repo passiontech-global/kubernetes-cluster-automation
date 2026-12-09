@@ -426,6 +426,30 @@ func (p *dsRolloutWedgeCheck) maybeHealPod(ctx context.Context,
 		return
 	}
 	healKey := probefw.SelfHealKey(CheckNameDaemonSetRolloutWedge, dsKey)
+	targetKey := dsWedgeTargetKey(ds, pod)
+	if pod.DeletionTimestamp == nil {
+		if deps.DeletePodHealOutcome(ctx, log, probefw.PodHealOpts{
+			Check:             CheckNameDaemonSetRolloutWedge,
+			HealKey:           healKey,
+			TargetKey:         targetKey,
+			Pod:               pod,
+			OwnerObj:          ds,
+			Cooldown:          dsWedgeHealCooldown,
+			Now:               now,
+			Scope:             heal.ScopeClusterWideOnly,
+			UseTargetBreaker:  true,
+			SkipDefaultMetric: true,
+			RefundOnForbidden: true,
+		}) == probefw.DeleteApplied {
+			healed[dsKey] = true
+			sc.Report.Find("healed: deleted wedging pod " + pod.Namespace + "/" +
+				pod.Name + " on " + dsKey)
+			log.Info("ACTION: deleted wedging DaemonSet pod to unstick rollout",
+				"daemonset", dsKey, "pod", pod.Namespace+"/"+pod.Name)
+		}
+		return
+	}
+
 	proceed, unverifiable := deps.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Obj: ds, Heals: &deps.Heals, Key: healKey, Cooldown: dsWedgeHealCooldown, Now: now})
 	switch {
 	case unverifiable:
@@ -439,7 +463,6 @@ func (p *dsRolloutWedgeCheck) maybeHealPod(ctx context.Context,
 	// failure — re-deleting every sweep is churn. The PVC/old-revision
 	// and dead-node proof were already applied by blockingPod; here
 	// the grant buys the mutation, so refund it on a circuit denial.
-	targetKey := dsWedgeTargetKey(ds, pod)
 	if allowed, reason := deps.TryAcquireTarget(ctx,
 		CheckNameDaemonSetRolloutWedge, targetKey, now); !allowed {
 		deps.RefundGrant(ctx, now)
@@ -450,16 +473,10 @@ func (p *dsRolloutWedgeCheck) maybeHealPod(ctx context.Context,
 	if deps.Policy != nil {
 		ctx = heal.WithPolicy(ctx, deps.Policy)
 	}
-	var deleted bool
-	var err error
-	if pod.DeletionTimestamp != nil {
-		// Already Terminating on a vanished/fenced node — a plain
-		// delete is an apiserver no-op, so the force path (grace=0)
-		// is required. blockingPod proved no PVC and no live kubelet.
-		deleted, err = heal.ForceDeletePod(ctx, deps.CS, &deps.Heals, healKey, pod, now)
-	} else {
-		deleted, err = heal.DeletePod(ctx, deps.CS, &deps.Heals, healKey, pod, now)
-	}
+	// Already Terminating on a vanished/fenced node — a plain
+	// delete is an apiserver no-op, so the force path (grace=0)
+	// is required. blockingPod proved no PVC and no live kubelet.
+	deleted, err := heal.ForceDeletePod(ctx, deps.CS, &deps.Heals, healKey, pod, now)
 	if err != nil {
 		if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
 			deps.RefundTarget(ctx, CheckNameDaemonSetRolloutWedge, targetKey, now)

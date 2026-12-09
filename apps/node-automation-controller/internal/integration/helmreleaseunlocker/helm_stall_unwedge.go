@@ -264,7 +264,7 @@ func (u *helmReleaseUnlocker) unwedgeDue(ctx context.Context,
 		if heal.ObjectSelfHealMode(ctx, hr) == "" && heal.ObjectSelfHealMode(ctx, dep) != "" {
 			targetObj = dep
 		}
-		if heal.CheckDryRunAt(ctx, u.cs, targetObj, "unwedge-helmrelease", now) {
+		if heal.ResolvePolicy(ctx, nil).CheckDryRunAt(ctx, u.cs, targetObj, "unwedge-helmrelease", now) {
 			heal.ResolvePolicy(ctx, nil).RefundGrant(now)
 			continue
 		}

@@ -84,9 +84,5 @@ func (g *APFBudgetGate) Finish(ctx context.Context) {
 
 // SumPromSamples totals a PromQuery sample slice (returning 0 on empty).
 func SumPromSamples(samples []promq.Sample) float64 {
-	total := 0.0
-	for _, s := range samples {
-		total += s.Value
-	}
-	return total
+	return promq.SumSamples(samples)
 }

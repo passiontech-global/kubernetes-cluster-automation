@@ -238,7 +238,7 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 		return false, nil
 	}
 
-	if heal.CheckDryRunAt(ctx, u.cs, hr, "unlock-pending-helmrelease", nowT) {
+	if heal.ResolvePolicy(ctx, nil).CheckDryRunAt(ctx, u.cs, hr, "unlock-pending-helmrelease", nowT) {
 		heal.ResolvePolicy(ctx, nil).RefundGrant(nowT)
 		return false, nil
 	}

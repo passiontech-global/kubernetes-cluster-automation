@@ -39,7 +39,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
@@ -578,40 +577,27 @@ func (c *distCSILockGuardCheck) healCSIRBDPlugins(
 		}
 
 		healKey := probefw.SelfHealKey(CheckNameDistributedCSILockGuard, "csi-rbdplugin/"+cand.targetNode)
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeNode, NodeName: cand.targetNode, Heals: &c.Heals, Key: healKey, Cooldown: distCSIHealCooldown, Now: now})
-		if unverifiable {
-			c.IncError(ctx)
+		outcome := c.DeletePodHealOutcome(ctx, log, probefw.PodHealOpts{
+			Check:             CheckNameDistributedCSILockGuard,
+			HealKey:           healKey,
+			TargetKey:         "csi-rbdplugin/" + cand.targetNode,
+			Pod:               pluginPod,
+			Cooldown:          distCSIHealCooldown,
+			Now:               now,
+			Scope:             heal.ScopeNode,
+			RefundOnForbidden: true,
+		})
+		if outcome == probefw.DeleteUnverifiable {
 			return
 		}
-		if !proceed {
-			continue
+		if outcome == probefw.DeleteApplied {
+			bounced++
+			log.Info("DELETE: bounced csi-rbdplugin pod after confirmed dead old node",
+				"pluginPod", pluginPod.Namespace+"/"+pluginPod.Name,
+				"targetNode", cand.targetNode,
+				"oldNode", cand.oldNode,
+				"oldNodeState", cand.oldNodeState)
 		}
-
-		deleted, derr := heal.DeletePod(ctx, c.CS, &c.Heals, healKey, pluginPod, now)
-		if derr != nil {
-			if apierrors.IsForbidden(derr) {
-				c.RefundGrant(ctx, now)
-				log.V(1).Info("csi-rbdplugin pod delete forbidden (403) — deferred",
-					"pluginPod", pluginPod.Namespace+"/"+pluginPod.Name, "node", cand.targetNode)
-				continue
-			}
-			c.IncError(ctx)
-			log.Error(derr, "csi-rbdplugin pod delete failed",
-				"pluginPod", pluginPod.Namespace+"/"+pluginPod.Name, "node", cand.targetNode)
-			continue
-		}
-		if !deleted {
-			c.RefundGrant(ctx, now)
-			continue
-		}
-		c.Census.MarkPodDeleted(pluginPod.UID)
-		metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameDistributedCSILockGuard).Inc()
-		bounced++
-		log.Info("DELETE: bounced csi-rbdplugin pod after confirmed dead old node",
-			"pluginPod", pluginPod.Namespace+"/"+pluginPod.Name,
-			"targetNode", cand.targetNode,
-			"oldNode", cand.oldNode,
-			"oldNodeState", cand.oldNodeState)
 	}
 }
 

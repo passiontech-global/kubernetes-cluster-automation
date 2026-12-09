@@ -25,6 +25,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -270,91 +271,97 @@ func (j *failedJobsJanitor) clusterPodUsesClaimRefWithCensus(ctx context.Context
 	return pr.inUseClaims[ref.Name], nil, cached
 }
 
-func (j *failedJobsJanitor) unstickVolumeSnapshot(ctx context.Context, vs *unstructured.Unstructured, finalizers []string) (bool, []string) {
-	if j.dyn == nil {
-		return false, finalizers
-	}
-	log := logf.FromContext(ctx)
-	vscName, _ := k8smeta.NestedString(vs.Object, "status", "boundVolumeSnapshotContentName")
-	if vscName == "" {
-		vscName, _ = k8smeta.NestedString(vs.Object, "spec", "source", "volumeSnapshotContentName")
-	}
-	if vscName == "" {
-		return false, finalizers
-	}
-	_, err := j.dyn.Resource(k8smeta.GVRVolumeSnapshotContent).Get(ctx, vscName, metav1.GetOptions{})
-	switch {
-	case err == nil:
-		return false, finalizers // counterpart still exists
-	case apierrors.IsNotFound(err):
-		// counterpart gone — safe to strip this finalizer below
-	case apierrors.IsForbidden(err):
-		// Tolerated RBAC sub-failure: fail closed (keep the finalizer),
-		// but do NOT IncError — the run absorbs it and only the errors
-		// it returns are counted by the periodic wrapper. V(1) keeps
-		// the log from spamming every sweep.
-		log.V(1).Info("SKIP: counterpart VolumeSnapshotContent lookup forbidden — keeping bound-protection",
-			"volumesnapshot", vs.GetNamespace()+"/"+vs.GetName(), "vsc", vscName, "error", err)
-		return false, finalizers
-	default:
-		metrics.IncError(j.queue)
-		log.Error(err, "counterpart VolumeSnapshotContent lookup failed — fail closed",
-			"volumesnapshot", vs.GetNamespace()+"/"+vs.GetName(), "vsc", vscName)
-		return false, finalizers
+type snapshotUnstickSpec struct {
+	targetKind          string // log field key ("volumesnapshot" / "volumesnapshotcontent")
+	targetLabel         string // display name ("volumesnapshot" / "volumesnapshotcontent")
+	targetGVR           schema.GroupVersionResource
+	targetFinalizer     string
+	action              string
+	counterpartKind     string // log message kind ("VolumeSnapshotContent" / "VolumeSnapshot")
+	counterpartLogField string // log field key ("vsc" / "vs")
+	counterpartGVR      schema.GroupVersionResource
+	resolveCounterpart  func(obj *unstructured.Unstructured) (ns, name, display string, ok bool)
+	targetDisplay       func(obj *unstructured.Unstructured) string
+}
+
+var (
+	vsUnstickSpec = snapshotUnstickSpec{
+		targetKind:          "volumesnapshot",
+		targetLabel:         "volumesnapshot",
+		targetGVR:           k8smeta.GVRVolumeSnapshot,
+		targetFinalizer:     vsBoundProtectionFinalizer,
+		action:              "strip-volumesnapshot-bound-protection",
+		counterpartKind:     "VolumeSnapshotContent",
+		counterpartLogField: "vsc",
+		counterpartGVR:      k8smeta.GVRVolumeSnapshotContent,
+		resolveCounterpart: func(vs *unstructured.Unstructured) (string, string, string, bool) {
+			vscName, _ := k8smeta.NestedString(vs.Object, "status", "boundVolumeSnapshotContentName")
+			if vscName == "" {
+				vscName, _ = k8smeta.NestedString(vs.Object, "spec", "source", "volumeSnapshotContentName")
+			}
+			if vscName == "" {
+				return "", "", "", false
+			}
+			return "", vscName, vscName, true
+		},
+		targetDisplay: func(vs *unstructured.Unstructured) string {
+			return vs.GetNamespace() + "/" + vs.GetName()
+		},
 	}
 
-	remaining := withoutFinalizer(finalizers, vsBoundProtectionFinalizer)
-	payload, err := kube.MergePatchFinalizers(vs.GetResourceVersion(), remaining)
-	if err != nil {
-		metrics.IncError(j.queue)
-		return false, finalizers
+	vscUnstickSpec = snapshotUnstickSpec{
+		targetKind:          "volumesnapshotcontent",
+		targetLabel:         "volumesnapshotcontent",
+		targetGVR:           k8smeta.GVRVolumeSnapshotContent,
+		targetFinalizer:     vscBoundProtectionFinalizer,
+		action:              "strip-volumesnapshotcontent-bound-protection",
+		counterpartKind:     "VolumeSnapshot",
+		counterpartLogField: "vs",
+		counterpartGVR:      k8smeta.GVRVolumeSnapshot,
+		resolveCounterpart: func(vsc *unstructured.Unstructured) (string, string, string, bool) {
+			vsNS, _ := k8smeta.NestedString(vsc.Object, "spec", "volumeSnapshotRef", "namespace")
+			vsName, _ := k8smeta.NestedString(vsc.Object, "spec", "volumeSnapshotRef", "name")
+			if vsNS == "" || vsName == "" {
+				return "", "", "", false
+			}
+			return vsNS, vsName, vsNS + "/" + vsName, true
+		},
+		targetDisplay: func(vsc *unstructured.Unstructured) string {
+			return vsc.GetName()
+		},
 	}
-	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-		CS:     j.cs,
-		Obj:    vs,
-		Action: "strip-volumesnapshot-bound-protection",
-		Now:    j.now.Now(),
-	}, func(ctx context.Context) error {
-		_, perr := j.dyn.Resource(k8smeta.GVRVolumeSnapshot).Namespace(vs.GetNamespace()).
-			Patch(ctx, vs.GetName(), types.MergePatchType, payload, metav1.PatchOptions{})
-		return perr
-	})
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return true, nil
-		}
-		if apierrors.IsConflict(err) {
-			return false, finalizers
-		}
-		if apierrors.IsForbidden(err) {
-			log.V(1).Info("SKIP: volumesnapshot patch forbidden — keeping bound-protection",
-				"volumesnapshot", vs.GetNamespace()+"/"+vs.GetName(), "error", err)
-			return false, finalizers
-		}
-		metrics.IncError(j.queue)
-		log.Error(err, "volumesnapshot bound-protection finalizer strip failed",
-			"volumesnapshot", vs.GetNamespace()+"/"+vs.GetName())
-		return false, finalizers
-	}
-	if !executed {
-		return false, finalizers
-	}
-	log.Info("ACTION: removed orphan volumesnapshot-bound-protection finalizer",
-		"volumesnapshot", vs.GetNamespace()+"/"+vs.GetName(), "remaining", len(remaining))
-	return len(remaining) == 0, remaining
+)
+
+func (j *failedJobsJanitor) unstickVolumeSnapshot(ctx context.Context, vs *unstructured.Unstructured, finalizers []string) (bool, []string) {
+	return j.unstickSnapshotCounterpart(ctx, vs, finalizers, vsUnstickSpec)
 }
 
 func (j *failedJobsJanitor) unstickVolumeSnapshotContent(ctx context.Context, vsc *unstructured.Unstructured, finalizers []string) (bool, []string) {
+	return j.unstickSnapshotCounterpart(ctx, vsc, finalizers, vscUnstickSpec)
+}
+
+func (j *failedJobsJanitor) unstickSnapshotCounterpart(
+	ctx context.Context,
+	obj *unstructured.Unstructured,
+	finalizers []string,
+	spec snapshotUnstickSpec,
+) (bool, []string) {
 	if j.dyn == nil {
 		return false, finalizers
 	}
 	log := logf.FromContext(ctx)
-	vsNS, _ := k8smeta.NestedString(vsc.Object, "spec", "volumeSnapshotRef", "namespace")
-	vsName, _ := k8smeta.NestedString(vsc.Object, "spec", "volumeSnapshotRef", "name")
-	if vsNS == "" || vsName == "" {
+	cpNS, cpName, cpDisplay, ok := spec.resolveCounterpart(obj)
+	if !ok {
 		return false, finalizers
 	}
-	_, err := j.dyn.Resource(k8smeta.GVRVolumeSnapshot).Namespace(vsNS).Get(ctx, vsName, metav1.GetOptions{})
+	rc := j.dyn.Resource(spec.counterpartGVR)
+	var err error
+	if cpNS != "" {
+		_, err = rc.Namespace(cpNS).Get(ctx, cpName, metav1.GetOptions{})
+	} else {
+		_, err = rc.Get(ctx, cpName, metav1.GetOptions{})
+	}
+	targetDisplay := spec.targetDisplay(obj)
 	switch {
 	case err == nil:
 		return false, finalizers // counterpart still exists
@@ -365,30 +372,35 @@ func (j *failedJobsJanitor) unstickVolumeSnapshotContent(ctx context.Context, vs
 		// but do NOT IncError — the run absorbs it and only the errors
 		// it returns are counted by the periodic wrapper. V(1) keeps
 		// the log from spamming every sweep.
-		log.V(1).Info("SKIP: counterpart VolumeSnapshot lookup forbidden — keeping bound-protection",
-			"volumesnapshotcontent", vsc.GetName(), "vs", vsNS+"/"+vsName, "error", err)
+		log.V(1).Info("SKIP: counterpart "+spec.counterpartKind+" lookup forbidden — keeping bound-protection",
+			spec.targetKind, targetDisplay, spec.counterpartLogField, cpDisplay, "error", err)
 		return false, finalizers
 	default:
 		metrics.IncError(j.queue)
-		log.Error(err, "counterpart VolumeSnapshot lookup failed — fail closed",
-			"volumesnapshotcontent", vsc.GetName(), "vs", vsNS+"/"+vsName)
+		log.Error(err, "counterpart "+spec.counterpartKind+" lookup failed — fail closed",
+			spec.targetKind, targetDisplay, spec.counterpartLogField, cpDisplay)
 		return false, finalizers
 	}
 
-	remaining := withoutFinalizer(finalizers, vscBoundProtectionFinalizer)
-	payload, err := kube.MergePatchFinalizers(vsc.GetResourceVersion(), remaining)
+	remaining := withoutFinalizer(finalizers, spec.targetFinalizer)
+	payload, err := kube.MergePatchFinalizers(obj.GetResourceVersion(), remaining)
 	if err != nil {
 		metrics.IncError(j.queue)
 		return false, finalizers
 	}
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
 		CS:     j.cs,
-		Obj:    vsc,
-		Action: "strip-volumesnapshotcontent-bound-protection",
+		Obj:    obj,
+		Action: spec.action,
 		Now:    j.now.Now(),
-	}, func(ctx context.Context) error {
-		_, perr := j.dyn.Resource(k8smeta.GVRVolumeSnapshotContent).
-			Patch(ctx, vsc.GetName(), types.MergePatchType, payload, metav1.PatchOptions{})
+	}, func(pctx context.Context) error {
+		tc := j.dyn.Resource(spec.targetGVR)
+		var perr error
+		if ns := obj.GetNamespace(); ns != "" {
+			_, perr = tc.Namespace(ns).Patch(pctx, obj.GetName(), types.MergePatchType, payload, metav1.PatchOptions{})
+		} else {
+			_, perr = tc.Patch(pctx, obj.GetName(), types.MergePatchType, payload, metav1.PatchOptions{})
+		}
 		return perr
 	})
 	if err != nil {
@@ -399,20 +411,20 @@ func (j *failedJobsJanitor) unstickVolumeSnapshotContent(ctx context.Context, vs
 			return false, finalizers
 		}
 		if apierrors.IsForbidden(err) {
-			log.V(1).Info("SKIP: volumesnapshotcontent patch forbidden — keeping bound-protection",
-				"volumesnapshotcontent", vsc.GetName(), "error", err)
+			log.V(1).Info("SKIP: "+spec.targetLabel+" patch forbidden — keeping bound-protection",
+				spec.targetKind, targetDisplay, "error", err)
 			return false, finalizers
 		}
 		metrics.IncError(j.queue)
-		log.Error(err, "volumesnapshotcontent bound-protection finalizer strip failed",
-			"volumesnapshotcontent", vsc.GetName())
+		log.Error(err, spec.targetLabel+" bound-protection finalizer strip failed",
+			spec.targetKind, targetDisplay)
 		return false, finalizers
 	}
 	if !executed {
 		return false, finalizers
 	}
-	log.Info("ACTION: removed orphan volumesnapshotcontent-bound-protection finalizer",
-		"volumesnapshotcontent", vsc.GetName(), "remaining", len(remaining))
+	log.Info("ACTION: removed orphan "+spec.targetLabel+"-bound-protection finalizer",
+		spec.targetKind, targetDisplay, "remaining", len(remaining))
 	return len(remaining) == 0, remaining
 }
 

@@ -17,6 +17,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -168,7 +169,20 @@ func TestServiceEndpointsHygieneGuardDetectionAndPruning(t *testing.T) {
 	svcWarnUpd.Spec.PublishNotReadyAddresses = true
 	_, _ = cs.CoreV1().Services("apps").Update(t.Context(), svcWarnUpd, metav1.UpdateOptions{})
 
-	probetest.FreezeNow(p, base.Add(5*time.Minute))
+	// Within HeavyCadence (30m): returns cached Result without issuing Endpoints LISTs.
+	var cachedLists int
+	cs.PrependReactor("list", "endpoints", func(ktesting.Action) (bool, runtime.Object, error) {
+		cachedLists++
+		return false, nil, nil
+	})
+	probetest.FreezeNow(p, base.Add(10*time.Minute))
+	resCached := probetest.Drive(t, t.Context(), p, chk)
+	if resCached.Pass || cachedLists != 0 {
+		t.Fatalf("expected cached failure with 0 Endpoints LISTs inside 30m HeavyCadence, got pass=%v lists=%d", resCached.Pass, cachedLists)
+	}
+
+	// Past HeavyCadence (>=30m): re-scans and observes resolution -> Pass + pruned gauges.
+	probetest.FreezeNow(p, base.Add(probefw.HeavyScanInterval+time.Minute))
 	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if !res2.Pass {
 		t.Fatalf("expected Pass after resolution, got %+v", res2)
@@ -222,7 +236,7 @@ func TestServiceEndpointsHygieneGuardCarryLedgerOn403(t *testing.T) {
 			Status: metav1.StatusFailure, Code: http.StatusForbidden, Reason: metav1.StatusReasonForbidden,
 		}}
 	})
-	probetest.FreezeNow(p, base.Add(5*time.Minute))
+	probetest.FreezeNow(p, base.Add(probefw.HeavyScanInterval+time.Minute))
 	r2 := probetest.Drive(t, t.Context(), p, chk)
 	if r2.Pass || r2.Infra != nil {
 		t.Fatalf("expected carried Pass=false Infra=nil on 403 with held tuple, got %+v", r2)

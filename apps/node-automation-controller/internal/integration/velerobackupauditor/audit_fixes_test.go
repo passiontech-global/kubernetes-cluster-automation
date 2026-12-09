@@ -18,6 +18,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -517,4 +518,49 @@ func TestH6H14M27M28M29VeleroAuditFixes(t *testing.T) {
 			t.Fatalf("Everest New stuck = %v, want 1", got)
 		}
 	})
+}
+
+func TestVeleroWarmCensusReusedForAgentAndServerPods(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	agentPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "velero",
+			Name:      "node-agent-abc",
+			UID:       "uid-agent-1",
+			Labels:    map[string]string{"name": "node-agent"},
+		},
+		Spec:   corev1.PodSpec{NodeName: "node-1"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	cs := kfake.NewSimpleClientset(agentPod)
+	census := kube.NewSharedCensus(time.Minute)
+	census.Now = func() time.Time { return now }
+	if _, err := census.Pods(t.Context(), cs); err != nil {
+		t.Fatalf("warm census.Pods: %v", err)
+	}
+
+	var podLists int
+	cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		podLists++
+		return false, nil, nil
+	})
+
+	a := newVeleroAuditor(newDynFake(), now)
+	a.cs = cs
+	a.census = census
+
+	pvb := testutil.Unstructured(veleroPVBGVR.GroupVersion().WithKind("PodVolumeBackup"), "apps", "pvb-1", map[string]any{
+		"spec": map[string]any{"node": "node-1"},
+	})
+	cache := &veleroAgentPodCache{}
+	got, err := a.pvbAgentPod(t.Context(), pvb, cache)
+	if err != nil {
+		t.Fatalf("pvbAgentPod: %v", err)
+	}
+	if got == nil || got.Name != agentPod.Name {
+		t.Fatalf("pvbAgentPod = %v, want %s", got, agentPod.Name)
+	}
+	if podLists != 0 {
+		t.Fatalf("warm SharedCensus should avoid pod LISTs, got %d", podLists)
+	}
 }

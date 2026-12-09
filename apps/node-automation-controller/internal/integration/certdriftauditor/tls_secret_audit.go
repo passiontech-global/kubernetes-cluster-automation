@@ -8,6 +8,7 @@ package certdriftauditor
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"strings"
 	"time"
@@ -20,7 +21,6 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -42,25 +42,23 @@ func (a *certDriftAuditor) auditTLSSecrets(ctx context.Context) error {
 	var replicated []replicatedSecretRef
 	var replicateToSources []replicateToSourceRef
 	transientReplFailed := map[replicationMetricKey]bool{}
-	presentTLS := map[secretMetricKey]bool{}
 	secretMeta := map[secretMetricKey]tlsSecretMeta{}
-	opts := metav1.ListOptions{
-		FieldSelector:   "type=kubernetes.io/tls",
-		Limit:           kube.DefaultListPageSize,
-		ResourceVersion: "0",
-	}
 
 	recordSecret := func(s *corev1.Secret, src string, targets []string) {
 		if s.Type != corev1.SecretTypeTLS {
 			return
 		}
 		key := secretMetricKey{s.Namespace, s.Name}
-		presentTLS[key] = true
 		if src != "" {
+			crt := s.Data["tls.crt"]
 			replicated = append(replicated, replicatedSecretRef{
-				namespace: s.Namespace, name: s.Name,
-				source: src, dest: s.Data["tls.crt"],
-				obj: &corev1.Secret{ObjectMeta: *s.ObjectMeta.DeepCopy()},
+				namespace:  s.Namespace,
+				name:       s.Name,
+				source:     src,
+				dest:       crt,
+				destSHA256: sha256.Sum256(crt),
+				hasSHA256:  true,
+				obj:        &corev1.Secret{ObjectMeta: *s.ObjectMeta.DeepCopy()},
 			})
 		}
 		if len(targets) > 0 {
@@ -77,94 +75,66 @@ func (a *certDriftAuditor) auditTLSSecrets(ctx context.Context) error {
 		a.recordTLSSecretMeta(secretMeta, key, meta)
 	}
 
-	var err error
-	if a.meta != nil {
-		// Metadata-first path: avoid pulling Secret bodies across the wire whenever
-		// (UID, ResourceVersion) is cached and the Secret is not a replicator copy.
-		var items []metav1.PartialObjectMetadata
-		items, err = k8smeta.ListPartialOrFallback(ctx, a.meta, a.cs, a.dyn,
-			corev1.SchemeGroupVersion.WithResource("secrets"),
-			metav1.NamespaceAll, opts)
-		if err == nil {
-			for i := range items {
-				if cerr := ctx.Err(); cerr != nil {
-					err = cerr
-					break
-				}
-				m := &items[i]
-				key := secretMetricKey{m.Namespace, m.Name}
-				src := strings.TrimSpace(m.Annotations[replicatedFromAnno])
-				targets := parseLiteralReplicateTo(m.Namespace, m.Annotations[replicateToAnno])
-				if src == "" {
-					if entry, hit := a.lookupTLSSecretCacheEntry(key, m.UID, m.ResourceVersion); hit {
-						presentTLS[key] = true
-						if len(targets) > 0 {
-							replicateToSources = append(replicateToSources, replicateToSourceRef{
-								namespace: m.Namespace,
-								name:      m.Name,
-								targets:   targets,
-							})
-						}
-						if !entry.invalid {
-							a.recordTLSSecretMeta(secretMeta, key, entry.meta)
-						}
-						continue
-					}
-				}
-				s, getErr := a.cs.CoreV1().Secrets(m.Namespace).Get(ctx, m.Name, metav1.GetOptions{})
-				if getErr != nil {
-					if cerr := ctx.Err(); cerr != nil {
-						err = cerr
-						break
-					}
-					if !apierrors.IsNotFound(getErr) && !apierrors.IsForbidden(getErr) {
-						metrics.IncError(a.queue)
-						log.Error(getErr, "tls secret get failed", "secret", m.Namespace+"/"+m.Name)
-						// H-15: preserve presentTLS, tlsMetaCache, seenSecrets, liveRunSecretMeta,
-						// replicateToSources, and replicated destination drift state on transient
-						// Secret.Get failure instead of dropping live gauges/caches.
-						presentTLS[key] = true
-						if len(targets) > 0 {
-							replicateToSources = append(replicateToSources, replicateToSourceRef{
-								namespace: m.Namespace,
-								name:      m.Name,
-								targets:   targets,
-							})
-						}
-						if src != "" {
-							transientReplFailed[replicationMetricKey{
-								namespace: m.Namespace,
-								name:      m.Name,
-								source:    src,
-							}] = true
-						}
-						if lv, ok := a.seenSecrets.Last()[key]; ok {
-							a.seenSecrets.Emit(key, lv...)
-						}
-						if prev, ok := a.tlsMetaCache[key]; ok && !prev.invalid {
-							secretMeta[key] = prev.meta
-						}
-					}
-					continue
-				}
-				recordSecret(s, src, targets)
+	presentTLS, err := a.scanTLSSecrets(
+		ctx,
+		func(m *metav1.PartialObjectMetadata, entry tlsSecretCacheEntry) {
+			key := secretMetricKey{m.Namespace, m.Name}
+			src := strings.TrimSpace(m.Annotations[replicatedFromAnno])
+			targets := parseLiteralReplicateTo(m.Namespace, m.Annotations[replicateToAnno])
+			if src != "" {
+				replicated = append(replicated, replicatedSecretRef{
+					namespace:  m.Namespace,
+					name:       m.Name,
+					source:     src,
+					destSHA256: entry.crtSHA256,
+					hasSHA256:  true,
+					obj:        &corev1.Secret{ObjectMeta: *m.ObjectMeta.DeepCopy()},
+				})
 			}
-		}
-	} else {
-		// Server-side type filter + continue-token pagination: the
-		// all-namespaces secret read is the biggest this module makes —
-		// page it at kube.DefaultListPageSize so no single response dominates.
-		err = kube.ListEach(ctx, opts, kube.Secrets(a.cs, metav1.NamespaceAll),
-			func(items []corev1.Secret) error {
-				for i := range items {
-					s := &items[i]
-					recordSecret(s,
-						strings.TrimSpace(s.Annotations[replicatedFromAnno]),
-						parseLiteralReplicateTo(s.Namespace, s.Annotations[replicateToAnno]))
-				}
-				return nil
-			})
-	}
+			if len(targets) > 0 {
+				replicateToSources = append(replicateToSources, replicateToSourceRef{
+					namespace: m.Namespace,
+					name:      m.Name,
+					targets:   targets,
+				})
+			}
+			if !entry.invalid {
+				a.recordTLSSecretMeta(secretMeta, key, entry.meta)
+			}
+		},
+		func(s *corev1.Secret) {
+			recordSecret(s,
+				strings.TrimSpace(s.Annotations[replicatedFromAnno]),
+				parseLiteralReplicateTo(s.Namespace, s.Annotations[replicateToAnno]))
+		},
+		func(m *metav1.PartialObjectMetadata, key secretMetricKey) {
+			src := strings.TrimSpace(m.Annotations[replicatedFromAnno])
+			targets := parseLiteralReplicateTo(m.Namespace, m.Annotations[replicateToAnno])
+			// H4: preserve presentTLS, tlsMetaCache, seenSecrets, liveRunSecretMeta,
+			// replicateToSources, and replicated destination drift state on transient
+			// Secret.Get failure instead of dropping live gauges/caches.
+			if len(targets) > 0 {
+				replicateToSources = append(replicateToSources, replicateToSourceRef{
+					namespace: m.Namespace,
+					name:      m.Name,
+					targets:   targets,
+				})
+			}
+			if src != "" {
+				transientReplFailed[replicationMetricKey{
+					namespace: m.Namespace,
+					name:      m.Name,
+					source:    src,
+				}] = true
+			}
+			if lv, ok := a.seenSecrets.Last()[key]; ok {
+				a.seenSecrets.Emit(key, lv...)
+			}
+			if prev, ok := a.tlsMetaCache[key]; ok && !prev.invalid {
+				secretMeta[key] = prev.meta
+			}
+		},
+	)
 	if err != nil {
 		return fmt.Errorf("list tls secrets: %w", err)
 	}

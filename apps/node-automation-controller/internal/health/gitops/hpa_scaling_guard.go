@@ -24,7 +24,6 @@ package gitops
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -35,7 +34,6 @@ import (
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -45,8 +43,6 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
-
-var errHPAPatchSuppressed = errors.New("hpa annotation patch suppressed")
 
 // hpaScalingGuardCheck is the HPA watchdog with the zero-target
 // rescue and the metrics-server bounce.
@@ -160,27 +156,7 @@ func (p *hpaScalingGuardCheck) run(ctx context.Context, sc *probefw.SweepContext
 		if p.checkHPAMaxSaturated(ctx, log, now, hpa, key, &maxRep, rep, maxKeep) {
 			maxKeep[key] = true
 		}
-		annoPatch := func(ctx context.Context, data []byte) error {
-			ctx = heal.WithModuleIfUnset(ctx, CheckNameHPAScalingGuard)
-			executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-				CS:     p.CS,
-				Obj:    hpa,
-				Action: "stamp-hpa-scaling-guard",
-				Now:    now,
-				Policy: p.Policy,
-			}, func(pctx context.Context) error {
-				_, perr := p.CS.AutoscalingV2().HorizontalPodAutoscalers(hpa.Namespace).
-					Patch(pctx, hpa.Name, types.MergePatchType, data, metav1.PatchOptions{})
-				return perr
-			})
-			if err != nil {
-				return err
-			}
-			if !executed {
-				return errHPAPatchSuppressed
-			}
-			return nil
-		}
+		annoPatch := p.PersistedHPAMergePatchFunc(CheckNameHPAScalingGuard, hpa, "stamp-hpa-scaling-guard", now)
 		var reasons []string
 		if c, ok := hpaConditionOf(hpa, autoscalingv2.AbleToScale); ok && c.Status == corev1.ConditionFalse && !isScaleToZeroIdleHPA(hpa, c) {
 			reasons = append(reasons, "able_to_scale_false")

@@ -382,22 +382,17 @@ func (p *operatorWorkqueueCheck) healCSISidecarLeader(
 		return
 	}
 
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameOperatorWorkqueue)
-	proceed, unverifiable, evicted, refused, err := p.EvictPodV(
-		ctx, log, &p.opHealed, podKey, operatorHealCooldown, target, now)
-	if unverifiable {
-		p.IncError(ctx)
-		return
-	}
-	if err != nil {
-		if !apierrors.IsForbidden(err) && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
-			p.IncError(ctx)
-		}
-		log.Error(err, "csi sidecar leader pod eviction failed",
-			"lease", lease.Namespace+"/"+lease.Name, "pod", target.Namespace+"/"+target.Name)
-		return
-	}
-	if !proceed || refused || !evicted {
+	outcome := p.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+		Check:             CheckNameOperatorWorkqueue,
+		HealKey:           podKey,
+		TargetKey:         podKey,
+		Pod:               target,
+		Heals:             &p.opHealed,
+		Cooldown:          operatorHealCooldown,
+		Now:               now,
+		SkipDefaultMetric: true,
+	})
+	if outcome != probefw.EvictApplied {
 		return
 	}
 

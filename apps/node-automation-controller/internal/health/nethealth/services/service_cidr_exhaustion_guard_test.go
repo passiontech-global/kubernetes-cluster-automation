@@ -98,6 +98,7 @@ func TestServiceCIDRExhaustionGuard(t *testing.T) {
 			}
 		}
 
+		probetest.FreezeNow(p, now.Add(probefw.HeavyScanInterval+time.Minute))
 		res2 := probetest.Drive(t, context.Background(), p, chk)
 
 		if res2.Pass || !strings.Contains(res2.Why, "[critical]") {
@@ -274,9 +275,20 @@ func TestServiceCIDRExhaustionGuardCarryOnErrors(t *testing.T) {
 		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatalf("expected critical CIDR exhaustion fail, got %+v", res)
 		}
+		// Inside 30m HeavyCadence: returns cached failure without issuing ServiceCIDR/Service LISTs.
+		var midLists int
+		cs.PrependReactor("list", "servicecidrs", func(ktesting.Action) (bool, runtime.Object, error) {
+			midLists++
+			return false, nil, nil
+		})
+		probetest.FreezeNow(p, now.Add(10*time.Minute))
+		if resMid := probetest.Drive(t, t.Context(), p, chk); resMid.Pass || midLists != 0 {
+			t.Fatalf("expected cached fail with 0 ServiceCIDR LISTs inside 30m HeavyCadence, got pass=%v lists=%d", resMid.Pass, midLists)
+		}
 		cs.PrependReactor("list", "servicecidrs", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("apiserver timeout")
 		})
+		probetest.FreezeNow(p, now.Add(probefw.HeavyScanInterval+time.Minute))
 		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Infra == nil {
 			t.Fatal("non-403 ServiceCIDR list error must set Infra")
@@ -305,6 +317,7 @@ func TestServiceCIDRExhaustionGuardCarryOnErrors(t *testing.T) {
 			return true, nil, apierrors.NewForbidden(
 				schema.GroupResource{Resource: "services"}, "", errors.New("forbidden"))
 		})
+		probetest.FreezeNow(p, now.Add(probefw.HeavyScanInterval+time.Minute))
 		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Infra != nil {
 			t.Fatalf("403 AllServices must not set Infra: %v", res.Infra)

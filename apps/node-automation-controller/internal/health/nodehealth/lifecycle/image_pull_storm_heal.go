@@ -172,36 +172,26 @@ func (p *imagePullStormCheck) recoverTransientImagePullBackOff(
 		}
 
 		ck := probefw.SelfHealKey(CheckNameImagePullStorm, kube.PodControllerKey(pod))
-		proceed, unverifiable := p.deps.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.recoveryHeals, Key: ck, Cooldown: imagePullRecoveryCooldown, Now: now})
-		if unverifiable {
-			p.deps.IncError(ctx)
+		outcome := p.deps.DeletePodHealOutcome(ctx, log, probefw.PodHealOpts{
+			Check:             CheckNameImagePullStorm,
+			HealKey:           ck,
+			TargetKey:         kube.PodControllerKey(pod),
+			Pod:               pod,
+			Heals:             &p.recoveryHeals,
+			Cooldown:          imagePullRecoveryCooldown,
+			Now:               now,
+			SkipDefaultMetric: true,
+			RefundOnForbidden: true,
+		})
+		if outcome == probefw.DeleteUnverifiable {
 			return
 		}
-		if !proceed {
-			continue
+		if outcome == probefw.DeleteApplied {
+			deletes++
+			imagePullRecoveryDeletesTotal.WithLabelValues(pod.Namespace, reason).Inc()
+			log.Info("ACTION: deleted ImagePullBackOff pod for fast recovery",
+				"pod", pod.Namespace+"/"+pod.Name, "reason", reason)
 		}
-		deleted, err := heal.DeletePod(heal.WithPolicy(ctx, p.deps.Policy), p.deps.CS, &p.recoveryHeals, ck, pod, now)
-		if err != nil {
-			if apierrors.IsForbidden(err) {
-				p.deps.RefundGrant(ctx, now)
-				kube.ReleaseWorkloadDisruption(ctx, pod)
-				log.V(1).Info("WARN: image-pull recovery pod delete forbidden",
-					"pod", pod.Namespace+"/"+pod.Name, "error", err)
-				continue
-			}
-			p.deps.IncError(ctx)
-			log.Error(err, "image-pull recovery pod delete failed", "pod", pod.Namespace+"/"+pod.Name)
-			continue
-		}
-		if !deleted {
-			p.deps.RefundGrant(ctx, now)
-			continue
-		}
-		p.deps.Census.MarkPodDeleted(pod.UID)
-		deletes++
-		imagePullRecoveryDeletesTotal.WithLabelValues(pod.Namespace, reason).Inc()
-		log.Info("ACTION: deleted ImagePullBackOff pod for fast recovery",
-			"pod", pod.Namespace+"/"+pod.Name, "reason", reason)
 	}
 }
 

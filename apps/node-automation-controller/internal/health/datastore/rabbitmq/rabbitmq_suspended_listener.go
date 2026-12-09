@@ -266,33 +266,18 @@ func (p *rabbitMQSuspendedCheck) run(ctx context.Context, sc *probefw.SweepConte
 				"pod", key)
 			continue
 		}
-		proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.rbHealed, Key: key, Cooldown: rabbitHealCooldown, Now: now})
-		if unverifiable {
-			d.IncError(ctx)
+		if d.DeletePodHealOutcome(ctx, log, probefw.PodHealOpts{
+			Check:             CheckNameRabbitMQSuspended,
+			HealKey:           key,
+			TargetKey:         key,
+			Pod:               pod,
+			Heals:             &p.rbHealed,
+			Cooldown:          rabbitHealCooldown,
+			Now:               now,
+			SkipDefaultMetric: true,
+		}) != probefw.DeleteApplied {
 			continue
 		}
-		if !proceed {
-			continue
-		}
-		didDelete, err := heal.DeletePod(ctx, d.CS, &p.rbHealed, key, pod, now)
-		if err != nil {
-			d.IncError(ctx)
-			log.Error(err, "suspended rabbitmq pod delete failed", "pod", key)
-			continue
-		}
-		if !didDelete {
-			// Quorum reservation denied — a sibling check (or an
-			// earlier pod of the same cluster in this loop) already
-			// spent this workload's one-disruption slot this
-			// sweep; the quorum re-verification above already
-			// proved one delete safe, not two. Clean deferral: this
-			// iteration's HealAllowed grant bought no heal — hand it
-			// back (each loop iteration is its own gate call, so the
-			// refund is per-iteration, not per-pass).
-			d.RefundGrant(ctx, now)
-			continue
-		}
-		d.Census.MarkPodDeleted(pod.UID)
 		rabbitMQSuspendedHealsTotal.
 			WithLabelValues(pod.Namespace, pod.Name).Inc()
 		if p.emittedHeals == nil {

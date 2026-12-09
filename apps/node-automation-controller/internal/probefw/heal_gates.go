@@ -130,23 +130,58 @@ func ScopeForPodOwner(pod *corev1.Pod) heal.MaintenanceScope {
 	return heal.ScopeAny
 }
 
-// PodHealOpts configures Deps.DeletePodHeal.
+// PodHealOpts configures Deps.DeletePodHeal / Deps.DeletePodHealOutcome.
 type PodHealOpts struct {
 	Check                  string
-	TargetKey              string
+	HealKey                string // defaults to SelfHealKey(Check, TargetKey) when empty
+	TargetKey              string // defaults to kube.PodControllerKey(Pod) when empty
 	Pod                    *corev1.Pod
+	OwnerObj               metav1.Object      // optional owner object (checked for passiontech.dev/self-heal)
+	AnnoKey                string             // optional persisted cooldown annotation key on OwnerObj
+	Heals                  *state.CooldownSet // defaults to &d.Heals when nil
 	Cooldown               time.Duration
 	Now                    time.Time
 	Scope                  heal.MaintenanceScope
+	SkipBudget             bool
 	SkipPartitionGuard     bool
 	SkipRegistryAuthFreeze bool
+	UseTargetBreaker       bool
+	SkipDefaultMetric      bool
+	RefundOnForbidden      bool
 }
+
+// DeleteOutcome classifies the result of Deps.DeletePodHealOutcome.
+type DeleteOutcome uint8
+
+const (
+	DeleteSkipped DeleteOutcome = iota
+	DeleteApplied
+	DeleteDryRun
+	DeleteSelfHealDisabled
+	DeleteDeferred
+	DeleteNotFound
+	DeleteForbidden
+	DeleteUnverifiable
+	DeleteTargetCircuitOpen
+	DeleteError
+)
 
 // DeletePodHeal is the unified pod-delete heal helper: evaluates HealAllowed
 // with opts.Scope (using Pod.Spec.NodeName when Scope == heal.ScopeNode),
 // runs UID-preconditioned heal.DeletePod, refunds the budget grant on clean
 // deferral, tombstones the pod in SharedCensus, and records metrics/logs.
 func (d *Deps) DeletePodHeal(ctx context.Context, log logr.Logger, opts PodHealOpts) bool {
+	return d.DeletePodHealOutcome(ctx, log, opts) == DeleteApplied
+}
+
+// DeletePodHealOutcome runs the unified pod-delete choreography and returns
+// the typed DeleteOutcome so callers with custom metrics, owner stamps, or
+// 403 handling preserve exact contracts without bypassing DeletePodHeal.
+func (d *Deps) DeletePodHealOutcome(ctx context.Context, log logr.Logger, opts PodHealOpts) DeleteOutcome {
+	pod := opts.Pod
+	if pod == nil || pod.DeletionTimestamp != nil {
+		return DeleteSkipped
+	}
 	now := opts.Now
 	if now.IsZero() {
 		now = d.Now()
@@ -155,51 +190,122 @@ func (d *Deps) DeletePodHeal(ctx context.Context, log logr.Logger, opts PodHealO
 	if d.Policy != nil {
 		ctx = heal.WithPolicy(ctx, d.Policy)
 	}
-	key := SelfHealKey(opts.Check, opts.TargetKey)
+	pol := heal.ResolvePolicy(ctx, d.Policy)
+	if opts.OwnerObj != nil && heal.ObjectSelfHealMode(ctx, opts.OwnerObj) != "" {
+		pol.CheckDryRunAt(ctx, d.CS, opts.OwnerObj, "delete-pod", now)
+		return DeleteSelfHealDisabled
+	}
+	if heal.ObjectSelfHealMode(ctx, pod) != "" {
+		pol.CheckDryRunAt(ctx, d.CS, pod, "delete-pod", now)
+		return DeleteSelfHealDisabled
+	}
+	targetKey := opts.TargetKey
+	if targetKey == "" {
+		targetKey = kube.PodControllerKey(pod)
+	}
+	healKey := opts.HealKey
+	if healKey == "" {
+		healKey = SelfHealKey(opts.Check, targetKey)
+	}
+	heals := opts.Heals
+	if heals == nil {
+		heals = &d.Heals
+	}
 	nodeName := ""
-	if opts.Scope == heal.ScopeNode && opts.Pod != nil {
-		nodeName = opts.Pod.Spec.NodeName
+	if opts.Scope == heal.ScopeNode {
+		nodeName = pod.Spec.NodeName
 	}
 	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{
 		Scope:                  opts.Scope,
 		NodeName:               nodeName,
-		Pod:                    opts.Pod,
+		Obj:                    opts.OwnerObj,
+		AnnoKey:                opts.AnnoKey,
+		Pod:                    pod,
 		Action:                 "delete-pod",
-		Heals:                  &d.Heals,
-		Key:                    key,
+		Heals:                  heals,
+		Key:                    healKey,
 		Cooldown:               opts.Cooldown,
+		SkipBudget:             opts.SkipBudget,
 		SkipPartitionGuard:     opts.SkipPartitionGuard,
 		SkipRegistryAuthFreeze: opts.SkipRegistryAuthFreeze,
 		Now:                    now,
 	})
 	if unverifiable {
 		d.IncError(ctx)
-		return false
+		return DeleteUnverifiable
 	}
 	if !proceed {
-		return false
+		return DeleteSkipped
 	}
 	if opts.SkipPartitionGuard || opts.SkipRegistryAuthFreeze {
 		ctx = heal.WithSkipRegistryAuthFreeze(ctx)
 	}
-	deleted, err := heal.DeletePod(ctx, d.CS, &d.Heals, key, opts.Pod, now)
+
+	if opts.UseTargetBreaker {
+		if allowed, reason := pol.TryAcquireTarget(opts.Check, targetKey, now); !allowed {
+			if !opts.SkipBudget {
+				pol.RefundGrant(now)
+			}
+			log.Info("DEFER: pod delete target circuit open",
+				"check", opts.Check, "target", targetKey, "reason", reason)
+			return DeleteTargetCircuitOpen
+		}
+	}
+
+	refund := func() {
+		if !opts.SkipBudget {
+			pol.RefundGrant(now)
+		}
+		if opts.UseTargetBreaker {
+			pol.RefundTarget(opts.Check, targetKey, now)
+		}
+	}
+
+	if d.CS == nil {
+		refund()
+		return DeleteSkipped
+	}
+
+	deleted, err := heal.DeletePod(ctx, d.CS, heals, healKey, pod, now)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			if opts.RefundOnForbidden || opts.UseTargetBreaker {
+				refund()
+			}
+			log.Info("SKIP: heal pod delete forbidden (403)",
+				"check", opts.Check, "pod", pod.Namespace+"/"+pod.Name, "error", err)
+			return DeleteForbidden
+		}
+		if apierrors.IsNotFound(err) {
+			refund()
+			d.Census.MarkPodDeleted(pod.UID)
+			return DeleteNotFound
+		}
+		if apierrors.IsConflict(err) {
+			refund()
+			return DeleteDeferred
+		}
 		d.IncError(ctx)
 		log.Error(err, "heal pod delete failed",
-			"check", opts.Check, "pod", opts.Pod.Namespace+"/"+opts.Pod.Name)
-		return false
+			"check", opts.Check, "pod", pod.Namespace+"/"+pod.Name)
+		return DeleteError
 	}
 	if !deleted {
-		heal.ResolvePolicy(ctx, d.Policy).RefundGrant(now)
+		refund()
+		if pol.IsDryRunContext(ctx) {
+			return DeleteDryRun
+		}
 		log.Info("DEFER: workload disruption already reserved this sweep",
-			"check", opts.Check, "pod", opts.Pod.Namespace+"/"+opts.Pod.Name)
-		return false
+			"check", opts.Check, "pod", pod.Namespace+"/"+pod.Name)
+		return DeleteDeferred
 	}
-	d.Census.MarkPodDeleted(opts.Pod.UID)
-	metrics.ControlPlanePodHealsTotal.WithLabelValues(opts.Check).Inc()
+	d.Census.MarkPodDeleted(pod.UID)
+	if !opts.SkipDefaultMetric {
+		metrics.ControlPlanePodHealsTotal.WithLabelValues(opts.Check).Inc()
+	}
 	log.Info("DELETE: pod heal — forcing pod restart",
-		"check", opts.Check, "pod", opts.Pod.Namespace+"/"+opts.Pod.Name)
-	return true
+		"check", opts.Check, "pod", pod.Namespace+"/"+pod.Name)
+	return DeleteApplied
 }
 
 // RefundGrant hands one fleet budget grant back through d.Policy / ctx (L3).
@@ -251,6 +357,7 @@ type PodEvictOpts struct {
 	HealKey                string // defaults to SelfHealKey(Check, TargetKey) when empty
 	TargetKey              string // defaults to kube.PodControllerKey(Pod) when empty
 	Pod                    *corev1.Pod
+	OwnerObj               metav1.Object      // optional owner object (checked for passiontech.dev/self-heal)
 	Heals                  *state.CooldownSet // defaults to &d.Heals when nil
 	Cooldown               time.Duration
 	Now                    time.Time
@@ -260,6 +367,7 @@ type PodEvictOpts struct {
 	SkipRegistryAuthFreeze bool
 	AllowUnowned           bool // when false (default), unowned pods skip cleanly
 	UseTargetBreaker       bool
+	SkipDefaultMetric      bool
 }
 
 // EvictPodHeal runs the unified PDB-respecting pod-eviction choreography (R4b):
@@ -267,7 +375,7 @@ type PodEvictOpts struct {
 // target refunds on 403/refusal, SharedCensus tombstoning, and metric increment.
 func (d *Deps) EvictPodHeal(ctx context.Context, log logr.Logger, opts PodEvictOpts) EvictOutcome {
 	pod := opts.Pod
-	if pod == nil || pod.DeletionTimestamp != nil || pod.Spec.NodeName == "" {
+	if pod == nil || pod.DeletionTimestamp != nil {
 		return EvictSkipped
 	}
 	if !opts.AllowUnowned && metav1.GetControllerOf(pod) == nil {
@@ -282,6 +390,10 @@ func (d *Deps) EvictPodHeal(ctx context.Context, log logr.Logger, opts PodEvictO
 		ctx = heal.WithPolicy(ctx, d.Policy)
 	}
 	pol := heal.ResolvePolicy(ctx, d.Policy)
+	if opts.OwnerObj != nil && heal.ObjectSelfHealMode(ctx, opts.OwnerObj) != "" {
+		pol.CheckDryRunAt(ctx, d.CS, opts.OwnerObj, "evict-pod", now)
+		return EvictSelfHealDisabled
+	}
 	if heal.ObjectSelfHealMode(ctx, pod) != "" {
 		pol.CheckDryRunAt(ctx, d.CS, pod, "evict-pod", now)
 		return EvictSelfHealDisabled
@@ -372,16 +484,15 @@ func (d *Deps) EvictPodHeal(ctx context.Context, log logr.Logger, opts PodEvictO
 		if pol.IsDryRunContext(ctx) {
 			return EvictDryRun
 		}
-		if heal.ObjectSelfHealMode(ctx, pod) != "" {
-			return EvictSelfHealDisabled
-		}
 		return EvictDeferred
 	}
 	if !evicted {
 		return EvictSkipped
 	}
 	d.Census.MarkPodDeleted(pod.UID)
-	metrics.ControlPlanePodHealsTotal.WithLabelValues(opts.Check).Inc()
+	if !opts.SkipDefaultMetric {
+		metrics.ControlPlanePodHealsTotal.WithLabelValues(opts.Check).Inc()
+	}
 	log.Info("EVICT: evicted wedged pod",
 		"check", opts.Check, "pod", pod.Namespace+"/"+pod.Name)
 	return EvictApplied

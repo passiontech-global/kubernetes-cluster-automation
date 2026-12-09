@@ -57,6 +57,7 @@ func init() {
 type svcCIDRCheck struct {
 	*probefw.Deps
 
+	cadence       probefw.HeavyCadence
 	fallbackCIDRs []string
 	nodePortMin   int
 	nodePortMax   int
@@ -117,6 +118,7 @@ func NewServiceCIDRExhaustionGuardCheck(d *probefw.Deps) probefw.Check {
 
 	c := &svcCIDRCheck{
 		Deps:          d,
+		cadence:       probefw.HeavyCadence{Interval: probefw.HeavyScanInterval, StaggerKey: CheckNameServiceCIDRExhaustionGuard},
 		fallbackCIDRs: fallback,
 		nodePortMin:   npMin,
 		nodePortMax:   npMax,
@@ -125,10 +127,11 @@ func NewServiceCIDRExhaustionGuardCheck(d *probefw.Deps) probefw.Check {
 		critPct:       critPct,
 	}
 	return probefw.NewManagedCheck(d, probefw.CheckSpec{
-		Name:      CheckNameServiceCIDRExhaustionGuard,
-		Gauge:     svcCIDRExhaustionGauge,
-		WhyPrefix: "service pool exhaustion: ",
-		Run:       c.run,
+		Name:         CheckNameServiceCIDRExhaustionGuard,
+		Gauge:        svcCIDRExhaustionGauge,
+		WhyPrefix:    "service pool exhaustion: ",
+		HeavyCadence: &c.cadence,
+		Run:          c.run,
 	})
 }
 

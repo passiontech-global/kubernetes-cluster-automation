@@ -125,27 +125,25 @@ func newDatastoreWedgeGuardForTest(d *probefw.Deps) (probefw.Check, *dsWedgeGuar
 }
 
 func (c *dsWedgeGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
-	esEndpoints := c.discoverElasticsearch(ctx, sc)
-	hasKafka, hasValkey := c.discoverKafkaAndValkey(ctx, sc)
-	hasRedis, hasClickHouse := c.discoverRedisAndClickHouse(ctx, sc)
+	disc := c.discoverDatastores(ctx, sc)
 
 	var queries []probefw.PromSweepQuery
-	if len(esEndpoints) > 0 {
+	if len(disc.esEndpoints) > 0 {
 		queries = append(queries, probefw.PromSweepQuery{Name: "pvc_free", Query: dsWedgePVCFreeRatioQuery, Optional: true})
 	}
-	if hasKafka {
+	if disc.hasKafka {
 		queries = append(queries, probefw.PromSweepQuery{Name: "kafka_urp", Query: dsWedgeKafkaURPQuery, Optional: true})
 	}
-	if hasValkey {
+	if disc.hasValkey {
 		queries = append(queries,
 			probefw.PromSweepQuery{Name: "slot_pfail_fail", Query: dsWedgeValkeyFailQuery, Optional: true},
 			probefw.PromSweepQuery{Name: "slot_migrating_importing", Query: dsWedgeValkeyMigrateQuery, Optional: true},
 		)
 	}
-	if hasRedis {
+	if disc.hasRedis {
 		queries = append(queries, probefw.PromSweepQuery{Name: "redis", Query: dsWedgeRedisMisconfQuery, Optional: true})
 	}
-	if hasClickHouse {
+	if disc.hasClickHouse {
 		queries = append(queries, probefw.PromSweepQuery{Name: "clickhouse", Query: dsWedgeClickHouseQuery, Optional: true})
 	}
 	if len(queries) == 0 {
@@ -153,66 +151,148 @@ func (c *dsWedgeGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) p
 	}
 
 	sw := sc.PromSweep(ctx, probefw.PromSweepOpts{Queries: queries})
-	if len(esEndpoints) > 0 {
-		c.evalElasticsearch(ctx, sc, esEndpoints, sw)
+	if len(disc.esEndpoints) > 0 {
+		c.evalElasticsearch(ctx, sc, disc, sw)
 	}
-	if hasKafka || hasValkey {
-		c.evalKafkaAndValkey(ctx, sc, hasKafka, hasValkey, sw)
+	if disc.hasKafka || disc.hasValkey {
+		c.evalKafkaAndValkey(ctx, sc, disc, sw)
 	}
-	if hasRedis || hasClickHouse {
-		c.evalRedisPersistenceAndClickHouse(ctx, sc, hasRedis, hasClickHouse, sw)
+	if disc.hasRedis || disc.hasClickHouse {
+		c.evalRedisPersistenceAndClickHouse(ctx, sc, disc.hasRedis, disc.hasClickHouse, sw)
 	}
 
 	return sc.Finish()
 }
 
-func (c *dsWedgeGuardCheck) discoverElasticsearch(
+type dsWedgeDiscovery struct {
+	esEndpoints   []dsWedgeESEndpoint
+	hasKafka      bool
+	hasValkey     bool
+	hasRedis      bool
+	hasClickHouse bool
+	podsByNS      map[string][]*corev1.Pod
+	kafkaReadyNS  map[string]bool
+	podErr        error
+}
+
+func (c *dsWedgeGuardCheck) discoverDatastores(
 	ctx context.Context,
 	sc *probefw.SweepContext,
-) []dsWedgeESEndpoint {
-	endpoints := c.esEndpoints
-	if len(endpoints) == 0 {
-		svcs, err := sc.Deps.AllServices(ctx)
-		if err != nil {
-			if apierrors.IsForbidden(err) {
-				sc.CarryLedgerWhere("service list forbidden (403)", func(_ string, lv []string) bool {
-					return len(lv) > 0 && lv[0] == "elasticsearch"
-				})
-				return nil
-			}
-			sc.CarryLedgerWhere("service list error", func(_ string, lv []string) bool {
-				return len(lv) > 0 && lv[0] == "elasticsearch"
-			})
-			sc.Report.InfraErr(fmt.Errorf("list services: %w", err))
-			return nil
-		}
+) dsWedgeDiscovery {
+	var disc dsWedgeDiscovery
+	useTestES := len(c.esEndpoints) > 0
+	if useTestES {
+		disc.esEndpoints = c.esEndpoints
+	}
+
+	svcs, svcErr := sc.Deps.AllServices(ctx)
+	if svcErr == nil {
 		for i := range svcs {
 			svc := &svcs[i]
-			if dsWedgeIsESService(svc) {
+			if svc.DeletionTimestamp != nil {
+				continue
+			}
+			if !useTestES && dsWedgeIsESService(svc) {
 				port := dsWedgeESPort(svc)
-				endpoints = append(endpoints, dsWedgeESEndpoint{
+				disc.esEndpoints = append(disc.esEndpoints, dsWedgeESEndpoint{
 					ns:      svc.Namespace,
 					svcName: svc.Name,
 					baseURL: fmt.Sprintf("http://%s.%s.svc:%d", svc.Name, svc.Namespace, port),
 					svc:     svc,
 				})
 			}
+			if !disc.hasKafka && dsWedgeMatchesWorkload(svc.Name, svc.Labels, nil, "kafka", "strimzi") {
+				disc.hasKafka = true
+			}
+			if !disc.hasValkey && dsWedgeMatchesWorkload(svc.Name, svc.Labels, nil, "redis", "valkey") {
+				disc.hasValkey = true
+				disc.hasRedis = true
+			}
+			if !disc.hasClickHouse && (dsWedgeMatchesWorkload(svc.Name, svc.Labels, nil, "clickhouse") ||
+				svc.Labels["clickhouse.altinity.com/chi"] != "") {
+				disc.hasClickHouse = true
+			}
+		}
+	} else {
+		if !apierrors.IsForbidden(svcErr) {
+			sc.Report.InfraErr(fmt.Errorf("list services: %w", svcErr))
+		}
+		if !useTestES {
+			reason := "service list error"
+			if apierrors.IsForbidden(svcErr) {
+				reason = "service list forbidden (403)"
+			}
+			sc.CarryLedgerWhere(reason, func(_ string, lv []string) bool {
+				return len(lv) > 0 && lv[0] == "elasticsearch"
+			})
 		}
 	}
 
-	if len(endpoints) == 0 {
-		clear(c.esStreaks)
-		return nil
+	pods, podErr := sc.Deps.AllPods(ctx)
+	disc.podErr = podErr
+	if podErr == nil {
+		disc.podsByNS = make(map[string][]*corev1.Pod)
+		disc.kafkaReadyNS = make(map[string]bool)
+		for i := range pods {
+			p := &pods[i]
+			if p.DeletionTimestamp != nil {
+				continue
+			}
+			disc.podsByNS[p.Namespace] = append(disc.podsByNS[p.Namespace], p)
+			low := strings.ToLower(p.Name)
+			if (strings.Contains(low, "kafka") || strings.Contains(low, "strimzi")) && dsWedgePodReady(p) {
+				disc.kafkaReadyNS[p.Namespace] = true
+			}
+			if !disc.hasKafka && dsWedgeMatchesWorkload(p.Name, p.Labels, p.Spec.Containers, "kafka", "strimzi") {
+				disc.hasKafka = true
+			}
+			if !disc.hasValkey && dsWedgeMatchesWorkload(p.Name, p.Labels, p.Spec.Containers, "redis", "valkey") {
+				disc.hasValkey = true
+				disc.hasRedis = true
+			}
+			if !disc.hasClickHouse && (dsWedgeMatchesWorkload(p.Name, p.Labels, p.Spec.Containers, "clickhouse") ||
+				p.Labels["clickhouse.altinity.com/chi"] != "") {
+				disc.hasClickHouse = true
+			}
+		}
+	} else if !apierrors.IsForbidden(podErr) {
+		sc.Report.InfraErr(fmt.Errorf("list pods: %w", podErr))
 	}
-	return endpoints
+
+	if len(disc.esEndpoints) == 0 {
+		clear(c.esStreaks)
+	}
+	presenceIncomplete := svcErr != nil || podErr != nil
+	if !disc.hasKafka && presenceIncomplete {
+		sc.CarryLedgerWhere("kafka presence check failed", func(_ string, lv []string) bool {
+			return len(lv) > 0 && lv[0] == "kafka"
+		})
+	} else if !disc.hasKafka {
+		c.kafkaFirstSeen.Prune(func(string) bool { return false })
+	}
+	if !disc.hasValkey && presenceIncomplete {
+		sc.CarryLedgerWhere("valkey presence check failed", func(_ string, lv []string) bool {
+			return len(lv) > 3 && lv[0] == "valkey" && lv[3] != dsWedgeReasonBgsaveMisconf
+		})
+	}
+	if presenceIncomplete && (!disc.hasRedis || !disc.hasClickHouse) {
+		carryRedis := !disc.hasRedis
+		carryCH := !disc.hasClickHouse
+		sc.CarryLedgerWhere("datastore presence list failed", func(_ string, lv []string) bool {
+			return len(lv) > 3 && ((carryRedis && lv[0] == "valkey" && lv[3] == dsWedgeReasonBgsaveMisconf) ||
+				(carryCH && lv[0] == "clickhouse"))
+		})
+	}
+	return disc
 }
 
 func (c *dsWedgeGuardCheck) evalElasticsearch(
 	ctx context.Context,
 	sc *probefw.SweepContext,
-	endpoints []dsWedgeESEndpoint,
+	disc dsWedgeDiscovery,
 	sw probefw.PromSweepResult,
 ) {
+	endpoints := disc.esEndpoints
 	if sw.Skipped() || sw.Err != nil {
 		sc.CarryLedgerWhere("prometheus unavailable", func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == "elasticsearch"
@@ -236,9 +316,8 @@ func (c *dsWedgeGuardCheck) evalElasticsearch(
 	}
 	pvcSamples := res.Samples
 
-	pods, err := sc.Deps.AllPods(ctx)
-	if err != nil {
-		if apierrors.IsForbidden(err) {
+	if disc.podErr != nil {
+		if apierrors.IsForbidden(disc.podErr) {
 			sc.CarryLedgerWhere("pod list forbidden (403)", func(_ string, lv []string) bool {
 				return len(lv) > 0 && lv[0] == "elasticsearch"
 			})
@@ -247,17 +326,10 @@ func (c *dsWedgeGuardCheck) evalElasticsearch(
 		sc.CarryLedgerWhere("pod list error", func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == "elasticsearch"
 		})
-		sc.Report.InfraErr(fmt.Errorf("list pods: %w", err))
+		sc.Report.InfraErr(fmt.Errorf("list pods: %w", disc.podErr))
 		return
 	}
-	podsByNS := map[string][]*corev1.Pod{}
-	for i := range pods {
-		p := &pods[i]
-		if p.DeletionTimestamp != nil {
-			continue
-		}
-		podsByNS[p.Namespace] = append(podsByNS[p.Namespace], p)
-	}
+	podsByNS := disc.podsByNS
 
 	pvcFreeRatio := map[string]float64{}
 	for _, s := range pvcSamples {
@@ -495,41 +567,14 @@ func (c *dsWedgeGuardCheck) unblockESReadOnly(
 		"service", epKey)
 }
 
-func (c *dsWedgeGuardCheck) discoverKafkaAndValkey(
-	ctx context.Context,
-	sc *probefw.SweepContext,
-) (bool, bool) {
-	hasKafka, hasValkey, podErr, svcErr := c.detectKafkaAndValkeyPresence(ctx, sc.Deps)
-	if podErr != nil && !apierrors.IsForbidden(podErr) {
-		sc.Report.InfraErr(fmt.Errorf("list pods: %w", podErr))
-	}
-	if svcErr != nil && !apierrors.IsForbidden(svcErr) {
-		sc.Report.InfraErr(fmt.Errorf("list services: %w", svcErr))
-	}
-	presenceIncomplete := podErr != nil || svcErr != nil
-	if !hasKafka && presenceIncomplete {
-		sc.CarryLedgerWhere("kafka presence check failed", func(_ string, lv []string) bool {
-			return len(lv) > 0 && lv[0] == "kafka"
-		})
-	} else if !hasKafka {
-		c.kafkaFirstSeen.Prune(func(string) bool { return false })
-	}
-	if !hasValkey && presenceIncomplete {
-		sc.CarryLedgerWhere("valkey presence check failed", func(_ string, lv []string) bool {
-			return len(lv) > 3 && lv[0] == "valkey" && lv[3] != dsWedgeReasonBgsaveMisconf
-		})
-	}
-	return hasKafka, hasValkey
-}
-
 func (c *dsWedgeGuardCheck) evalKafkaAndValkey(
 	ctx context.Context,
 	sc *probefw.SweepContext,
-	hasKafka bool,
-	hasValkey bool,
+	disc dsWedgeDiscovery,
 	sw probefw.PromSweepResult,
 ) {
-	d, log, now := sc.Deps, sc.Log, sc.Now
+	hasKafka, hasValkey := disc.hasKafka, disc.hasValkey
+	log, now := sc.Log, sc.Now
 	if sw.Skipped() || sw.Err != nil {
 		sc.CarryLedgerWhere("prometheus unavailable", func(_ string, lv []string) bool {
 			return len(lv) > 0 && ((hasKafka && lv[0] == "kafka") ||
@@ -559,17 +604,8 @@ func (c *dsWedgeGuardCheck) evalKafkaAndValkey(
 			liveKafka := map[string]bool{}
 			emittedKafka := map[string]bool{}
 			if len(kafkaSamples) > 0 {
-				pods, perr := d.AllPods(ctx)
-				readyNS := map[string]bool{}
-				if perr == nil {
-					for i := range pods {
-						p := &pods[i]
-						low := strings.ToLower(p.Name)
-						if (strings.Contains(low, "kafka") || strings.Contains(low, "strimzi")) && dsWedgePodReady(p) {
-							readyNS[p.Namespace] = true
-						}
-					}
-				}
+				readyNS := disc.kafkaReadyNS
+				perr := disc.podErr
 				for _, s := range kafkaSamples {
 					if math.IsNaN(s.Value) || s.Value <= 0 {
 						continue

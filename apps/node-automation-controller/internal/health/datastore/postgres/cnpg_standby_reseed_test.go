@@ -515,7 +515,7 @@ func TestCNPGStandbyReseed(t *testing.T) {
 				},
 			},
 		}
-		got := cnpgPVNodeNames(intraAndOrPV)
+		got := kube.PVPinnedNodes(intraAndOrPV)
 		if len(got) != 2 || got[0] != "w-2" || got[1] != "w-4" {
 			t.Fatalf("cnpgPVNodeNames = %v, want [w-2 w-4]", got)
 		}
@@ -533,7 +533,7 @@ func TestCNPGStandbyReseed(t *testing.T) {
 				},
 			},
 		}
-		if got := cnpgPVNodeNames(unpinnedPV); got != nil {
+		if got := kube.PVPinnedNodes(unpinnedPV); got != nil {
 			t.Fatalf("cnpgPVNodeNames with unpinned zone term = %v, want nil (fail closed)", got)
 		}
 	})

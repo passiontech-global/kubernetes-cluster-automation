@@ -33,7 +33,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
@@ -349,45 +348,21 @@ func (p *kyvernoUpdateRequestGuardCheck) bounceBackgroundController(ctx context.
 	}
 
 	targetKey := target.Namespace + "/" + kyvernoBGPodPrefix
-	healKey := probefw.SelfHealKey(CheckNameKyvernoUpdateRequestGuard, targetKey)
-	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Heals: &d.Heals, Key: healKey, Cooldown: kyvernoURBounceCooldown, Now: now})
-	switch {
-	case unverifiable:
-		d.IncError(ctx)
-		return
-	case !proceed:
-		return
-	}
-
-	if allowed, reason := d.TryAcquireTarget(ctx, CheckNameKyvernoUpdateRequestGuard, targetKey, now); !allowed {
-		d.RefundGrant(ctx, now)
-		log.Info("DEFER: kyverno-background-controller target circuit open",
-			"target", targetKey, "reason", reason)
+	if d.DeletePodHealOutcome(ctx, log, probefw.PodHealOpts{
+		Check:             CheckNameKyvernoUpdateRequestGuard,
+		TargetKey:         targetKey,
+		Pod:               target,
+		Cooldown:          kyvernoURBounceCooldown,
+		Now:               now,
+		UseTargetBreaker:  true,
+		RefundOnForbidden: true,
+	}) != probefw.DeleteApplied {
 		return
 	}
-	deleted, delErr := heal.DeletePod(ctx, d.CS, &d.Heals, healKey, target, now)
-	if delErr != nil {
-		if apierrors.IsNotFound(delErr) || apierrors.IsForbidden(delErr) || apierrors.IsConflict(delErr) {
-			d.RefundTarget(ctx, CheckNameKyvernoUpdateRequestGuard, targetKey, now)
-			d.RefundGrant(ctx, now)
-			return
-		}
-		d.IncError(ctx)
-		log.Error(delErr, "kyverno-background-controller pod delete failed",
-			"pod", target.Namespace+"/"+target.Name)
-		return
-	}
-	if !deleted {
-		d.RefundTarget(ctx, CheckNameKyvernoUpdateRequestGuard, targetKey, now)
-		d.RefundGrant(ctx, now)
-		return
-	}
-	d.Census.MarkPodDeleted(target.UID)
 	if p.bouncedTargets == nil {
 		p.bouncedTargets = map[string]bool{}
 	}
 	p.bouncedTargets[targetKey] = true
-	metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameKyvernoUpdateRequestGuard).Inc()
 	rep.Find("healed: bounced " + target.Namespace + "/" + target.Name)
 	log.Info("ACTION: bounced kyverno-background-controller to unstick UpdateRequest backlog",
 		"pod", target.Namespace+"/"+target.Name)

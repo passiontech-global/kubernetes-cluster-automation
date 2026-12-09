@@ -5,13 +5,63 @@
 package probefw
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
+
+func TestPersistedAnnoPatchFunc(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	cs := fake.NewSimpleClientset()
+	obj := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "cm1"}}
+
+	t.Run("executes patch callback when allowed", func(t *testing.T) {
+		d := &Deps{CS: cs, Policy: &heal.Policy{}}
+		var called bool
+		fn := d.PersistedAnnoPatchFunc("test-mod", obj, "stamp", now,
+			func(pctx context.Context, data []byte) error {
+				called = true
+				if heal.ModuleFromContext(pctx) != "test-mod" {
+					t.Fatalf("module = %q, want test-mod", heal.ModuleFromContext(pctx))
+				}
+				return nil
+			})
+		if err := fn(t.Context(), []byte(`{}`)); err != nil {
+			t.Fatalf("fn() error = %v", err)
+		}
+		if !called {
+			t.Fatal("expected patch callback to execute")
+		}
+	})
+
+	t.Run("returns ErrHealSuppressed on dry-run", func(t *testing.T) {
+		pol := &heal.Policy{}
+		pol.ConfigureDryRun(true, nil)
+		d := &Deps{CS: cs, Policy: pol}
+		var called bool
+		fn := d.PersistedAnnoPatchFunc("test-mod", obj, "stamp", now,
+			func(context.Context, []byte) error {
+				called = true
+				return nil
+			})
+		err := fn(t.Context(), []byte(`{}`))
+		if !errors.Is(err, ErrHealSuppressed) {
+			t.Fatalf("err = %v, want ErrHealSuppressed", err)
+		}
+		if called {
+			t.Fatal("patch callback must not run under dry-run")
+		}
+	})
+}
 
 func TestPersistedWindow(t *testing.T) {
 	var fs state.FirstSeenLedger

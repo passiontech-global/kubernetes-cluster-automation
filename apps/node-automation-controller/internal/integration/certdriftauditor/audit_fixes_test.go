@@ -872,3 +872,112 @@ func TestH4MetadataGetLoopsExitOnContextCancelAndPreserveState(t *testing.T) {
 		}
 	})
 }
+
+func TestCertDriftWarmupAndDigestCache(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	defer metrics.TLSSecretDaysToExpiry.Reset()
+	defer metrics.ReplicatedSecretDrift.Reset()
+	metrics.TLSSecretDaysToExpiry.Reset()
+	metrics.ReplicatedSecretDrift.Reset()
+
+	certA := makeCertPEM(t, now.Add(60*24*time.Hour))
+	certB := makeCertPEM(t, now.Add(5*24*time.Hour))
+
+	src := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "platform", Name: "src-tls", UID: "u-src", ResourceVersion: "1",
+			Annotations: map[string]string{replicateToAnno: "apps"},
+		},
+		Type: corev1.SecretTypeTLS,
+		Data: map[string][]byte{"tls.crt": certA},
+	}
+	dest := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "dest-tls", UID: "u-dest", ResourceVersion: "1",
+			Annotations: map[string]string{replicatedFromAnno: "platform/src-tls"},
+		},
+		Type: corev1.SecretTypeTLS,
+		Data: map[string][]byte{"tls.crt": certA},
+	}
+	nsPlatform := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "platform"}, Status: corev1.NamespaceStatus{Phase: corev1.NamespaceActive}}
+	nsApps := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps"}, Status: corev1.NamespaceStatus{Phase: corev1.NamespaceActive}}
+
+	cs := fake.NewSimpleClientset(src, dest, nsPlatform, nsApps)
+	var destGets, srcGets, secretLists int
+	cs.PrependReactor("list", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
+		secretLists++
+		return false, nil, nil
+	})
+	cs.PrependReactor("get", "secrets", func(act ktesting.Action) (bool, runtime.Object, error) {
+		ga := act.(ktesting.GetAction)
+		switch ga.GetNamespace() + "/" + ga.GetName() {
+		case "apps/dest-tls":
+			destGets++
+		case "platform/src-tls":
+			srcGets++
+		}
+		return false, nil, nil
+	})
+
+	a := newCertDriftAuditor(cs, cdaDyn(), now)
+	a.meta = testutil.NewMetaClient(
+		testutil.MetaObj("v1", "Secret", src.ObjectMeta),
+		testutil.MetaObj("v1", "Secret", dest.ObjectMeta),
+	)
+
+	// Sweep 1: cold warmup via single streamed ListEach -> 1 List, 0 dest Gets, 1 src Get.
+	if err := a.auditTLSSecrets(ctx); err != nil {
+		t.Fatalf("sweep 1: %v", err)
+	}
+	if secretLists != 1 {
+		t.Fatalf("cold warmup secretLists = %d, want 1", secretLists)
+	}
+	if destGets != 0 {
+		t.Fatalf("cold warmup destGets = %d, want 0", destGets)
+	}
+	if srcGets != 1 {
+		t.Fatalf("cold warmup srcGets = %d, want 1", srcGets)
+	}
+
+	// Sweep 2: warm metadata path, unchanged (UID, RV) -> 0 dest Gets even for replicated secret!
+	secretLists, destGets, srcGets = 0, 0, 0
+	if err := a.auditTLSSecrets(ctx); err != nil {
+		t.Fatalf("sweep 2: %v", err)
+	}
+	if secretLists != 0 {
+		t.Fatalf("warm sweep secretLists on core CS = %d, want 0", secretLists)
+	}
+	if destGets != 0 {
+		t.Fatalf("warm replicated secret destGets = %d, want 0 (SHA-256 cached by UID+RV)", destGets)
+	}
+	if srcGets != 1 {
+		t.Fatalf("warm srcGets = %d, want 1", srcGets)
+	}
+
+	// Sweep 3 & 4: mutate dest tls.crt and bump RV -> cache invalidates, fetches new digest, detects drift!
+	dest.Data["tls.crt"] = certB
+	dest.ResourceVersion = "2"
+	_ = cs.Tracker().Update(corev1.SchemeGroupVersion.WithResource("secrets"), dest, "apps")
+	a.meta = testutil.NewMetaClient(
+		testutil.MetaObj("v1", "Secret", src.ObjectMeta),
+		testutil.MetaObj("v1", "Secret", dest.ObjectMeta),
+	)
+	destGets = 0
+	if err := a.auditTLSSecrets(ctx); err != nil {
+		t.Fatalf("sweep 3: %v", err)
+	}
+	if destGets != 1 {
+		t.Fatalf("RV-bumped replicated secret destGets = %d, want 1", destGets)
+	}
+	destGets = 0
+	if err := a.auditTLSSecrets(ctx); err != nil {
+		t.Fatalf("sweep 4: %v", err)
+	}
+	if destGets != 0 {
+		t.Fatalf("post-update warm destGets = %d, want 0", destGets)
+	}
+	if v := promtestutil.ToFloat64(metrics.ReplicatedSecretDrift.WithLabelValues("apps", "dest-tls", "platform/src-tls")); v != 1 {
+		t.Fatalf("replicated drift gauge after RV-bumped mismatch = %v, want 1", v)
+	}
+}

@@ -350,20 +350,16 @@ func (c *staleMountEvictCheck) run(ctx context.Context, sc *probefw.SweepContext
 		}
 
 		healKey := probefw.SelfHealKey(CheckNameStaleMountEvictGuard, pod.Namespace+"/"+pod.Name)
-		proceed, unverifiable, evicted, refused, evErr := sc.Deps.EvictPodV(
-			ctx, sc.Log, &sc.Deps.Heals, healKey, staleMountEvictCooldown, pod, sc.Now)
-		if unverifiable || evErr != nil {
-			sc.Deps.IncError(ctx)
-			if evErr != nil {
-				sc.Log.Error(evErr, "stale-mount pod eviction failed",
-					"pod", pod.Namespace+"/"+pod.Name)
-			}
-			continue
-		}
-		if !proceed || refused {
-			continue
-		}
-		if evicted {
+		outcome := sc.Deps.EvictPodHeal(ctx, sc.Log, probefw.PodEvictOpts{
+			Check:             CheckNameStaleMountEvictGuard,
+			HealKey:           healKey,
+			TargetKey:         pod.Namespace + "/" + pod.Name,
+			Pod:               pod,
+			Cooldown:          staleMountEvictCooldown,
+			Now:               sc.Now,
+			SkipDefaultMetric: true,
+		})
+		if outcome == probefw.EvictApplied {
 			evictedCount++
 			staleMountEvictedTotal.WithLabelValues(pod.Namespace, cand.fstype).Inc()
 			sc.Log.Info("EVICT: stale-mount pod evicted cleanly via policy/v1",

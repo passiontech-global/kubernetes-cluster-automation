@@ -107,7 +107,7 @@ func (a *veleroBackupAuditor) auditRestores(ctx context.Context) error {
 	if stuckCount > 0 && a.cs != nil {
 		a.bounceWedgedVeleroServer(ctx, log, earliestStart, stuckCount, now)
 	} else if stuckCount == 0 && a.restoreTargetKey != "" {
-		heal.RecordTargetHealthy(a.queue, a.restoreTargetKey)
+		heal.ResolvePolicy(ctx, nil).RecordTargetHealthy(a.queue, a.restoreTargetKey)
 		a.restoreTargetKey = ""
 	}
 	return nil
@@ -116,9 +116,20 @@ func (a *veleroBackupAuditor) auditRestores(ctx context.Context) error {
 func (a *veleroBackupAuditor) bounceWedgedVeleroServer(ctx context.Context,
 	log logr.Logger, earliestStart time.Time, stuckCount int, now time.Time) {
 
-	pods, err := kube.ListAll(ctx, metav1.ListOptions{
-		Limit: kube.DefaultListPageSize,
-	}, kube.Pods(a.cs, a.veleroInstallNS()))
+	var pods []corev1.Pod
+	var err error
+	if warmPods, warm := a.census.WarmPods(); warm {
+		veleroNS := a.veleroInstallNS()
+		for i := range warmPods {
+			if warmPods[i].Namespace == veleroNS {
+				pods = append(pods, warmPods[i])
+			}
+		}
+	} else {
+		pods, err = kube.ListAll(ctx, metav1.ListOptions{
+			Limit: kube.DefaultListPageSize,
+		}, kube.Pods(a.cs, a.veleroInstallNS()))
+	}
 	if err != nil {
 		metrics.IncError(a.queue)
 		log.Error(err, "velero server pod list failed — bounce skipped",
@@ -165,6 +176,7 @@ func (a *veleroBackupAuditor) bounceWedgedVeleroServer(ctx context.Context,
 		return
 	}
 	if evicted {
+		a.census.MarkPodDeleted(target.UID)
 		metrics.VeleroWedgedObjectsCleanedTotal.
 			WithLabelValues(a.veleroInstallNS(), "pod_restarted").Inc()
 		log.Info("ACTION: evicted wedged velero server pod",

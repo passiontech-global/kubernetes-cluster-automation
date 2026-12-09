@@ -75,19 +75,27 @@ func init() {
 type serviceEndpointsHygieneGuardCheck struct {
 	*probefw.Deps
 
+	cadence       probefw.HeavyCadence
 	epEmitted     state.GaugeLedger[string]
 	stsEmitted    state.GaugeLedger[string]
 	eventCooldown state.CooldownSet
 }
 
 // NewServiceEndpointsHygieneGuard constructs the service-endpoints-hygiene-guard
-// check backed by probefw.NewManagedCheck.
+// check backed by probefw.NewManagedCheck (HeavyCadence 30m).
 func NewServiceEndpointsHygieneGuard(d *probefw.Deps) probefw.Check {
-	c := &serviceEndpointsHygieneGuardCheck{Deps: d}
+	c := &serviceEndpointsHygieneGuardCheck{
+		Deps: d,
+		cadence: probefw.HeavyCadence{
+			Interval:   probefw.HeavyScanInterval,
+			StaggerKey: CheckNameServiceEndpointsHygieneGuard,
+		},
+	}
 	return probefw.NewManagedCheck(d, probefw.CheckSpec{
-		Name:      CheckNameServiceEndpointsHygieneGuard,
-		WhyPrefix: "service/endpoints hygiene issues: ",
-		Run:       c.run,
+		Name:         CheckNameServiceEndpointsHygieneGuard,
+		WhyPrefix:    "service/endpoints hygiene issues: ",
+		HeavyCadence: &c.cadence,
+		Run:          c.run,
 	})
 }
 

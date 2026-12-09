@@ -205,3 +205,52 @@ func TestExternalSecretNudgeCanceledCtxShortCircuitsLoopsWithoutIncError(t *test
 		}
 	})
 }
+
+func TestBuildSecretIndexNamespaceAllAboveThreshold(t *testing.T) {
+	secs := []runtime.Object{
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "ns1", Name: "s1", UID: "u1", ResourceVersion: "11"}},
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "ns6", Name: "s6", UID: "u6", ResourceVersion: "66"}},
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "unrelated", Name: "su", UID: "uu", ResourceVersion: "99"}},
+	}
+	cs := kfake.NewSimpleClientset(secs...)
+	var listNamespaces []string
+	cs.PrependReactor("list", "secrets", func(act ktesting.Action) (bool, runtime.Object, error) {
+		listNamespaces = append(listNamespaces, act.GetNamespace())
+		return false, nil, nil
+	})
+	metaObjs := make([]runtime.Object, 0, len(secs))
+	for _, s := range secs {
+		sec := s.(*corev1.Secret)
+		metaObjs = append(metaObjs, testutil.MetaObj("v1", "Secret", sec.ObjectMeta))
+	}
+	metaClient := testutil.NewMetaClient(metaObjs...)
+	var metaNamespaces []string
+	metaClient.(interface {
+		PrependReactor(string, string, ktesting.ReactionFunc)
+	}).PrependReactor("list", "secrets", func(act ktesting.Action) (bool, runtime.Object, error) {
+		metaNamespaces = append(metaNamespaces, act.GetNamespace())
+		return false, nil, nil
+	})
+
+	n := &externalSecretNudge{cs: cs, meta: metaClient, queue: "es-nudge-nsall"}
+	namespaces := map[string]bool{"ns1": true, "ns2": true, "ns3": true, "ns4": true, "ns5": true, "ns6": true}
+	n.buildSecretIndex(ctx, namespaces)
+
+	if len(metaNamespaces) != 1 || metaNamespaces[0] != metav1.NamespaceAll {
+		t.Fatalf("meta list namespaces = %v, want single [\"\"] (NamespaceAll)", metaNamespaces)
+	}
+	if len(listNamespaces) != 0 {
+		t.Fatalf("core secrets list calls = %v, want none when meta succeeds", listNamespaces)
+	}
+	for ns := range namespaces {
+		if !n.secretIndexOK[ns] {
+			t.Fatalf("secretIndexOK[%q] = false, want true", ns)
+		}
+	}
+	if n.secretIndex["ns6/s6"].rv != "66" {
+		t.Fatalf("secretIndex[ns6/s6] = %+v, want rv=66", n.secretIndex["ns6/s6"])
+	}
+	if _, ok := n.secretIndex["unrelated/su"]; ok {
+		t.Fatal("unrelated namespace secret should not be retained in secretIndex")
+	}
+}

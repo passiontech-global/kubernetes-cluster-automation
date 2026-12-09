@@ -26,6 +26,7 @@ package pvc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -296,28 +297,34 @@ func volsyncSyncSucceeded(obj *unstructured.Unstructured) bool {
 	return false
 }
 
+var errVolsyncActiveMoverPodFound = errors.New("active volsync mover pod found")
+
 func volsyncHasActiveMoverPod(ctx context.Context, cs kubernetes.Interface, ns, srcName string) (bool, error) {
-	pods, err := kube.ListAll(ctx, metav1.ListOptions{
-		Limit:           probefw.HealthListPageSize,
-		ResourceVersion: "0",
-	}, kube.Pods(cs, ns))
+	prefix := "volsync-src-" + srcName
+	err := kube.ListEach(ctx, metav1.ListOptions{
+		Limit: probefw.HealthListPageSize,
+	}, kube.Pods(cs, ns), func(page []corev1.Pod) error {
+		for i := range page {
+			p := &page[i]
+			// Only skip definitively terminated pods; Running, Pending, Unknown, or empty
+			// Phase can still hold or be acquiring a repository lock.
+			if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+				continue
+			}
+			if p.Labels["job-name"] == prefix ||
+				p.Labels["app.kubernetes.io/instance"] == prefix ||
+				p.Labels["volsync.backube/source"] == srcName ||
+				volsyncPodOwnedByJob(p, prefix) {
+				return errVolsyncActiveMoverPodFound
+			}
+		}
+		return nil
+	})
+	if errors.Is(err, errVolsyncActiveMoverPodFound) {
+		return true, nil
+	}
 	if err != nil {
 		return false, err
-	}
-	prefix := "volsync-src-" + srcName
-	for i := range pods {
-		p := &pods[i]
-		// Only skip definitively terminated pods; Running, Pending, Unknown, or empty
-		// Phase can still hold or be acquiring a repository lock.
-		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
-			continue
-		}
-		if p.Labels["job-name"] == prefix ||
-			p.Labels["app.kubernetes.io/instance"] == prefix ||
-			p.Labels["volsync.backube/source"] == srcName ||
-			volsyncPodOwnedByJob(p, prefix) {
-			return true, nil
-		}
 	}
 	return false, nil
 }

@@ -384,6 +384,7 @@ func (a *veleroBackupAuditor) cleanWedgedTransferCached(ctx context.Context,
 			metrics.IncError(a.queue)
 			return true, false
 		} else if bounced {
+			a.census.MarkPodDeleted(agent.UID)
 			podBounced = true
 			metrics.VeleroWedgedObjectsCleanedTotal.
 				WithLabelValues(ns, "pod_restarted").Inc()
@@ -425,13 +426,29 @@ func (a *veleroBackupAuditor) pvbAgentPod(ctx context.Context,
 	)
 	if cache != nil {
 		if !cache.loaded {
-			cache.pods, cache.err = kube.ListAll(ctx, metav1.ListOptions{
-				Limit:           kube.DefaultListPageSize,
-				ResourceVersion: "0",
-			}, kube.Pods(a.cs, a.veleroInstallNS()))
+			if warmPods, warm := a.census.WarmPods(); warm {
+				veleroNS := a.veleroInstallNS()
+				for i := range warmPods {
+					if warmPods[i].Namespace == veleroNS {
+						cache.pods = append(cache.pods, warmPods[i])
+					}
+				}
+			} else {
+				cache.pods, cache.err = kube.ListAll(ctx, metav1.ListOptions{
+					Limit:           kube.DefaultListPageSize,
+					ResourceVersion: "0",
+				}, kube.Pods(a.cs, a.veleroInstallNS()))
+			}
 			cache.loaded = true
 		}
 		pods, err = cache.pods, cache.err
+	} else if warmPods, warm := a.census.WarmPods(); warm {
+		veleroNS := a.veleroInstallNS()
+		for i := range warmPods {
+			if warmPods[i].Namespace == veleroNS {
+				pods = append(pods, warmPods[i])
+			}
+		}
 	} else {
 		pods, err = kube.ListAll(ctx, metav1.ListOptions{
 			FieldSelector: "spec.nodeName=" + node,

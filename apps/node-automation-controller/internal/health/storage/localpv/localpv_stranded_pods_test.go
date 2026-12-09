@@ -722,7 +722,7 @@ func TestLocalPVStrandedMultiNodeAffinityAndNonLocalCSIGuards(t *testing.T) {
 			},
 		},
 	}
-	gotNodes := localPVNodeNames(intraTermPV)
+	gotNodes := kube.PVPinnedNodes(intraTermPV)
 	if len(gotNodes) != 2 || gotNodes[0] != "dead-a" || gotNodes[1] != "dead-d" {
 		t.Fatalf("H6: localPVNodeNames intra-term AND + cross-term OR = %v, want [dead-a dead-d]", gotNodes)
 	}
@@ -744,7 +744,7 @@ func TestLocalPVStrandedMultiNodeAffinityAndNonLocalCSIGuards(t *testing.T) {
 			},
 		},
 	}
-	if got := localPVNodeNames(unpinnedTermPV); got != nil {
+	if got := kube.PVPinnedNodes(unpinnedTermPV); got != nil {
 		t.Fatalf("H6: localPVNodeNames with unpinned zone term = %v, want nil (fail closed)", got)
 	}
 	pvcUnpinned := testPVC("apps", "pvc-unpinned", "pv-unpinned-term", "local-path", corev1.ClaimBound)

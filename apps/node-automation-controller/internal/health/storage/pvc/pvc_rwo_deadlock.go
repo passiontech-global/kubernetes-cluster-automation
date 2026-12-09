@@ -14,7 +14,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -254,31 +253,18 @@ func (c *pvcLifecycleGuardCheck) maybeDeleteOldRWOPod(
 	oldPod *corev1.Pod,
 ) {
 	ck := probefw.SelfHealKey(CheckNamePVCLifecycleGuard, "rwo/"+oldPod.Namespace+"/"+depName)
-	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.rwoHeals, Key: ck, Cooldown: rwoDeadlockHealCooldown, Now: now})
-	switch {
-	case unverifiable:
-		c.IncError(ctx)
-		return
-	case !proceed:
-		return
+	if c.DeletePodHealOutcome(ctx, log, probefw.PodHealOpts{
+		Check:             CheckNamePVCLifecycleGuard,
+		HealKey:           ck,
+		TargetKey:         "rwo/" + oldPod.Namespace + "/" + depName,
+		Pod:               oldPod,
+		Heals:             &c.rwoHeals,
+		Cooldown:          rwoDeadlockHealCooldown,
+		Now:               now,
+		SkipDefaultMetric: true,
+		RefundOnForbidden: true,
+	}) == probefw.DeleteApplied {
+		log.Info("ACTION: deleted old RWO-holding pod to unblock Deployment RollingUpdate",
+			"pod", oldPod.Namespace+"/"+oldPod.Name, "deployment", depName, "node", oldPod.Spec.NodeName)
 	}
-	deleted, err := heal.DeletePod(ctx, c.CS, &c.rwoHeals, ck, oldPod, now)
-	if err != nil {
-		if apierrors.IsForbidden(err) {
-			c.RefundGrant(ctx, now)
-			kube.ReleaseWorkloadDisruption(ctx, oldPod)
-			log.V(1).Info("WARN: RWO deadlock pod delete forbidden", "pod", oldPod.Namespace+"/"+oldPod.Name)
-			return
-		}
-		c.IncError(ctx)
-		log.Error(err, "RWO deadlock old pod delete failed", "pod", oldPod.Namespace+"/"+oldPod.Name)
-		return
-	}
-	if !deleted {
-		c.RefundGrant(ctx, now)
-		return
-	}
-	c.Census.MarkPodDeleted(oldPod.UID)
-	log.Info("ACTION: deleted old RWO-holding pod to unblock Deployment RollingUpdate",
-		"pod", oldPod.Namespace+"/"+oldPod.Name, "deployment", depName, "node", oldPod.Spec.NodeName)
 }
