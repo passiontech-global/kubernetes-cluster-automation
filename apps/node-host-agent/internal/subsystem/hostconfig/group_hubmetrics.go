@@ -5,10 +5,13 @@
 package hostconfig
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"net/netip"
 	"os"
 	pathpkg "path"
+	"slices"
 	"strings"
 	"time"
 
@@ -142,15 +145,9 @@ func (c *cyc) hubMetricsExtraPorts() []string {
 	return out
 }
 
-type hubMetricsRule struct {
-	src    string
-	dport  string
-	target string
-}
-
 type hubMetricsPlan struct {
-	rules  []hubMetricsRule
 	ports  []string
+	allow4 []string
 	allow6 []string
 }
 
@@ -163,14 +160,16 @@ func (c *cyc) buildHubMetricsPlan() (hubMetricsPlan, bool) {
 		if om == nil {
 			continue
 		}
-		if ip := nodeIPStr(om, "ip"); ip != "" {
-			safe = c.shIPCIDR("mesh node ip", ip) && safe
-			ips = append(ips, ip)
+		for _, key := range []string{"ip", "ip6"} {
+			if ip := nodeIPStr(om, key); ip != "" {
+				safe = c.shIPCIDR("mesh node "+key, ip) && safe
+				ips = append(ips, ip)
+			}
 		}
 	}
 	ports := append([]string{"9100", "9115"}, c.hubMetricsExtraPorts()...)
 	for _, p := range ports {
-		// *Req: every entry lands in a --dport — an empty port is a
+		// *Req: every entry lands in a tcp dport set — an empty port is a
 		// malformed rule, not "cannot inject".
 		safe = c.shPortReq("hubmetrics port", p) && safe
 	}
@@ -178,57 +177,121 @@ func (c *cyc) buildHubMetricsPlan() (hubMetricsPlan, bool) {
 		return hubMetricsPlan{}, false
 	}
 	ipsV4, ipsV6 := splitAddrFamilies(ips)
-	mb := c.markerBase()
-	var rules []hubMetricsRule
-	for _, mport := range ports {
-		for _, ip := range ipsV4 {
-			rules = append(rules, hubMetricsRule{src: ip, dport: mport, target: "ACCEPT"})
-		}
-		rules = append(rules,
-			hubMetricsRule{src: mb + ".0/24", dport: mport, target: "ACCEPT"},
-			hubMetricsRule{dport: mport, target: "DROP"},
-		)
+	if mb := c.markerBase(); mb != "" {
+		ipsV4 = append(ipsV4, mb+".0/24")
 	}
-	return hubMetricsPlan{rules: rules, ports: ports, allow6: ipsV6}, true
+	ipsV4 = collapseNFTPrefixes(ipsV4)
+	ipsV6 = collapseNFTPrefixes(ipsV6)
+	ports = compactPreserveOrder(ports)
+	return hubMetricsPlan{ports: ports, allow4: ipsV4, allow6: ipsV6}, true
 }
 
-func (p hubMetricsPlan) renderScript(applyChain, applyHooks bool) string {
-	var sb strings.Builder
-	if applyChain {
-		sb.WriteString("iptables-restore -w 5 --noflush <<'EOF' &&\n*filter\n:HUBMETRICS - [0:0]\n")
-		for _, rule := range p.rules {
-			if rule.src != "" {
-				fmt.Fprintf(&sb, "-A HUBMETRICS -p tcp -s %s --dport %s -j %s\n",
-					rule.src, rule.dport, rule.target)
-			} else {
-				fmt.Fprintf(&sb, "-A HUBMETRICS -p tcp --dport %s -j %s\n",
-					rule.dport, rule.target)
+// collapseNFTPrefixes canonicalizes bare IPs and CIDRs via net/netip and removes
+// duplicates and any prefix overlapped/contained by a broader supernet so
+// anonymous nftables sets never fail with "conflicting intervals specified".
+func collapseNFTPrefixes(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var prefixes []netip.Prefix
+	var unparsed []string
+	for _, s := range raw {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if p, err := netip.ParsePrefix(s); err == nil {
+			if masked := p.Masked(); masked.IsValid() {
+				prefixes = append(prefixes, masked)
 			}
+			continue
 		}
-		sb.WriteString("COMMIT\nEOF\n")
+		if addr, err := netip.ParseAddr(s); err == nil {
+			addr = addr.WithZone("")
+			if p := netip.PrefixFrom(addr, addr.BitLen()); p.IsValid() {
+				prefixes = append(prefixes, p)
+			}
+			continue
+		}
+		unparsed = append(unparsed, s)
 	}
-	if applyHooks {
-		for _, mport := range p.ports {
-			fmt.Fprintf(&sb, "{ iptables -w 5 -C INPUT -p tcp --dport %s -j HUBMETRICS 2>/dev/null"+
-				" || iptables -w 5 -I INPUT 1 -p tcp --dport %s -j HUBMETRICS; } &&\n", mport, mport)
+	slices.SortFunc(prefixes, func(a, b netip.Prefix) int {
+		if c := a.Addr().Compare(b.Addr()); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Bits(), b.Bits())
+	})
+	var kept []netip.Prefix
+	for _, p := range prefixes {
+		if len(kept) > 0 && kept[len(kept)-1].Overlaps(p) {
+			continue
+		}
+		kept = append(kept, p)
+	}
+	out := make([]string, 0, len(kept)+len(unparsed))
+	for _, p := range kept {
+		if p.IsSingleIP() {
+			out = append(out, p.Addr().String())
+		} else {
+			out = append(out, p.String())
 		}
 	}
-	if applyChain || applyHooks {
-		sb.WriteString("{ command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save || true; }")
+	if len(unparsed) > 0 {
+		slices.Sort(unparsed)
+		out = append(out, slices.Compact(unparsed)...)
 	}
-	return strings.TrimSpace(sb.String())
+	return out
 }
 
-// hubMetricsScript renders the atomic HUBMETRICS rebuild via
-// iptables-restore --noflush (avoiding any open window from iptables -F).
+func compactPreserveOrder(in []string) []string {
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+func (p hubMetricsPlan) renderNFT() string {
+	if len(p.ports) == 0 {
+		return ""
+	}
+	ports := strings.Join(p.ports, ", ")
+	var allowRules strings.Builder
+	if len(p.allow4) > 0 {
+		fmt.Fprintf(&allowRules, "        ip saddr { %s } tcp dport { %s } accept\n",
+			strings.Join(p.allow4, ", "), ports)
+	}
+	if len(p.allow6) > 0 {
+		fmt.Fprintf(&allowRules, "        ip6 saddr { %s } tcp dport { %s } accept\n",
+			strings.Join(p.allow6, ", "), ports)
+	}
+	return fmt.Sprintf(`# Managed by node-config-agent - block metrics ports from non-cluster sources
+destroy table ip6 hubmetrics_guard
+destroy table inet hubmetrics_guard
+table inet hubmetrics_guard {
+    chain input {
+        type filter hook input priority filter - 10; policy accept;
+        iifname "lo" accept
+%s        tcp dport { %s } drop
+    }
+}
+`, allowRules.String(), ports)
+}
+
+// hubMetricsNFT renders the dual-stack table inet hubmetrics_guard ruleset.
 // Returns "" when a vars-derived IP/port fails the shell-charset gate —
-// the whole script is skipped rather than interpolating a possible injection.
-func (c *cyc) hubMetricsScript() string {
+// fail closed so no crafted value can splice nftables rules.
+func (c *cyc) hubMetricsNFT() string {
 	plan, ok := c.buildHubMetricsPlan()
 	if !ok {
 		return ""
 	}
-	return plan.renderScript(true, true)
+	return plan.renderNFT()
 }
 
 func (c *cyc) convergeHubMetricsFW() {
@@ -236,136 +299,83 @@ func (c *cyc) convergeHubMetricsFW() {
 	if !ok {
 		return
 	}
-	r, ctx := c.r, c.ctx
-	curChain, err := r.run(ctx, "iptables", "-w", "5", "-S", "HUBMETRICS")
-	chainMatches := err == nil && hubMetricsChainMatches(curChain, plan.rules)
-	inputRules, ierr := r.run(ctx, "iptables", "-w", "5", "-S", "INPUT")
-	hooksMatch := ierr == nil && hubMetricsInputHooksMatch(inputRules, plan.ports)
-	if chainMatches && hooksMatch {
+	nft := plan.renderNFT()
+	if nft == "" {
 		return
 	}
-	if s := plan.renderScript(!chainMatches, !hooksMatch); s != "" {
-		if out, rerr := r.run(ctx, "sh", "-c", s); rerr != nil {
-			c.err("hub-metrics-fw: HUBMETRICS iptables apply failed",
-				"error", rerr, "out", strings.TrimSpace(out))
+	if !c.applyNftUnit("hubmetrics-guard", "/etc/hubmetrics-guard.nft",
+		[]byte(nft), "hubmetrics dual-stack guard (block non-cluster sources)") {
+		return
+	}
+	c.pruneLegacyHubMetricsV6Unit()
+	c.pruneLegacyHubMetricsIPTables()
+}
+
+func (c *cyc) pruneLegacyHubMetricsV6Unit() {
+	r, ctx := c.r, c.ctx
+	hasUnit := r.fileExists("/etc/systemd/system/hubmetrics-v6-guard.service")
+	hasNFT := r.fileExists("/etc/hubmetrics-v6-guard.nft")
+	if !hasUnit && !hasNFT {
+		return
+	}
+	if hasUnit {
+		_, _ = r.run(ctx, "systemctl", "disable", "--now", "hubmetrics-v6-guard.service")
+	}
+	rm1, _ := r.removeManaged("/etc/systemd/system/hubmetrics-v6-guard.service")
+	rm2, _ := r.removeManaged("/etc/hubmetrics-v6-guard.nft")
+	if rm1 || rm2 {
+		r.daemonReload(ctx)
+	}
+}
+
+func (c *cyc) pruneLegacyHubMetricsIPTables() {
+	r, ctx := c.r, c.ctx
+	pruned := false
+	if inputRules, err := r.run(ctx, "iptables", "-w", "5", "-S", "INPUT"); err == nil && strings.TrimSpace(inputRules) != "" {
+		for _, delArgs := range parseLegacyHubMetricsInputDeletes(inputRules) {
+			argv := append([]string{"-w", "5"}, delArgs...)
+			if _, derr := r.run(ctx, "iptables", argv...); derr == nil {
+				pruned = true
+			}
 		}
 	}
-	c.convergeHubMetricsV6(plan)
+	if curChain, err := r.run(ctx, "iptables", "-w", "5", "-S", "HUBMETRICS"); err == nil && strings.TrimSpace(curChain) != "" {
+		if _, ferr := r.run(ctx, "iptables", "-w", "5", "-F", "HUBMETRICS"); ferr == nil {
+			pruned = true
+		}
+		if _, xerr := r.run(ctx, "iptables", "-w", "5", "-X", "HUBMETRICS"); xerr == nil {
+			pruned = true
+		}
+	}
+	if pruned {
+		_, _ = r.run(ctx, "sh", "-c", "command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save || true")
+	}
 }
 
-// convergeHubMetricsV6 closes the IPv6 dual-stack exposure on :9100/:9115
-// (and any hub_metrics_extra_ports) via nftables table ip6 hubmetrics_guard
-// so wildcard [::] listeners are never reachable over public IPv6 (M-05).
-func (c *cyc) convergeHubMetricsV6(plan hubMetricsPlan) {
-	if len(plan.ports) == 0 {
-		return
-	}
-	var allow6Rule string
-	if len(plan.allow6) > 0 {
-		allow6Rule = fmt.Sprintf("        ip6 saddr { %s } tcp dport { %s } accept\n",
-			strings.Join(plan.allow6, ", "), strings.Join(plan.ports, ", "))
-	}
-	nft := fmt.Sprintf(`# Managed by node-config-agent - block IPv6 metrics ports from non-cluster sources
-destroy table ip6 hubmetrics_guard
-table ip6 hubmetrics_guard {
-    chain input {
-        type filter hook input priority filter - 10; policy accept;
-        iifname "lo" accept
-%s        tcp dport { %s } drop
-    }
-}
-`, allow6Rule, strings.Join(plan.ports, ", "))
-	c.applyNftUnit("hubmetrics-v6-guard", "/etc/hubmetrics-v6-guard.nft",
-		[]byte(nft), "hubmetrics IPv6 guard (block non-cluster sources)")
-}
-
-func hubMetricsChainMatches(raw string, want []hubMetricsRule) bool {
-	var got []hubMetricsRule
+// parseLegacyHubMetricsInputDeletes extracts `-D INPUT ...` argv slices for any
+// legacy INPUT jump rule targeting HUBMETRICS so stale port jumps are pruned
+// without disturbing unrelated INPUT rules.
+func parseLegacyHubMetricsInputDeletes(raw string) [][]string {
+	var out [][]string
 	for line := range strings.SplitSeq(raw, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || line == "-N HUBMETRICS" {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) < 4 || fields[0] != "-A" || fields[1] != "INPUT" {
 			continue
 		}
-		rule, ok := parseIPTablesRule(line, "HUBMETRICS")
-		if !ok {
-			return false
-		}
-		got = append(got, rule)
-	}
-	if len(got) != len(want) {
-		return false
-	}
-	for i := range want {
-		w := want[i]
-		if w.src != "" && !strings.Contains(w.src, "/") {
-			// Canonicalize bare host IPs identically to iptables -S (/32).
-			w.src += "/32"
-		}
-		g := got[i]
-		if g.src != "" && !strings.Contains(g.src, "/") {
-			g.src += "/32"
-		}
-		if g != w {
-			return false
-		}
-	}
-	return true
-}
-
-func hubMetricsInputHooksMatch(raw string, ports []string) bool {
-	seen := make(map[string]bool, len(ports))
-	for line := range strings.SplitSeq(raw, "\n") {
-		rule, ok := parseIPTablesRule(strings.TrimSpace(line), "INPUT")
-		if ok && rule.src == "" && rule.target == "HUBMETRICS" {
-			seen[rule.dport] = true
-		}
-	}
-	for _, p := range ports {
-		if !seen[p] {
-			return false
-		}
-	}
-	return true
-}
-
-func parseIPTablesRule(line, chain string) (hubMetricsRule, bool) {
-	fields := strings.Fields(line)
-	if len(fields) < 4 || fields[0] != "-A" || fields[1] != chain {
-		return hubMetricsRule{}, false
-	}
-	var r hubMetricsRule
-	protoOK := false
-	for i := 2; i < len(fields); {
-		switch fields[i] {
-		case "-p", "-m":
-			if i+1 >= len(fields) || fields[i+1] != "tcp" {
-				return hubMetricsRule{}, false
+		isHubMetrics := false
+		for i := 2; i+1 < len(fields); i++ {
+			if fields[i] == "-j" && fields[i+1] == "HUBMETRICS" {
+				isHubMetrics = true
+				break
 			}
-			if fields[i] == "-p" {
-				protoOK = true
-			}
-			i += 2
-		case "-s":
-			if i+1 >= len(fields) {
-				return hubMetricsRule{}, false
-			}
-			r.src = fields[i+1]
-			i += 2
-		case "--dport":
-			if i+1 >= len(fields) {
-				return hubMetricsRule{}, false
-			}
-			r.dport = fields[i+1]
-			i += 2
-		case "-j":
-			if i+1 >= len(fields) {
-				return hubMetricsRule{}, false
-			}
-			r.target = fields[i+1]
-			i += 2
-		default:
-			return hubMetricsRule{}, false
 		}
+		if !isHubMetrics {
+			continue
+		}
+		delArgs := make([]string, len(fields))
+		delArgs[0] = "-D"
+		copy(delArgs[1:], fields[1:])
+		out = append(out, delArgs)
 	}
-	return r, protoOK && r.dport != "" && r.target != ""
+	return out
 }

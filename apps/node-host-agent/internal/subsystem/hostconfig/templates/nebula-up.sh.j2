@@ -23,7 +23,7 @@ OVERLAY=$(cat "$NETDIR/overlay" 2>/dev/null || echo tinc)
 # Transport UDP/{{ interdc_nebula_port }} phai bypass overlay — khong
 # mark thi packet toi public IP peer (nam trong targets) bi rule 1500
 # hut vao lai tunnel => routing loop. fwmark rule 1400 shared voi tinc.
-ip rule list | grep -q "fwmark 0x1000" || ip rule add pref 1400 fwmark 0x1000 lookup main
+ip rule list | grep -Eq "fwmark 0x1000($| )" || ip rule add pref 1400 fwmark 0x1000 lookup main
 for p in dport sport; do
   iptables -w 5 -t mangle -C OUTPUT -p udp --$p {{ interdc_nebula_port }} -j MARK --set-mark 0x1000 2>/dev/null \
     || iptables -w 5 -t mangle -A OUTPUT -p udp --$p {{ interdc_nebula_port }} -j MARK --set-mark 0x1000
@@ -75,14 +75,14 @@ if [ "$OVERLAY" = nebula ]; then
     esac
   done
   for d in {{ interdc_targets | join(' ') }} {{ interdc_marker_base }}.0/24; do
-    ip rule list | grep -q "to $d lookup $PUB" \
+    ip rule list | grep -Eq "to ${d} lookup ${PUB}($| )" \
       || ip rule add pref 1500 to "$d" lookup $PUB
   done
   # Migrate relay rules dang committed (watchdog state=relay) sang $PUB
   # ngay — khong cho module 12 heal 1 chu ky.
   for d in {{ interdc_egress_relays | default([]) | join(' ') }}; do
     if [ "$(cat /var/lib/node-watchdog/egress-state-$d 2>/dev/null)" = relay ]; then
-      ip rule list | grep -q "to $d lookup $PUB" \
+      ip rule list | grep -Eq "to ${d} lookup ${PUB}($| )" \
         || ip rule add pref 1500 to "$d" lookup $PUB
     fi
   done
@@ -91,7 +91,7 @@ if [ "$OVERLAY" = nebula ]; then
   done
   case "$NODE_IP" in
     {{ interdc_marker_base }}.*)
-      ip rule list | grep -q "to {{ interdc_marker_base }}.0/24 lookup $MARK" \
+      ip rule list | grep -Eq "to {{ interdc_marker_base }}\.0/24 lookup ${MARK}($| )" \
         || ip rule add pref 1490 to {{ interdc_marker_base }}.0/24 lookup $MARK ;;
   esac
   # Flush moi table co route dev $DEV ngoai {pub, marker} — don table

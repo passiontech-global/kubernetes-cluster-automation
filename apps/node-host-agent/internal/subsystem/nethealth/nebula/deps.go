@@ -11,6 +11,7 @@ package nebula
 
 import (
 	"context"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -101,6 +102,7 @@ type Deps struct {
 	ProcNetUDP           func() string
 	ProcNetUDP6          func() string
 	HostRoot             func() string
+	SysClassNet          func() string
 	Coord                func() *nodecoord.Coord
 	Adjtimex             func(*unix.Timex) (int, error)
 	Interval             func() time.Duration // effective cadence, default applied
@@ -140,4 +142,19 @@ type Deps struct {
 // MTUState returns this instance's prober state.
 func (n *Deps) MTUState() *MTUProbeState {
 	return &n.MTU
+}
+
+func (n *Deps) sysClassNetDir() string {
+	if n.SysClassNet != nil {
+		if dir := n.SysClassNet(); dir != "" {
+			return dir
+		}
+	}
+	root := "/"
+	if n.HostRoot != nil {
+		if r := n.HostRoot(); r != "" {
+			root = r
+		}
+	}
+	return filepath.Join(root, "sys", "class", "net")
 }

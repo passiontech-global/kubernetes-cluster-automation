@@ -890,6 +890,47 @@ func TestSwapSysctlWriterDirectZeroShellOut(t *testing.T) {
 	}
 }
 
+func TestSwapDDFailureUnlinksPartialSwapfile(t *testing.T) {
+	vars := writeVarsDir(t, "")
+	sr := newScripted(nil, nil)
+	sr.FailOn("fallocate", errors.New("not supported"))
+	r, err := New(Config{
+		NodeName:           "node-b",
+		HostRoot:           t.TempDir(),
+		VarsDir:            vars,
+		NebulaCertsDir:     t.TempDir(),
+		WatchdogScriptsDir: t.TempDir(),
+		Runner:             sr,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostWrite(t, r, "/proc/swaps", procSwapsHeader)
+	swapDst := filepath.Join(r.cfg.HostRoot, "swapfile")
+	c := loadCyc(t, r, vars, "node-b")
+	r.cfg.Runner = &ddPartialRunner{FakeRunner: sr, target: swapDst}
+	c.ensureSwapfile("/swapfile", 64, "10")
+	if c.errs == 0 {
+		t.Fatal("expected cycle error on dd failure")
+	}
+	if _, serr := os.Stat(swapDst); !os.IsNotExist(serr) {
+		t.Fatalf("partial swapfile remained after dd failure: err=%v", serr)
+	}
+}
+
+type ddPartialRunner struct {
+	*testutil.FakeRunner
+	target string
+}
+
+func (d *ddPartialRunner) Run(ctx context.Context, name string, args ...string) (string, error) {
+	if name == "dd" {
+		_ = os.WriteFile(d.target, make([]byte, 1024), 0o600)
+		return "no space left", errors.New("exit status 1")
+	}
+	return d.FakeRunner.Run(ctx, name, args...)
+}
+
 // exitErr — a REAL *exec.ExitError with the given code (local shell,
 // no root/network): the only way blkid's exit-2 contract can be
 // recognized via errors.As.

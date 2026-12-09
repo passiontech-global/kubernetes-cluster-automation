@@ -102,6 +102,18 @@ func SameNetns(a, b string) bool {
 	return aerr == nil && berr == nil && os.SameFile(ai, bi)
 }
 
+func bindSameNetns(selfPathFn func() string, initPath string, bindFn func() (int, error)) (int, bool, error) {
+	// LockOSThread ensures the calling goroutine cannot migrate to an M in a
+	// different network namespace between SameNetns and socket creation.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if !SameNetns(selfPathFn(), initPath) {
+		return -1, false, nil
+	}
+	fd, err := bindFn()
+	return fd, true, err
+}
+
 // Bind returns the bound socket in the HOST network namespace.
 // Selection order matches the DaemonSet's actual mounts:
 //
@@ -114,8 +126,8 @@ func SameNetns(a, b string) bool {
 //   - <hostRoot>/proc/1/ns/net: last fallback for a pod with neither
 //     flag but a mounted host /proc.
 func Bind(hostRoot string) (int, error) {
-	if SameNetns(threadSelfNetns(), InitNetns) {
-		return bindRouteSocket()
+	if fd, ok, err := bindSameNetns(threadSelfNetns, InitNetns, bindRouteSocket); ok {
+		return fd, err
 	}
 	fd, err := BindInNetns(InitNetns)
 	if err == nil {

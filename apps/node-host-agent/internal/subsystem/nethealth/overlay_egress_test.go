@@ -8,7 +8,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -680,5 +682,122 @@ func TestEgressEmptyTCPPortUsesICMPOnly(t *testing.T) {
 
 	if got := fsx.ReadTrimmed(filepath.Join(e.state, "egress-state-8.8.8.8")); got != "direct" {
 		t.Fatalf("committed=%q want direct for ICMP-only relay", got)
+	}
+}
+
+func TestOverlayEgressRuleDropFallbackBlocksConcurrentRouteGuardRestore(t *testing.T) {
+	// H-04: During the 5s rule-drop fallback TCP probe (after SO_MARK fails),
+	// route-guard's 200ms debounce must NOT re-add pref 1500 for the probed relay.
+	e := overlayEnv(t, nil)
+	e.n.cfg.Watchdog.NetlinkRouteGuard = "on"
+	e.n.cfg.Watchdog.OverlayActive = "nebula"
+	e.n.cfg.Watchdog.NebulaNet = "interdc"
+	e.n.cfg.Watchdog.NebulaDev = "neb1"
+
+	// Create nebula-up.sh so restoreRouteGuard runs.
+	nebDir := filepath.Join(t.TempDir(), "etc", "nebula", "interdc")
+	if err := os.MkdirAll(nebDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	testutil.WriteFile(t, filepath.Join(nebDir, "nebula-up.sh"), "#!/bin/sh\nDEV=neb1\nPUB=100\nMARK=101\nip route replace default dev $DEV src 195.201.10.5 table $PUB\n")
+	e.n.cfg.HostRoot = filepath.Dir(filepath.Dir(filepath.Dir(nebDir)))
+	testutil.WriteFile(t, filepath.Join(e.state, "egress-state-8.8.8.8"), "relay\n")
+	e.sd.On("is-active nebula@interdc", "active")
+
+	var rulesMu sync.Mutex
+	e.nlRules = []netlink.Rule{
+		{Family: unix.AF_INET, Priority: 1390, Table: unix.RT_TABLE_MAIN, Mark: 0x2000},
+		{Family: unix.AF_INET, Priority: 1400, Table: unix.RT_TABLE_MAIN, Mark: 0x1000},
+		nlRule(1500, 100, "8.8.8.8"),
+	}
+	e.n.cfg.rulesFn = func(int) ([]netlink.Rule, error) {
+		rulesMu.Lock()
+		defer rulesMu.Unlock()
+		return slices.Clone(e.nlRules), nil
+	}
+	e.n.cfg.ruleAddFn = func(_ int, ru netlinkx.Rule) error {
+		rulesMu.Lock()
+		e.nlAdded = append(e.nlAdded, ru)
+		e.nlRules = append(e.nlRules, ru)
+		rulesMu.Unlock()
+		return nil
+	}
+	e.n.cfg.ruleDelFn = func(_ int, ru netlinkx.Rule) error {
+		rulesMu.Lock()
+		e.nlDeleted = append(e.nlDeleted, ru)
+		e.nlRules = slices.DeleteFunc(e.nlRules, func(cur netlink.Rule) bool {
+			return cur.Priority == ru.Priority && cur.Table == ru.Table && cur.Dst != nil && ru.Dst != nil && cur.Dst.IP.Equal(ru.Dst.IP)
+		})
+		rulesMu.Unlock()
+		return nil
+	}
+	e.n.cfg.routesFn = func(int) ([]netlink.Route, error) {
+		return []netlink.Route{{Table: 100, LinkIndex: 9, Src: net.ParseIP("195.201.10.5").To4()}}, nil
+	}
+	e.n.cfg.linkIndexFn = func(int, string) (int, error) { return 9, nil }
+	e.n.cfg.routeReplaceDefaultFn = func(int, string, net.IP, int) error { return nil }
+
+	probeStarted := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	e.n.cfg.tcpProbe = func(context.Context, string, string, time.Duration) error {
+		close(probeStarted)
+		<-releaseProbe
+		return errors.New("still unreachable")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		probe, unprobeable := e.n.probeEgressUnderlay(context.Background(), "8.8.8.8", "relay", 100, "53")
+		if probe != "relay" || unprobeable {
+			t.Errorf("probe=(%q, %v), want (relay, false)", probe, unprobeable)
+		}
+	}()
+
+	<-probeStarted
+	if !e.n.isEgressProbeInFlight("8.8.8.8") {
+		t.Fatal("expected egressProbeInFlight=true while rule-drop tcpProbe is running")
+	}
+	// Simulate 200ms route-guard firing mid-probe (NetlinkRouteGuard=on AND shell fallback).
+	e.n.restoreRouteGuard(context.Background())
+	e.n.cfg.Watchdog.NetlinkRouteGuard = "off"
+	e.n.restoreRouteGuard(context.Background())
+	e.n.cfg.Watchdog.NetlinkRouteGuard = "on"
+
+	rulesMu.Lock()
+	var pref1500DuringProbe int
+	for _, ru := range e.nlAdded {
+		if ru.Priority == 1500 && ru.Dst != nil && ru.Dst.IP.Equal(net.ParseIP("8.8.8.8")) {
+			pref1500DuringProbe++
+		}
+	}
+	unrelatedRestored := len(e.nlAdded)
+	rulesMu.Unlock()
+	if pref1500DuringProbe != 0 {
+		t.Fatalf("route-guard re-added pref 1500 for 8.8.8.8 during in-flight egress probe: %d", pref1500DuringProbe)
+	}
+	if unrelatedRestored == 0 {
+		t.Fatal("expected unrelated missing rules (pref 1499) to still restore while 8.8.8.8 is probing")
+	}
+	if e.host.Ran("nebula-up.sh") {
+		t.Fatalf("nebula-up.sh ran during in-flight egress probe: %v", e.host.Cmds())
+	}
+
+	close(releaseProbe)
+	<-done
+
+	if e.n.isEgressProbeInFlight("8.8.8.8") {
+		t.Fatal("expected egressProbeInFlight=false after probeEgressUnderlay returned")
+	}
+	rulesMu.Lock()
+	var pref1500After int
+	for _, ru := range e.nlAdded {
+		if ru.Priority == 1500 && ru.Dst != nil && ru.Dst.IP.Equal(net.ParseIP("8.8.8.8")) {
+			pref1500After++
+		}
+	}
+	rulesMu.Unlock()
+	if pref1500After != 1 {
+		t.Fatalf("expected probeEgressUnderlay itself to restore relay rule once, got=%d", pref1500After)
 	}
 }

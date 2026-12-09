@@ -493,7 +493,7 @@ func (n *Deps) UnclampMSSOn(ctx context.Context, dev string) {
 
 // SysfsMTU reads the MTU of one interface through the host sysfs.
 func (n *Deps) SysfsMTU(dev string) (int, error) {
-	mtu, ok := procfs.MTUOfIface(filepath.Join(n.HostRoot(), "sys", "class", "net"), dev)
+	mtu, ok := procfs.MTUOfIface(n.sysClassNetDir(), dev)
 	if !ok {
 		return 0, fmt.Errorf("sysfs mtu %s: unreadable or invalid", dev)
 	}

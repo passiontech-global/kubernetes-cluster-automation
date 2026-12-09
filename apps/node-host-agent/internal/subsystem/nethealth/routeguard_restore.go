@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -95,6 +96,10 @@ func (n *NetHealth) restoreRouteGuard(ctx context.Context) {
 		logger().Debug("route-guard: desired nebula spec unresolved — falling back to nebula-up.sh",
 			"net", wd.NebulaNet)
 	}
+	if n.anyEgressProbeInFlight() {
+		logger().Debug("route-guard: nebula-up.sh restore deferred — overlay-egress probe in flight")
+		return
+	}
 	script := nebulaUpScript(wd.NebulaNet)
 	// runMountCmd = nsenter -t 1 -m -n -- : the script gets the host
 	// mount+net namespaces (host iptables/nft/sysctl, host /etc
@@ -129,7 +134,24 @@ func (c cfgRouteSession) RouteReplaceDefault(dev string, src net.IP, table int) 
 }
 func (c cfgRouteSession) RuleAdd(rule netlinkx.Rule) error { return c.cfg.ruleAddFn(1, rule) }
 
+func (n *NetHealth) stripEgressProbing(items []string) []string {
+	if len(items) == 0 || !n.anyEgressProbeInFlight() {
+		return items
+	}
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		ip := strings.TrimSuffix(strings.TrimSpace(it), "/32")
+		if n.isEgressProbeInFlight(ip) || n.isEgressProbeInFlight(it) {
+			continue
+		}
+		out = append(out, it)
+	}
+	return out
+}
+
 func (n *NetHealth) restoreRouteGuardNetlink(spec NebulaRestoreSpec) {
+	spec.ActiveRelays = n.stripEgressProbing(spec.ActiveRelays)
+	spec.Targets = n.stripEgressProbing(spec.Targets)
 	run := func(sess routeSession) error {
 		currentRoutes, err := sess.Routes()
 		if err != nil {

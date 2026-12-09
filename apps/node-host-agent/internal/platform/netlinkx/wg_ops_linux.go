@@ -18,8 +18,11 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
+	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
 )
+
+const wgNetlinkTimeout = 5 * time.Second
 
 // Kernel UAPI constants from <linux/wireguard.h>.
 const (
@@ -45,30 +48,61 @@ const (
 	wgKeyLen = 32
 )
 
+func newWGGetDeviceRequest(sh *nl.SocketHandle, famID uint16, iface string) *nl.NetlinkRequest {
+	req := &nl.NetlinkRequest{
+		NlMsghdr: unix.NlMsghdr{
+			Len:   uint32(unix.SizeofNlMsghdr),
+			Type:  famID,
+			Flags: unix.NLM_F_REQUEST | unix.NLM_F_DUMP,
+		},
+		Sockets: map[int]*nl.SocketHandle{
+			unix.NETLINK_GENERIC: sh,
+		},
+	}
+	req.AddData(&nl.Genlmsg{Command: wgCmdGet, Version: wgGenlVersion})
+	req.AddData(nl.NewRtAttr(wgDeviceAIfname, nl.ZeroTerminated(iface)))
+	return req
+}
+
+func resolveGenlFamilyInNS(pid int, familyName string) (*netlink.GenlFamily, error) {
+	h, err := openTimedHandleInNS(pid, defaultNetnsOps(), wgNetlinkTimeout, "generic", func() (netfilterHandleOps, error) {
+		return netlink.NewHandle(unix.NETLINK_GENERIC)
+	})
+	if err != nil {
+		return nil, err
+	}
+	nh := h.(*netlink.Handle)
+	defer nh.Close()
+	fam, ferr := nh.GenlFamilyGet(familyName)
+	if ferr != nil {
+		return nil, fmt.Errorf("genl family %s: %w", familyName, ferr)
+	}
+	return fam, nil
+}
+
 // WGDevicePeers queries WireGuard peer runtime statistics for iface inside
 // pid's network namespace using NETLINK_GENERIC WG_CMD_GET_DEVICE.
 func WGDevicePeers(pid int, iface string) ([]WGPeer, error) {
 	if iface == "" {
 		return nil, errors.New("netlinkx: wireguard interface name is empty")
 	}
-	var msgs [][]byte
-	err := InNetNS(pid, func() error {
-		fam, ferr := netlink.GenlFamilyGet(wgGenlName)
-		if ferr != nil {
-			return fmt.Errorf("genl family %s: %w", wgGenlName, ferr)
-		}
-		req := nl.NewNetlinkRequest(int(fam.ID), unix.NLM_F_DUMP)
-		req.AddData(&nl.Genlmsg{Command: wgCmdGet, Version: wgGenlVersion})
-		req.AddData(nl.NewRtAttr(wgDeviceAIfname, nl.ZeroTerminated(iface)))
-		var eerr error
-		msgs, eerr = req.Execute(unix.NETLINK_GENERIC, 0)
-		if eerr != nil {
-			return fmt.Errorf("wg get device %s: %w", iface, eerr)
-		}
-		return nil
+	fam, err := resolveGenlFamilyInNS(pid, wgGenlName)
+	if err != nil {
+		return nil, err
+	}
+	s, err := openTimedSocketInNS(pid, defaultNetnsOps(), wgNetlinkTimeout, "generic", func() (netfilterSocketOps, error) {
+		return nl.GetNetlinkSocketAt(netns.None(), netns.None(), unix.NETLINK_GENERIC)
 	})
 	if err != nil {
 		return nil, err
+	}
+	ns := s.(*nl.NetlinkSocket)
+	defer ns.Close()
+
+	req := newWGGetDeviceRequest(&nl.SocketHandle{Socket: ns}, fam.ID, iface)
+	msgs, eerr := req.Execute(unix.NETLINK_GENERIC, 0)
+	if eerr != nil {
+		return nil, fmt.Errorf("wg get device %s: %w", iface, eerr)
 	}
 	return parseWGDeviceMessages(msgs)
 }

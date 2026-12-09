@@ -99,10 +99,12 @@ type NetHealth struct {
 	// unpin streak. The pin drops only after ConsecNeeded
 	// consecutive successes (symmetric with dnsfails' pin-on gate);
 	// a single lucky resolution must not tear the managed block out.
-	dnsok           ledger.StreakLedger // per DNS_FALLBACK_MAP name
-	clockFails      int                 // consecutive unsynced adjtimex reads
-	nldNoTrackFails int                 // consecutive missing NodeLocalDNS raw NOTRACK cycles
-	egressCtr       ledger.StreakLedger // per relay probe!=committed counter
+	dnsok               ledger.StreakLedger // per DNS_FALLBACK_MAP name
+	clockFails          int                 // consecutive unsynced adjtimex reads
+	nldNoTrackFails     int                 // consecutive missing NodeLocalDNS raw NOTRACK cycles
+	egressCtr           ledger.StreakLedger // per relay probe!=committed counter
+	egressProbeMu       sync.Mutex
+	egressProbeInFlight map[string]int
 	// ctStatPrev is the last-cycle sum of the nf_conntrack
 	// insert_failed+drop+early_drop columns; ctStatSeen separates
 	// "first read" (baseline only) from a real delta — the spike

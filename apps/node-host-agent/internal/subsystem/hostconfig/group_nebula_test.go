@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -2368,5 +2369,77 @@ func TestNebulaConfigChangeRetriesFailedReload(t *testing.T) {
 	loadCyc(t, r3, vars, "node-b").groupNebula()
 	if len(sr3.CallsMatching("systemctl reload nebula@interdc.service")) != 1 {
 		t.Fatalf("expected reload retry after ca.crt failure, got %v", sr3.Calls())
+	}
+
+	// Non-reloadable config.yaml change (interdc_nebula_port -> listen.port + static_host_map)
+	// whose restart fails must also retry restart after cooldown.
+	if err := os.WriteFile(filepath.Join(vars, "cluster.yaml"), []byte("interdc_nebula_port: 45671\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sr4 := newScripted(map[string]string{
+		"/usr/local/bin/nebula -version": "Version: 1.11.2",
+		"is-active nebula@interdc":       "active",
+	}, nil)
+	sr4.FailOn("systemctl restart nebula@interdc.service", errors.New("restart failed"))
+	r4, err := New(cfgFor(sr4), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r4, vars, "node-b").groupNebula()
+	if len(sr4.CallsMatching("systemctl restart nebula@interdc.service")) != 1 {
+		t.Fatalf("expected 1 failed restart attempt, got %v", sr4.Calls())
+	}
+
+	now = now.Add(20 * time.Minute)
+	sr5 := newScripted(map[string]string{
+		"/usr/local/bin/nebula -version": "Version: 1.11.2",
+		"is-active nebula@interdc":       "active",
+	}, nil)
+	r5, err := New(cfgFor(sr5), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r5, vars, "node-b").groupNebula()
+	if len(sr5.CallsMatching("systemctl restart nebula@interdc.service")) != 1 {
+		t.Fatalf("expected restart retry after config.yaml failure, got %v", sr5.Calls())
+	}
+}
+
+func TestNebulaUpScriptAnchoredGrepPreventsLookup100Collision(t *testing.T) {
+	// L-03: Unanchored `grep -q "to $d lookup $PUB"` matched `lookup 100` when PUB=10.
+	vars, certs, hostRoot, dl := nebulaConvergeFixture(t)
+	if err := os.WriteFile(filepath.Join(vars, "cluster.yaml"), []byte("interdc_nebula_table_pub: \"10\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sr := newScripted(map[string]string{
+		"/usr/local/bin/nebula -version": "Version: 1.11.2",
+	}, nil)
+	r, err := New(Config{NodeName: "node-b", HostRoot: hostRoot,
+		VarsDir: vars, NebulaCertsDir: certs, Runner: sr, DownloadDir: dl}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r, vars, "node-b").groupNebula()
+	up := hostRead(t, r, "/etc/nebula/interdc/nebula-up.sh")
+	for _, want := range []string{
+		`grep -Eq "fwmark 0x1000($| )"`,
+		`grep -Eq "to ${d} lookup ${PUB}($| )"`,
+		`grep -Eq "to 172.29.0\.0/24 lookup ${MARK}($| )"`,
+	} {
+		if !strings.Contains(up, want) {
+			t.Fatalf("nebula-up.sh missing anchored grep %q:\n%s", want, up)
+		}
+	}
+
+	// Behavioral verification with real grep -E: `lookup 100` must NOT match `PUB=10`.
+	cmdMismatch := exec.CommandContext(context.Background(), "sh", "-c",
+		`printf '1500:\tfrom all to 10.0.1.10 lookup 100\n' | grep -Eq "to 10.0.1.10 lookup 10($| )"`)
+	if cmdMismatch.Run() == nil {
+		t.Fatal("anchored grep falsely matched lookup 100 for PUB=10")
+	}
+	cmdMatch := exec.CommandContext(context.Background(), "sh", "-c",
+		`printf '1500:\tfrom all to 10.0.1.10 lookup 10\n' | grep -Eq "to 10.0.1.10 lookup 10($| )"`)
+	if err := cmdMatch.Run(); err != nil {
+		t.Fatalf("anchored grep failed to match exact lookup 10: %v", err)
 	}
 }

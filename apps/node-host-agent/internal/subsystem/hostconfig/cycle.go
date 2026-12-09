@@ -278,12 +278,18 @@ func (c *cyc) checkedDeploy(path string, content []byte, mode os.FileMode, errMs
 // via restart when the file changed (T4/T11 pattern). converge.NftUnit
 // owns the stage→validate→promote→unit choreography; failures that
 // were not already attributed inside a managed write count here.
-func (c *cyc) applyNftUnit(name, path string, content []byte, desc string) {
-	if err := converge.NftUnit(c.ctx, c.r.ops(), name, path, content, desc); err != nil &&
-		!errors.Is(err, converge.ErrManagedWrite) {
-		c.err("hostconfig: nft ruleset failed nft -c — deploy path keeps the last good file",
-			"unit", name, "path", path, "error", err)
+// Returns true iff validation, writes, and systemd activation all succeeded
+// with zero new cycle errors.
+func (c *cyc) applyNftUnit(name, path string, content []byte, desc string) bool {
+	errsBefore := c.errs
+	if err := converge.NftUnit(c.ctx, c.r.ops(), name, path, content, desc); err != nil {
+		if !errors.Is(err, converge.ErrManagedWrite) {
+			c.err("hostconfig: nft ruleset failed nft -c — deploy path keeps the last good file",
+				"unit", name, "path", path, "error", err)
+		}
+		return false
 	}
+	return c.errs == errsBefore
 }
 
 // tplView builds and memoizes the static topology.TemplateView for
