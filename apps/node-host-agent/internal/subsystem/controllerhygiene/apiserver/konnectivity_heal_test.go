@@ -1059,3 +1059,41 @@ func TestKonnectivityPIDSkipsDStateBeforeCmdline(t *testing.T) {
 		t.Fatalf("kills=%v want PID 4242 (skipping D-state 4100)", e.Kills)
 	}
 }
+
+// M-22: non-konnectivity Comm and D-state in verifyKonnectivityPID skip cmdline.
+func TestKonnectivityVerifySkipsDStateAndWrongComm(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root ignores file mode bits")
+	}
+	e := fixture(t)
+	e.H.Cfg.K0sRunDir = t.TempDir()
+	e.H.Cfg.KCMMetricsFn = func(_ context.Context, url string) (string, error) {
+		if url == "http://127.0.0.1:8091/metrics" {
+			return "konnectivity_network_proxy_server_ready_backend_connections 0\n", nil
+		}
+		return "", errors.New("unexpected scrape " + url)
+	}
+	e.H.Client = &http.Client{Transport: nodesTransport{readyWorkers: 1}}
+
+	// PID 4100 has unrelated Comm "etcd" and unreadable cmdline (would hang/fail if read).
+	e.MkProc(t, 4100, "etcd", []string{"/var/lib/k0s/bin/konnectivity-server"}, 600)
+	if err := os.Chmod(filepath.Join(e.Proc, "4100", "cmdline"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(e.Proc, "4100", "cmdline"), 0o644) })
+
+	// PID 4242 is healthy konnectivity-se; on cycle 3, simulate transition to D-state
+	// right before KillFn so verifyKonnectivityPID refuses without touching cmdline.
+	e.MkProc(t, 4242, "konnectivity-se", []string{"/var/lib/k0s/bin/konnectivity-server"}, 600)
+	e.H.Cycle(context.Background())
+	e.H.Cycle(context.Background())
+
+	if err := os.WriteFile(filepath.Join(e.Proc, "4242", "stat"),
+		[]byte("4242 (konnectivity-se) D 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 600"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.H.Cycle(context.Background())
+	if len(e.Kills) != 0 {
+		t.Fatalf("killed D-state konnectivity pid: %v", e.Kills)
+	}
+}

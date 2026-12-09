@@ -92,8 +92,13 @@ func highestRSSPod(d *wdeps.Deps, pods []corev1.Pod, pids []int) (victim *corev1
 		if _, ok := byUID[uid]; !ok {
 			continue
 		}
-		if _, seen := relByUID[uid]; !seen {
-			relByUID[uid] = podCgroupRel(d, pid, uid)
+		if relByUID[uid] == "" {
+			if rel := podCgroupRel(d, pid, uid); rel != "" {
+				relByUID[uid] = rel
+				if len(relByUID) == len(byUID) {
+					break
+				}
+			}
 		}
 	}
 	for uid, rel := range relByUID {

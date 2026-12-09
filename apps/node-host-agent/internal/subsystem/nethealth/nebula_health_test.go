@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -22,6 +23,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nethealth/nebula"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
@@ -1219,5 +1221,60 @@ func TestNebulaClockLatchSuppressesUncordonedZeroOrFastOffset(t *testing.T) {
 				t.Fatalf("restarted=%v want %v (cmds=%v)", got, tc.wantRestart, e.sd.Cmds())
 			}
 		})
+	}
+}
+
+func TestNebulaTxQueueLenHonorsSysClassNetOverride(t *testing.T) {
+	// L-05: NODE_HOST_AGENT_SYS_CLASS_NET override must be used instead of
+	// hardcoding filepath.Join(HostRoot, "sys/class/net").
+	t.Setenv("NODE_HOST_AGENT_SYS_CLASS_NET", filepath.Join(t.TempDir(), "custom-sysnet"))
+	customSys := os.Getenv("NODE_HOST_AGENT_SYS_CLASS_NET")
+	testutil.WriteFile(t, filepath.Join(customSys, "neb1", "tx_queue_len"), "500\n")
+
+	root := t.TempDir()
+	// Populate HostRoot's sys/class/net with >=4096 so only customSys triggers a raise.
+	testutil.WriteFile(t, filepath.Join(root, "sys", "class", "net", "neb1", "tx_queue_len"), "4096\n")
+	testutil.WriteFile(t, filepath.Join(root, "uptime"), "3600.00 7200.00\n")
+	stateDir := filepath.Join(root, "watchdog")
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	udpFile := filepath.Join(root, "udp")
+	udp6File := filepath.Join(root, "udp6")
+	testutil.WriteFile(t, udpFile, "  sl  local_address rem_address   st\n   0: 00000000:B266 00000000:0000 07\n")
+	testutil.WriteFile(t, udp6File, "  sl  local_address rem_address   st\n")
+
+	t.Setenv("NODE_HOST_AGENT_HOST_ROOT", root)
+	t.Setenv("NODE_HOST_AGENT_WATCHDOG_STATE_DIR", stateDir)
+	t.Setenv("NODE_HOST_AGENT_WATCHDOG_LOG_FILE", filepath.Join(root, "watchdog.log"))
+	cfg := ConfigFromEnv(EnvDeps{})
+	cfg.UptimeFile = filepath.Join(root, "uptime")
+	cfg.ProcNetUDP = udpFile
+	cfg.ProcNetUDP6 = udp6File
+	cfg.Watchdog = &watchdogconf.Config{
+		NebulaNet:     "interdc",
+		NebulaDev:     "neb1",
+		NebulaPort:    45670,
+		OverlayActive: "tinc",
+	}
+	sd := testutil.NewFakeExec()
+	sd.On("is-enabled nebula@interdc", "enabled\n")
+	sd.On("is-active nebula@interdc", "active\n")
+	cfg.Systemd = systemd.New(systemd.Config{HostRoot: "/", RunCmd: sd.Run})
+	var raised []string
+	cfg.linkAddrsFn = func(int, string) ([]netlink.Addr, error) {
+		return []netlink.Addr{{IPNet: &net.IPNet{IP: net.ParseIP("172.29.0.10"), Mask: net.CIDRMask(24, 32)}}}, nil
+	}
+	cfg.linkSetTxQLenFn = func(_ int, dev string, qlen int) error {
+		raised = append(raised, fmt.Sprintf("%s=%d", dev, qlen))
+		return nil
+	}
+	n, err := New(cfg, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.Cycle(context.Background())
+	if !slices.Equal(raised, []string{"neb1=4096"}) {
+		t.Fatalf("expected sysClassNet override to trigger txqueuelen raise, raised=%v", raised)
 	}
 }

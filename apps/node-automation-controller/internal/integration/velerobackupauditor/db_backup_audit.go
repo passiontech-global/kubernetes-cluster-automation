@@ -86,6 +86,9 @@ func (a *veleroBackupAuditor) auditDBBackups(ctx context.Context,
 	// subject loop needs (page bodies die with their page).
 	primary := []*unstructured.Unstructured{}
 	err := a.veleroListEach(ctx, cfg.primaryGVR,
+		func() {
+			primary = primary[:0]
+		},
 		func(page []unstructured.Unstructured) error {
 			for i := range page {
 				primary = append(primary, page[i].DeepCopy())
@@ -108,6 +111,9 @@ func (a *veleroBackupAuditor) auditDBBackups(ctx context.Context,
 	byCluster := map[string][]*unstructured.Unstructured{}
 	if cfg.listBackups(len(primary)) {
 		err = a.veleroListEach(ctx, cfg.backupGVR,
+			func() {
+				clear(byCluster)
+			},
 			func(page []unstructured.Unstructured) error {
 				for i := range page {
 					b := &page[i]

@@ -230,8 +230,8 @@ func (p *Pruner) resetBaggageclaimOnTrash() {
 	p.trashGaugeMu.Lock()
 	p.trashGen.Add(1)
 	p.baggageclaimBytes.Set(0)
-	p.trashGaugeMu.Unlock()
 	p.resetSlowScan()
+	p.trashGaugeMu.Unlock()
 }
 
 var errCrossDeviceMount = errors.New("refusing cross-device mount boundary inside trash tree")

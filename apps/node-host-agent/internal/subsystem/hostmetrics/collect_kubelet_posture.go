@@ -16,6 +16,7 @@ package hostmetrics
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -169,13 +170,28 @@ func hasPositiveReservation(v any) bool {
 		return false
 	}
 	for _, raw := range mp {
-		s, ok := raw.(string)
-		if !ok {
-			continue
-		}
-		q, err := resource.ParseQuantity(strings.TrimSpace(s))
-		if err == nil && q.Sign() > 0 {
-			return true
+		switch val := raw.(type) {
+		case string:
+			q, err := resource.ParseQuantity(strings.TrimSpace(val))
+			if err == nil && q.Sign() > 0 {
+				return true
+			}
+		case int:
+			if val > 0 {
+				return true
+			}
+		case int64:
+			if val > 0 {
+				return true
+			}
+		case uint64:
+			if val > 0 {
+				return true
+			}
+		case float64:
+			if !math.IsNaN(val) && !math.IsInf(val, 0) && val > 0 {
+				return true
+			}
 		}
 	}
 	return false

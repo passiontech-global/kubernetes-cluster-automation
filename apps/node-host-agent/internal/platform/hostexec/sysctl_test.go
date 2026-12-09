@@ -191,3 +191,37 @@ func TestWriteSysctlFD_ReturnsEAGAINImmediatelyWithoutPoller(t *testing.T) {
 		t.Fatal("writeSysctlFD blocked on EAGAIN instead of returning immediately")
 	}
 }
+
+func TestSysctlWriter_StandaloneUsesWriteSysctlDirectWithoutOCreat(t *testing.T) {
+	root := t.TempDir()
+	procRoot := filepath.Join(root, "proc")
+	existing := filepath.Join(procRoot, "sys", "vm", "swappiness")
+	if err := os.MkdirAll(filepath.Dir(existing), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(existing, []byte("60\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	w := SysctlWriter{
+		HostRoot: "/",
+		ProcRoot: procRoot,
+	}
+	if err := w.Write(context.Background(), existing, "10\n"); err != nil {
+		t.Fatalf("standalone Write existing mapped sysctl: %v", err)
+	}
+	if got, err := os.ReadFile(existing); err != nil || string(got) != "10\n" {
+		t.Fatalf("existing = (%q, %v), want %q", got, err, "10\n")
+	}
+
+	// Absent mapped /proc/sys path must return ENOENT without creating a file
+	// (WriteSysctlDirect omits O_CREAT unlike os.WriteFile).
+	absent := filepath.Join(procRoot, "sys", "vm", "absent_knob")
+	err := w.Write(context.Background(), absent, "1\n")
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("standalone Write absent mapped sysctl err = %v, want ENOENT", err)
+	}
+	if _, serr := os.Stat(absent); !os.IsNotExist(serr) {
+		t.Fatalf("standalone Write created absent sysctl file (used os.WriteFile O_CREAT instead of WriteSysctlDirect)")
+	}
+}

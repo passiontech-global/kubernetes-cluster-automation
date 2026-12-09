@@ -428,7 +428,7 @@ var (
 	reNebulaUpHubNodeIP   = regexp.MustCompile(`if \[ -z "\$NODE_IP" \]; then\s+NODE_IP=([0-9.]+)`)
 	reNebulaUpMarkerBase  = regexp.MustCompile(`case "\$NODE_IP" in\s+([0-9.]+)\.\*\)`)
 	reNebulaUpDirectPorts = regexp.MustCompile(`(?m)^\s*for p in ([0-9 ]+); do\s*$`)
-	reNebulaUpTargets     = regexp.MustCompile(`(?ms)^\s*for d in ([^;\n]+); do\s+ip rule list \| grep -q "to \$d lookup \$PUB"`)
+	reNebulaUpTargets     = regexp.MustCompile(`(?ms)^\s*for d in ([^;\n]+); do\s+ip rule list \| grep -E?q "to (?:\$d|\$\{d\}) lookup (?:\$PUB|\$\{PUB\})(?:\(\$\| \))?"`)
 	reNebulaUpRelays      = regexp.MustCompile(`(?ms)^\s*for d in ([^;\n]*); do\s+if \[ "\$\(cat [^"]*egress-state-\$d`)
 	reK0sNodeIP           = regexp.MustCompile(`--node-ip=([0-9.]+)`)
 )

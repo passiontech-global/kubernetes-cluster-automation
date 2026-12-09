@@ -477,3 +477,35 @@ func TestScratchPGCtlOptsDisablesUnixSockets(t *testing.T) {
 		t.Fatalf("expected port in %q", opts)
 	}
 }
+
+func TestRunCorruptDatabasus1PasswordB64Fails(t *testing.T) {
+	now := time.Date(2026, 12, 3, 2, 0, 0, 0, time.UTC)
+	statusDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(statusDir, "databasus-key-live"), []byte("live-key"), 0o600)
+	_ = os.WriteFile(filepath.Join(statusDir, "databasus-key-1p-b64"), []byte("!!!not-valid-base64!!!"), 0o600)
+
+	cs := fake.NewSimpleClientset()
+	var out bytes.Buffer
+	err := Run(t.Context(), Config{
+		ClusterName:     "cicd",
+		Namespace:       "node-ops",
+		StatusConfigMap: "dr-restore-verifier-status",
+		ScratchDir:      t.TempDir(),
+		StatusDir:       statusDir,
+		SecretsDir:      t.TempDir(),
+		Kube:            cs,
+		Now:             func() time.Time { return now },
+		Out:             &out,
+		ErrOut:          &out,
+	})
+	if err == nil || !strings.Contains(err.Error(), "databasus=failed") {
+		t.Fatalf("expected databasus=failed error on corrupt base64, got: %v\n%s", err, out.String())
+	}
+	cm, cerr := cs.CoreV1().ConfigMaps("node-ops").Get(t.Context(), "dr-restore-verifier-status", metav1.GetOptions{})
+	if cerr != nil {
+		t.Fatal(cerr)
+	}
+	if !strings.Contains(cm.Data["metrics"], `passiontech_dr_restore_verified_timestamp_seconds{target="databasus",state="failed"} 0`) {
+		t.Fatalf("expected databasus state=failed in metrics, got:\n%s", cm.Data["metrics"])
+	}
+}

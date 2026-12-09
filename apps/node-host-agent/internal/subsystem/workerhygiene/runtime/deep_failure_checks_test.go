@@ -71,7 +71,7 @@ func TestHostOOMVictimEvent(t *testing.T) {
 	h := e.H
 	ctx := context.Background()
 	// No markers → no event.
-	wdepstest.Check[*runtime.HostOOMCheck](h, wdeps.CheckHostOOM).Run(ctx, &wdeps.CycleEnv{})
+	wdepstest.Check[*runtime.HostOOMCheck](h, wdeps.CheckHostOOM).Run(ctx, &wdeps.CycleEnv{WorkerActive: true})
 	evs, err := e.CS.EventsV1().Events("default").List(ctx,
 		metav1.ListOptions{})
 	if err != nil {
@@ -85,8 +85,14 @@ func TestHostOOMVictimEvent(t *testing.T) {
 	wdepstest.WriteFile(t, h.Cfg.Host.OOMVictimFile,
 		strconv.FormatInt(now, 10)+" containerd-shim\n")
 	wdepstest.WriteFile(t, h.Cfg.Host.OOMCountFile, "3\n")
-	wdepstest.Check[*runtime.HostOOMCheck](h, wdeps.CheckHostOOM).Run(ctx, &wdeps.CycleEnv{})
-	wdepstest.Check[*runtime.HostOOMCheck](h, wdeps.CheckHostOOM).Run(ctx, &wdeps.CycleEnv{}) // dedup — same count, no second event
+	// Gated when worker inactive / SystemdProbeErr: must not emit events.
+	wdepstest.Check[*runtime.HostOOMCheck](h, wdeps.CheckHostOOM).Run(ctx, &wdeps.CycleEnv{WorkerActive: false, SystemdProbeErr: true})
+	evs, _ = e.CS.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
+	if len(evs.Items) != 0 {
+		t.Fatalf("HostOOMCheck emitted event while gated: %d", len(evs.Items))
+	}
+	wdepstest.Check[*runtime.HostOOMCheck](h, wdeps.CheckHostOOM).Run(ctx, &wdeps.CycleEnv{WorkerActive: true})
+	wdepstest.Check[*runtime.HostOOMCheck](h, wdeps.CheckHostOOM).Run(ctx, &wdeps.CycleEnv{WorkerActive: true}) // dedup — same count, no second event
 	evs, err = e.CS.EventsV1().Events("default").List(ctx,
 		metav1.ListOptions{})
 	if err != nil {
@@ -103,7 +109,7 @@ func TestHostOOMVictimEvent(t *testing.T) {
 	}
 	// Count advances → second event.
 	wdepstest.WriteFile(t, h.Cfg.Host.OOMCountFile, "4\n")
-	wdepstest.Check[*runtime.HostOOMCheck](h, wdeps.CheckHostOOM).Run(ctx, &wdeps.CycleEnv{})
+	wdepstest.Check[*runtime.HostOOMCheck](h, wdeps.CheckHostOOM).Run(ctx, &wdeps.CycleEnv{WorkerActive: true})
 	evs, _ = e.CS.EventsV1().Events("default").List(ctx,
 		metav1.ListOptions{})
 	if len(evs.Items) != 2 {

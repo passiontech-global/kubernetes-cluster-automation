@@ -94,6 +94,37 @@ func planEgressDrift(rules1500 []netlink.Rule, relay string, table int) (stale [
 	return stale, hasCurrent
 }
 
+func (n *NetHealth) enterEgressProbe(relay string) {
+	n.egressProbeMu.Lock()
+	defer n.egressProbeMu.Unlock()
+	if n.egressProbeInFlight == nil {
+		n.egressProbeInFlight = make(map[string]int)
+	}
+	n.egressProbeInFlight[relay]++
+}
+
+func (n *NetHealth) leaveEgressProbe(relay string) {
+	n.egressProbeMu.Lock()
+	defer n.egressProbeMu.Unlock()
+	if cnt := n.egressProbeInFlight[relay]; cnt <= 1 {
+		delete(n.egressProbeInFlight, relay)
+	} else {
+		n.egressProbeInFlight[relay] = cnt - 1
+	}
+}
+
+func (n *NetHealth) isEgressProbeInFlight(relay string) bool {
+	n.egressProbeMu.Lock()
+	defer n.egressProbeMu.Unlock()
+	return n.egressProbeInFlight[relay] > 0
+}
+
+func (n *NetHealth) anyEgressProbeInFlight() bool {
+	n.egressProbeMu.Lock()
+	defer n.egressProbeMu.Unlock()
+	return len(n.egressProbeInFlight) > 0
+}
+
 func (n *NetHealth) ruleAdd(ru netlinkx.Rule) error {
 	if n.cfg.ruleAddFn == nil {
 		return errors.New("nethealth: ruleAddFn is nil")
@@ -416,6 +447,10 @@ func (n *NetHealth) probeEgressTCP(
 		return ctx.Err() == nil, false
 	}
 
+	// Guard against the 200ms route-guard debounce restoring pref 1500
+	// while the rule-drop fallback TCP probe is in flight.
+	n.enterEgressProbe(r)
+	defer n.leaveEgressProbe(r)
 	relayRule, derr := egressRelayRule(r, table)
 	if derr == nil {
 		derr = n.ruleDel(relayRule)

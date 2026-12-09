@@ -367,3 +367,25 @@ func TestUDPStaleListEndpointSliceViewsNilClient(t *testing.T) {
 		t.Fatal("expected error from listEndpointSliceViews when Census unavailable and Client nil")
 	}
 }
+
+func TestUDPStaleRunAndListEndpointSlicesNilClientWithFailingCensus(t *testing.T) {
+	d, f := rtDeps(t)
+	d.Cfg.Client = nil
+	// Force Run() past initial gates so UDPStaleCheck exercises DiscoveryV1 / client nil guard cleanly.
+	nsDir := filepath.Join(f.ProcDir, "1", "ns")
+	if err := os.MkdirAll(nsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("net:[40001]", filepath.Join(nsDir, "net")); err != nil {
+		t.Fatal(err)
+	}
+
+	c := NewUDPStale(d)
+	c.dumpCombinedFn = func(int) ([]netlinkx.ConnectedUDPSocket, map[uint16]bool, error) {
+		return nil, nil, nil
+	}
+	if _, err := c.listEndpointSliceViews(context.Background()); err == nil {
+		t.Fatal("expected error from listEndpointSliceViews when Client nil")
+	}
+	c.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+}

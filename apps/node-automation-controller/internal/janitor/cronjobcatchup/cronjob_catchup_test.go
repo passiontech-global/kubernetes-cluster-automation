@@ -23,6 +23,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -1355,6 +1356,128 @@ func TestCronJobCatchupHardeningH28M25M26L13(t *testing.T) {
 			t.Fatal("expected cronjobcatchup unfreeze to bypass PartitionGuard and patch startingDeadlineSeconds")
 		}
 	})
+}
+
+func TestCronJobCatchupUnfreezeGetErrorPreservesMissedGauge(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	cj := ccCronJob("ops", "missed-cj", "0 * * * *", nil)
+	cj.CreationTimestamp = metav1.NewTime(now.Add(-200 * time.Hour))
+	cs := fake.NewSimpleClientset(cj)
+
+	var failGet atomic.Bool
+	cs.PrependReactor("get", "cronjobs", func(ktesting.Action) (bool, runtime.Object, error) {
+		if failGet.Load() {
+			return true, nil, errors.New("transient apiserver 500")
+		}
+		return false, nil, nil
+	})
+	// Fail the patch on sweep 1 so startingDeadlineSeconds stays nil and gauge stays 1.
+	cs.PrependReactor("patch", "cronjobs", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("patch unavailable")
+	})
+
+	c := &cronJobCatchup{
+		cs: cs, dyn: testutil.NewDynamicClient(), queue: "cronjob-catchup-l11-test",
+		now: func() time.Time { return now },
+	}
+	if err := c.run(ctx); err != nil {
+		t.Fatalf("sweep 1: %v", err)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_cronjob_too_many_missed_starts", map[string]string{
+		"namespace": "ops", "cronjob": "missed-cj",
+	}); !ok || v != 1 {
+		t.Fatalf("sweep 1 missed gauge = (%v, %v), want (1, true)", v, ok)
+	}
+
+	// Sweep 2: live Get fails transiently — gauge must remain 1 (L11).
+	failGet.Store(true)
+	if err := c.run(ctx); err != nil {
+		t.Fatalf("sweep 2: %v", err)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_cronjob_too_many_missed_starts", map[string]string{
+		"namespace": "ops", "cronjob": "missed-cj",
+	}); !ok || v != 1 {
+		t.Fatalf("sweep 2 missed gauge after transient Get error = (%v, %v), want (1, true)", v, ok)
+	}
+}
+
+func TestCronJobCatchupCanceledCtxShortCircuitsLoopWithoutIncError(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	cj1 := ccCronJob("ops", "cj-1", "0 * * * *", nil)
+	cj1.CreationTimestamp = metav1.NewTime(now.Add(-200 * time.Hour))
+	cj2 := ccCronJob("ops", "cj-2", "0 * * * *", nil)
+	cj2.CreationTimestamp = metav1.NewTime(now.Add(-200 * time.Hour))
+	cs := fake.NewSimpleClientset(cj1, cj2)
+
+	cctx, cancel := context.WithCancel(ctx)
+	var getCalls atomic.Int32
+	cs.PrependReactor("get", "cronjobs", func(ktesting.Action) (bool, runtime.Object, error) {
+		getCalls.Add(1)
+		cancel()
+		return true, nil, context.Canceled
+	})
+
+	c := &cronJobCatchup{
+		cs: cs, dyn: testutil.NewDynamicClient(), queue: "cronjob-catchup-l12-test",
+		now: func() time.Time { return now },
+	}
+	before := testutil.QueueErrorCount(t, c.queue)
+	if err := c.run(cctx); err != nil {
+		t.Fatalf("canceled run returned err = %v, want nil", err)
+	}
+	if got := getCalls.Load(); got != 1 {
+		t.Fatalf("get calls after ctx cancel = %d, want 1 (loop must short-circuit)", got)
+	}
+	if got := testutil.QueueErrorCount(t, c.queue) - before; got != 0 {
+		t.Fatalf("canceled ctx bumped IncError by %v, want 0", got)
+	}
+}
+
+func TestCronJobCatchupDeadlineExceededSingleIncError(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	cj := ccCronJob("ops", "cj-deadline", "0 * * * *", nil)
+	cj.CreationTimestamp = metav1.NewTime(now.Add(-200 * time.Hour))
+	cs := fake.NewSimpleClientset(cj)
+
+	cs.PrependReactor("get", "cronjobs", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, context.DeadlineExceeded
+	})
+
+	c := &cronJobCatchup{
+		cs: cs, dyn: testutil.NewDynamicClient(), queue: "cronjob-catchup-deadline-test",
+		now: func() time.Time { return now },
+	}
+	before := testutil.QueueErrorCount(t, c.queue)
+	pCtx, pCancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	p := &shared.Periodic{
+		Name:              c.queue,
+		Interval:          time.Hour,
+		SkipInitialJitter: true,
+		Fn: func(runCtx context.Context) error {
+			// Wrap runCtx with an already-expired deadline so ctx.Err() == context.DeadlineExceeded.
+			dctx, dcancel := context.WithDeadline(runCtx, time.Now().Add(-time.Second))
+			defer dcancel()
+			err := c.run(dctx)
+			pCancel() // stop Periodic loop right after this single run
+			return err
+		},
+	}
+	go func() {
+		defer close(done)
+		_ = p.Start(pCtx)
+	}()
+	<-done
+
+	// Must be metered ONCE (by Periodic.invokeOnce), NEVER twice (helper + Periodic).
+	if got := testutil.QueueErrorCount(t, c.queue) - before; got != 1 {
+		t.Fatalf("DeadlineExceeded IncError delta = %v, want 1", got)
+	}
+	if _, ok := testutil.GaugeSeriesValue(t, "node_automation_cronjob_too_many_missed_starts", map[string]string{
+		"namespace": "ops", "cronjob": "cj-deadline",
+	}); ok {
+		t.Fatal("aborted DeadlineExceeded Get must not emit CronJobTooManyMissedStarts before break")
+	}
 }
 
 // Package-wide test context shared by this package's _test files.

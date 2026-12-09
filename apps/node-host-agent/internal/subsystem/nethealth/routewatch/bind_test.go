@@ -4,6 +4,7 @@
 package routewatch
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -33,5 +34,41 @@ func TestBindInNetnsUnopenableNetns(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "no such file") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestBindSameNetnsThreadLockAndMismatch(t *testing.T) {
+	dir := t.TempDir()
+	sameA := filepath.Join(dir, "ns-a")
+	sameB := filepath.Join(dir, "ns-b")
+	if err := os.WriteFile(sameA, []byte("a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(sameA, sameB); err != nil {
+		t.Fatal(err)
+	}
+	diff := filepath.Join(dir, "ns-other")
+	if err := os.WriteFile(diff, []byte("b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Same inode: invokes bindFn on the locked OS thread and captures its tid.
+	var bindTid int
+	fd, ok, err := bindSameNetns(func() string { return sameA }, sameB, func() (int, error) {
+		bindTid = unix.Gettid()
+		return 77, nil
+	})
+	if err != nil || !ok || fd != 77 || bindTid <= 0 {
+		t.Fatalf("same netns = (%d, %v, %v, tid=%d), want (77, true, nil)", fd, ok, err, bindTid)
+	}
+
+	// Mismatched inode: returns ok=false without invoking bindFn.
+	called := false
+	fd2, ok2, err2 := bindSameNetns(func() string { return sameA }, diff, func() (int, error) {
+		called = true
+		return 88, nil
+	})
+	if err2 != nil || ok2 || fd2 != -1 || called {
+		t.Fatalf("different netns = (%d, %v, %v, called=%v), want (-1, false, nil, false)", fd2, ok2, err2, called)
 	}
 }

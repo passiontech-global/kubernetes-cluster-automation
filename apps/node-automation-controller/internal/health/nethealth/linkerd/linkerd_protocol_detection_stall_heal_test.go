@@ -48,6 +48,7 @@ func stsWithStrategy(ns, name string, strategy appsv1.StatefulSetUpdateStrategyT
 func ownedPod(ns, name, ownerKind, ownerName string, ownerUID types.UID, ready bool) *corev1.Pod {
 	pod := probetest.PodWithPhase(ns, name, corev1.PodRunning, ready, time.Hour)
 	pod.UID = types.UID("uid-" + ns + "-" + name)
+	pod.Spec.NodeName = "worker-1"
 	pod.Spec.Containers = []corev1.Container{
 		{Name: "app", Ports: []corev1.ContainerPort{{ContainerPort: 5432, Protocol: corev1.ProtocolTCP}}},
 		{Name: "linkerd-proxy"},
@@ -236,40 +237,56 @@ func TestRestartStalePod(t *testing.T) {
 			wantGrantRefunded: false,
 		},
 		{
-			name:            "rolling_update_sts_deletes_pod",
+			name:            "rolling_update_sts_evicts_pod_with_ready_sibling",
 			configureBudget: true,
 			setup: func() (*fake.Clientset, *corev1.Pod, []corev1.Pod, func(*probefw.Deps) context.Context) {
 				sts := stsWithStrategy("apps", "cache", appsv1.RollingUpdateStatefulSetStrategyType)
 				target := ownedPod("apps", "cache-0", "StatefulSet", "cache", sts.UID, true)
-				cs := fake.NewSimpleClientset(sts, target)
-				return cs, target, []corev1.Pod{*target}, nil
+				readySib := ownedPod("apps", "cache-1", "StatefulSet", "cache", sts.UID, true)
+				cs := fake.NewSimpleClientset(sts, target, readySib)
+				testutil.EmulateEviction(cs)
+				return cs, target, []corev1.Pod{*target, *readySib}, nil
 			},
 			wantPodSurvives:   false,
-			wantDeleteAction:  true,
+			wantEvictAction:   true,
 			wantPodAnnoPatch:  true,
 			wantCooldownStamp: true,
 			wantHealDelta:     1,
 			wantGrantRefunded: false,
 		},
 		{
-			name:            "deployment_owner_deletes_pod",
+			name:            "rolling_update_sts_no_ready_sibling_defers",
+			configureBudget: true,
+			setup: func() (*fake.Clientset, *corev1.Pod, []corev1.Pod, func(*probefw.Deps) context.Context) {
+				sts := stsWithStrategy("apps", "cache", appsv1.RollingUpdateStatefulSetStrategyType)
+				target := ownedPod("apps", "cache-0", "StatefulSet", "cache", sts.UID, true)
+				cs := fake.NewSimpleClientset(sts, target)
+				testutil.EmulateEviction(cs)
+				return cs, target, []corev1.Pod{*target}, nil
+			},
+			wantPodSurvives:   true,
+			wantGrantRefunded: true,
+		},
+		{
+			name:            "deployment_owner_evicts_pod",
 			configureBudget: true,
 			setup: func() (*fake.Clientset, *corev1.Pod, []corev1.Pod, func(*probefw.Deps) context.Context) {
 				dep := emptyDeployment("apps", "web", nil, nil)
 				dep.UID = "uid-dep-web"
 				target := ownedPod("apps", "web-abc", "Deployment", "web", dep.UID, true)
 				cs := fake.NewSimpleClientset(dep, target)
+				testutil.EmulateEviction(cs)
 				return cs, target, []corev1.Pod{*target}, nil
 			},
 			wantPodSurvives:   false,
-			wantDeleteAction:  true,
+			wantEvictAction:   true,
 			wantPodAnnoPatch:  true,
 			wantCooldownStamp: true,
 			wantHealDelta:     1,
 			wantGrantRefunded: false,
 		},
 		{
-			name:            "sts_list_error_falls_back_to_delete",
+			name:            "sts_list_error_fails_closed",
 			configureBudget: true,
 			setup: func() (*fake.Clientset, *corev1.Pod, []corev1.Pod, func(*probefw.Deps) context.Context) {
 				sts := stsWithStrategy("apps", "db", appsv1.OnDeleteStatefulSetStrategyType)
@@ -280,15 +297,12 @@ func TestRestartStalePod(t *testing.T) {
 				})
 				return cs, target, []corev1.Pod{*target}, nil
 			},
-			wantPodSurvives:   false,
-			wantDeleteAction:  true,
-			wantPodAnnoPatch:  true,
-			wantCooldownStamp: true,
-			wantHealDelta:     1,
-			wantGrantRefunded: false,
+			wantPodSurvives:   true,
+			wantErrDelta:      1,
+			wantGrantRefunded: true,
 		},
 		{
-			name:            "delete_pod_quorum_denied_refunds_grant",
+			name:            "evict_pod_quorum_denied_refunds_grant",
 			configureBudget: true,
 			setup: func() (*fake.Clientset, *corev1.Pod, []corev1.Pod, func(*probefw.Deps) context.Context) {
 				dep := emptyDeployment("apps", "web", nil, nil)
@@ -296,6 +310,7 @@ func TestRestartStalePod(t *testing.T) {
 				target := ownedPod("apps", "web-1", "Deployment", "web", dep.UID, true)
 				sib := ownedPod("apps", "web-2", "Deployment", "web", dep.UID, true)
 				cs := fake.NewSimpleClientset(dep, target, sib)
+				testutil.EmulateEviction(cs)
 				return cs, target, []corev1.Pod{*target, *sib}, func(d *probefw.Deps) context.Context {
 					sctx := probetest.SweepCtx(t.Context(), d)
 					if !kube.TryReserveWorkloadDisruption(sctx, sib) {
@@ -308,20 +323,46 @@ func TestRestartStalePod(t *testing.T) {
 			wantGrantRefunded: true,
 		},
 		{
-			name:            "delete_pod_api_error_no_refund",
+			name:            "evict_pod_unverifiable_refunds_grant",
 			configureBudget: true,
 			setup: func() (*fake.Clientset, *corev1.Pod, []corev1.Pod, func(*probefw.Deps) context.Context) {
 				dep := emptyDeployment("apps", "web", nil, nil)
 				dep.UID = "uid-dep-web"
 				target := ownedPod("apps", "web-1", "Deployment", "web", dep.UID, true)
 				cs := fake.NewSimpleClientset(dep, target)
-				cs.PrependReactor("delete", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
-					return true, nil, errors.New("rbac denied")
+				var nodeLists int
+				cs.PrependReactor("list", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+					nodeLists++
+					// Call 1 = pre-grant heal.Allowed; Call 2 = EvictPodHeal -> EvictUnverifiable; Call 3 = post-check.
+					if nodeLists == 2 {
+						return true, nil, errors.New("apiserver node list failed")
+					}
+					return false, nil, nil
 				})
 				return cs, target, []corev1.Pod{*target}, nil
 			},
 			wantPodSurvives:   true,
-			wantDeleteAction:  true,
+			wantErrDelta:      1,
+			wantGrantRefunded: true,
+		},
+		{
+			name:            "evict_pod_api_error_no_refund",
+			configureBudget: true,
+			setup: func() (*fake.Clientset, *corev1.Pod, []corev1.Pod, func(*probefw.Deps) context.Context) {
+				dep := emptyDeployment("apps", "web", nil, nil)
+				dep.UID = "uid-dep-web"
+				target := ownedPod("apps", "web-1", "Deployment", "web", dep.UID, true)
+				cs := fake.NewSimpleClientset(dep, target)
+				cs.PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+					if a.GetSubresource() == "eviction" {
+						return true, nil, errors.New("rbac denied")
+					}
+					return false, nil, nil
+				})
+				return cs, target, []corev1.Pod{*target}, nil
+			},
+			wantPodSurvives:   true,
+			wantEvictAction:   true,
 			wantErrDelta:      1,
 			wantGrantRefunded: false,
 		},
@@ -333,13 +374,14 @@ func TestRestartStalePod(t *testing.T) {
 				dep.UID = "uid-dep-web"
 				target := ownedPod("apps", "web-1", "Deployment", "web", dep.UID, true)
 				cs := fake.NewSimpleClientset(dep, target)
+				testutil.EmulateEviction(cs)
 				cs.PrependReactor("patch", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
 					return true, nil, apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, target.Name)
 				})
 				return cs, target, []corev1.Pod{*target}, nil
 			},
 			wantPodSurvives:   false,
-			wantDeleteAction:  true,
+			wantEvictAction:   true,
 			wantPodAnnoPatch:  true,
 			wantCooldownStamp: true,
 			wantHealDelta:     1,
@@ -352,13 +394,14 @@ func TestRestartStalePod(t *testing.T) {
 				dep.UID = "uid-dep-web"
 				target := ownedPod("apps", "web-1", "Deployment", "web", dep.UID, true)
 				cs := fake.NewSimpleClientset(dep, target)
+				testutil.EmulateEviction(cs)
 				cs.PrependReactor("patch", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
 					return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, target.Name, errors.New("rbac"))
 				})
 				return cs, target, []corev1.Pod{*target}, nil
 			},
 			wantPodSurvives:   false,
-			wantDeleteAction:  true,
+			wantEvictAction:   true,
 			wantPodAnnoPatch:  true,
 			wantCooldownStamp: true,
 			wantHealDelta:     1,

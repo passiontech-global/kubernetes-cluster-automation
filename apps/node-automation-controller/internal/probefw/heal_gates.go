@@ -350,7 +350,9 @@ func (d *Deps) EvictPodHeal(ctx context.Context, log logr.Logger, opts PodEvictO
 	evicted, refused, notFound, err := heal.EvictPodNotFound(ctx, d.CS, heals, healKey, pod, now)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
-			kube.ReleaseWorkloadDisruption(ctx, pod)
+			// heal.EvictPodNotFound already calls kube.ReleaseWorkloadDisruption
+			// on every non-nil err (including 403); releasing a second time
+			// races concurrent workers under HEALTH_CHECK_PARALLELISM=8.
 			refund()
 			log.Info("SKIP: pod evict forbidden (403)",
 				"check", opts.Check, "pod", pod.Namespace+"/"+pod.Name, "error", err)

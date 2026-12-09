@@ -333,10 +333,10 @@ func validatePolicyFile(pf *policyFile) error {
 		}
 	}
 	if b.Bun != nil {
-		if err := requirePositiveInt64("buckets.bun.high_gib", b.Bun.HighGiB); err != nil {
+		if err := requireBoundedInt64("buckets.bun.high_gib", b.Bun.HighGiB, maxPolicyGiB); err != nil {
 			return err
 		}
-		if err := requirePositiveInt64("buckets.bun.low_gib", b.Bun.LowGiB); err != nil {
+		if err := requireBoundedInt64("buckets.bun.low_gib", b.Bun.LowGiB, maxPolicyGiB); err != nil {
 			return err
 		}
 		if err := requirePositiveDuration("buckets.bun.max_age", b.Bun.MaxAge, &b.Bun.maxAgeParsed); err != nil {
@@ -357,15 +357,26 @@ func validatePolicyFile(pf *policyFile) error {
 	return nil
 }
 
+func shiftBytesClamped(v int64, shift uint) int64 {
+	if v <= 0 {
+		return 0
+	}
+	maxV := int64(math.MaxInt64) >> shift
+	if v >= maxV {
+		return math.MaxInt64
+	}
+	return v << shift
+}
+
 func applyCapPair(highPtr, lowPtr *int64, shift uint, highField, lowField *int64) {
 	if highPtr != nil {
-		*highField = *highPtr << shift
+		*highField = shiftBytesClamped(*highPtr, shift)
 		if lowPtr == nil && *lowField >= *highField {
 			*lowField = halfMark(*highField)
 		}
 	}
 	if lowPtr != nil {
-		*lowField = *lowPtr << shift
+		*lowField = shiftBytesClamped(*lowPtr, shift)
 	}
 	if *highField > 0 && *lowField >= *highField {
 		*lowField = halfMark(*highField)
@@ -381,14 +392,14 @@ func applyPolicy(base Config, pf *policyFile, env envPolicyOverrides) Config {
 	if pf != nil {
 		if pf.Global != nil {
 			if pf.Global.HighGiB != nil {
-				out.GlobalHighMark = *pf.Global.HighGiB << 30
+				out.GlobalHighMark = shiftBytesClamped(*pf.Global.HighGiB, 30)
 				if pf.Global.LowGiB == nil {
 					out.GlobalLowMark = 0
 					out.applyDefaults()
 				}
 			}
 			if pf.Global.LowGiB != nil {
-				out.GlobalLowMark = *pf.Global.LowGiB << 30
+				out.GlobalLowMark = shiftBytesClamped(*pf.Global.LowGiB, 30)
 			}
 			if out.GlobalLowMark >= out.GlobalHighMark {
 				if out.GlobalHighMark > 1<<30 {
@@ -478,14 +489,14 @@ func applyPolicy(base Config, pf *policyFile, env envPolicyOverrides) Config {
 				}
 			}
 			if b.CtrfLedgerMaxMiB != nil {
-				out.CtrfLedgerMaxBytes = *b.CtrfLedgerMaxMiB << 20
+				out.CtrfLedgerMaxBytes = shiftBytesClamped(*b.CtrfLedgerMaxMiB, 20)
 			}
 		}
 	}
 
 	// Re-apply explicit env overrides so env always takes precedence over YAML.
 	if env.hasGlobalHigh {
-		out.GlobalHighMark = int64(env.globalHighGiB) << 30
+		out.GlobalHighMark = shiftBytesClamped(int64(env.globalHighGiB), 30)
 		if !env.hasGlobalLow {
 			if pf == nil || pf.Global == nil || pf.Global.LowGiB == nil {
 				out.GlobalLowMark = defaultGlobalLowBytes(env.globalHighGiB)
@@ -493,7 +504,7 @@ func applyPolicy(base Config, pf *policyFile, env envPolicyOverrides) Config {
 		}
 	}
 	if env.hasGlobalLow {
-		out.GlobalLowMark = int64(env.globalLowGiB) << 30
+		out.GlobalLowMark = shiftBytesClamped(int64(env.globalLowGiB), 30)
 	}
 	if out.GlobalLowMark >= out.GlobalHighMark {
 		if out.GlobalHighMark > 1<<30 {
@@ -503,11 +514,11 @@ func applyPolicy(base Config, pf *policyFile, env envPolicyOverrides) Config {
 		}
 	}
 	if env.hasGoBuild {
-		out.GoBuildHighMark = int64(env.goBuildCapGiB) << 30
+		out.GoBuildHighMark = shiftBytesClamped(int64(env.goBuildCapGiB), 30)
 		out.GoBuildLowMark = halfMark(out.GoBuildHighMark)
 	}
 	if env.hasCasPkgs {
-		out.CasPkgsHighMark = int64(env.casPkgsCapGiB) << 30
+		out.CasPkgsHighMark = shiftBytesClamped(int64(env.casPkgsCapGiB), 30)
 		out.CasPkgsLowMark = defaultCasPkgsLowBytes(env.casPkgsCapGiB)
 	}
 	return out

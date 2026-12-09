@@ -14,6 +14,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 // --- /etc/api-backend-guard.conf (LoadGuardConf) ---
@@ -514,5 +515,67 @@ func TestGuardAndWatchdogTLSServerNamePrecedenceAndReload(t *testing.T) {
 	}
 	if pEnv.eff.tlsServerName != "k8s-env.passiontech.dev" {
 		t.Fatalf("env tlsServerName=%q want k8s-env.passiontech.dev", pEnv.eff.tlsServerName)
+	}
+}
+
+// L-17: when guard.conf sets HAPROXY_BACKENDS without HAPROXY_BACKEND and env
+// overrides the primary backend, defaultBackendName (api_local_back) must remain
+// available as a companion.
+func TestEnvPrimaryOverridePreservesDefaultBackendAsCompanion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "guard.conf")
+	testutil.WriteFile(t, path, "HAPROXY_BACKENDS=\"api_local_back custom_back konn_back\"\n")
+	t.Setenv(envnames.EnvAPIGuardConf, path)
+	t.Setenv(envnames.EnvApiproberBackend, "custom_back")
+	cfg := ConfigFromEnv(EnvDeps{})
+	cfg.HTTPClient = &http.Client{}
+	p, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"api_local_back", "konn_back"}
+	if len(p.eff.companions) != len(want) || p.eff.companions[0] != want[0] || p.eff.companions[1] != want[1] {
+		t.Fatalf("L-17: eff.companions=%v want %v", p.eff.companions, want)
+	}
+}
+
+// L-19: gapDisk cache periodically re-verifies on-disk presence so externally
+// deleted apibe-gap-* files are recreated even when gap stays steady.
+func TestWriteGapFileRecreatesDeletedOnSteadyGapAfterVerifyInterval(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Unix(1700000000, 0)
+	p := &Prober{cfg: Config{Clock: timex.NewCell(func() time.Time { return now })}}
+	b := backend{Name: "hub1", Addr: "10.0.0.1:6443"}
+	f := filepath.Join(dir, "apibe-gap-10-0-0-1")
+
+	p.writeGapFile(dir, b, 0)
+	if _, err := os.Stat(f); err != nil {
+		t.Fatalf("initial gap file missing: %v", err)
+	}
+	if err := os.Remove(f); err != nil {
+		t.Fatal(err)
+	}
+
+	// Within verify interval, cache hit skips disk stat.
+	now = now.Add(time.Minute)
+	p.writeGapFile(dir, b, 0)
+	if _, err := os.Stat(f); !os.IsNotExist(err) {
+		t.Fatalf("expected cache hit within verify interval, stat=%v", err)
+	}
+
+	// Past gapDiskVerifyInterval (5m), steady gap re-stats and recreates the deleted file.
+	now = now.Add(gapDiskVerifyInterval)
+	p.writeGapFile(dir, b, 0)
+	if got, err := os.ReadFile(f); err != nil || string(got) != "0\n" {
+		t.Fatalf("L-19: deleted apibe-gap-* not recreated on steady gap: got=%q err=%v", got, err)
+	}
+
+	// Backward clock step (negative age) must also re-verify instead of suppressing os.Stat.
+	if err := os.Remove(f); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(-time.Hour)
+	p.writeGapFile(dir, b, 0)
+	if got, err := os.ReadFile(f); err != nil || string(got) != "0\n" {
+		t.Fatalf("L-19: deleted apibe-gap-* not recreated on backward clock step: got=%q err=%v", got, err)
 	}
 }

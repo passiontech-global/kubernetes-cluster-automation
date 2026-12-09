@@ -170,3 +170,56 @@ func fmtFloatOrInt(v any) float64 {
 	}
 	return 0
 }
+
+func TestKubeletPostureNumericYAMLReservations(t *testing.T) {
+	cfg, _ := fixture(t)
+	kcfg := filepath.Join(cfg.HostRoot, "run", "k0s", "kubelet", "config.yaml")
+	cfg.KubeletConfigPaths = []string{kcfg}
+	testutil.WriteFile(t, kcfg, `
+kubeReserved:
+  cpu: 1
+  memory: 536870912
+systemReserved:
+  cpu: 0.5
+evictionHard:
+  memory.available: "256Mi"
+  nodefs.available: "15%"
+podPidsLimit: 4096
+`)
+	c := New(cfg)
+	mfs, err := gatherCollector(t, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() == "node_host_agent_kubelet_config_posture_drift" && len(mf.GetMetric()) > 0 {
+			t.Fatalf("unexpected posture drift on numeric YAML reservations: %+v", mf.GetMetric())
+		}
+	}
+
+	// Zero / negative numeric reservations still trigger missing findings.
+	testutil.WriteFile(t, kcfg, `
+kubeReserved:
+  cpu: 0
+systemReserved:
+  cpu: -0.5
+evictionHard:
+  memory.available: "256Mi"
+  nodefs.available: "15%"
+podPidsLimit: 4096
+`)
+	cZero := New(cfg)
+	for _, want := range []struct{ reason, key string }{
+		{"missing_kube_reserved", "kubeReserved"},
+		{"missing_system_reserved", "systemReserved"},
+	} {
+		v, ok := metricValue(t, cZero, "node_host_agent_kubelet_config_posture_drift", map[string]string{
+			"node":   "node-a",
+			"reason": want.reason,
+			"key":    want.key,
+		})
+		if !ok || v != 1 {
+			t.Fatalf("expected %+v for zero/negative numeric reservation, got v=%v ok=%v", want, v, ok)
+		}
+	}
+}

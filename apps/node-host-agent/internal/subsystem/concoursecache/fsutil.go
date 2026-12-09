@@ -144,11 +144,13 @@ func (b *dirFDBatch) close() {
 
 func (b *dirFDBatch) evict(dir string) {
 	fd, ok := b.fds[dir]
-	if !ok {
-		return
+	if ok {
+		_ = unix.Close(fd)
+		delete(b.fds, dir)
 	}
-	_ = unix.Close(fd)
-	delete(b.fds, dir)
+	if idx := slices.Index(b.order, dir); idx >= 0 {
+		b.order = slices.Delete(b.order, idx, idx+1)
+	}
 }
 
 func (b *dirFDBatch) dirFD(dir string) (int, error) {
@@ -170,7 +172,7 @@ func (b *dirFDBatch) dirFD(dir string) (int, error) {
 	}
 	for len(b.fds) >= b.limit && len(b.order) > 0 {
 		oldest := b.order[0]
-		b.order = b.order[1:]
+		b.order = slices.Delete(b.order, 0, 1)
 		b.evict(oldest)
 	}
 	b.fds[clean] = dupFD

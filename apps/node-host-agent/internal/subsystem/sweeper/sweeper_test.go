@@ -1539,3 +1539,27 @@ func TestReleaseStalePVTerminatingOrAlreadyGone(t *testing.T) {
 		}
 	})
 }
+
+func TestRemoveDirOneFilesystemDeepTreeBoundedFDs(t *testing.T) {
+	// M-35: deeply nested trees (> maxOpenRemoveDirFDs) remove cleanly without
+	// accumulating open directory FDs across recursion depth.
+	base := t.TempDir()
+	cand := filepath.Join(base, pvcUUID)
+	cur := cand
+	const depth = 120
+	for i := range depth {
+		cur = filepath.Join(cur, fmt.Sprintf("d%03d", i))
+		if err := os.MkdirAll(cur, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cur, "f"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := removeDirOneFilesystem(base, pvcUUID); err != nil {
+		t.Fatalf("removeDirOneFilesystem(depth=%d): %v", depth, err)
+	}
+	if _, err := os.Stat(cand); !os.IsNotExist(err) {
+		t.Fatalf("expected deep tree %s removed, stat err=%v", cand, err)
+	}
+}

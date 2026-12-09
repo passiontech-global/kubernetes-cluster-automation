@@ -5,6 +5,7 @@ package hostmetrics
 
 import (
 	"bufio"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -208,13 +209,38 @@ func (c *Collector) collectFileFD(ch chan<- prometheus.Metric) {
 	c.collectUserNS(ch)
 	if f, err := os.Open(c.cfg.MountinfoFile); err == nil {
 		entries := 0.0
-		sc := bufio.NewScanner(f)
-		for sc.Scan() {
-			if strings.TrimSpace(sc.Text()) != "" {
-				entries++
+		// ReadLine handles arbitrarily long overlayfs lowerdir= lines
+		// without failing at bufio.Scanner's 64 KiB token limit.
+		r := bufio.NewReaderSize(f, 64<<10)
+		var scanErr error
+		nonWS := false
+		for {
+			chunk, isPrefix, rerr := r.ReadLine()
+			if !nonWS {
+				for _, b := range chunk {
+					if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+						nonWS = true
+						break
+					}
+				}
+			}
+			if !isPrefix {
+				if nonWS {
+					entries++
+				}
+				nonWS = false
+			}
+			if rerr != nil {
+				if rerr == io.EOF {
+					if isPrefix && nonWS {
+						entries++
+					}
+				} else {
+					scanErr = rerr
+				}
+				break
 			}
 		}
-		scanErr := sc.Err()
 		_ = f.Close()
 		if scanErr == nil {
 			ch <- prometheus.MustNewConstMetric(descMountinfoEntries,

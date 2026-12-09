@@ -56,6 +56,8 @@ type HealStateStore struct {
 	LeaderLeaseName string
 	LeaderIdentity  string
 
+	marshalStateFn func(time.Time) ([]byte, error) // test seam for marshal failure dirty-restore
+
 	hydrateMu sync.Mutex
 	mu        sync.Mutex
 	dirty     bool
@@ -197,11 +199,20 @@ func (s *HealStateStore) MarkDirty() {
 	}
 }
 
+func (s *HealStateStore) leaseStolen() bool {
+	return s.LeaseStolen != nil && s.LeaseStolen.Load()
+}
+
 // Flush immediately persists pending heal-state changes to the sibling Lease.
 // If initial Hydrate has not yet succeeded, Flush attempts Hydrate first so it
 // merges remote state into RAM and never overwrites persisted windows blind.
 func (s *HealStateStore) Flush(ctx context.Context) error {
 	if s.isDisabled() {
+		return nil
+	}
+	if s.leaseStolen() {
+		s.Log.Info("WARN: skipping heal-state Lease flush after leadership loss",
+			"namespace", s.Namespace, "lease", s.LeaseName)
 		return nil
 	}
 	if !s.isHydrated() {
@@ -223,9 +234,37 @@ func (s *HealStateStore) Flush(ctx context.Context) error {
 	s.dirty = false
 	s.mu.Unlock()
 
-	data, err := s.Policy.MarshalState(s.now())
+	marshal := s.Policy.MarshalState
+	if s.marshalStateFn != nil {
+		marshal = s.marshalStateFn
+	}
+	data, err := marshal(s.now())
 	if err != nil {
+		s.mu.Lock()
+		s.dirty = true
+		s.mu.Unlock()
 		return err
+	}
+	if s.leaseStolen() {
+		s.mu.Lock()
+		s.dirty = true
+		s.mu.Unlock()
+		s.Log.Info("WARN: skipping heal-state Lease flush after leadership loss",
+			"namespace", s.Namespace, "lease", s.LeaseName)
+		return nil
+	}
+	if owned, lerr := s.checkLeaderLeaseOwnership(ctx); lerr != nil {
+		s.mu.Lock()
+		s.dirty = true
+		s.mu.Unlock()
+		return lerr
+	} else if !owned {
+		s.mu.Lock()
+		s.dirty = true
+		s.mu.Unlock()
+		s.Log.Info("WARN: skipping heal-state Lease flush — leader Lease no longer held by this instance",
+			"namespace", s.Namespace, "lease", s.LeaseName, "identity", s.LeaderIdentity)
+		return nil
 	}
 
 	wctx, cancel := context.WithTimeout(ctx, healStateAPITimeout)
@@ -260,6 +299,9 @@ func (s *HealStateStore) writeLeaseAnnotation(ctx context.Context, payload strin
 				},
 			},
 		}
+		if s.leaseStolen() {
+			return nil
+		}
 		_, cerr := leases.Create(ctx, created, metav1.CreateOptions{})
 		if cerr == nil {
 			return nil
@@ -286,6 +328,9 @@ func (s *HealStateStore) writeLeaseAnnotation(ctx context.Context, payload strin
 		updated.Annotations = make(map[string]string, 1)
 	}
 	updated.Annotations[kube.AnnoHealState] = payload
+	if s.leaseStolen() {
+		return nil
+	}
 	if _, uerr := leases.Update(ctx, updated, metav1.UpdateOptions{}); uerr != nil {
 		if apierrors.IsForbidden(uerr) {
 			s.disableOnForbidden("update", uerr)
@@ -299,6 +344,9 @@ func (s *HealStateStore) writeLeaseAnnotation(ctx context.Context, payload strin
 					return nil
 				}
 				return gerr
+			}
+			if s.leaseStolen() {
+				return nil
 			}
 			retryLease := fresh.DeepCopy()
 			if retryLease.Annotations == nil {
@@ -319,18 +367,26 @@ func (s *HealStateStore) writeLeaseAnnotation(ctx context.Context, payload strin
 	return nil
 }
 
-func (s *HealStateStore) stillOwnsLeaderLease(ctx context.Context) bool {
+func (s *HealStateStore) checkLeaderLeaseOwnership(ctx context.Context) (bool, error) {
 	if s.LeaderIdentity == "" {
-		return true
+		return true, nil
 	}
 	leaseName := cmp.Or(s.LeaderLeaseName, DefaultLeaseName)
 	gctx, cancel := context.WithTimeout(ctx, healStateShutdownTimeout)
 	defer cancel()
 	lease, err := s.CS.CoordinationV1().Leases(s.Namespace).Get(gctx, leaseName, metav1.GetOptions{})
-	if err != nil || lease == nil || lease.Spec.HolderIdentity == nil {
-		return false
+	if err != nil {
+		return false, err
 	}
-	return *lease.Spec.HolderIdentity == s.LeaderIdentity
+	if lease == nil || lease.Spec.HolderIdentity == nil {
+		return false, nil
+	}
+	return *lease.Spec.HolderIdentity == s.LeaderIdentity, nil
+}
+
+func (s *HealStateStore) stillOwnsLeaderLease(ctx context.Context) bool {
+	owned, err := s.checkLeaderLeaseOwnership(ctx)
+	return err == nil && owned
 }
 
 // NeedLeaderElection returns true so only the active leader writes to

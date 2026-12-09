@@ -298,6 +298,22 @@ func (d *Deps) CycleProcFDs(e *CycleEnv) ProcFDSnapshot {
 		return e.procFDs
 	}
 	pids, pidsOK := d.CyclePIDs(e)
+	snap := d.scanProcFDs(pids, pidsOK)
+	if e != nil && e.MemoPodCgroup {
+		e.procFDs = snap
+		e.procFDsDone = true
+	}
+	return snap
+}
+
+// FreshProcFDs performs an uncached /proc/<pid>/fd scan bypassing CycleEnv
+// memoization, used immediately before destructive unmount/unmap actions.
+func (d *Deps) FreshProcFDs(e *CycleEnv) ProcFDSnapshot {
+	pids, pidsOK := d.FreshPIDs(e)
+	return d.scanProcFDs(pids, pidsOK)
+}
+
+func (d *Deps) scanProcFDs(pids []int, pidsOK bool) ProcFDSnapshot {
 	if !pidsOK {
 		return ProcFDSnapshot{OK: false}
 	}
@@ -333,10 +349,6 @@ func (d *Deps) CycleProcFDs(e *CycleEnv) ProcFDSnapshot {
 		}
 		snap.ByPID[pid] = entries
 	}
-	if e != nil && e.MemoPodCgroup {
-		e.procFDs = snap
-		e.procFDsDone = true
-	}
 	return snap
 }
 
@@ -362,10 +374,10 @@ func (d *Deps) WriteSysctl(ctx context.Context, targetPath, value string) error 
 // ErrNoHostExec is returned by LazyUmount when Config.HostExec is nil.
 var ErrNoHostExec = errors.New("workerhygiene: no hostexec runner configured")
 
-// LazyUmount executes `umount -l <target>` in all host PID-1 namespaces.
+// LazyUmount executes `umount -l -- <target>` in all host PID-1 namespaces.
 func (d *Deps) LazyUmount(ctx context.Context, target string) (string, error) {
 	if d.Cfg.HostExec == nil {
 		return "", ErrNoHostExec
 	}
-	return d.Cfg.HostExec.Exec(ctx, hostexec.NSAll, "umount", "-l", target)
+	return d.Cfg.HostExec.Exec(ctx, hostexec.NSAll, "umount", "-l", "--", target)
 }

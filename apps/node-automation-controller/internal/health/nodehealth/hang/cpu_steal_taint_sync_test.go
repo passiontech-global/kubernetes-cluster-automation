@@ -522,3 +522,27 @@ func TestCPUStealUntaintBypassesPartitionGuard(t *testing.T) {
 		t.Fatal("expected cpu-steal untaint to bypass PartitionGuard freeze")
 	}
 }
+
+func TestCPUStealSuppressedClearStampDoesNotPolluteOverlay(t *testing.T) {
+	now := time.Now()
+	pol := heal.NewPolicy()
+	pol.ConfigureDryRun(true, nil)
+
+	u1 := stealNode("u1", corev1.ConditionFalse, 15*time.Minute)
+	u1.Spec.Taints = []corev1.Taint{{
+		Key:    kube.TaintCPUSteal,
+		Value:  cpuStealTaintValue,
+		Effect: corev1.TaintEffectPreferNoSchedule,
+	}}
+	cs := fake.NewSimpleClientset(u1)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Policy = pol
+	probetest.FreezeNow(p, now)
+	chk := NewCPUStealTaintSyncCheck(p)
+
+	sctx := kube.WithSweepOverlay(t.Context())
+	_ = probetest.Drive(t, sctx, p, chk)
+	if got := kube.EffectiveAnno(sctx, u1, kube.AnnoFirstSeenCPUStealClear); got != "" {
+		t.Fatalf("suppressed clear-window patch polluted sweep overlay: %q", got)
+	}
+}

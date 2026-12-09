@@ -154,13 +154,19 @@ func (c *LocalPVQuotaCheck) localPVQuota(ctx context.Context, e *wdeps.CycleEnv)
 	}
 	podByPV := map[string]*corev1.Pod{}
 	for i := range e.Pods {
-		for _, v := range e.Pods[i].Spec.Volumes {
+		p := &e.Pods[i]
+		if p.DeletionTimestamp != nil ||
+			p.Status.Phase == corev1.PodSucceeded ||
+			p.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		for _, v := range p.Spec.Volumes {
 			if v.PersistentVolumeClaim == nil {
 				continue
 			}
-			if pv := claimPV[e.Pods[i].Namespace+"/"+
+			if pv := claimPV[p.Namespace+"/"+
 				v.PersistentVolumeClaim.ClaimName]; pv != "" {
-				podByPV[pv] = &e.Pods[i]
+				podByPV[pv] = p
 			}
 		}
 	}
@@ -186,7 +192,7 @@ func (c *LocalPVQuotaCheck) localPVQuota(ctx context.Context, e *wdeps.CycleEnv)
 		pod := podByPV[name]
 		if pod == nil {
 			c.d.State.AppendLog(fmt.Sprintf(
-				"suspect: localpv-quota %s %dB > %.0fx PV cap (%dB) but no owning pod on this node",
+				"suspect: localpv-quota %s %dB > %.2gx PV cap (%dB) but no owning pod on this node",
 				dir, size, c.d.Cfg.Disk.LocalPVQuotaRatio, cap))
 			continue
 		}
@@ -278,12 +284,12 @@ func (c *LocalPVQuotaCheck) emitPVQuotaEvent(ctx context.Context,
 	pod *corev1.Pod, dir string, size, cap int64, throttled int) {
 	if err := c.d.EmitPodEvent(ctx, pod, "", "LocalPVQuotaExceeded",
 		fmt.Sprintf(
-			"localpv dir %s holds %d bytes > %.0fx PV capacity %d bytes under disk pressure — %d tasks deprioritized (ionice idle + renice +19 + io.weight)",
+			"localpv dir %s holds %d bytes > %.2gx PV capacity %d bytes under disk pressure — %d tasks deprioritized (ionice idle + renice +19 + io.weight)",
 			dir, size, c.d.Cfg.Disk.LocalPVQuotaRatio, cap, throttled)); err != nil {
 		return
 	}
 	c.d.State.AppendLog(fmt.Sprintf(
-		"ACTION: LocalPVQuotaExceeded — pod %s/%s dir=%s %dB > %.0fx cap %dB, %d tasks deprioritized",
+		"ACTION: LocalPVQuotaExceeded — pod %s/%s dir=%s %dB > %.2gx cap %dB, %d tasks deprioritized",
 		pod.Namespace, pod.Name, dir, size,
 		c.d.Cfg.Disk.LocalPVQuotaRatio, cap, throttled))
 }

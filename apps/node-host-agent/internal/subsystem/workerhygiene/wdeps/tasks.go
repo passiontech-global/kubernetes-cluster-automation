@@ -160,6 +160,27 @@ func (d *Deps) ReadMountinfo(e *CycleEnv) ([]byte, error) {
 	return os.ReadFile(d.Cfg.MountinfoFile)
 }
 
+// FreshMountinfoRaw reads and parses Cfg.MountinfoFile directly without
+// using CycleEnv memoization, failing closed on read error or 0 parsed mounts.
+func (d *Deps) FreshMountinfoRaw() ([]byte, []MountEntry, error) {
+	data, err := os.ReadFile(d.Cfg.MountinfoFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	entries, _ := ParseMountinfo(data)
+	if len(entries) == 0 {
+		return nil, nil, fmt.Errorf("mountinfo %s parsed 0 entries", d.Cfg.MountinfoFile)
+	}
+	return data, entries, nil
+}
+
+// FreshMountinfoEntries reads and parses Cfg.MountinfoFile directly without
+// using CycleEnv memoization, failing closed on read error or 0 parsed mounts.
+func (d *Deps) FreshMountinfoEntries() ([]MountEntry, error) {
+	_, entries, err := d.FreshMountinfoRaw()
+	return entries, err
+}
+
 // MountinfoEntries parses Cfg.MountinfoFile at most once per cycle
 // onto CycleEnv, avoiding 4+ redundant line-splits and path unescapes
 // across workerhygiene checks.
@@ -476,6 +497,20 @@ func (d *Deps) CyclePIDs(e *CycleEnv) ([]int, bool) {
 			return nil, false
 		}
 		return pids, true
+	}
+	pids, err := d.Proc.PIDs()
+	if err != nil {
+		return nil, false
+	}
+	return pids, true
+}
+
+// FreshPIDs reads /proc PIDs directly via d.Proc.PIDs() when CycleEnv uses
+// cycle-level memoization (MemoPodCgroup), respecting hand-built test stubs
+// that omit MemoPodCgroup to simulate /proc errors.
+func (d *Deps) FreshPIDs(e *CycleEnv) ([]int, bool) {
+	if e != nil && !e.MemoPodCgroup && e.PidsOnce != nil {
+		return d.CyclePIDs(e)
 	}
 	pids, err := d.Proc.PIDs()
 	if err != nil {

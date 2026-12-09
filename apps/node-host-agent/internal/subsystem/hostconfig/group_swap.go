@@ -151,6 +151,7 @@ func (c *cyc) ensureSwapfile(path string, mb int64, sw string) {
 			logger().Warn("swap: fallocate failed — dd fallback", "path", path, "error", err)
 			if _, derr := r.runLong(ctx, "dd", "if=/dev/zero", "of="+path, "bs=1M",
 				fmt.Sprintf("count=%d", mb), "status=none"); derr != nil {
+				_ = os.Remove(dst)
 				c.err("swap: dd create failed", "path", path, "error", derr)
 				return
 			}

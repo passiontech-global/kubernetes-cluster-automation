@@ -1258,3 +1258,57 @@ func TestKernelfailPromWritersSkipUnchangedRewrite(t *testing.T) {
 		}
 	}
 }
+
+func TestNoteConntrackFullBatchThrottlesBumpAndIncrBy(t *testing.T) {
+	f := kfixture(t)
+	testutil.WriteFile(t, f.deps.ConntrackMaxFile, "65536\n")
+
+	// Inside a kmsg batch, repeated conntrack-full lines coalesce both the drop
+	// counter and the sysctl bump until endKmsgBatchCtx runs.
+	f.r.beginKmsgBatch(&f.r.kscan)
+	for range 5 {
+		f.r.noteConntrackFull(context.Background())
+	}
+	if _, err := os.Stat(f.r.statePath(kmsgConntrackDropsFile)); !os.IsNotExist(err) {
+		t.Fatal("expected kmsgConntrackDropsFile deferred until endKmsgBatchCtx")
+	}
+	if _, err := os.Stat(f.r.statePath(conntrackBumpBudgetFile)); !os.IsNotExist(err) {
+		t.Fatal("expected maybeBumpConntrackMaxCtx deferred until endKmsgBatchCtx")
+	}
+	if got := strings.TrimSpace(testutil.ReadFile(t, f.deps.ConntrackMaxFile)); got != "65536" {
+		t.Fatalf("conntrack_max mutated mid-batch: %q", got)
+	}
+	f.r.endKmsgBatchCtx(context.Background(), &f.r.kscan)
+
+	if got := strings.TrimSpace(testutil.ReadFile(t, filepath.Join(f.deps.StateDir, kmsgConntrackDropsFile))); got != "5" {
+		t.Fatalf("batched conntrack drops=%q want 5", got)
+	}
+	if got := strings.TrimSpace(testutil.ReadFile(t, f.deps.ConntrackMaxFile)); got != "131072" {
+		t.Fatalf("conntrack_max=%q want 131072 (single bump)", got)
+	}
+
+	// End-to-end checkKernelDmesg with 3 more lines still batches via IncrBy.
+	kmsgFixture(t, f.deps,
+		"nf_conntrack: table full, dropping packet",
+		"nf_conntrack: table full, dropping packet",
+		"nf_conntrack: table full, dropping packet")
+	f.r.checkKernelDmesg(context.Background())
+	if got := strings.TrimSpace(testutil.ReadFile(t, filepath.Join(f.deps.StateDir, kmsgConntrackDropsFile))); got != "8" {
+		t.Fatalf("end-to-end conntrack drops=%q want 8", got)
+	}
+}
+
+func TestNotePageAllocFailureUsesEnterFresh(t *testing.T) {
+	f := kfixture(t)
+	msg := "page allocation failure: order:4, mode:0x40dc0(GFP_KERNEL|__GFP_COMP)"
+	f.r.notePageAllocFailure(msg)
+	f.r.notePageAllocFailure(msg)
+
+	logData := testutil.ReadFile(t, f.log)
+	if got := strings.Count(logData, latchdefs.ActionEntryPrefix(latchdefs.LatchPageAllocFailure)); got != 1 {
+		t.Fatalf("ACTION count=%d want 1:\n%s", got, logData)
+	}
+	if got := strings.Count(logData, latchdefs.StateEnterPrefix+latchdefs.LatchPageAllocFailure); got != 1 {
+		t.Fatalf("STATE-ENTER count=%d want 1:\n%s", got, logData)
+	}
+}

@@ -157,7 +157,11 @@ func BuildSignJobs(t *topology.Topology, only string) ([]SignJob, error) {
 				k, strings.Join(missingFields, ", ")))
 			continue
 		}
-		subs := []string{ip + "/32"}
+		mainPfx, err := toCIDR(ip)
+		if err != nil {
+			return nil, fmt.Errorf("node %s: invalid ip %q: %w", k, ip, err)
+		}
+		subs := []string{mainPfx.String()}
 		for _, r := range om.Slice("relay") {
 			var rip string
 			if rm, ok := r.(*jinja.OMap); ok {
@@ -165,8 +169,12 @@ func BuildSignJobs(t *topology.Topology, only string) ([]SignJob, error) {
 			} else {
 				rip = jstr(r)
 			}
-			if rip != "" {
-				subs = append(subs, rip+"/32")
+			if strings.TrimSpace(rip) != "" {
+				pfx, err := toCIDR(rip)
+				if err != nil {
+					return nil, fmt.Errorf("node %s: invalid relay %q: %w", k, rip, err)
+				}
+				subs = append(subs, pfx.String())
 			}
 		}
 		user := om.Str("ssh_user")

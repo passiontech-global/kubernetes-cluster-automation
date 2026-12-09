@@ -471,6 +471,95 @@ func TestObservabilityRingHealer(t *testing.T) {
 			t.Fatalf("expected tempo stale gauge carried on network error, got %v", v)
 		}
 	})
+
+	t.Run("L7 enforces per-sweep forget cap and Policy TargetBreaker", func(t *testing.T) {
+		obsRingStalePeersGauge.Reset()
+		t.Cleanup(obsRingStalePeersGauge.Reset)
+
+		staleTS := now.Add(-20 * time.Minute).UTC().Format(time.RFC3339)
+		var ringMu sync.Mutex
+		loki0State := "UNHEALTHY"
+		var forgotten []string
+		ringSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				_ = r.ParseForm()
+				ringMu.Lock()
+				forgotten = append(forgotten, r.FormValue("forget"))
+				ringMu.Unlock()
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			ringMu.Lock()
+			s0 := loki0State
+			ringMu.Unlock()
+			_, _ = fmt.Fprintf(w, `{"shards":[`+
+				`{"id":"loki-0","state":%q,"address":"10.0.0.1:9095","timestamp":%q},`+
+				`{"id":"loki-1","state":"UNHEALTHY","address":"10.0.0.2:9095","timestamp":%q},`+
+				`{"id":"loki-2","state":"UNHEALTHY","address":"10.0.0.3:9095","timestamp":%q},`+
+				`{"id":"loki-3","state":"UNHEALTHY","address":"10.0.0.4:9095","timestamp":%q},`+
+				`{"id":"loki-4","state":"UNHEALTHY","address":"10.0.0.5:9095","timestamp":%q},`+
+				`{"id":"loki-5","state":"UNHEALTHY","address":"10.0.0.6:9095","timestamp":%q}`+
+				`]}`, s0, staleTS, staleTS, staleTS, staleTS, staleTS, staleTS)
+		}))
+		defer ringSrv.Close()
+
+		promSrv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			if strings.Contains(query, "Watchdog") {
+				return []probetest.PromTestSample{{Value: 1}}
+			}
+			return nil
+		})
+		cs := fake.NewSimpleClientset()
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		pol := heal.NewPolicy()
+		pol.ConfigureTargetBreaker(1, 3*time.Hour)
+		p.Policy = pol
+		p.Cfg.HTTPContent.URL = promSrv.URL
+		p.HTTPClient = ringSrv.Client()
+		probetest.FreezeNow(p, now)
+
+		chk, mc := newObsPipelineTestPair(p)
+		chk.ringHealEnabled = true
+		chk.ringEndpoints = []obsRingEndpoint{{
+			component: "loki", namespace: "loki", svcName: "loki", url: ringSrv.URL,
+		}}
+
+		// Sweep 1: 6 stale peers -> capped at obsRingMaxForgetsPerSweep (5).
+		_ = probetest.Drive(t, t.Context(), p, mc)
+		if len(forgotten) != obsRingMaxForgetsPerSweep {
+			t.Fatalf("L7 forget cap = %d, want %d (forgotten=%v)", len(forgotten), obsRingMaxForgetsPerSweep, forgotten)
+		}
+
+		// Sweep 2 (+20m, past 15m cooldown, inside 3h TargetBreaker limit=1):
+		// loki-0..loki-4 are blocked by TargetBreaker, so only loki-5 is forgotten!
+		forgotten = nil
+		probetest.FreezeNow(p, now.Add(20*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, mc)
+		if len(forgotten) != 1 || forgotten[0] != "loki-5" {
+			t.Fatalf("L7 expected only [loki-5] after TargetBreaker blocks loki-0..4, got %v", forgotten)
+		}
+
+		// Sweep 3 (+40m): loki-0 recovers to ACTIVE -> RecordTargetHealthy clears its TargetBreaker.
+		forgotten = nil
+		ringMu.Lock()
+		loki0State = "ACTIVE"
+		ringMu.Unlock()
+		probetest.FreezeNow(p, now.Add(40*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, mc)
+		if len(forgotten) != 0 {
+			t.Fatalf("L7 expected 0 forgets on sweep 3 (loki-1..5 still blocked, loki-0 active), got %v", forgotten)
+		}
+
+		// Sweep 4 (+60m, still inside 3h TargetBreaker window): loki-0 goes stale again and MUST be forgotten!
+		ringMu.Lock()
+		loki0State = "UNHEALTHY"
+		ringMu.Unlock()
+		probetest.FreezeNow(p, now.Add(60*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, mc)
+		if len(forgotten) != 1 || forgotten[0] != "loki-0" {
+			t.Fatalf("L7 expected [loki-0] forgotten after RecordTargetHealthy reset on recovery, got %v", forgotten)
+		}
+	})
 }
 
 type ringLogEntry struct {

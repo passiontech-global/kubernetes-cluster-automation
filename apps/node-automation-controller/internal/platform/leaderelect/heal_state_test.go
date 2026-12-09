@@ -430,3 +430,188 @@ func TestHealStateStoreRetriesFailedDebouncedFlushWithBackoff(t *testing.T) {
 		t.Fatalf("expected persisted heal-state after backoff retry, err=%v lease=%+v", err, got)
 	}
 }
+
+func TestHealStateStoreRestoresDirtyOnMarshalErrorAndSkipsDebouncedFlushOnLeadershipLoss(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1_700_000_000, 0).UTC()
+
+	t.Run("marshal error restores dirty flag", func(t *testing.T) {
+		cs := fake.NewSimpleClientset()
+		p := heal.NewPolicy()
+		p.ConfigureBudget(5, 5*time.Minute)
+		store := NewHealStateStore(cs, DefaultNamespace, DefaultHealStateLeaseName, p, logr.Discard())
+		store.Now = func() time.Time { return now }
+		if err := store.Hydrate(t.Context()); err != nil {
+			t.Fatalf("Hydrate: %v", err)
+		}
+		store.MarkDirty()
+		store.marshalStateFn = func(time.Time) ([]byte, error) {
+			return nil, errors.New("injected marshal error")
+		}
+		if err := store.Flush(t.Context()); err == nil {
+			t.Fatal("expected Flush to return marshal error")
+		}
+		if !store.isDirty() {
+			t.Fatal("expected dirty=true restored after MarshalState failure")
+		}
+		// Clearing injected failure allows subsequent Flush to succeed.
+		store.marshalStateFn = nil
+		if err := store.Flush(t.Context()); err != nil {
+			t.Fatalf("retry Flush failed: %v", err)
+		}
+		if store.isDirty() {
+			t.Fatal("expected dirty=false after successful retry Flush")
+		}
+	})
+
+	t.Run("debounced flush skips after LeaseStolen", func(t *testing.T) {
+		const newLeaderPayload = `{"v":1,"b":[1700000001000000000]}`
+		sibLease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:   DefaultNamespace,
+				Name:        DefaultHealStateLeaseName,
+				Annotations: map[string]string{kube.AnnoHealState: newLeaderPayload},
+			},
+		}
+		cs := fake.NewSimpleClientset(sibLease)
+		p := heal.NewPolicy()
+		p.ConfigureBudget(10, 5*time.Minute)
+
+		var stolen atomic.Bool
+		store := NewHealStateStore(cs, DefaultNamespace, DefaultHealStateLeaseName, p, logr.Discard())
+		store.Debounce = 15 * time.Millisecond
+		store.Now = func() time.Time { return now }
+		store.LeaseStolen = &stolen
+
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = store.Start(ctx)
+		}()
+		deadline := time.Now().Add(time.Second)
+		for !store.isHydrated() && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// Lose leadership before debounced timer fires.
+		stolen.Store(true)
+		p.TryAcquireTarget("mod-debounced", "node-9", now)
+		store.MarkDirty()
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+		<-done
+
+		got, _ := cs.CoordinationV1().Leases(DefaultNamespace).Get(t.Context(), DefaultHealStateLeaseName, metav1.GetOptions{})
+		if got.Annotations[kube.AnnoHealState] != newLeaderPayload {
+			t.Fatalf("deposed leader overwrote sibling lease on debounced flush: got %q, want %q",
+				got.Annotations[kube.AnnoHealState], newLeaderPayload)
+		}
+	})
+
+	t.Run("LeaseStolen blocks Create when sibling lease absent", func(t *testing.T) {
+		cs := fake.NewSimpleClientset()
+		var creates atomic.Int32
+		cs.PrependReactor("create", "leases", func(ktesting.Action) (bool, runtime.Object, error) {
+			creates.Add(1)
+			return false, nil, nil
+		})
+		p := heal.NewPolicy()
+		p.ConfigureBudget(5, 5*time.Minute)
+
+		var stolen atomic.Bool
+		store := NewHealStateStore(cs, DefaultNamespace, DefaultHealStateLeaseName, p, logr.Discard())
+		store.Now = func() time.Time { return now }
+		store.LeaseStolen = &stolen
+
+		if err := store.Hydrate(t.Context()); err != nil {
+			t.Fatalf("Hydrate: %v", err)
+		}
+		p.TryAcquireTarget("mod-create", "node-1", now)
+		store.MarkDirty()
+		// Flip LeaseStolen right before Flush -> must never Create sibling Lease.
+		stolen.Store(true)
+		if err := store.Flush(t.Context()); err != nil {
+			t.Fatalf("Flush with LeaseStolen: %v", err)
+		}
+		if creates.Load() != 0 {
+			t.Fatalf("expected 0 Lease Create calls when LeaseStolen=true, got %d", creates.Load())
+		}
+
+		// Also verify LeaseStolen flipping mid-writeLeaseAnnotation (after Get) blocks Create.
+		stolen.Store(false)
+		cs.PrependReactor("get", "leases", func(ktesting.Action) (bool, runtime.Object, error) {
+			stolen.Store(true)
+			return false, nil, nil
+		})
+		if err := store.Flush(t.Context()); err != nil {
+			t.Fatalf("Flush mid-flight LeaseStolen: %v", err)
+		}
+		if creates.Load() != 0 {
+			t.Fatalf("expected 0 Lease Create calls when LeaseStolen flips before Create, got %d", creates.Load())
+		}
+	})
+
+	t.Run("transient leader Lease Get error retries instead of stranding dirty state", func(t *testing.T) {
+		leaderLease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{Namespace: DefaultNamespace, Name: DefaultLeaseName},
+			Spec:       coordinationv1.LeaseSpec{HolderIdentity: ptr("pod-leader")},
+		}
+		cs := fake.NewSimpleClientset(leaderLease)
+		var failLeaderGet atomic.Bool
+		failLeaderGet.Store(true)
+		cs.PrependReactor("get", "leases", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if a.(ktesting.GetAction).GetName() == DefaultLeaseName && failLeaderGet.Load() {
+				return true, nil, errors.New("transient apiserver 500 on leader lease")
+			}
+			return false, nil, nil
+		})
+
+		p := heal.NewPolicy()
+		p.ConfigureBudget(10, 5*time.Minute)
+		store := NewHealStateStore(cs, DefaultNamespace, DefaultHealStateLeaseName, p, logr.Discard())
+		store.Debounce = 15 * time.Millisecond
+		store.Now = func() time.Time { return now }
+		store.LeaderLeaseName = DefaultLeaseName
+		store.LeaderIdentity = "pod-leader"
+
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = store.Start(ctx)
+		}()
+		deadline := time.Now().Add(time.Second)
+		for !store.isHydrated() && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		p.TryAcquireTarget("mod-retry", "node-1", now)
+		store.MarkDirty()
+		// Wait long enough for at least one failed debounced Flush attempt.
+		time.Sleep(45 * time.Millisecond)
+		if !store.isDirty() {
+			t.Fatal("dirty state must stay dirty across transient leader-Lease Get error")
+		}
+
+		// Recover leader-Lease Get -> Start backoff retry must flush dirty state.
+		failLeaderGet.Store(false)
+		deadline = time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if !store.isDirty() {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+		<-done
+
+		if store.isDirty() {
+			t.Fatal("dirty state stranded after transient leader-Lease Get recovered")
+		}
+		got, err := cs.CoordinationV1().Leases(DefaultNamespace).Get(t.Context(), DefaultHealStateLeaseName, metav1.GetOptions{})
+		if err != nil || got.Annotations[kube.AnnoHealState] == "" {
+			t.Fatalf("expected persisted heal-state after leader-Lease Get recovery, err=%v lease=%+v", err, got)
+		}
+	})
+}

@@ -45,6 +45,10 @@ func conntrackHandle(pid int) (*netlink.Handle, error) {
 }
 
 func openConntrackHandleInNS(pid int, nsOps netnsOps, newHandle func() (netfilterHandleOps, error)) (netfilterHandleOps, error) {
+	return openTimedHandleInNS(pid, nsOps, conntrackNetlinkTimeout, "netfilter", newHandle)
+}
+
+func openTimedHandleInNS(pid int, nsOps netnsOps, timeout time.Duration, family string, newHandle func() (netfilterHandleOps, error)) (netfilterHandleOps, error) {
 	var h netfilterHandleOps
 	err := inNetNSWith(pid, nsOps, func() error {
 		var herr error
@@ -55,14 +59,14 @@ func openConntrackHandleInNS(pid int, nsOps netnsOps, newHandle func() (netfilte
 		if h != nil {
 			h.Close()
 		}
-		return nil, fmt.Errorf("netlink netfilter handle in pid %d netns: %w", pid, err)
+		return nil, fmt.Errorf("netlink %s handle in pid %d netns: %w", family, pid, err)
 	}
 	if h == nil {
-		return nil, fmt.Errorf("netlink netfilter handle in pid %d netns: nil handle", pid)
+		return nil, fmt.Errorf("netlink %s handle in pid %d netns: nil handle", family, pid)
 	}
-	if err := h.SetSocketTimeout(conntrackNetlinkTimeout); err != nil {
+	if err := h.SetSocketTimeout(timeout); err != nil {
 		h.Close()
-		return nil, fmt.Errorf("netlink netfilter set socket timeout: %w", err)
+		return nil, fmt.Errorf("netlink %s set socket timeout: %w", family, err)
 	}
 	return h, nil
 }
@@ -87,6 +91,10 @@ func conntrackSocket(pid int) (*nl.NetlinkSocket, error) {
 }
 
 func openConntrackSocketInNS(pid int, nsOps netnsOps, newSock func() (netfilterSocketOps, error)) (netfilterSocketOps, error) {
+	return openTimedSocketInNS(pid, nsOps, conntrackNetlinkTimeout, "netfilter", newSock)
+}
+
+func openTimedSocketInNS(pid int, nsOps netnsOps, timeout time.Duration, family string, newSock func() (netfilterSocketOps, error)) (netfilterSocketOps, error) {
 	var s netfilterSocketOps
 	err := inNetNSWith(pid, nsOps, func() error {
 		var serr error
@@ -97,19 +105,19 @@ func openConntrackSocketInNS(pid int, nsOps netnsOps, newSock func() (netfilterS
 		if s != nil {
 			s.Close()
 		}
-		return nil, fmt.Errorf("netlink netfilter socket in pid %d netns: %w", pid, err)
+		return nil, fmt.Errorf("netlink %s socket in pid %d netns: %w", family, pid, err)
 	}
 	if s == nil {
-		return nil, fmt.Errorf("netlink netfilter socket in pid %d netns: nil socket", pid)
+		return nil, fmt.Errorf("netlink %s socket in pid %d netns: nil socket", family, pid)
 	}
-	tv := unix.NsecToTimeval(conntrackNetlinkTimeout.Nanoseconds())
+	tv := unix.NsecToTimeval(timeout.Nanoseconds())
 	if err := s.SetSendTimeout(&tv); err != nil {
 		s.Close()
-		return nil, fmt.Errorf("netlink netfilter set send timeout: %w", err)
+		return nil, fmt.Errorf("netlink %s set send timeout: %w", family, err)
 	}
 	if err := s.SetReceiveTimeout(&tv); err != nil {
 		s.Close()
-		return nil, fmt.Errorf("netlink netfilter set receive timeout: %w", err)
+		return nil, fmt.Errorf("netlink %s set receive timeout: %w", family, err)
 	}
 	return s, nil
 }

@@ -43,14 +43,15 @@ import (
 )
 
 const (
-	obsRingStaleMinAge       = 15 * time.Minute
-	obsRingForgetCooldown    = 15 * time.Minute
-	obsVMAgentQueueMinAge    = 15 * time.Minute
-	obsVMAgentEvictCooldown  = time.Hour
-	obsRingMaxBodyBytes      = 1 << 20
-	obsVMAgentPendingPromQL  = `vm_persistentqueue_bytes_pending > 0`
-	obsRingEventReasonForget = "ObservabilityRingPeerForgotten"
-	obsVMAgentEventReason    = "VMAgentPersistentQueueEvicted"
+	obsRingStaleMinAge        = 15 * time.Minute
+	obsRingForgetCooldown     = 15 * time.Minute
+	obsRingMaxForgetsPerSweep = 5
+	obsVMAgentQueueMinAge     = 15 * time.Minute
+	obsVMAgentEvictCooldown   = time.Hour
+	obsRingMaxBodyBytes       = 1 << 20
+	obsVMAgentPendingPromQL   = `vm_persistentqueue_bytes_pending > 0`
+	obsRingEventReasonForget  = "ObservabilityRingPeerForgotten"
+	obsVMAgentEventReason     = "VMAgentPersistentQueueEvicted"
 )
 
 var errRingNotConfigured = errors.New("observability ring endpoint not configured (HTTP 404)")
@@ -137,6 +138,8 @@ func (p *observabilityPipelineCheck) reconcileObsRings(
 	p.ringEmitted.Begin()
 	liveSeen := map[string]bool{}
 	failedComponents := map[string]bool{}
+	forgotten := 0
+	capLogged := false
 
 	for _, ep := range endpoints {
 		peers, ferr := p.fetchRingPeers(ctx, ep.url)
@@ -183,6 +186,13 @@ func (p *observabilityPipelineCheck) reconcileObsRings(
 			if !p.ringHealEnabled {
 				continue
 			}
+			if forgotten >= obsRingMaxForgetsPerSweep {
+				if !capLogged {
+					capLogged = true
+					log.V(1).Info("observability ring forget cap reached for sweep", "cap", obsRingMaxForgetsPerSweep)
+				}
+				continue
+			}
 			healKey := probefw.SelfHealKey(CheckNameObservabilityPipelineGuard, "ring-forget/"+seenKey)
 			proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.ringHeals, Key: healKey, Cooldown: obsRingForgetCooldown, Now: now})
 			if unverifiable {
@@ -192,20 +202,34 @@ func (p *observabilityPipelineCheck) reconcileObsRings(
 			if !proceed {
 				continue
 			}
+			targetKey := "ring/" + seenKey
+			if allowed, reason := p.TryAcquireTarget(ctx, CheckNameObservabilityPipelineGuard, targetKey, now); !allowed {
+				p.RefundGrant(ctx, now)
+				log.Info("DEFER: observability ring forget target circuit open",
+					"component", ep.component, "peer", peer.ID, "reason", reason)
+				continue
+			}
 			var targetObj metav1.Object
 			if svc, serr := p.Service(ctx, ep.namespace, ep.svcName); serr == nil && svc != nil {
 				targetObj = svc
 			}
 			if heal.ResolvePolicy(ctx, p.Policy).CheckDryRunAt(ctx, p.CS, targetObj, "forget-ring-peer", now) {
+				p.RefundTarget(ctx, CheckNameObservabilityPipelineGuard, targetKey, now)
 				p.RefundGrant(ctx, now)
 				continue
 			}
 			if perr := p.forgetRingPeer(ctx, ep.url, peer.ID); perr != nil {
+				if errors.Is(perr, errRingNotConfigured) {
+					p.RefundTarget(ctx, CheckNameObservabilityPipelineGuard, targetKey, now)
+					p.RefundGrant(ctx, now)
+					continue
+				}
 				p.IncError(ctx)
 				log.Error(perr, "forget stale observability ring peer failed",
 					"component", ep.component, "peer", peer.ID)
 				continue
 			}
+			forgotten++
 			p.ringHeals.Stamp(healKey, now)
 			obsRingPeersForgottenTotal.WithLabelValues(ep.component).Inc()
 			_ = k8sevents.EmitWarningEvent(ctx, p.CS, k8sevents.WarningEvent{
@@ -242,6 +266,12 @@ func (p *observabilityPipelineCheck) reconcileObsRings(
 		comp, _, _ := strings.Cut(k, "/")
 		return failedComponents[comp]
 	})
+	for mk := range p.ringEmitted.Last() {
+		seenKey := mk.component + "/" + mk.peer
+		if !liveSeen[seenKey] && !failedComponents[mk.component] {
+			p.RecordTargetHealthy(ctx, CheckNameObservabilityPipelineGuard, "ring/"+seenKey)
+		}
+	}
 	p.ringEmitted.Prune(obsRingStalePeersGauge.DeleteLabelValues)
 }
 

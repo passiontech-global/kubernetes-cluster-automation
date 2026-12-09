@@ -682,3 +682,28 @@ func TestVolSyncDRRPOGuardSyncFailureMultiSweepPersistence(t *testing.T) {
 		t.Fatalf("expected db-dst sync_failed=1 after 31m persistence, got (%v, %v)", v, ok)
 	}
 }
+
+func TestVolSyncAutoUnlockInvalidatesReplicationSourceGVR(t *testing.T) {
+	t.Setenv(EnvVolSyncUnlockEnabled, "true")
+	t.Cleanup(func() { volsyncDRIssueGauge.Reset() })
+
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	rs := volsyncLockedSource("apps", "db-src", base.Add(-40*time.Minute), "unable to create lock in backend: repository is already locked")
+
+	cs := k8sfake.NewSimpleClientset()
+	dyn := volsyncTestFakeDyn(rs)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
+	chk := NewVolSyncDRRPOGuardCheck(p)
+	sctx := probetest.SweepCtx(t.Context(), p)
+
+	_ = chk.Run(sctx)
+	postRS, err := p.AllUnstructured(sctx, volsyncReplicationSourceGVR)
+	if err != nil || len(postRS) != 1 {
+		t.Fatalf("post-unlock ReplicationSource list failed: len=%d err=%v", len(postRS), err)
+	}
+	unlockVal, _, _ := unstructured.NestedString(postRS[0].Object, "spec", "restic", "unlock")
+	if unlockVal == "" {
+		t.Fatal("M19 expected InvalidateUnstructuredGVR after ReplicationSource spec.restic.unlock patch")
+	}
+}

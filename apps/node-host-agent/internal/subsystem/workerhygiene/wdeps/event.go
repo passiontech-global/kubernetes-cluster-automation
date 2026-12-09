@@ -11,14 +11,58 @@ package wdeps
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+const (
+	maxEventNameLen   = 253
+	maxEventNoteBytes = 1024
+)
+
+func capEventName(name string) string {
+	if len(name) <= maxEventNameLen {
+		return name
+	}
+	sum := sha256.Sum256([]byte(name))
+	hash := hex.EncodeToString(sum[:4]) // 8 hex chars
+	// Preserve as much prefix as fits alongside "." + 8-char hash.
+	keep := maxEventNameLen - 1 - len(hash)
+	prefix := strings.TrimRight(name[:keep], ".-")
+	if prefix == "" {
+		return hash
+	}
+	return prefix + "." + hash
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	const ellipsis = "..."
+	if maxBytes <= len(ellipsis) {
+		return ""
+	}
+	limit := maxBytes - len(ellipsis)
+	n := 0
+	for n < len(s) {
+		_, size := utf8.DecodeRuneInString(s[n:])
+		if size <= 0 || n+size > limit {
+			break
+		}
+		n += size
+	}
+	return s[:n] + ellipsis
+}
 
 // CheckEvent is one events.v1 emission — the fields that vary
 // between the check emitters. Reason doubles as Action (all
@@ -61,12 +105,12 @@ func (d *Deps) EmitCheckEvent(ctx context.Context, ev CheckEvent) error {
 	}
 	e := &eventsv1.Event{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      ev.Name,
+			Name:      capEventName(ev.Name),
 			Namespace: ev.Namespace,
 		},
 		EventTime:           metav1.NewMicroTime(when),
 		Reason:              ev.Reason,
-		Note:                ev.Note,
+		Note:                truncateUTF8Bytes(ev.Note, maxEventNoteBytes),
 		Type:                corev1.EventTypeWarning,
 		ReportingController: "node-host-agent",
 		ReportingInstance:   d.Cfg.NodeName,

@@ -172,12 +172,11 @@ const veleroBackupRetryCooldownDefault = 2 * time.Hour
 // The walk is an explicit kube.ListEach rather than the ListAll
 // wrapper so the visit is a streaming callback and the one-shot 410
 // Gone restart (a Kine-compacted continue token) stays local to the
-// read. A restart may re-visit pages the callback already saw; every
-// visitor keys its emissions and stamps by object identity, so a
-// repeat re-asserts the same state rather than duplicating it (only
-// the log-only schedule count can be inflated).
+// read. If onRestart is non-nil, it is called before the retry walk
+// so callers that accumulate slices or counters can reset them cleanly.
 func (a *veleroBackupAuditor) veleroListEach(ctx context.Context,
 	gvr schema.GroupVersionResource,
+	onRestart func(),
 	visit func([]unstructured.Unstructured) error) error {
 	walk := func() error {
 		return kube.ListEach(ctx,
@@ -191,6 +190,9 @@ func (a *veleroBackupAuditor) veleroListEach(ctx context.Context,
 	if apierrors.IsResourceExpired(err) {
 		// The continue token's resourceVersion was compacted away
 		// mid-walk (Kine) — restart once from a fresh first page.
+		if onRestart != nil {
+			onRestart()
+		}
 		err = walk()
 	}
 	return err
@@ -523,6 +525,11 @@ func (a *veleroBackupAuditor) collectBackups(ctx context.Context) (
 	activeSchedules := map[string]bool{}
 	stuck := []*unstructured.Unstructured{}
 	err := a.veleroListEach(ctx, veleroBackupGVR,
+		func() {
+			clear(latest)
+			clear(activeSchedules)
+			stuck = stuck[:0]
+		},
 		func(page []unstructured.Unstructured) error {
 			for i := range page {
 				b := &page[i]

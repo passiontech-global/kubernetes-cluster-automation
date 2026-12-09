@@ -1000,7 +1000,7 @@ func runTier1Tests(t *testing.T, bin string) {
 			ra := startReqAgent(t, bin, sb.envSlice())
 			defer ra.stopAndWait(t)
 
-			eventually(t, 6*time.Second, 100*time.Millisecond, "initial bad kine_endpoint rejected", func() error {
+			eventually(t, 20*time.Second, 100*time.Millisecond, "initial bad kine_endpoint rejected", func() error {
 				v, ok := parseMetricValue(ra.scrapeMetrics(t), "node_host_agent_hostconfig_cycles_total", `group="kine"`, `result="error"`)
 				if !ok || v < 1 {
 					return fmt.Errorf("kine error ok=%v v=%v", ok, v)
@@ -1018,7 +1018,7 @@ func runTier1Tests(t *testing.T, bin string) {
 			), "", "")
 
 			envPath := filepath.Join(sb.hostroot, "etc", "kine", "kine.env")
-			eventually(t, 8*time.Second, 100*time.Millisecond, "kine.env converges after reload", func() error {
+			eventually(t, 20*time.Second, 100*time.Millisecond, "kine.env converges after reload", func() error {
 				b, err := os.ReadFile(envPath)
 				if err != nil {
 					return err

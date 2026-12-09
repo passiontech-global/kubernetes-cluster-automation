@@ -347,3 +347,63 @@ func TestDiskBloatNilClientDoesNotPanic(t *testing.T) {
 		t.Fatal("last-disk-bloat-evict spent while Client==nil")
 	}
 }
+
+func TestClockStepBackwardDoesNotFreezeBloatOrUnlinkedScan(t *testing.T) {
+	t.Run("disk_bloat_resumes_after_backward_clock_step", func(t *testing.T) {
+		e := fixture(t)
+		e.DiskUsed = e.H.Cfg.Disk.BloatWatermark + 0.01
+		e.H.Cfg.Disk.BloatPodThresholdBytes = 100
+		uid := wdepstest.UIDA
+		pod := corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "hog", Namespace: "default", UID: types.UID(uid),
+				OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "rs"}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		vol := filepath.Join(e.KubepodsDir, uid, "volumes", "kubernetes.io~empty-dir", "data", "blob")
+		wdepstest.WriteFile(t, vol, strings.Repeat("x", 200))
+
+		chk := wdepstest.Check[*runtime.DiskBloatCheck](e.H, wdeps.CheckDiskBloat)
+		ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{pod}}
+		chk.Run(context.Background(), ce)
+		if got := testutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckDiskBloat, "detect")); got != 1 {
+			t.Fatalf("initial detect=%v want 1", got)
+		}
+
+		// Step clock backward by 1 hour: negative age must NOT freeze lastScan!
+		e.Now = e.Now.Add(-time.Hour)
+		chk.Run(context.Background(), ce)
+		if got := testutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckDiskBloat, "detect")); got != 2 {
+			t.Fatalf("detect=%v want 2 after backward clock step (negative age must not freeze scan)", got)
+		}
+	})
+
+	t.Run("unlinked_open_files_resumes_after_backward_clock_step", func(t *testing.T) {
+		e := fixture(t)
+		e.DiskUsed = 0.90
+		e.MkStatProc(t, 4242, "app", "S", "")
+		e.mkDeletedFD(t, 4242, 3, "/var/log/a.log")
+		e.stubDeletedFDStats(map[string]deletedStat{
+			"4242:3": {dev: 100, ino: 11, size: 64 << 20},
+		})
+		chk := wdepstest.Check[*runtime.UnlinkedOpenFilesCheck](e.H, wdeps.CheckUnlinkedOpenFiles)
+		ce := &wdeps.CycleEnv{WorkerActive: true}
+		chk.Run(context.Background(), ce)
+		if e.H.UnlinkedOpenFileCount != 1 {
+			t.Fatalf("initial count=%d want 1", e.H.UnlinkedOpenFileCount)
+		}
+
+		// Add a second deleted FD and step clock backward 1 hour -> must rescan immediately.
+		e.mkDeletedFD(t, 4242, 4, "/var/log/b.log")
+		e.stubDeletedFDStats(map[string]deletedStat{
+			"4242:3": {dev: 100, ino: 11, size: 64 << 20},
+			"4242:4": {dev: 100, ino: 12, size: 64 << 20},
+		})
+		e.Now = e.Now.Add(-time.Hour)
+		chk.Run(context.Background(), ce)
+		if e.H.UnlinkedOpenFileCount != 2 {
+			t.Fatalf("count after backward clock step=%d want 2", e.H.UnlinkedOpenFileCount)
+		}
+	})
+}

@@ -30,6 +30,7 @@ import (
 	"time"
 
 	bolt "go.etcd.io/bbolt"
+	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
@@ -66,11 +67,14 @@ type OrphanContainerdSnapshotsCheck struct {
 	d *wdeps.Deps
 	// MetaDBPath optionally overrides the snapshotter metadata.db path
 	// (tests); empty defaults to filepath.Join(filepath.Dir(snapRoot), "metadata.db").
-	MetaDBPath    string
-	prevOrphans   map[string]bool
-	lastScan      time.Time
-	cachedMetaKey metaDBCacheKey
-	cachedMetaIDs map[string]bool
+	MetaDBPath string
+	// MetaDBScratchAvailFn optionally overrides scratch-FS available-bytes statfs
+	// checks for unit tests; nil defaults to unix.Statfs.
+	MetaDBScratchAvailFn func(string) (uint64, error)
+	prevOrphans          map[string]bool
+	lastScan             time.Time
+	cachedMetaKey        metaDBCacheKey
+	cachedMetaIDs        map[string]bool
 }
 
 // NewOrphanContainerdSnapshots builds the Wave-7 orphan snapshot leak detector.
@@ -327,7 +331,7 @@ func (c *OrphanContainerdSnapshotsCheck) loadMetaDBSnapshotIDs(metaPath, stateDi
 	if dev != 0 && ino != 0 && key == c.cachedMetaKey && c.cachedMetaIDs != nil {
 		return c.cachedMetaIDs, nil
 	}
-	ids, err := readMetaDBSnapshotIDs(metaPath, stateDir, filepath.Dir(metaPath))
+	ids, err := readMetaDBSnapshotIDsWithAvail(metaPath, c.MetaDBScratchAvailFn, stateDir, filepath.Dir(metaPath))
 	if err != nil {
 		return nil, err
 	}
@@ -353,6 +357,12 @@ func (c *OrphanContainerdSnapshotsCheck) pruneOrphans(
 		return 0, 0, nil
 	}
 	freshEntries, _ := wdeps.ParseMountinfo(data)
+	if len(freshEntries) == 0 {
+		c.d.State.AppendLog(fmt.Sprintf(
+			"suspect: %s fresh mountinfo %s parsed 0 mounts before prune — fail closed",
+			wdeps.CheckOrphanContainerdSnapshots, c.d.Cfg.MountinfoFile))
+		return 0, 0, nil
+	}
 	freshMounted := referencedSnapshotIDs(snapRoot, freshEntries)
 
 	cleanRoot := filepath.Clean(snapRoot)
@@ -399,19 +409,58 @@ func isNumericID(name string) bool {
 // opens the copy read-only via bbolt, and collects every live numeric
 // snapshot ID across all containerd namespaces (`v1` -> `snapshots` ->
 // `<key>` -> `id` uvarint). Fail-closed on any error or corruption.
-func createMetaDBScratchFile(scratchDirs ...string) (*os.File, error) {
+func defaultStatfsAvailBytes(dir string) (uint64, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(dir, &st); err != nil {
+		return 0, err
+	}
+	if st.Bsize <= 0 {
+		return 0, fmt.Errorf("invalid statfs bsize %d for %s", st.Bsize, dir)
+	}
+	return st.Bavail * uint64(st.Bsize), nil
+}
+
+func createMetaDBScratchFile(minFree uint64, availFn func(string) (uint64, error), scratchDirs ...string) (*os.File, error) {
+	if availFn == nil {
+		availFn = defaultStatfsAvailBytes
+	}
+	var lastSpaceErr error
 	for _, dir := range scratchDirs {
 		if dir == "" {
 			continue
+		}
+		if minFree > 0 {
+			avail, err := availFn(dir)
+			if err != nil {
+				lastSpaceErr = err
+				continue
+			}
+			if avail < minFree {
+				lastSpaceErr = fmt.Errorf("scratch dir %s has %d bytes free (< 2x metadata.db %d bytes)", dir, avail, minFree)
+				continue
+			}
 		}
 		if f, err := os.CreateTemp(dir, ".nha-snap-meta-*.db"); err == nil {
 			return f, nil
 		}
 	}
+	tmpDir := os.TempDir()
+	if minFree > 0 {
+		avail, err := availFn(tmpDir)
+		if err != nil {
+			if lastSpaceErr != nil {
+				return nil, lastSpaceErr
+			}
+			return nil, fmt.Errorf("statfs temp dir %s: %w", tmpDir, err)
+		}
+		if avail < minFree {
+			return nil, fmt.Errorf("scratch dir %s has %d bytes free (< 2x metadata.db %d bytes)", tmpDir, avail, minFree)
+		}
+	}
 	return os.CreateTemp("", "nha-snap-meta-*.db")
 }
 
-func readMetaDBSnapshotIDs(metaPath string, scratchDirs ...string) (ids map[string]bool, err error) {
+func readMetaDBSnapshotIDsWithAvail(metaPath string, availFn func(string) (uint64, error), scratchDirs ...string) (ids map[string]bool, err error) {
 	pre, err := os.Stat(metaPath)
 	if err != nil {
 		return nil, err
@@ -423,7 +472,11 @@ func readMetaDBSnapshotIDs(metaPath string, scratchDirs ...string) (ids map[stri
 		return nil, fmt.Errorf("%s size %d exceeds max %d bytes", metaPath, pre.Size(), OrphanSnapshotMaxMetaDBBytes)
 	}
 
-	tmpFile, err := createMetaDBScratchFile(scratchDirs...)
+	var minFree uint64
+	if pre.Size() > 0 {
+		minFree = uint64(pre.Size()) * 2
+	}
+	tmpFile, err := createMetaDBScratchFile(minFree, availFn, scratchDirs...)
 	if err != nil {
 		return nil, fmt.Errorf("create temp metadata copy: %w", err)
 	}

@@ -152,7 +152,7 @@ func (r *Runner) drainDmesg(ctx context.Context, st *kernelScanState) {
 		}
 		r.classifyKernelLine(ctx, msg, st)
 	}
-	r.endKmsgBatch(st)
+	r.endKmsgBatchCtx(ctx, st)
 }
 
 // dmesgLineHash fingerprints one dmesg output line for the cursor

@@ -5,6 +5,7 @@ package cronjobcatchup
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -117,9 +118,11 @@ func (c *cronJobCatchup) buildJobDedupeIndex(ctx context.Context,
 		},
 		kube.Jobs(c.cs, metav1.NamespaceAll))
 	if err != nil {
-		metrics.IncError(c.queue)
-		log.Info("WARN: list jobs failed — dedupe unverifiable, catch-up deferred (fail closed)",
-			"error", err)
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			metrics.IncError(c.queue)
+			log.Info("WARN: list jobs failed — dedupe unverifiable, catch-up deferred (fail closed)",
+				"error", err)
+		}
 		return &jobDedupeIndex{failed: true}
 	}
 	idx := &jobDedupeIndex{

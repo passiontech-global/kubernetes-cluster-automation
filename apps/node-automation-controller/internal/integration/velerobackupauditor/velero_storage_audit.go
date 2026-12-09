@@ -33,6 +33,11 @@ func (a *veleroBackupAuditor) auditBSLs(ctx context.Context,
 	avail := map[string]bool{}
 	defaultBSL := map[string]string{}
 	err := a.veleroListEach(ctx, veleroBSLGVR,
+		func() {
+			clear(avail)
+			clear(defaultBSL)
+			a.seenBSL.Begin()
+		},
 		func(page []unstructured.Unstructured) error {
 			for i := range page {
 				bsl := &page[i]
@@ -79,6 +84,10 @@ func (a *veleroBackupAuditor) auditBackupRepositories(ctx context.Context,
 	log logr.Logger) error {
 	repoNotReadyNow := map[string]bool{}
 	err := a.veleroListEach(ctx, veleroRepoGVR,
+		func() {
+			clear(repoNotReadyNow)
+			a.seenRepo.Begin()
+		},
 		func(page []unstructured.Unstructured) error {
 			for i := range page {
 				repo := &page[i]

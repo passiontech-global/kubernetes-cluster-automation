@@ -536,7 +536,7 @@ func TestOrphanCNINetnsConfirmedThenReaped(t *testing.T) {
 	e.Now = e.Now.Add(16 * time.Minute)
 	wdepstest.Check[*guards.CNINetnsCheck](e.H, wdeps.CheckCNINetns).Run(context.Background(), &wdeps.CycleEnv{
 		PidsOnce: wdepstest.PidsOf(), WorkerActive: true})
-	if !e.SDRan("umount -l /run/netns/cni-deadbeef") {
+	if !e.SDRan("umount -l -- /run/netns/cni-deadbeef") {
 		t.Fatalf("no lazy umount of the orphan; sdcmds=%v", e.SDCmds)
 	}
 	if _, err := os.Stat(orphan); !os.IsNotExist(err) {

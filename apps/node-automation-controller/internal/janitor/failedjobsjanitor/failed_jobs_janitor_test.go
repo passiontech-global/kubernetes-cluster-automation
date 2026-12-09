@@ -966,3 +966,25 @@ func TestUnstickPVCProtectionVerdicts(t *testing.T) {
 		t.Fatalf("cached probe failure re-metered %v times, want 0", got)
 	}
 }
+
+func TestFailedJobsJanitorPrunesExpiredStuckPVCReapHeals(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	cs := fake.NewSimpleClientset()
+	j := &failedJobsJanitor{
+		cs:    cs,
+		queue: "failed-jobs-janitor",
+		now:   func() time.Time { return now },
+	}
+	j.stuckPVCReapHeals.Stamp("expired-uid", now.Add(-pvcTerminalPodReapCooldown-time.Minute))
+	j.stuckPVCReapHeals.Stamp("fresh-uid", now.Add(-time.Minute))
+
+	if err := j.run(ctx); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if _, ok := j.stuckPVCReapHeals.Last("expired-uid"); ok {
+		t.Fatal("expired stuckPVCReapHeals entry was not pruned on sweep")
+	}
+	if _, ok := j.stuckPVCReapHeals.Last("fresh-uid"); !ok {
+		t.Fatal("fresh stuckPVCReapHeals entry should be retained")
+	}
+}

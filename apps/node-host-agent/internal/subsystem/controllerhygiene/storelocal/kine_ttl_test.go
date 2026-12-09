@@ -347,6 +347,12 @@ func TestTTLLoopRecoveryKillFailure(t *testing.T) {
 	if n := e.CountLogLines("suspect: kill kine pid="); n != 1 {
 		t.Fatalf("kill-failure warn lines=%d want 1", n)
 	}
+	if n := e.CountLogLines("ACTION: kill kine"); n != 0 {
+		t.Fatalf("L-15: logged ACTION on failed loop kill: %d", n)
+	}
+	if v := promtest.ToFloat64(e.H.Actions.WithLabelValues(cdeps.CheckKineTTL, "kill_kine")); v != 0 {
+		t.Fatalf("L-15: kill_kine=%v want 0 on failed loop kill", v)
+	}
 }
 
 func TestTTLLoopRecoveryDryRun(t *testing.T) {
@@ -403,6 +409,12 @@ func TestTTLKillFailureWarns(t *testing.T) {
 	}
 	if len(e.Kills) != 0 {
 		t.Fatalf("failed kill recorded: %v", e.Kills)
+	}
+	if n := e.CountLogLines("ACTION: kill kine"); n != 0 {
+		t.Fatalf("L-15: logged ACTION on failed TTL kill: %d", n)
+	}
+	if v := promtest.ToFloat64(e.H.Actions.WithLabelValues(cdeps.CheckKineTTL, "kill_kine")); v != 0 {
+		t.Fatalf("L-15: kill_kine=%v want 0 on failed TTL kill", v)
 	}
 }
 

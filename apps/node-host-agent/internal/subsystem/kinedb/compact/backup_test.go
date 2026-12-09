@@ -526,7 +526,7 @@ func TestBackupVerifyReleasesLockAndReapsOrphanOnDumpTimeout(t *testing.T) {
 	k.d.Cfg.LongCmdTimeout = 10 * time.Second
 	k.d.Cfg.Clock.Set(func() time.Time { return now })
 
-	var termSawApp, reapSawPgDump bool
+	var termSawApp, reapSawPgDump, reapInsideLock bool
 	k.d.Cfg.Run = func(ctx context.Context, _ []string, argv []string, stdin string) (string, error) {
 		joined := strings.Join(argv, " ")
 		switch {
@@ -542,6 +542,14 @@ func TestBackupVerifyReleasesLockAndReapsOrphanOnDumpTimeout(t *testing.T) {
 			return "t\n", nil
 		case strings.Contains(stdin, "pg_terminate_backend") && strings.Contains(stdin, "'pg_dump'"):
 			reapSawPgDump = true
+			// M-26: orphan reap must run BEFORE releasing MaintMu + advisory lock.
+			if !termSawApp {
+				if k.d.MaintMu.TryLock() {
+					k.d.MaintMu.Unlock()
+				} else {
+					reapInsideLock = true
+				}
+			}
 			return "t\n", nil
 		case strings.Contains(joined, "pg_dump -Fc"):
 			now = now.Add(11 * time.Second) // trigger LongBudgetExceeded
@@ -560,6 +568,9 @@ func TestBackupVerifyReleasesLockAndReapsOrphanOnDumpTimeout(t *testing.T) {
 	}
 	if !reapSawPgDump {
 		t.Fatal("orphaned pg_dump not reaped after LongBudgetExceeded")
+	}
+	if !reapInsideLock {
+		t.Fatal("M-26: ReapOrphanedMaintSessions ran outside WithAdvisoryLock")
 	}
 	if !k.d.MaintMu.TryLock() {
 		t.Fatal("MaintMu left locked after pg_dump failure")

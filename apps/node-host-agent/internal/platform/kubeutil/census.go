@@ -635,14 +635,12 @@ func runReflectorPressureWith[T any](
 					err = errors.New("watch returned nil interface")
 				}
 				store.recordError(err)
-				if apierrors.IsResourceExpired(err) || apierrors.IsGone(err) {
-					break
-				}
 				if !sleepFn(ctx, scaleWait(retryWait)) {
 					return
 				}
 				retryWait = min(retryWait*2, censusMaxRetryWait)
-				if apierrors.IsForbidden(err) {
+				if apierrors.IsForbidden(err) || apierrors.IsResourceExpired(err) || apierrors.IsGone(err) {
+					backoffActive = true
 					break
 				}
 				continue
@@ -655,6 +653,18 @@ func runReflectorPressureWith[T any](
 				return
 			}
 			elapsed := nowFn().Sub(startedAt)
+			if relist && elapsed < censusShortWatchThreshold {
+				// Repeated watch.Error (e.g. 410 Gone) relists within the short-watch
+				// threshold must back off exponentially instead of resetting to 1s and
+				// driving a cluster-wide LIST storm from every DaemonSet node.
+				wait := retryWait
+				retryWait = min(retryWait*2, censusMaxRetryWait)
+				backoffActive = true
+				if !sleepFn(ctx, scaleWait(wait)) {
+					return
+				}
+				break
+			}
 			if !relist && !sawEvent && elapsed < censusShortWatchThreshold {
 				shortCleanCloses++
 				store.recordError(fmt.Errorf("watch closed cleanly with 0 events in %s (%d/%d)",

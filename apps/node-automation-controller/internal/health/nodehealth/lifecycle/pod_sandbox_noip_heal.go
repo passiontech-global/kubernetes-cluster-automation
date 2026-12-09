@@ -223,9 +223,12 @@ func (c *podTerminatingSigkillGuardCheck) reconcilePodSandboxNoIP(
 				continue
 			}
 			if cand.hasStorage ||
+				isStatefulSetPod(pod) ||
+				probefw.IsDBQuorumWorkload(pod.Labels) ||
+				podHasHostPathVolume(pod) ||
 				probefw.IsProtectedSystemNamespace(pod.Namespace) ||
 				probefw.IsK0smotronHostedCPNamespace(pod.Namespace) {
-				log.V(1).Info("SKIP force-delete for PodSandboxNotReady terminating pod due to storage/system guard",
+				log.V(1).Info("SKIP force-delete for PodSandboxNotReady terminating pod due to storage/workload/system guard",
 					"pod", podKey, "hasStorage", cand.hasStorage, "namespace", pod.Namespace)
 				continue
 			}
@@ -335,6 +338,15 @@ func (c *podTerminatingSigkillGuardCheck) forceDeleteSandboxNoIPPod(
 	log.Info("FORCE_DELETE: unblocked Terminating controller pod stuck with IP-less PodSandboxNotReady",
 		"pod", podKey, "node", cand.node.Name, "reason", cand.stuckReason, "terminatingAge", cand.terminatingD.Round(time.Second))
 	return true
+}
+
+func podHasHostPathVolume(pod *corev1.Pod) bool {
+	for i := range pod.Spec.Volumes {
+		if pod.Spec.Volumes[i].HostPath != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func isRecreatableSandboxControllerPod(pod *corev1.Pod) bool {

@@ -78,10 +78,11 @@ func writeSysctlFD(fd int, path, val string) error {
 // (`sh -c "printf '%s' \"$1\" > \"$2\"" sh <value> <hostTarget>`).
 //
 // In standalone/test mode (HostRoot == "/" or "", or targetPath is a test
-// path outside ProcRoot/HostRoot), Write writes directly to targetPath; if
-// that fails with EROFS/EACCES/EPERM/ENOENT and targetPath maps to a host
-// /proc or /sys path, it still tries <ProcRoot>/1/root/<hostTarget> and
-// RunHostCmd when available.
+// path outside ProcRoot/HostRoot), Write uses WriteSysctlDirect when targetPath
+// maps to a /proc/sys/ or /sys/ path (avoiding Go's O_NONBLOCK + epoll hang
+// on kernfs/cgroupfs files), and os.WriteFile for unmapped test files. If
+// direct write fails with EROFS/EACCES/EPERM/ENOENT on a mapped path, it still
+// tries <ProcRoot>/1/root/<hostTarget> and RunHostCmd when available.
 func (w SysctlWriter) Write(ctx context.Context, targetPath, value string) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -90,7 +91,12 @@ func (w SysctlWriter) Write(ctx context.Context, targetPath, value string) error
 	podMode := w.HostRoot != "" && filepath.Clean(w.HostRoot) != "/"
 
 	if !podMode || !mapped {
-		err := os.WriteFile(targetPath, []byte(value), 0o644)
+		var err error
+		if mapped {
+			err = WriteSysctlDirect(targetPath, value)
+		} else {
+			err = os.WriteFile(targetPath, []byte(value), 0o644)
+		}
 		if err == nil || !mapped || !isSysctlFallbackErr(err) {
 			return err
 		}

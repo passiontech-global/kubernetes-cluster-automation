@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	promtest "github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
@@ -740,4 +741,23 @@ func TestWriteMTUBHMetricRetriesAfterFailureAndNilClockSafe(t *testing.T) {
 	}
 	nd.MaybeClampNebulaMSS(context.Background(), nebulaWD(), st)
 	nd.MaybeClampNebulaMSS(context.Background(), nebulaWD(), st)
+}
+
+func TestSysfsMTUHonorsSysClassNetOverride(t *testing.T) {
+	// L-05: SysfsMTU must read from NODE_HOST_AGENT_SYS_CLASS_NET when set.
+	customSys := filepath.Join(t.TempDir(), "custom-sysnet")
+	testutil.WriteFile(t, filepath.Join(customSys, "neb1", "mtu"), "1380\n")
+	hostRoot := ciliumSysfsMTU(t, map[string]string{"neb1": "1500"})
+
+	t.Setenv("NODE_HOST_AGENT_HOST_ROOT", hostRoot)
+	t.Setenv("NODE_HOST_AGENT_SYS_CLASS_NET", customSys)
+	cfg := ConfigFromEnv(EnvDeps{})
+	n, err := New(cfg, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mtu, err := n.SysfsMTU("neb1")
+	if err != nil || mtu != 1380 {
+		t.Fatalf("SysfsMTU(neb1) = (%d, %v), want (1380, nil) from sysClassNet override", mtu, err)
+	}
 }

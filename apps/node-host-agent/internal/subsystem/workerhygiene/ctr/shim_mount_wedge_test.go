@@ -80,6 +80,7 @@ func TestShimMountWedgeScenarios(t *testing.T) {
 		}
 
 		// Cycle 2: confirmed -> enters latch, runs umount -l, logs EBUSY.
+		e.Now = e.Now.Add(e.H.Cfg.Interval)
 		runMountinfoCycle(e, true)
 		if !e.H.State.Exists(latchdefs.LatchPodTeardownWedged) {
 			t.Fatal("expected LatchPodTeardownWedged after ConsecNeeded cycles")
@@ -285,6 +286,7 @@ func TestShimMountWedgeScenarios(t *testing.T) {
 
 		// Confirm wedge across 2 cycles so latch is entered.
 		runMountinfoCycle(e, true)
+		e.Now = e.Now.Add(e.H.Cfg.Interval)
 		runMountinfoCycle(e, true)
 		if !e.H.State.Exists(latchdefs.LatchPodTeardownWedged) {
 			t.Fatal("expected latch to be active")
@@ -601,14 +603,16 @@ func TestShimMountWedgeHostMntNSSafetyAndPerMountMarker(t *testing.T) {
 		writeMountinfo(t, e, []string{miLine(deadB)})
 		setupPinningProc(t, e, 42031, "containerd-shim", "S",
 			"0::/system.slice/k0sworker.service\n", "Uid:\t0\t0\t0\t0\n", deadB, "")
+		e.Now = e.Now.Add(e.H.Cfg.Interval)
 		runMountinfoCycle(e, true)
 		if e.SDRan("umount") || e.H.State.Exists(latchdefs.LatchPodTeardownWedged) {
 			t.Fatal("mount B inherited mount A's confirmation streak")
 		}
 
 		// Cycle 3: mount B still pinned -> now confirmed!
+		e.Now = e.Now.Add(e.H.Cfg.Interval)
 		runMountinfoCycle(e, true)
-		if !e.SDRan("umount -l "+deadB) || !e.H.State.Exists(latchdefs.LatchPodTeardownWedged) {
+		if !e.SDRan("umount -l -- "+deadB) || !e.H.State.Exists(latchdefs.LatchPodTeardownWedged) {
 			t.Fatalf("mount B not confirmed on cycle 2 of its own sighting; sd=%v", e.SDCmds)
 		}
 	})
@@ -745,7 +749,7 @@ func TestShimMountWedgeHostMntNSSafetyAndPerMountMarker(t *testing.T) {
 			deadMount, "")
 
 		runMountinfoCycle(e, true)
-		if !e.SDRan("umount -l "+deadMount) || !e.H.State.Exists(latchdefs.LatchPodTeardownWedged) {
+		if !e.SDRan("umount -l -- "+deadMount) || !e.H.State.Exists(latchdefs.LatchPodTeardownWedged) {
 			t.Fatalf("unrelated process fd EACCES poisoned shim wedge; sd=%v", e.SDCmds)
 		}
 		if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckMountinfo, "abort")); got != 0 {
@@ -773,6 +777,53 @@ func TestShimMountWedgeHostMntNSSafetyAndPerMountMarker(t *testing.T) {
 		runMountinfoCycle(e, true)
 		if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckMountinfo, "abort")); got != 1 {
 			t.Fatalf("abort=%v want 1 when containerd-shim fd returned EACCES", got)
+		}
+	})
+}
+
+func TestShimMountWedgeMinAgeConsecNeededAndJitter(t *testing.T) {
+	setupWedgedShim := func(t *testing.T, need int) *env {
+		t.Helper()
+		e := fixture(t)
+		e.H.Cfg.ConsecNeeded = need
+		e.H.Cfg.Interval = time.Hour
+		e.SDReply.Set("umount", "")
+		deadMount := filepath.Join(e.KubepodsDir, "dead-pod-age", "volumes", "kubernetes.io~empty-dir", "cache")
+		writeMountinfo(t, e, []string{miLine(deadMount)})
+		setupPinningProc(t, e, 41099, "containerd-shim", "S",
+			"0::/system.slice/k0sworker.service\n",
+			"Uid:\t0\t0\t0\t0\n",
+			deadMount, miLine(deadMount))
+		return e
+	}
+
+	t.Run("consec_needed_3_waits_full_2_intervals_before_confirm", func(t *testing.T) {
+		e := setupWedgedShim(t, 3)
+		// Cycle 1 (t=0): streak=1.
+		runMountinfoCycle(e, true)
+		// Cycle 2 (t=+1h): age 1h < minAge (2h - 15m = 1h45m) -> must NOT confirm yet!
+		e.Now = e.Now.Add(time.Hour)
+		runMountinfoCycle(e, true)
+		if e.SDRan("umount") || e.H.State.Exists(latchdefs.LatchPodTeardownWedged) {
+			t.Fatal("confirmed wedge prematurely after only 1h for ConsecNeeded=3")
+		}
+		// Cycle 3 (t=+2h): age 2h >= 1h45m -> confirms and remediates!
+		e.Now = e.Now.Add(time.Hour)
+		runMountinfoCycle(e, true)
+		if !e.SDRan("umount") || !e.H.State.Exists(latchdefs.LatchPodTeardownWedged) {
+			t.Fatal("expected wedge confirmation at t=+2h for ConsecNeeded=3")
+		}
+	})
+
+	t.Run("consec_needed_2_confirms_within_jitter_window", func(t *testing.T) {
+		e := setupWedgedShim(t, 2)
+		// Cycle 1 (t=0): streak=1.
+		runMountinfoCycle(e, true)
+		// Cycle 2 at t=+50m (within Interval - Interval/4 = 45m jitter allowance) -> confirms!
+		e.Now = e.Now.Add(50 * time.Minute)
+		runMountinfoCycle(e, true)
+		if !e.SDRan("umount") || !e.H.State.Exists(latchdefs.LatchPodTeardownWedged) {
+			t.Fatal("expected wedge confirmation with 10m timer jitter for ConsecNeeded=2")
 		}
 	})
 }

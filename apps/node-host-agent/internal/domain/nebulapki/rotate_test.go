@@ -349,3 +349,32 @@ node-01:
 		t.Fatalf("unexpected exporter metrics:\n%s", body)
 	}
 }
+
+func TestBuildDesiredSpecsUnsafeNetworksBitsTieBreakAndLabelEscape(t *testing.T) {
+	defaults := map[string]any{"interdc_marker_base": "172.29.0"}
+	nodes := map[string]any{
+		"n1": map[string]any{
+			"name":       "node_01",
+			"ip":         "147.93.159.10",
+			"nebula_key": b64Key32(1),
+			"relay":      []any{"10.0.0.0/24", "10.0.0.0/16", "10.0.0.0/8"},
+		},
+	}
+	specs, err := BuildDesiredSpecs(nodes, defaults)
+	if err != nil {
+		t.Fatalf("BuildDesiredSpecs: %v", err)
+	}
+	want := []string{"10.0.0.0/8", "10.0.0.0/16", "10.0.0.0/24", "147.93.159.10/32"}
+	if !slices.Equal(specs[0].UnsafeNetworks, want) {
+		t.Fatalf("UnsafeNetworks = %v, want %v", specs[0].UnsafeNetworks, want)
+	}
+
+	out := RenderRotateMetrics(map[string]string{
+		"ca_present":             "1",
+		"last_success_timestamp": "1700000000",
+		"node_not_after_json":    `{"bad\n\"node": 1700000100}`,
+	}, time.Unix(1700000000, 0).UTC())
+	if !strings.Contains(out, `nebula_cert_expiry_seconds{node="bad\n\"node"} 100`) {
+		t.Fatalf("RenderRotateMetrics did not escape newline/quote in label:\n%s", out)
+	}
+}

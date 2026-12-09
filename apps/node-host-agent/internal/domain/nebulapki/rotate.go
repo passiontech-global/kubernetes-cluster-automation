@@ -384,7 +384,10 @@ func BuildDesiredSpecs(nodes, defaults map[string]any) ([]DesiredNodeSpec, error
 			if ai.Is4() != aj.Is4() {
 				return ai.Is4()
 			}
-			return ai.Compare(aj) < 0
+			if cmp := ai.Compare(aj); cmp != 0 {
+				return cmp < 0
+			}
+			return unsafePrefixes[i].Bits() < unsafePrefixes[j].Bits()
 		})
 		unsafeStrs := make([]string, len(unsafePrefixes))
 		for i, pfx := range unsafePrefixes {

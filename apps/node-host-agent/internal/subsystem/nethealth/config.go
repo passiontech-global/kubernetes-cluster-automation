@@ -208,7 +208,8 @@ type Config struct {
 	// resolves the nebula dev's ifindex from — the netns the bound
 	// socket watches under hostNetwork (same convention as
 	// hostmetrics' SysClassNet; tests point it at a fixture).
-	sysClassNet string
+	sysClassNet          string
+	sysClassNetDefaulted bool
 	// rulesFn dumps pid's policy-routing rules through netlink —
 	// the Go-native replacement for the overlay-egress check's two
 	// `ip rule list` nsenter forks per cycle (netlinkx.Rules binds
@@ -425,6 +426,7 @@ func (c *Config) applyDefaults() {
 	}
 	if c.sysClassNet == "" {
 		c.sysClassNet = defaultSysClassNet
+		c.sysClassNetDefaulted = true
 	}
 	if c.routeSessionFn == nil &&
 		c.routesFn == nil && c.rulesFn == nil && c.linkIndexFn == nil &&

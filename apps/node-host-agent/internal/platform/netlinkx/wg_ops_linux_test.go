@@ -9,7 +9,10 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
+	"io"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -171,4 +174,49 @@ func TestParseWGDeviceMessages(t *testing.T) {
 			t.Fatal("expected error for empty iface")
 		}
 	})
+}
+
+func TestWGGenlSocketTimeoutAndNetNSQuarantine(t *testing.T) {
+	if wgNetlinkTimeout != 5*time.Second {
+		t.Fatalf("wgNetlinkTimeout = %v, want 5s", wgNetlinkTimeout)
+	}
+
+	// Verify newWGGetDeviceRequest binds the provided timed socket into req.Sockets.
+	sh := &nl.SocketHandle{Socket: &nl.NetlinkSocket{}}
+	req := newWGGetDeviceRequest(sh, 42, "cilium_wg0")
+	if req.Sockets[unix.NETLINK_GENERIC] != sh {
+		t.Fatalf("req.Sockets[NETLINK_GENERIC] = %v, want %v", req.Sockets[unix.NETLINK_GENERIC], sh)
+	}
+	if req.Type != 42 || req.Flags&(unix.NLM_F_REQUEST|unix.NLM_F_DUMP) != (unix.NLM_F_REQUEST|unix.NLM_F_DUMP) {
+		t.Fatalf("unexpected nlmsghdr: %+v", req.NlMsghdr)
+	}
+
+	// Timed handle/socket open closes on timeout setup failure and quarantines thread on netns restore failure.
+	var locks, unlocks, closedFds int
+	fh := &fakeNetfilterHandle{}
+	ops := netnsOps{
+		sameNetNS:  func(int) (bool, error) { return false, nil },
+		openSelf:   func() (io.Closer, int, error) { return fakeCloser{&closedFds}, 11, nil },
+		openTarget: func(int) (io.Closer, int, error) { return fakeCloser{&closedFds}, 22, nil },
+		setns: func(fd, _ int) error {
+			if fd == 11 {
+				return unix.EIO
+			}
+			return nil
+		},
+		lockThread:   func() { locks++ },
+		unlockThread: func() { unlocks++ },
+	}
+	if _, err := openTimedHandleInNS(42, ops, wgNetlinkTimeout, "generic", func() (netfilterHandleOps, error) {
+		return fh, nil
+	}); err == nil || !strings.Contains(err.Error(), "restore netns") || locks != 1 || unlocks != 0 || fh.closed != 1 {
+		t.Fatalf("genl handle restore fail: err=%v locks=%d unlocks=%d fh.closed=%d", err, locks, unlocks, fh.closed)
+	}
+
+	fsRecv := &fakeNetfilterSocket{recvErr: errors.New("recv timeout fail")}
+	if _, err := openTimedSocketInNS(1, netnsOps{sameNetNS: func(int) (bool, error) { return true, nil }}, wgNetlinkTimeout, "generic", func() (netfilterSocketOps, error) {
+		return fsRecv, nil
+	}); err == nil || fsRecv.closed != 1 {
+		t.Fatalf("genl socket timeout fail: err=%v closed=%d", err, fsRecv.closed)
+	}
 }

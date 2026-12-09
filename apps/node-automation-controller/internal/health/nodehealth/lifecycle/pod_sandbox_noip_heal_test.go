@@ -418,4 +418,59 @@ func TestPodSandboxNoIPAutoRemediation(t *testing.T) {
 			t.Fatalf("H8/H10 expected 0 deletions for cilium/kube-system/kmc/held-node pods, got %v", deleted)
 		}
 	})
+
+	t.Run("M14 excludes StatefulSet, DB-quorum, and hostPath terminating pods from grace-0 force-delete", func(t *testing.T) {
+		t.Cleanup(func() {
+			podTerminatingStuckGauge.Reset()
+			heal.ConfigureBudget(0, 0)
+		})
+		heal.ConfigureBudget(10, time.Minute)
+		delReq := base.Add(-10 * time.Minute)
+		futureTerm := metav1.NewTime(delReq.Add(604800 * time.Second))
+		stsOwner := &metav1.OwnerReference{
+			APIVersion: "apps/v1", Kind: "StatefulSet", Name: "cache", UID: "sts-cache", Controller: ptr.To(true),
+		}
+		rsOwner := &metav1.OwnerReference{
+			APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "app-rs", UID: "rs-app", Controller: ptr.To(true),
+		}
+
+		// 1) Volume-free StatefulSet pod stuck Terminating.
+		stsTerm := sandboxNoIPPod("apps", "cache-0", "u-sts-term", "worker-1", stsOwner, delReq)
+		stsTerm.DeletionTimestamp = &futureTerm
+		stsTerm.DeletionGracePeriodSeconds = ptr.To(int64(604800))
+
+		// 2) DB-quorum ReplicaSet pod without PVCs stuck Terminating.
+		dbTerm := sandboxNoIPPod("apps", "dragonfly-node-0", "u-db-term", "worker-1", rsOwner, delReq)
+		dbTerm.Labels = map[string]string{"app.kubernetes.io/name": "dragonfly"}
+		dbTerm.DeletionTimestamp = &futureTerm
+		dbTerm.DeletionGracePeriodSeconds = ptr.To(int64(604800))
+
+		// 3) ReplicaSet pod with hostPath volume stuck Terminating.
+		hpTerm := sandboxNoIPPod("apps", "collector-0", "u-hp-term", "worker-1", rsOwner, delReq)
+		hpTerm.DeletionTimestamp = &futureTerm
+		hpTerm.DeletionGracePeriodSeconds = ptr.To(int64(604800))
+		hpTerm.Spec.Volumes = []corev1.Volume{{
+			Name:         "varlog",
+			VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/var/log"}},
+		}}
+
+		cs := fake.NewSimpleClientset(sandboxReadyNode("worker-1"), stsTerm, dbTerm, hpTerm)
+		var deleted []string
+		cs.PrependReactor("delete", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			da := a.(ktesting.DeleteAction)
+			deleted = append(deleted, da.GetNamespace()+"/"+da.GetName())
+			return false, nil, nil
+		})
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewPodTerminatingSigkillGuard(p)
+		probetest.FreezeNow(p, base)
+
+		res := probetest.Drive(t, t.Context(), p, chk)
+		if res.Pass {
+			t.Fatal("expected failure finding for terminating PodSandboxNotReady pods")
+		}
+		if len(deleted) != 0 {
+			t.Fatalf("M14 expected 0 grace-0 deletions for StatefulSet/DB-quorum/hostPath pods, got %v", deleted)
+		}
+	})
 }

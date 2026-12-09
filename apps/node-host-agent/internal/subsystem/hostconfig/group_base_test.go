@@ -1079,3 +1079,117 @@ func TestGroupBaseCNIUnmanagedConverge(t *testing.T) {
 		}
 	})
 }
+
+func TestBaseSysctlRetriesFailedApplyAndHealsRuntimeDrift(t *testing.T) {
+	t.Run("retries_sysctl_system_when_initial_apply_failed", func(t *testing.T) {
+		r, sr, c := baseFixture(t, "")
+		sr.FailOn("sysctl --system", nil)
+		c.groupBase()
+		if got := len(sr.CallsMatching("sysctl --system")); got != 1 {
+			t.Fatalf("initial sysctl --system calls = %d, want 1", got)
+		}
+		if c.errs != 1 {
+			t.Fatalf("c.errs = %d, want 1 on initial sysctl failure", c.errs)
+		}
+
+		// Clear failure: cycle 2 has no file diffs, yet must retry sysctl --system.
+		sr.Clear("sysctl --system")
+		c2 := loadCyc(t, r, r.cfg.VarsDir, "node-b")
+		c2.groupBase()
+		if got := len(sr.CallsMatching("sysctl --system")); got != 2 {
+			t.Fatalf("sysctl --system was not retried after cycle-1 failure: calls=%d", got)
+		}
+		if c2.errs != 0 {
+			t.Fatalf("c2.errs = %d, want 0 after retry succeeded", c2.errs)
+		}
+
+		// Cycle 3 with marker stamped and no drift is an idempotent no-op.
+		c3 := loadCyc(t, r, r.cfg.VarsDir, "node-b")
+		c3.groupBase()
+		if got := len(sr.CallsMatching("sysctl --system")); got != 2 {
+			t.Fatalf("sysctl --system re-ran unnecessarily on converged cycle 3: calls=%d", got)
+		}
+	})
+
+	t.Run("heals_runtime_proc_sys_drift_and_normalizes_tabs", func(t *testing.T) {
+		r, sr, c := baseFixture(t, "")
+		// Linux /proc/sys/net/ipv4/ip_local_port_range prints tab-separated values.
+		hostWrite(t, r, "/proc/sys/net/ipv4/ip_local_port_range", "10240\t65535\n")
+		hostWrite(t, r, "/proc/sys/net/ipv4/conf/all/rp_filter", "0\n")
+		c.groupBase()
+		if got := len(sr.CallsMatching("sysctl --system")); got != 1 {
+			t.Fatalf("initial sysctl --system calls = %d, want 1", got)
+		}
+
+		// Tab-normalized ip_local_port_range must NOT trigger spurious drift re-apply.
+		c2 := loadCyc(t, r, r.cfg.VarsDir, "node-b")
+		c2.groupBase()
+		if got := len(sr.CallsMatching("sysctl --system")); got != 1 {
+			t.Fatalf("spurious sysctl --system on tab-separated ip_local_port_range: calls=%d", got)
+		}
+
+		// Simulate runtime drift on rp_filter (2 instead of 0) -> must re-apply.
+		hostWrite(t, r, "/proc/sys/net/ipv4/conf/all/rp_filter", "2\n")
+		c3 := loadCyc(t, r, r.cfg.VarsDir, "node-b")
+		c3.groupBase()
+		if got := len(sr.CallsMatching("sysctl --system")); got != 2 {
+			t.Fatalf("expected sysctl --system to heal runtime rp_filter drift: calls=%d", got)
+		}
+	})
+
+	t.Run("write_failure_does_not_stamp_applied_hash_and_retries", func(t *testing.T) {
+		r, sr, c := baseFixture(t, "")
+		// Block writing 99-k8s-network-tuning.conf by placing a directory there.
+		blocker := filepath.Join(r.cfg.HostRoot, "etc/sysctl.d/99-k8s-network-tuning.conf")
+		if err := os.MkdirAll(blocker, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		c.groupBase()
+		if c.errs == 0 {
+			t.Fatal("expected cycle error when writeManaged fails")
+		}
+		if got := len(sr.CallsMatching("sysctl --system")); got != 1 {
+			t.Fatalf("initial sysctl --system calls = %d, want 1", got)
+		}
+
+		// Remove blocker: even though sysctl --system succeeded in cycle 1,
+		// writeOK=false prevented stamping sysctlApplyStateKey so cycle 2 writes and applies.
+		if err := os.Remove(blocker); err != nil {
+			t.Fatal(err)
+		}
+		c2 := loadCyc(t, r, r.cfg.VarsDir, "node-b")
+		c2.groupBase()
+		if c2.errs != 0 {
+			t.Fatalf("c2.errs = %d, want 0 after blocker cleared", c2.errs)
+		}
+		if got := len(sr.CallsMatching("sysctl --system")); got != 2 {
+			t.Fatalf("expected sysctl --system retry after write recovery, calls=%d", got)
+		}
+	})
+
+	t.Run("effective_sysctl_pairs_uses_lexicographical_last_file_wins_and_strips_dash", func(t *testing.T) {
+		eff := effectiveSysctlPairs([]sysctlFileSpec{
+			{
+				path:  "/etc/sysctl.d/99-tcp-keepalive.conf",
+				pairs: [][2]string{{"-net.ipv4.tcp_keepalive_time", "600"}},
+			},
+			{
+				path:  "/etc/sysctl.d/99-interdc-bbr.conf",
+				pairs: [][2]string{{"net.ipv4.tcp_keepalive_time", "1200"}, {"net.core.default_qdisc", "fq"}},
+			},
+		})
+		// 99-tcp-keepalive.conf sorts AFTER 99-interdc-bbr.conf -> 600 wins, leading '-' stripped.
+		want := map[string]string{
+			"net.ipv4.tcp_keepalive_time": "600",
+			"net.core.default_qdisc":      "fq",
+		}
+		if len(eff) != len(want) {
+			t.Fatalf("len(eff) = %d, want %d: %+v", len(eff), len(want), eff)
+		}
+		for _, kv := range eff {
+			if want[kv[0]] != kv[1] {
+				t.Fatalf("eff[%q] = %q, want %q", kv[0], kv[1], want[kv[0]])
+			}
+		}
+	})
+}

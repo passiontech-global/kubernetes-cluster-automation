@@ -297,3 +297,85 @@ func TestDaemonFDPressureFiltersSpoofedKubepodsNonRootAndRestrictsCiliumAgent(t 
 		t.Fatalf("expected cilium-agent in log, got:\n%s", logs)
 	}
 }
+
+func TestDaemonFDPressureRehydratesLatchAcrossAgentRestart(t *testing.T) {
+	e := fixture(t)
+	seedProcDaemonFDs(t, e.ProcDir, 606, "kubelet", nil, 100, makeTargets(90, "socket:[1]"))
+
+	chk1 := wdepstest.Check[*runtime.DaemonFDPressureCheck](e.H, wdeps.CheckDaemonFDPressure)
+	ce := &wdeps.CycleEnv{
+		WorkerActive: true,
+		PidsOnce:     func() []int { return []int{606} },
+		PidsOK:       func() bool { return true },
+	}
+	for range 3 {
+		chk1.Run(context.Background(), ce)
+	}
+	if !e.H.State.Exists(latchdefs.LatchDaemonFDPressure) {
+		t.Fatal("expected initial latch set")
+	}
+
+	// Simulate process restart with fresh DaemonFDPressureCheck instance (fdLatched=false in memory,
+	// latch marker still on disk) while daemon recovers into hysteresis band 80% (< 0.85, >= 0.75):
+	// rehydrated fdLatched must KEEP the latch held rather than prematurely clearing it!
+	_ = os.RemoveAll(filepath.Join(e.ProcDir, "606", "fd"))
+	seedProcDaemonFDs(t, e.ProcDir, 606, "kubelet", nil, 100, makeTargets(80, "socket:[1]"))
+	chk2 := runtime.NewDaemonFDPressure(e.H.Deps)
+	chk2.Run(context.Background(), ce)
+	if !e.H.State.Exists(latchdefs.LatchDaemonFDPressure) {
+		t.Fatal("expected rehydrated fdLatched to keep state-daemon-fd-pressure held in [0.75, 0.85) hysteresis band")
+	}
+
+	// Below ClearRatio (< 0.75): clears cleanly.
+	_ = os.RemoveAll(filepath.Join(e.ProcDir, "606", "fd"))
+	seedProcDaemonFDs(t, e.ProcDir, 606, "kubelet", nil, 100, makeTargets(70, "socket:[1]"))
+	chk2.Run(context.Background(), ce)
+	if e.H.State.Exists(latchdefs.LatchDaemonFDPressure) {
+		t.Fatal("expected state-daemon-fd-pressure to clear below 0.75 ClearRatio")
+	}
+}
+
+func TestDaemonFDPressureMetaDBLatchDoesNotContaminateFDHysteresis(t *testing.T) {
+	e := fixture(t)
+	chk := wdepstest.Check[*runtime.DaemonFDPressureCheck](e.H, wdeps.CheckDaemonFDPressure)
+	now := time.Unix(1_700_000_000, 0)
+	e.H.Cfg.Seams.Host.Clock.Set(func() time.Time { return now })
+	e.H.Cfg.Runtime.ContainerdMetaDBCeilingBytes = 1024
+	e.H.Cfg.Runtime.ContainerdMetaDBLatencyFloor = 500 * time.Millisecond
+
+	metaPath := filepath.Join(e.H.Cfg.K0sDataDir, "containerd/io.containerd.metadata.v1.bolt/meta.db")
+	if err := os.MkdirAll(filepath.Dir(metaPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(metaPath, make([]byte, 2048), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Seed kubelet at 80% FDs (in [0.75, 0.85) band, never reached >= 0.85).
+	seedProcDaemonFDs(t, e.ProcDir, 707, "kubelet", nil, 100, makeTargets(80, "socket:[1]"))
+	ce := &wdeps.CycleEnv{
+		WorkerActive: true,
+		PidsOnce:     func() []int { return []int{707} },
+		PidsOK:       func() bool { return true },
+	}
+
+	// Trigger meta.db-only latch after 15m sustained elevated latency.
+	e.H.CtrMetaProbeLatencySec = 0.75
+	chk.Run(context.Background(), ce)
+	now = now.Add(16 * time.Minute)
+	chk.Run(context.Background(), ce)
+	if !e.H.State.Exists(latchdefs.LatchDaemonFDPressure) {
+		t.Fatal("expected meta.db latch after 15m")
+	}
+
+	// Run subsequent ticks while metaLatched holds LatchDaemonFDPressure and FDs stay at 80%:
+	// c.fdLatched MUST remain false.
+	chk.Run(context.Background(), ce)
+	chk.Run(context.Background(), ce)
+
+	// Recover meta.db latency while FDs remain at 80%: latch MUST clear cleanly!
+	e.H.CtrMetaProbeLatencySec = 0.05
+	chk.Run(context.Background(), ce)
+	if e.H.State.Exists(latchdefs.LatchDaemonFDPressure) {
+		t.Fatal("meta.db-only LatchDaemonFDPressure cross-contaminated fdLatched at 80% FDs")
+	}
+}

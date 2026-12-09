@@ -4,40 +4,34 @@
 package hostconfig
 
 import (
-	"context"
 	"crypto/sha256"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
-
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 )
-
-// directFailRunner delegates to FakeRunner, failing direct `name` invocations
-// matching failName without failing `sh -c` scripts that embed the same text.
-type directFailRunner struct {
-	*testutil.FakeRunner
-	failName string
-}
-
-func (d *directFailRunner) Run(ctx context.Context, name string, args ...string) (string, error) {
-	if name == d.failName {
-		_, _ = d.FakeRunner.Run(ctx, name, args...)
-		return "", fmt.Errorf("scripted %s failure", name)
-	}
-	return d.FakeRunner.Run(ctx, name, args...)
-}
 
 // ---------- hub-metrics-fw ----------
 
-func TestHubMetricsFWRenders(t *testing.T) {
+func TestHubMetricsFWRendersDualStackInetAndPreservesLoopback(t *testing.T) {
 	vars := writeVarsDir(t, "hub_metrics_extra_ports: [2380, 2381]\n")
-	sr := &directFailRunner{FakeRunner: newScripted(nil, nil), failName: "iptables"}
+	patchVarsFile(t, vars, "interdc_nodes.yaml", `node-a:
+  name: a
+  ip: 10.0.1.10
+  ip6: fd00:10::10
+  site: s1
+  hub: true
+node-b:
+  name: b
+  ip: 10.0.2.20
+  ip6: fd00:10::20
+  site: s2
+`)
+	sr := newScripted(nil, nil)
 	r, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
 		VarsDir: vars, NebulaCertsDir: t.TempDir(), Standalone: true, Runner: sr}, nil)
 	if err != nil {
@@ -53,28 +47,33 @@ func TestHubMetricsFWRenders(t *testing.T) {
 	if !strings.Contains(di, "--collector.textfile.directory=/var/lib/node-exporter/textfile") {
 		t.Fatalf("bad textfile drop-in:\n%s", di)
 	}
-	calls := sr.CallsMatching("iptables-restore -w 5 --noflush")
-	if len(calls) == 0 {
-		t.Fatal("HUBMETRICS atomic iptables-restore not run")
-	}
-	script := calls[len(calls)-1]
-	if strings.Contains(script, "iptables -w 5 -F HUBMETRICS") {
-		t.Fatalf("HUBMETRICS script must not flush chain in an open window:\n%s", script)
-	}
+	nft := hostRead(t, r, "/etc/hubmetrics-guard.nft")
 	for _, want := range []string{
-		":HUBMETRICS - [0:0]",
-		"-A HUBMETRICS -p tcp -s 10.0.1.10 --dport 9100 -j ACCEPT",
-		"-A HUBMETRICS -p tcp -s 10.0.2.20 --dport 9100 -j ACCEPT",
-		"-A HUBMETRICS -p tcp -s 172.29.0.0/24 --dport 9100 -j ACCEPT",
-		"-A HUBMETRICS -p tcp --dport 9100 -j DROP",
-		"-A HUBMETRICS -p tcp --dport 9115 -j DROP",
-		"-A HUBMETRICS -p tcp --dport 2380 -j DROP",
-		"-A HUBMETRICS -p tcp --dport 2381 -j DROP",
-		"iptables -w 5 -I INPUT 1 -p tcp --dport 2380 -j HUBMETRICS",
+		"destroy table ip6 hubmetrics_guard",
+		"destroy table inet hubmetrics_guard",
+		"table inet hubmetrics_guard {",
+		`iifname "lo" accept`,
+		"ip saddr { 10.0.1.10, 10.0.2.20, 172.29.0.0/24 } tcp dport { 9100, 9115, 2380, 2381 } accept",
+		"ip6 saddr { fd00:10::10, fd00:10::20 } tcp dport { 9100, 9115, 2380, 2381 } accept",
+		"tcp dport { 9100, 9115, 2380, 2381 } drop",
 	} {
-		if !strings.Contains(script, want) {
-			t.Fatalf("HUBMETRICS script missing %q:\n%s", want, script)
+		if !strings.Contains(nft, want) {
+			t.Fatalf("hubmetrics-guard.nft missing %q:\n%s", want, nft)
 		}
+	}
+	// iifname "lo" accept MUST precede allow and drop rules.
+	loIdx := strings.Index(nft, `iifname "lo" accept`)
+	v4Idx := strings.Index(nft, "ip saddr {")
+	v6Idx := strings.Index(nft, "ip6 saddr {")
+	dropIdx := strings.Index(nft, "tcp dport { 9100, 9115, 2380, 2381 } drop")
+	if !(loIdx > 0 && loIdx < v4Idx && v4Idx < v6Idx && v6Idx < dropIdx) {
+		t.Fatalf("unexpected rule ordering in hubmetrics-guard.nft:\n%s", nft)
+	}
+	if len(sr.CallsMatching("nft -c -f /etc/hubmetrics-guard.nft.candidate")) != 1 {
+		t.Fatalf("expected nft -c validation of candidate, calls=%v", sr.Calls())
+	}
+	if len(sr.CallsMatching("systemctl restart hubmetrics-guard.service")) != 1 {
+		t.Fatalf("expected hubmetrics-guard.service restart on initial deploy, calls=%v", sr.Calls())
 	}
 	if len(sr.CallsMatching("systemctl enable prometheus-node-exporter.service")) == 0 ||
 		len(sr.CallsMatching("systemctl start prometheus-node-exporter.service")) == 0 {
@@ -232,9 +231,9 @@ func TestHubMetricsFWSkipsContainer(t *testing.T) {
 	}
 }
 
-// TestHubMetricsScriptRefusesBadIP — a mesh node ip with shell
-// metachars empties the whole HUBMETRICS rebuild (fail closed).
-func TestHubMetricsScriptRefusesBadIP(t *testing.T) {
+// TestHubMetricsNFTRefusesBadIP — a mesh node ip with shell/nft
+// metachars empties the whole ruleset (fail closed).
+func TestHubMetricsNFTRefusesBadIP(t *testing.T) {
 	vars := writeVarsDir(t, "")
 	if err := os.WriteFile(filepath.Join(vars, "interdc_nodes.yaml"), []byte(`node-a:
   name: a
@@ -251,8 +250,8 @@ func TestHubMetricsScriptRefusesBadIP(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := loadCyc(t, r, vars, "node-a")
-	if s := c.hubMetricsScript(); s != "" {
-		t.Fatalf("script rendered with injected ip:\n%s", s)
+	if s := c.hubMetricsNFT(); s != "" {
+		t.Fatalf("ruleset rendered with injected ip:\n%s", s)
 	}
 	if c.errs == 0 {
 		t.Fatal("injected node ip not counted")
@@ -311,131 +310,241 @@ node-c: gateway-vm
 		t.Fatal(err)
 	}
 	c := loadCyc(t, r, vars, "hub-vm")
-	script := c.hubMetricsScript()
-	if script == "" {
-		t.Fatal("hub metrics script skipped although the vars are safe")
+	nft := c.hubMetricsNFT()
+	if nft == "" {
+		t.Fatal("hub metrics nft ruleset skipped although the vars are safe")
 	}
-	for _, want := range []string{"10.0.1.10", "10.0.2.20", "172.29.0.0/24"} {
-		if !strings.Contains(script, want) {
-			t.Fatalf("whitelist script missing %q:\n%s", want, script)
+	for _, want := range []string{"10.0.1.10", "10.0.2.20", "172.29.0.0/24", `iifname "lo" accept`} {
+		if !strings.Contains(nft, want) {
+			t.Fatalf("whitelist nft missing %q:\n%s", want, nft)
 		}
 	}
-	if strings.Contains(script, "gateway-vm") {
-		t.Fatal("scalar registry entry leaked into the script")
+	if strings.Contains(nft, "gateway-vm") {
+		t.Fatal("scalar registry entry leaked into the nft ruleset")
 	}
 	if c.errs != 0 {
 		t.Fatalf("scalar node counted errors: %d", c.errs)
 	}
 }
 
-func TestHubMetricsFWNoOpWhenRulesMatch(t *testing.T) {
-	vars := writeVarsDir(t, "")
-	sr := newScripted(map[string]string{
-		"iptables -w 5 -S HUBMETRICS": "-N HUBMETRICS\n" +
-			"-A HUBMETRICS -s 10.0.1.10/32 -p tcp -m tcp --dport 9100 -j ACCEPT\n" +
-			"-A HUBMETRICS -s 10.0.2.20/32 -p tcp -m tcp --dport 9100 -j ACCEPT\n" +
-			"-A HUBMETRICS -s 10.0.1.30/32 -p tcp -m tcp --dport 9100 -j ACCEPT\n" +
-			"-A HUBMETRICS -s 172.29.0.0/24 -p tcp -m tcp --dport 9100 -j ACCEPT\n" +
-			"-A HUBMETRICS -p tcp -m tcp --dport 9100 -j DROP\n" +
-			"-A HUBMETRICS -s 10.0.1.10/32 -p tcp -m tcp --dport 9115 -j ACCEPT\n" +
-			"-A HUBMETRICS -s 10.0.2.20/32 -p tcp -m tcp --dport 9115 -j ACCEPT\n" +
-			"-A HUBMETRICS -s 10.0.1.30/32 -p tcp -m tcp --dport 9115 -j ACCEPT\n" +
-			"-A HUBMETRICS -s 172.29.0.0/24 -p tcp -m tcp --dport 9115 -j ACCEPT\n" +
-			"-A HUBMETRICS -p tcp -m tcp --dport 9115 -j DROP\n",
-		"iptables -w 5 -S INPUT": "-P INPUT ACCEPT\n" +
-			"-A INPUT -p tcp -m tcp --dport 9100 -j HUBMETRICS\n" +
-			"-A INPUT -p tcp -m tcp --dport 9115 -j HUBMETRICS\n",
-	}, nil)
-	r, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
-		VarsDir: vars, NebulaCertsDir: t.TempDir(), Standalone: true, Runner: sr}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c := loadCyc(t, r, vars, "node-a")
-	c.groupHubMetricsFW()
-	if got := sr.CallsMatching("iptables-restore"); len(got) > 0 {
-		t.Fatalf("iptables-restore ran despite matching rules: %v", got)
-	}
-	if got := sr.CallsMatching("netfilter-persistent"); len(got) > 0 {
-		t.Fatalf("netfilter-persistent save ran without changes: %v", got)
-	}
-	if got := sr.CallsMatching("iptables -w 5 -S INPUT"); len(got) != 1 {
-		t.Fatalf("iptables -w 5 -S INPUT calls = %d, want 1", len(got))
-	}
-	if got := sr.CallsMatching("-C INPUT"); len(got) != 0 {
-		t.Fatalf("legacy per-port -C INPUT probe still ran: %v", got)
-	}
-	if hubMetricsInputHooksMatch("-A INPUT -s 1.2.3.4/32 -p tcp --dport 9100 -j HUBMETRICS\n", []string{"9100"}) {
-		t.Fatal("scoped -s rule must not match global INPUT hook")
-	}
-	if hubMetricsInputHooksMatch("-A INPUT -p tcp --dport 9100 -j HUBMETRICS\n", []string{"9100", "9115"}) {
-		t.Fatal("missing port 9115 must not match")
-	}
-}
-
-func TestHubMetricsFWChainingAndErrorReporting(t *testing.T) {
-	t.Run("chains_commands_with_and_and_short_circuits_on_iptables_restore_failure", func(t *testing.T) {
-		vars := writeVarsDir(t, "")
-		sr := newScripted(nil, nil)
+func TestHubMetricsFWIdempotentStalePortPruneAndLegacyCleanup(t *testing.T) {
+	t.Run("idempotent_reconverge_skips_nft_restart", func(t *testing.T) {
+		vars := writeVarsDir(t, "hub_metrics_extra_ports: [2380]\n")
+		sr := newScripted(map[string]string{
+			"systemctl is-active hubmetrics-guard.service": "active\n",
+		}, nil)
 		r, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
 			VarsDir: vars, NebulaCertsDir: t.TempDir(), Standalone: true, Runner: sr}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		c := loadCyc(t, r, vars, "node-a")
-		script := c.hubMetricsScript()
-		for _, want := range []string{
-			"iptables-restore -w 5 --noflush <<'EOF' &&",
-			"|| iptables -w 5 -I INPUT 1 -p tcp --dport 9100 -j HUBMETRICS; } &&",
-			"{ command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save || true; }",
-		} {
-			if !strings.Contains(script, want) {
-				t.Fatalf("rendered script missing %q:\n%s", want, script)
-			}
+		loadCyc(t, r, vars, "node-a").convergeHubMetricsFW()
+		if n := len(sr.CallsMatching("nft -c -f")); n != 1 {
+			t.Fatalf("initial nft -c calls = %d, want 1", n)
+		}
+		if n := len(sr.CallsMatching("systemctl restart hubmetrics-guard.service")); n != 1 {
+			t.Fatalf("initial restart calls = %d, want 1", n)
 		}
 
-		// Execute the rendered script under sh with stubbed binaries to prove
-		// iptables-restore failure aborts hooks + netfilter-persistent save and exits non-zero.
-		binDir := t.TempDir()
-		logFile := filepath.Join(binDir, "invocations.log")
-		if err := os.WriteFile(filepath.Join(binDir, "iptables-restore"), []byte("#!/bin/sh\necho restore >>"+logFile+"\nexit 1\n"), 0o755); err != nil {
-			t.Fatal(err)
+		// Second converge with identical vars must NOT re-validate or restart.
+		loadCyc(t, r, vars, "node-a").convergeHubMetricsFW()
+		if n := len(sr.CallsMatching("nft -c -f")); n != 1 {
+			t.Fatalf("idempotent cycle re-ran nft -c: %d", n)
 		}
-		if err := os.WriteFile(filepath.Join(binDir, "iptables"), []byte("#!/bin/sh\necho iptables >>"+logFile+"\nexit 0\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(binDir, "netfilter-persistent"), []byte("#!/bin/sh\necho save >>"+logFile+"\nexit 0\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		cmd := exec.CommandContext(context.Background(), "sh", "-c", script)
-		cmd.Env = []string{"PATH=" + binDir + ":" + os.Getenv("PATH")}
-		if runErr := cmd.Run(); runErr == nil {
-			t.Fatal("expected sh script to fail when iptables-restore exits 1")
-		}
-		ran, _ := os.ReadFile(logFile)
-		if strings.Contains(string(ran), "iptables") || strings.Contains(string(ran), "save") {
-			t.Fatalf("subsequent commands ran after iptables-restore failed:\n%s", ran)
+		if n := len(sr.CallsMatching("systemctl restart hubmetrics-guard.service")); n != 1 {
+			t.Fatalf("idempotent cycle restarted hubmetrics-guard.service: %d", n)
 		}
 	})
 
-	t.Run("convergeHubMetricsFW_records_error_when_apply_script_fails", func(t *testing.T) {
+	t.Run("prunes_stale_ports_from_nft_and_legacy_iptables_and_v6_unit", func(t *testing.T) {
+		vars := writeVarsDir(t, "hub_metrics_extra_ports: [2380, 2381]\n")
+		hr := t.TempDir()
+		// Seed legacy hubmetrics-v6-guard unit + ruleset AND legacy iptables INPUT jumps/chain.
+		sr := newScripted(map[string]string{
+			"iptables -w 5 -S INPUT": "-P INPUT ACCEPT\n" +
+				"-A INPUT -p tcp -m tcp --dport 9100 -j HUBMETRICS\n" +
+				"-A INPUT -p tcp -m tcp --dport 9115 -j HUBMETRICS\n" +
+				"-A INPUT -p tcp -m tcp --dport 2380 -j HUBMETRICS\n" +
+				"-A INPUT -s 10.0.0.1/32 -p tcp -m tcp --dport 22 -j ACCEPT\n",
+			"iptables -w 5 -S HUBMETRICS": "-N HUBMETRICS\n" +
+				"-A HUBMETRICS -s 10.0.1.10/32 -p tcp -m tcp --dport 9100 -j ACCEPT\n" +
+				"-A HUBMETRICS -p tcp -m tcp --dport 9100 -j DROP\n",
+		}, nil)
+		r, err := New(Config{NodeName: "node-a", HostRoot: hr,
+			VarsDir: vars, NebulaCertsDir: t.TempDir(), Standalone: true, Runner: sr}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hostWrite(t, r, "/etc/hubmetrics-v6-guard.nft", "table ip6 hubmetrics_guard {}\n")
+		hostWrite(t, r, "/etc/systemd/system/hubmetrics-v6-guard.service", "[Service]\n")
+
+		loadCyc(t, r, vars, "node-a").convergeHubMetricsFW()
+
+		// Legacy iptables jumps (including stale 2380) and HUBMETRICS chain must be pruned,
+		// without touching the unrelated port 22 rule.
+		for _, wantDel := range []string{
+			"iptables -w 5 -D INPUT -p tcp -m tcp --dport 9100 -j HUBMETRICS",
+			"iptables -w 5 -D INPUT -p tcp -m tcp --dport 9115 -j HUBMETRICS",
+			"iptables -w 5 -D INPUT -p tcp -m tcp --dport 2380 -j HUBMETRICS",
+			"iptables -w 5 -F HUBMETRICS",
+			"iptables -w 5 -X HUBMETRICS",
+			"systemctl disable --now hubmetrics-v6-guard.service",
+		} {
+			if len(sr.CallsMatching(wantDel)) != 1 {
+				t.Fatalf("missing legacy cleanup %q in calls=%v", wantDel, sr.Calls())
+			}
+		}
+		if len(sr.CallsMatching("--dport 22")) != 0 {
+			t.Fatalf("touched unrelated INPUT rule: %v", sr.Calls())
+		}
+		if hostExists(r, "/etc/hubmetrics-v6-guard.nft") || hostExists(r, "/etc/systemd/system/hubmetrics-v6-guard.service") {
+			t.Fatal("legacy hubmetrics-v6-guard files were not removed")
+		}
+
+		// Now remove port 2380 from hub_metrics_extra_ports and re-converge -> 2380 pruned from table inet.
+		if err := os.WriteFile(filepath.Join(vars, "cluster.yaml"), []byte("hub_metrics_extra_ports: [2381]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		loadCyc(t, r, vars, "node-a").convergeHubMetricsFW()
+		nft := hostRead(t, r, "/etc/hubmetrics-guard.nft")
+		if strings.Contains(nft, "2380") {
+			t.Fatalf("stale port 2380 not pruned from hubmetrics-guard.nft:\n%s", nft)
+		}
+		if !strings.Contains(nft, "tcp dport { 9100, 9115, 2381 } drop") ||
+			!strings.Contains(nft, `iifname "lo" accept`) {
+			t.Fatalf("updated hubmetrics-guard.nft missing pruned port set or lo accept:\n%s", nft)
+		}
+		if n := len(sr.CallsMatching("systemctl restart hubmetrics-guard.service")); n != 2 {
+			t.Fatalf("expected restart after stale port prune, calls=%d", n)
+		}
+	})
+
+	t.Run("nft_check_failure_counts_error_without_promoting_or_tearing_down_legacy", func(t *testing.T) {
 		vars := writeVarsDir(t, "")
-		sr := newScripted(nil, nil)
-		sr.FailOn("iptables-restore -w 5 --noflush", nil)
+		sr := newScripted(map[string]string{
+			"iptables -w 5 -S INPUT":      "-P INPUT ACCEPT\n-A INPUT -p tcp -m tcp --dport 9100 -j HUBMETRICS\n",
+			"iptables -w 5 -S HUBMETRICS": "-N HUBMETRICS\n-A HUBMETRICS -p tcp -m tcp --dport 9100 -j DROP\n",
+		}, nil)
+		sr.FailOn("nft -c -f /etc/hubmetrics-guard.nft.candidate", nil)
 		r, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
 			VarsDir: vars, NebulaCertsDir: t.TempDir(), Standalone: true, Runner: sr}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
+		hostWrite(t, r, "/etc/hubmetrics-v6-guard.nft", "table ip6 hubmetrics_guard {}\n")
+		hostWrite(t, r, "/etc/systemd/system/hubmetrics-v6-guard.service", "[Service]\n")
+
 		c := loadCyc(t, r, vars, "node-a")
 		c.convergeHubMetricsFW()
 		if c.errs != 1 {
-			t.Fatalf("c.errs = %d, want 1 when sh apply script fails", c.errs)
+			t.Fatalf("c.errs = %d, want 1 on nft -c failure", c.errs)
+		}
+		if hostExists(r, "/etc/hubmetrics-guard.nft") {
+			t.Fatal("invalid candidate was promoted despite nft -c failure")
+		}
+		// Legacy firewall MUST stay intact when nft -c fails.
+		if !hostExists(r, "/etc/hubmetrics-v6-guard.nft") || !hostExists(r, "/etc/systemd/system/hubmetrics-v6-guard.service") {
+			t.Fatal("legacy v6 firewall removed despite nft -c failure")
+		}
+		if len(sr.CallsMatching("iptables -w 5 -D")) != 0 || len(sr.CallsMatching("iptables -w 5 -F")) != 0 || len(sr.CallsMatching("systemctl disable")) != 0 {
+			t.Fatalf("legacy firewall torn down despite nft -c failure: %v", sr.Calls())
 		}
 	})
 
-	t.Run("converges_ipv6_nft_hubmetrics_guard", func(t *testing.T) {
-		vars := writeVarsDir(t, "hub_metrics_extra_ports: [2380]\n")
+	t.Run("systemctl_restart_failure_preserves_legacy_firewall", func(t *testing.T) {
+		vars := writeVarsDir(t, "")
+		sr := newScripted(map[string]string{
+			"iptables -w 5 -S INPUT":      "-P INPUT ACCEPT\n-A INPUT -p tcp -m tcp --dport 9100 -j HUBMETRICS\n",
+			"iptables -w 5 -S HUBMETRICS": "-N HUBMETRICS\n-A HUBMETRICS -p tcp -m tcp --dport 9100 -j DROP\n",
+		}, nil)
+		sr.FailOn("systemctl restart hubmetrics-guard.service", nil)
+		r, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
+			VarsDir: vars, NebulaCertsDir: t.TempDir(), Standalone: true, Runner: sr}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hostWrite(t, r, "/etc/hubmetrics-v6-guard.nft", "table ip6 hubmetrics_guard {}\n")
+		hostWrite(t, r, "/etc/systemd/system/hubmetrics-v6-guard.service", "[Service]\n")
+
+		c := loadCyc(t, r, vars, "node-a")
+		c.convergeHubMetricsFW()
+		if c.errs == 0 {
+			t.Fatal("expected cycle error when hubmetrics-guard.service restart fails")
+		}
+		if !hostExists(r, "/etc/hubmetrics-v6-guard.nft") || !hostExists(r, "/etc/systemd/system/hubmetrics-v6-guard.service") {
+			t.Fatal("legacy v6 firewall removed despite systemctl restart failure")
+		}
+		if len(sr.CallsMatching("iptables -w 5 -D")) != 0 || len(sr.CallsMatching("iptables -w 5 -F")) != 0 || len(sr.CallsMatching("systemctl disable")) != 0 {
+			t.Fatalf("legacy iptables/v6 unit torn down despite systemctl restart failure: %v", sr.Calls())
+		}
+	})
+
+	t.Run("collapses_overlapping_cidrs_and_single_ip_duplicates_for_nft", func(t *testing.T) {
+		vars := writeVarsDir(t, "")
+		patchVarsFile(t, vars, "interdc_nodes.yaml", `node-in-marker:
+  name: in-marker
+  ip: 172.29.0.10
+  ip6: fd00:10::10
+  site: s1
+node-dup-bare:
+  name: dup-bare
+  ip: 10.0.1.10
+  ip6: fd00:10::10/128
+  site: s1
+node-dup-cidr:
+  name: dup-cidr
+  ip: 10.0.1.10/32
+  ip6: fd00:10::/64
+  site: s1
+node-supernet:
+  name: supernet
+  ip: 10.0.0.0/16
+  site: s2
+node-subnet:
+  name: subnet
+  ip: 10.0.2.0/24
+  site: s2
+`)
+		sr := newScripted(nil, nil)
+		r, err := New(Config{NodeName: "node-in-marker", HostRoot: t.TempDir(),
+			VarsDir: vars, NebulaCertsDir: t.TempDir(), Standalone: true, Runner: sr}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := loadCyc(t, r, vars, "node-in-marker")
+		nft := c.hubMetricsNFT()
+		if c.errs != 0 {
+			t.Fatalf("c.errs = %d, want 0", c.errs)
+		}
+		if !strings.Contains(nft, "ip saddr { 10.0.0.0/16, 172.29.0.0/24 } tcp dport { 9100, 9115 } accept") {
+			t.Fatalf("overlapping v4 CIDRs/marker IP not collapsed cleanly:\n%s", nft)
+		}
+		if !strings.Contains(nft, "ip6 saddr { fd00:10::/64 } tcp dport { 9100, 9115 } accept") {
+			t.Fatalf("overlapping v6 CIDRs/single-IP duplicate not collapsed cleanly:\n%s", nft)
+		}
+	})
+
+	t.Run("preserves_ipv4_mapped_ipv6_and_zoned_ipv6_without_invalid_prefix", func(t *testing.T) {
+		got := collapseNFTPrefixes([]string{"::ffff:10.0.0.1", "::ffff:10.0.0.0/104", "fe80::1%eth0"})
+		want := []string{"::ffff:10.0.0.0/104", "fe80::1"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("collapseNFTPrefixes() = %v, want %v", got, want)
+		}
+		if single := collapseNFTPrefixes([]string{"::ffff:10.0.0.1"}); !slices.Equal(single, []string{"::ffff:10.0.0.1"}) {
+			t.Fatalf("collapseNFTPrefixes(single v4-mapped v6) = %v, want [::ffff:10.0.0.1]", single)
+		}
+
+		vars := writeVarsDir(t, "")
+		patchVarsFile(t, vars, "interdc_nodes.yaml", `node-a:
+  name: a
+  ip: 10.0.1.10
+  ip6: "::ffff:10.0.0.0/104"
+  site: s1
+node-b:
+  name: b
+  ip6: "::ffff:10.0.0.1"
+  site: s2
+`)
 		sr := newScripted(nil, nil)
 		r, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
 			VarsDir: vars, NebulaCertsDir: t.TempDir(), Standalone: true, Runner: sr}, nil)
@@ -443,16 +552,15 @@ func TestHubMetricsFWChainingAndErrorReporting(t *testing.T) {
 			t.Fatal(err)
 		}
 		c := loadCyc(t, r, vars, "node-a")
-		c.convergeHubMetricsFW()
-		nft := hostRead(t, r, "/etc/hubmetrics-v6-guard.nft")
-		for _, want := range []string{
-			"table ip6 hubmetrics_guard",
-			`iifname "lo" accept`,
-			"tcp dport { 9100, 9115, 2380 } drop",
-		} {
-			if !strings.Contains(nft, want) {
-				t.Fatalf("hubmetrics-v6-guard.nft missing %q:\n%s", want, nft)
-			}
+		nft := c.hubMetricsNFT()
+		if c.errs != 0 {
+			t.Fatalf("c.errs = %d, want 0", c.errs)
+		}
+		if strings.Contains(nft, "invalid Prefix") {
+			t.Fatalf("nft output contains invalid Prefix:\n%s", nft)
+		}
+		if !strings.Contains(nft, "ip6 saddr { ::ffff:10.0.0.0/104 } tcp dport { 9100, 9115 } accept") {
+			t.Fatalf("expected IPv4-mapped IPv6 CIDR in ip6 saddr without unmapping:\n%s", nft)
 		}
 	})
 }

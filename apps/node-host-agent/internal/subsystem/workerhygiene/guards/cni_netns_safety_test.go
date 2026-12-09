@@ -97,7 +97,7 @@ func TestCNINetnsPresenceGateAndSymlinkSafety(t *testing.T) {
 		if e.SDRan("cni-symlink") {
 			t.Fatalf("symlink entry was passed to umount: %v", e.SDCmds)
 		}
-		if !e.SDRan("umount -l /run/netns/cni-realorphan") {
+		if !e.SDRan("umount -l -- /run/netns/cni-realorphan") {
 			t.Fatalf("real orphan not reaped; sdcmds=%v", e.SDCmds)
 		}
 		if _, err := os.Lstat(filepath.Join(dir, "cni-symlink")); err != nil {

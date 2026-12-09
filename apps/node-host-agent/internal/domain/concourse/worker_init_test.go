@@ -576,15 +576,26 @@ func TestWorkerInitSharedCacheIsFile(t *testing.T) {
 	}
 }
 
-// A scaffold dir name squatting as a FILE inside shared-cache fails
-// the mkdir — the keep-list entry survives the wipe, then MkdirAll
-// cannot make a dir over it.
-func TestWorkerInitScaffoldMkdirFails(t *testing.T) {
-	cfg := testConfig(t, nil)
+// A scaffold dir name squatting as a regular FILE inside shared-cache is
+// unlinked and replaced by a real scaffold directory so concourse-worker-init
+// does not get wedged in ENOTDIR CrashLoopBackOff (M-10).
+func TestWorkerInitReplacesFileSquattingScaffoldTarget(t *testing.T) {
+	cfg := testConfig(t, func(c *Config) {
+		c.OwnerUID, c.OwnerGID = CacheOwner, CacheOwner
+		c.chown = func(string, int, int, int) error { return nil }
+	})
 	sc := filepath.Join(cfg.WorkDir, SharedCacheName)
-	mustFile(t, filepath.Join(sc, PersistentCacheDirs[0]), "not a dir")
-	if err := WorkerInit(context.Background(), cfg); err == nil {
-		t.Fatal("expected mkdir failure for file-squatting scaffold dir")
+	target := filepath.Join(sc, PersistentCacheDirs[0])
+	mustFile(t, target, "not a dir")
+	if err := WorkerInit(context.Background(), cfg); err != nil {
+		t.Fatalf("WorkerInit failed with file-squatting scaffold dir: %v", err)
+	}
+	fi, err := os.Lstat(target)
+	if err != nil {
+		t.Fatalf("lstat %s: %v", target, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		t.Fatalf("%s = %v, want real directory replacing regular file", target, fi.Mode())
 	}
 }
 

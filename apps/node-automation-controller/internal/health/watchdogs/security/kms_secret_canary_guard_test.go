@@ -229,4 +229,40 @@ func TestKMSSecretCanaryGuard(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("L15 transient apiserver timeout does not stamp runCooldown and retries next sweep", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_KMS_CANARY_NAMESPACE", "node-ops")
+		t.Setenv("NODE_AUTOMATION_KMS_CANARY_INTERVAL", "15m")
+
+		cs := fake.NewSimpleClientset()
+		failGet := true
+		var getCalls int
+		cs.PrependReactor("get", "secrets", func(a ktesting.Action) (bool, runtime.Object, error) {
+			getCalls++
+			if failGet {
+				return true, nil, context.DeadlineExceeded
+			}
+			return false, nil, nil
+		})
+
+		p := kmsCanaryTestProber(t, cs, now)
+		chk := NewKMSCanaryGuardCheck(p)
+
+		// Sweep 1: transient DeadlineExceeded -> InfraErr, must NOT stamp runCooldown.
+		res1 := probetest.Drive(t, context.Background(), p, chk)
+		if res1.Infra == nil {
+			t.Fatalf("expected InfraErr on transient apiserver timeout, got %+v", res1)
+		}
+
+		// Sweep 2 (+1m, well inside 15m interval): must retry immediately and succeed.
+		failGet = false
+		probetest.FreezeNow(p, now.Add(time.Minute))
+		res2 := probetest.Drive(t, context.Background(), p, chk)
+		if !res2.Pass || res2.Infra != nil {
+			t.Fatalf("expected immediate retry to pass after transient timeout, got %+v", res2)
+		}
+		if getCalls < 2 {
+			t.Fatalf("expected >=2 secret GETs across retry, got %d", getCalls)
+		}
+	})
 }

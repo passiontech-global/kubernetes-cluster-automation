@@ -218,7 +218,7 @@ func (r *Runner) collectKernelDrift() (drifts []kernelDriftItem, readable int) {
 			}
 			if bok && buckets > 0 {
 				readable++
-				if limit/buckets > 8 {
+				if ConntrackHashsizeDrifted(limit, buckets) {
 					drifts = append(drifts, kernelDriftItem{
 						kind: driftKindConntrackHashsize,
 						key:  "hashsize_ratio",
@@ -299,6 +299,13 @@ func hasActiveIPVSServicesFile(path string) bool {
 		}
 	}
 	return false
+}
+
+// ConntrackHashsizeDrifted reports whether limit/buckets > 8 without
+// integer-division truncation (e.g. 262144/32000 = 8.192 > 8) or uint64
+// multiplication overflow.
+func ConntrackHashsizeDrifted(limit, buckets uint64) bool {
+	return buckets > 0 && (limit/8 > buckets || (limit/8 == buckets && limit%8 != 0))
 }
 
 // KernelVersionBelow reports whether kernel release string rel has major.minor < wantMajor.wantMinor.

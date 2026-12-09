@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"filippo.io/age"
 	corev1 "k8s.io/api/core/v1"
@@ -605,5 +606,14 @@ func TestUseExistingDumpPreservedAndCanceledCtxStillReports(t *testing.T) {
 	cm, err := cs.CoreV1().ConfigMaps("node-ops").Get(context.Background(), "kine-r2-backup-status", metav1.GetOptions{})
 	if err != nil || cm.Data["state"] != "failed" {
 		t.Fatalf("expected failed ConfigMap upsert despite canceled ctx: cm=%+v err=%v", cm, err)
+	}
+}
+
+func TestFormatTelegramMessageTruncatesUTF8Safely(t *testing.T) {
+	// 499 ASCII bytes + multi-byte runes straddling byte 500 must truncate by runes without invalid UTF-8.
+	note := strings.Repeat("a", 499) + strings.Repeat("é", 10)
+	msg := formatTelegramMessage("c1", "always", "failed", 0, note, "", 1)
+	if !utf8.ValidString(msg) {
+		t.Fatalf("formatTelegramMessage produced invalid UTF-8: %q", msg)
 	}
 }

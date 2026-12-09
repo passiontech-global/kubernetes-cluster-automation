@@ -3,6 +3,7 @@ package kubeutil
 import (
 	"context"
 	"errors"
+	"net/http"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -362,6 +363,164 @@ func TestRunReflectorShortCleanWatchCloseExponentialBackoffAndRelist(t *testing.
 		}
 		if lists != 1 {
 			t.Fatalf("lists=%d want 1 (eventful watch resets consecutive counter)", lists)
+		}
+	})
+}
+
+func TestRunReflectorWatchError410GoneExponentialBackoff(t *testing.T) {
+	t.Run("repeated_watch_error_410_gone_backs_off_exponentially", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		now := time.Unix(1_700_000_000, 0)
+		store := newCensusStore[CensusNode](func() time.Time { return now })
+
+		var lists int
+		var sleeps []time.Duration
+		runReflectorWith(
+			ctx,
+			store,
+			func(context.Context) (map[string]CensusNode, string, error) {
+				lists++
+				return map[string]CensusNode{"node-a": {Name: "node-a"}}, "10", nil
+			},
+			func(context.Context, string) (watch.Interface, error) {
+				fw := watch.NewFake()
+				go func() {
+					fw.Error(&metav1.Status{
+						Code:    http.StatusGone,
+						Reason:  metav1.StatusReasonExpired,
+						Message: "too old resource version",
+					})
+					fw.Stop()
+				}()
+				return fw, nil
+			},
+			func(runtime.Object) (string, CensusNode, bool) { return "", CensusNode{}, false },
+			func(_ context.Context, d time.Duration) bool {
+				sleeps = append(sleeps, d)
+				now = now.Add(d)
+				if len(sleeps) >= 6 {
+					cancel()
+					return false
+				}
+				return true
+			},
+			func() time.Time { return now },
+		)
+
+		wantSleeps := []time.Duration{
+			1 * time.Second,
+			2 * time.Second,
+			4 * time.Second,
+			8 * time.Second,
+			16 * time.Second,
+			30 * time.Second,
+		}
+		if !slices.Equal(sleeps, wantSleeps) {
+			t.Fatalf("410 watch.Error sleeps=%v want %v (no 1s LIST storm)", sleeps, wantSleeps)
+		}
+		if lists != 6 {
+			t.Fatalf("lists=%d want 6 (one relist per backed-off 410)", lists)
+		}
+	})
+
+	t.Run("watch_open_410_gone_error_backs_off_exponentially", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		now := time.Unix(1_700_000_000, 0)
+		store := newCensusStore[CensusNode](func() time.Time { return now })
+
+		var sleeps []time.Duration
+		runReflectorWith(
+			ctx,
+			store,
+			func(context.Context) (map[string]CensusNode, string, error) {
+				return map[string]CensusNode{"node-a": {Name: "node-a"}}, "10", nil
+			},
+			func(context.Context, string) (watch.Interface, error) {
+				return nil, apierrors.NewGone("too old")
+			},
+			func(runtime.Object) (string, CensusNode, bool) { return "", CensusNode{}, false },
+			func(_ context.Context, d time.Duration) bool {
+				sleeps = append(sleeps, d)
+				now = now.Add(d)
+				if len(sleeps) >= 4 {
+					cancel()
+					return false
+				}
+				return true
+			},
+			func() time.Time { return now },
+		)
+
+		wantSleeps := []time.Duration{
+			1 * time.Second,
+			2 * time.Second,
+			4 * time.Second,
+			8 * time.Second,
+		}
+		if !slices.Equal(sleeps, wantSleeps) {
+			t.Fatalf("watchFn 410 Gone sleeps=%v want %v", sleeps, wantSleeps)
+		}
+	})
+
+	t.Run("long_healthy_watch_ending_with_410_resets_backoff", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		now := time.Unix(1_700_000_000, 0)
+		store := newCensusStore[CensusNode](func() time.Time { return now })
+
+		var watches int
+		var sleeps []time.Duration
+		runReflectorWith(
+			ctx,
+			store,
+			func(context.Context) (map[string]CensusNode, string, error) {
+				return map[string]CensusNode{"node-a": {Name: "node-a"}}, "10", nil
+			},
+			func(context.Context, string) (watch.Interface, error) {
+				watches++
+				wNum := watches
+				fw := watch.NewFake()
+				go func() {
+					if wNum == 3 {
+						// Synchronously processed inside consumeWatch between startedAt and elapsed.
+						fw.Action(watch.Added, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", ResourceVersion: "11"}})
+					}
+					fw.Error(&metav1.Status{Code: http.StatusGone})
+					fw.Stop()
+				}()
+				return fw, nil
+			},
+			func(obj runtime.Object) (string, CensusNode, bool) {
+				if n, ok := obj.(*corev1.Node); ok {
+					now = now.Add(10 * time.Minute)
+					return n.Name, CensusNode{Name: n.Name}, true
+				}
+				return "", CensusNode{}, false
+			},
+			func(_ context.Context, d time.Duration) bool {
+				sleeps = append(sleeps, d)
+				now = now.Add(d)
+				if len(sleeps) >= 3 {
+					cancel()
+					return false
+				}
+				return true
+			},
+			func() time.Time { return now },
+		)
+
+		wantSleeps := []time.Duration{
+			1 * time.Second, // short 410 #1
+			2 * time.Second, // short 410 #2
+			1 * time.Second, // short 410 #4 after healthy 10m watch #3 reset backoff
+		}
+		if !slices.Equal(sleeps, wantSleeps) {
+			t.Fatalf("sleeps=%v want %v", sleeps, wantSleeps)
 		}
 	})
 }

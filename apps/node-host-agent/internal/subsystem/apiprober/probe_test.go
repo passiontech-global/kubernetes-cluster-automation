@@ -833,3 +833,75 @@ func TestListRVTLSServerName(t *testing.T) {
 		}
 	})
 }
+
+// L-19: a qctx deadline expiring mid-body during decodeListRV must classify as
+// failTimeout (not failBody).
+func TestListRVDecodeTimeoutClassifiesAsTimeout(t *testing.T) {
+	pr, pw := io.Pipe()
+	t.Cleanup(func() { _ = pr.Close(); _ = pw.Close() })
+	go func() {
+		// Write partial JSON object so decodeListRV blocks waiting for the next token.
+		_, _ = pw.Write([]byte(`{"metadata":{"resourceVersion":"`))
+	}()
+
+	p, err := New(Config{
+		QueryTimeout: 40 * time.Millisecond,
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				// Simulate body read unblocking with deadline exceeded when req.Context() cancels.
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body: &ctxCancelReadCloser{
+						ctx: req.Context(),
+						r:   pr,
+						c:   pw,
+					},
+					Request: req,
+				}, nil
+			}),
+		},
+	}, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, fc, lerr := p.listRV(context.Background(), "127.0.0.1:6443", "/api/v1/nodes?limit=1")
+	if lerr == nil || fc != failTimeout {
+		t.Fatalf("listRV mid-body timeout = (%v, %v), want (failTimeout, non-nil err)", fc, lerr)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+type ctxCancelReadCloser struct {
+	ctx context.Context
+	r   *io.PipeReader
+	c   *io.PipeWriter
+}
+
+func (cr *ctxCancelReadCloser) Read(p []byte) (int, error) {
+	type res struct {
+		n   int
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		n, err := cr.r.Read(p)
+		ch <- res{n, err}
+	}()
+	select {
+	case <-cr.ctx.Done():
+		_ = cr.c.CloseWithError(cr.ctx.Err())
+		return 0, cr.ctx.Err()
+	case r := <-ch:
+		return r.n, r.err
+	}
+}
+
+func (cr *ctxCancelReadCloser) Close() error {
+	_ = cr.c.Close()
+	return cr.r.Close()
+}

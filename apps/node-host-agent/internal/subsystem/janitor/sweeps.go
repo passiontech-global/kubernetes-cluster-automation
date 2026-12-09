@@ -371,13 +371,35 @@ func isIPMonitorArgv(argv []string) bool {
 	default:
 		return false
 	}
-	for _, a := range args {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return i+1 < len(args) && args[i+1] == "monitor"
+		}
 		if strings.HasPrefix(a, "-") {
+			if isIPValueFlag(a) {
+				i++ // skip the flag's value token (e.g. `ip -n monitor link`)
+			}
 			continue // -ts/-t/-s/-4/-o/-d flags precede the subcommand
 		}
 		return a == "monitor"
 	}
 	return false
+}
+
+// isIPValueFlag reports whether an ip(8) global option consumes the next argv
+// element as its value (and is not already using an inline `=` form).
+func isIPValueFlag(flag string) bool {
+	switch flag {
+	case "-f", "--family", "-family",
+		"-n", "--netns", "-netns",
+		"-b", "--batch", "-batch",
+		"-rc", "--rcvbuf", "-rcvbuf",
+		"-l", "--loops", "-loops":
+		return true
+	default:
+		return false
+	}
 }
 
 // isLegacyProcCmdline reports whether a parent cmdline belongs to the

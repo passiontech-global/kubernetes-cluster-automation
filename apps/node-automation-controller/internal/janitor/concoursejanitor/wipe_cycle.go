@@ -200,6 +200,12 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
 		return false, fmt.Errorf("re-get pod %s before delete: %w", podName, err)
 	}
+	if pod.UID != "" && fresh.UID != pod.UID {
+		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+		log.Info("SKIP: pod UID changed during drain — replacement pod kept",
+			"pod", podName, "oldUID", pod.UID, "freshUID", fresh.UID)
+		return false, nil
+	}
 	oldUID := fresh.UID
 	log.Info("=== delete — init-rm will wipe work-dir ===", "pod", podName)
 	deleted, err := j.deletePodBudget(ctx, fresh, true, now)

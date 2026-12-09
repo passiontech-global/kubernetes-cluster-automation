@@ -150,8 +150,8 @@ func guardKernelSlabLeakCtx(ctx context.Context, d *wdeps.Deps, m memInfo) bool 
 		// latch entry (nodereporter maps STATE-ENTER too).
 		d.State.AppendLog(fmt.Sprintf(
 			latchdefs.ActionEntryPrefix(latchdefs.LatchKernelSlabLeak)+
-				"sunreclaim_ratio=%.3f sunreclaim_kb=%d memtotal_kb=%d",
-			ratio, m.slabUnrecKB, m.totalKB))
+				"sunreclaim_ratio=%.3f sunreclaim_kb=%d pagetables_kb=%d memtotal_kb=%d",
+			ratio, m.slabUnrecKB, m.pageTablesKB, m.totalKB))
 	}
 	if d.State.RateTrySpend("last-slab-drop-caches", slabDropCachesInterval) {
 		dropKernelCachesCtx(ctx, d)

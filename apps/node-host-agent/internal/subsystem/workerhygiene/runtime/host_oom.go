@@ -53,7 +53,10 @@ func (c *HostOOMCheck) Name() string { return wdeps.CheckHostOOM }
 // event) produces a Warning Event on this Node plus the
 // node_agent_host_oom_kills_total delta. Pod-cgroup kills never
 // reach the markers — hostmetrics already classified them out.
-func (c *HostOOMCheck) Run(ctx context.Context, _ *wdeps.CycleEnv) {
+func (c *HostOOMCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
+	if c.d.Gated(e, wdeps.CheckHostOOM) {
+		return
+	}
 	c.compactMemoryCtx(ctx)
 	victim := strings.TrimSpace(wdeps.ReadSmallFile(c.d.Cfg.Host.OOMVictimFile))
 	fv := strings.Fields(victim)

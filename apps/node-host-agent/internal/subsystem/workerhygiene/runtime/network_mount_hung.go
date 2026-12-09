@@ -97,6 +97,7 @@ func (c *NetworkMountHungCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 
 	targets := parseNetworkMounts(entries)
+	c.pruneInflightUnmounted(targets)
 	if len(targets) == 0 {
 		c.streaks.Clear()
 		c.staleStreaks.Clear()
@@ -206,6 +207,20 @@ func (c *NetworkMountHungCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 
 func (c *NetworkMountHungCheck) now() time.Time {
 	return c.d.Cfg.Seams.Host.Clock.Now()
+}
+
+func (c *NetworkMountHungCheck) pruneInflightUnmounted(targets []wdeps.NetworkMountHungEntry) {
+	live := make(map[string]bool, len(targets))
+	for _, t := range targets {
+		live[t.Mountpoint] = true
+	}
+	c.mu.Lock()
+	for mp, f := range c.inflight {
+		if !live[mp] && !c.flightStillActiveLocked(f) {
+			delete(c.inflight, mp)
+		}
+	}
+	c.mu.Unlock()
 }
 
 func (c *NetworkMountHungCheck) isPIDAlive(lp leakedPID) bool {

@@ -21,6 +21,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -946,6 +947,29 @@ func TestHPAScalingGuardKEDAAndScaleToZero(t *testing.T) {
 		got, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "web-rollout", metav1.GetOptions{})
 		if err != nil || got.Spec.Replicas == nil || *got.Spec.Replicas != 0 {
 			t.Fatalf("same-named Deployment must NOT be patched for Rollout target, got replicas=%v err=%v", got.Spec.Replicas, err)
+		}
+	})
+
+	t.Run("suppressed first-seen annotation patch does not pollute sweep overlay", func(t *testing.T) {
+		hpaScalingUnhealthyGauge.Reset()
+		hpa := hpaObj("apps", "dry-hpa", "Deployment", "web",
+			map[string]string{"type": "ScalingActive", "status": "False", "reason": "FailedGetResourceMetric"})
+		pol := heal.NewPolicy()
+		pol.ConfigureDryRun(true, nil)
+		cs, ch := hpaDeps(hpa, newZeroDep("web"))
+		ch.Deps().Policy = pol
+		base := time.Now()
+		probetest.FreezeNow(ch.Deps(), base)
+
+		sctx := kube.WithSweepOverlay(t.Context())
+		_ = probetest.Drive(t, sctx, ch.Deps(), ch)
+
+		typedHPA, err := cs.AutoscalingV2().HorizontalPodAutoscalers("apps").Get(t.Context(), "dry-hpa", metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get hpa: %v", err)
+		}
+		if got := kube.EffectiveAnno(sctx, typedHPA, kube.AnnoFirstSeenHPA); got != "" {
+			t.Fatalf("suppressed HPA first-seen patch polluted sweep overlay: %q", got)
 		}
 	})
 }

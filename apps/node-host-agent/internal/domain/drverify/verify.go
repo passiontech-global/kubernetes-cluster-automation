@@ -643,7 +643,11 @@ func Run(ctx context.Context, cfg Config) error {
 		var onePassRaw []byte
 		if b64Str := readTrimmedFile(onePassB64Path); b64Str != "" {
 			decoded, derr := base64.StdEncoding.DecodeString(b64Str)
-			if derr == nil {
+			if derr != nil {
+				dbState = "failed"
+				dbNote = fmt.Sprintf("LOI: databasus-key-1p-b64 khong hop le (%v) — kiem tra 1Password/ExternalSecret", derr)
+				logf("databasus: FAIL invalid base64 in %s: %v", onePassB64Path, derr)
+			} else {
 				onePassRaw = decoded
 			}
 		} else if cs != nil {
@@ -651,22 +655,24 @@ func Run(ctx context.Context, cfg Config) error {
 				onePassRaw = sec.Data["secret-key"]
 			}
 		}
-		if len(onePassRaw) == 0 {
-			dbNote = "bo qua: chua co ES databasus-secret-key — can 1Password item (docs/databasus-backup-restore.md muc 1)"
-			logf("databasus: %s", dbNote)
-		} else {
-			hLive := sha256.Sum256(liveBytes)
-			h1P := sha256.Sum256(onePassRaw)
-			if bytes.Equal(hLive[:], h1P[:]) {
-				dbState = "ok"
-				dbTS = ts
-				dbNote = fmt.Sprintf("secret.key tren PVC KHOP ban copy 1Password (sha256:%s...)", hex.EncodeToString(hLive[:])[:12])
+		if dbState != "failed" {
+			if len(onePassRaw) == 0 {
+				dbNote = "bo qua: chua co ES databasus-secret-key — can 1Password item (docs/databasus-backup-restore.md muc 1)"
+				logf("databasus: %s", dbNote)
 			} else {
-				dbState = "failed"
-				dbNote = fmt.Sprintf("KEY LECH: secret.key PVC (%s...) != 1Password (%s...) — encrypted backup se khong giai ma duoc, khoi phuc theo docs/databasus-backup-restore.md",
-					hex.EncodeToString(hLive[:])[:12], hex.EncodeToString(h1P[:])[:12])
+				hLive := sha256.Sum256(liveBytes)
+				h1P := sha256.Sum256(onePassRaw)
+				if bytes.Equal(hLive[:], h1P[:]) {
+					dbState = "ok"
+					dbTS = ts
+					dbNote = fmt.Sprintf("secret.key tren PVC KHOP ban copy 1Password (sha256:%s...)", hex.EncodeToString(hLive[:])[:12])
+				} else {
+					dbState = "failed"
+					dbNote = fmt.Sprintf("KEY LECH: secret.key PVC (%s...) != 1Password (%s...) — encrypted backup se khong giai ma duoc, khoi phuc theo docs/databasus-backup-restore.md",
+						hex.EncodeToString(hLive[:])[:12], hex.EncodeToString(h1P[:])[:12])
+				}
+				logf("databasus: state=%s", dbState)
 			}
-			logf("databasus: state=%s", dbState)
 		}
 	}
 

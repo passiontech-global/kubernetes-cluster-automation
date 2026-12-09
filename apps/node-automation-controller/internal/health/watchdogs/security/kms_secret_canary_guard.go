@@ -112,7 +112,6 @@ func (c *kmsCanaryCheck) run(ctx context.Context, sc *probefw.SweepContext) prob
 	}
 
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameKMSCanaryGuard)
-	c.runCooldown.Stamp("canary", now)
 	c.seq++
 	nonce := fmt.Sprintf("%d-%d", now.UnixNano(), c.seq)
 	wantBytes := []byte(nonce)
@@ -120,15 +119,18 @@ func (c *kmsCanaryCheck) run(ctx context.Context, sc *probefw.SweepContext) prob
 	canaryErr := c.kmsCanaryWriteAndRead(ctx, sc.Deps, now, wantBytes)
 	switch {
 	case canaryErr == nil:
+		c.runCooldown.Stamp("canary", now)
 		c.lastFindings = nil
 		return sc.Finish()
 
 	case apierrors.IsForbidden(canaryErr):
+		c.runCooldown.Stamp("canary", now)
 		log.V(1).Info("KMS secret canary skipped (403 Forbidden)", "namespace", c.canaryNS, "error", canaryErr)
 		c.lastFindings = nil
 		return sc.Finish()
 
 	case errors.Is(canaryErr, errKMSCanaryMismatch):
+		c.runCooldown.Stamp("canary", now)
 		detail := fmt.Sprintf("%s/%s (%s: %v)", c.canaryNS, kmsCanarySecretName, kmsCanaryReasonMismatch, canaryErr)
 		sc.Emit(c.canaryNS+"/"+kmsCanaryReasonMismatch,
 			[]string{c.canaryNS, kmsCanaryReasonMismatch}, detail)
@@ -137,6 +139,7 @@ func (c *kmsCanaryCheck) run(ctx context.Context, sc *probefw.SweepContext) prob
 		return sc.Finish()
 
 	case kmsCanaryIsKMSError(canaryErr):
+		c.runCooldown.Stamp("canary", now)
 		brokenNS := c.kmsCanaryIsolateNamespaces(ctx, sc.Deps, log)
 		for _, ns := range brokenNS {
 			nsDetail := ns + " (LIST Secrets 500/KMS error)"

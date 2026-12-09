@@ -8,6 +8,7 @@ package nethealth
 
 import (
 	"context"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"time"
@@ -41,7 +42,16 @@ func newNebulaDeps(n *NetHealth) *nebula.Deps {
 		ProcNetUDP:           func() string { return n.cfg.ProcNetUDP },
 		ProcNetUDP6:          func() string { return n.cfg.ProcNetUDP6 },
 		HostRoot:             func() string { return n.cfg.HostRoot },
-		Coord:                func() *nodecoord.Coord { return n.cfg.Coord },
+		SysClassNet: func() string {
+			if n.cfg.sysClassNet != "" && (!n.cfg.sysClassNetDefaulted || n.cfg.HostRoot == "" || n.cfg.HostRoot == "/") {
+				return n.cfg.sysClassNet
+			}
+			if n.cfg.HostRoot != "" && n.cfg.HostRoot != "/" {
+				return filepath.Join(n.cfg.HostRoot, "sys", "class", "net")
+			}
+			return n.cfg.sysClassNet
+		},
+		Coord: func() *nodecoord.Coord { return n.cfg.Coord },
 		Adjtimex: func(tx *unix.Timex) (int, error) {
 			return n.cfg.adjtimexFn(tx)
 		},

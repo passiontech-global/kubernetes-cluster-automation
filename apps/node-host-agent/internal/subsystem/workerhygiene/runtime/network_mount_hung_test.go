@@ -739,11 +739,11 @@ func TestNetworkMountStaleOptInOrphanUmountSafetyAndBounds(t *testing.T) {
 
 		// 4. Lift hold: ONLY mpFree is unmounted; liveUID (pod alive), taskUID (task alive), fdUID (open fd), mpHost (non-pod) stay untouched.
 		runMountEnv(e, ctx, ceLiveAll)
-		if !e.SDRan("umount -l " + mpFree) {
+		if !e.SDRan("umount -l -- " + mpFree) {
 			t.Fatalf("expected lazy umount of truly orphaned %s, cmds=%v", mpFree, e.SDCmds)
 		}
 		for _, protected := range []string{mpLive, mpTask, mpFD, mpHost} {
-			if e.SDRan("umount -l " + protected) {
+			if e.SDRan("umount -l -- " + protected) {
 				t.Fatalf("protected mount %s was wrongly unmounted; cmds=%v", protected, e.SDCmds)
 			}
 		}
@@ -815,7 +815,7 @@ func TestNetworkMountStaleOptInOrphanUmountSafetyAndBounds(t *testing.T) {
 		runMountEnv(e, ctx, ce)
 
 		// Max 2 per cycle: mp1 + mp2 unmounted, mp3 deferred; Latch remains active for mp3.
-		if !e.SDRan("umount -l "+mp1) || !e.SDRan("umount -l "+mp2) || e.SDRan("umount -l "+mp3) {
+		if !e.SDRan("umount -l -- "+mp1) || !e.SDRan("umount -l -- "+mp2) || e.SDRan("umount -l -- "+mp3) {
 			t.Fatalf("expected exactly mp1+mp2 unmounted in cycle 2 (max 2/cycle); cmds=%v", e.SDCmds)
 		}
 		if !e.H.State.Exists(latchdefs.LatchNetworkMountStale) {
@@ -824,7 +824,7 @@ func TestNetworkMountStaleOptInOrphanUmountSafetyAndBounds(t *testing.T) {
 
 		// Cycle 3: simulate mp1 still returning in mountinfo (even after 2 cycles) -> cooldown suppresses re-umounting mp1 within 15m, while mp3 gets unmounted.
 		runMountEnv(e, ctx, ce) // mp3 is 3rd consecutive stale, unmounted; mp1/mp2 streaks were reset on umount (1/2)
-		if !e.SDRan("umount -l " + mp3) {
+		if !e.SDRan("umount -l -- " + mp3) {
 			t.Fatalf("expected mp3 unmounted in cycle 3; cmds=%v", e.SDCmds)
 		}
 		// Keep only mp1 for cooldown check: after 2 cycles inside 15m, cooldown blocks re-umounting mp1.
@@ -839,7 +839,7 @@ func TestNetworkMountStaleOptInOrphanUmountSafetyAndBounds(t *testing.T) {
 		// After 15m cooldown passes, mp1 unmounts again.
 		e.Now = e.Now.Add(16 * time.Minute)
 		runMountEnv(e, ctx, ce)
-		if !e.SDRan("umount -l " + mp1) {
+		if !e.SDRan("umount -l -- " + mp1) {
 			t.Fatalf("expected mp1 umount after 15m cooldown elapsed; cmds=%v", e.SDCmds)
 		}
 	})
@@ -898,5 +898,131 @@ func TestNetworkMountHungResetsPrePIDsAfterHungMount(t *testing.T) {
 	}
 	if callsB.Load() != 2 {
 		t.Fatalf("/mnt/b remained falsely pinned by /mnt/a's leaked PID 54321: callsB=%d want 2", callsB.Load())
+	}
+}
+
+func TestNetworkMountHungOptInUmountFreshRecheck(t *testing.T) {
+	t.Run("fresh_mountinfo_empty_fails_closed", func(t *testing.T) {
+		e := fixture(t)
+		ctx := context.Background()
+		e.H.Cfg.Runtime.StaleMountUmountEnabled = true
+		e.H.Cfg.MountinfoFile = filepath.Join(t.TempDir(), "mountinfo")
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "")
+
+		cachedMI := "31 20 0:31 / /mnt/nfs4 rw - nfs4 10.0.0.2:/export rw\n"
+		var umounts int
+		e.HostExec = func(_ context.Context, _ time.Duration, name string, args ...string) (string, error) {
+			if name == "stat" {
+				return "", errors.New("timed out")
+			}
+			if name == "umount" {
+				umounts++
+			}
+			return "", nil
+		}
+
+		ce := &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			MountinfoOnce: func() ([]byte, error) {
+				return []byte(cachedMI), nil
+			},
+		}
+		chk := e.H.Check(wdeps.CheckNetworkMountHung)
+		chk.Run(ctx, ce)
+		chk.Run(ctx, ce)
+		e.Now = e.Now.Add(31 * time.Minute)
+		chk.Run(ctx, ce)
+		if umounts != 0 {
+			t.Fatalf("expected fail-closed 0 umount calls on empty fresh mountinfo, got %d", umounts)
+		}
+	})
+
+	t.Run("fresh_proc_fd_opened_after_pids_cache_aborts_umount", func(t *testing.T) {
+		e := fixture(t)
+		ctx := context.Background()
+		e.H.Cfg.Runtime.StaleMountUmountEnabled = true
+		setupMountinfo(t, e, "31 20 0:31 / /mnt/nfs4 rw - nfs4 10.0.0.2:/export rw\n")
+
+		fdDir := filepath.Join(e.ProcDir, "7777", "fd")
+		if err := os.MkdirAll(fdDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/mnt/nfs4/openfile", filepath.Join(fdDir, "0")); err != nil {
+			t.Fatal(err)
+		}
+
+		var umounts int
+		e.HostExec = func(_ context.Context, _ time.Duration, name string, _ ...string) (string, error) {
+			if name == "stat" {
+				return "", errors.New("timed out")
+			}
+			if name == "umount" {
+				umounts++
+			}
+			return "", nil
+		}
+
+		ce := &wdeps.CycleEnv{
+			WorkerActive:  true,
+			APIOK:         true,
+			MemoPodCgroup: true,
+			PidsOnce:      func() []int { return nil },
+			PidsOK:        func() bool { return true },
+		}
+		chk := e.H.Check(wdeps.CheckNetworkMountHung)
+		chk.Run(ctx, ce)
+		chk.Run(ctx, ce)
+		e.Now = e.Now.Add(31 * time.Minute)
+		chk.Run(ctx, ce)
+		if umounts != 0 {
+			t.Fatalf("expected fresh /proc/*/fd check to abort umount, got %d", umounts)
+		}
+	})
+}
+
+func TestNetworkMountHungUnrelatedPPIDAndInflightPrune(t *testing.T) {
+	e := fixture(t)
+	ctx := context.Background()
+	chk := e.H.Check(wdeps.CheckNetworkMountHung).(*whruntime.NetworkMountHungCheck)
+	chk.ProbeTimeout = 100 * time.Millisecond
+	chk.WaitDelayHold = 10 * time.Minute
+
+	setupMountinfo(t, e, "31 20 0:31 / /mnt/nfs4 rw - nfs4 10.0.0.2:/export rw\n")
+
+	// Unrelated sleeping stat process owned by PPID=99999 (!= self and != 1).
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "55555", "stat"),
+		"55555 (stat) S 99999 55555 55555 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 111 0 0\n")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "55555", "cmdline"),
+		"stat\x00-f\x00-c\x00%T\x00/mnt/nfs4\x00")
+
+	var statCalls atomic.Int32
+	e.HostExec = func(_ context.Context, _ time.Duration, name string, _ ...string) (string, error) {
+		if name == "stat" {
+			if statCalls.Add(1) == 1 {
+				return "", exec.ErrWaitDelay
+			}
+			return "nfs\n", nil
+		}
+		return "", nil
+	}
+
+	// Cycle 1: spawns stat -> ErrWaitDelay. Unrelated PID 55555 must NOT be latched into inflight.
+	runMountHung(e, ctx)
+	if statCalls.Load() != 1 {
+		t.Fatalf("cycle 1 statCalls=%d want 1", statCalls.Load())
+	}
+
+	// Cycle 2 (+11m > WaitDelayHold, with /proc/55555 STILL alive): unmount /mnt/nfs4 so
+	// pruneInflightUnmounted runs even when len(targets) == 0 and drops /mnt/nfs4.
+	e.Now = e.Now.Add(11 * time.Minute)
+	setupMountinfo(t, e, "30 20 8:1 / / rw - ext4 /dev/sda1 rw\n")
+	runMountHung(e, ctx)
+
+	// Cycle 3: re-mount /mnt/nfs4 while /proc/55555 is STILL present -> must re-probe!
+	setupMountinfo(t, e, "31 20 0:31 / /mnt/nfs4 rw - nfs4 10.0.0.2:/export rw\n")
+	runMountHung(e, ctx)
+	if statCalls.Load() != 2 {
+		t.Fatalf("expected re-probe after unmount pruned inflight entry (and unrelated PPID ignored), statCalls=%d want 2", statCalls.Load())
 	}
 }

@@ -472,7 +472,8 @@ func (p *operatorWorkqueueCheck) tryHealFluxController(
 		parentCtx = heal.WithPolicy(parentCtx, p.Policy)
 	}
 	fluxCtx := heal.WithModule(parentCtx, FluxProgressingDryRunModule)
-	if p.fluxProgDryRun || heal.IsDryRunContext(parentCtx) || heal.ResolvePolicy(parentCtx, p.Policy).IsDryRunModule(CheckNameOperatorWorkqueue) {
+	pol := heal.ResolvePolicy(parentCtx, p.Policy)
+	if p.fluxProgDryRun || pol.IsDryRunContext(parentCtx) || pol.IsDryRunModule(CheckNameOperatorWorkqueue) {
 		fluxCtx = heal.WithForceDryRun(fluxCtx)
 	}
 	isDryRun := heal.ResolvePolicy(fluxCtx, p.Policy).IsDryRunContext(fluxCtx)
@@ -516,6 +517,7 @@ func (p *operatorWorkqueueCheck) tryHealFluxController(
 		}
 		return
 	}
+	p.Census.MarkPodDeleted(target.UID)
 
 	operatorWorkqueueHealsTotal.WithLabelValues(op.name, fluxProgReasonLabel).Inc()
 	log.Info("HEAL: deleted Flux controller leader pod for stuck progressing resources",

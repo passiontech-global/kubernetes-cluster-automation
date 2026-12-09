@@ -581,3 +581,127 @@ func TestWriteStormRestoreBypassesPartitionGuard(t *testing.T) {
 		t.Fatalf("expected reliefDue/suspended cleared after restore, got reliefDue=%v suspended=%v", ch.reliefDue, ch.suspended)
 	}
 }
+
+func TestWriteStormSuspendParentKustomizationAndFluxPatchGate(t *testing.T) {
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	t.Run("child Flux CR skips when parent Kustomization is in targets", func(t *testing.T) {
+		parentKS := fluxKS("apps", "parent-ks", false, nil, true)
+		childKS := fluxKS("apps", "child-ks", false, nil, true)
+		childKS.SetLabels(map[string]string{
+			"kustomize.toolkit.fluxcd.io/name":      "parent-ks",
+			"kustomize.toolkit.fluxcd.io/namespace": "apps",
+		})
+		d, _ := stormDeps(t, 200, 3, nil)
+		d.Dyn = probetest.OpDyn(parentKS, childKS)
+		probetest.FreezeNow(d, base)
+		ch := stormCheck(d, true)
+		ch.mc.FirstSeen().Seed("storm", base.Add(-writeStormMinAge-time.Minute))
+
+		_ = probetest.Drive(t, t.Context(), d, ch)
+		gotParent, _ := d.Dyn.Resource(k8smeta.GVRFluxKustomization).Namespace("apps").Get(t.Context(), "parent-ks", metav1.GetOptions{})
+		if susp, _, _ := unstructured.NestedBool(gotParent.Object, "spec", "suspend"); !susp {
+			t.Fatal("expected parent Kustomization suspended")
+		}
+		gotChild, _ := d.Dyn.Resource(k8smeta.GVRFluxKustomization).Namespace("apps").Get(t.Context(), "child-ks", metav1.GetOptions{})
+		if susp, _, _ := unstructured.NestedBool(gotChild.Object, "spec", "suspend"); susp {
+			t.Fatal("expected child Flux CR skipped when parent Kustomization is suspended")
+		}
+	})
+
+	t.Run("FluxPatchGate blocks suspend fight on parent-managed CR in exempt parent namespace", func(t *testing.T) {
+		pol := heal.NewPolicy()
+		pol.ConfigureFluxConflictLoop(2, 30*time.Minute)
+		childKS := fluxKS("apps", "managed-ks", false, nil, true)
+		childKS.SetLabels(map[string]string{
+			"kustomize.toolkit.fluxcd.io/name":      "cluster",
+			"kustomize.toolkit.fluxcd.io/namespace": "flux-system",
+		})
+		childKS.SetManagedFields([]metav1.ManagedFieldsEntry{{Manager: "kustomize-controller"}})
+		// Pre-consume FluxPatchGate limit=1 for this child CR.
+		if !pol.FluxPatchGate("kustomization", childKS, CheckNameAPIServerWriteStorm+":kustomization/apps/managed-ks", base) {
+			t.Fatal("pre-seed FluxPatchGate failed")
+		}
+
+		d, _ := stormDeps(t, 200, 3, nil)
+		d.Dyn = probetest.OpDyn(childKS)
+		d.Policy = pol
+		probetest.FreezeNow(d, base)
+		ch := stormCheck(d, true)
+		ch.mc.FirstSeen().Seed("storm", base.Add(-writeStormMinAge-time.Minute))
+
+		_ = probetest.Drive(t, t.Context(), d, ch)
+		gotChild, _ := d.Dyn.Resource(k8smeta.GVRFluxKustomization).Namespace("apps").Get(t.Context(), "managed-ks", metav1.GetOptions{})
+		if susp, _, _ := unstructured.NestedBool(gotChild.Object, "spec", "suspend"); susp {
+			t.Fatal("FluxPatchGate must prevent suspend fight when kustomize-controller keeps reverting child CR")
+		}
+	})
+
+	t.Run("child Flux CR is NOT skipped when parent Kustomization has self-heal disabled", func(t *testing.T) {
+		parentKS := fluxKS("apps", "parent-disabled", false, map[string]string{kube.AnnoSelfHeal: heal.SelfHealModeDisabled}, true)
+		childKS := fluxKS("apps", "child-ks", false, nil, true)
+		childKS.SetLabels(map[string]string{
+			"kustomize.toolkit.fluxcd.io/name":      "parent-disabled",
+			"kustomize.toolkit.fluxcd.io/namespace": "apps",
+		})
+		d, _ := stormDeps(t, 200, 3, nil)
+		d.Dyn = probetest.OpDyn(parentKS, childKS)
+		probetest.FreezeNow(d, base)
+		ch := stormCheck(d, true)
+		ch.mc.FirstSeen().Seed("storm", base.Add(-writeStormMinAge-time.Minute))
+
+		_ = probetest.Drive(t, t.Context(), d, ch)
+		gotParent, _ := d.Dyn.Resource(k8smeta.GVRFluxKustomization).Namespace("apps").Get(t.Context(), "parent-disabled", metav1.GetOptions{})
+		if susp, _, _ := unstructured.NestedBool(gotParent.Object, "spec", "suspend"); susp {
+			t.Fatal("expected parent-disabled Kustomization to remain unsuspended")
+		}
+		gotChild, _ := d.Dyn.Resource(k8smeta.GVRFluxKustomization).Namespace("apps").Get(t.Context(), "child-ks", metav1.GetOptions{})
+		if susp, _, _ := unstructured.NestedBool(gotChild.Object, "spec", "suspend"); !susp {
+			t.Fatal("expected child Flux CR suspended when parent Kustomization was not suspended (self-heal=disabled)")
+		}
+	})
+
+	t.Run("parent Kustomization sorting after child alphabetically suspends first and skips child", func(t *testing.T) {
+		parentKS := fluxKS("apps", "z-parent-ks", false, nil, true)
+		childKS := fluxKS("apps", "a-child-ks", false, nil, true)
+		childKS.SetLabels(map[string]string{
+			"kustomize.toolkit.fluxcd.io/name":      "z-parent-ks",
+			"kustomize.toolkit.fluxcd.io/namespace": "apps",
+		})
+		childHR := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "helm.toolkit.fluxcd.io/v2",
+			"kind":       "HelmRelease",
+			"metadata": map[string]any{
+				"namespace": "apps",
+				"name":      "a-child-hr",
+				"labels": map[string]any{
+					"kustomize.toolkit.fluxcd.io/name":      "z-parent-ks",
+					"kustomize.toolkit.fluxcd.io/namespace": "apps",
+				},
+			},
+			"spec": map[string]any{"suspend": false},
+			"status": map[string]any{
+				"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
+			},
+		}}
+		d, _ := stormDeps(t, 200, 3, nil)
+		d.Dyn = probetest.OpDyn(parentKS, childKS, childHR)
+		probetest.FreezeNow(d, base)
+		ch := stormCheck(d, true)
+		ch.mc.FirstSeen().Seed("storm", base.Add(-writeStormMinAge-time.Minute))
+
+		_ = probetest.Drive(t, t.Context(), d, ch)
+		gotParent, _ := d.Dyn.Resource(k8smeta.GVRFluxKustomization).Namespace("apps").Get(t.Context(), "z-parent-ks", metav1.GetOptions{})
+		if susp, _, _ := unstructured.NestedBool(gotParent.Object, "spec", "suspend"); !susp {
+			t.Fatal("expected z-parent-ks suspended")
+		}
+		gotChildKS, _ := d.Dyn.Resource(k8smeta.GVRFluxKustomization).Namespace("apps").Get(t.Context(), "a-child-ks", metav1.GetOptions{})
+		if susp, _, _ := unstructured.NestedBool(gotChildKS.Object, "spec", "suspend"); susp {
+			t.Fatal("expected a-child-ks skipped after z-parent-ks suspended")
+		}
+		gotChildHR, _ := d.Dyn.Resource(k8smeta.GVRHelmReleaseV2).Namespace("apps").Get(t.Context(), "a-child-hr", metav1.GetOptions{})
+		if susp, _, _ := unstructured.NestedBool(gotChildHR.Object, "spec", "suspend"); susp {
+			t.Fatal("expected a-child-hr skipped after z-parent-ks suspended")
+		}
+	})
+}

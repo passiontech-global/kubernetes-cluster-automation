@@ -450,6 +450,7 @@ func (c *volsyncDRRPOGuardCheck) maybeUnlockResticRepo(
 	}
 
 	c.Heals.Stamp(healsKey, now)
+	c.InvalidateUnstructuredGVR(ctx, volsyncReplicationSourceGVR)
 	apiVer := obj.GetAPIVersion()
 	if apiVer == "" {
 		apiVer = volsyncReplicationSourceGVR.Group + "/" + volsyncReplicationSourceGVR.Version

@@ -12,10 +12,12 @@ import (
 
 	"github.com/vishvananda/netlink"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 // --- conntrack-guard (H2) ---
@@ -642,5 +644,23 @@ func TestConntrackDNSFlushBudgetIndependentFromAllUDP(t *testing.T) {
 	e.n.flushStaleUDPConntrack(ctx, checkDNSFB)
 	if ranExactCmd(e, "conntrack -D -p udp --dport 53") {
 		t.Fatal("DNS flush refired inside its own cooldown")
+	}
+}
+
+func TestFlushUnrepliedUDPConntrackHeldByMaintenance(t *testing.T) {
+	e := fixture(t, nil)
+	e.n.cfg.Coord = &nodecoord.Coord{
+		Now: func() time.Time { return e.now },
+		GetAnnos: func(context.Context) (map[string]string, error) {
+			return map[string]string{nodecond.KuredLockAnno: `{"nodeID":"node-a"}`}, nil
+		},
+	}
+
+	e.n.flushUnrepliedUDPConntrack(context.Background(), checkCT)
+	if len(e.host.Cmds()) != 0 {
+		t.Fatalf("flushUnrepliedUDPConntrack ran commands under holdEmergencyHeal: %v", e.host.Cmds())
+	}
+	if _, err := os.Stat(filepath.Join(e.state, "last-conntrack-unreplied-flush")); !os.IsNotExist(err) {
+		t.Fatalf("last-conntrack-unreplied-flush budget spent under holdEmergencyHeal: err=%v", err)
 	}
 }

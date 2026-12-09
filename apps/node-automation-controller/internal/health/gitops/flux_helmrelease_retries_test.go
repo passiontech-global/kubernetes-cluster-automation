@@ -16,6 +16,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -214,5 +215,43 @@ func TestMaybePatchHRRetryPatchError(t *testing.T) {
 	ck := probefw.SelfHealKey(CheckNameFluxHRRetries, "apps/hr")
 	if p.hrRetryHealed.CooledDown(ck, fluxHRHealCooldown, now) {
 		t.Fatal("failed patch stamped the cooldown — next sweep would skip the retry")
+	}
+}
+
+func TestMaybePatchHRRetrySuppressedDoesNotStampCooldownOrOverlay(t *testing.T) {
+	now := time.Now()
+	hr := shHR("apps", "hr-dry", "False", "UpgradeFailed",
+		"upgrade failed: timed out", now.Add(-20*time.Minute))
+	dyn := probetest.OpDyn(hr)
+	var patches int
+	dyn.PrependReactor("patch", "helmreleases",
+		func(a ktesting.Action) (bool, runtime.Object, error) {
+			patches++
+			return false, nil, nil
+		})
+	pol := heal.NewPolicy()
+	pol.ConfigureDryRun(true, nil)
+	p := &fluxHRRetriesCheck{Deps: &probefw.Deps{
+		Name:   CheckNameFluxHRRetries,
+		CS:     fake.NewSimpleClientset(),
+		Dyn:    dyn,
+		Policy: pol,
+	}}
+	sctx := kube.WithSweepOverlay(t.Context())
+	before := testutil.QueueErrorCount(t, CheckNameFluxHRRetries)
+	p.maybePatchHRRetry(sctx, logr.Discard(), hrRetryGVR, hr, "apps/hr-dry", now)
+
+	if patches != 0 {
+		t.Fatalf("dry-run policy must suppress PATCH, got %d", patches)
+	}
+	if got := testutil.QueueErrorCount(t, CheckNameFluxHRRetries) - before; got != 0 {
+		t.Fatalf("suppressed patch must not IncError, got %v", got)
+	}
+	ck := probefw.SelfHealKey(CheckNameFluxHRRetries, "apps/hr-dry")
+	if p.hrRetryHealed.CooledDown(ck, fluxHRHealCooldown, now) {
+		t.Fatal("suppressed patch must not stamp hrRetryHealed cooldown")
+	}
+	if got := kube.EffectiveAnno(sctx, hr, kube.AnnoFluxRequestedAt); got != "" {
+		t.Fatalf("suppressed patch polluted sweep overlay with requestedAt=%q", got)
 	}
 }

@@ -107,7 +107,7 @@ func (c *Collector) maybeGrowConntrackHashsize(ctx context.Context) {
 	}
 	limit, lok := fsx.ReadUintFile(c.cfg.ConntrackMaxFile)
 	buckets, bok := c.readConntrackBuckets()
-	if !lok || !bok || buckets == 0 || limit/buckets <= 8 {
+	if !lok || !bok || !kernelfail.ConntrackHashsizeDrifted(limit, buckets) {
 		return
 	}
 	memBytes, mok := readMemTotalBytes(c.cfg.MeminfoFile)

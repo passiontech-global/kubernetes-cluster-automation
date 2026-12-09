@@ -44,7 +44,11 @@ func installRealisticUmountStub(t *testing.T, e *env) {
 	runCmd := func(_ context.Context, argv []string) (string, error) {
 		e.SDCmds = append(e.SDCmds, argv)
 		if len(argv) >= 3 && argv[0] == "umount" && argv[1] == "-l" {
-			target := filepath.Clean(argv[2])
+			argIdx := 2
+			if len(argv) >= 4 && argv[2] == "--" {
+				argIdx = 3
+			}
+			target := filepath.Clean(argv[argIdx])
 			data, err := os.ReadFile(e.H.Cfg.MountinfoFile)
 			if err != nil {
 				return "", err
@@ -113,7 +117,7 @@ func TestCtrTasksUmountsRootfsBeforeRemove(t *testing.T) {
 	}
 	e.Now = e.Now.Add(6 * time.Minute)
 	e.H.Cycle(context.Background()) // confirm + clean
-	if !e.SDRan("umount -l " + filepath.Join(dir, "rootfs")) {
+	if !e.SDRan("umount -l -- " + filepath.Join(dir, "rootfs")) {
 		t.Fatalf("no lazy umount of the task rootfs; sdcmds=%v", e.SDCmds)
 	}
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {

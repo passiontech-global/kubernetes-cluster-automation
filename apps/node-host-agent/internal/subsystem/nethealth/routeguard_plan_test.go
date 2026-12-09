@@ -6,6 +6,7 @@ import (
 	"net"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -702,3 +703,21 @@ func TestRestoreRouteGuard_UsesSingleRouteSessionAndHandlesSessionOpenError(t *t
 }
 
 func netRuleSliceMark(v uint32) *uint32 { return &v }
+
+func TestParseRenderedNebulaUpScriptAnchoredGrep(t *testing.T) {
+	// L-03: parseRenderedNebulaUpScript must support the anchored grep -Eq format.
+	anchored := strings.ReplaceAll(
+		w7RenderedNebulaUp("100", "101"),
+		`ip rule list | grep -q "to $d lookup $PUB"`,
+		`ip rule list | grep -Eq "to ${d} lookup ${PUB}($| )"`,
+	)
+	spec, ok, err := parseRenderedNebulaUpScript(anchored, "nebula", "172.29.0.10", defaultNebulaDirectTCPPorts, func(r []string) []string {
+		return r
+	})
+	if err != nil || !ok {
+		t.Fatalf("parseRenderedNebulaUpScript(anchored) = (%v, %v), want (true, nil)", ok, err)
+	}
+	if len(spec.Targets) == 0 || spec.Targets[0] != "195.201.10.6" {
+		t.Fatalf("spec.Targets = %v, want [195.201.10.6 ...]", spec.Targets)
+	}
+}

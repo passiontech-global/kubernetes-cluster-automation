@@ -325,7 +325,10 @@ func (d *Deps) FindKonnectivityServer() (int, string) {
 	if err == nil {
 		for _, pid := range pids {
 			st, sok := c.stat(pid)
-			if isStatMMBlocked(st, sok) {
+			if !sok || isStatMMBlocked(st, sok) {
+				continue
+			}
+			if st.HasComm && !strings.HasPrefix(st.Comm, "konnectivity-s") {
 				continue
 			}
 			if !c.cgroupContains(pid, K0sControllerCgroupSubstr) {

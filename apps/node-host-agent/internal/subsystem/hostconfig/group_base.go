@@ -7,6 +7,7 @@
 package hostconfig
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -26,6 +28,7 @@ import (
 const (
 	k0scontrollerKillModeDropIn = "/etc/systemd/system/k0scontroller.service.d/10-killmode.conf"
 	managedDropInPrefix         = "# Managed by node-config-agent"
+	sysctlApplyStateKey         = "hostconfig-sysctl-applied-sha256"
 )
 
 func (c *cyc) convergeLimitsDropIn(unit, varName, label string) {
@@ -129,11 +132,9 @@ func (c *cyc) groupBase() {
 		inotifyPairs = append(inotifyPairs, [2]string{kv.key, v})
 	}
 	changed := false
-	for _, f := range []struct {
-		path  string
-		pairs [][2]string
-		hdr   string
-	}{
+	writeOK := true
+	h := sha256.New()
+	sysctlFiles := []sysctlFileSpec{
 		{"/etc/sysctl.d/99-k8s-inotify.conf", inotifyPairs,
 			"# Managed by node-config-agent - inotify limits\n"},
 		{"/etc/sysctl.d/99-tcp-keepalive.conf", c.sysctlPairs("tcp_keepalive_sysctls"),
@@ -142,15 +143,30 @@ func (c *cyc) groupBase() {
 			"# Managed by node-config-agent - BBR+fq for the interdc trunk path\n"},
 		{"/etc/sysctl.d/99-k8s-network-tuning.conf", c.t16Pairs(),
 			"# Managed by node-config-agent - T16 network/sysctl tuning\n"},
-	} {
-		if ch, err := r.writeManaged(f.path, sysctlFile(f.pairs, f.hdr), 0o644); err == nil && ch {
+	}
+	for _, f := range sysctlFiles {
+		body := sysctlFile(f.pairs, f.hdr)
+		_, _ = h.Write([]byte(f.path))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(body)
+		_, _ = h.Write([]byte{0})
+		if ch, err := r.writeManaged(f.path, body, 0o644); err != nil {
+			writeOK = false
+		} else if ch {
 			changed = true
 		}
 	}
-	if ch, _ := r.writeManaged("/etc/modules-load.d/interdc-bbr.conf",
-		[]byte("# Managed by node-config-agent - BBR for the interdc trunk path\ntcp_bbr\n"), 0o644); ch {
+	bbrModBody := []byte("# Managed by node-config-agent - BBR for the interdc trunk path\ntcp_bbr\n")
+	_, _ = h.Write([]byte("/etc/modules-load.d/interdc-bbr.conf"))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(bbrModBody)
+	_, _ = h.Write([]byte{0})
+	if ch, err := r.writeManaged("/etc/modules-load.d/interdc-bbr.conf", bbrModBody, 0o644); err != nil {
+		writeOK = false
+	} else if ch {
 		changed = true
 	}
+	sysctlHash := hex.EncodeToString(h.Sum(nil))
 	// Load only modules not already present under /sys/module/*.
 	var missingMods []string
 	for _, mod := range []string{"tcp_bbr", "nf_conntrack"} {
@@ -158,18 +174,29 @@ func (c *cyc) groupBase() {
 			missingMods = append(missingMods, mod)
 		}
 	}
+	modprobeOK := true
 	if len(missingMods) > 0 {
 		args := append([]string{"-a"}, missingMods...)
 		if _, err := r.run(ctx, "modprobe", args...); err != nil {
+			modprobeOK = false
 			c.err("base: modprobe failed — BBR/conntrack may not apply",
 				"modules", strings.Join(missingMods, ","), "error", err)
 		}
 	}
-	if changed {
+	applyNeeded := changed
+	if r.state != nil && r.state.ReadString(sysctlApplyStateKey) != sysctlHash {
+		applyNeeded = true
+	}
+	if !applyNeeded && r.sysctlPairsDrifted(effectiveSysctlPairs(sysctlFiles)) {
+		applyNeeded = true
+	}
+	if applyNeeded {
 		r.actions.WithLabelValues("sysctl --system").Inc()
 		if _, err := r.run(ctx, "sysctl", "--system"); err != nil {
 			c.err("base: sysctl --system failed — new sysctl files written but not applied",
 				"error", err)
+		} else if writeOK && modprobeOK && r.state != nil {
+			_ = r.state.WriteString(sysctlApplyStateKey, sysctlHash)
 		}
 	}
 	// G1: size the nf_conntrack hash table to the table itself — a
@@ -375,6 +402,70 @@ blacklist {
 	if !r.cfg.Standalone {
 		c.selfStageBinary()
 	}
+}
+
+type sysctlFileSpec struct {
+	path  string
+	pairs [][2]string
+	hdr   string
+}
+
+// effectiveSysctlPairs resolves sysctl --system lexicographical filename order
+// across /etc/sysctl.d/*.conf and collapses duplicate keys to last-writer-wins
+// (stripping any optional leading '-' ignore-error prefix).
+func effectiveSysctlPairs(files []sysctlFileSpec) [][2]string {
+	ordered := slices.Clone(files)
+	slices.SortFunc(ordered, func(a, b sysctlFileSpec) int {
+		return cmp.Compare(filepath.Base(a.path), filepath.Base(b.path))
+	})
+	idxByKey := make(map[string]int)
+	var out [][2]string
+	for _, f := range ordered {
+		for _, kv := range f.pairs {
+			key := strings.TrimPrefix(kv[0], "-")
+			if key == "" {
+				continue
+			}
+			if idx, ok := idxByKey[key]; ok {
+				out[idx][1] = kv[1]
+			} else {
+				idxByKey[key] = len(out)
+				out = append(out, [2]string{key, kv[1]})
+			}
+		}
+	}
+	return out
+}
+
+func (r *Reconciler) readSysctlLive(procPath string) (string, bool) {
+	if v, ok := r.readHostKernelFile(procPath); ok {
+		return v, true
+	}
+	if r.cfg.ProcRoot != "" && strings.HasPrefix(procPath, "/proc/") {
+		p := filepath.Join(r.cfg.ProcRoot, "1", "root", strings.TrimPrefix(procPath, "/"))
+		if b, err := os.ReadFile(p); err == nil {
+			return strings.TrimSpace(string(b)), true
+		}
+	}
+	return "", false
+}
+
+func normalizeSysctlVal(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func (r *Reconciler) sysctlPairsDrifted(pairs [][2]string) bool {
+	for _, kv := range pairs {
+		procPath := "/proc/sys/" + strings.ReplaceAll(kv[0], ".", "/")
+		live, ok := r.readSysctlLive(procPath)
+		if !ok {
+			continue
+		}
+		if normalizeSysctlVal(live) != normalizeSysctlVal(kv[1]) {
+			return true
+		}
+	}
+	return false
 }
 
 // logindInhibitDelaySecs derives logind's InhibitDelayMaxSec from the

@@ -223,6 +223,9 @@ func (p *Prober) listRV(ctx context.Context, addr, path string) (rv int64, fc fa
 		if ctx.Err() != nil {
 			return 0, failCanceled, ctx.Err()
 		}
+		if qctx.Err() != nil || classifyTransport(err) == failTimeout {
+			return 0, failTimeout, err
+		}
 		// Check ErrUnexpectedEOF before SyntacticError: jsontext wraps
 		// truncated-stream ErrUnexpectedEOF inside *jsontext.SyntacticError,
 		// and a truncated body stream is a body-read fault, not bad syntax.

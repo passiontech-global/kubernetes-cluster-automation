@@ -567,3 +567,39 @@ func TestIPVSConnReuseModeRisksDetectOnly(t *testing.T) {
 		}
 	})
 }
+
+func TestConntrackBucketsFractionalDriftAndGrow(t *testing.T) {
+	cfg, _ := fixture(t)
+	tmp := t.TempDir()
+	cfg.MeminfoFile = filepath.Join(tmp, "meminfo")
+	cfg.ConntrackHashsizeFile = filepath.Join(cfg.HostRoot, "sys", "module", "nf_conntrack", "parameters", "hashsize")
+	directHash := filepath.Join(cfg.ProcRoot, "1", "root", "sys", "module", "nf_conntrack", "parameters", "hashsize")
+	testutil.WriteFile(t, cfg.MeminfoFile, "MemTotal:       16777216 kB\n")
+	testutil.WriteFile(t, cfg.ConntrackMaxFile, "262144\n")
+	// Ratio = 262144/32000 = 8.192 > 8 (integer division gives 8).
+	testutil.WriteFile(t, cfg.ConntrackHashsizeFile, "32000\n")
+	testutil.WriteFile(t, directHash, "32000\n")
+	cfg.ConntrackHashsizeGrowEnabled = true
+
+	c := New(cfg)
+	node := map[string]string{"node": "node-a"}
+	if v, ok := metricValue(t, c, "node_host_agent_conntrack_hashsize_drift", node); !ok || v != 1 {
+		t.Fatalf("fractional ratio 8.192 drift=%v ok=%v want 1", v, ok)
+	}
+	c.reconcileHostWrites()
+	if got := strings.TrimSpace(testutil.ReadFile(t, directHash)); got != "65536" {
+		t.Fatalf("grown hashsize=%q want 65536 for 8.192 ratio", got)
+	}
+
+	// Exact 8.0 ratio (262144/32768 = 8.0) must NOT report drift or grow.
+	testutil.WriteFile(t, cfg.ConntrackHashsizeFile, "32768\n")
+	testutil.WriteFile(t, directHash, "32768\n")
+	cExact := New(cfg)
+	if v, ok := metricValue(t, cExact, "node_host_agent_conntrack_hashsize_drift", node); !ok || v != 0 {
+		t.Fatalf("exact ratio 8.0 drift=%v ok=%v want 0", v, ok)
+	}
+	cExact.reconcileHostWrites()
+	if got := strings.TrimSpace(testutil.ReadFile(t, directHash)); got != "32768" {
+		t.Fatalf("exact 8.0 hashsize mutated to %q", got)
+	}
+}

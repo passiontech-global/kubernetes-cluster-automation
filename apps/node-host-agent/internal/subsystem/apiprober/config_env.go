@@ -63,12 +63,12 @@ func resolveProberInputs(wd *watchdogconf.Config,
 			g.SocketPath, defaultSocketPath),
 		envx.StrOrKnob(envnames.EnvApiproberBackend, &pi.backend,
 			g.BackendName, defaultBackendName),
-		// empty env → nil → the conf's companion set.
+		// empty env → nil → the conf's companion set (filtered against effective primary).
 		{Name: envnames.EnvApiproberCompanionBackends, Resolve: func(k string) {
 			if l := envx.List(k); l != nil {
 				pi.companions = l
 			} else {
-				pi.companions = g.CompanionBackends
+				pi.companions = filterCompanions(g.companionSource(), pi.backend)
 			}
 		}},
 		envx.StrOrKnob(envnames.EnvApiproberMode, &pi.mode,

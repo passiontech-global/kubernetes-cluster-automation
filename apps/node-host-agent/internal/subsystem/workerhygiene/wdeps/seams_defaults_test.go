@@ -7,11 +7,15 @@ package wdeps_test
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
@@ -226,5 +230,38 @@ func TestApplyDefaultsCiliumMetricsWiring(t *testing.T) {
 	}
 	if _, err := custom.Seams.Probe.HTTPGetBody(context.Background(), "http://example", time.Second); err != nil || !called {
 		t.Fatalf("custom HTTPGetBody override not preserved: called=%v err=%v", called, err)
+	}
+}
+
+func TestApplyDefaultsPodLogFnBounded(t *testing.T) {
+	// M-38: PodLogFn must pass limitBytes on PodLogOptions AND bound the
+	// streamed body via io.LimitReader(256<<10) so a huge single log line
+	// cannot OOM the agent.
+	var sawLimitBytes string
+	oversized := strings.Repeat("x", (300 << 10))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawLimitBytes = r.URL.Query().Get("limitBytes")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(oversized))
+	}))
+	defer srv.Close()
+
+	cs, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg wdeps.Config
+	cfg.Client = cs
+	cfg.ApplyDefaults()
+
+	out, err := cfg.Seams.Probe.PodLogFn(context.Background(), "ns", "pod", 50)
+	if err != nil {
+		t.Fatalf("PodLogFn: %v", err)
+	}
+	if sawLimitBytes != "262144" {
+		t.Fatalf("limitBytes query = %q, want 262144", sawLimitBytes)
+	}
+	if len(out) != 256<<10 {
+		t.Fatalf("len(out) = %d, want %d (256 KiB cap)", len(out), 256<<10)
 	}
 }

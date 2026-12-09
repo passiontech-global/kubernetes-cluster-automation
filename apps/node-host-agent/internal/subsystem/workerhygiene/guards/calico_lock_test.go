@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -331,6 +332,42 @@ func TestCalicoLockPeerReadinessAndLease(t *testing.T) {
 		// Next call immediately succeeds without hitting cooldown!
 		if !c.tryRestartCalicoPod(ctx, nil, localFelix, calicoRestartOpts{kindLabel: "route-stall", actionCounterLabel: "pod_delete", actionReason: "2"}) {
 			t.Fatal("subsequent restart after failed delete must succeed immediately")
+		}
+	})
+
+	t.Run("stamps_pod_healed_before_pod_delete", func(t *testing.T) {
+		d, f := gDeps(t)
+		d.Cfg.NodeName = "node-a"
+		d.Cfg.Coord = nodecoord.NewKube(d.Cfg.NodeName, f.CS)
+		readyPeer := makeCalicoPod("kube-system", "calico-node-bbbbb", "node-b", "uid-peer", true)
+		localFelix := makeCalicoPod("kube-system", "calico-node-aaaaa", "node-a", "uid-local", true)
+		for _, p := range []*corev1.Pod{readyPeer, localFelix} {
+			if _, err := f.CS.CoreV1().Pods("kube-system").Create(ctx, p, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		var stampedNode bool
+		f.CS.PrependReactor("patch", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+			stampedNode = true
+			return false, nil, nil
+		})
+		var patchSeenBeforeDelete bool
+		f.CS.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			patchSeenBeforeDelete = stampedNode
+			return false, nil, nil
+		})
+
+		c := &CalicoCheck{d: d}
+		if !c.tryRestartCalicoPod(ctx, nil, localFelix, calicoRestartOpts{
+			kindLabel:          "route-stall",
+			actionCounterLabel: "pod_delete",
+			actionReason:       "order-check",
+		}) {
+			t.Fatal("expected tryRestartCalicoPod to succeed")
+		}
+		if !patchSeenBeforeDelete {
+			t.Fatal("StampPodHealed node patch must be issued BEFORE Pods().Delete")
 		}
 	})
 }

@@ -257,6 +257,25 @@ func (c *autoscalerPostureCheck) disableConflictingVPA(
 
 	ts := now.UTC().Format(time.RFC3339)
 	restoreMode := cmp.Or(prevMode, "Auto")
+	patch, mErr := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"annotations": map[string]any{
+				autoscalerVPAOffPrevModeAnno:   restoreMode,
+				autoscalerVPAOffDisabledAtAnno: ts,
+			},
+		},
+		"spec": map[string]any{
+			"updatePolicy": map[string]any{
+				"updateMode": "Off",
+			},
+		},
+	})
+	if mErr != nil {
+		deps.RefundTarget(ctx, CheckNameAutoscalerQuotaPostureGuard, breakerKey, now)
+		deps.RefundGrant(ctx, now)
+		deps.IncError(ctx)
+		return
+	}
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
 		CS:            deps.CS,
 		Obj:           vpa,
@@ -269,22 +288,6 @@ func (c *autoscalerPostureCheck) disableConflictingVPA(
 		TargetKey:     breakerKey,
 		Policy:        deps.Policy,
 	}, func(pctx context.Context) error {
-		patch, mErr := json.Marshal(map[string]any{
-			"metadata": map[string]any{
-				"annotations": map[string]any{
-					autoscalerVPAOffPrevModeAnno:   restoreMode,
-					autoscalerVPAOffDisabledAtAnno: ts,
-				},
-			},
-			"spec": map[string]any{
-				"updatePolicy": map[string]any{
-					"updateMode": "Off",
-				},
-			},
-		})
-		if mErr != nil {
-			return mErr
-		}
 		_, pErr := deps.Dyn.Resource(autoscalerPostureVPAGVR).Namespace(ns).Patch(pctx, name, types.MergePatchType, patch, metav1.PatchOptions{})
 		return pErr
 	})
@@ -301,6 +304,8 @@ func (c *autoscalerPostureCheck) disableConflictingVPA(
 		return
 	}
 
+	kube.RecordAnnoPatch(ctx, vpa, patch)
+	deps.InvalidateUnstructuredGVR(ctx, autoscalerPostureVPAGVR)
 	c.vpaDisableCooldown.Stamp(cooldownKey, now)
 	autoscalerVPAConflictDisablesTotal.WithLabelValues(resStr).Inc()
 	_ = em.Emit(ctx, "vpa-off/"+fluxKey, k8sevents.WarningEvent{

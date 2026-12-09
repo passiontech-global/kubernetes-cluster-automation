@@ -1710,9 +1710,45 @@ func TestSubSatAndPolicyOverflowGuards(t *testing.T) {
 	if err == nil || pf != nil {
 		t.Fatalf("expected overflow rejection for ctrf_ledger_max_mib, got pf=%+v err=%v", pf, err)
 	}
+	// L-30: buckets.bun.{high_gib,low_gib} also reject <<30 int64 overflows.
+	if pf, err = parsePolicyYAML([]byte("buckets:\n  bun:\n    high_gib: 10737418240\n")); err == nil || pf != nil {
+		t.Fatalf("expected overflow rejection for buckets.bun.high_gib, got pf=%+v err=%v", pf, err)
+	}
+	if pf, err = parsePolicyYAML([]byte("buckets:\n  bun:\n    low_gib: 10737418240\n")); err == nil || pf != nil {
+		t.Fatalf("expected overflow rejection for buckets.bun.low_gib, got pf=%+v err=%v", pf, err)
+	}
 	t.Setenv("NODE_HOST_AGENT_TEST_BOUNDED_GIB", "10737418240")
 	if got := positiveEnvInt("NODE_HOST_AGENT_TEST_BOUNDED_GIB", 45); got != 45 {
 		t.Fatalf("positiveEnvInt overflow=%d want default 45", got)
+	}
+}
+
+func TestSlowScanNotMarkedWhenTrashGenChanged(t *testing.T) {
+	// M-31: if SweepTrash advances trashGen while a slow-scan Sweep is in flight,
+	// markSlowScanIfUnchanged must NOT stamp lastSlowScan, preventing baggageclaim_bytes=0
+	// from staying pinned for SlowScanInterval (1h).
+	p := ccPruner(t, nil)
+	genBefore := p.trashGen.Load()
+	p.resetBaggageclaimOnTrash()
+	t1 := p.cfg.Clock.Now()
+	p.markSlowScanIfUnchanged(t1, genBefore)
+	if !p.shouldRunSlowScanWith(p.cfg, t1.Add(time.Minute), 0, false) {
+		t.Fatal("lastSlowScan was stamped despite trashGen advancing; next sweep would skip slow scan")
+	}
+
+	// Matching generation DOES stamp lastSlowScan.
+	genCurrent := p.trashGen.Load()
+	p.markSlowScanIfUnchanged(t1, genCurrent)
+	if p.shouldRunSlowScanWith(p.cfg, t1.Add(time.Minute), 0, false) {
+		t.Fatal("expected slow scan to stay throttled when trashGen was unchanged")
+	}
+}
+
+func TestPruneNodeDepsUnderflowClamped(t *testing.T) {
+	// M-28: concurrent growth or size mismatch between pass 1 (sz) and pass 2 (freed)
+	// in pruneVersionedToolOpenRoot must clamp to 0 instead of underflowing uint64.
+	if got := subSat(1024, 4096); got != 0 {
+		t.Fatalf("subSat(1024, 4096) = %d, want 0", got)
 	}
 }
 
@@ -1993,5 +2029,30 @@ func TestTrashSubtreeNestedMountBoundarySkipDir(t *testing.T) {
 	}
 	if _, serr := os.Stat(mountFile); serr != nil {
 		t.Fatalf("cross-device mounted file was deleted (fallback ran?): %v", serr)
+	}
+}
+
+func TestConfigFromEnvClampsOverflowingGiBOverrides(t *testing.T) {
+	t.Setenv("NODE_HOST_AGENT_CONCOURSE_CACHE_GLOBAL_CAP_GIB", "10737418240")
+	t.Setenv("NODE_HOST_AGENT_CONCOURSE_CACHE_GLOBAL_LOW_GIB", "10737418240")
+	t.Setenv("NODE_HOST_AGENT_CONCOURSE_GO_BUILD_CAP_GIB", "10737418240")
+	t.Setenv("NODE_HOST_AGENT_CONCOURSE_CAS_PKGS_CAP_GIB", "10737418240")
+
+	knobs := ConfigFromEnv()
+	cfg := knobs.Config
+	if cfg.GlobalHighMark != ccGlobalHigh || cfg.GlobalLowMark != ccGlobalLow {
+		t.Fatalf("overflowed global marks: low=%d high=%d want %d/%d", cfg.GlobalLowMark, cfg.GlobalHighMark, ccGlobalLow, ccGlobalHigh)
+	}
+	if cfg.GoBuildHighMark != ccGoBuildHigh || cfg.GoBuildLowMark <= 0 || cfg.GoBuildLowMark >= cfg.GoBuildHighMark {
+		t.Fatalf("overflowed go-build marks: low=%d high=%d", cfg.GoBuildLowMark, cfg.GoBuildHighMark)
+	}
+	if cfg.CasPkgsHighMark != ccCasPkgsHigh || cfg.CasPkgsLowMark != ccCasPkgsLow {
+		t.Fatalf("overflowed cas-pkgs marks: low=%d high=%d want %d/%d", cfg.CasPkgsLowMark, cfg.CasPkgsHighMark, ccCasPkgsLow, ccCasPkgsHigh)
+	}
+	if low := defaultGlobalLowBytes(10737418240); low <= 0 {
+		t.Fatalf("defaultGlobalLowBytes overflowed: %d", low)
+	}
+	if low := defaultCasPkgsLowBytes(10737418240); low <= 0 {
+		t.Fatalf("defaultCasPkgsLowBytes overflowed: %d", low)
 	}
 }

@@ -783,6 +783,7 @@ func runTier2Tests(t *testing.T, binPath string, sem chan struct{}) {
 					OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "shared-workload-rs", UID: "rs-shared", Controller: &ctrl}},
 				},
 				Spec: corev1.PodSpec{
+					NodeName: "node-a",
 					Containers: []corev1.Container{
 						{Name: "app", Image: "redis:7", Ports: []corev1.ContainerPort{{ContainerPort: 6379}}},
 						{Name: "linkerd-proxy", Image: "cr.l5d.io/linkerd/proxy:v2"},
@@ -799,8 +800,8 @@ func runTier2Tests(t *testing.T, binPath string, sem chan struct{}) {
 				"NODE_AUTOMATION_HEAL_BUDGET_MAX=1",
 				"NODE_AUTOMATION_HEAL_FLUX_CONFLICT_LOOP_MAX=1",
 			}, "linkerd-protocol-detection-stall,deployment-rollout-wedge,cluster-health-probes")
-			srv.waitForRequest(t, proc, 15*time.Second, "linkerd pod DELETE using released workload reservation", func(r reqRecord) bool {
-				return r.Method == http.MethodDelete && r.Path == "/api/v1/namespaces/apps/pods/shared-workload-rs-pod"
+			srv.waitForRequest(t, proc, 15*time.Second, "linkerd pod eviction using released workload reservation", func(r reqRecord) bool {
+				return r.Method == http.MethodPost && r.Path == "/api/v1/namespaces/apps/pods/shared-workload-rs-pod/eviction"
 			})
 			samples := waitForMetric(t, metricsURL, proc, 15*time.Second, "gitops conflict >= 1", func(s []metricSample) bool {
 				v, ok := findMetric(s, "node_automation_heal_gitops_conflict_total", map[string]string{"manager": "helm-controller"})

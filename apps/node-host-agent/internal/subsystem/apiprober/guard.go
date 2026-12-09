@@ -36,15 +36,26 @@ type GuardDefaults struct {
 	SocketPath        string
 	BackendName       string
 	CompanionBackends []string
-	StaticBackends    []StaticBackend
-	Mode              string
-	TokenFile         string
-	CAFile            string
-	TLSServerName     string // API_PROBER_TLS_SERVER_NAME
-	GapMin            int64  // GAP_MIN
-	FailCycles        int    // FAIL_CYCLES
-	FrozenCycles      int    // FROZEN_CYCLES
-	RecoverCycles     int    // RECOVER_CYCLES
+	// rawCompanionBackends retains all deduplicated HAPROXY_BACKENDS
+	// entries before stripping defaultBackendName so env-overridden
+	// primary backends do not lose defaultBackendName as a companion (L-17).
+	rawCompanionBackends []string
+	StaticBackends       []StaticBackend
+	Mode                 string
+	TokenFile            string
+	CAFile               string
+	TLSServerName        string // API_PROBER_TLS_SERVER_NAME
+	GapMin               int64  // GAP_MIN
+	FailCycles           int    // FAIL_CYCLES
+	FrozenCycles         int    // FROZEN_CYCLES
+	RecoverCycles        int    // RECOVER_CYCLES
+}
+
+func (g GuardDefaults) companionSource() []string {
+	if len(g.rawCompanionBackends) > 0 {
+		return g.rawCompanionBackends
+	}
+	return g.CompanionBackends
 }
 
 // GuardReloader hands out the cached parse of guard.conf via
@@ -115,10 +126,18 @@ func parseGuardConf(data []byte) (GuardDefaults, error) {
 	// when HAPROXY_BACKEND is omitted), so only the rest are
 	// companions (double-applying an enable/disable is a no-op but
 	// logs and metrics would double-count it).
+	seenRaw := make(map[string]bool)
 	primary := firstNonEmpty(g.BackendName, defaultBackendName)
 	seenCompanions := map[string]bool{primary: true}
 	for b := range strings.FieldsSeq(vars["HAPROXY_BACKENDS"]) {
-		if b == "" || seenCompanions[b] {
+		if b == "" {
+			continue
+		}
+		if !seenRaw[b] {
+			seenRaw[b] = true
+			g.rawCompanionBackends = append(g.rawCompanionBackends, b)
+		}
+		if seenCompanions[b] {
 			continue
 		}
 		seenCompanions[b] = true

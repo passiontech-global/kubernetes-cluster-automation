@@ -3,10 +3,13 @@ package shared
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -56,5 +59,47 @@ func TestCountReconcileSuccessPassesResultThrough(t *testing.T) {
 	if c := reconcileErrorCount(t, "test-counted-ok"); c != before {
 		t.Fatalf("error counter = %v, want %v — a nil return must not IncError",
 			c, before)
+	}
+}
+
+type reconcileCaptureLogSink struct {
+	errMsg string
+	kv     []any
+}
+
+func (s *reconcileCaptureLogSink) Init(logr.RuntimeInfo)          {}
+func (s *reconcileCaptureLogSink) Enabled(int) bool               { return true }
+func (s *reconcileCaptureLogSink) Info(int, string, ...any)       {}
+func (s *reconcileCaptureLogSink) WithValues(...any) logr.LogSink { return s }
+func (s *reconcileCaptureLogSink) WithName(string) logr.LogSink   { return s }
+func (s *reconcileCaptureLogSink) Error(_ error, msg string, keysAndValues ...any) {
+	s.errMsg = msg
+	s.kv = append(s.kv, keysAndValues...)
+}
+
+func TestCountReconcilePanicLogsStackAndIncrementsError(t *testing.T) {
+	sink := &reconcileCaptureLogSink{}
+	logCtx := logf.IntoContext(ctx, logr.New(sink))
+	r := CountReconcile("test-counted-panic",
+		func(context.Context, reconcile.Request) (ctrl.Result, error) {
+			panic("boom-reconcile")
+		})
+
+	before := reconcileErrorCount(t, "test-counted-panic")
+	_, err := r.Reconcile(logCtx, FixedSweepRequest("test")[0])
+	if err == nil || !strings.Contains(err.Error(), "panic in reconcile: boom-reconcile") {
+		t.Fatalf("Reconcile panic err = %v, want panic message", err)
+	}
+	if got := reconcileErrorCount(t, "test-counted-panic"); got != before+1 {
+		t.Fatalf("error counter = %v, want %v", got, before+1)
+	}
+	var stack string
+	for i := 0; i+1 < len(sink.kv); i += 2 {
+		if sink.kv[i] == "stack" {
+			stack, _ = sink.kv[i+1].(string)
+		}
+	}
+	if !strings.Contains(stack, "TestCountReconcilePanicLogsStackAndIncrementsError") {
+		t.Fatalf("expected stack trace in panic error log, got kv=%v", sink.kv)
 	}
 }

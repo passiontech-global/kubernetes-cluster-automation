@@ -205,7 +205,7 @@ func TestOrphanContainerdSnapshotsTwoSweepConfirmAndMaintenanceHold(t *testing.T
 		e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
 		e.H.Cfg.Disk.OrphanSnapshotPruneEnabled = true
 		e.H.Cfg.MountinfoFile = filepath.Join(t.TempDir(), "mountinfo")
-		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "")
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "10 1 0:1 / / rw - ext4 /dev/sda1 rw\n")
 		liveDir := seedSnapshotDir(t, snapRoot, "20", strings.Repeat("b", 100), e.Now.Add(-2*time.Hour))
 		orphanDir := seedSnapshotDir(t, snapRoot, "99", strings.Repeat("x", 100), e.Now.Add(-2*time.Hour))
 		seedSnapshotMetaDB(t, metaPath, map[string]uint64{
@@ -246,7 +246,7 @@ func TestOrphanContainerdSnapshotsTwoSweepConfirmAndMaintenanceHold(t *testing.T
 		e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
 		e.H.Cfg.Disk.OrphanSnapshotPruneEnabled = true
 		e.H.Cfg.MountinfoFile = filepath.Join(t.TempDir(), "mountinfo")
-		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "")
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "10 1 0:1 / / rw - ext4 /dev/sda1 rw\n")
 		orphanDir := seedSnapshotDir(t, snapRoot, "99", strings.Repeat("x", 100), e.Now.Add(-2*time.Hour))
 		seedSnapshotMetaDB(t, metaPath, map[string]uint64{})
 
@@ -385,7 +385,7 @@ func TestOrphanContainerdSnapshotsThrottleHonoredBelowMinBytesAndOnCooldown(t *t
 		snapRoot := filepath.Join(tmp, "snapshots")
 		metaDB := filepath.Join(tmp, "metadata.db")
 		mi := filepath.Join(tmp, "mountinfo")
-		wdepstest.WriteFile(t, mi, "")
+		wdepstest.WriteFile(t, mi, "10 1 0:1 / / rw - ext4 /dev/sda1 rw\n")
 		e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
 		e.H.Cfg.Disk.OrphanSnapshotPruneEnabled = true
 		e.H.Cfg.MountinfoFile = mi
@@ -645,6 +645,62 @@ func TestOrphanContainerdSnapshotsMetaDBCacheAndFreshMountinfoBeforePrune(t *tes
 		}
 		if _, err := os.Stat(orphanDir); err != nil {
 			t.Fatalf("newly mounted snapshot 99 was pruned despite live mountinfo: %v", err)
+		}
+	})
+
+	t.Run("prune_fails_closed_on_empty_fresh_mountinfo", func(t *testing.T) {
+		e := fixture(t)
+		snapRoot := filepath.Join(t.TempDir(), "snapshots")
+		metaPath := filepath.Join(filepath.Dir(snapRoot), "metadata.db")
+		e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
+		e.H.Cfg.Disk.OrphanSnapshotPruneEnabled = true
+		miPath := filepath.Join(t.TempDir(), "mountinfo")
+		wdepstest.WriteFile(t, miPath, "")
+		e.H.Cfg.MountinfoFile = miPath
+
+		orphanDir := seedSnapshotDir(t, snapRoot, "99", strings.Repeat("x", 100), e.Now.Add(-2*time.Hour))
+		seedSnapshotMetaDB(t, metaPath, map[string]uint64{})
+
+		cachedMI := "36 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+		chk := e.H.Check(wdeps.CheckOrphanContainerdSnapshots)
+		chk.Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive:  true,
+			MountinfoOnce: func() ([]byte, error) { return []byte(cachedMI), nil },
+		})
+
+		if _, err := os.Stat(orphanDir); err != nil {
+			t.Fatalf("snapshot 99 should survive when fresh mountinfo has 0 entries: %v", err)
+		}
+	})
+
+	t.Run("aborts_metadb_copy_when_scratch_fs_lacks_2x_free_space", func(t *testing.T) {
+		e := fixture(t)
+		snapRoot := filepath.Join(t.TempDir(), "snapshots")
+		metaPath := filepath.Join(filepath.Dir(snapRoot), "metadata.db")
+		e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
+		e.H.Cfg.Disk.OrphanSnapshotPruneEnabled = true
+		miPath := filepath.Join(t.TempDir(), "mountinfo")
+		wdepstest.WriteFile(t, miPath, "36 1 8:1 / / rw - ext4 /dev/sda1 rw\n")
+		e.H.Cfg.MountinfoFile = miPath
+
+		orphanDir := seedSnapshotDir(t, snapRoot, "99", strings.Repeat("x", 100), e.Now.Add(-2*time.Hour))
+		seedSnapshotMetaDB(t, metaPath, map[string]uint64{})
+		st, err := os.Stat(metaPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		chk := wdepstest.Check[*whruntime.OrphanContainerdSnapshotsCheck](e.H, wdeps.CheckOrphanContainerdSnapshots)
+		chk.MetaDBScratchAvailFn = func(string) (uint64, error) {
+			return uint64(st.Size()*2 - 1), nil
+		}
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+
+		if _, err := os.Stat(orphanDir); err != nil {
+			t.Fatalf("snapshot 99 should survive when scratch FS has < 2x metadata.db size free: %v", err)
+		}
+		if got := promtestutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckOrphanContainerdSnapshots, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1 when scratch FS lacks 2x metadata.db space", got)
 		}
 	})
 }

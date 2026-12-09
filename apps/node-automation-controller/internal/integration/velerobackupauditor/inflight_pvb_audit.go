@@ -108,7 +108,7 @@ func (a *veleroBackupAuditor) auditWedgedTransferKind(ctx context.Context,
 	// Visit each page in the callback — only the per-object signals
 	// (series emissions, cleanup counter, cooldown stamps) survive
 	// the page; the object bodies die with it.
-	err := a.veleroListEach(ctx, gvr, func(page []unstructured.Unstructured) error {
+	err := a.veleroListEach(ctx, gvr, func() { seen.Begin() }, func(page []unstructured.Unstructured) error {
 		for i := range page {
 			obj := &page[i]
 			phase, _ := k8smeta.NestedString(obj.Object, "status", "phase")
@@ -202,7 +202,7 @@ func (a *veleroBackupAuditor) auditDataMovement(ctx context.Context) error {
 		k8smeta.GVRVeleroDataUpload, k8smeta.GVRVeleroDataDownload,
 	} {
 		kind := gvr.Resource
-		err := a.veleroListEach(ctx, gvr, func(page []unstructured.Unstructured) error {
+		err := a.veleroListEach(ctx, gvr, nil, func(page []unstructured.Unstructured) error {
 			for i := range page {
 				u := &page[i]
 				phase, _ := k8smeta.NestedString(u.Object, "status", "phase")

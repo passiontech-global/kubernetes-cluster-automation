@@ -3,6 +3,7 @@ package apiprober
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -439,6 +440,147 @@ func TestEmergencyUndrainBlockedByForeignOwnerAndAllowedWhenOnlyAPIProber(t *tes
 		}
 		if got := ledger.Owners("kube_apiserver", "hub1"); len(got) != 0 {
 			t.Fatalf("expected apiprober claim released after emergency enable, got %v", got)
+		}
+	})
+}
+
+// M-24: ArbitrateEnable blocks foreign-owned companion recovery, steady-state
+// b.up() does not enable unowned companions, and external-owner hold logs are
+// edge-latched instead of spamming every 30s.
+func TestDrainArbitrationUnownedCompanionsAndEdgeLatchedHoldLog(t *testing.T) {
+	t.Run("foreign_owned_companion_not_enabled_on_primary_recovery", func(t *testing.T) {
+		dir := t.TempDir()
+		ledger := hoststate.NewHAProxyDrainLedger(dir)
+		bad := newAPIStub(t)
+		good := newAPIStub(t)
+		ha := newFakeHAProxy(t, [2]string{"hub1", bad.addr()}, [2]string{"hub2", good.addr()})
+
+		p, err := New(Config{
+			SocketPath:        ha.sockPath,
+			BackendName:       "kube_apiserver",
+			CompanionBackends: []string{"konn_back"},
+			WatchdogStateDir:  dir,
+			DrainLedger:       ledger,
+			Mode:              ModeEnforce,
+			FailCycles:        1,
+			FrozenCycles:      1,
+			RecoverCycles:     1,
+			GapMin:            10,
+			HTTPClient:        bad.srv.Client(),
+			TokenFile:         "",
+			GuardSrc:          NewGuardReloader(t.TempDir()+"/absent.conf", GuardDefaults{}),
+		}, prometheus.NewRegistry())
+		if err != nil {
+			t.Fatal(err)
+		}
+		bad.set(100, 200)
+		good.set(100, 100)
+		p.Cycle(context.Background())
+
+		// ccm_lease_loss also holds companion konn_back/hub1 in MAINT.
+		if err := ledger.EnterFrom("konn_back", "hub1", hoststate.HAProxyOwnerCCMLeaseLoss); err != nil {
+			t.Fatal(err)
+		}
+
+		// Primary recovers (0 remaining owners on primary), so primary is re-enabled;
+		// companion remains held by ccm_lease_loss and MUST NOT be enabled.
+		bad.set(300, 300)
+		before := len(ha.commands())
+		p.Cycle(context.Background())
+
+		newCmds := ha.commands()[before:]
+		if !hasCmd(newCmds, "enable server kube_apiserver/hub1") {
+			t.Fatalf("expected primary enable, cmds=%v", newCmds)
+		}
+		if hasCmd(newCmds, "enable server konn_back/hub1") {
+			t.Fatalf("enabled foreign-owned companion konn_back/hub1: cmds=%v", newCmds)
+		}
+		if got := ledger.Owners("konn_back", "hub1"); !slices.Equal(got, []string{hoststate.HAProxyOwnerCCMLeaseLoss}) {
+			t.Fatalf("companion owners=%v want [ccm_lease_loss]", got)
+		}
+	})
+
+	t.Run("steady_state_up_does_not_enable_unowned_companions", func(t *testing.T) {
+		dir := t.TempDir()
+		ledger := hoststate.NewHAProxyDrainLedger(dir)
+		s1 := newAPIStub(t)
+		s2 := newAPIStub(t)
+		s1.set(300, 300)
+		s2.set(300, 300)
+		ha := newFakeHAProxy(t, [2]string{"hub1", s1.addr()}, [2]string{"hub2", s2.addr()})
+
+		p, err := New(Config{
+			SocketPath:        ha.sockPath,
+			BackendName:       "kube_apiserver",
+			CompanionBackends: []string{"konn_back"},
+			WatchdogStateDir:  dir,
+			DrainLedger:       ledger,
+			Mode:              ModeEnforce,
+			FailCycles:        1,
+			FrozenCycles:      1,
+			RecoverCycles:     1,
+			GapMin:            10,
+			HTTPClient:        s1.srv.Client(),
+			TokenFile:         "",
+			GuardSrc:          NewGuardReloader(t.TempDir()+"/absent.conf", GuardDefaults{}),
+		}, prometheus.NewRegistry())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for range 3 {
+			p.Cycle(context.Background())
+		}
+		if hasCmd(ha.commands(), "enable server konn_back/hub1") {
+			t.Fatalf("steady-state b.up() enabled unowned companion konn_back/hub1: %v", ha.commands())
+		}
+	})
+
+	t.Run("external_owner_hold_log_edge_latched", func(t *testing.T) {
+		buf := captureSlog(t)
+		dir := t.TempDir()
+		ledger := hoststate.NewHAProxyDrainLedger(dir)
+		s1 := newAPIStub(t)
+		s2 := newAPIStub(t)
+		ha := newFakeHAProxy(t, [2]string{"hub1", s1.addr()}, [2]string{"hub2", s2.addr()})
+		p, err := New(Config{
+			SocketPath:        ha.sockPath,
+			BackendName:       "kube_apiserver",
+			CompanionBackends: []string{"konn_back"},
+			WatchdogStateDir:  dir,
+			DrainLedger:       ledger,
+			Mode:              ModeEnforce,
+			FailCycles:        1,
+			FrozenCycles:      1,
+			RecoverCycles:     1,
+			GapMin:            10,
+			HTTPClient:        s1.srv.Client(),
+			TokenFile:         "",
+			GuardSrc:          NewGuardReloader(t.TempDir()+"/absent.conf", GuardDefaults{}),
+		}, prometheus.NewRegistry())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// ccm_lease_loss holds primary MAINT across 5 healthy apiprober cycles.
+		if err := ledger.EnterFrom("kube_apiserver", "hub1", hoststate.HAProxyOwnerCCMLeaseLoss); err != nil {
+			t.Fatal(err)
+		}
+		ha.mu.Lock()
+		ha.disabled["hub1"] = true
+		ha.mu.Unlock()
+		s1.set(300, 300)
+		s2.set(300, 300)
+
+		for range 5 {
+			p.Cycle(context.Background())
+		}
+		if hasCmd(ha.commands(), "enable server konn_back/hub1") {
+			t.Fatalf("M-24: enabled unowned companion while ccm_lease_loss holds primary: %v", ha.commands())
+		}
+		holdCount := strings.Count(buf.String(), "holding HAProxy server in MAINT")
+		if holdCount != 1 {
+			t.Fatalf("M-24: hold log count=%d want 1 (edge-latched across 5 cycles)\nlogs:\n%s", holdCount, buf.String())
 		}
 	})
 }

@@ -147,7 +147,6 @@ type HCPGuardianCheck struct {
 	konnDiffStreak   map[types.UID]int
 	konnRemovedLogAt map[types.UID]time.Time
 	konnCPCooldown   state.CooldownSet
-	konnBreaker      *heal.TargetBreaker
 	clientMu         sync.Mutex
 	clusterClient    map[string]cachedClusterClient
 
@@ -197,7 +196,6 @@ func newHCPGuardianCheckWithSpec(d *probefw.Deps) (*HCPGuardianCheck, *probefw.M
 		logCursor:          map[types.UID]time.Time{},
 		konnDiffStreak:     map[types.UID]int{},
 		konnRemovedLogAt:   map[types.UID]time.Time{},
-		konnBreaker:        heal.NewTargetBreaker(konnBreakerMaxHeals, konnBreakerWindow),
 		clusterClient:      map[string]cachedClusterClient{},
 	}
 	mc := probefw.NewManagedCheck(d, probefw.CheckSpec{

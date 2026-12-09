@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -55,6 +56,9 @@ type backendState struct {
 	// RAM-only — it dedupes LOG lines, carries no verdict state, and
 	// a restart re-logging one line is correct behavior.
 	probeErr string
+	// foreignHold edge-latches the external drain-owner set holding
+	// primary MAINT so repeated 30s cycles log once per episode.
+	foreignHold string
 
 	// On-disk witness sync state populated by loadState and kept in
 	// sync by saveState so healthy steady-state cycles skip redundant
@@ -69,10 +73,20 @@ type backendState struct {
 }
 
 type diskFileState struct {
-	known   bool
-	present bool
-	val     int64
-	hasVal  bool
+	known      bool
+	present    bool
+	val        int64
+	hasVal     bool
+	verifiedAt time.Time
+}
+
+const gapDiskVerifyInterval = 5 * time.Minute
+
+func (p *Prober) clockNow() time.Time {
+	if p.cfg.Clock != nil {
+		return p.cfg.Clock.Now()
+	}
+	return time.Now()
 }
 
 func (p *Prober) stateFor(name string) *backendState {
@@ -169,6 +183,7 @@ func dashedIP(addr string) string { return hoststate.DashedHost(addr) }
 // cycles avoid redundant ReadFile/WriteFile syscalls per backend every 30s.
 func (p *Prober) writeGapFile(dir string, b backend, gap int64) {
 	f := filepath.Join(dir, "apibe-gap-"+dashedIP(b.Addr))
+	now := p.clockNow()
 	p.gapDiskMu.Lock()
 	defer p.gapDiskMu.Unlock()
 	if p.gapDisk == nil {
@@ -176,10 +191,20 @@ func (p *Prober) writeGapFile(dir string, b backend, gap int64) {
 	}
 	if df, ok := p.gapDisk[f]; ok {
 		if df.known && df.present && df.hasVal && df.val == gap {
-			return
+			age := now.Sub(df.verifiedAt)
+			if !df.verifiedAt.IsZero() && age >= 0 && age < gapDiskVerifyInterval {
+				return
+			}
+			if _, err := os.Stat(f); err == nil {
+				df.verifiedAt = now
+				p.gapDisk[f] = df
+				return
+			}
+			delete(p.gapDisk, f)
 		}
 	} else {
 		if _, df := readStateFile(f); df.hasVal && df.val == gap {
+			df.verifiedAt = now
 			p.gapDisk[f] = df
 			return
 		}
@@ -195,7 +220,7 @@ func (p *Prober) writeGapFile(dir string, b backend, gap int64) {
 		)
 		return
 	}
-	p.gapDisk[f] = diskFileState{known: true, present: true, val: gap, hasVal: true}
+	p.gapDisk[f] = diskFileState{known: true, present: true, val: gap, hasVal: true, verifiedAt: now}
 }
 
 // staleLatched reports whether b's stale latch file exists — a

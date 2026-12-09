@@ -422,3 +422,64 @@ func TestOrphanRBDUnmapFiveInvariants(t *testing.T) {
 		}
 	})
 }
+
+func TestOrphanRBDUnmapFreshVerifyBeforeUnmap(t *testing.T) {
+	t.Run("fresh_mountinfo_empty_fails_closed", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.Ctr.OrphanRBDUnmapEnabled = true
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "")
+		seedRBDDevice(t, e, "0", "252:0", "img0", "pool0", true)
+
+		var cmds [][]string
+		e.H.Cfg.Seams.Host.HostExecFn = func(_ context.Context, _ time.Duration, name string, args ...string) (string, error) {
+			cmds = append(cmds, append([]string{name}, args...))
+			return "", nil
+		}
+
+		cachedMI := "36 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+		ce := &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			MountinfoOnce: func() ([]byte, error) {
+				return []byte(cachedMI), nil
+			},
+		}
+		runOrphanRBD3Cycles(t, e, ce)
+		if len(cmds) != 0 {
+			t.Fatalf("expected fail-closed 0 unmaps when fresh mountinfo is empty, got %v", cmds)
+		}
+	})
+
+	t.Run("fresh_proc_fd_opened_after_pids_cache_skips_unmap", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.Ctr.OrphanRBDUnmapEnabled = true
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "36 1 8:1 / / rw - ext4 /dev/sda1 rw\n")
+		seedRBDDevice(t, e, "0", "252:0", "img0", "pool0", true)
+
+		fdDir := filepath.Join(e.ProcDir, "8888", "fd")
+		if err := os.MkdirAll(fdDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/dev/rbd0", filepath.Join(fdDir, "3")); err != nil {
+			t.Fatal(err)
+		}
+
+		var cmds [][]string
+		e.H.Cfg.Seams.Host.HostExecFn = func(_ context.Context, _ time.Duration, name string, args ...string) (string, error) {
+			cmds = append(cmds, append([]string{name}, args...))
+			return "", nil
+		}
+
+		ce := &wdeps.CycleEnv{
+			WorkerActive:  true,
+			APIOK:         true,
+			MemoPodCgroup: true,
+			PidsOnce:      func() []int { return nil },
+			PidsOK:        func() bool { return true },
+		}
+		runOrphanRBD3Cycles(t, e, ce)
+		if len(cmds) != 0 {
+			t.Fatalf("expected fresh /proc/*/fd recheck to skip unmap, got %v", cmds)
+		}
+	})
+}

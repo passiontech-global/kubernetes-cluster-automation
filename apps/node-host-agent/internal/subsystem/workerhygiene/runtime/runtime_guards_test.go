@@ -1549,3 +1549,113 @@ func TestSubprocOOMFailedEmitOrInconclusiveAPIRetriesOnRecovery(t *testing.T) {
 		t.Fatalf("events=%+v err=%v", evs.Items, err)
 	}
 }
+
+func TestLocalPVQuotaSkipsCompletedAndFormatsFractionRatio(t *testing.T) {
+	pv := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-shared"},
+		Spec: corev1.PersistentVolumeSpec{
+			Capacity: corev1.ResourceList{
+				corev1.ResourceStorage: resource.MustParse("1Gi"),
+			},
+		},
+	}
+	pvc := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "default"},
+		Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pvc-shared"},
+	}
+	livePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "live-hog", Namespace: "default", UID: types.UID(wdepstest.UIDA)},
+		Spec: corev1.PodSpec{
+			NodeName: "node-a",
+			Volumes: []corev1.Volume{{
+				Name:         "data",
+				VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	// Completed pod listed AFTER livePod in API — must NOT clobber livePod in podByPV!
+	donePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "zzz-done-job", Namespace: "default", UID: types.UID(wdepstest.UIDB)},
+		Spec: corev1.PodSpec{
+			NodeName: "node-a",
+			Volumes: []corev1.Volume{{
+				Name:         "data",
+				VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+	}
+
+	e := fixture(t, pv, pvc, livePod, donePod)
+	e.DiskUsed = 0.85
+	prov := t.TempDir()
+	e.H.Cfg.Disk.LocalPVQuotaDir = prov
+	pvcDir := filepath.Join(prov, "pvc-shared")
+	if err := os.MkdirAll(pvcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bf, err := os.Create(filepath.Join(pvcDir, "big.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// ~1.5x (1.55Gi) to exercise non-rounded %.2gx formatting (not "2x").
+	if err := bf.Truncate(1664299827); err != nil {
+		t.Fatal(err)
+	}
+	_ = bf.Close()
+
+	// Both live and completed pods present; livePod has an active PID.
+	ce := &wdeps.CycleEnv{
+		WorkerActive: true,
+		APIOK:        true,
+		Pods:         []corev1.Pod{*livePod, *donePod},
+		TasksOnce: func() (map[string][]wdeps.CtrTask, bool) {
+			return map[string][]wdeps.CtrTask{
+				wdepstest.UIDA: {{Name: "app", PID: 42001, Live: true}},
+			}, true
+		},
+	}
+	chk := wdepstest.Check[*runtime.LocalPVQuotaCheck](e.H, wdeps.CheckLocalPVQuota)
+	for range 2 {
+		chk.Run(context.Background(), ce)
+		e.Now = e.Now.Add(e.H.Cfg.Interval)
+	}
+	evs, err := e.CS.EventsV1().Events("default").List(context.Background(), metav1.ListOptions{})
+	if err != nil || len(evs.Items) == 0 {
+		t.Fatalf("expected LocalPVQuotaExceeded event on live pod, err=%v events=%v", err, evs.Items)
+	}
+	if evs.Items[0].Regarding.Name != "live-hog" {
+		t.Fatalf("event attributed to %q instead of live-hog (Succeeded pod clobbered map)", evs.Items[0].Regarding.Name)
+	}
+	if !strings.Contains(evs.Items[0].Note, "1.6x") && !strings.Contains(evs.Items[0].Note, "1.5x") {
+		t.Fatalf("expected fractional ratio in event note, got %q", evs.Items[0].Note)
+	}
+}
+
+func TestCgroupDyingAllWritesFailDoesNotLogActionOrBumpCounter(t *testing.T) {
+	e := fixture(t)
+	cg := t.TempDir()
+	e.H.Cfg.Runtime.CgroupRoot = cg
+	wdepstest.WriteFile(t, filepath.Join(cg, "cgroup.stat"), "nr_dying_descendants 7000\n")
+	// Note: intentionally do NOT create /proc/sys/vm/drop_caches AND make cg read-only so memory.reclaim write fails too!
+	if err := os.Chmod(cg, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(cg, 0o755) })
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0555 does not block root writes")
+	}
+
+	chk := wdepstest.Check[*runtime.CgroupDyingCheck](e.H, wdeps.CheckCgroupDying)
+	ce := &wdeps.CycleEnv{WorkerActive: true}
+	chk.Run(context.Background(), ce)
+	chk.Run(context.Background(), ce)
+
+	if e.H.CgroupReclaimRuns != 0 {
+		t.Fatalf("CgroupReclaimRuns=%d want 0 when all reclaim writes fail", e.H.CgroupReclaimRuns)
+	}
+	if logs := e.LogLines(t); strings.Contains(logs, "ACTION: cgroup-dying-leak") {
+		t.Fatalf("unexpected ACTION log when all writes failed:\n%s", logs)
+	}
+}

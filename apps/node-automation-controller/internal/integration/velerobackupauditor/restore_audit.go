@@ -45,7 +45,11 @@ func (a *veleroBackupAuditor) auditRestores(ctx context.Context) error {
 	stuckCount := 0
 	var earliestStart time.Time
 
-	err := a.veleroListEach(ctx, veleroRestoreGVR, func(page []unstructured.Unstructured) error {
+	err := a.veleroListEach(ctx, veleroRestoreGVR, func() {
+		a.seenStuckRestore.Begin()
+		stuckCount = 0
+		earliestStart = time.Time{}
+	}, func(page []unstructured.Unstructured) error {
 		for i := range page {
 			r := &page[i]
 			phase, _ := k8smeta.NestedString(r.Object, "status", "phase")
