@@ -275,7 +275,7 @@ func (c *Collector) collectConntrack(ch chan<- prometheus.Metric) {
 				prometheus.GaugeValue, ratio, c.cfg.NodeName)
 			if c.cfg.ConntrackHashsizeGuardMode != envx.ModeOff {
 				drift := 0.0
-				if limit/buckets > 8 {
+				if kernelfail.ConntrackHashsizeDrifted(limit, buckets) {
 					drift = 1.0
 				}
 				ch <- prometheus.MustNewConstMetric(descCtHashsizeDrift,

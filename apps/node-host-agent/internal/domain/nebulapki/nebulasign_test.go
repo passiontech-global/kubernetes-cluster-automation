@@ -99,3 +99,40 @@ node-b:
 		t.Fatal("unknown --node want error")
 	}
 }
+
+func TestBuildSignJobsCIDRRelays(t *testing.T) {
+	dir := t.TempDir()
+	for name, content := range map[string]string{
+		"defaults.yaml": "interdc_nebula_enabled: true\ninterdc_marker_base: \"172.29.0\"\n",
+		"cluster.yaml":  "",
+		"interdc_nodes.yaml": `hub-a:
+  name: hub_a
+  ip: 10.0.0.1
+  marker_octet: 3
+  nebula_key: UHViQQ==
+  relay:
+    - ip: 10.20.0.5/24
+    - 198.51.100.9
+    - 203.0.113.0/25
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	topo, err := topology.Load(topology.Config{VarsDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := BuildSignJobs(topo, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 1 {
+		t.Fatalf("jobs=%d want 1", len(jobs))
+	}
+	want := "10.0.0.1/32,10.20.0.0/24,198.51.100.9/32,203.0.113.0/25"
+	if jobs[0].Subnets != want {
+		t.Fatalf("Subnets = %q, want %q", jobs[0].Subnets, want)
+	}
+}

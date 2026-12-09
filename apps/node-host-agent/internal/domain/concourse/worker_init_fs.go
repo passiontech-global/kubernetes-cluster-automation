@@ -90,9 +90,9 @@ func scaffoldPartitionDirs(root string, defaultMode os.FileMode, includePR bool)
 			continue
 		}
 		sd := filepath.Join(root, d)
-		if fi, err := os.Lstat(sd); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if fi, err := os.Lstat(sd); err == nil && (fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir()) {
 			if err := os.Remove(sd); err != nil {
-				return fmt.Errorf("remove scaffold symlink %s: %w", sd, err)
+				return fmt.Errorf("remove non-directory scaffold target %s: %w", sd, err)
 			}
 		}
 		mode := defaultMode

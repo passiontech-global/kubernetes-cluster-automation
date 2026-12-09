@@ -265,8 +265,14 @@ func (c *Collector) scrapeFSProbes() map[string]fsProbe {
 // (filesystem-readonly): the state-filesystem-readonly latch itself
 // is driven by refreshLatches on the ticker, never by this scrape.
 func (c *Collector) collectFilesystem(ch chan<- prometheus.Metric, sc scrapeCtx) {
+	if sc.fs == nil {
+		return
+	}
 	for _, mount := range c.cfg.FilesystemTargets {
-		pr := sc.fs[mount]
+		pr, probed := sc.fs[mount]
+		if !probed {
+			continue
+		}
 		st, stalled, ok := pr.st, pr.stalled, pr.ok
 		v := 0.0
 		if stalled {

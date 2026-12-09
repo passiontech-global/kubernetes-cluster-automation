@@ -678,3 +678,22 @@ func TestDiagEndpointDecode(t *testing.T) {
 		}
 	}
 }
+
+func TestMountinfoOver64KiBLineCounted(t *testing.T) {
+	cfg, _ := fixture(t)
+	longLower := strings.Repeat("/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/1234/fs:", 1000)
+	longLine := "42 29 0:45 / /var/lib/kubelet/pods/rootfs rw,relatime shared:100 - overlay overlay rw,lowerdir=" + longLower + "/base\n"
+	if len(longLine) <= 64<<10 {
+		t.Fatalf("fixture line too short: %d", len(longLine))
+	}
+	testutil.WriteFile(t, cfg.MountinfoFile,
+		"22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n"+
+			longLine+
+			"30 22 0:24 / /proc rw,nosuid - proc proc rw\n")
+
+	c := New(cfg)
+	v, ok := metricValue(t, c, "node_host_agent_mountinfo_entries_count", map[string]string{"node": "node-a"})
+	if !ok || v != 3 {
+		t.Fatalf("mountinfo_entries_count=%v ok=%v want 3", v, ok)
+	}
+}

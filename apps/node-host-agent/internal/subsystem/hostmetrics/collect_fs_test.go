@@ -14,6 +14,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 // --- H3 + H7: filesystem inode stats + hung-mount probe ---
@@ -286,5 +287,29 @@ func TestStalledOrEIOMountSuppressesLatchExit(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dirs["state"], latchdefs.LatchFilePrefix+latchdefs.LatchInodePressure)); !os.IsNotExist(err) {
 		t.Fatalf("LatchInodePressure did not exit when absent mount returned ENOENT (err=%v)", err)
+	}
+}
+
+func TestFilesystemColdStartSkipsProbeStalledBeforeFirstTick(t *testing.T) {
+	cfg, _ := fixture(t)
+	now := time.Unix(1760000000, 0)
+	cfg.Clock = timex.NewCell(func() time.Time { return now })
+	cfg.collectCacheTTL = 10 * time.Second
+	cfg.FilesystemTargets = []string{"/mnt/data"}
+	cfg.statfsFn = func(_ string, st *unix.Statfs_t) error {
+		st.Files, st.Ffree = 100, 50
+		return nil
+	}
+
+	c := New(cfg)
+	mnt := map[string]string{"node": "node-a", "mount": "/mnt/data"}
+	if v, ok := metricValue(t, c, "node_host_agent_filesystem_probe_stalled", mnt); ok {
+		t.Fatalf("cold-start scrape emitted filesystem_probe_stalled=%v before first background probe", v)
+	}
+
+	c.Latches().refreshLatches(context.Background())
+	now = now.Add(11 * time.Second)
+	if v, ok := metricValue(t, c, "node_host_agent_filesystem_probe_stalled", mnt); !ok || v != 0 {
+		t.Fatalf("post-probe filesystem_probe_stalled=%v ok=%v want 0", v, ok)
 	}
 }

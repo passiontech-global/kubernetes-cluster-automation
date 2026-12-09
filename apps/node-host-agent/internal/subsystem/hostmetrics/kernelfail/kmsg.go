@@ -55,6 +55,7 @@ type kmsgWriteBatch struct {
 	fsErrorDevs       []string
 	fsErrorUnknownDev bool
 	conntrackDrops    int
+	conntrackBump     bool
 	hungTaskLine      string
 }
 
@@ -65,6 +66,10 @@ func (r *Runner) beginKmsgBatch(st *kernelScanState) {
 }
 
 func (r *Runner) endKmsgBatch(st *kernelScanState) {
+	r.endKmsgBatchCtx(context.Background(), st)
+}
+
+func (r *Runner) endKmsgBatchCtx(ctx context.Context, st *kernelScanState) {
 	if st == nil || st.batch == nil {
 		return
 	}
@@ -86,6 +91,9 @@ func (r *Runner) endKmsgBatch(st *kernelScanState) {
 	}
 	if b.conntrackDrops > 0 && r.deps.Store != nil {
 		r.deps.Store.IncrBy(kmsgConntrackDropsFile, b.conntrackDrops)
+	}
+	if b.conntrackBump {
+		r.maybeBumpConntrackMaxCtx(ctx)
 	}
 	if b.hungTaskLine != "" {
 		r.hungTasks.kmsgRecorded = true
@@ -218,7 +226,7 @@ func (r *Runner) drainKmsg(ctx context.Context, st *kernelScanState) bool {
 		}
 		r.classifyKernelLine(ctx, rec.Msg, st)
 	}
-	r.endKmsgBatch(st)
+	r.endKmsgBatchCtx(ctx, st)
 	// Advance the persisted position past everything consumed —
 	// including records skipped by the resume filter. Write ONLY on
 	// real progress (maxSeq > sess.seq): an idle tick used to take

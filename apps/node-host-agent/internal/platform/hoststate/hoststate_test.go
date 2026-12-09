@@ -1029,3 +1029,97 @@ func TestStoreNilAndZeroSharedGuards(t *testing.T) {
 		s.PruneExpiredBudgets("last-", time.Minute)
 	}
 }
+
+func TestEnterFlushesRAMFallbackLatchOnDiskRecovery(t *testing.T) {
+	s, _, logFile := newTestStore(t)
+	name := latchdefs.LatchFilesystemReadonly
+	p := s.Path(name)
+	mp := s.MetaPath(name)
+	key := filepath.Clean(p)
+	mkey := filepath.Clean(mp)
+
+	// Simulate an ENOSPC/EROFS episode that recorded the latch and metadata in RAM only.
+	const origEpoch int64 = 1700000111
+	s.shared.ramMu.Lock()
+	s.shared.ramEpochs = map[string]int64{key: origEpoch}
+	s.shared.ramMeta = map[string]string{mkey: "wchan_class=disk_io"}
+	s.shared.ramMu.Unlock()
+
+	// Disk is now writable: EnterFresh must flush to disk, clear RAM fallback,
+	// and still return false (no duplicate STATE-ENTER log line).
+	if s.EnterFresh(name, "recovered-episode") {
+		t.Fatal("EnterFresh returned true when flushing an already RAM-held latch")
+	}
+	if _, err := os.Stat(p); err != nil {
+		t.Fatalf("expected latch file flushed to disk: %v", err)
+	}
+	if got := strings.TrimSpace(testutil.ReadFile(t, p)); got != "1700000111" {
+		t.Fatalf("flushed epoch = %q, want 1700000111", got)
+	}
+	if got := strings.TrimSpace(testutil.ReadFile(t, mp)); got != "wchan_class=disk_io" {
+		t.Fatalf("flushed meta = %q, want wchan_class=disk_io", got)
+	}
+	s.shared.ramMu.RLock()
+	_, ramStillHeld := s.shared.ramEpochs[key]
+	_, metaStillHeld := s.shared.ramMeta[mkey]
+	s.shared.ramMu.RUnlock()
+	if ramStillHeld || metaStillHeld {
+		t.Fatalf("expected RAM fallback entries cleared after flush (epoch=%v meta=%v)", ramStillHeld, metaStillHeld)
+	}
+	if logData, err := os.ReadFile(logFile); err == nil && strings.Contains(string(logData), latchdefs.StateEnterPrefix+name) {
+		t.Fatalf("duplicate STATE-ENTER logged on RAM->disk flush:\n%s", logData)
+	}
+
+	// When the latch file already exists on disk, EnterFresh also flushes any
+	// pending ramMeta that failed to persist earlier.
+	s.shared.ramMu.Lock()
+	s.shared.ramMeta[mkey] = "wchan_class=remote_storage"
+	s.shared.ramMu.Unlock()
+	if s.EnterFresh(name, "meta-flush") {
+		t.Fatal("EnterFresh returned true when disk latch already existed")
+	}
+	if got := strings.TrimSpace(testutil.ReadFile(t, mp)); got != "wchan_class=remote_storage" {
+		t.Fatalf("existing-latch flushed meta = %q, want wchan_class=remote_storage", got)
+	}
+	s.shared.ramMu.RLock()
+	_, metaStillHeld = s.shared.ramMeta[mkey]
+	s.shared.ramMu.RUnlock()
+	if metaStillHeld {
+		t.Fatal("expected ramMeta cleared after existing-latch EnterFresh flush")
+	}
+
+	// When s.Dir did not yet exist during the ENOSPC/EROFS window, flushing
+	// creates s.Dir via MkdirAll and persists both epoch and metadata.
+	nestedDir := filepath.Join(t.TempDir(), "nested", "watchdog")
+	sNested := New(nestedDir, "", nil, nil)
+	nestedPath := sNested.Path(name)
+	nestedMetaPath := sNested.MetaPath(name)
+	sNested.shared.ramMu.Lock()
+	sNested.shared.ramEpochs = map[string]int64{filepath.Clean(nestedPath): origEpoch}
+	sNested.shared.ramMeta = map[string]string{filepath.Clean(nestedMetaPath): "wchan_class=memory_reclaim"}
+	sNested.shared.ramMu.Unlock()
+	if sNested.EnterFresh(name, "nested-recovery") {
+		t.Fatal("EnterFresh returned true when flushing nested RAM latch")
+	}
+	if got := strings.TrimSpace(testutil.ReadFile(t, nestedPath)); got != "1700000111" {
+		t.Fatalf("nested flushed epoch = %q, want 1700000111", got)
+	}
+	if got := strings.TrimSpace(testutil.ReadFile(t, nestedMetaPath)); got != "wchan_class=memory_reclaim" {
+		t.Fatalf("nested flushed meta = %q, want wchan_class=memory_reclaim", got)
+	}
+
+	// When disk write still fails, RAM fallback remains intact without re-entering.
+	blocker := filepath.Join(t.TempDir(), "file")
+	testutil.WriteFile(t, blocker, "x\n")
+	sRO := New(blocker, "", nil, nil)
+	roKey := filepath.Clean(sRO.Path(name))
+	sRO.shared.ramMu.Lock()
+	sRO.shared.ramEpochs = map[string]int64{roKey: origEpoch}
+	sRO.shared.ramMu.Unlock()
+	if sRO.EnterFresh(name, "still-blocked") {
+		t.Fatal("EnterFresh returned true while disk still blocked")
+	}
+	if !sRO.Exists(name) {
+		t.Fatal("RAM-held latch lost when disk flush failed")
+	}
+}

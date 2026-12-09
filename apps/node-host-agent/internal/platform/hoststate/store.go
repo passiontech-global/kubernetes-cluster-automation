@@ -391,18 +391,57 @@ func (s *Store) enterLocked(name string) bool {
 			s.log().Debug("state latch touch failed",
 				"state", name, "path", p, "error", cerr)
 		}
+		s.flushRAMMetaLocked(name)
 		return false
 	}
 	// RAM-fallback latch: the disk write hit ENOSPC/EROFS and the
 	// latch lives only in ramEpochs — it EXISTS, so EnterFresh
-	// must not re-fire STATE-ENTER every cycle.
+	// must not re-fire STATE-ENTER every cycle, but if disk space
+	// recovers we flush the preserved epoch (and any ramMeta) back to
+	// disk so the latch survives a subsequent process restart.
+	key := filepath.Clean(p)
 	s.shared.ramMu.RLock()
-	_, ramHeld := s.shared.ramEpochs[filepath.Clean(p)]
+	ramEpoch, ramHeld := s.shared.ramEpochs[key]
 	s.shared.ramMu.RUnlock()
 	if ramHeld {
+		if s.Dir != "" {
+			epoch := ramEpoch
+			if epoch <= 0 {
+				epoch = s.Now().Unix()
+			}
+			if os.MkdirAll(s.Dir, 0o755) == nil && writeEpochFile(p, epoch) == nil {
+				s.shared.ramMu.Lock()
+				delete(s.shared.ramEpochs, key)
+				s.shared.ramMu.Unlock()
+				s.flushRAMMetaLocked(name)
+			}
+		}
 		return false
 	}
 	return s.WriteEpochFile(p, s.Now().Unix())
+}
+
+func (s *Store) flushRAMMetaLocked(name string) {
+	if s.Dir == "" {
+		return
+	}
+	mp := s.MetaPath(name)
+	mkey := filepath.Clean(mp)
+	s.shared.ramMu.RLock()
+	meta := s.shared.ramMeta[mkey]
+	s.shared.ramMu.RUnlock()
+	if meta == "" {
+		return
+	}
+	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
+		return
+	}
+	if err := fsx.WriteFileAtomic(mp, meta+"\n"); err != nil {
+		return
+	}
+	s.shared.ramMu.Lock()
+	delete(s.shared.ramMeta, mkey)
+	s.shared.ramMu.Unlock()
 }
 
 // RegisterActiveOwner declares that producer id runs on this node —

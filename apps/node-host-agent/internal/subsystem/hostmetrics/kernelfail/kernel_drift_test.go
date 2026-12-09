@@ -4,6 +4,7 @@ package kernelfail
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -539,5 +540,39 @@ func TestKernelDriftNonHealableDoesNotConsumeHealBudget(t *testing.T) {
 	f.r.updateKernelDrift(context.Background())
 	if healCalls == 0 {
 		t.Fatal("expected THP heal to run (budget was wrongly consumed by non-healable drifts)")
+	}
+}
+
+func TestConntrackHashsizeDriftedExact(t *testing.T) {
+	cases := []struct {
+		limit, buckets uint64
+		want           bool
+	}{
+		{262144, 32000, true},  // 8.192 > 8 (integer division yielded 8!)
+		{262144, 32768, false}, // exactly 8.0
+		{8, 1, false},
+		{9, 1, true},
+		{100, 0, false},
+		{math.MaxUint64, 1, true},
+		{math.MaxUint64, math.MaxUint64, false},
+	}
+	for _, tc := range cases {
+		if got := ConntrackHashsizeDrifted(tc.limit, tc.buckets); got != tc.want {
+			t.Errorf("ConntrackHashsizeDrifted(%d, %d) = %v, want %v", tc.limit, tc.buckets, got, tc.want)
+		}
+	}
+
+	f := kfixture(t)
+	testutil.WriteFile(t, f.r.deps.ConntrackMaxFile, "262144\n")
+	testutil.WriteFile(t, f.r.deps.ConntrackBucketsFile, "32000\n")
+	drifts, _ := f.r.collectKernelDrift()
+	found := false
+	for _, d := range drifts {
+		if d.kind == driftKindConntrackHashsize {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("collectKernelDrift missed fractional conntrack hashsize drift 262144/32000=8.192: %+v", drifts)
 	}
 }

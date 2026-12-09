@@ -143,12 +143,10 @@ func (r *Runner) notePageAllocFailure(msg string) {
 	}
 	// NPD contract: the ACTION entry line feeds
 	// KernelPageAllocFailure (events.go) — ActionEntryRe parses
-	// it. Once per episode: repeat kmsg records only refresh the
-	// latch mtime, so gate the line on the latch being absent.
-	fresh := !r.deps.Store.Exists(latchdefs.LatchPageAllocFailure)
-	r.deps.Store.Enter(latchdefs.LatchPageAllocFailure,
-		"page allocation failure: "+detail)
-	if fresh {
+	// it. Once per episode: EnterFresh returns true atomically only
+	// when the latch transitions from absent to present.
+	if r.deps.Store.EnterFresh(latchdefs.LatchPageAllocFailure,
+		"page allocation failure: "+detail) {
 		r.deps.Store.AppendLog(latchdefs.ActionEntryPrefix(
 			latchdefs.LatchPageAllocFailure) + detail)
 	}
@@ -178,9 +176,10 @@ func (r *Runner) noteClocksourceUnstable(msg string) {
 func (r *Runner) noteConntrackFull(ctx context.Context) {
 	if r.kscan.batch != nil {
 		r.kscan.batch.conntrackDrops++
-	} else {
-		r.deps.Store.Incr(kmsgConntrackDropsFile)
+		r.kscan.batch.conntrackBump = true
+		return
 	}
+	r.deps.Store.Incr(kmsgConntrackDropsFile)
 	r.maybeBumpConntrackMaxCtx(ctx)
 }
 

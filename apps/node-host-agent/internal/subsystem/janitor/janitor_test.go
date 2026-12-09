@@ -872,11 +872,34 @@ func TestIsIPMonitorArgvBusyBox(t *testing.T) {
 		{[]string{"/bin/busybox", "ip", "-o", "link", "show"}, false},
 		{[]string{"/bin/busybox", "ip"}, false},
 		{[]string{"/bin/busybox", "sh", "-c", "ip monitor"}, false},
+		{[]string{"/sbin/ip", "-n", "monitor", "link"}, false},
+		{[]string{"/sbin/ip", "-netns", "monitor", "addr", "show"}, false},
+		{[]string{"/sbin/ip", "-n=monitor", "link"}, false},
+		{[]string{"/sbin/ip", "-b", "monitor", "link"}, false},
+		{[]string{"/sbin/ip", "-f", "inet", "monitor"}, true},
+		{[]string{"/sbin/ip", "-n", "myns", "monitor", "route"}, true},
+		{[]string{"/sbin/ip", "-rc", "65536", "monitor"}, true},
+		{[]string{"/sbin/ip", "-c", "monitor"}, true},
+		{[]string{"/sbin/ip", "--", "monitor"}, true},
+		{[]string{"/sbin/ip", "-n"}, false},
+		{[]string{"/bin/busybox", "ip", "-n", "monitor", "link"}, false},
 	}
 	for _, tc := range cases {
 		if got := isIPMonitorArgv(tc.argv); got != tc.want {
 			t.Errorf("isIPMonitorArgv(%v)=%v want %v", tc.argv, got, tc.want)
 		}
+	}
+}
+
+func TestSweepIPMonitorsSkipsValueFlagMonitorArg(t *testing.T) {
+	e := jfixture(t)
+	e.mkProc(t, 4242, 1, "/sbin/ip", "-n", "monitor", "link")
+	e.mkProc(t, 4243, 1, "/sbin/ip", "-n", "netns1", "monitor", "route")
+
+	e.j.Sweep(context.Background())
+
+	if len(e.kills) != 1 || e.kills[0].pid != 4243 || e.kills[0].sig != syscall.SIGKILL {
+		t.Fatalf("kills=%v want only pid 4243 (pid 4242 uses -n monitor value)", e.kills)
 	}
 }
 
