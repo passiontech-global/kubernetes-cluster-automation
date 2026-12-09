@@ -16,11 +16,11 @@ import (
 )
 
 func TestProactiveMemoryCompactionGuard(t *testing.T) {
-	setup := func(t *testing.T) (Config, string, *time.Time) {
+	setup := func(t *testing.T) (Config, string, *fakeClock) {
 		t.Helper()
 		cfg, _ := fixture(t)
-		now := time.Unix(1760000000, 0)
-		cfg.Clock = timex.NewCell(func() time.Time { return now })
+		fc, cell := newFakeClock(time.Unix(1760000000, 0))
+		cfg.Clock = cell
 		cfg.ProactiveMemoryCompact = true
 		cfg.BuddyinfoFile = filepath.Join(cfg.ProcRoot, "buddyinfo")
 		cfg.MeminfoFile = filepath.Join(cfg.ProcRoot, "meminfo")
@@ -35,14 +35,14 @@ func TestProactiveMemoryCompactionGuard(t *testing.T) {
 		testutil.WriteFile(t, cfg.MeminfoFile, "MemTotal:       1000000 kB\nMemAvailable:   300000 kB\n")
 		testutil.WriteFile(t, cfg.BuddyinfoFile, "Node 0, zone   Normal  100 50 10 5 0 0 0 0 0 0 0\n")
 		testutil.WriteFile(t, cfg.CompactMemoryFile, "0\n")
-		return cfg, cfg.CompactMemoryFile, &now
+		return cfg, cfg.CompactMemoryFile, fc
 	}
 
 	t.Run("HoldLocalAction pauses compaction without burning 15m cooldown", func(t *testing.T) {
-		cfg, compactPath, now := setup(t)
+		cfg, compactPath, fc := setup(t)
 		held := true
 		cfg.Coord = &nodecoord.Coord{
-			Now: func() time.Time { return *now },
+			Now: fc.Now,
 			GetAnnos: func(context.Context) (map[string]string, error) {
 				if held {
 					return map[string]string{nodecond.KuredLockAnno: `{"nodeID":"node-a"}`}, nil
@@ -61,7 +61,7 @@ func TestProactiveMemoryCompactionGuard(t *testing.T) {
 		// Clear maintenance hold just past nodecoord CacheTTL (within 15m cooldown):
 		// compaction must fire immediately because the cooldown was NOT burned.
 		held = false
-		*now = now.Add(nodecoord.CacheTTL + time.Second)
+		fc.Advance(nodecoord.CacheTTL + time.Second)
 		l.refreshLatches(context.Background())
 		if got := strings.TrimSpace(testutil.ReadFile(t, compactPath)); got != "1" {
 			t.Fatalf("compact_memory=%q after hold cleared, want 1", got)
@@ -72,14 +72,14 @@ func TestProactiveMemoryCompactionGuard(t *testing.T) {
 
 		// Reset compact_memory file to 0; inside 15m cooldown must NOT re-write.
 		testutil.WriteFile(t, compactPath, "0\n")
-		*now = now.Add(5 * time.Minute)
+		fc.Advance(5 * time.Minute)
 		l.refreshLatches(context.Background())
 		if got := strings.TrimSpace(testutil.ReadFile(t, compactPath)); got != "0" {
 			t.Fatalf("compact_memory=%q inside 15m cooldown, want 0", got)
 		}
 
 		// Past 15m cooldown -> re-arms cleanly.
-		*now = now.Add(11 * time.Minute)
+		fc.Advance(11 * time.Minute)
 		l.refreshLatches(context.Background())
 		if got := strings.TrimSpace(testutil.ReadFile(t, compactPath)); got != "1" {
 			t.Fatalf("compact_memory=%q past 15m cooldown, want 1", got)
@@ -108,11 +108,11 @@ func TestProactiveMemoryCompactionGuard(t *testing.T) {
 	})
 
 	t.Run("pod mode (HostRoot != /) writes via PID-1 runHostCmd and skips HoldLocalAction when healthy or cooled down", func(t *testing.T) {
-		cfg, compactPath, now := setup(t)
+		cfg, compactPath, fc := setup(t)
 		cfg.HostRoot = filepath.Join(t.TempDir(), "host")
 		coordCalls := 0
 		cfg.Coord = &nodecoord.Coord{
-			Now: func() time.Time { return *now },
+			Now: fc.Now,
 			GetAnnos: func(context.Context) (map[string]string, error) {
 				coordCalls++
 				return map[string]string{nodecond.KuredLockAnno: `{"nodeID":"node-a"}`}, nil
@@ -157,13 +157,13 @@ func TestProactiveMemoryCompactionGuard(t *testing.T) {
 
 		// 3. Inside 15m cooldown: must NOT call Coord.GetAnnos even when fragmented.
 		c2.cfg.Coord = &nodecoord.Coord{
-			Now: func() time.Time { return *now },
+			Now: fc.Now,
 			GetAnnos: func(context.Context) (map[string]string, error) {
 				coordCalls++
 				return map[string]string{}, nil
 			},
 		}
-		*now = now.Add(5 * time.Minute)
+		fc.Advance(5 * time.Minute)
 		c2.Latches().refreshLatches(context.Background())
 		if coordCalls != 0 {
 			t.Fatalf("cooldown window called HoldLocalAction %d times, want 0", coordCalls)

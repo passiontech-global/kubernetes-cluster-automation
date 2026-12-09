@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/k0sconfig"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 // fixture lays out the host filesystem tree under t.TempDir().
@@ -491,4 +493,29 @@ func TestCollectFreshRecoversPanicAndSanitizesLabels(t *testing.T) {
 	if len(ms) == 0 {
 		t.Fatal("expected partial metrics collected before panic")
 	}
+}
+
+// fakeClock provides a goroutine-safe mutable clock for hostmetrics tests;
+// background probes (such as maybeMeasureCPU) read Clock.Now concurrently
+// with test-thread clock advances.
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newFakeClock(t time.Time) (*fakeClock, *timex.Cell) {
+	fc := &fakeClock{now: t}
+	return fc, timex.NewCell(fc.Now)
+}
+
+func (fc *fakeClock) Now() time.Time {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	return fc.now
+}
+
+func (fc *fakeClock) Advance(d time.Duration) {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	fc.now = fc.now.Add(d)
 }

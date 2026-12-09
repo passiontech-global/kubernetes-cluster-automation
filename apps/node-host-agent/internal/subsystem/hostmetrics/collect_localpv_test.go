@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 // TestLocalPVDirBytes: node_host_agent_localpv_dir_bytes sums the
@@ -54,8 +53,8 @@ func TestLocalPVWalkReclaimsSlabOnlyOnWalk(t *testing.T) {
 	root := t.TempDir()
 	cfg.OpenEBSLocalDir = root
 	cfg.LocalPVScanInterval = 15 * time.Minute
-	now := time.Now()
-	cfg.Clock = timex.NewCell(func() time.Time { return now })
+	_, cell := newFakeClock(time.Now())
+	cfg.Clock = cell
 	reclaims := 0
 	cfg.reclaimSlabFn = func() { reclaims++ }
 
@@ -106,8 +105,8 @@ func TestLocalPVDirBytesCache(t *testing.T) {
 	root := t.TempDir()
 	cfg.OpenEBSLocalDir = root
 	cfg.LocalPVScanInterval = 15 * time.Minute
-	now := time.Now()
-	cfg.Clock = timex.NewCell(func() time.Time { return now })
+	fc, cell := newFakeClock(time.Now())
+	cfg.Clock = cell
 	vol := filepath.Join(root, "pvc-cache")
 	if err := os.MkdirAll(vol, 0o755); err != nil {
 		t.Fatal(err)
@@ -129,7 +128,7 @@ func TestLocalPVDirBytesCache(t *testing.T) {
 		t.Fatalf("cached bytes=%v want 100 (stale snapshot expected)", got)
 	}
 	// Past the interval a fresh walk picks up the new file.
-	now = now.Add(16 * time.Minute)
+	fc.Advance(16 * time.Minute)
 	got, _ = metricValue(t, c, "node_host_agent_localpv_dir_bytes",
 		map[string]string{"node": "node-a", "pvc_volume": "pvc-cache"})
 	if got != 500 {
@@ -144,8 +143,8 @@ func TestLocalPVDirBytesFailedWalkKeepsSnapshot(t *testing.T) {
 	cfg, _ := fixture(t)
 	root := t.TempDir()
 	cfg.OpenEBSLocalDir = root
-	now := time.Now()
-	cfg.Clock = timex.NewCell(func() time.Time { return now })
+	fc, cell := newFakeClock(time.Now())
+	cfg.Clock = cell
 	vol := filepath.Join(root, "pvc-keep")
 	if err := os.MkdirAll(vol, 0o755); err != nil {
 		t.Fatal(err)
@@ -162,7 +161,7 @@ func TestLocalPVDirBytesFailedWalkKeepsSnapshot(t *testing.T) {
 	if err := os.RemoveAll(root); err != nil {
 		t.Fatal(err)
 	}
-	now = now.Add(16 * time.Minute)
+	fc.Advance(16 * time.Minute)
 	got, ok := metricValue(t, c, "node_host_agent_localpv_dir_bytes",
 		map[string]string{"node": "node-a", "pvc_volume": "pvc-keep"})
 	if !ok || got != 100 {
@@ -178,8 +177,8 @@ func TestLocalPVDirBytesStaleSnapshotBound(t *testing.T) {
 	cfg, _ := fixture(t)
 	root := t.TempDir()
 	cfg.OpenEBSLocalDir = root
-	now := time.Now()
-	cfg.Clock = timex.NewCell(func() time.Time { return now })
+	fc, cell := newFakeClock(time.Now())
+	cfg.Clock = cell
 	vol := filepath.Join(root, "pvc-doomed")
 	if err := os.MkdirAll(vol, 0o755); err != nil {
 		t.Fatal(err)
@@ -198,7 +197,7 @@ func TestLocalPVDirBytesStaleSnapshotBound(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range localPVMaxStaleWalks {
-		now = now.Add(16 * time.Minute)
+		fc.Advance(16 * time.Minute)
 		got, ok := metricValue(t, c, "node_host_agent_localpv_dir_bytes",
 			map[string]string{"node": "node-a", "pvc_volume": "pvc-doomed"})
 		if !ok || got != 100 {
@@ -206,13 +205,13 @@ func TestLocalPVDirBytesStaleSnapshotBound(t *testing.T) {
 		}
 	}
 	// Past the grace window the series stop.
-	now = now.Add(16 * time.Minute)
+	fc.Advance(16 * time.Minute)
 	if _, ok := metricValue(t, c, "node_host_agent_localpv_dir_bytes",
 		map[string]string{"node": "node-a", "pvc_volume": "pvc-doomed"}); ok {
 		t.Fatal("stale snapshot served past the failed-walk bound")
 	}
 	// Still stopped on subsequent failed walks — not a per-cycle flake.
-	now = now.Add(16 * time.Minute)
+	fc.Advance(16 * time.Minute)
 	if _, ok := metricValue(t, c, "node_host_agent_localpv_dir_bytes",
 		map[string]string{"node": "node-a", "pvc_volume": "pvc-doomed"}); ok {
 		t.Fatal("stale series reappeared while the root stayed unreadable")
@@ -223,7 +222,7 @@ func TestLocalPVDirBytesStaleSnapshotBound(t *testing.T) {
 		t.Fatal(err)
 	}
 	testutil.WriteFile(t, filepath.Join(vol, "b.bin"), strings.Repeat("z", 500))
-	now = now.Add(16 * time.Minute)
+	fc.Advance(16 * time.Minute)
 	got, ok := metricValue(t, c, "node_host_agent_localpv_dir_bytes",
 		map[string]string{"node": "node-a", "pvc_volume": "pvc-new"})
 	if !ok || got != 500 {

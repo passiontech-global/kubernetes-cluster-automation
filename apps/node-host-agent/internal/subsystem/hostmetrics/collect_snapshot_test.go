@@ -160,8 +160,8 @@ func TestCollectOffloadsLocalPVAndFSProbes(t *testing.T) {
 
 func TestCollectOffloadsProcCgroupFDAndTCPWalks(t *testing.T) {
 	cfg, _ := fixture(t)
-	now := time.Unix(1760000000, 0)
-	cfg.Clock = timex.NewCell(func() time.Time { return now })
+	fc, cell := newFakeClock(time.Unix(1760000000, 0))
+	cfg.Clock = cell
 	cfg.collectCacheTTL = 10 * time.Second
 
 	// Seed a zombie process, a cri-containerd scope, and an inotify fdinfo entry.
@@ -193,7 +193,7 @@ func TestCollectOffloadsProcCgroupFDAndTCPWalks(t *testing.T) {
 	if got := tcpCalls.Load(); got != 1 {
 		t.Fatalf("refreshLatches TCPCensusFn calls = %d, want 1", got)
 	}
-	now = now.Add(11 * time.Second)
+	fc.Advance(11 * time.Second)
 
 	// Replace TCPCensusFn with a blocking stub; Collect must return immediately from cache.
 	release := make(chan struct{})

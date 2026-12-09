@@ -12,7 +12,6 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 // TestSystemdScopesCache: the kubepods scope walk is TTL-cached —
@@ -22,8 +21,8 @@ import (
 // (pre-cache parity for a persistent absence).
 func TestSystemdScopesCache(t *testing.T) {
 	cfg, _ := fixture(t)
-	now := time.Now()
-	cfg.Clock = timex.NewCell(func() time.Time { return now })
+	fc, cell := newFakeClock(time.Now())
+	cfg.Clock = cell
 	slice := filepath.Join(cfg.CgroupRoot, "kubepods.slice")
 	if err := os.MkdirAll(filepath.Join(slice, "cri-containerd-dead.scope"),
 		0o755); err != nil {
@@ -44,7 +43,7 @@ func TestSystemdScopesCache(t *testing.T) {
 		t.Fatalf("cached scopes=%v want 1 (stale snapshot expected)", v)
 	}
 	// Past the TTL a fresh walk picks the new scope up.
-	now = now.Add(2 * defaultScopesScanInterval)
+	fc.Advance(2 * defaultScopesScanInterval)
 	if v, ok := metricValue(t, c, "node_host_agent_systemd_scopes_count",
 		map[string]string{"node": "node-a"}); !ok || v != 2 {
 		t.Fatalf("post-TTL scopes=%v ok=%v want 2", v, ok)
@@ -53,13 +52,13 @@ func TestSystemdScopesCache(t *testing.T) {
 	if err := os.RemoveAll(slice); err != nil {
 		t.Fatal(err)
 	}
-	now = now.Add(time.Second)
+	fc.Advance(time.Second)
 	if v, ok := metricValue(t, c, "node_host_agent_systemd_scopes_count",
 		map[string]string{"node": "node-a"}); !ok || v != 2 {
 		t.Fatalf("stale scopes=%v ok=%v want 2 (fresh window serves last good)", v, ok)
 	}
 	// Past TTL expiry on the vanished root the series goes absent.
-	now = now.Add(2 * defaultScopesScanInterval)
+	fc.Advance(2 * defaultScopesScanInterval)
 	if _, ok := metricValue(t, c, "node_host_agent_systemd_scopes_count",
 		map[string]string{"node": "node-a"}); ok {
 		t.Fatal("series kept after TTL expiry on a vanished slice root")

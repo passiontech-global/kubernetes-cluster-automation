@@ -57,8 +57,8 @@ func TestWatchdogStateClearsToZero(t *testing.T) {
 // disappears — the emit-0 window cannot grow seenStates forever.
 func TestSeenStatesTTLExpiry(t *testing.T) {
 	cfg, dirs := fixture(t)
-	now := time.Now()
-	cfg.Clock = timex.NewCell(func() time.Time { return now })
+	fc, cell := newFakeClock(time.Now())
+	cfg.Clock = cell
 	latch := filepath.Join(dirs["state"], "state-tmp-latch")
 	testutil.WriteFile(t, latch, "1730000000\n")
 	c := New(cfg)
@@ -75,12 +75,12 @@ func TestSeenStatesTTLExpiry(t *testing.T) {
 		t.Fatalf("cleared state=%v ok=%v want emitted 0", v, ok)
 	}
 	// Inside the TTL the emit-0 contract still holds.
-	now = now.Add(seenStateTTL - time.Minute)
+	fc.Advance(seenStateTTL - time.Minute)
 	if _, ok := metricValue(t, c, "node_host_agent_watchdog_state", labels); !ok {
 		t.Fatal("series dropped before seenStateTTL elapsed")
 	}
 	// Past the TTL the entry is evicted and the series disappears.
-	now = now.Add(2 * time.Minute)
+	fc.Advance(2 * time.Minute)
 	if _, ok := metricValue(t, c, "node_host_agent_watchdog_state", labels); ok {
 		t.Fatal("series kept after seenStateTTL elapsed")
 	}

@@ -9,7 +9,6 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 func seedHostmetricsGPUPCIe(t *testing.T, hostRoot, slot, vendor, class, curSpeed, maxSpeed, curWidth, maxWidth string) {
@@ -42,8 +41,8 @@ func seedHostmetricsGPUPCIe(t *testing.T, hostRoot, slot, vendor, class, curSpee
 
 func TestCollectGPUPCIeDegradedWatchdogState(t *testing.T) {
 	cfg, dirs := fixture(t)
-	now := time.Unix(1760000000, 0)
-	cfg.Clock = timex.NewCell(func() time.Time { return now })
+	fc, cell := newFakeClock(time.Unix(1760000000, 0))
+	cfg.Clock = cell
 
 	seedHostmetricsGPUPCIe(t, cfg.HostRoot, "0000:01:00.0", "0x10de", "0x030200",
 		"5.0 GT/s PCIe", "16.0 GT/s PCIe", "16", "16")
@@ -59,7 +58,7 @@ func TestCollectGPUPCIeDegradedWatchdogState(t *testing.T) {
 	}
 
 	// Sustained >=5m: latch created and watchdog_state=1 emitted.
-	now = now.Add(5 * time.Minute)
+	fc.Advance(5 * time.Minute)
 	l.refreshLatches(context.Background())
 	if _, err := os.Stat(filepath.Join(dirs["state"], latchdefs.LatchFilePrefix+latchdefs.LatchGPUPCIeDegraded)); err != nil {
 		t.Fatalf("expected latch file on disk: %v", err)
@@ -72,7 +71,7 @@ func TestCollectGPUPCIeDegradedWatchdogState(t *testing.T) {
 	// Recovery: link returns to Gen4x16 -> latch clears and watchdog_state emits 0.
 	realDir := filepath.Join(cfg.HostRoot, "sys", "devices", "pci0000:00", "0000:01:00.0")
 	testutil.WriteFile(t, filepath.Join(realDir, "current_link_speed"), "16.0 GT/s PCIe\n")
-	now = now.Add(30 * time.Second)
+	fc.Advance(30 * time.Second)
 	l.refreshLatches(context.Background())
 	if v, ok := metricValue(t, c, "node_host_agent_watchdog_state",
 		map[string]string{"node": "node-a", "state": latchdefs.LatchGPUPCIeDegraded}); !ok || v != 0 {

@@ -14,7 +14,6 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 // --- H3 + H7: filesystem inode stats + hung-mount probe ---
@@ -292,8 +291,8 @@ func TestStalledOrEIOMountSuppressesLatchExit(t *testing.T) {
 
 func TestFilesystemColdStartSkipsProbeStalledBeforeFirstTick(t *testing.T) {
 	cfg, _ := fixture(t)
-	now := time.Unix(1760000000, 0)
-	cfg.Clock = timex.NewCell(func() time.Time { return now })
+	fc, cell := newFakeClock(time.Unix(1760000000, 0))
+	cfg.Clock = cell
 	cfg.collectCacheTTL = 10 * time.Second
 	cfg.FilesystemTargets = []string{"/mnt/data"}
 	cfg.statfsFn = func(_ string, st *unix.Statfs_t) error {
@@ -308,7 +307,7 @@ func TestFilesystemColdStartSkipsProbeStalledBeforeFirstTick(t *testing.T) {
 	}
 
 	c.Latches().refreshLatches(context.Background())
-	now = now.Add(11 * time.Second)
+	fc.Advance(11 * time.Second)
 	if v, ok := metricValue(t, c, "node_host_agent_filesystem_probe_stalled", mnt); !ok || v != 0 {
 		t.Fatalf("post-probe filesystem_probe_stalled=%v ok=%v want 0", v, ok)
 	}
