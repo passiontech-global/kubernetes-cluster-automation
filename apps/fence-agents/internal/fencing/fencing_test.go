@@ -522,6 +522,14 @@ func TestRegressionFA2FA3FA4FA5(t *testing.T) {
 		if code := Run(t.Context(), testSpec(failSess), []string{"--api-key=k", "--plug=n1", "-o", "off", "--power-wait=0"}, "v1.0.0", nil, &out, &errBuf); code != ExitError {
 			t.Fatalf("expected ExitError when off fails and target is still PowerOn, got %d", code)
 		}
+
+		// WithCallerIdempotencyCheck context helper marks SetPowerStatus ctx (not GetPowerStatus ctx).
+		if CallerChecksIdempotency(t.Context()) {
+			t.Fatal("expected plain context to have CallerChecksIdempotency=false")
+		}
+		if !CallerChecksIdempotency(WithCallerIdempotencyCheck(t.Context())) {
+			t.Fatal("expected WithCallerIdempotencyCheck context to return true")
+		}
 	})
 
 	t.Run("FA-3_shell_timeout_bounds_non_poll_ops", func(t *testing.T) {

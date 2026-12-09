@@ -1216,3 +1216,127 @@ func TestProvidersIdempotentSetPowerStatusFA2(t *testing.T) {
 		}
 	})
 }
+
+func TestProvidersSingleProbeOnFailureViaFencingRunFA2(t *testing.T) {
+	t.Run("contabo_genuine_failure_probes_status_once", func(t *testing.T) {
+		var statusCalls atomic.Int32
+		authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"access_token":"tok"}`))
+		}))
+		defer authSrv.Close()
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/compute/instances":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"_pagination": map[string]any{"totalPages": 1},
+					"data":        []map[string]any{{"instanceId": 100, "name": "n1", "status": "running"}},
+				})
+			case "/compute/instances/100":
+				statusCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": []map[string]any{{"instanceId": 100, "name": "n1", "status": "running"}},
+				})
+			case "/compute/instances/100/actions/stop":
+				http.Error(w, `{"message":"internal error"}`, http.StatusInternalServerError)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer apiSrv.Close()
+
+		var out, errBuf bytes.Buffer
+		code := fencing.Run(t.Context(), ContaboSpec(), []string{
+			"--api-url", apiSrv.URL,
+			"--auth-url", authSrv.URL,
+			"--client-id", "cid",
+			"--client-secret", "csec",
+			"--username", "u",
+			"--password", "p",
+			"--plug", "n1",
+			"--power-wait=0",
+			"--power-timeout=0",
+			"-o", "off",
+		}, "v1.0.0", nil, &out, &errBuf)
+		if code != fencing.ExitError {
+			t.Fatalf("expected ExitError, got %d err=%s", code, errBuf.String())
+		}
+		if got := statusCalls.Load(); got != 1 {
+			t.Fatalf("contabo GetPowerStatus calls on SetPowerStatus failure = %d, want 1", got)
+		}
+	})
+
+	t.Run("datahub_genuine_failure_probes_status_once", func(t *testing.T) {
+		var statusCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/portal/vps/services":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items": []map[string]any{{"vpsid": 52, "hostname": "n1", "power_state": "running"}},
+				})
+			case "/portal/vps/services/52":
+				statusCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{"vpsid": 52, "hostname": "n1", "power_state": "running"})
+			case "/portal/vps/services/52/action":
+				http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		var out, errBuf bytes.Buffer
+		code := fencing.Run(t.Context(), DatahubSpec(), []string{
+			"--api-url", srv.URL,
+			"--api-key", "k",
+			"--plug", "n1",
+			"--power-wait=0",
+			"--power-timeout=0",
+			"-o", "off",
+		}, "v1.0.0", nil, &out, &errBuf)
+		if code != fencing.ExitError {
+			t.Fatalf("expected ExitError, got %d err=%s", code, errBuf.String())
+		}
+		if got := statusCalls.Load(); got != 1 {
+			t.Fatalf("datahub GetPowerStatus calls on SetPowerStatus failure = %d, want 1", got)
+		}
+	})
+
+	t.Run("virtualizor_genuine_failure_probes_status_once", func(t *testing.T) {
+		var statusCalls atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Query().Get("act") {
+			case "listvs":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"vs": map[string]any{"54": map[string]any{"vpsid": "54", "hostname": "n1", "status": "1"}},
+				})
+			case "start":
+				statusCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "1"})
+			case "poweroff":
+				_ = json.NewEncoder(w).Encode(map[string]any{"done": false})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		var out, errBuf bytes.Buffer
+		code := fencing.Run(t.Context(), VirtualizorSpec(), []string{
+			"--api-url", srv.URL,
+			"--api-key", "vk",
+			"--api-pass", "vp",
+			"--insecure=true",
+			"--plug", "n1",
+			"--power-wait=0",
+			"--power-timeout=0",
+			"-o", "off",
+		}, "v1.0.0", nil, &out, &errBuf)
+		if code != fencing.ExitError {
+			t.Fatalf("expected ExitError, got %d err=%s", code, errBuf.String())
+		}
+		if got := statusCalls.Load(); got != 1 {
+			t.Fatalf("virtualizor GetPowerStatus (act=start) calls on SetPowerStatus failure = %d, want 1", got)
+		}
+	})
+}

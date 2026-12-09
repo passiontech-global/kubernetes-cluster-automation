@@ -348,4 +348,17 @@ func TestScalarStrAtNestedSliceBudgetExhaustion(t *testing.T) {
 	if got := m.Str("too_big_refl"); got != "" {
 		t.Fatalf("[]myStr > maxStringBytes = len(%d), want empty", len(got))
 	}
+
+	// JJ-2: nested reflected/string slices exceeding maxStringBytes in a later element
+	// must fail closed ("", false) rather than returning a partial prefix.
+	nestedReflTooBig := [][]myStr{{"ok"}, tooBigRefl}
+	steps = 0
+	if got, ok := scalarStrAt(nestedReflTooBig, 0, &steps); ok || got != "" {
+		t.Fatalf("[][]myStr > maxStringBytes: got (len=%d, %v), want (\"\", false)", len(got), ok)
+	}
+	nestedStrsTooBig := [][]string{{"ok"}, tooBigStrs}
+	steps = 0
+	if got, ok := scalarStrAt(nestedStrsTooBig, 0, &steps); ok || got != "" {
+		t.Fatalf("[][]string > maxStringBytes: got (len=%d, %v), want (\"\", false)", len(got), ok)
+	}
 }

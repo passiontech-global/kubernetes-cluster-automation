@@ -106,8 +106,9 @@ func runSearchCLI(args []string, stdout, stderr io.Writer) int {
 					i++
 					flagArgs = append(flagArgs, rest[i])
 				}
-			case strings.HasPrefix(tok, "--max-sections=") || strings.HasPrefix(tok, "-max-sections="),
-				tok == "-h", tok == "--help", tok == "-help":
+			case strings.HasPrefix(tok, "--max-sections=") || strings.HasPrefix(tok, "-max-sections="):
+				flagArgs = append(flagArgs, tok)
+			case (tok == "-h" || tok == "--help" || tok == "-help") && len(positional) == 0:
 				flagArgs = append(flagArgs, tok)
 			default:
 				positional = append(positional, tok)

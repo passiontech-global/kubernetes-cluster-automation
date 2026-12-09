@@ -114,19 +114,19 @@ func (b *Bridge) telegramDeliveryContext(ctx context.Context) (context.Context, 
 	return context.WithTimeout(context.WithoutCancel(ctx), grace)
 }
 
-func (b *Bridge) shortenDedupForTelegramFailure(keys []string) {
-	if b.cfg.DedupTTL <= 0 || len(keys) == 0 {
+func (b *Bridge) shortenDedupForTelegramFailure(keys []string, reservedAt time.Time) {
+	if b.cfg.DedupTTL <= 0 || len(keys) == 0 || reservedAt.IsZero() {
 		return
 	}
 	cooldown := min(telegramFailureCooldown, b.cfg.DedupTTL)
-	b.shortenDedupToCooldown(keys, b.now().Add(cooldown))
+	b.shortenDedupToCooldown(keys, reservedAt, b.now().Add(cooldown))
 }
 
 func (b *Bridge) handleTelegramFailure(ctx context.Context, job Job, logMsg string, err error) {
 	if ctx.Err() != nil {
 		b.rollbackDedup(job.DedupKeys, job.ReservedAt)
 	} else {
-		b.shortenDedupForTelegramFailure(job.DedupKeys)
+		b.shortenDedupForTelegramFailure(job.DedupKeys, job.ReservedAt)
 	}
 	b.incInvestigation(job.Source, "telegram_error")
 	logx.For("holmesgpt-bridge").Warn(logMsg,
@@ -138,7 +138,7 @@ func (b *Bridge) handleTelegramFailure(ctx context.Context, job Job, logMsg stri
 
 func (b *Bridge) handleHolmesRateLimited(ctx context.Context, job Job, cooldownUntil time.Time, reason string) {
 	b.incInvestigation(job.Source, "rate_limited")
-	b.shortenDedupToCooldown(job.DedupKeys, cooldownUntil)
+	b.shortenDedupToCooldown(job.DedupKeys, job.ReservedAt, cooldownUntil)
 	if isCriticalOrErrorSeverity(job.Severity) {
 		fallbackBody := buildFallbackBody(reason, job.FallbackSummary)
 		tgCtx, tgCancel := b.telegramDeliveryContext(ctx)

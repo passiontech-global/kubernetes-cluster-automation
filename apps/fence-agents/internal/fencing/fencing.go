@@ -148,6 +148,28 @@ func StderrFromContext(ctx context.Context) (io.Writer, bool) {
 	return w, ok && w != nil
 }
 
+type callerIdempotencyCtxKey struct{}
+
+// WithCallerIdempotencyCheck marks ctx to indicate the caller (fencing.Run)
+// already confirms target power state via GetPowerStatus when SetPowerStatus
+// fails, so provider wrappers should not issue a duplicate status probe.
+func WithCallerIdempotencyCheck(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	return context.WithValue(ctx, callerIdempotencyCtxKey{}, true)
+}
+
+// CallerChecksIdempotency reports whether ctx was tagged by
+// WithCallerIdempotencyCheck.
+func CallerChecksIdempotency(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(callerIdempotencyCtxKey{}).(bool)
+	return v
+}
+
 // ParseArgs merges defaults, optional stdin key=value pairs, and CLI args.
 func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) {
 	vals := map[string]string{
@@ -562,7 +584,7 @@ func Run(ctx context.Context, spec AgentSpec, args []string, version string, std
 
 	setPower := func(action string, target PowerState) error {
 		opCtx, opCancel := withShellTimeout(ctx)
-		err := sess.SetPowerStatus(opCtx, opts.Plug, action)
+		err := sess.SetPowerStatus(WithCallerIdempotencyCheck(opCtx), opts.Plug, action)
 		opCancel()
 		if err == nil {
 			return nil

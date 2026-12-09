@@ -38,7 +38,7 @@ func TestRunCLIVersionAndSearchRunbook(t *testing.T) {
 
 	// BUG-25: multi-word positional query tokens + single-dash -max-sections flag.
 	rbMulti := filepath.Join(rbDir, "runbook-multi.md")
-	rbContent := "## 3. Network\n\n### 3.1 Cilium NetworkPolicy Guard\n\nAvoid world entity bypass.\n\n### 3.2 Unrelated DNS Section\n\nDNS details.\n\n### 3.3 Kubectl Context\n\nRun kubectl -n kube-system get pods and check -oom logs.\n"
+	rbContent := "## 3. Network\n\n### 3.1 Cilium NetworkPolicy Guard\n\nAvoid world entity bypass.\n\n### 3.2 Unrelated DNS Section\n\nDNS details.\n\n### 3.3 Kubectl Context\n\nRun kubectl -n kube-system get pods and check -oom logs or df -h output.\n"
 	if err := os.WriteFile(rbMulti, []byte(rbContent), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -61,6 +61,16 @@ func TestRunCLIVersionAndSearchRunbook(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Search Results for: kubectl -n kube-system") || !strings.Contains(out.String(), "3.3 Kubectl Context") {
 		t.Fatalf("HB-5 expected kubectl -n kube-system query match:\n%s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code, serve = runCLI([]string{"search_runbook", "--runbook=" + rbMulti, "search", "df", "-h"}, &out, &errBuf)
+	if serve || code != 0 {
+		t.Fatalf("search df -h failed: code=%d serve=%v err=%q", code, serve, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Search Results for: df -h") || !strings.Contains(out.String(), "3.3 Kubectl Context") {
+		t.Fatalf("expected df -h query to preserve -h after positional arg:\n%s", out.String())
 	}
 
 	out.Reset()

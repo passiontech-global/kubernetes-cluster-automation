@@ -111,7 +111,7 @@ func tolerateAlreadyInState(
 	origErr error,
 	getStatus func(context.Context) (fencing.PowerState, error),
 ) error {
-	if ctx.Err() != nil {
+	if fencing.CallerChecksIdempotency(ctx) || ctx.Err() != nil {
 		return origErr
 	}
 	want, ok := targetPowerState(action)

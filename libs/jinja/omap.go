@@ -216,8 +216,11 @@ func scalarStrAt(v any, depth int, steps *int) (string, bool) {
 			}
 			s, ok := scalarStrAt(rv.Index(i).Interface(), depth+1, steps)
 			if !ok {
-				aborted = true
-				break
+				if (steps != nil && *steps >= walkMaxSteps) || depth >= walkMaxDepth {
+					aborted = true
+					break
+				}
+				return "", false
 			}
 			sep := 0
 			if len(parts) > 0 {

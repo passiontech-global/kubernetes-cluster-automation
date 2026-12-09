@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"unicode"
 )
 
@@ -253,14 +254,10 @@ func tokenize(text string) []string {
 }
 
 func readRunbookBounded(runbookPath string) ([]byte, error) {
-	preFi, err := os.Stat(runbookPath)
-	if err != nil {
-		return nil, err
-	}
-	if !preFi.Mode().IsRegular() {
-		return nil, fmt.Errorf("runbook path %q is not a regular file", runbookPath)
-	}
-	f, err := os.Open(runbookPath)
+	// Open with O_NONBLOCK so a FIFO/named pipe cannot block open(), then
+	// verify the opened descriptor itself is a regular file (eliminates
+	// stat-vs-open TOCTOU).
+	f, err := os.OpenFile(runbookPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -271,9 +268,6 @@ func readRunbookBounded(runbookPath string) ([]byte, error) {
 	}
 	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("runbook path %q is not a regular file", runbookPath)
-	}
-	if !os.SameFile(preFi, fi) {
-		return nil, fmt.Errorf("runbook path %q changed during open", runbookPath)
 	}
 	return io.ReadAll(io.LimitReader(f, MaxRunbookBytes))
 }
