@@ -5,6 +5,7 @@ package cilium
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -20,7 +21,9 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -294,6 +297,163 @@ func TestCiliumStaleCEPMismatchDetectionAndHeal(t *testing.T) {
 		}
 		if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "adapter-ok", metav1.GetOptions{}); err != nil {
 			t.Fatalf("healthy pod must not be deleted: %v", err)
+		}
+	})
+}
+
+func TestCiliumOrphanCEPDeadOwnerIPReuseGC(t *testing.T) {
+	t.Run("deletes confirmed dead-owner orphan CEP with UID precondition after 2 sweeps", func(t *testing.T) {
+		livePod := makeOwnedPodWithNet("apps", "new-web", "w1", "10.0.0.55", "172.29.0.10", "uid-live-new")
+		liveCEP := cepObjFull("apps", "new-web", 4242, "10.0.0.55", "172.29.0.10", "uid-live-new")
+		liveCEP.SetUID("cep-uid-live")
+
+		orphanCEP := cepObjFull("apps", "old-web", 4241, "10.0.0.55", "172.29.0.10", "uid-dead-old")
+		orphanCEP.SetUID("cep-uid-orphan")
+
+		cs := fake.NewSimpleClientset(livePod)
+		dyn := probetest.OpDyn(liveCEP, orphanCEP)
+		var gotDeleteUID types.UID
+		dyn.PrependReactor("delete", "ciliumendpoints", func(act k8stesting.Action) (bool, runtime.Object, error) {
+			da := act.(k8stesting.DeleteAction)
+			if da.GetDeleteOptions().Preconditions != nil && da.GetDeleteOptions().Preconditions.UID != nil {
+				gotDeleteUID = *da.GetDeleteOptions().Preconditions.UID
+			}
+			return false, nil, nil
+		})
+
+		p := probetest.NewDeps(cs, dyn)
+		chk := NewCiliumMissingEndpointsCheck(p)
+
+		// Sweep 1: inside 2-sweep persistence window -> passes, orphan CEP survives.
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+			t.Fatalf("sweep 1 must pass inside persistence window: %+v", res)
+		}
+		if !probetest.DynExists(t.Context(), t, dyn, k8smeta.GVRCiliumEndpoint, "apps", "old-web") {
+			t.Fatal("orphan CEP deleted on sweep 1 before 2-sweep confirmation")
+		}
+
+		// Sweep 2: confirmed -> fails & deletes dead-owner orphan CEP with UID precondition.
+		res2 := probetest.Drive(t, t.Context(), p, chk)
+		if res2.Pass {
+			t.Fatalf("sweep 2 must FAIL on confirmed cross-name orphan CEP: %+v", res2)
+		}
+		if probetest.DynExists(t.Context(), t, dyn, k8smeta.GVRCiliumEndpoint, "apps", "old-web") {
+			t.Fatal("confirmed dead-owner orphan CEP was not deleted")
+		}
+		if gotDeleteUID != "cep-uid-orphan" {
+			t.Fatalf("orphan CEP delete UID precondition = %q, want %q", gotDeleteUID, "cep-uid-orphan")
+		}
+		if !probetest.DynExists(t.Context(), t, dyn, k8smeta.GVRCiliumEndpoint, "apps", "new-web") {
+			t.Fatal("live pod's CEP must never be deleted")
+		}
+
+		// Sweep 3: orphan gone -> passes and clears gauge.
+		if res3 := probetest.Drive(t, t.Context(), p, chk); !res3.Pass {
+			t.Fatalf("sweep 3 after orphan GC must pass: %+v", res3)
+		}
+		ciliumMissingCEPPodsGauge.DeleteLabelValues("apps", "old-web", "w1")
+	})
+
+	t.Run("never deletes CEP matching live Pod UID or lacking ownerRef", func(t *testing.T) {
+		livePod := makeOwnedPodWithNet("apps", "new-pod", "w1", "10.0.0.77", "172.29.0.10", "uid-new")
+		otherLivePod := makeOwnedPodWithNet("apps", "other-live", "w2", "10.0.0.88", "172.29.0.11", "uid-still-alive")
+		livePodCEP := cepObjFull("apps", "new-pod", 4242, "10.0.0.77", "172.29.0.10", "uid-new")
+		livePodCEP.SetUID("cep-uid-new")
+		otherLiveCEP := cepObjFull("apps", "other-live", 4242, "10.0.0.88", "172.29.0.11", "uid-still-alive")
+		otherLiveCEP.SetUID("cep-uid-other-live")
+
+		// CEP owned by another live pod claiming same IP -> must NEVER delete.
+		liveOwnerCEP := cepObjFull("apps", "other-live-stale", 4240, "10.0.0.77", "172.29.0.11", "uid-still-alive")
+		liveOwnerCEP.SetUID("cep-uid-live-owner")
+
+		// CEP with NO Pod ownerReference -> must NEVER delete.
+		ownerlessCEP := cepObjFull("apps", "no-owner", 4239, "10.0.0.77", "172.29.0.10", "")
+		ownerlessCEP.SetUID("cep-uid-no-owner")
+
+		cs := fake.NewSimpleClientset(livePod, otherLivePod)
+		dyn := probetest.OpDyn(livePodCEP, otherLiveCEP, liveOwnerCEP, ownerlessCEP)
+		p := probetest.NewDeps(cs, dyn)
+		chk := NewCiliumMissingEndpointsCheck(p)
+
+		probetest.Drive(t, t.Context(), p, chk)
+		res := probetest.Drive(t, t.Context(), p, chk)
+		if !res.Pass {
+			t.Fatalf("live-owner and ownerless CEPs must not trigger orphan GC: %+v", res)
+		}
+		if !probetest.DynExists(t.Context(), t, dyn, k8smeta.GVRCiliumEndpoint, "apps", "other-live-stale") {
+			t.Fatal("CEP with live owner Pod UID was wrongly deleted")
+		}
+		if !probetest.DynExists(t.Context(), t, dyn, k8smeta.GVRCiliumEndpoint, "apps", "no-owner") {
+			t.Fatal("CEP lacking verified Pod ownerRef was wrongly deleted")
+		}
+	})
+
+	t.Run("enforces cap of 5 per sweep and respects dry-run/self-heal/maintenance gates", func(t *testing.T) {
+		livePod := makeOwnedPodWithNet("apps", "active-pod", "w1", "10.0.0.99", "172.29.0.10", "uid-active")
+		liveCEP := cepObjFull("apps", "active-pod", 4242, "10.0.0.99", "172.29.0.10", "uid-active")
+		liveCEP.SetUID("cep-uid-active")
+
+		objs := []runtime.Object{liveCEP}
+		for i := range 7 {
+			c := cepObjFull("apps", fmt.Sprintf("orphan-%02d", i), 4000+int64(i), "10.0.0.99", "172.29.0.10", types.UID(fmt.Sprintf("dead-uid-%02d", i)))
+			c.SetUID(types.UID(fmt.Sprintf("cep-dead-%02d", i)))
+			objs = append(objs, c)
+		}
+
+		// Maintenance hold (freshly cordoned node) suppresses deletion.
+		nodeHeld := testutil.Node("w1", corev1.ConditionTrue, nil)
+		nodeHeld.Spec.Unschedulable = true
+		cordonAt := metav1.Now()
+		nodeHeld.Spec.Taints = []corev1.Taint{{
+			Key:       kube.UnschedulableTaintKey,
+			Effect:    corev1.TaintEffectNoSchedule,
+			TimeAdded: &cordonAt,
+		}}
+		csHeld := fake.NewSimpleClientset(livePod, nodeHeld)
+		dynHeld := probetest.OpDyn(objs...)
+		pHeld := probetest.NewDeps(csHeld, dynHeld)
+		chkHeld := NewCiliumMissingEndpointsCheck(pHeld)
+		probetest.Drive(t, t.Context(), pHeld, chkHeld)
+		probetest.Drive(t, t.Context(), pHeld, chkHeld)
+		for i := range 7 {
+			if !probetest.DynExists(t.Context(), t, dynHeld, k8smeta.GVRCiliumEndpoint, "apps", fmt.Sprintf("orphan-%02d", i)) {
+				t.Fatalf("orphan-%02d deleted under maintenance hold", i)
+			}
+			ciliumMissingCEPPodsGauge.DeleteLabelValues("apps", fmt.Sprintf("orphan-%02d", i), "w1")
+		}
+
+		// Dry-run mode suppresses deletion.
+		csDry := fake.NewSimpleClientset(livePod)
+		dynDry := probetest.OpDyn(objs...)
+		pDry := probetest.NewDeps(csDry, dynDry)
+		pDry.Policy = heal.NewPolicy()
+		pDry.Policy.ConfigureDryRun(true, nil)
+		chkDry := NewCiliumMissingEndpointsCheck(pDry)
+		probetest.Drive(t, t.Context(), pDry, chkDry)
+		probetest.Drive(t, t.Context(), pDry, chkDry)
+		for i := range 7 {
+			if !probetest.DynExists(t.Context(), t, dynDry, k8smeta.GVRCiliumEndpoint, "apps", fmt.Sprintf("orphan-%02d", i)) {
+				t.Fatalf("orphan-%02d deleted under dry-run", i)
+			}
+			ciliumMissingCEPPodsGauge.DeleteLabelValues("apps", fmt.Sprintf("orphan-%02d", i), "w1")
+		}
+
+		// Normal mode deletes at most 5 per sweep, leaving remaining 2 for next sweep.
+		cs := fake.NewSimpleClientset(livePod)
+		dyn := probetest.OpDyn(objs...)
+		p := probetest.NewDeps(cs, dyn)
+		chk := NewCiliumMissingEndpointsCheck(p)
+		probetest.Drive(t, t.Context(), p, chk)
+		probetest.Drive(t, t.Context(), p, chk)
+		remaining := 0
+		for i := range 7 {
+			if probetest.DynExists(t.Context(), t, dyn, k8smeta.GVRCiliumEndpoint, "apps", fmt.Sprintf("orphan-%02d", i)) {
+				remaining++
+			}
+			ciliumMissingCEPPodsGauge.DeleteLabelValues("apps", fmt.Sprintf("orphan-%02d", i), "w1")
+		}
+		if remaining != 2 {
+			t.Fatalf("remaining orphan CEPs after cap-5 sweep = %d, want 2", remaining)
 		}
 	})
 }

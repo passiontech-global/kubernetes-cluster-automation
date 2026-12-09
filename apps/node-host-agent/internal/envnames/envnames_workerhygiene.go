@@ -168,4 +168,8 @@ const (
 
 	// P14 strictly opt-in runaway-stateless pod PID/inotify shedder (default false).
 	EnvKernelResourceShedEnabled = "NODE_HOST_AGENT_KERNEL_RESOURCE_SHED_ENABLED"
+
+	// W17-P1-5 Cilium ipcache eviction recovery bounce (opt-in, default false) and BPF neigh dry-run (default false).
+	EnvCiliumIPCacheRecoverEnabled = "NODE_HOST_AGENT_CILIUM_IPCACHE_RECOVER_ENABLED"
+	EnvCiliumBPFNeighDryRun        = "NODE_HOST_AGENT_CILIUM_BPF_NEIGH_DRY_RUN"
 )

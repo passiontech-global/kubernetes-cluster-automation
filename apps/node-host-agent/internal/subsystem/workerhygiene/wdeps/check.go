@@ -136,6 +136,10 @@ const (
 	CheckCiliumCTFlush = "cilium-ct-flush" // S3 L3-authorized Cilium BPF conntrack flush
 	// P14: opt-in runaway-stateless pod PID/inotify shedder.
 	CheckKernelResourceShed = "kernel-resource-shed"
+
+	// W17-P1-5: Cilium ipcache eviction detector & stale eBPF neighbor MAC guard.
+	CheckCiliumIPCache  = "cilium-ipcache"
+	CheckCiliumBPFNeigh = "cilium-bpf-neigh"
 )
 
 // CycleEnv is the per-cycle shared context Cycle hands to every

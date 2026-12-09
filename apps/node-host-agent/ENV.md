@@ -10,7 +10,7 @@ contract); call sites — `envx.*`/`envx.*Knob` declarations,
 bespoke `{Name: ...}` knob rows and `os.Getenv`/`getenv`
 calls in non-test `*.go` files — reference the const. The tables
 below group knobs by the package(s) referencing them, listing the
-source location of every reference in that package (304 knobs
+source location of every reference in that package (307 knobs
 referenced across 19 packages). The
 `NODE_HOST_AGENT_ENABLE_*` tri-state gates live in their own table:
 they come from the `Descriptor` registry, not a `config_env.go`.
@@ -49,9 +49,9 @@ subsystem has no env gate.
 - `NODE_HOST_AGENT_HUBSYNC_LOCAL_BINARY` — `localbin.go:20`
 - `NODE_HOST_AGENT_PPROF_BIND_ADDRESS` — `main.go:328`
 - `NODE_HOST_AGENT_PROC_ROOT` — `main.go:241`
-- `NODE_HOST_AGENT_REBOOT_EXEC_ENABLED` — `wiring.go:618`
+- `NODE_HOST_AGENT_REBOOT_EXEC_ENABLED` — `wiring.go:623`
 - `NODE_HOST_AGENT_REQUEST_TIMEOUT` — `main.go:97`
-- `NODE_HOST_AGENT_SELF_FENCE_ENABLED` — `wiring.go:632`
+- `NODE_HOST_AGENT_SELF_FENCE_ENABLED` — `wiring.go:637`
 - `NODE_HOST_AGENT_STANDALONE` — `main.go:163`
 - `NODE_HOST_AGENT_TEXTFILE_INTERVAL` — `wiring.go:433`
 
@@ -234,13 +234,13 @@ subsystem has no env gate.
 
 ### `internal/subsystem/hubsync`
 
-- `NODE_HOST_AGENT_CONVERGE_SSH_KEY` — `config_env.go:46`
-- `NODE_HOST_AGENT_HUBSYNC_CANARY_ENABLED` — `config_env.go:49`
-- `NODE_HOST_AGENT_HUBSYNC_CANARY_SOAK` — `config_env.go:52`
-- `NODE_HOST_AGENT_HUBSYNC_ROLLBACK_ENABLED` — `config_env.go:53`
-- `NODE_HOST_AGENT_HUBSYNC_SSH_ALLOW_INSECURE_HOST_KEY` — `config_env.go:48, hostkeys.go:203, ssh.go:107`
-- `NODE_HOST_AGENT_HUBSYNC_SSH_HOST_KEY_FINGERPRINT` — `config_env.go:47, hostkeys.go:202, ssh.go:106`
-- `NODE_HOST_AGENT_NEBULA_CERTS_DIR` — `config_env.go:45`
+- `NODE_HOST_AGENT_CONVERGE_SSH_KEY` — `config_env.go:49`
+- `NODE_HOST_AGENT_HUBSYNC_CANARY_ENABLED` — `config_env.go:52`
+- `NODE_HOST_AGENT_HUBSYNC_CANARY_SOAK` — `config_env.go:55`
+- `NODE_HOST_AGENT_HUBSYNC_ROLLBACK_ENABLED` — `config_env.go:56`
+- `NODE_HOST_AGENT_HUBSYNC_SSH_ALLOW_INSECURE_HOST_KEY` — `config_env.go:51, hostkeys.go:203, ssh.go:107`
+- `NODE_HOST_AGENT_HUBSYNC_SSH_HOST_KEY_FINGERPRINT` — `config_env.go:50, hostkeys.go:202, ssh.go:106`
+- `NODE_HOST_AGENT_NEBULA_CERTS_DIR` — `config_env.go:48`
 
 ### `internal/subsystem/janitor`
 
@@ -325,9 +325,11 @@ subsystem has no env gate.
 - `NODE_HOST_AGENT_CALICO_ORPHAN_VETH_THRESHOLD` — `config_calico.go:33`
 - `NODE_HOST_AGENT_CGROUP_ROOT` — `config_runtime.go:92`
 - `NODE_HOST_AGENT_CGROUP_THAW_ENABLED` — `config_runtime.go:98`
-- `NODE_HOST_AGENT_CILIUM_ENVOY_ADMIN_URL` — `config_cilium.go:65`
-- `NODE_HOST_AGENT_CILIUM_IPAM_REAP_ENABLED` — `config_cilium.go:66`
-- `NODE_HOST_AGENT_CILIUM_SOCKET` — `config_cilium.go:62`
+- `NODE_HOST_AGENT_CILIUM_BPF_NEIGH_DRY_RUN` — `config_cilium.go:70`
+- `NODE_HOST_AGENT_CILIUM_ENVOY_ADMIN_URL` — `config_cilium.go:67`
+- `NODE_HOST_AGENT_CILIUM_IPAM_REAP_ENABLED` — `config_cilium.go:68`
+- `NODE_HOST_AGENT_CILIUM_IPCACHE_RECOVER_ENABLED` — `config_cilium.go:69`
+- `NODE_HOST_AGENT_CILIUM_SOCKET` — `config_cilium.go:64`
 - `NODE_HOST_AGENT_CONTAINERD_METADB_CEILING_BYTES` — `config_runtime.go:103`
 - `NODE_HOST_AGENT_CONTAINERD_METADB_LATENCY_FLOOR` — `config_runtime.go:105`
 - `NODE_HOST_AGENT_CONTAINERD_SOCKET` — `config.go:251`

@@ -147,6 +147,9 @@ func (h *Hygiene) initChecks() {
 	add(cilium.NewCiliumCTFlush(d)) // wdeps.CheckCiliumCTFlush
 	// P14 self-healing guards — appended strictly at the tail.
 	add(runtime.NewKernelResourceShed(d)) // wdeps.CheckKernelResourceShed
+	// W17-P1-5 self-healing guards — appended strictly at the tail.
+	add(cilium.NewCiliumIPCache(d))  // wdeps.CheckCiliumIPCache
+	add(cilium.NewCiliumBPFNeigh(d)) // wdeps.CheckCiliumBPFNeigh
 	// A single UNGATED group: the unit-file and uptime gates return
 	// early in Cycle and workerActive gates inside each check
 	// (per-check cycles{check,"gated"}) — none map onto

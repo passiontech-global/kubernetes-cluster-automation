@@ -6,8 +6,10 @@
 package cilium
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -15,6 +17,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -32,6 +35,9 @@ type ciliumMissingEndpointsCheck struct {
 	// CEP — the 2-cycle persistence the signature requires before the
 	// gauge or a delete fires (UID-keyed so a recreate re-arms).
 	streak state.StreakLedger
+	// orphanStreak counts consecutive sweeps a dead-owner stale CEP
+	// claimed an IP currently assigned to a different Running pod.
+	orphanStreak state.StreakLedger
 }
 
 // NewCiliumMissingEndpointsCheck builds the missing-CEP check backed by
@@ -57,6 +63,8 @@ const (
 	// ciliumAgentFreshMinAge: an agent pod younger than this means a
 	// heal already landed — its informer resync covers the node.
 	ciliumAgentFreshMinAge = 5 * time.Minute
+	// ciliumOrphanCEPMaxDeletesPerSweep caps dead-owner orphan CEP deletions per sweep.
+	ciliumOrphanCEPMaxDeletesPerSweep = 5
 )
 
 var (
@@ -167,6 +175,7 @@ func (p *ciliumMissingEndpointsCheck) run(ctx context.Context, sc *probefw.Sweep
 		// 1. (The Infra path below deliberately skips the reconcile —
 		// an unevaluated sweep carries last state, per Carry.)
 		p.streak.Prune(func(string) bool { return false })
+		p.orphanStreak.Prune(func(string) bool { return false })
 		return sc.Finish()
 	case apierrors.IsForbidden(err):
 		// RBAC denies the CEP census — expected wherever the opt-in
@@ -264,7 +273,186 @@ func (p *ciliumMissingEndpointsCheck) run(ctx context.Context, sc *probefw.Sweep
 		// same workload's re-heal fire every sweep.
 		sc.Deps.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameCiliumMissingEndpoints, TargetKey: kube.PodControllerKey(pod), Pod: pod, Cooldown: ciliumCEPHealCool, Now: now, Scope: probefw.ScopeForPodOwner(pod)})
 	}
+
+	p.reconcileOrphanIPReuseCEPs(ctx, sc, ceps, pods)
 	return sc.Finish()
+}
+
+func cepOwnerPodUID(cep *unstructured.Unstructured) (types.UID, bool) {
+	for _, ref := range cep.GetOwnerReferences() {
+		if ref.Kind == "Pod" && ref.UID != "" {
+			return ref.UID, true
+		}
+	}
+	return "", false
+}
+
+func cepAddressingIPs(cep *unstructured.Unstructured) []string {
+	addrs, _ := k8smeta.NestedSlice(cep.Object, "status", "networking", "addressing")
+	var out []string
+	for _, a := range addrs {
+		m, ok := a.(map[string]any)
+		if !ok {
+			continue
+		}
+		if v4, _ := k8smeta.NestedString(m, "ipv4"); v4 != "" {
+			out = append(out, v4)
+		}
+		if v6, _ := k8smeta.NestedString(m, "ipv6"); v6 != "" {
+			out = append(out, v6)
+		}
+	}
+	return out
+}
+
+func (p *ciliumMissingEndpointsCheck) reconcileOrphanIPReuseCEPs(
+	ctx context.Context,
+	sc *probefw.SweepContext,
+	ceps []unstructured.Unstructured,
+	pods []corev1.Pod,
+) {
+	livePodUIDs := make(map[types.UID]bool, len(pods))
+	activePodByIP := make(map[string]*corev1.Pod, len(pods))
+	for i := range pods {
+		pod := &pods[i]
+		if pod.UID != "" {
+			livePodUIDs[pod.UID] = true
+		}
+		if pod.DeletionTimestamp != nil || pod.Spec.HostNetwork ||
+			pod.Spec.NodeName == "" || pod.Status.Phase != corev1.PodRunning {
+			continue
+		}
+		if pod.Status.PodIP != "" {
+			activePodByIP[pod.Status.PodIP] = pod
+		}
+		for _, pip := range pod.Status.PodIPs {
+			if pip.IP != "" {
+				if _, exists := activePodByIP[pip.IP]; !exists {
+					activePodByIP[pip.IP] = pod
+				}
+			}
+		}
+	}
+
+	type orphanCandidate struct {
+		cep       *unstructured.Unstructured
+		ownerUID  types.UID
+		activePod *corev1.Pod
+		claimedIP string
+	}
+	orphanKeep := map[string]bool{}
+	var confirmed []orphanCandidate
+	for i := range ceps {
+		cep := &ceps[i]
+		if cep.GetDeletionTimestamp() != nil {
+			continue
+		}
+		ownerUID, hasOwner := cepOwnerPodUID(cep)
+		if !hasOwner || livePodUIDs[ownerUID] {
+			continue // NEVER touch a CEP whose owner Pod UID is live or unverified
+		}
+		var matchedPod *corev1.Pod
+		var matchedIP string
+		for _, ip := range cepAddressingIPs(cep) {
+			activePod := activePodByIP[ip]
+			if activePod == nil {
+				continue
+			}
+			if cep.GetNamespace() == activePod.Namespace && cep.GetName() == activePod.Name {
+				continue
+			}
+			matchedPod = activePod
+			matchedIP = ip
+			break
+		}
+		if matchedPod == nil {
+			continue
+		}
+		sig := cep.GetNamespace() + "/" + cep.GetName() + "/" + string(cep.GetUID())
+		orphanKeep[sig] = true
+		if p.orphanStreak.Hit(sig) < ciliumCEPMinStreak {
+			continue
+		}
+		sc.Emit("orphan-cep/"+cep.GetNamespace()+"/"+cep.GetName(),
+			[]string{cep.GetNamespace(), cep.GetName(), matchedPod.Spec.NodeName},
+			fmt.Sprintf("orphan CEP %s/%s (dead owner uid=%s) claims active pod %s/%s IP %s",
+				cep.GetNamespace(), cep.GetName(), ownerUID, matchedPod.Namespace, matchedPod.Name, matchedIP))
+		confirmed = append(confirmed, orphanCandidate{
+			cep:       cep,
+			ownerUID:  ownerUID,
+			activePod: matchedPod,
+			claimedIP: matchedIP,
+		})
+	}
+	p.orphanStreak.Prune(func(k string) bool { return orphanKeep[k] })
+
+	slices.SortFunc(confirmed, func(a, b orphanCandidate) int {
+		if d := cmp.Compare(a.cep.GetNamespace(), b.cep.GetNamespace()); d != 0 {
+			return d
+		}
+		return cmp.Compare(a.cep.GetName(), b.cep.GetName())
+	})
+
+	log := sc.Log
+	now := sc.Now
+	healCtx := heal.WithModuleIfUnset(ctx, CheckNameCiliumMissingEndpoints)
+	deleted := 0
+	for _, c := range confirmed {
+		if deleted >= ciliumOrphanCEPMaxDeletesPerSweep {
+			log.Info("DEFER: per-sweep orphan CiliumEndpoint delete cap reached — rest next sweep",
+				"cap", ciliumOrphanCEPMaxDeletesPerSweep, "deleted", deleted, "total", len(confirmed))
+			break
+		}
+		if c.cep.GetUID() == "" {
+			continue
+		}
+		key := probefw.SelfHealKey(CheckNameCiliumMissingEndpoints,
+			"orphan-cep/"+c.cep.GetNamespace()+"/"+c.cep.GetName()+"/"+string(c.cep.GetUID()))
+		proceed, unverifiable := sc.Deps.HealAllowed(healCtx, log, heal.GateOpts{
+			Obj:        c.cep,
+			Action:     "delete-orphan-ciliumendpoint",
+			Heals:      &sc.Deps.Heals,
+			Key:        key,
+			Cooldown:   ciliumCEPHealCool,
+			Now:        now,
+			SkipBudget: true,
+		})
+		if unverifiable {
+			sc.Deps.IncError(healCtx)
+			continue
+		}
+		if !proceed {
+			continue
+		}
+		var rawErr error
+		executed, derr := heal.DeleteObject(healCtx, heal.MutationOpts{
+			CS:     sc.Deps.CS,
+			Obj:    c.cep,
+			Action: "delete-orphan-ciliumendpoint",
+			Now:    now,
+			Policy: sc.Deps.Policy,
+		}, func(dctx context.Context) error {
+			rawErr = sc.Deps.Dyn.Resource(k8smeta.GVRCiliumEndpoint).Namespace(c.cep.GetNamespace()).Delete(
+				dctx, c.cep.GetName(), kube.UIDDeleteOptions(c.cep.GetUID(), metav1.DeletePropagationBackground))
+			return rawErr
+		})
+		switch {
+		case apierrors.IsNotFound(rawErr), apierrors.IsConflict(rawErr):
+			sc.Deps.Heals.Stamp(key, now)
+		case derr != nil:
+			sc.Deps.IncError(healCtx)
+			log.Info("WARN: orphan CiliumEndpoint delete failed",
+				"cep", c.cep.GetNamespace()+"/"+c.cep.GetName(), "error", derr)
+		case executed:
+			sc.Deps.Heals.Stamp(key, now)
+			deleted++
+			log.Info("ACTION: deleted dead-owner orphan CiliumEndpoint claiming active pod IP",
+				"cep", c.cep.GetNamespace()+"/"+c.cep.GetName(),
+				"deadOwnerUID", c.ownerUID,
+				"activePod", c.activePod.Namespace+"/"+c.activePod.Name,
+				"ip", c.claimedIP)
+		}
+	}
 }
 
 // ciliumAgentPodOnNode finds the Running cilium agent pod scheduled
