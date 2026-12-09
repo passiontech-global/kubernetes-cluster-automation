@@ -69,6 +69,32 @@ var sensitiveHostPathPrefixes = []string{
 	"/proc",
 }
 
+// defaultAllowPodHostPaths grants narrow, per-workload hostPath exceptions
+// (never blanket namespace exemptions) for platform-managed DaemonSets such as
+// k0smotron's ingress HAProxy DaemonSet in default mounting /etc/haproxy/certs.
+var defaultAllowPodHostPaths = []struct {
+	namespace  string
+	namePrefix string
+	hostPath   string
+}{
+	{
+		namespace:  "default",
+		namePrefix: "k0smotron-haproxy-",
+		hostPath:   "/etc/haproxy/certs",
+	},
+}
+
+func isAllowedPodHostPath(p *corev1.Pod, cleanPath string) bool {
+	for _, entry := range defaultAllowPodHostPaths {
+		if p.Namespace == entry.namespace &&
+			strings.HasPrefix(p.Name, entry.namePrefix) &&
+			cleanPath == entry.hostPath {
+			return true
+		}
+	}
+	return false
+}
+
 var (
 	runtimeSecurityPodDriftGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "node_automation_runtime_security_pod_drift",
@@ -271,6 +297,9 @@ func podSecurityViolations(p *corev1.Pod) []string {
 			continue
 		}
 		if sensitive, cleanPath := isSensitiveHostPath(hp.Path); sensitive {
+			if isAllowedPodHostPath(p, cleanPath) {
+				continue
+			}
 			add("hostPath:" + cleanPath)
 		}
 	}

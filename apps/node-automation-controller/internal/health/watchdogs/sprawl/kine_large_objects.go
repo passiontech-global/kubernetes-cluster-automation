@@ -39,7 +39,10 @@ import (
 // apiserver's watch-cache serialization budget no matter which
 // Kine backend backs it.
 const (
-	kineLargeObjectThreshold = 524288
+	kineLargeObjectThreshold     = 524288
+	kineLargeHelmAndCRDThreshold = 1048576 // 1 MiB for sh.helm.release.v1.* Secrets and individual CRDs
+	helmReleaseSecretType        = corev1.SecretType("helm.sh/release.v1")
+	helmReleaseSecretPrefix      = "sh.helm.release.v1."
 
 	// G5 OpenAPI/CRD pre-OOM budget thresholds (alert ON everywhere, never delete CRDs).
 	EnvKineCRDCountThreshold       = "NODE_AUTOMATION_KINE_CRD_COUNT_THRESHOLD"
@@ -157,8 +160,12 @@ func (p *apiObjectSprawlReportGCCheck) auditKineLargeObjects(ctx context.Context
 		func(items []corev1.Secret) error {
 			for i := range items {
 				s := &items[i]
+				floor := kineMarshalFloor
+				if isHelmReleaseSecret(s) {
+					floor = int(kineLargeHelmAndCRDThreshold / 2)
+				}
 				if approxObjectSize(s, bytesMapLen(s.Data)+
-					strMapLen(s.StringData)) < kineMarshalFloor {
+					strMapLen(s.StringData)) < floor {
 					continue
 				}
 				p.recordKineLargeObject(ctx, &hits, "secret",
@@ -225,7 +232,7 @@ func (p *apiObjectSprawlReportGCCheck) auditKineLargeObjects(ctx context.Context
 			h.kind+"/"+h.ns+"/"+h.name,
 			[]string{h.kind, h.ns, h.name})
 		objects.Find(fmt.Sprintf("%s %s/%s carries %d bytes (Kine row guard %d)",
-			h.kind, h.ns, h.name, h.size, kineLargeObjectThreshold))
+			h.kind, h.ns, h.name, h.size, h.threshold))
 	}
 
 	// G5 Tier 1 & Tier 2: aggregate CRD OpenAPI budget (works on all clusters
@@ -725,14 +732,14 @@ func (p *apiObjectSprawlReportGCCheck) auditKineCRDSize(ctx context.Context,
 		census.count++
 		census.totalBytes += size
 		census.groupBytes[crdGroupFromName(pom.Name)] += size
-		if size <= kineLargeObjectThreshold {
+		if size <= kineLargeHelmAndCRDThreshold {
 			continue
 		}
 		// CRDs are cluster-scoped — the namespace label is the empty
 		// string, matching the legacy unstructured GetNamespace().
 		*hits = append(*hits, kineLargeHit{
 			kind: "customresourcedefinition", ns: pom.Namespace,
-			name: pom.Name, size: size})
+			name: pom.Name, size: size, threshold: kineLargeHelmAndCRDThreshold})
 	}
 	return census, nil
 }
@@ -814,6 +821,24 @@ func approxObjectSize(obj metav1.Object, payload int) int {
 type kineLargeHit struct {
 	kind, ns, name string
 	size           int64
+	threshold      int64
+}
+
+func isHelmReleaseSecret(s *corev1.Secret) bool {
+	if s == nil {
+		return false
+	}
+	return s.Type == helmReleaseSecretType || strings.HasPrefix(s.Name, helmReleaseSecretPrefix)
+}
+
+func kineObjectThresholdFor(kind string, obj any) int64 {
+	if kind == "customresourcedefinition" {
+		return kineLargeHelmAndCRDThreshold
+	}
+	if s, ok := obj.(*corev1.Secret); ok && isHelmReleaseSecret(s) {
+		return kineLargeHelmAndCRDThreshold
+	}
+	return kineLargeObjectThreshold
 }
 
 // recordKineLargeObject measures obj's serialized size — the bytes the
@@ -835,8 +860,9 @@ func (p *apiObjectSprawlReportGCCheck) recordKineLargeObject(ctx context.Context
 			"kind", kind, "object", ns+"/"+name)
 		return
 	}
-	if size <= kineLargeObjectThreshold {
+	threshold := kineObjectThresholdFor(kind, obj)
+	if size <= threshold {
 		return
 	}
-	*hits = append(*hits, kineLargeHit{kind, ns, name, size})
+	*hits = append(*hits, kineLargeHit{kind, ns, name, size, threshold})
 }

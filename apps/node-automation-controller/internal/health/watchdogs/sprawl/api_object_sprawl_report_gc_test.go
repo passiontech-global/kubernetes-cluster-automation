@@ -517,19 +517,20 @@ func TestSprawlGCKineLargeObjects(t *testing.T) {
 // HelmCharts carry theirs, and every hit lands on the shared verdict.
 func TestSprawlGCKineLargeObjectsCRDKinds(t *testing.T) {
 	blob := strings.Repeat("x", kineLargeObjectThreshold+1024)
-	big := func(gvk schema.GroupVersionKind, ns, name string) *unstructured.Unstructured {
+	crdBlob := strings.Repeat("x", kineLargeHelmAndCRDThreshold+1024)
+	big := func(gvk schema.GroupVersionKind, ns, name, payload string) *unstructured.Unstructured {
 		return testutil.Unstructured(gvk, ns, name, map[string]any{
-			"spec": map[string]any{"blob": blob},
+			"spec": map[string]any{"blob": payload},
 		})
 	}
 	crd := big(schema.GroupVersionKind{Group: "apiextensions.k8s.io",
-		Version: "v1", Kind: "CustomResourceDefinition"}, "", "big-crd")
+		Version: "v1", Kind: "CustomResourceDefinition"}, "", "big-crd", crdBlob)
 	csv := big(schema.GroupVersionKind{Group: "operators.coreos.com",
-		Version: "v1alpha1", Kind: "ClusterServiceVersion"}, "", "big-csv")
+		Version: "v1alpha1", Kind: "ClusterServiceVersion"}, "", "big-csv", blob)
 	app := big(schema.GroupVersionKind{Group: "argoproj.io",
-		Version: "v1alpha1", Kind: "Application"}, "argocd", "big-app")
+		Version: "v1alpha1", Kind: "Application"}, "argocd", "big-app", blob)
 	chart := big(schema.GroupVersionKind{Group: "source.toolkit.fluxcd.io",
-		Version: "v1", Kind: "HelmChart"}, "flux-system", "big-chart")
+		Version: "v1", Kind: "HelmChart"}, "flux-system", "big-chart", blob)
 	small := testutil.Unstructured(schema.GroupVersionKind{Group: "argoproj.io",
 		Version: "v1alpha1", Kind: "Application"}, "argocd", "small-app",
 		map[string]any{"spec": map[string]any{"replicas": int64(1)}})
@@ -573,7 +574,7 @@ func TestSprawlGCKineLargeObjectsCRDKinds(t *testing.T) {
 // An absent API resource (the CRD/API not served on this cluster)
 // skips quietly — IsNotFound on the dynamic LIST is not infra.
 func TestSprawlGCKineLargeObjectsCRDSkipAbsent(t *testing.T) {
-	blob := strings.Repeat("x", kineLargeObjectThreshold+1024)
+	blob := strings.Repeat("x", kineLargeHelmAndCRDThreshold+1024)
 	crd := testutil.Unstructured(schema.GroupVersionKind{Group: "apiextensions.k8s.io",
 		Version: "v1", Kind: "CustomResourceDefinition"}, "", "big-crd",
 		map[string]any{"spec": map[string]any{"blob": blob}})
@@ -796,7 +797,7 @@ func TestDeleteOrphanReportVerdicts(t *testing.T) {
 // hit key — same as the production metadata list projects.)
 func TestSprawlGCKineCRDSizeFromInformerTable(t *testing.T) {
 	const name = "table-hit-crd"
-	const tableSize = int64(kineLargeObjectThreshold + 4096)
+	const tableSize = int64(kineLargeHelmAndCRDThreshold + 4096)
 	kube.CRDSizeIndex.Record(name, "", tableSize)
 	testutil.CleanupMetric(t, kineLargeObjectBytesGauge,
 		"customresourcedefinition", "", name)
@@ -1315,7 +1316,7 @@ func TestKineLargeObjectsCRDFourOhThreeTier2LimitErrAndOpenAPITimeout(t *testing
 		base := time.Date(2026, 12, 6, 20, 0, 0, 0, time.UTC)
 		bigCRD := sprawlMakeSmallCRD("huge.example.io", "1")
 		tbl := kube.NewCRDSizeTable(64)
-		tbl.Record("huge.example.io", "1", 600*1024) // > 512 KiB
+		tbl.Record("huge.example.io", "1", 1200*1024) // > 1 MiB
 
 		d := probetest.NewDeps(fake.NewSimpleClientset(), sprawlDyn(bigCRD))
 		d.CRDSize = tbl
@@ -1328,10 +1329,10 @@ func TestKineLargeObjectsCRDFourOhThreeTier2LimitErrAndOpenAPITimeout(t *testing
 
 		res1 := probetest.Drive(t, t.Context(), d, chk)
 		if res1.Pass {
-			t.Fatalf("sweep 1 expected FAIL for >512KiB CRD, got %+v", res1)
+			t.Fatalf("sweep 1 expected FAIL for >1MiB CRD, got %+v", res1)
 		}
-		if got := ptestutil.ToFloat64(kineLargeObjectBytesGauge.WithLabelValues("customresourcedefinition", "", "huge.example.io")); got != 600*1024 {
-			t.Fatalf("sweep 1 CRD row gauge = %v, want %d", got, 600*1024)
+		if got := ptestutil.ToFloat64(kineLargeObjectBytesGauge.WithLabelValues("customresourcedefinition", "", "huge.example.io")); got != 1200*1024 {
+			t.Fatalf("sweep 1 CRD row gauge = %v, want %d", got, 1200*1024)
 		}
 
 		// Sweep 2 past heavy cadence: CRD list returns 403 -> active CRD row-size gauge must carry!
@@ -1345,8 +1346,8 @@ func TestKineLargeObjectsCRDFourOhThreeTier2LimitErrAndOpenAPITimeout(t *testing
 		if res2.Pass || res2.Infra != nil {
 			t.Fatalf("sweep 2 expected Pass=false Infra=nil with carried CRD row gauge, got %+v", res2)
 		}
-		if got := ptestutil.ToFloat64(kineLargeObjectBytesGauge.WithLabelValues("customresourcedefinition", "", "huge.example.io")); got != 600*1024 {
-			t.Fatalf("CRD 403 wiped active customresourcedefinition gauge: got %v, want %d", got, 600*1024)
+		if got := ptestutil.ToFloat64(kineLargeObjectBytesGauge.WithLabelValues("customresourcedefinition", "", "huge.example.io")); got != 1200*1024 {
+			t.Fatalf("CRD 403 wiped active customresourcedefinition gauge: got %v, want %d", got, 1200*1024)
 		}
 	})
 

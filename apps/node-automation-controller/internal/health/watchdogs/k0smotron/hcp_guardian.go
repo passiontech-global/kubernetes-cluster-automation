@@ -158,11 +158,12 @@ type HCPGuardianCheck struct {
 	konnPoisonedEmitted state.GaugeLedger[string]
 	escalateCooldown    state.CooldownSet
 
-	// Test seams (nil in production -> standard implementations).
-	podProbeFn      func(ctx context.Context, pod *corev1.Pod, port string, cfg *rest.Config) podRVProbeResult
-	podLogFn        func(ctx context.Context, pod *corev1.Pod, o kube.PodLogOpts, match func(string) bool) (bool, time.Time, time.Time, error)
-	workloadNodesFn func(ctx context.Context, clusterKey string, cfg *rest.Config) ([]corev1.Node, error)
-	konnProbeFn     func(ctx context.Context, pod *corev1.Pod, port, sampleNode string, cfg *rest.Config) error
+	// Test seams (nil/zero in production -> standard implementations).
+	podProbeFn       func(ctx context.Context, pod *corev1.Pod, port string, cfg *rest.Config) podRVProbeResult
+	podLogFn         func(ctx context.Context, pod *corev1.Pod, o kube.PodLogOpts, match func(string) bool) (bool, time.Time, time.Time, error)
+	workloadNodesFn  func(ctx context.Context, clusterKey string, cfg *rest.Config) ([]corev1.Node, error)
+	konnProbeFn      func(ctx context.Context, pod *corev1.Pod, port, sampleNode string, cfg *rest.Config) error
+	konnRetryBackoff time.Duration
 }
 
 // NewHCPGuardianCheck constructs the k0smotron-hcp-guardian check and resolves

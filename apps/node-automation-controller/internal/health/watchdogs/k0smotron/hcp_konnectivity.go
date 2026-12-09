@@ -49,13 +49,17 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 const (
-	konnProbeTimeout      = 6 * time.Second
+	konnProbeTimeout      = 8 * time.Second
+	konnProbeRetryBackoff = 500 * time.Millisecond
+	konnErrorBodyMaxBytes = 4096
 	konnProbeWorkers      = 6
 	konnMaxSamplesPerZone = 2
 	konnLogCorrobWindow   = 10 * time.Minute
+	konnPoisonedWarmupAge = 3 * time.Minute
 	konnMinPodAge         = 10 * time.Minute
 	konnHealCPCooldown    = 30 * time.Minute
 	konnBreakerMaxHeals   = 2
@@ -240,6 +244,13 @@ func (c *HCPGuardianCheck) reconcileClusterKonnectivity(
 		results[sampleNode] = perPod
 	}
 
+	degradedSampleNodes := make(map[string]bool, len(nodes))
+	for i := range nodes {
+		if isKonnectivityDegradedNode(&nodes[i]) {
+			degradedSampleNodes[nodes[i].Name] = true
+		}
+	}
+
 	// Determine per-sample-node passing siblings and detect site-wide failure
 	// vs differential per-pod Konnectivity tunnel poisoning.
 	readyPassByNode := make(map[string][]*corev1.Pod, len(samples))
@@ -248,6 +259,11 @@ func (c *HCPGuardianCheck) reconcileClusterKonnectivity(
 	siteOutageNodes := make([]string, 0)
 
 	for _, sampleNode := range samples {
+		// Zones with only degraded nodes skip differential poisoning (and false
+		// site-outage escalation caused by the sample node's own netstack/load pressure).
+		if degradedSampleNodes[sampleNode] {
+			continue
+		}
 		perPod := results[sampleNode]
 		allFailed := true
 		for _, pod := range probedPods {
@@ -272,10 +288,6 @@ func (c *HCPGuardianCheck) reconcileClusterKonnectivity(
 				continue
 			}
 			poisonedNodesByPod[pod.UID] = append(poisonedNodesByPod[pod.UID], sampleNode)
-			key := tgt.clusterKey + "/" + pod.Name + "/" + sampleNode
-			msg := fmt.Sprintf("pod %s/%s failed direct Konnectivity probe to sample node %s (%v) while %d sibling(s) passed",
-				pod.Namespace, pod.Name, sampleNode, perPod[pod.UID], len(readyPassByNode[sampleNode]))
-			poisonedRep.Emit(hcpKonnPodPoisonedGauge, key, []string{tgt.clusterKey, pod.Name, sampleNode}, msg)
 		}
 	}
 
@@ -319,6 +331,15 @@ func (c *HCPGuardianCheck) reconcileClusterKonnectivity(
 		unhealthyRep.Emit(hcpUnhealthyGauge, issueKey, []string{tgt.clusterKey, pod.Name, reasonKonnPoisoned}, issueMsg)
 
 		confirmed := streak >= 2 || (streak >= 1 && logCorrob)
+		warmedUp := !pod.CreationTimestamp.IsZero() && now.Sub(pod.CreationTimestamp.Time) >= konnPoisonedWarmupAge
+		if confirmed && warmedUp {
+			for _, sampleNode := range failedNodes {
+				key := tgt.clusterKey + "/" + pod.Name + "/" + sampleNode
+				msg := fmt.Sprintf("pod %s/%s failed direct Konnectivity probe to sample node %s (%v) while %d sibling(s) passed",
+					pod.Namespace, pod.Name, sampleNode, results[sampleNode][pod.UID], len(readyPassByNode[sampleNode]))
+				poisonedRep.Emit(hcpKonnPodPoisonedGauge, key, []string{tgt.clusterKey, pod.Name, sampleNode}, msg)
+			}
+		}
 		if !confirmed || healedThisCluster {
 			continue
 		}
@@ -782,6 +803,13 @@ func (c *HCPGuardianCheck) runKonnProbe(ctx context.Context, clusterKey string, 
 	return c.probePodKonnectivityNode(ctx, clusterKey, pod, port, sampleNode, cfg)
 }
 
+func (c *HCPGuardianCheck) effectiveKonnRetryBackoff() time.Duration {
+	if c.konnRetryBackoff > 0 {
+		return c.konnRetryBackoff
+	}
+	return konnProbeRetryBackoff
+}
+
 func (c *HCPGuardianCheck) probePodKonnectivityNode(ctx context.Context, clusterKey string, pod *corev1.Pod, port, sampleNode string, cfg *rest.Config) error {
 	if pod == nil || pod.Status.PodIP == "" {
 		return errors.New("pod has no PodIP")
@@ -790,11 +818,27 @@ func (c *HCPGuardianCheck) probePodKonnectivityNode(ctx context.Context, cluster
 	if err != nil {
 		return err
 	}
+	endpoint := "https://" + net.JoinHostPort(pod.Status.PodIP, port) +
+		"/api/v1/nodes/" + url.PathEscape(sampleNode) + "/proxy/healthz"
+
+	err = c.probePodKonnectivityOnce(ctx, client, endpoint)
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	timer := time.NewTimer(c.effectiveKonnRetryBackoff())
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+	}
+	return c.probePodKonnectivityOnce(ctx, client, endpoint)
+}
+
+func (c *HCPGuardianCheck) probePodKonnectivityOnce(ctx context.Context, client *http.Client, endpoint string) error {
 	probeCtx, cancel := context.WithTimeout(ctx, konnProbeTimeout)
 	defer cancel()
 
-	endpoint := "https://" + net.JoinHostPort(pod.Status.PodIP, port) +
-		"/api/v1/nodes/" + url.PathEscape(sampleNode) + "/proxy/healthz"
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return err
@@ -804,24 +848,75 @@ func (c *HCPGuardianCheck) probePodKonnectivityNode(ctx context.Context, cluster
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, konnErrorBodyMaxBytes))
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nil
+	}
+	body := strings.TrimSpace(string(bodyBytes))
+	if isKonnKubeletAuthReachable(resp.StatusCode, body) {
+		return nil
+	}
+	if body == "" {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	return nil
+	return fmt.Errorf("HTTP %d: %s", resp.StatusCode, body)
+}
+
+// isKonnKubeletAuthReachable reports whether a non-2xx /proxy/healthz response
+// came from the remote kubelet rejecting unauthenticated requests (proving the
+// Konnectivity tunnel reached the node) rather than a Konnectivity proxy/dial failure.
+func isKonnKubeletAuthReachable(statusCode int, body string) bool {
+	if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
+		return true
+	}
+	if statusCode != http.StatusInternalServerError {
+		return false
+	}
+	lower := strings.ToLower(body)
+	for _, proxyErr := range []string{
+		"error trying to reach service",
+		"dial tcp",
+		"dial cancelled",
+		"dial_cls",
+		"dial timeout",
+		"dial error",
+		"dial unix",
+		"no agent",
+	} {
+		if strings.Contains(lower, proxyErr) {
+			return false
+		}
+	}
+	return strings.Contains(lower, "authorization error") || strings.Contains(lower, "unauthorized")
 }
 
 // selectKonnectivitySampleNodes selects up to 2 Ready, non-unreachable sample
-// nodes per site/zone in deterministic order.
+// nodes per site/zone in deterministic order, excluding degraded nodes
+// (pressure/overload/network faults or passiontech.dev/* remediation taints)
+// whenever clean nodes exist in that zone. Zones with only degraded nodes
+// deprioritize to fallback candidates (whose differential poisoning is skipped).
 func selectKonnectivitySampleNodes(nodes []corev1.Node) []string {
-	byZone := map[string][]corev1.Node{}
+	type zoneBucket struct {
+		clean    []corev1.Node
+		degraded []corev1.Node
+	}
+	byZone := map[string]*zoneBucket{}
 	for i := range nodes {
 		n := &nodes[i]
 		if n.DeletionTimestamp != nil || !kube.NodeReady(n) || nodeHasUnreachableTaint(n) {
 			continue
 		}
 		zone := nodeSiteOrZone(n)
-		byZone[zone] = append(byZone[zone], *n)
+		b := byZone[zone]
+		if b == nil {
+			b = &zoneBucket{}
+			byZone[zone] = b
+		}
+		if isKonnectivityDegradedNode(n) {
+			b.degraded = append(b.degraded, *n)
+		} else {
+			b.clean = append(b.clean, *n)
+		}
 	}
 	if len(byZone) == 0 {
 		return nil
@@ -832,9 +927,7 @@ func selectKonnectivitySampleNodes(nodes []corev1.Node) []string {
 	}
 	slices.Sort(zones)
 
-	var out []string
-	for _, z := range zones {
-		candidates := byZone[z]
+	sortCandidates := func(candidates []corev1.Node) {
 		slices.SortFunc(candidates, func(a, b corev1.Node) int {
 			aCP := kube.IsControlPlane(&a)
 			bCP := kube.IsControlPlane(&b)
@@ -846,12 +939,45 @@ func selectKonnectivitySampleNodes(nodes []corev1.Node) []string {
 			}
 			return cmp.Compare(a.Name, b.Name)
 		})
+	}
+
+	var out []string
+	for _, z := range zones {
+		b := byZone[z]
+		candidates := b.clean
+		if len(candidates) == 0 {
+			candidates = b.degraded
+		}
+		sortCandidates(candidates)
 		limit := min(konnMaxSamplesPerZone, len(candidates))
 		for i := range limit {
 			out = append(out, candidates[i].Name)
 		}
 	}
 	return out
+}
+
+func isKonnectivityDegradedNode(n *corev1.Node) bool {
+	if kube.HasRemediationOrFenceTaint(n) {
+		return true
+	}
+	for _, t := range n.Spec.Taints {
+		if strings.HasPrefix(t.Key, "passiontech.dev/") {
+			return true
+		}
+	}
+	for _, condType := range []corev1.NodeConditionType{
+		nodecond.NetstackDropPressure,
+		nodecond.ClusterNetworkProblem,
+		nodecond.ClusterNetworkProblems,
+		nodecond.NodeOverloaded,
+		corev1.NodeNetworkUnavailable,
+	} {
+		if cond := kube.NodeCondition(n, condType); cond != nil && cond.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
 }
 
 func nodeSiteOrZone(n *corev1.Node) string {

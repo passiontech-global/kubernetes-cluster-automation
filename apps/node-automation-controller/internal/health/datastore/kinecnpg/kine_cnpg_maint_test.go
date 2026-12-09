@@ -1299,3 +1299,54 @@ func (w *wrappedFailSecondStatsSession) ReadKineStats(ctx context.Context, table
 	}
 	return w.fakeDBSession.ReadKineStats(ctx, table)
 }
+
+func TestKineCNPGMaintRaisedDefaultThresholds(t *testing.T) {
+	const ns, cluster = "cnpg-kine", "kmc-defaults"
+	const key = ns + "/" + cluster
+	testutil.CleanupMetric(t, kineCNPGCompactionRunsTotal, key, "ok")
+
+	t.Setenv("NODE_AUTOMATION_KINE_CNPG_TARGETS", key+"?window=off")
+
+	d := probetest.NewDeps(fake.NewSimpleClientset(cnpgSecret(ns, cluster+"-app", "")), testutil.NewDynamicClient())
+	chk := NewKineCNPGMaintCheck(d).(*KineCNPGMaintCheck)
+	if chk.retainedMax != 150000 {
+		t.Fatalf("default retainedMax = %d, want 150000", chk.retainedMax)
+	}
+	if chk.watchTail != 30000 {
+		t.Fatalf("default watchTail = %d, want 30000", chk.watchTail)
+	}
+	chk.pauseSleepFn = func(context.Context, time.Duration) error { return nil }
+	probetest.FreezeNow(d, time.Date(2026, 12, 6, 3, 0, 0, 0, time.UTC))
+
+	// Horizon 125000 (> old 100000 default, <= new 150000 default) must NOT trigger emergency compaction.
+	sessCalm := &fakeDBSession{
+		lockAcquire: true,
+		statsQueue: []kineStats{
+			{head: 200000, compactRev: 75000, rows: 120000, minID: 75000},
+		},
+	}
+	chk.opener = func(context.Context, dbConnConfig) (dbSession, error) { return sessCalm, nil }
+	if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass || res.Infra != nil {
+		t.Fatalf("125k horizon unexpectedly failed under 150k default: %+v", res)
+	}
+	if len(sessCalm.chunks) != 0 {
+		t.Fatalf("expected 0 emergency compaction chunks for 125k horizon <= 150k, got %+v", sessCalm.chunks)
+	}
+
+	// Horizon 160000 (> 150000) compacts up to head - 30000 (defaultWatchTail = 30000).
+	sessCompact := &fakeDBSession{
+		lockAcquire:  true,
+		chunkDeleted: 500,
+		statsQueue: []kineStats{
+			{head: 200000, compactRev: 40000, rows: 150000, minID: 40000},
+			{head: 200000, compactRev: 40000, rows: 150000, minID: 40000},
+		},
+	}
+	chk.opener = func(context.Context, dbConnConfig) (dbSession, error) { return sessCompact, nil }
+	if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass || res.Infra != nil {
+		t.Fatalf("160k horizon sweep failed: %+v", res)
+	}
+	if len(sessCompact.chunks) == 0 || sessCompact.chunks[len(sessCompact.chunks)-1].hi != 170000 {
+		t.Fatalf("compaction upper bound = %+v, want final chunk hi=170000 (preserving 30000 watch tail)", sessCompact.chunks)
+	}
+}

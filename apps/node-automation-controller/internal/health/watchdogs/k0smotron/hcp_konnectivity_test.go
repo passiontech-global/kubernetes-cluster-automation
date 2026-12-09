@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,6 +35,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	tu "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 func readyWorkerNode(name, zone string, taints ...corev1.Taint) corev1.Node {
@@ -299,13 +301,14 @@ func TestHCPKonnectivityDifferentialConfirmTwoSweeps(t *testing.T) {
 		return nil
 	}
 
-	// Sweep 1: 1 differential fail without log corroboration -> gauge=1, no delete yet.
+	// Sweep 1: 1 differential fail without log corroboration -> unconfirmed yet,
+	// so hcpKonnPodPoisonedGauge must NOT emit and pod must NOT be deleted.
 	res1 := probetest.Drive(t, t.Context(), p, chk)
 	if res1.Pass {
 		t.Fatal("expected poisoned pod sweep 1 to fail check")
 	}
-	if v, ok := konnPoisonedGaugeVal(t, clusterKey, pod0, "w-node-1"); !ok || v != 1 {
-		t.Fatalf("pod_poisoned = (%v, %v), want (1, true)", v, ok)
+	if v, ok := konnPoisonedGaugeVal(t, clusterKey, pod0, "w-node-1"); ok {
+		t.Fatalf("pod_poisoned emitted before confirmation (streak=1): (%v, %v)", v, ok)
 	}
 	if _, err := cs.CoreV1().Pods(ns).Get(t.Context(), pod0, metav1.GetOptions{}); err != nil {
 		t.Fatalf("sweep 1 must not delete pod before confirmation: %v", err)
@@ -314,10 +317,13 @@ func TestHCPKonnectivityDifferentialConfirmTwoSweeps(t *testing.T) {
 		t.Fatalf("heals_total delta after 1 sweep = %v, want 0", got)
 	}
 
-	// Sweep 2: 2nd consecutive differential fail -> UID-deleted + KCP stamped.
+	// Sweep 2: 2nd consecutive differential fail on warmed-up pod -> gauge emitted + UID-deleted + KCP stamped.
 	now = now.Add(time.Minute)
 	probetest.FreezeNow(p, now)
 	_ = probetest.Drive(t, t.Context(), p, chk)
+	if v, ok := konnPoisonedGaugeVal(t, clusterKey, pod0, "w-node-1"); !ok || v != 1 {
+		t.Fatalf("pod_poisoned after confirmation = (%v, %v), want (1, true)", v, ok)
+	}
 	if _, err := cs.CoreV1().Pods(ns).Get(t.Context(), pod0, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected pod0 deleted on sweep 2, got err=%v", err)
 	}
@@ -816,4 +822,249 @@ func TestHCPKonnectivityHardFences(t *testing.T) {
 			t.Fatalf("Conflict deferral must refund fleet heal budget: proceed=%v unver=%v", proceed, unver)
 		}
 	})
+}
+
+func TestSelectKonnectivitySampleNodesExcludesAndDeprioritizesDegraded(t *testing.T) {
+	withCond := func(n corev1.Node, condType corev1.NodeConditionType) corev1.Node {
+		n.Status.Conditions = append(n.Status.Conditions, corev1.NodeCondition{
+			Type:   condType,
+			Status: corev1.ConditionTrue,
+		})
+		return n
+	}
+
+	t.Run("prefers clean nodes over degraded nodes in same zone", func(t *testing.T) {
+		nodes := []corev1.Node{
+			withCond(readyWorkerNode("w-z1-a-netdrop", "z1"), nodecond.NetstackDropPressure),
+			withCond(readyWorkerNode("w-z1-b-cnp", "z1"), nodecond.ClusterNetworkProblem),
+			withCond(readyWorkerNode("w-z1-c-overload", "z1"), nodecond.NodeOverloaded),
+			withCond(readyWorkerNode("w-z1-d-netunavail", "z1"), corev1.NodeNetworkUnavailable),
+			readyWorkerNode("w-z1-e-tainted", "z1", corev1.Taint{Key: "passiontech.dev/net-drop", Effect: corev1.TaintEffectNoSchedule}),
+			readyWorkerNode("w-z1-z-clean", "z1"),
+		}
+		got := selectKonnectivitySampleNodes(nodes)
+		want := []string{"w-z1-z-clean"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("selectKonnectivitySampleNodes = %v, want %v (must pick only clean node even when < cap)", got, want)
+		}
+	})
+
+	t.Run("zone with only degraded nodes skips differential poisoning", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Second)
+		ns, cluster := "kmc-clusters", "konn-only-degraded"
+		clusterKey := ns + "/" + cluster
+		pod0 := "kmc-" + cluster + "-0"
+		degradedNode := withCond(readyWorkerNode("w-degraded-only", "z1"), nodecond.NetstackDropPressure)
+		if got := selectKonnectivitySampleNodes([]corev1.Node{degradedNode}); !slices.Equal(got, []string{"w-degraded-only"}) {
+			t.Fatalf("expected fallback selection for all-degraded zone, got %v", got)
+		}
+
+		cs, p, chk, _ := setupKonnGuardianFixture(t, ns, cluster, now)
+		t.Cleanup(func() {
+			hcpKonnPodPoisonedGauge.DeleteLabelValues(clusterKey, pod0, "w-degraded-only")
+		})
+		chk.workloadNodesFn = func(context.Context, string, *rest.Config) ([]corev1.Node, error) {
+			return []corev1.Node{degradedNode}, nil
+		}
+		chk.konnProbeFn = func(_ context.Context, pod *corev1.Pod, _, _ string, _ *rest.Config) error {
+			if pod.Name == pod0 {
+				return errors.New("HTTP 502")
+			}
+			return nil
+		}
+
+		// Run 2 sweeps (which would otherwise confirm differential poisoning on streak=2):
+		// degraded-only zone must skip differential poisoning completely.
+		for sweep := range 2 {
+			res := probetest.Drive(t, t.Context(), p, chk)
+			if !res.Pass {
+				t.Fatalf("sweep %d: degraded sample node must skip differential poisoning, got res=%+v", sweep+1, res)
+			}
+		}
+		if _, ok := konnPoisonedGaugeVal(t, clusterKey, pod0, "w-degraded-only"); ok {
+			t.Fatal("hcpKonnPodPoisonedGauge emitted for degraded-only sample node")
+		}
+		if _, err := cs.CoreV1().Pods(ns).Get(t.Context(), pod0, metav1.GetOptions{}); err != nil {
+			t.Fatalf("pod deleted on degraded-only sample node: %v", err)
+		}
+	})
+}
+
+func TestHCPKonnectivityRetryTimeoutAndAuthReachability(t *testing.T) {
+	if konnProbeTimeout != 8*time.Second {
+		t.Fatalf("konnProbeTimeout = %v, want 8s", konnProbeTimeout)
+	}
+	if konnProbeRetryBackoff != 500*time.Millisecond {
+		t.Fatalf("konnProbeRetryBackoff = %v, want 500ms", konnProbeRetryBackoff)
+	}
+
+	now := time.Now()
+	certPEM, keyPEM := makeTestCertPEM(t, []string{"kubernetes.default.svc"}, []net.IP{net.ParseIP("127.0.0.1")}, now.Add(time.Hour))
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatalf("X509KeyPair: %v", err)
+	}
+
+	var mode atomic.Int32
+	var hits atomic.Int32
+	const (
+		modeRetryThenOK    int32 = 1
+		modeRetryAlways502 int32 = 2
+		mode401            int32 = 3
+		mode403            int32 = 4
+		mode500KubeletAuth int32 = 5
+		mode500ReachErr    int32 = 6
+		mode500DialCancel  int32 = 7
+	)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempt := hits.Add(1)
+		switch mode.Load() {
+		case modeRetryThenOK:
+			if attempt == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte("transient 502"))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		case modeRetryAlways502:
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("Error trying to reach service: dial_cls"))
+		case mode401:
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("Unauthorized"))
+		case mode403:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("forbidden: User system:anonymous cannot get path /healthz"))
+		case mode500KubeletAuth:
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`Authorization error making kubelet request: Post "https://api:6443/apis/authorization.k8s.io/v1/subjectaccessreviews": EOF`))
+		case mode500ReachErr:
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("Error trying to reach service: dial tcp 10.0.0.9:10250: i/o timeout"))
+		case mode500DialCancel:
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("Unauthorized hint + Dial cancelled by frontend"))
+		}
+	}))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	srv.StartTLS()
+	defer srv.Close()
+
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "https://"))
+	sec := buildTestKubeconfigSecret("kmc-child", "child", certPEM, "test-token")
+	chk := &HCPGuardianCheck{
+		Deps:             newHCPMgmtDeps(fake.NewSimpleClientset(sec), nil),
+		clusterClient:    map[string]cachedClusterClient{},
+		konnRetryBackoff: time.Millisecond,
+	}
+	cfg, err := chk.loadClusterKubeconfig(t.Context(), "kmc-child", "child", "child-cp")
+	if err != nil {
+		t.Fatalf("loadClusterKubeconfig: %v", err)
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "kmc-child", Name: "kmc-0"}, Status: corev1.PodStatus{PodIP: "127.0.0.1"}}
+
+	t.Run("transient 502 recovers on retry", func(t *testing.T) {
+		mode.Store(modeRetryThenOK)
+		hits.Store(0)
+		if err := chk.probePodKonnectivityNode(t.Context(), "kmc-child/child", pod, port, "w-1", cfg); err != nil {
+			t.Fatalf("expected retry recovery, got err=%v", err)
+		}
+		if got := hits.Load(); got != 2 {
+			t.Fatalf("attempts = %d, want 2", got)
+		}
+	})
+
+	t.Run("persistent 502 fails after retry with bounded body", func(t *testing.T) {
+		mode.Store(modeRetryAlways502)
+		hits.Store(0)
+		err := chk.probePodKonnectivityNode(t.Context(), "kmc-child/child", pod, port, "w-1", cfg)
+		if err == nil || !strings.Contains(err.Error(), "Error trying to reach service") {
+			t.Fatalf("expected body-preserving error, got %v", err)
+		}
+		if got := hits.Load(); got != 2 {
+			t.Fatalf("attempts = %d, want 2", got)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		m    int32
+	}{
+		{"401 Unauthorized", mode401},
+		{"403 Forbidden", mode403},
+		{"500 kubelet Authorization error", mode500KubeletAuth},
+	} {
+		t.Run(tc.name+" treated as reachable", func(t *testing.T) {
+			mode.Store(tc.m)
+			hits.Store(0)
+			if err := chk.probePodKonnectivityNode(t.Context(), "kmc-child/child", pod, port, "w-1", cfg); err != nil {
+				t.Fatalf("%s must return nil (Konnectivity reached kubelet), got %v", tc.name, err)
+			}
+			if got := hits.Load(); got != 1 {
+				t.Fatalf("attempts = %d, want 1", got)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		m    int32
+	}{
+		{"500 Error trying to reach service", mode500ReachErr},
+		{"500 Dial cancelled", mode500DialCancel},
+	} {
+		t.Run(tc.name+" remains failure", func(t *testing.T) {
+			mode.Store(tc.m)
+			hits.Store(0)
+			if err := chk.probePodKonnectivityNode(t.Context(), "kmc-child/child", pod, port, "w-1", cfg); err == nil {
+				t.Fatalf("%s must fail", tc.name)
+			}
+			if got := hits.Load(); got != 2 {
+				t.Fatalf("attempts = %d, want 2", got)
+			}
+		})
+	}
+}
+
+func TestHCPKonnectivityPodPoisonedGaugeRequiresConfirmedAndWarmup3m(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	ns, cluster := "kmc-clusters", "konn-warmup"
+	clusterKey := ns + "/" + cluster
+	pod0 := "kmc-" + cluster + "-0"
+	t.Cleanup(func() {
+		hcpKonnPodPoisonedGauge.DeleteLabelValues(clusterKey, pod0, "w-node-1")
+	})
+
+	cs, p, chk, _ := setupKonnGuardianFixture(t, ns, cluster, now)
+	pod, _ := cs.CoreV1().Pods(ns).Get(t.Context(), pod0, metav1.GetOptions{})
+	pod.CreationTimestamp = metav1.NewTime(now.Add(-2 * time.Minute)) // < 3m warmup
+	_, _ = cs.CoreV1().Pods(ns).Update(t.Context(), pod, metav1.UpdateOptions{})
+
+	chk.konnProbeFn = func(_ context.Context, pod *corev1.Pod, _, _ string, _ *rest.Config) error {
+		if pod.Name == pod0 {
+			return errors.New("dial timeout")
+		}
+		return nil
+	}
+	chk.podLogFn = func(_ context.Context, pod *corev1.Pod, _ kube.PodLogOpts, match func(string) bool) (bool, time.Time, time.Time, error) {
+		if pod.Name == pod0 {
+			ts := now.Add(-time.Minute)
+			return match(ts.UTC().Format(time.RFC3339Nano) + ` E1 backend_manager.go:180] Removed connection that is not the first connection`), ts, now, nil
+		}
+		return false, time.Time{}, now, nil
+	}
+
+	// Confirmed (logCorrob=true) while pod age is 2m (< 3m): gauge must stay suppressed.
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if v, ok := konnPoisonedGaugeVal(t, clusterKey, pod0, "w-node-1"); ok {
+		t.Fatalf("pod_poisoned emitted for <3m pod: (%v, %v)", v, ok)
+	}
+
+	// Advance +2m (pod age = 4m >= 3m) with confirmed streak=2 -> gauge must emit!
+	now = now.Add(2 * time.Minute)
+	probetest.FreezeNow(p, now)
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if v, ok := konnPoisonedGaugeVal(t, clusterKey, pod0, "w-node-1"); !ok || v != 1 {
+		t.Fatalf("pod_poisoned after >=3m warmup = (%v, %v), want (1, true)", v, ok)
+	}
 }

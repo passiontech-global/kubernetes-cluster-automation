@@ -477,3 +477,84 @@ func TestRuntimeSecurityDriftGuardMeshedSidecarRBACAndRunHostPath(t *testing.T) 
 		t.Fatalf("ephemeral container digest drift gauge = %v, want 1", got)
 	}
 }
+
+func TestRuntimeSecurityDriftGuardK0smotronHAProxyTargetedAllowlist(t *testing.T) {
+	// 1. default/k0smotron-haproxy-* mounting ONLY /etc/haproxy/certs is allowed cleanly.
+	allowedHAProxy := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "k0smotron-haproxy-4f2b8", UID: types.UID("haproxy-ok")},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "haproxy"}},
+			Volumes: []corev1.Volume{{
+				Name:         "certs",
+				VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/etc/haproxy/certs/"}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	csOK := fake.NewSimpleClientset(allowedHAProxy)
+	pOK := probetest.NewDeps(csOK, secTestDyn())
+	probetest.FreezeNow(pOK, time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC))
+	resOK := probetest.Drive(t, t.Context(), pOK, NewRuntimeSecurityDriftGuard(pOK))
+	if !resOK.Pass {
+		t.Fatalf("default/k0smotron-haproxy-* with /etc/haproxy/certs should pass, got: %s", resOK.Why)
+	}
+
+	// 2. Narrow allowlist must NOT exempt:
+	//    (a) other pods in default namespace even with /etc/haproxy/certs,
+	//    (b) k0smotron-haproxy-* in another namespace, or
+	//    (c) default/k0smotron-haproxy-* mounting an unrelated sensitive hostPath or privileged=true.
+	otherDefault := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "rogue-pod", UID: types.UID("rogue-def")},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "app"}},
+			Volumes: []corev1.Volume{{
+				Name:         "certs",
+				VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/etc/haproxy/certs"}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	otherNS := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "k0smotron-haproxy-1", UID: types.UID("haproxy-apps")},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "haproxy"}},
+			Volumes: []corev1.Volume{{
+				Name:         "certs",
+				VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/etc/haproxy/certs"}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	extraBadHAProxy := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "k0smotron-haproxy-9x", UID: types.UID("haproxy-bad")},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name:            "haproxy",
+				SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)},
+			}},
+			Volumes: []corev1.Volume{
+				{Name: "certs", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/etc/haproxy/certs"}}},
+				{Name: "shadow", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/etc/shadow"}}},
+			},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	csBad := fake.NewSimpleClientset(otherDefault, otherNS, extraBadHAProxy)
+	pBad := probetest.NewDeps(csBad, secTestDyn())
+	probetest.FreezeNow(pBad, time.Date(2026, 12, 9, 12, 1, 0, 0, time.UTC))
+	resBad := probetest.Drive(t, t.Context(), pBad, NewRuntimeSecurityDriftGuard(pBad))
+	if resBad.Pass {
+		t.Fatal("expected FAIL when non-allowlisted default pods or extra sensitive mounts exist")
+	}
+	if got := testutil.ToFloat64(runtimeSecurityPodDriftGauge.WithLabelValues("default", "rogue-pod", "hostPath:/etc/haproxy/certs")); got != 1 {
+		t.Fatalf("default/rogue-pod gauge = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(runtimeSecurityPodDriftGauge.WithLabelValues("apps", "k0smotron-haproxy-1", "hostPath:/etc/haproxy/certs")); got != 1 {
+		t.Fatalf("apps/k0smotron-haproxy-1 gauge = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(runtimeSecurityPodDriftGauge.WithLabelValues("default", "k0smotron-haproxy-9x", "hostPath:/etc/shadow+privileged")); got != 1 {
+		t.Fatalf("default/k0smotron-haproxy-9x extra violations gauge = %v, want 1", got)
+	}
+}

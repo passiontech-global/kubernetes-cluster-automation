@@ -30,9 +30,9 @@ const (
 	defaultCNPGPort        = "5432"
 	defaultKineTable       = "kine"
 	defaultKineDatabase    = "kine"
-	defaultRetainedMax     = 100000
+	defaultRetainedMax     = 150000
 	defaultRowsMax         = 400000
-	defaultWatchTail       = 10000
+	defaultWatchTail       = 30000
 	defaultChunkRevs       = 50000
 	defaultMaxChunks       = 20
 	defaultChunkPause      = 200 * time.Millisecond
