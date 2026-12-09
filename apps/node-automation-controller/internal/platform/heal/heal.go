@@ -8,6 +8,7 @@
 package heal
 
 import (
+	"cmp"
 	"context"
 	"strings"
 	"time"
@@ -39,13 +40,14 @@ const (
 
 // GateOpts configures the unified heal preflight check Allowed:
 // optional wider-of RAM+annotation cooldown (when Obj != nil && AnnoKey != ""),
-// optional object self-heal dry-run check, maintenance-mutex Scope evaluation,
-// and optional fleet Budget gate (unless SkipBudget is true).
+// optional object self-heal dry-run check (when Obj != nil), maintenance-mutex
+// Scope evaluation, and optional fleet Budget gate (unless SkipBudget is true).
 type GateOpts struct {
 	Scope                  MaintenanceScope
 	NodeName               string
 	Obj                    metav1.Object
 	Pod                    *corev1.Pod
+	Action                 string
 	AnnoKey                string
 	Heals                  *state.CooldownSet
 	Key                    string
@@ -71,23 +73,28 @@ func Allowed(ctx context.Context, log logr.Logger, opts GateOpts) (proceed bool,
 	}
 	pol := ResolvePolicy(ctx, opts.Policy)
 
-	if opts.Obj != nil && opts.AnnoKey != "" {
+	if !isNilObject(opts.Obj) && opts.AnnoKey != "" {
 		if PersistedCooledDown(ctx, opts.Heals, opts.Obj, opts.AnnoKey, opts.Key, opts.Cooldown, now) {
 			log.Info("skip heal: persisted stamp inside cooldown", "target", opts.Key)
-			return false, false
-		}
-		if ObjectSelfHealMode(ctx, opts.Obj) != "" {
-			pol.CheckDryRunAt(ctx, opts.CS, opts.Obj, "heal", now)
 			return false, false
 		}
 	} else if opts.Heals != nil && opts.Heals.CooledDown(opts.Key, opts.Cooldown, now) {
 		log.Info("skip heal: inside cooldown", "target", opts.Key)
 		return false, false
 	}
+	action := cmp.Or(opts.Action, "heal")
+	if !isNilObject(opts.Obj) && ObjectSelfHealMode(ctx, opts.Obj) != "" {
+		pol.CheckDryRunAt(ctx, opts.CS, opts.Obj, action, now)
+		return false, false
+	}
+	if !isNilObject(opts.Pod) && ObjectSelfHealMode(ctx, opts.Pod) != "" {
+		pol.CheckDryRunAt(ctx, opts.CS, opts.Pod, action, now)
+		return false, false
+	}
 
 	if !opts.SkipPartitionGuard && !opts.SkipRegistryAuthFreeze && !SkipRegistryAuthFreezeFromContext(ctx) {
 		pod := opts.Pod
-		if pod == nil {
+		if pod == nil && !isNilObject(opts.Obj) {
 			pod, _ = opts.Obj.(*corev1.Pod)
 		}
 		if pod != nil && pol.RegistryFreezeBlocksPod(pod, now) {
@@ -476,6 +483,7 @@ func EvictPodV(ctx context.Context, log logr.Logger, v *maintenance.Verdict,
 		Key:      key,
 		Cooldown: cooldown,
 		Pod:      pod,
+		Action:   "evict-pod",
 		Now:      now,
 	})
 	if !proceed {

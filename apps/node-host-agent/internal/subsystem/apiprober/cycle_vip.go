@@ -12,11 +12,14 @@ import (
 // AND >=1 discovered direct controller is fresh (usablePrimaryFresh
 // — the pre-drain snapshot), disable the VIP entry so traffic goes
 // straight to the healthy controller(s). Re-enable when all direct
-// controllers are healthy again, or when primaryFresh == 0
-// (least-bad). primaryFresh here is the post-drain remainder, used
-// for log fields only — the gate reads usablePrimaryFresh.
+// controllers are healthy again, or when primaryFresh == 0 and
+// probeErrPrimary == 0 (least-bad). When probeErrPrimary > 0, hold
+// the VIP's current drained state instead of routing back onto a
+// known-wedged controller due to a probe-side auth/TLS fault (H-11).
+// primaryFresh here is the post-drain remainder, used for log fields
+// only — the gate reads usablePrimaryFresh.
 func (p *Prober) syncVIP(ctx context.Context, backends []backend,
-	stale map[string]bool, usablePrimaryFresh, primaryFresh int) {
+	stale map[string]bool, usablePrimaryFresh, primaryFresh, probeErrPrimary int) {
 
 	log := logger()
 	staleCtrlCount := 0
@@ -29,13 +32,15 @@ func (p *Prober) syncVIP(ctx context.Context, backends []backend,
 		}
 	}
 	wantVIPDisable := staleCtrlCount > 0 && usablePrimaryFresh > 0
+	holdVIP := staleCtrlCount > 0 && usablePrimaryFresh == 0 && probeErrPrimary > 0
 	for i := range backends {
 		vip := &backends[i]
 		if !vip.vip() {
 			continue
 		}
 		st := p.states[vip.Name]
-		if wantVIPDisable {
+		switch {
+		case wantVIPDisable:
 			if p.eff.mode == ModeEnforce {
 				st.dryRunDrained = false
 				if !st.drained || vip.up() {
@@ -56,7 +61,15 @@ func (p *Prober) syncVIP(ctx context.Context, backends []backend,
 					"backend", vip.Name, "staleCtrls", staleCtrlCount, "freshCtrls", primaryFresh)
 				p.actions.WithLabelValues(vip.Name, "dryrun_disable").Inc()
 			}
-		} else if st.drained || vip.maint() || (p.eff.mode != ModeEnforce && st.dryRunDrained) {
+		case holdVIP:
+			if st.drained && vip.up() {
+				log.Info("VIP: holding without enable — VIP already UP after HAProxy restart while probe-side error prevents verifying healthy direct controllers",
+					"backend", vip.Name, "staleCtrls", staleCtrlCount, "probeErrPrimary", probeErrPrimary)
+			} else if st.drained || vip.maint() || (p.eff.mode != ModeEnforce && st.dryRunDrained) {
+				log.Info("VIP: holding drained state — probe-side error prevents verifying healthy direct controllers",
+					"backend", vip.Name, "staleCtrls", staleCtrlCount, "probeErrPrimary", probeErrPrimary)
+			}
+		case st.drained || vip.maint() || (p.eff.mode != ModeEnforce && st.dryRunDrained):
 			if p.eff.mode == ModeEnforce {
 				st.dryRunDrained = false
 				if err := p.haproxyServer(ctx, "enable",

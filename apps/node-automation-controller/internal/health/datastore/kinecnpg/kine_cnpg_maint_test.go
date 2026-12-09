@@ -49,6 +49,8 @@ type fakeDBSession struct {
 	dropped          []invalidIndex
 	reindexed        []string
 	closed           int
+	failLock         error
+	failStats        error
 	failReindex      error
 	failCompact      error
 	failCompactAt    int
@@ -56,6 +58,9 @@ type fakeDBSession struct {
 }
 
 func (f *fakeDBSession) ReadKineStats(_ context.Context, _ string) (kineStats, error) {
+	if f.failStats != nil {
+		return kineStats{}, f.failStats
+	}
 	if len(f.statsQueue) == 0 {
 		return kineStats{}, nil
 	}
@@ -68,6 +73,9 @@ func (f *fakeDBSession) ReadKineStats(_ context.Context, _ string) (kineStats, e
 }
 
 func (f *fakeDBSession) TryAdvisoryLock(_ context.Context, _ int64) (bool, error) {
+	if f.failLock != nil {
+		return false, f.failLock
+	}
 	return f.lockAcquire, nil
 }
 
@@ -203,6 +211,8 @@ func TestKineCNPGStatsAndEmergencyPacedCompaction(t *testing.T) {
 	sec := cnpgSecret(ns, cluster+"-app", "")
 	cs := fake.NewSimpleClientset(sec)
 	d := probetest.NewDeps(cs, testutil.NewDynamicClient())
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	probetest.FreezeNow(d, now)
 	chk := NewKineCNPGMaintCheck(d).(*KineCNPGMaintCheck)
 
 	var sleeps int
@@ -255,7 +265,8 @@ func TestKineCNPGStatsAndEmergencyPacedCompaction(t *testing.T) {
 		t.Fatalf("compaction_runs_total{ok} = %v, want 1", got)
 	}
 
-	// Lock busy skips cleanly without error or chunk writes.
+	// Lock busy skips cleanly without error or chunk writes (advance past compaction cooldown).
+	probetest.FreezeNow(d, now.Add(kineCompactionCooldown+time.Minute))
 	sessBusy := &fakeDBSession{
 		lockAcquire: false,
 		statsQueue: []kineStats{
@@ -697,6 +708,8 @@ func TestKineCNPGBelowHorizonCursorResumeAndOversizedChunkRevs(t *testing.T) {
 		d := probetest.NewDeps(fake.NewSimpleClientset(cnpgSecret(ns, cluster+"-app", "")), testutil.NewDynamicClient())
 		chk := NewKineCNPGMaintCheck(d).(*KineCNPGMaintCheck)
 		chk.pauseSleepFn = func(context.Context, time.Duration) error { return nil }
+		now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+		probetest.FreezeNow(d, now)
 
 		sess := &fakeDBSession{
 			lockAcquire: true,
@@ -711,11 +724,12 @@ func TestKineCNPGBelowHorizonCursorResumeAndOversizedChunkRevs(t *testing.T) {
 		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
 			t.Fatalf("sweep 1 failed: %+v", res)
 		}
-		// Sweep 2: resumes at 40001 -> [40001..60001], [60001..80001] (inclusiveLo=false!).
+		// Sweep 2 (+11m past compaction cooldown): resumes at 40001 -> [40001..60001], [60001..80001] (inclusiveLo=false!).
+		probetest.FreezeNow(d, now.Add(kineCompactionCooldown+time.Minute))
 		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
 			t.Fatalf("sweep 2 failed: %+v", res)
 		}
-		// Sweep 3 with chunk failure on 2nd chunk -> cursor must stop after committed [80001..90000] or fail cleanly before commit.
+		// Sweep 3 (+22m) with chunk failure on 2nd chunk -> cursor must stop after committed [80001..90000] or fail cleanly before commit.
 		if len(sess.chunks) != 4 {
 			t.Fatalf("chunks = %+v, want 4", sess.chunks)
 		}
@@ -727,6 +741,7 @@ func TestKineCNPGBelowHorizonCursorResumeAndOversizedChunkRevs(t *testing.T) {
 		}
 
 		// Verify failed chunk does not advance cursor.
+		probetest.FreezeNow(d, now.Add(2*(kineCompactionCooldown+time.Minute)))
 		sessFail := &fakeDBSession{
 			lockAcquire:   true,
 			failCompact:   errors.New("boom"),
@@ -1022,4 +1037,265 @@ func TestKineCNPGMaintM10M11Fixes(t *testing.T) {
 			t.Fatalf("reindex must skip when remaining deadline < maintQueryTimeout, got %v", sess.reindexed)
 		}
 	})
+}
+
+func TestKineCNPGMaintH5CooldownAndZeroDeleteSkipsVacuum(t *testing.T) {
+	const ns = "kmc-cicd"
+	const cluster = "cnpg-kine-cicd"
+	key := ns + "/" + cluster
+	testutil.CleanupMetric(t, kineCNPGCompactionRunsTotal, key, "ok")
+
+	t.Run("H5 allowSQLMaint enforces c.Heals cooldown across consecutive sweeps", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_TARGETS", key+"?window=off")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_RETAINED_MAX", "1000")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_WATCH_TAIL", "100")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_CHUNK_REVS", "50000")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_MAX_CHUNKS", "10")
+
+		d := probetest.NewDeps(fake.NewSimpleClientset(cnpgSecret(ns, cluster+"-app", "")), testutil.NewDynamicClient())
+		chk := NewKineCNPGMaintCheck(d).(*KineCNPGMaintCheck)
+		chk.pauseSleepFn = func(context.Context, time.Duration) error { return nil }
+		now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+		probetest.FreezeNow(d, now)
+
+		sess := &fakeDBSession{
+			lockAcquire:  true,
+			chunkDeleted: 500,
+			statsQueue: []kineStats{
+				{head: 20000, compactRev: 1000, rows: 5000, minID: 1},
+				{head: 20000, compactRev: 1000, rows: 5000, minID: 1},
+			},
+		}
+		chk.opener = func(context.Context, dbConnConfig) (dbSession, error) { return sess, nil }
+
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass || res.Infra != nil {
+			t.Fatalf("sweep 1 failed: %+v", res)
+		}
+		if len(sess.chunks) != 1 || len(sess.vacuumed) != 1 {
+			t.Fatalf("sweep 1 expected 1 chunk + 1 vacuum, got chunks=%d vac=%d", len(sess.chunks), len(sess.vacuumed))
+		}
+
+		// Sweep 2 at +5m (even if horizon grows again): cooled down via c.Heals -> 0 chunks, 0 vacuum!
+		probetest.FreezeNow(d, now.Add(5*time.Minute))
+		sess.statsQueue = []kineStats{
+			{head: 25000, compactRev: 1000, rows: 5000, minID: 1},
+			{head: 25000, compactRev: 1000, rows: 5000, minID: 1},
+		}
+		sess.statsIdx = 0
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass || res.Infra != nil {
+			t.Fatalf("sweep 2 failed: %+v", res)
+		}
+		if len(sess.chunks) != 1 || len(sess.vacuumed) != 1 {
+			t.Fatalf("expected c.Heals cooldown to block sweep 2 at +5m, got chunks=%d vac=%d", len(sess.chunks), len(sess.vacuumed))
+		}
+	})
+
+	t.Run("H5 skips VacuumAnalyze when totalDeleted==0 on horizon and capped below-horizon passes", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_TARGETS", key+"?window=off")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_RETAINED_MAX", "1000")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_ROWS_MAX", "10000")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_WATCH_TAIL", "100")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_CHUNK_REVS", "20000")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_MAX_CHUNKS", "1")
+
+		d := probetest.NewDeps(fake.NewSimpleClientset(cnpgSecret(ns, cluster+"-app", "")), testutil.NewDynamicClient())
+		chk := NewKineCNPGMaintCheck(d).(*KineCNPGMaintCheck)
+		chk.pauseSleepFn = func(context.Context, time.Duration) error { return nil }
+		now := time.Date(2026, 12, 6, 11, 0, 0, 0, time.UTC)
+		probetest.FreezeNow(d, now)
+
+		// 1) Horizon compaction (advanceMarker=true) with 0 deleted rows -> must NOT run VACUUM (ANALYZE).
+		sessHorizon := &fakeDBSession{
+			lockAcquire:  true,
+			chunkDeleted: 0,
+			statsQueue: []kineStats{
+				{head: 5000, compactRev: 1000, rows: 5000, minID: 1},
+				{head: 5000, compactRev: 1000, rows: 5000, minID: 1},
+			},
+		}
+		chk.opener = func(context.Context, dbConnConfig) (dbSession, error) { return sessHorizon, nil }
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass || res.Infra != nil {
+			t.Fatalf("horizon 0-row sweep failed: %+v", res)
+		}
+		if len(sessHorizon.chunks) != 1 || len(sessHorizon.vacuumed) != 0 {
+			t.Fatalf("horizon 0-row pass must skip VACUUM (ANALYZE), got chunks=%d vac=%d",
+				len(sessHorizon.chunks), len(sessHorizon.vacuumed))
+		}
+
+		// 2) Capped below-horizon sweep (curLo < target, 0 rows deleted) -> must NOT run VACUUM (ANALYZE).
+		probetest.FreezeNow(d, now.Add(15*time.Minute))
+		sessCapped := &fakeDBSession{
+			lockAcquire:  true,
+			chunkDeleted: 0,
+			statsQueue: []kineStats{
+				{head: 95000, compactRev: 94500, rows: 500000, minID: 1},
+				{head: 95000, compactRev: 94500, rows: 500000, minID: 1},
+			},
+		}
+		chk.opener = func(context.Context, dbConnConfig) (dbSession, error) { return sessCapped, nil }
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass || res.Infra != nil {
+			t.Fatalf("capped below-horizon 0-row sweep failed: %+v", res)
+		}
+		if len(sessCapped.chunks) != 1 || len(sessCapped.vacuumed) != 0 {
+			t.Fatalf("capped 0-row pass must skip VACUUM (ANALYZE), got chunks=%d vac=%d",
+				len(sessCapped.chunks), len(sessCapped.vacuumed))
+		}
+	})
+
+	t.Run("H5 isolated c.Policy dry-run suppresses SQL writes without WithPolicy on ctx", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_TARGETS", key+"?window=01:00-02:00")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_RETAINED_MAX", "1000")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_WATCH_TAIL", "100")
+
+		d := probetest.NewDeps(fake.NewSimpleClientset(cnpgSecret(ns, cluster+"-app", "")), testutil.NewDynamicClient())
+		pol := heal.NewPolicy()
+		pol.ConfigureDryRun(true, nil)
+		d.Policy = pol
+		chk := NewKineCNPGMaintCheck(d).(*KineCNPGMaintCheck)
+		probetest.FreezeNow(d, time.Date(2026, 12, 6, 1, 15, 0, 0, time.UTC))
+
+		sess := &fakeDBSession{
+			lockAcquire: true,
+			invalids:    []invalidIndex{{schema: "public", name: "kine_idx_ccnew"}},
+			statsQueue: []kineStats{
+				{head: 60000, compactRev: 1000, rows: 5000, heapBytes: 50 << 20, indexBytes: 10 << 20},
+			},
+		}
+		chk.opener = func(context.Context, dbConnConfig) (dbSession, error) { return sess, nil }
+
+		if res := probetest.Drive(t, t.Context(), d, chk); res.Infra != nil {
+			t.Fatalf("isolated policy dry-run sweep returned infra err: %+v", res)
+		}
+		if len(sess.chunks) != 0 || len(sess.vacuumed) != 0 || len(sess.dropped) != 0 || len(sess.reindexed) != 0 {
+			t.Fatalf("H5: isolated c.Policy dry-run executed SQL writes: chunks=%d vac=%d drop=%d reindex=%d",
+				len(sess.chunks), len(sess.vacuumed), len(sess.dropped), len(sess.reindexed))
+		}
+	})
+
+	t.Run("H5 pre-write TryAdvisoryLock and ReadKineStats errors refund fleet budget grant", func(t *testing.T) {
+		testutil.CleanupMetric(t, kineCNPGCompactionRunsTotal, key, "error")
+		testutil.CleanupMetric(t, kineCNPGReindexRunsTotal, key, "error")
+
+		for _, tc := range []struct {
+			name string
+			sess *fakeDBSession
+			win  string
+		}{
+			{
+				name: "compaction TryAdvisoryLock error",
+				win:  "?window=off",
+				sess: &fakeDBSession{
+					failLock:   errors.New("lock err"),
+					statsQueue: []kineStats{{head: 60000, compactRev: 1000, rows: 5000}},
+				},
+			},
+			{
+				name: "compaction ReadKineStats under lock error",
+				win:  "?window=off",
+				sess: &fakeDBSession{
+					lockAcquire: true,
+					statsQueue:  []kineStats{{head: 60000, compactRev: 1000, rows: 5000}},
+				},
+			},
+			{
+				name: "reindex TryAdvisoryLock error",
+				win:  "?window=01:00-02:00",
+				sess: &fakeDBSession{
+					failLock:   errors.New("reindex lock err"),
+					statsQueue: []kineStats{{head: 5000, compactRev: 4000, rows: 500}},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("NODE_AUTOMATION_KINE_CNPG_TARGETS", key+tc.win)
+				t.Setenv("NODE_AUTOMATION_KINE_CNPG_RETAINED_MAX", "1000")
+				t.Setenv("NODE_AUTOMATION_KINE_CNPG_WATCH_TAIL", "100")
+
+				d := probetest.NewDeps(fake.NewSimpleClientset(cnpgSecret(ns, cluster+"-app", "")), testutil.NewDynamicClient())
+				pol := heal.NewPolicy()
+				pol.ConfigureBudget(1, time.Hour)
+				d.Policy = pol
+				chk := NewKineCNPGMaintCheck(d).(*KineCNPGMaintCheck)
+				now := time.Date(2026, 12, 6, 1, 15, 0, 0, time.UTC)
+				probetest.FreezeNow(d, now)
+
+				if tc.name == "compaction ReadKineStats under lock error" {
+					call := 0
+					chk.opener = func(context.Context, dbConnConfig) (dbSession, error) {
+						call++
+						return &wrappedFailSecondStatsSession{fakeDBSession: tc.sess, failOnCall: 2}, nil
+					}
+				} else {
+					chk.opener = func(context.Context, dbConnConfig) (dbSession, error) { return tc.sess, nil }
+				}
+
+				res := probetest.Drive(t, t.Context(), d, chk)
+				if res.Infra == nil {
+					t.Fatalf("%s expected Infra error, got %+v", tc.name, res)
+				}
+				if proceed, _ := chk.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "verify-refund", Now: now}); !proceed {
+					t.Fatalf("H5: budget grant was NOT refunded on %s", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("H5 capped compaction pass stamps c.Heals and runReindex enforces c.Heals cooldown", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_TARGETS", key+"?window=01:00-02:00")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_RETAINED_MAX", "100000")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_ROWS_MAX", "10000")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_WATCH_TAIL", "10000")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_CHUNK_REVS", "20000")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_MAX_CHUNKS", "1")
+
+		d := probetest.NewDeps(fake.NewSimpleClientset(cnpgSecret(ns, cluster+"-app", "")), testutil.NewDynamicClient())
+		chk := NewKineCNPGMaintCheck(d).(*KineCNPGMaintCheck)
+		chk.pauseSleepFn = func(context.Context, time.Duration) error { return nil }
+		now := time.Date(2026, 12, 6, 1, 15, 0, 0, time.UTC)
+		probetest.FreezeNow(d, now)
+
+		sess := &fakeDBSession{
+			lockAcquire:  true,
+			chunkDeleted: 250,
+			statsQueue: []kineStats{
+				{head: 95000, compactRev: 90000, rows: 50000, minID: 1, heapBytes: 50 << 20, indexBytes: 10 << 20},
+				{head: 95000, compactRev: 90000, rows: 50000, minID: 1, heapBytes: 50 << 20, indexBytes: 10 << 20},
+			},
+		}
+		chk.opener = func(context.Context, dbConnConfig) (dbSession, error) { return sess, nil }
+
+		// Sweep 1: capped compaction [1..20001] (curLo < target=90000) + VacuumAnalyze + Reindex.
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass || res.Infra != nil {
+			t.Fatalf("sweep 1 failed: %+v", res)
+		}
+		if len(sess.chunks) != 1 || len(sess.vacuumed) != 1 || len(sess.reindexed) != 1 {
+			t.Fatalf("sweep 1 expected 1 chunk, 1 vacuum, 1 reindex; got chunks=%d vac=%d reindex=%d",
+				len(sess.chunks), len(sess.vacuumed), len(sess.reindexed))
+		}
+
+		// Sweep 2 (+5m): both capped compaction (c.Heals stamped) and reindex (c.Heals stamped) must cool down!
+		probetest.FreezeNow(d, now.Add(5*time.Minute))
+		sess.statsIdx = 0
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass || res.Infra != nil {
+			t.Fatalf("sweep 2 failed: %+v", res)
+		}
+		if len(sess.chunks) != 1 || len(sess.vacuumed) != 1 || len(sess.reindexed) != 1 {
+			t.Fatalf("H5: capped compaction and reindex must enforce c.Heals cooldown at +5m, got chunks=%d vac=%d reindex=%d",
+				len(sess.chunks), len(sess.vacuumed), len(sess.reindexed))
+		}
+	})
+}
+
+type wrappedFailSecondStatsSession struct {
+	*fakeDBSession
+	calls      int
+	failOnCall int
+}
+
+func (w *wrappedFailSecondStatsSession) ReadKineStats(ctx context.Context, table string) (kineStats, error) {
+	w.calls++
+	if w.calls == w.failOnCall {
+		return kineStats{}, errors.New("re-read stats error")
+	}
+	return w.fakeDBSession.ReadKineStats(ctx, table)
 }

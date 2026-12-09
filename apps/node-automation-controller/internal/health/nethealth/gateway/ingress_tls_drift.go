@@ -40,7 +40,6 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -78,6 +77,8 @@ type ingressTLSProbeTarget struct {
 	secretNS       string
 	secretName     string
 	secretCert     *x509.Certificate
+	className      string
+	controllerName string
 	controllerPods []*corev1.Pod
 	servedCert     *x509.Certificate
 	probeErr       error
@@ -406,7 +407,7 @@ func (p *ingressHealthGuardCheck) auditLiveTLSServingDrift(
 	p.settleTLSDriftState(now, gwBlocked, gwHadErr, findings, seenStreaks)
 
 	if p.tlsDriftHealEnabled && len(healTargets) > 0 {
-		p.maybeHealIngressTLSDrift(ctx, log, now, healTargets)
+		p.maybeHealIngressTLSDrift(ctx, log, now, pods, healTargets)
 	}
 }
 
@@ -483,9 +484,6 @@ func (p *ingressHealthGuardCheck) buildIngressTLSProbeTargets(
 			className = defaultClass
 		}
 		controllerName := classControllers[className]
-		if controllerName == "" && className == "nginx" {
-			controllerName = "k8s.io/ingress-nginx"
-		}
 
 		ctrlPods := matchIngressControllerPods(pods, className, controllerName)
 		dialAddr := resolveControllerDialAddr(svcs, ctrlPods, 443)
@@ -519,6 +517,8 @@ func (p *ingressHealthGuardCheck) buildIngressTLSProbeTargets(
 				secretNS:       ing.Namespace,
 				secretName:     secretName,
 				secretCert:     verdict.leafCert,
+				className:      className,
+				controllerName: controllerName,
 				controllerPods: ctrlPods,
 			})
 		}
@@ -635,6 +635,8 @@ func (p *ingressHealthGuardCheck) buildGatewayTLSProbeTargets(
 					secretNS:       secNS,
 					secretName:     secName,
 					secretCert:     verdict.leafCert,
+					className:      className,
+					controllerName: controllerName,
 					controllerPods: ctrlPods,
 				})
 			}
@@ -861,51 +863,124 @@ func (p *ingressHealthGuardCheck) confirmControllerReloadHealthy(ctx context.Con
 	return true
 }
 
+func isKnownNonNginxIngressController(ctrlLower, classLower string) bool {
+	for _, token := range []string{
+		"traefik", "haproxy", "cilium", "envoy", "nginx.org",
+		"kong", "contour", "istio", "aws.amazon.com", "cloud.google.com", "gce", "cloudflare",
+	} {
+		if strings.Contains(ctrlLower, token) || classLower == token {
+			return true
+		}
+	}
+	return false
+}
+
+func isNginxIngressControllerTarget(t *ingressTLSProbeTarget) bool {
+	if t == nil {
+		return false
+	}
+	if t.kind == "Ingress" {
+		ctrlLower := strings.ToLower(t.controllerName)
+		classLower := strings.ToLower(t.className)
+		if strings.Contains(ctrlLower, "ingress-nginx") {
+			return true
+		}
+		if isKnownNonNginxIngressController(ctrlLower, classLower) {
+			return false
+		}
+		if len(t.controllerPods) == 0 {
+			return t.controllerName == "" && classLower == "nginx"
+		}
+	}
+	for _, pod := range t.controllerPods {
+		if pod == nil {
+			continue
+		}
+		appName := strings.ToLower(pod.Labels["app.kubernetes.io/name"])
+		app := strings.ToLower(pod.Labels["app"])
+		if appName == "ingress-nginx" || app == "ingress-nginx" {
+			return true
+		}
+		for i := range pod.Spec.Containers {
+			img := strings.ToLower(pod.Spec.Containers[i].Image)
+			if strings.Contains(img, "ingress-nginx/controller") || strings.Contains(img, "nginx-ingress-controller") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (p *ingressHealthGuardCheck) maybeHealIngressTLSDrift(
 	ctx context.Context,
 	log logr.Logger,
 	now time.Time,
+	pods []corev1.Pod,
 	healTargets []*ingressTLSProbeTarget,
 ) {
-	if !p.confirmControllerReloadHealthy(ctx, log) {
-		return
-	}
+	readyByOwner := probefw.ReadyByOwner(pods)
+	nginxChecked := false
+	nginxHealthy := false
+
 	for _, t := range healTargets {
-		pod := pickOldestOwnedControllerPod(t.controllerPods)
+		// Scope nginx_ingress_controller_config_last_reload_successful strictly
+		// to nginx-ingress targets; non-nginx controllers (Envoy/Traefik/Cilium/
+		// HAProxy) lack a controller-specific reload health gate here and must
+		// not be unlocked or suppressed by nginx's metric.
+		if !isNginxIngressControllerTarget(t) {
+			log.V(1).Info("DEFER: skip ingress TLS drift eviction — no controller-specific reload health gate for non-nginx target",
+				"target", t.kind+"/"+t.ns+"/"+t.name, "controller", t.controllerName, "class", t.className)
+			continue
+		}
+		if !nginxChecked {
+			nginxChecked = true
+			nginxHealthy = p.confirmControllerReloadHealthy(ctx, log)
+		}
+		if !nginxHealthy {
+			continue
+		}
+		if len(t.controllerPods) < 2 {
+			log.V(1).Info("DEFER: skip ingress TLS drift eviction — singleton controller (<2 Running+Ready pods)",
+				"target", t.kind+"/"+t.ns+"/"+t.name, "readyPods", len(t.controllerPods))
+			continue
+		}
+		pod := pickOldestOwnedControllerPod(t.controllerPods, readyByOwner)
 		if pod == nil {
 			continue
 		}
-		ck := probefw.SelfHealKey(CheckNameIngressHealthGuard, "tls-drift/"+kube.PodControllerKey(pod))
-		proceed, unverifiable, evicted, refused, err := p.EvictPodV(
-			ctx, log, &p.tlsHealCooldown, ck, ingressTLSDriftHealCooldown, pod, now)
-		if !proceed {
-			if unverifiable {
-				p.IncError(ctx)
-			}
-			continue
-		}
-		if refused {
-			log.Info("DEFER: ingress/gateway controller pod eviction refused by PDB", "pod", pod.Namespace+"/"+pod.Name)
-			continue
-		}
-		if err != nil {
-			p.IncError(ctx)
-			log.Error(err, "ingress/gateway controller pod eviction failed", "pod", pod.Namespace+"/"+pod.Name)
-			continue
-		}
-		if evicted {
-			metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameIngressHealthGuard).Inc()
+		targetKey := kube.PodControllerKey(pod)
+		ck := probefw.SelfHealKey(CheckNameIngressHealthGuard, "tls-drift/"+targetKey)
+		outcome := p.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+			Check:            CheckNameIngressHealthGuard,
+			HealKey:          ck,
+			TargetKey:        targetKey,
+			Pod:              pod,
+			Heals:            &p.tlsHealCooldown,
+			Cooldown:         ingressTLSDriftHealCooldown,
+			Now:              now,
+			Scope:            probefw.ScopeForPodOwner(pod),
+			UseTargetBreaker: true,
+		})
+		switch outcome {
+		case probefw.EvictApplied:
 			log.Info("EVICT: bounced controller pod for sustained live TLS serving-cert drift",
 				"target", t.kind+"/"+t.ns+"/"+t.name, "host", t.host, "pod", pod.Namespace+"/"+pod.Name)
 			return // max 1 controller pod eviction per sweep
+		case probefw.EvictUnverifiable:
+			return
+		case probefw.EvictDeferred:
+			log.Info("DEFER: ingress/gateway controller pod eviction deferred (PDB/quorum/L1 hold)", "pod", pod.Namespace+"/"+pod.Name)
 		}
 	}
 }
 
-func pickOldestOwnedControllerPod(pods []*corev1.Pod) *corev1.Pod {
+func pickOldestOwnedControllerPod(pods []*corev1.Pod, readyByOwner map[types.UID]int) *corev1.Pod {
 	var oldest *corev1.Pod
 	for _, pod := range pods {
 		if pod == nil || !isRunningReadyPod(pod) || len(pod.OwnerReferences) == 0 {
+			continue
+		}
+		if probefw.ReadySiblings(readyByOwner, pod) < 1 {
 			continue
 		}
 		if oldest == nil || pod.CreationTimestamp.Before(&oldest.CreationTimestamp) ||

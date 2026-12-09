@@ -124,62 +124,76 @@ func (m *OMap) Str(k string) string {
 // registry helpers expect. Shared by Str and StrMap.
 func scalarStr(v any) string {
 	steps := 0
-	return scalarStrAt(v, 0, &steps)
+	s, _ := scalarStrAt(v, 0, &steps)
+	return s
 }
 
-func scalarStrAt(v any, depth int, steps *int) string {
+func scalarStrAt(v any, depth int, steps *int) (string, bool) {
 	if stepBudgetExhausted(steps) || depth > walkMaxDepth {
-		return ""
+		return "", false
 	}
 	switch t := v.(type) {
 	case nil:
-		return ""
+		return "", true
 	case Undefined:
 		// Undefined reads like a missing key ("", not the repr
 		// Undefined's String() would print) — Str's contract already
 		// promises this, but the value arrived via a concrete case
 		// only after the container cases ran.
-		return ""
+		return "", true
 	case string:
-		return t
+		return t, true
 	case int64:
-		return strconv.FormatInt(t, 10)
+		return strconv.FormatInt(t, 10), true
 	case float32:
-		return strconv.FormatFloat(float64(t), 'f', -1, 32)
+		return strconv.FormatFloat(float64(t), 'f', -1, 32), true
 	case float64:
-		return strconv.FormatFloat(t, 'f', -1, 64)
+		return strconv.FormatFloat(t, 'f', -1, 64), true
 	case bool:
 		if t {
-			return "true"
+			return "true", true
 		}
-		return ""
+		return "", true
 	case []byte:
 		// A byte slice is a byte string, not a list of scalars —
 		// element-wise treatment would print "110,111" for "no".
-		return string(t)
+		return string(t), true
 	case []string:
 		// Fast path ahead of the reflect fallback: a Go-native
 		// string slice coerces element-wise like []any (','-joined)
 		// but its elements are already scalar — no per-element
 		// scalarStr call needed. map[string]string needs no twin:
 		// it stays a container in the "" group below.
-		return strings.Join(t, ",")
+		if len(t) > maxSeqElems {
+			return "", false
+		}
+		if len(t) == 0 {
+			return "", true
+		}
+		total := len(t) - 1
+		for _, elem := range t {
+			if len(elem) > maxStringBytes-total {
+				return "", false
+			}
+			total += len(elem)
+		}
+		return strings.Join(t, ","), true
 	}
 	if _, ok := asSeq(v); ok {
-		return ""
+		return "", true
 	}
 	if isMappingValue(v) {
-		return ""
+		return "", true
 	}
 	// Integer types beyond int64 (int, int32, uint, ...) stringify
 	// decimal BEFORE the reflect walk — an int can never have
 	// Slice/Map kind, so checking them first costs nothing and
 	// spares the common Go-native-int case the reflection.
 	if i, ok := asInt64(v); ok {
-		return strconv.FormatInt(i, 10)
+		return strconv.FormatInt(i, 10), true
 	}
 	if u, ok := asUint64(v); ok {
-		return strconv.FormatUint(u, 10)
+		return strconv.FormatUint(u, 10), true
 	}
 	// ONE reflect.ValueOf feeds both container probes — the
 	// previous code called it once for Slice and again for Map.
@@ -190,27 +204,45 @@ func scalarStrAt(v any, depth int, steps *int) string {
 		// with ',' like the registry list spellings (join(',')).
 		n := rv.Len()
 		if n > maxSeqElems {
-			return ""
+			return "", false
 		}
 		parts := make([]string, 0, min(n, walkMaxSteps))
+		totalBytes := 0
+		aborted := false
 		for i := range n {
 			if steps != nil && *steps >= walkMaxSteps {
+				aborted = true
 				break
 			}
-			s := scalarStrAt(rv.Index(i).Interface(), depth+1, steps)
-			if steps != nil && (*steps > walkMaxSteps || (*steps == walkMaxSteps && s == "")) {
-				break
+			s, ok := scalarStrAt(rv.Index(i).Interface(), depth+1, steps)
+			if !ok {
+				if (steps != nil && *steps >= walkMaxSteps) || depth >= walkMaxDepth {
+					aborted = true
+					break
+				}
+				return "", false
 			}
+			sep := 0
+			if len(parts) > 0 {
+				sep = 1
+			}
+			if len(s) > maxStringBytes-totalBytes-sep {
+				return "", false
+			}
+			totalBytes += sep + len(s)
 			parts = append(parts, s)
 		}
-		return strings.Join(parts, ",")
+		if aborted && len(parts) == 0 {
+			return "", false
+		}
+		return strings.Join(parts, ","), true
 	} else if rv.Kind() == reflect.Map {
 		// Any other map shape (map[string]int, map[int]string, …)
 		// has no faithful scalar form: keys would be lost, values
 		// mis-keyed — drop to "" like the container cases above.
-		return ""
+		return "", true
 	}
-	return fmt.Sprint(v)
+	return fmt.Sprint(v), true
 }
 
 // Bool reports Truthy(value at k); missing/nil/undefined → false.

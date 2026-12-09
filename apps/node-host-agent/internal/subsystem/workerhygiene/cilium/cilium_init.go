@@ -4,13 +4,61 @@
 package cilium
 
 import (
+	"bytes"
 	"context"
+	json "encoding/json/v2"
+	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
+
+const ciliumReservedInitIdentityID int64 = 5
+
+// countInitEndpoints decodes Cilium GET /v1/endpoint JSON structurally and
+// counts endpoints whose current status.identity indicates reserved:init
+// (label "reserved:init" or numeric identity id == 5) AND whose current
+// status.state is not a teardown state ("disconnecting" or "disconnected").
+// Note: "ready" endpoints with reserved:init MUST be counted — when Cilium's
+// pod informer wedges, endpoints finish initial BPF regen with state="ready"
+// while permanently black-holed on id=5/reserved:init. Historical status.log
+// entries and realized policy blocks are ignored.
+func countInitEndpoints(body []byte) (int, error) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return 0, errors.New("empty /v1/endpoint body")
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return 0, nil
+	}
+	var raw []struct {
+		Status struct {
+			State    string `json:"state"`
+			Identity struct {
+				ID     int64    `json:"id"`
+				Labels []string `json:"labels"`
+			} `json:"identity"`
+		} `json:"status"`
+	}
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
+		return 0, err
+	}
+	count := 0
+	for i := range raw {
+		state := strings.TrimSpace(raw[i].Status.State)
+		if strings.EqualFold(state, "disconnecting") || strings.EqualFold(state, "disconnected") {
+			continue
+		}
+		id := &raw[i].Status.Identity
+		if id.ID == ciliumReservedInitIdentityID || slices.Contains(id.Labels, "reserved:init") {
+			count++
+		}
+	}
+	return count, nil
+}
 
 // CiliumInitCheck — sig15: endpoints stuck in reserved:init
 // while healthz stays green (informer wedge — every new pod gets a
@@ -54,19 +102,13 @@ func (c *CiliumInitCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckCiliumInit, "abort")
 		return
 	}
-	eps, err := ParseCiliumEndpoints(body)
+	initEps, err := countInitEndpoints(body)
 	if err != nil {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: cilium-init-stuck /v1/endpoint parse failed: %v — inconclusive, keeping state",
 			err))
 		c.d.CycleResult(wdeps.CheckCiliumInit, "abort")
 		return
-	}
-	initEps := 0
-	for i := range eps {
-		if slices.Contains(eps[i].IdentityLabels, "reserved:init") {
-			initEps++
-		}
 	}
 	if initEps == 0 {
 		c.Fails = 0

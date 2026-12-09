@@ -100,6 +100,32 @@ func (s *Store) ReconcileBoot(currentBootID string) BootReconcileResult {
 	}
 	res.PreviousBootID = savedBootID
 	if savedBootID == currentBootID {
+		s.shared.reconciledBootID = currentBootID
+		s.shared.mu.Unlock()
+		return res
+	}
+
+	pendingPath := filepath.Join(s.Dir, rebootPendingFile)
+	if s.shared.reconciledBootID == currentBootID {
+		// One-time boot-latch wipe already completed for this boot in this
+		// process; on-disk boot-id only lagged because a previous write hit
+		// ENOSPC/EROFS. Retry persisting markers without re-wiping live
+		// post-reboot latches or RAM fallbacks.
+		pendingOK := true
+		if s.shared.rebootPendingBootID == currentBootID {
+			if pendingErr := fsx.WriteFileAtomicBytes(pendingPath, []byte(currentBootID+"\n")); pendingErr != nil {
+				pendingOK = false
+				s.log().Warn("npd-reboot-pending marker write retry failed", "path", pendingPath, "error", pendingErr)
+			}
+		} else if rerr := os.Remove(pendingPath); rerr != nil && !os.IsNotExist(rerr) {
+			pendingOK = false
+			s.log().Debug("npd-reboot-pending stale cleanup failed", "path", pendingPath, "error", rerr)
+		}
+		if pendingOK {
+			if werr := fsx.WriteFileAtomicBytes(bootIDPath, []byte(currentBootID+"\n")); werr != nil {
+				s.log().Warn("boot-id marker update retry failed", "path", bootIDPath, "error", werr)
+			}
+		}
 		s.shared.mu.Unlock()
 		return res
 	}
@@ -110,7 +136,6 @@ func (s *Store) ReconcileBoot(currentBootID string) BootReconcileResult {
 	// first sync loses the signal to skip pre-reboot KernelDeadlock
 	// seeding.
 	s.shared.rebootPendingBootID = currentBootID
-	pendingPath := filepath.Join(s.Dir, rebootPendingFile)
 	pendingErr := fsx.WriteFileAtomicBytes(pendingPath, []byte(currentBootID+"\n"))
 	if pendingErr != nil {
 		s.log().Warn("npd-reboot-pending marker write failed", "path", pendingPath, "error", pendingErr)
@@ -139,6 +164,7 @@ func (s *Store) ReconcileBoot(currentBootID string) BootReconcileResult {
 			s.log().Warn("boot-id marker update failed", "path", bootIDPath, "error", werr)
 		}
 	}
+	s.shared.reconciledBootID = currentBootID
 	res.Rebooted = true
 	res.ClearedLatches = cleared
 	s.shared.mu.Unlock()

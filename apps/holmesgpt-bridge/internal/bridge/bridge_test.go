@@ -1007,16 +1007,20 @@ func TestDedupCacheTimedSeenSetEdgeCases(t *testing.T) {
 	}
 
 	// 2. Shorten k1 to 60s, then force capacity eviction of k1 by inserting k3 & k4.
-	cache.shorten([]string{"k1"}, now.Add(60*time.Second), now)
+	cache.shorten([]string{"k1"}, ts, now.Add(60*time.Second), now)
 	_, _, _ = cache.reserveMany([]string{"k3", "k4"}, now.Add(5*time.Second))
 	if cache.len() > 2 {
 		t.Fatalf("expected bounded len <= 2, got %d", cache.len())
 	}
 
-	// 3. Stale rollback timestamp must NOT evict newer reservation.
+	// 3. Stale rollback or shorten timestamp must NOT evict or shorten newer reservation.
 	ok, tsNew := cache.reserveOne("k4", now.Add(35*time.Minute))
 	if !ok {
 		t.Fatal("expected k4 to be fresh after DedupTTL elapsed")
+	}
+	cache.shorten([]string{"k4"}, ts, now.Add(35*time.Minute+5*time.Second), now.Add(35*time.Minute))
+	if okShortDup, _ := cache.reserveOne("k4", now.Add(35*time.Minute+10*time.Second)); okShortDup {
+		t.Fatal("stale shorten timestamp shortened newer reservation for k4")
 	}
 	cache.rollback([]string{"k4"}, ts) // old ts != tsNew
 	if okDup, _ := cache.reserveOne("k4", now.Add(35*time.Minute+time.Second)); okDup {
@@ -2543,5 +2547,375 @@ func TestRegressionRevLibsCI_HB1_HB2_HB3(t *testing.T) {
 	freshIdx, omitted, _, _ := d.reserveManyLimit(keys, t0.Add(6*time.Minute), 5)
 	if len(freshIdx) != 5 || omitted != 1 {
 		t.Fatalf("reserveManyLimit with expired unpruned k6 = (fresh=%d, omitted=%d), want (5, 1)", len(freshIdx), omitted)
+	}
+}
+
+func TestHB1TelegramFailureShortensDedupCooldown(t *testing.T) {
+	var holmesFail atomic.Bool
+	var tgFail atomic.Bool
+	var tgCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/api/chat"):
+			if holmesFail.Load() {
+				http.Error(w, "holmes down", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"analysis":"root cause"}`))
+		case strings.Contains(r.URL.Path, "/sendMessage"):
+			tgCalls.Add(1)
+			if tgFail.Load() {
+				http.Error(w, "telegram unavailable", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer srv.Close()
+
+	now := time.Unix(1_700_000_000, 0)
+	b := New(Config{
+		ClusterName:           "prod",
+		TelegramChatID:        "-1001",
+		TelegramBotToken:      "tok",
+		TelegramAPIBase:       srv.URL,
+		HolmesURL:             srv.URL + "/api/chat",
+		HolmesTimeout:         5 * time.Second,
+		DedupTTL:              30 * time.Minute,
+		QueueMaxSize:          8,
+		TelegramMaxRetryAfter: time.Second,
+		IgnoredAlertnames:     map[string]bool{},
+	}, srv.Client())
+	b.now = func() time.Time { return now }
+	mux := b.ServeMux()
+
+	// 1. Primary Telegram failure during normal runtime (ctx.Err() == nil):
+	//    shortens dedup TTL to min(60s, 30m) = 60s instead of locking out for 30m.
+	tgFail.Store(true)
+	p1 := `{"alerts":[{"status":"firing","fingerprint":"hb1-primary","labels":{"alertname":"PodCrash","severity":"warning"}}]}`
+	rec1 := httptest.NewRecorder()
+	mux.ServeHTTP(rec1, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(p1)))
+	if !strings.Contains(rec1.Body.String(), `"queued"`) {
+		t.Fatalf("expected queued, got %s", rec1.Body.String())
+	}
+	b.ProcessJob(t.Context(), <-b.queue)
+
+	// Within 60s (now+30s): still deduplicated to protect HolmesGPT quota.
+	now = now.Add(30 * time.Second)
+	recMid := httptest.NewRecorder()
+	mux.ServeHTTP(recMid, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(p1)))
+	if !strings.Contains(recMid.Body.String(), `"deduplicated"`) {
+		t.Fatalf("expected deduplicated at +30s, got %s", recMid.Body.String())
+	}
+
+	// Past 60s (now+61s from failure): dedup expires and alert retries cleanly.
+	tgFail.Store(false)
+	now = now.Add(31 * time.Second)
+	recRetry := httptest.NewRecorder()
+	mux.ServeHTTP(recRetry, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(p1)))
+	if !strings.Contains(recRetry.Body.String(), `"queued"`) {
+		t.Fatalf("expected queued retry after 60s cooldown, got %s", recRetry.Body.String())
+	}
+	b.ProcessJob(t.Context(), <-b.queue)
+
+	// 2. Fallback Telegram failure after Holmes error during normal runtime:
+	//    also shortens dedup TTL to 60s.
+	holmesFail.Store(true)
+	tgFail.Store(true)
+	p2 := `{"alerts":[{"status":"firing","fingerprint":"hb1-fallback","labels":{"alertname":"NodeDown","severity":"critical"}}]}`
+	rec2 := httptest.NewRecorder()
+	mux.ServeHTTP(rec2, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(p2)))
+	if !strings.Contains(rec2.Body.String(), `"queued"`) {
+		t.Fatalf("expected queued, got %s", rec2.Body.String())
+	}
+	b.ProcessJob(t.Context(), <-b.queue)
+
+	now = now.Add(30 * time.Second)
+	rec2Mid := httptest.NewRecorder()
+	mux.ServeHTTP(rec2Mid, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(p2)))
+	if !strings.Contains(rec2Mid.Body.String(), `"deduplicated"`) {
+		t.Fatalf("expected fallback failure deduplicated at +30s, got %s", rec2Mid.Body.String())
+	}
+
+	now = now.Add(31 * time.Second)
+	rec2Retry := httptest.NewRecorder()
+	mux.ServeHTTP(rec2Retry, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(p2)))
+	if !strings.Contains(rec2Retry.Body.String(), `"queued"`) {
+		t.Fatalf("expected fallback retry queued after 60s, got %s", rec2Retry.Body.String())
+	}
+	<-b.queue
+
+	// 3. When DedupTTL < 60s (e.g. 20s), min(60s, DedupTTL) keeps the shorter 20s TTL.
+	bShort := New(Config{
+		ClusterName:           "prod",
+		TelegramChatID:        "-1001",
+		TelegramBotToken:      "tok",
+		TelegramAPIBase:       srv.URL,
+		HolmesURL:             srv.URL + "/api/chat",
+		HolmesTimeout:         5 * time.Second,
+		DedupTTL:              20 * time.Second,
+		QueueMaxSize:          4,
+		TelegramMaxRetryAfter: time.Second,
+	}, srv.Client())
+	nowShort := time.Unix(1_700_001_000, 0)
+	bShort.now = func() time.Time { return nowShort }
+	holmesFail.Store(false)
+	tgFail.Store(true)
+	okShort, tsShort := bShort.reserveDedupKey("am:fp:short-ttl")
+	if !okShort {
+		t.Fatal("expected initial reservation on bShort")
+	}
+	bShort.ProcessJob(t.Context(), Job{
+		Source:     "alertmanager",
+		Title:      "Short",
+		Prompt:     "check",
+		DedupKeys:  []string{"am:fp:short-ttl"},
+		ReservedAt: tsShort,
+	})
+	nowShort = nowShort.Add(21 * time.Second)
+	if okAfter, _ := bShort.reserveDedupKey("am:fp:short-ttl"); !okAfter {
+		t.Fatal("expected 20s DedupTTL to expire after 21s (not extended to 60s)")
+	}
+}
+
+func TestHB4TelegramPlainFallbackOnlyOn400ParseError(t *testing.T) {
+	cases := []struct {
+		name      string
+		status    int
+		body      string
+		timeout   bool
+		wantCalls int32
+		wantErr   bool
+	}{
+		{
+			name:      "http400_parse_entities_falls_back_to_plain",
+			status:    http.StatusBadRequest,
+			body:      `{"ok":false,"description":"Bad Request: can't parse entities: Unclosed end tag"}`,
+			wantCalls: 2,
+			wantErr:   false,
+		},
+		{
+			name:      "http400_non_parse_no_fallback",
+			status:    http.StatusBadRequest,
+			body:      `{"ok":false,"description":"Bad Request: chat not found"}`,
+			wantCalls: 1,
+			wantErr:   true,
+		},
+		{
+			name:      "http401_no_fallback",
+			status:    http.StatusUnauthorized,
+			body:      `{"ok":false,"description":"Unauthorized"}`,
+			wantCalls: 1,
+			wantErr:   true,
+		},
+		{
+			name:      "http403_no_fallback",
+			status:    http.StatusForbidden,
+			body:      `{"ok":false,"description":"Forbidden: bot was kicked"}`,
+			wantCalls: 1,
+			wantErr:   true,
+		},
+		{
+			name:      "http502_no_fallback",
+			status:    http.StatusBadGateway,
+			body:      "bad gateway",
+			wantCalls: 1,
+			wantErr:   true,
+		},
+		{
+			name:      "timeout_no_fallback",
+			timeout:   true,
+			wantCalls: 1,
+			wantErr:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			release := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				if tc.timeout {
+					select {
+					case <-r.Context().Done():
+					case <-release:
+					}
+					return
+				}
+				if n == 1 {
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			}))
+			defer srv.Close()
+			defer close(release)
+
+			b := New(Config{
+				ClusterName:           "prod",
+				TelegramChatID:        "-1001",
+				TelegramBotToken:      "tok",
+				TelegramAPIBase:       srv.URL,
+				TelegramMaxRetryAfter: time.Second,
+			}, srv.Client())
+
+			ctx := t.Context()
+			if tc.timeout {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 30*time.Millisecond)
+				defer cancel()
+			}
+			err := b.sendTelegramWithFallback(ctx, "Alert", "Body", false)
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected error, got nil")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if calls.Load() != tc.wantCalls {
+				t.Fatalf("calls = %d, want %d", calls.Load(), tc.wantCalls)
+			}
+		})
+	}
+}
+
+func TestHB1StaleJobDoesNotShortenNewerReservation(t *testing.T) {
+	var holmesMode atomic.Int32 // 0=ok, 1=429
+	var tgFail atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/api/chat"):
+			if holmesMode.Load() == 1 {
+				w.Header().Set("Retry-After", "90")
+				http.Error(w, "rate limited", http.StatusTooManyRequests)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"analysis":"RCA ready"}`))
+		case strings.Contains(r.URL.Path, "/sendMessage"):
+			if tgFail.Load() {
+				http.Error(w, `{"ok":false,"description":"upstream error"}`, http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer srv.Close()
+
+	t0 := time.Unix(1_700_000_000, 0)
+	now := t0
+	b := New(Config{
+		ClusterName:           "prod",
+		TelegramChatID:        "-1001",
+		TelegramBotToken:      "tok",
+		TelegramAPIBase:       srv.URL,
+		HolmesURL:             srv.URL + "/api/chat",
+		HolmesTimeout:         5 * time.Second,
+		DedupTTL:              30 * time.Minute,
+		RateLimitCooldown:     90 * time.Second,
+		QueueMaxSize:          8,
+		TelegramMaxRetryAfter: time.Second,
+		IgnoredAlertnames:     map[string]bool{},
+	}, srv.Client())
+	b.now = func() time.Time { return now }
+	mux := b.ServeMux()
+
+	payload := `{"alerts":[{"status":"firing","fingerprint":"hb1-stale","labels":{"alertname":"NodeReady","severity":"critical"}}]}`
+
+	// 1. Job 1 reserves at T0.
+	rec1 := httptest.NewRecorder()
+	mux.ServeHTTP(rec1, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(payload)))
+	if !strings.Contains(rec1.Body.String(), `"queued"`) {
+		t.Fatalf("expected job1 queued, got %s", rec1.Body.String())
+	}
+	staleJob := <-b.queue
+
+	// 2. Clock advances past DedupTTL (T0 + 31m); Job 2 reserves fresh entry at T1.
+	t1 := t0.Add(31 * time.Minute)
+	now = t1
+	rec2 := httptest.NewRecorder()
+	mux.ServeHTTP(rec2, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(payload)))
+	if !strings.Contains(rec2.Body.String(), `"queued"`) {
+		t.Fatalf("expected job2 queued at T1, got %s", rec2.Body.String())
+	}
+	freshJob := <-b.queue
+
+	// 3a. Stale Job 1 finishes with Telegram failure -> MUST NOT shorten Job 2's T1 reservation.
+	tgFail.Store(true)
+	b.ProcessJob(t.Context(), staleJob)
+	now = t1.Add(90 * time.Second) // Past 60s telegramFailureCooldown, well within 30m DedupTTL.
+	recCheckTG := httptest.NewRecorder()
+	mux.ServeHTTP(recCheckTG, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(payload)))
+	if !strings.Contains(recCheckTG.Body.String(), `"deduplicated"`) {
+		t.Fatalf("stale job Telegram failure shortened newer T1 reservation: %s", recCheckTG.Body.String())
+	}
+
+	// 3b. Stale Job 1 finishes with Holmes 429 rate-limit -> MUST NOT shorten Job 2's T1 reservation.
+	tgFail.Store(false)
+	holmesMode.Store(1)
+	b.ProcessJob(t.Context(), staleJob)
+	now = t1.Add(3 * time.Minute) // Past 90s RateLimitCooldown, well within 30m DedupTTL.
+	recCheckRL := httptest.NewRecorder()
+	mux.ServeHTTP(recCheckRL, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(payload)))
+	if !strings.Contains(recCheckRL.Body.String(), `"deduplicated"`) {
+		t.Fatalf("stale job 429 cooldown shortened newer T1 reservation: %s", recCheckRL.Body.String())
+	}
+
+	// 4. Fresh Job 2 DOES shorten its own matching reservation on Telegram failure (and [HB-3] rolls back on cancel).
+	holmesMode.Store(0)
+	tgFail.Store(true)
+	b.ProcessJob(t.Context(), freshJob)
+	now = now.Add(61 * time.Second)
+	recFreshRetry := httptest.NewRecorder()
+	mux.ServeHTTP(recFreshRetry, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(payload)))
+	if !strings.Contains(recFreshRetry.Body.String(), `"queued"`) {
+		t.Fatalf("expected fresh job Telegram failure to shorten matching T1 reservation, got %s", recFreshRetry.Body.String())
+	}
+	retryJob := <-b.queue
+
+	// [HB-3] shutdown cancellation rolls back matching reservation.
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	b.handleTelegramFailure(cancelCtx, retryJob, "shutdown", context.Canceled)
+	recAfterCancel := httptest.NewRecorder()
+	mux.ServeHTTP(recAfterCancel, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(payload)))
+	if !strings.Contains(recAfterCancel.Body.String(), `"queued"`) {
+		t.Fatalf("expected HB-3 shutdown rollback to allow immediate re-queue, got %s", recAfterCancel.Body.String())
+	}
+
+	// 5. DedupTTL == 0 (dedup disabled) safely no-ops on Telegram failure and 429 rate limit.
+	bZero := New(Config{
+		ClusterName:           "prod",
+		TelegramChatID:        "-1001",
+		TelegramBotToken:      "tok",
+		TelegramAPIBase:       srv.URL,
+		HolmesURL:             srv.URL + "/api/chat",
+		HolmesTimeout:         5 * time.Second,
+		DedupTTL:              0,
+		RateLimitCooldown:     90 * time.Second,
+		QueueMaxSize:          4,
+		TelegramMaxRetryAfter: time.Second,
+		IgnoredAlertnames:     map[string]bool{},
+	}, srv.Client())
+	bZero.now = func() time.Time { return now }
+	muxZero := bZero.ServeMux()
+	recZero1 := httptest.NewRecorder()
+	muxZero.ServeHTTP(recZero1, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(payload)))
+	if !strings.Contains(recZero1.Body.String(), `"queued"`) {
+		t.Fatalf("expected DedupTTL=0 webhook queued, got %s", recZero1.Body.String())
+	}
+	zeroJob := <-bZero.queue
+	bZero.ProcessJob(t.Context(), zeroJob) // Telegram failure with DedupTTL=0
+	holmesMode.Store(1)
+	bZero.ProcessJob(t.Context(), zeroJob) // 429 rate limit with DedupTTL=0
+	if bZero.dedup.len() != 0 {
+		t.Fatalf("expected DedupTTL=0 cache len 0, got %d", bZero.dedup.len())
 	}
 }

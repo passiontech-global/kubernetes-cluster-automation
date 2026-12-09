@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -17,6 +18,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -416,5 +418,55 @@ func TestCronJobForbidZombieInvalidatesMidSweep(t *testing.T) {
 	}
 	if jobLists != 3 {
 		t.Fatalf("jobs list count = %d, want 3 (2 sweeps + 1 post-InvalidateJobs)", jobLists)
+	}
+}
+
+func TestCronJobForbidZombieRespectsParentSelfHealOptOut(t *testing.T) {
+	cjForbidStalledGauge.Reset()
+	for _, tc := range []struct {
+		name   string
+		anno   string
+		dryRun bool
+	}{
+		{name: "parent self-heal=disabled", anno: heal.SelfHealModeDisabled},
+		{name: "parent self-heal=audit", anno: heal.SelfHealModeAudit},
+		{name: "module dry-run", dryRun: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+			cjJobTarget := forbidCJ("batch", "nightly", "nightly-1")
+			cjGhost := forbidCJ("batch", "ghost", "ghost-1")
+			if tc.anno != "" {
+				cjJobTarget.Annotations = map[string]string{kube.AnnoSelfHeal: tc.anno}
+				cjGhost.Annotations = map[string]string{kube.AnnoSelfHeal: tc.anno}
+			}
+			job := cjJob("batch", "nightly-1", 2*time.Hour, batchv1.JobFailed, cjJobTarget)
+
+			cs, chk := cjFixture(t, now, false, cjJobTarget, job, cjGhost)
+			pol := heal.NewPolicy()
+			pol.ConfigureBudget(1, time.Hour)
+			if tc.dryRun {
+				pol.ConfigureDryRun(false, map[string]bool{CheckNameCronJobForbidZombie: true})
+			}
+			chk.Deps().Policy = pol
+
+			ctx := t.Context()
+			probetest.Drive(t, ctx, chk.Deps(), chk) // arm 15m window
+			probetest.FreezeNow(chk.Deps(), now.Add(16*time.Minute))
+			res := probetest.Drive(t, ctx, chk.Deps(), chk)
+			if res.Pass {
+				t.Fatalf("opted-out CronJob zombie must still flag: %+v", res)
+			}
+			if _, err := cs.BatchV1().Jobs("batch").Get(ctx, "nightly-1", metav1.GetOptions{}); err != nil {
+				t.Fatalf("stalled Job was deleted despite %s: %v", tc.name, err)
+			}
+			liveGhost, err := cs.BatchV1().CronJobs("batch").Get(ctx, "ghost", metav1.GetOptions{})
+			if err != nil || len(liveGhost.Status.Active) != 1 {
+				t.Fatalf("ghost status.active was cleared despite %s: active=%+v err=%v", tc.name, liveGhost.Status.Active, err)
+			}
+			if ok, _ := heal.Allowed(ctx, logr.Discard(), heal.GateOpts{CS: cs, Dyn: chk.Deps().Dyn, Key: "verify-budget", Now: now.Add(16 * time.Minute), Policy: pol}); !ok {
+				t.Fatalf("budget grant was consumed despite %s", tc.name)
+			}
+		})
 	}
 }

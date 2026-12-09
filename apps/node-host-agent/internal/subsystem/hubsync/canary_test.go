@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -455,7 +456,7 @@ func TestSystemdUnitPrevRollbackGuard(t *testing.T) {
 		"TimeoutStartSec=150s",
 		"ExecStartPost=/bin/sh -c",
 		"ExecStopPost=/bin/sh -c",
-		"--max-time 2",
+		"--max-time 1",
 		"http://127.0.0.1:9117/readyz",
 		"SERVICE_RESULT",
 		`prev="${bin}.prev"`,
@@ -552,23 +553,38 @@ func TestSystemdUnitRollbackScriptsExecution(t *testing.T) {
 		return binDir, fakeBin, prevBin, stamp
 	}
 
-	t.Run("healthy_start_stamps_ready_and_does_not_rollback", func(t *testing.T) {
-		binDir, fakeBin, prevBin, stamp := setupFakeBin(t, `
+	t.Run("healthy_start_stamps_ready_after_30s_soak_and_does_not_rollback", func(t *testing.T) {
+		dir := t.TempDir()
+		binDir := filepath.Join(dir, "tools")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sleepLog := filepath.Join(dir, "sleep.log")
+		if err := os.WriteFile(filepath.Join(binDir, "sleep"), []byte("#!/bin/sh\necho \"$1\" >> "+sleepLog+"\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "curl"), []byte(`#!/bin/sh
 for arg in "$@"; do
   case "$arg" in
     *8091*) echo "unexpected 8091 probe" >&2; exit 9 ;;
   esac
 done
 case " $* " in
-  *" --max-time 2 "*) ;;
-  *) echo "missing --max-time 2: $*" >&2; exit 8 ;;
+  *" --max-time 1 "*) ;;
+  *) echo "missing --max-time 1: $*" >&2; exit 8 ;;
 esac
-count_file="__DIR__/curl_count"
+count_file="`+dir+`/curl_count"
 n=$(cat "$count_file" 2>/dev/null || echo 0)
 n=$((n+1))
 echo "$n" > "$count_file"
 if [ "$n" -lt 3 ]; then exit 7; fi
-exit 0`)
+exit 0
+`), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fakeBin := filepath.Join(dir, "node-host-agent")
+		prevBin := fakeBin + ".prev"
+		stamp := filepath.Join(dir, "ready")
 		if err := os.WriteFile(fakeBin, []byte("new-healthy-bin"), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -597,6 +613,17 @@ exit 0`)
 		if err := runExtractedUnitHook(t, extractUnitExecCmd(t, u, "ExecStartPost"), pathEnv, stamp, ""); err != nil {
 			t.Fatalf("ExecStartPost failed on healthy start: %v", err)
 		}
+		// Verify initial poll sleeps (2x 1s) + 30s soak (6x 5s).
+		sleepLines, _ := os.ReadFile(sleepLog)
+		var fiveSecCount int
+		for ln := range strings.SplitSeq(strings.TrimSpace(string(sleepLines)), "\n") {
+			if ln == "5" {
+				fiveSecCount++
+			}
+		}
+		if fiveSecCount != 6 {
+			t.Fatalf("soak sleep 5 count=%d want 6 (30s soak); log:\n%s", fiveSecCount, string(sleepLines))
+		}
 		if _, err := os.Stat(stamp); err != nil {
 			t.Fatalf("ExecStartPost did not create readiness stamp: %v", err)
 		}
@@ -609,6 +636,51 @@ exit 0`)
 		got, _ := os.ReadFile(fakeBin)
 		if string(got) != "new-healthy-bin" {
 			t.Fatalf("binary rolled back on healthy start: %q", string(got))
+		}
+	})
+
+	t.Run("soak_failure_after_initial_readyz_200_keeps_armed_and_rolls_back_prev", func(t *testing.T) {
+		binDir, fakeBin, prevBin, stamp := setupFakeBin(t, `
+count_file="__DIR__/curl_count"
+n=$(cat "$count_file" 2>/dev/null || echo 0)
+n=$((n+1))
+echo "$n" > "$count_file"
+# Initial /readyz returns 200 (n=1), soak check #1 succeeds (n=2), soak check #2 fails (n=3).
+if [ "$n" -le 2 ]; then exit 0; fi
+exit 22`)
+		if err := os.WriteFile(fakeBin, []byte("soak-crash-bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(prevBin, []byte("old-good-bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		armedMarker := fakeBin + ".rollback-armed"
+		if err := os.WriteFile(armedMarker, []byte(fmt.Sprintf("%d\n", time.Now().UTC().Unix())), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		u, err := systemdUnit(Target{Name: "ctrl-01"}, fakeBin, "/etc/vars", "/etc/certs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pathEnv := binDir + ":" + os.Getenv("PATH")
+		if err := runExtractedUnitHook(t, extractUnitExecCmd(t, u, "ExecStartPre"), pathEnv, stamp, ""); err != nil {
+			t.Fatalf("ExecStartPre failed: %v", err)
+		}
+		if err := runExtractedUnitHook(t, extractUnitExecCmd(t, u, "ExecStartPost"), pathEnv, stamp, ""); err == nil {
+			t.Fatal("expected ExecStartPost to exit non-zero when /readyz fails during 30s soak")
+		}
+		if _, err := os.Stat(stamp); !os.IsNotExist(err) {
+			t.Fatal("soak failure must not create readiness stamp")
+		}
+		if _, err := os.Stat(armedMarker); err != nil {
+			t.Fatalf("soak failure must NOT disarm rollback marker: %v", err)
+		}
+		if err := runExtractedUnitHook(t, extractUnitExecCmd(t, u, "ExecStopPost"), pathEnv, stamp, "exit-code"); err != nil {
+			t.Fatalf("ExecStopPost failed: %v", err)
+		}
+		got, _ := os.ReadFile(fakeBin)
+		if string(got) != "old-good-bin" {
+			t.Fatalf("soak failure did not roll back to .prev: got %q", string(got))
 		}
 	})
 
@@ -655,8 +727,8 @@ exit 0`)
 	t.Run("hung_readyz_times_out_curl_and_restores_prev", func(t *testing.T) {
 		binDir, fakeBin, prevBin, stamp := setupFakeBin(t, `
 case " $* " in
-  *" --max-time 2 "*) exit 28 ;;
-  *) echo "missing --max-time 2: $*" >&2; exit 8 ;;
+  *" --max-time 1 "*) exit 28 ;;
+  *) echo "missing --max-time 1: $*" >&2; exit 8 ;;
 esac`)
 		if err := os.WriteFile(fakeBin, []byte("hung-readyz-bin"), 0o755); err != nil {
 			t.Fatal(err)
@@ -688,6 +760,64 @@ esac`)
 		got, _ := os.ReadFile(fakeBin)
 		if string(got) != "old-good-bin" {
 			t.Fatalf("hung /readyz did not restore .prev: got %q", string(got))
+		}
+	})
+
+	t.Run("exec_start_post_wall_clock_deadline_bounds_hung_readyz_inside_45s", func(t *testing.T) {
+		// Simulate each curl taking 1s + sleep 1 taking 1s (2s per iteration)
+		// using a fake monotonic `date` binary; the explicit wall-clock deadline
+		// must stop Loop 1 at ~44-45s (~22 iterations) instead of 45*2=90s.
+		dir := t.TempDir()
+		binDir := filepath.Join(dir, "tools")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		clockFile := filepath.Join(dir, "clock")
+		if err := os.WriteFile(clockFile, []byte("1700000000\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "date"), []byte(`#!/bin/sh
+cat "`+clockFile+`"
+`), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "curl"), []byte(`#!/bin/sh
+t=$(cat "`+clockFile+`")
+echo $((t+1)) > "`+clockFile+`"
+count_file="`+dir+`/curl_count"
+n=$(cat "$count_file" 2>/dev/null || echo 0)
+echo $((n+1)) > "$count_file"
+exit 28
+`), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "sleep"), []byte(`#!/bin/sh
+t=$(cat "`+clockFile+`")
+echo $((t+$1)) > "`+clockFile+`"
+exit 0
+`), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fakeBin := filepath.Join(dir, "node-host-agent")
+		stamp := filepath.Join(dir, "ready")
+		u, err := systemdUnit(Target{Name: "ctrl-01"}, fakeBin, "/etc/vars", "/etc/certs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pathEnv := binDir + ":" + os.Getenv("PATH")
+		if err := runExtractedUnitHook(t, extractUnitExecCmd(t, u, "ExecStartPost"), pathEnv, stamp, ""); err == nil {
+			t.Fatal("expected ExecStartPost to exit non-zero on hung /readyz")
+		}
+		rawClock, _ := os.ReadFile(clockFile)
+		endSec, _ := strconv.Atoi(strings.TrimSpace(string(rawClock)))
+		elapsed := endSec - 1700000000
+		if elapsed > 45 {
+			t.Fatalf("ExecStartPost initial ready wait took %ds > 45s wall-clock cap", elapsed)
+		}
+		rawCount, _ := os.ReadFile(filepath.Join(dir, "curl_count"))
+		count, _ := strconv.Atoi(strings.TrimSpace(string(rawCount)))
+		if count < 20 || count > 24 {
+			t.Fatalf("expected ~22 curl attempts inside 45s wall-clock window, got %d", count)
 		}
 	})
 
@@ -2594,4 +2724,186 @@ func TestCanaryNonRestartedJournalGraceRetrySucceedsAndBoundsFailure(t *testing.
 			t.Fatalf("journalPolls=%d want 1 (must not retry when errorLines >= 3)", got)
 		}
 	})
+}
+
+func TestCanaryVarsOnlyBreakerClearedWhenVarsChange(t *testing.T) {
+	varsDir := makeCanaryVarsDir(t, false)
+	binBytes := []byte("steady-bin")
+	localSum := sha256Hex(binBytes)
+
+	// Pre-seed all targets with the exact same binary so only vars/ drifts.
+	d1 := newFakeDialer()
+	fc1 := newFakeConn()
+	fc1.seedFile("/usr/local/bin/node-host-agent", binBytes)
+	installCanaryVerifyHook(fc1, "active\n", "503", `{"level":"INFO","msg":"hostconfig: cycle done","errors":0}`)
+	d1.conns["10.0.1.1"] = fc1
+
+	cs := newClientsetWithSecret()
+	reg1 := prometheus.NewRegistry()
+	cfg1 := testConfig(t, cs, d1, binBytes)
+	cfg1.VarsDir = varsDir
+	cfg1.CanaryMode = envx.ModeOn
+	cfg1.BuildEpoch = 100
+	cfg1.SleepFn = func(context.Context, time.Duration) error { return nil }
+	s1, err := New(cfg1, reg1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdLease(s1)
+	s1.Cycle(context.Background())
+
+	badVarsFP := localVarsFingerprint(varsDir, "")
+	leaseObj, err := cs.CoordinationV1().Leases("node-ops").Get(context.Background(), "node-host-agent-hubsync", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if leaseObj.Annotations[breakerAnnotationKey] != localSum {
+		t.Fatalf("breaker sha=%q want %q", leaseObj.Annotations[breakerAnnotationKey], localSum)
+	}
+	if leaseObj.Annotations[breakerVarsFPAnnotationKey] != badVarsFP {
+		t.Fatalf("breaker varsFP=%q want %q", leaseObj.Annotations[breakerVarsFPAnnotationKey], badVarsFP)
+	}
+	if leaseObj.Annotations[breakerHaltedSetAnnotationKey] != "" {
+		t.Fatalf("vars-only trip must not pin binary sha in halted-shas: %v", leaseObj.Annotations[breakerHaltedSetAnnotationKey])
+	}
+	halted1 := gatherVec(t, reg1, "node_host_agent_hubsync_rollout_halted")
+	if halted1[labelKey("sha256", localSum)] != 1 {
+		t.Fatalf("rollout_halted=%v want 1", halted1)
+	}
+
+	// Next cycle with unchanged vars stays halted (0 dials).
+	dSame := newFakeDialer()
+	cfgSame := testConfig(t, cs, dSame, binBytes)
+	cfgSame.VarsDir = varsDir
+	cfgSame.CanaryMode = envx.ModeOn
+	cfgSame.BuildEpoch = 100
+	cfgSame.SleepFn = func(context.Context, time.Duration) error { return nil }
+	sSame, err := New(cfgSame, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdLease(sSame)
+	sSame.Cycle(context.Background())
+	if len(dSame.dials()) != 0 {
+		t.Fatalf("unchanged vars should remain halted, got dials=%v", dSame.dials())
+	}
+
+	// Operator fixes/reverts vars/ (SAME binary localSum + BuildEpoch) -> auto-clears breaker!
+	if err := os.WriteFile(filepath.Join(varsDir, "defaults.yaml"), []byte("interdc_ssh_default_user: root\n# fixed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dFixed := newFakeDialer()
+	for _, ip := range []string{"10.0.1.1", "10.0.1.2", "10.0.1.3"} {
+		fc := newFakeConn()
+		fc.seedFile("/usr/local/bin/node-host-agent", binBytes)
+		installCanaryVerifyHook(fc, "active\n", "200", `{"level":"INFO","msg":"hostconfig: cycle done","logger":"hostconfig","errors":0}`)
+		dFixed.conns[ip] = fc
+	}
+	regFixed := prometheus.NewRegistry()
+	cfgFixed := testConfig(t, cs, dFixed, binBytes)
+	cfgFixed.VarsDir = varsDir
+	cfgFixed.CanaryMode = envx.ModeOn
+	cfgFixed.BuildEpoch = 100
+	cfgFixed.SleepFn = func(context.Context, time.Duration) error { return nil }
+	sFixed, err := New(cfgFixed, regFixed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdLease(sFixed)
+	sFixed.Cycle(context.Background())
+
+	if len(dFixed.dials()) != 4 {
+		t.Fatalf("fixed vars should auto-clear breaker and converge all targets (4 dials), got %v", dFixed.dials())
+	}
+	leaseObj, err = cs.CoordinationV1().Leases("node-ops").Get(context.Background(), "node-host-agent-hubsync", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if leaseObj.Annotations[breakerAnnotationKey] != "" || leaseObj.Annotations[breakerVarsFPAnnotationKey] != "" {
+		t.Fatalf("breaker annotations not cleared after vars fix: %v", leaseObj.Annotations)
+	}
+	haltedFixed := gatherVec(t, regFixed, "node_host_agent_hubsync_rollout_halted")
+	if haltedFixed[labelKey("sha256", localSum)] != 0 {
+		t.Fatalf("rollout_halted after vars fix=%v want 0", haltedFixed)
+	}
+}
+
+func TestVerifyCanaryJournalScopesErrorsToRollout(t *testing.T) {
+	t.Run("unrelated_subsystem_ERROR_lines_do_not_trip_breaker", func(t *testing.T) {
+		journal := strings.Join([]string{
+			`{"time":"2026-12-08T10:00:01Z","level":"ERROR","msg":"ping timeout","logger":"nethealth"}`,
+			`{"time":"2026-12-08T10:00:02Z","level":"ERROR","msg":"backend stale","logger":"apiprober"}`,
+			`time=2026-12-08T10:00:03Z level=ERROR logger=kinedb msg="vacuum err"`,
+			`time=2026-12-08T10:00:04Z level=ERROR msg="controllerhygiene: etcd probe failed"`,
+			`{"time":"2026-12-08T10:00:05Z","level":"INFO","msg":"hostconfig: cycle done","logger":"hostconfig","errors":0}`,
+		}, "\n")
+		if err := verifyCanaryJournal(journal, true); err != nil {
+			t.Fatalf("unrelated subsystem ERROR lines tripped canary journal check: %v", err)
+		}
+	})
+
+	t.Run("hostconfig_ERROR_loop_still_trips_breaker", func(t *testing.T) {
+		journal := strings.Join([]string{
+			`{"time":"2026-12-08T10:00:01Z","level":"ERROR","msg":"apply failed","logger":"hostconfig"}`,
+			`{"time":"2026-12-08T10:00:02Z","level":"ERROR","msg":"nft failed","logger":"hostconfig"}`,
+			`time=2026-12-08T10:00:03Z level=ERROR logger=hostconfig msg="systemd failed"`,
+		}, "\n")
+		err := verifyCanaryJournal(journal, true)
+		if err == nil || !strings.Contains(err.Error(), "fatal error loop") {
+			t.Fatalf("expected hostconfig ERROR loop to fail, got: %v", err)
+		}
+	})
+}
+
+func TestVarsOnlyBreakerClearsOnRollbackWhenVarsChange(t *testing.T) {
+	varsDir := makeCanaryVarsDir(t, true)
+	cs := newClientsetWithSecret()
+	// Trip vars-only breaker with SHA-A (epoch=100) and varsFP-v1 (binary already matches target).
+	binA := []byte("bin-a")
+	dTrip := newFakeDialer()
+	for _, ip := range []string{"10.0.1.1", "10.0.1.2", "10.0.1.3"} {
+		fc := newFakeConn()
+		fc.seedFile("/usr/local/bin/node-host-agent", binA)
+		installCanaryVerifyHook(fc, "active\n", "503", `{"level":"INFO","msg":"hostconfig: cycle done","logger":"hostconfig","errors":0}`)
+		dTrip.conns[ip] = fc
+	}
+	cfgTrip := testConfig(t, cs, dTrip, binA)
+	cfgTrip.VarsDir = varsDir
+	cfgTrip.CanaryMode = envx.ModeOn
+	cfgTrip.BuildEpoch = 100
+	cfgTrip.SleepFn = func(context.Context, time.Duration) error { return nil }
+	sTrip, err := New(cfgTrip, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdLease(sTrip)
+	sTrip.Cycle(context.Background())
+
+	// Fix vars AND roll back to older SHA-PREV (epoch=90 < 100): vars-only
+	// breaker must auto-clear instead of staying halted on build epoch check.
+	if err := os.WriteFile(filepath.Join(varsDir, "defaults.yaml"), []byte("interdc_ssh_default_user: ubuntu\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	binPrev := []byte("bin-prev")
+	dPrev := newFakeDialer()
+	for _, ip := range []string{"10.0.1.1", "10.0.1.2", "10.0.1.3"} {
+		fc := newFakeConn()
+		fc.seedFile("/usr/local/bin/node-host-agent", []byte("old-bin"))
+		installCanaryVerifyHook(fc, "active\n", "200", `{"level":"INFO","msg":"hostconfig: cycle done","logger":"hostconfig","errors":0}`)
+		dPrev.conns[ip] = fc
+	}
+	cfgPrev := testConfig(t, cs, dPrev, binPrev)
+	cfgPrev.VarsDir = varsDir
+	cfgPrev.CanaryMode = envx.ModeOn
+	cfgPrev.BuildEpoch = 90
+	cfgPrev.SleepFn = func(context.Context, time.Duration) error { return nil }
+	sPrev, err := New(cfgPrev, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdLease(sPrev)
+	sPrev.Cycle(context.Background())
+	if len(dPrev.dials()) != 4 {
+		t.Fatalf("vars-only breaker did not auto-clear on vars fix + rollback (epoch 90 < 100): dials=%v", dPrev.dials())
+	}
 }

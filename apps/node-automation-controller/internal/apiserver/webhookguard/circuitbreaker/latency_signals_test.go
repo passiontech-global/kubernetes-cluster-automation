@@ -636,3 +636,103 @@ func TestLatencyQueryErrorHoldsBrokenWebhookWhenPromUnreachable(t *testing.T) {
 		t.Fatalf("expected Fail after PromUnreachable cleared, got %v", *gotMWC.Webhooks[0].FailurePolicy)
 	}
 }
+
+func TestM4LatencyAndDeadBreakerHonorSecurityAllowlist(t *testing.T) {
+	metrics.WebhookAdmissionDegraded.Reset()
+	metrics.WebhookCircuitBroken.Reset()
+
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "backend"}}
+	pod := wgPod("backend", "wh-pod-0", 30*time.Minute)
+
+	// 1. VWC opted out via passiontech.dev/security-critical=true (breaching latency).
+	secCritVWC := &admissionv1.ValidatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "sec-crit-vwc",
+			Annotations: map[string]string{guardstate.SecurityCriticalAnnoKey: "true"},
+		},
+		Webhooks: []admissionv1.ValidatingWebhook{{
+			Name:          "sec-crit.example.com",
+			FailurePolicy: new(admissionv1.Fail),
+			ClientConfig:  admissionv1.WebhookClientConfig{Service: wgSvcRef("backend", "wh-svc")},
+		}},
+	}
+	// 2. MWC with zero Ready endpoints, protected via Guard.SecurityAllowlist (one hook allowlisted, sibling trips).
+	allowMWC := &admissionv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "mixed-allow-mwc"},
+		Webhooks: []admissionv1.MutatingWebhook{
+			{
+				Name:          "hook-protected.example.com",
+				FailurePolicy: new(admissionv1.Fail),
+				ClientConfig:  admissionv1.WebhookClientConfig{Service: wgSvcRef("backend", "dead-svc")},
+			},
+			{
+				Name:          "hook-unprotected.example.com",
+				FailurePolicy: new(admissionv1.Fail),
+				ClientConfig:  admissionv1.WebhookClientConfig{Service: wgSvcRef("backend", "dead-svc")},
+			},
+		},
+	}
+	// 3. Already-broken VWC listed in SecurityAllowlist -> must restore to Fail immediately.
+	brokenAllowVWC := &admissionv1.ValidatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "broken-allow-vwc",
+			Annotations: map[string]string{kube.AnnoCircuitBrokenWebhooks: "recover-me.example.com"},
+		},
+		Webhooks: []admissionv1.ValidatingWebhook{{
+			Name:          "recover-me.example.com",
+			FailurePolicy: new(admissionv1.Ignore),
+			ClientConfig:  admissionv1.WebhookClientConfig{Service: wgSvcRef("backend", "dead-svc")},
+		}},
+	}
+
+	cs := fake.NewSimpleClientset(ns, secCritVWC, allowMWC, brokenAllowVWC,
+		readySliceWithPod("backend", "wh-svc", "wh-pod-0"), pod)
+	testutil.EmulateEviction(cs)
+
+	srv := mockPromServer(t, func(query string) []promResult {
+		if strings.Contains(query, "duration_seconds_bucket") {
+			return []promResult{
+				{Metric: map[string]string{"name": "sec-crit.example.com"}, Value: [2]any{1, "9.5"}},
+			}
+		}
+		return nil
+	})
+
+	now := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
+	g, b := wgBreakerGuard(cs, &now)
+	g.PromEndpoint = srv.URL + "/api/v1/query"
+	g.PromClient = promq.Client{HTTP: srv.Client()}
+	g.WebhookLatencyP99Seconds = 5.0
+	g.LatencyBreakerTripEnabled = true
+	g.SecurityAllowlist = map[string]bool{
+		"mixed-allow-mwc/hook-protected.example.com": true,
+		"broken-allow-vwc":                           true,
+	}
+	b.zeroThreshold = 5 * time.Minute
+	b.degradedThreshold = 10 * time.Minute
+	b.latencyTripThreshold = 15 * time.Minute
+
+	_ = runBreaker(ctx, g, b)
+	now = now.Add(20 * time.Minute)
+	if err := runBreaker(ctx, g, b); err != nil {
+		t.Fatalf("sweep T=20m: %v", err)
+	}
+
+	gotSecCrit, _ := cs.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, "sec-crit-vwc", metav1.GetOptions{})
+	if *gotSecCrit.Webhooks[0].FailurePolicy != admissionv1.Fail {
+		t.Fatalf("security-critical VWC tripped to %v, want Fail", *gotSecCrit.Webhooks[0].FailurePolicy)
+	}
+
+	gotMixed, _ := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(ctx, "mixed-allow-mwc", metav1.GetOptions{})
+	if *gotMixed.Webhooks[0].FailurePolicy != admissionv1.Fail {
+		t.Fatalf("SecurityAllowlist hook-protected tripped to %v, want Fail", *gotMixed.Webhooks[0].FailurePolicy)
+	}
+	if *gotMixed.Webhooks[1].FailurePolicy != admissionv1.Ignore {
+		t.Fatalf("unprotected sibling hook = %v, want Ignore", *gotMixed.Webhooks[1].FailurePolicy)
+	}
+
+	gotBrokenAllow, _ := cs.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, "broken-allow-vwc", metav1.GetOptions{})
+	if *gotBrokenAllow.Webhooks[0].FailurePolicy != admissionv1.Fail {
+		t.Fatalf("already-broken SecurityAllowlist VWC = %v, want Fail restored", *gotBrokenAllow.Webhooks[0].FailurePolicy)
+	}
+}

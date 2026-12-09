@@ -156,10 +156,11 @@ func (d *dedupCache) rollback(keys []string, reservedAt time.Time) {
 	}
 }
 
-func (d *dedupCache) shorten(keys []string, cooldownUntil, now time.Time) {
-	if len(keys) == 0 {
+func (d *dedupCache) shorten(keys []string, reservedAt, cooldownUntil, now time.Time) {
+	if len(keys) == 0 || reservedAt.IsZero() {
 		return
 	}
+	reservedAt = reservedAt.Round(0)
 	now = now.Round(0)
 	cooldownUntil = cooldownUntil.Round(0)
 	d.mu.Lock()
@@ -169,7 +170,7 @@ func (d *dedupCache) shorten(keys []string, cooldownUntil, now time.Time) {
 	}
 	for _, k := range keys {
 		addedAt, ok := d.seen.At(k)
-		if !ok {
+		if !ok || !addedAt.Equal(reservedAt) {
 			continue
 		}
 		if !cooldownUntil.After(now) {
@@ -237,11 +238,11 @@ func (b *Bridge) rollbackDedup(keys []string, reservedAt time.Time) {
 	b.dedup.rollback(keys, reservedAt)
 }
 
-func (b *Bridge) shortenDedupToCooldown(keys []string, cooldownUntil time.Time) {
-	if b.cfg.DedupTTL <= 0 {
+func (b *Bridge) shortenDedupToCooldown(keys []string, reservedAt, cooldownUntil time.Time) {
+	if b.cfg.DedupTTL <= 0 || len(keys) == 0 || reservedAt.IsZero() {
 		return
 	}
-	b.dedup.shorten(keys, cooldownUntil, b.now())
+	b.dedup.shorten(keys, reservedAt, cooldownUntil, b.now())
 }
 
 // AlertmanagerDedupKey returns fingerprint or canonical sorted-labels hash key.

@@ -1841,3 +1841,157 @@ func TestCasPkgLockRejectsReplacedInode(t *testing.T) {
 		t.Fatalf("uncontended lock=(%v,%v) called=%v", locked, err, called)
 	}
 }
+
+func TestGoBuildFDCountBoundedAcrossSiblingDirs(t *testing.T) {
+	// H-16: Pruning across N sibling go-build* dirs must close each dir's
+	// dirFDBatch promptly so open FDs stay bounded (never 260*N / EMFILE).
+	if _, err := os.ReadDir("/proc/self/fd"); err != nil {
+		t.Skip("/proc/self/fd unavailable")
+	}
+	sc := t.TempDir()
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	pastMax := now.Add(-48 * time.Hour)
+	for d := range 8 {
+		gdir := filepath.Join(sc, fmt.Sprintf("go-build-fd-%d", d))
+		for s := range 80 {
+			shard := fmt.Sprintf("%02x", s)
+			if err := os.MkdirAll(filepath.Join(gdir, shard), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			aid := fmt.Sprintf("%064x", s+d*1000)
+			oid := fmt.Sprintf("%064x", s+d*1000+1)
+			idx := filepath.Join(gdir, shard, aid+"-a")
+			rec := fmt.Sprintf("v1 %s %s %20d %20d\n", aid, oid, 3, now.UnixNano())
+			if err := os.WriteFile(idx, []byte(rec), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_ = os.Chtimes(idx, pastMax, pastMax)
+			out := filepath.Join(gdir, oid[:2], oid+"-d")
+			if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(out, []byte("obj"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_ = os.Chtimes(out, pastMax, pastMax)
+		}
+	}
+
+	p := ccPruner(t, func(c *Config) {
+		c.GoBuildHighMark = 100
+		c.GoBuildLowMark = 50
+		c.GoBuildMaxAge = 24 * time.Hour
+	})
+	p.cfg.Clock.Set(func() time.Time { return now })
+	scRoot, err := openDirRootNoSymlink(sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = scRoot.Close() }()
+
+	countFDs := func() int {
+		ents, rerr := os.ReadDir("/proc/self/fd")
+		if rerr != nil {
+			return -1
+		}
+		return len(ents)
+	}
+	baseline := countFDs()
+	var peak atomic.Int64
+	peak.Store(int64(baseline))
+	stopSample := make(chan struct{})
+	doneSample := make(chan struct{})
+	go func() {
+		defer close(doneSample)
+		for {
+			select {
+			case <-stopSample:
+				return
+			default:
+				if cur := int64(countFDs()); cur > peak.Load() {
+					peak.Store(cur)
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+
+	walked := map[string]uint64{}
+	p.pruneGoBuildRoot(context.Background(), scRoot, p.cfg, walked, logger())
+	close(stopSample)
+	<-doneSample
+
+	after := countFDs()
+	if after > baseline+4 {
+		t.Fatalf("FD leak after pruneGoBuildRoot: baseline=%d after=%d", baseline, after)
+	}
+	if delta := peak.Load() - int64(baseline); delta > 160 {
+		t.Fatalf("peak open FD delta=%d exceeded bounded budget (baseline=%d peak=%d)", delta, baseline, peak.Load())
+	}
+	if len(walked) != 8 {
+		t.Fatalf("walked=%d dirs, want 8", len(walked))
+	}
+}
+
+func TestTrashSubtreeNestedMountBoundarySkipDir(t *testing.T) {
+	// H-17: removeSubtreeGentleRoot captures rootDev via fstat on sub,
+	// Fstatats each subdirectory, and returns fs.SkipDir without falling
+	// back to removeTreeRoot whenever st.Dev != rootDev.
+	dir := t.TempDir()
+	trashDir := filepath.Join(dir, ".trash-nested")
+	normalFile := filepath.Join(trashDir, "sub", "normal.txt")
+	mountFile := filepath.Join(trashDir, "sub", "overlay-mnt", "upper", "keep.txt")
+	if err := os.MkdirAll(filepath.Dir(normalFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(mountFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(normalFile, []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mountFile, []byte("mounted-overlay"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	trashRoot, err := openDirRootNoSymlink(trashDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = trashRoot.Close() }()
+	subRoot, err := openSubRootNoSymlink(trashRoot, "sub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootDev, ok := rootDevID(subRoot)
+	_ = subRoot.Close()
+	if !ok {
+		t.Fatal("rootDevID(sub) failed")
+	}
+
+	var visitedUpper bool
+	var freed atomic.Int64
+	var count int
+	err = removeSubtreeGentleRootWithStat(context.Background(), trashRoot, "sub", 0, &freed, &count, func(b *dirFDBatch, rel string) (unix.Stat_t, error) {
+		st, serr := b.fstatat(rel)
+		if serr != nil {
+			return st, serr
+		}
+		if rel == "overlay-mnt" {
+			st.Dev = rootDev + 1
+		}
+		if strings.HasPrefix(rel, "overlay-mnt/") {
+			visitedUpper = true
+		}
+		return st, nil
+	})
+	if !errors.Is(err, errCrossDeviceMount) {
+		t.Fatalf("removeSubtreeGentleRootWithStat err=%v, want errCrossDeviceMount", err)
+	}
+	if visitedUpper {
+		t.Fatal("walk descended into cross-device mount instead of returning fs.SkipDir")
+	}
+	if _, serr := os.Stat(mountFile); serr != nil {
+		t.Fatalf("cross-device mounted file was deleted (fallback ran?): %v", serr)
+	}
+}

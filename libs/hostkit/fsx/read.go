@@ -31,6 +31,11 @@ func ReadUintFile(path string) (uint64, bool) {
 	return v, true
 }
 
+// clockJitterTolerance absorbs sub-second negative ages caused by
+// concurrent latch writes or multigrain/coarse-vs-fine filesystem
+// timestamp ticks between a caller's clock snapshot and file creation.
+const clockJitterTolerance = time.Second
+
 // TouchIfDue refreshes path's atime/mtime to now via Chtimes ONLY
 // when the file's current mtime is at least minAge old — the
 // callers already hold the os.Stat result, so a fresh latch costs
@@ -40,11 +45,12 @@ func ReadUintFile(path string) (uint64, bool) {
 // generous. Returns the Chtimes error, nil when skipped or touched.
 func TouchIfDue(path string, fi os.FileInfo, now time.Time, minAge time.Duration) error {
 	age := now.Sub(fi.ModTime())
-	// Skip only on a genuinely fresh mtime. A NEGATIVE age means the
-	// file's mtime sits ahead of this clock (fake test clocks, an
-	// NTP step-back) — that is exactly the case a touch must fix,
-	// not skip.
-	if age >= 0 && age < minAge {
+	// Skip on a genuinely fresh mtime (including <=1s negative age
+	// from clock/filesystem-tick jitter). A larger NEGATIVE age means
+	// the file's mtime sits meaningfully ahead of this clock (fake
+	// test clocks, an NTP step-back) — that is exactly the case a
+	// touch must fix, not skip.
+	if minAge > 0 && age >= -clockJitterTolerance && age < minAge {
 		return nil
 	}
 	return os.Chtimes(path, now, now)

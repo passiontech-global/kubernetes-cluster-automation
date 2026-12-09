@@ -716,3 +716,155 @@ func TestNetfilterGuardKillFailureDoesNotLogAction(t *testing.T) {
 		t.Fatalf("cmd_kill metric = %v, want 0", got)
 	}
 }
+
+func TestNetfilterGuard15CharTruncatedCommsAndCmdlineVerify(t *testing.T) {
+	// H-13: Linux TASK_COMM_LEN-1 truncates >15-char netfilter tool names in
+	// /proc/<pid>/stat; scanStuck must match the 15-char truncated comms and
+	// verify filepath.Base(argv[0]) via CmdlineIfUnblocked when not D/Z/X.
+	targets := []struct {
+		comm string
+		argv []string
+	}{
+		{"iptables-restor", []string{"/usr/sbin/iptables-restore", "--noflush"}},
+		{"ip6tables-resto", []string{"/usr/sbin/ip6tables-restore", "--noflush"}},
+		{"xtables-nft-mul", []string{"/usr/sbin/xtables-nft-multi", "iptables", "-A", "INPUT"}},
+		{"xtables-legacy-", []string{"/usr/sbin/xtables-legacy-multi", "iptables", "-A", "INPUT"}},
+		{"ip6tables-legac", []string{"/usr/sbin/ip6tables-legacy", "-L"}},
+		{"iptables-legacy", []string{"/usr/sbin/iptables-legacy-restore"}},
+		{"ip6tables-legac", []string{"/usr/sbin/ip6tables-legacy-restore"}},
+		{"iptables-legacy", []string{"/usr/sbin/iptables-legacy-save"}},
+		{"ip6tables-legac", []string{"/usr/sbin/ip6tables-legacy-save"}},
+		{"iptables-legacy", []string{"/usr/sbin/iptables-legacy", "-A", "INPUT"}},
+	}
+	for i, tc := range targets {
+		t.Run(tc.comm+"_"+filepath.Base(tc.argv[0]), func(t *testing.T) {
+			d, f := gDeps(t)
+			d.Cfg.Wave2.NetfilterGuardHungCmdSec = 1
+			pid := 6500 + i
+			mkNetfilterProc(t, d, pid, tc.comm, "S", tc.argv, 5*time.Minute)
+			c := nfCheck(t, d)
+			d.Cfg.Wave2.NetfilterGuardStuckCycles = 1
+			c.Run(context.Background(), nfEnv(pid))
+			if len(f.Kills) != 1 || f.Kills[0].PID != pid {
+				t.Fatalf("pid=%d comm=%q argv=%v kills=%+v want 1 SIGKILL", pid, tc.comm, tc.argv, f.Kills)
+			}
+		})
+	}
+
+	// Unrelated processes sharing the 15-char prefix or lacking cmdline must NOT match.
+	t.Run("rejects_unrelated_prefix_and_missing_cmdline", func(t *testing.T) {
+		d, f := gDeps(t)
+		d.Cfg.Wave2.NetfilterGuardHungCmdSec = 1
+		mkNetfilterProc(t, d, 6601, "iptables-restor", "S",
+			[]string{"/usr/local/bin/iptables-restore-exporter", "--listen=9900"}, 5*time.Minute)
+		mkNetfilterProc(t, d, 6602, "xtables-nft-mul", "S",
+			[]string{"/usr/local/bin/xtables-nft-multi-helper"}, 5*time.Minute)
+		mkNetfilterProc(t, d, 6603, "iptables-restor", "S", nil, 5*time.Minute) // missing cmdline
+		c := nfCheck(t, d)
+		d.Cfg.Wave2.NetfilterGuardStuckCycles = 1
+		c.Run(context.Background(), nfEnv(6601, 6602, 6603))
+		if len(f.Kills) != 0 || len(c.seen) != 0 {
+			t.Fatalf("unexpected match on unrelated/empty cmdline: kills=%+v seen=%+v", f.Kills, c.seen)
+		}
+	})
+
+	// D-state 15-char comm never opens mm-backed cmdline (FIFO guard) and is not killed.
+	t.Run("dstate_15char_skips_cmdline_fifo", func(t *testing.T) {
+		d, f := gDeps(t)
+		mkNetfilterProc(t, d, 6610, "iptables-restor", "D", nil, 0)
+		cmdFIFO := filepath.Join(f.ProcDir, "6610", "cmdline")
+		if err := unix.Mkfifo(cmdFIFO, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if fp, err := os.OpenFile(cmdFIFO, os.O_RDWR, 0); err == nil {
+				_ = fp.Close()
+			}
+		})
+		c := nfCheck(t, d)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c.Run(context.Background(), nfEnv(6610))
+			c.Run(context.Background(), nfEnv(6610))
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Run blocked on D-state 15-char comm FIFO cmdline")
+		}
+		if len(f.Kills) != 0 {
+			t.Fatalf("D-state pid was killed: %+v", f.Kills)
+		}
+		if !strings.Contains(f.LogLines(t), "uninterruptible D-state") {
+			t.Fatalf("missing D-state suspect log:\n%s", f.LogLines(t))
+		}
+	})
+
+	// Mid-cycle TOCTOU: pid 6620 is replaced by an unrelated binary sharing the 15-char comm before SIGKILL.
+	t.Run("toctou_aborts_when_15char_cmdline_changes", func(t *testing.T) {
+		d, f := gDeps(t)
+		d.Cfg.Wave2.NetfilterGuardHungCmdSec = 1
+		mkNetfilterProcStart(t, d, 6620, "iptables-restor", "S",
+			[]string{"/usr/sbin/iptables-restore"}, 5*time.Minute, 100)
+		c := nfCheck(t, d)
+		d.Cfg.Wave2.NetfilterGuardStuckCycles = 1
+		d.Cfg.Coord = &nodecoord.Coord{
+			Now: func() time.Time { return f.Now },
+			GetAnnos: func(context.Context) (map[string]string, error) {
+				mkNetfilterProcStart(t, d, 6620, "iptables-restor", "S",
+					[]string{"/usr/local/bin/iptables-restore-exporter"}, 5*time.Minute, 100)
+				return map[string]string{}, nil
+			},
+		}
+		c.Run(context.Background(), nfEnv(6620))
+		if len(f.Kills) != 0 {
+			t.Fatalf("TOCTOU failed to abort when 15-char cmdline changed: kills=%+v", f.Kills)
+		}
+	})
+
+	// S-6: Cached StatsOnce() snapshot has state="S", but process transitioned to
+	// D-state before confirmTruncatedComm ran; scanStuck must re-read fresh
+	// /proc/<pid>/stat and NEVER open the mm-backed cmdline FIFO.
+	t.Run("scanStuck_rereads_fresh_stat_before_cmdline_when_StatsOnce_stale", func(t *testing.T) {
+		d, f := gDeps(t)
+		d.Cfg.Wave2.NetfilterGuardHungCmdSec = 1
+		// Populate procfs with D-state and a blocking FIFO cmdline.
+		mkNetfilterProc(t, d, 6630, "xtables-legacy-", "D", nil, 5*time.Minute)
+		cmdFIFO := filepath.Join(f.ProcDir, "6630", "cmdline")
+		if err := unix.Mkfifo(cmdFIFO, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if fp, err := os.OpenFile(cmdFIFO, os.O_RDWR, 0); err == nil {
+				_ = fp.Close()
+			}
+		})
+		c := nfCheck(t, d)
+		// Stale StatsOnce() claims pid 6630 is in state "S".
+		env := nfEnv(6630)
+		env.StatsOnce = func() map[int]procfs.Stat {
+			return map[int]procfs.Stat{
+				6630: {
+					HasComm: true,
+					Comm:    "xtables-legacy-",
+					Fields:  []string{"S", "1", "1", "1", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "100"},
+				},
+			}
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c.Run(context.Background(), env)
+			c.Run(context.Background(), env)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("scanStuck blocked on cmdline FIFO because it trusted stale StatsOnce() S-state")
+		}
+		if len(f.Kills) != 0 {
+			t.Fatalf("D-state pid was killed: %+v", f.Kills)
+		}
+	})
+}

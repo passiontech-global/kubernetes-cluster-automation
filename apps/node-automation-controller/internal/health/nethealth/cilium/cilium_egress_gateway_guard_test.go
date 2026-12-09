@@ -277,6 +277,8 @@ func TestCiliumEgressGatewayGuardOptInHealAndDryRun(t *testing.T) {
 		n2 := makeCiliumEgressGWNode("gw-2", true, false, map[string]string{"egress-gw": "true"}, "10.0.0.2")
 		a1 := makeCiliumAgentPod("cilium-1", "gw-1", true, nil)
 		a2 := makeCiliumAgentPod("cilium-2", "gw-2", false, nil)
+		a2.CreationTimestamp = metav1.NewTime(base.Add(-10 * time.Minute))
+		a2.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-10 * time.Minute))
 
 		cs := fake.NewSimpleClientset(n1, n2, a1, a2)
 		evicted := false
@@ -313,6 +315,8 @@ func TestCiliumEgressGatewayGuardOptInHealAndDryRun(t *testing.T) {
 		n2 := makeCiliumEgressGWNode("gw-2", true, false, map[string]string{"egress-gw": "true"}, "10.0.0.2")
 		a1 := makeCiliumAgentPod("cilium-1", "gw-1", true, nil)
 		a2 := makeCiliumAgentPod("cilium-2", "gw-2", false, nil)
+		a2.CreationTimestamp = metav1.NewTime(base.Add(-10 * time.Minute))
+		a2.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-10 * time.Minute))
 
 		cs := fake.NewSimpleClientset(n1, n2, a1, a2)
 		var evictedPods []string
@@ -390,6 +394,8 @@ func TestCiliumEgressGatewayGuardOptInHealAndDryRun(t *testing.T) {
 		n2 := makeCiliumEgressGWNode("gw-2", true, false, map[string]string{"egress-gw": "true"}, "10.0.0.2")
 		a1 := makeCiliumAgentPod("cilium-1", "gw-1", true, nil)
 		a2 := makeCiliumAgentPod("cilium-2", "gw-2", false, map[string]string{kube.AnnoSelfHeal: heal.SelfHealModeDisabled})
+		a2.CreationTimestamp = metav1.NewTime(base.Add(-10 * time.Minute))
+		a2.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-10 * time.Minute))
 
 		cs := fake.NewSimpleClientset(n1, n2, a1, a2)
 		evicted := false
@@ -404,6 +410,8 @@ func TestCiliumEgressGatewayGuardOptInHealAndDryRun(t *testing.T) {
 		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPCiliumEgressGWGuardCheck
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		probetest.FreezeNow(p, base.Add(5*time.Minute))
 		_ = probetest.Drive(t, t.Context(), p, chk)
 		if evicted {
 			t.Fatal("self-heal=disabled annotation must suppress eviction")
@@ -526,6 +534,139 @@ func TestCiliumEgressGatewayGuardAnnotationIPTokenMatch(t *testing.T) {
 		cached, _ := p.SafeAllUnstructured(t.Context(), ciliumEgressGWPolicyGVR)
 		if len(cached) != 2 || cached[0].GetName() != "pol-b" {
 			t.Fatalf("expected SafeAllUnstructured census slice order unmutated (pol-b first), got %v", cached)
+		}
+	})
+}
+
+func TestCiliumEgressGatewayGuardH11RolloutGuards(t *testing.T) {
+	base := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+
+	pol := makeCiliumEgressGWPolicy("rollout-gw", map[string]any{
+		"egressGateway": map[string]any{
+			"nodeSelector": map[string]any{"matchLabels": map[string]any{"egress-gw": "true"}},
+		},
+	})
+
+	t.Run("freshly starting pod (<5m) is never evicted across sweeps", func(t *testing.T) {
+		t.Cleanup(func() { ciliumEgressGWDegradedGauge.Reset() })
+		n1 := makeCiliumEgressGWNode("gw-1", true, false, map[string]string{"egress-gw": "true"}, "10.0.0.1")
+		n2 := makeCiliumEgressGWNode("gw-2", true, false, map[string]string{"egress-gw": "true"}, "10.0.0.2")
+		a1 := makeCiliumAgentPod("cilium-1", "gw-1", true, nil)
+		a2 := makeCiliumAgentPod("cilium-2", "gw-2", false, nil)
+		a2.CreationTimestamp = metav1.NewTime(base.Add(-2 * time.Minute))
+		a2.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-2 * time.Minute))
+
+		cs := fake.NewSimpleClientset(n1, n2, a1, a2)
+		var evictions int
+		cs.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+			if act.GetSubresource() == "eviction" {
+				evictions++
+			}
+			return false, nil, nil
+		})
+		p := probetest.NewDeps(cs, testutil.NewFakeDyn(egressGWListKinds(), pol))
+		probetest.FreezeNow(p, base)
+		chk := NewCiliumEgressGatewayGuardCheck(p)
+
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if evictions != 0 {
+			t.Fatalf("H11: young pod (<5m) must NOT be evicted, got %d", evictions)
+		}
+	})
+
+	t.Run("PodPending (PodInitializing) pod is never evicted even past 5m", func(t *testing.T) {
+		t.Cleanup(func() { ciliumEgressGWDegradedGauge.Reset() })
+		n1 := makeCiliumEgressGWNode("gw-1", true, false, map[string]string{"egress-gw": "true"}, "10.0.0.1")
+		n2 := makeCiliumEgressGWNode("gw-2", true, false, map[string]string{"egress-gw": "true"}, "10.0.0.2")
+		a1 := makeCiliumAgentPod("cilium-1", "gw-1", true, nil)
+		a2 := makeCiliumAgentPod("cilium-2", "gw-2", false, nil)
+		a2.CreationTimestamp = metav1.NewTime(base.Add(-10 * time.Minute))
+		a2.Status.Phase = corev1.PodPending
+		a2.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-10 * time.Minute))
+
+		cs := fake.NewSimpleClientset(n1, n2, a1, a2)
+		var evictions int
+		cs.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+			if act.GetSubresource() == "eviction" {
+				evictions++
+			}
+			return false, nil, nil
+		})
+		p := probetest.NewDeps(cs, testutil.NewFakeDyn(egressGWListKinds(), pol))
+		probetest.FreezeNow(p, base)
+		chk := NewCiliumEgressGatewayGuardCheck(p)
+
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		probetest.FreezeNow(p, base.Add(5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if evictions != 0 {
+			t.Fatalf("H11: PodPending cilium-agent must NOT be evicted, got %d", evictions)
+		}
+	})
+
+	t.Run("recent Ready=False transition (<5m) on old pod is not evicted", func(t *testing.T) {
+		t.Cleanup(func() { ciliumEgressGWDegradedGauge.Reset() })
+		n1 := makeCiliumEgressGWNode("gw-1", true, false, map[string]string{"egress-gw": "true"}, "10.0.0.1")
+		n2 := makeCiliumEgressGWNode("gw-2", true, false, map[string]string{"egress-gw": "true"}, "10.0.0.2")
+		a1 := makeCiliumAgentPod("cilium-1", "gw-1", true, nil)
+		a2 := makeCiliumAgentPod("cilium-2", "gw-2", false, nil)
+		a2.CreationTimestamp = metav1.NewTime(base.Add(-30 * time.Minute))
+		a2.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-2 * time.Minute))
+
+		cs := fake.NewSimpleClientset(n1, n2, a1, a2)
+		var evictions int
+		cs.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+			if act.GetSubresource() == "eviction" {
+				evictions++
+			}
+			return false, nil, nil
+		})
+		p := probetest.NewDeps(cs, testutil.NewFakeDyn(egressGWListKinds(), pol))
+		probetest.FreezeNow(p, base)
+		chk := NewCiliumEgressGatewayGuardCheck(p)
+
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if evictions != 0 {
+			t.Fatalf("H11: pod with <5m Ready=False transition must NOT be evicted, got %d", evictions)
+		}
+	})
+
+	t.Run("mature PodRunning non-Ready requires >=2 consecutive sweeps before eviction", func(t *testing.T) {
+		t.Cleanup(func() { ciliumEgressGWDegradedGauge.Reset() })
+		n1 := makeCiliumEgressGWNode("gw-1", true, false, map[string]string{"egress-gw": "true"}, "10.0.0.1")
+		n2 := makeCiliumEgressGWNode("gw-2", true, false, map[string]string{"egress-gw": "true"}, "10.0.0.2")
+		a1 := makeCiliumAgentPod("cilium-1", "gw-1", true, nil)
+		a2 := makeCiliumAgentPod("cilium-2", "gw-2", false, nil)
+		a2.CreationTimestamp = metav1.NewTime(base.Add(-10 * time.Minute))
+		a2.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-10 * time.Minute))
+
+		cs := fake.NewSimpleClientset(n1, n2, a1, a2)
+		var evictedPods []string
+		cs.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+			if act.GetSubresource() == "eviction" {
+				ev := act.(ktesting.CreateAction).GetObject().(*policyv1.Eviction)
+				evictedPods = append(evictedPods, ev.Name)
+				return true, ev, nil
+			}
+			return false, nil, nil
+		})
+		p := probetest.NewDeps(cs, testutil.NewFakeDyn(egressGWListKinds(), pol))
+		probetest.FreezeNow(p, base)
+		chk := NewCiliumEgressGatewayGuardCheck(p)
+
+		// Sweep 1 (live): streak=1 < 2 -> no eviction!
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if len(evictedPods) != 0 {
+			t.Fatalf("H11: 1st sweep must NOT evict (requires >=2 consecutive sweeps), got %v", evictedPods)
+		}
+
+		// Sweep 2 (live): streak=2 >= 2 -> evicts cilium-2!
+		probetest.FreezeNow(p, base.Add(5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if len(evictedPods) != 1 || evictedPods[0] != "cilium-2" {
+			t.Fatalf("H11: 2nd consecutive sweep expected eviction of cilium-2, got %v", evictedPods)
 		}
 	})
 }

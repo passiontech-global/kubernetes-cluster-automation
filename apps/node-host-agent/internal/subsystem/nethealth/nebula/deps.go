@@ -16,9 +16,11 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
@@ -99,6 +101,8 @@ type Deps struct {
 	ProcNetUDP           func() string
 	ProcNetUDP6          func() string
 	HostRoot             func() string
+	Coord                func() *nodecoord.Coord
+	Adjtimex             func(*unix.Timex) (int, error)
 	Interval             func() time.Duration // effective cadence, default applied
 	TextfileDir          func() string
 	Clock                func() *timex.Cell

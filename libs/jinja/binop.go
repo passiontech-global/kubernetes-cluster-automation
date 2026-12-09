@@ -233,13 +233,16 @@ func binOpBudget(op string, l, r any, ops *int) (any, error) {
 		}
 		return !eq, nil
 	case "<", "<=", ">", ">=":
+		// A NaN operand makes EVERY ordering comparison false
+		// (IEEE-754 / python), regardless of the other operand's type —
+		// falling through to Stringify would compare "NaN" < "None"
+		// lexically and answer true.
+		if isNaNValue(l) || isNaNValue(r) {
+			return false, nil
+		}
 		if isNum(l) && isNum(r) {
 			c, ok := numCmp(l, r)
 			if !ok {
-				// A NaN operand makes EVERY ordering comparison false
-				// (IEEE-754 / python) — falling through to the string
-				// branch would compare "NaN" < "5" lexically and
-				// answer nonsense.
 				return false, nil
 			}
 			return cmpOpResult(op, c), nil
@@ -254,18 +257,6 @@ func binOpBudget(op string, l, r any, ops *int) (any, error) {
 			if c, ok := numCmp(l, r); ok {
 				return cmpOpResult(op, c), nil
 			}
-			// If the numeric operand is NaN, ordering is always false.
-			if isFloatNum(l) || isFloatNum(r) {
-				if _, ok := toArithFloat(l); !ok && isNum(l) {
-					return false, nil
-				}
-				if _, ok := toArithFloat(r); !ok && isNum(r) {
-					return false, nil
-				}
-			}
-		}
-		if isNaNValue(l) || isNaNValue(r) {
-			return false, nil
 		}
 		ls, rs := Stringify(l), Stringify(r)
 		switch op {

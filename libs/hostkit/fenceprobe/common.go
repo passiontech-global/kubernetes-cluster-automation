@@ -34,7 +34,7 @@ const (
 	// DefaultMaxBodyBytes caps decoded provider API response bodies (4 MiB).
 	DefaultMaxBodyBytes int64 = 4 << 20
 	maxDrainBytes       int64 = 64 << 10
-	maxPaginationPages        = 1000
+	maxListPages              = 100
 	maxErrBodyBytes           = 512
 )
 

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -47,6 +48,26 @@ const (
 // issuer/trust Secrets in canonical priority order (M-30).
 var linkerdIssuerCertKeys = []string{"tls.crt", "crt.pem", "ca.crt"}
 
+// extractLinkerdIssuerPEM returns the first Linkerd issuer data key in
+// linkerdIssuerCertKeys canonical order that carries at least one parseable
+// X.509 certificate, along with the parsed certificates. Shared by
+// auditTrustBundles and auditLinkerdIssuer so PEM precedence never diverges.
+func extractLinkerdIssuerPEM(s *corev1.Secret) ([]byte, []*x509.Certificate) {
+	if s == nil {
+		return nil, nil
+	}
+	for _, key := range linkerdIssuerCertKeys {
+		raw := s.Data[key]
+		if len(raw) == 0 {
+			continue
+		}
+		if certs := certx.ParsePEMChain(raw).Certs; len(certs) > 0 {
+			return raw, certs
+		}
+	}
+	return nil, nil
+}
+
 func (a *certDriftAuditor) auditTrustBundles(ctx context.Context) error {
 	a.seenTrustBundles.Begin() // drop any aborted sweep's leftover emissions
 	// The trust-roots ConfigMap is optional — clusters without
@@ -75,14 +96,7 @@ func (a *certDriftAuditor) auditTrustBundles(ctx context.Context) error {
 		s := &secrets[i]
 		if s.Name == linkerdIssuerSecret {
 			issuerSeen = true
-			// linkerd-trust-bundle-audit — detect issuer cert via the shared
-			// canonical key priority before the bundle-empty skip below.
-			for _, key := range linkerdIssuerCertKeys {
-				if len(s.Data[key]) > 0 {
-					issuerPEM = s.Data[key]
-					break
-				}
-			}
+			issuerPEM, _ = extractLinkerdIssuerPEM(s)
 			a.auditLinkerdIssuer(ctx, s)
 		}
 		// Concatenate every bundle/cert key — earliest expiry across

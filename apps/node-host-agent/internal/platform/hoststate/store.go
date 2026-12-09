@@ -99,6 +99,11 @@ type sharedState struct {
 	// suppresses pre-reboot KernelDeadlock seeding in the current
 	// process until ClearRebootPending runs.
 	rebootPendingBootID string
+	// reconciledBootID records the currentBootID once the one-time
+	// cross-boot latch wipe has run in this process, so subsequent
+	// ReconcileBoot calls while boot-id on disk lags (ENOSPC/EROFS)
+	// retry disk persistence without re-wiping live post-reboot latches.
+	reconciledBootID string
 	// ramMu guards ramEpochs — a SEPARATE mutex from mu because
 	// Epoch/Exists read it from paths that already hold mu
 	// (rateOKInLocked, enterLocked): a nested lock on mu would

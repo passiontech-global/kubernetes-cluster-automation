@@ -5,11 +5,13 @@ package runbook
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"unicode"
 )
 
@@ -18,6 +20,8 @@ const (
 	AlertOutputMaxChars = 6000
 	// SearchOutputMaxChars caps `search` output (matching search_runbook.py).
 	SearchOutputMaxChars = 8000
+	// MaxRunbookBytes caps runbook file reads to 4 MiB.
+	MaxRunbookBytes = 4 << 20
 )
 
 var (
@@ -249,13 +253,32 @@ func tokenize(text string) []string {
 	return tokens
 }
 
+func readRunbookBounded(runbookPath string) ([]byte, error) {
+	// Open with O_NONBLOCK so a FIFO/named pipe cannot block open(), then
+	// verify the opened descriptor itself is a regular file (eliminates
+	// stat-vs-open TOCTOU).
+	f, err := os.OpenFile(runbookPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("runbook path %q is not a regular file", runbookPath)
+	}
+	return io.ReadAll(io.LimitReader(f, MaxRunbookBytes))
+}
+
 // LookupAlert finds Section 4 alert table entries and related sections for alertName.
 func LookupAlert(runbookPath, alertName string) (string, error) {
 	query := strings.TrimSpace(alertName)
 	if query == "" {
 		return "Error: alert_name is empty.", nil
 	}
-	raw, err := os.ReadFile(runbookPath)
+	raw, err := readRunbookBounded(runbookPath)
 	if err != nil {
 		return "", err
 	}
@@ -360,7 +383,7 @@ func SearchRunbook(runbookPath, query string, maxSections int) (string, error) {
 	}
 	limit := min(max(1, maxSections), 5)
 
-	raw, err := os.ReadFile(runbookPath)
+	raw, err := readRunbookBounded(runbookPath)
 	if err != nil {
 		return "", err
 	}

@@ -401,10 +401,10 @@ func TestReadUintFile(t *testing.T) {
 func TestTouchIfDue(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "latch")
-	now := time.Now()
 	if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	now := time.Now()
 
 	// Fresh mtime → skipped (no Chtimes).
 	fi, err := os.Stat(path)
@@ -418,6 +418,20 @@ func TestTouchIfDue(t *testing.T) {
 	fi2, _ := os.Stat(path)
 	if !fi2.ModTime().Equal(fresh) {
 		t.Fatal("fresh latch was touched")
+	}
+
+	// Sub-second negative clock jitter (<= 1s ahead of now) → skipped, not touched.
+	jitter := now.Add(500 * time.Millisecond)
+	if err := os.Chtimes(path, jitter, jitter); err != nil {
+		t.Fatal(err)
+	}
+	fi, _ = os.Stat(path)
+	if err := TouchIfDue(path, fi, now, time.Hour); err != nil {
+		t.Fatalf("TouchIfDue(jitter): %v", err)
+	}
+	fi2, _ = os.Stat(path)
+	if !fi2.ModTime().Equal(fi.ModTime()) {
+		t.Fatalf("sub-second clock-jitter latch was touched: got %v want %v", fi2.ModTime(), fi.ModTime())
 	}
 
 	// Stale mtime → touched to now.

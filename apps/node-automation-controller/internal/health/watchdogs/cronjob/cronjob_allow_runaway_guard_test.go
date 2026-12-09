@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
 func makeAllowCJ(ns, name string, policy batchv1.ConcurrencyPolicy, suspend bool, deadline *int64, annos map[string]string, activeNames ...string) *batchv1.CronJob {
@@ -274,6 +276,62 @@ func TestCronJobAllowRunawayOptInHealKeepsNewestTwo(t *testing.T) {
 		evs, _ := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 		if len(evs.Items) != cjAllowMaxEventsPerSweep {
 			t.Fatalf("M16: expected %d CronJobAllowRunaway events, got %d", cjAllowMaxEventsPerSweep, len(evs.Items))
+		}
+	})
+
+	t.Run("parent CronJob self-heal opt-out and dry-run block child Job deletion", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			anno   string
+			dryRun bool
+		}{
+			{name: "self-heal=disabled", anno: heal.SelfHealModeDisabled},
+			{name: "self-heal=audit", anno: heal.SelfHealModeAudit},
+			{name: "module dry-run", dryRun: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cjAllowRunawayGauge.Reset()
+				t.Setenv("NODE_AUTOMATION_CRONJOB_ALLOW_KILL_RUNAWAY", "true")
+				annos := map[string]string{annoCronJobAllowKillRunaway: "true"}
+				if tc.anno != "" {
+					annos[kube.AnnoSelfHeal] = tc.anno
+				}
+				cj := makeAllowCJ("apps", "runaway-optout", batchv1.AllowConcurrent, false, nil, annos,
+					"j-1", "j-2", "j-3", "j-4", "j-5")
+				objs := []runtime.Object{
+					cj,
+					makeAllowJob("apps", "j-1", base.Add(-5*time.Hour), cj),
+					makeAllowJob("apps", "j-2", base.Add(-4*time.Hour), cj),
+					makeAllowJob("apps", "j-3", base.Add(-3*time.Hour), cj),
+					makeAllowJob("apps", "j-4", base.Add(-2*time.Hour), cj),
+					makeAllowJob("apps", "j-5", base.Add(-1*time.Hour), cj),
+				}
+				cs := fake.NewSimpleClientset(objs...)
+				d := probetest.NewDeps(cs, probetest.OpDyn())
+				pol := heal.NewPolicy()
+				pol.ConfigureBudget(1, time.Hour)
+				if tc.dryRun {
+					pol.ConfigureDryRun(false, map[string]bool{CheckNameCronJobAllowRunawayGuard: true})
+				}
+				d.Policy = pol
+				probetest.FreezeNow(d, base)
+				chk := NewCronJobAllowRunawayGuard(d)
+
+				probetest.Drive(t, t.Context(), d, chk)
+				probetest.FreezeNow(d, base.Add(31*time.Minute))
+				res := probetest.Drive(t, t.Context(), d, chk)
+				if res.Pass {
+					t.Fatalf("expected FAIL finding despite %s", tc.name)
+				}
+				for _, name := range []string{"j-1", "j-2", "j-3", "j-4", "j-5"} {
+					if _, err := cs.BatchV1().Jobs("apps").Get(t.Context(), name, metav1.GetOptions{}); err != nil {
+						t.Fatalf("excess job %s was deleted despite %s: %v", name, tc.name, err)
+					}
+				}
+				if proceed, _ := d.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "verify-budget", Now: base.Add(31 * time.Minute)}); !proceed {
+					t.Fatalf("budget grant was consumed despite %s", tc.name)
+				}
+			})
 		}
 	})
 }

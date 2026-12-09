@@ -413,6 +413,10 @@ func collectTrashWorkUnits(trashRoot *os.Root, pvcDev uint64) (units, containerD
 }
 
 func removeSubtreeGentleRoot(ctx context.Context, root *os.Root, rel string, pvcDev uint64, freed *atomic.Int64, count *int) error {
+	return removeSubtreeGentleRootWithStat(ctx, root, rel, pvcDev, freed, count, nil)
+}
+
+func removeSubtreeGentleRootWithStat(ctx context.Context, root *os.Root, rel string, pvcDev uint64, freed *atomic.Int64, count *int, fstatatFn func(*dirFDBatch, string) (unix.Stat_t, error)) error {
 	fi, err := root.Lstat(rel)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -440,10 +444,18 @@ func removeSubtreeGentleRoot(ctx context.Context, root *os.Root, rel string, pvc
 		}
 		return err
 	}
-	if pvcDev != 0 {
-		if sDev, ok := rootDevID(sub); !ok || sDev != pvcDev {
-			_ = sub.Close()
-			return fmt.Errorf("%w: %s (dev=%d want=%d)", errCrossDeviceMount, rel, sDev, pvcDev)
+	rootDev, devOK := rootDevID(sub)
+	if !devOK {
+		_ = sub.Close()
+		return fmt.Errorf("%w: fstat %s", errCrossDeviceMount, rel)
+	}
+	if pvcDev != 0 && rootDev != pvcDev {
+		_ = sub.Close()
+		return fmt.Errorf("%w: %s (dev=%d want=%d)", errCrossDeviceMount, rel, rootDev, pvcDev)
+	}
+	if fstatatFn == nil {
+		fstatatFn = func(b *dirFDBatch, p string) (unix.Stat_t, error) {
+			return b.fstatat(p)
 		}
 	}
 	batch := newDirFDBatch(sub, 64)
@@ -463,38 +475,42 @@ func removeSubtreeGentleRoot(ctx context.Context, root *os.Root, rel string, pvc
 			return nil
 		}
 		if d.IsDir() && d.Type()&fs.ModeSymlink == 0 {
-			if pvcDev != 0 {
-				info, ierr := d.Info()
-				if ierr != nil {
-					if walkErr == nil {
-						walkErr = fmt.Errorf("%w: stat %s/%s: %w", errCrossDeviceMount, rel, subRel, ierr)
-					}
-					return fs.SkipDir
-				}
-				if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Dev != pvcDev {
-					if walkErr == nil {
-						walkErr = fmt.Errorf("%w: %s/%s", errCrossDeviceMount, rel, subRel)
-					}
-					return fs.SkipDir
-				}
-			}
 			if subRel != "." {
+				st, serr := fstatatFn(batch, subRel)
+				if serr != nil {
+					if walkErr == nil {
+						walkErr = fmt.Errorf("%w: fstatat %s/%s: %w", errCrossDeviceMount, rel, subRel, serr)
+					}
+					return fs.SkipDir
+				}
+				if st.Dev != rootDev {
+					if walkErr == nil {
+						walkErr = fmt.Errorf("%w: %s/%s (dev=%d want=%d)", errCrossDeviceMount, rel, subRel, st.Dev, rootDev)
+					}
+					return fs.SkipDir
+				}
 				dirs = append(dirs, subRel)
 			}
 			return nil
 		}
 		var blocks int64
-		if info, ierr := d.Info(); ierr == nil {
-			if pvcDev != 0 {
-				if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Dev != pvcDev {
-					if walkErr == nil {
-						walkErr = fmt.Errorf("%w: %s/%s", errCrossDeviceMount, rel, subRel)
-					}
-					return nil
-				}
+		info, ierr := d.Info()
+		if ierr != nil {
+			if errors.Is(ierr, fs.ErrNotExist) {
+				return nil
 			}
-			blocks = int64(entryBlocks(info))
+			if walkErr == nil {
+				walkErr = ierr
+			}
+			return nil
 		}
+		if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Dev != rootDev {
+			if walkErr == nil {
+				walkErr = fmt.Errorf("%w: %s/%s", errCrossDeviceMount, rel, subRel)
+			}
+			return nil
+		}
+		blocks = int64(entryBlocks(info))
 		uerr := batch.unlink(subRel, 0)
 		if isPermErr(uerr) {
 			batch.chmodDirWritable(path.Dir(subRel))

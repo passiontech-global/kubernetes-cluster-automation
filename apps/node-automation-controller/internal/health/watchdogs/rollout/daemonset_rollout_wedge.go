@@ -426,7 +426,7 @@ func (p *dsRolloutWedgeCheck) maybeHealPod(ctx context.Context,
 		return
 	}
 	healKey := probefw.SelfHealKey(CheckNameDaemonSetRolloutWedge, dsKey)
-	proceed, unverifiable := deps.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Heals: &deps.Heals, Key: healKey, Cooldown: dsWedgeHealCooldown, Now: now})
+	proceed, unverifiable := deps.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Obj: ds, Heals: &deps.Heals, Key: healKey, Cooldown: dsWedgeHealCooldown, Now: now})
 	switch {
 	case unverifiable:
 		deps.IncError(ctx)
@@ -446,6 +446,9 @@ func (p *dsRolloutWedgeCheck) maybeHealPod(ctx context.Context,
 		log.Info("DEFER: heal target circuit open — daemonset wedge pod delete skipped",
 			"daemonset", dsKey, "pod", targetKey, "reason", reason)
 		return
+	}
+	if deps.Policy != nil {
+		ctx = heal.WithPolicy(ctx, deps.Policy)
 	}
 	var deleted bool
 	var err error

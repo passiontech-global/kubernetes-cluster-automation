@@ -348,11 +348,12 @@ func (p *cjForbidZombieCheck) clearGhostActiveRef(ctx context.Context,
 
 	jobName := target.Name
 	key := cj.Namespace + "/" + cj.Name
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameCronJobForbidZombie)
 	healKey := probefw.SelfHealKey(CheckNameCronJobForbidZombie, key+"/active-ref")
 	if p.Heals.CooledDown(healKey, cjForbidHealCooldown, now) {
 		return
 	}
-	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Key: healKey, Now: now})
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Obj: cj, SkipBudget: true, Key: healKey, Now: now})
 	switch {
 	case unverifiable:
 		p.IncError(ctx)
@@ -403,7 +404,6 @@ func (p *cjForbidZombieCheck) clearGhostActiveRef(ctx context.Context,
 		return // another actor already cleared it — nothing to do
 	}
 	live.Status.Active = kept
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameCronJobForbidZombie)
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
 		CS:     p.CS,
 		Obj:    live,
@@ -463,8 +463,9 @@ func (p *cjForbidZombieCheck) deleteStalledJob(ctx context.Context,
 		return
 	}
 	key := cj.Namespace + "/" + cj.Name
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameCronJobForbidZombie)
 	healKey := probefw.SelfHealKey(CheckNameCronJobForbidZombie, key)
-	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Heals: &p.Heals, Key: healKey, Cooldown: cjForbidHealCooldown, Now: now})
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Obj: cj, Heals: &p.Heals, Key: healKey, Cooldown: cjForbidHealCooldown, Now: now})
 	switch {
 	case unverifiable:
 		p.IncError(ctx)
@@ -472,7 +473,6 @@ func (p *cjForbidZombieCheck) deleteStalledJob(ctx context.Context,
 	case !proceed:
 		return
 	}
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameCronJobForbidZombie)
 	prop := metav1.DeletePropagationBackground
 	executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
 		CS:            p.CS,

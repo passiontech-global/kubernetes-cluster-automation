@@ -25,6 +25,36 @@ import (
 
 var version = "dev"
 
+func resolveAllowedRunbookPath(candidate, defPath string) (string, error) {
+	candReal, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return "", fmt.Errorf("runbook path %q: %w", candidate, err)
+	}
+	candAbs, err := filepath.Abs(candReal)
+	if err != nil {
+		return "", fmt.Errorf("runbook path %q: %w", candidate, err)
+	}
+	if defReal, derr := filepath.EvalSymlinks(defPath); derr == nil {
+		if defAbs, aerr := filepath.Abs(defReal); aerr == nil && candAbs == defAbs {
+			return candAbs, nil
+		}
+	}
+	baseDir := filepath.Dir(defPath)
+	baseReal, err := filepath.EvalSymlinks(baseDir)
+	if err != nil {
+		return "", fmt.Errorf("runbook allowlist directory %q unavailable: %w", baseDir, err)
+	}
+	baseAbs, err := filepath.Abs(baseReal)
+	if err != nil {
+		return "", fmt.Errorf("runbook allowlist directory %q: %w", baseDir, err)
+	}
+	rel, err := filepath.Rel(baseAbs, candAbs)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("runbook path %q is outside allowlisted directory %q", candidate, baseDir)
+	}
+	return candAbs, nil
+}
+
 func runSearchCLI(args []string, stdout, stderr io.Writer) int {
 	defPath := envx.String("HOLMES_RUNBOOK_PATH", "/etc/holmes/runbook/runbook.md")
 	fs := flag.NewFlagSet("search-runbook", flag.ContinueOnError)
@@ -43,7 +73,12 @@ func runSearchCLI(args []string, stdout, stderr io.Writer) int {
 	}
 	switch rest[0] {
 	case "alert":
-		out, err := runbook.LookupAlert(*rbPath, rest[1])
+		allowedPath, err := resolveAllowedRunbookPath(*rbPath, defPath)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "search-runbook alert: %v\n", err)
+			return 1
+		}
+		out, err := runbook.LookupAlert(allowedPath, rest[1])
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "search-runbook alert: %v\n", err)
 			return 1
@@ -54,22 +89,29 @@ func runSearchCLI(args []string, stdout, stderr io.Writer) int {
 		sfs := flag.NewFlagSet("search", flag.ContinueOnError)
 		sfs.SetOutput(stderr)
 		maxSec := sfs.Int("max-sections", 3, "maximum sections to return (1..5)")
-		// Support flags both before and after query positional arg.
+		// Support known sfs flags both before and after query positional args,
+		// while preserving leading-dash query tokens (e.g. "kubectl -n kube-system").
 		var positional []string
 		var flagArgs []string
 		for i := 1; i < len(rest); i++ {
-			if rest[i] == "--" {
+			tok := rest[i]
+			if tok == "--" {
 				positional = append(positional, rest[i+1:]...)
 				break
 			}
-			if len(rest[i]) > 0 && rest[i][0] == '-' {
-				flagArgs = append(flagArgs, rest[i])
-				if (rest[i] == "--max-sections" || rest[i] == "-max-sections") && i+1 < len(rest) {
+			switch {
+			case tok == "--max-sections" || tok == "-max-sections":
+				flagArgs = append(flagArgs, tok)
+				if i+1 < len(rest) {
 					i++
 					flagArgs = append(flagArgs, rest[i])
 				}
-			} else {
-				positional = append(positional, rest[i])
+			case strings.HasPrefix(tok, "--max-sections=") || strings.HasPrefix(tok, "-max-sections="):
+				flagArgs = append(flagArgs, tok)
+			case (tok == "-h" || tok == "--help" || tok == "-help") && len(positional) == 0:
+				flagArgs = append(flagArgs, tok)
+			default:
+				positional = append(positional, tok)
 			}
 		}
 		if err := sfs.Parse(flagArgs); err != nil {
@@ -82,7 +124,12 @@ func runSearchCLI(args []string, stdout, stderr io.Writer) int {
 			_, _ = fmt.Fprintln(stderr, "search-runbook search: query required")
 			return 2
 		}
-		out, err := runbook.SearchRunbook(*rbPath, strings.Join(positional, " "), *maxSec)
+		allowedPath, err := resolveAllowedRunbookPath(*rbPath, defPath)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "search-runbook search: %v\n", err)
+			return 1
+		}
+		out, err := runbook.SearchRunbook(allowedPath, strings.Join(positional, " "), *maxSec)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "search-runbook search: %v\n", err)
 			return 1

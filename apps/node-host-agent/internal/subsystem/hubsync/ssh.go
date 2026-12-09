@@ -165,8 +165,9 @@ func (c *sshConn) StageSuffix() string { return c.nonce }
 
 // commandTimeout returns the SSH command budget for rawCmd. Systemd unit
 // mutations (restart, enable --now, daemon-reload) block until ExecStartPost
-// finishes (up to 45s /readyz poll in unit.go), so bounding them by the 15s
-// SSH dial timeout falsely trips the Canary-1 rollout breaker.
+// finishes (<=45s initial /readyz poll + <=36s soak = <=81s worst-case in
+// unit.go), so bounding them by the 15s SSH dial timeout falsely trips the
+// Canary-1 rollout breaker while the 90s fallback leaves headroom.
 func (c *sshConn) commandTimeout(rawCmd string) time.Duration {
 	if strings.HasPrefix(rawCmd, "systemctl ") {
 		op := c.opTimeout

@@ -1022,3 +1022,130 @@ func TestRegressionHK1HK2HK4AndErrBodyCap(t *testing.T) {
 		t.Fatalf("expected ftp scheme rejected without leaking userinfo, got err=%v", err)
 	}
 }
+
+func TestRegressionFA1FA3FA6(t *testing.T) {
+	t.Parallel()
+
+	// FA-1: explicit power keys precede billing status/state, and transitional/billing
+	// "shutdown" and "suspended" fail closed as PowerUnknown.
+	t.Run("FA-1_power_key_precedence_and_fail_closed_states", func(t *testing.T) {
+		t.Parallel()
+		// Split-brain hazard: billing status="suspended" while power_status="running".
+		if got := tmcPowerState(map[string]any{"status": "suspended", "power_status": "running"}); got != PowerOn {
+			t.Fatalf("expected PowerOn when power_status=running and status=suspended, got %q", got)
+		}
+		if TMCIsOff(map[string]any{"status": "suspended", "power_status": "running"}) {
+			t.Fatal("TMCIsOff must be false when power_status=running even if status=suspended")
+		}
+		// Billing/transitional states without explicit off state must fail closed as PowerUnknown.
+		for _, svc := range []map[string]any{
+			{"status": "suspended"},
+			{"status": "shutdown"},
+			{"power_state": "shutdown"},
+			{"power_status": "suspended"},
+		} {
+			if got := tmcPowerState(svc); got != PowerUnknown {
+				t.Fatalf("tmcPowerState(%v) = %q, want PowerUnknown", svc, got)
+			}
+			if TMCIsOff(svc) {
+				t.Fatalf("TMCIsOff(%v) = true, want false", svc)
+			}
+		}
+		if got := contaboPowerState("shutdown"); got != PowerUnknown {
+			t.Fatalf("contaboPowerState(shutdown) = %q, want PowerUnknown", got)
+		}
+	})
+
+	// FA-3: both Contabo and Datahub enforce maxListPages = 100.
+	t.Run("FA-3_max_list_pages_100", func(t *testing.T) {
+		t.Parallel()
+		authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"access_token":"tok"}`))
+		}))
+		defer authSrv.Close()
+
+		var contaboCalls atomic.Int32
+		contaboSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			contaboCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data":        []map[string]any{{"instanceId": 1, "name": "n1", "status": "running"}},
+				"_pagination": map[string]any{"totalPages": 500},
+			})
+		}))
+		defer contaboSrv.Close()
+
+		cc, err := NewContaboClient(ContaboConfig{APIURL: contaboSrv.URL, AuthURL: authSrv.URL})
+		if err != nil {
+			t.Fatalf("NewContaboClient: %v", err)
+		}
+		defer func() { _ = cc.Close() }()
+		if _, err := cc.ListInstances(t.Context()); err == nil || !strings.Contains(err.Error(), "exceeded 100 pages") {
+			t.Fatalf("Contabo pagination err = %v, want exceeded 100 pages", err)
+		}
+		if contaboCalls.Load() != 100 {
+			t.Fatalf("Contabo calls = %d, want 100", contaboCalls.Load())
+		}
+
+		var dhCalls atomic.Int32
+		dhSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			dhCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data":       []map[string]any{{"vpsid": 1}},
+				"totalPages": 500,
+			})
+		}))
+		defer dhSrv.Close()
+
+		dc, err := NewDatahubClient(DatahubConfig{APIURL: dhSrv.URL, APIKey: "k"})
+		if err != nil {
+			t.Fatalf("NewDatahubClient: %v", err)
+		}
+		defer func() { _ = dc.Close() }()
+		if _, err := dc.ListInstances(t.Context()); err == nil || !strings.Contains(err.Error(), "exceeded 100 pages") {
+			t.Fatalf("Datahub pagination err = %v, want exceeded 100 pages", err)
+		}
+		if dhCalls.Load() != 100 {
+			t.Fatalf("Datahub calls = %d, want 100", dhCalls.Load())
+		}
+	})
+
+	// FA-6: Virtualizor skips insecure-TLS warning when custom HTTPClient is provided,
+	// CheckVirtualizorError formats float64 without %v scientific notation, and
+	// Contabo token error bodies are capped to 512B.
+	t.Run("FA-6_tls_warning_float_format_and_token_err_cap", func(t *testing.T) {
+		t.Parallel()
+		var warnBuf bytes.Buffer
+		vc, err := NewVirtualizorClient(VirtualizorConfig{
+			APIURL:        "https://panel.example.com:4083",
+			APIKey:        "vk",
+			APIPass:       "vp",
+			HTTPClient:    &http.Client{Timeout: time.Second},
+			WarningWriter: &warnBuf,
+		})
+		if err != nil {
+			t.Fatalf("NewVirtualizorClient with HTTPClient: %v", err)
+		}
+		defer func() { _ = vc.Close() }()
+		if warnBuf.Len() != 0 {
+			t.Fatalf("expected no TLS-disabled warning when HTTPClient != nil, got %q", warnBuf.String())
+		}
+
+		if err := CheckVirtualizorError(map[string]any{"error": float64(1000000)}); err == nil || !strings.Contains(err.Error(), "1000000") {
+			t.Fatalf("CheckVirtualizorError float64 = %v, want 1000000", err)
+		}
+
+		authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write(bytes.Repeat([]byte("AUTH-ERR-"), 200))
+		}))
+		defer authSrv.Close()
+		cc, err := NewContaboClient(ContaboConfig{APIURL: "https://api.example.com/v1", AuthURL: authSrv.URL})
+		if err != nil {
+			t.Fatalf("NewContaboClient: %v", err)
+		}
+		defer func() { _ = cc.Close() }()
+		if _, err := cc.Token(t.Context()); err == nil || len(err.Error()) > 560 {
+			t.Fatalf("expected capped token error body, got len=%d err=%v", len(err.Error()), err)
+		}
+	})
+}

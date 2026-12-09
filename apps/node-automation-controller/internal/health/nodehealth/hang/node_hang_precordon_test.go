@@ -1674,6 +1674,60 @@ func TestCheckNodeHangH9UncordonGuards(t *testing.T) {
 	}
 }
 
+func TestCheckNodeHangH7UncordonSafetyGates(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+
+	makeStampedWorker := func(name string, ready bool, extraAnnos map[string]string) *corev1.Node {
+		var n *corev1.Node
+		if ready {
+			n = probetest.ReadyWorkerNode(name, "", 0, true)
+		} else {
+			n = testutil.Node(name, corev1.ConditionFalse, nil)
+			n.Spec.Unschedulable = true
+		}
+		n.Annotations = map[string]string{nodeHangPreCordonAnno: nodeHangPreCordonValue}
+		for k, v := range extraAnnos {
+			n.Annotations[k] = v
+		}
+		return n
+	}
+
+	// 1. NotReady node must NOT be uncordoned even when hang latches cleared.
+	nNotReady := makeStampedWorker("w-notready", false, nil)
+	// 2. Node with active node-host-agent local remediation lease must NOT be uncordoned.
+	nLocalRem := makeStampedWorker("w-localrem", true, map[string]string{
+		nodecond.AnnoLocalRemediationUntil: now.Add(2 * time.Minute).UTC().Format(time.RFC3339),
+	})
+	// 3. Node with active NodeMaintenance CR must NOT be uncordoned.
+	nNMO := makeStampedWorker("w-nmo", true, nil)
+	// 4. Clean Ready node without locks/maintenance MUST be uncordoned.
+	nClean := makeStampedWorker("w-clean", true, nil)
+
+	nmoCR := probetest.UnstructuredObj("nodemaintenance.medik8s.io/v1beta1", "NodeMaintenance", "", "w-nmo", 1, 1)
+	nmoCR.SetCreationTimestamp(metav1.NewTime(now.Add(-5 * time.Minute)))
+
+	cs := fake.NewSimpleClientset(nNotReady, nLocalRem, nNMO, nClean)
+	dyn := testutil.NewFakeDyn(testutil.DynListKinds(), nmoCR)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, now)
+	chk := NewNodeHangCheck(p)
+
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass || res.Infra != nil {
+		t.Fatalf("expected Pass=true, got %+v", res)
+	}
+
+	for _, blocked := range []string{"w-notready", "w-localrem", "w-nmo"} {
+		got, _ := cs.CoreV1().Nodes().Get(t.Context(), blocked, metav1.GetOptions{})
+		if !got.Spec.Unschedulable {
+			t.Fatalf("H7: expected %s to remain cordoned", blocked)
+		}
+	}
+	gotClean, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-clean", metav1.GetOptions{})
+	if gotClean.Spec.Unschedulable {
+		t.Fatal("H7: expected clean Ready worker w-clean to be uncordoned")
+	}
+}
+
 func TestNodeHangPrecordonFleetCorrelatorVetoesAndOrthogonalPassthrough(t *testing.T) {
 	now := time.Now()
 	condAt := func(ct string, age time.Duration, msg string) corev1.NodeCondition {

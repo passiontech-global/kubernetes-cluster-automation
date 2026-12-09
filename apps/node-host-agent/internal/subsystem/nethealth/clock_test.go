@@ -12,13 +12,19 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 // --- clock-sync (H1) ---
 
 func TestClockSyncLatchAndRateLimitedRestart(t *testing.T) {
 	e := fixture(t, nil)
+	e.n.cfg.HostRoot = t.TempDir()
 	e.timex.Status = unix.STA_UNSYNC
+	e.timex.Offset = 3_000_000 // +3s kernel = -3s slow (bounded forward step)
 	e.sd.On("is-enabled systemd-timesyncd.service", "enabled\n")
 	e.sd.On("is-active systemd-timesyncd.service", "active\n")
 	e.sd.On("restart systemd-timesyncd.service", "")
@@ -68,8 +74,11 @@ func TestClockSyncLatchAndRateLimitedRestart(t *testing.T) {
 
 func TestClockSyncEsterrorTooLarge(t *testing.T) {
 	e := fixture(t, nil)
+	e.n.cfg.HostRoot = t.TempDir()
 	// No STA_UNSYNC — but esterror above 500ms is unhealthy on its own.
+	// Bounded forward offset (+2s kernel = -2s slow) permits restart on unheld worker.
 	e.timex.Esterror = 600_000
+	e.timex.Offset = 2_000_000
 	e.sd.On("is-enabled chronyd.service", "enabled\n")
 	e.sd.On("is-active chronyd.service", "active\n")
 	e.sd.On("restart chronyd.service", "")
@@ -90,7 +99,9 @@ func TestClockSyncEsterrorTooLarge(t *testing.T) {
 // picker must prefer the enabled/active unit, not UnitExists order.
 func TestClockSyncPrefersEnabledDaemonOverInstalled(t *testing.T) {
 	e := fixture(t, nil)
+	e.n.cfg.HostRoot = t.TempDir()
 	e.timex.Status = unix.STA_UNSYNC
+	e.timex.Offset = 3_000_000
 	// timesyncd installed but disabled (is-enabled → error), chrony
 	// is the live daemon.
 	e.sd.On("is-enabled chrony.service", "enabled\n")
@@ -128,7 +139,9 @@ func TestClockSyncAdjtimexErrorAborts(t *testing.T) {
 // the restart is skipped with a throttled suspect line.
 func TestClockSyncRestartSkippedWithoutSystemd(t *testing.T) {
 	e := fixture(t, nil)
+	e.n.cfg.HostRoot = t.TempDir()
 	e.timex.Status = unix.STA_UNSYNC
+	e.timex.Offset = 3_000_000
 	e.n.cfg.Systemd = nil
 	e.n.Cycle(context.Background())
 	e.n.Cycle(context.Background())
@@ -148,7 +161,9 @@ func TestClockSyncRestartSkippedWithoutSystemd(t *testing.T) {
 // daemon is the one that needs the restart most.
 func TestClockSyncPicksEnabledButDownUnit(t *testing.T) {
 	e := fixture(t, nil)
+	e.n.cfg.HostRoot = t.TempDir()
 	e.timex.Status = unix.STA_UNSYNC
+	e.timex.Offset = 3_000_000
 	// timesyncd disabled; chrony enabled but is-active unanswerable.
 	e.sd.On("is-enabled chrony.service", "enabled\n")
 	e.sd.On("restart chrony.service", "")
@@ -168,7 +183,9 @@ func TestClockSyncPicksEnabledButDownUnit(t *testing.T) {
 // and restarting it beats leaving the clock unsynchronized.
 func TestClockSyncPicksActiveButDisabledUnit(t *testing.T) {
 	e := fixture(t, nil)
+	e.n.cfg.HostRoot = t.TempDir()
 	e.timex.Status = unix.STA_UNSYNC
+	e.timex.Offset = 3_000_000
 	e.sd.On("is-active chronyd.service", "active\n")
 	e.sd.On("restart chronyd.service", "")
 	e.n.Cycle(context.Background())
@@ -183,7 +200,9 @@ func TestClockSyncPicksActiveButDisabledUnit(t *testing.T) {
 // gets a throttled explanation instead.
 func TestClockSyncNoSyncUnitKeepsBudget(t *testing.T) {
 	e := fixture(t, nil)
+	e.n.cfg.HostRoot = t.TempDir()
 	e.timex.Status = unix.STA_UNSYNC
+	e.timex.Offset = 3_000_000
 	// The fixture's sd fake misses every is-enabled/is-active →
 	// errNoUnit → no unit qualifies.
 	e.n.Cycle(context.Background())
@@ -206,7 +225,9 @@ func TestClockSyncNoSyncUnitKeepsBudget(t *testing.T) {
 // clock is still unsynchronized) so the next budgeted cycle retries.
 func TestClockSyncRestartFailureLogged(t *testing.T) {
 	e := fixture(t, nil)
+	e.n.cfg.HostRoot = t.TempDir()
 	e.timex.Status = unix.STA_UNSYNC
+	e.timex.Offset = 3_000_000
 	e.sd.On("is-enabled systemd-timesyncd.service", "enabled\n")
 	e.sd.On("is-active systemd-timesyncd.service", "active\n")
 	e.sd.FailOn("restart systemd-timesyncd.service", errCmdFail)
@@ -219,4 +240,145 @@ func TestClockSyncRestartFailureLogged(t *testing.T) {
 		"systemd-timesyncd.service restart failed") {
 		t.Fatalf("missing restart-failure log:\n%s", logLines(t, e))
 	}
+}
+
+func TestClockSyncINC11SlewVsStepGuards(t *testing.T) {
+	t.Run("control-plane, etcd, and kine DB hosts are strictly slew-only (never restart NTP)", func(t *testing.T) {
+		roles := []struct {
+			name string
+			file string
+		}{
+			{"etc_k0scontroller", filepath.Join("etc", "systemd", "system", "k0scontroller.service")},
+			{"usrlib_k0scontroller", filepath.Join("usr", "lib", "systemd", "system", "k0scontroller.service")},
+			{"etc_kine", filepath.Join("etc", "systemd", "system", "kine.service")},
+			{"usrlib_etcd", filepath.Join("usr", "lib", "systemd", "system", "etcd.service")},
+			{"kinedb_env", filepath.Join("opt", "apps", "postgres", ".env")},
+		}
+		for _, r := range roles {
+			t.Run(r.name, func(t *testing.T) {
+				e := fixture(t, nil)
+				root := t.TempDir()
+				e.n.cfg.HostRoot = root
+				testutil.WriteFile(t, filepath.Join(root, r.file), "role=true\n")
+				e.timex.Status = unix.STA_UNSYNC
+				e.timex.Offset = 3_000_000 // +3s slow (would restart unheld worker)
+				e.sd.On("is-enabled systemd-timesyncd.service", "enabled\n")
+				e.sd.On("is-active systemd-timesyncd.service", "active\n")
+				e.sd.On("restart systemd-timesyncd.service", "")
+				e.n.Cycle(context.Background())
+				e.n.Cycle(context.Background())
+				if !stateExists(e, "clock-unsync") {
+					t.Fatalf("%s: clock-unsync latch missing", r.name)
+				}
+				if e.sd.Ran("restart") {
+					t.Fatalf("%s: restarted NTP daemon despite slew-only role: cmds=%v", r.name, e.sd.Cmds())
+				}
+				if _, err := os.Stat(filepath.Join(e.state, "last-ntp-restart")); !os.IsNotExist(err) {
+					t.Fatalf("%s: spent last-ntp-restart budget", r.name)
+				}
+			})
+		}
+	})
+
+	t.Run("uncordoned worker forbids backward step, unknown offset=0, and >10s forward step; cordoned allows unless held", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			coord       *nodecoord.Coord
+			timex       unix.Timex
+			wantRestart bool
+		}{
+			{
+				name:        "coord_nil_fail_closed_backward",
+				coord:       nil,
+				timex:       unix.Timex{Status: unix.STA_UNSYNC, Offset: -3_000_000}, // -3s kernel = +3s fast
+				wantRestart: false,
+			},
+			{
+				name:        "coord_nil_fail_closed_unsynced_zero_offset",
+				coord:       nil,
+				timex:       unix.Timex{Status: unix.STA_UNSYNC, Offset: 0},
+				wantRestart: false,
+			},
+			{
+				name:        "coord_nil_fail_closed_esterror_zero_offset",
+				coord:       nil,
+				timex:       unix.Timex{Status: 0, Esterror: 600_000, Offset: 0},
+				wantRestart: false,
+			},
+			{
+				name: "uncordoned_worker_forbids_backward_step",
+				coord: &nodecoord.Coord{
+					GetNode: func(context.Context) (map[string]string, []string, error) {
+						return map[string]string{}, nil, nil
+					},
+				},
+				timex:       unix.Timex{Status: unix.STA_UNSYNC, Offset: -3_000_000},
+				wantRestart: false,
+			},
+			{
+				name: "uncordoned_worker_forbids_forward_over_10s",
+				coord: &nodecoord.Coord{
+					GetNode: func(context.Context) (map[string]string, []string, error) {
+						return map[string]string{}, nil, nil
+					},
+				},
+				timex:       unix.Timex{Status: unix.STA_UNSYNC, Offset: 15_000_000}, // +15s kernel = -15s slow
+				wantRestart: false,
+			},
+			{
+				name: "uncordoned_worker_held_forbids_bounded_forward",
+				coord: &nodecoord.Coord{
+					Now: func() time.Time { return time.Unix(1_700_000_000, 0) },
+					GetNode: func(context.Context) (map[string]string, []string, error) {
+						return map[string]string{
+							nodecond.AnnoClusterMaintenanceUntil: time.Unix(1_700_000_300, 0).UTC().Format(time.RFC3339),
+						}, nil, nil
+					},
+				},
+				timex:       unix.Timex{Status: unix.STA_UNSYNC, Offset: 3_000_000},
+				wantRestart: false,
+			},
+			{
+				name: "cordoned_worker_held_still_forbids_backward",
+				coord: &nodecoord.Coord{
+					Now: func() time.Time { return time.Unix(1_700_000_000, 0) },
+					GetNode: func(context.Context) (map[string]string, []string, error) {
+						return map[string]string{
+							nodecond.AnnoClusterMaintenanceUntil: time.Unix(1_700_000_300, 0).UTC().Format(time.RFC3339),
+						}, []string{nodecoord.TaintNodeUnschedulable}, nil
+					},
+				},
+				timex:       unix.Timex{Status: unix.STA_UNSYNC, Offset: -3_000_000},
+				wantRestart: false,
+			},
+			{
+				name: "cordoned_worker_allows_backward_step",
+				coord: &nodecoord.Coord{
+					GetNode: func(context.Context) (map[string]string, []string, error) {
+						return map[string]string{}, []string{nodecoord.TaintNodeUnschedulable}, nil
+					},
+				},
+				timex:       unix.Timex{Status: unix.STA_UNSYNC, Offset: -3_000_000},
+				wantRestart: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				e := fixture(t, nil)
+				e.n.cfg.HostRoot = t.TempDir()
+				e.n.cfg.Coord = tc.coord
+				e.timex = tc.timex
+				e.sd.On("is-enabled systemd-timesyncd.service", "enabled\n")
+				e.sd.On("is-active systemd-timesyncd.service", "active\n")
+				e.sd.On("restart systemd-timesyncd.service", "")
+				e.n.Cycle(context.Background())
+				e.n.Cycle(context.Background())
+				if !stateExists(e, "clock-unsync") {
+					t.Fatal("clock-unsync latch missing")
+				}
+				if got := e.sd.Ran("restart systemd-timesyncd.service"); got != tc.wantRestart {
+					t.Fatalf("restarted=%v want %v (cmds=%v)", got, tc.wantRestart, e.sd.Cmds())
+				}
+			})
+		}
+	})
 }

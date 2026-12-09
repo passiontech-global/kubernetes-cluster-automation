@@ -164,6 +164,7 @@ func (d *Deps) DeletePodHeal(ctx context.Context, log logr.Logger, opts PodHealO
 		Scope:                  opts.Scope,
 		NodeName:               nodeName,
 		Pod:                    opts.Pod,
+		Action:                 "delete-pod",
 		Heals:                  &d.Heals,
 		Key:                    key,
 		Cooldown:               opts.Cooldown,
@@ -281,6 +282,10 @@ func (d *Deps) EvictPodHeal(ctx context.Context, log logr.Logger, opts PodEvictO
 		ctx = heal.WithPolicy(ctx, d.Policy)
 	}
 	pol := heal.ResolvePolicy(ctx, d.Policy)
+	if heal.ObjectSelfHealMode(ctx, pod) != "" {
+		pol.CheckDryRunAt(ctx, d.CS, pod, "evict-pod", now)
+		return EvictSelfHealDisabled
+	}
 
 	targetKey := opts.TargetKey
 	if targetKey == "" {

@@ -13,7 +13,10 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 )
 
@@ -350,6 +353,32 @@ func (n *Deps) RestartTimesyncdOnClockLatch(ctx context.Context) {
 		return
 	}
 	if n.Systemd() == nil {
+		return
+	}
+	var hostRoot string
+	if n.HostRoot != nil {
+		hostRoot = n.HostRoot()
+	}
+	var off float64
+	if n.Adjtimex != nil {
+		var tx unix.Timex
+		if _, err := n.Adjtimex(&tx); err == nil {
+			off = nodecoord.TimexOffsetSeconds(&tx)
+		}
+	}
+	var coord *nodecoord.Coord
+	if n.Coord != nil {
+		coord = n.Coord()
+	}
+	// Pass synced=false: RestartTimesyncdOnClockLatch only runs when a clock
+	// latch is already armed, so unknown/near-zero offsets (e.g. silent
+	// timesyncd stalls where adjtimex reports Status=0, Offset=0) must fail
+	// closed on uncordoned workers rather than risking a backward jump.
+	if allow, role, reason := nodecoord.ShouldStepClock(ctx, coord, hostRoot, off, false); !allow {
+		n.State.SuspectLog("nebula-ntp-suppressed-"+reason,
+			fmt.Sprintf("suspect: clock latch while nebula unhealthy — timesyncd restart suppressed (slew-only: reason=%s role=%s offset=%.3fs)",
+				reason, role, off),
+			suspectLogCadence)
 		return
 	}
 	// Never wake a dormant timesyncd: its unit file ships installed

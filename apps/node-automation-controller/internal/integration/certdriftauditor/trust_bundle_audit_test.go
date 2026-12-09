@@ -410,3 +410,44 @@ func TestVerifyLinkerdIssuerChainSingleRootAndExpiredCert(t *testing.T) {
 		t.Fatalf("expired wrong-root chain = (skew=%v, checked=%v), want (true, true)", skew, checked)
 	}
 }
+
+func TestL9UnifiedLinkerdIssuerPEMPrecedence(t *testing.T) {
+	t.Cleanup(func() { metrics.LinkerdTrustAnchorSkew.Set(0) })
+
+	_, _, rootPEM := chainCA(t, "root-anchor", []byte{1, 2, 3})
+	otherKey, otherCert, _ := chainCA(t, "rogue-root", []byte{9, 9, 9})
+	rogueIssuerPEM := chainIssue(t, otherCert, otherKey, "rogue-issuer", nil)
+	nonCertPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: []byte("dummy-key")})
+
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: kube.LinkerdNS, Name: linkerdTrustRootsCM},
+		Data:       map[string]string{"ca-bundle.crt": string(rootPEM)},
+	}
+	// tls.crt contains non-certificate PEM; crt.pem has the valid rogue issuer; ca.crt has rootPEM.
+	// Both auditTrustBundles and auditLinkerdIssuer must skip non-cert tls.crt and pick crt.pem uniformly.
+	issuerSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: kube.LinkerdNS, Name: linkerdIssuerSecret},
+		Type:       corev1.SecretTypeOpaque,
+		Data: map[string][]byte{
+			"tls.crt": nonCertPEM,
+			"crt.pem": rogueIssuerPEM,
+			"ca.crt":  rootPEM,
+		},
+	}
+	pemBytes, certs := extractLinkerdIssuerPEM(issuerSec)
+	if len(certs) != 1 || string(pemBytes) != string(rogueIssuerPEM) {
+		t.Fatalf("extractLinkerdIssuerPEM selected %d certs, want crt.pem rogueIssuerPEM", len(certs))
+	}
+
+	cs := fake.NewSimpleClientset(cm, issuerSec)
+	a := &certDriftAuditor{cs: cs, now: func() time.Time { return time.Now() }}
+	if err := a.auditTrustBundles(ctx); err != nil {
+		t.Fatalf("auditTrustBundles: %v", err)
+	}
+	if v := promtestutil.ToFloat64(metrics.LinkerdTrustAnchorSkew); v != 1 {
+		t.Fatalf("LinkerdTrustAnchorSkew = %v, want 1 (crt.pem selected after non-cert tls.crt)", v)
+	}
+	if !a.linkerdIssuerTracked || a.linkerdIssuerSerial != certs[0].SerialNumber.String() {
+		t.Fatalf("auditLinkerdIssuer serial = %q, want %q from crt.pem", a.linkerdIssuerSerial, certs[0].SerialNumber.String())
+	}
+}

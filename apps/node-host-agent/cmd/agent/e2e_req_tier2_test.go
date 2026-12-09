@@ -909,6 +909,7 @@ echo "etcdctl $*" >> %q
 case "$*" in
   *"endpoint status"*) echo '[{"Endpoint":"127.0.0.1:2379","Status":{"dbSize":2000,"dbSizeInUse":1500,"leader":1,"raftTerm":2,"version":"3.5.0"}}]' ;;
   *"alarm list"*) exit 0 ;;
+  *"member list"*) echo '{"members":[{"ID":1,"name":"m0","clientURLs":["https://127.0.0.1:2379"],"isLearner":false}]}' ;;
   *"snapshot save "*)
     for last; do :; done
     : > "$last"

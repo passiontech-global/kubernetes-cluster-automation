@@ -117,20 +117,48 @@ func (o *orphanSweep) sweepOrphans(ctx context.Context, snap *apiServiceSnapshot
 				continue
 			}
 		}
+		// Live re-confirm before deleting: an RV="0" snapshot can lag an
+		// in-place spec.service update (same UID, new ResourceVersion) that
+		// migrated the APIService onto a healthy Service, or a recreation
+		// with a new UID.
+		live, getErr := g.dyn.Resource(apiServiceGVR).Get(ctx, svc.GetName(), metav1.GetOptions{})
+		if getErr != nil {
+			if apierrors.IsNotFound(getErr) {
+				continue
+			}
+			log.Error(getErr, "live apiservice confirm failed — keeping",
+				"apiservice", svc.GetName())
+			metrics.IncError(g.queue)
+			continue
+		}
+		if uid := svc.GetUID(); uid != "" && live.GetUID() != uid {
+			log.Info("skip orphan delete: APIService recreated with new UID",
+				"apiservice", svc.GetName())
+			continue
+		}
+		liveNs, liveName, liveOK := apiServiceBackend(live)
+		if !liveOK || liveNs != svcNs || liveName != svcName {
+			log.Info("skip orphan delete: APIService spec.service changed since snapshot",
+				"apiservice", svc.GetName(), "was", svcNs+"/"+svcName, "now", liveNs+"/"+liveName)
+			continue
+		}
 		log.Info("DELETE: orphan APIService (backend namespace gone)",
 			"apiservice", svc.GetName(), "service", svcNs+"/"+svcName)
-		// UID precondition closes the TOCTOU window between the
-		// confirm and the delete — a same-named APIService recreated
-		// in between is not ours to reap.
-		uid := svc.GetUID()
+		// UID + ResourceVersion preconditions close the TOCTOU window between
+		// the live confirm and the delete — an in-place spec.service update
+		// or same-named recreation in between is rejected with 409 Conflict.
+		delOpts := kube.UIDDeleteOptions(live.GetUID(), "")
+		if rv := live.GetResourceVersion(); rv != "" {
+			delOpts.Preconditions.ResourceVersion = &rv
+		}
 		executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
 			CS:     g.cs,
-			Obj:    svc,
+			Obj:    live,
 			Action: "delete-orphan-apiservice",
 			Now:    g.now.Now(),
 		}, func(ctx context.Context) error {
 			return g.dyn.Resource(apiServiceGVR).
-				Delete(ctx, svc.GetName(), kube.UIDDeleteOptions(uid, ""))
+				Delete(ctx, svc.GetName(), delOpts)
 		})
 		if err != nil {
 			if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {

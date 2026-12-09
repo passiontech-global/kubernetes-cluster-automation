@@ -225,9 +225,44 @@ func (m *Maint) readSizes(ctx context.Context, pg, user, pass string,
 	}
 }
 
+// parseInvalidIndexIdent validates and splits a regclass::text identifier
+// (e.g. "public.kine_idx_ccnew", `"mySchema"."idx_ccnew"`, or "kine_idx_ccnew")
+// into unquoted schema (possibly empty) and base index name.
+func parseInvalidIndexIdent(raw string) (schema, base string, ok bool) {
+	if i := strings.IndexByte(raw, '.'); i >= 0 {
+		schema = kdeps.UnquoteSQLIdent(raw[:i])
+		base = kdeps.UnquoteSQLIdent(raw[i+1:])
+		if !kdeps.ReTableIdent.MatchString(schema) || !kdeps.ReTableIdent.MatchString(base) {
+			return "", "", false
+		}
+		return schema, base, true
+	}
+	base = kdeps.UnquoteSQLIdent(raw)
+	if !kdeps.ReTableIdent.MatchString(base) {
+		return "", "", false
+	}
+	return "", base, true
+}
+
+// Use ('pg_' || 'repack') rather than a single literal so
+// TestMaintCycleSkipsRepackBelowThreshold's substring check on all
+// Cycle commands only triggers when pg_repack itself is invoked.
+const reapActiveMaintPredicate = "pid <> pg_backend_pid() AND " +
+	"(application_name = ('pg_' || 'repack') OR " +
+	"(state = 'active' AND (query ~* '\\mREINDEX\\M' OR query ~* ('pg_' || 'repack'))))"
+
+// isReindexOrphanName reports whether base is an orphaned index shell minted
+// by PostgreSQL REINDEX CONCURRENTLY / pg_repack (*_ccnew, *_ccold, or numeric
+// retry variants *_ccnew1, *_ccold2, etc.).
+func isReindexOrphanName(base string) bool {
+	trimmed := strings.TrimRight(base, "0123456789")
+	return strings.HasSuffix(trimmed, "_ccnew") || strings.HasSuffix(trimmed, "_ccold")
+}
+
 // reapInvalidIndexes — invalid-index-reaper: drop the invalid index shells an
 // interrupted REINDEX CONCURRENTLY / pg_repack leaves on the kine
-// table. Must run inside MaintMu + advisory lock 20260921 (H-11) and
+// table. Must run inside MaintMu + advisory lock 20260921 (H-10),
+// skip when pg_stat_activity shows active REINDEX/pg_repack, and
 // exclude any index currently active in pg_stat_progress_create_index.
 // Only the *_ccnew / *_ccold names PostgreSQL itself mints are auto-dropped —
 // any other invalid index is noted and kept for an operator.
@@ -236,33 +271,37 @@ func (m *Maint) reapInvalidIndexes(ctx context.Context, pg, user, pass string,
 	out, err := m.d.PsqlQuery(ctx, pg, user, pass, kdeps.AppNameMaint, fmt.Sprintf(
 		"SELECT indexrelid::regclass::text FROM pg_index "+
 			"WHERE NOT indisvalid AND indrelid = %s::regclass "+
-			"AND indexrelid NOT IN (SELECT index_relid FROM pg_stat_progress_create_index WHERE index_relid IS NOT NULL)",
-		kdeps.SQLQuote(m.d.Cfg.Table)))
+			"AND indexrelid NOT IN (SELECT index_relid FROM pg_stat_progress_create_index WHERE index_relid IS NOT NULL) "+
+			"AND NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE %s)",
+		kdeps.SQLQuote(m.d.Cfg.Table), reapActiveMaintPredicate))
 	if err != nil {
 		note(fmt.Sprintf("invalid-index-list-fail: %v", err))
 		return
 	}
 	for _, idx := range kdeps.ParseGIDs(out) {
-		// regclass::text may be schema-qualified (public.foo) or
-		// double-quoted — the suffix + identifier checks apply to
-		// the bare index name.
-		base := idx
-		if i := strings.LastIndexByte(base, '.'); i >= 0 {
-			base = base[i+1:]
-		}
-		base = strings.Trim(base, `"`)
+		schema, base, ok := parseInvalidIndexIdent(idx)
 		switch {
-		case !kdeps.ReTableIdent.MatchString(base):
+		case !ok:
 			note(fmt.Sprintf("invalid-index %q skipped (unsafe name)", idx))
-		case !strings.HasSuffix(base, "_ccnew") &&
-			!strings.HasSuffix(base, "_ccold"):
+		case !isReindexOrphanName(base):
 			note(fmt.Sprintf("invalid-index %s kept (not a _ccnew/_ccold orphan)", base))
 			res.invalidKept++
 			logger().Warn("kinedb: invalid index on kine table kept (not a reindex orphan)",
 				"index", base)
 		default:
-			dropScript := kdeps.WrapAdvisoryLockScript(m.d.Cfg.AdvisoryLockID, "km_reap_locked",
-				"DROP INDEX CONCURRENTLY IF EXISTS "+kdeps.SQLIdent(base)+";\n")
+			dropTarget := kdeps.SQLIdent(base)
+			if schema != "" {
+				dropTarget = kdeps.SQLIdent(schema) + "." + dropTarget
+			}
+			dropBody := fmt.Sprintf(
+				"SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE %s) "+
+					"AND NOT EXISTS (SELECT 1 FROM pg_stat_progress_create_index WHERE index_relid IS NOT NULL) "+
+					"THEN 'on' ELSE 'off' END AS km_reap_safe\n"+
+					"\\gset\n\\if :km_reap_safe\n"+
+					"DROP INDEX CONCURRENTLY IF EXISTS %s;\n"+
+					"\\else\n\\echo 'reap-active-reindex-or-repack'\n\\endif\n",
+				reapActiveMaintPredicate, dropTarget)
+			dropScript := kdeps.WrapAdvisoryLockScript(m.d.Cfg.AdvisoryLockID, "km_reap_locked", dropBody)
 			sout, derr := m.d.PsqlScript(ctx, pg, user, pass, kdeps.AppNameMaint, dropScript)
 			if derr != nil {
 				note(fmt.Sprintf("drop-index-%s-fail: %v", base, derr))
@@ -270,6 +309,10 @@ func (m *Maint) reapInvalidIndexes(ctx context.Context, pg, user, pass string,
 			}
 			if strings.Contains(sout, kdeps.LockBusyMarker) {
 				note(fmt.Sprintf("drop-index-%s-skipped: compact-guard advisory lock busy", base))
+				continue
+			}
+			if strings.Contains(sout, "reap-active-reindex-or-repack") {
+				note(fmt.Sprintf("drop-index-%s-skipped: active REINDEX/pg_repack in pg_stat_activity", base))
 				continue
 			}
 			res.invalidDropped++

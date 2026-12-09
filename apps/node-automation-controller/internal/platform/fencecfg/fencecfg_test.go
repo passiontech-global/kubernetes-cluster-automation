@@ -452,3 +452,99 @@ func TestProbeErrorClassificationAndPowerUnknownHandling(t *testing.T) {
 		t.Fatalf("ProbeNodePower(PowerUnknown, nil) = (%+v, %v), want ErrPowerUnknown", res, err)
 	}
 }
+
+func TestH1ParseTemplateNodeParametersExplicitAllowlist(t *testing.T) {
+	t.Parallel()
+
+	// Non-plug nodeparameters (--delay, --action, --ipport, --username) must NEVER
+	// populate NodePlugMap or mask ErrMissingNodeMapping.
+	nonPlugObj := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "fence-agents-remediation.medik8s.io/v1alpha1",
+			"kind":       "FenceAgentsRemediationTemplate",
+			"metadata":   map[string]any{"namespace": "medik8s", "name": "nonplug"},
+			"spec": map[string]any{
+				"template": map[string]any{
+					"spec": map[string]any{
+						"agent": "fence_contabo",
+						"nodeparameters": map[string]any{
+							"--plug":     map[string]any{"w-mapped": "101"},
+							"--delay":    map[string]any{"w-unmapped": "5"},
+							"--action":   map[string]any{"w-unmapped": "off"},
+							"--ipport":   map[string]any{"w-unmapped": "443"},
+							"--username": map[string]any{"w-unmapped": "admin"},
+						},
+					},
+				},
+			},
+		},
+	}
+	tmpl := ParseTemplate(nonPlugObj)
+	if plug, ok := tmpl.PlugForNode("w-unmapped"); ok || plug != "" {
+		t.Fatalf("non-plug nodeparameters polluted NodePlugMap[w-unmapped] = %q", plug)
+	}
+	if _, err := MatchNode([]Template{tmpl}, makeNode("w-unmapped", nil)); !errors.Is(err, ErrMissingNodeMapping) {
+		t.Fatalf("MatchNode(w-unmapped) err = %v, want ErrMissingNodeMapping", err)
+	}
+	if m, err := MatchNode([]Template{tmpl}, makeNode("w-mapped", nil)); err != nil || m.Plug != "101" {
+		t.Fatalf("MatchNode(w-mapped) = (%+v, %v), want plug=101", m, err)
+	}
+
+	// All allowlisted plug/address keys resolve in deterministic priority order.
+	allowObj := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "fence-agents-remediation.medik8s.io/v1alpha1",
+			"kind":       "FenceAgentsRemediationTemplate",
+			"metadata":   map[string]any{"namespace": "medik8s", "name": "allow"},
+			"spec": map[string]any{
+				"template": map[string]any{
+					"spec": map[string]any{
+						"agent": "fence_virtualizor",
+						"nodeparameters": map[string]any{
+							"--plug":        map[string]any{"n-plug": "p1"},
+							"plug":          map[string]any{"n-plug2": "p2"},
+							"-n":            map[string]any{"n-short": "p3"},
+							"--port":        map[string]any{"n-port": "p4"},
+							"port":          map[string]any{"n-port2": "p5"},
+							"--ipaddr":      map[string]any{"n-ipaddr": "10.0.1.1"},
+							"ipaddr":        map[string]any{"n-ipaddr2": "10.0.1.2"},
+							"-a":            map[string]any{"n-shorta": "10.0.1.3"},
+							"--ip":          map[string]any{"n-ip": "10.0.0.1"},
+							"ip":            map[string]any{"n-ip2": "10.0.0.2"},
+							"--instance-id": map[string]any{"n-inst": "inst-1"},
+							"instance-id":   map[string]any{"n-inst2": "inst-2"},
+							"instance_id":   map[string]any{"n-inst3": "inst-3"},
+							"--vps-id":      map[string]any{"n-vps": "vps-9", "n-plug": "shadowed"},
+							"vps-id":        map[string]any{"n-vps2": "vps-10"},
+							"vps_id":        map[string]any{"n-vps3": "vps-11"},
+						},
+					},
+				},
+			},
+		},
+	}
+	allowTmpl := ParseTemplate(allowObj)
+	want := map[string]string{
+		"n-plug":    "p1",
+		"n-plug2":   "p2",
+		"n-short":   "p3",
+		"n-port":    "p4",
+		"n-port2":   "p5",
+		"n-ipaddr":  "10.0.1.1",
+		"n-ipaddr2": "10.0.1.2",
+		"n-shorta":  "10.0.1.3",
+		"n-ip":      "10.0.0.1",
+		"n-ip2":     "10.0.0.2",
+		"n-inst":    "inst-1",
+		"n-inst2":   "inst-2",
+		"n-inst3":   "inst-3",
+		"n-vps":     "vps-9",
+		"n-vps2":    "vps-10",
+		"n-vps3":    "vps-11",
+	}
+	for nodeName, wantPlug := range want {
+		if gotPlug, ok := allowTmpl.PlugForNode(nodeName); !ok || gotPlug != wantPlug {
+			t.Fatalf("PlugForNode(%s) = (%q, %v), want (%q, true)", nodeName, gotPlug, ok, wantPlug)
+		}
+	}
+}

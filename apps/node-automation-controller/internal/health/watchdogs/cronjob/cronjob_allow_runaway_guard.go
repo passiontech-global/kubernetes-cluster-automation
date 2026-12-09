@@ -173,7 +173,7 @@ targetLoop:
 
 		cjKey := cj.Namespace + "/" + cj.Name
 		healKey := probefw.SelfHealKey(CheckNameCronJobAllowRunawayGuard, cjKey)
-		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: healKey, Cooldown: cjAllowHealCooldown, Now: now})
+		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Obj: cj, Heals: &p.Heals, Key: healKey, Cooldown: cjAllowHealCooldown, Now: now})
 		switch {
 		case unverifiable:
 			p.IncError(ctx)

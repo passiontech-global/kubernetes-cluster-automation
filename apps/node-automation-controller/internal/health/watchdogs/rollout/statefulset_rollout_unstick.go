@@ -315,13 +315,17 @@ func (p *stsRolloutUnstickCheck) maybeHealPod(ctx context.Context,
 	deps := sc.Deps
 	log := sc.Log
 	now := sc.Now
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameStatefulSetRolloutUnstick)
+	if deps.Policy != nil {
+		ctx = heal.WithPolicy(ctx, deps.Policy)
+	}
 	stsKey := sts.Namespace + "/" + sts.Name
 	if healed[stsKey] {
 		return // one delete per set per sweep — the 30m cooldown
 		// enforces the same bound across sweeps.
 	}
 	healKey := probefw.SelfHealKey(CheckNameStatefulSetRolloutUnstick, stsKey)
-	proceed, unverifiable := deps.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Heals: &deps.Heals, Key: healKey, Cooldown: stsUnstickHealCooldown, Now: now})
+	proceed, unverifiable := deps.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Obj: sts, Heals: &deps.Heals, Key: healKey, Cooldown: stsUnstickHealCooldown, Now: now})
 	switch {
 	case unverifiable:
 		// Tolerated sub-failure: the sweep continues and the run

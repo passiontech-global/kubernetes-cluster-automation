@@ -11,14 +11,16 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 )
 
-// probeVerdict is one backend's probe-round outcome — the two
-// counters Cycle's phases consume: stale marks a wedged/dead
-// backend (drain candidate), fresh marks a usable one (fence
-// budget). Both false = inconclusive — the cycle counts the
-// backend neither way.
+// probeVerdict is one backend's probe-round outcome — the counters
+// Cycle's phases consume: stale marks a wedged/dead backend (drain
+// candidate), fresh marks a usable one (fence budget), and probeErr
+// marks a probe-side fault (401/403/TLS/request-build) so syncVIP can
+// distinguish "all fallbacks are truly wedged" from "our probe cannot
+// verify them right now".
 type probeVerdict struct {
-	stale bool
-	fresh bool
+	stale    bool
+	fresh    bool
+	probeErr bool
 }
 
 type backendProbeOutcome struct {
@@ -30,16 +32,17 @@ type backendProbeOutcome struct {
 // parallel (preserving sequential cache-before-live order inside each backend)
 // and returns the cycle's aggregate in deterministic backend order: the total
 // fresh count, primaryFresh (strictly discovered non-VIP backends that are
-// fresh), the stale set, the status snapshot every later phase reads, the VIP
-// entries held out of probing, and aborted — true when ctx died mid-loop (the
-// caller returns early, same as the old inline ctx.Err() check).
+// fresh), probeErrPrimary (discovered non-VIP backends failing probe-side),
+// the stale set, the status snapshot every later phase reads, and aborted —
+// true when ctx died mid-loop (the caller returns early, same as the old inline
+// ctx.Err() check).
 func (p *Prober) probeBackends(ctx context.Context, backends []backend,
-	wdir string, svnameByAddr map[string]string) (fresh, primaryFresh int,
+	wdir string, svnameByAddr map[string]string) (fresh, primaryFresh, probeErrPrimary int,
 	stale map[string]bool, statusByName map[string]backend,
 	aborted bool) {
 
 	if ctx.Err() != nil {
-		return 0, 0, nil, nil, true
+		return 0, 0, 0, nil, nil, true
 	}
 	stale = map[string]bool{}
 	statusByName = make(map[string]backend, len(backends))
@@ -88,7 +91,7 @@ func (p *Prober) probeBackends(ctx context.Context, backends []backend,
 		wg.Wait()
 	}
 	if ctx.Err() != nil {
-		return 0, 0, nil, nil, true
+		return 0, 0, 0, nil, nil, true
 	}
 
 	for _, idx := range probeIdxs {
@@ -104,8 +107,11 @@ func (p *Prober) probeBackends(ctx context.Context, backends []backend,
 				primaryFresh++
 			}
 		}
+		if res.verdict.probeErr && res.updated.discovered && !res.updated.vip() && !states[idx].drained {
+			probeErrPrimary++
+		}
 	}
-	return fresh, primaryFresh, stale, statusByName, false
+	return fresh, primaryFresh, probeErrPrimary, stale, statusByName, false
 }
 
 // probeOne runs one backend's probe round: TCP preflight, the
@@ -168,6 +174,7 @@ func (p *Prober) probeOne(ctx context.Context, b *backend,
 			// (incident: a stale guard token 401ing for ~12h
 			// masqueraded as a dead apiserver while HAProxy and
 			// kubectl saw the backend healthy).
+			v.probeErr = true
 			key := string(fcC) + "|" + string(fcN)
 			if st.probeErr != key {
 				st.probeErr = key

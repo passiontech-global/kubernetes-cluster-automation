@@ -170,20 +170,59 @@ type strandedHeal struct {
 
 // localPVNodeNames extracts the hostnames a PV's required
 // nodeAffinity pins it to — the local volume can only ever exist on
-// those nodes.
+// those nodes. Within a single NodeSelectorTerm, multiple hostname In
+// MatchExpressions are ANDed (intersected); across NodeSelectorTerms,
+// candidate hostnames are ORed (unioned). If any NodeSelectorTerm lacks
+// a hostname In constraint (e.g., zone-only affinity), we cannot safely
+// enumerate all candidate nodes by hostname, so return nil (fail closed).
 func localPVNodeNames(pv *corev1.PersistentVolume) []string {
 	na := pv.Spec.NodeAffinity
-	if na == nil || na.Required == nil {
+	if na == nil || na.Required == nil || len(na.Required.NodeSelectorTerms) == 0 {
 		return nil
 	}
 	var out []string
+	seen := map[string]bool{}
 	for _, term := range na.Required.NodeSelectorTerms {
+		termPinned := false
+		var termOrder []string
+		var termNodes map[string]bool
 		for _, expr := range term.MatchExpressions {
 			if expr.Key != corev1.LabelHostname ||
-				expr.Operator != corev1.NodeSelectorOpIn {
+				expr.Operator != corev1.NodeSelectorOpIn ||
+				len(expr.Values) == 0 {
 				continue
 			}
-			out = append(out, expr.Values...)
+			exprSet := make(map[string]bool, len(expr.Values))
+			for _, v := range expr.Values {
+				exprSet[v] = true
+			}
+			if !termPinned {
+				termPinned = true
+				termNodes = exprSet
+				termOrder = make([]string, 0, len(expr.Values))
+				seenOrder := make(map[string]bool, len(expr.Values))
+				for _, v := range expr.Values {
+					if !seenOrder[v] {
+						seenOrder[v] = true
+						termOrder = append(termOrder, v)
+					}
+				}
+			} else {
+				for n := range termNodes {
+					if !exprSet[n] {
+						delete(termNodes, n)
+					}
+				}
+			}
+		}
+		if !termPinned {
+			return nil
+		}
+		for _, v := range termOrder {
+			if termNodes[v] && !seen[v] {
+				seen[v] = true
+				out = append(out, v)
+			}
 		}
 	}
 	return out
@@ -240,12 +279,15 @@ func localPVIsLocalOrHostpath(pv *corev1.PersistentVolume, pvc *corev1.Persisten
 // container on the new node) or anything explicitly annotated
 // passiontech.dev/ephemeral-localpv on the pod or the PVC.
 func ephemeralLocalPV(pod *corev1.Pod, pvc *corev1.PersistentVolumeClaim) bool {
+	if pod == nil {
+		return false
+	}
 	if pod.Namespace == concourseWorkerNS &&
 		strings.HasPrefix(pod.Name, concourseWorkerPodPrefix) {
 		return true
 	}
 	return pod.Annotations[localPVEphemeralAnno] == "true" ||
-		pvc.Annotations[localPVEphemeralAnno] == "true"
+		(pvc != nil && pvc.Annotations[localPVEphemeralAnno] == "true")
 }
 
 // checkLocalPVStrandedPods covers the two local-PV failure shapes
@@ -424,11 +466,26 @@ func scanStrandedPods(snap *localPVSnapshot, now time.Time,
 				pvc.Spec.VolumeName != "" {
 				if pv := snap.pvsByName[pvc.Spec.VolumeName]; pv != nil {
 					nodeNames := localPVNodeNames(pv)
+					if len(nodeNames) == 0 {
+						continue
+					}
 					hasHealthyNode := false
+					allConfirmedDead := true
+					firstDeadNode := ""
+					firstDeadReason := ""
 					for _, node := range nodeNames {
-						if strandedNodeReason(snap.nodesByName, node) == "" {
+						reason := strandedNodeReason(snap.nodesByName, node)
+						if reason == "" {
 							hasHealthyNode = true
+							allConfirmedDead = false
 							break
+						}
+						if reason != strandedReasonMissingNode &&
+							reason != strandedReasonOutOfService {
+							allConfirmedDead = false
+						} else if firstDeadNode == "" {
+							firstDeadNode = node
+							firstDeadReason = reason
 						}
 					}
 					if hasHealthyNode {
@@ -446,30 +503,31 @@ func scanStrandedPods(snap *localPVSnapshot, now time.Time,
 							[]string{pod.Namespace, pod.Name, pvc.Name,
 								node, reason}, key)
 						// stateful-split-brain — a NON-ephemeral workload
-						// stranded on a confirmed-dead node is
+						// whose candidate nodes are ALL confirmed-dead is
 						// the data-loss class the ephemeral heal
-						// deliberately never touches; the
-						// dedicated gauge names the dead node so
-						// the alert routes to the site.
-						if (reason == strandedReasonMissingNode ||
-							reason == strandedReasonOutOfService) &&
+						// deliberately never touches; the dedicated gauge
+						// names the dead node so the alert routes to the site.
+						if allConfirmedDead &&
+							(reason == strandedReasonMissingNode ||
+								reason == strandedReasonOutOfService) &&
 							!ephemeralLocalPV(pod, pvc) {
 							skey := pod.Namespace + "/" + pod.Name + "/" + node
 							statefulRep.Flag(localPVStrandedStatefulPodGauge,
 								skey, []string{pod.Namespace, pod.Name, node})
 							stranded.Find("stateful:" + skey + "(" + reason + ")")
 						}
-						// Confirmed-gone nodes only: NotReady/
-						// cordoned can come back — a missing or
-						// fenced (out-of-service) node cannot.
-						if isLocalPV &&
-							ephemeralLocalPV(pod, pvc) &&
-							(reason == strandedReasonMissingNode ||
-								reason == strandedReasonOutOfService) &&
-							age >= localPVEphemeralHealMinAge {
-							heals = append(heals, strandedHeal{
-								pod: pod, pvc: pvc, node: node, reason: reason})
-						}
+					}
+					// Confirmed-gone nodes only: trigger only when ALL
+					// candidate nodes across NodeSelectorTerms are dead
+					// (missing or out-of-service), never when any sibling
+					// candidate is merely NotReady/cordoned or live.
+					if allConfirmedDead &&
+						firstDeadNode != "" &&
+						isLocalPV &&
+						ephemeralLocalPV(pod, pvc) &&
+						age >= localPVEphemeralHealMinAge {
+						heals = append(heals, strandedHeal{
+							pod: pod, pvc: pvc, node: firstDeadNode, reason: firstDeadReason})
 					}
 				}
 			}

@@ -261,7 +261,7 @@ func TestMaintReapsInvalidIndexes(t *testing.T) {
 	}
 	j := fr.Joined()
 	for _, want := range []string{
-		`DROP INDEX CONCURRENTLY IF EXISTS "kine_name_prev_revision_uindex_ccnew"`,
+		`DROP INDEX CONCURRENTLY IF EXISTS "public"."kine_name_prev_revision_uindex_ccnew"`,
 		`DROP INDEX CONCURRENTLY IF EXISTS "kine_id_idx_ccold"`,
 	} {
 		if !strings.Contains(j, want) {
@@ -1160,6 +1160,60 @@ func TestMaintReaperExcludesInProgressAndLocks(t *testing.T) {
 	if !strings.Contains(j, "pg_try_advisory_lock(20260921)") || !strings.Contains(j, `DROP INDEX CONCURRENTLY IF EXISTS "kine_name_idx_ccnew"`) {
 		t.Fatalf("invalid index drop must hold advisory lock 20260921:\n%s", j)
 	}
+}
+
+// H-10: reapInvalidIndexes preserves schema-qualified quoting on DROP INDEX
+// CONCURRENTLY and skips when pg_stat_activity shows active REINDEX/pg_repack.
+func TestMaintReaperPreservesSchemaAndSkipsActiveReindex(t *testing.T) {
+	t.Run("preserves_schema_qualified_quoting", func(t *testing.T) {
+		k, fr, _ := fixture(t, []testutil.ExecRule{
+			{Substr: "inspect", Out: "true"},
+			{Substr: "indisvalid", Out: "custom_schema.kine_idx_ccnew\n\"quoted_schema\".\"kine_idx_ccold\"\npublic.kine_idx_ccnew1\n"},
+			{Substr: "DROP INDEX CONCURRENTLY", Out: "DROP INDEX\n"},
+			{Substr: "REINDEX TABLE CONCURRENTLY", Out: "REINDEX\n"},
+			{Substr: "pg_indexes_size", Out: "100000000|4857600|10|90\n"},
+		})
+		res := k.Cycle(context.Background())
+		if res.invalidDropped != 3 {
+			t.Fatalf("invalidDropped=%d want 3, notes=%v", res.invalidDropped, res.notes)
+		}
+		j := fr.Joined()
+		for _, want := range []string{
+			`DROP INDEX CONCURRENTLY IF EXISTS "custom_schema"."kine_idx_ccnew"`,
+			`DROP INDEX CONCURRENTLY IF EXISTS "quoted_schema"."kine_idx_ccold"`,
+			`DROP INDEX CONCURRENTLY IF EXISTS "public"."kine_idx_ccnew1"`,
+			"pg_stat_activity",
+		} {
+			if !strings.Contains(j, want) {
+				t.Fatalf("missing %q in commands:\n%s", want, j)
+			}
+		}
+		// S-5: locked dropBody itself must check pg_stat_progress_create_index inside
+		// the advisory-locked script, not only in the outer list query.
+		for _, argv := range fr.Cmds() {
+			cmd := strings.Join(argv, " ")
+			if strings.Contains(cmd, "DROP INDEX CONCURRENTLY") && !strings.Contains(cmd, "pg_stat_progress_create_index") {
+				t.Fatalf("advisory-locked dropBody omitted pg_stat_progress_create_index check:\n%s", cmd)
+			}
+		}
+	})
+
+	t.Run("skips_when_active_reindex_or_repack_in_pg_stat_activity", func(t *testing.T) {
+		k, _, _ := fixture(t, []testutil.ExecRule{
+			{Substr: "inspect", Out: "true"},
+			{Substr: "indisvalid", Out: "public.kine_idx_ccnew\n"},
+			{Substr: "DROP INDEX CONCURRENTLY", Out: "reap-active-reindex-or-repack\n"},
+			{Substr: "REINDEX TABLE CONCURRENTLY", Out: "REINDEX\n"},
+			{Substr: "pg_indexes_size", Out: "100000000|4857600|10|90\n"},
+		})
+		res := k.Cycle(context.Background())
+		if res.invalidDropped != 0 {
+			t.Fatalf("invalidDropped=%d want 0 when active REINDEX/pg_repack", res.invalidDropped)
+		}
+		if !containsNote(res.notes, "drop-index-kine_idx_ccnew-skipped: active REINDEX/pg_repack in pg_stat_activity") {
+			t.Fatalf("missing active REINDEX/pg_repack skip note: %v", res.notes)
+		}
+	})
 }
 
 // L-03: CREATE EXTENSION IF NOT EXISTS pg_repack uses PsqlQueryEnv so

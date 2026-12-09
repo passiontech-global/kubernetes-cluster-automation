@@ -279,11 +279,13 @@ func TestEtcdGuardSizeTriggers(t *testing.T) {
 	}
 	// Wave-3 #8: alarm list always runs BEFORE compact/defrag even when
 	// dbSize >= DBSizeLimit so CORRUPT alarms can block destructive
-	// remediation. Expected calls: endpoint status, alarm list, snapshot save, snapshot status.
-	if len(g.ctlCalls) != 4 ||
+	// remediation. H-07 also probes member list to detect HA clusters.
+	// Expected calls: endpoint status, alarm list, member list, snapshot save, snapshot status.
+	if len(g.ctlCalls) != 5 ||
 		!strings.Contains(strings.Join(g.ctlCalls[0], " "), "endpoint status") ||
-		!strings.Contains(strings.Join(g.ctlCalls[1], " "), "alarm list") {
-		t.Fatalf("etcdctl calls=%v want status + alarm list + snapshot save/status", g.ctlCalls)
+		!strings.Contains(strings.Join(g.ctlCalls[1], " "), "alarm list") ||
+		!strings.Contains(strings.Join(g.ctlCalls[2], " "), "member list") {
+		t.Fatalf("etcdctl calls=%v want status + alarm list + member list + snapshot save/status", g.ctlCalls)
 	}
 }
 
@@ -519,6 +521,8 @@ func TestEtcdGuardPreMaintSnapshot(t *testing.T) {
 			return []byte(g.status), nil
 		case strings.Contains(j, "alarm list"):
 			return []byte(""), nil // conclusive: no CORRUPT, no NOSPACE
+		case strings.Contains(j, "member list"):
+			return []byte(`{"members":[{"ID":1,"name":"m0","clientURLs":["https://127.0.0.1:2379"],"isLearner":false}]}`), nil
 		case strings.Contains(j, "snapshot save"):
 			// The real seam lands a file at the argv path — mirror it
 			// so the verify sees a non-empty artifact.
@@ -580,6 +584,8 @@ func TestEtcdGuardSnapshotInvalidAbortsRescue(t *testing.T) {
 			return []byte(g.status), nil
 		case strings.Contains(j, "alarm list"):
 			return []byte(""), nil // conclusive: no CORRUPT, no NOSPACE
+		case strings.Contains(j, "member list"):
+			return []byte(`{"members":[{"ID":1,"name":"m0","clientURLs":["https://127.0.0.1:2379"],"isLearner":false}]}`), nil
 		case strings.Contains(j, "snapshot save"):
 			// Save "succeeds" but lands a zero-byte artifact — the
 			// verify must fail and the destructive half must NOT run.
@@ -1008,7 +1014,7 @@ func TestEtcdGuardSnapshotDirUncreatableAborts(t *testing.T) {
 	e.H.Cfg.EtcdctlFn = g.ctl
 	e.H.Cfg.EtcdMetricsFn = func(context.Context, string) (string, error) { return "", nil }
 	e.H.Cycle(context.Background())
-	if len(g.ctlCalls) != 2 { // endpoint status + alarm list before snapshot dir abort
+	if len(g.ctlCalls) != 3 { // endpoint status + alarm list + member list before snapshot dir abort
 		t.Fatalf("etcdctl ran past the failed snapshot dir: %v", g.ctlCalls)
 	}
 	if g.purges != 0 || len(g.rescues) != 0 {
@@ -1067,6 +1073,8 @@ func TestEtcdGuardSnapshotSaveFailAborts(t *testing.T) {
 			return []byte(g.status), nil
 		case strings.Contains(j, "alarm list"):
 			return []byte(""), nil // conclusive: no CORRUPT, no NOSPACE
+		case strings.Contains(j, "member list"):
+			return []byte(`{"members":[{"ID":1,"name":"m0","clientURLs":["https://127.0.0.1:2379"],"isLearner":false}]}`), nil
 		case strings.Contains(j, "snapshot save"):
 			return nil, errors.New("save boom")
 		}
@@ -1101,6 +1109,8 @@ func TestEtcdGuardSnapshotVerifyAfterSaveFailAborts(t *testing.T) {
 			return []byte(g.status), nil
 		case strings.Contains(j, "alarm list"):
 			return []byte(""), nil // conclusive: no CORRUPT, no NOSPACE
+		case strings.Contains(j, "member list"):
+			return []byte(`{"members":[{"ID":1,"name":"m0","clientURLs":["https://127.0.0.1:2379"],"isLearner":false}]}`), nil
 		case strings.Contains(j, "snapshot save"):
 			// Non-empty this time — the size check must pass so the
 			// snapshot-status verify is what fails.
@@ -1179,6 +1189,8 @@ func TestEtcdGuardSnapshotFallbackVerifyFailAborts(t *testing.T) {
 			return []byte(g.status), nil
 		case strings.Contains(j, "alarm list"):
 			return []byte(""), nil // conclusive: no CORRUPT, no NOSPACE
+		case strings.Contains(j, "member list"):
+			return []byte(`{"members":[{"ID":1,"name":"m0","clientURLs":["https://127.0.0.1:2379"],"isLearner":false}]}`), nil
 		case strings.Contains(j, "snapshot status"):
 			return nil, errors.New("corrupt snapshot")
 		}
@@ -1231,6 +1243,8 @@ func TestEtcdGuardSnapshotHardeningDir0700AndAtomicTmp(t *testing.T) {
 			return []byte(g.status), nil
 		case strings.Contains(j, "alarm list"):
 			return []byte(""), nil
+		case strings.Contains(j, "member list"):
+			return []byte(`{"members":[{"ID":1,"name":"m0","clientURLs":["https://127.0.0.1:2379"],"isLearner":false}]}`), nil
 		case strings.Contains(j, "snapshot save"):
 			saveTarget = args[len(args)-1]
 			// Simulate world-readable umask artifact — savePreMaintSnapshot must Chmod 0600.
@@ -2263,6 +2277,285 @@ func TestEtcdGuardC01NospaceRescuesBeforeRealEvpurge(t *testing.T) {
 	if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(cdeps.CheckEtcd, "ok")); got != 1 {
 		t.Fatalf("cycles{ok} = %v, want 1", got)
 	}
+}
+
+// H-07: proactive dbSize >= DBSizeLimit && !nospace in HA clusters coordinates
+// via kube-system/node-host-agent-etcd-defrag Lease + renew loop + move-leader,
+// falling back to memberID stagger only when Lease acquisition fails.
+func TestEtcdGuardHAProactiveSizeLimitCoordination(t *testing.T) {
+	t.Run("busy_lease_blocks_simultaneous_size_limit_rescue", func(t *testing.T) {
+		e := fixture(t)
+		cs := fake.NewClientset(&coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "node-host-agent-etcd-defrag",
+				Namespace: "kube-system",
+			},
+			Spec: coordinationv1.LeaseSpec{
+				HolderIdentity:       ptr.To("ctrl-3"),
+				LeaseDurationSeconds: ptr.To(int32(300)),
+				AcquireTime:          &metav1.MicroTime{Time: e.Now.Add(-30 * time.Second)},
+				RenewTime:            &metav1.MicroTime{Time: e.Now.Add(-30 * time.Second)},
+			},
+		})
+		g := &etcdGuardFake{
+			status:  haStatusJSON(202, 101, cdeps.DefaultEtcdDBSizeLimit+1, 1<<30),
+			members: ha3MembersJSON,
+			health:  ha3HealthyJSON,
+		}
+		e.wireEtcdGuard(t, g)
+		e.H.Cfg.NodeName = "ctrl-2"
+		e.H.Cfg.KubeClient = cs
+
+		e.H.Cycle(context.Background())
+		if g.purges != 0 || len(g.rescues) != 0 {
+			t.Fatalf("HA size-limit rescue bypassed active Lease: purges=%d rescues=%d", g.purges, len(g.rescues))
+		}
+		if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(cdeps.CheckEtcd, "defrag_lease_busy")); got != 1 {
+			t.Fatalf("cycles{defrag_lease_busy}=%v want 1", got)
+		}
+		if got := e.H.State.Epoch(filepath.Join(e.State, cdeps.FileRateEtcdGuard)); got != 0 {
+			t.Fatalf("FileRateEtcdGuard spent while Lease busy: %d", got)
+		}
+	})
+
+	t.Run("leader_acquires_lease_moves_leader_renews_and_releases_settling", func(t *testing.T) {
+		e := fixture(t)
+		cs := fake.NewClientset()
+		var renewCount atomic.Int32
+		cs.PrependReactor("update", "leases", func(k8stesting.Action) (bool, runtime.Object, error) {
+			renewCount.Add(1)
+			return false, nil, nil
+		})
+		g := &etcdGuardFake{
+			status:  haStatusJSON(101, 101, cdeps.DefaultEtcdDBSizeLimit+1, 1<<30),
+			members: ha3MembersJSON,
+			health:  ha3HealthyJSON,
+		}
+		e.wireEtcdGuard(t, g)
+		e.H.Cfg.NodeName = "ctrl-1"
+		e.H.Cfg.KubeClient = cs
+		e.H.Cfg.EtcdGuard.DefragLeaseRenewInterval = 15 * time.Millisecond
+		e.H.Cfg.EtcdRescueFn = func(_ context.Context, cfg etcdmaint.Config, _ io.Writer) error {
+			time.Sleep(60 * time.Millisecond)
+			g.rescues = append(g.rescues, cfg)
+			return nil
+		}
+
+		e.H.Cycle(context.Background())
+		if g.purges != 1 || len(g.rescues) != 1 || !g.rescues[0].OnlineOnly {
+			t.Fatalf("HA size-limit rescue did not complete: purges=%d rescues=%+v", g.purges, g.rescues)
+		}
+		if renewCount.Load() < 2 {
+			t.Fatalf("expected Lease renewal + release updates, got update count=%d", renewCount.Load())
+		}
+		moved := false
+		for _, call := range g.ctlCalls {
+			if slices.Equal(call, []string{"move-leader", "ca"}) {
+				moved = true
+				break
+			}
+		}
+		if !moved {
+			t.Fatalf("expected move-leader -> ca before leader size-limit rescue; ctlCalls=%v", g.ctlCalls)
+		}
+		lease, err := cs.CoordinationV1().Leases("kube-system").Get(
+			context.Background(), "node-host-agent-etcd-defrag", metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get released lease: %v", err)
+		}
+		if ptr.Deref(lease.Spec.HolderIdentity, "x") != "" ||
+			lease.Annotations["node-host-agent/defrag-state"] != "settling" {
+			t.Fatalf("released lease missing settling state: holder=%q annos=%v",
+				ptr.Deref(lease.Spec.HolderIdentity, ""), lease.Annotations)
+		}
+	})
+
+	t.Run("lease_error_falls_back_to_ha_member_stagger", func(t *testing.T) {
+		const membersSorted = `{"members":[` +
+			`{"ID":10,"name":"ctrl-0","clientURLs":["https://10.0.0.1:2379"],"isLearner":false},` +
+			`{"ID":20,"name":"ctrl-1","clientURLs":["https://10.0.0.2:2379"],"isLearner":false},` +
+			`{"ID":30,"name":"ctrl-2","clientURLs":["https://10.0.0.3:2379"],"isLearner":false}]}`
+		failingCS := fake.NewClientset()
+		failingCS.PrependReactor("*", "leases", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("apiserver unavailable")
+		})
+		e := fixture(t)
+		g := &etcdGuardFake{
+			// Member 30 is slot 2 -> 180s stagger when Lease fails.
+			status:  haStatusJSON(30, 10, cdeps.DefaultEtcdDBSizeLimit+1, 1<<30),
+			members: membersSorted,
+		}
+		e.wireEtcdGuard(t, g)
+		e.H.Cfg.NodeName = "ctrl-2"
+		e.H.Cfg.KubeClient = failingCS
+
+		// T=0: Lease error falls back to stagger (deferred).
+		e.H.Cycle(context.Background())
+		if len(g.rescues) != 0 || g.purges != 0 {
+			t.Fatalf("slot 2 rescued at T=0 despite stagger fallback: purges=%d rescues=%d", g.purges, len(g.rescues))
+		}
+		if !strings.Contains(e.LogLines(), "falling back to HA memberID stagger") {
+			t.Fatalf("missing stagger fallback log:\n%s", e.LogLines())
+		}
+
+		// T=120s: still < 180s, marker must NOT have been wiped across cycles.
+		e.Now = e.Now.Add(120 * time.Second)
+		e.H.Cycle(context.Background())
+		if len(g.rescues) != 0 {
+			t.Fatalf("slot 2 rescued early at T=120s: rescues=%d", len(g.rescues))
+		}
+
+		// T=185s: past 180s stagger -> rescue executes!
+		e.Now = e.Now.Add(65 * time.Second)
+		e.H.Cycle(context.Background())
+		if g.purges != 1 || len(g.rescues) != 1 {
+			t.Fatalf("slot 2 did not rescue after 180s stagger: purges=%d rescues=%d", g.purges, len(g.rescues))
+		}
+	})
+
+	t.Run("member_list_error_fails_closed_on_proactive_size_limit", func(t *testing.T) {
+		e := fixture(t)
+		g := &etcdGuardFake{
+			status:         haStatusJSON(202, 101, cdeps.DefaultEtcdDBSizeLimit+1, 1<<30),
+			failMemberList: true,
+		}
+		e.wireEtcdGuard(t, g)
+		// Seed a pre-existing stagger marker to verify fail-closed does NOT wipe it.
+		firstSeenPath := filepath.Join(e.State, cdeps.FileFirstSeenEtcdNospace)
+		if err := os.WriteFile(firstSeenPath, []byte("1700000000\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		e.H.Cycle(context.Background())
+		if g.purges != 0 || len(g.rescues) != 0 {
+			t.Fatalf("proactive size-limit rescue proceeded despite member list error: purges=%d rescues=%d", g.purges, len(g.rescues))
+		}
+		if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(cdeps.CheckEtcd, "ha_preflight_error")); got != 1 {
+			t.Fatalf("cycles{ha_preflight_error}=%v want 1", got)
+		}
+		if _, err := os.Stat(firstSeenPath); err != nil {
+			t.Fatalf("FileFirstSeenEtcdNospace cleared on member list failure: %v", err)
+		}
+		if got := e.H.State.Epoch(filepath.Join(e.State, cdeps.FileRateEtcdGuard)); got != 0 {
+			t.Fatalf("FileRateEtcdGuard spent on fail-closed preflight error: %d", got)
+		}
+	})
+
+	t.Run("leader_refuses_self_defrag_when_all_peers_confirmed_unhealthy", func(t *testing.T) {
+		e := fixture(t)
+		cs := fake.NewClientset()
+		const allPeersUnhealthy = `[` +
+			`{"endpoint":"https://10.0.0.1:2379","health":true,"took":"1ms"},` +
+			`{"endpoint":"https://10.0.0.2:2379","health":false,"error":"context deadline exceeded"},` +
+			`{"endpoint":"https://10.0.0.3:2379","health":false,"error":"connection refused"}]`
+		g := &etcdGuardFake{
+			status:  haStatusJSON(101, 101, cdeps.DefaultEtcdDBSizeLimit+1, 1<<30),
+			members: ha3MembersJSON,
+			health:  allPeersUnhealthy,
+		}
+		e.wireEtcdGuard(t, g)
+		e.H.Cfg.NodeName = "ctrl-1"
+		e.H.Cfg.KubeClient = cs
+
+		e.H.Cycle(context.Background())
+		if g.purges != 0 || len(g.rescues) != 0 {
+			t.Fatalf("leader defragged itself despite all peers unhealthy: purges=%d rescues=%d", g.purges, len(g.rescues))
+		}
+		for _, call := range g.ctlCalls {
+			if len(call) > 0 && call[0] == "move-leader" {
+				t.Fatalf("unexpected move-leader when all peers unhealthy: %v", g.ctlCalls)
+			}
+		}
+		if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(cdeps.CheckEtcd, "ha_unhealthy")); got != 1 {
+			t.Fatalf("cycles{ha_unhealthy}=%v want 1", got)
+		}
+		if _, err := cs.CoordinationV1().Leases("kube-system").Get(context.Background(), "node-host-agent-etcd-defrag", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("Lease acquired despite refusing leader self-defrag: err=%v", err)
+		}
+	})
+
+	t.Run("snapshot_runs_before_move_leader_and_aborts_cleanly_on_snapshot_failure", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status string
+		}{
+			{
+				name:   "proactive_size_limit_rescue",
+				status: haStatusJSON(101, 101, cdeps.DefaultEtcdDBSizeLimit+1, 1<<30),
+			},
+			{
+				name:   "proactive_frag_defrag",
+				status: haStatusJSON(101, 101, 824<<20, 197<<20),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				e := fixture(t)
+				cs := fake.NewClientset()
+				g := &etcdGuardFake{
+					status:  tc.status,
+					members: ha3MembersJSON,
+					health:  ha3HealthyJSON,
+				}
+				e.wireEtcdGuard(t, g)
+				e.H.Cfg.NodeName = "ctrl-1"
+				e.H.Cfg.KubeClient = cs
+				// Force snapshot save failure.
+				baseCtl := g.ctl
+				e.H.Cfg.EtcdctlFn = func(ctx context.Context, args ...string) ([]byte, error) {
+					if strings.Contains(strings.Join(args, " "), "snapshot save") {
+						g.ctlCalls = append(g.ctlCalls, append([]string{}, args...))
+						return nil, errors.New("disk full")
+					}
+					return baseCtl(ctx, args...)
+				}
+
+				// Run 3 cycles for frag_defrag (2 leader_defer cycles + 1 execution cycle);
+				// proactive size limit executes on cycle 1.
+				cycles := 1
+				if tc.name == "proactive_frag_defrag" {
+					cycles = 3
+				}
+				for range cycles {
+					e.H.Cycle(context.Background())
+				}
+				for _, call := range g.ctlCalls {
+					if len(call) > 0 && call[0] == "move-leader" {
+						t.Fatalf("move-leader ran despite snapshot failure: calls=%v", g.ctlCalls)
+					}
+				}
+				if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(cdeps.CheckEtcd, "snapshot_error")); got != 1 {
+					t.Fatalf("cycles{snapshot_error}=%v want 1", got)
+				}
+
+				// Also verify ordering when snapshot succeeds: snapshot save precedes move-leader.
+				e2 := fixture(t)
+				cs2 := fake.NewClientset()
+				g2 := &etcdGuardFake{
+					status:  tc.status,
+					members: ha3MembersJSON,
+					health:  ha3HealthyJSON,
+				}
+				e2.wireEtcdGuard(t, g2)
+				e2.H.Cfg.NodeName = "ctrl-1"
+				e2.H.Cfg.KubeClient = cs2
+				for range cycles {
+					e2.H.Cycle(context.Background())
+				}
+				snapIdx, moveIdx := -1, -1
+				for i, call := range g2.ctlCalls {
+					if len(call) >= 2 && call[0] == "snapshot" && call[1] == "save" {
+						snapIdx = i
+					}
+					if len(call) >= 1 && call[0] == "move-leader" {
+						moveIdx = i
+					}
+				}
+				if snapIdx < 0 || moveIdx < 0 || snapIdx >= moveIdx {
+					t.Fatalf("expected snapshot save before move-leader: snapIdx=%d moveIdx=%d calls=%v", snapIdx, moveIdx, g2.ctlCalls)
+				}
+			})
+		}
+	})
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

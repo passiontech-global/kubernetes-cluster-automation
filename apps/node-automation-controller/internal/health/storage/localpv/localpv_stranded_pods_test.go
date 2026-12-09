@@ -658,4 +658,109 @@ func TestLocalPVStrandedMultiNodeAffinityAndNonLocalCSIGuards(t *testing.T) {
 	if _, err := cs3.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "pvc-multi-dead", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("ephemeral Local PV with all nodes unavailable must be deleted, err=%v", err)
 	}
+
+	// Case 4 (H6): Multi-node NodeAffinity [dead-a, notready-b] where one sibling is
+	// only NotReady (not confirmed dead) -> must NOT delete ephemeral PVC+pod!
+	notReadyNode := testutil.Node("notready-b", corev1.ConditionFalse, nil)
+	mixedPV := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pv-multi-mixed"},
+		Spec: corev1.PersistentVolumeSpec{
+			PersistentVolumeSource: corev1.PersistentVolumeSource{
+				Local: &corev1.LocalVolumeSource{Path: "/mnt/local-pv"},
+			},
+			NodeAffinity: &corev1.VolumeNodeAffinity{
+				Required: &corev1.NodeSelector{
+					NodeSelectorTerms: []corev1.NodeSelectorTerm{
+						{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{"dead-a"}}}},
+						{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{"notready-b"}}}},
+					},
+				},
+			},
+		},
+	}
+	pvcMixed := testPVC("apps", "pvc-multi-mixed", "pv-multi-mixed", "local-path", corev1.ClaimBound)
+	pvcMixed.Annotations = map[string]string{localPVEphemeralAnno: "true"}
+	podMixed := pendingPodForPVC("apps", "pod-multi-mixed", "pvc-multi-mixed", 20*time.Minute, base)
+	cs4 := fake.NewSimpleClientset(notReadyNode, mixedPV, pvcMixed, podMixed)
+	p4 := probetest.NewDeps(cs4, probetest.OpDyn())
+	p4.Now = func() time.Time { return base }
+	res4 := probetest.Drive(t, t.Context(), p4, NewLocalPVStrandedCheck(p4))
+	if res4.Pass {
+		t.Fatalf("unavailable nodes must still fail stranded check: %+v", res4)
+	}
+	if _, err := cs4.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "pvc-multi-mixed", metav1.GetOptions{}); err != nil {
+		t.Fatalf("H6: ephemeral PVC must NOT be deleted when sibling node is only NotReady: %v", err)
+	}
+	if _, err := cs4.CoreV1().Pods("apps").Get(t.Context(), "pod-multi-mixed", metav1.GetOptions{}); err != nil {
+		t.Fatalf("H6: pod must NOT be deleted when sibling node is only NotReady: %v", err)
+	}
+
+	// Case 5 (H6): Intra-term MatchExpressions are ANDed (intersected), cross-term ORed,
+	// and any term lacking a hostname In constraint fails closed (returns nil).
+	intraTermPV := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pv-intra-and"},
+		Spec: corev1.PersistentVolumeSpec{
+			PersistentVolumeSource: corev1.PersistentVolumeSource{
+				Local: &corev1.LocalVolumeSource{Path: "/mnt/local-pv"},
+			},
+			NodeAffinity: &corev1.VolumeNodeAffinity{
+				Required: &corev1.NodeSelector{
+					NodeSelectorTerms: []corev1.NodeSelectorTerm{
+						{
+							MatchExpressions: []corev1.NodeSelectorRequirement{
+								{Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{"dead-a", "live-b"}},
+								{Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{"dead-a", "dead-c"}},
+							},
+						},
+						{
+							MatchExpressions: []corev1.NodeSelectorRequirement{
+								{Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{"dead-d"}},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	gotNodes := localPVNodeNames(intraTermPV)
+	if len(gotNodes) != 2 || gotNodes[0] != "dead-a" || gotNodes[1] != "dead-d" {
+		t.Fatalf("H6: localPVNodeNames intra-term AND + cross-term OR = %v, want [dead-a dead-d]", gotNodes)
+	}
+
+	// !termPinned fail-closed: Term 1 has hostname In [dead-a], Term 2 has only zone In [zone-a].
+	unpinnedTermPV := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pv-unpinned-term"},
+		Spec: corev1.PersistentVolumeSpec{
+			PersistentVolumeSource: corev1.PersistentVolumeSource{
+				Local: &corev1.LocalVolumeSource{Path: "/mnt/local-pv"},
+			},
+			NodeAffinity: &corev1.VolumeNodeAffinity{
+				Required: &corev1.NodeSelector{
+					NodeSelectorTerms: []corev1.NodeSelectorTerm{
+						{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{"dead-a"}}}},
+						{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"zone-a"}}}},
+					},
+				},
+			},
+		},
+	}
+	if got := localPVNodeNames(unpinnedTermPV); got != nil {
+		t.Fatalf("H6: localPVNodeNames with unpinned zone term = %v, want nil (fail closed)", got)
+	}
+	pvcUnpinned := testPVC("apps", "pvc-unpinned", "pv-unpinned-term", "local-path", corev1.ClaimBound)
+	pvcUnpinned.Annotations = map[string]string{localPVEphemeralAnno: "true"}
+	podUnpinned := pendingPodForPVC("apps", "pod-unpinned", "pvc-unpinned", 20*time.Minute, base)
+	cs5 := fake.NewSimpleClientset(unpinnedTermPV, pvcUnpinned, podUnpinned)
+	p5 := probetest.NewDeps(cs5, probetest.OpDyn())
+	p5.Now = func() time.Time { return base }
+	res5 := probetest.Drive(t, t.Context(), p5, NewLocalPVStrandedCheck(p5))
+	if !res5.Pass {
+		t.Fatalf("H6: unpinned zone term must fail closed without flagging/healing, got %+v", res5)
+	}
+	if _, err := cs5.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "pvc-unpinned", metav1.GetOptions{}); err != nil {
+		t.Fatalf("H6: PVC with unpinned zone term must NOT be deleted: %v", err)
+	}
+	if _, err := cs5.CoreV1().Pods("apps").Get(t.Context(), "pod-unpinned", metav1.GetOptions{}); err != nil {
+		t.Fatalf("H6: pod with unpinned zone term must NOT be deleted: %v", err)
+	}
 }

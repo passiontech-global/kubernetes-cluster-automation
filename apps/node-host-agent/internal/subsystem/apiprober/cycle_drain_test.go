@@ -3,6 +3,7 @@ package apiprober
 import (
 	"context"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -162,6 +163,64 @@ func TestVIPMaintReEnabledWhenControllersHealthy(t *testing.T) {
 
 	if !hasCmd(ha.commands(), "enable server kube_apiserver/api_datahub_lb") {
 		t.Fatalf("no enable for healthy VIP, cmds=%v", ha.commands())
+	}
+}
+
+// H-11: when a direct controller is drained and the VIP is disabled, a
+// probe-side auth/TLS fault (401) drops usablePrimaryFresh to 0. syncVIP MUST
+// hold the VIP's drained state rather than triggering the "least-bad"
+// re-enable back onto the known-wedged controller.
+func TestVIPHeldDrainedOnProbeSideError(t *testing.T) {
+	wedged := newAPIStub(t)
+	healthy := newAPIStub(t)
+	ha := newFakeHAProxy(t,
+		[2]string{"ctrl1", wedged.addr()},
+		[2]string{"ctrl2", healthy.addr()},
+		[2]string{"api_lb", "127.0.0.1:1"},
+	)
+	p := fixture(t, ha, ModeEnforce, nil)
+
+	// Phase 1: ctrl1 wedges (frozen), ctrl2 is fresh -> ctrl1 drained, api_lb disabled.
+	wedged.set(100, 200)
+	healthy.set(50, 50)
+	for range 3 {
+		p.Cycle(context.Background())
+	}
+	if !p.states["ctrl1"].drained || !p.states["api_lb"].drained {
+		t.Fatalf("expected ctrl1 and api_lb drained: ctrl1=%v api_lb=%v",
+			p.states["ctrl1"].drained, p.states["api_lb"].drained)
+	}
+	if got := promtest.ToFloat64(p.enabled.WithLabelValues("api_lb")); got != 0 {
+		t.Fatalf("enabled{api_lb}=%v want 0 after VIP disable", got)
+	}
+
+	// Phase 2: probe-side 401 fault on both controllers -> usablePrimaryFresh == 0,
+	// probeErrPrimary == 2. VIP MUST stay drained (no enable server api_lb).
+	wedged.setStatus(http.StatusUnauthorized, http.StatusUnauthorized)
+	healthy.setStatus(http.StatusUnauthorized, http.StatusUnauthorized)
+	for range 3 {
+		p.Cycle(context.Background())
+	}
+	if hasCmd(ha.commands(), "enable server kube_apiserver/api_lb") {
+		t.Fatalf("VIP re-enabled onto wedged controller during probe-side 401: cmds=%v", ha.commands())
+	}
+	if !p.states["api_lb"].drained {
+		t.Fatal("api_lb drained state cleared during probe-side 401")
+	}
+	if got := promtest.ToFloat64(p.enabled.WithLabelValues("api_lb")); got != 0 {
+		t.Fatalf("enabled{api_lb}=%v want 0 while held on probeErr", got)
+	}
+
+	// Phase 3: probe credential recovers, ctrl2 ALSO returns apiserver 503 ->
+	// probeErrPrimary == 0, usablePrimaryFresh == 0 -> genuine least-bad re-enables VIP.
+	wedged.setStatus(0, 0)
+	healthy.setStatus(http.StatusServiceUnavailable, http.StatusServiceUnavailable)
+	p.Cycle(context.Background())
+	if !hasCmd(ha.commands(), "enable server kube_apiserver/api_lb") {
+		t.Fatalf("genuine least-bad did not re-enable VIP when probeErrPrimary==0: cmds=%v", ha.commands())
+	}
+	if p.states["api_lb"].drained {
+		t.Fatal("api_lb stayed drained on genuine least-bad")
 	}
 }
 
@@ -517,5 +576,44 @@ func TestEnableUpdatesStatusAndEnabledGaugeSameCycle(t *testing.T) {
 	}
 	if got := promtest.ToFloat64(p.enabled.WithLabelValues("hub1")); got != 1 {
 		t.Fatalf("enabled{hub1}=%v want 1 in the same cycle enable succeeded", got)
+	}
+}
+
+func TestVIPReEnablesWhenOnlyDrainedControllerHasProbeErrAndLiveControllerDies(t *testing.T) {
+	// H-11 (S-4): When ctrl1 is already drained and hits a probe-side 401
+	// error while ctrl2 (the only non-drained direct controller) genuinely
+	// returns 503, probeErrPrimary must NOT count already-drained ctrl1 —
+	// syncVIP must perform the genuine least-bad VIP re-enable.
+	ctrl1 := newAPIStub(t)
+	ctrl2 := newAPIStub(t)
+	ha := newFakeHAProxy(t,
+		[2]string{"ctrl1", ctrl1.addr()},
+		[2]string{"ctrl2", ctrl2.addr()},
+		[2]string{"api_lb", "127.0.0.1:1"},
+	)
+	p := fixture(t, ha, ModeEnforce, nil)
+
+	// Phase 1: ctrl1 wedges, ctrl2 healthy -> ctrl1 drained, api_lb disabled.
+	ctrl1.set(100, 200)
+	ctrl2.set(50, 50)
+	for range 3 {
+		p.Cycle(context.Background())
+	}
+	if !p.states["ctrl1"].drained || !p.states["api_lb"].drained {
+		t.Fatalf("expected ctrl1 and api_lb drained: ctrl1=%v api_lb=%v",
+			p.states["ctrl1"].drained, p.states["api_lb"].drained)
+	}
+
+	// Phase 2: already-drained ctrl1 returns 401 (probe-side), while live ctrl2
+	// genuinely fails with 503 (apiserver-side) -> genuine least-bad re-enables VIP.
+	ctrl1.setStatus(http.StatusUnauthorized, http.StatusUnauthorized)
+	ctrl2.setStatus(http.StatusServiceUnavailable, http.StatusServiceUnavailable)
+	p.Cycle(context.Background())
+
+	if !hasCmd(ha.commands(), "enable server kube_apiserver/api_lb") {
+		t.Fatalf("VIP stayed pinned drained despite genuine 503 on only non-drained backend: cmds=%v", ha.commands())
+	}
+	if p.states["api_lb"].drained {
+		t.Fatal("api_lb drained remained true on genuine least-bad")
 	}
 }

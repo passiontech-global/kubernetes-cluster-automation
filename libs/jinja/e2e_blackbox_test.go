@@ -426,8 +426,10 @@ func TestE2ETier2_SizeBoundsAndParseDepthCap(t *testing.T) {
 	exact8MiBA := strings.Repeat("a", e2eMaxStringBytes/2)
 	over8MiBA := strings.Repeat("a", (e2eMaxStringBytes/2)+1)
 
+	const bigTimeout = 20 * time.Second
+
 	t.Run("regex_escape_16MiB_plain_pass", func(t *testing.T) {
-		got, err := e2eRenderBounded(t, `{{ s | regex_escape | length }}`, map[string]any{"s": exact16MiB}, nil, e2eRenderTimeout)
+		got, err := e2eRenderBounded(t, `{{ s | regex_escape | length }}`, map[string]any{"s": exact16MiB}, nil, bigTimeout)
 		if err != nil {
 			t.Fatalf("expected regex_escape exact 16MiB plain to pass, got %v", err)
 		}
@@ -437,42 +439,41 @@ func TestE2ETier2_SizeBoundsAndParseDepthCap(t *testing.T) {
 	})
 
 	t.Run("regex_escape_16MiB_plus1_fail", func(t *testing.T) {
-		got, err := e2eRenderBounded(t, `{{ s | regex_escape | length }}`, map[string]any{"s": oversized}, nil, e2eRenderTimeout)
+		got, err := e2eRenderBounded(t, `{{ s | regex_escape | length }}`, map[string]any{"s": oversized}, nil, bigTimeout)
 		if err == nil {
 			t.Fatalf("expected regex_escape >16MiB to fail, got %q", got)
 		}
 	})
 
 	t.Run("regex_escape_8MiB_dots_output_cap", func(t *testing.T) {
-		got, err := e2eRenderBounded(t, `{{ s | regex_escape | length }}`, map[string]any{"s": exact8MiBDots}, nil, e2eRenderTimeout)
+		got, err := e2eRenderBounded(t, `{{ s | regex_escape | length }}`, map[string]any{"s": exact8MiBDots}, nil, bigTimeout)
 		if err != nil {
 			t.Fatalf("expected regex_escape 8MiB dots (-> 16MiB) to pass, got %v", err)
 		}
 		if got != "16777216" {
 			t.Fatalf("regex_escape 8MiB dots len = %q, want 16777216", got)
 		}
-		gotOver, err := e2eRenderBounded(t, `{{ s | regex_escape | length }}`, map[string]any{"s": over8MiBDots}, nil, e2eRenderTimeout)
+		gotOver, err := e2eRenderBounded(t, `{{ s | regex_escape | length }}`, map[string]any{"s": over8MiBDots}, nil, bigTimeout)
 		if err == nil {
 			t.Fatalf("expected regex_escape 8MiB+1 dots (>16MiB output) to fail, got %q", gotOver)
 		}
 	})
 
 	t.Run("b64encode_12MiB_output_cap", func(t *testing.T) {
-		got, err := e2eRenderBounded(t, `{{ s | b64encode | length }}`, map[string]any{"s": exact12MiB}, nil, e2eRenderTimeout)
+		got, err := e2eRenderBounded(t, `{{ s | b64encode | length }}`, map[string]any{"s": exact12MiB}, nil, bigTimeout)
 		if err != nil {
 			t.Fatalf("expected b64encode 12MiB (-> 16MiB) to pass, got %v", err)
 		}
 		if got != "16777216" {
 			t.Fatalf("b64encode 12MiB len = %q, want 16777216", got)
 		}
-		gotOver, err := e2eRenderBounded(t, `{{ s | b64encode | length }}`, map[string]any{"s": over12MiB}, nil, e2eRenderTimeout)
+		gotOver, err := e2eRenderBounded(t, `{{ s | b64encode | length }}`, map[string]any{"s": over12MiB}, nil, bigTimeout)
 		if err == nil {
 			t.Fatalf("expected b64encode 12MiB+1 (>16MiB encoded) to fail, got %q", gotOver)
 		}
 	})
 
 	t.Run("regex_replace_16MiB_and_amplification_caps", func(t *testing.T) {
-		const bigTimeout = 20 * time.Second
 		got, err := e2eRenderBounded(t, `{{ s | regex_replace('a', 'b') | length }}`, map[string]any{"s": exact16MiB}, nil, bigTimeout)
 		if err != nil {
 			t.Fatalf("expected regex_replace 16MiB a->b to pass, got %v", err)

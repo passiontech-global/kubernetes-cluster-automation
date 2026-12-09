@@ -143,7 +143,14 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 	if !s.leaseHeld() {
 		return
 	}
-	halted, err := s.checkRolloutBreaker(ctx, localSum)
+	ordered := orderTargetsForCanary(targets)
+	certsDir := ""
+	if anyNebulaCertsTarget(ordered) {
+		certsDir = s.cfg.NebulaCertsDir
+	}
+	varsFP := localVarsFingerprint(s.cfg.VarsDir, certsDir)
+
+	halted, err := s.checkRolloutBreaker(ctx, localSum, varsFP)
 	if err != nil {
 		if ctx.Err() != nil || !s.leaseHeld() {
 			return
@@ -155,20 +162,14 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 		return
 	}
 	if halted {
-		s.cfg.Log.Error("hubsync: CRITICAL rollout circuit breaker open — halting convergence until new binary or reset",
-			"sha256", localSum, "lease", s.cfg.LeaseNamespace+"/"+s.cfg.LeaseName)
+		s.cfg.Log.Error("hubsync: CRITICAL rollout circuit breaker open — halting convergence until new binary, vars change, or reset",
+			"sha256", localSum, "vars_fp", varsFP, "lease", s.cfg.LeaseNamespace+"/"+s.cfg.LeaseName)
 		s.cycles.WithLabelValues("all", "rollout_halted").Inc()
 		s.markAllKnownDown()
 		complete = true
 		return
 	}
 
-	ordered := orderTargetsForCanary(targets)
-	certsDir := ""
-	if anyNebulaCertsTarget(ordered) {
-		certsDir = s.cfg.NebulaCertsDir
-	}
-	varsFP := localVarsFingerprint(s.cfg.VarsDir, certsDir)
 	driftPending := s.lastConvergedSum != localSum || s.lastVarsFP != varsFP
 
 	// Converge Canary-1 target first.
@@ -214,7 +215,8 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 			s.targetUp.WithLabelValues(canary.Name).Set(0)
 			failed++
 			if drifted {
-				if berr := s.tripRolloutBreaker(ctx, localSum, cerr.Error()); berr != nil {
+				binaryInvolved := outcome.binaryUpdated || outcome.binaryDrifted
+				if berr := s.tripRolloutBreaker(ctx, localSum, varsFP, cerr.Error(), binaryInvolved); berr != nil {
 					if errors.Is(berr, errCanaryAborted) || ctx.Err() != nil || !s.leaseHeld() {
 						return
 					}
@@ -245,7 +247,8 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 						return
 					}
 					if drifted {
-						if berr := s.tripRolloutBreaker(ctx, localSum, verr.Error()); berr != nil {
+						binaryInvolved := outcome.binaryUpdated || outcome.binaryDrifted
+						if berr := s.tripRolloutBreaker(ctx, localSum, varsFP, verr.Error(), binaryInvolved); berr != nil {
 							if errors.Is(berr, errCanaryAborted) || ctx.Err() != nil || !s.leaseHeld() {
 								return
 							}
@@ -281,7 +284,7 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 		}
 	}
 
-	c2, s2, f2, comp2 := s.convergeVerifiedTail(ctx, ordered[1:], token, ca, localSum, guardOK, interDCSoaked)
+	c2, s2, f2, comp2 := s.convergeVerifiedTail(ctx, ordered[1:], token, ca, localSum, varsFP, guardOK, interDCSoaked)
 	converged += c2
 	skipped += s2
 	failed += f2
@@ -294,7 +297,7 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 }
 
 func (s *Syncer) convergeVerifiedTail(ctx context.Context, targets []Target,
-	token, ca []byte, localSum string, guardOK, interDCSoaked bool) (converged, skipped, failed int, complete bool) {
+	token, ca []byte, localSum, varsFP string, guardOK, interDCSoaked bool) (converged, skipped, failed int, complete bool) {
 	for i, t := range targets {
 		if ctx.Err() != nil {
 			return
@@ -349,7 +352,8 @@ func (s *Syncer) convergeVerifiedTail(ctx context.Context, targets []Target,
 				out.unitUpdated || out.restarted ||
 				out.binaryDrifted || out.varsDrifted || out.certsDrifted || out.unitDrifted
 			if updatedOrDrifted {
-				if berr := s.tripRolloutBreaker(ctx, localSum, cerr.Error()); berr != nil {
+				binaryInvolved := out.binaryUpdated || out.binaryDrifted
+				if berr := s.tripRolloutBreaker(ctx, localSum, varsFP, cerr.Error(), binaryInvolved); berr != nil {
 					if errors.Is(berr, errCanaryAborted) || ctx.Err() != nil || !s.leaseHeld() {
 						return
 					}

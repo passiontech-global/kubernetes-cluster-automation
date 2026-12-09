@@ -105,7 +105,7 @@ func (c *GuardCheck) Run(ctx context.Context) {
 	}
 
 	c.evalQuorumAndMetrics(ctx, st, corrupt, aerr == nil)
-	if !nospace {
+	if !nospace && st.dbSize < c.d.Cfg.EtcdGuard.DBSizeLimit {
 		c.d.State.ClearBudget(cdeps.FileFirstSeenEtcdNospace)
 	}
 	if corrupt {
@@ -157,8 +157,58 @@ func (c *GuardCheck) Run(ctx context.Context) {
 		c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "maint_hold").Inc()
 		return
 	}
-	if nospace && !c.waitNospaceHAStagger(ctx, st) {
-		return
+	var (
+		haLeaseHeld    bool
+		haMoveFollower uint64
+	)
+	if nospace {
+		if !c.waitNospaceHAStagger(ctx, st) {
+			return
+		}
+	} else {
+		// H-07: In HA clusters, serialize proactive dbSize >= DBSizeLimit
+		// rescues through the kube-system/node-host-agent-etcd-defrag Lease
+		// (+ renew loop + move-leader) so all 3 controllers never defrag
+		// simultaneously and drop Raft quorum. Fall back to memberID stagger
+		// only when Lease acquisition fails (e.g. degraded apiserver).
+		members, merr := c.etcdMembers(ctx)
+		if merr != nil || len(members) == 0 {
+			c.d.State.AppendLogWarn(fmt.Sprintf(
+				"etcdguard: member list failed — blocking proactive size-limit rescue (fail-closed): %v", merr))
+			c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "ha_preflight_error").Inc()
+			return
+		}
+		if len(members) > 1 {
+			if st.memberID != 0 && st.memberID == st.leader {
+				haMoveFollower = c.pickHealthyFollowerForMoveLeader(ctx, st, members)
+				if haMoveFollower == 0 {
+					c.d.State.AppendLogWarn("etcdguard: blocking HA leader proactive size-limit rescue — no healthy follower available for move-leader")
+					c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "ha_unhealthy").Inc()
+					return
+				}
+			}
+			held, msg, label := c.acquireDefragLease(ctx)
+			switch {
+			case held:
+				c.d.State.ClearBudget(cdeps.FileFirstSeenEtcdNospace)
+				haLeaseHeld = true
+			case label == "defrag_lease_busy":
+				if msg != "" {
+					c.d.State.AppendLog(msg)
+				}
+				c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, label).Inc()
+				return
+			default:
+				if msg != "" {
+					c.d.State.AppendLogWarn(msg + " — falling back to HA memberID stagger")
+				}
+				if !c.waitHAStaggerWithMembers(st, members) {
+					return
+				}
+			}
+		} else {
+			c.d.State.ClearBudget(cdeps.FileFirstSeenEtcdNospace)
+		}
 	}
 	c.d.State.AppendLog(fmt.Sprintf(
 		"ACTION: etcdguard %s — evpurge stale events + ONLINE-ONLY "+
@@ -176,18 +226,32 @@ func (c *GuardCheck) Run(ctx context.Context) {
 	// the rate budget was already spent, so exhausting the deadline
 	// only defers the remainder to the next EtcdGuardMinRun window.
 	gctx, gcancel := context.WithTimeout(ctx, cdeps.DefaultEtcdGuardBudget)
-	defer gcancel()
+	rescueAttempted := false
+	if haLeaseHeld {
+		stopRenewer := c.startDefragLeaseRenewer(ctx, gctx, gcancel)
+		defer func() {
+			stopRenewer(rescueAttempted)
+			gcancel()
+		}()
+	} else {
+		defer gcancel()
+	}
 
 	// Pre-maintenance snapshot: the online compact+defrag rewrites
 	// the backend db — without a verified fresh snapshot in
 	// EtcdBackupDir a defrag fault is unrecoverable on a
 	// single-member etcd. Rate-limited to once per hour; a failed
 	// save or an invalid snapshot aborts the whole remediation —
-	// keep last-good, retry at the next guard window.
+	// keep last-good, retry at the next guard window. Run BEFORE
+	// move-leader so a failed snapshot never transfers leadership needlessly.
 	if !c.savePreMaintSnapshot(gctx, st.dbSize) {
 		c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "snapshot_error").Inc()
 		return
 	}
+	if haLeaseHeld {
+		c.moveLeaderBeforeDefrag(gctx, st, haMoveFollower)
+	}
+	rescueAttempted = true
 
 	var remediated bool
 	if nospace {
@@ -311,38 +375,14 @@ func (c *GuardCheck) maybeFragDefrag(ctx context.Context, st etcdStatusInfo, aer
 	gctx, gcancel := context.WithTimeout(ctx, cdeps.DefaultEtcdGuardBudget)
 	rescueAttempted := false
 	if haMode {
-		rctx, rcancel := context.WithCancel(gctx)
-		renewDone := make(chan struct{})
-		nodeName := strings.TrimSpace(c.d.Cfg.NodeName)
-		interval := c.d.Cfg.EtcdGuard.DefragLeaseRenewInterval
-		if cs, cerr := c.d.EnsureKubeClient(); cerr != nil {
-			close(renewDone)
-		} else {
-			go c.renewDefragLeaseLoop(rctx, gcancel, renewDone, cs, nodeName, interval)
-		}
+		stopRenewer := c.startDefragLeaseRenewer(ctx, gctx, gcancel)
 		defer func() {
-			// Deterministically stop and join renewal before releasing the Lease.
-			rcancel()
-			<-renewDone
-			c.releaseDefragLease(ctx, rescueAttempted)
+			stopRenewer(rescueAttempted)
 			gcancel()
 		}()
 	} else {
 		defer gcancel()
 	}
-
-	if haMode && st.memberID != 0 && st.memberID == st.leader && healthyFollowerID != 0 {
-		followerHex := etcdmaint.FormatMemberID(healthyFollowerID)
-		if _, err := c.d.Cfg.EtcdctlFn(gctx, "move-leader", followerHex); err != nil {
-			c.d.State.AppendLogWarn(fmt.Sprintf(
-				"etcdguard: move-leader -> %s failed (continuing with Lease lock): %v", followerHex, err))
-		} else {
-			c.d.State.AppendLog(fmt.Sprintf(
-				"ACTION: etcdguard move-leader -> %s before leader online defrag", followerHex))
-			c.d.Actions.WithLabelValues(cdeps.CheckEtcd, "move_leader").Inc()
-		}
-	}
-	c.resetLeaderDeferCycle()
 
 	c.d.State.AppendLog(fmt.Sprintf(
 		"ACTION: etcdguard frag defrag — db_size=%dMiB in_use=%dMiB frag_ratio=%.2f (>=%.2f) — ONLINE-ONLY compact+defrag",
@@ -353,6 +393,10 @@ func (c *GuardCheck) maybeFragDefrag(ctx context.Context, st etcdStatusInfo, aer
 		c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "snapshot_error").Inc()
 		return
 	}
+	if haMode {
+		c.moveLeaderBeforeDefrag(gctx, st, healthyFollowerID)
+	}
+	c.resetLeaderDeferCycle()
 	rescueAttempted = true
 	out := &guardLogWriter{d: c.d}
 	rerr := c.d.Cfg.EtcdRescueFn(gctx, etcdmaint.Config{

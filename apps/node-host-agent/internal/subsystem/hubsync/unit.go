@@ -76,15 +76,20 @@ func systemdUnitWithOptions(t Target, remoteBinary, remoteVarsDir, remoteCertsDi
 		escRunDir := systemdEsc(runtimeDir)
 		// Type=simple runs ExecStart and ExecStartPost concurrently:
 		// ExecStartPre clears the runtime readiness stamp; ExecStartPost
-		// polls loopback :9117/readyz with --max-time 2 and creates the stamp
-		// only on HTTP 200. If ExecStart crashes immediately or /readyz fails
-		// to become ready, ExecStopPost sees SERVICE_RESULT != "success" and
-		// no stamp, atomically restores .prev (when present and different from
+		// polls loopback :9117/readyz with --max-time 1 up to a 45s
+		// wall-clock deadline (bounded by iteration cap for fast mocked
+		// sleeps) for initial HTTP 200, then runs a 30s health soak
+		// (6 checks × (5s sleep + <=1s curl) <= 36s; <=81s worst-case total,
+		// strictly inside ssh.go's 90s fallback and TimeoutStartSec=150s)
+		// before creating $stamp and disarming ${bin}.rollback-armed (H-03).
+		// If ExecStart crashes or /readyz fails either initial startup or
+		// the 30s soak, ExecStopPost sees SERVICE_RESULT != "success" and no
+		// stamp, atomically restores .prev (when present and different from
 		// $bin), and exits 0 so Restart=always restarts cleanly once into .prev.
 		rollbackBlock = fmt.Sprintf(`RuntimeDirectory=%s
 ExecStartPre=/bin/sh -c 'rm -f "${HUBSYNC_READY_STAMP:-/run/${1}/ready}"' _ "%s"
 TimeoutStartSec=150s
-ExecStartPost=/bin/sh -c 'stamp="${HUBSYNC_READY_STAMP:-/run/${1}/ready}"; bin="$2"; i=0; while [ "$i" -lt 45 ]; do if curl -sf --max-time 2 http://127.0.0.1:9117/readyz >/dev/null 2>&1; then : > "$stamp" && rm -f "${bin}.rollback-armed" && exit 0; fi; sleep 1; i=$((i+1)); done; exit 1' _ "%s" "%s"
+ExecStartPost=/bin/sh -c 'stamp="${HUBSYNC_READY_STAMP:-/run/${1}/ready}"; bin="$2"; start=$(date -u +%%%%s 2>/dev/null || echo 0); deadline=$((start + 44)); i=0; ready=0; while [ "$i" -lt 45 ]; do if curl -sf --max-time 1 http://127.0.0.1:9117/readyz >/dev/null 2>&1; then ready=1; break; fi; if [ "$start" -gt 0 ]; then now=$(date -u +%%%%s 2>/dev/null || echo 0); if [ "$now" -ge "$deadline" ]; then break; fi; fi; sleep 1; i=$((i+1)); done; if [ "$ready" -ne 1 ]; then exit 1; fi; s=0; while [ "$s" -lt 6 ]; do sleep 5; if ! curl -sf --max-time 1 http://127.0.0.1:9117/readyz >/dev/null 2>&1; then exit 1; fi; s=$((s+1)); done; : > "$stamp" && rm -f "${bin}.rollback-armed" && exit 0' _ "%s" "%s"
 ExecStopPost=/bin/sh -c 'bin="$1"; stamp="${HUBSYNC_READY_STAMP:-/run/${2}/ready}"; prev="${bin}.prev"; marker="${bin}.rollback-armed"; if [ "${SERVICE_RESULT:-}" != "success" ] && [ ! -f "$stamp" ] && [ -x "$prev" ] && [ -f "$marker" ] && ! cmp -s "$bin" "$prev"; then ts=$(cat "$marker" 2>/dev/null || true); now=$(date -u +%%%%s 2>/dev/null || echo 0); case "$ts" in ""|*[!0-9]*) exit 0 ;; esac; age=$((now - ts)); if [ "$age" -ge 0 ] && [ "$age" -le 900 ]; then if cp -pf "$prev" "${bin}.rollback.tmp" && mv -f "${bin}.rollback.tmp" "$bin"; then rm -f "$marker"; else rm -f "${bin}.rollback.tmp"; fi; fi; fi' _ "%s" "%s"
 `, escRunDir, escRunDir, escRunDir, escBin, escBin, escRunDir)
 	}

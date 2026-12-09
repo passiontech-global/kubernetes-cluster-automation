@@ -18,6 +18,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -372,5 +373,49 @@ func TestStatefulSetRolloutUnstick403RefundsBudgetAndSkipsIncError(t *testing.T)
 	probetest.AssertCounterDelta(t, chk.Deps().Name, beforeErrs, 0)
 	if proceed, _ := heal.Gate(t.Context(), logr.Discard(), nil, cs, chk.Deps().Dyn, "verify-refund", t2); !proceed {
 		t.Fatal("403 Forbidden on DeletePod must refund fleet budget grant")
+	}
+}
+
+func TestStatefulSetRolloutUnstickRespectsParentSelfHealOptOut(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		anno   string
+		dryRun bool
+	}{
+		{name: "parent self-heal=disabled", anno: heal.SelfHealModeDisabled},
+		{name: "parent self-heal=audit", anno: heal.SelfHealModeAudit},
+		{name: "module dry-run", dryRun: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stsRolloutWedgedGauge.Reset()
+			now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+			sts := rollingSTS("apps", "db-optout")
+			if tc.anno != "" {
+				sts.Annotations = map[string]string{kube.AnnoSelfHeal: tc.anno}
+			}
+			wedged := stsPod("apps", "db-optout", "db-optout-0", "rev-old", "CrashLoopBackOff", false)
+			cs, chk := stsUnstickFixture(t, now, sts, wedged)
+			pol := heal.NewPolicy()
+			pol.ConfigureBudget(1, time.Hour)
+			if tc.dryRun {
+				pol.ConfigureDryRun(false, map[string]bool{CheckNameStatefulSetRolloutUnstick: true})
+			}
+			chk.Deps().Policy = pol
+
+			ctx := t.Context()
+			probetest.Drive(t, ctx, chk.Deps(), chk)
+			t2 := now.Add(16 * time.Minute)
+			probetest.FreezeNow(chk.Deps(), t2)
+			res := probetest.Drive(t, ctx, chk.Deps(), chk)
+			if res.Pass {
+				t.Fatalf("opted-out StatefulSet wedge must still flag: %+v", res)
+			}
+			if _, err := cs.CoreV1().Pods("apps").Get(ctx, "db-optout-0", metav1.GetOptions{}); err != nil {
+				t.Fatalf("child pod deleted despite %s: %v", tc.name, err)
+			}
+			if proceed, _ := chk.Deps().HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "verify-budget", Now: t2}); !proceed {
+				t.Fatalf("budget grant was consumed despite %s", tc.name)
+			}
+		})
 	}
 }

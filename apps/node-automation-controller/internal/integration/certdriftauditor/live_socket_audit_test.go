@@ -1743,3 +1743,123 @@ func TestCollectTLSSecretMetaUIDRVCache(t *testing.T) {
 		t.Fatalf("tlsMetaCache len = %d after delete, want 0", len(a.tlsMetaCache))
 	}
 }
+
+// M7: A known-ref Service (referenced by a ValidatingWebhookConfiguration)
+// whose Pod mounts only an unrelated client mTLS Secret while serving an
+// in-memory/Opaque cert must NOT fall back blindly to mounted[0] or trigger
+// false TLSLiveSocketDrift / 2h rollout loops. Conversely, if pickServingSecret
+// matches by Service name/SAN, drift is still attributed to that Secret.
+func TestM7KnownRefServiceWithoutNameOrServedMatchSkipsBlindFallback(t *testing.T) {
+	metrics.TLSLiveSocketDrift.Reset()
+	defer metrics.TLSLiveSocketDrift.Reset()
+	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
+
+	_, clientPEM := genSelfSignedCert(t, 111, now.Add(3*24*time.Hour), "client.upstream.svc")
+	_, namedPEM := genSelfSignedCert(t, 222, now.Add(90*24*time.Hour), "named-wh.apps.svc")
+	servedUnknown, _ := genSelfSignedCert(t, 999, now.Add(2*24*time.Hour), "in-memory-webhook.apps.svc")
+	servedOldLegacy, _ := genSelfSignedCert(t, 888, now.Add(2*24*time.Hour), "legacy-cn.local")
+	isCtrl := true
+
+	cs := fake.NewSimpleClientset(
+		makeTLSSecret("apps", "client-mtls", clientPEM, now.Add(-time.Hour)),
+		makeTLSSecret("apps", "named-wh-tls", namedPEM, now.Add(-time.Hour)),
+		// 1. Known-ref webhook Service mounting unrelated client-mtls only.
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "wh-unknown-svc", UID: "svc-wh-unk"},
+			Spec: corev1.ServiceSpec{
+				Selector: map[string]string{"app": "wh-unknown-pod"},
+				Ports:    []corev1.ServicePort{{Port: 443, TargetPort: intstr.FromInt32(8443)}},
+			},
+		},
+		makeReadyTLSPod("apps", "wh-unknown-pod", "10.0.0.31", "client-mtls",
+			metav1.OwnerReference{Kind: "ReplicaSet", Name: "wh-unknown-dep-rs", Controller: &isCtrl}),
+		&appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "wh-unknown-dep", UID: "dep-wh-unk"},
+			Spec: appsv1.DeploymentSpec{
+				Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "wh-unknown-pod"}}},
+			},
+		},
+		&appsv1.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps", Name: "wh-unknown-dep-rs",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: "wh-unknown-dep", Controller: &isCtrl}},
+			},
+		},
+		// 2. Known-ref webhook Service mounting named-wh-tls (SAN matches named-wh.apps.svc).
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "named-wh", UID: "svc-named-wh"},
+			Spec: corev1.ServiceSpec{
+				Selector: map[string]string{"app": "named-wh-pod"},
+				Ports:    []corev1.ServicePort{{Port: 443, TargetPort: intstr.FromInt32(8443)}},
+			},
+		},
+		makeReadyTLSPod("apps", "named-wh-pod", "10.0.0.32", "named-wh-tls",
+			metav1.OwnerReference{Kind: "ReplicaSet", Name: "named-wh-dep-rs", Controller: &isCtrl}),
+		&appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "named-wh-dep", UID: "dep-named-wh"},
+			Spec: appsv1.DeploymentSpec{
+				Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "named-wh-pod"}}},
+			},
+		},
+		&appsv1.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps", Name: "named-wh-dep-rs",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: "named-wh-dep", Controller: &isCtrl}},
+			},
+		},
+		&admissionv1.ValidatingWebhookConfiguration{
+			ObjectMeta: metav1.ObjectMeta{Name: "m7-vwc"},
+			Webhooks: []admissionv1.ValidatingWebhook{
+				{
+					Name: "unknown.example.com",
+					ClientConfig: admissionv1.WebhookClientConfig{
+						Service: &admissionv1.ServiceReference{Namespace: "apps", Name: "wh-unknown-svc"},
+					},
+				},
+				{
+					Name: "named.example.com",
+					ClientConfig: admissionv1.WebhookClientConfig{
+						Service: &admissionv1.ServiceReference{Namespace: "apps", Name: "named-wh"},
+					},
+				},
+			},
+		},
+	)
+
+	var probedSNIs []string
+	a := &certDriftAuditor{
+		cs: cs, dyn: cdaDyn(), now: func() time.Time { return now },
+		prober: func(_ context.Context, addr, serverName string) (*x509.Certificate, error) {
+			if strings.HasPrefix(addr, "10.0.0.31:") {
+				probedSNIs = append(probedSNIs, serverName)
+				return servedUnknown, nil
+			}
+			return servedOldLegacy, nil
+		},
+	}
+
+	for i := 0; i < liveDriftConfirmScans; i++ {
+		if err := a.auditLiveSockets(ctx); err != nil {
+			t.Fatalf("scan %d: %v", i+1, err)
+		}
+	}
+	if len(probedSNIs) == 0 || probedSNIs[0] != "wh-unknown-svc.apps.svc" {
+		t.Fatalf("wh-unknown-svc SNI = %v, want wh-unknown-svc.apps.svc (not client-mtls DNSName)", probedSNIs)
+	}
+	if v := ptestutil.ToFloat64(metrics.TLSLiveSocketDrift.WithLabelValues("apps", "wh-unknown-svc", "client-mtls")); v != 0 {
+		t.Fatalf("known-ref Service without name/SAN or served match must not report drift on mounted[0], got %v", v)
+	}
+	gotUnkDep, _ := cs.AppsV1().Deployments("apps").Get(ctx, "wh-unknown-dep", metav1.GetOptions{})
+	if gotUnkDep.Spec.Template.Annotations[kube.RestartedAtAnno] != "" {
+		t.Fatal("known-ref Deployment without name/SAN or served match must not be rolled out")
+	}
+
+	// Meanwhile, named-wh (which matched by Service name/SAN via pickServingSecret) MUST report drift and roll out.
+	if v := ptestutil.ToFloat64(metrics.TLSLiveSocketDrift.WithLabelValues("apps", "named-wh", "named-wh-tls")); v != 1 {
+		t.Fatalf("known-ref Service with Service-name/SAN match must report drift=1, got %v", v)
+	}
+	gotNamedDep, _ := cs.AppsV1().Deployments("apps").Get(ctx, "named-wh-dep", metav1.GetOptions{})
+	if gotNamedDep.Spec.Template.Annotations[kube.RestartedAtAnno] == "" {
+		t.Fatal("known-ref Deployment with Service-name/SAN match must be rolled out")
+	}
+}

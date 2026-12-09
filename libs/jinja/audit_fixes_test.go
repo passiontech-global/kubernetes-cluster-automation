@@ -146,13 +146,14 @@ func TestAuditJ8J9J10J11J12AndWave25(t *testing.T) {
 		t.Fatalf("J-10 DecodeYAML = %#v, want OMap{'<<': 'literal'}", v)
 	}
 
-	// J-11: NaN < none is False, min/max consistent and rejects NaN takeover
-	ctx11 := map[string]any{"nan": math.NaN()}
-	got11, err := renderBounded(t, `{{ nan < none }}|{{ [5.0, nan] | max }}|{{ ['2', 3, 10] | min }}|{{ [10, '2', 3] | min }}`, ctx11)
+	// J-11 / JJ-1: NaN ordering comparisons against any type are always False,
+	// and min/max rejects NaN takeover.
+	ctx11 := map[string]any{"nan": math.NaN(), "nan32": float32(math.NaN())}
+	got11, err := renderBounded(t, `{{ nan < none }}|{{ nan <= none }}|{{ nan > [] }}|{{ nan >= {} }}|{{ true < nan }}|{{ nan32 <= '1' }}|{{ nan < nan }}|{{ [5.0, nan] | max }}|{{ ['2', 3, 10] | min }}|{{ [10, '2', 3] | min }}`, ctx11)
 	if err != nil {
 		t.Fatalf("J-11 err = %v", err)
 	}
-	if want := "False|5|3|3"; got11 != want {
+	if want := "False|False|False|False|False|False|False|5|3|3"; got11 != want {
 		t.Fatalf("J-11 = %q, want %q", got11, want)
 	}
 

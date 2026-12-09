@@ -8,6 +8,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 )
 
@@ -64,9 +65,15 @@ func (n *NetHealth) checkClockSync(ctx context.Context) {
 		return
 	}
 	n.state.Enter(latchdefs.LatchClockUnsync, bad)
-	if n.holdEmergencyHeal(ctx) {
-		n.state.SuspectLog(latchdefs.LatchClockUnsync,
-			"suspect: clock-unsync persists but cluster maintenance in progress — holding ntp restart",
+	off := nodecoord.TimexOffsetSeconds(&tx)
+	// clock-unsync means either STA_UNSYNC or esterror > 500ms: treat
+	// synced=false so unverified near-zero offsets fail closed (slew-only)
+	// on uncordoned workers unless a verified bounded forward offset > 0.5s
+	// is present in adjtimex.
+	if allow, role, reason := nodecoord.ShouldStepClock(ctx, n.cfg.Coord, n.cfg.HostRoot, off, false); !allow {
+		n.state.SuspectLog("clock-unsync-suppressed-"+reason,
+			fmt.Sprintf("suspect: clock-unsync (%s) — ntp restart suppressed (slew-only: reason=%s role=%s offset=%.3fs)",
+				bad, reason, role, off),
 			suspectLogCadence)
 	} else if n.state.RateOK("last-ntp-restart", ntpRestartInterval) {
 		n.restartNTPDaemon(ctx)
@@ -83,6 +90,12 @@ func (n *NetHealth) checkClockSync(ctx context.Context) {
 // attempt itself; a node without any sync unit only gets the latch
 // (the daemon may be managed by other means).
 func (n *NetHealth) restartNTPDaemon(ctx context.Context) {
+	if role := nodecoord.ClockSlewOnlyRole(n.cfg.HostRoot); role != "" {
+		n.state.SuspectLog("clock-unsync-suppressed-role",
+			fmt.Sprintf("suspect: ntp restart suppressed on %s host (INC-1.1 slew-only)", role),
+			suspectLogCadence)
+		return
+	}
 	if n.cfg.Systemd == nil {
 		n.state.SuspectLog("ntp-no-systemd",
 			"ntp restart skipped — no systemd client", suspectLogCadence)

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -61,7 +62,7 @@ func NewVirtualizorClient(cfg VirtualizorConfig) (*VirtualizorClient, error) {
 	if err != nil {
 		return nil, err
 	}
-	if insecure {
+	if cfg.HTTPClient == nil && insecure {
 		if cfg.WarningWriter != nil {
 			_, _ = fmt.Fprintln(cfg.WarningWriter, "fence_virtualizor: warning: TLS certificate verification is disabled (pass --insecure=false to verify certificates)")
 		} else if cfg.Logger != nil {
@@ -126,7 +127,7 @@ func CheckVirtualizorError(res map[string]any) error {
 		}
 	case float64:
 		if t != 0 {
-			return fmt.Errorf("virtualizor error: %v", t)
+			return fmt.Errorf("virtualizor error: %s", strconv.FormatFloat(t, 'f', -1, 64))
 		}
 	case int:
 		if t != 0 {

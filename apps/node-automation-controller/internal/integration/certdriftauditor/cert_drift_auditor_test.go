@@ -690,8 +690,10 @@ func driftGauge(ns, name, src string) float64 {
 // — only the SECOND consecutive mismatch sets the gauge.
 func TestReplicatedDriftLatchesAfterTwoScans(t *testing.T) {
 	testutil.CleanupMetric(t, metrics.ReplicatedSecretDrift, "apps", "tls-copy", "sec/tls-src")
+	src := replicatedSecret("sec", "tls-src", "", "CRT-v2")
+	src.Annotations[replicateToAnno] = "apps"
 	cs := fake.NewSimpleClientset(
-		replicatedSecret("sec", "tls-src", "", "CRT-v2"),
+		src,
 		replicatedSecret("apps", "tls-copy", "sec/tls-src", "CRT-v1"))
 	a := newCertDriftAuditor(cs, cdaDyn(), time.Now())
 
@@ -713,8 +715,10 @@ func TestReplicatedDriftLatchesAfterTwoScans(t *testing.T) {
 // recovered drift must not park a 1 in /metrics.
 func TestReplicatedDriftClearsOnResync(t *testing.T) {
 	testutil.CleanupMetric(t, metrics.ReplicatedSecretDrift, "apps", "tls-copy", "sec/tls-src")
+	src := replicatedSecret("sec", "tls-src", "", "CRT-v1")
+	src.Annotations[replicateToAnno] = "apps"
 	cs := fake.NewSimpleClientset(
-		replicatedSecret("sec", "tls-src", "", "CRT-v1"),
+		src,
 		replicatedSecret("apps", "tls-copy", "sec/tls-src", "CRT-old"))
 	a := newCertDriftAuditor(cs, cdaDyn(), time.Now())
 	if err := a.run(ctx); err != nil {
@@ -744,15 +748,19 @@ func TestReplicatedDriftClearsOnResync(t *testing.T) {
 	}
 }
 
-// A source that is NOT a TLS secret still resolves via the same
-// direct-Get path every source takes now that the tlsData sweep map
-// is gone.
+// A source that is NOT kubernetes.io/tls must be rejected fail-closed
+// even if it carries replicate-to annotations (no cross-namespace oracle
+// or drift series).
 func TestReplicatedDriftOpaqueSourceFallback(t *testing.T) {
 	testutil.CleanupMetric(t, metrics.ReplicatedSecretDrift, "apps", "tls-copy", "sec/tls-src")
 	src := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "sec", Name: "tls-src"},
-		Type:       corev1.SecretTypeOpaque,
-		Data:       map[string][]byte{"tls.crt": []byte("CRT-v2")},
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   "sec",
+			Name:        "tls-src",
+			Annotations: map[string]string{replicateToAnno: "apps"},
+		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{"tls.crt": []byte("CRT-v2")},
 	}
 	cs := fake.NewSimpleClientset(src,
 		replicatedSecret("apps", "tls-copy", "sec/tls-src", "CRT-v1"))
@@ -763,8 +771,8 @@ func TestReplicatedDriftOpaqueSourceFallback(t *testing.T) {
 	if err := a.run(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if got := driftGauge("apps", "tls-copy", "sec/tls-src"); got != 1 {
-		t.Fatalf("opaque-source drift not detected: %v, want 1", got)
+	if got := driftGauge("apps", "tls-copy", "sec/tls-src"); got != 0 {
+		t.Fatalf("opaque-source drift emitted gauge=%v, want 0 (fail-closed)", got)
 	}
 }
 

@@ -299,3 +299,65 @@ func TestTimeoutClampUsesOwnFluxGateKey(t *testing.T) {
 			*got.Webhooks[0].TimeoutSeconds, want)
 	}
 }
+
+func TestM4TimeoutClampHonorsSecurityAllowlist(t *testing.T) {
+	metrics.WebhookExcessiveTimeout.Reset()
+	ctx := context.Background()
+	now := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
+
+	secCritVWC := &admissionv1.ValidatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "sec-crit-vwc",
+			Annotations: map[string]string{guardstate.SecurityCriticalAnnoKey: "true"},
+		},
+		Webhooks: []admissionv1.ValidatingWebhook{
+			clampWebhook("sec.example.com", []string{""}, []string{"pods"}, 30),
+		},
+	}
+	allowMWC := &admissionv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "allow-mwc"},
+		Webhooks: []admissionv1.MutatingWebhook{
+			{
+				Name:           "hook-allowlisted.example.com",
+				FailurePolicy:  new(admissionv1.Fail),
+				TimeoutSeconds: i32(30),
+				Rules: []admissionv1.RuleWithOperations{{
+					Rule: admissionv1.Rule{Resources: []string{"pods"}},
+				}},
+			},
+			{
+				Name:           "hook-regular.example.com",
+				FailurePolicy:  new(admissionv1.Fail),
+				TimeoutSeconds: i32(30),
+				Rules: []admissionv1.RuleWithOperations{{
+					Rule: admissionv1.Rule{Resources: []string{"pods"}},
+				}},
+			},
+		},
+	}
+
+	cs := fake.NewSimpleClientset(secCritVWC, allowMWC)
+	g := &guardstate.Guard{
+		CS:                       cs,
+		Now:                      func() time.Time { return now },
+		TimeoutClampEnabled:      true,
+		MaxWebhookTimeoutSeconds: 10,
+		SecurityAllowlist:        map[string]bool{"allow-mwc/hook-allowlisted.example.com": true},
+	}
+	var s Sweeper
+	if err := s.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+
+	gotVWC, _ := cs.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, "sec-crit-vwc", metav1.GetOptions{})
+	if got := *gotVWC.Webhooks[0].TimeoutSeconds; got != 30 {
+		t.Fatalf("security-critical VWC timeoutSeconds = %d, want 30", got)
+	}
+	gotMWC, _ := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(ctx, "allow-mwc", metav1.GetOptions{})
+	if got := *gotMWC.Webhooks[0].TimeoutSeconds; got != 30 {
+		t.Fatalf("SecurityAllowlist hook timeoutSeconds = %d, want 30", got)
+	}
+	if got := *gotMWC.Webhooks[1].TimeoutSeconds; got != 5 {
+		t.Fatalf("regular sibling hook timeoutSeconds = %d, want 5", got)
+	}
+}

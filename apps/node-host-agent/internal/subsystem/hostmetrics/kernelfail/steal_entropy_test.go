@@ -153,7 +153,7 @@ func TestClockSteppedMarker(t *testing.T) {
 				return "", nil
 			}
 			if len(argv) > 1 && argv[0] == "chronyc" && argv[1] == "tracking" {
-				return "System time     : 3.0 seconds fast of NTP time\n" +
+				return "System time     : 3.0 seconds slow of NTP time\n" +
 					"Leap status     : Not synchronised\n", nil
 			}
 			return "", fmt.Errorf("unit not active/enabled")
