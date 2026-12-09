@@ -2,6 +2,7 @@ package nodereporter
 
 import (
 	"context"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"os"
@@ -834,43 +835,80 @@ func TestJournalUnreadableLatchSetsCondition(t *testing.T) {
 	}
 }
 
-// TestHeartbeatRefreshPatchesStaleConditions: lastHeartbeatTime is
-// the reporter-liveness stamp node-hang-precordon trusts — a steady
-// condition set re-patches once per HeartbeatInterval so "fresh"
-// keeps meaning "alive", while the Status/Reason zero-churn gate
-// still holds between refreshes.
+// TestHeartbeatRefreshPatchesStaleConditions: Tier 0 delta heartbeat
+// refreshes lastHeartbeatTime ONLY on WatchdogStale and active Status==True
+// conditions once per HeartbeatInterval, leaving healthy Status==False
+// conditions untouched (zero unnecessary Node.status patch bloat).
 func TestHeartbeatRefreshPatchesStaleConditions(t *testing.T) {
 	e := fixture(t)
+	e.writeFile("state-kernel-slab-leak", "1700000001")
 	e.cycle()
 	if n := e.patches(); n != 1 {
 		t.Fatalf("first cycle: %d patches, want 1", n)
 	}
+	initialOverloadedHB := e.cond(t, "NodeOverloaded").LastHeartbeatTime.Time
 	// Inside the interval: unchanged set, still zero-churn.
 	e.now = e.now.Add(time.Minute)
 	e.cycle()
 	if n := e.patches(); n != 1 {
 		t.Fatalf("inside HeartbeatInterval: %d patches, want 1", n)
 	}
-	// Past the interval the stamp ages out → one heartbeat-only
-	// patch: Status/Reason/LTT untouched, heartbeat re-stamped.
+	// Past the interval the stamp ages out → one delta heartbeat-only
+	// patch covering ONLY WatchdogStale + active True conditions (KernelSlabLeak),
+	// leaving healthy False conditions (NodeOverloaded) untouched.
 	e.now = e.now.Add(defaultHeartbeatInterval + time.Second)
-	lttBefore := e.cond(t, "NodeOverloaded").LastTransitionTime
+	lttStaleBefore := e.cond(t, "WatchdogStale").LastTransitionTime
+	lttSlabBefore := e.cond(t, "KernelSlabLeak").LastTransitionTime
 	e.cycle()
 	if n := e.patches(); n != 2 {
 		t.Fatalf("heartbeat refresh: %d patches, want 2", n)
 	}
-	c := e.cond(t, "NodeOverloaded")
-	if c.Status != corev1.ConditionFalse || c.Reason != "NodeLoadNormal" {
-		t.Fatalf("heartbeat patch rewrote the verdict: {%s %s}", c.Status, c.Reason)
+
+	// Inspect the second PATCH payload directly to prove delta-only patching.
+	var patchActs []k8stesting.PatchAction
+	for _, a := range e.cs.Actions() {
+		if pa, ok := a.(k8stesting.PatchAction); ok && pa.GetResource().Resource == "nodes" {
+			patchActs = append(patchActs, pa)
+		}
 	}
-	if !c.LastTransitionTime.Time.Equal(lttBefore.Time) {
-		t.Fatalf("heartbeat patch moved LTT: %v -> %v", lttBefore, c.LastTransitionTime)
+	var payload struct {
+		Status struct {
+			Conditions []corev1.NodeCondition `json:"conditions"`
+		} `json:"status"`
 	}
-	if got := c.LastHeartbeatTime.Time; !got.Equal(e.now) {
-		t.Fatalf("heartbeat = %v, want refreshed %v", got, e.now)
+	if err := json.Unmarshal(patchActs[1].GetPatch(), &payload); err != nil {
+		t.Fatalf("unmarshal delta heartbeat patch: %v", err)
 	}
-	// The refresh re-arms the interval — no churn until it lapses
-	// again.
+	if len(payload.Status.Conditions) != 2 {
+		t.Fatalf("delta heartbeat patched %d conditions, want exactly 2 (WatchdogStale + KernelSlabLeak): %+v",
+			len(payload.Status.Conditions), payload.Status.Conditions)
+	}
+
+	ws := e.cond(t, "WatchdogStale")
+	if ws.Status != corev1.ConditionFalse || ws.Reason != "WatchdogFresh" {
+		t.Fatalf("heartbeat patch rewrote WatchdogStale: {%s %s}", ws.Status, ws.Reason)
+	}
+	if !ws.LastTransitionTime.Time.Equal(lttStaleBefore.Time) {
+		t.Fatalf("heartbeat patch moved WatchdogStale LTT: %v -> %v", lttStaleBefore, ws.LastTransitionTime)
+	}
+	if got := ws.LastHeartbeatTime.Time; !got.Equal(e.now) {
+		t.Fatalf("WatchdogStale heartbeat = %v, want refreshed %v", got, e.now)
+	}
+	slab := e.cond(t, "KernelSlabLeak")
+	if slab.Status != corev1.ConditionTrue {
+		t.Fatalf("KernelSlabLeak status = %s, want True", slab.Status)
+	}
+	if !slab.LastTransitionTime.Time.Equal(lttSlabBefore.Time) {
+		t.Fatalf("heartbeat patch moved KernelSlabLeak LTT: %v -> %v", lttSlabBefore, slab.LastTransitionTime)
+	}
+	if got := slab.LastHeartbeatTime.Time; !got.Equal(e.now) {
+		t.Fatalf("KernelSlabLeak heartbeat = %v, want refreshed %v", got, e.now)
+	}
+	if got := e.cond(t, "NodeOverloaded").LastHeartbeatTime.Time; !got.Equal(initialOverloadedHB) {
+		t.Fatalf("healthy False condition NodeOverloaded heartbeat changed (%v -> %v), expected delta heartbeat to omit it",
+			initialOverloadedHB, got)
+	}
+	// The refresh re-arms the interval — no churn until it lapses again.
 	e.cycle()
 	if n := e.patches(); n != 2 {
 		t.Fatalf("post-refresh: %d patches, want 2", n)

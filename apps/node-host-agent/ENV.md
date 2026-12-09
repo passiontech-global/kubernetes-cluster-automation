@@ -285,11 +285,12 @@ subsystem has no env gate.
 
 ### `internal/subsystem/nodereporter`
 
+- `NODE_HOST_AGENT_CONDITION_MODE` — `config_env.go:41`
 - `NODE_HOST_AGENT_EVENT_NAMESPACE` — `config_env.go:39`
 - `NODE_HOST_AGENT_PROC_ROOT` — `config_env.go:40`
 - `NODE_HOST_AGENT_REPORTER_INTERVAL` — `config_env.go:38`
-- `NODE_HOST_AGENT_SPOT_IMDS_ENABLED` — `config_env.go:41`
-- `NODE_HOST_AGENT_SPOT_IMDS_PROVIDER` — `config_env.go:42`
+- `NODE_HOST_AGENT_SPOT_IMDS_ENABLED` — `config_env.go:42`
+- `NODE_HOST_AGENT_SPOT_IMDS_PROVIDER` — `config_env.go:43`
 
 ### `internal/subsystem/rebootexec`
 

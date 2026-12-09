@@ -9,6 +9,7 @@ import (
 	"context"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"k8s.io/client-go/kubernetes"
@@ -57,6 +58,14 @@ const (
 	// controller's 10m staleness window.
 	defaultHeartbeatInterval = 2 * time.Minute
 
+	// ConditionModeFull materializes all 97 conditions on Node.status (default).
+	ConditionModeFull = "full"
+	// ConditionModeSparse materializes only ~15 Tier-A Core conditions +
+	// active/24h-tombstoned Tier-B Signal conditions + NodeHealthDigest.
+	ConditionModeSparse  = "sparse"
+	defaultConditionMode = ConditionModeFull
+	sparseTombstoneTTL   = 24 * time.Hour
+
 	// NPD-monitor port defaults — see the npd subpackage. The
 	// DaemonSet runs hostPID and bind-mounts host /dev/kmsg at
 	// /dev/kmsg, so /proc/1/mounts and /proc/uptime are already the
@@ -103,6 +112,7 @@ type Config struct {
 	// defaultHeartbeatInterval (2m).
 	HeartbeatInterval time.Duration
 	EventNamespace    string        // ns the Events are created in
+	ConditionMode     string        // "full" (default) or "sparse" (Tier-1 opt-in)
 	StaleThreshold    time.Duration // last-run age → WatchdogStale=True
 	LogLookback       time.Duration // first-scan replay window (NPD lookback parity)
 	EventDedupTTL     time.Duration // series-aggregation window per reason+message
@@ -148,6 +158,17 @@ func (c *Config) applyDefaults() {
 	}
 	if c.EventNamespace == "" {
 		c.EventNamespace = defaultEventNamespace
+	}
+	c.ConditionMode = strings.ToLower(strings.TrimSpace(c.ConditionMode))
+	switch c.ConditionMode {
+	case "", ConditionModeFull:
+		c.ConditionMode = ConditionModeFull
+	case ConditionModeSparse:
+		// valid opt-in sparse mode
+	default:
+		logger().Warn("nodereporter: unknown ConditionMode, falling back to full",
+			"mode", c.ConditionMode)
+		c.ConditionMode = ConditionModeFull
 	}
 	if c.StaleThreshold <= 0 {
 		c.StaleThreshold = defaultStaleThreshold
