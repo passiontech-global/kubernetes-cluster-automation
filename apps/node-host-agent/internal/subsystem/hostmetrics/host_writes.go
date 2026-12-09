@@ -23,6 +23,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostmetrics/kernelfail"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/ledger"
@@ -137,28 +138,11 @@ func (c *Collector) maybeGrowConntrackHashsize(ctx context.Context) {
 }
 
 func readMemTotalBytes(meminfoPath string) (uint64, bool) {
-	if meminfoPath == "" {
+	mi, err := procfs.ReadMeminfo(meminfoPath)
+	if err != nil || !mi.HasMemTotal || mi.MemTotalKB == 0 {
 		return 0, false
 	}
-	data, err := os.ReadFile(meminfoPath)
-	if err != nil {
-		return 0, false
-	}
-	for line := range strings.SplitSeq(string(data), "\n") {
-		if !strings.HasPrefix(line, "MemTotal:") {
-			continue
-		}
-		f := strings.Fields(line)
-		if len(f) < 2 {
-			return 0, false
-		}
-		kb, err := strconv.ParseUint(f[1], 10, 64)
-		if err != nil || kb == 0 {
-			return 0, false
-		}
-		return kb * 1024, true
-	}
-	return 0, false
+	return mi.MemTotalKB * 1024, true
 }
 
 func (c *Collector) holdLocalAction(ctx context.Context) bool {

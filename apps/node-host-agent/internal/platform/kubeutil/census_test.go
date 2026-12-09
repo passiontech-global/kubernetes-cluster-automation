@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -523,4 +524,80 @@ func TestRunReflectorWatchError410GoneExponentialBackoff(t *testing.T) {
 			t.Fatalf("sleeps=%v want %v", sleeps, wantSleeps)
 		}
 	})
+}
+
+func TestCensusStoreImmutableCoWSnapshot(t *testing.T) {
+	store := newCensusStore[CensusNode](nil)
+	store.replace(map[string]CensusNode{
+		"node-a": {Name: "node-a"},
+		"node-b": {Name: "node-b"},
+	})
+
+	snap1, ok := store.snapshot(t.Context(), true)
+	if !ok || len(snap1) != 2 {
+		t.Fatalf("snap1 = (%+v, %v), want len 2", snap1, ok)
+	}
+	if cap(snap1) != len(snap1) {
+		t.Fatalf("cap(snap1)=%d != len(snap1)=%d (must clip capacity)", cap(snap1), len(snap1))
+	}
+
+	snap2, ok := store.snapshot(t.Context(), true)
+	if !ok || len(snap2) != 2 {
+		t.Fatalf("snap2 = (%+v, %v), want len 2", snap2, ok)
+	}
+	if &snap1[0] != &snap2[0] {
+		t.Fatal("expected repeated snapshot calls without mutations to share backing slice")
+	}
+
+	allocs := testing.AllocsPerRun(50, func() {
+		got, ok := store.snapshot(t.Context(), true)
+		if !ok || len(got) != 2 {
+			t.Fatalf("snapshot = (%d, %v)", len(got), ok)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("cached snapshot allocs = %v, want 0", allocs)
+	}
+
+	// Add/Update invalidates cached slice.
+	store.upsert("node-c", CensusNode{Name: "node-c"})
+	snap3, ok := store.snapshot(t.Context(), true)
+	if !ok || len(snap3) != 3 {
+		t.Fatalf("snap3 after upsert = (%+v, %v), want len 3", snap3, ok)
+	}
+	if &snap3[0] == &snap1[0] {
+		t.Fatal("upsert must allocate a fresh snapshot instead of mutating snap1 backing array")
+	}
+
+	// Delete invalidates cached slice.
+	store.remove("node-b")
+	snap4, ok := store.snapshot(t.Context(), true)
+	if !ok || len(snap4) != 2 {
+		t.Fatalf("snap4 after remove = (%+v, %v), want len 2", snap4, ok)
+	}
+
+	// Replace with empty map caches empty non-nil slice.
+	store.replace(map[string]CensusNode{})
+	snap5, ok := store.snapshot(t.Context(), true)
+	if !ok || len(snap5) != 0 {
+		t.Fatalf("snap5 = (%+v, %v), want empty synced slice", snap5, ok)
+	}
+
+	// Concurrent readers and writers must remain race-free.
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 100 {
+				if i%5 == 0 {
+					store.upsert("node-x", CensusNode{Name: "node-x"})
+				} else if i%7 == 0 {
+					store.remove("node-x")
+				}
+				_, _ = store.snapshot(t.Context(), true)
+			}
+		}(g)
+	}
+	wg.Wait()
 }

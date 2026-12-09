@@ -260,9 +260,11 @@ func (p *Pruner) trimTopLevelDirsRoot(ctx context.Context, dirRoot *os.Root, buc
 		}
 		cycle.Heartbeat(ctx)
 		dsz := int64(perDir[d.path])
-		err := dirRoot.RemoveAll(d.path)
-		if writable && err != nil {
+		var err error
+		if writable {
 			err = removeTreeRoot(dirRoot, d.path)
+		} else {
+			err = removeTreeRootNoChmod(dirRoot, d.path)
 		}
 		if err == nil {
 			p.bytesFreed.Add(float64(dsz))
@@ -473,7 +475,7 @@ func (p *Pruner) pruneAndCapSharedTopLevelDirsRoot(ctx context.Context, scRoot *
 			break
 		}
 		dsz := int64(d.blocks)
-		if err := d.dirRoot.RemoveAll(d.path); err == nil {
+		if err := removeTreeRootNoChmod(d.dirRoot, d.path); err == nil {
 			p.bytesFreed.Add(float64(dsz))
 			perBucket[d.bucket] -= min(perBucket[d.bucket], d.blocks)
 		} else {

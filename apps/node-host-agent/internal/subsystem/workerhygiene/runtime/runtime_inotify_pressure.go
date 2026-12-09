@@ -38,6 +38,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -246,21 +247,11 @@ func readInotifySysctl(path string) (int64, bool) {
 // 0 when unreadable (the watches RAM budget then falls back to the
 // configured ceiling alone; documented on watchCeiling).
 func (c *InotifyPressureCheck) memTotalBytes() int64 {
-	data, err := os.ReadFile(filepath.Join(c.d.Cfg.ProcRoot, "meminfo"))
-	if err != nil {
+	mi, err := procfs.ReadMeminfo(filepath.Join(c.d.Cfg.ProcRoot, "meminfo"))
+	if err != nil || !mi.HasMemTotal {
 		return 0
 	}
-	for line := range strings.SplitSeq(string(data), "\n") {
-		f := strings.Fields(line)
-		if len(f) >= 2 && f[0] == "MemTotal:" {
-			kb, err := strconv.ParseInt(f[1], 10, 64)
-			if err != nil {
-				return 0
-			}
-			return kb * 1024
-		}
-	}
-	return 0
+	return int64(mi.MemTotalKB) * 1024
 }
 
 // watchCeiling is the effective max_user_watches ceiling: the

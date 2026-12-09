@@ -174,8 +174,9 @@ func ConntrackList(pid int) ([]ConntrackFlow, error) {
 }
 
 // ConntrackListFiltered dumps IPv4 and IPv6 nf_conntrack entries inside pid's
-// network namespace and filters each ctnetlink message by filter BEFORE
-// cloning Raw payloads or net.IP slices.
+// network namespace, streaming each ctnetlink message inline via ExecuteIter and
+// filtering BEFORE cloning Raw payloads or net.IP slices (O(1) RAM regardless
+// of kernel conntrack table size).
 func ConntrackListFiltered(pid int, filter ConntrackFilter) ([]ConntrackFlow, error) {
 	s, err := conntrackSocket(pid)
 	if err != nil {
@@ -184,37 +185,57 @@ func ConntrackListFiltered(pid int, filter ConntrackFilter) ([]ConntrackFlow, er
 	defer s.Close()
 
 	sh := &nl.SocketHandle{Socket: s}
+	execIter := func(family uint8, fn func([]byte) bool) error {
+		req := newConntrackRequest(sh, nl.IPCTNL_MSG_CT_GET, family, unix.NLM_F_DUMP)
+		return req.ExecuteIter(unix.NETLINK_NETFILTER, 0, fn)
+	}
 	var out []ConntrackFlow
 	for _, family := range []uint8{unix.AF_INET, unix.AF_INET6} {
-		msgs, derr := dumpConntrackFamily(sh, family)
-		if derr != nil {
+		if derr := dumpConntrackFamilyFilteredInto(execIter, family, filter, &out); derr != nil {
 			if family == unix.AF_INET6 && noInet6Family(derr) {
 				continue
 			}
 			return nil, derr
 		}
-		for _, raw := range msgs {
-			flow, matched, perr := ParseConntrackNetlinkMsgFiltered(raw, filter)
-			if perr != nil {
-				return nil, perr
-			}
-			if matched {
-				out = append(out, flow)
-			}
-		}
 	}
 	return out, nil
 }
 
-func dumpConntrackFamily(sh *nl.SocketHandle, family uint8) ([][]byte, error) {
-	msgs, err := retryDumpInterrupted(func() ([][]byte, error) {
-		req := newConntrackRequest(sh, nl.IPCTNL_MSG_CT_GET, family, unix.NLM_F_DUMP)
-		return req.Execute(unix.NETLINK_NETFILTER, 0)
+func dumpConntrackFamilyFilteredInto(
+	execIter func(family uint8, fn func([]byte) bool) error,
+	family uint8,
+	filter ConntrackFilter,
+	dst *[]ConntrackFlow,
+) error {
+	startLen := len(*dst)
+	var parseErr error
+	_, err := retryDumpInterrupted(func() (struct{}, error) {
+		*dst = (*dst)[:startLen]
+		parseErr = nil
+		err := execIter(family, func(raw []byte) bool {
+			flow, matched, perr := ParseConntrackNetlinkMsgFiltered(raw, filter)
+			if perr != nil {
+				parseErr = perr
+				return false
+			}
+			if matched {
+				*dst = append(*dst, flow)
+			}
+			return true
+		})
+		if parseErr != nil {
+			return struct{}{}, parseErr
+		}
+		return struct{}{}, err
 	})
 	if err != nil {
-		return nil, fmt.Errorf("conntrack dump family %d: %w", family, err)
+		*dst = (*dst)[:startLen]
+		if parseErr != nil {
+			return parseErr
+		}
+		return fmt.Errorf("conntrack dump family %d: %w", family, err)
 	}
-	return msgs, nil
+	return nil
 }
 
 // ConntrackDeleteFlows deletes the provided nf_conntrack flows inside pid's

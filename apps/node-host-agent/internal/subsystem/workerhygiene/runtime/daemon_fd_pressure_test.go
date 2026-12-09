@@ -101,8 +101,26 @@ func TestDaemonFDPressureThreeTickHysteresisAndSampleCap(t *testing.T) {
 	if !strings.Contains(logs, "STATE-ENTER: daemon-fd-pressure") || !strings.Contains(logs, "containerd") {
 		t.Fatalf("expected STATE-ENTER log to mention containerd, got:\n%s", logs)
 	}
-	if !strings.Contains(logs, "top_fds=[socket=1021,") {
+	if !strings.Contains(logs, "top_fds=[") || !strings.Contains(logs, "socket=") {
 		t.Fatalf("expected 1024-capped FD leak category breakdown in log, got:\n%s", logs)
+	}
+	// Bounded f.Readdirnames(1024) returns entries in filesystem order (not
+	// lexically sorted like os.ReadDir), so verify the sampled counts sum to 1024.
+	var sampledTotal int
+	if _, after, ok := strings.Cut(logs, "top_fds=["); ok {
+		if before, _, ok := strings.Cut(after, "]"); ok {
+			for _, part := range strings.Split(before, ",") {
+				if _, valStr, ok := strings.Cut(part, "="); ok {
+					var n int
+					if _, err := fmt.Sscanf(valStr, "%d", &n); err == nil {
+						sampledTotal += n
+					}
+				}
+			}
+		}
+	}
+	if sampledTotal != 1024 {
+		t.Fatalf("expected 1024-capped FD sample total, got %d in:\n%s", sampledTotal, logs)
 	}
 
 	// Drop to 80% (between 75% and 85% hysteresis band) — latch MUST stay armed.

@@ -358,9 +358,10 @@ func (f *Fixture) Bind(d *wdeps.Deps) {
 		return f.CalicoMainRoutes, f.CalicoMainRoutesErr
 	}
 	d.Cfg.Seams.Host.Clock.Set(func() time.Time { return f.Now })
-	// Zombie-peer seams: the wg dump exec is canned as an error (tests
-	// stub it with synthetic dump output) and the zombie clock rides
-	// the same fake time as the host clock.
+	// Zombie-peer seams: the netlink seam stays nil unless a test injects it
+	// (so existing WGDump/WGAllowedIPsOn test stubs continue to exercise
+	// their fallback paths), and the wg dump exec is canned as an error.
+	d.Cfg.Seams.Cilium.WGPeersFn = nil
 	d.Cfg.Seams.Cilium.WGDump = func(_ context.Context, _ *hostexec.Runner) (string, error) {
 		return "", errors.New("wdepstest: wg dump not stubbed")
 	}

@@ -147,21 +147,53 @@ func (c *Collector) ebpfJITUsage() (allocBytes, limitBytes uint64, ok bool, scan
 	return alloc, limit, true, scanAt, nil
 }
 
+type ebpfSnapshotData struct {
+	progs    int
+	maps     int
+	scanned  bool
+	jitAlloc uint64
+	jitLimit uint64
+	jitOK    bool
+}
+
+func (c *Collector) refreshEBPFSnapshot() ebpfSnapshotData {
+	progs, maps, scanned := c.ebpfSnapshot()
+	alloc, limit, jitOK, _, _ := c.ebpfJITUsage()
+	d := ebpfSnapshotData{
+		progs:    progs,
+		maps:     maps,
+		scanned:  scanned,
+		jitAlloc: alloc,
+		jitLimit: limit,
+		jitOK:    jitOK,
+	}
+	c.ebpfCached.Store(&d)
+	return d
+}
+
+func (c *Collector) cachedEBPFSnapshot() ebpfSnapshotData {
+	snap := c.ebpfCached.Load()
+	if snap == nil {
+		return ebpfSnapshotData{}
+	}
+	return *snap
+}
+
 // collectEBPF emits the unique-id counts — 0 is real data (a node
 // whose cilium datapath failed to load carries no programs), so the
 // series emits whenever either source scanned — plus optional JIT
 // allocation/limit gauges when vmallocinfo + bpf_jit_limit are readable.
-func (c *Collector) collectEBPF(ch chan<- prometheus.Metric) {
-	if progs, maps, ok := c.ebpfSnapshot(); ok {
+func (c *Collector) collectEBPF(ch chan<- prometheus.Metric, sc scrapeCtx) {
+	if sc.ebpf.scanned {
 		emitConstMetric(ch, descEBPFProgs,
-			prometheus.GaugeValue, float64(progs), c.cfg.NodeName)
+			prometheus.GaugeValue, float64(sc.ebpf.progs), c.cfg.NodeName)
 		emitConstMetric(ch, descEBPFMaps,
-			prometheus.GaugeValue, float64(maps), c.cfg.NodeName)
+			prometheus.GaugeValue, float64(sc.ebpf.maps), c.cfg.NodeName)
 	}
-	if alloc, limit, ok, _, _ := c.ebpfJITUsage(); ok {
+	if sc.ebpf.jitOK {
 		emitConstMetric(ch, descEBPFJITAllocBytes,
-			prometheus.GaugeValue, float64(alloc), c.cfg.NodeName)
+			prometheus.GaugeValue, float64(sc.ebpf.jitAlloc), c.cfg.NodeName)
 		emitConstMetric(ch, descEBPFJITLimitBytes,
-			prometheus.GaugeValue, float64(limit), c.cfg.NodeName)
+			prometheus.GaugeValue, float64(sc.ebpf.jitLimit), c.cfg.NodeName)
 	}
 }

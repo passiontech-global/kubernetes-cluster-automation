@@ -5,6 +5,7 @@ package guards
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -170,6 +171,29 @@ func (c *CalicoCheck) holdEmergencyHeal(ctx context.Context, e *wdeps.CycleEnv) 
 }
 
 func (c *CalicoCheck) hasHealthyPeerCalicoNode(ctx context.Context, myNode string, localFelix *corev1.Pod) (bool, string, error) {
+	if c.d.Cfg.Census != nil {
+		pods, ok := c.d.Cfg.Census.Pods(ctx)
+		if !ok {
+			return false, "", errors.New("census pods unsynced")
+		}
+		for i := range pods {
+			p := &pods[i]
+			if p.Namespace != "kube-system" && p.Namespace != "calico-system" {
+				continue
+			}
+			if (!calicoNodePodRe.MatchString(p.Name) && p.K8sApp != "calico-node") || p.Deleting || !p.Ready {
+				continue
+			}
+			if localFelix != nil && p.Namespace == localFelix.Namespace && p.Name == localFelix.Name {
+				continue
+			}
+			if p.NodeName == "" || (myNode != "" && p.NodeName == myNode) {
+				continue
+			}
+			return true, "", nil
+		}
+		return false, "0 healthy peer calico-node pods ready", nil
+	}
 	var firstErr error
 	listedOK := false
 	for _, ns := range []string{"kube-system", "calico-system"} {

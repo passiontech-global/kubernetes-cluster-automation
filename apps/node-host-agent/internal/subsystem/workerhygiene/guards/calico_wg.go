@@ -21,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
@@ -53,60 +54,6 @@ type calicoPeerNode struct {
 	ipipTunnelIP     net.IP
 	podCIDRs         []net.IPNet
 	matchedWGAllowed []net.IPNet
-}
-
-func isNodeReady(n *corev1.Node) bool {
-	if n == nil {
-		return false
-	}
-	for _, c := range n.Status.Conditions {
-		if c.Type == corev1.NodeReady {
-			return c.Status == corev1.ConditionTrue
-		}
-	}
-	return false
-}
-
-func nodeInternalIP(n *corev1.Node) string {
-	for _, a := range n.Status.Addresses {
-		if a.Type == corev1.NodeInternalIP && strings.TrimSpace(a.Address) != "" {
-			return strings.TrimSpace(a.Address)
-		}
-	}
-	if raw := strings.TrimSpace(n.Annotations["projectcalico.org/IPv4Address"]); raw != "" {
-		ipStr, _, _ := strings.Cut(raw, "/")
-		if ip := net.ParseIP(strings.TrimSpace(ipStr)); ip != nil && ip.To4() != nil {
-			return ip.To4().String()
-		}
-	}
-	return ""
-}
-
-func nodeIPv4PodCIDRs(n *corev1.Node) []net.IPNet {
-	raw := n.Spec.PodCIDRs
-	if len(raw) == 0 && strings.TrimSpace(n.Spec.PodCIDR) != "" {
-		raw = []string{n.Spec.PodCIDR}
-	}
-	var out []net.IPNet
-	seen := make(map[string]struct{}, len(raw))
-	for _, s := range raw {
-		ip, cidr, err := net.ParseCIDR(strings.TrimSpace(s))
-		if err != nil || cidr == nil || ip.To4() == nil {
-			continue
-		}
-		ones, bits := cidr.Mask.Size()
-		if bits != 32 || ones <= 0 {
-			continue
-		}
-		norm := net.IPNet{IP: ip.To4().Mask(cidr.Mask), Mask: cidr.Mask}
-		key := norm.String()
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
-		out = append(out, norm)
-	}
-	return out
 }
 
 func wgEndpointIP(endpoint string) string {
@@ -215,11 +162,53 @@ func (c *CalicoCheck) clearWGPeerState(myNode string) {
 	clear(c.wgSamples)
 }
 
+func censusNodeInternalIP(n kubeutil.CensusNode) string {
+	for _, addr := range n.InternalIPs {
+		if trimmed := strings.TrimSpace(addr); trimmed != "" {
+			return trimmed
+		}
+	}
+	if raw := strings.TrimSpace(n.Annotations["projectcalico.org/IPv4Address"]); raw != "" {
+		ipStr, _, _ := strings.Cut(raw, "/")
+		if ip := net.ParseIP(strings.TrimSpace(ipStr)); ip != nil && ip.To4() != nil {
+			return ip.To4().String()
+		}
+	}
+	return ""
+}
+
+func censusNodeIPv4PodCIDRs(n kubeutil.CensusNode) []net.IPNet {
+	raw := n.PodCIDRs
+	if len(raw) == 0 && strings.TrimSpace(n.PodCIDR) != "" {
+		raw = []string{n.PodCIDR}
+	}
+	var out []net.IPNet
+	seen := make(map[string]struct{}, len(raw))
+	for _, s := range raw {
+		ip, cidr, err := net.ParseCIDR(strings.TrimSpace(s))
+		if err != nil || cidr == nil || ip.To4() == nil {
+			continue
+		}
+		ones, bits := cidr.Mask.Size()
+		if bits != 32 || ones <= 0 {
+			continue
+		}
+		norm := net.IPNet{IP: ip.To4().Mask(cidr.Mask), Mask: cidr.Mask}
+		key := norm.String()
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, norm)
+	}
+	return out
+}
+
 // checkCalicoWGAndRoutes runs both the wireguard.cali zombie peer detector and
 // the cross-node pod-CIDR route stall detector, sharing one cluster Nodes read.
 func (c *CalicoCheck) checkCalicoWGAndRoutes(ctx context.Context, e *wdeps.CycleEnv, felix *corev1.Pod) {
 	myNode := c.localNodeName(felix)
-	if c.d.Cfg.Client == nil || myNode == "" {
+	if (c.d.Cfg.Client == nil && c.d.Cfg.Census == nil) || myNode == "" {
 		c.clearWGPeerState(myNode)
 		c.crossNodeRouteFails = 0
 		setCalicoRouteStallActive(c.d, myNode, calicoRouteKindCrossNodeCIDR, 0)
@@ -228,25 +217,39 @@ func (c *CalicoCheck) checkCalicoWGAndRoutes(ctx context.Context, e *wdeps.Cycle
 		return
 	}
 
-	nodes, err := c.d.Cfg.Client.CoreV1().Nodes().List(ctx, metav1.ListOptions{ResourceVersion: "0"})
-	if err != nil {
-		// Transient API failure — preserve existing streaks/latches (inconclusive).
-		return
+	var censusNodes []kubeutil.CensusNode
+	if c.d.Cfg.Census != nil {
+		var ok bool
+		censusNodes, ok = c.d.Cfg.Census.Nodes(ctx)
+		if !ok {
+			// Census unsynced/unhealthy — preserve existing streaks/latches (inconclusive).
+			return
+		}
+	} else {
+		nodes, err := c.d.Cfg.Client.CoreV1().Nodes().List(ctx, metav1.ListOptions{ResourceVersion: "0"})
+		if err != nil {
+			// Transient API failure — preserve existing streaks/latches (inconclusive).
+			return
+		}
+		censusNodes = make([]kubeutil.CensusNode, len(nodes.Items))
+		for i := range nodes.Items {
+			censusNodes[i] = kubeutil.ProjectNode(&nodes.Items[i])
+		}
 	}
 
-	peers := make([]calicoPeerNode, 0, len(nodes.Items))
-	for i := range nodes.Items {
-		n := &nodes.Items[i]
-		if n.Name == myNode || n.DeletionTimestamp != nil || !isNodeReady(n) {
+	peers := make([]calicoPeerNode, 0, len(censusNodes))
+	for i := range censusNodes {
+		n := censusNodes[i]
+		if n.Name == myNode || n.Deleting || !n.NodeReady {
 			continue
 		}
 		peers = append(peers, calicoPeerNode{
 			name:          n.Name,
-			internalIP:    nodeInternalIP(n),
+			internalIP:    censusNodeInternalIP(n),
 			wgPubKey:      strings.TrimSpace(n.Annotations["projectcalico.org/WireguardPublicKey"]),
 			vxlanTunnelIP: net.ParseIP(strings.TrimSpace(n.Annotations["projectcalico.org/IPv4VXLANTunnelAddr"])).To4(),
 			ipipTunnelIP:  net.ParseIP(strings.TrimSpace(n.Annotations["projectcalico.org/IPv4IPIPTunnelAddr"])).To4(),
-			podCIDRs:      nodeIPv4PodCIDRs(n),
+			podCIDRs:      censusNodeIPv4PodCIDRs(n),
 		})
 	}
 	sort.Slice(peers, func(i, j int) bool { return peers[i].name < peers[j].name })

@@ -6,7 +6,9 @@ package cilium_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +22,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/cilium"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
@@ -609,4 +612,89 @@ func TestWGExpectedFromReadyNodeFallbackViaClusterCensus(t *testing.T) {
 	if !strings.Contains(wgLog(t, e), "allowed_ips=1 expected=2") {
 		t.Fatalf("expected allowed_ips=1 expected=2 from ClusterCensus 3 ready workers; log=\n%s", wgLog(t, e))
 	}
+}
+
+func TestCiliumWGNativeNetlinkPeersAndErrorHandling(t *testing.T) {
+	cidr := func(s string) net.IPNet {
+		_, n, err := net.ParseCIDR(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return *n
+	}
+
+	t.Run("netlink_peers_detects_wiped_and_zombie_peers_without_shell_exec", func(t *testing.T) {
+		e := fixture(t)
+		e.MkCiliumTask(t, 4260)
+		if err := os.MkdirAll(filepath.Join(e.SysNet, "cilium_wg0"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		e.UnixBody = []byte(`{"cluster":{"nodes":[{},{}]}}`)
+		now := time.Unix(1_800_000_000, 0)
+		e.H.Cfg.Seams.Cilium.MonotonicNow = func() time.Time { return now }
+		e.H.Cfg.Seams.Cilium.WGDump = func(context.Context, *hostexec.Runner) (string, error) {
+			t.Fatal("shell WGDump must not be called when native WGPeersFn is wired")
+			return "", nil
+		}
+
+		var nlPeers []netlinkx.WGPeer
+		e.H.Cfg.Seams.Cilium.WGPeersFn = func(pid int, iface string) ([]netlinkx.WGPeer, error) {
+			if pid != 1 || iface != "cilium_wg0" {
+				t.Fatalf("WGPeersFn(%d, %q), want (1, cilium_wg0)", pid, iface)
+			}
+			return nlPeers, nil
+		}
+		env := &wdeps.CycleEnv{APIOK: true, WorkerActive: true}
+
+		// Cycles 1-3: pubA healthy (rx advancing), pubB wiped (empty AllowedIPs -> "(none)"),
+		// actual=1 < expected=2 -> latches after ConsecNeeded=2.
+		for i := range 2 {
+			now = now.Add(time.Minute)
+			nlPeers = []netlinkx.WGPeer{
+				{
+					PublicKey:     "pubA",
+					Endpoint:      "10.0.0.2:51871",
+					LastHandshake: now.Add(-30 * time.Second),
+					RxBytes:       uint64(1000 + i*100),
+					TxBytes:       uint64(2000 + i*100),
+					AllowedIPs:    []net.IPNet{cidr("10.244.1.0/24")},
+				},
+				{
+					PublicKey:  "pubB",
+					AllowedIPs: nil, // wiped peer
+				},
+			}
+			wdepstest.Check[*cilium.CiliumWGCheck](e.H, wdeps.CheckCiliumWG).Run(t.Context(), env)
+		}
+		if !e.H.State.Exists(latchdefs.LatchCiliumWGPeerWipe) {
+			t.Fatalf("expected LatchCiliumWGPeerWipe from netlink WGPeersFn; log=\n%s", wgLog(t, e))
+		}
+		if len(e.Kills) == 0 {
+			t.Fatal("expected cilium-agent SIGKILL from netlink WGPeersFn deficit")
+		}
+	})
+
+	t.Run("netlink_error_aborts_inconclusive_without_shell_fallback", func(t *testing.T) {
+		e := fixture(t)
+		e.MkCiliumTask(t, 4261)
+		if err := os.MkdirAll(filepath.Join(e.SysNet, "cilium_wg0"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		e.UnixBody = []byte(`{"cluster":{"nodes":[{},{}]}}`)
+		e.H.Cfg.Seams.Cilium.WGDump = func(context.Context, *hostexec.Runner) (string, error) {
+			t.Fatal("shell WGDump must not be called on netlink error")
+			return "", nil
+		}
+		e.H.Cfg.Seams.Cilium.WGPeersFn = func(int, string) ([]netlinkx.WGPeer, error) {
+			return nil, errors.New("netlink EPERM")
+		}
+		env := &wdeps.CycleEnv{APIOK: true, WorkerActive: true}
+		wdepstest.Check[*cilium.CiliumWGCheck](e.H, wdeps.CheckCiliumWG).Run(t.Context(), env)
+		if e.H.State.Exists(latchdefs.LatchCiliumWGPeerWipe) {
+			t.Fatal("netlink error must fail closed/inconclusive without latching")
+		}
+		if !strings.Contains(wgLog(t, e), "netlink probe failed") {
+			t.Fatalf("expected netlink probe failed suspect log, got:\n%s", wgLog(t, e))
+		}
+	})
 }

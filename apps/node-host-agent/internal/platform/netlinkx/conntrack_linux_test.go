@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
 )
@@ -450,4 +451,94 @@ func TestConntrackInNetNSQuarantineAndTimeoutChecks(t *testing.T) {
 	}); err == nil || fsRecv.closed != 1 {
 		t.Fatalf("socket recv timeout fail: err=%v closed=%d", err, fsRecv.closed)
 	}
+}
+
+func TestDumpConntrackFamilyFilteredIntoStreaming(t *testing.T) {
+	raws := realisticCtRawFixtures()
+
+	t.Run("streams_mixed_v4_v6_and_filters_inline", func(t *testing.T) {
+		var out []ConntrackFlow
+		// Pre-populate one flow to verify startLen preservation on retry.
+		out = append(out, ConntrackFlow{ID: 999})
+		var attempts int
+		execIter := func(family uint8, fn func([]byte) bool) error {
+			attempts++
+			if attempts == 1 {
+				// Emit a matching row before ErrDumpInterrupted; retry must rewind it.
+				_ = fn(raws[5])
+				return netlink.ErrDumpInterrupted
+			}
+			for _, raw := range raws {
+				if raw[0] == family {
+					if !fn(raw) {
+						break
+					}
+				}
+			}
+			return nil
+		}
+		filter := ConntrackFilter{Proto: unix.IPPROTO_UDP, UnrepliedOnly: true, DNATOnly: true}
+		if err := dumpConntrackFamilyFilteredInto(execIter, unix.AF_INET6, filter, &out); err != nil {
+			t.Fatalf("dumpConntrackFamilyFilteredInto: %v", err)
+		}
+		if attempts != 2 {
+			t.Fatalf("attempts = %d, want 2 after ErrDumpInterrupted", attempts)
+		}
+		if len(out) != 2 || out[0].ID != 999 || out[1].ID != 106 {
+			t.Fatalf("out = %+v, want pre-existing ID 999 + matched ID 106", out)
+		}
+	})
+
+	t.Run("parse_error_stops_without_retry_and_rewinds", func(t *testing.T) {
+		out := []ConntrackFlow{{ID: 888}}
+		var attempts int
+		var seenAfterBad bool
+		execIter := func(_ uint8, fn func([]byte) bool) error {
+			attempts++
+			if !fn(raws[4]) {
+				return nil
+			}
+			if !fn([]byte{2, 0}) {
+				return nil
+			}
+			seenAfterBad = true
+			fn(raws[4])
+			return nil
+		}
+		err := dumpConntrackFamilyFilteredInto(execIter, unix.AF_INET, ConntrackFilter{Proto: unix.IPPROTO_UDP}, &out)
+		if err == nil {
+			t.Fatal("expected parse error")
+		}
+		if attempts != 1 || seenAfterBad {
+			t.Fatalf("attempts=%d seenAfterBad=%v, want 1/false", attempts, seenAfterBad)
+		}
+		if len(out) != 1 || out[0].ID != 888 {
+			t.Fatalf("out = %+v, want rewind to pre-existing ID 888", out)
+		}
+	})
+
+	t.Run("zero_allocs_when_streaming_non_matching_flows", func(t *testing.T) {
+		var out []ConntrackFlow
+		execIter := func(_ uint8, fn func([]byte) bool) error {
+			for range 10 {
+				if !fn(raws[0]) { // TCP flow rejected by UDP filter
+					break
+				}
+			}
+			return nil
+		}
+		filter := ConntrackFilter{Proto: unix.IPPROTO_UDP}
+		allocs := testing.AllocsPerRun(50, func() {
+			out = out[:0]
+			if err := dumpConntrackFamilyFilteredInto(execIter, unix.AF_INET, filter, &out); err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if len(out) != 0 {
+				t.Fatalf("unexpected matches: %d", len(out))
+			}
+		})
+		if allocs > 2 {
+			t.Fatalf("streaming non-matching dump allocs = %v, want <=2 (closure/struct only)", allocs)
+		}
+	})
 }

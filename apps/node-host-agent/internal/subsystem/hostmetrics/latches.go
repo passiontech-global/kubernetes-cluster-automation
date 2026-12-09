@@ -106,8 +106,13 @@ func (l *Latches) refreshLatches(ctx context.Context) {
 		ie.probed++
 	}
 	c.updateInodePressureLatch(ie)
-	// Refresh the bounded LocalPV du walk off the scrape hotpath.
+	// Refresh the bounded LocalPV du walk and heavy 60s walks (/proc,
+	// cgroup scopes, TCP netlink census) off the scrape hotpath before
+	// kernelfail runs so ProcCount reuses the fresh /proc snapshot.
 	c.refreshLocalPV()
+	c.refreshProcSnapshot()
+	c.refreshSystemdScopes()
+	c.refreshTCPCensus(false)
 	// kernel-keys-pressure: kernel keyring quota pressure.
 	if ratio, ok := c.kernelKeysUsedRatio(); ok {
 		l.updateKernelKeysLatch(ratio)
@@ -128,6 +133,10 @@ func (l *Latches) refreshLatches(ctx context.Context) {
 	// fixed order. Lives in the kernelfail subpackage; ticker-only
 	// — a scrape-side drain would steal records from this loop.
 	c.kf.Refresh(ctx)
+	// Publish background inotify and eBPF fdinfo/bpffs/vmallocinfo snapshots
+	// after kernelfail.Refresh (reusing its 60s singleflight /proc/*/fd sweep).
+	c.refreshInotifySnapshot()
+	c.refreshEBPFSnapshot()
 	// BUG-H6: while a latch stays held keep its mtime fresh so the
 	// janitor's LatchMaxAge reap can't retire an active signal.
 	// Restrict strictly to hostmetrics-owned latches that have an active

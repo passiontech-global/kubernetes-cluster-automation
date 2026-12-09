@@ -2,6 +2,7 @@ package concoursecache
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"golang.org/x/sys/unix"
 )
 
 // node-deps: .cas-work-* and .cas-restore-* staging dirs prune after 61m,
@@ -652,5 +654,135 @@ func TestGlobalSafetyCapGoModFloor(t *testing.T) {
 	scaledSmall := scaleMarksForTarget(small, 200<<20, 100<<20)
 	if scaledSmall.GoModHighMark != 50<<20 || scaledSmall.GoModLowMark != 25<<20 {
 		t.Fatalf("small marks unexpectedly clamped: (%d, %d)", scaledSmall.GoModHighMark, scaledSmall.GoModLowMark)
+	}
+}
+
+func TestGocacheprogSkipsACJSONDecodeWhenUnexpiredAndUnderCap(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not block root reads")
+	}
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("acskip"))
+	l1 := filepath.Join(sc, "go-build")
+
+	acHex := strings.Repeat("a", 64)
+	casHex := strings.Repeat("b", 64)
+	// Both ac/ (10h) and cas/ (10h) are past 2h grace but well under 72h MaxAge,
+	// and total size is far below GoBuildHighMark.
+	acPath := ccFile(t, filepath.Join(l1, "ac", acHex[:2], acHex), 0, 10*time.Hour)
+	if err := os.WriteFile(acPath, []byte(fmt.Sprintf(`{"cas_id":%q}`, casHex)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old10h := time.Now().Add(-10 * time.Hour)
+	if err := os.Chtimes(acPath, old10h, old10h); err != nil {
+		t.Fatal(err)
+	}
+	casPath := ccFile(t, filepath.Join(l1, "cas", casHex[:2], casHex), 16, 10*time.Hour)
+
+	// Make ac/ unreadable: because !ds.hasExpiredData && !overAggregateCap,
+	// pass-1 must skip decoding ac/ JSON altogether (no error, files preserved).
+	if err := os.Chmod(acPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(acPath, 0o644) }()
+
+	p := ccPruner(t, nil)
+	p.pruneGoBuild(context.Background(), sc, p.cfg, logger())
+	ccPresent(t, acPath)
+	ccPresent(t, casPath)
+}
+
+func TestRemoveTreeRootRejectsNestedCrossDeviceMount(t *testing.T) {
+	for _, allowChmod := range []bool{false, true} {
+		name := "no-chmod"
+		if allowChmod {
+			name = "allow-chmod"
+		}
+		t.Run(name, func(t *testing.T) {
+			base := t.TempDir()
+			target := filepath.Join(base, "target")
+			submount := filepath.Join(target, "a", "submount")
+			subfile := filepath.Join(submount, "keep.txt")
+			ccFile(t, subfile, 4, 0)
+
+			parentRoot, err := openDirRootNoSymlink(base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = parentRoot.Close() }()
+			parentDev, ok := rootDevID(parentRoot)
+			if !ok {
+				t.Fatal("rootDevID(parent) failed")
+			}
+
+			err = removeTreeRootWithStat(parentRoot, "target", allowChmod, func(b *dirFDBatch, rel string) (unix.Stat_t, error) {
+				st, serr := b.fstatat(rel)
+				if serr != nil {
+					return unix.Stat_t{}, serr
+				}
+				if rel == "a/submount" {
+					st.Dev = parentDev + 1
+				}
+				return st, nil
+			})
+			if !errors.Is(err, errCrossDeviceMount) {
+				t.Fatalf("removeTreeRootWithStat err=%v, want errCrossDeviceMount", err)
+			}
+			ccPresent(t, subfile)
+		})
+	}
+}
+
+func TestSummarizePartitionUsagePass2SkipsWalkedAndEstimateAvoidsOverScale(t *testing.T) {
+	scRootDir := filepath.Join(t.TempDir(), "sc")
+	ccFile(t, filepath.Join(scRootDir, "extra", "f.bin"), 32, 0)
+	ccFile(t, filepath.Join(scRootDir, "pr", "ignored.bin"), 16, 0)
+
+	root, err := openDirRootNoSymlink(scRootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+
+	// Pass 1: "extra" is unwalked, "pr" is skipped when skipPR=true.
+	pass1 := summarizePartitionUsageRoot(context.Background(), root, map[string]uint64{"pr": 0}, true, nil)
+	extraSz, ok := pass1.unwalked.entries["extra"]
+	if !ok || extraSz == 0 {
+		t.Fatalf("expected non-zero pass1 unwalked entry for extra, got %+v", pass1.unwalked)
+	}
+
+	// Pass 2: suppose "extra" was now walked (with updated size 4096);
+	// Pass 2 must NOT double-count pass1's priorUnwalked["extra"].
+	pass2 := summarizePartitionUsageRoot(context.Background(), root, map[string]uint64{"pr": 0, "extra": 4096}, true, pass1.unwalked)
+	wantPass2 := pass1.unwalked.rootBlocks + 4096
+	if pass2.total != wantPass2 {
+		t.Fatalf("pass2 total = %d, want %d (must not double-count extra)", pass2.total, wantPass2)
+	}
+
+	// estimatePartitionAfterCap: when applyPressureLimits's LowMarks already
+	// bring total <= GlobalLowMark, scaleMarksForTarget must not be needed.
+	cfg := Config{
+		GoBuildHighMark: 8 << 30,
+		GoBuildLowMark:  4 << 30,
+		BuildHighMark:   4 << 30,
+		BuildLowMark:    2 << 30,
+		GlobalHighMark:  6 << 30,
+		GlobalLowMark:   5 << 30,
+	}
+	trimEff := applyPressureLimits(cfg, false)
+	estSufficient := estimatePartitionAfterCap(map[string]uint64{
+		"go-build": 7 << 30,
+	}, trimEff)
+	if estSufficient != uint64(4<<30) || int64(estSufficient) > cfg.GlobalLowMark {
+		t.Fatalf("estSufficient = %d, want %d (<= GlobalLowMark %d)", estSufficient, int64(4<<30), cfg.GlobalLowMark)
+	}
+
+	// When capped low marks still leave estTotal > GlobalLowMark, estimator reports excess.
+	estShort := estimatePartitionAfterCap(map[string]uint64{
+		"go-build": 7 << 30,
+		"nx":       3 << 30, // age-only bucket keeps full size in estimate
+	}, trimEff)
+	if estShort != uint64(7<<30) || int64(estShort) <= cfg.GlobalLowMark {
+		t.Fatalf("estShort = %d, want %d (> GlobalLowMark %d)", estShort, int64(7<<30), cfg.GlobalLowMark)
 	}
 }

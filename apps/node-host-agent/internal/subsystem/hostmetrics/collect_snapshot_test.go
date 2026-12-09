@@ -14,6 +14,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
@@ -154,5 +155,92 @@ func TestCollectOffloadsLocalPVAndFSProbes(t *testing.T) {
 	}
 	if !strings.Contains(string(prom), `node_host_agent_filesystem_inodes_total{mount="/mnt/hung",node="node-a"} 200`) {
 		t.Fatalf("WriteTextfile did not render fresh inodes:\n%s", string(prom))
+	}
+}
+
+func TestCollectOffloadsProcCgroupFDAndTCPWalks(t *testing.T) {
+	cfg, _ := fixture(t)
+	now := time.Unix(1760000000, 0)
+	cfg.Clock = timex.NewCell(func() time.Time { return now })
+	cfg.collectCacheTTL = 10 * time.Second
+
+	// Seed a zombie process, a cri-containerd scope, and an inotify fdinfo entry.
+	testutil.WriteFile(t, filepath.Join(cfg.ProcRoot, "123", "stat"), "123 (sleep) Z 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 0\n")
+	mkFdinfo(t, cfg.ProcRoot, 123, 4, 8)
+	testutil.WriteFile(t, cfg.InotifyMaxInstancesFile, "128\n")
+	testutil.WriteFile(t, cfg.InotifyMaxWatchesFile, "1024\n")
+	if err := os.MkdirAll(filepath.Join(cfg.CgroupRoot, "kubepods.slice", "cri-containerd-abc.scope"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var tcpCalls atomic.Int32
+	cfg.TCPCensusFn = func(int) (netlinkx.TCPCensus, error) {
+		tcpCalls.Add(1)
+		return netlinkx.TCPCensus{States: map[uint8]int{1: 7}}, nil
+	}
+
+	c := New(cfg)
+	// Before Latches runs, Collect does not run synchronous heavy walks.
+	if _, ok := metricValue(t, c, "node_host_agent_processes_zombie_count", map[string]string{"node": "node-a"}); ok {
+		t.Fatal("expected zombie_count absent before background refresh")
+	}
+	if got := tcpCalls.Load(); got != 0 {
+		t.Fatalf("Collect called TCPCensusFn synchronously (%d times), want 0", got)
+	}
+
+	// Background refresh populates all 60s caches.
+	c.Latches().refreshLatches(context.Background())
+	if got := tcpCalls.Load(); got != 1 {
+		t.Fatalf("refreshLatches TCPCensusFn calls = %d, want 1", got)
+	}
+	now = now.Add(11 * time.Second)
+
+	// Replace TCPCensusFn with a blocking stub; Collect must return immediately from cache.
+	release := make(chan struct{})
+	defer close(release)
+	c.cfg.TCPCensusFn = func(int) (netlinkx.TCPCensus, error) {
+		tcpCalls.Add(1)
+		<-release
+		return netlinkx.TCPCensus{}, nil
+	}
+
+	start := time.Now()
+	if v, ok := metricValue(t, c, "node_host_agent_processes_zombie_count", map[string]string{"node": "node-a"}); !ok || v != 1 {
+		t.Fatalf("cached zombie_count = (%v, %v), want 1", v, ok)
+	}
+	if v, ok := metricValue(t, c, "node_host_agent_systemd_scopes_count", map[string]string{"node": "node-a"}); !ok || v != 1 {
+		t.Fatalf("cached systemd_scopes_count = (%v, %v), want 1", v, ok)
+	}
+	if v, ok := metricValue(t, c, "node_host_agent_inotify_watches_used_ratio", map[string]string{"node": "node-a"}); !ok || v <= 0 {
+		t.Fatalf("cached inotify_watches_used_ratio = (%v, %v), want >0", v, ok)
+	}
+	if v, ok := metricValue(t, c, "node_host_agent_sockstat_tcp_state_sockets", map[string]string{"node": "node-a", "state": "established"}); !ok || v != 7 {
+		t.Fatalf("cached tcp established = (%v, %v), want 7", v, ok)
+	}
+	if elapsed := time.Since(start); elapsed >= 250*time.Millisecond {
+		t.Fatalf("Collect blocked %v, want non-blocking cache hit", elapsed)
+	}
+	if got := tcpCalls.Load(); got != 1 {
+		t.Fatalf("Collect invoked TCPCensusFn (%d calls), want cached 1", got)
+	}
+
+	// WriteTextfile preserves fresh synchronous evaluation.
+	c.cfg.TCPCensusFn = func(int) (netlinkx.TCPCensus, error) {
+		tcpCalls.Add(1)
+		return netlinkx.TCPCensus{States: map[uint8]int{1: 19}}, nil
+	}
+	outDir := t.TempDir()
+	if err := c.WriteTextfile(outDir); err != nil {
+		t.Fatalf("WriteTextfile: %v", err)
+	}
+	if got := tcpCalls.Load(); got != 2 {
+		t.Fatalf("WriteTextfile TCPCensusFn calls = %d, want 2 (fresh)", got)
+	}
+	prom, err := os.ReadFile(filepath.Join(outDir, TextfileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(prom), `node_host_agent_sockstat_tcp_state_sockets{node="node-a",state="established"} 19`) {
+		t.Fatalf("WriteTextfile did not render fresh TCP state:\n%s", string(prom))
 	}
 }

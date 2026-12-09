@@ -70,42 +70,16 @@ type memInfo struct {
 // a missing MemTotal or MemAvailable means "unreadable".
 func readMeminfo(d *wdeps.Deps) memInfo {
 	var m memInfo
-	data, err := os.ReadFile(filepath.Join(d.Cfg.ProcRoot, "meminfo"))
-	if err != nil {
+	mi, err := procfs.ReadMeminfo(filepath.Join(d.Cfg.ProcRoot, "meminfo"))
+	if err != nil || !mi.HasMemTotal || !mi.HasMemAvailable || mi.MemTotalKB == 0 {
 		return m
 	}
-	var total, avail, slab, slabRec, pageTables int64
-	var sawTotal, sawAvail bool
-	for line := range strings.SplitSeq(string(data), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 2 {
-			continue
-		}
-		v, err := strconv.ParseInt(f[1], 10, 64)
-		if err != nil {
-			continue
-		}
-		switch f[0] {
-		case "MemTotal:":
-			total, sawTotal = v, true
-		case "MemAvailable:":
-			avail, sawAvail = v, true
-		case "SUnreclaim:":
-			slab = v
-		case "SReclaimable:":
-			slabRec = v
-		case "PageTables:", "SecPageTables:":
-			// pagetables-memory-guard: page-table memory is kernel memory outside
-			// SUnreclaim — a leaking/mapping-heavy workload grows it
-			// invisibly to the slab ratio.
-			pageTables += v
-		}
-	}
-	if !sawTotal || !sawAvail || total <= 0 {
-		return m
-	}
-	m.totalKB, m.availKB, m.slabUnrecKB, m.slabRecKB, m.pageTablesKB, m.parsed =
-		total, avail, slab, slabRec, pageTables, true
+	m.totalKB = int64(mi.MemTotalKB)
+	m.availKB = int64(mi.MemAvailableKB)
+	m.slabUnrecKB = int64(mi.SUnreclaimKB)
+	m.slabRecKB = int64(mi.SReclaimableKB)
+	m.pageTablesKB = int64(mi.PageTablesKB + mi.SecPageTablesKB)
+	m.parsed = true
 	return m
 }
 

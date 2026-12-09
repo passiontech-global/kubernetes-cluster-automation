@@ -87,6 +87,25 @@ func (c *Collector) cachedProcs() (map[string]procScan, bool) {
 	return c.proc.procs, c.proc.scanned
 }
 
+type procScanSnapshot struct {
+	procs map[string]procScan
+	ok    bool
+}
+
+func (c *Collector) refreshProcSnapshot() (map[string]procScan, bool) {
+	procs, ok := c.procSnapshot()
+	c.procCached.Store(&procScanSnapshot{procs: procs, ok: ok})
+	return procs, ok
+}
+
+func (c *Collector) cachedProcSnapshot() (map[string]procScan, bool) {
+	snap := c.procCached.Load()
+	if snap == nil {
+		return nil, false
+	}
+	return snap.procs, snap.ok
+}
+
 // sweepProcs walks ProcRoot once collecting every pid's read set —
 // nil when the root doesn't list. Failed per-pid reads degrade that
 // pid's fields (0/""/-1), never the walk.

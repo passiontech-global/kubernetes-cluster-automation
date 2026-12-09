@@ -268,14 +268,28 @@ func (c *CiliumWGCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckCiliumWG, "ok")
 		return
 	}
-	// Prefer the full `wg show cilium_wg0 dump` evidence —
-	// it carries per-peer transfer counters and handshakes, so
-	// zombie peers (tx flowing, rx dead, stale/no handshake) can be
-	// excluded from the healthy count. The dump exec failing keeps
-	// the cilium-wg-peer-gc allowed-ips count path (backward compatibility).
-	peers, dumpErr := c.d.Cfg.Seams.Cilium.WGDumpPeers(ctx, c.d.Cfg.HostExec)
-	if dumpErr != nil {
-		peers = nil
+	// Query WireGuard peer runtime stats natively via NETLINK_GENERIC
+	// (netlinkx.WGDevicePeers) to avoid shelling out to `wg show` every cycle;
+	// fall back to the legacy WGDump/WGAllowedIPsOn seams only when WGPeersFn
+	// is nil (legacy WGDump test fixtures).
+	var (
+		peers   []wdeps.WGDumpPeer
+		dumpErr error
+	)
+	if c.d.Cfg.Seams.Cilium.WGPeersFn != nil {
+		nlPeers, nerr := c.d.Cfg.Seams.Cilium.WGPeersFn(1, wgIface)
+		if nerr != nil {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: cilium-wg-peers netlink probe failed: %v — inconclusive, keeping state", nerr))
+			c.d.CycleResult(wdeps.CheckCiliumWG, "abort")
+			return
+		}
+		peers = wdeps.NetlinkWGPeersToDump(nlPeers)
+	} else {
+		peers, dumpErr = c.d.Cfg.Seams.Cilium.WGDumpPeers(ctx, c.d.Cfg.HostExec)
+		if dumpErr != nil {
+			peers = nil
+		}
 	}
 	actual, err := 0, error(nil)
 	if peers != nil {

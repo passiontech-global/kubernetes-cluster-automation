@@ -77,6 +77,11 @@ type Deps struct {
 	pgMu         sync.Mutex
 	pgPools      map[pgPoolKey]pgPoolEntry
 	wireWarnOnce *sync.Once
+
+	envMu      sync.Mutex
+	envPath    string
+	envStatKey string
+	envData    string
 }
 
 // nameMemoTTL bounds how long a resolved container name is reused —

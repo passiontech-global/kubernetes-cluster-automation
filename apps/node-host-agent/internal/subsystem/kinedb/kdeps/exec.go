@@ -7,7 +7,6 @@ package kdeps
 
 import (
 	"context"
-	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -213,15 +212,15 @@ func (d *Deps) ContainersRunning(ctx context.Context, names ...string) []bool {
 	return out
 }
 
-// Creds re-reads the stack .env every cycle — the backend_env check
-// exists to catch credential drift, so caching would hide it.
+// Creds reads the stack .env (stat-cached via fsx.FileStatKey so unchanged
+// files skip disk reads while any edit/rotation invalidates immediately).
 func (d *Deps) Creds() (user, pass string, ok bool) {
-	data, err := os.ReadFile(d.Cfg.EnvFile)
+	data, err := d.readEnvFileCached()
 	if err != nil {
 		return "", "", false
 	}
-	user = EnvValue(string(data), "POSTGRES_USER")
-	pass = EnvValue(string(data), "POSTGRES_PASSWORD")
+	user = EnvValue(data, "POSTGRES_USER")
+	pass = EnvValue(data, "POSTGRES_PASSWORD")
 	return user, pass, user != "" && pass != ""
 }
 
