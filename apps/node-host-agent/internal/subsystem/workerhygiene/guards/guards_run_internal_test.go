@@ -1217,11 +1217,14 @@ func TestDentryStateUnusedAndGuardNegativeDentry(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(dropPath), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.WriteFile(dropPath, []byte("0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 
 		// Missing dentry-state -> no-op.
 		guardNegativeDentry(d, memInfo{totalKB: 10 << 20, availKB: 1 << 20, slabRecKB: 4 << 20})
-		if _, err := os.Stat(dropPath); err == nil {
-			t.Fatal("drop_caches should not be written when dentry-state is missing")
+		if got, err := os.ReadFile(dropPath); err != nil || string(got) != "0\n" {
+			t.Fatalf("drop_caches should not be written when dentry-state is missing: %q err=%v", got, err)
 		}
 
 		// Below threshold -> records gauge, does not write drop_caches.
@@ -1232,8 +1235,8 @@ func TestDentryStateUnusedAndGuardNegativeDentry(t *testing.T) {
 		if d.Series.DentryUnusedCount != 100 {
 			t.Fatalf("DentryUnusedCount = %d, want 100", d.Series.DentryUnusedCount)
 		}
-		if _, err := os.Stat(dropPath); err == nil {
-			t.Fatal("drop_caches should not be written below threshold")
+		if got, err := os.ReadFile(dropPath); err != nil || string(got) != "0\n" {
+			t.Fatalf("drop_caches should not be written below threshold: %q err=%v", got, err)
 		}
 
 		// Above all thresholds -> writes "2\n" to drop_caches.
@@ -1305,6 +1308,9 @@ func TestDentryStateUnusedAndGuardNegativeDentry(t *testing.T) {
 				if err := os.MkdirAll(filepath.Dir(dropPath), 0o755); err != nil {
 					t.Fatal(err)
 				}
+				if err := os.WriteFile(dropPath, []byte("0\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
 				if err := os.WriteFile(dentryPath, []byte(tc.nrUnused), 0o644); err != nil {
 					t.Fatal(err)
 				}
@@ -1322,15 +1328,20 @@ func TestDentryStateUnusedAndGuardNegativeDentry(t *testing.T) {
 						t.Fatalf("drop_caches = %q, want %q", got, "2\n")
 					}
 					// Cooldown (30m) must suppress immediate second write.
-					if err := os.Remove(dropPath); err != nil {
+					if err := os.WriteFile(dropPath, []byte("0\n"), 0o644); err != nil {
 						t.Fatal(err)
 					}
 					guardNegativeDentry(d, tc.mem)
-					if _, err := os.Stat(dropPath); err == nil {
-						t.Fatal("drop_caches re-written inside 30m cooldown")
+					if got, err := os.ReadFile(dropPath); err != nil || string(got) != "0\n" {
+						t.Fatalf("drop_caches re-written inside 30m cooldown: %q err=%v", got, err)
 					}
-				} else if err == nil {
-					t.Fatalf("unexpected drop_caches write: %q", got)
+				} else {
+					if err != nil {
+						t.Fatalf("read drop_caches: %v", err)
+					}
+					if string(got) != "0\n" {
+						t.Fatalf("unexpected drop_caches write: %q", got)
+					}
 				}
 			})
 		}

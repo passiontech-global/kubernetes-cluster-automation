@@ -647,14 +647,25 @@ func TestEmitCheckEventBoundsNameAndNote(t *testing.T) {
 	// Invalid UTF-8 byte right before multi-byte runes must step by actual byte size (1),
 	// never utf8.RuneLen(utf8.RuneError) == 3 which could split the trailing rune mid-sequence.
 	invalidNote := strings.Repeat("a", 1018) + "\xffééé"
-	if err := e.D.EmitPodEvent(ctx, longPod, "suffix2", "TestReason", invalidNote); err != nil {
+	if err := e.D.EmitPodEvent(ctx, longPod, "suffix2", "TestReasonInvalidUTF8", invalidNote); err != nil {
 		t.Fatalf("EmitPodEvent invalid UTF-8: %v", err)
 	}
 	evs2, err := e.CS.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	gotNote := evs2.Items[len(evs2.Items)-1].Note
+	var gotNote string
+	var found bool
+	for _, item := range evs2.Items {
+		if item.Reason == "TestReasonInvalidUTF8" {
+			gotNote = item.Note
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("missing TestReasonInvalidUTF8 event in %d items", len(evs2.Items))
+	}
 	if len(gotNote) > 1024 || !strings.HasSuffix(gotNote, "...") {
 		t.Fatalf("unexpected bounded note len=%d note=%q", len(gotNote), gotNote)
 	}

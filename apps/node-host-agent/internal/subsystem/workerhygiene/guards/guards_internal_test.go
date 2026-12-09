@@ -357,6 +357,9 @@ func TestGuardKernelSlabLeakEnterClearHysteresis(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(drop), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(drop, []byte("0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if !guardKernelSlabLeak(d, memInfo{totalKB: 1000, slabUnrecKB: 400, parsed: true}) {
 		t.Fatal("enter ratio must hold the latch")
 	}
@@ -370,14 +373,14 @@ func TestGuardKernelSlabLeakEnterClearHysteresis(t *testing.T) {
 
 	// Refresh while latched keeps the latch (budget now spent — no
 	// second write this hour).
-	if err := os.Remove(drop); err != nil {
+	if err := os.WriteFile(drop, []byte("0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if !guardKernelSlabLeak(d, memInfo{totalKB: 1000, slabUnrecKB: 400, parsed: true}) {
 		t.Fatal("latched entry must stay held")
 	}
-	if _, err := os.Stat(drop); !os.IsNotExist(err) {
-		t.Fatal("drop_caches must not re-run inside the 1h budget")
+	if data, err := os.ReadFile(drop); err != nil || string(data) != "0\n" {
+		t.Fatalf("drop_caches must not re-run inside the 1h budget: %q err=%v", data, err)
 	}
 
 	// 0.30 while latched — hysteresis keeps the latch held.
@@ -399,6 +402,9 @@ func TestGuardKernelSlabLeakEnterClearHysteresis(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(dropPT), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(dropPT, []byte("0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if !guardKernelSlabLeak(dPT, memInfo{totalKB: 1000, slabUnrecKB: 400, pageTablesKB: 12345, parsed: true}) {
 		t.Fatal("expected latch on slab ratio 0.40")
 	}
@@ -416,6 +422,9 @@ func TestDropKernelCachesSuccessAndFailure(t *testing.T) {
 	d, _ := gDeps(t)
 	drop := filepath.Join(d.Cfg.ProcRoot, "sys", "vm", "drop_caches")
 	if err := os.MkdirAll(filepath.Dir(drop), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(drop, []byte("0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	dropKernelCaches(d)

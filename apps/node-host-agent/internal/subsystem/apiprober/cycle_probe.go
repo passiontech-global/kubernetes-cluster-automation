@@ -416,5 +416,4 @@ func (p *Prober) logForeignHoldOnce(st *backendState, backendName, svname string
 	logger().Info("drain arbitration: holding HAProxy server in MAINT — other owners remain",
 		"backend", backendName, "haproxyBackend", p.eff.backend,
 		"server", svname, "owners", sorted)
->>>>>>> b3f60f13 (fix(node-host-agent): fix controllerhygiene, kinedb, and apiprober reliability bugs (PR-B5))
 }

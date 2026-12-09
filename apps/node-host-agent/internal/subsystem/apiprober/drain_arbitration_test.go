@@ -444,30 +444,31 @@ func TestEmergencyUndrainBlockedByForeignOwnerAndAllowedWhenOnlyAPIProber(t *tes
 	})
 }
 
-// M-24: tryEnableCompanions only enables companions where apiprober owned a claim,
-// and external-owner hold logs are edge-latched instead of spamming every 30s.
+// M-24: ArbitrateEnable blocks foreign-owned companion recovery, steady-state
+// b.up() does not enable unowned companions, and external-owner hold logs are
+// edge-latched instead of spamming every 30s.
 func TestDrainArbitrationUnownedCompanionsAndEdgeLatchedHoldLog(t *testing.T) {
-	t.Run("unowned_companion_not_enabled_on_primary_recovery", func(t *testing.T) {
+	t.Run("foreign_owned_companion_not_enabled_on_primary_recovery", func(t *testing.T) {
 		dir := t.TempDir()
 		ledger := hoststate.NewHAProxyDrainLedger(dir)
 		bad := newAPIStub(t)
 		good := newAPIStub(t)
 		ha := newFakeHAProxy(t, [2]string{"hub1", bad.addr()}, [2]string{"hub2", good.addr()})
 
-		// apiprober drains primary only (no companion configured at drain time).
 		p, err := New(Config{
-			SocketPath:       ha.sockPath,
-			BackendName:      "kube_apiserver",
-			WatchdogStateDir: dir,
-			DrainLedger:      ledger,
-			Mode:             ModeEnforce,
-			FailCycles:       1,
-			FrozenCycles:     1,
-			RecoverCycles:    1,
-			GapMin:           10,
-			HTTPClient:       bad.srv.Client(),
-			TokenFile:        "",
-			GuardSrc:         NewGuardReloader(t.TempDir()+"/absent.conf", GuardDefaults{}),
+			SocketPath:        ha.sockPath,
+			BackendName:       "kube_apiserver",
+			CompanionBackends: []string{"konn_back"},
+			WatchdogStateDir:  dir,
+			DrainLedger:       ledger,
+			Mode:              ModeEnforce,
+			FailCycles:        1,
+			FrozenCycles:      1,
+			RecoverCycles:     1,
+			GapMin:            10,
+			HTTPClient:        bad.srv.Client(),
+			TokenFile:         "",
+			GuardSrc:          NewGuardReloader(t.TempDir()+"/absent.conf", GuardDefaults{}),
 		}, prometheus.NewRegistry())
 		if err != nil {
 			t.Fatal(err)
@@ -476,10 +477,13 @@ func TestDrainArbitrationUnownedCompanionsAndEdgeLatchedHoldLog(t *testing.T) {
 		good.set(100, 100)
 		p.Cycle(context.Background())
 
-		// Later, konn_back is in CompanionBackends (or manually MAINT) without
-		// apiprober ever claiming konn_back/hub1 in DrainLedger.
-		p.cfg.CompanionBackends = []string{"konn_back"}
-		p.refreshGuard()
+		// ccm_lease_loss also holds companion konn_back/hub1 in MAINT.
+		if err := ledger.EnterFrom("konn_back", "hub1", hoststate.HAProxyOwnerCCMLeaseLoss); err != nil {
+			t.Fatal(err)
+		}
+
+		// Primary recovers (0 remaining owners on primary), so primary is re-enabled;
+		// companion remains held by ccm_lease_loss and MUST NOT be enabled.
 		bad.set(300, 300)
 		before := len(ha.commands())
 		p.Cycle(context.Background())
@@ -489,7 +493,46 @@ func TestDrainArbitrationUnownedCompanionsAndEdgeLatchedHoldLog(t *testing.T) {
 			t.Fatalf("expected primary enable, cmds=%v", newCmds)
 		}
 		if hasCmd(newCmds, "enable server konn_back/hub1") {
-			t.Fatalf("M-24: enabled unowned companion konn_back/hub1: cmds=%v", newCmds)
+			t.Fatalf("enabled foreign-owned companion konn_back/hub1: cmds=%v", newCmds)
+		}
+		if got := ledger.Owners("konn_back", "hub1"); !slices.Equal(got, []string{hoststate.HAProxyOwnerCCMLeaseLoss}) {
+			t.Fatalf("companion owners=%v want [ccm_lease_loss]", got)
+		}
+	})
+
+	t.Run("steady_state_up_does_not_enable_unowned_companions", func(t *testing.T) {
+		dir := t.TempDir()
+		ledger := hoststate.NewHAProxyDrainLedger(dir)
+		s1 := newAPIStub(t)
+		s2 := newAPIStub(t)
+		s1.set(300, 300)
+		s2.set(300, 300)
+		ha := newFakeHAProxy(t, [2]string{"hub1", s1.addr()}, [2]string{"hub2", s2.addr()})
+
+		p, err := New(Config{
+			SocketPath:        ha.sockPath,
+			BackendName:       "kube_apiserver",
+			CompanionBackends: []string{"konn_back"},
+			WatchdogStateDir:  dir,
+			DrainLedger:       ledger,
+			Mode:              ModeEnforce,
+			FailCycles:        1,
+			FrozenCycles:      1,
+			RecoverCycles:     1,
+			GapMin:            10,
+			HTTPClient:        s1.srv.Client(),
+			TokenFile:         "",
+			GuardSrc:          NewGuardReloader(t.TempDir()+"/absent.conf", GuardDefaults{}),
+		}, prometheus.NewRegistry())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for range 3 {
+			p.Cycle(context.Background())
+		}
+		if hasCmd(ha.commands(), "enable server konn_back/hub1") {
+			t.Fatalf("steady-state b.up() enabled unowned companion konn_back/hub1: %v", ha.commands())
 		}
 	})
 

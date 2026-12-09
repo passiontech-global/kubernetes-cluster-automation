@@ -580,6 +580,7 @@ func TestHostOOMCompactMemoryPreDropDentries(t *testing.T) {
 		dentryPath := filepath.Join(d.Cfg.ProcRoot, "sys", "fs", "dentry-state")
 
 		wdepstest.WriteFile(t, compactPath, "0\n")
+		wdepstest.WriteFile(t, dropPath, "0\n")
 		wdepstest.WriteFile(t, dentryPath, "900000 750000 45 0 0 0\n")
 		wdepstest.WriteFile(t, rtLatchPath(t, d, latchdefs.LatchPageAllocFailure), "1\n")
 
@@ -614,6 +615,7 @@ func TestHostOOMCompactMemoryPreDropDentries(t *testing.T) {
 		dentryPath := filepath.Join(d.Cfg.ProcRoot, "sys", "fs", "dentry-state")
 
 		wdepstest.WriteFile(t, compactPath, "0\n")
+		wdepstest.WriteFile(t, dropPath, "0\n")
 		if err := os.Chmod(compactPath, 0o444); err != nil {
 			t.Fatal(err)
 		}
@@ -642,13 +644,14 @@ func TestHostOOMCompactMemoryPreDropDentries(t *testing.T) {
 				dentryPath := filepath.Join(d.Cfg.ProcRoot, "sys", "fs", "dentry-state")
 
 				wdepstest.WriteFile(t, compactPath, "0\n")
+				wdepstest.WriteFile(t, dropPath, "0\n")
 				wdepstest.WriteFile(t, dentryPath, "800000 "+nr+" 45 0 0 0\n")
 				wdepstest.WriteFile(t, rtLatchPath(t, d, latchdefs.LatchPageAllocFailure), "1\n")
 
 				c.compactMemory()
 
-				if _, err := os.Stat(dropPath); !os.IsNotExist(err) {
-					t.Fatalf("drop_caches unexpectedly written for nr_unused=%s", nr)
+				if got := readFileT(t, dropPath); got != "0" {
+					t.Fatalf("drop_caches = %q, want 0 (unmodified) for nr_unused=%s", got, nr)
 				}
 				if got := readFileT(t, compactPath); got != "1" {
 					t.Fatalf("compact_memory = %q, want 1", got)
