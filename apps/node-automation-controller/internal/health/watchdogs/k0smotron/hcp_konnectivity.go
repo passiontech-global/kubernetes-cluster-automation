@@ -36,6 +36,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -62,8 +63,6 @@ const (
 	konnPoisonedWarmupAge = 3 * time.Minute
 	konnMinPodAge         = 10 * time.Minute
 	konnHealCPCooldown    = 30 * time.Minute
-	konnBreakerMaxHeals   = 2
-	konnBreakerWindow     = 3 * time.Hour
 	eventReasonKonnHealed = "K0smotronHCPKonnectivityHealed"
 	eventReasonKonnDryRun = "K0smotronHCPKonnectivityDryRun"
 	eventReasonKonnOutage = "K0smotronHCPKonnectivityOutage"
@@ -111,9 +110,6 @@ func (c *HCPGuardianCheck) ensureKonnState() {
 	}
 	if c.konnRemovedLogAt == nil {
 		c.konnRemovedLogAt = map[types.UID]time.Time{}
-	}
-	if c.konnBreaker == nil {
-		c.konnBreaker = heal.NewTargetBreaker(konnBreakerMaxHeals, konnBreakerWindow)
 	}
 }
 
@@ -318,6 +314,9 @@ func (c *HCPGuardianCheck) reconcileClusterKonnectivity(
 			// Reset streak when this pod had zero differential failures (either healthy
 			// or all siblings also failed during a site outage).
 			delete(c.konnDiffStreak, pod.UID)
+			if len(siteOutageNodes) == 0 {
+				c.RecordTargetHealthy(ctx, CheckNameHCPGuardian, "hcp-konn/"+pod.Namespace+"/"+pod.Name)
+			}
 			continue
 		}
 
@@ -490,6 +489,9 @@ func (c *HCPGuardianCheck) attemptKonnPodHeal(
 		SkipBudget: true,
 		Now:        now,
 	})
+	if unverifiable {
+		c.IncError(healCtx)
+	}
 	if unverifiable || !proceedMaint {
 		log.Info("k0smotron HCP Konnectivity heal blocked: maintenance/partition guard",
 			"cluster", tgt.clusterKey, "pod", pod.Name, "unverifiable", unverifiable)
@@ -538,9 +540,9 @@ func (c *HCPGuardianCheck) attemptKonnPodHeal(
 		return false
 	}
 
-	// Fence 7: TargetBreaker (max 2 / 3h per pod) + fleet HealAllowed budget.
+	// Fence 7: Policy TargetBreaker + fleet HealAllowed budget.
 	breakerTarget := "hcp-konn/" + pod.Namespace + "/" + pod.Name
-	allowedBreaker, breakerReason := c.konnBreaker.TryAcquireTarget(CheckNameHCPGuardian, breakerTarget, now)
+	allowedBreaker, breakerReason := c.TryAcquireTarget(healCtx, CheckNameHCPGuardian, breakerTarget, now)
 	if !allowedBreaker {
 		log.Info("k0smotron HCP Konnectivity heal blocked: TargetBreaker open",
 			"cluster", tgt.clusterKey, "pod", pod.Name, "reason", breakerReason)
@@ -551,8 +553,16 @@ func (c *HCPGuardianCheck) attemptKonnPodHeal(
 		Scope: heal.ScopeClusterWideOnly,
 		Now:   now,
 	})
-	if budgetUnverifiable || !proceedBudget {
-		c.konnBreaker.Refund(CheckNameHCPGuardian, breakerTarget, now)
+	if budgetUnverifiable {
+		c.IncError(healCtx)
+		c.RefundTarget(healCtx, CheckNameHCPGuardian, breakerTarget, now)
+		log.Info("k0smotron HCP Konnectivity heal blocked: maintenance/budget unverifiable",
+			"cluster", tgt.clusterKey, "pod", pod.Name)
+		recordOutcome(konnOutcomeBlockedBreaker)
+		return false
+	}
+	if !proceedBudget {
+		c.RefundTarget(healCtx, CheckNameHCPGuardian, breakerTarget, now)
 		log.Info("k0smotron HCP Konnectivity heal blocked: fleet heal budget exhausted",
 			"cluster", tgt.clusterKey, "pod", pod.Name)
 		recordOutcome(konnOutcomeBlockedBreaker)
@@ -560,23 +570,29 @@ func (c *HCPGuardianCheck) attemptKonnPodHeal(
 	}
 
 	if c.CS == nil {
-		c.konnBreaker.Refund(CheckNameHCPGuardian, breakerTarget, now)
+		c.RefundTarget(healCtx, CheckNameHCPGuardian, breakerTarget, now)
 		c.RefundGrant(healCtx, now)
 		return false
 	}
 
 	deleted, delErr := heal.DeletePod(healCtx, c.CS, &c.konnCPCooldown, tgt.clusterKey, pod, now)
 	if delErr != nil {
-		c.konnBreaker.Refund(CheckNameHCPGuardian, breakerTarget, now)
+		if apierrors.IsForbidden(delErr) || apierrors.IsNotFound(delErr) || apierrors.IsConflict(delErr) {
+			c.RefundTarget(healCtx, CheckNameHCPGuardian, breakerTarget, now)
+			c.RefundGrant(healCtx, now)
+		} else {
+			c.IncError(healCtx)
+		}
 		log.Error(delErr, "k0smotron HCP Konnectivity pod delete failed",
 			"cluster", tgt.clusterKey, "pod", pod.Name)
 		return false
 	}
 	if !deleted {
-		c.konnBreaker.Refund(CheckNameHCPGuardian, breakerTarget, now)
+		c.RefundTarget(healCtx, CheckNameHCPGuardian, breakerTarget, now)
 		c.RefundGrant(healCtx, now)
 		return false
 	}
+	c.Census.MarkPodDeleted(pod.UID)
 
 	// Note: heal.DeletePod already stamped c.konnCPCooldown[tgt.clusterKey];
 	// also persist durable AnnoLastHCPKonnHeal on the K0smotronControlPlane.

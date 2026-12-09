@@ -578,4 +578,50 @@ func TestFluxStuckProgressingDedicatedEnvDryRunAndRefund(t *testing.T) {
 			t.Fatalf("fluxHRReleaseName = %q, want apps-my-release", got)
 		}
 	})
+
+	t.Run("successful controller delete marks pod deleted in SharedCensus", func(t *testing.T) {
+		testutil.CleanupMetric(t, fluxProgressingStuckGauge, "Kustomization", "flux-system", "g5-census")
+		t.Setenv("OPERATOR_WATCHDOG_FLUX_PROGRESSING_DRY_RUN", "false")
+
+		ks := makeFluxProgressingKS("flux-system", "g5-census", "1", "rev1", false, "Unknown", "Progressing", "True", now.Add(-30*time.Minute))
+		deploy, pod, lease := makeFluxControllerInfra("kustomize-controller", "kustomize-controller-leader-election", "kustomize-controller-1", 2, 2*time.Second, now)
+		cs := fake.NewSimpleClientset(deploy, pod, lease)
+		dyn := testutil.NewDynWithCRDs(ks)
+		d := probetest.NewDeps(cs, dyn)
+		chk := newOpWorkqueueTestHarness(d)
+
+		for i := range 2 {
+			sweepTime := now.Add(time.Duration(i) * time.Minute)
+			renewFluxLease(t, cs, "kustomize-controller-leader-election", sweepTime.Add(-2*time.Second))
+			probetest.FreezeNow(d, sweepTime)
+			_ = probetest.Drive(t, t.Context(), d, chk)
+		}
+
+		podLists := 0
+		cs.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			podLists++
+			return false, nil, nil
+		})
+		lastSweep := now.Add(2 * time.Minute)
+		renewFluxLease(t, cs, "kustomize-controller-leader-election", lastSweep.Add(-2*time.Second))
+		probetest.FreezeNow(d, lastSweep)
+		sctx := probetest.SweepCtx(t.Context(), d)
+		_ = chk.Run(sctx)
+
+		if _, err := cs.CoreV1().Pods("flux-system").Get(t.Context(), pod.Name, metav1.GetOptions{}); err == nil {
+			t.Fatal("expected controller pod deleted on 3rd sweep")
+		}
+		podsInSweep, err := d.AllPods(sctx)
+		if err != nil {
+			t.Fatalf("AllPods in same sweep: %v", err)
+		}
+		if podLists != 1 {
+			t.Fatalf("pod list count = %d, want 1 (SharedCensus cache hit)", podLists)
+		}
+		for i := range podsInSweep {
+			if podsInSweep[i].Name == pod.Name {
+				t.Fatalf("deleted pod %s still visible in same-sweep SharedCensus", pod.Name)
+			}
+		}
+	})
 }

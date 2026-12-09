@@ -8,6 +8,7 @@ package hang
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -48,6 +49,8 @@ func NewCPUStealTaintSyncCheck(d *probefw.Deps) probefw.Check {
 		Run:    c.run,
 	})
 }
+
+var errCPUStealPatchSuppressed = errors.New("cpu-steal annotation patch suppressed")
 
 const (
 	CheckNameCPUStealTaintSync = "cpu-steal-taint-sync"
@@ -255,12 +258,18 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, sc *probefw.
 		// re-armed the window would keep an already-quiet worker
 		// tainted a full extra 10m).
 		annoPatch := func(ctx context.Context, data []byte) error {
-			_, err := p.applyMutation(ctx, sc.Deps, n, "stamp-clear-window", now, false, func(pctx context.Context) error {
+			executed, err := p.applyMutation(ctx, sc.Deps, n, "stamp-clear-window", now, false, func(pctx context.Context) error {
 				_, perr := sc.Deps.CS.CoreV1().Nodes().Patch(pctx, n.Name,
 					types.MergePatchType, data, metav1.PatchOptions{})
 				return perr
 			})
-			return err
+			if err != nil {
+				return err
+			}
+			if !executed {
+				return errCPUStealPatchSuppressed
+			}
+			return nil
 		}
 		if condTrue[n.Name] {
 			// Condition still active — the clear clock re-arms.

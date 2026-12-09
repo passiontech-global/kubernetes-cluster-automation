@@ -393,16 +393,54 @@ func findCNPGStandbyReseedCandidate(
 
 func cnpgPVNodeNames(pv *corev1.PersistentVolume) []string {
 	na := pv.Spec.NodeAffinity
-	if na == nil || na.Required == nil {
+	if na == nil || na.Required == nil || len(na.Required.NodeSelectorTerms) == 0 {
 		return nil
 	}
 	var out []string
+	seen := map[string]bool{}
 	for _, term := range na.Required.NodeSelectorTerms {
+		termPinned := false
+		var termOrder []string
+		var termNodes map[string]bool
 		for _, expr := range term.MatchExpressions {
-			if expr.Key != corev1.LabelHostname || expr.Operator != corev1.NodeSelectorOpIn {
+			if expr.Key != corev1.LabelHostname ||
+				expr.Operator != corev1.NodeSelectorOpIn ||
+				len(expr.Values) == 0 {
 				continue
 			}
-			out = append(out, expr.Values...)
+			exprSet := make(map[string]bool, len(expr.Values))
+			for _, v := range expr.Values {
+				exprSet[v] = true
+			}
+			if !termPinned {
+				termPinned = true
+				termNodes = exprSet
+				termOrder = make([]string, 0, len(expr.Values))
+				seenOrder := make(map[string]bool, len(expr.Values))
+				for _, v := range expr.Values {
+					if !seenOrder[v] {
+						seenOrder[v] = true
+						termOrder = append(termOrder, v)
+					}
+				}
+			} else {
+				for n := range termNodes {
+					if !exprSet[n] {
+						delete(termNodes, n)
+					}
+				}
+			}
+		}
+		if !termPinned {
+			// Any NodeSelectorTerm lacking a hostname In constraint cannot
+			// be bounded to a known dead node set — fail closed.
+			return nil
+		}
+		for _, v := range termOrder {
+			if termNodes[v] && !seen[v] {
+				seen[v] = true
+				out = append(out, v)
+			}
 		}
 	}
 	return out

@@ -184,7 +184,13 @@ func (c *livenessCascadeGuardCheck) maybeClearRecoveredHolds(
 			continue
 		}
 
-		proceed, unverifiable := deps.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameLivenessProbeCascadeGuard, "restore/"+wk), Now: now})
+		proceed, unverifiable := deps.HealAllowed(ctx, log, heal.GateOpts{
+			Scope:              heal.ScopeClusterWideOnly,
+			SkipBudget:         true,
+			SkipPartitionGuard: true,
+			Key:                probefw.SelfHealKey(CheckNameLivenessProbeCascadeGuard, "restore/"+wk),
+			Now:                now,
+		})
 		if unverifiable {
 			deps.IncError(ctx)
 			return
@@ -210,7 +216,6 @@ func (c *livenessCascadeGuardCheck) maybeClearRecoveredHolds(
 		}
 		payload, err := json.Marshal(patchDoc)
 		if err != nil {
-			deps.RefundGrant(ctx, now)
 			deps.IncError(ctx)
 			continue
 		}
@@ -225,7 +230,7 @@ func (c *livenessCascadeGuardCheck) maybeClearRecoveredHolds(
 			Now:             now,
 			FluxGateKey:     w.ns + "/" + w.name,
 			WorkloadKey:     w.ns + "/" + w.kind + "/" + w.name,
-			BudgetGranted:   true,
+			BudgetGranted:   false,
 			RecordAnnoPatch: true,
 		})
 		if perr != nil {

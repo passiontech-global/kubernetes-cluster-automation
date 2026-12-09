@@ -389,6 +389,42 @@ func TestDatastoreWedgeGuardESPVCCorrelationAndEmptyPVCNameSkip(t *testing.T) {
 		}
 	})
 
+	t.Run("missing_pvc_sample_on_sibling_es_pod_fails_closed", func(t *testing.T) {
+		esPod2 := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "logging",
+				Name:      "es-node-1",
+				Labels:    map[string]string{"app": "es"},
+			},
+			Spec: corev1.PodSpec{
+				Volumes: []corev1.Volume{{
+					Name: "store",
+					VolumeSource: corev1.VolumeSource{
+						PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "missing-sample-pvc-1"},
+					},
+				}},
+			},
+		}
+		// Only my-custom-store-0 reports 0.35; missing-sample-pvc-1 has no Prometheus sample.
+		payload := `{"status":"success","data":{"resultType":"vector","result":[` +
+			`{"metric":{"namespace":"logging","persistentvolumeclaim":"my-custom-store-0"},"value":[1700000000,"0.35"]}]}}`
+		esSrv, promSrv, puts := newServers(t, payload)
+
+		cs := fake.NewSimpleClientset(esSvc.DeepCopy(), esPod.DeepCopy(), esPod2)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk, st := newDatastoreWedgeGuardForTest(p)
+		p.Cfg.HTTPContent.URL = promSrv.URL
+		p.HTTPClient = promSrv.Client()
+		st.esEndpoints = []dsWedgeESEndpoint{{ns: "logging", svcName: "elasticsearch-http", baseURL: esSrv.URL, svc: esSvc}}
+
+		for i := range 2 {
+			res := probetest.Drive(t, t.Context(), p, chk)
+			if !res.Pass || puts.Load() != 0 {
+				t.Fatalf("sweep %d must fail closed without ES unblock when a matched pod PVC lacks a sample: res=%+v puts=%d", i+1, res, puts.Load())
+			}
+		}
+	})
+
 	t.Run("transient_es_probe_error_preserves_streak_and_fallback_client_bounded", func(t *testing.T) {
 		var failES atomic.Bool
 		var puts atomic.Int32

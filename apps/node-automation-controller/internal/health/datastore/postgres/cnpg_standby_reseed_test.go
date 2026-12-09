@@ -495,4 +495,46 @@ func TestCNPGStandbyReseed(t *testing.T) {
 			t.Fatalf("cooldown must block repeat reseed even when cluster patch failed: %v", err)
 		}
 	})
+
+	t.Run("L14 cnpgPVNodeNames respects intra-term AND, cross-term OR, and unpinned-term fail-closed", func(t *testing.T) {
+		intraAndOrPV := &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: "pv-and-or"},
+			Spec: corev1.PersistentVolumeSpec{
+				NodeAffinity: &corev1.VolumeNodeAffinity{
+					Required: &corev1.NodeSelector{
+						NodeSelectorTerms: []corev1.NodeSelectorTerm{
+							{MatchExpressions: []corev1.NodeSelectorRequirement{
+								{Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{"w-1", "w-2"}},
+								{Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{"w-2", "w-3"}},
+							}},
+							{MatchExpressions: []corev1.NodeSelectorRequirement{
+								{Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{"w-4"}},
+							}},
+						},
+					},
+				},
+			},
+		}
+		got := cnpgPVNodeNames(intraAndOrPV)
+		if len(got) != 2 || got[0] != "w-2" || got[1] != "w-4" {
+			t.Fatalf("cnpgPVNodeNames = %v, want [w-2 w-4]", got)
+		}
+
+		unpinnedPV := &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: "pv-unpinned"},
+			Spec: corev1.PersistentVolumeSpec{
+				NodeAffinity: &corev1.VolumeNodeAffinity{
+					Required: &corev1.NodeSelector{
+						NodeSelectorTerms: []corev1.NodeSelectorTerm{
+							{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{"w-1"}}}},
+							{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"az-a"}}}},
+						},
+					},
+				},
+			},
+		}
+		if got := cnpgPVNodeNames(unpinnedPV); got != nil {
+			t.Fatalf("cnpgPVNodeNames with unpinned zone term = %v, want nil (fail closed)", got)
+		}
+	})
 }

@@ -62,7 +62,7 @@ const (
 
 	zoneGrayDegradedRatioThreshold = 0.50
 	zoneGrayHealthyRatioThreshold  = 0.20
-	zoneGrayMinZonesForAlert       = 2
+	zoneGrayMinZonesForAlert       = 3
 	zoneGrayMinZonesForShed        = 3
 	zoneGrayMinHealthyZones        = 2
 	zoneGrayPromQuery              = `sum by (node) (rate(node_network_receive_errs_total{device!~"veth.*|cilium.*|nebula.*|lxc.*|docker.*|br-.*|cali.*|lo"}[5m]) + rate(node_network_transmit_errs_total{device!~"veth.*|cilium.*|nebula.*|lxc.*|docker.*|br-.*|cali.*|lo"}[5m]))`
@@ -204,7 +204,7 @@ func (c *zoneGrayFailureGuardCheck) run(ctx context.Context, sc *probefw.SweepCo
 		}
 	}
 
-	if len(distinctZones) < zoneGrayMinZonesForAlert || len(workerZoneMap) < zoneGrayMinZonesForAlert {
+	if len(distinctZones) < stickyZoneImbalanceMinZones || len(workerZoneMap) < stickyZoneImbalanceMinZones {
 		c.recoverSince.Prune(func(string) bool { return false })
 		c.allHealthySince.Forget("all_zones_healthy")
 		shedRep.Close(&c.shedEmitted, zoneGrayShedGauge.DeleteLabelValues)
@@ -250,7 +250,7 @@ func (c *zoneGrayFailureGuardCheck) run(ctx context.Context, sc *probefw.SweepCo
 
 	for _, z := range zoneNames {
 		b := workerZoneMap[z]
-		if b.ratio >= zoneGrayDegradedRatioThreshold && healthyZones >= zoneGrayMinHealthyZones {
+		if len(workerZoneMap) >= zoneGrayMinZonesForAlert && b.ratio >= zoneGrayDegradedRatioThreshold && healthyZones >= zoneGrayMinHealthyZones {
 			if sc.Persisted(z, c.holdDuration) {
 				confirmedGrayZones = append(confirmedGrayZones, b)
 				sc.Emit(z, []string{z},

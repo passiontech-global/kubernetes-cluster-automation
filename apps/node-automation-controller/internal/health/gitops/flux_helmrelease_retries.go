@@ -7,6 +7,7 @@ package gitops
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -241,6 +242,8 @@ func fluxHRReadyStrings(obj *unstructured.Unstructured) (status, reason, message
 // its marshal cannot fail), so no grant is ever burned before the
 // API send and a failed patch keeps its spent grant (the
 // attempted-mutation rule).
+var errHRRetryPatchSuppressed = errors.New("helmrelease retry patch suppressed")
+
 func (p *fluxHRRetriesCheck) maybePatchHRRetry(ctx context.Context, log logr.Logger,
 	gvr schema.GroupVersionResource, hr *unstructured.Unstructured,
 	key string, now time.Time) {
@@ -256,7 +259,7 @@ func (p *fluxHRRetriesCheck) maybePatchHRRetry(ctx context.Context, log logr.Log
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameFluxHRRetries)
 	if err := heal.StampPersistedMulti(ctx, hr,
 		func(ctx context.Context, data []byte) error {
-			_, err := heal.PatchObject(ctx, heal.MutationOpts{
+			executed, err := heal.PatchObject(ctx, heal.MutationOpts{
 				CS:     p.CS,
 				Obj:    hr,
 				Action: "helmrelease-retry-stamp",
@@ -268,7 +271,13 @@ func (p *fluxHRRetriesCheck) maybePatchHRRetry(ctx context.Context, log logr.Log
 						metav1.PatchOptions{})
 				return perr
 			})
-			return err
+			if err != nil {
+				return err
+			}
+			if !executed {
+				return errHRRetryPatchSuppressed
+			}
+			return nil
 		},
 		// requestedAt asks for a reconcile, forceAt skips the
 		// artifact-cache freshness check (same pair the flux CLI
@@ -280,6 +289,9 @@ func (p *fluxHRRetriesCheck) maybePatchHRRetry(ctx context.Context, log logr.Log
 		[]string{kube.AnnoFluxRequestedAt, kube.AnnoFluxForceAt,
 			kube.AnnoFluxResetAt},
 		&p.hrRetryHealed, ck, now); err != nil {
+		if errors.Is(err, errHRRetryPatchSuppressed) {
+			return
+		}
 		p.IncError(ctx)
 		log.Error(err, "helmrelease retry patch failed", "hr", key)
 		return

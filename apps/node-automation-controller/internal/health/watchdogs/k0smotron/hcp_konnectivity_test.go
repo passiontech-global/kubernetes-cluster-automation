@@ -691,6 +691,9 @@ func TestHCPKonnectivityHardFences(t *testing.T) {
 		ckey := ns + "/" + cluster
 		pod0 := "kmc-" + cluster + "-0"
 		cs, p, chk, kcp, _ := setupConfirmed(t, cluster)
+		pol := heal.NewPolicy()
+		pol.ConfigureTargetBreaker(2, 3*time.Hour)
+		p.Policy = pol
 
 		// 1st heal succeeds.
 		beforeHealed := konnCounterVal(t, ckey, pod0, konnOutcomeHealed)
@@ -820,6 +823,132 @@ func TestHCPKonnectivityHardFences(t *testing.T) {
 			Now:   now,
 		}); !proceed || unver {
 			t.Fatalf("Conflict deferral must refund fleet heal budget: proceed=%v unver=%v", proceed, unver)
+		}
+	})
+
+	t.Run("M17 403 Forbidden delete skips IncError and refunds Policy budget and TargetBreaker", func(t *testing.T) {
+		cs, p, chk, _, _ := setupConfirmed(t, "fence-403")
+		pod0 := "kmc-fence-403-0"
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(1, 10*time.Minute)
+		pol.ConfigureTargetBreaker(1, 3*time.Hour)
+		p.Policy = pol
+		cs.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, pod0, errors.New("rbac denied"))
+		})
+		errBefore := probetest.CounterSnapshot(t, p.Name)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		probetest.AssertCounterDelta(t, p.Name, errBefore, 0)
+
+		if proceed, unver := p.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{
+			Scope: heal.ScopeClusterWideOnly,
+			Key:   "konn-403-budget",
+			Now:   now,
+		}); !proceed || unver {
+			t.Fatalf("403 delete must refund fleet heal budget: proceed=%v unver=%v", proceed, unver)
+		}
+		if allowed, reason := p.TryAcquireTarget(t.Context(), CheckNameHCPGuardian, "hcp-konn/kmc-clusters/"+pod0, now); !allowed {
+			t.Fatalf("403 delete must refund Policy TargetBreaker, got reason=%q", reason)
+		}
+	})
+
+	t.Run("M17 500 InternalError delete calls IncError and does NOT refund budget or TargetBreaker", func(t *testing.T) {
+		cs, p, chk, _, _ := setupConfirmed(t, "fence-500")
+		pod0 := "kmc-fence-500-0"
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(1, 10*time.Minute)
+		pol.ConfigureTargetBreaker(1, 3*time.Hour)
+		p.Policy = pol
+		cs.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewInternalError(errors.New("apiserver 500"))
+		})
+		errBefore := probetest.CounterSnapshot(t, p.Name)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		probetest.AssertCounterDelta(t, p.Name, errBefore, 1)
+
+		if proceed, unver := p.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{
+			Scope: heal.ScopeClusterWideOnly,
+			Key:   "konn-500-budget",
+			Now:   now,
+		}); proceed || unver {
+			t.Fatalf("500 delete must NOT refund fleet heal budget: proceed=%v unver=%v", proceed, unver)
+		}
+		if allowed, _ := p.TryAcquireTarget(t.Context(), CheckNameHCPGuardian, "hcp-konn/kmc-clusters/"+pod0, now); allowed {
+			t.Fatal("500 delete must NOT refund Policy TargetBreaker")
+		}
+	})
+
+	t.Run("M17 Fence 5 unverifiable calls IncError without touching Policy TargetBreaker", func(t *testing.T) {
+		cs, p, chk, _, ckey := setupConfirmed(t, "fence-unver")
+		pod0 := "kmc-fence-unver-0"
+		pol := heal.NewPolicy()
+		pol.ConfigureTargetBreaker(1, 3*time.Hour)
+		p.Policy = pol
+		cs.PrependReactor("list", "daemonsets", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("apiserver down")
+		})
+		beforeMaint := konnCounterVal(t, ckey, pod0, konnOutcomeBlockedMaint)
+		errBefore := probetest.CounterSnapshot(t, p.Name)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if got := konnCounterVal(t, ckey, pod0, konnOutcomeBlockedMaint) - beforeMaint; got != 1 {
+			t.Fatalf("Fence 5 blocked_maint delta = %v, want 1", got)
+		}
+		probetest.AssertCounterDelta(t, p.Name, errBefore, 1)
+
+		if allowed, reason := p.TryAcquireTarget(t.Context(), CheckNameHCPGuardian, "hcp-konn/kmc-clusters/"+pod0, now); !allowed {
+			t.Fatalf("Fence 5 unverifiable must not trip Policy TargetBreaker, got reason=%q", reason)
+		}
+	})
+
+	t.Run("M17 Fence 7 budget exhausted refunds Policy TargetBreaker", func(t *testing.T) {
+		_, p, chk, _, ckey := setupConfirmed(t, "fence-budget")
+		pod0 := "kmc-fence-budget-0"
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(1, 10*time.Minute)
+		pol.ConfigureTargetBreaker(1, 3*time.Hour)
+		p.Policy = pol
+		// Pre-consume the sole fleet heal grant so Fence 5 passes (SkipBudget: true),
+		// TryAcquireTarget acquires a strike, and Fence 7 fails budget -> RefundTarget.
+		if proceed, _ := p.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Key: "pre-consume", Now: now}); !proceed {
+			t.Fatal("pre-consume Allowed failed")
+		}
+		beforeBreaker := konnCounterVal(t, ckey, pod0, konnOutcomeBlockedBreaker)
+		errBefore := probetest.CounterSnapshot(t, p.Name)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if got := konnCounterVal(t, ckey, pod0, konnOutcomeBlockedBreaker) - beforeBreaker; got != 1 {
+			t.Fatalf("Fence 7 blocked_breaker delta = %v, want 1", got)
+		}
+		probetest.AssertCounterDelta(t, p.Name, errBefore, 0)
+
+		if allowed, reason := p.TryAcquireTarget(t.Context(), CheckNameHCPGuardian, "hcp-konn/kmc-clusters/"+pod0, now); !allowed {
+			t.Fatalf("Fence 7 budget denial must refund Policy TargetBreaker, got reason=%q", reason)
+		}
+	})
+
+	t.Run("M17 RecordTargetHealthy clears TargetBreaker when pod recovers", func(t *testing.T) {
+		_, p, chk, _, _ := setupConfirmed(t, "fence-recover")
+		pod0 := "kmc-fence-recover-0"
+		pol := heal.NewPolicy()
+		pol.ConfigureTargetBreaker(1, 3*time.Hour)
+		p.Policy = pol
+
+		// Trip TargetBreaker for pod0.
+		if allowed, _ := pol.TryAcquireTarget(CheckNameHCPGuardian, "hcp-konn/kmc-clusters/"+pod0, now); !allowed {
+			t.Fatal("initial TryAcquireTarget should succeed")
+		}
+		if allowed, _ := pol.TryAcquireTarget(CheckNameHCPGuardian, "hcp-konn/kmc-clusters/"+pod0, now); allowed {
+			t.Fatal("TargetBreaker should be open after 1/1 strike")
+		}
+
+		// Pod now passes all Konnectivity probes (no differential failure, no site outage).
+		chk.konnProbeFn = func(context.Context, *corev1.Pod, string, string, *rest.Config) error {
+			return nil
+		}
+		probetest.FreezeNow(p, now.Add(time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
+
+		if allowed, reason := pol.TryAcquireTarget(CheckNameHCPGuardian, "hcp-konn/kmc-clusters/"+pod0, now.Add(time.Minute)); !allowed {
+			t.Fatalf("recovered pod must clear TargetBreaker via RecordTargetHealthy, got reason=%q", reason)
 		}
 	})
 }

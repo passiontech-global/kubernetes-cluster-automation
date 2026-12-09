@@ -26,6 +26,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -388,6 +389,44 @@ func TestAutoscalerVPAConflictFlapHealOptInAndGuards(t *testing.T) {
 		mode, _, _ := unstructured.NestedString(gotVPA.Object, "spec", "updatePolicy", "updateMode")
 		if mode != "Off" {
 			t.Fatalf("expected StatefulSet VPA updateMode patched to Off, got %q", mode)
+		}
+	})
+
+	t.Run("L15 VPA Off patch records annotation overlay and invalidates VPA GVR snapshot", func(t *testing.T) {
+		autoscalerPostureFlapConflictGauge.Reset()
+		t.Setenv(autoscalerVPAConflictDisableEnv, "true")
+
+		hpa := conflictCPUHPA("apps", "ovl-hpa", "Deployment", "ovl")
+		vpa := autoscalerPostureTestVPA("apps", "ovl-vpa", "Auto", "Deployment", "ovl", nil)
+		objs := append([]runtime.Object{hpa}, flappingScaleEvents("apps", "ovl", "ovl-rs", now)...)
+		cs := fake.NewSimpleClientset(objs...)
+		kinds := maps.Clone(testutil.DynListKinds())
+		kinds[autoscalerPostureVPAGVR] = "VerticalPodAutoscalerList"
+		dyn := testutil.NewFakeDyn(kinds, vpa)
+
+		d := probetest.NewDeps(cs, dyn)
+		probetest.FreezeNow(d, now)
+		chk := NewAutoscalerQuotaPostureGuardCheck(d)
+		sctx := probetest.SweepCtx(t.Context(), d)
+
+		// Warm VPA snapshot before Drive.
+		preVPAs, err := d.AllUnstructured(sctx, autoscalerPostureVPAGVR)
+		if err != nil || len(preVPAs) != 1 {
+			t.Fatalf("pre-warm VPA snapshot failed: len=%d err=%v", len(preVPAs), err)
+		}
+		origVPA := &preVPAs[0]
+
+		_ = chk.Run(sctx)
+		if got := kube.EffectiveAnno(sctx, origVPA, autoscalerVPAOffPrevModeAnno); got != "Auto" {
+			t.Fatalf("L15 expected EffectiveAnno %s=Auto on sweep overlay, got %q", autoscalerVPAOffPrevModeAnno, got)
+		}
+		postVPAs, err := d.AllUnstructured(sctx, autoscalerPostureVPAGVR)
+		if err != nil || len(postVPAs) != 1 {
+			t.Fatalf("post-patch VPA snapshot read failed: len=%d err=%v", len(postVPAs), err)
+		}
+		mode, _, _ := unstructured.NestedString(postVPAs[0].Object, "spec", "updatePolicy", "updateMode")
+		if mode != "Off" {
+			t.Fatalf("L15 expected invalidated VPA GVR snapshot to reflect updateMode=Off, got %q", mode)
 		}
 	})
 }

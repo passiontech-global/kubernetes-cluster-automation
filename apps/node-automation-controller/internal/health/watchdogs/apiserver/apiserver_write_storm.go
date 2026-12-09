@@ -25,6 +25,7 @@
 package apiserver
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -246,16 +247,52 @@ func (p *apiserverWriteStormCheck) suspendStormFlux(ctx context.Context,
 	case !proceed:
 		return
 	}
+	ksByKey := make(map[string]*fluxWriteStormObject)
+	for _, t := range targets {
+		if t.gvr.Resource == "kustomizations" {
+			ksByKey[t.ns+"/"+t.name] = t
+		}
+	}
+	ancestryDepth := func(t *fluxWriteStormObject) int {
+		depth := 0
+		seen := map[*fluxWriteStormObject]bool{t: true}
+		cur := t
+		for {
+			parentKS := cur.obj.GetLabels()["kustomize.toolkit.fluxcd.io/name"]
+			if parentKS == "" {
+				break
+			}
+			parentNS := cmp.Or(cur.obj.GetLabels()["kustomize.toolkit.fluxcd.io/namespace"], cur.ns)
+			parent := ksByKey[parentNS+"/"+parentKS]
+			if parent == nil || seen[parent] {
+				break
+			}
+			seen[parent] = true
+			depth++
+			cur = parent
+		}
+		return depth
+	}
 	slices.SortFunc(targets, func(a, b *fluxWriteStormObject) int {
-		if c := strings.Compare(a.ns, b.ns); c != 0 {
-			return c
+		aIsKS := a.gvr.Resource == "kustomizations"
+		bIsKS := b.gvr.Resource == "kustomizations"
+		if aIsKS != bIsKS {
+			if aIsKS {
+				return -1
+			}
+			return 1
 		}
-		if c := strings.Compare(a.gvr.Resource, b.gvr.Resource); c != 0 {
-			return c
+		if d := cmp.Compare(ancestryDepth(a), ancestryDepth(b)); d != 0 {
+			return d
 		}
-		return strings.Compare(a.name, b.name)
+		return cmp.Or(
+			strings.Compare(a.ns, b.ns),
+			strings.Compare(a.gvr.Resource, b.gvr.Resource),
+			strings.Compare(a.name, b.name),
+		)
 	})
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameAPIServerWriteStorm)
+	suspendedKS := make(map[string]bool)
 	patched := 0
 	mutatedGVRs := map[schema.GroupVersionResource]struct{}{}
 	for _, t := range targets {
@@ -264,16 +301,27 @@ func (p *apiserverWriteStormCheck) suspendStormFlux(ctx context.Context,
 				"cap", writeStormMaxSuspends, "remaining", len(targets)-patched)
 			break
 		}
+		if parentKS := t.obj.GetLabels()["kustomize.toolkit.fluxcd.io/name"]; parentKS != "" {
+			parentNS := cmp.Or(t.obj.GetLabels()["kustomize.toolkit.fluxcd.io/namespace"], t.ns)
+			if suspendedKS[parentNS+"/"+parentKS] {
+				log.V(1).Info("write storm suspend: skipping child Flux CR in favor of suspended parent Kustomization",
+					"kind", t.gvr.Resource, "object", t.ns+"/"+t.name, "parent", parentNS+"/"+parentKS)
+				continue
+			}
+		}
+		fluxKind := strings.TrimSuffix(t.gvr.Resource, "s")
 		patch := []byte(fmt.Sprintf(
 			`{"spec":{"suspend":true},"metadata":{"annotations":{%q:%q}}}`,
 			kube.AnnoWriteStormSuspendedBy,
 			now.Format(time.RFC3339)))
 		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:     p.CS,
-			Obj:    t.obj,
-			Action: "write-storm-suspend",
-			Now:    now,
-			Policy: p.Policy,
+			CS:       p.CS,
+			Obj:      t.obj,
+			Action:   "write-storm-suspend",
+			Now:      now,
+			Policy:   p.Policy,
+			FluxKind: fluxKind,
+			FluxKey:  CheckNameAPIServerWriteStorm + ":" + fluxKind + "/" + t.ns + "/" + t.name,
 		}, func(pctx context.Context) error {
 			_, perr := p.Dyn.Resource(t.gvr).Namespace(t.ns).Patch(pctx,
 				t.name, types.MergePatchType, patch, metav1.PatchOptions{})
@@ -287,6 +335,9 @@ func (p *apiserverWriteStormCheck) suspendStormFlux(ctx context.Context,
 		}
 		if !executed {
 			continue
+		}
+		if t.gvr.Resource == "kustomizations" {
+			suspendedKS[t.ns+"/"+t.name] = true
 		}
 		log.Info("ACTION: suspended flux object for write-storm relief",
 			"kind", t.gvr.Resource, "object", t.ns+"/"+t.name)

@@ -334,4 +334,30 @@ func TestPVCModifyVolumeStatus_StallAndCSIResizerAutoHeal(t *testing.T) {
 			t.Fatalf("unrelated CSI driver resizer pods must NOT be bounced, deleted=%v", *deleted)
 		}
 	})
+
+	t.Run("unowned csi-resizer pod is never selected or deleted", func(t *testing.T) {
+		pvcModifyVolumeStuckGauge.Reset()
+		pvc := makeVACPVC("apps", "unowned-0", "ebs-gp3", "fast-iops", corev1.PersistentVolumeClaimModifyVolumeInProgress)
+		unownedPod := makeCSIResizerPod("kube-system", "ebs-csi-controller-aaa", "csi-resizer", "ebs-csi-controller-rs", nil)
+		unownedPod.OwnerReferences = nil
+		ebsLease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "external-resizer-ebs-csi-aws-com"},
+			Spec:       coordinationv1.LeaseSpec{HolderIdentity: ptr.To("ebs-csi-controller-aaa_12345")},
+		}
+
+		cs := fake.NewSimpleClientset(pvc, unownedPod, ebsLease)
+		deleted := capturePodDeletes(cs, nil)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewPVCResizeStallGuardCheck(p).(*probefw.ManagedCheck)
+		probetest.FreezeNow(p, base)
+		_ = probetest.Drive(t, t.Context(), chk.Deps(), chk)
+		probetest.FreezeNow(p, base.Add(31*time.Minute))
+		res := probetest.Drive(t, t.Context(), chk.Deps(), chk)
+		if res.Pass {
+			t.Fatal("expected stall issue still reported")
+		}
+		if len(*deleted) != 0 {
+			t.Fatalf("unowned csi-resizer pod must NOT be deleted, deleted=%v", *deleted)
+		}
+	})
 }

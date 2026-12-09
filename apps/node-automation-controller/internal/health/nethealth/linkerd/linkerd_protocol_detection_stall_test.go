@@ -75,7 +75,10 @@ func TestLinkerdOpaquePortsCoveredTemplateDeletesPod(t *testing.T) {
 	}
 	pod := meshedPodWithPorts("apps", "cache-0", []int32{6379, 8080}, "", "")
 	setPodOwnerStatefulSet(pod, "cache")
-	cs := fake.NewSimpleClientset(sts, pod)
+	readySib := meshedPodWithPorts("apps", "cache-1", []int32{6379, 8080}, "6379", "")
+	setPodOwnerStatefulSet(readySib, "cache")
+	cs := fake.NewSimpleClientset(sts, pod, readySib)
+	testutil.EmulateEviction(cs)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 
 	res := probetest.Drive(t, t.Context(), p, NewLinkerdProtocolDetectionStallCheck(p))
@@ -83,7 +86,7 @@ func TestLinkerdOpaquePortsCoveredTemplateDeletesPod(t *testing.T) {
 		t.Fatalf("stale pre-rollout pod must still fail: %+v", res)
 	}
 	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "cache-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("covered-template pod should be re-rolled, err=%v", err)
+		t.Fatalf("covered-template pod should be evicted/re-rolled, err=%v", err)
 	}
 }
 
@@ -397,6 +400,7 @@ func TestLinkerdOpaquePortsMirrorCoversSecondReplicaSet(t *testing.T) {
 		replicaSetOf("apps", "web-abc12", "web"),
 		replicaSetOf("apps", "web-def34", "web"),
 		podA, podB)
+	testutil.EmulateEviction(cs)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 
 	// Under a sweep snapshot the Deployment census memoizes — the
@@ -441,6 +445,7 @@ func TestParsePortSetRanges(t *testing.T) {
 // container ports, optionally carrying linkerd port annotations.
 func meshedPodWithPorts(ns, name string, ports []int32, opaque, skip string) *corev1.Pod {
 	pod := probetest.PodWithPhase(ns, name, corev1.PodRunning, true, time.Hour)
+	pod.Spec.NodeName = "worker-1"
 	containers := []corev1.Container{{Name: "app"}}
 	for _, port := range ports {
 		containers[0].Ports = append(containers[0].Ports, corev1.ContainerPort{

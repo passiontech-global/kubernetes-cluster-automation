@@ -24,6 +24,7 @@ package gitops
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -44,6 +45,8 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
+
+var errHPAPatchSuppressed = errors.New("hpa annotation patch suppressed")
 
 // hpaScalingGuardCheck is the HPA watchdog with the zero-target
 // rescue and the metrics-server bounce.
@@ -170,10 +173,13 @@ func (p *hpaScalingGuardCheck) run(ctx context.Context, sc *probefw.SweepContext
 					Patch(pctx, hpa.Name, types.MergePatchType, data, metav1.PatchOptions{})
 				return perr
 			})
-			if err == nil && executed {
-				kube.RecordAnnoPatch(ctx, hpa, data)
+			if err != nil {
+				return err
 			}
-			return err
+			if !executed {
+				return errHPAPatchSuppressed
+			}
+			return nil
 		}
 		var reasons []string
 		if c, ok := hpaConditionOf(hpa, autoscalingv2.AbleToScale); ok && c.Status == corev1.ConditionFalse && !isScaleToZeroIdleHPA(hpa, c) {

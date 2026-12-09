@@ -12,13 +12,11 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -139,102 +137,59 @@ func (p *linkerdProtocolDetectionStallCheck) healLinkerdOpaquePorts(ctx context.
 	p.restartStalePod(ctx, log, pod, missing, now, pods, ck)
 }
 
-// restartStalePod delivers the covered-template pod restart. A
-// StatefulSet OnDelete pod gets the manual-roll treatment: the
-// delete IS the only roll trigger (the controller never
-// auto-updates OnDelete pods), so it requires a Ready sibling to
-// absorb the gap and goes through the Eviction API — a raw Delete
-// bypasses every PodDisruptionBudget and could take a quorum-
-// sensitive replica set to zero. Every other shape keeps the plain
-// UID-preconditioned delete.
+// restartStalePod delivers the covered-template pod restart through
+// PDB-respecting EvictPodHeal. StatefulSet pods additionally require
+// at least one Ready sibling (and fail closed if StatefulSet metadata
+// cannot be listed) so single-replica or partitioned StatefulSets are
+// never blackholed or disrupted blindly.
 func (p *linkerdProtocolDetectionStallCheck) restartStalePod(ctx context.Context,
 	log logr.Logger, pod *corev1.Pod, missing []int, now time.Time,
 	pods []corev1.Pod, ck string) {
 
-	if p.podOnDeleteStatefulSet(ctx, log, pod) {
+	if ref := metav1.GetControllerOf(pod); ref != nil && ref.Kind == "StatefulSet" {
+		if _, err := p.AllStatefulSets(ctx); err != nil {
+			p.IncError(ctx)
+			p.RefundGrant(ctx, now)
+			log.Info("WARN: linkerd heal — statefulset census failed, deferring restart (fail-closed)",
+				"statefulset", pod.Namespace+"/"+ref.Name, "pod", pod.Namespace+"/"+pod.Name, "error", err)
+			return
+		}
 		readyByOwner := probefw.ReadyByOwner(pods)
 		if probefw.ReadySiblings(readyByOwner, pod) < 1 {
 			p.RefundGrant(ctx, now)
-			log.Info("DEFER: ondelete statefulset — no ready sibling to absorb the restart",
+			log.Info("DEFER: statefulset — no ready sibling to absorb the restart",
 				"pod", pod.Namespace+"/"+pod.Name)
 			return
 		}
-		evicted, refused, err := heal.EvictPod(ctx, p.CS, &p.Heals, ck, pod, now)
-		if err != nil {
-			p.IncError(ctx)
-			log.Error(err, "linkerd opaque-ports pod eviction failed",
-				"pod", pod.Namespace+"/"+pod.Name)
-			return
-		}
-		if refused {
-			p.RefundGrant(ctx, now)
-			log.Info("DEFER: ondelete statefulset eviction refused (PDB/quorum)",
-				"pod", pod.Namespace+"/"+pod.Name)
-			return
-		}
-		if !evicted {
-			return
-		}
-		p.bookkeepRestart(ctx, log, pod, missing, "evicted")
-		return
 	}
 
-	didDelete, err := heal.DeletePod(ctx, p.CS, &p.Heals, ck, pod, now)
-	if err != nil {
-		p.IncError(ctx)
-		log.Error(err, "linkerd opaque-ports pod delete failed",
-			"pod", pod.Namespace+"/"+pod.Name)
-		return
-	}
-	if !didDelete {
+	// SkipBudget: true because healLinkerdOpaquePorts already acquired the
+	// fleet grant (and TestRestartStalePod models that pre-grant); any
+	// non-applied, non-error outcome refunds that single outer grant below.
+	outcome := p.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+		Check:      CheckNameLinkerdOpaqueStall,
+		HealKey:    ck,
+		Pod:        pod,
+		Cooldown:   linkerdOpaqueHealCool,
+		Now:        now,
+		SkipBudget: true,
+	})
+	switch outcome {
+	case probefw.EvictApplied:
+		p.patchLinkerdPodAnno(ctx, log, pod, missing)
+		log.Info("DELETE: linkerd protocol-detection stall — template patched, re-rolling pod",
+			"pod", pod.Namespace+"/"+pod.Name, "ports", missing, "verb", "evicted")
+	case probefw.EvictError:
+		// EvictPodHeal already IncErrored and the attempted mutation spent the grant.
+	case probefw.EvictUnverifiable:
+		// EvictPodHeal already IncErrored, but PodDeletionAllowed failed closed
+		// before attempting eviction — refund the outer grant.
 		p.RefundGrant(ctx, now)
-		log.Info("DEFER: workload disruption already reserved this sweep",
-			"pod", pod.Namespace+"/"+pod.Name)
-		return
+	default:
+		p.RefundGrant(ctx, now)
+		log.Info("DEFER: linkerd opaque-ports pod eviction deferred",
+			"pod", pod.Namespace+"/"+pod.Name, "outcome", outcome)
 	}
-	p.bookkeepRestart(ctx, log, pod, missing, "deleted")
-}
-
-// bookkeepRestart runs the post-kill bookkeeping shared by the
-// delete and eviction paths: the pod annotation lands only once the
-// kill is delivered (the self-blind hazard applies to a pod whose
-// kill failed), the census tombstones, and the heal counter ticks.
-func (p *linkerdProtocolDetectionStallCheck) bookkeepRestart(ctx context.Context,
-	log logr.Logger, pod *corev1.Pod, missing []int, verb string) {
-
-	p.Census.MarkPodDeleted(pod.UID)
-	p.patchLinkerdPodAnno(ctx, log, pod, missing)
-	metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameLinkerdOpaqueStall).Inc()
-	log.Info("DELETE: linkerd protocol-detection stall — template patched, re-rolling pod",
-		"pod", pod.Namespace+"/"+pod.Name, "ports", missing, "verb", verb)
-}
-
-// podOnDeleteStatefulSet reports whether pod's controller is a
-// StatefulSet whose updateStrategy is OnDelete — the shape where a
-// pod delete is a manual roll step, not a redundant kill the
-// controller would undo anyway. A missing/unreadable StatefulSet or
-// census failure reads false: the guard ADDS protection for a known
-// dangerous shape, it does not gate the ordinary delete.
-func (p *linkerdProtocolDetectionStallCheck) podOnDeleteStatefulSet(ctx context.Context,
-	log logr.Logger, pod *corev1.Pod) bool {
-
-	ref := metav1.GetControllerOf(pod)
-	if ref == nil || ref.Kind != "StatefulSet" {
-		return false
-	}
-	stsList, err := p.AllStatefulSets(ctx)
-	if err != nil {
-		log.Info("WARN: linkerd heal — statefulset census failed for ondelete check",
-			"statefulset", pod.Namespace+"/"+ref.Name, "error", err)
-		return false
-	}
-	for i := range stsList {
-		sts := &stsList[i]
-		if sts.Namespace == pod.Namespace && sts.Name == ref.Name {
-			return sts.Spec.UpdateStrategy.Type == appsv1.OnDeleteStatefulSetStrategyType
-		}
-	}
-	return false
 }
 
 // patchLinkerdPodAnno merge-patches the pod's own

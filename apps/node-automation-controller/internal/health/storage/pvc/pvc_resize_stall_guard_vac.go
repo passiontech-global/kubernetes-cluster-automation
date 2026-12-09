@@ -23,6 +23,7 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
@@ -222,7 +223,7 @@ func pickCSIResizerLeaderPod(
 	driverKeys := make(map[string]bool)
 	for i := range pods {
 		pod := &pods[i]
-		if pod.DeletionTimestamp != nil || kube.IsPodDeleted(ctx, pod.UID) || pod.Status.Phase != corev1.PodRunning {
+		if pod.DeletionTimestamp != nil || kube.IsPodDeleted(ctx, pod.UID) || pod.Status.Phase != corev1.PodRunning || metav1.GetControllerOf(pod) == nil {
 			continue
 		}
 		podByKey[types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}] = pod

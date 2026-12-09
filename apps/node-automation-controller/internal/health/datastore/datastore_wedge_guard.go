@@ -346,7 +346,10 @@ func dsWedgeESPVCMinFree(ep dsWedgeESEndpoint, podsByNS map[string][]*corev1.Pod
 		for _, claimName := range kube.PodClaimedPVCs(pod) {
 			ratio, ok := pvcFreeRatio[ep.ns+"/"+claimName]
 			if !ok {
-				continue
+				// Fail closed if any matched ES/OS pod's PVC lacks a valid
+				// free-ratio sample so a scrape dropout on a full node never
+				// unblocks writes across the cluster.
+				return 0, false
 			}
 			if !hasPVC || ratio < minFree {
 				minFree = ratio
