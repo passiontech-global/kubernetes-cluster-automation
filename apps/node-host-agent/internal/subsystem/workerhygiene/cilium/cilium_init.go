@@ -19,9 +19,12 @@ import (
 const ciliumReservedInitIdentityID int64 = 5
 
 // countInitEndpoints decodes Cilium GET /v1/endpoint JSON structurally and
-// counts only endpoints whose current status.identity indicates reserved:init
+// counts endpoints whose current status.identity indicates reserved:init
 // (label "reserved:init" or numeric identity id == 5) AND whose current
-// status.state is neither "ready" nor "disconnecting". Historical status.log
+// status.state is not a teardown state ("disconnecting" or "disconnected").
+// Note: "ready" endpoints with reserved:init MUST be counted — when Cilium's
+// pod informer wedges, endpoints finish initial BPF regen with state="ready"
+// while permanently black-holed on id=5/reserved:init. Historical status.log
 // entries and realized policy blocks are ignored.
 func countInitEndpoints(body []byte) (int, error) {
 	trimmed := bytes.TrimSpace(body)
@@ -46,7 +49,7 @@ func countInitEndpoints(body []byte) (int, error) {
 	count := 0
 	for i := range raw {
 		state := strings.TrimSpace(raw[i].Status.State)
-		if strings.EqualFold(state, "ready") || strings.EqualFold(state, "disconnecting") {
+		if strings.EqualFold(state, "disconnecting") || strings.EqualFold(state, "disconnected") {
 			continue
 		}
 		id := &raw[i].Status.Identity

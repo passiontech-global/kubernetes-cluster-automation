@@ -252,16 +252,19 @@ func TestCiliumInitIgnoresPolicyLogMentionsAndAbortsMalformedJSON(t *testing.T) 
 	}
 }
 
-func TestCiliumInitFiltersReadyDisconnectingAndCountsNumericID5(t *testing.T) {
-	// H-14: Endpoints in ready/disconnecting state must NOT count even if
-	// identity.labels or id==5 or status.log mentions reserved:init.
+func TestCiliumInitFiltersTeardownStatesAndCountsReadyReservedInit(t *testing.T) {
+	// H-14: Teardown endpoints ("disconnecting", "disconnected") and "ready"
+	// endpoints with resolved pod identity MUST NOT count even if status.log
+	// mentions reserved:init. Conversely, "ready" endpoints still carrying
+	// reserved:init (id==5 or label "reserved:init") — the real Cilium
+	// informer-wedge signature — MUST be counted and trigger agent kill.
 	e := fixture(t)
 	e.MkCiliumTask(t, 9450)
 	e.UnixBody = []byte(`[
 		{
 			"id": 10,
 			"status": {
-				"state": "ready",
+				"state": "disconnected",
 				"identity": {"id": 5, "labels": ["reserved:init"]},
 				"log": [{"state": "waiting-for-identity", "message": "Identity of endpoint changed from reserved:init"}]
 			}
@@ -286,21 +289,38 @@ func TestCiliumInitFiltersReadyDisconnectingAndCountsNumericID5(t *testing.T) {
 	c.Run(context.Background(), initCycle(true))
 	c.Run(context.Background(), initCycle(true))
 	if c.Fails != 0 || len(e.Kills) != 0 {
-		t.Fatalf("ready/disconnecting endpoints triggered false positive: fails=%d kills=%v", c.Fails, e.Kills)
+		t.Fatalf("teardown/resolved endpoints triggered false positive: fails=%d kills=%v", c.Fails, e.Kills)
 	}
 
-	// Endpoint with numeric identity id==5 (omitting labels) in waiting-for-identity
-	// MUST count and kill cilium-agent after confirmation.
+	// Real Cilium informer wedge: endpoint transitioned to status.state="ready"
+	// while still carrying numeric identity id==5 / label "reserved:init".
 	e.UnixBody = []byte(`[{
 		"id": 13,
 		"status": {
-			"state": "waiting-for-identity",
-			"identity": {"id": 5}
+			"state": "ready",
+			"identity": {"id": 5, "labels": ["reserved:init"]}
 		}
 	}]`)
 	c.Run(context.Background(), initCycle(true))
 	c.Run(context.Background(), initCycle(true))
 	if len(e.Kills) != 1 || e.Kills[0].PID != 9450 {
-		t.Fatalf("numeric id==5 stuck endpoint did not kill agent: kills=%+v", e.Kills)
+		t.Fatalf("ready reserved:init wedged endpoint did not kill agent: kills=%+v", e.Kills)
+	}
+
+	// Numeric identity id==5 (omitting labels) in waiting-for-identity also counts.
+	e2 := fixture(t)
+	e2.MkCiliumTask(t, 9451)
+	e2.UnixBody = []byte(`[{
+		"id": 14,
+		"status": {
+			"state": "waiting-for-identity",
+			"identity": {"id": 5}
+		}
+	}]`)
+	c2 := wdepstest.Check[*cilium.CiliumInitCheck](e2.H, wdeps.CheckCiliumInit)
+	c2.Run(context.Background(), initCycle(true))
+	c2.Run(context.Background(), initCycle(true))
+	if len(e2.Kills) != 1 || e2.Kills[0].PID != 9451 {
+		t.Fatalf("numeric id==5 stuck endpoint did not kill agent: kills=%+v", e2.Kills)
 	}
 }

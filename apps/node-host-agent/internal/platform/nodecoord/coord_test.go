@@ -9,9 +9,12 @@ package nodecoord
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -470,5 +473,97 @@ func TestNewKubePatchNodeStatusUsesCoordNow(t *testing.T) {
 	cond := updated.Status.Conditions[0]
 	if !cond.LastHeartbeatTime.Time.Equal(fixed) || !cond.LastTransitionTime.Time.Equal(fixed) {
 		t.Fatalf("got hb=%v tr=%v, want %v", cond.LastHeartbeatTime.Time, cond.LastTransitionTime.Time, fixed)
+	}
+}
+
+func TestHasTaintCachesAndNewKubeChecksSpecUnschedulable(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	var gets int
+	c := &Coord{
+		Now: func() time.Time { return now },
+		GetNode: func(context.Context) (map[string]string, []string, error) {
+			gets++
+			return nil, []string{TaintNodeUnschedulable}, nil
+		},
+	}
+	ok, err := c.HasTaint(context.Background(), TaintNodeUnschedulable)
+	if err != nil || !ok {
+		t.Fatalf("HasTaint #1 = (%v, %v), want (true, nil)", ok, err)
+	}
+	now = now.Add(CacheTTL - time.Second)
+	ok, err = c.HasTaint(context.Background(), TaintNodeUnschedulable)
+	if err != nil || !ok {
+		t.Fatalf("HasTaint #2 = (%v, %v), want (true, nil)", ok, err)
+	}
+	if gets != 1 {
+		t.Fatalf("GetNode called %d times within CacheTTL, want 1", gets)
+	}
+
+	// NewKube includes TaintNodeUnschedulable when Spec.Unschedulable is true
+	// even if TaintNodesByCondition has not added the taint yet.
+	cs := fake.NewClientset(&corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "w-unsched"},
+		Spec:       corev1.NodeSpec{Unschedulable: true},
+	})
+	kc := NewKube("w-unsched", cs)
+	if !NodeCordoned(context.Background(), kc) {
+		t.Fatal("NodeCordoned=false for Spec.Unschedulable=true node")
+	}
+}
+
+func TestShouldStepClockINC11(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	// TimexOffsetSeconds matches unified convention: + = local fast (tx.Offset < 0),
+	// - = local slow (tx.Offset > 0).
+	if got := TimexOffsetSeconds(&unix.Timex{Offset: -3_000_000}); got != 3.0 {
+		t.Fatalf("TimexOffsetSeconds(-3s kernel) = %v, want +3.0 (fast)", got)
+	}
+	if got := TimexOffsetSeconds(&unix.Timex{Offset: 3_000_000_000, Status: unix.STA_NANO}); got != -3.0 {
+		t.Fatalf("TimexOffsetSeconds(+3s ns kernel) = %v, want -3.0 (slow)", got)
+	}
+	if got := TimexOffsetSeconds(&unix.Timex{Offset: 0}); got != 0 {
+		t.Fatalf("TimexOffsetSeconds(0) = %v, want 0", got)
+	}
+
+	// Cordoned worker with active HoldLocalAction must STILL suppress step.
+	cordonedHeld := &Coord{
+		Now: func() time.Time { return now },
+		GetNode: func(context.Context) (map[string]string, []string, error) {
+			return map[string]string{
+				nodecond.AnnoClusterMaintenanceUntil: now.Add(5 * time.Minute).UTC().Format(time.RFC3339),
+			}, []string{TaintNodeUnschedulable}, nil
+		},
+	}
+	if allow, _, reason := ShouldStepClock(context.Background(), cordonedHeld, t.TempDir(), 3.0, true); allow || reason != "maintenance-hold" {
+		t.Fatalf("cordoned+held = (%v, %q), want (false, maintenance-hold)", allow, reason)
+	}
+
+	// Uncordoned worker with !synced and off==0.0 must fail closed.
+	uncordoned := &Coord{
+		Now: func() time.Time { return now },
+		GetNode: func(context.Context) (map[string]string, []string, error) {
+			return map[string]string{}, nil, nil
+		},
+	}
+	if allow, _, reason := ShouldStepClock(context.Background(), uncordoned, t.TempDir(), 0.0, false); allow || reason != "unsynced-offset-unknown" {
+		t.Fatalf("uncordoned !synced off=0 = (%v, %q), want (false, unsynced-offset-unknown)", allow, reason)
+	}
+
+	// /usr/lib role markers for k0scontroller and kine are strictly slew-only.
+	for _, rel := range []string{
+		filepath.Join("usr", "lib", "systemd", "system", "k0scontroller.service"),
+		filepath.Join("usr", "lib", "systemd", "system", "kine.service"),
+	} {
+		root := t.TempDir()
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("[Unit]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if allow, _, reason := ShouldStepClock(context.Background(), nil, root, -2.0, true); allow || reason != "control-plane-or-db-slew-only" {
+			t.Fatalf("%s: (%v, %q), want slew-only suppression", rel, allow, reason)
+		}
 	}
 }

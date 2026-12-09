@@ -494,15 +494,23 @@ func removeSubtreeGentleRootWithStat(ctx context.Context, root *os.Root, rel str
 			return nil
 		}
 		var blocks int64
-		if info, ierr := d.Info(); ierr == nil {
-			if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Dev != rootDev {
-				if walkErr == nil {
-					walkErr = fmt.Errorf("%w: %s/%s", errCrossDeviceMount, rel, subRel)
-				}
+		info, ierr := d.Info()
+		if ierr != nil {
+			if errors.Is(ierr, fs.ErrNotExist) {
 				return nil
 			}
-			blocks = int64(entryBlocks(info))
+			if walkErr == nil {
+				walkErr = ierr
+			}
+			return nil
 		}
+		if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Dev != rootDev {
+			if walkErr == nil {
+				walkErr = fmt.Errorf("%w: %s/%s", errCrossDeviceMount, rel, subRel)
+			}
+			return nil
+		}
+		blocks = int64(entryBlocks(info))
 		uerr := batch.unlink(subRel, 0)
 		if isPermErr(uerr) {
 			batch.chmodDirWritable(path.Dir(subRel))

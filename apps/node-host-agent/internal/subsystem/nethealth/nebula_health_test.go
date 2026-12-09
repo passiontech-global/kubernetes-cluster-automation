@@ -308,6 +308,8 @@ func TestNebulaUnderlayPeersParsesStaticHostMap(t *testing.T) {
 
 func TestNebulaClockLatchRestartsTimesyncd(t *testing.T) {
 	e := nebulaEnv(t, nil)
+	e.n.cfg.HostRoot = t.TempDir()
+	e.timex.Offset = 3_000_000 // +3s kernel = -3s slow (bounded forward step)
 	// timesyncd must be enabled/active for the latch restart —
 	// a dormant unit (chrony host) is never woken.
 	e.sd.On("is-enabled systemd-timesyncd.service", "enabled\n")
@@ -350,6 +352,8 @@ func TestNebulaNoClockLatchNoTimesyncdRestart(t *testing.T) {
 // the box fighting chrony over adjtimex.
 func TestTimesyncdLatchRestartGatedOnLiveUnit(t *testing.T) {
 	e := fixture(t, nil)
+	e.n.cfg.HostRoot = t.TempDir()
+	e.timex.Offset = 3_000_000
 	e.n.state.Enter("clock-unsync", "test")
 	ctx := context.Background()
 
@@ -753,6 +757,8 @@ func TestNebulaInactivePreservesForeignLatchesAndExitsOwn(t *testing.T) {
 
 func TestNebulaCoordHoldsEmergencyHealAndStampsRemediation(t *testing.T) {
 	e := nebulaEnv(t, nil)
+	e.n.cfg.HostRoot = t.TempDir()
+	e.timex.Offset = 3_000_000
 	held := true
 	stamped := 0
 	coord := &nodecoord.Coord{
@@ -1141,5 +1147,77 @@ func TestNebulaLocalDaemonFaultNotDelayedByDataplaneBackoff(t *testing.T) {
 	}
 	if got := e.n.state.Counter("consecutive-nebula-dp-restarts"); got != 0 {
 		t.Fatalf("consecutive-nebula-dp-restarts=%d want 0 after local restart", got)
+	}
+}
+
+func TestNebulaClockLatchSuppressesTimesyncdOnControlPlane(t *testing.T) {
+	e := nebulaEnv(t, nil)
+	root := t.TempDir()
+	e.n.cfg.HostRoot = root
+	testutil.WriteFile(t, filepath.Join(root, "etc", "systemd", "system", "k0scontroller.service"), "[Unit]\n")
+	e.sd.On("is-enabled systemd-timesyncd.service", "enabled\n")
+	e.sd.On("restart systemd-timesyncd.service", "")
+	testutil.WriteFile(t, e.procudp, "  sl  local_address rem_address   st\n")
+	testutil.WriteFile(t, filepath.Join(e.state, "state-clock-skew"), "1\n")
+
+	e.n.Cycle(context.Background())
+	if e.sd.Ran("restart systemd-timesyncd.service") {
+		t.Fatalf("control-plane host restarted timesyncd under nebula clock latch: cmds=%v", e.sd.Cmds())
+	}
+}
+
+func TestNebulaClockLatchSuppressesUncordonedZeroOrFastOffset(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		coord       *nodecoord.Coord
+		offset      int64
+		wantRestart bool
+	}{
+		{
+			name: "uncordoned_silent_stall_status0_offset0_suppressed",
+			coord: &nodecoord.Coord{
+				GetNode: func(context.Context) (map[string]string, []string, error) {
+					return map[string]string{}, nil, nil
+				},
+			},
+			offset:      0,
+			wantRestart: false,
+		},
+		{
+			name: "uncordoned_backward_fast_offset_suppressed",
+			coord: &nodecoord.Coord{
+				GetNode: func(context.Context) (map[string]string, []string, error) {
+					return map[string]string{}, nil, nil
+				},
+			},
+			offset:      -3_000_000, // -3s kernel = +3s local fast (backward step)
+			wantRestart: false,
+		},
+		{
+			name: "cordoned_unknown_offset0_allowed",
+			coord: &nodecoord.Coord{
+				GetNode: func(context.Context) (map[string]string, []string, error) {
+					return map[string]string{}, []string{nodecoord.TaintNodeUnschedulable}, nil
+				},
+			},
+			offset:      0,
+			wantRestart: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := nebulaEnv(t, nil)
+			e.n.cfg.HostRoot = t.TempDir()
+			e.n.cfg.Coord = tc.coord
+			e.timex.Offset = tc.offset
+			e.sd.On("is-enabled systemd-timesyncd.service", "enabled\n")
+			e.sd.On("restart systemd-timesyncd.service", "")
+			testutil.WriteFile(t, e.procudp, "  sl  local_address rem_address   st\n")
+			testutil.WriteFile(t, filepath.Join(e.state, "state-clock-skew"), "1\n")
+
+			e.n.Cycle(context.Background())
+			if got := e.sd.Ran("restart systemd-timesyncd.service"); got != tc.wantRestart {
+				t.Fatalf("restarted=%v want %v (cmds=%v)", got, tc.wantRestart, e.sd.Cmds())
+			}
+		})
 	}
 }

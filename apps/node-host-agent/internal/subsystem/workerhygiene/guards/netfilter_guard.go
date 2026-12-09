@@ -92,6 +92,7 @@ func netfilterFullComm(name string) bool {
 	switch name {
 	case "iptables", "ip6tables", "iptables-restore", "ip6tables-restore",
 		"iptables-save", "ip6tables-save", "nft", "xtables-nft-multi",
+		"xtables-legacy-multi",
 		"iptables-legacy", "ip6tables-legacy", "iptables-legacy-restore",
 		"ip6tables-legacy-restore", "iptables-legacy-save", "ip6tables-legacy-save":
 		return true
@@ -116,6 +117,7 @@ func netfilterComm(comm string) bool {
 	case "iptables-restor", // iptables-restore (16)
 		"ip6tables-resto", // ip6tables-restore (17)
 		"xtables-nft-mul", // xtables-nft-multi (17)
+		"xtables-legacy-", // xtables-legacy-multi (20)
 		"ip6tables-legac": // ip6tables-legacy* (16, 21, 24)
 		// iptables-legacy (15) is already in netfilterFullComm and also
 		// covers iptables-legacy-restore (23) / iptables-legacy-save (20).
@@ -137,7 +139,25 @@ const (
 // CmdlineIfUnblocked when /proc/<pid>/stat comm hits Linux's 15-char
 // TASK_COMM_LEN-1 limit, avoiding false positives on unrelated binaries
 // sharing the prefix and never opening mm-backed cmdline in D/Z/X/x/R.
-func (c *NetfilterGuardCheck) confirmTruncatedComm(pid int, st procfs.Stat) commCheckResult {
+// Always reads fresh /proc/<pid>/stat so a cached StatsOnce() snapshot cannot
+// mask a transition into D-state before cmdline is opened.
+func (c *NetfilterGuardCheck) confirmTruncatedComm(pid int) commCheckResult {
+	st, ok := c.d.Proc.Stat(pid)
+	if !ok {
+		if statNonENOENT(c.d, pid) {
+			return commCheckReadErr
+		}
+		return commCheckSkip
+	}
+	if len(st.Fields) == 0 {
+		return commCheckSkip
+	}
+	switch st.Fields[0] {
+	case "D":
+		return commCheckStateD
+	case "Z", "X", "x", "R":
+		return commCheckSkip
+	}
 	args := c.d.Proc.CmdlineIfUnblocked(pid, st, true)
 	if len(args) == 0 {
 		curSt, ok := c.d.Proc.Stat(pid)
@@ -283,7 +303,7 @@ func (c *NetfilterGuardCheck) scanStuck(e *wdeps.CycleEnv, now time.Time,
 			continue // running or dead/zombie — SIGKILL cannot clear Z/X or busy R
 		}
 		if len(st.Comm) == 15 && state != "D" {
-			switch c.confirmTruncatedComm(pid, st) {
+			switch c.confirmTruncatedComm(pid) {
 			case commCheckReadErr:
 				if unreadable == nil {
 					unreadable = map[int]bool{}
@@ -504,7 +524,7 @@ func (c *NetfilterGuardCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				continue
 			}
 			if len(st.Comm) == 15 {
-				switch c.confirmTruncatedComm(sp.pid, st) {
+				switch c.confirmTruncatedComm(sp.pid) {
 				case commCheckStateD:
 					c.d.State.AppendLog(fmt.Sprintf(
 						"suspect: netfilter-guard pid=%d comm=%s uninterruptible D-state (SIGKILL ineffective)",

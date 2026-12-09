@@ -118,6 +118,7 @@ func (s *Store) ReconcileBoot(currentBootID string) BootReconcileResult {
 				s.log().Warn("npd-reboot-pending marker write retry failed", "path", pendingPath, "error", pendingErr)
 			}
 		} else if rerr := os.Remove(pendingPath); rerr != nil && !os.IsNotExist(rerr) {
+			pendingOK = false
 			s.log().Debug("npd-reboot-pending stale cleanup failed", "path", pendingPath, "error", rerr)
 		}
 		if pendingOK {

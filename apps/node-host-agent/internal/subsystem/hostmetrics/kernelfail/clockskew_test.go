@@ -34,31 +34,31 @@ func TestParseTimesyncStatusOffset(t *testing.T) {
 		wantOK     bool
 	}{
 		{
-			name: "healthy positive ms offset",
+			name: "healthy positive ms offset (local slow -> negative unified offset)",
 			out: "       Server: 162.159.200.1 (time.cloudflare.com)\n" +
 				"Poll interval: 4min 16s (min: 32s; max 4min 16s)\n" +
 				"         Leap: normal\n" +
 				"       Offset: +1.238ms\n" +
 				" Packet count: 42\n",
-			wantOff:    0.001238,
+			wantOff:    -0.001238,
 			wantSynced: true,
 			wantOK:     true,
 		},
 		{
-			name: "healthy negative ms offset",
+			name: "healthy negative ms offset (local fast -> positive unified offset)",
 			out: "       Server: 162.159.200.1 (time.cloudflare.com)\n" +
 				"       Offset: -40.430ms\n" +
 				" Packet count: 12\n",
-			wantOff:    -0.04043,
+			wantOff:    0.04043,
 			wantSynced: true,
 			wantOK:     true,
 		},
 		{
-			name: "large negative seconds offset",
+			name: "large negative seconds offset (local fast -> positive unified offset)",
 			out: "       Server: 162.159.200.1 (time.cloudflare.com)\n" +
 				"       Offset: -7.803s\n" +
 				" Packet count: 5\n",
-			wantOff:    -7.803,
+			wantOff:    7.803,
 			wantSynced: true,
 			wantOK:     true,
 		},
@@ -67,7 +67,7 @@ func TestParseTimesyncStatusOffset(t *testing.T) {
 			out: "       Server: 162.159.200.1 (time.cloudflare.com)\n" +
 				"       Offset: +500us\n" +
 				" Packet count: 3\n",
-			wantOff:    0.0005,
+			wantOff:    -0.0005,
 			wantSynced: true,
 			wantOK:     true,
 		},
@@ -76,7 +76,7 @@ func TestParseTimesyncStatusOffset(t *testing.T) {
 			out: "       Server: 162.159.200.1 (time.cloudflare.com)\n" +
 				"       Offset: -250µs\n" +
 				" Packet count: 3\n",
-			wantOff:    -0.00025,
+			wantOff:    0.00025,
 			wantSynced: true,
 			wantOK:     true,
 		},
@@ -85,7 +85,7 @@ func TestParseTimesyncStatusOffset(t *testing.T) {
 			out: "       Server: 162.159.200.1 (time.cloudflare.com)\n" +
 				"       Offset: +2.5min\n" +
 				" Packet count: 2\n",
-			wantOff:    150.0,
+			wantOff:    -150.0,
 			wantSynced: true,
 			wantOK:     true,
 		},
@@ -94,7 +94,7 @@ func TestParseTimesyncStatusOffset(t *testing.T) {
 			out: "       Server: 162.159.200.1 (time.cloudflare.com)\n" +
 				"       Offset: -1min 7.803s\n" +
 				" Packet count: 4\n",
-			wantOff:    -67.803,
+			wantOff:    67.803,
 			wantSynced: true,
 			wantOK:     true,
 		},
@@ -130,7 +130,7 @@ func TestParseTimesyncStatusOffset(t *testing.T) {
 			out: "       Server: (null)\n" +
 				"       Offset: -3.2s\n" +
 				" Packet count: 1\n",
-			wantOff:    -3.2,
+			wantOff:    3.2,
 			wantSynced: false,
 			wantOK:     true,
 		},
@@ -139,7 +139,7 @@ func TestParseTimesyncStatusOffset(t *testing.T) {
 			out: "Poll interval: 32s\n" +
 				"       Offset: -7.803s\n" +
 				" Packet count: 5\n",
-			wantOff:    -7.803,
+			wantOff:    7.803,
 			wantSynced: false,
 			wantOK:     true,
 		},
@@ -188,14 +188,14 @@ func TestParseTimesyncStatusOffset(t *testing.T) {
 }
 
 func TestClockSkewProbeTimesyncdFallback(t *testing.T) {
-	t.Run("silent stall: adjtimex clean but timedatectl reports -7.803s -> restarts and latches", func(t *testing.T) {
+	t.Run("silent stall: adjtimex clean but timedatectl reports +7.803s slow -> restarts and latches", func(t *testing.T) {
 		f := kfixture(t)
 		testutil.WriteFile(t, filepath.Join(f.deps.HostRoot, "usr", "bin", "timedatectl"), "#!/bin/sh\n")
 		now := time.Unix(1_700_000_000, 0)
 		f.deps.Clock.Set(func() time.Time { return now })
-		// Kernel adjtimex looks healthy: STA_UNSYNC=0 and tiny -2ms offset.
+		// Kernel adjtimex looks healthy: STA_UNSYNC=0 and tiny +2ms offset.
 		f.r.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
-			tx.Offset = -2_000_000 // -2ms in ns
+			tx.Offset = 2_000_000 // +2ms in ns
 			tx.Status = unix.STA_NANO
 			return 0, nil
 		}
@@ -203,8 +203,10 @@ func TestClockSkewProbeTimesyncdFallback(t *testing.T) {
 		f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
 			switch strings.Join(argv, " ") {
 			case "timedatectl timesync-status":
+				// Positive timedatectl Offset (+7.803s) = local clock 7.803s SLOW ->
+				// bounded forward step allowed on unheld worker.
 				return "       Server: 162.159.200.1 (time.cloudflare.com)\n" +
-					"       Offset: -7.803s\n" +
+					"       Offset: +7.803s\n" +
 					" Packet count: 9\n", nil
 			case "systemctl is-active systemd-timesyncd.service":
 				return "active\n", nil
@@ -224,15 +226,63 @@ func TestClockSkewProbeTimesyncdFallback(t *testing.T) {
 			t.Fatalf("timesyncd restarts = %d, want 1 (rate-limited across ticks)", restarted)
 		}
 		if _, err := os.Stat(filepath.Join(f.deps.StateDir, "state-clock-skew")); err != nil {
-			t.Fatal("state-clock-skew latch missing after 5 ticks of -7.803s timesyncd offset")
+			t.Fatal("state-clock-skew latch missing after 5 ticks of +7.803s timesyncd offset")
 		}
 	})
 
-	t.Run("silent stall: adjtimex clean but Packet count 0 / Server n/a -> restarts timesyncd", func(t *testing.T) {
+	t.Run("silent stall: adjtimex clean but timedatectl reports -7.803s fast -> blocked uncordoned, restarts when cordoned", func(t *testing.T) {
+		f := kfixture(t)
+		testutil.WriteFile(t, filepath.Join(f.deps.HostRoot, "usr", "bin", "timedatectl"), "#!/bin/sh\n")
+		f.r.deps.Coord = &nodecoord.Coord{
+			GetNode: func(context.Context) (map[string]string, []string, error) {
+				return map[string]string{}, nil, nil // uncordoned
+			},
+		}
+		f.r.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
+			tx.Offset = 500_000
+			tx.Status = unix.STA_NANO
+			return 0, nil
+		}
+		restarted := false
+		f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
+			switch strings.Join(argv, " ") {
+			case "timedatectl timesync-status":
+				// Negative timedatectl Offset (-7.803s) = local clock 7.803s FAST -> backward step!
+				return "       Server: 162.159.200.1 (time.cloudflare.com)\n" +
+					"       Offset: -7.803s\n" +
+					" Packet count: 9\n", nil
+			case "systemctl is-active systemd-timesyncd.service":
+				return "active\n", nil
+			case "systemctl restart systemd-timesyncd.service":
+				restarted = true
+				return "", nil
+			default:
+				return "", nil
+			}
+		}
+		f.r.checkClockSkew(context.Background())
+		if restarted {
+			t.Fatal("timedatectl Offset -7.803s (local fast / backward step) restarted timesyncd on uncordoned worker")
+		}
+
+		// Cordoned worker allows the backward step.
+		f.r.deps.Coord = &nodecoord.Coord{
+			GetNode: func(context.Context) (map[string]string, []string, error) {
+				return map[string]string{}, []string{taintNodeUnschedulable}, nil
+			},
+		}
+		f.r.timesyncHealthyAt = time.Time{}
+		f.r.checkClockSkew(context.Background())
+		if !restarted {
+			t.Fatal("cordoned worker did not restart timesyncd on timedatectl Offset -7.803s")
+		}
+	})
+
+	t.Run("silent stall: Packet count 0 / Server n/a with off==0 blocked uncordoned, restarts when cordoned", func(t *testing.T) {
 		f := kfixture(t)
 		testutil.WriteFile(t, filepath.Join(f.deps.HostRoot, "usr", "bin", "timedatectl"), "#!/bin/sh\n")
 		f.r.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
-			tx.Offset = 500_000 // +0.5ms in ns
+			tx.Offset = 0
 			tx.Status = unix.STA_NANO
 			return 0, nil
 		}
@@ -253,12 +303,23 @@ func TestClockSkewProbeTimesyncdFallback(t *testing.T) {
 		}
 
 		off, synced, ok := f.r.clockSkewProbe(context.Background())
-		if !ok || synced {
-			t.Fatalf("probe = (off=%v, synced=%v, ok=%v), want ok=true synced=false", off, synced, ok)
+		if !ok || synced || off != 0 {
+			t.Fatalf("probe = (off=%v, synced=%v, ok=%v), want (0, false, true)", off, synced, ok)
+		}
+		// Coord == nil (fail-closed) -> must NOT restart when !synced && off == 0.
+		f.r.checkClockSkew(context.Background())
+		if restarted {
+			t.Fatal("timesyncd restarted on uncordoned/unknown worker when !synced and off==0")
+		}
+		// Cordoned worker -> allowed to restart.
+		f.r.deps.Coord = &nodecoord.Coord{
+			GetNode: func(context.Context) (map[string]string, []string, error) {
+				return map[string]string{}, []string{taintNodeUnschedulable}, nil
+			},
 		}
 		f.r.checkClockSkew(context.Background())
 		if !restarted {
-			t.Fatal("timesyncd not restarted when timedatectl reported Server: n/a / Packet count: 0")
+			t.Fatal("cordoned worker did not restart timesyncd when timedatectl reported Server: n/a / Packet count: 0")
 		}
 	})
 
@@ -266,7 +327,7 @@ func TestClockSkewProbeTimesyncdFallback(t *testing.T) {
 		f := kfixture(t)
 		testutil.WriteFile(t, filepath.Join(f.deps.HostRoot, "usr", "bin", "timedatectl"), "#!/bin/sh\n")
 		f.r.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
-			tx.Offset = -40_000_000 // -40ms in ns
+			tx.Offset = -40_000_000 // -40ms in ns (local fast -> +0.04s unified)
 			tx.Status = unix.STA_NANO
 			return 0, nil
 		}
@@ -281,8 +342,8 @@ func TestClockSkewProbeTimesyncdFallback(t *testing.T) {
 		}
 
 		off, synced, ok := f.r.clockSkewProbe(context.Background())
-		if !ok || !synced || math.Abs(off-(-0.04)) > 1e-9 {
-			t.Fatalf("probe = (off=%v, synced=%v, ok=%v), want (-0.04, true, true)", off, synced, ok)
+		if !ok || !synced || math.Abs(off-0.04) > 1e-9 {
+			t.Fatalf("probe = (off=%v, synced=%v, ok=%v), want (0.04, true, true)", off, synced, ok)
 		}
 	})
 
@@ -290,7 +351,7 @@ func TestClockSkewProbeTimesyncdFallback(t *testing.T) {
 		f := kfixture(t)
 		testutil.WriteFile(t, filepath.Join(f.deps.HostRoot, "usr", "bin", "timedatectl"), "#!/bin/sh\n")
 		f.r.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
-			tx.Offset = 10_000_000 // +10ms in ns
+			tx.Offset = 10_000_000 // +10ms in ns (local slow -> -0.01s unified)
 			tx.Status = unix.STA_NANO
 			return 0, nil
 		}
@@ -303,8 +364,8 @@ func TestClockSkewProbeTimesyncdFallback(t *testing.T) {
 		}
 
 		off, synced, ok := f.r.clockSkewProbe(context.Background())
-		if !ok || !synced || math.Abs(off-0.01) > 1e-9 {
-			t.Fatalf("probe = (off=%v, synced=%v, ok=%v), want (0.01, true, true)", off, synced, ok)
+		if !ok || !synced || math.Abs(off-(-0.01)) > 1e-9 {
+			t.Fatalf("probe = (off=%v, synced=%v, ok=%v), want (-0.01, true, true)", off, synced, ok)
 		}
 	})
 
@@ -313,7 +374,7 @@ func TestClockSkewProbeTimesyncdFallback(t *testing.T) {
 		testutil.WriteFile(t, filepath.Join(f.deps.HostRoot, "usr", "bin", "chronyc"), "#!/bin/sh\n")
 		testutil.WriteFile(t, filepath.Join(f.deps.HostRoot, "usr", "bin", "timedatectl"), "#!/bin/sh\n")
 		f.r.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
-			tx.Offset = 5_000_000 // +5ms in ns
+			tx.Offset = 5_000_000 // +5ms in ns (local slow -> -0.005s unified)
 			tx.Status = unix.STA_NANO
 			return 0, nil
 		}
@@ -323,8 +384,8 @@ func TestClockSkewProbeTimesyncdFallback(t *testing.T) {
 		}
 
 		off, synced, ok := f.r.clockSkewProbe(context.Background())
-		if !ok || !synced || math.Abs(off-0.005) > 1e-9 {
-			t.Fatalf("probe = (off=%v, synced=%v, ok=%v), want (0.005, true, true)", off, synced, ok)
+		if !ok || !synced || math.Abs(off-(-0.005)) > 1e-9 {
+			t.Fatalf("probe = (off=%v, synced=%v, ok=%v), want (-0.005, true, true)", off, synced, ok)
 		}
 	})
 
@@ -342,8 +403,8 @@ func TestClockSkewProbeTimesyncdFallback(t *testing.T) {
 		}
 
 		off, synced, ok := f.r.clockSkewProbe(context.Background())
-		if !ok || !synced || math.Abs(off-(-0.04043)) > 1e-9 {
-			t.Fatalf("probe = (off=%v, synced=%v, ok=%v), want (-0.04043, true, true)", off, synced, ok)
+		if !ok || !synced || math.Abs(off-0.04043) > 1e-9 {
+			t.Fatalf("probe = (off=%v, synced=%v, ok=%v), want (0.04043, true, true)", off, synced, ok)
 		}
 	})
 
@@ -352,7 +413,7 @@ func TestClockSkewProbeTimesyncdFallback(t *testing.T) {
 		testutil.WriteFile(t, filepath.Join(f.deps.HostRoot, "usr", "bin", "chronyc"), "#!/bin/sh\n")
 		testutil.WriteFile(t, filepath.Join(f.deps.HostRoot, "usr", "bin", "timedatectl"), "#!/bin/sh\n")
 		f.r.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
-			tx.Offset = 1_000_000 // +1s in us (> 0.5s)
+			tx.Offset = 1_000_000 // +1s slow in us (> 0.5s)
 			tx.Status = 0
 			return 0, nil
 		}
@@ -374,8 +435,8 @@ func TestClockSkewProbeTimesyncdFallback(t *testing.T) {
 		}
 
 		off, synced, ok := f.r.clockSkewProbe(context.Background())
-		if !ok || !synced || math.Abs(off-(-7.803)) > 1e-9 {
-			t.Fatalf("probe = (off=%v, synced=%v, ok=%v), want (-7.803, true, true)", off, synced, ok)
+		if !ok || !synced || math.Abs(off-7.803) > 1e-9 {
+			t.Fatalf("probe = (off=%v, synced=%v, ok=%v), want (7.803, true, true)", off, synced, ok)
 		}
 		if len(cmds) != 2 || cmds[0] != "chronyc tracking" || cmds[1] != "timedatectl timesync-status" {
 			t.Fatalf("cmds = %v, want [chronyc tracking, timedatectl timesync-status]", cmds)
@@ -385,7 +446,7 @@ func TestClockSkewProbeTimesyncdFallback(t *testing.T) {
 	t.Run("prefers systemd.Client over RunHostCmd systemctl forks", func(t *testing.T) {
 		f := kfixture(t)
 		f.r.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
-			tx.Offset = -2_000_000 // -2s in us (bounded forward step > 0.5s)
+			tx.Offset = 2_000_000 // +2s in us (local slow -> bounded forward step > 0.5s)
 			tx.Status = 0
 			return 0, nil
 		}
@@ -498,7 +559,9 @@ func TestClockSkewINC11SlewVsStepGuards(t *testing.T) {
 			file string
 		}{
 			{name: "k0scontroller", file: filepath.Join("etc", "systemd", "system", "k0scontroller.service")},
+			{name: "k0scontroller_usrlib", file: filepath.Join("usr", "lib", "systemd", "system", "k0scontroller.service")},
 			{name: "kine_unit", file: filepath.Join("etc", "systemd", "system", "kine.service")},
+			{name: "kine_usrlib", file: filepath.Join("usr", "lib", "systemd", "system", "kine.service")},
 			{name: "etcd_unit", file: filepath.Join("etc", "systemd", "system", "etcd.service")},
 			{name: "kine_db_env", file: filepath.Join("opt", "apps", "postgres", ".env")},
 		}
@@ -527,7 +590,7 @@ func TestClockSkewINC11SlewVsStepGuards(t *testing.T) {
 				f.r.deps.Escalate = esc
 				f.r.deps.NodeName = "cp-01"
 				f.r.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
-					tx.Offset = -3_000_000 // -3s slow (would step on unheld worker)
+					tx.Offset = 3_000_000 // +3s in kernel adjtimex = 3s slow (would step on unheld worker)
 					tx.Status = unix.STA_UNSYNC
 					return 0, nil
 				}
@@ -605,13 +668,24 @@ func TestClockSkewINC11SlewVsStepGuards(t *testing.T) {
 				},
 				wantStepped: true,
 			},
+			{
+				name: "worker_cordoned_with_maintenance_hold_suppresses_backward_step",
+				coord: &nodecoord.Coord{
+					GetNode: func(context.Context) (map[string]string, []string, error) {
+						return map[string]string{
+							nodecond.AnnoClusterMaintenanceUntil: "2099-01-01T00:00:00Z",
+						}, []string{taintNodeUnschedulable}, nil
+					},
+				},
+				wantStepped: false,
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				f := kfixture(t)
 				testutil.WriteFile(t, filepath.Join(f.deps.HostRoot, "usr", "bin", "chronyc"), "#!/bin/sh\n")
 				f.r.deps.Coord = tc.coord
 				f.r.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
-					tx.Offset = 3_000_000 // +3s fast (backward step)
+					tx.Offset = -3_000_000 // -3s kernel = +3s local fast (backward step)
 					tx.Status = 0
 					return 0, nil
 				}
@@ -662,7 +736,7 @@ func TestClockSkewINC11SlewVsStepGuards(t *testing.T) {
 				},
 			}
 			f.r.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
-				tx.Offset = -4_000_000 // -4s slow (inside 0.5..10s)
+				tx.Offset = 4_000_000 // +4s kernel = -4s slow (inside 0.5..10s)
 				tx.Status = 0
 				return 0, nil
 			}
@@ -692,7 +766,7 @@ func TestClockSkewINC11SlewVsStepGuards(t *testing.T) {
 				},
 			}
 			f.r.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
-				tx.Offset = -4_000_000 // -4s slow
+				tx.Offset = 4_000_000 // +4s kernel = -4s slow
 				tx.Status = 0
 				return 0, nil
 			}
@@ -726,7 +800,7 @@ func TestClockSkewINC11SlewVsStepGuards(t *testing.T) {
 				},
 			}
 			f.r.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
-				tx.Offset = -15_000_000 // -15s slow (> 10s bound)
+				tx.Offset = 15_000_000 // +15s kernel = -15s slow (> 10s bound)
 				tx.Status = 0
 				return 0, nil
 			}
@@ -745,5 +819,44 @@ func TestClockSkewINC11SlewVsStepGuards(t *testing.T) {
 				t.Fatal("forward step >10s on uncordoned worker must be slew-only")
 			}
 		})
+	})
+
+	t.Run("all three probes agree on sign on systemd-timesyncd worker (adjtimex vs timedatectl)", func(t *testing.T) {
+		// Regression test for B-1: without chronyc, adjtimex negative Offset
+		// (-3s = local clock 3s FAST) MUST be blocked on uncordoned worker!
+		f := kfixture(t)
+		f.r.deps.Coord = &nodecoord.Coord{
+			GetNode: func(context.Context) (map[string]string, []string, error) {
+				return map[string]string{}, nil, nil // uncordoned
+			},
+		}
+		f.r.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
+			tx.Offset = -3_000_000_000 // -3s in ns (local clock 3s FAST -> backward step)
+			tx.Status = unix.STA_NANO
+			return 0, nil
+		}
+		restarted := false
+		f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
+			if strings.Join(argv, " ") == "systemctl restart systemd-timesyncd.service" {
+				restarted = true
+			}
+			return "active\n", nil
+		}
+		f.r.checkClockSkew(context.Background())
+		if restarted {
+			t.Fatal("adjtimex -3s (local fast / backward step) restarted timesyncd on uncordoned worker")
+		}
+
+		// Positive kernel adjtimex (+3s = local clock 3s SLOW -> bounded forward step)
+		// MUST be allowed on unheld worker.
+		f.r.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
+			tx.Offset = 3_000_000_000 // +3s in ns (local clock 3s SLOW)
+			tx.Status = unix.STA_NANO
+			return 0, nil
+		}
+		f.r.checkClockSkew(context.Background())
+		if !restarted {
+			t.Fatal("adjtimex +3s (local slow / bounded forward step) did not restart timesyncd on unheld worker")
+		}
 	})
 }

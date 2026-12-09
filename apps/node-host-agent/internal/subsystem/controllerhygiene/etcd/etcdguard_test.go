@@ -521,6 +521,8 @@ func TestEtcdGuardPreMaintSnapshot(t *testing.T) {
 			return []byte(g.status), nil
 		case strings.Contains(j, "alarm list"):
 			return []byte(""), nil // conclusive: no CORRUPT, no NOSPACE
+		case strings.Contains(j, "member list"):
+			return []byte(`{"members":[{"ID":1,"name":"m0","clientURLs":["https://127.0.0.1:2379"],"isLearner":false}]}`), nil
 		case strings.Contains(j, "snapshot save"):
 			// The real seam lands a file at the argv path — mirror it
 			// so the verify sees a non-empty artifact.
@@ -582,6 +584,8 @@ func TestEtcdGuardSnapshotInvalidAbortsRescue(t *testing.T) {
 			return []byte(g.status), nil
 		case strings.Contains(j, "alarm list"):
 			return []byte(""), nil // conclusive: no CORRUPT, no NOSPACE
+		case strings.Contains(j, "member list"):
+			return []byte(`{"members":[{"ID":1,"name":"m0","clientURLs":["https://127.0.0.1:2379"],"isLearner":false}]}`), nil
 		case strings.Contains(j, "snapshot save"):
 			// Save "succeeds" but lands a zero-byte artifact — the
 			// verify must fail and the destructive half must NOT run.
@@ -1069,6 +1073,8 @@ func TestEtcdGuardSnapshotSaveFailAborts(t *testing.T) {
 			return []byte(g.status), nil
 		case strings.Contains(j, "alarm list"):
 			return []byte(""), nil // conclusive: no CORRUPT, no NOSPACE
+		case strings.Contains(j, "member list"):
+			return []byte(`{"members":[{"ID":1,"name":"m0","clientURLs":["https://127.0.0.1:2379"],"isLearner":false}]}`), nil
 		case strings.Contains(j, "snapshot save"):
 			return nil, errors.New("save boom")
 		}
@@ -1103,6 +1109,8 @@ func TestEtcdGuardSnapshotVerifyAfterSaveFailAborts(t *testing.T) {
 			return []byte(g.status), nil
 		case strings.Contains(j, "alarm list"):
 			return []byte(""), nil // conclusive: no CORRUPT, no NOSPACE
+		case strings.Contains(j, "member list"):
+			return []byte(`{"members":[{"ID":1,"name":"m0","clientURLs":["https://127.0.0.1:2379"],"isLearner":false}]}`), nil
 		case strings.Contains(j, "snapshot save"):
 			// Non-empty this time — the size check must pass so the
 			// snapshot-status verify is what fails.
@@ -1181,6 +1189,8 @@ func TestEtcdGuardSnapshotFallbackVerifyFailAborts(t *testing.T) {
 			return []byte(g.status), nil
 		case strings.Contains(j, "alarm list"):
 			return []byte(""), nil // conclusive: no CORRUPT, no NOSPACE
+		case strings.Contains(j, "member list"):
+			return []byte(`{"members":[{"ID":1,"name":"m0","clientURLs":["https://127.0.0.1:2379"],"isLearner":false}]}`), nil
 		case strings.Contains(j, "snapshot status"):
 			return nil, errors.New("corrupt snapshot")
 		}
@@ -1233,6 +1243,8 @@ func TestEtcdGuardSnapshotHardeningDir0700AndAtomicTmp(t *testing.T) {
 			return []byte(g.status), nil
 		case strings.Contains(j, "alarm list"):
 			return []byte(""), nil
+		case strings.Contains(j, "member list"):
+			return []byte(`{"members":[{"ID":1,"name":"m0","clientURLs":["https://127.0.0.1:2379"],"isLearner":false}]}`), nil
 		case strings.Contains(j, "snapshot save"):
 			saveTarget = args[len(args)-1]
 			// Simulate world-readable umask artifact — savePreMaintSnapshot must Chmod 0600.
@@ -2398,6 +2410,150 @@ func TestEtcdGuardHAProactiveSizeLimitCoordination(t *testing.T) {
 		e.H.Cycle(context.Background())
 		if g.purges != 1 || len(g.rescues) != 1 {
 			t.Fatalf("slot 2 did not rescue after 180s stagger: purges=%d rescues=%d", g.purges, len(g.rescues))
+		}
+	})
+
+	t.Run("member_list_error_fails_closed_on_proactive_size_limit", func(t *testing.T) {
+		e := fixture(t)
+		g := &etcdGuardFake{
+			status:         haStatusJSON(202, 101, cdeps.DefaultEtcdDBSizeLimit+1, 1<<30),
+			failMemberList: true,
+		}
+		e.wireEtcdGuard(t, g)
+		// Seed a pre-existing stagger marker to verify fail-closed does NOT wipe it.
+		firstSeenPath := filepath.Join(e.State, cdeps.FileFirstSeenEtcdNospace)
+		if err := os.WriteFile(firstSeenPath, []byte("1700000000\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		e.H.Cycle(context.Background())
+		if g.purges != 0 || len(g.rescues) != 0 {
+			t.Fatalf("proactive size-limit rescue proceeded despite member list error: purges=%d rescues=%d", g.purges, len(g.rescues))
+		}
+		if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(cdeps.CheckEtcd, "ha_preflight_error")); got != 1 {
+			t.Fatalf("cycles{ha_preflight_error}=%v want 1", got)
+		}
+		if _, err := os.Stat(firstSeenPath); err != nil {
+			t.Fatalf("FileFirstSeenEtcdNospace cleared on member list failure: %v", err)
+		}
+		if got := e.H.State.Epoch(filepath.Join(e.State, cdeps.FileRateEtcdGuard)); got != 0 {
+			t.Fatalf("FileRateEtcdGuard spent on fail-closed preflight error: %d", got)
+		}
+	})
+
+	t.Run("leader_refuses_self_defrag_when_all_peers_confirmed_unhealthy", func(t *testing.T) {
+		e := fixture(t)
+		cs := fake.NewClientset()
+		const allPeersUnhealthy = `[` +
+			`{"endpoint":"https://10.0.0.1:2379","health":true,"took":"1ms"},` +
+			`{"endpoint":"https://10.0.0.2:2379","health":false,"error":"context deadline exceeded"},` +
+			`{"endpoint":"https://10.0.0.3:2379","health":false,"error":"connection refused"}]`
+		g := &etcdGuardFake{
+			status:  haStatusJSON(101, 101, cdeps.DefaultEtcdDBSizeLimit+1, 1<<30),
+			members: ha3MembersJSON,
+			health:  allPeersUnhealthy,
+		}
+		e.wireEtcdGuard(t, g)
+		e.H.Cfg.NodeName = "ctrl-1"
+		e.H.Cfg.KubeClient = cs
+
+		e.H.Cycle(context.Background())
+		if g.purges != 0 || len(g.rescues) != 0 {
+			t.Fatalf("leader defragged itself despite all peers unhealthy: purges=%d rescues=%d", g.purges, len(g.rescues))
+		}
+		for _, call := range g.ctlCalls {
+			if len(call) > 0 && call[0] == "move-leader" {
+				t.Fatalf("unexpected move-leader when all peers unhealthy: %v", g.ctlCalls)
+			}
+		}
+		if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(cdeps.CheckEtcd, "ha_unhealthy")); got != 1 {
+			t.Fatalf("cycles{ha_unhealthy}=%v want 1", got)
+		}
+		if _, err := cs.CoordinationV1().Leases("kube-system").Get(context.Background(), "node-host-agent-etcd-defrag", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("Lease acquired despite refusing leader self-defrag: err=%v", err)
+		}
+	})
+
+	t.Run("snapshot_runs_before_move_leader_and_aborts_cleanly_on_snapshot_failure", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status string
+		}{
+			{
+				name:   "proactive_size_limit_rescue",
+				status: haStatusJSON(101, 101, cdeps.DefaultEtcdDBSizeLimit+1, 1<<30),
+			},
+			{
+				name:   "proactive_frag_defrag",
+				status: haStatusJSON(101, 101, 824<<20, 197<<20),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				e := fixture(t)
+				cs := fake.NewClientset()
+				g := &etcdGuardFake{
+					status:  tc.status,
+					members: ha3MembersJSON,
+					health:  ha3HealthyJSON,
+				}
+				e.wireEtcdGuard(t, g)
+				e.H.Cfg.NodeName = "ctrl-1"
+				e.H.Cfg.KubeClient = cs
+				// Force snapshot save failure.
+				baseCtl := g.ctl
+				e.H.Cfg.EtcdctlFn = func(ctx context.Context, args ...string) ([]byte, error) {
+					if strings.Contains(strings.Join(args, " "), "snapshot save") {
+						g.ctlCalls = append(g.ctlCalls, append([]string{}, args...))
+						return nil, errors.New("disk full")
+					}
+					return baseCtl(ctx, args...)
+				}
+
+				// Run 3 cycles for frag_defrag (2 leader_defer cycles + 1 execution cycle);
+				// proactive size limit executes on cycle 1.
+				cycles := 1
+				if tc.name == "proactive_frag_defrag" {
+					cycles = 3
+				}
+				for range cycles {
+					e.H.Cycle(context.Background())
+				}
+				for _, call := range g.ctlCalls {
+					if len(call) > 0 && call[0] == "move-leader" {
+						t.Fatalf("move-leader ran despite snapshot failure: calls=%v", g.ctlCalls)
+					}
+				}
+				if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(cdeps.CheckEtcd, "snapshot_error")); got != 1 {
+					t.Fatalf("cycles{snapshot_error}=%v want 1", got)
+				}
+
+				// Also verify ordering when snapshot succeeds: snapshot save precedes move-leader.
+				e2 := fixture(t)
+				cs2 := fake.NewClientset()
+				g2 := &etcdGuardFake{
+					status:  tc.status,
+					members: ha3MembersJSON,
+					health:  ha3HealthyJSON,
+				}
+				e2.wireEtcdGuard(t, g2)
+				e2.H.Cfg.NodeName = "ctrl-1"
+				e2.H.Cfg.KubeClient = cs2
+				for range cycles {
+					e2.H.Cycle(context.Background())
+				}
+				snapIdx, moveIdx := -1, -1
+				for i, call := range g2.ctlCalls {
+					if len(call) >= 2 && call[0] == "snapshot" && call[1] == "save" {
+						snapIdx = i
+					}
+					if len(call) >= 1 && call[0] == "move-leader" {
+						moveIdx = i
+					}
+				}
+				if snapIdx < 0 || moveIdx < 0 || snapIdx >= moveIdx {
+					t.Fatalf("expected snapshot save before move-leader: snapIdx=%d moveIdx=%d calls=%v", snapIdx, moveIdx, g2.ctlCalls)
+				}
+			})
 		}
 	})
 }

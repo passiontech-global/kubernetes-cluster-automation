@@ -113,6 +113,14 @@ func (s *Syncer) checkRolloutBreaker(ctx context.Context, localSum, varsFP strin
 	if haltedSHA == "" {
 		return false, nil
 	}
+	if !slices.Contains(haltedSet, haltedSHA) && haltedVarsFP != "" && varsFP != "" && varsFP != haltedVarsFP {
+		// Vars-only breaker clears automatically when vars/certs changed even if
+		// the controller rolled back to an older non-halted binary SHA.
+		if err := s.clearRolloutBreakerLocked(ctx, haltedSHA, false); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
 	haltedEpoch, _ := strconv.ParseInt(strings.TrimSpace(cur.Annotations[breakerEpochAnnotationKey]), 10, 64)
 	localEpoch := s.localBuildEpoch()
 	if haltedEpoch > 0 && localEpoch > haltedEpoch {

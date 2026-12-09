@@ -1168,23 +1168,32 @@ func TestMaintReaperPreservesSchemaAndSkipsActiveReindex(t *testing.T) {
 	t.Run("preserves_schema_qualified_quoting", func(t *testing.T) {
 		k, fr, _ := fixture(t, []testutil.ExecRule{
 			{Substr: "inspect", Out: "true"},
-			{Substr: "indisvalid", Out: "custom_schema.kine_idx_ccnew\n\"quoted_schema\".\"kine_idx_ccold\"\n"},
+			{Substr: "indisvalid", Out: "custom_schema.kine_idx_ccnew\n\"quoted_schema\".\"kine_idx_ccold\"\npublic.kine_idx_ccnew1\n"},
 			{Substr: "DROP INDEX CONCURRENTLY", Out: "DROP INDEX\n"},
 			{Substr: "REINDEX TABLE CONCURRENTLY", Out: "REINDEX\n"},
 			{Substr: "pg_indexes_size", Out: "100000000|4857600|10|90\n"},
 		})
 		res := k.Cycle(context.Background())
-		if res.invalidDropped != 2 {
-			t.Fatalf("invalidDropped=%d want 2, notes=%v", res.invalidDropped, res.notes)
+		if res.invalidDropped != 3 {
+			t.Fatalf("invalidDropped=%d want 3, notes=%v", res.invalidDropped, res.notes)
 		}
 		j := fr.Joined()
 		for _, want := range []string{
 			`DROP INDEX CONCURRENTLY IF EXISTS "custom_schema"."kine_idx_ccnew"`,
 			`DROP INDEX CONCURRENTLY IF EXISTS "quoted_schema"."kine_idx_ccold"`,
+			`DROP INDEX CONCURRENTLY IF EXISTS "public"."kine_idx_ccnew1"`,
 			"pg_stat_activity",
 		} {
 			if !strings.Contains(j, want) {
 				t.Fatalf("missing %q in commands:\n%s", want, j)
+			}
+		}
+		// S-5: locked dropBody itself must check pg_stat_progress_create_index inside
+		// the advisory-locked script, not only in the outer list query.
+		for _, argv := range fr.Cmds() {
+			cmd := strings.Join(argv, " ")
+			if strings.Contains(cmd, "DROP INDEX CONCURRENTLY") && !strings.Contains(cmd, "pg_stat_progress_create_index") {
+				t.Fatalf("advisory-locked dropBody omitted pg_stat_progress_create_index check:\n%s", cmd)
 			}
 		}
 	})

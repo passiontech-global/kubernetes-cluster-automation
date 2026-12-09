@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -455,7 +456,7 @@ func TestSystemdUnitPrevRollbackGuard(t *testing.T) {
 		"TimeoutStartSec=150s",
 		"ExecStartPost=/bin/sh -c",
 		"ExecStopPost=/bin/sh -c",
-		"--max-time 2",
+		"--max-time 1",
 		"http://127.0.0.1:9117/readyz",
 		"SERVICE_RESULT",
 		`prev="${bin}.prev"`,
@@ -569,8 +570,8 @@ for arg in "$@"; do
   esac
 done
 case " $* " in
-  *" --max-time 2 "*) ;;
-  *) echo "missing --max-time 2: $*" >&2; exit 8 ;;
+  *" --max-time 1 "*) ;;
+  *) echo "missing --max-time 1: $*" >&2; exit 8 ;;
 esac
 count_file="`+dir+`/curl_count"
 n=$(cat "$count_file" 2>/dev/null || echo 0)
@@ -726,8 +727,8 @@ exit 22`)
 	t.Run("hung_readyz_times_out_curl_and_restores_prev", func(t *testing.T) {
 		binDir, fakeBin, prevBin, stamp := setupFakeBin(t, `
 case " $* " in
-  *" --max-time 2 "*) exit 28 ;;
-  *) echo "missing --max-time 2: $*" >&2; exit 8 ;;
+  *" --max-time 1 "*) exit 28 ;;
+  *) echo "missing --max-time 1: $*" >&2; exit 8 ;;
 esac`)
 		if err := os.WriteFile(fakeBin, []byte("hung-readyz-bin"), 0o755); err != nil {
 			t.Fatal(err)
@@ -759,6 +760,64 @@ esac`)
 		got, _ := os.ReadFile(fakeBin)
 		if string(got) != "old-good-bin" {
 			t.Fatalf("hung /readyz did not restore .prev: got %q", string(got))
+		}
+	})
+
+	t.Run("exec_start_post_wall_clock_deadline_bounds_hung_readyz_inside_45s", func(t *testing.T) {
+		// Simulate each curl taking 1s + sleep 1 taking 1s (2s per iteration)
+		// using a fake monotonic `date` binary; the explicit wall-clock deadline
+		// must stop Loop 1 at ~44-45s (~22 iterations) instead of 45*2=90s.
+		dir := t.TempDir()
+		binDir := filepath.Join(dir, "tools")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		clockFile := filepath.Join(dir, "clock")
+		if err := os.WriteFile(clockFile, []byte("1700000000\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "date"), []byte(`#!/bin/sh
+cat "`+clockFile+`"
+`), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "curl"), []byte(`#!/bin/sh
+t=$(cat "`+clockFile+`")
+echo $((t+1)) > "`+clockFile+`"
+count_file="`+dir+`/curl_count"
+n=$(cat "$count_file" 2>/dev/null || echo 0)
+echo $((n+1)) > "$count_file"
+exit 28
+`), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "sleep"), []byte(`#!/bin/sh
+t=$(cat "`+clockFile+`")
+echo $((t+$1)) > "`+clockFile+`"
+exit 0
+`), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fakeBin := filepath.Join(dir, "node-host-agent")
+		stamp := filepath.Join(dir, "ready")
+		u, err := systemdUnit(Target{Name: "ctrl-01"}, fakeBin, "/etc/vars", "/etc/certs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pathEnv := binDir + ":" + os.Getenv("PATH")
+		if err := runExtractedUnitHook(t, extractUnitExecCmd(t, u, "ExecStartPost"), pathEnv, stamp, ""); err == nil {
+			t.Fatal("expected ExecStartPost to exit non-zero on hung /readyz")
+		}
+		rawClock, _ := os.ReadFile(clockFile)
+		endSec, _ := strconv.Atoi(strings.TrimSpace(string(rawClock)))
+		elapsed := endSec - 1700000000
+		if elapsed > 45 {
+			t.Fatalf("ExecStartPost initial ready wait took %ds > 45s wall-clock cap", elapsed)
+		}
+		rawCount, _ := os.ReadFile(filepath.Join(dir, "curl_count"))
+		count, _ := strconv.Atoi(strings.TrimSpace(string(rawCount)))
+		if count < 20 || count > 24 {
+			t.Fatalf("expected ~22 curl attempts inside 45s wall-clock window, got %d", count)
 		}
 	})
 
@@ -2794,4 +2853,57 @@ func TestVerifyCanaryJournalScopesErrorsToRollout(t *testing.T) {
 			t.Fatalf("expected hostconfig ERROR loop to fail, got: %v", err)
 		}
 	})
+}
+
+func TestVarsOnlyBreakerClearsOnRollbackWhenVarsChange(t *testing.T) {
+	varsDir := makeCanaryVarsDir(t, true)
+	cs := newClientsetWithSecret()
+	// Trip vars-only breaker with SHA-A (epoch=100) and varsFP-v1 (binary already matches target).
+	binA := []byte("bin-a")
+	dTrip := newFakeDialer()
+	for _, ip := range []string{"10.0.1.1", "10.0.1.2", "10.0.1.3"} {
+		fc := newFakeConn()
+		fc.seedFile("/usr/local/bin/node-host-agent", binA)
+		installCanaryVerifyHook(fc, "active\n", "503", `{"level":"INFO","msg":"hostconfig: cycle done","logger":"hostconfig","errors":0}`)
+		dTrip.conns[ip] = fc
+	}
+	cfgTrip := testConfig(t, cs, dTrip, binA)
+	cfgTrip.VarsDir = varsDir
+	cfgTrip.CanaryMode = envx.ModeOn
+	cfgTrip.BuildEpoch = 100
+	cfgTrip.SleepFn = func(context.Context, time.Duration) error { return nil }
+	sTrip, err := New(cfgTrip, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdLease(sTrip)
+	sTrip.Cycle(context.Background())
+
+	// Fix vars AND roll back to older SHA-PREV (epoch=90 < 100): vars-only
+	// breaker must auto-clear instead of staying halted on build epoch check.
+	if err := os.WriteFile(filepath.Join(varsDir, "defaults.yaml"), []byte("interdc_ssh_default_user: ubuntu\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	binPrev := []byte("bin-prev")
+	dPrev := newFakeDialer()
+	for _, ip := range []string{"10.0.1.1", "10.0.1.2", "10.0.1.3"} {
+		fc := newFakeConn()
+		fc.seedFile("/usr/local/bin/node-host-agent", []byte("old-bin"))
+		installCanaryVerifyHook(fc, "active\n", "200", `{"level":"INFO","msg":"hostconfig: cycle done","logger":"hostconfig","errors":0}`)
+		dPrev.conns[ip] = fc
+	}
+	cfgPrev := testConfig(t, cs, dPrev, binPrev)
+	cfgPrev.VarsDir = varsDir
+	cfgPrev.CanaryMode = envx.ModeOn
+	cfgPrev.BuildEpoch = 90
+	cfgPrev.SleepFn = func(context.Context, time.Duration) error { return nil }
+	sPrev, err := New(cfgPrev, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdLease(sPrev)
+	sPrev.Cycle(context.Background())
+	if len(dPrev.dials()) != 4 {
+		t.Fatalf("vars-only breaker did not auto-clear on vars fix + rollback (epoch 90 < 100): dials=%v", dPrev.dials())
+	}
 }

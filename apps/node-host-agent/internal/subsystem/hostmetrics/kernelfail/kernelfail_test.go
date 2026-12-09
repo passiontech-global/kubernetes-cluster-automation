@@ -866,7 +866,7 @@ func TestClockSkewAdjtimexFallback(t *testing.T) {
 	}
 	f.r.deps.RunHostCmd = f.deps.RunHostCmd
 	f.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
-		tx.Offset = 3_000_000 // µs — 3s, over both step and latch bounds
+		tx.Offset = 3_000_000 // µs — +3s kernel (= -3s slow, bounded forward step > 0.5s and > 2s latch)
 		tx.Status = 0         // STA_UNSYNC clear → synchronised
 		return 0, nil
 	}
@@ -933,7 +933,7 @@ func TestClockSkewAdjtimexSTANano(t *testing.T) {
 			return "", nil
 		}
 		f.r.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
-			tx.Offset = -3_000_000_000 // -3.0s in ns (bounded forward step)
+			tx.Offset = 3_000_000_000 // +3.0s in ns (local clock slow -> bounded forward step)
 			tx.Status = unix.STA_NANO
 			return 0, nil
 		}
@@ -959,7 +959,7 @@ func TestClockSkewTimesyncdFallback(t *testing.T) {
 		now := time.Unix(1_700_000_000, 0)
 		f.deps.Clock.Set(func() time.Time { return now })
 		f.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
-			tx.Offset = -3_000_000 // -3s (bounded forward step > 0.5s threshold)
+			tx.Offset = 3_000_000 // +3s in us (local clock slow -> bounded forward step > 0.5s threshold)
 			tx.Status = 0
 			return 0, nil
 		}

@@ -36,6 +36,7 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -264,6 +265,22 @@ func (c *Coord) verdictLocked(annos map[string]string, taintKeys []string, at ti
 	}
 }
 
+// HasTaint reports whether the cached node taint list (refreshed via
+// Maintenance on CacheTTL with singleflight) contains taintKey. Fails
+// closed (false, err) when GetNode is nil or the read fails.
+func (c *Coord) HasTaint(ctx context.Context, taintKey string) (bool, error) {
+	if c.GetNode == nil {
+		return false, errors.New("nodecoord: nil GetNode")
+	}
+	if _, err := c.Maintenance(ctx); err != nil {
+		return false, err
+	}
+	c.mu.Lock()
+	taints := c.cachedTaints
+	c.mu.Unlock()
+	return slices.Contains(taints, taintKey), nil
+}
+
 // HoldLocalAction is the fail-CLOSED gate destructive heal paths
 // call before deleting local state (pvc-* dirs, pods, files) — a
 // wrong verdict here is unrecoverable churn, so the asymmetry is
@@ -423,11 +440,18 @@ func NewKube(nodeName string, cs kubernetes.Interface) *Coord {
 			out[k] = v
 		}
 		var taintKeys []string
+		sawUnsched := false
 		if len(n.Spec.Taints) > 0 {
-			taintKeys = make([]string, 0, len(n.Spec.Taints))
+			taintKeys = make([]string, 0, len(n.Spec.Taints)+1)
 			for _, t := range n.Spec.Taints {
 				taintKeys = append(taintKeys, t.Key)
+				if t.Key == TaintNodeUnschedulable {
+					sawUnsched = true
+				}
 			}
+		}
+		if n.Spec.Unschedulable && !sawUnsched {
+			taintKeys = append(taintKeys, TaintNodeUnschedulable)
 		}
 		return out, taintKeys, nil
 	}

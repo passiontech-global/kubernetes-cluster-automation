@@ -13,8 +13,10 @@ import (
 	"time"
 
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nethealth/nebula"
@@ -39,6 +41,10 @@ func newNebulaDeps(n *NetHealth) *nebula.Deps {
 		ProcNetUDP:           func() string { return n.cfg.ProcNetUDP },
 		ProcNetUDP6:          func() string { return n.cfg.ProcNetUDP6 },
 		HostRoot:             func() string { return n.cfg.HostRoot },
+		Coord:                func() *nodecoord.Coord { return n.cfg.Coord },
+		Adjtimex: func(tx *unix.Timex) (int, error) {
+			return n.cfg.adjtimexFn(tx)
+		},
 		Interval: func() time.Duration {
 			if n.cfg.Interval <= 0 {
 				return defaultInterval

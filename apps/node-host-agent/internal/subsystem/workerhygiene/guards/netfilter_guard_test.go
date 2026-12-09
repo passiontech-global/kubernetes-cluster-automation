@@ -728,6 +728,7 @@ func TestNetfilterGuard15CharTruncatedCommsAndCmdlineVerify(t *testing.T) {
 		{"iptables-restor", []string{"/usr/sbin/iptables-restore", "--noflush"}},
 		{"ip6tables-resto", []string{"/usr/sbin/ip6tables-restore", "--noflush"}},
 		{"xtables-nft-mul", []string{"/usr/sbin/xtables-nft-multi", "iptables", "-A", "INPUT"}},
+		{"xtables-legacy-", []string{"/usr/sbin/xtables-legacy-multi", "iptables", "-A", "INPUT"}},
 		{"ip6tables-legac", []string{"/usr/sbin/ip6tables-legacy", "-L"}},
 		{"iptables-legacy", []string{"/usr/sbin/iptables-legacy-restore"}},
 		{"ip6tables-legac", []string{"/usr/sbin/ip6tables-legacy-restore"}},
@@ -819,6 +820,51 @@ func TestNetfilterGuard15CharTruncatedCommsAndCmdlineVerify(t *testing.T) {
 		c.Run(context.Background(), nfEnv(6620))
 		if len(f.Kills) != 0 {
 			t.Fatalf("TOCTOU failed to abort when 15-char cmdline changed: kills=%+v", f.Kills)
+		}
+	})
+
+	// S-6: Cached StatsOnce() snapshot has state="S", but process transitioned to
+	// D-state before confirmTruncatedComm ran; scanStuck must re-read fresh
+	// /proc/<pid>/stat and NEVER open the mm-backed cmdline FIFO.
+	t.Run("scanStuck_rereads_fresh_stat_before_cmdline_when_StatsOnce_stale", func(t *testing.T) {
+		d, f := gDeps(t)
+		d.Cfg.Wave2.NetfilterGuardHungCmdSec = 1
+		// Populate procfs with D-state and a blocking FIFO cmdline.
+		mkNetfilterProc(t, d, 6630, "xtables-legacy-", "D", nil, 5*time.Minute)
+		cmdFIFO := filepath.Join(f.ProcDir, "6630", "cmdline")
+		if err := unix.Mkfifo(cmdFIFO, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if fp, err := os.OpenFile(cmdFIFO, os.O_RDWR, 0); err == nil {
+				_ = fp.Close()
+			}
+		})
+		c := nfCheck(t, d)
+		// Stale StatsOnce() claims pid 6630 is in state "S".
+		env := nfEnv(6630)
+		env.StatsOnce = func() map[int]procfs.Stat {
+			return map[int]procfs.Stat{
+				6630: {
+					HasComm: true,
+					Comm:    "xtables-legacy-",
+					Fields:  []string{"S", "1", "1", "1", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "100"},
+				},
+			}
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c.Run(context.Background(), env)
+			c.Run(context.Background(), env)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("scanStuck blocked on cmdline FIFO because it trusted stale StatsOnce() S-state")
+		}
+		if len(f.Kills) != 0 {
+			t.Fatalf("D-state pid was killed: %+v", f.Kills)
 		}
 	})
 }

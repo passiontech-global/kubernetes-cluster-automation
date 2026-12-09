@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +21,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/promfile"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 )
@@ -29,15 +29,18 @@ import (
 // clockSkew thresholds (clock-skew): makestep fires above 0.5s or
 // on "Not synchronised" when permitted by INC-1.1 role/cordon/hold guards;
 // the latch needs >2.0s for 5 ticks.
+//
+// Unified signed offset convention across ALL probes (chronyc tracking,
+// adjtimex(2), timedatectl timesync-status):
+//   - off > 0: local clock is FAST (ahead of NTP → requires backward step)
+//   - off < 0: local clock is SLOW (behind NTP → requires forward step)
 const (
-	clockSkewStepOffset            = 0.5
-	clockSkewBackwardMaxOffset     = 1.0
-	clockSkewForwardMaxOffset      = 10.0
+	clockSkewStepOffset            = nodecoord.ClockSkewStepOffset
 	clockSkewLatchOffset           = 2.0
 	clockSkewLatchNeeded           = 5
 	clockSkewMakestepGap           = 10 * time.Minute
 	clockSkewTimesyncCrossCheckGap = 5 * time.Minute
-	taintNodeUnschedulable         = "node.kubernetes.io/unschedulable"
+	taintNodeUnschedulable         = nodecoord.TaintNodeUnschedulable
 )
 
 // Marker/state file names inside the watchdog state dir.
@@ -102,17 +105,14 @@ func (r *Runner) hostHasTimedatectl() bool {
 	return r.hostHasBinary("timedatectl")
 }
 
-// timexOffsetSeconds converts unix.Timex.Offset to seconds. Per Linux
-// adjtimex(2), Offset is in nanoseconds when STA_NANO is set in Status
-// (systemd-timesyncd sets ADJ_NANO on modern kernels) and microseconds
-// otherwise. Dividing a STA_NANO offset by 1e6 inflates normal sub-50ms
-// jitter by 1,000x into fake multi-second clock skew and causes periodic
-// systemd-timesyncd restarts every 10 minutes.
+// timexOffsetSeconds converts unix.Timex.Offset to seconds using the unified
+// clockskew convention (off > 0 = local clock fast, off < 0 = local clock slow).
+// Per Linux adjtimex(2), Offset is T_ntp - T_local in nanoseconds when STA_NANO
+// is set (systemd-timesyncd sets ADJ_NANO on modern kernels) and microseconds
+// otherwise; nodecoord.TimexOffsetSeconds negates the kernel value so it agrees
+// with chronyc tracking.
 func timexOffsetSeconds(tx *unix.Timex) float64 {
-	if tx.Status&unix.STA_NANO != 0 {
-		return float64(tx.Offset) / 1e9
-	}
-	return float64(tx.Offset) / 1e6
+	return nodecoord.TimexOffsetSeconds(tx)
 }
 
 // probeTimesyncdOffset queries `timedatectl timesync-status` via the host
@@ -266,8 +266,11 @@ func parseTimesyncDuration(raw string) (float64, bool) {
 }
 
 // parseTimesyncStatusOffset extracts (offsetSeconds, synced, ok) from
-// `timedatectl timesync-status` output.
+// `timedatectl timesync-status` output using the unified clockskew convention
+// (off > 0 = local clock fast, off < 0 = local clock slow).
 //   - Offset: signed seconds parsed from the `Offset:` line (us/ms/s/min/h/d).
+//     systemd-timesyncd reports T_ntp - T_local (positive when local is slow,
+//     negative when local is fast), so the parsed duration is negated.
 //   - synced: false whenever `Server:` is missing/empty/n/a/(null) OR
 //     `Packet count:` is 0 (silent timesyncd stall indicators).
 //   - ok: false on empty/garbage output or when status claims synced without
@@ -321,6 +324,9 @@ func parseTimesyncStatusOffset(out string) (float64, bool, bool) {
 	if !hasOffset && synced {
 		return 0, false, false
 	}
+	if hasOffset && off != 0 {
+		off = -off
+	}
 	return off, synced, true
 }
 
@@ -354,82 +360,17 @@ func parseChronycTracking(out string) (float64, bool, bool) {
 	return off, synced, true
 }
 
-// effectiveHostRoot resolves HostRoot matching hostHasBinary.
-func (r *Runner) effectiveHostRoot() string {
-	if r.deps.HostRoot == "/" {
-		return "/"
-	}
-	root := strings.TrimRight(r.deps.HostRoot, "/")
-	if root == "" {
-		return "/host"
-	}
-	return root
-}
-
 // clockSkewHostRole identifies control-plane / etcd / Kine DB hosts where
 // abrupt clock steps (chronyc makestep / systemd-timesyncd restart) are
-// strictly forbidden (INC-1.1: k8s#125761 lease split-brain, #132993 JWT/cert
-// NotYetValid). Returns "" for ordinary worker nodes.
+// strictly forbidden (INC-1.1). Returns "" for ordinary worker nodes.
 func (r *Runner) clockSkewHostRole() string {
-	root := r.effectiveHostRoot()
-	markers := []struct {
-		rel  string
-		role string
-	}{
-		{filepath.Join("etc", "systemd", "system", "k0scontroller.service"), "k0scontroller"},
-		{filepath.Join("etc", "systemd", "system", "kine.service"), "kine"},
-		{filepath.Join("etc", "systemd", "system", "etcd.service"), "etcd"},
-		{filepath.Join("lib", "systemd", "system", "etcd.service"), "etcd"},
-		{filepath.Join("usr", "lib", "systemd", "system", "etcd.service"), "etcd"},
-		{filepath.Join("opt", "apps", "postgres", ".env"), "kinedb"},
-	}
-	for _, m := range markers {
-		if fi, err := os.Stat(filepath.Join(root, m.rel)); err == nil && !fi.IsDir() {
-			return m.role
-		}
-	}
-	return ""
+	return nodecoord.ClockSlewOnlyRole(r.deps.HostRoot)
 }
 
-// workerNodeCordoned checks whether the local Kubernetes Node is already
-// cordoned (carries node.kubernetes.io/unschedulable taint). Fails closed
-// (false) whenever Coord/GetNode is unavailable or returns an error.
-func (r *Runner) workerNodeCordoned(ctx context.Context) bool {
-	if r.deps.Coord == nil || r.deps.Coord.GetNode == nil {
-		return false
-	}
-	_, taintKeys, err := r.deps.Coord.GetNode(ctx)
-	if err != nil {
-		return false
-	}
-	return slices.Contains(taintKeys, taintNodeUnschedulable)
-}
-
-// shouldStepClock enforces the INC-1.1 slew-vs-step safety policy:
-//   - Control-plane / etcd / Kine DB hosts: strictly slew-only (never step).
-//   - Worker hosts: forbid backward clock steps (off > 1.0s) unless already
-//     cordoned (fail-closed slew-only when uncheckable); allow bounded forward
-//     steps (0.5s < -off <= 10.0s) gated behind HoldLocalAction.
-func (r *Runner) shouldStepClock(ctx context.Context, off float64) (allow bool, role string, reason string) {
-	if role = r.clockSkewHostRole(); role != "" {
-		return false, role, "control-plane-or-db-slew-only"
-	}
-	if off > clockSkewBackwardMaxOffset {
-		if !r.workerNodeCordoned(ctx) {
-			return false, "", "backward-step-uncordoned"
-		}
-		return true, "", ""
-	}
-	if -off > clockSkewForwardMaxOffset {
-		if !r.workerNodeCordoned(ctx) {
-			return false, "", "forward-step-exceeds-bound"
-		}
-		return true, "", ""
-	}
-	if r.deps.Coord != nil && r.deps.Coord.HoldLocalAction(ctx) {
-		return false, "", "maintenance-hold"
-	}
-	return true, "", ""
+// shouldStepClock enforces the INC-1.1 slew-vs-step safety policy via the shared
+// nodecoord policy.
+func (r *Runner) shouldStepClock(ctx context.Context, off float64, synced bool) (allow bool, role string, reason string) {
+	return nodecoord.ShouldStepClock(ctx, r.deps.Coord, r.deps.HostRoot, off, synced)
 }
 
 // checkClockSkew drives state-clock-skew (clock-skew →
@@ -448,7 +389,7 @@ func (r *Runner) checkClockSkew(ctx context.Context) {
 	if !synced || math.Abs(off) > clockSkewStepOffset {
 		var allow bool
 		var suppressReason string
-		allow, hostRole, suppressReason = r.shouldStepClock(ctx, off)
+		allow, hostRole, suppressReason = r.shouldStepClock(ctx, off, synced)
 		if !allow {
 			msg := fmt.Sprintf(
 				"hostmetrics: clock skew step suppressed (slew-only: reason=%s role=%s offset=%.3fs synced=%v)",

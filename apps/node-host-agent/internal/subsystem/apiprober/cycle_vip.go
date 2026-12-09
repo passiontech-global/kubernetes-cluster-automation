@@ -62,7 +62,10 @@ func (p *Prober) syncVIP(ctx context.Context, backends []backend,
 				p.actions.WithLabelValues(vip.Name, "dryrun_disable").Inc()
 			}
 		case holdVIP:
-			if st.drained || vip.maint() || (p.eff.mode != ModeEnforce && st.dryRunDrained) {
+			if st.drained && vip.up() {
+				log.Info("VIP: holding without enable — VIP already UP after HAProxy restart while probe-side error prevents verifying healthy direct controllers",
+					"backend", vip.Name, "staleCtrls", staleCtrlCount, "probeErrPrimary", probeErrPrimary)
+			} else if st.drained || vip.maint() || (p.eff.mode != ModeEnforce && st.dryRunDrained) {
 				log.Info("VIP: holding drained state — probe-side error prevents verifying healthy direct controllers",
 					"backend", vip.Name, "staleCtrls", staleCtrlCount, "probeErrPrimary", probeErrPrimary)
 			}
