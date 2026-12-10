@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -301,4 +302,91 @@ func ccSymlinkMissing(t *testing.T, p string) {
 	if _, err := os.Lstat(p); !os.IsNotExist(err) {
 		t.Fatalf("%s symlink still exists (err=%v)", p, err)
 	}
+}
+
+// TestBunPrunerKeepsHardlinkedPackages pins the shared-cache trim race: bun
+// installs hardlink straight out of BUN_INSTALL_CACHE_DIR, so a package whose
+// files are hard-linked into a live node_modules (nlink > 1) must survive both
+// age pruning and the LRU cap. Deleting it mid-install failed pr-verify 412
+// with "ENOENT ... failed to link package:" on every resolved package.
+func TestBunPrunerKeepsHardlinkedPackages(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("bun"))
+	bunDir := filepath.Join(sc, "bun")
+
+	// In-use unscoped package: two files, one hard-linked (an install in flight).
+	linkedPkg := filepath.Join(bunDir, "linked@1.0.0@@@1")
+	ccFile(t, filepath.Join(linkedPkg, "index.js"), 32*1024, 30*24*time.Hour)
+	ccFile(t, filepath.Join(linkedPkg, "package.json"), 256, 30*24*time.Hour)
+	live := filepath.Join(t.TempDir(), "node_modules-linked")
+	if err := os.Link(filepath.Join(linkedPkg, "index.js"), live); err != nil {
+		t.Fatalf("hardlink fixture: %v", err)
+	}
+	ccDir(t, linkedPkg, 30*24*time.Hour)
+
+	// Plus an aged but unlinked package -> must still be pruned.
+	freePkg := filepath.Join(bunDir, "free@1.0.0@@@1")
+	ccFile(t, filepath.Join(freePkg, "index.js"), 32*1024, 30*24*time.Hour)
+	ccDir(t, freePkg, 30*24*time.Hour)
+
+	p := ccPruner(t, nil)
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatalf("Sweep failed: %v", err)
+	}
+
+	ccPresent(t, filepath.Join(linkedPkg, "index.js"))
+	ccPresent(t, filepath.Join(linkedPkg, "package.json"))
+	ccMissing(t, freePkg)
+
+	// LRU path: force the cap below the surviving bytes and age past grace.
+	p2 := ccPruner(t, func(c *Config) {
+		c.BunHighMark = 1
+		c.BunLowMark = 0
+		c.BunGraceAge = 0
+	})
+	if err := p2.Sweep(context.Background(), root); err != nil {
+		t.Fatalf("Sweep (LRU) failed: %v", err)
+	}
+	ccPresent(t, filepath.Join(linkedPkg, "index.js"))
+}
+
+// TestBunPrunerSkipsBucketUnderInstallLease pins the cold-entry hole: a package
+// that the installer has resolved but not yet hard-linked has nlink == 1, so the
+// nlink probe alone cannot protect it. While a build holds the install lease
+// the whole bucket is off-limits.
+func TestBunPrunerSkipsBucketUnderInstallLease(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("bun"))
+	bunDir := filepath.Join(sc, "bun")
+
+	coldPkg := filepath.Join(bunDir, "cold@1.0.0@@@1")
+	ccFile(t, filepath.Join(coldPkg, "index.js"), 32*1024, 30*24*time.Hour)
+	ccDir(t, coldPkg, 30*24*time.Hour)
+
+	// A live installer holds LOCK_EX on the lease for the whole install.
+	leasePath := filepath.Join(bunDir, bunInstallLeaseName)
+	lease, err := os.OpenFile(leasePath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lease.Close() }()
+	if err := syscall.Flock(int(lease.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("lease lock: %v", err)
+	}
+
+	p := ccPruner(t, nil)
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatalf("Sweep failed: %v", err)
+	}
+	ccPresent(t, filepath.Join(coldPkg, "index.js"))
+
+	// Released lease: the same sweep reclaims the aged package.
+	if err := syscall.Flock(int(lease.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	p2 := ccPruner(t, nil)
+	if err := p2.Sweep(context.Background(), root); err != nil {
+		t.Fatalf("Sweep (lease released) failed: %v", err)
+	}
+	ccMissing(t, coldPkg)
 }

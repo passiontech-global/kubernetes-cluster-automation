@@ -20,12 +20,14 @@ package concoursecache
 import (
 	"cmp"
 	"context"
+	"errors"
 	"io/fs"
 	"log/slog"
 	"os"
 	"path"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -39,6 +41,9 @@ type bunCandidate struct {
 	isFile     bool
 	size       int64
 	modTime    time.Time
+	// inUse: a live node_modules hardlinks files out of this tree, so deleting
+	// it would break a running install. LRU skips it entirely.
+	inUse bool
 }
 
 type bunSymlinkRef struct {
@@ -107,11 +112,13 @@ func isBunTopPkgDir(name string) bool {
 }
 
 // bunPkgUsageRoot measures allocated blocks inside one cached package tree
-// without following symlinks and returns the newest mtime across its entries.
-func bunPkgUsageRoot(ctx context.Context, pkgRoot *os.Root, dirModTime time.Time) (uint64, time.Time) {
+// without following symlinks and returns the newest mtime across its entries
+// plus whether a live hardlink pins the tree (see the nlink check below).
+func bunPkgUsageRoot(ctx context.Context, pkgRoot *os.Root, dirModTime time.Time) (uint64, time.Time, bool) {
 	var total uint64
 	newest := dirModTime
 	var visited int
+	linked := false
 	_ = fs.WalkDir(pkgRoot.FS(), ".", func(_ string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
@@ -128,9 +135,17 @@ func bunPkgUsageRoot(ctx context.Context, pkgRoot *os.Root, dirModTime time.Time
 		if info.ModTime().After(newest) {
 			newest = info.ModTime()
 		}
+		// A regular file with nlink > 1 is hard-linked into a live node_modules
+		// (bun installs straight out of the cache), so the package is in use.
+		// Directories carry nlink > 1 by definition (subdir count) — files only.
+		if !linked && !d.IsDir() {
+			if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
+				linked = true
+			}
+		}
 		return nil
 	})
-	return total, newest
+	return total, newest, linked
 }
 
 // pruneBunTmpRoot cleans stale leftover entries inside bun/.tmp older than
@@ -276,11 +291,12 @@ func (p *Pruner) pruneBunxDirRoot(ctx context.Context, bunRoot *os.Root, dirName
 		}
 		var sz uint64
 		newest := info.ModTime()
+		var inUse bool
 		if sub, serr := openSubRootNoSymlink(bxRoot, name); serr == nil {
-			sz, newest = bunPkgUsageRoot(ctx, sub, info.ModTime())
+			sz, newest, inUse = bunPkgUsageRoot(ctx, sub, info.ModTime())
 			_ = sub.Close()
 		}
-		if activeLocks[name] {
+		if activeLocks[name] || inUse {
 			surviving += sz
 			continue
 		}
@@ -365,12 +381,53 @@ func unlinkBunCompanionSymlink(bunRoot *os.Root, symlinkRel string) (freed uint6
 	return 0
 }
 
+// bunInstallLeaseName is the file a build's package installer flock()s for the
+// whole length of `bun install`. While the lease is held the bucket is read
+// live by the linker — every package it resolved is about to be hard-linked —
+// so nlink cannot tell an in-flight package from a stale one and the pruner
+// must leave the whole bucket alone. The lock is advisory and released by the
+// kernel when the installer exits, so a crashed build never pins the bucket.
+const bunInstallLeaseName = ".install-lease"
+
+// bunInstallActive reports whether a build currently holds the install lease.
+// A missing/unopenable lease file means no install can be holding it.
+func bunInstallActive(bunRoot *os.Root) bool {
+	lease, err := bunRoot.OpenFile(bunInstallLeaseName, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = lease.Close() }()
+	fd := int(lease.Fd())
+	var st syscall.Stat_t
+	if ferr := syscall.Fstat(fd, &st); ferr != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		return false
+	}
+	if ferr := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); ferr != nil {
+		return errors.Is(ferr, syscall.EWOULDBLOCK) || errors.Is(ferr, syscall.EAGAIN)
+	}
+	_ = syscall.Flock(fd, syscall.LOCK_UN)
+	return false
+}
+
 func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, log *slog.Logger) (uint64, bool) {
 	bunRoot, err := openSubRootNoSymlink(scRoot, "bun")
 	if err != nil {
 		return 0, false
 	}
 	defer func() { _ = bunRoot.Close() }()
+
+	// An installer holds the lease while it links out of this bucket; deleting
+	// entries then breaks the build instead of reclaiming anything. Report the
+	// bucket's size with ok=false so it is not counted as pruned-but-tiny.
+	if bunInstallActive(bunRoot) {
+		log.Info("bun: install lease held — bucket skipped")
+		if sub, serr := openSubRootNoSymlink(scRoot, "bun"); serr == nil {
+			sz := diskUsageRoot(ctx, sub)
+			_ = sub.Close()
+			return sz, false
+		}
+		return 0, false
+	}
 
 	now := p.cfg.Clock.Now()
 	graceAge := min(cfg.BunGraceAge, cfg.BunMaxAge)
@@ -439,11 +496,12 @@ func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, 
 			if sInfo.IsDir() {
 				var subSz uint64
 				newest := sInfo.ModTime()
+				var inUse bool
 				if sub, serr := openSubRootNoSymlink(dirRoot, sName); serr == nil {
-					subSz, newest = bunPkgUsageRoot(ctx, sub, sInfo.ModTime())
+					subSz, newest, inUse = bunPkgUsageRoot(ctx, sub, sInfo.ModTime())
 					_ = sub.Close()
 				}
-				if now.Sub(newest) > cfg.BunMaxAge {
+				if !inUse && now.Sub(newest) > cfg.BunMaxAge {
 					if removeTreeRoot(dirRoot, sName) == nil {
 						ageDeleted++
 						ageFreed += int64(subSz)
@@ -538,12 +596,13 @@ func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, 
 		case isBunTopPkgDir(name):
 			var pkgBytes uint64
 			newest := info.ModTime()
+			var inUse bool
 			if sub, serr := openSubRootNoSymlink(bunRoot, name); serr == nil {
-				pkgBytes, newest = bunPkgUsageRoot(ctx, sub, info.ModTime())
+				pkgBytes, newest, inUse = bunPkgUsageRoot(ctx, sub, info.ModTime())
 				_ = sub.Close()
 			}
 			symRel := bunCompanionSymlinkRel("", name)
-			if now.Sub(newest) > cfg.BunMaxAge {
+			if !inUse && now.Sub(newest) > cfg.BunMaxAge {
 				if removeTreeRoot(bunRoot, name) == nil {
 					ageDeleted++
 					ageFreed += int64(pkgBytes)
@@ -560,6 +619,7 @@ func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, 
 				symlinkRel: symRel,
 				size:       int64(pkgBytes),
 				modTime:    newest,
+				inUse:      inUse,
 			})
 
 		case strings.HasPrefix(name, "@"):
@@ -606,13 +666,14 @@ func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, 
 					if strings.Contains(subName, "@") {
 						var pkgBytes uint64
 						newest := sInfo.ModTime()
+						var inUse bool
 						if sub, serr := openSubRootNoSymlink(scopeRoot, subName); serr == nil {
-							pkgBytes, newest = bunPkgUsageRoot(ctx, sub, sInfo.ModTime())
+							pkgBytes, newest, inUse = bunPkgUsageRoot(ctx, sub, sInfo.ModTime())
 							_ = sub.Close()
 						}
 						rel := path.Join(name, subName)
 						symRel := bunCompanionSymlinkRel(name, subName)
-						if now.Sub(newest) > cfg.BunMaxAge {
+						if !inUse && now.Sub(newest) > cfg.BunMaxAge {
 							if removeTreeRoot(scopeRoot, subName) == nil {
 								ageDeleted++
 								ageFreed += int64(pkgBytes)
@@ -629,6 +690,7 @@ func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, 
 							symlinkRel: symRel,
 							size:       int64(pkgBytes),
 							modTime:    newest,
+							inUse:      inUse,
 						})
 						continue
 					}
@@ -711,10 +773,19 @@ func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, 
 
 	if cfg.BunHighMark > 0 && int64(totalBytes) > cfg.BunHighMark {
 		eligible := make([]bunCandidate, 0, len(candidates))
+		var heldInUse int
 		for _, cand := range candidates {
+			if cand.inUse {
+				heldInUse++
+				continue
+			}
 			if now.Sub(cand.modTime) >= graceAge {
 				eligible = append(eligible, cand)
 			}
+		}
+		if heldInUse > 0 {
+			log.Warn("bun: LRU kept in-use packages (live node_modules hardlinks)",
+				"packages", heldInUse)
 		}
 		slices.SortFunc(eligible, func(a, b bunCandidate) int {
 			if c := cmp.Compare(a.modTime.UnixNano(), b.modTime.UnixNano()); c != 0 {

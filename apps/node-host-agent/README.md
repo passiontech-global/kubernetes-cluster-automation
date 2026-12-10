@@ -9,7 +9,12 @@ VMs / control-plane nodes — `NODE_HOST_AGENT_HOST_ROOT=/`). Subsystems
 - `sweeper` — openebs orphan `pvc-*` dir cleanup + PV GC.
 - `concourse-cache` — native pruner for
   `/var/openebs/local/pvc-*/shared-cache` every 15m (replaces the old
-  CronJob + `pods/exec` janitor).
+  CronJob + `pods/exec` janitor). It never removes a bun cache package a
+  live build is linking from: `<shared-cache>/[pr/]bun/.install-lease` is
+  flocked by the CI installer for the whole install (bucket skipped while
+  held) and, outside that lease, an entry whose files reach `nlink > 1`
+  (hard-linked into a live `node_modules`) is neither age-pruned nor
+  LRU-evicted.
 - `janitor` — reaper for stale `state-*` watchdog latches, legacy ghost
   systemd units, and orphan ip-monitor artifacts.
 - `apiprober` — apiserver watch-cache wedge guard; drains/enables
