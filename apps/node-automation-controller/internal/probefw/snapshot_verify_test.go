@@ -8,13 +8,19 @@ package probefw
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 // A clean sweep verifies silently — every loaded memo's fingerprint
@@ -216,5 +222,69 @@ func TestSweepDerivedResetsOnWorkloadInvalidators(t *testing.T) {
 			}
 			VerifySweepSnapshotUnmutated(sctx)
 		})
+	}
+}
+
+func TestAllNodeHealthReportsMemoizesAndInvalidatesWithLeases(t *testing.T) {
+	EnableSnapshotVerify()
+	now := time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC)
+	payload, err := nodecond.EncodeHealthReport(nodecond.NodeHealthReport{
+		Node:      "w1",
+		UpdatedAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease := &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      nodecond.HealthReportLeaseName("w1"),
+			Namespace: nodecond.HealthReportDefaultNamespace,
+			Labels: map[string]string{
+				nodecond.HealthReportProjectionLabel: nodecond.HealthReportProjectionValue,
+			},
+			Annotations: map[string]string{
+				nodecond.HealthReportAnnoKey: payload,
+			},
+		},
+	}
+
+	cs := fake.NewSimpleClientset(lease)
+	var leaseLists atomic.Int32
+	cs.PrependReactor("list", "leases", func(ktesting.Action) (bool, runtime.Object, error) {
+		leaseLists.Add(1)
+		return false, nil, nil
+	})
+	d := &Deps{CS: cs}
+	sctx := WithSweepSnapshot(t.Context(), d)
+
+	// 0 API calls until queried.
+	if leaseLists.Load() != 0 {
+		t.Fatalf("expected 0 lease LISTs before query, got %d", leaseLists.Load())
+	}
+
+	// Multiple AllNodeHealthReports + AllNodeHealthReportLeases share 1 LIST call.
+	r1, err := d.AllNodeHealthReports(sctx)
+	if err != nil || len(r1) != 1 {
+		t.Fatalf("AllNodeHealthReports = (%v, %v)", r1, err)
+	}
+	l1, err := d.AllNodeHealthReportLeases(sctx)
+	if err != nil || len(l1) != 1 {
+		t.Fatalf("AllNodeHealthReportLeases = (%v, %v)", l1, err)
+	}
+	if _, err := d.AllNodeHealthReports(sctx); err != nil {
+		t.Fatal(err)
+	}
+	if leaseLists.Load() != 1 {
+		t.Fatalf("expected 1 memoized lease LIST, got %d", leaseLists.Load())
+	}
+	VerifySweepSnapshotUnmutated(sctx)
+
+	// InvalidateLeases clears both nodeHealthLeases and nodeHealthReports.
+	d.InvalidateLeases(sctx)
+	if _, err := d.AllNodeHealthReports(sctx); err != nil {
+		t.Fatal(err)
+	}
+	if leaseLists.Load() != 2 {
+		t.Fatalf("expected 2 lease LISTs after InvalidateLeases, got %d", leaseLists.Load())
 	}
 }

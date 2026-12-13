@@ -40,10 +40,11 @@ type apiObjectSprawlReportGCCheck struct {
 	// emittedLargeObjects tracks the kine large-object series
 	// ("kind/namespace/name") — objects that shrink or vanish get
 	// their series pruned next sweep.
-	emittedLargeObjects  state.GaugeLedger[string]
-	emittedCRDGroupBytes state.GaugeLedger[string]
-	emittedCRDBudget     state.GaugeLedger[string]
-	emittedNodeSizes     state.GaugeLedger[string]
+	emittedLargeObjects       state.GaugeLedger[string]
+	emittedCRDGroupBytes      state.GaugeLedger[string]
+	emittedCRDBudget          state.GaugeLedger[string]
+	emittedNodeSizes          state.GaugeLedger[string]
+	emittedHealthReportLeases state.GaugeLedger[string]
 
 	// ownerSeen memoizes one sweep's owner-existence probes: a pod
 	// with N containers produces N identical reports per kind, all
@@ -231,7 +232,7 @@ func (p *apiObjectSprawlReportGCCheck) run(ctx context.Context, sc *probefw.Swee
 	now := sc.Now
 
 	objects := &sc.Report
-	var orphans, helmRep, kineRep, crdGroupRep, crdBudgetRep, nodeSizeRep, historyRep, orphanScrapeRep probefw.SweepReport
+	var orphans, helmRep, kineRep, crdGroupRep, crdBudgetRep, nodeSizeRep, historyRep, orphanScrapeRep, healthLeaseRep probefw.SweepReport
 	orphanBudget := sprawlMaxOrphanDeletes
 	p.ownerSeen = map[string]bool{}
 	for _, rk := range sprawlReportKinds {
@@ -474,6 +475,8 @@ func (p *apiObjectSprawlReportGCCheck) run(ctx context.Context, sc *probefw.Swee
 		return probefw.Result{Infra: err}
 	}
 
+	p.auditAndGCNodeHealthReportLeases(ctx, log, now, objects, &healthLeaseRep)
+
 	orphans.Close(&p.emittedOrphans, ephemeralReportsOrphanedGauge.DeleteLabelValues)
 	helmRep.Close(&p.emittedHelm, helmSecretsExcessGauge.DeleteLabelValues)
 	kineRep.Close(&p.emittedLargeObjects, kineLargeObjectBytesGauge.DeleteLabelValues)
@@ -482,6 +485,7 @@ func (p *apiObjectSprawlReportGCCheck) run(ctx context.Context, sc *probefw.Swee
 	nodeSizeRep.Close(&p.emittedNodeSizes, nodeObjectSizeGauge.DeleteLabelValues)
 	historyRep.Close(&p.emittedHistorySprawl, apiObjectSprawlCountGauge.DeleteLabelValues)
 	orphanScrapeRep.Close(&p.emittedOrphanScrapes, orphanScrapeCRDCountGauge.DeleteLabelValues)
+	healthLeaseRep.Close(&p.emittedHealthReportLeases, nodeHealthReportLeasesGauge.DeleteLabelValues)
 	return sc.Finish()
 }
 

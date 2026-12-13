@@ -41,6 +41,8 @@ func ConfigFromEnv(d EnvDeps) Config {
 		envx.StringKnob(envnames.EnvConditionMode, &cfg.ConditionMode, defaultConditionMode),
 		envx.BoolKnob(envnames.EnvSpotIMDSEnabled, &cfg.SpotIMDSEnabled, true),
 		envx.StringKnob(envnames.EnvSpotIMDSProvider, &cfg.SpotIMDSProvider, ""),
+		envx.BoolKnob(envnames.EnvHealthLeaseEnabled, &cfg.HealthLeaseEnabled, defaultHealthLeaseEnabled),
+		envx.StringKnob(envnames.EnvHealthLeaseNamespace, &cfg.HealthLeaseNamespace, defaultHealthLeaseNamespace),
 	})
 	return cfg
 }

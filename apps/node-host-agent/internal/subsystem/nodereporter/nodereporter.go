@@ -90,6 +90,8 @@ type Reporter struct {
 	problemCounter       *prometheus.CounterVec // labels: reason
 	cycles               *prometheus.CounterVec // labels: result
 	spotTerminationGauge prometheus.Gauge       // 12B.6 spot IMDS termination imminent
+	healthLeaseWrites    *prometheus.CounterVec // labels: result (ok|error|skipped)
+	healthLeaseBytes     prometheus.Gauge       // last encoded NodeHealthReport JSON payload bytes
 
 	// Log tail bookkeeping: byte offset into WatchdogLogFile plus a
 	// carry buffer for a line split across two reads. logScanned marks
@@ -131,6 +133,11 @@ type Reporter struct {
 	spotObserved         bool
 	spotImminent         bool
 	spotNote             string
+
+	// Wave 18 Tier-2 off-node NodeHealthReport Lease projection state.
+	leaseStates          map[string]leaseCondState
+	lastLeaseFingerprint string
+	lastLeaseWrite       time.Time
 }
 
 func (r *Reporter) hostBootID() string {
@@ -184,9 +191,18 @@ func New(cfg Config, reg prometheus.Registerer) (*Reporter, error) {
 		Name: "node_host_agent_spot_termination_imminent",
 		Help: "Cloud spot/preemptible instance termination notice active from IMDS (1=imminent, 0=none).",
 	})
+	r.healthLeaseWrites = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "node_agent_health_lease_writes_total",
+		Help: "Off-node NodeHealthReport Lease upserts by result (ok|error|skipped).",
+	}, []string{"result"})
+	r.healthLeaseBytes = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_agent_health_lease_bytes",
+		Help: "Serialized byte size of the last written NodeHealthReport Lease payload.",
+	})
 
 	if err := subframe.RegisterAll(reg,
-		r.problemGauge, r.problemCounter, r.cycles, r.spotTerminationGauge); err != nil {
+		r.problemGauge, r.problemCounter, r.cycles, r.spotTerminationGauge,
+		r.healthLeaseWrites, r.healthLeaseBytes); err != nil {
 		return nil, fmt.Errorf("register nodereporter metrics: %w", err)
 	}
 	return r, nil

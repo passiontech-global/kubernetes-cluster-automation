@@ -12,6 +12,8 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv(envnames.EnvReporterInterval, "45s")
 	t.Setenv(envnames.EnvEventNamespace, "node-ops")
 	t.Setenv(envnames.EnvConditionMode, "sparse")
+	t.Setenv(envnames.EnvHealthLeaseEnabled, "true")
+	t.Setenv(envnames.EnvHealthLeaseNamespace, "custom-ops")
 
 	cs := testutil.FakeKube()
 	cfg := ConfigFromEnv(EnvDeps{
@@ -40,5 +42,11 @@ func TestConfigFromEnv(t *testing.T) {
 	}
 	if cfg.ConditionMode != ConditionModeSparse {
 		t.Fatalf("ConditionMode=%q, want %q", cfg.ConditionMode, ConditionModeSparse)
+	}
+	if !cfg.HealthLeaseEnabled {
+		t.Fatal("HealthLeaseEnabled=false, want true")
+	}
+	if cfg.HealthLeaseNamespace != "custom-ops" {
+		t.Fatalf("HealthLeaseNamespace=%q, want %q", cfg.HealthLeaseNamespace, "custom-ops")
 	}
 }

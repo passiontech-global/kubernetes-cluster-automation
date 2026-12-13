@@ -180,6 +180,8 @@ func (d *Deps) InvalidateLeases(ctx context.Context) {
 	if s, ok := ctx.Value(sweepCtxKey{}).(*sweepSnapshot); ok {
 		s.leases.reset()
 		s.leaseIndex.reset()
+		s.nodeHealthLeases.reset()
+		s.nodeHealthReports.reset()
 	}
 }
 
