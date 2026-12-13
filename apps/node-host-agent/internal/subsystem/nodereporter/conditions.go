@@ -17,9 +17,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -243,6 +245,71 @@ type wantedCond struct {
 	reason      string
 	message     string
 	gaugeReason string // problem_gauge reason label
+	isDigest    bool
+}
+
+const condNodeHealthDigest corev1.NodeConditionType = "NodeHealthDigest"
+
+// tierACoreConditions is the Tier-A Core subset (~15 NHC-watched and critical
+// node-health conditions) always materialized True/False in sparse mode.
+// SpotTerminationPending (spot IMDS on-demand) and LocalRemediationInProgress
+// (nodecoord on-demand) are managed outside conditionDefs and never suppressed.
+// The remaining ~82 Tier-B Signal conditions are materialized only when True,
+// kept as False tombstones for 24h (LastTransitionTime + 24h), and evicted.
+var tierACoreConditions = map[corev1.NodeConditionType]bool{
+	nodecond.WatchdogStale:       true,
+	nodecond.KubeletRuntimeStall: true,
+	nodecond.KubeletWatchWedge:   true,
+	nodecond.KernelDeadlock:      true,
+	nodecond.ReadonlyFilesystem:  true,
+	nodecond.FilesystemReadOnly:  true,
+	nodecond.KernelHungTasks:     true,
+	nodecond.CiliumAgentDown:     true,
+	nodecond.NebulaIsolated:      true,
+	nodecond.DiskPreFail:         true,
+	nodecond.HardwareCorrupted:   true,
+	nodecond.NodeOverloaded:      true,
+	nodecond.PodTeardownWedged:   true,
+	nodecond.SystemdUnresponsive: true,
+	nodecond.InodePressure:       true,
+}
+
+func (r *Reporter) isSparseMode() bool {
+	return strings.EqualFold(strings.TrimSpace(r.cfg.ConditionMode), ConditionModeSparse)
+}
+
+func digestSummary(msg string) string {
+	if i := strings.Index(msg, " heartbeat="); i >= 0 {
+		return msg[:i]
+	}
+	return msg
+}
+
+func buildNodeHealthDigest(all []wantedCond, now metav1.Time) wantedCond {
+	var active []string
+	for _, w := range all {
+		if w.status == corev1.ConditionTrue {
+			active = append(active, string(w.typ))
+		}
+	}
+	slices.Sort(active)
+	hb := now.UTC().Format(time.RFC3339)
+	if len(active) == 0 {
+		return wantedCond{
+			typ:      condNodeHealthDigest,
+			status:   corev1.ConditionFalse,
+			reason:   "NodeHealthy",
+			message:  fmt.Sprintf("active=0/%d conditions=none heartbeat=%s", len(all), hb),
+			isDigest: true,
+		}
+	}
+	return wantedCond{
+		typ:      condNodeHealthDigest,
+		status:   corev1.ConditionTrue,
+		reason:   "ActiveConditions",
+		message:  fmt.Sprintf("active=%d/%d conditions=%s heartbeat=%s", len(active), len(all), strings.Join(active, ","), hb),
+		isDigest: true,
+	}
 }
 
 // syncConditions evaluates BOTH the watchdog latch conditions and
@@ -289,8 +356,8 @@ func (r *Reporter) syncConditions(ctx context.Context) error {
 	}
 	var all []wantedCond
 	for _, e := range r.evalConditions() {
-		all = append(all, wantedCond{e.def.typ, e.status, e.reason,
-			e.message, e.def.problemReason})
+		all = append(all, wantedCond{typ: e.def.typ, status: e.status, reason: e.reason,
+			message: e.message, gaugeReason: e.def.problemReason})
 	}
 	for _, e := range r.monitors.EvalConditions() {
 		all = append(all, wantedCond{
@@ -337,53 +404,72 @@ func (r *Reporter) syncConditions(ctx context.Context) error {
 		}
 	}
 
-	// Zero-churn gate: PATCH only when a Status or Reason differs —
-	// message-only drift (e.g. the WatchdogStale age counter ticking)
-	// does not churn the API.
+	toSync := all
+	var evictTypes []corev1.NodeConditionType
+	if r.isSparseMode() {
+		toSync = make([]wantedCond, 0, len(tierACoreConditions)+4)
+		for _, w := range all {
+			if tierACoreConditions[w.typ] || w.typ == nodecond.SpotTerminationPending {
+				toSync = append(toSync, w)
+				continue
+			}
+			if w.status == corev1.ConditionTrue {
+				toSync = append(toSync, w)
+				continue
+			}
+			cur, ok := live[w.typ]
+			if !ok {
+				continue
+			}
+			if cur.Status == corev1.ConditionTrue {
+				// Transition True -> False: materialize False tombstone so LTT starts 24h TTL.
+				toSync = append(toSync, w)
+				continue
+			}
+			if cur.LastTransitionTime.IsZero() || now.Sub(cur.LastTransitionTime.Time) >= sparseTombstoneTTL {
+				evictTypes = append(evictTypes, w.typ)
+			}
+		}
+		toSync = append(toSync, buildNodeHealthDigest(all, now))
+	}
+
+	// Zero-churn gate + Tier 0 delta heartbeat:
+	// - Any Status/Reason change (or digest summary change) triggers a patch.
+	// - Steady-state heartbeat refresh checks and patches ONLY WatchdogStale,
+	//   active Status==True conditions (and NodeHealthDigest in sparse mode),
+	//   avoiding re-patching healthy Status==False conditions every HeartbeatInterval.
 	changed := false
 	var changedList []string
-	// heartbeatDue is the gate's other trigger: lastHeartbeatTime is
-	// the reporter-liveness stamp cluster-side checks trust
-	// (node-hang-precordon refuses a condition whose heartbeat
-	// froze — a dead reporter's True value may be a zombie). A
-	// steady condition set still re-patches once per
-	// HeartbeatInterval so "heartbeat fresh" keeps meaning
-	// "reporter alive"; anything that writes our conditions without
-	// a stamp is refreshed on the next cycle.
 	heartbeatDue := false
-	for _, w := range all {
+	patchConds := make([]any, 0, len(toSync)+len(evictTypes))
+	for _, w := range toSync {
 		cur, ok := live[w.typ]
-		if !ok || cur.Status != w.status || cur.Reason != w.reason {
+		differs := !ok || cur.Status != w.status || cur.Reason != w.reason ||
+			(w.isDigest && digestSummary(cur.Message) != digestSummary(w.message))
+		if differs {
 			changed = true
 			changedList = append(changedList, fmt.Sprintf(
 				"%s=%s(%s)", w.typ, w.status, w.reason))
-			continue
 		}
-		if now.Sub(cur.LastHeartbeatTime.Time) >= r.cfg.HeartbeatInterval {
+		hbEligible := w.typ == nodecond.WatchdogStale ||
+			w.status == corev1.ConditionTrue ||
+			w.isDigest
+		hbDue := ok && hbEligible && now.Sub(cur.LastHeartbeatTime.Time) >= r.cfg.HeartbeatInterval
+		if hbDue {
 			heartbeatDue = true
 		}
-	}
-	if !changed && !heartbeatDue && !spotRefreshDue {
-		if rebootPending {
-			r.state.ClearRebootPending()
-			r.rebootCleared = true
+		spotDue := w.typ == nodecond.SpotTerminationPending && spotRefreshDue
+		if !differs && !hbDue && !spotDue {
+			continue
 		}
-		return nil
-	}
-
-	// conditions carry patchStrategy=merge patchMergeKey=type — a
-	// strategic merge patch updates only our entries and leaves
-	// kubelet-owned conditions (Ready, *Pressure, ...) untouched.
-	conds := make([]corev1.NodeCondition, 0, len(all))
-	for _, w := range all {
 		ltt := now
 		// Transition time moves only on a status flip; a reason-only
 		// change keeps the original transition timestamp (the NPD and
 		// kubelet convention).
-		if cur, ok := live[w.typ]; ok && cur.Status == w.status {
+		if ok && cur.Status == w.status {
 			ltt = cur.LastTransitionTime
 		}
-		conds = append(conds, corev1.NodeCondition{
+		patchConds = append(patchConds, corev1.NodeCondition{
 			Type:               w.typ,
 			Status:             w.status,
 			Reason:             w.reason,
@@ -392,8 +478,25 @@ func (r *Reporter) syncConditions(ctx context.Context) error {
 			LastTransitionTime: ltt,
 		})
 	}
+	for _, typ := range evictTypes {
+		patchConds = append(patchConds, map[string]any{
+			"$patch": "delete",
+			"type":   string(typ),
+		})
+	}
+	if !changed && !heartbeatDue && !spotRefreshDue && len(evictTypes) == 0 {
+		if rebootPending {
+			r.state.ClearRebootPending()
+			r.rebootCleared = true
+		}
+		return nil
+	}
+
+	// conditions carry patchStrategy=merge patchMergeKey=type — a
+	// strategic merge patch updates/deletes only our entries and leaves
+	// kubelet-owned conditions (Ready, *Pressure, ...) untouched.
 	payload, err := json.Marshal(map[string]any{
-		"status": map[string]any{"conditions": conds},
+		"status": map[string]any{"conditions": patchConds},
 	})
 	if err != nil {
 		return fmt.Errorf("marshal status patch: %w", err)
@@ -409,9 +512,9 @@ func (r *Reporter) syncConditions(ctx context.Context) error {
 	if spotIncluded && r.spotImminent {
 		r.spotCoordUntil = now.Time.Add(spotMaintenanceRefresh)
 	}
-	if len(changedList) > 0 {
+	if len(changedList) > 0 || len(evictTypes) > 0 {
 		logger().Info("nodereporter: node conditions updated",
-			"node", r.cfg.NodeName, "changed", changedList)
+			"node", r.cfg.NodeName, "changed", changedList, "evicted", evictTypes)
 	} else {
 		// Routine heartbeat refresh — Debug, or the periodic
 		// re-patch would read as real churn in the logs.

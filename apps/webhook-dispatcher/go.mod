@@ -1,6 +1,6 @@
 module github.com/passiontech-global/kubernetes-cluster-automation/apps/webhook-dispatcher
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit v0.0.0

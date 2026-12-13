@@ -11,6 +11,7 @@ import (
 func TestConfigFromEnv(t *testing.T) {
 	t.Setenv(envnames.EnvReporterInterval, "45s")
 	t.Setenv(envnames.EnvEventNamespace, "node-ops")
+	t.Setenv(envnames.EnvConditionMode, "sparse")
 
 	cs := testutil.FakeKube()
 	cfg := ConfigFromEnv(EnvDeps{
@@ -36,5 +37,8 @@ func TestConfigFromEnv(t *testing.T) {
 	}
 	if cfg.EventNamespace != "node-ops" {
 		t.Fatalf("EventNamespace=%q", cfg.EventNamespace)
+	}
+	if cfg.ConditionMode != ConditionModeSparse {
+		t.Fatalf("ConditionMode=%q, want %q", cfg.ConditionMode, ConditionModeSparse)
 	}
 }

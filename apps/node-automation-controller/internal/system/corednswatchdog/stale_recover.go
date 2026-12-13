@@ -13,15 +13,21 @@ import (
 	"context"
 	json "encoding/json/v2"
 	"fmt"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
@@ -89,23 +95,18 @@ func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string
 			"pods", suspects, "notReady", notReady)
 		return nil
 	}
-	// Watch-cache wedge gate (watch-cache-wedge-gate): a fresh
-	// ApiserverWatchCacheWedged=True on any node means the apiserver
-	// is serving stale watch-cache data — deleting coredns pods or
-	// restarting the Deployment would strip the last DNS answers
-	// while the control plane is already degraded. Defer the whole
-	// recovery (pod deletes AND rollout restart) until the wedge
-	// clears; the heartbeat-freshness check keeps a dead reporter's
-	// zombie True from suppressing recovery forever.
-	wedged, err := w.watchCacheWedgedNode(ctx)
-	if err != nil {
-		return fmt.Errorf("check apiserver watch-cache wedge: %w", err)
-	}
-	if wedged != "" {
-		// Legitimate skip — same class as the storm gate: the
-		// cluster is degraded and churn makes it worse.
-		log.Info("SKIP recovery: apiserver watch-cache wedged — deferring DNS pod churn",
-			"pods", suspects, "node", wedged)
+	// Watch-cache wedge & control-plane brownout gate:
+	//  - ApiserverWatchCacheWedged=True / EtcdQuorumDegraded=True on any node, OR
+	//  - apiserver-endpoint-guard reporting degraded/quarantined control-plane
+	//    backends on default/kubernetes EndpointSlice or Endpoints.
+	// Deleting CoreDNS pods or restarting the Deployment during a control-plane
+	// brownout would strip warm DNS caches while replacement pods cannot watch
+	// or sync cleanly. Defer the whole recovery until control-plane health clears.
+	if reason, err := w.apiserverDegradedReason(ctx); err != nil {
+		return fmt.Errorf("check apiserver degraded state: %w", err)
+	} else if reason != "" {
+		log.Info("SKIP recovery: control plane degraded — preserving warm CoreDNS caches",
+			"pods", suspects, "reason", reason)
 		return nil
 	}
 	// Fleet not fully ready = a rollout is already recreating pods —
@@ -322,5 +323,108 @@ func (w *coreDNSWatchdog) watchCacheWedgedNode(ctx context.Context) (string, err
 			return nodes[i].Name, nil
 		}
 	}
+	return "", nil
+}
+
+// apiserverDegradedReason checks both node-level control-plane wedge/quorum
+// conditions and apiserver-endpoint-guard's default/kubernetes EndpointSlice /
+// Endpoints quarantine/readiness state so warm CoreDNS caches are preserved
+// during control-plane brownouts.
+func (w *coreDNSWatchdog) apiserverDegradedReason(ctx context.Context) (string, error) {
+	nodes, err := kube.ListNodes(ctx, w.cs)
+	if err != nil {
+		return "", err
+	}
+	now := w.now.Now()
+	for i := range nodes {
+		if c := kube.NodeCondition(&nodes[i], nodecond.ApiserverWatchCacheWedged); c != nil &&
+			c.Status == corev1.ConditionTrue && kube.CondHeartbeatLive(c, watchCacheWedgedHeartbeatMax, now) {
+			return fmt.Sprintf("node %s %s=True", nodes[i].Name, nodecond.ApiserverWatchCacheWedged), nil
+		}
+		if c := kube.NodeCondition(&nodes[i], nodecond.EtcdQuorumDegraded); c != nil &&
+			c.Status == corev1.ConditionTrue && kube.CondHeartbeatLive(c, watchCacheWedgedHeartbeatMax, now) {
+			return fmt.Sprintf("node %s %s=True", nodes[i].Name, nodecond.EtcdQuorumDegraded), nil
+		}
+	}
+
+	slices, err := w.cs.DiscoveryV1().EndpointSlices(metav1.NamespaceDefault).List(ctx, metav1.ListOptions{
+		LabelSelector: discoveryv1.LabelServiceName + "=kubernetes",
+	})
+	if err != nil {
+		if !apierrors.IsForbidden(err) && !apierrors.IsNotFound(err) {
+			return "", fmt.Errorf("list default/kubernetes endpointslices: %w", err)
+		}
+	} else {
+		for i := range slices.Items {
+			sl := &slices.Items[i]
+			if sl.DeletionTimestamp != nil {
+				continue
+			}
+			if raw := strings.TrimSpace(sl.Annotations[kube.AnnoQuarantinedEndpoints]); len(kube.ParseCommaSet(raw)) > 0 {
+				return fmt.Sprintf("apiserver-endpoint-guard quarantined backend(s) on EndpointSlice %s: %s", sl.Name, raw), nil
+			}
+			for _, ep := range sl.Endpoints {
+				ready := ep.Conditions.Ready == nil || *ep.Conditions.Ready
+				terminating := ep.Conditions.Terminating != nil && *ep.Conditions.Terminating
+				if !ready || terminating {
+					return fmt.Sprintf("degraded apiserver backend in EndpointSlice %s (ready=%v, terminating=%v)", sl.Name, ready, terminating), nil
+				}
+			}
+		}
+	}
+
+	if w.dyn != nil {
+		endpointsGVR := schema.GroupVersionResource{Version: "v1", Resource: "endpoints"}
+		ep, err := w.dyn.Resource(endpointsGVR).Namespace(metav1.NamespaceDefault).Get(ctx, "kubernetes", metav1.GetOptions{})
+		if err != nil {
+			if !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) {
+				return "", fmt.Errorf("get default/kubernetes endpoints: %w", err)
+			}
+		} else if ep != nil && ep.GetDeletionTimestamp() == nil {
+			if raw := strings.TrimSpace(ep.GetAnnotations()[kube.AnnoQuarantinedEndpoints]); len(kube.ParseCommaSet(raw)) > 0 {
+				return "apiserver-endpoint-guard quarantined backend(s) on Endpoints default/kubernetes: " + raw, nil
+			}
+			subs, _ := k8smeta.NestedSlice(ep.Object, "subsets")
+			for _, subRaw := range subs {
+				sub, ok := subRaw.(map[string]any)
+				if !ok {
+					continue
+				}
+				notReady, _ := k8smeta.NestedSlice(sub, "notReadyAddresses")
+				if len(notReady) > 0 {
+					return fmt.Sprintf("degraded apiserver backend in Endpoints default/kubernetes notReadyAddresses (%d)", len(notReady)), nil
+				}
+			}
+		}
+	}
+
+	// Observe-only / safety-floor-blocked apiserver-endpoint-guard signals:
+	// when <2 backends or quarantine cannot mutate objects, apiserver-endpoint-guard
+	// still reports degraded backends via node_automation_apiserver_{quarantined,rv_gap,jwks_kid_skew}.
+	if mfs, gerr := ctrlmetrics.Registry.Gather(); gerr == nil {
+		for _, mf := range mfs {
+			switch mf.GetName() {
+			case "node_automation_apiserver_quarantined":
+				for _, m := range mf.GetMetric() {
+					if m.GetGauge() != nil && m.GetGauge().GetValue() > 0 {
+						return "apiserver-endpoint-guard gauge node_automation_apiserver_quarantined>0", nil
+					}
+				}
+			case "node_automation_apiserver_rv_gap":
+				for _, m := range mf.GetMetric() {
+					if m.GetGauge() != nil && m.GetGauge().GetValue() < 0 {
+						return "apiserver-endpoint-guard gauge node_automation_apiserver_rv_gap<0 (backend probe failed)", nil
+					}
+				}
+			case "node_automation_apiserver_jwks_kid_skew":
+				for _, m := range mf.GetMetric() {
+					if m.GetGauge() != nil && m.GetGauge().GetValue() > 0 {
+						return "apiserver-endpoint-guard gauge node_automation_apiserver_jwks_kid_skew>0", nil
+					}
+				}
+			}
+		}
+	}
+
 	return "", nil
 }

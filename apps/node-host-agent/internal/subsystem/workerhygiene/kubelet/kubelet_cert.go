@@ -42,9 +42,10 @@ type cachedCertBundle struct {
 // CertCheck monitors kubelet client/server certs on disk and the live
 // serving cert presented on :10250 for imminent expiry and reload drift.
 type CertCheck struct {
-	d          *wdeps.Deps
-	DriftFails int
-	certCache  procfs.PinnedFileCache[cachedCertBundle]
+	d               *wdeps.Deps
+	DriftFails      int
+	certCache       procfs.PinnedFileCache[cachedCertBundle]
+	kubeletCfgCache procfs.PinnedFileCache[cachedKubeletMaxImages]
 }
 
 // Name returns the check label / WD_SIG key.
@@ -59,6 +60,7 @@ func (c *CertCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckKubeletCert, "abort")
 		return
 	}
+	c.auditNodeStatusMaxImages(ctx, e)
 	if c.d.Cfg.Kubelet.PKIDir == "" {
 		c.DriftFails = 0
 		c.d.State.ExitClearSuspect(latchdefs.LatchWorkerKubeletCertExpiring)

@@ -20,6 +20,21 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
+func (p *nodeHangCheck) pacer() *heal.RecoveryPacer {
+	if p.recoveryPacer == nil {
+		p.recoveryPacer = heal.NewRecoveryPacer(heal.RecoveryPacerConfig{
+			Clock: func() time.Time {
+				if p.deps != nil {
+					return p.deps.Now.Now()
+				}
+				return time.Now()
+			},
+			StormCheck: heal.ActiveStormSignals,
+		})
+	}
+	return p.recoveryPacer
+}
+
 // uncordonCleared lifts the cordon this check stamped on nodes
 // whose latches all cleared (transient recovery, or a post-SNR
 // reboot that came back healthy but kept spec.unschedulable). Runs
@@ -44,7 +59,7 @@ func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
 		dsLockRaw = ds.Annotations[nodecond.KuredLockAnno]
 	}
 	slices.Sort(uncordon)
-	nodesDirty := false
+	var eligible []string
 	for _, name := range uncordon {
 		target := kube.NodeByName(nodes, name)
 		if target == nil {
@@ -56,6 +71,25 @@ func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
 			nodecond.EvaluateCoord(kube.EffectiveAnnos(ctx, target), nodeTaintKeys(target), now).Active ||
 			kuredLockBlocksNode(dsLockRaw, name) {
 			log.V(1).Info("DEFER: skip hang precordon uncordon while node not ready or remediation/maintenance lock active", "node", name)
+			continue
+		}
+		eligible = append(eligible, name)
+	}
+	if len(eligible) == 0 {
+		return cordoned
+	}
+
+	workerFleet, readySchedulable := heal.FleetCapacityFromNodes(nodes)
+	paceRes := p.pacer().Plan(ctx, log, heal.RecoveryPaceInput{
+		Eligible:         eligible,
+		WorkerFleet:      workerFleet,
+		ReadySchedulable: readySchedulable,
+	})
+
+	nodesDirty := false
+	for _, name := range paceRes.Allowed {
+		target := kube.NodeByName(nodes, name)
+		if target == nil {
 			continue
 		}
 		ck := probefw.SelfHealKey(CheckNameNodeHang, "uncordon/"+name)

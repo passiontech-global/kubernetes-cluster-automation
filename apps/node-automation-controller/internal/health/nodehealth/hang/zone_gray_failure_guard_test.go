@@ -300,16 +300,32 @@ func TestZoneGrayFailureGuardSheddingAndRecovery(t *testing.T) {
 			t.Fatal("taint should remain before 15m recovery duration")
 		}
 
-		// At +15m, taint MUST be removed even with SHED_ENABLED=false.
+		// At +15m, wave 1 removes taint from a1 while RecoveryPacer defers a2
+		// (2/5 = 40% > 15% paces at ceil(5*0.10) = 1 node per 5m wave) even with SHED_ENABLED=false.
 		probetest.FreezeNow(p, recoverBase.Add(15*time.Minute))
 		res = probetest.Drive(t, t.Context(), p, chk2)
 		if !res.Pass {
 			t.Fatalf("expected PASS after recovery, got %+v", res)
 		}
+		gotA1, _ = cs.CoreV1().Nodes().Get(t.Context(), "a1", metav1.GetOptions{})
+		if kube.HasTaint(gotA1.Spec.Taints, zoneGrayTaintKey) {
+			t.Fatal("expected taint removed from a1 in wave 1 after >=15m recovery")
+		}
+		gotA2, _ := cs.CoreV1().Nodes().Get(t.Context(), "a2", metav1.GetOptions{})
+		if !kube.HasTaint(gotA2.Spec.Taints, zoneGrayTaintKey) {
+			t.Fatal("expected a2 deferred to wave 2 under RecoveryPacer 10%/5m pacing")
+		}
+
+		// At +20m (5m wave interval), wave 2 removes taint from a2.
+		probetest.FreezeNow(p, recoverBase.Add(20*time.Minute))
+		res = probetest.Drive(t, t.Context(), p, chk2)
+		if !res.Pass {
+			t.Fatalf("expected PASS after wave 2 recovery, got %+v", res)
+		}
 		for _, wName := range []string{"a1", "a2"} {
 			gotW, _ := cs.CoreV1().Nodes().Get(t.Context(), wName, metav1.GetOptions{})
 			if kube.HasTaint(gotW.Spec.Taints, zoneGrayTaintKey) {
-				t.Fatalf("expected taint removed from %s after >=15m recovery", wName)
+				t.Fatalf("expected taint removed from %s after >=20m wave-2 recovery", wName)
 			}
 		}
 	})

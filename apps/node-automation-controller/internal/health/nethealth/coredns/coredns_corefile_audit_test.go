@@ -10,6 +10,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -18,6 +19,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -58,10 +60,19 @@ func TestCoreDNSCorefileAuditFlagsAndRecovery(t *testing.T) {
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected Corefile posture FAIL without InfraErr, got %+v", res)
 	}
-	if !strings.Contains(res.Why, corefileReasonAutopath) || !strings.Contains(res.Why, corefileReasonForwardNoLoop) {
-		t.Fatalf("expected both reasons in Why, got %s", res.Why)
+	if !strings.Contains(res.Why, corefileReasonAutopath) ||
+		!strings.Contains(res.Why, corefileReasonForwardNoLoop) ||
+		!strings.Contains(res.Why, corefileReasonMissingServeStale) ||
+		!strings.Contains(res.Why, corefileReasonUnboundedDenial) {
+		t.Fatalf("expected all 4 corefile risk reasons in Why, got %s", res.Why)
 	}
-	for _, reason := range []string{corefileReasonAutopath, corefileReasonForwardNoLoop} {
+	wantReasons := []string{
+		corefileReasonAutopath,
+		corefileReasonForwardNoLoop,
+		corefileReasonMissingServeStale,
+		corefileReasonUnboundedDenial,
+	}
+	for _, reason := range wantReasons {
 		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_coredns_config_risk", map[string]string{
 			"namespace": "kube-system", "name": "coredns", "reason": reason,
 		}); !ok || v != 1 {
@@ -73,8 +84,8 @@ func TestCoreDNSCorefileAuditFlagsAndRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list events: %v", err)
 	}
-	if len(events.Items) != 2 {
-		t.Fatalf("expected 2 CoreDNSCorefileRisk Warning events, got %d", len(events.Items))
+	if len(events.Items) != len(wantReasons) {
+		t.Fatalf("expected %d CoreDNSCorefileRisk Warning events, got %d", len(wantReasons), len(events.Items))
 	}
 	for _, ev := range events.Items {
 		if ev.Reason != coreDNSCorefileEventReason {
@@ -96,11 +107,11 @@ func TestCoreDNSCorefileAuditFlagsAndRecovery(t *testing.T) {
 		t.Fatal("expected FAIL on sweep 2")
 	}
 	events, _ = d.CS.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
-	if len(events.Items) != 2 {
+	if len(events.Items) != len(wantReasons) {
 		t.Fatalf("expected 6h cooldown to dedup events, got %d", len(events.Items))
 	}
 
-	// Update Corefile to safe posture (commented autopath, loop present) -> PASS & gauges cleared.
+	// Update Corefile to safe posture (commented autopath, loop present, serve_stale + bounded denial) -> PASS & gauges cleared.
 	cleanCorefile := `
 .:53 {
     errors
@@ -110,7 +121,10 @@ func TestCoreDNSCorefileAuditFlagsAndRecovery(t *testing.T) {
         max_concurrent 1000
     }
     loop
-    cache 30
+    cache 30 {
+        denial 5000 10
+        serve_stale 1h immediate
+    }
     reload
 }
 `
@@ -122,7 +136,7 @@ func TestCoreDNSCorefileAuditFlagsAndRecovery(t *testing.T) {
 	if !res3.Pass {
 		t.Fatalf("expected PASS after fixing Corefile, got %+v", res3)
 	}
-	for _, reason := range []string{corefileReasonAutopath, corefileReasonForwardNoLoop} {
+	for _, reason := range wantReasons {
 		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_coredns_config_risk", map[string]string{
 			"namespace": "kube-system", "name": "coredns", "reason": reason,
 		}); ok {
@@ -272,4 +286,196 @@ func TestCoreDNSCorefile403CarriesActiveGauge(t *testing.T) {
 	}); !ok || v != 1 {
 		t.Fatalf("403 ConfigMap get must carry active corefile gauge=1, got (%v, %v)", v, ok)
 	}
+}
+
+func TestAnalyzeCorefileCacheServeStaleAndDenial(t *testing.T) {
+	tests := []struct {
+		name     string
+		corefile string
+		want     []string
+	}{
+		{
+			name: "cache with serve_stale and bounded denial is safe",
+			corefile: `.:53 {
+    cache 30 {
+        denial 5000 10
+        serve_stale 1h immediate
+    }
+}`,
+			want: nil,
+		},
+		{
+			name: "cache with disable denial and serve_stale is safe",
+			corefile: `.:53 {
+    cache 30 {
+        disable denial
+        serve_stale
+    }
+}`,
+			want: nil,
+		},
+		{
+			name:     "bare cache 30 missing serve_stale and denial cap",
+			corefile: `.:53 { cache 30 }`,
+			want:     []string{corefileReasonMissingServeStale, corefileReasonUnboundedDenial},
+		},
+		{
+			name:     "cache block missing denial cap",
+			corefile: `.:53 { cache 30 { serve_stale 1h } }`,
+			want:     []string{corefileReasonUnboundedDenial},
+		},
+		{
+			name:     "cache block with excessive denial capacity",
+			corefile: `.:53 { cache 30 { serve_stale; denial 50000 10 } }`,
+			want:     []string{corefileReasonUnboundedDenial},
+		},
+		{
+			name:     "cache block with excessive denial TTL",
+			corefile: `.:53 { cache 30 { serve_stale; denial 5000 600 } }`,
+			want:     []string{corefileReasonUnboundedDenial},
+		},
+		{
+			name:     "cache block without outer TTL and without explicit denial TTL inherits 3600s risk",
+			corefile: `.:53 { cache { serve_stale; denial 5000 } }`,
+			want:     []string{corefileReasonUnboundedDenial},
+		},
+		{
+			name:     "cache block missing serve_stale with bounded denial",
+			corefile: `.:53 { cache 30 { denial 5000 10 } }`,
+			want:     []string{corefileReasonMissingServeStale},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			risks := analyzeCorefilePosture(tc.corefile)
+			var got []string
+			for _, r := range risks {
+				got = append(got, r.reason)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("analyzeCorefilePosture(%q) = %v, want %v", tc.corefile, got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Fatalf("analyzeCorefilePosture(%q)[%d] = %q, want %q", tc.corefile, i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestCoreDNSPodMemoryHighOOMKilledAndCiliumDropCorrelation(t *testing.T) {
+	coreDNSConfigRiskGauge.Reset()
+	t.Cleanup(coreDNSConfigRiskGauge.Reset)
+
+	base := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	safeCM := corefileCM(`.:53 {
+    cache 30 {
+        denial 5000 10
+        serve_stale 1h immediate
+    }
+}`)
+	podMemHigh := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "kube-system",
+			Name:      "coredns-mem-1",
+			UID:       "uid-mem-1",
+			Labels:    map[string]string{"k8s-app": "kube-dns"},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name: "coredns",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						corev1.ResourceMemory: resource.MustParse("100Mi"),
+					},
+				},
+			}},
+		},
+	}
+	podOOM := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "kube-system",
+			Name:      "coredns-oom-1",
+			UID:       "uid-oom-1",
+			Labels:    map[string]string{"k8s-app": "kube-dns"},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: "coredns",
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						Reason:     "OOMKilled",
+						FinishedAt: metav1.NewTime(base.Add(-5 * time.Minute)),
+					},
+				},
+			}},
+		},
+	}
+
+	ciliumDrops := 12.0
+	corednsErrs := 4.0
+	memUsageBytes := float64(90 * 1024 * 1024) // 90Mi / 100Mi = 90% >= 80%
+
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		switch {
+		case strings.Contains(query, "container_memory_working_set_bytes"):
+			return []probetest.PromTestSample{{
+				Labels: map[string]string{"namespace": "kube-system", "pod": "coredns-mem-1"},
+				Value:  memUsageBytes,
+			}}
+		case strings.Contains(query, "cilium_drop_count_total"):
+			return []probetest.PromTestSample{{Value: ciliumDrops}}
+		case strings.Contains(query, "coredns_forward_healthcheck_failures_total"):
+			return []probetest.PromTestSample{{Value: corednsErrs}}
+		default:
+			return nil
+		}
+	})
+
+	cs := fake.NewSimpleClientset(safeCM, podMemHigh, podOOM)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	d.Cfg.HTTPContent.URL = srv.URL
+	d.HTTPClient = srv.Client()
+	probetest.FreezeNow(d, base)
+
+	chk := NewCoreDNSForwardSaturationCheck(d)
+	res := probetest.Drive(t, t.Context(), d, chk)
+	if res.Pass || res.Infra != nil {
+		t.Fatalf("expected FAIL without InfraErr for memory/OOM/cilium-drop risks, got %+v", res)
+	}
+	for _, tc := range []struct {
+		name   string
+		reason string
+	}{
+		{"coredns-mem-1", corefileReasonMemoryHigh},
+		{"coredns-oom-1", corefileReasonOOMKilled},
+		{"coredns", corefileReasonCiliumDropCorrelation},
+	} {
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_coredns_config_risk", map[string]string{
+			"namespace": "kube-system", "name": tc.name, "reason": tc.reason,
+		}); !ok || v != 1 {
+			t.Fatalf("expected gauge=1 for %s/%s, got (%v, %v)", tc.name, tc.reason, v, ok)
+		}
+	}
+
+	// Verify observe-only: zero mutating calls to ConfigMaps or Pods.
+	for _, act := range cs.Actions() {
+		resName := act.GetResource().Resource
+		if (resName == "configmaps" || resName == "pods") && act.GetVerb() != "get" && act.GetVerb() != "list" {
+			t.Fatalf("unexpected mutating action on %s: %s", resName, act.GetVerb())
+		}
+	}
+
+	// Drops without CoreDNS error signals must NOT trigger correlation; memory <80% and OOM >30m ago clear cleanly.
+	ciliumDrops = 10.0
+	corednsErrs = 0.0
+	memUsageBytes = float64(50 * 1024 * 1024)
+	probetest.FreezeNow(d, base.Add(35*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), d, chk)
+	if !res2.Pass {
+		t.Fatalf("expected PASS after memory drops below 80%%, OOM ages past 30m, and CoreDNS error signal clears: %+v", res2)
+	}
+	_ = probefw.Result{}
 }

@@ -824,6 +824,21 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	return timex.Sleep(ctx, d) == nil
 }
 
+// HasSynced reports whether the ClusterCensus Pods reflector has completed
+// its initial list-and-sync and is healthy (not forbidden-backed-off).
+func (c *ClusterCensus) HasSynced() bool {
+	if c == nil || !c.started.Load() {
+		return false
+	}
+	c.ensurePodsStarted()
+	now := c.now()
+	c.pods.mu.RLock()
+	ok := c.pods.synced && c.pods.healthy &&
+		(c.pods.forbiddenUntil.IsZero() || !now.Before(c.pods.forbiddenUntil) || c.pods.forbiddenUntil.Sub(now) > censusForbiddenBackoff)
+	c.pods.mu.RUnlock()
+	return ok
+}
+
 // Pods returns an immutable copy-on-write snapshot of projected Pods and true
 // when synced and healthy. Callers MUST NOT mutate the returned slice.
 func (c *ClusterCensus) Pods(ctx context.Context) ([]CensusPod, bool) {

@@ -441,3 +441,178 @@ func TestDeadNodeSweeperFenceProbeFallbacksToStatefulGate(t *testing.T) {
 		})
 	}
 }
+
+type seqFenceClient struct {
+	states      []fenceprobe.PowerState
+	errs        []error
+	ambiguousAt int // 1-based call index to return ErrAmbiguousInstance
+	calls       int
+	closedCount *atomic.Int32
+}
+
+func (f *seqFenceClient) CheckAuth(context.Context) error { return nil }
+func (f *seqFenceClient) ListInstances(context.Context) ([]fenceprobe.Instance, error) {
+	return nil, nil
+}
+
+func (f *seqFenceClient) ResolveInstance(_ context.Context, plug string) (fenceprobe.Instance, error) {
+	f.calls++
+	if f.ambiguousAt > 0 && f.calls == f.ambiguousAt {
+		return fenceprobe.Instance{}, fmt.Errorf("%w: plug %q matched multiple VMs", fencecfg.ErrAmbiguousInstance, plug)
+	}
+	idx := f.calls - 1
+	var err error
+	if idx < len(f.errs) {
+		err = f.errs[idx]
+	}
+	if err != nil {
+		return fenceprobe.Instance{}, err
+	}
+	st := fenceprobe.PowerOff
+	if len(f.states) > 0 {
+		if idx < len(f.states) {
+			st = f.states[idx]
+		} else {
+			st = f.states[len(f.states)-1]
+		}
+	}
+	return fenceprobe.Instance{ID: "id-" + plug, Alias: plug, Names: []string{plug}, Status: st}, nil
+}
+
+func (f *seqFenceClient) GetPowerStatus(_ context.Context, _ string) (fenceprobe.PowerState, error) {
+	return fenceprobe.PowerUnknown, nil
+}
+
+func (f *seqFenceClient) Close() error {
+	if f.closedCount != nil {
+		f.closedCount.Add(1)
+	}
+	return nil
+}
+
+func TestDeadNodeSweeperFenceProbeTwoConsecutivePowerOffGrantsOutOfService(t *testing.T) {
+	t.Setenv("DEAD_NODE_SWEEPER_FENCE_UNFENCED_STATEFUL", "false")
+	n, pod, pv, pvc := statefulDeadNodeFixture("w1")
+	cs := fake.NewSimpleClientset(n, testutil.Node("w-canary", corev1.ConditionTrue, nil), pod, pv, pvc, farSecret("medik8s", "far-cred"))
+	dyn := deadNodeDynFake(farTemplateCR("medik8s", "datahub-tmpl", map[string]any{"w1": "plug-w1"}))
+
+	var closed atomic.Int32
+	client := &seqFenceClient{
+		states:      []fenceprobe.PowerState{fenceprobe.PowerOff, fenceprobe.PowerOff},
+		closedCount: &closed,
+	}
+	var slept []time.Duration
+	s := deadNodeSweeperFor(cs, dyn, func(_ context.Context, node string) (bool, error) {
+		return node == "w-canary", nil
+	})
+	s.queue = "dead-node-sweeper"
+	s.fenceConfirmSleep = func(_ context.Context, d time.Duration) error {
+		slept = append(slept, d)
+		return nil
+	}
+	s.fenceClientFactory = func(string, map[string]string) (fenceprobe.StatusLister, error) {
+		return client, nil
+	}
+
+	if err := s.run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if client.calls != 2 {
+		t.Fatalf("expected 2 consecutive probe reads, got %d", client.calls)
+	}
+	if closed.Load() != 1 {
+		t.Fatalf("expected Close called once, got %d", closed.Load())
+	}
+	if len(slept) != 1 || slept[0] != defaultFenceConfirmGap {
+		t.Fatalf("expected single %v confirm gap sleep, got %v", defaultFenceConfirmGap, slept)
+	}
+	if !kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kube.TaintNodeOutOfService) {
+		t.Fatal("2 consecutive PowerOff reads must grant out-of-service taint")
+	}
+}
+
+func TestDeadNodeSweeperFenceProbeSecondReadFailureRefusesOutOfService(t *testing.T) {
+	t.Setenv("DEAD_NODE_SWEEPER_FENCE_UNFENCED_STATEFUL", "false")
+
+	cases := []struct {
+		name       string
+		client     *seqFenceClient
+		cancelGap  bool
+		wantReason string
+	}{
+		{
+			name:       "PowerOff then PowerOn blocks and escalates",
+			client:     &seqFenceClient{states: []fenceprobe.PowerState{fenceprobe.PowerOff, fenceprobe.PowerOn}},
+			wantReason: "fenceprobe_power_on",
+		},
+		{
+			name:       "PowerOff then PowerUnknown blocks and escalates",
+			client:     &seqFenceClient{states: []fenceprobe.PowerState{fenceprobe.PowerOff, fenceprobe.PowerUnknown}},
+			wantReason: "fenceprobe_power_unknown",
+		},
+		{
+			name:       "PowerOff then ErrAmbiguousInstance blocks and escalates",
+			client:     &seqFenceClient{states: []fenceprobe.PowerState{fenceprobe.PowerOff, fenceprobe.PowerOff}, ambiguousAt: 2},
+			wantReason: "fenceprobe_ambiguous",
+		},
+		{
+			name: "PowerOff then HTTP 429 error falls back fail-closed",
+			client: &seqFenceClient{
+				states: []fenceprobe.PowerState{fenceprobe.PowerOff, fenceprobe.PowerOff},
+				errs:   []error{nil, fmt.Errorf("%w: HTTP 429 Too Many Requests", fencecfg.ErrProviderUnreachable)},
+			},
+			wantReason: "unfenced_stateful_blocked",
+		},
+		{
+			name: "PowerOff then HTTP 500 error falls back fail-closed",
+			client: &seqFenceClient{
+				states: []fenceprobe.PowerState{fenceprobe.PowerOff, fenceprobe.PowerOff},
+				errs:   []error{nil, fmt.Errorf("%w: HTTP 500 Internal Server Error", fencecfg.ErrProviderUnreachable)},
+			},
+			wantReason: "unfenced_stateful_blocked",
+		},
+		{
+			name:       "confirm sleep cancelled fails closed",
+			client:     &seqFenceClient{states: []fenceprobe.PowerState{fenceprobe.PowerOff, fenceprobe.PowerOff}},
+			cancelGap:  true,
+			wantReason: "unfenced_stateful_blocked",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pol, evts, mu := captureEscalations(t)
+			n, pod, pv, pvc := statefulDeadNodeFixture("w1")
+			cs := fake.NewSimpleClientset(n, testutil.Node("w-canary", corev1.ConditionTrue, nil), pod, pv, pvc, farSecret("medik8s", "far-cred"))
+			dyn := deadNodeDynFake(farTemplateCR("medik8s", "datahub-tmpl", map[string]any{"w1": "plug-w1"}))
+
+			s := deadNodeSweeperFor(cs, dyn, func(_ context.Context, node string) (bool, error) {
+				return node == "w-canary", nil
+			})
+			s.queue = "dead-node-sweeper"
+			s.fenceConfirmSleep = func(context.Context, time.Duration) error {
+				if tc.cancelGap {
+					return context.Canceled
+				}
+				return nil
+			}
+			s.fenceClientFactory = func(string, map[string]string) (fenceprobe.StatusLister, error) {
+				return tc.client, nil
+			}
+
+			if err := s.run(heal.WithPolicy(context.Background(), pol)); err != nil {
+				t.Fatal(err)
+			}
+			pol.ShutdownEscalation(context.Background())
+
+			if kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kube.TaintNodeOutOfService) {
+				t.Fatalf("%s: expected out-of-service taint to be refused", tc.name)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(*evts) != 1 || (*evts)[0].GuardrailReason != tc.wantReason {
+				t.Fatalf("escalations = %+v, want %s", *evts, tc.wantReason)
+			}
+		})
+	}
+}

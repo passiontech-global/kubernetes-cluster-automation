@@ -44,3 +44,13 @@ func NewCiliumLRP(d *wdeps.Deps) *CiliumLRPCheck {
 func NewCiliumFQDN(d *wdeps.Deps) *CiliumFQDNCheck {
 	return &CiliumFQDNCheck{d: d}
 }
+
+// NewCiliumIPCache returns the W17-P1-5 Cilium BPF ipcache eviction detector.
+func NewCiliumIPCache(d *wdeps.Deps) *CiliumIPCacheCheck {
+	return &CiliumIPCacheCheck{d: d}
+}
+
+// NewCiliumBPFNeigh returns the W17-P1-5 Cilium stale eBPF neighbor MAC guard.
+func NewCiliumBPFNeigh(d *wdeps.Deps) *CiliumBPFNeighCheck {
+	return &CiliumBPFNeighCheck{d: d}
+}

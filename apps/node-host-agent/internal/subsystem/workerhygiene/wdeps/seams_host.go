@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
@@ -116,6 +117,9 @@ type Host struct {
 	// timeout (nil → Systemd.ExecBounded; nil Systemd → "no systemd client wired").
 	// Low-level transport seam.
 	HostExecFn func(ctx context.Context, budget time.Duration, name string, args ...string) (string, error)
+	// HostNeighListFn dumps kernel netlink neighbors + linkIndex->ifaceName map
+	// in pid's network namespace (default netlinkx.InNetNS + netlink.NeighList).
+	HostNeighListFn func(pid int) ([]netlink.Neigh, map[int]string, error)
 }
 
 // loopDetachBudget bounds the host-namespace losetup call — far below the
@@ -277,6 +281,38 @@ func (s *Host) applyDefaults(c *Config) {
 			return hx.ExecCombinedBounded(ctx, hostexec.NSAll, budget, name, args...)
 		}
 	}
+	if s.HostNeighListFn == nil {
+		s.HostNeighListFn = defaultHostNeighList
+	}
+}
+
+func defaultHostNeighList(pid int) ([]netlink.Neigh, map[int]string, error) {
+	var (
+		neighs     []netlink.Neigh
+		ifaceByIdx map[int]string
+	)
+	err := netlinkx.InNetNS(pid, func() error {
+		links, lerr := netlink.LinkList()
+		if lerr != nil {
+			return lerr
+		}
+		ifaceByIdx = make(map[int]string, len(links))
+		for _, l := range links {
+			if attrs := l.Attrs(); attrs != nil {
+				ifaceByIdx[attrs.Index] = attrs.Name
+			}
+		}
+		ns, nerr := netlink.NeighList(0, netlink.FAMILY_ALL)
+		if nerr != nil {
+			return nerr
+		}
+		neighs = ns
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return neighs, ifaceByIdx, nil
 }
 
 // applyDefaults fills the Ctr group's production implementation —

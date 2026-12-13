@@ -43,6 +43,7 @@ type apiObjectSprawlReportGCCheck struct {
 	emittedLargeObjects  state.GaugeLedger[string]
 	emittedCRDGroupBytes state.GaugeLedger[string]
 	emittedCRDBudget     state.GaugeLedger[string]
+	emittedNodeSizes     state.GaugeLedger[string]
 
 	// ownerSeen memoizes one sweep's owner-existence probes: a pod
 	// with N containers produces N identical reports per kind, all
@@ -58,6 +59,7 @@ type apiObjectSprawlReportGCCheck struct {
 	kineLastFindings           []string
 	kineBudgetEscalateCooldown state.CooldownSet
 	kineBudgetEventCooldown    state.CooldownSet
+	nodeSizeEventCooldown      state.CooldownSet
 	crdCountThreshold          int
 	crdTotalBytesThreshold     int64
 	openAPIV3BytesThreshold    int64
@@ -229,7 +231,7 @@ func (p *apiObjectSprawlReportGCCheck) run(ctx context.Context, sc *probefw.Swee
 	now := sc.Now
 
 	objects := &sc.Report
-	var orphans, helmRep, kineRep, crdGroupRep, crdBudgetRep, historyRep, orphanScrapeRep probefw.SweepReport
+	var orphans, helmRep, kineRep, crdGroupRep, crdBudgetRep, nodeSizeRep, historyRep, orphanScrapeRep probefw.SweepReport
 	orphanBudget := sprawlMaxOrphanDeletes
 	p.ownerSeen = map[string]bool{}
 	for _, rk := range sprawlReportKinds {
@@ -468,11 +470,16 @@ func (p *apiObjectSprawlReportGCCheck) run(ctx context.Context, sc *probefw.Swee
 		}
 	}
 
+	if err := p.auditKineNodeObjects(ctx, log, now, objects, &nodeSizeRep); err != nil {
+		return probefw.Result{Infra: err}
+	}
+
 	orphans.Close(&p.emittedOrphans, ephemeralReportsOrphanedGauge.DeleteLabelValues)
 	helmRep.Close(&p.emittedHelm, helmSecretsExcessGauge.DeleteLabelValues)
 	kineRep.Close(&p.emittedLargeObjects, kineLargeObjectBytesGauge.DeleteLabelValues)
 	crdGroupRep.Close(&p.emittedCRDGroupBytes, kineCRDGroupBytesGauge.DeleteLabelValues)
 	crdBudgetRep.Close(&p.emittedCRDBudget, kineCRDBudgetAlertGauge.DeleteLabelValues)
+	nodeSizeRep.Close(&p.emittedNodeSizes, nodeObjectSizeGauge.DeleteLabelValues)
 	historyRep.Close(&p.emittedHistorySprawl, apiObjectSprawlCountGauge.DeleteLabelValues)
 	orphanScrapeRep.Close(&p.emittedOrphanScrapes, orphanScrapeCRDCountGauge.DeleteLabelValues)
 	return sc.Finish()

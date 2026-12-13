@@ -12,6 +12,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/fencecfg"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -74,6 +75,11 @@ type deadNodeSweeper struct {
 	// clockWarpEventCooldown deduplicates ClockWarpOutOfServiceSkipped
 	// Warning Events per node across 5m sweeps. Zero value ready.
 	clockWarpEventCooldown state.CooldownSet
+	// recoveryPacer paces multi-node out-of-service recovery untaint waves.
+	recoveryPacer *heal.RecoveryPacer
+	// fenceConfirmSleep injects sleep for the 2-read hardware power confirmation
+	// gap in tests; nil uses timex.SleepContext(ctx, defaultFenceConfirmGap).
+	fenceConfirmSleep func(ctx context.Context, d time.Duration) error
 }
 
 type deadNodeSweeperConfig struct {
@@ -101,6 +107,10 @@ func Setup(d shared.Deps) error {
 				fenceProbeDisabled:      !cfg.FenceProbeConfirmEnabled,
 				hardwareBreakerDisabled: !cfg.HardwareBreakerEnabled,
 			}
+			s.recoveryPacer = heal.NewRecoveryPacer(heal.RecoveryPacerConfig{
+				Clock:      func() time.Time { return s.now.Now() },
+				StormCheck: heal.ActiveStormSignals,
+			})
 			s.probeFn = s.probe
 			return shared.AddPeriodic(d.Mgr, s.queue, 5*time.Minute, s.run)
 		},
