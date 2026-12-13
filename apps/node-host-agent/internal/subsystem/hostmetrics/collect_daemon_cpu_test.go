@@ -8,8 +8,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 func writeDaemonStat(t *testing.T, procRoot string, pid int, comm string, utime, stime, startTime uint64) {
@@ -27,8 +25,8 @@ func writeDaemonStat(t *testing.T, procRoot string, pid int, comm string, utime,
 
 func TestSystemDaemonCPURatioBackgroundRefreshAndBurstSuppression(t *testing.T) {
 	cfg, dirs := fixture(t)
-	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
-	cfg.Clock = timex.NewCell(func() time.Time { return now })
+	fc, cell := newFakeClock(time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC))
+	cfg.Clock = cell
 	cfg.WatchdogLogFile = filepath.Join(dirs["state"], "watchdog.log")
 	cfg.collectCacheTTL = 5 * time.Second
 	c := New(cfg)
@@ -46,7 +44,7 @@ func TestSystemDaemonCPURatioBackgroundRefreshAndBurstSuppression(t *testing.T) 
 	}
 
 	// Sample 2 (+6m): kubelet uses 90000 ticks over 360s -> (900s / 360s) = 2.5 cores (>1.0).
-	now = now.Add(6 * time.Minute)
+	fc.Advance(6 * time.Minute)
 	writeDaemonStat(t, cfg.ProcRoot, 101, "kubelet", 60000, 31500, 42)
 	writeDaemonStat(t, cfg.ProcRoot, 102, "containerd", 4000, 2300, 43)
 	procs, ok = c.refreshProcSnapshot()
@@ -61,7 +59,7 @@ func TestSystemDaemonCPURatioBackgroundRefreshAndBurstSuppression(t *testing.T) 
 	}
 
 	// Pod-start burst (runc present) resets the sustained timer so 10m cannot trip during startup burst.
-	now = now.Add(5 * time.Minute)
+	fc.Advance(5 * time.Minute)
 	writeDaemonStat(t, cfg.ProcRoot, 101, "kubelet", 100000, 41500, 42)
 	writeDaemonStat(t, cfg.ProcRoot, 999, "runc", 10, 5, 900)
 	procs, ok = c.refreshProcSnapshot()
@@ -73,12 +71,12 @@ func TestSystemDaemonCPURatioBackgroundRefreshAndBurstSuppression(t *testing.T) 
 
 	// Remove runc burst proc, hold kubelet >1.0 core cleanly for >=10m -> suspect log emitted.
 	_ = os.RemoveAll(filepath.Join(cfg.ProcRoot, "999"))
-	now = now.Add(1 * time.Minute)
+	fc.Advance(1 * time.Minute)
 	writeDaemonStat(t, cfg.ProcRoot, 101, "kubelet", 107000, 43500, 42)
 	procs, ok = c.refreshProcSnapshot()
 	c.refreshSystemDaemonCPU(procs, ok)
 
-	now = now.Add(11 * time.Minute)
+	fc.Advance(11 * time.Minute)
 	writeDaemonStat(t, cfg.ProcRoot, 101, "kubelet", 200000, 50500, 42)
 	procs, ok = c.refreshProcSnapshot()
 	c.refreshSystemDaemonCPU(procs, ok)
@@ -92,7 +90,7 @@ func TestSystemDaemonCPURatioBackgroundRefreshAndBurstSuppression(t *testing.T) 
 	}
 
 	// Advance past collectCacheTTL and delete /proc/101; Collect() still serves atomic snapshot without walking /proc.
-	now = now.Add(30 * time.Second)
+	fc.Advance(30 * time.Second)
 	_ = os.RemoveAll(filepath.Join(cfg.ProcRoot, "101"))
 	cachedKubelet, found := metricValue(t, c, "node_agent_system_daemon_cpu_ratio", map[string]string{"daemon": "kubelet"})
 	if !found || cachedKubelet <= 1.0 {
