@@ -551,3 +551,10 @@ knobs (always-on, no gates).
 | `NODE_REBOOT_ORCHESTRATOR_TRIGGER_MIN_AGE` | node-reboot-orchestrator | `2m` | Minimum sustained trigger `NodeCondition` age before `node-reboot-orchestrator` locks and drains a node. Resolved at Setup. |
 | `NODE_REBOOT_ORCHESTRATOR_LEASE_NAMESPACE` | node-reboot-orchestrator | `node-ops` | Namespace holding the singleton `node-reboot-orchestrator` `coordination.k8s.io/v1` Lease. Resolved at Setup. |
 | `DEAD_NODE_SWEEPER_HARDWARE_BREAKER_ENABLED` | dead-node-sweeper | on unless `"false"` | Sub-feature gate — enables default-ON dead-hardware fence-loop breaker (`P15`: caps automated node fencing at 1/60m and 2/24h per node via `passiontech.dev/fence-history`, tainting exhausted nodes `passiontech.dev/hardware-failed=true:NoSchedule` + critical escalation). Resolved at Setup. |
+
+## Wave 17+ P2 — CSR GC & External OIDC Discovery/JWKS Posture
+
+| Env var | Module | Default | Notes |
+|---|---|---|---|
+| `NODE_AUTOMATION_CSR_GC_ENABLED` | csr-watcher | off unless `"true"` | Sub-feature gate — enables opt-in bounded (`30`/sweep, `>1h`, `UIDDeleteOptions`, gated by `heal.Allowed`/maintenance/dry-run/self-heal) GC of superseded pending `kubernetes.io/kubelet-serving` CSRs while ALWAYS retaining the newest CSR per node/username. Resolved at Setup. |
+| `NODE_AUTOMATION_OIDC_ISSUER_URLS` | cluster-health-probes (watchdogs/security) | `""` | Comma-separated external HTTPS OIDC issuer base URLs probed on `HeavyCadence` (`/.well-known/openid-configuration` + `jwks_uri` HTTP 200 non-empty `keys` array, `3s` timeout, SSRF-safe `httpx` validation, observe-only) inside `sa-token-cert-lifecycle-guard`. Empty disables probing with zero impact. Resolved at check construction. |

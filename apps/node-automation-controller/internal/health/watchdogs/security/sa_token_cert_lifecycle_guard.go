@@ -91,13 +91,22 @@ type saTokenCertFinding struct {
 type saTokenCertGuardCheck struct {
 	bounceEnabled bool
 	firstSeen     state.FirstSeenLedger
+	oidcProbe     oidcProbeState
 }
 
 // NewSATokenCertLifecycleGuardCheck constructs the sa-token-cert-lifecycle-guard check,
-// resolving NODE_AUTOMATION_SA_TOKEN_BOUNCE_ENABLED once at construction.
+// resolving NODE_AUTOMATION_SA_TOKEN_BOUNCE_ENABLED and
+// NODE_AUTOMATION_OIDC_ISSUER_URLS once at construction.
 func NewSATokenCertLifecycleGuardCheck(d *probefw.Deps) probefw.Check {
 	c := &saTokenCertGuardCheck{
 		bounceEnabled: envx.Gate(saTokenCertBounceEnv, false),
+		oidcProbe: oidcProbeState{
+			rawIssuers: envx.LookupString(envOIDCIssuerURLs, ""),
+			cadence: probefw.HeavyCadence{
+				Interval:   probefw.HeavyScanInterval,
+				StaggerKey: "oidc-discovery-jwks-probe",
+			},
+		},
 	}
 	return probefw.NewManagedCheck(d, probefw.CheckSpec{
 		Name:          CheckNameSATokenCertLifecycleGuard,
@@ -209,6 +218,8 @@ func (c *saTokenCertGuardCheck) run(ctx context.Context, sc *probefw.SweepContex
 	if len(affectedSAs) > 0 {
 		c.maybeBounceAffectedPod(ctx, sc.Deps, log, now, affectedSAs)
 	}
+
+	c.oidcProbe.runDue(ctx, sc)
 
 	return sc.Finish()
 }

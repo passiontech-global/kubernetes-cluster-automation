@@ -19,6 +19,7 @@
 package csrwatcher
 
 import (
+	"cmp"
 	"context"
 	"crypto/x509"
 	"encoding/pem"
@@ -28,41 +29,75 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
 	certificatesv1 "k8s.io/api/certificates/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 const (
-	kubeletServingSigner = "kubernetes.io/kubelet-serving"
-	nodeUserPrefix       = "system:node:"
-	nodesGroup           = "system:nodes"
-	csrMinAge            = 15 * time.Minute // fresh CSRs may still be under review
-	csrMaxApprovalsRun   = 5
+	kubeletServingSigner      = "kubernetes.io/kubelet-serving"
+	nodeUserPrefix            = "system:node:"
+	nodesGroup                = "system:nodes"
+	csrMinAge                 = 15 * time.Minute // fresh CSRs may still be under review
+	csrMaxApprovalsRun        = 5
+	csrPendingTotalAlertLimit = 200
+	csrPendingUserAlertLimit  = 20
+	csrEventCooldown          = 30 * time.Minute
+	csrMaxEventsSweep         = 20
+	csrGCMinAge               = time.Hour
+	csrMaxGCPerRun            = 30
+	csrGCEnabledEnv           = "NODE_AUTOMATION_CSR_GC_ENABLED"
+	csrEventReasonVolumeHigh  = "CSRVolumeHigh"
+	csrEventReasonUserVolHigh = "CSRUsernameVolumeHigh"
+	csrStatusApproved         = "approved"
+	csrStatusDenied           = "denied"
+	csrStatusFailed           = "failed"
+	csrStatusPending          = "pending"
 )
 
+var csrTotalGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "node_automation_csr_total",
+	Help: "Total CertificateSigningRequests by signer and status (approved, denied, pending, failed).",
+}, []string{"signer", "status"})
+
+func init() {
+	ctrlmetrics.Registry.MustRegister(csrTotalGauge)
+}
+
 type csrWatcher struct {
-	cs      kubernetes.Interface
-	approve bool
+	cs        kubernetes.Interface
+	dyn       dynamic.Interface
+	verdict   *maintenance.Verdict
+	policy    *heal.Policy
+	approve   bool
+	gcEnabled bool
 	// queue is the module's ops name — stamped from Deps.Name (the
 	// registry row) so the periodic's name and every IncError label
 	// come from one place.
 	queue string
 	// now is the wall-clock seam so tests can age a CSR past
 	// csrMinAge without sleeping. nil reads as system time.
-	now      shared.Clock
-	warned   state.SeenSet // detect mode: warn-logged once per CSR
-	reported state.SeenSet // approve mode: IncError fired once per CSR
+	now           shared.Clock
+	warned        state.SeenSet // detect mode: warn-logged once per CSR
+	reported      state.SeenSet // approve mode: IncError fired once per CSR
+	csrEmitted    state.GaugeLedger[string]
+	eventCooldown state.CooldownSet
 }
 
 // Setup registers the 10m sweep — always runs (detect mode
@@ -70,10 +105,13 @@ type csrWatcher struct {
 func Setup(d shared.Deps) error {
 	return shared.SetupWithConfig(d, configFromEnv, func(cfg watcherConfig) error {
 		w := &csrWatcher{
-			cs:      d.CS,
-			approve: cfg.approve,
-			queue:   d.Name,
-			now:     shared.SystemClock,
+			cs:        d.CS,
+			dyn:       d.Dyn,
+			verdict:   d.Maintenance,
+			approve:   cfg.approve,
+			gcEnabled: cfg.gcEnabled,
+			queue:     d.Name,
+			now:       shared.SystemClock,
 		}
 		return shared.AddPeriodic(d.Mgr, w.queue, 10*time.Minute, w.run)
 	})
@@ -82,35 +120,38 @@ func Setup(d shared.Deps) error {
 // watcherConfig is the module's env-resolved knob set — carried
 // through SetupWithConfig's parse step.
 type watcherConfig struct {
-	approve bool
+	approve   bool
+	gcEnabled bool
 }
 
-// configFromEnv resolves CSR_APPROVER_ENABLED — a SUB-gate, not a
-// registration gate: the sweep registers either way, the flag only
-// flips detect -> approve. SetupWithConfig runs the parse before
-// the Deps.Disabled check (moot today — csr-watcher has no
-// GateEnv — but uniform with the gated modules).
+// configFromEnv resolves CSR_APPROVER_ENABLED and
+// NODE_AUTOMATION_CSR_GC_ENABLED — SUB-gates, not registration gates:
+// the sweep registers either way, the flags only control approval/GC.
+// SetupWithConfig runs the parse before the Deps.Disabled check.
 func configFromEnv() watcherConfig {
-	return watcherConfig{approve: envx.Gate("CSR_APPROVER_ENABLED", false)}
+	return watcherConfig{
+		approve:   envx.Gate("CSR_APPROVER_ENABLED", false),
+		gcEnabled: envx.Gate(csrGCEnabledEnv, false),
+	}
 }
 
 func (w *csrWatcher) run(ctx context.Context) error {
 	log := logf.FromContext(ctx)
 	now := w.now.Now()
 
-	// Paged list scoped to kubelet-serving — CSRs accumulate forever on
-	// clusters where nothing auto-approves them, so bound each apiserver
-	// response and filter by signerName server-side (in-code check stays
-	// for fake clientsets).
+	// Paged list across all signers so one read feeds both the
+	// cluster-wide CSR census and kubelet-serving approval/GC.
 	csrs, err := kube.ListAll(ctx,
 		metav1.ListOptions{
-			FieldSelector: "spec.signerName=" + kubeletServingSigner,
-			Limit:         kube.DefaultListPageSize,
+			Limit: kube.DefaultListPageSize,
 		},
 		kube.CertificateSigningRequests(w.cs))
 	if err != nil {
 		return fmt.Errorf("list certificatesigningrequests: %w", err)
 	}
+
+	w.recordCSRCensusAndVolumeAlerts(ctx, log, csrs, now)
+
 	approved, pending := 0, 0
 	for i := range csrs {
 		csr := &csrs[i]
@@ -159,6 +200,7 @@ func (w *csrWatcher) run(ctx context.Context) error {
 			Obj:    csr,
 			Action: "approve-kubelet-serving-csr",
 			Now:    now,
+			Policy: w.policy,
 		}, func(ctx context.Context) error {
 			_, uerr := w.cs.CertificatesV1().CertificateSigningRequests().
 				UpdateApproval(ctx, csr.Name, csr, metav1.UpdateOptions{})
@@ -177,6 +219,12 @@ func (w *csrWatcher) run(ctx context.Context) error {
 			"csr", csr.Name,
 			"node", csr.Spec.Username[len(nodeUserPrefix):])
 	}
+
+	deleted := 0
+	if w.gcEnabled {
+		deleted = w.gcSupersededCSRs(ctx, log, csrs, now)
+	}
+
 	// Prune the warn-once/report-once sets for CSRs that vanished
 	// (approved/denied then garbage-collected, or deleted) — keyed by
 	// the churn-prone csr-xxxxx names, they would grow forever. The
@@ -192,8 +240,232 @@ func (w *csrWatcher) run(ctx context.Context) error {
 	}
 	w.warned.Prune(live)
 	w.reported.Prune(live)
-	log.Info("sweep done", "pending", pending, "approved", approved)
+	log.Info("sweep done", "pending", pending, "approved", approved, "gcDeleted", deleted)
 	return nil
+}
+
+func csrClassifyStatus(csr *certificatesv1.CertificateSigningRequest) string {
+	var hasDenied, hasApproved bool
+	for _, c := range csr.Status.Conditions {
+		if c.Status == corev1.ConditionFalse {
+			continue
+		}
+		switch c.Type {
+		case certificatesv1.CertificateFailed:
+			return csrStatusFailed
+		case certificatesv1.CertificateDenied:
+			hasDenied = true
+		case certificatesv1.CertificateApproved:
+			hasApproved = true
+		}
+	}
+	if hasDenied {
+		return csrStatusDenied
+	}
+	if hasApproved {
+		return csrStatusApproved
+	}
+	return csrStatusPending
+}
+
+func (w *csrWatcher) recordCSRCensusAndVolumeAlerts(
+	ctx context.Context,
+	log logr.Logger,
+	csrs []certificatesv1.CertificateSigningRequest,
+	now time.Time,
+) {
+	type signerStatusKey struct {
+		signer string
+		status string
+	}
+	counts := map[signerStatusKey]int{}
+	pendingByUser := map[string]int{}
+	totalPending := 0
+
+	for i := range csrs {
+		csr := &csrs[i]
+		signer := cmp.Or(strings.TrimSpace(csr.Spec.SignerName), "unknown")
+		status := csrClassifyStatus(csr)
+		counts[signerStatusKey{signer: signer, status: status}]++
+		if status == csrStatusPending {
+			totalPending++
+			user := cmp.Or(strings.TrimSpace(csr.Spec.Username), "unknown")
+			pendingByUser[user]++
+		}
+	}
+
+	w.csrEmitted.Begin()
+	for k, n := range counts {
+		ledgerKey := k.signer + "\x00" + k.status
+		w.csrEmitted.Set(csrTotalGauge, float64(n), ledgerKey, k.signer, k.status)
+	}
+	w.csrEmitted.Prune(csrTotalGauge.DeleteLabelValues)
+
+	em := k8sevents.NewEventEmitter(w.cs, log, &w.eventCooldown, csrEventCooldown, csrMaxEventsSweep, w.queue, now)
+	if totalPending > csrPendingTotalAlertLimit {
+		note := fmt.Sprintf("Cluster has %d pending CertificateSigningRequests across all signers (threshold >%d)",
+			totalPending, csrPendingTotalAlertLimit)
+		log.Info("WARN: "+note, "pendingTotal", totalPending, "threshold", csrPendingTotalAlertLimit)
+		em.Emit(ctx, "csr-volume-total", k8sevents.WarningEvent{
+			Namespace: metav1.NamespaceDefault,
+			Regarding: corev1.ObjectReference{
+				APIVersion: "v1",
+				Kind:       "Namespace",
+				Name:       metav1.NamespaceDefault,
+			},
+			Reason: csrEventReasonVolumeHigh,
+			Note:   note,
+		})
+	}
+
+	var highUsers []string
+	for user, n := range pendingByUser {
+		if n > csrPendingUserAlertLimit {
+			highUsers = append(highUsers, user)
+		}
+	}
+	slices.Sort(highUsers)
+	for _, user := range highUsers {
+		n := pendingByUser[user]
+		note := fmt.Sprintf("CSR requester %q has %d pending CertificateSigningRequests (threshold >%d)",
+			user, n, csrPendingUserAlertLimit)
+		log.Info("WARN: "+note, "username", user, "pending", n, "threshold", csrPendingUserAlertLimit)
+		if !em.Capped() {
+			em.Emit(ctx, "csr-volume-user:"+user, k8sevents.WarningEvent{
+				Namespace: metav1.NamespaceDefault,
+				Regarding: corev1.ObjectReference{
+					APIVersion: "v1",
+					Kind:       "Namespace",
+					Name:       metav1.NamespaceDefault,
+				},
+				Reason: csrEventReasonUserVolHigh,
+				Note:   note,
+			})
+		}
+	}
+}
+
+func (w *csrWatcher) gcSupersededCSRs(
+	ctx context.Context,
+	log logr.Logger,
+	csrs []certificatesv1.CertificateSigningRequest,
+	now time.Time,
+) int {
+	// Group kubelet-serving CSRs (pending or approved) by username so the
+	// newest CSR per node/username is ALWAYS retained.
+	newestByUser := map[string]string{}
+	newestAtByUser := map[string]time.Time{}
+	for i := range csrs {
+		csr := &csrs[i]
+		if csr.DeletionTimestamp != nil || csr.Spec.SignerName != kubeletServingSigner {
+			continue
+		}
+		user := strings.TrimSpace(csr.Spec.Username)
+		if user == "" {
+			continue
+		}
+		status := csrClassifyStatus(csr)
+		if status != csrStatusPending && status != csrStatusApproved {
+			continue
+		}
+		ts := csr.CreationTimestamp.Time
+		curName, seen := newestByUser[user]
+		curTS := newestAtByUser[user]
+		if !seen || ts.After(curTS) || (ts.Equal(curTS) && csr.Name > curName) {
+			newestByUser[user] = csr.Name
+			newestAtByUser[user] = ts
+		}
+	}
+
+	var candidates []*certificatesv1.CertificateSigningRequest
+	for i := range csrs {
+		csr := &csrs[i]
+		if csr.DeletionTimestamp != nil || csr.Spec.SignerName != kubeletServingSigner {
+			continue
+		}
+		if csrDecided(csr) {
+			continue
+		}
+		user := strings.TrimSpace(csr.Spec.Username)
+		if user == "" {
+			continue
+		}
+		if newestByUser[user] == csr.Name {
+			continue // ALWAYS retain newest CSR per node/username
+		}
+		if csr.CreationTimestamp.IsZero() || now.Sub(csr.CreationTimestamp.Time) <= csrGCMinAge {
+			continue
+		}
+		candidates = append(candidates, csr)
+	}
+	if len(candidates) == 0 {
+		return 0
+	}
+
+	// Deterministic oldest-first pruning up to csrMaxGCPerRun.
+	slices.SortFunc(candidates, func(a, b *certificatesv1.CertificateSigningRequest) int {
+		if !a.CreationTimestamp.Time.Equal(b.CreationTimestamp.Time) {
+			if a.CreationTimestamp.Before(&b.CreationTimestamp) {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+
+	proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{
+		Scope:              heal.ScopeAny,
+		Action:             "gc-superseded-csr",
+		SkipBudget:         true,
+		SkipPartitionGuard: true,
+		Verdict:            w.verdict,
+		CS:                 w.cs,
+		Dyn:                w.dyn,
+		Now:                now,
+		Policy:             w.policy,
+	})
+	if unverifiable {
+		metrics.IncError(w.queue)
+		return 0
+	}
+	if !proceed {
+		return 0
+	}
+
+	deleted := 0
+	for _, csr := range candidates {
+		if deleted >= csrMaxGCPerRun {
+			log.Info("SKIP rest: CSR GC cap reached", "cap", csrMaxGCPerRun, "remaining", len(candidates)-deleted)
+			break
+		}
+		uid := csr.UID
+		executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+			CS:     w.cs,
+			Obj:    csr,
+			Action: "gc-superseded-csr",
+			Now:    now,
+			Policy: w.policy,
+		}, func(dctx context.Context) error {
+			return w.cs.CertificatesV1().CertificateSigningRequests().
+				Delete(dctx, csr.Name, kube.UIDDeleteOptions(uid, metav1.DeletePropagationBackground))
+		})
+		if err != nil {
+			if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+				continue
+			}
+			metrics.IncError(w.queue)
+			log.Error(err, "superseded CSR delete failed", "csr", csr.Name, "username", csr.Spec.Username)
+			continue
+		}
+		if !executed {
+			continue
+		}
+		deleted++
+		log.Info("DELETED superseded pending kubelet-serving CSR",
+			"csr", csr.Name, "username", csr.Spec.Username,
+			"age", now.Sub(csr.CreationTimestamp.Time).Round(time.Minute))
+	}
+	return deleted
 }
 
 // validNodeCSR enforces the kubelet-serving binding a conformant
@@ -311,12 +583,5 @@ func (w *csrWatcher) validNodeCSR(ctx context.Context,
 // csrDecided reports whether the CSR already has a terminal
 // Approved/Denied/Failed condition.
 func csrDecided(csr *certificatesv1.CertificateSigningRequest) bool {
-	for _, c := range csr.Status.Conditions {
-		if c.Type == certificatesv1.CertificateApproved ||
-			c.Type == certificatesv1.CertificateDenied ||
-			c.Type == certificatesv1.CertificateFailed {
-			return true
-		}
-	}
-	return false
+	return csrClassifyStatus(csr) != csrStatusPending
 }

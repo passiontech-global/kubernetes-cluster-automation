@@ -84,13 +84,17 @@ type k8sMinorVer struct {
 type k8sVersionSkewAPIGuardCheck struct {
 	targetMinorOverride k8sMinorVer
 
-	skewEmitted      state.GaugeLedger[string]
-	helmEmitted      state.GaugeLedger[string]
-	helmCadence      probefw.HeavyCadence
-	lastHelmFindings []helmRemovedAPIFinding
-	helmGVKCache     map[string][]manifestGVK
-	serverVerAt      time.Time
-	cachedServerVer  k8sMinorVer
+	skewEmitted        state.GaugeLedger[string]
+	helmEmitted        state.GaugeLedger[string]
+	labelEmitted       state.GaugeLedger[string]
+	labelEventCooldown state.CooldownSet
+	helmCadence        probefw.HeavyCadence
+	labelCadence       probefw.HeavyCadence
+	lastHelmFindings   []helmRemovedAPIFinding
+	lastLabelFindings  []deprecatedNodeSelectorFinding
+	helmGVKCache       map[string][]manifestGVK
+	serverVerAt        time.Time
+	cachedServerVer    k8sMinorVer
 }
 
 // NewK8sVersionSkewAPIGuardCheck constructs the k8s-version-skew-api-guard check,
@@ -111,6 +115,10 @@ func NewK8sVersionSkewAPIGuardCheck(d *probefw.Deps) probefw.Check {
 		helmCadence: probefw.HeavyCadence{
 			Interval:   probefw.HeavyScanInterval,
 			StaggerKey: CheckNameK8sVersionSkewAPIGuard,
+		},
+		labelCadence: probefw.HeavyCadence{
+			Interval:   probefw.HeavyScanInterval,
+			StaggerKey: CheckNameK8sVersionSkewAPIGuard + "-labels",
 		},
 	}
 	return probefw.NewManagedCheck(d, probefw.CheckSpec{
@@ -143,7 +151,7 @@ func (c *k8sVersionSkewAPIGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 	skewEM := k8sevents.NewEventEmitter(deps.CS, sc.Log, sc.Check.EventCooldown(), k8sSkewEventCooldown, k8sSkewMaxEventsSweep, checkName, now)
 	helmEM := k8sevents.NewEventEmitter(deps.CS, sc.Log, sc.Check.EventCooldown(), k8sSkewEventCooldown, k8sSkewMaxEventsSweep, checkName, now)
 
-	var skewRep, helmRep probefw.SweepReport
+	var skewRep, helmRep, labelRep probefw.SweepReport
 
 	srvVer, srvErr := c.getServerVersion(deps, now)
 	if srvErr != nil {
@@ -210,8 +218,17 @@ func (c *k8sVersionSkewAPIGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 		}
 	}
 
+	labelFindings, labelErr := c.scanDeprecatedSelectorsDue(ctx, sc)
+	if labelErr != nil {
+		labelRep.CarryLedgerTo(&c.labelEmitted, "deprecated node selector audit failed", &sc.Report, nil)
+		sc.Report.InfraErr(labelErr)
+	} else {
+		c.emitDeprecatedSelectorFindings(ctx, sc, &labelRep, labelFindings)
+	}
+
 	skewRep.Close(&c.skewEmitted, k8sVersionSkewGauge.DeleteLabelValues)
 	helmRep.Close(&c.helmEmitted, helmRemovedAPIGauge.DeleteLabelValues)
+	labelRep.Close(&c.labelEmitted, deprecatedNodeSelectorGauge.DeleteLabelValues)
 	return sc.Finish()
 }
 
