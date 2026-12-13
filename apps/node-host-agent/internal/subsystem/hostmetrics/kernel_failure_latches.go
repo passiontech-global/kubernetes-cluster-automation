@@ -134,5 +134,6 @@ func (c *Collector) kernelFailDeps() kernelfail.Deps {
 		KernelOSReleaseFile:        c.cfg.KernelOSReleaseFile,
 		KernelReleaseFn:            c.cfg.KernelReleaseFn,
 		KernelModuleAllowlist:      c.cfg.KernelModuleAllowlist,
+		MaxMapCountFloor:           c.cfg.MaxMapCountFloor,
 	}
 }

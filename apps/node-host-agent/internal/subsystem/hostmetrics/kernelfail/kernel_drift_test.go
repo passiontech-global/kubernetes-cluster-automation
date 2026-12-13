@@ -3,8 +3,12 @@ package kernelfail
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,7 +18,10 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/escalate"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 func seedTHP(t *testing.T, hostRoot, enabled, defrag string) {
@@ -575,4 +582,169 @@ func TestConntrackHashsizeDriftedExact(t *testing.T) {
 	if !found {
 		t.Fatalf("collectKernelDrift missed fractional conntrack hashsize drift 262144/32000=8.192: %+v", drifts)
 	}
+}
+
+func TestKernelDriftIPv4IPv6ForwardingAndMaxMapCountRaiseOnly(t *testing.T) {
+	t.Run("heals_ipv4_ipv6_forwarding_and_raises_max_map_count_floor", func(t *testing.T) {
+		f := kfixture(t)
+		f.r.deps.KernelDriftHeal = true
+		f.r.deps.MaxMapCountFloor = 262144
+
+		testutil.WriteFile(t, filepath.Join(f.deps.ProcRoot, "sys", "net", "ipv4", "ip_forward"), "0\n")
+		testutil.WriteFile(t, filepath.Join(f.deps.ProcRoot, "sys", "net", "ipv6", "conf", "all", "disable_ipv6"), "0\n")
+		testutil.WriteFile(t, filepath.Join(f.deps.ProcRoot, "sys", "net", "ipv6", "conf", "all", "forwarding"), "0\n")
+		testutil.WriteFile(t, filepath.Join(f.deps.ProcRoot, "sys", "vm", "max_map_count"), "65530\n")
+
+		var calls [][]string
+		f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
+			calls = append(calls, slices.Clone(argv))
+			if len(argv) >= 6 && argv[0] == "sh" && argv[1] == "-c" {
+				switch argv[5] {
+				case "/proc/sys/net/ipv4/ip_forward":
+					testutil.WriteFile(t, filepath.Join(f.deps.ProcRoot, "sys", "net", "ipv4", "ip_forward"), argv[4]+"\n")
+				case "/proc/sys/net/ipv6/conf/all/forwarding":
+					testutil.WriteFile(t, filepath.Join(f.deps.ProcRoot, "sys", "net", "ipv6", "conf", "all", "forwarding"), argv[4]+"\n")
+				case "/proc/sys/vm/max_map_count":
+					testutil.WriteFile(t, filepath.Join(f.deps.ProcRoot, "sys", "vm", "max_map_count"), argv[4]+"\n")
+				}
+			}
+			return "", nil
+		}
+
+		f.r.updateKernelDrift(context.Background())
+
+		if len(calls) != 3 {
+			t.Fatalf("RunHostCmd calls=%d (%v), want 3", len(calls), calls)
+		}
+		if got := strings.TrimSpace(testutil.ReadFile(t, filepath.Join(f.deps.ProcRoot, "sys", "net", "ipv4", "ip_forward"))); got != "1" {
+			t.Fatalf("ip_forward=%q want 1", got)
+		}
+		if got := strings.TrimSpace(testutil.ReadFile(t, filepath.Join(f.deps.ProcRoot, "sys", "net", "ipv6", "conf", "all", "forwarding"))); got != "1" {
+			t.Fatalf("ipv6 forwarding=%q want 1", got)
+		}
+		if got := strings.TrimSpace(testutil.ReadFile(t, filepath.Join(f.deps.ProcRoot, "sys", "vm", "max_map_count"))); got != "262144" {
+			t.Fatalf("max_map_count=%q want 262144", got)
+		}
+		if f.r.deps.Store.Exists(latchdefs.LatchHostKernelDrift) {
+			t.Fatal("transient heal on tick 1 must not raise HostKernelDrift")
+		}
+		// Tick 2 converges -> streak resets to 0.
+		calls = nil
+		f.r.updateKernelDrift(context.Background())
+		if len(calls) != 0 || f.r.kernelDriftStreak != 0 {
+			t.Fatalf("tick 2 calls=%v streak=%d want 0/0", calls, f.r.kernelDriftStreak)
+		}
+	})
+
+	t.Run("skips_ipv6_when_disabled_or_absent_and_never_lowers_max_map_count", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			disableIPv6 string // empty = absent
+			maxMapCount string
+		}{
+			{name: "ipv6_disabled_and_higher_max_map", disableIPv6: "1\n", maxMapCount: "524288\n"},
+			{name: "ipv6_absent_and_higher_max_map", disableIPv6: "", maxMapCount: "1048576\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := kfixture(t)
+				f.r.deps.KernelDriftHeal = true
+				f.r.deps.MaxMapCountFloor = 262144
+				testutil.WriteFile(t, filepath.Join(f.deps.ProcRoot, "sys", "net", "ipv4", "ip_forward"), "1\n")
+				testutil.WriteFile(t, filepath.Join(f.deps.ProcRoot, "sys", "net", "ipv6", "conf", "all", "forwarding"), "0\n")
+				if tc.disableIPv6 != "" {
+					testutil.WriteFile(t, filepath.Join(f.deps.ProcRoot, "sys", "net", "ipv6", "conf", "all", "disable_ipv6"), tc.disableIPv6)
+				}
+				testutil.WriteFile(t, filepath.Join(f.deps.ProcRoot, "sys", "vm", "max_map_count"), tc.maxMapCount)
+
+				f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
+					t.Fatalf("unexpected heal call (must skip disabled IPv6 & never lower max_map_count): %v", argv)
+					return "", nil
+				}
+
+				f.r.updateKernelDrift(context.Background())
+				f.r.updateKernelDrift(context.Background())
+				if f.r.kernelDriftStreak != 0 || f.r.deps.Store.Exists(latchdefs.LatchHostKernelDrift) {
+					t.Fatalf("unexpected drift streak=%d latch=%v", f.r.kernelDriftStreak, f.r.deps.Store.Exists(latchdefs.LatchHostKernelDrift))
+				}
+				gotMap := strings.TrimSpace(testutil.ReadFile(t, filepath.Join(f.deps.ProcRoot, "sys", "vm", "max_map_count")))
+				if gotMap != strings.TrimSpace(tc.maxMapCount) {
+					t.Fatalf("max_map_count=%q lowered from %q", gotMap, strings.TrimSpace(tc.maxMapCount))
+				}
+			})
+		}
+	})
+
+	t.Run("respects_maintenance_hold_and_escalates_on_recurring_drift", func(t *testing.T) {
+		var mu sync.Mutex
+		var escalated []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			var p escalate.SelfHealPayload
+			if err := json.Unmarshal(body, &p); err == nil {
+				mu.Lock()
+				escalated = append(escalated, p.GuardrailReason)
+				mu.Unlock()
+			}
+			w.WriteHeader(http.StatusAccepted)
+		}))
+		defer srv.Close()
+
+		f := kfixture(t)
+		now := time.Unix(1760000000, 0)
+		f.deps.Clock.Set(func() time.Time { return now })
+		f.r.deps.KernelDriftHeal = true
+		f.r.deps.NodeName = "worker-1"
+		esc := escalate.New(escalate.Config{WebhookURL: srv.URL, NodeName: "worker-1"})
+		f.r.deps.Escalate = esc
+
+		held := true
+		f.r.deps.Coord = &nodecoord.Coord{
+			Now: func() time.Time { return now },
+			GetAnnos: func(context.Context) (map[string]string, error) {
+				if held {
+					return map[string]string{nodecond.KuredLockAnno: `{"nodeID":"worker-1"}`}, nil
+				}
+				return map[string]string{}, nil
+			},
+		}
+
+		testutil.WriteFile(t, filepath.Join(f.deps.ProcRoot, "sys", "net", "ipv4", "ip_forward"), "0\n")
+		var healCalls int
+		f.r.deps.RunHostCmd = func(_ context.Context, _ ...string) (string, error) {
+			healCalls++
+			// External daemon keeps reverting ip_forward back to 0!
+			return "", nil
+		}
+
+		// Tick 1 under maintenance hold: NO sysctl heal, NO budget burn.
+		f.r.updateKernelDrift(context.Background())
+		if healCalls != 0 {
+			t.Fatalf("healCalls=%d under maintenance hold, want 0", healCalls)
+		}
+		if _, err := os.Stat(f.r.statePath(kernelDriftHealBudgetFile)); !os.IsNotExist(err) {
+			t.Fatal("maintenance hold burned heal budget")
+		}
+
+		// Tick 2: lift maintenance hold -> heals once, streak=2 latches HostKernelDrift + escalates.
+		held = false
+		now = now.Add(nodecoord.CacheTTL + time.Minute)
+		f.r.updateKernelDrift(context.Background())
+		esc.Close()
+
+		if healCalls != 1 {
+			t.Fatalf("healCalls=%d after hold lifted, want 1", healCalls)
+		}
+		if !f.r.deps.Store.Exists(latchdefs.LatchHostKernelDrift) {
+			t.Fatal("expected LatchHostKernelDrift after 2 consecutive drift cycles")
+		}
+		logStr := testutil.ReadFile(t, f.log)
+		if !strings.Contains(logStr, "ipv4_ip_forward.ip_forward=0!=1") {
+			t.Fatalf("STATE-ENTER missing ip_forward evidence:\n%s", logStr)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(escalated) != 1 || escalated[0] != latchdefs.LatchHostKernelDrift {
+			t.Fatalf("escalated=%v want [%s]", escalated, latchdefs.LatchHostKernelDrift)
+		}
+	})
 }

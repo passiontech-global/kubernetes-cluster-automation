@@ -774,6 +774,7 @@ func TestEtcdGuardSnapshotFallbackRejectsNonPremaint(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.H.State.RateSpend(cdeps.FileRateEtcdPreMaintSnap)
+	e.H.State.RateSpend(cdeps.FileRateEtcdBackupVerify)
 	g := &etcdGuardFake{
 		status: etcdStatusJSON(cdeps.DefaultEtcdDBSizeLimit+1, 1<<30),
 	}

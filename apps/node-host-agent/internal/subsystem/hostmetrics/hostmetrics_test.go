@@ -246,8 +246,9 @@ func TestDescribe(t *testing.T) {
 	// + 1 P0-4 front-proxy CA fingerprint desc.
 	// + 1 P1-5 isolated CSI PVC readonly desc.
 	// + 1 P2-1 XFS free-space fragmentation ratio desc.
-	if got := len(ch); got != 99 {
-		t.Fatalf("Describe emitted %d descs want 99", got)
+	// + 1 W17-P2-9 system daemon CPU ratio desc.
+	if got := len(ch); got != 100 {
+		t.Fatalf("Describe emitted %d descs want 100", got)
 	}
 }
 

@@ -24,6 +24,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strings"
 
 	"sigs.k8s.io/yaml"
 
@@ -221,4 +222,31 @@ func ReadConfigBounded(path string, maxBytes int64) ([]byte, error) {
 // symlink component escapes hostRoot.
 func ConfinedHostPath(hostRoot, path string) (string, error) {
 	return procfs.ConfinedHostPath(hostRoot, path)
+}
+
+// ExtractExternalAddress returns spec.api.externalAddress from a parsed
+// k0s.yaml map, trimmed of whitespace ("" when absent or non-string).
+func ExtractExternalAddress(parsed map[string]any) string {
+	spec, _ := parsed["spec"].(map[string]any)
+	api, _ := spec["api"].(map[string]any)
+	ext, _ := api["externalAddress"].(string)
+	return strings.TrimSpace(ext)
+}
+
+// ReadExternalAddress reads and parses a k0s.yaml file (confined to hostRoot
+// and bounded by MaxConfigBytes) and returns spec.api.externalAddress.
+func ReadExternalAddress(hostRoot, path string) (string, error) {
+	resolved, err := ConfinedHostPath(hostRoot, path)
+	if err != nil {
+		return "", err
+	}
+	data, err := ReadConfigBounded(resolved, MaxConfigBytes)
+	if err != nil {
+		return "", err
+	}
+	var parsed map[string]any
+	if err := yaml.Unmarshal(data, &parsed); err != nil {
+		return "", err
+	}
+	return ExtractExternalAddress(parsed), nil
 }

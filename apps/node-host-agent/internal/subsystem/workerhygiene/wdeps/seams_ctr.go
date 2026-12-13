@@ -6,6 +6,7 @@ package wdeps
 import (
 	"context"
 	"errors"
+	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -58,6 +59,20 @@ func (s *Ctr) grpcClient() *CtrClient {
 		return nil
 	}
 	return s.Client
+}
+
+// Available reports whether containerd is queryable without hitting a
+// missing socket dial warning (either via an existing gRPC socket or an
+// explicitly stubbed ExecOut test seam).
+func (s *Ctr) Available() bool {
+	if c := s.grpcClient(); c != nil {
+		if c.socket == "" {
+			return false
+		}
+		_, err := os.Stat(c.socket)
+		return err == nil
+	}
+	return s.ExecOut != nil
 }
 
 func (s *Ctr) shouldFallback(err error) bool {

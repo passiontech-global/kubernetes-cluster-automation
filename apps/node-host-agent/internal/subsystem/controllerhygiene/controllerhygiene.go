@@ -289,6 +289,22 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		Name: "node_host_agent_apiserver_audit_rotation_unbounded",
 		Help: "1 when kube-apiserver configures --audit-log-path without bounded --audit-log-maxsize and --audit-log-maxbackup.",
 	})
+	d.KonnTLSSANMismatch = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_controllerhygiene_konnectivity_tls_san_mismatch",
+		Help: "1 when the live :8132 konnectivity-server leaf cert SANs omit configured spec.api.externalAddress, 0 when matching (observe-only).",
+	})
+	d.KonnTLSCertDaysRemaining = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_controllerhygiene_konnectivity_tls_cert_days_remaining",
+		Help: "Days until the live :8132 konnectivity-server leaf certificate NotAfter (negative when expired).",
+	})
+	d.EtcdBackupAgeSeconds = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_agent_etcd_backup_age_seconds",
+		Help: "Age in seconds of the newest scheduled embedded-etcd backup snapshot.",
+	})
+	d.EtcdBackupValid = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_agent_etcd_backup_valid",
+		Help: "1 when the latest scheduled embedded-etcd backup snapshot is <26h old, non-empty, passes off-node marker (if configured), and passes etcdctl snapshot status --write-out=json.",
+	})
 
 	h := &Hygiene{Deps: d}
 	if err := subframe.RegisterAll(reg,
@@ -297,7 +313,9 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		d.EtcdDBSize, d.EtcdDBUse, d.EtcdNospace,
 		d.EtcdCorrupt, d.EtcdWALFsyncP99, d.EtcdIsLearner,
 		d.TerminatedWatchers, d.EtcdSnapAge, d.KonnReadyBackends,
-		d.CCMLeaseLoss, d.AuditBlockingMode, d.AuditRotationUnbounded); err != nil {
+		d.CCMLeaseLoss, d.AuditBlockingMode, d.AuditRotationUnbounded,
+		d.KonnTLSSANMismatch, d.KonnTLSCertDaysRemaining,
+		d.EtcdBackupAgeSeconds, d.EtcdBackupValid); err != nil {
 		return nil, fmt.Errorf("register controllerhygiene metrics: %w", err)
 	}
 	if err := subframe.RegisterIfAbsent(reg, hoststate.NewHAProxyDrainCollector(d.DrainLedger)); err != nil {

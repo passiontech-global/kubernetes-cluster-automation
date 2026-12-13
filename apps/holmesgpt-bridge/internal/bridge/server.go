@@ -155,6 +155,9 @@ func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source st
 
 	var (
 		job           Job
+		amFresh       []map[string]any
+		amOmitted     int
+		stormAlerts   []stormAlert
 		reservedKeys  []string
 		reservedAt    time.Time
 		immediateCrit *SelfHealPayload
@@ -162,11 +165,11 @@ func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source st
 	)
 	switch source {
 	case "alertmanager":
-		job, reservedKeys, reservedAt, ok = b.prepareAlertmanagerJob(w, trimmed)
+		amFresh, amOmitted, stormAlerts, reservedKeys, reservedAt, ok = b.prepareAlertmanagerJob(w, trimmed)
 	case "flux":
-		job, reservedKeys, reservedAt, ok = b.prepareFluxJob(w, trimmed)
+		job, stormAlerts, reservedKeys, reservedAt, ok = b.prepareFluxJob(w, trimmed)
 	case "selfheal":
-		job, reservedKeys, reservedAt, immediateCrit, ok = b.prepareSelfHealJob(w, trimmed)
+		job, stormAlerts, reservedKeys, reservedAt, immediateCrit, ok = b.prepareSelfHealJob(w, trimmed)
 	default:
 		b.incWebhook(source, "invalid")
 		writeJSONStatus(w, http.StatusNotFound, `{"error":"unknown webhook source"}`+"\n")
@@ -176,14 +179,36 @@ func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source st
 		return
 	}
 
-	select {
-	case b.queue <- job:
+	buffered, flushed := b.recordStormOrPass(stormAlerts)
+	for _, batch := range flushed {
+		b.enqueueStormBatch(batch.alerts, batch.trigger, false)
+	}
+	if buffered {
+		if immediateCrit != nil {
+			b.maybeSendSelfHealCriticalAlertAsync(*immediateCrit)
+		}
+		b.incWebhook(source, "storm_buffered")
+		writeJSONStatus(w, http.StatusAccepted, `{"status":"storm_buffered"}`+"\n")
+		return
+	}
+
+	if source == "alertmanager" {
+		if len(amFresh) > maxAlertmanagerBatchAlerts {
+			b.rollbackDedup(reservedKeys[maxAlertmanagerBatchAlerts:], reservedAt)
+			amOmitted += len(amFresh) - maxAlertmanagerBatchAlerts
+			amFresh = amFresh[:maxAlertmanagerBatchAlerts]
+			reservedKeys = reservedKeys[:maxAlertmanagerBatchAlerts]
+		}
+		job = b.buildAlertmanagerNormalJob(amFresh, amOmitted, reservedKeys, reservedAt)
+	}
+
+	if b.enqueueJob(job) {
 		if immediateCrit != nil {
 			b.maybeSendSelfHealCriticalAlertAsync(*immediateCrit)
 		}
 		b.incWebhook(source, "queued")
 		writeJSONStatus(w, http.StatusAccepted, `{"status":"queued"}`+"\n")
-	default:
+	} else {
 		if immediateCrit != nil {
 			b.maybeSendSelfHealCriticalAlertAsync(*immediateCrit)
 		}
@@ -203,23 +228,7 @@ func (b *Bridge) decodeWebhookMap(w http.ResponseWriter, source string, raw []by
 	return payload, true
 }
 
-func (b *Bridge) prepareAlertmanagerJob(w http.ResponseWriter, raw []byte) (Job, []string, time.Time, bool) {
-	payload, ok := b.decodeWebhookMap(w, "alertmanager", raw)
-	if !ok {
-		return Job{}, nil, time.Time{}, false
-	}
-	kept := sortAlertsBySeverityDesc(FilterAlertmanagerPayload(payload, b.cfg.IgnoredAlertnames, b.cfg.MinSeverity))
-	if len(kept) == 0 {
-		b.incWebhook("alertmanager", "filtered")
-		writeJSONStatus(w, http.StatusAccepted, `{"status":"filtered"}`+"\n")
-		return Job{}, nil, time.Time{}, false
-	}
-	fresh, omitted, reservedKeys, reservedAt := b.reserveAlertmanagerAlerts(kept, maxAlertmanagerBatchAlerts)
-	if len(fresh) == 0 {
-		b.incWebhook("alertmanager", "deduplicated")
-		writeJSONStatus(w, http.StatusAccepted, `{"status":"deduplicated"}`+"\n")
-		return Job{}, nil, time.Time{}, false
-	}
+func (b *Bridge) buildAlertmanagerNormalJob(fresh []map[string]any, omitted int, reservedKeys []string, reservedAt time.Time) Job {
 	nameSet := map[string]bool{}
 	for _, a := range fresh {
 		labels, _ := a["labels"].(map[string]any)
@@ -230,58 +239,105 @@ func (b *Bridge) prepareAlertmanagerJob(w http.ResponseWriter, raw []byte) (Job,
 		names = append(names, n)
 	}
 	sort.Strings(names)
+	prio := priorityNormal
+	if isHighPriorityAlertmanager(fresh) {
+		prio = priorityHigh
+	}
 	return Job{
 		Source:          "alertmanager",
 		Title:           RedactSensitiveText("Alert: " + strings.Join(names, ", ")),
 		Prompt:          buildAlertmanagerPromptWithOmitted(fresh, b.cfg.ClusterName, omitted),
 		Severity:        highestAlertSeverity(fresh),
 		FallbackSummary: buildAlertmanagerFallbackSummaryWithOmitted(fresh, omitted),
+		Priority:        prio,
 		DedupKeys:       reservedKeys,
 		ReservedAt:      reservedAt,
-	}, reservedKeys, reservedAt, true
+	}
 }
 
-func (b *Bridge) prepareFluxJob(w http.ResponseWriter, raw []byte) (Job, []string, time.Time, bool) {
+func (b *Bridge) prepareAlertmanagerJob(w http.ResponseWriter, raw []byte) ([]map[string]any, int, []stormAlert, []string, time.Time, bool) {
+	payload, ok := b.decodeWebhookMap(w, "alertmanager", raw)
+	if !ok {
+		return nil, 0, nil, nil, time.Time{}, false
+	}
+	kept := sortAlertsBySeverityDesc(FilterAlertmanagerPayload(payload, b.cfg.IgnoredAlertnames, b.cfg.MinSeverity))
+	if len(kept) == 0 {
+		b.incWebhook("alertmanager", "filtered")
+		writeJSONStatus(w, http.StatusAccepted, `{"status":"filtered"}`+"\n")
+		return nil, 0, nil, nil, time.Time{}, false
+	}
+	now := b.now()
+	keys := make([]string, len(kept))
+	for i, a := range kept {
+		keys[i] = AlertmanagerDedupKey(a)
+	}
+	freshCount := b.dedup.countFreshDistinct(keys, now)
+	if freshCount == 0 {
+		b.incWebhook("alertmanager", "deduplicated")
+		writeJSONStatus(w, http.StatusAccepted, `{"status":"deduplicated"}`+"\n")
+		return nil, 0, nil, nil, time.Time{}, false
+	}
+	limit := maxAlertmanagerBatchAlerts
+	if b.wouldEnterOrInStorm(freshCount, now) {
+		limit = 0
+	}
+	fresh, omitted, reservedKeys, reservedAt := b.reserveAlertmanagerAlerts(kept, limit)
+	if len(fresh) == 0 {
+		b.incWebhook("alertmanager", "deduplicated")
+		writeJSONStatus(w, http.StatusAccepted, `{"status":"deduplicated"}`+"\n")
+		return nil, 0, nil, nil, time.Time{}, false
+	}
+	stormAlerts := stormAlertsFromAlertmanager(fresh, reservedKeys, reservedAt, now)
+	return fresh, omitted, stormAlerts, reservedKeys, reservedAt, true
+}
+
+func (b *Bridge) prepareFluxJob(w http.ResponseWriter, raw []byte) (Job, []stormAlert, []string, time.Time, bool) {
 	payload, ok := b.decodeWebhookMap(w, "flux", raw)
 	if !ok {
-		return Job{}, nil, time.Time{}, false
+		return Job{}, nil, nil, time.Time{}, false
 	}
 	if !FilterFluxPayload(payload, b.cfg.MinSeverity) {
 		b.incWebhook("flux", "filtered")
 		writeJSONStatus(w, http.StatusAccepted, `{"status":"filtered"}`+"\n")
-		return Job{}, nil, time.Time{}, false
+		return Job{}, nil, nil, time.Time{}, false
 	}
 	k := FluxDedupKey(payload)
 	reserved, reservedAt := b.reserveDedupKey(k)
 	if !reserved {
 		b.incWebhook("flux", "deduplicated")
 		writeJSONStatus(w, http.StatusAccepted, `{"status":"deduplicated"}`+"\n")
-		return Job{}, nil, time.Time{}, false
+		return Job{}, nil, nil, time.Time{}, false
 	}
 	reservedKeys := []string{k}
 	involved, _ := payload["involvedObject"].(map[string]any)
+	prio := priorityNormal
+	if isHighPriorityFlux(payload) {
+		prio = priorityHigh
+	}
+	sa := stormAlertFromFlux(payload, k, reservedAt, b.now())
 	return Job{
 		Source:          "flux",
 		Title:           RedactSensitiveText(fmt.Sprintf("Flux %s/%s/%s", strOr(involved["kind"], "?"), strOr(involved["namespace"], "-"), strOr(involved["name"], "?"))),
 		Prompt:          BuildFluxPrompt(payload, b.cfg.ClusterName),
 		Severity:        strings.ToLower(strings.TrimSpace(strOr(payload["severity"], "error"))),
 		FallbackSummary: BuildFluxFallbackSummary(payload),
+		Priority:        prio,
 		DedupKeys:       reservedKeys,
 		ReservedAt:      reservedAt,
-	}, reservedKeys, reservedAt, true
+	}, []stormAlert{sa}, reservedKeys, reservedAt, true
 }
 
-func (b *Bridge) prepareSelfHealJob(w http.ResponseWriter, raw []byte) (Job, []string, time.Time, *SelfHealPayload, bool) {
+func (b *Bridge) prepareSelfHealJob(w http.ResponseWriter, raw []byte) (Job, []stormAlert, []string, time.Time, *SelfHealPayload, bool) {
 	var sh SelfHealPayload
 	if err := json.Unmarshal(raw, &sh); err != nil {
 		b.incWebhook("selfheal", "invalid")
 		writeJSONStatus(w, http.StatusBadRequest, `{"error":"invalid selfheal JSON payload"}`+"\n")
-		return Job{}, nil, time.Time{}, nil, false
+		return Job{}, nil, nil, time.Time{}, nil, false
 	}
 	if err := validateSelfHealPayload(sh); err != nil {
 		b.incWebhook("selfheal", "invalid")
 		writeJSONStatus(w, http.StatusBadRequest, fmt.Sprintf(`{"error":%q}`+"\n", err.Error()))
-		return Job{}, nil, time.Time{}, nil, false
+		return Job{}, nil, nil, time.Time{}, nil, false
 	}
 	// Clamp and redact optional forensic snippets immediately upon ingest so
 	// unredacted secrets are never retained in queued jobs or fast-path alerts.
@@ -291,14 +347,14 @@ func (b *Bridge) prepareSelfHealJob(w http.ResponseWriter, raw []byte) (Job, []s
 	if !FilterSelfHealPayload(sh, b.cfg.MinSeverity) {
 		b.incWebhook("selfheal", "filtered")
 		writeJSONStatus(w, http.StatusAccepted, `{"status":"filtered"}`+"\n")
-		return Job{}, nil, time.Time{}, nil, false
+		return Job{}, nil, nil, time.Time{}, nil, false
 	}
 	k := SelfHealDedupKey(sh)
 	reserved, reservedAt := b.reserveDedupKey(k)
 	if !reserved {
 		b.incWebhook("selfheal", "deduplicated")
 		writeJSONStatus(w, http.StatusAccepted, `{"status":"deduplicated"}`+"\n")
-		return Job{}, nil, time.Time{}, nil, false
+		return Job{}, nil, nil, time.Time{}, nil, false
 	}
 	reservedKeys := []string{k}
 	var immediateCrit *SelfHealPayload
@@ -306,15 +362,21 @@ func (b *Bridge) prepareSelfHealJob(w http.ResponseWriter, raw []byte) (Job, []s
 		cp := sh
 		immediateCrit = &cp
 	}
+	prio := priorityNormal
+	if isHighPrioritySelfHeal(sh) {
+		prio = priorityHigh
+	}
+	sa := stormAlertFromSelfHeal(sh, k, reservedAt, b.now())
 	return Job{
 		Source:          "selfheal",
 		Title:           BuildSelfHealTitle(sh),
 		Prompt:          BuildSelfHealPrompt(sh, b.cfg.ClusterName),
 		Severity:        normalizedSelfHealSeverity(sh.Severity),
 		FallbackSummary: BuildSelfHealFallbackSummary(sh),
+		Priority:        prio,
 		DedupKeys:       reservedKeys,
 		ReservedAt:      reservedAt,
-	}, reservedKeys, reservedAt, immediateCrit, true
+	}, []stormAlert{sa}, reservedKeys, reservedAt, immediateCrit, true
 }
 
 func (b *Bridge) maybeSendSelfHealCriticalAlertAsync(p SelfHealPayload) {
@@ -408,7 +470,7 @@ func (b *Bridge) waitFastPath(budget time.Duration) {
 }
 
 func (b *Bridge) drainQueue(parentCtx context.Context, first *Job) {
-	if first == nil && len(b.queue) == 0 {
+	if first == nil && b.queueDepth() == 0 {
 		return
 	}
 	budget := b.shutdownDrainBudget
@@ -424,14 +486,11 @@ func (b *Bridge) drainQueue(parentCtx context.Context, first *Job) {
 		if drainCtx.Err() != nil {
 			return
 		}
-		select {
-		case <-drainCtx.Done():
-			return
-		case job := <-b.queue:
-			b.ProcessJob(drainCtx, job)
-		default:
+		job, ok := b.tryDequeueJob()
+		if !ok {
 			return
 		}
+		b.ProcessJob(drainCtx, job)
 	}
 }
 
@@ -465,7 +524,7 @@ func withShutdownGrace(parent context.Context, budget time.Duration) (context.Co
 }
 
 // StartWorker runs the background investigation worker until ctx is cancelled,
-// draining remaining queued items briefly on shutdown.
+// flushing any active storm buffer and draining remaining queued items briefly on shutdown.
 func (b *Bridge) StartWorker(ctx context.Context) <-chan struct{} {
 	done := make(chan struct{})
 	b.workerAlive.Store(true)
@@ -476,17 +535,14 @@ func (b *Bridge) StartWorker(ctx context.Context) <-chan struct{} {
 		}()
 		for {
 			if ctx.Err() != nil {
+				b.flushStormOnShutdown()
 				b.drainQueue(ctx, nil)
 				b.waitFastPath(b.shutdownDrainBudget)
 				return
 			}
-			select {
-			case <-ctx.Done():
-				b.drainQueue(ctx, nil)
-				b.waitFastPath(b.shutdownDrainBudget)
-				return
-			case job := <-b.queue:
+			if job, ok := b.tryDequeueJob(); ok {
 				if ctx.Err() != nil {
+					b.flushStormOnShutdown()
 					b.drainQueue(ctx, &job)
 					b.waitFastPath(b.shutdownDrainBudget)
 					return
@@ -494,6 +550,15 @@ func (b *Bridge) StartWorker(ctx context.Context) <-chan struct{} {
 				jobCtx, jobCancel := withShutdownGrace(ctx, b.shutdownDrainBudget)
 				b.ProcessJob(jobCtx, job)
 				jobCancel()
+				continue
+			}
+			select {
+			case <-ctx.Done():
+				b.flushStormOnShutdown()
+				b.drainQueue(ctx, nil)
+				b.waitFastPath(b.shutdownDrainBudget)
+				return
+			case <-b.queue.Notify():
 			}
 		}
 	}()

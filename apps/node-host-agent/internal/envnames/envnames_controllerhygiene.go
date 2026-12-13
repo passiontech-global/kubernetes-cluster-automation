@@ -64,4 +64,7 @@ const (
 	// W17-P0-3 opt-in Lease-serialized k0scontroller recovery when
 	// KineSequenceHoleBurnStorm coincides with ApiserverWatchCacheWedged (default false).
 	EnvKineSeqHoleRecoverEnabled = "NODE_HOST_AGENT_KINE_SEQHOLE_RECOVER_ENABLED"
+	// W17-P2-8 embedded-etcd scheduled backup freshness & off-node marker verification.
+	EnvEtcdBackupMaxAge        = "NODE_HOST_AGENT_ETCD_BACKUP_MAX_AGE"
+	EnvEtcdBackupOffNodeMarker = "NODE_HOST_AGENT_ETCD_BACKUP_OFFNODE_MARKER"
 )

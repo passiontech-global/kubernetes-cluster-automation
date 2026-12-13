@@ -11,19 +11,25 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	certificatesv1 "k8s.io/api/certificates/v1"
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -615,7 +621,9 @@ func TestCSRWatcherECDSAAndHardeningH29M34R14(t *testing.T) {
 		var fieldSel string
 		cs := fake.NewSimpleClientset(c, node)
 		cs.PrependReactor("list", "certificatesigningrequests", func(a clienttesting.Action) (bool, runtime.Object, error) {
-			fieldSel = a.(clienttesting.ListAction).GetListRestrictions().Fields.String()
+			if la, ok := a.(clienttesting.ListAction); ok && la.GetListRestrictions().Fields != nil {
+				fieldSel = la.GetListRestrictions().Fields.String()
+			}
 			return false, nil, nil
 		})
 		w := newCSRWatcher(cs, true)
@@ -625,8 +633,9 @@ func TestCSRWatcherECDSAAndHardeningH29M34R14(t *testing.T) {
 		if ok, _ := csrApproved(t, cs, "csr-ecdsa"); !ok {
 			t.Fatal("ECDSA 2-usage kubelet-serving CSR was not approved")
 		}
-		if fieldSel != "spec.signerName="+kubeletServingSigner {
-			t.Fatalf("expected FieldSelector on signerName, got %q", fieldSel)
+		// Census requires listing across all signers (no signer FieldSelector).
+		if fieldSel != "" {
+			t.Fatalf("expected unfiltered all-signer CSR list for census, got %q", fieldSel)
 		}
 	})
 
@@ -654,3 +663,293 @@ func TestCSRWatcherECDSAAndHardeningH29M34R14(t *testing.T) {
 		}
 	})
 }
+
+func TestCSRWatcherCensusAndVolumeAlerts(t *testing.T) {
+	csrTotalGauge.Reset()
+	t.Cleanup(csrTotalGauge.Reset)
+
+	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	cApproved := csr("csr-approved", kubeletServingSigner, "system:node:n1", 30*time.Minute, true)
+	cDenied := csr("csr-denied", kubeletServingSigner, "system:node:n2", 30*time.Minute, false)
+	cDenied.Status.Conditions = []certificatesv1.CertificateSigningRequestCondition{{
+		Type:   certificatesv1.CertificateDenied,
+		Status: corev1.ConditionTrue,
+	}}
+	cFailed := csr("csr-failed", "example.com/custom-signer", "alice", 30*time.Minute, false)
+	cFailed.Status.Conditions = []certificatesv1.CertificateSigningRequestCondition{{
+		Type:   certificatesv1.CertificateFailed,
+		Status: corev1.ConditionTrue,
+	}}
+	// Approved followed by Failed must classify as failed (Failed > Denied > Approved).
+	cApprovedThenFailed := csr("csr-approved-failed", "example.com/custom-signer", "alice", 30*time.Minute, true)
+	cApprovedThenFailed.Status.Conditions = append(cApprovedThenFailed.Status.Conditions,
+		certificatesv1.CertificateSigningRequestCondition{
+			Type:   certificatesv1.CertificateFailed,
+			Status: corev1.ConditionTrue,
+		})
+	cPendingOther := csr("csr-client-pending", "kubernetes.io/kube-apiserver-client", "bob", 30*time.Minute, false)
+
+	objs := []runtime.Object{cApproved, cDenied, cFailed, cApprovedThenFailed, cPendingOther}
+	// 21 pending CSRs for one username triggers CSRUsernameVolumeHigh (>20).
+	for i := range 21 {
+		c := csr(fmt.Sprintf("csr-spam-%02d", i), "kubernetes.io/kube-apiserver-client", "system:serviceaccount:apps:spammer", 20*time.Minute, false)
+		c.CreationTimestamp = metav1.NewTime(base.Add(-20 * time.Minute))
+		objs = append(objs, c)
+	}
+	// Additional pending CSRs across distinct users to exceed >200 total pending (1 + 21 + 180 = 202).
+	for i := range 180 {
+		c := csr(fmt.Sprintf("csr-bulk-%03d", i), "kubernetes.io/kube-apiserver-client", fmt.Sprintf("user-%03d", i), 20*time.Minute, false)
+		c.CreationTimestamp = metav1.NewTime(base.Add(-20 * time.Minute))
+		objs = append(objs, c)
+	}
+
+	cs := fake.NewSimpleClientset(objs...)
+	w := &csrWatcher{
+		cs:    cs,
+		queue: "csr-watcher",
+		now:   shared.NewClock(func() time.Time { return base }),
+	}
+
+	if err := w.run(ctx); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+
+	if got := promtestutil.ToFloat64(csrTotalGauge.WithLabelValues(kubeletServingSigner, csrStatusApproved)); got != 1 {
+		t.Fatalf("kubelet-serving approved = %v, want 1", got)
+	}
+	if got := promtestutil.ToFloat64(csrTotalGauge.WithLabelValues(kubeletServingSigner, csrStatusDenied)); got != 1 {
+		t.Fatalf("kubelet-serving denied = %v, want 1", got)
+	}
+	if got := promtestutil.ToFloat64(csrTotalGauge.WithLabelValues("example.com/custom-signer", csrStatusFailed)); got != 2 {
+		t.Fatalf("custom-signer failed = %v, want 2", got)
+	}
+	if got := promtestutil.ToFloat64(csrTotalGauge.WithLabelValues("kubernetes.io/kube-apiserver-client", csrStatusPending)); got != 202 {
+		t.Fatalf("kube-apiserver-client pending = %v, want 202", got)
+	}
+
+	evList, err := cs.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	var gotTotalEv, gotUserEv int
+	for _, ev := range evList.Items {
+		switch ev.Reason {
+		case csrEventReasonVolumeHigh:
+			gotTotalEv++
+		case csrEventReasonUserVolHigh:
+			gotUserEv++
+			if !strings.Contains(ev.Note, "system:serviceaccount:apps:spammer") {
+				t.Fatalf("unexpected user alert note: %s", ev.Note)
+			}
+		}
+	}
+	if gotTotalEv != 1 || gotUserEv != 1 {
+		t.Fatalf("events: total=%d user=%d, want 1 and 1", gotTotalEv, gotUserEv)
+	}
+
+	// Second sweep within cooldown deduplicates both Warning Events.
+	if err := w.run(ctx); err != nil {
+		t.Fatalf("second run: %v", err)
+	}
+	evList2, err := cs.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list events 2: %v", err)
+	}
+	if len(evList2.Items) != 2 {
+		t.Fatalf("expected cooldown-deduped events to stay at 2, got %d", len(evList2.Items))
+	}
+
+	// Delete both failed CSRs and verify their gauge series is pruned.
+	if err := cs.CertificatesV1().CertificateSigningRequests().Delete(ctx, "csr-failed", metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("delete csr-failed: %v", err)
+	}
+	if err := cs.CertificatesV1().CertificateSigningRequests().Delete(ctx, "csr-approved-failed", metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("delete csr-approved-failed: %v", err)
+	}
+	if err := w.run(ctx); err != nil {
+		t.Fatalf("third run: %v", err)
+	}
+	if got := promtestutil.ToFloat64(csrTotalGauge.WithLabelValues("example.com/custom-signer", csrStatusFailed)); got != 0 {
+		t.Fatalf("pruned failed CSR metric = %v, want 0", got)
+	}
+}
+
+func TestCSRWatcherSupersededGC(t *testing.T) {
+	csrTotalGauge.Reset()
+	t.Cleanup(csrTotalGauge.Reset)
+
+	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	makeTimedCSR := func(name, signer, username string, age time.Duration, uid string) *certificatesv1.CertificateSigningRequest {
+		c := csr(name, signer, username, age, false)
+		c.UID = types.UID(uid)
+		c.CreationTimestamp = metav1.NewTime(base.Add(-age))
+		return c
+	}
+
+	t.Run("default off never deletes CSRs", func(t *testing.T) {
+		t.Setenv(csrGCEnabledEnv, "")
+		cfg := configFromEnv()
+		if cfg.gcEnabled {
+			t.Fatal("expected NODE_AUTOMATION_CSR_GC_ENABLED default false")
+		}
+		cs := fake.NewSimpleClientset(
+			makeTimedCSR("csr-old", kubeletServingSigner, "system:node:n1", 2*time.Hour, "uid-1"),
+			makeTimedCSR("csr-new", kubeletServingSigner, "system:node:n1", 90*time.Minute, "uid-2"),
+		)
+		w := &csrWatcher{
+			cs:        cs,
+			gcEnabled: cfg.gcEnabled,
+			queue:     "csr-watcher",
+			now:       shared.NewClock(func() time.Time { return base }),
+		}
+		if err := w.run(ctx); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		list, err := cs.CertificatesV1().CertificateSigningRequests().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			t.Fatalf("list: %v", err)
+		}
+		if len(list.Items) != 2 {
+			t.Fatalf("expected 2 CSRs retained when GC disabled, got %d", len(list.Items))
+		}
+	})
+
+	t.Run("retains newest per username, skips <=1h and non-serving, uses UIDDeleteOptions, caps 30/sweep", func(t *testing.T) {
+		var objs []runtime.Object
+		// n1: 35 old pending + 1 newest old pending (70m) -> 35 eligible, capped at 30 on first sweep; 70m ALWAYS retained.
+		for i := range 35 {
+			age := time.Duration(100+i) * time.Minute
+			objs = append(objs, makeTimedCSR(fmt.Sprintf("n1-old-%02d", i), kubeletServingSigner, "system:node:n1", age, fmt.Sprintf("uid-n1-%02d", i)))
+		}
+		objs = append(objs, makeTimedCSR("n1-newest", kubeletServingSigner, "system:node:n1", 70*time.Minute, "uid-n1-newest"))
+		// n2: single >1h pending CSR -> MUST be retained (newest for n2).
+		objs = append(objs, makeTimedCSR("n2-only", kubeletServingSigner, "system:node:n2", 3*time.Hour, "uid-n2-only"))
+		// n3: 2h pending + 30m pending -> 2h deleted, 30m retained.
+		objs = append(objs, makeTimedCSR("n3-old", kubeletServingSigner, "system:node:n3", 2*time.Hour, "uid-n3-old"))
+		objs = append(objs, makeTimedCSR("n3-fresh", kubeletServingSigner, "system:node:n3", 30*time.Minute, "uid-n3-fresh"))
+		// n4: 50m pending + 20m pending -> both <=1h, both retained.
+		objs = append(objs, makeTimedCSR("n4-50m", kubeletServingSigner, "system:node:n4", 50*time.Minute, "uid-n4-50m"))
+		objs = append(objs, makeTimedCSR("n4-20m", kubeletServingSigner, "system:node:n4", 20*time.Minute, "uid-n4-20m"))
+		// Other signer: old superseded CSRs -> NEVER deleted.
+		objs = append(objs, makeTimedCSR("other-old", "kubernetes.io/kube-apiserver-client", "system:node:n1", 5*time.Hour, "uid-other-old"))
+		objs = append(objs, makeTimedCSR("other-new", "kubernetes.io/kube-apiserver-client", "system:node:n1", 10*time.Minute, "uid-other-new"))
+
+		cs := fake.NewSimpleClientset(objs...)
+		var deletedUIDs []types.UID
+		cs.PrependReactor("delete", "certificatesigningrequests", func(a clienttesting.Action) (bool, runtime.Object, error) {
+			da := a.(clienttesting.DeleteAction)
+			opts := da.GetDeleteOptions()
+			if opts.Preconditions == nil || opts.Preconditions.UID == nil || *opts.Preconditions.UID == "" {
+				return true, nil, fmt.Errorf("missing UIDDeleteOptions on %s", da.GetName())
+			}
+			deletedUIDs = append(deletedUIDs, *opts.Preconditions.UID)
+			return false, nil, nil
+		})
+
+		w := &csrWatcher{
+			cs:        cs,
+			dyn:       testutil.NewDynamicClientWithCRDs(),
+			gcEnabled: true,
+			queue:     "csr-watcher",
+			now:       shared.NewClock(func() time.Time { return base }),
+		}
+		if err := w.run(ctx); err != nil {
+			t.Fatalf("sweep 1: %v", err)
+		}
+		if len(deletedUIDs) != csrMaxGCPerRun {
+			t.Fatalf("sweep 1 deleted %d CSRs, want cap %d", len(deletedUIDs), csrMaxGCPerRun)
+		}
+
+		// Sweep 2 deletes the remaining 6 eligible (5 n1-old + 1 n3-old).
+		deletedUIDs = nil
+		if err := w.run(ctx); err != nil {
+			t.Fatalf("sweep 2: %v", err)
+		}
+		if len(deletedUIDs) != 6 {
+			t.Fatalf("sweep 2 deleted %d CSRs, want 6", len(deletedUIDs))
+		}
+
+		list, err := cs.CertificatesV1().CertificateSigningRequests().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			t.Fatalf("list after GC: %v", err)
+		}
+		remaining := map[string]bool{}
+		for _, item := range list.Items {
+			remaining[item.Name] = true
+		}
+		for _, wantKeep := range []string{"n1-newest", "n2-only", "n3-fresh", "n4-50m", "n4-20m", "other-old", "other-new"} {
+			if !remaining[wantKeep] {
+				t.Fatalf("expected CSR %q to be retained, remaining=%v", wantKeep, remaining)
+			}
+		}
+		if len(remaining) != 7 {
+			t.Fatalf("expected exactly 7 retained CSRs, got %d (%v)", len(remaining), remaining)
+		}
+	})
+
+	t.Run("gated by dry-run, self-heal=disabled, and maintenance", func(t *testing.T) {
+		c1 := makeTimedCSR("csr-old", kubeletServingSigner, "system:node:n1", 2*time.Hour, "uid-1")
+		c2 := makeTimedCSR("csr-new", kubeletServingSigner, "system:node:n1", 30*time.Minute, "uid-2")
+
+		// Dry-run blocks deletion.
+		heal.ConfigureDryRun(false, map[string]bool{"csr-watcher": true})
+		csDry := fake.NewSimpleClientset(c1.DeepCopy(), c2.DeepCopy())
+		wDry := &csrWatcher{
+			cs:        csDry,
+			dyn:       testutil.NewDynamicClientWithCRDs(),
+			gcEnabled: true,
+			queue:     "csr-watcher",
+			now:       shared.NewClock(func() time.Time { return base }),
+		}
+		if err := wDry.run(heal.WithModule(ctx, "csr-watcher")); err != nil {
+			t.Fatalf("dry-run run: %v", err)
+		}
+		heal.ConfigureDryRun(false, nil)
+		if list, _ := csDry.CertificatesV1().CertificateSigningRequests().List(ctx, metav1.ListOptions{}); len(list.Items) != 2 {
+			t.Fatalf("dry-run deleted CSR, remaining=%d", len(list.Items))
+		}
+
+		// Maintenance (cordoned node) blocks deletion via heal.Allowed.
+		cordoned := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "w1"},
+			Spec:       corev1.NodeSpec{Unschedulable: true},
+		}
+		csMaint := fake.NewSimpleClientset(c1.DeepCopy(), c2.DeepCopy(), cordoned)
+		wMaint := &csrWatcher{
+			cs:        csMaint,
+			dyn:       testutil.NewDynamicClientWithCRDs(),
+			verdict:   &maintenance.Verdict{},
+			gcEnabled: true,
+			queue:     "csr-watcher",
+			now:       shared.NewClock(func() time.Time { return base }),
+		}
+		if err := wMaint.run(heal.WithModule(ctx, "csr-watcher")); err != nil {
+			t.Fatalf("maint run: %v", err)
+		}
+		if list, _ := csMaint.CertificatesV1().CertificateSigningRequests().List(ctx, metav1.ListOptions{}); len(list.Items) != 2 {
+			t.Fatalf("maintenance did not defer CSR GC, remaining=%d", len(list.Items))
+		}
+
+		// Per-CSR passiontech.dev/self-heal=disabled blocks deletion.
+		c1Disabled := c1.DeepCopy()
+		c1Disabled.Annotations = map[string]string{kube.AnnoSelfHeal: "disabled"}
+		csSelf := fake.NewSimpleClientset(c1Disabled, c2.DeepCopy())
+		wSelf := &csrWatcher{
+			cs:        csSelf,
+			dyn:       testutil.NewDynamicClientWithCRDs(),
+			gcEnabled: true,
+			queue:     "csr-watcher",
+			now:       shared.NewClock(func() time.Time { return base }),
+		}
+		if err := wSelf.run(heal.WithModule(ctx, "csr-watcher")); err != nil {
+			t.Fatalf("self-heal disabled run: %v", err)
+		}
+		if list, _ := csSelf.CertificatesV1().CertificateSigningRequests().List(ctx, metav1.ListOptions{}); len(list.Items) != 2 {
+			t.Fatalf("self-heal=disabled did not protect CSR, remaining=%d", len(list.Items))
+		}
+	})
+}
+
+var _ = eventsv1.Event{}

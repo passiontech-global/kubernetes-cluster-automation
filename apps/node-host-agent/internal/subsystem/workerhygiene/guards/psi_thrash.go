@@ -303,8 +303,16 @@ func (c *PSIThrashCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 	free := float64(m.availKB) / float64(m.totalKB)
-	thrash := avg60 > c.d.Cfg.Pressure.PSIFullAvg60 && free < c.d.Cfg.Pressure.MemFreeMinRatio
+	earlyRatio := c.d.Cfg.Pressure.PSIEarlyMemAvailRatio
+	thrash := avg60 > c.d.Cfg.Pressure.PSIFullAvg60 &&
+		(free < c.d.Cfg.Pressure.MemFreeMinRatio ||
+			(c.d.Cfg.Pressure.PSIEarlyEvictEnabled && earlyRatio > 0 && free <= earlyRatio))
 	if !thrash {
+		if avg60 > c.d.Cfg.Pressure.PSIFullAvg60 && earlyRatio > 0 && free <= earlyRatio {
+			c.d.State.SuspectLog("psi-memory-early-warning", fmt.Sprintf(
+				"suspect: psi-memory-thrash early warning psi_full_avg60=%.1f mem_avail=%.3f <= early_threshold=%.3f",
+				avg60, free, earlyRatio), 15*time.Minute)
+		}
 		c.fails = 0
 		c.d.State.Exit(latchdefs.LatchPSIMemoryThrash, nil)
 		c.d.CycleResult(wdeps.CheckPSIThrash, "ok")

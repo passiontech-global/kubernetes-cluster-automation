@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -44,6 +45,10 @@ const (
 	DefaultTHPEnabled = "madvise"
 	DefaultTHPDefrag  = "defer+madvise"
 
+	// DefaultMaxMapCountFloor is the minimum vm.max_map_count enforced by
+	// kernel_drift (raise-only — higher values on the host are never lowered).
+	DefaultMaxMapCountFloor = int64(262144)
+
 	kernelDriftConfirmTicks   = 2
 	kernelDriftHealBudgetFile = "last-kernel-drift-heal"
 	kernelDriftHealInterval   = 10 * time.Minute
@@ -57,6 +62,9 @@ const (
 	driftKindRPFilter          kernelDriftKind = "rp_filter"
 	driftKindConntrackHashsize kernelDriftKind = "conntrack"
 	driftKindIPVSConnReuse     kernelDriftKind = "ipvs"
+	driftKindIPv4Forward       kernelDriftKind = "ipv4_ip_forward"
+	driftKindIPv6Forward       kernelDriftKind = "ipv6_forwarding"
+	driftKindMaxMapCount       kernelDriftKind = "vm_max_map_count"
 )
 
 type kernelDriftItem struct {
@@ -255,6 +263,66 @@ func (r *Runner) collectKernelDrift() (drifts []kernelDriftItem, readable int) {
 		}
 	}
 
+	// W17-P2-1: net.ipv4.ip_forward must stay 1.
+	ipFwdPath := filepath.Join(procRoot, "sys", "net", "ipv4", "ip_forward")
+	if data, err := os.ReadFile(ipFwdPath); err == nil {
+		if cur := strings.TrimSpace(string(data)); cur != "" {
+			readable++
+			if cur != "1" {
+				drifts = append(drifts, kernelDriftItem{
+					kind:      driftKindIPv4Forward,
+					key:       "ip_forward",
+					got:       cur,
+					want:      "1",
+					sysfsPath: ipFwdPath,
+				})
+			}
+		}
+	}
+
+	// W17-P2-1: net.ipv6.conf.all.forwarding must stay 1 ONLY when IPv6 is
+	// enabled on the host (disable_ipv6 == "0"). Skip gracefully when
+	// disable_ipv6 is "1" or absent.
+	ipv6DisablePath := filepath.Join(procRoot, "sys", "net", "ipv6", "conf", "all", "disable_ipv6")
+	if disData, err := os.ReadFile(ipv6DisablePath); err == nil && strings.TrimSpace(string(disData)) == "0" {
+		ipv6FwdPath := filepath.Join(procRoot, "sys", "net", "ipv6", "conf", "all", "forwarding")
+		if fwdData, ferr := os.ReadFile(ipv6FwdPath); ferr == nil {
+			if cur := strings.TrimSpace(string(fwdData)); cur != "" {
+				readable++
+				if cur != "1" {
+					drifts = append(drifts, kernelDriftItem{
+						kind:      driftKindIPv6Forward,
+						key:       "forwarding",
+						got:       cur,
+						want:      "1",
+						sysfsPath: ipv6FwdPath,
+					})
+				}
+			}
+		}
+	}
+
+	// W17-P2-1: vm.max_map_count raise-only floor (never lower a higher host value).
+	maxMapPath := filepath.Join(procRoot, "sys", "vm", "max_map_count")
+	if data, err := os.ReadFile(maxMapPath); err == nil {
+		if cur, perr := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64); perr == nil && cur >= 0 {
+			readable++
+			floor := r.deps.MaxMapCountFloor
+			if floor <= 0 {
+				floor = DefaultMaxMapCountFloor
+			}
+			if cur < floor {
+				drifts = append(drifts, kernelDriftItem{
+					kind:      driftKindMaxMapCount,
+					key:       "max_map_count",
+					got:       strconv.FormatInt(cur, 10),
+					want:      strconv.FormatInt(floor, 10),
+					sysfsPath: maxMapPath,
+				})
+			}
+		}
+	}
+
 	return drifts, readable
 }
 
@@ -378,7 +446,9 @@ func (r *Runner) updateKernelDrift(ctx context.Context) {
 	if r.deps.KernelDriftHeal {
 		safe := make([]kernelDriftItem, 0, len(drifts))
 		for _, d := range drifts {
-			if d.kind != driftKindTHP && d.kind != driftKindRPFilter {
+			switch d.kind {
+			case driftKindTHP, driftKindRPFilter, driftKindIPv4Forward, driftKindIPv6Forward, driftKindMaxMapCount:
+			default:
 				continue
 			}
 			if !isSafeSysctlToken(d.want) || (d.kind == driftKindRPFilter && !isSafeSysctlToken(d.key)) {
@@ -388,33 +458,65 @@ func (r *Runner) updateKernelDrift(ctx context.Context) {
 			}
 			safe = append(safe, d)
 		}
-		if len(safe) > 0 && (r.deps.Store == nil || r.deps.Store.RateTrySpend(kernelDriftHealBudgetFile, kernelDriftHealInterval)) {
-			procRoot := r.deps.ProcRoot
-			if procRoot == "" {
-				procRoot = "/proc"
-			}
-			writer := hostexec.SysctlWriter{
-				HostRoot:   r.deps.HostRoot,
-				ProcRoot:   procRoot,
-				RunHostCmd: r.deps.RunHostCmd,
-			}
-			for _, d := range safe {
-				switch d.kind {
-				case driftKindTHP:
-					if err := writer.Write(ctx, d.sysfsPath, d.want); err != nil {
-						logger().Warn("hostmetrics: THP drift heal failed",
-							"key", d.key, "want", d.want, "error", err)
-					} else {
-						r.logKernelDriftAction(fmt.Sprintf("healed THP %s %s->%s", d.key, d.got, d.want))
-					}
-				case driftKindRPFilter:
-					targetPath := filepath.Join(procRoot, "sys", "net", "ipv4", "conf", d.key, "rp_filter")
-					kv := fmt.Sprintf("net.ipv4.conf.%s.rp_filter=%s", d.key, d.want)
-					if err := writer.Write(ctx, targetPath, d.want); err != nil {
-						logger().Warn("hostmetrics: rp_filter drift heal failed",
-							"key", d.key, "want", d.want, "error", err)
-					} else {
-						r.logKernelDriftAction(fmt.Sprintf("healed %s (was %s)", kv, d.got))
+		if len(safe) > 0 && (r.deps.Store == nil || r.deps.Store.RateOK(kernelDriftHealBudgetFile, kernelDriftHealInterval)) {
+			if r.deps.Coord != nil && r.deps.Coord.HoldLocalAction(ctx) {
+				if r.deps.Store != nil {
+					r.deps.Store.SuspectLog("kernel-drift-hold",
+						"suspect: hostmetrics kernel-drift heal held — cluster maintenance in progress",
+						time.Hour)
+				}
+			} else if r.deps.Store == nil || r.deps.Store.RateTrySpend(kernelDriftHealBudgetFile, kernelDriftHealInterval) {
+				procRoot := r.deps.ProcRoot
+				if procRoot == "" {
+					procRoot = "/proc"
+				}
+				writer := hostexec.SysctlWriter{
+					HostRoot:   r.deps.HostRoot,
+					ProcRoot:   procRoot,
+					RunHostCmd: r.deps.RunHostCmd,
+				}
+				for _, d := range safe {
+					switch d.kind {
+					case driftKindTHP:
+						if err := writer.Write(ctx, d.sysfsPath, d.want); err != nil {
+							logger().Warn("hostmetrics: THP drift heal failed",
+								"key", d.key, "want", d.want, "error", err)
+						} else {
+							r.logKernelDriftAction(fmt.Sprintf("healed THP %s %s->%s", d.key, d.got, d.want))
+						}
+					case driftKindRPFilter:
+						targetPath := filepath.Join(procRoot, "sys", "net", "ipv4", "conf", d.key, "rp_filter")
+						kv := fmt.Sprintf("net.ipv4.conf.%s.rp_filter=%s", d.key, d.want)
+						if err := writer.Write(ctx, targetPath, d.want); err != nil {
+							logger().Warn("hostmetrics: rp_filter drift heal failed",
+								"key", d.key, "want", d.want, "error", err)
+						} else {
+							r.logKernelDriftAction(fmt.Sprintf("healed %s (was %s)", kv, d.got))
+						}
+					case driftKindIPv4Forward:
+						kv := "net.ipv4.ip_forward=" + d.want
+						if err := writer.Write(ctx, d.sysfsPath, d.want); err != nil {
+							logger().Warn("hostmetrics: ip_forward drift heal failed",
+								"want", d.want, "error", err)
+						} else {
+							r.logKernelDriftAction(fmt.Sprintf("healed %s (was %s)", kv, d.got))
+						}
+					case driftKindIPv6Forward:
+						kv := "net.ipv6.conf.all.forwarding=" + d.want
+						if err := writer.Write(ctx, d.sysfsPath, d.want); err != nil {
+							logger().Warn("hostmetrics: ipv6 forwarding drift heal failed",
+								"want", d.want, "error", err)
+						} else {
+							r.logKernelDriftAction(fmt.Sprintf("healed %s (was %s)", kv, d.got))
+						}
+					case driftKindMaxMapCount:
+						kv := "vm.max_map_count=" + d.want
+						if err := writer.Write(ctx, d.sysfsPath, d.want); err != nil {
+							logger().Warn("hostmetrics: vm.max_map_count drift heal failed",
+								"want", d.want, "error", err)
+						} else {
+							r.logKernelDriftAction(fmt.Sprintf("healed %s (was %s)", kv, d.got))
+						}
 					}
 				}
 			}
@@ -424,6 +526,17 @@ func (r *Runner) updateKernelDrift(ctx context.Context) {
 	r.kernelDriftStreak++
 	if r.kernelDriftStreak >= kernelDriftConfirmTicks && r.deps.Store != nil {
 		latchName := latchdefs.LatchFilePrefix + latchdefs.LatchHostKernelDrift
-		r.ensureStateLatch(r.statePath(latchName), latchName, formatKernelDriftEvidence(drifts))
+		wasLatched := r.deps.Store.Exists(latchdefs.LatchHostKernelDrift)
+		ev := formatKernelDriftEvidence(drifts)
+		r.ensureStateLatch(r.statePath(latchName), latchName, ev)
+		if !wasLatched {
+			logger().Warn("hostmetrics: persistent kernel sysctl drift latched",
+				"streak", r.kernelDriftStreak, "evidence", ev)
+			if r.deps.Escalate != nil {
+				r.deps.Escalate.ReportLatch("hostmetrics", latchdefs.LatchHostKernelDrift,
+					r.deps.NodeName, "Persistent host kernel sysctl drift: "+ev,
+					"Check for conflicting sysctl daemon or node-config-agent override on host")
+			}
+		}
 	}
 }

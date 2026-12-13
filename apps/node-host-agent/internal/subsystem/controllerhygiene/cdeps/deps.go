@@ -130,6 +130,12 @@ type Deps struct {
 	// AuditRotationUnbounded is 1 when kube-apiserver sets
 	// --audit-log-path without positive maxsize and maxbackup bounds.
 	AuditRotationUnbounded prometheus.Gauge
+	// W17-P2-4: konnectivity-server live :8132 TLS SAN & expiry observe-only gauges.
+	KonnTLSSANMismatch       prometheus.Gauge
+	KonnTLSCertDaysRemaining prometheus.Gauge
+	// W17-P2-8: embedded-etcd scheduled backup freshness & integrity gauges.
+	EtcdBackupAgeSeconds prometheus.Gauge
+	EtcdBackupValid      prometheus.Gauge
 }
 
 // KillPIDVerified re-verifies /proc/<pid>/stat comm and starttime

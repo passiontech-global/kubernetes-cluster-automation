@@ -254,6 +254,7 @@ type Config struct {
 	KernelOSReleaseFile          string
 	KernelReleaseFn              func() (string, error)
 	KernelModuleAllowlist        []string
+	MaxMapCountFloor             int64
 
 	// collectCacheTTL overrides the Collect snapshot TTL — 0 →
 	// collectSnapshotTTL (10s); a NEGATIVE value disables the cache

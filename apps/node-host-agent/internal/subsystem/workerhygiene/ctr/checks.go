@@ -37,3 +37,8 @@ func NewOrphanPodVols(d *wdeps.Deps) *OrphanPodVolsCheck {
 func NewOrphanRBDUnmap(d *wdeps.Deps) *OrphanRBDUnmapCheck {
 	return &OrphanRBDUnmapCheck{d: d}
 }
+
+// NewCtrBloatObserve returns the W17-P2-9 observe-only containerd bloat & shim RSS slope check.
+func NewCtrBloatObserve(d *wdeps.Deps) *CtrBloatObserveCheck {
+	return &CtrBloatObserveCheck{d: d}
+}

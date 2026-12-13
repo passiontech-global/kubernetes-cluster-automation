@@ -15,6 +15,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -26,10 +27,13 @@ const defaultProcScanInterval = 60 * time.Second
 
 // procScan is one pid's cheap per-process read set.
 type procScan struct {
-	state   byte   // stat state char after the last ')' — 0 when unread
-	comm    string // /proc/<pid>/comm, trimmed — "" when unread
-	cmdline string // raw cmdline bytes, read only for comm "k0s"
-	fds     int    // len(/proc/<pid>/fd) — -1 when the dir didn't list
+	state     byte   // stat state char after the last ')' — 0 when unread
+	comm      string // /proc/<pid>/comm, trimmed — "" when unread
+	cmdline   string // raw cmdline bytes, read only for comm "k0s" / "agent"
+	fds       int    // len(/proc/<pid>/fd) — -1 when the dir didn't list
+	cpuTicks  uint64 // utime + stime from /proc/<pid>/stat
+	startTime uint64 // starttime from /proc/<pid>/stat
+	cpuOK     bool   // true when cpuTicks and startTime parsed cleanly
 }
 
 // procScanCache holds the last shared sweep. sweeping/done are the
@@ -139,30 +143,20 @@ func sweepProcs(procRoot string) map[string]procScan {
 		dir := filepath.Join(procRoot, name)
 		ps := procScan{fds: -1}
 		if data, err := os.ReadFile(filepath.Join(dir, "stat")); err == nil {
-			ps.state, ps.comm = parseStatHead(data)
+			ps.state, ps.comm, ps.cpuTicks, ps.startTime, ps.cpuOK = parseStatFields(data)
 		}
-		if !daemonFDComm(ps.comm) {
-			procs[name] = ps
-			continue
-		}
-		var cmdline string
-		if ps.comm == "k0s" && ps.state != 'D' && ps.state != 'Z' && ps.state != 'X' && ps.state != 'x' {
-			// Only the k0s daemons need cmdline (worker vs
-			// controller share comm) — nobody else pays the read.
-			// The D/Z/X/x gate keeps the sweep off mm->mmap_lock: a
-			// D-state k0s would wedge this read (and every
-			// collector queued behind the snapshot mutex) forever;
-			// Z/X/x already released their mm; an empty cmdline
-			// just fails the daemon match for this sweep.
+		if (ps.comm == "k0s" || ps.comm == "agent") &&
+			ps.state != 'D' && ps.state != 'Z' && ps.state != 'X' && ps.state != 'x' {
+			// Only k0s (worker vs controller) and agent (node-host-agent)
+			// need cmdline — non-D/Z/X gate keeps the sweep off mmap_lock.
 			if b, rerr := os.ReadFile(filepath.Join(dir, "cmdline")); rerr == nil {
-				cmdline = string(b)
+				ps.cmdline = string(b)
 			}
 		}
-		if matchDaemon(ps.comm, cmdline) == "" {
+		if !daemonFDComm(ps.comm) || matchDaemon(ps.comm, ps.cmdline) == "" {
 			procs[name] = ps
 			continue
 		}
-		ps.cmdline = cmdline
 		if fds, err := os.ReadDir(filepath.Join(dir, "fd")); err == nil {
 			ps.fds = len(fds)
 		}
@@ -206,13 +200,30 @@ func daemonFDComm(comm string) bool {
 // halves degrade to zero values — same verdict the Fields parse
 // gave callers.
 func parseStatHead(data []byte) (state byte, comm string) {
+	state, comm, _, _, _ = parseStatFields(data)
+	return state, comm
+}
+
+func parseStatFields(data []byte) (state byte, comm string, cpuTicks, startTime uint64, cpuOK bool) {
 	i := bytes.LastIndexByte(data, ')')
 	if i < 0 || i+2 >= len(data) {
-		return 0, ""
+		return 0, "", 0, 0, false
 	}
 	state = data[i+2]
 	if open := bytes.IndexByte(data, '('); open >= 0 && open < i {
 		comm = string(data[open+1 : i])
 	}
-	return state, comm
+	// Fields after ") ": 0=state(3), ..., 11=utime(14), 12=stime(15), ..., 19=starttime(22).
+	fields := bytes.Fields(data[i+2:])
+	if len(fields) >= 20 {
+		utime, errU := strconv.ParseUint(string(fields[11]), 10, 64)
+		stime, errS := strconv.ParseUint(string(fields[12]), 10, 64)
+		start, errT := strconv.ParseUint(string(fields[19]), 10, 64)
+		if errU == nil && errS == nil && errT == nil {
+			cpuTicks = utime + stime
+			startTime = start
+			cpuOK = true
+		}
+	}
+	return state, comm, cpuTicks, startTime, cpuOK
 }

@@ -457,6 +457,12 @@ var domainTable = []domainEntry{
 			{descXFSFragRatio, "node_host_agent_xfs_free_fragmentation_ratio",
 				"Fraction of XFS free blocks in extent buckets <8 blocks when >=85% fragmented and <35% free across 2 consecutive 30m samples."},
 		}},
+	{name: "system-daemon-cpu",
+		emit: (*Collector).collectSystemDaemonCPU,
+		families: []descMeta{
+			{descSystemDaemonCPURatio, "node_agent_system_daemon_cpu_ratio",
+				"CPU utilization ratio in cores (1.0 = 100% of 1 CPU core) for key node system daemons computed in background refresh."},
+		}},
 }
 
 // descMetaTable maps each desc to its textfile fqName/help — a

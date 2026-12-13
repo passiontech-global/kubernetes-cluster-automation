@@ -110,7 +110,8 @@ func (l *Latches) refreshLatches(ctx context.Context) {
 	// cgroup scopes, TCP netlink census) off the scrape hotpath before
 	// kernelfail runs so ProcCount reuses the fresh /proc snapshot.
 	c.refreshLocalPV()
-	c.refreshProcSnapshot()
+	procs, procsOK := c.refreshProcSnapshot()
+	c.refreshSystemDaemonCPU(procs, procsOK)
 	c.refreshSystemdScopes()
 	c.refreshTCPCensus(false)
 	// kernel-keys-pressure: kernel keyring quota pressure.

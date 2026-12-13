@@ -115,6 +115,12 @@ const (
 	// FileRateEtcdQuorumForensicSnap rate-limits read-only forensic
 	// etcd snapshots taken when etcd-quorum-degraded is entered.
 	FileRateEtcdQuorumForensicSnap = "last-etcd-quorum-forensic-snap"
+	// FileRateEtcdBackupVerify rate-limits the hourly read-only scheduled
+	// embedded-etcd backup freshness & snapshot status check (W17-P2-8).
+	FileRateEtcdBackupVerify = "last-etcd-backup-verify"
+	// FileRateEtcdBackupEvent rate-limits Warning Events for stale/invalid
+	// embedded-etcd backups (W17-P2-8).
+	FileRateEtcdBackupEvent = "last-etcd-backup-event"
 	// FileRateKonnRestart is the konnectivity-server child-kill
 	// budget — one heal per 30 minutes; the k0s supervisor owns the
 	// restart itself.

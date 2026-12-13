@@ -6,18 +6,27 @@
 package localpv
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
 // localPVStrandedCheck is the localpv-stranded-pods local-PV dead-node diagnostic,
@@ -41,6 +50,8 @@ type localPVStrandedCheck struct {
 	strandedStatefulEmitted state.GaugeLedger[string]
 	localPVHealed           state.CooldownSet
 	pvcProvHealed           state.CooldownSet
+	stsHOLEscalated         state.CooldownSet
+	stsHOLEventCooldown     state.CooldownSet
 	ephemeralHealSeries     map[string][3]string
 }
 
@@ -104,6 +115,10 @@ const (
 	strandedReasonOutOfService = "out_of_service"
 	strandedReasonNotReady     = "not_ready"
 	strandedReasonCordoned     = "cordoned"
+
+	stsHOLEscalateCooldown = 30 * time.Minute
+	stsHOLEventReason      = "OrderedReadySTSHOLBlocked"
+	stsHOLGuardrailReason  = "ordered_ready_sts_hol_blocked"
 )
 
 var (
@@ -166,6 +181,18 @@ type strandedHeal struct {
 	pvc    *corev1.PersistentVolumeClaim
 	node   string
 	reason string
+}
+
+type stsHOLEscalation struct {
+	sts      *appsv1.StatefulSet
+	pod      *corev1.Pod
+	pvc      *corev1.PersistentVolumeClaim
+	ordinal  int
+	deadNode string
+	reason   string
+	desired  int32
+	ready    int32
+	quorum   int32
 }
 
 // localPVNodeNames was unified into kube.PVPinnedNodes; retained inline-free.
@@ -267,8 +294,9 @@ func (p *localPVStrandedCheck) run(ctx context.Context, sc *probefw.SweepContext
 	// 1h cooldown forever.
 	p.localPVHealed.PruneExpired(now, localPVEphemeralHealCooldown)
 	p.pvcProvHealed.PruneExpired(now, pvcProvisionerHealCooldown)
+	p.stsHOLEscalated.PruneExpired(now, stsHOLEscalateCooldown)
 
-	snap, err := p.collectLocalPVSnapshot(ctx)
+	snap, err := p.collectLocalPVSnapshot(ctx, sc)
 	if err != nil {
 		return probefw.Result{Infra: err}
 	}
@@ -283,7 +311,7 @@ func (p *localPVStrandedCheck) run(ctx context.Context, sc *probefw.SweepContext
 	// label values — the reports feed the ledgers so no key gets
 	// SplitN'd apart.
 	var stalledRep, statefulRep probefw.SweepReport
-	heals := scanStrandedPods(snap, now,
+	heals, holEscalations := scanStrandedPods(snap, now,
 		&sc.Report, &stalledRep, &statefulRep)
 
 	// Prune the gauges' series for tuples not re-seen — same
@@ -295,6 +323,8 @@ func (p *localPVStrandedCheck) run(ctx context.Context, sc *probefw.SweepContext
 		localPVStrandedStatefulPodGauge.DeleteLabelValues)
 
 	res := sc.Finish()
+
+	p.emitOrderedReadySTSHOLEscalations(ctx, sc, holEscalations)
 
 	// Heals run last — after the gauge ledgers reconcile — the
 	// monolithic Run's exact sequence: alert state lands before
@@ -320,6 +350,7 @@ type localPVSnapshot struct {
 	hasSchedulableWorker bool
 	pvsByName            map[string]*corev1.PersistentVolume
 	pvcsByKey            map[string]*corev1.PersistentVolumeClaim
+	stsByKey             map[string]*appsv1.StatefulSet
 	pods                 []corev1.Pod
 }
 
@@ -327,7 +358,7 @@ type localPVSnapshot struct {
 // call order the monolithic Run used — nodes, then the paged
 // cluster-wide PV/PVC reads, the shared pod snapshot last. The
 // wrapped "list <resource>" errors become Result.Infra verbatim.
-func (p *localPVStrandedCheck) collectLocalPVSnapshot(ctx context.Context) (*localPVSnapshot, error) {
+func (p *localPVStrandedCheck) collectLocalPVSnapshot(ctx context.Context, sc *probefw.SweepContext) (*localPVSnapshot, error) {
 	snap := &localPVSnapshot{}
 	nodes, err := p.deps.AllNodes(ctx)
 	if err != nil {
@@ -371,22 +402,27 @@ func (p *localPVStrandedCheck) collectLocalPVSnapshot(ctx context.Context) (*loc
 	if err != nil {
 		return nil, fmt.Errorf("list pods: %w", err)
 	}
+
+	if stsList, serr := p.deps.AllStatefulSets(ctx); serr != nil {
+		if apierrors.IsForbidden(serr) {
+			sc.Log.V(1).Info("localpv-stranded-pods skipped statefulset HOL enrichment (403)", "error", serr)
+		} else {
+			return nil, fmt.Errorf("list statefulsets: %w", serr)
+		}
+	} else {
+		snap.stsByKey = make(map[string]*appsv1.StatefulSet, len(stsList))
+		for i := range stsList {
+			snap.stsByKey[stsList[i].Namespace+"/"+stsList[i].Name] = &stsList[i]
+		}
+	}
 	return snap, nil
 }
 
-// scanStrandedPods classifies the snapshot pod-by-pod: (a) a bound
-// local PV nodeAffinity-pinned to an unavailable node raises the
-// stranded gauge — plus the stateful-split-brain stateful gauge for non-ephemeral
-// workloads on a confirmed-dead node — and queues a strandedHeal for
-// disposable volumes past localPVEphemeralHealMinAge; (b) a Pending
-// openebs-hostpath claim past pvcStalledMinAge while schedulable
-// workers exist raises the stalled gauge. Emitted keys land on the
-// caller's reports so the gauge lifecycle (Close) stays with Run;
-// the returned heals are consumed by healStrandedEphemeral AFTER the
-// reports close — the monolithic Run's exact order.
 func scanStrandedPods(snap *localPVSnapshot, now time.Time,
-	stranded, stalledRep, statefulRep *probefw.SweepReport) []strandedHeal {
+	stranded, stalledRep, statefulRep *probefw.SweepReport) ([]strandedHeal, []stsHOLEscalation) {
 	var heals []strandedHeal
+	var holEscalations []stsHOLEscalation
+	holSeen := map[string]bool{}
 	for i := range snap.pods {
 		pod := &snap.pods[i]
 		if pod.Status.Phase != corev1.PodPending {
@@ -459,6 +495,17 @@ func scanStrandedPods(snap *localPVSnapshot, now time.Time,
 							stranded.Find("stateful:" + skey + "(" + reason + ")")
 						}
 					}
+					if allConfirmedDead &&
+						firstDeadNode != "" &&
+						!ephemeralLocalPV(pod, pvc) {
+						if esc, ok := buildOrderedReadySTSHOLEscalation(snap.stsByKey, pod, pvc, firstDeadNode, firstDeadReason); ok {
+							hk := esc.sts.Namespace + "/" + esc.sts.Name + "/" + esc.pod.Name
+							if !holSeen[hk] {
+								holSeen[hk] = true
+								holEscalations = append(holEscalations, esc)
+							}
+						}
+					}
 					// Confirmed-gone nodes only: trigger only when ALL
 					// candidate nodes across NodeSelectorTerms are dead
 					// (missing or out-of-service), never when any sibling
@@ -497,5 +544,127 @@ func scanStrandedPods(snap *localPVSnapshot, now time.Time,
 			}
 		}
 	}
-	return heals
+	slices.SortFunc(holEscalations, func(a, b stsHOLEscalation) int {
+		if x := cmp.Compare(a.sts.Namespace, b.sts.Namespace); x != 0 {
+			return x
+		}
+		if x := cmp.Compare(a.sts.Name, b.sts.Name); x != 0 {
+			return x
+		}
+		return cmp.Compare(a.ordinal, b.ordinal)
+	})
+	return heals, holEscalations
+}
+
+func buildOrderedReadySTSHOLEscalation(
+	stsByKey map[string]*appsv1.StatefulSet,
+	pod *corev1.Pod,
+	pvc *corev1.PersistentVolumeClaim,
+	deadNode, reason string,
+) (stsHOLEscalation, bool) {
+	if len(stsByKey) == 0 || pod == nil || pvc == nil {
+		return stsHOLEscalation{}, false
+	}
+	ctrl := metav1.GetControllerOf(pod)
+	if ctrl == nil || ctrl.Kind != "StatefulSet" {
+		return stsHOLEscalation{}, false
+	}
+	sts := stsByKey[pod.Namespace+"/"+ctrl.Name]
+	if sts == nil || sts.Spec.PodManagementPolicy == appsv1.ParallelPodManagement {
+		return stsHOLEscalation{}, false
+	}
+	ordStr, ok := strings.CutPrefix(pod.Name, sts.Name+"-")
+	if !ok || ordStr == "" {
+		return stsHOLEscalation{}, false
+	}
+	ord, err := strconv.Atoi(ordStr)
+	if err != nil || ord < 0 {
+		return stsHOLEscalation{}, false
+	}
+	desired := int32(1)
+	if sts.Spec.Replicas != nil {
+		desired = *sts.Spec.Replicas
+	}
+	// OrderedReady HOL blocking occurs when subsequent ordinals or rollouts wait on this ordinal.
+	rolling := sts.Status.UpdateRevision != "" && sts.Status.UpdateRevision != sts.Status.CurrentRevision
+	if desired <= 1 && !rolling && sts.Status.Replicas >= desired {
+		return stsHOLEscalation{}, false
+	}
+	ready := sts.Status.ReadyReplicas
+	quorum := desired/2 + 1
+	return stsHOLEscalation{
+		sts:      sts,
+		pod:      pod,
+		pvc:      pvc,
+		ordinal:  ord,
+		deadNode: deadNode,
+		reason:   reason,
+		desired:  desired,
+		ready:    ready,
+		quorum:   quorum,
+	}, true
+}
+
+func (p *localPVStrandedCheck) emitOrderedReadySTSHOLEscalations(
+	ctx context.Context,
+	sc *probefw.SweepContext,
+	escalations []stsHOLEscalation,
+) {
+	if len(escalations) == 0 {
+		return
+	}
+	now := sc.Now
+	pol := heal.ResolvePolicy(ctx, p.deps.Policy)
+	em := k8sevents.NewEventEmitter(p.deps.CS, sc.Log, &p.stsHOLEventCooldown, stsHOLEscalateCooldown, 20, CheckNameLocalPVStranded, now)
+	for _, esc := range escalations {
+		quorumHealthy := esc.ready >= esc.quorum
+		severity := "warning"
+		if !quorumHealthy {
+			severity = "critical"
+		}
+		summary := fmt.Sprintf(
+			"OrderedReady StatefulSet %s/%s ordinal=%d pod=%s stranded on %s node %s (pvc=%s, ready=%d/%d, quorum=%d, quorum_healthy=%t) — blocking subsequent ordinal rollouts (HOL)",
+			esc.sts.Namespace, esc.sts.Name, esc.ordinal, esc.pod.Name, esc.reason, esc.deadNode, esc.pvc.Name, esc.ready, esc.desired, esc.quorum, quorumHealthy,
+		)
+		cdKey := esc.sts.Namespace + "/" + esc.sts.Name + "/" + esc.pod.Name + "/" + esc.deadNode
+		if !p.stsHOLEscalated.CooledDown(cdKey, stsHOLEscalateCooldown, now) {
+			p.stsHOLEscalated.Stamp(cdKey, now)
+			bundle := httpx.NewForensicBundle(stsHOLGuardrailReason, esc.sts.Namespace+"/"+esc.sts.Name, esc.deadNode, now)
+			bundle.AddSnippet("statefulset", esc.sts.Namespace+"/"+esc.sts.Name)
+			bundle.AddSnippet("ordinal", strconv.Itoa(esc.ordinal))
+			bundle.AddSnippet("ready_replicas", strconv.FormatInt(int64(esc.ready), 10))
+			bundle.AddSnippet("desired_replicas", strconv.FormatInt(int64(esc.desired), 10))
+			bundle.AddSnippet("quorum_required", strconv.FormatInt(int64(esc.quorum), 10))
+			bundle.AddSnippet("quorum_healthy", strconv.FormatBool(quorumHealthy))
+			bundle.AddSnippet("missing_node", esc.deadNode)
+			bundle.AddSnippet("pod", esc.pod.Name)
+			bundle.AddSnippet("pvc", esc.pvc.Name)
+			bundle.AddSnippet("reason", esc.reason)
+			pol.Escalate(ctx, heal.EscalationEvent{
+				SourceModule:      CheckNameLocalPVStranded,
+				Severity:          severity,
+				GuardrailReason:   stsHOLGuardrailReason,
+				TargetKind:        "StatefulSet",
+				TargetNamespace:   esc.sts.Namespace,
+				TargetName:        esc.sts.Name,
+				EvidenceSummary:   summary,
+				ManualRunbookHint: "Verify dead node replacement/data status before manual recovery; NEVER auto-delete stateful DB PVCs.",
+				Forensics:         bundle,
+			})
+		}
+		if !em.Capped() {
+			em.Emit(ctx, "sts-hol:"+cdKey, k8sevents.WarningEvent{
+				Namespace: esc.sts.Namespace,
+				Regarding: corev1.ObjectReference{
+					APIVersion: "apps/v1",
+					Kind:       "StatefulSet",
+					Namespace:  esc.sts.Namespace,
+					Name:       esc.sts.Name,
+					UID:        esc.sts.UID,
+				},
+				Reason: stsHOLEventReason,
+				Note:   summary,
+			})
+		}
+	}
 }

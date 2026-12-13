@@ -551,3 +551,16 @@ knobs (always-on, no gates).
 | `NODE_REBOOT_ORCHESTRATOR_TRIGGER_MIN_AGE` | node-reboot-orchestrator | `2m` | Minimum sustained trigger `NodeCondition` age before `node-reboot-orchestrator` locks and drains a node. Resolved at Setup. |
 | `NODE_REBOOT_ORCHESTRATOR_LEASE_NAMESPACE` | node-reboot-orchestrator | `node-ops` | Namespace holding the singleton `node-reboot-orchestrator` `coordination.k8s.io/v1` Lease. Resolved at Setup. |
 | `DEAD_NODE_SWEEPER_HARDWARE_BREAKER_ENABLED` | dead-node-sweeper | on unless `"false"` | Sub-feature gate — enables default-ON dead-hardware fence-loop breaker (`P15`: caps automated node fencing at 1/60m and 2/24h per node via `passiontech.dev/fence-history`, tainting exhausted nodes `passiontech.dev/hardware-failed=true:NoSchedule` + critical escalation). Resolved at Setup. |
+
+## Wave 17+ P2 — CSR GC & External OIDC Discovery/JWKS Posture
+
+| Env var | Module | Default | Notes |
+|---|---|---|---|
+| `NODE_AUTOMATION_CSR_GC_ENABLED` | csr-watcher | off unless `"true"` | Sub-feature gate — enables opt-in bounded (`30`/sweep, `>1h`, `UIDDeleteOptions`, gated by `heal.Allowed`/maintenance/dry-run/self-heal) GC of superseded pending `kubernetes.io/kubelet-serving` CSRs while ALWAYS retaining the newest CSR per node/username. Resolved at Setup. |
+| `NODE_AUTOMATION_OIDC_ISSUER_URLS` | cluster-health-probes (watchdogs/security) | `""` | Comma-separated external HTTPS OIDC issuer base URLs probed on `HeavyCadence` (`/.well-known/openid-configuration` + `jwks_uri` HTTP 200 non-empty `keys` array, `3s` timeout, SSRF-safe `httpx` validation, observe-only) inside `sa-token-cert-lifecycle-guard`. Empty disables probing with zero impact. Resolved at check construction. |
+
+## Wave 17+ P2 — Quorum-Triangulated Cilium Dataplane Gray Failure
+
+| Env var | Module | Default | Notes |
+|---|---|---|---|
+| `NODE_AUTOMATION_CILIUM_GRAY_FAILURE_HEAL_ENABLED` | cluster-health-probes (nethealth/cilium) | on unless `"false"` | Sub-feature gate — enables default-ON graduated remediation in `cilium-datapath-map-guard` for quorum-triangulated single-node Cilium pod-dataplane gray failure (`cilium_unreachable_health_endpoints`, `inDegree >= 0.60`, `>=3` Ready workers, hard-aborted + escalated if `>20%` of Ready workers affected): applies `passiontech.dev/cilium-dataplane-gray-failure=true:PreferNoSchedule` at `>=5m`, cordons with `passiontech.dev/precordoned-by` at `>=10m`, and auto-untaints/uncordons after `>=10m` clean (`inDegree == 0`) behind `H7` safety gates + `RecoveryPacer` (`HealAllowed`, emergency freeze, maintenance, dry-run, and `passiontech.dev/self-heal` gated; opt-out with `"false"`). Resolved at check construction. |

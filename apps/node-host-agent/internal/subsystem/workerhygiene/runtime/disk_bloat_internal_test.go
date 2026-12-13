@@ -6,6 +6,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"os"
@@ -940,5 +941,171 @@ func TestDiskBloatAndEphemeralBloatDedupPodLogWalks(t *testing.T) {
 	}
 	if !d.State.Exists(latchdefs.LatchDiskBloat) {
 		t.Fatal("expected aggregated container logs (160 > 100) to enter LatchDiskBloat")
+	}
+}
+
+func TestWritableLayerLinkedIntoDiskBloatPreEvictionScoring(t *testing.T) {
+	podA := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "emptydir-grower",
+			Namespace: "app",
+			UID:       wdepstest.UIDA,
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	podB := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "wlayer-offender",
+			Namespace: "app",
+			UID:       wdepstest.UIDB,
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	f := wdepstest.New(t, &podA, &podB)
+	cfg := f.Cfg
+	cfg.ApplyDefaults()
+	cfg.NodeName = "wrk-score"
+	f.DiskUsed = 0.88 // warn band: between 0.85 and 0.92 critical
+	cfg.Disk.BloatWatermark = 0.85
+	cfg.Disk.BloatCriticalWatermark = 0.92
+	cfg.Disk.BloatPodThresholdBytes = 100 << 20
+	cfg.Disk.WLayerBloatThresholdBytes = 500 << 20
+	cfg.Disk.WLayerSnapshotsDir = filepath.Join(t.TempDir(), "snapshots")
+
+	cs := f.CS
+	d := &wdeps.Deps{Cfg: cfg, Proc: procfs.New(cfg.ProcRoot)}
+	d.State = subframe.StoreAt(cfg.WatchdogStateDir, cfg.WatchdogLogFile,
+		cfg.Seams.Host.Clock, func() *slog.Logger { return slog.Default() })
+	d.Cycles, d.Actions = subframe.Counters("workerhygiene", "c", "a")
+	f.Bind(d)
+
+	volA := filepath.Join(d.Cfg.PodsDir, wdepstest.UIDA, "volumes", "kubernetes.io~empty-dir", "v")
+	volB := filepath.Join(d.Cfg.PodsDir, wdepstest.UIDB, "volumes", "kubernetes.io~empty-dir", "v")
+	wdepstest.WriteFile(t, filepath.Join(volA, "data"), "x")
+	wdepstest.WriteFile(t, filepath.Join(volB, "data"), "x")
+
+	snapID := "42"
+	snapFS := filepath.Join(d.Cfg.Disk.WLayerSnapshotsDir, snapID, "fs")
+	wdepstest.WriteFile(t, filepath.Join(snapFS, "blob"), "x")
+	taskID := strings.Repeat("b", 64)
+	wdepstest.WriteFile(t, filepath.Join(d.Cfg.CtrTaskRoot, taskID, "config.json"),
+		fmt.Sprintf(`{"annotations":{"io.kubernetes.pod.uid":%q}}`, wdepstest.UIDB))
+	wdepstest.WriteFile(t, d.Cfg.MountinfoFile,
+		fmt.Sprintf("10 1 0:1 / %s rw - overlay overlay rw,upperdir=%s/fs,workdir=/w\n",
+			filepath.Join(d.Cfg.CtrTaskRoot, taskID, "rootfs"), filepath.Join(d.Cfg.Disk.WLayerSnapshotsDir, snapID)))
+
+	wl := NewWritableLayer(d)
+	db := NewDiskBloat(d)
+
+	volASize := int64(120 << 20)
+	volBSize := int64(100 << 20)
+	snapBSize := int64(600 << 20) // > WLayerBloatThresholdBytes (500 MiB)
+
+	runBoth := func() {
+		ce := &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			Pods:         []corev1.Pod{podA, podB},
+			WalkOnce: func(root string) (int64, bool) {
+				switch root {
+				case volA:
+					return volASize, false
+				case volB:
+					return volBSize, false
+				case snapFS:
+					return snapBSize, false
+				}
+				return 0, false
+			},
+		}
+		wl.Run(context.Background(), ce)
+		db.Run(context.Background(), ce)
+	}
+
+	// Scan 1 establishes baseline; Pod A has larger emptyDir delta on Scan 2 (+340 MiB vs +280 MiB),
+	// yet Pod B carries the confirmed WritableLayerCheck offender so Pod B wins pre-eviction priority.
+	runBoth()
+	f.Now = f.Now.Add(20 * time.Minute)
+	volASize = 460 << 20 // delta = +340 MiB (~40% share)
+	volBSize = 380 << 20 // delta = +280 MiB, total with 600 MiB wlayer = 980 MiB (>40% share)
+	runBoth()
+
+	if got := wdepstest.EvictActions(cs); len(got) != 1 || got[0] != "wlayer-offender" {
+		t.Fatalf("expected wlayer-offender prioritized for pre-eviction, got %v", got)
+	}
+	if _, exists := d.WLayerPodBytes[wdepstest.UIDB]; exists {
+		t.Fatalf("expected evicted victim UID %s deleted from WLayerPodBytes", wdepstest.UIDB)
+	}
+	if _, exists := d.WLayerOffenderBytes[wdepstest.UIDB]; exists {
+		t.Fatalf("expected evicted victim UID %s deleted from WLayerOffenderBytes", wdepstest.UIDB)
+	}
+}
+
+func TestDiskBloatIgnoresStaleDeletedPodUIDsFromWLayerMaps(t *testing.T) {
+	f := wdepstest.New(t)
+	cfg := f.Cfg
+	cfg.ApplyDefaults()
+	cfg.NodeName = "wrk-stale"
+	f.DiskUsed = 0.88
+	cfg.Disk.BloatWatermark = 0.85
+	cfg.Disk.BloatCriticalWatermark = 0.92
+	cfg.Disk.BloatPodThresholdBytes = 100 << 20
+	cfg.Disk.BloatScanInterval = 1 * time.Minute
+
+	cs := f.CS
+	d := &wdeps.Deps{Cfg: cfg, Proc: procfs.New(cfg.ProcRoot)}
+	d.State = subframe.StoreAt(cfg.WatchdogStateDir, cfg.WatchdogLogFile,
+		cfg.Seams.Host.Clock, func() *slog.Logger { return slog.Default() })
+	d.Cycles, d.Actions = subframe.Counters("workerhygiene", "c", "a")
+	f.Bind(d)
+
+	// Simulate an evicted/deleted pod UID left behind in WLayer maps while
+	// WritableLayerCheck is still inside its cooldown interval.
+	deletedUID := "99999999-9999-9999-9999-999999999999"
+	d.WLayerPodBytes = map[string]int64{deletedUID: 5 << 30}
+	d.WLayerOffenderBytes = map[string]int64{deletedUID: 5 << 30}
+
+	livePod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "live-runaway",
+			Namespace: "app",
+			UID:       wdepstest.UIDA,
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	volLive := filepath.Join(d.Cfg.PodsDir, wdepstest.UIDA, "volumes", "kubernetes.io~empty-dir", "v")
+	wdepstest.WriteFile(t, filepath.Join(volLive, "data"), "x")
+
+	db := NewDiskBloat(d)
+	liveSize := int64(150 << 20)
+	run := func() {
+		db.Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			Pods:         []corev1.Pod{livePod},
+			WalkOnce: func(root string) (int64, bool) {
+				if root == volLive {
+					return liveSize, false
+				}
+				return 0, false
+			},
+		})
+	}
+
+	run()
+	f.Now = f.Now.Add(2 * time.Minute)
+	liveSize = 500 << 20 // +350 MiB runaway; stale 5 GiB deletedUID must NOT push livePod < 40% share
+	run()
+
+	if got := wdepstest.EvictActions(cs); len(got) != 1 || got[0] != "live-runaway" {
+		t.Fatalf("stale deleted UID polluted share denominator / blocked live eviction, got %v", got)
+	}
+	logBytes, err := os.ReadFile(d.Cfg.WatchdogLogFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(logBytes), "pod-uid "+deletedUID) {
+		t.Fatalf("phantom bloat hit emitted for deleted UID:\n%s", string(logBytes))
 	}
 }

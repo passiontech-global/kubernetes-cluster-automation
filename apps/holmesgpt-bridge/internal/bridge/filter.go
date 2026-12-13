@@ -21,6 +21,7 @@ var severityRank = map[string]int{
 	"warning":  1,
 	"error":    2,
 	"critical": 3,
+	"p0":       4,
 }
 
 func meetsMinSeverity(source, item, rawSeverity, minSeverity string, dropInfoByDefault bool) bool {
@@ -159,6 +160,9 @@ func sortAlertsBySeverityDesc(alerts []map[string]any) []map[string]any {
 	sorted := slices.Clone(alerts)
 	rankOf := func(a map[string]any) int {
 		labels, _ := a["labels"].(map[string]any)
+		if isP0Label(labels) {
+			return severityRank["p0"]
+		}
 		sev := strings.ToLower(strings.TrimSpace(strVal(labels["severity"])))
 		if r, ok := severityRank[sev]; ok {
 			return r
@@ -534,5 +538,5 @@ func highestAlertSeverity(alerts []map[string]any) string {
 
 func isCriticalOrErrorSeverity(sev string) bool {
 	s := strings.ToLower(strings.TrimSpace(sev))
-	return s == "critical" || s == "error"
+	return s == "critical" || s == "error" || s == "p0"
 }

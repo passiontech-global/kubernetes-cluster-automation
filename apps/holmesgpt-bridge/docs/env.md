@@ -22,4 +22,8 @@
 | `TELEGRAM_MAX_RETRY_AFTER_SEC` | `30` | Cap in seconds for obeying Telegram HTTP 429 `retry_after` (minimum `1`). |
 | `IGNORED_ALERTNAMES` | `Watchdog,InfoInhibitor` | Comma-separated extra alert names to suppress (`Watchdog` and `InfoInhibitor` are always ignored). |
 | `MIN_SEVERITY` | _(empty)_ | Optional minimum Alertmanager severity filter (`info`, `warning`, `error`, `critical`). |
+| `STORM_WINDOW_SEC` | `120` | Sliding window duration in seconds for tracking non-deduped incoming alerts toward storm mode (minimum `1`). |
+| `STORM_THRESHOLD` | `8` | Minimum non-deduped alerts within `STORM_WINDOW_SEC` required to activate storm-mode coalescing (minimum `1`). |
+| `STORM_MAX_BUFFER` | `50` | Maximum alerts buffered per storm-mode batch before forcing an immediate flush (minimum `1`). |
+| `STORM_FLUSH_WINDOW_SEC` | `180` | Maximum bounded flush window in seconds before an active storm buffer flushes automatically (minimum `1`). |
 | `HOLMES_RUNBOOK_PATH` | `/etc/holmes/runbook/runbook.md` | Default runbook Markdown path for `search-runbook` / `search_runbook`. |

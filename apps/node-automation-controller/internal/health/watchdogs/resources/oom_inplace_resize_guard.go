@@ -24,6 +24,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -70,9 +71,13 @@ type oomResizeCandidate struct {
 }
 
 type oomResizeGuardCheck struct {
-	healEnabled bool
-	baselines   map[string]*probefw.ContainerTerminationBaseline
-	origLimits  map[string]resource.Quantity
+	healEnabled       bool
+	baselines         map[string]*probefw.ContainerTerminationBaseline
+	origLimits        map[string]resource.Quantity
+	heapAuditCadence  probefw.HeavyCadence
+	heapAuditEmitted  state.GaugeLedger[string]
+	heapLastFindings  []oomHeapFinding
+	heapEventCooldown state.CooldownSet
 }
 
 // NewOOMInplaceResizeGuardCheck constructs the oom-inplace-resize-guard check,
@@ -82,6 +87,10 @@ func NewOOMInplaceResizeGuardCheck(d *probefw.Deps) probefw.Check {
 		healEnabled: envx.Gate("NODE_AUTOMATION_OOM_INPLACE_RESIZE_HEAL_ENABLED", false),
 		baselines:   map[string]*probefw.ContainerTerminationBaseline{},
 		origLimits:  map[string]resource.Quantity{},
+		heapAuditCadence: probefw.HeavyCadence{
+			Interval:   probefw.HeavyScanInterval,
+			StaggerKey: CheckNameOOMInplaceResizeGuard + "-heap-audit",
+		},
 	}
 	return probefw.NewManagedCheck(d, probefw.CheckSpec{
 		Name:          CheckNameOOMInplaceResizeGuard,
@@ -143,6 +152,8 @@ func (c *oomResizeGuardCheck) run(ctx context.Context, sc *probefw.SweepContext)
 	if len(candidates) > 0 {
 		c.applyResizeRelief(ctx, sc, pods, candidates)
 	}
+
+	c.runHeapLimitAuditDue(ctx, sc, pods)
 
 	return sc.Finish()
 }
