@@ -230,6 +230,30 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		Name: "node_host_agent_calico_restart_lock_deferred_total",
 		Help: "Number of Calico self-healing restarts deferred because another node holds the cluster Lease or peer contention occurred.",
 	}, []string{"node"})
+	d.CtrDetachedSnapshotsCount = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_ctr_detached_snapshots_count",
+		Help: "Count of active containerd snapshots with no matching task or child snapshot (observe-only).",
+	})
+	d.CtrDetachedSnapshotsBytes = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_ctr_detached_snapshots_bytes",
+		Help: "Bytes held on disk by detached/unreferenced containerd snapshots when resolvable (observe-only).",
+	})
+	d.CtrUnreferencedBlobsCount = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_ctr_unreferenced_blobs_count",
+		Help: "Count of aged containerd content blobs unreferenced by any image manifest tree (observe-only).",
+	})
+	d.CtrUnreferencedBlobsBytes = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_ctr_unreferenced_blobs_bytes",
+		Help: "Bytes held by aged containerd content blobs unreferenced by any image manifest tree (observe-only).",
+	})
+	d.CtrOrphanShimsCount = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_ctr_orphan_shims_count",
+		Help: "Count of in-scope containerd-shim processes without a live task or task directory (observe-only).",
+	})
+	d.CtrShimRSSGrowthRateBytesPerSec = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_ctr_shim_rss_growth_bytes_per_sec",
+		Help: "Positive growth slope of total in-scope containerd-shim VmRSS in bytes/sec before the 200MiB/1.5GiB cliff (observe-only).",
+	})
 
 	h := &Hygiene{Deps: d, envCell: &wdeps.CycleEnv{}}
 	if err := subframe.RegisterAll(reg,
@@ -241,7 +265,10 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		d.CgroupFrozenWedgedPods, d.PodCgroupPidsPressureRatio,
 		d.PodEmptyDirMemoryBytes, d.CiliumKPRStaleBackend,
 		d.CalicoRouteStalledPods, d.CalicoWGPeerStalled,
-		d.CalicoRouteStallActive, d.CalicoRestartLockDeferred); err != nil {
+		d.CalicoRouteStallActive, d.CalicoRestartLockDeferred,
+		d.CtrDetachedSnapshotsCount, d.CtrDetachedSnapshotsBytes,
+		d.CtrUnreferencedBlobsCount, d.CtrUnreferencedBlobsBytes,
+		d.CtrOrphanShimsCount, d.CtrShimRSSGrowthRateBytesPerSec); err != nil {
 		return nil, fmt.Errorf("register workerhygiene metrics: %w", err)
 	}
 	h.initChecks()

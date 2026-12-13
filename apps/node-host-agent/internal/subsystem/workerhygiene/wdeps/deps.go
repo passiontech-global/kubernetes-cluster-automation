@@ -243,6 +243,12 @@ type Deps struct {
 	OrphanHostPathBytes int64
 	OrphanHostPathDirs  int
 
+	// WLayerPodBytes / WLayerOffenderBytes — populated by WritableLayerCheck
+	// and linked into DiskBloatCheck pre-eviction scoring so top writable-layer
+	// offenders are prioritized cleanly.
+	WLayerPodBytes      map[string]int64
+	WLayerOffenderBytes map[string]int64
+
 	Cycles          *prometheus.CounterVec // check, result
 	Actions         *prometheus.CounterVec // check, action
 	CiliumAllocated prometheus.Gauge       // cilium IPAM allocated IPs (38)
@@ -270,6 +276,13 @@ type Deps struct {
 	CalicoWGPeerStalled       *prometheus.GaugeVec   // 1 when a Ready peer's wireguard.cali tunnel shows zombie flow by (node, peer)
 	CalicoRouteStallActive    *prometheus.GaugeVec   // 1 when confirmed Calico route stall active by (node, kind="local_host|cross_node_cidr")
 	CalicoRestartLockDeferred *prometheus.CounterVec // count of calico-node self-heals deferred by Lease mutex / peer readiness by (node)
+	// W17-P2-9 containerd bloat & orphan-shim observability (observe-only).
+	CtrDetachedSnapshotsCount       prometheus.Gauge
+	CtrDetachedSnapshotsBytes       prometheus.Gauge
+	CtrUnreferencedBlobsCount       prometheus.Gauge
+	CtrUnreferencedBlobsBytes       prometheus.Gauge
+	CtrOrphanShimsCount             prometheus.Gauge
+	CtrShimRSSGrowthRateBytesPerSec prometheus.Gauge
 
 	taskCfgMu    sync.Mutex
 	taskCfgCache map[string]cachedTaskConfig

@@ -51,6 +51,10 @@ const (
 	DefaultEtcdDefragFragRatio          = 0.50
 	DefaultEtcdDefragCooldown           = 6 * time.Hour
 	DefaultEtcdDefragLeaseRenewInterval = time.Minute
+
+	// W17-P2-8 scheduled embedded-etcd backup verification defaults.
+	DefaultEtcdBackupMaxAge         = 26 * time.Hour
+	DefaultEtcdBackupVerifyInterval = time.Hour
 )
 
 // EtcdGuardConfig is the embedded-etcd quota self-defence (k0s
@@ -79,6 +83,10 @@ type EtcdGuardConfig struct {
 	// DeadLearnerRemoveEnabled opts into automatic removal of etcd learner
 	// members unreachable or stalled >1h when voting quorum is 100% healthy (default false).
 	DeadLearnerRemoveEnabled bool
+	// W17-P2-8 scheduled backup freshness & integrity verification knobs.
+	BackupMaxAge         time.Duration // <=0 -> 26h
+	BackupVerifyInterval time.Duration // <=0 -> 1h
+	BackupOffNodeMarker  string        // optional off-node sync stamp file
 }
 
 func (c *Config) applyEtcdGuardDefaults() {
@@ -114,5 +122,11 @@ func (c *Config) applyEtcdGuardDefaults() {
 	}
 	if c.EtcdBackupDir == "" {
 		c.EtcdBackupDir = defaultEtcdBackupDir
+	}
+	if c.EtcdGuard.BackupMaxAge <= 0 {
+		c.EtcdGuard.BackupMaxAge = DefaultEtcdBackupMaxAge
+	}
+	if c.EtcdGuard.BackupVerifyInterval <= 0 {
+		c.EtcdGuard.BackupVerifyInterval = DefaultEtcdBackupVerifyInterval
 	}
 }

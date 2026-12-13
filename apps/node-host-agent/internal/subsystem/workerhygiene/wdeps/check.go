@@ -140,6 +140,9 @@ const (
 	// W17-P1-5: Cilium ipcache eviction detector & stale eBPF neighbor MAC guard.
 	CheckCiliumIPCache  = "cilium-ipcache"
 	CheckCiliumBPFNeigh = "cilium-bpf-neigh"
+
+	// W17-P2-9: containerd detached snapshots, unreferenced blobs, and orphan shim/RSS slope observer.
+	CheckCtrBloatObserve = "ctr-bloat-observe"
 )
 
 // CycleEnv is the per-cycle shared context Cycle hands to every

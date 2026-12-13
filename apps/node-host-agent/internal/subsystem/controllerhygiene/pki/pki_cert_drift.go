@@ -199,6 +199,7 @@ type DriftCheck struct {
 	d           *cdeps.Deps
 	certCache   procfs.PinnedFileCache[*x509.Certificate]
 	pkiHashes   procfs.PinnedFileCache[string]
+	k0sExtCache procfs.PinnedFileCache[string]
 	pinnedPairs map[int]bool
 }
 
@@ -234,6 +235,8 @@ func (c *DriftCheck) Run(ctx context.Context) {
 	}
 	anyDrift := false
 	anyPinnedInconclusive := false
+	konnAddr := konnectivityLiveAddr(c.d.Cfg.PKIDrift.Pairs)
+	var konnSockCert *x509.Certificate
 	for i, pair := range c.d.Cfg.PKIDrift.Pairs {
 		ctr := cdeps.FileCtrPKIDriftPre + strconv.Itoa(i)
 		if c.skipPort2379Pair(pair) {
@@ -259,6 +262,9 @@ func (c *DriftCheck) Run(ctx context.Context) {
 				anyPinnedInconclusive = true
 			}
 			continue
+		}
+		if pair.Addr == konnAddr {
+			konnSockCert = sock
 		}
 		if !CertNewerThan(disk, sock) {
 			delete(c.pinnedPairs, i)
@@ -303,6 +309,7 @@ func (c *DriftCheck) Run(ctx context.Context) {
 	if !anyDrift && !anyPinnedInconclusive {
 		c.d.StateExit(cdeps.StatePKIReloadStale)
 	}
+	c.verifyKonnectivityLiveTLS(ctx, konnAddr, konnSockCert)
 	c.d.Cycles.WithLabelValues(cdeps.CheckPKIDrift, "ok").Inc()
 }
 

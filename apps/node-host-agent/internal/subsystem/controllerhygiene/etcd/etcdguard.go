@@ -62,6 +62,7 @@ func (c *GuardCheck) Run(ctx context.Context) {
 	// gate — a controller with no local etcd has no snapshot
 	// dirs to verify.
 	c.VerifySnapshots()
+	c.VerifyScheduledBackups(ctx)
 
 	st, err := c.etcdStatus(ctx)
 	if err != nil {

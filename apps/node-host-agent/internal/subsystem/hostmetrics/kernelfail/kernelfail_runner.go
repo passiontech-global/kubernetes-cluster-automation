@@ -188,6 +188,9 @@ func (d *Deps) applyDefaults() {
 	if d.EBPFMapsMax <= 0 {
 		d.EBPFMapsMax = DefaultEBPFMapsMax
 	}
+	if d.MaxMapCountFloor <= 0 {
+		d.MaxMapCountFloor = DefaultMaxMapCountFloor
+	}
 	if d.Clock == nil {
 		d.Clock = timex.NewCell(nil)
 	}

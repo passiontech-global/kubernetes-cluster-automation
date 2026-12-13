@@ -94,4 +94,7 @@ const (
 	// P16 optional comma-separated allowlist for out-of-tree (O)/(E) kernel modules
 	// in /proc/modules (strictly observe-only).
 	EnvKernelModuleAllowlist = "NODE_HOST_AGENT_KERNEL_MODULE_ALLOWLIST"
+
+	// W17-P2-1 raise-only floor for vm.max_map_count in hostmetrics kernel_drift guard.
+	EnvVMMaxMapCountFloor = "NODE_HOST_AGENT_VM_MAX_MAP_COUNT_FLOOR"
 )

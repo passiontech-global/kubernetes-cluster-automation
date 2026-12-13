@@ -121,6 +121,7 @@ const (
 	zombieStormThreshold        = 500 // <defunct> children of one parent = storm
 	defaultPSIFullAvg60         = 25.0
 	defaultMemFreeMinRatio      = 0.08
+	defaultEarlyMemAvailRatio   = 0.12
 	// defaultNetnsDir is the host /run/netns mount — the CNI
 	// netns-file leak reaper scans cni-* entries here.
 	defaultNetnsDir = "/host/run/netns"

@@ -237,6 +237,21 @@ func (c *DiskBloatCheck) scanBloatChecked(e *wdeps.CycleEnv, pods []corev1.Pod) 
 			hits = append(hits, bloatHit{label: label, bytes: size})
 		}
 	}
+	// (3b) incorporate WritableLayerCheck per-pod writable-layer totals when
+	// higher than disk-bloat's own directory walk (never double-counting).
+	// Skip UIDs no longer present in the live pod map (deleted/evicted pods)
+	// so stale cooldown-carried WLayerPodBytes cannot emit phantom hits or
+	// inflate pickEvictVictim's totalPodBytes denominator.
+	if e != nil && e.APIOK {
+		for uid, wlBytes := range c.d.WLayerPodBytes {
+			if podByUID[uid] == nil {
+				continue
+			}
+			if wlBytes > podTotals[uid] {
+				podTotals[uid] = wlBytes
+			}
+		}
+	}
 	// (4) aggregated per-pod total: a pod splitting bloat across multiple
 	// emptyDir volumes, snapshots, and logs can cross BloatPodThresholdBytes
 	// without any single directory crossing it.
@@ -488,6 +503,12 @@ func (c *DiskBloatCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				victim.Namespace, victim.Name, victimBytes, used*100))
 		}
 		c.d.Actions.WithLabelValues(wdeps.CheckDiskBloat, "pod_evict").Inc()
+		if c.d.WLayerPodBytes != nil {
+			delete(c.d.WLayerPodBytes, string(victim.UID))
+		}
+		if c.d.WLayerOffenderBytes != nil {
+			delete(c.d.WLayerOffenderBytes, string(victim.UID))
+		}
 	}
 	c.d.CycleResult(wdeps.CheckDiskBloat, "ok")
 }
@@ -561,20 +582,25 @@ func (c *DiskBloatCheck) pickEvictVictim(
 	if totalPodBytes <= 0 {
 		return nil, 0, 0, false
 	}
+	var bestScore int64 = -1
 	for uid, total := range podTotals {
 		p := podByUID[uid]
 		if !eligible(p, total) || podAllContainersEphemeralLimited(p) {
 			continue
 		}
 		delta := total - prevPodBytes[uid]
-		if delta < diskBloatRunawayDeltaBytes {
+		wlayerOffender := c.d.WLayerOffenderBytes[uid]
+		wlayerPod := c.d.WLayerPodBytes[uid]
+		if delta < diskBloatRunawayDeltaBytes && wlayerOffender <= 0 {
 			continue
 		}
 		if total*diskBloatRunawayMinShareDen < totalPodBytes*diskBloatRunawayMinShareNum {
 			continue
 		}
-		if victim == nil || delta > victimDelta || (delta == victimDelta && (total > victimBytes || (total == victimBytes && uid < string(victim.UID)))) {
-			victim, victimBytes, victimDelta = p, total, delta
+		score := max(delta, 0) + wlayerOffender + wlayerPod
+		if victim == nil || score > bestScore ||
+			(score == bestScore && (delta > victimDelta || (delta == victimDelta && (total > victimBytes || (total == victimBytes && uid < string(victim.UID)))))) {
+			victim, victimBytes, victimDelta, bestScore = p, total, delta, score
 		}
 	}
 	return victim, victimBytes, victimDelta, victim != nil

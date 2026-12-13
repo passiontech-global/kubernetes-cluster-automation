@@ -172,4 +172,9 @@ const (
 	// W17-P1-5 Cilium ipcache eviction recovery bounce (opt-in, default false) and BPF neigh dry-run (default false).
 	EnvCiliumIPCacheRecoverEnabled = "NODE_HOST_AGENT_CILIUM_IPCACHE_RECOVER_ENABLED"
 	EnvCiliumBPFNeighDryRun        = "NODE_HOST_AGENT_CILIUM_BPF_NEIGH_DRY_RUN"
+
+	// W17-P2-10 PSI memory-thrash MemAvailable ratio tuning + opt-in early 12% eviction.
+	EnvPSIMemFreeMinRatio    = "NODE_HOST_AGENT_PSI_MEM_FREE_MIN_RATIO"
+	EnvPSIEarlyMemAvailRatio = "NODE_HOST_AGENT_PSI_EARLY_MEM_AVAIL_RATIO"
+	EnvPSIEarlyEvictEnabled  = "NODE_HOST_AGENT_PSI_EARLY_EVICT_ENABLED"
 )

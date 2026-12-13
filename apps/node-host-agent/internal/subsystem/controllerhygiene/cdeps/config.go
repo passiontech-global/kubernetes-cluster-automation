@@ -15,10 +15,12 @@ package cdeps
 
 import (
 	"net/http"
+	"path/filepath"
 	"time"
 
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/k0sconfig"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
@@ -180,6 +182,9 @@ type Config struct {
 	// UDS probe reads <K0sRunDir>/konnectivity-server/*.sock.
 	// "" → /host/run/k0s (DaemonSet host mount).
 	K0sRunDir string
+	// K0sConfigFile is the k0s.yaml path read for spec.api.externalAddress
+	// (W17-P2-4 konnectivity-server live TLS SAN validation). "" → /host/etc/k0s/k0s.yaml.
+	K0sConfigFile string
 	// TextfileDir is the node-exporter drop dir (NODE_HOST_AGENT_
 	// TEXTFILE_DIR via hostctx) — "" falls back to the K0sDir
 	// sibling derivation textfilePromDir kept before the env
@@ -354,6 +359,13 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.K0sRunDir == "" {
 		c.K0sRunDir = defaultK0sRunDir
+	}
+	if c.K0sConfigFile == "" {
+		if c.HostRoot != "" {
+			c.K0sConfigFile = filepath.Join(c.HostRoot, k0sconfig.DefaultConfigFile)
+		} else {
+			c.K0sConfigFile = filepath.Join("/host", k0sconfig.DefaultConfigFile)
+		}
 	}
 	c.applyEtcdGuardDefaults()
 	if c.SuspectLogCadence <= 0 {

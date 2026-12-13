@@ -16,10 +16,12 @@ import (
 // avg60` exceeds PSIFullAvg60 (percent) AND MemAvailable/MemTotal
 // drops under MemFreeMinRatio for ConsecNeeded cycles.
 type PressureConfig struct {
-	DStateStormThreshold int     // total D-state procs → storm latch (5)
-	ZombieStormThreshold int     // defunct children of one parent → storm
-	PSIFullAvg60         float64 // PSI memory full avg60 percent (25)
-	MemFreeMinRatio      float64 // free-mem ratio floor (0.08)
+	DStateStormThreshold  int     // total D-state procs → storm latch (5)
+	ZombieStormThreshold  int     // defunct children of one parent → storm
+	PSIFullAvg60          float64 // PSI memory full avg60 percent (25)
+	MemFreeMinRatio       float64 // free-mem ratio floor (0.08)
+	PSIEarlyMemAvailRatio float64 // early MemAvailable ratio threshold (0.12)
+	PSIEarlyEvictEnabled  bool    // opt-in eviction at PSIEarlyMemAvailRatio instead of MemFreeMinRatio
 	// Inotify* knobs for the inotify-pressure-hygiene check: the
 	// hard sysctl ceilings the auto-bump respects (watches
 	// additionally cap at the ~1KiB/watch RAM budget the check
@@ -45,6 +47,9 @@ func (p *PressureConfig) applyDefaults() {
 	if p.MemFreeMinRatio <= 0 {
 		p.MemFreeMinRatio = defaultMemFreeMinRatio
 	}
+	if p.PSIEarlyMemAvailRatio <= 0 {
+		p.PSIEarlyMemAvailRatio = defaultEarlyMemAvailRatio
+	}
 	if p.InotifyMaxInstancesCeiling <= 0 {
 		p.InotifyMaxInstancesCeiling = defaultInotifyMaxInstancesCeiling
 	}
@@ -59,6 +64,9 @@ func (p *PressureConfig) applyDefaults() {
 func (p *PressureConfig) envKnobs() []envx.Knob {
 	return []envx.Knob{
 		envx.IntKnob(envnames.EnvDstateStormThreshold, &p.DStateStormThreshold, defaultDStateStormThreshold),
+		envx.Float64RatioKnob(envnames.EnvPSIMemFreeMinRatio, &p.MemFreeMinRatio, defaultMemFreeMinRatio),
+		envx.Float64RatioKnob(envnames.EnvPSIEarlyMemAvailRatio, &p.PSIEarlyMemAvailRatio, defaultEarlyMemAvailRatio),
+		envx.BoolKnob(envnames.EnvPSIEarlyEvictEnabled, &p.PSIEarlyEvictEnabled, false),
 		envx.Int64Knob(envnames.EnvInotifyMaxInstancesCeiling, &p.InotifyMaxInstancesCeiling, defaultInotifyMaxInstancesCeiling),
 		envx.Int64Knob(envnames.EnvInotifyMaxWatchesCeiling, &p.InotifyMaxWatchesCeiling, defaultInotifyMaxWatchesCeiling),
 		envx.BoolKnob(envnames.EnvInotifyEvictRunawayPod, &p.InotifyEvictRunawayPod, true),

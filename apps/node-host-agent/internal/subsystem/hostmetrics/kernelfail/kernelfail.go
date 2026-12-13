@@ -207,11 +207,12 @@ type Deps struct {
 	// and target THP posture. THPEnabled / THPDefrag override VarsDir
 	// (host_thp_enabled / host_thp_defrag) and compiled defaults when
 	// non-empty; empty leaves VarsDir -> DefaultTHP* resolution active.
-	KernelDriftHeal bool
-	THPEnabled      string
-	THPDefrag       string
-	VarsDir         string
-	NodeName        string
+	KernelDriftHeal  bool
+	THPEnabled       string
+	THPDefrag        string
+	VarsDir          string
+	NodeName         string
+	MaxMapCountFloor int64
 
 	// Wave-9 #16A: CPU thermal throttling / frequency-pinning guard.
 	// SysCPUDir defaults to <HostRoot>/sys/devices/system/cpu.

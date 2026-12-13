@@ -45,6 +45,8 @@ func (c *WritableLayerCheck) writableLayerScan(ctx context.Context, e *wdeps.Cyc
 	}
 	threshold := c.d.Cfg.Disk.WLayerBloatThresholdBytes
 	podByUID := e.PodByUID()
+	wlayerPodBytes := map[string]int64{}
+	wlayerOffenderBytes := map[string]int64{}
 	scanErr := false
 	// (a) overlayfs snapshot upperdirs — snapshot dir names are
 	// numeric on containerd; snapshotMountIDs binds each to its
@@ -67,15 +69,22 @@ func (c *WritableLayerCheck) writableLayerScan(ctx context.Context, e *wdeps.Cyc
 	if c.d.DiskUsageAboveWatermark(snapRoot) {
 		taskUIDs := cycleTaskUIDs(e)
 		if walkActiveOverlayUpperDirs(c.d, e, func(id, fsDir string, size int64, _ bool, mountIDs map[string]string) {
-			if size <= threshold {
-				return
-			}
 			var pod *corev1.Pod
-			if uid := snapshotPodUID(c.d, id, mountIDs, taskUIDs); uid != "" {
+			uid := snapshotPodUID(c.d, id, mountIDs, taskUIDs)
+			if uid != "" {
 				pod = podByUID[uid]
 			}
 			if podRegularContainerDeclaresEphemeralStorage(pod) {
 				return
+			}
+			if uid != "" && size > 0 {
+				wlayerPodBytes[uid] += size
+			}
+			if size <= threshold {
+				return
+			}
+			if uid != "" {
+				wlayerOffenderBytes[uid] += size
 			}
 			c.emitWLayerBloatEvent(ctx, pod, fsDir, size)
 		}) {
@@ -94,7 +103,8 @@ func (c *WritableLayerCheck) writableLayerScan(ctx context.Context, e *wdeps.Cyc
 		scanErr = true
 	}
 	for _, uidDir := range uidDirs {
-		pod := podByUID[filepath.Base(uidDir)]
+		uid := filepath.Base(uidDir)
+		pod := podByUID[uid]
 		if podRegularContainerDeclaresEphemeralStorage(pod) {
 			continue
 		}
@@ -110,15 +120,21 @@ func (c *WritableLayerCheck) writableLayerScan(ctx context.Context, e *wdeps.Cyc
 				continue // medium=Memory emptyDir — can't fill the disk
 			}
 			size, _ := c.d.WalkBudgeted(e, vol)
+			if size > 0 {
+				wlayerPodBytes[uid] += size
+			}
 			if size <= threshold {
 				continue
 			}
+			wlayerOffenderBytes[uid] += size
 			c.emitWLayerBloatEvent(ctx, pod, vol, size)
 		}
 	}
 	if scanErr {
 		return false
 	}
+	c.d.WLayerPodBytes = wlayerPodBytes
+	c.d.WLayerOffenderBytes = wlayerOffenderBytes
 	c.d.State.RateSpend("last-wlayer-scan")
 	return true
 }

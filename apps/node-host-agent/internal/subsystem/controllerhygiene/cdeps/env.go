@@ -10,6 +10,7 @@ import (
 
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/k0sconfig"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
@@ -87,7 +88,8 @@ func ConfigFromEnv(d EnvDeps) Config {
 		// cert dir — defaultK0sRunDir ("/host/run/k0s") and the
 		// applyPKIDriftDefaults prefix ("/host/etc/kine/pki") would
 		// 404 a standalone host (hostRoot "/").
-		K0sRunDir: d.PathJoin("/run/k0s"),
+		K0sRunDir:     d.PathJoin("/run/k0s"),
+		K0sConfigFile: d.PathJoin(k0sconfig.DefaultConfigFile),
 		KineSeqHole: KineSeqHoleConfig{
 			GuardStateDir: d.PathJoin("/var/lib/kine-compact-guard"),
 		},
@@ -233,6 +235,8 @@ func ConfigFromEnv(d EnvDeps) Config {
 		// the etcd snapshot verifier dir ("" = the k0s defaults).
 		envx.IntKnob(envnames.EnvTotalControllers, &cfg.TotalControllers, 0),
 		envx.StringKnob(envnames.EnvEtcdSnapshotDir, &cfg.EtcdSnapshotDir, ""),
+		envx.DurationKnob(envnames.EnvEtcdBackupMaxAge, &cfg.EtcdGuard.BackupMaxAge, DefaultEtcdBackupMaxAge),
+		envx.StringKnob(envnames.EnvEtcdBackupOffNodeMarker, &cfg.EtcdGuard.BackupOffNodeMarker, ""),
 		// ccm-lease-loss guard knobs (env > watchdogconf > defaults).
 		{Name: envnames.EnvCCMLeaseLossEnabled, Resolve: func(name string) {
 			cfg.CCMLeaseLoss.Enabled = wd.CCMLeaseLossEnabled

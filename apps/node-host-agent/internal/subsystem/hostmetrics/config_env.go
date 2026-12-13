@@ -210,6 +210,8 @@ func ConfigFromEnv(d EnvDeps) Config {
 			cfg.IPVSConnReuseGuardMode = envx.ModeEnv(name, envx.ModeOn)
 		}},
 		envx.ListKnob(envnames.EnvKernelModuleAllowlist, &cfg.KernelModuleAllowlist),
+		envx.Int64Knob(envnames.EnvVMMaxMapCountFloor,
+			&cfg.MaxMapCountFloor, kernelfail.DefaultMaxMapCountFloor),
 	})
 	return cfg
 }

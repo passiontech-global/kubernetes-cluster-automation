@@ -206,16 +206,18 @@ type Collector struct {
 	// fresh-enough snapshot is replayed instead of re-measuring
 	// the host. snapMu serializes Collect — concurrent scrapes
 	// must not run duplicate passes nor race the snapshot swap.
-	snapMu        sync.Mutex
-	snapAt        time.Time
-	snapMetrics   []prometheus.Metric
-	fsCached      atomic.Pointer[fsProbeSnapshot]
-	lpvCached     atomic.Pointer[localpvSnapshot]
-	procCached    atomic.Pointer[procScanSnapshot]
-	scopesCached  atomic.Pointer[scopesSnapshot]
-	tcpCached     atomic.Pointer[tcpCensusSnapshot]
-	inotifyCached atomic.Pointer[inotifySnapshotData]
-	ebpfCached    atomic.Pointer[ebpfSnapshotData]
+	snapMu          sync.Mutex
+	snapAt          time.Time
+	snapMetrics     []prometheus.Metric
+	fsCached        atomic.Pointer[fsProbeSnapshot]
+	lpvCached       atomic.Pointer[localpvSnapshot]
+	procCached      atomic.Pointer[procScanSnapshot]
+	scopesCached    atomic.Pointer[scopesSnapshot]
+	tcpCached       atomic.Pointer[tcpCensusSnapshot]
+	inotifyCached   atomic.Pointer[inotifySnapshotData]
+	ebpfCached      atomic.Pointer[ebpfSnapshotData]
+	daemonCPUCached atomic.Pointer[daemonCPUSnapshot]
+	daemonCPU       daemonCPUState
 	// kf is the kernel deep-failure engine (kernelfail
 	// subpackage) — the kmsg tail session + the steal jiffie
 	// baseline live inside it. Owned by the Collector directly:
@@ -340,6 +342,9 @@ func (c *Collector) collect(ch chan<- prometheus.Metric, fresh bool) {
 		sc.tcpCensusFresh = true
 		sc.inotify = c.refreshInotifySnapshot()
 		sc.ebpf = c.refreshEBPFSnapshot()
+		if fresh {
+			c.refreshSystemDaemonCPU(sc.procs, sc.procsOK)
+		}
 	} else {
 		sc.fs = c.cachedFSProbes()
 		sc.localpv = c.cachedLocalPV()
