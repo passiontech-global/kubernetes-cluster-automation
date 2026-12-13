@@ -1,6 +1,6 @@
 module github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/go-logr/logr v1.4.4
@@ -60,7 +60,7 @@ require (
 	go.uber.org/multierr v1.11.0 // indirect
 	go.uber.org/zap v1.28.0 // indirect
 	go.yaml.in/yaml/v2 v2.4.5 // indirect
-	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/oauth2 v0.38.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/term v0.48.0 // indirect
