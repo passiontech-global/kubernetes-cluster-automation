@@ -558,3 +558,9 @@ knobs (always-on, no gates).
 |---|---|---|---|
 | `NODE_AUTOMATION_CSR_GC_ENABLED` | csr-watcher | off unless `"true"` | Sub-feature gate — enables opt-in bounded (`30`/sweep, `>1h`, `UIDDeleteOptions`, gated by `heal.Allowed`/maintenance/dry-run/self-heal) GC of superseded pending `kubernetes.io/kubelet-serving` CSRs while ALWAYS retaining the newest CSR per node/username. Resolved at Setup. |
 | `NODE_AUTOMATION_OIDC_ISSUER_URLS` | cluster-health-probes (watchdogs/security) | `""` | Comma-separated external HTTPS OIDC issuer base URLs probed on `HeavyCadence` (`/.well-known/openid-configuration` + `jwks_uri` HTTP 200 non-empty `keys` array, `3s` timeout, SSRF-safe `httpx` validation, observe-only) inside `sa-token-cert-lifecycle-guard`. Empty disables probing with zero impact. Resolved at check construction. |
+
+## Wave 17+ P2 — Quorum-Triangulated Cilium Dataplane Gray Failure
+
+| Env var | Module | Default | Notes |
+|---|---|---|---|
+| `NODE_AUTOMATION_CILIUM_GRAY_FAILURE_HEAL_ENABLED` | cluster-health-probes (nethealth/cilium) | on unless `"false"` | Sub-feature gate — enables default-ON graduated remediation in `cilium-datapath-map-guard` for quorum-triangulated single-node Cilium pod-dataplane gray failure (`cilium_unreachable_health_endpoints`, `inDegree >= 0.60`, `>=3` Ready workers, hard-aborted + escalated if `>20%` of Ready workers affected): applies `passiontech.dev/cilium-dataplane-gray-failure=true:PreferNoSchedule` at `>=5m`, cordons with `passiontech.dev/precordoned-by` at `>=10m`, and auto-untaints/uncordons after `>=10m` clean (`inDegree == 0`) behind `H7` safety gates + `RecoveryPacer` (`HealAllowed`, emergency freeze, maintenance, dry-run, and `passiontech.dev/self-heal` gated; opt-out with `"false"`). Resolved at check construction. |

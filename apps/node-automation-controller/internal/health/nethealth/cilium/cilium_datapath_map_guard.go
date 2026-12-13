@@ -59,6 +59,7 @@ const (
 type ciliumDatapathGuard struct {
 	healEnabled     bool
 	datapathStreaks state.StreakLedger
+	grayFailure     *ciliumDataplaneGrayFailure
 }
 
 // NewCiliumDatapathMapGuardCheck builds the
@@ -67,6 +68,7 @@ type ciliumDatapathGuard struct {
 func NewCiliumDatapathMapGuardCheck(d *probefw.Deps) probefw.Check {
 	chk := &ciliumDatapathGuard{
 		healEnabled: envx.Gate(EnvCiliumDatapathHealEnabled, false),
+		grayFailure: newCiliumDataplaneGrayFailure(d),
 	}
 	return probefw.NewManagedCheck(d, probefw.CheckSpec{
 		Name:          CheckNameCiliumDatapathMapGuard,
@@ -128,6 +130,9 @@ func (c *ciliumDatapathGuard) run(ctx context.Context, sc *probefw.SweepContext)
 
 	if !ciliumClusterPresent(ctx, sc.Deps) {
 		c.datapathStreaks.Clear()
+		if c.grayFailure != nil {
+			c.grayFailure.reset()
+		}
 		return sc.Finish()
 	}
 
@@ -171,6 +176,9 @@ func (c *ciliumDatapathGuard) run(ctx context.Context, sc *probefw.SweepContext)
 			}
 		}
 		checkPodAPIServerBlackhole(ctx, sc, last)
+		if c.grayFailure != nil {
+			c.grayFailure.handlePromUnavailable(sc, epErr)
+		}
 		return sc.Finish()
 	}
 
@@ -271,6 +279,9 @@ func (c *ciliumDatapathGuard) run(ctx context.Context, sc *probefw.SweepContext)
 	}
 
 	checkPodAPIServerBlackhole(ctx, sc, last)
+	if c.grayFailure != nil {
+		c.grayFailure.run(ctx, sc)
+	}
 	return sc.Finish()
 }
 
