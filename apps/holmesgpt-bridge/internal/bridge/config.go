@@ -30,6 +30,10 @@ type Config struct {
 	TelegramMaxRetryAfter    time.Duration
 	IgnoredAlertnames        map[string]bool
 	MinSeverity              string
+	StormWindow              time.Duration
+	StormThreshold           int
+	StormMaxBuffer           int
+	StormFlushWindow         time.Duration
 }
 
 // ConfigFromEnv populates Config from standard holmes-alert-bridge env vars.
@@ -52,6 +56,8 @@ func ConfigFromEnv() Config {
 	holmesTimeoutSec := max(5, envx.Int("HOLMES_TIMEOUT_SEC", 90))
 	dedupTTLSec := max(0, envx.Int("DEDUP_TTL_SEC", 1800))
 	queueSize := max(1, envx.Int("QUEUE_MAXSIZE", 100))
+	stormThreshold := max(1, envx.Int("STORM_THRESHOLD", 8))
+	stormMaxBuffer := max(1, envx.Int("STORM_MAX_BUFFER", 50))
 
 	parseFloatSec := func(raw string, def time.Duration, floor time.Duration) time.Duration {
 		d := def
@@ -95,5 +101,9 @@ func ConfigFromEnv() Config {
 		TelegramMaxRetryAfter:    parseFloatSec(envx.String("TELEGRAM_MAX_RETRY_AFTER_SEC", ""), 30*time.Second, time.Second),
 		IgnoredAlertnames:        ignored,
 		MinSeverity:              strings.ToLower(strings.TrimSpace(envx.String("MIN_SEVERITY", ""))),
+		StormWindow:              parseFloatSec(envx.String("STORM_WINDOW_SEC", ""), 120*time.Second, time.Second),
+		StormThreshold:           stormThreshold,
+		StormMaxBuffer:           stormMaxBuffer,
+		StormFlushWindow:         parseFloatSec(envx.String("STORM_FLUSH_WINDOW_SEC", ""), 180*time.Second, time.Second),
 	}
 }

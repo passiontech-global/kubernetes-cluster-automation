@@ -81,6 +81,35 @@ func (d *dedupCache) gcShortMissingLocked() {
 	}
 }
 
+func (d *dedupCache) countFreshDistinct(keys []string, now time.Time) int {
+	if len(keys) == 0 {
+		return 0
+	}
+	now = now.Round(0)
+	seenBatch := make(map[string]bool, len(keys))
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ttl <= 0 {
+		for _, k := range keys {
+			seenBatch[k] = true
+		}
+		return len(seenBatch)
+	}
+	d.pruneShortExpiredLocked(now)
+	fresh := 0
+	for _, k := range keys {
+		if seenBatch[k] {
+			continue
+		}
+		seenBatch[k] = true
+		if !d.seen.HasFresh(k, now, d.ttl) {
+			fresh++
+		}
+	}
+	return fresh
+}
+
 func (d *dedupCache) reserveMany(keys []string, now time.Time) (freshIdx []int, reservedKeys []string, reservedAt time.Time) {
 	freshIdx, _, reservedKeys, reservedAt = d.reserveManyLimit(keys, now, 0)
 	return freshIdx, reservedKeys, reservedAt
@@ -243,6 +272,33 @@ func (b *Bridge) shortenDedupToCooldown(keys []string, reservedAt, cooldownUntil
 		return
 	}
 	b.dedup.shorten(keys, reservedAt, cooldownUntil, b.now())
+}
+
+func (b *Bridge) rollbackJobDedup(job Job) {
+	if b.cfg.DedupTTL <= 0 {
+		return
+	}
+	if len(job.DedupEntries) > 0 {
+		for _, entry := range job.DedupEntries {
+			b.dedup.rollback([]string{entry.Key}, entry.ReservedAt)
+		}
+		return
+	}
+	b.rollbackDedup(job.DedupKeys, job.ReservedAt)
+}
+
+func (b *Bridge) shortenJobDedup(job Job, cooldownUntil time.Time) {
+	if b.cfg.DedupTTL <= 0 {
+		return
+	}
+	if len(job.DedupEntries) > 0 {
+		now := b.now()
+		for _, entry := range job.DedupEntries {
+			b.dedup.shorten([]string{entry.Key}, entry.ReservedAt, cooldownUntil, now)
+		}
+		return
+	}
+	b.shortenDedupToCooldown(job.DedupKeys, job.ReservedAt, cooldownUntil)
 }
 
 // AlertmanagerDedupKey returns fingerprint or canonical sorted-labels hash key.

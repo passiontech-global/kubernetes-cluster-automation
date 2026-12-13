@@ -33,7 +33,10 @@ type Job struct {
 	Prompt          string
 	Severity        string
 	FallbackSummary string
+	StormDigest     string
+	Priority        int
 	DedupKeys       []string
+	DedupEntries    []dedupEntry
 	ReservedAt      time.Time
 }
 
@@ -62,13 +65,26 @@ type Bridge struct {
 	tgMu             sync.Mutex
 	lastTelegramSent time.Time
 
-	queue               chan Job
+	queue               *priorityQueue
 	workerAlive         atomic.Bool
 	fastPathMu          sync.Mutex
 	fastPathQueue       []SelfHealPayload
 	fastPathWorkers     int
 	fastPathWG          sync.WaitGroup
 	shutdownDrainBudget time.Duration
+
+	stormMu             sync.Mutex
+	stormFlushMu        sync.Mutex
+	stormWindowTimes    []time.Time
+	stormBuffer         []stormAlert
+	stormActive         bool
+	stormStartedAt      time.Time
+	stormDeadline       time.Time
+	stormTimer          stormTimerHandle
+	stormGen            uint64
+	stormSeq            uint64
+	stormAfterFunc      func(time.Duration, func()) stormTimerHandle
+	stormCoalescedTotal atomic.Int64
 }
 
 func parseBaseURL(raw string) *url.URL {
@@ -96,6 +112,18 @@ func New(cfg Config, client *http.Client) *Bridge {
 	if cfg.IgnoredAlertnames == nil {
 		cfg.IgnoredAlertnames = map[string]bool{"Watchdog": true, "InfoInhibitor": true}
 	}
+	if cfg.StormWindow <= 0 {
+		cfg.StormWindow = 120 * time.Second
+	}
+	if cfg.StormThreshold <= 0 {
+		cfg.StormThreshold = 8
+	}
+	if cfg.StormMaxBuffer <= 0 {
+		cfg.StormMaxBuffer = 50
+	}
+	if cfg.StormFlushWindow <= 0 {
+		cfg.StormFlushWindow = 180 * time.Second
+	}
 	timeout := cfg.HolmesTimeout + 10*time.Second
 	baseClient := client
 	if baseClient == nil {
@@ -113,7 +141,7 @@ func New(cfg Config, client *http.Client) *Bridge {
 		now:                 timex.SystemClock,
 		webhooksReceived:    map[[2]string]int64{},
 		investigations:      map[[2]string]int64{},
-		queue:               make(chan Job, cfg.QueueMaxSize),
+		queue:               newPriorityQueue(cfg.QueueMaxSize),
 		shutdownDrainBudget: defaultShutdownDrainBudget,
 	}
 	b.dedup.configure(cfg.DedupTTL, defaultMaxDedupEntries)

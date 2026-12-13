@@ -115,19 +115,19 @@ func (b *Bridge) telegramDeliveryContext(ctx context.Context) (context.Context, 
 	return context.WithTimeout(context.WithoutCancel(ctx), grace)
 }
 
-func (b *Bridge) shortenDedupForTelegramFailure(keys []string, reservedAt time.Time) {
-	if b.cfg.DedupTTL <= 0 || len(keys) == 0 || reservedAt.IsZero() {
+func (b *Bridge) shortenJobDedupForTelegramFailure(job Job) {
+	if b.cfg.DedupTTL <= 0 {
 		return
 	}
 	cooldown := min(telegramFailureCooldown, b.cfg.DedupTTL)
-	b.shortenDedupToCooldown(keys, reservedAt, b.now().Add(cooldown))
+	b.shortenJobDedup(job, b.now().Add(cooldown))
 }
 
 func (b *Bridge) handleTelegramFailure(ctx context.Context, job Job, logMsg string, err error) {
 	if ctx.Err() != nil {
-		b.rollbackDedup(job.DedupKeys, job.ReservedAt)
+		b.rollbackJobDedup(job)
 	} else {
-		b.shortenDedupForTelegramFailure(job.DedupKeys, job.ReservedAt)
+		b.shortenJobDedupForTelegramFailure(job)
 	}
 	b.incInvestigation(job.Source, "telegram_error")
 	logx.For("holmesgpt-bridge").Warn(logMsg,
@@ -139,8 +139,8 @@ func (b *Bridge) handleTelegramFailure(ctx context.Context, job Job, logMsg stri
 
 func (b *Bridge) handleHolmesRateLimited(ctx context.Context, job Job, cooldownUntil time.Time, reason string) {
 	b.incInvestigation(job.Source, "rate_limited")
-	b.shortenDedupToCooldown(job.DedupKeys, job.ReservedAt, cooldownUntil)
-	if isCriticalOrErrorSeverity(job.Severity) {
+	b.shortenJobDedup(job, cooldownUntil)
+	if isCriticalOrErrorSeverity(job.Severity) || job.StormDigest != "" {
 		fallbackBody := buildFallbackBody(reason, job.FallbackSummary)
 		tgCtx, tgCancel := b.telegramDeliveryContext(ctx)
 		defer tgCancel()
@@ -171,7 +171,7 @@ func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
 		if !lastCall.IsZero() {
 			if wait := b.cfg.MinInvestigationInterval - b.now().Sub(lastCall); wait > 0 {
 				if err := timex.SleepContext(ctx, wait); err != nil {
-					b.rollbackDedup(job.DedupKeys, job.ReservedAt)
+					b.rollbackJobDedup(job)
 					return
 				}
 			}
@@ -189,7 +189,7 @@ func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
 
 	if err != nil {
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
-			b.rollbackDedup(job.DedupKeys, job.ReservedAt)
+			b.rollbackJobDedup(job)
 			log.Info("holmesgpt investigation aborted by shutdown",
 				"source", job.Source,
 				"title", job.Title,
@@ -223,9 +223,13 @@ func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
 	}
 
 	redactedAnalysis := RedactSensitiveText(analysis)
+	tgBody := redactedAnalysis
+	if job.StormDigest != "" {
+		tgBody = job.StormDigest + "\n\n" + redactedAnalysis
+	}
 	tgCtx, tgCancel := b.telegramDeliveryContext(ctx)
 	defer tgCancel()
-	if serr := b.sendTelegramWithFallback(tgCtx, job.Title, redactedAnalysis, false); serr != nil {
+	if serr := b.sendTelegramWithFallback(tgCtx, job.Title, tgBody, false); serr != nil {
 		b.handleTelegramFailure(ctx, job, "telegram delivery failed", serr)
 		return
 	}

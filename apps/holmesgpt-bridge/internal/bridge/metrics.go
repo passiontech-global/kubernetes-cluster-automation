@@ -46,7 +46,7 @@ func (b *Bridge) RenderPrometheus() string {
 		"holmes_bridge_up 1",
 		"# HELP holmes_bridge_queue_depth Current number of queued webhook investigations.",
 		"# TYPE holmes_bridge_queue_depth gauge",
-		fmt.Sprintf("holmes_bridge_queue_depth %d", len(b.queue)),
+		fmt.Sprintf("holmes_bridge_queue_depth %d", b.queueDepth()),
 		"# HELP holmes_bridge_dedup_cache_size Number of active deduplication keys.",
 		"# TYPE holmes_bridge_dedup_cache_size gauge",
 		fmt.Sprintf("holmes_bridge_dedup_cache_size %d", dedupSize),
@@ -90,6 +90,9 @@ func (b *Bridge) RenderPrometheus() string {
 		"# HELP holmes_bridge_rate_limit_cooldown_remaining_seconds Remaining HolmesGPT 429 cooldown seconds.",
 		"# TYPE holmes_bridge_rate_limit_cooldown_remaining_seconds gauge",
 		fmt.Sprintf("holmes_bridge_rate_limit_cooldown_remaining_seconds %.3f", cooldownRem),
+		"# HELP holmes_bridge_storm_coalesced_total Total storm-mode alert bursts coalesced into cascade investigations.",
+		"# TYPE holmes_bridge_storm_coalesced_total counter",
+		fmt.Sprintf("holmes_bridge_storm_coalesced_total %d", b.stormCoalescedTotal.Load()),
 	)
 	return strings.Join(lines, "\n") + "\n"
 }

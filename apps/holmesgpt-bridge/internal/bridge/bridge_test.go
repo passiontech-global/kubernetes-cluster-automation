@@ -607,8 +607,8 @@ func TestBUG17AtomicDedupRaceQueueRollbackAndCap(t *testing.T) {
 		}
 	}
 	// Drain queue; fp3 must NOT be poisoned in dedup after rollback.
-	for len(b.queue) > 0 {
-		<-b.queue
+	for b.queueDepth() > 0 {
+		_, _ = b.tryDequeueJob()
 	}
 	recRetry := httptest.NewRecorder()
 	reqRetry := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager",
@@ -620,8 +620,8 @@ func TestBUG17AtomicDedupRaceQueueRollbackAndCap(t *testing.T) {
 
 	// 3. Bounded dedup cap (maxDedupEntries = 3): inserting fp4, fp5 caps map size at 3.
 	for _, fp := range []string{"fp4", "fp5"} {
-		for len(b.queue) > 0 {
-			<-b.queue
+		for b.queueDepth() > 0 {
+			_, _ = b.tryDequeueJob()
 		}
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager",
@@ -677,7 +677,7 @@ func TestBUG17RateLimitShortensDedupToCooldownAndSendsCriticalFallback(t *testin
 	if !strings.Contains(rec1.Body.String(), `"queued"`) {
 		t.Fatalf("expected queued, got %s", rec1.Body.String())
 	}
-	job1 := <-b.queue
+	job1, _ := b.tryDequeueJob()
 	b.ProcessJob(t.Context(), job1)
 
 	// Critical alert must have sent redacted raw-alert fallback to Telegram on 429!
@@ -692,7 +692,7 @@ func TestBUG17RateLimitShortensDedupToCooldownAndSendsCriticalFallback(t *testin
 	errPayload := `{"alerts":[{"status":"firing","fingerprint":"err-429","labels":{"alertname":"DiskFull","severity":"error"}}]}`
 	recErr := httptest.NewRecorder()
 	mux.ServeHTTP(recErr, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(errPayload)))
-	jobErr := <-b.queue
+	jobErr, _ := b.tryDequeueJob()
 	b.ProcessJob(t.Context(), jobErr)
 	if len(tgSent) != 2 || !strings.Contains(tgSent[1], "alertname=DiskFull") {
 		t.Fatalf("expected error-severity Telegram fallback during active cooldown, got %v", tgSent)
@@ -702,7 +702,7 @@ func TestBUG17RateLimitShortensDedupToCooldownAndSendsCriticalFallback(t *testin
 	warnPayload := `{"alerts":[{"status":"firing","fingerprint":"warn-429","labels":{"alertname":"PodWarn","severity":"warning"}}]}`
 	recWarn := httptest.NewRecorder()
 	mux.ServeHTTP(recWarn, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(warnPayload)))
-	jobWarn := <-b.queue
+	jobWarn, _ := b.tryDequeueJob()
 	b.ProcessJob(t.Context(), jobWarn)
 	if len(tgSent) != 2 {
 		t.Fatalf("warning alert must not send Telegram fallback during cooldown, got %d msgs", len(tgSent))
@@ -794,8 +794,8 @@ func TestBUG18RunCleanupOnBindFailureAndWorkerDrain(t *testing.T) {
 		TelegramMaxRetryAfter: time.Second,
 	}, srv.Client())
 
-	b.queue <- Job{Source: "alertmanager", Title: "Q1", Prompt: "p1"}
-	b.queue <- Job{Source: "alertmanager", Title: "Q2", Prompt: "p2"}
+	b.enqueueJob(Job{Source: "alertmanager", Title: "Q1", Prompt: "p1"})
+	b.enqueueJob(Job{Source: "alertmanager", Title: "Q2", Prompt: "p2"})
 
 	wCtx, wCancel := context.WithCancel(t.Context())
 	wCancel() // cancel before StartWorker sees items -> must drain both queued jobs!
@@ -1131,7 +1131,7 @@ func TestSelfHealPayloadValidationFilterDedupAnd413(t *testing.T) {
 	}
 
 	// Drain queue and confirm valid2 dedup reservation was rolled back.
-	<-b.queue
+	_, _ = b.tryDequeueJob()
 	recRetry := httptest.NewRecorder()
 	mux.ServeHTTP(recRetry, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", strings.NewReader(valid2)))
 	if recRetry.Code != http.StatusAccepted || !strings.Contains(recRetry.Body.String(), `"queued"`) {
@@ -1867,7 +1867,7 @@ func TestRedactSensitiveTextExpandedAndJobTitles(t *testing.T) {
 	if recAM.Code != http.StatusAccepted {
 		t.Fatalf("unexpected AM status: %d", recAM.Code)
 	}
-	jobAM := <-b.queue
+	jobAM, _ := b.tryDequeueJob()
 	if strings.Contains(jobAM.Title, "topsecret123") {
 		t.Fatalf("secret leaked in Alertmanager Job.Title: %q", jobAM.Title)
 	}
@@ -1878,7 +1878,7 @@ func TestRedactSensitiveTextExpandedAndJobTitles(t *testing.T) {
 	if recFlux.Code != http.StatusAccepted {
 		t.Fatalf("unexpected Flux status: %d", recFlux.Code)
 	}
-	jobFlux := <-b.queue
+	jobFlux, _ := b.tryDequeueJob()
 	if strings.Contains(jobFlux.Title, "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456789") {
 		t.Fatalf("secret leaked in Flux Job.Title: %q", jobFlux.Title)
 	}
@@ -2148,7 +2148,7 @@ func TestRegressionHB1HB2HB4HB7(t *testing.T) {
 		QueueMaxSize:          1,
 		DedupTTL:              5 * time.Minute,
 	}, tgSrv.Client())
-	b1.queue <- Job{Source: "alertmanager", Title: "filler"}
+	b1.enqueueJob(Job{Source: "alertmanager", Title: "filler"})
 	mux1 := b1.ServeMux()
 
 	critBody := `{"source_module":"quorum","severity":"critical","guardrail_reason":"deadlock","target_kind":"Node","target_name":"w1"}`
@@ -2186,7 +2186,7 @@ func TestRegressionHB1HB2HB4HB7(t *testing.T) {
 	if rec2.Code != http.StatusAccepted || !strings.Contains(rec2.Body.String(), `"queued"`) {
 		t.Fatalf("HB-2 batch response: %d %s", rec2.Code, rec2.Body.String())
 	}
-	job2 := <-b2.queue
+	job2, _ := b2.tryDequeueJob()
 	if len(job2.DedupKeys) != 5 {
 		t.Fatalf("HB-2 reserved %d dedup keys, want 5", len(job2.DedupKeys))
 	}
@@ -2508,7 +2508,7 @@ func TestRegressionRevLibsCI_HB1_HB2_HB3(t *testing.T) {
 		QueueMaxSize:          1,
 		DedupTTL:              5 * time.Minute,
 	}, tgSrv.Client())
-	b.queue <- Job{Source: "alertmanager", Title: "filler"}
+	b.enqueueJob(Job{Source: "alertmanager", Title: "filler"})
 	mux := b.ServeMux()
 
 	critBody := `{"source_module":"quorum","severity":"critical","guardrail_reason":"deadlock","target_kind":"Node","target_name":"w1"}`
@@ -2524,7 +2524,7 @@ func TestRegressionRevLibsCI_HB1_HB2_HB3(t *testing.T) {
 		t.Fatalf("fastPathCalls across 3 queue-full retries = %d, want 1 (no Telegram storm)", got)
 	}
 	// Drain filler and verify RCA job can still be queued after rollback.
-	<-b.queue
+	_, _ = b.tryDequeueJob()
 	recQ := httptest.NewRecorder()
 	mux.ServeHTTP(recQ, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", strings.NewReader(critBody)))
 	if recQ.Code != http.StatusAccepted || !strings.Contains(recQ.Body.String(), `"queued"`) {
@@ -2601,7 +2601,8 @@ func TestHB1TelegramFailureShortensDedupCooldown(t *testing.T) {
 	if !strings.Contains(rec1.Body.String(), `"queued"`) {
 		t.Fatalf("expected queued, got %s", rec1.Body.String())
 	}
-	b.ProcessJob(t.Context(), <-b.queue)
+	j1, _ := b.tryDequeueJob()
+	b.ProcessJob(t.Context(), j1)
 
 	// Within 60s (now+30s): still deduplicated to protect HolmesGPT quota.
 	now = now.Add(30 * time.Second)
@@ -2619,7 +2620,8 @@ func TestHB1TelegramFailureShortensDedupCooldown(t *testing.T) {
 	if !strings.Contains(recRetry.Body.String(), `"queued"`) {
 		t.Fatalf("expected queued retry after 60s cooldown, got %s", recRetry.Body.String())
 	}
-	b.ProcessJob(t.Context(), <-b.queue)
+	jRetry, _ := b.tryDequeueJob()
+	b.ProcessJob(t.Context(), jRetry)
 
 	// 2. Fallback Telegram failure after Holmes error during normal runtime:
 	//    also shortens dedup TTL to 60s.
@@ -2631,7 +2633,8 @@ func TestHB1TelegramFailureShortensDedupCooldown(t *testing.T) {
 	if !strings.Contains(rec2.Body.String(), `"queued"`) {
 		t.Fatalf("expected queued, got %s", rec2.Body.String())
 	}
-	b.ProcessJob(t.Context(), <-b.queue)
+	j2, _ := b.tryDequeueJob()
+	b.ProcessJob(t.Context(), j2)
 
 	now = now.Add(30 * time.Second)
 	rec2Mid := httptest.NewRecorder()
@@ -2646,7 +2649,7 @@ func TestHB1TelegramFailureShortensDedupCooldown(t *testing.T) {
 	if !strings.Contains(rec2Retry.Body.String(), `"queued"`) {
 		t.Fatalf("expected fallback retry queued after 60s, got %s", rec2Retry.Body.String())
 	}
-	<-b.queue
+	_, _ = b.tryDequeueJob()
 
 	// 3. When DedupTTL < 60s (e.g. 20s), min(60s, DedupTTL) keeps the shorter 20s TTL.
 	bShort := New(Config{
@@ -2836,7 +2839,7 @@ func TestHB1StaleJobDoesNotShortenNewerReservation(t *testing.T) {
 	if !strings.Contains(rec1.Body.String(), `"queued"`) {
 		t.Fatalf("expected job1 queued, got %s", rec1.Body.String())
 	}
-	staleJob := <-b.queue
+	staleJob, _ := b.tryDequeueJob()
 
 	// 2. Clock advances past DedupTTL (T0 + 31m); Job 2 reserves fresh entry at T1.
 	t1 := t0.Add(31 * time.Minute)
@@ -2846,7 +2849,7 @@ func TestHB1StaleJobDoesNotShortenNewerReservation(t *testing.T) {
 	if !strings.Contains(rec2.Body.String(), `"queued"`) {
 		t.Fatalf("expected job2 queued at T1, got %s", rec2.Body.String())
 	}
-	freshJob := <-b.queue
+	freshJob, _ := b.tryDequeueJob()
 
 	// 3a. Stale Job 1 finishes with Telegram failure -> MUST NOT shorten Job 2's T1 reservation.
 	tgFail.Store(true)
@@ -2879,7 +2882,7 @@ func TestHB1StaleJobDoesNotShortenNewerReservation(t *testing.T) {
 	if !strings.Contains(recFreshRetry.Body.String(), `"queued"`) {
 		t.Fatalf("expected fresh job Telegram failure to shorten matching T1 reservation, got %s", recFreshRetry.Body.String())
 	}
-	retryJob := <-b.queue
+	retryJob, _ := b.tryDequeueJob()
 
 	// [HB-3] shutdown cancellation rolls back matching reservation.
 	cancelCtx, cancel := context.WithCancel(t.Context())
@@ -2912,7 +2915,7 @@ func TestHB1StaleJobDoesNotShortenNewerReservation(t *testing.T) {
 	if !strings.Contains(recZero1.Body.String(), `"queued"`) {
 		t.Fatalf("expected DedupTTL=0 webhook queued, got %s", recZero1.Body.String())
 	}
-	zeroJob := <-bZero.queue
+	zeroJob, _ := bZero.tryDequeueJob()
 	bZero.ProcessJob(t.Context(), zeroJob) // Telegram failure with DedupTTL=0
 	holmesMode.Store(1)
 	bZero.ProcessJob(t.Context(), zeroJob) // 429 rate limit with DedupTTL=0
