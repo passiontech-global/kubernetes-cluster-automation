@@ -5,6 +5,7 @@ package hostconfig
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -228,6 +229,69 @@ func TestHubMetricsFWSkipsContainer(t *testing.T) {
 	}
 	if hostExists(r, "/etc/systemd/system/prometheus-node-exporter.service.d/textfile.conf") {
 		t.Fatal("drop-in written on a non-standalone host")
+	}
+}
+
+func TestHubMetricsFWPrunesStandaloneGuardOnClusterNode(t *testing.T) {
+	vars := writeVarsDir(t, "")
+	sr := newScripted(nil, nil)
+	sr.FailOn("nft delete table ip6 hubmetrics_guard", errors.New("Error: Could not process rule: No such file or directory"))
+	r, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
+		VarsDir: vars, Runner: sr}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostWrite(t, r, "/etc/systemd/system/hubmetrics-guard.service", "[Service]\n")
+	hostWrite(t, r, "/etc/hubmetrics-guard.nft", "table inet hubmetrics_guard {}\n")
+	hostWrite(t, r, "/etc/systemd/system/hubmetrics-v6-guard.service", "[Service]\n")
+	hostWrite(t, r, "/etc/hubmetrics-v6-guard.nft", "table ip6 hubmetrics_guard {}\n")
+
+	c := loadCyc(t, r, vars, "node-b")
+	c.groupHubMetricsFW()
+	if c.errs != 0 {
+		t.Fatalf("unexpected errs = %d on not-found ip6 table cleanup", c.errs)
+	}
+	for _, want := range []string{
+		"systemctl disable --now hubmetrics-guard.service",
+		"systemctl disable --now hubmetrics-v6-guard.service",
+		"systemctl daemon-reload",
+		"nft delete table inet hubmetrics_guard",
+		"nft delete table ip6 hubmetrics_guard",
+	} {
+		if len(sr.CallsMatching(want)) == 0 {
+			t.Fatalf("missing cleanup call %q in calls=%v", want, sr.Calls())
+		}
+	}
+	for _, p := range []string{
+		"/etc/systemd/system/hubmetrics-guard.service",
+		"/etc/hubmetrics-guard.nft",
+		"/etc/systemd/system/hubmetrics-v6-guard.service",
+		"/etc/hubmetrics-v6-guard.nft",
+	} {
+		if hostExists(r, p) {
+			t.Fatalf("leftover standalone guard file %s not removed", p)
+		}
+	}
+
+	// Idempotent second pass skips systemctl disable/daemon-reload once files are gone.
+	sr.ClearLog()
+	c2 := loadCyc(t, r, vars, "node-b")
+	c2.groupHubMetricsFW()
+	if len(sr.CallsMatching("systemctl disable")) != 0 || len(sr.CallsMatching("systemctl daemon-reload")) != 0 {
+		t.Fatalf("unexpected systemctl calls after cleanup: %v", sr.Calls())
+	}
+
+	// Real nft failure increments c.errs.
+	srErr := newScripted(nil, nil)
+	srErr.FailOn("nft delete table inet hubmetrics_guard", errors.New("operation not permitted"))
+	rErr, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(), VarsDir: vars, Runner: srErr}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cErr := loadCyc(t, rErr, vars, "node-b")
+	cErr.groupHubMetricsFW()
+	if cErr.errs == 0 {
+		t.Fatal("expected c.errs > 0 on EPERM deleting hubmetrics_guard nft table")
 	}
 }
 

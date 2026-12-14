@@ -18,10 +18,20 @@ type backend struct {
 	discovered bool
 }
 
-// up reports whether HAProxy considers the backend usable. An
-// admin-disabled server reports MAINT — it must not count toward the
-// drain fence even if its API probes are fresh.
-func (b backend) up() bool { return strings.HasPrefix(b.Status, "UP") }
+// up reports whether HAProxy considers the backend eligible for
+// traffic. An admin-disabled server reports MAINT and a failed health
+// check reports DOWN — neither must count toward the drain fence. A
+// server without health checks reports "no check" and still receives
+// traffic until drained.
+func (b backend) up() bool {
+	return strings.HasPrefix(b.Status, "UP") || b.Status == "no check"
+}
+
+// down reports whether HAProxy's own health check already marked the
+// backend out of rotation (DOWN / NOLB).
+func (b backend) down() bool {
+	return strings.HasPrefix(b.Status, "DOWN") || strings.HasPrefix(b.Status, "NOLB")
+}
 
 // maint reports an admin-disabled server (disable via socket, or the
 // disable restored from server-state-file after a HAProxy restart).

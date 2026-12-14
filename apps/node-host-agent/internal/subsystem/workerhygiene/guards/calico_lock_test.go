@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
@@ -368,6 +369,57 @@ func TestCalicoLockPeerReadinessAndLease(t *testing.T) {
 		}
 		if !patchSeenBeforeDelete {
 			t.Fatal("StampPodHealed node patch must be issued BEFORE Pods().Delete")
+		}
+	})
+
+	t.Run("unsynced census falls back to direct pod List", func(t *testing.T) {
+		d, f := gDeps(t)
+		d.Cfg.NodeName = "node-a"
+		// Unstarted ClusterCensus has HasSynced() == false -> Pods() returns ok=false.
+		d.Cfg.Census = kubeutil.NewClusterCensus(f.CS, nil)
+		localFelix := makeCalicoPod("kube-system", "calico-node-aaaaa", "node-a", "uid-local", true)
+		readyPeer := makeCalicoPod("kube-system", "calico-node-bbbbb", "node-b", "uid-peer", true)
+		for _, p := range []*corev1.Pod{localFelix, readyPeer} {
+			if _, err := f.CS.CoreV1().Pods("kube-system").Create(ctx, p, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		c := &CalicoCheck{d: d}
+		if !c.tryRestartCalicoPod(ctx, nil, localFelix, calicoRestartOpts{
+			kindLabel:          "route-stall",
+			actionCounterLabel: "pod_delete",
+			actionReason:       "census-fallback",
+		}) {
+			t.Fatal("expected direct pod List fallback to succeed when ClusterCensus is unsynced and Ready peer exists")
+		}
+		if _, err := f.CS.CoreV1().Pods("kube-system").Get(ctx, localFelix.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected local calico-node pod deleted via fallback, err=%v", err)
+		}
+	})
+
+	t.Run("unsynced census fallback still aborts when 0 peers are Ready", func(t *testing.T) {
+		d, f := gDeps(t)
+		d.Cfg.NodeName = "node-a"
+		d.Cfg.Census = kubeutil.NewClusterCensus(f.CS, nil)
+		localFelix := makeCalicoPod("kube-system", "calico-node-aaaaa", "node-a", "uid-local", true)
+		unreadyPeer := makeCalicoPod("kube-system", "calico-node-bbbbb", "node-b", "uid-peer", false)
+		for _, p := range []*corev1.Pod{localFelix, unreadyPeer} {
+			if _, err := f.CS.CoreV1().Pods("kube-system").Create(ctx, p, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		c := &CalicoCheck{d: d}
+		if c.tryRestartCalicoPod(ctx, nil, localFelix, calicoRestartOpts{
+			kindLabel:          "route-stall",
+			actionCounterLabel: "pod_delete",
+			actionReason:       "census-fallback-0peer",
+		}) {
+			t.Fatal("expected abort when fallback pod List finds 0 Ready peers")
+		}
+		if _, err := f.CS.CoreV1().Pods("kube-system").Get(ctx, localFelix.Name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("local calico-node pod must survive 0-peer abort: %v", err)
 		}
 	})
 }
