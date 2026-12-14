@@ -32,6 +32,7 @@ import (
 func (c *cyc) groupHubMetricsFW() {
 	r, ctx := c.r, c.ctx
 	if !r.cfg.Standalone {
+		c.pruneHubMetricsFW()
 		return
 	}
 	c.hubMetricsNodeExporter()
@@ -49,6 +50,31 @@ ExecStart=/usr/bin/prometheus-node-exporter --collector.textfile.directory=/var/
 	}
 	c.convergeHubMetricsFW()
 	r.ensureService(ctx, "prometheus-node-exporter.service", true, true)
+}
+
+// pruneHubMetricsFW removes standalone hubmetrics-guard units, rulesets, and
+// live nftables tables once the node has joined a Kubernetes cluster, where
+// host_internal_ports_guard supersedes hubmetrics_guard.
+func (c *cyc) pruneHubMetricsFW() {
+	r, ctx := c.r, c.ctx
+	if r.fileExists("/etc/systemd/system/hubmetrics-guard.service") {
+		_ = r.sysd().DisableNow(ctx, "hubmetrics-guard.service")
+	}
+	rm1, _ := r.removeManaged("/etc/systemd/system/hubmetrics-guard.service")
+	_, _ = r.removeManaged("/etc/hubmetrics-guard.nft")
+	if rm1 {
+		r.daemonReload(ctx)
+	}
+	c.pruneLegacyHubMetricsV6Unit()
+	for _, fam := range []string{"inet", "ip6"} {
+		if out, err := r.run(ctx, "nft", "delete", "table", fam, "hubmetrics_guard"); err != nil {
+			msg := strings.ToLower(out + " " + err.Error())
+			if !strings.Contains(msg, "no such file or directory") &&
+				!strings.Contains(msg, "not found") {
+				c.err("hub-metrics-fw: nft delete table failed", "family", fam, "error", err, "output", strings.TrimSpace(out))
+			}
+		}
+	}
 }
 
 // hubMetricsNodeExporter ports the node_exporter_hub.yaml install

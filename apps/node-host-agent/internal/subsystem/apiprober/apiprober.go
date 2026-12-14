@@ -44,10 +44,11 @@
 // SAFETY FENCES (ported 1:1):
 //   - NEVER disable the last usable backend — at least one backend
 //     fresh this cycle must remain taking traffic.
-//   - A TCP-unreachable backend is left alone (HAProxy's tcp-check
-//     already marked it DOWN). But a TCP-alive backend whose queries
-//     fail FailCycles in a row is an apiserver stall/wedge — worse
-//     than DOWN — and is drained like a wedge. Failures classified
+//   - A TCP-unreachable backend is left alone only when HAProxy's own
+//     health-check already marked it DOWN/NOLB. When HAProxy lacks a
+//     health check ("no check") or still routes traffic to it (UP),
+//     repeated TCP preflight failures feed the DEAD verdict and drain
+//     the backend just like stalled API queries. Failures classified
 //     probe-side (credential file unreadable, auth 401/403, TLS
 //     trust, request build) are NOT apiserver evidence — the cycle
 //     is inconclusive for that backend, counts neither fresh nor

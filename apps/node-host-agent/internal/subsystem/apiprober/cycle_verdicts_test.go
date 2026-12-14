@@ -138,25 +138,68 @@ func TestSimultaneousWedgeDrainsNothing(t *testing.T) {
 	}
 }
 
-func TestTCPUnreachableSkipped(t *testing.T) {
+func TestTCPUnreachableSkippedWhenHAProxyDown(t *testing.T) {
 	bad := newAPIStub(t)
 	good := newAPIStub(t)
 	ha := newFakeHAProxy(t,
 		[2]string{"hub1", bad.addr()},
 		[2]string{"hub2", good.addr()},
 	)
+	ha.statuses["hub1"] = "DOWN"
 	p := fixture(t, ha, ModeEnforce, map[string]bool{bad.addr(): false})
-	bad.set(100, 200) // would wedge — but TCP down wins
+	bad.set(100, 200) // would wedge — but HAProxy tcp-check already marked it DOWN
 	good.set(50, 50)
 	for i := 0; i < 3; i++ {
 		p.Cycle(context.Background())
 	}
 
 	if hasCmd(ha.commands(), "disable server kube_apiserver/hub1") {
-		t.Fatalf("unreachable backend got disabled: %v", ha.commands())
+		t.Fatalf("HAProxy-DOWN unreachable backend got disabled: %v", ha.commands())
 	}
 	if got := promtest.ToFloat64(p.probeFailures.WithLabelValues("hub1", "tcp")); got != 3 {
 		t.Fatalf("tcp probe failures=%v want 3", got)
+	}
+}
+
+func TestTCPUnreachableDrainsWhenHAProxyLacksCheckOrStillActive(t *testing.T) {
+	for _, status := range []string{"UP", "no check"} {
+		t.Run(status, func(t *testing.T) {
+			bad := newAPIStub(t)
+			good := newAPIStub(t)
+			ha := newFakeHAProxy(t,
+				[2]string{"hub1", bad.addr()},
+				[2]string{"hub2", good.addr()},
+			)
+			ha.statuses["hub1"] = status
+			ha.statuses["hub2"] = status
+			reach := map[string]bool{bad.addr(): false, good.addr(): true}
+			p := fixture(t, ha, ModeEnforce, reach)
+			good.set(50, 50)
+
+			p.Cycle(context.Background())
+			if hasCmd(ha.commands(), "disable server kube_apiserver/hub1") {
+				t.Fatalf("hub1 drained prematurely on cycle 1: %v", ha.commands())
+			}
+			p.Cycle(context.Background()) // qfail #2 == FailCycles -> drain
+			if !hasCmd(ha.commands(), "disable server kube_apiserver/hub1") {
+				t.Fatalf("expected unreachable %q backend drained after FailCycles, cmds=%v", status, ha.commands())
+			}
+			if got := promtest.ToFloat64(p.enabled.WithLabelValues("hub2")); got != 1 {
+				t.Fatalf("enabled{hub2}=%v want 1", got)
+			}
+
+			// Recovery once TCP reachable and queries fresh for RecoverCycles.
+			ha.mu.Lock()
+			reach[bad.addr()] = true
+			ha.mu.Unlock()
+			bad.set(60, 60)
+			for i := 0; i < 3; i++ {
+				p.Cycle(context.Background())
+			}
+			if !hasCmd(ha.commands(), "enable server kube_apiserver/hub1") {
+				t.Fatalf("expected %q backend re-enabled after recovery, cmds=%v", status, ha.commands())
+			}
+		})
 	}
 }
 

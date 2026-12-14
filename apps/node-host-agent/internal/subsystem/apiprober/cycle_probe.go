@@ -130,15 +130,40 @@ func (p *Prober) probeOne(ctx context.Context, b *backend,
 		return v
 	}
 
-	// TCP preflight: unreachable → HAProxy tcp-check owns the
-	// verdict; we neither count it fresh nor stale.
+	// TCP preflight: skip only when HAProxy already marked the backend
+	// DOWN/NOLB via its own health check. When HAProxy has no check
+	// ("no check") or still considers the backend active/UP, treat
+	// persistent TCP failure as DEAD toward FailCycles so dead backends
+	// are drained instead of blackholing traffic indefinitely.
 	if err := p.tcpPreflight(ctx, b.Addr); err != nil {
 		if ctx.Err() != nil {
 			return v
 		}
-		log.Info("probe: unreachable — skip (haproxy health-check owns it)",
-			"backend", b.Name, "addr", b.Addr, "error", err)
 		p.probeFailures.WithLabelValues(b.Name, "tcp").Inc()
+		if b.down() {
+			log.Info("probe: unreachable — skip (haproxy already DOWN)",
+				"backend", b.Name, "addr", b.Addr, "status", b.Status, "error", err)
+			resetBackendFailureStreaks(st)
+			st.qfail = 0
+			return v
+		}
+		if st.probeErr != "" {
+			st.probeErr = ""
+			log.Info("probe: probe-side errors cleared — backend TCP-unreachable",
+				"backend", b.Name, "addr", b.Addr)
+		}
+		st.qfail++
+		resetBackendFailureStreaks(st)
+		if st.qfail >= p.eff.failCycles {
+			v.stale = true
+			log.Info("DEAD: backend TCP-unreachable while HAProxy not DOWN — drain from VIP",
+				"backend", b.Name, "addr", b.Addr, "status", b.Status,
+				"qfail", st.qfail, "error", err)
+		} else {
+			log.Info("probe: unreachable while HAProxy not DOWN — not draining yet",
+				"backend", b.Name, "addr", b.Addr, "status", b.Status,
+				"qfail", st.qfail, "failCycles", p.eff.failCycles, "error", err)
+		}
 		return v
 	}
 	if ctx.Err() != nil {
@@ -202,10 +227,7 @@ func (p *Prober) probeOne(ctx context.Context, b *backend,
 		// the frozen baseline belong to the pre-outage episode —
 		// carried across, a gap streak would merge two separate
 		// incidents and the stale prevCache is no comparable.
-		st.frozen = 0
-		st.fail = 0
-		st.ok = 0
-		st.hasPrev = false
+		resetBackendFailureStreaks(st)
 		p.probeFailures.WithLabelValues(b.Name, "query").Inc()
 		if st.qfail >= p.eff.failCycles {
 			v.stale = true
@@ -345,6 +367,13 @@ func (p *Prober) probeOne(ctx context.Context, b *backend,
 		}
 	}
 	return v
+}
+
+func resetBackendFailureStreaks(st *backendState) {
+	st.frozen = 0
+	st.fail = 0
+	st.ok = 0
+	st.hasPrev = false
 }
 
 func (p *Prober) foreignDrainOwners(svname string) ([]string, bool) {
