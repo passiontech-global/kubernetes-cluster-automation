@@ -16,6 +16,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
@@ -62,9 +63,12 @@ const (
 	ConditionModeFull = "full"
 	// ConditionModeSparse materializes only ~15 Tier-A Core conditions +
 	// active/24h-tombstoned Tier-B Signal conditions + NodeHealthDigest.
-	ConditionModeSparse  = "sparse"
-	defaultConditionMode = ConditionModeFull
-	sparseTombstoneTTL   = 24 * time.Hour
+	ConditionModeSparse         = "sparse"
+	defaultConditionMode        = ConditionModeFull
+	sparseTombstoneTTL          = 24 * time.Hour
+	defaultHealthLeaseEnabled   = false
+	defaultHealthLeaseNamespace = nodecond.HealthReportDefaultNamespace
+	defaultHealthLeaseDuration  = 10 * time.Minute
 
 	// NPD-monitor port defaults — see the npd subpackage. The
 	// DaemonSet runs hostPID and bind-mounts host /dev/kmsg at
@@ -110,12 +114,14 @@ type Config struct {
 	// evidence consumers like node-hang-precordon use to distrust a
 	// condition whose writer may be dead. <=0 →
 	// defaultHeartbeatInterval (2m).
-	HeartbeatInterval time.Duration
-	EventNamespace    string        // ns the Events are created in
-	ConditionMode     string        // "full" (default) or "sparse" (Tier-1 opt-in)
-	StaleThreshold    time.Duration // last-run age → WatchdogStale=True
-	LogLookback       time.Duration // first-scan replay window (NPD lookback parity)
-	EventDedupTTL     time.Duration // series-aggregation window per reason+message
+	HeartbeatInterval    time.Duration
+	EventNamespace       string        // ns the Events are created in
+	ConditionMode        string        // "full" (default) or "sparse" (Tier-1 opt-in)
+	HealthLeaseEnabled   bool          // Wave 18 Tier-2 off-node NodeHealthReport Lease projection (opt-in)
+	HealthLeaseNamespace string        // namespace for NodeHealthReport Leases (default "node-ops")
+	StaleThreshold       time.Duration // last-run age → WatchdogStale=True
+	LogLookback          time.Duration // first-scan replay window (NPD lookback parity)
+	EventDedupTTL        time.Duration // series-aggregation window per reason+message
 
 	// --- NPD monitor port (the npd subpackage) ---
 	KmsgFile           string   // kernel ring source; <HostRoot>/dev/kmsg is the fallback
@@ -158,6 +164,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.EventNamespace == "" {
 		c.EventNamespace = defaultEventNamespace
+	}
+	if c.HealthLeaseNamespace == "" {
+		c.HealthLeaseNamespace = defaultHealthLeaseNamespace
 	}
 	c.ConditionMode = strings.ToLower(strings.TrimSpace(c.ConditionMode))
 	switch c.ConditionMode {

@@ -131,18 +131,20 @@ type sweepSnapshot struct {
 	nodes  memo[[]corev1.Node]
 	slices memo[[]discoveryv1.EndpointSlice]
 	//nolint:staticcheck // SA1019: shared sweep census for endpoints-hygiene check.
-	endpoints       memo[[]corev1.Endpoints]
-	services        memo[[]corev1.Service]
-	serviceCIDRs    memo[[]networkingv1.ServiceCIDR]
-	serviceAccounts memo[[]corev1.ServiceAccount]
-	namespaces      memo[[]corev1.Namespace]
-	events          memo[[]corev1.Event]
-	pvcs            memo[[]corev1.PersistentVolumeClaim]
-	pvs             memo[[]corev1.PersistentVolume]
-	statefulSets    memo[[]appsv1.StatefulSet]
-	deployments     memo[[]appsv1.Deployment]
-	daemonSets      memo[[]appsv1.DaemonSet]
-	leases          memo[[]coordinationv1.Lease]
+	endpoints         memo[[]corev1.Endpoints]
+	services          memo[[]corev1.Service]
+	serviceCIDRs      memo[[]networkingv1.ServiceCIDR]
+	serviceAccounts   memo[[]corev1.ServiceAccount]
+	namespaces        memo[[]corev1.Namespace]
+	events            memo[[]corev1.Event]
+	pvcs              memo[[]corev1.PersistentVolumeClaim]
+	pvs               memo[[]corev1.PersistentVolume]
+	statefulSets      memo[[]appsv1.StatefulSet]
+	deployments       memo[[]appsv1.Deployment]
+	daemonSets        memo[[]appsv1.DaemonSet]
+	leases            memo[[]coordinationv1.Lease]
+	nodeHealthLeases  memo[[]coordinationv1.Lease]
+	nodeHealthReports memo[map[string]kube.NodeHealthReportEntry]
 	// Lazy workload censuses — populated only when a check actually
 	// asks (the plan's "lazy getters"): ReplicaSets ride the
 	// metadata-only path (ObjectMeta is all the ownership joins
@@ -342,7 +344,7 @@ func newSweepSnapshot(ctx context.Context, nowFn func() time.Time) *sweepSnapsho
 		&s.pods, &s.nodes, &s.slices, &s.endpoints,
 		&s.services, &s.serviceCIDRs, &s.serviceAccounts, &s.namespaces, &s.events,
 		&s.pvcs, &s.pvs, &s.statefulSets, &s.deployments,
-		&s.daemonSets, &s.leases,
+		&s.daemonSets, &s.leases, &s.nodeHealthLeases, &s.nodeHealthReports,
 		&s.replicaSets, &s.typedReplicaSets, &s.cronJobs, &s.jobs, &s.pdbs,
 		&s.validatingWebhooks, &s.mutatingWebhooks,
 		&s.ingresses, &s.ingressClasses, &s.storageClasses,

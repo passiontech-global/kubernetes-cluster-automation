@@ -12,6 +12,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -291,9 +292,9 @@ type nodeHangSuppressOpts struct {
 	sharedNetwork  bool
 }
 
-func nodeHangLatch(n *corev1.Node, now time.Time, opts nodeHangSuppressOpts) (latch, stale string) {
+func nodeHangLatch(n *corev1.Node, report *nodecond.NodeHealthReport, now time.Time, opts nodeHangSuppressOpts) (latch, stale string) {
 	fused := func(t corev1.NodeConditionType, fuse time.Duration) *corev1.NodeCondition {
-		c := kube.NodeCondition(n, t)
+		c := kube.NodeConditionWithReport(n, report, t, now, nodeHangCondHeartbeatMaxAge)
 		if c == nil || c.Status != corev1.ConditionTrue ||
 			c.LastTransitionTime.IsZero() ||
 			now.Sub(c.LastTransitionTime.Time) < fuse {
@@ -371,7 +372,7 @@ func nodeHangLatch(n *corev1.Node, now time.Time, opts nodeHangSuppressOpts) (la
 // conservative (a dead reporter can't prove the node recovered;
 // lifting the cordon on stale data would reschedule onto a node
 // that may still be hung).
-func nodeHangLatchActive(n *corev1.Node, opts nodeHangSuppressOpts) bool {
+func nodeHangLatchActive(n *corev1.Node, report *nodecond.NodeHealthReport, now time.Time, opts nodeHangSuppressOpts) bool {
 	bands := [][]corev1.NodeConditionType{
 		nodeHangConds,
 		nodeClockSkewConds,
@@ -412,8 +413,13 @@ func nodeHangLatchActive(n *corev1.Node, opts nodeHangSuppressOpts) bool {
 					continue
 				}
 			}
-			if c := kube.NodeCondition(n, t); c != nil &&
-				c.Status == corev1.ConditionTrue {
+			if c := kube.NodeCondition(n, t); c != nil {
+				if c.Status == corev1.ConditionTrue {
+					return true
+				}
+				continue
+			}
+			if kube.NodeConditionTrueWithReport(n, report, t, now, 0) {
 				return true
 			}
 		}
@@ -444,6 +450,19 @@ func (p *nodeHangCheck) run(ctx context.Context, sc *probefw.SweepContext) probe
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
 	}
+	_, leaseErr := p.deps.AllNodeHealthReportLeases(ctx)
+	leaseReadFailed := leaseErr != nil && !apierrors.IsForbidden(leaseErr)
+	if leaseReadFailed {
+		log.Info("WARN: NodeHealthReport lease list failed — holding stamped precordons (fail closed)",
+			"error", leaseErr)
+	}
+	reports, _ := p.deps.AllNodeHealthReports(ctx)
+	reportFor := func(name string) *nodecond.NodeHealthReport {
+		if entry, ok := reports[name]; ok {
+			return &entry.Report
+		}
+		return nil
+	}
 	corr, corrErr := p.deps.FleetFaultCorrelator(ctx)
 	pol := heal.ResolvePolicy(ctx, p.deps.Policy)
 	workers, cordoned, nebulaIsolated, nodeOverloaded, storageFabric := 0, 0, 0, 0, 0
@@ -453,16 +472,23 @@ func (p *nodeHangCheck) run(ctx context.Context, sc *probefw.SweepContext) probe
 			continue
 		}
 		workers++
+		rep := reportFor(n.Name)
 		if c := kube.NodeCondition(n, corev1.NodeConditionType(nodecond.NebulaIsolated)); c != nil &&
 			c.Status == corev1.ConditionTrue {
+			nebulaIsolated++
+		} else if c == nil && kube.NodeConditionTrueWithReport(n, rep, corev1.NodeConditionType(nodecond.NebulaIsolated), now, nodeHangCondHeartbeatMaxAge) {
 			nebulaIsolated++
 		}
 		if c := kube.NodeCondition(n, corev1.NodeConditionType(nodecond.NodeOverloaded)); c != nil &&
 			c.Status == corev1.ConditionTrue {
 			nodeOverloaded++
+		} else if c == nil && kube.NodeConditionTrueWithReport(n, rep, corev1.NodeConditionType(nodecond.NodeOverloaded), now, nodeHangCondHeartbeatMaxAge) {
+			nodeOverloaded++
 		}
 		if c := kube.NodeCondition(n, corev1.NodeConditionType(nodecond.StorageFabricDegraded)); c != nil &&
 			c.Status == corev1.ConditionTrue {
+			storageFabric++
+		} else if c == nil && kube.NodeConditionTrueWithReport(n, rep, corev1.NodeConditionType(nodecond.StorageFabricDegraded), now, nodeHangCondHeartbeatMaxAge) {
 			storageFabric++
 		}
 	}
@@ -584,9 +610,10 @@ func (p *nodeHangCheck) run(ctx context.Context, sc *probefw.SweepContext) probe
 		}
 		// Auto-uncordon / stale-stamp sweep — only nodes THIS check
 		// cordoned carry the stamp; everything else is left alone.
+		rep := reportFor(n.Name)
 		if kube.EffectiveAnno(ctx, n, nodeHangPreCordonAnno) == nodeHangPreCordonValue {
 			switch {
-			case n.Spec.Unschedulable && !nodeHangLatchActive(n, suppressOpts):
+			case n.Spec.Unschedulable && !leaseReadFailed && !nodeHangLatchActive(n, rep, now, suppressOpts):
 				uncordon = append(uncordon, n.Name)
 			case !n.Spec.Unschedulable:
 				staleStamp = append(staleStamp, n.Name)
@@ -595,7 +622,7 @@ func (p *nodeHangCheck) run(ctx context.Context, sc *probefw.SweepContext) probe
 		if _, zf := corr.NodeInFaultedZone(n); zf {
 			continue
 		}
-		latch, stale := nodeHangLatch(n, now, suppressOpts)
+		latch, stale := nodeHangLatch(n, rep, now, suppressOpts)
 		if stale != "" {
 			// Stale heartbeat = the condition's writer may be dead —
 			// the True value is not cordon evidence, but a dead

@@ -17,32 +17,35 @@ import (
 )
 
 const (
-	// Current NodeCondition budget ceiling. Bumping these requires an explicit
-	// architectural review of Node.status / Kine row-size impact.
+	// Wave 18 Tier-2 permanent NodeCondition freeze ceiling.
+	// Future Wave 18+ diagnostics MUST project through NodeHealthReport Leases
+	// (libs/hostkit/nodecond/health_report.go) instead of adding new permanent
+	// corev1.Node conditions.
 	nodeConditionDefBudget   = 95
 	nodeConditionTotalBudget = 97
 	tierACoreBudget          = 15
 )
 
-// TestNodeConditionBudget is a CI gate ensuring future Waves cannot silently
-// expand the permanent NodeCondition surface past the reviewed budget.
+// TestNodeConditionBudget is the Wave 18 Tier-2 permanent freeze gate ensuring
+// future Waves cannot expand the permanent NodeCondition surface past the
+// frozen budget; new diagnostics must emit via NodeHealthReport Lease projection.
 func TestNodeConditionBudget(t *testing.T) {
 	if len(conditionOrder) > nodeConditionDefBudget {
-		t.Fatalf("conditionOrder grew to %d > budget %d — explicit budget review required",
+		t.Fatalf("conditionOrder grew to %d > Wave 18 permanent freeze cap %d — project new diagnostics via NodeHealthReport Lease instead",
 			len(conditionOrder), nodeConditionDefBudget)
 	}
 	if len(conditionDefs) > nodeConditionDefBudget {
-		t.Fatalf("conditionDefs grew to %d > budget %d — explicit budget review required",
+		t.Fatalf("conditionDefs grew to %d > Wave 18 permanent freeze cap %d — project new diagnostics via NodeHealthReport Lease instead",
 			len(conditionDefs), nodeConditionDefBudget)
 	}
 	e := fixture(t)
 	total := len(conditionDefs) + len(e.r.monitors.EvalConditions())
 	if total > nodeConditionTotalBudget {
-		t.Fatalf("total evaluated permanent conditions = %d > budget %d — explicit budget review required",
+		t.Fatalf("total evaluated permanent conditions = %d > Wave 18 permanent freeze cap %d — project new diagnostics via NodeHealthReport Lease instead",
 			total, nodeConditionTotalBudget)
 	}
 	if len(tierACoreConditions) > tierACoreBudget {
-		t.Fatalf("tierACoreConditions grew to %d > budget %d",
+		t.Fatalf("tierACoreConditions grew to %d > Wave 18 Tier-A freeze cap %d",
 			len(tierACoreConditions), tierACoreBudget)
 	}
 	known := make(map[corev1.NodeConditionType]bool, total)

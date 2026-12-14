@@ -20,10 +20,12 @@ import (
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/helmprune"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 // AllEndpointSlices is the discovery twin — the shared census the
@@ -186,6 +188,38 @@ func (d *Deps) AllLeases(ctx context.Context) ([]coordinationv1.Lease, error) {
 		return kube.ListAll(lctx,
 			snapshotListOpts(),
 			kube.Leases(d.CS, metav1.NamespaceAll))
+	})
+}
+
+// AllNodeHealthReportLeases lists the per-node NodeHealthReport Leases in
+// node-ops (LabelSelector passiontech.dev/projection=node-health-report, RV="0"),
+// memoized once per sweep so condition consumers and orphan Lease GC share one
+// namespaced read (0 API calls if neither runs).
+func (d *Deps) AllNodeHealthReportLeases(ctx context.Context) ([]coordinationv1.Lease, error) {
+	s := sweepSnap(ctx)
+	return s.nodeHealthLeases.get(ctx, func(bool) ([]coordinationv1.Lease, error) {
+		lctx, cancel := s.listCtx(ctx)
+		defer cancel()
+		return kube.ListNodeHealthReportLeases(lctx, d.CS, nodecond.HealthReportDefaultNamespace)
+	})
+}
+
+// AllNodeHealthReports returns the memoized per-sweep map of decoded off-node
+// NodeHealthReports keyed by node name. API/RBAC errors fail soft (logging
+// and returning an empty map with nil error) so callers fall back to
+// Node.status.Conditions.
+func (d *Deps) AllNodeHealthReports(ctx context.Context) (map[string]kube.NodeHealthReportEntry, error) {
+	s := sweepSnap(ctx)
+	return s.nodeHealthReports.get(ctx, func(bool) (map[string]kube.NodeHealthReportEntry, error) {
+		lctx, cancel := s.detachCallerCtx(ctx)
+		defer cancel()
+		leases, err := d.AllNodeHealthReportLeases(lctx)
+		if err != nil {
+			logf.FromContext(lctx).Info("WARN: failed to list NodeHealthReport leases (fail-soft)",
+				"namespace", nodecond.HealthReportDefaultNamespace, "error", err)
+			return map[string]kube.NodeHealthReportEntry{}, nil
+		}
+		return kube.ParseNodeHealthReports(lctx, leases), nil
 	})
 }
 

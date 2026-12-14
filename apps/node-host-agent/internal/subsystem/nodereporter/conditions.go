@@ -404,6 +404,10 @@ func (r *Reporter) syncConditions(ctx context.Context) error {
 		}
 	}
 
+	if r.cfg.HealthLeaseEnabled {
+		r.syncHealthLease(ctx, node, all, live, now)
+	}
+
 	toSync := all
 	var evictTypes []corev1.NodeConditionType
 	if r.isSparseMode() {
