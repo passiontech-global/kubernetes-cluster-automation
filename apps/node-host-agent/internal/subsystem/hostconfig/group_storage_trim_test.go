@@ -1,6 +1,8 @@
 package hostconfig
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -115,6 +117,125 @@ func TestFstrimTimerConverge(t *testing.T) {
 		c.convergeFstrimTimer()
 		if !hostExists(r, fstrimTimerDropIn) {
 			t.Fatal("unmanaged drop-in should be preserved")
+		}
+	})
+}
+
+func TestFstrimCronAndDisableCleanup(t *testing.T) {
+	mkDanglingSymlink := func(t *testing.T, r *Reconciler, hostRel, target string) {
+		t.Helper()
+		dst := r.hp(hostRel)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("explicit false removes drop_caches and hourly fstrim idempotently", func(t *testing.T) {
+		vars := writeVarsDir(t, "fstrim_timer_enabled: false\n")
+		sr := newScripted(nil, nil)
+		r, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
+			VarsDir: vars, Runner: sr}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hostWrite(t, r, cronHourlyFree, "#!/bin/sh\necho 1 > /proc/sys/vm/drop_caches\n")
+		hostWrite(t, r, cronHourlyFstrim, "#!/bin/sh\nfstrim /\n")
+		c := loadCyc(t, r, vars, "node-b")
+		c.convergeFstrimTimer()
+		if c.errs != 0 {
+			t.Fatalf("errs=%d, want 0", c.errs)
+		}
+		if hostExists(r, cronHourlyFree) {
+			t.Fatal("/etc/cron.hourly/free was not removed")
+		}
+		if hostExists(r, cronHourlyFstrim) {
+			t.Fatal("/etc/cron.hourly/fstrim was not removed")
+		}
+		sr.ClearLog()
+		c.convergeFstrimTimer()
+		if c.errs != 0 || len(sr.Calls()) != 0 {
+			t.Fatalf("second cycle not idempotent: errs=%d calls=%v", c.errs, sr.Calls())
+		}
+	})
+
+	t.Run("unset removes drop_caches and hourly fstrim without disabling timer", func(t *testing.T) {
+		vars := writeVarsDir(t, "")
+		sr := newScripted(nil, nil)
+		r, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
+			VarsDir: vars, Runner: sr}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hostWrite(t, r, cronHourlyFree, "#!/bin/sh\necho 1 > /proc/sys/vm/drop_caches\n")
+		hostWrite(t, r, cronHourlyFstrim, "#!/bin/sh\nfstrim /\n")
+		timerLink := "/etc/systemd/system/timers.target.wants/fstrim.timer"
+		mkDanglingSymlink(t, r, timerLink, "/lib/systemd/system/fstrim.timer")
+
+		c := loadCyc(t, r, vars, "node-b")
+		c.convergeFstrimTimer()
+		if hostExists(r, cronHourlyFree) || hostExists(r, cronHourlyFstrim) {
+			t.Fatal("expected /etc/cron.hourly/{free,fstrim} removed when unset")
+		}
+		if _, err := os.Lstat(r.hp(timerLink)); err != nil {
+			t.Fatalf("timer symlink should stay untouched when unset: %v", err)
+		}
+		if n := len(sr.CallsMatching("systemctl disable")); n != 0 {
+			t.Fatalf("unexpected systemctl disable when unset: %v", sr.Calls())
+		}
+	})
+
+	t.Run("enabled removes drop_caches but preserves hourly fstrim", func(t *testing.T) {
+		vars := writeVarsDir(t, "fstrim_timer_enabled: true\n")
+		sr := newScripted(nil, nil)
+		r, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
+			VarsDir: vars, Runner: sr}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hostWrite(t, r, "/usr/lib/systemd/system/fstrim.timer", "[Timer]\nOnCalendar=weekly\n")
+		hostWrite(t, r, cronHourlyFree, "#!/bin/sh\necho 1 > /proc/sys/vm/drop_caches\n")
+		hostWrite(t, r, cronHourlyFstrim, "#!/bin/sh\nfstrim /\n")
+
+		c := loadCyc(t, r, vars, "node-b")
+		c.convergeFstrimTimer()
+		if hostExists(r, cronHourlyFree) {
+			t.Fatal("/etc/cron.hourly/free should still be removed when timer enabled")
+		}
+		if !hostExists(r, cronHourlyFstrim) {
+			t.Fatal("/etc/cron.hourly/fstrim should not be removed by enabled branch")
+		}
+	})
+
+	t.Run("explicit false disables dangling fstrim.timer symlink idempotently", func(t *testing.T) {
+		for _, hostPath := range fstrimTimerHostPaths {
+			t.Run(filepath.Base(filepath.Dir(hostPath)), func(t *testing.T) {
+				vars := writeVarsDir(t, "fstrim_timer_enabled: false\n")
+				sr := newScripted(nil, nil)
+				r, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
+					VarsDir: vars, Runner: sr}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mkDanglingSymlink(t, r, hostPath, "/lib/systemd/system/fstrim.timer")
+
+				c := loadCyc(t, r, vars, "node-b")
+				c.convergeFstrimTimer()
+				if n := len(sr.CallsMatching("systemctl disable --now fstrim.timer")); n != 1 {
+					t.Fatalf("expected 1 DisableNow call for %s, got %v", hostPath, sr.Calls())
+				}
+
+				if err := os.Remove(r.hp(hostPath)); err != nil {
+					t.Fatal(err)
+				}
+				sr.ClearLog()
+				c.convergeFstrimTimer()
+				if n := len(sr.CallsMatching("systemctl disable")); n != 0 {
+					t.Fatalf("expected no DisableNow after symlink removed, got %v", sr.Calls())
+				}
+			})
 		}
 	})
 }
