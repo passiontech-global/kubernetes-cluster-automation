@@ -836,7 +836,10 @@ func TestMobileAndroidAtomicNDKAndUserCapPruning(t *testing.T) {
 
 	duTotal := int64(diskUsage(context.Background(), andRoot))
 	duNdkOld := int64(diskUsage(context.Background(), ndkOld))
-	duTmp := int64(diskUsage(context.Background(), filepath.Join(andRoot, "sdk-extras", ".temp")))
+	fiTmp, err := os.Stat(tmpStale)
+	if err != nil {
+		t.Fatal(err)
+	}
 	fiUserExp, err := os.Stat(userExpired)
 	if err != nil {
 		t.Fatal(err)
@@ -845,7 +848,7 @@ func TestMobileAndroidAtomicNDKAndUserCapPruning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	duAfterAge := duTotal - duNdkOld - duTmp - int64(entryBlocks(fiUserExp))
+	duAfterAge := duTotal - duNdkOld - int64(entryBlocks(fiTmp)) - int64(entryBlocks(fiUserExp))
 
 	p := ccPruner(t, func(c *Config) {
 		c.AndroidHighMark = duAfterAge - 1
@@ -889,8 +892,8 @@ func TestMobileGradleAtomicWrapperAndTransformsPruning(t *testing.T) {
 	trNewFile := ccFile(t, filepath.Join(trNew, "transformed.jar"), 16*1024, 30*time.Minute)
 
 	duTotal := int64(diskUsage(context.Background(), gr))
-	duDaemon := int64(diskUsage(context.Background(), filepath.Join(gr, "daemon")))
-	duWrapOld := int64(diskUsage(context.Background(), wrapOld))
+	duDaemon := int64(diskUsage(context.Background(), filepath.Join(gr, "daemon", "8.14")))
+	duWrapOld := int64(diskUsage(context.Background(), filepath.Join(gr, "wrapper", "dists", "gradle-8.10-bin")))
 	duTrOld := int64(diskUsage(context.Background(), trOld))
 	fiModOld, err := os.Stat(modOld)
 	if err != nil {
