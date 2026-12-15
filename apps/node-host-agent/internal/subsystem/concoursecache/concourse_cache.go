@@ -106,6 +106,16 @@ const (
 	ccBunLow                = 3 << 30
 	ccBunMaxAge             = 15 * 24 * time.Hour // -mtime +14
 	ccBunGraceAge           = 15 * time.Minute
+	ccAndroidHigh           = 4 << 30
+	ccAndroidLow            = 2 << 30
+	ccAndroidMaxAge         = 30 * 24 * time.Hour // -mtime +29 (720h)
+	ccAndroidSDKCritMaxAge  = ccMiseCritMaxAge    // 72h DiskCrit floor for sdk-extras/<tool>/<ver>
+	ccGradleHigh            = 8 << 30
+	ccGradleLow             = 4 << 30
+	ccGradleMaxAge          = 15 * 24 * time.Hour // -mtime +14 (360h)
+	ccBundleHigh            = 2 << 30
+	ccBundleLow             = 1 << 30
+	ccBundleMaxAge          = 15 * 24 * time.Hour // -mtime +14 (360h)
 	ccCiToolKeepCount       = 3
 	ccCiToolMinAge          = 60 * time.Minute
 	ccCtrfLedgerMaxBytes    = 8 << 20
@@ -179,6 +189,20 @@ type Config struct {
 	BunGraceAge time.Duration // in-flight bun extract/install floor (default 15m)
 	BunHighMark int64         // du > 5GiB
 	BunLowMark  int64         // oldest pkgs/files to <= 3GiB
+
+	AndroidMaxAge        time.Duration // android user/ & base max age -mtime +29 (720h)
+	AndroidSDKMaxAge     time.Duration // effective sdk-extras/<tool>/<ver> max age (0 = AndroidMaxAge)
+	AndroidSDKCritMaxAge time.Duration // DiskCrit floor for sdk-extras/<tool>/<ver> (default 72h)
+	AndroidHighMark      int64         // du > 4GiB
+	AndroidLowMark       int64         // trim to <= 2GiB
+
+	GradleMaxAge   time.Duration // gradle -mtime +14 (360h)
+	GradleHighMark int64         // du > 8GiB
+	GradleLowMark  int64         // trim to <= 4GiB
+
+	BundleMaxAge   time.Duration // bundle -mtime +14 (360h)
+	BundleHighMark int64         // du > 2GiB
+	BundleLowMark  int64         // trim to <= 1GiB
 
 	CiToolKeepCount int           // keep latest N ci-tool-* binaries (default 3)
 	CiToolMinAge    time.Duration // min age before pruning excess ci-tool-* (default 60m)
@@ -272,6 +296,9 @@ func (c *Config) capPairs() []capPair {
 		{&c.TurboHighMark, &c.TurboLowMark, ccTurboHigh, ccTurboLow, true},
 		{&c.GoPathHighMark, &c.GoPathLowMark, ccGoPathHigh, ccGoPathLow, true},
 		{&c.BunHighMark, &c.BunLowMark, ccBunHigh, ccBunLow, true},
+		{&c.AndroidHighMark, &c.AndroidLowMark, ccAndroidHigh, ccAndroidLow, false},
+		{&c.GradleHighMark, &c.GradleLowMark, ccGradleHigh, ccGradleLow, true},
+		{&c.BundleHighMark, &c.BundleLowMark, ccBundleHigh, ccBundleLow, true},
 		{&c.NodeDepsHighMark, &c.NodeDepsLowMark, ccNodeDepsHi, ccNodeDepsLow, true},
 		{&c.NodeDepsManifestsHighMark, &c.NodeDepsManifestsLowMark, ccNodeDepsManifestsHigh, ccNodeDepsManifestsLow, true},
 		{&c.NodeDepsOverlaysHighMark, &c.NodeDepsOverlaysLowMark, ccNodeDepsOverlaysHigh, ccNodeDepsOverlaysLow, true},
@@ -331,6 +358,18 @@ func (c *Config) applyDefaults() {
 	}
 	if c.BunGraceAge <= 0 {
 		c.BunGraceAge = ccBunGraceAge
+	}
+	if c.AndroidMaxAge <= 0 {
+		c.AndroidMaxAge = ccAndroidMaxAge
+	}
+	if c.AndroidSDKCritMaxAge <= 0 {
+		c.AndroidSDKCritMaxAge = ccAndroidSDKCritMaxAge
+	}
+	if c.GradleMaxAge <= 0 {
+		c.GradleMaxAge = ccGradleMaxAge
+	}
+	if c.BundleMaxAge <= 0 {
+		c.BundleMaxAge = ccBundleMaxAge
 	}
 	if c.CiToolKeepCount <= 0 {
 		c.CiToolKeepCount = ccCiToolKeepCount
@@ -458,7 +497,7 @@ var knownSharedCacheBuckets = []string{
 	"golangci-lint", "build", "build-app", "coverage", "ci-tool",
 	"sarif", "ctrf", "node-deps", "cas-pkgs", "trivy", "sonar",
 	"nx", "moon", "turbo", "npm", "pnpm", "cargo", "bin",
-	"py-tools", "proto", "uv-tools",
+	"py-tools", "proto", "uv-tools", "android", "gradle", "bundle",
 }
 
 var knownSharedCacheBucketSet = func() map[string]bool {

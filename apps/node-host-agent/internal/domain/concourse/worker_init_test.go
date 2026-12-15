@@ -225,6 +225,19 @@ func TestWorkerInitScaffoldPermOwnership(t *testing.T) {
 			t.Fatalf("pr/%s mode %o, want %o", d, pfi.Mode().Perm(), wantMode)
 		}
 	}
+	for _, sub := range AndroidCacheSubdirs {
+		for _, base := range []string{sc, filepath.Join(sc, "pr")} {
+			p := filepath.Join(base, sub)
+			want = append(want, p)
+			fi, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fi.Mode().Perm() != 0o777 {
+				t.Fatalf("%s mode %o, want 0777", p, fi.Mode().Perm())
+			}
+		}
+	}
 	if fi, err := os.Stat(sc); err != nil {
 		t.Fatal(err)
 	} else if fi.Mode().Perm() != 0o777 || fi.Mode()&os.ModeSticky == 0 {
@@ -923,11 +936,13 @@ func TestWorkerInitReplacesNonDirPRAndDirMarkerAndDeletedExe(t *testing.T) {
 }
 
 func TestWorkerInitCacheDirContract(t *testing.T) {
-	if !slices.Contains(PersistentCacheDirs, "cas-pkgs") {
-		t.Fatal("cas-pkgs must be in PersistentCacheDirs")
-	}
-	if !slices.Contains(ScaffoldCacheDirs, "cas-pkgs") {
-		t.Fatal("cas-pkgs must be in ScaffoldCacheDirs")
+	for _, d := range []string{"cas-pkgs", "android", "gradle", "bundle"} {
+		if !slices.Contains(PersistentCacheDirs, d) {
+			t.Fatalf("%s must be in PersistentCacheDirs", d)
+		}
+		if !slices.Contains(ScaffoldCacheDirs, d) {
+			t.Fatalf("%s must be in ScaffoldCacheDirs", d)
+		}
 	}
 	for _, d := range []string{"build-app", "sarif", "ctrf"} {
 		if !slices.Contains(ScaffoldCacheDirs, d) {
@@ -939,6 +954,30 @@ func TestWorkerInitCacheDirContract(t *testing.T) {
 	}
 	if slices.Contains(ScaffoldCacheDirs, "ytt") || slices.Contains(PersistentCacheDirs, "ytt") {
 		t.Fatal("dead ytt dir must be removed from ScaffoldCacheDirs and PersistentCacheDirs")
+	}
+
+	// Verify /shared-cache/{android,android/sdk-extras,android/user,gradle,bundle}
+	// and pr/ equivalents survive WorkerInit with existing contents intact.
+	cfg := testConfig(t, nil)
+	sc := seedWorkDir(t, cfg.WorkDir)
+	survivePaths := []string{
+		filepath.Join(sc, "android", "sdk-extras", "ndk", "27.1.12297006", "keep"),
+		filepath.Join(sc, "android", "user", "keep"),
+		filepath.Join(sc, "gradle", "caches", "keep"),
+		filepath.Join(sc, "bundle", "ruby", "3.2.0", "keep"),
+		filepath.Join(sc, "pr", "android", "sdk-extras", "ndk", "27.1.12297006", "keep"),
+		filepath.Join(sc, "pr", "android", "user", "keep"),
+		filepath.Join(sc, "pr", "gradle", "caches", "keep"),
+		filepath.Join(sc, "pr", "bundle", "ruby", "3.2.0", "keep"),
+	}
+	for _, p := range survivePaths {
+		mustFile(t, p, "keep")
+	}
+	if err := WorkerInit(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range survivePaths {
+		assertPresent(t, p)
 	}
 }
 

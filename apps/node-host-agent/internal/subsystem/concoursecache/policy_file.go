@@ -46,6 +46,9 @@ type policyBuckets struct {
 	NodeDeps         *policyNodeDeps `yaml:"node_deps" json:"node_deps"`
 	GoPath           *policyCapAge   `yaml:"go_path" json:"go_path"`
 	Bun              *policyCapAge   `yaml:"bun" json:"bun"`
+	Android          *policyCapAge   `yaml:"android" json:"android"`
+	Gradle           *policyCapAge   `yaml:"gradle" json:"gradle"`
+	Bundle           *policyCapAge   `yaml:"bundle" json:"bundle"`
 	CiTool           *policyCiTool   `yaml:"ci_tool" json:"ci_tool"`
 	CtrfLedgerMaxMiB *int64          `yaml:"ctrf_ledger_max_mib" json:"ctrf_ledger_max_mib"`
 }
@@ -279,14 +282,18 @@ func validatePolicyFile(pf *policyFile) error {
 			return err
 		}
 	}
-	if b.Build != nil {
-		if err := requireBoundedInt64("buckets.build.high_gib", b.Build.HighGiB, maxPolicyGiB); err != nil {
-			return err
-		}
-		if err := requireBoundedInt64("buckets.build.low_gib", b.Build.LowGiB, maxPolicyGiB); err != nil {
-			return err
-		}
-		if err := requirePositiveDuration("buckets.build.max_age", b.Build.MaxAge, &b.Build.maxAgeParsed); err != nil {
+	for _, spec := range []struct {
+		name string
+		val  *policyCapAge
+	}{
+		{"buckets.build", b.Build},
+		{"buckets.go_path", b.GoPath},
+		{"buckets.bun", b.Bun},
+		{"buckets.android", b.Android},
+		{"buckets.gradle", b.Gradle},
+		{"buckets.bundle", b.Bundle},
+	} {
+		if err := validatePolicyCapAge(spec.name, spec.val); err != nil {
 			return err
 		}
 	}
@@ -321,28 +328,6 @@ func validatePolicyFile(pf *policyFile) error {
 			return err
 		}
 	}
-	if b.GoPath != nil {
-		if err := requireBoundedInt64("buckets.go_path.high_gib", b.GoPath.HighGiB, maxPolicyGiB); err != nil {
-			return err
-		}
-		if err := requireBoundedInt64("buckets.go_path.low_gib", b.GoPath.LowGiB, maxPolicyGiB); err != nil {
-			return err
-		}
-		if err := requirePositiveDuration("buckets.go_path.max_age", b.GoPath.MaxAge, &b.GoPath.maxAgeParsed); err != nil {
-			return err
-		}
-	}
-	if b.Bun != nil {
-		if err := requireBoundedInt64("buckets.bun.high_gib", b.Bun.HighGiB, maxPolicyGiB); err != nil {
-			return err
-		}
-		if err := requireBoundedInt64("buckets.bun.low_gib", b.Bun.LowGiB, maxPolicyGiB); err != nil {
-			return err
-		}
-		if err := requirePositiveDuration("buckets.bun.max_age", b.Bun.MaxAge, &b.Bun.maxAgeParsed); err != nil {
-			return err
-		}
-	}
 	if b.CiTool != nil {
 		if b.CiTool.KeepCount != nil && *b.CiTool.KeepCount <= 0 {
 			return fmt.Errorf("concourse-cache policy: buckets.ci_tool.keep_count must be > 0 (got %d)", *b.CiTool.KeepCount)
@@ -355,6 +340,29 @@ func validatePolicyFile(pf *policyFile) error {
 		return err
 	}
 	return nil
+}
+
+func validatePolicyCapAge(prefix string, b *policyCapAge) error {
+	if b == nil {
+		return nil
+	}
+	if err := requireBoundedInt64(prefix+".high_gib", b.HighGiB, maxPolicyGiB); err != nil {
+		return err
+	}
+	if err := requireBoundedInt64(prefix+".low_gib", b.LowGiB, maxPolicyGiB); err != nil {
+		return err
+	}
+	return requirePositiveDuration(prefix+".max_age", b.MaxAge, &b.maxAgeParsed)
+}
+
+func applyPolicyCapAge(b *policyCapAge, highField, lowField *int64, maxAgeField *time.Duration) {
+	if b == nil {
+		return
+	}
+	applyCapPair(b.HighGiB, b.LowGiB, 30, highField, lowField)
+	if b.MaxAge != nil {
+		*maxAgeField = b.maxAgeParsed
+	}
 }
 
 func shiftBytesClamped(v int64, shift uint) int64 {
@@ -451,12 +459,7 @@ func applyPolicy(base Config, pf *policyFile, env envPolicyOverrides) Config {
 				applyCapPair(b.GoMod.HighGiB, b.GoMod.LowGiB, 30, &out.GoModHighMark, &out.GoModLowMark)
 				applyCapPair(b.GoMod.PressureHighGiB, b.GoMod.PressureLowGiB, 30, &out.GoModPressureHighMark, &out.GoModPressureLowMark)
 			}
-			if b.Build != nil {
-				applyCapPair(b.Build.HighGiB, b.Build.LowGiB, 30, &out.BuildHighMark, &out.BuildLowMark)
-				if b.Build.MaxAge != nil {
-					out.ArtifactMaxAge = b.Build.maxAgeParsed
-				}
-			}
+			applyPolicyCapAge(b.Build, &out.BuildHighMark, &out.BuildLowMark, &out.ArtifactMaxAge)
 			if b.Turbo != nil {
 				applyCapPair(b.Turbo.HighGiB, b.Turbo.LowGiB, 30, &out.TurboHighMark, &out.TurboLowMark)
 			}
@@ -468,18 +471,11 @@ func applyPolicy(base Config, pf *policyFile, env envPolicyOverrides) Config {
 					out.NodeDepsDirMaxAge = b.NodeDeps.maxAgeParsed
 				}
 			}
-			if b.GoPath != nil {
-				applyCapPair(b.GoPath.HighGiB, b.GoPath.LowGiB, 30, &out.GoPathHighMark, &out.GoPathLowMark)
-				if b.GoPath.MaxAge != nil {
-					out.GoPathMaxAge = b.GoPath.maxAgeParsed
-				}
-			}
-			if b.Bun != nil {
-				applyCapPair(b.Bun.HighGiB, b.Bun.LowGiB, 30, &out.BunHighMark, &out.BunLowMark)
-				if b.Bun.MaxAge != nil {
-					out.BunMaxAge = b.Bun.maxAgeParsed
-				}
-			}
+			applyPolicyCapAge(b.GoPath, &out.GoPathHighMark, &out.GoPathLowMark, &out.GoPathMaxAge)
+			applyPolicyCapAge(b.Bun, &out.BunHighMark, &out.BunLowMark, &out.BunMaxAge)
+			applyPolicyCapAge(b.Android, &out.AndroidHighMark, &out.AndroidLowMark, &out.AndroidMaxAge)
+			applyPolicyCapAge(b.Gradle, &out.GradleHighMark, &out.GradleLowMark, &out.GradleMaxAge)
+			applyPolicyCapAge(b.Bundle, &out.BundleHighMark, &out.BundleLowMark, &out.BundleMaxAge)
 			if b.CiTool != nil {
 				if b.CiTool.KeepCount != nil {
 					out.CiToolKeepCount = *b.CiTool.KeepCount

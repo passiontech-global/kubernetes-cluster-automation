@@ -214,7 +214,7 @@ func (p *Pruner) pruneNodeDepsRoot(ctx context.Context, scRoot *os.Root, cfg Con
 // until freed >= sz - MiseLowMark.
 func (p *Pruner) pruneMiseRoot(ctx context.Context, scRoot *os.Root, cfg Config, log *slog.Logger) (uint64, bool) {
 	return p.pruneVersionedToolRoot(ctx, scRoot, "mise", "installs",
-		cfg.MiseHighMark, cfg.MiseLowMark, cfg.MiseMaxAge, false, nil, log)
+		cfg.MiseHighMark, cfg.MiseLowMark, cfg.MiseMaxAge, false, false, nil, log)
 }
 
 // pruneProtoRoot protects proto/bin shims and versioned tool binaries from
@@ -248,19 +248,100 @@ func (p *Pruner) pruneProtoRoot(ctx context.Context, scRoot *os.Root, cfg Config
 		return 0, false
 	}
 	return p.pruneVersionedToolOpenRoot(ctx, protoRoot, "proto", "tools",
-		halfMark(cfg.MiseHighMark), halfMark(cfg.MiseLowMark), cfg.MiseMaxAge, true, preWalked, log)
+		halfMark(cfg.MiseHighMark), halfMark(cfg.MiseLowMark), cfg.MiseMaxAge, true, false, preWalked, log)
 }
 
-func (p *Pruner) pruneVersionedToolRoot(ctx context.Context, scRoot *os.Root, bucket, subDir string, highMark, lowMark int64, maxAge time.Duration, checkLastUsed bool, preWalked map[string]uint64, log *slog.Logger) (uint64, bool) {
+func (p *Pruner) pruneVersionedToolRoot(ctx context.Context, scRoot *os.Root, bucket, subDir string, highMark, lowMark int64, maxAge time.Duration, checkLastUsed, keepNewestPerTool bool, preWalked map[string]uint64, log *slog.Logger) (uint64, bool) {
 	baseRoot, err := openSubRootNoSymlink(scRoot, bucket)
 	if err != nil {
 		return 0, false
 	}
 	defer func() { _ = baseRoot.Close() }()
-	return p.pruneVersionedToolOpenRoot(ctx, baseRoot, bucket, subDir, highMark, lowMark, maxAge, checkLastUsed, preWalked, log)
+	return p.pruneVersionedToolOpenRoot(ctx, baseRoot, bucket, subDir, highMark, lowMark, maxAge, checkLastUsed, keepNewestPerTool, preWalked, log)
 }
 
-func (p *Pruner) pruneVersionedToolOpenRoot(ctx context.Context, baseRoot *os.Root, bucket, subDir string, highMark, lowMark int64, maxAge time.Duration, checkLastUsed bool, preWalked map[string]uint64, log *slog.Logger) (uint64, bool) {
+type versionedToolCandidate struct {
+	tool    string
+	ver     string
+	size    int64
+	modTime time.Time
+}
+
+func (p *Pruner) collectToolVersionCandidates(ctx context.Context, toolRoot *os.Root, tool string, now time.Time, maxAge time.Duration, checkLastUsed, keepNewest bool) ([]versionedToolCandidate, error) {
+	vers, err := fs.ReadDir(toolRoot.FS(), ".")
+	if err != nil {
+		return nil, nil //nolint:nilerr // unreadable tool subdir skipped without failing partition
+	}
+	type toolVerMeta struct {
+		ver     string
+		modTime time.Time
+	}
+	var metas []toolVerMeta
+	for _, ve := range vers {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !ve.IsDir() || ve.Type()&fs.ModeSymlink != 0 || strings.HasPrefix(ve.Name(), ".") {
+			continue
+		}
+		info, ierr := ve.Info()
+		if ierr != nil || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		verRoot, oerr := openSubRootNoSymlink(toolRoot, ve.Name())
+		if oerr != nil {
+			continue
+		}
+		modTime := info.ModTime()
+		if checkLastUsed {
+			if luInfo, lerr := verRoot.Lstat(".last-used"); lerr == nil && luInfo.ModTime().After(modTime) {
+				modTime = luInfo.ModTime()
+			}
+		}
+		_ = verRoot.Close()
+		metas = append(metas, toolVerMeta{ver: ve.Name(), modTime: modTime})
+	}
+	if len(metas) == 0 {
+		return nil, nil
+	}
+
+	newestIdx := -1
+	if keepNewest {
+		newestIdx = 0
+		for i := 1; i < len(metas); i++ {
+			if metas[i].modTime.After(metas[newestIdx].modTime) ||
+				(metas[i].modTime.Equal(metas[newestIdx].modTime) && metas[i].ver > metas[newestIdx].ver) {
+				newestIdx = i
+			}
+		}
+	}
+
+	var candidates []versionedToolCandidate
+	for i, m := range metas {
+		if i == newestIdx || now.Sub(m.modTime) <= maxAge {
+			continue
+		}
+		verRoot, oerr := openSubRootNoSymlink(toolRoot, m.ver)
+		if oerr != nil {
+			continue
+		}
+		vsz := diskUsageRoot(ctx, verRoot)
+		_ = verRoot.Close()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		cycle.Heartbeat(ctx)
+		candidates = append(candidates, versionedToolCandidate{
+			tool:    tool,
+			ver:     m.ver,
+			size:    int64(vsz),
+			modTime: m.modTime,
+		})
+	}
+	return candidates, nil
+}
+
+func (p *Pruner) pruneVersionedToolOpenRoot(ctx context.Context, baseRoot *os.Root, bucket, subDir string, highMark, lowMark int64, maxAge time.Duration, checkLastUsed, keepNewestPerTool bool, preWalked map[string]uint64, log *slog.Logger) (uint64, bool) {
 	sz := diskUsageExceptRoot(ctx, baseRoot, preWalked)
 	if ctx.Err() != nil {
 		return 0, false
@@ -275,13 +356,7 @@ func (p *Pruner) pruneVersionedToolOpenRoot(ctx context.Context, baseRoot *os.Ro
 	defer func() { _ = installsRoot.Close() }()
 
 	now := p.cfg.Clock.Now()
-	type toolCandidate struct {
-		tool    string
-		ver     string
-		size    int64
-		modTime time.Time
-	}
-	var candidates []toolCandidate
+	var candidates []versionedToolCandidate
 	tools, err := fs.ReadDir(installsRoot.FS(), ".")
 	if err != nil {
 		return sz, true
@@ -290,60 +365,22 @@ func (p *Pruner) pruneVersionedToolOpenRoot(ctx context.Context, baseRoot *os.Ro
 		if ctx.Err() != nil {
 			return 0, false
 		}
-		if !te.IsDir() || te.Type()&fs.ModeSymlink != 0 {
+		if !te.IsDir() || te.Type()&fs.ModeSymlink != 0 || strings.HasPrefix(te.Name(), ".") {
 			continue
 		}
 		toolRoot, err := openSubRootNoSymlink(installsRoot, te.Name())
 		if err != nil {
 			continue
 		}
-		vers, verr := fs.ReadDir(toolRoot.FS(), ".")
-		if verr == nil {
-			for _, ve := range vers {
-				if ctx.Err() != nil {
-					_ = toolRoot.Close()
-					return 0, false
-				}
-				if !ve.IsDir() || ve.Type()&fs.ModeSymlink != 0 {
-					continue
-				}
-				info, ierr := ve.Info()
-				if ierr != nil || info.Mode()&os.ModeSymlink != 0 {
-					continue
-				}
-				verRoot, oerr := openSubRootNoSymlink(toolRoot, ve.Name())
-				if oerr != nil {
-					continue
-				}
-				modTime := info.ModTime()
-				if checkLastUsed {
-					if luInfo, lerr := verRoot.Lstat(".last-used"); lerr == nil && luInfo.ModTime().After(modTime) {
-						modTime = luInfo.ModTime()
-					}
-				}
-				if now.Sub(modTime) <= maxAge {
-					_ = verRoot.Close()
-					continue
-				}
-				vsz := diskUsageRoot(ctx, verRoot)
-				_ = verRoot.Close()
-				if ctx.Err() != nil {
-					_ = toolRoot.Close()
-					return 0, false
-				}
-				cycle.Heartbeat(ctx)
-				candidates = append(candidates, toolCandidate{
-					tool:    te.Name(),
-					ver:     ve.Name(),
-					size:    int64(vsz),
-					modTime: modTime,
-				})
-			}
-		}
+		toolCands, cerr := p.collectToolVersionCandidates(ctx, toolRoot, te.Name(), now, maxAge, checkLastUsed, keepNewestPerTool)
 		_ = toolRoot.Close()
+		if cerr != nil {
+			return 0, false
+		}
+		candidates = append(candidates, toolCands...)
 	}
 
-	slices.SortFunc(candidates, func(a, b toolCandidate) int {
+	slices.SortFunc(candidates, func(a, b versionedToolCandidate) int {
 		return cmp.Compare(a.modTime.UnixNano(), b.modTime.UnixNano())
 	})
 	need := int64(sz) - lowMark

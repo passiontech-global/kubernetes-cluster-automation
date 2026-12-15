@@ -89,10 +89,15 @@ func fsPressureWith(cfg Config, path string) (pct float64, ok bool) {
 }
 
 func applyPressureLimits(eff Config, crit bool) Config {
+	sdkBase := eff.AndroidSDKMaxAge
+	if sdkBase <= 0 {
+		sdkBase = eff.AndroidMaxAge
+	}
 	ages := []*time.Duration{
 		&eff.GoBuildMaxAge, &eff.ArtifactMaxAge, &eff.StaleMaxAge,
 		&eff.GraphMaxAge, &eff.ToolMaxAge, &eff.GoPathMaxAge,
 		&eff.BunMaxAge, &eff.BunGraceAge,
+		&eff.AndroidMaxAge, &eff.GradleMaxAge, &eff.BundleMaxAge,
 		&eff.NodeDepsDirMaxAge, &eff.NodeDepsLockAge,
 	}
 	for _, d := range ages {
@@ -116,10 +121,20 @@ func applyPressureLimits(eff Config, crit bool) Config {
 		if miseCrit <= 0 {
 			miseCrit = ccMiseCritMaxAge
 		}
+		androidSDKCrit := eff.AndroidSDKCritMaxAge
+		if androidSDKCrit <= 0 {
+			androidSDKCrit = ccAndroidSDKCritMaxAge
+		}
 		eff.CasPkgsMaxAge = min(eff.CasPkgsMaxAge, casCrit)
 		eff.MiseMaxAge = min(eff.MiseMaxAge, miseCrit)
+		if sdkBase > 0 {
+			eff.AndroidSDKMaxAge = min(sdkBase, androidSDKCrit)
+		} else {
+			eff.AndroidSDKMaxAge = androidSDKCrit
+		}
 	} else {
 		eff.CasPkgsMaxAge /= 2
+		eff.AndroidSDKMaxAge = sdkBase
 	}
 	// Size caps engage at their LOW marks — under pressure the trim
 	// trigger and the trim target collapse to the low watermark.

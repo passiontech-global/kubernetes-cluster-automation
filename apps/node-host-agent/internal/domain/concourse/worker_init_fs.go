@@ -89,12 +89,6 @@ func scaffoldPartitionDirs(root string, defaultMode os.FileMode, includePR bool)
 		if !includePR && d == "pr" {
 			continue
 		}
-		sd := filepath.Join(root, d)
-		if fi, err := os.Lstat(sd); err == nil && (fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir()) {
-			if err := os.Remove(sd); err != nil {
-				return fmt.Errorf("remove non-directory scaffold target %s: %w", sd, err)
-			}
-		}
 		mode := defaultMode
 		switch d {
 		case "nx":
@@ -102,9 +96,27 @@ func scaffoldPartitionDirs(root string, defaultMode os.FileMode, includePR bool)
 		case "pr":
 			mode = SharedRootPerm
 		}
-		if err := os.MkdirAll(sd, mode); err != nil {
-			return fmt.Errorf("mkdir %s: %w", d, err)
+		if err := ensureScaffoldDir(root, d, mode); err != nil {
+			return err
 		}
+	}
+	for _, sub := range AndroidCacheSubdirs {
+		if err := ensureScaffoldDir(root, sub, defaultMode); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ensureScaffoldDir(root, rel string, mode os.FileMode) error {
+	sd := filepath.Join(root, rel)
+	if fi, err := os.Lstat(sd); err == nil && (fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir()) {
+		if err := os.Remove(sd); err != nil {
+			return fmt.Errorf("remove non-directory scaffold target %s: %w", sd, err)
+		}
+	}
+	if err := os.MkdirAll(sd, mode); err != nil {
+		return fmt.Errorf("mkdir %s: %w", rel, err)
 	}
 	return nil
 }
@@ -145,6 +157,20 @@ func enforcePartitionPerms(root string, cfg Config, includeRoot bool) error {
 			mode = SharedRootPerm
 		}
 		targets = append(targets, permTarget{path: p, mode: mode})
+	}
+	for _, sub := range AndroidCacheSubdirs {
+		p := filepath.Join(root, sub)
+		fi, err := os.Lstat(p)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return fmt.Errorf("lstat %s: %w", p, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			continue
+		}
+		targets = append(targets, permTarget{path: p, mode: cfg.Mode})
 	}
 	for _, t := range targets {
 		if err := EnforcePermsFD(t.path, true, cfg.OwnerUID, cfg.OwnerGID,

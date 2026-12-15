@@ -54,18 +54,18 @@ const (
 )
 
 // PersistentCacheDirs is the keep-list under shared-cache (and
-// shared-cache/pr) — the 22 caches expensive enough to rebuild
+// shared-cache/pr) — the 25 caches expensive enough to rebuild
 // (go-mod ~1.4GB, go-build, cas-pkgs, toolchains, scanner DBs,
-// package caches) that the wipe preserves. Every other first-level
-// entry is removed.
+// package caches, mobile android/gradle/bundle caches) that the wipe
+// preserves. Every other first-level entry is removed.
 var PersistentCacheDirs = []string{
 	"go-mod", "go-build", "mise", "ci-tool", "node-deps", "cas-pkgs",
 	"bun", "uv", "pip", "trivy", "sonar", "golangci-lint", "nx",
 	"moon", "turbo", "npm", "pnpm", "cargo", "bin", "py-tools",
-	"proto", "uv-tools",
+	"proto", "uv-tools", "android", "gradle", "bundle",
 }
 
-// ScaffoldCacheDirs is the mkdir -p list — the 30 shared-cache
+// ScaffoldCacheDirs is the mkdir -p list — the 33 shared-cache
 // subdirs recreated every init (a superset of PersistentCacheDirs;
 // the difference — go, affected, build, build-app, coverage, sarif,
 // ctrf, pr — is wiped and rebuilt empty each restart, with pr/
@@ -75,7 +75,14 @@ var ScaffoldCacheDirs = []string{
 	"golangci-lint", "build", "build-app", "coverage", "ci-tool",
 	"sarif", "ctrf", "node-deps", "cas-pkgs", "trivy", "sonar", "nx",
 	"moon", "turbo", "npm", "pnpm", "cargo", "bin", "py-tools",
-	"proto", "uv-tools", "pr",
+	"proto", "uv-tools", "android", "gradle", "bundle", "pr",
+}
+
+// AndroidCacheSubdirs lists nested subdirectories under android/
+// pre-scaffolded and kept writable across worker init restarts.
+var AndroidCacheSubdirs = []string{
+	"android/sdk-extras",
+	"android/user",
 }
 
 // persistentSet is PersistentCacheDirs as a lookup map for the wipe.

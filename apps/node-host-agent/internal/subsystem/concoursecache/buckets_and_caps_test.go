@@ -786,3 +786,358 @@ func TestSummarizePartitionUsagePass2SkipsWalkedAndEstimateAvoidsOverScale(t *te
 		t.Fatalf("estShort = %d, want %d (> GlobalLowMark %d)", estShort, int64(7<<30), cfg.GlobalLowMark)
 	}
 }
+
+func TestMobileBucketsClassifiedNotOther(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("mobcls"))
+
+	ccFile(t, filepath.Join(sc, "android", "sdk-extras", "ndk", "27.1.12297006", "lib.so"), 16*1024, time.Hour)
+	ccFile(t, filepath.Join(sc, "gradle", "caches", "modules-2", "a.jar"), 16*1024, time.Hour)
+	ccFile(t, filepath.Join(sc, "bundle", "ruby", "3.2.0", "gems", "fastlane-2.241.2", "lib.rb"), 16*1024, time.Hour)
+	unknown := ccFile(t, filepath.Join(sc, "unregistered-dir", "blob"), 8*1024, time.Hour)
+	fiUnknown, err := os.Stat(unknown)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p := ccPruner(t, nil)
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, b := range []string{"android", "gradle", "bundle"} {
+		if got := testutil.ToFloat64(p.sharedCacheBucketBytes.WithLabelValues(b)); got <= 0 {
+			t.Fatalf("sharedCacheBucketBytes{bucket=%s} = %v, want > 0", b, got)
+		}
+	}
+	gotOther := testutil.ToFloat64(p.sharedCacheBucketBytes.WithLabelValues("other"))
+	if gotOther < float64(entryBlocks(fiUnknown)) || gotOther > float64(entryBlocks(fiUnknown)+32*1024) {
+		t.Fatalf("sharedCacheBucketBytes{bucket=other} = %v, expected only unregistered-dir (~%d)", gotOther, entryBlocks(fiUnknown))
+	}
+}
+
+func TestMobileAndroidAtomicNDKAndUserCapPruning(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("moband"))
+	andRoot := filepath.Join(sc, "android")
+
+	ndkOld := filepath.Join(andRoot, "sdk-extras", "ndk", "26.1.10909125")
+	ndkNew := filepath.Join(andRoot, "sdk-extras", "ndk", "27.1.12297006")
+	oldSo := ccFile(t, filepath.Join(ndkOld, "toolchains", "lib.so"), 16*1024, 40*24*time.Hour)
+	ccDir(t, ndkOld, 40*24*time.Hour)
+	newSo := ccFile(t, filepath.Join(ndkNew, "toolchains", "lib.so"), 16*1024, 2*time.Hour)
+	newSub := ccFile(t, filepath.Join(ndkNew, "source.properties"), 1024, 40*24*time.Hour)
+	ccDir(t, ndkNew, 2*time.Hour)
+
+	tmpStale := ccFile(t, filepath.Join(andRoot, "sdk-extras", ".temp", "dl.tmp"), 4096, 20*24*time.Hour)
+	userExpired := ccFile(t, filepath.Join(andRoot, "user", "old-cache.bin"), 8*1024, 40*24*time.Hour)
+	userOld := ccFile(t, filepath.Join(andRoot, "user", "mid-cache.bin"), 16*1024, 2*time.Hour)
+	userFresh := ccFile(t, filepath.Join(andRoot, "user", "new-cache.bin"), 4096, 10*time.Minute)
+
+	duTotal := int64(diskUsage(context.Background(), andRoot))
+	duNdkOld := int64(diskUsage(context.Background(), ndkOld))
+	duTmp := int64(diskUsage(context.Background(), filepath.Join(andRoot, "sdk-extras", ".temp")))
+	fiUserExp, err := os.Stat(userExpired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fiUserOld, err := os.Stat(userOld)
+	if err != nil {
+		t.Fatal(err)
+	}
+	duAfterAge := duTotal - duNdkOld - duTmp - int64(entryBlocks(fiUserExp))
+
+	p := ccPruner(t, func(c *Config) {
+		c.AndroidHighMark = duAfterAge - 1
+		c.AndroidLowMark = duAfterAge - int64(entryBlocks(fiUserOld))
+	})
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+
+	ccMissing(t, oldSo)
+	ccMissing(t, ndkOld)
+	ccMissing(t, tmpStale)
+	ccMissing(t, userExpired)
+	ccMissing(t, userOld)
+	// Even though newSub has old mtime, whole NDK 27 dir is fresh so NO files inside it are deleted.
+	ccPresent(t, newSo)
+	ccPresent(t, newSub)
+	ccPresent(t, userFresh)
+}
+
+func TestMobileGradleAtomicWrapperAndTransformsPruning(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("mobgrd"))
+	gr := filepath.Join(sc, "gradle")
+
+	props := ccFile(t, filepath.Join(gr, "gradle.properties"), 128, 30*24*time.Hour)
+	daemonOld := ccFile(t, filepath.Join(gr, "daemon", "8.14", "daemon.log"), 4096, 20*24*time.Hour)
+	modOld := ccFile(t, filepath.Join(gr, "caches", "modules-2", "files-2.1", "a.jar"), 8*1024, 20*24*time.Hour)
+	modLock := ccFile(t, filepath.Join(gr, "caches", "modules-2", "modules-2.lock"), 64, 20*24*time.Hour)
+	modFresh := ccFile(t, filepath.Join(gr, "caches", "modules-2", "files-2.1", "b.jar"), 16*1024, 3*time.Hour)
+
+	wrapOld := filepath.Join(gr, "wrapper", "dists", "gradle-8.10-bin", "hash1")
+	wrapOldJar := ccFile(t, filepath.Join(wrapOld, "lib", "gradle.jar"), 8*1024, 20*24*time.Hour)
+	wrapNew := filepath.Join(gr, "wrapper", "dists", "gradle-8.14-bin", "hash2")
+	wrapNewJar := ccFile(t, filepath.Join(wrapNew, "lib", "gradle.jar"), 16*1024, time.Hour)
+	wrapNewOk := ccFile(t, filepath.Join(wrapNew, "gradle-8.14-bin.zip.ok"), 8, 20*24*time.Hour)
+
+	trOld := filepath.Join(gr, "caches", "8.14", "transforms", "tr-old")
+	trOldFile := ccFile(t, filepath.Join(trOld, "transformed.jar"), 16*1024, 4*time.Hour)
+	trNew := filepath.Join(gr, "caches", "8.14", "transforms", "tr-new")
+	trNewFile := ccFile(t, filepath.Join(trNew, "transformed.jar"), 16*1024, 30*time.Minute)
+
+	duTotal := int64(diskUsage(context.Background(), gr))
+	duDaemon := int64(diskUsage(context.Background(), filepath.Join(gr, "daemon")))
+	duWrapOld := int64(diskUsage(context.Background(), wrapOld))
+	duTrOld := int64(diskUsage(context.Background(), trOld))
+	fiModOld, err := os.Stat(modOld)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fiModFresh, err := os.Stat(modFresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	duAfterAge := duTotal - duDaemon - duWrapOld - int64(entryBlocks(fiModOld))
+
+	p := ccPruner(t, func(c *Config) {
+		c.GradleHighMark = duAfterAge - 1
+		c.GradleLowMark = duAfterAge - int64(entryBlocks(fiModFresh)) - duTrOld
+	})
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+
+	ccPresent(t, props)
+	ccPresent(t, modLock)
+	ccMissing(t, daemonOld)
+	ccMissing(t, modOld)
+	ccMissing(t, modFresh)
+	ccMissing(t, wrapOldJar)
+	ccMissing(t, wrapOld)
+	ccMissing(t, trOldFile)
+	ccMissing(t, trOld)
+	// Active wrapper distro (including old .ok marker) and newest transform stay intact.
+	ccPresent(t, wrapNewJar)
+	ccPresent(t, wrapNewOk)
+	ccPresent(t, trNewFile)
+}
+
+func TestMobileBundleAtomicGemPruning(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("mobbnd"))
+	abi := filepath.Join(sc, "bundle", "ruby", "3.2.0")
+
+	cacheOld := ccFile(t, filepath.Join(abi, "cache", "old-1.0.gem"), 8*1024, 20*24*time.Hour)
+	cacheFresh := ccFile(t, filepath.Join(abi, "cache", "new-2.0.gem"), 16*1024, 3*time.Hour)
+
+	// Expired gem (>15d): gemspec + gem dir + extension all removed atomically.
+	oldSpec := ccFile(t, filepath.Join(abi, "specifications", "old-1.0.gemspec"), 128, 20*24*time.Hour)
+	oldLib := ccFile(t, filepath.Join(abi, "gems", "old-1.0", "lib", "old.rb"), 8*1024, 20*24*time.Hour)
+	oldExt := ccFile(t, filepath.Join(abi, "extensions", "arm64", "3.2.0", "old-1.0", "ext.bundle"), 4096, 20*24*time.Hour)
+
+	// Older unexpired gem: evicted whole under BundleHighMark.
+	midSpec := ccFile(t, filepath.Join(abi, "specifications", "mid-1.0.gemspec"), 128, 5*time.Hour)
+	midLib := ccFile(t, filepath.Join(abi, "gems", "mid-1.0", "lib", "mid.rb"), 16*1024, 5*time.Hour)
+
+	// Newest gem (with an old inner file): must survive completely intact!
+	newSpec := ccFile(t, filepath.Join(abi, "specifications", "new-2.0.gemspec"), 128, 10*time.Minute)
+	newLib := ccFile(t, filepath.Join(abi, "gems", "new-2.0", "lib", "new.rb"), 16*1024, 10*time.Minute)
+	newLegacy := ccFile(t, filepath.Join(abi, "gems", "new-2.0", "data", "ca.pem"), 1024, 20*24*time.Hour)
+
+	duNewGem := int64(diskUsage(context.Background(), filepath.Join(abi, "gems", "new-2.0")))
+
+	p := ccPruner(t, func(c *Config) {
+		c.BundleHighMark = duNewGem + 1024
+		c.BundleLowMark = duNewGem
+	})
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+
+	ccMissing(t, cacheOld)
+	ccMissing(t, cacheFresh)
+	ccMissing(t, oldSpec)
+	ccMissing(t, oldLib)
+	ccMissing(t, oldExt)
+	ccMissing(t, midSpec)
+	ccMissing(t, midLib)
+	ccPresent(t, newSpec)
+	ccPresent(t, newLib)
+	ccPresent(t, newLegacy)
+}
+
+func TestMobilePressureLimitsAndGlobalEstimate(t *testing.T) {
+	cfg := Config{}
+	cfg.applyDefaults()
+
+	effHigh := applyPressureLimits(cfg, false)
+	if effHigh.AndroidHighMark != cfg.AndroidHighMark || effHigh.AndroidLowMark != cfg.AndroidLowMark {
+		t.Fatalf("DiskHigh Android collapsed unexpectedly: got (%d,%d), want (%d,%d)",
+			effHigh.AndroidHighMark, effHigh.AndroidLowMark, cfg.AndroidHighMark, cfg.AndroidLowMark)
+	}
+	if effHigh.GradleHighMark != cfg.GradleLowMark || effHigh.BundleHighMark != cfg.BundleLowMark {
+		t.Fatalf("DiskHigh gradle/bundle marks did not collapse to low marks: (%d,%d)",
+			effHigh.GradleHighMark, effHigh.BundleHighMark)
+	}
+	if effHigh.AndroidMaxAge != cfg.AndroidMaxAge/2 ||
+		effHigh.GradleMaxAge != cfg.GradleMaxAge/2 ||
+		effHigh.BundleMaxAge != cfg.BundleMaxAge/2 {
+		t.Fatalf("DiskHigh mobile ages did not halve: (%v,%v,%v)",
+			effHigh.AndroidMaxAge, effHigh.GradleMaxAge, effHigh.BundleMaxAge)
+	}
+	if effHigh.AndroidSDKMaxAge != cfg.AndroidMaxAge {
+		t.Fatalf("DiskHigh AndroidSDKMaxAge = %v, want %v (unhalved)", effHigh.AndroidSDKMaxAge, cfg.AndroidMaxAge)
+	}
+
+	effCrit := applyPressureLimits(cfg, true)
+	if effCrit.AndroidHighMark != cfg.AndroidHighMark {
+		t.Fatalf("DiskCrit AndroidHighMark collapsed unexpectedly: %d, want %d", effCrit.AndroidHighMark, cfg.AndroidHighMark)
+	}
+	if effCrit.AndroidMaxAge != ccCritFloorAge ||
+		effCrit.GradleMaxAge != ccCritFloorAge ||
+		effCrit.BundleMaxAge != ccCritFloorAge {
+		t.Fatalf("DiskCrit mobile ages did not collapse to %v: (%v,%v,%v)",
+			ccCritFloorAge, effCrit.AndroidMaxAge, effCrit.GradleMaxAge, effCrit.BundleMaxAge)
+	}
+	if effCrit.AndroidSDKMaxAge != ccAndroidSDKCritMaxAge {
+		t.Fatalf("DiskCrit AndroidSDKMaxAge = %v, want %v (must not collapse to 5m)",
+			effCrit.AndroidSDKMaxAge, ccAndroidSDKCritMaxAge)
+	}
+
+	// Realistic 3 GiB android stays <= 4 GiB high mark; 5 GiB trims to AndroidLowMark.
+	estUnder := estimatePartitionAfterCap(map[string]uint64{
+		"android": 3 << 30,
+	}, effHigh)
+	if estUnder != uint64(3<<30) {
+		t.Fatalf("estimatePartitionAfterCap(android=3GiB) = %d, want 3GiB", estUnder)
+	}
+	estOver := estimatePartitionAfterCap(map[string]uint64{
+		"android": 5 << 30,
+		"gradle":  10 << 30,
+		"bundle":  3 << 30,
+	}, cfg)
+	wantEst := uint64(cfg.AndroidLowMark + cfg.GradleLowMark + cfg.BundleLowMark)
+	if estOver != wantEst {
+		t.Fatalf("estimatePartitionAfterCap(mobile) = %d, want %d", estOver, wantEst)
+	}
+}
+
+func TestMobileAndroidNDKSurvivesDiskHighAndDiskCrit(t *testing.T) {
+	t.Run("DiskHigh keeps AndroidHighMark=4GiB and preserves NDK27 even over tight cap", func(t *testing.T) {
+		root := t.TempDir()
+		sc := mkSharedCache(t, root, ccPVCName("mobhi"))
+		andRoot := filepath.Join(sc, "android")
+
+		ndkKeep := ccFile(t, filepath.Join(andRoot, "sdk-extras", "ndk", "27.1.12297006", "lib.so"), 16*1024, 20*24*time.Hour)
+		ccDir(t, filepath.Join(andRoot, "sdk-extras", "ndk", "27.1.12297006"), 20*24*time.Hour)
+		cmakeKeep := ccFile(t, filepath.Join(andRoot, "sdk-extras", "cmake", "3.22.1", "bin", "cmake"), 8*1024, 20*24*time.Hour)
+		ccDir(t, filepath.Join(andRoot, "sdk-extras", "cmake", "3.22.1"), 20*24*time.Hour)
+
+		userAged := ccFile(t, filepath.Join(andRoot, "user", "aged.bin"), 4096, 16*24*time.Hour)
+		userRecent := ccFile(t, filepath.Join(andRoot, "user", "recent.bin"), 4096, 2*time.Hour)
+
+		// Default marks under DiskHigh keep AndroidHighMark at 4GiB (collapseOnPressure=false),
+		// halving user/ age to 15d while keeping sdk-extras at 30d.
+		pDef := ccPruner(t, func(c *Config) {
+			c.statfsFn = ccStatfs(78, 10)
+		})
+		effDef := pDef.escalatedLimits(sc, logger())
+		if effDef.AndroidHighMark != ccAndroidHigh {
+			t.Fatalf("DiskHigh AndroidHighMark = %d, want %d", effDef.AndroidHighMark, ccAndroidHigh)
+		}
+		// Tight HighMark still cannot delete the single newest version per tool.
+		pTight := ccPruner(t, func(c *Config) {
+			c.statfsFn = ccStatfs(78, 10)
+			c.AndroidHighMark = 1
+			c.AndroidLowMark = 1
+		})
+		if err := pTight.Sweep(context.Background(), root); err != nil {
+			t.Fatal(err)
+		}
+		ccMissing(t, userAged)
+		ccMissing(t, userRecent) // user/ trims under AndroidHighMark=1 after NDK/CMake are spared
+		ccPresent(t, ndkKeep)
+		ccPresent(t, cmakeKeep)
+	})
+
+	t.Run("DiskCrit shields sdk-extras from 5m collapse and keeps newest NDK and CMake", func(t *testing.T) {
+		root := t.TempDir()
+		sc := mkSharedCache(t, root, ccPVCName("mobcrit"))
+		andRoot := filepath.Join(sc, "android")
+
+		// Two NDK versions both >72h old: older NDK 26 can be trimmed, newest NDK 27 MUST survive.
+		ndkOldDir := filepath.Join(andRoot, "sdk-extras", "ndk", "26.1.10909125")
+		ndkOld := ccFile(t, filepath.Join(ndkOldDir, "lib.so"), 16*1024, 60*24*time.Hour)
+		ccDir(t, ndkOldDir, 60*24*time.Hour)
+		ndkNewDir := filepath.Join(andRoot, "sdk-extras", "ndk", "27.1.12297006")
+		ndkNew := ccFile(t, filepath.Join(ndkNewDir, "lib.so"), 16*1024, 40*24*time.Hour)
+		ccDir(t, ndkNewDir, 40*24*time.Hour)
+
+		// Two CMake versions both <72h old (>5m): neither may be wiped by a 5m DiskCrit collapse.
+		cmakeOlder := ccFile(t, filepath.Join(andRoot, "sdk-extras", "cmake", "3.22.1", "bin", "cmake"), 8*1024, 2*time.Hour)
+		ccDir(t, filepath.Join(andRoot, "sdk-extras", "cmake", "3.22.1"), 2*time.Hour)
+		cmakeNewer := ccFile(t, filepath.Join(andRoot, "sdk-extras", "cmake", "3.30.5", "bin", "cmake"), 8*1024, time.Hour)
+		ccDir(t, filepath.Join(andRoot, "sdk-extras", "cmake", "3.30.5"), time.Hour)
+
+		// Ephemeral android/user and android/sdk-extras/.temp still age out at ccCritFloorAge (5m).
+		tmpStale := ccFile(t, filepath.Join(andRoot, "sdk-extras", ".temp", "dl.tmp"), 4096, 10*time.Minute)
+		userStale := ccFile(t, filepath.Join(andRoot, "user", "cache.bin"), 4096, 10*time.Minute)
+
+		p := ccPruner(t, func(c *Config) {
+			c.statfsFn = ccStatfs(90, 10)
+			c.AndroidHighMark = 1
+			c.AndroidLowMark = 1
+		})
+		if err := p.Sweep(context.Background(), root); err != nil {
+			t.Fatal(err)
+		}
+
+		ccMissing(t, tmpStale)
+		ccMissing(t, userStale)
+		ccMissing(t, ndkOld)
+		ccMissing(t, ndkOldDir)
+		ccPresent(t, ndkNew)
+		ccPresent(t, cmakeOlder)
+		ccPresent(t, cmakeNewer)
+	})
+}
+
+func TestMobileBundleLockFilesSurviveDiskCrit(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("moblock"))
+	bundleDir := filepath.Join(sc, "bundle")
+	abi := filepath.Join(bundleDir, "ruby", "3.2.0")
+
+	installLock := ccFile(t, filepath.Join(bundleDir, ".install.lock"), 0, 10*time.Minute)
+	extraLck := ccFile(t, filepath.Join(bundleDir, "state.lck"), 64, 30*24*time.Hour)
+	looseStale := ccFile(t, filepath.Join(bundleDir, "stale.tmp"), 1024, 10*time.Minute)
+	cacheLock := ccFile(t, filepath.Join(abi, "cache", "install.lock"), 0, 10*time.Minute)
+	cacheGem := ccFile(t, filepath.Join(abi, "cache", "old-1.0.gem"), 8*1024, 10*time.Minute)
+	oldSpec := ccFile(t, filepath.Join(abi, "specifications", "old-1.0.gemspec"), 128, 10*time.Minute)
+	oldLib := ccFile(t, filepath.Join(abi, "gems", "old-1.0", "lib.rb"), 16*1024, 10*time.Minute)
+	gemSpec := ccFile(t, filepath.Join(abi, "specifications", "fastlane-2.242.0.gemspec"), 128, 2*time.Minute)
+	gemLib := ccFile(t, filepath.Join(abi, "gems", "fastlane-2.242.0", "lib.rb"), 16*1024, 2*time.Minute)
+
+	p := ccPruner(t, func(c *Config) {
+		c.statfsFn = ccStatfs(90, 10)
+		c.BundleHighMark = 1
+		c.BundleLowMark = 1
+	})
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+
+	ccPresent(t, installLock)
+	ccPresent(t, extraLck)
+	ccPresent(t, cacheLock)
+	ccMissing(t, looseStale)
+	ccMissing(t, cacheGem)
+	ccMissing(t, oldSpec)
+	ccMissing(t, oldLib)
+	// In-flight gem (<5m ccCritFloorAge) survives cleanly under DiskCrit.
+	ccPresent(t, gemSpec)
+	ccPresent(t, gemLib)
+}

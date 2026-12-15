@@ -141,6 +141,21 @@ func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, e
 	if stepHeartbeat(ctx) {
 		return partitionPruneResult{}
 	}
+	sz, ok = p.pruneGradleRoot(ctx, root, eff, log)
+	record("gradle", sz, ok)
+	if stepHeartbeat(ctx) {
+		return partitionPruneResult{}
+	}
+	sz, ok = p.pruneBundleRoot(ctx, root, eff, log)
+	record("bundle", sz, ok)
+	if stepHeartbeat(ctx) {
+		return partitionPruneResult{}
+	}
+	sz, ok = p.pruneAndroidRoot(ctx, root, eff, doSlowScan, log)
+	record("android", sz, ok)
+	if stepHeartbeat(ctx) {
+		return partitionPruneResult{}
+	}
 	p.reclaimSlab()
 
 	sz, ok = p.pruneNodeDepsRoot(ctx, root, eff, doSlowScan, log)

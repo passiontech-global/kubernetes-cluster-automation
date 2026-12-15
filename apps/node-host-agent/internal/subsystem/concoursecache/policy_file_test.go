@@ -67,6 +67,18 @@ buckets:
     high_gib: 7
     low_gib: 4
     max_age: "240h"
+  android:
+    high_gib: 6
+    low_gib: 3
+    max_age: "480h"
+  gradle:
+    high_gib: 10
+    low_gib: 5
+    max_age: "168h"
+  bundle:
+    high_gib: 4
+    low_gib: 2
+    max_age: "192h"
   ci_tool:
     keep_count: 5
     min_age: "45m"
@@ -121,6 +133,15 @@ buckets:
 		if c.BunHighMark != 7<<30 || c.BunLowMark != 4<<30 || c.BunMaxAge != 240*time.Hour {
 			t.Fatalf("bun = (%d, %d, %v)", c.BunHighMark, c.BunLowMark, c.BunMaxAge)
 		}
+		if c.AndroidHighMark != 6<<30 || c.AndroidLowMark != 3<<30 || c.AndroidMaxAge != 480*time.Hour {
+			t.Fatalf("android = (%d, %d, %v)", c.AndroidHighMark, c.AndroidLowMark, c.AndroidMaxAge)
+		}
+		if c.GradleHighMark != 10<<30 || c.GradleLowMark != 5<<30 || c.GradleMaxAge != 168*time.Hour {
+			t.Fatalf("gradle = (%d, %d, %v)", c.GradleHighMark, c.GradleLowMark, c.GradleMaxAge)
+		}
+		if c.BundleHighMark != 4<<30 || c.BundleLowMark != 2<<30 || c.BundleMaxAge != 192*time.Hour {
+			t.Fatalf("bundle = (%d, %d, %v)", c.BundleHighMark, c.BundleLowMark, c.BundleMaxAge)
+		}
 		if c.CiToolKeepCount != 5 || c.CiToolMinAge != 45*time.Minute {
 			t.Fatalf("ci_tool = (%d, %v)", c.CiToolKeepCount, c.CiToolMinAge)
 		}
@@ -143,6 +164,9 @@ buckets:
 			"node_deps": {"high_gib": 7, "low_gib": 4, "manifests_high_mib": 320, "manifests_low_mib": 160, "overlays_high_mib": 2048, "overlays_low_mib": 768, "max_age": "120h"},
 			"go_path": {"high_gib": 3, "low_gib": 2, "max_age": "96h"},
 			"bun": {"high_gib": 7, "low_gib": 4, "max_age": "240h"},
+			"android": {"high_gib": 6, "low_gib": 3, "max_age": "480h"},
+			"gradle": {"high_gib": 10, "low_gib": 5, "max_age": "168h"},
+			"bundle": {"high_gib": 4, "low_gib": 2, "max_age": "192h"},
 			"ci_tool": {"keep_count": 5, "min_age": "45m"},
 			"ctrf_ledger_max_mib": 16
 		}
@@ -191,6 +215,8 @@ func TestPolicyFileValidationRejectsErrors(t *testing.T) {
 	}{
 		{"unknown top key", "bogus_section:\n  x: 1\n"},
 		{"unknown bucket key", "buckets:\n  go_build:\n    high_gb: 10\n"},
+		{"unknown mobile bucket field", "buckets:\n  android:\n    bogus: 1\n"},
+		{"negative gradle max_age", "buckets:\n  gradle:\n    max_age: \"-1h\"\n"},
 		{"zero global high", "global:\n  high_gib: 0\n"},
 		{"negative keep_count", "buckets:\n  ci_tool:\n    keep_count: -1\n"},
 		{"invalid duration", "buckets:\n  build:\n    max_age: \"forever\"\n"},
