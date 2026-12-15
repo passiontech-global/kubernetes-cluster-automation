@@ -976,6 +976,69 @@ func TestK0sControllerKillModeDropIn(t *testing.T) {
 	})
 }
 
+// TestK0sworkerKillModeDropIn pins the worker half of the KillMode
+// converge: k0s ships KillMode=process, so `systemctl restart
+// k0sworker` leaves every containerd-shim (and container) alive and
+// the new kubelet reports ContainerStatusUnknown/exit 255 on the pods
+// it no longer tracks. Gated on its own var so it can be rolled out
+// independently of the controller.
+func TestK0sworkerKillModeDropIn(t *testing.T) {
+	const path = "/etc/systemd/system/k0sworker.service.d/10-killmode.conf"
+
+	t.Run("disabled_writes_nothing", func(t *testing.T) {
+		vars := writeVarsDir(t, "")
+		sr := newScripted(nil, nil)
+		r, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
+			VarsDir: vars, Runner: sr}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hostWrite(t, r, "/etc/systemd/system/k0sworker.service", "[Service]\n")
+		c := loadCyc(t, r, vars, "node-a")
+		c.groupBase()
+		if hostExists(r, path) {
+			t.Fatal("worker killmode drop-in written while the var is false")
+		}
+	})
+
+	t.Run("enabled_writes_and_rollback_removes_managed", func(t *testing.T) {
+		vars := writeVarsDir(t, "k0sworker_killmode_control_group: true\n")
+		sr := newScripted(nil, nil)
+		hostRoot := t.TempDir()
+		r, err := New(Config{NodeName: "node-a", HostRoot: hostRoot,
+			VarsDir: vars, Runner: sr}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hostWrite(t, r, "/etc/systemd/system/k0sworker.service", "[Service]\n")
+		c := loadCyc(t, r, vars, "node-a")
+		c.groupBase()
+		if got := hostRead(t, r, path); !strings.Contains(got, "[Service]\nKillMode=control-group\n") {
+			t.Fatalf("unexpected worker 10-killmode.conf:\n%s", got)
+		}
+		if len(sr.CallsMatching("systemctl daemon-reload")) == 0 {
+			t.Fatal("expected daemon-reload after writing the worker drop-in")
+		}
+		// The controller drop-in must not appear from the worker var.
+		if hostExists(r, k0scontrollerKillModeDropIn) {
+			t.Fatal("worker var wrote the controller drop-in")
+		}
+
+		patchVarsFile(t, vars, "cluster.yaml", "k0sworker_killmode_control_group: false\n")
+		sr2 := newScripted(nil, nil)
+		r2, err := New(Config{NodeName: "node-a", HostRoot: hostRoot,
+			VarsDir: vars, Runner: sr2}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c2 := loadCyc(t, r2, vars, "node-a")
+		c2.groupBase()
+		if hostExists(r2, path) {
+			t.Fatal("managed worker drop-in not removed on toggle to false")
+		}
+	})
+}
+
 func TestBaseSkipsModprobeAndSysctlWhenKernelFilesExist(t *testing.T) {
 	r, sr, c := baseFixture(t, "")
 	if err := os.MkdirAll(filepath.Join(r.cfg.HostRoot, "sys/module/tcp_bbr"), 0o755); err != nil {

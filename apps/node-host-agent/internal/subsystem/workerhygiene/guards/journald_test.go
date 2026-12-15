@@ -31,6 +31,32 @@ func TestJournaldCorruptionRotates(t *testing.T) {
 	}
 }
 
+// TestJournaldApplicationCorruptSubstringIsNotCorruption pins the
+// 2026-12-15 regression: kubelet logs the node-status patch body on
+// every retry, and that body lists "HardwareCorrupted" among the
+// condition types. A bare "corrupt" marker armed the rotate+vacuum
+// remedy and `--vacuum-time=3d` deleted the incident history — three
+// times, each right after a k0s restart when the log is the only
+// evidence. Application text must never count as journald damage.
+func TestJournaldApplicationCorruptSubstringIsNotCorruption(t *testing.T) {
+	for _, line := range []string{
+		`err="failed to patch status {\"$setElementOrder/conditions\":[{\"type\":\"HardwareCorrupted\"}]}"`,
+		`tetragon[2266] is installing a program with bpf_probe_write_user helper that may corrupt user memory`,
+	} {
+		t.Run(line[:12], func(t *testing.T) {
+			e := fixture(t)
+			e.SDReply.Set("is-active k0sworker.service", "active")
+			e.Journal = line
+			for i := 0; i < 4; i++ {
+				e.H.Cycle(context.Background())
+			}
+			if e.SDRan("journalctl --rotate --vacuum-time=3d") {
+				t.Fatalf("application line armed the vacuum remedy: %s", line)
+			}
+		})
+	}
+}
+
 func TestJournaldEmptyWhileActiveRotates(t *testing.T) {
 	e := fixture(t)
 	e.SDReply.Set("is-active k0sworker.service", "active")

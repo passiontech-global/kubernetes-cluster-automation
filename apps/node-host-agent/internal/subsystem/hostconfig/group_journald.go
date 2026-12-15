@@ -39,14 +39,35 @@ func (c *cyc) journaldPersistence() {
 	if !c.r.cfg.Standalone {
 		return
 	}
-	c.journaldStorage("/etc/systemd/journald.conf.d/50-node-config-agent.conf",
-		[]byte(`# Managed by node-config-agent — persistent journald on standalone
+	// Retention: journald's defaults (SystemMaxUse=10% of /var/log,
+	// no MaxRetentionSec) let a busy controller's journal grow to its
+	// cap and then evict the OLDEST entries by size — on this fleet the
+	// controller keeps only ~10 days, and a k0s restart storm can drop
+	// the window to hours. Postmortems here start with "why did
+	// everything restart at 02:20 last Tuesday", which needs the
+	// previous boot, not the current one. SystemMaxUse is a hard cap
+	// (no disk risk: 2G on a 50-99G root) and MaxRetentionSec bounds
+	// age so a quiet host still rolls over.
+	//
+	// Both knobs are vars so a small disk can tighten them without an
+	// agent release; an unsafe value is refused (charset gate) and the
+	// line dropped rather than rendered verbatim.
+	var b strings.Builder
+	b.WriteString(`# Managed by node-config-agent — persistent journald on standalone
 # hosts (no kubelet hostPath to flip Storage=auto). A journald that
 # started before /var/log/journal existed, or lost its files under it,
 # writes nowhere until restarted (cicd controller incident 2026-11).
 [Journal]
 Storage=persistent
-`))
+`)
+	if v := defStr(c.v("journald_system_max_use"), "2G"); c.cfgScalar("journald_system_max_use", v) {
+		b.WriteString("SystemMaxUse=" + v + "\n")
+	}
+	if v := defStr(c.v("journald_max_retention"), "30d"); c.cfgScalar("journald_max_retention", v) {
+		b.WriteString("MaxRetentionSec=" + v + "\n")
+	}
+	c.journaldStorage("/etc/systemd/journald.conf.d/50-node-config-agent.conf",
+		[]byte(b.String()))
 }
 
 // journaldStorage converges one journald.conf.d drop-in plus the
@@ -199,7 +220,17 @@ func (c *cyc) journaldIntegrity() {
 		// The corruption markers journald prints for damaged storage —
 		// a superset of the workerhygiene A5 probe's set (that one
 		// matches only "corrupt"; each site keeps its own).
-		Markers: []string{"corrupt", "invalid object", "failed to open journal"},
+		// "corrupt" as a bare substring is unsafe on the UNFILTERED
+		// probe too: any application line containing it (kubelet's
+		// "HardwareCorrupted" condition names, tetragon's
+		// "may corrupt user memory") arms the rotate+vacuum remedy,
+		// and `--vacuum-time=3d` then deletes the history needed for
+		// incident response. journald's own diagnostics are specific.
+		Markers: []string{
+			"file corruption detected",
+			"invalid object",
+			"failed to open journal",
+		},
 		// An empty read is classified against the FILESYSTEM, not a
 		// second exec probe: *.journal files on disk → corruption
 		// evidence (post-hard-reboot truncation), a storage root

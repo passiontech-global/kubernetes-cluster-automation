@@ -47,28 +47,50 @@ TasksMax=infinity
 	}
 }
 
-// k0scontrollerKillModeDropIn manages 10-killmode.conf gated behind
-// k0scontroller_killmode_control_group (default false for canary rollout).
-// When disabled, manually placed canary drop-ins (without the managed
-// header) are preserved; only files created by this agent are removed.
-func (c *cyc) k0scontrollerKillModeDropIn() {
+// k0sKillModeDropIn manages <unit>.service.d/10-killmode.conf gated
+// behind <prefix>_killmode_control_group (default false for canary
+// rollout). When disabled, manually placed canary drop-ins (without
+// the managed header) are preserved; only files created by this agent
+// are removed.
+//
+// KillMode=process is k0s's shipped default and it is wrong for a
+// unit whose children are long-lived daemons: `systemctl stop k0s*`.
+// SIGTERMs only k0s itself, leaving containerd-shims and their
+// containers running while the new generation starts. On the worker
+// that surfaces as `ContainerStatusUnknown`/exit 255 on every pod of
+// the node (kubelet lost the container state) and as a pod that the
+// new kubelet cannot reap; on the controller it lets two apiservers
+// race one kine socket (2026-12-12 postmortem). control-group kills
+// the whole cgroup, which is what a drain-free restart of k0s
+// actually needs.
+func (c *cyc) k0sKillModeDropIn(unit, varName string) {
 	r := c.r
-	if c.vb("k0scontroller_killmode_control_group") {
-		_ = r.ensureDir("/etc/systemd/system/k0scontroller.service.d", 0o755)
-		ch, _ := r.writeManaged(k0scontrollerKillModeDropIn,
-			[]byte(managedDropInPrefix+" - k0scontroller KillMode=control-group\n[Service]\nKillMode=control-group\n"),
+	dir := "/etc/systemd/system/" + unit + ".service.d"
+	path := dir + "/10-killmode.conf"
+	if c.vb(varName) {
+		_ = r.ensureDir(dir, 0o755)
+		ch, _ := r.writeManaged(path,
+			[]byte(managedDropInPrefix+" - "+unit+" KillMode=control-group\n[Service]\nKillMode=control-group\n"),
 			0o644)
 		if ch {
 			r.daemonReload(c.ctx)
 		}
 		return
 	}
-	if b, err := os.ReadFile(r.hp(k0scontrollerKillModeDropIn)); err == nil &&
+	if b, err := os.ReadFile(r.hp(path)); err == nil &&
 		strings.HasPrefix(string(b), managedDropInPrefix) {
-		if ch, _ := r.removeManaged(k0scontrollerKillModeDropIn); ch {
+		if ch, _ := r.removeManaged(path); ch {
 			r.daemonReload(c.ctx)
 		}
 	}
+}
+
+func (c *cyc) k0scontrollerKillModeDropIn() {
+	c.k0sKillModeDropIn("k0scontroller", "k0scontroller_killmode_control_group")
+}
+
+func (c *cyc) k0sworkerKillModeDropIn() {
+	c.k0sKillModeDropIn("k0sworker", "k0sworker_killmode_control_group")
 }
 
 const (
@@ -254,6 +276,14 @@ ProcessSizeMax=0
 	// T2 k0sworker limits drop-in.
 	if c.worker() {
 		c.convergeLimitsDropIn("k0sworker", "k0sworker_limit_nofile", "k0s worker")
+		// KillMode=control-group for the worker too: with k0s's shipped
+		// KillMode=process a `systemctl restart k0sworker` leaves every
+		// containerd-shim (and its container) alive while the new
+		// kubelet starts with no knowledge of them — the containers
+		// then show ContainerStatusUnknown/exit 255 and the dead shims
+		// keep holding the pod's cgroup, so the replacement pod can
+		// not bind its ports or its emptyDir.
+		c.k0sworkerKillModeDropIn()
 	}
 
 	// k0scontroller-limits k0scontroller limits drop-in — same fd/task headroom as

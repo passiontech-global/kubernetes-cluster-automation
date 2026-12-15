@@ -118,7 +118,23 @@ func newJournaldIntegrity(c *JournaldCheck) *journalwatch.Integrity {
 		// journal-UNREADABLE, not corrupt. Lumping err into "corrupt"
 		// ran the rotate+vacuum remedy on every cooldown for a purely
 		// transient failure.
-		Markers: []string{"corrupt"},
+		// "corrupt" alone is NOT safe: this probe reads k0sworker's
+		// log, and kubelet logs the node-condition patch body verbatim
+		// on every status-update retry — that body contains
+		// "HardwareCorrupted", so a single failed node-status patch
+		// armed the remedy. Each arming ran
+		// `journalctl --rotate --vacuum-time=3d`, which DELETED the
+		// three days of history the incident response needed
+		// (2026-12-08, 12-14 05:51, 12-15 16:57 — every one right
+		// after a k0s restart, i.e. exactly when the log is the only
+		// evidence). Match journald's own diagnostics instead:
+		// "File corruption detected", "is corrupt", "Invalid object",
+		// "failed to open journal".
+		Markers: []string{
+			"file corruption detected",
+			"invalid object",
+			"failed to open journal",
+		},
 		// "No k0sworker lines in 10m" is ambiguous — a
 		// healthy-but-quiet unit hits the same branch as real
 		// corruption, and remediating it would rotate+vacuum every
