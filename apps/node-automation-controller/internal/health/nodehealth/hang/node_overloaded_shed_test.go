@@ -77,6 +77,8 @@ func TestNodeOverloadedTransientDoesNotCordonOrEvict(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		probetest.ReadyWorkerNode("w-ov", nodecond.NodeOverloaded, 10*time.Minute, false),
 		probetest.ReadyWorkerNode("w-ok", "", 0, false),
+		probetest.ReadyWorkerNode("w-ok2", "", 0, false),
+		probetest.ReadyWorkerNode("w-ok3", "", 0, false),
 		dep, rs, pod,
 	)
 	evicted := captureEvictions(cs)
@@ -137,9 +139,10 @@ func TestNodeOverloadedSustainedCordonsEvictsOneAndRespectsExclusionsAndCooldown
 	wOv := probetest.ReadyWorkerNode("w-ov", nodecond.NodeOverloaded, 20*time.Minute, false)
 	wOk := probetest.ReadyWorkerNode("w-ok", "", 0, false)
 	wOk2 := probetest.ReadyWorkerNode("w-ok2", "", 0, false)
+	wOk3 := probetest.ReadyWorkerNode("w-ok3", "", 0, false)
 
 	cs := fake.NewSimpleClientset(
-		wOv, wOk, wOk2,
+		wOv, wOk, wOk2, wOk3,
 		depA, rsA, podA,
 		depB, rsB, podB,
 		depSingle, rsSingle, podSingle,
@@ -212,16 +215,19 @@ func TestNodeOverloadedShedRespectsClusterHeadroomAndPDB(t *testing.T) {
 	t.Run("no healthy receiver worker skips shedding", func(t *testing.T) {
 		testutil.CleanupMetric(t, nodeHangCordonsTotal, "w-ov")
 		dep, rs, pod := makeDeployChain("apps", "web", 2, "w-ov", "web-1")
-		// Other two workers carry Cilium not-ready taints -> zero healthy receiver headroom
-		// while w-ov is still cordoned (1/3 <= 35% cap).
+		// Other three workers carry Cilium not-ready taints -> zero healthy receiver headroom
+		// while w-ov is still cordoned (1/4 <= 35% cap).
 		tainted1 := probetest.ReadyWorkerNode("w-tainted-1", "", 0, false)
 		tainted1.Spec.Taints = []corev1.Taint{{Key: kube.TaintCiliumAgentNotReady, Effect: corev1.TaintEffectNoSchedule}}
 		tainted2 := probetest.ReadyWorkerNode("w-tainted-2", "", 0, false)
 		tainted2.Spec.Taints = []corev1.Taint{{Key: kube.TaintCiliumAgentNotReady, Effect: corev1.TaintEffectNoSchedule}}
+		tainted3 := probetest.ReadyWorkerNode("w-tainted-3", "", 0, false)
+		tainted3.Spec.Taints = []corev1.Taint{{Key: kube.TaintCiliumAgentNotReady, Effect: corev1.TaintEffectNoSchedule}}
 		cs := fake.NewSimpleClientset(
 			probetest.ReadyWorkerNode("w-ov", nodecond.NodeOverloaded, 20*time.Minute, false),
 			tainted1,
 			tainted2,
+			tainted3,
 			dep, rs, pod,
 		)
 		evicted := captureEvictions(cs)
@@ -248,6 +254,7 @@ func TestNodeOverloadedShedRespectsClusterHeadroomAndPDB(t *testing.T) {
 			probetest.ReadyWorkerNode("w-ov", nodecond.NodeOverloaded, 20*time.Minute, false),
 			probetest.ReadyWorkerNode("w-ok", "", 0, false),
 			probetest.ReadyWorkerNode("w-ok2", "", 0, false),
+			probetest.ReadyWorkerNode("w-ok3", "", 0, false),
 			depA, rsA, podA,
 			depB, rsB, podB,
 			pdb,
@@ -269,6 +276,7 @@ func TestNodeOverloadedShedRespectsClusterHeadroomAndPDB(t *testing.T) {
 			probetest.ReadyWorkerNode("w-ov", nodecond.NodeOverloaded, 20*time.Minute, false),
 			probetest.ReadyWorkerNode("w-ok", "", 0, false),
 			probetest.ReadyWorkerNode("w-ok2", "", 0, false),
+			probetest.ReadyWorkerNode("w-ok3", "", 0, false),
 			dep, rs, pod,
 		)
 		evicted := captureEvictions(cs)
@@ -287,12 +295,13 @@ func TestNodeOverloadedShedRespectsClusterHeadroomAndPDB(t *testing.T) {
 	t.Run("uncordoned overloaded worker (e.g. skipped by 35% cordon cap) does not evict", func(t *testing.T) {
 		testutil.CleanupMetric(t, nodeHangCordonsTotal, "w-ov")
 		dep, rs, pod := makeDeployChain("apps", "web", 2, "w-ov", "web-1")
-		// 3 workers total with 1 already cordoned -> cordoning w-ov would reach 2/3 (>35% cap),
-		// so cordonLatched leaves w-ov schedulable while w-ok remains a healthy receiver.
+		// 4 workers total with 1 already cordoned -> cordoning w-ov would reach 2/4 (>35% cap),
+		// so cordonLatched leaves w-ov schedulable while w-ok/w-ok2 remain healthy receivers.
 		cs := fake.NewSimpleClientset(
 			probetest.ReadyWorkerNode("w-cordoned", "", 0, true),
 			probetest.ReadyWorkerNode("w-ov", nodecond.NodeOverloaded, 20*time.Minute, false),
 			probetest.ReadyWorkerNode("w-ok", "", 0, false),
+			probetest.ReadyWorkerNode("w-ok2", "", 0, false),
 			dep, rs, pod,
 		)
 		evicted := captureEvictions(cs)
@@ -324,6 +333,7 @@ func TestNodeOverloadedShedPrioritizesColocatedHADeployment(t *testing.T) {
 		probetest.ReadyWorkerNode("w-ov", nodecond.NodeOverloaded, 20*time.Minute, false),
 		probetest.ReadyWorkerNode("w-ok", "", 0, false),
 		probetest.ReadyWorkerNode("w-ok2", "", 0, false),
+		probetest.ReadyWorkerNode("w-ok3", "", 0, false),
 		depAlpha, rsAlpha, podAlphaOv, podAlphaOk,
 		depZeta, rsZeta, podZeta1, podZeta2,
 	)
@@ -393,6 +403,7 @@ func TestNodeOverloadedShedPrioritizesHighestCPURequest(t *testing.T) {
 		probetest.ReadyWorkerNode("w-ov", nodecond.NodeOverloaded, 20*time.Minute, false),
 		probetest.ReadyWorkerNode("w-ok", "", 0, false),
 		probetest.ReadyWorkerNode("w-ok2", "", 0, false),
+		probetest.ReadyWorkerNode("w-ok3", "", 0, false),
 		depAlpha, rsAlpha, podAlpha, podAlphaOther,
 		depVM, rsVM, podVM, podVMOther,
 	)
@@ -432,6 +443,7 @@ func TestNodeOverloadedShedPrioritizesLivePrometheusCPUOverRequest(t *testing.T)
 		probetest.ReadyWorkerNode("w-ov", nodecond.NodeOverloaded, 20*time.Minute, false),
 		probetest.ReadyWorkerNode("w-ok", "", 0, false),
 		probetest.ReadyWorkerNode("w-ok2", "", 0, false),
+		probetest.ReadyWorkerNode("w-ok3", "", 0, false),
 		depHighReq, rsHighReq, podHighReq, podHighReqOther,
 		depHot, rsHot, podHot, podHotOther,
 	)
@@ -487,6 +499,7 @@ func TestNodeOverloadedShedStatelessStatefulSetEligibility(t *testing.T) {
 			probetest.ReadyWorkerNode("w-ov", nodecond.NodeOverloaded, 20*time.Minute, false),
 			probetest.ReadyWorkerNode("w-ok", "", 0, false),
 			probetest.ReadyWorkerNode("w-ok2", "", 0, false),
+			probetest.ReadyWorkerNode("w-ok3", "", 0, false),
 			depSmall, rsSmall, podSmall, podSmallOther,
 			stsStateless, podVMSelect, podVMSelectOther,
 			stsVCT, podVMStorage,
@@ -512,6 +525,8 @@ func TestNodeOverloadedShedStatelessStatefulSetEligibility(t *testing.T) {
 		cs := fake.NewSimpleClientset(
 			probetest.ReadyWorkerNode("w-ov", nodecond.NodeOverloaded, 20*time.Minute, false),
 			probetest.ReadyWorkerNode("w-ok", "", 0, false),
+			probetest.ReadyWorkerNode("w-ok2", "", 0, false),
+			probetest.ReadyWorkerNode("w-ok3", "", 0, false),
 			stsVCT, podVMStorage,
 		)
 		evicted := captureEvictions(cs)
@@ -536,9 +551,22 @@ func TestNodeOverloadedShedStatelessStatefulSetEligibility(t *testing.T) {
 			Effect: corev1.TaintEffectNoSchedule,
 		}}
 
+		taintedReceiver2 := probetest.ReadyWorkerNode("w-tainted-2", "", 0, false)
+		taintedReceiver2.Spec.Taints = []corev1.Taint{{
+			Key:    kube.TaintCiliumAgentNotReady,
+			Effect: corev1.TaintEffectNoSchedule,
+		}}
+		taintedReceiver3 := probetest.ReadyWorkerNode("w-tainted-3", "", 0, false)
+		taintedReceiver3.Spec.Taints = []corev1.Taint{{
+			Key:    kube.TaintCiliumAgentNotReady,
+			Effect: corev1.TaintEffectNoSchedule,
+		}}
+
 		cs := fake.NewSimpleClientset(
 			probetest.ReadyWorkerNode("w-ov", nodecond.NodeOverloaded, 20*time.Minute, false),
 			taintedReceiver,
+			taintedReceiver2,
+			taintedReceiver3,
 			dep, rs, podOv, podOk,
 		)
 		evicted := captureEvictions(cs)
@@ -567,6 +595,7 @@ func TestNodeOverloadedShedStatelessStatefulSetEligibility(t *testing.T) {
 			probetest.ReadyWorkerNode("w-ov", nodecond.NodeOverloaded, 20*time.Minute, false),
 			probetest.ReadyWorkerNode("w-ok", "", 0, false),
 			probetest.ReadyWorkerNode("w-ok2", "", 0, false),
+			probetest.ReadyWorkerNode("w-ok3", "", 0, false),
 			dep, rs, podEph, podOther,
 		)
 		evicted := captureEvictions(cs)

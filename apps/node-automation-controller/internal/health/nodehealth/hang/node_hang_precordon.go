@@ -8,6 +8,7 @@ package hang
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -272,13 +273,17 @@ func init() {
 // so an upstream overlay outage cannot cordon healthy workers serving
 // traffic over underlay (2026-11-27 cicd DataHub UDP/45670 incident).
 //
-// When ignoreNodeOverloaded is true (small <=2-worker fleet or fleet-wide
+// When ignoreNodeOverloaded is true (small <=3-worker fleet or fleet-wide
 // NodeOverloaded with >=2 workers and >=50% of workers affected — e.g.
-// correlated hypervisor CPU steal or both workers of a 2-node cluster
+// correlated hypervisor CPU steal or most workers of a small cluster
 // saturated), NodeOverloaded is skipped so cordoning a worker cannot remove
-// >=50% of cluster capacity (exceeding nodeHangMaxCordonedRatio=0.35),
-// cause 2-node cordon/uncordon ping-pong, or strand local-PV StatefulSets
-// on restart. Real pre-reboot hang latches still cordon normally.
+// >=33% of cluster capacity, cause small-fleet cordon/uncordon ping-pong,
+// strand 3-replica LocalPV StatefulSets on restart, or force immediate
+// CloudNativePG primary switchovers on 3-node clusters. On >=4-worker fleets,
+// workers hosting an active CloudNativePG primary pod also skip
+// NodeOverloaded-only precordoning because patching spec.unschedulable=true
+// triggers an immediate CNPG primary switchover. Real pre-reboot hang latches
+// still cordon normally in all cases.
 // When ignoreStorageFabric is true (single-worker fleet <=1 worker or
 // fleet-wide SAN outage with >=2 workers and >=50% of workers affected),
 // StorageFabricDegraded is skipped so a shared SAN outage cannot cordon
@@ -290,6 +295,31 @@ type nodeHangSuppressOpts struct {
 	sharedStorage  bool
 	upstreamNTP    bool
 	sharedNetwork  bool
+}
+
+// isCNPGPrimaryPod reports whether pod is an active (non-terminal) CloudNativePG
+// primary instance. Patching spec.unschedulable=true onto a node hosting a CNPG
+// primary triggers an immediate primary switchover in the CNPG operator, so
+// NodeOverloaded-only precordoning skips CNPG primary nodes (real pre-reboot
+// hang latches still cordon normally).
+func isCNPGPrimaryPod(pod *corev1.Pod) bool {
+	if pod.Spec.NodeName == "" ||
+		pod.Status.Phase == corev1.PodSucceeded ||
+		pod.Status.Phase == corev1.PodFailed {
+		return false
+	}
+	if pod.Labels["cnpg.io/cluster"] == "" && pod.Labels["postgresql.cnpg.io/cluster"] == "" {
+		return false
+	}
+	return strings.EqualFold(pod.Labels["cnpg.io/instanceRole"], "primary") ||
+		strings.EqualFold(pod.Labels["role"], "primary")
+}
+
+func nodeHasOverloadedCondition(n *corev1.Node, report *nodecond.NodeHealthReport, now time.Time) bool {
+	if c := kube.NodeCondition(n, corev1.NodeConditionType(nodecond.NodeOverloaded)); c != nil {
+		return c.Status == corev1.ConditionTrue
+	}
+	return kube.NodeConditionTrueWithReport(n, report, corev1.NodeConditionType(nodecond.NodeOverloaded), now, nodeHangCondHeartbeatMaxAge)
 }
 
 func nodeHangLatch(n *corev1.Node, report *nodecond.NodeHealthReport, now time.Time, opts nodeHangSuppressOpts) (latch, stale string) {
@@ -479,10 +509,7 @@ func (p *nodeHangCheck) run(ctx context.Context, sc *probefw.SweepContext) probe
 		} else if c == nil && kube.NodeConditionTrueWithReport(n, rep, corev1.NodeConditionType(nodecond.NebulaIsolated), now, nodeHangCondHeartbeatMaxAge) {
 			nebulaIsolated++
 		}
-		if c := kube.NodeCondition(n, corev1.NodeConditionType(nodecond.NodeOverloaded)); c != nil &&
-			c.Status == corev1.ConditionTrue {
-			nodeOverloaded++
-		} else if c == nil && kube.NodeConditionTrueWithReport(n, rep, corev1.NodeConditionType(nodecond.NodeOverloaded), now, nodeHangCondHeartbeatMaxAge) {
+		if nodeHasOverloadedCondition(n, rep, now) {
 			nodeOverloaded++
 		}
 		if c := kube.NodeCondition(n, corev1.NodeConditionType(nodecond.StorageFabricDegraded)); c != nil &&
@@ -515,7 +542,7 @@ func (p *nodeHangCheck) run(ctx context.Context, sc *probefw.SweepContext) probe
 			ManualRunbookHint: hint,
 		})
 	}
-	smallFleetNodeOverloaded := workers <= 2
+	smallFleetNodeOverloaded := workers <= 3
 	fleetWideNodeOverloaded := nodeOverloaded >= 2 && nodeOverloaded*2 >= workers
 	if fleetWideNodeOverloaded {
 		log.Info("fleet-wide NodeOverloaded — ignoring NodeOverloaded for node-hang-precordon",
@@ -530,10 +557,30 @@ func (p *nodeHangCheck) run(ctx context.Context, sc *probefw.SweepContext) probe
 			ManualRunbookHint: "Check shared cluster load / upstream saturation across overloaded workers",
 		})
 	} else if smallFleetNodeOverloaded && nodeOverloaded > 0 {
-		log.Info("small fleet (<=2 workers) — ignoring NodeOverloaded for node-hang-precordon",
+		log.Info("small fleet (<=3 workers) — ignoring NodeOverloaded for node-hang-precordon",
 			"nodeOverloaded", nodeOverloaded, "workers", workers)
 	}
 	ignoreNodeOverloaded := smallFleetNodeOverloaded || fleetWideNodeOverloaded
+	var cnpgPrimaryNodes map[string]bool
+	cnpgPodsLookupFailed := false
+	if !ignoreNodeOverloaded && nodeOverloaded > 0 {
+		pods, podErr := p.deps.AllPods(ctx)
+		if podErr != nil {
+			p.deps.IncError(ctx)
+			log.Info("WARN: list pods for CNPG primary guard failed — deferring NodeOverloaded precordon",
+				"error", podErr)
+			cnpgPodsLookupFailed = true
+		} else {
+			for i := range pods {
+				if isCNPGPrimaryPod(&pods[i]) {
+					if cnpgPrimaryNodes == nil {
+						cnpgPrimaryNodes = map[string]bool{}
+					}
+					cnpgPrimaryNodes[pods[i].Spec.NodeName] = true
+				}
+			}
+		}
+	}
 	smallFleetStorageFabric := workers <= 1
 	fleetWideStorageFabric := storageFabric >= 2 && storageFabric*2 >= workers
 	if fleetWideStorageFabric || corr.SharedStorageFault {
@@ -611,9 +658,17 @@ func (p *nodeHangCheck) run(ctx context.Context, sc *probefw.SweepContext) probe
 		// Auto-uncordon / stale-stamp sweep — only nodes THIS check
 		// cordoned carry the stamp; everything else is left alone.
 		rep := reportFor(n.Name)
+		nodeSuppress := suppressOpts
+		if cnpgPrimaryNodes[n.Name] {
+			nodeSuppress.nodeOverloaded = true
+			if nodeHasOverloadedCondition(n, rep, now) {
+				log.Info("CNPG primary hosted on worker — ignoring NodeOverloaded for node-hang-precordon",
+					"node", n.Name)
+			}
+		}
 		if kube.EffectiveAnno(ctx, n, nodeHangPreCordonAnno) == nodeHangPreCordonValue {
 			switch {
-			case n.Spec.Unschedulable && !leaseReadFailed && !nodeHangLatchActive(n, rep, now, suppressOpts):
+			case n.Spec.Unschedulable && !leaseReadFailed && !nodeHangLatchActive(n, rep, now, nodeSuppress):
 				uncordon = append(uncordon, n.Name)
 			case !n.Spec.Unschedulable:
 				staleStamp = append(staleStamp, n.Name)
@@ -622,7 +677,11 @@ func (p *nodeHangCheck) run(ctx context.Context, sc *probefw.SweepContext) probe
 		if _, zf := corr.NodeInFaultedZone(n); zf {
 			continue
 		}
-		latch, stale := nodeHangLatch(n, rep, now, suppressOpts)
+		latchSuppress := nodeSuppress
+		if cnpgPodsLookupFailed {
+			latchSuppress.nodeOverloaded = true
+		}
+		latch, stale := nodeHangLatch(n, rep, now, latchSuppress)
 		if stale != "" {
 			// Stale heartbeat = the condition's writer may be dead —
 			// the True value is not cordon evidence, but a dead

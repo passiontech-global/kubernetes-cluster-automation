@@ -3,12 +3,15 @@
 package hang
 
 import (
+	"errors"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
@@ -134,63 +137,222 @@ func TestNodeHangFleetWideNodeOverloadedStillCordonsOtherLatch(t *testing.T) {
 	}
 }
 
-// On <=2-worker clusters (e.g. cicd), NodeOverloaded never hard-cordons and
-// auto-uncordons any stale NodeOverloaded precordon so a 2-node cluster cannot
-// ping-pong or strand LocalPV workloads while the second worker oscillates.
+// On <=3-worker clusters (e.g. cicd, ops), NodeOverloaded never hard-cordons and
+// auto-uncordons any stale NodeOverloaded precordon so a small cluster cannot
+// ping-pong, strand 3-replica LocalPV workloads, or trigger spurious CNPG
+// primary switchovers while sibling workers oscillate.
 func TestNodeHangSmallFleetNodeOverloadedSkipsCordonAndAutoUncordons(t *testing.T) {
-	w1 := probetest.ReadyWorkerNode("vmi3792546", nodecond.NodeOverloaded, 20*time.Minute, true)
-	w1.Annotations = map[string]string{nodeHangPreCordonAnno: nodeHangPreCordonValue}
-	w2 := probetest.ReadyWorkerNode("vmi3507437", "", 0, false)
+	for _, tc := range []struct {
+		name    string
+		workers []string
+	}{
+		{name: "2-worker fleet", workers: []string{"vmi3792546", "vmi3507437"}},
+		{name: "3-worker fleet", workers: []string{"vmi3826785", "vmi3792546", "vmi3507437"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objs := make([]runtime.Object, 0, len(tc.workers))
+			w0 := probetest.ReadyWorkerNode(tc.workers[0], nodecond.NodeOverloaded, 20*time.Minute, true)
+			w0.Annotations = map[string]string{nodeHangPreCordonAnno: nodeHangPreCordonValue}
+			objs = append(objs, w0)
+			for _, name := range tc.workers[1:] {
+				objs = append(objs, probetest.ReadyWorkerNode(name, "", 0, false))
+			}
 
-	cs := fake.NewSimpleClientset(w1, w2)
-	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewNodeHangCheck(p)
-	res := probetest.Drive(t, t.Context(), p, chk)
-	if !res.Pass {
-		t.Fatalf("small-fleet NodeOverloaded must pass without hard-cordoning: %+v", res)
-	}
-	got1, _ := cs.CoreV1().Nodes().Get(t.Context(), "vmi3792546", metav1.GetOptions{})
-	if got1.Spec.Unschedulable {
-		t.Fatal("vmi3792546 stayed cordoned on <=2-worker fleet under NodeOverloaded")
-	}
-	if _, ok := got1.Annotations[nodeHangPreCordonAnno]; ok {
-		t.Fatal("vmi3792546 kept stale precordon stamp after auto-uncordon")
-	}
+			cs := fake.NewSimpleClientset(objs...)
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			chk := NewNodeHangCheck(p)
+			res := probetest.Drive(t, t.Context(), p, chk)
+			if !res.Pass {
+				t.Fatalf("small-fleet NodeOverloaded must pass without hard-cordoning: %+v", res)
+			}
+			got0, _ := cs.CoreV1().Nodes().Get(t.Context(), tc.workers[0], metav1.GetOptions{})
+			if got0.Spec.Unschedulable {
+				t.Fatalf("%s stayed cordoned on %s under NodeOverloaded", tc.workers[0], tc.name)
+			}
+			if _, ok := got0.Annotations[nodeHangPreCordonAnno]; ok {
+				t.Fatalf("%s kept stale precordon stamp after auto-uncordon", tc.workers[0])
+			}
 
-	// Subsequent sweep with vmi3507437 still healthy must NOT re-cordon vmi3792546.
-	res = probetest.Drive(t, t.Context(), p, chk)
-	if !res.Pass {
-		t.Fatalf("subsequent small-fleet NodeOverloaded sweep must pass: %+v", res)
-	}
-	got1, _ = cs.CoreV1().Nodes().Get(t.Context(), "vmi3792546", metav1.GetOptions{})
-	if got1.Spec.Unschedulable {
-		t.Fatal("vmi3792546 was re-cordoned on <=2-worker fleet")
+			// Subsequent sweep with sibling workers healthy must NOT re-cordon.
+			res = probetest.Drive(t, t.Context(), p, chk)
+			if !res.Pass {
+				t.Fatalf("subsequent small-fleet NodeOverloaded sweep must pass: %+v", res)
+			}
+			got0, _ = cs.CoreV1().Nodes().Get(t.Context(), tc.workers[0], metav1.GetOptions{})
+			if got0.Spec.Unschedulable {
+				t.Fatalf("%s was re-cordoned on %s", tc.workers[0], tc.name)
+			}
+		})
 	}
 }
 
-// On <=2-worker clusters, a real pre-reboot hang latch (e.g. KubeletPLEGUnhealthy)
-// still cordons 1/2 workers via the cordoned==0 ratio-cap exemption.
+// On <=3-worker clusters, a real pre-reboot hang latch (e.g. KubeletPLEGUnhealthy)
+// still cordons 1 worker via the cordoned==0 / <=35% ratio cap.
 func TestNodeHangSmallFleetRealLatchStillCordons(t *testing.T) {
-	now := time.Now()
-	w1 := probetest.ReadyWorkerNode("vmi3792546", nodecond.NodeOverloaded, 20*time.Minute, false)
-	w1.Status.Conditions = append(w1.Status.Conditions, corev1.NodeCondition{
-		Type:               corev1.NodeConditionType(nodecond.KubeletPLEGUnhealthy),
-		Status:             corev1.ConditionTrue,
-		LastTransitionTime: metav1.NewTime(now.Add(-5 * time.Minute)),
-		LastHeartbeatTime:  metav1.NewTime(now),
-	})
-	w2 := probetest.ReadyWorkerNode("vmi3507437", "", 0, false)
+	for _, tc := range []struct {
+		name    string
+		workers []string
+	}{
+		{name: "2-worker fleet", workers: []string{"vmi3792546", "vmi3507437"}},
+		{name: "3-worker fleet", workers: []string{"vmi3826785", "vmi3792546", "vmi3507437"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			w0 := probetest.ReadyWorkerNode(tc.workers[0], nodecond.NodeOverloaded, 20*time.Minute, false)
+			w0.Status.Conditions = append(w0.Status.Conditions, corev1.NodeCondition{
+				Type:               corev1.NodeConditionType(nodecond.KubeletPLEGUnhealthy),
+				Status:             corev1.ConditionTrue,
+				LastTransitionTime: metav1.NewTime(now.Add(-5 * time.Minute)),
+				LastHeartbeatTime:  metav1.NewTime(now),
+			})
+			objs := make([]runtime.Object, 0, len(tc.workers))
+			objs = append(objs, w0)
+			for _, name := range tc.workers[1:] {
+				objs = append(objs, probetest.ReadyWorkerNode(name, "", 0, false))
+			}
 
-	cs := fake.NewSimpleClientset(w1, w2)
-	p := probetest.NewDeps(cs, probetest.OpDyn())
-	res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p))
-	if res.Pass {
-		t.Fatal("small-fleet worker with KubeletPLEGUnhealthy must fail check")
+			cs := fake.NewSimpleClientset(objs...)
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p))
+			if res.Pass {
+				t.Fatalf("%s worker with KubeletPLEGUnhealthy must fail check", tc.name)
+			}
+			got0, _ := cs.CoreV1().Nodes().Get(t.Context(), tc.workers[0], metav1.GetOptions{})
+			if !got0.Spec.Unschedulable {
+				t.Fatalf("%s worker with KubeletPLEGUnhealthy was not cordoned", tc.name)
+			}
+		})
 	}
-	got1, _ := cs.CoreV1().Nodes().Get(t.Context(), "vmi3792546", metav1.GetOptions{})
-	if !got1.Spec.Unschedulable {
-		t.Fatal("small-fleet worker with KubeletPLEGUnhealthy was not cordoned")
+}
+
+func makeCNPGPod(ns, name, nodeName, role string, phase corev1.PodPhase) *corev1.Pod {
+	pod := probetest.PodWithPhase(ns, name, phase, phase == corev1.PodRunning, 30*time.Minute)
+	pod.Spec.NodeName = nodeName
+	pod.Labels = map[string]string{
+		"cnpg.io/cluster":      "cnpg-shared-pg",
+		"cnpg.io/instanceRole": role,
 	}
+	return pod
+}
+
+// On >=4-worker fleets, a node hosting an active CNPG primary pod skips
+// NodeOverloaded-only precordoning (and auto-uncordons a stale NodeOverloaded
+// precordon) because spec.unschedulable=true triggers an immediate CNPG
+// primary switchover. Real hang latches and non-primary CNPG pods still cordon.
+func TestNodeHangCNPGPrimaryGuard(t *testing.T) {
+	t.Run("skips NodeOverloaded cordon and auto-uncordons CNPG primary worker", func(t *testing.T) {
+		w1 := probetest.ReadyWorkerNode("w1", nodecond.NodeOverloaded, 20*time.Minute, true)
+		w1.Annotations = map[string]string{nodeHangPreCordonAnno: nodeHangPreCordonValue}
+		w2 := probetest.ReadyWorkerNode("w2", "", 0, false)
+		w3 := probetest.ReadyWorkerNode("w3", "", 0, false)
+		w4 := probetest.ReadyWorkerNode("w4", "", 0, false)
+		primaryPod := makeCNPGPod("cnpg-db", "cnpg-shared-pg-1", "w1", "primary", corev1.PodRunning)
+
+		cs := fake.NewSimpleClientset(w1, w2, w3, w4, primaryPod)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewNodeHangCheck(p)
+		res := probetest.Drive(t, t.Context(), p, chk)
+		if !res.Pass {
+			t.Fatalf("NodeOverloaded on CNPG primary worker must pass without cordoning: %+v", res)
+		}
+		got1, _ := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
+		if got1.Spec.Unschedulable {
+			t.Fatal("CNPG primary worker stayed cordoned for NodeOverloaded")
+		}
+		if _, ok := got1.Annotations[nodeHangPreCordonAnno]; ok {
+			t.Fatal("CNPG primary worker kept stale precordon stamp after auto-uncordon")
+		}
+
+		// Subsequent sweep must not re-cordon w1.
+		res = probetest.Drive(t, t.Context(), p, chk)
+		if !res.Pass {
+			t.Fatalf("subsequent sweep on CNPG primary worker must pass: %+v", res)
+		}
+		got1, _ = cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
+		if got1.Spec.Unschedulable {
+			t.Fatal("CNPG primary worker was re-cordoned for NodeOverloaded")
+		}
+	})
+
+	t.Run("CNPG replica and terminal primary pods do not suppress NodeOverloaded cordon", func(t *testing.T) {
+		w1 := probetest.ReadyWorkerNode("w1", nodecond.NodeOverloaded, 20*time.Minute, false)
+		w2 := probetest.ReadyWorkerNode("w2", "", 0, false)
+		w3 := probetest.ReadyWorkerNode("w3", "", 0, false)
+		w4 := probetest.ReadyWorkerNode("w4", "", 0, false)
+		replicaPod := makeCNPGPod("cnpg-db", "cnpg-shared-pg-2", "w1", "replica", corev1.PodRunning)
+		succeededPrimary := makeCNPGPod("cnpg-db", "cnpg-shared-pg-old", "w1", "primary", corev1.PodSucceeded)
+
+		cs := fake.NewSimpleClientset(w1, w2, w3, w4, replicaPod, succeededPrimary)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p))
+		if res.Pass {
+			t.Fatal("overloaded worker with only CNPG replica / terminal pod must fail check")
+		}
+		got1, _ := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
+		if !got1.Spec.Unschedulable {
+			t.Fatal("overloaded worker with only CNPG replica / terminal pod was not cordoned")
+		}
+	})
+
+	t.Run("CNPG primary worker with real hang latch still cordons", func(t *testing.T) {
+		now := time.Now()
+		w1 := probetest.ReadyWorkerNode("w1", nodecond.NodeOverloaded, 20*time.Minute, false)
+		w1.Status.Conditions = append(w1.Status.Conditions, corev1.NodeCondition{
+			Type:               corev1.NodeConditionType(nodecond.KubeletPLEGUnhealthy),
+			Status:             corev1.ConditionTrue,
+			LastTransitionTime: metav1.NewTime(now.Add(-5 * time.Minute)),
+			LastHeartbeatTime:  metav1.NewTime(now),
+		})
+		w2 := probetest.ReadyWorkerNode("w2", "", 0, false)
+		w3 := probetest.ReadyWorkerNode("w3", "", 0, false)
+		w4 := probetest.ReadyWorkerNode("w4", "", 0, false)
+		primaryPod := makeCNPGPod("cnpg-db", "cnpg-shared-pg-1", "w1", "primary", corev1.PodRunning)
+
+		cs := fake.NewSimpleClientset(w1, w2, w3, w4, primaryPod)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p))
+		if res.Pass {
+			t.Fatal("CNPG primary worker with KubeletPLEGUnhealthy must fail check")
+		}
+		got1, _ := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
+		if !got1.Spec.Unschedulable {
+			t.Fatal("CNPG primary worker with KubeletPLEGUnhealthy was not cordoned")
+		}
+	})
+
+	t.Run("pod list failure fails closed on NodeOverloaded cordon without lifting existing cordon or blocking real latches", func(t *testing.T) {
+		now := time.Now()
+		wHeld := probetest.ReadyWorkerNode("w1", nodecond.NodeOverloaded, 20*time.Minute, true)
+		wHeld.Annotations = map[string]string{nodeHangPreCordonAnno: nodeHangPreCordonValue}
+		wOv := probetest.ReadyWorkerNode("w2", nodecond.NodeOverloaded, 20*time.Minute, false)
+		wHang := probetest.ReadyWorkerNode("w3", nodecond.KubeletPLEGUnhealthy, 5*time.Minute, false)
+		wHang.Status.Conditions[len(wHang.Status.Conditions)-1].LastHeartbeatTime = metav1.NewTime(now)
+		w4 := probetest.ReadyWorkerNode("w4", "", 0, false)
+		w5 := probetest.ReadyWorkerNode("w5", "", 0, false)
+		w6 := probetest.ReadyWorkerNode("w6", "", 0, false)
+
+		cs := fake.NewSimpleClientset(wHeld, wOv, wHang, w4, w5, w6)
+		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("apiserver timeout")
+		})
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p))
+		if res.Pass {
+			t.Fatal("real hang latch w3 must still fail check when pod list fails")
+		}
+		gotHeld, _ := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
+		if !gotHeld.Spec.Unschedulable {
+			t.Fatal("existing NodeOverloaded precordon on w1 must stay held when pod list fails")
+		}
+		gotOv, _ := cs.CoreV1().Nodes().Get(t.Context(), "w2", metav1.GetOptions{})
+		if gotOv.Spec.Unschedulable {
+			t.Fatal("new NodeOverloaded cordon on w2 must be deferred when pod list fails")
+		}
+		gotHang, _ := cs.CoreV1().Nodes().Get(t.Context(), "w3", metav1.GetOptions{})
+		if !gotHang.Spec.Unschedulable {
+			t.Fatal("real hang latch on w3 must still cordon when pod list fails")
+		}
+	})
 }
 
 // Fleet-wide StorageFabricDegraded (>=2 workers and >=50% of workers) skips
