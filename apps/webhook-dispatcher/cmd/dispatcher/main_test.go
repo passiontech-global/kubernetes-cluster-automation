@@ -2,7 +2,11 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -10,10 +14,12 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -740,7 +746,7 @@ func setRequiredConfigEnv(t *testing.T) {
 	t.Setenv("CI_WEBHOOK_TOKEN", "ci-tok")
 	t.Setenv("LOCAL_USERS", "ops:pw")
 	for _, k := range []string{
-		"CONCOURSE_URL", "CONCOURSE_TEAM", "LISTEN_ADDR", "METRICS_ADDR",
+		"CONCOURSE_URL", "CONCOURSE_TEAM", "CONCOURSE_TEAMS", "LISTEN_ADDR", "METRICS_ADDR",
 		"PPROF_ADDR", "TRUSTED_PROXY_CIDRS", "WEBHOOK_MAX_PREAUTH_PER_IP",
 		"WEBHOOK_DEDUP_TTL",
 	} {
@@ -764,13 +770,50 @@ func TestLoadConfig(t *testing.T) {
 		if err != nil {
 			t.Fatalf("loadConfig failed: %v", err)
 		}
-		if cfg.ConcourseURL != "https://ci.example.com" || cfg.ConcourseTeam != "platform" ||
+		if cfg.ConcourseURL != "https://ci.example.com" || !slices.Equal(cfg.ConcourseTeams, []string{"platform"}) ||
 			cfg.ConcourseUser != "ops" || cfg.ConcoursePassword != "pa:ss" ||
 			cfg.ListenAddr != ":8080" || cfg.MetricsAddr != ":9115" ||
 			cfg.PprofAddr != "127.0.0.1:9116" || cfg.MaxPreAuthPerIP != 32 ||
 			cfg.DedupTTL != 5*time.Minute ||
 			len(cfg.TrustedProxyCIDRs) != 1 {
 			t.Fatalf("unexpected cfg: %+v", cfg)
+		}
+	})
+
+	t.Run("concourse_teams_parsing_and_fallback", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			teams string
+			team  string
+			want  []string
+		}{
+			{name: "both_unset_defaults_main", want: []string{"main"}},
+			{name: "legacy_single_team", team: "platform", want: []string{"platform"}},
+			{name: "legacy_comma_list_trimmed_deduped", team: " main , gsw , main , ", want: []string{"main", "gsw"}},
+			{name: "legacy_whitespace_only_defaults_main", team: " ,  , ", want: []string{"main"}},
+			{name: "teams_overrides_team", teams: "main,gsw", team: "other", want: []string{"main", "gsw"}},
+			{name: "teams_trims_skips_empty_dedups_in_order", teams: " gsw , , main , gsw , platform , ", team: "ignored", want: []string{"gsw", "main", "platform"}},
+			{name: "teams_empty_falls_back_to_team", teams: " ,  , ", team: "platform", want: []string{"platform"}},
+			{name: "teams_empty_and_team_empty_defaults_main", teams: " , ", team: " ", want: []string{"main"}},
+			{name: "preserves_internal_spaces_and_slashes", teams: "team one, team/alpha", want: []string{"team one", "team/alpha"}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				setRequiredConfigEnv(t)
+				if tc.teams != "" {
+					t.Setenv("CONCOURSE_TEAMS", tc.teams)
+				}
+				if tc.team != "" {
+					t.Setenv("CONCOURSE_TEAM", tc.team)
+				}
+				cfg, err := loadConfig()
+				if err != nil {
+					t.Fatalf("loadConfig failed: %v", err)
+				}
+				if !slices.Equal(cfg.ConcourseTeams, tc.want) {
+					t.Fatalf("ConcourseTeams = %v, want %v", cfg.ConcourseTeams, tc.want)
+				}
+			})
 		}
 	})
 
@@ -838,4 +881,211 @@ func TestLoadConfig(t *testing.T) {
 			t.Fatal("expected error for invalid CONCOURSE_URL")
 		}
 	})
+}
+
+func TestRunMultiTeamEndToEnd(t *testing.T) {
+	saveSlogDefault(t)
+
+	var mu sync.Mutex
+	var checkURLs []string
+	checkCh := make(chan string, 4)
+
+	atc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/sky/issuer/token" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"admin-jwt","expires_in":3600}`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/check/webhook") {
+			u := r.URL.Path + "?" + r.URL.RawQuery
+			mu.Lock()
+			checkURLs = append(checkURLs, u)
+			mu.Unlock()
+			checkCh <- u
+			w.WriteHeader(http.StatusCreated)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/teams/main/pipelines":
+			_, _ = w.Write([]byte(`[{"name":"pt-app"}]`))
+		case "/api/v1/teams/main/pipelines/pt-app/config":
+			_, _ = w.Write([]byte(`{"config":{"resources":[
+				{"name":"repo","type":"git","source":{"uri":"git@github.com:passiontech-global/pt-app.git"}}
+			]}}`))
+		case "/api/v1/teams/gsw/pipelines":
+			_, _ = w.Write([]byte(`[{"name":"gsw-nx-monorepo"}]`))
+		case "/api/v1/teams/gsw/pipelines/gsw-nx-monorepo/config":
+			_, _ = w.Write([]byte(`{"config":{"resources":[
+				{"name":"repo","type":"git","source":{"uri":"git@github.com:gsw-org/gsw-nx-monorepo.git"}}
+			]}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer atc.Close()
+
+	setValidRunEnv(t)
+	t.Setenv("CONCOURSE_URL", atc.URL)
+	t.Setenv("CONCOURSE_TEAM", "main")
+	t.Setenv("CONCOURSE_TEAMS", "main, gsw")
+	t.Setenv("PPROF_ADDR", "")
+
+	origStdout := os.Stdout
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = pw
+	t.Cleanup(func() {
+		os.Stdout = origStdout
+		_ = pr.Close()
+		_ = pw.Close()
+	})
+
+	type startRec struct {
+		pub   string
+		met   string
+		teams []string
+	}
+	startCh := make(chan startRec, 1)
+	scanDone := make(chan struct{})
+	go func() {
+		defer close(scanDone)
+		sc := bufio.NewScanner(pr)
+		sent := false
+		for sc.Scan() {
+			if sent {
+				continue
+			}
+			var rec struct {
+				Msg            string   `json:"msg"`
+				Addr           string   `json:"addr"`
+				MetricsAddr    string   `json:"metrics_addr"`
+				ConcourseTeams []string `json:"concourse_teams"`
+			}
+			if json.Unmarshal(sc.Bytes(), &rec) == nil && rec.Msg == "starting webhook-dispatcher" {
+				startCh <- startRec{pub: rec.Addr, met: rec.MetricsAddr, teams: rec.ConcourseTeams}
+				sent = true
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- run(ctx, nil)
+	}()
+
+	var started startRec
+	select {
+	case started = <-startCh:
+	case err := <-runDone:
+		t.Fatalf("run exited early: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for starting log line")
+	}
+	if !slices.Equal(started.teams, []string{"main", "gsw"}) {
+		t.Fatalf("startup concourse_teams = %v, want [main gsw]", started.teams)
+	}
+
+	httpClient := &http.Client{Timeout: 3 * time.Second}
+	// Wait for /readyz 200.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+started.pub+"/readyz", nil)
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET /readyz: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("/readyz stayed %d", resp.StatusCode)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	signHMAC := func(secret string, body []byte) string {
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write(body)
+		return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	}
+
+	postPush := func(repo, delivery string) {
+		t.Helper()
+		body := []byte(`{"repository":{"full_name":"` + repo + `"}}`)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+started.pub+"/webhook", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-GitHub-Event", "push")
+		req.Header.Set("X-GitHub-Delivery", delivery)
+		req.Header.Set("X-Hub-Signature-256", signHMAC("test-secret", body))
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /webhook (%s): %v", repo, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("POST /webhook (%s) status = %d, want 202", repo, resp.StatusCode)
+		}
+	}
+
+	postPush("passiontech-global/pt-app", "aaaaaaaa-1111-1111-1111-111111111111")
+	postPush("gsw-org/gsw-nx-monorepo", "bbbbbbbb-2222-2222-2222-222222222222")
+
+	for range 2 {
+		select {
+		case <-checkCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for multi-team check webhook POSTs")
+		}
+	}
+
+	mu.Lock()
+	gotURLs := slices.Clone(checkURLs)
+	mu.Unlock()
+	slices.Sort(gotURLs)
+	wantURLs := []string{
+		"/api/v1/teams/gsw/pipelines/gsw-nx-monorepo/resources/repo/check/webhook?webhook_token=test-token",
+		"/api/v1/teams/main/pipelines/pt-app/resources/repo/check/webhook?webhook_token=test-token",
+	}
+	if !slices.Equal(gotURLs, wantURLs) {
+		t.Fatalf("check webhook URLs:\n got: %v\nwant: %v", gotURLs, wantURLs)
+	}
+
+	// Verify /metrics preserves existing Prometheus metric names and labels.
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+started.met+"/metrics", nil)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	metricsBytes, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	metricsBody := string(metricsBytes)
+	for _, wantSub := range []string{
+		`webhook_dispatcher_fanout_total{result="ok"}`,
+		`webhook_dispatcher_concourse_index_last_refresh_timestamp_seconds`,
+		`webhook_dispatcher_concourse_index_fetch_errors_total`,
+	} {
+		if !strings.Contains(metricsBody, wantSub) {
+			t.Fatalf("/metrics missing %q", wantSub)
+		}
+	}
+
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("run shutdown err = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not shut down within 5s")
+	}
+	_ = pw.Close()
+	<-scanDone
 }

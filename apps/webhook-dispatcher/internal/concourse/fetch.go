@@ -20,8 +20,35 @@ import (
 
 // pipelineKey identifies a pipeline instance across index refreshes.
 type pipelineKey struct {
+	team      string
 	name      string
 	varsQuery string
+}
+
+type pipelineEntry struct {
+	Name         string         `json:"name"`
+	Archived     bool           `json:"archived"`
+	InstanceVars map[string]any `json:"instance_vars"`
+	LastUpdated  int64          `json:"last_updated"`
+}
+
+type teamFetchState struct {
+	team        string
+	listErr     error
+	pipelines   []pipelineEntry
+	results     [][]Resource
+	varsQuery   []string
+	keys        []pipelineKey
+	nextUpdated []int64
+	toFetch     []int
+	lost        []string
+	failed      []bool
+	succeeded   []bool
+}
+
+type configFetchJob struct {
+	teamIdx int
+	pipeIdx int
 }
 
 // fetchIndexWorkers bounds how many pipeline resource listings run
@@ -30,55 +57,77 @@ type pipelineKey struct {
 // rebuilds slow enough to matter.
 const fetchIndexWorkers = 8
 
-// fetchIndex lists the team's pipelines, then each pipeline's
-// resources, keeping only resources whose source points at a repo.
-// prev is the caller's snapshot of the current index, taken under
-// c.mu before the fetch started; it is only read here. The
+// fetchIndex lists every configured team's pipelines, then each
+// pipeline's resources, keeping only resources whose source points at
+// a repo. prev is the caller's snapshot of the current index, taken
+// under c.mu before the fetch started; it is only read here. The
 // per-pipeline listings run on at most min(fetchIndexWorkers,
-// len(pipelines)) workers; results stay in pipeline order so the
-// index is deterministic.
+// len(jobs)) workers; results stay in configured-team and pipeline
+// order so the index is deterministic.
 func (c *Client) fetchIndex(ctx context.Context,
 	prev []Resource) ([]Resource, error) {
-	index, _, err := c.fetchIndexWithState(ctx, prev, nil, time.Time{}, false)
+	index, _, _, err := c.fetchIndexWithState(ctx, prev, nil, time.Time{}, false)
 	return index, err
 }
 
-func (c *Client) fetchIndexWithState(ctx context.Context,
-	prev []Resource, prevUpdated map[pipelineKey]int64,
-	prevFetchedAt time.Time, forced bool) ([]Resource, map[pipelineKey]int64, error) {
-	start := c.clock()
-	var pipelines []struct {
-		Name         string         `json:"name"`
-		Archived     bool           `json:"archived"`
-		InstanceVars map[string]any `json:"instance_vars"`
-		LastUpdated  int64          `json:"last_updated"`
+func (c *Client) resourceTeam(r Resource) string {
+	if r.Team != "" {
+		return r.Team
 	}
-	if err := c.getJSON(ctx, c.apiPath("pipelines"), &pipelines); err != nil {
-		return nil, nil, err
+	return c.Team()
+}
+
+func (c *Client) fetchTeamPipelines(ctx context.Context, team string) (live []pipelineEntry, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("team %s pipeline listing panicked: %v", team, r)
+		}
+	}()
+	var pipelines []pipelineEntry
+	if err := c.getJSON(ctx, c.teamAPIPath(team, "pipelines"), &pipelines); err != nil {
+		return nil, err
 	}
 	// Archived pipelines are gone for check purposes — reading their
 	// config would index dead entries (and their /config calls can
 	// 404 or hang on the archived flag). Drop them up front.
-	live := pipelines[:0]
+	live = pipelines[:0]
 	for _, p := range pipelines {
 		if !p.Archived {
 			live = append(live, p)
 		}
 	}
-	pipelines = live
+	return live, nil
+}
 
-	// Snapshot the previous index per (pipeline, varsQuery): a
-	// transient per-pipeline listing failure below must carry its
-	// last-known resources into the new index rather than silently
-	// unregistering them — err stays nil, so a partial result would
-	// otherwise overwrite c.index with a silently smaller view. The
-	// varsQuery half of the key matters: a set_pipeline step can
-	// re-instance a pipeline under DIFFERENT vars while keeping the
-	// name — carrying the old instance's resources over would index
-	// entries the new instance does not have. (Copied from c.index
-	// under c.mu by the caller before this fetch started, so no
-	// lock is needed here.)
-	// Lazily index the previous snapshot per (pipeline, varsQuery)
+func (c *Client) fetchIndexWithState(ctx context.Context,
+	prev []Resource, prevUpdated map[pipelineKey]int64,
+	prevFetchedAt time.Time, forced bool) ([]Resource, map[pipelineKey]int64, int, error) {
+	start := c.clock()
+	states := make([]teamFetchState, len(c.teams))
+	for i, team := range c.teams {
+		states[i].team = team
+	}
+	if len(states) == 1 {
+		states[0].pipelines, states[0].listErr = c.fetchTeamPipelines(ctx, states[0].team)
+	} else {
+		teamIdxs := make([]int, len(states))
+		for i := range states {
+			teamIdxs[i] = i
+		}
+		listErrs := poolx.RunBounded(ctx, fetchIndexWorkers, teamIdxs, func(workerCtx context.Context, ti int) error {
+			pipelines, err := c.fetchTeamPipelines(workerCtx, states[ti].team)
+			if err != nil {
+				return err
+			}
+			states[ti].pipelines = pipelines
+			return nil
+		})
+		for ti, err := range listErrs {
+			states[ti].listErr = err
+		}
+	}
+
+	// Lazily index the previous snapshot per (team, pipeline, varsQuery)
 	// only if an unchanged pipeline reuses cached resources or a
 	// per-pipeline config fetch fails. Full/forced refreshes with all
 	// listings succeeding pay zero map/slice allocation.
@@ -91,83 +140,79 @@ func (c *Client) fetchIndexWithState(ctx context.Context,
 			}
 			prevByPipeline = make(map[pipelineKey][]Resource)
 			for _, r := range prev {
-				k := pipelineKey{name: r.Pipeline, varsQuery: r.InstanceVarsQuery}
+				k := pipelineKey{
+					team:      c.resourceTeam(r),
+					name:      r.Pipeline,
+					varsQuery: r.InstanceVarsQuery,
+				}
 				prevByPipeline[k] = append(prevByPipeline[k], r)
 			}
 		})
 		return prevByPipeline
 	}
 
-	results := make([][]Resource, len(pipelines))
-	// varsQuery[i] is the pipeline's instance_vars rendered as the
-	// ATC dot-notation query fragment — instanced pipelines only
-	// resolve /config and check webhooks under ?vars.<key>=, so
-	// the same fragment rides every Resource and both call sites.
-	// Empty for non-instanced pipelines.
-	varsQuery := make([]string, len(pipelines))
-	keys := make([]pipelineKey, len(pipelines))
-	nextUpdated := make([]int64, len(pipelines))
-	toFetch := make([]int, 0, len(pipelines))
-	for i, p := range pipelines {
-		// When not forced and the ATC reports a positive last_updated
-		// matching our cached snapshot for this (name, instance_vars)
-		// that strictly predates the previous fetch's 1-second
-		// granularity window, reuse its parsed resources without
-		// re-GETting /config. Only compute instanceVarsQuery here when
-		// the cache-hit predicate can actually match; misses defer it
-		// to the parallel fetch worker pool.
-		if !forced && p.LastUpdated > 0 && !prevFetchedAt.IsZero() &&
-			p.LastUpdated < prevFetchedAt.Unix()-1 && len(prevUpdated) > 0 {
-			vq := instanceVarsQuery(p.InstanceVars)
-			k := pipelineKey{name: p.Name, varsQuery: vq}
-			if prevTS, ok := prevUpdated[k]; ok && prevTS == p.LastUpdated {
-				varsQuery[i] = vq
-				keys[i] = k
-				results[i] = getPrevByPipeline()[k]
-				nextUpdated[i] = p.LastUpdated
-				continue
-			}
-			varsQuery[i] = vq
-			keys[i] = k
+	var allJobs []configFetchJob
+	for ti := range states {
+		st := &states[ti]
+		if st.listErr != nil {
+			continue
 		}
-		toFetch = append(toFetch, i)
-	}
-	// lost[i] records a pipeline whose listing failed with nothing in
-	// the previous index to carry over — the refreshed index would be
-	// silently missing its resources, so the fetch must fail instead
-	// of caching an incomplete view (see below). failed[i] and
-	// succeeded[i] track toFetch outcomes (404-deleted pipelines are
-	// neither failure nor success): when at least one toFetch listing
-	// fails and zero toFetch listings succeed, the refresh learned
-	// nothing, and returning carried-over prev data as a success
-	// would stamp fetchedAt and mask a 100% /config outage behind
-	// skipped unchanged pipelines.
-	lost := make([]string, len(pipelines))
-	failed := make([]bool, len(pipelines))
-	succeeded := make([]bool, len(pipelines))
-	// Bounded worker pool: spawn at most min(fetchIndexWorkers,
-	// len(toFetch)) goroutines — unchanged pipelines already resolved
-	// from prevByPipeline above, and one per pipeline is wasted on
-	// small teams. Each worker pulls a pipeline index off jobs and
-	// writes its result slot; results stay indexed by pipeline, so
-	// order and dedup are unchanged.
-	if len(toFetch) > 0 {
-		errs := poolx.RunBounded(ctx, fetchIndexWorkers, toFetch, func(workerCtx context.Context, i int) error {
-			p := pipelines[i]
-			if keys[i].name == "" {
-				varsQuery[i] = instanceVarsQuery(p.InstanceVars)
-				keys[i] = pipelineKey{name: p.Name, varsQuery: varsQuery[i]}
+		n := len(st.pipelines)
+		st.results = make([][]Resource, n)
+		st.varsQuery = make([]string, n)
+		st.keys = make([]pipelineKey, n)
+		st.nextUpdated = make([]int64, n)
+		st.lost = make([]string, n)
+		st.failed = make([]bool, n)
+		st.succeeded = make([]bool, n)
+		st.toFetch = make([]int, 0, n)
+		for pi, p := range st.pipelines {
+			// When not forced and the ATC reports a positive last_updated
+			// matching our cached snapshot for this (team, name, instance_vars)
+			// that strictly predates the previous fetch's 1-second
+			// granularity window, reuse its parsed resources without
+			// re-GETting /config.
+			if !forced && p.LastUpdated > 0 && !prevFetchedAt.IsZero() &&
+				p.LastUpdated < prevFetchedAt.Unix()-1 && len(prevUpdated) > 0 {
+				vq := instanceVarsQuery(p.InstanceVars)
+				k := pipelineKey{team: st.team, name: p.Name, varsQuery: vq}
+				if prevTS, ok := prevUpdated[k]; ok && prevTS == p.LastUpdated {
+					st.varsQuery[pi] = vq
+					st.keys[pi] = k
+					st.results[pi] = getPrevByPipeline()[k]
+					st.nextUpdated[pi] = p.LastUpdated
+					continue
+				}
+				st.varsQuery[pi] = vq
+				st.keys[pi] = k
 			}
-			res, err := c.fetchPipelineConfig(workerCtx, p.Name, varsQuery[i])
+			st.toFetch = append(st.toFetch, pi)
+			allJobs = append(allJobs, configFetchJob{teamIdx: ti, pipeIdx: pi})
+		}
+	}
+
+	// Single shared bounded worker pool across all healthy teams so
+	// concurrent /config GETs stay bounded by fetchIndexWorkers even
+	// when indexing multiple teams.
+	if len(allJobs) > 0 {
+		errs := poolx.RunBounded(ctx, fetchIndexWorkers, allJobs, func(workerCtx context.Context, job configFetchJob) error {
+			st := &states[job.teamIdx]
+			pi := job.pipeIdx
+			p := st.pipelines[pi]
+			if st.keys[pi].name == "" {
+				st.varsQuery[pi] = instanceVarsQuery(p.InstanceVars)
+				st.keys[pi] = pipelineKey{team: st.team, name: p.Name, varsQuery: st.varsQuery[pi]}
+			}
+			res, err := c.fetchPipelineConfig(workerCtx, st.team, p.Name, st.varsQuery[pi])
 			if err != nil {
 				return err
 			}
-			succeeded[i] = true
-			nextUpdated[i] = p.LastUpdated
-			results[i] = res
+			st.succeeded[pi] = true
+			st.nextUpdated[pi] = p.LastUpdated
+			st.results[pi] = res
 			return nil
 		})
-		for pos, i := range toFetch {
+		for pos, job := range allJobs {
 			err := errs[pos]
 			if err == nil {
 				continue
@@ -176,115 +221,164 @@ func (c *Client) fetchIndexWithState(ctx context.Context,
 			if errors.As(err, &se) && se.status == http.StatusNotFound {
 				// The pipeline was deleted between the pipeline
 				// listing and this fetch — it has no resources.
-				// Carrying prevByPipeline entries over would keep
-				// ghost resources of a dead pipeline in the index.
 				continue
 			}
-			p := pipelines[i]
-			if keys[i].name == "" {
-				varsQuery[i] = instanceVarsQuery(p.InstanceVars)
-				keys[i] = pipelineKey{name: p.Name, varsQuery: varsQuery[i]}
+			st := &states[job.teamIdx]
+			pi := job.pipeIdx
+			p := st.pipelines[pi]
+			if st.keys[pi].name == "" {
+				st.varsQuery[pi] = instanceVarsQuery(p.InstanceVars)
+				st.keys[pi] = pipelineKey{team: st.team, name: p.Name, varsQuery: st.varsQuery[pi]}
 			}
-			// One unreadable pipeline must not lose the whole
-			// index — and must not lose its own resources either:
-			// retain the previous index's entries for it (the
-			// pipeline still exists — only its listing failed).
-			// Pipelines truly gone drop out via the pipeline list
-			// itself, not through this path. The carry-over key
-			// includes the vars fragment — resources of a
-			// re-instanced pipeline under different vars must
-			// not leak into the new instance's index.
-			carryKey := keys[i]
+			carryKey := st.keys[pi]
 			carried := getPrevByPipeline()[carryKey]
-			results[i] = append(results[i], carried...)
-			failed[i] = true
+			st.results[pi] = append(st.results[pi], carried...)
+			st.failed[pi] = true
 			prevTS, hadPrior := prevUpdated[carryKey]
 			if hadPrior {
-				nextUpdated[i] = prevTS
+				st.nextUpdated[pi] = prevTS
 			}
 			if len(carried) == 0 && !hadPrior {
-				// Nothing to carry over and no prior scan —
-				// the new index would silently lack this
-				// pipeline's resources.
-				lost[i] = p.Name
+				st.lost[pi] = p.Name
 			}
 			logger().Warn("pipeline resource listing failed — keeping last-known resources",
-				"concourse_url", c.safeBaseURL(), "team", c.cfg.Team,
+				"concourse_url", c.safeBaseURL(), "team", st.team,
 				"pipeline", p.Name, "error", err)
 		}
 	}
 
-	// A pipeline whose listing failed with no last-known resources to
-	// carry means the index is incomplete: caching it would stamp
-	// fetchedAt and answer 202/nothing-matched for the TTL window,
-	// dropping build triggers. Fail the fetch instead — the callers
-	// then serve the stale index (or 502 on a cold start) and retry.
+	// Evaluate per-team health independently so a failing team (e.g. a
+	// team not created yet or returning 403/404/5xx transiently) never
+	// blocks healthy teams from refreshing; fail the entire sync only
+	// when ALL configured teams fail.
+	teamErrs := make([]error, len(states))
+	failedTeams := 0
+	for ti := range states {
+		if err := evaluateTeamFetch(&states[ti]); err != nil {
+			teamErrs[ti] = err
+			failedTeams++
+		}
+	}
+	if failedTeams == len(states) {
+		if len(states) == 1 {
+			return nil, nil, 0, teamErrs[0]
+		}
+		wrapped := make([]error, 0, len(states))
+		for ti, err := range teamErrs {
+			wrapped = append(wrapped, fmt.Errorf("team %s: %w", states[ti].team, err))
+		}
+		return nil, nil, 0, fmt.Errorf("all %d teams failed index fetch: %w",
+			len(states), errors.Join(wrapped...))
+	}
+
+	var prevByTeam map[string][]Resource
+	if failedTeams > 0 && len(prev) > 0 {
+		prevByTeam = make(map[string][]Resource)
+		for _, r := range prev {
+			t := c.resourceTeam(r)
+			prevByTeam[t] = append(prevByTeam[t], r)
+		}
+	}
+
+	total := 0
+	totalPipelines := 0
+	for ti := range states {
+		st := &states[ti]
+		if teamErrs[ti] != nil {
+			total += len(prevByTeam[st.team])
+			continue
+		}
+		totalPipelines += len(st.pipelines)
+		for _, rs := range st.results {
+			total += len(rs)
+		}
+	}
+
+	// Pre-size and keep non-nil: a healthy empty index must still
+	// count as "fetched" for the TTL check and the stale fallback.
+	index := make([]Resource, 0, total)
+	var updatedMap map[pipelineKey]int64
+	for ti := range states {
+		st := &states[ti]
+		if teamErrs[ti] != nil {
+			carried := prevByTeam[st.team]
+			index = append(index, carried...)
+			for k, ts := range prevUpdated {
+				if ts > 0 && (k.team == st.team || (k.team == "" && st.team == c.Team())) {
+					if updatedMap == nil {
+						updatedMap = make(map[pipelineKey]int64)
+					}
+					updatedMap[pipelineKey{team: st.team, name: k.name, varsQuery: k.varsQuery}] = ts
+				}
+			}
+			logger().Warn("team resource index fetch failed — keeping last-known resources",
+				"concourse_url", c.safeBaseURL(), "team", st.team,
+				"carried_resources", len(carried), "error", teamErrs[ti])
+			continue
+		}
+		for _, rs := range st.results {
+			index = append(index, rs...)
+		}
+		for pi, ts := range st.nextUpdated {
+			if ts > 0 {
+				if updatedMap == nil {
+					updatedMap = make(map[pipelineKey]int64, totalPipelines)
+				}
+				updatedMap[st.keys[pi]] = ts
+			}
+		}
+	}
+
+	logger().Info("resource index refreshed",
+		"concourse_url", c.safeBaseURL(), "teams", c.teams,
+		"teams_failed", failedTeams,
+		"pipelines", totalPipelines, "pipelines_fetched", len(allJobs),
+		"resources", len(index),
+		"duration", c.clock().Sub(start).Round(time.Millisecond))
+	return index, updatedMap, failedTeams, nil
+}
+
+// evaluateTeamFetch validates one team's fetch outcome: a team fails if
+// its /pipelines listing failed, if any pipeline failed with no prior
+// data to carry over, or if all of its toFetch /config listings failed.
+func evaluateTeamFetch(st *teamFetchState) error {
+	if st.listErr != nil {
+		return st.listErr
+	}
 	var missing []string
-	for _, name := range lost {
+	for _, name := range st.lost {
 		if name != "" {
 			missing = append(missing, name)
 		}
 	}
 	if len(missing) > 0 {
-		return nil, nil, fmt.Errorf(
+		return fmt.Errorf(
 			"resource listings failed with no prior data: %s",
 			strings.Join(missing, ","))
 	}
-
-	// Every fetched pipeline listing failed: the fetch produced nothing
-	// new (only skipped/404/carried-over entries). Returning them as a
-	// success would stamp fetchedAt on a 100% /config outage masked by
-	// skipped unchanged pipelines — the stale index would be served as
-	// "fresh" for the whole TTL. Fail when len(toFetch) > 0, at least
-	// one toFetch pipeline failed, and zero toFetch pipelines succeeded.
-	if len(toFetch) > 0 {
+	if len(st.toFetch) > 0 {
 		anyFailed := false
 		anySucceeded := false
-		for _, i := range toFetch {
-			if failed[i] {
+		for _, pi := range st.toFetch {
+			if st.failed[pi] {
 				anyFailed = true
 			}
-			if succeeded[i] {
+			if st.succeeded[pi] {
 				anySucceeded = true
 			}
 		}
 		if anyFailed && !anySucceeded {
-			return nil, nil, fmt.Errorf(
-				"all %d fetched pipeline resource listings failed", len(toFetch))
+			return fmt.Errorf(
+				"all %d fetched pipeline resource listings failed", len(st.toFetch))
 		}
 	}
-
-	total := 0
-	for _, rs := range results {
-		total += len(rs)
-	}
-	// Pre-size and keep non-nil: a healthy empty index must still
-	// count as "fetched" for the TTL check and the stale fallback.
-	index := make([]Resource, 0, total)
-	for _, rs := range results {
-		index = append(index, rs...)
-	}
-	var updatedMap map[pipelineKey]int64
-	for i, ts := range nextUpdated {
-		if ts > 0 {
-			if updatedMap == nil {
-				updatedMap = make(map[pipelineKey]int64, len(pipelines))
-			}
-			updatedMap[keys[i]] = ts
-		}
-	}
-	logger().Info("resource index refreshed",
-		"concourse_url", c.safeBaseURL(), "team", c.cfg.Team,
-		"pipelines", len(pipelines), "pipelines_fetched", len(toFetch),
-		"resources", len(index),
-		"duration", c.clock().Sub(start).Round(time.Millisecond))
-	return index, updatedMap, nil
+	return nil
 }
 
 // fetchPipelineConfig fetches and normalizes one pipeline's repo-backed
 // resources. Worker panics are recovered here so they turn into per-pipeline
 // listing errors without crashing the process or retiring the worker.
-func (c *Client) fetchPipelineConfig(ctx context.Context, pipeline, varsQ string) (res []Resource, err error) {
+func (c *Client) fetchPipelineConfig(ctx context.Context, team, pipeline, varsQ string) (res []Resource, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("pipeline %s resource listing panicked: %v", pipeline, r)
@@ -306,7 +400,7 @@ func (c *Client) fetchPipelineConfig(ctx context.Context, pipeline, varsQ string
 	if varsQ != "" {
 		path += "?" + varsQ
 	}
-	if err := c.getJSON(ctx, c.apiPath(path), &cfg); err != nil {
+	if err := c.getJSON(ctx, c.teamAPIPath(team, path), &cfg); err != nil {
 		return nil, err
 	}
 	for _, r := range cfg.Config.Resources {
@@ -315,6 +409,7 @@ func (c *Client) fetchPipelineConfig(ctx context.Context, pipeline, varsQ string
 			continue
 		}
 		res = append(res, Resource{
+			Team:              team,
 			Pipeline:          pipeline,
 			Name:              r.Name,
 			Type:              r.Type,

@@ -102,7 +102,7 @@ func run(ctx context.Context, args []string) error {
 
 	client, err := concourse.NewClient(concourse.Config{
 		BaseURL:      cfg.ConcourseURL,
-		Team:         cfg.ConcourseTeam,
+		Teams:        cfg.ConcourseTeams,
 		User:         cfg.ConcourseUser,
 		Password:     cfg.ConcoursePassword,
 		WebhookToken: cfg.WebhookToken,
@@ -146,7 +146,7 @@ func run(ctx context.Context, args []string) error {
 		"metrics_addr", internalSrv.Addr(),
 		"internal_routes", "GET /metrics",
 		"pprof_addr", pprofBound,
-		"concourse_url", client.SafeBaseURL(), "concourse_team", client.Team())
+		"concourse_url", client.SafeBaseURL(), "concourse_teams", client.Teams())
 
 	if pprofSrv == nil {
 		return serveAndShutdownWithPprof(ctx, publicSrv, internalSrv, nil, wh, &ready, client)

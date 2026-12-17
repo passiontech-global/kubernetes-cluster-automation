@@ -275,7 +275,7 @@ func (h *Handler) checkOne(ctx context.Context, res concourse.Resource,
 		if r := recover(); r != nil {
 			fanoutTotal.WithLabelValues("error").Inc()
 			logger().Error("check webhook panicked",
-				"pipeline", res.Pipeline, "resource", res.Name,
+				"team", res.Team, "pipeline", res.Pipeline, "resource", res.Name,
 				"repo", res.Repo, "delivery", delivery, "panic", r)
 			checked = 0
 		}
@@ -292,7 +292,7 @@ func (h *Handler) checkOne(ctx context.Context, res concourse.Resource,
 		// Budget spent queued — skip the POST and let the target go.
 		fanoutTotal.WithLabelValues("budget").Inc()
 		logger().Warn("check webhook skipped: fan-out budget expired while queued",
-			"pipeline", res.Pipeline, "resource", res.Name,
+			"team", res.Team, "pipeline", res.Pipeline, "resource", res.Name,
 			"repo", res.Repo, "delivery", delivery)
 		return 0
 	}
@@ -304,23 +304,23 @@ func (h *Handler) checkOne(ctx context.Context, res concourse.Resource,
 	case err != nil:
 		fanoutTotal.WithLabelValues("error").Inc()
 		logger().Error("check webhook request failed",
-			"pipeline", res.Pipeline, "resource", res.Name,
+			"team", res.Team, "pipeline", res.Pipeline, "resource", res.Name,
 			"repo", res.Repo, "delivery", delivery, "error", err)
 	case status/100 == 2:
 		fanoutTotal.WithLabelValues("ok").Inc()
 		logger().Info("check webhook dispatched",
-			"pipeline", res.Pipeline, "resource", res.Name,
+			"team", res.Team, "pipeline", res.Pipeline, "resource", res.Name,
 			"repo", res.Repo, "delivery", delivery, "status", status)
 		return 1
 	case status == http.StatusUnauthorized || status == http.StatusNotFound:
 		fanoutTotal.WithLabelValues("rejected").Inc()
 		logger().Warn("check webhook rejected",
-			"pipeline", res.Pipeline, "resource", res.Name,
+			"team", res.Team, "pipeline", res.Pipeline, "resource", res.Name,
 			"repo", res.Repo, "delivery", delivery, "status", status)
 	default:
 		fanoutTotal.WithLabelValues("error").Inc()
 		logger().Error("check webhook unexpected status",
-			"pipeline", res.Pipeline, "resource", res.Name,
+			"team", res.Team, "pipeline", res.Pipeline, "resource", res.Name,
 			"repo", res.Repo, "delivery", delivery, "status", status)
 	}
 	return 0

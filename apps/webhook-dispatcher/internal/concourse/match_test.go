@@ -271,8 +271,8 @@ func TestSourceDecodeToleratesUnknownFields(t *testing.T) {
 	}
 	want := map[Resource]bool{
 		// "both": the git uri wins over the repository key → org/repo.
-		{Pipeline: "p1", Name: "both", Type: "git", Repo: "org/repo"}:            true,
-		{Pipeline: "p1", Name: "repo-only", Type: "github-pr", Repo: "org/repo"}: true,
+		{Team: "main", Pipeline: "p1", Name: "both", Type: "git", Repo: "org/repo"}:            true,
+		{Team: "main", Pipeline: "p1", Name: "repo-only", Type: "github-pr", Repo: "org/repo"}: true,
 	}
 	if len(index) != len(want) {
 		t.Fatalf("index=%+v want %d resources", index, len(want))

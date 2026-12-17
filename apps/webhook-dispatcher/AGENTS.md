@@ -46,7 +46,7 @@ BEFORE the signal loop: a port collision aborts boot, not readiness.
 
 Env surface: `GITHUB_WEBHOOK_SECRET`, `CI_WEBHOOK_TOKEN`,
 `LOCAL_USERS` required (missing vars abort boot with a logged list);
-`CONCOURSE_URL`, `CONCOURSE_TEAM`, `LISTEN_ADDR`, `METRICS_ADDR`,
+`CONCOURSE_URL`, `CONCOURSE_TEAMS`, `CONCOURSE_TEAM`, `LISTEN_ADDR`, `METRICS_ADDR`,
 `PPROF_ADDR` optional via `envx.String`. Env is read in exactly one
 place — `cmd/dispatcher/config.go`; the full operator-facing catalog
 lives in `docs/env.md` (hand-maintained; update it when adding a knob).

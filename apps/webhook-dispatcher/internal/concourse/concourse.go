@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,6 +31,7 @@ import (
 // Resource is one Concourse resource pinned to a GitHub repo. Repo is
 // the normalized "org/repo" form produced by NormalizeRepo.
 type Resource struct {
+	Team     string
 	Pipeline string
 	Name     string
 	Type     string
@@ -45,8 +47,14 @@ type Resource struct {
 
 // Config holds the immutable configuration for a Concourse ATC Client.
 type Config struct {
-	BaseURL      string // e.g. http://concourse-web:8080
-	Team         string
+	BaseURL string // e.g. http://concourse-web:8080
+	// Team is the legacy single-team setting, used when Teams is empty.
+	Team string
+	// Teams lists one or more Concourse teams to index and dispatch to.
+	// Entries are trimmed, empty entries skipped, and duplicates removed
+	// preserving order. When non-empty, Teams takes precedence over Team;
+	// if both are empty, the client defaults to ["main"].
+	Teams        []string
 	User         string // basic auth, parsed from LOCAL_USERS
 	Password     string
 	WebhookToken string // CI_WEBHOOK_TOKEN, sent as webhook_token=…
@@ -80,9 +88,9 @@ type Config struct {
 	now func() time.Time
 }
 
-// Client talks to a single Concourse ATC team. Construct via NewClient;
-// its configuration is immutable after construction, isolated from the
-// runtime cache and synchronization state below.
+// Client talks to one or more Concourse ATC teams. Construct via
+// NewClient; its configuration is immutable after construction,
+// isolated from the runtime cache and synchronization state below.
 type Client struct {
 	cfg  Config
 	http *http.Client
@@ -93,7 +101,8 @@ type Client struct {
 	// Team/WebhookToken per call.
 	cachedSafeBaseURL string
 	cachedTrimmedBase string
-	cachedTeamPrefix  string
+	teams             []string
+	teamPrefixes      map[string]string
 	cachedTokenQuery  string
 
 	// mu guards the index cache fields below. It is a RWMutex so the
@@ -176,6 +185,13 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 
 	cfg.BaseURL = base
+	teams := resolveTeams(cfg.Teams, cfg.Team)
+	cfg.Teams = slices.Clone(teams)
+	cfg.Team = teams[0]
+	teamPrefixes := make(map[string]string, len(teams))
+	for _, team := range teams {
+		teamPrefixes[team] = "/api/v1/teams/" + url.PathEscape(team) + "/"
+	}
 	safe := stripBaseURLUserinfo(base)
 	baseURL := *u
 	baseURL.User = nil
@@ -186,9 +202,32 @@ func NewClient(cfg Config) (*Client, error) {
 		now:               timex.NewClock(cfg.now),
 		cachedSafeBaseURL: safe,
 		cachedTrimmedBase: baseURL.String(),
-		cachedTeamPrefix:  "/api/v1/teams/" + url.PathEscape(cfg.Team) + "/",
+		teams:             teams,
+		teamPrefixes:      teamPrefixes,
 		cachedTokenQuery:  "?webhook_token=" + url.QueryEscape(cfg.WebhookToken),
 	}, nil
+}
+
+func resolveTeams(teams []string, single string) []string {
+	var out []string
+	seen := make(map[string]struct{}, len(teams)+1)
+	for _, t := range teams {
+		if t = strings.TrimSpace(t); t == "" {
+			continue
+		}
+		if _, ok := seen[t]; ok {
+			continue
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+	}
+	if len(out) > 0 {
+		return out
+	}
+	if t := strings.TrimSpace(single); t != "" {
+		return []string{t}
+	}
+	return []string{"main"}
 }
 
 // statusError carries the HTTP status of a failed ATC call so callers
@@ -226,9 +265,17 @@ func (c *Client) SafeBaseURL() string {
 	return c.cachedSafeBaseURL
 }
 
-// Team returns the configured Concourse ATC team name.
+// Team returns the primary (first) configured Concourse ATC team name.
 func (c *Client) Team() string {
-	return c.cfg.Team
+	if len(c.teams) == 0 {
+		return c.cfg.Team
+	}
+	return c.teams[0]
+}
+
+// Teams returns a copy of all configured Concourse ATC team names in order.
+func (c *Client) Teams() []string {
+	return slices.Clone(c.teams)
 }
 
 // CloseIdleConnections closes idle connections on the client's
@@ -301,7 +348,11 @@ func (c *Client) maxIncrementalAge() time.Duration {
 // the ATC status code so the caller can classify warn vs error;
 // transport errors return 0.
 func (c *Client) CheckWebhook(ctx context.Context, r Resource) (int, error) {
-	u := c.trimmedBaseURL() + c.apiPath(
+	team := r.Team
+	if team == "" {
+		team = c.Team()
+	}
+	u := c.trimmedBaseURL() + c.teamAPIPath(team,
 		"pipelines/"+url.PathEscape(r.Pipeline)+
 			"/resources/"+url.PathEscape(r.Name)+"/check/webhook") +
 		c.webhookTokenQuery()
@@ -330,8 +381,15 @@ func (c *Client) CheckWebhook(ctx context.Context, r Resource) (int, error) {
 
 const maxDrainBytes = 64 << 10
 
+func (c *Client) teamAPIPath(team, p string) string {
+	if prefix, ok := c.teamPrefixes[team]; ok {
+		return prefix + p
+	}
+	return "/api/v1/teams/" + url.PathEscape(team) + "/" + p
+}
+
 func (c *Client) apiPath(p string) string {
-	return c.cachedTeamPrefix + p
+	return c.teamAPIPath(c.Team(), p)
 }
 
 // maxJSONBody bounds how much of a 2xx ATC response getJSON will

@@ -23,6 +23,7 @@ const (
 	envLocalUsers          = "LOCAL_USERS"
 	envConcourseURL        = "CONCOURSE_URL"
 	envConcourseTeam       = "CONCOURSE_TEAM"
+	envConcourseTeams      = "CONCOURSE_TEAMS"
 	envListenAddr          = "LISTEN_ADDR"
 	envMetricsAddr         = "METRICS_ADDR"
 	envPprofAddr           = "PPROF_ADDR"
@@ -35,7 +36,7 @@ type dispatcherConfig struct {
 	WebhookSecret     string
 	WebhookToken      string
 	ConcourseURL      string
-	ConcourseTeam     string
+	ConcourseTeams    []string
 	ConcourseUser     string
 	ConcoursePassword string
 	ListenAddr        string
@@ -68,7 +69,9 @@ func loadConfig() (dispatcherConfig, error) {
 	webhookToken := os.Getenv(envCIWebhookToken)
 	localUsersRaw := os.Getenv(envLocalUsers)
 	concourseURLRaw := envx.String(envConcourseURL, "http://concourse-web:8080")
-	concourseTeam := envx.String(envConcourseTeam, "main")
+	concourseTeamsRaw := envx.String(envConcourseTeams, "")
+	concourseTeamRaw := envx.String(envConcourseTeam, "main")
+	concourseTeams := parseConcourseTeams(concourseTeamsRaw, concourseTeamRaw)
 	listenAddr := envx.String(envListenAddr, ":8080")
 	metricsAddr := envx.String(envMetricsAddr, ":9115")
 	// LookupString preserves explicit PPROF_ADDR="" so operators can
@@ -113,7 +116,7 @@ func loadConfig() (dispatcherConfig, error) {
 		WebhookSecret:     webhookSecret,
 		WebhookToken:      webhookToken,
 		ConcourseURL:      concourseURL,
-		ConcourseTeam:     concourseTeam,
+		ConcourseTeams:    concourseTeams,
 		ConcourseUser:     user,
 		ConcoursePassword: password,
 		ListenAddr:        listenAddr,
@@ -123,6 +126,37 @@ func loadConfig() (dispatcherConfig, error) {
 		MaxPreAuthPerIP:   maxPreAuthPerIP,
 		DedupTTL:          dedupTTL,
 	}, nil
+}
+
+// parseConcourseTeams resolves the ordered, deduplicated list of Concourse
+// teams to index. CONCOURSE_TEAMS takes precedence when it yields at least
+// one non-empty team; otherwise CONCOURSE_TEAM is used (accepting either a
+// single team or a comma-separated list), defaulting to ["main"] if both
+// are empty or whitespace/comma-only.
+func parseConcourseTeams(teamsRaw, teamRaw string) []string {
+	if teams := dedupTeams(envx.SplitCommaList(teamsRaw)); len(teams) > 0 {
+		return teams
+	}
+	if teams := dedupTeams(envx.SplitCommaList(teamRaw)); len(teams) > 0 {
+		return teams
+	}
+	return []string{"main"}
+}
+
+func dedupTeams(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if _, ok := seen[item]; ok {
+			continue
+		}
+		seen[item] = struct{}{}
+		out = append(out, item)
+	}
+	return out
 }
 
 func parseTrustedProxyCIDRs(raw string) ([]netip.Prefix, error) {

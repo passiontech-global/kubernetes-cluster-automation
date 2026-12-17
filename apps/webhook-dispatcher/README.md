@@ -24,7 +24,8 @@ the raw body); a single resource failure never fails the delivery.
 | `CI_WEBHOOK_TOKEN`      | yes      | —                           | Concourse check-webhook token (`webhook_token=…`) |
 | `LOCAL_USERS`           | yes      | —                           | Concourse basic auth, `user:password`             |
 | `CONCOURSE_URL`         |          | `http://concourse-web:8080` | ATC base URL                                      |
-| `CONCOURSE_TEAM`        |          | `main`                      | Team to index and fan out to                      |
+| `CONCOURSE_TEAMS`       |          | `""` (`CONCOURSE_TEAM`)     | Comma-separated Concourse teams to index and fan out to (e.g. `main,gsw`) |
+| `CONCOURSE_TEAM`        |          | `main`                      | Single/comma-separated fallback team(s) when `CONCOURSE_TEAMS` is unset   |
 | `LISTEN_ADDR`           |          | `:8080`                     | Public listen address                             |
 | `METRICS_ADDR`          |          | `:9115`                     | Internal metrics listen address (`/metrics`)      |
 | `PPROF_ADDR`            |          | `127.0.0.1:9116`            | Loopback-only pprof address (`/debug/pprof/*`; empty disables) |

@@ -110,7 +110,7 @@ func cleanChildEnv(extra map[string]string) []string {
 		}
 		switch k {
 		case "GITHUB_WEBHOOK_SECRET", "CI_WEBHOOK_TOKEN", "LOCAL_USERS",
-			"CONCOURSE_URL", "CONCOURSE_TEAM", "LISTEN_ADDR", "METRICS_ADDR",
+			"CONCOURSE_URL", "CONCOURSE_TEAM", "CONCOURSE_TEAMS", "LISTEN_ADDR", "METRICS_ADDR",
 			"PPROF_ADDR":
 			continue
 		}

@@ -57,10 +57,10 @@ func TestResourcesBuildsIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[Resource]bool{
-		{Pipeline: "p1", Name: "repo-git", Type: "git", Repo: "org/repo"}:      true,
-		{Pipeline: "p1", Name: "repo-pr", Type: "github-pr", Repo: "org/repo"}: true,
-		{Pipeline: "p1", Name: "other", Type: "git", Repo: "org/other"}:        true,
-		{Pipeline: "p2", Name: "repo-https", Type: "git", Repo: "org/repo"}:    true,
+		{Team: "main", Pipeline: "p1", Name: "repo-git", Type: "git", Repo: "org/repo"}:      true,
+		{Team: "main", Pipeline: "p1", Name: "repo-pr", Type: "github-pr", Repo: "org/repo"}: true,
+		{Team: "main", Pipeline: "p1", Name: "other", Type: "git", Repo: "org/other"}:        true,
+		{Team: "main", Pipeline: "p2", Name: "repo-https", Type: "git", Repo: "org/repo"}:    true,
 	}
 	if len(index) != len(want) {
 		t.Fatalf("index=%+v want %d resources", index, len(want))
@@ -1670,14 +1670,14 @@ func TestFetchIndexAllToFetchFailedWithSkippedPipelineErrors(t *testing.T) {
 	prevFetchedAt := c.fetchedAt
 	c.mu.RUnlock()
 
-	if _, _, err := c.fetchIndexWithState(t.Context(), snap, prevUpdated, prevFetchedAt, false); err == nil {
+	if _, _, _, err := c.fetchIndexWithState(t.Context(), snap, prevUpdated, prevFetchedAt, false); err == nil {
 		t.Fatal("fetchIndexWithState err = nil, want error when all non-404 toFetch pipelines failed")
 	}
 
 	// When at least one toFetch pipeline succeeds (p3=200), partial failure on p2
 	// carries over p2's prior resources and succeeds.
 	stub.unfail("/api/v1/teams/main/pipelines/p3/config")
-	idx, _, err := c.fetchIndexWithState(t.Context(), snap, prevUpdated, prevFetchedAt, false)
+	idx, _, _, err := c.fetchIndexWithState(t.Context(), snap, prevUpdated, prevFetchedAt, false)
 	if err != nil {
 		t.Fatalf("partial-success fetchIndexWithState err = %v, want nil", err)
 	}
@@ -1717,15 +1717,15 @@ func TestZeroRepoPipelineWithPriorScan500DoesNotAbortRefresh(t *testing.T) {
 	prevFetchedAt := c.fetchedAt
 	c.mu.RUnlock()
 
-	idx, updated, err := c.fetchIndexWithState(t.Context(), snap, prevUpdated, prevFetchedAt, false)
+	idx, updated, _, err := c.fetchIndexWithState(t.Context(), snap, prevUpdated, prevFetchedAt, false)
 	if err != nil {
 		t.Fatalf("fetchIndexWithState err = %v, want nil when 500 hits known zero-repo pipeline", err)
 	}
 	if len(idx) != 1 || idx[0].Pipeline != "p-git" {
 		t.Fatalf("idx = %+v, want [p-git]", idx)
 	}
-	if updated[pipelineKey{name: "p-empty"}] != 200 {
-		t.Fatalf("carried updated ts for p-empty = %d, want 200", updated[pipelineKey{name: "p-empty"}])
+	if updated[pipelineKey{team: "main", name: "p-empty"}] != 200 {
+		t.Fatalf("carried updated ts for p-empty = %d, want 200", updated[pipelineKey{team: "main", name: "p-empty"}])
 	}
 
 	// A brand-new pipeline with no prior scan returning 500 MUST still fail.
@@ -1734,7 +1734,7 @@ func TestZeroRepoPipelineWithPriorScan500DoesNotAbortRefresh(t *testing.T) {
 		{"name":"p-brandnew","last_updated":300}
 	]`)
 	stub.fail("/api/v1/teams/main/pipelines/p-brandnew/config", http.StatusInternalServerError)
-	if _, _, err := c.fetchIndexWithState(t.Context(), snap, prevUpdated, prevFetchedAt, false); err == nil {
+	if _, _, _, err := c.fetchIndexWithState(t.Context(), snap, prevUpdated, prevFetchedAt, false); err == nil {
 		t.Fatal("fetchIndexWithState succeeded when brand-new pipeline had 500 and no prior scan")
 	}
 }
