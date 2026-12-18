@@ -137,6 +137,11 @@ const (
 	EnvImageGCMinAge    = "NODE_HOST_AGENT_IMAGE_GC_MIN_AGE"
 	EnvImageGCCooldown  = "NODE_HOST_AGENT_IMAGE_GC_COOLDOWN"
 
+	// Preemptive detached containerd snapshot GC (opt-in, default false).
+	EnvCtrDetachedSnapshotGCEnabled  = "NODE_HOST_AGENT_CTR_DETACHED_SNAPSHOT_GC_ENABLED"
+	EnvCtrDetachedSnapshotGCMinAge   = "NODE_HOST_AGENT_CTR_DETACHED_SNAPSHOT_GC_MIN_AGE"
+	EnvCtrDetachedSnapshotGCCooldown = "NODE_HOST_AGENT_CTR_DETACHED_SNAPSHOT_GC_COOLDOWN"
+
 	// Wave-12 self-healing guards: external proxy snapshotter probe dir
 	// and ephemeral bloat watermark/threshold.
 	EnvCtrSnapshotterSockDir        = "NODE_HOST_AGENT_CTR_SNAPSHOTTER_SOCK_DIR"

@@ -192,6 +192,9 @@ func (c *CtrBloatObserveCheck) scanDetachedSnapshots(ctx context.Context, e *wde
 				continue
 			}
 		}
+		if hasDirOrStatErr(c.d.Cfg.SandboxCtlRoot, s.Key) {
+			continue
+		}
 		count++
 		if c.d.Cfg.Disk.WLayerSnapshotsDir != "" && !strings.ContainsAny(s.Key, "/\\") {
 			snapDir := filepath.Join(c.d.Cfg.Disk.WLayerSnapshotsDir, s.Key)
@@ -320,6 +323,9 @@ func (c *CtrBloatObserveCheck) scanShimsAndRSS(e *wdeps.CycleEnv, activeTasks ma
 			}
 		}
 		if tasksOK && !activeTasks[sid] && c.d.ProcAge(pid) >= ctrShimOrphanMinAge {
+			if hasDirOrStatErr(c.d.Cfg.SandboxCtlRoot, sid) {
+				continue
+			}
 			if c.d.Cfg.CtrTaskRoot == "" {
 				orphanCount++
 				continue

@@ -211,11 +211,14 @@ func hasControlChars(s string) bool {
 	return false
 }
 
-// CtrSnapshot is one `k0s ctr -n k8s.io snapshots ls` row.
+// CtrSnapshot is one `k0s ctr -n k8s.io snapshots ls` (or gRPC Snapshots.List) row.
+// CreatedAt and UpdatedAt are populated via gRPC and zero on the CLI fallback.
 type CtrSnapshot struct {
-	Key    string
-	Parent string
-	Kind   string
+	Key       string
+	Parent    string
+	Kind      string
+	CreatedAt time.Time
+	UpdatedAt time.Time
 }
 
 // Snapshots lists containerd snapshots — gRPC Snapshots.List first with
@@ -236,6 +239,24 @@ func (s *Ctr) Snapshots(ctx context.Context) ([]CtrSnapshot, error) {
 		return nil, err
 	}
 	return ParseCtrSnapshots(out), nil
+}
+
+// RmSnapshot removes one snapshot key from the k8s.io containerd namespace —
+// gRPC Snapshots.Remove first with `k0s ctr -n k8s.io snapshots rm -- <key>`
+// fallback. Rejects empty, leading-'-', whitespace, or control-char keys to
+// block flag/arg injection.
+func (s *Ctr) RmSnapshot(ctx context.Context, key string) error {
+	if key == "" || strings.HasPrefix(key, "-") || hasControlChars(key) || strings.ContainsAny(key, " \t") {
+		return errors.New("wdeps: invalid snapshot key for ctr snapshots rm")
+	}
+	if c := s.grpcClient(); c != nil {
+		err := c.RmSnapshot(ctx, key)
+		if err == nil || !s.shouldFallback(err) {
+			return err
+		}
+	}
+	return s.Exec(ctx,
+		"k0s", "ctr", "-n", "k8s.io", "snapshots", "rm", "--", key)
 }
 
 // ParseCtrSnapshots parses `ctr snapshots ls` table output: a header

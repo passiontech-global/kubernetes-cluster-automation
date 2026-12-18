@@ -169,6 +169,11 @@ const (
 	defaultImageGCMinAge    = 24 * time.Hour
 	defaultImageGCCooldown  = 1 * time.Hour
 
+	// ctr-detached-snapshot-gc: conservative opt-in cleanup of detached
+	// Active containerd snapshots (>=1h age, 30m cooldown).
+	defaultDetachedSnapshotGCMinAge   = 1 * time.Hour
+	defaultDetachedSnapshotGCCooldown = 30 * time.Minute
+
 	// Wave-12 container-ephemeral-bloat defaults.
 	defaultEphemeralBloatWatermark = 0.78
 	ephemeralBloatThresholdBytes   = int64(5) << 30 // 5 GiB

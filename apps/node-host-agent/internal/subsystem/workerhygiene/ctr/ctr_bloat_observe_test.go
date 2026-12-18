@@ -224,3 +224,36 @@ func TestCtrBloatObserveFailsClosedAndRespectsGated(t *testing.T) {
 		t.Fatalf("expected fail-closed 0 orphan shims when TasksOnce incomplete, got %v", got)
 	}
 }
+
+func TestCtrBloatObserveIgnoresActiveSandboxDirs(t *testing.T) {
+	e := fixture(t)
+	k0sData := t.TempDir()
+	e.H.Cfg.K0sDataDir = k0sData
+	e.H.Cfg.CtrSocket = "/run/k0s/containerd.sock"
+	e.H.Cfg.CtrTaskRoot = filepath.Join(k0sData, "containerd", "io.containerd.runtime.v2.task", "k8s.io")
+	e.H.Cfg.SandboxCtlRoot = filepath.Join(k0sData, "containerd", "io.containerd.sandbox.controller.v1.shim")
+
+	sandboxID := shaHex('7')
+	testutil.WriteFile(t, filepath.Join(e.H.Cfg.SandboxCtlRoot, sandboxID, "config.json"), "{}")
+	writeFakeShim(t, e.H.Cfg.ProcRoot, 4200, sandboxID, "/run/k0s/containerd.sock", 32<<10, 10*time.Minute, e.Now)
+
+	e.H.Cfg.Seams.Ctr.ExecOut = func(_ context.Context, argv ...string) (string, error) {
+		if strings.Contains(strings.Join(argv, " "), "snapshots ls") {
+			return fmt.Sprintf("KEY PARENT KIND\n%s - Active\n", sandboxID), nil
+		}
+		return "", nil
+	}
+
+	chk := wdepstest.Check[*ctr.CtrBloatObserveCheck](e.H, wdeps.CheckCtrBloatObserve)
+	chk.Run(context.Background(), &wdeps.CycleEnv{
+		WorkerActive: true,
+		TasksOnce:    func() (map[string][]wdeps.CtrTask, bool) { return map[string][]wdeps.CtrTask{}, true },
+	})
+
+	if got := promtest.ToFloat64(e.H.Deps.CtrDetachedSnapshotsCount); got != 0 {
+		t.Fatalf("active sandbox snapshot falsely counted as detached: %v", got)
+	}
+	if got := promtest.ToFloat64(e.H.Deps.CtrOrphanShimsCount); got != 0 {
+		t.Fatalf("active sandbox shim falsely counted as orphan: %v", got)
+	}
+}

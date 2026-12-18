@@ -324,10 +324,19 @@ func (c *CtrClient) Snapshots(ctx context.Context) ([]CtrSnapshot, error) {
 			return nil, c.wrapErr(conn, "snapshots.List.Recv", rerr)
 		}
 		for _, info := range msg.GetInfo() {
+			var createdAt, updatedAt time.Time
+			if info.GetCreatedAt() != nil {
+				createdAt = info.GetCreatedAt().AsTime()
+			}
+			if info.GetUpdatedAt() != nil {
+				updatedAt = info.GetUpdatedAt().AsTime()
+			}
 			out = append(out, CtrSnapshot{
-				Key:    info.GetName(),
-				Parent: info.GetParent(),
-				Kind:   formatSnapshotKind(info.GetKind()),
+				Key:       info.GetName(),
+				Parent:    info.GetParent(),
+				Kind:      formatSnapshotKind(info.GetKind()),
+				CreatedAt: createdAt,
+				UpdatedAt: updatedAt,
 			})
 		}
 	}

@@ -174,6 +174,10 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		Name: "node_host_agent_workerhygiene_ctr_ingests_cleaned_total",
 		Help: "Stale containerd content ingest dirs removed by the ingest GC (39).",
 	})
+	d.CtrDetachedSnapshotsReaped = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "node_host_agent_workerhygiene_ctr_detached_snapshots_reaped_total",
+		Help: "Detached Active containerd snapshots removed by the opt-in detached snapshot GC.",
+	})
 	d.CgroupMemoryHighThrottledPods = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "node_host_agent_cgroup_memory_high_throttled_pods",
 		Help: "Number of pod cgroups under kubepods.slice silently throttling on cgroup v2 memory.high.",
@@ -258,7 +262,7 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 	h := &Hygiene{Deps: d, envCell: &wdeps.CycleEnv{}}
 	if err := subframe.RegisterAll(reg,
 		d.Cycles, d.Actions, d.CiliumAllocated, d.CiliumLeaked,
-		d.CtrIngestsCleaned, d.CgroupMemoryHighThrottledPods,
+		d.CtrIngestsCleaned, d.CtrDetachedSnapshotsReaped, d.CgroupMemoryHighThrottledPods,
 		d.OrphanSnapshotBytes, d.OrphanSnapshotCount,
 		d.CSIGlobalMountStaleCount,
 		d.ContainerEphemeralBloatBytes, d.ContainerEphemeralBloatOffenders,

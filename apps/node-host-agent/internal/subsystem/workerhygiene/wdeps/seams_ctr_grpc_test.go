@@ -92,12 +92,24 @@ func (s *stubCtrLeases) Delete(_ context.Context, req *leasesv1.DeleteRequest) (
 
 type stubCtrSnapshots struct {
 	snapshotsv1.UnimplementedSnapshotsServer
+	now     time.Time
+	removed string
 }
 
 func (s *stubCtrSnapshots) List(_ *snapshotsv1.ListSnapshotsRequest, srv snapshotsv1.Snapshots_ListServer) error {
 	return srv.Send(&snapshotsv1.ListSnapshotsResponse{
-		Info: []*snapshotsv1.Info{{Name: "snap1", Kind: snapshotsv1.Kind_ACTIVE}},
+		Info: []*snapshotsv1.Info{{
+			Name:      "snap1",
+			Kind:      snapshotsv1.Kind_ACTIVE,
+			CreatedAt: timestamppb.New(s.now.Add(-2 * time.Hour)),
+			UpdatedAt: timestamppb.New(s.now.Add(-90 * time.Minute)),
+		}},
 	})
+}
+
+func (s *stubCtrSnapshots) Remove(_ context.Context, req *snapshotsv1.RemoveSnapshotRequest) (*emptypb.Empty, error) {
+	s.removed = req.GetKey()
+	return &emptypb.Empty{}, nil
 }
 
 func TestCtrGRPCFirstAndCLIFallback(t *testing.T) {
@@ -116,7 +128,7 @@ func TestCtrGRPCFirstAndCLIFallback(t *testing.T) {
 		imgs := &stubCtrImages{}
 		cont := &stubCtrContent{now: now}
 		leases := &stubCtrLeases{now: now}
-		snaps := &stubCtrSnapshots{}
+		snaps := &stubCtrSnapshots{now: now}
 		gs := grpc.NewServer()
 		imagesv1.RegisterImagesServer(gs, imgs)
 		contentv1.RegisterContentServer(gs, cont)
@@ -158,8 +170,15 @@ func TestCtrGRPCFirstAndCLIFallback(t *testing.T) {
 		if err := cfg.Seams.Ctr.RmLease(ctx, "l1"); err != nil || leases.deleted != "l1" {
 			t.Fatalf("RmLease err=%v deleted=%q", err, leases.deleted)
 		}
-		if gotSnaps, err := cfg.Seams.Ctr.Snapshots(ctx); err != nil || len(gotSnaps) != 1 || gotSnaps[0].Kind != "Active" {
+		if gotSnaps, err := cfg.Seams.Ctr.Snapshots(ctx); err != nil || len(gotSnaps) != 1 || gotSnaps[0].Kind != "Active" ||
+			!gotSnaps[0].CreatedAt.Equal(now.Add(-2*time.Hour)) || !gotSnaps[0].UpdatedAt.Equal(now.Add(-90*time.Minute)) {
 			t.Fatalf("Snapshots = (%+v, %v)", gotSnaps, err)
+		}
+		if err := cfg.Seams.Ctr.RmSnapshot(ctx, "snap1"); err != nil || snaps.removed != "snap1" {
+			t.Fatalf("RmSnapshot err=%v removed=%q", err, snaps.removed)
+		}
+		if err := cfg.Seams.Ctr.RmSnapshot(ctx, "--bad-flag"); err == nil {
+			t.Fatal("expected RmSnapshot to reject leading '-' flag injection")
 		}
 		if f.Joined() != "" {
 			t.Fatalf("CLI exec unexpectedly called on healthy gRPC socket: %s", f.Joined())
@@ -186,6 +205,12 @@ func TestCtrGRPCFirstAndCLIFallback(t *testing.T) {
 		}
 		if !strings.Contains(f.Joined(), "k0s ctr -n k8s.io leases ls") {
 			t.Fatalf("CLI argv missing: %s", f.Joined())
+		}
+		if err := cfg.Seams.Ctr.RmSnapshot(ctx, "snap-cli"); err != nil {
+			t.Fatalf("RmSnapshot CLI fallback err=%v", err)
+		}
+		if !strings.Contains(f.Joined(), "k0s ctr -n k8s.io snapshots rm -- snap-cli") {
+			t.Fatalf("RmSnapshot CLI argv missing: %s", f.Joined())
 		}
 	})
 }

@@ -42,3 +42,9 @@ func NewOrphanRBDUnmap(d *wdeps.Deps) *OrphanRBDUnmapCheck {
 func NewCtrBloatObserve(d *wdeps.Deps) *CtrBloatObserveCheck {
 	return &CtrBloatObserveCheck{d: d}
 }
+
+// NewDetachedSnapshotGC returns the opt-in conservative detached Active
+// containerd snapshot GC check.
+func NewDetachedSnapshotGC(d *wdeps.Deps) *DetachedSnapshotGCCheck {
+	return &DetachedSnapshotGCCheck{d: d}
+}
