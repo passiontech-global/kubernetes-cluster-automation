@@ -84,6 +84,89 @@ var defaultAllowPodHostPaths = []struct {
 	},
 }
 
+// isAllowedPrivilegedBuildkitPod mirrors vap-baseline-security.yaml
+// (scope-vibase-buildkitd): grants a narrow privileged-only exemption to the
+// authorized vibase-dev/vibase-buildkitd-dev BuildKit daemon running only
+// moby/buildkit:* with no hostPID/hostIPC, no init/ephemeral containers, and
+// no extra capabilities or sensitive hostPath mounts. Any other violation on
+// that pod (CAP_SYS_ADMIN, hostPID, hostIPC, sensitive hostPath) still fires.
+func isAllowedPrivilegedBuildkitPod(p *corev1.Pod) bool {
+	if p == nil || p.Namespace != "vibase-dev" {
+		return false
+	}
+	if p.Name != "vibase-buildkitd-dev" && !strings.HasPrefix(p.Name, "vibase-buildkitd-dev-") {
+		return false
+	}
+	if p.Spec.HostNetwork || p.Spec.HostPID || p.Spec.HostIPC {
+		return false
+	}
+	if len(p.Spec.InitContainers) > 0 || len(p.Spec.EphemeralContainers) > 0 || len(p.Spec.Containers) == 0 {
+		return false
+	}
+	for i := range p.Spec.Containers {
+		c := &p.Spec.Containers[i]
+		if c.Name != "buildkitd" || !isMobyBuildkitImage(c.Image) {
+			return false
+		}
+	}
+	return true
+}
+
+func isMobyBuildkitImage(image string) bool {
+	img := strings.TrimSpace(image)
+	return strings.HasPrefix(img, "moby/buildkit:") || strings.HasPrefix(img, "docker.io/moby/buildkit:")
+}
+
+type podAllowPattern struct {
+	namespace string
+	prefix    string
+	isPrefix  bool
+}
+
+func parseAllowPodPatterns(raw []string) []podAllowPattern {
+	var out []podAllowPattern
+	for _, entry := range raw {
+		ns, name, ok := strings.Cut(strings.TrimSpace(entry), "/")
+		ns = strings.TrimSpace(ns)
+		name = strings.TrimSpace(name)
+		// Require exact non-wildcard namespace and non-empty pod name/prefix so
+		// blanket wildcards ("*/*" or "ns/*") cannot silently disable the guard.
+		if !ok || ns == "" || name == "" || strings.Contains(ns, "*") || name == "*" {
+			continue
+		}
+		if pfx, hasStar := strings.CutSuffix(name, "*"); hasStar {
+			if pfx == "" || strings.Contains(pfx, "*") {
+				continue
+			}
+			out = append(out, podAllowPattern{namespace: ns, prefix: pfx, isPrefix: true})
+			continue
+		}
+		if strings.Contains(name, "*") {
+			continue
+		}
+		out = append(out, podAllowPattern{namespace: ns, prefix: name})
+	}
+	return out
+}
+
+func (g *runtimeSecurityDriftGuard) podAllowed(p *corev1.Pod) bool {
+	for _, pat := range g.allowPods {
+		if p.Namespace != pat.namespace {
+			continue
+		}
+		if pat.isPrefix {
+			if strings.HasPrefix(p.Name, pat.prefix) {
+				return true
+			}
+			continue
+		}
+		if p.Name == pat.prefix {
+			return true
+		}
+	}
+	return false
+}
+
 func isAllowedPodHostPath(p *corev1.Pod, cleanPath string) bool {
 	for _, entry := range defaultAllowPodHostPaths {
 		if p.Namespace == entry.namespace &&
@@ -122,6 +205,7 @@ func init() {
 
 type runtimeSecurityDriftGuard struct {
 	allowNS     []string
+	allowPods   []podAllowPattern
 	allowAdmins map[string]bool
 
 	heavy             probefw.HeavyCadence
@@ -139,6 +223,7 @@ func NewRuntimeSecurityDriftGuard(d *probefw.Deps) probefw.Check {
 			allowNS = append(allowNS, ns)
 		}
 	}
+	allowPods := parseAllowPodPatterns(envx.List("NODE_AUTOMATION_SECURITY_DRIFT_ALLOW_PODS"))
 	allowAdmins := make(map[string]bool, len(defaultAllowClusterAdmins))
 	for _, a := range defaultAllowClusterAdmins {
 		allowAdmins[a] = true
@@ -151,6 +236,7 @@ func NewRuntimeSecurityDriftGuard(d *probefw.Deps) probefw.Check {
 
 	g := &runtimeSecurityDriftGuard{
 		allowNS:     allowNS,
+		allowPods:   allowPods,
 		allowAdmins: allowAdmins,
 		heavy: probefw.HeavyCadence{
 			Interval:   securityDriftCadence,
@@ -227,7 +313,7 @@ func (g *runtimeSecurityDriftGuard) auditPods(ctx context.Context, sc *probefw.S
 		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
 			continue
 		}
-		if g.namespaceAllowed(p.Namespace) || isPodExempt(ctx, p) {
+		if g.namespaceAllowed(p.Namespace) || g.podAllowed(p) || isPodExempt(ctx, p) {
 			continue
 		}
 		reasons := podSecurityViolations(p)
@@ -282,14 +368,15 @@ func podSecurityViolations(p *corev1.Pod) []string {
 	if p.Spec.HostIPC {
 		add("hostIPC")
 	}
+	allowPrivileged := isAllowedPrivilegedBuildkitPod(p)
 	for i := range p.Spec.Containers {
-		checkContainerSecurityContext(p.Spec.Containers[i].SecurityContext, add)
+		checkContainerSecurityContext(p.Spec.Containers[i].SecurityContext, allowPrivileged, add)
 	}
 	for i := range p.Spec.InitContainers {
-		checkContainerSecurityContext(p.Spec.InitContainers[i].SecurityContext, add)
+		checkContainerSecurityContext(p.Spec.InitContainers[i].SecurityContext, false, add)
 	}
 	for i := range p.Spec.EphemeralContainers {
-		checkContainerSecurityContext(p.Spec.EphemeralContainers[i].SecurityContext, add)
+		checkContainerSecurityContext(p.Spec.EphemeralContainers[i].SecurityContext, false, add)
 	}
 	for i := range p.Spec.Volumes {
 		hp := p.Spec.Volumes[i].HostPath
@@ -307,11 +394,11 @@ func podSecurityViolations(p *corev1.Pod) []string {
 	return reasons
 }
 
-func checkContainerSecurityContext(sc *corev1.SecurityContext, add func(string)) {
+func checkContainerSecurityContext(sc *corev1.SecurityContext, allowPrivileged bool, add func(string)) {
 	if sc == nil {
 		return
 	}
-	if sc.Privileged != nil && *sc.Privileged {
+	if !allowPrivileged && sc.Privileged != nil && *sc.Privileged {
 		add("privileged")
 	}
 	if sc.Capabilities != nil {

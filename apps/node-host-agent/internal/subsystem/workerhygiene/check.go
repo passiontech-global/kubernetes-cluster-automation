@@ -152,6 +152,8 @@ func (h *Hygiene) initChecks() {
 	add(cilium.NewCiliumBPFNeigh(d)) // wdeps.CheckCiliumBPFNeigh
 	// W17-P2-9 containerd bloat & orphan-shim observability — appended strictly at the tail.
 	add(ctr.NewCtrBloatObserve(d)) // wdeps.CheckCtrBloatObserve
+	// Opt-in conservative detached containerd snapshot GC — appended strictly at the tail.
+	add(ctr.NewDetachedSnapshotGC(d)) // wdeps.CheckCtrDetachedSnapshotGC
 	// A single UNGATED group: the unit-file and uptime gates return
 	// early in Cycle and workerActive gates inside each check
 	// (per-check cycles{check,"gated"}) — none map onto

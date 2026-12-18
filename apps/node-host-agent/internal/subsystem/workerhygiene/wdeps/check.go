@@ -143,6 +143,9 @@ const (
 
 	// W17-P2-9: containerd detached snapshots, unreferenced blobs, and orphan shim/RSS slope observer.
 	CheckCtrBloatObserve = "ctr-bloat-observe"
+
+	// Opt-in conservative preemptive GC for detached Active containerd snapshots.
+	CheckCtrDetachedSnapshotGC = "ctr-detached-snapshot-gc"
 )
 
 // CycleEnv is the per-cycle shared context Cycle hands to every

@@ -40,6 +40,11 @@ type CtrConfig struct {
 	ImageGCWatermark float64
 	ImageGCMinAge    time.Duration
 	ImageGCCooldown  time.Duration
+	// DetachedSnapshotGC* configures opt-in conservative cleanup of detached
+	// Active containerd snapshots via Snapshots.Remove / `k0s ctr snapshots rm`.
+	DetachedSnapshotGCEnabled  bool
+	DetachedSnapshotGCMinAge   time.Duration
+	DetachedSnapshotGCCooldown time.Duration
 	// SnapshotterSockDir overrides the run dir scanned for external
 	// proxy snapshotter sockets (empty falls back to Disk.HostRunDir).
 	SnapshotterSockDir string
@@ -89,6 +94,12 @@ func (g *CtrConfig) applyDefaults() {
 	if g.ImageGCCooldown <= 0 {
 		g.ImageGCCooldown = defaultImageGCCooldown
 	}
+	if g.DetachedSnapshotGCMinAge <= 0 {
+		g.DetachedSnapshotGCMinAge = defaultDetachedSnapshotGCMinAge
+	}
+	if g.DetachedSnapshotGCCooldown <= 0 {
+		g.DetachedSnapshotGCCooldown = defaultDetachedSnapshotGCCooldown
+	}
 	if g.SysRBDDevicesDir == "" {
 		g.SysRBDDevicesDir = defaultSysRBDDevicesDir
 	}
@@ -106,6 +117,9 @@ func (g *CtrConfig) envKnobs(hostPath func(string) string) []envx.Knob {
 		envx.Float64RatioKnob(envnames.EnvImageGCWatermark, &g.ImageGCWatermark, defaultImageGCWatermark),
 		envx.DurationKnob(envnames.EnvImageGCMinAge, &g.ImageGCMinAge, defaultImageGCMinAge),
 		envx.DurationKnob(envnames.EnvImageGCCooldown, &g.ImageGCCooldown, defaultImageGCCooldown),
+		envx.BoolKnob(envnames.EnvCtrDetachedSnapshotGCEnabled, &g.DetachedSnapshotGCEnabled, false),
+		envx.DurationKnob(envnames.EnvCtrDetachedSnapshotGCMinAge, &g.DetachedSnapshotGCMinAge, defaultDetachedSnapshotGCMinAge),
+		envx.DurationKnob(envnames.EnvCtrDetachedSnapshotGCCooldown, &g.DetachedSnapshotGCCooldown, defaultDetachedSnapshotGCCooldown),
 		envx.StringKnob(envnames.EnvCtrSnapshotterSockDir, &g.SnapshotterSockDir, ""),
 		envx.BoolKnob(envnames.EnvOrphanRBDUnmapEnabled, &g.OrphanRBDUnmapEnabled, false),
 	}

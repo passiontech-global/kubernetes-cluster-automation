@@ -228,7 +228,7 @@ func (c *imageResilienceAuditorCheck) scanWorkloadsAndEmptyDirs(
 		}
 	}
 
-	auditEmptyDirs := func(ns, kind, name string, uid types.UID, spec corev1.PodSpec) {
+	auditEmptyDirs := func(ns, kind, name string, uid types.UID, objLabels, tmplLabels map[string]string, spec corev1.PodSpec) {
 		if probefw.IsProtectedSystemNamespace(ns) {
 			return
 		}
@@ -239,6 +239,9 @@ func (c *imageResilienceAuditorCheck) scanWorkloadsAndEmptyDirs(
 				continue
 			}
 			if v.EmptyDir.SizeLimit != nil && !v.EmptyDir.SizeLimit.IsZero() {
+				continue
+			}
+			if isExemptOperatorEmptyDir(ns, kind, name, objLabels, tmplLabels, v.Name) {
 				continue
 			}
 			if v.EmptyDir.Medium == corev1.StorageMediumMemory {
@@ -302,7 +305,7 @@ func (c *imageResilienceAuditorCheck) scanWorkloadsAndEmptyDirs(
 			auditImages(dep.Namespace, "Deployment", dep.Name, dep.Spec.Template.Spec)
 		}
 		if dep.Spec.Replicas == nil || *dep.Spec.Replicas > 0 {
-			auditEmptyDirs(dep.Namespace, "Deployment", dep.Name, dep.UID, dep.Spec.Template.Spec)
+			auditEmptyDirs(dep.Namespace, "Deployment", dep.Name, dep.UID, dep.Labels, dep.Spec.Template.Labels, dep.Spec.Template.Spec)
 		}
 	}
 	for i := range stss {
@@ -314,7 +317,7 @@ func (c *imageResilienceAuditorCheck) scanWorkloadsAndEmptyDirs(
 			auditImages(sts.Namespace, "StatefulSet", sts.Name, sts.Spec.Template.Spec)
 		}
 		if sts.Spec.Replicas == nil || *sts.Spec.Replicas > 0 {
-			auditEmptyDirs(sts.Namespace, "StatefulSet", sts.Name, sts.UID, sts.Spec.Template.Spec)
+			auditEmptyDirs(sts.Namespace, "StatefulSet", sts.Name, sts.UID, sts.Labels, sts.Spec.Template.Labels, sts.Spec.Template.Spec)
 		}
 	}
 	for i := range dss {
@@ -325,7 +328,7 @@ func (c *imageResilienceAuditorCheck) scanWorkloadsAndEmptyDirs(
 		if c.auditNamespaces[ds.Namespace] && !isMutableImageExempt(ctx, ds) {
 			auditImages(ds.Namespace, "DaemonSet", ds.Name, ds.Spec.Template.Spec)
 		}
-		auditEmptyDirs(ds.Namespace, "DaemonSet", ds.Name, ds.UID, ds.Spec.Template.Spec)
+		auditEmptyDirs(ds.Namespace, "DaemonSet", ds.Name, ds.UID, ds.Labels, ds.Spec.Template.Labels, ds.Spec.Template.Spec)
 	}
 	for i := range pods {
 		pod := &pods[i]
@@ -344,7 +347,7 @@ func (c *imageResilienceAuditorCheck) scanWorkloadsAndEmptyDirs(
 		if c.auditNamespaces[pod.Namespace] && !isMutableImageExempt(ctx, pod) {
 			auditImages(pod.Namespace, "Pod", pod.Name, pod.Spec)
 		}
-		auditEmptyDirs(pod.Namespace, "Pod", pod.Name, pod.UID, pod.Spec)
+		auditEmptyDirs(pod.Namespace, "Pod", pod.Name, pod.UID, pod.Labels, nil, pod.Spec)
 	}
 
 	return pods, workloadRisks, emptyDirRisks, nil
@@ -370,6 +373,51 @@ func isMutableImageExempt(ctx context.Context, obj metav1.Object) bool {
 	return strings.EqualFold(
 		strings.TrimSpace(kube.EffectiveAnno(ctx, obj, kube.AnnoMutableImageExempt)),
 		"true")
+}
+
+// vmOperatorWorkloadPrefixes mirrors vap-emptydir-sizelimit.yaml
+// (scope-victoria-metrics-operator-workloads): victoria-metrics-operator
+// unconditionally injects config-reloader emptyDir volumes (config-out,
+// rules-out) without a sizeLimit knob.
+var vmOperatorWorkloadPrefixes = []string{
+	"vmagent-",
+	"vmalert-",
+	"vmalertmanager-",
+	"vmauth-",
+	"vmselect-",
+	"vminsert-",
+	"vmstorage-",
+	"vmsingle-",
+}
+
+// isExemptOperatorEmptyDir reports whether an unbounded emptyDir volume is an
+// upstream operator-injected config-reloader volume that cannot be given a
+// sizeLimit via user manifests. Any OTHER unbounded emptyDir on the same
+// workload is still audited and flagged.
+func isExemptOperatorEmptyDir(ns, kind, name string, objLabels, tmplLabels map[string]string, volName string) bool {
+	if volName != "config-out" && volName != "rules-out" {
+		return false
+	}
+	return isVictoriaMetricsOperatorWorkload(ns, kind, name, objLabels, tmplLabels)
+}
+
+func isVictoriaMetricsOperatorWorkload(ns, kind, name string, objLabels, tmplLabels map[string]string) bool {
+	if ns != "victoria-metrics" {
+		return false
+	}
+	if kind != "Deployment" && kind != "StatefulSet" && kind != "Pod" {
+		return false
+	}
+	if objLabels["app.kubernetes.io/managed-by"] == "victoria-metrics-operator" ||
+		tmplLabels["app.kubernetes.io/managed-by"] == "victoria-metrics-operator" {
+		return true
+	}
+	for _, pfx := range vmOperatorWorkloadPrefixes {
+		if strings.HasPrefix(name, pfx) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasMutableImageTag(image string) bool {

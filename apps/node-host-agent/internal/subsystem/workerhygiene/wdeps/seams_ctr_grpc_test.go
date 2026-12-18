@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	containersv1 "github.com/containerd/containerd/api/services/containers/v1"
 	contentv1 "github.com/containerd/containerd/api/services/content/v1"
 	imagesv1 "github.com/containerd/containerd/api/services/images/v1"
 	leasesv1 "github.com/containerd/containerd/api/services/leases/v1"
@@ -90,14 +91,55 @@ func (s *stubCtrLeases) Delete(_ context.Context, req *leasesv1.DeleteRequest) (
 	return &emptypb.Empty{}, nil
 }
 
+type stubCtrContainers struct {
+	containersv1.UnimplementedContainersServer
+}
+
+func (s *stubCtrContainers) List(context.Context, *containersv1.ListContainersRequest) (*containersv1.ListContainersResponse, error) {
+	return &containersv1.ListContainersResponse{
+		Containers: []*containersv1.Container{{
+			ID:          "ctr-1",
+			SnapshotKey: "snap-owned-1",
+			Snapshotter: "overlayfs",
+			Sandbox:     "sb-1",
+		}},
+	}, nil
+}
+
 type stubCtrSnapshots struct {
 	snapshotsv1.UnimplementedSnapshotsServer
+	now     time.Time
+	removed string
 }
 
 func (s *stubCtrSnapshots) List(_ *snapshotsv1.ListSnapshotsRequest, srv snapshotsv1.Snapshots_ListServer) error {
 	return srv.Send(&snapshotsv1.ListSnapshotsResponse{
-		Info: []*snapshotsv1.Info{{Name: "snap1", Kind: snapshotsv1.Kind_ACTIVE}},
+		Info: []*snapshotsv1.Info{{
+			Name:      "snap1",
+			Kind:      snapshotsv1.Kind_ACTIVE,
+			CreatedAt: timestamppb.New(s.now.Add(-2 * time.Hour)),
+			UpdatedAt: timestamppb.New(s.now.Add(-90 * time.Minute)),
+		}},
 	})
+}
+
+func (s *stubCtrSnapshots) Mounts(_ context.Context, _ *snapshotsv1.MountsRequest) (*snapshotsv1.MountsResponse, error) {
+	return &snapshotsv1.MountsResponse{
+		Mounts: []*types.Mount{{
+			Type:   "overlay",
+			Source: "overlay",
+			Options: []string{
+				"workdir=/var/lib/k0s/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/42/work",
+				"upperdir=/var/lib/k0s/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/42/fs",
+				"lowerdir=/var/lib/k0s/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/10/fs",
+			},
+		}},
+	}, nil
+}
+
+func (s *stubCtrSnapshots) Remove(_ context.Context, req *snapshotsv1.RemoveSnapshotRequest) (*emptypb.Empty, error) {
+	s.removed = req.GetKey()
+	return &emptypb.Empty{}, nil
 }
 
 func TestCtrGRPCFirstAndCLIFallback(t *testing.T) {
@@ -116,12 +158,14 @@ func TestCtrGRPCFirstAndCLIFallback(t *testing.T) {
 		imgs := &stubCtrImages{}
 		cont := &stubCtrContent{now: now}
 		leases := &stubCtrLeases{now: now}
-		snaps := &stubCtrSnapshots{}
+		snaps := &stubCtrSnapshots{now: now}
+		ctrs := &stubCtrContainers{}
 		gs := grpc.NewServer()
 		imagesv1.RegisterImagesServer(gs, imgs)
 		contentv1.RegisterContentServer(gs, cont)
 		leasesv1.RegisterLeasesServer(gs, leases)
 		snapshotsv1.RegisterSnapshotsServer(gs, snaps)
+		containersv1.RegisterContainersServer(gs, ctrs)
 		go func() { _ = gs.Serve(lis) }()
 		defer gs.Stop()
 
@@ -158,8 +202,21 @@ func TestCtrGRPCFirstAndCLIFallback(t *testing.T) {
 		if err := cfg.Seams.Ctr.RmLease(ctx, "l1"); err != nil || leases.deleted != "l1" {
 			t.Fatalf("RmLease err=%v deleted=%q", err, leases.deleted)
 		}
-		if gotSnaps, err := cfg.Seams.Ctr.Snapshots(ctx); err != nil || len(gotSnaps) != 1 || gotSnaps[0].Kind != "Active" {
-			t.Fatalf("Snapshots = (%+v, %v)", gotSnaps, err)
+		if gotSnaps, viaGRPC, err := cfg.Seams.Ctr.SnapshotsWithTransport(ctx); err != nil || !viaGRPC || len(gotSnaps) != 1 || gotSnaps[0].Kind != "Active" ||
+			!gotSnaps[0].CreatedAt.Equal(now.Add(-2*time.Hour)) || !gotSnaps[0].UpdatedAt.Equal(now.Add(-90*time.Minute)) {
+			t.Fatalf("SnapshotsWithTransport = (%+v, %v, %v)", gotSnaps, viaGRPC, err)
+		}
+		if gotCtrs, err := cfg.Seams.Ctr.ContainersStrict(ctx, true); err != nil || len(gotCtrs) != 1 || gotCtrs[0].SnapshotKey != "snap-owned-1" {
+			t.Fatalf("ContainersStrict = (%+v, %v)", gotCtrs, err)
+		}
+		if bps, err := cfg.Seams.Ctr.SnapshotBackingPathsStrict(ctx, "snap1", true); err != nil || len(bps) != 2 {
+			t.Fatalf("SnapshotBackingPathsStrict = (%v, %v)", bps, err)
+		}
+		if err := cfg.Seams.Ctr.RmSnapshotStrict(ctx, "snap1", true); err != nil || snaps.removed != "snap1" {
+			t.Fatalf("RmSnapshotStrict err=%v removed=%q", err, snaps.removed)
+		}
+		if err := cfg.Seams.Ctr.RmSnapshot(ctx, "--bad-flag"); err == nil {
+			t.Fatal("expected RmSnapshot to reject leading '-' flag injection")
 		}
 		if f.Joined() != "" {
 			t.Fatalf("CLI exec unexpectedly called on healthy gRPC socket: %s", f.Joined())
@@ -186,6 +243,20 @@ func TestCtrGRPCFirstAndCLIFallback(t *testing.T) {
 		}
 		if !strings.Contains(f.Joined(), "k0s ctr -n k8s.io leases ls") {
 			t.Fatalf("CLI argv missing: %s", f.Joined())
+		}
+		if err := cfg.Seams.Ctr.RmSnapshot(ctx, "snap-cli"); err != nil {
+			t.Fatalf("RmSnapshot CLI fallback err=%v", err)
+		}
+		if !strings.Contains(f.Joined(), "k0s ctr --address "+cfg.CtrSocket+" -n k8s.io snapshots rm -- snap-cli") {
+			t.Fatalf("RmSnapshot CLI argv missing pinned --address: %s", f.Joined())
+		}
+		// Strict gRPC mode must NEVER fall back to CLI when socket is unavailable.
+		before := f.Joined()
+		if err := cfg.Seams.Ctr.RmSnapshotStrict(ctx, "snap-grpc-only", true); err == nil {
+			t.Fatal("expected RmSnapshotStrict(requireGRPC=true) to fail when socket absent")
+		}
+		if f.Joined() != before {
+			t.Fatalf("RmSnapshotStrict(requireGRPC=true) unexpectedly invoked CLI fallback: %s", f.Joined())
 		}
 	})
 }
