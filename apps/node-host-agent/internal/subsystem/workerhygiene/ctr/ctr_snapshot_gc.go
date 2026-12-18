@@ -12,24 +12,35 @@
 // Safety invariants (fail-closed):
 //   - Never runs when DetachedSnapshotGCEnabled is false (zero extra syscalls).
 //   - Never runs when containerd socket is down/unavailable, !e.APIOK,
-//     TasksOnce is incomplete, /proc PID scan is inconclusive, or mountinfo
-//     cannot be verified.
+//     TasksOnce is incomplete, /proc shim scan is inconclusive, containerd
+//     Containers.List fails, or mountinfo cannot be verified.
+//   - Resets BOTH prevDetached AND firstSeen on any interrupted/aborted sweep
+//     so an observation gap cannot carry stale age across snapshot recreation.
+//   - Pins every Containers / Snapshots.Mounts / Snapshots.Remove call to the
+//     EXACT same transport/endpoint that served Snapshots.List (zero cross-
+//     transport fallback from gRPC to CLI on transport loss).
 //   - Never touches Committed or View snapshots, parent snapshots referenced
-//     by any child, sha256: layer keys, snapshots matching any active pod
-//     container ID, active task, live CtrTaskRoot/SandboxCtlRoot dir, live
-//     in-scope containerd-shim process, or live mountinfo entry.
+//     by any child, sha256: layer keys, snapshots referenced by any container
+//     record (ID, SnapshotKey, Sandbox — incl. Created containers without a
+//     running task), active pod container IDs, active tasks, live CtrTaskRoot
+//     or SandboxCtlRoot dirs, live in-scope containerd-shim processes, or live
+//     mountinfo entries.
 //   - Never touches recently-created snapshots: requires BOTH age >=
 //     DetachedSnapshotGCMinAge (default 1h, using the newer of CreatedAt/
 //     UpdatedAt when gRPC timestamps are present, else first-seen tracking)
 //     AND confirmation across >= 2 consecutive sweeps.
 //   - Respects HoldLocalAction BEFORE spending the cooldown budget
 //     (DetachedSnapshotGCCooldown, default 30m), bounds removals to
-//     detachedSnapshotGCMaxRemove (10) per pass, and re-verifies task/sandbox
-//     dirs and fresh mountinfo right before each RmSnapshot call.
+//     detachedSnapshotGCMaxRemove (10) per pass, and immediately before EACH
+//     candidate's removal re-reads mountinfo uncached, resolves the candidate's
+//     overlay backing storage paths (upperdir/workdir & numeric snapshot dir
+//     ID) via Snapshots.Mounts, re-checks Containers/task/sandbox dirs, and
+//     skips/aborts fail-closed on any match or read failure.
 package ctr
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -42,6 +53,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 const (
@@ -61,6 +73,11 @@ type DetachedSnapshotGCCheck struct {
 // Name returns the check label / WD_SIG key.
 func (c *DetachedSnapshotGCCheck) Name() string { return wdeps.CheckCtrDetachedSnapshotGC }
 
+func (c *DetachedSnapshotGCCheck) resetTracking() {
+	c.prevDetached = nil
+	c.firstSeen = nil
+}
+
 // Run executes one opt-in detached containerd snapshot GC pass.
 func (c *DetachedSnapshotGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	if c.d.Gated(e, wdeps.CheckCtrDetachedSnapshotGC) {
@@ -71,30 +88,30 @@ func (c *DetachedSnapshotGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 	if c.d.State != nil && c.d.State.Exists(latchdefs.LatchContainerdSockDown) {
-		c.prevDetached = nil
+		c.resetTracking()
 		c.d.CycleResult(wdeps.CheckCtrDetachedSnapshotGC, "ok")
 		return
 	}
 	if !c.d.Cfg.Seams.Ctr.Available() {
-		c.prevDetached = nil
+		c.resetTracking()
 		c.d.CycleResult(wdeps.CheckCtrDetachedSnapshotGC, "ok")
 		return
 	}
 	// Fail closed if node pods cannot be verified from the apiserver.
 	if e == nil || !e.APIOK {
-		c.prevDetached = nil
+		c.resetTracking()
 		c.d.CycleResult(wdeps.CheckCtrDetachedSnapshotGC, "abort")
 		return
 	}
 	activeTasks, tasksOK := collectActiveTaskIDs(e)
 	if !tasksOK {
-		c.prevDetached = nil
+		c.resetTracking()
 		c.d.CycleResult(wdeps.CheckCtrDetachedSnapshotGC, "abort")
 		return
 	}
 	liveShims, shimsOK := collectLiveShimTaskIDs(c.d, e)
 	if !shimsOK {
-		c.prevDetached = nil
+		c.resetTracking()
 		c.d.CycleResult(wdeps.CheckCtrDetachedSnapshotGC, "abort")
 		return
 	}
@@ -103,7 +120,7 @@ func (c *DetachedSnapshotGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		var merr error
 		mountEntries, _, merr = c.d.MountinfoEntries(e)
 		if merr != nil {
-			c.prevDetached = nil
+			c.resetTracking()
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: %s mountinfo %s unreadable: %v — fail closed",
 				wdeps.CheckCtrDetachedSnapshotGC, c.d.Cfg.MountinfoFile, merr))
@@ -112,15 +129,28 @@ func (c *DetachedSnapshotGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		}
 	}
 
-	snaps, err := c.d.Cfg.Seams.Ctr.Snapshots(ctx)
+	snaps, viaGRPC, err := c.d.Cfg.Seams.Ctr.SnapshotsWithTransport(ctx)
 	if err != nil {
-		c.prevDetached = nil
+		c.resetTracking()
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: %s snapshots ls failed: %v — fail closed",
 			wdeps.CheckCtrDetachedSnapshotGC, err))
 		c.d.CycleResult(wdeps.CheckCtrDetachedSnapshotGC, "abort")
 		return
 	}
+
+	// List container records on the EXACT same transport so Created containers
+	// without running tasks or pod-status ContainerIDs stay protected.
+	containers, cerr := c.d.Cfg.Seams.Ctr.ContainersStrict(ctx, viaGRPC)
+	if cerr != nil {
+		c.resetTracking()
+		c.d.State.AppendLog(fmt.Sprintf(
+			"suspect: %s containers ls failed: %v — fail closed",
+			wdeps.CheckCtrDetachedSnapshotGC, cerr))
+		c.d.CycleResult(wdeps.CheckCtrDetachedSnapshotGC, "abort")
+		return
+	}
+	containerRefs := containerSnapshotRefs(containers)
 
 	parents := make(map[string]bool, len(snaps))
 	for _, s := range snaps {
@@ -144,7 +174,7 @@ func (c *DetachedSnapshotGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	var eligible []snapCandidate
 
 	for _, s := range snaps {
-		if !isSafeDetachedSnapshotCandidate(s, parents, activeTasks, activePodCtrs, liveShims, mountEntries, c.d.Cfg.CtrTaskRoot, c.d.Cfg.SandboxCtlRoot) {
+		if !isSafeDetachedSnapshotCandidate(s, parents, activeTasks, activePodCtrs, containerRefs, liveShims, mountEntries, c.d.Cfg.CtrTaskRoot, c.d.Cfg.SandboxCtlRoot) {
 			continue
 		}
 		curDetached[s.Key] = true
@@ -191,27 +221,16 @@ func (c *DetachedSnapshotGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 
-	// Re-read mountinfo uncached immediately before removing snapshots so a
-	// newly mounted container cannot race a stale cycle-start mountinfo cache.
-	freshMounts := mountEntries
+	// Verify mountinfo is readable before spending cooldown; each individual
+	// removal below re-reads mountinfo fresh immediately before RmSnapshot.
 	if c.d.Cfg.MountinfoFile != "" {
-		raw, rerr := os.ReadFile(c.d.Cfg.MountinfoFile)
-		if rerr != nil {
+		if _, merr := readFreshMountinfo(c.d.Cfg.MountinfoFile); merr != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
-				"suspect: %s fresh mountinfo %s unreadable before prune: %v — fail closed",
-				wdeps.CheckCtrDetachedSnapshotGC, c.d.Cfg.MountinfoFile, rerr))
+				"suspect: %s fresh mountinfo %s check failed before prune: %v — fail closed",
+				wdeps.CheckCtrDetachedSnapshotGC, c.d.Cfg.MountinfoFile, merr))
 			c.d.CycleResult(wdeps.CheckCtrDetachedSnapshotGC, "abort")
 			return
 		}
-		parsed, _ := wdeps.ParseMountinfo(raw)
-		if len(parsed) == 0 {
-			c.d.State.AppendLog(fmt.Sprintf(
-				"suspect: %s fresh mountinfo %s parsed 0 entries before prune — fail closed",
-				wdeps.CheckCtrDetachedSnapshotGC, c.d.Cfg.MountinfoFile))
-			c.d.CycleResult(wdeps.CheckCtrDetachedSnapshotGC, "abort")
-			return
-		}
-		freshMounts = parsed
 	}
 
 	if !c.d.State.RateTrySpend(detachedSnapshotGCCooldownKey, cooldown) {
@@ -232,16 +251,58 @@ func (c *DetachedSnapshotGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		if removed >= detachedSnapshotGCMaxRemove {
 			break
 		}
-		// Final TOCTOU re-checks immediately before RmSnapshot.
+		// Per-candidate TOCTOU re-verification immediately before RmSnapshot:
+		// 1. Task/sandbox dirs.
 		if hasDirOrStatErr(c.d.Cfg.CtrTaskRoot, cand.key) ||
-			hasDirOrStatErr(c.d.Cfg.SandboxCtlRoot, cand.key) ||
-			snapshotKeyInMounts(cand.key, freshMounts) {
+			hasDirOrStatErr(c.d.Cfg.SandboxCtlRoot, cand.key) {
 			continue
 		}
-		if rerr := c.d.Cfg.Seams.Ctr.RmSnapshot(ctx, cand.key); rerr != nil {
+		// 2. Fresh container-record ownership check on the exact same transport.
+		freshCtrs, fcErr := c.d.Cfg.Seams.Ctr.ContainersStrict(ctx, viaGRPC)
+		if fcErr != nil {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: %s fresh containers ls failed before rm %s: %v — stopping pass",
+				wdeps.CheckCtrDetachedSnapshotGC, cand.key, fcErr))
+			break
+		}
+		if containerSnapshotRefs(freshCtrs)[cand.key] {
+			continue
+		}
+		// 3. Per-candidate fresh uncached mountinfo + overlay backing-storage
+		//    path/numeric-ID verification via Snapshots.Mounts on the same transport.
+		if c.d.Cfg.MountinfoFile != "" {
+			freshMounts, fmErr := readFreshMountinfo(c.d.Cfg.MountinfoFile)
+			if fmErr != nil {
+				c.d.State.AppendLog(fmt.Sprintf(
+					"suspect: %s fresh mountinfo %s unreadable before rm %s: %v — stopping pass",
+					wdeps.CheckCtrDetachedSnapshotGC, c.d.Cfg.MountinfoFile, cand.key, fmErr))
+				break
+			}
+			if snapshotKeyInMounts(cand.key, freshMounts) {
+				continue
+			}
+			backingPaths, bpErr := c.d.Cfg.Seams.Ctr.SnapshotBackingPathsStrict(ctx, cand.key, viaGRPC)
+			if bpErr != nil {
+				c.d.State.AppendLog(fmt.Sprintf(
+					"suspect: %s snapshots mounts %s failed: %v — skipping candidate (fail closed)",
+					wdeps.CheckCtrDetachedSnapshotGC, cand.key, bpErr))
+				if viaGRPC && errors.Is(bpErr, wdeps.ErrCtrUnavailable) {
+					break
+				}
+				continue
+			}
+			if snapshotBackingPathsInMounts(backingPaths, freshMounts) {
+				continue
+			}
+		}
+		// 4. Transport-pinned removal (never falls back from gRPC to CLI).
+		if rerr := c.d.Cfg.Seams.Ctr.RmSnapshotStrict(ctx, cand.key, viaGRPC); rerr != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: %s snapshots rm %s failed: %v",
 				wdeps.CheckCtrDetachedSnapshotGC, cand.key, rerr))
+			if viaGRPC && errors.Is(rerr, wdeps.ErrCtrUnavailable) {
+				break
+			}
 			continue
 		}
 		removed++
@@ -277,6 +338,34 @@ func (c *DetachedSnapshotGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	c.d.CycleResult(wdeps.CheckCtrDetachedSnapshotGC, "ok")
 }
 
+func readFreshMountinfo(path string) ([]wdeps.MountEntry, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	parsed, _ := wdeps.ParseMountinfo(raw)
+	if len(parsed) == 0 {
+		return nil, errors.New("parsed 0 mount entries")
+	}
+	return parsed, nil
+}
+
+func containerSnapshotRefs(containers []wdeps.CtrContainer) map[string]bool {
+	refs := make(map[string]bool, len(containers)*2)
+	for _, ct := range containers {
+		if ct.ID != "" {
+			refs[ct.ID] = true
+		}
+		if ct.SnapshotKey != "" {
+			refs[ct.SnapshotKey] = true
+		}
+		if ct.Sandbox != "" {
+			refs[ct.Sandbox] = true
+		}
+	}
+	return refs
+}
+
 // hasDirOrStatErr reports true (protected / fail-closed) when root is non-empty
 // and root/<id> exists OR stat fails with a non-ENOENT error.
 func hasDirOrStatErr(root, id string) bool {
@@ -289,7 +378,7 @@ func hasDirOrStatErr(root, id string) bool {
 
 func isSafeDetachedSnapshotCandidate(
 	s wdeps.CtrSnapshot,
-	parents, activeTasks, activePodCtrs, liveShims map[string]bool,
+	parents, activeTasks, activePodCtrs, containerRefs, liveShims map[string]bool,
 	mountEntries []wdeps.MountEntry,
 	taskRoot, sandboxRoot string,
 ) bool {
@@ -300,7 +389,7 @@ func isSafeDetachedSnapshotCandidate(
 		strings.ContainsAny(s.Key, "/\\ \t\r\n\x00") {
 		return false
 	}
-	if parents[s.Key] || activeTasks[s.Key] || activePodCtrs[s.Key] || liveShims[s.Key] {
+	if parents[s.Key] || activeTasks[s.Key] || activePodCtrs[s.Key] || containerRefs[s.Key] || liveShims[s.Key] {
 		return false
 	}
 	if hasDirOrStatErr(taskRoot, s.Key) || hasDirOrStatErr(sandboxRoot, s.Key) {
@@ -338,6 +427,90 @@ func snapshotKeyInMounts(key string, entries []wdeps.MountEntry) bool {
 		}
 		if strings.Contains(ent.Mountpoint, key) || strings.Contains(ent.SuperOpts, key) {
 			return true
+		}
+	}
+	return false
+}
+
+// snapshotBackingPathsInMounts reports true if any backing path (e.g.
+// .../snapshots/42/fs, .../snapshots/42/work, or their snapshot backing dir
+// .../snapshots/42) appears in any overlay mount's upperdir, workdir, or
+// lowerdir options or mountpoint/source in mountinfo.
+func snapshotBackingPathsInMounts(backingPaths []string, entries []wdeps.MountEntry) bool {
+	if len(backingPaths) == 0 {
+		return false
+	}
+	watchSet := make(map[string]bool, len(backingPaths)*3)
+	addNorm := func(raw string) {
+		p := filepath.Clean(strings.TrimSpace(raw))
+		if p == "" || p == "/" || p == "." {
+			return
+		}
+		watchSet[p] = true
+		if hostP := filepath.Clean(fsx.HostSidePath(p)); hostP != "" && hostP != "/" {
+			watchSet[hostP] = true
+		}
+		// For overlayfs .../snapshots/<id>/fs or .../snapshots/<id>/work, also
+		// track the backing snapshot dir .../snapshots/<id> so any sub-mount
+		// or sibling dir under that numeric snapshot ID is caught.
+		base := filepath.Base(p)
+		if base == "fs" || base == "work" {
+			parent := filepath.Dir(p)
+			if parent != "" && parent != "/" {
+				watchSet[parent] = true
+				if hostParent := filepath.Clean(fsx.HostSidePath(parent)); hostParent != "" && hostParent != "/" {
+					watchSet[hostParent] = true
+				}
+			}
+		}
+	}
+	for _, bp := range backingPaths {
+		addNorm(bp)
+	}
+	matchesPath := func(raw string) bool {
+		p := filepath.Clean(procfs.UnescapeMountPath(strings.TrimSpace(raw)))
+		if watchSet[p] {
+			return true
+		}
+		if hostP := filepath.Clean(fsx.HostSidePath(p)); watchSet[hostP] {
+			return true
+		}
+		base := filepath.Base(p)
+		if base == "fs" || base == "work" {
+			parent := filepath.Dir(p)
+			if watchSet[parent] || watchSet[filepath.Clean(fsx.HostSidePath(parent))] {
+				return true
+			}
+		}
+		return false
+	}
+	for _, ent := range entries {
+		if !ent.HasMount {
+			continue
+		}
+		if matchesPath(ent.Mountpoint) || matchesPath(ent.Source) {
+			return true
+		}
+		if !ent.HasSep {
+			continue
+		}
+		for opt := range strings.SplitSeq(ent.SuperOpts, ",") {
+			switch {
+			case strings.HasPrefix(opt, "upperdir="):
+				if matchesPath(strings.TrimPrefix(opt, "upperdir=")) {
+					return true
+				}
+			case strings.HasPrefix(opt, "workdir="):
+				if matchesPath(strings.TrimPrefix(opt, "workdir=")) {
+					return true
+				}
+			case strings.HasPrefix(opt, "lowerdir="):
+				for part := range strings.SplitSeq(strings.TrimPrefix(opt, "lowerdir="), ":") {
+					if matchesPath(part) {
+						return true
+					}
+				}
+			}
 		}
 	}
 	return false

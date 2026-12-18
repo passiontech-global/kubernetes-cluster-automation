@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 )
 
@@ -211,6 +212,15 @@ func hasControlChars(s string) bool {
 	return false
 }
 
+// CtrContainer is one container record from containerd's Containers.List
+// (or `k0s ctr -n k8s.io containers ls` fallback).
+type CtrContainer struct {
+	ID          string
+	SnapshotKey string
+	Snapshotter string
+	Sandbox     string
+}
+
 // CtrSnapshot is one `k0s ctr -n k8s.io snapshots ls` (or gRPC Snapshots.List) row.
 // CreatedAt and UpdatedAt are populated via gRPC and zero on the CLI fallback.
 type CtrSnapshot struct {
@@ -221,33 +231,193 @@ type CtrSnapshot struct {
 	UpdatedAt time.Time
 }
 
+const defaultK0sHostCtrSocket = "/run/k0s/containerd.sock"
+
+func (s *Ctr) ctrHostSocket() string {
+	if s.Client == nil || s.Client.socket == "" {
+		return ""
+	}
+	sock := strings.TrimSpace(fsx.HostSidePath(s.Client.socket))
+	if sock == "" || sock == defaultK0sHostCtrSocket || strings.HasPrefix(sock, "-") || hasControlChars(sock) {
+		return ""
+	}
+	return sock
+}
+
+func (s *Ctr) ctrCLIArgv(args ...string) []string {
+	argv := make([]string, 0, len(args)+6)
+	argv = append(argv, "k0s", "ctr")
+	if sock := s.ctrHostSocket(); sock != "" {
+		argv = append(argv, "--address", sock)
+	}
+	argv = append(argv, "-n", DefaultCtrNamespace)
+	argv = append(argv, args...)
+	return argv
+}
+
+// SnapshotsWithTransport lists containerd snapshots and reports whether the
+// result came from gRPC (viaGRPC=true) or the `k0s ctr` CLI fallback so
+// destructive callers can pin subsequent container/mount/remove calls to the
+// exact same endpoint without cross-transport drift.
+func (s *Ctr) SnapshotsWithTransport(ctx context.Context) (snaps []CtrSnapshot, viaGRPC bool, err error) {
+	if c := s.grpcClient(); c != nil {
+		out, gerr := c.Snapshots(ctx)
+		if gerr == nil {
+			return out, true, nil
+		}
+		if !s.shouldFallback(gerr) {
+			return nil, true, gerr
+		}
+	}
+	out, cerr := s.ExecOut(ctx, s.ctrCLIArgv("snapshots", "ls")...)
+	if cerr != nil {
+		return nil, false, cerr
+	}
+	return ParseCtrSnapshots(out), false, nil
+}
+
 // Snapshots lists containerd snapshots — gRPC Snapshots.List first with
 // `k0s ctr -n k8s.io snapshots ls` + ParseCtrSnapshots fallback.
 func (s *Ctr) Snapshots(ctx context.Context) ([]CtrSnapshot, error) {
-	if c := s.grpcClient(); c != nil {
-		out, err := c.Snapshots(ctx)
-		if err == nil {
-			return out, nil
+	snaps, _, err := s.SnapshotsWithTransport(ctx)
+	return snaps, err
+}
+
+// ContainersStrict lists containerd container records pinned to the caller's
+// transport: when requireGRPC is true it queries gRPC only (never falling back
+// to CLI on transport loss); when false it queries `k0s ctr containers ls`
+// pinned with --address when configured.
+func (s *Ctr) ContainersStrict(ctx context.Context, requireGRPC bool) ([]CtrContainer, error) {
+	if requireGRPC {
+		c := s.grpcClient()
+		if c == nil {
+			return nil, ErrCtrUnavailable
 		}
-		if !s.shouldFallback(err) {
-			return nil, err
-		}
+		return c.Containers(ctx)
 	}
-	out, err := s.ExecOut(ctx,
-		"k0s", "ctr", "-n", "k8s.io", "snapshots", "ls")
+	out, err := s.ExecOut(ctx, s.ctrCLIArgv("containers", "ls")...)
 	if err != nil {
 		return nil, err
 	}
-	return ParseCtrSnapshots(out), nil
+	return ParseCtrContainers(out), nil
+}
+
+// ParseCtrContainers parses `ctr containers ls` table output (`CONTAINER IMAGE RUNTIME`).
+func ParseCtrContainers(out string) []CtrContainer {
+	var outList []CtrContainer
+	for line := range strings.SplitSeq(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) < 1 || f[0] == "CONTAINER" {
+			continue
+		}
+		outList = append(outList, CtrContainer{ID: f[0]})
+	}
+	return outList
+}
+
+// SnapshotBackingPathsStrict resolves the overlayfs backing paths (upperdir /
+// workdir / source) for one snapshot key pinned to the caller's transport.
+func (s *Ctr) SnapshotBackingPathsStrict(ctx context.Context, key string, requireGRPC bool) ([]string, error) {
+	if err := validateSnapshotKey(key); err != nil {
+		return nil, err
+	}
+	if requireGRPC {
+		c := s.grpcClient()
+		if c == nil {
+			return nil, ErrCtrUnavailable
+		}
+		opts, err := c.SnapshotMountOptions(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		return ExtractSnapshotBackingPaths(opts), nil
+	}
+	out, err := s.ExecOut(ctx, s.ctrCLIArgv("snapshots", "mounts", "/dev/null", key)...)
+	if err != nil {
+		return nil, err
+	}
+	return ExtractSnapshotBackingPathsFromCLI(out), nil
+}
+
+// ExtractSnapshotBackingPaths pulls backing upperdir/workdir/source paths from
+// containerd Mount options (excluding lowerdir, which names shared committed
+// image layers rather than the active snapshot's own writable backing dir).
+func ExtractSnapshotBackingPaths(opts []string) []string {
+	var paths []string
+	seen := map[string]bool{}
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" || !strings.HasPrefix(p, "/") || seen[p] {
+			return
+		}
+		seen[p] = true
+		paths = append(paths, p)
+	}
+	for _, opt := range opts {
+		for part := range strings.SplitSeq(opt, ",") {
+			part = strings.TrimSpace(part)
+			switch {
+			case strings.HasPrefix(part, "upperdir="):
+				add(strings.TrimPrefix(part, "upperdir="))
+			case strings.HasPrefix(part, "workdir="):
+				add(strings.TrimPrefix(part, "workdir="))
+			case strings.HasPrefix(part, "source="):
+				add(strings.TrimPrefix(part, "source="))
+			}
+		}
+	}
+	return paths
+}
+
+// ExtractSnapshotBackingPathsFromCLI parses `ctr snapshots mounts` stdout
+// (e.g. `mount -t overlay overlay -o workdir=...,upperdir=...,lowerdir=... /dev/null`)
+// and returns the writable backing paths (upperdir/workdir).
+func ExtractSnapshotBackingPathsFromCLI(out string) []string {
+	var opts []string
+	for tok := range strings.FieldsSeq(out) {
+		tok = strings.Trim(tok, `"'`)
+		if strings.Contains(tok, "upperdir=") || strings.Contains(tok, "workdir=") {
+			opts = append(opts, tok)
+		}
+	}
+	return ExtractSnapshotBackingPaths(opts)
+}
+
+func validateSnapshotKey(key string) error {
+	if key == "" || strings.HasPrefix(key, "-") || hasControlChars(key) || strings.ContainsAny(key, " \t") {
+		return errors.New("wdeps: invalid snapshot key for ctr snapshots")
+	}
+	return nil
+}
+
+// RmSnapshotStrict removes one snapshot key pinned strictly to the caller's
+// transport: when requireGRPC is true it NEVER falls back to the `k0s ctr` CLI
+// on transport loss, preventing split-endpoint removal.
+func (s *Ctr) RmSnapshotStrict(ctx context.Context, key string, requireGRPC bool) error {
+	if err := validateSnapshotKey(key); err != nil {
+		return err
+	}
+	if requireGRPC {
+		c := s.grpcClient()
+		if c == nil {
+			return ErrCtrUnavailable
+		}
+		return c.RmSnapshot(ctx, key)
+	}
+	return s.Exec(ctx, s.ctrCLIArgv("snapshots", "rm", "--", key)...)
 }
 
 // RmSnapshot removes one snapshot key from the k8s.io containerd namespace —
-// gRPC Snapshots.Remove first with `k0s ctr -n k8s.io snapshots rm -- <key>`
-// fallback. Rejects empty, leading-'-', whitespace, or control-char keys to
-// block flag/arg injection.
+// gRPC Snapshots.Remove first with `k0s ctr [--address <sock>] -n k8s.io
+// snapshots rm -- <key>` fallback. Rejects empty, leading-'-', whitespace, or
+// control-char keys to block flag/arg injection.
 func (s *Ctr) RmSnapshot(ctx context.Context, key string) error {
-	if key == "" || strings.HasPrefix(key, "-") || hasControlChars(key) || strings.ContainsAny(key, " \t") {
-		return errors.New("wdeps: invalid snapshot key for ctr snapshots rm")
+	if err := validateSnapshotKey(key); err != nil {
+		return err
 	}
 	if c := s.grpcClient(); c != nil {
 		err := c.RmSnapshot(ctx, key)
@@ -255,8 +425,7 @@ func (s *Ctr) RmSnapshot(ctx context.Context, key string) error {
 			return err
 		}
 	}
-	return s.Exec(ctx,
-		"k0s", "ctr", "-n", "k8s.io", "snapshots", "rm", "--", key)
+	return s.Exec(ctx, s.ctrCLIArgv("snapshots", "rm", "--", key)...)
 }
 
 // ParseCtrSnapshots parses `ctr snapshots ls` table output: a header

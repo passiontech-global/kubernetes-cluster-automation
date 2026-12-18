@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	containersv1 "github.com/containerd/containerd/api/services/containers/v1"
 	contentv1 "github.com/containerd/containerd/api/services/content/v1"
 	imagesv1 "github.com/containerd/containerd/api/services/images/v1"
 	leasesv1 "github.com/containerd/containerd/api/services/leases/v1"
@@ -340,6 +341,60 @@ func (c *CtrClient) Snapshots(ctx context.Context) ([]CtrSnapshot, error) {
 			})
 		}
 	}
+}
+
+// Containers lists all container records in the configured namespace so
+// snapshot GC can protect SnapshotKey/ID/Sandbox references even for Created
+// containers without a running task.
+func (c *CtrClient) Containers(ctx context.Context) ([]CtrContainer, error) {
+	conn, err := c.getConn()
+	if err != nil {
+		return nil, err
+	}
+	rctx, cancel := c.rpcCtx(ctx)
+	defer cancel()
+	resp, err := containersv1.NewContainersClient(conn).List(rctx, &containersv1.ListContainersRequest{})
+	if err != nil {
+		return nil, c.wrapErr(conn, "containers.List", err)
+	}
+	out := make([]CtrContainer, 0, len(resp.GetContainers()))
+	for _, ct := range resp.GetContainers() {
+		out = append(out, CtrContainer{
+			ID:          ct.GetID(),
+			SnapshotKey: ct.GetSnapshotKey(),
+			Snapshotter: ct.GetSnapshotter(),
+			Sandbox:     ct.GetSandbox(),
+		})
+	}
+	return out, nil
+}
+
+// SnapshotMountOptions queries containerd's Snapshots.Mounts RPC for one
+// snapshot key and returns its mount options (e.g. upperdir=/.../snapshots/42/fs,
+// workdir=/.../snapshots/42/work) so callers can verify backing storage against
+// /proc/1/mountinfo.
+func (c *CtrClient) SnapshotMountOptions(ctx context.Context, key string) ([]string, error) {
+	conn, err := c.getConn()
+	if err != nil {
+		return nil, err
+	}
+	rctx, cancel := c.rpcCtx(ctx)
+	defer cancel()
+	resp, err := snapshotsv1.NewSnapshotsClient(conn).Mounts(rctx, &snapshotsv1.MountsRequest{
+		Snapshotter: c.snapshotter,
+		Key:         key,
+	})
+	if err != nil {
+		return nil, c.wrapErr(conn, "snapshots.Mounts", err)
+	}
+	var opts []string
+	for _, m := range resp.GetMounts() {
+		if src := strings.TrimSpace(m.GetSource()); src != "" && strings.HasPrefix(src, "/") {
+			opts = append(opts, "source="+src)
+		}
+		opts = append(opts, m.GetOptions()...)
+	}
+	return opts, nil
 }
 
 // RmSnapshot removes one snapshot key from the configured snapshotter.
