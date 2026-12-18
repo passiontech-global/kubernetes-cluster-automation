@@ -558,3 +558,175 @@ func TestRuntimeSecurityDriftGuardK0smotronHAProxyTargetedAllowlist(t *testing.T
 		t.Fatalf("default/k0smotron-haproxy-9x extra violations gauge = %v, want 1", got)
 	}
 }
+
+func TestRuntimeSecurityDriftGuardVibaseBuildkitdAndAllowPodsEnv(t *testing.T) {
+	runtimeSecurityPodDriftGauge.Reset()
+	imageDigestDriftGauge.Reset()
+	t.Cleanup(func() {
+		runtimeSecurityPodDriftGauge.Reset()
+		imageDigestDriftGauge.Reset()
+	})
+
+	// 1. Built-in narrow VAP-aligned exemption: vibase-dev/vibase-buildkitd-dev-*
+	//    running only container "buildkitd" with moby/buildkit:* and privileged: true
+	//    must pass cleanly with zero env var configuration.
+	validBuildkit := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "vibase-dev",
+			Name:      "vibase-buildkitd-dev-6f9c7b5d8f-abcde",
+			UID:       types.UID("bk-ok"),
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name:            "buildkitd",
+				Image:           "moby/buildkit:v0.20.2",
+				SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	csOK := fake.NewSimpleClientset(validBuildkit)
+	pOK := probetest.NewDeps(csOK, secTestDyn())
+	probetest.FreezeNow(pOK, time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC))
+	resOK := probetest.Drive(t, t.Context(), pOK, NewRuntimeSecurityDriftGuard(pOK))
+	if !resOK.Pass {
+		t.Fatalf("vibase-dev/vibase-buildkitd-dev-* with moby/buildkit:* privileged should pass, got: %s", resOK.Why)
+	}
+
+	// 2. Built-in exemption MUST NOT mask:
+	//    (a) other privileged pods in vibase-dev,
+	//    (b) vibase-buildkitd-dev-* running a non-buildkit image or extra sidecar,
+	//    (c) vibase-buildkitd-dev-* adding hostPID or sensitive hostPath or CAP_SYS_ADMIN.
+	otherVibasePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "vibase-dev", Name: "vibase-api-123", UID: types.UID("vb-other")},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name:            "api",
+				Image:           "ghcr.io/org/api:v1",
+				SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	wrongImageBuildkit := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "vibase-dev", Name: "vibase-buildkitd-dev-spoof", UID: types.UID("bk-img")},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name:            "buildkitd",
+				Image:           "alpine:3.20",
+				SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	extraViolationBuildkit := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "vibase-dev", Name: "vibase-buildkitd-dev-extra", UID: types.UID("bk-extra")},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name:  "buildkitd",
+				Image: "moby/buildkit:v0.20.2",
+				SecurityContext: &corev1.SecurityContext{
+					Privileged:   ptr.To(true),
+					Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"SYS_ADMIN"}},
+				},
+			}},
+			Volumes: []corev1.Volume{{
+				Name:         "etc",
+				VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/etc/shadow"}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	csBad := fake.NewSimpleClientset(otherVibasePod, wrongImageBuildkit, extraViolationBuildkit)
+	pBad := probetest.NewDeps(csBad, secTestDyn())
+	probetest.FreezeNow(pBad, time.Date(2026, 12, 18, 6, 1, 0, 0, time.UTC))
+	resBad := probetest.Drive(t, t.Context(), pBad, NewRuntimeSecurityDriftGuard(pBad))
+	if resBad.Pass {
+		t.Fatal("expected FAIL for non-matching vibase-dev pods and extra violations on buildkitd")
+	}
+	if got := testutil.ToFloat64(runtimeSecurityPodDriftGauge.WithLabelValues("vibase-dev", "vibase-api-123", "privileged")); got != 1 {
+		t.Fatalf("vibase-api-123 gauge = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(runtimeSecurityPodDriftGauge.WithLabelValues("vibase-dev", "vibase-buildkitd-dev-spoof", "privileged")); got != 1 {
+		t.Fatalf("vibase-buildkitd-dev-spoof gauge = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(runtimeSecurityPodDriftGauge.WithLabelValues("vibase-dev", "vibase-buildkitd-dev-extra", "CAP_SYS_ADMIN+hostPath:/etc/shadow")); got != 1 {
+		t.Fatalf("vibase-buildkitd-dev-extra extra violations gauge = %v, want 1", got)
+	}
+
+	// 3. Configurable NODE_AUTOMATION_SECURITY_DRIFT_ALLOW_PODS:
+	//    - Allows exact and prefix matches (concourse-buildkit/buildkitd-*, custom-ns/exact-pod).
+	//    - Rejects blanket wildcards (*/*, custom-ns/*).
+	//    - Keeps image digest drift auditing active on allowlisted pods.
+	t.Run("configurable ALLOW_PODS rejects blanket wildcards and preserves digest audit", func(t *testing.T) {
+		runtimeSecurityPodDriftGauge.Reset()
+		imageDigestDriftGauge.Reset()
+		t.Setenv("NODE_AUTOMATION_SECURITY_DRIFT_ALLOW_PODS", "*/*,apps/*,concourse-buildkit/buildkitd-*,apps/exact-priv")
+
+		allowedPrefixPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:   "concourse-buildkit",
+				Name:        "buildkitd-0",
+				UID:         types.UID("cb-0"),
+				Annotations: map[string]string{kube.AnnoExpectedImageDigest: "sha256:aaaa1111"},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{
+					Name:            "buildkitd",
+					Image:           "moby/buildkit:v0.20.2",
+					SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)},
+				}},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name:    "buildkitd",
+					Image:   "moby/buildkit:v0.20.2",
+					ImageID: "docker-pullable://moby/buildkit@sha256:bbbb2222",
+				}},
+			},
+		}
+		allowedExactPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "exact-priv", UID: types.UID("exact-1")},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{
+					Name:            "worker",
+					SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)},
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		unmatchedAppsPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "rogue-priv", UID: types.UID("rogue-1")},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{
+					Name:            "rogue",
+					SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)},
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+
+		csEnv := fake.NewSimpleClientset(allowedPrefixPod, allowedExactPod, unmatchedAppsPod)
+		pEnv := probetest.NewDeps(csEnv, secTestDyn())
+		probetest.FreezeNow(pEnv, time.Date(2026, 12, 18, 6, 5, 0, 0, time.UTC))
+		resEnv := probetest.Drive(t, t.Context(), pEnv, NewRuntimeSecurityDriftGuard(pEnv))
+		if resEnv.Pass {
+			t.Fatal("expected FAIL from rogue-priv and buildkitd-0 digest drift")
+		}
+		if runtimeSecurityPodDriftGauge.DeleteLabelValues("concourse-buildkit", "buildkitd-0", "privileged") {
+			t.Fatal("allowlisted concourse-buildkit/buildkitd-0 should not trigger pod security drift")
+		}
+		if runtimeSecurityPodDriftGauge.DeleteLabelValues("apps", "exact-priv", "privileged") {
+			t.Fatal("allowlisted apps/exact-priv should not trigger pod security drift")
+		}
+		if got := testutil.ToFloat64(runtimeSecurityPodDriftGauge.WithLabelValues("apps", "rogue-priv", "privileged")); got != 1 {
+			t.Fatalf("blanket apps/* must be ignored so apps/rogue-priv still flags, got %v", got)
+		}
+		if got := testutil.ToFloat64(imageDigestDriftGauge.WithLabelValues("concourse-buildkit", "buildkitd-0", "buildkitd")); got != 1 {
+			t.Fatalf("image digest drift audit must still run on ALLOW_PODS pods, got %v (why=%q)", got, resEnv.Why)
+		}
+	})
+}

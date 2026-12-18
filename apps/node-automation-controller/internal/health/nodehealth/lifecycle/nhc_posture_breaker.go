@@ -35,23 +35,25 @@ const (
 	// NodeHealthCheck global partition pause breaker (default false).
 	EnvNHCCircuitBreakerEnabled = "NODE_AUTOMATION_NHC_CIRCUIT_BREAKER_ENABLED"
 
-	nhcReasonMinHealthyTooLow        = "min_healthy_too_low"
-	nhcReasonOverlappingSelectors    = "overlapping_selectors"
-	nhcReasonShortUnhealthyDuration  = "short_unhealthy_duration"
-	nhcPostureEventReason            = "NHCUnsafePosture"
-	nhcBreakerTrippedEventReason     = "NHCFencingCircuitBreakerTripped"
-	nhcMinHealthyPercentThreshold    = 60
-	nhcMinHealthyWorkersOnLargePool  = 3
-	nhcLargePoolMinWorkers           = 5
-	nhcMinUnhealthyDuration          = 2 * time.Minute
-	nhcBreakerPausePrefix            = "node-automation-controller:global-partition-breaker:"
-	nhcBreakerPauseTTL               = 15 * time.Minute
-	nhcBreakerRefreshRemainingWindow = 5 * time.Minute
-	nhcBreakerFlipWindow             = 5 * time.Minute
-	nhcBreakerMinAffectedWorkers     = 2
-	nhcBreakerRecoveryCleanMinAge    = 10 * time.Minute
-	nhcBreakerNebulaHeartbeatMaxAge  = 15 * time.Minute
-	nhcBreakerCPHeartbeatMaxAge      = 10 * time.Minute
+	nhcReasonMinHealthyTooLow            = "min_healthy_too_low"
+	nhcReasonOverlappingSelectors        = "overlapping_selectors"
+	nhcReasonShortUnhealthyDuration      = "short_unhealthy_duration"
+	nhcPostureEventReason                = "NHCUnsafePosture"
+	nhcBreakerTrippedEventReason         = "NHCFencingCircuitBreakerTripped"
+	nhcMinHealthyPercentThreshold        = 60
+	nhcMinHealthyPercentThresholdTwoPool = 50
+	nhcTwoWorkerPoolSize                 = 2
+	nhcMinHealthyWorkersOnLargePool      = 3
+	nhcLargePoolMinWorkers               = 5
+	nhcMinUnhealthyDuration              = 2 * time.Minute
+	nhcBreakerPausePrefix                = "node-automation-controller:global-partition-breaker:"
+	nhcBreakerPauseTTL                   = 15 * time.Minute
+	nhcBreakerRefreshRemainingWindow     = 5 * time.Minute
+	nhcBreakerFlipWindow                 = 5 * time.Minute
+	nhcBreakerMinAffectedWorkers         = 2
+	nhcBreakerRecoveryCleanMinAge        = 10 * time.Minute
+	nhcBreakerNebulaHeartbeatMaxAge      = 15 * time.Minute
+	nhcBreakerCPHeartbeatMaxAge          = 10 * time.Minute
 
 	nhcTripReasonWorkersNotReady   = "workers_not_ready"
 	nhcTripReasonNebulaIsolated    = "nebula_isolated"
@@ -209,6 +211,18 @@ func nhcSelectorsOverlap(a, b *parsedNHC, totalWorkers int) bool {
 	return a.selString != "" && a.selString == b.selString
 }
 
+// nhcMinHealthyPercentForPool returns the minimum safe minHealthy percentage
+// for a NodeHealthCheck matching pool workers. On a 2-worker pool (N == 2),
+// 60% rounds up to ceil(0.60*2) = 2 which disables fencing completely, so
+// >= 50% (1 healthy worker) is allowed; pools with N >= 3 (and unknown/empty
+// pools, fail-closed) keep the >= 60% floor.
+func nhcMinHealthyPercentForPool(pool int) int {
+	if pool == nhcTwoWorkerPoolSize {
+		return nhcMinHealthyPercentThresholdTwoPool
+	}
+	return nhcMinHealthyPercentThreshold
+}
+
 func checkNHCMinHealthy(p *parsedNHC) (bool, string) {
 	spec, _ := p.obj.Object["spec"].(map[string]any)
 	if spec == nil {
@@ -219,6 +233,7 @@ func checkNHCMinHealthy(p *parsedNHC) (bool, string) {
 		return false, ""
 	}
 	pool := len(p.workers)
+	minPct := nhcMinHealthyPercentForPool(pool)
 
 	switch v := raw.(type) {
 	case string:
@@ -228,8 +243,8 @@ func checkNHCMinHealthy(p *parsedNHC) (bool, string) {
 			if err != nil {
 				return false, ""
 			}
-			if pct < nhcMinHealthyPercentThreshold {
-				return true, fmt.Sprintf("NodeHealthCheck %s minHealthy=%s (< %d%% safe minimum)", p.name, s, nhcMinHealthyPercentThreshold)
+			if pct < minPct {
+				return true, fmt.Sprintf("NodeHealthCheck %s minHealthy=%s (< %d%% safe minimum)", p.name, s, minPct)
 			}
 			return false, ""
 		}
@@ -257,9 +272,10 @@ func checkNHCNumericMinHealthy(nhcName string, minHealthy, pool int) (bool, stri
 		return true, fmt.Sprintf("NodeHealthCheck %s minHealthy=%d leaves <%d healthy workers on %d-worker pool",
 			nhcName, minHealthy, nhcMinHealthyWorkersOnLargePool, pool)
 	}
-	if pool > 0 && minHealthy*100 < nhcMinHealthyPercentThreshold*pool {
+	minPct := nhcMinHealthyPercentForPool(pool)
+	if pool > 0 && minHealthy*100 < minPct*pool {
 		return true, fmt.Sprintf("NodeHealthCheck %s minHealthy=%d/%d (< %d%% safe minimum)",
-			nhcName, minHealthy, pool, nhcMinHealthyPercentThreshold)
+			nhcName, minHealthy, pool, minPct)
 	}
 	return false, ""
 }

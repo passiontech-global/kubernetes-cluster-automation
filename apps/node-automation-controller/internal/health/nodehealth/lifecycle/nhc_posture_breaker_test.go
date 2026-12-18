@@ -198,6 +198,70 @@ func TestNHCStaticPostureAuditDetectsUnsafeConfigAndPrunesOnFix(t *testing.T) {
 	}
 }
 
+func TestNHCMinHealthyTwoWorkerPoolVsLargerPools(t *testing.T) {
+	resetNHCMetrics(t)
+
+	// Disjoint pools:
+	// - pool=two-pct  (N=2): minHealthy="50%" -> SAFE (ceil(0.60*2)=2 would disable fencing)
+	// - pool=two-num  (N=2): minHealthy=1     -> SAFE (1/2 = 50%)
+	// - pool=two-low  (N=2): minHealthy="49%" -> UNSAFE (< 50%)
+	// - pool=two-zero (N=2): minHealthy=0     -> UNSAFE (allows fencing all workers)
+	// - pool=three-lo (N=3): minHealthy="50%" -> UNSAFE (N>=3 keeps >=60% floor)
+	// - pool=three-ok (N=3): minHealthy="60%" -> SAFE
+	// - pool=three-n1 (N=3): minHealthy=1     -> UNSAFE (1/3 = 33% < 60%)
+	// - pool=empty    (N=0): minHealthy="50%" -> UNSAFE (fail-closed at 60%)
+	cs := fake.NewSimpleClientset(
+		makeWorkerWithReady("w-2p-1", true, map[string]string{"pool": "two-pct"}),
+		makeWorkerWithReady("w-2p-2", true, map[string]string{"pool": "two-pct"}),
+		makeWorkerWithReady("w-2n-1", true, map[string]string{"pool": "two-num"}),
+		makeWorkerWithReady("w-2n-2", true, map[string]string{"pool": "two-num"}),
+		makeWorkerWithReady("w-2l-1", true, map[string]string{"pool": "two-low"}),
+		makeWorkerWithReady("w-2l-2", true, map[string]string{"pool": "two-low"}),
+		makeWorkerWithReady("w-2z-1", true, map[string]string{"pool": "two-zero"}),
+		makeWorkerWithReady("w-2z-2", true, map[string]string{"pool": "two-zero"}),
+		makeWorkerWithReady("w-3l-1", true, map[string]string{"pool": "three-lo"}),
+		makeWorkerWithReady("w-3l-2", true, map[string]string{"pool": "three-lo"}),
+		makeWorkerWithReady("w-3l-3", true, map[string]string{"pool": "three-lo"}),
+		makeWorkerWithReady("w-3o-1", true, map[string]string{"pool": "three-ok"}),
+		makeWorkerWithReady("w-3o-2", true, map[string]string{"pool": "three-ok"}),
+		makeWorkerWithReady("w-3o-3", true, map[string]string{"pool": "three-ok"}),
+		makeWorkerWithReady("w-3n-1", true, map[string]string{"pool": "three-n1"}),
+		makeWorkerWithReady("w-3n-2", true, map[string]string{"pool": "three-n1"}),
+		makeWorkerWithReady("w-3n-3", true, map[string]string{"pool": "three-n1"}),
+	)
+
+	cond := []any{map[string]any{"type": "Ready", "status": "False", "duration": "5m"}}
+	dyn := probetest.OpDyn(
+		makeNHCCR("nhc-two-pct-50", "50%", map[string]any{"matchLabels": map[string]any{"pool": "two-pct"}}, cond, nil),
+		makeNHCCR("nhc-two-num-1", int64(1), map[string]any{"matchLabels": map[string]any{"pool": "two-num"}}, cond, nil),
+		makeNHCCR("nhc-two-pct-49", "49%", map[string]any{"matchLabels": map[string]any{"pool": "two-low"}}, cond, nil),
+		makeNHCCR("nhc-two-num-0", int64(0), map[string]any{"matchLabels": map[string]any{"pool": "two-zero"}}, cond, nil),
+		makeNHCCR("nhc-three-pct-50", "50%", map[string]any{"matchLabels": map[string]any{"pool": "three-lo"}}, cond, nil),
+		makeNHCCR("nhc-three-pct-60", "60%", map[string]any{"matchLabels": map[string]any{"pool": "three-ok"}}, cond, nil),
+		makeNHCCR("nhc-three-num-1", int64(1), map[string]any{"matchLabels": map[string]any{"pool": "three-n1"}}, cond, nil),
+		makeNHCCR("nhc-empty-pct-50", "50%", map[string]any{"matchLabels": map[string]any{"pool": "empty"}}, cond, nil),
+	)
+
+	d := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(d, time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC))
+	chk := NewFenceReadinessGuardCheck(d)
+	res := probetest.Drive(t, context.Background(), d, chk)
+	if res.Pass {
+		t.Fatalf("expected FAIL due to unsafe NHCs, got PASS")
+	}
+
+	for _, safe := range []string{"nhc-two-pct-50", "nhc-two-num-1", "nhc-three-pct-60"} {
+		if metrics.NHCUnsafePosture.DeleteLabelValues(safe, nhcReasonMinHealthyTooLow) {
+			t.Errorf("%s should be accepted as safe, but emitted min_healthy_too_low", safe)
+		}
+	}
+	for _, unsafe := range []string{"nhc-two-pct-49", "nhc-two-num-0", "nhc-three-pct-50", "nhc-three-num-1", "nhc-empty-pct-50"} {
+		if got := testutil.ToFloat64(metrics.NHCUnsafePosture.WithLabelValues(unsafe, nhcReasonMinHealthyTooLow)); got != 1 {
+			t.Errorf("%s min_healthy_too_low = %v, want 1", unsafe, got)
+		}
+	}
+}
+
 func TestNHCBreakerOptInDefaultOffAndDynamicTripsAndRecovery(t *testing.T) {
 	resetNHCMetrics(t)
 

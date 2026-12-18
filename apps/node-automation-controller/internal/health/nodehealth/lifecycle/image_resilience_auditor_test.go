@@ -613,3 +613,174 @@ func TestImageResilienceAuditor_StandalonePodEmptyDirEventAPIVersion(t *testing.
 		t.Fatalf("standalone Pod event Regarding = %+v, want Kind=Pod APIVersion=v1", evs.Items[0].Regarding)
 	}
 }
+
+func TestImageResilienceAuditor_VMOperatorConfigReloaderEmptyDirExemptions(t *testing.T) {
+	t.Cleanup(func() { unboundedEmptyDirGauge.Reset() })
+
+	now := time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC)
+
+	// 1. VM operator Deployment (vmauth-*) with operator-injected config-out (Memory) -> EXEMPT.
+	vmAuthDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "victoria-metrics",
+			Name:      "vmauth-victoria-metrics-k8s-stack",
+			UID:       "uid-vmauth",
+			Labels:    map[string]string{"app.kubernetes.io/managed-by": "victoria-metrics-operator"},
+		},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(1)),
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "vmauth", Image: "victoriametrics/vmauth:v1.110.0"}},
+					Volumes: []corev1.Volume{{
+						Name:         "config-out",
+						VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}},
+					}},
+				},
+			},
+		},
+	}
+
+	// 2. VM operator Deployment (vmalert-*) with both config-out + rules-out -> EXEMPT.
+	vmAlertDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "victoria-metrics",
+			Name:      "vmalert-victoria-metrics-k8s-stack",
+			UID:       "uid-vmalert",
+		},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(1)),
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "vmalert", Image: "victoriametrics/vmalert:v1.110.0"}},
+					Volumes: []corev1.Volume{
+						{Name: "config-out", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}}},
+						{Name: "rules-out", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+					},
+				},
+			},
+		},
+	}
+
+	// 3. VM operator StatefulSet (vmagent-*) with config-out AND an unrelated unbounded volume -> ONLY extra volume flagged.
+	vmAgentExtraSTS := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "victoria-metrics",
+			Name:      "vmagent-victoria-metrics-k8s-stack",
+			UID:       "uid-vmagent",
+			Labels:    map[string]string{"app.kubernetes.io/managed-by": "victoria-metrics-operator"},
+		},
+		Spec: appsv1.StatefulSetSpec{
+			Replicas: ptr.To(int32(1)),
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "vmagent", Image: "victoriametrics/vmagent:v1.110.0"}},
+					Volumes: []corev1.Volume{
+						{Name: "config-out", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}}},
+						{Name: "scratch-disk", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+					},
+				},
+			},
+		},
+	}
+
+	// 4. VM operator Deployment (vmsingle-*) with config-out -> EXEMPT.
+	vmSingleDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "victoria-metrics",
+			Name:      "vmsingle-victoria-metrics-k8s-stack",
+			UID:       "uid-vmsingle",
+		},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(1)),
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "vmsingle", Image: "victoriametrics/victoria-metrics:v1.110.0"}},
+					Volumes: []corev1.Volume{{
+						Name:         "config-out",
+						VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}},
+					}},
+				},
+			},
+		},
+	}
+
+	// 5. Non-VM namespace spoofing vmauth-* + config-out -> MUST STILL BE FLAGGED.
+	spoofDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "user-app",
+			Name:      "vmauth-spoof",
+			UID:       "uid-spoof",
+			Labels:    map[string]string{"app.kubernetes.io/managed-by": "victoria-metrics-operator"},
+		},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(1)),
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "app", Image: "nginx:1.27.0"}},
+					Volumes: []corev1.Volume{{
+						Name:         "config-out",
+						VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}},
+					}},
+				},
+			},
+		},
+	}
+
+	// 6. Unrelated Deployment in victoria-metrics namespace without VM operator label/prefix -> MUST STILL BE FLAGGED.
+	unrelatedVMNSDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "victoria-metrics",
+			Name:      "custom-exporter",
+			UID:       "uid-custom",
+		},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(1)),
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "exp", Image: "busybox:1.36"}},
+					Volumes: []corev1.Volume{{
+						Name:         "config-out",
+						VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}},
+					}},
+				},
+			},
+		},
+	}
+
+	cs := fake.NewSimpleClientset(vmAuthDep, vmAlertDep, vmAgentExtraSTS, vmSingleDep, spoofDep, unrelatedVMNSDep)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Now = func() time.Time { return now }
+	ch := NewImageResilienceAuditorCheck(p)
+
+	res := probetest.Drive(t, t.Context(), p, ch)
+	if !res.Pass {
+		t.Fatalf("default mode must return PASS, got %+v", res)
+	}
+
+	// Exempt VM operator config-out/rules-out workloads must NOT emit memory or disk unbounded_emptydir gauges.
+	for _, tc := range []struct{ workload, medium string }{
+		{"Deployment/vmauth-victoria-metrics-k8s-stack", "memory"},
+		{"Deployment/vmalert-victoria-metrics-k8s-stack", "memory"},
+		{"Deployment/vmalert-victoria-metrics-k8s-stack", "disk"},
+		{"Deployment/vmsingle-victoria-metrics-k8s-stack", "memory"},
+		{"StatefulSet/vmagent-victoria-metrics-k8s-stack", "memory"}, // config-out exempt!
+	} {
+		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_unbounded_emptydir",
+			map[string]string{"namespace": "victoria-metrics", "workload": tc.workload, "medium": tc.medium}); ok {
+			t.Errorf("exempt VM operator volume unexpectedly flagged: victoria-metrics/%s medium=%s", tc.workload, tc.medium)
+		}
+	}
+
+	// Non-exempt cases MUST still be flagged.
+	for _, tc := range []struct{ ns, workload, medium string }{
+		{"victoria-metrics", "StatefulSet/vmagent-victoria-metrics-k8s-stack", "disk"},
+		{"victoria-metrics", "Deployment/custom-exporter", "memory"},
+		{"user-app", "Deployment/vmauth-spoof", "memory"},
+	} {
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_unbounded_emptydir",
+			map[string]string{"namespace": tc.ns, "workload": tc.workload, "medium": tc.medium}); !ok || v != 1 {
+			t.Errorf("expected %s/%s (%s) unbounded_emptydir=1, got (%v, %v)", tc.ns, tc.workload, tc.medium, v, ok)
+		}
+	}
+}
