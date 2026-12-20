@@ -28,4 +28,5 @@
 | `STORM_THRESHOLD` | `8` | Minimum non-deduped alerts within `STORM_WINDOW_SEC` required to activate storm-mode coalescing (minimum `1`). |
 | `STORM_MAX_BUFFER` | `50` | Maximum alerts buffered per storm-mode batch before forcing an immediate flush (minimum `1`). |
 | `STORM_FLUSH_WINDOW_SEC` | `180` | Maximum bounded flush window in seconds before an active storm buffer flushes automatically (minimum `1`). |
-| `HOLMES_RUNBOOK_PATH` | `/etc/holmes/runbook/runbook.md` | Default runbook Markdown path for `search-runbook` / `search_runbook`. |
+| `HOLMES_RUNBOOK_PATH` | `/etc/holmes/runbook/runbook.md` | Default runbook Markdown path for `search-runbook` / `search_runbook` and bounded offline Telegram fallback snippets when HolmesGPT is unavailable. |
+| `CLUSTER_STATE_URL` | _(empty)_ | Optional read-only HTTP(S) endpoint queried (`<=1.5s`, `<=4 KiB`, same-origin redirects only) before calling HolmesGPT to attach active maintenance-hold / partition-freeze context (`<cluster_state_context>`) to prompts; empty disables enrichment. |

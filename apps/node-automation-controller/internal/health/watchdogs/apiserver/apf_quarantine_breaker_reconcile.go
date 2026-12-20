@@ -33,6 +33,17 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 	stormTargets []*apfSAStats,
 	liveStorm map[string]bool,
 ) map[string]apfQuarantineActor {
+	return c.reconcileQuarantineWithFastTrack(ctx, log, now, stormTargets, liveStorm, nil)
+}
+
+func (c *apfQuarantineBreakerCheck) reconcileQuarantineWithFastTrack(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	stormTargets []*apfSAStats,
+	liveStorm map[string]bool,
+	fastTrack map[string]bool,
+) map[string]apfQuarantineActor {
 	active := map[string]apfQuarantineActor{}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameAPFQuarantineBreaker)
 
@@ -42,12 +53,16 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 			// FlowSchema creation requires verified ServiceAccount attribution.
 			continue
 		}
-		if c.streaks.Count(st.key()) >= apfQuarantineConsecutiveReq {
+		if c.isExempt(st.namespace, st.sa, "") {
+			continue
+		}
+		if (c.cfg.healEnabled && c.streaks.Count(st.key()) >= apfQuarantineConsecutiveReq) ||
+			(c.cfg.dsRolloutFastTrackEnabled && fastTrack[st.key()]) {
 			quarantineReady = append(quarantineReady, st)
 		}
 	}
 
-	if !c.cfg.healEnabled {
+	if !c.cfg.healEnabled && !c.cfg.dsRolloutFastTrackEnabled {
 		// Heal disabled: read-only check still reports existing quarantine FlowSchemas if any.
 		if c.cleanupDue || len(c.activeEmitted.Last()) > 0 {
 			if fss, err := c.listQuarantineFlowSchemas(ctx); err == nil {

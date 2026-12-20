@@ -10,14 +10,17 @@
 package kernelfail
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/promfile"
 )
 
 const (
@@ -26,6 +29,11 @@ const (
 	rdmaSymbolErrorSurge  = uint64(100)
 	rdmaXmitDiscardsSurge = uint64(100)
 	rdmaNetdevIFFUp       = uint64(0x1)
+	// Wave 19 (#9): RoCEv2 ECN/CNP & IEEE 802.1Qbb PFC pause-storm thresholds.
+	rdmaECNCNPSurge       = uint64(1000)
+	rdmaPFCPauseSurge     = uint64(100)
+	rdmaCongestionConfirm = 2
+	rdmaPFCPromFile       = "node-agent-rdma-pfc.prom"
 )
 
 type rdmaPortCounters struct {
@@ -35,17 +43,50 @@ type rdmaPortCounters struct {
 	hasDiscards  bool
 	linkDowned   uint64
 	hasLinkDown  bool
+	xmitData     uint64
+	hasXmitData  bool
+	// RoCEv2 hw_counters (sysfs /sys/class/infiniband/*/ports/*/hw_counters/*)
+	rpCNPHandled uint64
+	hasRPCNP     bool
+	npCNPSent    uint64
+	hasNPCNP     bool
+	ecnMarked    uint64
+	hasECN       bool
+	// IEEE 802.1Qbb PFC pause frames summed from associated netdev ethtool -S.
+	pfcPauseTotal uint64
+	hasPFCPause   bool
+	pfcIface      string
+	at            time.Time
+}
+
+type rdmaPFCPromSample struct {
+	portID         string
+	iface          string
+	hasCNPDelta    bool
+	cnpDelta       uint64
+	hasECNDelta    bool
+	ecnDelta       uint64
+	hasPFCDelta    bool
+	pfcDelta       uint64
+	pfcStormActive bool
 }
 
 type rdmaState struct {
-	maxRateGbps   map[string]float64
-	prevCounters  map[string]rdmaPortCounters
-	everActive    map[string]bool
-	degradedSince time.Time
-	cleanTicks    int
+	maxRateGbps     map[string]float64
+	prevCounters    map[string]rdmaPortCounters
+	everActive      map[string]bool
+	pfcStormStreak  map[string]int
+	ecnCNPStreak    map[string]int
+	ethtoolNegUntil map[string]time.Time
+	degradedSince   time.Time
+	cleanTicks      int
 }
 
 func (r *Runner) updateRDMAFabric() {
+	r.updateRDMAFabricCtx(context.Background())
+}
+
+func (r *Runner) updateRDMAFabricCtx(ctx context.Context) {
 	ibDir := r.deps.SysInfiniBandDir
 	if ibDir == "" {
 		return
@@ -71,6 +112,15 @@ func (r *Runner) updateRDMAFabric() {
 	if r.rdma.everActive == nil {
 		r.rdma.everActive = map[string]bool{}
 	}
+	if r.rdma.pfcStormStreak == nil {
+		r.rdma.pfcStormStreak = map[string]int{}
+	}
+	if r.rdma.ecnCNPStreak == nil {
+		r.rdma.ecnCNPStreak = map[string]int{}
+	}
+	if r.rdma.ethtoolNegUntil == nil {
+		r.rdma.ethtoolNegUntil = map[string]time.Time{}
+	}
 
 	now := time.Now()
 	if r.deps.Clock != nil {
@@ -79,6 +129,7 @@ func (r *Runner) updateRDMAFabric() {
 
 	portsScanned := 0
 	var issues []string
+	var pfcSamples []rdmaPFCPromSample
 	seenPorts := map[string]bool{}
 
 	for _, e := range ents {
@@ -102,7 +153,10 @@ func (r *Runner) updateRDMAFabric() {
 			seenPorts[portID] = true
 			portsScanned++
 
-			active, downCandidate, issue := r.evalRDMAPort(portID, portPath)
+			active, downCandidate, issue, pfcSample := r.evalRDMAPort(ctx, now, portID, portPath)
+			if pfcSample != nil {
+				pfcSamples = append(pfcSamples, *pfcSample)
+			}
 			if active {
 				activeOnHCA++
 			}
@@ -135,6 +189,19 @@ func (r *Runner) updateRDMAFabric() {
 		if !seenPorts[id] {
 			delete(r.rdma.everActive, id)
 		}
+	}
+	for id := range r.rdma.pfcStormStreak {
+		if !seenPorts[id] {
+			delete(r.rdma.pfcStormStreak, id)
+		}
+	}
+	for id := range r.rdma.ecnCNPStreak {
+		if !seenPorts[id] {
+			delete(r.rdma.ecnCNPStreak, id)
+		}
+	}
+	if len(pfcSamples) > 0 {
+		r.writeRDMAPFCProm(pfcSamples)
 	}
 
 	if portsScanned == 0 {
@@ -174,10 +241,10 @@ func (r *Runner) updateRDMAFabric() {
 	}
 }
 
-func (r *Runner) evalRDMAPort(portID, portPath string) (active bool, unseenDown, issue string) {
+func (r *Runner) evalRDMAPort(ctx context.Context, now time.Time, portID, portPath string) (active bool, unseenDown, issue string, pfcSample *rdmaPFCPromSample) {
 	physState := readTrimmedSysfs(filepath.Join(portPath, "phys_state"))
 	if isRDMAPhysDisabled(physState) {
-		return false, "", ""
+		return false, "", "", nil
 	}
 	state := readTrimmedSysfs(filepath.Join(portPath, "state"))
 	portDown := (state != "" && !isRDMAPortActive(state)) || (physState != "" && !isRDMAPhysLinkUp(physState))
@@ -186,9 +253,25 @@ func (r *Runner) evalRDMAPort(portID, portPath string) (active bool, unseenDown,
 		r.rdma.everActive[portID] = true
 	}
 
-	cur := readRDMACounters(filepath.Join(portPath, "counters"))
+	cur := readRDMACounters(filepath.Join(portPath, "counters"), filepath.Join(portPath, "hw_counters"))
+	cur.at = now
+	if portActive {
+		if iface, pauseTotal, ok := r.readRDMAPFCPauseCounters(ctx, now, portPath); ok {
+			cur.pfcIface = iface
+			cur.pfcPauseTotal = pauseTotal
+			cur.hasPFCPause = true
+		}
+	}
 	prev, hasPrev := r.rdma.prevCounters[portID]
 	r.rdma.prevCounters[portID] = cur
+	// Backward clock-jump clamp: reset streaks and treat this tick as a fresh
+	// baseline so wall-clock adjustments cannot fabricate congestion surges.
+	if hasPrev && !prev.at.IsZero() && now.Before(prev.at) {
+		r.rdma.pfcStormStreak[portID] = 0
+		r.rdma.ecnCNPStreak[portID] = 0
+		hasPrev = false
+	}
+
 	var linkDownDelta uint64
 	if hasPrev && cur.hasLinkDown && prev.hasLinkDown {
 		linkDownDelta = counterDelta(cur.linkDowned, prev.linkDowned)
@@ -200,14 +283,16 @@ func (r *Runner) evalRDMAPort(portID, portPath string) (active bool, unseenDown,
 	}
 
 	if portDown {
+		r.rdma.pfcStormStreak[portID] = 0
+		r.rdma.ecnCNPStreak[portID] = 0
 		downMsg := fmt.Sprintf("%s phys_state=%q", portID, physState)
 		if state != "" && !isRDMAPortActive(state) {
 			downMsg = fmt.Sprintf("%s state=%q phys=%q", portID, state, physState)
 		}
 		if r.rdma.everActive[portID] || linkDownDelta > 0 || r.rdmaPortNetdevAdminUp(portPath) {
-			return false, "", downMsg
+			return false, "", downMsg, nil
 		}
-		return false, downMsg, ""
+		return false, downMsg, "", nil
 	}
 
 	if rateStr := readTrimmedSysfs(filepath.Join(portPath, "rate")); rateStr != "" {
@@ -216,24 +301,94 @@ func (r *Runner) evalRDMAPort(portID, portPath string) (active bool, unseenDown,
 			if gbps > prevMax {
 				r.rdma.maxRateGbps[portID] = gbps
 			} else if prevMax > 0 && gbps < prevMax*0.75 {
-				return portActive, "", fmt.Sprintf("%s rate_drop=%.1fGbps<%.1fGbps", portID, gbps, prevMax)
+				return portActive, "", fmt.Sprintf("%s rate_drop=%.1fGbps<%.1fGbps", portID, gbps, prevMax), nil
 			}
 		}
 	}
 
 	if !hasPrev {
-		return portActive, "", ""
+		return portActive, "", "", nil
 	}
 	if linkDownDelta > 0 {
-		return portActive, "", fmt.Sprintf("%s link_downed=+%d", portID, linkDownDelta)
+		return portActive, "", fmt.Sprintf("%s link_downed=+%d", portID, linkDownDelta), nil
 	}
 	if cur.hasSymbol && prev.hasSymbol && counterDelta(cur.symbolError, prev.symbolError) >= rdmaSymbolErrorSurge {
-		return portActive, "", fmt.Sprintf("%s symbol_error=+%d", portID, counterDelta(cur.symbolError, prev.symbolError))
+		return portActive, "", fmt.Sprintf("%s symbol_error=+%d", portID, counterDelta(cur.symbolError, prev.symbolError)), nil
 	}
 	if cur.hasDiscards && prev.hasDiscards && counterDelta(cur.xmitDiscards, prev.xmitDiscards) >= rdmaXmitDiscardsSurge {
-		return portActive, "", fmt.Sprintf("%s port_xmit_discards=+%d", portID, counterDelta(cur.xmitDiscards, prev.xmitDiscards))
+		return portActive, "", fmt.Sprintf("%s port_xmit_discards=+%d", portID, counterDelta(cur.xmitDiscards, prev.xmitDiscards)), nil
 	}
-	return portActive, "", ""
+
+	// Wave 19 (#9): RoCEv2 ECN/CNP congestion & IEEE 802.1Qbb PFC pause-storm evaluation.
+	var sample rdmaPFCPromSample
+	sample.portID = portID
+	sample.iface = cur.pfcIface
+	hasSample := false
+
+	var cnpDelta, ecnDelta uint64
+	ecnCNPSurge := false
+	if cur.hasRPCNP && prev.hasRPCNP {
+		d := counterDelta(cur.rpCNPHandled, prev.rpCNPHandled)
+		cnpDelta = d
+		sample.hasCNPDelta, sample.cnpDelta, hasSample = true, d, true
+		if d >= rdmaECNCNPSurge {
+			ecnCNPSurge = true
+		}
+	}
+	if cur.hasNPCNP && prev.hasNPCNP {
+		d := counterDelta(cur.npCNPSent, prev.npCNPSent)
+		if d > cnpDelta {
+			cnpDelta = d
+		}
+		if d >= rdmaECNCNPSurge {
+			ecnCNPSurge = true
+		}
+	}
+	if cur.hasECN && prev.hasECN {
+		ecnDelta = counterDelta(cur.ecnMarked, prev.ecnMarked)
+		sample.hasECNDelta, sample.ecnDelta, hasSample = true, ecnDelta, true
+		if ecnDelta >= rdmaECNCNPSurge {
+			ecnCNPSurge = true
+		}
+	}
+	if ecnCNPSurge {
+		r.rdma.ecnCNPStreak[portID]++
+	} else {
+		r.rdma.ecnCNPStreak[portID] = 0
+	}
+
+	var pfcDelta uint64
+	pfcStorm := false
+	if cur.hasPFCPause && prev.hasPFCPause && cur.pfcIface == prev.pfcIface {
+		pfcDelta = counterDelta(cur.pfcPauseTotal, prev.pfcPauseTotal)
+		sample.hasPFCDelta, sample.pfcDelta, hasSample = true, pfcDelta, true
+		xmitFlat := cur.hasXmitData && prev.hasXmitData && counterDelta(cur.xmitData, prev.xmitData) == 0
+		if pfcDelta >= rdmaPFCPauseSurge && xmitFlat {
+			r.rdma.pfcStormStreak[portID]++
+			if r.rdma.pfcStormStreak[portID] >= rdmaCongestionConfirm {
+				pfcStorm = true
+				sample.pfcStormActive = true
+			}
+		} else {
+			r.rdma.pfcStormStreak[portID] = 0
+		}
+	} else {
+		r.rdma.pfcStormStreak[portID] = 0
+	}
+
+	var outSample *rdmaPFCPromSample
+	if hasSample {
+		outSample = &sample
+	}
+	if pfcStorm {
+		return portActive, "", fmt.Sprintf("%s pfc_pause_storm iface=%s pause=+%d xmit_data=+0 (%dx)",
+			portID, cur.pfcIface, pfcDelta, r.rdma.pfcStormStreak[portID]), outSample
+	}
+	if r.rdma.ecnCNPStreak[portID] >= rdmaCongestionConfirm {
+		return portActive, "", fmt.Sprintf("%s roce_ecn_cnp_storm cnp=+%d ecn=+%d (%dx)",
+			portID, cnpDelta, ecnDelta, r.rdma.ecnCNPStreak[portID]), outSample
+	}
+	return portActive, "", "", outSample
 }
 
 func (r *Runner) rdmaPortNetdevAdminUp(portPath string) bool {
@@ -302,7 +457,7 @@ func parseRDMARateGbps(rate string) (float64, bool) {
 	return v, true
 }
 
-func readRDMACounters(dir string) rdmaPortCounters {
+func readRDMACounters(dir, hwDir string) rdmaPortCounters {
 	var c rdmaPortCounters
 	if v, ok := readUintSysfsFile(filepath.Join(dir, "symbol_error")); ok {
 		c.symbolError, c.hasSymbol = v, true
@@ -313,5 +468,147 @@ func readRDMACounters(dir string) rdmaPortCounters {
 	if v, ok := readUintSysfsFile(filepath.Join(dir, "link_downed")); ok {
 		c.linkDowned, c.hasLinkDown = v, true
 	}
+	if v, ok := readUintSysfsFile(filepath.Join(dir, "port_xmit_data")); ok {
+		c.xmitData, c.hasXmitData = v, true
+	}
+	if hwDir != "" {
+		if v, ok := readUintSysfsFile(filepath.Join(hwDir, "rp_cnp_handled")); ok {
+			c.rpCNPHandled, c.hasRPCNP = v, true
+		}
+		if v, ok := readUintSysfsFile(filepath.Join(hwDir, "np_cnp_sent")); ok {
+			c.npCNPSent, c.hasNPCNP = v, true
+		}
+		if v, ok := readUintSysfsFile(filepath.Join(hwDir, "np_ecn_marked_roce_packets")); ok {
+			c.ecnMarked, c.hasECN = v, true
+		}
+	}
 	return c
+}
+
+// rdmaPortNetdev resolves the first valid Linux netdev name associated with an
+// InfiniBand/RoCE port from <portPath>/gid_attrs/ndevs/*.
+func rdmaPortNetdev(portPath string) string {
+	ndevsDir := filepath.Join(portPath, "gid_attrs", "ndevs")
+	ents, err := os.ReadDir(ndevsDir)
+	if err != nil {
+		return ""
+	}
+	names := make([]string, 0, len(ents))
+	for _, e := range ents {
+		if !e.IsDir() {
+			names = append(names, e.Name())
+		}
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		iface := readTrimmedSysfs(filepath.Join(ndevsDir, name))
+		if iface != "" && !strings.EqualFold(iface, "invalid") {
+			return iface
+		}
+	}
+	return ""
+}
+
+// readRDMAPFCPauseCounters reads IEEE 802.1Qbb PFC pause-frame counters
+// (rx_prio*_pause / tx_prio*_pause / rx_pause* / tx_pause*) from the RDMA
+// port's associated netdev via `ethtool -S <iface>`. Negative-caches missing
+// or unsupported ethtool responses for ethtoolNegCacheTTL so non-PFC hosts
+// degrade cleanly with zero spam.
+func (r *Runner) readRDMAPFCPauseCounters(ctx context.Context, now time.Time, portPath string) (string, uint64, bool) {
+	if r.deps.RunHostCmd == nil {
+		return "", 0, false
+	}
+	iface := rdmaPortNetdev(portPath)
+	if iface == "" {
+		return "", 0, false
+	}
+	if until, ok := r.rdma.ethtoolNegUntil[iface]; ok && now.Before(until) {
+		return "", 0, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ectx, cancel := context.WithTimeout(ctx, ethtoolRingTelemetryTimeout)
+	out, err := r.deps.RunHostCmd(ectx, "ethtool", "-S", iface)
+	cancel()
+	if err != nil {
+		outcome := classifyEthtoolErr(out, err)
+		if outcome == ethtoolOutcomeMissing || outcome == ethtoolOutcomeUnsupported {
+			r.rdma.ethtoolNegUntil[iface] = now.Add(ethtoolNegCacheTTL)
+		}
+		return "", 0, false
+	}
+	total, found := parseEthtoolPFCPauseStats(out)
+	if !found {
+		r.rdma.ethtoolNegUntil[iface] = now.Add(ethtoolNegCacheTTL)
+		return "", 0, false
+	}
+	return iface, total, true
+}
+
+func parseEthtoolPFCPauseStats(out string) (uint64, bool) {
+	var total uint64
+	found := false
+	for line := range strings.SplitSeq(out, "\n") {
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(k))
+		if !isPFCPauseCounterKey(key) {
+			continue
+		}
+		n, err := strconv.ParseUint(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			continue
+		}
+		total += n
+		found = true
+	}
+	return total, found
+}
+
+func isPFCPauseCounterKey(key string) bool {
+	if strings.HasPrefix(key, "rx_prio") && strings.HasSuffix(key, "_pause") {
+		return true
+	}
+	if strings.HasPrefix(key, "tx_prio") && strings.HasSuffix(key, "_pause") {
+		return true
+	}
+	return key == "rx_pause_ctrl_phy" || key == "tx_pause_ctrl_phy" ||
+		key == "rx_pause_frames" || key == "tx_pause_frames"
+}
+
+func (r *Runner) writeRDMAPFCProm(samples []rdmaPFCPromSample) {
+	if r.deps.TextfileDir == "" && r.deps.HostRoot == "" {
+		return
+	}
+	var b promfile.Builder
+	for _, s := range samples {
+		pLbl := `port="` + promfile.EscapeLabelValue(s.portID) + `"`
+		if s.hasCNPDelta {
+			b.GaugeLabels("node_host_agent_rdma_roce_cnp_handled_delta",
+				"Per-tick delta of RoCEv2 hw_counters/rp_cnp_handled on an active RDMA port.",
+				pLbl, float64(s.cnpDelta))
+		}
+		if s.hasECNDelta {
+			b.GaugeLabels("node_host_agent_rdma_roce_ecn_marked_delta",
+				"Per-tick delta of RoCEv2 hw_counters/np_ecn_marked_roce_packets on an active RDMA port.",
+				pLbl, float64(s.ecnDelta))
+		}
+		if s.hasPFCDelta {
+			lbl := pLbl + `,iface="` + promfile.EscapeLabelValue(s.iface) + `"`
+			b.GaugeLabels("node_host_agent_rdma_pfc_pause_delta",
+				"Per-tick delta of IEEE 802.1Qbb PFC pause frames from netdev ethtool -S.",
+				lbl, float64(s.pfcDelta))
+		}
+		stormVal := 0.0
+		if s.pfcStormActive {
+			stormVal = 1
+		}
+		b.GaugeLabels("node_host_agent_rdma_pfc_pause_storm",
+			"1 when IEEE 802.1Qbb PFC pause frames surge with zero port_xmit_data progress across >=2 ticks.",
+			pLbl, stormVal)
+	}
+	_ = promfile.WriteLogged(r.textfileDir(), rdmaPFCPromFile, []byte(b.String()), nil)
 }

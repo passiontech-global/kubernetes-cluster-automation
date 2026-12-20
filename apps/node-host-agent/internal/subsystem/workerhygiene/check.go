@@ -154,6 +154,8 @@ func (h *Hygiene) initChecks() {
 	add(ctr.NewCtrBloatObserve(d)) // wdeps.CheckCtrBloatObserve
 	// Opt-in conservative detached containerd snapshot GC — appended strictly at the tail.
 	add(ctr.NewDetachedSnapshotGC(d)) // wdeps.CheckCtrDetachedSnapshotGC
+	// Wave 19 (#1) observe-only Cilium runtime socket-LB posture check — appended strictly at the tail.
+	add(cilium.NewCiliumConfigObserve(d)) // wdeps.CheckCiliumConfigObserve
 	// A single UNGATED group: the unit-file and uptime gates return
 	// early in Cycle and workerActive gates inside each check
 	// (per-check cycles{check,"gated"}) — none map onto

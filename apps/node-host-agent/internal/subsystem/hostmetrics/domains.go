@@ -463,6 +463,18 @@ var domainTable = []domainEntry{
 			{descSystemDaemonCPURatio, "node_agent_system_daemon_cpu_ratio",
 				"CPU utilization ratio in cores (1.0 = 100% of 1 CPU core) for key node system daemons computed in background refresh."},
 		}},
+	{name: "daemon-oom-writeback",
+		emitCtx: (*Collector).collectDaemonOOMWriteback,
+		families: []descMeta{
+			{descDaemonOOMScoreAdj, "node_host_agent_daemon_oom_score_adj",
+				"Worst (highest) /proc/<pid>/oom_score_adj observed for critical node daemons."},
+			{descMeminfoDirtyBytes, "node_host_agent_meminfo_dirty_bytes",
+				"Kernel dirty page-cache bytes from /proc/meminfo (Dirty)."},
+			{descMeminfoWritebackBytes, "node_host_agent_meminfo_writeback_bytes",
+				"Kernel pages actively under writeback in bytes from /proc/meminfo (Writeback)."},
+			{descWritebackPostureDrift, "node_host_agent_writeback_posture_drift",
+				"1 when MemTotal >= 32GiB with vm.dirty_bytes == 0 and vm.dirty_ratio >= 15."},
+		}},
 }
 
 // descMetaTable maps each desc to its textfile fqName/help — a

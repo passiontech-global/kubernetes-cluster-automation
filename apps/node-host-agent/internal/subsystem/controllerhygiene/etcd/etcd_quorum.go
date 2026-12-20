@@ -18,15 +18,19 @@ import (
 )
 
 const (
-	etcdQuorumPromFile       = "node-agent-etcd-quorum.prom"
-	etcdQuorumConfirmCycles  = 3
-	etcdLeaderChangeWindow   = 10 * time.Minute
-	etcdLeaderChangeStormMin = 3
+	etcdQuorumPromFile           = "node-agent-etcd-quorum.prom"
+	etcdQuorumConfirmCycles      = 3
+	etcdLeaderChangeWindow       = 10 * time.Minute
+	etcdLeaderChangeStormMin     = 3
+	etcdCompactionPauseWarnSec   = 0.5
+	etcdCompactionConfirmCycles  = 2
+	logKeyEtcdMVCCCompactionSlow = "etcd-mvcc-compaction-pause"
 )
 
 var (
-	reFsyncBucket = regexp.MustCompile(`^etcd_disk_wal_fsync_duration_seconds_bucket\{[^}]*le="([^"]+)"[^}]*\}\s+([0-9eE.+\-]+)`)
-	reLeaderChg   = regexp.MustCompile(`^etcd_server_leader_changes_seen_total(?:\{[^}]*\})?\s+([0-9eE.+\-]+)`)
+	reFsyncBucket      = regexp.MustCompile(`^etcd_disk_wal_fsync_duration_seconds_bucket\{[^}]*le="([^"]+)"[^}]*\}\s+([0-9eE.+\-]+)`)
+	reCompactionBucket = regexp.MustCompile(`^etcd_mvcc_db_compaction_pause_duration_seconds_bucket\{[^}]*le="([^"]+)"[^}]*\}\s+([0-9eE.+\-]+)`)
+	reLeaderChg        = regexp.MustCompile(`^etcd_server_leader_changes_seen_total(?:\{[^}]*\})?\s+([0-9eE.+\-]+)`)
 )
 
 type leaderChangeEvent struct {
@@ -49,6 +53,14 @@ type quorumTracker struct {
 	prevTotal      float64
 	lastFsyncP99   float64
 	fsyncMeasured  bool
+
+	// Wave 19 (#3): observe-only embedded etcd MVCC compaction pause p99.
+	hasPrevCompactBuckets bool
+	prevCompactBuckets    map[float64]float64
+	prevCompactTotal      float64
+	lastCompactP99        float64
+	compactMeasured       bool
+	compactHighStreak     int
 
 	fsyncHighStreak int
 	cleanStreak     int
@@ -73,11 +85,13 @@ func (c *GuardCheck) evalQuorumAndMetrics(ctx context.Context, st etcdStatusInfo
 	now := c.d.Cfg.Clock.Now()
 
 	var (
-		fsyncP99      float64
-		fsyncMeasured bool
-		metricsErr    bool
-		leaderMetric  float64
-		hasLeaderChg  bool
+		fsyncP99        float64
+		fsyncMeasured   bool
+		compactP99      float64
+		compactMeasured bool
+		metricsErr      bool
+		leaderMetric    float64
+		hasLeaderChg    bool
 	)
 	if !corrupt && alarmReadOK && c.d.Cfg.EtcdMetricsFn != nil &&
 		c.d.Cfg.EtcdGuard.MetricsURL != "" {
@@ -87,6 +101,10 @@ func (c *GuardCheck) evalQuorumAndMetrics(ctx context.Context, st etcdStatusInfo
 			buckets, total := parseFsyncBuckets(body)
 			if len(buckets) > 0 {
 				fsyncP99, fsyncMeasured = c.qt.computeFsyncP99(buckets, total)
+			}
+			cbuckets, ctotal := parseHistogramBuckets(body, reCompactionBucket)
+			if len(cbuckets) > 0 {
+				compactP99, compactMeasured = c.qt.computeCompactionP99(cbuckets, ctotal)
 			}
 			if lc, ok := parseLeaderChanges(body); ok {
 				leaderMetric = lc
@@ -105,6 +123,27 @@ func (c *GuardCheck) evalQuorumAndMetrics(ctx context.Context, st etcdStatusInfo
 		// No measurement has ever landed — advertise -1 ("unknown") rather
 		// than a misleading 0s that dashboards read as a healthy fsync.
 		c.d.EtcdWALFsyncP99.Set(-1)
+	}
+
+	if compactMeasured {
+		c.qt.compactMeasured = true
+		c.qt.lastCompactP99 = compactP99
+		if c.d.EtcdMVCCCompactionPauseSec != nil {
+			c.d.EtcdMVCCCompactionPauseSec.Set(compactP99)
+		}
+		if compactP99 > etcdCompactionPauseWarnSec {
+			c.qt.compactHighStreak++
+			if c.qt.compactHighStreak >= etcdCompactionConfirmCycles {
+				c.d.State.SuspectLog(logKeyEtcdMVCCCompactionSlow, fmt.Sprintf(
+					"suspect: embedded etcd MVCC compaction pause spike p99=%.3fs>%.3fs (%dx; observe-only)",
+					compactP99, etcdCompactionPauseWarnSec, c.qt.compactHighStreak),
+					c.d.Cfg.SuspectLogCadence)
+			}
+		} else {
+			c.qt.compactHighStreak = 0
+		}
+	} else if !c.qt.compactMeasured && c.d.EtcdMVCCCompactionPauseSec != nil {
+		c.d.EtcdMVCCCompactionPauseSec.Set(-1)
 	}
 
 	// A conclusive alarm read updates the sticky armed state; an
@@ -208,7 +247,8 @@ func (c *GuardCheck) evalQuorumAndMetrics(ctx context.Context, st etcdStatusInfo
 	}
 
 	c.emitQuorumTextfile(st.isLearner, corruptNow, alarmReadOK,
-		c.qt.fsyncMeasured, c.qt.lastFsyncP99)
+		c.qt.fsyncMeasured, c.qt.lastFsyncP99,
+		c.qt.compactMeasured, c.qt.lastCompactP99)
 	c.qt.mu.Unlock()
 
 	if escalateReason != "" {
@@ -217,7 +257,9 @@ func (c *GuardCheck) evalQuorumAndMetrics(ctx context.Context, st etcdStatusInfo
 	}
 }
 
-func (c *GuardCheck) emitQuorumTextfile(isLearner, corrupt, alarmReadOK, fsyncMeasured bool, fsyncP99 float64) {
+func (c *GuardCheck) emitQuorumTextfile(isLearner, corrupt, alarmReadOK,
+	fsyncMeasured bool, fsyncP99 float64,
+	compactMeasured bool, compactP99 float64) {
 	var b promfile.Builder
 	corruptHelp := "1 while the embedded etcd carries a CORRUPT alarm (embedded-etcd controllers only)."
 	if alarmReadOK {
@@ -241,6 +283,12 @@ func (c *GuardCheck) emitQuorumTextfile(isLearner, corrupt, alarmReadOK, fsyncMe
 	} else {
 		b.Header("node_host_agent_controllerhygiene_etcd_wal_fsync_p99_seconds", fsyncHelp)
 	}
+	compactHelp := "Estimated p99 MVCC DB compaction pause duration from embedded etcd /metrics (observe-only)."
+	if compactMeasured {
+		b.Gauge("node_host_agent_etcd_mvcc_compaction_pause_seconds", compactHelp, compactP99)
+	} else {
+		b.Header("node_host_agent_etcd_mvcc_compaction_pause_seconds", compactHelp)
+	}
 	c.d.WriteTextfileProm(etcdQuorumPromFile, b.String())
 }
 
@@ -250,13 +298,17 @@ type histBucket struct {
 }
 
 func parseFsyncBuckets(body string) (map[float64]float64, float64) {
+	return parseHistogramBuckets(body, reFsyncBucket)
+}
+
+func parseHistogramBuckets(body string, re *regexp.Regexp) (map[float64]float64, float64) {
 	buckets := make(map[float64]float64)
 	var total float64
 	for rest := body; rest != ""; {
 		line, after, _ := strings.Cut(rest, "\n")
 		rest = after
 		line = strings.TrimSpace(line)
-		m := reFsyncBucket.FindStringSubmatch(line)
+		m := re.FindStringSubmatch(line)
 		if len(m) != 3 {
 			continue
 		}
@@ -332,6 +384,39 @@ func (qt *quorumTracker) computeFsyncP99(cur map[float64]float64, curTotal float
 		effective = append(effective, histBucket{le: le, count: d})
 	}
 	qt.prevBuckets, qt.prevTotal = cur, curTotal
+	sort.Slice(effective, func(i, j int) bool {
+		return effective[i].le < effective[j].le
+	})
+	return histogramQuantile(0.99, effective, deltaTotal), true
+}
+
+func (qt *quorumTracker) computeCompactionP99(cur map[float64]float64, curTotal float64) (float64, bool) {
+	qt.mu.Lock()
+	defer qt.mu.Unlock()
+
+	if curTotal <= 0 {
+		return 0, false
+	}
+	if !qt.hasPrevCompactBuckets || curTotal < qt.prevCompactTotal {
+		qt.prevCompactBuckets = cur
+		qt.prevCompactTotal = curTotal
+		qt.hasPrevCompactBuckets = true
+		return 0, false
+	}
+	deltaTotal := curTotal - qt.prevCompactTotal
+	if deltaTotal == 0 {
+		qt.prevCompactBuckets, qt.prevCompactTotal = cur, curTotal
+		return qt.lastCompactP99, false
+	}
+	effective := make([]histBucket, 0, len(cur))
+	for le, c := range cur {
+		d := c - qt.prevCompactBuckets[le]
+		if d < 0 {
+			d = 0
+		}
+		effective = append(effective, histBucket{le: le, count: d})
+	}
+	qt.prevCompactBuckets, qt.prevCompactTotal = cur, curTotal
 	sort.Slice(effective, func(i, j int) bool {
 		return effective[i].le < effective[j].le
 	})

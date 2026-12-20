@@ -101,6 +101,16 @@ func (c *Collector) kernelFailDeps() kernelfail.Deps {
 			procs, ok := c.procSnapshot()
 			return len(procs), ok
 		},
+		DaemonOOMScores: func() map[string]int {
+			if c.cfg.collectCacheTTL < 0 {
+				return nil
+			}
+			procs, ok := c.procSnapshot()
+			if !ok {
+				return nil
+			}
+			return collectDaemonOOMScores(procs)
+		},
 		// Wave-4 #9: host kernel drift (THP + rp_filter).
 		KernelDriftHeal: c.cfg.KernelDriftHeal,
 		THPEnabled:      c.cfg.THPEnabled,

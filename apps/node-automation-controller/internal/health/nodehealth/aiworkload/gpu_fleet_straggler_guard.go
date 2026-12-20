@@ -110,28 +110,42 @@ func init() {
 }
 
 type gpuFleetStragglerGuardCheck struct {
-	taintEnabled        bool
-	zombieEvictEnabled  bool
-	xidRemediateEnabled bool
+	taintEnabled            bool
+	zombieEvictEnabled      bool
+	xidRemediateEnabled     bool
+	dcgmExporterHealEnabled bool
+	vramZombieTaintEnabled  bool
 
-	zombieFirstSeen   state.FirstSeenLedger
-	prevFBUsed        map[string]string
-	zombieEmitted     state.GaugeLedger[string]
-	xidEvictCooldown  state.CooldownSet
-	xidPodCooldown    state.CooldownSet
-	xidCordonCooldown state.CooldownSet
-	xidRMACooldown    state.CooldownSet
+	zombieFirstSeen    state.FirstSeenLedger
+	prevFBUsed         map[string]string
+	zombieEmitted      state.GaugeLedger[string]
+	shmCadence         probefw.HeavyCadence
+	shmEmitted         state.GaugeLedger[string]
+	dcgmStaleFirstSeen state.FirstSeenLedger
+	dcgmStaleEmitted   state.GaugeLedger[string]
+	xidEvictCooldown   state.CooldownSet
+	xidPodCooldown     state.CooldownSet
+	xidCordonCooldown  state.CooldownSet
+	xidRMACooldown     state.CooldownSet
 }
 
 // NewGPUFleetStragglerGuardCheck constructs the gpu-fleet-straggler-guard check,
 // resolving NODE_AUTOMATION_GPU_STRAGGLER_TAINT_ENABLED (default true),
-// NODE_AUTOMATION_GPU_ZOMBIE_EVICT_ENABLED (default false), and
-// NODE_AUTOMATION_GPU_XID_REMEDIATE_ENABLED (default false) once at construction.
+// NODE_AUTOMATION_GPU_ZOMBIE_EVICT_ENABLED (default false),
+// NODE_AUTOMATION_GPU_XID_REMEDIATE_ENABLED (default false),
+// NODE_AUTOMATION_DCGM_EXPORTER_HEAL_ENABLED (default false), and
+// NODE_AUTOMATION_GPU_VRAM_ZOMBIE_TAINT_ENABLED (default false) once at construction.
 func NewGPUFleetStragglerGuardCheck(d *probefw.Deps) probefw.Check {
 	c := &gpuFleetStragglerGuardCheck{
-		taintEnabled:        envx.Gate(gpuStragglerTaintEnv, true),
-		zombieEvictEnabled:  envx.Gate(gpuStragglerZombieEvictEnv, false),
-		xidRemediateEnabled: envx.Gate(gpuXidRemediateEnv, false),
+		taintEnabled:            envx.Gate(gpuStragglerTaintEnv, true),
+		zombieEvictEnabled:      envx.Gate(gpuStragglerZombieEvictEnv, false),
+		xidRemediateEnabled:     envx.Gate(gpuXidRemediateEnv, false),
+		dcgmExporterHealEnabled: envx.Gate(gpuDCGMExporterHealEnv, false),
+		vramZombieTaintEnabled:  envx.Gate(gpuVRAMZombieTaintEnv, false),
+		shmCadence: probefw.HeavyCadence{
+			Interval:   probefw.HeavyScanInterval,
+			StaggerKey: CheckNameGPUFleetStragglerGuard + "/shm",
+		},
 	}
 	return probefw.NewManagedCheck(d, probefw.CheckSpec{
 		Name:          CheckNameGPUFleetStragglerGuard,
@@ -149,13 +163,17 @@ func (c *gpuFleetStragglerGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 	log := sc.Log
 	now := sc.Now
 
-	var zombieRep probefw.SweepReport
+	var zombieRep, shmRep, dcgmRep probefw.SweepReport
 
 	nodes, err := d.AllNodes(ctx)
 	if err != nil {
 		sc.CarryLedger("node list error")
 		zombieRep.CarryLedgerTo(&c.zombieEmitted, "node list error", &sc.Report, nil)
 		zombieRep.Close(&c.zombieEmitted, gpuZombieWorkloadGauge.DeleteLabelValues)
+		shmRep.CarryLedgerTo(&c.shmEmitted, "node list error", &sc.Report, nil)
+		shmRep.Close(&c.shmEmitted, gpuPodShmDefault64MiGauge.DeleteLabelValues)
+		dcgmRep.CarryLedgerTo(&c.dcgmStaleEmitted, "node list error", &sc.Report, nil)
+		dcgmRep.Close(&c.dcgmStaleEmitted, gpuDCGMExporterStaleGauge.DeleteLabelValues)
 		sc.Report.InfraErr(fmt.Errorf("list nodes: %w", err))
 		return sc.Report.Result(sc.Check.Emitted(), gpuStragglerNodeGauge.DeleteLabelValues,
 			"gpu fleet straggler issues: ", ", ")
@@ -165,6 +183,10 @@ func (c *gpuFleetStragglerGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 		sc.CarryLedger("pod list error")
 		zombieRep.CarryLedgerTo(&c.zombieEmitted, "pod list error", &sc.Report, nil)
 		zombieRep.Close(&c.zombieEmitted, gpuZombieWorkloadGauge.DeleteLabelValues)
+		shmRep.CarryLedgerTo(&c.shmEmitted, "pod list error", &sc.Report, nil)
+		shmRep.Close(&c.shmEmitted, gpuPodShmDefault64MiGauge.DeleteLabelValues)
+		dcgmRep.CarryLedgerTo(&c.dcgmStaleEmitted, "pod list error", &sc.Report, nil)
+		dcgmRep.Close(&c.dcgmStaleEmitted, gpuDCGMExporterStaleGauge.DeleteLabelValues)
 		sc.Report.InfraErr(fmt.Errorf("list pods: %w", err))
 		return sc.Report.Result(sc.Check.Emitted(), gpuStragglerNodeGauge.DeleteLabelValues,
 			"gpu fleet straggler issues: ", ", ")
@@ -206,8 +228,11 @@ func (c *gpuFleetStragglerGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 	if !hasGPUFleet {
 		// Clean no-op on clusters without GPU nodes or GPU pods (0 PromQL queries).
 		c.zombieFirstSeen.Prune(func(string) bool { return false })
+		c.dcgmStaleFirstSeen.Prune(func(string) bool { return false })
 		c.prevFBUsed = nil
 		zombieRep.Close(&c.zombieEmitted, gpuZombieWorkloadGauge.DeleteLabelValues)
+		shmRep.Close(&c.shmEmitted, gpuPodShmDefault64MiGauge.DeleteLabelValues)
+		dcgmRep.Close(&c.dcgmStaleEmitted, gpuDCGMExporterStaleGauge.DeleteLabelValues)
 		return sc.Finish()
 	}
 
@@ -218,20 +243,24 @@ func (c *gpuFleetStragglerGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 			{Name: "remap", Query: gpuDCGMRowRemapQuery, Optional: true},
 			{Name: "util", Query: gpuDCGMGPUUtilQuery, Optional: true},
 			{Name: "fb", Query: gpuDCGMFBUsedQuery, Optional: true},
+			{Name: "dcgm_up", Query: gpuDCGMExporterUpQuery, Optional: true},
+			{Name: "dcgm_stale", Query: gpuDCGMExporterStaleQuery, Optional: true},
 		},
 	})
 	promConfigured := !sw.Unconfigured
 	var (
-		throttleSamples, remapSamples, utilSamples, fbSamples []promq.Sample
-		throttleErr, remapErr, utilErr, fbErr                 error
+		throttleSamples, remapSamples, utilSamples, fbSamples, dcgmUpSamples, dcgmStaleSamples []promq.Sample
+		throttleErr, remapErr, utilErr, fbErr, dcgmUpErr, dcgmStaleErr                         error
 	)
 	if sw.Skipped() {
-		throttleErr, remapErr, utilErr, fbErr = sw.Err, sw.Err, sw.Err, sw.Err
+		throttleErr, remapErr, utilErr, fbErr, dcgmUpErr, dcgmStaleErr = sw.Err, sw.Err, sw.Err, sw.Err, sw.Err, sw.Err
 	} else {
 		throttleSamples, throttleErr = sw.At(0).Samples, sw.At(0).Err
 		remapSamples, remapErr = sw.At(1).Samples, sw.At(1).Err
 		utilSamples, utilErr = sw.At(2).Samples, sw.At(2).Err
 		fbSamples, fbErr = sw.At(3).Samples, sw.At(3).Err
+		dcgmUpSamples, dcgmUpErr = sw.At(4).Samples, sw.At(4).Err
+		dcgmStaleSamples, dcgmStaleErr = sw.At(5).Samples, sw.At(5).Err
 	}
 
 	stragglerReasons := map[string]map[string]string{} // node -> reason -> detail
@@ -328,6 +357,18 @@ func (c *gpuFleetStragglerGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 		}
 	}
 
+	// 2b) Idle VRAM zombie leak detection (>512 MiB used with 0 non-system GPU pods).
+	if fbErr != nil {
+		if hasGPUFleet && promConfigured {
+			dcgmStragglerQueryFailed = true
+			sc.CarryLedgerWhere("promql error", func(_ string, lv []string) bool {
+				return len(lv) >= 2 && lv[1] == gpuStragglerReasonVRAMZombieLeak
+			})
+		}
+	} else {
+		evaluateIdleVRAMZombieLeaks(nodeByName, nodeByIP, podByIP, gpuPodsByNode, fbSamples, fbErr, addStraggler)
+	}
+
 	// Emit straggler gauges & Warning Events deterministically.
 	stragglerNodeNames := make([]string, 0, len(stragglerReasons))
 	for n := range stragglerReasons {
@@ -350,9 +391,9 @@ func (c *gpuFleetStragglerGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 		}
 	}
 
-	// Reconcile default-ON soft taint PreferNoSchedule and auto-untaint on clean recovery.
-	if c.taintEnabled {
-		reconcileStragglerTaints(ctx, d, log, now, nodes, nodeByName, stragglerReasons, liveThrottle, dcgmStragglerQueryFailed)
+	// Reconcile soft taint PreferNoSchedule and auto-untaint on clean recovery.
+	if c.taintEnabled || c.vramZombieTaintEnabled {
+		reconcileStragglerTaints(ctx, d, log, now, nodes, nodeByName, stragglerReasons, liveThrottle, dcgmStragglerQueryFailed, c.taintEnabled, c.vramZombieTaintEnabled)
 	}
 
 	// 3) Zombie Allocated GPU workload detection & strictly opt-in eviction.
@@ -365,7 +406,17 @@ func (c *gpuFleetStragglerGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 	// 4) Fatal Xid (GPUHardwareError) fast-evict + Xid 63 (GPURowRemapPending) cordon/reboot/RMA escalation.
 	c.reconcileGPUXidRemediations(ctx, d, log, now, nodes, gpuPodsByNode, &sc.Report, sc.Events)
 
+	// 5) Wave 19 (#9): HeavyCadence multi-GPU /dev/shm posture audit & dcgm-exporter staleness guard.
+	c.evaluateMultiGPUShmPosture(ctx, d, now, gpuPods, &shmRep, &sc.Report, sc.Events)
+	c.evaluateDCGMExporterStaleness(
+		ctx, d, log, now, pods, nodeByName, nodeByIP, podByIP, promConfigured,
+		dcgmUpSamples, dcgmUpErr, dcgmStaleSamples, dcgmStaleErr,
+		&dcgmRep, &sc.Report, sc.Events,
+	)
+
 	zombieRep.Close(&c.zombieEmitted, gpuZombieWorkloadGauge.DeleteLabelValues)
+	shmRep.Close(&c.shmEmitted, gpuPodShmDefault64MiGauge.DeleteLabelValues)
+	dcgmRep.Close(&c.dcgmStaleEmitted, gpuDCGMExporterStaleGauge.DeleteLabelValues)
 	return sc.Report.Result(sc.Check.Emitted(), gpuStragglerNodeGauge.DeleteLabelValues,
 		"gpu fleet straggler issues: ", ", ")
 }

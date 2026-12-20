@@ -210,14 +210,15 @@ var (
 		"otelcol_exporter_send_failed_log_records_total":   true,
 	}
 	allowedCiliumMetrics = map[string]bool{
-		"cilium_drop_count_total":             true,
-		"cilium_clustermesh_remote_clusters":  true,
-		"cilium_bpf_map_ops_total":            true,
-		"cilium_endpoint_regeneration_total":  true,
-		"cilium_unreachable_health_endpoints": true,
-		"cilium_operator_ipam_used_ips":       true,
-		"cilium_operator_ipam_available_ips":  true,
-		"cilium_bpf_map_pressure":             true,
+		"cilium_drop_count_total":                              true,
+		"cilium_clustermesh_remote_clusters":                   true,
+		"cilium_bpf_map_ops_total":                             true,
+		"cilium_endpoint_regeneration_total":                   true,
+		"cilium_unreachable_health_endpoints":                  true,
+		"cilium_operator_ipam_used_ips":                        true,
+		"cilium_operator_ipam_available_ips":                   true,
+		"cilium_bpf_map_pressure":                              true,
+		"cilium_datapath_conntrack_gc_duration_seconds_bucket": true,
 	}
 	allowedKonnectivityMetrics = map[string]bool{
 		"konnectivity_network_proxy_agent_open_server_connections":    true,

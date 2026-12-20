@@ -27,10 +27,13 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/promfile"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
@@ -53,6 +56,19 @@ const (
 	// process_resident_memory_bytes (apiserver-rss-gauge) — kube-apiserver RSS
 	// growth/leak visibility without scraping the static pod.
 	apiserverRSSMetric = "node_host_agent_apiserver_rss_bytes"
+	// Wave 19 (#3): pre-OOM Go heap / GC cliff + etcd compacted revision
+	// observe-only series & thresholds. Observe-only: NEVER restarts
+	// kube-apiserver (restarting dumps the watch cache and worsens relist storms).
+	apiserverHeapPressureMetric = "node_host_agent_apiserver_heap_pressure_ratio"
+	apiserverGCCPUMetric        = "node_host_agent_apiserver_gc_cpu_ratio"
+	apiserverCompactedMetric    = "node_host_agent_apiserver_etcd_compacted_events"
+	apiserverHeapRatioWarn      = 0.85
+	apiserverGCCPURatioWarn     = 0.30
+	apiserverHeapGCConfirmTicks = 2
+	apiserverCompactedWindow    = 5 * time.Minute
+	apiserverCompactedPattern   = "required revision has been compacted"
+	logKeyApiserverHeapGC       = "apiserver-heap-gc-pressure"
+	logKeyApiserverCompacted    = "apiserver-etcd-compacted"
 	// logKeyAPFStarve keys the suspectLog dedupe budget for the
 	// reject-growth lines — no dedicated latch, same role as
 	// cdeps.LogKeyDeadFallbk.
@@ -94,6 +110,13 @@ var (
 	// apiserver's own RSS gauge (apiserver-rss-gauge).
 	apiserverRSSRe = regexp.MustCompile(
 		`(?m)^process_resident_memory_bytes(\{[^}]*\})?\s+([0-9.eE+-]+)`)
+	// Wave 19 (#3): Go runtime heap / GOMEMLIMIT / GC duration metrics.
+	apiserverHeapInuseRe = regexp.MustCompile(
+		`(?m)^go_memstats_heap_inuse_bytes(?:\{[^}]*\})?\s+([0-9.eE+-]+)`)
+	apiserverGoMemLimitRe = regexp.MustCompile(
+		`(?m)^go_gc_gomemlimit_bytes(?:\{[^}]*\})?\s+([0-9.eE+-]+)`)
+	apiserverGCDurSumRe = regexp.MustCompile(
+		`(?m)^go_gc_duration_seconds_sum(?:\{[^}]*\})?\s+([0-9.eE+-]+)`)
 )
 
 // apfLabel extracts one label value from a `{...}` label set — ""
@@ -166,6 +189,149 @@ func ParseApiserverRSS(body string) (rss float64, seen bool) {
 	return rss, seen
 }
 
+// ParseApiserverHeapGC extracts go_memstats_heap_inuse_bytes,
+// go_gc_gomemlimit_bytes, and go_gc_duration_seconds_sum from a
+// kube-apiserver /metrics scrape.
+func ParseApiserverHeapGC(body string) (heapInuse, goMemLimit, gcDurSum float64, hasHeap, hasLimit, hasGC bool) {
+	for _, m := range apiserverHeapInuseRe.FindAllStringSubmatch(body, -1) {
+		v, err := strconv.ParseFloat(m[1], 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			continue
+		}
+		if !hasHeap || v > heapInuse {
+			heapInuse = v
+		}
+		hasHeap = true
+	}
+	for _, m := range apiserverGoMemLimitRe.FindAllStringSubmatch(body, -1) {
+		v, err := strconv.ParseFloat(m[1], 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			continue
+		}
+		goMemLimit = v
+		hasLimit = true
+	}
+	for _, m := range apiserverGCDurSumRe.FindAllStringSubmatch(body, -1) {
+		v, err := strconv.ParseFloat(m[1], 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			continue
+		}
+		if !hasGC || v > gcDurSum {
+			gcDurSum = v
+		}
+		hasGC = true
+	}
+	return heapInuse, goMemLimit, gcDurSum, hasHeap, hasLimit, hasGC
+}
+
+// resolveApiserverMemLimitBytes returns the effective memory ceiling for
+// kube-apiserver heap-pressure ratio calculation: Go's GOMEMLIMIT when
+// explicitly configured (< MaxInt64/2, since Go's default unset limit is
+// math.MaxInt64), falling back to the controller cgroup's memory.max file.
+func (c *FreezeCheck) resolveApiserverMemLimitBytes(goMemLimit float64, hasLimit bool) float64 {
+	const unsetGoMemLimitThreshold = float64(math.MaxInt64 / 2)
+	if hasLimit && goMemLimit > 0 && goMemLimit < unsetGoMemLimitThreshold {
+		return goMemLimit
+	}
+	evPath := c.d.Cfg.OOMLoop.CGroupEventsFile
+	if evPath == "" {
+		return 0
+	}
+	maxPath := filepath.Join(filepath.Dir(evPath), "memory.max")
+	raw, err := os.ReadFile(maxPath) // #nosec G304 -- derived from configured cgroup path
+	if err != nil {
+		return 0
+	}
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "max" {
+		return 0
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
+}
+
+// observeApiserverHeapGC evaluates Wave 19 (#3) observe-only heap pressure,
+// GC CPU fraction, and etcd compacted-revision journal occurrences.
+// Strictly observe-only: never restarts kube-apiserver.
+func (c *FreezeCheck) observeApiserverHeapGC(ctx context.Context, body string) {
+	now := c.d.Cfg.Clock.Now()
+	heapInuse, goMemLimit, gcDurSum, hasHeap, hasLimit, hasGC := ParseApiserverHeapGC(body)
+
+	c.apiserverHeapRatioSeen = false
+	if hasHeap && heapInuse >= 0 {
+		if limit := c.resolveApiserverMemLimitBytes(goMemLimit, hasLimit); limit > 0 {
+			c.apiserverHeapRatio = heapInuse / limit
+			c.apiserverHeapRatioSeen = true
+			if c.d.ApiserverHeapPressureRatio != nil {
+				c.d.ApiserverHeapPressureRatio.Set(c.apiserverHeapRatio)
+			}
+		}
+	}
+	if !c.apiserverHeapRatioSeen && c.d.ApiserverHeapPressureRatio != nil {
+		c.d.ApiserverHeapPressureRatio.Set(-1)
+	}
+
+	c.apiserverGCRatioSeen = false
+	if hasGC && gcDurSum >= 0 {
+		if !c.apiserverPrevGCAt.IsZero() {
+			dt := now.Sub(c.apiserverPrevGCAt).Seconds()
+			if dt <= 0 || gcDurSum < c.apiserverPrevGCSum {
+				// Backward clock jump or apiserver restart reset: re-baseline cleanly.
+				c.apiserverHeapGCStreak = 0
+			} else {
+				c.apiserverGCRatio = (gcDurSum - c.apiserverPrevGCSum) / dt
+				c.apiserverGCRatioSeen = true
+				if c.d.ApiserverGCCPURatio != nil {
+					c.d.ApiserverGCCPURatio.Set(c.apiserverGCRatio)
+				}
+			}
+		}
+		c.apiserverPrevGCSum = gcDurSum
+		c.apiserverPrevGCAt = now
+	}
+	if !c.apiserverGCRatioSeen && c.d.ApiserverGCCPURatio != nil {
+		c.d.ApiserverGCCPURatio.Set(-1)
+	}
+
+	heapHot := c.apiserverHeapRatioSeen && c.apiserverHeapRatio >= apiserverHeapRatioWarn
+	gcHot := c.apiserverGCRatioSeen && c.apiserverGCRatio > apiserverGCCPURatioWarn
+	if heapHot || gcHot {
+		c.apiserverHeapGCStreak++
+		if c.apiserverHeapGCStreak >= apiserverHeapGCConfirmTicks {
+			c.d.State.SuspectLog(logKeyApiserverHeapGC, fmt.Sprintf(
+				"suspect: apiserver pre-OOM Go heap/GC cliff (observe-only, no restart) "+
+					"heap_ratio=%.3f gc_cpu_ratio=%.3f streak=%d",
+				c.apiserverHeapRatio, c.apiserverGCRatio, c.apiserverHeapGCStreak),
+				c.d.Cfg.SuspectLogCadence)
+		}
+	} else if c.apiserverHeapRatioSeen || c.apiserverGCRatioSeen {
+		c.apiserverHeapGCStreak = 0
+	}
+
+	// Scan local controller journal for etcd MVCC "required revision has been compacted"
+	// events in the last 5m (per-cycle cached, observe-only, no blindness double-count).
+	jOut, jErr := c.d.JournalTextGrepObserve(ctx, now.Add(-apiserverCompactedWindow), apiserverCompactedPattern)
+	if jErr == nil {
+		hits := float64(strings.Count(strings.ToLower(jOut), apiserverCompactedPattern))
+		c.apiserverCompactedHits = hits
+		c.apiserverCompactedSeen = true
+		if c.d.ApiserverEtcdCompactedEvents != nil {
+			c.d.ApiserverEtcdCompactedEvents.Set(hits)
+		}
+		if hits > 0 {
+			c.d.State.SuspectLog(logKeyApiserverCompacted, fmt.Sprintf(
+				"suspect: apiserver journal shows %.0f '%s' events in last %s (observe-only)",
+				hits, apiserverCompactedPattern, apiserverCompactedWindow),
+				c.d.Cfg.SuspectLogCadence)
+		}
+	} else {
+		c.apiserverCompactedSeen = false
+	}
+}
+
 // apfKeysSorted returns the map keys in a stable order — the
 // textfile content stays byte-stable between scrapes.
 func apfKeysSorted(m map[APFSeriesKey]float64) []APFSeriesKey {
@@ -224,6 +390,9 @@ var apfMetricPrefixes = [][]byte{
 	[]byte("apiserver_flowcontrol_current_inqueue_requests"),
 	[]byte("apiserver_terminated_watchers_total"),
 	[]byte("process_resident_memory_bytes"),
+	[]byte("go_memstats_heap_inuse_bytes"),
+	[]byte("go_gc_gomemlimit_bytes"),
+	[]byte("go_gc_duration_seconds_sum"),
 }
 
 // scanAPFMetrics streams the /metrics body through a 64 KiB
@@ -245,6 +414,15 @@ func (c *FreezeCheck) ProbeAPF(ctx context.Context) {
 	body, err := c.apfMetrics(ctx)
 	if err != nil {
 		c.apiserverRSSSeen = false // blind scrape drops the series
+		c.apiserverHeapRatioSeen = false
+		c.apiserverGCRatioSeen = false
+		c.apiserverCompactedSeen = false
+		if c.d.ApiserverHeapPressureRatio != nil {
+			c.d.ApiserverHeapPressureRatio.Set(-1)
+		}
+		if c.d.ApiserverGCCPURatio != nil {
+			c.d.ApiserverGCCPURatio.Set(-1)
+		}
 		c.EmitAPFMetrics(nil, nil, 0, false)
 		logger().Debug("controllerhygiene: apf metrics scrape failed",
 			"error", err)
@@ -254,6 +432,7 @@ func (c *FreezeCheck) ProbeAPF(ctx context.Context) {
 	tw, twOK := ParseTerminatedWatchers(body)
 	rss, rssOK := ParseApiserverRSS(body)
 	c.apiserverRSS, c.apiserverRSSSeen = rss, rssOK
+	c.observeApiserverHeapGC(ctx, body)
 	c.EmitAPFMetrics(rejected, inqueue, tw, twOK)
 
 	// Reject deltas vs the previous scrape — the APF counters are
@@ -355,6 +534,29 @@ func (c *FreezeCheck) EmitAPFMetrics(rejected, inqueue map[APFSeriesKey]float64,
 		p.Header(apiserverRSSMetric, rssHelp)
 	} else {
 		p.Gauge(apiserverRSSMetric, rssHelp, c.apiserverRSS)
+	}
+	// Wave 19 (#3): observe-only Go heap pressure ratio, GC CPU ratio, and
+	// etcd compacted-revision journal counter.
+	heapHelp := "Ratio of local kube-apiserver go_memstats_heap_inuse_bytes " +
+		"to GOMEMLIMIT or cgroup memory.max (observe-only)."
+	if !c.apiserverHeapRatioSeen {
+		p.Header(apiserverHeapPressureMetric, heapHelp)
+	} else {
+		p.Gauge(apiserverHeapPressureMetric, heapHelp, c.apiserverHeapRatio)
+	}
+	gcHelp := "Rate of local kube-apiserver go_gc_duration_seconds_sum " +
+		"per wall-clock second (observe-only)."
+	if !c.apiserverGCRatioSeen {
+		p.Header(apiserverGCCPUMetric, gcHelp)
+	} else {
+		p.Gauge(apiserverGCCPUMetric, gcHelp, c.apiserverGCRatio)
+	}
+	compactedHelp := "Count of 'required revision has been compacted' lines " +
+		"in the local controller unit journal over the last 5m (observe-only)."
+	if !c.apiserverCompactedSeen {
+		p.Header(apiserverCompactedMetric, compactedHelp)
+	} else {
+		p.Gauge(apiserverCompactedMetric, compactedHelp, c.apiserverCompactedHits)
 	}
 	c.d.WriteTextfileProm(APFPromFile, p.String())
 }

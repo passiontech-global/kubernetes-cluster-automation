@@ -70,6 +70,7 @@ func (c *nodeClaimGuardCheck) scanKarpenterNodePoolsAndThrash(
 	rep := &sc.Report
 	var poolRep probefw.SweepReport
 	var thrashRep probefw.SweepReport
+	var budgetRep probefw.SweepReport
 
 	pools, poolGVR, err := kube.ListFirstGVR(ctx, []schema.GroupVersionResource{
 		nodeClaimGVRNodePool,
@@ -79,19 +80,24 @@ func (c *nodeClaimGuardCheck) scanKarpenterNodePoolsAndThrash(
 		if kube.IsCRDAbsent(err) {
 			poolRep.Close(&c.emittedPoolSat, nodeClaimPoolSaturatedGauge.DeleteLabelValues)
 			thrashRep.Close(&c.emittedThrash, nodeClaimConsolidationThrashGauge.DeleteLabelValues)
+			budgetRep.Close(&c.emittedBudgetRisk, nodeClaimDisruptionBudgetRiskGauge.DeleteLabelValues)
 			return false
 		}
 		if apierrors.IsForbidden(err) {
 			poolRep.CarryLedgerTo(&c.emittedPoolSat, "nodepool list forbidden (403)", rep, nil)
 			thrashRep.CarryLedgerTo(&c.emittedThrash, "nodepool list forbidden (403)", rep, nil)
+			budgetRep.CarryLedgerTo(&c.emittedBudgetRisk, "nodepool list forbidden (403)", rep, nil)
 			poolRep.Close(&c.emittedPoolSat, nodeClaimPoolSaturatedGauge.DeleteLabelValues)
 			thrashRep.Close(&c.emittedThrash, nodeClaimConsolidationThrashGauge.DeleteLabelValues)
+			budgetRep.Close(&c.emittedBudgetRisk, nodeClaimDisruptionBudgetRiskGauge.DeleteLabelValues)
 			return false
 		}
 		poolRep.CarryLedgerTo(&c.emittedPoolSat, "nodepool list error", rep, nil)
 		thrashRep.CarryLedgerTo(&c.emittedThrash, "nodepool list error", rep, nil)
+		budgetRep.CarryLedgerTo(&c.emittedBudgetRisk, "nodepool list error", rep, nil)
 		poolRep.Close(&c.emittedPoolSat, nodeClaimPoolSaturatedGauge.DeleteLabelValues)
 		thrashRep.Close(&c.emittedThrash, nodeClaimConsolidationThrashGauge.DeleteLabelValues)
+		budgetRep.Close(&c.emittedBudgetRisk, nodeClaimDisruptionBudgetRiskGauge.DeleteLabelValues)
 		rep.InfraErr(fmt.Errorf("list karpenter nodepools: %w", err))
 		return false
 	}
@@ -109,6 +115,9 @@ func (c *nodeClaimGuardCheck) scanKarpenterNodePoolsAndThrash(
 
 	c.scanConsolidationThrash(ctx, sc, pools, claims, pods, podErr, &thrashRep)
 	thrashRep.Close(&c.emittedThrash, nodeClaimConsolidationThrashGauge.DeleteLabelValues)
+
+	c.scanKarpenterDisruptionBudgetsDue(ctx, sc, poolGVR, pools, &budgetRep)
+	budgetRep.Close(&c.emittedBudgetRisk, nodeClaimDisruptionBudgetRiskGauge.DeleteLabelValues)
 	return len(pools) > 0
 }
 

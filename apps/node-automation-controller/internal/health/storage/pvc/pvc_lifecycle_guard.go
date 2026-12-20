@@ -130,6 +130,11 @@ var (
 		Name: "node_automation_pvc_runtime_fsgroup_chown_stall_risk",
 		Help: "1 while a ContainerCreating Pod mounts a large (>=50GiB) or RWX PVC lacking fsGroupChangePolicy: OnRootMismatch >3m (observe-only).",
 	}, []string{"namespace", "pod"})
+
+	statefulPVReclaimDeleteGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_stateful_pv_reclaim_delete",
+		Help: "1 while a Bound PersistentVolume backing a StatefulSet or database PVC carries reclaimPolicy=Delete (honors passiontech.dev/reclaim-delete-exempt=\"true\").",
+	}, []string{"namespace", "pvc", "pv", "storageclass"})
 )
 
 func init() {
@@ -148,6 +153,7 @@ func init() {
 		csiSELinuxMountPostureRiskGauge,
 		pvcScaledDownSTSPostureGauge,
 		pvcRuntimeFSGroupStallPostureGauge,
+		statefulPVReclaimDeleteGauge,
 	)
 }
 
@@ -181,10 +187,12 @@ type pvcLifecycleGuardCheck struct {
 	zoneAffinityEmitted   state.GaugeLedger[string]
 	fsgroupPostureEmitted state.GaugeLedger[string]
 	csiSELinuxEmitted     state.GaugeLedger[string]
+	reclaimDeleteEmitted  state.GaugeLedger[string]
 
 	postureCadence        probefw.HeavyCadence
 	lastFSGroupPosture    []fsgroupPostureFinding
 	lastCSISELinuxPosture []string
+	lastReclaimDelete     []reclaimDeleteFinding
 
 	rwoHeals             state.CooldownSet
 	csiHeals             state.CooldownSet
@@ -227,7 +235,7 @@ func (c *pvcLifecycleGuardCheck) run(ctx context.Context, sc *probefw.SweepConte
 	c.orphanSTSHeals.PruneExpired(now, orphanSTSPVCCooldown)
 	c.g9EscalateCooldown.PruneExpired(now, pvcScaledDownSTSEscalateCool)
 
-	var pendingRep, fsgroupRep, runtimeFSGroupRep, pvRep, scDefaultRep, rwoRep, csiRep, orphanSTSRep, scaledDownSTSRep, populatorRep, capacityRep, zoneAffinityRep, fsgroupPostureRep, csiSELinuxRep probefw.SweepReport
+	var pendingRep, fsgroupRep, runtimeFSGroupRep, pvRep, scDefaultRep, rwoRep, csiRep, orphanSTSRep, scaledDownSTSRep, populatorRep, capacityRep, zoneAffinityRep, fsgroupPostureRep, csiSELinuxRep, reclaimDeleteRep probefw.SweepReport
 	summaryRep := &sc.Report
 
 	c.scanPVCsAndFSGroup(ctx, log, now, &pendingRep, &fsgroupRep, &runtimeFSGroupRep, summaryRep)
@@ -239,7 +247,7 @@ func (c *pvcLifecycleGuardCheck) run(ctx context.Context, sc *probefw.SweepConte
 	c.scanVolumePopulators(ctx, log, now, &populatorRep, summaryRep)
 	c.scanCSIStorageCapacities(ctx, log, now, &capacityRep, summaryRep)
 	c.scanPVZoneAffinityStranding(ctx, log, now, &zoneAffinityRep, summaryRep)
-	c.scanPostureAudit(ctx, log, now, &fsgroupPostureRep, &csiSELinuxRep, summaryRep)
+	c.scanPostureAudit(ctx, log, now, &fsgroupPostureRep, &csiSELinuxRep, &reclaimDeleteRep, summaryRep)
 
 	pendingRep.Close(&c.pendingEmitted, pvcPendingDeadlockGauge.DeleteLabelValues)
 	fsgroupRep.Close(&c.fsgroupEmitted, podFSGroupStallGauge.DeleteLabelValues)
@@ -255,5 +263,6 @@ func (c *pvcLifecycleGuardCheck) run(ctx context.Context, sc *probefw.SweepConte
 	zoneAffinityRep.Close(&c.zoneAffinityEmitted, pvZoneAffinityStrandedGauge.DeleteLabelValues)
 	fsgroupPostureRep.Close(&c.fsgroupPostureEmitted, pvcFSGroupPostureRiskGauge.DeleteLabelValues)
 	csiSELinuxRep.Close(&c.csiSELinuxEmitted, csiSELinuxMountPostureRiskGauge.DeleteLabelValues)
+	reclaimDeleteRep.Close(&c.reclaimDeleteEmitted, statefulPVReclaimDeleteGauge.DeleteLabelValues)
 	return sc.Finish()
 }

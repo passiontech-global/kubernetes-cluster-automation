@@ -47,10 +47,13 @@ type liveCertProber func(ctx context.Context, addr, serverName string) (*x509.Ce
 type liveDriftMetricKey struct{ namespace, service, secret string }
 
 type tlsSecretMeta struct {
-	name         string
-	serialHex    string
-	notAfter     time.Time
-	creationTime time.Time
+	name                string
+	serialHex           string
+	notBefore           time.Time
+	notAfter            time.Time
+	creationTime        time.Time
+	hasMustStaple       bool
+	issuerIsLetsEncrypt bool
 	// dnsName is kept for the probe's SNI (first SAN); dnsNames holds the
 	// full set so the port-serving Secret can be picked by SAN/CN match
 	// instead of "whichever Secret happens to be mounted first".

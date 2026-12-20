@@ -291,6 +291,19 @@ type FreezeCheck struct {
 	apiserverRSS     float64
 	apiserverRSSSeen bool
 
+	// Wave 19 (#3): observe-only kube-apiserver pre-OOM Go heap/GC cliff
+	// tracking. Never triggers restarts — restarting apiserver dumps the
+	// watch cache and amplifies relist storms.
+	apiserverHeapRatio     float64
+	apiserverHeapRatioSeen bool
+	apiserverGCRatio       float64
+	apiserverGCRatioSeen   bool
+	apiserverPrevGCSum     float64
+	apiserverPrevGCAt      time.Time
+	apiserverHeapGCStreak  int
+	apiserverCompactedHits float64
+	apiserverCompactedSeen bool
+
 	// konnBadCycles is the konnectivity-server unhealthy streak —
 	// cycles where the UDS was missing or the :8091 scrape returned
 	// ready_backend_connections==0 (konnectivity_heal.go). In-memory

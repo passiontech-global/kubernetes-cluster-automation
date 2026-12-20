@@ -27,13 +27,15 @@ const defaultProcScanInterval = 60 * time.Second
 
 // procScan is one pid's cheap per-process read set.
 type procScan struct {
-	state     byte   // stat state char after the last ')' — 0 when unread
-	comm      string // /proc/<pid>/comm, trimmed — "" when unread
-	cmdline   string // raw cmdline bytes, read only for comm "k0s" / "agent"
-	fds       int    // len(/proc/<pid>/fd) — -1 when the dir didn't list
-	cpuTicks  uint64 // utime + stime from /proc/<pid>/stat
-	startTime uint64 // starttime from /proc/<pid>/stat
-	cpuOK     bool   // true when cpuTicks and startTime parsed cleanly
+	state         byte   // stat state char after the last ')' — 0 when unread
+	comm          string // /proc/<pid>/comm, trimmed — "" when unread
+	cmdline       string // raw cmdline bytes, read only for comm "k0s" / "agent"
+	fds           int    // len(/proc/<pid>/fd) — -1 when the dir didn't list
+	cpuTicks      uint64 // utime + stime from /proc/<pid>/stat
+	startTime     uint64 // starttime from /proc/<pid>/stat
+	cpuOK         bool   // true when cpuTicks and startTime parsed cleanly
+	oomScoreAdj   int    // /proc/<pid>/oom_score_adj for watched daemons
+	oomScoreAdjOK bool   // true when oom_score_adj parsed cleanly
 }
 
 // procScanCache holds the last shared sweep. sweeping/done are the
@@ -169,6 +171,14 @@ func sweepProcs(procRoot string) map[string]procScan {
 			// need cmdline — non-D/Z/X gate keeps the sweep off mmap_lock.
 			if b, rerr := os.ReadFile(filepath.Join(dir, "cmdline")); rerr == nil {
 				ps.cmdline = string(b)
+			}
+		}
+		if matchOOMWatchedDaemon(ps) != "" {
+			if b, oerr := os.ReadFile(filepath.Join(dir, "oom_score_adj")); oerr == nil {
+				if v, perr := strconv.Atoi(string(bytes.TrimSpace(b))); perr == nil {
+					ps.oomScoreAdj = v
+					ps.oomScoreAdjOK = true
+				}
 			}
 		}
 		if !daemonFDComm(ps.comm) || matchDaemon(ps.comm, ps.cmdline) == "" {

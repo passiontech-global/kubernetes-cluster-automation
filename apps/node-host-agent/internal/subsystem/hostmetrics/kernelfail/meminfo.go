@@ -19,6 +19,10 @@ type meminfoSample struct {
 	hasSwapFree         bool
 	hardwareCorruptedKB uint64
 	hasHWCorrupted      bool
+	dirtyKB             uint64
+	hasDirty            bool
+	writebackKB         uint64
+	hasWriteback        bool
 	readErr             bool
 }
 
@@ -34,6 +38,10 @@ func fromProcfsMeminfo(m procfs.Meminfo) meminfoSample {
 		hasSwapFree:         m.HasSwapFree,
 		hardwareCorruptedKB: m.HardwareCorruptedKB,
 		hasHWCorrupted:      m.HasHWCorrupted,
+		dirtyKB:             m.DirtyKB,
+		hasDirty:            m.HasDirty,
+		writebackKB:         m.WritebackKB,
+		hasWriteback:        m.HasWriteback,
 	}
 }
 

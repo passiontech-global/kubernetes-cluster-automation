@@ -139,6 +139,18 @@ func (d *Deps) JournalTextGrep(ctx context.Context, since time.Time,
 	return out, nil
 }
 
+// JournalTextGrepObserve runs a per-cycle cached filtered journald read
+// for secondary observe-only signals without double-counting into the
+// journal-unreadable blindness streak (primary checks already track
+// journald readability once per cycle).
+func (d *Deps) JournalTextGrepObserve(ctx context.Context, since time.Time,
+	pattern string) (string, error) {
+	if d.Cfg.HostExecFn == nil {
+		return "", nil
+	}
+	return d.journalGrepRead(ctx, d.Cfg.JournalUnit, since, pattern)
+}
+
 // journalAnyRead is the unfiltered second probe used to classify an
 // empty unit-window read — `journalctl -n 1 --no-pager` with stderr
 // folded in. A quiet unit on a healthy journald must NOT count as

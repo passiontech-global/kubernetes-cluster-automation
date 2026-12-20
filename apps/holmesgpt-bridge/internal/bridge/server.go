@@ -249,6 +249,7 @@ func (b *Bridge) buildAlertmanagerNormalJob(fresh []map[string]any, omitted int,
 		Prompt:          buildAlertmanagerPromptWithOmitted(fresh, b.cfg.ClusterName, omitted),
 		Severity:        highestAlertSeverity(fresh),
 		FallbackSummary: buildAlertmanagerFallbackSummaryWithOmitted(fresh, omitted),
+		AlertNames:      names,
 		Priority:        prio,
 		DedupKeys:       reservedKeys,
 		ReservedAt:      reservedAt,
@@ -315,12 +316,17 @@ func (b *Bridge) prepareFluxJob(w http.ResponseWriter, raw []byte) (Job, []storm
 		prio = priorityHigh
 	}
 	sa := stormAlertFromFlux(payload, k, reservedAt, b.now())
+	var fluxAlertNames []string
+	if reason := strings.TrimSpace(strVal(payload["reason"])); reason != "" {
+		fluxAlertNames = []string{reason}
+	}
 	return Job{
 		Source:          "flux",
 		Title:           RedactSensitiveText(fmt.Sprintf("Flux %s/%s/%s", strOr(involved["kind"], "?"), strOr(involved["namespace"], "-"), strOr(involved["name"], "?"))),
 		Prompt:          BuildFluxPrompt(payload, b.cfg.ClusterName),
 		Severity:        strings.ToLower(strings.TrimSpace(strOr(payload["severity"], "error"))),
 		FallbackSummary: BuildFluxFallbackSummary(payload),
+		AlertNames:      fluxAlertNames,
 		Priority:        prio,
 		DedupKeys:       reservedKeys,
 		ReservedAt:      reservedAt,
@@ -368,12 +374,20 @@ func (b *Bridge) prepareSelfHealJob(w http.ResponseWriter, raw []byte) (Job, []s
 		prio = priorityHigh
 	}
 	sa := stormAlertFromSelfHeal(sh, k, reservedAt, b.now())
+	var shAlertNames []string
+	if gr := strings.TrimSpace(sh.GuardrailReason); gr != "" {
+		shAlertNames = append(shAlertNames, gr)
+	}
+	if sm := strings.TrimSpace(sh.SourceModule); sm != "" && sm != strings.TrimSpace(sh.GuardrailReason) {
+		shAlertNames = append(shAlertNames, sm)
+	}
 	return Job{
 		Source:          "selfheal",
 		Title:           BuildSelfHealTitle(sh),
 		Prompt:          BuildSelfHealPrompt(sh, b.cfg.ClusterName),
 		Severity:        normalizedSelfHealSeverity(sh.Severity),
 		FallbackSummary: BuildSelfHealFallbackSummary(sh),
+		AlertNames:      shAlertNames,
 		Priority:        prio,
 		DedupKeys:       reservedKeys,
 		ReservedAt:      reservedAt,
@@ -609,6 +623,9 @@ func runWithHandlerWrapper(ctx context.Context, cfg Config, wrapWebhook func(htt
 	}
 	if strings.TrimSpace(cfg.TelegramAPIBase) != "" && !isValidHTTPURL(cfg.TelegramAPIBase) {
 		return errors.New("holmesgpt-bridge invalid TELEGRAM_API_BASE: http/https scheme and host required")
+	}
+	if strings.TrimSpace(cfg.ClusterStateURL) != "" && !isValidHTTPURL(cfg.ClusterStateURL) {
+		return errors.New("holmesgpt-bridge invalid CLUSTER_STATE_URL: http/https scheme and host required")
 	}
 	if strings.TrimSpace(cfg.WebhookAuthToken) == "" && !cfg.AllowUnauthenticatedWebhooks {
 		if strings.TrimSpace(cfg.SelfHealWebhookAuthToken) == "" {

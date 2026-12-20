@@ -221,9 +221,9 @@ func (st *statefulQuorumState) run(ctx context.Context, sc *probefw.SweepContext
 			statuses = append(statuses, s...)
 		}
 
-		// Longhorn Volumes.
+		// Longhorn Volumes & instance-manager / rebuild saturation.
 		if hasCRD(k8smeta.GVRLonghornVolume) {
-			s, lerr := evalLonghornVolumeQuorum(ctx, sc.Deps, policyFilter)
+			s, lerr := evalLonghornVolumeQuorum(ctx, sc.Deps, pods, now, policyFilter)
 			if lerr != nil {
 				scanErrors = append(scanErrors, lerr)
 			}
@@ -969,6 +969,10 @@ func evalCephClusterQuorum(
 		return nil, err
 	}
 	var out []statefulClusterStatus
+	var promSatReasons map[string][]string
+	if len(items) > 0 {
+		promSatReasons = evalCephPromSaturation(ctx, d)
+	}
 	for i := range items {
 		cr := &items[i]
 		if cr.GetDeletionTimestamp() != nil {
@@ -1001,6 +1005,10 @@ func evalCephClusterQuorum(
 		if c, ok := k8smeta.ConditionOf(cr.Object, "Progressing"); ok && strings.EqualFold(c.Status, "True") {
 			reasons = append(reasons, "Progressing=True")
 		}
+		reasons = append(reasons, promSatReasons[ns+"/"+name]...)
+		if len(items) == 1 {
+			reasons = append(reasons, promSatReasons["*/*"]...)
+		}
 
 		out = append(out, statefulClusterStatus{
 			engine:    "rook-ceph",
@@ -1011,6 +1019,51 @@ func evalCephClusterQuorum(
 		})
 	}
 	return out, nil
+}
+
+func evalCephPromSaturation(ctx context.Context, d *probefw.Deps) map[string][]string {
+	sw := probefw.PromSweep(ctx, d, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{
+			{Name: "ceph_detail", Query: `ceph_health_detail{name=~"MON_CLOCK_SKEW|OSD_SLOW_OPS|PG_AUTOSCALER.*|BLUESTORE_.*"} > 0`, Optional: true},
+			{Name: "ceph_osd_flap", Query: `changes(ceph_osd_up[15m]) >= 3`, Optional: true},
+			{Name: "ceph_osd_latency", Query: `rate(ceph_osd_op_r_latency_sum[5m]) / clamp_min(rate(ceph_osd_op_r_latency_count[5m]), 1) > 0.1`, Optional: true},
+		},
+	})
+	if sw.Skipped() {
+		return nil
+	}
+	out := map[string][]string{}
+	add := func(ns, cluster, reason string) {
+		key := "*/*"
+		if ns != "" && cluster != "" {
+			key = ns + "/" + cluster
+		}
+		if !slices.Contains(out[key], reason) {
+			out[key] = append(out[key], reason)
+		}
+	}
+	if res := sw.At(0); res.Err == nil {
+		for _, s := range res.Samples {
+			if s.Value > 0 {
+				add(s.Namespace(), s.Label("ceph_cluster", "rook_cluster", "cluster"), "ceph_detail="+cmp.Or(s.Label("name"), "saturated"))
+			}
+		}
+	}
+	if res := sw.At(1); res.Err == nil {
+		for _, s := range res.Samples {
+			if s.Value >= 3 {
+				add(s.Namespace(), s.Label("ceph_cluster", "rook_cluster", "cluster"), "osd_flapping")
+			}
+		}
+	}
+	if res := sw.At(2); res.Err == nil {
+		for _, s := range res.Samples {
+			if s.Value > 0.1 {
+				add(s.Namespace(), s.Label("ceph_cluster", "rook_cluster", "cluster"), "osd_read_latency_high")
+			}
+		}
+	}
+	return out
 }
 
 func cephHasDegradedDetails(obj map[string]any) bool {
@@ -1027,7 +1080,13 @@ func cephHasDegradedDetails(obj map[string]any) bool {
 			strings.Contains(u, "PG_NOT_") ||
 			strings.HasPrefix(u, "OSD_DOWN") ||
 			strings.HasPrefix(u, "OSD_OUT") ||
+			strings.HasPrefix(u, "OSD_SLOW_OPS") ||
+			strings.HasPrefix(u, "OSD_NEARFULL") ||
+			strings.HasPrefix(u, "OSD_FULL") ||
 			strings.HasPrefix(u, "MON_DOWN") ||
+			u == "MON_CLOCK_SKEW" ||
+			strings.HasPrefix(u, "PG_AUTOSCALER") ||
+			strings.HasPrefix(u, "BLUESTORE_") ||
 			strings.HasPrefix(u, "MDS_") {
 			return true
 		}
@@ -1038,6 +1097,8 @@ func cephHasDegradedDetails(obj map[string]any) bool {
 func evalLonghornVolumeQuorum(
 	ctx context.Context,
 	d *probefw.Deps,
+	pods []corev1.Pod,
+	now time.Time,
 	include func(ns string, labels, annos map[string]string) bool,
 ) ([]statefulClusterStatus, error) {
 	items, err := listEngineCRs(ctx, d, k8smeta.GVRLonghornVolume)
@@ -1070,7 +1131,50 @@ func evalLonghornVolumeQuorum(
 			reason:    reason,
 		})
 	}
+	// Wave 19 #8: Longhorn instance-manager recent OOMKilled drain veto.
+	for i := range pods {
+		p := &pods[i]
+		if p.DeletionTimestamp != nil {
+			continue
+		}
+		if p.Namespace != "longhorn-system" && p.Labels["longhorn.io/component"] != "instance-manager" {
+			continue
+		}
+		if !strings.HasPrefix(p.Name, "instance-manager-") && p.Labels["longhorn.io/component"] != "instance-manager" {
+			continue
+		}
+		if !include(p.Namespace, p.Labels, p.Annotations) {
+			continue
+		}
+		if longhornPodRecentOOM(p, now, 30*time.Minute) {
+			out = append(out, statefulClusterStatus{
+				engine:    "longhorn",
+				namespace: p.Namespace,
+				cluster:   p.Name,
+				safe:      false,
+				reason:    "instance_manager_oom",
+			})
+		}
+	}
 	return out, nil
+}
+
+func longhornPodRecentOOM(p *corev1.Pod, now time.Time, window time.Duration) bool {
+	for _, cs := range p.Status.ContainerStatuses {
+		if cs.State.Terminated != nil && cs.State.Terminated.Reason == "OOMKilled" {
+			t := cs.State.Terminated.FinishedAt.Time
+			if t.IsZero() || now.Sub(t) <= window {
+				return true
+			}
+		}
+		if cs.LastTerminationState.Terminated != nil && cs.LastTerminationState.Terminated.Reason == "OOMKilled" {
+			t := cs.LastTerminationState.Terminated.FinishedAt.Time
+			if t.IsZero() || now.Sub(t) <= window {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func warnActiveAutopilotDuringDegradedQuorum(

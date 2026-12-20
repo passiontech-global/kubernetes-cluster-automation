@@ -33,11 +33,15 @@ func reconcileStragglerTaints(
 	stragglerReasons map[string]map[string]string,
 	liveThrottle map[string]bool,
 	dcgmQueryFailed bool,
+	taintEnabled bool,
+	vramZombieTaintEnabled bool,
 ) {
 	// Taint straggler nodes.
 	names := make([]string, 0, len(stragglerReasons))
-	for n := range stragglerReasons {
-		names = append(names, n)
+	for n, reasons := range stragglerReasons {
+		if gpuStragglerShouldTaintNode(reasons, taintEnabled, vramZombieTaintEnabled) {
+			names = append(names, n)
+		}
 	}
 	slices.Sort(names)
 
@@ -103,7 +107,7 @@ func reconcileStragglerTaints(
 		if n.DeletionTimestamp != nil || kube.IsControlPlane(n) {
 			continue
 		}
-		if len(stragglerReasons[n.Name]) > 0 {
+		if gpuStragglerShouldTaintNode(stragglerReasons[n.Name], taintEnabled, vramZombieTaintEnabled) {
 			continue
 		}
 		// Do not untaint while a throttle first-seen window is actively warming up.

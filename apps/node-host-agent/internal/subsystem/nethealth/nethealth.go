@@ -69,19 +69,20 @@ import (
 // nebula labels are owned by the nebula subpackage (the metric-name
 // contract lives next to the code emitting them).
 const (
-	checkDNSFB           = "dns-fallback"
-	checkCoreDNS         = "coredns-stub"
-	checkEgress          = "overlay-egress"
-	checkNebula          = nebula.CheckNebula
-	checkF2B             = "fail2ban"
-	checkClock           = "clock-sync"
-	checkCT              = "conntrack-guard"
-	checkNebTCP          = nebula.CheckNebTCP
-	checkNLDNoTrack      = "nodelocaldns-notrack"
-	checkCNIReclaim      = "cni-interface-reclaimed"
-	checkCNIPMTU         = "cni-pmtu-guard"
-	checkOrphanKubeProxy = "orphan-kube-proxy"
-	checkNetstackTuning  = "netstack-tuning"
+	checkDNSFB             = "dns-fallback"
+	checkCoreDNS           = "coredns-stub"
+	checkEgress            = "overlay-egress"
+	checkNebula            = nebula.CheckNebula
+	checkF2B               = "fail2ban"
+	checkClock             = "clock-sync"
+	checkCT                = "conntrack-guard"
+	checkNebTCP            = nebula.CheckNebTCP
+	checkNLDNoTrack        = "nodelocaldns-notrack"
+	checkCNIReclaim        = "cni-interface-reclaimed"
+	checkCNIPMTU           = "cni-pmtu-guard"
+	checkOrphanKubeProxy   = "orphan-kube-proxy"
+	checkNetstackTuning    = "netstack-tuning"
+	checkLBHealthCheckPort = "lb-healthcheck-port"
 )
 
 // NetHealth runs the network checks on one ticker.
@@ -148,6 +149,8 @@ type NetHealth struct {
 	cniPMTUBlackhole         prometheus.Gauge
 	orphanKubeProxyArtifacts *prometheus.GaugeVec // kind
 	orphanKPRCycles          int
+	lbHealthCheckPortSkew    *prometheus.GaugeVec // namespace, service
+	lbHealthCheck            *lbHealthCheckState
 
 	// groups is the ordered per-Cycle dispatch table — initChecks
 	// fills it; the order + the uptime-gated first group preserve
@@ -194,7 +197,11 @@ func New(cfg Config, reg prometheus.Registerer) (*NetHealth, error) {
 		Name: "node_host_agent_orphan_kube_proxy_artifacts",
 		Help: "1 when orphan kube-proxy artifacts (iptables|nftables|ipvs) persist alongside Cilium KPR=true and zero kube-proxy processes.",
 	}, []string{"kind"})
-	if err := subframe.RegisterAll(reg, n.cycles, n.actions, n.cniPMTUBlackhole, n.orphanKubeProxyArtifacts); err != nil {
+	n.lbHealthCheckPortSkew = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_host_agent_lb_healthcheck_port_skew",
+		Help: "1 when a LoadBalancer Service with externalTrafficPolicy=Local shows sustained skew (>=3 cycles) between local Ready endpoints and its healthCheckNodePort /healthz response (detect-only).",
+	}, []string{"namespace", "service"})
+	if err := subframe.RegisterAll(reg, n.cycles, n.actions, n.cniPMTUBlackhole, n.orphanKubeProxyArtifacts, n.lbHealthCheckPortSkew); err != nil {
 		return nil, fmt.Errorf("register nethealth metrics: %w", err)
 	}
 	n.neb = newNebulaDeps(n)
@@ -282,6 +289,11 @@ func (n *NetHealth) initChecks() {
 		{
 			Entries: []subframe.Entry{
 				{Name: checkNetstackTuning, Run: n.checkNetstackTuning},
+			},
+		},
+		{
+			Entries: []subframe.Entry{
+				{Name: checkLBHealthCheckPort, Run: n.checkLBHealthCheckPort},
 			},
 		},
 	}

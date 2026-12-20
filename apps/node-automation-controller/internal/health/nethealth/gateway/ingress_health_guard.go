@@ -18,6 +18,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/pem"
 	"fmt"
 	"slices"
@@ -50,21 +51,27 @@ const (
 	// live TLS serving certs drift from Secrets while reload is healthy.
 	EnvIngressTLSDriftHealEnabled = "NODE_AUTOMATION_INGRESS_TLS_DRIFT_HEAL_ENABLED"
 
-	ingressTLSCertExpiringWindow = 14 * 24 * time.Hour
-	ingressConfigReloadMinAge    = 5 * time.Minute
-	ingressEventCooldown         = 30 * time.Minute
-	ingressMaxEventsSweep        = 20
+	ingressTLSCertExpiringWindow    = 14 * 24 * time.Hour
+	ingressTLSCertMinExpiringWindow = 24 * time.Hour
+	ingressTLSCertLifetimeFraction  = 0.30
+	ingressConfigReloadMinAge       = 5 * time.Minute
+	ingressEventCooldown            = 30 * time.Minute
+	ingressMaxEventsSweep           = 20
 
 	ingressReasonTLSInvalid         = "tls_invalid"
+	ingressReasonOCSPPostureRisk    = "ocsp_posture_risk"
 	ingressReasonBackendUnhealthy   = "backend_unhealthy"
 	ingressReasonConfigReloadFailed = "config_reload_failed"
 
 	ingressEventTLSInvalid         = "IngressTLSInvalid"
+	ingressEventOCSPPostureRisk    = "IngressOCSPPostureRisk"
 	ingressEventBackendUnhealthy   = "IngressBackendUnhealthy"
 	ingressEventConfigReloadFailed = "IngressConfigReloadFailed"
 
 	ingressNginxReloadFailQuery = `nginx_ingress_controller_config_last_reload_successful == 0`
 )
+
+var ingressOIDTLSFeature = asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 1, 24}
 
 var (
 	ingressUnhealthyGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -260,8 +267,10 @@ func (p *ingressHealthGuardCheck) auditIngressTLS(
 	tlsKey := ns + "/" + name + "/" + ingressReasonTLSInvalid
 
 	var tlsIssues []string
+	var ocspIssues []string
 	var hadForbidden, hadTransientErr bool
 	var lastErr error
+	hasLetsEncryptCert := false
 
 	for _, tls := range ing.Spec.TLS {
 		secretName := strings.TrimSpace(tls.SecretName)
@@ -297,15 +306,47 @@ func (p *ingressHealthGuardCheck) auditIngressTLS(
 			tlsIssues = append(tlsIssues, fmt.Sprintf("TLS secret %s/%s invalid: %s", ns, secretName, verdict.detail))
 			continue
 		}
+		if ingressCertHasMustStaple(verdict.leafCert) {
+			ocspIssues = append(ocspIssues, fmt.Sprintf("TLS secret %s/%s carries X.509 must-staple (OID 1.3.6.1.5.5.7.1.24)", ns, secretName))
+		}
+		if ingressCertIssuedByLetsEncrypt(verdict.leafCert) {
+			hasLetsEncryptCert = true
+		}
 		if verdict.hasExpiry {
+			thresh := ingressTLSCertWarnThreshold(verdict.leafCert)
 			if !now.Before(verdict.notAfter) {
 				tlsIssues = append(tlsIssues, fmt.Sprintf("TLS secret %s/%s expired at %s",
 					ns, secretName, verdict.notAfter.UTC().Format(time.RFC3339)))
-			} else if verdict.notAfter.Sub(now) < ingressTLSCertExpiringWindow {
-				tlsIssues = append(tlsIssues, fmt.Sprintf("TLS secret %s/%s expires at %s (<14d)",
-					ns, secretName, verdict.notAfter.UTC().Format(time.RFC3339)))
+			} else if verdict.notAfter.Sub(now) < thresh {
+				tlsIssues = append(tlsIssues, fmt.Sprintf("TLS secret %s/%s expires at %s (<%s)",
+					ns, secretName, verdict.notAfter.UTC().Format(time.RFC3339), thresh.Truncate(time.Minute)))
 			}
 		}
+	}
+
+	if ingressHasOCSPAnnotation(ing) && (hasLetsEncryptCert || ingressTargetsACME(ing)) {
+		ocspIssues = append(ocspIssues, "Ingress enables ssl-stapling/ocsp annotations while targeting an ACME/Let's Encrypt issuer")
+	}
+	if len(ocspIssues) > 0 {
+		ocspKey := ns + "/" + name + "/" + ingressReasonOCSPPostureRisk
+		detail := strings.Join(ocspIssues, "; ")
+		rep.Emit(ingressUnhealthyGauge, ocspKey, []string{ns, name, ingressReasonOCSPPostureRisk},
+			fmt.Sprintf("%s/%s (%s: %s)", ns, name, ingressReasonOCSPPostureRisk, detail))
+		em.Emit(ctx, "ingress-ocsp/"+ns+"/"+name, k8sevents.WarningEvent{
+			Name:      k8sevents.TruncatedEventName("ingress-ocsp."+name, ocspKey, now),
+			Namespace: ns,
+			Regarding: corev1.ObjectReference{
+				APIVersion: "networking.k8s.io/v1",
+				Kind:       "Ingress",
+				Namespace:  ns,
+				Name:       name,
+				UID:        ing.UID,
+			},
+			Reason:            ingressEventOCSPPostureRisk,
+			Note:              fmt.Sprintf("Ingress %s/%s OCSP/must-staple posture risk: %s", ns, name, detail),
+			ReportingInstance: cmp.Or(p.Name, CheckNameIngressHealthGuard),
+			Now:               now,
+		})
 	}
 
 	if len(tlsIssues) > 0 {
@@ -651,4 +692,89 @@ func (p *ingressHealthGuardCheck) auditNginxConfigReload(
 		})
 	}
 	p.reloadSince.Prune(func(k string) bool { return liveReload[k] })
+}
+
+// ingressTLSCertWarnThreshold returns min(14d, max(24h, 0.30 * (NotAfter - NotBefore)))
+// when leaf carries valid validity bounds, falling back to 14d otherwise.
+func ingressTLSCertWarnThreshold(leaf *x509.Certificate) time.Duration {
+	if leaf == nil || leaf.NotBefore.IsZero() || !leaf.NotAfter.After(leaf.NotBefore) {
+		return ingressTLSCertExpiringWindow
+	}
+	lifetime := leaf.NotAfter.Sub(leaf.NotBefore)
+	thresh := time.Duration(float64(lifetime) * ingressTLSCertLifetimeFraction)
+	if thresh < ingressTLSCertMinExpiringWindow {
+		return ingressTLSCertMinExpiringWindow
+	}
+	if thresh > ingressTLSCertExpiringWindow {
+		return ingressTLSCertExpiringWindow
+	}
+	return thresh
+}
+
+func ingressCertHasMustStaple(leaf *x509.Certificate) bool {
+	if leaf == nil {
+		return false
+	}
+	for _, ext := range leaf.Extensions {
+		if !ext.Id.Equal(ingressOIDTLSFeature) {
+			continue
+		}
+		var features []int
+		if _, err := asn1.Unmarshal(ext.Value, &features); err != nil {
+			return true
+		}
+		for _, f := range features {
+			if f == 5 || f == 17 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func ingressCertIssuedByLetsEncrypt(leaf *x509.Certificate) bool {
+	if leaf == nil {
+		return false
+	}
+	if strings.Contains(strings.ToLower(leaf.Issuer.CommonName), "let's encrypt") {
+		return true
+	}
+	for _, org := range leaf.Issuer.Organization {
+		if strings.Contains(strings.ToLower(org), "let's encrypt") {
+			return true
+		}
+	}
+	return false
+}
+
+func ingressHasOCSPAnnotation(ing *networkingv1.Ingress) bool {
+	for k, v := range ing.Annotations {
+		lk := strings.ToLower(k)
+		lv := strings.ToLower(strings.TrimSpace(v))
+		if strings.Contains(lk, "ssl-stapling") || strings.Contains(lk, "ocsp") {
+			switch lv {
+			case "", "false", "0", "off", "no", "disabled":
+			default:
+				return true
+			}
+		}
+		if strings.Contains(lk, "snippet") &&
+			(strings.Contains(lv, "ssl_stapling on") || strings.Contains(lv, "ssl_stapling_verify on")) {
+			return true
+		}
+	}
+	return false
+}
+
+func ingressTargetsACME(ing *networkingv1.Ingress) bool {
+	if strings.EqualFold(strings.TrimSpace(ing.Annotations["kubernetes.io/tls-acme"]), "true") {
+		return true
+	}
+	for _, k := range []string{"cert-manager.io/cluster-issuer", "cert-manager.io/issuer"} {
+		l := strings.ToLower(strings.TrimSpace(ing.Annotations[k]))
+		if strings.Contains(l, "letsencrypt") || strings.Contains(l, "lets-encrypt") || strings.Contains(l, "acme") {
+			return true
+		}
+	}
+	return false
 }

@@ -55,11 +55,18 @@ type argoCDAppStuckCheck struct {
 	// Run (ownerSeen's shape in api-object-sprawl-report-gc).
 	// repoServerOOMHealEnabled gates default-ON rolling bounce of argocd-repo-server
 	// pods on ephemeral-storage eviction / /tmp fill alongside stuck ArgoCD apps.
-	repoServerOOMHealEnabled bool
-	ephemeralCooldown        state.CooldownSet
-	ephemeralEmitted         state.GaugeLedger[string]
-	ephemeralEventCooldown   state.CooldownSet
-	downscaledSeen           map[string]bool
+	repoServerOOMHealEnabled  bool
+	ephemeralCooldown         state.CooldownSet
+	ephemeralEmitted          state.GaugeLedger[string]
+	ephemeralEventCooldown    state.CooldownSet
+	webhookCadence            probefw.HeavyCadence
+	lastWebhookFindings       []argoWebhookFinding
+	webhookEmitted            state.GaugeLedger[string]
+	webhookEventCooldown      state.CooldownSet
+	controlPlaneEmitted       state.GaugeLedger[string]
+	controlPlaneEventCooldown state.CooldownSet
+	argoRestartHistory        map[string][]argoRestartPoint
+	downscaledSeen            map[string]bool
 }
 
 // NewArgoCDAppStuckCheck builds the argocd-app-stuck check — its state is the
@@ -292,13 +299,17 @@ func (p *argoCDAppStuckCheck) run(ctx context.Context, sc *probefw.SweepContext)
 	}
 
 	ephemWhy := p.reconcileArgoCDRepoServerEphemeral(ctx, log, now, apps, comparisonErrors > 0 || rep.Flagged() > 0)
+	cpWhy := p.auditArgoCDControlPlaneAndWebhook(ctx, log, now)
 	res := rep.Verdict("argocd applications stuck: ", ", ")
-	if ephemWhy != "" {
+	for _, extra := range []string{ephemWhy, cpWhy} {
+		if extra == "" {
+			continue
+		}
 		res.Pass = false
 		if res.Why == "" {
-			res.Why = ephemWhy
+			res.Why = extra
 		} else {
-			res.Why = res.Why + "; " + ephemWhy
+			res.Why = res.Why + "; " + extra
 		}
 	}
 	return res

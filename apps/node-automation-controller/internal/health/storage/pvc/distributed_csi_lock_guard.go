@@ -81,22 +81,30 @@ var (
 
 	distCSICephClusterDegradedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "node_automation_ceph_cluster_degraded",
-		Help: "1 while a Rook-Ceph CephCluster reports HEALTH_ERR, sustained HEALTH_WARN >=15m, inactive PGs, OSD utilization >85%, or hung CephFS MDS clients.",
+		Help: "1 while a Rook-Ceph CephCluster reports HEALTH_ERR, sustained HEALTH_WARN >=15m, inactive PGs, OSD utilization >85%, hung CephFS MDS clients, MON clock skew, slow ops, OSD flapping, PG autoscaler oscillation, or high OSD read latency.",
 	}, []string{"namespace", "cluster", "reason"})
+
+	distCSILonghornSaturationGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_longhorn_saturation",
+		Help: "1 while Longhorn exhibits instance-manager OOM/memory pressure, concurrent replica rebuild saturation, or engine image skew (strictly observe-only).",
+	}, []string{"namespace", "target", "reason"})
 )
 
 func init() {
 	ctrlmetrics.Registry.MustRegister(
 		distCSILockWedgedGauge,
-		distCSICephClusterDegradedGauge)
+		distCSICephClusterDegradedGauge,
+		distCSILonghornSaturationGauge)
 }
 
 type distCSILockGuardCheck struct {
 	*probefw.Deps
 
-	healEnabled bool
-	firstSeen   state.FirstSeenLedger
-	emittedCeph state.GaugeLedger[string]
+	healEnabled      bool
+	firstSeen        state.FirstSeenLedger
+	emittedCeph      state.GaugeLedger[string]
+	emittedLonghorn  state.GaugeLedger[string]
+	cephPGAutoStreak map[string]int
 }
 
 func loadDistCSIHealEnabled() bool {
@@ -172,6 +180,7 @@ func (c *distCSILockGuardCheck) run(ctx context.Context, sc *probefw.SweepContex
 		bounceCandidates = c.scanCephRBDLocks(ctx, sc, pods, events, nodeByName, vas, pvcs, liveFirstSeen)
 	}
 	lhScanFailed := c.scanLonghornVolumes(ctx, sc, nodeByName, liveFirstSeen)
+	c.scanLonghornSaturation(ctx, sc, pods)
 	cephScanFailed := c.scanCephClusterHealth(ctx, sc, pods, liveFirstSeen)
 
 	c.firstSeen.Prune(func(k string) bool {

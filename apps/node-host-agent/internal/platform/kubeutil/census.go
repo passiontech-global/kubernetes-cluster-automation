@@ -72,11 +72,23 @@ type CensusNode struct {
 	IsMIG          bool
 }
 
-// CensusEndpoint retains only the EndpointSlice endpoint addresses and readiness.
+// CensusEndpoint retains only the EndpointSlice endpoint addresses, node name,
+// and readiness.
 type CensusEndpoint struct {
 	Addresses []string
+	NodeName  string
 	Serving   *bool
 	Ready     *bool
+}
+
+// CensusService retains only the Service fields needed for local LoadBalancer
+// healthCheckNodePort skew detection (Wave 19 #10).
+type CensusService struct {
+	Namespace             string
+	Name                  string
+	Type                  corev1.ServiceType
+	ExternalTrafficPolicy corev1.ServiceExternalTrafficPolicy
+	HealthCheckNodePort   int32
 }
 
 // CensusEndpointSlice retains only the EndpointSlice ports and projected endpoints.
@@ -251,8 +263,13 @@ func projectEndpointSlice(sl *discoveryv1.EndpointSlice) (string, CensusEndpoint
 	}
 	eps := make([]CensusEndpoint, len(sl.Endpoints))
 	for i, ep := range sl.Endpoints {
+		nodeName := ""
+		if ep.NodeName != nil {
+			nodeName = *ep.NodeName
+		}
 		eps[i] = CensusEndpoint{
 			Addresses: slices.Clone(ep.Addresses),
+			NodeName:  nodeName,
 			Serving:   cloneBoolPtr(ep.Conditions.Serving),
 			Ready:     cloneBoolPtr(ep.Conditions.Ready),
 		}
@@ -270,6 +287,23 @@ func projectEndpointSlice(sl *discoveryv1.EndpointSlice) (string, CensusEndpoint
 // for callers falling back to direct list queries when Census is nil.
 func ProjectEndpointSlice(sl *discoveryv1.EndpointSlice) CensusEndpointSlice {
 	_, projected := projectEndpointSlice(sl)
+	return projected
+}
+
+func projectService(svc *corev1.Service) (string, CensusService) {
+	return svc.Namespace + "/" + svc.Name, CensusService{
+		Namespace:             svc.Namespace,
+		Name:                  svc.Name,
+		Type:                  svc.Spec.Type,
+		ExternalTrafficPolicy: svc.Spec.ExternalTrafficPolicy,
+		HealthCheckNodePort:   svc.Spec.HealthCheckNodePort,
+	}
+}
+
+// ProjectService projects a Kubernetes Service into CensusService for callers
+// falling back to direct list queries when Census is nil.
+func ProjectService(svc *corev1.Service) CensusService {
+	_, projected := projectService(svc)
 	return projected
 }
 
@@ -363,8 +397,13 @@ func (s *censusStore[T]) isForbiddenBackedOff() (time.Duration, bool) {
 }
 
 func (s *censusStore[T]) snapshot(ctx context.Context, started bool) ([]T, bool) {
+	items, ok, _ := s.snapshotWithStatus(ctx, started)
+	return items, ok
+}
+
+func (s *censusStore[T]) snapshotWithStatus(ctx context.Context, started bool) ([]T, bool, bool) {
 	if !started {
-		return nil, false
+		return nil, false, false
 	}
 	select {
 	case <-s.settled:
@@ -381,23 +420,25 @@ func (s *censusStore[T]) snapshot(ctx context.Context, started bool) ([]T, bool)
 	}
 	now := s.now()
 	s.mu.RLock()
-	if !s.synced || !s.healthy || (!s.forbiddenUntil.IsZero() && now.Before(s.forbiddenUntil) && s.forbiddenUntil.Sub(now) <= censusForbiddenBackoff) {
+	forbidden := !s.forbiddenUntil.IsZero() && now.Before(s.forbiddenUntil) && s.forbiddenUntil.Sub(now) <= censusForbiddenBackoff
+	if !s.synced || !s.healthy || forbidden {
 		s.mu.RUnlock()
-		return nil, false
+		return nil, false, forbidden
 	}
 	if cached := s.cached; cached != nil {
 		s.mu.RUnlock()
-		return cached, true
+		return cached, true, false
 	}
 	s.mu.RUnlock()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.synced || !s.healthy || (!s.forbiddenUntil.IsZero() && now.Before(s.forbiddenUntil) && s.forbiddenUntil.Sub(now) <= censusForbiddenBackoff) {
-		return nil, false
+	forbidden = !s.forbiddenUntil.IsZero() && now.Before(s.forbiddenUntil) && s.forbiddenUntil.Sub(now) <= censusForbiddenBackoff
+	if !s.synced || !s.healthy || forbidden {
+		return nil, false, forbidden
 	}
 	if s.cached != nil {
-		return s.cached, true
+		return s.cached, true, false
 	}
 	snap := make([]T, 0, len(s.items))
 	for _, v := range s.items {
@@ -407,7 +448,7 @@ func (s *censusStore[T]) snapshot(ctx context.Context, started bool) ([]T, bool)
 	// shared backing array.
 	snap = snap[:len(snap):len(snap)]
 	s.cached = snap
-	return snap, true
+	return snap, true, false
 }
 
 // ClusterCensus maintains shared, minimal-projection reflector stores for
@@ -421,13 +462,15 @@ type ClusterCensus struct {
 	ctxMu     sync.Mutex
 	daemonCtx context.Context
 
-	podsOnce   sync.Once
-	nodesOnce  sync.Once
-	slicesOnce sync.Once
+	podsOnce     sync.Once
+	nodesOnce    sync.Once
+	slicesOnce   sync.Once
+	servicesOnce sync.Once
 
-	pods   *censusStore[CensusPod]
-	nodes  *censusStore[CensusNode]
-	slices *censusStore[CensusEndpointSlice]
+	pods     *censusStore[CensusPod]
+	nodes    *censusStore[CensusNode]
+	slices   *censusStore[CensusEndpointSlice]
+	services *censusStore[CensusService]
 
 	pressure *APIPressureTracker
 }
@@ -456,11 +499,12 @@ func NewClusterCensus(cs kubernetes.Interface, now func() time.Time) *ClusterCen
 		now = time.Now
 	}
 	return &ClusterCensus{
-		cs:     cs,
-		now:    now,
-		pods:   newCensusStore[CensusPod](now),
-		nodes:  newCensusStore[CensusNode](now),
-		slices: newCensusStore[CensusEndpointSlice](now),
+		cs:       cs,
+		now:      now,
+		pods:     newCensusStore[CensusPod](now),
+		nodes:    newCensusStore[CensusNode](now),
+		slices:   newCensusStore[CensusEndpointSlice](now),
+		services: newCensusStore[CensusService](now),
 	}
 }
 
@@ -552,6 +596,27 @@ func (c *ClusterCensus) ensureSlicesStarted() {
 	})
 }
 
+func (c *ClusterCensus) ensureServicesStarted() {
+	c.servicesOnce.Do(func() {
+		dctx := c.runCtx()
+		go runReflectorPressureWith(dctx, c.services, c.listServices,
+			func(ctx context.Context, rv string) (watch.Interface, error) {
+				return c.cs.CoreV1().Services("").Watch(ctx, metav1.ListOptions{
+					ResourceVersion:     rv,
+					AllowWatchBookmarks: true,
+				})
+			},
+			func(obj runtime.Object) (string, CensusService, bool) {
+				svc, ok := obj.(*corev1.Service)
+				if !ok || svc == nil {
+					return "", CensusService{}, false
+				}
+				k, v := projectService(svc)
+				return k, v, true
+			}, sleepCtx, c.now, c.pressureTracker())
+	})
+}
+
 func (c *ClusterCensus) listPods(ctx context.Context) (map[string]CensusPod, string, error) {
 	opts := metav1.ListOptions{ResourceVersion: "0", Limit: censusListPageLimit}
 	out := make(map[string]CensusPod)
@@ -610,6 +675,29 @@ func (c *ClusterCensus) listSlices(ctx context.Context) (map[string]CensusEndpoi
 		rv = page.ResourceVersion
 		for i := range page.Items {
 			k, v := projectEndpointSlice(&page.Items[i])
+			out[k] = v
+		}
+		if page.Continue == "" {
+			break
+		}
+		opts.Continue = page.Continue
+		opts.ResourceVersion = ""
+	}
+	return out, rv, nil
+}
+
+func (c *ClusterCensus) listServices(ctx context.Context) (map[string]CensusService, string, error) {
+	opts := metav1.ListOptions{ResourceVersion: "0", Limit: censusListPageLimit}
+	out := make(map[string]CensusService)
+	var rv string
+	for {
+		page, err := c.cs.CoreV1().Services("").List(ctx, opts)
+		if err != nil {
+			return nil, "", err
+		}
+		rv = page.ResourceVersion
+		for i := range page.Items {
+			k, v := projectService(&page.Items[i])
 			out[k] = v
 		}
 		if page.Continue == "" {
@@ -868,4 +956,34 @@ func (c *ClusterCensus) EndpointSlices(ctx context.Context) ([]CensusEndpointSli
 	}
 	c.ensureSlicesStarted()
 	return c.slices.snapshot(ctx, true)
+}
+
+// EndpointSlicesWithStatus returns projected EndpointSlices plus a forbidden
+// flag when RBAC denies listing/watching EndpointSlices.
+func (c *ClusterCensus) EndpointSlicesWithStatus(ctx context.Context) ([]CensusEndpointSlice, bool, bool) {
+	if c == nil || !c.started.Load() {
+		return nil, false, false
+	}
+	c.ensureSlicesStarted()
+	return c.slices.snapshotWithStatus(ctx, true)
+}
+
+// Services returns an immutable copy-on-write snapshot of projected Services
+// and true when synced and healthy. Reflector starts lazily on first call.
+func (c *ClusterCensus) Services(ctx context.Context) ([]CensusService, bool) {
+	if c == nil || !c.started.Load() {
+		return nil, false
+	}
+	c.ensureServicesStarted()
+	return c.services.snapshot(ctx, true)
+}
+
+// ServicesWithStatus returns projected Services plus a forbidden flag when
+// RBAC denies listing/watching Services.
+func (c *ClusterCensus) ServicesWithStatus(ctx context.Context) ([]CensusService, bool, bool) {
+	if c == nil || !c.started.Load() {
+		return nil, false, false
+	}
+	c.ensureServicesStarted()
+	return c.services.snapshotWithStatus(ctx, true)
 }

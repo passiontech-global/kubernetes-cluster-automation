@@ -60,6 +60,7 @@ type AgentSpec struct {
 	ShortDesc       string
 	LongDesc        string
 	VendorURL       string
+	PlugOptional    bool
 	Params          []ParamSpec
 	Connect         func(ctx context.Context, opts map[string]string) (Session, error)
 	ValidateOptions func(opts map[string]string) error
@@ -425,7 +426,7 @@ func Validate(spec AgentSpec, opts Options) error {
 	}
 	switch opts.Action {
 	case "on", "off", "reboot", "status":
-		if opts.Plug == "" {
+		if opts.Plug == "" && !spec.PlugOptional {
 			return errors.New("missing required parameter --plug")
 		}
 	}

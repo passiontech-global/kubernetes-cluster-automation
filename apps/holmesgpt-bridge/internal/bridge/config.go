@@ -32,6 +32,8 @@ type Config struct {
 	TelegramAPIBase              string
 	HolmesURL                    string
 	HolmesTimeout                time.Duration
+	RunbookPath                  string
+	ClusterStateURL              string
 	DedupTTL                     time.Duration
 	QueueMaxSize                 int
 	MinInvestigationInterval     time.Duration
@@ -78,6 +80,8 @@ func ConfigFromEnv() Config {
 	botToken := strings.TrimSpace(envx.String("TELEGRAM_BOT_TOKEN", ""))
 	tgBase := strings.TrimRight(envx.String("TELEGRAM_API_BASE", "https://api.telegram.org"), "/")
 	holmesURL := strings.TrimSpace(envx.String("HOLMES_URL", "http://holmesgpt-holmes.holmesgpt.svc.cluster.local/api/chat"))
+	runbookPath := strings.TrimSpace(envx.String("HOLMES_RUNBOOK_PATH", "/etc/holmes/runbook/runbook.md"))
+	clusterStateURL := strings.TrimSpace(envx.String("CLUSTER_STATE_URL", ""))
 
 	holmesTimeoutSec := max(5, envx.Int("HOLMES_TIMEOUT_SEC", 90))
 	dedupTTLSec := max(0, envx.Int("DEDUP_TTL_SEC", 1800))
@@ -123,6 +127,8 @@ func ConfigFromEnv() Config {
 		TelegramAPIBase:              tgBase,
 		HolmesURL:                    holmesURL,
 		HolmesTimeout:                time.Duration(holmesTimeoutSec) * time.Second,
+		RunbookPath:                  runbookPath,
+		ClusterStateURL:              clusterStateURL,
 		DedupTTL:                     time.Duration(dedupTTLSec) * time.Second,
 		QueueMaxSize:                 queueSize,
 		MinInvestigationInterval:     parseFloatSec(envx.String("MIN_INVESTIGATION_INTERVAL_SEC", ""), 0, 0),

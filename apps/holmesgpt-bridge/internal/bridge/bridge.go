@@ -13,19 +13,24 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/holmesgpt-bridge/internal/runbook"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 const (
-	defaultShutdownDrainBudget     = 3 * time.Second
-	defaultSelfHealFastPathTimeout = 10 * time.Second
-	defaultFastPathDrainBudget     = defaultSelfHealFastPathTimeout
-	defaultTelegramDeliveryGrace   = 5 * time.Second
-	defaultFastPathMaxConcurrency  = 8
-	defaultFastPathQueueSize       = 32
-	minViableHolmesDrainBudget     = 5 * time.Second
+	defaultShutdownDrainBudget           = 3 * time.Second
+	defaultSelfHealFastPathTimeout       = 10 * time.Second
+	defaultFastPathDrainBudget           = defaultSelfHealFastPathTimeout
+	defaultTelegramDeliveryGrace         = 5 * time.Second
+	defaultFastPathMaxConcurrency        = 8
+	defaultFastPathQueueSize             = 32
+	minViableHolmesDrainBudget           = 5 * time.Second
+	defaultOfflineRunbookTimeout         = 500 * time.Millisecond
+	offlineRunbookMaxChars               = 1200
+	clusterStateTimeout                  = 1500 * time.Millisecond
+	clusterStateMaxBytes           int64 = 4 << 10
 )
 
 // fastPathItem pairs a critical self-heal escalation with its dedup
@@ -44,6 +49,7 @@ type Job struct {
 	Prompt          string
 	Severity        string
 	FallbackSummary string
+	AlertNames      []string
 	StormDigest     string
 	StormTrigger    string
 	Priority        int
@@ -62,10 +68,13 @@ func (e *RateLimitError) Error() string { return e.Msg }
 
 // Bridge owns the webhook queue, dedup cache, rate limits, and Prometheus metrics.
 type Bridge struct {
-	cfg      Config
-	client   *http.Client
-	tgClient *http.Client
-	now      timex.Clock
+	cfg                   Config
+	client                *http.Client
+	tgClient              *http.Client
+	stateClient           *http.Client
+	runbookLookupFn       func(runbookPath, alertName string) (string, error)
+	offlineRunbookTimeout time.Duration
+	now                   timex.Clock
 
 	mu               sync.Mutex
 	webhooksReceived map[[2]string]int64
@@ -151,16 +160,23 @@ func New(cfg Config, client *http.Client) *Bridge {
 	}
 	holmesClient := httpx.EnsureSameOriginClient(baseClient, parseBaseURL(cfg.HolmesURL), timeout, 8)
 	tgClient := httpx.EnsureSameOriginClient(baseClient, parseBaseURL(cfg.TelegramAPIBase), timeout, 8)
+	var stateClient *http.Client
+	if stateBase := parseBaseURL(cfg.ClusterStateURL); stateBase != nil {
+		stateClient = httpx.EnsureSameOriginClient(baseClient, stateBase, clusterStateTimeout, 2)
+	}
 	b := &Bridge{
-		cfg:                 cfg,
-		client:              holmesClient,
-		tgClient:            tgClient,
-		now:                 timex.SystemClock,
-		webhooksReceived:    map[[2]string]int64{},
-		investigations:      map[[2]string]int64{},
-		queue:               newPriorityQueue(cfg.QueueMaxSize),
-		shutdownDrainBudget: defaultShutdownDrainBudget,
-		fastPathDrainBudget: defaultFastPathDrainBudget,
+		cfg:                   cfg,
+		client:                holmesClient,
+		tgClient:              tgClient,
+		stateClient:           stateClient,
+		runbookLookupFn:       runbook.LookupAlert,
+		offlineRunbookTimeout: defaultOfflineRunbookTimeout,
+		now:                   timex.SystemClock,
+		webhooksReceived:      map[[2]string]int64{},
+		investigations:        map[[2]string]int64{},
+		queue:                 newPriorityQueue(cfg.QueueMaxSize),
+		shutdownDrainBudget:   defaultShutdownDrainBudget,
+		fastPathDrainBudget:   defaultFastPathDrainBudget,
 	}
 	b.dedup.configure(cfg.DedupTTL, defaultMaxDedupEntries)
 	b.fastPathDedup.configure(cfg.DedupTTL, defaultMaxDedupEntries)
@@ -221,6 +237,9 @@ func (b *Bridge) closeIdleConnections() {
 	}
 	if b.tgClient != nil && b.tgClient != b.client {
 		b.tgClient.CloseIdleConnections()
+	}
+	if b.stateClient != nil && b.stateClient != b.client && b.stateClient != b.tgClient {
+		b.stateClient.CloseIdleConnections()
 	}
 }
 

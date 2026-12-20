@@ -63,12 +63,18 @@ const (
 	vipBGPComponentKubeVIP = "kube-vip"
 	vipBGPComponentMetalLB = "metallb-speaker"
 
-	vipBGPReasonLeaseUnhealthy = "lease_holder_unhealthy"
-	vipBGPReasonPodUnready     = "pod_unready"
-	vipBGPReasonBGPDown        = "bgp_session_down"
-	vipBGPReasonK8sErr         = "k8s_client_update_errors"
+	vipBGPReasonLeaseUnhealthy  = "lease_holder_unhealthy"
+	vipBGPReasonPodUnready      = "pod_unready"
+	vipBGPReasonBGPDown         = "bgp_session_down"
+	vipBGPReasonK8sErr          = "k8s_client_update_errors"
+	vipBGPReasonBFDDown         = "bfd_session_down"
+	vipBGPReasonBFDBGPAsymmetry = "bfd_bgp_asymmetry"
+
+	vipBGPBFDHealEnv = "NODE_AUTOMATION_VIP_BFD_HEAL_ENABLED"
 
 	vipBGPQueryBGPDown = `metallb_bgp_session_up == 0`
+	vipBGPQueryBGPUp   = `metallb_bgp_session_up == 1`
+	vipBGPQueryBFDDown = `metallb_bfd_session_up == 0`
 	vipBGPQueryK8sErr  = `increase(metallb_k8s_client_update_errors_total[10m]) > 0`
 
 	vipBGPMinWedgeStreak = 2
@@ -91,18 +97,21 @@ func init() {
 type vipBGPSpeakerGuardCheck struct {
 	*probefw.Deps
 
-	healEnabled   bool
-	wedgeStreaks  state.StreakLedger
-	eventCooldown state.CooldownSet
+	healEnabled    bool
+	bfdHealEnabled bool
+	wedgeStreaks   state.StreakLedger
+	eventCooldown  state.CooldownSet
 }
 
 // NewVIPBGPSpeakerGuardCheck constructs the vip-bgp-speaker-guard check backed
 // by probefw.NewManagedCheck, resolving NODE_AUTOMATION_VIP_SPEAKER_HEAL_ENABLED
-// (default true) once at construction.
+// (default true) and NODE_AUTOMATION_VIP_BFD_HEAL_ENABLED (default false) once
+// at construction.
 func NewVIPBGPSpeakerGuardCheck(d *probefw.Deps) probefw.Check {
 	c := &vipBGPSpeakerGuardCheck{
-		Deps:        d,
-		healEnabled: envx.Gate("NODE_AUTOMATION_VIP_SPEAKER_HEAL_ENABLED", true),
+		Deps:           d,
+		healEnabled:    envx.Gate("NODE_AUTOMATION_VIP_SPEAKER_HEAL_ENABLED", true),
+		bfdHealEnabled: envx.Gate(vipBGPBFDHealEnv, false),
 	}
 	return probefw.NewManagedCheck(d, probefw.CheckSpec{
 		Name:      CheckNameVIPBGPSpeakerGuard,
@@ -306,6 +315,8 @@ func (c *vipBGPSpeakerGuardCheck) inspectMetalLB(
 		Queries: []probefw.PromSweepQuery{
 			{Name: "bgp_down", Query: vipBGPQueryBGPDown},
 			{Name: "k8s_errors", Query: vipBGPQueryK8sErr},
+			{Name: "bfd_down", Query: vipBGPQueryBFDDown, Optional: true},
+			{Name: "bgp_up", Query: vipBGPQueryBGPUp, Optional: true},
 		},
 		CarryPred: vipBGPIsPromTuple,
 	})
@@ -329,6 +340,50 @@ func (c *vipBGPSpeakerGuardCheck) inspectMetalLB(
 				"nodeCount", len(bgpDownNodes))
 		} else {
 			for _, pod := range bgpDownPods {
+				wedgedPods[pod.Namespace+"/"+pod.Name] = pod
+			}
+		}
+	}
+	if q, ok := promRes.ByName("bfd_down"); ok && q.Err == nil && len(q.Samples) > 0 {
+		bgpUpByNodePeer := map[string]bool{}
+		bgpUpByNode := map[string]bool{}
+		if bgpUpQ, ok := promRes.ByName("bgp_up"); ok && bgpUpQ.Err == nil {
+			for _, s := range bgpUpQ.Samples {
+				if s.Value != 1 {
+					continue
+				}
+				nodeLabel, _ := vipBGPResolveSampleSpeaker(s, nodeByName, podByName, podByNode, speakerPods)
+				peer := vipBGPNormalizePeer(s.Label("peer", "addr", "neighbor"))
+				bgpUpByNode[nodeLabel] = true
+				if peer != "" {
+					bgpUpByNodePeer[nodeLabel+"/"+peer] = true
+				}
+			}
+		}
+
+		bfdDownNodes := map[string]bool{}
+		var bfdDownPods []*corev1.Pod
+		for _, s := range q.Samples {
+			if s.Value != 0 {
+				continue
+			}
+			nodeLabel, pod := vipBGPResolveSampleSpeaker(s, nodeByName, podByName, podByNode, speakerPods)
+			peer := vipBGPNormalizePeer(s.Label("peer", "addr", "neighbor"))
+			reason := vipBGPReasonBFDDown
+			if (peer != "" && bgpUpByNodePeer[nodeLabel+"/"+peer]) || (peer == "" && bgpUpByNode[nodeLabel]) {
+				reason = vipBGPReasonBFDBGPAsymmetry
+			}
+			bfdDownNodes[nodeLabel] = true
+			c.recordDegraded(ctx, log, now, rep, vipBGPComponentMetalLB, nodeLabel, reason, pod)
+			if pod != nil && pod.DeletionTimestamp == nil {
+				bfdDownPods = append(bfdDownPods, pod)
+			}
+		}
+		if len(bfdDownNodes) >= 2 {
+			log.Info("VETO: >=2 nodes report MetalLB bfd_session_down — suppressing speaker eviction (correlated TOR/router outage)",
+				"nodeCount", len(bfdDownNodes))
+		} else if c.bfdHealEnabled {
+			for _, pod := range bfdDownPods {
 				wedgedPods[pod.Namespace+"/"+pod.Name] = pod
 			}
 		}
@@ -581,6 +636,20 @@ func vipBGPNodeReady(n *corev1.Node) bool {
 	return false
 }
 
+func vipBGPNormalizePeer(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(raw); err == nil && host != "" {
+		return strings.Trim(host, "[]")
+	}
+	return strings.Trim(raw, "[]")
+}
+
 func vipBGPIsPromTuple(_ string, lv []string) bool {
-	return len(lv) == 3 && (lv[2] == vipBGPReasonBGPDown || lv[2] == vipBGPReasonK8sErr)
+	return len(lv) == 3 && (lv[2] == vipBGPReasonBGPDown ||
+		lv[2] == vipBGPReasonK8sErr ||
+		lv[2] == vipBGPReasonBFDDown ||
+		lv[2] == vipBGPReasonBFDBGPAsymmetry)
 }

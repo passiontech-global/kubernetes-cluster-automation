@@ -56,10 +56,15 @@ const (
 )
 
 type ciliumBPFMapPressureCheck struct {
-	thresholdStr   string
-	ctFlushEnabled bool
-	ctStreaks      state.StreakLedger
-	ctHeals        state.CooldownSet
+	thresholdStr        string
+	ctFlushEnabled      bool
+	ctGCTaintEnabled    bool
+	ctStreaks           state.StreakLedger
+	ctHeals             state.CooldownSet
+	ctGCEmitted         state.GaugeLedger[string]
+	ctGCTaintHeals      state.CooldownSet
+	sockLBCadence       probefw.HeavyCadence
+	sockLBEventCooldown state.CooldownSet
 }
 
 // NewCiliumBPFMapPressureCheck builds the cilium-bpf-map-pressure check.
@@ -70,8 +75,9 @@ func NewCiliumBPFMapPressureCheck(d *probefw.Deps) probefw.Check {
 	}
 	thresholdStr := strconv.FormatFloat(threshold, 'f', -1, 64)
 	c := &ciliumBPFMapPressureCheck{
-		thresholdStr:   thresholdStr,
-		ctFlushEnabled: envx.Gate(EnvCiliumCTFlushEnabled, false),
+		thresholdStr:     thresholdStr,
+		ctFlushEnabled:   envx.Gate(EnvCiliumCTFlushEnabled, false),
+		ctGCTaintEnabled: envx.Gate(EnvCiliumCTGCTaintEnabled, false),
 	}
 	return probefw.NewManagedCheck(d, probefw.CheckSpec{
 		Name:          CheckNameCiliumBPFMapPressure,
@@ -119,10 +125,14 @@ func init() {
 func (c *ciliumBPFMapPressureCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
 	if !ciliumClusterPresent(ctx, sc.Deps) {
 		ciliumServiceIDPressureGauge.Set(0)
+		ciliumSockLBPinningRiskGauge.Set(0)
+		var gcRep probefw.SweepReport
+		gcRep.Close(&c.ctGCEmitted, ciliumCTGCStallSecondsGauge.DeleteLabelValues)
 		return sc.Finish()
 	}
 	checkCiliumServiceIDPressure(ctx, sc)
 	c.gcExpiredCTFlushAnnotations(ctx, sc)
+	ctGCStalled := c.evaluateCiliumCTGCAndSockLB(ctx, sc)
 
 	query := `max by (node, map_name) (cilium_bpf_map_pressure) > ` + c.thresholdStr
 	sw := sc.PromSweep(ctx, probefw.PromSweepOpts{
@@ -164,7 +174,7 @@ func (c *ciliumBPFMapPressureCheck) run(ctx context.Context, sc *probefw.SweepCo
 			}
 			sc.Set(s.Value, node+"/"+mapName, node, mapName)
 			sc.Report.Find(fmt.Sprintf("%s/%s=%.2f", node, mapName, s.Value))
-			if isCiliumCTMapName(mapName) && s.Value >= ciliumCTFlushPressureThreshold {
+			if isCiliumCTMapName(mapName) && s.Value >= ciliumCTFlushPressureThreshold && !ctGCStalled[node] {
 				if prev, ok := ctPressured[node]; !ok || s.Value > prev {
 					ctPressured[node] = s.Value
 				}

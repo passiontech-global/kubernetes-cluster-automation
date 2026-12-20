@@ -181,14 +181,17 @@ func (a *certDriftAuditor) extractTLSSecretMeta(log logr.Logger, s *corev1.Secre
 		dnsName = leafCert.DNSNames[0]
 	}
 	meta := tlsSecretMeta{
-		name:         s.Name,
-		serialHex:    leafCert.SerialNumber.Text(16),
-		notAfter:     earliestNotAfter,
-		creationTime: s.CreationTimestamp.Time,
-		dnsName:      dnsName,
-		dnsNames:     append([]string(nil), leafCert.DNSNames...),
-		ipNames:      certIPStrings(leafCert.IPAddresses),
-		commonName:   leafCert.Subject.CommonName,
+		name:                s.Name,
+		serialHex:           leafCert.SerialNumber.Text(16),
+		notBefore:           leafCert.NotBefore,
+		notAfter:            earliestNotAfter,
+		creationTime:        s.CreationTimestamp.Time,
+		hasMustStaple:       certHasMustStaple(leafCert),
+		issuerIsLetsEncrypt: certIssuerIsLetsEncrypt(leafCert),
+		dnsName:             dnsName,
+		dnsNames:            append([]string(nil), leafCert.DNSNames...),
+		ipNames:             certIPStrings(leafCert.IPAddresses),
+		commonName:          leafCert.Subject.CommonName,
 	}
 	a.cacheTLSSecretEntry(key, s, tlsSecretCacheEntry{
 		meta:      meta,

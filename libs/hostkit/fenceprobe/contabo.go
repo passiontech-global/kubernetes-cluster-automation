@@ -150,26 +150,14 @@ func (c *ContaboClient) fetchToken(ctx context.Context) (string, error) {
 		return "", httpx.StripURLError(err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := hc.Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
+	res, err := doHTTPWithRetry(hc, req, 1<<20, true, MaxRetryAttempts)
 	if err != nil {
-		return "", fmt.Errorf("token request: %w", httpx.StripURLError(err))
-	}
-	defer httpx.DrainAndClose(resp.Body, maxDrainBytes)
-
-	body, truncated, err := httpx.ReadBounded(resp.Body, 1<<20)
-	if err != nil {
-		return "", err
-	}
-	if truncated {
-		return "", fmt.Errorf("token request HTTP %d: %w", resp.StatusCode, httpx.ErrBodyTooLarge)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("token request HTTP %d: %s", resp.StatusCode, truncateErrBody(body))
+		return "", fmt.Errorf("token request: %w", err)
 	}
 	var tok struct {
 		AccessToken string `json:"access_token"`
 	}
-	if err := json.Unmarshal(body, &tok); err != nil {
+	if err := json.Unmarshal(res.Body, &tok); err != nil {
 		return "", err
 	}
 	if tok.AccessToken == "" {

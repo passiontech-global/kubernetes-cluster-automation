@@ -136,6 +136,12 @@ type Deps struct {
 	// W17-P2-8: embedded-etcd scheduled backup freshness & integrity gauges.
 	EtcdBackupAgeSeconds prometheus.Gauge
 	EtcdBackupValid      prometheus.Gauge
+	// Wave 19 (#3): kube-apiserver pre-OOM Go heap/GC cliff & embedded
+	// etcd MVCC compaction pause observe-only gauges.
+	ApiserverHeapPressureRatio   prometheus.Gauge
+	ApiserverGCCPURatio          prometheus.Gauge
+	ApiserverEtcdCompactedEvents prometheus.Gauge
+	EtcdMVCCCompactionPauseSec   prometheus.Gauge
 }
 
 // KillPIDVerified re-verifies /proc/<pid>/stat comm and starttime

@@ -1,0 +1,641 @@
+// redfish.go — compile-time read-only DMTF Redfish BMC client (session login
+// with mandatory DELETE cleanup in Close(), HTTP Basic Auth fallback on
+// 404/405/501, default-false TLS verification with optional CAFile, single-
+// system auto-discovery, StatusLister implementation, and ProbeReadiness for
+// BMC TLS cert expiry and session-table saturation).
+//
+// Strictly read-only: zero power-mutation endpoints exist in fenceprobe.
+package fenceprobe
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	json "encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
+)
+
+const (
+	redfishCloseTimeout = 3 * time.Second
+	maxRedfishSystems   = 64
+)
+
+// RedfishConfig configures a read-only RedfishClient.
+type RedfishConfig struct {
+	BaseURL       string
+	Username      string
+	Password      string
+	SystemID      string // optional — auto-discover single system from /redfish/v1/Systems if empty
+	CAFile        string
+	Insecure      string // MUST default to false (TLS verification enabled by default)
+	Timeout       time.Duration
+	HTTPClient    *http.Client
+	WarningWriter io.Writer
+	Logger        *slog.Logger
+}
+
+// RedfishReadiness captures read-only BMC health and readiness signals.
+type RedfishReadiness struct {
+	PowerState   PowerState
+	CertNotAfter time.Time
+	SessionFull  bool
+	SystemsCount int
+}
+
+// RedfishClient implements StatusLister and read-only BMC readiness probing
+// against a DMTF Redfish BMC. Callers MUST defer Close() so Redfish sessions
+// are always deleted from the BMC's bounded session table.
+type RedfishClient struct {
+	baseURL    string
+	parsedBase *url.URL
+	username   string
+	password   string
+	systemID   string
+	client     *http.Client
+
+	authMu       sync.Mutex
+	mu           sync.Mutex
+	sessionToken string
+	sessionURI   string
+	useBasicAuth bool
+}
+
+var _ StatusLister = (*RedfishClient)(nil)
+
+// NewRedfishClient constructs a strictly read-only RedfishClient.
+// TLS certificate verification defaults to enabled (insecure=false).
+func NewRedfishClient(cfg RedfishConfig) (*RedfishClient, error) {
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+	rawBase := strings.TrimSpace(cfg.BaseURL)
+	if rawBase == "" {
+		return nil, errors.New("fenceprobe: redfish base_url is required")
+	}
+	parsed, normalized, err := parseHTTPURL(rawBase, "redfish base_url")
+	if err != nil {
+		return nil, err
+	}
+	// Normalize optional trailing /redfish/v1 suffix so paths never double up.
+	normalized = strings.TrimRight(normalized, "/")
+	if strings.HasSuffix(strings.ToLower(normalized), "/redfish/v1") {
+		normalized = normalized[:len(normalized)-len("/redfish/v1")]
+		parsed, normalized, err = parseHTTPURL(normalized, "redfish base_url")
+		if err != nil {
+			return nil, err
+		}
+		normalized = strings.TrimRight(normalized, "/")
+	}
+
+	insecure, err := ParseInsecureFlagDefaultFalse(cfg.Insecure)
+	if err != nil {
+		return nil, err
+	}
+	caFile := strings.TrimSpace(cfg.CAFile)
+	var rootCAs *x509.CertPool
+	if caFile != "" {
+		rootCAs, err = ValidateCAFile(caFile)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if cfg.HTTPClient == nil && insecure {
+		msg := "fence_redfish: warning: TLS certificate verification is disabled (--insecure=true; prefer --ca-file)"
+		if caFile != "" {
+			msg = "fence_redfish: warning: TLS certificate verification is disabled because --insecure=true overrides --ca-file"
+		}
+		if cfg.WarningWriter != nil {
+			_, _ = fmt.Fprintln(cfg.WarningWriter, msg)
+		} else if cfg.Logger != nil {
+			cfg.Logger.Warn(strings.TrimPrefix(msg, "fence_redfish: "))
+		} else {
+			slog.Default().With("logger", "fence_redfish").Warn(strings.TrimPrefix(msg, "fence_redfish: "))
+		}
+	}
+
+	var client *http.Client
+	if cfg.HTTPClient == nil {
+		tlsCfg := &tls.Config{
+			InsecureSkipVerify: insecure, //nolint:gosec // Default false; explicitly opt-in via --insecure=true
+			MinVersion:         tls.VersionTLS12,
+		}
+		if !insecure && rootCAs != nil {
+			tlsCfg.RootCAs = rootCAs
+		}
+		tr := httpx.PooledTransport(4, tlsCfg)
+		client = &http.Client{
+			Timeout:       timeout,
+			Transport:     tr,
+			CheckRedirect: httpx.SameOriginRedirectPolicy(parsed),
+		}
+	} else {
+		client = httpx.EnsureSameOriginClient(cfg.HTTPClient, parsed, timeout, 4)
+	}
+
+	return &RedfishClient{
+		baseURL:    normalized,
+		parsedBase: parsed,
+		username:   cfg.Username,
+		password:   cfg.Password,
+		systemID:   strings.TrimSpace(cfg.SystemID),
+		client:     client,
+	}, nil
+}
+
+// BaseURL returns the normalized Redfish BMC base URL (without trailing slash
+// or /redfish/v1).
+func (c *RedfishClient) BaseURL() string { return c.baseURL }
+
+// HTTPClient returns the underlying same-origin HTTP client.
+func (c *RedfishClient) HTTPClient() *http.Client { return c.client }
+
+// SystemID returns the configured default SystemID (may be empty for auto-discovery).
+func (c *RedfishClient) SystemID() string { return c.systemID }
+
+// Close deletes any active Redfish session from the BMC (using a short bounded
+// timeout) and closes idle HTTP connections. Safe to defer and idempotent.
+func (c *RedfishClient) Close() error {
+	c.mu.Lock()
+	tok := c.sessionToken
+	uri := c.sessionURI
+	c.sessionToken = ""
+	c.sessionURI = ""
+	c.mu.Unlock()
+
+	var closeErr error
+	if tok != "" && uri != "" && c.client != nil {
+		closeErr = c.deleteSession(tok, uri)
+	}
+	if c.client != nil {
+		c.client.CloseIdleConnections()
+	}
+	return closeErr
+}
+
+func (c *RedfishClient) deleteSession(tok, sessionURL string) error {
+	delCtx, cancel := context.WithTimeout(context.Background(), redfishCloseTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(delCtx, http.MethodDelete, sessionURL, nil)
+	if err != nil {
+		return httpx.StripURLError(err)
+	}
+	req.Header.Set("X-Auth-Token", tok)
+	req.Header.Set("Accept", "application/json")
+	res, err := doHTTPWithRetry(c.client, req, maxDrainBytes, false, 1)
+	if err != nil && res.StatusCode != http.StatusNotFound {
+		return err
+	}
+	return nil
+}
+
+func (c *RedfishClient) resolveSameOriginSessionURI(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("redfish: invalid session URI %q", trimmed)
+	}
+	resolved := c.parsedBase.ResolveReference(u)
+	if !strings.EqualFold(resolved.Scheme, c.parsedBase.Scheme) ||
+		!strings.EqualFold(resolved.Host, c.parsedBase.Host) {
+		return "", errors.New("redfish: refusing cross-origin session URI")
+	}
+	return resolved.String(), nil
+}
+
+func (c *RedfishClient) ensureAuth(ctx context.Context) (*tls.ConnectionState, int, error) {
+	c.mu.Lock()
+	ready := c.sessionToken != "" || c.useBasicAuth
+	c.mu.Unlock()
+	if ready {
+		return nil, 0, nil
+	}
+
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+
+	c.mu.Lock()
+	ready = c.sessionToken != "" || c.useBasicAuth
+	c.mu.Unlock()
+	if ready {
+		return nil, 0, nil
+	}
+
+	return c.loginLocked(ctx)
+}
+
+func (c *RedfishClient) loginLocked(ctx context.Context) (*tls.ConnectionState, int, error) {
+	payload, err := json.Marshal(map[string]string{
+		"UserName": c.username,
+		"Password": c.password,
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	req, err := http.NewRequestWithContext(
+		ctx,
+		http.MethodPost,
+		c.baseURL+"/redfish/v1/SessionService/Sessions",
+		bytes.NewReader(payload),
+	)
+	if err != nil {
+		return nil, 0, httpx.StripURLError(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+
+	res, err := doHTTPWithRetry(c.client, req, DefaultMaxBodyBytes, false, MaxRetryAttempts)
+	if err != nil {
+		if res.StatusCode == http.StatusNotFound ||
+			res.StatusCode == http.StatusMethodNotAllowed ||
+			res.StatusCode == http.StatusNotImplemented {
+			c.mu.Lock()
+			c.useBasicAuth = true
+			c.mu.Unlock()
+			return res.TLS, res.StatusCode, nil
+		}
+		return res.TLS, res.StatusCode, fmt.Errorf("redfish session login: %w", err)
+	}
+
+	tok := strings.TrimSpace(res.Header.Get("X-Auth-Token"))
+	if tok == "" {
+		return res.TLS, res.StatusCode, errors.New("redfish session login: response missing X-Auth-Token header")
+	}
+
+	locRaw := strings.TrimSpace(res.Header.Get("Location"))
+	if locRaw == "" && len(bytes.TrimSpace(res.Body)) > 0 {
+		if obj, derr := DecodeJSONObject(res.Body); derr == nil {
+			locRaw = strings.TrimSpace(AnyToString(obj["@odata.id"]))
+		}
+	}
+	sessionURL, err := c.resolveSameOriginSessionURI(locRaw)
+	if err != nil {
+		return res.TLS, res.StatusCode, err
+	}
+
+	c.mu.Lock()
+	c.sessionToken = tok
+	c.sessionURI = sessionURL
+	c.mu.Unlock()
+	return res.TLS, res.StatusCode, nil
+}
+
+// ApplyAuth ensures the client has an active Redfish session (or Basic Auth
+// fallback) and attaches authentication headers to req. It returns the session
+// token attached (empty string when Basic Auth fallback is active).
+func (c *RedfishClient) ApplyAuth(ctx context.Context, req *http.Request) (string, error) {
+	if _, _, err := c.ensureAuth(ctx); err != nil {
+		return "", err
+	}
+	c.mu.Lock()
+	tok := c.sessionToken
+	basic := c.useBasicAuth
+	c.mu.Unlock()
+	if tok != "" {
+		req.Header.Set("X-Auth-Token", tok)
+		return tok, nil
+	}
+	if basic {
+		req.SetBasicAuth(c.username, c.password)
+		return "", nil
+	}
+	return "", errors.New("redfish: no active authentication mechanism")
+}
+
+// RefreshSession clears a stale session token (if it still matches staleToken)
+// and re-establishes a fresh Redfish session.
+func (c *RedfishClient) RefreshSession(ctx context.Context, staleToken string) error {
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+
+	c.mu.Lock()
+	curTok := c.sessionToken
+	curURI := c.sessionURI
+	basic := c.useBasicAuth
+	if basic || (curTok != "" && curTok != staleToken) {
+		c.mu.Unlock()
+		return nil
+	}
+	c.sessionToken = ""
+	c.sessionURI = ""
+	c.mu.Unlock()
+
+	if curTok != "" && curURI != "" {
+		_ = c.deleteSession(curTok, curURI)
+	}
+	_, _, err := c.loginLocked(ctx)
+	return err
+}
+
+func (c *RedfishClient) doGet(ctx context.Context, path string) (map[string]any, *tls.ConnectionState, int, error) {
+	tlsState, status, err := c.ensureAuth(ctx)
+	if err != nil {
+		return nil, tlsState, status, err
+	}
+
+	execOnce := func() (map[string]any, *tls.ConnectionState, int, string, error) {
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+		if rerr != nil {
+			return nil, nil, 0, "", httpx.StripURLError(rerr)
+		}
+		req.Header.Set("Accept", "application/json")
+		usedTok, aerr := c.ApplyAuth(ctx, req)
+		if aerr != nil {
+			return nil, nil, 0, "", aerr
+		}
+		res, derr := doHTTPWithRetry(c.client, req, DefaultMaxBodyBytes, false, MaxRetryAttempts)
+		if derr != nil {
+			return nil, res.TLS, res.StatusCode, usedTok, derr
+		}
+		obj, jerr := DecodeJSONObject(res.Body)
+		return obj, res.TLS, res.StatusCode, usedTok, jerr
+	}
+
+	obj, getTLS, getStatus, usedTok, err := execOnce()
+	if getTLS == nil {
+		getTLS = tlsState
+	}
+	if err != nil && getStatus == http.StatusUnauthorized && usedTok != "" {
+		if rerr := c.RefreshSession(ctx, usedTok); rerr != nil {
+			return nil, getTLS, getStatus, fmt.Errorf("%w; session refresh failed: %w", err, rerr)
+		}
+		obj, getTLS, getStatus, _, err = execOnce()
+		if getTLS == nil {
+			getTLS = tlsState
+		}
+	}
+	return obj, getTLS, getStatus, err
+}
+
+func extractRedfishMemberID(odataID string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(odataID), "/")
+	if trimmed == "" {
+		return ""
+	}
+	idx := strings.LastIndexByte(trimmed, '/')
+	seg := trimmed
+	if idx >= 0 {
+		seg = trimmed[idx+1:]
+	}
+	if unescaped, err := url.PathUnescape(seg); err == nil && unescaped != "" {
+		return unescaped
+	}
+	return seg
+}
+
+func (c *RedfishClient) listSystemIDs(ctx context.Context) ([]string, *tls.ConnectionState, int, error) {
+	obj, tlsState, status, err := c.doGet(ctx, "/redfish/v1/Systems")
+	if err != nil {
+		return nil, tlsState, status, err
+	}
+	members, _ := obj["Members"].([]any)
+	ids := make([]string, 0, len(members))
+	for _, item := range members {
+		if len(ids) >= maxRedfishSystems {
+			break
+		}
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if id := extractRedfishMemberID(AnyToString(m["@odata.id"])); id != "" && !SliceContains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids, tlsState, status, nil
+}
+
+func (c *RedfishClient) getSystemRaw(ctx context.Context, systemID string) (map[string]any, *tls.ConnectionState, int, error) {
+	return c.doGet(ctx, "/redfish/v1/Systems/"+url.PathEscape(systemID))
+}
+
+func redfishPowerState(raw any) PowerState {
+	switch strings.ToLower(strings.TrimSpace(AnyToString(raw))) {
+	case "on":
+		return PowerOn
+	case "off":
+		return PowerOff
+	default:
+		return PowerUnknown
+	}
+}
+
+func redfishToInstance(fallbackID string, obj map[string]any) Instance {
+	id := cmp.Or(strings.TrimSpace(AnyToString(obj["Id"])), fallbackID)
+	hostName := strings.TrimSpace(AnyToString(obj["HostName"]))
+	name := strings.TrimSpace(AnyToString(obj["Name"]))
+	uuid := strings.TrimSpace(AnyToString(obj["UUID"]))
+	alias := cmp.Or(hostName, name, id)
+	return Instance{
+		ID:     id,
+		Alias:  alias,
+		Names:  appendUniqueNonEmpty(nil, fallbackID, id, hostName, name, uuid),
+		Status: redfishPowerState(obj["PowerState"]),
+	}
+}
+
+// CheckAuth validates BMC credentials (creating a Redfish session or falling
+// back to HTTP Basic Auth) and verifies read access to /redfish/v1/Systems.
+func (c *RedfishClient) CheckAuth(ctx context.Context) error {
+	_, _, _, err := c.listSystemIDs(ctx)
+	return err
+}
+
+// ResolveSystemID resolves an explicit systemID, falling back to the client's
+// configured SystemID, or auto-discovering a single system from
+// /redfish/v1/Systems (failing closed on 0 or >1 systems).
+func (c *RedfishClient) ResolveSystemID(ctx context.Context, systemID string) (string, error) {
+	if id := strings.TrimSpace(systemID); id != "" {
+		return id, nil
+	}
+	if c.systemID != "" {
+		return c.systemID, nil
+	}
+	ids, _, _, err := c.listSystemIDs(ctx)
+	if err != nil {
+		return "", err
+	}
+	if len(ids) == 0 {
+		return "", errors.New("redfish: no computer systems found under /redfish/v1/Systems")
+	}
+	if len(ids) > 1 {
+		return "", fmt.Errorf("redfish: multiple systems found [%s]; explicit system_id/--plug required", strings.Join(ids, ", "))
+	}
+	return ids[0], nil
+}
+
+// ListInstances lists all Redfish ComputerSystem members and their current
+// power state.
+func (c *RedfishClient) ListInstances(ctx context.Context) ([]Instance, error) {
+	ids, _, _, err := c.listSystemIDs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Instance, 0, len(ids))
+	for _, id := range ids {
+		obj, _, _, err := c.getSystemRaw(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, redfishToInstance(id, obj))
+	}
+	return out, nil
+}
+
+// ResolveInstance resolves plug (system ID, HostName, Name, or UUID — or empty
+// to auto-discover a single system) to a Redfish Instance, failing closed on
+// ambiguity.
+func (c *RedfishClient) ResolveInstance(ctx context.Context, plug string) (Instance, error) {
+	target := strings.TrimSpace(plug)
+	if target == "" {
+		id, err := c.ResolveSystemID(ctx, "")
+		if err != nil {
+			return Instance{}, err
+		}
+		obj, _, _, err := c.getSystemRaw(ctx, id)
+		if err != nil {
+			return Instance{}, err
+		}
+		return redfishToInstance(id, obj), nil
+	}
+
+	// Fast path: direct lookup by system ID avoids N+1 calls on multi-blade BMCs.
+	obj, _, status, err := c.getSystemRaw(ctx, target)
+	if err == nil {
+		return redfishToInstance(target, obj), nil
+	}
+	if status != http.StatusNotFound {
+		return Instance{}, err
+	}
+
+	// Fallback: scan /redfish/v1/Systems to match by HostName, Name, or UUID.
+	list, listErr := c.ListInstances(ctx)
+	if listErr != nil {
+		return Instance{}, listErr
+	}
+	var matches []Instance
+	for _, inst := range list {
+		if inst.MatchesPlug(target) {
+			matches = append(matches, inst)
+		}
+	}
+	if len(matches) == 0 {
+		return Instance{}, fmt.Errorf("redfish system %q not found", target)
+	}
+	if len(matches) > 1 {
+		return Instance{}, ambiguousInstanceError(target, matches)
+	}
+	return matches[0], nil
+}
+
+// SystemStatus returns the observed PowerState ("on"/"off") for systemID
+// (auto-discovering a single system if systemID and Config.SystemID are empty),
+// failing closed on transitional or unrecognized power states.
+func (c *RedfishClient) SystemStatus(ctx context.Context, systemID string) (PowerState, error) {
+	id, err := c.ResolveSystemID(ctx, systemID)
+	if err != nil {
+		return "", err
+	}
+	obj, _, _, err := c.getSystemRaw(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	st := redfishPowerState(obj["PowerState"])
+	if st != PowerOn && st != PowerOff {
+		raw := strings.TrimSpace(AnyToString(obj["PowerState"]))
+		if raw == "" {
+			raw = string(PowerUnknown)
+		}
+		return PowerUnknown, fmt.Errorf("redfish system %q power state is %s", id, raw)
+	}
+	return st, nil
+}
+
+// GetPowerStatus implements StatusLister by resolving plug (system ID,
+// HostName, Name, UUID, or empty for single-system auto-discovery) and
+// returning its observed power state.
+func (c *RedfishClient) GetPowerStatus(ctx context.Context, plug string) (PowerState, error) {
+	inst, err := c.ResolveInstance(ctx, plug)
+	if err != nil {
+		return "", err
+	}
+	if inst.Status != PowerOn && inst.Status != PowerOff {
+		return PowerUnknown, fmt.Errorf("redfish system %q power state is %s", cmp.Or(plug, inst.ID), inst.Status)
+	}
+	return inst.Status, nil
+}
+
+// ProbeReadiness probes BMC authentication, session-table saturation (HTTP
+// 429/503), peer TLS leaf certificate NotAfter, Systems collection count, and
+// target ComputerSystem PowerState. Even when an error is returned, partial
+// readiness findings (such as CertNotAfter and SessionFull) are populated when
+// observed.
+func (c *RedfishClient) ProbeReadiness(ctx context.Context) (RedfishReadiness, error) {
+	out := RedfishReadiness{PowerState: PowerUnknown}
+	recordTLS := func(st *tls.ConnectionState) {
+		if st != nil && len(st.PeerCertificates) > 0 && out.CertNotAfter.IsZero() {
+			out.CertNotAfter = st.PeerCertificates[0].NotAfter
+		}
+	}
+	checkSessionFull := func(status int) {
+		if status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
+			out.SessionFull = true
+		}
+	}
+
+	tlsState, status, err := c.ensureAuth(ctx)
+	recordTLS(tlsState)
+	if err != nil {
+		checkSessionFull(status)
+		return out, err
+	}
+
+	ids, tlsState, status, err := c.listSystemIDs(ctx)
+	recordTLS(tlsState)
+	if err != nil {
+		checkSessionFull(status)
+		return out, err
+	}
+	out.SystemsCount = len(ids)
+
+	targetID := c.systemID
+	if targetID == "" {
+		switch len(ids) {
+		case 0:
+			return out, errors.New("redfish: no computer systems found under /redfish/v1/Systems")
+		case 1:
+			targetID = ids[0]
+		default:
+			return out, fmt.Errorf("redfish: multiple systems found [%s]; explicit system_id required", strings.Join(ids, ", "))
+		}
+	}
+
+	obj, tlsState, status, err := c.getSystemRaw(ctx, targetID)
+	recordTLS(tlsState)
+	if err != nil {
+		checkSessionFull(status)
+		return out, err
+	}
+	out.PowerState = redfishPowerState(obj["PowerState"])
+	if out.PowerState != PowerOn && out.PowerState != PowerOff {
+		return out, fmt.Errorf("redfish system %q power state is %s", targetID, out.PowerState)
+	}
+	return out, nil
+}

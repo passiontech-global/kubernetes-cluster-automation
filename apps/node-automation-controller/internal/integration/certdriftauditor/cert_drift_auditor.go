@@ -264,6 +264,13 @@ type certDriftAuditor struct {
 	// AnnoLastNebulaRotatorTrigger on CronJob/nebula-cert-rotator.
 	nebulaRotatorHeals state.CooldownSet
 
+	// Wave 19 #5: OCSP/must-staple posture risk & lifetime-aware short-lived
+	// certificate expiry / overdue renewal tracking (strictly observe-only).
+	seenOCSPPosture         state.GaugeLedger[certPostureMetricKey]
+	seenCertExpiryWarn      state.GaugeLedger[certPostureMetricKey]
+	ocspEventCooldown       state.CooldownSet
+	expiryWarnEventCooldown state.CooldownSet
+
 	// Per-run read sharing: run() orders the webhook/TLS audits before
 	// auditLiveSockets, which lets the latter reuse the already-read
 	// TLS Secret meta, webhook configs and CRD conversion refs instead
@@ -398,13 +405,16 @@ func (a *certDriftAuditor) run(ctx context.Context) error {
 	a.liveDriftRolloutHeals.PruneExpired(now, liveDriftRolloutCooldown)
 	a.caInjectorHeals.PruneExpired(now, caInjectorBounceCooldown)
 	a.nebulaRotatorHeals.PruneExpired(now, nebulaRotatorCooldown)
+	a.ocspEventCooldown.PruneExpired(now, certOCSPEventCooldown)
+	a.expiryWarnEventCooldown.PruneExpired(now, certOCSPEventCooldown)
 	webhookErr := a.auditWebhookCABundles(ctx)
 	tlsErr := a.auditTLSSecrets(ctx)
+	ocspErr := a.auditOCSPAndShortLivedCerts(ctx)
 	trustErr := a.auditTrustBundles(ctx)
 	liveErr := a.auditLiveSockets(ctx)
 	issuerErr := a.auditIssuers(ctx)
 	nebulaErr := a.auditNebulaPKI(ctx)
-	return errors.Join(webhookErr, tlsErr, trustErr, liveErr, issuerErr, nebulaErr)
+	return errors.Join(webhookErr, tlsErr, ocspErr, trustErr, liveErr, issuerErr, nebulaErr)
 }
 
 // ---------------------------------------------------------------------------

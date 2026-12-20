@@ -231,13 +231,14 @@ func (r *Runner) initGroups() {
 			{Name: "netstack-drop-pressure", Run: func(context.Context) { r.updateNetstackDropPressure() }},
 			{Name: "storage-thin-pool", Run: r.updateStorageThinPoolPressure},
 			{Name: "system-slice-oom", Run: func(context.Context) { r.updateSystemSliceOOMPressure() }},
-			{Name: "rdma-fabric", Run: func(context.Context) { r.updateRDMAFabric() }},
+			{Name: "rdma-fabric", Run: r.updateRDMAFabricCtx},
 			{Name: "gpu-fabric", Run: r.updateGPUFabric},
 			{Name: "storage-fabric", Run: r.updateStorageFabricAndRAID},
 			{Name: "kernel-modules", Run: func(context.Context) { r.updateKernelModules() }},
 			{Name: "swap-thrash", Run: func(context.Context) { r.updateSwapThrash() }},
 			{Name: "xfs-fragmentation", Run: r.updateXFSFragmentation},
 			{Name: "hung-tasks", Run: r.updateHungTasks},
+			{Name: "writeback-oom-drift", Run: func(context.Context) { r.updateWritebackAndOOMDrift() }},
 		},
 	}}
 }

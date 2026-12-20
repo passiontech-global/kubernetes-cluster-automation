@@ -7,22 +7,40 @@
 package velerobackupauditor
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
+
+const (
+	veleroBSLCredReasonMissingSecret = "missing_secret"
+	veleroBSLCredReasonEmptyKey      = "empty_or_missing_key"
+)
+
+var veleroBSLCredentialIssueGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "node_automation_velero_bsl_credential_issue",
+	Help: "1 while a Velero BackupStorageLocation references a missing Secret or an empty/missing credential key (key existence check only; secret values are never logged).",
+}, []string{"namespace", "bsl", "reason"})
+
+func init() {
+	ctrlmetrics.Registry.MustRegister(veleroBSLCredentialIssueGauge)
+}
 
 // auditBSLs flags every BackupStorageLocation whose status.phase is
 // not Available on VeleroBSLUnavailable{namespace,name} — a BSL not
@@ -32,16 +50,74 @@ func (a *veleroBackupAuditor) auditBSLs(ctx context.Context,
 	log logr.Logger) (map[string]bool, error) {
 	avail := map[string]bool{}
 	defaultBSL := map[string]string{}
+	type bslSecretEntry struct {
+		sec       *corev1.Secret
+		notFound  bool
+		forbidden bool
+	}
+	secretCache := map[string]bslSecretEntry{}
 	err := a.veleroListEach(ctx, veleroBSLGVR,
 		func() {
 			clear(avail)
 			clear(defaultBSL)
+			clear(secretCache)
 			a.seenBSL.Begin()
+			a.seenBSLCred.Begin()
 		},
 		func(page []unstructured.Unstructured) error {
 			for i := range page {
 				bsl := &page[i]
 				ns, name := bsl.GetNamespace(), bsl.GetName()
+				if credName, _ := k8smeta.NestedString(bsl.Object, "spec", "credential", "name"); credName != "" && a.cs != nil {
+					credKey, _ := k8smeta.NestedString(bsl.Object, "spec", "credential", "key")
+					sk := ns + "/" + credName
+					ent, cached := secretCache[sk]
+					if !cached {
+						sec, serr := a.cs.CoreV1().Secrets(ns).Get(ctx, credName, metav1.GetOptions{})
+						switch {
+						case serr == nil:
+							ent = bslSecretEntry{sec: sec}
+						case apierrors.IsNotFound(serr):
+							ent = bslSecretEntry{notFound: true}
+						case apierrors.IsForbidden(serr):
+							ent = bslSecretEntry{forbidden: true}
+							log.V(1).Info("velero BSL credential secret read skipped (403)",
+								"bsl", ns+"/"+name, "secret", sk)
+						default:
+							ent = bslSecretEntry{forbidden: true}
+							log.Info("WARN: velero BSL credential secret read failed — skipping",
+								"bsl", ns+"/"+name, "secret", sk, "error", serr)
+						}
+						secretCache[sk] = ent
+					}
+					switch {
+					case ent.forbidden:
+						// Graceful skip on RBAC 403 or transient read error.
+					case ent.notFound:
+						a.seenBSLCred.Set(veleroBSLCredentialIssueGauge, 1,
+							repoKey{ns, name, veleroBSLCredReasonMissingSecret},
+							ns, name, veleroBSLCredReasonMissingSecret)
+						log.Info("WARN: velero BSL references missing credential Secret",
+							"bsl", ns+"/"+name, "secret", credName)
+					case ent.sec != nil:
+						if credKey != "" {
+							val, exists := ent.sec.Data[credKey]
+							if !exists || len(bytes.TrimSpace(val)) == 0 {
+								a.seenBSLCred.Set(veleroBSLCredentialIssueGauge, 1,
+									repoKey{ns, name, veleroBSLCredReasonEmptyKey},
+									ns, name, veleroBSLCredReasonEmptyKey)
+								log.Info("WARN: velero BSL credential Secret missing or empty key",
+									"bsl", ns+"/"+name, "secret", credName, "key", credKey)
+							}
+						} else if len(ent.sec.Data) == 0 {
+							a.seenBSLCred.Set(veleroBSLCredentialIssueGauge, 1,
+								repoKey{ns, name, veleroBSLCredReasonEmptyKey},
+								ns, name, veleroBSLCredReasonEmptyKey)
+							log.Info("WARN: velero BSL credential Secret has no data keys",
+								"bsl", ns+"/"+name, "secret", credName)
+						}
+					}
+				}
 				phase, _ := k8smeta.NestedString(bsl.Object, "status", "phase")
 				isDefault, _ := k8smeta.NestedBool(bsl.Object, "spec", "default")
 				if isDefault {
@@ -69,6 +145,7 @@ func (a *veleroBackupAuditor) auditBSLs(ctx context.Context,
 	}
 	a.defaultBSLByNS = defaultBSL
 	a.seenBSL.Prune(metrics.VeleroBSLUnavailable.DeleteLabelValues)
+	a.seenBSLCred.Prune(veleroBSLCredentialIssueGauge.DeleteLabelValues)
 	return avail, nil
 }
 

@@ -802,13 +802,26 @@ func (b *Bridge) sendTelegramMessage(ctx context.Context, text, parseMode string
 	return nil
 }
 
-func buildFallbackBody(reason, alertSummary string) string {
+func buildFallbackBody(reason, alertSummary, offlineRunbook string) string {
 	redactedReason := RedactSensitiveText(reason)
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "> HolmesGPT triage unavailable (`%s`)\n> Direct alert was preserved.", redactedReason)
 	if s := strings.TrimSpace(RedactSensitiveText(alertSummary)); s != "" {
 		sb.WriteString("\n\n### Alert Details\n")
 		sb.WriteString(s)
+	}
+	if rb := strings.TrimSpace(RedactSensitiveText(offlineRunbook)); rb != "" {
+		rbRunes := []rune(rb)
+		if len(rbRunes) > offlineRunbookMaxChars {
+			rb = strings.TrimSpace(string(rbRunes[:offlineRunbookMaxChars-3])) + "..."
+		}
+		fence := codeFenceFor(rb)
+		sb.WriteString("\n\n📖 Offline Runbook:\n")
+		sb.WriteString(fence)
+		sb.WriteByte('\n')
+		sb.WriteString(rb)
+		sb.WriteByte('\n')
+		sb.WriteString(fence)
 	}
 	sb.WriteString("\n\n### Quick Manual Checks\n```\nflux get ks,hr -A\nkubectl get events -A --sort-by=.lastTimestamp | tail -n 30\n```")
 	return sb.String()

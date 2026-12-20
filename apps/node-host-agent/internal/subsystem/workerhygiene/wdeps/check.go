@@ -146,6 +146,9 @@ const (
 
 	// Opt-in conservative preemptive GC for detached Active containerd snapshots.
 	CheckCtrDetachedSnapshotGC = "ctr-detached-snapshot-gc"
+
+	// Wave 19 (#1): observe-only Cilium runtime socket-LB / CT posture check.
+	CheckCiliumConfigObserve = "cilium-config-observe"
 )
 
 // CycleEnv is the per-cycle shared context Cycle hands to every

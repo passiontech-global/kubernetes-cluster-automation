@@ -202,6 +202,9 @@ type Deps struct {
 	EBPFMapsMax     int
 	// ProcCount reuses the Collector's cached /proc PID count when available.
 	ProcCount func() (int, bool)
+	// Wave 19 (#6): DaemonOOMScores reuses the Collector's cached /proc scan
+	// to observe critical daemon oom_score_adj without an extra /proc walk.
+	DaemonOOMScores func() map[string]int
 
 	// Wave-4 #9: host kernel drift (THP + rp_filter) auto-heal gate
 	// and target THP posture. THPEnabled / THPDefrag override VarsDir
@@ -402,4 +405,5 @@ type Runner struct {
 	swapThrash          swapThrashState
 	xfsFrag             xfsFragState
 	hungTasks           hungTaskState
+	writebackOOM        writebackOOMState
 }

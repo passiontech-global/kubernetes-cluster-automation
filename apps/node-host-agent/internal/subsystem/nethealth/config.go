@@ -276,6 +276,9 @@ type Config struct {
 	// netlinkx.InNetNS). Used by dial/HTTP probes when running
 	// containerized (HostRoot != "" && HostRoot != "/").
 	inNetNSFn func(pid int, fn func() error) error
+	// lbHealthCheckProbeFn probes http://127.0.0.1:<port>/healthz (1s timeout,
+	// routed through host PID-1 netns when containerized) for Wave 19 (#10).
+	lbHealthCheckProbeFn func(ctx context.Context, port int32, timeout time.Duration) (int, error)
 }
 
 func (c *Config) applyDefaults() {
@@ -447,6 +450,33 @@ func (c *Config) applyDefaults() {
 		c.probeHTTP = func(ctx context.Context, url string,
 			timeout time.Duration) error {
 			return probee.HTTPGet(ctx, url, timeout, hostHTTPClient)
+		}
+	}
+	if c.lbHealthCheckProbeFn == nil {
+		tr := httpx.PooledTransport(0, nil)
+		if useHostNetNS {
+			tr.DialContext = func(dctx context.Context, network, addr string) (net.Conn, error) {
+				d := net.Dialer{Timeout: 2 * time.Second}
+				return dialInNetNS(true, inNetNS, &d, dctx, network, addr)
+			}
+		}
+		lbClient := &http.Client{Transport: tr}
+		c.lbHealthCheckProbeFn = func(ctx context.Context, port int32, timeout time.Duration) (int, error) {
+			pctx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			req, err := http.NewRequestWithContext(pctx, http.MethodGet,
+				fmt.Sprintf("http://127.0.0.1:%d/healthz", port), nil)
+			if err != nil {
+				return 0, err
+			}
+			resp, err := lbClient.Do(req)
+			if err != nil {
+				return 0, err
+			}
+			defer func() { _ = resp.Body.Close() }()
+			code := resp.StatusCode
+			httpx.DrainAndClose(resp.Body, 4<<10)
+			return code, nil
 		}
 	}
 	if c.sysClassNet == "" {

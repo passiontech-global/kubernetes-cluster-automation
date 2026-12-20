@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/holmesgpt-bridge/internal/runbook"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
@@ -137,13 +138,177 @@ func (b *Bridge) handleTelegramFailure(ctx context.Context, job Job, logMsg stri
 	)
 }
 
+func jobAlertNames(job Job) []string {
+	var names []string
+	add := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if s == "" || s == "?" {
+			return
+		}
+		for _, existing := range names {
+			if existing == s {
+				return
+			}
+		}
+		names = append(names, s)
+	}
+	for _, n := range job.AlertNames {
+		add(n)
+	}
+	if len(names) > 0 {
+		return names
+	}
+	if rest, ok := strings.CutPrefix(strings.TrimSpace(job.Title), "Alert:"); ok {
+		for _, part := range strings.Split(rest, ",") {
+			add(part)
+		}
+	}
+	if len(names) == 0 && job.FallbackSummary != "" {
+		if _, after, ok := strings.Cut(job.FallbackSummary, "alertname="); ok {
+			fields := strings.Fields(after)
+			if len(fields) > 0 {
+				add(fields[0])
+			}
+		}
+	}
+	return names
+}
+
+func isRunbookMiss(out string) bool {
+	trimmed := strings.TrimSpace(out)
+	return trimmed == "" ||
+		strings.HasPrefix(trimmed, "No runbook entry found") ||
+		strings.HasPrefix(trimmed, "Error:")
+}
+
+// lookupOfflineRunbook performs a best-effort bounded offline runbook lookup
+// (<=500ms budget, <=1200 chars redacted) for Telegram fallback messages when
+// HolmesGPT is unavailable. Errors, misses, or timeouts gracefully return "".
+func (b *Bridge) lookupOfflineRunbook(ctx context.Context, job Job) string {
+	rbPath := strings.TrimSpace(b.cfg.RunbookPath)
+	if rbPath == "" {
+		return ""
+	}
+	candidates := jobAlertNames(job)
+	if len(candidates) == 0 {
+		return ""
+	}
+	if len(candidates) > 3 {
+		candidates = candidates[:3]
+	}
+
+	budget := b.offlineRunbookTimeout
+	if budget <= 0 {
+		budget = defaultOfflineRunbookTimeout
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		rem := time.Until(dl)
+		if rem <= 0 {
+			return ""
+		}
+		if half := rem / 2; half < budget {
+			budget = half
+		}
+		if budget <= 0 {
+			return ""
+		}
+	}
+
+	lookupFn := b.runbookLookupFn
+	if lookupFn == nil {
+		lookupFn = runbook.LookupAlert
+	}
+
+	lookupCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+
+	resCh := make(chan string, 1)
+	go func() {
+		for _, name := range candidates {
+			if lookupCtx.Err() != nil {
+				resCh <- ""
+				return
+			}
+			out, err := lookupFn(rbPath, name)
+			if err != nil || isRunbookMiss(out) {
+				continue
+			}
+			resCh <- out
+			return
+		}
+		resCh <- ""
+	}()
+
+	select {
+	case out := <-resCh:
+		if isRunbookMiss(out) {
+			return ""
+		}
+		redacted := strings.TrimSpace(RedactSensitiveText(out))
+		if redacted == "" {
+			return ""
+		}
+		runes := []rune(redacted)
+		if len(runes) > offlineRunbookMaxChars {
+			return strings.TrimSpace(string(runes[:offlineRunbookMaxChars-3])) + "..."
+		}
+		return redacted
+	case <-lookupCtx.Done():
+		return ""
+	}
+}
+
+// fetchClusterStateContext performs an optional best-effort bounded GET against
+// CLUSTER_STATE_URL (<=1.5s timeout, <=4 KiB body, same-origin redirects only)
+// to enrich HolmesGPT prompts with active maintenance/partition status.
+func (b *Bridge) fetchClusterStateContext(ctx context.Context) string {
+	rawURL := strings.TrimSpace(b.cfg.ClusterStateURL)
+	if rawURL == "" || b.stateClient == nil {
+		return ""
+	}
+	parsed, err := httpx.ParseHTTPBaseURL(rawURL)
+	if err != nil {
+		return ""
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, clusterStateTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, parsed.String(), nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Accept", "application/json, text/plain")
+	resp, err := b.stateClient.Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
+	if err != nil {
+		logx.For("holmesgpt-bridge").Debug("cluster state context fetch failed; skipping",
+			"error", RedactSensitiveText(httpx.StripURLError(err).Error()),
+		)
+		return ""
+	}
+	defer httpx.DrainAndClose(resp.Body, 64<<10)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		logx.For("holmesgpt-bridge").Debug("cluster state context returned non-2xx; skipping",
+			"status", resp.StatusCode,
+		)
+		return ""
+	}
+	raw, err := httpx.ReadAllBounded(resp.Body, clusterStateMaxBytes)
+	if err != nil {
+		logx.For("holmesgpt-bridge").Debug("cluster state context body unreadable or oversized; skipping",
+			"error", RedactSensitiveText(err.Error()),
+		)
+		return ""
+	}
+	return sanitizeClusterStateContext(string(raw))
+}
+
 func (b *Bridge) handleHolmesRateLimited(ctx context.Context, job Job, cooldownUntil time.Time, reason string) {
 	b.incInvestigation(job.Source, "rate_limited")
 	b.shortenJobDedup(job, cooldownUntil)
 	if isCriticalOrErrorSeverity(job.Severity) || job.StormDigest != "" {
-		fallbackBody := buildFallbackBody(reason, job.FallbackSummary)
 		tgCtx, tgCancel := b.telegramDeliveryContext(ctx)
 		defer tgCancel()
+		offlineRB := b.lookupOfflineRunbook(tgCtx, job)
+		fallbackBody := buildFallbackBody(reason, job.FallbackSummary, offlineRB)
 		if serr := b.sendTelegramWithFallback(tgCtx, job.Title, fallbackBody, true); serr != nil {
 			b.incInvestigation(job.Source, "telegram_error")
 			logx.For("holmesgpt-bridge").Warn("telegram fallback delivery failed during rate-limit cooldown",
@@ -177,9 +342,10 @@ func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
 		if job.StormTrigger != "shutdown" {
 			reason = "insufficient shutdown drain budget for HolmesGPT; delivering storm digest directly"
 		}
-		fallbackBody := buildFallbackBody(reason, job.FallbackSummary)
 		tgCtx, tgCancel := b.telegramDeliveryContext(ctx)
 		defer tgCancel()
+		offlineRB := b.lookupOfflineRunbook(tgCtx, job)
+		fallbackBody := buildFallbackBody(reason, job.FallbackSummary, offlineRB)
 		if serr := b.sendTelegramWithFallback(tgCtx, job.Title, fallbackBody, true); serr != nil {
 			b.handleTelegramFailure(ctx, job, "telegram shutdown storm-digest delivery failed", serr)
 			return
@@ -216,8 +382,13 @@ func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
 		}
 	}
 
+	prompt := RedactSensitiveText(job.Prompt)
+	if stateCtx := b.fetchClusterStateContext(ctx); stateCtx != "" {
+		prompt = AppendClusterStateContext(prompt, stateCtx)
+	}
+
 	invStart := b.now()
-	analysis, err := b.callHolmes(ctx, RedactSensitiveText(job.Prompt))
+	analysis, err := b.callHolmes(ctx, prompt)
 	invEnd := b.now()
 	b.observeInvestigationDuration(invEnd.Sub(invStart))
 	b.mu.Lock()
@@ -250,9 +421,10 @@ func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
 			"title", job.Title,
 			"error", RedactSensitiveText(err.Error()),
 		)
-		fallbackBody := buildFallbackBody(err.Error(), job.FallbackSummary)
 		tgCtx, tgCancel := b.telegramDeliveryContext(ctx)
 		defer tgCancel()
+		offlineRB := b.lookupOfflineRunbook(tgCtx, job)
+		fallbackBody := buildFallbackBody(err.Error(), job.FallbackSummary, offlineRB)
 		if serr := b.sendTelegramWithFallback(tgCtx, job.Title, fallbackBody, true); serr != nil {
 			b.handleTelegramFailure(ctx, job, "telegram error-fallback delivery failed", serr)
 		}

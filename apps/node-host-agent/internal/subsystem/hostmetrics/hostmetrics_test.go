@@ -247,8 +247,9 @@ func TestDescribe(t *testing.T) {
 	// + 1 P1-5 isolated CSI PVC readonly desc.
 	// + 1 P2-1 XFS free-space fragmentation ratio desc.
 	// + 1 W17-P2-9 system daemon CPU ratio desc.
-	if got := len(ch); got != 100 {
-		t.Fatalf("Describe emitted %d descs want 100", got)
+	// + 4 Wave 19 (#6) daemon oom_score_adj + Dirty/Writeback/posture drift descs.
+	if got := len(ch); got != 104 {
+		t.Fatalf("Describe emitted %d descs want 104", got)
 	}
 }
 

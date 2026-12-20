@@ -497,11 +497,17 @@ func (b *Bridge) synthesizeStormJob(alerts []stormAlert, trigger string) Job {
 	counts := countStormLayers(ranked)
 	entries := make([]dedupEntry, 0, len(ranked))
 	keys := make([]string, 0, len(ranked))
+	seenNames := map[string]bool{}
+	var alertNames []string
 	prio := priorityNormal
 	for _, a := range ranked {
 		if a.DedupKey != "" {
 			entries = append(entries, dedupEntry{Key: a.DedupKey, ReservedAt: a.ReservedAt})
 			keys = append(keys, a.DedupKey)
+		}
+		if name := strings.TrimSpace(a.AlertName); name != "" && name != "?" && !seenNames[name] {
+			seenNames[name] = true
+			alertNames = append(alertNames, name)
 		}
 		if a.HighPriority || a.Layer == layerControlPlane {
 			prio = priorityHigh
@@ -514,6 +520,7 @@ func (b *Bridge) synthesizeStormJob(alerts []stormAlert, trigger string) Job {
 		Prompt:          BuildStormPrompt(ranked, b.cfg.ClusterName, trigger, b.cfg.StormWindow),
 		Severity:        highestStormSeverity(ranked),
 		FallbackSummary: digest,
+		AlertNames:      alertNames,
 		StormDigest:     digest,
 		StormTrigger:    trigger,
 		Priority:        prio,

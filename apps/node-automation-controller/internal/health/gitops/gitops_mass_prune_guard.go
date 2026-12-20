@@ -45,12 +45,17 @@ const (
 
 	gitopsMassPruneMinBaseline     = 10
 	appSetMassPruneMinBaseline     = 5
+	appSetMassCreateMinBaseline    = 5
+	appSetMassCreateSurgeFactor    = 3
+	appSetMassCreateMinDelta       = 25
 	resourceSetMinDropObjects      = 15
 	resourceSetDropPercent         = 20
 	gitopsMassPruneDropPercent     = 40
 	gitopsMassPruneEventCooldown   = 30 * time.Minute
 	gitopsMassPruneSuspendCooldown = 30 * time.Minute
 	gitopsMassPruneEventReason     = "GitOpsMassPruneDetected"
+	annoMassCreateExpected         = "passiontech.dev/mass-create-expected"
+	appSetReasonRunawayMassCreate  = "runaway_mass_creation"
 )
 
 var argoApplicationSetGVR = schema.GroupVersionResource{
@@ -628,11 +633,26 @@ func (c *gitopsMassPruneGuardCheck) scanApplicationSets(
 			strings.TrimSpace(kube.EffectiveAnno(ctx, as, kube.AnnoMassPruneExpected)),
 			"true")
 		errOccurred := hasAppSetErrorOccurred(as)
-		if dropped && (!expected || errOccurred) {
+		surged := prev >= appSetMassCreateMinBaseline &&
+			curr >= prev*appSetMassCreateSurgeFactor &&
+			curr-prev >= appSetMassCreateMinDelta
+		massCreateExpected := strings.EqualFold(
+			strings.TrimSpace(kube.EffectiveAnno(ctx, as, annoMassCreateExpected)),
+			"true")
+		switch {
+		case dropped && (!expected || errOccurred):
 			detail := fmt.Sprintf("ApplicationSet/%s(prev=%d,curr=%d)", nsName, prev, curr)
 			sc.Emit(key, []string{"ApplicationSet", ns, name}, detail)
 			c.emitAnomalyEvent(ctx, sc, "ApplicationSet", as, prev, curr)
-		} else {
+		case surged && !massCreateExpected:
+			uk := nsName + "/" + appSetReasonRunawayMassCreate
+			appSetRep.Flag(argoAppSetUnhealthyGauge, uk, []string{ns, name, appSetReasonRunawayMassCreate})
+			sc.Report.Find(fmt.Sprintf("ApplicationSet/%s(%s: prev=%d,curr=%d)",
+				nsName, appSetReasonRunawayMassCreate, prev, curr))
+			c.emitAppSetEvent(ctx, sc, as, appSetReasonRunawayMassCreate,
+				fmt.Sprintf("ArgoCD ApplicationSet %s runaway mass creation detected: child Applications surged from %d to %d (>=%dx and >=+%d without %s=true)",
+					nsName, prev, curr, appSetMassCreateSurgeFactor, appSetMassCreateMinDelta, annoMassCreateExpected))
+		default:
 			c.prevInventory[key] = curr
 		}
 	}

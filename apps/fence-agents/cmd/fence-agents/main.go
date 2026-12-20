@@ -1,6 +1,6 @@
-// main.go — multi-call entrypoint for fence_contabo, fence_datahub, and
-// fence_virtualizor, plus `install --dir=DIR` to materialize all three
-// executables into an initContainer shared emptyDir.
+// main.go — multi-call entrypoint for fence_contabo, fence_datahub,
+// fence_virtualizor, and fence_redfish, plus `install --dir=DIR` to materialize
+// all four executables into an initContainer shared emptyDir.
 package main
 
 import (
@@ -31,6 +31,8 @@ func agentByName(name string) (fencing.AgentSpec, bool) {
 		return providers.DatahubSpec(), true
 	case "fence_virtualizor", "virtualizor":
 		return providers.VirtualizorSpec(), true
+	case "fence_redfish", "redfish":
+		return providers.RedfishSpec(), true
 	default:
 		return fencing.AgentSpec{}, false
 	}
@@ -40,7 +42,7 @@ func installBinaries(dir string, stdout io.Writer) error {
 	if strings.TrimSpace(dir) == "" {
 		return errors.New("--dir is required")
 	}
-	aliases := []string{"fence_contabo", "fence_datahub", "fence_virtualizor"}
+	aliases := []string{"fence_contabo", "fence_datahub", "fence_virtualizor", "fence_redfish"}
 	if err := fsx.InstallMultiCall(dir, "fence-agents", aliases, 0o755); err != nil {
 		return err
 	}
@@ -99,7 +101,7 @@ func runCLI(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 func usageText() string {
 	return `usage:
-  fence-agents <fence_contabo|fence_datahub|fence_virtualizor> [agent flags]
+  fence-agents <fence_contabo|fence_datahub|fence_virtualizor|fence_redfish> [agent flags]
   fence-agents install [--dir=/fence-bin]
   fence-agents --version
 `

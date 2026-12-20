@@ -33,8 +33,11 @@ type gatewayRouteHealthCheck struct {
 
 	since           state.FirstSeenLedger
 	zeroSince       state.FirstSeenLedger
+	btlsSince       state.FirstSeenLedger
 	zeroEmitted     state.GaugeLedger[string]
 	conflictEmitted state.GaugeLedger[string]
+	btlsEmitted     state.GaugeLedger[string]
+	xdsEmitted      state.GaugeLedger[string]
 	eventCooldown   state.CooldownSet
 	x509Cache       probefw.X509Cache
 	zeroLast        map[string][]string
@@ -115,6 +118,9 @@ func (p *gatewayRouteHealthCheck) run(ctx context.Context, sc *probefw.SweepCont
 	unhealthyGatewayRefs := map[string]bool{}
 	routeCensusFailed := false
 	var conflictRep probefw.SweepReport
+	var btlsRep probefw.SweepReport
+	var xdsRep probefw.SweepReport
+	crdIdx := p.gatewayCRDPresenceIndex(ctx)
 
 	carryKind := func(kind string) {
 		prefix := kind + "/"
@@ -225,6 +231,10 @@ func (p *gatewayRouteHealthCheck) run(ctx context.Context, sc *probefw.SweepCont
 		}
 	}
 
+	p.scanL4Routes(ctx, now, crdIdx, live, immediate, carryKind, &sc.Report)
+	p.scanBackendTLSPolicies(ctx, log, now, crdIdx, &btlsRep, &sc.Report)
+	p.scanNonIstioEnvoyXDS(ctx, log, now, gcControllers, &xdsRep, &sc.Report)
+
 	var bounceCandidates []gwBounceCandidate
 	gws, gwErr := p.AllUnstructured(ctx, k8smeta.GVRGateway)
 	switch {
@@ -249,6 +259,8 @@ func (p *gatewayRouteHealthCheck) run(ctx context.Context, sc *probefw.SweepCont
 	}
 
 	conflictRep.Close(&p.conflictEmitted, gatewayRouteConflictGauge.DeleteLabelValues)
+	btlsRep.Close(&p.btlsEmitted, gatewayBackendTLSPolicyGauge.DeleteLabelValues)
+	xdsRep.Close(&p.xdsEmitted, gatewayEnvoyXDSDisconnectedGauge.DeleteLabelValues)
 
 	p.liveLast = live
 	p.immediateLast = immediate
