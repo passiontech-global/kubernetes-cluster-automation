@@ -192,6 +192,7 @@ type Collector struct {
 	scopes     scopesCache                               // collect_procs_cgroup.go — systemd scope-count TTL cache
 	tcp        tcpCensusCache                            // collect_tcp_tables.go — 60s TCP netlink census cache
 	k8s135     k8s135Cache                               // collect_k8s135_readiness.go — k8s 1.35 readiness cache
+	secProf    secProfilesState                          // collect_security_profiles.go — seccomp seen set + VarsDir cache
 	certs      certNotAfterCache                         // certcache.go — stat-key memoized X.509 notAfter (pki + nebula)
 	kubeletCfg procfs.PinnedFileCache[kubeletYAMLResult] // stat-key memoized kubelet config.yaml (posture + k8s135)
 	pkiHashes  procfs.PinnedFileCache[string]            // stat-key memoized SHA-256 digests (sa.pub, front-proxy-ca.crt)

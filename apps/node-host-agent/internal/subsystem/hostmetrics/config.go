@@ -259,6 +259,19 @@ type Config struct {
 	KernelModuleAllowlist        []string
 	MaxMapCountFloor             int64
 
+	// W20-13: Localhost seccomp & AppArmor profile drift (observe-only).
+	// SeccompRootDirs overrides the candidate kubelet seccomp roots
+	// (default: <HostRoot>/var/lib/kubelet/seccomp and
+	// <HostRoot>/var/lib/k0s/kubelet/seccomp).
+	SeccompRootDirs      []string
+	AppArmorProfilesFile string
+	AppArmorDropInDir    string
+	// ExpectedSeccompProfiles / ExpectedAppArmorProfiles optionally pin
+	// node-expected Localhost profiles; when empty, the collector only checks
+	// profiles discovered on this node (zero false positives on minimal nodes).
+	ExpectedSeccompProfiles  []string
+	ExpectedAppArmorProfiles []string
+
 	// collectCacheTTL overrides the Collect snapshot TTL — 0 →
 	// collectSnapshotTTL (10s); a NEGATIVE value disables the cache
 	// (the test fixture pins -1: its scrapes mutate host state
@@ -570,6 +583,18 @@ func (c *Config) applyDefaults() {
 	}
 	if c.KernelOSReleaseFile == "" {
 		c.KernelOSReleaseFile = filepath.Join(c.ProcRoot, "sys", "kernel", "osrelease")
+	}
+	if len(c.SeccompRootDirs) == 0 {
+		c.SeccompRootDirs = []string{
+			filepath.Join(c.HostRoot, "var", "lib", "kubelet", "seccomp"),
+			filepath.Join(c.HostRoot, "var", "lib", "k0s", "kubelet", "seccomp"),
+		}
+	}
+	if c.AppArmorProfilesFile == "" {
+		c.AppArmorProfilesFile = filepath.Join(c.HostRoot, "sys", "kernel", "security", "apparmor", "profiles")
+	}
+	if c.AppArmorDropInDir == "" {
+		c.AppArmorDropInDir = filepath.Join(c.HostRoot, "etc", "apparmor.d")
 	}
 	hadRunHostCmd := c.runHostCmd != nil
 	if c.runHostCmd == nil {

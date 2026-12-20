@@ -86,6 +86,7 @@ type ciliumPolicyBGPGuardCheck struct {
 
 	policyEmitted state.GaugeLedger[string]
 	bgpEmitted    state.GaugeLedger[string]
+	envoyGuard    ciliumEnvoyConfigGuard
 }
 
 // NewCiliumPolicyBGPGuardCheck builds the cilium-policy-bgp-guard check
@@ -114,6 +115,7 @@ func (c *ciliumPolicyBGPGuardCheck) run(ctx context.Context, sc *probefw.SweepCo
 
 	c.scanCiliumPolicies(ctx, log, now, &policyRep, &sc.Report)
 	c.scanCiliumBGP(ctx, log, now, &bgpRep, &sc.Report)
+	c.envoyGuard.run(ctx, sc, &sc.Report)
 
 	policyRep.Close(&c.policyEmitted, ciliumPolicyErrorGauge.DeleteLabelValues)
 	bgpRep.Close(&c.bgpEmitted, ciliumBGPPeerDownGauge.DeleteLabelValues)

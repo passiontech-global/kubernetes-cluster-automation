@@ -22,11 +22,13 @@ package gitops
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -55,6 +57,11 @@ type fluxKustomizationHealthCheck struct {
 	sourceLockCooldown    state.CooldownSet
 	sourceLockEmitted     state.GaugeLedger[string]
 	sourceLockEventCool   state.CooldownSet
+	// W20-7 ledgers: Flux Operator readiness (FluxInstance / ResourceSet /
+	// ResourceSetInputProvider) and Kustomization impersonation RBAC-403.
+	fluxOpFirstSeen state.FirstSeenLedger
+	fluxOpEmitted   state.GaugeLedger[string]
+	kustRBACEmitted state.GaugeLedger[string]
 }
 
 // NewFluxKustomizationHealthCheck builds the flux-stuck check — its
@@ -66,10 +73,12 @@ func NewFluxKustomizationHealthCheck(d *probefw.Deps) probefw.Check {
 		sourceLockHealEnabled: envx.Gate(fluxSourceLockHealEnv, true),
 	}
 	return probefw.NewManagedCheck(d, probefw.CheckSpec{
-		Name:      CheckNameFluxKustomizationHealth,
-		Gauge:     fluxKustomizationStuckGauge,
-		WhyPrefix: "flux kustomizations stuck: ",
-		Run:       c.run,
+		Name:          CheckNameFluxKustomizationHealth,
+		Gauge:         fluxKustomizationStuckGauge,
+		WhyPrefix:     "flux kustomizations stuck: ",
+		EventCooldown: fluxEventCooldown,
+		EventMaxSweep: fluxMaxEventsPerSweep,
+		Run:           c.run,
 	})
 }
 
@@ -146,6 +155,21 @@ func (p *fluxKustomizationHealthCheck) run(ctx context.Context, sc *probefw.Swee
 	// sourceNudgeHealed is the flux-source-artifact-heal ArtifactFailed source-side
 	// twin — same append-only ledger, same prune cadence.
 	p.sourceNudgeHealed.PruneExpired(now, fluxKustHealCooldown)
+	var rbacRep probefw.SweepReport
+	defer rbacRep.Close(&p.kustRBACEmitted, metrics.FluxImpersonationRBACDenied.DeleteLabelValues)
+
+	appendWhy := func(res *probefw.Result, extra string) {
+		if extra == "" {
+			return
+		}
+		res.Pass = false
+		if res.Why == "" {
+			res.Why = extra
+		} else {
+			res.Why = res.Why + "; " + extra
+		}
+	}
+
 	// The snapshot's per-GVR census memoizes the RAW error — the
 	// IsNotFound/NoMatch "Flux not installed" interpretation stays
 	// here.
@@ -153,18 +177,16 @@ func (p *fluxKustomizationHealthCheck) run(ctx context.Context, sc *probefw.Swee
 	switch {
 	case kube.IsCRDAbsent(err):
 		// CRD absent — Flux Kustomizations not installed, though GitRepository
-		// CRD might still exist independently.
+		// or Flux Operator CRDs might still exist independently.
 		kustRes := sc.Finish()
-		lockWhy := p.reconcileFluxGitRepoIndexLock(ctx, log, now)
-		if lockWhy != "" {
-			kustRes.Pass = false
-			kustRes.Why = lockWhy
-		}
+		appendWhy(&kustRes, p.reconcileFluxGitRepoIndexLock(ctx, log, now))
+		appendWhy(&kustRes, p.auditFluxOperatorResources(ctx, sc))
 		return kustRes
 	case err != nil:
 		return probefw.Result{Infra: fmt.Errorf("list kustomizations: %w", err)}
 	}
 
+	var rbacFindings []string
 	for i := range kusts {
 		kust := &kusts[i]
 		if suspended, _ := k8smeta.NestedBool(
@@ -174,6 +196,16 @@ func (p *fluxKustomizationHealthCheck) run(ctx context.Context, sc *probefw.Swee
 		cond, ok := k8smeta.ConditionOf(kust.Object, "Ready")
 		if !ok || cond.Status != "False" {
 			continue
+		}
+		// W20-7: PA3+ impersonation RBAC-403 detection. When a Kustomization
+		// fails with `is forbidden: User "system:serviceaccount:..."`, flag it
+		// and suppress futile reconcile.fluxcd.io/requestedAt nudges.
+		sa, rbacDenied := extractFluxImpersonatedSA(cond.Message)
+		if rbacDenied {
+			rbacFindings = append(rbacFindings, recordFluxImpersonationRBACDenied(
+				ctx, sc, &rbacRep, CheckNameFluxKustomizationHealth,
+				"Kustomization", fluxKustomizationGVR.GroupVersion().String(),
+				kust, sa, cond.Message))
 		}
 		// The failure must persist — lastTransitionTime is the
 		// condition's own clock; absent/malformed means the window
@@ -186,16 +218,15 @@ func (p *fluxKustomizationHealthCheck) run(ctx context.Context, sc *probefw.Swee
 		ns, name, reason := kust.GetNamespace(), kust.GetName(), cond.Reason
 		sc.Emit(ns+"/"+name+"/"+reason, []string{ns, name, reason},
 			fmt.Sprintf("%s/%s(%s)", ns, name, reason))
-		p.maybeNudgeKustomization(ctx, log, kust, reason, now)
-	}
-	res := sc.Finish()
-	if lockWhy := p.reconcileFluxGitRepoIndexLock(ctx, log, now); lockWhy != "" {
-		res.Pass = false
-		if res.Why == "" {
-			res.Why = lockWhy
-		} else {
-			res.Why = res.Why + "; " + lockWhy
+		if !rbacDenied {
+			p.maybeNudgeKustomization(ctx, log, kust, reason, now)
 		}
 	}
+	res := sc.Finish()
+	if len(rbacFindings) > 0 {
+		appendWhy(&res, "flux kustomizations impersonation rbac-403: "+strings.Join(rbacFindings, ", "))
+	}
+	appendWhy(&res, p.reconcileFluxGitRepoIndexLock(ctx, log, now))
+	appendWhy(&res, p.auditFluxOperatorResources(ctx, sc))
 	return res
 }

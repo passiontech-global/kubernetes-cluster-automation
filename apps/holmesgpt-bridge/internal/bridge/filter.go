@@ -160,6 +160,38 @@ func meetsMinSeverity(source, item, rawSeverity, minSeverity string, dropInfoByD
 	return sevRank >= minRank
 }
 
+// hasFiringWatchdogAlert reports whether an Alertmanager webhook payload
+// contains at least one firing Watchdog alert (used to stamp the out-of-band
+// watchdog heartbeat timestamp before IgnoredAlertnames suppresses it).
+func hasFiringWatchdogAlert(payload map[string]any) bool {
+	rawAlerts, ok := payload["alerts"].([]any)
+	if !ok {
+		return false
+	}
+	topStatus, _ := payload["status"].(string)
+	if strings.TrimSpace(topStatus) == "" {
+		topStatus = "firing"
+	}
+	for _, item := range rawAlerts {
+		alert, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		status, _ := alert["status"].(string)
+		if strings.TrimSpace(status) == "" {
+			status = topStatus
+		}
+		if !strings.EqualFold(strings.TrimSpace(status), "firing") {
+			continue
+		}
+		labels, _ := alert["labels"].(map[string]any)
+		if strings.TrimSpace(strVal(labels["alertname"])) == "Watchdog" {
+			return true
+		}
+	}
+	return false
+}
+
 // FilterAlertmanagerPayload keeps firing non-ignored alerts meeting MIN_SEVERITY.
 func FilterAlertmanagerPayload(payload map[string]any, ignored map[string]bool, minSeverity string) []map[string]any {
 	rawAlerts, ok := payload["alerts"].([]any)

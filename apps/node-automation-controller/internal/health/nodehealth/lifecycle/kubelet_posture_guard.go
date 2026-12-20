@@ -25,8 +25,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -51,9 +53,14 @@ func init() {
 	ctrlmetrics.Registry.MustRegister(kubeletPostureRiskGauge)
 }
 
+type kubeletPostureGuardCheck struct {
+	localhostProfileEmitted state.GaugeLedger[string]
+}
+
 // NewKubeletPostureGuardCheck builds the detect-only HeavyCadence
 // kubelet-posture-guard check.
 func NewKubeletPostureGuardCheck(d *probefw.Deps) probefw.Check {
+	c := &kubeletPostureGuardCheck{}
 	return probefw.NewManagedCheck(d, probefw.CheckSpec{
 		Name:          CheckNameKubeletPostureGuard,
 		Gauge:         kubeletPostureRiskGauge,
@@ -64,11 +71,11 @@ func NewKubeletPostureGuardCheck(d *probefw.Deps) probefw.Check {
 			Interval:   probefw.HeavyScanInterval,
 			StaggerKey: CheckNameKubeletPostureGuard,
 		},
-		Run: runKubeletPostureGuard,
+		Run: c.run,
 	})
 }
 
-func runKubeletPostureGuard(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+func (c *kubeletPostureGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
 	nodes, err := sc.Deps.AllNodes(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
@@ -91,6 +98,10 @@ func runKubeletPostureGuard(ctx context.Context, sc *probefw.SweepContext) probe
 			emitKubeletPostureRisk(ctx, sc, n, kubeletPostureReasonPodCIDRSmall, detail)
 		}
 	}
+
+	var profileRep probefw.SweepReport
+	c.auditLocalhostSecurityProfiles(ctx, sc, &profileRep)
+	profileRep.Close(&c.localhostProfileEmitted, metrics.LocalhostProfileMissing.DeleteLabelValues)
 
 	return sc.Finish()
 }

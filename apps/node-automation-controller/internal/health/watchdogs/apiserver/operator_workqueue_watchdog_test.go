@@ -71,8 +71,8 @@ func TestOperatorWatchdogTargetsComplete(t *testing.T) {
 		}
 		seen[op.name] = true
 	}
-	if len(operatorTargets) != 29 {
-		t.Fatalf("operatorTargets = %d, want 29", len(operatorTargets))
+	if len(operatorTargets) != 30 {
+		t.Fatalf("operatorTargets = %d, want 30", len(operatorTargets))
 	}
 	for _, want := range []string{
 		"source-controller", "cert-manager",
@@ -91,6 +91,8 @@ func TestOperatorWatchdogTargetsComplete(t *testing.T) {
 		"liqo-controller-manager",
 		// k0smotron + CAPI phase-0 additions.
 		"capi-controller-manager", "k0smotron-controller-manager",
+		// Wave 20-2 KRO addition.
+		"kro",
 	} {
 		if !seen[want] {
 			t.Fatalf("missing operator target %q", want)

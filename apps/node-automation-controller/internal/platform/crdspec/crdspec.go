@@ -169,4 +169,7 @@ var Specs = []CRDSpec{
 	{GVR: schema.GroupVersionResource{Group: "autoscaling.k8s.io", Version: "v1", Resource: "verticalpodautoscalers"}, Kind: "VerticalPodAutoscaler", ListKind: "VerticalPodAutoscalerList"},
 	{GVR: schema.GroupVersionResource{Group: "kyverno.io", Version: "v1", Resource: "clusterpolicies"}, Kind: "ClusterPolicy", ListKind: "ClusterPolicyList"},
 	{GVR: schema.GroupVersionResource{Group: "kyverno.io", Version: "v1", Resource: "policies"}, Kind: "Policy", ListKind: "PolicyList"},
+	{GVR: schema.GroupVersionResource{Group: "barmancloud.cnpg.io", Version: "v1", Resource: "objectstores"}, Kind: "ObjectStore", ListKind: "ObjectStoreList"},
+	{GVR: schema.GroupVersionResource{Group: "kro.run", Version: "v1", Resource: "resourcegraphdefinitions"}, Kind: "ResourceGraphDefinition", ListKind: "ResourceGraphDefinitionList"},
+	{GVR: schema.GroupVersionResource{Group: "kro.run", Version: "v1alpha1", Resource: "resourcegraphdefinitions"}, Kind: "ResourceGraphDefinition", ListKind: "ResourceGraphDefinitionList"},
 }

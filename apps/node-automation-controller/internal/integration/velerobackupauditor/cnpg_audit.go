@@ -191,6 +191,9 @@ func cnpgContinuousArchivingEnabled(obj map[string]any) bool {
 			if !ok {
 				continue
 			}
+			if enabled, hasEnabled := k8smeta.NestedBool(pm, "enabled"); hasEnabled && !enabled {
+				continue
+			}
 			if isWAL, _ := k8smeta.NestedBool(pm, "isWALArchiver"); isWAL {
 				return true
 			}

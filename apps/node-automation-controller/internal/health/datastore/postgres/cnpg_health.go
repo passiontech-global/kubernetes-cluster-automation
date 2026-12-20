@@ -21,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
@@ -92,10 +93,13 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGClusterHealth(
 	}
 	var cnpgRep, postureRep probefw.SweepReport
 	if cnpgForbidden {
+		var barmanRep probefw.SweepReport
 		cnpgRep.CarryLedgerTo(&p.emittedCNPG, "cnpg clusters list forbidden (403)", rep, nil)
 		postureRep.CarryLedgerTo(&p.emittedCNPGPosture, "cnpg clusters list forbidden (403)", rep, nil)
+		barmanRep.CarryLedgerTo(&p.emittedCNPGBarman, "cnpg clusters list forbidden (403)", rep, nil)
 		cnpgRep.Close(&p.emittedCNPG, cnpgClusterUnhealthyGauge.DeleteLabelValues)
 		postureRep.Close(&p.emittedCNPGPosture, cnpgMaxSlotWALKeepSizePostureGauge.DeleteLabelValues)
+		barmanRep.Close(&p.emittedCNPGBarman, metrics.CNPGBarmanPluginIssue.DeleteLabelValues)
 		return
 	}
 	live := map[string]bool{} // first-seen keys still holding this sweep
@@ -198,6 +202,9 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGClusterHealth(
 
 	// (7) max_slot_wal_keep_size posture audit (observe-only, ON).
 	p.checkCNPGMaxSlotWALKeepSizePosture(ctx, sc, &postureRep, clusters)
+
+	// (8) W20-1 CNPG-I plugin-barman-cloud, ObjectStore, mTLS & sync standby guard (observe-only).
+	p.checkCNPGBarmanPluginAndSyncStandby(ctx, sc, clusters)
 
 	// Resolved signatures re-arm: a phase that lands or a count that
 	// catches up drops its first-seen entry so a later flap measures

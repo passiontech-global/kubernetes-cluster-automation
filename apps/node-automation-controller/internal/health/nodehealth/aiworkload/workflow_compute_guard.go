@@ -36,10 +36,12 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -84,7 +86,8 @@ func init() {
 }
 
 type wfCompGuardCheck struct {
-	gcEnabled bool
+	gcEnabled         bool
+	buildPlaneEmitted state.GaugeLedger[string]
 }
 
 // NewWorkflowComputeGuardCheck constructs the workflow-compute-guard check.
@@ -148,30 +151,34 @@ func (c *wfCompGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) pr
 	})
 
 	anyBlocked := wfBlocked || rayBlocked || sparkBlocked || flinkBlocked
+
+	var bpRep probefw.SweepReport
+	defer bpRep.Close(&c.buildPlaneEmitted, metrics.BuildPlaneDegraded.DeleteLabelValues)
+
+	pods, podErr := d.AllPods(ctx)
+	podsOK := podErr == nil
+	if podErr != nil {
+		if apierrors.IsForbidden(podErr) {
+			log.V(1).Info("Pod list skipped (403) in workflow-compute-guard", "error", podErr)
+		} else {
+			sc.Report.InfraErr(fmt.Errorf("list pods: %w", podErr))
+		}
+		if len(sparks) > 0 || len(flinks) > 0 {
+			sc.CarryLedgerWhere("pod list error", func(_ string, lv []string) bool {
+				return len(lv) >= 4 && (lv[3] == wfCompReasonSparkOrphan || lv[3] == wfCompReasonFlinkOrphan)
+			})
+		}
+		bpRep.CarryLedger(&c.buildPlaneEmitted, "pod list error")
+	} else {
+		c.wfCompAuditBuildPlane(ctx, sc, pods, &bpRep)
+	}
+
 	if len(wfs) == 0 && len(rays) == 0 && len(sparks) == 0 && len(flinks) == 0 {
 		if !anyBlocked {
 			sc.Check.FirstSeen().Prune(func(string) bool { return false })
 		}
 		return sc.Report.Result(sc.Check.Emitted(), wfCompDegradedGauge.DeleteLabelValues,
 			"workflow compute degraded: ", ", ")
-	}
-
-	var pods []corev1.Pod
-	podsOK := true
-	if len(sparks) > 0 || len(flinks) > 0 {
-		var podErr error
-		pods, podErr = d.AllPods(ctx)
-		if podErr != nil {
-			podsOK = false
-			if apierrors.IsForbidden(podErr) {
-				log.V(1).Info("Pod list skipped (403) in workflow-compute-guard", "error", podErr)
-			} else {
-				sc.Report.InfraErr(fmt.Errorf("list pods: %w", podErr))
-			}
-			sc.CarryLedgerWhere("pod list error", func(_ string, lv []string) bool {
-				return len(lv) >= 4 && (lv[3] == wfCompReasonSparkOrphan || lv[3] == wfCompReasonFlinkOrphan)
-			})
-		}
 	}
 
 	liveFirstSeen := map[string]bool{}

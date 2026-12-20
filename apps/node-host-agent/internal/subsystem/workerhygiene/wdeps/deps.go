@@ -289,6 +289,10 @@ type Deps struct {
 	CtrUnreferencedBlobsBytes       prometheus.Gauge
 	CtrOrphanShimsCount             prometheus.Gauge
 	CtrShimRSSGrowthRateBytesPerSec prometheus.Gauge
+	// W20-10 nftables bloat & systemd-journald suppression blindness (observe-only).
+	NftablesRulesTotal         prometheus.Gauge
+	NftablesSetElementsTotal   prometheus.Gauge
+	JournaldSuppressedMessages *prometheus.CounterVec // unit
 
 	taskCfgMu    sync.Mutex
 	taskCfgCache map[string]cachedTaskConfig

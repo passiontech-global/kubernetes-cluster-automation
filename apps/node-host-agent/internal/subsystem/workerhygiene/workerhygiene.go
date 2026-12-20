@@ -258,6 +258,18 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		Name: "node_host_agent_ctr_shim_rss_growth_bytes_per_sec",
 		Help: "Positive growth slope of total in-scope containerd-shim VmRSS in bytes/sec before the 200MiB/1.5GiB cliff (observe-only).",
 	})
+	d.NftablesRulesTotal = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_nftables_rules_total",
+		Help: "Total nftables rules counted from read-only nft -j list ruleset snapshot (observe-only).",
+	})
+	d.NftablesSetElementsTotal = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_nftables_set_elements_total",
+		Help: "Total nftables set/map elements counted from read-only nft -j list ruleset snapshot (observe-only).",
+	})
+	d.JournaldSuppressedMessages = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "node_host_agent_journald_suppressed_messages_total",
+		Help: "Messages dropped by systemd-journald rate limiting parsed from the cycle journal snapshot, by bounded unit label.",
+	}, []string{"unit"})
 
 	h := &Hygiene{Deps: d, envCell: &wdeps.CycleEnv{}}
 	if err := subframe.RegisterAll(reg,
@@ -272,7 +284,9 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		d.CalicoRouteStallActive, d.CalicoRestartLockDeferred,
 		d.CtrDetachedSnapshotsCount, d.CtrDetachedSnapshotsBytes,
 		d.CtrUnreferencedBlobsCount, d.CtrUnreferencedBlobsBytes,
-		d.CtrOrphanShimsCount, d.CtrShimRSSGrowthRateBytesPerSec); err != nil {
+		d.CtrOrphanShimsCount, d.CtrShimRSSGrowthRateBytesPerSec,
+		d.NftablesRulesTotal, d.NftablesSetElementsTotal,
+		d.JournaldSuppressedMessages); err != nil {
 		return nil, fmt.Errorf("register workerhygiene metrics: %w", err)
 	}
 	h.initChecks()

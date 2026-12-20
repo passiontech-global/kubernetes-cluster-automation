@@ -725,3 +725,103 @@ func TestPullSecretAuditorCachesGetSecretByUIDAndRV(t *testing.T) {
 		t.Fatalf("bumped RV secret Get count = %d, want 2", getCount)
 	}
 }
+
+// W20-6: K8s 1.35+ OCI ImageVolume (spec.volumes[].image.reference) pulling
+// from a private registry without imagePullSecrets must flag MissingImagePullSecret
+// while public/exempt registries and pods with pullSecrets pass.
+func TestMissingImagePullSecretOCIImageVolume(t *testing.T) {
+	imagePullSecretUnhealthyGauge.Reset()
+	imagePullMissingSecretGauge.Reset()
+
+	// 1. Pod with private OCI ImageVolume and NO imagePullSecrets -> must flag.
+	podMissing := probetest.PodWithPhase("apps", "model-pod", corev1.PodRunning, true, time.Hour)
+	podMissing.UID = "uid-imgvol-pod"
+	podMissing.Spec.Containers = []corev1.Container{{Name: "app", Image: "ghcr.io/org/app:v1"}}
+	podMissing.Spec.Volumes = []corev1.Volume{{
+		Name: "weights",
+		VolumeSource: corev1.VolumeSource{
+			Image: &corev1.ImageVolumeSource{
+				Reference: "registry.private.internal/ml/weights@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			},
+		},
+	}}
+
+	// 2. Deployment with private OCI ImageVolume and NO imagePullSecrets -> must flag.
+	depMissing := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "model-deploy", UID: "uid-imgvol-dep"},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "app", Image: "docker.io/library/nginx:1.27"}},
+					Volumes: []corev1.Volume{{
+						Name: "artifact",
+						VolumeSource: corev1.VolumeSource{
+							Image: &corev1.ImageVolumeSource{
+								Reference: "harbor.corp.local/team/data@sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+							},
+						},
+					}},
+				},
+			},
+		},
+	}
+
+	// 3. Pod with private OCI ImageVolume AND imagePullSecrets -> must pass.
+	podWithSecret := pullPod("apps", "model-authed", "regcred")
+	podWithSecret.Spec.Containers = []corev1.Container{{Name: "app", Image: "ghcr.io/org/app:v1"}}
+	podWithSecret.Spec.Volumes = []corev1.Volume{{
+		Name: "weights",
+		VolumeSource: corev1.VolumeSource{
+			Image: &corev1.ImageVolumeSource{
+				Reference: "registry.private.internal/ml/weights@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			},
+		},
+	}}
+
+	// 4. Pod with public/exempt OCI ImageVolume and NO imagePullSecrets -> must pass.
+	podPublic := probetest.PodWithPhase("apps", "model-public", corev1.PodRunning, true, time.Hour)
+	podPublic.Spec.Containers = []corev1.Container{{Name: "app", Image: "ghcr.io/org/app:v1"}}
+	podPublic.Spec.Volumes = []corev1.Volume{
+		{
+			Name: "public-ghcr",
+			VolumeSource: corev1.VolumeSource{
+				Image: &corev1.ImageVolumeSource{Reference: "ghcr.io/org/public-model@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+			},
+		},
+		{
+			Name: "public-prefix",
+			VolumeSource: corev1.VolumeSource{
+				Image: &corev1.ImageVolumeSource{Reference: "registry.passiontech.xyz/passiontech-public/data@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+			},
+		},
+	}
+
+	sec := dockerSecret("apps", "regcred", `{"auths":{"registry.private.internal":{"auth":"dXNlcjpwYXNz"}}}`)
+	cs := fake.NewSimpleClientset(podMissing, depMissing, podWithSecret, podPublic, sec)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewImagePullSecretAuditorCheck(p))
+	if res.Pass {
+		t.Fatal("expected FAIL for missing imagePullSecrets on OCI ImageVolume workloads")
+	}
+
+	if m := probetest.FindMetric(t, "node_automation_imagepull_missing_secret", map[string]string{
+		"namespace": "apps", "kind": "Pod", "name": "model-pod", "registry": "registry.private.internal",
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected missing pull secret gauge=1 for Pod/model-pod, got %v", m)
+	}
+	if m := probetest.FindMetric(t, "node_automation_imagepull_missing_secret", map[string]string{
+		"namespace": "apps", "kind": "Deployment", "name": "model-deploy", "registry": "harbor.corp.local",
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected missing pull secret gauge=1 for Deployment/model-deploy, got %v", m)
+	}
+	if m := probetest.FindMetric(t, "node_automation_imagepull_missing_secret", map[string]string{
+		"namespace": "apps", "kind": "Pod", "name": "model-authed", "registry": "registry.private.internal",
+	}); m != nil {
+		t.Fatalf("did not expect gauge for Pod with imagePullSecrets, got %v", m)
+	}
+	if m := probetest.FindMetric(t, "node_automation_imagepull_missing_secret", map[string]string{
+		"namespace": "apps", "kind": "Pod", "name": "model-public", "registry": "ghcr.io",
+	}); m != nil {
+		t.Fatalf("did not expect gauge for public OCI ImageVolume, got %v", m)
+	}
+}

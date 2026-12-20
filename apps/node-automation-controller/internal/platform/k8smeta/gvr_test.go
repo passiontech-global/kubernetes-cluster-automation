@@ -15,6 +15,7 @@ var registryGVRs = []schema.GroupVersionResource{
 	GVRHelmReleaseV2, GVRHelmReleaseV2Beta2,
 	GVRFluxKustomization, GVRFluxHelmChart, GVRFluxGitRepository,
 	GVRFluxHelmRepository, GVRFluxOCIRepository, GVRFluxBucket,
+	GVRFluxInstance, GVRFluxResourceSet, GVRFluxResourceSetInputProvider,
 	GVRCertificate, GVRCertificateRequest, GVRACMEOrder, GVRACMEChallenge,
 	GVRExternalSecretV1, GVRExternalSecretV1Beta1,
 	GVRSecretStoreV1, GVRSecretStoreV1Beta1,
@@ -37,6 +38,7 @@ var registryGVRs = []schema.GroupVersionResource{
 	GVRReferenceGrantV1, GVRReferenceGrantV1Beta1, GVRReferenceGrantV1Alpha2,
 	GVRVolumeSnapshot, GVRVolumeSnapshotContent,
 	GVRResourceClaim,
+	GVRBarmanObjectStore, GVRKRORGDV1, GVRKRORGD,
 }
 
 // TestGVRRegistrySanity: every entry must carry a version and a
@@ -87,6 +89,7 @@ func TestGVRRegistrySlices(t *testing.T) {
 		"CiliumBGPNodeConfigGVRs": CiliumBGPNodeConfigGVRs,
 		"TLSRouteGVRs":            TLSRouteGVRs,
 		"ReferenceGrantGVRs":      ReferenceGrantGVRs,
+		"KRORGDGVRs":              KRORGDGVRs,
 	} {
 		if len(s) == 0 {
 			t.Errorf("%s is empty", name)
@@ -111,6 +114,9 @@ func TestGVRRegistrySlices(t *testing.T) {
 	}
 	if ReferenceGrantGVRs[0].Version != "v1" {
 		t.Fatalf("ReferenceGrantGVRs order = %v", ReferenceGrantGVRs)
+	}
+	if len(KRORGDGVRs) != 2 || KRORGDGVRs[0] != GVRKRORGDV1 || KRORGDGVRs[1] != GVRKRORGD {
+		t.Fatalf("KRORGDGVRs order = %v", KRORGDGVRs)
 	}
 }
 

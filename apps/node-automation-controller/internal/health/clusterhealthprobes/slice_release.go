@@ -100,4 +100,6 @@ var checkSliceConsumers = map[string][]probefw.SweepSliceKind{
 	"cilium-bpf-map-pressure":            {probefw.SliceEvents},
 	"mesh-retry-storm-guard":             {probefw.SliceCRDs, probefw.SliceUnstructReads},
 	"scheduler-fragmentation-guard":      {probefw.SliceReplicaSets},
+	"kro-rgd-health-guard":               {probefw.SliceCRDs, probefw.SliceUnstructReads},
+	"image-resilience-auditor":           {probefw.SliceEvents},
 }

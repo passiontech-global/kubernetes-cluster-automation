@@ -3,7 +3,7 @@
 controller-runtime operator replacing the shell-operator Deployment +
 bash hooks for node lifecycle automation. All logic is compiled in —
 no shell, no `kubectl`/`jq`/`curl` forks. One binary runs 34 wired
-modules (33 `moduleRows` + `cluster-health-probes`) plus a 160-check
+modules (33 `moduleRows` + `cluster-health-probes`) plus a 161-check
 cluster-health sweep, grouped in six domain
 trees; the interface contract is Prometheus metrics on
 `:9115/metrics` plus `/healthz`+`/readyz` on `:8081` (kept
@@ -115,9 +115,9 @@ byte-stable with the shell-operator alerts).
   subpackage (the linkerd checks + their shared markers behind one
   facade with `NewX` constructors — registry rows point there, duty
   logic stays out of the nethealth root). The 34 runnable rows (33
-  `moduleRows` + `cluster-health-probes`) and 160 health `CheckReg`
+  `moduleRows` + `cluster-health-probes`) and 161 health `CheckReg`
   rows are pinned by `registry_test.go`, `TestCheckRegSweepOrder` and
-  the 160-row `fleetCheckRegs` roster in `clusterhealthprobes`' tests.
+  the 161-row `fleetCheckRegs` roster in `clusterhealthprobes`' tests.
   Cross-TREE topology identifiers (linkerd control-plane names,
   dragonfly operator namespace) live once, in
   `internal/platform/kube/domains.go` — the platform sharing layer

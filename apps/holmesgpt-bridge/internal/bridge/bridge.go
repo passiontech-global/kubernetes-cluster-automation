@@ -91,6 +91,7 @@ type Bridge struct {
 
 	queue                *priorityQueue
 	workerAlive          atomic.Bool
+	watchdogLastReceived atomic.Int64
 	fastPathMu           sync.Mutex
 	fastPathQueue        []fastPathItem
 	fastPathWorkers      int

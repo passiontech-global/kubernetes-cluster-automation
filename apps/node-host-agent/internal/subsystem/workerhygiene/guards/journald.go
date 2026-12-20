@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -54,6 +56,10 @@ type JournaldCheck struct {
 	// envs) falls back to a direct JournalFn read.
 	once func() string
 	ok   func() bool
+	// prevSuppressedLines tracks matching rate-limit suppression lines seen in
+	// the previous rolling cycle snapshot so overlapping 10m windows never
+	// double-count node_host_agent_journald_suppressed_messages_total.
+	prevSuppressedLines map[string]int
 }
 
 // newJournaldIntegrity wires the shared pipeline to this check's
@@ -241,6 +247,122 @@ func isJournaldCorruptionDiagnostic(out string) bool {
 // Name returns the check label / WD_SIG key.
 func (c *JournaldCheck) Name() string { return wdeps.CheckJournald }
 
+var journaldSuppressedRE = regexp.MustCompile(`(?i)\bSuppressed\s+(\d+)\s+messages?\s+from\s+(\S+)`)
+
+var criticalJournaldUnits = []string{"k0sworker", "k0scontroller", "containerd", "nebula"}
+
+// normalizeJournaldSuppressedUnit maps a raw unit/cgroup token from
+// systemd-journald's "Suppressed N messages from <unit>" line to a strictly
+// bounded Prometheus label value.
+func normalizeJournaldSuppressedUnit(raw string) string {
+	s := strings.ToLower(strings.TrimRight(strings.TrimSpace(raw), ".,;:)]}'\""))
+	if idx := strings.LastIndexByte(s, '/'); idx >= 0 {
+		s = s[idx+1:]
+	}
+	s = strings.TrimSuffix(s, ".service")
+	if at := strings.IndexByte(s, '@'); at >= 0 {
+		s = s[:at]
+	}
+	switch {
+	case strings.HasPrefix(s, "k0sworker"):
+		return "k0sworker"
+	case strings.HasPrefix(s, "k0scontroller"):
+		return "k0scontroller"
+	case strings.Contains(s, "containerd"):
+		return "containerd"
+	case strings.HasPrefix(s, "nebula"):
+		return "nebula"
+	case strings.HasPrefix(s, "kubelet"):
+		return "kubelet"
+	case strings.HasPrefix(s, "cilium"):
+		return "cilium"
+	default:
+		return "other"
+	}
+}
+
+func isCriticalJournaldUnit(unit string) bool {
+	switch unit {
+	case "k0sworker", "k0scontroller", "containerd", "nebula":
+		return true
+	default:
+		return false
+	}
+}
+
+type parsedSuppressionLine struct {
+	unit  string
+	count int64
+}
+
+// observeJournaldSuppressions scans the already-fetched cycle journal snapshot
+// (zero extra journalctl forks) for systemd-journald rate-limit drop lines,
+// increments node_host_agent_journald_suppressed_messages_total{unit} for newly
+// seen lines, and emits a structured suspect log for critical units.
+func (c *JournaldCheck) observeJournaldSuppressions(out string) {
+	if strings.TrimSpace(out) == "" {
+		c.prevSuppressedLines = nil
+		return
+	}
+	var (
+		curLines map[string]int
+		order    []string
+		parsed   map[string]parsedSuppressionLine
+	)
+	for line := range strings.SplitSeq(out, "\n") {
+		m := journaldSuppressedRE.FindStringSubmatch(line)
+		if len(m) < 3 {
+			continue
+		}
+		n, err := strconv.ParseInt(m[1], 10, 64)
+		if err != nil || n <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(line)
+		if curLines == nil {
+			curLines = map[string]int{}
+			parsed = map[string]parsedSuppressionLine{}
+		}
+		if _, exists := curLines[key]; !exists {
+			order = append(order, key)
+			parsed[key] = parsedSuppressionLine{
+				unit:  normalizeJournaldSuppressedUnit(m[2]),
+				count: n,
+			}
+		}
+		curLines[key]++
+	}
+	if len(curLines) == 0 {
+		c.prevSuppressedLines = nil
+		return
+	}
+	critAdded := map[string]int64{}
+	for _, key := range order {
+		delta := curLines[key] - c.prevSuppressedLines[key]
+		if delta <= 0 {
+			continue
+		}
+		p := parsed[key]
+		added := int64(delta) * p.count
+		if c.d.JournaldSuppressedMessages != nil {
+			c.d.JournaldSuppressedMessages.WithLabelValues(p.unit).Add(float64(added))
+		}
+		if isCriticalJournaldUnit(p.unit) {
+			critAdded[p.unit] += added
+		}
+	}
+	c.prevSuppressedLines = curLines
+	for _, u := range criticalJournaldUnits {
+		if n := critAdded[u]; n > 0 {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: journald-suppression unit=%s suppressed=%d messages", u, n))
+			logger().Warn("systemd-journald rate-limit suppression detected on critical unit",
+				"unit", u,
+				"suppressed_messages", n)
+		}
+	}
+}
+
 // Run executes one journald-integrity round.
 func (c *JournaldCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	if c.d.Gated(e, wdeps.CheckJournald) {
@@ -252,6 +374,9 @@ func (c *JournaldCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	c.once = e.JournalOnce
 	c.ok = e.JournalOK
 	v := c.ig.Classify(ctx)
+	if v.Err == nil {
+		c.observeJournaldSuppressions(v.Out)
+	}
 	// journal-unreadable accounting: when e.JournalOnce ran, it already
 	// fed JournalReads on ClassOK, ClassFailed, and ClassFilesGone. Only
 	// ClassEmpty (quiet/empty window disambiguated by JournalAnyFn) or a
