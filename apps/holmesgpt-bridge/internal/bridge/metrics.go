@@ -114,11 +114,6 @@ func (b *Bridge) RenderPrometheus() string {
 		lines = append(lines, fmt.Sprintf(`holmes_bridge_investigations_total{source="%s",status="%s"} %d`, k[0], k[1], inv[k]))
 	}
 
-	unauthDefault := 0
-	if strings.TrimSpace(b.cfg.WebhookAuthToken) == "" && !b.cfg.AllowUnauthenticatedWebhooks {
-		unauthDefault = 1
-	}
-
 	lines = append(lines,
 		"# HELP holmes_bridge_rate_limit_cooldown_remaining_seconds Remaining HolmesGPT 429 cooldown seconds.",
 		"# TYPE holmes_bridge_rate_limit_cooldown_remaining_seconds gauge",
@@ -128,7 +123,7 @@ func (b *Bridge) RenderPrometheus() string {
 		fmt.Sprintf("holmes_bridge_storm_coalesced_total %d", b.stormCoalescedTotal.Load()),
 		"# HELP holmes_bridge_deprecated_defaults_active 1 when a deprecated fallback default is active (will be removed in a future release).",
 		"# TYPE holmes_bridge_deprecated_defaults_active gauge",
-		fmt.Sprintf(`holmes_bridge_deprecated_defaults_active{kind="unauthenticated_webhooks"} %d`, unauthDefault),
+		`holmes_bridge_deprecated_defaults_active{kind="unauthenticated_webhooks"} 0`,
 		"# HELP holmes_bridge_fast_path_queue_depth Current number of queued fast-path critical self-heal alerts.",
 		"# TYPE holmes_bridge_fast_path_queue_depth gauge",
 		fmt.Sprintf("holmes_bridge_fast_path_queue_depth %d", b.fastPathQueueDepth()),

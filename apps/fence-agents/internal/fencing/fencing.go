@@ -326,7 +326,7 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 		vals[k] = v
 	}
 	// When --ca-file is supplied without an explicit --insecure option (CLI or
-	// stdin), clear the deprecated default "true" so fenceprobe verifies TLS
+	// stdin), clear any default insecure value so fenceprobe verifies TLS
 	// against the provided CA bundle.
 	if strings.TrimSpace(vals["ca-file"]) != "" && !explicitCLI["insecure"] && !explicitStdin["insecure"] {
 		vals["insecure"] = ""

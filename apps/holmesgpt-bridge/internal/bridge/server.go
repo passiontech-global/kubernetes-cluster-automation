@@ -37,6 +37,7 @@ func (b *Bridge) ServeMux() *http.ServeMux {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		if b.workerAlive.Load() && isValidHTTPURL(b.cfg.HolmesURL) &&
 			(b.cfg.TelegramAPIBase == "" || isValidHTTPURL(b.cfg.TelegramAPIBase)) &&
+			b.webhookAuthReady() &&
 			b.cfg.TelegramBotToken != "" && strings.TrimSpace(b.cfg.TelegramChatID) != "" {
 			_, _ = w.Write([]byte("ready\n"))
 			return
@@ -72,18 +73,22 @@ func writeJSONStatus(w http.ResponseWriter, status int, body string) {
 	_, _ = w.Write([]byte(body))
 }
 
+func (b *Bridge) webhookAuthReady() bool {
+	return b.cfg.AllowUnauthenticatedWebhooks || strings.TrimSpace(b.cfg.WebhookAuthToken) != ""
+}
+
 func (b *Bridge) authTokenForSource(source string) string {
 	if source == "selfheal" {
 		if tok := strings.TrimSpace(b.cfg.SelfHealWebhookAuthToken); tok != "" {
 			return tok
 		}
 	}
-	return b.cfg.WebhookAuthToken
+	return strings.TrimSpace(b.cfg.WebhookAuthToken)
 }
 
 func isBearerAuthorizedFor(r *http.Request, expected string) bool {
 	if expected == "" {
-		return true
+		return false
 	}
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
 	if len(auth) < 7 || !strings.EqualFold(auth[:7], "Bearer ") {
@@ -106,6 +111,10 @@ func (b *Bridge) rejectUnauthorized(w http.ResponseWriter, source string) {
 
 func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source string) {
 	authSecret := b.authTokenForSource(source)
+	if authSecret == "" && !b.cfg.AllowUnauthenticatedWebhooks {
+		b.rejectUnauthorized(w, source)
+		return
+	}
 	authEnabled := authSecret != ""
 	bearerOK := false
 	sigHeader := ""
@@ -632,9 +641,9 @@ func runWithHandlerWrapper(ctx context.Context, cfg Config, wrapWebhook func(htt
 	}
 	if strings.TrimSpace(cfg.WebhookAuthToken) == "" && !cfg.AllowUnauthenticatedWebhooks {
 		if strings.TrimSpace(cfg.SelfHealWebhookAuthToken) == "" {
-			log.Warn("DEPRECATION: WEBHOOK_AUTH_TOKEN is unset and ALLOW_UNAUTHENTICATED_WEBHOOKS is not true; /webhook/* endpoints are unauthenticated (future releases will fail closed)")
+			log.Warn("WEBHOOK_AUTH_TOKEN is unset and ALLOW_UNAUTHENTICATED_WEBHOOKS is not true; /readyz will remain unready and /webhook/* requests will return 401 Unauthorized")
 		} else {
-			log.Warn("DEPRECATION: WEBHOOK_AUTH_TOKEN is unset and ALLOW_UNAUTHENTICATED_WEBHOOKS is not true; /webhook/alertmanager and /webhook/flux are unauthenticated (future releases will fail closed)")
+			log.Warn("WEBHOOK_AUTH_TOKEN is unset and ALLOW_UNAUTHENTICATED_WEBHOOKS is not true; /readyz will remain unready and /webhook/alertmanager and /webhook/flux requests will return 401 Unauthorized")
 		}
 	}
 	if strings.TrimSpace(cfg.TelegramChatID) == "" {

@@ -92,15 +92,16 @@ func TestStormModeBelowThresholdAndSlidingWindowExpiry(t *testing.T) {
 	}
 
 	b := New(Config{
-		ClusterName:      "prod",
-		HolmesURL:        "http://holmes.local/api/chat",
-		TelegramBotToken: "tok",
-		DedupTTL:         30 * time.Minute,
-		QueueMaxSize:     100,
-		StormWindow:      120 * time.Second,
-		StormThreshold:   8,
-		StormMaxBuffer:   50,
-		StormFlushWindow: 3 * time.Minute,
+		ClusterName:                  "prod",
+		HolmesURL:                    "http://holmes.local/api/chat",
+		AllowUnauthenticatedWebhooks: true,
+		TelegramBotToken:             "tok",
+		DedupTTL:                     30 * time.Minute,
+		QueueMaxSize:                 100,
+		StormWindow:                  120 * time.Second,
+		StormThreshold:               8,
+		StormMaxBuffer:               50,
+		StormFlushWindow:             3 * time.Minute,
 	}, nil)
 	b.now = timex.Clock(nowFn)
 	mux := b.ServeMux()
@@ -173,19 +174,20 @@ func TestStormModeLayerRankingPromptDigestAnd50CapFlush(t *testing.T) {
 	defer srv.Close()
 
 	b := New(Config{
-		ClusterName:           "prod",
-		TelegramChatID:        "-1001",
-		TelegramBotToken:      "tok",
-		TelegramAPIBase:       srv.URL,
-		HolmesURL:             srv.URL + "/api/chat",
-		HolmesTimeout:         5 * time.Second,
-		DedupTTL:              30 * time.Minute,
-		QueueMaxSize:          100,
-		TelegramMaxRetryAfter: time.Second,
-		StormWindow:           120 * time.Second,
-		StormThreshold:        8,
-		StormMaxBuffer:        50,
-		StormFlushWindow:      3 * time.Minute,
+		ClusterName:                  "prod",
+		TelegramChatID:               "-1001",
+		TelegramBotToken:             "tok",
+		TelegramAPIBase:              srv.URL,
+		HolmesURL:                    srv.URL + "/api/chat",
+		AllowUnauthenticatedWebhooks: true,
+		HolmesTimeout:                5 * time.Second,
+		DedupTTL:                     30 * time.Minute,
+		QueueMaxSize:                 100,
+		TelegramMaxRetryAfter:        time.Second,
+		StormWindow:                  120 * time.Second,
+		StormThreshold:               8,
+		StormMaxBuffer:               50,
+		StormFlushWindow:             3 * time.Minute,
 	}, srv.Client())
 	b.now = timex.Clock(nowFn)
 	mux := b.ServeMux()
@@ -326,15 +328,16 @@ func TestStormMode3MinTimerFlushAndDeterministicClock(t *testing.T) {
 	var capturedTimer *fakeStormTimer
 
 	b := New(Config{
-		ClusterName:      "prod",
-		HolmesURL:        "http://holmes.local/api/chat",
-		TelegramBotToken: "tok",
-		DedupTTL:         30 * time.Minute,
-		QueueMaxSize:     100,
-		StormWindow:      120 * time.Second,
-		StormThreshold:   8,
-		StormMaxBuffer:   50,
-		StormFlushWindow: 3 * time.Minute,
+		ClusterName:                  "prod",
+		HolmesURL:                    "http://holmes.local/api/chat",
+		AllowUnauthenticatedWebhooks: true,
+		TelegramBotToken:             "tok",
+		DedupTTL:                     30 * time.Minute,
+		QueueMaxSize:                 100,
+		StormWindow:                  120 * time.Second,
+		StormThreshold:               8,
+		StormMaxBuffer:               50,
+		StormFlushWindow:             3 * time.Minute,
 	}, nil)
 	b.now = timex.Clock(nowFn)
 	b.stormAfterFunc = func(_ time.Duration, fn func()) stormTimerHandle {
@@ -412,19 +415,20 @@ func TestStormModeGracefulShutdownFlush(t *testing.T) {
 	defer srv.Close()
 
 	b := New(Config{
-		ClusterName:           "prod",
-		TelegramChatID:        "-1001",
-		TelegramBotToken:      "tok",
-		TelegramAPIBase:       srv.URL,
-		HolmesURL:             srv.URL + "/api/chat",
-		HolmesTimeout:         5 * time.Second,
-		DedupTTL:              30 * time.Minute,
-		QueueMaxSize:          100,
-		TelegramMaxRetryAfter: time.Second,
-		StormWindow:           120 * time.Second,
-		StormThreshold:        8,
-		StormMaxBuffer:        50,
-		StormFlushWindow:      3 * time.Minute,
+		ClusterName:                  "prod",
+		TelegramChatID:               "-1001",
+		TelegramBotToken:             "tok",
+		TelegramAPIBase:              srv.URL,
+		HolmesURL:                    srv.URL + "/api/chat",
+		AllowUnauthenticatedWebhooks: true,
+		HolmesTimeout:                5 * time.Second,
+		DedupTTL:                     30 * time.Minute,
+		QueueMaxSize:                 100,
+		TelegramMaxRetryAfter:        time.Second,
+		StormWindow:                  120 * time.Second,
+		StormThreshold:               8,
+		StormMaxBuffer:               50,
+		StormFlushWindow:             3 * time.Minute,
 	}, srv.Client())
 	mux := b.ServeMux()
 
@@ -494,19 +498,20 @@ func TestTwoTierPriorityQueuePreemptionBackpressureAndDrain(t *testing.T) {
 	defer srv.Close()
 
 	b := New(Config{
-		ClusterName:           "prod",
-		TelegramChatID:        "-1001",
-		TelegramBotToken:      "tok",
-		TelegramAPIBase:       srv.URL,
-		HolmesURL:             srv.URL + "/api/chat",
-		HolmesTimeout:         5 * time.Second,
-		DedupTTL:              30 * time.Minute,
-		QueueMaxSize:          6,
-		TelegramMaxRetryAfter: time.Second,
-		StormWindow:           120 * time.Second,
-		StormThreshold:        50, // keep storm disabled for pure queue preemption test
-		StormMaxBuffer:        50,
-		StormFlushWindow:      3 * time.Minute,
+		ClusterName:                  "prod",
+		TelegramChatID:               "-1001",
+		TelegramBotToken:             "tok",
+		TelegramAPIBase:              srv.URL,
+		HolmesURL:                    srv.URL + "/api/chat",
+		AllowUnauthenticatedWebhooks: true,
+		HolmesTimeout:                5 * time.Second,
+		DedupTTL:                     30 * time.Minute,
+		QueueMaxSize:                 6,
+		TelegramMaxRetryAfter:        time.Second,
+		StormWindow:                  120 * time.Second,
+		StormThreshold:               50, // keep storm disabled for pure queue preemption test
+		StormMaxBuffer:               50,
+		StormFlushWindow:             3 * time.Minute,
 	}, srv.Client())
 	mux := b.ServeMux()
 
@@ -644,19 +649,20 @@ func TestStormJobTelegramFailureShortensAllDedupEntriesAndRollsBackOnShutdown(t 
 	defer srv.Close()
 
 	b := New(Config{
-		ClusterName:           "prod",
-		TelegramChatID:        "-1001",
-		TelegramBotToken:      "tok",
-		TelegramAPIBase:       srv.URL,
-		HolmesURL:             srv.URL + "/api/chat",
-		HolmesTimeout:         5 * time.Second,
-		DedupTTL:              30 * time.Minute,
-		QueueMaxSize:          20,
-		TelegramMaxRetryAfter: time.Second,
-		StormWindow:           120 * time.Second,
-		StormThreshold:        2,
-		StormMaxBuffer:        2,
-		StormFlushWindow:      3 * time.Minute,
+		ClusterName:                  "prod",
+		TelegramChatID:               "-1001",
+		TelegramBotToken:             "tok",
+		TelegramAPIBase:              srv.URL,
+		HolmesURL:                    srv.URL + "/api/chat",
+		AllowUnauthenticatedWebhooks: true,
+		HolmesTimeout:                5 * time.Second,
+		DedupTTL:                     30 * time.Minute,
+		QueueMaxSize:                 20,
+		TelegramMaxRetryAfter:        time.Second,
+		StormWindow:                  120 * time.Second,
+		StormThreshold:               2,
+		StormMaxBuffer:               2,
+		StormFlushWindow:             3 * time.Minute,
 	}, srv.Client())
 	b.now = timex.Clock(nowFn)
 	mux := b.ServeMux()
@@ -724,15 +730,16 @@ func TestStormExpiryHB2BatchNoDedupBlackhole(t *testing.T) {
 	}
 
 	b := New(Config{
-		ClusterName:      "prod",
-		HolmesURL:        "http://holmes.local/api/chat",
-		TelegramBotToken: "tok",
-		DedupTTL:         30 * time.Minute,
-		QueueMaxSize:     100,
-		StormWindow:      120 * time.Second,
-		StormThreshold:   8,
-		StormMaxBuffer:   50,
-		StormFlushWindow: 3 * time.Minute,
+		ClusterName:                  "prod",
+		HolmesURL:                    "http://holmes.local/api/chat",
+		AllowUnauthenticatedWebhooks: true,
+		TelegramBotToken:             "tok",
+		DedupTTL:                     30 * time.Minute,
+		QueueMaxSize:                 100,
+		StormWindow:                  120 * time.Second,
+		StormThreshold:               8,
+		StormMaxBuffer:               50,
+		StormFlushWindow:             3 * time.Minute,
 	}, nil)
 	b.now = timex.Clock(nowFn)
 	b.stormAfterFunc = func(_ time.Duration, fn func()) stormTimerHandle {
@@ -840,16 +847,17 @@ func TestStormExpiryHB2BatchNoDedupBlackhole(t *testing.T) {
 
 func TestAlertmanagerP0SeverityRankingAndFiltering(t *testing.T) {
 	b := New(Config{
-		ClusterName:      "prod",
-		HolmesURL:        "http://holmes.local/api/chat",
-		TelegramBotToken: "tok",
-		DedupTTL:         30 * time.Minute,
-		QueueMaxSize:     20,
-		MinSeverity:      "critical",
-		StormWindow:      120 * time.Second,
-		StormThreshold:   50,
-		StormMaxBuffer:   50,
-		StormFlushWindow: 3 * time.Minute,
+		ClusterName:                  "prod",
+		HolmesURL:                    "http://holmes.local/api/chat",
+		AllowUnauthenticatedWebhooks: true,
+		TelegramBotToken:             "tok",
+		DedupTTL:                     30 * time.Minute,
+		QueueMaxSize:                 20,
+		MinSeverity:                  "critical",
+		StormWindow:                  120 * time.Second,
+		StormThreshold:               50,
+		StormMaxBuffer:               50,
+		StormFlushWindow:             3 * time.Minute,
 	}, nil)
 	mux := b.ServeMux()
 
@@ -868,15 +876,16 @@ func TestAlertmanagerP0SeverityRankingAndFiltering(t *testing.T) {
 	// In a 7-alert normal batch with 6 warnings first and 1 severity=p0 last,
 	// sortAlertsBySeverityDesc must promote P0Outage to #1 (never omitted!) and set Severity="p0".
 	bUnfiltered := New(Config{
-		ClusterName:      "prod",
-		HolmesURL:        "http://holmes.local/api/chat",
-		TelegramBotToken: "tok",
-		DedupTTL:         30 * time.Minute,
-		QueueMaxSize:     20,
-		StormWindow:      120 * time.Second,
-		StormThreshold:   50,
-		StormMaxBuffer:   50,
-		StormFlushWindow: 3 * time.Minute,
+		ClusterName:                  "prod",
+		HolmesURL:                    "http://holmes.local/api/chat",
+		AllowUnauthenticatedWebhooks: true,
+		TelegramBotToken:             "tok",
+		DedupTTL:                     30 * time.Minute,
+		QueueMaxSize:                 20,
+		StormWindow:                  120 * time.Second,
+		StormThreshold:               50,
+		StormMaxBuffer:               50,
+		StormFlushWindow:             3 * time.Minute,
 	}, nil)
 	muxUnfiltered := bUnfiltered.ServeMux()
 	_ = mux

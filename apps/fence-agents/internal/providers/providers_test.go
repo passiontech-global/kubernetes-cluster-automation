@@ -535,7 +535,7 @@ func TestVirtualizorTLSAndDoneVariants(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Default insecure=true connects to self-signed TLS server and warns on stderr.
+	// Default insecure=false enables TLS verification (rejecting self-signed srv) with no warning.
 	var out, errBuf bytes.Buffer
 	code := fencing.Run(t.Context(), VirtualizorSpec(), []string{
 		"--api-url", srv.URL,
@@ -543,11 +543,30 @@ func TestVirtualizorTLSAndDoneVariants(t *testing.T) {
 		"--api-pass", "vp",
 		"-o", "monitor",
 	}, "v1.0.0", nil, &out, &errBuf)
+	if code != fencing.ExitError {
+		t.Fatalf("default insecure=false monitor should reject self-signed TLS server, got code=%d err=%s", code, errBuf.String())
+	}
+	if strings.Contains(strings.ToLower(errBuf.String()), "disabled") {
+		t.Fatalf("default insecure=false should not log TLS-disabled warning: %q", errBuf.String())
+	}
+
+	// Explicit --insecure=true connects to self-signed TLS server and warns on stderr (no DEPRECATION).
+	errBuf.Reset()
+	code = fencing.Run(t.Context(), VirtualizorSpec(), []string{
+		"--api-url", srv.URL,
+		"--api-key", "vk",
+		"--api-pass", "vp",
+		"--insecure=true",
+		"-o", "monitor",
+	}, "v1.0.0", nil, &out, &errBuf)
 	if code != fencing.ExitOK {
-		t.Fatalf("default insecure monitor failed: code=%d err=%s", code, errBuf.String())
+		t.Fatalf("explicit insecure=true monitor failed: code=%d err=%s", code, errBuf.String())
 	}
 	if !strings.Contains(strings.ToLower(errBuf.String()), "tls") || !strings.Contains(strings.ToLower(errBuf.String()), "disabled") {
 		t.Fatalf("expected TLS warning on stderr, got: %q", errBuf.String())
+	}
+	if strings.Contains(errBuf.String(), "DEPRECATION") {
+		t.Fatalf("unexpected DEPRECATION warning on stderr: %q", errBuf.String())
 	}
 
 	// Explicit --insecure false / 0 / no must enable TLS verification (rejecting self-signed srv).
@@ -579,15 +598,21 @@ func TestVirtualizorTLSAndDoneVariants(t *testing.T) {
 		t.Fatal("expected error for invalid --insecure=maybe")
 	}
 
+	// Verify MetadataXML advertises insecure default="false".
+	if meta := fencing.MetadataXML(VirtualizorSpec()); !strings.Contains(meta, `name="insecure"`) || !strings.Contains(meta, `default="false"`) {
+		t.Fatalf("expected MetadataXML insecure default=\"false\", got:\n%s", meta)
+	}
+
 	// Verify SetPowerStatus done variants: bool true, numeric 1, string "1", string "true".
 	errBuf.Reset()
 	sess, err := VirtualizorSpec().Connect(fencing.WithStderr(t.Context(), &errBuf), map[string]string{
 		"api-url":  srv.URL,
 		"api-key":  "vk",
 		"api-pass": "vp",
+		"insecure": "true",
 	})
 	if err != nil {
-		t.Fatalf("connect with default insecure: %v", err)
+		t.Fatalf("connect with explicit insecure=true: %v", err)
 	}
 	defer func() { _ = sess.Close() }()
 

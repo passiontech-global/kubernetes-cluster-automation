@@ -19,7 +19,7 @@ import (
 )
 
 func TestWave1H1DeprecatedDefaultsWarningsAndMetric(t *testing.T) {
-	t.Run("deprecated_defaults_warn_and_set_metric_gauges", func(t *testing.T) {
+	t.Run("unset_webhook_auth_fails_closed_and_preserves_metric_family", func(t *testing.T) {
 		t.Setenv("WEBHOOK_AUTH_TOKEN", "")
 		t.Setenv("SELFHEAL_WEBHOOK_AUTH_TOKEN", "")
 		t.Setenv("ALLOW_UNAUTHENTICATED_WEBHOOKS", "")
@@ -32,6 +32,9 @@ func TestWave1H1DeprecatedDefaultsWarningsAndMetric(t *testing.T) {
 		}
 		if cfgEmpty.TelegramThreadID != "" {
 			t.Fatalf("expected empty TelegramThreadID when TELEGRAM_THREAD_ID is empty, got %q", cfgEmpty.TelegramThreadID)
+		}
+		if cfgEmpty.AllowUnauthenticatedWebhooks {
+			t.Fatal("expected AllowUnauthenticatedWebhooks to default to false")
 		}
 
 		oldLog := slog.Default()
@@ -54,18 +57,34 @@ func TestWave1H1DeprecatedDefaultsWarningsAndMetric(t *testing.T) {
 		client := &http.Client{Timeout: time.Second}
 		var metricsBody string
 		var readyzStatus int
+		webhookStatuses := make(map[string]int, 3)
 		for range 40 {
-			req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/metrics", port), nil)
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/healthz", port), nil)
 			resp, err := client.Do(req)
 			if err == nil {
-				raw, _ := io.ReadAll(resp.Body)
 				_ = resp.Body.Close()
 				if resp.StatusCode == http.StatusOK {
-					metricsBody = string(raw)
 					rreq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/readyz", port), nil)
 					if rresp, rerr := client.Do(rreq); rerr == nil {
 						readyzStatus = rresp.StatusCode
 						_ = rresp.Body.Close()
+					}
+					for _, src := range []string{"alertmanager", "flux", "selfheal"} {
+						wreq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/webhook/%s", port, src), strings.NewReader(`{}`))
+						wresp, werr := client.Do(wreq)
+						if werr == nil {
+							webhookStatuses[src] = wresp.StatusCode
+							if wresp.Header.Get("WWW-Authenticate") != "Bearer" {
+								t.Errorf("/webhook/%s missing WWW-Authenticate: Bearer header", src)
+							}
+							_ = wresp.Body.Close()
+						}
+					}
+					mreq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/metrics", port), nil)
+					if mresp, merr := client.Do(mreq); merr == nil {
+						raw, _ := io.ReadAll(mresp.Body)
+						metricsBody = string(raw)
+						_ = mresp.Body.Close()
 					}
 					break
 				}
@@ -78,9 +97,17 @@ func TestWave1H1DeprecatedDefaultsWarningsAndMetric(t *testing.T) {
 		}
 
 		if readyzStatus != http.StatusServiceUnavailable {
-			t.Fatalf("expected /readyz 503 when TELEGRAM_CHAT_ID is empty, got %d", readyzStatus)
+			t.Fatalf("expected /readyz 503 when WEBHOOK_AUTH_TOKEN and TELEGRAM_CHAT_ID are empty, got %d", readyzStatus)
 		}
-		if want := `holmes_bridge_deprecated_defaults_active{kind="unauthenticated_webhooks"} 1`; !strings.Contains(metricsBody, want) {
+		for _, src := range []string{"alertmanager", "flux", "selfheal"} {
+			if got := webhookStatuses[src]; got != http.StatusUnauthorized {
+				t.Fatalf("expected /webhook/%s 401 when WEBHOOK_AUTH_TOKEN is unset, got %d", src, got)
+			}
+			if want := fmt.Sprintf(`holmes_bridge_webhooks_received_total{source="%s",outcome="unauthorized"} 1`, src); !strings.Contains(metricsBody, want) {
+				t.Fatalf("metrics missing %q:\n%s", want, metricsBody)
+			}
+		}
+		if want := `holmes_bridge_deprecated_defaults_active{kind="unauthenticated_webhooks"} 0`; !strings.Contains(metricsBody, want) {
 			t.Fatalf("metrics missing %q:\n%s", want, metricsBody)
 		}
 		for _, unwanted := range []string{
@@ -93,13 +120,94 @@ func TestWave1H1DeprecatedDefaultsWarningsAndMetric(t *testing.T) {
 		}
 		logs := logBuf.String()
 		for _, want := range []string{
-			"DEPRECATION: WEBHOOK_AUTH_TOKEN is unset",
+			"WEBHOOK_AUTH_TOKEN is unset",
+			"401 Unauthorized",
 			"TELEGRAM_CHAT_ID is unset",
 			"TELEGRAM_THREAD_ID is not numeric",
 		} {
 			if !strings.Contains(logs, want) {
 				t.Fatalf("logs missing %q:\n%s", want, logs)
 			}
+		}
+		if strings.Contains(logs, "DEPRECATION:") {
+			t.Fatalf("unexpected DEPRECATION log after fail-closed Step-2:\n%s", logs)
+		}
+	})
+
+	t.Run("whitespace_token_fails_closed_and_selfheal_only_token_scopes_correctly", func(t *testing.T) {
+		bWS := New(Config{
+			WebhookAuthToken: "   ",
+			HolmesURL:        "http://holmes.local/api/chat",
+			TelegramBotToken: "tok",
+			TelegramChatID:   "-1001",
+		}, nil)
+		bWS.workerAlive.Store(true)
+		muxWS := bWS.ServeMux()
+
+		recReady := httptest.NewRecorder()
+		muxWS.ServeHTTP(recReady, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/readyz", nil))
+		if recReady.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected /readyz 503 with whitespace WEBHOOK_AUTH_TOKEN, got %d", recReady.Code)
+		}
+		recWH := httptest.NewRecorder()
+		muxWS.ServeHTTP(recWH, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(`{}`)))
+		if recWH.Code != http.StatusUnauthorized {
+			t.Fatalf("expected /webhook/alertmanager 401 with whitespace WEBHOOK_AUTH_TOKEN, got %d", recWH.Code)
+		}
+
+		// When only SELFHEAL_WEBHOOK_AUTH_TOKEN is set: selfheal accepts valid auth,
+		// alertmanager/flux fail closed with 401, and /readyz stays 503.
+		bSH := New(Config{
+			SelfHealWebhookAuthToken: "sh-only",
+			HolmesURL:                "http://holmes.local/api/chat",
+			TelegramBotToken:         "tok",
+			TelegramChatID:           "-1001",
+			QueueMaxSize:             4,
+		}, nil)
+		bSH.workerAlive.Store(true)
+		muxSH := bSH.ServeMux()
+
+		recSHReady := httptest.NewRecorder()
+		muxSH.ServeHTTP(recSHReady, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/readyz", nil))
+		if recSHReady.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected /readyz 503 when only SELFHEAL_WEBHOOK_AUTH_TOKEN is set, got %d", recSHReady.Code)
+		}
+		for _, src := range []string{"alertmanager", "flux"} {
+			rec := httptest.NewRecorder()
+			muxSH.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/"+src, strings.NewReader(`{}`)))
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("expected /webhook/%s 401 when WEBHOOK_AUTH_TOKEN is unset, got %d", src, rec.Code)
+			}
+		}
+		reqSH := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal",
+			strings.NewReader(`{"source_module":"m","severity":"warning","guardrail_reason":"r","target_name":"t"}`))
+		reqSH.Header.Set("Authorization", "Bearer sh-only")
+		recSH := httptest.NewRecorder()
+		muxSH.ServeHTTP(recSH, reqSH)
+		if recSH.Code != http.StatusAccepted {
+			t.Fatalf("expected /webhook/selfheal 202 with valid SELFHEAL_WEBHOOK_AUTH_TOKEN, got %d %s", recSH.Code, recSH.Body.String())
+		}
+
+		// Explicit ALLOW_UNAUTHENTICATED_WEBHOOKS=true allows /webhook/* and /readyz=200.
+		bDev := New(Config{
+			AllowUnauthenticatedWebhooks: true,
+			HolmesURL:                    "http://holmes.local/api/chat",
+			TelegramBotToken:             "tok",
+			TelegramChatID:               "-1001",
+			QueueMaxSize:                 4,
+		}, nil)
+		bDev.workerAlive.Store(true)
+		muxDev := bDev.ServeMux()
+		recDevReady := httptest.NewRecorder()
+		muxDev.ServeHTTP(recDevReady, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/readyz", nil))
+		if recDevReady.Code != http.StatusOK {
+			t.Fatalf("expected /readyz 200 with ALLOW_UNAUTHENTICATED_WEBHOOKS=true, got %d", recDevReady.Code)
+		}
+		recDevWH := httptest.NewRecorder()
+		muxDev.ServeHTTP(recDevWH, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal",
+			strings.NewReader(`{"source_module":"m","severity":"warning","guardrail_reason":"r","target_name":"t"}`)))
+		if recDevWH.Code != http.StatusAccepted {
+			t.Fatalf("expected /webhook/selfheal 202 with ALLOW_UNAUTHENTICATED_WEBHOOKS=true, got %d %s", recDevWH.Code, recDevWH.Body.String())
 		}
 	})
 

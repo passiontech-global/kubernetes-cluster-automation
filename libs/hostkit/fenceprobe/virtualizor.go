@@ -79,7 +79,8 @@ type VirtualizorClient struct {
 var _ StatusLister = (*VirtualizorClient)(nil)
 
 // NewVirtualizorClient constructs a read-only VirtualizorClient, validating
-// APIURL and the --insecure flag and warning when TLS verification is disabled.
+// APIURL and the --insecure flag (TLS verification defaults to enabled) and
+// warning when TLS verification is explicitly disabled.
 func NewVirtualizorClient(cfg VirtualizorConfig) (*VirtualizorClient, error) {
 	timeout := cfg.Timeout
 	if timeout <= 0 {
@@ -93,32 +94,20 @@ func NewVirtualizorClient(cfg VirtualizorConfig) (*VirtualizorClient, error) {
 	if err != nil {
 		return nil, err
 	}
+	insecure, err := ParseInsecureFlagDefaultFalse(cfg.Insecure)
+	if err != nil {
+		return nil, err
+	}
 	caFile := strings.TrimSpace(cfg.CAFile)
-	insecureRaw := strings.TrimSpace(cfg.Insecure)
 	var rootCAs *x509.CertPool
-	var insecure bool
 	if caFile != "" {
 		rootCAs, err = ValidateCAFile(caFile)
 		if err != nil {
 			return nil, err
 		}
-		if insecureRaw == "" {
-			// When a CA bundle is explicitly supplied without --insecure, verify TLS by default.
-			insecure = false
-		} else {
-			insecure, err = ParseInsecureFlag(insecureRaw)
-			if err != nil {
-				return nil, err
-			}
-		}
-	} else {
-		insecure, err = ParseInsecureFlag(insecureRaw)
-		if err != nil {
-			return nil, err
-		}
 	}
 	if cfg.HTTPClient == nil && insecure {
-		msg := "fence_virtualizor: DEPRECATION: TLS certificate verification is disabled (migrate to --ca-file=<path> or pass explicit --insecure=true; default will flip to verify in a future release)"
+		msg := "fence_virtualizor: warning: TLS certificate verification is disabled (--insecure=true; prefer --ca-file)"
 		if caFile != "" {
 			msg = "fence_virtualizor: warning: TLS certificate verification is disabled because --insecure=true overrides --ca-file"
 		}
@@ -134,7 +123,7 @@ func NewVirtualizorClient(cfg VirtualizorConfig) (*VirtualizorClient, error) {
 	var client *http.Client
 	if cfg.HTTPClient == nil {
 		tlsCfg := &tls.Config{
-			InsecureSkipVerify: insecure, //nolint:gosec // Default true kept temporarily for 2-step migration; --ca-file verifies by default
+			InsecureSkipVerify: insecure, //nolint:gosec // Default false; explicitly opt-in via --insecure=true
 			MinVersion:         tls.VersionTLS12,
 		}
 		if !insecure && rootCAs != nil {

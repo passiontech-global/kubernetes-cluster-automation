@@ -2,10 +2,13 @@ package fencecfg
 
 import (
 	"context"
+	"encoding/pem"
 	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -546,5 +549,49 @@ func TestH1ParseTemplateNodeParametersExplicitAllowlist(t *testing.T) {
 		if gotPlug, ok := allowTmpl.PlugForNode(nodeName); !ok || gotPlug != wantPlug {
 			t.Fatalf("PlugForNode(%s) = (%q, %v), want (%q, true)", nodeName, gotPlug, ok, wantPlug)
 		}
+	}
+}
+
+func TestVirtualizorDefaultTLSVerifyAndCAFile(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("act") == "listvs" {
+			_, _ = w.Write([]byte(`{"vs":{}}`))
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	// Default (no insecure, no ca-file) must fail TLS verification on self-signed server.
+	defLister, err := NewClient(ProviderVirtualizor, map[string]string{
+		"api-url":  srv.URL,
+		"api-key":  "vk",
+		"api-pass": "vp",
+	})
+	if err != nil {
+		t.Fatalf("NewClient(virtualizor default): %v", err)
+	}
+	if _, err := ListInstances(t.Context(), defLister, 2*time.Second); err == nil {
+		t.Fatal("expected default virtualizor client to reject self-signed TLS cert")
+	}
+
+	// Forwarding ca-file verifies TLS against the supplied CA bundle.
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600); err != nil {
+		t.Fatalf("write ca.pem: %v", err)
+	}
+	caLister, err := NewClient(ProviderVirtualizor, map[string]string{
+		"api-url":  srv.URL,
+		"api-key":  "vk",
+		"api-pass": "vp",
+		"ca-file":  caFile,
+	})
+	if err != nil {
+		t.Fatalf("NewClient(virtualizor ca-file): %v", err)
+	}
+	if _, err := ListInstances(t.Context(), caLister, 2*time.Second); err != nil {
+		t.Fatalf("ListInstances with ca-file failed: %v", err)
 	}
 }

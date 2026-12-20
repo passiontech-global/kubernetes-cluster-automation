@@ -139,7 +139,7 @@ func TestVirtualizorCAFileVerificationAndDeprecationWarning(t *testing.T) {
 		t.Fatalf("CheckAuth with explicit insecure=true should succeed: %v", err)
 	}
 
-	// 5. Neither CAFile nor Insecure keeps default insecure=true with DEPRECATION warning.
+	// 5. Neither CAFile nor Insecure defaults to insecure=false (TLS verify closed, no warning).
 	warnBuf.Reset()
 	vcDef, err := NewVirtualizorClient(VirtualizorConfig{
 		APIURL:        srv.URL,
@@ -151,7 +151,33 @@ func TestVirtualizorCAFileVerificationAndDeprecationWarning(t *testing.T) {
 		t.Fatalf("NewVirtualizorClient default: %v", err)
 	}
 	defer func() { _ = vcDef.Close() }()
-	if !strings.Contains(warnBuf.String(), "DEPRECATION") || !strings.Contains(warnBuf.String(), "--ca-file") {
-		t.Fatalf("expected DEPRECATION warning mentioning --ca-file, got %q", warnBuf.String())
+	if warnBuf.Len() != 0 {
+		t.Fatalf("expected no warning for default TLS verification, got %q", warnBuf.String())
+	}
+	if err := vcDef.CheckAuth(t.Context()); err == nil {
+		t.Fatal("expected TLS handshake failure with default insecure=false on self-signed server")
+	}
+
+	// 6. Explicit Insecure="true" without CAFile emits concise warning (no DEPRECATION).
+	warnBuf.Reset()
+	vcInsecure, err := NewVirtualizorClient(VirtualizorConfig{
+		APIURL:        srv.URL,
+		APIKey:        "vk",
+		APIPass:       "vp",
+		Insecure:      "true",
+		WarningWriter: &warnBuf,
+	})
+	if err != nil {
+		t.Fatalf("NewVirtualizorClient explicit insecure=true: %v", err)
+	}
+	defer func() { _ = vcInsecure.Close() }()
+	if !strings.Contains(warnBuf.String(), "warning: TLS certificate verification is disabled") || !strings.Contains(warnBuf.String(), "--ca-file") {
+		t.Fatalf("expected concise TLS warning mentioning --ca-file, got %q", warnBuf.String())
+	}
+	if strings.Contains(warnBuf.String(), "DEPRECATION") {
+		t.Fatalf("unexpected DEPRECATION prefix in explicit insecure=true warning: %q", warnBuf.String())
+	}
+	if err := vcInsecure.CheckAuth(t.Context()); err != nil {
+		t.Fatalf("CheckAuth with explicit insecure=true should succeed: %v", err)
 	}
 }

@@ -302,9 +302,9 @@ func TestVirtualizorClientAllowlistTLSAndValidation(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Default empty insecure => true + warning written to WarningWriter.
+	// Default empty insecure => false (verify TLS), rejecting self-signed server with no warning.
 	var warnBuf bytes.Buffer
-	client, err := NewVirtualizorClient(VirtualizorConfig{
+	defClient, err := NewVirtualizorClient(VirtualizorConfig{
 		APIURL:        srv.URL,
 		APIKey:        "vk",
 		APIPass:       "vp",
@@ -313,9 +313,34 @@ func TestVirtualizorClientAllowlistTLSAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewVirtualizorClient default insecure: %v", err)
 	}
+	if warnBuf.Len() != 0 {
+		_ = defClient.Close()
+		t.Fatalf("default insecure emitted unexpected TLS warning: %q", warnBuf.String())
+	}
+	if err := defClient.CheckAuth(t.Context()); err == nil {
+		_ = defClient.Close()
+		t.Fatal("default insecure unexpectedly accepted self-signed TLS cert")
+	}
+	_ = defClient.Close()
+
+	// Explicit true => skip TLS verification + security warning written to WarningWriter (no DEPRECATION).
+	warnBuf.Reset()
+	client, err := NewVirtualizorClient(VirtualizorConfig{
+		APIURL:        srv.URL,
+		APIKey:        "vk",
+		APIPass:       "vp",
+		Insecure:      "true",
+		WarningWriter: &warnBuf,
+	})
+	if err != nil {
+		t.Fatalf("NewVirtualizorClient insecure=true: %v", err)
+	}
 	defer func() { _ = client.Close() }()
 	if !strings.Contains(strings.ToLower(warnBuf.String()), "tls") || !strings.Contains(strings.ToLower(warnBuf.String()), "disabled") {
 		t.Fatalf("expected TLS warning, got %q", warnBuf.String())
+	}
+	if strings.Contains(warnBuf.String(), "DEPRECATION") {
+		t.Fatalf("unexpected DEPRECATION prefix in insecure=true warning: %q", warnBuf.String())
 	}
 	if err := client.CheckAuth(t.Context()); err != nil {
 		t.Fatalf("CheckAuth: %v", err)

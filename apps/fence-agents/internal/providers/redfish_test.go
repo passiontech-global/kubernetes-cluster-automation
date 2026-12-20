@@ -438,6 +438,7 @@ func TestProviderPowerActionsRetry429And503(t *testing.T) {
 			"api-url":  srv.URL,
 			"api-key":  "vk",
 			"api-pass": "vp",
+			"insecure": "true",
 			"action":   "off",
 		})
 		if err != nil {

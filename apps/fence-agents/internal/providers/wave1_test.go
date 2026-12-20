@@ -59,10 +59,13 @@ func TestVirtualizorCAFileAndValidateAll(t *testing.T) {
 		t.Fatalf("write wrongCA: %v", err)
 	}
 
-	// MetadataXML exports ca-file.
+	// MetadataXML exports ca-file and defaults insecure to false.
 	meta := fencing.MetadataXML(VirtualizorSpec())
 	if !strings.Contains(meta, `name="ca-file"`) {
 		t.Fatalf("MetadataXML missing ca-file:\n%s", meta)
+	}
+	if !strings.Contains(meta, `default="false"`) {
+		t.Fatalf("MetadataXML missing insecure default=\"false\":\n%s", meta)
 	}
 
 	// validate-all checks ca-file readability/PEM.

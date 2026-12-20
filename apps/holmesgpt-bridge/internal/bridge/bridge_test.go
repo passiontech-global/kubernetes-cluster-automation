@@ -105,17 +105,18 @@ func TestFormatTelegramHTMLUTF16BoundAndMarkdown(t *testing.T) {
 
 func TestWebhookEndpointsQueueDedupAndMetrics(t *testing.T) {
 	cfg := Config{
-		Host:                  "127.0.0.1",
-		Port:                  8080,
-		ClusterName:           "nonprod",
-		HolmesURL:             "http://holmes.local/api/chat",
-		TelegramChatID:        "-1001",
-		TelegramBotToken:      "tok",
-		HolmesTimeout:         10 * time.Second,
-		DedupTTL:              10 * time.Minute,
-		QueueMaxSize:          1,
-		TelegramMaxRetryAfter: 2 * time.Second,
-		IgnoredAlertnames:     map[string]bool{"Watchdog": true},
+		Host:                         "127.0.0.1",
+		Port:                         8080,
+		ClusterName:                  "nonprod",
+		HolmesURL:                    "http://holmes.local/api/chat",
+		TelegramChatID:               "-1001",
+		TelegramBotToken:             "tok",
+		AllowUnauthenticatedWebhooks: true,
+		HolmesTimeout:                10 * time.Second,
+		DedupTTL:                     10 * time.Minute,
+		QueueMaxSize:                 1,
+		TelegramMaxRetryAfter:        2 * time.Second,
+		IgnoredAlertnames:            map[string]bool{"Watchdog": true},
 	}
 	b := New(cfg, &http.Client{Timeout: 5 * time.Second})
 	mux := b.ServeMux()
@@ -556,12 +557,13 @@ func TestRunStartupWarningAndSeparateMetricsPort(t *testing.T) {
 
 func TestBUG17AtomicDedupRaceQueueRollbackAndCap(t *testing.T) {
 	cfg := Config{
-		ClusterName:       "nonprod",
-		HolmesURL:         "http://holmes.local/api/chat",
-		TelegramBotToken:  "tok",
-		DedupTTL:          30 * time.Minute,
-		QueueMaxSize:      2,
-		IgnoredAlertnames: map[string]bool{},
+		ClusterName:                  "nonprod",
+		HolmesURL:                    "http://holmes.local/api/chat",
+		TelegramBotToken:             "tok",
+		AllowUnauthenticatedWebhooks: true,
+		DedupTTL:                     30 * time.Minute,
+		QueueMaxSize:                 2,
+		IgnoredAlertnames:            map[string]bool{},
 	}
 	b := New(cfg, &http.Client{Timeout: time.Second})
 	b.dedup.setMaxEntries(3)
@@ -658,17 +660,18 @@ func TestBUG17RateLimitShortensDedupToCooldownAndSendsCriticalFallback(t *testin
 
 	now := time.Unix(1700000000, 0)
 	b := New(Config{
-		ClusterName:           "prod",
-		TelegramChatID:        "-1001",
-		TelegramBotToken:      "bot-tok",
-		TelegramAPIBase:       srv.URL,
-		HolmesURL:             srv.URL + "/api/chat",
-		HolmesTimeout:         5 * time.Second,
-		DedupTTL:              30 * time.Minute,
-		QueueMaxSize:          8,
-		RateLimitCooldown:     120 * time.Second,
-		TelegramMaxRetryAfter: 2 * time.Second,
-		IgnoredAlertnames:     map[string]bool{},
+		ClusterName:                  "prod",
+		TelegramChatID:               "-1001",
+		TelegramBotToken:             "bot-tok",
+		TelegramAPIBase:              srv.URL,
+		HolmesURL:                    srv.URL + "/api/chat",
+		AllowUnauthenticatedWebhooks: true,
+		HolmesTimeout:                5 * time.Second,
+		DedupTTL:                     30 * time.Minute,
+		QueueMaxSize:                 8,
+		RateLimitCooldown:            120 * time.Second,
+		TelegramMaxRetryAfter:        2 * time.Second,
+		IgnoredAlertnames:            map[string]bool{},
 	}, srv.Client())
 	b.now = timex.Clock(func() time.Time { return now })
 	mux := b.ServeMux()
@@ -907,12 +910,26 @@ func TestHandleWebhookOversizedBodyReturns413(t *testing.T) {
 		t.Fatalf("expected 413 Request Entity Too Large for oversized body, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Also verify unauthenticated webhook path returns 413 on oversized body.
-	bUnauth := New(Config{
+	// Fail-closed default: unset WEBHOOK_AUTH_TOKEN rejects even oversized bodies with 401.
+	bFailClosed := New(Config{
 		ClusterName:      "prod",
 		HolmesURL:        "http://holmes.local/api/chat",
 		TelegramBotToken: "tok",
 		QueueMaxSize:     4,
+	}, nil)
+	recClosed := httptest.NewRecorder()
+	bFailClosed.ServeMux().ServeHTTP(recClosed, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/flux", bytes.NewReader(oversized)))
+	if recClosed.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 Unauthorized when WEBHOOK_AUTH_TOKEN unset on oversized body, got %d %s", recClosed.Code, recClosed.Body.String())
+	}
+
+	// Explicit ALLOW_UNAUTHENTICATED_WEBHOOKS=true path returns 413 on oversized body.
+	bUnauth := New(Config{
+		ClusterName:                  "prod",
+		HolmesURL:                    "http://holmes.local/api/chat",
+		TelegramBotToken:             "tok",
+		AllowUnauthenticatedWebhooks: true,
+		QueueMaxSize:                 4,
 	}, nil)
 	recUnauth := httptest.NewRecorder()
 	bUnauth.ServeMux().ServeHTTP(recUnauth, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/flux", bytes.NewReader(oversized)))
@@ -1060,11 +1077,12 @@ func TestDedupCacheTimedSeenSetEdgeCases(t *testing.T) {
 
 func TestSelfHealPayloadValidationFilterDedupAnd413(t *testing.T) {
 	cfg := Config{
-		ClusterName:  "prod",
-		HolmesURL:    "http://holmes.local/api/chat",
-		DedupTTL:     30 * time.Minute,
-		QueueMaxSize: 1,
-		MinSeverity:  "warning",
+		ClusterName:                  "prod",
+		HolmesURL:                    "http://holmes.local/api/chat",
+		AllowUnauthenticatedWebhooks: true,
+		DedupTTL:                     30 * time.Minute,
+		QueueMaxSize:                 1,
+		MinSeverity:                  "warning",
 	}
 	b := New(cfg, &http.Client{Timeout: time.Second})
 	mux := b.ServeMux()
@@ -1271,15 +1289,16 @@ func TestSelfHealCriticalHybridDeliveryAndRedaction(t *testing.T) {
 	defer srv.Close()
 
 	b := New(Config{
-		ClusterName:           "prod-eu",
-		TelegramChatID:        "-1001",
-		TelegramBotToken:      "secret-bot-tok",
-		TelegramAPIBase:       srv.URL,
-		HolmesURL:             srv.URL + "/api/chat",
-		HolmesTimeout:         5 * time.Second,
-		DedupTTL:              10 * time.Minute,
-		QueueMaxSize:          4,
-		TelegramMaxRetryAfter: time.Second,
+		ClusterName:                  "prod-eu",
+		TelegramChatID:               "-1001",
+		TelegramBotToken:             "secret-bot-tok",
+		TelegramAPIBase:              srv.URL,
+		HolmesURL:                    srv.URL + "/api/chat",
+		AllowUnauthenticatedWebhooks: true,
+		HolmesTimeout:                5 * time.Second,
+		DedupTTL:                     10 * time.Minute,
+		QueueMaxSize:                 4,
+		TelegramMaxRetryAfter:        time.Second,
 	}, srv.Client())
 	mux := b.ServeMux()
 
@@ -1382,15 +1401,16 @@ func TestSelfHealNonCriticalHolmesFirstDelivery(t *testing.T) {
 	defer srv.Close()
 
 	b := New(Config{
-		ClusterName:           "prod",
-		TelegramChatID:        "-1001",
-		TelegramBotToken:      "tok",
-		TelegramAPIBase:       srv.URL,
-		HolmesURL:             srv.URL + "/api/chat",
-		HolmesTimeout:         5 * time.Second,
-		DedupTTL:              10 * time.Minute,
-		QueueMaxSize:          4,
-		TelegramMaxRetryAfter: time.Second,
+		ClusterName:                  "prod",
+		TelegramChatID:               "-1001",
+		TelegramBotToken:             "tok",
+		TelegramAPIBase:              srv.URL,
+		HolmesURL:                    srv.URL + "/api/chat",
+		AllowUnauthenticatedWebhooks: true,
+		HolmesTimeout:                5 * time.Second,
+		DedupTTL:                     10 * time.Minute,
+		QueueMaxSize:                 4,
+		TelegramMaxRetryAfter:        time.Second,
 	}, srv.Client())
 	mux := b.ServeMux()
 
@@ -1497,6 +1517,7 @@ func TestREV1HGB01RunDrainsInFlightWebhookBeforeStoppingWorker(t *testing.T) {
 		errCh <- runWithHandlerWrapper(ctx, Config{
 			Host:                  "127.0.0.1",
 			Port:                  port,
+			WebhookAuthToken:      "drain-test-token",
 			ClusterName:           "prod",
 			HolmesURL:             backend.URL + "/api/chat",
 			HolmesTimeout:         5 * time.Second,
@@ -1540,6 +1561,7 @@ func TestREV1HGB01RunDrainsInFlightWebhookBeforeStoppingWorker(t *testing.T) {
 			postCh <- postResult{err: err}
 			return
 		}
+		req.Header.Set("Authorization", "Bearer drain-test-token")
 		resp, err := client.Do(req)
 		if err != nil {
 			postCh <- postResult{err: err}
@@ -1861,9 +1883,10 @@ func TestRedactSensitiveTextExpandedAndJobTitles(t *testing.T) {
 
 	// Alertmanager & Flux Job.Title must be redacted at enqueue time.
 	b := New(Config{
-		ClusterName:  "prod",
-		HolmesURL:    "http://holmes.local/api/chat",
-		QueueMaxSize: 4,
+		ClusterName:                  "prod",
+		HolmesURL:                    "http://holmes.local/api/chat",
+		AllowUnauthenticatedWebhooks: true,
+		QueueMaxSize:                 4,
 	}, nil)
 	mux := b.ServeMux()
 
@@ -2145,14 +2168,15 @@ func TestRegressionHB1HB2HB4HB7(t *testing.T) {
 	defer tgSrv.Close()
 
 	b1 := New(Config{
-		ClusterName:           "prod",
-		HolmesURL:             "http://holmes.local/api/chat",
-		TelegramAPIBase:       tgSrv.URL,
-		TelegramBotToken:      "tok",
-		TelegramChatID:        "-1001",
-		TelegramMaxRetryAfter: time.Second,
-		QueueMaxSize:          1,
-		DedupTTL:              5 * time.Minute,
+		ClusterName:                  "prod",
+		HolmesURL:                    "http://holmes.local/api/chat",
+		AllowUnauthenticatedWebhooks: true,
+		TelegramAPIBase:              tgSrv.URL,
+		TelegramBotToken:             "tok",
+		TelegramChatID:               "-1001",
+		TelegramMaxRetryAfter:        time.Second,
+		QueueMaxSize:                 1,
+		DedupTTL:                     5 * time.Minute,
 	}, tgSrv.Client())
 	b1.enqueueJob(Job{Source: "alertmanager", Title: "filler"})
 	mux1 := b1.ServeMux()
@@ -2171,11 +2195,12 @@ func TestRegressionHB1HB2HB4HB7(t *testing.T) {
 	// HB-2: Alertmanager batch >5 alerts sorts by severity desc, caps to 5, leaves #6..N unreserved in dedup,
 	// and notes omitted alerts in prompt + fallback summary.
 	b2 := New(Config{
-		ClusterName:      "prod",
-		HolmesURL:        "http://holmes.local/api/chat",
-		TelegramBotToken: "tok",
-		QueueMaxSize:     8,
-		DedupTTL:         30 * time.Minute,
+		ClusterName:                  "prod",
+		HolmesURL:                    "http://holmes.local/api/chat",
+		AllowUnauthenticatedWebhooks: true,
+		TelegramBotToken:             "tok",
+		QueueMaxSize:                 8,
+		DedupTTL:                     30 * time.Minute,
 	}, nil)
 	mux2 := b2.ServeMux()
 	batchBody := `{"alerts":[
@@ -2314,15 +2339,16 @@ func TestSelfHealForensicEvidenceBusAndRedaction(t *testing.T) {
 	defer srv.Close()
 
 	b := New(Config{
-		ClusterName:           "prod-us",
-		TelegramChatID:        "-1001",
-		TelegramBotToken:      "tg-bot-secret",
-		TelegramAPIBase:       srv.URL,
-		HolmesURL:             srv.URL + "/api/chat",
-		HolmesTimeout:         5 * time.Second,
-		DedupTTL:              10 * time.Minute,
-		QueueMaxSize:          4,
-		TelegramMaxRetryAfter: time.Second,
+		ClusterName:                  "prod-us",
+		TelegramChatID:               "-1001",
+		TelegramBotToken:             "tg-bot-secret",
+		TelegramAPIBase:              srv.URL,
+		HolmesURL:                    srv.URL + "/api/chat",
+		AllowUnauthenticatedWebhooks: true,
+		HolmesTimeout:                5 * time.Second,
+		DedupTTL:                     10 * time.Minute,
+		QueueMaxSize:                 4,
+		TelegramMaxRetryAfter:        time.Second,
 	}, srv.Client())
 	mux := b.ServeMux()
 
@@ -2515,14 +2541,15 @@ func TestRegressionRevLibsCI_HB1_HB2_HB3(t *testing.T) {
 	defer tgSrv.Close()
 
 	b := New(Config{
-		ClusterName:           "prod",
-		HolmesURL:             "http://holmes.local/api/chat",
-		TelegramAPIBase:       tgSrv.URL,
-		TelegramBotToken:      "tok",
-		TelegramChatID:        "-1001",
-		TelegramMaxRetryAfter: time.Second,
-		QueueMaxSize:          1,
-		DedupTTL:              5 * time.Minute,
+		ClusterName:                  "prod",
+		HolmesURL:                    "http://holmes.local/api/chat",
+		AllowUnauthenticatedWebhooks: true,
+		TelegramAPIBase:              tgSrv.URL,
+		TelegramBotToken:             "tok",
+		TelegramChatID:               "-1001",
+		TelegramMaxRetryAfter:        time.Second,
+		QueueMaxSize:                 1,
+		DedupTTL:                     5 * time.Minute,
 	}, tgSrv.Client())
 	b.enqueueJob(Job{Source: "alertmanager", Title: "filler"})
 	mux := b.ServeMux()
@@ -2594,16 +2621,17 @@ func TestHB1TelegramFailureShortensDedupCooldown(t *testing.T) {
 
 	now := time.Unix(1_700_000_000, 0)
 	b := New(Config{
-		ClusterName:           "prod",
-		TelegramChatID:        "-1001",
-		TelegramBotToken:      "tok",
-		TelegramAPIBase:       srv.URL,
-		HolmesURL:             srv.URL + "/api/chat",
-		HolmesTimeout:         5 * time.Second,
-		DedupTTL:              30 * time.Minute,
-		QueueMaxSize:          8,
-		TelegramMaxRetryAfter: time.Second,
-		IgnoredAlertnames:     map[string]bool{},
+		ClusterName:                  "prod",
+		TelegramChatID:               "-1001",
+		TelegramBotToken:             "tok",
+		TelegramAPIBase:              srv.URL,
+		HolmesURL:                    srv.URL + "/api/chat",
+		AllowUnauthenticatedWebhooks: true,
+		HolmesTimeout:                5 * time.Second,
+		DedupTTL:                     30 * time.Minute,
+		QueueMaxSize:                 8,
+		TelegramMaxRetryAfter:        time.Second,
+		IgnoredAlertnames:            map[string]bool{},
 	}, srv.Client())
 	b.now = timex.Clock(func() time.Time { return now })
 	mux := b.ServeMux()
@@ -2832,17 +2860,18 @@ func TestHB1StaleJobDoesNotShortenNewerReservation(t *testing.T) {
 	t0 := time.Unix(1_700_000_000, 0)
 	now := t0
 	b := New(Config{
-		ClusterName:           "prod",
-		TelegramChatID:        "-1001",
-		TelegramBotToken:      "tok",
-		TelegramAPIBase:       srv.URL,
-		HolmesURL:             srv.URL + "/api/chat",
-		HolmesTimeout:         5 * time.Second,
-		DedupTTL:              30 * time.Minute,
-		RateLimitCooldown:     90 * time.Second,
-		QueueMaxSize:          8,
-		TelegramMaxRetryAfter: time.Second,
-		IgnoredAlertnames:     map[string]bool{},
+		ClusterName:                  "prod",
+		TelegramChatID:               "-1001",
+		TelegramBotToken:             "tok",
+		TelegramAPIBase:              srv.URL,
+		HolmesURL:                    srv.URL + "/api/chat",
+		AllowUnauthenticatedWebhooks: true,
+		HolmesTimeout:                5 * time.Second,
+		DedupTTL:                     30 * time.Minute,
+		RateLimitCooldown:            90 * time.Second,
+		QueueMaxSize:                 8,
+		TelegramMaxRetryAfter:        time.Second,
+		IgnoredAlertnames:            map[string]bool{},
 	}, srv.Client())
 	b.now = timex.Clock(func() time.Time { return now })
 	mux := b.ServeMux()
@@ -2912,17 +2941,18 @@ func TestHB1StaleJobDoesNotShortenNewerReservation(t *testing.T) {
 
 	// 5. DedupTTL == 0 (dedup disabled) safely no-ops on Telegram failure and 429 rate limit.
 	bZero := New(Config{
-		ClusterName:           "prod",
-		TelegramChatID:        "-1001",
-		TelegramBotToken:      "tok",
-		TelegramAPIBase:       srv.URL,
-		HolmesURL:             srv.URL + "/api/chat",
-		HolmesTimeout:         5 * time.Second,
-		DedupTTL:              0,
-		RateLimitCooldown:     90 * time.Second,
-		QueueMaxSize:          4,
-		TelegramMaxRetryAfter: time.Second,
-		IgnoredAlertnames:     map[string]bool{},
+		ClusterName:                  "prod",
+		TelegramChatID:               "-1001",
+		TelegramBotToken:             "tok",
+		TelegramAPIBase:              srv.URL,
+		HolmesURL:                    srv.URL + "/api/chat",
+		AllowUnauthenticatedWebhooks: true,
+		HolmesTimeout:                5 * time.Second,
+		DedupTTL:                     0,
+		RateLimitCooldown:            90 * time.Second,
+		QueueMaxSize:                 4,
+		TelegramMaxRetryAfter:        time.Second,
+		IgnoredAlertnames:            map[string]bool{},
 	}, srv.Client())
 	bZero.now = timex.Clock(func() time.Time { return now })
 	muxZero := bZero.ServeMux()
