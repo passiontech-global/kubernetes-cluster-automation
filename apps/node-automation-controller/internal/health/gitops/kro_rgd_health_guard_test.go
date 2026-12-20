@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -264,5 +265,28 @@ func TestKRORGDHealthGuardDynamicInstanceDiscoveryAndPromQL(t *testing.T) {
 	}
 	if v, ok := kroGaugeVal(t, "KROController", "kro-system", "rgd-controller", kroReasonWorkqueueDepth); !ok || v != 1 {
 		t.Fatalf("expected KROController workqueue_backlog=1, got (%v,%v)", v, ok)
+	}
+}
+
+func TestKROPromPodSelectorExcludesKroki(t *testing.T) {
+	const wantSel = `pod=~"kro(-.*)?$"`
+	for name, q := range map[string]string{
+		"reconcile_errors": kroPromReconcileErrQuery,
+		"workqueue_depth":  kroPromWorkqueueQuery,
+	} {
+		if !strings.Contains(q, wantSel) {
+			t.Fatalf("%s query %q does not contain tightened selector %s", name, q, wantSel)
+		}
+	}
+	re := regexp.MustCompile(`^(?:kro(-.*)?$)$`)
+	for _, pod := range []string{"kro", "kro-controller-0", "kro-7c8d9f-abc"} {
+		if !re.MatchString(pod) {
+			t.Errorf("selector should match %q", pod)
+		}
+	}
+	for _, pod := range []string{"kroki", "kroki-0", "kroki-mermaid-abc"} {
+		if re.MatchString(pod) {
+			t.Errorf("selector must NOT match %q", pod)
+		}
 	}
 }

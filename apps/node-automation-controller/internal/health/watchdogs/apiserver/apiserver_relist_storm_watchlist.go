@@ -39,6 +39,7 @@ const (
 	watchErrorRateMinAge       = 5 * time.Minute
 	watchBaselineMinSamples    = 2
 	watchBaselineEMAAlpha      = 0.25
+	watchBaselineSlowEMAAlpha  = 0.02
 	watchStreamJumpFactor      = 2.0
 	watchStreamJumpMinDelta    = 50.0
 	watchStreamAllResourceName = "*"
@@ -133,14 +134,11 @@ func (g *watchStreamGuard) run(ctx context.Context, sc *probefw.SweepContext) {
 
 	// 2. Sustained WATCH 429/5xx/504 error rate.
 	errRes := sw.At(1)
-	errKeep := map[string]bool{}
 	if errRes.Err != nil {
 		sc.Log.V(1).Info("watch error rate PromQL failed — carrying held series", "error", errRes.Err)
 		g.carryReason(&wsRep, &sc.Report, watchStreamReasonErrorRate, "watch_error_rate query error", held)
-		for k := range g.emitted.Last() {
-			errKeep[k] = true
-		}
 	} else {
+		errKeep := map[string]bool{}
 		for _, s := range errRes.Samples {
 			if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value <= watchErrorRateThreshold {
 				continue
@@ -154,8 +152,8 @@ func (g *watchStreamGuard) run(ctx context.Context, sc *probefw.SweepContext) {
 			g.flagAnomaly(ctx, sc, &wsRep, active, resName, watchStreamReasonErrorRate,
 				fmt.Sprintf("sustained WATCH 429/5xx/504 error rate %.2f/s (>=%s)", s.Value, watchErrorRateMinAge))
 		}
+		g.errorSeen.Prune(func(k string) bool { return errKeep[k] })
 	}
-	g.errorSeen.Prune(func(k string) bool { return errKeep[k] })
 
 	// 3. Long-running WATCH stream jump vs rolling EMA baseline.
 	lrRes := sw.At(2)
@@ -173,6 +171,9 @@ func (g *watchStreamGuard) run(ctx context.Context, sc *probefw.SweepContext) {
 				g.flagAnomaly(ctx, sc, &wsRep, active, watchStreamAllResourceName, watchStreamReasonStreamJump,
 					fmt.Sprintf("long-running WATCH streams jumped to %.0f (baseline=%.0f, >=%.1fx and +%.0f)",
 						current, g.baselineEMA, watchStreamJumpFactor, watchStreamJumpMinDelta))
+				// Adapt slowly during sustained elevation so legitimate >=2x cluster
+				// scale-up eventually settles instead of permanently pinning jump=1.
+				g.baselineEMA = watchBaselineSlowEMAAlpha*current + (1-watchBaselineSlowEMAAlpha)*g.baselineEMA
 			} else {
 				if g.baselineSamples == 0 {
 					g.baselineEMA = current

@@ -55,8 +55,14 @@ func TestK8sUpgradeGangGuardAutopilotPlanStuck(t *testing.T) {
 		t.Cleanup(metrics.AutopilotPlanStuck.Reset)
 
 		planFailed := makeAutopilotPlan("autopilot-failed", "ApplyFailed", base.Add(-30*time.Minute))
-		planApplyingStuck := makeAutopilotPlan("autopilot-applying", "Applying", base.Add(-2*time.Hour-5*time.Minute))
+		planApplyingStuck := makeAutopilotPlan("autopilot-applying", "Applying", base.Add(-30*24*time.Hour))
+		planApplyingStuck.Object["spec"] = map[string]any{
+			"timestamp": base.Add(-2*time.Hour - 5*time.Minute).UTC().Format(time.RFC3339),
+		}
 		planApplyingFresh := makeAutopilotPlan("autopilot-fresh", "Schedulable", base.Add(-30*time.Minute))
+		planApplyingFresh.Object["spec"] = map[string]any{
+			"timestamp": base.Add(-30 * time.Minute).UTC().Format(time.RFC3339),
+		}
 		planCompleted := makeAutopilotPlan("autopilot-done", "Completed", base.Add(-10*time.Hour))
 
 		cs := fake.NewSimpleClientset()
@@ -172,6 +178,86 @@ func TestK8sUpgradeGangGuardAutopilotPlanStuck(t *testing.T) {
 		}
 		if got := testutil.ToFloat64(metrics.AutopilotPlanStuck.WithLabelValues("autopilot-missing", "MissingSignalNode")); got != 1 {
 			t.Fatalf("autopilot-missing gauge = %v, want 1", got)
+		}
+	})
+
+	t.Run("reused 30-day-old singleton Plan/autopilot transitioning to Applying does not false-positive on creationTimestamp", func(t *testing.T) {
+		metrics.AutopilotPlanStuck.Reset()
+		t.Cleanup(metrics.AutopilotPlanStuck.Reset)
+
+		// Case 1: spec.timestamp="now" and no status.commands[].timestamp -> must fall back
+		// to FirstSeenLedger instead of 30-day-old metadata.creationTimestamp.
+		singleton := makeAutopilotPlan("autopilot", "Applying", base.Add(-30*24*time.Hour))
+		singleton.Object["spec"] = map[string]any{
+			"timestamp": "now",
+		}
+
+		// Case 2: 30-day-old Plan with recent status.commands[].timestamp (RFC3339Nano)
+		// progressing 10m ago -> must NOT fire even though spec.timestamp was 3h ago.
+		progressed := makeAutopilotPlan("autopilot-cmd-progress", "Applying", base.Add(-30*24*time.Hour))
+		progressed.Object["spec"] = map[string]any{
+			"timestamp": base.Add(-3 * time.Hour).UTC().Format(time.RFC3339),
+		}
+		progressed.Object["status"] = map[string]any{
+			"state": "Applying",
+			"commands": []any{
+				map[string]any{
+					"id":        int64(1),
+					"timestamp": base.Add(-2*time.Hour - 30*time.Minute).UTC().Format(time.RFC3339Nano),
+				},
+				map[string]any{
+					"id":        int64(2),
+					"timestamp": base.Add(-10 * time.Minute).UTC().Format(time.RFC3339Nano),
+				},
+			},
+		}
+
+		cs := fake.NewSimpleClientset()
+		dyn := autopilotTestDyn(singleton, progressed)
+		p := probetest.NewDeps(cs, dyn)
+		probetest.FreezeNow(p, base)
+		chk := NewK8sUpgradeGangGuardCheck(p)
+
+		// Sweep 1 (t=0): second 1 of upgrade -> MUST PASS (no false positive from 30d creationTimestamp).
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass || res.Infra != nil {
+			t.Fatalf("sweep 1 expected PASS on fresh upgrade with 30d-old Plan/autopilot, got %+v", res)
+		}
+		if got := testutil.ToFloat64(metrics.AutopilotPlanStuck.WithLabelValues("autopilot", "Applying")); got != 0 {
+			t.Fatalf("sweep 1 autopilot gauge = %v, want 0", got)
+		}
+		if got := testutil.ToFloat64(metrics.AutopilotPlanStuck.WithLabelValues("autopilot-cmd-progress", "Applying")); got != 0 {
+			t.Fatalf("sweep 1 autopilot-cmd-progress gauge = %v, want 0", got)
+		}
+
+		// Sweep 2 (t+1h45m): singleton is at 1h45m (<2h) and progressed command is at 1h55m (<2h) -> PASS.
+		probetest.FreezeNow(p, base.Add(time.Hour+45*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+			t.Fatalf("sweep 2 expected PASS before either plan exceeds 2h, got %+v", res)
+		}
+
+		// Sweep 3 (t+1h55m): progressed command is now 2h05m (>2h) so it fires,
+		// while singleton is still 1h55m (<2h) in FirstSeenLedger so it must NOT fire yet.
+		probetest.FreezeNow(p, base.Add(time.Hour+55*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+			t.Fatal("sweep 3 expected FAIL once autopilot-cmd-progress exceeds 2h")
+		}
+		if got := testutil.ToFloat64(metrics.AutopilotPlanStuck.WithLabelValues("autopilot", "Applying")); got != 0 {
+			t.Fatalf("sweep 3 singleton autopilot gauge = %v, want 0 before 2h FirstSeen elapsed", got)
+		}
+		if got := testutil.ToFloat64(metrics.AutopilotPlanStuck.WithLabelValues("autopilot-cmd-progress", "Applying")); got != 1 {
+			t.Fatalf("sweep 3 autopilot-cmd-progress gauge = %v, want 1", got)
+		}
+
+		// Sweep 4 (t+2h01m): >2h in FirstSeenLedger -> singleton fires too.
+		probetest.FreezeNow(p, base.Add(2*time.Hour+time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+			t.Fatal("sweep 4 expected FAIL once singleton Applying exceeds 2h")
+		}
+		if got := testutil.ToFloat64(metrics.AutopilotPlanStuck.WithLabelValues("autopilot", "Applying")); got != 1 {
+			t.Fatalf("sweep 4 autopilot gauge = %v, want 1", got)
+		}
+		if got := testutil.ToFloat64(metrics.AutopilotPlanStuck.WithLabelValues("autopilot-cmd-progress", "Applying")); got != 1 {
+			t.Fatalf("sweep 4 autopilot-cmd-progress gauge = %v, want 1", got)
 		}
 	})
 }

@@ -182,3 +182,59 @@ func TestKubeletPostureGuardLocalhostSecurityProfiles(t *testing.T) {
 		t.Fatalf("expected apparmor gauge pruned (0), got %v", got)
 	}
 }
+
+func TestKubeletPostureGuardLocalhostProfileIgnoresMissingEntrypointBinary(t *testing.T) {
+	metrics.LocalhostProfileMissing.Reset()
+	t.Cleanup(metrics.LocalhostProfileMissing.Reset)
+
+	base := time.Date(2026, 12, 20, 15, 30, 0, 0, time.UTC)
+	healthyNode := postureTestNode("worker-1", true, "8Gi", "7680Mi", "10.244.1.0/24", nil, "110", nil)
+
+	// Pod has valid Localhost seccomp and AppArmor profiles, but fails because
+	// the container entrypoint binary itself is missing ("no such file or directory").
+	missingBinPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "bad-entrypoint", UID: types.UID("p-bad-bin")},
+		Spec: corev1.PodSpec{
+			NodeName: "worker-1",
+			SecurityContext: &corev1.PodSecurityContext{
+				SeccompProfile: &corev1.SeccompProfile{
+					Type:             corev1.SeccompProfileTypeLocalhost,
+					LocalhostProfile: ptr.To("profiles/valid-seccomp.json"),
+				},
+				AppArmorProfile: &corev1.AppArmorProfile{
+					Type:             corev1.AppArmorProfileTypeLocalhost,
+					LocalhostProfile: ptr.To("valid-apparmor-v1"),
+				},
+			},
+			Containers: []corev1.Container{{Name: "app"}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: "app",
+				State: corev1.ContainerState{
+					Waiting: &corev1.ContainerStateWaiting{
+						Reason:  "CreateContainerError",
+						Message: `failed to create containerd task: exec: "/bad": no such file or directory`,
+					},
+				},
+			}},
+		},
+	}
+
+	cs := fake.NewSimpleClientset(healthyNode, missingBinPod)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
+	chk := NewKubeletPostureGuardCheck(p)
+
+	res := probetest.Drive(t, t.Context(), p, chk)
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("expected PASS for missing entrypoint binary on pod with valid Localhost profiles, got %+v", res)
+	}
+	if got := testutil.ToFloat64(metrics.LocalhostProfileMissing.WithLabelValues("worker-1", localhostProfileKindSeccomp, "profiles/valid-seccomp.json")); got != 0 {
+		t.Fatalf("missing entrypoint must NOT fire seccomp LocalhostProfileMissing, got %v", got)
+	}
+	if got := testutil.ToFloat64(metrics.LocalhostProfileMissing.WithLabelValues("worker-1", localhostProfileKindAppArmor, "valid-apparmor-v1")); got != 0 {
+		t.Fatalf("missing entrypoint must NOT fire apparmor LocalhostProfileMissing, got %v", got)
+	}
+}

@@ -183,6 +183,7 @@ func (p *fluxKustomizationHealthCheck) run(ctx context.Context, sc *probefw.Swee
 		appendWhy(&kustRes, p.auditFluxOperatorResources(ctx, sc))
 		return kustRes
 	case err != nil:
+		rbacRep.CarryLedger(&p.kustRBACEmitted, "kustomization list error")
 		return probefw.Result{Infra: fmt.Errorf("list kustomizations: %w", err)}
 	}
 

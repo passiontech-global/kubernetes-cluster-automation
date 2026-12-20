@@ -173,6 +173,17 @@ func TestWave20AlertmanagerSilencesReadOnlyAudit(t *testing.T) {
 			"matchers": [{"name": "alertname", "value": "DevSandboxDiskFull", "isRegex": false}]
 		},
 		{
+			"id": "long-targeted-crit",
+			"startsAt": "2026-12-19T00:00:00Z",
+			"endsAt": "2026-12-24T00:00:00Z",
+			"status": {"state": "active"},
+			"matchers": [
+				{"name": "severity", "value": "critical", "isRegex": false},
+				{"name": "alertname", "value": "DiskFull", "isRegex": false},
+				{"name": "namespace", "value": "app", "isRegex": false}
+			]
+		},
+		{
 			"id": "long-crit",
 			"startsAt": "2026-12-19T00:00:00Z",
 			"endsAt": "2026-12-23T00:00:00Z",
@@ -203,8 +214,9 @@ func TestWave20AlertmanagerSilencesReadOnlyAudit(t *testing.T) {
 	if !strings.Contains(res.Why, "long-crit") || !strings.Contains(res.Why, "long-wildcard") {
 		t.Fatalf("Why = %q, want both offending silences named", res.Why)
 	}
-	if strings.Contains(res.Why, "short-crit") || strings.Contains(res.Why, "long-narrow") || strings.Contains(res.Why, "expired-broad") {
-		t.Fatalf("Why = %q unexpectedly flagged benign silence", res.Why)
+	if strings.Contains(res.Why, "short-crit") || strings.Contains(res.Why, "long-narrow") ||
+		strings.Contains(res.Why, "expired-broad") || strings.Contains(res.Why, "long-targeted-crit") {
+		t.Fatalf("Why = %q unexpectedly flagged benign/targeted silence", res.Why)
 	}
 	if v, ok := amBlackholeSeries(t, w20AMReasonBroadSilence); !ok || v != 1 {
 		t.Fatalf("missing broad_critical_silence series: v=%v ok=%v", v, ok)
@@ -413,4 +425,277 @@ func TestWave20AlloyAndOBITelemetryHealth(t *testing.T) {
 			t.Fatalf("stale telemetry degraded series %v not pruned", ws)
 		}
 	}
+}
+
+func TestWave20ReviewFixesSilencesHAMaxGarageDiscoveryAndAlloyMatcher(t *testing.T) {
+	t.Run("broadCriticalSilenceMatcherReason evaluates full AND-conjunction", func(t *testing.T) {
+		mkMatcher := func(name, value string, isRegex bool) struct {
+			Name    string `json:"name"`
+			Value   string `json:"value"`
+			IsRegex bool   `json:"isRegex"`
+			IsEqual *bool  `json:"isEqual"`
+		} {
+			return struct {
+				Name    string `json:"name"`
+				Value   string `json:"value"`
+				IsRegex bool   `json:"isRegex"`
+				IsEqual *bool  `json:"isEqual"`
+			}{Name: name, Value: value, IsRegex: isRegex}
+		}
+
+		// Targeted silences must NOT fire.
+		benign := []struct {
+			name     string
+			matchers alertmanagerSilence
+		}{
+			{
+				name: "targeted critical with alertname and namespace",
+				matchers: alertmanagerSilence{Matchers: []struct {
+					Name    string `json:"name"`
+					Value   string `json:"value"`
+					IsRegex bool   `json:"isRegex"`
+					IsEqual *bool  `json:"isEqual"`
+				}{
+					mkMatcher("severity", "critical", false),
+					mkMatcher("alertname", "DiskFull", false),
+					mkMatcher("namespace", "app", false),
+				}},
+			},
+			{
+				name: "targeted critical with alertname only",
+				matchers: alertmanagerSilence{Matchers: []struct {
+					Name    string `json:"name"`
+					Value   string `json:"value"`
+					IsRegex bool   `json:"isRegex"`
+					IsEqual *bool  `json:"isEqual"`
+				}{
+					mkMatcher("severity", "critical", false),
+					mkMatcher("alertname", "DiskFull", false),
+				}},
+			},
+			{
+				name: "targeted critical narrowed to namespace",
+				matchers: alertmanagerSilence{Matchers: []struct {
+					Name    string `json:"name"`
+					Value   string `json:"value"`
+					IsRegex bool   `json:"isRegex"`
+					IsEqual *bool  `json:"isEqual"`
+				}{
+					mkMatcher("severity", "critical", false),
+					mkMatcher("namespace", "dev", false),
+				}},
+			},
+			{
+				name: "wildcard alertname narrowed to namespace",
+				matchers: alertmanagerSilence{Matchers: []struct {
+					Name    string `json:"name"`
+					Value   string `json:"value"`
+					IsRegex bool   `json:"isRegex"`
+					IsEqual *bool  `json:"isEqual"`
+				}{
+					mkMatcher("alertname", ".*", true),
+					mkMatcher("namespace", "sandbox", false),
+				}},
+			},
+			{
+				name: "warning severity with wildcard alertname",
+				matchers: alertmanagerSilence{Matchers: []struct {
+					Name    string `json:"name"`
+					Value   string `json:"value"`
+					IsRegex bool   `json:"isRegex"`
+					IsEqual *bool  `json:"isEqual"`
+				}{
+					mkMatcher("severity", "warning", false),
+					mkMatcher("alertname", ".*", true),
+				}},
+			},
+		}
+		for _, tc := range benign {
+			if got := broadCriticalSilenceMatcherReason(tc.matchers); got != "" {
+				t.Errorf("%s: got reason %q, want empty", tc.name, got)
+			}
+		}
+
+		// Broad silences MUST fire.
+		broad := []struct {
+			name     string
+			matchers alertmanagerSilence
+		}{
+			{
+				name: "bare severity=critical",
+				matchers: alertmanagerSilence{Matchers: []struct {
+					Name    string `json:"name"`
+					Value   string `json:"value"`
+					IsRegex bool   `json:"isRegex"`
+					IsEqual *bool  `json:"isEqual"`
+				}{mkMatcher("severity", "critical", false)}},
+			},
+			{
+				name: "bare alertname=~.*",
+				matchers: alertmanagerSilence{Matchers: []struct {
+					Name    string `json:"name"`
+					Value   string `json:"value"`
+					IsRegex bool   `json:"isRegex"`
+					IsEqual *bool  `json:"isEqual"`
+				}{mkMatcher("alertname", ".*", true)}},
+			},
+			{
+				name: "severity=critical with cluster-wide label",
+				matchers: alertmanagerSilence{Matchers: []struct {
+					Name    string `json:"name"`
+					Value   string `json:"value"`
+					IsRegex bool   `json:"isRegex"`
+					IsEqual *bool  `json:"isEqual"`
+				}{
+					mkMatcher("severity", "critical", false),
+					mkMatcher("cluster", "prod", false),
+				}},
+			},
+			{
+				name: "severity=critical with wildcard alertname",
+				matchers: alertmanagerSilence{Matchers: []struct {
+					Name    string `json:"name"`
+					Value   string `json:"value"`
+					IsRegex bool   `json:"isRegex"`
+					IsEqual *bool  `json:"isEqual"`
+				}{
+					mkMatcher("severity", "critical", false),
+					mkMatcher("alertname", ".*", true),
+				}},
+			},
+		}
+		for _, tc := range broad {
+			if got := broadCriticalSilenceMatcherReason(tc.matchers); got == "" {
+				t.Errorf("%s: expected non-empty reason, got empty", tc.name)
+			}
+		}
+	})
+
+	t.Run("Alertmanager PromQL uses max() and HA replicas do not multiply counts", func(t *testing.T) {
+		if !strings.HasPrefix(w20PromAMAlertsSuppressed, "max(") || !strings.HasPrefix(w20PromAMAlertsActive, "max(") {
+			t.Fatalf("expected max() PromQL for AM alerts, got suppressed=%q active=%q",
+				w20PromAMAlertsSuppressed, w20PromAMAlertsActive)
+		}
+		now := time.Date(2026, 12, 20, 14, 0, 0, 0, time.UTC)
+		srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			switch {
+			case strings.Contains(query, "Watchdog"):
+				return []probetest.PromTestSample{{Value: 1}}
+			case query == w20PromAMAlertsSuppressed:
+				// 3 HA replicas each reporting 2 suppressed (sum would be 6 >= 5, max is 2).
+				return []probetest.PromTestSample{{Value: 2}, {Value: 2}, {Value: 2}}
+			case query == w20PromAMAlertsActive:
+				return []probetest.PromTestSample{{Value: 4}, {Value: 4}, {Value: 4}}
+			}
+			return nil
+		})
+		p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		probetest.FreezeNow(p, now)
+		_, mc := newObsPipelineTestPair(p)
+
+		if res := probetest.Drive(t, t.Context(), p, mc); !res.Pass {
+			t.Fatalf("HA Alertmanager replicas must not multiply counts, got %+v", res)
+		}
+		if _, ok := amBlackholeSeries(t, w20AMReasonAlertsSuppressed); ok {
+			t.Fatal("HA replicas falsely triggered alerts_suppressed_blackhole")
+		}
+	})
+
+	t.Run("Garage PromQL supports unprefixed anchored and garage_ prefixed metrics with 5xx filter", func(t *testing.T) {
+		for name, q := range map[string]struct {
+			query string
+			wants []string
+		}{
+			"healthy": {
+				w20PromGarageHealthy,
+				[]string{`cluster_healthy and on(instance) cluster_partitions_all`, `garage_cluster_healthy`},
+			},
+			"nodes": {
+				w20PromGarageNodesMismatch,
+				[]string{`cluster_connected_nodes < cluster_known_nodes`, `and on(instance) cluster_partitions_all`, `garage_cluster_connected_nodes < garage_cluster_known_nodes`},
+			},
+			"quorum": {
+				w20PromGaragePartNoQuorum,
+				[]string{`cluster_partitions_quorum < cluster_partitions_all`, `garage_cluster_partitions_quorum < garage_cluster_partitions_all`},
+			},
+			"s3_errors": {
+				w20PromGarageS3ErrorSpike,
+				[]string{`api_s3_error_counter{status_code=~"5.."}`, `and on(instance) cluster_partitions_all`, `garage_api_s3_error_counter{status_code=~"5.."}`},
+			},
+		} {
+			for _, want := range q.wants {
+				if !strings.Contains(q.query, want) {
+					t.Errorf("garage query %s (%q) missing %q", name, q.query, want)
+				}
+			}
+		}
+	})
+
+	t.Run("Alertmanager service discovery skips headless alertmanager-operated", func(t *testing.T) {
+		headless := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "monitoring",
+				Name:      "alertmanager-operated",
+				Labels:    map[string]string{"app.kubernetes.io/name": "alertmanager"},
+			},
+			Spec: corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone},
+		}
+		routable := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "monitoring",
+				Name:      "alertmanager-main",
+				Labels:    map[string]string{"app.kubernetes.io/name": "alertmanager"},
+			},
+			Spec: corev1.ServiceSpec{ClusterIP: "10.96.10.20"},
+		}
+		p := probetest.NewDeps(fake.NewSimpleClientset(headless, routable), probetest.OpDyn())
+		chk, _ := newObsPipelineTestPair(p)
+		got := chk.resolveAlertmanagerURL(t.Context())
+		if got != "http://alertmanager-main.monitoring.svc:9093" {
+			t.Fatalf("resolveAlertmanagerURL = %q, want routable alertmanager-main", got)
+		}
+
+		// When only headless alertmanager-operated exists, discovery returns empty.
+		p2 := probetest.NewDeps(fake.NewSimpleClientset(headless), probetest.OpDyn())
+		chk2, _ := newObsPipelineTestPair(p2)
+		if got2 := chk2.resolveAlertmanagerURL(t.Context()); got2 != "" {
+			t.Fatalf("headless-only resolveAlertmanagerURL = %q, want empty", got2)
+		}
+
+		// Routable vmalertmanager-* fallback is discovered.
+		vmSvc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "victoria-metrics",
+				Name:      "vmalertmanager-custom",
+			},
+			Spec: corev1.ServiceSpec{ClusterIP: "10.96.10.30"},
+		}
+		p3 := probetest.NewDeps(fake.NewSimpleClientset(headless, vmSvc), probetest.OpDyn())
+		chk3, _ := newObsPipelineTestPair(p3)
+		if got3 := chk3.resolveAlertmanagerURL(t.Context()); got3 != "http://vmalertmanager-custom.victoria-metrics.svc:9093" {
+			t.Fatalf("vmalertmanager fallback resolveAlertmanagerURL = %q", got3)
+		}
+	})
+
+	t.Run("Alloy pod matcher excludes alloydb-* pods", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			want string
+		}{
+			{"alloy", w20TelemetryCompAlloy},
+			{"alloy-logs-abc", w20TelemetryCompAlloy},
+			{"grafana-alloy-xyz", w20TelemetryCompAlloy},
+			{"alloydb-0", ""},
+			{"alloydb-proxy-abc", ""},
+			{"obi", w20TelemetryCompOBI},
+			{"obi-agent-0", w20TelemetryCompOBI},
+		} {
+			got := telemetryPodComponent(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: tc.name}})
+			if got != tc.want {
+				t.Errorf("telemetryPodComponent(%q) = %q, want %q", tc.name, got, tc.want)
+			}
+		}
+	})
 }

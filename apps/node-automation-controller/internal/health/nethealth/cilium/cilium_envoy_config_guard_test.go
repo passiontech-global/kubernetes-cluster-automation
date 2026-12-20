@@ -410,3 +410,67 @@ func TestCiliumEnvoyPromMemoryAndOverload(t *testing.T) {
 		t.Fatal("stale envoy_overload_active series not pruned")
 	}
 }
+
+func TestCiliumEnvoyPromQLQueriesDeletingAndExternalName(t *testing.T) {
+	now := time.Date(2026, 12, 20, 16, 0, 0, 0, time.UTC)
+
+	// Verify PromQL aggregates both sides of memory ratio and scopes overload to cilium-envoy pods.
+	var sawMemQuery, sawOverloadQuery bool
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if query == ciliumEnvoyMemoryPromQL {
+			sawMemQuery = true
+		}
+		if query == ciliumEnvoyOverloadPromQL {
+			sawOverloadQuery = true
+		}
+		return nil
+	})
+	if !strings.Contains(ciliumEnvoyMemoryPromQL, `max by (namespace, pod) (kube_pod_container_resource_limits{container="cilium-envoy",resource="memory"}) > 0`) {
+		t.Fatalf("ciliumEnvoyMemoryPromQL missing aggregated positive limit denominator: %s", ciliumEnvoyMemoryPromQL)
+	}
+	if !strings.Contains(ciliumEnvoyOverloadPromQL, `pod=~"cilium-envoy.*"`) {
+		t.Fatalf("ciliumEnvoyOverloadPromQL missing cilium-envoy pod scope: %s", ciliumEnvoyOverloadPromQL)
+	}
+
+	// Deleting CEC & CCEC with missing services + ExternalName Service (no EndpointSlices) must all pass cleanly.
+	delTime := metav1.NewTime(now.Add(-time.Minute))
+	cecDeleting := makeCEC("apps", "cec-deleting", []any{map[string]any{"name": "ghost-svc"}}, nil)
+	cecDeleting.SetDeletionTimestamp(&delTime)
+	ccecDeleting := makeCCEC("ccec-deleting", []any{map[string]any{"name": "ghost-svc"}}, nil)
+	ccecDeleting.SetDeletionTimestamp(&delTime)
+
+	extSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "external-api"},
+		Spec: corev1.ServiceSpec{
+			Type:         corev1.ServiceTypeExternalName,
+			ExternalName: "api.example.com",
+		},
+	}
+	cecExt := makeCEC("apps", "cec-external", []any{map[string]any{"name": "external-api"}}, nil)
+
+	cs := fake.NewSimpleClientset(extSvc)
+	dyn := newEnvoyDynClient(cecDeleting, ccecDeleting, cecExt)
+	p := probetest.NewDeps(cs, dyn)
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+	probetest.FreezeNow(p, now)
+	chk := NewCiliumPolicyBGPGuardCheck(p)
+
+	res := probetest.Drive(t, t.Context(), p, chk)
+	if !res.Pass {
+		t.Fatalf("deleting CEC/CCEC and ExternalName backend must pass, got %+v", res)
+	}
+	if !sawMemQuery || !sawOverloadQuery {
+		t.Fatalf("expected both PromQL queries to run: mem=%v overload=%v", sawMemQuery, sawOverloadQuery)
+	}
+	for _, tc := range [][4]string{
+		{"CiliumEnvoyConfig", "apps", "cec-deleting", ciliumEnvoyReasonDanglingService},
+		{"CiliumClusterwideEnvoyConfig", "", "ccec-deleting", ciliumEnvoyReasonDanglingService},
+		{"CiliumEnvoyConfig", "apps", "cec-external", ciliumEnvoyReasonZeroReadyEndpoints},
+		{"CiliumEnvoyConfig", "apps", "cec-external", ciliumEnvoyReasonDanglingService},
+	} {
+		if _, ok := envoyIssueSeries(t, tc[0], tc[1], tc[2], tc[3]); ok {
+			t.Fatalf("unexpected issue series emitted for %v", tc)
+		}
+	}
+}

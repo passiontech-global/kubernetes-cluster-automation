@@ -229,4 +229,183 @@ func TestImageResilienceAuditorOCIImageVolumes(t *testing.T) {
 			t.Fatalf("expected >=3 ImageVolumeIssue Warning events, got %d", len(evs.Items))
 		}
 	})
+
+	t.Run("does not blame OCI ImageVolume on unrelated PVC FailedMount or app-container ErrImagePull", func(t *testing.T) {
+		metrics.ImageVolumeIssue.Reset()
+		t.Cleanup(metrics.ImageVolumeIssue.Reset)
+
+		const pinnedRef = "registry.private.local/ml/model@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+		pvcPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "ml",
+				Name:              "pvc-stuck-pod",
+				UID:               types.UID("p-pvc"),
+				CreationTimestamp: metav1.NewTime(now.Add(-20 * time.Minute)),
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "app", Image: "ghcr.io/org/app@sha256:0123456789abcdef"}},
+				Volumes: []corev1.Volume{
+					{
+						Name: "model-vol",
+						VolumeSource: corev1.VolumeSource{
+							Image: &corev1.ImageVolumeSource{Reference: pinnedRef},
+						},
+					},
+					{
+						Name: "data-pvc",
+						VolumeSource: corev1.VolumeSource{
+							PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data-claim"},
+						},
+					},
+				},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodPending},
+		}
+
+		appPullPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "ml",
+				Name:              "app-pull-stuck-pod",
+				UID:               types.UID("p-apppull"),
+				CreationTimestamp: metav1.NewTime(now.Add(-20 * time.Minute)),
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "app", Image: "ghcr.io/org/app@sha256:0123456789abcdef"}},
+				Volumes: []corev1.Volume{{
+					Name: "model-vol",
+					VolumeSource: corev1.VolumeSource{
+						Image: &corev1.ImageVolumeSource{Reference: pinnedRef},
+					},
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodPending},
+		}
+
+		evPVC := &corev1.Event{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ml", Name: "ev-pvc"},
+			InvolvedObject: corev1.ObjectReference{
+				Kind:      "Pod",
+				Namespace: "ml",
+				Name:      "pvc-stuck-pod",
+				UID:       types.UID("p-pvc"),
+			},
+			Reason:  "FailedMount",
+			Message: `MountVolume.SetUp failed for volume "data-pvc" : rpc error: code = NotFound`,
+		}
+		evPVCInspect := &corev1.Event{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ml", Name: "ev-pvc-inspect"},
+			InvolvedObject: corev1.ObjectReference{
+				Kind:      "Pod",
+				Namespace: "ml",
+				Name:      "pvc-stuck-pod",
+				UID:       types.UID("p-pvc"),
+			},
+			Reason:  "ImageInspectError",
+			Message: `MountVolume.SetUp failed for volume "data-pvc" : ImageInspectError`,
+		}
+		evAppPull := &corev1.Event{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ml", Name: "ev-app-pull"},
+			InvolvedObject: corev1.ObjectReference{
+				Kind:      "Pod",
+				Namespace: "ml",
+				Name:      "app-pull-stuck-pod",
+				UID:       types.UID("p-apppull"),
+			},
+			Reason:  "ErrImagePull",
+			Message: `Failed to pull image "ghcr.io/org/app@sha256:0123456789abcdef": manifest unknown`,
+		}
+
+		cs := fake.NewSimpleClientset(pvcPod, appPullPod, evPVC, evPVCInspect, evAppPull)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, now)
+		res := probetest.Drive(t, t.Context(), p, NewImageResilienceAuditorCheck(p))
+		if !res.Pass || res.Infra != nil {
+			t.Fatalf("expected PASS for unrelated PVC FailedMount and app-container ErrImagePull, got %+v", res)
+		}
+		if got := testutil.ToFloat64(metrics.ImageVolumeIssue.WithLabelValues("ml", "pvc-stuck-pod", "model-vol", imageVolumeReasonFailedMount)); got != 0 {
+			t.Fatalf("unrelated PVC FailedMount must not flag ImageVolume, got %v", got)
+		}
+		if got := testutil.ToFloat64(metrics.ImageVolumeIssue.WithLabelValues("ml", "pvc-stuck-pod", "model-vol", imageVolumeReasonImageInspect)); got != 0 {
+			t.Fatalf("ImageInspectError citing other volume must not flag ImageVolume, got %v", got)
+		}
+		if got := testutil.ToFloat64(metrics.ImageVolumeIssue.WithLabelValues("ml", "app-pull-stuck-pod", "model-vol", imageVolumeReasonErrImagePull)); got != 0 {
+			t.Fatalf("unrelated app-container ErrImagePull must not flag ImageVolume, got %v", got)
+		}
+	})
+
+	t.Run("matches OCI ImageVolume by image reference or explicit image volume wording", func(t *testing.T) {
+		metrics.ImageVolumeIssue.Reset()
+		t.Cleanup(metrics.ImageVolumeIssue.Reset)
+
+		const refA = "registry.private.local/ml/model-a@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		const refB = "registry.private.local/ml/model-b@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+		refPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "ml",
+				Name:              "ref-match-pod",
+				UID:               types.UID("p-ref"),
+				CreationTimestamp: metav1.NewTime(now.Add(-20 * time.Minute)),
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "app", Image: "ghcr.io/org/app@sha256:0123456789abcdef"}},
+				Volumes: []corev1.Volume{
+					{Name: "vol-a", VolumeSource: corev1.VolumeSource{Image: &corev1.ImageVolumeSource{Reference: refA}}},
+					{Name: "vol-b", VolumeSource: corev1.VolumeSource{Image: &corev1.ImageVolumeSource{Reference: refB}}},
+				},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodPending},
+		}
+
+		imgVolWordingPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "ml",
+				Name:              "wording-match-pod",
+				UID:               types.UID("p-wording"),
+				CreationTimestamp: metav1.NewTime(now.Add(-20 * time.Minute)),
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "app", Image: "ghcr.io/org/app@sha256:0123456789abcdef"}},
+				Volumes: []corev1.Volume{
+					{Name: "weights", VolumeSource: corev1.VolumeSource{Image: &corev1.ImageVolumeSource{Reference: refA}}},
+				},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodPending},
+		}
+
+		evRef := &corev1.Event{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ml", Name: "ev-ref"},
+			InvolvedObject: corev1.ObjectReference{
+				Kind: "Pod", Namespace: "ml", Name: "ref-match-pod", UID: types.UID("p-ref"),
+			},
+			Reason:  "ErrImagePull",
+			Message: "Failed to pull image \"" + refB + "\": unauthorized",
+		}
+		evWording := &corev1.Event{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ml", Name: "ev-wording"},
+			InvolvedObject: corev1.ObjectReference{
+				Kind: "Pod", Namespace: "ml", Name: "wording-match-pod", UID: types.UID("p-wording"),
+			},
+			Reason:  "FailedMount",
+			Message: "unable to mount image volume: kubelet feature gate disabled",
+		}
+
+		cs := fake.NewSimpleClientset(refPod, imgVolWordingPod, evRef, evWording)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, now)
+		res := probetest.Drive(t, t.Context(), p, NewImageResilienceAuditorCheck(p))
+		if res.Pass {
+			t.Fatal("expected FAIL when ImageVolume reference or image volume wording matches")
+		}
+		if got := testutil.ToFloat64(metrics.ImageVolumeIssue.WithLabelValues("ml", "ref-match-pod", "vol-a", imageVolumeReasonErrImagePull)); got != 0 {
+			t.Fatalf("vol-a should not match refB event, got %v", got)
+		}
+		if got := testutil.ToFloat64(metrics.ImageVolumeIssue.WithLabelValues("ml", "ref-match-pod", "vol-b", imageVolumeReasonErrImagePull)); got != 1 {
+			t.Fatalf("vol-b should match refB event, got %v", got)
+		}
+		if got := testutil.ToFloat64(metrics.ImageVolumeIssue.WithLabelValues("ml", "wording-match-pod", "weights", imageVolumeReasonFailedMount)); got != 1 {
+			t.Fatalf("weights should match explicit image volume wording, got %v", got)
+		}
+	})
 }

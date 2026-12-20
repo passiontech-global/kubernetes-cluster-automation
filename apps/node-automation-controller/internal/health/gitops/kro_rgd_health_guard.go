@@ -62,8 +62,8 @@ const (
 	kroReasonReconcileErrors = "reconcile_errors"
 	kroReasonWorkqueueDepth  = "workqueue_backlog"
 
-	kroPromReconcileErrQuery = `sum by (controller) (increase(controller_runtime_reconcile_errors_total{pod=~"kro.*"}[15m])) > 5`
-	kroPromWorkqueueQuery    = `max by (name) (workqueue_depth{pod=~"kro.*"}) > 50`
+	kroPromReconcileErrQuery = `sum by (controller) (increase(controller_runtime_reconcile_errors_total{pod=~"kro(-.*)?$"}[15m])) > 5`
+	kroPromWorkqueueQuery    = `max by (name) (workqueue_depth{pod=~"kro(-.*)?$"}) > 50`
 )
 
 type kroInstanceFinding struct {

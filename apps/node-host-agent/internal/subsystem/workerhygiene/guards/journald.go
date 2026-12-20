@@ -21,6 +21,15 @@ const (
 	// journaldVacuumInterval bounds how often the A5 remedy runs —
 	// journalctl --rotate is cheap but --vacuum-time does real IO.
 	journaldVacuumInterval = 30 * time.Minute
+	// journaldSuppressionUnit is the systemd unit under which systemd-journald
+	// emits "Suppressed N messages from <unit>" rate-limit diagnostics.
+	journaldSuppressionUnit = "systemd-journald.service"
+	// journaldSuppressionWindow is the --since lookback for throttled
+	// systemd-journald.service suppression polls.
+	journaldSuppressionWindow = "-10 min"
+	// journaldSuppressionInterval throttles systemd-journald.service polls to
+	// at most once per 5m cadence.
+	journaldSuppressionInterval = 5 * time.Minute
 )
 
 // --- Check: journald integrity (A5) ---
@@ -57,9 +66,14 @@ type JournaldCheck struct {
 	once func() string
 	ok   func() bool
 	// prevSuppressedLines tracks matching rate-limit suppression lines seen in
-	// the previous rolling cycle snapshot so overlapping 10m windows never
+	// the previous rolling window snapshot so overlapping 10m windows never
 	// double-count node_host_agent_journald_suppressed_messages_total.
 	prevSuppressedLines map[string]int
+	// lastSuppressionPoll / lastSuppressionFromSystemd throttle reads of
+	// systemd-journald.service to a 5m cadence and track whether the primary
+	// systemd-journald.service source answered.
+	lastSuppressionPoll        time.Time
+	lastSuppressionFromSystemd bool
 }
 
 // newJournaldIntegrity wires the shared pipeline to this check's
@@ -295,10 +309,53 @@ type parsedSuppressionLine struct {
 	count int64
 }
 
-// observeJournaldSuppressions scans the already-fetched cycle journal snapshot
-// (zero extra journalctl forks) for systemd-journald rate-limit drop lines,
-// increments node_host_agent_journald_suppressed_messages_total{unit} for newly
-// seen lines, and emits a structured suspect log for critical units.
+// pollJournaldSuppressions reads systemd-journald.service on a 5m cadence via
+// the existing Systemd.Journal seam (where systemd-journald actually emits
+// "Suppressed N messages from <unit>"), falling back cleanly to fallbackOut
+// when Systemd is nil or returns empty/unavailable output.
+func (c *JournaldCheck) pollJournaldSuppressions(ctx context.Context, fallbackOut string, fallbackOK bool) {
+	if c.d.Cfg.Systemd == nil {
+		if fallbackOK {
+			c.observeJournaldSuppressions(fallbackOut)
+		}
+		return
+	}
+	now := time.Now()
+	if c.d.Cfg.Seams.Host.Clock != nil {
+		now = c.d.Cfg.Seams.Host.Clock.Now()
+	}
+	if !c.lastSuppressionPoll.IsZero() {
+		if age := now.Sub(c.lastSuppressionPoll); age >= 0 && age < journaldSuppressionInterval {
+			if !c.lastSuppressionFromSystemd && fallbackOK {
+				c.observeJournaldSuppressions(fallbackOut)
+			}
+			return
+		}
+	}
+	c.lastSuppressionPoll = now
+	out, err := c.d.Cfg.Systemd.Journal(ctx, journaldSuppressionUnit, journaldSuppressionWindow)
+	if err == nil && strings.TrimSpace(out) != "" {
+		c.lastSuppressionFromSystemd = true
+		c.observeJournaldSuppressions(out)
+		return
+	}
+	if err != nil && c.lastSuppressionFromSystemd {
+		// Preserve prevSuppressedLines across a transient journalctl failure so
+		// the next successful 5m poll does not double-count the rolling window.
+		return
+	}
+	c.lastSuppressionFromSystemd = false
+	if fallbackOK {
+		c.observeJournaldSuppressions(fallbackOut)
+	} else if err == nil {
+		c.prevSuppressedLines = nil
+	}
+}
+
+// observeJournaldSuppressions scans journal output for systemd-journald
+// rate-limit drop lines, increments
+// node_host_agent_journald_suppressed_messages_total{unit} for newly seen
+// lines, and emits a structured suspect log for critical units.
 func (c *JournaldCheck) observeJournaldSuppressions(out string) {
 	if strings.TrimSpace(out) == "" {
 		c.prevSuppressedLines = nil
@@ -374,9 +431,7 @@ func (c *JournaldCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	c.once = e.JournalOnce
 	c.ok = e.JournalOK
 	v := c.ig.Classify(ctx)
-	if v.Err == nil {
-		c.observeJournaldSuppressions(v.Out)
-	}
+	c.pollJournaldSuppressions(ctx, v.Out, v.Err == nil)
 	// journal-unreadable accounting: when e.JournalOnce ran, it already
 	// fed JournalReads on ClassOK, ClassFailed, and ClassFilesGone. Only
 	// ClassEmpty (quiet/empty window disambiguated by JournalAnyFn) or a

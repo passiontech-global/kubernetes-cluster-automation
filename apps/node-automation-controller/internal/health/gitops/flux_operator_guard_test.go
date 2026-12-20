@@ -330,3 +330,97 @@ func TestFluxHelmReleaseRBAC403ExportsMetricAndSuppressesNudge(t *testing.T) {
 		t.Fatal("expected stale HelmRelease RBAC-403 gauge to be pruned after recovery")
 	}
 }
+
+func TestFluxOperatorReconcileDisabledAnnotationAndRBACCarryOnListError(t *testing.T) {
+	metrics.FluxOperatorResourceUnhealthy.Reset()
+	metrics.FluxImpersonationRBACDenied.Reset()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	t.Run("fluxcd.controlplane.io/reconcile=disabled skips Flux Operator resources", func(t *testing.T) {
+		metrics.FluxOperatorResourceUnhealthy.Reset()
+		fiDisabled := makeFluxOperatorObj("FluxInstance", "flux-system", "flux-paused", "False", "ReconciliationFailed", "paused", now.Add(-30*time.Minute), false)
+		fiDisabled.SetAnnotations(map[string]string{"fluxcd.controlplane.io/reconcile": "disabled"})
+		rsDisabled := makeFluxOperatorObj("ResourceSet", "flux-system", "rs-paused", "False", "BuildFailed", "paused", now.Add(-30*time.Minute), false)
+		rsDisabled.SetAnnotations(map[string]string{"fluxcd.controlplane.io/reconcile": " Disabled "})
+		rsipDisabled := makeFluxOperatorObj("ResourceSetInputProvider", "flux-system", "rsip-paused", "False", "FetchFailed", "paused", now.Add(-30*time.Minute), false)
+		rsipDisabled.SetAnnotations(map[string]string{"fluxcd.controlplane.io/reconcile": "DISABLED"})
+
+		dyn := testutil.NewDynamicClient(fiDisabled, rsDisabled, rsipDisabled)
+		d := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+		d.Now = func() time.Time { return now }
+		chk := NewFluxKustomizationHealthCheck(d)
+		res := chk.Run(t.Context())
+		if !res.Pass {
+			t.Fatalf("reconcile=disabled Flux Operator resources must be skipped, got %+v", res)
+		}
+		for _, tc := range []struct{ kind, name, reason string }{
+			{"FluxInstance", "flux-paused", "ReconciliationFailed"},
+			{"ResourceSet", "rs-paused", "BuildFailed"},
+			{"ResourceSetInputProvider", "rsip-paused", "FetchFailed"},
+		} {
+			if _, ok := fluxOpGaugeVal(t, tc.kind, "flux-system", tc.name, tc.reason); ok {
+				t.Fatalf("reconcile=disabled %s/%s must not emit gauge", tc.kind, tc.name)
+			}
+		}
+	})
+
+	t.Run("transient Kustomization list error carries kustRBACEmitted without flapping", func(t *testing.T) {
+		metrics.FluxImpersonationRBACDenied.Reset()
+		const sa = "system:serviceaccount:flux-system:kust-sa"
+		msg := `is forbidden: User "` + sa + `" cannot patch resource "services"`
+		kust := makeFluxKustWithMsg("flux-system", "apps-carry", "False", "ArtifactFailed", msg, now.Add(-20*time.Minute))
+
+		d := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynamicClient(kust))
+		d.Now = func() time.Time { return now }
+		chk := NewFluxKustomizationHealthCheck(d)
+		if res := chk.Run(t.Context()); res.Pass {
+			t.Fatal("expected initial FAIL for Kustomization RBAC-403")
+		}
+		if v, ok := fluxRBACGaugeVal(t, "Kustomization", "flux-system", "apps-carry", sa); !ok || v != 1 {
+			t.Fatalf("expected initial rbac_denied=1, got (%v,%v)", v, ok)
+		}
+
+		dynErr := testutil.NewDynamicClient()
+		dynErr.PrependReactor("list", "kustomizations", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewServiceUnavailable("apiserver blip")
+		})
+		d.Dyn = dynErr
+		res2 := chk.Run(t.Context())
+		if res2.Infra == nil {
+			t.Fatalf("expected Infra error on transient list error, got %+v", res2)
+		}
+		if v, ok := fluxRBACGaugeVal(t, "Kustomization", "flux-system", "apps-carry", sa); !ok || v != 1 {
+			t.Fatalf("expected carried Kustomization rbac_denied=1 on transient list error, got (%v,%v)", v, ok)
+		}
+	})
+
+	t.Run("transient HelmRelease list error carries hrRBACEmitted without flapping", func(t *testing.T) {
+		metrics.FluxImpersonationRBACDenied.Reset()
+		const sa = "system:serviceaccount:tenant-b:hr-sa"
+		msg := `is forbidden: User "` + sa + `" cannot update resource "deployments"`
+		hr := makeFluxHRWithMsg("tenant-b", "web-carry", "False", "UpgradeFailed", msg, now.Add(-20*time.Minute))
+
+		d := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynamicClient(hr))
+		d.Now = func() time.Time { return now }
+		chk := NewFluxHRRetriesCheck(d)
+		if res := chk.Run(t.Context()); res.Pass {
+			t.Fatal("expected initial FAIL for HelmRelease RBAC-403")
+		}
+		if v, ok := fluxRBACGaugeVal(t, "HelmRelease", "tenant-b", "web-carry", sa); !ok || v != 1 {
+			t.Fatalf("expected initial hr rbac_denied=1, got (%v,%v)", v, ok)
+		}
+
+		dynErr := testutil.NewDynamicClient()
+		dynErr.PrependReactor("list", "helmreleases", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewServiceUnavailable("apiserver blip")
+		})
+		d.Dyn = dynErr
+		res2 := chk.Run(t.Context())
+		if res2.Infra == nil {
+			t.Fatalf("expected Infra error on transient HR list error, got %+v", res2)
+		}
+		if v, ok := fluxRBACGaugeVal(t, "HelmRelease", "tenant-b", "web-carry", sa); !ok || v != 1 {
+			t.Fatalf("expected carried HelmRelease rbac_denied=1 on transient list error, got (%v,%v)", v, ok)
+		}
+	})
+}

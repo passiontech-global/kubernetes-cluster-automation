@@ -178,11 +178,11 @@ func TestNetfilterGuardNftablesGracefulDegradationAndHostExec(t *testing.T) {
 	d, f := gDeps(t)
 	c := nfCheck(t, d)
 
-	// Production path through HostExec runs strictly read-only `nft -j list ruleset`.
-	f.SDReply.Set("nft -j list ruleset", `{"nftables":[{"rule":{"handle":1}},{"set":{"elem":["10.0.0.1","10.0.0.2"]}}]}`)
+	// Production path through HostExec runs strictly read-only stateless `nft -j -s list ruleset`.
+	f.SDReply.Set("nft -j -s list ruleset", `{"nftables":[{"rule":{"handle":1}},{"set":{"elem":["10.0.0.1","10.0.0.2"]}}]}`)
 	c.Run(context.Background(), nfEnv())
-	if !f.SDRan("nft -j list ruleset") {
-		t.Fatalf("expected read-only 'nft -j list ruleset' invocation, cmds=%v", f.SDCmds)
+	if !f.SDRan("nft -j -s list ruleset") {
+		t.Fatalf("expected read-only stateless 'nft -j -s list ruleset' invocation, cmds=%v", f.SDCmds)
 	}
 	if got := testutil.ToFloat64(d.NftablesRulesTotal); got != 1 {
 		t.Fatalf("rules=%v want 1", got)

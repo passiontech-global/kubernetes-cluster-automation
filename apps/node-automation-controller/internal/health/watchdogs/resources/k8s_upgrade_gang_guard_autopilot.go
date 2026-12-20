@@ -6,7 +6,7 @@
 //   - status.state in {ApplyFailed, IncompleteTargets, InconsistentTargets,
 //     MissingSignalNode} sustained >=15m via FirstSeenLedger.
 //   - status.state in {Schedulable, SchedulableWait, Applying} stuck >2h via
-//     transition/creation timestamp or FirstSeenLedger.
+//     plan/command/transition timestamp or FirstSeenLedger.
 //
 // Emits node_automation_autopilot_plan_stuck{name,state}, cooldown-deduped
 // AutopilotPlanStuck Warning Events, and Escalate notifications. Strictly
@@ -174,18 +174,54 @@ func autopilotInProgressStuck(sc *probefw.SweepContext, u *unstructured.Unstruct
 	if since := autopilotPlanTimestamp(u); !since.IsZero() {
 		return sc.Now.Sub(since) > autopilotInProgressMaxAge
 	}
-	// No transition/creation timestamp available: fall back to FirstSeenLedger
-	// strictly exceeding 2h (2h + 1ns via FirstSeenLedger minAge check).
+	// No plan/command/transition timestamp available (e.g. reused cluster-singleton
+	// Plan/autopilot with spec.timestamp="now"): fall back to FirstSeenLedger
+	// strictly exceeding 2h (2h + 1ns via FirstSeenLedger minAge check) instead of
+	// metadata.creationTimestamp, which is the singleton's initial creation date.
 	return sc.Persisted(fsKey, autopilotInProgressMaxAge+time.Nanosecond)
 }
 
 func autopilotPlanTimestamp(u *unstructured.Unstructured) time.Time {
-	for _, field := range []string{"timestamp", "lastTransitionTime"} {
-		if raw, ok := k8smeta.NestedString(u.Object, "status", field); ok && raw != "" {
-			if t, err := time.Parse(time.RFC3339, raw); err == nil {
-				return t
+	var latest time.Time
+	consider := func(raw string) {
+		t, ok := parseAutopilotTimestamp(raw)
+		if ok && (latest.IsZero() || t.After(latest)) {
+			latest = t
+		}
+	}
+
+	if raw, ok := k8smeta.NestedString(u.Object, "spec", "timestamp"); ok {
+		consider(raw)
+	}
+	if cmds, ok := k8smeta.NestedSlice(u.Object, "status", "commands"); ok {
+		for _, item := range cmds {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if raw, ok := k8smeta.NestedString(m, "timestamp"); ok {
+				consider(raw)
 			}
 		}
 	}
-	return u.GetCreationTimestamp().Time
+	for _, field := range []string{"timestamp", "lastTransitionTime"} {
+		if raw, ok := k8smeta.NestedString(u.Object, "status", field); ok {
+			consider(raw)
+		}
+	}
+	return latest
+}
+
+func parseAutopilotTimestamp(raw string) (time.Time, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse(time.RFC3339, trimmed); err == nil {
+		return t, true
+	}
+	return time.Time{}, false
 }

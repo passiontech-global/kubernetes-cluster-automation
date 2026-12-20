@@ -3,8 +3,9 @@
 // workflow-compute-guard.
 //
 // Presence-gated from memoized AllPods:
-//   - Optional PromQL concourse_workers_registered{state="stalled"} > 0 (only
-//     queried when Concourse pods exist; graceful when Prometheus unavailable).
+//   - Optional PromQL concourse_workers{state="stalled"} > 0 or
+//     concourse_workers_registered{state="stalled"} > 0 (only queried when
+//     Concourse pods exist; graceful when Prometheus unavailable).
 //   - OOMKilled, CrashLoopBackOff, and Ready shortfall detection on buildkitd*
 //     and nativelink* pods/Deployments.
 //
@@ -46,7 +47,8 @@ const (
 
 	wfCompBPEventReason          = "BuildPlaneDegraded"
 	wfCompBPNotReadyPodMinAge    = 5 * time.Minute
-	wfCompBPConcourseStalledProm = `concourse_workers_registered{state="stalled"} > 0`
+	wfCompBPOOMRecencyWindow     = 30 * time.Minute
+	wfCompBPConcourseStalledProm = `concourse_workers{state="stalled"} > 0 or concourse_workers_registered{state="stalled"} > 0`
 )
 
 type wfCompBPFinding struct {
@@ -95,10 +97,10 @@ func (c *wfCompGuardCheck) wfCompAuditBuildPlane(
 	var findings []wfCompBPFinding
 
 	if hasBuildkit {
-		findings = append(findings, wfCompAuditBPPods(wfCompBPComponentBuildkitd, buildkitPods)...)
+		findings = append(findings, wfCompAuditBPPods(wfCompBPComponentBuildkitd, buildkitPods, sc.Now)...)
 	}
 	if hasNativeLink {
-		findings = append(findings, wfCompAuditBPPods(wfCompBPComponentNativeLink, nativelinkPods)...)
+		findings = append(findings, wfCompAuditBPPods(wfCompBPComponentNativeLink, nativelinkPods, sc.Now)...)
 	}
 
 	if hasBuildkit || hasNativeLink {
@@ -166,7 +168,7 @@ func (c *wfCompGuardCheck) wfCompAuditBuildPlane(
 							kind:       "Pod",
 							name:       concoursePod.Name,
 							uid:        concoursePod.UID,
-							detail:     fmt.Sprintf("Concourse has %.0f stalled worker(s) (concourse_workers_registered{state=\"stalled\"}>0)", stalledTotal),
+							detail:     fmt.Sprintf("Concourse has %.0f stalled worker(s) (concourse_workers{state=\"stalled\"}>0)", stalledTotal),
 						})
 					}
 				}
@@ -214,10 +216,10 @@ func (c *wfCompGuardCheck) wfCompAuditBuildPlane(
 	}
 }
 
-func wfCompAuditBPPods(component string, pods []*corev1.Pod) []wfCompBPFinding {
+func wfCompAuditBPPods(component string, pods []*corev1.Pod, now time.Time) []wfCompBPFinding {
 	var out []wfCompBPFinding
 	for _, p := range pods {
-		oom, crash := wfCompBPPodStatus(p)
+		oom, crash := wfCompBPPodStatus(p, now)
 		if oom {
 			out = append(out, wfCompBPFinding{
 				component:  component,
@@ -323,7 +325,7 @@ func wfCompIsPodReady(p *corev1.Pod) bool {
 	return false
 }
 
-func wfCompBPPodStatus(p *corev1.Pod) (oom, crash bool) {
+func wfCompBPPodStatus(p *corev1.Pod, now time.Time) (oom, crash bool) {
 	inspect := func(statuses []corev1.ContainerStatus) {
 		for i := range statuses {
 			cs := &statuses[i]
@@ -331,7 +333,10 @@ func wfCompBPPodStatus(p *corev1.Pod) (oom, crash bool) {
 				oom = true
 			}
 			if cs.LastTerminationState.Terminated != nil && cs.LastTerminationState.Terminated.Reason == "OOMKilled" {
-				oom = true
+				fin := cs.LastTerminationState.Terminated.FinishedAt
+				if fin.IsZero() || now.Sub(fin.Time) <= wfCompBPOOMRecencyWindow {
+					oom = true
+				}
 			}
 			if cs.State.Waiting != nil && cs.State.Waiting.Reason == "CrashLoopBackOff" {
 				crash = true

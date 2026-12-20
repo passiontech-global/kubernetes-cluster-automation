@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -42,6 +43,7 @@ const (
 	ebpfReasonFalcoKernelDrops     = "kernel_event_drops"
 
 	ebpfSecurityEventReason       = "EBPFSecurityDegraded"
+	ebpfOOMRecencyWindow          = 30 * time.Minute
 	tetragonSigkillStormThreshold = 10.0
 
 	promQueryTetragonPolicyLoadError = `tetragon_tracingpolicy_loaded{state=~"error|load_error"} > 0`
@@ -150,7 +152,7 @@ func (g *runtimeSecurityDriftGuard) auditEBPFSecurity(
 			continue
 		}
 		node := cmp.Or(p.Spec.NodeName, "unscheduled")
-		oom, crashLoop := ebpfPodDegradation(p)
+		oom, crashLoop := ebpfPodDegradation(p, sc.Now)
 		if oom {
 			findings = append(findings, ebpfSecurityFinding{
 				engine:     ebpfEngineTetragon,
@@ -403,7 +405,7 @@ func matchesComponentLabel(labels map[string]string, token string) bool {
 	return false
 }
 
-func ebpfPodDegradation(p *corev1.Pod) (oom, crashLoop bool) {
+func ebpfPodDegradation(p *corev1.Pod, now time.Time) (oom, crashLoop bool) {
 	inspect := func(statuses []corev1.ContainerStatus) {
 		for i := range statuses {
 			cs := &statuses[i]
@@ -411,7 +413,10 @@ func ebpfPodDegradation(p *corev1.Pod) (oom, crashLoop bool) {
 				oom = true
 			}
 			if cs.LastTerminationState.Terminated != nil && cs.LastTerminationState.Terminated.Reason == "OOMKilled" {
-				oom = true
+				fin := cs.LastTerminationState.Terminated.FinishedAt
+				if fin.IsZero() || now.Sub(fin.Time) <= ebpfOOMRecencyWindow {
+					oom = true
+				}
 			}
 			if cs.State.Waiting != nil && cs.State.Waiting.Reason == "CrashLoopBackOff" {
 				crashLoop = true

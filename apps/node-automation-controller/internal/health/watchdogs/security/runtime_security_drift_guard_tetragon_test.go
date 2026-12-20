@@ -61,12 +61,17 @@ func TestRuntimeSecurityDriftGuardTetragonDSOOMAndPromQL(t *testing.T) {
 		mu   sync.Mutex
 		evts []heal.EscalationEvent
 	)
+	gotEsc := make(chan struct{}, 1)
 	escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var ev heal.EscalationEvent
 		if json.UnmarshalRead(r.Body, &ev) == nil {
 			mu.Lock()
 			evts = append(evts, ev)
 			mu.Unlock()
+			select {
+			case gotEsc <- struct{}{}:
+			default:
+			}
 		}
 		w.WriteHeader(http.StatusAccepted)
 	}))
@@ -114,6 +119,7 @@ func TestRuntimeSecurityDriftGuardTetragonDSOOMAndPromQL(t *testing.T) {
 	if err := pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: escSrv.URL}); err != nil {
 		t.Fatal(err)
 	}
+	defer pol.ShutdownEscalation(t.Context())
 
 	tetDS := &appsv1.DaemonSet{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "tetragon", UID: types.UID("ds-tet")},
@@ -206,6 +212,11 @@ func TestRuntimeSecurityDriftGuardTetragonDSOOMAndPromQL(t *testing.T) {
 		}
 	}
 
+	select {
+	case <-gotEsc:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Escalate webhook calls for eBPF security degradation")
+	}
 	mu.Lock()
 	escCount := len(evts)
 	mu.Unlock()
@@ -239,5 +250,71 @@ func TestRuntimeSecurityDriftGuardTetragonDSOOMAndPromQL(t *testing.T) {
 		if got := testutil.ToFloat64(metrics.EBPFSecurityDegraded.WithLabelValues(s[0], s[1], s[2])); got != 0 {
 			t.Fatalf("expected EBPFSecurityDegraded{%s,%s,%s} pruned (0) after recovery, got %v", s[0], s[1], s[2], got)
 		}
+	}
+}
+
+func TestRuntimeSecurityDriftGuardTetragonOOMRecencyWindow(t *testing.T) {
+	metrics.EBPFSecurityDegraded.Reset()
+	t.Cleanup(metrics.EBPFSecurityDegraded.Reset)
+
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	staleOOMPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "tetragon-stale", UID: types.UID("pod-tet-stale")},
+		Spec: corev1.PodSpec{
+			NodeName:   "worker-stale",
+			Containers: []corev1.Container{{Name: "tetragon"}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  "tetragon",
+				Ready: true,
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						Reason:     "OOMKilled",
+						FinishedAt: metav1.NewTime(now.Add(-2 * time.Hour)),
+					},
+				},
+			}},
+		},
+	}
+
+	recentOOMPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "tetragon-recent", UID: types.UID("pod-tet-recent")},
+		Spec: corev1.PodSpec{
+			NodeName:   "worker-recent",
+			Containers: []corev1.Container{{Name: "tetragon"}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  "tetragon",
+				Ready: true,
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						Reason:     "OOMKilled",
+						FinishedAt: metav1.NewTime(now.Add(-5 * time.Minute)),
+					},
+				},
+			}},
+		},
+	}
+
+	cs := fake.NewSimpleClientset(staleOOMPod, recentOOMPod)
+	p := probetest.NewDeps(cs, secTestDyn())
+	probetest.FreezeNow(p, now)
+
+	chk := NewRuntimeSecurityDriftGuard(p)
+	res := probetest.Drive(t, t.Context(), p, chk)
+	if res.Pass || res.Infra != nil {
+		t.Fatalf("expected FAIL for recent OOMKilled pod without Infra error, got %+v", res)
+	}
+
+	if got := testutil.ToFloat64(metrics.EBPFSecurityDegraded.WithLabelValues(ebpfEngineTetragon, "worker-stale", ebpfReasonPodOOMKilled)); got != 0 {
+		t.Fatalf("2h-old OOMKilled termination must NOT trigger pod_oom_killed, got %v", got)
+	}
+	if got := testutil.ToFloat64(metrics.EBPFSecurityDegraded.WithLabelValues(ebpfEngineTetragon, "worker-recent", ebpfReasonPodOOMKilled)); got != 1 {
+		t.Fatalf("5m-old OOMKilled termination MUST trigger pod_oom_killed, got %v", got)
 	}
 }

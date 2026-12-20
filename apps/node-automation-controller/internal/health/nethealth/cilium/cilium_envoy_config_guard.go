@@ -47,8 +47,8 @@ const (
 	ciliumEnvoyRestartSpikeAbsMin  = 5
 	ciliumEnvoyMemoryRatioThresh   = 0.85
 
-	ciliumEnvoyMemoryPromQL   = `max by (namespace, pod) (container_memory_working_set_bytes{container="cilium-envoy"} / clamp_min(kube_pod_container_resource_limits{container="cilium-envoy",resource="memory"}, 1)) > 0.85`
-	ciliumEnvoyOverloadPromQL = `sum by (namespace, pod) ({__name__=~"envoy_overload_envoy_overload_actions_.*"}) > 0`
+	ciliumEnvoyMemoryPromQL   = `(max by (namespace, pod) (container_memory_working_set_bytes{container="cilium-envoy"}) / (max by (namespace, pod) (kube_pod_container_resource_limits{container="cilium-envoy",resource="memory"}) > 0)) > 0.85`
+	ciliumEnvoyOverloadPromQL = `sum by (namespace, pod) ({__name__=~"envoy_overload_envoy_overload_actions_.*",pod=~"cilium-envoy.*"}) > 0`
 )
 
 // Local GVRs for Cilium L7 Envoy CRDs (kept local to avoid editing k8smeta).
@@ -161,15 +161,18 @@ func (g *ciliumEnvoyConfigGuard) auditEnvoyConfigs(
 		return
 	}
 
-	svcExists := make(map[string]struct{}, len(svcs))
+	svcByKey := make(map[string]*corev1.Service, len(svcs))
 	for i := range svcs {
-		svcExists[svcs[i].Namespace+"/"+svcs[i].Name] = struct{}{}
+		svcByKey[svcs[i].Namespace+"/"+svcs[i].Name] = &svcs[i]
 	}
 	readyEndpoints := countReadyEndpointsByService(slicesList)
 
 	for _, lt := range loaded {
 		for i := range lt.items {
 			u := &lt.items[i]
+			if u.GetDeletionTimestamp() != nil {
+				continue
+			}
 			ns := u.GetNamespace()
 			name := u.GetName()
 			defaultNS := ns
@@ -181,8 +184,12 @@ func (g *ciliumEnvoyConfigGuard) auditEnvoyConfigs(
 			var zeroReady []string
 			for _, ref := range refs {
 				svcKey := ref.namespace + "/" + ref.name
-				if _, ok := svcExists[svcKey]; !ok {
+				svc, ok := svcByKey[svcKey]
+				if !ok {
 					dangling = append(dangling, svcKey)
+					continue
+				}
+				if svc.Spec.Type == corev1.ServiceTypeExternalName {
 					continue
 				}
 				if readyEndpoints[svcKey] == 0 {

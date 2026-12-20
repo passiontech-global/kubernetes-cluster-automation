@@ -120,6 +120,7 @@ func (p *fluxHRRetriesCheck) run(ctx context.Context, sc *probefw.SweepContext) 
 		if kube.IsCRDAbsent(err) {
 			return probefw.Result{Pass: true} // CRD not installed
 		}
+		rbacRep.CarryLedger(&p.hrRBACEmitted, "helmrelease list error")
 		return probefw.Result{Infra: fmt.Errorf("list helmreleases: %w", err)}
 	}
 

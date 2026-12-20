@@ -275,7 +275,7 @@ func correlateImageVolumeEvents(
 			if !ok {
 				continue
 			}
-			matchedVols := matchImageVolumesToEvent(cand.vols, ev.Message)
+			matchedVols := matchImageVolumesToEvent(pod, cand.vols, ev)
 			for _, vol := range matchedVols {
 				out = append(out, imageVolumeFinding{
 					ns:       pod.Namespace,
@@ -293,10 +293,8 @@ func correlateImageVolumeEvents(
 	return out
 }
 
-func matchImageVolumesToEvent(vols []corev1.Volume, msg string) []corev1.Volume {
-	if len(vols) <= 1 {
-		return vols
-	}
+func matchImageVolumesToEvent(pod *corev1.Pod, vols []corev1.Volume, ev *corev1.Event) []corev1.Volume {
+	msg := ev.Message
 	var matched []corev1.Volume
 	for _, v := range vols {
 		if (v.Name != "" && strings.Contains(msg, v.Name)) ||
@@ -304,10 +302,40 @@ func matchImageVolumesToEvent(vols []corev1.Volume, msg string) []corev1.Volume 
 			matched = append(matched, v)
 		}
 	}
-	if len(matched) == 0 {
+	if len(matched) > 0 {
+		return matched
+	}
+	msgLower := strings.ToLower(msg)
+	explicitImgVol := ev.Reason == "ImageInspectError" ||
+		strings.Contains(msg, "ImageInspectError") ||
+		strings.Contains(msgLower, "image volume") ||
+		strings.Contains(msgLower, "imagevolume")
+	if explicitImgVol && !citesOtherVolumeName(pod, vols, msg, msgLower) {
 		return vols
 	}
-	return matched
+	return nil
+}
+
+func citesOtherVolumeName(pod *corev1.Pod, imgVols []corev1.Volume, msg, msgLower string) bool {
+	if strings.Contains(msgLower, `volume "`) || strings.Contains(msgLower, `volume '`) {
+		return true
+	}
+	if pod == nil {
+		return false
+	}
+	isImgVol := make(map[string]bool, len(imgVols))
+	for _, v := range imgVols {
+		if v.Name != "" {
+			isImgVol[v.Name] = true
+		}
+	}
+	for i := range pod.Spec.Volumes {
+		name := pod.Spec.Volumes[i].Name
+		if name != "" && !isImgVol[name] && strings.Contains(msg, name) {
+			return true
+		}
+	}
+	return false
 }
 
 func truncateImageVolMsg(s string, maxLen int) string {

@@ -242,8 +242,7 @@ func effectiveLocalhostProfiles(pod *corev1.Pod, containerName string) (seccomp,
 }
 
 func hasProfileMissingMessageHint(msgLower string) bool {
-	return strings.Contains(msgLower, "no such file or directory") ||
-		strings.Contains(msgLower, "apparmor") ||
+	return strings.Contains(msgLower, "apparmor") ||
 		strings.Contains(msgLower, "seccomp") ||
 		strings.Contains(msgLower, "profile")
 }
@@ -254,23 +253,11 @@ func matchesKindProfileError(msgLower, kind, profile string) bool {
 	mentionsProfileName := profile != "" && strings.Contains(msgLower, strings.ToLower(profile))
 
 	if kind == localhostProfileKindSeccomp {
-		if mentionsSeccomp || mentionsProfileName {
-			return true
-		}
-		if mentionsAppArmor {
-			return false
-		}
-		return strings.Contains(msgLower, "no such file or directory") || strings.Contains(msgLower, "profile")
+		return mentionsSeccomp || mentionsProfileName
 	}
 
 	// kind == localhostProfileKindAppArmor
-	if mentionsAppArmor || mentionsProfileName {
-		return true
-	}
-	if mentionsSeccomp {
-		return false
-	}
-	return strings.Contains(msgLower, "no such file or directory") || strings.Contains(msgLower, "profile")
+	return mentionsAppArmor || mentionsProfileName
 }
 
 func dedupAndSortLocalhostProfileFindings(in []localhostProfileFinding) []localhostProfileFinding {

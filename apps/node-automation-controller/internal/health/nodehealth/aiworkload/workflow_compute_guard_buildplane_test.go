@@ -65,7 +65,9 @@ func TestWorkflowComputeGuardBuildPlaneConcourseBuildkitNativeLink(t *testing.T)
 	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.FormValue("query")
 		var result []map[string]any
-		if strings.Contains(q, "concourse_workers_registered") && stalledVal.Load() > 0 {
+		if strings.Contains(q, `concourse_workers{state="stalled"} > 0`) &&
+			strings.Contains(q, `concourse_workers_registered{state="stalled"} > 0`) &&
+			stalledVal.Load() > 0 {
 			result = []map[string]any{{
 				"metric": map[string]string{"state": "stalled"},
 				"value":  []any{1700000000, "2"},
@@ -195,5 +197,115 @@ func TestWorkflowComputeGuardBuildPlaneConcourseBuildkitNativeLink(t *testing.T)
 		if got := promtestutil.ToFloat64(metrics.BuildPlaneDegraded.WithLabelValues(s[0], s[1])); got != 0 {
 			t.Fatalf("expected BuildPlaneDegraded{%s,%s} pruned (0), got %v", s[0], s[1], got)
 		}
+	}
+}
+
+func TestWorkflowComputeGuardBuildPlaneOOMRecencyAndStockConcourseMetric(t *testing.T) {
+	metrics.BuildPlaneDegraded.Reset()
+	t.Cleanup(metrics.BuildPlaneDegraded.Reset)
+
+	now := time.Date(2026, 12, 20, 16, 30, 0, 0, time.UTC)
+
+	var lastQuery atomic.Value
+	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.FormValue("query")
+		lastQuery.Store(q)
+		var result []map[string]any
+		if strings.Contains(q, `concourse_workers{state="stalled"} > 0`) {
+			result = []map[string]any{{
+				"metric": map[string]string{"state": "stalled"},
+				"value":  []any{1700000000, "1"},
+			}}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		body, _ := json.Marshal(map[string]any{
+			"status": "success",
+			"data":   map[string]any{"resultType": "vector", "result": result},
+		})
+		_, _ = w.Write(body)
+	}))
+	defer promSrv.Close()
+
+	concoursePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "concourse", Name: "concourse-web-0", UID: types.UID("p-cc-rec")},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web"}}},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	// Stale OOMKilled (2h ago) on recovered Ready buildkitd pod -> must NOT trigger oom_killed.
+	staleBuildkitPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:         "ci",
+			Name:              "buildkitd-0",
+			UID:               types.UID("p-bk-stale"),
+			CreationTimestamp: metav1.NewTime(now.Add(-4 * time.Hour)),
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "buildkitd"}}},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  "buildkitd",
+				Ready: true,
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						Reason:     "OOMKilled",
+						FinishedAt: metav1.NewTime(now.Add(-2 * time.Hour)),
+					},
+				},
+			}},
+		},
+	}
+
+	// Recent OOMKilled (5m ago) on nativelink pod -> MUST trigger oom_killed.
+	recentNativeLinkPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:         "ci",
+			Name:              "nativelink-worker-0",
+			UID:               types.UID("p-nl-recent"),
+			CreationTimestamp: metav1.NewTime(now.Add(-4 * time.Hour)),
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "nativelink"}}},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  "nativelink",
+				Ready: true,
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						Reason:     "OOMKilled",
+						FinishedAt: metav1.NewTime(now.Add(-5 * time.Minute)),
+					},
+				},
+			}},
+		},
+	}
+
+	cs := fake.NewSimpleClientset(concoursePod, staleBuildkitPod, recentNativeLinkPod)
+	p := probetest.NewDeps(cs, testutil.NewFakeDyn(testutil.DynListKinds()))
+	p.Cfg.HTTPContent.URL = promSrv.URL
+	p.Cfg.HTTPContent.URLExplicit = true
+	p.HTTPClient = promSrv.Client()
+	probetest.FreezeNow(p, now)
+
+	res := probetest.Drive(t, t.Context(), p, NewWorkflowComputeGuardCheck(p))
+	if res.Pass || res.Infra != nil {
+		t.Fatalf("expected FAIL for stock Concourse stalled workers + recent nativelink OOM, got %+v", res)
+	}
+
+	gotQ, _ := lastQuery.Load().(string)
+	wantQ := `concourse_workers{state="stalled"} > 0 or concourse_workers_registered{state="stalled"} > 0`
+	if gotQ != wantQ {
+		t.Fatalf("Concourse PromQL = %q, want %q", gotQ, wantQ)
+	}
+	if got := promtestutil.ToFloat64(metrics.BuildPlaneDegraded.WithLabelValues(wfCompBPComponentConcourse, wfCompBPReasonWorkersStalled)); got != 1 {
+		t.Fatalf("concourse workers_stalled = %v, want 1", got)
+	}
+	if got := promtestutil.ToFloat64(metrics.BuildPlaneDegraded.WithLabelValues(wfCompBPComponentBuildkitd, wfCompBPReasonOOMKilled)); got != 0 {
+		t.Fatalf("2h-old buildkitd OOMKilled must NOT trigger oom_killed, got %v", got)
+	}
+	if got := promtestutil.ToFloat64(metrics.BuildPlaneDegraded.WithLabelValues(wfCompBPComponentNativeLink, wfCompBPReasonOOMKilled)); got != 1 {
+		t.Fatalf("5m-old nativelink OOMKilled MUST trigger oom_killed, got %v", got)
 	}
 }

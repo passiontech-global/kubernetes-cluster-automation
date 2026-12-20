@@ -4,6 +4,8 @@
 package apiserver
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -179,5 +181,110 @@ func TestWatchStreamLongrunningJumpBaseline(t *testing.T) {
 	}
 	if _, ok := watchStreamAnomalySeries(t, watchStreamAllResourceName, watchStreamReasonStreamJump); ok {
 		t.Fatal("stale watch_stream_jump series not pruned")
+	}
+}
+
+func TestWatchStreamSustainedScaleUpSlowEMAAdaptation(t *testing.T) {
+	base := time.Date(2026, 12, 20, 18, 0, 0, 0, time.UTC)
+	var watchCount atomic.Int64
+	watchCount.Store(100)
+
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		switch {
+		case strings.Contains(query, "terminated_watchers"):
+			return []probetest.PromTestSample{{Value: 0.1}}
+		case strings.Contains(query, "histogram_quantile"):
+			return []probetest.PromTestSample{{Value: 0.3}}
+		case strings.Contains(query, "apiserver_longrunning_requests"):
+			return []probetest.PromTestSample{{Value: float64(watchCount.Load())}}
+		}
+		return nil
+	})
+
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+	ch := relistStormCheck(t, p)
+
+	// Establish baseline at 100.
+	for i := range 2 {
+		probetest.FreezeNow(p, base.Add(time.Duration(i)*5*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, ch); !res.Pass {
+			t.Fatalf("baseline sweep %d must pass: %+v", i+1, res)
+		}
+	}
+
+	// Permanent legitimate 3.2x scale-up (100 -> 320): initially alerts, then adapts via slow EMA.
+	watchCount.Store(320)
+	probetest.FreezeNow(p, base.Add(10*time.Minute))
+	if res := probetest.Drive(t, t.Context(), p, ch); res.Pass {
+		t.Fatal("expected initial FAIL on 100 -> 320 scale-up jump")
+	}
+
+	adapted := false
+	for i := 3; i < 40; i++ {
+		probetest.FreezeNow(p, base.Add(time.Duration(i)*5*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, ch); res.Pass {
+			adapted = true
+			break
+		}
+	}
+	if !adapted {
+		t.Fatal("sustained scale-up permanently pinned watch_stream_jump=1 instead of slowly adapting EMA")
+	}
+	if _, ok := watchStreamAnomalySeries(t, watchStreamAllResourceName, watchStreamReasonStreamJump); ok {
+		t.Fatal("watch_stream_jump gauge was not pruned after slow EMA adaptation")
+	}
+}
+
+func TestWatchStreamErrorSeenPreservedAcrossTransientQueryError(t *testing.T) {
+	base := time.Date(2026, 12, 20, 19, 0, 0, 0, time.UTC)
+	var failErrQuery atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.FormValue("query")
+		if strings.Contains(q, `verb="WATCH",code=~"429|5..|504"`) && failErrQuery.Load() {
+			http.Error(w, "transient prom error", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(q, "terminated_watchers"):
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1700000000,"0.1"]}]}}`))
+		case strings.Contains(q, "histogram_quantile"):
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1700000000,"0.2"]}]}}`))
+		case strings.Contains(q, `verb="WATCH",code=~"429|5..|504"`):
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"resource":"secrets"},"value":[1700000000,"2.0"]}]}}`))
+		default:
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))
+		}
+	}))
+	defer srv.Close()
+
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+	ch := relistStormCheck(t, p)
+
+	// Sweep 1 (t=0): arms errorSeen for secrets (not yet 5m).
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), p, ch); !res.Pass {
+		t.Fatalf("t=0 warmup should pass: %+v", res)
+	}
+
+	// Sweep 2 (t+2m): transient error on watch_error_rate query must NOT prune errorSeen.
+	failErrQuery.Store(true)
+	probetest.FreezeNow(p, base.Add(2*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, ch)
+
+	// Sweep 3 (t+6m): query recovers -> fires immediately because t=0 firstSeen was preserved!
+	failErrQuery.Store(false)
+	probetest.FreezeNow(p, base.Add(6*time.Minute))
+	res3 := probetest.Drive(t, t.Context(), p, ch)
+	if res3.Pass {
+		t.Fatalf("expected FAIL at t+6m (firstSeen preserved across t+2m query error), got %+v", res3)
+	}
+	if v, ok := watchStreamAnomalySeries(t, "secrets", watchStreamReasonErrorRate); !ok || v != 1 {
+		t.Fatalf("expected watch_error_rate_sustained=1 for secrets, got (%v,%v)", v, ok)
 	}
 }

@@ -33,9 +33,10 @@ import (
 )
 
 const (
-	fluxOperatorStuckMinAge = 15 * time.Minute
-	fluxEventCooldown       = 30 * time.Minute
-	fluxMaxEventsPerSweep   = 20
+	fluxOperatorStuckMinAge   = 15 * time.Minute
+	fluxEventCooldown         = 30 * time.Minute
+	fluxMaxEventsPerSweep     = 20
+	fluxOperatorReconcileAnno = "fluxcd.controlplane.io/reconcile"
 )
 
 var (
@@ -174,7 +175,7 @@ func (p *fluxKustomizationHealthCheck) auditFluxOperatorResources(
 			if obj.GetDeletionTimestamp() != nil {
 				continue
 			}
-			if suspended, _ := k8smeta.NestedBool(obj.Object, "spec", "suspend"); suspended {
+			if isFluxOperatorSuspended(obj) {
 				continue
 			}
 			cond, ok := k8smeta.ConditionOf(obj.Object, "Ready")
@@ -235,4 +236,11 @@ func (p *fluxKustomizationHealthCheck) auditFluxOperatorResources(
 		return ""
 	}
 	return "flux operator resources unhealthy >=15m: " + strings.Join(findings, ", ")
+}
+
+func isFluxOperatorSuspended(obj *unstructured.Unstructured) bool {
+	if suspended, _ := k8smeta.NestedBool(obj.Object, "spec", "suspend"); suspended {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(obj.GetAnnotations()[fluxOperatorReconcileAnno]), "disabled")
 }

@@ -1,8 +1,9 @@
 // netfilter_nftables.go — W20-10 read-only nftables rule & set-element bloat
-// detector paired with NetfilterGuardCheck. Runs `nft -j list ruleset` at most
-// once per 10m cadence, counts rules and set/map elements with encoding/json/v2,
-// exports Prometheus gauges, and emits a structured suspect log past bloat
-// ceilings. Strictly observe-only (zero nft mutations, zero new NodeConditions).
+// detector paired with NetfilterGuardCheck. Runs `nft -j -s list ruleset` at
+// most once per 10m cadence, counts rules and set/map elements with
+// encoding/json/v2, exports Prometheus gauges, and emits a structured suspect
+// log past bloat ceilings. Strictly observe-only (zero nft mutations, zero new
+// NodeConditions).
 package guards
 
 import (
@@ -97,7 +98,7 @@ func countNftElems(raw jsontext.Value) int64 {
 	}
 }
 
-// probeNftablesBloat samples `nft -j list ruleset` at a 10m cadence and
+// probeNftablesBloat samples `nft -j -s list ruleset` at a 10m cadence and
 // updates node_host_agent_nftables_rules_total and
 // node_host_agent_nftables_set_elements_total. Fails closed on missing nft
 // binary, exec error, or malformed JSON (keeping previous/0 values cleanly).
@@ -124,8 +125,8 @@ func (c *NetfilterGuardCheck) probeNftablesBloat(ctx context.Context) {
 		if timeout <= 0 {
 			timeout = 60 * time.Second
 		}
-		// Strictly read-only inspection (`nft -j list ruleset`).
-		out, err = c.d.Cfg.HostExec.ExecBounded(ctx, hostexec.NSAll, timeout, "nft", "-j", "list", "ruleset")
+		// Strictly read-only stateless inspection (`nft -j -s list ruleset`).
+		out, err = c.d.Cfg.HostExec.ExecBounded(ctx, hostexec.NSAll, timeout, "nft", "-j", "-s", "list", "ruleset")
 	}
 	if err != nil {
 		return

@@ -172,7 +172,7 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGBarmanPluginAndSyncStandby(
 	// (3) ObjectStore resolution + S3/R2 credential Secret & key existence
 	// check (presence-gated & 403-graceful; never inspects Secret values).
 	if len(pluginUsers) > 0 {
-		p.auditCNPGBarmanObjectStores(ctx, sc, pluginUsers, pluginUserRefs, lookupSecret, emit)
+		p.auditCNPGBarmanObjectStores(ctx, sc, &barmanRep, pluginUsers, pluginUserRefs, lookupSecret, emit)
 	}
 
 	// (4) plugin-barman-cloud Deployment & EndpointSlice readiness + mTLS cert expiry.
@@ -190,15 +190,16 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGSyncStandbyQuorum(
 		return
 	}
 	durability, _ := k8smeta.NestedString(syncMap, "dataDurability")
+	durTrim := strings.TrimSpace(durability)
+	if strings.EqualFold(durTrim, "preferred") {
+		return
+	}
 	number, _ := k8smeta.NestedNumber(syncMap, "number")
-	required := strings.EqualFold(strings.TrimSpace(durability), "required")
-	if !required && number <= 0 {
+	required := durTrim == "" || strings.EqualFold(durTrim, "required")
+	if !required || number <= 0 {
 		return
 	}
 	reqStandbys := number
-	if reqStandbys <= 0 && required {
-		reqStandbys = 1
-	}
 
 	ready, rok := k8smeta.NestedNumber(cr.Object, "status", "readyInstances")
 	if !rok {
@@ -225,9 +226,24 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGSyncStandbyQuorum(
 	}
 }
 
+func isCNPGBarmanObjectStoreReason(_ string, lv []string) bool {
+	if len(lv) < 3 {
+		return false
+	}
+	switch lv[2] {
+	case cnpgBarmanReasonObjectStoreMissing,
+		cnpgBarmanReasonSecretMissing,
+		cnpgBarmanReasonSecretKeyMissing:
+		return true
+	default:
+		return false
+	}
+}
+
 func (p *postgresWALArchiveGuardCheck) auditCNPGBarmanObjectStores(
 	ctx context.Context,
 	sc *probefw.SweepContext,
+	barmanRep *probefw.SweepReport,
 	pluginUsers []*unstructured.Unstructured,
 	pluginUserRefs map[string]string,
 	lookupSecret func(ns, name string) cnpgSecretLookup,
@@ -241,9 +257,11 @@ func (p *postgresWALArchiveGuardCheck) auditCNPGBarmanObjectStores(
 		objectStoreSkip = true
 	case apierrors.IsForbidden(err):
 		sc.Log.V(1).Info("barmancloud.cnpg.io/v1 ObjectStore list skipped (403)", "error", err)
+		barmanRep.CarryLedgerTo(&p.emittedCNPGBarman, "objectstore list forbidden (403)", &sc.Report, isCNPGBarmanObjectStoreReason)
 		objectStoreSkip = true
 	case err != nil:
-		sc.Log.Info("WARN: barmancloud.cnpg.io/v1 ObjectStore list failed — skipping ObjectStore audit", "error", err)
+		sc.Log.Info("WARN: barmancloud.cnpg.io/v1 ObjectStore list failed — carrying ObjectStore gauges", "error", err)
+		barmanRep.CarryLedgerTo(&p.emittedCNPGBarman, "objectstore list error", &sc.Report, isCNPGBarmanObjectStoreReason)
 		objectStoreSkip = true
 	}
 
@@ -373,7 +391,7 @@ func (p *postgresWALArchiveGuardCheck) auditCNPGBarmanPluginRuntime(
 				depRef)
 		}
 
-		if sliceErr == nil && barmanPluginEndpointsUnready(dep.Namespace, servicesList, slicesList, svcErr == nil) {
+		if desired > 0 && sliceErr == nil && barmanPluginEndpointsUnready(dep.Namespace, servicesList, slicesList, svcErr == nil) {
 			emit(dep.Namespace, dep.Name,
 				cnpgBarmanReasonPluginEndpointsNotReady,
 				"CNPGBarmanPluginEndpointsNotReady",

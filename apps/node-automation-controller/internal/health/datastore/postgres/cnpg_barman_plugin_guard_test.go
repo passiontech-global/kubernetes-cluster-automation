@@ -413,3 +413,104 @@ func TestCNPGBarmanPluginGuardRBAC403AndCRDAbsentGraceful(t *testing.T) {
 		}
 	})
 }
+
+func TestCNPGBarmanPluginGuardDurabilityScaledZeroAndTransientCarry(t *testing.T) {
+	metrics.CNPGBarmanPluginIssue.Reset()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	t.Run("preferred durability and required number=0 do not stall, empty durability with number>0 does", func(t *testing.T) {
+		metrics.CNPGBarmanPluginIssue.Reset()
+		cs := fake.NewSimpleClientset()
+		dyn := testutil.NewDynamicClient(
+			makeCNPGClusterWithBarman("db", "pg-preferred", "", 3, 1, map[string]any{
+				"method":         "any",
+				"number":         int64(1),
+				"dataDurability": "preferred",
+			}),
+			makeCNPGClusterWithBarman("db", "pg-req-zero", "", 3, 1, map[string]any{
+				"method":         "any",
+				"number":         int64(0),
+				"dataDurability": "required",
+			}),
+			makeCNPGClusterWithBarman("db", "pg-default-dur", "", 3, 1, map[string]any{
+				"method": "any",
+				"number": int64(1),
+			}),
+		)
+		d := probetest.NewDeps(cs, dyn)
+		d.Now = func() time.Time { return now }
+		chk := NewPostgresWALArchiveGuardCheck(d)
+
+		res := chk.Run(t.Context())
+		if res.Pass {
+			t.Fatal("expected FAIL for pg-default-dur with empty durability and number=1")
+		}
+		if _, ok := barmanIssueGaugeVal(t, "db", "pg-preferred", cnpgBarmanReasonSyncStandbyQuorumStall); ok {
+			t.Fatal("preferred durability must not emit sync_standby_quorum_stall")
+		}
+		if _, ok := barmanIssueGaugeVal(t, "db", "pg-req-zero", cnpgBarmanReasonSyncStandbyQuorumStall); ok {
+			t.Fatal("number=0 must not emit sync_standby_quorum_stall")
+		}
+		if v, ok := barmanIssueGaugeVal(t, "db", "pg-default-dur", cnpgBarmanReasonSyncStandbyQuorumStall); !ok || v != 1 {
+			t.Fatalf("empty durability with number=1 gauge=(%v,%v), want (1,true)", v, ok)
+		}
+	})
+
+	t.Run("scaled-to-zero plugin deployment skips plugin_endpoints_not_ready", func(t *testing.T) {
+		metrics.CNPGBarmanPluginIssue.Reset()
+		cs := fake.NewSimpleClientset(
+			makeBarmanPluginDep("cnpg-system", "plugin-barman-cloud", 0, 0),
+			makeBarmanEndpointSlice("cnpg-system", "barman-cloud", false),
+		)
+		dyn := testutil.NewDynamicClient()
+		d := probetest.NewDeps(cs, dyn)
+		d.Now = func() time.Time { return now }
+		chk := NewPostgresWALArchiveGuardCheck(d)
+
+		res := chk.Run(t.Context())
+		if !res.Pass {
+			t.Fatalf("scaled-to-zero plugin deployment must not fail: %+v", res)
+		}
+		if _, ok := barmanIssueGaugeVal(t, "cnpg-system", "plugin-barman-cloud", cnpgBarmanReasonPluginEndpointsNotReady); ok {
+			t.Fatal("desired=0 plugin deployment must skip plugin_endpoints_not_ready")
+		}
+		if _, ok := barmanIssueGaugeVal(t, "cnpg-system", "plugin-barman-cloud", cnpgBarmanReasonPluginNotReady); ok {
+			t.Fatal("desired=0 plugin deployment must skip plugin_deployment_not_ready")
+		}
+	})
+
+	t.Run("transient non-404 ObjectStore list error carries emitted ObjectStore gauges", func(t *testing.T) {
+		metrics.CNPGBarmanPluginIssue.Reset()
+		cs := fake.NewSimpleClientset(
+			makeBarmanPluginDep("cnpg-system", "plugin-barman-cloud", 1, 1),
+			makeBarmanEndpointSlice("cnpg-system", "barman-cloud", true),
+		)
+		cl := makeCNPGClusterWithBarman("db", "pg-carry", "missing-store", 2, 2, nil)
+		dyn := testutil.NewDynamicClient(cl)
+		d := probetest.NewDeps(cs, dyn)
+		d.Now = func() time.Time { return now }
+		chk := NewPostgresWALArchiveGuardCheck(d)
+
+		// Sweep 1: emit objectstore_missing.
+		if res := chk.Run(t.Context()); res.Pass {
+			t.Fatal("expected initial FAIL for missing ObjectStore")
+		}
+		if v, ok := barmanIssueGaugeVal(t, "db", "pg-carry", cnpgBarmanReasonObjectStoreMissing); !ok || v != 1 {
+			t.Fatalf("expected objectstore_missing=1 on sweep 1, got (%v,%v)", v, ok)
+		}
+
+		// Sweep 2: transient 500 on ObjectStore list -> must carry gauge without flapping.
+		dynErr := testutil.NewDynamicClient(cl)
+		dynErr.PrependReactor("list", "objectstores", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewInternalError(apierrors.NewServiceUnavailable("transient etcd blip"))
+		})
+		d.Dyn = dynErr
+		res2 := chk.Run(t.Context())
+		if res2.Pass {
+			t.Fatalf("transient ObjectStore list error must carry prior finding and stay FAIL, got %+v", res2)
+		}
+		if v, ok := barmanIssueGaugeVal(t, "db", "pg-carry", cnpgBarmanReasonObjectStoreMissing); !ok || v != 1 {
+			t.Fatalf("expected carried objectstore_missing=1 on transient list error, got (%v,%v)", v, ok)
+		}
+	})
+}
