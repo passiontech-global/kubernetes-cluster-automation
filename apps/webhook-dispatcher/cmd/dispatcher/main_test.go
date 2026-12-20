@@ -990,7 +990,11 @@ func TestRunMultiTeamEndToEnd(t *testing.T) {
 		t.Fatalf("startup concourse_teams = %v, want [main gsw]", started.teams)
 	}
 
-	httpClient := &http.Client{Timeout: 3 * time.Second}
+	httpClient := &http.Client{
+		Timeout:   3 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	defer httpClient.CloseIdleConnections()
 	// Wait for /readyz 200.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -999,6 +1003,7 @@ func TestRunMultiTeamEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GET /readyz: %v", err)
 		}
+		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 		if resp.StatusCode == http.StatusOK {
 			break
@@ -1029,7 +1034,10 @@ func TestRunMultiTeamEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatalf("POST /webhook (%s): %v", repo, err)
 		}
-		defer func() { _ = resp.Body.Close() }()
+		defer func() {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}()
 		if resp.StatusCode != http.StatusAccepted {
 			t.Fatalf("POST /webhook (%s) status = %d, want 202", repo, resp.StatusCode)
 		}
