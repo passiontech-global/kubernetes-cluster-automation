@@ -13,12 +13,12 @@ on:
     paths:
       - "apps/node-automation-controller/**"
       # Only the hostkit subpackages this app actually imports
-      # (concourseauth/envx/httpx/ledger/nodecond/timex + transitive
-      # logx) — a blanket libs/hostkit/** would fire releases on
-      # fsx-side changes the controller never consumes, producing empty
-      # releases. envdoc is test-only tooling (excluded by go list
-      # -deps ./cmd/...). Enforced by internal/releaseglob (go list
-      # -deps vs this list).
+      # (concourseauth/envx/fenceprobe/httpx/k8sname/ledger/logx/
+      # nodecond/poolx/timex) — a blanket libs/hostkit/** would fire
+      # releases on fsx-side changes the controller never consumes,
+      # producing empty releases. envdoc is test-only tooling (excluded
+      # by go list -deps ./cmd/...). Enforced by internal/releaseglob
+      # (go list -deps vs this list).
       - "libs/hostkit/concourseauth/**"
       - "libs/hostkit/envx/**"
       - "libs/hostkit/fenceprobe/**"

@@ -251,8 +251,8 @@ func injectSharedCacheMount(configPath, source string) {
 		return
 	}
 
-	// Atomic swap via fsx.WriteFile (0644, durable fsync + rename).
-	if err := fsx.WriteFile(configPath, out, fsx.Opts{Mode: 0o644}); err != nil {
+	// Atomic swap via fsx.WriteFile (0600 — config.json carries container env vars/secrets).
+	if err := fsx.WriteFile(configPath, out, fsx.Opts{Mode: 0o600}); err != nil {
 		fmt.Fprintf(os.Stderr,
 			"concourse-runc-wrapper: write %s: %v — passthrough\n",
 			configPath, err)

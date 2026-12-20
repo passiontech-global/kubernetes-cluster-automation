@@ -180,6 +180,9 @@ type Config struct {
 	// LatchInterval is the Run() latch-maintenance cadence; <=0 →
 	// 30s. Seamed so tests don't wait real seconds.
 	LatchInterval time.Duration
+	// CycleTimeout bounds one refreshLatches tick so a stalled sysfs
+	// or host-exec probe cannot freeze the 30s latch loop; <=0 → 25s.
+	CycleTimeout time.Duration
 
 	// Self-healing wave knobs — all consumed by the kernelfail
 	// engine (kernelFailDeps): the neighbor-table gc_thresh bump
@@ -492,6 +495,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.LatchInterval <= 0 {
 		c.LatchInterval = defaultLatchInterval
+	}
+	if c.CycleTimeout <= 0 {
+		c.CycleTimeout = defaultLatchCycleTimeout
 	}
 	if len(c.FSBytesTargets) == 0 {
 		// HostRoot-joined for the host-side mounts ("/host/run",

@@ -47,6 +47,10 @@ import (
 // memory if a caller renders dynamic strings.
 const templateCacheCap = 128
 
+// maxCachedTemplateBytes skips caching unusually large template strings so
+// adversarial multi-MB inputs cannot pin memory across templateCache slots.
+const maxCachedTemplateBytes = 256 << 10
+
 // clockEntry is one second-chance slot: the payload plus the used
 // bit the clock hand inspects. used is atomic because the HIT path
 // sets it under RLock (a read lock cannot write shared state
@@ -166,6 +170,9 @@ var templateCache = newClockCache[[]tnode](templateCacheCap)
 // skipping the error path keeps the cache entries immutable success
 // values.
 func parsedTemplate(src string) ([]tnode, error) {
+	if len(src) > maxCachedTemplateBytes {
+		return parseTemplate(src)
+	}
 	if nodes, ok := templateCache.get(src); ok {
 		return nodes, nil
 	}
@@ -214,6 +221,10 @@ var regexCache = newClockCache[*regexEntry](regexCacheCap)
 // regexCacheCap bounds regexCache's live entries.
 const regexCacheCap = 512
 
+// maxCachedRegexBytes skips caching unusually large regex patterns so
+// adversarial patterns cannot pin memory across regexCache slots.
+const maxCachedRegexBytes = 4 << 10
+
 func classifyRegexClass(pat string, ast *syntax.Regexp, hasExpand bool) regexClass {
 	mode, lit, isLit, isEmpty, isLinePrefix := classifyRegexReplaceAST(pat, ast, hasExpand)
 	return regexClass{
@@ -226,8 +237,10 @@ func classifyRegexClass(pat string, ast *syntax.Regexp, hasExpand bool) regexCla
 }
 
 func cachedRegexpEntry(pattern string) (*regexEntry, error) {
-	if entry, ok := regexCache.get(pattern); ok {
-		return entry, nil
+	if len(pattern) <= maxCachedRegexBytes {
+		if entry, ok := regexCache.get(pattern); ok {
+			return entry, nil
+		}
 	}
 	compiled, err := regexp.Compile(pattern)
 	if err != nil {
@@ -250,6 +263,9 @@ func cachedRegexpEntry(pattern string) (*regexEntry, error) {
 		if !entry.dotSpan.active {
 			entry.runeSpec = classifyRuneClass(ast, compiled.NumSubexp())
 		}
+	}
+	if len(pattern) > maxCachedRegexBytes {
+		return entry, nil
 	}
 	// Compile failures stay uncached (they re-error identically);
 	// putIfAbsent keeps the first of any racing duplicates.

@@ -73,6 +73,7 @@ import (
 
 var (
 	version           = "dev"
+	buildEpoch        = ""
 	sharedAPIPressure = kubeutil.NewDefaultAPIPressureTracker()
 )
 

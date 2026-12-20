@@ -116,7 +116,7 @@ func (s *partitionSweep) confirmLive(ctx context.Context) {
 		// remains True live (a fresh <10m or zombie latch still reads
 		// as partitioned in untaintRecovered).
 		if !livePartitionTrue(live) {
-			heal.RecordTargetHealthy(s.e.queue, name)
+			heal.ResolvePolicy(ctx, nil).RecordTargetHealthy(s.e.queue, name)
 		}
 		s.log.Info("partition healed — skipping evict", "node", name)
 	}
@@ -183,7 +183,7 @@ func (s *partitionSweep) untaintRecovered(ctx context.Context) {
 		// node's breaker history so the next partition starts
 		// from zero instead of tripping a circuit half filled by
 		// the last one.
-		heal.RecordTargetHealthy(s.e.queue, n.Name)
+		heal.ResolvePolicy(ctx, nil).RecordTargetHealthy(s.e.queue, n.Name)
 	}
 }
 
@@ -259,7 +259,7 @@ func (s *partitionSweep) taintFlagged(ctx context.Context) {
 		// recovery untaint clears the history — see above).
 		// Defer semantics: log, skip this node, never an error.
 		var tainted bool
-		allowed, reason, err := heal.WithTargetBreaker(s.e.queue, name, s.now, func() (bool, error) {
+		allowed, reason, err := heal.ResolvePolicy(ctx, nil).WithTargetBreaker(s.e.queue, name, s.now, func() (bool, error) {
 			executed, terr := heal.PatchObject(ctx, heal.MutationOpts{
 				CS:     s.e.cs,
 				Obj:    live,

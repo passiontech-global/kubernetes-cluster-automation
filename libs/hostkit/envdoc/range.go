@@ -67,6 +67,8 @@ type fileScan struct {
 	contractNames      []string
 	contractConstPfx   string
 	contractRE         *regexp.Regexp
+	pkgConsts          map[string]map[string]string
+	importsByLocal     map[string]string
 }
 
 type visitFrame struct {
@@ -587,18 +589,20 @@ func (s *fileScan) rangeResolve(name string, pos token.Pos) (bound, clean bool, 
 // (qualified or dot-imported, alias resolved from this file's
 // imports).
 func (s *fileScan) scanCall(e *ast.CallExpr) {
-	if len(e.Args) == 0 {
-		return
-	}
 	isLocal := func(name string) bool {
 		return s.isLocalAt(name, e.Pos())
 	}
 	if isRawEnvRead(e, s.osNames, s.osDot, isLocal) {
 		if s.allowRawOS {
-			s.addKey(e.Args[0], e.Pos())
+			if len(e.Args) > 0 {
+				s.addKey(e.Args[0], e.Pos())
+			}
 		} else {
 			s.res.RawReads = append(s.res.RawReads, s.site(s.fset, e.Pos()))
 		}
+		return
+	}
+	if len(e.Args) == 0 {
 		return
 	}
 	if !isEnvCall(e, s.envxNames, s.envxDot, s.inEnvx, s.helpers, isLocal) {
@@ -665,12 +669,34 @@ func (s *fileScan) addKey(expr ast.Expr, pos token.Pos) bool {
 			fmt.Sprintf("%s (%s)", s.site(s.fset, pos), k.Name))
 		return false
 	case *ast.SelectorExpr:
-		if v, _, ok := s.resolveContractSelector(k); ok {
+		if v, isContract, ok := s.resolveContractSelector(k); ok {
 			s.record(s.fset, v, pos)
 			return true
+		} else if isContract {
+			// Contract selector already validated/reported by scanContractSelector.
+			return false
 		}
-		// Selector (e.g. envnames.EnvFoo) — kept quiet when another
-		// package owns the constant table (or handled by scanContractSelector).
+		if s.inRegistry && k.Sel.Name == "GateEnv" {
+			// RegistryDir collects every GateEnv: "..." composite-literal field.
+			return true
+		}
+		if recv, ok := k.X.(*ast.Ident); ok && !s.isLocalAt(recv.Name, k.Pos()) {
+			if importPath, ok := s.importsByLocal[recv.Name]; ok {
+				if v, ok := s.pkgConsts[importPath][k.Sel.Name]; ok {
+					s.record(s.fset, v, pos)
+					return true
+				}
+			}
+		}
+		// Non-contract selector (e.g. otherpkg.DynamicKey) cannot be
+		// resolved statically — report it instead of silently bypassing
+		// docs/env.md coverage.
+		label := k.Sel.Name
+		if recv, ok := k.X.(*ast.Ident); ok {
+			label = recv.Name + "." + k.Sel.Name
+		}
+		s.res.Unresolved = append(s.res.Unresolved,
+			fmt.Sprintf("%s (%s)", s.site(s.fset, pos), label))
 		return false
 	default:
 		// Any other dynamic expression (CallExpr, IndexExpr, etc.)

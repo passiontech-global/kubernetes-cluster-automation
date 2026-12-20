@@ -778,6 +778,27 @@ func TestTokenSourceSingleflightCancelAndPanic(t *testing.T) {
 			t.Fatal("expected custom HTTPClient.CheckRedirect to be preserved")
 		}
 	})
+
+	t.Run("strips_query_and_fragment_from_base_url", func(t *testing.T) {
+		t.Parallel()
+		var gotPath string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.RequestURI()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"clean-tok","expires_in":3600}`))
+		}))
+		defer srv.Close()
+
+		ts := NewTokenSource(Config{BaseURL: srv.URL + "/?foo=bar#frag", User: "u", Password: "p"})
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/api/v1/info", nil)
+		tok, err := ts.Authorize(t.Context(), req)
+		if err != nil || tok != "clean-tok" {
+			t.Fatalf("Authorize with query/frag BaseURL = (%q, %v), want clean-tok", tok, err)
+		}
+		if gotPath != "/sky/issuer/token" {
+			t.Fatalf("token request URI = %q, want /sky/issuer/token", gotPath)
+		}
+	})
 }
 
 type syncWriter struct {

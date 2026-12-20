@@ -62,6 +62,9 @@ const (
 	csrMaxEventsSweep         = 20
 	csrGCMinAge               = time.Hour
 	csrMaxGCPerRun            = 30
+	csrMaxRequestBytes        = 64 << 10 // cap PEM payload size before pem.Decode
+	csrMinExpirationSeconds   = 600      // k8s certificates.k8s.io/v1 minimum (10m)
+	csrMaxExpirationSeconds   = 366 * 24 * 3600
 	csrGCEnabledEnv           = "NODE_AUTOMATION_CSR_GC_ENABLED"
 	csrEventReasonVolumeHigh  = "CSRVolumeHigh"
 	csrEventReasonUserVolHigh = "CSRUsernameVolumeHigh"
@@ -139,11 +142,14 @@ func (w *csrWatcher) run(ctx context.Context) error {
 	log := logf.FromContext(ctx)
 	now := w.now.Now()
 
-	// Paged list across all signers so one read feeds both the
-	// cluster-wide CSR census and kubelet-serving approval/GC.
+	// Watch-cache list across all signers so one read feeds both the
+	// cluster-wide CSR census and kubelet-serving approval/GC (approval
+	// re-checks live Node addresses and uses optimistic RV updates; GC
+	// uses UID-preconditioned deletes).
 	csrs, err := kube.ListAll(ctx,
 		metav1.ListOptions{
-			Limit: kube.DefaultListPageSize,
+			Limit:           kube.DefaultListPageSize,
+			ResourceVersion: "0",
 		},
 		kube.CertificateSigningRequests(w.cs))
 	if err != nil {
@@ -517,6 +523,17 @@ func (w *csrWatcher) validNodeCSR(ctx context.Context,
 	if !hasDS || !hasSA {
 		return fail("usages missing required digital signature or server auth")
 	}
+	if csr.Spec.ExpirationSeconds != nil {
+		exp := *csr.Spec.ExpirationSeconds
+		if exp < csrMinExpirationSeconds || exp > csrMaxExpirationSeconds {
+			return fail(fmt.Sprintf("expirationSeconds %d outside allowed range [%d, %d]",
+				exp, csrMinExpirationSeconds, csrMaxExpirationSeconds))
+		}
+	}
+	if len(csr.Spec.Request) == 0 || len(csr.Spec.Request) > csrMaxRequestBytes {
+		return fail(fmt.Sprintf("spec.request size %d outside allowed range (0, %d]",
+			len(csr.Spec.Request), csrMaxRequestBytes))
+	}
 	block, _ := pem.Decode(csr.Spec.Request)
 	if block == nil || block.Type != "CERTIFICATE REQUEST" {
 		return fail("spec.request is not a PEM certificate request")
@@ -562,6 +579,9 @@ func (w *csrWatcher) validNodeCSR(ctx context.Context,
 	}
 	if len(req.EmailAddresses) > 0 || len(req.URIs) > 0 {
 		return fail("CSR carries non-DNS/IP SANs")
+	}
+	if len(req.DNSNames)+len(req.IPAddresses) == 0 {
+		return fail("CSR carries no DNS or IP SANs")
 	}
 	for _, d := range req.DNSNames {
 		if _, ok := dnsOK[d]; !ok {

@@ -155,23 +155,73 @@ func TestProtectedKernelRulesRefused(t *testing.T) {
 }
 
 func TestRouteDelHostGuards(t *testing.T) {
-	cases := []struct {
+	refused := []struct {
 		name  string
 		ip    net.IP
 		table int
 	}{
-		{"local table", net.ParseIP("10.0.1.10"), unix.RT_TABLE_LOCAL},
-		{"unspec table", net.ParseIP("10.0.1.10"), unix.RT_TABLE_UNSPEC},
+		{"local table 255", net.ParseIP("10.0.1.10"), unix.RT_TABLE_LOCAL},
+		{"default table 253", net.ParseIP("10.0.1.10"), unix.RT_TABLE_DEFAULT},
+		{"compat table 252", net.ParseIP("10.0.1.10"), unix.RT_TABLE_COMPAT},
+		{"unspec table 0", net.ParseIP("10.0.1.10"), unix.RT_TABLE_UNSPEC},
 		{"negative table", net.ParseIP("10.0.1.10"), -1},
 		{"zero ip", net.IPv4zero, unix.RT_TABLE_MAIN},
 		{"loopback ip", net.ParseIP("127.0.0.1"), unix.RT_TABLE_MAIN},
 		{"ipv6", net.ParseIP("::1"), unix.RT_TABLE_MAIN},
 		{"nil ip", nil, unix.RT_TABLE_MAIN},
 	}
-	for _, tc := range cases {
+	for _, tc := range refused {
+		if _, err := validateRouteDelHost(tc.ip, tc.table); err == nil {
+			t.Errorf("%s: validateRouteDelHost(%v, %d) = nil, want error", tc.name, tc.ip, tc.table)
+		}
 		if err := RouteDelHost(1, tc.ip, tc.table); err == nil {
 			t.Errorf("%s: RouteDelHost(%v, %d) = nil, want error", tc.name, tc.ip, tc.table)
 		}
+	}
+
+	// RT_TABLE_MAIN (254) MUST remain allowed for /32 host route cleanup
+	// (e.g. hostconfig pruneHubHairpins), as well as custom overlay tables.
+	allowed := []struct {
+		name  string
+		ip    net.IP
+		table int
+	}{
+		{"main table 254 host ip", net.ParseIP("10.0.1.10"), unix.RT_TABLE_MAIN},
+		{"custom table 100 host ip", net.ParseIP("172.29.0.10"), 100},
+	}
+	for _, tc := range allowed {
+		ip4, err := validateRouteDelHost(tc.ip, tc.table)
+		if err != nil {
+			t.Errorf("%s: validateRouteDelHost(%v, %d) = %v, want nil", tc.name, tc.ip, tc.table, err)
+		}
+		if !ip4.Equal(tc.ip.To4()) {
+			t.Errorf("%s: ip4 = %v, want %v", tc.name, ip4, tc.ip)
+		}
+	}
+
+	// Exercise RouteSession.RouteDelHost end-to-end against fake handle:
+	// 0/252/253/255 must refuse without mutating, while 254 deletes the /32.
+	fh := &fakeRouteHandle{}
+	sess, err := openRouteSessionWith(1, netnsOps{
+		sameNetNS: func(int) (bool, error) { return true, nil },
+	}, func() (routeHandleOps, error) { return fh, nil })
+	if err != nil {
+		t.Fatalf("openRouteSessionWith: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+	for _, tbl := range []int{0, unix.RT_TABLE_COMPAT, unix.RT_TABLE_DEFAULT, unix.RT_TABLE_LOCAL} {
+		if err := sess.RouteDelHost(net.ParseIP("10.0.1.10"), tbl); err == nil || !strings.Contains(err.Error(), "refusing") {
+			t.Errorf("sess.RouteDelHost(10.0.1.10, %d) = %v, want refusal", tbl, err)
+		}
+	}
+	if fh.mutCalls != 0 {
+		t.Fatalf("refused tables mutated handle: mutCalls=%d", fh.mutCalls)
+	}
+	if err := sess.RouteDelHost(net.ParseIP("10.0.1.10"), unix.RT_TABLE_MAIN); err != nil {
+		t.Fatalf("sess.RouteDelHost(10.0.1.10, RT_TABLE_MAIN): %v", err)
+	}
+	if len(fh.delRoutes) != 1 || fh.delRoutes[0].Table != unix.RT_TABLE_MAIN || fh.delRoutes[0].Dst.String() != "10.0.1.10/32" {
+		t.Fatalf("delRoutes = %+v, want [10.0.1.10/32 table 254]", fh.delRoutes)
 	}
 }
 
@@ -358,18 +408,22 @@ func (l fakeRouteLink) Attrs() *netlink.LinkAttrs { return &l.attrs }
 func (l fakeRouteLink) Type() string              { return "dummy" }
 
 type fakeRouteHandle struct {
-	links      map[string]netlink.Link
-	routes     []netlink.Route
-	rules      []netlink.Rule
-	timeout    time.Duration
-	timeoutErr error
-	closed     int
-	mutCalls   int
-	addedRules []netlink.Rule
-	delRoutes  []netlink.Route
-	replRoutes []netlink.Route
-	qdiscs     []netlink.Qdisc
-	replQdiscs []netlink.Qdisc
+	links             map[string]netlink.Link
+	routes            []netlink.Route
+	rules             []netlink.Rule
+	timeout           time.Duration
+	timeoutErr        error
+	closed            int
+	mutCalls          int
+	addedRules        []netlink.Rule
+	delRoutes         []netlink.Route
+	replRoutes        []netlink.Route
+	qdiscs            []netlink.Qdisc
+	replQdiscs        []netlink.Qdisc
+	linkListIntrLeft  int
+	routeListIntrLeft int
+	linkListCalls     int
+	routeListCalls    int
 }
 
 func (f *fakeRouteHandle) LinkByName(name string) (netlink.Link, error) {
@@ -379,6 +433,11 @@ func (f *fakeRouteHandle) LinkByName(name string) (netlink.Link, error) {
 	return nil, netlink.LinkNotFoundError{}
 }
 func (f *fakeRouteHandle) LinkList() ([]netlink.Link, error) {
+	f.linkListCalls++
+	if f.linkListIntrLeft > 0 {
+		f.linkListIntrLeft--
+		return nil, netlink.ErrDumpInterrupted
+	}
 	out := make([]netlink.Link, 0, len(f.links))
 	for _, l := range f.links {
 		out = append(out, l)
@@ -407,6 +466,11 @@ func (f *fakeRouteHandle) QdiscReplace(qdisc netlink.Qdisc) error {
 	return nil
 }
 func (f *fakeRouteHandle) RouteListFiltered(_ int, filter *netlink.Route, mask uint64) ([]netlink.Route, error) {
+	f.routeListCalls++
+	if f.routeListIntrLeft > 0 {
+		f.routeListIntrLeft--
+		return nil, netlink.ErrDumpInterrupted
+	}
 	var out []netlink.Route
 	for _, r := range f.routes {
 		if mask&netlink.RT_FILTER_TABLE != 0 && filter.Table != unix.RT_TABLE_UNSPEC && r.Table != filter.Table {
@@ -768,5 +832,72 @@ func TestMainIPv4RoutesFromHandle(t *testing.T) {
 	}
 	if got[2].Dst.String() != "10.244.4.0/26" || got[2].Dev != "wireguard.cali" || got[2].Table != 1 {
 		t.Errorf("got[2] = %+v, want 10.244.4.0/26 dev wireguard.cali table 1", got[2])
+	}
+}
+
+func TestMainRouteDumpsRetryOnDumpInterrupted(t *testing.T) {
+	_, ip1, _ := net.ParseCIDR("10.244.1.10/32")
+	_, cidr1, _ := net.ParseCIDR("10.244.2.0/26")
+
+	fh1 := &fakeRouteHandle{
+		links:             map[string]netlink.Link{"cali1": fakeRouteLink{attrs: netlink.LinkAttrs{Index: 2, Name: "cali1"}}},
+		routes:            []netlink.Route{{Table: unix.RT_TABLE_MAIN, Dst: ip1, LinkIndex: 2}},
+		linkListIntrLeft:  1,
+		routeListIntrLeft: 2,
+	}
+	gotIfaces, err := mainHostRouteIfacesFromHandle(fh1)
+	if err != nil {
+		t.Fatalf("mainHostRouteIfacesFromHandle retry: %v", err)
+	}
+	if gotIfaces["10.244.1.10"] != "cali1" || fh1.linkListCalls != 2 || fh1.routeListCalls != 3 {
+		t.Fatalf("gotIfaces=%v calls=(%d,%d), want cali1 (2,3)", gotIfaces, fh1.linkListCalls, fh1.routeListCalls)
+	}
+
+	fh2 := &fakeRouteHandle{
+		links:             map[string]netlink.Link{"eth0": fakeRouteLink{attrs: netlink.LinkAttrs{Index: 3, Name: "eth0"}}},
+		routes:            []netlink.Route{{Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST, Dst: cidr1, LinkIndex: 3}},
+		linkListIntrLeft:  1,
+		routeListIntrLeft: 1,
+	}
+	gotRoutes, err := mainIPv4RoutesFromHandle(fh2)
+	if err != nil {
+		t.Fatalf("mainIPv4RoutesFromHandle retry: %v", err)
+	}
+	if len(gotRoutes) != 1 || fh2.linkListCalls != 2 || fh2.routeListCalls != 2 {
+		t.Fatalf("gotRoutes=%+v calls=(%d,%d), want 1 route (2,2)", gotRoutes, fh2.linkListCalls, fh2.routeListCalls)
+	}
+}
+
+func TestSockDiagSendTimeoutAndEINTRRetry(t *testing.T) {
+	calls := 0
+	if err := retryEINTR(func() error {
+		calls++
+		if calls < 3 {
+			return unix.EINTR
+		}
+		return nil
+	}); err != nil || calls != 3 {
+		t.Fatalf("retryEINTR = (%v, calls=%d), want (nil, 3)", err, calls)
+	}
+	sentinel := errors.New("broken pipe")
+	calls = 0
+	if err := retryEINTR(func() error {
+		calls++
+		return sentinel
+	}); !errors.Is(err, sentinel) || calls != 1 {
+		t.Fatalf("retryEINTR non-EINTR = (%v, calls=%d), want (sentinel, 1)", err, calls)
+	}
+
+	fd, err := diagSock()
+	if err != nil {
+		t.Skipf("diagSock unavailable in this environment: %v", err)
+	}
+	defer func() { _ = unix.Close(fd) }()
+	snd, err := unix.GetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_SNDTIMEO)
+	if err != nil {
+		t.Fatalf("GetsockoptTimeval(SO_SNDTIMEO): %v", err)
+	}
+	if snd.Sec != 5 || snd.Usec != 0 {
+		t.Fatalf("SO_SNDTIMEO = %+v, want 5s", snd)
 	}
 }

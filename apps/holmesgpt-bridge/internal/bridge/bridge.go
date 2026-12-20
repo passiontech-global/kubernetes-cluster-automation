@@ -70,6 +70,9 @@ type Bridge struct {
 	mu               sync.Mutex
 	webhooksReceived map[[2]string]int64
 	investigations   map[[2]string]int64
+	invDurBuckets    [len(investigationDurationBuckets)]int64
+	invDurSum        float64
+	invDurCount      int64
 	dedup            dedupCache
 	fastPathDedup    dedupCache
 	rateLimitedUntil time.Time
@@ -77,14 +80,15 @@ type Bridge struct {
 	tgMu             sync.Mutex
 	lastTelegramSent time.Time
 
-	queue               *priorityQueue
-	workerAlive         atomic.Bool
-	fastPathMu          sync.Mutex
-	fastPathQueue       []fastPathItem
-	fastPathWorkers     int
-	fastPathWG          sync.WaitGroup
-	shutdownDrainBudget time.Duration
-	fastPathDrainBudget time.Duration
+	queue                *priorityQueue
+	workerAlive          atomic.Bool
+	fastPathMu           sync.Mutex
+	fastPathQueue        []fastPathItem
+	fastPathWorkers      int
+	fastPathWG           sync.WaitGroup
+	fastPathDroppedTotal atomic.Int64
+	shutdownDrainBudget  time.Duration
+	fastPathDrainBudget  time.Duration
 
 	stormMu             sync.Mutex
 	stormFlushMu        sync.Mutex

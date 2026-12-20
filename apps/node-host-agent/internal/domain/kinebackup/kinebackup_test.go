@@ -617,3 +617,59 @@ func TestFormatTelegramMessageTruncatesUTF8Safely(t *testing.T) {
 		t.Fatalf("formatTelegramMessage produced invalid UTF-8: %q", msg)
 	}
 }
+
+func TestRunSweepsStalePgdmpTmpAtBackupStart(t *testing.T) {
+	secretsDir := setupSecretDir(t, "pgpass", "writer-ak", "writer-sk", "", "")
+	r2Srv := httptest.NewServer(newMockR2())
+	defer r2Srv.Close()
+
+	scratchDir := t.TempDir()
+	stalePgdmp := filepath.Join(scratchDir, "kine-old.pgdmp.tmp")
+	staleAgeTmp := filepath.Join(scratchDir, "kine.dump.age.tmp")
+	keepUnrelated := filepath.Join(scratchDir, "notes.txt")
+	for _, p := range []string{stalePgdmp, staleAgeTmp, keepUnrelated} {
+		if err := os.WriteFile(p, []byte("data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var out bytes.Buffer
+	var sawStaleDuringDump bool
+	err := Run(t.Context(), Config{
+		ClusterName:       "nonprod",
+		DBHosts:           []string{"db.local:5432"},
+		R2Endpoint:        r2Srv.URL,
+		R2Bucket:          "passiontech-kine-backup",
+		R2Prefix:          "nonprod/kine/",
+		RequireEncryption: false,
+		Mode:              "always",
+		Namespace:         "node-ops",
+		StatusConfigMap:   "kine-r2-backup-status",
+		ScratchDir:        scratchDir,
+		SecretsDir:        secretsDir,
+		Kube:              fake.NewSimpleClientset(),
+		DumpFunc: func(_ context.Context, _, _, _, dumpPath string) error {
+			if _, statErr := os.Stat(stalePgdmp); statErr == nil {
+				sawStaleDuringDump = true
+			}
+			return os.WriteFile(dumpPath, []byte("PGDMP-DATA"), 0o600)
+		},
+		Out:    &out,
+		ErrOut: &out,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if sawStaleDuringDump {
+		t.Fatal("stale .pgdmp.tmp was not swept BEFORE pg_dump started")
+	}
+	if _, err := os.Stat(stalePgdmp); !os.IsNotExist(err) {
+		t.Fatalf("stale .pgdmp.tmp still exists: %v", err)
+	}
+	if _, err := os.Stat(staleAgeTmp); !os.IsNotExist(err) {
+		t.Fatalf("stale .dump.age.tmp still exists: %v", err)
+	}
+	if _, err := os.Stat(keepUnrelated); err != nil {
+		t.Fatalf("unrelated file removed: %v", err)
+	}
+}

@@ -671,3 +671,34 @@ func main() {
 		t.Fatalf("Unresolved = %v, want 1 unresolved site after inner for = range reassignment", res.Unresolved)
 	}
 }
+
+func TestScanTreeReportsNonContractSelectorAndOSEnviron(t *testing.T) {
+	root := t.TempDir()
+	envxDir := filepath.Join(root, "envxlib")
+	fixtureEnvx(t, envxDir)
+	modRoot := filepath.Join(root, "mod")
+	writeFile(t, filepath.Join(modRoot, "main.go"), `package main
+
+import (
+	"os"
+
+	"example.com/otherpkg"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
+)
+
+func main() {
+	_ = envx.Getenv(otherpkg.DynamicKey, "")
+	_ = os.Environ()
+}
+`)
+	res, err := ScanTree(Options{Root: modRoot, EnvxDir: envxDir, AllowRawOS: false})
+	if err != nil {
+		t.Fatalf("ScanTree: %v", err)
+	}
+	if len(res.Unresolved) != 1 || !strings.Contains(res.Unresolved[0], "otherpkg.DynamicKey") {
+		t.Fatalf("Unresolved = %v, want otherpkg.DynamicKey", res.Unresolved)
+	}
+	if len(res.RawReads) != 1 {
+		t.Fatalf("RawReads = %v, want 1 entry for os.Environ()", res.RawReads)
+	}
+}

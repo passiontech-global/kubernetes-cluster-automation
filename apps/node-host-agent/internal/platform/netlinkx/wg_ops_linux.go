@@ -16,7 +16,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
@@ -64,31 +63,65 @@ func newWGGetDeviceRequest(sh *nl.SocketHandle, famID uint16, iface string) *nl.
 	return req
 }
 
-func resolveGenlFamilyInNS(pid int, familyName string) (*netlink.GenlFamily, error) {
-	h, err := openTimedHandleInNS(pid, defaultNetnsOps(), wgNetlinkTimeout, "generic", func() (netfilterHandleOps, error) {
-		return netlink.NewHandle(unix.NETLINK_GENERIC)
-	})
+func newGenlFamilyGetRequest(sh *nl.SocketHandle, familyName string) *nl.NetlinkRequest {
+	req := &nl.NetlinkRequest{
+		NlMsghdr: unix.NlMsghdr{
+			Len:   uint32(unix.SizeofNlMsghdr),
+			Type:  nl.GENL_ID_CTRL,
+			Flags: unix.NLM_F_REQUEST,
+		},
+		Sockets: map[int]*nl.SocketHandle{
+			unix.NETLINK_GENERIC: sh,
+		},
+	}
+	req.AddData(&nl.Genlmsg{Command: nl.GENL_CTRL_CMD_GETFAMILY, Version: nl.GENL_CTRL_VERSION})
+	req.AddData(nl.NewRtAttr(nl.GENL_CTRL_ATTR_FAMILY_NAME, nl.ZeroTerminated(familyName)))
+	return req
+}
+
+func parseGenlFamilyID(msgs [][]byte) (uint16, error) {
+	if len(msgs) != 1 {
+		return 0, fmt.Errorf("invalid response for GENL_CTRL_CMD_GETFAMILY (%d messages)", len(msgs))
+	}
+	msg := msgs[0]
+	if len(msg) < nl.SizeofGenlmsg {
+		return 0, fmt.Errorf("genl family message too short (%d bytes)", len(msg))
+	}
+	attrs, err := nl.ParseRouteAttr(msg[nl.SizeofGenlmsg:])
 	if err != nil {
-		return nil, err
+		return 0, fmt.Errorf("parse genl family attrs: %w", err)
 	}
-	nh := h.(*netlink.Handle)
-	defer nh.Close()
-	fam, ferr := nh.GenlFamilyGet(familyName)
-	if ferr != nil {
-		return nil, fmt.Errorf("genl family %s: %w", familyName, ferr)
+	native := nl.NativeEndian()
+	for _, a := range attrs {
+		if a.Attr.Type&nl.NLA_TYPE_MASK == nl.GENL_CTRL_ATTR_FAMILY_ID && len(a.Value) >= 2 {
+			id := native.Uint16(a.Value[:2])
+			if id == 0 {
+				return 0, errors.New("genl family ID is 0")
+			}
+			return id, nil
+		}
 	}
-	return fam, nil
+	return 0, errors.New("genl family ID attribute missing")
+}
+
+func resolveGenlFamilyIDOnSocket(sh *nl.SocketHandle, familyName string) (uint16, error) {
+	msgs, err := newGenlFamilyGetRequest(sh, familyName).Execute(unix.NETLINK_GENERIC, 0)
+	if err != nil {
+		return 0, fmt.Errorf("genl family %s: %w", familyName, err)
+	}
+	id, perr := parseGenlFamilyID(msgs)
+	if perr != nil {
+		return 0, fmt.Errorf("genl family %s: %w", familyName, perr)
+	}
+	return id, nil
 }
 
 // WGDevicePeers queries WireGuard peer runtime statistics for iface inside
-// pid's network namespace using NETLINK_GENERIC WG_CMD_GET_DEVICE.
+// pid's network namespace using a single NETLINK_GENERIC socket for both
+// family resolution and WG_CMD_GET_DEVICE dump (retrying on NLM_F_DUMP_INTR).
 func WGDevicePeers(pid int, iface string) ([]WGPeer, error) {
 	if iface == "" {
 		return nil, errors.New("netlinkx: wireguard interface name is empty")
-	}
-	fam, err := resolveGenlFamilyInNS(pid, wgGenlName)
-	if err != nil {
-		return nil, err
 	}
 	s, err := openTimedSocketInNS(pid, defaultNetnsOps(), wgNetlinkTimeout, "generic", func() (netfilterSocketOps, error) {
 		return nl.GetNetlinkSocketAt(netns.None(), netns.None(), unix.NETLINK_GENERIC)
@@ -99,12 +132,22 @@ func WGDevicePeers(pid int, iface string) ([]WGPeer, error) {
 	ns := s.(*nl.NetlinkSocket)
 	defer ns.Close()
 
-	req := newWGGetDeviceRequest(&nl.SocketHandle{Socket: ns}, fam.ID, iface)
-	msgs, eerr := req.Execute(unix.NETLINK_GENERIC, 0)
+	sh := &nl.SocketHandle{Socket: ns}
+	famID, err := resolveGenlFamilyIDOnSocket(sh, wgGenlName)
+	if err != nil {
+		return nil, err
+	}
+	msgs, eerr := dumpWGDeviceWithRetry(func() ([][]byte, error) {
+		return newWGGetDeviceRequest(sh, famID, iface).Execute(unix.NETLINK_GENERIC, 0)
+	})
 	if eerr != nil {
 		return nil, fmt.Errorf("wg get device %s: %w", iface, eerr)
 	}
 	return parseWGDeviceMessages(msgs)
+}
+
+func dumpWGDeviceWithRetry(execFn func() ([][]byte, error)) ([][]byte, error) {
+	return retryDumpInterrupted(execFn)
 }
 
 func parseWGDeviceMessages(msgs [][]byte) ([]WGPeer, error) {

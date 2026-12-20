@@ -327,3 +327,43 @@ func TestWatchdogInconclusiveSelfFenceAllowsGuardedRelease(t *testing.T) {
 		})
 	}
 }
+
+func TestRenewStaleAfter(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   time.Duration
+		want time.Duration
+	}{
+		{"unset zero uses 30s floor", 0, 30 * time.Second},
+		{"negative uses 30s floor", -2 * time.Second, 30 * time.Second},
+		{"default 2s uses 30s floor", 2 * time.Second, 30 * time.Second},
+		{"5s uses 30s floor", 5 * time.Second, 30 * time.Second},
+		{"10s matches 30s floor", 10 * time.Second, 30 * time.Second},
+		{"15s scales to 45s", 15 * time.Second, 45 * time.Second},
+		{"20s scales to 60s", 20 * time.Second, 60 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := renewStaleAfter(tc.in); got != tc.want {
+				t.Fatalf("renewStaleAfter(%v) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWatchdogRetryPeriodScalesRenewStaleAfter(t *testing.T) {
+	// A self-held lease whose RenewTime is 40s old is stale under the 30s floor,
+	// but fresh when -leader-elect-retry-period=20s (3*20s = 60s).
+	l := leaseObj("pod-a_1234")
+	l.Spec.RenewTime = &metav1.MicroTime{Time: time.Now().Add(-40 * time.Second)}
+
+	wDefault, _, _ := newWatchdog(t, l)
+	if got := wDefault.pollLease(t.Context()); got != leaseInconclusive {
+		t.Fatalf("default retryPeriod pollLease(40s stale) = %v, want leaseInconclusive", got)
+	}
+
+	wScaled, _, _ := newWatchdog(t, l)
+	wScaled.retryPeriod = 20 * time.Second
+	if got := wScaled.pollLease(t.Context()); got != leaseSelf {
+		t.Fatalf("20s retryPeriod pollLease(40s old) = %v, want leaseSelf", got)
+	}
+}

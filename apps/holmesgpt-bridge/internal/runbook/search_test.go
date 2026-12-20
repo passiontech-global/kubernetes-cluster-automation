@@ -1,11 +1,14 @@
 package runbook
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
 const sampleRunbook = `# Operations Runbook
@@ -217,7 +220,8 @@ func TestHB2NonRegularAndBoundedRead(t *testing.T) {
 		t.Fatal("expected FIFO to be rejected by SearchRunbook")
 	}
 
-	// Cap reads via io.LimitReader(..., 4<<20): bytes past MaxRunbookBytes are not read.
+	// Cap reads via httpx.ReadAllBounded(..., 4<<20): oversized files return ErrBodyTooLarge explicitly
+	// instead of silently truncating tail sections.
 	largePath := filepath.Join(dir, "large.md")
 	head := "## 3. Architecture\n\n### 3.1 Head Section\n\nheadmarker\n"
 	tail := "\n### 3.2 Tail Section\n\ntailmarkerbeyondlimit\n"
@@ -225,15 +229,10 @@ func TestHB2NonRegularAndBoundedRead(t *testing.T) {
 	if err := os.WriteFile(largePath, []byte(head+pad+tail), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	outHead, err := SearchRunbook(largePath, "headmarker", 3)
-	if err != nil || !strings.Contains(outHead, "3.1 Head Section") {
-		t.Fatalf("expected head section within limit: out=%q err=%v", outHead, err)
+	if _, err := SearchRunbook(largePath, "headmarker", 3); !errors.Is(err, httpx.ErrBodyTooLarge) {
+		t.Fatalf("expected ErrBodyTooLarge for oversized runbook, got err=%v", err)
 	}
-	outTail, err := SearchRunbook(largePath, "tailmarkerbeyondlimit", 3)
-	if err != nil {
-		t.Fatalf("SearchRunbook large file err: %v", err)
-	}
-	if !strings.Contains(outTail, "No runbook sections matched") {
-		t.Fatalf("expected content past MaxRunbookBytes (%d) to be unread, got:\n%s", MaxRunbookBytes, outTail)
+	if _, err := LookupAlert(largePath, "FooAlert"); !errors.Is(err, httpx.ErrBodyTooLarge) {
+		t.Fatalf("expected ErrBodyTooLarge from LookupAlert for oversized runbook, got err=%v", err)
 	}
 }

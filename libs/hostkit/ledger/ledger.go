@@ -43,6 +43,17 @@ type CooldownSet struct {
 	maxEntries int
 }
 
+func recomputeTimeMaxAt(maxAt *time.Time, m map[string]time.Time) {
+	var newMax time.Time
+	for _, ts := range m {
+		w := ts.Round(0)
+		if newMax.IsZero() || w.After(newMax) {
+			newMax = w
+		}
+	}
+	*maxAt = newMax
+}
+
 func updateTimeMaxAt(maxAt *time.Time, prev time.Time, hadPrev bool, at time.Time, m map[string]time.Time) {
 	atWall := at.Round(0)
 	if maxAt.IsZero() || atWall.After(*maxAt) {
@@ -50,14 +61,7 @@ func updateTimeMaxAt(maxAt *time.Time, prev time.Time, hadPrev bool, at time.Tim
 		return
 	}
 	if hadPrev && prev.Round(0).Equal(*maxAt) && atWall.Before(*maxAt) {
-		var newMax time.Time
-		for _, ts := range m {
-			w := ts.Round(0)
-			if newMax.IsZero() || w.After(newMax) {
-				newMax = w
-			}
-		}
-		*maxAt = newMax
+		recomputeTimeMaxAt(maxAt, m)
 	}
 }
 
@@ -114,8 +118,12 @@ func pruneExpiredTimeMap(m map[string]time.Time, idx *timeIndex, maxAt *time.Tim
 func setTimeMapMaxEntries(m *map[string]time.Time, idx *timeIndex, maxAt *time.Time, maxEntries *int, n int) {
 	*maxEntries = normalizeMaxEntries(n)
 	if limit := resolveMaxEntries(*maxEntries); limit > 0 {
+		droppedMax := false
 		for len(*m) > limit {
-			if k, _, ok := idx.popOldest(); ok {
+			if k, at, ok := idx.popOldest(); ok {
+				if !maxAt.IsZero() && at.Round(0).Equal(*maxAt) {
+					droppedMax = true
+				}
 				delete(*m, k)
 			} else {
 				break
@@ -125,6 +133,8 @@ func setTimeMapMaxEntries(m *map[string]time.Time, idx *timeIndex, maxAt *time.T
 			*m = nil
 			idx.clear()
 			*maxAt = time.Time{}
+		} else if droppedMax {
+			recomputeTimeMaxAt(maxAt, *m)
 		}
 	}
 }
@@ -143,19 +153,26 @@ func evictTimeMapOverflow(m map[string]time.Time, idx *timeIndex, limit int) {
 }
 
 func forgetTimeMapKey(m *map[string]time.Time, idx *timeIndex, maxAt *time.Time, key string) {
+	prev, existed := (*m)[key]
 	delete(*m, key)
 	idx.remove(key)
 	if len(*m) == 0 {
 		*m = nil
 		idx.clear()
 		*maxAt = time.Time{}
+	} else if existed && !maxAt.IsZero() && prev.Round(0).Equal(*maxAt) {
+		recomputeTimeMaxAt(maxAt, *m)
 	}
 }
 
 func pruneTimeMap(m *map[string]time.Time, idx *timeIndex, maxAt *time.Time, keep func(string) bool) int {
 	pruned := 0
-	for k := range *m {
+	droppedMax := false
+	for k, ts := range *m {
 		if !keep(k) {
+			if !maxAt.IsZero() && ts.Round(0).Equal(*maxAt) {
+				droppedMax = true
+			}
 			delete(*m, k)
 			idx.remove(k)
 			pruned++
@@ -165,6 +182,8 @@ func pruneTimeMap(m *map[string]time.Time, idx *timeIndex, maxAt *time.Time, kee
 		*m = nil
 		idx.clear()
 		*maxAt = time.Time{}
+	} else if droppedMax {
+		recomputeTimeMaxAt(maxAt, *m)
 	}
 	return pruned
 }
@@ -269,8 +288,12 @@ func (c *CooldownSet) Prune(keep func(key string, last time.Time) bool) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	pruned := 0
+	droppedMax := false
 	for k, last := range c.last {
 		if !keep(k, last) {
+			if !c.maxAt.IsZero() && last.Round(0).Equal(c.maxAt) {
+				droppedMax = true
+			}
 			delete(c.last, k)
 			c.idx.remove(k)
 			pruned++
@@ -280,6 +303,8 @@ func (c *CooldownSet) Prune(keep func(key string, last time.Time) bool) int {
 		c.last = nil
 		c.idx.clear()
 		c.maxAt = time.Time{}
+	} else if droppedMax {
+		recomputeTimeMaxAt(&c.maxAt, c.last)
 	}
 	return pruned
 }

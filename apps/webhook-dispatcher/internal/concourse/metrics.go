@@ -26,6 +26,13 @@ var (
 		Name: "webhook_dispatcher_concourse_index_fetch_errors_total",
 		Help: "Failed Concourse resource-index fetch attempts, including attempts whose stale index was served in place of the refresh.",
 	})
+	// indexTeamsFailed reports how many configured Concourse teams
+	// failed on the most recent index refresh so partial-team failures
+	// stay visible even when healthy teams advance the freshness gauge.
+	indexTeamsFailed = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "webhook_dispatcher_index_teams_failed",
+		Help: "Number of configured Concourse teams that failed on the most recent resource-index refresh.",
+	})
 )
 
 // RegisterMetrics registers the client's freshness metrics on reg —
@@ -33,5 +40,5 @@ var (
 // hands it to each package's RegisterMetrics. Panics on duplicate
 // registration; called exactly once at boot.
 func RegisterMetrics(reg *prometheus.Registry) {
-	reg.MustRegister(indexLastRefreshSeconds, indexFetchErrorsTotal)
+	reg.MustRegister(indexLastRefreshSeconds, indexFetchErrorsTotal, indexTeamsFailed)
 }

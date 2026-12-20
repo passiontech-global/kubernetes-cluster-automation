@@ -24,6 +24,7 @@ type EnvDeps struct {
 	Client      kubernetes.Interface
 	Identity    string
 	LocalBinary string
+	BuildEpoch  int64
 	Coord       *nodecoord.Coord
 }
 
@@ -39,11 +40,13 @@ func ConfigFromEnv(d EnvDeps) Config {
 		Identity:    d.Identity,
 		VarsDir:     d.VarsDir,
 		LocalBinary: d.LocalBinary,
+		BuildEpoch:  d.BuildEpoch,
 		StateDir:    d.WatchdogStateDir,
 		Clock:       d.Clock,
 		Coord:       d.Coord,
 	}
 	// The env surface, one row per knob in declaration order.
+	var buildEpochEnv string
 	envx.Apply([]envx.Knob{
 		envx.StringKnob(envnames.EnvNebulaCertsDir, &cfg.NebulaCertsDir, defaultNebulaCertsDir),
 		envx.StringKnob(envnames.EnvConvergeSSHKey, &cfg.SSHKeyPath, defaultSSHKeyPath),
@@ -56,6 +59,10 @@ func ConfigFromEnv(d EnvDeps) Config {
 		{Name: envnames.EnvHubsyncRollbackEnabled, Resolve: func(name string) {
 			cfg.RollbackMode = envx.ModeEnv(name, envx.ModeOn)
 		}},
+		envx.StringKnob(envnames.EnvHubsyncBuildEpoch, &buildEpochEnv, ""),
 	})
+	if ep := ParseBuildEpoch(buildEpochEnv); ep > 0 {
+		cfg.BuildEpoch = ep
+	}
 	return cfg
 }

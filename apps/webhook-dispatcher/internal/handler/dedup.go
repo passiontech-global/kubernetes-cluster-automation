@@ -3,10 +3,22 @@
 package handler
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/ledger"
 )
+
+const maxDedupGUIDLen = 128
+
+func normalizeDedupGUID(guid string) string {
+	if len(guid) <= maxDedupGUIDLen {
+		return guid
+	}
+	sum := sha256.Sum256([]byte(guid))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
 
 // DeliveryDeduper checks and records authenticated GitHub delivery GUIDs
 // within a TTL window. SeenOrMark returns true if guid was already
@@ -44,7 +56,7 @@ func (d *ttlDeliveryDeduper) SeenOrMark(guid string, now time.Time) bool {
 	if d == nil || guid == "" {
 		return false
 	}
-	return !d.set.AddWithPrune(guid, now)
+	return !d.set.AddWithPrune(normalizeDedupGUID(guid), now)
 }
 
 // HasFresh reports whether guid was already seen within the configured
@@ -53,7 +65,7 @@ func (d *ttlDeliveryDeduper) HasFresh(guid string, now time.Time) bool {
 	if d == nil || guid == "" || d.ttl <= 0 {
 		return false
 	}
-	return d.set.HasFresh(guid, now, d.ttl)
+	return d.set.HasFresh(normalizeDedupGUID(guid), now, d.ttl)
 }
 
 func (d *ttlDeliveryDeduper) len() int {

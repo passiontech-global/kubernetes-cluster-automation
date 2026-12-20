@@ -116,13 +116,25 @@ func (p *pressureRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 		elapsed = 0
 	}
 
-	throttled := resp != nil && (resp.StatusCode == http.StatusTooManyRequests ||
+	throttled := resp != nil && ((resp.StatusCode == http.StatusTooManyRequests && !isPodEvictionRequest(req)) ||
 		resp.StatusCode == http.StatusServiceUnavailable)
 	isWatch := isWatchRequest(req)
 	if throttled || !isWatch {
 		p.tracker.record(end, elapsed, throttled, !isWatch)
 	}
 	return resp, err
+}
+
+// isPodEvictionRequest reports whether req is a Kubernetes Pod eviction
+// subresource POST (.../pods/<name>/eviction). The apiserver returns HTTP 429
+// Too Many Requests for normal PodDisruptionBudget deferrals, which are not
+// apiserver APF throttling.
+func isPodEvictionRequest(req *http.Request) bool {
+	if req == nil || req.URL == nil || req.Method != http.MethodPost {
+		return false
+	}
+	p := strings.TrimRight(req.URL.Path, "/")
+	return strings.Contains(p, "/pods/") && strings.HasSuffix(p, "/eviction")
 }
 
 func isWatchRequest(req *http.Request) bool {

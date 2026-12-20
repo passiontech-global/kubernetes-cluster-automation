@@ -368,15 +368,31 @@ func VerifySweepSnapshotUnmutated(ctx context.Context) {
 }
 
 // WaitSweepSnapshotFlights blocks until any background memo flights started on
-// ctx's snapshot finish. Test harnesses call it after check execution so early
-// context cancellations (such as errgroup failures) cannot leave a background
-// flight racing with post-run clock or fake-client mutations.
+// ctx's snapshot finish. If ctx is live and carries a cancellation/deadline
+// (e.g. a bounded shutdown wait derived with context.WithTimeout(context.WithoutCancel(sweepCtx), cap)),
+// waiting stops early if ctx expires; if ctx is already cancelled (such as test
+// harnesses calling it immediately after cancelling a sweep), it waits
+// unconditionally so background goroutines cannot race post-run assertions.
 func WaitSweepSnapshotFlights(ctx context.Context) {
 	if ctx == nil {
 		return
 	}
-	if s, ok := ctx.Value(sweepCtxKey{}).(*sweepSnapshot); ok && s != nil {
+	s, ok := ctx.Value(sweepCtxKey{}).(*sweepSnapshot)
+	if !ok || s == nil {
+		return
+	}
+	if ctx.Err() != nil || ctx.Done() == nil {
 		s.flightWG.Wait()
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		s.flightWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
 	}
 }
 

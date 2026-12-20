@@ -2204,10 +2204,17 @@ func TestRegressionHB1HB2HB4HB7(t *testing.T) {
 		t.Fatalf("HB-2 omitted alert w5 was blackholed in dedup: %s", rec2b.Body.String())
 	}
 
-	// HB-4: sendTelegramWithFallback must NOT retry with plain text on non-parse errors (e.g. 500 or 401).
+	// HB-4: sendTelegramWithFallback must NOT retry with plain text on non-parse errors (e.g. 500 or 401);
+	// transient 5xx retries keep parse_mode=HTML.
 	var tg500Calls atomic.Int32
-	srv500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	var tg500PlainCalls atomic.Int32
+	srv500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tg500Calls.Add(1)
+		var p map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		if strVal(p["parse_mode"]) != "HTML" {
+			tg500PlainCalls.Add(1)
+		}
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write([]byte("internal error"))
 	}))
@@ -2222,8 +2229,11 @@ func TestRegressionHB1HB2HB4HB7(t *testing.T) {
 	if err := b4.sendTelegramWithFallback(t.Context(), "T", "B", false); err == nil {
 		t.Fatal("HB-4 expected error on 500")
 	}
-	if tg500Calls.Load() != 1 {
-		t.Fatalf("HB-4 500 error triggered %d Telegram calls, want 1 (no plain-text retry)", tg500Calls.Load())
+	if tg500PlainCalls.Load() != 0 {
+		t.Fatalf("HB-4 500 error triggered %d plain-text calls, want 0", tg500PlainCalls.Load())
+	}
+	if tg500Calls.Load() != 3 {
+		t.Fatalf("HB-4 500 error triggered %d HTML retry calls, want 3", tg500Calls.Load())
 	}
 
 	// HB-7: malformed HOLMES_URL / TELEGRAM_API_BASE fail /readyz and Run().
@@ -2722,11 +2732,11 @@ func TestHB4TelegramPlainFallbackOnlyOn400ParseError(t *testing.T) {
 			wantErr:   true,
 		},
 		{
-			name:      "http502_no_fallback",
+			name:      "http502_retries_html_no_plain_fallback",
 			status:    http.StatusBadGateway,
 			body:      "bad gateway",
-			wantCalls: 1,
-			wantErr:   true,
+			wantCalls: 2,
+			wantErr:   false,
 		},
 		{
 			name:      "timeout_no_fallback",

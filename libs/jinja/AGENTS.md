@@ -15,13 +15,17 @@ the inversion point), no knowledge of any consumer.
 | `parser_expr.go` | Expression parser — precedence: ternary → or → and → not → compare → `~` → add → mul → unary → postfix; `parseCallArgs` shared by filter/call |
 | `expr.go` | Expression AST + `eval`; `evalCallArgs` (kwargs map nil when empty) |
 | `binop.go` | `binOp` binary-operator engine |
+| `equality.go` | Deep equality (`deepEq`/`deepEqBudget`) shared by comparisons and sequence filters |
 | `render.go` | Statement nodes (`set`/`for`/`if`), `scope`, for-loop unpack rules |
 | `value.go` | Coercions (`Truthy`, `ToInt`, `toFloat`), iteration (`ToIter`), walk budgets |
+| `view.go` | Zero-copy `seqView`/`mapView` adapters across Go and jinja container types |
 | `num.go` | Numeric machinery — `asInt64`/`numMag`/`magCmp` exact compares, int64 fast paths, `numEq`/`numCmp`/`minMaxLess` |
 | `methods.go` | Attr/index lookup, bound-method dispatch, deep equality, mapping view |
 | `stringify.go` | `Stringify`/`writeStringify` (python repr) + `writeJSONAt` (`to_json` writer) — one `*strings.Builder` threaded through |
 | `filters.go` | Filter dispatch (`filterTable`/`applyFilter`), `argParser`, scalar/string cases |
-| `filters_regex.go` | `regex_escape`/`regex_replace`/`regex_findall`/`regex_search` + bounded/fast-path matchers |
+| `filters_regex.go` | `regex_escape`/`regex_replace`/`regex_findall`/`regex_search` + AST classification and bounded findall matchers |
+| `filters_regex_replace.go` | Bounded/fast-path match replacement engine for `\|regex_replace` |
+| `filters_codec.go` | JSON/YAML/base64/hash/indent filters and shared input/output size caps |
 | `filters_seq.go` | `unique`/`difference`/`union`/`flatten`/`min`/`max`/`zip`/`dict2items`/`items2dict` |
 | `filters_sort.go` | `|sort` + `sortKey`/`numSortKind` key machinery (exact >2^53 integers) |
 | `filters_select.go` | `map`/`select`/`reject`/`selectattr`/`rejectattr` family |

@@ -19,6 +19,9 @@ import (
 // vars, no error); ones decoding to nil (a trailing bare `---`
 // separator) are legal YAML and accepted.
 func DecodeYAML(data []byte) (any, error) {
+	if len(data) > parseMaxBytes {
+		return nil, fmt.Errorf("yaml: input exceeds %d bytes", parseMaxBytes)
+	}
 	var node yaml3.Node
 	dec := yaml3.NewDecoder(bytes.NewReader(data))
 	if err := dec.Decode(&node); err != nil {
@@ -49,6 +52,23 @@ func DecodeYAML(data []byte) (any, error) {
 		default:
 			return nil, err
 		}
+	}
+}
+
+// hasExplicitIntBase reports whether s carries an explicit 0x/0o/0b base
+// prefix (optionally preceded by '+' or '-').
+func hasExplicitIntBase(s string) bool {
+	if len(s) > 0 && (s[0] == '+' || s[0] == '-') {
+		s = s[1:]
+	}
+	if len(s) < 3 || s[0] != '0' {
+		return false
+	}
+	switch s[1] {
+	case 'x', 'X', 'o', 'O', 'b', 'B':
+		return true
+	default:
+		return false
 	}
 }
 
@@ -165,12 +185,17 @@ func yamlNodeAt(n *yaml3.Node, depth int, steps *int) (any, error) {
 	case yaml3.ScalarNode:
 		switch n.Tag {
 		case "!!int":
-			if i, err := strconv.ParseInt(n.Value, 0, 64); err == nil {
-				return i, nil
+			if hasExplicitIntBase(n.Value) {
+				if i, err := strconv.ParseInt(n.Value, 0, 64); err == nil {
+					return i, nil
+				}
+				if u, err := strconv.ParseUint(n.Value, 0, 64); err == nil {
+					return u, nil
+				}
 			}
-			// "08"/"09": base-0 reads the leading 0 as octal and
-			// rejects them; YAML ints are decimal, so retry base-10
-			// before degrading to the raw string.
+			// YAML 1.2 Core Schema: only explicit 0x/0o/0b prefixes use
+			// non-decimal bases; leading-zero digits like "08"/"09"/"010"
+			// parse as decimal (matching parser_expr.go).
 			if i, err := strconv.ParseInt(n.Value, 10, 64); err == nil {
 				return i, nil
 			}
@@ -178,9 +203,6 @@ func yamlNodeAt(n *yaml3.Node, depth int, steps *int) (any, error) {
 			// engine's asUint64/numMag machinery carries it; the
 			// sign-less ParseUint rejects negatives, which keep
 			// the string fallback below.
-			if u, err := strconv.ParseUint(n.Value, 0, 64); err == nil {
-				return u, nil
-			}
 			if u, err := strconv.ParseUint(n.Value, 10, 64); err == nil {
 				return u, nil
 			}

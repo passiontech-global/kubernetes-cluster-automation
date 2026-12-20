@@ -130,11 +130,11 @@ func TestLeadingZeroNumbers(t *testing.T) {
 	}
 }
 
-// YAML !!int with leading zeros falls back to base-10; every !!null
-// spelling decodes to nil, not the literal string.
+// YAML !!int with leading zeros parses base-10 (YAML 1.2 Core Schema,
+// matching parser_expr.go); explicit 0o/0x/0b prefixes keep their base.
+// Every !!null spelling decodes to nil, not the literal string.
 func TestYAMLScalarEdgeCases(t *testing.T) {
-	// "08"/"09" are digits-only → int64; "010" stays YAML-1.1 octal (8).
-	v, err := DecodeYAML([]byte("a: 08\nb: 09\nc: 010\nd: 1.5\n"))
+	v, err := DecodeYAML([]byte("a: 08\nb: 09\nc: 010\nd: 1.5\ne: 0o10\nf: 0x10\ng: 0b101\nh: -010\ni: -0x10\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,11 +142,27 @@ func TestYAMLScalarEdgeCases(t *testing.T) {
 	if !ok {
 		t.Fatalf("DecodeYAML = %T, want *OMap", v)
 	}
-	for k, want := range map[string]any{"a": int64(8), "b": int64(9), "c": int64(8), "d": 1.5} {
+	for k, want := range map[string]any{
+		"a": int64(8),
+		"b": int64(9),
+		"c": int64(10),
+		"d": 1.5,
+		"e": int64(8),
+		"f": int64(16),
+		"g": int64(5),
+		"h": int64(-10),
+		"i": int64(-16),
+	} {
 		got, _ := om.Get(k)
 		if got != want {
 			t.Fatalf("yaml %s = %#v (%T) want %#v", k, got, got, want)
 		}
+	}
+
+	// Direct DecodeYAML callers enforce parseMaxBytes.
+	oversized := make([]byte, parseMaxBytes+1)
+	if _, err := DecodeYAML(oversized); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected oversized DecodeYAML error, got %v", err)
 	}
 
 	v, err = DecodeYAML([]byte("a: Null\nb: NULL\nc: ~\nd:\n"))

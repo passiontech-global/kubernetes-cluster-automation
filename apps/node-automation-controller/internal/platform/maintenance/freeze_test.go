@@ -4,6 +4,7 @@
 package maintenance
 
 import (
+	"context"
 	"errors"
 	"sync/atomic"
 	"testing"
@@ -272,5 +273,76 @@ func TestStampMaintenanceTargetsPropagatesAndClearsEmergencyFreeze(t *testing.T)
 	n3, _ := cs.CoreV1().Nodes().Get(ctx, "w3", metav1.GetOptions{})
 	if got := n3.Annotations[nodecond.AnnoClusterMaintenanceUntil]; got != manualFar {
 		t.Fatalf("manual stamp on w3 must remain untouched, got %q", got)
+	}
+}
+
+func TestFreezeReaderContextAwareSingleflight(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	cm := freezeConfigMap(DefaultFreezeNamespace, map[string]string{
+		"freeze": "true",
+		"reason": "ctx-aware-test",
+	})
+	cs := fake.NewSimpleClientset(cm)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var gets atomic.Int32
+	cs.PrependReactor("get", "configmaps", func(ktesting.Action) (bool, runtime.Object, error) {
+		if gets.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		return false, nil, nil
+	})
+
+	var r FreezeReader
+
+	type readRes struct {
+		st  FreezeState
+		err error
+	}
+	leaderCh := make(chan readRes, 1)
+	go func() {
+		st, err := r.Read(t.Context(), cs, DefaultFreezeNamespace, now)
+		leaderCh <- readRes{st: st, err: err}
+	}()
+	<-entered
+
+	// Caller 2 has a cancelled context: must exit immediately without waiting for
+	// the leader's blocked ConfigMap GET.
+	waiterCtx, waiterCancel := context.WithCancel(t.Context())
+	waiterCh := make(chan readRes, 1)
+	go func() {
+		st, err := r.Read(waiterCtx, cs, DefaultFreezeNamespace, now)
+		waiterCh <- readRes{st: st, err: err}
+	}()
+	waiterCancel()
+	select {
+	case res := <-waiterCh:
+		if !errors.Is(res.err, context.Canceled) {
+			t.Fatalf("cancelled waiter err = %v, want context.Canceled", res.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled waiter blocked on FreezeReader in-flight GET")
+	}
+
+	// Caller 3 stays alive and joins the leader's in-flight GET (singleflight).
+	joinerCh := make(chan readRes, 1)
+	go func() {
+		st, err := r.Read(t.Context(), cs, DefaultFreezeNamespace, now)
+		joinerCh <- readRes{st: st, err: err}
+	}()
+
+	close(release)
+	leaderRes := <-leaderCh
+	joinerRes := <-joinerCh
+	if leaderRes.err != nil || !leaderRes.st.Active || leaderRes.st.Reason != "ctx-aware-test" {
+		t.Fatalf("leader result = (%+v, %v), want active ctx-aware-test", leaderRes.st, leaderRes.err)
+	}
+	if joinerRes.err != nil || !joinerRes.st.Active || joinerRes.st.Reason != "ctx-aware-test" {
+		t.Fatalf("joiner result = (%+v, %v), want active ctx-aware-test", joinerRes.st, joinerRes.err)
+	}
+	if got := gets.Load(); got != 1 {
+		t.Fatalf("ConfigMap GET calls = %d, want 1 (singleflight coalesced)", got)
 	}
 }

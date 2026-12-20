@@ -47,7 +47,7 @@ func dumpConnectedUDPWithFD(fd int, buf []byte) ([]ConnectedUDPSocket, error) {
 		req := diagRequestProto(seq, family, unix.IPPROTO_UDP,
 			1<<tcpStateEstablished, nil,
 			unix.SOCK_DIAG_BY_FAMILY, unix.NLM_F_REQUEST|unix.NLM_F_DUMP)
-		if err := unix.Sendto(fd, req, 0, sa); err != nil {
+		if err := diagSendto(fd, req, 0, sa); err != nil {
 			return nil, fmt.Errorf("udp sock_diag send %d: %w", family, err)
 		}
 		dumpSeq := seq
@@ -253,7 +253,7 @@ func udpBoundPortsWithFD(fd int, buf []byte, out map[uint16]bool) error {
 		req := diagRequestProto(seq, family, unix.IPPROTO_UDP,
 			uint32(0xFFF)&^(uint32(1)<<tcpStateEstablished), nil, unix.SOCK_DIAG_BY_FAMILY,
 			unix.NLM_F_REQUEST|unix.NLM_F_DUMP)
-		if err := unix.Sendto(fd, req, 0, sa); err != nil {
+		if err := diagSendto(fd, req, 0, sa); err != nil {
 			return fmt.Errorf("udp bound-port sock_diag send %d: %w", family, err)
 		}
 		boundSeq := seq
@@ -429,7 +429,7 @@ func destroyUDPSocketWithFD(fd int, buf []byte, seq uint32, family uint8, id [48
 	req := diagRequestProto(seq, family, unix.IPPROTO_UDP,
 		1<<tcpStateEstablished, &sid,
 		unix.SOCK_DESTROY, unix.NLM_F_REQUEST|unix.NLM_F_ACK)
-	if err := unix.Sendto(fd, req, 0, sa); err != nil {
+	if err := diagSendto(fd, req, 0, sa); err != nil {
 		return false, fmt.Errorf("udp sock_diag destroy send: %w", err)
 	}
 	// Use walkNLMsgs' done flag directly instead of parseDiagAck's

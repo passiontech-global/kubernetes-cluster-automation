@@ -198,7 +198,7 @@ func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
 		return
 	}
 
-	if b.cfg.MinInvestigationInterval > 0 {
+	if b.cfg.MinInvestigationInterval > 0 && effectiveJobPriority(job) < priorityHigh {
 		b.mu.Lock()
 		lastCall := b.lastHolmesCallAt
 		b.mu.Unlock()
@@ -216,9 +216,12 @@ func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
 		}
 	}
 
+	invStart := b.now()
 	analysis, err := b.callHolmes(ctx, RedactSensitiveText(job.Prompt))
+	invEnd := b.now()
+	b.observeInvestigationDuration(invEnd.Sub(invStart))
 	b.mu.Lock()
-	b.lastHolmesCallAt = b.now()
+	b.lastHolmesCallAt = invEnd
 	b.mu.Unlock()
 
 	if err != nil {

@@ -309,24 +309,31 @@ WantedBy=multi-user.target
 	restartPending := r.state.ReadString(restartStateKey) == "1"
 	switch {
 	case wasActive && (certChanged || cfgChanged || binChanged || binStale):
-		r.daemonReload(ctx)
-		if needRestart || binChanged || binStale || restartPending {
-			// A swapped binary only takes effect on exec — SIGHUP
-			// reloads config inside the OLD image, so a version-pin
-			// install must force a real restart even when the
-			// rendered config diff says reload suffices.
-			if err := r.restartServiceErr(ctx, unit); err == nil {
+		if r.holdEmergencyHeal(ctx) {
+			logger().Warn("T5b: nebula restart/reload held — cluster maintenance in progress", "unit", unit)
+			if needRestart || binChanged || binStale || restartPending {
+				_ = r.state.WriteString(restartStateKey, "1")
+			}
+		} else {
+			r.daemonReload(ctx)
+			if needRestart || binChanged || binStale || restartPending {
+				// A swapped binary only takes effect on exec — SIGHUP
+				// reloads config inside the OLD image, so a version-pin
+				// install must force a real restart even when the
+				// rendered config diff says reload suffices.
+				if err := r.restartServiceErr(ctx, unit); err == nil {
+					stampApplied()
+				} else {
+					_ = r.state.WriteString(restartStateKey, "1")
+					_ = r.state.RateTrySpend(reloadCooldownKey, nebulaReloadCooldown)
+				}
+			} else if err := r.reloadServiceErr(ctx, unit); err == nil {
 				stampApplied()
 			} else {
-				_ = r.state.WriteString(restartStateKey, "1")
+				// Reload failed on this change cycle: arm the 15m cooldown
+				// so watch bursts do not hammer systemctl reload.
 				_ = r.state.RateTrySpend(reloadCooldownKey, nebulaReloadCooldown)
 			}
-		} else if err := r.reloadServiceErr(ctx, unit); err == nil {
-			stampApplied()
-		} else {
-			// Reload failed on this change cycle: arm the 15m cooldown
-			// so watch bursts do not hammer systemctl reload.
-			_ = r.state.RateTrySpend(reloadCooldownKey, nebulaReloadCooldown)
 		}
 	case wasActive && (certMismatch || applyMismatch || restartPending):
 		if r.holdEmergencyHeal(ctx) {

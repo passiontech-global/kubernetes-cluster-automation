@@ -173,6 +173,11 @@ func TestWave2CapsAndBounds(t *testing.T) {
 		if _, err := renderBounded(t, `{{ s | b64decode | length }}`, map[string]any{"s": overB64}); err == nil {
 			t.Fatal("expected oversized b64decode to fail")
 		}
+		// Newline-bearing input above maxEnc must also be rejected cleanly via streaming limit.
+		overB64NL := "AAAA\n" + strings.Repeat("AAAA", maxStringBytes/3+4)
+		if _, err := renderBounded(t, `{{ s | b64decode | length }}`, map[string]any{"s": overB64NL}); err == nil {
+			t.Fatal("expected oversized newline-bearing b64decode to fail")
+		}
 	})
 
 	t.Run("split_caps", func(t *testing.T) {

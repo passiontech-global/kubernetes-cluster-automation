@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
@@ -458,7 +459,7 @@ func MetadataXML(spec AgentSpec) string {
 		Actions    []action    `xml:"actions>action"`
 	}
 
-	params := make([]parameter, 0, len(spec.Params)+7)
+	params := make([]parameter, 0, len(spec.Params)+10)
 	for _, p := range spec.Params {
 		req := "0"
 		if p.Required {
@@ -483,8 +484,11 @@ func MetadataXML(spec AgentSpec) string {
 		parameter{Name: "shell-timeout", Unique: "0", Required: "0", Getopt: "--shell-timeout", Content: content{Type: "second", Default: "20"}, ShortDesc: "Wait X seconds for cmd prompt"},
 		parameter{Name: "power-wait", Unique: "0", Required: "0", Getopt: "--power-wait", Content: content{Type: "second", Default: "5"}, ShortDesc: "Wait X seconds after issuing ON/OFF"},
 		parameter{Name: "power-timeout", Unique: "0", Required: "0", Getopt: "--power-timeout", Content: content{Type: "second", Default: "20"}, ShortDesc: "Test X seconds for status change"},
+		parameter{Name: "delay", Unique: "0", Required: "0", Getopt: "--delay", Content: content{Type: "second", Default: "0"}, ShortDesc: "Wait X seconds before fencing is started"},
 		parameter{Name: "off-confirm-count", Unique: "0", Required: "0", Getopt: "--off-confirm-count", Content: content{Type: "integer", Default: "1"}, ShortDesc: "Consecutive OFF status reads required to confirm power off"},
 		parameter{Name: "reboot-off-dwell", Unique: "0", Required: "0", Getopt: "--reboot-off-dwell", Content: content{Type: "second", Default: "0"}, ShortDesc: "Wait X seconds after confirmed OFF before issuing ON during reboot"},
+		parameter{Name: "verbose", Unique: "0", Required: "0", Getopt: "-v, --verbose", Content: content{Type: "boolean"}, ShortDesc: "Verbose mode"},
+		parameter{Name: "quiet", Unique: "0", Required: "0", Getopt: "-q, --quiet", Content: content{Type: "boolean"}, ShortDesc: "Disable logging to stderr/stdout"},
 	)
 
 	actions := []action{
@@ -502,6 +506,38 @@ func MetadataXML(spec AgentSpec) string {
 	}
 	raw, _ := xml.MarshalIndent(ra, "", "  ")
 	return xml.Header + string(raw) + "\n"
+}
+
+// isTransientStatusError reports whether err represents an HTTP 429 or 5xx
+// response (matching fenceprobe's "HTTP <code>" formatting or an explicit
+// HTTPStatus() int method).
+func isTransientStatusError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var coder interface{ HTTPStatus() int }
+	if errors.As(err, &coder) {
+		code := coder.HTTPStatus()
+		return code == 429 || (code >= 500 && code <= 599)
+	}
+	msg := err.Error()
+	for idx := strings.Index(msg, "HTTP "); idx >= 0; {
+		rest := msg[idx+5:]
+		if len(rest) >= 3 && rest[0] >= '0' && rest[0] <= '9' && rest[1] >= '0' && rest[1] <= '9' && rest[2] >= '0' && rest[2] <= '9' {
+			if len(rest) == 3 || rest[3] < '0' || rest[3] > '9' {
+				code, convErr := strconv.Atoi(rest[:3])
+				if convErr == nil && (code == 429 || (code >= 500 && code <= 599)) {
+					return true
+				}
+			}
+		}
+		next := strings.Index(rest, "HTTP ")
+		if next < 0 {
+			break
+		}
+		idx += 5 + next
+	}
+	return false
 }
 
 // isCharDevice reports whether r backs a character device (e.g. an interactive
@@ -569,6 +605,14 @@ func runWithHooks(
 		return ExitOK
 	}
 	if opts.Action == "validate-all" {
+		for _, urlKey := range []string{"api-url", "auth-url"} {
+			if raw := strings.TrimSpace(opts.Values[urlKey]); raw != "" {
+				if _, err := httpx.ParseHTTPBaseURL(raw); err != nil {
+					_, _ = fmt.Fprintf(stderr, "%s: invalid --%s: %v\n", spec.Name, urlKey, err)
+					return ExitError
+				}
+			}
+		}
 		if spec.ValidateOptions != nil {
 			if err := spec.ValidateOptions(opts.Values); err != nil {
 				_, _ = fmt.Fprintf(stderr, "%s: %v\n", spec.Name, err)
@@ -643,16 +687,68 @@ func runWithHooks(
 		}
 	}
 
-	confirmOffReads := func() error {
+	withProbeTimeout := func(parent context.Context, deadline time.Time, hasDeadline bool) (context.Context, context.CancelFunc) {
+		if !hasDeadline {
+			return withShellTimeout(parent)
+		}
+		d := deadline
+		if opts.ShellTimeout > 0 {
+			if sd := time.Now().Add(opts.ShellTimeout); sd.Before(d) {
+				d = sd
+			}
+		}
+		return context.WithDeadline(parent, d)
+	}
+
+	confirmOffReads := func(deadline time.Time, hasDeadline bool) error {
+		const maxTransientRetries = 1
 		for read := 2; read <= opts.OffConfirmCount; read++ {
 			if confirmInterval > 0 {
-				if err := sleepFn(ctx, confirmInterval); err != nil {
+				sleepDur := confirmInterval
+				if hasDeadline {
+					rem := time.Until(deadline)
+					if rem <= 0 {
+						return fmt.Errorf("off confirmation read %d/%d timed out before deadline", read, opts.OffConfirmCount)
+					}
+					sleepDur = min(sleepDur, rem)
+				}
+				if err := sleepFn(ctx, sleepDur); err != nil {
 					return fmt.Errorf("off confirmation sleep %d/%d cancelled: %w", read, opts.OffConfirmCount, err)
 				}
 			}
-			confirmCtx, confirmCancel := withShellTimeout(ctx)
-			st, err := sess.GetPowerStatus(confirmCtx, opts.Plug)
-			confirmCancel()
+			var st PowerState
+			var err error
+			for attempt := 0; attempt <= maxTransientRetries; attempt++ {
+				if hasDeadline && time.Until(deadline) <= 0 {
+					return fmt.Errorf("off confirmation read %d/%d timed out before deadline", read, opts.OffConfirmCount)
+				}
+				confirmCtx, confirmCancel := withProbeTimeout(ctx, deadline, hasDeadline)
+				st, err = sess.GetPowerStatus(confirmCtx, opts.Plug)
+				confirmCancel()
+				if err == nil {
+					break
+				}
+				if attempt < maxTransientRetries && isTransientStatusError(err) && ctx.Err() == nil {
+					if hasDeadline {
+						rem := time.Until(deadline)
+						if rem <= 0 {
+							break
+						}
+						if confirmInterval > 0 {
+							retryWait := min(confirmInterval, rem)
+							if serr := sleepFn(ctx, retryWait); serr != nil {
+								return fmt.Errorf("off confirmation retry sleep %d/%d cancelled: %w", read, opts.OffConfirmCount, serr)
+							}
+						}
+					} else if confirmInterval > 0 {
+						if serr := sleepFn(ctx, confirmInterval); serr != nil {
+							return fmt.Errorf("off confirmation retry sleep %d/%d cancelled: %w", read, opts.OffConfirmCount, serr)
+						}
+					}
+					continue
+				}
+				break
+			}
 			if err != nil {
 				return fmt.Errorf("off confirmation read %d/%d failed: %w", read, opts.OffConfirmCount, err)
 			}
@@ -675,7 +771,7 @@ func runWithHooks(
 			cancel()
 			if err == nil && st == target {
 				if target == PowerOff && opts.OffConfirmCount > 1 {
-					return confirmOffReads()
+					return confirmOffReads(time.Time{}, false)
 				}
 				return nil
 			}
@@ -687,12 +783,12 @@ func runWithHooks(
 		const pollGrace = 250 * time.Millisecond
 		deadline := time.Now().Add(opts.PowerTimeout)
 		for {
-			pollCtx, cancel := context.WithDeadline(ctx, deadline)
+			pollCtx, cancel := withProbeTimeout(ctx, deadline, true)
 			st, err := sess.GetPowerStatus(pollCtx, opts.Plug)
 			cancel()
 			if err == nil && st == target {
 				if target == PowerOff && opts.OffConfirmCount > 1 {
-					return confirmOffReads()
+					return confirmOffReads(deadline, true)
 				}
 				return nil
 			}

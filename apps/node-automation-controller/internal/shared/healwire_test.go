@@ -33,7 +33,7 @@ import (
 // failure is best-effort and only logs.
 func TestEmitCircuitOpenEvent(t *testing.T) {
 	cs := fake.NewSimpleClientset()
-	emitCircuitOpenEvent(cs, "coredns-stale-watchdog", "worker-7",
+	emitCircuitOpenEvent(t.Context(), cs, "coredns-stale-watchdog", "worker-7",
 		"3 heals in 30m")
 
 	events, err := cs.EventsV1().Events("default").List(t.Context(), metav1.ListOptions{})
@@ -71,7 +71,7 @@ func TestEmitCircuitOpenEventCreateFailure(t *testing.T) {
 		func(action ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("events write denied")
 		})
-	emitCircuitOpenEvent(cs, "module-x", "worker-9", "why")
+	emitCircuitOpenEvent(t.Context(), cs, "module-x", "worker-9", "why")
 }
 
 // The target-breaker wiring keeps HealTargetCircuitBrokenTotal's
@@ -83,7 +83,10 @@ func TestEmitCircuitOpenEventCreateFailure(t *testing.T) {
 func TestWireTargetBreakerLedger(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	WireTargetBreaker(cs)
-	t.Cleanup(func() { heal.ConfigureTargetBreaker(0, 0) })
+	t.Cleanup(func() {
+		ShutdownTargetBreaker(context.Background())
+		heal.ConfigureTargetBreaker(0, 0)
+	})
 	t.Cleanup(func() {
 		metrics.HealTargetCircuitBrokenTotal.DeleteLabelValues("kubelet-liveness-reaper", "n1")
 	})
@@ -177,7 +180,7 @@ func TestCircuitOpenEventNameSanitization(t *testing.T) {
 
 func TestEmitCircuitOpenEventSanitizesTargetInName(t *testing.T) {
 	cs := fake.NewSimpleClientset()
-	emitCircuitOpenEvent(cs, "coredns-stale-watchdog", "loop-node/worker-7", "3 heals")
+	emitCircuitOpenEvent(t.Context(), cs, "coredns-stale-watchdog", "loop-node/worker-7", "3 heals")
 
 	events, err := cs.EventsV1().Events("default").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(events.Items) != 1 {
@@ -375,6 +378,7 @@ func TestWireTargetBreakerAndPartitionGuardAttachForensics(t *testing.T) {
 	defer srv.Close()
 
 	t.Cleanup(func() {
+		ShutdownTargetBreaker(context.Background())
 		ShutdownPartitionGuard(context.Background())
 		heal.ShutdownEscalation(context.Background())
 		_ = heal.ConfigureEscalation(heal.EscalationConfig{})
@@ -401,6 +405,7 @@ func TestWireTargetBreakerAndPartitionGuardAttachForensics(t *testing.T) {
 	w1.Status.Conditions[0].Status = corev1.ConditionFalse
 	heal.ObserveClusterNodes([]corev1.Node{*w0, *w1}, now.Add(time.Minute))
 
+	ShutdownTargetBreaker(context.Background())
 	ShutdownPartitionGuard(context.Background())
 	heal.ShutdownEscalation(context.Background())
 
@@ -492,4 +497,67 @@ func TestWirePartitionGuardCPTripExpiryNoDeadlock(t *testing.T) {
 	if got := promtest.ToFloat64(metrics.HealPartitionGuardFrozen); got != 0 {
 		t.Fatalf("HealPartitionGuardFrozen after expiry = %v, want 0", got)
 	}
+}
+
+func TestWireTargetBreakerAsyncNonBlockingAndShutdown(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var blockedOnce sync.Once
+
+	cs := fake.NewSimpleClientset()
+	cs.PrependReactor("create", "events", func(ktesting.Action) (bool, runtime.Object, error) {
+		blockedOnce.Do(func() {
+			close(entered)
+			<-release
+		})
+		return false, nil, nil
+	})
+
+	baseCtx, baseCancel := context.WithCancel(t.Context())
+	defer baseCancel()
+	WireTargetBreakerWithContext(baseCtx, cs)
+	t.Cleanup(func() {
+		ShutdownTargetBreaker(context.Background())
+		heal.ConfigureTargetBreaker(0, 0)
+		metrics.HealTargetCircuitBrokenTotal.DeleteLabelValues("async-mod", "w-async")
+	})
+
+	now := time.Unix(1_700_000_000, 0)
+	for range heal.TargetBreakerLimit {
+		if ok, _ := heal.TryAcquireTarget("async-mod", "w-async", now); !ok {
+			t.Fatal("expected grant inside limit")
+		}
+	}
+
+	// Tripping the circuit must return immediately even while the async Event
+	// create reactor is blocked waiting on `release`.
+	tripDone := make(chan struct{})
+	go func() {
+		defer close(tripDone)
+		if ok, reason := heal.TryAcquireTarget("async-mod", "w-async", now); ok ||
+			reason != heal.ReasonTargetNonConvergentCircuitOpen {
+			t.Errorf("4th grant = (%v,%q), want (false,%q)", ok, reason, heal.ReasonTargetNonConvergentCircuitOpen)
+		}
+	}()
+	select {
+	case <-tripDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("TryAcquireTarget blocked on synchronous Event/forensics I/O")
+	}
+
+	// Worker picked up the job asynchronously.
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("async target breaker worker did not execute Event create")
+	}
+
+	// Unblock worker, flush, and verify Warning Event landed and Shutdown joins cleanly.
+	close(release)
+	flushTargetBreaker(t.Context())
+	evs, err := cs.EventsV1().Events("default").List(t.Context(), metav1.ListOptions{})
+	if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != eventReasonRemediationCircuitBreakerOpen {
+		t.Fatalf("events = (%+v, %v), want 1 %s", evs, err, eventReasonRemediationCircuitBreakerOpen)
+	}
+	ShutdownTargetBreaker(t.Context())
 }

@@ -23,7 +23,17 @@ const (
 	healImportPath       = moduleImportPrefix + "internal/platform/heal"
 	probefwImportPath    = moduleImportPrefix + "internal/probefw"
 	guardstateImportPath = moduleImportPrefix + "internal/apiserver/webhookguard/guardstate"
+	netHTTPImportPath    = "net/http"
 )
+
+var allDomainTrees = []string{
+	"internal/health",
+	"internal/integration",
+	"internal/node",
+	"internal/system",
+	"internal/janitor",
+	"internal/apiserver",
+}
 
 type parsedFile struct {
 	relSlash string
@@ -183,11 +193,13 @@ func TestNoDirectPodHealBypassInHealth(t *testing.T) {
 	}
 }
 
-// TestNoPackageGlobalHealStateInHealthAndIntegration forbids package-global
+// TestNoPackageGlobalHealStateInDomainTrees forbids package-global
 // heal.WithTargetBreaker, heal.RecordTargetHealthy, heal.CheckDryRunAt, and
-// heal.IsDryRunContext calls in internal/health/** and internal/integration/**
-// (preserving internal/healguard's heal.DryRunReason contract).
-func TestNoPackageGlobalHealStateInHealthAndIntegration(t *testing.T) {
+// heal.IsDryRunContext calls across all domain trees (internal/health,
+// internal/integration, internal/node, internal/system, internal/janitor,
+// internal/apiserver), preserving internal/healguard's heal.DryRunReason
+// contract.
+func TestNoPackageGlobalHealStateInDomainTrees(t *testing.T) {
 	forbidden := map[string]bool{
 		"WithTargetBreaker":   true,
 		"RecordTargetHealthy": true,
@@ -195,7 +207,7 @@ func TestNoPackageGlobalHealStateInHealthAndIntegration(t *testing.T) {
 		"IsDryRunContext":     true,
 	}
 
-	fset, files := walkNonTestGoFiles(t, "internal/health", "internal/integration")
+	fset, files := walkNonTestGoFiles(t, allDomainTrees...)
 	for _, pf := range files {
 		healIdent := ""
 		for local, impPath := range pf.imports {
@@ -220,6 +232,37 @@ func TestNoPackageGlobalHealStateInHealthAndIntegration(t *testing.T) {
 				pos := fset.Position(call.Pos())
 				t.Errorf("%s:%d: forbidden package-global heal.%s call; use Deps / heal.ResolvePolicy(ctx, ...) instead",
 					pf.relSlash, pos.Line, sel.Sel.Name)
+			}
+			return true
+		})
+	}
+}
+
+// TestNoDefaultHTTPClientInDomainTrees forbids unguarded http.DefaultClient
+// references across all domain trees — callers must use a timeout-bounded
+// pooled client (e.g. httpx.NewSameOriginClient / httpx.EnsureSameOriginClient).
+func TestNoDefaultHTTPClientInDomainTrees(t *testing.T) {
+	fset, files := walkNonTestGoFiles(t, allDomainTrees...)
+	for _, pf := range files {
+		httpIdent := ""
+		for local, impPath := range pf.imports {
+			if impPath == netHTTPImportPath {
+				httpIdent = local
+				break
+			}
+		}
+		if httpIdent == "" {
+			continue
+		}
+		ast.Inspect(pf.ast, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			if id, ok := sel.X.(*ast.Ident); ok && id.Name == httpIdent && sel.Sel.Name == "DefaultClient" {
+				pos := fset.Position(sel.Pos())
+				t.Errorf("%s:%d: forbidden http.DefaultClient usage in domain tree; use httpx.NewSameOriginClient / httpx.EnsureSameOriginClient instead",
+					pf.relSlash, pos.Line)
 			}
 			return true
 		})

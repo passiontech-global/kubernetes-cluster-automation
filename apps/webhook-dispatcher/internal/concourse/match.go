@@ -219,6 +219,11 @@ func NormalizeRepo(s string) string {
 		}
 		i = next + j
 	}
+	if !strings.Contains(s, "://") && !strings.ContainsRune(s, '@') && !strings.Contains(s, "github.com") {
+		if i := strings.IndexAny(s, "?#"); i >= 0 {
+			s = strings.TrimRight(strings.TrimSuffix(strings.TrimRight(s[:i], "/"), ".git"), "/")
+		}
+	}
 	return s
 }
 
@@ -267,5 +272,9 @@ func normalizeRepoRest(prefix, rest string) string {
 			}
 		}
 	}
-	return strings.TrimLeft(rest, "/")
+	rest = strings.TrimLeft(rest, "/")
+	if i := strings.IndexAny(rest, "?#"); i >= 0 {
+		rest = strings.TrimRight(strings.TrimSuffix(strings.TrimRight(rest[:i], "/"), ".git"), "/")
+	}
+	return rest
 }

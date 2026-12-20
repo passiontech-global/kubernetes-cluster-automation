@@ -69,7 +69,7 @@ const (
 	maxInflightRequests = 128
 	// DefaultMaxPreAuthPerIP caps concurrent unauthenticated pre-auth
 	// reads per client IP when WEBHOOK_MAX_PREAUTH_PER_IP is unset.
-	DefaultMaxPreAuthPerIP = 128
+	DefaultMaxPreAuthPerIP = 32
 )
 
 // Backend is the slice of the Concourse client the handler needs —
@@ -155,8 +155,12 @@ type Options struct {
 	TrustedProxyCIDRs []netip.Prefix
 	// MaxPreAuthPerIP caps concurrent unauthenticated pre-auth reads
 	// per client IP. Non-positive values default to
-	// DefaultMaxPreAuthPerIP (128).
+	// DefaultMaxPreAuthPerIP (32).
 	MaxPreAuthPerIP int
+	// MaxPreAuthBytesPerIP caps aggregate unauthenticated buffered
+	// body bytes per client IP. Non-positive values default to
+	// DefaultMaxPreAuthBytesPerIP (16 MiB).
+	MaxPreAuthBytesPerIP int64
 	// Deduper optionally deduplicates post-HMAC deliveries by
 	// X-GitHub-Delivery GUID. Nil (default) disables deduplication.
 	Deduper DeliveryDeduper
@@ -223,7 +227,7 @@ func NewWithOptions(secret string, b Backend, opts Options) *Handler {
 		budget:     fanoutBudget,
 		reqSem:     make(chan struct{}, maxInflightRequests),
 		ipResolver: NewClientIPResolver(opts.TrustedProxyCIDRs),
-		preAuth:    newPreAuthLimiter(opts.MaxPreAuthPerIP),
+		preAuth:    newPreAuthLimiterWithBytes(opts.MaxPreAuthPerIP, opts.MaxPreAuthBytesPerIP),
 		deduper:    opts.Deduper,
 		now:        timex.SystemClock,
 	}

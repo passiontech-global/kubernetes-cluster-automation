@@ -6,6 +6,8 @@ package handler
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"net/http"
 	"slices"
 	"sync"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/webhook-dispatcher/internal/concourse"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 // fanoutReserve registers a delivery's would-be fan-out with the
@@ -265,10 +268,35 @@ func (h *Handler) dispatch(resources []concourse.Resource,
 		int64(len(resources)), checked.Load())
 }
 
+func isRetryableCheckWebhook(status int, err error) bool {
+	if err != nil {
+		return true
+	}
+	switch status {
+	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func checkWebhookJitter(base time.Duration) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return base
+	}
+	maxExtra := max(int64(1), int64(base/4))
+	return base + time.Duration(int64(binary.LittleEndian.Uint64(b[:])%uint64(maxExtra)))
+}
+
 // checkOne runs one resource's check webhook through the semaphore
-// and per-target timeout, records its fanoutTotal result and returns
-// 1 when the POST landed a 2xx (0 otherwise) so callers can count
-// "checked" resources without a second channel.
+// and per-target timeout (with bounded jittered retries on transient
+// transport errors or HTTP 429/502/503/504), records its fanoutTotal
+// result and returns 1 when the POST landed a 2xx (0 otherwise) so
+// callers can count "checked" resources without a second channel.
 func (h *Handler) checkOne(ctx context.Context, res concourse.Resource,
 	delivery string) (checked int64) {
 	defer func() {
@@ -299,7 +327,24 @@ func (h *Handler) checkOne(ctx context.Context, res concourse.Resource,
 	defer func() { <-h.sem }()
 	tctx, cancel := context.WithTimeout(ctx, fanoutTimeout)
 	defer cancel()
-	status, err := h.backend.CheckWebhook(tctx, res)
+	const maxCheckAttempts = 3
+	backoffs := [2]time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
+	var status int
+	var err error
+	for attempt := range maxCheckAttempts {
+		status, err = h.backend.CheckWebhook(tctx, res)
+		if attempt == maxCheckAttempts-1 || tctx.Err() != nil || !isRetryableCheckWebhook(status, err) {
+			break
+		}
+		wait := checkWebhookJitter(backoffs[attempt])
+		if dl, ok := tctx.Deadline(); ok && time.Until(dl) <= wait {
+			break
+		}
+		if serr := timex.SleepContext(tctx, wait); serr != nil {
+			break
+		}
+		fanoutRetriesTotal.Inc()
+	}
 	switch {
 	case err != nil:
 		fanoutTotal.WithLabelValues("error").Inc()

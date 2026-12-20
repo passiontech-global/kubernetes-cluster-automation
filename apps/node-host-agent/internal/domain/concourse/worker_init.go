@@ -228,8 +228,8 @@ func WorkerInit(ctx context.Context, cfg Config) error {
 	// (volumes/, overlays/, containerd/, ...): when disk/inode usage is
 	// < 80%, atomically rename entries into <WorkDir>/.trash-<unix-nano>
 	// (<1ms!) so node-host-agent deletes them asynchronously; when >= 80%
-	// (or statfs fails), delete synchronously via bounded 8-worker pool.
-	// Dotfiles (including .trash-*) are skipped in both paths.
+	// (or statfs fails), delete synchronously via bounded 8-worker pool,
+	// including any stranded .trash-* directories left behind by prior runs.
 	if err := wipeWorkDir(ctx, cfg); err != nil {
 		return err
 	}
@@ -376,22 +376,30 @@ func wipeWorkDir(ctx context.Context, cfg Config) error {
 		return err
 	}
 	var toWipe []string
+	var trashDirs []string
 	for _, e := range entries {
 		name := e.Name()
+		if strings.HasPrefix(name, TrashDirPrefix) {
+			trashDirs = append(trashDirs, name)
+			continue
+		}
 		if strings.HasPrefix(name, ".") || name == SharedCacheName {
 			continue
 		}
 		toWipe = append(toWipe, name)
 	}
-	if len(toWipe) == 0 {
+	if len(toWipe) == 0 && len(trashDirs) == 0 {
 		return nil
 	}
 
 	pct, ok := workDirUsedPct(cfg, cfg.WorkDir)
 	if ok && pct < emergencyWipeDiskPct {
+		if len(toWipe) == 0 {
+			return nil
+		}
 		return wipeWorkDirAtomic(ctx, cfg.WorkDir, toWipe)
 	}
-	return wipeWorkDirParallel(ctx, cfg.WorkDir, toWipe)
+	return wipeWorkDirParallel(ctx, cfg.WorkDir, append(toWipe, trashDirs...))
 }
 
 func wipeWorkDirAtomic(ctx context.Context, workDir string, names []string) error {

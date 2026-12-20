@@ -85,11 +85,17 @@ func circuitOpenEventName(target string, now time.Time) string {
 	return base + suffix
 }
 
-func emitCircuitOpenEvent(cs kubernetes.Interface, module, target, reason string) {
+func emitCircuitOpenEvent(parentCtx context.Context, cs kubernetes.Interface, module, target, reason string) {
 	if cs == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if parentCtx.Err() != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
 	defer cancel()
 	now := time.Now()
 	ev := &eventsv1.Event{
@@ -166,44 +172,206 @@ func (l *healTargetLedger) forget(module, target string,
 	}
 }
 
+const targetBreakerHookQueueSize = 32
+
+type targetBreakerHookJob struct {
+	module  string
+	target  string
+	reason  string
+	barrier chan struct{}
+}
+
+type targetBreakerHookDispatcher struct {
+	cs kubernetes.Interface
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+
+	mu     sync.Mutex
+	closed bool
+	ch     chan targetBreakerHookJob
+}
+
+var (
+	targetBreakerDispatcherMu sync.Mutex
+	targetBreakerDispatcher   *targetBreakerHookDispatcher
+)
+
+func newTargetBreakerHookDispatcher(baseCtx context.Context, cs kubernetes.Interface) *targetBreakerHookDispatcher {
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(baseCtx)
+	d := &targetBreakerHookDispatcher{
+		cs:     cs,
+		ctx:    ctx,
+		cancel: cancel,
+		done:   make(chan struct{}),
+		ch:     make(chan targetBreakerHookJob, targetBreakerHookQueueSize),
+	}
+	go d.run()
+	return d
+}
+
+func (d *targetBreakerHookDispatcher) enqueue(module, target, reason string) {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return
+	}
+	select {
+	case d.ch <- targetBreakerHookJob{module: module, target: target, reason: reason}:
+	default:
+		ctrl.Log.WithName("heal").Info("WARN: target breaker async hook queue full — dropping event/forensics delivery",
+			"module", module, "target", target, "reason", reason)
+	}
+	d.mu.Unlock()
+}
+
+func (d *targetBreakerHookDispatcher) flush(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	barrier := make(chan struct{})
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		<-d.done
+		return
+	}
+	ch := d.ch
+	d.mu.Unlock()
+	select {
+	case ch <- targetBreakerHookJob{barrier: barrier}:
+	case <-d.done:
+		return
+	case <-ctx.Done():
+		return
+	}
+	select {
+	case <-barrier:
+	case <-d.done:
+	case <-ctx.Done():
+	}
+}
+
+func (d *targetBreakerHookDispatcher) shutdown(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	d.mu.Lock()
+	if !d.closed {
+		d.closed = true
+		close(d.ch)
+	}
+	d.mu.Unlock()
+	select {
+	case <-d.done:
+	case <-ctx.Done():
+		d.cancel()
+		<-d.done
+	}
+}
+
+func (d *targetBreakerHookDispatcher) run() {
+	defer close(d.done)
+	for job := range d.ch {
+		if job.barrier != nil {
+			close(job.barrier)
+			continue
+		}
+		d.deliverOpen(job.module, job.target, job.reason)
+	}
+}
+
+func (d *targetBreakerHookDispatcher) deliverOpen(module, target, reason string) {
+	if d.ctx.Err() != nil {
+		return
+	}
+	emitCircuitOpenEvent(d.ctx, d.cs, module, target, reason)
+	if d.ctx.Err() != nil || !heal.DefaultPolicy().EscalationEnabled() {
+		return
+	}
+	fb := heal.CaptureTargetBreakerForensics(d.ctx, d.cs, module, target, reason, time.Now())
+	targetKind := "Node"
+	targetNS := ""
+	targetName := target
+	if ns, name, ok := strings.Cut(target, "/"); ok && ns != "" && name != "" {
+		targetKind = "Workload"
+		targetNS = ns
+		targetName = name
+	}
+	heal.Escalate(d.ctx, heal.EscalationEvent{
+		SourceModule:      module,
+		Severity:          "warning",
+		GuardrailReason:   reason,
+		TargetKind:        targetKind,
+		TargetNamespace:   targetNS,
+		TargetName:        targetName,
+		EvidenceSummary:   fmt.Sprintf("%s target circuit breaker opened for %s (%s)", module, target, reason),
+		ManualRunbookHint: "Inspect target pod/node events and resolve underlying non-convergence before clearing breaker",
+		Forensics:         fb,
+	})
+}
+
+// ShutdownTargetBreaker drains and stops the async event/forensics dispatcher
+// installed by WireTargetBreaker / WireTargetBreakerWithContext up to ctx's
+// deadline.
+func ShutdownTargetBreaker(ctx context.Context) {
+	targetBreakerDispatcherMu.Lock()
+	cur := targetBreakerDispatcher
+	targetBreakerDispatcher = nil
+	targetBreakerDispatcherMu.Unlock()
+	if cur != nil {
+		cur.shutdown(ctx)
+	}
+}
+
+func flushTargetBreaker(ctx context.Context) {
+	targetBreakerDispatcherMu.Lock()
+	cur := targetBreakerDispatcher
+	targetBreakerDispatcherMu.Unlock()
+	if cur != nil {
+		cur.flush(ctx)
+	}
+}
+
 // WireTargetBreaker installs the process-global per-target
+// non-convergent breaker and its hook bridges using context.Background() as
+// the dispatcher base context. Production callers should prefer
+// WireTargetBreakerWithContext(workCtx, cs) so in-flight network I/O cancels
+// cleanly on manager shutdown.
+func WireTargetBreaker(cs kubernetes.Interface) {
+	WireTargetBreakerWithContext(context.Background(), cs)
+}
+
+// WireTargetBreakerWithContext installs the process-global per-target
 // non-convergent breaker and its hook bridges — the boot-time wiring
 // that keeps platform/heal a depguard leaf (the package cannot import
 // internal/metrics or hold a clientset). The open transition
 // increments HealTargetCircuitBrokenTotal, records the tuple in the
-// ledger and stamps the RemediationCircuitBreakerOpen Warning event
-// on the target Node (best-effort — see emitCircuitOpenEvent); the
-// forget transition prunes exactly the recorded tuples, so a target
-// the breaker no longer tracks cannot pin its series forever.
-func WireTargetBreaker(cs kubernetes.Interface) {
+// ledger and dispatches Warning event + forensics escalation
+// asynchronously on a bounded queue bound to baseCtx so callers are
+// never stalled by apiserver I/O; the forget transition prunes
+// exactly the recorded tuples, so a target the breaker no longer
+// tracks cannot pin its series forever.
+func WireTargetBreakerWithContext(baseCtx context.Context, cs kubernetes.Interface) {
 	var ledger healTargetLedger
+	disp := newTargetBreakerHookDispatcher(baseCtx, cs)
+	targetBreakerDispatcherMu.Lock()
+	prev := targetBreakerDispatcher
+	targetBreakerDispatcher = disp
+	targetBreakerDispatcherMu.Unlock()
+	if prev != nil {
+		prev.shutdown(context.Background())
+	}
+
 	heal.ConfigureTargetBreaker(heal.TargetBreakerLimit, heal.TargetBreakerWindow)
 	heal.SetTargetCircuitOpenHook(func(module, target, reason string) {
 		ledger.emit(module, target)
 		metrics.HealTargetCircuitBrokenTotal.WithLabelValues(module, target).Inc()
-		emitCircuitOpenEvent(cs, module, target, reason)
-		if heal.DefaultPolicy().EscalationEnabled() {
-			fb := heal.CaptureTargetBreakerForensics(context.Background(), cs, module, target, reason, time.Now())
-			targetKind := "Node"
-			targetNS := ""
-			targetName := target
-			if ns, name, ok := strings.Cut(target, "/"); ok && ns != "" && name != "" {
-				targetKind = "Workload"
-				targetNS = ns
-				targetName = name
-			}
-			heal.Escalate(context.Background(), heal.EscalationEvent{
-				SourceModule:      module,
-				Severity:          "warning",
-				GuardrailReason:   reason,
-				TargetKind:        targetKind,
-				TargetNamespace:   targetNS,
-				TargetName:        targetName,
-				EvidenceSummary:   fmt.Sprintf("%s target circuit breaker opened for %s (%s)", module, target, reason),
-				ManualRunbookHint: "Inspect target pod/node events and resolve underlying non-convergence before clearing breaker",
-				Forensics:         fb,
-			})
-		}
+		disp.enqueue(module, target, reason)
 	})
 	heal.SetTargetCircuitForgetHook(func(module, target string) {
 		ledger.forget(module, target,

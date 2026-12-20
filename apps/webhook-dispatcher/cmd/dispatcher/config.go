@@ -80,6 +80,10 @@ func loadConfig() (dispatcherConfig, error) {
 	trustedProxiesRaw := envx.String(envTrustedProxyCIDRs, "")
 	maxPreAuthPerIP := envx.GetenvIntMin(envWebhookMaxPreAuthIP, handler.DefaultMaxPreAuthPerIP, 1)
 	dedupTTL := envx.Duration(envWebhookDedupTTL, 0)
+	if dedupTTL < 0 {
+		logger().Warn("negative WEBHOOK_DEDUP_TTL disables deduplication; clamping to 0", "value", dedupTTL.String())
+		dedupTTL = 0
+	}
 
 	// LOCAL_USERS carries Concourse basic auth as "user:password" —
 	// the Concourse web node also accepts a comma-separated user list;

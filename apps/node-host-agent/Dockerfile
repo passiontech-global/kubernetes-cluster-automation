@@ -40,12 +40,13 @@ COPY libs/hostkit/timex/ /src/libs/hostkit/timex/
 COPY libs/jinja/ /src/libs/jinja/
 COPY apps/node-host-agent/ /src/apps/node-host-agent/
 ARG VERSION=dev
+ARG BUILD_EPOCH=
 ARG TARGETOS=linux
 ARG TARGETARCH
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
-      -ldflags="-s -w -X main.version=${VERSION}" \
+      -ldflags="-s -w -X main.version=${VERSION} -X main.buildEpoch=${BUILD_EPOCH}" \
       -o /out/node-host-agent ./cmd/agent
 
 # Runtime: alpine — NOT distroless. The agent execs binaries that must

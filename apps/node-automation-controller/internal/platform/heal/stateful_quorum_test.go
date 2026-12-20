@@ -137,3 +137,16 @@ func TestStatefulQuorumStalenessFailClosed(t *testing.T) {
 	}
 	SetClusterStatefulDrainSafe(true, nil, time.Now())
 }
+
+func TestPolicyStatefulQuorumGateEmbeddedDirectly(t *testing.T) {
+	t.Parallel()
+
+	p := NewPolicy()
+	if got := p.StatefulQuorumGate(); got != &p.statefulQuorum {
+		t.Fatalf("p.StatefulQuorumGate() = %p, want embedded &p.statefulQuorum (%p)", got, &p.statefulQuorum)
+	}
+	var nilPolicy *Policy
+	if got := nilPolicy.StatefulQuorumGate(); got != &defaultPolicy.statefulQuorum {
+		t.Fatalf("nil.StatefulQuorumGate() = %p, want &defaultPolicy.statefulQuorum (%p)", got, &defaultPolicy.statefulQuorum)
+	}
+}

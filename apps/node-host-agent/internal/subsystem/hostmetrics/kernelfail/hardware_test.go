@@ -387,3 +387,40 @@ func TestGPURowRemapExemptFromOneHourTTLPrunedOnReboot(t *testing.T) {
 		t.Fatal("gpu-remap:63 should clear after reboot")
 	}
 }
+
+func TestHardwareCorruptedFailClosedOnReadErrors(t *testing.T) {
+	t.Run("meminfo read error preserves active latch", func(t *testing.T) {
+		f := kfixture(t)
+		meminfo := seedHardwareFixture(t, f)
+		writePrefailFile(t, meminfo, "MemTotal:       16384000 kB\nHardwareCorrupted:       16 kB\n")
+		f.r.updateHardwareHealth()
+		if !hwLatchSet(f.r, latchdefs.LatchHardwareCorrupted) {
+			t.Fatal("setup: expected LatchHardwareCorrupted active")
+		}
+		if err := os.Remove(meminfo); err != nil {
+			t.Fatal(err)
+		}
+		f.r.updateHardwareHealth()
+		if !hwLatchSet(f.r, latchdefs.LatchHardwareCorrupted) {
+			t.Fatal("LatchHardwareCorrupted cleared on /proc/meminfo read error (must fail-closed)")
+		}
+	})
+
+	t.Run("partial EDAC counter read error preserves active latch", func(t *testing.T) {
+		f := kfixture(t)
+		seedHardwareFixture(t, f)
+		writeEDAC(t, f, "mc0", "3", "10")
+		f.r.updateHardwareHealth()
+		if !hwLatchSet(f.r, latchdefs.LatchHardwareCorrupted) {
+			t.Fatal("setup: expected LatchHardwareCorrupted active from EDAC UE")
+		}
+		// Remove ue_count to simulate transient sysfs read error on mc0.
+		if err := os.Remove(filepath.Join(f.deps.HostRoot, "sys", "devices", "system", "edac", "mc", "mc0", "ue_count")); err != nil {
+			t.Fatal(err)
+		}
+		f.r.updateHardwareHealth()
+		if !hwLatchSet(f.r, latchdefs.LatchHardwareCorrupted) {
+			t.Fatal("LatchHardwareCorrupted cleared on EDAC read error (must fail-closed)")
+		}
+	})
+}

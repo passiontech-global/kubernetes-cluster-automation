@@ -97,7 +97,7 @@ func (r *Runner) updateStorageFabric(ctx context.Context) {
 
 	if len(issues) > 0 {
 		r.storageFabric.cleanTicks = 0
-		if r.storageFabric.degradedSince.IsZero() {
+		if r.storageFabric.degradedSince.IsZero() || now.Before(r.storageFabric.degradedSince) {
 			r.storageFabric.degradedSince = now
 		}
 		if now.Sub(r.storageFabric.degradedSince) >= storageFabricDegradedWindow {
@@ -265,7 +265,7 @@ func (r *Runner) updateOrphanRBD() {
 			continue
 		}
 		first, ok := r.orphanRBD.firstSeen[id]
-		if !ok {
+		if !ok || now.Before(first) {
 			r.orphanRBD.firstSeen[id] = now
 			continue
 		}

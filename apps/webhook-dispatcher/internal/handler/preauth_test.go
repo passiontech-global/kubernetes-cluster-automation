@@ -208,11 +208,14 @@ func TestTrustedProxyClientIPExtraction(t *testing.T) {
 	})
 }
 
-func TestMaxPreAuthPerIPDefault128AndCustomOverride(t *testing.T) {
-	t.Run("default_is_128", func(t *testing.T) {
+func TestMaxPreAuthPerIPDefault32AndCustomOverride(t *testing.T) {
+	t.Run("default_is_32", func(t *testing.T) {
 		h := New(testSecret, &fakeBackend{})
-		if h.preAuth.effectiveMaxPerIP() != 128 {
-			t.Fatalf("effectiveMaxPerIP = %d, want 128", h.preAuth.effectiveMaxPerIP())
+		if h.preAuth.effectiveMaxPerIP() != 32 {
+			t.Fatalf("effectiveMaxPerIP = %d, want 32", h.preAuth.effectiveMaxPerIP())
+		}
+		if h.preAuth.effectiveMaxBytesPerIP() != DefaultMaxPreAuthBytesPerIP {
+			t.Fatalf("effectiveMaxBytesPerIP = %d, want %d", h.preAuth.effectiveMaxBytesPerIP(), DefaultMaxPreAuthBytesPerIP)
 		}
 	})
 

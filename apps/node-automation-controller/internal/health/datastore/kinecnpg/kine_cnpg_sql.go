@@ -11,11 +11,16 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/jackc/pgx/v5"
 	corev1 "k8s.io/api/core/v1"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 )
 
 const (
@@ -80,7 +85,7 @@ type pgxSession struct {
 }
 
 func openPGXSession(ctx context.Context, cfg dbConnConfig) (dbSession, error) {
-	pcfg, err := buildPGXConfig(cfg)
+	pcfg, err := buildPGXConfigWithLog(logf.FromContext(ctx), cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -92,36 +97,54 @@ func openPGXSession(ctx context.Context, cfg dbConnConfig) (dbSession, error) {
 }
 
 func buildPGXConfig(cfg dbConnConfig) (*pgx.ConnConfig, error) {
+	return buildPGXConfigWithLog(logf.Log.WithName("kine-cnpg-maint"), cfg)
+}
+
+func buildPGXConfigWithLog(log logr.Logger, cfg dbConnConfig) (*pgx.ConnConfig, error) {
 	if isPoolerHost(cfg.Host) {
 		return nil, fmt.Errorf("refusing PgBouncer Pooler host %q: direct -rw primary service required", cfg.Host)
 	}
-	port := cfg.Port
-	if port == "" {
-		port = "5432"
+	host := strings.TrimSpace(cfg.Host)
+	if host == "" {
+		return nil, errors.New("empty postgres host")
 	}
-	sslMode := cfg.SSLMode
+	portStr := strings.TrimSpace(cfg.Port)
+	if portStr == "" {
+		portStr = "5432"
+	}
+	portNum, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || portNum == 0 {
+		return nil, fmt.Errorf("invalid postgres port %q for %s", portStr, host)
+	}
+	sslMode := strings.TrimSpace(cfg.SSLMode)
 	if sslMode == "" {
 		sslMode = "require"
 	}
+	// Parse only the non-secret sslmode option so plaintext cfg.User and
+	// cfg.Password are never embedded in a DSN URL string or echoed in parse
+	// errors; populate ConnConfig fields directly below.
 	q := url.Values{}
 	q.Set("sslmode", sslMode)
 	u := &url.URL{
 		Scheme:   "postgres",
-		User:     url.UserPassword(cfg.User, cfg.Password),
-		Host:     net.JoinHostPort(cfg.Host, port),
-		Path:     "/" + cfg.Database,
+		Host:     net.JoinHostPort(host, portStr),
 		RawQuery: q.Encode(),
 	}
 	pcfg, err := pgx.ParseConfig(u.String())
 	if err != nil {
-		return nil, fmt.Errorf("parse pgx config for %s: %w", cfg.Host, err)
+		return nil, fmt.Errorf("parse pgx config for %s: %s", host, heal.RedactSensitiveText(err.Error()))
 	}
+	pcfg.Host = host
+	pcfg.Port = uint16(portNum)
+	pcfg.Database = cfg.Database
+	pcfg.User = cfg.User
+	pcfg.Password = cfg.Password
 	if sslMode == "disable" {
 		pcfg.TLSConfig = nil
 	} else if len(cfg.CACert) > 0 {
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(cfg.CACert) {
-			return nil, fmt.Errorf("parse CA certificate for %s: invalid PEM data", cfg.Host)
+			return nil, fmt.Errorf("parse CA certificate for %s: invalid PEM data", host)
 		}
 		var tlsCopy *tls.Config
 		if pcfg.TLSConfig != nil {
@@ -141,12 +164,21 @@ func buildPGXConfig(cfg dbConnConfig) (*pgx.ConnConfig, error) {
 			tlsCopy.InsecureSkipVerify = false
 			tlsCopy.VerifyPeerCertificate = nil
 			if tlsCopy.ServerName == "" {
-				tlsCopy.ServerName = cfg.Host
+				tlsCopy.ServerName = host
 			}
 		}
 		pcfg.TLSConfig = tlsCopy
-	} else if pcfg.TLSConfig == nil && (sslMode == "verify-ca" || sslMode == "verify-full") {
-		pcfg.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	} else {
+		if sslMode == "require" {
+			log.Info("WARN: CNPG connection using sslmode=require without ca.crt — TLS server certificate verification is disabled (provide ca.crt or use verify-ca/verify-full)",
+				"host", host)
+		}
+		if pcfg.TLSConfig == nil && (sslMode == "verify-ca" || sslMode == "verify-full") {
+			pcfg.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+	}
+	if pcfg.RuntimeParams == nil {
+		pcfg.RuntimeParams = map[string]string{}
 	}
 	pcfg.RuntimeParams["application_name"] = "node-automation-kine-cnpg-maint"
 	return pcfg, nil

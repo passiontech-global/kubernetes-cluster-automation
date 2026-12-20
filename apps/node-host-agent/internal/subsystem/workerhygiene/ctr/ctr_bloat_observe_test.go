@@ -257,3 +257,34 @@ func TestCtrBloatObserveIgnoresActiveSandboxDirs(t *testing.T) {
 		t.Fatalf("active sandbox shim falsely counted as orphan: %v", got)
 	}
 }
+
+func TestCtrBloatObservePreservesMetricOnTransientCRIError(t *testing.T) {
+	e := fixture(t)
+	k0sData := t.TempDir()
+	e.H.Cfg.K0sDataDir = k0sData
+	e.H.Cfg.CtrSocket = "/run/k0s/containerd.sock"
+	e.H.Cfg.CtrTaskRoot = filepath.Join(k0sData, "containerd", "io.containerd.runtime.v2.task", "k8s.io")
+
+	orphanID := shaHex('9')
+	writeFakeShim(t, e.H.Cfg.ProcRoot, 4300, orphanID, "/run/k0s/containerd.sock", 32<<10, 10*time.Minute, e.Now)
+	e.H.Cfg.Seams.Ctr.ExecOut = func(context.Context, ...string) (string, error) { return "", nil }
+
+	chk := wdepstest.Check[*ctr.CtrBloatObserveCheck](e.H, wdeps.CheckCtrBloatObserve)
+	// Cycle 1: healthy TasksOnce -> observes 1 orphan shim.
+	chk.Run(context.Background(), &wdeps.CycleEnv{
+		WorkerActive: true,
+		TasksOnce:    func() (map[string][]wdeps.CtrTask, bool) { return map[string][]wdeps.CtrTask{}, true },
+	})
+	if got := promtest.ToFloat64(e.H.Deps.CtrOrphanShimsCount); got != 1 {
+		t.Fatalf("cycle 1 orphan_shims = %v, want 1", got)
+	}
+
+	// Cycle 2: transient CRI TasksOnce error -> must preserve metric (=1), NOT zero to 0.
+	chk.Run(context.Background(), &wdeps.CycleEnv{
+		WorkerActive: true,
+		TasksOnce:    func() (map[string][]wdeps.CtrTask, bool) { return nil, false },
+	})
+	if got := promtest.ToFloat64(e.H.Deps.CtrOrphanShimsCount); got != 1 {
+		t.Fatalf("transient CRI error zeroed orphan_shims metric: got %v, want preserved 1", got)
+	}
+}

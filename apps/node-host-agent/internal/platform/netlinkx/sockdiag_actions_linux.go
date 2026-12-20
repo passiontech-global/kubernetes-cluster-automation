@@ -102,7 +102,7 @@ func destroyByState(state uint8, minRetrans uint8,
 		for _, family := range []uint8{unix.AF_INET, unix.AF_INET6} {
 			seq++
 			dumpSeq := seq
-			if err := unix.Sendto(fd, diagRequest(dumpSeq, family, stateMask, nil,
+			if err := diagSendto(fd, diagRequest(dumpSeq, family, stateMask, nil,
 				unix.SOCK_DIAG_BY_FAMILY, unix.NLM_F_REQUEST|unix.NLM_F_DUMP),
 				0, sa); err != nil {
 				return fmt.Errorf("sock_diag send %d: %w", family, err)
@@ -161,7 +161,7 @@ func destroyMatchedSockets(openSock func() (int, error), targets []sockMatch) (i
 		seq := uint32(100 + i)
 		req := diagRequest(seq, m.family, 0xFFF, &m.id,
 			unix.SOCK_DESTROY, unix.NLM_F_REQUEST|unix.NLM_F_ACK)
-		if serr := unix.Sendto(fd, req, 0, sa); serr != nil {
+		if serr := diagSendto(fd, req, 0, sa); serr != nil {
 			if firstErr == nil {
 				firstErr = fmt.Errorf("sock_diag destroy send: %w", serr)
 			}
@@ -245,7 +245,7 @@ func destroyPortSockets(stateMask uint32, collect func([]byte, uint32, uint8, *[
 		for _, family := range []uint8{unix.AF_INET, unix.AF_INET6} {
 			seq++
 			dumpSeq := seq
-			if err := unix.Sendto(fd, diagRequest(dumpSeq, family, stateMask, nil,
+			if err := diagSendto(fd, diagRequest(dumpSeq, family, stateMask, nil,
 				unix.SOCK_DIAG_BY_FAMILY, unix.NLM_F_REQUEST|unix.NLM_F_DUMP),
 				0, sa); err != nil {
 				return fmt.Errorf("sock_diag send %d: %w", family, err)
@@ -368,7 +368,7 @@ func listenAddrsDump(out map[string]struct{}) error {
 			if spec.proto == unix.IPPROTO_UDP {
 				states = uint32(0xFFF) &^ (uint32(1) << 1 /* TCP_ESTABLISHED */)
 			}
-			if err := unix.Sendto(fd, diagRequestProto(seq, spec.family,
+			if err := diagSendto(fd, diagRequestProto(seq, spec.family,
 				spec.proto, states, nil,
 				unix.SOCK_DIAG_BY_FAMILY, unix.NLM_F_REQUEST|unix.NLM_F_DUMP),
 				0, sa); err != nil {

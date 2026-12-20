@@ -1011,4 +1011,23 @@ func TestIPMonitorSkipsNonLegacyCgroupAndIncompleteIdentity(t *testing.T) {
 			t.Fatal("missing legacy parent incomplete stat identity skip log")
 		}
 	})
+
+	t.Run("legacy parent branch respects ipMonitorCgroupProtected", func(t *testing.T) {
+		e := jfixture(t)
+		e.mkProc(t, 4000, 1, "/bin/sh", "/usr/local/sbin/nebula-route-guard.sh")
+		testutil.WriteFile(t, filepath.Join(e.proc, "4000", "cgroup"),
+			"0::/system.slice/cilium-agent.service\n")
+		e.mkProc(t, 4001, 4000, "/sbin/ip", "monitor")
+		testutil.WriteFile(t, filepath.Join(e.proc, "4001", "cgroup"),
+			"0::/kubepods.slice/kubepods-burstable.slice/pod-xyz/cri-containerd-1.scope\n")
+
+		e.j.Sweep(context.Background())
+
+		if len(e.kills) != 0 {
+			t.Fatalf("legacy parent branch killed protected-cgroup process: %v", e.kills)
+		}
+		if !e.logContains(t, "belongs to pod cgroup") {
+			t.Fatal("missing cgroup protection skip log in legacy parent branch")
+		}
+	})
 }

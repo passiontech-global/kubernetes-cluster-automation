@@ -199,7 +199,7 @@ func (r *zombieSidecarReaper) run(ctx context.Context) error {
 					reason: "still stuck after sidecar shutdown"})
 				continue
 			}
-			if heal.CheckDryRunAt(ctx, r.cs, p, "shutdown-zombie-sidecar", now) {
+			if heal.ResolvePolicy(ctx, nil).CheckDryRunAt(ctx, r.cs, p, "shutdown-zombie-sidecar", now) {
 				continue
 			}
 			if shutdownAttempts >= zombieShutdownCapPerCycle {

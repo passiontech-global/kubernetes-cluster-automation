@@ -170,7 +170,7 @@ func TestWave1H2FastPathDedupRollbackShortenAndPrune(t *testing.T) {
 	var tgCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		tgCalls.Add(1)
-		http.Error(w, "telegram unavailable", http.StatusInternalServerError)
+		http.Error(w, "telegram unauthorized", http.StatusUnauthorized)
 	}))
 	defer srv.Close()
 

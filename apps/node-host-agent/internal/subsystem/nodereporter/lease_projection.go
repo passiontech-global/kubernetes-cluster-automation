@@ -179,6 +179,13 @@ func (r *Reporter) buildHealthReport(
 
 		sc := pc
 		sc.LastHeartbeatTime = time.Time{}
+		if w.typ == nodecond.WatchdogStale {
+			// WatchdogStale=True carries a volatile "%ds" age message that
+			// ticks every 30s; omit it from the semantic fingerprint so
+			// unchanged health state does not force a Lease Update every
+			// cycle between HeartbeatIntervals.
+			sc.Message = ""
+		}
 		semantic = append(semantic, sc)
 	}
 

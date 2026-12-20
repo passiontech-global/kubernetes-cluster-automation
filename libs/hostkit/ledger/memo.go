@@ -49,7 +49,7 @@ func (s *Singleflight[T]) Do(ctx context.Context, fn func(context.Context) (T, e
 			}
 		})
 	}
-	flightCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	flightCtx, cancel := context.WithCancel(context.WithoutCancel(ctx)) //nolint:gosec // G118: cancel stored in flightCall.cancel and invoked in run defer / awaitFlight
 	f := &flightCall[T]{
 		done:    make(chan struct{}),
 		waiters: 1,
@@ -175,7 +175,7 @@ func (m *SweepMemo[T]) get(ctx context.Context, cacheErr bool, load func(context
 			}
 		})
 	}
-	flightCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	flightCtx, cancel := context.WithCancel(context.WithoutCancel(ctx)) //nolint:gosec // G118: cancel stored in flightCall.cancel and invoked in run defer / awaitFlight
 	f := &flightCall[T]{
 		done:    make(chan struct{}),
 		epoch:   m.epoch,
@@ -328,7 +328,7 @@ func (m *KeyedMemo[K, T]) get(ctx context.Context, key K, cacheErr bool, load fu
 	if m.inflight == nil {
 		m.inflight = map[K]*flightCall[T]{}
 	}
-	flightCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	flightCtx, cancel := context.WithCancel(context.WithoutCancel(ctx)) //nolint:gosec // G118: cancel stored in flightCall.cancel and invoked in run defer / awaitFlight
 	f := &flightCall[T]{
 		done:    make(chan struct{}),
 		epoch:   m.epoch,

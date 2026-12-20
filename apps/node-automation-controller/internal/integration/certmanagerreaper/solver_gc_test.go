@@ -21,6 +21,7 @@ import (
 	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -287,5 +288,74 @@ func TestH14SolverGCBypassStaleCacheConfirmLiveAndMinAge(t *testing.T) {
 	pods, _ := cs.CoreV1().Pods("ns-a").List(context.Background(), metav1.ListOptions{})
 	if len(pods.Items) != 2 {
 		t.Fatalf("remaining pods = %d, want 2 (young <10m and live Challenge bypassing stale cache)", len(pods.Items))
+	}
+}
+
+func TestOrphanACMESolverGCReusesWarmSharedCensus(t *testing.T) {
+	now := time.Now()
+	orphanPod := solverPod("ns-a", "cm-acme-http-solver-orphan", "gone-ch", "uid-gone")
+	orphanPod.CreationTimestamp = metav1.NewTime(now.Add(-time.Hour))
+	orphanSvc := solverSvc("ns-a", "cm-acme-http-solver-orphan", "gone-ch", "uid-gone")
+	orphanSvc.CreationTimestamp = metav1.NewTime(now.Add(-time.Hour))
+	regularPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "ns-a", Name: "regular-pod", UID: "pod-reg",
+		CreationTimestamp: metav1.NewTime(now.Add(-time.Hour)),
+	}}
+	regularSvc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "ns-a", Name: "regular-svc", UID: "svc-reg",
+		CreationTimestamp: metav1.NewTime(now.Add(-time.Hour)),
+	}}
+
+	cs := fake.NewSimpleClientset(orphanPod, orphanSvc, regularPod, regularSvc)
+	dyn := testutil.NewDynWithCRDs()
+
+	var podLists, svcLists int
+	cs.PrependReactor("list", "pods", func(clienttesting.Action) (bool, runtime.Object, error) {
+		podLists++
+		return false, nil, nil
+	})
+	cs.PrependReactor("list", "services", func(clienttesting.Action) (bool, runtime.Object, error) {
+		svcLists++
+		return false, nil, nil
+	})
+
+	census := kube.NewSharedCensus(time.Minute)
+	census.Now = func() time.Time { return now }
+	if _, err := census.Pods(t.Context(), cs); err != nil {
+		t.Fatalf("warm census Pods: %v", err)
+	}
+	if _, err := census.Services(t.Context(), cs); err != nil {
+		t.Fatalf("warm census Services: %v", err)
+	}
+	if podLists != 1 || svcLists != 1 {
+		t.Fatalf("pre-warm list counts = (pods=%d, svcs=%d), want (1, 1)", podLists, svcLists)
+	}
+
+	r := &certManagerReaper{cs: cs, dyn: dyn, census: census, queue: "certmanager-reaper"}
+	r.sweepOrphanACMESolvers(t.Context(), now)
+
+	if podLists != 1 || svcLists != 1 {
+		t.Fatalf("solver GC must reuse warm SharedCensus with 0 extra LISTs, got (pods=%d, svcs=%d)", podLists, svcLists)
+	}
+	// Orphan solver Pod and Service deleted; non-solver Pod and Service untouched.
+	if _, err := cs.CoreV1().Pods("ns-a").Get(t.Context(), orphanPod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("orphan solver pod not deleted: err=%v", err)
+	}
+	if _, err := cs.CoreV1().Services("ns-a").Get(t.Context(), orphanSvc.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("orphan solver service not deleted: err=%v", err)
+	}
+	if _, err := cs.CoreV1().Pods("ns-a").Get(t.Context(), regularPod.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("regular pod unexpectedly deleted: %v", err)
+	}
+	if _, err := cs.CoreV1().Services("ns-a").Get(t.Context(), regularSvc.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("regular service unexpectedly deleted: %v", err)
+	}
+	// SharedCensus must tombstone deleted Pod UID and invalidate Services.
+	warmPods, ok := census.WarmPods()
+	if !ok || len(warmPods) != 1 || warmPods[0].Name != regularPod.Name {
+		t.Fatalf("warmPods after delete = (%d, ok=%v), want [regular-pod]", len(warmPods), ok)
+	}
+	if _, warm := census.WarmServices(); warm {
+		t.Fatal("deleting solver Service must invalidate SharedCensus Services")
 	}
 }

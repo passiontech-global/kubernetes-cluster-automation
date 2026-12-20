@@ -1,14 +1,12 @@
 // stateful_quorum.go — cluster-wide stateful drain-safety verdict published by
 // P07 (stateful-quorum-maintenance-gate) and consumed by P13
-// (node-reboot-orchestrator) without introducing cross-package dependencies or
-// modifying policy.go.
+// (node-reboot-orchestrator) without introducing cross-package dependencies.
 package heal
 
 import (
 	"context"
 	"fmt"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -31,11 +29,6 @@ type StatefulQuorumStatus struct {
 type StatefulQuorumGate struct {
 	state atomic.Pointer[StatefulQuorumStatus]
 }
-
-var (
-	defaultStatefulQuorumGate StatefulQuorumGate
-	policyStatefulQuorumGates sync.Map // *Policy -> *StatefulQuorumGate
-)
 
 // Set updates g with the latest stateful drain-safety verdict at now.
 func (g *StatefulQuorumGate) Set(safe bool, reasons []string, now time.Time) {
@@ -96,18 +89,13 @@ func (g *StatefulQuorumGate) IsSafeAt(now time.Time, maxAge time.Duration) (bool
 	return st.Safe, st.Reasons
 }
 
-// StatefulQuorumGate returns the StatefulQuorumGate bound to p, falling back
-// to the process-wide default gate when p is nil or DefaultPolicy().
+// StatefulQuorumGate returns the StatefulQuorumGate embedded on p, falling back
+// to the process-wide default Policy's gate when p is nil.
 func (p *Policy) StatefulQuorumGate() *StatefulQuorumGate {
-	if p == nil || p == &defaultPolicy {
-		return &defaultStatefulQuorumGate
+	if p == nil {
+		return &defaultPolicy.statefulQuorum
 	}
-	if existing, ok := policyStatefulQuorumGates.Load(p); ok {
-		return existing.(*StatefulQuorumGate)
-	}
-	created := &StatefulQuorumGate{}
-	actual, _ := policyStatefulQuorumGates.LoadOrStore(p, created)
-	return actual.(*StatefulQuorumGate)
+	return &p.statefulQuorum
 }
 
 // SetStatefulDrainSafe publishes the stateful drain-safety verdict onto p.
@@ -128,25 +116,25 @@ func (p *Policy) StatefulQuorumStatus() StatefulQuorumStatus {
 // SetClusterStatefulDrainSafe publishes the cluster-wide stateful drain-safety
 // verdict on the process-default Policy.
 func SetClusterStatefulDrainSafe(safe bool, reasons []string, now time.Time) {
-	defaultStatefulQuorumGate.Set(safe, reasons, now)
+	defaultPolicy.statefulQuorum.Set(safe, reasons, now)
 }
 
 // IsClusterStatefulDrainSafe reports whether the process-default Policy
 // considers stateful workloads drain-safe.
 func IsClusterStatefulDrainSafe() (bool, []string) {
-	return defaultStatefulQuorumGate.IsSafe()
+	return defaultPolicy.statefulQuorum.IsSafe()
 }
 
 // IsClusterStatefulDrainSafeAt reports whether the process-default Policy
 // considers stateful workloads drain-safe at now within maxAge.
 func IsClusterStatefulDrainSafeAt(now time.Time, maxAge time.Duration) (bool, []string) {
-	return defaultStatefulQuorumGate.IsSafeAt(now, maxAge)
+	return defaultPolicy.statefulQuorum.IsSafeAt(now, maxAge)
 }
 
 // ClusterStatefulQuorumStatus returns the full stateful quorum status snapshot
 // on the process-default Policy.
 func ClusterStatefulQuorumStatus() StatefulQuorumStatus {
-	return defaultStatefulQuorumGate.Status()
+	return defaultPolicy.statefulQuorum.Status()
 }
 
 // SetStatefulDrainSafe publishes the verdict onto the resolved Policy for

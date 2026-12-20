@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	coordv1 "k8s.io/api/coordination/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -30,6 +31,34 @@ const (
 func breakerResetMatches(resetVal, haltedSHA string) bool {
 	v := strings.TrimSpace(resetVal)
 	return v == "true" || v == "1" || v == "reset" || (haltedSHA != "" && v == haltedSHA)
+}
+
+// ParseBuildEpoch parses a build-epoch string supplied via ldflags
+// (main.buildEpoch) or NODE_HOST_AGENT_HUBSYNC_BUILD_EPOCH into a positive
+// monotonic Unix-nanosecond timestamp comparable with binary ModTime().UnixNano().
+// Accepts positive Unix seconds (< 1e12, promoted to nanos), Unix nanoseconds
+// (>= 1e12), or RFC3339 / RFC3339Nano timestamps. Empty, invalid, or
+// non-positive inputs return 0 so localBuildEpoch falls back to ModTime().
+func ParseBuildEpoch(raw string) int64 {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if n <= 0 {
+			return 0
+		}
+		if n < 1_000_000_000_000 {
+			return n * int64(time.Second)
+		}
+		return n
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		if ns := ts.UnixNano(); ns > 0 {
+			return ns
+		}
+	}
+	return 0
 }
 
 func (s *Syncer) localBuildEpoch() int64 {

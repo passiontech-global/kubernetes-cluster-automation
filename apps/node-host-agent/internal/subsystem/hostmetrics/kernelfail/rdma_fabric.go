@@ -151,7 +151,7 @@ func (r *Runner) updateRDMAFabric() {
 
 	if len(issues) > 0 {
 		r.rdma.cleanTicks = 0
-		if r.rdma.degradedSince.IsZero() {
+		if r.rdma.degradedSince.IsZero() || now.Before(r.rdma.degradedSince) {
 			r.rdma.degradedSince = now
 		}
 		if now.Sub(r.rdma.degradedSince) >= rdmaDegradedWindow {

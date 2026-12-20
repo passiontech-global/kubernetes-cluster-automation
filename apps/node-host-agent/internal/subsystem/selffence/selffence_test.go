@@ -771,3 +771,58 @@ func TestSelfFenceHardeningRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestCycleReusesSingleNodeGetPerCycle(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	worker := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker-1"}}
+	cs := k8sfake.NewSimpleClientset(worker)
+	sf, err := New(Config{
+		Base:     subframe.Base{HostRoot: t.TempDir(), Clock: timex.NewCell(func() time.Time { return now })},
+		NodeName: "worker-1",
+		Enabled:  true,
+		Client:   cs,
+	}, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sf.Cycle(context.Background())
+	getCount := 0
+	for _, a := range cs.Actions() {
+		if a.GetVerb() == "get" && a.GetResource().Resource == "nodes" {
+			getCount++
+		}
+	}
+	if getCount != 1 {
+		t.Fatalf("expected 1 Nodes().Get per cycle, got %d (%v)", getCount, cs.Actions())
+	}
+
+	// Control-plane label must also be caught on that single GET without issuing a second GET.
+	cpNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name:   "cp-1",
+		Labels: map[string]string{"node-role.kubernetes.io/control-plane": ""},
+	}}
+	csCP := k8sfake.NewSimpleClientset(cpNode)
+	sfCP, err := New(Config{
+		Base:     subframe.Base{HostRoot: t.TempDir(), Clock: timex.NewCell(func() time.Time { return now })},
+		NodeName: "cp-1",
+		Enabled:  true,
+		Client:   csCP,
+	}, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sfCP.Cycle(context.Background())
+	cpGets := 0
+	for _, a := range csCP.Actions() {
+		if a.GetVerb() == "get" && a.GetResource().Resource == "nodes" {
+			cpGets++
+		}
+	}
+	if cpGets != 1 {
+		t.Fatalf("expected 1 Nodes().Get on CP detection, got %d", cpGets)
+	}
+	if !sfCP.stickyCP.Load() {
+		t.Fatal("expected stickyCP to be set from single Nodes().Get")
+	}
+}

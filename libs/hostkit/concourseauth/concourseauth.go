@@ -142,11 +142,19 @@ type TokenSource struct {
 func NewTokenSource(cfg Config) *TokenSource {
 	base := strings.TrimRight(cfg.BaseURL, "/")
 	var parsedBase *url.URL
-	if u, err := url.Parse(base); err == nil {
-		if u.User != nil {
-			u.User = nil
-			base = u.String()
-		}
+	if u, err := httpx.ParseHTTPBaseURL(base, httpx.AllowUserinfo()); err == nil {
+		u.User = nil
+		base = u.String()
+		parsedBase = u
+	} else if u, perr := url.Parse(base); perr == nil {
+		u.User = nil
+		u.RawQuery = ""
+		u.ForceQuery = false
+		u.Fragment = ""
+		u.RawFragment = ""
+		u.Path = strings.TrimRight(u.Path, "/")
+		u.RawPath = strings.TrimRight(u.RawPath, "/")
+		base = u.String()
 		parsedBase = u
 	}
 	hc := httpx.EnsureSameOriginClient(cfg.HTTPClient, parsedBase, defaultHTTPClientTimeout, 4)

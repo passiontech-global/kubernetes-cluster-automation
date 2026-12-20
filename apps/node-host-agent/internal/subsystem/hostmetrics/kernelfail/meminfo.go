@@ -19,6 +19,7 @@ type meminfoSample struct {
 	hasSwapFree         bool
 	hardwareCorruptedKB uint64
 	hasHWCorrupted      bool
+	readErr             bool
 }
 
 func fromProcfsMeminfo(m procfs.Meminfo) meminfoSample {
@@ -39,7 +40,7 @@ func fromProcfsMeminfo(m procfs.Meminfo) meminfoSample {
 func readMeminfoFile(path string) meminfoSample {
 	m, err := procfs.ReadMeminfo(path)
 	if err != nil {
-		return meminfoSample{}
+		return meminfoSample{readErr: true}
 	}
 	return fromProcfsMeminfo(m)
 }

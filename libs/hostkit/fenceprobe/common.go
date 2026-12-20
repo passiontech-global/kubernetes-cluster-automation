@@ -260,7 +260,7 @@ func doReadBounded(client *http.Client, req *http.Request, maxBodyBytes int64, i
 	if maxBodyBytes <= 0 {
 		maxBodyBytes = DefaultMaxBodyBytes
 	}
-	resp, err := client.Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
+	resp, err := client.Do(req) //nolint:bodyclose,gosec // closed via httpx.DrainAndClose; G704: generic helper executes caller-constructed provider request
 	if err != nil {
 		return 0, nil, httpx.StripURLError(err)
 	}

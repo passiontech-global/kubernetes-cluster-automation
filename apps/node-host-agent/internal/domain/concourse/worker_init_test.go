@@ -990,3 +990,27 @@ func TestParseBtrfsSubvolumeListPathsWithSpaces(t *testing.T) {
 		t.Fatalf("parseBtrfsSubvolumeListPaths = %q, want %q", got, want)
 	}
 }
+
+func TestWorkerInitEmergencyWipeRemovesTrashDirs(t *testing.T) {
+	cfg := testConfig(t, func(c *Config) {
+		// Simulate >=80% disk usage so emergency synchronous wipe triggers.
+		c.statfs = func(_ string, st *unix.Statfs_t) error {
+			st.Blocks = 100
+			st.Bfree = 10
+			st.Bavail = 10
+			st.Files = 100
+			st.Ffree = 10
+			return nil
+		}
+	})
+	seedWorkDir(t, cfg.WorkDir)
+	staleTrash := filepath.Join(cfg.WorkDir, TrashDirPrefix+"123456789")
+	mustFile(t, filepath.Join(staleTrash, "volumes", "orphan"), "junk")
+
+	if err := WorkerInit(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(staleTrash); !os.IsNotExist(err) {
+		t.Fatalf("emergency wipe left stranded %s behind (err=%v)", staleTrash, err)
+	}
+}

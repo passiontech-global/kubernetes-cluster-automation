@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -87,13 +88,21 @@ func detectCloudVendorFromDMI(dmiDir string) string {
 	}
 	sysVendor := readDMI("sys_vendor")
 	biosVendor := readDMI("bios_vendor")
+	biosVersion := readDMI("bios_version")
 	product := readDMI("product_name")
+	productUUID := readDMI("product_uuid")
 	boardVendor := readDMI("board_vendor")
 	chassisTag := readDMI("chassis_asset_tag")
 
 	joined := sysVendor + " " + biosVendor + " " + product + " " + boardVendor
+	isAWS := sysVendor == "amazon ec2" ||
+		strings.HasPrefix(sysVendor, "amazon") ||
+		strings.HasPrefix(biosVendor, "amazon") ||
+		strings.HasPrefix(boardVendor, "amazon") ||
+		strings.Contains(biosVersion, "amazon") ||
+		strings.HasPrefix(productUUID, "ec2")
 	switch {
-	case strings.Contains(joined, "amazon") || strings.Contains(joined, "ec2"):
+	case isAWS:
 		return "aws"
 	case strings.Contains(joined, "google"):
 		return "gcp"
@@ -227,6 +236,32 @@ func (r *Reporter) queryGCPSpotIMDS(ctx context.Context, base string) (bool, str
 	return false, "", nil
 }
 
+func (r *Reporter) resolveAzureVMName(ctx context.Context, base string) string {
+	if r.azureVMNameLoaded {
+		if r.azureVMName != "" {
+			return r.azureVMName
+		}
+		return strings.TrimSpace(r.cfg.NodeName)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/metadata/instance/compute/name?api-version=2021-02-01&format=text", nil)
+	if err == nil {
+		req.Header.Set("Metadata", "true")
+		code, body, ferr := r.cfg.spotIMDSFetchFn(ctx, req)
+		if ferr == nil {
+			if code >= 200 && code < 300 {
+				if name := strings.TrimSpace(string(body)); name != "" {
+					r.azureVMName = name
+					r.azureVMNameLoaded = true
+					return name
+				}
+			} else if code == http.StatusNotFound {
+				r.azureVMNameLoaded = true
+			}
+		}
+	}
+	return strings.TrimSpace(r.cfg.NodeName)
+}
+
 func (r *Reporter) queryAzureSpotIMDS(ctx context.Context, base string) (bool, string, error) {
 	if base == "" {
 		base = "http://169.254.169.254"
@@ -248,17 +283,32 @@ func (r *Reporter) queryAzureSpotIMDS(ctx context.Context, base string) (bool, s
 	}
 	var payload struct {
 		Events []struct {
-			EventType string `json:"EventType"`
-			NotBefore string `json:"NotBefore"`
+			EventType string   `json:"EventType"`
+			NotBefore string   `json:"NotBefore"`
+			Resources []string `json:"Resources"`
 		} `json:"Events"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return false, "", err
 	}
+	var localVM string
+	var localVMResolved bool
 	for _, ev := range payload.Events {
-		if strings.EqualFold(ev.EventType, "Preempt") || strings.EqualFold(ev.EventType, "Terminate") {
-			return true, fmt.Sprintf("event=%s notBefore=%s", ev.EventType, ev.NotBefore), nil
+		if !strings.EqualFold(ev.EventType, "Preempt") && !strings.EqualFold(ev.EventType, "Terminate") {
+			continue
 		}
+		if len(ev.Resources) > 0 {
+			if !localVMResolved {
+				localVM = r.resolveAzureVMName(ctx, base)
+				localVMResolved = true
+			}
+			if localVM == "" || !slices.ContainsFunc(ev.Resources, func(res string) bool {
+				return strings.EqualFold(strings.TrimSpace(res), localVM)
+			}) {
+				continue
+			}
+		}
+		return true, fmt.Sprintf("event=%s notBefore=%s", ev.EventType, ev.NotBefore), nil
 	}
 	return false, "", nil
 }

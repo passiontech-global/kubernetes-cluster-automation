@@ -57,6 +57,8 @@ type Policy struct {
 
 	registryFreezeMu sync.Mutex
 	registryFreeze   atomic.Pointer[registryFreezeState]
+
+	statefulQuorum StatefulQuorumGate
 }
 
 var defaultPolicy Policy

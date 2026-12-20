@@ -5,14 +5,19 @@ package bridge
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
+	"io"
+	"net"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -664,6 +669,31 @@ func (b *Bridge) extractTelegramRetryAfter(hdr http.Header, body []byte) time.Du
 	return min(ra, b.cfg.TelegramMaxRetryAfter)
 }
 
+func jitteredDuration(base time.Duration) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return base
+	}
+	// Uniform +0%..+25% jitter (never shortens retry_after).
+	maxExtra := max(int64(1), int64(base/4))
+	extra := int64(binary.LittleEndian.Uint64(b[:]) % uint64(maxExtra))
+	return base + time.Duration(extra)
+}
+
+func isTransientTelegramNetErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 func (b *Bridge) sendTelegramMessage(ctx context.Context, text, parseMode string) error {
 	if b.cfg.TelegramBotToken == "" {
 		return errors.New("TELEGRAM_BOT_TOKEN is empty")
@@ -686,7 +716,9 @@ func (b *Bridge) sendTelegramMessage(ctx context.Context, text, parseMode string
 	raw, _ := json.Marshal(payload)
 	url := b.cfg.TelegramAPIBase + "/bot" + b.cfg.TelegramBotToken + "/sendMessage"
 
-	for attempt := range 2 {
+	const maxAttempts = 3
+	transientBackoff := [2]time.Duration{250 * time.Millisecond, 750 * time.Millisecond}
+	for attempt := range maxAttempts {
 		if err := b.paceTelegram(ctx); err != nil {
 			return err
 		}
@@ -704,7 +736,14 @@ func (b *Bridge) sendTelegramMessage(ctx context.Context, text, parseMode string
 		resp, err := tgClient.Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
 		if err != nil {
 			cancel()
-			return httpx.StripURLError(err)
+			cleanErr := httpx.StripURLError(err)
+			if attempt < maxAttempts-1 && ctx.Err() == nil && isTransientTelegramNetErr(cleanErr) {
+				if serr := timex.SleepContext(ctx, jitteredDuration(transientBackoff[attempt])); serr != nil {
+					return serr
+				}
+				continue
+			}
+			return cleanErr
 		}
 		body, truncated, readErr := httpx.ReadBounded(resp.Body, 64<<10)
 		httpx.DrainAndClose(resp.Body, 64<<10)
@@ -712,13 +751,20 @@ func (b *Bridge) sendTelegramMessage(ctx context.Context, text, parseMode string
 
 		if resp.StatusCode == http.StatusTooManyRequests {
 			ra := b.extractTelegramRetryAfter(resp.Header, body)
-			if attempt == 0 {
-				if err := timex.SleepContext(ctx, ra); err != nil {
+			if attempt < maxAttempts-1 {
+				wait := min(jitteredDuration(ra), b.cfg.TelegramMaxRetryAfter)
+				if err := timex.SleepContext(ctx, wait); err != nil {
 					return err
 				}
 				continue
 			}
 			return &RateLimitError{Msg: "telegram HTTP 429: " + truncateRunes(RedactSensitiveText(string(body)), 200), RetryAfter: ra}
+		}
+		if resp.StatusCode >= 500 && resp.StatusCode <= 599 && attempt < maxAttempts-1 && ctx.Err() == nil {
+			if serr := timex.SleepContext(ctx, jitteredDuration(transientBackoff[attempt])); serr != nil {
+				return serr
+			}
+			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			msg := fmt.Sprintf("telegram HTTP %d: %s", resp.StatusCode, truncateRunes(RedactSensitiveText(string(body)), 200))

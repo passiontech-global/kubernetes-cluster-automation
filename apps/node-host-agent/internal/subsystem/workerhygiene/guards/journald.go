@@ -155,7 +155,7 @@ func newJournaldIntegrity(c *JournaldCheck) *journalwatch.Integrity {
 			case uerr != nil:
 				return journalwatch.EmptyFault,
 					fmt.Sprintf("unfiltered probe failed: %v", uerr)
-			case strings.Contains(strings.ToLower(unfiltered), "corrupt"):
+			case isJournaldCorruptionDiagnostic(unfiltered):
 				return journalwatch.EmptyFault, ""
 			case strings.TrimSpace(unfiltered) == "":
 				return journalwatch.EmptyFault, "journald-wide empty reply"
@@ -211,6 +211,31 @@ func newJournaldIntegrity(c *JournaldCheck) *journalwatch.Integrity {
 			},
 		},
 	})
+}
+
+// isJournaldCorruptionDiagnostic anchors corruption detection on the unfiltered
+// journal output to systemd-journald / journalctl diagnostics so arbitrary
+// workload or kubelet log lines containing "corrupt" (e.g. "HardwareCorrupted")
+// never false-trigger journal rotation.
+func isJournaldCorruptionDiagnostic(out string) bool {
+	for line := range strings.SplitSeq(out, "\n") {
+		low := strings.ToLower(strings.TrimSpace(line))
+		if low == "" {
+			continue
+		}
+		if strings.Contains(low, "file corruption detected") ||
+			strings.Contains(low, "failed to open journal") ||
+			strings.Contains(low, "invalid object") {
+			return true
+		}
+		if strings.Contains(low, "systemd-journald") && strings.Contains(low, "corrupt") {
+			return true
+		}
+		if strings.Contains(low, "journal file") && strings.Contains(low, "corrupt") {
+			return true
+		}
+	}
+	return false
 }
 
 // Name returns the check label / WD_SIG key.

@@ -355,3 +355,23 @@ func TestLexCarriageReturnEscape(t *testing.T) {
 		t.Fatalf("escaped CR = %q want xRy", out)
 	}
 }
+
+func TestParseCallArgsRejectsInvalidOrderingAndDuplicates(t *testing.T) {
+	cases := []struct {
+		name string
+		tpl  string
+		want string
+	}{
+		{"positional_after_kw_filter", `{{ [1, 2] | sort(reverse=true, false) }}`, "positional argument follows keyword argument"},
+		{"duplicate_kw_filter", `{{ [1, 2] | sort(reverse=true, reverse=false) }}`, `duplicate keyword argument "reverse"`},
+		{"positional_after_kw_call", `{{ range(stop=3, 1) }}`, "positional argument follows keyword argument"},
+		{"duplicate_kw_call", `{{ range(a=1, a=2) }}`, `duplicate keyword argument "a"`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Render(tc.tpl, nil, nil); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Render(%s) err = %v, want substring %q", tc.tpl, err, tc.want)
+			}
+		})
+	}
+}

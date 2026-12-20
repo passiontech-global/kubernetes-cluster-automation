@@ -224,7 +224,7 @@ func (r *Runner) initGroups() {
 			{Name: "gpu-pcie", Run: func(context.Context) { r.updateGPUPCIe() }},
 			{Name: "hardware-health", Run: func(context.Context) { r.updateHardwareHealth() }},
 			{Name: "neighbor-table", Run: r.updateNeighborTable},
-			{Name: "nic-health", Run: func(context.Context) { r.updateNICHealth() }},
+			{Name: "nic-health", Run: func(ctx context.Context) { r.updateNICHealthCtx(ctx) }},
 			{Name: "ebpf-pressure", Run: r.updateEBPFPressure},
 			{Name: "kernel-drift", Run: r.updateKernelDrift},
 			{Name: "thermal", Run: func(context.Context) { r.updateThermal() }},

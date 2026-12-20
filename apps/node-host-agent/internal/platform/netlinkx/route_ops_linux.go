@@ -106,7 +106,9 @@ func MainHostRouteIfaces(pid int) (map[string]string, error) {
 }
 
 func mainHostRouteIfacesFromHandle(h routeHandleOps) (map[string]string, error) {
-	links, lerr := h.LinkList()
+	links, lerr := retryDumpInterrupted(func() ([]netlink.Link, error) {
+		return h.LinkList()
+	})
 	if lerr != nil {
 		return nil, lerr
 	}
@@ -116,9 +118,11 @@ func mainHostRouteIfacesFromHandle(h routeHandleOps) (map[string]string, error) 
 			byIdx[attrs.Index] = attrs.Name
 		}
 	}
-	routes, rerr := h.RouteListFiltered(netlink.FAMILY_V4,
-		&netlink.Route{Table: unix.RT_TABLE_MAIN},
-		netlink.RT_FILTER_TABLE)
+	routes, rerr := retryDumpInterrupted(func() ([]netlink.Route, error) {
+		return h.RouteListFiltered(netlink.FAMILY_V4,
+			&netlink.Route{Table: unix.RT_TABLE_MAIN},
+			netlink.RT_FILTER_TABLE)
+	})
 	if rerr != nil {
 		return nil, rerr
 	}
@@ -169,13 +173,17 @@ func (s *RouteSession) MainIPv4Routes() ([]MainRoute, error) {
 }
 
 func mainIPv4RoutesFromHandle(h routeHandleOps) ([]MainRoute, error) {
-	links, lerr := h.LinkList()
+	links, lerr := retryDumpInterrupted(func() ([]netlink.Link, error) {
+		return h.LinkList()
+	})
 	if lerr != nil {
 		return nil, lerr
 	}
-	routes, rerr := h.RouteListFiltered(netlink.FAMILY_V4,
-		&netlink.Route{Table: unix.RT_TABLE_UNSPEC},
-		netlink.RT_FILTER_TABLE)
+	routes, rerr := retryDumpInterrupted(func() ([]netlink.Route, error) {
+		return h.RouteListFiltered(netlink.FAMILY_V4,
+			&netlink.Route{Table: unix.RT_TABLE_UNSPEC},
+			netlink.RT_FILTER_TABLE)
+	})
 	if rerr != nil {
 		return nil, rerr
 	}
@@ -343,7 +351,11 @@ func (s *RouteSession) RuleDel(rule netlink.Rule) error {
 }
 
 func validateRouteDelHost(dst net.IP, table int) (net.IP, error) {
-	if table <= 0 || table == unix.RT_TABLE_LOCAL {
+	// Block non-positive/unspec (<=0) and reserved kernel tables 252 (compat),
+	// 253 (default), and 255 (local). RT_TABLE_MAIN (254) is intentionally
+	// allowed because callers (e.g. hostconfig pruneHubHairpins) delete /32
+	// host routes in main.
+	if table <= 0 || table == unix.RT_TABLE_COMPAT || table == unix.RT_TABLE_DEFAULT || table == unix.RT_TABLE_LOCAL {
 		return nil, fmt.Errorf("route del host: refusing to delete from protected table %d", table)
 	}
 	ip4 := dst.To4()
@@ -357,8 +369,9 @@ func validateRouteDelHost(dst net.IP, table int) (net.IP, error) {
 }
 
 // RouteDelHost deletes a /32 host route in table from pid's netns.
-// Refuses RT_TABLE_LOCAL (255), non-positive/unspec tables, 0.0.0.0,
-// and loopback destinations.
+// Refuses non-positive/unspec tables, RT_TABLE_COMPAT (252), RT_TABLE_DEFAULT (253),
+// RT_TABLE_LOCAL (255), 0.0.0.0, and loopback destinations. RT_TABLE_MAIN (254)
+// is allowed for /32 host route cleanup.
 func RouteDelHost(pid int, dst net.IP, table int) error {
 	if _, err := validateRouteDelHost(dst, table); err != nil {
 		return err

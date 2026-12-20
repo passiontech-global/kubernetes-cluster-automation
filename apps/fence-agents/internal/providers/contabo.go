@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/fence-agents/internal/fencing"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fenceprobe"
@@ -66,7 +67,7 @@ func (s *contaboSession) doPost(ctx context.Context, path, token string) (int, e
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-request-id", fenceprobe.NewRequestID())
 
-	status, _, err := fenceprobe.DoJSONObject(s.client.HTTPClient(), req, fenceprobe.DefaultMaxBodyBytes, true)
+	status, _, err := fenceprobe.DoJSONObject(s.client.HTTPClient(), req, fenceprobe.DefaultMaxBodyBytes, false)
 	return status, err
 }
 
@@ -99,7 +100,7 @@ func (s *contaboSession) SetPowerStatus(ctx context.Context, plug, action string
 	if err != nil {
 		return err
 	}
-	if err := s.postAction(ctx, fmt.Sprintf("/compute/instances/%s/actions/%s", id, actName)); err != nil {
+	if err := s.postAction(ctx, fmt.Sprintf("/compute/instances/%s/actions/%s", url.PathEscape(id), actName)); err != nil {
 		return tolerateAlreadyInState(ctx, action, err, func(gctx context.Context) (fencing.PowerState, error) {
 			return s.GetPowerStatus(gctx, plug)
 		})

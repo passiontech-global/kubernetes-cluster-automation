@@ -275,14 +275,32 @@ func (p *observabilityPipelineCheck) reconcileObsRings(
 	p.ringEmitted.Prune(obsRingStalePeersGauge.DeleteLabelValues)
 }
 
-func (p *observabilityPipelineCheck) httpClientOrDefault() *http.Client {
-	if p.HTTPClient != nil {
-		return p.HTTPClient
+func (p *observabilityPipelineCheck) ringHTTPClient(ringURL string) (*http.Client, error) {
+	base, err := url.Parse(ringURL)
+	if err != nil {
+		return nil, err
 	}
-	return http.DefaultClient
+	timeout := p.checkTimeoutOrDefault()
+	if p.HTTPClient != nil {
+		return httpx.EnsureSameOriginClient(p.HTTPClient, base, timeout, 4), nil
+	}
+	p.ringHTTPMu.Lock()
+	if p.ringFallbackClient == nil {
+		p.ringFallbackClient = httpx.NewSameOriginClient(base, timeout, 4)
+	}
+	baseClient := p.ringFallbackClient
+	p.ringHTTPMu.Unlock()
+	cloned := *baseClient
+	cloned.Timeout = timeout
+	cloned.CheckRedirect = httpx.SameOriginRedirectPolicy(base)
+	return &cloned, nil
 }
 
 func (p *observabilityPipelineCheck) fetchRingPeers(ctx context.Context, ringURL string) ([]ringPeerEntry, error) {
+	hc, err := p.ringHTTPClient(ringURL)
+	if err != nil {
+		return nil, err
+	}
 	tctx, cancel := context.WithTimeout(ctx, p.checkTimeoutOrDefault())
 	defer cancel()
 	req, err := http.NewRequestWithContext(tctx, http.MethodGet, ringURL, nil)
@@ -290,7 +308,7 @@ func (p *observabilityPipelineCheck) fetchRingPeers(ctx context.Context, ringURL
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json, text/html")
-	resp, err := p.httpClientOrDefault().Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
+	resp, err := hc.Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
 	if err != nil {
 		return nil, err
 	}
@@ -309,6 +327,10 @@ func (p *observabilityPipelineCheck) fetchRingPeers(ctx context.Context, ringURL
 }
 
 func (p *observabilityPipelineCheck) forgetRingPeer(ctx context.Context, ringURL, peerID string) error {
+	hc, err := p.ringHTTPClient(ringURL)
+	if err != nil {
+		return err
+	}
 	tctx, cancel := context.WithTimeout(ctx, p.checkTimeoutOrDefault())
 	defer cancel()
 	form := url.Values{"forget": {peerID}}.Encode()
@@ -317,7 +339,7 @@ func (p *observabilityPipelineCheck) forgetRingPeer(ctx context.Context, ringURL
 		return err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := p.httpClientOrDefault().Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
+	resp, err := hc.Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
 	if err != nil {
 		return err
 	}

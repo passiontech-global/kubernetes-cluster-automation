@@ -57,14 +57,16 @@ const (
 	// defaultRenewDeadline mirrors controller-runtime's 10s default
 	// when -leader-elect-renew-deadline is unset (0).
 	defaultRenewDeadline = 10 * time.Second
-	// leaseRenewStaleAfter bounds how old a self-held Lease's
-	// RenewTime may be before the hold stops counting as
-	// verified. HolderIdentity alone is not proof of a LIVE hold:
-	// a replica whose renew WRITES fail keeps reading
-	// holder==self until LeaseDuration expiry while every standby
-	// waits out the full 180s. The deployment renews every
-	// RetryPeriod=5s, so 30s of RenewTime staleness is six missed
-	// renews — far past jitter, far inside the lease term.
+	// defaultRetryPeriod mirrors controller-runtime's 2s default
+	// when -leader-elect-retry-period is unset (0).
+	defaultRetryPeriod = 2 * time.Second
+	// leaseRenewStaleAfter is the floor for how old a self-held
+	// Lease's RenewTime may be before the hold stops counting as
+	// verified (scaled up to 3*retryPeriod via renewStaleAfter when
+	// -leader-elect-retry-period > 10s). HolderIdentity alone is not
+	// proof of a LIVE hold: a replica whose renew WRITES fail keeps
+	// reading holder==self until LeaseDuration expiry while every
+	// standby waits out the full 180s.
 	leaseRenewStaleAfter = 30 * time.Second
 )
 
@@ -92,6 +94,22 @@ type leaseLossWatchdog struct {
 	// proportionally (3/4 of RenewDeadline, preserving Nebula blip
 	// tolerance when configured with e.g. 120s).
 	renewDeadline time.Duration
+	// retryPeriod scales the RenewTime staleness bound via
+	// renewStaleAfter (max(30s, 3*retryPeriod)) so larger
+	// -leader-elect-retry-period settings cannot false-trip the
+	// stale-renew check.
+	retryPeriod time.Duration
+}
+
+// renewStaleAfter computes the RenewTime staleness threshold from
+// retryPeriod (normalizing <=0 to defaultRetryPeriod=2s), floored at
+// leaseRenewStaleAfter (30s) and scaled to 3*retryPeriod for larger
+// retry periods.
+func renewStaleAfter(retryPeriod time.Duration) time.Duration {
+	if retryPeriod <= 0 {
+		retryPeriod = defaultRetryPeriod
+	}
+	return max(leaseRenewStaleAfter, 3*retryPeriod)
 }
 
 // selfFenceDuration scales the inconclusive self-fence horizon to
@@ -217,7 +235,7 @@ func (w *leaseLossWatchdog) pollLease(ctx context.Context) leaseState {
 		// inconclusive so the self-fence clock bounds it
 		// instead of refreshing lastVerified on a dead hold.
 		if lease.Spec.RenewTime == nil ||
-			time.Since(lease.Spec.RenewTime.Time) > leaseRenewStaleAfter {
+			time.Since(lease.Spec.RenewTime.Time) > renewStaleAfter(w.retryPeriod) {
 			return leaseInconclusive
 		}
 		return leaseSelf

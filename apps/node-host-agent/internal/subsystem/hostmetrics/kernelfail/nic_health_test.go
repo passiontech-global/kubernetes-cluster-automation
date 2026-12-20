@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -494,4 +495,69 @@ func TestNICRingDropsSkipsMixedSourceAndMissingBaseline(t *testing.T) {
 	if f.r.deps.Store.Exists(latchdefs.LatchHostNetworkProblems) {
 		t.Fatal("mixed sysfs->ethtool ring drop baseline falsely latched HostNetworkProblems")
 	}
+}
+
+func TestNICEthtoolNegativeCacheAndCtxPropagation(t *testing.T) {
+	t.Run("missing binary negative-cached across 30s ticks", func(t *testing.T) {
+		f := kfixture(t)
+		nf := seedNICFixture(t, f)
+		nf.setCounters(t, 1, 0, 0)
+		var calls int
+		f.r.deps.RunHostCmd = func(ctx context.Context, argv ...string) (string, error) {
+			if len(argv) >= 1 && argv[0] == "ethtool" {
+				calls++
+				if _, ok := ctx.Deadline(); !ok {
+					t.Errorf("expected bounded ctx deadline in ethtool call")
+				}
+				return "", exec.ErrNotFound
+			}
+			return "", nil
+		}
+		f.r.updateNICHealthCtx(context.Background())
+		nf.now = nf.now.Add(30 * time.Second)
+		f.r.updateNICHealthCtx(context.Background())
+		nf.now = nf.now.Add(30 * time.Second)
+		f.r.updateNICHealthCtx(context.Background())
+		if calls != 1 {
+			t.Fatalf("expected 1 ethtool probe during negative-cache window, got %d", calls)
+		}
+		// After TTL expires, re-probe once.
+		nf.now = nf.now.Add(ethtoolNegCacheTTL)
+		f.r.updateNICHealthCtx(context.Background())
+		if calls != 2 {
+			t.Fatalf("expected re-probe after negative-cache TTL, got %d", calls)
+		}
+	})
+
+	t.Run("unsupported NIC negative-cached and respects parent ctx cancellation", func(t *testing.T) {
+		f := kfixture(t)
+		nf := seedNICFixture(t, f)
+		nf.setCounters(t, 1, 0, 0)
+		var calls int
+		var sawCanceled bool
+		f.r.deps.RunHostCmd = func(ctx context.Context, argv ...string) (string, error) {
+			if len(argv) >= 1 && argv[0] == "ethtool" {
+				calls++
+				if ctx.Err() != nil {
+					sawCanceled = true
+					return "", ctx.Err()
+				}
+				return "no stats available\n", fmt.Errorf("exit status 94")
+			}
+			return "", nil
+		}
+		cctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		f.r.updateNICHealthCtx(cctx)
+		if !sawCanceled {
+			t.Fatal("parent ctx cancellation did not propagate into ethtool call")
+		}
+		// Now run with live ctx returning unsupported -> cached for next tick.
+		f.r.updateNICHealthCtx(context.Background())
+		nf.now = nf.now.Add(30 * time.Second)
+		f.r.updateNICHealthCtx(context.Background())
+		if calls != 2 {
+			t.Fatalf("expected 2 total calls (1 canceled + 1 unsupported cached), got %d", calls)
+		}
+	})
 }

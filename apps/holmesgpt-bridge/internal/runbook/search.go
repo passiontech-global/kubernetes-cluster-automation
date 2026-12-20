@@ -5,7 +5,6 @@ package runbook
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"regexp"
 	"sort"
@@ -13,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"unicode"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
 const (
@@ -49,7 +50,41 @@ type TableRow struct {
 	Remediation  string
 }
 
-// ParseSections extracts ##..#### sections while ignoring headings inside ``` fences.
+func leadingFence(trimmed string) (byte, int) {
+	if len(trimmed) < 3 {
+		return 0, 0
+	}
+	ch := trimmed[0]
+	if ch != '`' && ch != '~' {
+		return 0, 0
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return 0, 0
+	}
+	return ch, n
+}
+
+func updateCodeFence(line string, inCode bool, fenceChar byte, fenceLen int) (bool, byte, int) {
+	trimmed := strings.TrimSpace(line)
+	ch, n := leadingFence(trimmed)
+	if n == 0 {
+		return inCode, fenceChar, fenceLen
+	}
+	if !inCode {
+		return true, ch, n
+	}
+	if ch == fenceChar && n >= fenceLen && strings.TrimSpace(trimmed[n:]) == "" {
+		return false, 0, 0
+	}
+	return inCode, fenceChar, fenceLen
+}
+
+// ParseSections extracts ##..#### sections while ignoring headings inside
+// backtick or tilde fenced code blocks (tracking fence char and length).
 func ParseSections(lines []string) []Section {
 	var sections []Section
 	type crumb struct {
@@ -60,6 +95,8 @@ func ParseSections(lines []string) []Section {
 	var curLvl, curStart int
 	var curTitle, curBreadcrumb string
 	var buf []string
+	var fenceChar byte
+	var fenceLen int
 	inCode := false
 
 	flush := func(endLine int) {
@@ -77,9 +114,7 @@ func ParseSections(lines []string) []Section {
 
 	for idx, line := range lines {
 		lineNo := idx + 1
-		if strings.HasPrefix(strings.TrimSpace(line), "```") {
-			inCode = !inCode
-		}
+		inCode, fenceChar, fenceLen = updateCodeFence(line, inCode, fenceChar, fenceLen)
 		if !inCode {
 			if m := headingRE.FindStringSubmatch(line); m != nil {
 				flush(lineNo - 1)
@@ -175,12 +210,15 @@ func ParseAlertTables(lines []string) []TableRow {
 	var rows []TableRow
 	currentSec := ""
 	inSection4 := false
+	var fenceChar byte
+	var fenceLen int
 	inCode := false
 
 	for idx, line := range lines {
 		lineNo := idx + 1
-		if strings.HasPrefix(strings.TrimSpace(line), "```") {
-			inCode = !inCode
+		nextInCode, nextChar, nextLen := updateCodeFence(line, inCode, fenceChar, fenceLen)
+		if nextInCode != inCode {
+			inCode, fenceChar, fenceLen = nextInCode, nextChar, nextLen
 			continue
 		}
 		if inCode {
@@ -269,7 +307,11 @@ func readRunbookBounded(runbookPath string) ([]byte, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("runbook path %q is not a regular file", runbookPath)
 	}
-	return io.ReadAll(io.LimitReader(f, MaxRunbookBytes))
+	raw, err := httpx.ReadAllBounded(f, MaxRunbookBytes)
+	if err != nil {
+		return nil, fmt.Errorf("read runbook %q: %w", runbookPath, err)
+	}
+	return raw, nil
 }
 
 // LookupAlert finds Section 4 alert table entries and related sections for alertName.

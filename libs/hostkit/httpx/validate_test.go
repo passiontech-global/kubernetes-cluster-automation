@@ -39,6 +39,8 @@ func TestIsPrivateOrLinkLocalIP(t *testing.T) {
 		{"192.0.0.1", true},
 		{"198.18.0.1", true},
 		{"198.19.255.254", true},
+		{"240.0.0.1", true},
+		{"250.1.2.3", true},
 		{"255.255.255.255", true},
 		{"::", true},
 		{"::127.0.0.1", true},
@@ -46,6 +48,13 @@ func TestIsPrivateOrLinkLocalIP(t *testing.T) {
 		{"::169.254.169.254", true},
 		{"::100.64.0.1", true},
 		{"::ffff:100.64.0.1", true},
+		{"2002:7f00:0001::1", true},
+		{"2002:a9fe:a9fe::", true},
+		{"2002:0a00:0001::", true},
+		{"2002:0101:0101::1", false},
+		{"2001:0000:4136:e378:8000:63bf:80ff:fffe", true},  // Teredo -> ~80ff:fffe = 127.0.0.1
+		{"2001:0000:4136:e378:8000:63bf:5601:5601", true},  // Teredo -> ~5601:5601 = 169.254.169.254
+		{"2001:0000:4136:e378:8000:63bf:fefe:fefe", false}, // Teredo -> ~fefe:fefe = 1.1.1.1
 		{"64:ff9b::127.0.0.1", true},
 		{"64:ff9b::169.254.169.254", true},
 		{"64:ff9b:1::10.0.0.1", true},
@@ -99,6 +108,9 @@ func TestValidateHTTPURL(t *testing.T) {
 		"http://255.255.255.255/api",
 		"http://[::127.0.0.1]/api",
 		"http://[64:ff9b::169.254.169.254]/latest/meta-data",
+		"http://240.0.0.1/api",
+		"http://[2002:a9fe:a9fe::]/latest/meta-data",
+		"http://[2001:0000:4136:e378:8000:63bf:5601:5601]/latest/meta-data",
 	} {
 		if _, err := ValidateHTTPURL(bad, WithRejectPrivateIPs()); err == nil {
 			t.Fatalf("expected WithRejectPrivateIPs to reject %q", bad)

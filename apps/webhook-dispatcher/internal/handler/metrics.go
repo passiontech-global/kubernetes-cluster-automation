@@ -52,10 +52,20 @@ var deliveriesDeduplicatedTotal = prometheus.NewCounter(prometheus.CounterOpts{
 	Help: "Authenticated GitHub webhook deliveries suppressed as duplicates by X-GitHub-Delivery.",
 })
 
+var fanoutRetriesTotal = prometheus.NewCounter(prometheus.CounterOpts{
+	Name: "webhook_dispatcher_fanout_retries_total",
+	Help: "Transient retries attempted when dispatching Concourse resource check webhooks.",
+})
+
+var preAuthRefusalsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Name: "webhook_dispatcher_preauth_refusals_total",
+	Help: "Pre-authentication admission refusals by reason (preauth_sem|preauth_bytes|preauth_ip|preauth_ip_bytes).",
+}, []string{"reason"})
+
 // RegisterMetrics registers the delivery/fan-out metrics on reg —
 // main builds one dedicated registry for the internal listener and
 // hands it to each package's RegisterMetrics. Panics on duplicate
 // registration; called exactly once at boot.
 func RegisterMetrics(reg *prometheus.Registry) {
-	reg.MustRegister(deliveriesTotal, deliveriesDeduplicatedTotal, fanoutTotal, fanoutDuration)
+	reg.MustRegister(deliveriesTotal, deliveriesDeduplicatedTotal, fanoutTotal, fanoutDuration, fanoutRetriesTotal, preAuthRefusalsTotal)
 }

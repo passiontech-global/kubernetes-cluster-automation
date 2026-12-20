@@ -349,4 +349,52 @@ func TestSpotIMDSPollerPresenceGateAndNotice(t *testing.T) {
 			t.Fatalf("CheckRedirect err = %v want ErrUseLastResponse", err)
 		}
 	})
+
+	t.Run("asrock_ec246d4u_does_not_match_aws_and_uuid_ec2_does", func(t *testing.T) {
+		bareMetal := t.TempDir()
+		_ = os.WriteFile(filepath.Join(bareMetal, "sys_vendor"), []byte("ASRock\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(bareMetal, "product_name"), []byte("EC246D4U\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(bareMetal, "board_vendor"), []byte("ASRockRack\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(bareMetal, "product_uuid"), []byte("03000200-0400-0500-0006-000700080009\n"), 0o644)
+		if got := detectCloudVendorFromDMI(bareMetal); got != "" {
+			t.Fatalf("ASRock EC246D4U falsely matched %q, want empty", got)
+		}
+
+		awsUUID := t.TempDir()
+		_ = os.WriteFile(filepath.Join(awsUUID, "product_uuid"), []byte("EC212345-6789-ABCD-EF01-23456789ABCD\n"), 0o644)
+		if got := detectCloudVendorFromDMI(awsUUID); got != "aws" {
+			t.Fatalf("EC2 product_uuid matched %q, want aws", got)
+		}
+	})
+
+	t.Run("azure_scheduled_events_filters_to_local_vm_resource", func(t *testing.T) {
+		e := fixture(t)
+		e.r.cfg.SpotIMDSEnabled = true
+		e.r.cfg.SpotIMDSProvider = "azure"
+		var eventsJSON atomic.Value
+		eventsJSON.Store(`{"Events":[{"EventType":"Preempt","NotBefore":"2026-12-20T12:00:00Z","Resources":["peer-vm-other"]}]}`)
+		e.r.cfg.spotIMDSFetchFn = func(_ context.Context, req *http.Request) (int, []byte, error) {
+			switch {
+			case strings.Contains(req.URL.Path, "/metadata/instance/compute/name"):
+				return http.StatusOK, []byte("local-vm-1\n"), nil
+			case strings.Contains(req.URL.Path, "/metadata/scheduledevents"):
+				return http.StatusOK, []byte(eventsJSON.Load().(string)), nil
+			default:
+				return http.StatusNotFound, nil, nil
+			}
+		}
+
+		// Peer VM event must NOT mark local node as Spot-preempting.
+		e.cycle()
+		if e.r.spotImminent {
+			t.Fatal("peer VM Azure Scheduled Event falsely marked local node imminent")
+		}
+
+		// Local VM event MUST trigger SpotTerminationPending.
+		eventsJSON.Store(`{"Events":[{"EventType":"Preempt","NotBefore":"2026-12-20T12:00:00Z","Resources":["peer-vm-other","local-vm-1"]}]}`)
+		e.cycle()
+		if !e.r.spotImminent {
+			t.Fatal("local VM Azure Scheduled Event did not mark local node imminent")
+		}
+	})
 }

@@ -336,7 +336,8 @@ func (b *Bridge) prepareSelfHealJob(w http.ResponseWriter, raw []byte) (Job, []s
 	}
 	if err := validateSelfHealPayload(sh); err != nil {
 		b.incWebhook("selfheal", "invalid")
-		writeJSONStatus(w, http.StatusBadRequest, fmt.Sprintf(`{"error":%q}`+"\n", err.Error()))
+		errBody, _ := json.Marshal(map[string]string{"error": err.Error()})
+		writeJSONStatus(w, http.StatusBadRequest, string(errBody)+"\n")
 		return Job{}, nil, nil, time.Time{}, nil, false
 	}
 	// Clamp and redact optional forensic snippets immediately upon ingest so
@@ -405,6 +406,7 @@ func (b *Bridge) sendSelfHealCriticalAlertItem(item fastPathItem) {
 	b.fastPathMu.Lock()
 	if len(b.fastPathQueue) >= defaultFastPathQueueSize {
 		b.fastPathMu.Unlock()
+		b.fastPathDroppedTotal.Add(1)
 		if b.cfg.DedupTTL > 0 && item.dedupKey != "" && !item.reservedAt.IsZero() {
 			b.fastPathDedup.rollback([]string{item.dedupKey}, item.reservedAt)
 		}
@@ -649,7 +651,11 @@ func runWithHandlerWrapper(ctx context.Context, cfg Config, wrapWebhook func(htt
 			log.Error("invalid METRICS_PORT", "metrics_port", mp)
 			return fmt.Errorf("holmesgpt-bridge invalid METRICS_PORT %q", mp)
 		}
-		mAddr := net.JoinHostPort(cfg.Host, mp)
+		mHost := cfg.Host
+		if mh := strings.TrimSpace(cfg.MetricsHost); mh != "" {
+			mHost = mh
+		}
+		mAddr := net.JoinHostPort(mHost, mp)
 		metricsSrv, err = httpx.New(mAddr, b.MetricsMux(), serverOpts)
 		if err != nil {
 			_ = srv.Close()

@@ -99,7 +99,7 @@ func (r *Runner) endKmsgBatchCtx(ctx context.Context, st *kernelScanState) {
 		r.hungTasks.kmsgRecorded = true
 		if !r.hungTasks.escalated {
 			r.hungTasks.escalated = true
-			r.captureAndEscalateHungTasks(context.Background(), b.hungTaskLine)
+			r.captureAndEscalateHungTasks(ctx, b.hungTaskLine)
 		}
 	}
 }

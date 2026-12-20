@@ -18,6 +18,7 @@ const (
 type Config struct {
 	Host                         string
 	Port                         int
+	MetricsHost                  string
 	MetricsPort                  string
 	WebhookAuthToken             string
 	SelfHealWebhookAuthToken     string
@@ -49,6 +50,7 @@ type Config struct {
 func ConfigFromEnv() Config {
 	host := envx.String("HOST", "0.0.0.0")
 	port := envx.Int("PORT", 8080)
+	metricsHost := strings.TrimSpace(envx.String("METRICS_HOST", ""))
 	metricsPort := strings.TrimSpace(envx.String("METRICS_PORT", ""))
 	webhookAuthToken := strings.TrimSpace(envx.String("WEBHOOK_AUTH_TOKEN", ""))
 	selfHealWebhookAuthToken := strings.TrimSpace(envx.String("SELFHEAL_WEBHOOK_AUTH_TOKEN", ""))
@@ -107,6 +109,7 @@ func ConfigFromEnv() Config {
 	return Config{
 		Host:                         host,
 		Port:                         port,
+		MetricsHost:                  metricsHost,
 		MetricsPort:                  metricsPort,
 		WebhookAuthToken:             webhookAuthToken,
 		SelfHealWebhookAuthToken:     selfHealWebhookAuthToken,

@@ -8,4 +8,7 @@ const (
 	EnvHubsyncCanarySoak = "NODE_HOST_AGENT_HUBSYNC_CANARY_SOAK"
 	// EnvHubsyncRollbackEnabled gates remote .prev binary backup and systemd self-rollback guard (default true).
 	EnvHubsyncRollbackEnabled = "NODE_HOST_AGENT_HUBSYNC_ROLLBACK_ENABLED"
+	// EnvHubsyncBuildEpoch overrides the monotonic release/build epoch (Unix seconds, Unix nanos, or RFC3339)
+	// used by the rollout circuit breaker when reproducible builds zero binary mtimes.
+	EnvHubsyncBuildEpoch = "NODE_HOST_AGENT_HUBSYNC_BUILD_EPOCH"
 )

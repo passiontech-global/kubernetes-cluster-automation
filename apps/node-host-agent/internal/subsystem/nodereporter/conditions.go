@@ -435,6 +435,9 @@ func (r *Reporter) syncConditions(ctx context.Context) error {
 			}
 		}
 		toSync = append(toSync, buildNodeHealthDigest(all, now))
+	} else if _, hasDigest := live[condNodeHealthDigest]; hasDigest {
+		// Clean orphaned NodeHealthDigest when switching sparse -> full.
+		evictTypes = append(evictTypes, condNodeHealthDigest)
 	}
 
 	// Zero-churn gate + Tier 0 delta heartbeat:

@@ -722,10 +722,10 @@ func TestOffConfirmCountTwoCatchesTransientOffAndFailsClosed(t *testing.T) {
 		}
 	})
 
-	t.Run("2nd read 429 API error fails closed", func(t *testing.T) {
+	t.Run("2nd read persistent 429 API error fails closed", func(t *testing.T) {
 		sess := &orderedConfirmSession{
-			statusStates: []PowerState{PowerOff, PowerOff},
-			statusErrs:   []error{nil, errors.New("HTTP 429 Too Many Requests")},
+			statusStates: []PowerState{PowerOff, PowerOff, PowerOff},
+			statusErrs:   []error{nil, errors.New("HTTP 429 Too Many Requests"), errors.New("HTTP 429 Too Many Requests")},
 		}
 		var out, errBuf bytes.Buffer
 		code := runWithHooks(t.Context(), testSpec(sess), []string{
@@ -733,7 +733,7 @@ func TestOffConfirmCountTwoCatchesTransientOffAndFailsClosed(t *testing.T) {
 			"--power-wait=0", "--off-confirm-count=2",
 		}, "v1.0.0", nil, &out, &errBuf, func(context.Context, time.Duration) error { return nil }, time.Second)
 		if code != ExitError || !strings.Contains(errBuf.String(), "HTTP 429") {
-			t.Fatalf("expected ExitError on 429 confirm read, got code=%d err=%q", code, errBuf.String())
+			t.Fatalf("expected ExitError on persistent 429 confirm read, got code=%d err=%q", code, errBuf.String())
 		}
 	})
 
