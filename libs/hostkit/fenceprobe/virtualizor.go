@@ -7,12 +7,14 @@ import (
 	"cmp"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,12 +23,45 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
+const maxCAFileBytes int64 = 4 << 20
+
+// ValidateCAFile reads a PEM CA bundle from caFile (bounded, regular file) and
+// returns a cert pool containing the parsed root certificates.
+func ValidateCAFile(caFile string) (*x509.CertPool, error) {
+	path := strings.TrimSpace(caFile)
+	if path == "" {
+		return nil, errors.New("fenceprobe: ca_file path is empty")
+	}
+	f, err := os.Open(path) //nolint:gosec // Operator-configured CA bundle path
+	if err != nil {
+		return nil, fmt.Errorf("fenceprobe: open ca_file %q: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("fenceprobe: stat ca_file %q: %w", path, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("fenceprobe: ca_file %q is not a regular file", path)
+	}
+	pemBytes, err := httpx.ReadAllBounded(f, maxCAFileBytes)
+	if err != nil {
+		return nil, fmt.Errorf("fenceprobe: read ca_file %q: %w", path, err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return nil, fmt.Errorf("fenceprobe: ca_file %q contains no valid PEM certificates", path)
+	}
+	return pool, nil
+}
+
 // VirtualizorConfig configures a read-only VirtualizorClient.
 type VirtualizorConfig struct {
 	APIURL        string
 	APIKey        string
 	APIPass       string
 	Insecure      string
+	CAFile        string
 	Timeout       time.Duration
 	HTTPClient    *http.Client
 	WarningWriter io.Writer
@@ -58,26 +93,54 @@ func NewVirtualizorClient(cfg VirtualizorConfig) (*VirtualizorClient, error) {
 	if err != nil {
 		return nil, err
 	}
-	insecure, err := ParseInsecureFlag(cfg.Insecure)
-	if err != nil {
-		return nil, err
+	caFile := strings.TrimSpace(cfg.CAFile)
+	insecureRaw := strings.TrimSpace(cfg.Insecure)
+	var rootCAs *x509.CertPool
+	var insecure bool
+	if caFile != "" {
+		rootCAs, err = ValidateCAFile(caFile)
+		if err != nil {
+			return nil, err
+		}
+		if insecureRaw == "" {
+			// When a CA bundle is explicitly supplied without --insecure, verify TLS by default.
+			insecure = false
+		} else {
+			insecure, err = ParseInsecureFlag(insecureRaw)
+			if err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		insecure, err = ParseInsecureFlag(insecureRaw)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if cfg.HTTPClient == nil && insecure {
+		msg := "fence_virtualizor: DEPRECATION: TLS certificate verification is disabled (migrate to --ca-file=<path> or pass explicit --insecure=true; default will flip to verify in a future release)"
+		if caFile != "" {
+			msg = "fence_virtualizor: warning: TLS certificate verification is disabled because --insecure=true overrides --ca-file"
+		}
 		if cfg.WarningWriter != nil {
-			_, _ = fmt.Fprintln(cfg.WarningWriter, "fence_virtualizor: warning: TLS certificate verification is disabled (pass --insecure=false to verify certificates)")
+			_, _ = fmt.Fprintln(cfg.WarningWriter, msg)
 		} else if cfg.Logger != nil {
-			cfg.Logger.Warn("TLS certificate verification is disabled (pass --insecure=false to verify certificates)")
+			cfg.Logger.Warn(strings.TrimPrefix(msg, "fence_virtualizor: "))
 		} else {
-			slog.Default().With("logger", "fence_virtualizor").Warn("TLS certificate verification is disabled (pass --insecure=false to verify certificates)")
+			slog.Default().With("logger", "fence_virtualizor").Warn(strings.TrimPrefix(msg, "fence_virtualizor: "))
 		}
 	}
 
 	var client *http.Client
 	if cfg.HTTPClient == nil {
-		tr := httpx.PooledTransport(4, &tls.Config{
-			InsecureSkipVerify: insecure, //nolint:gosec // Default true kept for backward compatibility with self-signed Virtualizor panels
+		tlsCfg := &tls.Config{
+			InsecureSkipVerify: insecure, //nolint:gosec // Default true kept temporarily for 2-step migration; --ca-file verifies by default
 			MinVersion:         tls.VersionTLS12,
-		})
+		}
+		if !insecure && rootCAs != nil {
+			tlsCfg.RootCAs = rootCAs
+		}
+		tr := httpx.PooledTransport(4, tlsCfg)
 		client = &http.Client{
 			Timeout:       timeout,
 			Transport:     tr,

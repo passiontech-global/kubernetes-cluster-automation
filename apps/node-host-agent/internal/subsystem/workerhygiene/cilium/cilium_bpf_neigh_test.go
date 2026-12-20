@@ -44,8 +44,8 @@ func TestParseAndDiffCiliumBPFNeighList(t *testing.T) {
 	if !ok {
 		t.Fatal("expected ok=true for valid cilium-dbg bpf neigh list output")
 	}
-	if len(entries) != 3 {
-		t.Fatalf("parsed %d entries, want 3 (loopback/zero-MAC skipped): %+v", len(entries), entries)
+	if len(entries) != 2 {
+		t.Fatalf("parsed %d entries, want 2 (loopback/zero-MAC/link-local skipped): %+v", len(entries), entries)
 	}
 
 	ifaceByIdx := map[int]string{
@@ -234,4 +234,85 @@ func TestCiliumBPFNeighObserveAt2AndDeleteAt3WithGates(t *testing.T) {
 			t.Fatalf("dryrun_delete = %v, want 1", got)
 		}
 	})
+}
+
+func TestCiliumBPFNeighExcludesDualNICLinkLocalAndConflictingMultiNIC(t *testing.T) {
+	e := fixture(t)
+	e.MkCiliumTask(t, 9803)
+
+	// Dual-NIC host where fe80::1 is NUD_REACHABLE with distinct MACs on eth0
+	// and eth1, and 10.0.0.99 has conflicting reachable MACs across two NICs.
+	ifaceByIdx := map[int]string{1: "lo", 2: "eth0", 3: "eth1"}
+	kernelNeighs := []netlink.Neigh{
+		{
+			LinkIndex:    2,
+			IP:           net.ParseIP("fe80::1"),
+			HardwareAddr: macMust("aa:bb:cc:dd:ee:02"),
+			State:        netlink.NUD_REACHABLE,
+		},
+		{
+			LinkIndex:    3,
+			IP:           net.ParseIP("fe80::1"),
+			HardwareAddr: macMust("11:22:33:44:55:02"),
+			State:        netlink.NUD_REACHABLE,
+		},
+		{
+			LinkIndex:    2,
+			IP:           net.ParseIP("10.0.0.99"),
+			HardwareAddr: macMust("aa:bb:cc:dd:ee:99"),
+			State:        netlink.NUD_REACHABLE,
+		},
+		{
+			LinkIndex:    3,
+			IP:           net.ParseIP("10.0.0.99"),
+			HardwareAddr: macMust("11:22:33:44:55:99"),
+			State:        netlink.NUD_REACHABLE,
+		},
+	}
+
+	const dualNICBPFOut = `IP ADDRESS          MAC ADDRESS         INTERFACE
+fe80::1%eth0        aa:bb:cc:dd:ee:02   (0)
+fe80::1             11:22:33:44:55:02   (0)
+10.0.0.99           aa:bb:cc:dd:ee:99   (0)
+`
+	entries, ok := cilium.ParseCiliumBPFNeighList(dualNICBPFOut)
+	if !ok {
+		t.Fatal("expected ok=true for dual-NIC BPF neigh output")
+	}
+	for _, ent := range entries {
+		if ent.IP.IsLinkLocalUnicast() || ent.IP.IsLinkLocalMulticast() {
+			t.Fatalf("link-local entry leaked through ParseCiliumBPFNeighList: %+v", ent)
+		}
+	}
+	kmacs := cilium.KernelReachableMACs(kernelNeighs, ifaceByIdx)
+	if _, hasFE80 := kmacs[netip.MustParseAddr("fe80::1")]; hasFE80 {
+		t.Fatal("link-local fe80::1 must be excluded from KernelReachableMACs")
+	}
+	if _, hasAmbig := kmacs[netip.MustParseAddr("10.0.0.99")]; hasAmbig {
+		t.Fatal("conflicting multi-NIC 10.0.0.99 must be excluded from KernelReachableMACs")
+	}
+
+	e.H.Cfg.Seams.Host.HostNeighListFn = func(int) ([]netlink.Neigh, map[int]string, error) {
+		return kernelNeighs, ifaceByIdx, nil
+	}
+	e.H.Cfg.Seams.Ctr.ExecOut = func(context.Context, ...string) (string, error) {
+		return dualNICBPFOut, nil
+	}
+	var deletes [][]string
+	e.H.Cfg.Seams.Ctr.Exec = func(_ context.Context, argv ...string) error {
+		deletes = append(deletes, argv)
+		return nil
+	}
+
+	chk := wdepstest.Check[*cilium.CiliumBPFNeighCheck](e.H, wdeps.CheckCiliumBPFNeigh)
+	cycle := &wdeps.CycleEnv{WorkerActive: true, APIOK: true}
+	for range 4 {
+		chk.Run(t.Context(), cycle)
+	}
+	if len(deletes) != 0 {
+		t.Fatalf("dual-NIC link-local / ambiguous entries triggered false deletes: %v", deletes)
+	}
+	if got := testutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckCiliumBPFNeigh, "detect")); got != 0 {
+		t.Fatalf("detect = %v, want 0 for dual-NIC link-local/ambiguous entries", got)
+	}
 }

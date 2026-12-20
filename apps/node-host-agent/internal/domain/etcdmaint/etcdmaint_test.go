@@ -30,6 +30,7 @@ type fakeEtcd struct {
 	healthy    bool
 
 	failCompact       bool
+	failAlarmList     bool
 	failOnlineDefrag  bool // only the --command-timeout=120s call
 	failOfflineDefrag bool // only the --command-timeout=180s call
 	failDisarm        bool
@@ -84,6 +85,9 @@ func (f *fakeEtcd) run(_ context.Context, name string,
 		}
 		return nil, nil
 	case strings.Contains(joined, "alarm list"):
+		if f.failAlarmList {
+			return nil, errors.New("fake: alarm list failed")
+		}
 		return []byte(f.alarms), nil
 	case strings.Contains(joined, "compact"):
 		if f.failCompact {
@@ -875,4 +879,64 @@ func TestParseEtcdctlJSONHelpersAndFormatMemberID(t *testing.T) {
 	if got := FormatMemberID(8845123669947417847); got != "7ac0311d459d84f7" {
 		t.Fatalf("FormatMemberID = %q", got)
 	}
+}
+
+func TestRunAbortsOnCorruptAlarmUnlessAllowCorrupt(t *testing.T) {
+	t.Run("corrupt_alarm_aborts_before_any_mutation", func(t *testing.T) {
+		f := &fakeEtcd{
+			alarms: "memberID:12345 alarm:CORRUPT\n",
+			statusJSON: []string{
+				statusJSON(100, 5000, 1000),
+			},
+		}
+		cfg := testRig(f, nil, "")
+		var out strings.Builder
+		err := Run(context.Background(), cfg, &out)
+		if err == nil || !strings.Contains(err.Error(), "CORRUPT") {
+			t.Fatalf("Run err = %v, want CORRUPT abort", err)
+		}
+		for _, forbidden := range []string{"compact", "defrag", "alarm disarm", "put " + canaryKey} {
+			if idx := callIndex(f.calls, forbidden); idx >= 0 {
+				t.Fatalf("mutating call %q ran despite CORRUPT alarm: %v", forbidden, f.calls)
+			}
+		}
+	})
+
+	t.Run("alarm_list_error_fails_closed", func(t *testing.T) {
+		f := &fakeEtcd{
+			failAlarmList: true,
+			statusJSON: []string{
+				statusJSON(100, 5000, 1000),
+			},
+		}
+		cfg := testRig(f, nil, "")
+		var out strings.Builder
+		err := Run(context.Background(), cfg, &out)
+		if err == nil || !strings.Contains(err.Error(), "alarm list failed") {
+			t.Fatalf("Run err = %v, want fail-closed alarm list error", err)
+		}
+		if idx := callIndex(f.calls, "compact"); idx >= 0 {
+			t.Fatalf("compact ran when alarm list failed: %v", f.calls)
+		}
+	})
+
+	t.Run("allow_corrupt_override_proceeds", func(t *testing.T) {
+		f := &fakeEtcd{
+			alarms: "memberID:12345 alarm:CORRUPT\n",
+			statusJSON: []string{
+				statusJSON(100, 5000, 1000),
+				statusJSON(100, 1500, 1000),
+				statusJSON(100, 1500, 1000),
+			},
+		}
+		cfg := testRig(f, nil, "")
+		cfg.AllowCorrupt = true
+		var out strings.Builder
+		if err := Run(context.Background(), cfg, &out); err != nil {
+			t.Fatalf("Run with AllowCorrupt=true failed: %v\n%s", err, out.String())
+		}
+		if idx := callIndex(f.calls, "alarm disarm"); idx < 0 {
+			t.Fatalf("expected alarm disarm with AllowCorrupt=true: %v", f.calls)
+		}
+	})
 }

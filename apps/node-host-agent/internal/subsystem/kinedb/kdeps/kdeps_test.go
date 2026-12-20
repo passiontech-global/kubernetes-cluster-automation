@@ -1036,3 +1036,55 @@ func TestEnvFileStatKeyCacheHitAndInvalidation(t *testing.T) {
 		t.Fatal("expected Creds ok=false after .env removal")
 	}
 }
+
+func TestReapOrphanedMaintSessionsSparesIdlePooledSessions(t *testing.T) {
+	var seenSQL string
+	d, _, _ := fixture(t, nil)
+	d.Cfg.Run = func(_ context.Context, _, _ []string, stdin string) (string, error) {
+		seenSQL = stdin
+		return "t\n", nil
+	}
+	n, err := d.ReapOrphanedMaintSessions(context.Background(), "pg", "postgres", "secret", AppNameMaint, AppNameProbe)
+	if err != nil || n != 1 {
+		t.Fatalf("ReapOrphanedMaintSessions = (%d, %v), want (1, nil)", n, err)
+	}
+	if !strings.Contains(seenSQL, "state <> 'idle'") {
+		t.Fatalf("ReapOrphanedMaintSessions SQL must exclude idle pooled connections:\n%s", seenSQL)
+	}
+	if !strings.Contains(seenSQL, "state_change < now() - interval '1 minute'") {
+		t.Fatalf("ReapOrphanedMaintSessions SQL must gate on state_change, not backend_start:\n%s", seenSQL)
+	}
+	if strings.Contains(seenSQL, "backend_start") {
+		t.Fatalf("ReapOrphanedMaintSessions SQL must not use backend_start:\n%s", seenSQL)
+	}
+}
+
+func TestHoldAdvisoryLockWallClockBoundedOnSlowLockPoll(t *testing.T) {
+	d, _, _ := fixture(t, nil)
+	d.Cfg.CmdTimeout = 30 * time.Second
+	d.Cfg.Run = func(ctx context.Context, _, _ []string, stdin string) (string, error) {
+		switch {
+		case strings.Contains(stdin, "pg_try_advisory_lock"):
+			// Hold session stays alive until cancelled.
+			<-ctx.Done()
+			return "", ctx.Err()
+		case strings.Contains(stdin, "FROM pg_locks"):
+			// Simulate stalled Postgres query that blocks until pollCtx expires.
+			<-ctx.Done()
+			return "", ctx.Err()
+		default:
+			// terminateHold best-effort cleanup.
+			return "", nil
+		}
+	}
+
+	start := time.Now()
+	rel, held, err := d.HoldAdvisoryLock(context.Background(), "pg", "postgres", "secret", AppNameMaint, 150*time.Millisecond)
+	elapsed := time.Since(start)
+	if rel != nil || held || err != nil {
+		t.Fatalf("HoldAdvisoryLock = (%v, %v, %v), want (nil, false, nil)", rel != nil, held, err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("HoldAdvisoryLock took %v for 150ms holdTimeout — poll loop not wall-clock bounded", elapsed)
+	}
+}

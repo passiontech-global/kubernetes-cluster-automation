@@ -235,6 +235,16 @@ func (p *Policy) PartitionFrozen() (bool, string) {
 	return false, ""
 }
 
+// CurrentPartitionFrozen returns the last computed frozen state of p's
+// partition guard without recomputing TTL expiries or invoking hooks.
+// Safe to call from inside a PartitionGuardHook without re-entrant deadlocks.
+func (p *Policy) CurrentPartitionFrozen() (bool, string) {
+	if g := p.partition.Load(); g != nil {
+		return g.CurrentFrozen()
+	}
+	return false, ""
+}
+
 // SetTargetCircuitOpenHook registers fn to run once per open transition on p.
 func (p *Policy) SetTargetCircuitOpenHook(fn func(module, target, reason string)) {
 	p.breakerMu.Lock()

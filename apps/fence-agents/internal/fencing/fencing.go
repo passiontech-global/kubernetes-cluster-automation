@@ -55,12 +55,13 @@ type ParamSpec struct {
 
 // AgentSpec describes a concrete fence agent provider.
 type AgentSpec struct {
-	Name      string
-	ShortDesc string
-	LongDesc  string
-	VendorURL string
-	Params    []ParamSpec
-	Connect   func(ctx context.Context, opts map[string]string) (Session, error)
+	Name            string
+	ShortDesc       string
+	LongDesc        string
+	VendorURL       string
+	Params          []ParamSpec
+	Connect         func(ctx context.Context, opts map[string]string) (Session, error)
+	ValidateOptions func(opts map[string]string) error
 }
 
 // Session is an authenticated provider connection.
@@ -195,10 +196,36 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 			vals[p.LongOpt] = p.Default
 		}
 	}
+	allowedKeys := map[string]bool{
+		"action":            true,
+		"plug":              true,
+		"username":          true,
+		"password":          true,
+		"shell-timeout":     true,
+		"power-wait":        true,
+		"power-timeout":     true,
+		"delay":             true,
+		"off-confirm-count": true,
+		"reboot-off-dwell":  true,
+		"verbose":           true,
+		"quiet":             true,
+		"insecure":          true,
+	}
+	for _, p := range spec.Params {
+		if p.LongOpt != "" {
+			allowedKeys[NormalizeKey(p.LongOpt)] = true
+		}
+		if p.Name != "" {
+			allowedKeys[NormalizeKey(p.Name)] = true
+		}
+	}
 	// Parse CLI arguments first so metadata/help/version queries never block
 	// reading an open stdin pipe, while still keeping CLI > stdin > defaults
-	// precedence.
+	// precedence. Unknown CLI flags fail closed to catch typos like
+	// --power-timout or --off-comfirm-count; stdin stays permissive for
+	// ClusterLabs/Pacemaker compatibility.
 	cliVals := map[string]string{}
+	explicitCLI := map[string]bool{}
 	var showHelp, showVersion bool
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -211,9 +238,11 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 			continue
 		case "-v", "--verbose":
 			cliVals["verbose"] = "true"
+			explicitCLI["verbose"] = true
 			continue
 		case "-q", "--quiet":
 			cliVals["quiet"] = "true"
+			explicitCLI["quiet"] = true
 			continue
 		case "--":
 			continue
@@ -221,9 +250,17 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 		if strings.HasPrefix(a, "--") {
 			raw := a[2:]
 			if k, v, ok := strings.Cut(raw, "="); ok {
-				cliVals[NormalizeKey(k)] = v
+				key := NormalizeKey(k)
+				if !allowedKeys[key] {
+					return Options{}, fmt.Errorf("unknown option --%s", k)
+				}
+				cliVals[key] = v
+				explicitCLI[key] = true
 			} else {
 				key := NormalizeKey(raw)
+				if !allowedKeys[key] {
+					return Options{}, fmt.Errorf("unknown option %s", a)
+				}
 				if key == "insecure" {
 					if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 						i++
@@ -231,6 +268,7 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 					} else {
 						cliVals[key] = "true"
 					}
+					explicitCLI[key] = true
 					continue
 				}
 				if i+1 >= len(args) {
@@ -238,27 +276,37 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 				}
 				i++
 				cliVals[key] = args[i]
+				explicitCLI[key] = true
 			}
 			continue
 		}
 		if strings.HasPrefix(a, "-") && len(a) == 2 {
 			key := NormalizeKey(a[1:])
+			if !allowedKeys[key] {
+				return Options{}, fmt.Errorf("unknown option %s", a)
+			}
 			if i+1 >= len(args) {
 				return Options{}, fmt.Errorf("missing value for %s", a)
 			}
 			i++
 			cliVals[key] = args[i]
+			explicitCLI[key] = true
 			continue
 		}
 		if strings.HasPrefix(a, "-") && len(a) > 2 {
 			// Handle -oVALUE and -o=VALUE short forms.
 			key := NormalizeKey(a[1:2])
+			if !allowedKeys[key] {
+				return Options{}, fmt.Errorf("unknown option %s", a)
+			}
 			cliVals[key] = strings.TrimPrefix(a[2:], "=")
+			explicitCLI[key] = true
 			continue
 		}
 		return Options{}, fmt.Errorf("unexpected positional argument %q", a)
 	}
 
+	explicitStdin := map[string]bool{}
 	cliAction := strings.ToLower(strings.TrimSpace(cliVals["action"]))
 	if stdin != nil && !showHelp && !showVersion && cliAction != "metadata" {
 		stdinVals, err := ParseStdin(stdin)
@@ -267,10 +315,17 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 		}
 		for k, v := range stdinVals {
 			vals[k] = v
+			explicitStdin[k] = true
 		}
 	}
 	for k, v := range cliVals {
 		vals[k] = v
+	}
+	// When --ca-file is supplied without an explicit --insecure option (CLI or
+	// stdin), clear the deprecated default "true" so fenceprobe verifies TLS
+	// against the provided CA bundle.
+	if strings.TrimSpace(vals["ca-file"]) != "" && !explicitCLI["insecure"] && !explicitStdin["insecure"] {
+		vals["insecure"] = ""
 	}
 
 	parseSec := func(key string, def int) (time.Duration, error) {
@@ -514,6 +569,12 @@ func runWithHooks(
 		return ExitOK
 	}
 	if opts.Action == "validate-all" {
+		if spec.ValidateOptions != nil {
+			if err := spec.ValidateOptions(opts.Values); err != nil {
+				_, _ = fmt.Fprintf(stderr, "%s: %v\n", spec.Name, err)
+				return ExitError
+			}
+		}
 		return ExitOK
 	}
 

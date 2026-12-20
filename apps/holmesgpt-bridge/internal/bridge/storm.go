@@ -515,6 +515,7 @@ func (b *Bridge) synthesizeStormJob(alerts []stormAlert, trigger string) Job {
 		Severity:        highestStormSeverity(ranked),
 		FallbackSummary: digest,
 		StormDigest:     digest,
+		StormTrigger:    trigger,
 		Priority:        prio,
 		DedupKeys:       keys,
 		DedupEntries:    entries,

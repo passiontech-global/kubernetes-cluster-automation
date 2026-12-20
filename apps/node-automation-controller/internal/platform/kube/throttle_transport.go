@@ -146,11 +146,25 @@ func (p *pressureRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 	watch := isWatchRequest(req)
 
 	if resp != nil {
+		// Kubernetes returns HTTP 429 TooManyRequests for normal
+		// PodDisruptionBudget refusals on POST .../pods/<name>/eviction;
+		// do not mistake PDB deferrals for apiserver APF/rate-limit pressure.
+		if resp.StatusCode == http.StatusTooManyRequests && isPodEvictionRequest(req) {
+			return resp, err
+		}
 		p.tracker.RecordResponse(resp.StatusCode, dur, watch, end)
 	} else if err != nil && !watch && !errors.Is(err, context.Canceled) {
 		p.tracker.RecordResponse(0, dur, false, end)
 	}
 	return resp, err
+}
+
+func isPodEvictionRequest(req *http.Request) bool {
+	if req == nil || req.URL == nil || req.Method != http.MethodPost {
+		return false
+	}
+	path := strings.TrimSuffix(req.URL.Path, "/")
+	return strings.HasSuffix(path, "/eviction") && strings.Contains(path, "/pods/")
 }
 
 func isWatchRequest(req *http.Request) bool {

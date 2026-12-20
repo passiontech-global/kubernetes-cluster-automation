@@ -79,7 +79,16 @@ const (
 const maintSessionMaxAge = "45 minutes"
 
 const stuckSessionPredicate = "WHERE datname IN ('postgres', 'kine') " +
-	"AND (((application_name IN ('pg_repack', 'pg_dump', 'nha_probe', 'nha_compact', 'nha_maint') " +
+	"AND ((" +
+	// Pooled nha_* connections legitimately sit state='idle' past 45m
+	// under pgxpool; only reap them when stuck non-idle past the cap.
+	"application_name IN ('nha_probe', 'nha_compact', 'nha_maint') " +
+	"AND state <> 'idle' " +
+	"AND state_change < now() - interval '" + maintSessionMaxAge + "') OR " +
+	// Dedicated single-shot maintenance tools and pgwire advisory-lock
+	// holders (nha_%-hold-% sit state='idle' while holding a session
+	// advisory lock) must still be reaped by backend_start regardless of state.
+	"((application_name IN ('pg_repack', 'pg_dump') " +
 	"OR application_name LIKE 'nha_%-hold-%') " +
 	"AND backend_start < now() - interval '" + maintSessionMaxAge + "') OR " +
 	"(application_name NOT IN ('pg_repack', 'pg_dump', 'nha_probe', 'nha_compact', 'nha_maint') " +

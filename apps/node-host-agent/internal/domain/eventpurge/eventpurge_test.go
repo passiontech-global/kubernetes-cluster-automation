@@ -903,3 +903,37 @@ func TestRunCircuitBreakerAbortsOnConsecutive5xx(t *testing.T) {
 		t.Fatalf("DELETE calls = %d, expected circuit breaker near %d", got, consecutive5xxBreakerLimit)
 	}
 }
+
+func TestRunCircuitBreakerAbortsOnConsecutiveTransportErrors(t *testing.T) {
+	var delCalls atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/events" {
+			staleList(w, 100)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	baseRT := srv.Client().Transport
+	client := &http.Client{
+		Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodDelete {
+				delCalls.Add(1)
+				return nil, errors.New("dial tcp: connection refused")
+			}
+			return baseRT.RoundTrip(r)
+		}),
+	}
+
+	var out bytes.Buffer
+	err := Run(context.Background(), Config{
+		API: srv.URL, Client: client, Workers: 2,
+	}, time.Now().Add(time.Minute), &out)
+	if err == nil || !strings.Contains(err.Error(), "consecutive transport/5xx errors") {
+		t.Fatalf("Run err = %v, want transport circuit-breaker abort", err)
+	}
+	if got := delCalls.Load(); got > consecutive5xxBreakerLimit+4 {
+		t.Fatalf("DELETE calls = %d, expected transport circuit breaker near %d", got, consecutive5xxBreakerLimit)
+	}
+}

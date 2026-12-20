@@ -1607,3 +1607,46 @@ func TestWireScriptDirectNonTxAndHeartbeat(t *testing.T) {
 		t.Fatalf("directSrv queries=%v want SET statement_timeout and VACUUM kine", directSrv.queries)
 	}
 }
+
+func TestHoldAdvisoryLockWireBoundedCloseOnQueryTimeout(t *testing.T) {
+	unblock := make(chan struct{})
+	srv := startFakePG(t, func(_, sql string) fakePGReply {
+		if strings.Contains(sql, "pg_try_advisory_lock") {
+			<-unblock
+		}
+		return fakePGReply{cols: []string{"pg_try_advisory_lock"}, rows: [][]string{{"f"}}}
+	})
+	// Register AFTER startFakePG so LIFO cleanup closes unblock BEFORE srv waits on handlers.
+	t.Cleanup(func() { close(unblock) })
+
+	fr := testutil.NewFakeExec()
+	cfg := Config{
+		GuardStateDir:  t.TempDir(),
+		TextfileDir:    t.TempDir(),
+		Runtime:        "docker",
+		DirectWireAddr: srv.lis.Addr().String(),
+		UseWire:        true,
+		Run:            fr.RunStdin,
+		CmdTimeout:     150 * time.Millisecond,
+		LongCmdTimeout: 500 * time.Millisecond,
+	}
+	if err := cfg.ApplyDefaults(); err != nil {
+		t.Fatal(err)
+	}
+	d, err := NewDeps(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Close)
+
+	start := time.Now()
+	rel, held, handled, err := d.wireHoldAdvisoryLock(context.Background(), "postgres", "pw", AppNameMaint)
+	elapsed := time.Since(start)
+	if rel != nil || held || !handled || err == nil {
+		t.Fatalf("holdAdvisoryLockWire = (rel=%v, held=%v, handled=%v, err=%v), want (nil, false, true, err)",
+			rel != nil, held, handled, err)
+	}
+	if elapsed > pgWireDialTimeout+2*time.Second {
+		t.Fatalf("holdAdvisoryLockWire took %v — conn.Close was not bounded", elapsed)
+	}
+}

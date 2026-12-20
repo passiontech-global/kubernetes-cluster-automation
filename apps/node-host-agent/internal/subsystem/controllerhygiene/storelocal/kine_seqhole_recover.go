@@ -96,9 +96,10 @@ func (c *TTLCheck) checkKineSeqHoleRecovery(ctx context.Context) {
 	if cooldown <= 0 {
 		cooldown = cdeps.DefaultKineSeqHoleRecoverCooldown
 	}
-	if !c.d.State.RateOK(cdeps.FileRateKineSeqHoleRecover, cooldown) {
+	if !c.d.State.RateOK(cdeps.FileRateKineSeqHoleRecover, cooldown) ||
+		!c.d.State.RateOK(cdeps.FileRateRestart, cooldown) {
 		c.d.State.SuspectLog(kineSeqHoleLogKey+"-cooldown", fmt.Sprintf(
-			"suspect: %s + ApiserverWatchCacheWedged but in 30m per-node recovery cooldown (<%dm), skip",
+			"suspect: %s + ApiserverWatchCacheWedged but in per-node restart/recovery cooldown (<%dm), skip",
 			kineSeqHoleReasonStorm, int(cooldown.Minutes())), c.d.Cfg.SuspectLogCadence)
 		c.d.Actions.WithLabelValues(cdeps.CheckKineTTL, "seqhole_cooldown").Inc()
 		return
@@ -165,10 +166,12 @@ func (c *TTLCheck) checkKineSeqHoleRecovery(ctx context.Context) {
 		c.d.Actions.WithLabelValues(cdeps.CheckKineTTL, "seqhole_maint_hold").Inc()
 		return
 	}
-	if !c.d.State.RateTrySpend(cdeps.FileRateKineSeqHoleRecover, cooldown) {
+	if !c.d.State.RateOK(cdeps.FileRateKineSeqHoleRecover, cooldown) ||
+		!c.d.State.RateTrySpend(cdeps.FileRateRestart, cooldown) {
 		c.d.Actions.WithLabelValues(cdeps.CheckKineTTL, "seqhole_cooldown").Inc()
 		return
 	}
+	c.d.State.RateSpend(cdeps.FileRateKineSeqHoleRecover)
 
 	// Enforce the 2m post-restart settle gap once Restart is initiated:
 	// a timeout or D-Bus error mid-restart can still leave k0scontroller

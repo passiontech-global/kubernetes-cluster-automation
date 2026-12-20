@@ -27,10 +27,26 @@ func VirtualizorSpec() fencing.AgentSpec {
 			{Name: "api_url", LongOpt: "api-url", Required: true, ShortDesc: "Virtualizor panel base URL (e.g. https://panel.provider:4083)"},
 			{Name: "api_key", LongOpt: "api-key", Required: true, ShortDesc: "Virtualizor API key"},
 			{Name: "api_pass", LongOpt: "api-pass", Required: true, ShortDesc: "Virtualizor API password"},
-			{Name: "insecure", LongOpt: "insecure", Default: "true", ContentType: "boolean", ShortDesc: "Skip TLS verification for self-signed panel certs"},
+			{Name: "insecure", LongOpt: "insecure", Default: "true", ContentType: "boolean", ShortDesc: "Skip TLS verification for self-signed panel certs (deprecated default; prefer --ca-file)"},
+			{Name: "ca_file", LongOpt: "ca-file", ShortDesc: "Path to PEM CA bundle for verifying Virtualizor panel TLS certificates"},
 		},
-		Connect: connectVirtualizor,
+		Connect:         connectVirtualizor,
+		ValidateOptions: validateVirtualizorOptions,
 	}
+}
+
+func validateVirtualizorOptions(opts map[string]string) error {
+	if raw := strings.TrimSpace(opts["insecure"]); raw != "" {
+		if _, err := fenceprobe.ParseInsecureFlag(raw); err != nil {
+			return err
+		}
+	}
+	if caFile := strings.TrimSpace(opts["ca-file"]); caFile != "" {
+		if _, err := fenceprobe.ValidateCAFile(caFile); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type virtualizorSession struct {
@@ -50,6 +66,7 @@ func connectVirtualizor(ctx context.Context, opts map[string]string) (fencing.Se
 		APIKey:        opts["api-key"],
 		APIPass:       opts["api-pass"],
 		Insecure:      opts["insecure"],
+		CAFile:        opts["ca-file"],
 		Timeout:       fenceprobe.ParseTimeout(opts["shell-timeout"], fenceprobe.DefaultTimeout),
 		WarningWriter: warnWriter,
 	})

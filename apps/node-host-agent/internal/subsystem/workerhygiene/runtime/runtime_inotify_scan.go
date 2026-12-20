@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
@@ -471,15 +473,21 @@ func (c *InotifyPressureCheck) maybeEvictRunaway(ctx context.Context,
 			pod.Namespace, pod.Name, best.share*100, best.axis))
 		return
 	}
+	if err := c.d.EvictPodGraceful(ctx, pod); err != nil {
+		if apierrors.IsTooManyRequests(err) {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: inotify-pressure-hygiene evict %s/%s deferred by PodDisruptionBudget: %v",
+				pod.Namespace, pod.Name, err))
+		} else {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: inotify-pressure-hygiene evict %s/%s failed: %v",
+				pod.Namespace, pod.Name, err))
+		}
+		return
+	}
 	c.d.State.AppendLog(fmt.Sprintf(
 		"ACTION: inotify-pressure-hygiene evicted pod %s/%s - holds %d instances + %d watches (%.0f%% of node %s)",
 		pod.Namespace, pod.Name, best.u.instances, best.u.watches,
 		best.share*100, best.axis))
-	if err := c.d.DeletePodGraceful(ctx, pod); err != nil {
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: inotify-pressure-hygiene evict %s/%s failed: %v",
-			pod.Namespace, pod.Name, err))
-		return
-	}
 	c.d.Actions.WithLabelValues(wdeps.CheckInotifyHygiene, "pod_delete").Inc()
 }

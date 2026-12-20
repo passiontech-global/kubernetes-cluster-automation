@@ -388,7 +388,6 @@ func TestStormMode3MinTimerFlushAndDeterministicClock(t *testing.T) {
 func TestStormModeGracefulShutdownFlush(t *testing.T) {
 	var holmesCalls atomic.Int32
 	var tgCalls atomic.Int32
-	var gotPrompt string
 	var gotTG string
 	var srvMu sync.Mutex
 
@@ -399,9 +398,6 @@ func TestStormModeGracefulShutdownFlush(t *testing.T) {
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/api/chat"):
 			holmesCalls.Add(1)
-			var p map[string]string
-			_ = json.Unmarshal(body, &p)
-			gotPrompt = p["ask"]
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"analysis":"1. Root Cause Analysis (RCA)\nShutdown flush RCA"}`))
 		case strings.Contains(r.URL.Path, "/sendMessage"):
@@ -451,16 +447,20 @@ func TestStormModeGracefulShutdownFlush(t *testing.T) {
 		t.Fatal("StartWorker shutdown drain timed out")
 	}
 
-	if holmesCalls.Load() != 1 || tgCalls.Load() != 1 {
-		t.Fatalf("expected 1 Holmes + 1 Telegram call on shutdown storm flush, got holmes=%d tg=%d", holmesCalls.Load(), tgCalls.Load())
+	// Wave 1 H3: shutdown-flushed storm batches bypass HolmesGPT and deliver
+	// StormDigest directly to Telegram so alerts are not dropped on SIGTERM.
+	if holmesCalls.Load() != 0 || tgCalls.Load() != 1 {
+		t.Fatalf("expected 0 Holmes + 1 direct Telegram call on shutdown storm flush, got holmes=%d tg=%d", holmesCalls.Load(), tgCalls.Load())
 	}
 	srvMu.Lock()
 	defer srvMu.Unlock()
-	if !strings.Contains(gotPrompt, "trigger=shutdown") || !strings.Contains(gotTG, "Storm Digest") {
-		t.Fatalf("expected shutdown storm prompt and digest, got prompt=%q tg=%q", gotPrompt, gotTG)
+	if !strings.Contains(gotTG, "trigger=shutdown") || !strings.Contains(gotTG, "Storm Digest") {
+		t.Fatalf("expected shutdown storm digest in Telegram payload, got tg=%q", gotTG)
 	}
-	if !strings.Contains(b.RenderPrometheus(), "holmes_bridge_storm_coalesced_total 1") {
-		t.Fatalf("expected storm counter incremented on shutdown flush")
+	metrics := b.RenderPrometheus()
+	if !strings.Contains(metrics, "holmes_bridge_storm_coalesced_total 1") ||
+		!strings.Contains(metrics, `holmes_bridge_investigations_total{source="storm",status="shutdown_fallback"} 1`) {
+		t.Fatalf("expected storm counter and shutdown_fallback metric on shutdown flush:\n%s", metrics)
 	}
 }
 

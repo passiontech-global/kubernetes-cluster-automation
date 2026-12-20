@@ -28,6 +28,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
@@ -140,9 +141,11 @@ func (c *CgroupPidsFreezeCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			frozenHits = append(frozenHits, hits...)
 		}
 
-		if offs, inconclusive := c.evalPodPids(pod, podDir, scopes, consecNeeded, seenPids); inconclusive {
+		offs, inconclusive := c.evalPodPids(pod, podDir, scopes, consecNeeded, seenPids)
+		if inconclusive {
 			anyInconclusive = true
-		} else {
+		}
+		if len(offs) > 0 {
 			pidsOffenders = append(pidsOffenders, offs...)
 		}
 	}
@@ -414,7 +417,12 @@ func (c *CgroupPidsFreezeCheck) evictPidsOffenders(ctx context.Context, e *wdeps
 			continue
 		}
 		seenUID[uid] = true
-		if !wdeps.CanEvictPod(o.pod, wdeps.EvictPolicy{AllowStatefulOwner: true, RejectMirror: true}) {
+		if !wdeps.CanEvictPod(o.pod, wdeps.EvictPolicy{
+			AllowStatefulOwner: false,
+			RequireController:  true,
+			RejectMirror:       true,
+			RejectPVC:          true,
+		}) {
 			continue
 		}
 		candidates = append(candidates, o)
@@ -433,9 +441,15 @@ func (c *CgroupPidsFreezeCheck) evictPidsOffenders(ctx context.Context, e *wdeps
 		}
 		ev := kubeutil.EvictPodV1(o.pod)
 		if err := c.d.Cfg.Client.PolicyV1().Evictions(o.pod.Namespace).Evict(ctx, ev); err != nil {
-			c.d.State.AppendLog(fmt.Sprintf(
-				"suspect: %s evict %s/%s failed: %v",
-				wdeps.CheckCgroupPidsFreeze, o.pod.Namespace, o.pod.Name, err))
+			if apierrors.IsTooManyRequests(err) {
+				c.d.State.AppendLog(fmt.Sprintf(
+					"suspect: %s evict %s/%s deferred by PodDisruptionBudget: %v",
+					wdeps.CheckCgroupPidsFreeze, o.pod.Namespace, o.pod.Name, err))
+			} else {
+				c.d.State.AppendLog(fmt.Sprintf(
+					"suspect: %s evict %s/%s failed: %v",
+					wdeps.CheckCgroupPidsFreeze, o.pod.Namespace, o.pod.Name, err))
+			}
 			continue
 		}
 		c.d.State.AppendLog(fmt.Sprintf(

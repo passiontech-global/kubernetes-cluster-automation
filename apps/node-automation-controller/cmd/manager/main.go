@@ -397,6 +397,7 @@ func run(sigCtx context.Context, args []string) error {
 	defer func() {
 		dctx, dcancel := context.WithTimeout(context.Background(), httpx.DefaultShutdownBudget)
 		defer dcancel()
+		shared.ShutdownPartitionGuard(dctx)
 		heal.ShutdownEscalation(dctx)
 	}()
 

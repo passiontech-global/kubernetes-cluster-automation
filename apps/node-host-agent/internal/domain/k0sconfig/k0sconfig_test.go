@@ -363,3 +363,45 @@ func TestReadConfigBoundedAndScanAdversarial(t *testing.T) {
 		}
 	})
 }
+
+func TestScanDetectsQuotedAndFlowStyleRemovedFlags(t *testing.T) {
+	cases := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "double_quoted_key",
+			yaml: "spec:\n  controllerManager:\n    extraArgs:\n      a: \"1\"\n      \"concurrent-service-syncs\": \"5\"\n",
+		},
+		{
+			name: "single_quoted_key",
+			yaml: "spec:\n  controllerManager:\n    extraArgs:\n      a: \"1\"\n      'concurrent-service-syncs': \"5\"\n",
+		},
+		{
+			name: "flow_style_map",
+			yaml: "spec:\n  controllerManager:\n    extraArgs: {a: \"1\", concurrent-service-syncs: \"5\"}\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			unit := filepath.Join(dir, "k0scontroller.service")
+			cfgPath := filepath.Join(dir, "k0s.yaml")
+			testutil.WriteFile(t, unit, "[Unit]\n")
+			testutil.WriteFile(t, cfgPath, tc.yaml)
+
+			scan := ScanK0sDrift(K0sDriftConfig{
+				ConfigFile:   cfgPath,
+				UnitFile:     unit,
+				ExpectedKeys: []string{"a"},
+				RemovedFlags: []string{"concurrent-service-syncs"},
+			})
+			if got := findingKeys(scan, "removed-flag"); !slices.Equal(got, []string{"concurrent-service-syncs"}) {
+				t.Fatalf("%s: removed-flag=%v want [concurrent-service-syncs] (all=%+v)", tc.name, got, scan.Findings)
+			}
+			if got := findingKeys(scan, "extra-key"); len(got) != 0 {
+				t.Fatalf("%s: unexpected extra-key=%v (double-counted removed flag)", tc.name, got)
+			}
+		})
+	}
+}

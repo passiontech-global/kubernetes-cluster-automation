@@ -84,6 +84,14 @@ func (s Systemd) ServiceState(ctx context.Context, unit string) string {
 	return c.ServiceState(bctx, unit)
 }
 
+// Exists reports whether systemd has a loaded/manageable unit definition
+// via D-Bus LoadState (falling back to `systemctl show -p LoadState`).
+func (s Systemd) Exists(ctx context.Context, unit string) (bool, error) {
+	c, bctx, cancel := s.withClient(ctx)
+	defer cancel()
+	return c.Exists(bctx, unit)
+}
+
 func (s Systemd) EnableService(ctx context.Context, unit string) error {
 	c, bctx, cancel := s.withClient(ctx)
 	defer cancel()

@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
@@ -675,11 +676,11 @@ func (b *Bridge) sendTelegramMessage(ctx context.Context, text, parseMode string
 	if parseMode != "" {
 		payload["parse_mode"] = parseMode
 	}
-	if b.cfg.TelegramThreadID != "" {
-		if tid, err := strconv.ParseInt(b.cfg.TelegramThreadID, 10, 64); err == nil {
+	if tidRaw := strings.TrimSpace(b.cfg.TelegramThreadID); tidRaw != "" {
+		if tid, err := strconv.ParseInt(tidRaw, 10, 64); err == nil {
 			payload["message_thread_id"] = tid
 		} else {
-			payload["message_thread_id"] = b.cfg.TelegramThreadID
+			logx.For("holmesgpt-bridge").Warn("ignoring non-numeric TELEGRAM_THREAD_ID", "telegram_thread_id", RedactSensitiveText(tidRaw))
 		}
 	}
 	raw, _ := json.Marshal(payload)

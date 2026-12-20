@@ -26,6 +26,18 @@ import (
 // hourly, so this usually bounds one save per remediation window).
 const etcdPreMaintSnapInterval = time.Hour
 
+// etcdPreMaintSnapFailBackoff caps retries after a failed snapshot save
+// without consuming the full 1h success budget (and without falling into
+// the "reuse previous snapshot" branch).
+const etcdPreMaintSnapFailBackoff = 5 * time.Minute
+
+// etcdPreMaintSnapFutureSkew allows minor filesystem timestamp / NTP slew
+// jitter when validating premaint snapshot freshness while rejecting
+// RTC-skewed future mtimes.
+const etcdPreMaintSnapFutureSkew = time.Minute
+
+const fileRateEtcdPreMaintSnapFail = "last-etcd-premaint-snap-fail"
+
 // etcdPremaintMinFreeRatio — snapshot creation requires this much
 // free on the backup filesystem when both st.dbSize <= 0 and no previous
 // premaint snapshot pins a byte estimate (parity with the kine backup
@@ -75,13 +87,17 @@ func premaintSnapshots(dir string) []string {
 // dbSize <= 0, falls back to 1.1x newest existing snapshot's size or
 // the 30%-free ratio. After a successful save all but the newest
 // etcdPremaintKeep premaint snapshots are pruned.
-func (c *GuardCheck) savePreMaintSnapshot(ctx context.Context, dbSize int64) bool {
+// checkPreMaintSnapshotHeadroom ensures EtcdBackupDir exists (0700) and has
+// enough free space to write a pre-maintenance snapshot. Called BEFORE
+// acquiring the cluster-wide HA defrag Lease so a controller with a full
+// backup filesystem never holds the Lease and blocks healthy peers.
+func (c *GuardCheck) checkPreMaintSnapshotHeadroom(dbSize int64) ([]string, bool) {
 	d := c.d
 	if err := os.MkdirAll(d.Cfg.EtcdBackupDir, 0o700); err != nil {
 		d.State.AppendLogWarn(fmt.Sprintf(
 			"etcdguard: pre-maintenance snapshot dir %s: %v — compact+defrag aborted",
 			d.Cfg.EtcdBackupDir, err))
-		return false
+		return nil, false
 	}
 	// MkdirAll does not tighten an existing 0755 dir — force 0700
 	// before any snapshot (containing cluster Secrets) lands in it.
@@ -89,7 +105,7 @@ func (c *GuardCheck) savePreMaintSnapshot(ctx context.Context, dbSize int64) boo
 		d.State.AppendLogWarn(fmt.Sprintf(
 			"etcdguard: pre-maintenance snapshot dir chmod %s: %v — compact+defrag aborted",
 			d.Cfg.EtcdBackupDir, err))
-		return false
+		return nil, false
 	}
 	// Headroom gate before every attempt — the incoming save tracks
 	// the live db size, which the newest existing snapshot estimates.
@@ -98,7 +114,7 @@ func (c *GuardCheck) savePreMaintSnapshot(ctx context.Context, dbSize int64) boo
 		d.State.AppendLogWarn(fmt.Sprintf(
 			"etcdguard: pre-maintenance snapshot statfs %s: %v — compact+defrag aborted",
 			d.Cfg.EtcdBackupDir, ferr))
-		return false
+		return nil, false
 	}
 	prev := premaintSnapshots(d.Cfg.EtcdBackupDir)
 	var need int64
@@ -122,14 +138,28 @@ func (c *GuardCheck) savePreMaintSnapshot(ctx context.Context, dbSize int64) boo
 		d.State.AppendLogWarn(fmt.Sprintf(
 			"etcdguard: backup fs low on space (free=%d need=%d) — snapshot skipped, compact+defrag aborted",
 			freeB, need))
+		return nil, false
+	}
+	return prev, true
+}
+
+func (c *GuardCheck) savePreMaintSnapshot(ctx context.Context, dbSize int64) bool {
+	d := c.d
+	prev, ok := c.checkPreMaintSnapshotHeadroom(dbSize)
+	if !ok {
 		return false
 	}
 	if d.State.RateOK(cdeps.FileRateEtcdPreMaintSnap, etcdPreMaintSnapInterval) {
+		if !d.State.RateOK(fileRateEtcdPreMaintSnapFail, etcdPreMaintSnapFailBackoff) {
+			d.State.AppendLogWarn(
+				"etcdguard: pre-maintenance snapshot in failure backoff — compact+defrag aborted")
+			return false
+		}
 		name := filepath.Join(d.Cfg.EtcdBackupDir, fmt.Sprintf(
 			"premaint-%d.db", d.Cfg.Clock.Now().Unix()))
 		tmpName := name + ".tmp"
-		d.State.RateSpend(cdeps.FileRateEtcdPreMaintSnap)
 		if _, err := d.Cfg.EtcdctlFn(ctx, "snapshot", "save", tmpName); err != nil {
+			d.State.RateSpend(fileRateEtcdPreMaintSnapFail)
 			d.State.AppendLogWarn(fmt.Sprintf(
 				"etcdguard: pre-maintenance snapshot save failed: %v — compact+defrag aborted", err))
 			// A failed save can leave a partial/truncated snapshot —
@@ -144,6 +174,7 @@ func (c *GuardCheck) savePreMaintSnapshot(ctx context.Context, dbSize int64) boo
 		// the snapshot embeds the full etcd keyspace (every Secret in
 		// the cluster) and must be 0600 BEFORE Rename publishes it.
 		if err := os.Chmod(tmpName, 0o600); err != nil {
+			d.State.RateSpend(fileRateEtcdPreMaintSnapFail)
 			d.State.AppendLogWarn(fmt.Sprintf(
 				"etcdguard: pre-maintenance snapshot chmod failed: %v — compact+defrag aborted", err))
 			_ = os.Remove(tmpName)
@@ -153,12 +184,14 @@ func (c *GuardCheck) savePreMaintSnapshot(ctx context.Context, dbSize int64) boo
 		// truncated stream. `snapshot status` parses the file; the
 		// size check catches a zero-byte artifact either way.
 		if fi, err := os.Stat(tmpName); err != nil || fi.Size() == 0 {
+			d.State.RateSpend(fileRateEtcdPreMaintSnapFail)
 			d.State.AppendLogWarn(fmt.Sprintf(
 				"etcdguard: pre-maintenance snapshot %s missing/empty — compact+defrag aborted", tmpName))
 			_ = os.Remove(tmpName)
 			return false
 		}
 		if _, err := d.Cfg.EtcdctlFn(ctx, "snapshot", "status", tmpName); err != nil {
+			d.State.RateSpend(fileRateEtcdPreMaintSnapFail)
 			d.State.AppendLogWarn(fmt.Sprintf(
 				"etcdguard: pre-maintenance snapshot %s failed verification: %v — compact+defrag aborted",
 				tmpName, err))
@@ -171,11 +204,16 @@ func (c *GuardCheck) savePreMaintSnapshot(ctx context.Context, dbSize int64) boo
 			return false
 		}
 		if err := os.Rename(tmpName, name); err != nil {
+			d.State.RateSpend(fileRateEtcdPreMaintSnapFail)
 			d.State.AppendLogWarn(fmt.Sprintf(
 				"etcdguard: pre-maintenance snapshot rename failed: %v — compact+defrag aborted", err))
 			_ = os.Remove(tmpName)
 			return false
 		}
+		// Spend the 1h snapshot budget ONLY after a verified snapshot is
+		// durably published; a failed attempt uses the short failure backoff
+		// above so retries never silently accept a stale prior snapshot.
+		d.State.RateSpend(cdeps.FileRateEtcdPreMaintSnap)
 		d.State.AppendLog(
 			"ACTION: etcdguard pre-maintenance snapshot saved to " + name)
 		d.Actions.WithLabelValues(cdeps.CheckEtcd, "premaint_snapshot").Inc()
@@ -189,10 +227,8 @@ func (c *GuardCheck) savePreMaintSnapshot(ctx context.Context, dbSize int64) boo
 	}
 	// Inside the hourly budget — the snapshot from the current window
 	// is fresh enough; confirm the NEWEST premaint snapshot is still
-	// present, non-empty AND passes `snapshot status` before letting
-	// the destructive half run (a concurrent cleaner could have
-	// wiped or truncated it — any non-empty file under the dir is no
-	// proof of a usable rollback point).
+	// present, non-empty, fresh (<1h and not future-skewed), AND passes
+	// `snapshot status` before letting the destructive half run.
 	if len(prev) == 0 {
 		d.State.AppendLogWarn(
 			"etcdguard: no premaint-*.db snapshot under " + d.Cfg.EtcdBackupDir +
@@ -200,9 +236,17 @@ func (c *GuardCheck) savePreMaintSnapshot(ctx context.Context, dbSize int64) boo
 		return false
 	}
 	newest := prev[0]
-	if fi, err := os.Stat(newest); err != nil || fi.Size() == 0 {
+	fi, err := os.Stat(newest)
+	if err != nil || fi.Size() == 0 {
 		d.State.AppendLogWarn(fmt.Sprintf(
 			"etcdguard: pre-maintenance snapshot %s missing/empty — compact+defrag aborted", newest))
+		return false
+	}
+	age := d.Cfg.Clock.Now().Sub(fi.ModTime())
+	if age >= etcdPreMaintSnapInterval || age < -etcdPreMaintSnapFutureSkew {
+		d.State.AppendLogWarn(fmt.Sprintf(
+			"etcdguard: pre-maintenance snapshot %s stale/skewed (age=%s, max=%s) — compact+defrag aborted",
+			newest, age.Round(time.Second), etcdPreMaintSnapInterval))
 		return false
 	}
 	if _, err := d.Cfg.EtcdctlFn(ctx, "snapshot", "status", newest); err != nil {

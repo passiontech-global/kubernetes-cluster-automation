@@ -17,7 +17,6 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 type RunTmpfsCheck struct{ d *wdeps.Deps }
@@ -258,42 +257,19 @@ func (c *RunTmpfsCheck) runTmpfsOpenFDsWithEnv(e *wdeps.CycleEnv) (map[fdID]stru
 			set[fdID{dev: tst.Dev, ino: tst.Ino}] = struct{}{}
 		}
 	}
-	var pidCount int
-	if e != nil && e.MemoPodCgroup {
-		snap := c.d.CycleProcFDs(e)
-		if !snap.OK || snap.NonGone {
-			return nil, false
-		}
-		pidCount = len(snap.ByPID)
-		for pid, entries := range snap.ByPID {
-			readOK++
-			fdDir := c.d.Proc.File(pid, "fd")
-			for _, ent := range entries {
-				if !runTmpfsFDTargetRelevant(c.d.Cfg.Disk.HostRunDir, ent.Target) {
-					continue
-				}
-				statFD(fdDir, ent.FDName)
-			}
-		}
-	} else {
-		pids, err := c.d.Proc.PIDs()
-		if err != nil {
-			return nil, false
-		}
-		pidCount = len(pids)
-		for _, pid := range pids {
-			fdDir := c.d.Proc.File(pid, "fd")
-			fds, rerr := os.ReadDir(fdDir)
-			if rerr != nil {
-				if !procfs.IsGone(rerr) {
-					nonENOENT = true
-				}
-				continue // raced exit — normal, never fatal
-			}
-			readOK++
-			for _, fd := range fds {
-				statFD(fdDir, fd.Name())
-			}
+	snap := c.d.FreshProcFDs(e)
+	if !snap.OK || snap.NonGone {
+		return nil, false
+	}
+	pidCount := len(snap.ByPID)
+	for pid, entries := range snap.ByPID {
+		readOK++
+		fdDir := c.d.Proc.File(pid, "fd")
+		for _, ent := range entries {
+			// Match solely by (dev, ino) via Stat on the fd magic link;
+			// never pre-filter by readlink path prefix because bind-mounted
+			// /run paths expose different container/chroot prefixes.
+			statFD(fdDir, ent.FDName)
 		}
 	}
 	// Any non-ENOENT fd read error (or every fd dir unreadable) yields an
@@ -303,19 +279,6 @@ func (c *RunTmpfsCheck) runTmpfsOpenFDsWithEnv(e *wdeps.CycleEnv) (map[fdID]stru
 		return nil, false
 	}
 	return set, true
-}
-
-func runTmpfsFDTargetRelevant(hostRunDir, target string) bool {
-	target = strings.TrimSuffix(target, " (deleted)")
-	if target == "/run" || strings.HasPrefix(target, "/run/") {
-		return true
-	}
-	if hostRunDir == "" {
-		return false
-	}
-	hostSide := fsx.HostSidePath(hostRunDir)
-	return target == hostRunDir || strings.HasPrefix(target, hostRunDir+"/") ||
-		target == hostSide || strings.HasPrefix(target, hostSide+"/")
 }
 
 // runTmpfsForeignDev reports whether a walked directory sits on a

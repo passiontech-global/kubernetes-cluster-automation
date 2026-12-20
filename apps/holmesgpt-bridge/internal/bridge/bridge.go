@@ -21,10 +21,21 @@ import (
 const (
 	defaultShutdownDrainBudget     = 3 * time.Second
 	defaultSelfHealFastPathTimeout = 10 * time.Second
+	defaultFastPathDrainBudget     = defaultSelfHealFastPathTimeout
 	defaultTelegramDeliveryGrace   = 5 * time.Second
 	defaultFastPathMaxConcurrency  = 8
 	defaultFastPathQueueSize       = 32
+	minViableHolmesDrainBudget     = 5 * time.Second
 )
+
+// fastPathItem pairs a critical self-heal escalation with its dedup
+// reservation so queue-full drops roll back immediately and Telegram
+// failures shorten TTL to telegramFailureCooldown.
+type fastPathItem struct {
+	payload    SelfHealPayload
+	dedupKey   string
+	reservedAt time.Time
+}
 
 // Job is one queued HolmesGPT investigation.
 type Job struct {
@@ -34,6 +45,7 @@ type Job struct {
 	Severity        string
 	FallbackSummary string
 	StormDigest     string
+	StormTrigger    string
 	Priority        int
 	DedupKeys       []string
 	DedupEntries    []dedupEntry
@@ -68,10 +80,11 @@ type Bridge struct {
 	queue               *priorityQueue
 	workerAlive         atomic.Bool
 	fastPathMu          sync.Mutex
-	fastPathQueue       []SelfHealPayload
+	fastPathQueue       []fastPathItem
 	fastPathWorkers     int
 	fastPathWG          sync.WaitGroup
 	shutdownDrainBudget time.Duration
+	fastPathDrainBudget time.Duration
 
 	stormMu             sync.Mutex
 	stormFlushMu        sync.Mutex
@@ -143,6 +156,7 @@ func New(cfg Config, client *http.Client) *Bridge {
 		investigations:      map[[2]string]int64{},
 		queue:               newPriorityQueue(cfg.QueueMaxSize),
 		shutdownDrainBudget: defaultShutdownDrainBudget,
+		fastPathDrainBudget: defaultFastPathDrainBudget,
 	}
 	b.dedup.configure(cfg.DedupTTL, defaultMaxDedupEntries)
 	b.fastPathDedup.configure(cfg.DedupTTL, defaultMaxDedupEntries)

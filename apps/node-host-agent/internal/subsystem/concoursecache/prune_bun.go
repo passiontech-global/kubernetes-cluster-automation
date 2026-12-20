@@ -392,7 +392,7 @@ const bunInstallLeaseName = ".install-lease"
 // bunInstallActive reports whether a build currently holds the install lease.
 // A missing/unopenable lease file means no install can be holding it.
 func bunInstallActive(bunRoot *os.Root) bool {
-	lease, err := bunRoot.OpenFile(bunInstallLeaseName, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	lease, err := bunRoot.OpenFile(bunInstallLeaseName, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return false
 	}

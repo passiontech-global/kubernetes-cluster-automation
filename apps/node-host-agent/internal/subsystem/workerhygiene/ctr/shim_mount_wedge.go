@@ -47,6 +47,7 @@ type shimWedgeIncident struct {
 	state            string
 	startTime        string
 	isShim           bool
+	shimInScope      bool
 	hostRootVerified bool
 	belongsToLivePod bool
 	mount            string
@@ -100,16 +101,6 @@ func matchDeadPodMount(target string, deadMounts []deadPodMount) (deadPodMount, 
 func shimWedgeMountKey(mount string) string {
 	sum := sha256.Sum256([]byte(mount))
 	return hex.EncodeToString(sum[:8])
-}
-
-func shimArgvID(argv []string) string {
-	if id, ok := shimFlagValue(argv, "id"); ok && id != "" {
-		return id
-	}
-	if m := shimIDRe.FindStringSubmatch(strings.Join(argv, " ")); m != nil {
-		return m[1]
-	}
-	return ""
 }
 
 func (c *MountinfoCheck) reconcileShimMountWedges(
@@ -253,10 +244,14 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 
 		isShim := strings.HasPrefix(st.Comm, "containerd-shim")
 		var sid string
+		shimInScope := false
 		if isShim {
 			if state != "D" && state != "Z" {
 				argv := c.d.Proc.CmdlineIfUnblocked(pid, st, true)
-				sid = shimArgvID(argv)
+				if _, scopedID, inScope := ctrShimScope(c.d, argv); inScope {
+					sid = scopedID
+					shimInScope = true
+				}
 			} else {
 				_, dzSid, dzOK, dzInc := dzShimScopeChecked(c.d, pid)
 				if dzInc {
@@ -264,6 +259,7 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 				}
 				if dzOK {
 					sid = dzSid
+					shimInScope = true
 				}
 			}
 		}
@@ -341,6 +337,7 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 			state:            state,
 			startTime:        procfs.StatStartTime(st),
 			isShim:           isShim,
+			shimInScope:      shimInScope,
 			hostRootVerified: hostRootOK,
 			belongsToLivePod: belongsToLivePod,
 			mount:            matched.mount,
@@ -431,10 +428,13 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 		if !c.d.State.RateOK(cdKey, shimWedgeCooldown) {
 			continue
 		}
-		if !inc.isShim || !inc.hostRootVerified || inc.belongsToLivePod {
+		if !inc.isShim || !inc.hostRootVerified || !inc.shimInScope || inc.belongsToLivePod {
 			reason := "non-host-root"
-			if inc.belongsToLivePod {
+			switch {
+			case inc.belongsToLivePod:
 				reason = "live-pod"
+			case inc.isShim && inc.hostRootVerified && !inc.shimInScope:
+				reason = "foreign-shim"
 			}
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: mountinfo-hygiene EBUSY dead-pod mount %s (uid=%s) pinned by %s pid=%d — shim kill refused",
@@ -485,15 +485,15 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 					inc.pid))
 				continue
 			}
-			c.d.State.AppendLog(fmt.Sprintf(
-				"ACTION: mountinfo-hygiene EBUSY kill wedged shim pid=%d mount=%s uid=%s",
-				inc.pid, inc.mount, inc.uid))
-			actions++
 			if kerr := c.d.Cfg.Seams.Host.KillFn(inc.pid, syscall.SIGKILL); kerr != nil {
 				c.d.State.AppendLog(fmt.Sprintf(
 					"suspect: mountinfo-hygiene EBUSY kill shim pid=%d failed: %v",
 					inc.pid, kerr))
 			} else {
+				c.d.State.AppendLog(fmt.Sprintf(
+					"ACTION: mountinfo-hygiene EBUSY kill wedged shim pid=%d mount=%s uid=%s",
+					inc.pid, inc.mount, inc.uid))
+				actions++
 				c.d.Actions.WithLabelValues(wdeps.CheckMountinfo, "ebusy_shim_kill").Inc()
 			}
 		}
@@ -553,7 +553,12 @@ func (c *MountinfoCheck) reverifyShimBeforeKill(inc shimWedgeIncident) bool {
 		return false
 	}
 	hostRootOK, _ := verifyHostRootShim(c.d, inc.pid)
-	return hostRootOK
+	if !hostRootOK {
+		return false
+	}
+	argv := c.d.Proc.CmdlineIfUnblocked(inc.pid, st, true)
+	_, _, inScope := ctrShimScope(c.d, argv)
+	return inScope
 }
 
 func (c *MountinfoCheck) ebusyLazyUmount(ctx context.Context, inc shimWedgeIncident) bool {

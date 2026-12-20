@@ -53,7 +53,15 @@ func Run(ctx context.Context, cfg Config, out io.Writer) error {
 	}
 	_, _ = fmt.Fprintf(out, "dbSize=%d dbSizeInUse=%d revision=%d\n",
 		st.DBSize, st.DBSizeInUse, st.Revision)
-	r.printAlarmList(ctx, "alarm list: (none)")
+	alarms, alarmErr := r.readAndPrintAlarmList(ctx, "alarm list: (none)")
+	if !cfg.AllowCorrupt {
+		if alarmErr != nil {
+			return fmt.Errorf("alarm list failed (refusing compact/defrag/disarm without verifying CORRUPT state; pass --allow-corrupt to override): %w", alarmErr)
+		}
+		if hasCorruptAlarm(alarms) {
+			return errors.New("etcd CORRUPT alarm active — aborting compact/defrag/disarm to preserve evidence (pass --allow-corrupt to override)")
+		}
+	}
 
 	// [2/6] Compact all MVCC history to the head revision. The
 	// script's `|| echo` tolerated ANY compact failure — keep that,

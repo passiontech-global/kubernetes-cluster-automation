@@ -1026,3 +1026,87 @@ func TestNetworkMountHungUnrelatedPPIDAndInflightPrune(t *testing.T) {
 		t.Fatalf("expected re-probe after unmount pruned inflight entry (and unrelated PPID ignored), statCalls=%d want 2", statCalls.Load())
 	}
 }
+
+func TestNetworkMountHungIsolatesInconclusiveFUSEAndBoundsRoundBudget(t *testing.T) {
+	t.Run("rootless_fuse_eacces_does_not_blind_hung_nfs_mount", func(t *testing.T) {
+		e := fixture(t)
+		ctx := context.Background()
+		chk := e.H.Check(wdeps.CheckNetworkMountHung).(*whruntime.NetworkMountHungCheck)
+		chk.ProbeTimeout = 30 * time.Millisecond
+
+		setupMountinfo(t, e, strings.Join([]string{
+			"30 20 0:30 / /run/user/1000/gvfs rw - fuse.gvfsd-fuse gvfsd-fuse rw",
+			"31 20 0:31 / /mnt/hung-nfs rw - nfs4 10.0.0.2:/export rw",
+		}, "\n")+"\n")
+
+		e.MountStatErrs["/run/user/1000/gvfs"] = syscall.EACCES
+		e.MountStatErrs["/mnt/hung-nfs"] = context.DeadlineExceeded
+
+		// Cycle 1: FUSE is EACCES (inconclusive), NFS hits 1/2 -> check completes (not node-wide abort).
+		runMountHung(e, ctx)
+		if got := mountHungCycles(e, "abort"); got != 0 {
+			t.Fatalf("mixed FUSE EACCES + hung NFS aborted cycle: abort=%v want 0", got)
+		}
+		if e.H.State.Exists(latchdefs.LatchNetworkMountHung) {
+			t.Fatal("cycle 1/2 must not latch yet")
+		}
+
+		// Cycle 2: NFS reaches 2/2 -> LatchNetworkMountHung arms despite sibling FUSE EACCES!
+		runMountHung(e, ctx)
+		if !e.H.State.Exists(latchdefs.LatchNetworkMountHung) {
+			t.Fatal("expected LatchNetworkMountHung for /mnt/hung-nfs despite rootless FUSE EACCES")
+		}
+		if !slices.Equal(e.H.Series.NetworkMountHung, []wdeps.NetworkMountHungEntry{
+			{Mountpoint: "/mnt/hung-nfs", FSType: "nfs4"},
+		}) {
+			t.Fatalf("Series.NetworkMountHung = %+v, want [/mnt/hung-nfs]", e.H.Series.NetworkMountHung)
+		}
+
+		// Cycle 3: NFS recovers while rootless FUSE still returns EACCES -> latch clears cleanly.
+		delete(e.MountStatErrs, "/mnt/hung-nfs")
+		runMountHung(e, ctx)
+		if e.H.State.Exists(latchdefs.LatchNetworkMountHung) {
+			t.Fatal("expected LatchNetworkMountHung cleared once /mnt/hung-nfs recovered")
+		}
+	})
+
+	t.Run("round_budget_bounds_multi_mount_outage_wall_time", func(t *testing.T) {
+		e := fixture(t)
+		ctx := context.Background()
+		chk := e.H.Check(wdeps.CheckNetworkMountHung).(*whruntime.NetworkMountHungCheck)
+		chk.ProbeTimeout = 150 * time.Millisecond
+		chk.RoundBudget = 200 * time.Millisecond
+
+		var lines []string
+		for i := range 6 {
+			lines = append(lines, fmt.Sprintf("%d 20 0:%d / /mnt/nfs-%d rw - nfs4 10.0.0.%d:/export rw",
+				30+i, 30+i, i, i+1))
+		}
+		setupMountinfo(t, e, strings.Join(lines, "\n")+"\n")
+
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		var probed atomic.Int32
+		e.HostExec = func(pctx context.Context, _ time.Duration, _ string, _ ...string) (string, error) {
+			probed.Add(1)
+			select {
+			case <-pctx.Done():
+				return "", pctx.Err()
+			case <-release:
+				return "ok", nil
+			}
+		}
+
+		start := time.Now()
+		runMountHung(e, ctx)
+		elapsed := time.Since(start)
+		// Without RoundBudget, 6 * 150ms = >=900ms. With 200ms RoundBudget, at most ~2 mounts run.
+		if probed.Load() >= 4 {
+			t.Fatalf("expected RoundBudget to stop probing well before all 6 mounts ran, probed=%d (elapsed=%v)",
+				probed.Load(), elapsed)
+		}
+		if elapsed >= 750*time.Millisecond {
+			t.Fatalf("round took %v, expected bounded well below 6*150ms=900ms", elapsed)
+		}
+	})
+}

@@ -190,3 +190,55 @@ func TestTimesyncDetectsUnitUnderLibSystemd(t *testing.T) {
 		t.Fatalf("timesyncd under /lib/systemd/system was not enabled+started: %v", sr.CallsMatching("systemd-timesyncd"))
 	}
 }
+
+func TestTimesyncDaemonSetModeDetectsUnitWithoutUsrLib(t *testing.T) {
+	t.Run("timesyncd_loaded_via_systemd", func(t *testing.T) {
+		vars := writeVarsDir(t, "")
+		sr := newScripted(map[string]string{
+			"systemctl show -p LoadState --value systemd-timesyncd.service": "loaded",
+			"systemctl show -p LoadState --value chrony.service":            "not-found",
+		}, nil)
+		// DaemonSet pod mode: HostRoot has no /usr/lib or /lib mount.
+		r, err := New(Config{
+			NodeName:   "node-a",
+			HostRoot:   t.TempDir(),
+			VarsDir:    vars,
+			Standalone: false,
+			Runner:     sr,
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := loadCyc(t, r, vars, "node-a")
+		c.groupTimesync()
+
+		if len(sr.CallsMatching("systemctl enable systemd-timesyncd.service")) != 1 ||
+			len(sr.CallsMatching("systemctl start systemd-timesyncd.service")) != 1 {
+			t.Fatalf("DaemonSet mode skipped timesyncd enable+start: %v", sr.CallsMatching("systemctl"))
+		}
+	})
+
+	t.Run("chrony_loaded_via_systemd_yields", func(t *testing.T) {
+		vars := writeVarsDir(t, "ntp_servers: [10.0.0.1]\n")
+		sr := newScripted(map[string]string{
+			"systemctl show -p LoadState --value chrony.service":            "loaded",
+			"systemctl show -p LoadState --value systemd-timesyncd.service": "loaded",
+		}, nil)
+		r, err := New(Config{
+			NodeName:   "node-a",
+			HostRoot:   t.TempDir(),
+			VarsDir:    vars,
+			Standalone: false,
+			Runner:     sr,
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := loadCyc(t, r, vars, "node-a")
+		c.groupTimesync()
+
+		if hostExists(r, timesyncDropin) || len(sr.CallsMatching("systemd-timesyncd")) != 0 {
+			t.Fatalf("DaemonSet mode touched timesyncd despite chrony.service loaded: %v", sr.CallsMatching("systemctl"))
+		}
+	})
+}

@@ -198,6 +198,7 @@ func TestWirePartitionGuardEmitsMetricAndDedupedWarningEvent(t *testing.T) {
 	heal.ConfigurePartitionGuard(heal.DefaultPartitionGuardConfig())
 	WirePartitionGuard(cs, "node-ops")
 	t.Cleanup(func() {
+		ShutdownPartitionGuard(context.Background())
 		heal.ConfigurePartitionGuard(heal.PartitionGuardConfig{})
 		metrics.HealPartitionGuardFrozen.Set(0)
 	})
@@ -222,6 +223,7 @@ func TestWirePartitionGuardEmitsMetricAndDedupedWarningEvent(t *testing.T) {
 	if got := promtest.ToFloat64(metrics.HealPartitionGuardTripsTotal.WithLabelValues("not_ready")); got != before+1 {
 		t.Fatalf("HealPartitionGuardTripsTotal = %v, want %v", got, before+1)
 	}
+	flushPartitionGuard(t.Context())
 	evs, err := cs.EventsV1().Events("node-ops").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != eventReasonClusterPartitionFreeze {
 		t.Fatalf("events = (%+v, %v), want 1 %s", evs, err, eventReasonClusterPartitionFreeze)
@@ -237,6 +239,7 @@ func TestWirePartitionGuardEmitsMetricAndDedupedWarningEvent(t *testing.T) {
 	workers[0].Status.Conditions[0].Status = corev1.ConditionFalse
 	workers[1].Status.Conditions[0].Status = corev1.ConditionFalse
 	heal.ObserveClusterNodes(workers, now.Add(3*time.Minute))
+	flushPartitionGuard(t.Context())
 	evs2, _ := cs.EventsV1().Events("node-ops").List(t.Context(), metav1.ListOptions{})
 	if len(evs2.Items) != 1 {
 		t.Fatalf("expected deduped Warning Event within 15m cooldown, got %d", len(evs2.Items))
@@ -372,6 +375,7 @@ func TestWireTargetBreakerAndPartitionGuardAttachForensics(t *testing.T) {
 	defer srv.Close()
 
 	t.Cleanup(func() {
+		ShutdownPartitionGuard(context.Background())
 		heal.ShutdownEscalation(context.Background())
 		_ = heal.ConfigureEscalation(heal.EscalationConfig{})
 		heal.ConfigureTargetBreaker(0, 0)
@@ -397,6 +401,7 @@ func TestWireTargetBreakerAndPartitionGuardAttachForensics(t *testing.T) {
 	w1.Status.Conditions[0].Status = corev1.ConditionFalse
 	heal.ObserveClusterNodes([]corev1.Node{*w0, *w1}, now.Add(time.Minute))
 
+	ShutdownPartitionGuard(context.Background())
 	heal.ShutdownEscalation(context.Background())
 
 	mu.Lock()
@@ -433,5 +438,58 @@ func TestWireTargetBreakerAndPartitionGuardAttachForensics(t *testing.T) {
 	}
 	if !sawBreaker || !sawPartition {
 		t.Fatalf("missing expected escalations: sawBreaker=%v sawPartition=%v", sawBreaker, sawPartition)
+	}
+}
+
+// TestWirePartitionGuardCPTripExpiryNoDeadlock is a regression test for the
+// re-entrant mutex deadlock where WirePartitionGuard acquired hookMu and then
+// called DefaultPolicy().PartitionFrozen() -> g.Status() -> recomputeFreezeLocked(g.nowTime()).
+// When a CP-trip TTL had already expired on g.nowTime() relative to the caller's
+// `now`, Status() re-entered the hook on the same goroutine and deadlocked on hookMu.
+func TestWirePartitionGuardCPTripExpiryNoDeadlock(t *testing.T) {
+	base := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	guardClock := base.Add(20 * time.Minute) // ahead of trip's expiresAt (base + 5m)
+
+	cfg := heal.DefaultPartitionGuardConfig()
+	cfg.Now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return guardClock
+	}
+	heal.ConfigurePartitionGuard(cfg)
+	WirePartitionGuard(fake.NewSimpleClientset(), "node-ops")
+	t.Cleanup(func() {
+		ShutdownPartitionGuard(context.Background())
+		heal.ConfigurePartitionGuard(heal.PartitionGuardConfig{})
+		metrics.HealPartitionGuardFrozen.Set(0)
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// TripControlPlane uses caller's `base` with ttl=5m (expiresAt = base+5m),
+		// while guardClock is already base+20m. Previously, hook called
+		// DefaultPolicy().PartitionFrozen() -> Status() -> recomputeFreezeLocked(guardClock),
+		// expiring the CP trip and recursively re-entering hookMu on the same goroutine.
+		heal.TripControlPlane("etcd_quorum_degraded", 5*time.Minute, base)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("deadlock detected: WirePartitionGuard re-entered hookMu on CP-trip TTL expiry")
+	}
+
+	// CurrentPartitionFrozen must remain side-effect-free (still true until Status() expires it),
+	// and Status() must then expire cleanly and clear the gauge to 0 without deadlocking.
+	if frozen, _ := heal.DefaultPolicy().CurrentPartitionFrozen(); !frozen {
+		t.Fatal("expected CurrentPartitionFrozen to report true without side-effect expiry")
+	}
+	if frozen, _ := heal.DefaultPolicy().PartitionFrozen(); frozen {
+		t.Fatal("expected PartitionFrozen (Status) to expire stale CP trip cleanly")
+	}
+	if got := promtest.ToFloat64(metrics.HealPartitionGuardFrozen); got != 0 {
+		t.Fatalf("HealPartitionGuardFrozen after expiry = %v, want 0", got)
 	}
 }

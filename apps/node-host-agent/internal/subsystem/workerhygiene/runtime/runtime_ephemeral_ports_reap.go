@@ -9,6 +9,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
@@ -191,16 +192,22 @@ func (c *EphemeralPortsCheck) evictPortLeakers(ctx context.Context,
 			UID:        pod.UID,
 		},
 	})
+	if err := c.d.EvictPodGraceful(ctx, pod); err != nil {
+		if apierrors.IsTooManyRequests(err) {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: ephemeral-port-pressure evict %s/%s deferred by PodDisruptionBudget: %v",
+				pod.Namespace, pod.Name, err))
+		} else {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: ephemeral-port-pressure evict %s/%s failed: %v",
+				pod.Namespace, pod.Name, err))
+		}
+		return true
+	}
 	c.d.State.AppendLog(fmt.Sprintf(
 		"ACTION %s: pod=%s/%s uid=%s close_wait=%d/%d (%.0f%%)",
 		latchdefs.ActionPortLeakEvict, pod.Namespace, pod.Name,
 		topUID, topN, total, share*100))
-	if err := c.d.DeletePodGraceful(ctx, pod); err != nil {
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: ephemeral-port-pressure evict %s/%s failed: %v",
-			pod.Namespace, pod.Name, err))
-		return true
-	}
 	c.d.Actions.WithLabelValues(wdeps.CheckEphemeralPorts, "pod_delete").Inc()
 	return true
 }

@@ -4,10 +4,12 @@ package ctr_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,8 +22,21 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
+
+func writeManagedShimCmdline(t *testing.T, e *env, pid int, taskID, addr string) {
+	t.Helper()
+	if taskID == "" {
+		taskID = strings.Repeat("a", 64)
+	}
+	if addr == "" {
+		addr = fsx.HostSidePath(e.H.Cfg.CtrSocket)
+	}
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, strconv.Itoa(pid), "cmdline"),
+		"containerd-shim-runc-v2\x00-namespace\x00k8s.io\x00-id\x00"+taskID+"\x00-address\x00"+addr+"\x00")
+}
 
 func setupPinningProc(t *testing.T, e *env, pid int, comm, state, cgroup, uidLine string, fdTarget, procMountLine string) {
 	t.Helper()
@@ -29,6 +44,9 @@ func setupPinningProc(t *testing.T, e *env, pid int, comm, state, cgroup, uidLin
 	pdir := filepath.Join(e.ProcDir, strconv.Itoa(pid))
 	wdepstest.WriteFile(t, filepath.Join(pdir, "cgroup"), cgroup)
 	wdepstest.WriteFile(t, filepath.Join(pdir, "status"), "Name:\t"+comm+"\n"+uidLine)
+	if strings.HasPrefix(comm, "containerd-shim") && state != "D" && state != "Z" {
+		writeManagedShimCmdline(t, e, pid, "", "")
+	}
 	if procMountLine != "" {
 		wdepstest.WriteFile(t, filepath.Join(pdir, "mountinfo"), procMountLine)
 	}
@@ -824,6 +842,80 @@ func TestShimMountWedgeMinAgeConsecNeededAndJitter(t *testing.T) {
 		runMountinfoCycle(e, true)
 		if !e.SDRan("umount") || !e.H.State.Exists(latchdefs.LatchPodTeardownWedged) {
 			t.Fatal("expected wedge confirmation with 10m timer jitter for ConsecNeeded=2")
+		}
+	})
+}
+
+func TestShimMountWedgeForeignScopeAndKillFailure(t *testing.T) {
+	t.Run("foreign_address_shim_never_sigkilled", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.ConsecNeeded = 1
+		// Leave e.SDReply["umount"] unset so umount -l fails and SIGKILL fallback would run if unscoped.
+		deadMount := filepath.Join(e.KubepodsDir, "dead-foreign", "volumes", "kubernetes.io~empty-dir", "c")
+		writeMountinfo(t, e, []string{miLine(deadMount)})
+		setupPinningProc(t, e, 43001, "containerd-shim", "S",
+			"0::/system.slice/docker.service\n",
+			"Uid:\t0\t0\t0\t0\n",
+			deadMount, miLine(deadMount))
+		// Overwrite cmdline with foreign containerd socket address.
+		writeManagedShimCmdline(t, e, 43001, strings.Repeat("b", 64), "/run/docker/containerd/containerd.sock")
+
+		runMountinfoCycle(e, true)
+		if len(e.Kills) != 0 {
+			t.Fatalf("foreign containerd shim was SIGKILLed: %+v", e.Kills)
+		}
+		if !strings.Contains(e.LogLines(t), "pinned by foreign-shim pid=43001 — shim kill refused") {
+			t.Fatalf("expected foreign-shim refusal log:\n%s", e.LogLines(t))
+		}
+		if v := promtest.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckMountinfo, "ebusy_shim_kill")); v != 0 {
+			t.Fatalf("ebusy_shim_kill = %v, want 0 for foreign shim", v)
+		}
+	})
+
+	t.Run("missing_address_cmdline_fails_closed", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.ConsecNeeded = 1
+		deadMount := filepath.Join(e.KubepodsDir, "dead-noaddr", "volumes", "kubernetes.io~empty-dir", "c")
+		writeMountinfo(t, e, []string{miLine(deadMount)})
+		setupPinningProc(t, e, 43002, "containerd-shim", "S",
+			"0::/system.slice/k0sworker.service\n",
+			"Uid:\t0\t0\t0\t0\n",
+			deadMount, miLine(deadMount))
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "43002", "cmdline"),
+			"containerd-shim-runc-v2\x00-id\x00"+strings.Repeat("c", 64)+"\x00")
+
+		runMountinfoCycle(e, true)
+		if len(e.Kills) != 0 {
+			t.Fatalf("unscoped shim missing -address was SIGKILLed: %+v", e.Kills)
+		}
+		if !strings.Contains(e.LogLines(t), "pinned by foreign-shim pid=43002 — shim kill refused") {
+			t.Fatalf("expected foreign-shim refusal log:\n%s", e.LogLines(t))
+		}
+	})
+
+	t.Run("failed_kill_does_not_log_action_or_bump_metric", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.ConsecNeeded = 1
+		deadMount := filepath.Join(e.KubepodsDir, "dead-kill-fail", "volumes", "kubernetes.io~empty-dir", "c")
+		writeMountinfo(t, e, []string{miLine(deadMount)})
+		setupPinningProc(t, e, 43003, "containerd-shim", "S",
+			"0::/system.slice/k0sworker.service\n",
+			"Uid:\t0\t0\t0\t0\n",
+			deadMount, miLine(deadMount))
+		e.H.Cfg.Seams.Host.KillFn = func(pid int, sig syscall.Signal) error {
+			return errors.New("operation not permitted")
+		}
+
+		runMountinfoCycle(e, true)
+		logs := e.LogLines(t)
+		if strings.Contains(logs, "ACTION: mountinfo-hygiene EBUSY kill wedged shim") {
+			t.Fatalf("ACTION logged despite KillFn failure:\n%s", logs)
+		}
+		if !strings.Contains(logs, "EBUSY kill shim pid=43003 failed: operation not permitted") {
+			t.Fatalf("expected kill failure suspect log:\n%s", logs)
+		}
+		if v := promtest.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckMountinfo, "ebusy_shim_kill")); v != 0 {
+			t.Fatalf("ebusy_shim_kill = %v, want 0 when KillFn failed", v)
 		}
 	})
 }

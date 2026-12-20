@@ -155,9 +155,43 @@ func (b *Bridge) handleHolmesRateLimited(ctx context.Context, job Job, cooldownU
 	}
 }
 
+func (b *Bridge) shouldBypassHolmesForShutdown(ctx context.Context, job Job) bool {
+	if job.StormDigest == "" {
+		return false
+	}
+	if job.StormTrigger == "shutdown" {
+		return true
+	}
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) < minViableHolmesDrainBudget {
+		return true
+	}
+	return false
+}
+
 // ProcessJob investigates a queued webhook job via HolmesGPT and sends Telegram RCA.
 func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
 	log := logx.For("holmesgpt-bridge")
+
+	if b.shouldBypassHolmesForShutdown(ctx, job) {
+		reason := "shutdown before HolmesGPT investigation; delivering storm digest directly"
+		if job.StormTrigger != "shutdown" {
+			reason = "insufficient shutdown drain budget for HolmesGPT; delivering storm digest directly"
+		}
+		fallbackBody := buildFallbackBody(reason, job.FallbackSummary)
+		tgCtx, tgCancel := b.telegramDeliveryContext(ctx)
+		defer tgCancel()
+		if serr := b.sendTelegramWithFallback(tgCtx, job.Title, fallbackBody, true); serr != nil {
+			b.handleTelegramFailure(ctx, job, "telegram shutdown storm-digest delivery failed", serr)
+			return
+		}
+		b.incInvestigation(job.Source, "shutdown_fallback")
+		log.Info("delivered storm digest directly to telegram during shutdown",
+			"source", job.Source,
+			"title", job.Title,
+			"trigger", job.StormTrigger,
+		)
+		return
+	}
 
 	if rem, until := b.activeRateLimit(); rem > 0 {
 		b.handleHolmesRateLimited(ctx, job, until, fmt.Sprintf("rate limit cooldown active (%s remaining)", rem.Round(time.Second)))

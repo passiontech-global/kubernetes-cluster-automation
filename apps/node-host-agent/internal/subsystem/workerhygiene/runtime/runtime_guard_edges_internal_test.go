@@ -953,7 +953,9 @@ func TestRunTmpfsOpenFDSet(t *testing.T) {
 		t.Fatal("unreadable proc root must report census failure")
 	}
 
-	// MemoPodCgroup path pre-filters non-/run targets and keeps /run & HostRunDir.
+	// MemoPodCgroup path must NOT pre-filter by readlink path prefix (bind-mounted
+	// /run paths inside containers expose different path prefixes) and must record
+	// every open FD by (dev, ino) using a fresh scan.
 	envProc := t.TempDir()
 	d.Proc = procfs.New(envProc)
 	d.Cfg.Disk.HostRunDir = runDir
@@ -985,8 +987,8 @@ func TestRunTmpfsOpenFDSet(t *testing.T) {
 	if !runTmpfsFDHeld(hfi, envSet) {
 		t.Fatal("HostRunDir target must be recorded in open-fd set")
 	}
-	if runTmpfsFDHeld(ofi2, envSet) {
-		t.Fatal("non-/run FD target must be filtered out before Stat")
+	if !runTmpfsFDHeld(ofi2, envSet) {
+		t.Fatal("non-/run FD target must also be recorded by (dev, ino) to protect bind mounts")
 	}
 }
 

@@ -17,8 +17,12 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
@@ -250,9 +254,12 @@ func TestInotifyLatchEvictsRunawayPod(t *testing.T) {
 		"ACTION: inotify-pressure-hygiene evicted pod app/leaky") {
 		t.Fatalf("missing evict ACTION line:\n%s", e.LogLines(t))
 	}
-	deletes := wdepstest.DeleteActions(e.CS)
-	if len(deletes) != 1 || deletes[0].GetName() != "leaky" {
-		t.Fatalf("expected one delete of app/leaky, got %+v", deletes)
+	evicts := wdepstest.EvictActions(e.CS)
+	if len(evicts) != 1 || evicts[0] != "leaky" {
+		t.Fatalf("expected one eviction of app/leaky, got %+v", evicts)
+	}
+	if deletes := wdepstest.DeleteActions(e.CS); len(deletes) != 0 {
+		t.Fatalf("expected PolicyV1 eviction, got raw deletes: %+v", deletes)
 	}
 }
 
@@ -303,8 +310,8 @@ func TestInotifyEvictProtectedNamespace(t *testing.T) {
 	if !inotifyLatched(e) {
 		t.Fatal("latch did not arm")
 	}
-	if n := len(wdepstest.DeleteActions(e.CS)); n != 0 {
-		t.Fatalf("protected-namespace pod deleted: %d actions", n)
+	if n := len(wdepstest.EvictActions(e.CS)) + len(wdepstest.DeleteActions(e.CS)); n != 0 {
+		t.Fatalf("protected-namespace pod evicted/deleted: %d actions", n)
 	}
 	if !strings.Contains(e.LogLines(t), "protected by eviction rails") {
 		t.Fatalf("missing protection suspect line:\n%s", e.LogLines(t))
@@ -343,8 +350,8 @@ func TestInotifyEvictBelowShare(t *testing.T) {
 	if !inotifyLatched(e) {
 		t.Fatal("latch did not arm")
 	}
-	if n := len(wdepstest.DeleteActions(e.CS)); n != 0 {
-		t.Fatalf("diffuse-pressure pods deleted: %d actions", n)
+	if n := len(wdepstest.EvictActions(e.CS)) + len(wdepstest.DeleteActions(e.CS)); n != 0 {
+		t.Fatalf("diffuse-pressure pods evicted/deleted: %d actions", n)
 	}
 	if !strings.Contains(e.LogLines(t), "diffuse pressure") {
 		t.Fatalf("missing share-floor suspect line:\n%s", e.LogLines(t))
@@ -395,9 +402,12 @@ func TestInotifyEvictPicksPressuredAxisVictim(t *testing.T) {
 	if !inotifyLatched(e) {
 		t.Fatal("instance-axis pressure did not arm the latch")
 	}
-	deletes := wdepstest.DeleteActions(e.CS)
-	if len(deletes) != 1 || deletes[0].GetName() != "leaky-b" {
-		t.Fatalf("expected leaky-b (instance-axis leaker) deleted, got %+v", deletes)
+	evicts := wdepstest.EvictActions(e.CS)
+	if len(evicts) != 1 || evicts[0] != "leaky-b" {
+		t.Fatalf("expected leaky-b (instance-axis leaker) evicted, got %+v", evicts)
+	}
+	if deletes := wdepstest.DeleteActions(e.CS); len(deletes) != 0 {
+		t.Fatalf("expected PolicyV1 eviction, got raw deletes: %+v", deletes)
 	}
 	if _, err := e.CS.CoreV1().Pods("app").Get(context.Background(),
 		"watcher-a", metav1.GetOptions{}); err != nil {
@@ -588,8 +598,8 @@ func TestInotifyEvictRailsNakedPVCAndMirror(t *testing.T) {
 					Pods: []corev1.Pod{*tc.pod}, PidsOnce: wdepstest.PidsOf(100),
 				})
 			}
-			if n := len(wdepstest.DeleteActions(e.CS)); n != 0 {
-				t.Fatalf("%s deleted despite eviction rail", tc.name)
+			if n := len(wdepstest.EvictActions(e.CS)) + len(wdepstest.DeleteActions(e.CS)); n != 0 {
+				t.Fatalf("%s evicted/deleted despite eviction rail", tc.name)
 			}
 			if !strings.Contains(e.LogLines(t), "protected by eviction rails") {
 				t.Fatalf("%s missing protection suspect log:\n%s", tc.name, e.LogLines(t))
@@ -1301,5 +1311,78 @@ func TestInotifyCmpOFD8000EqualWatchScaleDoesNotQuadraticBlowup(t *testing.T) {
 	}
 	if inotifyLatched(e) {
 		t.Fatal("1000 unique OFDs out of 8192 ceiling should not latch")
+	}
+}
+
+func TestInotifyEvictRespectsPDBAndUIDPrecondition(t *testing.T) {
+	e := fixture(t)
+	e.H.Cfg.Pressure.InotifyMaxInstancesCeiling = 100
+	e.H.Cfg.Pressure.InotifyEvictRunawayPod = true
+	writeInotifySysctls(t, e, 100, 8192)
+	uid := "123e4567-e89b-12d3-a456-426614174090"
+	isCtrl := true
+	leaky := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "app", Name: "pdb-inotify-leaky", UID: types.UID(uid),
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "leaky-rs", UID: "rs-uid-pdb", Controller: &isCtrl,
+		}},
+	}}
+	mkInotifyPID(t, e, 100, 96, 5, uid)
+	mkInotifyPID(t, e, 101, 4, 0, "")
+	if _, err := e.CS.CoreV1().Pods("app").Create(context.Background(), leaky, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	pdbBlocked := true
+	var evictUIDs []types.UID
+	e.CS.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
+		if action.GetSubresource() != "eviction" {
+			return false, nil, nil
+		}
+		if ev, ok := action.(k8stesting.CreateAction).GetObject().(*policyv1.Eviction); ok &&
+			ev.DeleteOptions != nil && ev.DeleteOptions.Preconditions != nil && ev.DeleteOptions.Preconditions.UID != nil {
+			evictUIDs = append(evictUIDs, *ev.DeleteOptions.Preconditions.UID)
+		}
+		if pdbBlocked {
+			return true, nil, apierrors.NewTooManyRequests("Cannot evict pod as it would violate the pod's disruption budget.", 0)
+		}
+		return false, nil, nil
+	})
+
+	runWithPods := func() {
+		e.H.Check(wdeps.CheckInotifyHygiene).Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true, APIOK: true,
+			Pods:     []corev1.Pod{*leaky},
+			PidsOnce: wdepstest.PidsOf(100, 101),
+		})
+	}
+
+	runWithPods() // cycle 1 pending
+	runWithPods() // cycle 2 confirmed -> PDB 429 defers gracefully
+	if got := testutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckInotifyHygiene, "pod_delete")); got != 0 {
+		t.Fatalf("pod_delete = %v, want 0 when PDB blocked eviction", got)
+	}
+	if logs := e.LogLines(t); strings.Contains(logs, "ACTION: inotify-pressure-hygiene evicted pod") {
+		t.Fatalf("ACTION logged despite PDB 429 refusal:\n%s", logs)
+	}
+	if !strings.Contains(e.LogLines(t), "deferred by PodDisruptionBudget") {
+		t.Fatalf("expected PDB deferral log:\n%s", e.LogLines(t))
+	}
+
+	// Lift PDB block and advance past 15m evict cooldown -> eviction succeeds with UID precondition & pod_delete label.
+	pdbBlocked = false
+	e.Now = e.Now.Add(20 * time.Minute)
+	runWithPods()
+	if got := testutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckInotifyHygiene, "pod_delete")); got != 1 {
+		t.Fatalf("pod_delete = %v, want 1 after successful eviction", got)
+	}
+	if !strings.Contains(e.LogLines(t), "ACTION: inotify-pressure-hygiene evicted pod app/pdb-inotify-leaky") {
+		t.Fatalf("missing preserved ACTION log:\n%s", e.LogLines(t))
+	}
+	if len(evictUIDs) != 2 || evictUIDs[1] != types.UID(uid) {
+		t.Fatalf("expected UID precondition %s on eviction, got %v", uid, evictUIDs)
+	}
+	if dels := wdepstest.DeleteActions(e.CS); len(dels) != 0 {
+		t.Fatalf("raw pod delete used instead of PolicyV1 eviction: %+v", dels)
 	}
 }

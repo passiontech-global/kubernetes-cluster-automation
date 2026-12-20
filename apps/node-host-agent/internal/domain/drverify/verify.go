@@ -217,6 +217,23 @@ func runAsPostgres(ctx context.Context, bin string, args ...string) (string, err
 	return hostexec.RunCombined(ctx, append([]string{bin}, args...)...)
 }
 
+// startScratchPostgres starts the ephemeral postgres instance with `-l`
+// redirecting postmaster stdout/stderr to a file inside pgDir. Without `-l`,
+// daemonized postgres inherits the RunCombined pipe FDs and causes Wait() to
+// fail with exec.ErrWaitDelay after pg_ctl exits.
+func startScratchPostgres(ctx context.Context, pgDir string, pgPort int) error {
+	pgOpts := scratchPGCtlOpts(pgPort)
+	logPath := filepath.Join(pgDir, "postmaster.log")
+	if out, err := runAsPostgres(ctx, "pg_ctl", "-D", pgDir, "-l", logPath, "-w", "-t", "60", "-o", pgOpts, "start"); err != nil {
+		logTail := ""
+		if lb, rerr := os.ReadFile(logPath); rerr == nil && len(bytes.TrimSpace(lb)) > 0 {
+			logTail = " | postmaster.log: " + hostctx.TailRunes(string(lb), 400)
+		}
+		return fmt.Errorf("pg_ctl start failed: %w: %s%s", err, hostctx.TailRunes(out, 400), logTail)
+	}
+	return nil
+}
+
 func chownPGDir(root string) error {
 	u, err := user.Lookup("postgres")
 	if err != nil {
@@ -329,9 +346,8 @@ func defaultRestoreAndVerifyPGDump(ctx context.Context, scratchDir, dumpPath, db
 	if out, err := runAsPostgres(ctx, "initdb", "-D", pgDir, "-U", "postgres"); err != nil {
 		return 0, 0, fmt.Errorf("initdb failed: %w: %s", err, hostctx.TailRunes(out, 400))
 	}
-	pgOpts := scratchPGCtlOpts(pgPort)
-	if out, err := runAsPostgres(ctx, "pg_ctl", "-D", pgDir, "-w", "-t", "60", "-o", pgOpts, "start"); err != nil {
-		return 0, 0, fmt.Errorf("pg_ctl start failed: %w: %s", err, hostctx.TailRunes(out, 400))
+	if err := startScratchPostgres(ctx, pgDir, pgPort); err != nil {
+		return 0, 0, err
 	}
 	if out, err := hostexec.RunCombined(ctx, "createdb", "-h", "127.0.0.1", "-p", portStr, "-U", "postgres", dbName); err != nil {
 		return 0, 0, fmt.Errorf("createdb failed: %w: %s", err, hostctx.TailRunes(out, 400))

@@ -24,6 +24,7 @@ func (b *Bridge) incInvestigation(source, status string) {
 func (b *Bridge) RenderPrometheus() string {
 	now := b.now()
 	dedupSize := b.dedup.pruneAndLen(now)
+	_ = b.fastPathDedup.pruneAndLen(now)
 
 	b.mu.Lock()
 	wh := make(map[[2]string]int64, len(b.webhooksReceived))
@@ -86,6 +87,19 @@ func (b *Bridge) RenderPrometheus() string {
 		lines = append(lines, fmt.Sprintf(`holmes_bridge_investigations_total{source="%s",status="%s"} %d`, k[0], k[1], inv[k]))
 	}
 
+	unauthDefault := 0
+	if strings.TrimSpace(b.cfg.WebhookAuthToken) == "" && !b.cfg.AllowUnauthenticatedWebhooks {
+		unauthDefault = 1
+	}
+	chatIDDefault := 0
+	if b.cfg.TelegramChatIDUsingDefault {
+		chatIDDefault = 1
+	}
+	threadIDDefault := 0
+	if b.cfg.TelegramThreadIDUsingDefault {
+		threadIDDefault = 1
+	}
+
 	lines = append(lines,
 		"# HELP holmes_bridge_rate_limit_cooldown_remaining_seconds Remaining HolmesGPT 429 cooldown seconds.",
 		"# TYPE holmes_bridge_rate_limit_cooldown_remaining_seconds gauge",
@@ -93,6 +107,11 @@ func (b *Bridge) RenderPrometheus() string {
 		"# HELP holmes_bridge_storm_coalesced_total Total storm-mode alert bursts coalesced into cascade investigations.",
 		"# TYPE holmes_bridge_storm_coalesced_total counter",
 		fmt.Sprintf("holmes_bridge_storm_coalesced_total %d", b.stormCoalescedTotal.Load()),
+		"# HELP holmes_bridge_deprecated_defaults_active 1 when a deprecated fallback default is active (will be removed in a future release).",
+		"# TYPE holmes_bridge_deprecated_defaults_active gauge",
+		fmt.Sprintf(`holmes_bridge_deprecated_defaults_active{kind="unauthenticated_webhooks"} %d`, unauthDefault),
+		fmt.Sprintf(`holmes_bridge_deprecated_defaults_active{kind="telegram_chat_id_default"} %d`, chatIDDefault),
+		fmt.Sprintf(`holmes_bridge_deprecated_defaults_active{kind="telegram_thread_id_default"} %d`, threadIDDefault),
 	)
 	return strings.Join(lines, "\n") + "\n"
 }

@@ -45,6 +45,12 @@ const (
 var (
 	// pod matchers — anchored like konnPodRe/dnsPodRe.
 	calicoNodePodRe = regexp.MustCompile(`^calico-node-[a-z0-9]+$`) // H7 felix
+	// Testable netns seams for fail-closed orphan-veth peer collection.
+	calicoInNetNS         = netlinkx.InNetNS
+	calicoNetlinkLinkList = netlink.LinkList
+	calicoUseNetlink      = func(d *wdeps.Deps) bool {
+		return (d.Cfg.ProcRoot == "" || d.Cfg.ProcRoot == "/proc") && os.Geteuid() == 0
+	}
 )
 
 // --- Check: calico-hygiene (calico-hygiene) ---
@@ -529,9 +535,19 @@ func gcCalicoOrphanVeths(d *wdeps.Deps, ctx context.Context, env *wdeps.CycleEnv
 			routeRefs, peerIfIndices, refsOK = collectCalicoLiveRefs(d, env)
 		}
 		if !refsOK {
+			d.State.AppendLog(
+				"suspect: calico-hygiene live ref collection inconclusive — aborting orphan veth delete")
 			break
 		}
-		if routeRefs[name] || isLiveNetnsPeer(d.Cfg.SysClassNet, name, peerIfIndices) {
+		if routeRefs[name] {
+			d.State.ClearBudget("veth-seen-" + name)
+			continue
+		}
+		peerLive, peerOK := isLiveNetnsPeer(d.Cfg.SysClassNet, name, peerIfIndices)
+		if !peerOK {
+			continue
+		}
+		if peerLive {
 			d.State.ClearBudget("veth-seen-" + name)
 			continue
 		}
@@ -566,7 +582,8 @@ func gcCalicoOrphanVeths(d *wdeps.Deps, ctx context.Context, env *wdeps.CycleEnv
 
 // collectCalicoLiveRefs gathers cali* interfaces referenced by host IPv4/IPv6
 // routing tables and peer ifindex values inside non-host (pod) network
-// namespaces. Fail-closed (ok=false) on unreadable non-missing proc route files.
+// namespaces. Fail-closed (ok=false) on unreadable proc route files, /proc PID
+// listing failures, netns enter errors, or non-ENOENT sysfs reads.
 func collectCalicoLiveRefs(d *wdeps.Deps, env *wdeps.CycleEnv) (map[string]bool, map[int]bool, bool) {
 	routeRefs := map[string]bool{}
 	if !readProcRouteIfaces(d.Proc.File(1, "net", "route"), 0, routeRefs) {
@@ -575,7 +592,10 @@ func collectCalicoLiveRefs(d *wdeps.Deps, env *wdeps.CycleEnv) (map[string]bool,
 	if !readProcRouteIfaces(d.Proc.File(1, "net", "ipv6_route"), 9, routeRefs) {
 		return nil, nil, false
 	}
-	peerIdx := collectPodNetnsPeerIfIndices(d, env)
+	peerIdx, peerOK := collectPodNetnsPeerIfIndices(d, env)
+	if !peerOK {
+		return nil, nil, false
+	}
 	return routeRefs, peerIdx, true
 }
 
@@ -604,36 +624,40 @@ func readProcRouteIfaces(path string, ifaceCol int, out map[string]bool) bool {
 	return true
 }
 
-func collectPodNetnsPeerIfIndices(d *wdeps.Deps, env *wdeps.CycleEnv) map[int]bool {
+func collectPodNetnsPeerIfIndices(d *wdeps.Deps, env *wdeps.CycleEnv) (map[int]bool, bool) {
 	out := map[int]bool{}
-	var pids []int
-	if env != nil && env.PidsOnce != nil {
-		pids = env.PidsOnce()
-	} else {
-		pids, _ = d.Proc.PIDs()
+	pids, pidsOK := d.CyclePIDs(env)
+	if !pidsOK {
+		return nil, false
 	}
-	hostIno, hasHostIno := netnsInode(d.Proc.File(1, "ns", "net"))
+	hostIno, hasHostIno, hostNonENOENT := netnsInodeChecked(d.Proc.File(1, "ns", "net"))
+	if hostNonENOENT {
+		return nil, false
+	}
 	seenNS := map[uint64]bool{}
 	if hasHostIno {
 		seenNS[hostIno] = true
 	}
-	useNetlink := (d.Cfg.ProcRoot == "" || d.Cfg.ProcRoot == "/proc") && os.Geteuid() == 0
+	useNetlink := calicoUseNetlink(d)
 	for _, pid := range pids {
 		if pid <= 1 {
 			continue
 		}
-		ino, ok := netnsInode(d.Proc.File(pid, "ns", "net"))
+		ino, ok, nonENOENT := netnsInodeChecked(d.Proc.File(pid, "ns", "net"))
+		if nonENOENT {
+			return nil, false
+		}
 		if ok {
 			if seenNS[ino] {
 				continue
 			}
-			seenNS[ino] = true
 		} else if hasHostIno {
 			continue
 		}
+		netlinkOK := false
 		if useNetlink {
-			_ = netlinkx.InNetNS(pid, func() error {
-				links, err := netlink.LinkList()
+			nerr := calicoInNetNS(pid, func() error {
+				links, err := calicoNetlinkLinkList()
 				if err != nil {
 					return err
 				}
@@ -644,35 +668,57 @@ func collectPodNetnsPeerIfIndices(d *wdeps.Deps, env *wdeps.CycleEnv) map[int]bo
 				}
 				return nil
 			})
+			if nerr != nil {
+				if procfs.IsGone(nerr) {
+					continue
+				}
+				return nil, false
+			}
+			netlinkOK = true
 		}
 		netDir := d.Proc.File(pid, "root", "sys", "class", "net")
 		ifaces, err := os.ReadDir(netDir)
 		if err != nil {
+			if !netlinkOK && !os.IsNotExist(err) && !procfs.IsGone(err) {
+				return nil, false
+			}
+			if ok && netlinkOK {
+				seenNS[ino] = true
+			}
 			continue
 		}
 		for _, iface := range ifaces {
-			raw, err := os.ReadFile(filepath.Join(netDir, iface.Name(), "iflink"))
-			if err != nil {
+			raw, rerr := os.ReadFile(filepath.Join(netDir, iface.Name(), "iflink"))
+			if rerr != nil {
+				if !netlinkOK && !os.IsNotExist(rerr) && !procfs.IsGone(rerr) {
+					return nil, false
+				}
 				continue
 			}
-			if idx, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && idx > 0 {
+			if idx, perr := strconv.Atoi(strings.TrimSpace(string(raw))); perr == nil && idx > 0 {
 				out[idx] = true
 			}
 		}
+		if ok {
+			seenNS[ino] = true
+		}
 	}
-	return out
+	return out, true
 }
 
-func isLiveNetnsPeer(sysClassNet, name string, peerIfIndices map[int]bool) bool {
+func isLiveNetnsPeer(sysClassNet, name string, peerIfIndices map[int]bool) (live, ok bool) {
 	if len(peerIfIndices) == 0 {
-		return false
+		return false, true
 	}
 	raw, err := os.ReadFile(filepath.Join(sysClassNet, name, "ifindex"))
 	if err != nil {
-		return false
+		return false, false
 	}
 	idx, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-	return err == nil && idx > 0 && peerIfIndices[idx]
+	if err != nil || idx <= 0 {
+		return false, false
+	}
+	return peerIfIndices[idx], true
 }
 
 func exitCalicoVethLeakLatch(d *wdeps.Deps) {

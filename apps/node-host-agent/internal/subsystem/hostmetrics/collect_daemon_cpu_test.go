@@ -97,3 +97,45 @@ func TestSystemDaemonCPURatioBackgroundRefreshAndBurstSuppression(t *testing.T) 
 		t.Fatalf("Collect() should serve atomic background snapshot without walking /proc, got=%v found=%v", cachedKubelet, found)
 	}
 }
+
+// Regression test for 30s latch ticks consuming the 60s-cached /proc snapshot:
+// intermediate ticks must skip unchanged snapshots instead of computing ratio=0
+// and wiping overSince every 60s, so a 10m sustained >1.0-core daemon triggers.
+func TestSystemDaemonCPU30sTicksWith60sCachedSnapshotTriggers10mWarning(t *testing.T) {
+	cfg, dirs := fixture(t)
+	fc, cell := newFakeClock(time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC))
+	cfg.Clock = cell
+	cfg.WatchdogLogFile = filepath.Join(dirs["state"], "watchdog.log")
+	c := New(cfg)
+
+	var utime uint64 = 1000
+	writeDaemonStat(t, cfg.ProcRoot, 101, "kubelet", utime, 0, 42)
+
+	// Baseline tick at t=0.
+	procs, ok := c.refreshProcSnapshot()
+	c.refreshSystemDaemonCPU(procs, ok)
+
+	// 24 ticks × 30s = 12m total; kubelet burns 2.0 cores steadily (6000 ticks per 30s).
+	for tick := 1; tick <= 24; tick++ {
+		fc.Advance(30 * time.Second)
+		utime += 6000
+		writeDaemonStat(t, cfg.ProcRoot, 101, "kubelet", utime, 0, 42)
+		procs, ok = c.refreshProcSnapshot()
+		c.refreshSystemDaemonCPU(procs, ok)
+
+		if tick >= 2 {
+			ratio, found := metricValue(t, c, "node_agent_system_daemon_cpu_ratio", map[string]string{"daemon": "kubelet"})
+			if !found || math.Abs(ratio-2.0) > 0.05 {
+				t.Fatalf("tick=%d ratio=%v found=%v want ~2.0 (must not drop to 0 on cached 30s tick)", tick, ratio, found)
+			}
+		}
+	}
+
+	logBytes, err := os.ReadFile(cfg.WatchdogLogFile)
+	if err != nil {
+		t.Fatalf("read watchdog log: %v", err)
+	}
+	if !strings.Contains(string(logBytes), "suspect: system daemon kubelet cpu_ratio=") {
+		t.Fatalf("expected 10m sustained high-CPU warning across 30s ticks, got log: %q", string(logBytes))
+	}
+}

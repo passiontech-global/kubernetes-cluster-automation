@@ -380,26 +380,42 @@ func (b *Bridge) prepareSelfHealJob(w http.ResponseWriter, raw []byte) (Job, []s
 }
 
 func (b *Bridge) maybeSendSelfHealCriticalAlertAsync(p SelfHealPayload) {
+	key := ""
+	var reservedAt time.Time
 	if b.cfg.DedupTTL > 0 {
-		if ok, _ := b.fastPathDedup.reserveOne(SelfHealDedupKey(p), b.now()); !ok {
+		key = SelfHealDedupKey(p)
+		ok, ts := b.fastPathDedup.reserveOne(key, b.now())
+		if !ok {
 			return
 		}
+		reservedAt = ts
 	}
-	b.sendSelfHealCriticalAlertAsync(p)
+	b.sendSelfHealCriticalAlertItem(fastPathItem{
+		payload:    p,
+		dedupKey:   key,
+		reservedAt: reservedAt,
+	})
 }
 
 func (b *Bridge) sendSelfHealCriticalAlertAsync(p SelfHealPayload) {
+	b.sendSelfHealCriticalAlertItem(fastPathItem{payload: p})
+}
+
+func (b *Bridge) sendSelfHealCriticalAlertItem(item fastPathItem) {
 	b.fastPathMu.Lock()
 	if len(b.fastPathQueue) >= defaultFastPathQueueSize {
 		b.fastPathMu.Unlock()
+		if b.cfg.DedupTTL > 0 && item.dedupKey != "" && !item.reservedAt.IsZero() {
+			b.fastPathDedup.rollback([]string{item.dedupKey}, item.reservedAt)
+		}
 		logx.For("holmesgpt-bridge").Warn("selfheal fast-path queue full; skipping immediate telegram alert",
 			"source", "selfheal",
-			"title", BuildSelfHealTitle(p),
+			"title", BuildSelfHealTitle(item.payload),
 		)
 		return
 	}
 	b.fastPathWG.Add(1)
-	b.fastPathQueue = append(b.fastPathQueue, p)
+	b.fastPathQueue = append(b.fastPathQueue, item)
 	if b.fastPathWorkers < defaultFastPathMaxConcurrency {
 		b.fastPathWorkers++
 		go b.runFastPathWorker()
@@ -424,25 +440,34 @@ func (b *Bridge) runFastPathWorker() {
 			b.fastPathMu.Unlock()
 			return
 		}
-		p := b.fastPathQueue[0]
+		item := b.fastPathQueue[0]
 		copy(b.fastPathQueue, b.fastPathQueue[1:])
-		b.fastPathQueue[len(b.fastPathQueue)-1] = SelfHealPayload{}
+		b.fastPathQueue[len(b.fastPathQueue)-1] = fastPathItem{}
 		b.fastPathQueue = b.fastPathQueue[:len(b.fastPathQueue)-1]
 		b.fastPathMu.Unlock()
 
 		func() {
 			defer b.fastPathWG.Done()
-			b.deliverFastPath(p)
+			b.deliverFastPath(item)
 		}()
 	}
 }
 
-func (b *Bridge) deliverFastPath(p SelfHealPayload) {
-	title := BuildSelfHealTitle(p)
-	body := BuildSelfHealFastPathBody(p)
-	ctx, cancel := context.WithTimeout(context.Background(), defaultSelfHealFastPathTimeout)
+func (b *Bridge) deliverFastPath(item fastPathItem) {
+	title := BuildSelfHealTitle(item.payload)
+	body := BuildSelfHealFastPathBody(item.payload)
+	timeout := b.fastPathDrainBudget
+	if timeout <= 0 {
+		timeout = defaultSelfHealFastPathTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	if err := b.sendTelegramWithFallback(ctx, title, body, true); err != nil {
+		if b.cfg.DedupTTL > 0 && item.dedupKey != "" && !item.reservedAt.IsZero() {
+			cooldown := min(telegramFailureCooldown, b.cfg.DedupTTL)
+			now := b.now()
+			b.fastPathDedup.shorten([]string{item.dedupKey}, item.reservedAt, now.Add(cooldown), now)
+		}
 		b.incInvestigation("selfheal", "telegram_error")
 		logx.For("holmesgpt-bridge").Warn("selfheal fast-path telegram delivery failed",
 			"source", "selfheal",
@@ -454,7 +479,7 @@ func (b *Bridge) deliverFastPath(p SelfHealPayload) {
 
 func (b *Bridge) waitFastPath(budget time.Duration) {
 	if budget <= 0 {
-		budget = defaultShutdownDrainBudget
+		budget = defaultFastPathDrainBudget
 	}
 	done := make(chan struct{})
 	go func() {
@@ -537,14 +562,14 @@ func (b *Bridge) StartWorker(ctx context.Context) <-chan struct{} {
 			if ctx.Err() != nil {
 				b.flushStormOnShutdown()
 				b.drainQueue(ctx, nil)
-				b.waitFastPath(b.shutdownDrainBudget)
+				b.waitFastPath(b.fastPathDrainBudget)
 				return
 			}
 			if job, ok := b.tryDequeueJob(); ok {
 				if ctx.Err() != nil {
 					b.flushStormOnShutdown()
 					b.drainQueue(ctx, &job)
-					b.waitFastPath(b.shutdownDrainBudget)
+					b.waitFastPath(b.fastPathDrainBudget)
 					return
 				}
 				jobCtx, jobCancel := withShutdownGrace(ctx, b.shutdownDrainBudget)
@@ -556,7 +581,7 @@ func (b *Bridge) StartWorker(ctx context.Context) <-chan struct{} {
 			case <-ctx.Done():
 				b.flushStormOnShutdown()
 				b.drainQueue(ctx, nil)
-				b.waitFastPath(b.shutdownDrainBudget)
+				b.waitFastPath(b.fastPathDrainBudget)
 				return
 			case <-b.queue.Notify():
 			}
@@ -583,11 +608,22 @@ func runWithHandlerWrapper(ctx context.Context, cfg Config, wrapWebhook func(htt
 	if strings.TrimSpace(cfg.TelegramAPIBase) != "" && !isValidHTTPURL(cfg.TelegramAPIBase) {
 		return errors.New("holmesgpt-bridge invalid TELEGRAM_API_BASE: http/https scheme and host required")
 	}
-	if strings.TrimSpace(cfg.WebhookAuthToken) == "" {
+	if strings.TrimSpace(cfg.WebhookAuthToken) == "" && !cfg.AllowUnauthenticatedWebhooks {
 		if strings.TrimSpace(cfg.SelfHealWebhookAuthToken) == "" {
-			log.Warn("WEBHOOK_AUTH_TOKEN is unset; /webhook/* endpoints are unauthenticated")
+			log.Warn("DEPRECATION: WEBHOOK_AUTH_TOKEN is unset and ALLOW_UNAUTHENTICATED_WEBHOOKS is not true; /webhook/* endpoints are unauthenticated (future releases will fail closed)")
 		} else {
-			log.Warn("WEBHOOK_AUTH_TOKEN is unset; /webhook/alertmanager and /webhook/flux are unauthenticated")
+			log.Warn("DEPRECATION: WEBHOOK_AUTH_TOKEN is unset and ALLOW_UNAUTHENTICATED_WEBHOOKS is not true; /webhook/alertmanager and /webhook/flux are unauthenticated (future releases will fail closed)")
+		}
+	}
+	if cfg.TelegramChatIDUsingDefault {
+		log.Warn("DEPRECATION: TELEGRAM_CHAT_ID is unset; using built-in default chat ID (explicitly configure TELEGRAM_CHAT_ID before future releases remove this default)")
+	}
+	if cfg.TelegramThreadIDUsingDefault {
+		log.Warn("DEPRECATION: TELEGRAM_THREAD_ID is unset; using built-in default thread ID (explicitly configure TELEGRAM_THREAD_ID or set it empty before future releases remove this default)")
+	}
+	if tid := strings.TrimSpace(cfg.TelegramThreadID); tid != "" {
+		if _, err := strconv.ParseInt(tid, 10, 64); err != nil {
+			log.Warn("TELEGRAM_THREAD_ID is not numeric; message_thread_id will be omitted from Telegram requests", "telegram_thread_id", RedactSensitiveText(tid))
 		}
 	}
 

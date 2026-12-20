@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,6 +31,7 @@ import (
 
 const (
 	defaultMountProbeTimeout       = 3 * time.Second
+	defaultMountRoundBudget        = 15 * time.Second
 	mountHungSuspectGap            = 30 * time.Minute
 	maxMountHungDetailLen          = 200
 	waitDelayFallbackHold          = 5 * time.Minute
@@ -62,6 +64,10 @@ type NetworkMountHungCheck struct {
 	// ProbeTimeout bounds each statfs probe attempt; <= 0 defaults to 3s.
 	// Exported so external -race tests can run fast deterministic hangs.
 	ProbeTimeout time.Duration
+	// RoundBudget bounds total wall time spent probing across all mounts in one
+	// cycle so multi-mount outages cannot blow the 60s cycle budget; <= 0
+	// defaults to 15s. Remaining mounts preserve prior state until next cycle.
+	RoundBudget time.Duration
 	// WaitDelayHold bounds how long an unkillable ErrWaitDelay flight holds its
 	// inflight slot when no leaked child PID could be matched in /proc;
 	// <= 0 defaults to 5m.
@@ -110,7 +116,13 @@ func (c *NetworkMountHungCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 
 	outcomes := make([]mountProbeOutcome, len(targets))
-	anyInconclusive := false
+	roundBudget := c.RoundBudget
+	if roundBudget <= 0 {
+		roundBudget = defaultMountRoundBudget
+	}
+	roundCtx, roundCancel := context.WithTimeout(ctx, roundBudget)
+	defer roundCancel()
+
 	var prePIDs map[int]leakedPID
 	getPrePIDs := func() map[int]leakedPID {
 		if prePIDs == nil {
@@ -118,18 +130,30 @@ func (c *NetworkMountHungCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		}
 		return prePIDs
 	}
+	conclusiveCount := 0
+	var inconclusiveMounts []string
 	for i, target := range targets {
-		outcomes[i] = c.probeMount(ctx, target.Mountpoint, getPrePIDs)
+		if ctx.Err() != nil {
+			break
+		}
+		if roundCtx.Err() != nil {
+			outcomes[i] = mountProbeInconclusive
+			inconclusiveMounts = append(inconclusiveMounts, target.Mountpoint)
+			continue
+		}
+		outcomes[i] = c.probeMount(roundCtx, target.Mountpoint, getPrePIDs)
 		if outcomes[i] == mountProbeHung {
 			// Force a fresh /proc baseline for subsequent mounts so any child PID
 			// leaked by this hung mount cannot be attributed to later targets.
 			prePIDs = nil
 		}
 		if outcomes[i] == mountProbeInconclusive {
-			anyInconclusive = true
+			inconclusiveMounts = append(inconclusiveMounts, target.Mountpoint)
+		} else {
+			conclusiveCount++
 		}
 	}
-	if anyInconclusive || ctx.Err() != nil {
+	if ctx.Err() != nil || conclusiveCount == 0 {
 		if ctx.Err() == nil {
 			c.d.State.SuspectLog(wdeps.CheckNetworkMountHung+"-probe",
 				"suspect: network-mount-hung statfs probe inconclusive — preserving state",
@@ -137,6 +161,21 @@ func (c *NetworkMountHungCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		}
 		c.d.CycleResult(wdeps.CheckNetworkMountHung, "abort")
 		return
+	}
+	if len(inconclusiveMounts) > 0 {
+		c.d.State.SuspectLog(wdeps.CheckNetworkMountHung+"-probe",
+			fmt.Sprintf("suspect: network-mount-hung statfs probe inconclusive for %s — preserving state for inconclusive mount(s)",
+				strings.Join(inconclusiveMounts, ",")),
+			mountHungSuspectGap)
+	}
+
+	prevHung := make(map[string]wdeps.NetworkMountHungEntry, len(c.d.Series.NetworkMountHung))
+	for _, h := range c.d.Series.NetworkMountHung {
+		prevHung[h.Mountpoint] = h
+	}
+	prevStale := make(map[string]wdeps.NetworkMountStaleEntry, len(c.d.Series.NetworkMountStale))
+	for _, s := range c.d.Series.NetworkMountStale {
+		prevStale[s.Mountpoint] = s
 	}
 
 	consecNeeded := max(c.d.Cfg.ConsecNeeded, 2)
@@ -146,6 +185,15 @@ func (c *NetworkMountHungCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	for i, target := range targets {
 		live[target.Mountpoint] = true
 		switch outcomes[i] {
+		case mountProbeInconclusive:
+			// Preserve prior streak and confirmed series for this mount without
+			// blinding sibling mounts (e.g. rootless FUSE EACCES alongside hung NFS).
+			if prev, ok := prevHung[target.Mountpoint]; ok {
+				confirmed = append(confirmed, prev)
+			}
+			if prev, ok := prevStale[target.Mountpoint]; ok {
+				staleConfirmed = append(staleConfirmed, prev)
+			}
 		case mountProbeHealthy:
 			c.streaks.Reset(target.Mountpoint)
 			c.staleStreaks.Reset(target.Mountpoint)

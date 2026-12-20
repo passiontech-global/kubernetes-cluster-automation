@@ -509,3 +509,83 @@ func TestRunCorruptDatabasus1PasswordB64Fails(t *testing.T) {
 		t.Fatalf("expected databasus state=failed in metrics, got:\n%s", cm.Data["metrics"])
 	}
 }
+
+func TestStartScratchPostgresRedirectsLogAvoidsWaitDelay(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("fake pg_ctl in PATH requires non-root execution without su-exec/gosu")
+	}
+	binDir := t.TempDir()
+	pgDir := t.TempDir()
+	pidFile := filepath.Join(pgDir, "child.pid")
+	argsFile := filepath.Join(pgDir, "args.txt")
+
+	// Realistic fake pg_ctl that spawns a long-lived background child:
+	// - when -l <log> is passed, redirects child stdio to the logfile (matching real pg_ctl -l)
+	// - if -l were omitted, child would inherit stdout/stderr pipes and trigger exec.ErrWaitDelay
+	script := `#!/bin/sh
+printf '%s\n' "$*" > "` + argsFile + `"
+log=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-l" ]; then
+    log="$a"
+  fi
+  prev="$a"
+done
+if [ -n "$FAKE_PG_CTL_FAIL" ]; then
+  if [ -n "$log" ]; then
+    echo "FATAL: simulated postmaster startup failure" > "$log"
+  fi
+  echo "pg_ctl: could not start server" >&2
+  exit 1
+fi
+if [ -z "$log" ]; then
+  sleep 30 &
+  echo $! > "` + pidFile + `"
+  exit 0
+fi
+sleep 30 </dev/null >>"$log" 2>&1 &
+echo $! > "` + pidFile + `"
+echo "server started"
+exit 0
+`
+	pgCtlPath := filepath.Join(binDir, "pg_ctl")
+	if err := os.WriteFile(pgCtlPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if b, err := os.ReadFile(pidFile); err == nil {
+			var pid int
+			if _, err := fmt.Sscanf(strings.TrimSpace(string(b)), "%d", &pid); err == nil && pid > 0 {
+				if p, err := os.FindProcess(pid); err == nil {
+					_ = p.Kill()
+				}
+			}
+		}
+	})
+
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	start := time.Now()
+	if err := startScratchPostgres(t.Context(), pgDir, 55432); err != nil {
+		t.Fatalf("startScratchPostgres failed (possible ErrWaitDelay from open pipe): %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 3*time.Second {
+		t.Fatalf("startScratchPostgres took %v — background child held pipe open", elapsed)
+	}
+	gotArgs, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLog := filepath.Join(pgDir, "postmaster.log")
+	if !strings.Contains(string(gotArgs), "-l "+wantLog) {
+		t.Fatalf("pg_ctl args missing -l %s: %q", wantLog, string(gotArgs))
+	}
+
+	// Failure path must include postmaster.log tail for diagnostics.
+	t.Setenv("FAKE_PG_CTL_FAIL", "1")
+	err = startScratchPostgres(t.Context(), pgDir, 55432)
+	if err == nil || !strings.Contains(err.Error(), "FATAL: simulated postmaster startup failure") {
+		t.Fatalf("expected postmaster.log tail in error, got: %v", err)
+	}
+}

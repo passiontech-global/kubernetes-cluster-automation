@@ -390,3 +390,43 @@ func TestBunPrunerSkipsBucketUnderInstallLease(t *testing.T) {
 	}
 	ccMissing(t, coldPkg)
 }
+
+func TestBunInstallActiveFIFODoesNotHang(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("bun-fifo"))
+	bunDir := filepath.Join(sc, "bun")
+	oldPkg := filepath.Join(bunDir, "old@1.0.0@@@1")
+	ccFile(t, filepath.Join(oldPkg, "index.js"), 4096, 30*24*time.Hour)
+	ccDir(t, oldPkg, 30*24*time.Hour)
+
+	fifoPath := filepath.Join(bunDir, bunInstallLeaseName)
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+
+	bunRoot, err := os.OpenRoot(bunDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = bunRoot.Close() }()
+
+	done := make(chan bool, 1)
+	go func() {
+		done <- bunInstallActive(bunRoot)
+	}()
+	select {
+	case active := <-done:
+		if active {
+			t.Fatal("FIFO .install-lease must not report active")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("bunInstallActive blocked indefinitely on FIFO .install-lease (missing O_NONBLOCK)")
+	}
+
+	// End-to-end Sweep also finishes promptly and prunes aged packages.
+	p := ccPruner(t, nil)
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatalf("Sweep with FIFO .install-lease failed: %v", err)
+	}
+	ccMissing(t, oldPkg)
+}

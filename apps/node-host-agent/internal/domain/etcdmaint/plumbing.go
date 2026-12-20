@@ -75,6 +75,10 @@ type Config struct {
 	// the required manual follow-up instead of taking the downtime.
 	// Wins over ForceOffline.
 	OnlineOnly bool
+	// AllowCorrupt is an explicit break-glass override permitting
+	// compact/defrag/disarm even when etcd reports a CORRUPT alarm.
+	// Default false: Run aborts fail-closed before any mutation.
+	AllowCorrupt bool
 	// CallTimeout caps each spawned command's context; <=0 → 10min.
 	CallTimeout time.Duration
 
@@ -186,14 +190,26 @@ func (r *rescuer) systemctl(ctx context.Context, action string) ([]byte, error) 
 // printAlarmList streams `alarm list` output (tolerated — the
 // script's `|| true`); empty output prints the fallback note.
 func (r *rescuer) printAlarmList(ctx context.Context, emptyNote string) {
+	_, _ = r.readAndPrintAlarmList(ctx, emptyNote)
+}
+
+// readAndPrintAlarmList runs `alarm list`, writes its output (or emptyNote)
+// to r.out, and returns the raw stdout + error so callers can fail-closed on
+// CORRUPT alarms before mutating or disarming etcd.
+func (r *rescuer) readAndPrintAlarmList(ctx context.Context, emptyNote string) ([]byte, error) {
 	al, err := r.etcdctl(ctx, "", "alarm", "list")
 	if err != nil {
 		_, _ = fmt.Fprintf(r.out, "(alarm list error: %v)\n", err)
-		return
+		return nil, err
 	}
 	if len(bytes.TrimSpace(al)) == 0 {
 		_, _ = fmt.Fprintln(r.out, emptyNote)
-		return
+		return al, nil
 	}
 	_, _ = r.out.Write(al)
+	return al, nil
+}
+
+func hasCorruptAlarm(raw []byte) bool {
+	return strings.Contains(strings.ToUpper(string(raw)), "CORRUPT")
 }

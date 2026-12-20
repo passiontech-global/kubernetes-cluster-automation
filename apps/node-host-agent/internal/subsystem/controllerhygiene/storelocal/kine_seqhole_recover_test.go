@@ -449,3 +449,42 @@ func TestKineSeqHoleRecoverRunsWhenJournalUnreadable(t *testing.T) {
 		t.Fatalf("expected recovery to run despite unreadable journald, got %v", e.Rst)
 	}
 }
+
+func TestKineSeqHoleRecoverRespectsAndSpendsSharedFileRateRestart(t *testing.T) {
+	t.Run("blocked_when_shared_restart_budget_in_cooldown", func(t *testing.T) {
+		e, cs := setupSeqHoleFixture(t, "ctrl-1")
+		e.H.Cfg.KineSeqHole.RecoverEnabled = true
+		seedWedgedAndStorm(t, e, cs, false)
+		// Another controller check recently restarted k0scontroller.service.
+		e.H.State.RateSpend(cdeps.FileRateRestart)
+
+		e.H.Check(cdeps.CheckKineTTL).Run(context.Background())
+		if e.RstN() != 0 {
+			t.Fatalf("seqhole recovery double-bounced k0scontroller despite FileRateRestart cooldown: %v", e.Rst)
+		}
+		if got := promtest.ToFloat64(e.H.Actions.WithLabelValues(cdeps.CheckKineTTL, "seqhole_cooldown")); got != 1 {
+			t.Fatalf("seqhole_cooldown=%v want 1", got)
+		}
+		leases, _ := cs.CoordinationV1().Leases("kube-system").List(context.Background(), metav1.ListOptions{})
+		if len(leases.Items) != 0 {
+			t.Fatalf("must not acquire Lease when FileRateRestart is in cooldown: %+v", leases.Items)
+		}
+	})
+
+	t.Run("spends_shared_restart_budget_on_recovery", func(t *testing.T) {
+		e, cs := setupSeqHoleFixture(t, "ctrl-1")
+		e.H.Cfg.KineSeqHole.RecoverEnabled = true
+		seedWedgedAndStorm(t, e, cs, false)
+
+		e.H.Check(cdeps.CheckKineTTL).Run(context.Background())
+		if e.RstN() != 1 {
+			t.Fatalf("expected 1 restart, got %v", e.Rst)
+		}
+		if e.H.State.Epoch(filepath.Join(e.State, cdeps.FileRateRestart)) == 0 {
+			t.Fatal("seqhole recovery did not spend shared FileRateRestart budget")
+		}
+		if e.H.State.Epoch(filepath.Join(e.State, cdeps.FileRateKineSeqHoleRecover)) == 0 {
+			t.Fatal("seqhole recovery did not spend FileRateKineSeqHoleRecover budget")
+		}
+	})
+}

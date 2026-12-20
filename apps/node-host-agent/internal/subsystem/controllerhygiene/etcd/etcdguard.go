@@ -188,6 +188,10 @@ func (c *GuardCheck) Run(ctx context.Context) {
 					return
 				}
 			}
+			if _, ok := c.checkPreMaintSnapshotHeadroom(st.dbSize); !ok {
+				c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "snapshot_error").Inc()
+				return
+			}
 			held, msg, label := c.acquireDefragLease(ctx)
 			switch {
 			case held:
@@ -360,6 +364,10 @@ func (c *GuardCheck) maybeFragDefrag(ctx context.Context, st etcdStatusInfo, aer
 			}
 		} else {
 			c.resetLeaderDeferCycle()
+		}
+		if _, ok := c.checkPreMaintSnapshotHeadroom(st.dbSize); !ok {
+			c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "snapshot_error").Inc()
+			return
 		}
 		held, reason, label := c.acquireDefragLease(ctx)
 		if !held {

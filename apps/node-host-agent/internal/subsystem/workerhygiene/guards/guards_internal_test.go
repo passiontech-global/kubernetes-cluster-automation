@@ -752,6 +752,116 @@ func TestGcCalicoOrphanVethsCapsPerCycleAndSkipsLiveRoutesOrNetnsPeers(t *testin
 	}
 }
 
+func TestGcCalicoOrphanVethsFailsClosedOnProcAndNetnsErrors(t *testing.T) {
+	setupConfirmedVeth := func(t *testing.T) (*wdeps.Deps, *wdepstest.Fixture) {
+		t.Helper()
+		d, f := gDeps(t)
+		vethDir := filepath.Join(d.Cfg.SysClassNet, "calilive01")
+		if err := os.MkdirAll(vethDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		wdepstest.WriteFile(t, filepath.Join(vethDir, "carrier"), "0\n")
+		wdepstest.WriteFile(t, filepath.Join(vethDir, "ifindex"), "203\n")
+		// Pre-stamp expired confirm marker so the very next call reaches collectCalicoLiveRefs.
+		gcCalicoOrphanVeths(d, context.Background(), nil)
+		f.Now = f.Now.Add(time.Hour)
+		return d, f
+	}
+
+	t.Run("pids_ok_false_aborts_veth_delete", func(t *testing.T) {
+		d, f := setupConfirmedVeth(t)
+		ce := &wdeps.CycleEnv{
+			PidsOnce: func() []int { return nil },
+			PidsOK:   func() bool { return false },
+		}
+		gcCalicoOrphanVeths(d, context.Background(), ce)
+		if f.LinkDelRan("calilive01") {
+			t.Fatal("live veth deleted when CycleEnv.PidsOK() == false")
+		}
+	})
+
+	t.Run("proc_pids_error_aborts_veth_delete", func(t *testing.T) {
+		d, f := setupConfirmedVeth(t)
+		d.Proc = procfs.New(filepath.Join(t.TempDir(), "missing-proc"))
+		gcCalicoOrphanVeths(d, context.Background(), nil)
+		if f.LinkDelRan("calilive01") {
+			t.Fatal("live veth deleted when Proc.PIDs() returned error")
+		}
+	})
+
+	t.Run("in_netns_error_aborts_veth_delete", func(t *testing.T) {
+		d, f := setupConfirmedVeth(t)
+		if err := os.MkdirAll(filepath.Join(d.Cfg.ProcRoot, "1", "ns"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		wdepstest.WriteFile(t, filepath.Join(d.Cfg.ProcRoot, "1", "ns", "net"), "host-ns")
+		if err := os.MkdirAll(filepath.Join(d.Cfg.ProcRoot, "4242", "ns"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		wdepstest.WriteFile(t, filepath.Join(d.Cfg.ProcRoot, "4242", "ns", "net"), "pod-ns")
+
+		origUse := calicoUseNetlink
+		origIn := calicoInNetNS
+		t.Cleanup(func() {
+			calicoUseNetlink = origUse
+			calicoInNetNS = origIn
+		})
+		calicoUseNetlink = func(*wdeps.Deps) bool { return true }
+		calicoInNetNS = func(int, func() error) error {
+			return errors.New("setns: operation not permitted")
+		}
+
+		gcCalicoOrphanVeths(d, context.Background(), nil)
+		if f.LinkDelRan("calilive01") {
+			t.Fatal("live veth deleted when netlinkx.InNetNS failed")
+		}
+	})
+
+	t.Run("unreadable_sysfs_net_or_ifindex_aborts_veth_delete", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		d, f := setupConfirmedVeth(t)
+		if err := os.MkdirAll(filepath.Join(d.Cfg.ProcRoot, "1", "ns"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		wdepstest.WriteFile(t, filepath.Join(d.Cfg.ProcRoot, "1", "ns", "net"), "host-ns")
+		podNetDir := filepath.Join(d.Cfg.ProcRoot, "4242", "root", "sys", "class", "net")
+		if err := os.MkdirAll(podNetDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(d.Cfg.ProcRoot, "4242", "ns"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		wdepstest.WriteFile(t, filepath.Join(d.Cfg.ProcRoot, "4242", "ns", "net"), "pod-ns")
+		if err := os.Chmod(podNetDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(podNetDir, 0o755) })
+
+		gcCalicoOrphanVeths(d, context.Background(), nil)
+		if f.LinkDelRan("calilive01") {
+			t.Fatal("live veth deleted when pod /root/sys/class/net returned EACCES")
+		}
+
+		// Restore pod sysfs with peer iflink 999, then make host veth ifindex unreadable.
+		if err := os.Chmod(podNetDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		wdepstest.WriteFile(t, filepath.Join(podNetDir, "eth0", "iflink"), "999\n")
+		ifIdxPath := filepath.Join(d.Cfg.SysClassNet, "calilive01", "ifindex")
+		if err := os.Chmod(ifIdxPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(ifIdxPath, 0o644) })
+
+		gcCalicoOrphanVeths(d, context.Background(), nil)
+		if f.LinkDelRan("calilive01") {
+			t.Fatal("live veth deleted when sysfs ifindex returned EACCES")
+		}
+	})
+}
+
 // --- calico.go: checkWireguardCali (calico-wireguard-datapath-guard) ---
 
 // wgIface writes the wireguard.cali sysfs pair the detector reads.

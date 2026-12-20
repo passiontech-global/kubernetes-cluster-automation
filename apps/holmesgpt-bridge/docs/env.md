@@ -5,11 +5,12 @@
 | `HOST` | `0.0.0.0` | HTTP bind host for the webhook/metrics server. |
 | `PORT` | `8080` | HTTP listen port for `/webhook/alertmanager`, `/webhook/flux`, `/webhook/selfheal`, `/healthz`, `/readyz`, and `/metrics` (when `METRICS_PORT` is empty). |
 | `METRICS_PORT` | _(empty)_ | Optional dedicated listen port on `HOST` for `/metrics`; when non-empty, `/metrics` is removed from `PORT`. |
-| `WEBHOOK_AUTH_TOKEN` | _(empty)_ | Optional shared secret for `/webhook/*` (`Authorization: Bearer <token>` or `X-Webhook-Signature-256: sha256=<hmac>`); logs a startup warning when unset. |
+| `WEBHOOK_AUTH_TOKEN` | _(empty)_ | Shared secret for `/webhook/*` (`Authorization: Bearer <token>` or `X-Webhook-Signature-256: sha256=<hmac>`); emits a deprecation warning when unset unless `ALLOW_UNAUTHENTICATED_WEBHOOKS=true` (future releases will fail closed). |
 | `SELFHEAL_WEBHOOK_AUTH_TOKEN` | _(empty)_ | Optional dedicated shared secret for `/webhook/selfheal` (Bearer or `X-Webhook-Signature-256` HMAC); falls back to `WEBHOOK_AUTH_TOKEN` when unset. |
+| `ALLOW_UNAUTHENTICATED_WEBHOOKS` | `false` | Explicit opt-in allowing `/webhook/*` to accept unauthenticated requests when `WEBHOOK_AUTH_TOKEN` is unset (for local/dev only). |
 | `CLUSTER_NAME` | `nonprod` | Cluster label included in HolmesGPT prompts and Telegram RCA headers. |
-| `TELEGRAM_CHAT_ID` | `-1002344134363` | Target Telegram supergroup/chat ID. |
-| `TELEGRAM_THREAD_ID` | `109` | Optional Telegram forum topic (`message_thread_id`) when numeric. |
+| `TELEGRAM_CHAT_ID` | `-1002344134363` | Target Telegram supergroup/chat ID. The built-in fallback default is deprecated and emits a startup warning when omitted; set explicitly in manifests. |
+| `TELEGRAM_THREAD_ID` | `109` | Optional Telegram forum topic (`message_thread_id`) when numeric (set to `""` to disable topic routing). The built-in fallback default is deprecated and emits a startup warning when unset; non-numeric values warn and are omitted. |
 | `TELEGRAM_BOT_TOKEN` | _(empty)_ | Telegram Bot API token; required for `/readyz` and message delivery. |
 | `TELEGRAM_API_BASE` | `https://api.telegram.org` | Telegram Bot API base URL (overridable for tests/proxies). |
 | `HOLMES_URL` | `http://holmesgpt-holmes.holmesgpt.svc.cluster.local/api/chat` | HolmesGPT `/api/chat` endpoint URL; required for `/readyz`. |

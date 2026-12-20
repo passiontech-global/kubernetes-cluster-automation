@@ -25,6 +25,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/testhelp"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -973,6 +974,200 @@ func TestRebootOrchestratorEligibilityAndEmptyBootIDGuard(t *testing.T) {
 		}
 		if gotNode.Annotations[kube.AnnoRebootRequestBootID] != "boot-1" {
 			t.Fatalf("recovered bootID = %q, want boot-1", gotNode.Annotations[kube.AnnoRebootRequestBootID])
+		}
+	})
+}
+
+func TestRebootOrchestratorWave1SafetyFixes(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+
+	t.Run("emergency freeze ConfigMap blocks selection and aborts mid-drain", func(t *testing.T) {
+		clk := &fakeClock{t: now}
+		freezeCM := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: defaultLeaseNamespace,
+				Name:      maintenance.FreezeConfigMapName,
+			},
+			Data: map[string]string{
+				"freeze": "true",
+				"reason": "incident-freeze",
+			},
+		}
+		w1 := workerNode("w1", "boot-1", nodecond.NodeRebootRequired, 5*time.Minute, now)
+		cs := fake.NewSimpleClientset(w1, freezeCM)
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{
+			Maintenance: &maintenance.Verdict{FreezeNamespace: defaultLeaseNamespace},
+		})
+		if err := o.run(ctx); err != nil {
+			t.Fatalf("run under emergency freeze: %v", err)
+		}
+		if testutil.GetNode(t, cs, "w1").Spec.Unschedulable {
+			t.Fatal("emergency freeze ConfigMap must block cordoning eligible node")
+		}
+		if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("emergency freeze ConfigMap must block Lease acquisition, got err=%v", err)
+		}
+	})
+
+	t.Run("medik8s remediation and fresh operator cordon block selection via d.Maintenance", func(t *testing.T) {
+		clk := &fakeClock{t: now}
+		w1 := workerNode("w1", "boot-1", nodecond.NodeRebootRequired, 5*time.Minute, now)
+		snr := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "self-node-remediation.medik8s.io/v1alpha1",
+			"kind":       "SelfNodeRemediation",
+			"metadata": map[string]any{
+				"namespace":         "medik8s",
+				"name":              "w2",
+				"creationTimestamp": now.Add(-5 * time.Minute).UTC().Format(time.RFC3339),
+			},
+		}}
+		cs := fake.NewSimpleClientset(w1, workerNode("w2", "boot-2", "", 0, now))
+		o := newTestOrchestrator(cs, dynFake(snr), clk, Hooks{
+			Maintenance: &maintenance.Verdict{FreezeNamespace: defaultLeaseNamespace},
+		})
+		if err := o.run(ctx); err != nil {
+			t.Fatalf("run under active medik8s SNR: %v", err)
+		}
+		if testutil.GetNode(t, cs, "w1").Spec.Unschedulable {
+			t.Fatal("active medik8s remediation must block reboot orchestration")
+		}
+	})
+
+	t.Run("RBAC 403 on kured DaemonSet and AutopilotPlan fails closed", func(t *testing.T) {
+		clk := &fakeClock{t: now}
+		w1 := workerNode("w1", "boot-1", nodecond.NodeRebootRequired, 5*time.Minute, now)
+		cs := fake.NewSimpleClientset(w1)
+		cs.PrependReactor("get", "daemonsets", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(appsv1.Resource("daemonsets"), kuredDaemonSetName, context.DeadlineExceeded)
+		})
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{})
+		if err := o.run(ctx); err == nil {
+			t.Fatal("expected fail-closed error on 403 kured DaemonSet GET")
+		}
+		if testutil.GetNode(t, cs, "w1").Spec.Unschedulable {
+			t.Fatal("403 kured GET must not cordon node")
+		}
+		if _, err := o.kuredLockHolder(ctx); err == nil {
+			t.Fatal("kuredLockHolder must return error on 403 Forbidden")
+		}
+
+		// Direct 403 on AutopilotPlan list fails closed.
+		dyn403 := testutil.NewDynamicClient()
+		dyn403.PrependReactor("list", "plans", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(coordinationv1.Resource("plans"), "autopilot", context.DeadlineExceeded)
+		})
+		oPlan := newTestOrchestrator(fake.NewSimpleClientset(w1), dyn403, clk, Hooks{})
+		if err := oPlan.run(ctx); err == nil {
+			t.Fatal("expected fail-closed error on 403 AutopilotPlan LIST")
+		}
+		if _, err := oPlan.activeAutopilotPlan(ctx); err == nil {
+			t.Fatal("activeAutopilotPlan must return error on 403 Forbidden")
+		}
+	})
+
+	t.Run("StateSoaking NotReady times out after 3*SoakDuration and releases Lease", func(t *testing.T) {
+		clk := &fakeClock{t: now}
+		w1 := workerNode("w1", "boot-new", "", 0, now)
+		w1.Status.Conditions[0].Status = corev1.ConditionFalse // NotReady during soak
+		w1.Spec.Unschedulable = true
+		w1.Annotations = map[string]string{
+			kube.AnnoRebootOrchestratorLock: `{"state":"SOAKING"}`,
+			kube.AnnoRebootRequestNonce:     "stale-nonce",
+		}
+		lease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: defaultLeaseNamespace,
+				Name:      defaultLeaseName,
+				UID:       "lease-uid-soak-notready",
+				Annotations: map[string]string{
+					leaseAnnoState:      StateSoaking,
+					leaseAnnoStateSince: now.Add(-16 * time.Minute).UTC().Format(time.RFC3339),
+					leaseAnnoBootID:     "boot-new",
+				},
+			},
+			Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To("w1")},
+		}
+		cs := fake.NewSimpleClientset(w1, lease)
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{})
+		if err := o.run(ctx); err != nil {
+			t.Fatalf("soak NotReady timeout run: %v", err)
+		}
+		if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected singleton Lease released after NotReady soak timeout, got err=%v", err)
+		}
+		got := testutil.GetNode(t, cs, "w1")
+		if !got.Spec.Unschedulable {
+			t.Fatal("expected NotReady node to stay cordoned after soak timeout abort")
+		}
+		if _, ok := got.Annotations[kube.AnnoRebootOrchestratorLock]; ok {
+			t.Fatal("expected reboot-orchestrator-lock cleared on NotReady soak timeout")
+		}
+		if got.Annotations[kube.AnnoLastRebootOrchestrated] == "" {
+			t.Fatal("expected cooldown annotation stamped on NotReady soak timeout")
+		}
+	})
+
+	t.Run("node cleanup patch failure retains Lease so node is not stranded cordoned", func(t *testing.T) {
+		clk := &fakeClock{t: now}
+		w1 := workerNode("w1", "boot-1", nodecond.NodeRebootRequired, 5*time.Minute, now)
+		w1.Spec.Unschedulable = true
+		w1.Annotations = map[string]string{kube.AnnoRebootOrchestratorLock: `{"state":"DRAINING"}`}
+		lease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: defaultLeaseNamespace,
+				Name:      defaultLeaseName,
+				UID:       "lease-uid-abort-fail",
+				Annotations: map[string]string{
+					leaseAnnoState:  StateDraining,
+					leaseAnnoBootID: "boot-1",
+				},
+			},
+			Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To("w1")},
+		}
+		cs := fake.NewSimpleClientset(w1, lease)
+		failPatch := true
+		cs.PrependReactor("patch", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+			if failPatch {
+				return true, nil, apierrors.NewInternalError(context.DeadlineExceeded)
+			}
+			return false, nil, nil
+		})
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{
+			StatefulDrainSafe: func() bool { return false }, // triggers mid-drain abort
+		})
+
+		// Pass 1: node uncordon/unlock fails -> returns error and keeps Lease alive.
+		if err := o.run(ctx); err == nil {
+			t.Fatal("expected error when node uncordon/unlock patch fails on abort")
+		}
+		if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); err != nil {
+			t.Fatalf("Lease must NOT be deleted when node cleanup failed, got err=%v", err)
+		}
+
+		// Pass 2: node patch recovers -> uncordons node and releases Lease cleanly.
+		failPatch = false
+		if err := o.run(ctx); err != nil {
+			t.Fatalf("recovery abort pass failed: %v", err)
+		}
+		if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected Lease released after cleanup succeeded, got err=%v", err)
+		}
+		if testutil.GetNode(t, cs, "w1").Spec.Unschedulable {
+			t.Fatal("expected node uncordoned on retry")
+		}
+	})
+
+	t.Run("cordonAndLockNode returns (false, nil) on dry-run suppression", func(t *testing.T) {
+		clk := &fakeClock{t: now}
+		pol := heal.NewPolicy()
+		pol.ConfigureDryRun(true, nil)
+		w1 := workerNode("w1", "boot-1", nodecond.NodeRebootRequired, 5*time.Minute, now)
+		cs := fake.NewSimpleClientset(w1)
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{Policy: pol})
+		executed, err := o.cordonAndLockNode(ctx, w1, StateLocked, nodecond.NodeRebootRequired, now)
+		if err != nil || executed {
+			t.Fatalf("cordonAndLockNode dry-run = (%v, %v), want (false, nil)", executed, err)
 		}
 	})
 }

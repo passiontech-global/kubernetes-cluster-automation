@@ -220,8 +220,24 @@ func (r *Reconciler) fileExists(path string) bool {
 func (r *Reconciler) unitFileExists(unit string) bool {
 	return r.fileExists("/etc/systemd/system/"+unit) ||
 		r.fileExists("/etc/systemd/system/multi-user.target.wants/"+unit) ||
+		r.fileExists("/etc/systemd/system/timers.target.wants/"+unit) ||
 		r.fileExists("/usr/lib/systemd/system/"+unit) ||
 		r.fileExists("/lib/systemd/system/"+unit)
+}
+
+// unitExists reports whether systemd has a loaded/manageable unit definition
+// on the host. Checks HostRoot unit files first, then queries systemd via
+// D-Bus / `systemctl show -p LoadState` so DaemonSet pods (which mount
+// /host/{etc,var,sys,run,dev,usr/local} without /host/usr/lib or /host/lib)
+// still detect vendor units under /usr/lib/systemd/system.
+func (r *Reconciler) unitExists(ctx context.Context, unit string) bool {
+	if r.unitFileExists(unit) {
+		return true
+	}
+	if ok, err := r.sysd().Exists(ctx, unit); err == nil {
+		return ok
+	}
+	return r.serviceState(ctx, unit) != ""
 }
 
 // watchdogStateDir is the shared latch dir every subsystem writes

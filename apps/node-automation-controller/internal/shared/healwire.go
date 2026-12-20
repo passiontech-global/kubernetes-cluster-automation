@@ -242,25 +242,210 @@ func WireEscalation() {
 const (
 	eventReasonClusterPartitionFreeze = "ClusterPartitionFreeze"
 	partitionEventCooldown            = 15 * time.Minute
+	partitionHookQueueSize            = 16
 )
+
+type partitionHookJob struct {
+	sig     heal.PartitionGuardSignal
+	barrier chan struct{}
+}
+
+type partitionHookDispatcher struct {
+	cs        kubernetes.Interface
+	namespace string
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+
+	mu          sync.Mutex
+	closed      bool
+	ch          chan partitionHookJob
+	eventDedupe state.CooldownSet
+}
+
+var (
+	partitionDispatcherMu sync.Mutex
+	partitionDispatcher   *partitionHookDispatcher
+)
+
+func newPartitionHookDispatcher(cs kubernetes.Interface, namespace string) *partitionHookDispatcher {
+	ctx, cancel := context.WithCancel(context.Background())
+	d := &partitionHookDispatcher{
+		cs:        cs,
+		namespace: namespace,
+		ctx:       ctx,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+		ch:        make(chan partitionHookJob, partitionHookQueueSize),
+	}
+	go d.run()
+	return d
+}
+
+func (d *partitionHookDispatcher) enqueue(sig heal.PartitionGuardSignal) {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return
+	}
+	select {
+	case d.ch <- partitionHookJob{sig: sig}:
+	default:
+		ctrl.Log.WithName("heal").Info("WARN: partition guard async hook queue full — dropping forensics/event delivery",
+			"reason", sig.Reason)
+	}
+	d.mu.Unlock()
+}
+
+func (d *partitionHookDispatcher) flush(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	barrier := make(chan struct{})
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		<-d.done
+		return
+	}
+	ch := d.ch
+	d.mu.Unlock()
+	select {
+	case ch <- partitionHookJob{barrier: barrier}:
+	case <-d.done:
+		return
+	case <-ctx.Done():
+		return
+	}
+	select {
+	case <-barrier:
+	case <-d.done:
+	case <-ctx.Done():
+	}
+}
+
+func (d *partitionHookDispatcher) shutdown(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	d.mu.Lock()
+	if !d.closed {
+		d.closed = true
+		close(d.ch)
+	}
+	d.mu.Unlock()
+	select {
+	case <-d.done:
+	case <-ctx.Done():
+		d.cancel()
+		<-d.done
+	}
+}
+
+func (d *partitionHookDispatcher) run() {
+	defer close(d.done)
+	for job := range d.ch {
+		if job.barrier != nil {
+			close(job.barrier)
+			continue
+		}
+		d.deliverTrip(job.sig)
+	}
+}
+
+func (d *partitionHookDispatcher) deliverTrip(sig heal.PartitionGuardSignal) {
+	if d.ctx.Err() != nil {
+		return
+	}
+	if heal.DefaultPolicy().EscalationEnabled() {
+		fb := heal.CapturePartitionForensics(d.ctx, d.cs, sig, time.Now())
+		heal.Escalate(d.ctx, heal.EscalationEvent{
+			SourceModule:      "partition-guard",
+			Severity:          "critical",
+			GuardrailReason:   sig.Reason,
+			TargetKind:        "Cluster",
+			TargetNamespace:   d.namespace,
+			TargetName:        "cluster",
+			EvidenceSummary:   fmt.Sprintf("Cluster partition guard froze destructive heals (%s: %d/%d workers, %.0f%%)", sig.Reason, sig.Affected, sig.Total, sig.Ratio*100),
+			ManualRunbookHint: "Verify cluster network/control-plane/node health before resuming automated destructive heals",
+			Forensics:         fb,
+		})
+	}
+	if d.cs == nil || d.ctx.Err() != nil {
+		return
+	}
+	now := time.Now()
+	if d.eventDedupe.CooledDown("trip:"+sig.Reason, partitionEventCooldown, now) {
+		return
+	}
+	ectx, cancel := context.WithTimeout(d.ctx, 5*time.Second)
+	defer cancel()
+	err := k8sevents.EmitWarningEvent(ectx, d.cs, k8sevents.WarningEvent{
+		Namespace:         d.namespace,
+		Name:              fmt.Sprintf("cluster-partition-freeze.%x", uint64(now.UnixNano())),
+		Reason:            eventReasonClusterPartitionFreeze,
+		Note:              fmt.Sprintf("Centralized cluster partition guard froze destructive heals (%s: %d/%d workers, %.0f%%)", sig.Reason, sig.Affected, sig.Total, sig.Ratio*100),
+		ReportingInstance: "platform/heal",
+		Regarding: corev1.ObjectReference{
+			APIVersion: "v1",
+			Kind:       "Namespace",
+			Namespace:  d.namespace,
+			Name:       d.namespace,
+		},
+		Now: now,
+	})
+	if err != nil {
+		ctrl.Log.Error(err, "ClusterPartitionFreeze event create failed", "reason", sig.Reason)
+		return
+	}
+	d.eventDedupe.Stamp("trip:"+sig.Reason, now)
+}
+
+// ShutdownPartitionGuard drains and stops the async forensics/event dispatcher
+// installed by WirePartitionGuard up to ctx's deadline.
+func ShutdownPartitionGuard(ctx context.Context) {
+	partitionDispatcherMu.Lock()
+	cur := partitionDispatcher
+	partitionDispatcher = nil
+	partitionDispatcherMu.Unlock()
+	if cur != nil {
+		cur.shutdown(ctx)
+	}
+}
+
+func flushPartitionGuard(ctx context.Context) {
+	partitionDispatcherMu.Lock()
+	cur := partitionDispatcher
+	partitionDispatcherMu.Unlock()
+	if cur != nil {
+		cur.flush(ctx)
+	}
+}
 
 // WirePartitionGuard installs the process-global partition guard hook
 // bridging platform/heal's correlated cluster freeze transitions to
 // Prometheus metrics and a deduped Warning Event.
 func WirePartitionGuard(cs kubernetes.Interface, namespace string) {
 	var hookMu sync.Mutex
-	var eventDedupe state.CooldownSet
 	if namespace == "" {
 		namespace = metav1.NamespaceDefault
 	}
+	disp := newPartitionHookDispatcher(cs, namespace)
+	partitionDispatcherMu.Lock()
+	prev := partitionDispatcher
+	partitionDispatcher = disp
+	partitionDispatcherMu.Unlock()
+	if prev != nil {
+		prev.shutdown(context.Background())
+	}
+
 	heal.SetPartitionGuardHook(func(sig heal.PartitionGuardSignal) {
 		hookMu.Lock()
-		defer hookMu.Unlock()
-
-		// Re-read the authoritative frozen state rather than relying solely
-		// on sig.Frozen so concurrent policy resets or out-of-order hook
-		// deliveries cannot invert HealPartitionGuardFrozen.
-		frozen, _ := heal.DefaultPolicy().PartitionFrozen()
+		// Re-read the side-effect-free authoritative frozen state rather than
+		// PartitionFrozen()/Status() so a concurrent CP-trip TTL expiry cannot
+		// recursively re-enter this hook while hookMu is held.
+		frozen, _ := heal.DefaultPolicy().CurrentPartitionFrozen()
 		if frozen {
 			metrics.HealPartitionGuardFrozen.Set(1)
 		} else {
@@ -268,54 +453,18 @@ func WirePartitionGuard(cs kubernetes.Interface, namespace string) {
 		}
 
 		if !sig.Frozen {
+			hookMu.Unlock()
 			ctrl.Log.WithName("heal").Info("cluster partition guard cleared — destructive heals resumed",
 				"reason", sig.Reason, "affected", sig.Affected, "total", sig.Total, "ratio", sig.Ratio)
 			return
 		}
 		metrics.HealPartitionGuardTripsTotal.WithLabelValues(sig.Reason).Inc()
+		hookMu.Unlock()
+
 		ctrl.Log.WithName("heal").Info("WARN: cluster partition guard tripped — freezing destructive heals cluster-wide",
 			"reason", sig.Reason, "affected", sig.Affected, "total", sig.Total, "ratio", sig.Ratio)
-		if heal.DefaultPolicy().EscalationEnabled() {
-			fb := heal.CapturePartitionForensics(context.Background(), cs, sig, time.Now())
-			heal.Escalate(context.Background(), heal.EscalationEvent{
-				SourceModule:      "partition-guard",
-				Severity:          "critical",
-				GuardrailReason:   sig.Reason,
-				TargetKind:        "Cluster",
-				TargetNamespace:   namespace,
-				TargetName:        "cluster",
-				EvidenceSummary:   fmt.Sprintf("Cluster partition guard froze destructive heals (%s: %d/%d workers, %.0f%%)", sig.Reason, sig.Affected, sig.Total, sig.Ratio*100),
-				ManualRunbookHint: "Verify cluster network/control-plane/node health before resuming automated destructive heals",
-				Forensics:         fb,
-			})
-		}
-		if cs == nil {
-			return
-		}
-		now := time.Now()
-		if eventDedupe.CooledDown("trip:"+sig.Reason, partitionEventCooldown, now) {
-			return
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		err := k8sevents.EmitWarningEvent(ctx, cs, k8sevents.WarningEvent{
-			Namespace:         namespace,
-			Name:              fmt.Sprintf("cluster-partition-freeze.%x", uint64(now.UnixNano())),
-			Reason:            eventReasonClusterPartitionFreeze,
-			Note:              fmt.Sprintf("Centralized cluster partition guard froze destructive heals (%s: %d/%d workers, %.0f%%)", sig.Reason, sig.Affected, sig.Total, sig.Ratio*100),
-			ReportingInstance: "platform/heal",
-			Regarding: corev1.ObjectReference{
-				APIVersion: "v1",
-				Kind:       "Namespace",
-				Namespace:  namespace,
-				Name:       namespace,
-			},
-			Now: now,
-		})
-		if err != nil {
-			ctrl.Log.Error(err, "ClusterPartitionFreeze event create failed", "reason", sig.Reason)
-			return
-		}
-		eventDedupe.Stamp("trip:"+sig.Reason, now)
+		// Decouple forensics + Warning Event network I/O from hookMu and
+		// PartitionGuard.obsMu via the bounded async dispatcher.
+		disp.enqueue(sig)
 	})
 }

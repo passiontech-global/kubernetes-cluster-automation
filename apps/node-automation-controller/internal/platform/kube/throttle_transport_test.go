@@ -166,3 +166,68 @@ func TestAPIPressureTracker503ThresholdAndDisabled(t *testing.T) {
 		t.Fatal("disabled tracker must never report pressure")
 	}
 }
+
+func TestAPIPressureTrackerIgnoresPDBEviction429(t *testing.T) {
+	t.Parallel()
+
+	cur := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	tracker := NewAPIPressureTracker(APIPressureConfig{
+		Enabled:          true,
+		Window:           time.Minute,
+		P99Threshold:     2 * time.Second,
+		CalmWindowsClear: 2,
+		Now:              func() time.Time { return cur },
+	})
+
+	rt := tracker.WrapTransport(rtFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Body:       io.NopCloser(strings.NewReader("Cannot evict pod as it would violate the pod's disruption budget.")),
+			Header:     make(http.Header),
+		}, nil
+	}))
+
+	// PDB refusal on POST .../pods/<name>/eviction must NOT trip APIPressureTracker.
+	evictReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost,
+		"https://apiserver.local/api/v1/namespaces/apps/pods/web-0/eviction", nil)
+	if resp, err := rt.RoundTrip(evictReq); err != nil {
+		t.Fatalf("evict RoundTrip: %v", err)
+	} else if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if under, snap := tracker.UnderPressure(cur); under || snap.Count429 != 0 {
+		t.Fatalf("PDB eviction 429 must not trip pressure, got (%v, %+v)", under, snap)
+	}
+
+	// Normal GET/LIST/PATCH 429s must STILL trip APIPressureTracker.
+	for _, tc := range []struct {
+		method string
+		url    string
+	}{
+		{http.MethodGet, "https://apiserver.local/api/v1/pods"},
+		{http.MethodPatch, "https://apiserver.local/api/v1/nodes/w1"},
+		{http.MethodPost, "https://apiserver.local/api/v1/namespaces/apps/pods"},
+	} {
+		tr := NewAPIPressureTracker(APIPressureConfig{
+			Enabled: true,
+			Window:  time.Minute,
+			Now:     func() time.Time { return cur },
+		})
+		wrapped := tr.WrapTransport(rtFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Body:       io.NopCloser(strings.NewReader("Too Many Requests")),
+				Header:     make(http.Header),
+			}, nil
+		}))
+		req, _ := http.NewRequestWithContext(t.Context(), tc.method, tc.url, nil)
+		if resp, err := wrapped.RoundTrip(req); err != nil {
+			t.Fatalf("%s %s: %v", tc.method, tc.url, err)
+		} else if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if under, snap := tr.UnderPressure(cur); !under || snap.Reason != "http_429" {
+			t.Fatalf("%s %s 429 must trip http_429 pressure, got (%v, %+v)", tc.method, tc.url, under, snap)
+		}
+	}
+}

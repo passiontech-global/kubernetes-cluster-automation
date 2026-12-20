@@ -491,7 +491,9 @@ func cancelAndCloseTimedOutConn(cctx context.Context, conn *pgxpool.Conn) {
 	cancelCtx, cancel := context.WithTimeout(context.Background(), pgWireDialTimeout)
 	defer cancel()
 	_ = conn.Conn().PgConn().CancelRequest(cancelCtx)
-	_ = conn.Conn().Close(context.Background())
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), pgWireDialTimeout)
+	defer closeCancel()
+	_ = conn.Conn().Close(closeCtx)
 }
 
 func rollbackOrCloseTx(ctx, cctx context.Context, conn *pgxpool.Conn, tx pgx.Tx) {

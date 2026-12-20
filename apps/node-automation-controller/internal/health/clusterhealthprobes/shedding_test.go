@@ -132,3 +132,95 @@ func TestShedTierAdaptiveThrottlingBehavior(t *testing.T) {
 		t.Fatalf("expected Tier2 resumed after 2 calm windows, got %d", got)
 	}
 }
+
+func TestShedCheckSecondsSinceSuccessAgesHonestly(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	tracker := kube.NewAPIPressureTracker(kube.APIPressureConfig{
+		Enabled:          true,
+		Window:           time.Minute,
+		P99Threshold:     2 * time.Second,
+		CalmWindowsClear: 2,
+		Now:              func() time.Time { return now },
+	})
+
+	var tier2Runs atomic.Int32
+	c2 := &countingCheck{runs: &tier2Runs}
+	c2.pass.Store(true)
+
+	cs := fake.NewSimpleClientset()
+	dyn := probetest.OpDyn()
+	p, err := newClusterHealthProber(shared.Deps{
+		Name: "cluster-health-probes",
+		CS:   cs,
+		Dyn:  dyn,
+		CheckRegs: []shared.CheckReg{
+			{Name: "imagepull-secret-auditor", New: func(*probefw.Deps) probefw.Check { return c2 }},
+		},
+	}, probetest.NewDeps(cs, dyn).Cfg)
+	if err != nil {
+		t.Fatalf("newClusterHealthProber: %v", err)
+	}
+	p.Deps.Now = func() time.Time { return now }
+	p.boot = now
+	p.Deps.APIPressure = tracker
+
+	sinceSuccess := func(check string) float64 {
+		m := probetest.FindMetric(t, "kuberhealthy_check_seconds_since_success",
+			map[string]string{"check": check, "namespace": "kuberhealthy"})
+		if m == nil {
+			t.Fatalf("missing kuberhealthy_check_seconds_since_success for %s", check)
+		}
+		return m.GetGauge().GetValue()
+	}
+
+	// Sweep 1 (calm): check executes and passes -> seconds_since_success ~= 0.
+	if err := p.run(t.Context()); err != nil {
+		t.Fatalf("sweep 1: %v", err)
+	}
+	if got := sinceSuccess("imagepull-secret-auditor"); got < 0 || got >= 5 {
+		t.Fatalf("after real pass, seconds_since_success = %v, want in [0, 5)", got)
+	}
+
+	// Trigger API pressure and advance 5m -> check is shed; OK stays carried
+	// but seconds_since_success must age to >=300s rather than resetting to 0.
+	tracker.RecordResponse(http.StatusTooManyRequests, 10*time.Millisecond, false, now)
+	now = now.Add(5 * time.Minute)
+	tracker.RecordResponse(http.StatusTooManyRequests, 10*time.Millisecond, false, now)
+	if err := p.run(t.Context()); err != nil {
+		t.Fatalf("sweep 2 (shed): %v", err)
+	}
+	if got := tier2Runs.Load(); got != 1 {
+		t.Fatalf("expected check to be shed, runs = %d", got)
+	}
+	if v, ok := probetest.HealthGauge(t, "imagepull-secret-auditor", "OK"); !ok || v != 1 {
+		t.Fatalf("expected shed previously-OK check to carry OK=1, got (%v, %v)", v, ok)
+	}
+	if got := sinceSuccess("imagepull-secret-auditor"); got < 300 || got >= 310 {
+		t.Fatalf("after 5m shed, seconds_since_success = %v, want in [300, 310)", got)
+	}
+
+	// Advance another 5m under sustained pressure -> ages to >=600s.
+	now = now.Add(5 * time.Minute)
+	tracker.RecordResponse(http.StatusTooManyRequests, 10*time.Millisecond, false, now)
+	if err := p.run(t.Context()); err != nil {
+		t.Fatalf("sweep 3 (shed): %v", err)
+	}
+	if got := sinceSuccess("imagepull-secret-auditor"); got < 600 || got >= 610 {
+		t.Fatalf("after 10m shed, seconds_since_success = %v, want in [600, 610)", got)
+	}
+
+	// Clear pressure across 2 calm windows -> check runs again and resets to ~=0.
+	now = now.Add(2 * time.Minute)
+	_ = p.run(t.Context()) // calm window 1 (still shed -> >=720s)
+	if got := sinceSuccess("imagepull-secret-auditor"); got < 720 || got >= 730 {
+		t.Fatalf("during calm window 1 shed, seconds_since_success = %v, want in [720, 730)", got)
+	}
+	now = now.Add(2 * time.Minute)
+	_ = p.run(t.Context()) // calm window 2 (pressure clears -> check runs -> ~=0s)
+	if got := tier2Runs.Load(); got != 2 {
+		t.Fatalf("expected check to resume after pressure clears, runs = %d", got)
+	}
+	if got := sinceSuccess("imagepull-secret-auditor"); got < 0 || got >= 5 {
+		t.Fatalf("after resumed real pass, seconds_since_success = %v, want in [0, 5)", got)
+	}
+}

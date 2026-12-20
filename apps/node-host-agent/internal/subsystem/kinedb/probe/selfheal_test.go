@@ -586,3 +586,26 @@ func TestCheckPGBWedgeE2EStreakPersistsAndResets(t *testing.T) {
 		t.Fatalf("reset streak=%d err=%v want 0", v, err)
 	}
 }
+
+func TestStuckSessionPredicateSparesIdlePooledSessions(t *testing.T) {
+	if strings.Count(stuckSessionPredicate, "(") != strings.Count(stuckSessionPredicate, ")") {
+		t.Fatalf("unbalanced parentheses in stuckSessionPredicate:\n%s", stuckSessionPredicate)
+	}
+	wantPooled := "application_name IN ('nha_probe', 'nha_compact', 'nha_maint') " +
+		"AND state <> 'idle' " +
+		"AND state_change < now() - interval '" + maintSessionMaxAge + "'"
+	if !strings.Contains(stuckSessionPredicate, wantPooled) {
+		t.Fatalf("stuckSessionPredicate must spare idle pooled nha_* connections:\ngot:\n%s\nwant substring:\n%s",
+			stuckSessionPredicate, wantPooled)
+	}
+	// Orphaned pgwire advisory-lock holders (nha_%-hold-%) sit state='idle'
+	// while holding pg_try_advisory_lock; they (and pg_repack/pg_dump) MUST
+	// still be reaped by backend_start without a state <> 'idle' filter.
+	wantHold := "((application_name IN ('pg_repack', 'pg_dump') " +
+		"OR application_name LIKE 'nha_%-hold-%') " +
+		"AND backend_start < now() - interval '" + maintSessionMaxAge + "')"
+	if !strings.Contains(stuckSessionPredicate, wantHold) {
+		t.Fatalf("stuckSessionPredicate must still reap idle nha_%%-hold-%% and pg_repack/pg_dump by backend_start:\ngot:\n%s\nwant substring:\n%s",
+			stuckSessionPredicate, wantHold)
+	}
+}
