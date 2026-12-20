@@ -87,14 +87,36 @@ func TestWatchdogForeignHolderCancels(t *testing.T) {
 	}
 }
 
+func watchLeasePolls(w *leaseLossWatchdog, minPolls int32, minElapsed time.Duration) <-chan struct{} {
+	reached := make(chan struct{})
+	var polls atomic.Int32
+	var closed atomic.Bool
+	start := time.Now()
+	w.cs.(*fake.Clientset).PrependReactor("get", "leases",
+		func(clienttesting.Action) (bool, runtime.Object, error) {
+			if polls.Add(1) >= minPolls && time.Since(start) >= minElapsed {
+				if closed.CompareAndSwap(false, true) {
+					close(reached)
+				}
+			}
+			return false, nil, nil
+		})
+	return reached
+}
+
 func TestWatchdogSelfHolderKeepsRunning(t *testing.T) {
 	w, stolen, cancelled := newWatchdog(t, leaseObj("pod-a_1234"))
+	polled := watchLeasePolls(w, 3, 0)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- w.Start(ctx) }()
 	// Let several poll intervals pass — self holder must never trip.
-	time.Sleep(2*w.interval + 15*time.Millisecond)
+	select {
+	case <-polled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for watchdog polls")
+	}
 	select {
 	case <-cancelled:
 		t.Fatal("watchdog cancelled on own holder")
@@ -117,11 +139,16 @@ func TestWatchdogEmptyAndMissingLeaseSafe(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w, _, cancelled := newWatchdog(t, tc.objs...)
+			polled := watchLeasePolls(w, 3, 0)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			done := make(chan error, 1)
 			go func() { done <- w.Start(ctx) }()
-			time.Sleep(2*w.interval + 15*time.Millisecond)
+			select {
+			case <-polled:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for watchdog polls")
+			}
 			select {
 			case <-cancelled:
 				t.Fatal("watchdog cancelled on non-theft state")
@@ -187,12 +214,19 @@ func TestWatchdogSelfFencesOnEmptyHolder(t *testing.T) {
 // UNVERIFIED time, never on verified time).
 func TestWatchdogVerifiedReadsHoldOffFence(t *testing.T) {
 	w, _, cancelled := newWatchdog(t, leaseObj("pod-a_1234"))
-	w.fenceAfter = 30 * time.Millisecond // far below the sleep below
+	w.fenceAfter = 30 * time.Millisecond // far below the verified poll span below
+	polled := watchLeasePolls(w, 5, 4*w.fenceAfter)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- w.Start(ctx) }()
-	time.Sleep(10 * w.fenceAfter)
+	select {
+	case <-polled:
+	case <-cancelled:
+		t.Fatal("watchdog fenced despite verified self-holder reads")
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for verified self-holder reads")
+	}
 	select {
 	case <-cancelled:
 		t.Fatal("watchdog fenced despite verified self-holder reads")
@@ -213,11 +247,18 @@ func TestWatchdogReadErrorIsNotLoss(t *testing.T) {
 		func(clienttesting.Action) (bool, runtime.Object, error) {
 			return true, nil, context.DeadlineExceeded
 		})
+	polled := watchLeasePolls(w, 3, 0)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- w.Start(ctx) }()
-	time.Sleep(2*w.interval + 15*time.Millisecond)
+	select {
+	case <-polled:
+	case <-cancelled:
+		t.Fatal("watchdog cancelled on read error")
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for watchdog read-error polls")
+	}
 	select {
 	case <-cancelled:
 		t.Fatal("watchdog cancelled on read error")
@@ -266,11 +307,18 @@ func TestWatchdogRenewDeadlineTolerance(t *testing.T) {
 		func(clienttesting.Action) (bool, runtime.Object, error) {
 			return true, nil, context.DeadlineExceeded
 		})
+	polled := watchLeasePolls(w, 4, 50*time.Millisecond)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- w.Start(ctx) }()
-	time.Sleep(60 * time.Millisecond)
+	select {
+	case <-polled:
+	case <-cancelled:
+		t.Fatal("watchdog fenced prematurely under 120s renewDeadline")
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for watchdog polls under 120s renewDeadline")
+	}
 	select {
 	case <-cancelled:
 		t.Fatal("watchdog fenced prematurely under 120s renewDeadline")
@@ -325,5 +373,45 @@ func TestWatchdogInconclusiveSelfFenceAllowsGuardedRelease(t *testing.T) {
 					len(inner.updates), tc.wantWrites, tc.liveHolder, stolen.Load())
 			}
 		})
+	}
+}
+
+func TestRenewStaleAfter(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   time.Duration
+		want time.Duration
+	}{
+		{"unset zero uses 30s floor", 0, 30 * time.Second},
+		{"negative uses 30s floor", -2 * time.Second, 30 * time.Second},
+		{"default 2s uses 30s floor", 2 * time.Second, 30 * time.Second},
+		{"5s uses 30s floor", 5 * time.Second, 30 * time.Second},
+		{"10s matches 30s floor", 10 * time.Second, 30 * time.Second},
+		{"15s scales to 45s", 15 * time.Second, 45 * time.Second},
+		{"20s scales to 60s", 20 * time.Second, 60 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := renewStaleAfter(tc.in); got != tc.want {
+				t.Fatalf("renewStaleAfter(%v) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWatchdogRetryPeriodScalesRenewStaleAfter(t *testing.T) {
+	// A self-held lease whose RenewTime is 40s old is stale under the 30s floor,
+	// but fresh when -leader-elect-retry-period=20s (3*20s = 60s).
+	l := leaseObj("pod-a_1234")
+	l.Spec.RenewTime = &metav1.MicroTime{Time: time.Now().Add(-40 * time.Second)}
+
+	wDefault, _, _ := newWatchdog(t, l)
+	if got := wDefault.pollLease(t.Context()); got != leaseInconclusive {
+		t.Fatalf("default retryPeriod pollLease(40s stale) = %v, want leaseInconclusive", got)
+	}
+
+	wScaled, _, _ := newWatchdog(t, l)
+	wScaled.retryPeriod = 20 * time.Second
+	if got := wScaled.pollLease(t.Context()); got != leaseSelf {
+		t.Fatalf("20s retryPeriod pollLease(40s old) = %v, want leaseSelf", got)
 	}
 }

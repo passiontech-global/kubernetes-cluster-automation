@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	yaml3 "go.yaml.in/yaml/v3"
@@ -120,7 +121,8 @@ func filterB64Decode(v any) (string, error) {
 	if len(raw) > maxEnc*2 || (len(raw) > maxEnc && !strings.ContainsAny(raw, "\r\n")) {
 		return "", fmt.Errorf("b64decode: output exceeds %d bytes", maxStringBytes)
 	}
-	b, err := base64.StdEncoding.DecodeString(raw)
+	dec := base64.NewDecoder(base64.StdEncoding, strings.NewReader(raw))
+	b, err := io.ReadAll(io.LimitReader(dec, maxStringBytes+1))
 	if err != nil {
 		return "", err
 	}

@@ -239,3 +239,53 @@ func TestFstrimCronAndDisableCleanup(t *testing.T) {
 		}
 	})
 }
+
+func TestFstrimTimerDaemonSetModeWithoutUsrLib(t *testing.T) {
+	t.Run("detected_via_systemd_load_state", func(t *testing.T) {
+		vars := writeVarsDir(t, "fstrim_timer_enabled: true\n")
+		sr := newScripted(map[string]string{
+			"systemctl show -p LoadState --value fstrim.timer": "loaded",
+		}, nil)
+		r, err := New(Config{
+			NodeName:   "node-b",
+			HostRoot:   t.TempDir(),
+			VarsDir:    vars,
+			Standalone: false,
+			Runner:     sr,
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := loadCyc(t, r, vars, "node-b")
+		c.convergeFstrimTimer()
+		if c.errs != 0 {
+			t.Fatalf("errs=%d, want 0", c.errs)
+		}
+		if !hostExists(r, fstrimTimerDropIn) {
+			t.Fatal("DaemonSet mode skipped fstrim.timer drop-in despite LoadState=loaded")
+		}
+		if len(sr.CallsMatching("systemctl enable fstrim.timer")) != 1 {
+			t.Fatalf("DaemonSet mode did not enable fstrim.timer: %v", sr.Calls())
+		}
+	})
+
+	t.Run("detected_via_timers_target_wants", func(t *testing.T) {
+		vars := writeVarsDir(t, "fstrim_timer_enabled: true\n")
+		sr := newScripted(nil, nil)
+		r, err := New(Config{
+			NodeName: "node-b",
+			HostRoot: t.TempDir(),
+			VarsDir:  vars,
+			Runner:   sr,
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hostWrite(t, r, "/etc/systemd/system/timers.target.wants/fstrim.timer", "[Timer]\n")
+		c := loadCyc(t, r, vars, "node-b")
+		c.convergeFstrimTimer()
+		if !hostExists(r, fstrimTimerDropIn) {
+			t.Fatal("timers.target.wants/fstrim.timer was not detected by unitFileExists")
+		}
+	})
+}

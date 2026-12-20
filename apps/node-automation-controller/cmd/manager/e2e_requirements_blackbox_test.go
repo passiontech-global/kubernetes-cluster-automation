@@ -10,7 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/json"
+	json "encoding/json/v2"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -438,7 +438,7 @@ func startMockPromServer(t *testing.T, queryFn func(query string) []map[string]a
 			results = []map[string]any{}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		_ = json.MarshalWrite(w, map[string]any{
 			"status": "success",
 			"data": map[string]any{
 				"resultType": "vector",
@@ -1390,7 +1390,7 @@ func (s *reqE2EAPIServer) handleAPIGroupList(w http.ResponseWriter) {
 		Groups:   groups,
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(gl)
+	_ = json.MarshalWrite(w, gl)
 }
 
 func makeAPIGroup(name, version string) metav1.APIGroup {
@@ -1426,7 +1426,7 @@ func (s *reqE2EAPIServer) handleCoreV1Discovery(w http.ResponseWriter) {
 		},
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(rl)
+	_ = json.MarshalWrite(w, rl)
 }
 
 func (s *reqE2EAPIServer) handleGroupVersionDiscovery(w http.ResponseWriter, r *http.Request, gv string) {
@@ -1497,7 +1497,7 @@ func (s *reqE2EAPIServer) handleGroupVersionDiscovery(w http.ResponseWriter, r *
 		APIResources: resources,
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(rl)
+	_ = json.MarshalWrite(w, rl)
 }
 
 func (s *reqE2EAPIServer) handleSSAR(w http.ResponseWriter, r *http.Request, body []byte) {
@@ -2233,7 +2233,7 @@ func (s *reqE2EAPIServer) handleList(w http.ResponseWriter, r *http.Request, kp 
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		_ = json.MarshalWrite(w, map[string]any{
 			"apiVersion": gv.String(),
 			"kind":       listKind,
 			"metadata":   map[string]any{"resourceVersion": rv},
@@ -2278,7 +2278,7 @@ func (s *reqE2EAPIServer) writePartialMetaList(w http.ResponseWriter, rv string,
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(list)
+	_ = json.MarshalWrite(w, list)
 }
 
 func (s *reqE2EAPIServer) handleGet(w http.ResponseWriter, r *http.Request, kp parsedKubePath) {
@@ -2382,7 +2382,7 @@ func (s *reqE2EAPIServer) handleGet(w http.ResponseWriter, r *http.Request, kp p
 		if u, ok := s.customObjects[gvrKey][key]; ok {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
-			_ = json.NewEncoder(w).Encode(u.Object)
+			_ = json.MarshalWrite(w, u.Object)
 			return
 		}
 	}
@@ -2519,7 +2519,7 @@ func (s *reqE2EAPIServer) handlePatch(w http.ResponseWriter, r *http.Request, kp
 			u.SetResourceVersion(s.bumpRV())
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
-			_ = json.NewEncoder(w).Encode(u.Object)
+			_ = json.MarshalWrite(w, u.Object)
 			return
 		}
 	}

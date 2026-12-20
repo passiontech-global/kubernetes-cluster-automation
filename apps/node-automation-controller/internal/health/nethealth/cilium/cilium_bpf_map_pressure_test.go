@@ -4,7 +4,7 @@ package cilium
 
 import (
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
@@ -174,7 +174,7 @@ func TestCiliumBPFMapPressureServiceIDCeilingWarnAndCriticalEscalate(t *testing.
 	var warnEsc []heal.EscalationEvent
 	escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var ev heal.EscalationEvent
-		if json.NewDecoder(r.Body).Decode(&ev) == nil {
+		if json.UnmarshalRead(r.Body, &ev) == nil {
 			warnMu.Lock()
 			warnEsc = append(warnEsc, ev)
 			warnMu.Unlock()

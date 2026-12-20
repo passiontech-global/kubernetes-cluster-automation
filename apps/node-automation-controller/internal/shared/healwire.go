@@ -85,11 +85,17 @@ func circuitOpenEventName(target string, now time.Time) string {
 	return base + suffix
 }
 
-func emitCircuitOpenEvent(cs kubernetes.Interface, module, target, reason string) {
+func emitCircuitOpenEvent(parentCtx context.Context, cs kubernetes.Interface, module, target, reason string) {
 	if cs == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if parentCtx.Err() != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
 	defer cancel()
 	now := time.Now()
 	ev := &eventsv1.Event{
@@ -166,44 +172,209 @@ func (l *healTargetLedger) forget(module, target string,
 	}
 }
 
+const targetBreakerHookQueueSize = 32
+
+type targetBreakerHookJob struct {
+	module  string
+	target  string
+	reason  string
+	barrier chan struct{}
+}
+
+type targetBreakerHookDispatcher struct {
+	cs kubernetes.Interface
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+
+	mu     sync.RWMutex
+	closed bool
+	ch     chan targetBreakerHookJob
+}
+
+var (
+	targetBreakerDispatcherMu sync.Mutex
+	targetBreakerDispatcher   *targetBreakerHookDispatcher
+)
+
+func newTargetBreakerHookDispatcher(baseCtx context.Context, cs kubernetes.Interface) *targetBreakerHookDispatcher {
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(baseCtx)
+	d := &targetBreakerHookDispatcher{
+		cs:     cs,
+		ctx:    ctx,
+		cancel: cancel,
+		done:   make(chan struct{}),
+		ch:     make(chan targetBreakerHookJob, targetBreakerHookQueueSize),
+	}
+	go d.run()
+	return d
+}
+
+func (d *targetBreakerHookDispatcher) enqueue(module, target, reason string) {
+	d.mu.RLock()
+	if d.closed {
+		d.mu.RUnlock()
+		return
+	}
+	select {
+	case d.ch <- targetBreakerHookJob{module: module, target: target, reason: reason}:
+	default:
+		ctrl.Log.WithName("heal").Info("WARN: target breaker async hook queue full — dropping event/forensics delivery",
+			"module", module, "target", target, "reason", reason)
+	}
+	d.mu.RUnlock()
+}
+
+func (d *targetBreakerHookDispatcher) flush(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	barrier := make(chan struct{})
+	d.mu.RLock()
+	if d.closed {
+		d.mu.RUnlock()
+		<-d.done
+		return
+	}
+	var enqueued bool
+	select {
+	case d.ch <- targetBreakerHookJob{barrier: barrier}:
+		enqueued = true
+	case <-d.done:
+	case <-ctx.Done():
+	}
+	d.mu.RUnlock()
+	if !enqueued {
+		return
+	}
+	select {
+	case <-barrier:
+	case <-d.done:
+	case <-ctx.Done():
+	}
+}
+
+func (d *targetBreakerHookDispatcher) shutdown(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	d.mu.Lock()
+	if !d.closed {
+		d.closed = true
+		close(d.ch)
+	}
+	d.mu.Unlock()
+	select {
+	case <-d.done:
+	case <-ctx.Done():
+		d.cancel()
+		<-d.done
+	}
+}
+
+func (d *targetBreakerHookDispatcher) run() {
+	defer d.cancel()
+	defer close(d.done)
+	for job := range d.ch {
+		if job.barrier != nil {
+			close(job.barrier)
+			continue
+		}
+		d.deliverOpen(job.module, job.target, job.reason)
+	}
+}
+
+func (d *targetBreakerHookDispatcher) deliverOpen(module, target, reason string) {
+	if d.ctx.Err() != nil {
+		return
+	}
+	emitCircuitOpenEvent(d.ctx, d.cs, module, target, reason)
+	if d.ctx.Err() != nil || !heal.DefaultPolicy().EscalationEnabled() {
+		return
+	}
+	fb := heal.CaptureTargetBreakerForensics(d.ctx, d.cs, module, target, reason, time.Now())
+	targetKind := "Node"
+	targetNS := ""
+	targetName := target
+	if ns, name, ok := strings.Cut(target, "/"); ok && ns != "" && name != "" {
+		targetKind = "Workload"
+		targetNS = ns
+		targetName = name
+	}
+	heal.Escalate(d.ctx, heal.EscalationEvent{
+		SourceModule:      module,
+		Severity:          "warning",
+		GuardrailReason:   reason,
+		TargetKind:        targetKind,
+		TargetNamespace:   targetNS,
+		TargetName:        targetName,
+		EvidenceSummary:   fmt.Sprintf("%s target circuit breaker opened for %s (%s)", module, target, reason),
+		ManualRunbookHint: "Inspect target pod/node events and resolve underlying non-convergence before clearing breaker",
+		Forensics:         fb,
+	})
+}
+
+// ShutdownTargetBreaker drains and stops the async event/forensics dispatcher
+// installed by WireTargetBreaker / WireTargetBreakerWithContext up to ctx's
+// deadline.
+func ShutdownTargetBreaker(ctx context.Context) {
+	targetBreakerDispatcherMu.Lock()
+	cur := targetBreakerDispatcher
+	targetBreakerDispatcher = nil
+	targetBreakerDispatcherMu.Unlock()
+	if cur != nil {
+		cur.shutdown(ctx)
+	}
+}
+
+func flushTargetBreaker(ctx context.Context) {
+	targetBreakerDispatcherMu.Lock()
+	cur := targetBreakerDispatcher
+	targetBreakerDispatcherMu.Unlock()
+	if cur != nil {
+		cur.flush(ctx)
+	}
+}
+
 // WireTargetBreaker installs the process-global per-target
+// non-convergent breaker and its hook bridges using context.Background() as
+// the dispatcher base context. Production callers should prefer
+// WireTargetBreakerWithContext(workCtx, cs) so in-flight network I/O cancels
+// cleanly on manager shutdown.
+func WireTargetBreaker(cs kubernetes.Interface) {
+	WireTargetBreakerWithContext(context.Background(), cs)
+}
+
+// WireTargetBreakerWithContext installs the process-global per-target
 // non-convergent breaker and its hook bridges — the boot-time wiring
 // that keeps platform/heal a depguard leaf (the package cannot import
 // internal/metrics or hold a clientset). The open transition
 // increments HealTargetCircuitBrokenTotal, records the tuple in the
-// ledger and stamps the RemediationCircuitBreakerOpen Warning event
-// on the target Node (best-effort — see emitCircuitOpenEvent); the
-// forget transition prunes exactly the recorded tuples, so a target
-// the breaker no longer tracks cannot pin its series forever.
-func WireTargetBreaker(cs kubernetes.Interface) {
+// ledger and dispatches Warning event + forensics escalation
+// asynchronously on a bounded queue bound to baseCtx so callers are
+// never stalled by apiserver I/O; the forget transition prunes
+// exactly the recorded tuples, so a target the breaker no longer
+// tracks cannot pin its series forever.
+func WireTargetBreakerWithContext(baseCtx context.Context, cs kubernetes.Interface) {
 	var ledger healTargetLedger
+	disp := newTargetBreakerHookDispatcher(baseCtx, cs)
+	targetBreakerDispatcherMu.Lock()
+	prev := targetBreakerDispatcher
+	targetBreakerDispatcher = disp
+	targetBreakerDispatcherMu.Unlock()
+	if prev != nil {
+		prev.shutdown(context.Background())
+	}
+
 	heal.ConfigureTargetBreaker(heal.TargetBreakerLimit, heal.TargetBreakerWindow)
 	heal.SetTargetCircuitOpenHook(func(module, target, reason string) {
 		ledger.emit(module, target)
 		metrics.HealTargetCircuitBrokenTotal.WithLabelValues(module, target).Inc()
-		emitCircuitOpenEvent(cs, module, target, reason)
-		if heal.DefaultPolicy().EscalationEnabled() {
-			fb := heal.CaptureTargetBreakerForensics(context.Background(), cs, module, target, reason, time.Now())
-			targetKind := "Node"
-			targetNS := ""
-			targetName := target
-			if ns, name, ok := strings.Cut(target, "/"); ok && ns != "" && name != "" {
-				targetKind = "Workload"
-				targetNS = ns
-				targetName = name
-			}
-			heal.Escalate(context.Background(), heal.EscalationEvent{
-				SourceModule:      module,
-				Severity:          "warning",
-				GuardrailReason:   reason,
-				TargetKind:        targetKind,
-				TargetNamespace:   targetNS,
-				TargetName:        targetName,
-				EvidenceSummary:   fmt.Sprintf("%s target circuit breaker opened for %s (%s)", module, target, reason),
-				ManualRunbookHint: "Inspect target pod/node events and resolve underlying non-convergence before clearing breaker",
-				Forensics:         fb,
-			})
-		}
+		disp.enqueue(module, target, reason)
 	})
 	heal.SetTargetCircuitForgetHook(func(module, target string) {
 		ledger.forget(module, target,
@@ -242,25 +413,229 @@ func WireEscalation() {
 const (
 	eventReasonClusterPartitionFreeze = "ClusterPartitionFreeze"
 	partitionEventCooldown            = 15 * time.Minute
+	partitionHookQueueSize            = 16
 )
+
+type partitionHookJob struct {
+	sig     heal.PartitionGuardSignal
+	barrier chan struct{}
+}
+
+type partitionHookDispatcher struct {
+	cs        kubernetes.Interface
+	namespace string
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+
+	mu          sync.RWMutex
+	closed      bool
+	ch          chan partitionHookJob
+	eventDedupe state.CooldownSet
+}
+
+var (
+	partitionDispatcherMu sync.Mutex
+	partitionDispatcher   *partitionHookDispatcher
+)
+
+func newPartitionHookDispatcher(baseCtx context.Context, cs kubernetes.Interface, namespace string) *partitionHookDispatcher {
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(baseCtx)
+	d := &partitionHookDispatcher{
+		cs:        cs,
+		namespace: namespace,
+		ctx:       ctx,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+		ch:        make(chan partitionHookJob, partitionHookQueueSize),
+	}
+	go d.run()
+	return d
+}
+
+func (d *partitionHookDispatcher) enqueue(sig heal.PartitionGuardSignal) {
+	d.mu.RLock()
+	if d.closed {
+		d.mu.RUnlock()
+		return
+	}
+	select {
+	case d.ch <- partitionHookJob{sig: sig}:
+	default:
+		ctrl.Log.WithName("heal").Info("WARN: partition guard async hook queue full — dropping forensics/event delivery",
+			"reason", sig.Reason)
+	}
+	d.mu.RUnlock()
+}
+
+func (d *partitionHookDispatcher) flush(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	barrier := make(chan struct{})
+	d.mu.RLock()
+	if d.closed {
+		d.mu.RUnlock()
+		<-d.done
+		return
+	}
+	var enqueued bool
+	select {
+	case d.ch <- partitionHookJob{barrier: barrier}:
+		enqueued = true
+	case <-d.done:
+	case <-ctx.Done():
+	}
+	d.mu.RUnlock()
+	if !enqueued {
+		return
+	}
+	select {
+	case <-barrier:
+	case <-d.done:
+	case <-ctx.Done():
+	}
+}
+
+func (d *partitionHookDispatcher) shutdown(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	d.mu.Lock()
+	if !d.closed {
+		d.closed = true
+		close(d.ch)
+	}
+	d.mu.Unlock()
+	select {
+	case <-d.done:
+	case <-ctx.Done():
+		d.cancel()
+		<-d.done
+	}
+}
+
+func (d *partitionHookDispatcher) run() {
+	defer d.cancel()
+	defer close(d.done)
+	for job := range d.ch {
+		if job.barrier != nil {
+			close(job.barrier)
+			continue
+		}
+		d.deliverTrip(job.sig)
+	}
+}
+
+func (d *partitionHookDispatcher) deliverTrip(sig heal.PartitionGuardSignal) {
+	if d.ctx.Err() != nil {
+		return
+	}
+	if heal.DefaultPolicy().EscalationEnabled() {
+		fb := heal.CapturePartitionForensics(d.ctx, d.cs, sig, time.Now())
+		heal.Escalate(d.ctx, heal.EscalationEvent{
+			SourceModule:      "partition-guard",
+			Severity:          "critical",
+			GuardrailReason:   sig.Reason,
+			TargetKind:        "Cluster",
+			TargetNamespace:   d.namespace,
+			TargetName:        "cluster",
+			EvidenceSummary:   fmt.Sprintf("Cluster partition guard froze destructive heals (%s: %d/%d workers, %.0f%%)", sig.Reason, sig.Affected, sig.Total, sig.Ratio*100),
+			ManualRunbookHint: "Verify cluster network/control-plane/node health before resuming automated destructive heals",
+			Forensics:         fb,
+		})
+	}
+	if d.cs == nil || d.ctx.Err() != nil {
+		return
+	}
+	now := time.Now()
+	if d.eventDedupe.CooledDown("trip:"+sig.Reason, partitionEventCooldown, now) {
+		return
+	}
+	ectx, cancel := context.WithTimeout(d.ctx, 5*time.Second)
+	defer cancel()
+	err := k8sevents.EmitWarningEvent(ectx, d.cs, k8sevents.WarningEvent{
+		Namespace:         d.namespace,
+		Name:              fmt.Sprintf("cluster-partition-freeze.%x", uint64(now.UnixNano())),
+		Reason:            eventReasonClusterPartitionFreeze,
+		Note:              fmt.Sprintf("Centralized cluster partition guard froze destructive heals (%s: %d/%d workers, %.0f%%)", sig.Reason, sig.Affected, sig.Total, sig.Ratio*100),
+		ReportingInstance: "platform/heal",
+		Regarding: corev1.ObjectReference{
+			APIVersion: "v1",
+			Kind:       "Namespace",
+			Namespace:  d.namespace,
+			Name:       d.namespace,
+		},
+		Now: now,
+	})
+	if err != nil {
+		ctrl.Log.Error(err, "ClusterPartitionFreeze event create failed", "reason", sig.Reason)
+		return
+	}
+	d.eventDedupe.Stamp("trip:"+sig.Reason, now)
+}
+
+// ShutdownPartitionGuard drains and stops the async forensics/event dispatcher
+// installed by WirePartitionGuard / WirePartitionGuardWithContext up to ctx's
+// deadline.
+func ShutdownPartitionGuard(ctx context.Context) {
+	partitionDispatcherMu.Lock()
+	cur := partitionDispatcher
+	partitionDispatcher = nil
+	partitionDispatcherMu.Unlock()
+	if cur != nil {
+		cur.shutdown(ctx)
+	}
+}
+
+func flushPartitionGuard(ctx context.Context) {
+	partitionDispatcherMu.Lock()
+	cur := partitionDispatcher
+	partitionDispatcherMu.Unlock()
+	if cur != nil {
+		cur.flush(ctx)
+	}
+}
 
 // WirePartitionGuard installs the process-global partition guard hook
 // bridging platform/heal's correlated cluster freeze transitions to
-// Prometheus metrics and a deduped Warning Event.
+// Prometheus metrics and a deduped Warning Event using context.Background()
+// as the dispatcher base context. Production callers should prefer
+// WirePartitionGuardWithContext(workCtx, cs, namespace) so in-flight
+// forensics and Warning Event I/O cancel immediately on leader lease loss.
 func WirePartitionGuard(cs kubernetes.Interface, namespace string) {
+	WirePartitionGuardWithContext(context.Background(), cs, namespace)
+}
+
+// WirePartitionGuardWithContext installs the process-global partition guard
+// hook bridging platform/heal's correlated cluster freeze transitions to
+// Prometheus metrics and a deduped Warning Event, binding the async
+// forensics/event dispatcher to baseCtx so in-flight network I/O cancels
+// cleanly on leader lease loss or manager shutdown.
+func WirePartitionGuardWithContext(baseCtx context.Context, cs kubernetes.Interface, namespace string) {
 	var hookMu sync.Mutex
-	var eventDedupe state.CooldownSet
 	if namespace == "" {
 		namespace = metav1.NamespaceDefault
 	}
+	disp := newPartitionHookDispatcher(baseCtx, cs, namespace)
+	partitionDispatcherMu.Lock()
+	prev := partitionDispatcher
+	partitionDispatcher = disp
+	partitionDispatcherMu.Unlock()
+	if prev != nil {
+		prev.shutdown(context.Background())
+	}
+
 	heal.SetPartitionGuardHook(func(sig heal.PartitionGuardSignal) {
 		hookMu.Lock()
-		defer hookMu.Unlock()
-
-		// Re-read the authoritative frozen state rather than relying solely
-		// on sig.Frozen so concurrent policy resets or out-of-order hook
-		// deliveries cannot invert HealPartitionGuardFrozen.
-		frozen, _ := heal.DefaultPolicy().PartitionFrozen()
+		// Re-read the side-effect-free authoritative frozen state rather than
+		// PartitionFrozen()/Status() so a concurrent CP-trip TTL expiry cannot
+		// recursively re-enter this hook while hookMu is held.
+		frozen, _ := heal.DefaultPolicy().CurrentPartitionFrozen()
 		if frozen {
 			metrics.HealPartitionGuardFrozen.Set(1)
 		} else {
@@ -268,54 +643,18 @@ func WirePartitionGuard(cs kubernetes.Interface, namespace string) {
 		}
 
 		if !sig.Frozen {
+			hookMu.Unlock()
 			ctrl.Log.WithName("heal").Info("cluster partition guard cleared — destructive heals resumed",
 				"reason", sig.Reason, "affected", sig.Affected, "total", sig.Total, "ratio", sig.Ratio)
 			return
 		}
 		metrics.HealPartitionGuardTripsTotal.WithLabelValues(sig.Reason).Inc()
+		hookMu.Unlock()
+
 		ctrl.Log.WithName("heal").Info("WARN: cluster partition guard tripped — freezing destructive heals cluster-wide",
 			"reason", sig.Reason, "affected", sig.Affected, "total", sig.Total, "ratio", sig.Ratio)
-		if heal.DefaultPolicy().EscalationEnabled() {
-			fb := heal.CapturePartitionForensics(context.Background(), cs, sig, time.Now())
-			heal.Escalate(context.Background(), heal.EscalationEvent{
-				SourceModule:      "partition-guard",
-				Severity:          "critical",
-				GuardrailReason:   sig.Reason,
-				TargetKind:        "Cluster",
-				TargetNamespace:   namespace,
-				TargetName:        "cluster",
-				EvidenceSummary:   fmt.Sprintf("Cluster partition guard froze destructive heals (%s: %d/%d workers, %.0f%%)", sig.Reason, sig.Affected, sig.Total, sig.Ratio*100),
-				ManualRunbookHint: "Verify cluster network/control-plane/node health before resuming automated destructive heals",
-				Forensics:         fb,
-			})
-		}
-		if cs == nil {
-			return
-		}
-		now := time.Now()
-		if eventDedupe.CooledDown("trip:"+sig.Reason, partitionEventCooldown, now) {
-			return
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		err := k8sevents.EmitWarningEvent(ctx, cs, k8sevents.WarningEvent{
-			Namespace:         namespace,
-			Name:              fmt.Sprintf("cluster-partition-freeze.%x", uint64(now.UnixNano())),
-			Reason:            eventReasonClusterPartitionFreeze,
-			Note:              fmt.Sprintf("Centralized cluster partition guard froze destructive heals (%s: %d/%d workers, %.0f%%)", sig.Reason, sig.Affected, sig.Total, sig.Ratio*100),
-			ReportingInstance: "platform/heal",
-			Regarding: corev1.ObjectReference{
-				APIVersion: "v1",
-				Kind:       "Namespace",
-				Namespace:  namespace,
-				Name:       namespace,
-			},
-			Now: now,
-		})
-		if err != nil {
-			ctrl.Log.Error(err, "ClusterPartitionFreeze event create failed", "reason", sig.Reason)
-			return
-		}
-		eventDedupe.Stamp("trip:"+sig.Reason, now)
+		// Decouple forensics + Warning Event network I/O from hookMu and
+		// PartitionGuard.obsMu via the bounded async dispatcher.
+		disp.enqueue(sig)
 	})
 }

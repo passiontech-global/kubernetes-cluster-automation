@@ -65,7 +65,10 @@ import (
 // scheduler endpoints serve certs whose SANs never cover the
 // loopback/IP addresses the agent dials.
 var insecureClient = &http.Client{
-	Transport: httpx.PooledTransport(0, &tls.Config{InsecureSkipVerify: true}), // mirrors curl -ks
+	Transport: httpx.PooledTransport(0, &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: true, //nolint:gosec // G402: loopback/IP kubelet/apiserver/KCM probes whose certs lack loopback SANs (curl -ks parity)
+	}),
 }
 
 // plainClient backs the unauthenticated-plaintext probes (kubelet

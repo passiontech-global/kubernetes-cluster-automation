@@ -142,12 +142,14 @@ func newConntrackRequest(sh *nl.SocketHandle, msgType uint16, family uint8, flag
 }
 
 // ConntrackTableList delegates to vishvananda/netlink's Handle.ConntrackTableList
-// inside pid's network namespace.
+// inside pid's network namespace, retrying on NLM_F_DUMP_INTR.
 func ConntrackTableList(pid int, family netlink.InetFamily) ([]*netlink.ConntrackFlow, error) {
 	var flows []*netlink.ConntrackFlow
 	err := withNetfilterHandle(pid, func(h *netlink.Handle) error {
 		var lerr error
-		flows, lerr = h.ConntrackTableList(netlink.ConntrackTable, family)
+		flows, lerr = retryDumpInterrupted(func() ([]*netlink.ConntrackFlow, error) {
+			return h.ConntrackTableList(netlink.ConntrackTable, family)
+		})
 		return lerr
 	})
 	return flows, err

@@ -2,7 +2,7 @@
 package gitops
 
 import (
-	"encoding/json"
+	json "encoding/json/v2"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -70,6 +70,7 @@ func TestFluxSuspendWatchdogWarnAndCriticalEscalate(t *testing.T) {
 
 	var escMu sync.Mutex
 	var escalated []heal.EscalationEvent
+	escCh := make(chan heal.EscalationEvent, 4)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		var ev heal.EscalationEvent
@@ -77,6 +78,7 @@ func TestFluxSuspendWatchdogWarnAndCriticalEscalate(t *testing.T) {
 			escMu.Lock()
 			escalated = append(escalated, ev)
 			escMu.Unlock()
+			escCh <- ev
 		}
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -153,15 +155,10 @@ func TestFluxSuspendWatchdogWarnAndCriticalEscalate(t *testing.T) {
 	}
 
 	// Verify Escalate was delivered for the >=24h critical HelmRelease only.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		escMu.Lock()
-		n := len(escalated)
-		escMu.Unlock()
-		if n >= 1 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-escCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for critical HelmRelease escalation")
 	}
 	escMu.Lock()
 	defer escMu.Unlock()

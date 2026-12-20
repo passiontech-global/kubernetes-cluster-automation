@@ -2,7 +2,7 @@ package pvc
 
 import (
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -315,7 +315,7 @@ func TestStaleMountEvictGuardMultiNodeAndSharedExportHaltEscalates(t *testing.T)
 			)
 			escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var ev heal.EscalationEvent
-				if json.NewDecoder(r.Body).Decode(&ev) == nil {
+				if json.UnmarshalRead(r.Body, &ev) == nil {
 					mu.Lock()
 					evts = append(evts, ev)
 					mu.Unlock()
@@ -449,7 +449,7 @@ func TestStaleMountEvictGuardCanonicalizesInstanceAndTerminatingPodAttribution(t
 		var escalations []heal.EscalationEvent
 		escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var ev heal.EscalationEvent
-			if json.NewDecoder(r.Body).Decode(&ev) == nil {
+			if json.UnmarshalRead(r.Body, &ev) == nil {
 				escMu.Lock()
 				escalations = append(escalations, ev)
 				escMu.Unlock()
@@ -539,7 +539,7 @@ func TestStaleMountEvictGuardCanonicalizesInstanceAndTerminatingPodAttribution(t
 		var escalations []heal.EscalationEvent
 		escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var ev heal.EscalationEvent
-			if json.NewDecoder(r.Body).Decode(&ev) == nil {
+			if json.UnmarshalRead(r.Body, &ev) == nil {
 				escMu.Lock()
 				escalations = append(escalations, ev)
 				escMu.Unlock()

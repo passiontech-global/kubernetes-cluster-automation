@@ -1,7 +1,8 @@
-// Package fenceprobe provides compile-time read-only cloud/VPS provider clients
-// (Contabo, Datahub/TMC, Virtualizor) exposing only StatusLister inspection
-// methods (CheckAuth, ListInstances, GetPowerStatus) with zero power-mutation
-// methods (on/off/reboot) anywhere in the package.
+// Package fenceprobe provides compile-time read-only cloud/VPS/BMC provider
+// clients (Contabo, Datahub/TMC, Virtualizor, Redfish) exposing only
+// StatusLister inspection methods (CheckAuth, ListInstances, GetPowerStatus)
+// and read-only BMC readiness probes with zero power-mutation methods
+// (on/off/reboot) anywhere in the package.
 //
 // Like the rest of libs/hostkit, fenceprobe is stdlib-only (depguard:
 // hostkit-stdlib-only).
@@ -13,7 +14,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	json "encoding/json/v2"
-	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -182,6 +182,21 @@ func ParseInsecureFlag(raw string) (bool, error) {
 	}
 }
 
+// ParseInsecureFlagDefaultFalse parses a boolean --insecure flag whose empty
+// default is strictly false (TLS verification enabled by default), accepting
+// "true"/"1"/"yes"/"on" => true and ""/"false"/"0"/"no"/"off" => false while
+// rejecting invalid strings fail-closed.
+func ParseInsecureFlagDefaultFalse(raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "false", "0", "no", "off":
+		return false, nil
+	case "true", "1", "yes", "on":
+		return true, nil
+	default:
+		return false, fmt.Errorf("invalid --insecure value %q", raw)
+	}
+}
+
 // DecodeJSONObject decodes raw into a JSON object, treating an empty/whitespace
 // body (e.g. HTTP 201/204) or literal JSON null as an empty map while rejecting
 // non-JSON bodies (e.g. HTML WAF error pages) with an "invalid JSON response" error.
@@ -251,35 +266,11 @@ func DoJSONAny(client *http.Client, req *http.Request, maxBodyBytes int64, inclu
 }
 
 func doReadBounded(client *http.Client, req *http.Request, maxBodyBytes int64, includeErrBody bool) (int, []byte, error) {
-	if client == nil {
-		return 0, nil, errors.New("fenceprobe: nil HTTP client")
-	}
-	if req == nil {
-		return 0, nil, errors.New("fenceprobe: nil HTTP request")
-	}
-	if maxBodyBytes <= 0 {
-		maxBodyBytes = DefaultMaxBodyBytes
-	}
-	resp, err := client.Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
+	res, err := doHTTPWithRetry(client, req, maxBodyBytes, includeErrBody, MaxRetryAttempts)
 	if err != nil {
-		return 0, nil, httpx.StripURLError(err)
+		return res.StatusCode, nil, err
 	}
-	defer httpx.DrainAndClose(resp.Body, maxDrainBytes)
-
-	raw, truncated, err := httpx.ReadBounded(resp.Body, maxBodyBytes)
-	if err != nil {
-		return resp.StatusCode, nil, err
-	}
-	if truncated {
-		return resp.StatusCode, nil, fmt.Errorf("HTTP %d: %w (%d bytes)", resp.StatusCode, httpx.ErrBodyTooLarge, maxBodyBytes)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if includeErrBody {
-			return resp.StatusCode, nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncateErrBody(raw))
-		}
-		return resp.StatusCode, nil, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	return resp.StatusCode, raw, nil
+	return res.StatusCode, res.Body, nil
 }
 
 func truncateErrBody(raw []byte) string {

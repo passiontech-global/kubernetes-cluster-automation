@@ -109,6 +109,36 @@ func TestJournaldQuietUnitHealthyJournaldNoRotate(t *testing.T) {
 	}
 }
 
+func TestJournaldUnfilteredAnchorsCorruptionToJournald(t *testing.T) {
+	t.Run("workload log containing corrupt does not trigger rotate", func(t *testing.T) {
+		e := fixture(t)
+		e.SDReply.Set("is-active k0sworker.service", "active")
+		e.Journal = "" // quiet k0sworker unit
+		e.SDReply.Set("journalctl -n 1",
+			"Dec 20 12:00:00 node-a kubelet[1234]: condition HardwareCorrupted=False\n")
+		for range 3 {
+			e.H.Cycle(context.Background())
+		}
+		if e.SDRan("journalctl --rotate") {
+			t.Fatal("workload log containing 'corrupt' falsely triggered journald rotate")
+		}
+	})
+
+	t.Run("systemd-journald corruption diagnostic triggers rotate", func(t *testing.T) {
+		e := fixture(t)
+		e.SDReply.Set("is-active k0sworker.service", "active")
+		e.Journal = ""
+		e.SDReply.Set("journalctl -n 1",
+			"Dec 20 12:00:00 node-a systemd-journald[456]: Journal file /var/log/journal/abc/system.journal is corrupt, rotating.\n")
+		for range 2 {
+			e.H.Cycle(context.Background())
+		}
+		if !e.SDRan("journalctl --rotate --vacuum-time=3d") {
+			t.Fatalf("systemd-journald corruption diagnostic failed to trigger rotate: cmds=%v", e.SDCmds)
+		}
+	})
+}
+
 // TestJournaldFilesGoneUnfilteredHealthy is the parity pin: an
 // unfiltered probe answered "No journal files were found." is
 // journald ANSWERING — the pre-Integrity check cleared the empty

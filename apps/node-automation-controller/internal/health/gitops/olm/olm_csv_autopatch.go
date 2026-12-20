@@ -24,7 +24,6 @@ package olm
 
 import (
 	"context"
-	jsonv1 "encoding/json"
 	json "encoding/json/v2"
 	"errors"
 	"strings"
@@ -336,7 +335,7 @@ func unstructuredNumber(v any) (float64, bool) {
 		return n, true
 	case int:
 		return float64(n), true
-	case jsonv1.Number:
+	case interface{ Float64() (float64, error) }:
 		f, err := n.Float64()
 		return f, err == nil
 	}

@@ -31,7 +31,8 @@ import (
 )
 
 const (
-	acmeSolverLabelSelector        = "acme.cert-manager.io/http01-solver=true"
+	acmeSolverLabelKey             = "acme.cert-manager.io/http01-solver"
+	acmeSolverLabelSelector        = acmeSolverLabelKey + "=true"
 	acmeSolverChallengeNameKey     = "acme.cert-manager.io/challenge-name"
 	acmeSolverChallengeFinishedAge = time.Hour
 	acmeSolverMinAge               = 10 * time.Minute
@@ -74,10 +75,10 @@ func (r *certManagerReaper) sweepOrphanACMESolvers(ctx context.Context, now time
 	}
 
 	var raw []solverCandidate
-	if err := kube.ListEach(ctx, opts, kube.Pods(r.cs, metav1.NamespaceAll), func(page []corev1.Pod) error {
+	if err := kube.ListPodsOrCensus(ctx, r.census, r.cs, opts, func(page []corev1.Pod) error {
 		for i := range page {
 			p := &page[i]
-			if p.DeletionTimestamp != nil {
+			if p.DeletionTimestamp != nil || p.Labels[acmeSolverLabelKey] != "true" {
 				continue
 			}
 			raw = append(raw, solverCandidate{
@@ -91,10 +92,10 @@ func (r *certManagerReaper) sweepOrphanACMESolvers(ctx context.Context, now time
 		r.recordSolverListErr(log, "Pod", err)
 	}
 
-	if err := kube.ListEach(ctx, opts, kube.Services(r.cs, metav1.NamespaceAll), func(page []corev1.Service) error {
+	if err := kube.ListServicesOrCensus(ctx, r.census, r.cs, opts, func(page []corev1.Service) error {
 		for i := range page {
 			s := &page[i]
-			if s.DeletionTimestamp != nil {
+			if s.DeletionTimestamp != nil || s.Labels[acmeSolverLabelKey] != "true" {
 				continue
 			}
 			raw = append(raw, solverCandidate{
@@ -345,9 +346,17 @@ func (r *certManagerReaper) deleteSolverResource(ctx context.Context, t solverCa
 	}, func(ctx context.Context) error {
 		switch t.kind {
 		case "Pod":
-			return r.cs.CoreV1().Pods(t.ns).Delete(ctx, t.name, opts)
+			if err := r.cs.CoreV1().Pods(t.ns).Delete(ctx, t.name, opts); err != nil {
+				return err
+			}
+			r.census.MarkPodDeleted(t.uid)
+			return nil
 		case "Service":
-			return r.cs.CoreV1().Services(t.ns).Delete(ctx, t.name, opts)
+			if err := r.cs.CoreV1().Services(t.ns).Delete(ctx, t.name, opts); err != nil {
+				return err
+			}
+			r.census.InvalidateServices()
+			return nil
 		case "Ingress":
 			return r.cs.NetworkingV1().Ingresses(t.ns).Delete(ctx, t.name, opts)
 		default:

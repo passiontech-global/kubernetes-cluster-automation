@@ -88,8 +88,12 @@ type Series struct {
 	SATokenTTLMeasured     bool
 	LocalPVQuotaThrottled  int64
 	MemoryCompactionRuns   int64
-	RunTmpfsUsedRatio      float64
-	RunTmpfsCleanups       int64
+	// Wave 19 (#9 & #1): observe-only idle GPU orphan device holders and
+	// Cilium socket-LB pod-termination posture drift.
+	GPUIdleOrphanHolders      int64
+	CiliumSocketLBNoTerminate int64
+	RunTmpfsUsedRatio         float64
+	RunTmpfsCleanups          int64
 	// DevShmUsedRatio is the /dev/shm tmpfs fill ratio the dev-shm
 	// guard measures each cycle (devshm-fill-guard) — surfaced as
 	// node_agent_dev_shm_used_ratio.

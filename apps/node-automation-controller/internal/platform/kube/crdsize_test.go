@@ -9,7 +9,7 @@
 package kube
 
 import (
-	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"testing"
 
@@ -156,7 +156,13 @@ func TestCRDJSONSizeTypedMatchesUnstructured(t *testing.T) {
 	// The legacy shape: wire JSON decoded to map[string]any (numbers
 	// become float64, key order alphabetical) — what the dynamic
 	// client listed and the old census measured.
-	wire, err := jsonv2.Marshal(crd, jsonv1.DefaultOptionsV1())
+	wire, err := jsonv2.Marshal(
+		crd,
+		jsonv2.FormatNilMapAsNull(true),
+		jsonv2.FormatNilSliceAsNull(true),
+		jsontext.EscapeForHTML(true),
+		jsontext.EscapeForJS(true),
+	)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}

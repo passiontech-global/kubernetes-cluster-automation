@@ -427,3 +427,67 @@ func TestSharedCensusMarkPodDeletedAndFilteredColdFallback(t *testing.T) {
 		t.Fatal("MarkPodDeleted(\"\") must invalidate warm cache")
 	}
 }
+
+func TestSharedCensusWarmServicesAndListServicesOrCensus(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	s1 := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "apps", Name: "s1",
+		Labels: map[string]string{"acme.cert-manager.io/http01-solver": "true"},
+	}}
+	s2 := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "s2"}}
+	var listCalls atomic.Int32
+	var seenLabelSelectors []string
+	cs := fake.NewSimpleClientset(s1, s2)
+	cs.PrependReactor("list", "services", func(a ktesting.Action) (bool, runtime.Object, error) {
+		listCalls.Add(1)
+		if la, ok := a.(ktesting.ListAction); ok {
+			ls := ""
+			if la.GetListRestrictions().Labels != nil {
+				ls = la.GetListRestrictions().Labels.String()
+			}
+			seenLabelSelectors = append(seenLabelSelectors, ls)
+		}
+		return false, nil, nil
+	})
+
+	census := NewSharedCensus(20 * time.Second)
+	census.Now = func() time.Time { return now }
+
+	// Filtered ListServicesOrCensus when cold must honor LabelSelector and NOT warm census.
+	if err := ListServicesOrCensus(t.Context(), census, cs, metav1.ListOptions{
+		LabelSelector:   "acme.cert-manager.io/http01-solver=true",
+		ResourceVersion: "0",
+	}, func([]corev1.Service) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, warm := census.WarmServices(); warm {
+		t.Fatal("filtered cold ListServicesOrCensus must not warm SharedCensus")
+	}
+	if len(seenLabelSelectors) != 1 || seenLabelSelectors[0] != "acme.cert-manager.io/http01-solver=true" {
+		t.Fatalf("cold filtered selectors = %v, want [acme.cert-manager.io/http01-solver=true]", seenLabelSelectors)
+	}
+
+	// Warm census via Services(), then filtered ListServicesOrCensus reuses warm entry (0 extra LISTs).
+	svcs, err := census.Services(t.Context(), cs)
+	if err != nil || len(svcs) != 2 {
+		t.Fatalf("Services = (%d, %v), want 2", len(svcs), err)
+	}
+	var visited int
+	if err := ListServicesOrCensus(t.Context(), census, cs, metav1.ListOptions{
+		LabelSelector:   "acme.cert-manager.io/http01-solver=true",
+		ResourceVersion: "0",
+	}, func(page []corev1.Service) error {
+		visited += len(page)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if visited != 2 || listCalls.Load() != 2 {
+		t.Fatalf("warm filtered ListServicesOrCensus visited=%d listCalls=%d, want (2, 2)", visited, listCalls.Load())
+	}
+
+	census.InvalidateServices()
+	if _, warm := census.WarmServices(); warm {
+		t.Fatal("InvalidateServices must clear warm cache")
+	}
+}

@@ -32,6 +32,7 @@ type LintersConfig struct {
 	Default           string
 	Enable            []string
 	StaticcheckChecks []string
+	GosecExcludes     []string
 	Exclusions        []ExclusionRule
 }
 
@@ -207,6 +208,13 @@ func RenderGolangciYML(cfg ArchLayersConfig) ([]byte, error) {
 	b.WriteString("      checks: ")
 	writeInlineStringList(&b, cfg.Linters.StaticcheckChecks, true)
 	b.WriteByte('\n')
+
+	if len(cfg.Linters.GosecExcludes) > 0 {
+		b.WriteString("\n    gosec:\n")
+		b.WriteString("      excludes: ")
+		writeInlineStringList(&b, cfg.Linters.GosecExcludes, false)
+		b.WriteByte('\n')
+	}
 
 	b.WriteString("\n  exclusions:\n")
 	b.WriteString("    rules:\n")
@@ -407,7 +415,7 @@ func decodeLinters(root *yamlNode) (LintersConfig, error) {
 	if err != nil {
 		return LintersConfig{}, err
 	}
-	if err := checkAllowedKeys(m, "linters", "default", "enable", "staticcheck_checks", "exclusions"); err != nil {
+	if err := checkAllowedKeys(m, "linters", "default", "enable", "staticcheck_checks", "gosec_excludes", "exclusions"); err != nil {
 		return LintersConfig{}, err
 	}
 	var out LintersConfig
@@ -418,6 +426,9 @@ func decodeLinters(root *yamlNode) (LintersConfig, error) {
 		return out, err
 	}
 	if out.StaticcheckChecks, err = reqStringList(m, "staticcheck_checks"); err != nil {
+		return out, err
+	}
+	if out.GosecExcludes, err = optStringList(m, "gosec_excludes"); err != nil {
 		return out, err
 	}
 	exSeq, err := reqSeq(m, "exclusions")

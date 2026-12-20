@@ -155,6 +155,23 @@ func (c *EphemeralPortsCheck) podCloseWait(e *wdeps.CycleEnv, inodes map[string]
 	if len(inodes) == 0 {
 		return out, true
 	}
+	// Deduplicate socket inodes per pod UID so shared inherited sockets across
+	// prefork/worker PIDs in the same pod are counted once, not once per FD.
+	seenByUID := map[string]map[string]struct{}{}
+	record := func(uid, inode string) {
+		if !inodes[inode] {
+			return
+		}
+		seen := seenByUID[uid]
+		if seen == nil {
+			seen = map[string]struct{}{}
+			seenByUID[uid] = seen
+		}
+		if _, dup := seen[inode]; !dup {
+			seen[inode] = struct{}{}
+			out[uid]++
+		}
+	}
 	nonENOENT := false
 	if e != nil && e.MemoPodCgroup {
 		snap := c.d.CycleProcFDs(e)
@@ -171,9 +188,7 @@ func (c *EphemeralPortsCheck) podCloseWait(e *wdeps.CycleEnv, inodes map[string]
 					continue
 				}
 				inode := strings.TrimSuffix(strings.TrimPrefix(ent.Target, "socket:["), "]")
-				if inodes[inode] {
-					out[uid]++
-				}
+				record(uid, inode)
 			}
 		}
 		if nonENOENT {
@@ -206,9 +221,7 @@ func (c *EphemeralPortsCheck) podCloseWait(e *wdeps.CycleEnv, inodes map[string]
 				continue
 			}
 			inode := strings.TrimSuffix(strings.TrimPrefix(target, "socket:["), "]")
-			if inodes[inode] {
-				out[uid]++
-			}
+			record(uid, inode)
 		}
 	}
 	if nonENOENT {

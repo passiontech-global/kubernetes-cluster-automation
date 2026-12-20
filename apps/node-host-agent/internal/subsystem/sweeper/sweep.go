@@ -244,7 +244,7 @@ func (s *Sweeper) sweepCandidate(
 	u0, _ := s.cfg.statfsFn(baseDir)
 	log.Info("DELETE: PV absent, dir older than min age",
 		"dir", dirPath, "pv", name)
-	if err := removeDirOneFilesystem(baseDir, name); err != nil {
+	if err := removeDirOneFilesystemCtx(ctx, baseDir, name); err != nil {
 		log.Error("rm dir failed", "dir", name, "error", err)
 		return false
 	}
@@ -510,7 +510,14 @@ func (s *Sweeper) pvGoneAndUnmounted(
 // must match baseDir on every directory visited), preventing a raced
 // mountpoint or symlink swap from unlinking files inside another mount.
 func removeDirOneFilesystem(baseDir, name string) error {
-	baseFD, err := unix.Open(baseDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	return removeDirOneFilesystemCtx(context.Background(), baseDir, name)
+}
+
+func removeDirOneFilesystemCtx(ctx context.Context, baseDir, name string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	baseFD, err := unix.Open(baseDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return err
 	}
@@ -520,7 +527,7 @@ func removeDirOneFilesystem(baseDir, name string) error {
 	if err := unix.Fstat(baseFD, &baseSt); err != nil {
 		return err
 	}
-	return removeDirWithDev(baseFD, name, baseSt.Dev)
+	return removeDirWithDev(ctx, baseFD, name, baseSt.Dev)
 }
 
 const maxOpenRemoveDirFDs = 64
@@ -541,7 +548,7 @@ func closeRemoveDirStackFDs(stack []removeDirFrame) {
 }
 
 func openCheckedDirFD(parentFD int, name string, expectedDev uint64) (int, error) {
-	fd, err := unix.Openat(parentFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	fd, err := unix.Openat(parentFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return -1, err
 	}
@@ -603,11 +610,14 @@ func ensureRemoveDirFD(baseFD int, stack []removeDirFrame, idx int, expectedDev 
 	return stack[idx].fd, nil
 }
 
-func removeDirWithDev(parentFD int, name string, expectedDev uint64) error {
+func removeDirWithDev(ctx context.Context, parentFD int, name string, expectedDev uint64) error {
 	stack := []removeDirFrame{{name: name, fd: -1}}
 	defer func() { closeRemoveDirStackFDs(stack) }()
 
 	for len(stack) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		top := len(stack) - 1
 		if len(stack[top].pendingChildren) > 0 {
 			n := len(stack[top].pendingChildren) - 1
@@ -640,6 +650,9 @@ func removeDirWithDev(parentFD int, name string, expectedDev uint64) error {
 		processed := 0
 		var childDirs []string
 		for _, ename := range names {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if ename == "." || ename == ".." {
 				continue
 			}

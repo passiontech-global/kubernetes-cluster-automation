@@ -318,8 +318,9 @@ type edacMC struct {
 // (a mid-reset controller serves short reads — never fabricate
 // zeros from them). Sorted by controller name so the textfile
 // render and evidence strings stay deterministic.
-func (r *Runner) edacCounters() []edacMC {
+func (r *Runner) edacCounters() ([]edacMC, bool) {
 	var out []edacMC
+	var readErr bool
 	for _, dir := range globOr(r.deps.EDACGlob) {
 		u, okU := fsx.ReadUintFile(filepath.Join(dir, "ue_count"))
 		c, okC := fsx.ReadUintFile(filepath.Join(dir, "ce_count"))
@@ -327,8 +328,10 @@ func (r *Runner) edacCounters() []edacMC {
 		// mid-reset, not healthy: including it would fabricate a
 		// zero for the missing counter (a ue_count=0 series that
 		// falsely reassures the scrape and hides the UE signal).
-		// Skip unless BOTH parsed — the fail-safe direction.
+		// Skip unless BOTH parsed — and flag readErr so an active
+		// hardware-corrupted latch fails closed rather than clearing.
 		if !okU || !okC {
+			readErr = true
 			continue
 		}
 		out = append(out, edacMC{name: filepath.Base(dir), ue: u, ce: c})
@@ -336,7 +339,7 @@ func (r *Runner) edacCounters() []edacMC {
 	slices.SortFunc(out, func(a, b edacMC) int {
 		return strings.Compare(a.name, b.name)
 	})
-	return out
+	return out, readErr
 }
 
 // acuteEvidence returns the still-fresh acute kmsg evidence,
@@ -379,14 +382,15 @@ func (r *Runner) updateHardwareHealth() {
 
 	var corruptedKB uint64
 	var corruptedOK bool
-	if m := r.readProcMeminfo(); m.hasHWCorrupted {
+	m := r.readProcMeminfo()
+	if m.hasHWCorrupted {
 		corruptedKB, corruptedOK = m.hardwareCorruptedKB, true
 		if corruptedKB > 0 {
 			evidence = append(evidence,
 				fmt.Sprintf("meminfo HardwareCorrupted=%d kB", corruptedKB))
 		}
 	}
-	eds := r.edacCounters()
+	eds, edacReadErr := r.edacCounters()
 	var ue, ce uint64
 	for _, mc := range eds {
 		ue += mc.ue
@@ -416,7 +420,13 @@ func (r *Runner) updateHardwareHealth() {
 	r.writeHardwareProm(corruptedKB, corruptedOK, eds)
 
 	if len(evidence) == 0 {
-		r.deps.Store.Exit(latchdefs.LatchHardwareCorrupted, nil)
+		if m.readErr || edacReadErr {
+			// Fail-closed: preserve any active hardware-corrupted latch on
+			// meminfo or EDAC read errors instead of clearing to 0.
+			r.touchHeldLatch(latchdefs.LatchHardwareCorrupted)
+		} else {
+			r.deps.Store.Exit(latchdefs.LatchHardwareCorrupted, nil)
+		}
 	} else {
 		reason := strings.Join(evidence, "; ")
 		wasActive := r.deps.Store.Exists(latchdefs.LatchHardwareCorrupted)

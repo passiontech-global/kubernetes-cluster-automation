@@ -2,7 +2,7 @@ package cilium
 
 import (
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -309,7 +309,7 @@ func TestCiliumDataplaneGrayFailurePartitionBreakerHardAbortAndEscalate(t *testi
 			var escEvts []heal.EscalationEvent
 			escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var ev heal.EscalationEvent
-				if json.NewDecoder(r.Body).Decode(&ev) == nil {
+				if json.UnmarshalRead(r.Body, &ev) == nil {
 					escMu.Lock()
 					escEvts = append(escEvts, ev)
 					escMu.Unlock()
@@ -380,7 +380,7 @@ func TestCiliumDataplaneGrayFailureSmallFleetObserveOnly(t *testing.T) {
 	var escEvts []heal.EscalationEvent
 	escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var ev heal.EscalationEvent
-		if json.NewDecoder(r.Body).Decode(&ev) == nil {
+		if json.UnmarshalRead(r.Body, &ev) == nil {
 			escMu.Lock()
 			escEvts = append(escEvts, ev)
 			escMu.Unlock()
@@ -798,7 +798,7 @@ func TestCiliumDataplaneGrayFailureScalarUnlabeledQuorumAndEdgeCases(t *testing.
 		var escEvts []heal.EscalationEvent
 		escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var ev heal.EscalationEvent
-			if json.NewDecoder(r.Body).Decode(&ev) == nil {
+			if json.UnmarshalRead(r.Body, &ev) == nil {
 				escMu.Lock()
 				escEvts = append(escEvts, ev)
 				escMu.Unlock()

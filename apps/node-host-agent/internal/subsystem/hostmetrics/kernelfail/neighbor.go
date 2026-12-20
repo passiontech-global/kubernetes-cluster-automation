@@ -476,21 +476,20 @@ func (r *Runner) maybeFlushNeighbor(ctx context.Context, fam neighFamily,
 // Index order is [thresh1, thresh2, thresh3]; the caller writes in
 // reverse (thresh3 first) per the kernel's ordering constraint.
 func neighBumpTriplet(cur [3]uint64, ceil [3]int) [3]uint64 {
-	next := [3]uint64{0, 0, 0}
-	for i := 2; i >= 0; i-- {
-		limit := uint64(ceil[i])
-		if i < 2 && next[i+1] < limit {
-			limit = next[i+1]
-		}
-		doubled := cur[i] * 2
+	clamp := func(v, limit uint64) uint64 {
+		doubled := v * 2
 		if doubled > limit {
 			doubled = limit
 		}
-		if doubled < cur[i] {
-			doubled = cur[i] // never shrink a knob
+		if doubled < v {
+			doubled = v // never shrink a knob
 		}
-		next[i] = doubled
+		return doubled
 	}
+	var next [3]uint64
+	next[2] = clamp(cur[2], uint64(ceil[2]))
+	next[1] = clamp(cur[1], min(uint64(ceil[1]), next[2]))
+	next[0] = clamp(cur[0], min(uint64(ceil[0]), next[1]))
 	return next
 }
 

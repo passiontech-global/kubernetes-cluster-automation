@@ -1,7 +1,7 @@
 package routing
 
 import (
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -62,7 +62,7 @@ func cloudCNIPromServer(t *testing.T, fn func(query string) []map[string]any) *h
 			res = []map[string]any{}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		_ = json.MarshalWrite(w, map[string]any{
 			"status": "success",
 			"data": map[string]any{
 				"resultType": "vector",

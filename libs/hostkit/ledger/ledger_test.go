@@ -688,6 +688,32 @@ func TestTimedSeenSetMaxAtWatermarkTracksAndResets(t *testing.T) {
 	}
 }
 
+func TestLedgerRecomputesMaxAtOnForgetAndPrune(t *testing.T) {
+	t0 := time.Unix(1_700_000_000, 0).UTC()
+	var c CooldownSet
+	c.Stamp("old", t0)
+	c.Stamp("mid", t0.Add(time.Minute))
+	c.Stamp("future", t0.Add(10*time.Hour))
+
+	c.Forget("future")
+	if !c.maxAt.Equal(t0.Add(time.Minute)) {
+		t.Fatalf("CooldownSet.maxAt after Forget(future) = %v, want t0+1m", c.maxAt)
+	}
+	c.Stamp("future2", t0.Add(5*time.Hour))
+	c.Prune(func(k string, _ time.Time) bool { return k != "future2" })
+	if !c.maxAt.Equal(t0.Add(time.Minute)) {
+		t.Fatalf("CooldownSet.maxAt after Prune(future2) = %v, want t0+1m", c.maxAt)
+	}
+
+	var l FirstSeenLedger
+	l.Observe("old", t0)
+	l.Observe("future", t0.Add(10*time.Hour))
+	l.Prune(func(k string) bool { return k != "future" })
+	if !l.maxAt.Equal(t0) {
+		t.Fatalf("FirstSeenLedger.maxAt after Prune(future) = %v, want t0", l.maxAt)
+	}
+}
+
 func TestTimedSeenSetNormalizesMonotonicClockAndRecoversFromBackwardStep(t *testing.T) {
 	var s TimedSeenSet
 	s.SetMaxEntries(4)

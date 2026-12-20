@@ -1,7 +1,7 @@
 package security
 
 import (
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"maps"
 	"net/http"
@@ -45,7 +45,7 @@ func saTokenCertPromServer(t *testing.T, fn func(query string) []map[string]any)
 			res = []map[string]any{}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		_ = json.MarshalWrite(w, map[string]any{
 			"status": "success",
 			"data": map[string]any{
 				"resultType": "vector",

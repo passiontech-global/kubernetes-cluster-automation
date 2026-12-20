@@ -96,7 +96,10 @@ func (c *SnapshotterWedgeCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			delete(c.failsBySock, t.socket)
 			continue
 		}
-		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		// Distinguish parent context cancellation (graceful shutdown) from a
+		// per-socket gRPC timeout/wedge even when gRPC wraps the error as a
+		// status error that does not match errors.Is(err, context.Canceled).
+		if errors.Is(ctx.Err(), context.Canceled) || (ctx.Err() != nil && errors.Is(err, ctx.Err())) {
 			aborted = true
 			continue
 		}

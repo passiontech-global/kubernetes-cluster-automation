@@ -47,10 +47,13 @@ type liveCertProber func(ctx context.Context, addr, serverName string) (*x509.Ce
 type liveDriftMetricKey struct{ namespace, service, secret string }
 
 type tlsSecretMeta struct {
-	name         string
-	serialHex    string
-	notAfter     time.Time
-	creationTime time.Time
+	name                string
+	serialHex           string
+	notBefore           time.Time
+	notAfter            time.Time
+	creationTime        time.Time
+	hasMustStaple       bool
+	issuerIsLetsEncrypt bool
 	// dnsName is kept for the probe's SNI (first SAN); dnsNames holds the
 	// full set so the port-serving Secret can be picked by SAN/CN match
 	// instead of "whichever Secret happens to be mounted first".
@@ -93,8 +96,9 @@ func defaultLiveCertProber(ctx context.Context, addr, serverName string) (*x509.
 	d := &tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: liveProbeTimeout},
 		Config: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
 			ServerName:         serverName,
-			InsecureSkipVerify: true, // serial comparison only — endpoint IP may lack SAN
+			InsecureSkipVerify: true, //nolint:gosec // G402: raw cert serial inspection against Pod/Endpoint IP (may lack SAN)
 		},
 	}
 	conn, err := d.DialContext(pctx, "tcp", addr)
@@ -339,9 +343,9 @@ func runProbePool(ctx context.Context, prober liveCertProber, targets []liveProb
 		t.servedCert, t.probeErr = prober(wctx, addr, t.serverName)
 		return nil
 	})
-	for i, err := range outcomes {
+	for i := 0; i < len(outcomes) && i < len(targets); i++ {
 		var pe *poolx.PanicError
-		if errors.As(err, &pe) {
+		if errors.As(outcomes[i], &pe) {
 			t := &targets[i]
 			perr := fmt.Errorf("live TLS probe panic: %v", pe.Value)
 			log.Error(perr, "live TLS probe worker panicked",

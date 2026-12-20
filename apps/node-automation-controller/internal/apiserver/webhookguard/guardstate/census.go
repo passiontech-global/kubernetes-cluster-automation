@@ -513,7 +513,10 @@ func tcpTLSEndpointProber(ctx context.Context, ip string, port int32) bool {
 	defer cancel()
 	d := &tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: tlsProbeTimeout},
-		Config:    &tls.Config{InsecureSkipVerify: true}, // liveness probe only
+		Config: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: true, //nolint:gosec // G402: webhook TLS port liveness probe only (no SAN verification)
+		},
 	}
 	conn, err := d.DialContext(probeCtx, "tcp",
 		net.JoinHostPort(ip, strconv.Itoa(int(port))))

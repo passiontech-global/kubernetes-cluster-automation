@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
 )
@@ -218,5 +219,38 @@ func TestWGGenlSocketTimeoutAndNetNSQuarantine(t *testing.T) {
 		return fsRecv, nil
 	}); err == nil || fsRecv.closed != 1 {
 		t.Fatalf("genl socket timeout fail: err=%v closed=%d", err, fsRecv.closed)
+	}
+}
+
+func TestWGGenlSingleSocketFamilyParseAndDumpRetry(t *testing.T) {
+	sh := &nl.SocketHandle{Socket: &nl.NetlinkSocket{}}
+	famReq := newGenlFamilyGetRequest(sh, wgGenlName)
+	if famReq.Sockets[unix.NETLINK_GENERIC] != sh || famReq.Type != nl.GENL_ID_CTRL || famReq.Flags != unix.NLM_F_REQUEST {
+		t.Fatalf("unexpected genl family request: %+v", famReq.NlMsghdr)
+	}
+
+	var buf bytes.Buffer
+	buf.Write((&nl.Genlmsg{Command: unix.CTRL_CMD_NEWFAMILY, Version: nl.GENL_CTRL_VERSION}).Serialize())
+	buf.Write(nl.NewRtAttr(nl.GENL_CTRL_ATTR_FAMILY_NAME, nl.ZeroTerminated(wgGenlName)).Serialize())
+	buf.Write(nl.NewRtAttr(nl.GENL_CTRL_ATTR_FAMILY_ID, nl.Uint16Attr(37)).Serialize())
+	id, err := parseGenlFamilyID([][]byte{buf.Bytes()})
+	if err != nil || id != 37 {
+		t.Fatalf("parseGenlFamilyID = (%d, %v), want (37, nil)", id, err)
+	}
+
+	if _, err := parseGenlFamilyID(nil); err == nil {
+		t.Fatal("expected error for empty genl family response")
+	}
+
+	attempts := 0
+	msgs, err := dumpWGDeviceWithRetry(func() ([][]byte, error) {
+		attempts++
+		if attempts < 3 {
+			return nil, netlink.ErrDumpInterrupted
+		}
+		return [][]byte{{1, 2, 3, 4}}, nil
+	})
+	if err != nil || attempts != 3 || len(msgs) != 1 {
+		t.Fatalf("dumpWGDeviceWithRetry = (%v, %v, attempts=%d), want (1 msg, nil, 3)", msgs, err, attempts)
 	}
 }

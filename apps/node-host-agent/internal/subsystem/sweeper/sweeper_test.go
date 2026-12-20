@@ -1378,7 +1378,7 @@ func TestRemoveDirOneFilesystemRefusesCrossDeviceAndSymlinks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = removeDirWithDev(int(baseFD.Fd()), name, ^uint64(0))
+	err = removeDirWithDev(context.Background(), int(baseFD.Fd()), name, ^uint64(0))
 	_ = baseFD.Close()
 	if err == nil || !strings.Contains(err.Error(), "cross-device mount") {
 		t.Fatalf("expected cross-device mount refusal, got err=%v", err)
@@ -1561,5 +1561,24 @@ func TestRemoveDirOneFilesystemDeepTreeBoundedFDs(t *testing.T) {
 	}
 	if _, err := os.Stat(cand); !os.IsNotExist(err) {
 		t.Fatalf("expected deep tree %s removed, stat err=%v", cand, err)
+	}
+}
+
+func TestRemoveDirOneFilesystemHonorsContextCancel(t *testing.T) {
+	base := t.TempDir()
+	cand := filepath.Join(base, pvcUUID)
+	if err := os.MkdirAll(cand, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cand, "keep"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := removeDirOneFilesystemCtx(ctx, base, pvcUUID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("removeDirOneFilesystemCtx(canceled) = %v, want context.Canceled", err)
+	}
+	if _, err := os.Stat(filepath.Join(cand, "keep")); err != nil {
+		t.Fatalf("file deleted despite canceled ctx: %v", err)
 	}
 }

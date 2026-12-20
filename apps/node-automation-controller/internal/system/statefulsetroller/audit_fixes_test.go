@@ -1,7 +1,7 @@
 package statefulsetroller
 
 import (
-	"encoding/json"
+	json "encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -71,7 +71,7 @@ func TestH34AndL15StatefulSetSelfHealAndDragonflyExportedPod(t *testing.T) {
 
 	t.Run("dragonfly_sync_gate_honors_exported_pod_label", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_ = json.MarshalWrite(w, map[string]any{
 				"status": "success",
 				"data": map[string]any{
 					"resultType": "vector",

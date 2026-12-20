@@ -1,7 +1,7 @@
 package httpx
 
 import (
-	"encoding/json"
+	json "encoding/json/v2"
 	"strings"
 	"testing"
 	"time"
@@ -227,5 +227,50 @@ func TestForensicBundleFenceBreakoutHeaderInjectionAndStaleReplace(t *testing.T)
 	}
 	if _, exists := b3.Snippets["utf8"]; exists {
 		t.Fatalf("stale utf8 key retained when replacement truncated to empty: %q", b3.Snippets["utf8"])
+	}
+}
+
+func TestForensicBundleKeyCountAndKeyLengthCaps(t *testing.T) {
+	now := time.Date(2026, 12, 7, 6, 30, 0, 0, time.UTC)
+	b := NewForensicBundle("keys", "Node/w1", "w1", now)
+
+	// Overlong UTF-8 key is truncated rune-safely and marks Truncated.
+	longKey := strings.Repeat("é", ForensicMaxKeyBytes) // 256 bytes
+	b.AddSnippet(longKey, "v")
+	if !b.Truncated {
+		t.Fatal("expected Truncated=true for overlong key")
+	}
+	if len(b.Snippets) != 1 {
+		t.Fatalf("len(Snippets) = %d, want 1", len(b.Snippets))
+	}
+	for k := range b.Snippets {
+		if len(k) > ForensicMaxKeyBytes || !utf8.ValidString(k) {
+			t.Fatalf("invalid truncated key len=%d valid=%v", len(k), utf8.ValidString(k))
+		}
+	}
+
+	// Exceeding ForensicMaxKeys rejects additional keys.
+	b2 := NewForensicBundle("many", "Node/w1", "w1", now)
+	for i := range ForensicMaxKeys + 10 {
+		b2.AddSnippet(string(rune('a'+(i%26)))+strings.Repeat("x", i/26)+string(rune('0'+(i%10))), "v")
+	}
+	if !b2.Truncated || len(b2.Snippets) != ForensicMaxKeys {
+		t.Fatalf("AddSnippet key cap: truncated=%v len=%d want=%d", b2.Truncated, len(b2.Snippets), ForensicMaxKeys)
+	}
+
+	// Clamp enforces both ForensicMaxKeys and ForensicMaxKeyBytes on pre-populated maps.
+	raw := make(map[string]string, ForensicMaxKeys+5)
+	for i := range ForensicMaxKeys + 5 {
+		raw[strings.Repeat("k", 200)+string(rune('a'+(i%26)))+string(rune('A'+(i/26)))] = "v"
+	}
+	b3 := &ForensicBundle{Kind: "raw", Snippets: raw}
+	b3.Clamp()
+	if !b3.Truncated || len(b3.Snippets) > ForensicMaxKeys {
+		t.Fatalf("Clamp key cap: truncated=%v len=%d", b3.Truncated, len(b3.Snippets))
+	}
+	for k := range b3.Snippets {
+		if len(k) > ForensicMaxKeyBytes {
+			t.Fatalf("Clamp retained key longer than %d bytes: %d", ForensicMaxKeyBytes, len(k))
+		}
 	}
 }

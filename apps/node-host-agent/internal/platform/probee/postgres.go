@@ -99,7 +99,8 @@ func PGWireProbeWithTLS(ctx context.Context, hostport string, timeout time.Durat
 			// verify-ca validates the chain against trusted CAs without hostname matching;
 			// verify-full validates both chain and DNS/IP SAN match.
 			tlsCfg := &tls.Config{
-				InsecureSkipVerify: mode != "verify-full",
+				MinVersion:         tls.VersionTLS12,
+				InsecureSkipVerify: mode != "verify-full", //nolint:gosec // G402: libpq sslmode=prefer/allow/require/verify-ca parity (verify-ca enforces CA chain via VerifyConnection below)
 				ServerName:         host,
 			}
 			if mode == "verify-ca" {

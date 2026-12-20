@@ -614,3 +614,42 @@ func (s *ringLogCaptureSink) hasLevelMsg(level int, substr string) bool {
 	}
 	return false
 }
+
+func TestObservabilityRingHealerRejectsCrossOriginRedirect(t *testing.T) {
+	var foreignHits atomic.Int32
+	foreign := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		foreignHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer foreign.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, foreign.URL+"/ring", http.StatusTemporaryRedirect)
+	}))
+	defer redirector.Close()
+
+	for _, tc := range []struct {
+		name   string
+		client *http.Client
+	}{
+		{name: "nil HTTPClient uses httpx.NewSameOriginClient fallback", client: nil},
+		{name: "injected plain http.Client gets SameOriginRedirectPolicy", client: &http.Client{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			foreignHits.Store(0)
+			d := probetest.NewDeps(fake.NewSimpleClientset(), nil)
+			d.HTTPClient = tc.client
+			chk := &observabilityPipelineCheck{Deps: d}
+
+			if err := chk.forgetRingPeer(t.Context(), redirector.URL+"/ring", "loki-stale"); err == nil {
+				t.Fatal("expected cross-origin redirect on POST /ring forget to be rejected")
+			}
+			if _, err := chk.fetchRingPeers(t.Context(), redirector.URL+"/ring"); err == nil {
+				t.Fatal("expected cross-origin redirect on GET /ring to be rejected")
+			}
+			if got := foreignHits.Load(); got != 0 {
+				t.Fatalf("foreign origin received %d requests across blocked redirects, want 0", got)
+			}
+		})
+	}
+}

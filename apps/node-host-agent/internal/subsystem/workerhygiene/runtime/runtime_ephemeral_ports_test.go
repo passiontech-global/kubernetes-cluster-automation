@@ -15,8 +15,12 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
@@ -107,8 +111,8 @@ func TestEphemeralPortsCloseWaitEvictRespectsFloor(t *testing.T) {
 		})
 		e.Now = e.Now.Add(5 * time.Second)
 	}
-	if n := len(wdepstest.DeleteActions(e.CS)); n != 0 {
-		t.Fatalf("healthy pod with 1 CLOSE_WAIT evicted (floor ignored): %d deletes", n)
+	if n := len(wdepstest.EvictActions(e.CS)) + len(wdepstest.DeleteActions(e.CS)); n != 0 {
+		t.Fatalf("healthy pod with 1 CLOSE_WAIT evicted (floor ignored): %d actions", n)
 	}
 }
 
@@ -350,8 +354,11 @@ func TestR10EphemeralPortsProcUnreadablePreservesPortLeakMarkers(t *testing.T) {
 	}
 	e.Now = e.Now.Add(70 * time.Second)
 	chk.Run(context.Background(), ce)
-	if dels := wdepstest.DeleteActions(e.CS); len(dels) != 1 || dels[0].GetName() != "leaker" {
-		t.Fatalf("deletes=%+v want 1 delete of leaker after preserved window", dels)
+	if evs := wdepstest.EvictActions(e.CS); len(evs) != 1 || evs[0] != "leaker" {
+		t.Fatalf("evictions=%+v want 1 eviction of leaker after preserved window", evs)
+	}
+	if dels := wdepstest.DeleteActions(e.CS); len(dels) != 0 {
+		t.Fatalf("expected PolicyV1 eviction, got raw pod deletes: %+v", dels)
 	}
 }
 
@@ -597,4 +604,194 @@ func TestEphemeralPorts25kInbound443NotPressuredVsSaturatedOutboundTuple(t *test
 	if !e.H.State.Exists(latchdefs.LatchEphemeralPortPressure) {
 		t.Fatal("saturated single outbound tuple (23500/28232) failed to arm LatchEphemeralPortPressure")
 	}
+}
+
+func TestEphemeralPortsEvictRespectsPDBAndDedupesSharedInodes(t *testing.T) {
+	t.Run("pdb_429_deferred_and_success_uses_eviction_with_uid_precondition", func(t *testing.T) {
+		isCtrl := true
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default", Name: "pdb-leaker", UID: types.UID(wdepstest.UIDA),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "rs", UID: "rs-1", Controller: &isCtrl,
+			}},
+		}}
+		e := fixture(t, pod)
+		e.H.Cfg.Wave2.PortEvictRunawayPod = true
+		e.H.Cfg.Wave2.PortLeakMinPct = 50
+		e.H.Cfg.Wave2.PortLeakWindowSec = 10
+		e.H.Cfg.Wave2.PortLeakEvictCooldownMin = 1
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "sys", "net", "ipv4", "ip_local_port_range"), "32768 33767\n")
+
+		var tcpBuf strings.Builder
+		tcpBuf.WriteString("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n")
+		fdDir := filepath.Join(e.ProcDir, "200", "fd")
+		if err := os.MkdirAll(fdDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 1100 {
+			inode := 80000 + i
+			fmt.Fprintf(&tcpBuf, "%4d: 0100007F:1F90 0100007F:C350 08 00000000:00000000 00:00000000 00000000 0 0 %d 1 00000000 0\n", i, inode)
+			if err := os.Symlink(fmt.Sprintf("socket:[%d]", inode), filepath.Join(fdDir, fmt.Sprint(i))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "1", "net", "tcp"), tcpBuf.String())
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "200", "cgroup"),
+			"0::/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-pod"+
+				strings.ReplaceAll(wdepstest.UIDA, "-", "_")+".slice/cri-containerd-abc.scope\n")
+		nsDir := filepath.Join(e.ProcDir, "1", "ns")
+		if err := os.MkdirAll(nsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Symlink("net:[1001]", filepath.Join(nsDir, "net"))
+
+		e.H.Cfg.Seams.Host.TCPTablesFn = func(int) (netlinkx.TCPCensus, error) {
+			return netlinkx.TCPCensus{States: map[uint8]int{8: 1100}}, nil
+		}
+
+		pdbBlocked := true
+		var evictUIDs []types.UID
+		e.CS.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
+			if action.GetSubresource() != "eviction" {
+				return false, nil, nil
+			}
+			if ev, ok := action.(k8stesting.CreateAction).GetObject().(*policyv1.Eviction); ok &&
+				ev.DeleteOptions != nil && ev.DeleteOptions.Preconditions != nil && ev.DeleteOptions.Preconditions.UID != nil {
+				evictUIDs = append(evictUIDs, *ev.DeleteOptions.Preconditions.UID)
+			}
+			if pdbBlocked {
+				return true, nil, apierrors.NewTooManyRequests("Cannot evict pod as it would violate the pod's disruption budget.", 0)
+			}
+			return false, nil, nil
+		})
+
+		chk := e.H.Check(wdeps.CheckEphemeralPorts)
+		ce := &wdeps.CycleEnv{
+			WorkerActive: true, APIOK: true,
+			Pods:     []corev1.Pod{*pod},
+			PidsOnce: func() []int { return []int{1, 200} },
+			PidsOK:   func() bool { return true },
+		}
+
+		// Stamp marker, advance past confirm window -> PDB returns 429, deferred gracefully.
+		chk.Run(context.Background(), ce)
+		e.Now = e.Now.Add(15 * time.Second)
+		chk.Run(context.Background(), ce)
+		if got := testutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckEphemeralPorts, "pod_delete")); got != 0 {
+			t.Fatalf("pod_delete metric = %v, want 0 when PDB returned 429", got)
+		}
+		if logs := e.LogLines(t); strings.Contains(logs, "ACTION "+latchdefs.ActionPortLeakEvict) {
+			t.Fatalf("ACTION logged despite PDB 429 refusal:\n%s", logs)
+		}
+		if !strings.Contains(e.LogLines(t), "deferred by PodDisruptionBudget") {
+			t.Fatalf("expected PDB deferral log:\n%s", e.LogLines(t))
+		}
+
+		// Lift PDB block and advance past 1m cooldown -> eviction succeeds with UID precondition & pod_delete label.
+		pdbBlocked = false
+		e.Now = e.Now.Add(2 * time.Minute)
+		chk.Run(context.Background(), ce)
+		if got := testutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckEphemeralPorts, "pod_delete")); got != 1 {
+			t.Fatalf("pod_delete metric = %v, want 1 after successful eviction", got)
+		}
+		if !strings.Contains(e.LogLines(t), "ACTION "+latchdefs.ActionPortLeakEvict+": pod=default/pdb-leaker") {
+			t.Fatalf("expected preserved NPD ACTION log:\n%s", e.LogLines(t))
+		}
+		if len(evictUIDs) != 2 || evictUIDs[1] != types.UID(wdepstest.UIDA) {
+			t.Fatalf("expected UID precondition %s on eviction, got %v", wdepstest.UIDA, evictUIDs)
+		}
+		if dels := wdepstest.DeleteActions(e.CS); len(dels) != 0 {
+			t.Fatalf("raw pod delete used instead of PolicyV1 eviction: %+v", dels)
+		}
+	})
+
+	t.Run("shared_socket_inodes_across_worker_pids_deduplicated_per_pod", func(t *testing.T) {
+		isCtrl := true
+		// Pod A has 4 prefork worker PIDs inheriting the SAME 600 CLOSE_WAIT inodes
+		// (600 unique sockets, NOT 2400). Pod B has 1 PID holding 1100 unique CLOSE_WAIT
+		// sockets. Without dedup, Pod A would look like 2400/3500 (69%) and get evicted
+		// instead of Pod B (1100/1700 = 65%)!
+		podA := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default", Name: "prefork-a", UID: types.UID(wdepstest.UIDA),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "rs-a", UID: "rs-a", Controller: &isCtrl,
+			}},
+		}}
+		podB := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default", Name: "real-leaker-b", UID: types.UID(wdepstest.UIDB),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "rs-b", UID: "rs-b", Controller: &isCtrl,
+			}},
+		}}
+		e := fixture(t, podA, podB)
+		e.H.Cfg.Wave2.PortEvictRunawayPod = true
+		e.H.Cfg.Wave2.PortLeakMinPct = 50
+		e.H.Cfg.Wave2.PortLeakWindowSec = 10
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "sys", "net", "ipv4", "ip_local_port_range"), "32768 33767\n")
+
+		var tcpBuf strings.Builder
+		tcpBuf.WriteString("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n")
+		cgA := "0::/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-pod" +
+			strings.ReplaceAll(wdepstest.UIDA, "-", "_") + ".slice/cri-containerd-a.scope\n"
+		cgB := "0::/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-pod" +
+			strings.ReplaceAll(wdepstest.UIDB, "-", "_") + ".slice/cri-containerd-b.scope\n"
+
+		workerPIDsA := []int{301, 302, 303, 304}
+		for _, pid := range workerPIDsA {
+			wdepstest.WriteFile(t, filepath.Join(e.ProcDir, strconv.Itoa(pid), "cgroup"), cgA)
+			if err := os.MkdirAll(filepath.Join(e.ProcDir, strconv.Itoa(pid), "fd"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := range 600 {
+			inode := 50000 + i
+			fmt.Fprintf(&tcpBuf, "%4d: 0100007F:1F90 0100007F:C350 08 00000000:00000000 00:00000000 00000000 0 0 %d 1 00000000 0\n", i, inode)
+			for _, pid := range workerPIDsA {
+				if err := os.Symlink(fmt.Sprintf("socket:[%d]", inode), filepath.Join(e.ProcDir, strconv.Itoa(pid), "fd", fmt.Sprint(i))); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "401", "cgroup"), cgB)
+		fdB := filepath.Join(e.ProcDir, "401", "fd")
+		if err := os.MkdirAll(fdB, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 1100 {
+			inode := 60000 + i
+			fmt.Fprintf(&tcpBuf, "%4d: 0100007F:1F90 0100007F:C350 08 00000000:00000000 00:00000000 00000000 0 0 %d 1 00000000 0\n", 600+i, inode)
+			if err := os.Symlink(fmt.Sprintf("socket:[%d]", inode), filepath.Join(fdB, fmt.Sprint(i))); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "1", "net", "tcp"), tcpBuf.String())
+		nsDir := filepath.Join(e.ProcDir, "1", "ns")
+		if err := os.MkdirAll(nsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Symlink("net:[1001]", filepath.Join(nsDir, "net"))
+
+		e.H.Cfg.Seams.Host.TCPTablesFn = func(int) (netlinkx.TCPCensus, error) {
+			return netlinkx.TCPCensus{States: map[uint8]int{8: 1700}}, nil
+		}
+
+		chk := e.H.Check(wdeps.CheckEphemeralPorts)
+		ce := &wdeps.CycleEnv{
+			WorkerActive: true, APIOK: true,
+			MemoPodCgroup: true,
+			Pods:          []corev1.Pod{*podA, *podB},
+			PidsOnce:      func() []int { return []int{1, 301, 302, 303, 304, 401} },
+			PidsOK:        func() bool { return true },
+		}
+		chk.Run(context.Background(), ce)
+		e.Now = e.Now.Add(15 * time.Second)
+		chk.Run(context.Background(), ce)
+
+		evs := wdepstest.EvictActions(e.CS)
+		if len(evs) != 1 || evs[0] != "real-leaker-b" {
+			t.Fatalf("evicted = %v, want [real-leaker-b] (prefork-a shared inodes must be deduplicated)", evs)
+		}
+	})
 }

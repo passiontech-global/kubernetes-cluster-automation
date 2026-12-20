@@ -1036,3 +1036,81 @@ func TestEnvFileStatKeyCacheHitAndInvalidation(t *testing.T) {
 		t.Fatal("expected Creds ok=false after .env removal")
 	}
 }
+
+func TestReapOrphanedMaintSessionsSparesIdlePooledSessions(t *testing.T) {
+	var seenSQL string
+	d, _, _ := fixture(t, nil)
+	d.Cfg.Run = func(_ context.Context, _, _ []string, stdin string) (string, error) {
+		seenSQL = stdin
+		return "t\n", nil
+	}
+	n, err := d.ReapOrphanedMaintSessions(context.Background(), "pg", "postgres", "secret", AppNameMaint, AppNameProbe)
+	if err != nil || n != 1 {
+		t.Fatalf("ReapOrphanedMaintSessions = (%d, %v), want (1, nil)", n, err)
+	}
+	if !strings.Contains(seenSQL, "state <> 'idle'") {
+		t.Fatalf("ReapOrphanedMaintSessions SQL must exclude idle pooled connections:\n%s", seenSQL)
+	}
+	if !strings.Contains(seenSQL, "state_change < now() - interval '1 minute'") {
+		t.Fatalf("ReapOrphanedMaintSessions SQL must gate on state_change, not backend_start:\n%s", seenSQL)
+	}
+	if strings.Contains(seenSQL, "backend_start") {
+		t.Fatalf("ReapOrphanedMaintSessions SQL must not use backend_start:\n%s", seenSQL)
+	}
+
+	// Mixed pooled (nha_maint) + single-shot (pg_repack): pooled requires
+	// state <> 'idle' + state_change while single-shot uses backend_start
+	// without state <> 'idle' so orphaned idle pg_repack control connections reap.
+	seenSQL = ""
+	n, err = d.ReapOrphanedMaintSessions(context.Background(), "pg", "postgres", "secret", AppNameMaint, "pg_repack")
+	if err != nil || n != 1 {
+		t.Fatalf("mixed ReapOrphanedMaintSessions = (%d, %v), want (1, nil)", n, err)
+	}
+	wantPooled := "(application_name IN ('nha_maint') AND state <> 'idle' AND state_change < now() - interval '1 minute')"
+	wantSingle := "(application_name IN ('pg_repack') AND backend_start < now() - interval '1 minute')"
+	if !strings.Contains(seenSQL, wantPooled) {
+		t.Fatalf("mixed SQL missing pooled predicate %q:\n%s", wantPooled, seenSQL)
+	}
+	if !strings.Contains(seenSQL, wantSingle) {
+		t.Fatalf("mixed SQL missing single-shot predicate %q:\n%s", wantSingle, seenSQL)
+	}
+
+	// Single-shot only (pg_dump) uses backend_start without state <> 'idle'.
+	seenSQL = ""
+	if _, err := d.ReapOrphanedMaintSessions(context.Background(), "pg", "postgres", "secret", "pg_dump"); err != nil {
+		t.Fatalf("pg_dump ReapOrphanedMaintSessions err=%v", err)
+	}
+	if strings.Contains(seenSQL, "state <> 'idle'") || !strings.Contains(seenSQL, "backend_start < now() - interval '1 minute'") {
+		t.Fatalf("single-shot pg_dump SQL wrong:\n%s", seenSQL)
+	}
+}
+
+func TestHoldAdvisoryLockWallClockBoundedOnSlowLockPoll(t *testing.T) {
+	d, _, _ := fixture(t, nil)
+	d.Cfg.CmdTimeout = 30 * time.Second
+	d.Cfg.Run = func(ctx context.Context, _, _ []string, stdin string) (string, error) {
+		switch {
+		case strings.Contains(stdin, "pg_try_advisory_lock"):
+			// Hold session stays alive until cancelled.
+			<-ctx.Done()
+			return "", ctx.Err()
+		case strings.Contains(stdin, "FROM pg_locks"):
+			// Simulate stalled Postgres query that blocks until pollCtx expires.
+			<-ctx.Done()
+			return "", ctx.Err()
+		default:
+			// terminateHold best-effort cleanup.
+			return "", nil
+		}
+	}
+
+	start := time.Now()
+	rel, held, err := d.HoldAdvisoryLock(context.Background(), "pg", "postgres", "secret", AppNameMaint, 150*time.Millisecond)
+	elapsed := time.Since(start)
+	if rel != nil || held || err != nil {
+		t.Fatalf("HoldAdvisoryLock = (%v, %v, %v), want (nil, false, nil)", rel != nil, held, err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("HoldAdvisoryLock took %v for 150ms holdTimeout — poll loop not wall-clock bounded", elapsed)
+	}
+}

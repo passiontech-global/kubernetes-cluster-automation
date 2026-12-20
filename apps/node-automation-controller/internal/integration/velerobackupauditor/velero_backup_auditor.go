@@ -336,6 +336,12 @@ type veleroBackupAuditor struct {
 	seenUnbackedPVC     state.GaugeLedger[pausedKey]
 	veleroCoverages     []veleroScheduleCoverage
 	cnpgCoveredClusters map[string]bool
+	// Wave 19 #2: CNPG PITR continuity, Velero BSL credential Secret keys,
+	// and Velero Restore drill staleness ledgers (all strictly observe-only).
+	seenCNPGPITR     state.GaugeLedger[dbBackupKey]
+	seenBSLCred      state.GaugeLedger[repoKey]
+	seenRestoreStale state.GaugeLedger[string]
+	restoreDrillEvCD state.CooldownSet
 }
 
 // veleroInstallNS is the namespace the velero node-agent DaemonSet
@@ -412,6 +418,9 @@ func (a *veleroBackupAuditor) run(ctx context.Context) error {
 	a.seenDataMovement.Begin() // drop any aborted sweep's leftover emissions
 	a.seenStuckRestore.Begin() // drop any aborted sweep's leftover emissions
 	a.seenUnbackedPVC.Begin()  // drop any aborted sweep's leftover emissions
+	a.seenCNPGPITR.Begin()     // drop any aborted sweep's leftover emissions
+	a.seenBSLCred.Begin()      // drop any aborted sweep's leftover emissions
+	a.seenRestoreStale.Begin() // drop any aborted sweep's leftover emissions
 	a.veleroCoverages = nil
 	a.cnpgCoveredClusters = nil
 	log := logf.FromContext(ctx)
@@ -467,6 +476,7 @@ func (a *veleroBackupAuditor) run(ctx context.Context) error {
 		a.seenPaused.Prune(metrics.VeleroSchedulePaused.DeleteLabelValues)
 		a.seenBad.Prune(metrics.VeleroBackupEmptyOrErrored.DeleteLabelValues)
 		a.seenBSL.Prune(metrics.VeleroBSLUnavailable.DeleteLabelValues)
+		a.seenBSLCred.Prune(veleroBSLCredentialIssueGauge.DeleteLabelValues)
 		a.seenRepo.Prune(metrics.VeleroRepoUnhealthy.DeleteLabelValues)
 		a.seenStuckBackup.Prune(metrics.VeleroBackupStuck.DeleteLabelValues)
 		a.seenWedgedPVB.Prune(metrics.VeleroPodVolumeBackupWedged.DeleteLabelValues)

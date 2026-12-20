@@ -12,6 +12,7 @@ import (
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -279,9 +280,15 @@ func TestPodCgroupPidsPressureDetectGaugeAndSafeEvict(t *testing.T) {
 	uidSys := "22222222-2222-3333-4444-555555555552"
 	uidMir := "22222222-2222-3333-4444-555555555553"
 
+	isCtrl := true
 	pods := []corev1.Pod{
 		{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "forker", UID: types.UID(uidApp)},
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "prod", Name: "forker", UID: types.UID(uidApp),
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "forker-rs", UID: "rs-forker", Controller: &isCtrl,
+				}},
+			},
 			Status: corev1.PodStatus{
 				Phase: corev1.PodRunning,
 				ContainerStatuses: []corev1.ContainerStatus{
@@ -602,4 +609,146 @@ func TestCgroupFrozenThawDaemonSetROCgroupUsesSysctlWriter(t *testing.T) {
 	if !strings.Contains(cmdStr, wantHostPath) || !strings.Contains(cmdStr, " 0 ") {
 		t.Fatalf("HostExec args = %v, want value 0 and target %q", hostExecCalls[0], wantHostPath)
 	}
+}
+
+func TestPodCgroupPidsPressureRetainsOffendersOnSiblingErrorAndTightEvictRails(t *testing.T) {
+	t.Run("confirmed_offender_retained_when_sibling_scope_unreadable", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		uid := "55555555-2222-3333-4444-555555555551"
+		pod := corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "multi-scope", UID: types.UID(uid)},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				ContainerStatuses: []corev1.ContainerStatus{
+					{Name: "ok-offender", ContainerID: "containerd://cid-ok"},
+					{Name: "bad-sibling", ContainerID: "containerd://cid-bad"},
+				},
+			},
+		}
+		e := fixture(t, &pod)
+		cgRoot := filepath.Join(t.TempDir(), "cgroup")
+		setupCgroupV2Root(t, cgRoot)
+		e.H.Cfg.Runtime.CgroupRoot = cgRoot
+
+		podSlice := makePodSliceDir(t, cgRoot, uid)
+		wdepstest.WriteFile(t, filepath.Join(podSlice, "pids.max"), "max\n")
+		wdepstest.WriteFile(t, filepath.Join(podSlice, "pids.current"), "95\n")
+
+		scopeOK := filepath.Join(podSlice, "cri-containerd-cid-ok.scope")
+		wdepstest.WriteFile(t, filepath.Join(scopeOK, "pids.max"), "100\n")
+		wdepstest.WriteFile(t, filepath.Join(scopeOK, "pids.current"), "95\n")
+
+		scopeBad := filepath.Join(podSlice, "cri-containerd-cid-bad.scope")
+		badMax := filepath.Join(scopeBad, "pids.max")
+		wdepstest.WriteFile(t, badMax, "100\n")
+		wdepstest.WriteFile(t, filepath.Join(scopeBad, "pids.current"), "10\n")
+		if err := os.Chmod(badMax, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(badMax, 0o644) })
+
+		chk := e.H.Check(wdeps.CheckCgroupPidsFreeze)
+		ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{pod}}
+		chk.Run(context.Background(), ce)
+		chk.Run(context.Background(), ce)
+
+		if !e.H.State.Exists(latchdefs.LatchPodCgroupPidsPressure) {
+			t.Fatal("confirmed pids offender in scopeOK was discarded due to sibling scopeBad read error")
+		}
+		if got := promtestutil.ToFloat64(e.H.PodCgroupPidsPressureRatio.WithLabelValues("prod", "multi-scope", "ok-offender")); got != 0.95 {
+			t.Fatalf("gauge ratio(prod/multi-scope/ok-offender) = %v, want 0.95", got)
+		}
+	})
+
+	t.Run("tight_evict_rails_protect_bare_stateful_and_pvc_pods_and_respect_pdb", func(t *testing.T) {
+		isCtrl := true
+		rsOwner := []metav1.OwnerReference{{
+			APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "web-rs", UID: "rs-1", Controller: &isCtrl,
+		}}
+		stsOwner := []metav1.OwnerReference{{
+			APIVersion: "apps/v1", Kind: "StatefulSet", Name: "db-sts", UID: "sts-1", Controller: &isCtrl,
+		}}
+		uidBare := "66666666-2222-3333-4444-555555555551"
+		uidSTS := "66666666-2222-3333-4444-555555555552"
+		uidPVC := "66666666-2222-3333-4444-555555555553"
+		uidStateless := "66666666-2222-3333-4444-555555555554"
+
+		pods := []corev1.Pod{
+			{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "bare-pod", UID: types.UID(uidBare)},
+				Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "sts-pod", UID: types.UID(uidSTS), OwnerReferences: stsOwner},
+				Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "pvc-pod", UID: types.UID(uidPVC), OwnerReferences: rsOwner},
+				Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
+					Name: "data",
+					VolumeSource: corev1.VolumeSource{
+						PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data-pvc"},
+					},
+				}}},
+				Status: corev1.PodStatus{Phase: corev1.PodRunning},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "stateless-pod", UID: types.UID(uidStateless), OwnerReferences: rsOwner},
+				Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+			},
+		}
+
+		e := fixture(t, &pods[0], &pods[1], &pods[2], &pods[3])
+		cgRoot := filepath.Join(t.TempDir(), "cgroup")
+		setupCgroupV2Root(t, cgRoot)
+		e.H.Cfg.Runtime.CgroupRoot = cgRoot
+		e.H.Cfg.Runtime.PidsPressureEvictEnabled = true
+
+		for _, p := range pods {
+			dir := makePodSliceDir(t, cgRoot, string(p.UID))
+			wdepstest.WriteFile(t, filepath.Join(dir, "pids.max"), "100\n")
+			wdepstest.WriteFile(t, filepath.Join(dir, "pids.current"), "95\n")
+		}
+
+		pdbBlocked := true
+		e.CS.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
+			if action.GetSubresource() != "eviction" {
+				return false, nil, nil
+			}
+			if pdbBlocked {
+				return true, nil, apierrors.NewTooManyRequests("Cannot evict pod as it would violate the pod's disruption budget.", 0)
+			}
+			return false, nil, nil
+		})
+
+		chk := e.H.Check(wdeps.CheckCgroupPidsFreeze)
+		ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: pods}
+
+		// Cycle 1 pending, cycle 2 hits PDB 429 on stateless-pod only (bare/sts/pvc filtered out).
+		chk.Run(context.Background(), ce)
+		chk.Run(context.Background(), ce)
+		if got := promtestutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckCgroupPidsFreeze, "pod_evict")); got != 0 {
+			t.Fatalf("pod_evict = %v, want 0 when PDB blocked", got)
+		}
+		if !strings.Contains(e.LogLines(t), "deferred by PodDisruptionBudget") {
+			t.Fatalf("expected PDB deferral log:\n%s", e.LogLines(t))
+		}
+
+		// Lift PDB and advance past 15m per-pod cooldown -> evicts ONLY stateless-pod.
+		pdbBlocked = false
+		e.Now = e.Now.Add(20 * time.Minute)
+		chk.Run(context.Background(), ce)
+		evs := wdepstest.EvictActions(e.CS)
+		// Reactor recorded the failed 429 attempt + the successful retry — BOTH must be ONLY stateless-pod.
+		for _, name := range evs {
+			if name != "stateless-pod" {
+				t.Fatalf("protected pod %q was evicted (bare/StatefulSet/PVC must never be evicted): %v", name, evs)
+			}
+		}
+		if got := promtestutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckCgroupPidsFreeze, "pod_evict")); got != 1 {
+			t.Fatalf("pod_evict = %v, want 1 after successful eviction of stateless-pod", got)
+		}
+	})
 }

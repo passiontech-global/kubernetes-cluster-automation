@@ -47,6 +47,7 @@ func (c *pvcLifecycleGuardCheck) scanPostureAudit(
 	now time.Time,
 	fsgroupPostureRep *probefw.SweepReport,
 	csiSELinuxRep *probefw.SweepReport,
+	reclaimDeleteRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
 ) {
 	due, _ := c.postureCadence.DueIn(ctx, now)
@@ -59,11 +60,16 @@ func (c *pvcLifecycleGuardCheck) scanPostureAudit(
 			csiSELinuxRep.Flag(csiSELinuxMountPostureRiskGauge, drv, []string{drv})
 			summaryRep.Find(fmt.Sprintf("csidriver/%s (missing_selinux_mount)", drv))
 		}
+		for _, f := range c.lastReclaimDelete {
+			reclaimDeleteRep.Flag(statefulPVReclaimDeleteGauge, f.key(), []string{f.ns, f.pvc, f.pv, f.storageClass})
+			summaryRep.Find(fmt.Sprintf("%s/%s (pv=%s sc=%s reclaimPolicy=Delete)", f.ns, f.pvc, f.pv, f.storageClass))
+		}
 		return
 	}
 
 	fsgroupFindings, fsgroupSkipped, fsgroupErr := c.auditFSGroupPosture(ctx, log, fsgroupPostureRep, summaryRep)
 	csiDriversMissing, csiSkipped, csiErr := c.auditCSIDriverSELinuxMount(ctx, log, csiSELinuxRep, summaryRep)
+	reclaimFindings, reclaimSkipped, reclaimErr := c.auditStatefulPVReclaimDelete(ctx, log, reclaimDeleteRep, summaryRep)
 
 	for _, f := range fsgroupFindings {
 		fsgroupPostureRep.Flag(pvcFSGroupPostureRiskGauge, f.key(), []string{f.ns, f.kind, f.name, f.pvc})
@@ -88,6 +94,7 @@ func (c *pvcLifecycleGuardCheck) scanPostureAudit(
 		csiSELinuxRep.Flag(csiSELinuxMountPostureRiskGauge, drv, []string{drv})
 		summaryRep.Find(fmt.Sprintf("csidriver/%s (missing_selinux_mount)", drv))
 	}
+	c.emitReclaimDeleteFindings(ctx, log, now, reclaimFindings, reclaimDeleteRep, summaryRep)
 
 	if !fsgroupErr && !fsgroupSkipped {
 		c.lastFSGroupPosture = fsgroupFindings
@@ -95,11 +102,15 @@ func (c *pvcLifecycleGuardCheck) scanPostureAudit(
 	if !csiErr && !csiSkipped {
 		c.lastCSISELinuxPosture = csiDriversMissing
 	}
+	if !reclaimErr && !reclaimSkipped {
+		c.lastReclaimDelete = reclaimFindings
+	}
 	carriedSkip := (fsgroupSkipped && len(c.fsgroupPostureEmitted.Last()) > 0) ||
-		(csiSkipped && len(c.csiSELinuxEmitted.Last()) > 0)
-	if !fsgroupErr && !csiErr && !carriedSkip {
+		(csiSkipped && len(c.csiSELinuxEmitted.Last()) > 0) ||
+		(reclaimSkipped && len(c.reclaimDeleteEmitted.Last()) > 0)
+	if !fsgroupErr && !csiErr && !reclaimErr && !carriedSkip {
 		c.postureCadence.Record(now, probefw.Result{
-			Pass: len(c.lastFSGroupPosture) == 0 && len(c.lastCSISELinuxPosture) == 0,
+			Pass: len(c.lastFSGroupPosture) == 0 && len(c.lastCSISELinuxPosture) == 0 && len(c.lastReclaimDelete) == 0,
 		})
 	}
 }

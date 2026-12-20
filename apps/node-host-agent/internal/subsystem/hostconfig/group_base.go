@@ -47,6 +47,40 @@ TasksMax=infinity
 	}
 }
 
+// hostUnitExists reports whether a host systemd unit file exists in any
+// standard systemd unit directory under HostRoot.
+func (c *cyc) hostUnitExists(unit string) bool {
+	name := unit + ".service"
+	for _, dir := range []string{
+		"/etc/systemd/system",
+		"/lib/systemd/system",
+		"/usr/lib/systemd/system",
+	} {
+		if c.r.fileExists(dir + "/" + name) {
+			return true
+		}
+	}
+	return false
+}
+
+// convergeOOMScoreAdjDropIn declaratively converges OOMScoreAdjust=-999 for
+// host systemd units (k0sworker.service, containerd.service) when the unit
+// file exists on disk. Never touches cilium-agent DaemonSet pods (kubelet
+// manages pod oom_score_adj via system-node-critical PriorityClass).
+func (c *cyc) convergeOOMScoreAdjDropIn(unit, label string) {
+	if !c.hostUnitExists(unit) {
+		return
+	}
+	dir := fmt.Sprintf("/etc/systemd/system/%s.service.d", unit)
+	_ = c.r.ensureDir(dir, 0o755)
+	body := []byte(fmt.Sprintf(
+		"%s - protect %s from host OOM killer\n[Service]\nOOMScoreAdjust=-999\n",
+		managedDropInPrefix, label))
+	if ch, _ := c.r.writeManaged(dir+"/10-oom-score-adj.conf", body, 0o644); ch {
+		c.r.daemonReload(c.ctx)
+	}
+}
+
 // k0sKillModeDropIn manages <unit>.service.d/10-killmode.conf gated
 // behind <prefix>_killmode_control_group (default false for canary
 // rollout). When disabled, manually placed canary drop-ins (without
@@ -276,6 +310,9 @@ ProcessSizeMax=0
 	// T2 k0sworker limits drop-in.
 	if c.worker() {
 		c.convergeLimitsDropIn("k0sworker", "k0sworker_limit_nofile", "k0s worker")
+		// Wave 19 (#6): protect host k0sworker.service from Linux OOM killer
+		// via declarative systemd drop-in (when unit exists).
+		c.convergeOOMScoreAdjDropIn("k0sworker", "k0s worker")
 		// KillMode=control-group for the worker too: with k0s's shipped
 		// KillMode=process a `systemctl restart k0sworker` leaves every
 		// containerd-shim (and its container) alive while the new
@@ -285,6 +322,9 @@ ProcessSizeMax=0
 		// not bind its ports or its emptyDir.
 		c.k0sworkerKillModeDropIn()
 	}
+	// Wave 19 (#6): protect host containerd.service when present (never
+	// touches cilium-agent pods — managed by kubelet PriorityClass).
+	c.convergeOOMScoreAdjDropIn("containerd", "containerd")
 
 	// k0scontroller-limits k0scontroller limits drop-in — same fd/task headroom as
 	// the worker unit so systemd never caps the controller's thread

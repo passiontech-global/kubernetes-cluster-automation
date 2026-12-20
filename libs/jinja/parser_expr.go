@@ -445,6 +445,11 @@ func (p *parser) parseCallArgs(what string) ([]expr, []kwarg, error) {
 		}
 		if p.tok(0).kind == tokName && p.tok(1).kind == tokOp && p.tok(1).val == "=" {
 			kn := p.next().val
+			for _, prev := range kw {
+				if prev.name == kn {
+					return nil, nil, fmt.Errorf("%s: duplicate keyword argument %q", what, kn)
+				}
+			}
 			p.next()
 			ke, err := p.parseTernary()
 			if err != nil {
@@ -452,6 +457,9 @@ func (p *parser) parseCallArgs(what string) ([]expr, []kwarg, error) {
 			}
 			kw = append(kw, kwarg{kn, ke})
 		} else {
+			if len(kw) > 0 {
+				return nil, nil, fmt.Errorf("%s: positional argument follows keyword argument", what)
+			}
 			a, err := p.parseTernary()
 			if err != nil {
 				return nil, nil, err

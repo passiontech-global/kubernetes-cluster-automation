@@ -1,7 +1,7 @@
 package gitops
 
 import (
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
@@ -146,7 +146,7 @@ func TestCrossplaneCRDBudgetPauseEnabledAndGuards(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			defer r.Body.Close()
 			var ev heal.EscalationEvent
-			if err := json.NewDecoder(r.Body).Decode(&ev); err == nil {
+			if err := json.UnmarshalRead(r.Body, &ev); err == nil {
 				mu.Lock()
 				escalations = append(escalations, ev)
 				mu.Unlock()
@@ -258,16 +258,7 @@ func TestCrossplaneCRDBudgetPauseEnabledAndGuards(t *testing.T) {
 			t.Fatalf("must NEVER delete CRDs, got %d deletes", crdDeletes)
 		}
 
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			mu.Lock()
-			nEsc := len(escalations)
-			mu.Unlock()
-			if nEsc >= 1 {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
+		pol.ShutdownEscalation(t.Context())
 		mu.Lock()
 		defer mu.Unlock()
 		if len(escalations) == 0 || escalations[0].GuardrailReason != "crossplane_crd_openapi_budget_exceeded" {

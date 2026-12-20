@@ -31,6 +31,10 @@ type Meminfo struct {
 	HasSecPageTables    bool
 	HardwareCorruptedKB uint64
 	HasHWCorrupted      bool
+	DirtyKB             uint64
+	HasDirty            bool
+	WritebackKB         uint64
+	HasWriteback        bool
 }
 
 // ParseMeminfo parses raw /proc/meminfo contents into Meminfo.
@@ -64,6 +68,10 @@ func ParseMeminfo(data []byte) Meminfo {
 			m.SecPageTablesKB, m.HasSecPageTables = v, true
 		case "HardwareCorrupted:":
 			m.HardwareCorruptedKB, m.HasHWCorrupted = v, true
+		case "Dirty:":
+			m.DirtyKB, m.HasDirty = v, true
+		case "Writeback:":
+			m.WritebackKB, m.HasWriteback = v, true
 		}
 	}
 	return m

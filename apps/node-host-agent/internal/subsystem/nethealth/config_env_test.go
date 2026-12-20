@@ -1,7 +1,11 @@
 package nethealth
 
 import (
+	"context"
 	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"testing"
 	"time"
@@ -184,5 +188,88 @@ func TestNetHealthResolveKubeLazyRecovery(t *testing.T) {
 	n.resolveKube()
 	if n.cfg.Client != cs || n.cfg.Census == nil || !censusBuilt {
 		t.Fatalf("expected lazy recovery of Client and Census on second attempt")
+	}
+}
+
+func TestNetHealthDialersRouteThroughHostNetNSWhenContainerized(t *testing.T) {
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	host, port, _ := net.SplitHostPort(ln.Addr().String())
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	// Containerized (HostRoot="/host"): all 4 dial probes must enter PID 1 netns.
+	var pids []int
+	cfg := Config{}
+	cfg.HostRoot = "/host"
+	cfg.inNetNSFn = func(pid int, fn func() error) error {
+		pids = append(pids, pid)
+		return fn()
+	}
+	cfg.applyDefaults()
+
+	ctx := context.Background()
+	if err := cfg.tcpProbe(ctx, host, port, time.Second); err != nil {
+		t.Fatalf("tcpProbe: %v", err)
+	}
+	if len(pids) != 1 || pids[0] != 1 {
+		t.Fatalf("tcpProbe inNetNS pids = %v, want [1]", pids)
+	}
+
+	pids = nil
+	_, _ = cfg.tcpProbeMarked(ctx, host, port, time.Second)
+	if len(pids) != 1 || pids[0] != 1 {
+		t.Fatalf("tcpProbeMarked inNetNS pids = %v, want [1]", pids)
+	}
+
+	pids = nil
+	if err := cfg.probeHTTP(ctx, srv.URL, time.Second); err != nil {
+		t.Fatalf("probeHTTP: %v", err)
+	}
+	if len(pids) != 1 || pids[0] != 1 {
+		t.Fatalf("probeHTTP inNetNS pids = %v, want [1]", pids)
+	}
+
+	pids = nil
+	dctx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancel()
+	_, _ = cfg.dnsProbe(dctx, "127.0.0.1", "example.invalid")
+	if len(pids) == 0 || pids[0] != 1 {
+		t.Fatalf("dnsProbe inNetNS pids = %v, want at least [1]", pids)
+	}
+
+	// Standalone (HostRoot="/"): must dial directly without calling inNetNSFn.
+	pids = nil
+	standalone := Config{}
+	standalone.HostRoot = "/"
+	standalone.inNetNSFn = func(pid int, fn func() error) error {
+		pids = append(pids, pid)
+		return fn()
+	}
+	standalone.applyDefaults()
+	if err := standalone.tcpProbe(ctx, host, port, time.Second); err != nil {
+		t.Fatalf("standalone tcpProbe: %v", err)
+	}
+	if err := standalone.probeHTTP(ctx, srv.URL, time.Second); err != nil {
+		t.Fatalf("standalone probeHTTP: %v", err)
+	}
+	if len(pids) != 0 {
+		t.Fatalf("standalone mode unexpectedly called inNetNS: %v", pids)
 	}
 }

@@ -32,16 +32,49 @@ func reconcileStragglerTaints(
 	nodeByName map[string]*corev1.Node,
 	stragglerReasons map[string]map[string]string,
 	liveThrottle map[string]bool,
+	liveVRAMZombie map[string]bool,
 	dcgmQueryFailed bool,
+	taintEnabled bool,
+	vramZombieTaintEnabled bool,
 ) {
-	// Taint straggler nodes.
+	vramTaintAllowed := vramZombieTaintEnabled
+	if vramTaintAllowed {
+		readyGPUNodes := 0
+		vramAffected := 0
+		for i := range nodes {
+			n := &nodes[i]
+			if n.DeletionTimestamp != nil || kube.IsControlPlane(n) || !kube.NodeReady(n) || !gpuNodeAllocatesGPUResource(n) {
+				continue
+			}
+			readyGPUNodes++
+			hasVRAMLeak := stragglerReasons[n.Name][gpuStragglerReasonVRAMZombieLeak] != ""
+			if hasVRAMLeak || kube.HasTaint(n.Spec.Taints, gpuStragglerTaintKey) {
+				vramAffected++
+			}
+		}
+		if readyGPUNodes == 0 || vramAffected*100 > readyGPUNodes*gpuVRAMZombieMaxFleetPct {
+			if vramAffected > 0 {
+				log.Info("VETO: gpu vram_zombie_leak taint aborted — exceeds 20% GPU fleet cap",
+					"affectedGPUNodes", vramAffected, "readyGPUNodes", readyGPUNodes)
+			}
+			vramTaintAllowed = false
+		}
+	}
+
+	// Taint straggler nodes (vetoed when PartitionGuard is frozen).
 	names := make([]string, 0, len(stragglerReasons))
-	for n := range stragglerReasons {
-		names = append(names, n)
+	for n, reasons := range stragglerReasons {
+		if gpuStragglerShouldTaintNode(reasons, taintEnabled, vramTaintAllowed) {
+			names = append(names, n)
+		}
 	}
 	slices.Sort(names)
 
 	nodesDirty := false
+	if frozen, why := heal.ResolvePolicy(ctx, d.Policy).PartitionFrozen(); frozen && len(names) > 0 {
+		log.Info("skip gpu straggler taint: partition guard frozen", "reason", why)
+		names = nil
+	}
 	for _, nodeName := range names {
 		n := nodeByName[nodeName]
 		if n == nil || n.DeletionTimestamp != nil || kube.IsControlPlane(n) {
@@ -103,11 +136,11 @@ func reconcileStragglerTaints(
 		if n.DeletionTimestamp != nil || kube.IsControlPlane(n) {
 			continue
 		}
-		if len(stragglerReasons[n.Name]) > 0 {
+		if gpuStragglerShouldTaintNode(stragglerReasons[n.Name], taintEnabled, vramZombieTaintEnabled) {
 			continue
 		}
-		// Do not untaint while a throttle first-seen window is actively warming up.
-		if liveThrottle[n.Name] {
+		// Do not untaint while a throttle or VRAM zombie first-seen window is actively warming up.
+		if liveThrottle[n.Name] || (vramZombieTaintEnabled && liveVRAMZombie[n.Name]) {
 			continue
 		}
 		if !kube.HasTaint(n.Spec.Taints, gpuStragglerTaintKey) {

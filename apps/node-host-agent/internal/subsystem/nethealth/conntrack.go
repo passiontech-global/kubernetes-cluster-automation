@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -416,9 +417,13 @@ func (n *NetHealth) flushPeerNebulaConntrack(ctx context.Context, check string, 
 		// flushStaleUDPConntrack — container-shipped conntrack binary
 		// operating on the host netns conntrack table; each delete is
 		// independently best-effort (no-match is a fine "failure").
+		baseArgs := []string{"conntrack", "-D"}
+		if addr, perr := netip.ParseAddr(p); perr == nil && addr.Is6() {
+			baseArgs = append(baseArgs, "-f", "ipv6")
+		}
+		baseArgs = append(baseArgs, "-p", "udp", "--dport", dport)
 		for _, sel := range [][]string{{"-d", p}, {"-s", p}} {
-			args := append([]string{"conntrack", "-D", "-p", "udp",
-				"--dport", dport}, sel...)
+			args := append(append([]string(nil), baseArgs...), sel...)
 			out, err := n.cfg.runHostCmd(ctx, args)
 			if err != nil {
 				n.state.AppendLog(fmt.Sprintf("conntrack nebula-peer flush %s skipped: %v (%s) [%s]",

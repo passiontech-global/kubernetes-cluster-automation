@@ -405,6 +405,13 @@ func (d *Deps) WriteNodeAgentPromTextfile() {
 			b.GaugeLabels("node_agent_network_mount_stale", mountStaleHelp, labels, 1)
 		}
 	}
+	// Wave 19 (#9 & #1): observe-only idle GPU orphan holders and Cilium socket-LB posture.
+	b.Gauge("node_host_agent_gpu_idle_orphan_device_holders",
+		"Non-system host processes holding open /dev/nvidia[0-9]+ descriptors while zero GPU pods are scheduled on this node (observe-only).",
+		float64(d.Series.GPUIdleOrphanHolders))
+	b.Gauge("node_host_agent_cilium_socket_lb_no_pod_terminate",
+		"1 when Cilium runtime config enables bpf-lb-sock without sockops/socket-LB pod connection termination (observe-only).",
+		float64(d.Series.CiliumSocketLBNoTerminate))
 	if err := promfile.Write(dir, "node-agent-hygiene.prom",
 		[]byte(b.String())); err != nil {
 		fail(err)

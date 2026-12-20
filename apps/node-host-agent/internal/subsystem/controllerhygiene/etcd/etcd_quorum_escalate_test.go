@@ -2,7 +2,7 @@ package etcd_test
 
 import (
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"fmt"
 	"io"
 	"net/http"
@@ -66,7 +66,7 @@ func TestEtcdQuorumForensicSnapshotAndPeerMatrixHighestSurvivor(t *testing.T) {
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var p escalate.SelfHealPayload
-		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+		if err := json.UnmarshalRead(r.Body, &p); err != nil {
 			t.Errorf("decode payload: %v", err)
 		}
 		mu.Lock()
@@ -210,7 +210,7 @@ func TestEtcdQuorumForensicLocalSnapshotWithoutEscalateAndLocalRevFallback(t *te
 	var got []escalate.SelfHealPayload
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var p escalate.SelfHealPayload
-		if err := json.NewDecoder(r.Body).Decode(&p); err == nil {
+		if err := json.UnmarshalRead(r.Body, &p); err == nil {
 			mu.Lock()
 			got = append(got, p)
 			mu.Unlock()

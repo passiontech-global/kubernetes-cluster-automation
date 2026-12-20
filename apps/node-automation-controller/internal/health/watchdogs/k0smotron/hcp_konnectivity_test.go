@@ -1197,3 +1197,31 @@ func TestHCPKonnectivityPodPoisonedGaugeRequiresConfirmedAndWarmup3m(t *testing.
 		t.Fatalf("pod_poisoned after >=3m warmup = (%v, %v), want (1, true)", v, ok)
 	}
 }
+
+func TestHCPKonnectivityProbeWorkerPanicRecovered(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	ns, cluster := "kmc-clusters", "konn-panic"
+	clusterKey := ns + "/" + cluster
+	pod0 := "kmc-" + cluster + "-0"
+	t.Cleanup(func() {
+		hcpKonnPodPoisonedGauge.DeleteLabelValues(clusterKey, pod0, "w-node-1")
+	})
+
+	_, p, chk, _ := setupKonnGuardianFixture(t, ns, cluster, now)
+	chk.konnProbeFn = func(_ context.Context, pod *corev1.Pod, _, _ string, _ *rest.Config) error {
+		if pod.Name == pod0 {
+			panic("simulated konnectivity probe nil deref")
+		}
+		return nil
+	}
+
+	// Must NOT crash the process: poolx.ForEachBounded recovers the panic into
+	// a probe failure for pod0 while healthy sibling probes still complete.
+	res := probetest.Drive(t, t.Context(), p, chk)
+	if res.Pass {
+		t.Fatalf("expected check FAIL after recovered worker panic on %s, got Pass=true", pod0)
+	}
+	if chk.konnDiffStreak[types.UID(ns+"-"+pod0+"-uid")] != 1 {
+		t.Fatalf("konnDiffStreak[%s] = %d, want 1", pod0, chk.konnDiffStreak[types.UID(ns+"-"+pod0+"-uid")])
+	}
+}

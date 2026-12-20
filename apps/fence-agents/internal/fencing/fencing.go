@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
@@ -55,12 +56,14 @@ type ParamSpec struct {
 
 // AgentSpec describes a concrete fence agent provider.
 type AgentSpec struct {
-	Name      string
-	ShortDesc string
-	LongDesc  string
-	VendorURL string
-	Params    []ParamSpec
-	Connect   func(ctx context.Context, opts map[string]string) (Session, error)
+	Name            string
+	ShortDesc       string
+	LongDesc        string
+	VendorURL       string
+	PlugOptional    bool
+	Params          []ParamSpec
+	Connect         func(ctx context.Context, opts map[string]string) (Session, error)
+	ValidateOptions func(opts map[string]string) error
 }
 
 // Session is an authenticated provider connection.
@@ -195,10 +198,36 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 			vals[p.LongOpt] = p.Default
 		}
 	}
+	allowedKeys := map[string]bool{
+		"action":            true,
+		"plug":              true,
+		"username":          true,
+		"password":          true,
+		"shell-timeout":     true,
+		"power-wait":        true,
+		"power-timeout":     true,
+		"delay":             true,
+		"off-confirm-count": true,
+		"reboot-off-dwell":  true,
+		"verbose":           true,
+		"quiet":             true,
+		"insecure":          true,
+	}
+	for _, p := range spec.Params {
+		if p.LongOpt != "" {
+			allowedKeys[NormalizeKey(p.LongOpt)] = true
+		}
+		if p.Name != "" {
+			allowedKeys[NormalizeKey(p.Name)] = true
+		}
+	}
 	// Parse CLI arguments first so metadata/help/version queries never block
 	// reading an open stdin pipe, while still keeping CLI > stdin > defaults
-	// precedence.
+	// precedence. Unknown CLI flags fail closed to catch typos like
+	// --power-timout or --off-comfirm-count; stdin stays permissive for
+	// ClusterLabs/Pacemaker compatibility.
 	cliVals := map[string]string{}
+	explicitCLI := map[string]bool{}
 	var showHelp, showVersion bool
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -211,9 +240,11 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 			continue
 		case "-v", "--verbose":
 			cliVals["verbose"] = "true"
+			explicitCLI["verbose"] = true
 			continue
 		case "-q", "--quiet":
 			cliVals["quiet"] = "true"
+			explicitCLI["quiet"] = true
 			continue
 		case "--":
 			continue
@@ -221,9 +252,17 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 		if strings.HasPrefix(a, "--") {
 			raw := a[2:]
 			if k, v, ok := strings.Cut(raw, "="); ok {
-				cliVals[NormalizeKey(k)] = v
+				key := NormalizeKey(k)
+				if !allowedKeys[key] {
+					return Options{}, fmt.Errorf("unknown option --%s", k)
+				}
+				cliVals[key] = v
+				explicitCLI[key] = true
 			} else {
 				key := NormalizeKey(raw)
+				if !allowedKeys[key] {
+					return Options{}, fmt.Errorf("unknown option %s", a)
+				}
 				if key == "insecure" {
 					if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 						i++
@@ -231,34 +270,47 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 					} else {
 						cliVals[key] = "true"
 					}
+					explicitCLI[key] = true
 					continue
 				}
-				if i+1 >= len(args) {
+				rest := args[i+1:]
+				if len(rest) == 0 {
 					return Options{}, fmt.Errorf("missing value for %s", a)
 				}
+				cliVals[key] = rest[0]
 				i++
-				cliVals[key] = args[i]
+				explicitCLI[key] = true
 			}
 			continue
 		}
 		if strings.HasPrefix(a, "-") && len(a) == 2 {
 			key := NormalizeKey(a[1:])
-			if i+1 >= len(args) {
+			if !allowedKeys[key] {
+				return Options{}, fmt.Errorf("unknown option %s", a)
+			}
+			rest := args[i+1:]
+			if len(rest) == 0 {
 				return Options{}, fmt.Errorf("missing value for %s", a)
 			}
+			cliVals[key] = rest[0]
 			i++
-			cliVals[key] = args[i]
+			explicitCLI[key] = true
 			continue
 		}
 		if strings.HasPrefix(a, "-") && len(a) > 2 {
 			// Handle -oVALUE and -o=VALUE short forms.
 			key := NormalizeKey(a[1:2])
+			if !allowedKeys[key] {
+				return Options{}, fmt.Errorf("unknown option %s", a)
+			}
 			cliVals[key] = strings.TrimPrefix(a[2:], "=")
+			explicitCLI[key] = true
 			continue
 		}
 		return Options{}, fmt.Errorf("unexpected positional argument %q", a)
 	}
 
+	explicitStdin := map[string]bool{}
 	cliAction := strings.ToLower(strings.TrimSpace(cliVals["action"]))
 	if stdin != nil && !showHelp && !showVersion && cliAction != "metadata" {
 		stdinVals, err := ParseStdin(stdin)
@@ -267,10 +319,17 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 		}
 		for k, v := range stdinVals {
 			vals[k] = v
+			explicitStdin[k] = true
 		}
 	}
 	for k, v := range cliVals {
 		vals[k] = v
+	}
+	// When --ca-file is supplied without an explicit --insecure option (CLI or
+	// stdin), clear the deprecated default "true" so fenceprobe verifies TLS
+	// against the provided CA bundle.
+	if strings.TrimSpace(vals["ca-file"]) != "" && !explicitCLI["insecure"] && !explicitStdin["insecure"] {
+		vals["insecure"] = ""
 	}
 
 	parseSec := func(key string, def int) (time.Duration, error) {
@@ -369,7 +428,7 @@ func Validate(spec AgentSpec, opts Options) error {
 	}
 	switch opts.Action {
 	case "on", "off", "reboot", "status":
-		if opts.Plug == "" {
+		if opts.Plug == "" && !spec.PlugOptional {
 			return errors.New("missing required parameter --plug")
 		}
 	}
@@ -403,7 +462,7 @@ func MetadataXML(spec AgentSpec) string {
 		Actions    []action    `xml:"actions>action"`
 	}
 
-	params := make([]parameter, 0, len(spec.Params)+7)
+	params := make([]parameter, 0, len(spec.Params)+10)
 	for _, p := range spec.Params {
 		req := "0"
 		if p.Required {
@@ -428,8 +487,11 @@ func MetadataXML(spec AgentSpec) string {
 		parameter{Name: "shell-timeout", Unique: "0", Required: "0", Getopt: "--shell-timeout", Content: content{Type: "second", Default: "20"}, ShortDesc: "Wait X seconds for cmd prompt"},
 		parameter{Name: "power-wait", Unique: "0", Required: "0", Getopt: "--power-wait", Content: content{Type: "second", Default: "5"}, ShortDesc: "Wait X seconds after issuing ON/OFF"},
 		parameter{Name: "power-timeout", Unique: "0", Required: "0", Getopt: "--power-timeout", Content: content{Type: "second", Default: "20"}, ShortDesc: "Test X seconds for status change"},
+		parameter{Name: "delay", Unique: "0", Required: "0", Getopt: "--delay", Content: content{Type: "second", Default: "0"}, ShortDesc: "Wait X seconds before fencing is started"},
 		parameter{Name: "off-confirm-count", Unique: "0", Required: "0", Getopt: "--off-confirm-count", Content: content{Type: "integer", Default: "1"}, ShortDesc: "Consecutive OFF status reads required to confirm power off"},
 		parameter{Name: "reboot-off-dwell", Unique: "0", Required: "0", Getopt: "--reboot-off-dwell", Content: content{Type: "second", Default: "0"}, ShortDesc: "Wait X seconds after confirmed OFF before issuing ON during reboot"},
+		parameter{Name: "verbose", Unique: "0", Required: "0", Getopt: "-v, --verbose", Content: content{Type: "boolean"}, ShortDesc: "Verbose mode"},
+		parameter{Name: "quiet", Unique: "0", Required: "0", Getopt: "-q, --quiet", Content: content{Type: "boolean"}, ShortDesc: "Disable logging to stderr/stdout"},
 	)
 
 	actions := []action{
@@ -447,6 +509,38 @@ func MetadataXML(spec AgentSpec) string {
 	}
 	raw, _ := xml.MarshalIndent(ra, "", "  ")
 	return xml.Header + string(raw) + "\n"
+}
+
+// isTransientStatusError reports whether err represents an HTTP 429 or 5xx
+// response (matching fenceprobe's "HTTP <code>" formatting or an explicit
+// HTTPStatus() int method).
+func isTransientStatusError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var coder interface{ HTTPStatus() int }
+	if errors.As(err, &coder) {
+		code := coder.HTTPStatus()
+		return code == 429 || (code >= 500 && code <= 599)
+	}
+	msg := err.Error()
+	for idx := strings.Index(msg, "HTTP "); idx >= 0; {
+		rest := msg[idx+5:]
+		if len(rest) >= 3 && rest[0] >= '0' && rest[0] <= '9' && rest[1] >= '0' && rest[1] <= '9' && rest[2] >= '0' && rest[2] <= '9' {
+			if len(rest) == 3 || rest[3] < '0' || rest[3] > '9' {
+				code, convErr := strconv.Atoi(rest[:3])
+				if convErr == nil && (code == 429 || (code >= 500 && code <= 599)) {
+					return true
+				}
+			}
+		}
+		next := strings.Index(rest, "HTTP ")
+		if next < 0 {
+			break
+		}
+		idx += 5 + next
+	}
+	return false
 }
 
 // isCharDevice reports whether r backs a character device (e.g. an interactive
@@ -514,6 +608,20 @@ func runWithHooks(
 		return ExitOK
 	}
 	if opts.Action == "validate-all" {
+		for _, urlKey := range []string{"api-url", "auth-url"} {
+			if raw := strings.TrimSpace(opts.Values[urlKey]); raw != "" {
+				if _, err := httpx.ParseHTTPBaseURL(raw); err != nil {
+					_, _ = fmt.Fprintf(stderr, "%s: invalid --%s: %v\n", spec.Name, urlKey, err)
+					return ExitError
+				}
+			}
+		}
+		if spec.ValidateOptions != nil {
+			if err := spec.ValidateOptions(opts.Values); err != nil {
+				_, _ = fmt.Fprintf(stderr, "%s: %v\n", spec.Name, err)
+				return ExitError
+			}
+		}
 		return ExitOK
 	}
 
@@ -582,16 +690,70 @@ func runWithHooks(
 		}
 	}
 
-	confirmOffReads := func() error {
+	withProbeTimeout := func(parent context.Context, deadline time.Time, hasDeadline bool) (context.Context, context.CancelFunc) {
+		if !hasDeadline {
+			return withShellTimeout(parent)
+		}
+		d := deadline
+		if opts.ShellTimeout > 0 {
+			if sd := time.Now().Add(opts.ShellTimeout); sd.Before(d) {
+				d = sd
+			}
+		}
+		return context.WithDeadline(parent, d)
+	}
+
+	confirmOffReads := func(deadline time.Time, hasDeadline bool) error {
+		const maxTransientRetries = 1
 		for read := 2; read <= opts.OffConfirmCount; read++ {
 			if confirmInterval > 0 {
-				if err := sleepFn(ctx, confirmInterval); err != nil {
+				sleepDur := confirmInterval
+				if hasDeadline {
+					rem := time.Until(deadline)
+					if rem <= 0 {
+						return fmt.Errorf("off confirmation read %d/%d timed out before deadline", read, opts.OffConfirmCount)
+					}
+					sleepDur = min(sleepDur, rem)
+				}
+				if err := sleepFn(ctx, sleepDur); err != nil {
 					return fmt.Errorf("off confirmation sleep %d/%d cancelled: %w", read, opts.OffConfirmCount, err)
 				}
 			}
-			confirmCtx, confirmCancel := withShellTimeout(ctx)
-			st, err := sess.GetPowerStatus(confirmCtx, opts.Plug)
-			confirmCancel()
+			var st PowerState
+			var err error
+			for attempt := 0; attempt <= maxTransientRetries; attempt++ {
+				if hasDeadline && time.Until(deadline) <= 0 {
+					return fmt.Errorf("off confirmation read %d/%d timed out before deadline", read, opts.OffConfirmCount)
+				}
+				confirmCtx, confirmCancel := withProbeTimeout(ctx, deadline, hasDeadline)
+				st, err = sess.GetPowerStatus(confirmCtx, opts.Plug)
+				confirmCancel()
+				if err == nil {
+					break
+				}
+				if attempt < maxTransientRetries && isTransientStatusError(err) && ctx.Err() == nil {
+					if hasDeadline {
+						rem := time.Until(deadline)
+						if rem <= 0 {
+							break
+						}
+						if confirmInterval > 0 {
+							if rem <= confirmInterval {
+								break
+							}
+							if serr := sleepFn(ctx, confirmInterval); serr != nil {
+								return fmt.Errorf("off confirmation retry sleep %d/%d cancelled: %w", read, opts.OffConfirmCount, serr)
+							}
+						}
+					} else if confirmInterval > 0 {
+						if serr := sleepFn(ctx, confirmInterval); serr != nil {
+							return fmt.Errorf("off confirmation retry sleep %d/%d cancelled: %w", read, opts.OffConfirmCount, serr)
+						}
+					}
+					continue
+				}
+				break
+			}
 			if err != nil {
 				return fmt.Errorf("off confirmation read %d/%d failed: %w", read, opts.OffConfirmCount, err)
 			}
@@ -614,7 +776,7 @@ func runWithHooks(
 			cancel()
 			if err == nil && st == target {
 				if target == PowerOff && opts.OffConfirmCount > 1 {
-					return confirmOffReads()
+					return confirmOffReads(time.Time{}, false)
 				}
 				return nil
 			}
@@ -626,12 +788,12 @@ func runWithHooks(
 		const pollGrace = 250 * time.Millisecond
 		deadline := time.Now().Add(opts.PowerTimeout)
 		for {
-			pollCtx, cancel := context.WithDeadline(ctx, deadline)
+			pollCtx, cancel := withProbeTimeout(ctx, deadline, true)
 			st, err := sess.GetPowerStatus(pollCtx, opts.Plug)
 			cancel()
 			if err == nil && st == target {
 				if target == PowerOff && opts.OffConfirmCount > 1 {
-					return confirmOffReads()
+					return confirmOffReads(deadline, true)
 				}
 				return nil
 			}

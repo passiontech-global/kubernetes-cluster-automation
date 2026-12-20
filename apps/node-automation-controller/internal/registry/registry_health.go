@@ -267,4 +267,8 @@ var healthRows = []shared.Module{
 	{Name: "rollout-regression-breaker", Group: groupHealth, GateEnv: "NODE_AUTOMATION_ROLLOUT_REGRESSION_BREAKER_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: rollout.CheckNameRolloutRegressionBreaker, New: rollout.NewRolloutRegressionBreaker}},
 	{Name: "quota-pressure-gc", Group: groupHealth, GateEnv: "NODE_AUTOMATION_QUOTA_PRESSURE_GC_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: resources.CheckNameQuotaPressureGC, New: resources.NewQuotaPressureGC}},
 	{Name: "runtime-security-drift-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_RUNTIME_SECURITY_DRIFT_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: security.CheckNameRuntimeSecurityDriftGuard, New: security.NewRuntimeSecurityDriftGuard}},
+	// Wave 19 standalone checks — appended strictly at end so existing check
+	// execution ordering stays byte-identical.
+	{Name: "mesh-retry-storm-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_MESH_RETRY_STORM_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: linkerd.CheckNameMeshRetryStormGuard, New: linkerd.NewMeshRetryStormGuardCheck}},
+	{Name: "scheduler-fragmentation-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_SCHEDULER_FRAGMENTATION_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: resources.CheckNameSchedulerFragmentationGuard, New: resources.NewSchedulerFragmentationGuardCheck}},
 }

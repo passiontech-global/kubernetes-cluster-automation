@@ -33,6 +33,17 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 	stormTargets []*apfSAStats,
 	liveStorm map[string]bool,
 ) map[string]apfQuarantineActor {
+	return c.reconcileQuarantineWithFastTrack(ctx, log, now, stormTargets, liveStorm, nil)
+}
+
+func (c *apfQuarantineBreakerCheck) reconcileQuarantineWithFastTrack(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	stormTargets []*apfSAStats,
+	liveStorm map[string]bool,
+	fastTrack map[string]bool,
+) map[string]apfQuarantineActor {
 	active := map[string]apfQuarantineActor{}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameAPFQuarantineBreaker)
 
@@ -42,12 +53,16 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 			// FlowSchema creation requires verified ServiceAccount attribution.
 			continue
 		}
-		if c.streaks.Count(st.key()) >= apfQuarantineConsecutiveReq {
+		if c.isExempt(st.namespace, st.sa, "") {
+			continue
+		}
+		if (c.cfg.healEnabled && c.streaks.Count(st.key()) >= apfQuarantineConsecutiveReq) ||
+			(c.cfg.dsRolloutFastTrackEnabled && fastTrack[st.key()]) {
 			quarantineReady = append(quarantineReady, st)
 		}
 	}
 
-	if !c.cfg.healEnabled {
+	if !c.cfg.healEnabled && !c.cfg.dsRolloutFastTrackEnabled {
 		// Heal disabled: read-only check still reports existing quarantine FlowSchemas if any.
 		if c.cleanupDue || len(c.activeEmitted.Last()) > 0 {
 			if fss, err := c.listQuarantineFlowSchemas(ctx); err == nil {
@@ -91,7 +106,7 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 		}
 		key := ns + "/" + sa
 		expired := isQuarantineExpired(fs, now)
-		recovered := !liveStorm[key]
+		recovered := !liveStorm[key] && !isQuarantineMinHoldActive(fs, now)
 		if expired || recovered {
 			why := "recovered"
 			if expired {
@@ -134,6 +149,9 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 		}
 		fsName := quarantineFlowSchemaName(st.namespace, st.sa)
 		desired := desiredQuarantineFlowSchema(st.namespace, st.sa, now)
+		if fastTrack[st.key()] {
+			desired.Annotations[apfQuarantineMinHoldUntilAnno] = now.Add(apfDSRolloutMinHold).UTC().Format(time.RFC3339)
+		}
 		if cur, exists := existingByName[fsName]; exists {
 			if apiequality.Semantic.DeepEqual(cur.Spec, desired.Spec) {
 				active[st.key()] = apfQuarantineActor{namespace: st.namespace, sa: st.sa}
@@ -262,6 +280,18 @@ func isQuarantineExpired(fs *flowcontrolv1.FlowSchema, now time.Time) bool {
 		return false
 	}
 	return !now.Before(until)
+}
+
+func isQuarantineMinHoldActive(fs *flowcontrolv1.FlowSchema, now time.Time) bool {
+	raw := strings.TrimSpace(fs.Annotations[apfQuarantineMinHoldUntilAnno])
+	if raw == "" {
+		return false
+	}
+	holdUntil, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return false
+	}
+	return now.Before(holdUntil)
 }
 
 func (c *apfQuarantineBreakerCheck) deleteQuarantineFlowSchema(

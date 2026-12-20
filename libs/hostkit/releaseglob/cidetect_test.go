@@ -147,6 +147,19 @@ func TestResolveAffected(t *testing.T) {
 			wantVuln:   allModules,
 		},
 		{
+			name:       "docker-buildx-push script triggers all docker builds",
+			changed:    []string{"scripts/docker-buildx-push.sh"},
+			wantDocker: allDocker,
+			wantMatrix: `{"app":["fence-agents","holmesgpt-bridge","node-automation-controller","node-host-agent","webhook-dispatcher"]}`,
+		},
+		{
+			name:       "github actions trigger all docker builds and govulncheck",
+			changed:    []string{".github/actions/gha-cache-env/index.js"},
+			wantDocker: allDocker,
+			wantMatrix: `{"app":["fence-agents","holmesgpt-bridge","node-automation-controller","node-host-agent","webhook-dispatcher"]}`,
+			wantVuln:   allModules,
+		},
+		{
 			name:       "hostkit fsx affects fence-agents, holmesgpt-bridge, and node-host-agent",
 			changed:    []string{"libs/hostkit/fsx/fsx.go"},
 			wantDocker: []string{"fence-agents", "holmesgpt-bridge", "node-host-agent"},

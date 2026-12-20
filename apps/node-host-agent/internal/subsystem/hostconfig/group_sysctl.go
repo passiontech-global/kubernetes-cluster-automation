@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/jinja"
 )
 
@@ -200,7 +201,54 @@ func (c *cyc) t16Pairs() [][2]string {
 			p = append(p, kv)
 		}
 	}
+	// Wave 19 (#6): cap Linux page-cache writeback backlog on >=32 GiB hosts
+	// (default vm.dirty_ratio=20% lets 12+ GiB queue up before a sudden sync
+	// stall freezes kubelet/etcd). Uses a 30 GiB MemTotal cutoff because real
+	// 32 GiB servers report ~30.5-31.4 GiB usable MemTotal after BIOS/crashkernel
+	// reservations. Gated on /proc/sys/vm/dirty_bytes existence.
+	const writebackMinMemBytes = uint64(30) << 30
+	if c.hostMemTotalBytes() >= writebackMinMemBytes && c.hostSysctlNodeExists("/proc/sys/vm/dirty_bytes") {
+		p = append(p,
+			[2]string{"vm.dirty_background_bytes", "134217728"},
+			[2]string{"vm.dirty_bytes", "536870912"},
+		)
+	}
 	return p
+}
+
+// hostMemTotalBytes returns the host's MemTotal in bytes from HostRoot's
+// /proc/meminfo (falling back to ProcRoot or live /proc/meminfo only when
+// HostRoot is "/" so hermetic tempdir tests never inherit the test runner's RAM).
+func (c *cyc) hostMemTotalBytes() uint64 {
+	if mi, err := procfs.ReadMeminfo(c.r.hp("/proc/meminfo")); err == nil && mi.HasMemTotal {
+		return mi.MemTotalKB * 1024
+	}
+	if c.r.cfg.ProcRoot != "" {
+		if mi, err := procfs.ReadMeminfo(c.r.cfg.ProcRoot + "/meminfo"); err == nil && mi.HasMemTotal {
+			return mi.MemTotalKB * 1024
+		}
+	}
+	if c.r.cfg.HostRoot == "" || c.r.cfg.HostRoot == "/" {
+		if mi, err := procfs.ReadMeminfo("/proc/meminfo"); err == nil && mi.HasMemTotal {
+			return mi.MemTotalKB * 1024
+		}
+	}
+	return 0
+}
+
+func (c *cyc) hostSysctlNodeExists(procPath string) bool {
+	if c.r.fileExists(procPath) {
+		return true
+	}
+	if c.r.cfg.ProcRoot != "" && strings.HasPrefix(procPath, "/proc/") {
+		if _, err := os.Stat(c.r.cfg.ProcRoot + strings.TrimPrefix(procPath, "/proc")); err == nil {
+			return true
+		}
+	}
+	if c.r.cfg.HostRoot == "" || c.r.cfg.HostRoot == "/" {
+		return fileExistsNoRoot(procPath)
+	}
+	return false
 }
 
 // conntrackMax returns the conntrack table size the cluster vars

@@ -30,6 +30,17 @@ func TestCLIDispatchAndInstall(t *testing.T) {
 		!strings.Contains(out.String(), `name="fence_virtualizor"`) {
 		t.Fatalf("subcommand fence_virtualizor metadata failed: code=%d out=%s", code, out.String())
 	}
+	out.Reset()
+	if code := runCLI([]string{"fence-agents", "fence_redfish", "-o", "metadata"}, nil, &out, &errBuf); code != fencing.ExitOK ||
+		!strings.Contains(out.String(), `name="fence_redfish"`) ||
+		!strings.Contains(out.String(), `default="false"`) {
+		t.Fatalf("subcommand fence_redfish metadata failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	out.Reset()
+	if code := runCLI([]string{"fence_redfish", "-o", "metadata"}, nil, &out, &errBuf); code != fencing.ExitOK ||
+		!strings.Contains(out.String(), `name="fence_redfish"`) {
+		t.Fatalf("argv0 fence_redfish metadata failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
 
 	dir := t.TempDir()
 	out.Reset()
@@ -40,7 +51,7 @@ func TestCLIDispatchAndInstall(t *testing.T) {
 	if err != nil || !primaryInfo.Mode().IsRegular() || primaryInfo.Size() == 0 {
 		t.Fatalf("missing primary binary fence-agents: info=%v err=%v", primaryInfo, err)
 	}
-	for _, bin := range []string{"fence_contabo", "fence_datahub", "fence_virtualizor"} {
+	for _, bin := range []string{"fence_contabo", "fence_datahub", "fence_virtualizor", "fence_redfish"} {
 		p := filepath.Join(dir, bin)
 		linfo, err := os.Lstat(p)
 		if err != nil || linfo.Mode()&os.ModeSymlink == 0 {

@@ -27,7 +27,7 @@ var checkSliceConsumers = map[string][]probefw.SweepSliceKind{
 	"liqo-tunnel-health":                 {probefw.SliceUnstructReads},
 	"postgres-wal-archive-guard":         {probefw.SliceUnstructReads},
 	"keda-scaledobject-guard":            {probefw.SliceUnstructReads},
-	"gateway-route-health":               {probefw.SliceUnstructReads},
+	"gateway-route-health":               {probefw.SliceUnstructReads, probefw.SliceCRDs},
 	"flux-kustomization-health":          {probefw.SliceUnstructReads},
 	"workload-scale-flapping":            {probefw.SliceEvents},
 	"daemonset-rollout-wedge":            {probefw.SliceEvents},
@@ -97,4 +97,7 @@ var checkSliceConsumers = map[string][]probefw.SweepSliceKind{
 	"rollout-regression-breaker":         {probefw.SliceReplicaSets},
 	"quota-pressure-gc":                  {probefw.SliceJobs},
 	"runtime-security-drift-guard":       {probefw.SliceUnstructReads},
+	"cilium-bpf-map-pressure":            {probefw.SliceEvents},
+	"mesh-retry-storm-guard":             {probefw.SliceCRDs, probefw.SliceUnstructReads},
+	"scheduler-fragmentation-guard":      {probefw.SliceReplicaSets},
 }

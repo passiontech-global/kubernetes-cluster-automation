@@ -165,25 +165,28 @@ func (c *k8sVersionSkewAPIGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 			skewRep.CarryLedgerTo(&c.skewEmitted, "node list failed", &sc.Report, nil)
 		}
 		sc.Report.InfraErr(fmt.Errorf("list nodes: %w", nodeErr))
-	} else if srvErr == nil {
-		nodeFindings := evaluateNodeSkew(nodes, srvVer)
-		for _, f := range nodeFindings {
-			k := f.node + "/" + f.reason
-			skewRep.Flag(k8sVersionSkewGauge, k, []string{f.node, f.reason})
-			sc.Report.Find(f.node + " (" + f.reason + ": " + f.detail + ")")
-			if !skewEM.Capped() {
-				skewEM.Emit(ctx, "skew:"+k, k8sevents.WarningEvent{
-					Namespace: "default",
-					Regarding: corev1.ObjectReference{
-						APIVersion: "v1",
-						Kind:       "Node",
-						Name:       f.node,
-					},
-					Reason: k8sSkewEventReason,
-					Note:   f.detail,
-				})
+	} else {
+		if srvErr == nil {
+			nodeFindings := evaluateNodeSkew(nodes, srvVer)
+			for _, f := range nodeFindings {
+				k := f.node + "/" + f.reason
+				skewRep.Flag(k8sVersionSkewGauge, k, []string{f.node, f.reason})
+				sc.Report.Find(f.node + " (" + f.reason + ": " + f.detail + ")")
+				if !skewEM.Capped() {
+					skewEM.Emit(ctx, "skew:"+k, k8sevents.WarningEvent{
+						Namespace: "default",
+						Regarding: corev1.ObjectReference{
+							APIVersion: "v1",
+							Kind:       "Node",
+							Name:       f.node,
+						},
+						Reason: k8sSkewEventReason,
+						Note:   f.detail,
+					})
+				}
 			}
 		}
+		c.scanUserNSCompat(ctx, sc, nodes, &skewRep, skewEM)
 	}
 
 	if srvErr != nil && !c.targetMinorOverride.valid {

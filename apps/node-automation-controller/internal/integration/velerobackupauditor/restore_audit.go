@@ -15,10 +15,12 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -28,34 +30,62 @@ import (
 )
 
 const (
-	veleroRestoreEventCooldown = time.Hour
-	veleroRestoreHealCooldown  = time.Hour
-	veleroRestoreEventReason   = "VeleroRestoreStuck"
+	veleroRestoreEventCooldown      = time.Hour
+	veleroRestoreHealCooldown       = time.Hour
+	veleroRestoreEventReason        = "VeleroRestoreStuck"
+	veleroRestoreDrillMaxAge        = 30 * 24 * time.Hour
+	veleroRestoreDrillEventCooldown = 24 * time.Hour
+	veleroRestoreDrillEventReason   = "VeleroRestoreDrillStale"
 )
+
+var veleroRestoreDrillStaleGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "node_automation_velero_restore_drill_stale",
+	Help: "1 when prior Velero Restore CRs exist in a namespace but the newest Completed Restore is older than 30d (or none succeeded).",
+}, []string{"namespace"})
+
+func init() {
+	ctrlmetrics.Registry.MustRegister(veleroRestoreDrillStaleGauge)
+}
 
 var veleroRestoreGVR = k8smeta.GVVeleroRestore
 
 func (a *veleroBackupAuditor) auditRestores(ctx context.Context) error {
 	a.seenStuckRestore.Begin()
+	a.seenRestoreStale.Begin()
 	log := logf.FromContext(ctx)
 	now := a.now.Now()
 	em := k8sevents.NewEventEmitter(a.cs, log, &a.restoreEventSent, veleroRestoreEventCooldown, 0, cmp.Or(a.queue, "velero-backup-auditor"), now)
+	drillEm := k8sevents.NewEventEmitter(a.cs, log, &a.restoreDrillEvCD, veleroRestoreDrillEventCooldown, 0, cmp.Or(a.queue, "velero-backup-auditor"), now)
 	a.restoreHealed.PruneExpired(now, veleroRestoreHealCooldown)
+	a.restoreDrillEvCD.PruneExpired(now, veleroRestoreDrillEventCooldown)
 
 	stuckCount := 0
 	var earliestStart time.Time
+	restoresByNS := map[string]int{}
+	newestCompletedByNS := map[string]time.Time{}
 
 	err := a.veleroListEach(ctx, veleroRestoreGVR, func() {
 		a.seenStuckRestore.Begin()
+		a.seenRestoreStale.Begin()
 		stuckCount = 0
 		earliestStart = time.Time{}
+		clear(restoresByNS)
+		clear(newestCompletedByNS)
 	}, func(page []unstructured.Unstructured) error {
 		for i := range page {
 			r := &page[i]
+			ns, name := r.GetNamespace(), r.GetName()
 			phase, _ := k8smeta.NestedString(r.Object, "status", "phase")
+			restoresByNS[ns]++
+			if phase == "Completed" {
+				doneAt := veleroRestoreCompletedAt(r)
+				if prev, ok := newestCompletedByNS[ns]; !ok || doneAt.After(prev) {
+					newestCompletedByNS[ns] = doneAt
+				}
+			}
 			if phase == "Failed" || phase == "PartiallyFailed" {
 				log.Info("WARN: velero restore failed",
-					"restore", r.GetNamespace()+"/"+r.GetName(), "phase", phase)
+					"restore", ns+"/"+name, "phase", phase)
 				continue
 			}
 			if veleroStuckPhases[phase] != "stuck" || phase == "Deleting" {
@@ -65,7 +95,6 @@ func (a *veleroBackupAuditor) auditRestores(ctx context.Context) error {
 			if since.IsZero() || now.Sub(since) <= veleroStuckMaxAge {
 				continue
 			}
-			ns, name := r.GetNamespace(), r.GetName()
 			k := pausedKey{ns, name}
 			a.seenStuckRestore.Set(metrics.VeleroRestoreStuck, 1, k, ns, name)
 			stuckCount++
@@ -97,12 +126,41 @@ func (a *veleroBackupAuditor) auditRestores(ctx context.Context) error {
 	})
 	if kube.IsCRDAbsent(err) {
 		a.seenStuckRestore.Prune(metrics.VeleroRestoreStuck.DeleteLabelValues)
+		a.seenRestoreStale.Prune(veleroRestoreDrillStaleGauge.DeleteLabelValues)
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("list velero restores: %w", err)
 	}
 	a.seenStuckRestore.Prune(metrics.VeleroRestoreStuck.DeleteLabelValues)
+
+	for ns, count := range restoresByNS {
+		if count == 0 {
+			continue
+		}
+		newest, hasCompleted := newestCompletedByNS[ns]
+		if !hasCompleted || now.Sub(newest) <= veleroRestoreDrillMaxAge {
+			continue
+		}
+		a.seenRestoreStale.Set(veleroRestoreDrillStaleGauge, 1, ns, ns)
+		note := fmt.Sprintf("Velero restore drill in namespace %s is stale: newest Completed Restore was %s ago (>%s)",
+			ns, now.Sub(newest).Truncate(time.Hour), veleroRestoreDrillMaxAge)
+		log.Info("WARN: velero restore drill stale", "namespace", ns, "note", note)
+		if a.cs != nil {
+			drillEm.Emit(ctx, "restore-drill/"+ns, k8sevents.WarningEvent{
+				Name:      k8sevents.TruncatedEventName("velero-restore-drill-stale."+ns, ns, now),
+				Namespace: ns,
+				Regarding: corev1.ObjectReference{
+					APIVersion: "v1",
+					Kind:       "Namespace",
+					Name:       ns,
+				},
+				Reason: veleroRestoreDrillEventReason,
+				Note:   note,
+			})
+		}
+	}
+	a.seenRestoreStale.Prune(veleroRestoreDrillStaleGauge.DeleteLabelValues)
 
 	if stuckCount > 0 && a.cs != nil {
 		a.bounceWedgedVeleroServer(ctx, log, earliestStart, stuckCount, now)
@@ -111,6 +169,16 @@ func (a *veleroBackupAuditor) auditRestores(ctx context.Context) error {
 		a.restoreTargetKey = ""
 	}
 	return nil
+}
+
+func veleroRestoreCompletedAt(r *unstructured.Unstructured) time.Time {
+	if t, ok := k8smeta.NestedTime(r.Object, "status", "completionTimestamp"); ok {
+		return t
+	}
+	if t, ok := k8smeta.NestedTime(r.Object, "status", "startTimestamp"); ok {
+		return t
+	}
+	return r.GetCreationTimestamp().Time
 }
 
 func (a *veleroBackupAuditor) bounceWedgedVeleroServer(ctx context.Context,

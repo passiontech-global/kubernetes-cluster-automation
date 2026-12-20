@@ -2,7 +2,7 @@ package shared
 
 import (
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"io"
 	"net/http"
@@ -33,7 +33,7 @@ import (
 // failure is best-effort and only logs.
 func TestEmitCircuitOpenEvent(t *testing.T) {
 	cs := fake.NewSimpleClientset()
-	emitCircuitOpenEvent(cs, "coredns-stale-watchdog", "worker-7",
+	emitCircuitOpenEvent(t.Context(), cs, "coredns-stale-watchdog", "worker-7",
 		"3 heals in 30m")
 
 	events, err := cs.EventsV1().Events("default").List(t.Context(), metav1.ListOptions{})
@@ -71,7 +71,7 @@ func TestEmitCircuitOpenEventCreateFailure(t *testing.T) {
 		func(action ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("events write denied")
 		})
-	emitCircuitOpenEvent(cs, "module-x", "worker-9", "why")
+	emitCircuitOpenEvent(t.Context(), cs, "module-x", "worker-9", "why")
 }
 
 // The target-breaker wiring keeps HealTargetCircuitBrokenTotal's
@@ -83,7 +83,10 @@ func TestEmitCircuitOpenEventCreateFailure(t *testing.T) {
 func TestWireTargetBreakerLedger(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	WireTargetBreaker(cs)
-	t.Cleanup(func() { heal.ConfigureTargetBreaker(0, 0) })
+	t.Cleanup(func() {
+		ShutdownTargetBreaker(context.Background())
+		heal.ConfigureTargetBreaker(0, 0)
+	})
 	t.Cleanup(func() {
 		metrics.HealTargetCircuitBrokenTotal.DeleteLabelValues("kubelet-liveness-reaper", "n1")
 	})
@@ -177,7 +180,7 @@ func TestCircuitOpenEventNameSanitization(t *testing.T) {
 
 func TestEmitCircuitOpenEventSanitizesTargetInName(t *testing.T) {
 	cs := fake.NewSimpleClientset()
-	emitCircuitOpenEvent(cs, "coredns-stale-watchdog", "loop-node/worker-7", "3 heals")
+	emitCircuitOpenEvent(t.Context(), cs, "coredns-stale-watchdog", "loop-node/worker-7", "3 heals")
 
 	events, err := cs.EventsV1().Events("default").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(events.Items) != 1 {
@@ -198,6 +201,7 @@ func TestWirePartitionGuardEmitsMetricAndDedupedWarningEvent(t *testing.T) {
 	heal.ConfigurePartitionGuard(heal.DefaultPartitionGuardConfig())
 	WirePartitionGuard(cs, "node-ops")
 	t.Cleanup(func() {
+		ShutdownPartitionGuard(context.Background())
 		heal.ConfigurePartitionGuard(heal.PartitionGuardConfig{})
 		metrics.HealPartitionGuardFrozen.Set(0)
 	})
@@ -222,6 +226,7 @@ func TestWirePartitionGuardEmitsMetricAndDedupedWarningEvent(t *testing.T) {
 	if got := promtest.ToFloat64(metrics.HealPartitionGuardTripsTotal.WithLabelValues("not_ready")); got != before+1 {
 		t.Fatalf("HealPartitionGuardTripsTotal = %v, want %v", got, before+1)
 	}
+	flushPartitionGuard(t.Context())
 	evs, err := cs.EventsV1().Events("node-ops").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != eventReasonClusterPartitionFreeze {
 		t.Fatalf("events = (%+v, %v), want 1 %s", evs, err, eventReasonClusterPartitionFreeze)
@@ -237,6 +242,7 @@ func TestWirePartitionGuardEmitsMetricAndDedupedWarningEvent(t *testing.T) {
 	workers[0].Status.Conditions[0].Status = corev1.ConditionFalse
 	workers[1].Status.Conditions[0].Status = corev1.ConditionFalse
 	heal.ObserveClusterNodes(workers, now.Add(3*time.Minute))
+	flushPartitionGuard(t.Context())
 	evs2, _ := cs.EventsV1().Events("node-ops").List(t.Context(), metav1.ListOptions{})
 	if len(evs2.Items) != 1 {
 		t.Fatalf("expected deduped Warning Event within 15m cooldown, got %d", len(evs2.Items))
@@ -372,6 +378,8 @@ func TestWireTargetBreakerAndPartitionGuardAttachForensics(t *testing.T) {
 	defer srv.Close()
 
 	t.Cleanup(func() {
+		ShutdownTargetBreaker(context.Background())
+		ShutdownPartitionGuard(context.Background())
 		heal.ShutdownEscalation(context.Background())
 		_ = heal.ConfigureEscalation(heal.EscalationConfig{})
 		heal.ConfigureTargetBreaker(0, 0)
@@ -397,6 +405,8 @@ func TestWireTargetBreakerAndPartitionGuardAttachForensics(t *testing.T) {
 	w1.Status.Conditions[0].Status = corev1.ConditionFalse
 	heal.ObserveClusterNodes([]corev1.Node{*w0, *w1}, now.Add(time.Minute))
 
+	ShutdownTargetBreaker(context.Background())
+	ShutdownPartitionGuard(context.Background())
 	heal.ShutdownEscalation(context.Background())
 
 	mu.Lock()
@@ -433,5 +443,204 @@ func TestWireTargetBreakerAndPartitionGuardAttachForensics(t *testing.T) {
 	}
 	if !sawBreaker || !sawPartition {
 		t.Fatalf("missing expected escalations: sawBreaker=%v sawPartition=%v", sawBreaker, sawPartition)
+	}
+}
+
+// TestWirePartitionGuardCPTripExpiryNoDeadlock is a regression test for the
+// re-entrant mutex deadlock where WirePartitionGuard acquired hookMu and then
+// called DefaultPolicy().PartitionFrozen() -> g.Status() -> recomputeFreezeLocked(g.nowTime()).
+// When a CP-trip TTL had already expired on g.nowTime() relative to the caller's
+// `now`, Status() re-entered the hook on the same goroutine and deadlocked on hookMu.
+func TestWirePartitionGuardCPTripExpiryNoDeadlock(t *testing.T) {
+	base := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	guardClock := base.Add(20 * time.Minute) // ahead of trip's expiresAt (base + 5m)
+
+	cfg := heal.DefaultPartitionGuardConfig()
+	cfg.Now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return guardClock
+	}
+	heal.ConfigurePartitionGuard(cfg)
+	WirePartitionGuard(fake.NewSimpleClientset(), "node-ops")
+	t.Cleanup(func() {
+		ShutdownPartitionGuard(context.Background())
+		heal.ConfigurePartitionGuard(heal.PartitionGuardConfig{})
+		metrics.HealPartitionGuardFrozen.Set(0)
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// TripControlPlane uses caller's `base` with ttl=5m (expiresAt = base+5m),
+		// while guardClock is already base+20m. Previously, hook called
+		// DefaultPolicy().PartitionFrozen() -> Status() -> recomputeFreezeLocked(guardClock),
+		// expiring the CP trip and recursively re-entering hookMu on the same goroutine.
+		heal.TripControlPlane("etcd_quorum_degraded", 5*time.Minute, base)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("deadlock detected: WirePartitionGuard re-entered hookMu on CP-trip TTL expiry")
+	}
+
+	// CurrentPartitionFrozen must remain side-effect-free (still true until Status() expires it),
+	// and Status() must then expire cleanly and clear the gauge to 0 without deadlocking.
+	if frozen, _ := heal.DefaultPolicy().CurrentPartitionFrozen(); !frozen {
+		t.Fatal("expected CurrentPartitionFrozen to report true without side-effect expiry")
+	}
+	if frozen, _ := heal.DefaultPolicy().PartitionFrozen(); frozen {
+		t.Fatal("expected PartitionFrozen (Status) to expire stale CP trip cleanly")
+	}
+	if got := promtest.ToFloat64(metrics.HealPartitionGuardFrozen); got != 0 {
+		t.Fatalf("HealPartitionGuardFrozen after expiry = %v, want 0", got)
+	}
+}
+
+func TestWireTargetBreakerAsyncNonBlockingAndShutdown(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var blockedOnce sync.Once
+
+	cs := fake.NewSimpleClientset()
+	cs.PrependReactor("create", "events", func(ktesting.Action) (bool, runtime.Object, error) {
+		blockedOnce.Do(func() {
+			close(entered)
+			<-release
+		})
+		return false, nil, nil
+	})
+
+	baseCtx, baseCancel := context.WithCancel(t.Context())
+	defer baseCancel()
+	WireTargetBreakerWithContext(baseCtx, cs)
+	t.Cleanup(func() {
+		ShutdownTargetBreaker(context.Background())
+		heal.ConfigureTargetBreaker(0, 0)
+		metrics.HealTargetCircuitBrokenTotal.DeleteLabelValues("async-mod", "w-async")
+	})
+
+	now := time.Unix(1_700_000_000, 0)
+	for range heal.TargetBreakerLimit {
+		if ok, _ := heal.TryAcquireTarget("async-mod", "w-async", now); !ok {
+			t.Fatal("expected grant inside limit")
+		}
+	}
+
+	// Tripping the circuit must return immediately even while the async Event
+	// create reactor is blocked waiting on `release`.
+	tripDone := make(chan struct{})
+	go func() {
+		defer close(tripDone)
+		if ok, reason := heal.TryAcquireTarget("async-mod", "w-async", now); ok ||
+			reason != heal.ReasonTargetNonConvergentCircuitOpen {
+			t.Errorf("4th grant = (%v,%q), want (false,%q)", ok, reason, heal.ReasonTargetNonConvergentCircuitOpen)
+		}
+	}()
+	select {
+	case <-tripDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("TryAcquireTarget blocked on synchronous Event/forensics I/O")
+	}
+
+	// Worker picked up the job asynchronously.
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("async target breaker worker did not execute Event create")
+	}
+
+	// Unblock worker, flush, and verify Warning Event landed and Shutdown joins cleanly.
+	close(release)
+	flushTargetBreaker(t.Context())
+	evs, err := cs.EventsV1().Events("default").List(t.Context(), metav1.ListOptions{})
+	if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != eventReasonRemediationCircuitBreakerOpen {
+		t.Fatalf("events = (%+v, %v), want 1 %s", evs, err, eventReasonRemediationCircuitBreakerOpen)
+	}
+	ShutdownTargetBreaker(t.Context())
+}
+
+func TestWirePartitionGuardWithContextCancelsInFlightForensics(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	cs.PrependReactor("create", "events", func(ktesting.Action) (bool, runtime.Object, error) {
+		t.Error("must not emit Warning Event after baseCtx canceled")
+		return true, nil, errors.New("should not emit event after baseCtx canceled")
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	baseCtx, baseCancel := context.WithCancel(t.Context())
+	defer baseCancel()
+
+	// Block CapturePartitionForensics's initial node list call until the
+	// dispatcher's own child context cancels, proving partitionHookDispatcher
+	// derives its ctx from baseCtx rather than context.Background().
+	var listBlocked sync.Once
+	listEntered := make(chan struct{})
+	dispCtxCanceled := make(chan struct{})
+	cs.PrependReactor("list", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+		listBlocked.Do(func() {
+			close(listEntered)
+			partitionDispatcherMu.Lock()
+			disp := partitionDispatcher
+			partitionDispatcherMu.Unlock()
+			<-disp.ctx.Done()
+			close(dispCtxCanceled)
+		})
+		return true, nil, context.Canceled
+	})
+
+	t.Cleanup(func() {
+		ShutdownPartitionGuard(context.Background())
+		heal.ShutdownEscalation(context.Background())
+		_ = heal.ConfigureEscalation(heal.EscalationConfig{})
+		heal.ConfigurePartitionGuard(heal.PartitionGuardConfig{})
+		metrics.HealPartitionGuardFrozen.Set(0)
+	})
+
+	if err := heal.ConfigureEscalation(heal.EscalationConfig{WebhookURL: srv.URL}); err != nil {
+		t.Fatalf("ConfigureEscalation: %v", err)
+	}
+	heal.ConfigurePartitionGuard(heal.DefaultPartitionGuardConfig())
+	WirePartitionGuardWithContext(baseCtx, cs, "node-ops")
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	workers := []corev1.Node{
+		{ObjectMeta: metav1.ObjectMeta{Name: "w0"}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "w1"}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}},
+	}
+	heal.ObserveClusterNodes(workers, now)
+	workers[0].Status.Conditions[0].Status = corev1.ConditionFalse
+	workers[1].Status.Conditions[0].Status = corev1.ConditionFalse
+	heal.ObserveClusterNodes(workers, now.Add(time.Minute))
+
+	select {
+	case <-listEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("partition guard forensics did not start asynchronously")
+	}
+
+	// Simulate leader lease loss cancelling workCtx: the dispatcher's child
+	// context cancels immediately and skips Warning Event emission.
+	baseCancel()
+	select {
+	case <-dispCtxCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("partitionHookDispatcher.ctx did not cancel when baseCtx canceled")
+	}
+
+	flushPartitionGuard(t.Context())
+	ShutdownPartitionGuard(t.Context())
+	evs, err := cs.EventsV1().Events("node-ops").List(t.Context(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	if len(evs.Items) != 0 {
+		t.Fatalf("expected 0 Warning Events after baseCtx canceled, got %d", len(evs.Items))
 	}
 }

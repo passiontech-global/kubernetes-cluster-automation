@@ -6,7 +6,7 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"maps"
@@ -349,7 +349,7 @@ func EncodeHealthReport(r NodeHealthReport) (string, error) {
 	sortProjectedConditions(conds)
 	r.Conditions = conds
 
-	raw, err := json.Marshal(r)
+	raw, err := json.Marshal(r, json.Deterministic(true))
 	if err != nil {
 		return "", fmt.Errorf("nodecond: marshal health report: %w", err)
 	}
@@ -369,7 +369,7 @@ func EncodeHealthReport(r NodeHealthReport) (string, error) {
 			if len(r.Diagnostics) == 0 {
 				r.Diagnostics = nil
 			}
-			raw, err = json.Marshal(r)
+			raw, err = json.Marshal(r, json.Deterministic(true))
 			if err != nil {
 				return "", fmt.Errorf("nodecond: marshal health report: %w", err)
 			}
@@ -406,7 +406,7 @@ func EncodeHealthReport(r NodeHealthReport) (string, error) {
 			combined = append(combined, falseConds...)
 			sortProjectedConditions(combined)
 			r.Conditions = combined
-			raw, err = json.Marshal(r)
+			raw, err = json.Marshal(r, json.Deterministic(true))
 			if err != nil {
 				return "", fmt.Errorf("nodecond: marshal health report: %w", err)
 			}
@@ -448,8 +448,14 @@ func DecodeHealthReport(raw string) (NodeHealthReport, error) {
 	return r, nil
 }
 
+// healthReportFutureSkew bounds benign clock skew between writer and reader
+// when evaluating HealthReportFresh; timestamps further in the future are
+// rejected as stale so corrupt/warped Lease stamps cannot read fresh forever.
+const healthReportFutureSkew = time.Minute
+
 // HealthReportFresh reports whether r is a valid v1 report whose UpdatedAt is
-// strictly within maxAge of now.
+// strictly within maxAge of now and not further in the future than
+// healthReportFutureSkew.
 func HealthReportFresh(r NodeHealthReport, now time.Time, maxAge time.Duration) bool {
 	if r.SchemaVersion != HealthReportSchemaVersion ||
 		strings.TrimSpace(r.Node) == "" ||
@@ -457,7 +463,8 @@ func HealthReportFresh(r NodeHealthReport, now time.Time, maxAge time.Duration) 
 		maxAge <= 0 {
 		return false
 	}
-	return now.Sub(r.UpdatedAt) < maxAge
+	delta := now.Sub(r.UpdatedAt)
+	return delta >= -healthReportFutureSkew && delta < maxAge
 }
 
 // FindProjectedCondition returns the ProjectedCondition with Type == condType

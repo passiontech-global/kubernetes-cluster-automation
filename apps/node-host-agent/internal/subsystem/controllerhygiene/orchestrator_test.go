@@ -91,6 +91,16 @@ func TestRunFeedsAndCyclesUntilCancel(t *testing.T) {
 	e.SetProp("k0scontroller.service", "MainPID", "123")
 	e.Alive["https://127.0.0.1:6443/readyz"] = true
 	e.H.Cfg.Feeder.Enabled = true // NotifyFn is already bound by Bind
+	notified := make(chan struct{}, 4)
+	origNotify := e.H.Cfg.NotifyFn
+	e.H.Cfg.NotifyFn = func(msg string) error {
+		err := origNotify(msg)
+		select {
+		case notified <- struct{}{}:
+		default:
+		}
+		return err
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -100,11 +110,9 @@ func TestRunFeedsAndCyclesUntilCancel(t *testing.T) {
 		close(done)
 	}()
 
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && e.NotifN() == 0 {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if e.NotifN() == 0 {
+	select {
+	case <-notified:
+	case <-time.After(3 * time.Second):
 		t.Fatal("feeder never fed WATCHDOG=1")
 	}
 	if got := e.NotifAt(0); got != "WATCHDOG=1" {
@@ -182,9 +190,21 @@ func TestRunRespawnsFeederOnSupervisorRestart(t *testing.T) {
 	e.SetProp("k0scontroller.service", "MainPID", "123")
 	e.Alive["https://127.0.0.1:6443/readyz"] = true
 	e.H.Cfg.Feeder.Enabled = true
+	notified := make(chan struct{}, 8)
+	origNotify := e.H.Cfg.NotifyFn
+	e.H.Cfg.NotifyFn = func(msg string) error {
+		err := origNotify(msg)
+		select {
+		case notified <- struct{}{}:
+		default:
+		}
+		return err
+	}
 
 	for attempt := range 2 {
-		before := e.NotifN()
+		for len(notified) > 0 {
+			<-notified
+		}
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
 		go func() {
@@ -192,11 +212,9 @@ func TestRunRespawnsFeederOnSupervisorRestart(t *testing.T) {
 			close(done)
 		}()
 
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) && e.NotifN() == before {
-			time.Sleep(5 * time.Millisecond)
-		}
-		if e.NotifN() == before {
+		select {
+		case <-notified:
+		case <-time.After(3 * time.Second):
 			cancel()
 			<-done
 			t.Fatalf("attempt %d: feeder did not emit WATCHDOG=1", attempt+1)

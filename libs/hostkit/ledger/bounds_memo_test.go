@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/ledger"
@@ -190,79 +191,81 @@ func TestConcurrentLedgersRace(t *testing.T) {
 }
 
 func TestSingleflightCtxWaiterCancelAndPanicRecovery(t *testing.T) {
-	var sf ledger.Singleflight[string]
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	var calls atomic.Int32
+	synctest.Test(t, func(t *testing.T) {
+		var sf ledger.Singleflight[string]
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
 
-	ctx1, cancel1 := context.WithCancel(context.Background())
-	res1 := make(chan error, 1)
-	go func() {
-		_, err := sf.Do(ctx1, func(context.Context) (string, error) {
-			calls.Add(1)
-			close(entered)
-			<-release
-			return "ok", nil
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		res1 := make(chan error, 1)
+		go func() {
+			_, err := sf.Do(ctx1, func(context.Context) (string, error) {
+				calls.Add(1)
+				close(entered)
+				<-release
+				return "ok", nil
+			})
+			res1 <- err
+		}()
+		<-entered
+
+		type out struct {
+			val string
+			err error
+		}
+		res2 := make(chan out, 1)
+		go func() {
+			v, err := sf.Do(context.Background(), func(context.Context) (string, error) {
+				calls.Add(1)
+				return "unexpected", nil
+			})
+			res2 <- out{v, err}
+		}()
+
+		// Waiter 3 cancels before flight completes.
+		ctx3, cancel3 := context.WithCancel(context.Background())
+		res3 := make(chan error, 1)
+		go func() {
+			_, err := sf.Do(ctx3, func(context.Context) (string, error) {
+				return "unexpected", nil
+			})
+			res3 <- err
+		}()
+
+		synctest.Wait()
+		cancel1()
+		cancel3()
+		if err := <-res1; !errors.Is(err, context.Canceled) {
+			t.Fatalf("leader cancel err = %v, want context.Canceled", err)
+		}
+		if err := <-res3; !errors.Is(err, context.Canceled) {
+			t.Fatalf("waiter3 cancel err = %v, want context.Canceled", err)
+		}
+
+		close(release)
+		got2 := <-res2
+		if got2.err != nil || got2.val != "ok" {
+			t.Fatalf("waiter2 = (%q, %v), want (ok, nil)", got2.val, got2.err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("fn calls = %d, want 1", calls.Load())
+		}
+
+		// Panic recovery must turn panic into error and allow subsequent calls.
+		_, err := sf.Do(context.Background(), func(context.Context) (string, error) {
+			panic("boom")
 		})
-		res1 <- err
-	}()
-	<-entered
-
-	type out struct {
-		val string
-		err error
-	}
-	res2 := make(chan out, 1)
-	go func() {
+		if err == nil {
+			t.Fatal("expected error from panicked Singleflight.Do")
+		}
 		v, err := sf.Do(context.Background(), func(context.Context) (string, error) {
-			calls.Add(1)
-			return "unexpected", nil
+			return "recovered", nil
 		})
-		res2 <- out{v, err}
-	}()
-
-	// Waiter 3 cancels before flight completes.
-	ctx3, cancel3 := context.WithCancel(context.Background())
-	res3 := make(chan error, 1)
-	go func() {
-		_, err := sf.Do(ctx3, func(context.Context) (string, error) {
-			return "unexpected", nil
-		})
-		res3 <- err
-	}()
-
-	time.Sleep(20 * time.Millisecond)
-	cancel1()
-	cancel3()
-	if err := <-res1; !errors.Is(err, context.Canceled) {
-		t.Fatalf("leader cancel err = %v, want context.Canceled", err)
-	}
-	if err := <-res3; !errors.Is(err, context.Canceled) {
-		t.Fatalf("waiter3 cancel err = %v, want context.Canceled", err)
-	}
-
-	close(release)
-	got2 := <-res2
-	if got2.err != nil || got2.val != "ok" {
-		t.Fatalf("waiter2 = (%q, %v), want (ok, nil)", got2.val, got2.err)
-	}
-	if calls.Load() != 1 {
-		t.Fatalf("fn calls = %d, want 1", calls.Load())
-	}
-
-	// Panic recovery must turn panic into error and allow subsequent calls.
-	_, err := sf.Do(context.Background(), func(context.Context) (string, error) {
-		panic("boom")
+		if err != nil || v != "recovered" {
+			t.Fatalf("post-panic Do = (%q, %v), want (recovered, nil)", v, err)
+		}
 	})
-	if err == nil {
-		t.Fatal("expected error from panicked Singleflight.Do")
-	}
-	v, err := sf.Do(context.Background(), func(context.Context) (string, error) {
-		return "recovered", nil
-	})
-	if err != nil || v != "recovered" {
-		t.Fatalf("post-panic Do = (%q, %v), want (recovered, nil)", v, err)
-	}
 }
 
 func TestSweepMemoAndKeyedMemoGetLiveAndReset(t *testing.T) {
@@ -430,66 +433,69 @@ func BenchmarkTimedSeenSetSaturatedAdd(b *testing.B) {
 
 func TestMemoAllWaitersCancelAndResetForgetCancellation(t *testing.T) {
 	t.Run("Singleflight_all_waiters_cancelled_cancels_flight_and_detaches", func(t *testing.T) {
-		var sf ledger.Singleflight[string]
-		started := make(chan struct{})
-		flightCancelled := make(chan struct{})
+		synctest.Test(t, func(t *testing.T) {
+			var sf ledger.Singleflight[string]
+			started := make(chan struct{})
+			flightCancelled := make(chan struct{})
 
-		ctx1, cancel1 := context.WithCancel(context.Background())
-		ctx2, cancel2 := context.WithCancel(context.Background())
-		err1 := make(chan error, 1)
-		err2 := make(chan error, 1)
+			ctx1, cancel1 := context.WithCancel(context.Background())
+			ctx2, cancel2 := context.WithCancel(context.Background())
+			err1 := make(chan error, 1)
+			err2 := make(chan error, 1)
 
-		go func() {
-			_, err := sf.Do(ctx1, func(flightCtx context.Context) (string, error) {
-				close(started)
-				<-flightCtx.Done()
-				close(flightCancelled)
-				return "", flightCtx.Err()
-			})
-			err1 <- err
-		}()
-		<-started
+			go func() {
+				_, err := sf.Do(ctx1, func(flightCtx context.Context) (string, error) {
+					close(started)
+					<-flightCtx.Done()
+					close(flightCancelled)
+					return "", flightCtx.Err()
+				})
+				err1 <- err
+			}()
+			<-started
 
-		go func() {
-			_, err := sf.Do(ctx2, func(context.Context) (string, error) {
-				return "unexpected", nil
-			})
-			err2 <- err
-		}()
-		time.Sleep(10 * time.Millisecond)
+			go func() {
+				_, err := sf.Do(ctx2, func(context.Context) (string, error) {
+					return "unexpected", nil
+				})
+				err2 <- err
+			}()
+			synctest.Wait()
 
-		// Cancel 1 of 2 waiters: flight must stay alive.
-		cancel1()
-		if err := <-err1; !errors.Is(err, context.Canceled) {
-			t.Fatalf("waiter1 err = %v, want Canceled", err)
-		}
-		select {
-		case <-flightCancelled:
-			t.Fatal("flight cancelled while second waiter still active")
-		case <-time.After(15 * time.Millisecond):
-		}
-
-		// Cancel last waiter: flightCtx must be cancelled and flight detached.
-		cancel2()
-		if err := <-err2; !errors.Is(err, context.Canceled) {
-			t.Fatalf("waiter2 err = %v, want Canceled", err)
-		}
-		select {
-		case <-flightCancelled:
-		case <-time.After(time.Second):
-			t.Fatal("flightCtx was not cancelled after all waiters cancelled")
-		}
-
-		// Fresh caller immediately starts a new uncancelled flight.
-		v, err := sf.Do(context.Background(), func(flightCtx context.Context) (string, error) {
-			if flightCtx.Err() != nil {
-				return "", flightCtx.Err()
+			// Cancel 1 of 2 waiters: flight must stay alive.
+			cancel1()
+			if err := <-err1; !errors.Is(err, context.Canceled) {
+				t.Fatalf("waiter1 err = %v, want Canceled", err)
 			}
-			return "fresh", nil
+			synctest.Wait()
+			select {
+			case <-flightCancelled:
+				t.Fatal("flight cancelled while second waiter still active")
+			default:
+			}
+
+			// Cancel last waiter: flightCtx must be cancelled and flight detached.
+			cancel2()
+			if err := <-err2; !errors.Is(err, context.Canceled) {
+				t.Fatalf("waiter2 err = %v, want Canceled", err)
+			}
+			select {
+			case <-flightCancelled:
+			case <-time.After(time.Second):
+				t.Fatal("flightCtx was not cancelled after all waiters cancelled")
+			}
+
+			// Fresh caller immediately starts a new uncancelled flight.
+			v, err := sf.Do(context.Background(), func(flightCtx context.Context) (string, error) {
+				if flightCtx.Err() != nil {
+					return "", flightCtx.Err()
+				}
+				return "fresh", nil
+			})
+			if err != nil || v != "fresh" {
+				t.Fatalf("fresh Do = (%q, %v), want (fresh, nil)", v, err)
+			}
 		})
-		if err != nil || v != "fresh" {
-			t.Fatalf("fresh Do = (%q, %v), want (fresh, nil)", v, err)
-		}
 	})
 
 	t.Run("SweepMemo_all_waiters_cancel_and_Reset_cancels_flight", func(t *testing.T) {

@@ -61,7 +61,8 @@ changed_paths() {
         git diff --name-only "$base"..HEAD
       else
         echo "ci-local: no origin/main; falling back to worktree scope" >&2
-        git diff --name-only --cached
+        git diff --name-only HEAD || true
+        git diff --name-only --cached || true
         git ls-files --others --exclude-standard
       fi
       ;;
@@ -100,8 +101,16 @@ gate_shell() {
 
 gate_go_work() {
   # `go work sync` is a no-op under GOWORK=off, which the hooks export.
+  # Check unstaged working-tree diffs and untracked files so legitimately
+  # staged go.work/go.work.sum updates pass pre-commit.
   env -u GOWORK go work sync
-  git diff --exit-code -- go.work go.work.sum
+  local untracked
+  untracked=$(git ls-files --others --exclude-standard -- go.work go.work.sum)
+  if ! git diff --exit-code -- go.work go.work.sum || [ -n "$untracked" ]; then
+    git status --short -- go.work go.work.sum
+    [ -n "$untracked" ] && printf '%s\n' "$untracked"
+    return 1
+  fi
 }
 
 gate_ko() {

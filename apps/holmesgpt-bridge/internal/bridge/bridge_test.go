@@ -6,7 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
@@ -108,6 +109,7 @@ func TestWebhookEndpointsQueueDedupAndMetrics(t *testing.T) {
 		Port:                  8080,
 		ClusterName:           "nonprod",
 		HolmesURL:             "http://holmes.local/api/chat",
+		TelegramChatID:        "-1001",
 		TelegramBotToken:      "tok",
 		HolmesTimeout:         10 * time.Second,
 		DedupTTL:              10 * time.Minute,
@@ -811,48 +813,50 @@ func TestBUG18RunCleanupOnBindFailureAndWorkerDrain(t *testing.T) {
 }
 
 func TestBUG18PaceTelegramLockFreeWaitAndContextCancel(t *testing.T) {
-	b := New(Config{
-		TelegramMinInterval: 5 * time.Second,
-	}, nil)
-	// Seed lastTelegramSent so next two callers both must wait (at +5s and +10s).
-	b.tgMu.Lock()
-	b.lastTelegramSent = time.Now()
-	b.tgMu.Unlock()
+	synctest.Test(t, func(t *testing.T) {
+		b := New(Config{
+			TelegramMinInterval: 5 * time.Second,
+		}, nil)
+		// Seed lastTelegramSent so next two callers both must wait (at +5s and +10s).
+		b.tgMu.Lock()
+		b.lastTelegramSent = time.Now()
+		b.tgMu.Unlock()
 
-	ctx1, cancel1 := context.WithCancel(t.Context())
-	defer cancel1()
-	done1 := make(chan error, 1)
-	go func() {
-		done1 <- b.paceTelegram(ctx1)
-	}()
+		ctx1, cancel1 := context.WithCancel(t.Context())
+		defer cancel1()
+		done1 := make(chan error, 1)
+		go func() {
+			done1 <- b.paceTelegram(ctx1)
+		}()
 
-	// Give goroutine 1 a moment to reserve slot 1 and enter sleepWithContext.
-	time.Sleep(25 * time.Millisecond)
+		// Wait until goroutine 1 reserves slot 1 and blocks in sleepWithContext.
+		synctest.Wait()
 
-	// Goroutine 2 must still be able to reserve slot 2 without waiting for b.tgMu,
-	// and cancel immediately when ctx2 is cancelled!
-	ctx2, cancel2 := context.WithCancel(t.Context())
-	done2 := make(chan error, 1)
-	start := time.Now()
-	go func() {
-		done2 <- b.paceTelegram(ctx2)
-	}()
-	time.Sleep(25 * time.Millisecond)
-	cancel2()
+		// Goroutine 2 must still be able to reserve slot 2 without waiting for b.tgMu,
+		// and cancel immediately when ctx2 is cancelled!
+		ctx2, cancel2 := context.WithCancel(t.Context())
+		done2 := make(chan error, 1)
+		start := time.Now()
+		go func() {
+			done2 <- b.paceTelegram(ctx2)
+		}()
+		synctest.Wait()
+		cancel2()
 
-	select {
-	case err := <-done2:
-		if err == nil {
-			t.Fatal("expected context error from cancelled paceTelegram")
+		select {
+		case err := <-done2:
+			if err == nil {
+				t.Fatal("expected context error from cancelled paceTelegram")
+			}
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Fatalf("paceTelegram blocked too long on mutex or sleep: %v", elapsed)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("paceTelegram blocked holding tgMu instead of cancelling promptly")
 		}
-		if elapsed := time.Since(start); elapsed > time.Second {
-			t.Fatalf("paceTelegram blocked too long on mutex or sleep: %v", elapsed)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("paceTelegram blocked holding tgMu instead of cancelling promptly")
-	}
-	cancel1()
-	<-done1
+		cancel1()
+		<-done1
+	})
 }
 
 func TestBUG24FilterAlertmanagerMinSeverityInfo(t *testing.T) {
@@ -1621,34 +1625,36 @@ func TestREV1HGB01RunDrainsInFlightWebhookBeforeStoppingWorker(t *testing.T) {
 }
 
 func TestPaceTelegramCancelledContextNoSlotPoisoning(t *testing.T) {
-	b := New(Config{
-		TelegramMinInterval: 2 * time.Second,
-	}, nil)
-	seed := time.Now()
-	b.tgMu.Lock()
-	b.lastTelegramSent = seed
-	b.tgMu.Unlock()
+	synctest.Test(t, func(t *testing.T) {
+		b := New(Config{
+			TelegramMinInterval: 2 * time.Second,
+		}, nil)
+		seed := time.Now()
+		b.tgMu.Lock()
+		b.lastTelegramSent = seed
+		b.tgMu.Unlock()
 
-	// Cancel 5 concurrent callers while waiting; none may advance lastTelegramSent.
-	for range 5 {
-		ctx, cancel := context.WithCancel(t.Context())
-		done := make(chan error, 1)
-		go func() {
-			done <- b.paceTelegram(ctx)
-		}()
-		time.Sleep(15 * time.Millisecond)
-		cancel()
-		if err := <-done; err == nil {
-			t.Fatal("expected cancelled paceTelegram to return error")
+		// Cancel 5 concurrent callers while waiting; none may advance lastTelegramSent.
+		for range 5 {
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() {
+				done <- b.paceTelegram(ctx)
+			}()
+			synctest.Wait()
+			cancel()
+			if err := <-done; err == nil {
+				t.Fatal("expected cancelled paceTelegram to return error")
+			}
 		}
-	}
 
-	b.tgMu.Lock()
-	got := b.lastTelegramSent
-	b.tgMu.Unlock()
-	if !got.Equal(seed) {
-		t.Fatalf("cancelled paceTelegram poisoned lastTelegramSent: got %v, want %v", got, seed)
-	}
+		b.tgMu.Lock()
+		got := b.lastTelegramSent
+		b.tgMu.Unlock()
+		if !got.Equal(seed) {
+			t.Fatalf("cancelled paceTelegram poisoned lastTelegramSent: got %v, want %v", got, seed)
+		}
+	})
 }
 
 func TestBoundedSelfHealFastPathConcurrency(t *testing.T) {
@@ -2204,10 +2210,17 @@ func TestRegressionHB1HB2HB4HB7(t *testing.T) {
 		t.Fatalf("HB-2 omitted alert w5 was blackholed in dedup: %s", rec2b.Body.String())
 	}
 
-	// HB-4: sendTelegramWithFallback must NOT retry with plain text on non-parse errors (e.g. 500 or 401).
+	// HB-4: sendTelegramWithFallback must NOT retry with plain text on non-parse errors (e.g. 500 or 401);
+	// transient 5xx retries keep parse_mode=HTML.
 	var tg500Calls atomic.Int32
-	srv500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	var tg500PlainCalls atomic.Int32
+	srv500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tg500Calls.Add(1)
+		var p map[string]any
+		_ = json.UnmarshalRead(r.Body, &p)
+		if strVal(p["parse_mode"]) != "HTML" {
+			tg500PlainCalls.Add(1)
+		}
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write([]byte("internal error"))
 	}))
@@ -2222,8 +2235,11 @@ func TestRegressionHB1HB2HB4HB7(t *testing.T) {
 	if err := b4.sendTelegramWithFallback(t.Context(), "T", "B", false); err == nil {
 		t.Fatal("HB-4 expected error on 500")
 	}
-	if tg500Calls.Load() != 1 {
-		t.Fatalf("HB-4 500 error triggered %d Telegram calls, want 1 (no plain-text retry)", tg500Calls.Load())
+	if tg500PlainCalls.Load() != 0 {
+		t.Fatalf("HB-4 500 error triggered %d plain-text calls, want 0", tg500PlainCalls.Load())
+	}
+	if tg500Calls.Load() != 3 {
+		t.Fatalf("HB-4 500 error triggered %d HTML retry calls, want 3", tg500Calls.Load())
 	}
 
 	// HB-7: malformed HOLMES_URL / TELEGRAM_API_BASE fail /readyz and Run().
@@ -2722,11 +2738,11 @@ func TestHB4TelegramPlainFallbackOnlyOn400ParseError(t *testing.T) {
 			wantErr:   true,
 		},
 		{
-			name:      "http502_no_fallback",
+			name:      "http502_retries_html_no_plain_fallback",
 			status:    http.StatusBadGateway,
 			body:      "bad gateway",
-			wantCalls: 1,
-			wantErr:   true,
+			wantCalls: 2,
+			wantErr:   false,
 		},
 		{
 			name:      "timeout_no_fallback",

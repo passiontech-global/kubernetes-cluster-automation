@@ -500,3 +500,22 @@ func TestRuncWrapperMissingReal(t *testing.T) {
 		t.Fatalf("RuncWrapper=%d want 1", code)
 	}
 }
+
+func TestRuncWrapperWritesConfigMode0600(t *testing.T) {
+	bundle := writeSpec(t, qualifyingSpec)
+	configPath := filepath.Join(bundle, "config.json")
+	var calls []execCall
+	code := runRuncWrapper(
+		[]string{"runc", "--bundle", bundle, "create", "id"},
+		nil, "/runc.real", recordingExec(&calls, nil))
+	if code != 0 {
+		t.Fatalf("code=%d", code)
+	}
+	fi, err := os.Stat(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("rewritten config.json mode = %o, want 0600", perm)
+	}
+}

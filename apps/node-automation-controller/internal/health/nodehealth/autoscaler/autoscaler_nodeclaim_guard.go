@@ -92,13 +92,19 @@ type nodeClaimGuardCheck struct {
 	antiThrashEnabled       bool
 	staleCATaintReapEnabled bool
 
-	emittedPoolSat     state.GaugeLedger[string]
-	emittedThrash      state.GaugeLedger[string]
-	emittedCAPIPaused  state.GaugeLedger[string]
-	emittedCAPIControl state.GaugeLedger[string]
-	emittedCloudQuota  state.GaugeLedger[string]
-	emittedNodeClass   state.GaugeLedger[string]
-	emittedCloudNode   state.GaugeLedger[string]
+	emittedPoolSat       state.GaugeLedger[string]
+	emittedThrash        state.GaugeLedger[string]
+	emittedCAPIPaused    state.GaugeLedger[string]
+	emittedCAPIControl   state.GaugeLedger[string]
+	emittedCloudQuota    state.GaugeLedger[string]
+	emittedNodeClass     state.GaugeLedger[string]
+	emittedCloudNode     state.GaugeLedger[string]
+	emittedBudgetRisk    state.GaugeLedger[string]
+	emittedDriftWave     state.GaugeLedger[string]
+	emittedCloudThrottle state.GaugeLedger[string]
+	budgetCadence        probefw.HeavyCadence
+	lastBudgetFindings   []nodeClaimBudgetFinding
+	escalateCooldown     state.CooldownSet
 }
 
 // NewAutoscalerNodeClaimGuard constructs the autoscaler-nodeclaim-guard check,
@@ -133,6 +139,8 @@ func (c *nodeClaimGuardCheck) run(ctx context.Context, sc *probefw.SweepContext)
 	var capiControlRep probefw.SweepReport
 	var cloudQuotaRep probefw.SweepReport
 	var nodeClassRep probefw.SweepReport
+	var driftWaveRep probefw.SweepReport
+	var throttleRep probefw.SweepReport
 	liveFirstSeen := map[string]bool{}
 	var gcCandidates []nodeClaimGCCandidate
 	hasAutoscalerObjects := false
@@ -154,9 +162,11 @@ func (c *nodeClaimGuardCheck) run(ctx context.Context, sc *probefw.SweepContext)
 		hasCAPIControlObjs, capiControlFailedKinds = c.scanCAPIControlHealth(ctx, sc, &capiControlRep, liveFirstSeen)
 		var hasNodeClassObjs bool
 		hasNodeClassObjs, nodeClassFailedKinds = c.scanKarpenterNodeClassAndDrift(ctx, sc, claims, ncOK, &nodeClassRep, liveFirstSeen)
+		c.scanKarpenterDriftWaveStorm(ctx, sc, claims, ncOK, &driftWaveRep)
 		hasAutoscalerObjects = len(claims) > 0 || hasMachines || hasPools || hasCAPIObjs || hasCAPIControlObjs || hasNodeClassObjs
 	}
 	c.scanCloudNetworkQuotaEvents(ctx, sc, hasAutoscalerObjects, &cloudQuotaRep)
+	c.scanCloudAPIThrottling(ctx, sc, hasAutoscalerObjects, &throttleRep)
 	casOK := c.scanClusterAutoscalerStatus(ctx, sc, liveFirstSeen)
 	cloudNodesOK := c.scanCloudNodeLifecycle(ctx, sc, liveFirstSeen)
 
@@ -208,6 +218,8 @@ func (c *nodeClaimGuardCheck) run(ctx context.Context, sc *probefw.SweepContext)
 	capiControlRep.Close(&c.emittedCAPIControl, capiControlDegradedGauge.DeleteLabelValues)
 	cloudQuotaRep.Close(&c.emittedCloudQuota, cloudNetworkQuotaExhaustedGauge.DeleteLabelValues)
 	nodeClassRep.Close(&c.emittedNodeClass, nodeClaimNodeClassDriftGauge.DeleteLabelValues)
+	driftWaveRep.Close(&c.emittedDriftWave, nodeClaimDriftWaveStormGauge.DeleteLabelValues)
+	throttleRep.Close(&c.emittedCloudThrottle, nodeClaimCloudAPIThrottledGauge.DeleteLabelValues)
 	return sc.Report.Result(sc.Check.Emitted(), nodeClaimStuckGauge.DeleteLabelValues,
 		"autoscaler nodeclaim/machine issues: ", ", ")
 }

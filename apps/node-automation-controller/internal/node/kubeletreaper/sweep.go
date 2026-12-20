@@ -51,7 +51,7 @@ func (r *kubeletReaper) sweep(ctx context.Context, listed *corev1.Node,
 		// persistence stamp now so the next real episode starts
 		// from zero instead of inheriting a stale count.
 		r.freshFail.Forget(listed.Name)
-		heal.RecordTargetHealthy(r.queue, listed.Name)
+		heal.ResolvePolicy(ctx, nil).RecordTargetHealthy(r.queue, listed.Name)
 		if kube.HasTaint(listed.Spec.Taints, kubeletReaperTaint) {
 			// kube.UntaintNode re-Gets the node inside before patching,
 			// so a stale listed snapshot cannot remove a taint that
@@ -179,7 +179,7 @@ func (r *kubeletReaper) sweep(ctx context.Context, listed *corev1.Node,
 		// against the next one.
 		now := r.now.Now()
 		var tainted bool
-		allowed, reason, err := heal.WithTargetBreaker(r.queue, name, now, func() (bool, error) {
+		allowed, reason, err := heal.ResolvePolicy(ctx, nil).WithTargetBreaker(r.queue, name, now, func() (bool, error) {
 			executed, terr := heal.PatchObject(ctx, heal.MutationOpts{
 				CS:     r.cs,
 				Obj:    node,

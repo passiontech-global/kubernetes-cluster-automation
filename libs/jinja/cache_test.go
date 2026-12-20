@@ -189,3 +189,28 @@ func TestRegexCache(t *testing.T) {
 		t.Fatalf("is search must not error on a bad pattern: %v", err)
 	}
 }
+
+func TestCacheSkipsOversizedEntries(t *testing.T) {
+	bigTpl := strings.Repeat("x", maxCachedTemplateBytes+1)
+	out, err := Render(bigTpl, nil, nil)
+	if err != nil || len(out) != len(bigTpl) {
+		t.Fatalf("oversized template render failed: len=%d err=%v", len(out), err)
+	}
+	templateCache.mu.RLock()
+	_, tplCached := templateCache.byKey[bigTpl]
+	templateCache.mu.RUnlock()
+	if tplCached {
+		t.Fatal("oversized template must not be inserted into templateCache")
+	}
+
+	bigPat := strings.Repeat("a", maxCachedRegexBytes+1)
+	if _, err := cachedRegexpEntry(bigPat); err != nil {
+		t.Fatalf("oversized regex compile failed: %v", err)
+	}
+	regexCache.mu.RLock()
+	_, reCached := regexCache.byKey[bigPat]
+	regexCache.mu.RUnlock()
+	if reCached {
+		t.Fatal("oversized regex pattern must not be inserted into regexCache")
+	}
+}

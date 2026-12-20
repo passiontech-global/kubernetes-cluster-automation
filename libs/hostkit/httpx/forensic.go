@@ -13,6 +13,13 @@ import (
 // ForensicBundle at 16 KiB so pre-heal diagnostic capture remains bounded.
 const ForensicMaxBytes = 16 * 1024
 
+// ForensicMaxKeys caps the number of distinct snippet entries in a
+// ForensicBundle so callers cannot bypass ForensicMaxBytes via many tiny keys.
+const ForensicMaxKeys = 64
+
+// ForensicMaxKeyBytes caps the UTF-8 byte length of each snippet key.
+const ForensicMaxKeyBytes = 128
+
 const summaryLineMaxBytes = 160
 
 // ForensicBundle carries bounded, pre-heal diagnostic context attached to
@@ -59,6 +66,18 @@ func (b *ForensicBundle) AddSnippet(key, val string) {
 	if b == nil || strings.TrimSpace(key) == "" || val == "" {
 		return
 	}
+	if len(key) > ForensicMaxKeyBytes {
+		b.Truncated = true
+		key = truncateUTF8Bytes(key, ForensicMaxKeyBytes)
+		if strings.TrimSpace(key) == "" {
+			return
+		}
+	}
+	_, exists := b.Snippets[key]
+	if !exists && len(b.Snippets) >= ForensicMaxKeys {
+		b.Truncated = true
+		return
+	}
 	used := 0
 	for k, existing := range b.Snippets {
 		if k != key {
@@ -83,36 +102,54 @@ func (b *ForensicBundle) AddSnippet(key, val string) {
 	b.Snippets[key] = val
 }
 
-// Clamp enforces ForensicMaxBytes across pre-populated Snippets (such as
-// bundles unmarshaled from external JSON), trimming or dropping entries in
-// deterministic key order and setting Truncated when any byte is trimmed.
+// Clamp enforces ForensicMaxBytes, ForensicMaxKeys, and ForensicMaxKeyBytes
+// across pre-populated Snippets (such as bundles unmarshaled from external
+// JSON), trimming or dropping entries in deterministic key order and setting
+// Truncated when any byte or entry is trimmed.
 func (b *ForensicBundle) Clamp() {
 	if b == nil || len(b.Snippets) == 0 {
 		return
 	}
 	keys := b.sortedKeys()
 	used := 0
+	clamped := make(map[string]string, min(len(keys), ForensicMaxKeys))
 	for _, k := range keys {
 		v := b.Snippets[k]
 		if strings.TrimSpace(k) == "" || v == "" {
-			delete(b.Snippets, k)
 			continue
+		}
+		if len(clamped) >= ForensicMaxKeys {
+			b.Truncated = true
+			continue
+		}
+		ck := k
+		if len(ck) > ForensicMaxKeyBytes {
+			b.Truncated = true
+			ck = truncateUTF8Bytes(ck, ForensicMaxKeyBytes)
+			if strings.TrimSpace(ck) == "" {
+				continue
+			}
 		}
 		remaining := max(0, ForensicMaxBytes-used)
 		if len(v) > remaining {
 			b.Truncated = true
 			v = truncateUTF8Bytes(v, remaining)
 			if v == "" {
-				delete(b.Snippets, k)
 				continue
 			}
-			b.Snippets[k] = v
 		}
+		if prev, dup := clamped[ck]; dup {
+			b.Truncated = true
+			used -= len(prev)
+		}
+		clamped[ck] = v
 		used += len(v)
 	}
-	if len(b.Snippets) == 0 {
+	if len(clamped) == 0 {
 		b.Snippets = nil
+		return
 	}
+	b.Snippets = clamped
 }
 
 // Clone returns a deep copy of b (including a cloned Snippets map), or nil if

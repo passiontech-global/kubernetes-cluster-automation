@@ -217,9 +217,10 @@ func TestRateSpendSweepsTmpOnRenameFailure(t *testing.T) {
 // Watcher.Poll bound to its own ctx and tears down the previous Poll
 // before Run returns (so restarts neither lose Poll nor stack duplicates).
 type countWatcher struct {
-	polls  atomic.Int32
-	active atomic.Int32
-	maxAct atomic.Int32
+	polls   atomic.Int32
+	active  atomic.Int32
+	maxAct  atomic.Int32
+	started chan struct{}
 }
 
 func (w *countWatcher) Changed() bool { return false }
@@ -232,6 +233,12 @@ func (w *countWatcher) Poll(ctx context.Context) {
 			break
 		}
 	}
+	if w.started != nil {
+		select {
+		case w.started <- struct{}{}:
+		default:
+		}
+	}
 	defer w.active.Add(-1)
 	<-ctx.Done()
 }
@@ -239,17 +246,15 @@ func (w *countWatcher) Poll(ctx context.Context) {
 func TestRunStartsWatcherOnce(t *testing.T) {
 	r := newTestReconciler(t, t.TempDir())
 	r.cfg.Interval = time.Hour
-	w := &countWatcher{}
+	w := &countWatcher{started: make(chan struct{}, 2)}
 	r.cfg.Watcher = w
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { r.Run(ctx); close(done) }()
-	deadline := time.Now().Add(5 * time.Second)
-	for w.polls.Load() < 1 {
-		if time.Now().After(deadline) {
-			t.Fatal("watcher never started")
-		}
-		time.Sleep(time.Millisecond)
+	select {
+	case <-w.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watcher never started")
 	}
 	// First Run exits (panic-restart path returns then re-invokes).
 	cancel()
@@ -261,12 +266,10 @@ func TestRunStartsWatcherOnce(t *testing.T) {
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	done2 := make(chan struct{})
 	go func() { r.Run(ctx2); close(done2) }()
-	deadline = time.Now().Add(5 * time.Second)
-	for w.polls.Load() < 2 {
-		if time.Now().After(deadline) {
-			t.Fatal("watcher did not restart on attempt #2")
-		}
-		time.Sleep(time.Millisecond)
+	select {
+	case <-w.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watcher did not restart on attempt #2")
 	}
 	cancel2()
 	<-done2

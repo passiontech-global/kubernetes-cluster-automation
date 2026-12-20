@@ -13,7 +13,7 @@ package hang
 import (
 	"cmp"
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"fmt"
 	"slices"
 	"strings"

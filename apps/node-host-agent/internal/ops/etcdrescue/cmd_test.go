@@ -14,6 +14,7 @@ func TestCmdArgParsing(t *testing.T) {
 	for _, args := range [][]string{
 		{"--bogus"},
 		{"--force-offline=notabool"}, // bool flag rejects non-bool values
+		{"--allow-corrupt=notabool"}, // bool flag rejects non-bool values
 		{"--endpoint"},               // value flag missing its argument
 	} {
 		if code := Cmd(context.Background(), args); code != 2 {

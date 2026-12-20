@@ -3,7 +3,7 @@
 package localpv
 
 import (
-	"encoding/json"
+	json "encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -65,7 +65,7 @@ func TestOrderedReadySTSHOLEscalation(t *testing.T) {
 		var gotEvents []heal.EscalationEvent
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var ev heal.EscalationEvent
-			if err := json.NewDecoder(r.Body).Decode(&ev); err == nil {
+			if err := json.UnmarshalRead(r.Body, &ev); err == nil {
 				mu.Lock()
 				gotEvents = append(gotEvents, ev)
 				mu.Unlock()
@@ -108,17 +108,7 @@ func TestOrderedReadySTSHOLEscalation(t *testing.T) {
 			t.Fatalf("stateful DB PVCs/pods must NEVER be auto-deleted, got %d deletes", deletes.Load())
 		}
 
-		// Wait for async escalation worker to deliver both events.
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			mu.Lock()
-			n := len(gotEvents)
-			mu.Unlock()
-			if n >= 2 {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
+		// Drain async escalation worker synchronously to deliver both events.
 		pol.ShutdownEscalation(t.Context())
 
 		mu.Lock()
@@ -167,7 +157,7 @@ func TestOrderedReadySTSHOLEscalation(t *testing.T) {
 		var gotEvents []heal.EscalationEvent
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var ev heal.EscalationEvent
-			if err := json.NewDecoder(r.Body).Decode(&ev); err == nil {
+			if err := json.UnmarshalRead(r.Body, &ev); err == nil {
 				mu.Lock()
 				gotEvents = append(gotEvents, ev)
 				mu.Unlock()

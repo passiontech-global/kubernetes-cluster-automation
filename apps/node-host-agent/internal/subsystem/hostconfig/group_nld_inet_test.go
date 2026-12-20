@@ -199,7 +199,7 @@ func TestNLDGuardInetScopedAccepts(t *testing.T) {
 	if !strings.Contains(nldNFT, "table inet nodelocaldns_guard") {
 		t.Fatalf("nodelocaldns guard not on the inet table:\n%s", nldNFT)
 	}
-	if !strings.Contains(nldNFT, "ip saddr { 10.0.0.0/8, 10.0.1.10, 10.0.1.30, 10.0.2.20, 172.29.0.10, 172.29.0.20, 172.29.0.30 } tcp dport 53 accept") {
+	if !strings.Contains(nldNFT, "ip saddr { 10.0.0.0/8, 172.29.0.10, 172.29.0.20, 172.29.0.30 } tcp dport 53 accept") {
 		t.Fatalf("nld guard missing the scoped v4 accept:\n%s", nldNFT)
 	}
 	if !strings.Contains(nldNFT, "udp dport 53 accept") {
@@ -330,7 +330,12 @@ host_internal_ports_guard_allow_extra: [10.0.1.10, 203.0.113.5, 203.0.113.5, "fd
 			t.Fatalf("%s: no line matching %q in:\n%s", label, lineSub, nft)
 		}
 	}
-	checkSetLines("nld v4 tcp", nldNFT, "ip saddr {", "10.0.0.0/8", "10.0.1.10", "203.0.113.5")
+	// 10.0.1.10 is covered by 10.0.0.0/8 in nodelocaldns_guard and must be
+	// collapsed out so nftables never sees overlapping intervals.
+	checkSetLines("nld v4 tcp", nldNFT, "ip saddr {", "10.0.0.0/8", "172.29.0.10", "203.0.113.5")
+	if strings.Contains(nldNFT, "10.0.1.10") {
+		t.Fatalf("nld v4 set retained overlapping bare IP 10.0.1.10 inside 10.0.0.0/8:\n%s", nldNFT)
+	}
 	checkSetLines("nld v6 tcp", nldNFT, "ip6 saddr {", "fd00::/64")
 	checkSetLines("ports v4", portsNFT, "ip saddr {", "10.0.1.10", "203.0.113.5")
 	checkSetLines("ports v6", portsNFT, "ip6 saddr {", "fd00::9")

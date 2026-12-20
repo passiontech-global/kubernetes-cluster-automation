@@ -2626,3 +2626,133 @@ func TestEtcdGuardL14TmpSnapshotsAndFragCooldown(t *testing.T) {
 		}
 	})
 }
+
+func TestEtcdGuardSnapshotRejectsStaleSkewedAndFailedRetry(t *testing.T) {
+	t.Run("stale_snapshot_inside_hourly_budget_aborts", func(t *testing.T) {
+		e := fixture(t)
+		dir := t.TempDir()
+		e.H.Cfg.EtcdBackupDir = dir
+		stale := filepath.Join(dir, "premaint-100.db")
+		if err := os.WriteFile(stale, []byte("old-snap"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		oldMT := e.Now.Add(-2 * time.Hour)
+		if err := os.Chtimes(stale, oldMT, oldMT); err != nil {
+			t.Fatal(err)
+		}
+		e.H.State.RateSpend(cdeps.FileRateEtcdPreMaintSnap)
+		g := &etcdGuardFake{status: etcdStatusJSON(cdeps.DefaultEtcdDBSizeLimit+1, 1<<30)}
+		e.H.Cfg.K0sDir = e.MkEtcdHost(t)
+		e.H.Cfg.EtcdctlFn = g.ctl
+		e.H.Cfg.StatFSFn = func(string) (int64, int64, error) { return 10 << 30, 20 << 30, nil }
+
+		e.H.Cycle(context.Background())
+		if len(g.rescues) != 0 {
+			t.Fatalf("rescue ran against a 2h-old snapshot: %d", len(g.rescues))
+		}
+		if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(cdeps.CheckEtcd, "snapshot_error")); got != 1 {
+			t.Fatalf("cycles{snapshot_error}=%v want 1", got)
+		}
+	})
+
+	t.Run("future_skewed_snapshot_aborts", func(t *testing.T) {
+		e := fixture(t)
+		dir := t.TempDir()
+		e.H.Cfg.EtcdBackupDir = dir
+		skewed := filepath.Join(dir, "premaint-200.db")
+		if err := os.WriteFile(skewed, []byte("future-snap"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		futMT := e.Now.Add(10 * time.Minute)
+		if err := os.Chtimes(skewed, futMT, futMT); err != nil {
+			t.Fatal(err)
+		}
+		e.H.State.RateSpend(cdeps.FileRateEtcdPreMaintSnap)
+		g := &etcdGuardFake{status: etcdStatusJSON(cdeps.DefaultEtcdDBSizeLimit+1, 1<<30)}
+		e.H.Cfg.K0sDir = e.MkEtcdHost(t)
+		e.H.Cfg.EtcdctlFn = g.ctl
+		e.H.Cfg.StatFSFn = func(string) (int64, int64, error) { return 10 << 30, 20 << 30, nil }
+
+		e.H.Cycle(context.Background())
+		if len(g.rescues) != 0 {
+			t.Fatalf("rescue ran against a future-skewed snapshot: %d", len(g.rescues))
+		}
+	})
+
+	t.Run("failed_save_does_not_spend_hourly_budget_or_accept_old_prev", func(t *testing.T) {
+		e := fixture(t)
+		g := &etcdGuardFake{status: etcdStatusJSON(824<<20, 197<<20)}
+		e.wireEtcdGuard(t, g)
+		if err := os.MkdirAll(e.H.Cfg.EtcdBackupDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		oldSnap := filepath.Join(e.H.Cfg.EtcdBackupDir, "premaint-50.db")
+		if err := os.WriteFile(oldSnap, []byte("weeks-old"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		oldMT := e.Now.Add(-72 * time.Hour)
+		_ = os.Chtimes(oldSnap, oldMT, oldMT)
+
+		origCtl := e.H.Cfg.EtcdctlFn
+		failSave := true
+		saveAttempts := 0
+		e.H.Cfg.EtcdctlFn = func(ctx context.Context, args ...string) ([]byte, error) {
+			if len(args) >= 2 && args[0] == "snapshot" && args[1] == "save" {
+				saveAttempts++
+				if failSave {
+					return nil, errors.New("transient save failure")
+				}
+			}
+			return origCtl(ctx, args...)
+		}
+
+		// Cycle 1: snapshot save fails -> hourly budget NOT spent; rescue aborted.
+		e.H.Cycle(context.Background())
+		if len(g.rescues) != 0 {
+			t.Fatalf("rescue ran after failed save: %d", len(g.rescues))
+		}
+		if got := e.H.State.Epoch(filepath.Join(e.State, cdeps.FileRateEtcdPreMaintSnap)); got != 0 {
+			t.Fatalf("1h snapshot budget spent (%d) on failed save", got)
+		}
+
+		// Cycle 2 (+1m, inside 5m failure backoff): does NOT reuse oldSnap and does NOT spam save.
+		e.Now = e.Now.Add(1 * time.Minute)
+		e.H.Cycle(context.Background())
+		if len(g.rescues) != 0 || saveAttempts != 1 {
+			t.Fatalf("unexpected retry/reuse inside failure backoff: rescues=%d saveAttempts=%d", len(g.rescues), saveAttempts)
+		}
+
+		// Cycle 3 (+6m, past 5m failure backoff, still well under 1h): retries save and succeeds.
+		failSave = false
+		e.Now = e.Now.Add(5 * time.Minute)
+		e.H.Cycle(context.Background())
+		if saveAttempts != 2 || len(g.rescues) != 1 {
+			t.Fatalf("expected retry save after 5m backoff: saveAttempts=%d rescues=%d", saveAttempts, len(g.rescues))
+		}
+	})
+}
+
+func TestEtcdGuardHeadroomCheckedBeforeAcquiringHALease(t *testing.T) {
+	e := fixture(t)
+	cs := fake.NewClientset()
+	e.H.Cfg.NodeName = "ctrl-2"
+	e.H.Cfg.KubeClient = cs
+	g := &etcdGuardFake{
+		status:  `[{"Endpoint":"https://127.0.0.1:2379","Status":{"header":{"member_id":2,"revision":500},"dbSize":` + fmt.Sprintf("%d", cdeps.DefaultEtcdDBSizeLimit+1) + `,"dbSizeInUse":1073741824,"leader":1}}]`,
+		members: `{"members":[{"ID":1,"name":"ctrl-1","clientURLs":["https://10.0.0.1:2379"],"isLearner":false},{"ID":2,"name":"ctrl-2","clientURLs":["https://10.0.0.2:2379"],"isLearner":false},{"ID":3,"name":"ctrl-3","clientURLs":["https://10.0.0.3:2379"],"isLearner":false}]}`,
+	}
+	e.wireEtcdGuard(t, g)
+	e.H.Cfg.StatFSFn = func(string) (int64, int64, error) { return 10 << 20, 20 << 30, nil }
+
+	e.H.Cycle(context.Background())
+	leases, err := cs.CoordinationV1().Leases("kube-system").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leases.Items) != 0 {
+		t.Fatalf("HA defrag Lease acquired despite low backup disk headroom: %+v", leases.Items)
+	}
+	if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(cdeps.CheckEtcd, "snapshot_error")); got != 1 {
+		t.Fatalf("cycles{snapshot_error}=%v want 1", got)
+	}
+}

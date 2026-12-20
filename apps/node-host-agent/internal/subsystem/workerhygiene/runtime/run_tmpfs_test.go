@@ -259,3 +259,56 @@ func TestR11ProactiveRuntimeAudit(t *testing.T) {
 		}
 	})
 }
+
+func TestRunTmpfsBindMountedFDTargetAndFreshScanProtected(t *testing.T) {
+	e := fixture(t)
+	e.DiskUsed = 0.85
+	base := t.TempDir()
+	runDir := filepath.Join(base, "host-run")
+	bindDir := filepath.Join(base, "container-rootfs", "mnt", "bind")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(bindDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.H.Cfg.Disk.HostRunDir = runDir
+
+	heldTmp := filepath.Join(runDir, "active.tmp")
+	wdepstest.WriteFile(t, heldTmp, "in-use\n")
+	old := e.Now.Add(-3 * time.Hour)
+	if err := os.Chtimes(heldTmp, old, old); err != nil {
+		t.Fatal(err)
+	}
+	// Hard-link to a path outside /run and HostRunDir to emulate a container
+	// bind-mount exposing the same (dev, ino) under a different path prefix.
+	bindAlias := filepath.Join(bindDir, "alias.tmp")
+	if err := os.Link(heldTmp, bindAlias); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-populate stale CycleProcFDs BEFORE PID 6100 opens bindAlias to prove
+	// run-tmpfs-guard uses FreshProcFDs rather than the stale cycle cache.
+	ce := &wdeps.CycleEnv{
+		WorkerActive:  true,
+		APIOK:         true,
+		MemoPodCgroup: true,
+	}
+	_ = e.H.Deps.CycleProcFDs(ce)
+
+	fdDir := filepath.Join(e.ProcDir, "6100", "fd")
+	if err := os.MkdirAll(fdDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(bindAlias, filepath.Join(fdDir, "7")); err != nil {
+		t.Fatal(err)
+	}
+
+	e.H.Check(wdeps.CheckRunTmpfs).Run(context.Background(), ce)
+	if _, err := os.Stat(heldTmp); err != nil {
+		t.Fatalf("bind-mounted open .tmp file was wrongly unlinked: %v", err)
+	}
+	if !strings.Contains(e.LogLines(t), "SKIP open-fd "+heldTmp) {
+		t.Fatalf("expected SKIP open-fd log for bind-mounted target:\n%s", e.LogLines(t))
+	}
+}

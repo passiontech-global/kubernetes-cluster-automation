@@ -767,6 +767,14 @@
     {
       "name": "runtime-security-drift-guard",
       "group": "health"
+    },
+    {
+      "name": "mesh-retry-storm-guard",
+      "group": "health"
+    },
+    {
+      "name": "scheduler-fragmentation-guard",
+      "group": "health"
     }
   ],
   "checkSweepOrder": [
@@ -927,7 +935,9 @@
     "edge-ingress-differential-probe",
     "rollout-regression-breaker",
     "quota-pressure-gc",
-    "runtime-security-drift-guard"
+    "runtime-security-drift-guard",
+    "mesh-retry-storm-guard",
+    "scheduler-fragmentation-guard"
   ],
   "metricFamilies": [
     "node_automation_admission_webhook_exposed",
@@ -935,6 +945,7 @@
     "node_automation_ai_training_gang_stall",
     "node_automation_analysisrun_stuck",
     "node_automation_anonymous_rbac_binding",
+    "node_automation_apf_ds_rollout_amplification",
     "node_automation_apf_quarantine_active",
     "node_automation_apf_quarantine_storm",
     "node_automation_apf_shield_degraded",
@@ -957,8 +968,10 @@
     "node_automation_argo_rollout_unhealthy",
     "node_automation_argocd_agent_spin",
     "node_automation_argocd_app_stuck",
+    "node_automation_argocd_controlplane_degraded",
     "node_automation_argocd_repo_server_ephemeral_bounces_total",
     "node_automation_argocd_repo_server_ephemeral_oom",
+    "node_automation_argocd_webhook_unauthenticated",
     "node_automation_autoscaler_nodeclaim_stuck",
     "node_automation_autoscaler_runaway",
     "node_automation_bgp_selector_issue",
@@ -972,6 +985,8 @@
     "node_automation_cel_policy_expression_error",
     "node_automation_ceph_cluster_degraded",
     "node_automation_cert_drift_cainjector_bounces_total",
+    "node_automation_cert_expiry_warning",
+    "node_automation_cert_ocsp_posture_risk",
     "node_automation_certmanager_acme_solvers_collected_total",
     "node_automation_certmanager_issuer_unhealthy",
     "node_automation_cftunnel_gateway_sync_error",
@@ -980,6 +995,7 @@
     "node_automation_cilium_active_identities",
     "node_automation_cilium_bgp_peer_down",
     "node_automation_cilium_bpf_map_pressure",
+    "node_automation_cilium_ct_gc_stall_seconds",
     "node_automation_cilium_datapath_degraded",
     "node_automation_cilium_dataplane_gray_failure",
     "node_automation_cilium_dataplane_gray_failure_actions_total",
@@ -994,6 +1010,8 @@
     "node_automation_cilium_missing_cep_pods",
     "node_automation_cilium_policy_error",
     "node_automation_cilium_service_id_pressure",
+    "node_automation_cilium_socklb_pinning_risk",
+    "node_automation_cloud_api_throttled",
     "node_automation_cloud_cni_nat_degraded",
     "node_automation_cloud_network_quota_exhausted",
     "node_automation_cloud_node_lifecycle_issue",
@@ -1006,6 +1024,7 @@
     "node_automation_clustermesh_degraded",
     "node_automation_cnpg_cluster_unhealthy",
     "node_automation_cnpg_max_slot_wal_keep_size_risk",
+    "node_automation_cnpg_pitr_continuity_issue",
     "node_automation_cnpg_standby_reseeds_total",
     "node_automation_controller_lease_thrashing",
     "node_automation_controller_lease_unhealthy",
@@ -1080,6 +1099,8 @@
     "node_automation_flux_suspend_watchdog",
     "node_automation_front_proxy_ca_drift",
     "node_automation_gatekeeper_unhealthy",
+    "node_automation_gateway_backend_tls_policy_unhealthy",
+    "node_automation_gateway_envoy_xds_disconnected",
     "node_automation_gateway_route_conflict",
     "node_automation_gateway_route_unhealthy",
     "node_automation_gateway_route_zero_endpoints",
@@ -1089,6 +1110,8 @@
     "node_automation_gitops_mass_prune_alert",
     "node_automation_gitops_mass_prune_suspends_total",
     "node_automation_gitops_resourceset_inventory_drop",
+    "node_automation_gpu_dcgm_exporter_stale",
+    "node_automation_gpu_pod_shm_default_64mi",
     "node_automation_gpu_straggler_node",
     "node_automation_gpu_xid_remediations_total",
     "node_automation_gpu_zombie_workload",
@@ -1137,6 +1160,8 @@
     "node_automation_kargo_promotion_stuck",
     "node_automation_kargo_warehouse_unhealthy",
     "node_automation_karpenter_consolidation_thrash",
+    "node_automation_karpenter_disruption_budget_risk",
+    "node_automation_karpenter_drift_wave_storm",
     "node_automation_karpenter_nodeclass_drift",
     "node_automation_karpenter_nodepool_limit_saturated",
     "node_automation_kcm_workqueue_frozen",
@@ -1185,6 +1210,8 @@
     "node_automation_localpv_ephemeral_heals_total",
     "node_automation_localpv_stranded_pods",
     "node_automation_localpv_stranded_stateful_pod",
+    "node_automation_longhorn_saturation",
+    "node_automation_mesh_retry_storm",
     "node_automation_mesh_trust_bundle_unhealthy",
     "node_automation_mounted_secret_drift",
     "node_automation_namespace_terminating_wedged",
@@ -1271,6 +1298,7 @@
     "node_automation_runtime_security_pod_drift",
     "node_automation_rwo_rollingupdate_deadlock",
     "node_automation_sa_token_cert_issue",
+    "node_automation_scheduler_fragmentation_stranded",
     "node_automation_scheduler_frozen",
     "node_automation_scheduler_preemption_storm",
     "node_automation_scheduler_preemption_storm_guard",
@@ -1293,6 +1321,7 @@
     "node_automation_stale_mount_evicted_total",
     "node_automation_stateful_drain_safe",
     "node_automation_stateful_master_site_skew",
+    "node_automation_stateful_pv_reclaim_delete",
     "node_automation_stateful_pvc_unbacked",
     "node_automation_stateful_service_multiple_masters",
     "node_automation_stateful_service_zero_endpoints",
@@ -1316,11 +1345,13 @@
     "node_automation_vault_secrets_degraded",
     "node_automation_velero_backup_empty_or_errored",
     "node_automation_velero_backup_stuck",
+    "node_automation_velero_bsl_credential_issue",
     "node_automation_velero_bsl_unavailable",
     "node_automation_velero_data_movement_wedged",
     "node_automation_velero_podvolumebackup_wedged",
     "node_automation_velero_podvolumerestore_wedged",
     "node_automation_velero_repo_unhealthy",
+    "node_automation_velero_restore_drill_stale",
     "node_automation_velero_restore_stuck",
     "node_automation_velero_schedule_paused",
     "node_automation_velero_wedged_objects_cleaned_total",
@@ -1695,74 +1726,6 @@
       "value": "passiontech.dev/hcp-konn-heal-last"
     },
     {
-      "key": "TaintKubeletUnresponsive",
-      "value": "passiontech.dev/kubelet-unresponsive"
-    },
-    {
-      "key": "TaintNetworkPartitioned",
-      "value": "passiontech.dev/network-partitioned"
-    },
-    {
-      "key": "TaintCPUSteal",
-      "value": "passiontech.dev/cpu-steal"
-    },
-    {
-      "key": "TaintNodeHangPreCordon",
-      "value": "passiontech.dev/node-hang-precordon"
-    },
-    {
-      "key": "TaintApiserverUnreachable",
-      "value": "passiontech.dev/apiserver-unreachable"
-    },
-    {
-      "key": "TaintAWSCNIIPAMExhausted",
-      "value": "passiontech.dev/aws-cni-ipam-exhausted"
-    },
-    {
-      "key": "TaintZoneGrayFailure",
-      "value": "passiontech.dev/zone-gray-failure"
-    },
-    {
-      "key": "TaintHardwareFailed",
-      "value": "passiontech.dev/hardware-failed"
-    },
-    {
-      "key": "AnnoFluentConfigHash",
-      "value": "fluent.io/config-hash"
-    },
-    {
-      "key": "TaintKuredNodeReboot",
-      "value": "weave.works/kured-node-reboot"
-    },
-    {
-      "key": "AnnoFluxRequestedAt",
-      "value": "reconcile.fluxcd.io/requestedAt"
-    },
-    {
-      "key": "AnnoFluxResetAt",
-      "value": "reconcile.fluxcd.io/resetAt"
-    },
-    {
-      "key": "AnnoFluxForceAt",
-      "value": "reconcile.fluxcd.io/forceAt"
-    },
-    {
-      "key": "AnnoKargoRefresh",
-      "value": "kargo.akuity.io/refresh"
-    },
-    {
-      "key": "AnnoVolumeSelectedNode",
-      "value": "volume.kubernetes.io/selected-node"
-    },
-    {
-      "key": "AnnoRelistStormSuspend",
-      "value": "passiontech.dev/relist-storm-suspend"
-    },
-    {
-      "key": "AnnoRelistStormSuspendedBy",
-      "value": "passiontech.dev/relist-storm-suspended-by"
-    },
-    {
       "key": "AnnoFluxSuspendExemptUntil",
       "value": "passiontech.dev/suspend-exempt-until"
     },
@@ -1833,6 +1796,74 @@
     {
       "key": "AnnoBackupExempt",
       "value": "passiontech.dev/backup-exempt"
+    },
+    {
+      "key": "TaintKubeletUnresponsive",
+      "value": "passiontech.dev/kubelet-unresponsive"
+    },
+    {
+      "key": "TaintNetworkPartitioned",
+      "value": "passiontech.dev/network-partitioned"
+    },
+    {
+      "key": "TaintCPUSteal",
+      "value": "passiontech.dev/cpu-steal"
+    },
+    {
+      "key": "TaintNodeHangPreCordon",
+      "value": "passiontech.dev/node-hang-precordon"
+    },
+    {
+      "key": "TaintApiserverUnreachable",
+      "value": "passiontech.dev/apiserver-unreachable"
+    },
+    {
+      "key": "TaintAWSCNIIPAMExhausted",
+      "value": "passiontech.dev/aws-cni-ipam-exhausted"
+    },
+    {
+      "key": "TaintZoneGrayFailure",
+      "value": "passiontech.dev/zone-gray-failure"
+    },
+    {
+      "key": "TaintHardwareFailed",
+      "value": "passiontech.dev/hardware-failed"
+    },
+    {
+      "key": "AnnoFluentConfigHash",
+      "value": "fluent.io/config-hash"
+    },
+    {
+      "key": "TaintKuredNodeReboot",
+      "value": "weave.works/kured-node-reboot"
+    },
+    {
+      "key": "AnnoFluxRequestedAt",
+      "value": "reconcile.fluxcd.io/requestedAt"
+    },
+    {
+      "key": "AnnoFluxResetAt",
+      "value": "reconcile.fluxcd.io/resetAt"
+    },
+    {
+      "key": "AnnoFluxForceAt",
+      "value": "reconcile.fluxcd.io/forceAt"
+    },
+    {
+      "key": "AnnoKargoRefresh",
+      "value": "kargo.akuity.io/refresh"
+    },
+    {
+      "key": "AnnoVolumeSelectedNode",
+      "value": "volume.kubernetes.io/selected-node"
+    },
+    {
+      "key": "AnnoRelistStormSuspend",
+      "value": "passiontech.dev/relist-storm-suspend"
+    },
+    {
+      "key": "AnnoRelistStormSuspendedBy",
+      "value": "passiontech.dev/relist-storm-suspended-by"
     }
   ]
 }

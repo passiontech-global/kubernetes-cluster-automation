@@ -290,6 +290,9 @@ func (d *Deps) buildConnConfigDB(addr, db, user, pass, appName string, isDirect 
 			if tc == nil {
 				return
 			}
+			if tc.MinVersion < tls.VersionTLS12 {
+				tc.MinVersion = tls.VersionTLS12
+			}
 			tc.InsecureSkipVerify = true
 			tc.VerifyPeerCertificate = nil
 			tc.RootCAs = nil
@@ -491,7 +494,9 @@ func cancelAndCloseTimedOutConn(cctx context.Context, conn *pgxpool.Conn) {
 	cancelCtx, cancel := context.WithTimeout(context.Background(), pgWireDialTimeout)
 	defer cancel()
 	_ = conn.Conn().PgConn().CancelRequest(cancelCtx)
-	_ = conn.Conn().Close(context.Background())
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), pgWireDialTimeout)
+	defer closeCancel()
+	_ = conn.Conn().Close(closeCtx)
 }
 
 func rollbackOrCloseTx(ctx, cctx context.Context, conn *pgxpool.Conn, tx pgx.Tx) {

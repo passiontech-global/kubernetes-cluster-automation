@@ -1,11 +1,15 @@
 package nebulapki
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/topology"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/jinja"
 )
 
 // --- sign-job derivation + pubkey normalization ---
@@ -134,5 +138,69 @@ func TestBuildSignJobsCIDRRelays(t *testing.T) {
 	want := "10.0.0.1/32,10.20.0.0/24,198.51.100.9/32,203.0.113.0/25"
 	if jobs[0].Subnets != want {
 		t.Fatalf("Subnets = %q, want %q", jobs[0].Subnets, want)
+	}
+}
+
+func TestBuildSignJobsOverlayFilterJinjaGroupsCIDRIPAndLoadErrors(t *testing.T) {
+	dir := t.TempDir()
+	for name, content := range map[string]string{
+		"defaults.yaml": "interdc_nebula_enabled: true\ninterdc_marker_base: \"172.29.0\"\ninterdc_overlay_default: nebula\n",
+		"cluster.yaml":  "",
+		"interdc_nodes.yaml": `neb-cidr:
+  name: neb_cidr
+  ip: 10.0.1.42/32
+  nebula_key: UHViQQ==
+  site: dc1
+wg-node:
+  name: wg_node
+  overlay: wireguard
+  ip: 10.0.1.99
+  site: dc2
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	topo, err := topology.Load(topology.Config{VarsDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Inject explicit groups as *jinja.List (as produced by Jinja template evaluation).
+	if raw, ok := topo.Nodes.Get("neb-cidr"); ok {
+		if om, ok := raw.(*jinja.OMap); ok {
+			om.Set("groups", &jinja.List{V: []any{"custom-a", "custom-b"}})
+		}
+	}
+
+	jobs, err := BuildSignJobs(topo, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 1 || jobs[0].Hostname != "neb-cidr" {
+		t.Fatalf("expected non-nebula overlay node to be skipped, got jobs=%+v", jobs)
+	}
+	if jobs[0].IPCIDR != "172.29.0.42/24" {
+		t.Fatalf("CIDR ip octet fallback mangled IPCIDR=%q want 172.29.0.42/24", jobs[0].IPCIDR)
+	}
+	if !slices.Equal(jobs[0].Groups, []string{"custom-a", "custom-b"}) {
+		t.Fatalf("jinja.List groups dropped: got=%v want [custom-a custom-b]", jobs[0].Groups)
+	}
+
+	// Sign must fail when topology.Load reports non-fatal t.Errors (e.g. corrupt YAML).
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "nebula-cert"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	badVars := t.TempDir()
+	caDir := t.TempDir()
+	for _, f := range []string{"ca.crt", "ca.key"} {
+		_ = os.WriteFile(filepath.Join(caDir, f), []byte("stub"), 0o600)
+	}
+	_ = os.WriteFile(filepath.Join(badVars, "defaults.yaml"), []byte(":\n  bad: [unclosed\n"), 0o644)
+	err = Sign(context.Background(), SignConfig{VarsDir: badVars, CaDir: caDir})
+	if err == nil || !strings.Contains(err.Error(), "load vars") {
+		t.Fatalf("Sign err=%v, want load vars error on topology.Errors", err)
 	}
 }

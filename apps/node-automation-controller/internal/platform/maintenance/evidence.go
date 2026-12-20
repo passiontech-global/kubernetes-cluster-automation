@@ -216,7 +216,16 @@ func AutopilotPlanEvidence(ctx context.Context, dyn dynamic.Interface) ([]string
 // dynamic client is unverifiable — the mutex never reads "cannot
 // verify" as "clear".
 func Medik8sRemediationEvidence(ctx context.Context, dyn dynamic.Interface) ([]string, error) {
-	return medik8sRemediationEvidence(ctx, dyn, time.Now())
+	return Medik8sRemediationEvidenceWithClock(ctx, dyn, time.Now())
+}
+
+// Medik8sRemediationEvidenceWithClock is Medik8sRemediationEvidence with an
+// explicit clock so callers (such as rebootorchestrator and Verdict.Scope)
+// can evaluate the 90m remediation age cap on their own clock without
+// letting a node's own cordon shadow an in-flight medik8s remediation CR.
+func Medik8sRemediationEvidenceWithClock(ctx context.Context, dyn dynamic.Interface,
+	now time.Time) ([]string, error) {
+	return medik8sRemediationEvidence(ctx, dyn, now)
 }
 
 // medik8sRemediationEvidence is Medik8sRemediationEvidence with the

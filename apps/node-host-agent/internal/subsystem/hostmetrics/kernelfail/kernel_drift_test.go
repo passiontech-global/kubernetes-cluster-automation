@@ -3,7 +3,7 @@ package kernelfail
 
 import (
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"io"
 	"math"

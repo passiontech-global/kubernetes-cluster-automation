@@ -19,8 +19,10 @@ package watchdogs
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
@@ -55,6 +57,8 @@ type observabilityPipelineCheck struct {
 	ringPeerSeen        state.FirstSeenLedger
 	ringEmitted         state.GaugeLedger[ringPeerKey]
 	ringHeals           state.CooldownSet
+	ringHTTPMu          sync.Mutex
+	ringFallbackClient  *http.Client
 	vmQueueSeen         state.FirstSeenLedger
 	vmQueueHeals        state.CooldownSet
 }

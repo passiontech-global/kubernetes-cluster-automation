@@ -589,6 +589,7 @@ func (w *wiring) descriptors() []Descriptor {
 					Client:      cs,
 					Identity:    w.podName,
 					LocalBinary: resolveLocalBinary(),
+					BuildEpoch:  hubsync.ParseBuildEpoch(buildEpoch),
 					Coord:       coord,
 				})
 				if !hubsync.Enabled(hsCfg.SSHKeyPath) {

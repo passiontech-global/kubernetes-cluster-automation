@@ -5,6 +5,8 @@ package agent
 
 import (
 	"context"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,9 +17,34 @@ import (
 	"time"
 )
 
-// notifySink is a unixgram listener pretending to be PID 1's notify
-// socket — messages are consumed into a channel the test drains.
-func notifySink(t *testing.T) (string, chan string) {
+type warnSignalHandler struct {
+	next slog.Handler
+	ch   chan struct{}
+}
+
+func (h *warnSignalHandler) Enabled(ctx context.Context, lvl slog.Level) bool {
+	return h.next.Enabled(ctx, lvl)
+}
+func (h *warnSignalHandler) Handle(ctx context.Context, r slog.Record) error {
+	if r.Level >= slog.LevelWarn {
+		select {
+		case h.ch <- struct{}{}:
+		default:
+		}
+	}
+	return h.next.Handle(ctx, r)
+}
+func (h *warnSignalHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &warnSignalHandler{next: h.next.WithAttrs(attrs), ch: h.ch}
+}
+func (h *warnSignalHandler) WithGroup(name string) slog.Handler {
+	return &warnSignalHandler{next: h.next.WithGroup(name), ch: h.ch}
+}
+
+// notifySinkClosable is a unixgram listener pretending to be PID 1's
+// notify socket — messages are consumed into a channel the test drains,
+// and closeSink closes the listener on demand.
+func notifySinkClosable(t *testing.T) (string, chan string, func()) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "notify.sock")
 	conn, err := net.ListenUnixgram("unixgram",
@@ -38,6 +65,11 @@ func notifySink(t *testing.T) (string, chan string) {
 			msgs <- string(buf[:n])
 		}
 	}()
+	return path, msgs, func() { _ = conn.Close() }
+}
+
+func notifySink(t *testing.T) (string, chan string) {
+	path, msgs, _ := notifySinkClosable(t)
 	return path, msgs
 }
 
@@ -209,7 +241,7 @@ func TestSdNotifyLoopDialFailure(t *testing.T) {
 // A send that fails (the notify socket vanished) warns and keeps
 // ticking — the watchdog feed is fail-open, ctx cancel still exits.
 func TestSdNotifyLoopSendFailureWarns(t *testing.T) {
-	path, msgs := notifySink(t)
+	path, msgs, closeSink := notifySinkClosable(t)
 	t.Setenv("NOTIFY_SOCKET", path)
 
 	a := New(Config{NodeName: "node-a"})
@@ -230,11 +262,26 @@ func TestSdNotifyLoopSendFailureWarns(t *testing.T) {
 	if got := waitMsg(t, msgs); got != "READY=1\n" {
 		t.Fatalf("first datagram=%q want READY=1", got)
 	}
+	warnCh := make(chan struct{}, 8)
+	prevLog := slog.Default()
+	slog.SetDefault(slog.New(&warnSignalHandler{
+		next: slog.NewTextHandler(io.Discard, nil),
+		ch:   warnCh,
+	}))
+	t.Cleanup(func() { slog.SetDefault(prevLog) })
+
+	closeSink()
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	// A few failed WATCHDOG ticks, then a clean exit on cancel.
-	time.Sleep(100 * time.Millisecond)
+	// Observe two failed WATCHDOG ticks via warning logs, then cancel cleanly.
+	for i := range 2 {
+		select {
+		case <-warnCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("did not observe failed WATCHDOG tick #%d", i+1)
+		}
+	}
 	cancel()
 	select {
 	case <-done:

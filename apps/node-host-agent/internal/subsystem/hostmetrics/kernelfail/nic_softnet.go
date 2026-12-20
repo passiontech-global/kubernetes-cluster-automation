@@ -2,10 +2,13 @@ package kernelfail
 
 import (
 	"context"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/promfile"
@@ -19,6 +22,7 @@ const (
 	defaultSoftnetSqueezeSurge  = 200
 	softnetClearFloor           = 10
 	ethtoolRingTelemetryTimeout = 2 * time.Second
+	ethtoolNegCacheTTL          = 10 * time.Minute
 )
 
 // readSoftnetStat parses /proc/net/softnet_stat (sum across per-CPU lines):
@@ -68,12 +72,47 @@ const (
 	nicRingSourceEthtool
 )
 
+type ethtoolProbeOutcome uint8
+
+const (
+	ethtoolOutcomeSkipped ethtoolProbeOutcome = iota
+	ethtoolOutcomeOK
+	ethtoolOutcomeMissing
+	ethtoolOutcomeUnsupported
+	ethtoolOutcomeTransientErr
+)
+
+func classifyEthtoolErr(out string, err error) ethtoolProbeOutcome {
+	if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+		return ethtoolOutcomeMissing
+	}
+	if errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOTSUP) {
+		return ethtoolOutcomeUnsupported
+	}
+	combined := strings.ToLower(out + " " + err.Error())
+	if strings.Contains(combined, "executable file not found") ||
+		strings.Contains(combined, "ethtool: not found") ||
+		strings.Contains(combined, "failed to execute ethtool: no such file") ||
+		strings.Contains(combined, "no such file or directory") {
+		return ethtoolOutcomeMissing
+	}
+	if strings.Contains(combined, "no stats available") ||
+		strings.Contains(combined, "operation not supported") ||
+		strings.Contains(combined, "not supported") {
+		return ethtoolOutcomeUnsupported
+	}
+	return ethtoolOutcomeTransientErr
+}
+
 // readNICRingDrops reads rx_missed_errors and rx_no_buffer_count via `ethtool -S <iface>`
 // with a fallback to sysfs statistics/rx_missed_errors when present.
-func readNICRingDrops(runHostCmd func(context.Context, ...string) (string, error), sysClassNetDir, iface string) (rxMissed, rxNoBuf uint64, src nicRingSource) {
+func readNICRingDrops(ctx context.Context, runHostCmd func(context.Context, ...string) (string, error), sysClassNetDir, iface string) (rxMissed, rxNoBuf uint64, src nicRingSource, outcome ethtoolProbeOutcome) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if runHostCmd != nil && iface != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), ethtoolRingTelemetryTimeout)
-		out, err := runHostCmd(ctx, "ethtool", "-S", iface)
+		ectx, cancel := context.WithTimeout(ctx, ethtoolRingTelemetryTimeout)
+		out, err := runHostCmd(ectx, "ethtool", "-S", iface)
 		cancel()
 		if err == nil {
 			var sawKey bool
@@ -96,17 +135,20 @@ func readNICRingDrops(runHostCmd func(context.Context, ...string) (string, error
 				}
 			}
 			if sawKey {
-				return rxMissed, rxNoBuf, nicRingSourceEthtool
+				return rxMissed, rxNoBuf, nicRingSourceEthtool, ethtoolOutcomeOK
 			}
+			outcome = ethtoolOutcomeUnsupported
+		} else {
+			outcome = classifyEthtoolErr(out, err)
 		}
 	}
 	if sysClassNetDir == "" {
 		sysClassNetDir = defaultSysClassNetDir
 	}
 	if v, ok := fsx.ReadUintFile(filepath.Join(sysClassNetDir, iface, "statistics", "rx_missed_errors")); ok {
-		return v, 0, nicRingSourceSysfs
+		return v, 0, nicRingSourceSysfs, outcome
 	}
-	return 0, 0, nicRingSourceNone
+	return 0, 0, nicRingSourceNone, outcome
 }
 
 func (r *Runner) writeNICTelemetryProm(

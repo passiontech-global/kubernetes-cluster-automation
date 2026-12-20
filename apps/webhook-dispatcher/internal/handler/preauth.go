@@ -69,12 +69,18 @@ func (w *cappedBodyWriter) Write(p []byte) (int, error) {
 
 func (h *Handler) acquirePreAuth(w http.ResponseWriter, r *http.Request,
 	delivery, eventMetric string) (func(), bool) {
-	release, reason, ok := h.preAuth.acquire(w, r, h.ipResolver)
+	release, _, ok := h.acquirePreAuthWithIP(w, r, delivery, eventMetric)
+	return release, ok
+}
+
+func (h *Handler) acquirePreAuthWithIP(w http.ResponseWriter, r *http.Request,
+	delivery, eventMetric string) (func(), string, bool) {
+	release, ip, reason, ok := h.preAuth.acquire(w, r, h.ipResolver)
 	if !ok {
 		h.refuseAdmission(w, r, delivery, eventMetric, reason)
-		return nil, false
+		return nil, "", false
 	}
-	return release, true
+	return release, ip, true
 }
 
 // isDraining reports whether Wait has initiated shutdown drain so
@@ -87,11 +93,12 @@ func (h *Handler) isDraining() bool {
 }
 
 const (
-	refusalDraining     = "draining"
-	refusalReqSem       = "req_sem"
-	refusalPreAuthSem   = "preauth_sem"
-	refusalPreAuthBytes = "preauth_bytes"
-	refusalPreAuthIP    = "preauth_ip"
+	refusalDraining       = "draining"
+	refusalReqSem         = "req_sem"
+	refusalPreAuthSem     = "preauth_sem"
+	refusalPreAuthBytes   = "preauth_bytes"
+	refusalPreAuthIP      = "preauth_ip"
+	refusalPreAuthIPBytes = "preauth_ip_bytes"
 )
 
 // refuseAdmission answers 503 for drain, reqSem, or pre-auth saturation.
@@ -103,6 +110,10 @@ func (h *Handler) refuseAdmission(w http.ResponseWriter, r *http.Request,
 	}
 	code := http.StatusServiceUnavailable
 	deliveriesTotal.WithLabelValues(eventMetric, status).Inc()
+	switch reason {
+	case refusalPreAuthSem, refusalPreAuthBytes, refusalPreAuthIP, refusalPreAuthIPBytes:
+		preAuthRefusalsTotal.WithLabelValues(reason).Inc()
+	}
 	logger().Warn("webhook rejected: admission refused",
 		"remote_addr", r.RemoteAddr,
 		"delivery", delivery, "event", eventMetric,
@@ -194,7 +205,7 @@ func (h *Handler) readAndVerifyHandled(w http.ResponseWriter, r *http.Request,
 	// before borrowing from bodyPool and streaming through SignatureTee
 	// so an unauthenticated flood cannot OOM the process, while keeping
 	// reqSem isolated.
-	releasePreAuthSlot, ok := h.acquirePreAuth(w, r, delivery, eventMetric)
+	releasePreAuthSlot, clientIP, ok := h.acquirePreAuthWithIP(w, r, delivery, eventMetric)
 	if !ok {
 		return payload{}, false
 	}
@@ -219,13 +230,20 @@ func (h *Handler) readAndVerifyHandled(w http.ResponseWriter, r *http.Request,
 	defer releaseBuf()
 
 	initCap := int64(cap(cw.buf))
-	if !h.preAuth.tryReserveBytes(initCap) {
+	budgetReason := refusalPreAuthBytes
+	if reason := h.preAuth.tryReserveBytesForIP(clientIP, initCap); reason != "" {
 		releasePreAuthSlot()
-		h.refuseAdmission(w, r, delivery, eventMetric, refusalPreAuthBytes)
+		h.refuseAdmission(w, r, delivery, eventMetric, reason)
 		return payload{}, false
 	}
 	cw.reserved = initCap
-	cw.reserve = h.preAuth.tryReserveBytes
+	cw.reserve = func(delta int64) bool {
+		if reason := h.preAuth.tryReserveBytesForIP(clientIP, delta); reason != "" {
+			budgetReason = reason
+			return false
+		}
+		return true
+	}
 	preAuthHeld := true
 	releasePreAuth := func() {
 		if !preAuthHeld {
@@ -233,7 +251,7 @@ func (h *Handler) readAndVerifyHandled(w http.ResponseWriter, r *http.Request,
 		}
 		preAuthHeld = false
 		if cw.reserved > 0 {
-			h.preAuth.releaseBytes(cw.reserved)
+			h.preAuth.releaseBytesForIP(clientIP, cw.reserved)
 			cw.reserved = 0
 		}
 		releasePreAuthSlot()
@@ -244,7 +262,7 @@ func (h *Handler) readAndVerifyHandled(w http.ResponseWriter, r *http.Request,
 		http.MaxBytesReader(w, r.Body, maxBodyBytes), &cw, sig)
 	if err != nil {
 		if errors.Is(err, errPreAuthBudget) {
-			h.refuseAdmission(w, r, delivery, eventMetric, refusalPreAuthBytes)
+			h.refuseAdmission(w, r, delivery, eventMetric, budgetReason)
 			return payload{}, false
 		}
 		h.failBodyRead(w, r, delivery, eventMetric, err)

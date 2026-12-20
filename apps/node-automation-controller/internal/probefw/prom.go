@@ -292,7 +292,7 @@ func (d *Deps) HasAPIServerMetrics(ctx context.Context) (bool, error) {
 	type probeRes struct {
 		has bool
 	}
-	v, qerr, _ := cache.sf.Do(endpoint, func() (any, error) {
+	ch := cache.sf.DoChan(endpoint, func() (any, error) {
 		nowInner := nowFn()
 		cache.mu.Lock()
 		if cache.set && cache.endpoint == endpoint && nowInner.Before(cache.expiresAt) {
@@ -329,14 +329,24 @@ func (d *Deps) HasAPIServerMetrics(ctx context.Context) (bool, error) {
 		cache.mu.Unlock()
 		return probeRes{has: has}, nil
 	})
-	if qerr != nil {
-		return false, qerr
+	var res singleflight.Result
+	if ctx != nil {
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case res = <-ch:
+		}
+	} else {
+		res = <-ch
 	}
-	res, ok := v.(probeRes)
+	if res.Err != nil {
+		return false, res.Err
+	}
+	pr, ok := res.Val.(probeRes)
 	if !ok {
 		return false, nil
 	}
-	return res.has, nil
+	return pr.has, nil
 }
 
 // ShouldRunAPIServerPromQL reports whether apiserver_* PromQL queries should

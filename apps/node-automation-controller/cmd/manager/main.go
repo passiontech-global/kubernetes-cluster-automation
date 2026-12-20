@@ -327,7 +327,7 @@ func run(sigCtx context.Context, args []string) error {
 	// inside 3h without the target converging defers further
 	// remediation until the window expires or the target reports
 	// healthy (RecordTargetHealthy from each module's recovery path).
-	shared.WireTargetBreaker(cs)
+	shared.WireTargetBreakerWithContext(workCtx, cs)
 
 	// Centralized Cluster Partition Guard (platform/heal): tracks
 	// worker NotReady and shared newly-asserted NodeCondition
@@ -340,7 +340,7 @@ func run(sigCtx context.Context, args []string) error {
 		Window:     envx.GetenvDuration("NODE_AUTOMATION_PARTITION_GUARD_WINDOW", heal.DefaultPartitionWindow),
 		MinNodes:   envx.GetenvInt("NODE_AUTOMATION_PARTITION_GUARD_MIN_NODES", heal.DefaultPartitionMinNodes),
 	})
-	shared.WirePartitionGuard(cs, leaderNS)
+	shared.WirePartitionGuardWithContext(workCtx, cs, leaderNS)
 
 	// Sibling Lease persistence for heal.Budget and heal.TargetBreaker:
 	// survives controller restarts and leader failovers without touching
@@ -397,6 +397,8 @@ func run(sigCtx context.Context, args []string) error {
 	defer func() {
 		dctx, dcancel := context.WithTimeout(context.Background(), httpx.DefaultShutdownBudget)
 		defer dcancel()
+		shared.ShutdownTargetBreaker(dctx)
+		shared.ShutdownPartitionGuard(dctx)
 		heal.ShutdownEscalation(dctx)
 	}()
 
@@ -465,6 +467,7 @@ func run(sigCtx context.Context, args []string) error {
 			cancel:        workCancel,
 			log:           ctrl.Log.WithName("lease-loss-watchdog"),
 			renewDeadline: renewDeadline,
+			retryPeriod:   retryPeriod,
 		}); err != nil {
 			log.Error(err, "unable to add lease loss watchdog")
 			return err

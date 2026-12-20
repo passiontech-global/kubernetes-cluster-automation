@@ -116,7 +116,7 @@ func TestIngressHealthGuardPresenceGatedNoOp(t *testing.T) {
 func TestIngressHealthGuardTLSBackendsDownscalerAndMemo(t *testing.T) {
 	base := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
 	validCrt, validKey := makeTestCertPEM(t, base.Add(-24*time.Hour), base.Add(60*24*time.Hour))
-	expiringCrt, expiringKey := makeTestCertPEM(t, base.Add(-24*time.Hour), base.Add(7*24*time.Hour))
+	expiringCrt, expiringKey := makeTestCertPEM(t, base.Add(-83*24*time.Hour), base.Add(7*24*time.Hour))
 
 	// 1. Healthy Ingress: valid TLS (>14d), healthy Service + Ready EndpointSlice.
 	ingOK := makeTestIngress("apps", "ok", "tls-ok", "svc-ok")

@@ -87,7 +87,10 @@ if [ "$OVERLAY" = nebula ]; then
     fi
   done
   for t in $(ip rule list pref 1490 | sed -n "s|.*to {{ interdc_marker_base }}\.0/24 .*lookup \([0-9]*\).*|\1|p"); do
-    [ "$t" = "$MARK" ] || ip rule del pref 1490 to {{ interdc_marker_base }}.0/24 lookup "$t" 2>/dev/null
+    case "$t" in
+      0|252|253|254|255|"$MARK") continue ;;
+    esac
+    ip rule del pref 1490 to {{ interdc_marker_base }}.0/24 lookup "$t" 2>/dev/null
   done
   case "$NODE_IP" in
     {{ interdc_marker_base }}.*)

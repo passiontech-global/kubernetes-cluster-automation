@@ -1585,6 +1585,9 @@ func TestNebulaUpScriptGuardsReservedTableFlush(t *testing.T) {
 	if !strings.Contains(up, `0|252|253|254|255|"$PUB"|"$MARK"`) {
 		t.Fatalf("nebula-up.sh missing reserved-table flush guard:\n%s", up)
 	}
+	if !strings.Contains(up, `0|252|253|254|255|"$MARK"`) {
+		t.Fatalf("nebula-up.sh missing pref 1490 reserved-table guard:\n%s", up)
+	}
 }
 
 func TestSameTCPRuleChecksTable(t *testing.T) {
@@ -2441,5 +2444,91 @@ func TestNebulaUpScriptAnchoredGrepPreventsLookup100Collision(t *testing.T) {
 		`printf '1500:\tfrom all to 10.0.1.10 lookup 10\n' | grep -Eq "to 10.0.1.10 lookup 10($| )"`)
 	if err := cmdMatch.Run(); err != nil {
 		t.Fatalf("anchored grep failed to match exact lookup 10: %v", err)
+	}
+}
+
+func TestNebulaImmediateRestartHeldDuringMaintenanceAndResumed(t *testing.T) {
+	vars, certs, hostRoot, dl := nebulaConvergeFixture(t)
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	clk := timex.NewCell(func() time.Time { return now })
+	held := true
+	coord := &nodecoord.Coord{
+		Now: clk.Now,
+		GetAnnos: func(context.Context) (map[string]string, error) {
+			if held {
+				return map[string]string{
+					nodecond.AnnoClusterMaintenanceUntil: now.Add(time.Hour).UTC().Format(time.RFC3339),
+				}, nil
+			}
+			return map[string]string{}, nil
+		},
+	}
+
+	sr1 := newScripted(map[string]string{
+		"/usr/local/bin/nebula -version": "Version: 1.11.2",
+		"is-active nebula@interdc":       "active",
+	}, nil)
+	r1, err := New(Config{
+		Base:     subframe.Base{Clock: clk, HostRoot: hostRoot},
+		NodeName: "node-b",
+		VarsDir:  vars, NebulaCertsDir: certs, Runner: sr1, DownloadDir: dl,
+		Coord: coord,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Initial change triggers needRestart (new config.yaml), but maintenance hold suppresses restart.
+	loadCyc(t, r1, vars, "node-b").groupNebula()
+	if len(sr1.CallsMatching("systemctl restart nebula@interdc.service")) != 0 {
+		t.Fatalf("nebula restarted despite maintenance hold: %v", sr1.Calls())
+	}
+	if len(sr1.CallsMatching("systemctl reload nebula@interdc.service")) != 0 {
+		t.Fatalf("nebula reloaded despite maintenance hold: %v", sr1.Calls())
+	}
+	if got := r1.state.ReadString("nebula-restart-pending-interdc"); got != "1" {
+		t.Fatalf("expected restart pending flag=1 while held, got %q", got)
+	}
+
+	// Once maintenance ends, next cycle executes the deferred restart even with no further file diffs.
+	held = false
+	now = now.Add(2 * time.Minute) // expire coord cache
+	sr2 := newScripted(map[string]string{
+		"/usr/local/bin/nebula -version": "Version: 1.11.2",
+		"is-active nebula@interdc":       "active",
+	}, nil)
+	r2, err := New(Config{
+		Base:     subframe.Base{Clock: clk, HostRoot: hostRoot},
+		NodeName: "node-b",
+		VarsDir:  vars, NebulaCertsDir: certs, Runner: sr2, DownloadDir: dl,
+		Coord: coord,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r2, vars, "node-b").groupNebula()
+	if len(sr2.CallsMatching("systemctl restart nebula@interdc.service")) != 1 {
+		t.Fatalf("expected deferred restart once maintenance cleared, got %v", sr2.Calls())
+	}
+}
+
+func TestNebulaRoutingNetlinkSessionErrorRecordsCycleError(t *testing.T) {
+	vars := writeVarsDir(t, "")
+	sr := newScripted(nil, nil)
+	r, err := New(Config{
+		NodeName: "node-b", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: sr,
+		NebulaNetlink: &NebulaNetlink{
+			WithSession: func(func(*NebulaNetlink) error) error {
+				return errors.New("setns failed")
+			},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := loadCyc(t, r, vars, "node-b")
+	c.nebulaRouting()
+	if c.errs == 0 {
+		t.Fatal("expected nebulaRouting to call noteErr when netlink session open fails")
 	}
 }

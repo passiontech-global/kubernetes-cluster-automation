@@ -10,7 +10,7 @@ contract); call sites — `envx.*`/`envx.*Knob` declarations,
 bespoke `{Name: ...}` knob rows and `os.Getenv`/`getenv`
 calls in non-test `*.go` files — reference the const. The tables
 below group knobs by the package(s) referencing them, listing the
-source location of every reference in that package (318 knobs
+source location of every reference in that package (319 knobs
 referenced across 19 packages). The
 `NODE_HOST_AGENT_ENABLE_*` tri-state gates live in their own table:
 they come from the `Descriptor` registry, not a `config_env.go`.
@@ -45,14 +45,14 @@ subsystem has no env gate.
 
 ### `cmd/agent`
 
-- `NODE_HOST_AGENT_HOST_ROOT` — `main.go:172`
+- `NODE_HOST_AGENT_HOST_ROOT` — `main.go:173`
 - `NODE_HOST_AGENT_HUBSYNC_LOCAL_BINARY` — `localbin.go:20`
-- `NODE_HOST_AGENT_PPROF_BIND_ADDRESS` — `main.go:328`
-- `NODE_HOST_AGENT_PROC_ROOT` — `main.go:241`
-- `NODE_HOST_AGENT_REBOOT_EXEC_ENABLED` — `wiring.go:623`
-- `NODE_HOST_AGENT_REQUEST_TIMEOUT` — `main.go:97`
-- `NODE_HOST_AGENT_SELF_FENCE_ENABLED` — `wiring.go:637`
-- `NODE_HOST_AGENT_STANDALONE` — `main.go:163`
+- `NODE_HOST_AGENT_PPROF_BIND_ADDRESS` — `main.go:329`
+- `NODE_HOST_AGENT_PROC_ROOT` — `main.go:242`
+- `NODE_HOST_AGENT_REBOOT_EXEC_ENABLED` — `wiring.go:624`
+- `NODE_HOST_AGENT_REQUEST_TIMEOUT` — `main.go:98`
+- `NODE_HOST_AGENT_SELF_FENCE_ENABLED` — `wiring.go:638`
+- `NODE_HOST_AGENT_STANDALONE` — `main.go:164`
 - `NODE_HOST_AGENT_TEXTFILE_INTERVAL` — `wiring.go:433`
 
 ### `internal/ops/nebulasign`
@@ -237,13 +237,14 @@ subsystem has no env gate.
 
 ### `internal/subsystem/hubsync`
 
-- `NODE_HOST_AGENT_CONVERGE_SSH_KEY` — `config_env.go:49`
-- `NODE_HOST_AGENT_HUBSYNC_CANARY_ENABLED` — `config_env.go:52`
-- `NODE_HOST_AGENT_HUBSYNC_CANARY_SOAK` — `config_env.go:55`
-- `NODE_HOST_AGENT_HUBSYNC_ROLLBACK_ENABLED` — `config_env.go:56`
-- `NODE_HOST_AGENT_HUBSYNC_SSH_ALLOW_INSECURE_HOST_KEY` — `config_env.go:51, hostkeys.go:203, ssh.go:107`
-- `NODE_HOST_AGENT_HUBSYNC_SSH_HOST_KEY_FINGERPRINT` — `config_env.go:50, hostkeys.go:202, ssh.go:106`
-- `NODE_HOST_AGENT_NEBULA_CERTS_DIR` — `config_env.go:48`
+- `NODE_HOST_AGENT_CONVERGE_SSH_KEY` — `config_env.go:52`
+- `NODE_HOST_AGENT_HUBSYNC_BUILD_EPOCH` — `config_env.go:62`
+- `NODE_HOST_AGENT_HUBSYNC_CANARY_ENABLED` — `config_env.go:55`
+- `NODE_HOST_AGENT_HUBSYNC_CANARY_SOAK` — `config_env.go:58`
+- `NODE_HOST_AGENT_HUBSYNC_ROLLBACK_ENABLED` — `config_env.go:59`
+- `NODE_HOST_AGENT_HUBSYNC_SSH_ALLOW_INSECURE_HOST_KEY` — `config_env.go:54, hostkeys.go:203, ssh.go:107`
+- `NODE_HOST_AGENT_HUBSYNC_SSH_HOST_KEY_FINGERPRINT` — `config_env.go:53, hostkeys.go:202, ssh.go:106`
+- `NODE_HOST_AGENT_NEBULA_CERTS_DIR` — `config_env.go:51`
 
 ### `internal/subsystem/janitor`
 

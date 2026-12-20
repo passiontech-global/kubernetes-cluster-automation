@@ -448,14 +448,18 @@ func (d *Deps) wireHoldAdvisoryLock(ctx context.Context, user, pass, appName str
 	defer lcancel()
 	res, err := conn.PgConn().Exec(lctx, fmt.Sprintf("SELECT pg_try_advisory_lock(%d)", d.Cfg.AdvisoryLockID)).ReadAll()
 	if err != nil {
-		_ = conn.Close(context.Background())
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), pgWireDialTimeout)
+		_ = conn.Close(closeCtx)
+		closeCancel()
 		if ctx.Err() != nil && !isWireQueryServerErr(err) {
 			return nil, false, true, ctx.Err()
 		}
 		return nil, false, true, err
 	}
 	if !pgResultBoolTrue(res) {
-		_ = conn.Close(context.Background())
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), pgWireDialTimeout)
+		_ = conn.Close(closeCtx)
+		closeCancel()
 		return nil, false, true, nil
 	}
 

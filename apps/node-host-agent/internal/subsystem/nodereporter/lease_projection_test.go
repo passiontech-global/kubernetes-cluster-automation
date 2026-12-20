@@ -194,3 +194,73 @@ func TestHealthLeaseProjectionFailSoftAndConflictRetry(t *testing.T) {
 		t.Fatalf("writes{ok} after conflict retry = %v, want 1", got)
 	}
 }
+
+func TestHealthLeaseSkipsVolatileWatchdogStaleAgeBetweenHeartbeats(t *testing.T) {
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "n1", UID: types.UID("node-uid-stale")},
+	}
+	e := fixture(t, node)
+	e.now = time.Unix(1_700_005_000, 0)
+	// Seed an old last-run so WatchdogStale=True with a growing "%ds" age message.
+	e.writeFile("last-run", "1700000000")
+	e.r.cfg.HealthLeaseEnabled = true
+	e.r.cfg.HeartbeatInterval = 2 * time.Minute
+
+	var leaseWrites atomic.Int32
+	for _, verb := range []string{"create", "update"} {
+		e.cs.PrependReactor(verb, "leases", func(k8stesting.Action) (bool, runtime.Object, error) {
+			leaseWrites.Add(1)
+			return false, nil, nil
+		})
+	}
+
+	e.cycle()
+	if got := leaseWrites.Load(); got != 1 {
+		t.Fatalf("initial WatchdogStale=True write count = %d, want 1", got)
+	}
+	// +30s and +60s: WatchdogStale age string changes (5030s, 5060s), but
+	// health state is unchanged and HeartbeatInterval (2m) has not elapsed.
+	e.now = e.now.Add(30 * time.Second)
+	e.cycle()
+	e.now = e.now.Add(30 * time.Second)
+	e.cycle()
+	if got := leaseWrites.Load(); got != 1 {
+		t.Fatalf("volatile WatchdogStale age forced extra Lease writes: got %d, want 1", got)
+	}
+	// +60s more (2m elapsed): heartbeat renewal writes.
+	e.now = e.now.Add(60 * time.Second)
+	e.cycle()
+	if got := leaseWrites.Load(); got != 2 {
+		t.Fatalf("expected heartbeat renewal write after HeartbeatInterval, got %d", got)
+	}
+}
+
+func TestSwitchSparseToFullEvictsOrphanedNodeHealthDigest(t *testing.T) {
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "n1"},
+	}
+	e := fixture(t, node)
+	e.r.cfg.ConditionMode = ConditionModeSparse
+	e.cycle()
+
+	// Verify NodeHealthDigest was materialized in sparse mode.
+	hasDigest := func() bool {
+		n := e.node(t)
+		for _, c := range n.Status.Conditions {
+			if c.Type == condNodeHealthDigest {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasDigest() {
+		t.Fatal("expected NodeHealthDigest condition in sparse mode")
+	}
+
+	// Switch sparse -> full: orphaned NodeHealthDigest must be evicted.
+	e.r.cfg.ConditionMode = ConditionModeFull
+	e.cycle()
+	if hasDigest() {
+		t.Fatal("orphaned NodeHealthDigest condition survived sparse -> full switch")
+	}
+}

@@ -4,12 +4,14 @@
 | --- | --- | --- |
 | `HOST` | `0.0.0.0` | HTTP bind host for the webhook/metrics server. |
 | `PORT` | `8080` | HTTP listen port for `/webhook/alertmanager`, `/webhook/flux`, `/webhook/selfheal`, `/healthz`, `/readyz`, and `/metrics` (when `METRICS_PORT` is empty). |
-| `METRICS_PORT` | _(empty)_ | Optional dedicated listen port on `HOST` for `/metrics`; when non-empty, `/metrics` is removed from `PORT`. |
-| `WEBHOOK_AUTH_TOKEN` | _(empty)_ | Optional shared secret for `/webhook/*` (`Authorization: Bearer <token>` or `X-Webhook-Signature-256: sha256=<hmac>`); logs a startup warning when unset. |
+| `METRICS_HOST` | _(empty)_ | Optional bind host for the dedicated `METRICS_PORT` `/metrics` listener (falls back to `HOST` when empty). |
+| `METRICS_PORT` | _(empty)_ | Optional dedicated listen port on `METRICS_HOST` (or `HOST`) for `/metrics`; when non-empty, `/metrics` is removed from `PORT`. |
+| `WEBHOOK_AUTH_TOKEN` | _(empty)_ | Shared secret for `/webhook/*` (`Authorization: Bearer <token>` or `X-Webhook-Signature-256: sha256=<hmac>`); emits a deprecation warning when unset unless `ALLOW_UNAUTHENTICATED_WEBHOOKS=true` (future releases will fail closed). |
 | `SELFHEAL_WEBHOOK_AUTH_TOKEN` | _(empty)_ | Optional dedicated shared secret for `/webhook/selfheal` (Bearer or `X-Webhook-Signature-256` HMAC); falls back to `WEBHOOK_AUTH_TOKEN` when unset. |
+| `ALLOW_UNAUTHENTICATED_WEBHOOKS` | `false` | Explicit opt-in allowing `/webhook/*` to accept unauthenticated requests when `WEBHOOK_AUTH_TOKEN` is unset (for local/dev only). |
 | `CLUSTER_NAME` | `nonprod` | Cluster label included in HolmesGPT prompts and Telegram RCA headers. |
-| `TELEGRAM_CHAT_ID` | `-1002344134363` | Target Telegram supergroup/chat ID. |
-| `TELEGRAM_THREAD_ID` | `109` | Optional Telegram forum topic (`message_thread_id`) when numeric. |
+| `TELEGRAM_CHAT_ID` | _(empty)_ | Target Telegram supergroup/chat ID; required for `/readyz` and message delivery. |
+| `TELEGRAM_THREAD_ID` | _(empty)_ | Optional Telegram forum topic (`message_thread_id`) when numeric; leave empty to disable topic routing. Non-numeric values warn and are omitted. |
 | `TELEGRAM_BOT_TOKEN` | _(empty)_ | Telegram Bot API token; required for `/readyz` and message delivery. |
 | `TELEGRAM_API_BASE` | `https://api.telegram.org` | Telegram Bot API base URL (overridable for tests/proxies). |
 | `HOLMES_URL` | `http://holmesgpt-holmes.holmesgpt.svc.cluster.local/api/chat` | HolmesGPT `/api/chat` endpoint URL; required for `/readyz`. |
@@ -26,4 +28,5 @@
 | `STORM_THRESHOLD` | `8` | Minimum non-deduped alerts within `STORM_WINDOW_SEC` required to activate storm-mode coalescing (minimum `1`). |
 | `STORM_MAX_BUFFER` | `50` | Maximum alerts buffered per storm-mode batch before forcing an immediate flush (minimum `1`). |
 | `STORM_FLUSH_WINDOW_SEC` | `180` | Maximum bounded flush window in seconds before an active storm buffer flushes automatically (minimum `1`). |
-| `HOLMES_RUNBOOK_PATH` | `/etc/holmes/runbook/runbook.md` | Default runbook Markdown path for `search-runbook` / `search_runbook`. |
+| `HOLMES_RUNBOOK_PATH` | `/etc/holmes/runbook/runbook.md` | Default runbook Markdown path for `search-runbook` / `search_runbook` and bounded offline Telegram fallback snippets when HolmesGPT is unavailable. |
+| `CLUSTER_STATE_URL` | _(empty)_ | Optional read-only HTTP(S) endpoint queried (`<=1.5s`, `<=4 KiB`, same-origin redirects only) before calling HolmesGPT to attach active maintenance-hold / partition-freeze context (`<cluster_state_context>`) to prompts; empty disables enrichment. |

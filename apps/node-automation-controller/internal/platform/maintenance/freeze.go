@@ -8,6 +8,7 @@ package maintenance
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -89,13 +90,21 @@ func EvaluateFreezeConfigMap(cm *corev1.ConfigMap, now time.Time) (FreezeState, 
 	}, nil
 }
 
+type freezeFlight struct {
+	done  chan struct{}
+	state FreezeState
+	err   error
+}
+
+var errFreezePanicked = errors.New("emergency freeze ConfigMap read panicked")
+
 // FreezeReader caches reads of node-automation-freeze for 30s and preserves
 // the last known state briefly on transient API errors. Zero value is ready.
 type FreezeReader struct {
 	Namespace string // empty -> DefaultFreezeNamespace
 
 	mu         sync.Mutex
-	flightMu   sync.Mutex
+	flight     *freezeFlight
 	at         time.Time
 	hasCached  bool
 	lastGoodAt time.Time
@@ -139,35 +148,68 @@ func (r *FreezeReader) read(ctx context.Context, cs kubernetes.Interface, namesp
 		now = time.Now()
 	}
 
-	if useCache {
+	var f *freezeFlight
+	for {
 		r.mu.Lock()
-		if st, err, ok := r.cachedLocked(now); ok {
-			r.mu.Unlock()
-			return st, err
+		if useCache {
+			if st, err, ok := r.cachedLocked(now); ok {
+				r.mu.Unlock()
+				return st, err
+			}
 		}
-		r.mu.Unlock()
-	}
-
-	// Serialize live ConfigMap GETs so concurrent Scope waiters share one read.
-	r.flightMu.Lock()
-	defer r.flightMu.Unlock()
-
-	if useCache {
-		r.mu.Lock()
-		if st, err, ok := r.cachedLocked(now); ok {
+		if err := ctx.Err(); err != nil {
 			r.mu.Unlock()
-			return st, err
+			return FreezeState{}, err
 		}
+		if r.flight != nil {
+			inFlight := r.flight
+			r.mu.Unlock()
+			select {
+			case <-inFlight.done:
+				if useCache {
+					return inFlight.state, inFlight.err
+				}
+				// ReadFresh: wait for the prior in-flight GET to finish, then
+				// loop to issue a live read so we never return a snapshot that
+				// started before ReadFresh was invoked.
+				continue
+			case <-ctx.Done():
+				return FreezeState{}, ctx.Err()
+			}
+		}
+		f = &freezeFlight{done: make(chan struct{})}
+		r.flight = f
 		r.mu.Unlock()
+		break
 	}
 
 	ns := r.ns(namespace)
-	gctx, cancel := context.WithTimeout(ctx, freezeGetTimeout)
+	// Detach from caller cancellation (like Verdict.Scope) while bounding the
+	// shared ConfigMap GET to freezeGetTimeout so a short-deadline caller
+	// cannot poison concurrent waiters with its own cancellation; waiters
+	// still exit promptly on their own ctx.Done() above.
+	gctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), freezeGetTimeout)
 	defer cancel()
-	cm, err := cs.CoreV1().ConfigMaps(ns).Get(gctx, FreezeConfigMapName, metav1.GetOptions{})
 
+	completed := false
+	defer func() {
+		if !completed {
+			r.mu.Lock()
+			r.flight = nil
+			f.err = errFreezePanicked
+			close(f.done)
+			r.mu.Unlock()
+		}
+	}()
+
+	cm, err := cs.CoreV1().ConfigMaps(ns).Get(gctx, FreezeConfigMapName, metav1.GetOptions{})
+	completed = true
+
+	var (
+		outState FreezeState
+		outErr   error
+	)
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	switch {
 	case err == nil:
 		st, parseErr := EvaluateFreezeConfigMap(cm, now)
@@ -180,23 +222,28 @@ func (r *FreezeReader) read(ctx context.Context, cs kubernetes.Interface, namesp
 		r.lastGoodAt = now
 		r.hasCached = true
 		r.lastErr = nil
-		return st, nil
+		outState, outErr = st, nil
 	case apierrors.IsNotFound(err):
 		r.state = FreezeState{}
 		r.at = now
 		r.lastGoodAt = now
 		r.hasCached = true
 		r.lastErr = nil
-		return FreezeState{}, nil
+		outState, outErr = FreezeState{}, nil
 	default:
 		r.at = now
 		r.lastErr = err
 		if r.hasCached && !now.Before(r.lastGoodAt) && now.Sub(r.lastGoodAt) < freezeErrorPreserveTTL {
-			st := r.activeAtLocked(now)
-			return st, err
+			outState, outErr = r.activeAtLocked(now), err
+		} else {
+			outState, outErr = FreezeState{}, err
 		}
-		return FreezeState{}, err
 	}
+	r.flight = nil
+	f.state, f.err = outState, outErr
+	close(f.done)
+	r.mu.Unlock()
+	return outState, outErr
 }
 
 func (r *FreezeReader) cachedLocked(now time.Time) (FreezeState, error, bool) {

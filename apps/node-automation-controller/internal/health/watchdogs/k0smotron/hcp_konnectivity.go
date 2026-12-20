@@ -17,10 +17,9 @@ package k0smotron
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -34,6 +33,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/poolx"
 )
 
 const (
@@ -195,24 +195,26 @@ func (c *HCPGuardianCheck) reconcileClusterKonnectivity(
 			})
 		}
 	}
-	var nextJob atomic.Int64
-	workers := min(konnProbeWorkers, len(jobs))
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for range workers {
-		go func() {
-			defer wg.Done()
-			for {
-				idx := int(nextJob.Add(1) - 1)
-				if idx >= len(jobs) {
-					return
-				}
-				j := jobs[idx]
-				probeErrs[j.si][j.pi] = c.runKonnProbe(ctx, tgt.clusterKey, j.pod, j.port, j.sampleNode, tgt.restCfg)
-			}
-		}()
+	jobResults := poolx.ForEachBounded(ctx, konnProbeWorkers, jobs, func(wctx context.Context, j konnProbeJob) (error, error) {
+		return c.runKonnProbe(wctx, tgt.clusterKey, j.pod, j.port, j.sampleNode, tgt.restCfg), nil
+	})
+	for idx, jr := range jobResults {
+		j := jobs[idx]
+		var pe *poolx.PanicError
+		if errors.As(jr.Err, &pe) {
+			log.Error(fmt.Errorf("konnectivity probe worker panic: %v", pe.Value),
+				"worker panic recovered",
+				"cluster", tgt.clusterKey, "pod", j.pod.Name, "sampleNode", j.sampleNode,
+				"stack", string(pe.Stack))
+			probeErrs[j.si][j.pi] = fmt.Errorf("konnectivity probe panicked: %v", pe.Value)
+			continue
+		}
+		if jr.Err != nil {
+			probeErrs[j.si][j.pi] = jr.Err
+			continue
+		}
+		probeErrs[j.si][j.pi] = jr.Value
 	}
-	wg.Wait()
 
 	results := make(map[string]map[types.UID]error, len(samples))
 	for si, sampleNode := range samples {

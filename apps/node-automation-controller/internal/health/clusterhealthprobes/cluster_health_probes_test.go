@@ -385,22 +385,23 @@ func TestRunShrunkRosterPrunesLastPass(t *testing.T) {
 // wait and leave serial=true, failing the test. verdict lets one
 // member carry a FAIL so the outcome accounting is asserted too.
 type parallelProbeCheck struct {
-	started *atomic.Int32
-	serial  bool
-	verdict func() probefw.Result
+	started    *atomic.Int32
+	allStarted chan struct{}
+	once       *sync.Once
+	serial     bool
+	verdict    func() probefw.Result
 }
 
 func (c *parallelProbeCheck) Run(ctx context.Context) probefw.Result {
 	if ctx.Err() != nil {
 		return probefw.Result{Pass: false, Why: "cancelled"}
 	}
-	now := c.started.Add(1)
-	deadline := time.Now().Add(3 * time.Second)
-	for now < defaultCheckParallelism && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-		now = c.started.Load()
+	if c.started.Add(1) >= defaultCheckParallelism {
+		c.once.Do(func() { close(c.allStarted) })
 	}
-	if now < defaultCheckParallelism {
+	select {
+	case <-c.allStarted:
+	case <-time.After(3 * time.Second):
 		c.serial = true // sweep is not running the pool concurrently
 	}
 	return c.verdict()
@@ -415,6 +416,8 @@ func (c *parallelProbeCheck) Run(ctx context.Context) probefw.Result {
 func TestRunBoundedParallelism(t *testing.T) {
 	p := testProber(fake.NewSimpleClientset())
 	started := &atomic.Int32{}
+	allStarted := make(chan struct{})
+	var once sync.Once
 	failing := defaultCheckParallelism - 1
 	checks := make([]checkEntry, defaultCheckParallelism)
 	names := make([]string, defaultCheckParallelism)
@@ -428,7 +431,7 @@ func TestRunBoundedParallelism(t *testing.T) {
 			}
 		}
 		checks[i] = checkEntry{name: name, check: &parallelProbeCheck{
-			started: started, verdict: verdict,
+			started: started, allStarted: allStarted, once: &once, verdict: verdict,
 		}}
 	}
 	p.checks = checks
@@ -523,15 +526,23 @@ func TestRunStreamingCommitBeforePoolDrains(t *testing.T) {
 		done <- p.run(t.Context())
 	}()
 
-	deadline := time.Now().Add(3 * time.Second)
 	committedEarly := false
-	for time.Now().Before(deadline) {
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	for !committedEarly {
 		if v, ok := probetest.HealthGauge(t, "stream-prefix-0", "OK"); ok && v == 1 {
 			committedEarly = true
 			break
 		}
-		time.Sleep(2 * time.Millisecond)
+		select {
+		case <-tick.C:
+		case <-timer.C:
+			goto donePoll
+		}
 	}
+donePoll:
 	close(releaseTail)
 	if err := <-done; err != nil {
 		t.Fatalf("run: %v", err)

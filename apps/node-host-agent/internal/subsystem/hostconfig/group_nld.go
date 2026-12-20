@@ -84,6 +84,8 @@ DNSStubListener=no
 	// shared with the host-internal-ports guard (host-internal-ports).
 	allow := c.guardAllowSources()
 	allowV4, allowV6 := splitAddrFamilies(allow)
+	allowV4 = collapseNFTPrefixes(allowV4)
+	allowV6 = collapseNFTPrefixes(allowV6)
 	var saddrRules strings.Builder
 	// Family-scoped accepts, each gated on :53 (roadmap 1.2): a
 	// blanket saddr accept here does not shield packets from the
@@ -366,6 +368,8 @@ func (c *cyc) convergeHostPortsGuard() {
 		return
 	}
 	allowV4, allowV6 := splitAddrFamilies(allow)
+	allowV4 = collapseNFTPrefixes(allowV4)
+	allowV6 = collapseNFTPrefixes(allowV6)
 	var saddr strings.Builder
 	// Family-scoped accepts — an inet table's ip6 packets never
 	// match `ip saddr`, and an empty set literal is invalid nft, so

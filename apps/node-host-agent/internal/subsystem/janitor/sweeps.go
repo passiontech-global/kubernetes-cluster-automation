@@ -280,6 +280,18 @@ func (j *Janitor) sweepIPMonitors() {
 				"suspect: ip monitor pid=%d parented by agent pid=%d — skipping",
 				pid, ppid))
 		case isLegacyProcCmdline(parent):
+			if skip, why := j.ipMonitorCgroupProtected(pid); skip {
+				j.state.AppendLog(fmt.Sprintf(
+					"suspect: ip monitor pid=%d (%s) — %s, skipping",
+					pid, cmdline, why))
+				continue
+			}
+			if skip, why := j.ipMonitorCgroupProtected(ppid); skip {
+				j.state.AppendLog(fmt.Sprintf(
+					"suspect: legacy parent pid=%d (%s) — %s, skipping",
+					ppid, parent, why))
+				continue
+			}
 			if !hasPStat || pcomm == "" || pstart == "" {
 				j.state.AppendLog(fmt.Sprintf(
 					"suspect: legacy parent pid=%d missing stat identity — skipping",

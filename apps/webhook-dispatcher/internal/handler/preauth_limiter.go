@@ -15,31 +15,42 @@ const (
 	// unauthenticated flood of valid-format bogus signatures cannot
 	// bypass reqSem and OOM the process, while keeping reqSem isolated
 	// for verified deliveries.
-	maxPreAuthRequests  = 256
-	maxPreAuthBytes     = 32 << 20 // 32 MiB
-	preAuthReadDeadline = 5 * time.Second
+	maxPreAuthRequests = 256
+	maxPreAuthBytes    = 32 << 20 // 32 MiB
+	// DefaultMaxPreAuthBytesPerIP caps buffered pre-auth body bytes
+	// per client IP so 2-4 unauthenticated 8 MiB requests cannot
+	// exhaust the global 32 MiB pre-auth budget.
+	DefaultMaxPreAuthBytesPerIP int64 = 16 << 20 // 16 MiB
+	preAuthReadDeadline               = 5 * time.Second
 )
 
 type preAuthLimiter struct {
-	sem      chan struct{}
-	bytes    atomic.Int64
-	maxBytes int64
-	ipMu     sync.Mutex
-	byIP     map[string]int
-	maxPerIP int
-	deadline time.Duration
+	sem           chan struct{}
+	bytes         atomic.Int64
+	maxBytes      int64
+	maxBytesPerIP int64
+	ipMu          sync.Mutex
+	byIP          map[string]int
+	bytesByIP     map[string]int64
+	maxPerIP      int
+	deadline      time.Duration
 }
 
-func newPreAuthLimiter(maxPerIP int) *preAuthLimiter {
+func newPreAuthLimiterWithBytes(maxPerIP int, maxBytesPerIP int64) *preAuthLimiter {
 	if maxPerIP <= 0 {
 		maxPerIP = DefaultMaxPreAuthPerIP
 	}
+	if maxBytesPerIP <= 0 {
+		maxBytesPerIP = DefaultMaxPreAuthBytesPerIP
+	}
 	return &preAuthLimiter{
-		sem:      make(chan struct{}, maxPreAuthRequests),
-		maxBytes: maxPreAuthBytes,
-		byIP:     make(map[string]int),
-		maxPerIP: maxPerIP,
-		deadline: preAuthReadDeadline,
+		sem:           make(chan struct{}, maxPreAuthRequests),
+		maxBytes:      maxPreAuthBytes,
+		maxBytesPerIP: maxBytesPerIP,
+		byIP:          make(map[string]int),
+		bytesByIP:     make(map[string]int64),
+		maxPerIP:      maxPerIP,
+		deadline:      preAuthReadDeadline,
 	}
 }
 
@@ -50,11 +61,18 @@ func (l *preAuthLimiter) effectiveMaxPerIP() int {
 	return DefaultMaxPreAuthPerIP
 }
 
-func (l *preAuthLimiter) acquire(w http.ResponseWriter, r *http.Request, resolver *ClientIPResolver) (func(), string, bool) {
+func (l *preAuthLimiter) effectiveMaxBytesPerIP() int64 {
+	if l.maxBytesPerIP > 0 {
+		return l.maxBytesPerIP
+	}
+	return DefaultMaxPreAuthBytesPerIP
+}
+
+func (l *preAuthLimiter) acquire(w http.ResponseWriter, r *http.Request, resolver *ClientIPResolver) (func(), string, string, bool) {
 	select {
 	case l.sem <- struct{}{}:
 	default:
-		return nil, refusalPreAuthSem, false
+		return nil, "", refusalPreAuthSem, false
 	}
 
 	ip := resolver.ClientIP(r)
@@ -67,7 +85,7 @@ func (l *preAuthLimiter) acquire(w http.ResponseWriter, r *http.Request, resolve
 	if cur >= limit {
 		l.ipMu.Unlock()
 		<-l.sem
-		return nil, refusalPreAuthIP, false
+		return nil, ip, refusalPreAuthIP, false
 	}
 	l.byIP[ip] = cur + 1
 	l.ipMu.Unlock()
@@ -89,13 +107,38 @@ func (l *preAuthLimiter) acquire(w http.ResponseWriter, r *http.Request, resolve
 		}
 		l.ipMu.Unlock()
 		<-l.sem
-	}, "", true
+	}, ip, "", true
 }
 
-func (l *preAuthLimiter) tryReserveBytes(n int64) bool {
+func (l *preAuthLimiter) tryReserveBytesForIP(ip string, n int64) string {
 	if n <= 0 {
-		return true
+		return ""
 	}
+	if ip != "" {
+		limit := l.effectiveMaxBytesPerIP()
+		l.ipMu.Lock()
+		if l.bytesByIP == nil {
+			l.bytesByIP = make(map[string]int64)
+		}
+		if l.bytesByIP[ip]+n > limit {
+			l.ipMu.Unlock()
+			return refusalPreAuthIPBytes
+		}
+		if !l.reserveGlobalBytes(n) {
+			l.ipMu.Unlock()
+			return refusalPreAuthBytes
+		}
+		l.bytesByIP[ip] += n
+		l.ipMu.Unlock()
+		return ""
+	}
+	if !l.reserveGlobalBytes(n) {
+		return refusalPreAuthBytes
+	}
+	return ""
+}
+
+func (l *preAuthLimiter) reserveGlobalBytes(n int64) bool {
 	for {
 		cur := l.bytes.Load()
 		if cur+n > l.maxBytes {
@@ -107,8 +150,18 @@ func (l *preAuthLimiter) tryReserveBytes(n int64) bool {
 	}
 }
 
-func (l *preAuthLimiter) releaseBytes(n int64) {
-	if n > 0 {
-		l.bytes.Add(-n)
+func (l *preAuthLimiter) releaseBytesForIP(ip string, n int64) {
+	if n <= 0 {
+		return
 	}
+	if ip != "" {
+		l.ipMu.Lock()
+		if cur := l.bytesByIP[ip]; cur <= n {
+			delete(l.bytesByIP, ip)
+		} else {
+			l.bytesByIP[ip] = cur - n
+		}
+		l.ipMu.Unlock()
+	}
+	l.bytes.Add(-n)
 }

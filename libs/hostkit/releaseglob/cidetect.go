@@ -6,7 +6,7 @@ package releaseglob
 import (
 	"bufio"
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"fmt"
 	"io"
 	"os"
@@ -191,8 +191,11 @@ func ResolveAffected(changed []string, g WorkspaceGraph) AffectedResult {
 			addAllKo()
 			addAllDocker()
 			addAllModules()
-		case p == ".dockerignore":
+		case p == ".dockerignore" || p == "scripts/docker-buildx-push.sh":
 			addAllDocker()
+		case strings.HasPrefix(p, ".github/actions/"):
+			addAllDocker()
+			addAllModules()
 		case strings.HasPrefix(p, ".github/workflows/"):
 			addAllModules()
 		case strings.HasPrefix(p, "apps/"):

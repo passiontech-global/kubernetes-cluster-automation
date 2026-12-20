@@ -79,7 +79,8 @@ func (c *atcClient) login(ctx context.Context, user, pass string) error {
 	if ts.Mode() == concourseauth.ModeBasic {
 		hc := c.hc
 		if hc == nil {
-			hc = http.DefaultClient
+			baseURL, _ := url.Parse(c.base)
+			hc = httpx.NewSameOriginClient(baseURL, cjATCTimeout, 16)
 		}
 		resp, err := hc.Do(probeReq) //nolint:bodyclose // closed via httpx.DrainAndClose
 		if err != nil {

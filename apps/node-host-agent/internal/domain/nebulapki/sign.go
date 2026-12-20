@@ -63,6 +63,9 @@ func Sign(ctx context.Context, cfg SignConfig) error {
 	if err != nil {
 		return fmt.Errorf("load vars: %w", err)
 	}
+	if len(t.Errors) > 0 {
+		return fmt.Errorf("load vars: %s", strings.Join(t.Errors, "; "))
+	}
 	jobs, err := BuildSignJobs(t, cfg.Node)
 	if err != nil {
 		return err
@@ -118,6 +121,10 @@ func BuildSignJobs(t *topology.Topology, only string) ([]SignJob, error) {
 	if base == "" || base == "None" {
 		base = "172.29.0"
 	}
+	overlayDefault := t.Vars.Str("interdc_overlay_default")
+	if overlayDefault == "" || overlayDefault == "None" {
+		overlayDefault = "nebula"
+	}
 	defUser := t.Vars.Str("interdc_ssh_default_user")
 	if defUser == "" {
 		defUser = "root"
@@ -140,10 +147,18 @@ func BuildSignJobs(t *topology.Topology, only string) ([]SignJob, error) {
 		if om == nil {
 			continue
 		}
+		overlay := om.Str("overlay")
+		if overlay == "" || overlay == "None" {
+			overlay = overlayDefault
+		}
+		if overlay != "nebula" {
+			continue
+		}
 		ip := om.Str("ip")
 		octet := om.Str("marker_octet")
-		if octet == "" {
-			octet = topology.LastOctet(ip)
+		if octet == "" && ip != "" {
+			ipHost, _, _ := strings.Cut(ip, "/")
+			octet = topology.LastOctet(ipHost)
 		}
 		var missingFields []string
 		if ip == "" {
@@ -196,8 +211,15 @@ func BuildSignJobs(t *topology.Topology, only string) ([]SignJob, error) {
 			return nil, fmt.Errorf("node %s: cert name %q must not "+
 				"contain path separators or \"..\"", k, name)
 		}
-		rawGroups, _ := om.Get("groups")
-		groupList, hasExplicitGroups := rawGroups.([]any)
+		rawGroups, hasGroupsKey := om.Get("groups")
+		var groupList []any
+		hasExplicitGroups := false
+		if hasGroupsKey && rawGroups != nil {
+			if _, isUndef := rawGroups.(jinja.Undefined); !isUndef {
+				groupList = om.Slice("groups")
+				hasExplicitGroups = true
+			}
+		}
 		groups := deriveGroups(hasExplicitGroups, groupList, om.Bool("hub"), om.Str("site"), len(subs) > 1)
 		jobs = append(jobs, SignJob{
 			Hostname:  k,

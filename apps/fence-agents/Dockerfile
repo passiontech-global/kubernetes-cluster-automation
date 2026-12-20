@@ -28,7 +28,8 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     mkdir -p /out/usr/sbin && \
     ln -s /fence-agents /out/usr/sbin/fence_contabo && \
     ln -s /fence-agents /out/usr/sbin/fence_datahub && \
-    ln -s /fence-agents /out/usr/sbin/fence_virtualizor
+    ln -s /fence-agents /out/usr/sbin/fence_virtualizor && \
+    ln -s /fence-agents /out/usr/sbin/fence_redfish
 
 FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 COPY --from=build /out/fence-agents /fence-agents

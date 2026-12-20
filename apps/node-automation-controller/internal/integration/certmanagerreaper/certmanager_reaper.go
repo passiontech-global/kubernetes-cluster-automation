@@ -84,8 +84,9 @@ type certReset struct {
 }
 
 type certManagerReaper struct {
-	cs  kubernetes.Interface
-	dyn dynamic.Interface
+	cs     kubernetes.Interface
+	dyn    dynamic.Interface
+	census *kube.SharedCensus
 	// queue is the module's ops name — stamped from Deps.Name (the
 	// registry row) so the periodic's name and every IncError label
 	// come from one place.
@@ -158,6 +159,7 @@ func Setup(d shared.Deps) error {
 		r := &certManagerReaper{
 			cs:                  cs,
 			dyn:                 dyn,
+			census:              d.Census,
 			verdict:             d.Maintenance,
 			queue:               d.Name,
 			resets:              map[string]*certReset{},

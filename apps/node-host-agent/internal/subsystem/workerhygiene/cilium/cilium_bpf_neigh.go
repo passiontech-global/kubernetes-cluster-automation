@@ -275,11 +275,15 @@ func ParseCiliumBPFNeighList(out string) ([]BPFNeighEntry, bool) {
 			ipStr = ipStr[:zoneIdx]
 		}
 		addr, err := netip.ParseAddr(ipStr)
-		if err != nil || !addr.IsValid() || addr.IsLoopback() || addr.IsUnspecified() {
+		if err != nil || !addr.IsValid() {
 			continue
 		}
 		addr = addr.Unmap()
 		sawStructure = true
+		if addr.IsLoopback() || addr.IsUnspecified() ||
+			addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
+			continue
+		}
 
 		mac, merr := net.ParseMAC(fields[1])
 		if merr != nil || isZeroMAC(mac) {
@@ -296,12 +300,13 @@ func ParseCiliumBPFNeighList(out string) ([]BPFNeighEntry, bool) {
 // KernelReachableMACs extracts authoritative NUD_REACHABLE neighbor MACs from
 // netlink.Neigh entries, strictly ignoring nil/unknown interface maps, `lo`,
 // invalid link indexes, self entries, non-NUD_REACHABLE entries, loopback/
-// unspecified IPs, and zero MACs.
+// unspecified/link-local IPs, multi-NIC conflicting MACs, and zero MACs.
 func KernelReachableMACs(neighs []netlink.Neigh, ifaceByIdx map[int]string) map[netip.Addr]string {
 	out := make(map[netip.Addr]string)
 	if ifaceByIdx == nil {
 		return out
 	}
+	ambiguous := make(map[netip.Addr]bool)
 	for i := range neighs {
 		n := &neighs[i]
 		if n.LinkIndex <= 0 {
@@ -318,14 +323,27 @@ func KernelReachableMACs(neighs []netlink.Neigh, ifaceByIdx map[int]string) map[
 			continue
 		}
 		addr, ok := netip.AddrFromSlice(n.IP)
-		if !ok || !addr.IsValid() || addr.IsLoopback() || addr.IsUnspecified() {
+		if !ok || !addr.IsValid() {
 			continue
 		}
 		addr = addr.Unmap()
+		if addr.IsLoopback() || addr.IsUnspecified() ||
+			addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
+			continue
+		}
 		if len(n.HardwareAddr) == 0 || isZeroMAC(n.HardwareAddr) {
 			continue
 		}
-		out[addr] = strings.ToLower(n.HardwareAddr.String())
+		mac := strings.ToLower(n.HardwareAddr.String())
+		if ambiguous[addr] {
+			continue
+		}
+		if prev, exists := out[addr]; exists && prev != mac {
+			delete(out, addr)
+			ambiguous[addr] = true
+			continue
+		}
+		out[addr] = mac
 	}
 	return out
 }
@@ -336,6 +354,9 @@ func DiffBPFNeighAgainstKernel(bpfEntries []BPFNeighEntry, kernelMACs map[netip.
 	var out []BPFNeighMismatch
 	seen := make(map[netip.Addr]bool)
 	for _, entry := range bpfEntries {
+		if entry.IP.IsLinkLocalUnicast() || entry.IP.IsLinkLocalMulticast() {
+			continue
+		}
 		if seen[entry.IP] {
 			continue
 		}

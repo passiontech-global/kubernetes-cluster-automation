@@ -1,6 +1,7 @@
 package probefw
 
 import (
+	"context"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -229,4 +230,45 @@ func TestSnapshotNewCensusesAndInvalidations(t *testing.T) {
 		t.Fatalf("expected invalidation re-lists = 2, got hpa=%d cr=%d ev=%d",
 			hpaLists.Load(), crLists.Load(), evLists.Load())
 	}
+}
+
+func TestWaitSweepSnapshotFlightsJoinsAndRespectsBoundedWaitCtx(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	cs := fake.NewSimpleClientset()
+	cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		close(entered)
+		<-release
+		return false, nil, nil
+	})
+	d := NewDeps("test", cs, nil, nil, Config{})
+	sweepCtx, cancelSweep := context.WithCancel(t.Context())
+	sctx := WithSweepSnapshot(sweepCtx, d)
+
+	// Trigger a memo flight whose caller exits early on its own ctx cancellation.
+	callerCtx, cancelCaller := context.WithCancel(sctx)
+	callerDone := make(chan struct{})
+	go func() {
+		defer close(callerDone)
+		_, _ = d.AllPods(callerCtx)
+	}()
+	<-entered
+	cancelCaller()
+	<-callerDone
+	cancelSweep()
+
+	// Bounded waitCtx must return promptly when the flight ignores cancellation.
+	boundedCtx, cancelBounded := context.WithTimeout(context.WithoutCancel(sctx), 40*time.Millisecond)
+	defer cancelBounded()
+	start := time.Now()
+	WaitSweepSnapshotFlights(boundedCtx)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("bounded WaitSweepSnapshotFlights blocked for %v, want ~40ms", elapsed)
+	}
+
+	// Once the flight unblocks, WaitSweepSnapshotFlights joins cleanly.
+	close(release)
+	joinCtx, cancelJoin := context.WithTimeout(context.WithoutCancel(sctx), 2*time.Second)
+	defer cancelJoin()
+	WaitSweepSnapshotFlights(joinCtx)
 }

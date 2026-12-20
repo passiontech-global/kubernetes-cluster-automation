@@ -55,7 +55,7 @@ func (j *failedJobsJanitor) sweepFailedJobs(ctx context.Context) error {
 	var succeededCronOwned []failedJobTarget
 	now := j.now.Now()
 	err := kube.ListEach(ctx,
-		metav1.ListOptions{Limit: kube.DefaultListPageSize},
+		metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
 		kube.Jobs(j.cs, metav1.NamespaceAll),
 		func(page []batchv1.Job) error {
 			for i := range page {

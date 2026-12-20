@@ -273,16 +273,7 @@ func TestBGPSelectorZeroMatchDeprecatedAndSuddenDrop(t *testing.T) {
 		t.Fatalf("expected >=2 BGPSelectorSuddenMatchDrop Warning Events, got %d", dropEvents)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		n := len(escalations)
-		mu.Unlock()
-		if n >= 3 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	d.Policy.ShutdownEscalation(context.Background())
 	mu.Lock()
 	hasCriticalDrop := false
 	for _, ev := range escalations {

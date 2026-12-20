@@ -365,6 +365,25 @@ func (c *SharedCensus) MarkPodDeleted(uids ...types.UID) {
 	c.pods.markDeleted(uids...)
 }
 
+// WarmServices returns the cached Service slice ONLY if c is non-nil and
+// already holds a non-expired warm entry. Returns (nil, false) when cold or
+// nil so filtered callers can fall back to server-side selectors without
+// triggering an unfiltered cluster-wide LIST.
+func (c *SharedCensus) WarmServices() ([]corev1.Service, bool) {
+	if c == nil {
+		return nil, false
+	}
+	c.services.mu.Lock()
+	defer c.services.mu.Unlock()
+	if c.services.items == nil {
+		return nil, false
+	}
+	if age := c.now().Sub(c.services.fetchedAt); age < 0 || age >= c.ttl() {
+		return nil, false
+	}
+	return c.services.items, true
+}
+
 // Services returns a cached read-only cluster-wide Service slice (ResourceVersion="0").
 // Callers must NOT mutate the returned slice or its Service elements in place.
 func (c *SharedCensus) Services(ctx context.Context, cs kubernetes.Interface) ([]corev1.Service, error) {
@@ -378,6 +397,38 @@ func (c *SharedCensus) Services(ctx context.Context, cs kubernetes.Interface) ([
 		return fetch(ctx)
 	}
 	return c.services.getWithShutdown(ctx, c.shutdownContext(), c.ttl(), c.now, fetch)
+}
+
+// ListServicesOrCensus visits cluster-wide Services from census when appropriate:
+//   - For unfiltered requests (empty FieldSelector and LabelSelector), non-nil
+//     census is populated via census.Services if cold and reused while warm.
+//   - For filtered requests (non-empty FieldSelector or LabelSelector), census
+//     is reused ONLY when it already holds a warm entry; when cold (or nil),
+//     it streams pages via ListEach(ctx, opts, Services(cs, metav1.NamespaceAll),
+//     visit) so the server-side selector is honored without paying an
+//     unfiltered cluster-wide LIST.
+//
+// Callers passing FieldSelector/LabelSelector in opts must still apply
+// equivalent filtering inside visit because warm SharedCensus caches
+// unfiltered Services.
+func ListServicesOrCensus(ctx context.Context, census *SharedCensus, cs kubernetes.Interface,
+	opts metav1.ListOptions, visit func([]corev1.Service) error) error {
+	if census != nil {
+		if opts.FieldSelector == "" && opts.LabelSelector == "" {
+			items, err := census.Services(ctx, cs)
+			if err != nil {
+				return err
+			}
+			return visit(items)
+		}
+		if items, warm := census.WarmServices(); warm {
+			return visit(items)
+		}
+	}
+	if opts.Limit <= 0 {
+		opts.Limit = DefaultListPageSize
+	}
+	return ListEach(ctx, opts, Services(cs, metav1.NamespaceAll), visit)
 }
 
 // EndpointSlices returns a cached read-only cluster-wide EndpointSlice slice

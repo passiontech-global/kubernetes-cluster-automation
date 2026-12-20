@@ -130,6 +130,7 @@ var defaultCheckShedTiers = map[string]ShedTier{
 	"apiserver-event-churn-guard":        Tier2Posture,
 	"kyverno-updaterequest-guard":        Tier2Posture,
 	"volsync-dr-rpo-guard":               Tier2Posture,
+	"scheduler-fragmentation-guard":      Tier2Posture,
 }
 
 // DefaultCheckShedTiers returns a read-only copy of the default check-name ->

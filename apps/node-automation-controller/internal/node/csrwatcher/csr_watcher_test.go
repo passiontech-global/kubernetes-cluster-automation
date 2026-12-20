@@ -186,20 +186,82 @@ func TestCSRWatcherApprovesValid(t *testing.T) {
 	}
 }
 
-// A CSR with zero SANs is also acceptable — ⊆ holds vacuously (the
-// kubelet's real CSRs always carry SANs, but nothing in the binding
-// requires them).
-func TestCSRWatcherApprovesSANlessCSR(t *testing.T) {
+// A SAN-less CSR is rejected (fail-closed hardening: kubelet-serving certs
+// must carry at least one DNS or IP SAN matching the node's addresses).
+func TestCSRWatcherRejectsSANlessCSR(t *testing.T) {
 	old := servingCSR(t, "csr-1", "n1", time.Hour, nil, nil)
 	cs := fake.NewSimpleClientset(old,
-		testutil.Node("n1", corev1.ConditionTrue, nil))
+		addressedNode("n1", corev1.NodeAddress{Type: corev1.NodeHostName, Address: "n1"}))
 	w := newCSRWatcher(cs, true)
 	if err := w.run(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if ok, _ := csrApproved(t, cs, "csr-1"); !ok {
-		t.Fatal("SAN-less kubelet-serving CSR not approved")
+	if ok, _ := csrApproved(t, cs, "csr-1"); ok {
+		t.Fatal("SAN-less kubelet-serving CSR must be rejected")
 	}
+}
+
+func TestCSRWatcherHardeningRequestCapAndExpirationBounds(t *testing.T) {
+	node := func() *corev1.Node {
+		return addressedNode("n1",
+			corev1.NodeAddress{Type: corev1.NodeInternalIP, Address: "10.0.0.1"},
+			corev1.NodeAddress{Type: corev1.NodeHostName, Address: "n1"})
+	}
+
+	t.Run("oversized spec.request rejected before pem.Decode", func(t *testing.T) {
+		c := servingCSR(t, "csr-huge", "n1", time.Hour, []string{"n1"}, nil)
+		c.Spec.Request = make([]byte, csrMaxRequestBytes+1)
+		cs := fake.NewSimpleClientset(c, node())
+		w := newCSRWatcher(cs, true)
+		if err := w.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if ok, _ := csrApproved(t, cs, "csr-huge"); ok {
+			t.Fatal("oversized CSR request must be rejected")
+		}
+	})
+
+	t.Run("expirationSeconds below minimum rejected", func(t *testing.T) {
+		c := servingCSR(t, "csr-short-exp", "n1", time.Hour, []string{"n1"}, nil)
+		exp := int32(csrMinExpirationSeconds - 1)
+		c.Spec.ExpirationSeconds = &exp
+		cs := fake.NewSimpleClientset(c, node())
+		w := newCSRWatcher(cs, true)
+		if err := w.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if ok, _ := csrApproved(t, cs, "csr-short-exp"); ok {
+			t.Fatal("CSR with expirationSeconds < min must be rejected")
+		}
+	})
+
+	t.Run("expirationSeconds above maximum rejected", func(t *testing.T) {
+		c := servingCSR(t, "csr-long-exp", "n1", time.Hour, []string{"n1"}, nil)
+		exp := int32(csrMaxExpirationSeconds + 1)
+		c.Spec.ExpirationSeconds = &exp
+		cs := fake.NewSimpleClientset(c, node())
+		w := newCSRWatcher(cs, true)
+		if err := w.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if ok, _ := csrApproved(t, cs, "csr-long-exp"); ok {
+			t.Fatal("CSR with expirationSeconds > max must be rejected")
+		}
+	})
+
+	t.Run("valid expirationSeconds approved", func(t *testing.T) {
+		c := servingCSR(t, "csr-valid-exp", "n1", time.Hour, []string{"n1"}, []string{"10.0.0.1"})
+		exp := int32(86400)
+		c.Spec.ExpirationSeconds = &exp
+		cs := fake.NewSimpleClientset(c, node())
+		w := newCSRWatcher(cs, true)
+		if err := w.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if ok, _ := csrApproved(t, cs, "csr-valid-exp"); !ok {
+			t.Fatal("valid CSR with bounded expirationSeconds was not approved")
+		}
+	})
 }
 
 // Every kubelet-serving validation wall rejects — and every rejection
@@ -408,8 +470,8 @@ func TestCSRWatcherApprovalCap(t *testing.T) {
 	for i := 0; i < csrMaxApprovalsRun+2; i++ {
 		name := fmt.Sprintf("n%02d", i)
 		objs = append(objs,
-			servingCSR(t, "csr-"+name, name, time.Hour, nil, nil),
-			testutil.Node(name, corev1.ConditionTrue, nil))
+			servingCSR(t, "csr-"+name, name, time.Hour, []string{name}, nil),
+			addressedNode(name, corev1.NodeAddress{Type: corev1.NodeHostName, Address: name}))
 	}
 	cs := fake.NewSimpleClientset(objs...)
 	w := newCSRWatcher(cs, true)
@@ -519,10 +581,10 @@ func TestCSRWatcherListError(t *testing.T) {
 // and the sibling CSR is still approved.
 func TestCSRWatcherApprovalErrorContinues(t *testing.T) {
 	cs := fake.NewSimpleClientset(
-		servingCSR(t, "csr-bad", "n1", time.Hour, nil, nil),
-		servingCSR(t, "csr-good", "n2", time.Hour, nil, nil),
-		testutil.Node("n1", corev1.ConditionTrue, nil),
-		testutil.Node("n2", corev1.ConditionTrue, nil))
+		servingCSR(t, "csr-bad", "n1", time.Hour, []string{"n1"}, nil),
+		servingCSR(t, "csr-good", "n2", time.Hour, []string{"n2"}, nil),
+		addressedNode("n1", corev1.NodeAddress{Type: corev1.NodeHostName, Address: "n1"}),
+		addressedNode("n2", corev1.NodeAddress{Type: corev1.NodeHostName, Address: "n2"}))
 	cs.PrependReactor("update", "certificatesigningrequests",
 		func(a clienttesting.Action) (bool, runtime.Object, error) {
 			ua, ok := a.(clienttesting.UpdateAction)
@@ -559,8 +621,8 @@ func TestCSRWatcherDryRunAndSelfHealDisabled(t *testing.T) {
 		t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
 
 		cs := fake.NewSimpleClientset(
-			servingCSR(t, "csr-1", "n1", time.Hour, nil, nil),
-			testutil.Node("n1", corev1.ConditionTrue, nil),
+			servingCSR(t, "csr-1", "n1", time.Hour, []string{"n1"}, nil),
+			addressedNode("n1", corev1.NodeAddress{Type: corev1.NodeHostName, Address: "n1"}),
 		)
 		var approvals atomic.Int32
 		cs.PrependReactor("update", "certificatesigningrequests", func(a clienttesting.Action) (bool, runtime.Object, error) {
@@ -582,11 +644,11 @@ func TestCSRWatcherDryRunAndSelfHealDisabled(t *testing.T) {
 	})
 
 	t.Run("passiontech.dev/self-heal disabled on CSR suppresses UpdateApproval", func(t *testing.T) {
-		c := servingCSR(t, "csr-disabled", "n1", time.Hour, nil, nil)
+		c := servingCSR(t, "csr-disabled", "n1", time.Hour, []string{"n1"}, nil)
 		c.Annotations = map[string]string{kube.AnnoSelfHeal: "disabled"}
 		cs := fake.NewSimpleClientset(
 			c,
-			testutil.Node("n1", corev1.ConditionTrue, nil),
+			addressedNode("n1", corev1.NodeAddress{Type: corev1.NodeHostName, Address: "n1"}),
 		)
 		var approvals atomic.Int32
 		cs.PrependReactor("update", "certificatesigningrequests", func(a clienttesting.Action) (bool, runtime.Object, error) {

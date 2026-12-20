@@ -23,9 +23,12 @@ var (
 		netip.MustParsePrefix("100.64.0.0/10"),      // RFC 6598 Shared Address Space / CGNAT
 		netip.MustParsePrefix("192.0.0.0/24"),       // RFC 6890 IETF protocol assignments
 		netip.MustParsePrefix("198.18.0.0/15"),      // RFC 2544 benchmarking
+		netip.MustParsePrefix("240.0.0.0/4"),        // RFC 1112 reserved / Class E
 		netip.MustParsePrefix("255.255.255.255/32"), // Limited broadcast
 	}
 	ipv4CompatPrefix     = netip.MustParsePrefix("::/96")          // Deprecated IPv4-compatible IPv6
+	ipv6To4Prefix        = netip.MustParsePrefix("2002::/16")      // RFC 3056 6to4 (IPv4 in bytes 2..5)
+	teredoPrefix         = netip.MustParsePrefix("2001:0000::/32") // RFC 4380 Teredo (inverted IPv4 in bytes 12..15)
 	nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")   // RFC 6052 well-known NAT64
 	nat64LocalPrefix     = netip.MustParsePrefix("64:ff9b:1::/48") // RFC 8215 local-use NAT64
 )
@@ -65,6 +68,14 @@ func IsPrivateOrLinkLocalIP(addr netip.Addr) bool {
 		b := addr.As16()
 		return IsPrivateOrLinkLocalIP(netip.AddrFrom4([4]byte(b[12:16])))
 	}
+	if ipv6To4Prefix.Contains(addr) {
+		b := addr.As16()
+		return IsPrivateOrLinkLocalIP(netip.AddrFrom4([4]byte(b[2:6])))
+	}
+	if teredoPrefix.Contains(addr) {
+		b := addr.As16()
+		return IsPrivateOrLinkLocalIP(netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]}))
+	}
 	return false
 }
 
@@ -83,6 +94,9 @@ type URLOpt = URLOption
 
 // WithRejectPrivateIPs rejects literal private, loopback, link-local,
 // unspecified, multicast IPs and localhost hostnames to guard against SSRF.
+// URL validation alone cannot catch DNS rebinding or alternate numeric IPv4
+// encodings (e.g. 0x7f000001, 2130706433, 127.1); always pair it with
+// NewSSRFSafeDialContext on the outbound http.Client transport.
 func WithRejectPrivateIPs() URLOption {
 	return func(c *urlValidateConfig) { c.rejectPrivateIPs = true }
 }

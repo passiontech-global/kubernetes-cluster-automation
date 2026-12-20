@@ -5,9 +5,11 @@ package nethealth
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"path/filepath"
 	"syscall"
 	"time"
@@ -25,6 +27,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
@@ -269,6 +272,13 @@ type Config struct {
 	// writeSysfsFn writes sysfs control files (rps_cpus, rps_flow_cnt)
 	// via hostexec.SysctlWriter (/proc/1/root + nsenter fallback).
 	writeSysfsFn func(ctx context.Context, path, value string) error
+	// inNetNSFn runs fn inside pid's network namespace (default
+	// netlinkx.InNetNS). Used by dial/HTTP probes when running
+	// containerized (HostRoot != "" && HostRoot != "/").
+	inNetNSFn func(pid int, fn func() error) error
+	// lbHealthCheckProbeFn probes http://127.0.0.1:<port>/healthz (1s timeout,
+	// routed through host PID-1 netns when containerized) for Wave 19 (#10).
+	lbHealthCheckProbeFn func(ctx context.Context, port int32, timeout time.Duration) (int, error)
 }
 
 func (c *Config) applyDefaults() {
@@ -354,6 +364,11 @@ func (c *Config) applyDefaults() {
 				argv[0], argv[1:]...)
 		}
 	}
+	if c.inNetNSFn == nil {
+		c.inNetNSFn = netlinkx.InNetNS
+	}
+	useHostNetNS := c.HostRoot != "" && c.HostRoot != "/"
+	inNetNS := c.inNetNSFn
 	if c.dnsProbe == nil {
 		c.dnsProbe = func(ctx context.Context, nameserver, name string) (string, error) {
 			dctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -367,7 +382,7 @@ func (c *Config) applyDefaults() {
 				// misread a healthy resolver as dead.
 				Dial: func(dctx context.Context, network, _ string) (net.Conn, error) {
 					d := net.Dialer{Timeout: 2 * time.Second}
-					return d.DialContext(dctx, network, net.JoinHostPort(nameserver, "53"))
+					return dialInNetNS(useHostNetNS, inNetNS, &d, dctx, network, net.JoinHostPort(nameserver, "53"))
 				},
 			}
 			ips, err := r.LookupIP(dctx, "ip4", name)
@@ -385,7 +400,7 @@ func (c *Config) applyDefaults() {
 			dctx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 			d := net.Dialer{}
-			conn, err := d.DialContext(dctx, "tcp", net.JoinHostPort(host, port))
+			conn, err := dialInNetNS(useHostNetNS, inNetNS, &d, dctx, "tcp", net.JoinHostPort(host, port))
 			if err != nil {
 				return err
 			}
@@ -393,7 +408,9 @@ func (c *Config) applyDefaults() {
 		}
 	}
 	if c.tcpProbeMarked == nil {
-		c.tcpProbeMarked = defaultTCPProbeMarked
+		c.tcpProbeMarked = func(ctx context.Context, host, port string, timeout time.Duration) (probeErr, markErr error) {
+			return tcpProbeMarkedWithNetNS(useHostNetNS, inNetNS, ctx, host, port, timeout)
+		}
 	}
 	if c.ping == nil {
 		run := c.runHostCmd
@@ -416,12 +433,53 @@ func (c *Config) applyDefaults() {
 	if c.probeHTTP == nil {
 		// probee.HTTPGet is the old probeHTTPGet verbatim — the
 		// nebula stats target is plaintext http so the shared
-		// insecure-TLS client is a superset with zero delta. The
-		// closure adapts the seam type to HTTPGet's variadic
-		// optional client (default package client, nil injected).
+		// insecure-TLS client is a superset with zero delta. When
+		// containerized (HostRoot != "" && HostRoot != "/"), route
+		// the transport's dialer through host PID 1's netns so
+		// probes still target host loopback/interfaces even without
+		// hostNetwork: true.
+		var hostHTTPClient *http.Client
+		if useHostNetNS {
+			tr := httpx.PooledTransport(0, &tls.Config{
+				MinVersion:         tls.VersionTLS12,
+				InsecureSkipVerify: true, //nolint:gosec // G402: host-netns loopback/local-interface probe parity with probee.HTTPGet
+			})
+			tr.DialContext = func(dctx context.Context, network, addr string) (net.Conn, error) {
+				d := net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+				return dialInNetNS(true, inNetNS, &d, dctx, network, addr)
+			}
+			hostHTTPClient = &http.Client{Transport: tr}
+		}
 		c.probeHTTP = func(ctx context.Context, url string,
 			timeout time.Duration) error {
-			return probee.HTTPGet(ctx, url, timeout)
+			return probee.HTTPGet(ctx, url, timeout, hostHTTPClient)
+		}
+	}
+	if c.lbHealthCheckProbeFn == nil {
+		tr := httpx.PooledTransport(0, nil)
+		if useHostNetNS {
+			tr.DialContext = func(dctx context.Context, network, addr string) (net.Conn, error) {
+				d := net.Dialer{Timeout: 2 * time.Second}
+				return dialInNetNS(true, inNetNS, &d, dctx, network, addr)
+			}
+		}
+		lbClient := &http.Client{Transport: tr}
+		c.lbHealthCheckProbeFn = func(ctx context.Context, port int32, timeout time.Duration) (int, error) {
+			pctx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			req, err := http.NewRequestWithContext(pctx, http.MethodGet,
+				fmt.Sprintf("http://127.0.0.1:%d/healthz", port), nil)
+			if err != nil {
+				return 0, err
+			}
+			resp, err := lbClient.Do(req)
+			if err != nil {
+				return 0, err
+			}
+			defer func() { _ = resp.Body.Close() }()
+			code := resp.StatusCode
+			httpx.DrainAndClose(resp.Body, 4<<10)
+			return code, nil
 		}
 	}
 	if c.sysClassNet == "" {
@@ -558,7 +616,24 @@ func (c *Config) applyDefaults() {
 	}
 }
 
-func defaultTCPProbeMarked(ctx context.Context, host, port string, timeout time.Duration) (probeErr, markErr error) {
+func dialInNetNS(useHostNetNS bool, inNetNS func(int, func() error) error, d *net.Dialer, ctx context.Context, network, addr string) (net.Conn, error) {
+	if !useHostNetNS {
+		return d.DialContext(ctx, network, addr)
+	}
+	// Disable Happy Eyeballs parallel racing so socket(2)+connect(2) stay
+	// strictly on the OS thread locked inside inNetNS(1, ...).
+	d2 := *d
+	d2.FallbackDelay = -1
+	var conn net.Conn
+	err := inNetNS(1, func() error {
+		var derr error
+		conn, derr = d2.DialContext(ctx, network, addr)
+		return derr
+	})
+	return conn, err
+}
+
+func tcpProbeMarkedWithNetNS(useHostNetNS bool, inNetNS func(int, func() error) error, ctx context.Context, host, port string, timeout time.Duration) (probeErr, markErr error) {
 	dctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var sockMarkErr error
@@ -578,7 +653,7 @@ func defaultTCPProbeMarked(ctx context.Context, host, port string, timeout time.
 			return nil
 		},
 	}
-	conn, err := d.DialContext(dctx, "tcp", net.JoinHostPort(host, port))
+	conn, err := dialInNetNS(useHostNetNS, inNetNS, &d, dctx, "tcp", net.JoinHostPort(host, port))
 	if sockMarkErr != nil {
 		return nil, sockMarkErr
 	}

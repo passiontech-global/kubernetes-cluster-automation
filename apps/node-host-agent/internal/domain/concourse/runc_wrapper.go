@@ -140,11 +140,20 @@ func createBundle(args []string) (string, bool) {
 // logs) and the caller still execs runc.real against the untouched
 // config.
 func injectSharedCacheMount(configPath, source string) {
-	data, err := os.ReadFile(configPath)
+	cleanPath := filepath.Clean(configPath)
+	root, err := os.OpenRoot(filepath.Dir(cleanPath))
+	if err != nil {
+		fmt.Fprintf(os.Stderr,
+			"concourse-runc-wrapper: open %s: %v — passthrough\n",
+			cleanPath, err)
+		return // `[ -f "$bundle/config.json" ]` failed — passthrough
+	}
+	defer func() { _ = root.Close() }()
+	data, err := root.ReadFile(filepath.Base(cleanPath))
 	if err != nil {
 		fmt.Fprintf(os.Stderr,
 			"concourse-runc-wrapper: read %s: %v — passthrough\n",
-			configPath, err)
+			cleanPath, err)
 		return // `[ -f "$bundle/config.json" ]` failed — passthrough
 	}
 
@@ -251,8 +260,8 @@ func injectSharedCacheMount(configPath, source string) {
 		return
 	}
 
-	// Atomic swap via fsx.WriteFile (0644, durable fsync + rename).
-	if err := fsx.WriteFile(configPath, out, fsx.Opts{Mode: 0o644}); err != nil {
+	// Atomic swap via fsx.WriteFile (0600 — config.json carries container env vars/secrets).
+	if err := fsx.WriteFile(configPath, out, fsx.Opts{Mode: 0o600}); err != nil {
 		fmt.Fprintf(os.Stderr,
 			"concourse-runc-wrapper: write %s: %v — passthrough\n",
 			configPath, err)

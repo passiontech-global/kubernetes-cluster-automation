@@ -1,6 +1,8 @@
 package probefw
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -142,4 +144,63 @@ func TestDepsClusterTopologyExportsMetricAndTransitionsCleanly(t *testing.T) {
 		t.Fatalf("active node_automation_cluster_topology_info pairs = %v, want [self-hosted/true]", gotPairs)
 	}
 	_ = dto.MetricFamily{}
+}
+
+func TestHasAPIServerMetricsRespectsWaiterContextCancellation(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1700000000,"7"]}]}}`))
+	}))
+	defer srv.Close()
+
+	d := NewDeps("test", fake.NewSimpleClientset(), nil, nil, Config{
+		Timeouts:    TimeoutsConfig{Check: 5 * time.Second, PerCheck: time.Minute},
+		HTTPContent: HTTPContentConfig{URL: srv.URL + "/ready", URLExplicit: true},
+	})
+	d.Prom = promq.Client{HTTP: srv.Client(), Timeout: 5 * time.Second}
+	d.HTTPClient = srv.Client()
+
+	type probeOut struct {
+		has bool
+		err error
+	}
+	leaderCh := make(chan probeOut, 1)
+	go func() {
+		has, err := d.HasAPIServerMetrics(t.Context())
+		leaderCh <- probeOut{has: has, err: err}
+	}()
+	<-entered
+
+	waiterCtx, waiterCancel := context.WithCancel(t.Context())
+	waiterCh := make(chan probeOut, 1)
+	go func() {
+		has, err := d.HasAPIServerMetrics(waiterCtx)
+		waiterCh <- probeOut{has: has, err: err}
+	}()
+	waiterCancel()
+
+	select {
+	case out := <-waiterCh:
+		if !errors.Is(out.err, context.Canceled) {
+			t.Fatalf("cancelled waiter err = %v, want context.Canceled", out.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("HasAPIServerMetrics waiter blocked despite context cancellation")
+	}
+
+	close(release)
+	leaderOut := <-leaderCh
+	if leaderOut.err != nil || !leaderOut.has {
+		t.Fatalf("leader probe = (%v, %v), want (true, nil)", leaderOut.has, leaderOut.err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("wire calls = %d, want 1", got)
+	}
 }

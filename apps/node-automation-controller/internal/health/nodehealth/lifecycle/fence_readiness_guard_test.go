@@ -2,7 +2,7 @@ package lifecycle
 
 import (
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -175,7 +175,7 @@ func TestFenceReadinessGuardMissingMappingMissingSecretAndEscalationAfter1h(t *t
 	)
 	escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var ev heal.EscalationEvent
-		if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
+		if err := json.UnmarshalRead(r.Body, &ev); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -356,7 +356,7 @@ func captureEscalationServer(t *testing.T) (*httptest.Server, *sync.Mutex, *[]he
 	var events []heal.EscalationEvent
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var ev heal.EscalationEvent
-		if err := json.NewDecoder(r.Body).Decode(&ev); err == nil {
+		if err := json.UnmarshalRead(r.Body, &ev); err == nil {
 			mu.Lock()
 			events = append(events, ev)
 			mu.Unlock()

@@ -62,6 +62,7 @@ var rawEnvReadNames = map[string]bool{
 	"Getenv":    true,
 	"LookupEnv": true,
 	"ExpandEnv": true,
+	"Environ":   true,
 }
 
 // Options configures one ScanTree run.
@@ -229,34 +230,20 @@ func ScanTree(opts Options) (Result, error) {
 		return fmt.Sprintf("%s:%d", filepath.ToSlash(rel), p.Line)
 	}
 
-	// One fileScan + rangeVisitor reused across the whole walk: the
-	// fields a dir/file changes are reset in place, and the visitor
-	// is one allocation for the run instead of one per AST node
-	// (every Walk step used to escape-allocate a fresh rangeVisitor).
-	// Scan output is untouched — every reset field was per-dir or
-	// per-file state before, and the frame push/pop discipline is
-	// identical (see rangeVisitor).
-	scan := &fileScan{
-		res:                &res,
-		allowRawOS:         opts.AllowRawOS,
-		helpers:            helpers,
-		site:               site,
-		contract:           res.Contract,
-		contractImportPath: opts.ContractImportPath,
-		contractConstPfx:   constPrefix,
-		contractRE:         contractRE,
+	fset := token.NewFileSet()
+	// Collect parsed files and per-package string consts across all dirs
+	// first so cross-package same-module selectors (e.g. sdnotify.SocketEnv)
+	// resolve regardless of directory sort order.
+	modulePath := readGoModulePath(rootAbs)
+	type parsedDir struct {
+		dirAbs    string
+		pkgDir    string
+		files     []*ast.File
+		filePaths []string
+		consts    map[string]string
 	}
-	scan.record = func(fset *token.FileSet, value string, pos token.Pos) {
-		if !envNameRE.MatchString(value) {
-			return
-		}
-		scan.addPackageRef(scan.pkgDir, value, pos)
-		if _, seen := res.Referenced[value]; seen {
-			return
-		}
-		res.Referenced[value] = site(fset, pos)
-	}
-	visitor := &rangeVisitor{s: scan}
+	var parsedDirs []parsedDir
+	pkgConsts := map[string]map[string]string{}
 
 	for _, dir := range dirs {
 		dirAbs, err := filepath.Abs(dir)
@@ -272,7 +259,6 @@ func ScanTree(opts Options) (Result, error) {
 			return res, fmt.Errorf("envdoc: read dir %s: %w", dir, err)
 		}
 
-		fset := token.NewFileSet()
 		var files []*ast.File
 		var filePaths []string
 		for _, e := range entries {
@@ -291,25 +277,74 @@ func ScanTree(opts Options) (Result, error) {
 		if len(files) == 0 {
 			continue
 		}
-
-		scan.fset = fset
-		scan.consts = PackageStringConsts(files)
-		scan.inRegistry = registryAbs != "" && dirAbs == registryAbs
-		scan.inEnvx = envxDirAbs != "" && dirAbs == envxDirAbs
 		relDir, err := filepath.Rel(rootAbs, dirAbs)
 		if err != nil {
 			relDir = dirAbs
 		}
-		scan.pkgDir = filepath.ToSlash(relDir)
+		pkgDir := filepath.ToSlash(relDir)
+		consts := PackageStringConsts(files)
+		parsedDirs = append(parsedDirs, parsedDir{
+			dirAbs:    dirAbs,
+			pkgDir:    pkgDir,
+			files:     files,
+			filePaths: filePaths,
+			consts:    consts,
+		})
+		if modulePath != "" {
+			importPath := modulePath
+			if pkgDir != "." {
+				importPath = modulePath + "/" + pkgDir
+			}
+			pkgConsts[importPath] = consts
+		}
+	}
 
-		for idx, f := range files {
+	// One fileScan + rangeVisitor reused across the whole walk: the
+	// fields a dir/file changes are reset in place, and the visitor
+	// is one allocation for the run instead of one per AST node
+	// (every Walk step used to escape-allocate a fresh rangeVisitor).
+	// Scan output is untouched — every reset field was per-dir or
+	// per-file state before, and the frame push/pop discipline is
+	// identical (see rangeVisitor).
+	scan := &fileScan{
+		res:                &res,
+		allowRawOS:         opts.AllowRawOS,
+		helpers:            helpers,
+		site:               site,
+		contract:           res.Contract,
+		contractImportPath: opts.ContractImportPath,
+		contractConstPfx:   constPrefix,
+		contractRE:         contractRE,
+		pkgConsts:          pkgConsts,
+	}
+	scan.record = func(fset *token.FileSet, value string, pos token.Pos) {
+		if !envNameRE.MatchString(value) {
+			return
+		}
+		scan.addPackageRef(scan.pkgDir, value, pos)
+		if _, seen := res.Referenced[value]; seen {
+			return
+		}
+		res.Referenced[value] = site(fset, pos)
+	}
+	visitor := &rangeVisitor{s: scan}
+	scan.fset = fset
+
+	for _, pd := range parsedDirs {
+		scan.consts = pd.consts
+		scan.inRegistry = registryAbs != "" && pd.dirAbs == registryAbs
+		scan.inEnvx = envxDirAbs != "" && pd.dirAbs == envxDirAbs
+		scan.pkgDir = pd.pkgDir
+
+		for idx, f := range pd.files {
 			scan.envxNames, scan.envxDot = importLocalNames(f, EnvxImportPath)
 			scan.osNames, scan.osDot = importLocalNames(f, "os")
+			scan.importsByLocal = fileImportMap(f, pkgConsts)
 			if opts.ContractImportPath != "" {
 				var contractDot bool
 				scan.contractNames, contractDot = importLocalNames(f, opts.ContractImportPath)
 				if contractDot {
-					return res, fmt.Errorf("envdoc: %s dot-imports %s — env consts must stay qualified so the coverage scan can see them", filePaths[idx], opts.ContractImportPath)
+					return res, fmt.Errorf("envdoc: %s dot-imports %s — env consts must stay qualified so the coverage scan can see them", pd.filePaths[idx], opts.ContractImportPath)
 				}
 			} else {
 				scan.contractNames = nil
@@ -328,4 +363,45 @@ func ScanTree(opts Options) (Result, error) {
 	}
 
 	return res, nil
+}
+
+func readGoModulePath(rootAbs string) string {
+	raw, err := os.ReadFile(filepath.Join(rootAbs, "go.mod"))
+	if err != nil {
+		return ""
+	}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if rest, ok := strings.CutPrefix(line, "module "); ok {
+			return strings.Trim(strings.TrimSpace(rest), `"`)
+		}
+	}
+	return ""
+}
+
+func fileImportMap(f *ast.File, pkgConsts map[string]map[string]string) map[string]string {
+	if len(pkgConsts) == 0 {
+		return nil
+	}
+	var out map[string]string
+	for _, spec := range f.Imports {
+		p := strings.Trim(spec.Path.Value, `"`)
+		if _, ok := pkgConsts[p]; !ok {
+			continue
+		}
+		var local string
+		switch {
+		case spec.Name == nil:
+			local = p[strings.LastIndex(p, "/")+1:]
+		case spec.Name.Name == "_" || spec.Name.Name == ".":
+			continue
+		default:
+			local = spec.Name.Name
+		}
+		if out == nil {
+			out = map[string]string{}
+		}
+		out[local] = p
+	}
+	return out
 }

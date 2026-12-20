@@ -13,10 +13,11 @@ on:
     paths:
       - "apps/webhook-dispatcher/**"
       # Only the hostkit subpackages this app actually imports
-      # (concourseauth/envx/httpx/ledger/logx) — see the controller workflow
-      # for why the blanket libs/hostkit/** glob is avoided.
-      # envdoc is test-only tooling (excluded by go list -deps ./cmd/...).
-      # Enforced by internal/releaseglob (go list -deps vs this list).
+      # (concourseauth/envx/httpx/ledger/logx/poolx/timex) — see the
+      # controller workflow for why the blanket libs/hostkit/** glob is
+      # avoided. envdoc is test-only tooling (excluded by go list -deps
+      # ./cmd/...). Enforced by internal/releaseglob (go list -deps vs
+      # this list).
       - "libs/hostkit/concourseauth/**"
       - "libs/hostkit/envx/**"
       - "libs/hostkit/httpx/**"

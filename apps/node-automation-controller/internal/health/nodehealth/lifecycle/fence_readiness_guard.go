@@ -396,6 +396,12 @@ func (g *fenceReadinessGuard) scanFenceReadiness(
 		}
 	}
 
+	redfishFindings, redfishErr := g.scanRedfishReadiness(ctx, sc, templates, readyWorkers, getSecret, secretCache)
+	if redfishErr != nil {
+		return nil, false, redfishErr
+	}
+	findings = append(findings, redfishFindings...)
+
 	return findings, false, nil
 }
 
@@ -447,9 +453,9 @@ func (g *fenceReadinessGuard) recordFindings(ctx context.Context, sc *probefw.Sw
 			}
 			severity := "error"
 			switch f.reason {
-			case fenceReasonMissingSecret, fenceReasonAuthFailed, fenceReasonInstanceAmbiguous, fenceReasonTemplateAmbiguous:
+			case fenceReasonMissingSecret, fenceReasonAuthFailed, fenceReasonInstanceAmbiguous, fenceReasonTemplateAmbiguous, fenceReasonSessionFull:
 				severity = "critical"
-			case fenceReasonIPDrift:
+			case fenceReasonIPDrift, fenceReasonCertExpiring:
 				severity = "warning"
 			}
 			heal.ResolvePolicy(ctx, sc.Deps.Policy).Escalate(ctx, heal.EscalationEvent{

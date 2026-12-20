@@ -167,6 +167,30 @@ func kcmExtraArgKeys(parsed map[string]any) []string {
 	return keys
 }
 
+// yamlHasMapKey reports whether key appears as a mapping key anywhere
+// inside the parsed YAML structure — catching quoted ("flag":) and
+// flow-style ({flag: ...}) keys that line-oriented regexes miss.
+func yamlHasMapKey(v any, key string) bool {
+	switch x := v.(type) {
+	case map[string]any:
+		if _, ok := x[key]; ok {
+			return true
+		}
+		for _, child := range x {
+			if yamlHasMapKey(child, key) {
+				return true
+			}
+		}
+	case []any:
+		for _, elem := range x {
+			if yamlHasMapKey(elem, key) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Scan computes every drift finding on one read of k0s.yaml —
 // shared between the node_k0s_config_drift collector (which drives
 // it through its own mtime+size cache) and ScanK0sDrift.
@@ -179,8 +203,10 @@ func Scan(data []byte, parsed map[string]any, parseOK bool,
 		return []DriftFinding{{"unreadable", "k0s.yaml"}}
 	}
 	var findings []DriftFinding
+	reportedRemoved := make(map[string]bool, len(removedRe))
 	for flag, re := range removedRe {
-		if re.Match(data) {
+		if (re != nil && re.Match(data)) || yamlHasMapKey(parsed, flag) {
+			reportedRemoved[flag] = true
 			findings = append(findings, DriftFinding{"removed-flag", flag})
 		}
 	}
@@ -190,7 +216,7 @@ func Scan(data []byte, parsed map[string]any, parseOK bool,
 		nodeSet[k] = true
 		// A removed flag found in extraArgs reports only under
 		// removed-flag — no double counting as extra-key.
-		if _, isRemoved := removedRe[k]; !expected[k] && !isRemoved {
+		if !expected[k] && !reportedRemoved[k] {
 			findings = append(findings, DriftFinding{"extra-key", k})
 		}
 	}

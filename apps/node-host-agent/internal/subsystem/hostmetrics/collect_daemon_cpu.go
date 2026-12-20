@@ -89,9 +89,19 @@ func (c *Collector) refreshSystemDaemonCPU(procs map[string]procScan, ok bool) {
 		return
 	}
 	now := c.cfg.Clock.Now()
+	if snap := c.procCached.Load(); snap != nil && !snap.at.IsZero() {
+		now = snap.at
+	}
 
 	c.daemonCPU.mu.Lock()
 	defer c.daemonCPU.mu.Unlock()
+
+	// Skip re-evaluating an unchanged 60s-cached /proc snapshot on intermediate
+	// 30s latch ticks; otherwise deltaTicks==0 forces ratio=0 and wipes overSince
+	// every alternate tick so the 10m sustained-CPU window can never fire.
+	if c.daemonCPU.hasPrev && now.Equal(c.daemonCPU.prevAt) {
+		return
+	}
 
 	nextPIDs := make(map[string]daemonCPUSample, 8)
 	deltaTicks := make(map[string]uint64, len(systemDaemonNames))

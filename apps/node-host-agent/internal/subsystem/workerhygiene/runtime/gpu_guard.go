@@ -6,7 +6,10 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -163,6 +166,7 @@ func (c *GPUGuardCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 	if c.d.Cfg.Wave2.GPUGuardMode == envx.ModeOff {
+		c.d.Series.GPUIdleOrphanHolders = 0
 		c.d.CycleResult(wdeps.CheckGPUGuard, "ok")
 		return
 	}
@@ -181,6 +185,7 @@ func (c *GPUGuardCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	if liveOK && live == 0 && len(pods) == 0 {
 		// Zero-GPU node with no plugin pod — the CPU-only dormancy
 		// the MODE=auto contract promises; no API call needed.
+		c.d.Series.GPUIdleOrphanHolders = 0
 		c.desyncSince = time.Time{}
 		c.d.CycleResult(wdeps.CheckGPUGuard, "ok")
 		return
@@ -218,10 +223,12 @@ func (c *GPUGuardCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			c.d.CycleResult(wdeps.CheckGPUGuard, "abort")
 			return
 		}
+		c.observeIdleGPUDeviceHolders(e, live)
 		c.desyncSince = time.Time{}
 		c.d.CycleResult(wdeps.CheckGPUGuard, "ok")
 		return
 	}
+	c.d.Series.GPUIdleOrphanHolders = 0
 	if c.desyncSince.IsZero() {
 		c.desyncSince = c.d.Cfg.Seams.Host.Clock.Now()
 	}
@@ -313,4 +320,145 @@ func (c *GPUGuardCheck) emitGPUDesevent(ctx context.Context, live int,
 			Name:       c.d.Cfg.NodeName,
 		},
 	})
+}
+
+var gpuIdleSystemComms = map[string]bool{
+	"nvidia-device-p": true,
+	"dcgm-exporter":   true,
+	"nv-hostengine":   true,
+	"nvidia-persiste": true,
+	"nv-fabricmanage": true,
+	"systemd":         true,
+	"containerd":      true,
+	"kubelet":         true,
+	"k0s":             true,
+}
+
+func podRequestsGPU(p *corev1.Pod) bool {
+	if p == nil {
+		return false
+	}
+	// Count gracefully terminating pods (DeletionTimestamp != nil) while still
+	// non-terminal so checkpoint flushes and container shutdown never false-fire
+	// orphan GPU holder alerts.
+	if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+		return false
+	}
+	checkRes := func(rl corev1.ResourceList) bool {
+		for name, q := range rl {
+			s := string(name)
+			if (s == "nvidia.com/gpu" || strings.HasPrefix(s, "nvidia.com/mig-")) && q.Value() > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	for i := range p.Spec.Containers {
+		if checkRes(p.Spec.Containers[i].Resources.Requests) || checkRes(p.Spec.Containers[i].Resources.Limits) {
+			return true
+		}
+	}
+	for i := range p.Spec.InitContainers {
+		if checkRes(p.Spec.InitContainers[i].Resources.Requests) || checkRes(p.Spec.InitContainers[i].Resources.Limits) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNvidiaGPUDevicePath(target string) bool {
+	if !strings.HasPrefix(target, "/dev/nvidia") {
+		return false
+	}
+	rest := strings.TrimPrefix(target, "/dev/nvidia")
+	if rest == "" {
+		return false
+	}
+	for i := range len(rest) {
+		if rest[i] < '0' || rest[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// observeIdleGPUDeviceHolders (Wave 19 #9) checks for unexpected non-system
+// processes holding open /dev/nvidia[0-9]+ descriptors when a GPU node has
+// zero scheduled GPU workload pods (orphan VRAM / zombie GPU process leak).
+// Strictly observe-only: NEVER invokes nvidia-smi --gpu-reset or kills PIDs.
+func (c *GPUGuardCheck) observeIdleGPUDeviceHolders(e *wdeps.CycleEnv, live int) {
+	c.d.Series.GPUIdleOrphanHolders = 0
+	if live <= 0 || e == nil {
+		return
+	}
+	for i := range e.Pods {
+		if podRequestsGPU(&e.Pods[i]) {
+			return
+		}
+	}
+	procRoot := c.d.Cfg.ProcRoot
+	if procRoot == "" {
+		return
+	}
+	ents, err := os.ReadDir(procRoot)
+	if err != nil {
+		return
+	}
+	const maxPIDsScan = 4096
+	const maxFDsPerPID = 4096
+	var holders []string
+	scanned := 0
+	for _, ent := range ents {
+		if scanned >= maxPIDsScan {
+			break
+		}
+		name := ent.Name()
+		if !ent.IsDir() || len(name) == 0 || name[0] < '0' || name[0] > '9' {
+			continue
+		}
+		scanned++
+		commBytes, cerr := os.ReadFile(filepath.Join(procRoot, name, "comm")) // #nosec G304 -- procfs path under ProcRoot
+		comm := ""
+		if cerr == nil {
+			comm = strings.TrimSpace(string(commBytes))
+		}
+		if gpuIdleSystemComms[comm] {
+			continue
+		}
+		fdDir := filepath.Join(procRoot, name, "fd")
+		fds, ferr := os.ReadDir(fdDir)
+		if ferr != nil {
+			continue
+		}
+		// Sort FDs numerically ascending so low FDs ("3".."9") are never
+		// pushed past maxFDsPerPID by lexicographic ReadDir ordering ("100".."299").
+		fdNums := make([]int, 0, len(fds))
+		for _, fd := range fds {
+			if n, err := strconv.Atoi(fd.Name()); err == nil && n >= 0 {
+				fdNums = append(fdNums, n)
+			}
+		}
+		slices.Sort(fdNums)
+		if len(fdNums) > maxFDsPerPID {
+			fdNums = fdNums[:maxFDsPerPID]
+		}
+		for _, fdNum := range fdNums {
+			target, rerr := os.Readlink(filepath.Join(fdDir, strconv.Itoa(fdNum)))
+			if rerr == nil && isNvidiaGPUDevicePath(target) {
+				holders = append(holders, fmt.Sprintf("pid=%s(%s:%s)", name, comm, filepath.Base(target)))
+				break
+			}
+		}
+	}
+	if len(holders) == 0 {
+		return
+	}
+	c.d.Series.GPUIdleOrphanHolders = int64(len(holders))
+	sample := holders
+	if len(sample) > 5 {
+		sample = sample[:5]
+	}
+	c.d.State.SuspectLog("gpu-idle-orphan-holders", fmt.Sprintf(
+		"suspect: idle GPU node (0 GPU pods, live=%d) has %d non-system process(es) holding /dev/nvidia* (observe-only, no gpu-reset): %s",
+		live, len(holders), strings.Join(sample, ", ")), 15*time.Minute)
 }

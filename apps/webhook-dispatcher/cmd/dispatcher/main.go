@@ -148,8 +148,10 @@ func run(ctx context.Context, args []string) error {
 		"pprof_addr", pprofBound,
 		"concourse_url", client.SafeBaseURL(), "concourse_teams", client.Teams())
 
-	if pprofSrv == nil {
-		return serveAndShutdownWithPprof(ctx, publicSrv, internalSrv, nil, wh, &ready, client)
+	// Avoid wrapping a typed-nil *httpx.Server in the listenerServer interface.
+	var pprofListener listenerServer
+	if pprofSrv != nil {
+		pprofListener = pprofSrv
 	}
-	return serveAndShutdownWithPprof(ctx, publicSrv, internalSrv, pprofSrv, wh, &ready, client)
+	return serveAndShutdownWithPprof(ctx, publicSrv, internalSrv, pprofListener, wh, &ready, client)
 }

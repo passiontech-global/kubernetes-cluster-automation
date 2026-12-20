@@ -1,7 +1,7 @@
 package lifecycle
 
 import (
-	"encoding/json"
+	json "encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -90,7 +90,7 @@ func TestNamespaceTerminatingWedgedOrphanedOperatorAttribution(t *testing.T) {
 	var escalations []heal.EscalationEvent
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var ev heal.EscalationEvent
-		if err := json.NewDecoder(r.Body).Decode(&ev); err == nil {
+		if err := json.UnmarshalRead(r.Body, &ev); err == nil {
 			mu.Lock()
 			escalations = append(escalations, ev)
 			mu.Unlock()

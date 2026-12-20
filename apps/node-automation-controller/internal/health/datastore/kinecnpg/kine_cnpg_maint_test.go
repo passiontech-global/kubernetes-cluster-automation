@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -510,6 +511,21 @@ func TestKineCNPGTLSConfigAndVerification(t *testing.T) {
 			})
 			if err != nil {
 				t.Fatalf("buildPGXConfig: %v", err)
+			}
+			if pcfg.TLSConfig.VerifyConnection == nil {
+				t.Fatalf("%s with Secret CA must set VerifyConnection (G123)", mode)
+			}
+			if pcfg.TLSConfig.VerifyPeerCertificate != nil {
+				t.Fatalf("%s with Secret CA must not use deprecated VerifyPeerCertificate", mode)
+			}
+			if !pcfg.TLSConfig.SessionTicketsDisabled {
+				t.Fatalf("%s with Secret CA must set SessionTicketsDisabled", mode)
+			}
+			if pcfg.TLSConfig.MinVersion < tls.VersionTLS12 {
+				t.Fatalf("%s MinVersion = %#x, want >= TLS 1.2", mode, pcfg.TLSConfig.MinVersion)
+			}
+			if err := pcfg.TLSConfig.VerifyConnection(tls.ConnectionState{}); err == nil {
+				t.Fatalf("%s VerifyConnection must reject empty PeerCertificates", mode)
 			}
 			if err := verifyTLSHandshakeWithConfig(t, trustedLeafNoSAN, pcfg.TLSConfig); err != nil {
 				t.Fatalf("%s expected trusted CA leaf without SAN to succeed, got %v", mode, err)
@@ -1348,5 +1364,96 @@ func TestKineCNPGMaintRaisedDefaultThresholds(t *testing.T) {
 	}
 	if len(sessCompact.chunks) == 0 || sessCompact.chunks[len(sessCompact.chunks)-1].hi != 170000 {
 		t.Fatalf("compaction upper bound = %+v, want final chunk hi=170000 (preserving 30000 watch tail)", sessCompact.chunks)
+	}
+}
+
+type kineWarnCaptureSink struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (s *kineWarnCaptureSink) Init(logr.RuntimeInfo) {}
+func (s *kineWarnCaptureSink) Enabled(int) bool      { return true }
+func (s *kineWarnCaptureSink) Info(_ int, msg string, _ ...any) {
+	s.mu.Lock()
+	s.msgs = append(s.msgs, msg)
+	s.mu.Unlock()
+}
+func (s *kineWarnCaptureSink) Error(_ error, msg string, _ ...any) {
+	s.mu.Lock()
+	s.msgs = append(s.msgs, msg)
+	s.mu.Unlock()
+}
+func (s *kineWarnCaptureSink) WithValues(...any) logr.LogSink { return s }
+func (s *kineWarnCaptureSink) WithName(string) logr.LogSink   { return s }
+
+func TestBuildPGXConfigDirectFieldsRedactionAndUnverifiedTLSWarning(t *testing.T) {
+	const (
+		secretUser = "kine_secret_user"
+		secretPass = "p@ss:w?rd#100%&secret!"
+	)
+
+	// 1. Direct ConnConfig field population handles URL-special characters verbatim
+	// without embedding credentials in a DSN string.
+	sink := &kineWarnCaptureSink{}
+	pcfg, err := buildPGXConfigWithLog(logr.New(sink), dbConnConfig{
+		Host:     "cnpg-kine-rw.kmc.svc",
+		Port:     "5433",
+		User:     secretUser,
+		Password: secretPass,
+		Database: "kine_db",
+		SSLMode:  "require",
+	})
+	if err != nil {
+		t.Fatalf("buildPGXConfigWithLog: %v", err)
+	}
+	if pcfg.Host != "cnpg-kine-rw.kmc.svc" || pcfg.Port != 5433 ||
+		pcfg.User != secretUser || pcfg.Password != secretPass || pcfg.Database != "kine_db" {
+		t.Fatalf("unexpected direct ConnConfig fields: host=%q port=%d user=%q pass=%q db=%q",
+			pcfg.Host, pcfg.Port, pcfg.User, pcfg.Password, pcfg.Database)
+	}
+	// sslmode=require without ca.crt must emit a clear warning.
+	warned := false
+	for _, m := range sink.msgs {
+		if strings.Contains(m, "sslmode=require without ca.crt") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Fatalf("expected unverified TLS warning for sslmode=require without ca.crt, got logs=%v", sink.msgs)
+	}
+
+	// 2. Parse errors (invalid sslmode / invalid port) must NEVER echo user or password.
+	for _, tc := range []struct {
+		name string
+		cfg  dbConnConfig
+	}{
+		{
+			name: "invalid sslmode",
+			cfg: dbConnConfig{
+				Host: "cnpg-kine-rw.kmc.svc", Port: "5432",
+				User: secretUser, Password: secretPass, Database: "kine",
+				SSLMode: "totally-invalid-mode",
+			},
+		},
+		{
+			name: "invalid port",
+			cfg: dbConnConfig{
+				Host: "cnpg-kine-rw.kmc.svc", Port: "not-a-port",
+				User: secretUser, Password: secretPass, Database: "kine",
+				SSLMode: "require",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := buildPGXConfigWithLog(logr.Discard(), tc.cfg)
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			msg := err.Error()
+			if strings.Contains(msg, secretUser) || strings.Contains(msg, secretPass) {
+				t.Fatalf("credentials leaked in error message: %q", msg)
+			}
+		})
 	}
 }

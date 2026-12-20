@@ -16,7 +16,7 @@ package ctr
 
 import (
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -88,30 +88,32 @@ func (c *CtrBloatObserveCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		}
 	}
 
-	orphanShims, totalShimRSS, maxShimRSS := c.scanShimsAndRSS(e, activeTasks, tasksOK)
+	orphanShims, totalShimRSS, maxShimRSS, pidsOK := c.scanShimsAndRSS(e, activeTasks, tasksOK)
 	var slope float64
-	if c.hasPrevSample {
-		if dt := now.Sub(c.prevSampleAt); dt > 0 && totalShimRSS > c.prevTotalShimRSS {
-			slope = float64(totalShimRSS-c.prevTotalShimRSS) / dt.Seconds()
+	if pidsOK {
+		if c.hasPrevSample {
+			if dt := now.Sub(c.prevSampleAt); dt > 0 && totalShimRSS > c.prevTotalShimRSS {
+				slope = float64(totalShimRSS-c.prevTotalShimRSS) / dt.Seconds()
+			}
+		}
+		c.hasPrevSample = true
+		c.prevSampleAt = now
+		c.prevTotalShimRSS = totalShimRSS
+		if c.d.CtrShimRSSGrowthRateBytesPerSec != nil {
+			c.d.CtrShimRSSGrowthRateBytesPerSec.Set(slope)
 		}
 	}
-	c.hasPrevSample = true
-	c.prevSampleAt = now
-	c.prevTotalShimRSS = totalShimRSS
 
-	if c.d.CtrOrphanShimsCount != nil {
+	if pidsOK && tasksOK && c.d.CtrOrphanShimsCount != nil {
 		c.d.CtrOrphanShimsCount.Set(float64(orphanShims))
 	}
-	if c.d.CtrShimRSSGrowthRateBytesPerSec != nil {
-		c.d.CtrShimRSSGrowthRateBytesPerSec.Set(slope)
-	}
 
-	preCliffGrowth := slope > 0 &&
+	preCliffGrowth := pidsOK && slope > 0 &&
 		(maxShimRSS >= ctrShimPreCliffSingleRSSBytes || totalShimRSS >= ctrShimPreCliffTotalRSSBytes)
 	blobWarn := blobOK && (unrefBytes >= ctrBloatUnreferencedBlobWarnBytes || unrefCount >= ctrBloatUnreferencedBlobWarnCount)
 	snapWarn := snapOK && detachedCount > 0
 
-	if orphanShims > 0 || preCliffGrowth || blobWarn || snapWarn {
+	if (pidsOK && tasksOK && orphanShims > 0) || preCliffGrowth || blobWarn || snapWarn {
 		msg := fmt.Sprintf(
 			"suspect: %s containerd growth observed detached_snapshots=%d detached_bytes=%d unref_blobs=%d unref_bytes=%d orphan_shims=%d shim_total_rss=%d shim_max_rss=%d rss_slope_bps=%.1f",
 			wdeps.CheckCtrBloatObserve,
@@ -293,10 +295,10 @@ func collectReferencedSHA256Hexes(blobsDir string, imgs []wdeps.CtrImage) map[st
 	return ref
 }
 
-func (c *CtrBloatObserveCheck) scanShimsAndRSS(e *wdeps.CycleEnv, activeTasks map[string]bool, tasksOK bool) (orphanCount, totalRSS, maxRSS int64) {
+func (c *CtrBloatObserveCheck) scanShimsAndRSS(e *wdeps.CycleEnv, activeTasks map[string]bool, tasksOK bool) (orphanCount, totalRSS, maxRSS int64, pidsOK bool) {
 	pids, ok := c.d.CyclePIDs(e)
 	if !ok {
-		return 0, 0, 0
+		return 0, 0, 0, false
 	}
 	for _, pid := range pids {
 		if comm, known := procCommKnown(e, c.d, pid); known && !strings.HasPrefix(comm, "containerd-shim") {
@@ -336,7 +338,7 @@ func (c *CtrBloatObserveCheck) scanShimsAndRSS(e *wdeps.CycleEnv, activeTasks ma
 			}
 		}
 	}
-	return orphanCount, totalRSS, maxRSS
+	return orphanCount, totalRSS, maxRSS, true
 }
 
 func procVMRSSBytes(statusPath string) (int64, bool) {

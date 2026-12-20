@@ -87,6 +87,7 @@ func (c *Client) runFetch(callerCtx context.Context, flight *fetchFlight,
 				settled = true
 			}
 			indexFetchErrorsTotal.Inc()
+			indexTeamsFailed.Set(float64(len(c.teams)))
 			c.mu.Unlock()
 			logger().Error("concourse index fetch panicked",
 				"concourse_url", c.safeBaseURL(), "teams", c.teams, "panic", r)
@@ -108,6 +109,7 @@ func (c *Client) runFetch(callerCtx context.Context, flight *fetchFlight,
 		// rather than serializing fetches.
 		c.lastErr, c.lastErrAt = err, c.clock()
 		indexFetchErrorsTotal.Inc()
+		indexTeamsFailed.Set(float64(len(c.teams)))
 		if c.index != nil {
 			logger().Warn("resource index refresh failed — serving stale",
 				"concourse_url", c.safeBaseURL(), "teams", c.teams,
@@ -120,6 +122,7 @@ func (c *Client) runFetch(callerCtx context.Context, flight *fetchFlight,
 			// healthy teams continue refreshing the index.
 			indexFetchErrorsTotal.Add(float64(partialErrs))
 		}
+		indexTeamsFailed.Set(float64(partialErrs))
 		// index is freshly built by fetchIndex per fetch and never
 		// mutated after this publish (serving paths clone out for
 		// callers), so the cache can own it directly.

@@ -273,7 +273,7 @@ func (r *Runner) updateThermal() {
 	switch {
 	case throttledNow:
 		r.thermal.cleanTicks = 0
-		if r.thermal.throttledSince.IsZero() {
+		if r.thermal.throttledSince.IsZero() || now.Before(r.thermal.throttledSince) {
 			r.thermal.throttledSince = now
 		}
 		r.thermal.throttledTicks++

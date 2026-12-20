@@ -95,8 +95,9 @@ func init() {
 }
 
 type apfQuarantineConfig struct {
-	healEnabled bool
-	exemptNS    map[string]bool
+	healEnabled               bool
+	dsRolloutFastTrackEnabled bool
+	exemptNS                  map[string]bool
 }
 
 func apfQuarantineConfigFromEnv() apfQuarantineConfig {
@@ -108,8 +109,9 @@ func apfQuarantineConfigFromEnv() apfQuarantineConfig {
 		}
 	}
 	return apfQuarantineConfig{
-		healEnabled: envx.Gate("NODE_AUTOMATION_APF_QUARANTINE_HEAL_ENABLED", false),
-		exemptNS:    exempt,
+		healEnabled:               envx.Gate("NODE_AUTOMATION_APF_QUARANTINE_HEAL_ENABLED", false),
+		dsRolloutFastTrackEnabled: envx.Gate(apfDSRolloutFastTrackEnv, false),
+		exemptNS:                  exempt,
 	}
 }
 
@@ -117,9 +119,12 @@ type apfQuarantineBreakerCheck struct {
 	*probefw.Deps
 	cfg apfQuarantineConfig
 
-	streaks       state.StreakLedger
-	activeEmitted state.GaugeLedger[string]
-	cleanupDue    bool
+	streaks            state.StreakLedger
+	activeEmitted      state.GaugeLedger[string]
+	dsRolloutEmitted   state.GaugeLedger[string]
+	dsEscalateCooldown state.CooldownSet
+	respBytesBaseline  map[string]float64
+	cleanupDue         bool
 }
 
 // NewAPFQuarantineBreakerCheck constructs the apf-quarantine-breaker check,
@@ -187,8 +192,9 @@ func (c *apfQuarantineBreakerCheck) run(ctx context.Context, sc *probefw.SweepCo
 			return c.carryForwardResult(sc, gateErr)
 		}
 		c.streaks.Prune(func(string) bool { return false })
-		var activeRep probefw.SweepReport
+		var activeRep, dsRep probefw.SweepReport
 		activeRep.Close(&c.activeEmitted, apfQuarantineActiveGauge.DeleteLabelValues)
+		dsRep.Close(&c.dsRolloutEmitted, apfDSRolloutAmpGauge.DeleteLabelValues)
 		return sc.Finish()
 	}
 
@@ -277,7 +283,26 @@ func (c *apfQuarantineBreakerCheck) run(ctx context.Context, sc *probefw.SweepCo
 		}
 	}
 
-	activeMap := c.reconcileQuarantine(ctx, log, now, stormTargets, liveStorm)
+	var dsRep probefw.SweepReport
+	fastTrack, fastTrackTargets := c.evaluateDSRolloutAmplification(ctx, sc, stats, &dsRep)
+	for _, st := range fastTrackTargets {
+		liveStorm[st.key()] = true
+	}
+
+	reconcileCandidates := stormTargets
+	if len(fastTrackTargets) > 0 {
+		seen := make(map[string]bool, len(stormTargets))
+		for _, st := range stormTargets {
+			seen[st.key()] = true
+		}
+		for _, st := range fastTrackTargets {
+			if !seen[st.key()] {
+				reconcileCandidates = append(reconcileCandidates, st)
+			}
+		}
+	}
+
+	activeMap := c.reconcileQuarantineWithFastTrack(ctx, log, now, reconcileCandidates, liveStorm, fastTrack)
 	activeKeys := slices.Sorted(maps.Keys(activeMap))
 	for _, k := range activeKeys {
 		sa := activeMap[k]
@@ -285,13 +310,16 @@ func (c *apfQuarantineBreakerCheck) run(ctx context.Context, sc *probefw.SweepCo
 	}
 
 	activeRep.Close(&c.activeEmitted, apfQuarantineActiveGauge.DeleteLabelValues)
+	dsRep.Close(&c.dsRolloutEmitted, apfDSRolloutAmpGauge.DeleteLabelValues)
 	return sc.Finish()
 }
 
 func (c *apfQuarantineBreakerCheck) carryForwardResult(sc *probefw.SweepContext, qerr error) probefw.Result {
-	var activeRep probefw.SweepReport
+	var activeRep, dsRep probefw.SweepReport
 	activeRep.CarryLedgerTo(&c.activeEmitted, "prometheus unavailable", &sc.Report, nil)
 	activeRep.Close(&c.activeEmitted, apfQuarantineActiveGauge.DeleteLabelValues)
+	dsRep.CarryLedgerTo(&c.dsRolloutEmitted, "prometheus unavailable", &sc.Report, nil)
+	dsRep.Close(&c.dsRolloutEmitted, apfDSRolloutAmpGauge.DeleteLabelValues)
 	if qerr != nil {
 		return sc.CarryInfraFinish("prometheus unavailable", qerr)
 	}

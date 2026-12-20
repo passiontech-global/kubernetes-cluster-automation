@@ -3,6 +3,7 @@ package heal
 import (
 	"context"
 	json "encoding/json/v2"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -306,6 +307,56 @@ func TestFormatNodeConditionDigestNilAndHealthy(t *testing.T) {
 	}
 	if got := FormatNodeConditionDigest(healthy, 0); got != "" {
 		t.Fatalf("zero maxBytes digest = %q, want empty", got)
+	}
+}
+
+// TestEscalationDedupeMapBoundedUnderChurnStorm verifies that a churn storm of
+// >maxEscalationDedupeEntries unique keys within the cooldown window strictly
+// bounds lastSent by evicting the oldest entries instead of growing unboundedly
+// or spinning O(N²) under c.mu.Lock().
+func TestEscalationDedupeMapBoundedUnderChurnStorm(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	var cur time.Time
+	pol := NewPolicy()
+	total := maxEscalationDedupeEntries + 250
+	c := &escalationClient{
+		policy:   pol,
+		cooldown: 30 * time.Minute,
+		now:      func() time.Time { return cur },
+		ch:       make(chan EscalationEvent, total+10),
+		lastSent: make(map[escalationDedupeKey]time.Time),
+	}
+
+	for i := range total {
+		cur = base.Add(time.Duration(i) * time.Millisecond)
+		c.enqueue(EscalationEvent{
+			SourceModule:    "churn-mod",
+			GuardrailReason: "pod_crash",
+			TargetKind:      "Pod",
+			TargetNamespace: "apps",
+			TargetName:      fmt.Sprintf("pod-%04d", i),
+		})
+		if got := len(c.lastSent); got > maxEscalationDedupeEntries {
+			t.Fatalf("iter %d: len(lastSent) = %d exceeded cap %d", i, got, maxEscalationDedupeEntries)
+		}
+	}
+
+	// Oldest entry (pod-0000) was evicted during storm; newest entry remains protected.
+	oldestKey := escalationDedupeKey{
+		sourceModule: "churn-mod", targetKind: "Pod",
+		targetNamespace: "apps", targetName: "pod-0000", guardrailReason: "pod_crash",
+	}
+	newestKey := escalationDedupeKey{
+		sourceModule: "churn-mod", targetKind: "Pod",
+		targetNamespace: "apps", targetName: fmt.Sprintf("pod-%04d", total-1), guardrailReason: "pod_crash",
+	}
+	if _, ok := c.lastSent[oldestKey]; ok {
+		t.Fatal("expected oldest entry pod-0000 to be evicted under churn storm")
+	}
+	if _, ok := c.lastSent[newestKey]; !ok {
+		t.Fatal("expected newest entry to remain in lastSent cooldown map")
 	}
 }
 

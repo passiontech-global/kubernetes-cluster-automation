@@ -354,7 +354,9 @@ func (sf *SelfFence) Run(ctx context.Context) {
 		}
 		srvDone = srv.Serve()
 		defer func() {
-			_ = srv.Shutdown(context.Background())
+			sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer scancel()
+			_ = srv.Shutdown(sctx)
 		}()
 	}
 
@@ -391,7 +393,7 @@ func (sf *SelfFence) Cycle(ctx context.Context) {
 	log := logger()
 
 	// Hard safety invariant: control-plane nodes NEVER self-fence.
-	if sf.isControlPlane(ctx) {
+	if sf.isControlPlaneLocal(ctx) {
 		sf.disarm()
 		sf.triggers.WithLabelValues("held_cp").Inc()
 		log.Error("selffence: control-plane role detected — self-fencing unconditionally disabled",
@@ -408,7 +410,14 @@ func (sf *SelfFence) Cycle(ctx context.Context) {
 	}
 
 	now := sf.cfg.Clock.Now()
-	apiOK := sf.probeLocalAPI(ctx)
+	isCP, apiOK := sf.probeLocalAPIAndCheckCP(ctx)
+	if isCP {
+		sf.disarm()
+		sf.triggers.WithLabelValues("held_cp").Inc()
+		log.Error("selffence: control-plane role detected — self-fencing unconditionally disabled",
+			"node", sf.cfg.NodeName)
+		return
+	}
 	sf.recordAPIStatus(apiOK, now)
 	if apiOK {
 		sf.apiHealthyGauge.Set(1)
@@ -487,7 +496,7 @@ func (sf *SelfFence) Cycle(ctx context.Context) {
 	}
 
 	// Bounded grace timer expired: perform final re-checks before firing.
-	if sf.isControlPlane(ctx) {
+	if sf.isControlPlaneLocal(ctx) {
 		sf.disarm()
 		sf.triggers.WithLabelValues("held_cp").Inc()
 		log.Error("selffence: aborted pre-fire — control-plane role detected",
@@ -501,7 +510,15 @@ func (sf *SelfFence) Cycle(ctx context.Context) {
 			"node", sf.cfg.NodeName)
 		return
 	}
-	if sf.probeLocalAPI(ctx) {
+	preCP, preAPIOK := sf.probeLocalAPIAndCheckCP(ctx)
+	if preCP {
+		sf.disarm()
+		sf.triggers.WithLabelValues("held_cp").Inc()
+		log.Error("selffence: aborted pre-fire — control-plane role detected",
+			"node", sf.cfg.NodeName)
+		return
+	}
+	if preAPIOK {
 		sf.recordAPIStatus(true, sf.cfg.Clock.Now())
 		sf.apiHealthyGauge.Set(1)
 		sf.disarm()
@@ -582,9 +599,23 @@ func (sf *SelfFence) probeLocalAPI(ctx context.Context) bool {
 	if sf.cfg.APIHealthProbe != nil {
 		return sf.cfg.APIHealthProbe(ctx)
 	}
+	_, ok := sf.probeLocalAPIAndCheckCP(ctx)
+	return ok
+}
+
+// probeLocalAPIAndCheckCP shares a single Nodes().Get per cycle for both
+// control-plane label detection and API reachability when using the default
+// Kubernetes client probe.
+func (sf *SelfFence) probeLocalAPIAndCheckCP(ctx context.Context) (isCP, apiOK bool) {
+	if sf.cfg.APIHealthProbe != nil {
+		if sf.isControlPlane(ctx) {
+			return true, false
+		}
+		return false, sf.cfg.APIHealthProbe(ctx)
+	}
 	cs := sf.kubeClient()
 	if cs == nil {
-		return false
+		return false, false
 	}
 	pctx, cancel := context.WithTimeout(ctx, defaultProbeTimeout)
 	defer cancel()
@@ -595,17 +626,18 @@ func (sf *SelfFence) probeLocalAPI(ctx context.Context) bool {
 			(errors.As(err, &se) && se.Status().Code >= 400 && se.Status().Code < 500 && se.Status().Code != http.StatusTooManyRequests) {
 			logger().Warn("selffence: kube-apiserver responded with non-network HTTP error — treating API as reachable",
 				"node", sf.cfg.NodeName, "error", err)
-			return true
+			return false, true
 		}
-		return false
+		return false, false
 	}
 	if hasControlPlaneLabels(n) {
 		sf.stickyCP.Store(true)
+		return true, true
 	}
-	return true
+	return false, true
 }
 
-func (sf *SelfFence) isControlPlane(ctx context.Context) bool {
+func (sf *SelfFence) isControlPlaneLocal(ctx context.Context) bool {
 	if sf.cfg.IsControlPlane || sf.stickyCP.Load() {
 		return true
 	}
@@ -615,6 +647,13 @@ func (sf *SelfFence) isControlPlane(ctx context.Context) bool {
 	}
 	if sf.cfg.IsControlPlaneFn != nil && sf.cfg.IsControlPlaneFn(ctx) {
 		sf.stickyCP.Store(true)
+		return true
+	}
+	return false
+}
+
+func (sf *SelfFence) isControlPlane(ctx context.Context) bool {
+	if sf.isControlPlaneLocal(ctx) {
 		return true
 	}
 	if cs := sf.kubeClient(); cs != nil {

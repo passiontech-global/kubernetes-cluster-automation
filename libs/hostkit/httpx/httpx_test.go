@@ -162,8 +162,11 @@ func TestShutdownBudgetRespected(t *testing.T) {
 // once the route budget expires, instead of holding the connection.
 func TestTimeoutWrapsRoute(t *testing.T) {
 	handler := Timeout(
-		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			time.Sleep(200 * time.Millisecond) // far past the route budget
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(200 * time.Millisecond): // safety cap if timeout breaks
+			}
 		}),
 		20*time.Millisecond, "probe timed out",
 	)
@@ -339,8 +342,11 @@ func TestOptsTimeoutsAndPooledTransport(t *testing.T) {
 	}
 
 	// Timeout with empty msg must fall back to "request timed out".
-	h := Timeout(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		time.Sleep(50 * time.Millisecond)
+	h := Timeout(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(50 * time.Millisecond):
+		}
 	}), 5*time.Millisecond, "")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))

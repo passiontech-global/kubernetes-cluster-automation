@@ -324,9 +324,29 @@ func TestDBusQueryCallerDeadlineDoesNotDropConnOrFallback(t *testing.T) {
 	})
 
 	// Also verify explicit caller cancellation preserves shared conn.
+	callSeen := make(chan struct{}, 1)
+	replyDrained := make(chan struct{}, 1)
+	peer.mu.Lock()
+	peer.onCall = func(_, member string) {
+		if member == "GetUnitFileState" {
+			select {
+			case callSeen <- struct{}{}:
+			default:
+			}
+		}
+	}
+	peer.onAfterReply = func(_ net.Conn, _, member string) {
+		if member == "GetUnitFileState" {
+			select {
+			case replyDrained <- struct{}{}:
+			default:
+			}
+		}
+	}
+	peer.mu.Unlock()
 	cctx, ccancel := context.WithCancel(context.Background())
 	go func() {
-		time.Sleep(15 * time.Millisecond)
+		<-callSeen
 		ccancel()
 	}()
 	if _, err := c.Enabled(cctx, "k0sworker"); !errors.Is(err, context.Canceled) || errors.Is(err, errDBusUnavailable) {
@@ -339,9 +359,15 @@ func TestDBusQueryCallerDeadlineDoesNotDropConnOrFallback(t *testing.T) {
 	}
 	c.dbus.mu.Unlock()
 
-	// Wait slightly past peer.delay so queued replies drain cleanly before restoring delay.
-	time.Sleep(100 * time.Millisecond)
+	// Wait for the in-flight delayed reply to drain cleanly before restoring delay.
+	select {
+	case <-replyDrained:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for delayed GetUnitFileState reply to drain")
+	}
 	peer.mu.Lock()
+	peer.onCall = nil
+	peer.onAfterReply = nil
 	peer.delay = 0
 	peer.mu.Unlock()
 	if active, err := c.Active(context.Background(), "k0sworker"); err != nil || !active {

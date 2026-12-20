@@ -187,6 +187,9 @@ func TestAutoscalerNodeClaimGuardNodePoolLimitSaturated(t *testing.T) {
 		"metadata":   map[string]any{"name": "general", "uid": "np-uid-1"},
 		"spec": map[string]any{
 			"limits": map[string]any{"cpu": "100", "memory": "256Gi"},
+			"disruption": map[string]any{
+				"budgets": []any{map[string]any{"nodes": "10%"}},
+			},
 		},
 		"status": map[string]any{
 			"resources": map[string]any{"cpu": "96", "memory": "100Gi"},

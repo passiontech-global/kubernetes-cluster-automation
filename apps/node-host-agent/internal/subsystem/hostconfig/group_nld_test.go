@@ -329,3 +329,71 @@ func TestNLDHostPortsGuardDeleteTableHandlesNotFoundAndRealErrors(t *testing.T) 
 		t.Fatal("real nft delete error was swallowed (c.errs == 0)")
 	}
 }
+
+func TestNLDAndHostPortsGuardCollapseOverlappingPrefixes(t *testing.T) {
+	vars := writeVarsDir(t, `
+nodelocaldns_guard_allow_private:
+  - 172.16.0.0/12
+  - 10.0.0.0/8
+host_internal_ports_guard_allow_extra:
+  - 172.29.0.0/24
+  - 10.0.0.0/8
+  - fd00::/64
+`)
+	patchVarsFile(t, vars, "interdc_nodes.yaml", `node-a:
+  name: a
+  ip: 10.0.1.10
+  ip6: fd00::1
+  marker_octet: 10
+  site: s1
+node-b:
+  name: b
+  ip: 203.0.113.20
+  marker_octet: 20
+  site: s1
+`)
+	sr := newScripted(nil, nil)
+	r, err := New(Config{
+		NodeName: "node-b",
+		HostRoot: t.TempDir(),
+		VarsDir:  vars,
+		Runner:   sr,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := loadCyc(t, r, vars, "node-b")
+	c.groupNLD()
+	if c.errs != 0 {
+		t.Fatalf("errs = %d, want 0", c.errs)
+	}
+
+	// nodelocaldns_guard: 172.29.0.10/20 sit inside 172.16.0.0/12 and 10.0.1.10
+	// sits inside 10.0.0.0/8 — overlapping bare IPs must be collapsed out so
+	// nftables never rejects with "conflicting intervals specified".
+	nldNFT := hostRead(t, r, "/etc/nodelocaldns-guard.nft")
+	for _, want := range []string{"10.0.0.0/8", "172.16.0.0/12", "203.0.113.20"} {
+		if !strings.Contains(nldNFT, want) {
+			t.Fatalf("nodelocaldns-guard.nft missing %q:\n%s", want, nldNFT)
+		}
+	}
+	for _, overlap := range []string{"172.29.0.10", "172.29.0.20", "10.0.1.10"} {
+		if strings.Contains(nldNFT, overlap) {
+			t.Fatalf("nodelocaldns-guard.nft kept overlapping IP %q:\n%s", overlap, nldNFT)
+		}
+	}
+
+	// host_internal_ports_guard: extra supernets must also collapse overlapping
+	// v4 node/marker IPs and v6 node IPs.
+	portsNFT := hostRead(t, r, "/etc/host-internal-ports-guard.nft")
+	for _, want := range []string{"10.0.0.0/8", "172.29.0.0/24", "203.0.113.20", "fd00::/64"} {
+		if !strings.Contains(portsNFT, want) {
+			t.Fatalf("host-internal-ports-guard.nft missing %q:\n%s", want, portsNFT)
+		}
+	}
+	for _, overlap := range []string{"172.29.0.10", "172.29.0.20", "10.0.1.10", "fd00::1"} {
+		if strings.Contains(portsNFT, overlap) {
+			t.Fatalf("host-internal-ports-guard.nft kept overlapping IP %q:\n%s", overlap, portsNFT)
+		}
+	}
+}

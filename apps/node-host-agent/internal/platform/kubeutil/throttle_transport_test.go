@@ -147,3 +147,58 @@ func TestRunReflectorStretchesBackoffUnderAPIPressure(t *testing.T) {
 		t.Fatalf("got stretched sleeps %v, want [%v]", sleeps, 2*censusMinRetryWait)
 	}
 }
+
+func TestAPIPressureTrackerIgnoresPodEvictionPDB429(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	tr := NewAPIPressureTracker(APIPressureConfig{
+		Window:            60 * time.Second,
+		ThrottleThreshold: 1,
+		Now:               func() time.Time { return now },
+	})
+	rt := tr.WrapTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/eviction") && r.URL.Query().Get("code") == "503" {
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+		}
+		return &http.Response{StatusCode: http.StatusTooManyRequests, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	}))
+
+	ctx := context.Background()
+	evictReq, _ := http.NewRequestWithContext(ctx, http.MethodPost,
+		"https://apiserver/api/v1/namespaces/prod/pods/web-0/eviction", nil)
+	for range 5 {
+		if resp, err := rt.RoundTrip(evictReq); err == nil && resp != nil {
+			_ = resp.Body.Close()
+		}
+	}
+	if stats := tr.Stats(now); stats.ThrottleCount != 0 || stats.UnderPressure {
+		t.Fatalf("PDB 429 on POST /pods/.../eviction must not count as throttle: %+v", stats)
+	}
+
+	// HTTP 503 on eviction MUST still count as apiserver pressure.
+	evict503, _ := http.NewRequestWithContext(ctx, http.MethodPost,
+		"https://apiserver/api/v1/namespaces/prod/pods/web-0/eviction?code=503", nil)
+	if resp, err := rt.RoundTrip(evict503); err == nil && resp != nil {
+		_ = resp.Body.Close()
+	}
+	if stats := tr.Stats(now); stats.ThrottleCount != 1 || !stats.UnderPressure {
+		t.Fatalf("503 on eviction must count as throttle: %+v", stats)
+	}
+
+	// HTTP 429 on non-eviction pod POST MUST still count as apiserver throttle.
+	tr2 := NewAPIPressureTracker(APIPressureConfig{
+		Window:            60 * time.Second,
+		ThrottleThreshold: 1,
+		Now:               func() time.Time { return now },
+	})
+	rt2 := tr2.WrapTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusTooManyRequests, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	}))
+	podReq, _ := http.NewRequestWithContext(ctx, http.MethodPost,
+		"https://apiserver/api/v1/namespaces/prod/pods", nil)
+	if resp, err := rt2.RoundTrip(podReq); err == nil && resp != nil {
+		_ = resp.Body.Close()
+	}
+	if stats := tr2.Stats(now); stats.ThrottleCount != 1 || !stats.UnderPressure {
+		t.Fatalf("429 on POST /pods must count as throttle: %+v", stats)
+	}
+}

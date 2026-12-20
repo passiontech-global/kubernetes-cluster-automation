@@ -31,11 +31,22 @@ const (
 	distCSICephOSDUtilMax  = 0.85
 	distCSICephEventReason = "CephClusterDegraded"
 
-	distCSICephReasonHealthErr      = "health_err"
-	distCSICephReasonHealthWarn     = "health_warn"
-	distCSICephReasonPGInactive     = "pg_inactive"
-	distCSICephReasonOSDNearfull    = "osd_nearfull"
-	distCSICephReasonMDSHungClients = "mds_hung_clients"
+	distCSICephReasonHealthErr             = "health_err"
+	distCSICephReasonHealthWarn            = "health_warn"
+	distCSICephReasonPGInactive            = "pg_inactive"
+	distCSICephReasonOSDNearfull           = "osd_nearfull"
+	distCSICephReasonMDSHungClients        = "mds_hung_clients"
+	distCSICephReasonMonClockSkew          = "mon_clock_skew"
+	distCSICephReasonOSDSlowOps            = "osd_slow_ops"
+	distCSICephReasonPGAutoscalerWarn      = "pg_autoscaler_warn"
+	distCSICephReasonBlueStoreError        = "bluestore_error"
+	distCSICephReasonOSDFlapping           = "osd_flapping"
+	distCSICephReasonPGAutoscalerThrash    = "pg_autoscaler_oscillation"
+	distCSICephReasonOSDReadLatencyHigh    = "osd_read_latency_high"
+	distCSICephOSDFlapMinChanges           = 3.0
+	distCSICephPGAutoOscillationMinChanges = 3.0
+	distCSICephPGAutoOscillationSweeps     = 3
+	distCSICephOSDReadLatencyMaxSeconds    = 0.1
 )
 
 var distCSIGVRCephCluster = schema.GroupVersionResource{
@@ -107,6 +118,10 @@ func (c *distCSILockGuardCheck) scanCephClusterHealth(
 					addCephFinding(findings, ns, name, distCSICephReasonMDSHungClients,
 						fmt.Sprintf("CephCluster %s/%s reports hung/slow CephFS MDS client health detail", ns, name))
 				}
+				for _, r := range cephDeepHealthDetailReasons(cr.Object) {
+					addCephFinding(findings, ns, name, r,
+						fmt.Sprintf("CephCluster %s/%s status.ceph.details reports %s", ns, name, r))
+				}
 			}
 		case kube.IsCRDAbsent(err) || apierrors.IsForbidden(err):
 			// Clean no-op when Rook-Ceph CRD is absent.
@@ -127,9 +142,14 @@ func (c *distCSILockGuardCheck) scanCephClusterHealth(
 			{Name: distCSICephReasonPGInactive, Query: `ceph_pg_inactive > 0`, Optional: true},
 			{Name: distCSICephReasonOSDNearfull, Query: `ceph_osd_utilization > 0.85`, Optional: true},
 			{Name: distCSICephReasonMDSHungClients, Query: `ceph_mds_slow_requests > 0 or ceph_mds_client_hung > 0 or ceph_health_detail{name=~"MDS_CLIENT.*|MDS_SLOW_REQUEST.*"} > 0`, Optional: true},
+			{Name: "ceph_deep_health_detail", Query: `ceph_health_detail{name=~"MON_CLOCK_SKEW|OSD_SLOW_OPS|PG_AUTOSCALER.*|BLUESTORE_.*"} > 0`, Optional: true},
+			{Name: distCSICephReasonOSDFlapping, Query: `changes(ceph_osd_up[15m]) >= 3`, Optional: true},
+			{Name: distCSICephReasonPGAutoscalerThrash, Query: `changes(ceph_pool_pg_num[1h]) >= 3`, Optional: true},
+			{Name: distCSICephReasonOSDReadLatencyHigh, Query: `(rate(ceph_osd_op_r_latency_sum[5m]) / (rate(ceph_osd_op_r_latency_count[5m]) > 0)) > 0.1`, Optional: true},
 		},
 	})
 	var promPGDegraded, promOSDDegraded, promMDSDegraded bool
+	var promDetailDegraded, promFlapDegraded, promPGAutoDegraded, promLatDegraded bool
 	if sw.Skipped() {
 		if sw.Degraded() {
 			err := sw.Err
@@ -140,6 +160,10 @@ func (c *distCSILockGuardCheck) scanCephClusterHealth(
 			promPGDegraded = true
 			promOSDDegraded = true
 			promMDSDegraded = true
+			promDetailDegraded = true
+			promFlapDegraded = true
+			promPGAutoDegraded = true
+			promLatDegraded = true
 			log.V(1).Info("Ceph PromQL degraded — carrying active Ceph gauges", "error", err)
 		} else {
 			log.V(1).Info("Ceph PromQL skipped — prometheus unconfigured")
@@ -164,6 +188,24 @@ func (c *distCSILockGuardCheck) scanCephClusterHealth(
 			defaultNS, defaultCluster, distCSICephReasonMDSHungClients,
 			func(ns, cluster string, v float64) string {
 				return fmt.Sprintf("CephCluster %s/%s has hung/slow CephFS MDS clients (value=%.0f)", ns, cluster, v)
+			}, findings)
+
+		promDetailDegraded = collectCephHealthDetailPromSamples(log, rep, sw.At(3), defaultNS, defaultCluster, findings)
+
+		promFlapDegraded = collectCephPromSamples(log, rep, sw.At(4),
+			func(s promq.Sample) bool { return s.Value >= distCSICephOSDFlapMinChanges },
+			defaultNS, defaultCluster, distCSICephReasonOSDFlapping,
+			func(ns, cluster string, v float64) string {
+				return fmt.Sprintf("CephCluster %s/%s OSD flapping (%.0f state changes in 15m)", ns, cluster, v)
+			}, findings)
+
+		promPGAutoDegraded = c.collectCephPGAutoscalerOscillation(log, rep, sw.At(5), defaultNS, defaultCluster, findings)
+
+		promLatDegraded = collectCephPromSamples(log, rep, sw.At(6),
+			func(s promq.Sample) bool { return s.Value > distCSICephOSDReadLatencyMaxSeconds },
+			defaultNS, defaultCluster, distCSICephReasonOSDReadLatencyHigh,
+			func(ns, cluster string, v float64) string {
+				return fmt.Sprintf("CephCluster %s/%s OSD read latency %.3fs (>0.1s)", ns, cluster, v)
 			}, findings)
 	}
 
@@ -201,7 +243,8 @@ func (c *distCSILockGuardCheck) scanCephClusterHealth(
 		})
 	}
 
-	if crScanFailed || promPGDegraded || promOSDDegraded || promMDSDegraded {
+	if crScanFailed || promPGDegraded || promOSDDegraded || promMDSDegraded ||
+		promDetailDegraded || promFlapDegraded || promPGAutoDegraded || promLatDegraded {
 		cephRep.CarryLedgerTo(&c.emittedCeph, "ceph telemetry unavailable", rep, func(key string, lv []string) bool {
 			if _, fresh := findings[key]; fresh || len(lv) < 3 {
 				return false
@@ -215,6 +258,15 @@ func (c *distCSILockGuardCheck) scanCephClusterHealth(
 				return promOSDDegraded
 			case distCSICephReasonMDSHungClients:
 				return crScanFailed || promMDSDegraded
+			case distCSICephReasonMonClockSkew, distCSICephReasonOSDSlowOps,
+				distCSICephReasonPGAutoscalerWarn, distCSICephReasonBlueStoreError:
+				return crScanFailed || promDetailDegraded
+			case distCSICephReasonOSDFlapping:
+				return promFlapDegraded
+			case distCSICephReasonPGAutoscalerThrash:
+				return promPGAutoDegraded
+			case distCSICephReasonOSDReadLatencyHigh:
+				return promLatDegraded
 			default:
 				return false
 			}
@@ -243,6 +295,110 @@ func hasCephHungMDSDetail(obj map[string]any) bool {
 			strings.HasPrefix(upper, "MDS_SLOW_REQUEST") ||
 			strings.HasPrefix(upper, "MDS_HEALTH_CLIENT") {
 			return true
+		}
+	}
+	return false
+}
+
+func cephDeepHealthDetailReason(code string) string {
+	upper := strings.ToUpper(strings.TrimSpace(code))
+	switch {
+	case upper == "MON_CLOCK_SKEW":
+		return distCSICephReasonMonClockSkew
+	case upper == "OSD_SLOW_OPS":
+		return distCSICephReasonOSDSlowOps
+	case strings.HasPrefix(upper, "PG_AUTOSCALER"):
+		return distCSICephReasonPGAutoscalerWarn
+	case strings.HasPrefix(upper, "BLUESTORE_"):
+		return distCSICephReasonBlueStoreError
+	default:
+		return ""
+	}
+}
+
+func cephDeepHealthDetailReasons(obj map[string]any) []string {
+	details, found := k8smeta.NestedMap(obj, "status", "ceph", "details")
+	if !found {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for code := range details {
+		if r := cephDeepHealthDetailReason(code); r != "" && !seen[r] {
+			seen[r] = true
+			out = append(out, r)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func collectCephHealthDetailPromSamples(
+	log logr.Logger,
+	rep *probefw.SweepReport,
+	res probefw.PromQueryResult,
+	defaultNS, defaultCluster string,
+	findings map[string]cephDegradedFinding,
+) bool {
+	if res.Err != nil {
+		rep.InfraErr(fmt.Errorf("ceph deep_health_detail PromQL: %w", res.Err))
+		log.Info("WARN: Ceph health_detail PromQL query failed — signal inconclusive", "error", res.Err)
+		return true
+	}
+	for _, s := range res.Samples {
+		if s.Value <= 0 {
+			continue
+		}
+		code := s.Label("name")
+		reason := cephDeepHealthDetailReason(code)
+		if reason == "" {
+			continue
+		}
+		ns := cmp.Or(s.Namespace(), defaultNS, "rook-ceph")
+		cluster := cmp.Or(s.Label("ceph_cluster", "rook_cluster", "cluster"), defaultCluster, "rook-ceph")
+		addCephFinding(findings, ns, cluster, reason,
+			fmt.Sprintf("CephCluster %s/%s health_detail %s active", ns, cluster, code))
+	}
+	return false
+}
+
+func (c *distCSILockGuardCheck) collectCephPGAutoscalerOscillation(
+	log logr.Logger,
+	rep *probefw.SweepReport,
+	res probefw.PromQueryResult,
+	defaultNS, defaultCluster string,
+	findings map[string]cephDegradedFinding,
+) bool {
+	if res.Err != nil {
+		rep.InfraErr(fmt.Errorf("ceph pg_autoscaler_oscillation PromQL: %w", res.Err))
+		log.Info("WARN: Ceph PG autoscaler PromQL query failed — signal inconclusive", "error", res.Err)
+		return true
+	}
+	if c.cephPGAutoStreak == nil {
+		c.cephPGAutoStreak = make(map[string]int)
+	}
+	active := make(map[string]bool)
+	for _, s := range res.Samples {
+		if s.Value < distCSICephPGAutoOscillationMinChanges {
+			continue
+		}
+		ns := cmp.Or(s.Namespace(), defaultNS, "rook-ceph")
+		cluster := cmp.Or(s.Label("ceph_cluster", "rook_cluster", "cluster"), defaultCluster, "rook-ceph")
+		k := ns + "/" + cluster
+		if active[k] {
+			continue
+		}
+		active[k] = true
+		c.cephPGAutoStreak[k]++
+		if c.cephPGAutoStreak[k] >= distCSICephPGAutoOscillationSweeps {
+			addCephFinding(findings, ns, cluster, distCSICephReasonPGAutoscalerThrash,
+				fmt.Sprintf("CephCluster %s/%s PG autoscaler oscillating across %d consecutive sweeps (changes(ceph_pool_pg_num[1h])=%.0f)",
+					ns, cluster, c.cephPGAutoStreak[k], s.Value))
+		}
+	}
+	for k := range c.cephPGAutoStreak {
+		if !active[k] {
+			delete(c.cephPGAutoStreak, k)
 		}
 	}
 	return false

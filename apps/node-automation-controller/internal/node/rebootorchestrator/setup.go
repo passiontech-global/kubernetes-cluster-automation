@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -42,6 +43,7 @@ type Hooks struct {
 	StatefulDrainSafe func() bool
 	Now               shared.Clock
 	Policy            *heal.Policy
+	Maintenance       *maintenance.Verdict
 }
 
 type config struct {

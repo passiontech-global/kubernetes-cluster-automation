@@ -178,9 +178,9 @@ func dynName() string { return "X" }
 	if err != nil {
 		t.Fatalf("ScanTree: %v", err)
 	}
-	// dynName(), keys[0], and ext{}.Key() must land in Unresolved, while
-	// selector envnames.Foo stays quiet.
-	if len(res.Unresolved) != 3 {
-		t.Fatalf("Unresolved = %v (count=%d), want 3", res.Unresolved, len(res.Unresolved))
+	// dynName(), keys[0], non-contract selector envnames.Foo, and ext{}.Key()
+	// must all land in Unresolved.
+	if len(res.Unresolved) != 4 {
+		t.Fatalf("Unresolved = %v (count=%d), want 4", res.Unresolved, len(res.Unresolved))
 	}
 }

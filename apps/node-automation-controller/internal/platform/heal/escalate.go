@@ -330,12 +330,43 @@ func (c *escalationClient) enqueue(ev EscalationEvent) {
 					delete(c.lastSent, k)
 				}
 			}
+			// If still at cap after expiry sweep (e.g., pod churn storm where
+			// all entries remain within cooldown), evict oldest entries down
+			// to half capacity so len(c.lastSent) stays strictly bounded and
+			// subsequent enqueues do not spin O(N²) under c.mu.Lock().
+			if len(c.lastSent) >= maxEscalationDedupeEntries {
+				evictOldestEscalationEntries(c.lastSent, maxEscalationDedupeEntries/2)
+			}
 		}
 		c.lastSent[key] = now
 		c.mu.Unlock()
 	default:
 		c.mu.Unlock()
 		c.policy.recordEscalationDropped(EscalationDropReasonQueueFull)
+	}
+}
+
+func evictOldestEscalationEntries(m map[escalationDedupeKey]time.Time, targetLen int) {
+	if targetLen < 0 {
+		targetLen = 0
+	}
+	if len(m) <= targetLen {
+		return
+	}
+	type entry struct {
+		key escalationDedupeKey
+		at  time.Time
+	}
+	entries := make([]entry, 0, len(m))
+	for k, ts := range m {
+		entries = append(entries, entry{key: k, at: ts})
+	}
+	slices.SortFunc(entries, func(a, b entry) int {
+		return a.at.Compare(b.at)
+	})
+	evict := len(entries) - targetLen
+	for i := range evict {
+		delete(m, entries[i].key)
 	}
 }
 

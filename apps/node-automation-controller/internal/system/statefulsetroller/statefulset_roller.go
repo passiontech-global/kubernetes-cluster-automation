@@ -166,7 +166,7 @@ func (r *statefulSetOnDeleteRoller) run(ctx context.Context) error {
 	// driftSince as settled, gone, or de-opted.
 	drifting := map[string]bool{}
 	err := kube.ListEach(ctx,
-		metav1.ListOptions{Limit: kube.DefaultListPageSize},
+		metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
 		kube.StatefulSets(r.cs, metav1.NamespaceAll),
 		func(page []appsv1.StatefulSet) error {
 			for i := range page {

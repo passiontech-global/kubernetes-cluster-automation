@@ -1,7 +1,7 @@
 package telegram
 
 import (
-	"encoding/json"
+	json "encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,7 +14,7 @@ func TestSendHTMLAndNoTokenLeak(t *testing.T) {
 	var gotPayload map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
-		_ = json.NewDecoder(r.Body).Decode(&gotPayload)
+		_ = json.UnmarshalRead(r.Body, &gotPayload)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
@@ -97,7 +97,7 @@ func TestTruncateHTMLClosesTagsAndEntityFallback(t *testing.T) {
 	var payloads []map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var p map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&p)
+		_ = json.UnmarshalRead(r.Body, &p)
 		payloads = append(payloads, p)
 		if len(payloads) == 1 {
 			w.WriteHeader(http.StatusBadRequest)

@@ -271,6 +271,17 @@ func TestPeerConntrackFlushHonoursNebulaPort(t *testing.T) {
 	}
 }
 
+func TestPeerConntrackFlushIPv6UsesFamilyFlag(t *testing.T) {
+	e := overlayEnv(t, nil)
+	e.n.flushPeerNebulaConntrack(context.Background(), checkNebula, "2001:db8::42")
+	if !e.host.Ran("conntrack -D -f ipv6 -p udp --dport 45670 -d 2001:db8::42") {
+		t.Fatalf("missing -f ipv6 -d flush, cmds=%v", e.host.Cmds())
+	}
+	if !e.host.Ran("conntrack -D -f ipv6 -p udp --dport 45670 -s 2001:db8::42") {
+		t.Fatalf("missing -f ipv6 -s flush, cmds=%v", e.host.Cmds())
+	}
+}
+
 func TestPeerConntrackFlushBestEffort(t *testing.T) {
 	e := overlayEnv(t, nil)
 	e.tcpOK["8.8.8.8:53"] = false

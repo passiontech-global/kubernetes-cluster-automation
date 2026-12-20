@@ -43,7 +43,7 @@ func (c *cyc) convergeFstrimTimer() {
 	r, ctx := c.r, c.ctx
 	_, _ = r.removeManaged(cronHourlyFree)
 	if c.vb("fstrim_timer_enabled") {
-		if !r.unitFileExists(fstrimTimerUnit) {
+		if !r.unitExists(ctx, fstrimTimerUnit) {
 			logger().Warn("base: fstrim_timer_enabled=true but fstrim.timer unit not found — skipped")
 			return
 		}

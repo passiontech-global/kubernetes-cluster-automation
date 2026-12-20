@@ -31,6 +31,8 @@ func Cmd(ctx context.Context, args []string) int {
 		"etcd client endpoint")
 	forceOffline := fs.Bool("force-offline", false,
 		"skip the online defrag attempt, go straight to offline defrag")
+	allowCorrupt := fs.Bool("allow-corrupt", false,
+		"break-glass: allow compact/defrag/disarm even when etcd reports a CORRUPT alarm")
 	if code, ok := opsx.Parse(fs, args); !ok {
 		return code
 	}
@@ -39,6 +41,7 @@ func Cmd(ctx context.Context, args []string) int {
 			K0sDir:       *k0sDir,
 			Endpoint:     *endpoint,
 			ForceOffline: *forceOffline,
+			AllowCorrupt: *allowCorrupt,
 		}, os.Stdout)
 	})
 }

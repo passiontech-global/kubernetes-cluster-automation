@@ -2,7 +2,7 @@ package apiserver
 
 import (
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -215,15 +215,21 @@ func TestEtcdClusterHealthGuardPromQueryErrorReportsInfraWithoutPriorAlert(t *te
 	t.Cleanup(etcdClusterIssueGauge.Reset)
 
 	var queries atomic.Int32
+	errSent := make(chan struct{})
+	var errOnce sync.Once
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		q := r.FormValue("query")
 		queries.Add(1)
 		if strings.Contains(q, "etcd_mvcc_db_total_size_in_bytes") {
 			w.WriteHeader(http.StatusInternalServerError)
+			errOnce.Do(func() { close(errSent) })
 			return
 		}
-		time.Sleep(20 * time.Millisecond)
+		select {
+		case <-errSent:
+		case <-r.Context().Done():
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))
 	}))
@@ -312,7 +318,7 @@ func TestEtcdClusterHealthGuardEscalatesCorruptAndLeaderLearner(t *testing.T) {
 	)
 	escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var ev heal.EscalationEvent
-		if json.NewDecoder(r.Body).Decode(&ev) == nil {
+		if json.UnmarshalRead(r.Body, &ev) == nil {
 			mu.Lock()
 			evts = append(evts, ev)
 			mu.Unlock()
@@ -419,7 +425,7 @@ func TestEtcdClusterHealthGuardControlPlaneFreezeAndDegradedNoClear(t *testing.T
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		_ = json.MarshalWrite(w, map[string]any{
 			"status": "success",
 			"data": map[string]any{
 				"resultType": "vector",
@@ -537,7 +543,7 @@ func TestEtcdClusterHealthGuardNoHighWaterMarkOnScaleDown(t *testing.T) {
 			samples = []probetest.PromTestSample{{Labels: map[string]string{"cluster": "main", "member": "etcd-0"}, Value: 1024}}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		_ = json.MarshalWrite(w, map[string]any{
 			"status": "success",
 			"data": map[string]any{
 				"resultType": "vector",

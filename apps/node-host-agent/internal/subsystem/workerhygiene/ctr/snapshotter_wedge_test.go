@@ -254,3 +254,29 @@ func TestSnapshotterWedgeSkipsRestartWhenUnitMissing(t *testing.T) {
 		t.Fatalf("restarted nonexistent snapshotter unit; sdcmds=%v", e.SDCmds)
 	}
 }
+
+func TestSnapshotterWedgeDistinguishesParentCancelFromTimeout(t *testing.T) {
+	e := fixture(t)
+	sockDir := t.TempDir()
+	sockPath := filepath.Join(sockDir, "stargz-snapshotter.sock")
+	if err := os.WriteFile(sockPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.H.Cfg.Ctr.SnapshotterSockDir = sockDir
+	// Simulate gRPC returning a status error that does NOT wrap context.Canceled via errors.Is
+	// when the parent context is canceled during graceful shutdown.
+	e.H.Cfg.Seams.Probe.SnapshotterProbeFn = func(ctx context.Context, _, _ string, _ time.Duration) error {
+		return errors.New("rpc error: code = Canceled desc = context canceled")
+	}
+
+	chk := e.H.Check(wdeps.CheckCtrSnapshotter)
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	for range 4 {
+		chk.Run(cctx, &wdeps.CycleEnv{WorkerActive: true})
+	}
+	if e.H.State.Exists(latchdefs.LatchContainerdSnapshotterWedged) {
+		t.Fatal("parent context cancellation falsely latched ContainerdSnapshotterWedged")
+	}
+}

@@ -305,6 +305,25 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		Name: "node_agent_etcd_backup_valid",
 		Help: "1 when the latest scheduled embedded-etcd backup snapshot is <26h old, non-empty, passes off-node marker (if configured), and passes etcdctl snapshot status --write-out=json.",
 	})
+	d.ApiserverHeapPressureRatio = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_apiserver_heap_pressure_ratio",
+		Help: "Ratio of local kube-apiserver go_memstats_heap_inuse_bytes to GOMEMLIMIT or cgroup memory.max (-1 when unknown; observe-only).",
+	})
+	d.ApiserverHeapPressureRatio.Set(-1)
+	d.ApiserverGCCPURatio = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_apiserver_gc_cpu_ratio",
+		Help: "Fraction of local kube-apiserver CPU spent in Go GC (go_cpu_classes_gc_total_cpu_seconds_total / go_cpu_classes_total_cpu_seconds_total, fallback go_memstats_gc_cpu_fraction; -1 when unknown; observe-only).",
+	})
+	d.ApiserverGCCPURatio.Set(-1)
+	d.ApiserverEtcdCompactedEvents = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_apiserver_etcd_compacted_events",
+		Help: "Count of 'required revision has been compacted' lines in the local controller unit journal over the last 5m (observe-only).",
+	})
+	d.EtcdMVCCCompactionPauseSec = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_etcd_mvcc_compaction_pause_seconds",
+		Help: "Estimated p99 MVCC DB compaction pause duration from embedded etcd /metrics (-1 when unknown; observe-only).",
+	})
+	d.EtcdMVCCCompactionPauseSec.Set(-1)
 
 	h := &Hygiene{Deps: d}
 	if err := subframe.RegisterAll(reg,
@@ -315,7 +334,9 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		d.TerminatedWatchers, d.EtcdSnapAge, d.KonnReadyBackends,
 		d.CCMLeaseLoss, d.AuditBlockingMode, d.AuditRotationUnbounded,
 		d.KonnTLSSANMismatch, d.KonnTLSCertDaysRemaining,
-		d.EtcdBackupAgeSeconds, d.EtcdBackupValid); err != nil {
+		d.EtcdBackupAgeSeconds, d.EtcdBackupValid,
+		d.ApiserverHeapPressureRatio, d.ApiserverGCCPURatio,
+		d.ApiserverEtcdCompactedEvents, d.EtcdMVCCCompactionPauseSec); err != nil {
 		return nil, fmt.Errorf("register controllerhygiene metrics: %w", err)
 	}
 	if err := subframe.RegisterIfAbsent(reg, hoststate.NewHAProxyDrainCollector(d.DrainLedger)); err != nil {

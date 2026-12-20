@@ -1,7 +1,8 @@
 package jinja_test
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"fmt"
 	"math"
 	"strings"
@@ -723,11 +724,23 @@ func TestE2ETier2_JSONv2Compatibility(t *testing.T) {
 		if !strings.Contains(got, `"Invalid":"bad-`+"\ufffd"+`-utf8"`) {
 			t.Fatalf("expected invalid UTF-8 scrubbed to U+FFFD in Invalid field, got %q", got)
 		}
-		if !json.Valid([]byte(got)) {
+		if !jsontext.Value(got).IsValid() {
 			t.Fatalf("to_json emitted invalid JSON: %s", got)
 		}
 		var decoded payload
-		if err := json.Unmarshal([]byte(got), &decoded); err != nil {
+		durUnmarshaler := json.UnmarshalFromFunc(func(dec *jsontext.Decoder, d *time.Duration) error {
+			tok, err := dec.ReadToken()
+			if err != nil {
+				return err
+			}
+			n, err := tok.Int()
+			if err != nil {
+				return err
+			}
+			*d = time.Duration(n)
+			return nil
+		})
+		if err := json.Unmarshal([]byte(got), &decoded, json.WithUnmarshalers(durUnmarshaler)); err != nil {
 			t.Fatalf("json.Unmarshal(to_json output) failed: %v", err)
 		}
 		if decoded.Invalid != "bad-\ufffd-utf8" || decoded.Timeout != 5*time.Second {

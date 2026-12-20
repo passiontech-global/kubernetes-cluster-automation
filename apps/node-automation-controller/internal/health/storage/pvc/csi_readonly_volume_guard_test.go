@@ -2,7 +2,7 @@ package pvc
 
 import (
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -264,7 +264,7 @@ func TestCSIReadonlyVolumeGuardBlastRadiusHaltAndEscalate(t *testing.T) {
 			var evts []heal.EscalationEvent
 			escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var ev heal.EscalationEvent
-				if json.NewDecoder(r.Body).Decode(&ev) == nil {
+				if json.UnmarshalRead(r.Body, &ev) == nil {
 					mu.Lock()
 					evts = append(evts, ev)
 					mu.Unlock()
@@ -325,7 +325,7 @@ func TestCSIReadonlyVolumeGuard1hCooldownAnd6hRepeatEscalation(t *testing.T) {
 	var escEvts []heal.EscalationEvent
 	escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var ev heal.EscalationEvent
-		if json.NewDecoder(r.Body).Decode(&ev) == nil {
+		if json.UnmarshalRead(r.Body, &ev) == nil {
 			escMu.Lock()
 			escEvts = append(escEvts, ev)
 			escMu.Unlock()

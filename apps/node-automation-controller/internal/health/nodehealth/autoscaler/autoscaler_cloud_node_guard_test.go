@@ -3,7 +3,7 @@
 package autoscaler
 
 import (
-	"encoding/json"
+	json "encoding/json/v2"
 	"strconv"
 	"strings"
 	"testing"

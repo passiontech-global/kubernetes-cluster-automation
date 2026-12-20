@@ -54,3 +54,24 @@ func NewLinkerdProtocolDetectionStallCheck(d *probefw.Deps) probefw.Check {
 		Run:       c.run,
 	})
 }
+
+// NewMeshRetryStormGuardCheck builds the strictly observe-only service mesh
+// retry storm and retry policy posture guard (Wave 19, #13).
+func NewMeshRetryStormGuardCheck(d *probefw.Deps) probefw.Check {
+	c := &meshRetryStormGuardCheck{
+		Deps: d,
+		crdCadence: probefw.HeavyCadence{
+			Interval:   probefw.HeavyScanInterval,
+			StaggerKey: CheckNameMeshRetryStormGuard + "/crd",
+		},
+	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameMeshRetryStormGuard,
+		Gauge:         meshRetryStormGauge,
+		WhyPrefix:     "mesh retry storm / posture risk: ",
+		JoinSep:       ", ",
+		EventCooldown: meshRetryEventCooldown,
+		EventMaxSweep: meshRetryMaxEventsSweep,
+		Run:           c.run,
+	})
+}

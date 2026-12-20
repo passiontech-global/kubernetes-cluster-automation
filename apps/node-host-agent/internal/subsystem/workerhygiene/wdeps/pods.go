@@ -19,6 +19,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 )
 
 // podUIDCgroupRe matches the pod<uid> component inside a
@@ -120,6 +121,23 @@ func (d *Deps) DeletePodGraceful(ctx context.Context, p *corev1.Pod) error {
 			GracePeriodSeconds: ptr.To[int64](5),
 			Preconditions:      &metav1.Preconditions{UID: &p.UID},
 		})
+}
+
+// EvictPodGraceful stamps the pod-healed attribution and evicts the
+// pod through the policy/v1 Eviction subresource with a 5s grace
+// period and UID precondition so PodDisruptionBudgets are respected
+// and a same-name recycle cannot be evicted by mistake.
+func (d *Deps) EvictPodGraceful(ctx context.Context, p *corev1.Pod) error {
+	if d == nil || d.Cfg.Client == nil {
+		return errors.New("node-host-agent: no kubernetes client")
+	}
+	if p == nil {
+		return errors.New("node-host-agent: nil pod")
+	}
+	d.StampPodHealed(ctx, p.Namespace, p.Name)
+	ev := kubeutil.EvictPodV1(p)
+	ev.DeleteOptions.GracePeriodSeconds = ptr.To[int64](5)
+	return d.Cfg.Client.PolicyV1().Evictions(p.Namespace).Evict(ctx, ev)
 }
 
 // HoldLocalAction is the L1↔L3 maintenance gate every destructive

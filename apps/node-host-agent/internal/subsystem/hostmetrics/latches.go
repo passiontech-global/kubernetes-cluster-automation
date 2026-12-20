@@ -29,6 +29,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sys/unix"
@@ -37,6 +38,8 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
+
+const defaultLatchCycleTimeout = 25 * time.Second
 
 // Latches is the agent.Subsystem half of hostmetrics — the
 // scrape-independent latch-maintenance ticker. The Collector keeps
@@ -74,6 +77,11 @@ func (l *Latches) Run(ctx context.Context) {
 // cancel interrupts an in-flight dmesg/chronyc probe.
 func (l *Latches) refreshLatches(ctx context.Context) {
 	c := l.c
+	if timeout := c.cfg.CycleTimeout; timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	if avg60, ok := c.psiAvg60(); ok {
 		c.updateOverloadLatch(avg60)
 	}

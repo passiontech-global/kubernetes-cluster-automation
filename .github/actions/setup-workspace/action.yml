@@ -85,4 +85,9 @@ runs:
       # would disable workspace mode and make it a no-op).
       run: |
         env -u GOWORK go work sync
-        git diff --exit-code -- go.work go.work.sum
+        untracked=$(git ls-files --others --exclude-standard -- go.work go.work.sum)
+        if ! git diff --exit-code -- go.work go.work.sum || [ -n "$untracked" ]; then
+          git status --short -- go.work go.work.sum
+          [ -n "$untracked" ] && printf '%s\n' "$untracked"
+          exit 1
+        fi

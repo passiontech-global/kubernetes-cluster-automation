@@ -4,7 +4,7 @@ package pvc
 
 import (
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -728,7 +728,7 @@ func TestVolumeSnapshotLifecycleG9OrphanRetainObserveOnly(t *testing.T) {
 	var escEvts []heal.EscalationEvent
 	escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var ev heal.EscalationEvent
-		if json.NewDecoder(r.Body).Decode(&ev) == nil {
+		if json.UnmarshalRead(r.Body, &ev) == nil {
 			escMu.Lock()
 			escEvts = append(escEvts, ev)
 			escMu.Unlock()

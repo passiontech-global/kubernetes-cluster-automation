@@ -249,6 +249,18 @@ func TestDecodeHealthReportValidationAndFreshness(t *testing.T) {
 	if HealthReportFresh(rep, now, 10*time.Minute) {
 		t.Fatal("expected 11m old report to be stale")
 	}
+	rep.UpdatedAt = now.Add(30 * time.Second)
+	if !HealthReportFresh(rep, now, 10*time.Minute) {
+		t.Fatal("expected report 30s in future (within skew tolerance) to be fresh")
+	}
+	rep.UpdatedAt = now.Add(healthReportFutureSkew + time.Second)
+	if HealthReportFresh(rep, now, 10*time.Minute) {
+		t.Fatal("expected future-skewed report beyond tolerance to be stale")
+	}
+	rep.UpdatedAt = now.Add(24 * time.Hour)
+	if HealthReportFresh(rep, now, 10*time.Minute) {
+		t.Fatal("expected far-future report to be stale")
+	}
 	if HealthReportFresh(NodeHealthReport{SchemaVersion: 2, Node: "n1", UpdatedAt: now}, now, 10*time.Minute) {
 		t.Fatal("expected schema mismatch to be stale")
 	}

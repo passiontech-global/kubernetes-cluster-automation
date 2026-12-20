@@ -396,7 +396,9 @@ func TestHandshakeCancelsImmediatelyOnCtxCancel(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
-		time.Sleep(30 * time.Millisecond)
+		// Wait until the client writes its SSH version banner before cancelling.
+		var buf [1]byte
+		_, _ = c2.Read(buf[:])
 		cancel()
 	}()
 	start := time.Now()

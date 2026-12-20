@@ -7,9 +7,10 @@ package providers
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/fence-agents/internal/fencing"
@@ -78,7 +79,7 @@ func (s *datahubSession) SetPowerStatus(ctx context.Context, plug, action string
 	req, err := http.NewRequestWithContext(
 		ctx,
 		http.MethodPost,
-		fmt.Sprintf("%s/portal/vps/services/%s/action", s.client.BaseURL(), id),
+		fmt.Sprintf("%s/portal/vps/services/%s/action", s.client.BaseURL(), url.PathEscape(id)),
 		bytes.NewReader(body),
 	)
 	if err != nil {
@@ -88,7 +89,7 @@ func (s *datahubSession) SetPowerStatus(ctx context.Context, plug, action string
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
-	if _, _, err = fenceprobe.DoJSONAny(s.client.HTTPClient(), req, fenceprobe.DefaultMaxBodyBytes, true); err != nil {
+	if _, _, err = fenceprobe.DoJSONAny(s.client.HTTPClient(), req, fenceprobe.DefaultMaxBodyBytes, false); err != nil {
 		return tolerateAlreadyInState(ctx, action, err, func(gctx context.Context) (fencing.PowerState, error) {
 			return s.GetPowerStatus(gctx, plug)
 		})

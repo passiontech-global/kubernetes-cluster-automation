@@ -1,7 +1,7 @@
 package rollout
 
 import (
-	"encoding/json"
+	json "encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -152,7 +152,7 @@ func TestInitContainerWedgeAutoHealAndExclusions(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			defer r.Body.Close()
 			var ev heal.EscalationEvent
-			if err := json.NewDecoder(r.Body).Decode(&ev); err == nil {
+			if err := json.UnmarshalRead(r.Body, &ev); err == nil {
 				mu.Lock()
 				escalations = append(escalations, ev)
 				mu.Unlock()
@@ -197,16 +197,7 @@ func TestInitContainerWedgeAutoHealAndExclusions(t *testing.T) {
 			t.Fatalf("open TargetBreaker must block eviction, got %v", evs)
 		}
 
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			mu.Lock()
-			nEsc := len(escalations)
-			mu.Unlock()
-			if nEsc >= 1 {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
+		polBrk.ShutdownEscalation(t.Context())
 		mu.Lock()
 		defer mu.Unlock()
 		if len(escalations) == 0 || escalations[0].GuardrailReason != "init_container_wedge_breaker_open" {

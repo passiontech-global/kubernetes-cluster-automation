@@ -129,6 +129,8 @@ type Reporter struct {
 	rebootCleared        bool
 	spotProviderFound    bool
 	spotProvider         string
+	azureVMNameLoaded    bool
+	azureVMName          string
 	spotCoordUntil       time.Time
 	spotObserved         bool
 	spotImminent         bool

@@ -15,7 +15,7 @@ package gitops
 import (
 	"cmp"
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"fmt"
 	"slices"
 	"sort"

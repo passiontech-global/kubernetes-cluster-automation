@@ -1,7 +1,8 @@
 package aiworkload
 
 import (
-	"encoding/json"
+	"context"
+	json "encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -241,13 +242,15 @@ func TestGPUFleetStragglerXid63CordonRebootEscalateAndRMARecurrence(t *testing.T
 
 	var mu sync.Mutex
 	var escalations []heal.EscalationEvent
+	escCh := make(chan heal.EscalationEvent, 8)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer r.Body.Close()
 		var ev heal.EscalationEvent
-		if err := json.NewDecoder(r.Body).Decode(&ev); err == nil {
+		if err := json.UnmarshalRead(r.Body, &ev); err == nil {
 			mu.Lock()
 			escalations = append(escalations, ev)
 			mu.Unlock()
+			escCh <- ev
 		}
 		w.WriteHeader(http.StatusAccepted)
 	}))
@@ -297,7 +300,12 @@ func TestGPUFleetStragglerXid63CordonRebootEscalateAndRMARecurrence(t *testing.T
 	pol := heal.NewPolicy()
 	pol.ConfigureBudget(10, time.Hour)
 	pol.ConfigureTargetBreaker(3, time.Hour)
-	pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: srv.URL, Cooldown: time.Millisecond})
+	pol.ConfigureEscalation(heal.EscalationConfig{
+		WebhookURL: srv.URL,
+		Cooldown:   time.Millisecond,
+		Now:        func() time.Time { return d.Now() },
+	})
+	t.Cleanup(func() { pol.ShutdownEscalation(context.Background()) })
 	d.Policy = pol
 	chk := NewGPUFleetStragglerGuardCheck(d)
 	probetest.FreezeNow(d, now)
@@ -314,23 +322,15 @@ func TestGPUFleetStragglerXid63CordonRebootEscalateAndRMARecurrence(t *testing.T
 		t.Fatal("expected max 1 GPU node cordoned per sweep for Xid 63")
 	}
 
-	// Poll briefly for async escalation delivery.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		nEsc := len(escalations)
-		mu.Unlock()
-		if nEsc >= 1 {
-			break
+	// Wait deterministically for async escalation delivery.
+	select {
+	case ev := <-escCh:
+		if ev.GuardrailReason != "gpu_row_remap_pending_reboot" {
+			t.Fatalf("expected Xid 63 reboot escalation, got %+v", ev)
 		}
-		time.Sleep(10 * time.Millisecond)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Xid 63 reboot escalation")
 	}
-	mu.Lock()
-	if len(escalations) == 0 || escalations[0].GuardrailReason != "gpu_row_remap_pending_reboot" {
-		mu.Unlock()
-		t.Fatalf("expected Xid 63 reboot escalation, got %+v", escalations)
-	}
-	mu.Unlock()
 
 	// Clear gpu-x63-b so sweeps act on gpu-x63-a deterministically.
 	_ = cs.CoreV1().Nodes().Delete(t.Context(), "gpu-x63-b", metav1.DeleteOptions{})
@@ -379,7 +379,6 @@ func TestGPUFleetStragglerXid63CordonRebootEscalateAndRMARecurrence(t *testing.T
 	if _, err := cs.CoreV1().Nodes().Update(t.Context(), gotA, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(5 * time.Millisecond)
 
 	probetest.FreezeNow(d, tRec)
 	d.InvalidateNodes(t.Context())
@@ -391,23 +390,14 @@ func TestGPUFleetStragglerXid63CordonRebootEscalateAndRMARecurrence(t *testing.T
 			gotRMA.Spec.Unschedulable, gotRMA.Annotations)
 	}
 
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		foundRMA := false
-		for _, e := range escalations {
-			if e.GuardrailReason == "gpu_row_remap_rma_required" && strings.EqualFold(e.Severity, "critical") {
-				foundRMA = true
-			}
-		}
-		mu.Unlock()
-		if foundRMA {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	pol.ShutdownEscalation(t.Context())
 	mu.Lock()
 	defer mu.Unlock()
+	for _, e := range escalations {
+		if e.GuardrailReason == "gpu_row_remap_rma_required" && strings.EqualFold(e.Severity, "critical") {
+			return
+		}
+	}
 	t.Fatalf("expected critical RMA escalation, got %+v", escalations)
 }
 

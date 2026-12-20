@@ -308,8 +308,11 @@ func writeJSONAt(v any, b *strings.Builder, depth int, steps *int) error {
 		}
 	}
 	// Non-jinja container types (and the scalars the fast path
-	// defers) marshal exactly as encoding/json handled them before —
-	// including HTML escaping and json.Marshaler support.
+	// defers) marshal with jsonv2.Marshal plus v1 compatibility
+	// options (OmitEmptyWithLegacySemantics, FormatDurationAsNano,
+	// FormatByteArrayAsArray, CallMethodsWithLegacySemantics live
+	// exclusively in encoding/json in Go 1.27) so to_json preserves
+	// the contract tested by TestJSONv2AndDirectFromJSON.
 	bb, err := jsonv2.Marshal(v,
 		jsonv1.DefaultOptionsV1(),
 		jsonv2.Deterministic(true),

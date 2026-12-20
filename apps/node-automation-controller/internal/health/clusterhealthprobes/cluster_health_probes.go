@@ -1,5 +1,5 @@
 // cluster_health_probes.go — the sweep module root: Setup and the
-// prober. The 151 checks it drives live in per-domain subpackages
+// prober. The 160 checks it drives live in per-domain subpackages
 // under internal/health on top of the shared probefw framework (checks
 // needing longer deadlines such as kine-cnpg-maint implement
 // probefw.PerCheckTimeoutProvider); the roster itself is a registry
@@ -492,7 +492,7 @@ func (p *clusterHealthProber) run(ctx context.Context) error {
 				if !o.shed {
 					p.lastOutcome[o.name] = o.pass
 				}
-				p.report(o.name, o.pass)
+				p.report(o.name, o.pass, o.shed)
 				// A check FAIL is the product — it is reported via
 				// metrics and logged, never as a run error. Only
 				// apiserver/client failures count against the
@@ -517,6 +517,12 @@ func (p *clusterHealthProber) run(ctx context.Context) error {
 	}
 	wg.Wait()
 	cancelSweep()
+	// Join any background snapshot memo flights (e.g. from checks that timed out
+	// mid-LIST) bounded by a short shutdown cap so goroutines drain cleanly
+	// without allowing a wedged transport to stall sweep teardown forever.
+	waitCtx, waitCancel := context.WithTimeout(context.WithoutCancel(ctx), p.flightShutdownCap())
+	probefw.WaitSweepSnapshotFlights(waitCtx)
+	waitCancel()
 
 	// A cancelled sweep context (SIGTERM during rollout/shutdown) is
 	// not a health signal: emitting FAIL=1 or a run error now would
@@ -563,6 +569,18 @@ func (p *clusterHealthProber) run(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+const maxSweepFlightShutdownCap = 5 * time.Second
+
+// flightShutdownCap returns the bounded wait window for joining background
+// snapshot memo flights after cancelSweep(): 5s in production (PerCheck=2m),
+// scaled down proportionally for short-PerCheck tests.
+func (p *clusterHealthProber) flightShutdownCap() time.Duration {
+	if p.Cfg.Timeouts.PerCheck > 0 {
+		return min(max(p.Cfg.Timeouts.PerCheck*2, 50*time.Millisecond), maxSweepFlightShutdownCap)
+	}
+	return maxSweepFlightShutdownCap
 }
 
 // runCheckIsolated runs one check under its PerCheck deadline with a
@@ -612,9 +630,13 @@ func runCheckIsolated(entry checkEntry, ctx context.Context,
 }
 
 // report updates the kuberhealthy-compatible series for one check.
-func (p *clusterHealthProber) report(name string, ok bool) {
+// When shed is true (skipped due to API pressure), lastPass is NOT refreshed
+// so kuberhealthy_check_seconds_since_success ages honestly under sustained
+// shedding instead of falsely resetting to 0 (while keeping prior status and
+// series presence intact so alerts never observe missing series).
+func (p *clusterHealthProber) report(name string, ok, shed bool) {
 	now := p.Now()
-	if ok {
+	if ok && !shed {
 		p.lastPass[name] = now
 	}
 	// Lazy seed: a check with no recorded pass yet counts staleness

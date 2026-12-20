@@ -7,7 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -37,7 +37,7 @@ func (b *Bridge) ServeMux() *http.ServeMux {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		if b.workerAlive.Load() && isValidHTTPURL(b.cfg.HolmesURL) &&
 			(b.cfg.TelegramAPIBase == "" || isValidHTTPURL(b.cfg.TelegramAPIBase)) &&
-			b.cfg.TelegramBotToken != "" {
+			b.cfg.TelegramBotToken != "" && strings.TrimSpace(b.cfg.TelegramChatID) != "" {
 			_, _ = w.Write([]byte("ready\n"))
 			return
 		}
@@ -249,6 +249,7 @@ func (b *Bridge) buildAlertmanagerNormalJob(fresh []map[string]any, omitted int,
 		Prompt:          buildAlertmanagerPromptWithOmitted(fresh, b.cfg.ClusterName, omitted),
 		Severity:        highestAlertSeverity(fresh),
 		FallbackSummary: buildAlertmanagerFallbackSummaryWithOmitted(fresh, omitted),
+		AlertNames:      names,
 		Priority:        prio,
 		DedupKeys:       reservedKeys,
 		ReservedAt:      reservedAt,
@@ -315,12 +316,17 @@ func (b *Bridge) prepareFluxJob(w http.ResponseWriter, raw []byte) (Job, []storm
 		prio = priorityHigh
 	}
 	sa := stormAlertFromFlux(payload, k, reservedAt, b.now())
+	var fluxAlertNames []string
+	if reason := strings.TrimSpace(strVal(payload["reason"])); reason != "" {
+		fluxAlertNames = []string{reason}
+	}
 	return Job{
 		Source:          "flux",
 		Title:           RedactSensitiveText(fmt.Sprintf("Flux %s/%s/%s", strOr(involved["kind"], "?"), strOr(involved["namespace"], "-"), strOr(involved["name"], "?"))),
 		Prompt:          BuildFluxPrompt(payload, b.cfg.ClusterName),
 		Severity:        strings.ToLower(strings.TrimSpace(strOr(payload["severity"], "error"))),
 		FallbackSummary: BuildFluxFallbackSummary(payload),
+		AlertNames:      fluxAlertNames,
 		Priority:        prio,
 		DedupKeys:       reservedKeys,
 		ReservedAt:      reservedAt,
@@ -329,14 +335,15 @@ func (b *Bridge) prepareFluxJob(w http.ResponseWriter, raw []byte) (Job, []storm
 
 func (b *Bridge) prepareSelfHealJob(w http.ResponseWriter, raw []byte) (Job, []stormAlert, []string, time.Time, *SelfHealPayload, bool) {
 	var sh SelfHealPayload
-	if err := json.Unmarshal(raw, &sh); err != nil {
+	if err := json.Unmarshal(raw, &sh, json.MatchCaseInsensitiveNames(true)); err != nil {
 		b.incWebhook("selfheal", "invalid")
 		writeJSONStatus(w, http.StatusBadRequest, `{"error":"invalid selfheal JSON payload"}`+"\n")
 		return Job{}, nil, nil, time.Time{}, nil, false
 	}
 	if err := validateSelfHealPayload(sh); err != nil {
 		b.incWebhook("selfheal", "invalid")
-		writeJSONStatus(w, http.StatusBadRequest, fmt.Sprintf(`{"error":%q}`+"\n", err.Error()))
+		errBody, _ := json.Marshal(map[string]string{"error": err.Error()})
+		writeJSONStatus(w, http.StatusBadRequest, string(errBody)+"\n")
 		return Job{}, nil, nil, time.Time{}, nil, false
 	}
 	// Clamp and redact optional forensic snippets immediately upon ingest so
@@ -367,12 +374,20 @@ func (b *Bridge) prepareSelfHealJob(w http.ResponseWriter, raw []byte) (Job, []s
 		prio = priorityHigh
 	}
 	sa := stormAlertFromSelfHeal(sh, k, reservedAt, b.now())
+	var shAlertNames []string
+	if gr := strings.TrimSpace(sh.GuardrailReason); gr != "" {
+		shAlertNames = append(shAlertNames, gr)
+	}
+	if sm := strings.TrimSpace(sh.SourceModule); sm != "" && sm != strings.TrimSpace(sh.GuardrailReason) {
+		shAlertNames = append(shAlertNames, sm)
+	}
 	return Job{
 		Source:          "selfheal",
 		Title:           BuildSelfHealTitle(sh),
 		Prompt:          BuildSelfHealPrompt(sh, b.cfg.ClusterName),
 		Severity:        normalizedSelfHealSeverity(sh.Severity),
 		FallbackSummary: BuildSelfHealFallbackSummary(sh),
+		AlertNames:      shAlertNames,
 		Priority:        prio,
 		DedupKeys:       reservedKeys,
 		ReservedAt:      reservedAt,
@@ -380,26 +395,43 @@ func (b *Bridge) prepareSelfHealJob(w http.ResponseWriter, raw []byte) (Job, []s
 }
 
 func (b *Bridge) maybeSendSelfHealCriticalAlertAsync(p SelfHealPayload) {
+	key := ""
+	var reservedAt time.Time
 	if b.cfg.DedupTTL > 0 {
-		if ok, _ := b.fastPathDedup.reserveOne(SelfHealDedupKey(p), b.now()); !ok {
+		key = SelfHealDedupKey(p)
+		ok, ts := b.fastPathDedup.reserveOne(key, b.now())
+		if !ok {
 			return
 		}
+		reservedAt = ts
 	}
-	b.sendSelfHealCriticalAlertAsync(p)
+	b.sendSelfHealCriticalAlertItem(fastPathItem{
+		payload:    p,
+		dedupKey:   key,
+		reservedAt: reservedAt,
+	})
 }
 
 func (b *Bridge) sendSelfHealCriticalAlertAsync(p SelfHealPayload) {
+	b.sendSelfHealCriticalAlertItem(fastPathItem{payload: p})
+}
+
+func (b *Bridge) sendSelfHealCriticalAlertItem(item fastPathItem) {
 	b.fastPathMu.Lock()
 	if len(b.fastPathQueue) >= defaultFastPathQueueSize {
 		b.fastPathMu.Unlock()
+		b.fastPathDroppedTotal.Add(1)
+		if b.cfg.DedupTTL > 0 && item.dedupKey != "" && !item.reservedAt.IsZero() {
+			b.fastPathDedup.rollback([]string{item.dedupKey}, item.reservedAt)
+		}
 		logx.For("holmesgpt-bridge").Warn("selfheal fast-path queue full; skipping immediate telegram alert",
 			"source", "selfheal",
-			"title", BuildSelfHealTitle(p),
+			"title", BuildSelfHealTitle(item.payload),
 		)
 		return
 	}
 	b.fastPathWG.Add(1)
-	b.fastPathQueue = append(b.fastPathQueue, p)
+	b.fastPathQueue = append(b.fastPathQueue, item)
 	if b.fastPathWorkers < defaultFastPathMaxConcurrency {
 		b.fastPathWorkers++
 		go b.runFastPathWorker()
@@ -424,25 +456,34 @@ func (b *Bridge) runFastPathWorker() {
 			b.fastPathMu.Unlock()
 			return
 		}
-		p := b.fastPathQueue[0]
+		item := b.fastPathQueue[0]
 		copy(b.fastPathQueue, b.fastPathQueue[1:])
-		b.fastPathQueue[len(b.fastPathQueue)-1] = SelfHealPayload{}
+		b.fastPathQueue[len(b.fastPathQueue)-1] = fastPathItem{}
 		b.fastPathQueue = b.fastPathQueue[:len(b.fastPathQueue)-1]
 		b.fastPathMu.Unlock()
 
 		func() {
 			defer b.fastPathWG.Done()
-			b.deliverFastPath(p)
+			b.deliverFastPath(item)
 		}()
 	}
 }
 
-func (b *Bridge) deliverFastPath(p SelfHealPayload) {
-	title := BuildSelfHealTitle(p)
-	body := BuildSelfHealFastPathBody(p)
-	ctx, cancel := context.WithTimeout(context.Background(), defaultSelfHealFastPathTimeout)
+func (b *Bridge) deliverFastPath(item fastPathItem) {
+	title := BuildSelfHealTitle(item.payload)
+	body := BuildSelfHealFastPathBody(item.payload)
+	timeout := b.fastPathDrainBudget
+	if timeout <= 0 {
+		timeout = defaultSelfHealFastPathTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	if err := b.sendTelegramWithFallback(ctx, title, body, true); err != nil {
+		if b.cfg.DedupTTL > 0 && item.dedupKey != "" && !item.reservedAt.IsZero() {
+			cooldown := min(telegramFailureCooldown, b.cfg.DedupTTL)
+			now := b.now()
+			b.fastPathDedup.shorten([]string{item.dedupKey}, item.reservedAt, now.Add(cooldown), now)
+		}
 		b.incInvestigation("selfheal", "telegram_error")
 		logx.For("holmesgpt-bridge").Warn("selfheal fast-path telegram delivery failed",
 			"source", "selfheal",
@@ -454,7 +495,7 @@ func (b *Bridge) deliverFastPath(p SelfHealPayload) {
 
 func (b *Bridge) waitFastPath(budget time.Duration) {
 	if budget <= 0 {
-		budget = defaultShutdownDrainBudget
+		budget = defaultFastPathDrainBudget
 	}
 	done := make(chan struct{})
 	go func() {
@@ -537,14 +578,14 @@ func (b *Bridge) StartWorker(ctx context.Context) <-chan struct{} {
 			if ctx.Err() != nil {
 				b.flushStormOnShutdown()
 				b.drainQueue(ctx, nil)
-				b.waitFastPath(b.shutdownDrainBudget)
+				b.waitFastPath(b.fastPathDrainBudget)
 				return
 			}
 			if job, ok := b.tryDequeueJob(); ok {
 				if ctx.Err() != nil {
 					b.flushStormOnShutdown()
 					b.drainQueue(ctx, &job)
-					b.waitFastPath(b.shutdownDrainBudget)
+					b.waitFastPath(b.fastPathDrainBudget)
 					return
 				}
 				jobCtx, jobCancel := withShutdownGrace(ctx, b.shutdownDrainBudget)
@@ -556,7 +597,7 @@ func (b *Bridge) StartWorker(ctx context.Context) <-chan struct{} {
 			case <-ctx.Done():
 				b.flushStormOnShutdown()
 				b.drainQueue(ctx, nil)
-				b.waitFastPath(b.shutdownDrainBudget)
+				b.waitFastPath(b.fastPathDrainBudget)
 				return
 			case <-b.queue.Notify():
 			}
@@ -583,11 +624,22 @@ func runWithHandlerWrapper(ctx context.Context, cfg Config, wrapWebhook func(htt
 	if strings.TrimSpace(cfg.TelegramAPIBase) != "" && !isValidHTTPURL(cfg.TelegramAPIBase) {
 		return errors.New("holmesgpt-bridge invalid TELEGRAM_API_BASE: http/https scheme and host required")
 	}
-	if strings.TrimSpace(cfg.WebhookAuthToken) == "" {
+	if strings.TrimSpace(cfg.ClusterStateURL) != "" && !isValidHTTPURL(cfg.ClusterStateURL) {
+		return errors.New("holmesgpt-bridge invalid CLUSTER_STATE_URL: http/https scheme and host required")
+	}
+	if strings.TrimSpace(cfg.WebhookAuthToken) == "" && !cfg.AllowUnauthenticatedWebhooks {
 		if strings.TrimSpace(cfg.SelfHealWebhookAuthToken) == "" {
-			log.Warn("WEBHOOK_AUTH_TOKEN is unset; /webhook/* endpoints are unauthenticated")
+			log.Warn("DEPRECATION: WEBHOOK_AUTH_TOKEN is unset and ALLOW_UNAUTHENTICATED_WEBHOOKS is not true; /webhook/* endpoints are unauthenticated (future releases will fail closed)")
 		} else {
-			log.Warn("WEBHOOK_AUTH_TOKEN is unset; /webhook/alertmanager and /webhook/flux are unauthenticated")
+			log.Warn("DEPRECATION: WEBHOOK_AUTH_TOKEN is unset and ALLOW_UNAUTHENTICATED_WEBHOOKS is not true; /webhook/alertmanager and /webhook/flux are unauthenticated (future releases will fail closed)")
+		}
+	}
+	if strings.TrimSpace(cfg.TelegramChatID) == "" {
+		log.Warn("TELEGRAM_CHAT_ID is unset; /readyz will remain unready and Telegram notifications will fail until configured")
+	}
+	if tid := strings.TrimSpace(cfg.TelegramThreadID); tid != "" {
+		if _, err := strconv.ParseInt(tid, 10, 64); err != nil {
+			log.Warn("TELEGRAM_THREAD_ID is not numeric; message_thread_id will be omitted from Telegram requests", "telegram_thread_id", RedactSensitiveText(tid))
 		}
 	}
 
@@ -613,7 +665,11 @@ func runWithHandlerWrapper(ctx context.Context, cfg Config, wrapWebhook func(htt
 			log.Error("invalid METRICS_PORT", "metrics_port", mp)
 			return fmt.Errorf("holmesgpt-bridge invalid METRICS_PORT %q", mp)
 		}
-		mAddr := net.JoinHostPort(cfg.Host, mp)
+		mHost := cfg.Host
+		if mh := strings.TrimSpace(cfg.MetricsHost); mh != "" {
+			mHost = mh
+		}
+		mAddr := net.JoinHostPort(mHost, mp)
 		metricsSrv, err = httpx.New(mAddr, b.MetricsMux(), serverOpts)
 		if err != nil {
 			_ = srv.Close()

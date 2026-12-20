@@ -142,7 +142,7 @@ func (c *volumeAttachmentCleaner) buildTargets(ctx context.Context,
 	nodeByName map[string]*corev1.Node, cyc *vaCycle,
 	now time.Time, log logr.Logger) ([]*vaTarget, error) {
 	vas, err := kube.ListAll(ctx,
-		metav1.ListOptions{Limit: kube.DefaultListPageSize},
+		metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
 		kube.VolumeAttachments(c.cs))
 	if err != nil {
 		return nil, fmt.Errorf("list volumeattachments: %w", err)

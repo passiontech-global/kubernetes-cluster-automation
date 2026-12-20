@@ -217,6 +217,22 @@ func (g *PartitionGuard) Status() (frozen bool, reason string) {
 	return frozen, reason
 }
 
+// CurrentFrozen returns the last computed frozen state and trip reason under
+// g.mu without recomputing TTL expiries or dispatching transition hooks.
+// Safe to call from inside a PartitionGuardHook without risking re-entrant
+// hook deadlocks.
+func (g *PartitionGuard) CurrentFrozen() (frozen bool, reason string) {
+	if g == nil {
+		return false, ""
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.cfg.Enabled {
+		return false, ""
+	}
+	return g.frozen, g.reason
+}
+
 // ObserveNodes evaluates a fresh cluster node snapshot against prior
 // worker observations and control-plane quorum/readiness state, tripping or
 // clearing the cluster-wide heal freeze.

@@ -423,6 +423,21 @@ func (b *deleteCircuitBreaker) recordResponse(code int, body []byte) bool {
 	return false
 }
 
+// recordTransportErr counts transport-level failures (dial, TLS, timeout)
+// toward the consecutive failure breaker so sustained apiserver outages
+// stop workers early instead of burning through the full delete queue.
+// Caller context cancellation is excluded because the run is already stopping.
+func (b *deleteCircuitBreaker) recordTransportErr(ctx context.Context, err error) bool {
+	if b == nil || err == nil || ctx.Err() != nil {
+		return false
+	}
+	if b.consec5xx.Add(1) >= b.limit {
+		b.trip(fmt.Sprintf("consecutive transport/5xx errors (%d): %v", b.limit, err))
+		return true
+	}
+	return false
+}
+
 // deleteOne issues one event DELETE. 2xx counts as ok — and so do
 // 404/410, since an event GC'd or deleted between LIST and DELETE is
 // already in the desired end state, not a failure. 429 and 5xx are
@@ -465,6 +480,9 @@ func deleteOneTargetWithBreaker(ctx context.Context, client *http.Client, base s
 	for attempt := 0; ; attempt++ {
 		code, hdr, respBody, err := doReq(ctx, client, http.MethodDelete, base+p, "", body)
 		if err != nil {
+			if breaker != nil && breaker.recordTransportErr(ctx, err) {
+				return false, fmt.Sprintf("%s: %v (circuit breaker: %s)", p, err, breaker.reason())
+			}
 			// Transport-level (dial, TLS, client timeout, dead ctx):
 			// retrying into a dying run would only burn the budget.
 			return false, fmt.Sprintf("%s: %v", p, err)

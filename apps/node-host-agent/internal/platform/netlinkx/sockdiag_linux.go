@@ -162,7 +162,7 @@ func tcpCensusDumpWithRange(fd int, buf []byte, out *TCPCensus, loPort, hiPort u
 	for _, family := range []uint8{unix.AF_INET, unix.AF_INET6} {
 		seq++
 		dumpSeq := seq
-		if err := unix.Sendto(fd, diagRequest(dumpSeq, family, 0xFFF, nil,
+		if err := diagSendto(fd, diagRequest(dumpSeq, family, 0xFFF, nil,
 			unix.SOCK_DIAG_BY_FAMILY, unix.NLM_F_REQUEST|unix.NLM_F_DUMP),
 			0, sa); err != nil {
 			return fmt.Errorf("sock_diag send %d: %w", family, err)
@@ -428,8 +428,25 @@ func v6String(b []byte) string {
 	return net.IP(b).String()
 }
 
-// diagSock opens a bound NETLINK_SOCK_DIAG socket with the same
-// 5s receive budget the dump path uses.
+// diagSendto wraps unix.Sendto with EINTR retry so signal delivery during a
+// blocking netlink send does not abort a dump or destroy sequence.
+func diagSendto(fd int, p []byte, flags int, to unix.Sockaddr) error {
+	return retryEINTR(func() error {
+		return unix.Sendto(fd, p, flags, to)
+	})
+}
+
+func retryEINTR(fn func() error) error {
+	for {
+		err := fn()
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
+}
+
+// diagSock opens a bound NETLINK_SOCK_DIAG socket with 5s send and receive
+// timeouts so neither sendto nor recvfrom can block indefinitely.
 func diagSock() (int, error) {
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_SOCK_DIAG)
 	if err != nil {
@@ -440,6 +457,10 @@ func diagSock() (int, error) {
 		return -1, fmt.Errorf("sock_diag bind: %w", err)
 	}
 	tv := unix.NsecToTimeval(5 * time.Second.Nanoseconds())
+	if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_SNDTIMEO, &tv); err != nil {
+		_ = unix.Close(fd)
+		return -1, fmt.Errorf("sock_diag sndtimeo: %w", err)
+	}
 	if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
 		_ = unix.Close(fd)
 		return -1, fmt.Errorf("sock_diag rcvtimeo: %w", err)

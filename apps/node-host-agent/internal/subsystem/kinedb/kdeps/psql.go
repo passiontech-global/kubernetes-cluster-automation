@@ -284,19 +284,43 @@ func (d *Deps) LongBudgetExceeded(start time.Time, err error) bool {
 // spares a session that started after the timeout, and
 // pid<>pg_backend_pid() spares the reaper query itself.
 // Best-effort: callers note the error.
+// isPooledAppName reports whether appName identifies a pooled pgxpool
+// nha_* connection (nha_probe/nha_compact/nha_maint) that legitimately sits
+// state='idle' between cycles, as opposed to dedicated single-shot tools
+// (pg_repack, pg_dump) or advisory-lock holders (nha_%-hold-%).
+func isPooledAppName(appName string) bool {
+	return strings.HasPrefix(appName, "nha_") && !strings.Contains(appName, "-hold-")
+}
+
 func (d *Deps) ReapOrphanedMaintSessions(ctx context.Context, pg, user, pass string, apps ...string) (int, error) {
 	if len(apps) == 0 {
 		return 0, nil
 	}
-	quoted := make([]string, len(apps))
-	for i, a := range apps {
-		quoted[i] = "'" + strings.ReplaceAll(a, "'", "''") + "'"
+	var pooled, singleShot []string
+	for _, a := range apps {
+		q := "'" + strings.ReplaceAll(a, "'", "''") + "'"
+		if isPooledAppName(a) {
+			pooled = append(pooled, q)
+		} else {
+			singleShot = append(singleShot, q)
+		}
+	}
+	var clauses []string
+	if len(pooled) > 0 {
+		clauses = append(clauses,
+			"(application_name IN ("+strings.Join(pooled, ", ")+") "+
+				"AND state <> 'idle' "+
+				"AND state_change < now() - interval '1 minute')")
+	}
+	if len(singleShot) > 0 {
+		clauses = append(clauses,
+			"(application_name IN ("+strings.Join(singleShot, ", ")+") "+
+				"AND backend_start < now() - interval '1 minute')")
 	}
 	out, err := d.PsqlDirectQuery(ctx, pg, user, pass, AppNameMaint,
 		"SELECT pg_terminate_backend(pid) FROM pg_stat_activity "+
 			"WHERE datname IN ('postgres', 'kine') "+
-			"AND application_name IN ("+strings.Join(quoted, ", ")+") "+
-			"AND backend_start < now() - interval '1 minute' "+
+			"AND ("+strings.Join(clauses, " OR ")+") "+
 			"AND pid <> pg_backend_pid()")
 	if err != nil {
 		return 0, err
@@ -442,8 +466,8 @@ func (d *Deps) holdAdvisoryLock(ctx context.Context, pg, user, pass,
 	lockKey := uint64(d.Cfg.AdvisoryLockID)
 	classID := uint32(lockKey >> 32)
 	objID := uint32(lockKey)
-	lockHeld := func() bool {
-		out, qerr := d.PsqlDirectQuery(ctx, pg, user, pass, AppNameMaint, fmt.Sprintf(
+	lockHeld := func(qctx context.Context) bool {
+		out, qerr := d.PsqlDirectQuery(qctx, pg, user, pass, AppNameMaint, fmt.Sprintf(
 			"SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a "+
 				"ON l.pid = a.pid WHERE l.locktype = 'advisory' "+
 				"AND l.classid = %d AND l.objid = %d AND l.objsubid = 1 "+
@@ -482,9 +506,13 @@ func (d *Deps) holdAdvisoryLock(ctx context.Context, pg, user, pass,
 		beforePoll(done)
 	}
 
-	// The bound is an ITERATION count, not the injected clock: the
-	// poll sleeps are real time and a frozen test clock must not
-	// turn the wait into an infinite loop.
+	// Bound the wait by BOTH wall-clock holdTimeout (so slow/hung
+	// PsqlDirectQuery probes cannot stretch polls*CmdTimeout into a
+	// multi-hour stall holding MaintMu) AND iteration count (so a
+	// frozen test clock cannot turn the wait into an infinite loop).
+	pollCtx, pollCancel := context.WithTimeout(ctx, holdTimeout)
+	defer pollCancel()
+
 	polls := int(holdTimeout / (500 * time.Millisecond))
 	if polls < 1 {
 		polls = 1
@@ -498,11 +526,14 @@ func (d *Deps) holdAdvisoryLock(ctx context.Context, pg, user, pass,
 			return onDone()
 		default:
 		}
-		if err := ctx.Err(); err != nil {
+		if err := pollCtx.Err(); err != nil {
 			abortHold()
-			return nil, false, err
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, false, cerr
+			}
+			return nil, false, nil
 		}
-		heldNow := lockHeld()
+		heldNow := lockHeld(pollCtx)
 		if err := ctx.Err(); err != nil {
 			abortHold()
 			return nil, false, err
@@ -510,12 +541,19 @@ func (d *Deps) holdAdvisoryLock(ctx context.Context, pg, user, pass,
 		if heldNow {
 			return releaseFn, true, nil
 		}
+		if pollCtx.Err() != nil {
+			abortHold()
+			return nil, false, nil
+		}
 		timer := time.NewTimer(500 * time.Millisecond)
 		select {
-		case <-ctx.Done():
+		case <-pollCtx.Done():
 			timer.Stop()
 			abortHold()
-			return nil, false, ctx.Err()
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, false, cerr
+			}
+			return nil, false, nil
 		case <-done:
 			timer.Stop()
 			return onDone()

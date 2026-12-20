@@ -7,7 +7,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -110,6 +112,8 @@ func (c *Collector) auditK8s135Readiness(fresh bool) []k8s135ReadinessFinding {
 	c.auditKubeletConfig(add)
 	c.auditK0sWorkerProfiles(add)
 	c.auditKubeProxyIPVS(add)
+	c.auditContainerdConfigSchema(add)
+	c.auditUserNSKernelReadiness(add)
 
 	slices.SortFunc(findings, func(a, b k8s135ReadinessFinding) int {
 		if cmp := strings.Compare(a.Reason, b.Reason); cmp != 0 {
@@ -296,6 +300,114 @@ func (c *Collector) auditKubeProxyIPVS(add func(reason, key string)) {
 	}
 }
 
+var (
+	reContainerdVersion2 = regexp.MustCompile(`^\s*version\s*=\s*2(?:\s*(?:#.*)?)?$`)
+	reContainerdOldCRI   = regexp.MustCompile(`^\s*\[plugins\.(?:"io\.containerd\.grpc\.v1\.cri"|'io\.containerd\.grpc\.v1\.cri'|cri)(?:\.|\]|\s)`)
+)
+
+// auditContainerdConfigSchema inspects <HostRoot>/etc/containerd/config.toml
+// and <HostRoot>/etc/k0s/containerd.d/*.toml (bounded reads) for deprecated
+// containerd 1.x/v2 CRI config schema entries that fail under containerd 2.x.
+// Strictly observe-only; missing files auto-skip cleanly.
+func (c *Collector) auditContainerdConfigSchema(add func(reason, key string)) {
+	var paths []string
+	if c.cfg.HostRoot != "" {
+		paths = append(paths, filepath.Join(c.cfg.HostRoot, "etc", "containerd", "config.toml"))
+		if matches, err := filepath.Glob(filepath.Join(c.cfg.HostRoot, "etc", "k0s", "containerd.d", "*.toml")); err == nil {
+			slices.Sort(matches)
+			paths = append(paths, matches...)
+		}
+	}
+	for _, p := range paths {
+		resolved, err := k0sconfig.ConfinedHostPath(c.cfg.HostRoot, p)
+		if err != nil {
+			continue
+		}
+		data, err := k0sconfig.ReadConfigBounded(resolved, k0sconfig.MaxConfigBytes)
+		if err != nil {
+			continue
+		}
+		if hasDeprecatedContainerdV2Schema(string(data)) {
+			add("containerd_v2_deprecated_schema", filepath.Base(p))
+		}
+	}
+}
+
+const reasonUserNSKernelUnsupported = "userns_kernel_unsupported"
+
+func hasDeprecatedContainerdV2Schema(content string) bool {
+	inTable := false
+	for line := range strings.SplitSeq(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") {
+			inTable = true
+			if reContainerdOldCRI.MatchString(trimmed) {
+				return true
+			}
+			continue
+		}
+		if !inTable && reContainerdVersion2.MatchString(trimmed) {
+			return true
+		}
+	}
+	return false
+}
+
+// auditUserNSKernelReadiness verifies kernel version >= 6.3 (idmapped mounts
+// prerequisite for Kubernetes 1.33+ pod hostUsers: false). Note:
+// user.max_user_namespaces is already converged in hostconfig/group_sysctl.go
+// and exported in collect_filefd_sockstat.go, so it is not duplicated here.
+// Strictly observe-only; missing osrelease auto-skips cleanly.
+func (c *Collector) auditUserNSKernelReadiness(add func(reason, key string)) {
+	rel := ""
+	if c.cfg.KernelReleaseFn != nil {
+		if r, err := c.cfg.KernelReleaseFn(); err == nil {
+			rel = strings.TrimSpace(r)
+		}
+	} else if c.cfg.KernelOSReleaseFile != "" {
+		if b, err := os.ReadFile(c.cfg.KernelOSReleaseFile); err == nil {
+			rel = strings.TrimSpace(string(b))
+		}
+	}
+	major, minor, ok := parseKernelMajorMinor(rel)
+	if !ok {
+		return
+	}
+	if major < 6 || (major == 6 && minor < 3) {
+		add(reasonUserNSKernelUnsupported, "kernel-idmapped-mounts")
+	}
+}
+
+func parseKernelMajorMinor(rel string) (major, minor int, ok bool) {
+	if rel == "" {
+		return 0, 0, false
+	}
+	parts := strings.SplitN(rel, ".", 3)
+	if len(parts) < 2 {
+		return 0, 0, false
+	}
+	maj, err := strconv.Atoi(parts[0])
+	if err != nil || maj < 0 {
+		return 0, 0, false
+	}
+	minStr := parts[1]
+	cut := 0
+	for cut < len(minStr) && minStr[cut] >= '0' && minStr[cut] <= '9' {
+		cut++
+	}
+	if cut == 0 {
+		return 0, 0, false
+	}
+	min, err := strconv.Atoi(minStr[:cut])
+	if err != nil || min < 0 {
+		return 0, 0, false
+	}
+	return maj, min, true
+}
+
 func auditKubeletConfigMap(m map[string]any, add func(reason, key string)) {
 	if len(m) == 0 {
 		return
@@ -339,18 +451,24 @@ func (c *Collector) collectK8s135Readiness(ch chan<- prometheus.Metric) {
 }
 
 // updateK8s135ReadinessLatch enters state-k8s135-readiness-drift when
-// drift findings exist and exits cleanly once resolved.
+// upgrade-blocking drift findings exist and exits cleanly once resolved.
+// Advisory-only findings (such as userns_kernel_unsupported, which is only
+// relevant to workloads using hostUsers: false) stay exported via Prometheus
+// without false-latching healthy <6.3 kernel hosts.
 func (c *Collector) updateK8s135ReadinessLatch() {
 	findings := c.auditK8s135Readiness(true)
-	if len(findings) == 0 {
+	parts := make([]string, 0, len(findings))
+	for _, f := range findings {
+		if f.Reason == reasonUserNSKernelUnsupported {
+			continue
+		}
+		parts = append(parts, f.Reason+"="+f.Key)
+	}
+	if len(parts) == 0 {
 		if c.state.Exit(latchdefs.LatchK8s135ReadinessDrift, nil) {
 			c.invalidateSnapshot()
 		}
 		return
-	}
-	parts := make([]string, 0, len(findings))
-	for _, f := range findings {
-		parts = append(parts, f.Reason+"="+f.Key)
 	}
 	if c.state.EnterFresh(latchdefs.LatchK8s135ReadinessDrift,
 		"findings="+strings.Join(parts, ",")) {

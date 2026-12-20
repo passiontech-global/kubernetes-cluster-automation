@@ -147,6 +147,7 @@ func (c *cyc) nebulaRouting() {
 			c.convergeNebulaPolicyRules(nl, existingRules, dev, mb, nodeIPV, pubID, markID)
 		}
 	}); err != nil {
+		c.r.noteErr(fmt.Errorf("T5b: netlink route session open: %w", err))
 		logger().Warn("T5b: netlink route session open failed — falling back to iptables/nft only", "error", err)
 		c.pruneHubHairpins(nil)
 		applyMangle()

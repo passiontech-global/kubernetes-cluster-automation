@@ -28,6 +28,7 @@ package kernelfail
 
 import (
 	"bufio"
+	"context"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -74,15 +75,18 @@ const (
 // stamps and the last signature time that drives the clean-hold
 // exit.
 type nicState struct {
-	iface          string       // resolved physical uplink ("" = none)
-	samples        []nicSample  // (at, carrier, crcFrame) ring
-	tx             []nicTxEvent // NETDEV WATCHDOG stamps per iface
-	lastSig        time.Time    // last tick a signature fired (zero = never)
-	softnetPrevOK  bool
-	softnetDropped uint64
-	softnetSqueeze uint64
-	prevRingSource nicRingSource
-	prevRingDrops  uint64
+	iface                   string       // resolved physical uplink ("" = none)
+	samples                 []nicSample  // (at, carrier, crcFrame) ring
+	tx                      []nicTxEvent // NETDEV WATCHDOG stamps per iface
+	lastSig                 time.Time    // last tick a signature fired (zero = never)
+	softnetPrevOK           bool
+	softnetDropped          uint64
+	softnetSqueeze          uint64
+	prevRingSource          nicRingSource
+	prevRingDrops           uint64
+	ethtoolMissingUntil     time.Time // host-wide negative cache when ethtool binary is absent
+	ethtoolUnsupportedIface string    // iface whose driver does not expose ring-drop ethtool -S stats
+	ethtoolUnsupportedUntil time.Time
 }
 
 // nicSample is one counter snapshot of the uplink iface.
@@ -360,6 +364,10 @@ func (r *Runner) noteNetdevTxTimeout(msg string) {
 // move state-host-network-problems. Inconclusive inputs return
 // early — they neither arm nor clear the latch.
 func (r *Runner) updateNICHealth() {
+	r.updateNICHealthCtx(context.Background())
+}
+
+func (r *Runner) updateNICHealthCtx(ctx context.Context) {
 	now := r.deps.Clock.Now()
 	iface := physicalUplinkIface(r.deps.RouteFile)
 	if iface == "" {
@@ -375,17 +383,36 @@ func (r *Runner) updateNICHealth() {
 	if r.nic.iface != iface {
 		// Uplink changed — counter baselines belong to the old
 		// iface; reset the ring so deltas never span the swap. The
-		// TX-timeout stamps survive: they are per-iface keyed and a
-		// flap onto a different uplink must not erase its watchdog
-		// history.
+		// TX-timeout stamps and host-wide ethtool missing cache
+		// survive.
 		tx := r.nic.tx
-		r.nic = nicState{iface: iface, tx: tx}
+		missingUntil := r.nic.ethtoolMissingUntil
+		r.nic = nicState{iface: iface, tx: tx, ethtoolMissingUntil: missingUntil}
 	}
 	carrier, crcFrame, ok := readNICCounters(r.deps.SysClassNetDir, iface)
 	if !ok {
 		return // counters unreadable — inconclusive
 	}
-	rxMissed, rxNoBuf, ringSrc := readNICRingDrops(r.deps.RunHostCmd, r.deps.SysClassNetDir, iface)
+	var runEthtool func(context.Context, ...string) (string, error)
+	ethtoolSkipped := (!r.nic.ethtoolMissingUntil.IsZero() && now.Before(r.nic.ethtoolMissingUntil)) ||
+		(r.nic.ethtoolUnsupportedIface == iface && !r.nic.ethtoolUnsupportedUntil.IsZero() && now.Before(r.nic.ethtoolUnsupportedUntil))
+	if !ethtoolSkipped {
+		runEthtool = r.deps.RunHostCmd
+	}
+	rxMissed, rxNoBuf, ringSrc, ethtoolOutcome := readNICRingDrops(ctx, runEthtool, r.deps.SysClassNetDir, iface)
+	switch ethtoolOutcome {
+	case ethtoolOutcomeMissing:
+		r.nic.ethtoolMissingUntil = now.Add(ethtoolNegCacheTTL)
+	case ethtoolOutcomeUnsupported:
+		r.nic.ethtoolUnsupportedIface = iface
+		r.nic.ethtoolUnsupportedUntil = now.Add(ethtoolNegCacheTTL)
+	case ethtoolOutcomeOK:
+		r.nic.ethtoolMissingUntil = time.Time{}
+		if r.nic.ethtoolUnsupportedIface == iface {
+			r.nic.ethtoolUnsupportedIface = ""
+			r.nic.ethtoolUnsupportedUntil = time.Time{}
+		}
+	}
 	ringOK := ringSrc != nicRingSourceNone
 	ringDrops := rxMissed + rxNoBuf
 	var ringDelta uint64

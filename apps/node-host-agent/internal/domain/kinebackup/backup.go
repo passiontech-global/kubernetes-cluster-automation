@@ -195,6 +195,24 @@ func readTrimmedSecret(path string) string {
 	return strings.TrimSpace(string(b))
 }
 
+func sweepStaleScratchTemps(scratchDir string) {
+	entries, err := os.ReadDir(scratchDir)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if strings.HasSuffix(name, ".pgdmp.tmp") ||
+			strings.HasSuffix(name, ".dump.tmp") ||
+			strings.HasSuffix(name, ".dump.age.tmp") {
+			_ = os.Remove(filepath.Join(scratchDir, name))
+		}
+	}
+}
+
 func defaultPGDump(ctx context.Context, host, port, password, dumpPath string) error {
 	tocPath := dumpPath + ".toc"
 	_ = os.Remove(dumpPath)
@@ -391,6 +409,7 @@ func Run(ctx context.Context, cfg Config) error {
 				runErr = err
 				note = err.Error()
 			} else {
+				sweepStaleScratchTemps(cfg.ScratchDir)
 				dumpPath := filepath.Join(cfg.ScratchDir, "kine.dump")
 				dumpOK := false
 				if cfg.UseExistingDump {

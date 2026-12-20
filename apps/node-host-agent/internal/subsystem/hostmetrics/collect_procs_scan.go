@@ -27,13 +27,15 @@ const defaultProcScanInterval = 60 * time.Second
 
 // procScan is one pid's cheap per-process read set.
 type procScan struct {
-	state     byte   // stat state char after the last ')' — 0 when unread
-	comm      string // /proc/<pid>/comm, trimmed — "" when unread
-	cmdline   string // raw cmdline bytes, read only for comm "k0s" / "agent"
-	fds       int    // len(/proc/<pid>/fd) — -1 when the dir didn't list
-	cpuTicks  uint64 // utime + stime from /proc/<pid>/stat
-	startTime uint64 // starttime from /proc/<pid>/stat
-	cpuOK     bool   // true when cpuTicks and startTime parsed cleanly
+	state         byte   // stat state char after the last ')' — 0 when unread
+	comm          string // /proc/<pid>/comm, trimmed — "" when unread
+	cmdline       string // raw cmdline bytes, read only for comm "k0s" / "agent"
+	fds           int    // len(/proc/<pid>/fd) — -1 when the dir didn't list
+	cpuTicks      uint64 // utime + stime from /proc/<pid>/stat
+	startTime     uint64 // starttime from /proc/<pid>/stat
+	cpuOK         bool   // true when cpuTicks and startTime parsed cleanly
+	oomScoreAdj   int    // /proc/<pid>/oom_score_adj for watched daemons
+	oomScoreAdjOK bool   // true when oom_score_adj parsed cleanly
 }
 
 // procScanCache holds the last shared sweep. sweeping/done are the
@@ -54,18 +56,27 @@ type procScanCache struct {
 // per defaultProcScanInterval. ok=false only when ProcRoot itself
 // didn't list (collectors then emit nothing, pre-cache parity).
 func (c *Collector) procSnapshot() (map[string]procScan, bool) {
+	procs, _, ok := c.procSnapshotAt()
+	return procs, ok
+}
+
+// procSnapshotAt returns the cached /proc scan alongside the timestamp
+// at which the scan was actually captured, so rate-based consumers
+// (like refreshSystemDaemonCPU on a 30s latch tick) can skip unchanged
+// 60s-cached snapshots and compute exact dt against the scan time.
+func (c *Collector) procSnapshotAt() (map[string]procScan, time.Time, bool) {
 	c.proc.mu.Lock()
 	if age := c.cfg.Clock.Now().Sub(c.proc.at); c.proc.scanned && age >= 0 && age < defaultProcScanInterval {
-		procs, ok := c.proc.procs, c.proc.scanned
+		procs, at, ok := c.proc.procs, c.proc.at, c.proc.scanned
 		c.proc.mu.Unlock()
-		return procs, ok
+		return procs, at, ok
 	}
 	if c.proc.sweeping {
 		// Join the in-flight sweep — one /proc walk serves everyone.
 		done := c.proc.done
 		c.proc.mu.Unlock()
 		<-done
-		return c.cachedProcs()
+		return c.cachedProcsAt()
 	}
 	c.proc.sweeping = true
 	done := make(chan struct{})
@@ -73,32 +84,41 @@ func (c *Collector) procSnapshot() (map[string]procScan, bool) {
 	c.proc.mu.Unlock()
 
 	procs := sweepProcs(c.cfg.ProcRoot)
+	now := c.cfg.Clock.Now()
 	c.proc.mu.Lock()
-	c.proc.at = c.cfg.Clock.Now()
+	c.proc.at = now
 	c.proc.procs, c.proc.scanned = procs, procs != nil
 	c.proc.sweeping = false
 	c.proc.done = nil
 	c.proc.mu.Unlock()
 	close(done)
-	return procs, procs != nil
+	return procs, now, procs != nil
 }
 
 // cachedProcs returns the current cache contents — the joined
 // callers' tail read after the sweeper landed.
 func (c *Collector) cachedProcs() (map[string]procScan, bool) {
+	procs, _, ok := c.cachedProcsAt()
+	return procs, ok
+}
+
+// cachedProcsAt returns the current cache contents and capture timestamp —
+// the joined callers' tail read after the sweeper landed.
+func (c *Collector) cachedProcsAt() (map[string]procScan, time.Time, bool) {
 	c.proc.mu.Lock()
 	defer c.proc.mu.Unlock()
-	return c.proc.procs, c.proc.scanned
+	return c.proc.procs, c.proc.at, c.proc.scanned
 }
 
 type procScanSnapshot struct {
 	procs map[string]procScan
+	at    time.Time
 	ok    bool
 }
 
 func (c *Collector) refreshProcSnapshot() (map[string]procScan, bool) {
-	procs, ok := c.procSnapshot()
-	c.procCached.Store(&procScanSnapshot{procs: procs, ok: ok})
+	procs, at, ok := c.procSnapshotAt()
+	c.procCached.Store(&procScanSnapshot{procs: procs, at: at, ok: ok})
 	return procs, ok
 }
 
@@ -151,6 +171,14 @@ func sweepProcs(procRoot string) map[string]procScan {
 			// need cmdline — non-D/Z/X gate keeps the sweep off mmap_lock.
 			if b, rerr := os.ReadFile(filepath.Join(dir, "cmdline")); rerr == nil {
 				ps.cmdline = string(b)
+			}
+		}
+		if matchOOMWatchedDaemon(ps) != "" {
+			if b, oerr := os.ReadFile(filepath.Join(dir, "oom_score_adj")); oerr == nil {
+				if v, perr := strconv.Atoi(string(bytes.TrimSpace(b))); perr == nil {
+					ps.oomScoreAdj = v
+					ps.oomScoreAdjOK = true
+				}
 			}
 		}
 		if !daemonFDComm(ps.comm) || matchDaemon(ps.comm, ps.cmdline) == "" {

@@ -96,9 +96,19 @@ func TestCsOnceErrorRetried(t *testing.T) {
 	})
 
 	var healthy atomic.Bool
+	unhealthyRetry := make(chan struct{}, 1)
+	recovered := make(chan struct{}, 1)
 	calls := stubKubeClient(t, func() (kubernetes.Interface, error) {
 		if !healthy.Load() {
+			select {
+			case unhealthyRetry <- struct{}{}:
+			default:
+			}
 			return nil, errors.New("no config")
+		}
+		select {
+		case recovered <- struct{}{}:
+		default:
 		}
 		return testutil.FakeKube(), nil
 	})
@@ -123,23 +133,26 @@ func TestCsOnceErrorRetried(t *testing.T) {
 	if cfg.OnStart != nil {
 		cfg.OnStart(runCtx)
 	}
+	// Drain boot-time signal so we wait for a real retry from ds.Run.
+	select {
+	case <-unhealthyRetry:
+	default:
+	}
 	errCh := make(chan struct{})
 	go func() {
 		defer close(errCh)
 		cfg.Subsystems[0].Run(runCtx)
 	}()
-	time.Sleep(25 * time.Millisecond)
+	select {
+	case <-unhealthyRetry:
+	case <-time.After(2 * time.Second):
+		t.Fatal("deferred wrapper never retried while kubeClient unhealthy")
+	}
 	healthy.Store(true)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		ds := cfg.Subsystems[0].(*deferredKubeSubsystem)
-		ds.mu.Lock()
-		n := len(ds.built)
-		ds.mu.Unlock()
-		if n > 0 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
+	select {
+	case <-recovered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("deferred wrapper never succeeded after kubeClient recovered")
 	}
 	runCancel()
 	<-errCh

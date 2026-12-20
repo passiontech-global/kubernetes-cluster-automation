@@ -1007,16 +1007,25 @@ func (fakeLeasesServer) List(context.Context, *leasesv1.ListRequest) (*leasesv1.
 type trackingListener struct {
 	net.Listener
 	active *atomic.Int64
+	idle   chan struct{}
 }
 
 type trackingConn struct {
 	net.Conn
 	active *atomic.Int64
+	idle   chan struct{}
 	once   sync.Once
 }
 
 func (c *trackingConn) Close() error {
-	c.once.Do(func() { c.active.Add(-1) })
+	c.once.Do(func() {
+		if c.active.Add(-1) == 0 && c.idle != nil {
+			select {
+			case c.idle <- struct{}{}:
+			default:
+			}
+		}
+	})
 	return c.Conn.Close()
 }
 
@@ -1026,7 +1035,7 @@ func (l *trackingListener) Accept() (net.Conn, error) {
 		return nil, err
 	}
 	l.active.Add(1)
-	return &trackingConn{Conn: c, active: l.active}, nil
+	return &trackingConn{Conn: c, active: l.active, idle: l.idle}, nil
 }
 
 func TestRunClosesCtrClientAndAllowsCleanRestart(t *testing.T) {
@@ -1037,7 +1046,8 @@ func TestRunClosesCtrClientAndAllowsCleanRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	var activeConns atomic.Int64
-	lis := &trackingListener{Listener: rawLis, active: &activeConns}
+	idleCh := make(chan struct{}, 8)
+	lis := &trackingListener{Listener: rawLis, active: &activeConns, idle: idleCh}
 	srv := grpc.NewServer()
 	leasesv1.RegisterLeasesServer(srv, fakeLeasesServer{})
 	go func() { _ = srv.Serve(lis) }()
@@ -1069,15 +1079,20 @@ func TestRunClosesCtrClientAndAllowsCleanRestart(t *testing.T) {
 			<-done
 			t.Fatal("expected active gRPC connection to fake containerd socket")
 		}
+		for len(idleCh) > 0 {
+			<-idleCh
+		}
 		cancel()
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):
 			t.Fatal("Run did not return after cancel")
 		}
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) && activeConns.Load() != 0 {
-			time.Sleep(5 * time.Millisecond)
+		if activeConns.Load() != 0 {
+			select {
+			case <-idleCh:
+			case <-time.After(2 * time.Second):
+			}
 		}
 		if got := activeConns.Load(); got != 0 {
 			t.Fatalf("active gRPC conns = %d after Run exit, want 0 (client leaked)", got)

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -417,15 +418,21 @@ func TestAPFQuarantineBreakerPromQueryErrorReportsInfraWithoutPriorAlert(t *test
 	})
 
 	var queries atomic.Int32
+	errSent := make(chan struct{})
+	var errOnce sync.Once
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		q := r.FormValue("query")
 		queries.Add(1)
 		if strings.Contains(q, "apiserver_request_total") {
 			w.WriteHeader(http.StatusInternalServerError)
+			errOnce.Do(func() { close(errSent) })
 			return
 		}
-		time.Sleep(20 * time.Millisecond)
+		select {
+		case <-errSent:
+		case <-r.Context().Done():
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))
 	}))
