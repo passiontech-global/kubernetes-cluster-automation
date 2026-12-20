@@ -179,13 +179,22 @@ func TestGPUFleetStragglerDCGMExporterStaleObserveAndOptInBounce(t *testing.T) {
 	})
 
 	base := time.Date(2026, 12, 20, 13, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	n2TargetDown := true
 	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
 		switch {
 		case strings.Contains(query, "DCGM_FI_DEV_GPU_TEMP"):
+			// Stock dcgm-exporter emits Hostname instead of node.
 			return []probetest.PromTestSample{
-				{Labels: map[string]string{"node": "gpu-n1"}, Value: 450},
+				{Labels: map[string]string{"Hostname": "gpu-n1"}, Value: 450},
 			}
 		case strings.Contains(query, ".*dcgm.*"):
+			mu.Lock()
+			down := n2TargetDown
+			mu.Unlock()
+			if !down {
+				return nil
+			}
 			return []probetest.PromTestSample{
 				{Labels: map[string]string{"node": "gpu-n2"}, Value: 0},
 			}
@@ -197,6 +206,7 @@ func TestGPUFleetStragglerDCGMExporterStaleObserveAndOptInBounce(t *testing.T) {
 	makeScene := func() (*fake.Clientset, *corev1.Pod, *corev1.Pod) {
 		n1 := makeReadyGPUNode("gpu-n1", "4")
 		n2 := makeReadyGPUNode("gpu-n2", "4")
+		n3 := makeReadyGPUNode("gpu-n3", "4")
 		p1 := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "dcgm-exporter-n1",
@@ -217,7 +227,7 @@ func TestGPUFleetStragglerDCGMExporterStaleObserveAndOptInBounce(t *testing.T) {
 			Spec:   corev1.PodSpec{NodeName: "gpu-n2"},
 			Status: corev1.PodStatus{Phase: corev1.PodRunning},
 		}
-		return fake.NewSimpleClientset(n1, n2, p1, p2), p1, p2
+		return fake.NewSimpleClientset(n1, n2, n3, p1, p2), p1, p2
 	}
 
 	// 1. Default false -> observe-only even after >=10m stale.
@@ -244,8 +254,29 @@ func TestGPUFleetStragglerDCGMExporterStaleObserveAndOptInBounce(t *testing.T) {
 		t.Fatalf("expected target_down gauge=1 for gpu-n2, got %v", got)
 	}
 
-	// 2. Opt-in true -> bounces at most 1 pod per sweep after >=10m stale!
+	// 2. Opt-in true + correlated scrape outage (2/3 GPU nodes stale simultaneously) -> VETOED (zero bounces)!
 	t.Setenv(gpuDCGMExporterHealEnv, "true")
+	csVeto, _, _ := makeScene()
+	dVeto := probetest.NewDeps(csVeto, probetest.OpDyn())
+	dVeto.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
+	polVeto := heal.NewPolicy()
+	polVeto.ConfigureBudget(10, time.Hour)
+	polVeto.ConfigureTargetBreaker(5, time.Hour)
+	dVeto.Policy = polVeto
+	chkVeto := NewGPUFleetStragglerGuardCheck(dVeto)
+
+	probetest.FreezeNow(dVeto, base)
+	_ = probetest.Drive(t, context.Background(), dVeto, chkVeto)
+	probetest.FreezeNow(dVeto, base.Add(11*time.Minute))
+	_ = probetest.Drive(t, context.Background(), dVeto, chkVeto)
+	if _, err := csVeto.CoreV1().Pods("gpu-operator").Get(context.Background(), "dcgm-exporter-n1", metav1.GetOptions{}); err != nil {
+		t.Fatalf("correlated scrape outage (>=2 stale GPU nodes) must veto bounce of dcgm-exporter-n1, got err=%v", err)
+	}
+
+	// 3. Opt-in true + single stale node (1/3 GPU nodes) -> bounces after >=10m stale!
+	mu.Lock()
+	n2TargetDown = false
+	mu.Unlock()
 	cs2, _, _ := makeScene()
 	d2 := probetest.NewDeps(cs2, probetest.OpDyn())
 	d2.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
@@ -262,14 +293,14 @@ func TestGPUFleetStragglerDCGMExporterStaleObserveAndOptInBounce(t *testing.T) {
 		t.Fatalf("must not bounce before 10m persistence, got err=%v", err)
 	}
 
-	// Sweep 2 at T+11m (>=10m): bounces gpu-n1 (first in sorted order), leaves gpu-n2 untouched (max 1/sweep).
+	// Sweep 2 at T+11m (>=10m): bounces gpu-n1.
 	probetest.FreezeNow(d2, base.Add(11*time.Minute))
 	_ = probetest.Drive(t, context.Background(), d2, chk2)
 	if _, err := cs2.CoreV1().Pods("gpu-operator").Get(context.Background(), "dcgm-exporter-n1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected dcgm-exporter-n1 bounced after >=10m stale, got err=%v", err)
 	}
 	if _, err := cs2.CoreV1().Pods("gpu-operator").Get(context.Background(), "dcgm-exporter-n2", metav1.GetOptions{}); err != nil {
-		t.Fatalf("expected max 1 dcgm-exporter bounce per sweep (gpu-n2 kept), got err=%v", err)
+		t.Fatalf("expected healthy gpu-n2 pod kept, got err=%v", err)
 	}
 }
 
@@ -297,14 +328,21 @@ func TestGPUFleetStragglerIdleVRAMZombieLeakObserveAndOptInTaint(t *testing.T) {
 			return []probetest.PromTestSample{
 				{Labels: map[string]string{"node": "gpu-idle-leak"}, Value: v},
 				{Labels: map[string]string{"node": "gpu-busy-ok"}, Value: v},
+				{Labels: map[string]string{"node": "gpu-term-ok"}, Value: v},
+				{Labels: map[string]string{"node": "gpu-init-ok"}, Value: v},
+				{Labels: map[string]string{"node": "gpu-dra-ok"}, Value: v},
 			}
 		}
 		return nil
 	})
 
+	delNow := metav1.NewTime(base.Add(-30 * time.Second))
 	makeNodesAndPod := func() *fake.Clientset {
 		idleNode := makeReadyGPUNode("gpu-idle-leak", "4")
 		busyNode := makeReadyGPUNode("gpu-busy-ok", "4")
+		termNode := makeReadyGPUNode("gpu-term-ok", "4")
+		initNode := makeReadyGPUNode("gpu-init-ok", "4")
+		draNode := makeReadyGPUNode("gpu-dra-ok", "4")
 		userPod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: "llm-0", Namespace: "ai"},
 			Spec: corev1.PodSpec{
@@ -318,28 +356,78 @@ func TestGPUFleetStragglerIdleVRAMZombieLeakObserveAndOptInTaint(t *testing.T) {
 			},
 			Status: corev1.PodStatus{Phase: corev1.PodRunning},
 		}
-		return fake.NewSimpleClientset(idleNode, busyNode, userPod)
+		// Terminating GPU pod flushing checkpoint -> MUST count as active GPU user.
+		termPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "ckpt-flush-0",
+				Namespace:         "ai",
+				DeletionTimestamp: &delNow,
+			},
+			Spec: corev1.PodSpec{
+				NodeName: "gpu-term-ok",
+				Containers: []corev1.Container{{
+					Name: "trainer",
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{gpuResourceNvidia: resource.MustParse("1")},
+					},
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		// Pending pod with GPU InitContainer -> MUST count as active GPU user.
+		initPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "init-gpu-0", Namespace: "ai"},
+			Spec: corev1.PodSpec{
+				NodeName: "gpu-init-ok",
+				InitContainers: []corev1.Container{{
+					Name: "warmup",
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{gpuResourceNvidia: resource.MustParse("1")},
+					},
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodPending},
+		}
+		// K8s DRA ResourceClaims pod -> MUST count as active GPU user.
+		draPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "dra-gpu-0", Namespace: "ai"},
+			Spec: corev1.PodSpec{
+				NodeName:       "gpu-dra-ok",
+				ResourceClaims: []corev1.PodResourceClaim{{Name: "gpu-claim"}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		return fake.NewSimpleClientset(idleNode, busyNode, termNode, initNode, draNode, userPod, termPod, initPod, draPod)
 	}
 
 	// 1. Default false (even though general GPU straggler taint defaults true!):
-	//    vram_zombie_leak emits gauge + fails check, does NOT taint node!
+	//    requires >=10m persistence; after 10m emits gauge + fails check, does NOT taint node,
+	//    and NEVER false-flags terminating / Pending GPU initContainer / DRA ResourceClaim nodes.
 	cs1 := makeNodesAndPod()
 	d1 := probetest.NewDeps(cs1, probetest.OpDyn())
 	d1.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
-	probetest.FreezeNow(d1, base)
 	chk1 := NewGPUFleetStragglerGuardCheck(d1)
 
+	probetest.FreezeNow(d1, base)
+	res1a := probetest.Drive(t, context.Background(), d1, chk1)
+	if !res1a.Pass {
+		t.Fatalf("expected PASS on first sweep (<10m FirstSeen persistence), got %+v", res1a)
+	}
+
+	probetest.FreezeNow(d1, base.Add(11*time.Minute))
 	res1 := probetest.Drive(t, context.Background(), d1, chk1)
 	if res1.Pass {
-		t.Fatalf("expected failure on idle VRAM zombie leak")
+		t.Fatalf("expected failure on sustained >=10m idle VRAM zombie leak")
 	}
 	if got := testutil.ToFloat64(gpuStragglerNodeGauge.WithLabelValues("gpu-idle-leak", gpuStragglerReasonVRAMZombieLeak)); got != 1 {
 		t.Fatalf("expected straggler gauge=1 for vram_zombie_leak on gpu-idle-leak, got %v", got)
 	}
-	if m := probetest.FindMetric(t, "node_automation_gpu_straggler_node", map[string]string{
-		"node": "gpu-busy-ok", "reason": gpuStragglerReasonVRAMZombieLeak,
-	}); m != nil {
-		t.Fatalf("busy node with user GPU pod must NOT be flagged as vram_zombie_leak, got %+v", m)
+	for _, activeNode := range []string{"gpu-busy-ok", "gpu-term-ok", "gpu-init-ok", "gpu-dra-ok"} {
+		if m := probetest.FindMetric(t, "node_automation_gpu_straggler_node", map[string]string{
+			"node": activeNode, "reason": gpuStragglerReasonVRAMZombieLeak,
+		}); m != nil {
+			t.Fatalf("active GPU node %s must NOT be flagged as vram_zombie_leak, got %+v", activeNode, m)
+		}
 	}
 	n1, err := cs1.CoreV1().Nodes().Get(context.Background(), "gpu-idle-leak", metav1.GetOptions{})
 	if err != nil {
@@ -349,7 +437,7 @@ func TestGPUFleetStragglerIdleVRAMZombieLeakObserveAndOptInTaint(t *testing.T) {
 		t.Fatalf("default false must NOT taint gpu-idle-leak for vram_zombie_leak")
 	}
 
-	// 2. Opt-in true -> applies soft PreferNoSchedule taint and auto-untaints on recovery!
+	// 2. Opt-in true (1/5 GPU nodes = 20% <= 20% cap) -> applies soft PreferNoSchedule taint after >=10m and auto-untaints on recovery!
 	t.Setenv(gpuVRAMZombieTaintEnv, "true")
 	cs2 := makeNodesAndPod()
 	d2 := probetest.NewDeps(cs2, probetest.OpDyn())
@@ -358,23 +446,29 @@ func TestGPUFleetStragglerIdleVRAMZombieLeakObserveAndOptInTaint(t *testing.T) {
 	pol.ConfigureBudget(10, time.Hour)
 	pol.ConfigureTargetBreaker(5, time.Hour)
 	d2.Policy = pol
-	probetest.FreezeNow(d2, base)
 	chk2 := NewGPUFleetStragglerGuardCheck(d2)
 
+	probetest.FreezeNow(d2, base)
+	_ = probetest.Drive(t, context.Background(), d2, chk2)
+	if nBefore, _ := cs2.CoreV1().Nodes().Get(context.Background(), "gpu-idle-leak", metav1.GetOptions{}); kube.HasTaint(nBefore.Spec.Taints, gpuStragglerTaintKey) {
+		t.Fatalf("must NOT taint gpu-idle-leak before 10m persistence")
+	}
+
+	probetest.FreezeNow(d2, base.Add(11*time.Minute))
 	_ = probetest.Drive(t, context.Background(), d2, chk2)
 	n2, err := cs2.CoreV1().Nodes().Get(context.Background(), "gpu-idle-leak", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get node: %v", err)
 	}
 	if !kube.HasTaint(n2.Spec.Taints, gpuStragglerTaintKey) {
-		t.Fatalf("expected PreferNoSchedule taint on gpu-idle-leak when %s=true", gpuVRAMZombieTaintEnv)
+		t.Fatalf("expected PreferNoSchedule taint on gpu-idle-leak when %s=true after >=10m (1/5 <= 20%%)", gpuVRAMZombieTaintEnv)
 	}
 
 	// Recovery: VRAM drops to 100 MiB -> taint auto-removed.
 	mu.Lock()
 	fbVal = 100.0
 	mu.Unlock()
-	probetest.FreezeNow(d2, base.Add(5*time.Minute))
+	probetest.FreezeNow(d2, base.Add(16*time.Minute))
 	resRec := probetest.Drive(t, context.Background(), d2, chk2)
 	if !resRec.Pass {
 		t.Fatalf("expected clean pass after VRAM drops below 512 MiB, got %+v", resRec)
@@ -385,5 +479,22 @@ func TestGPUFleetStragglerIdleVRAMZombieLeakObserveAndOptInTaint(t *testing.T) {
 	}
 	if kube.HasTaint(n2Rec.Spec.Taints, gpuStragglerTaintKey) {
 		t.Fatalf("expected PreferNoSchedule taint removed after clean recovery")
+	}
+
+	// 3. Opt-in true + >20% GPU fleet cap (1/2 GPU nodes = 50% > 20%) -> MUST veto taint!
+	mu.Lock()
+	fbVal = 2048.0
+	mu.Unlock()
+	csCap := fake.NewSimpleClientset(makeReadyGPUNode("gpu-idle-leak", "4"), makeReadyGPUNode("gpu-busy-ok", "4"))
+	dCap := probetest.NewDeps(csCap, probetest.OpDyn())
+	dCap.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
+	dCap.Policy = pol
+	chkCap := NewGPUFleetStragglerGuardCheck(dCap)
+	probetest.FreezeNow(dCap, base)
+	_ = probetest.Drive(t, context.Background(), dCap, chkCap)
+	probetest.FreezeNow(dCap, base.Add(11*time.Minute))
+	_ = probetest.Drive(t, context.Background(), dCap, chkCap)
+	if nCap, _ := csCap.CoreV1().Nodes().Get(context.Background(), "gpu-idle-leak", metav1.GetOptions{}); kube.HasTaint(nCap.Spec.Taints, gpuStragglerTaintKey) {
+		t.Fatalf("must veto vram_zombie_leak taint when >20%% of GPU fleet is affected")
 	}
 }

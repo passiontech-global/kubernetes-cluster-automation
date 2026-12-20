@@ -52,7 +52,7 @@ const (
 	EnvIngressTLSDriftHealEnabled = "NODE_AUTOMATION_INGRESS_TLS_DRIFT_HEAL_ENABLED"
 
 	ingressTLSCertExpiringWindow    = 14 * 24 * time.Hour
-	ingressTLSCertMinExpiringWindow = 24 * time.Hour
+	ingressTLSCertMinExpiringWindow = time.Hour
 	ingressTLSCertLifetimeFraction  = 0.30
 	ingressConfigReloadMinAge       = 5 * time.Minute
 	ingressEventCooldown            = 30 * time.Minute
@@ -694,7 +694,7 @@ func (p *ingressHealthGuardCheck) auditNginxConfigReload(
 	p.reloadSince.Prune(func(k string) bool { return liveReload[k] })
 }
 
-// ingressTLSCertWarnThreshold returns min(14d, max(24h, 0.30 * (NotAfter - NotBefore)))
+// ingressTLSCertWarnThreshold returns min(14d, max(1h, 0.30 * (NotAfter - NotBefore)))
 // when leaf carries valid validity bounds, falling back to 14d otherwise.
 func ingressTLSCertWarnThreshold(leaf *x509.Certificate) time.Duration {
 	if leaf == nil || leaf.NotBefore.IsZero() || !leaf.NotAfter.After(leaf.NotBefore) {
@@ -751,7 +751,15 @@ func ingressHasOCSPAnnotation(ing *networkingv1.Ingress) bool {
 	for k, v := range ing.Annotations {
 		lk := strings.ToLower(k)
 		lv := strings.ToLower(strings.TrimSpace(v))
-		if strings.Contains(lk, "ssl-stapling") || strings.Contains(lk, "ocsp") {
+		isStapling := strings.Contains(lk, "ssl-stapling") ||
+			strings.Contains(lk, "ssl_stapling") ||
+			strings.Contains(lk, "ocsp-stapling") ||
+			strings.Contains(lk, "ocsp_stapling") ||
+			strings.Contains(lk, "must-staple") ||
+			strings.Contains(lk, "must_staple") ||
+			strings.Contains(lk, "ocsp-verify") ||
+			strings.Contains(lk, "ocsp_verify")
+		if isStapling {
 			switch lv {
 			case "", "false", "0", "off", "no", "disabled":
 			default:

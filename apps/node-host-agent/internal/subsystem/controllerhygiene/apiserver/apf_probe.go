@@ -110,13 +110,17 @@ var (
 	// apiserver's own RSS gauge (apiserver-rss-gauge).
 	apiserverRSSRe = regexp.MustCompile(
 		`(?m)^process_resident_memory_bytes(\{[^}]*\})?\s+([0-9.eE+-]+)`)
-	// Wave 19 (#3): Go runtime heap / GOMEMLIMIT / GC duration metrics.
+	// Wave 19 (#3): Go runtime heap / GOMEMLIMIT / GC CPU fraction metrics.
 	apiserverHeapInuseRe = regexp.MustCompile(
 		`(?m)^go_memstats_heap_inuse_bytes(?:\{[^}]*\})?\s+([0-9.eE+-]+)`)
 	apiserverGoMemLimitRe = regexp.MustCompile(
 		`(?m)^go_gc_gomemlimit_bytes(?:\{[^}]*\})?\s+([0-9.eE+-]+)`)
-	apiserverGCDurSumRe = regexp.MustCompile(
-		`(?m)^go_gc_duration_seconds_sum(?:\{[^}]*\})?\s+([0-9.eE+-]+)`)
+	apiserverGCCPURe = regexp.MustCompile(
+		`(?m)^go_cpu_classes_gc_total_cpu_seconds_total(?:\{[^}]*\})?\s+([0-9.eE+-]+)`)
+	apiserverTotalCPURe = regexp.MustCompile(
+		`(?m)^go_cpu_classes_total_cpu_seconds_total(?:\{[^}]*\})?\s+([0-9.eE+-]+)`)
+	apiserverGCFracRe = regexp.MustCompile(
+		`(?m)^go_memstats_gc_cpu_fraction(?:\{[^}]*\})?\s+([0-9.eE+-]+)`)
 )
 
 // apfLabel extracts one label value from a `{...}` label set — ""
@@ -189,39 +193,47 @@ func ParseApiserverRSS(body string) (rss float64, seen bool) {
 	return rss, seen
 }
 
+// ApiserverHeapGCMetrics holds the Go runtime heap, GOMEMLIMIT, and GC CPU
+// samples extracted from a kube-apiserver /metrics scrape.
+type ApiserverHeapGCMetrics struct {
+	HeapInuse   float64
+	HasHeap     bool
+	GoMemLimit  float64
+	HasLimit    bool
+	GCCPU       float64
+	HasGCCPU    bool
+	TotalCPU    float64
+	HasTotalCPU bool
+	GCFrac      float64
+	HasGCFrac   bool
+}
+
+func parseMaxGaugeMatch(body string, re *regexp.Regexp) (val float64, ok bool) {
+	for _, m := range re.FindAllStringSubmatch(body, -1) {
+		v, err := strconv.ParseFloat(m[1], 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			continue
+		}
+		if !ok || v > val {
+			val = v
+		}
+		ok = true
+	}
+	return val, ok
+}
+
 // ParseApiserverHeapGC extracts go_memstats_heap_inuse_bytes,
-// go_gc_gomemlimit_bytes, and go_gc_duration_seconds_sum from a
-// kube-apiserver /metrics scrape.
-func ParseApiserverHeapGC(body string) (heapInuse, goMemLimit, gcDurSum float64, hasHeap, hasLimit, hasGC bool) {
-	for _, m := range apiserverHeapInuseRe.FindAllStringSubmatch(body, -1) {
-		v, err := strconv.ParseFloat(m[1], 64)
-		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-			continue
-		}
-		if !hasHeap || v > heapInuse {
-			heapInuse = v
-		}
-		hasHeap = true
-	}
-	for _, m := range apiserverGoMemLimitRe.FindAllStringSubmatch(body, -1) {
-		v, err := strconv.ParseFloat(m[1], 64)
-		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-			continue
-		}
-		goMemLimit = v
-		hasLimit = true
-	}
-	for _, m := range apiserverGCDurSumRe.FindAllStringSubmatch(body, -1) {
-		v, err := strconv.ParseFloat(m[1], 64)
-		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-			continue
-		}
-		if !hasGC || v > gcDurSum {
-			gcDurSum = v
-		}
-		hasGC = true
-	}
-	return heapInuse, goMemLimit, gcDurSum, hasHeap, hasLimit, hasGC
+// go_gc_gomemlimit_bytes, go_cpu_classes_gc_total_cpu_seconds_total,
+// go_cpu_classes_total_cpu_seconds_total, and go_memstats_gc_cpu_fraction
+// from a kube-apiserver /metrics scrape.
+func ParseApiserverHeapGC(body string) ApiserverHeapGCMetrics {
+	var out ApiserverHeapGCMetrics
+	out.HeapInuse, out.HasHeap = parseMaxGaugeMatch(body, apiserverHeapInuseRe)
+	out.GoMemLimit, out.HasLimit = parseMaxGaugeMatch(body, apiserverGoMemLimitRe)
+	out.GCCPU, out.HasGCCPU = parseMaxGaugeMatch(body, apiserverGCCPURe)
+	out.TotalCPU, out.HasTotalCPU = parseMaxGaugeMatch(body, apiserverTotalCPURe)
+	out.GCFrac, out.HasGCFrac = parseMaxGaugeMatch(body, apiserverGCFracRe)
+	return out
 }
 
 // resolveApiserverMemLimitBytes returns the effective memory ceiling for
@@ -253,17 +265,17 @@ func (c *FreezeCheck) resolveApiserverMemLimitBytes(goMemLimit float64, hasLimit
 	return v
 }
 
-// observeApiserverHeapGC evaluates Wave 19 (#3) observe-only heap pressure,
-// GC CPU fraction, and etcd compacted-revision journal occurrences.
-// Strictly observe-only: never restarts kube-apiserver.
-func (c *FreezeCheck) observeApiserverHeapGC(ctx context.Context, body string) {
+// observeApiserverHeapGC evaluates Wave 19 (#3) observe-only heap pressure
+// and Go runtime GC CPU fraction. Strictly observe-only: never restarts
+// kube-apiserver.
+func (c *FreezeCheck) observeApiserverHeapGC(body string) {
 	now := c.d.Cfg.Clock.Now()
-	heapInuse, goMemLimit, gcDurSum, hasHeap, hasLimit, hasGC := ParseApiserverHeapGC(body)
+	m := ParseApiserverHeapGC(body)
 
 	c.apiserverHeapRatioSeen = false
-	if hasHeap && heapInuse >= 0 {
-		if limit := c.resolveApiserverMemLimitBytes(goMemLimit, hasLimit); limit > 0 {
-			c.apiserverHeapRatio = heapInuse / limit
+	if m.HasHeap && m.HeapInuse >= 0 {
+		if limit := c.resolveApiserverMemLimitBytes(m.GoMemLimit, m.HasLimit); limit > 0 {
+			c.apiserverHeapRatio = m.HeapInuse / limit
 			c.apiserverHeapRatioSeen = true
 			if c.d.ApiserverHeapPressureRatio != nil {
 				c.d.ApiserverHeapPressureRatio.Set(c.apiserverHeapRatio)
@@ -275,22 +287,38 @@ func (c *FreezeCheck) observeApiserverHeapGC(ctx context.Context, body string) {
 	}
 
 	c.apiserverGCRatioSeen = false
-	if hasGC && gcDurSum >= 0 {
-		if !c.apiserverPrevGCAt.IsZero() {
-			dt := now.Sub(c.apiserverPrevGCAt).Seconds()
-			if dt <= 0 || gcDurSum < c.apiserverPrevGCSum {
+	if m.HasGCCPU && m.HasTotalCPU && m.GCCPU >= 0 && m.TotalCPU >= 0 {
+		if c.apiserverPrevCPUSet {
+			dGC := m.GCCPU - c.apiserverPrevGCCPU
+			dTotal := m.TotalCPU - c.apiserverPrevTotalCPU
+			backward := !c.apiserverPrevGCAt.IsZero() && now.Before(c.apiserverPrevGCAt)
+			if backward || dGC < 0 || dTotal < 0 {
 				// Backward clock jump or apiserver restart reset: re-baseline cleanly.
 				c.apiserverHeapGCStreak = 0
-			} else {
-				c.apiserverGCRatio = (gcDurSum - c.apiserverPrevGCSum) / dt
+			} else if dTotal > 0 {
+				ratio := dGC / dTotal
+				if ratio > 1 {
+					ratio = 1
+				}
+				c.apiserverGCRatio = ratio
 				c.apiserverGCRatioSeen = true
 				if c.d.ApiserverGCCPURatio != nil {
 					c.d.ApiserverGCCPURatio.Set(c.apiserverGCRatio)
 				}
 			}
 		}
-		c.apiserverPrevGCSum = gcDurSum
+		c.apiserverPrevGCCPU = m.GCCPU
+		c.apiserverPrevTotalCPU = m.TotalCPU
+		c.apiserverPrevCPUSet = true
 		c.apiserverPrevGCAt = now
+	} else if m.HasGCFrac && m.GCFrac >= 0 {
+		// Fallback when Go runtime cpu_classes metrics are absent.
+		c.apiserverPrevCPUSet = false
+		c.apiserverGCRatio = m.GCFrac
+		c.apiserverGCRatioSeen = true
+		if c.d.ApiserverGCCPURatio != nil {
+			c.d.ApiserverGCCPURatio.Set(c.apiserverGCRatio)
+		}
 	}
 	if !c.apiserverGCRatioSeen && c.d.ApiserverGCCPURatio != nil {
 		c.d.ApiserverGCCPURatio.Set(-1)
@@ -310,9 +338,14 @@ func (c *FreezeCheck) observeApiserverHeapGC(ctx context.Context, body string) {
 	} else if c.apiserverHeapRatioSeen || c.apiserverGCRatioSeen {
 		c.apiserverHeapGCStreak = 0
 	}
+}
 
-	// Scan local controller journal for etcd MVCC "required revision has been compacted"
-	// events in the last 5m (per-cycle cached, observe-only, no blindness double-count).
+// observeApiserverCompactedJournal scans the local controller journal for etcd
+// MVCC "required revision has been compacted" events in the last 5m. Runs
+// independently of /metrics scrape availability so a wedged/503 apiserver
+// during an etcd compaction storm is still observed.
+func (c *FreezeCheck) observeApiserverCompactedJournal(ctx context.Context) {
+	now := c.d.Cfg.Clock.Now()
 	jOut, jErr := c.d.JournalTextGrepObserve(ctx, now.Add(-apiserverCompactedWindow), apiserverCompactedPattern)
 	if jErr == nil {
 		hits := float64(strings.Count(strings.ToLower(jOut), apiserverCompactedPattern))
@@ -392,7 +425,9 @@ var apfMetricPrefixes = [][]byte{
 	[]byte("process_resident_memory_bytes"),
 	[]byte("go_memstats_heap_inuse_bytes"),
 	[]byte("go_gc_gomemlimit_bytes"),
-	[]byte("go_gc_duration_seconds_sum"),
+	[]byte("go_cpu_classes_gc_total_cpu_seconds_total"),
+	[]byte("go_cpu_classes_total_cpu_seconds_total"),
+	[]byte("go_memstats_gc_cpu_fraction"),
 }
 
 // scanAPFMetrics streams the /metrics body through a 64 KiB
@@ -411,12 +446,12 @@ func scanAPFMetrics(r io.Reader) (string, error) {
 // with 429). A scrape failure degrades to headers-only emission so
 // the series goes absent rather than pinning a stale counter.
 func (c *FreezeCheck) ProbeAPF(ctx context.Context) {
+	c.observeApiserverCompactedJournal(ctx)
 	body, err := c.apfMetrics(ctx)
 	if err != nil {
 		c.apiserverRSSSeen = false // blind scrape drops the series
 		c.apiserverHeapRatioSeen = false
 		c.apiserverGCRatioSeen = false
-		c.apiserverCompactedSeen = false
 		if c.d.ApiserverHeapPressureRatio != nil {
 			c.d.ApiserverHeapPressureRatio.Set(-1)
 		}
@@ -432,7 +467,7 @@ func (c *FreezeCheck) ProbeAPF(ctx context.Context) {
 	tw, twOK := ParseTerminatedWatchers(body)
 	rss, rssOK := ParseApiserverRSS(body)
 	c.apiserverRSS, c.apiserverRSSSeen = rss, rssOK
-	c.observeApiserverHeapGC(ctx, body)
+	c.observeApiserverHeapGC(body)
 	c.EmitAPFMetrics(rejected, inqueue, tw, twOK)
 
 	// Reject deltas vs the previous scrape — the APF counters are
@@ -544,8 +579,9 @@ func (c *FreezeCheck) EmitAPFMetrics(rejected, inqueue map[APFSeriesKey]float64,
 	} else {
 		p.Gauge(apiserverHeapPressureMetric, heapHelp, c.apiserverHeapRatio)
 	}
-	gcHelp := "Rate of local kube-apiserver go_gc_duration_seconds_sum " +
-		"per wall-clock second (observe-only)."
+	gcHelp := "Fraction of local kube-apiserver CPU spent in Go GC " +
+		"(go_cpu_classes_gc_total_cpu_seconds_total / go_cpu_classes_total_cpu_seconds_total, " +
+		"fallback go_memstats_gc_cpu_fraction; observe-only)."
 	if !c.apiserverGCRatioSeen {
 		p.Header(apiserverGCCPUMetric, gcHelp)
 	} else {

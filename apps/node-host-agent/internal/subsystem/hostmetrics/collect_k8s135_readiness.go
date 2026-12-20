@@ -333,13 +333,23 @@ func (c *Collector) auditContainerdConfigSchema(add func(reason, key string)) {
 	}
 }
 
+const reasonUserNSKernelUnsupported = "userns_kernel_unsupported"
+
 func hasDeprecatedContainerdV2Schema(content string) bool {
+	inTable := false
 	for line := range strings.SplitSeq(content, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		if reContainerdVersion2.MatchString(trimmed) || reContainerdOldCRI.MatchString(trimmed) {
+		if strings.HasPrefix(trimmed, "[") {
+			inTable = true
+			if reContainerdOldCRI.MatchString(trimmed) {
+				return true
+			}
+			continue
+		}
+		if !inTable && reContainerdVersion2.MatchString(trimmed) {
 			return true
 		}
 	}
@@ -367,7 +377,7 @@ func (c *Collector) auditUserNSKernelReadiness(add func(reason, key string)) {
 		return
 	}
 	if major < 6 || (major == 6 && minor < 3) {
-		add("userns_kernel_unsupported", "kernel-idmapped-mounts")
+		add(reasonUserNSKernelUnsupported, "kernel-idmapped-mounts")
 	}
 }
 
@@ -441,18 +451,24 @@ func (c *Collector) collectK8s135Readiness(ch chan<- prometheus.Metric) {
 }
 
 // updateK8s135ReadinessLatch enters state-k8s135-readiness-drift when
-// drift findings exist and exits cleanly once resolved.
+// upgrade-blocking drift findings exist and exits cleanly once resolved.
+// Advisory-only findings (such as userns_kernel_unsupported, which is only
+// relevant to workloads using hostUsers: false) stay exported via Prometheus
+// without false-latching healthy <6.3 kernel hosts.
 func (c *Collector) updateK8s135ReadinessLatch() {
 	findings := c.auditK8s135Readiness(true)
-	if len(findings) == 0 {
+	parts := make([]string, 0, len(findings))
+	for _, f := range findings {
+		if f.Reason == reasonUserNSKernelUnsupported {
+			continue
+		}
+		parts = append(parts, f.Reason+"="+f.Key)
+	}
+	if len(parts) == 0 {
 		if c.state.Exit(latchdefs.LatchK8s135ReadinessDrift, nil) {
 			c.invalidateSnapshot()
 		}
 		return
-	}
-	parts := make([]string, 0, len(findings))
-	for _, f := range findings {
-		parts = append(parts, f.Reason+"="+f.Key)
 	}
 	if c.state.EnterFresh(latchdefs.LatchK8s135ReadinessDrift,
 		"findings="+strings.Join(parts, ",")) {

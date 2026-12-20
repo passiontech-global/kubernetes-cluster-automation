@@ -188,7 +188,7 @@ type targetBreakerHookDispatcher struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
-	mu     sync.Mutex
+	mu     sync.RWMutex
 	closed bool
 	ch     chan targetBreakerHookJob
 }
@@ -215,9 +215,9 @@ func newTargetBreakerHookDispatcher(baseCtx context.Context, cs kubernetes.Inter
 }
 
 func (d *targetBreakerHookDispatcher) enqueue(module, target, reason string) {
-	d.mu.Lock()
+	d.mu.RLock()
 	if d.closed {
-		d.mu.Unlock()
+		d.mu.RUnlock()
 		return
 	}
 	select {
@@ -226,7 +226,7 @@ func (d *targetBreakerHookDispatcher) enqueue(module, target, reason string) {
 		ctrl.Log.WithName("heal").Info("WARN: target breaker async hook queue full — dropping event/forensics delivery",
 			"module", module, "target", target, "reason", reason)
 	}
-	d.mu.Unlock()
+	d.mu.RUnlock()
 }
 
 func (d *targetBreakerHookDispatcher) flush(ctx context.Context) {
@@ -234,19 +234,21 @@ func (d *targetBreakerHookDispatcher) flush(ctx context.Context) {
 		ctx = context.Background()
 	}
 	barrier := make(chan struct{})
-	d.mu.Lock()
+	d.mu.RLock()
 	if d.closed {
-		d.mu.Unlock()
+		d.mu.RUnlock()
 		<-d.done
 		return
 	}
-	ch := d.ch
-	d.mu.Unlock()
+	var enqueued bool
 	select {
-	case ch <- targetBreakerHookJob{barrier: barrier}:
+	case d.ch <- targetBreakerHookJob{barrier: barrier}:
+		enqueued = true
 	case <-d.done:
-		return
 	case <-ctx.Done():
+	}
+	d.mu.RUnlock()
+	if !enqueued {
 		return
 	}
 	select {
@@ -275,6 +277,7 @@ func (d *targetBreakerHookDispatcher) shutdown(ctx context.Context) {
 }
 
 func (d *targetBreakerHookDispatcher) run() {
+	defer d.cancel()
 	defer close(d.done)
 	for job := range d.ch {
 		if job.barrier != nil {
@@ -426,7 +429,7 @@ type partitionHookDispatcher struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
-	mu          sync.Mutex
+	mu          sync.RWMutex
 	closed      bool
 	ch          chan partitionHookJob
 	eventDedupe state.CooldownSet
@@ -452,9 +455,9 @@ func newPartitionHookDispatcher(cs kubernetes.Interface, namespace string) *part
 }
 
 func (d *partitionHookDispatcher) enqueue(sig heal.PartitionGuardSignal) {
-	d.mu.Lock()
+	d.mu.RLock()
 	if d.closed {
-		d.mu.Unlock()
+		d.mu.RUnlock()
 		return
 	}
 	select {
@@ -463,7 +466,7 @@ func (d *partitionHookDispatcher) enqueue(sig heal.PartitionGuardSignal) {
 		ctrl.Log.WithName("heal").Info("WARN: partition guard async hook queue full — dropping forensics/event delivery",
 			"reason", sig.Reason)
 	}
-	d.mu.Unlock()
+	d.mu.RUnlock()
 }
 
 func (d *partitionHookDispatcher) flush(ctx context.Context) {
@@ -471,19 +474,21 @@ func (d *partitionHookDispatcher) flush(ctx context.Context) {
 		ctx = context.Background()
 	}
 	barrier := make(chan struct{})
-	d.mu.Lock()
+	d.mu.RLock()
 	if d.closed {
-		d.mu.Unlock()
+		d.mu.RUnlock()
 		<-d.done
 		return
 	}
-	ch := d.ch
-	d.mu.Unlock()
+	var enqueued bool
 	select {
-	case ch <- partitionHookJob{barrier: barrier}:
+	case d.ch <- partitionHookJob{barrier: barrier}:
+		enqueued = true
 	case <-d.done:
-		return
 	case <-ctx.Done():
+	}
+	d.mu.RUnlock()
+	if !enqueued {
 		return
 	}
 	select {
@@ -512,6 +517,7 @@ func (d *partitionHookDispatcher) shutdown(ctx context.Context) {
 }
 
 func (d *partitionHookDispatcher) run() {
+	defer d.cancel()
 	defer close(d.done)
 	for job := range d.ch {
 		if job.barrier != nil {

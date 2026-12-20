@@ -37,7 +37,7 @@ const (
 	certOCSPMaxEventsSweep       = 20
 	certRenewalOverdueGrace      = 24 * time.Hour
 	certLifetimeWarnFraction     = 0.30
-	certLifetimeWarnMinThreshold = 24 * time.Hour
+	certLifetimeWarnMinThreshold = time.Hour
 	certLifetimeWarnMaxThreshold = 14 * 24 * time.Hour
 
 	certReasonX509MustStaple          = "x509_must_staple"
@@ -64,7 +64,7 @@ var (
 
 	certExpiryWarningGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "node_automation_cert_expiry_warning",
-		Help: "1 while a TLS Secret breaches its lifetime-proportional expiry threshold min(14d, max(24h, 0.30*lifetime)) or a cert-manager Certificate renewalTime is >24h overdue (observe-only).",
+		Help: "1 while a TLS Secret breaches its lifetime-proportional expiry threshold min(14d, max(1h, 0.30*lifetime)) or a cert-manager Certificate renewalTime is >24h overdue (observe-only).",
 	}, []string{"namespace", "name", "reason"})
 )
 
@@ -82,7 +82,7 @@ type certPostureMetricKey struct {
 }
 
 // certLifetimeWarnThreshold computes the lifetime-proportional expiry warning
-// threshold: min(14d, max(24h, 0.30 * (NotAfter - NotBefore))).
+// threshold: min(14d, max(1h, 0.30 * (NotAfter - NotBefore))).
 // Falls back to 14d when NotBefore is absent or malformed.
 func certLifetimeWarnThreshold(notBefore, notAfter time.Time) time.Duration {
 	if notBefore.IsZero() || !notAfter.After(notBefore) {
@@ -151,10 +151,11 @@ func (a *certDriftAuditor) auditOCSPAndShortLivedCerts(ctx context.Context) erro
 	expEM := k8sevents.NewEventEmitter(a.cs, log, &a.expiryWarnEventCooldown, certOCSPEventCooldown,
 		certOCSPMaxEventsSweep, a.queue, now)
 
+	secretScanFailed := false
 	secretMeta := a.cachedTLSSecretMeta()
 	if secretMeta == nil && a.cs != nil {
 		secretMeta = map[secretMetricKey]tlsSecretMeta{}
-		_, _ = a.scanTLSSecrets(
+		if _, err := a.scanTLSSecrets(
 			ctx,
 			func(m *metav1.PartialObjectMetadata, entry tlsSecretCacheEntry) {
 				if !entry.invalid {
@@ -167,47 +168,63 @@ func (a *certDriftAuditor) auditOCSPAndShortLivedCerts(ctx context.Context) erro
 				}
 			},
 			nil,
-		)
+		); err != nil {
+			secretScanFailed = true
+			log.Error(err, "TLS Secret scan failed in OCSP/short-lived cert audit — preserving active gauges")
+		}
 	}
 
 	// 1. Audit parsed TLS Secrets for X.509 must-staple and lifetime-proportional expiry.
-	for sk, meta := range secretMeta {
-		if meta.hasMustStaple {
-			pk := certPostureMetricKey{sk.namespace, sk.name, certReasonX509MustStaple}
-			a.seenOCSPPosture.Set(certOCSPPostureRiskGauge, 1, pk, sk.namespace, sk.name, certReasonX509MustStaple)
-			ocspEM.Emit(ctx, "ocsp-secret/"+sk.namespace+"/"+sk.name, k8sevents.WarningEvent{
-				Name:      k8sevents.TruncatedEventName("cert-ocsp."+sk.name, sk.namespace+"/"+sk.name, now),
-				Namespace: sk.namespace,
-				Regarding: corev1.ObjectReference{
-					APIVersion: "v1",
-					Kind:       "Secret",
-					Namespace:  sk.namespace,
-					Name:       sk.name,
-				},
-				Reason: certEventOCSPPostureRisk,
-				Note: fmt.Sprintf("TLS Secret %s/%s carries X.509 TLS Feature must-staple (OID 1.3.6.1.5.5.7.1.24), which breaks under Let's Encrypt OCSP shutdown",
-					sk.namespace, sk.name),
-			})
+	if secretScanFailed {
+		for k, lv := range a.seenOCSPPosture.Last() {
+			if k.reason == certReasonX509MustStaple {
+				a.seenOCSPPosture.Emit(k, lv...)
+			}
 		}
+		for k, lv := range a.seenCertExpiryWarn.Last() {
+			if k.reason == certReasonLifetimeThreshold {
+				a.seenCertExpiryWarn.Emit(k, lv...)
+			}
+		}
+	} else {
+		for sk, meta := range secretMeta {
+			if meta.hasMustStaple {
+				pk := certPostureMetricKey{sk.namespace, sk.name, certReasonX509MustStaple}
+				a.seenOCSPPosture.Set(certOCSPPostureRiskGauge, 1, pk, sk.namespace, sk.name, certReasonX509MustStaple)
+				ocspEM.Emit(ctx, "ocsp-secret/"+sk.namespace+"/"+sk.name, k8sevents.WarningEvent{
+					Name:      k8sevents.TruncatedEventName("cert-ocsp."+sk.name, sk.namespace+"/"+sk.name, now),
+					Namespace: sk.namespace,
+					Regarding: corev1.ObjectReference{
+						APIVersion: "v1",
+						Kind:       "Secret",
+						Namespace:  sk.namespace,
+						Name:       sk.name,
+					},
+					Reason: certEventOCSPPostureRisk,
+					Note: fmt.Sprintf("TLS Secret %s/%s carries X.509 TLS Feature must-staple (OID 1.3.6.1.5.5.7.1.24), which breaks under Let's Encrypt OCSP shutdown",
+						sk.namespace, sk.name),
+				})
+			}
 
-		thresh := certLifetimeWarnThreshold(meta.notBefore, meta.notAfter)
-		until := meta.notAfter.Sub(now)
-		if until <= thresh {
-			ek := certPostureMetricKey{sk.namespace, sk.name, certReasonLifetimeThreshold}
-			a.seenCertExpiryWarn.Set(certExpiryWarningGauge, 1, ek, sk.namespace, sk.name, certReasonLifetimeThreshold)
-			expEM.Emit(ctx, "expiry-secret/"+sk.namespace+"/"+sk.name, k8sevents.WarningEvent{
-				Name:      k8sevents.TruncatedEventName("cert-exp."+sk.name, sk.namespace+"/"+sk.name, now),
-				Namespace: sk.namespace,
-				Regarding: corev1.ObjectReference{
-					APIVersion: "v1",
-					Kind:       "Secret",
-					Namespace:  sk.namespace,
-					Name:       sk.name,
-				},
-				Reason: certEventExpiryWarning,
-				Note: fmt.Sprintf("TLS Secret %s/%s expires in %s (<= lifetime-proportional threshold %s)",
-					sk.namespace, sk.name, until.Truncate(time.Minute), thresh.Truncate(time.Minute)),
-			})
+			thresh := certLifetimeWarnThreshold(meta.notBefore, meta.notAfter)
+			until := meta.notAfter.Sub(now)
+			if until <= thresh {
+				ek := certPostureMetricKey{sk.namespace, sk.name, certReasonLifetimeThreshold}
+				a.seenCertExpiryWarn.Set(certExpiryWarningGauge, 1, ek, sk.namespace, sk.name, certReasonLifetimeThreshold)
+				expEM.Emit(ctx, "expiry-secret/"+sk.namespace+"/"+sk.name, k8sevents.WarningEvent{
+					Name:      k8sevents.TruncatedEventName("cert-exp."+sk.name, sk.namespace+"/"+sk.name, now),
+					Namespace: sk.namespace,
+					Regarding: corev1.ObjectReference{
+						APIVersion: "v1",
+						Kind:       "Secret",
+						Namespace:  sk.namespace,
+						Name:       sk.name,
+					},
+					Reason: certEventExpiryWarning,
+					Note: fmt.Sprintf("TLS Secret %s/%s expires in %s (<= lifetime-proportional threshold %s)",
+						sk.namespace, sk.name, until.Truncate(time.Minute), thresh.Truncate(time.Minute)),
+				})
+			}
 		}
 	}
 
@@ -415,16 +432,17 @@ func certSpecHasMustStapleOrOCSP(cert *unstructured.Unstructured) bool {
 	}
 	if usages, ok := k8smeta.NestedSlice(cert.Object, "spec", "usages"); ok {
 		for _, raw := range usages {
-			s := strings.ToLower(fmt.Sprint(raw))
-			if strings.Contains(s, "must-staple") || strings.Contains(s, "must_staple") || strings.Contains(s, "ocsp") {
+			s := strings.ToLower(strings.TrimSpace(fmt.Sprint(raw)))
+			// Never flag standard "ocsp signing" EKU (for OCSP responder certs).
+			if isOCSPStaplingToken(s) {
 				return true
 			}
 		}
 	}
 	if exts, ok := k8smeta.NestedSlice(cert.Object, "spec", "extensions"); ok {
 		for _, raw := range exts {
-			s := strings.ToLower(fmt.Sprint(raw))
-			if strings.Contains(s, "1.3.6.1.5.5.7.1.24") || strings.Contains(s, "must-staple") || strings.Contains(s, "ocsp") {
+			s := strings.ToLower(strings.TrimSpace(fmt.Sprint(raw)))
+			if strings.Contains(s, "1.3.6.1.5.5.7.1.24") || isOCSPStaplingToken(s) {
 				return true
 			}
 		}
@@ -432,19 +450,33 @@ func certSpecHasMustStapleOrOCSP(cert *unstructured.Unstructured) bool {
 	for k, v := range cert.GetAnnotations() {
 		lk := strings.ToLower(k)
 		lv := strings.ToLower(strings.TrimSpace(v))
-		if (strings.Contains(lk, "must-staple") || strings.Contains(lk, "ocsp") || strings.Contains(lk, "ssl-stapling")) &&
-			isEnabledFlagValue(lv) {
+		if isOCSPStaplingToken(lk) && isEnabledFlagValue(lv) {
 			return true
 		}
 	}
 	return false
 }
 
+func isOCSPStaplingToken(s string) bool {
+	if strings.Contains(s, "ocsp signing") || strings.Contains(s, "ocsp-signing") || strings.Contains(s, "ocsp_signing") {
+		return false
+	}
+	return strings.Contains(s, "must-staple") ||
+		strings.Contains(s, "must_staple") ||
+		strings.Contains(s, "muststaple") ||
+		strings.Contains(s, "ssl-stapling") ||
+		strings.Contains(s, "ssl_stapling") ||
+		strings.Contains(s, "ocsp-stapling") ||
+		strings.Contains(s, "ocsp_stapling") ||
+		strings.Contains(s, "ocsp-verify") ||
+		strings.Contains(s, "ocsp_verify")
+}
+
 func ingressHasOCSPStaplingAnnotation(ing *networkingv1.Ingress) bool {
 	for k, v := range ing.Annotations {
 		lk := strings.ToLower(k)
 		lv := strings.ToLower(strings.TrimSpace(v))
-		if strings.Contains(lk, "ssl-stapling") || strings.Contains(lk, "ocsp") {
+		if isOCSPStaplingToken(lk) {
 			if isEnabledFlagValue(lv) {
 				return true
 			}

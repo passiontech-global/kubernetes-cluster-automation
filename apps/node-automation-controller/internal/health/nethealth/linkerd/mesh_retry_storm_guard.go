@@ -37,6 +37,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
@@ -83,9 +84,10 @@ const (
 	meshRetryLinkerdHTTPRouteRetryQuery = `sum by (namespace, parent_name, route_name) (rate(outbound_http_route_retry_requests_total[5m]))`
 	meshRetryLinkerdHTTPRouteTotalQuery = `sum by (namespace, parent_name, route_name) (rate(outbound_http_route_requests_total[5m]))`
 
-	// Linkerd legacy ServiceProfile retry metrics.
-	meshRetryLinkerdSPRetryQuery = `sum by (namespace, dst_service, rt_route) (rate(request_total{direction="outbound",rt_route!="",retry="true"}[5m]))`
-	meshRetryLinkerdSPTotalQuery = `sum by (namespace, dst_service, rt_route) (rate(request_total{direction="outbound",rt_route!=""}[5m]))`
+	// Linkerd legacy ServiceProfile retry metrics (route_actual_response_total
+	// includes retries; route_response_total counts logical route responses).
+	meshRetryLinkerdSPRetryQuery = `clamp_min(sum by (namespace, dst, rt_route) (rate(route_actual_response_total{direction="outbound",rt_route!=""}[5m])) - sum by (namespace, dst, rt_route) (rate(route_response_total{direction="outbound",rt_route!=""}[5m])), 0)`
+	meshRetryLinkerdSPTotalQuery = `sum by (namespace, dst, rt_route) (rate(route_response_total{direction="outbound",rt_route!=""}[5m]))`
 )
 
 var meshRetryStormGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -138,19 +140,27 @@ func (c *meshRetryStormGuardCheck) run(ctx context.Context, sc *probefw.SweepCon
 
 	hasMeshPods := meshRetryHasMeshPods(pods)
 	crdVersions := map[string]string{}
+	crdListTransientErr := false
 	if c.Dyn != nil {
-		if crds, cerr := c.AllCRDs(ctx); cerr == nil {
+		crds, cerr := c.AllCRDs(ctx)
+		switch {
+		case cerr == nil:
 			crdVersions = meshRetryIndexCRDVersions(crds)
+		case kube.IsCRDAbsent(cerr) || apierrors.IsForbidden(cerr):
+		default:
+			crdListTransientErr = true
+			log.V(1).Info("WARN: mesh-retry-storm-guard CRD list failed — preserving cached posture", "error", cerr)
 		}
 	}
 
 	// Strictly presence-gated O(1) no-op on non-mesh clusters.
-	if !hasMeshPods && len(crdVersions) == 0 {
+	if !hasMeshPods && len(crdVersions) == 0 && !crdListTransientErr {
 		c.stormFirstSeen.Prune(func(string) bool { return false })
 		c.cachedPosture = nil
 		return sc.Finish()
 	}
 
+	c.escalateCooldown.PruneExpired(now, meshRetryEscalateCooldown)
 	var findings []meshRetryFinding
 
 	// 1) PromQL live retry-storm detection across Envoy, Linkerd 2.15+ HTTPRoute, and Linkerd legacy ServiceProfile.
@@ -173,8 +183,12 @@ func (c *meshRetryStormGuardCheck) run(ctx context.Context, sc *probefw.SweepCon
 			liveStormKeys := map[string]bool{}
 			stormCandidates := make([]meshRetryFinding, 0)
 
+			envoyErr := sw.At(0).Err != nil || sw.At(1).Err != nil
+			l5dRouteErr := sw.At(2).Err != nil || sw.At(3).Err != nil
+			l5dSPErr := sw.At(4).Err != nil || sw.At(5).Err != nil
+
 			// Envoy (cluster_name).
-			if sw.At(0).Err == nil && sw.At(1).Err == nil {
+			if !envoyErr {
 				stormCandidates = append(stormCandidates, meshRetryEvaluatePairs(
 					meshRetryMeshEnvoy,
 					sw.At(0).Samples, sw.At(1).Samples,
@@ -184,10 +198,14 @@ func (c *meshRetryStormGuardCheck) run(ctx context.Context, sc *probefw.SweepCon
 						return ns, target
 					},
 				)...)
+			} else {
+				sc.CarryLedgerWhere("envoy retry promql error", func(_ string, lv []string) bool {
+					return len(lv) >= 4 && lv[0] == meshRetryMeshEnvoy && lv[3] == meshRetryReasonStormAmplification
+				})
 			}
 
 			// Linkerd 2.15+ Gateway API HTTPRoute (outbound_http_route_*).
-			if sw.At(2).Err == nil && sw.At(3).Err == nil {
+			if !l5dRouteErr {
 				stormCandidates = append(stormCandidates, meshRetryEvaluatePairs(
 					meshRetryMeshLinkerd,
 					sw.At(2).Samples, sw.At(3).Samples,
@@ -201,19 +219,25 @@ func (c *meshRetryStormGuardCheck) run(ctx context.Context, sc *probefw.SweepCon
 				)...)
 			}
 
-			// Linkerd legacy ServiceProfile (rt_route).
-			if sw.At(4).Err == nil && sw.At(5).Err == nil {
+			// Linkerd legacy ServiceProfile (route_actual_response_total / route_response_total).
+			if !l5dSPErr {
 				stormCandidates = append(stormCandidates, meshRetryEvaluatePairs(
 					meshRetryMeshLinkerd,
 					sw.At(4).Samples, sw.At(5).Samples,
 					func(s promq.Sample) (string, string) {
 						ns := cmp.Or(strings.TrimSpace(s.Label("namespace")), "default")
-						svc := strings.TrimSpace(s.Label("dst_service"))
+						svc := cmp.Or(strings.TrimSpace(s.Label("dst")), strings.TrimSpace(s.Label("dst_service")))
 						route := strings.TrimSpace(s.Label("rt_route"))
 						target := meshRetryJoinTarget(svc, route)
 						return ns, target
 					},
 				)...)
+			}
+
+			if l5dRouteErr || l5dSPErr {
+				sc.CarryLedgerWhere("linkerd retry promql error", func(_ string, lv []string) bool {
+					return len(lv) >= 4 && lv[0] == meshRetryMeshLinkerd && lv[3] == meshRetryReasonStormAmplification
+				})
 			}
 
 			for _, cand := range stormCandidates {
@@ -223,17 +247,37 @@ func (c *meshRetryStormGuardCheck) run(ctx context.Context, sc *probefw.SweepCon
 					findings = append(findings, cand)
 				}
 			}
-			c.stormFirstSeen.Prune(func(k string) bool { return liveStormKeys[k] })
+			c.stormFirstSeen.Prune(func(k string) bool {
+				if liveStormKeys[k] {
+					return true
+				}
+				if envoyErr && strings.HasPrefix(k, meshRetryMeshEnvoy+"/") {
+					return true
+				}
+				if (l5dRouteErr || l5dSPErr) && strings.HasPrefix(k, meshRetryMeshLinkerd+"/") {
+					return true
+				}
+				return false
+			})
 		}
 	}
 
 	// 2) HeavyCadence CRD retry posture audit (only for CRDs installed in the cluster).
-	if len(crdVersions) > 0 && c.Dyn != nil {
+	if crdListTransientErr {
+		findings = append(findings, c.cachedPosture...)
+		if len(c.cachedPosture) == 0 {
+			sc.CarryLedgerWhere("crd list error", func(_ string, lv []string) bool {
+				return len(lv) >= 4 && lv[3] != meshRetryReasonStormAmplification
+			})
+		}
+	} else if len(crdVersions) > 0 && c.Dyn != nil {
 		due, _ := c.crdCadence.DueIn(ctx, now)
 		if due {
-			posture := c.auditRetryCRDs(ctx, crdVersions)
+			posture, anyErr := c.auditRetryCRDs(ctx, crdVersions, c.cachedPosture)
 			c.cachedPosture = posture
-			c.crdCadence.Record(now, probefw.Result{Pass: len(posture) == 0})
+			if !anyErr {
+				c.crdCadence.Record(now, probefw.Result{Pass: len(posture) == 0})
+			}
 		}
 		findings = append(findings, c.cachedPosture...)
 	} else {
@@ -419,37 +463,68 @@ func meshRetryEvaluatePairs(
 	return out
 }
 
-func (c *meshRetryStormGuardCheck) auditRetryCRDs(ctx context.Context, crdVersions map[string]string) []meshRetryFinding {
+func (c *meshRetryStormGuardCheck) auditRetryCRDs(
+	ctx context.Context,
+	crdVersions map[string]string,
+	prevPosture []meshRetryFinding,
+) ([]meshRetryFinding, bool) {
 	var out []meshRetryFinding
+	anyTransientErr := false
+
+	preserveMesh := func(mesh string) {
+		for _, f := range prevPosture {
+			if f.mesh == mesh {
+				out = append(out, f)
+			}
+		}
+	}
 
 	if ver, ok := crdVersions[meshRetryCRDServiceProfile]; ok {
 		gvr := schema.GroupVersionResource{Group: "linkerd.io", Version: ver, Resource: "serviceprofiles"}
-		if items, err := c.SafeAllUnstructured(ctx, gvr); err == nil {
+		items, err := c.SafeAllUnstructured(ctx, gvr)
+		switch {
+		case err == nil:
 			for i := range items {
 				out = append(out, meshRetryAuditServiceProfile(&items[i], ver)...)
 			}
+		case kube.IsCRDAbsent(err) || apierrors.IsForbidden(err):
+		default:
+			anyTransientErr = true
+			preserveMesh(meshRetryMeshLinkerd)
 		}
 	}
 
 	if ver, ok := crdVersions[meshRetryCRDVirtualService]; ok {
 		gvr := schema.GroupVersionResource{Group: "networking.istio.io", Version: ver, Resource: "virtualservices"}
-		if items, err := c.SafeAllUnstructured(ctx, gvr); err == nil {
+		items, err := c.SafeAllUnstructured(ctx, gvr)
+		switch {
+		case err == nil:
 			for i := range items {
 				out = append(out, meshRetryAuditVirtualService(&items[i], ver)...)
 			}
+		case kube.IsCRDAbsent(err) || apierrors.IsForbidden(err):
+		default:
+			anyTransientErr = true
+			preserveMesh(meshRetryMeshIstio)
 		}
 	}
 
 	if ver, ok := crdVersions[meshRetryCRDHTTPRoute]; ok {
 		gvr := schema.GroupVersionResource{Group: "gateway.networking.k8s.io", Version: ver, Resource: "httproutes"}
-		if items, err := c.SafeAllUnstructured(ctx, gvr); err == nil {
+		items, err := c.SafeAllUnstructured(ctx, gvr)
+		switch {
+		case err == nil:
 			for i := range items {
 				out = append(out, meshRetryAuditHTTPRoute(&items[i], ver)...)
 			}
+		case kube.IsCRDAbsent(err) || apierrors.IsForbidden(err):
+		default:
+			anyTransientErr = true
+			preserveMesh(meshRetryMeshGatewayAPI)
 		}
 	}
 
-	return out
+	return out, anyTransientErr
 }
 
 func meshRetryAuditServiceProfile(obj *unstructured.Unstructured, ver string) []meshRetryFinding {
@@ -582,7 +657,7 @@ func meshRetryAuditHTTPRoute(obj *unstructured.Unstructured, ver string) []meshR
 		if attempts > meshRetryMaxSafeAttemptsNoTO {
 			return true, fmt.Sprintf("Gateway API HTTPRoute %s/%s sets retry.attempts=%d (>3)", ns, name, attempts)
 		}
-		if strings.TrimSpace(backoff) == "" {
+		if attempts > 1 && strings.TrimSpace(backoff) == "" {
 			return true, fmt.Sprintf("Gateway API HTTPRoute %s/%s sets retry.attempts=%d without backoff", ns, name, attempts)
 		}
 		return false, ""

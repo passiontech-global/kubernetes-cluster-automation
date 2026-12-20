@@ -87,3 +87,30 @@ func TestWritebackAndOOMDriftObserveOnly(t *testing.T) {
 		t.Fatalf("expected pressure=1 in prom:\n%s", string(promBytes))
 	}
 }
+
+func TestWritebackPosture30GiBCutoffMatchesReal32GiBServer(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	procDir := filepath.Join(root, "proc")
+	logFile := filepath.Join(root, "watchdog.log")
+
+	// 31 GiB usable MemTotal (real 32 GiB host after BIOS/crashkernel) must log drift.
+	testutil.WriteFile(t, filepath.Join(procDir, "meminfo"), "MemTotal:       32505856 kB\n")
+	testutil.WriteFile(t, filepath.Join(procDir, "sys", "vm", "dirty_bytes"), "0\n")
+	testutil.WriteFile(t, filepath.Join(procDir, "sys", "vm", "dirty_ratio"), "20\n")
+
+	r := New(Deps{
+		StateDir: stateDir,
+		ProcRoot: procDir,
+		HostRoot: root,
+		Store:    hoststate.New(stateDir, logFile, nil, nil),
+	})
+	r.updateWritebackAndOOMDrift()
+	logBytes, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	if !strings.Contains(string(logBytes), "unbounded writeback posture") {
+		t.Fatalf("expected posture drift log for 31GiB usable MemTotal:\n%s", string(logBytes))
+	}
+}

@@ -284,11 +284,15 @@ func (o *Orchestrator) checkSafetyGates(ctx context.Context, targetNode string, 
 	if err != nil {
 		return false, "", err
 	}
-	if kuredHolder != "" && kuredHolder != targetNode {
+	if kuredHolder != "" {
 		return false, "kured_lock_active: " + kuredHolder, nil
 	}
-	if kuredHolder != "" && targetNode == "" {
-		return false, "kured_lock_active: " + kuredHolder, nil
+	medik8sEv, err := maintenance.Medik8sRemediationEvidenceWithClock(ctx, o.dyn, now)
+	if err != nil {
+		return false, "", err
+	}
+	if len(medik8sEv) > 0 {
+		return false, "medik8s_remediation_active: " + medik8sEv[0], nil
 	}
 	planName, err := o.activeAutopilotPlan(ctx)
 	if err != nil {
@@ -502,6 +506,10 @@ func (o *Orchestrator) selectAndStartEligible(
 		return err
 	}
 	if !cordoned {
+		// Release Lease when cordon/lock was suppressed (rate-limit, partition
+		// freeze, target breaker, dry-run) so the next tick cannot drain or
+		// reboot an uncordoned, unlocked node.
+		o.releaseLeaseBestEffort(ctx, log, lease, live, now)
 		return nil
 	}
 	o.recordState(live.Name, StateDraining)

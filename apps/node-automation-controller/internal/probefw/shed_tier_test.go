@@ -32,6 +32,7 @@ func TestDefaultAndResolveShedTier(t *testing.T) {
 		"bgp-selector-posture-guard",
 		"runtime-security-drift-guard",
 		"flux-suspend-watchdog",
+		"scheduler-fragmentation-guard",
 	} {
 		if got := DefaultShedTier(name); got != Tier2Posture {
 			t.Fatalf("DefaultShedTier(%q) = %v, want Tier2Posture", name, got)

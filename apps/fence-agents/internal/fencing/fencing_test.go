@@ -737,6 +737,35 @@ func TestOffConfirmCountTwoCatchesTransientOffAndFailsClosed(t *testing.T) {
 		}
 	})
 
+	t.Run("2nd read transient 429 with rem <= confirmInterval surfaces HTTP error immediately", func(t *testing.T) {
+		sess := &orderedConfirmSession{
+			statusStates: []PowerState{PowerOff, PowerOff, PowerOff},
+			statusErrs:   []error{nil, errors.New("HTTP 429 Too Many Requests"), errors.New("HTTP 429 Too Many Requests")},
+		}
+		var sleeps []time.Duration
+		var out, errBuf bytes.Buffer
+		// power-timeout=1s < confirmInterval=2s so rem <= confirmInterval on read 2.
+		code := runWithHooks(t.Context(), testSpec(sess), []string{
+			"--api-key=k", "--plug=n1", "-o", "off",
+			"--power-wait=0", "--power-timeout=1", "--off-confirm-count=2",
+		}, "v1.0.0", nil, &out, &errBuf, func(_ context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			return nil
+		}, 2*time.Second)
+		if code != ExitError {
+			t.Fatalf("expected ExitError, got %d err=%q", code, errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "HTTP 429") {
+			t.Fatalf("expected upstream HTTP 429 error surfaced, got %q", errBuf.String())
+		}
+		if strings.Contains(errBuf.String(), "timed out before deadline") {
+			t.Fatalf("upstream HTTP 429 masked as timeout: %q", errBuf.String())
+		}
+		if len(sleeps) != 1 || sess.statusIdx != 2 {
+			t.Fatalf("expected no retry sleep when rem <= confirmInterval, got sleeps=%v statusIdx=%d", sleeps, sess.statusIdx)
+		}
+	})
+
 	t.Run("2 consecutive PowerOff reads succeed", func(t *testing.T) {
 		sess := &orderedConfirmSession{statusStates: []PowerState{PowerOff, PowerOff}}
 		var sleeps []time.Duration

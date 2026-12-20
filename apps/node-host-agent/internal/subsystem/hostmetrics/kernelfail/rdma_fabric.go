@@ -97,8 +97,11 @@ func (r *Runner) updateRDMAFabricCtx(ctx context.Context) {
 		// and symmetric latch exit when hardware is absent.
 		r.rdma.degradedSince = time.Time{}
 		r.rdma.cleanTicks = 0
-		if (err == nil || os.IsNotExist(err)) && r.deps.Store != nil {
-			r.deps.Store.Exit(latchdefs.LatchRDMAFabricDegraded, nil)
+		if err == nil || os.IsNotExist(err) {
+			r.clearRDMAPFCProm()
+			if r.deps.Store != nil {
+				r.deps.Store.Exit(latchdefs.LatchRDMAFabricDegraded, nil)
+			}
 		}
 		return
 	}
@@ -202,6 +205,8 @@ func (r *Runner) updateRDMAFabricCtx(ctx context.Context) {
 	}
 	if len(pfcSamples) > 0 {
 		r.writeRDMAPFCProm(pfcSamples)
+	} else {
+		r.clearRDMAPFCProm()
 	}
 
 	if portsScanned == 0 {
@@ -579,29 +584,54 @@ func isPFCPauseCounterKey(key string) bool {
 		key == "rx_pause_frames" || key == "tx_pause_frames"
 }
 
+func (r *Runner) clearRDMAPFCProm() {
+	if r.deps.TextfileDir == "" && r.deps.HostRoot == "" {
+		return
+	}
+	_ = os.Remove(filepath.Join(r.textfileDir(), rdmaPFCPromFile))
+}
+
 func (r *Runner) writeRDMAPFCProm(samples []rdmaPFCPromSample) {
 	if r.deps.TextfileDir == "" && r.deps.HostRoot == "" {
 		return
 	}
+	sorted := slices.Clone(samples)
+	slices.SortFunc(sorted, func(a, b rdmaPFCPromSample) int {
+		return strings.Compare(a.portID, b.portID)
+	})
 	var b promfile.Builder
-	for _, s := range samples {
+	// Emit each metric family contiguously (HELP + TYPE followed by all port
+	// samples for that family) so multi-HCA nodes satisfy OpenMetrics /
+	// node_exporter textfile-collector parsing rules.
+	for _, s := range sorted {
+		if !s.hasCNPDelta {
+			continue
+		}
 		pLbl := `port="` + promfile.EscapeLabelValue(s.portID) + `"`
-		if s.hasCNPDelta {
-			b.GaugeLabels("node_host_agent_rdma_roce_cnp_handled_delta",
-				"Per-tick delta of RoCEv2 hw_counters/rp_cnp_handled on an active RDMA port.",
-				pLbl, float64(s.cnpDelta))
+		b.GaugeLabels("node_host_agent_rdma_roce_cnp_handled_delta",
+			"Per-tick delta of RoCEv2 hw_counters/rp_cnp_handled on an active RDMA port.",
+			pLbl, float64(s.cnpDelta))
+	}
+	for _, s := range sorted {
+		if !s.hasECNDelta {
+			continue
 		}
-		if s.hasECNDelta {
-			b.GaugeLabels("node_host_agent_rdma_roce_ecn_marked_delta",
-				"Per-tick delta of RoCEv2 hw_counters/np_ecn_marked_roce_packets on an active RDMA port.",
-				pLbl, float64(s.ecnDelta))
+		pLbl := `port="` + promfile.EscapeLabelValue(s.portID) + `"`
+		b.GaugeLabels("node_host_agent_rdma_roce_ecn_marked_delta",
+			"Per-tick delta of RoCEv2 hw_counters/np_ecn_marked_roce_packets on an active RDMA port.",
+			pLbl, float64(s.ecnDelta))
+	}
+	for _, s := range sorted {
+		if !s.hasPFCDelta {
+			continue
 		}
-		if s.hasPFCDelta {
-			lbl := pLbl + `,iface="` + promfile.EscapeLabelValue(s.iface) + `"`
-			b.GaugeLabels("node_host_agent_rdma_pfc_pause_delta",
-				"Per-tick delta of IEEE 802.1Qbb PFC pause frames from netdev ethtool -S.",
-				lbl, float64(s.pfcDelta))
-		}
+		lbl := `port="` + promfile.EscapeLabelValue(s.portID) + `",iface="` + promfile.EscapeLabelValue(s.iface) + `"`
+		b.GaugeLabels("node_host_agent_rdma_pfc_pause_delta",
+			"Per-tick delta of IEEE 802.1Qbb PFC pause frames from netdev ethtool -S.",
+			lbl, float64(s.pfcDelta))
+	}
+	for _, s := range sorted {
+		pLbl := `port="` + promfile.EscapeLabelValue(s.portID) + `"`
 		stormVal := 0.0
 		if s.pfcStormActive {
 			stormVal = 1

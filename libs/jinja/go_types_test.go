@@ -159,6 +159,33 @@ func TestYAMLScalarEdgeCases(t *testing.T) {
 		}
 	}
 
+	v, err = DecodeYAML([]byte("u: 1_000\nneg: -1_000\npos: +2_500\nhex: 0x1_0\noct: 0o1_0\nbin: 0b1_0\nlead: 010\nbig: 18_446_744_073_709_551_615\nquoted: \"1_000\"\nbad1: 1__0\nbad2: 1_\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uom, ok := v.(*OMap)
+	if !ok {
+		t.Fatalf("DecodeYAML underscore ints = %T, want *OMap", v)
+	}
+	for k, want := range map[string]any{
+		"u":      int64(1000),
+		"neg":    int64(-1000),
+		"pos":    int64(2500),
+		"hex":    int64(16),
+		"oct":    int64(8),
+		"bin":    int64(2),
+		"lead":   int64(10),
+		"big":    uint64(math.MaxUint64),
+		"quoted": "1_000",
+		"bad1":   "1__0",
+		"bad2":   "1_",
+	} {
+		got, _ := uom.Get(k)
+		if got != want {
+			t.Fatalf("yaml underscore %s = %#v (%T), want %#v (%T)", k, got, got, want, want)
+		}
+	}
+
 	// Direct DecodeYAML callers enforce parseMaxBytes.
 	oversized := make([]byte, parseMaxBytes+1)
 	if _, err := DecodeYAML(oversized); err == nil || !strings.Contains(err.Error(), "exceeds") {

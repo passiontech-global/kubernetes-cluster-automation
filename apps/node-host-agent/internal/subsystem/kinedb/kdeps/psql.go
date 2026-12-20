@@ -284,20 +284,43 @@ func (d *Deps) LongBudgetExceeded(start time.Time, err error) bool {
 // spares a session that started after the timeout, and
 // pid<>pg_backend_pid() spares the reaper query itself.
 // Best-effort: callers note the error.
+// isPooledAppName reports whether appName identifies a pooled pgxpool
+// nha_* connection (nha_probe/nha_compact/nha_maint) that legitimately sits
+// state='idle' between cycles, as opposed to dedicated single-shot tools
+// (pg_repack, pg_dump) or advisory-lock holders (nha_%-hold-%).
+func isPooledAppName(appName string) bool {
+	return strings.HasPrefix(appName, "nha_") && !strings.Contains(appName, "-hold-")
+}
+
 func (d *Deps) ReapOrphanedMaintSessions(ctx context.Context, pg, user, pass string, apps ...string) (int, error) {
 	if len(apps) == 0 {
 		return 0, nil
 	}
-	quoted := make([]string, len(apps))
-	for i, a := range apps {
-		quoted[i] = "'" + strings.ReplaceAll(a, "'", "''") + "'"
+	var pooled, singleShot []string
+	for _, a := range apps {
+		q := "'" + strings.ReplaceAll(a, "'", "''") + "'"
+		if isPooledAppName(a) {
+			pooled = append(pooled, q)
+		} else {
+			singleShot = append(singleShot, q)
+		}
+	}
+	var clauses []string
+	if len(pooled) > 0 {
+		clauses = append(clauses,
+			"(application_name IN ("+strings.Join(pooled, ", ")+") "+
+				"AND state <> 'idle' "+
+				"AND state_change < now() - interval '1 minute')")
+	}
+	if len(singleShot) > 0 {
+		clauses = append(clauses,
+			"(application_name IN ("+strings.Join(singleShot, ", ")+") "+
+				"AND backend_start < now() - interval '1 minute')")
 	}
 	out, err := d.PsqlDirectQuery(ctx, pg, user, pass, AppNameMaint,
 		"SELECT pg_terminate_backend(pid) FROM pg_stat_activity "+
 			"WHERE datname IN ('postgres', 'kine') "+
-			"AND application_name IN ("+strings.Join(quoted, ", ")+") "+
-			"AND state <> 'idle' "+
-			"AND state_change < now() - interval '1 minute' "+
+			"AND ("+strings.Join(clauses, " OR ")+") "+
 			"AND pid <> pg_backend_pid()")
 	if err != nil {
 		return 0, err

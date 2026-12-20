@@ -31,6 +31,8 @@ import (
 const (
 	lbHealthCheckMaxServicesPerCycle = 20
 	lbHealthCheckProbeTimeout        = 1 * time.Second
+	lbHealthCheckEventTimeout        = 5 * time.Second
+	lbHealthCheckListPageSize        = 500
 	lbHealthCheckConfirmCycles       = 3
 	lbHealthCheckForbiddenBackoff    = 15 * time.Minute
 	lbHealthCheckEventCooldown       = 30 * time.Minute
@@ -43,11 +45,13 @@ type lbServiceKey struct {
 }
 
 type lbHealthCheckState struct {
-	streaks          map[lbServiceKey]int
-	lastEventAt      map[lbServiceKey]time.Time
-	knownKeys        map[lbServiceKey]bool
-	forbiddenUntil   time.Time
-	lastForbiddenLog time.Time
+	streaks               map[lbServiceKey]int
+	lastEventAt           map[lbServiceKey]time.Time
+	knownKeys             map[lbServiceKey]bool
+	forbiddenUntil        time.Time
+	lastForbiddenLog      time.Time
+	eventForbiddenUntil   time.Time
+	lastEventForbiddenLog time.Time
 }
 
 func (n *NetHealth) ensureLBHealthCheckState() *lbHealthCheckState {
@@ -61,13 +65,13 @@ func (n *NetHealth) ensureLBHealthCheckState() *lbHealthCheckState {
 	return n.lbHealthCheck
 }
 
-func (n *NetHealth) logLBForbiddenOnce(st *lbHealthCheckState, now time.Time, resource string) {
+func (n *NetHealth) logLBForbiddenOnce(st *lbHealthCheckState, now time.Time, resource, reason string) {
 	if !st.lastForbiddenLog.IsZero() && now.Sub(st.lastForbiddenLog) < lbHealthCheckForbiddenBackoff {
 		return
 	}
 	st.lastForbiddenLog = now
-	logger().Info("lb-healthcheck-port: RBAC 403 Forbidden listing cluster resource — skipping probe gracefully",
-		"resource", resource, "node", n.cfg.NodeName)
+	logger().Info("lb-healthcheck-port: cluster resource unavailable — skipping probe gracefully",
+		"resource", resource, "reason", reason, "node", n.cfg.NodeName)
 }
 
 func (n *NetHealth) fetchServicesAndSlicesForLB(ctx context.Context, st *lbHealthCheckState, now time.Time) (
@@ -85,13 +89,13 @@ func (n *NetHealth) fetchServicesAndSlicesForLB(ctx context.Context, st *lbHealt
 		svcs, svcsOK, svcsForb = n.cfg.Census.ServicesWithStatus(ctx)
 		if svcsForb {
 			st.forbiddenUntil = now.Add(lbHealthCheckForbiddenBackoff)
-			n.logLBForbiddenOnce(st, now, "services")
+			n.logLBForbiddenOnce(st, now, "services", "403 Forbidden")
 			return nil, nil, false, true
 		}
 		epSlices, epsOK, epsForb = n.cfg.Census.EndpointSlicesWithStatus(ctx)
 		if epsForb {
 			st.forbiddenUntil = now.Add(lbHealthCheckForbiddenBackoff)
-			n.logLBForbiddenOnce(st, now, "endpointslices")
+			n.logLBForbiddenOnce(st, now, "endpointslices", "403 Forbidden")
 			return nil, nil, false, true
 		}
 		if svcsOK && epsOK {
@@ -102,31 +106,45 @@ func (n *NetHealth) fetchServicesAndSlicesForLB(ctx context.Context, st *lbHealt
 	if n.cfg.Client == nil {
 		return nil, nil, false, false
 	}
-	svcList, err := n.cfg.Client.CoreV1().Services("").List(ctx, metav1.ListOptions{ResourceVersion: "0"})
-	if err != nil {
-		if apierrors.IsForbidden(err) {
-			st.forbiddenUntil = now.Add(lbHealthCheckForbiddenBackoff)
-			n.logLBForbiddenOnce(st, now, "services")
-			return nil, nil, false, true
+	svcOpts := metav1.ListOptions{ResourceVersion: "0", Limit: lbHealthCheckListPageSize}
+	for {
+		svcList, err := n.cfg.Client.CoreV1().Services("").List(ctx, svcOpts)
+		if err != nil {
+			if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) {
+				st.forbiddenUntil = now.Add(lbHealthCheckForbiddenBackoff)
+				n.logLBForbiddenOnce(st, now, "services", err.Error())
+				return nil, nil, false, true
+			}
+			return nil, nil, false, false
 		}
-		return nil, nil, false, false
-	}
-	epsList, err := n.cfg.Client.DiscoveryV1().EndpointSlices("").List(ctx, metav1.ListOptions{ResourceVersion: "0"})
-	if err != nil {
-		if apierrors.IsForbidden(err) {
-			st.forbiddenUntil = now.Add(lbHealthCheckForbiddenBackoff)
-			n.logLBForbiddenOnce(st, now, "endpointslices")
-			return nil, nil, false, true
+		for i := range svcList.Items {
+			svcs = append(svcs, kubeutil.ProjectService(&svcList.Items[i]))
 		}
-		return nil, nil, false, false
+		if svcList.Continue == "" {
+			break
+		}
+		svcOpts.Continue = svcList.Continue
+		svcOpts.ResourceVersion = ""
 	}
-	svcs = make([]kubeutil.CensusService, 0, len(svcList.Items))
-	for i := range svcList.Items {
-		svcs = append(svcs, kubeutil.ProjectService(&svcList.Items[i]))
-	}
-	epSlices = make([]kubeutil.CensusEndpointSlice, 0, len(epsList.Items))
-	for i := range epsList.Items {
-		epSlices = append(epSlices, kubeutil.ProjectEndpointSlice(&epsList.Items[i]))
+	epsOpts := metav1.ListOptions{ResourceVersion: "0", Limit: lbHealthCheckListPageSize}
+	for {
+		epsList, err := n.cfg.Client.DiscoveryV1().EndpointSlices("").List(ctx, epsOpts)
+		if err != nil {
+			if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) {
+				st.forbiddenUntil = now.Add(lbHealthCheckForbiddenBackoff)
+				n.logLBForbiddenOnce(st, now, "endpointslices", err.Error())
+				return nil, nil, false, true
+			}
+			return nil, nil, false, false
+		}
+		for i := range epsList.Items {
+			epSlices = append(epSlices, kubeutil.ProjectEndpointSlice(&epsList.Items[i]))
+		}
+		if epsList.Continue == "" {
+			break
+		}
+		epsOpts.Continue = epsList.Continue
+		epsOpts.ResourceVersion = ""
 	}
 	return svcs, epSlices, true, false
 }
@@ -181,6 +199,10 @@ func evalLBHealthCheckSkew(localReady int, statusCode int, probeErr error) (skew
 		}
 		return false, ""
 	}
+	if statusCode == http.StatusForbidden || statusCode == http.StatusNotFound {
+		// Treat 403/404 gracefully without false-firing on non-standard ports or paths.
+		return false, ""
+	}
 	if statusCode >= http.StatusInternalServerError && localReady > 0 {
 		return true, fmt.Sprintf("healthz returned HTTP %d while %d local Ready endpoint(s) exist (false drain)", statusCode, localReady)
 	}
@@ -221,16 +243,22 @@ func (n *NetHealth) checkLBHealthCheckPort(ctx context.Context) {
 
 	localReadyMap := localReadyEndpointsByService(epSlices, n.cfg.NodeName)
 	activeKeys := make(map[lbServiceKey]bool, len(candidates))
+	aborted := false
 
 	for _, svc := range candidates {
 		if ctx.Err() != nil {
+			aborted = true
 			break
 		}
 		key := lbServiceKey{namespace: svc.Namespace, service: svc.Name}
-		activeKeys[key] = true
-		st.knownKeys[key] = true
 
 		statusCode, probeErr := n.cfg.lbHealthCheckProbeFn(ctx, svc.HealthCheckNodePort, lbHealthCheckProbeTimeout)
+		if ctx.Err() != nil {
+			aborted = true
+			break
+		}
+		activeKeys[key] = true
+		st.knownKeys[key] = true
 		localReady := localReadyMap[key]
 		skewed, reason := evalLBHealthCheckSkew(localReady, statusCode, probeErr)
 		if skewed {
@@ -249,13 +277,17 @@ func (n *NetHealth) checkLBHealthCheckPort(ctx context.Context) {
 		}
 	}
 
-	// Clean up stale series/streaks for deleted or non-Local Services.
-	for k := range st.knownKeys {
-		if !activeKeys[k] {
-			n.lbHealthCheckPortSkew.DeleteLabelValues(k.namespace, k.service)
-			delete(st.knownKeys, k)
-			delete(st.streaks, k)
-			delete(st.lastEventAt, k)
+	// Clean up stale series/streaks for deleted or non-Local Services only when
+	// the full candidate list was visited; on ctx cancellation preserve unvisited
+	// gauges/streaks so partial cycles never wipe active signals.
+	if !aborted && ctx.Err() == nil {
+		for k := range st.knownKeys {
+			if !activeKeys[k] {
+				n.lbHealthCheckPortSkew.DeleteLabelValues(k.namespace, k.service)
+				delete(st.knownKeys, k)
+				delete(st.streaks, k)
+				delete(st.lastEventAt, k)
+			}
 		}
 	}
 	n.cycles.WithLabelValues(checkLBHealthCheckPort, "ok").Inc()
@@ -269,6 +301,9 @@ func (n *NetHealth) maybeEmitLBHealthCheckSkewEvent(ctx context.Context, st *lbH
 	n.state.AppendLogWarn(msg)
 	logger().Warn(msg)
 	if n.cfg.Client == nil {
+		return
+	}
+	if !st.eventForbiddenUntil.IsZero() && now.Before(st.eventForbiddenUntil) {
 		return
 	}
 	evNS := key.namespace
@@ -293,8 +328,23 @@ func (n *NetHealth) maybeEmitLBHealthCheckSkewEvent(ctx context.Context, st *lbH
 		Count:          1,
 		Source:         corev1.EventSource{Component: "node-host-agent", Host: n.cfg.NodeName},
 	}
-	if _, err := n.cfg.Client.CoreV1().Events(evNS).Create(ctx, ev, metav1.CreateOptions{}); err != nil {
-		logger().Warn("lb-healthcheck-port: create warning event failed",
-			"service", key.namespace+"/"+key.service, "error", err)
+	evCtx, cancel := context.WithTimeout(ctx, lbHealthCheckEventTimeout)
+	defer cancel()
+	if _, err := n.cfg.Client.CoreV1().Events(evNS).Create(evCtx, ev, metav1.CreateOptions{}); err != nil {
+		switch {
+		case apierrors.IsForbidden(err):
+			st.eventForbiddenUntil = now.Add(lbHealthCheckForbiddenBackoff)
+			if st.lastEventForbiddenLog.IsZero() || now.Sub(st.lastEventForbiddenLog) >= lbHealthCheckForbiddenBackoff {
+				st.lastEventForbiddenLog = now
+				logger().Info("lb-healthcheck-port: RBAC 403 Forbidden creating warning event — skipping event emission gracefully",
+					"namespace", evNS, "node", n.cfg.NodeName)
+			}
+		case apierrors.IsNotFound(err):
+			logger().Debug("lb-healthcheck-port: target namespace not found creating warning event",
+				"service", key.namespace+"/"+key.service, "error", err)
+		default:
+			logger().Warn("lb-healthcheck-port: create warning event failed",
+				"service", key.namespace+"/"+key.service, "error", err)
+		}
 	}
 }

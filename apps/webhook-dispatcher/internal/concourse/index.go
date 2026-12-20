@@ -87,6 +87,7 @@ func (c *Client) runFetch(callerCtx context.Context, flight *fetchFlight,
 				settled = true
 			}
 			indexFetchErrorsTotal.Inc()
+			indexTeamsFailed.Set(float64(len(c.teams)))
 			c.mu.Unlock()
 			logger().Error("concourse index fetch panicked",
 				"concourse_url", c.safeBaseURL(), "teams", c.teams, "panic", r)

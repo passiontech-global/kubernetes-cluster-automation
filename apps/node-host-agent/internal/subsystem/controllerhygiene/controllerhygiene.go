@@ -312,7 +312,7 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 	d.ApiserverHeapPressureRatio.Set(-1)
 	d.ApiserverGCCPURatio = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "node_host_agent_apiserver_gc_cpu_ratio",
-		Help: "Rate of local kube-apiserver go_gc_duration_seconds_sum per wall-clock second (-1 when unknown; observe-only).",
+		Help: "Fraction of local kube-apiserver CPU spent in Go GC (go_cpu_classes_gc_total_cpu_seconds_total / go_cpu_classes_total_cpu_seconds_total, fallback go_memstats_gc_cpu_fraction; -1 when unknown; observe-only).",
 	})
 	d.ApiserverGCCPURatio.Set(-1)
 	d.ApiserverEtcdCompactedEvents = prometheus.NewGauge(prometheus.GaugeOpts{

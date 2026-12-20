@@ -19,13 +19,15 @@ import (
 
 const (
 	daemonOOMScoreWarnCeiling    = -500
-	writebackPressureMinBytes    = uint64(2) << 30  // 2 GiB Dirty + Writeback
-	writebackPressureIOFullAvg10 = 20.0             // 20% disk PSI io full avg10
-	writebackPressureMinTicks    = 2                // >=2 consecutive ticks
-	writebackPostureMinMemBytes  = uint64(32) << 30 // 32 GiB
-	writebackPostureDirtyRatio   = uint64(15)
-	writebackSuspectCadence      = 15 * time.Minute
-	writebackOOMPromFile         = "node-agent-writeback-oom.prom"
+	writebackPressureMinBytes    = uint64(2) << 30 // 2 GiB Dirty + Writeback
+	writebackPressureIOFullAvg10 = 20.0            // 20% disk PSI io full avg10
+	writebackPressureMinTicks    = 2               // >=2 consecutive ticks
+	// 30 GiB cutoff matches real 32 GiB servers (~30.5-31.4 GiB usable MemTotal
+	// after BIOS/crashkernel reservations).
+	writebackPostureMinMemBytes = uint64(30) << 30
+	writebackPostureDirtyRatio  = uint64(15)
+	writebackSuspectCadence     = 15 * time.Minute
+	writebackOOMPromFile        = "node-agent-writeback-oom.prom"
 )
 
 type writebackOOMState struct {

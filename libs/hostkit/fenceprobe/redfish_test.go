@@ -553,6 +553,82 @@ func TestRedfishSessionLifecycleAndBasicAuthFallback(t *testing.T) {
 		}
 	})
 
+	t.Run("probe_readiness_detects_http_400_session_limit_exceeded", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name     string
+			loginSt  int
+			loginErr string
+			sysSt    int
+			sysErr   string
+			wantFull bool
+		}{
+			{
+				name:     "login_400_SessionLimitExceeded",
+				loginSt:  http.StatusBadRequest,
+				loginErr: `{"error":{"@Message.ExtendedInfo":[{"MessageId":"Base.1.8.SessionLimitExceeded"}]}}`,
+				wantFull: true,
+			},
+			{
+				name:     "login_400_other_error",
+				loginSt:  http.StatusBadRequest,
+				loginErr: `{"error":{"@Message.ExtendedInfo":[{"MessageId":"Base.1.8.PropertyMissing"}]}}`,
+				wantFull: false,
+			},
+			{
+				name:     "systems_400_SessionLimitExceeded",
+				loginSt:  http.StatusNotFound, // Basic Auth fallback
+				sysSt:    http.StatusBadRequest,
+				sysErr:   `{"error":{"message":"SessionLimitExceeded on iDRAC"}}`,
+				wantFull: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodPost && r.URL.Path == "/redfish/v1/SessionService/Sessions":
+						w.WriteHeader(tc.loginSt)
+						if tc.loginErr != "" {
+							_, _ = w.Write([]byte(tc.loginErr))
+						}
+					case r.Method == http.MethodGet && r.URL.Path == "/redfish/v1/Systems":
+						w.WriteHeader(tc.sysSt)
+						if tc.sysErr != "" {
+							_, _ = w.Write([]byte(tc.sysErr))
+						}
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				rc, err := NewRedfishClient(RedfishConfig{
+					BaseURL:    srv.URL,
+					Username:   "admin",
+					Password:   "secret",
+					HTTPClient: srv.Client(),
+					Timeout:    5 * time.Second,
+				})
+				if err != nil {
+					t.Fatalf("NewRedfishClient: %v", err)
+				}
+				defer func() { _ = rc.Close() }()
+
+				readiness, err := rc.ProbeReadiness(t.Context())
+				if err == nil {
+					t.Fatal("expected ProbeReadiness error on HTTP 400")
+				}
+				if readiness.SessionFull != tc.wantFull {
+					t.Fatalf("SessionFull = %v, want %v (err=%v)", readiness.SessionFull, tc.wantFull, err)
+				}
+				if strings.Contains(err.Error(), "SessionLimitExceeded") {
+					t.Fatalf("raw 400 body leaked into error string: %v", err)
+				}
+			})
+		}
+	})
+
 	t.Run("multi_system_requires_explicit_id_and_transitional_fails_closed", func(t *testing.T) {
 		t.Parallel()
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -477,3 +477,61 @@ func TestFenceReadinessGuardRedfishInsecureDefaultRejectsUntrustedCert(t *testin
 		t.Fatalf("provider_unreachable gauge = %v, want 1", got)
 	}
 }
+
+func TestFenceReadinessGuardRedfishAliasesAndSharedBMCFanout(t *testing.T) {
+	fenceReadinessUnhealthyGauge.Reset()
+	t.Cleanup(fenceReadinessUnhealthyGauge.Reset)
+
+	var probeCalls atomic.Int32
+	now := time.Now().UTC().Truncate(time.Second)
+	srv, caFile := newTestRedfishTLSServer(t, now.Add(-time.Hour), now.Add(180*24*time.Hour),
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/redfish/v1/SessionService/Sessions" {
+				probeCalls.Add(1)
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+
+	// Two nodes sharing the same BMC (-a alias) with passwd/l aliases ->
+	// probed ONCE via probeKey dedup, yet findings MUST fan out to BOTH worker-1 and worker-2!
+	cs := fake.NewSimpleClientset(
+		makeWorkerWithReady("worker-1", true, nil),
+		makeWorkerWithReady("worker-2", true, nil),
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "medik8s", Name: "redfish-short-creds"},
+			Data: map[string][]byte{
+				"l":      []byte("admin"),
+				"passwd": []byte("wrongpass"),
+			},
+		},
+	)
+	tmpl := makeRedfishFARTemplate("medik8s", "redfish-shared", "fence_redfish", "redfish-short-creds",
+		map[string]any{"ca-file": caFile},
+		map[string]any{
+			"-a": map[string]any{
+				"worker-1": srv.URL,
+				"worker-2": srv.URL,
+			},
+		},
+		nil,
+	)
+
+	d := probetest.NewDeps(cs, probetest.OpDyn(tmpl))
+	probetest.FreezeNow(d, now)
+	chk := NewFenceReadinessGuardCheck(d)
+
+	res := probetest.Drive(t, context.Background(), d, chk)
+	if res.Pass {
+		t.Fatal("expected FAIL on 401 Redfish auth failure")
+	}
+	if got := probeCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 deduped probe for shared BMC+creds, got %d", got)
+	}
+	for _, nodeName := range []string{"worker-1", "worker-2"} {
+		if got := testutil.ToFloat64(fenceReadinessUnhealthyGauge.WithLabelValues("medik8s/redfish-shared", nodeName, fenceProviderRedfish, fenceReasonAuthFailed)); got != 1 {
+			t.Fatalf("expected auth_failed finding fanned out to %s, got %v", nodeName, got)
+		}
+	}
+}

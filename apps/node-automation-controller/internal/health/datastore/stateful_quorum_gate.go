@@ -970,8 +970,18 @@ func evalCephClusterQuorum(
 	}
 	var out []statefulClusterStatus
 	var promSatReasons map[string][]string
-	if len(items) > 0 {
-		promSatReasons = evalCephPromSaturation(ctx, d)
+	knownClusters := map[string]bool{}
+	nsCount := map[string]int{}
+	for i := range items {
+		cr := &items[i]
+		if cr.GetDeletionTimestamp() != nil {
+			continue
+		}
+		knownClusters[cr.GetNamespace()+"/"+cr.GetName()] = true
+		nsCount[cr.GetNamespace()]++
+	}
+	if len(knownClusters) > 0 {
+		promSatReasons = evalCephPromSaturation(ctx, d, knownClusters)
 	}
 	for i := range items {
 		cr := &items[i]
@@ -1006,7 +1016,10 @@ func evalCephClusterQuorum(
 			reasons = append(reasons, "Progressing=True")
 		}
 		reasons = append(reasons, promSatReasons[ns+"/"+name]...)
-		if len(items) == 1 {
+		if nsCount[ns] == 1 {
+			reasons = append(reasons, promSatReasons[ns+"/*"]...)
+		}
+		if len(knownClusters) == 1 {
 			reasons = append(reasons, promSatReasons["*/*"]...)
 		}
 
@@ -1021,22 +1034,32 @@ func evalCephClusterQuorum(
 	return out, nil
 }
 
-func evalCephPromSaturation(ctx context.Context, d *probefw.Deps) map[string][]string {
+func evalCephPromSaturation(ctx context.Context, d *probefw.Deps, knownClusters map[string]bool) map[string][]string {
 	sw := probefw.PromSweep(ctx, d, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{
 			{Name: "ceph_detail", Query: `ceph_health_detail{name=~"MON_CLOCK_SKEW|OSD_SLOW_OPS|PG_AUTOSCALER.*|BLUESTORE_.*"} > 0`, Optional: true},
 			{Name: "ceph_osd_flap", Query: `changes(ceph_osd_up[15m]) >= 3`, Optional: true},
-			{Name: "ceph_osd_latency", Query: `rate(ceph_osd_op_r_latency_sum[5m]) / clamp_min(rate(ceph_osd_op_r_latency_count[5m]), 1) > 0.1`, Optional: true},
+			{Name: "ceph_osd_latency", Query: `(rate(ceph_osd_op_r_latency_sum[5m]) / (rate(ceph_osd_op_r_latency_count[5m]) > 0)) > 0.1`, Optional: true},
 		},
 	})
 	if sw.Skipped() {
 		return nil
 	}
 	out := map[string][]string{}
-	add := func(ns, cluster, reason string) {
+	add := func(ns, cephCluster, rawCluster, reason string) {
+		// Prefer explicit Ceph cluster labels over bare `cluster` (which
+		// Prometheus/VictoriaMetrics commonly stamps with the K8s cluster name,
+		// breaking ns/cluster lookups against the CephCluster CR name).
+		cluster := cephCluster
+		if cluster == "" && rawCluster != "" && ns != "" && knownClusters[ns+"/"+rawCluster] {
+			cluster = rawCluster
+		}
 		key := "*/*"
-		if ns != "" && cluster != "" {
+		switch {
+		case ns != "" && cluster != "":
 			key = ns + "/" + cluster
+		case ns != "":
+			key = ns + "/*"
 		}
 		if !slices.Contains(out[key], reason) {
 			out[key] = append(out[key], reason)
@@ -1045,21 +1068,21 @@ func evalCephPromSaturation(ctx context.Context, d *probefw.Deps) map[string][]s
 	if res := sw.At(0); res.Err == nil {
 		for _, s := range res.Samples {
 			if s.Value > 0 {
-				add(s.Namespace(), s.Label("ceph_cluster", "rook_cluster", "cluster"), "ceph_detail="+cmp.Or(s.Label("name"), "saturated"))
+				add(s.Namespace(), s.Label("ceph_cluster", "rook_cluster"), s.Label("cluster"), "ceph_detail="+cmp.Or(s.Label("name"), "saturated"))
 			}
 		}
 	}
 	if res := sw.At(1); res.Err == nil {
 		for _, s := range res.Samples {
 			if s.Value >= 3 {
-				add(s.Namespace(), s.Label("ceph_cluster", "rook_cluster", "cluster"), "osd_flapping")
+				add(s.Namespace(), s.Label("ceph_cluster", "rook_cluster"), s.Label("cluster"), "osd_flapping")
 			}
 		}
 	}
 	if res := sw.At(2); res.Err == nil {
 		for _, s := range res.Samples {
 			if s.Value > 0.1 {
-				add(s.Namespace(), s.Label("ceph_cluster", "rook_cluster", "cluster"), "osd_read_latency_high")
+				add(s.Namespace(), s.Label("ceph_cluster", "rook_cluster"), s.Label("cluster"), "osd_read_latency_high")
 			}
 		}
 	}

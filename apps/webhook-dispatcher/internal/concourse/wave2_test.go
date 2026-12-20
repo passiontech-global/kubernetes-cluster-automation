@@ -84,3 +84,32 @@ func TestIndexTeamsFailedGaugeTracksPartialAndRecovery(t *testing.T) {
 		t.Fatalf("indexTeamsFailed after recovery = %v, want 0", got)
 	}
 }
+
+type panicRoundTripper struct{}
+
+func (panicRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	panic("synthetic roundtripper panic")
+}
+
+func TestIndexTeamsFailedGaugeUpdatedOnPanic(t *testing.T) {
+	indexTeamsFailed.Set(0)
+	c, err := NewClient(Config{
+		BaseURL:      "http://concourse.example.invalid",
+		Teams:        []string{"team-a", "team-b"},
+		User:         "u",
+		Password:     "p",
+		WebhookToken: "tok",
+		HTTP:         &http.Client{Transport: panicRoundTripper{}},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	err = c.RefreshIndex(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "panicked") {
+		t.Fatalf("RefreshIndex err = %v, want panic error", err)
+	}
+	if got := testutil.ToFloat64(indexTeamsFailed); got != 2 {
+		t.Fatalf("indexTeamsFailed after panic = %v, want 2", got)
+	}
+}

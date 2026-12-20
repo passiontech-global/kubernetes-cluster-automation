@@ -1057,6 +1057,32 @@ func TestReapOrphanedMaintSessionsSparesIdlePooledSessions(t *testing.T) {
 	if strings.Contains(seenSQL, "backend_start") {
 		t.Fatalf("ReapOrphanedMaintSessions SQL must not use backend_start:\n%s", seenSQL)
 	}
+
+	// Mixed pooled (nha_maint) + single-shot (pg_repack): pooled requires
+	// state <> 'idle' + state_change while single-shot uses backend_start
+	// without state <> 'idle' so orphaned idle pg_repack control connections reap.
+	seenSQL = ""
+	n, err = d.ReapOrphanedMaintSessions(context.Background(), "pg", "postgres", "secret", AppNameMaint, "pg_repack")
+	if err != nil || n != 1 {
+		t.Fatalf("mixed ReapOrphanedMaintSessions = (%d, %v), want (1, nil)", n, err)
+	}
+	wantPooled := "(application_name IN ('nha_maint') AND state <> 'idle' AND state_change < now() - interval '1 minute')"
+	wantSingle := "(application_name IN ('pg_repack') AND backend_start < now() - interval '1 minute')"
+	if !strings.Contains(seenSQL, wantPooled) {
+		t.Fatalf("mixed SQL missing pooled predicate %q:\n%s", wantPooled, seenSQL)
+	}
+	if !strings.Contains(seenSQL, wantSingle) {
+		t.Fatalf("mixed SQL missing single-shot predicate %q:\n%s", wantSingle, seenSQL)
+	}
+
+	// Single-shot only (pg_dump) uses backend_start without state <> 'idle'.
+	seenSQL = ""
+	if _, err := d.ReapOrphanedMaintSessions(context.Background(), "pg", "postgres", "secret", "pg_dump"); err != nil {
+		t.Fatalf("pg_dump ReapOrphanedMaintSessions err=%v", err)
+	}
+	if strings.Contains(seenSQL, "state <> 'idle'") || !strings.Contains(seenSQL, "backend_start < now() - interval '1 minute'") {
+		t.Fatalf("single-shot pg_dump SQL wrong:\n%s", seenSQL)
+	}
 }
 
 func TestHoldAdvisoryLockWallClockBoundedOnSlowLockPoll(t *testing.T) {

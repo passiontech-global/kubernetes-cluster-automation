@@ -28,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -48,12 +49,14 @@ const (
 	gpuEventDCGMExporterStale = "GPUDCGMExporterStale"
 
 	gpuDCGMExporterUpQuery    = `up{job=~".*dcgm.*"} == 0`
-	gpuDCGMExporterStaleQuery = `time() - max by (node) (timestamp(DCGM_FI_DEV_GPU_TEMP)) > 300`
+	gpuDCGMExporterStaleQuery = `time() - max by (node, Hostname, instance) (last_over_time(timestamp(DCGM_FI_DEV_GPU_TEMP)[30m:1m])) > 300`
 
-	gpuDCGMStaleMinAgeSec = 300.0
-	gpuDCGMHealMinAge     = 10 * time.Minute
-	gpuDCGMHealCooldown   = 30 * time.Minute
-	gpuVRAMZombieMinMiB   = 512.0
+	gpuDCGMStaleMinAgeSec    = 300.0
+	gpuDCGMHealMinAge        = 10 * time.Minute
+	gpuDCGMHealCooldown      = 30 * time.Minute
+	gpuVRAMZombieMinMiB      = 512.0
+	gpuVRAMZombieMinAge      = 10 * time.Minute
+	gpuVRAMZombieMaxFleetPct = 20
 )
 
 var (
@@ -157,13 +160,37 @@ func gpuIsSystemNamespace(ns string) bool {
 	return false
 }
 
-func gpuHasNonSystemGPUPod(pods []*corev1.Pod) bool {
-	for _, p := range pods {
-		if p == nil || p.DeletionTimestamp != nil {
-			continue
-		}
-		if !gpuIsSystemNamespace(p.Namespace) {
-			return true
+// gpuPodIsActiveNonSystemVRAMUser returns true when a pod scheduled to a node
+// may legitimately hold GPU VRAM and is not in a system/GPU-operator namespace.
+// Counts Running, Pending (including GPU InitContainers), terminating
+// (DeletionTimestamp != nil while flushing checkpoints), and K8s DRA
+// ResourceClaim pods so idle VRAM zombie detection never false-fires on
+// graceful shutdown, init-container setup, or DRA GPU workloads.
+func gpuPodIsActiveNonSystemVRAMUser(p *corev1.Pod) bool {
+	if p == nil || p.Spec.NodeName == "" {
+		return false
+	}
+	if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+		return false
+	}
+	if gpuIsSystemNamespace(p.Namespace) {
+		return false
+	}
+	if len(p.Spec.ResourceClaims) > 0 {
+		return true
+	}
+	if gpuPodAllocatesGPU(p) {
+		return true
+	}
+	for i := range p.Spec.InitContainers {
+		c := &p.Spec.InitContainers[i]
+		for _, res := range []corev1.ResourceName{gpuResourceNvidia, gpuResourceAMD} {
+			if q, ok := c.Resources.Requests[res]; ok && q.Value() > 0 {
+				return true
+			}
+			if q, ok := c.Resources.Limits[res]; ok && q.Value() > 0 {
+				return true
+			}
 		}
 	}
 	return false
@@ -377,6 +404,26 @@ func (c *gpuFleetStragglerGuardCheck) evaluateDCGMExporterStaleness(
 		return
 	}
 
+	if frozen, why := heal.ResolvePolicy(ctx, d.Policy).PartitionFrozen(); frozen {
+		log.Info("skip dcgm-exporter bounce: partition guard frozen", "reason", why)
+		return
+	}
+
+	readyGPUNodes := 0
+	for _, n := range nodeByName {
+		if n != nil && n.DeletionTimestamp == nil && kube.NodeReady(n) && gpuNodeAllocatesGPUResource(n) {
+			readyGPUNodes++
+		}
+	}
+	// Correlated scrape-outage veto: if >=2 or >50% of Ready GPU nodes have
+	// stale/down dcgm-exporter simultaneously, treat it as a broken
+	// ServiceMonitor / scrape-path outage rather than bouncing healthy pods.
+	if len(staleNodes) >= 2 || (readyGPUNodes > 0 && len(staleNodes)*2 > readyGPUNodes) {
+		log.Info("VETO: dcgm-exporter bounce aborted — correlated scrape outage detected",
+			"staleNodes", len(staleNodes), "readyGPUNodes", readyGPUNodes)
+		return
+	}
+
 	dcgmPodByNode := map[string]*corev1.Pod{}
 	for i := range pods {
 		p := &pods[i]
@@ -413,19 +460,23 @@ func (c *gpuFleetStragglerGuardCheck) evaluateDCGMExporterStaleness(
 }
 
 // evaluateIdleVRAMZombieLeaks flags Ready GPU-allocatable nodes reporting
-// DCGM_FI_DEV_FB_USED > 512 MiB while zero non-system GPU pods are scheduled
-// on that node. NEVER invokes nvidia-smi --gpu-reset.
-func evaluateIdleVRAMZombieLeaks(
+// DCGM_FI_DEV_FB_USED > 512 MiB for >=10m while zero active non-system GPU
+// users (including terminating, Pending GPU initContainer, and DRA
+// ResourceClaim pods) are scheduled on that node. NEVER invokes
+// nvidia-smi --gpu-reset.
+func (c *gpuFleetStragglerGuardCheck) evaluateIdleVRAMZombieLeaks(
+	log logr.Logger,
+	now time.Time,
 	nodeByName map[string]*corev1.Node,
 	nodeByIP map[string]string,
 	podByIP map[string]*corev1.Pod,
-	gpuPodsByNode map[string][]*corev1.Pod,
+	activeGPUUsersByNode map[string]bool,
 	fbSamples []promq.Sample,
 	fbErr error,
 	addStraggler func(node, reason, detail string),
-) {
-	if fbErr != nil || len(fbSamples) == 0 {
-		return
+) map[string]bool {
+	if fbErr != nil {
+		return nil
 	}
 	maxMiBByNode := map[string]float64{}
 	for _, s := range fbSamples {
@@ -440,18 +491,29 @@ func evaluateIdleVRAMZombieLeaks(
 		if n == nil || n.DeletionTimestamp != nil || !kube.NodeReady(n) || !gpuNodeAllocatesGPUResource(n) {
 			continue
 		}
-		if gpuHasNonSystemGPUPod(gpuPodsByNode[nodeName]) {
+		if activeGPUUsersByNode[nodeName] {
 			continue
 		}
 		if s.Value > maxMiBByNode[nodeName] {
 			maxMiBByNode[nodeName] = s.Value
 		}
 	}
-	for nodeName, usedMiB := range maxMiBByNode {
-		addStraggler(nodeName, gpuStragglerReasonVRAMZombieLeak,
-			fmt.Sprintf("node %s reports %.0f MiB VRAM used (>512 MiB) with 0 non-system GPU pods scheduled (vram_zombie_leak)",
-				nodeName, usedMiB))
+
+	liveLeaks := make(map[string]bool, len(maxMiBByNode))
+	for nodeName := range maxMiBByNode {
+		liveLeaks[nodeName] = true
 	}
+	c.vramZombieFirstSeen.Prune(func(nodeName string) bool { return liveLeaks[nodeName] })
+
+	for nodeName, usedMiB := range maxMiBByNode {
+		if !probefw.Persisted(&c.vramZombieFirstSeen, nodeName, now, gpuVRAMZombieMinAge, log) {
+			continue
+		}
+		addStraggler(nodeName, gpuStragglerReasonVRAMZombieLeak,
+			fmt.Sprintf("node %s reports %.0f MiB VRAM used (>512 MiB) for >=%s with 0 active non-system GPU pods scheduled (vram_zombie_leak)",
+				nodeName, usedMiB, gpuVRAMZombieMinAge))
+	}
+	return liveLeaks
 }
 
 func gpuStragglerShouldTaintNode(reasons map[string]string, taintEnabled, vramZombieTaintEnabled bool) bool {

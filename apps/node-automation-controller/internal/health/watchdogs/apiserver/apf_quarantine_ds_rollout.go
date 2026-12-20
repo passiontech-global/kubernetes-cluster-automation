@@ -39,7 +39,9 @@ const (
 	apfDSRolloutFirstSeenSpikeBytes      = 5.0 * 1024 * 1024.0 // 5 MiB/s spike for brand-new DS SA with no prior baseline
 	apfDSRolloutBaselineMaxEntries       = 512
 	apfDSRolloutEscalateCooldown         = 30 * time.Minute
+	apfDSRolloutMinHold                  = 15 * time.Minute
 	apfDSRolloutEventReason              = "APFDaemonSetRolloutAmplification"
+	apfQuarantineMinHoldUntilAnno        = "passiontech.dev/apf-quarantine-min-hold-until"
 )
 
 var apfDSRolloutAmpGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -71,10 +73,12 @@ func (c *apfQuarantineBreakerCheck) evaluateDSRolloutAmplification(
 	now := sc.Now
 	em := sc.Events
 	fastTrack = map[string]bool{}
+	c.dsEscalateCooldown.PruneExpired(now, apfDSRolloutEscalateCooldown)
 
 	if c.respBytesBaseline == nil {
 		c.respBytesBaseline = map[string]float64{}
 	}
+	activeQuarantined := c.activeEmitted.Last()
 
 	type spikeCandidate struct {
 		st       *apfSAStats
@@ -107,8 +111,11 @@ func (c *apfQuarantineBreakerCheck) evaluateDSRolloutAmplification(
 				// Do not raise baseline while actively spiking.
 				continue
 			}
-			// Slowly adapt baseline via EMA on non-spiking sweeps.
-			c.respBytesBaseline[k] = 0.8*prev + 0.2*st.respBytesRate
+			// Slowly adapt baseline via EMA on non-spiking, non-quarantined sweeps
+			// so APF 429 throttling does not artificially depress the SA baseline.
+			if _, quarantined := activeQuarantined[k]; !quarantined {
+				c.respBytesBaseline[k] = 0.8*prev + 0.2*st.respBytesRate
+			}
 		} else {
 			if st.respBytesRate >= apfDSRolloutFirstSeenSpikeBytes {
 				candidates = append(candidates, spikeCandidate{

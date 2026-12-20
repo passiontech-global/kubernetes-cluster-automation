@@ -65,4 +65,19 @@ func TestCollectDaemonOOMAndWritebackPosture(t *testing.T) {
 		map[string]string{"node": "node-a"}); !ok || got != 0 {
 		t.Fatalf("bounded writeback_posture_drift = (%v,%v), want (0,true)", got, ok)
 	}
+
+	// Real 32 GiB server (~31 GiB usable MemTotal = 32505856 kB) matches 30 GiB cutoff.
+	testutil.WriteFile(t, filepath.Join(cfg.ProcRoot, "meminfo"), "MemTotal:       32505856 kB\n")
+	testutil.WriteFile(t, filepath.Join(cfg.ProcRoot, "sys", "vm", "dirty_bytes"), "0\n")
+	if got, ok := metricValue(t, c, "node_host_agent_writeback_posture_drift",
+		map[string]string{"node": "node-a"}); !ok || got != 1 {
+		t.Fatalf("31GiB usable MemTotal writeback_posture_drift = (%v,%v), want (1,true)", got, ok)
+	}
+
+	// 28 GiB (<30 GiB cutoff) does not flag posture drift.
+	testutil.WriteFile(t, filepath.Join(cfg.ProcRoot, "meminfo"), "MemTotal:       29360128 kB\n")
+	if got, ok := metricValue(t, c, "node_host_agent_writeback_posture_drift",
+		map[string]string{"node": "node-a"}); !ok || got != 0 {
+		t.Fatalf("28GiB MemTotal writeback_posture_drift = (%v,%v), want (0,true)", got, ok)
+	}
 }

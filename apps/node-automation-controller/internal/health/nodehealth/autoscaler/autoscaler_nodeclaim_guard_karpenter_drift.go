@@ -50,6 +50,8 @@ const (
 	nodeClaimDriftWaveMinFloor    = 2
 	nodeClaimDriftWaveRatio       = 0.20
 	nodeClaimCloudThrottleWindow  = 15 * time.Minute
+	nodeClaimBudgetEscalateCool   = 6 * time.Hour
+	nodeClaimAlertEscalateCool    = 30 * time.Minute
 
 	nodeClaimReasonMissingBudgets  = "missing_disruption_budgets"
 	nodeClaimReasonUnboundedBudget = "unbounded_disruption_budget"
@@ -145,6 +147,8 @@ func (c *nodeClaimGuardCheck) scanKarpenterDisruptionBudgetsDue(
 		c.budgetCadence.Record(now, probefw.Result{Pass: true})
 	}
 
+	c.escalateCooldown.PruneExpired(now, nodeClaimBudgetEscalateCool)
+	policy := heal.ResolvePolicy(ctx, sc.Deps.Policy)
 	for _, f := range c.lastBudgetFindings {
 		key := f.nodepool + "/" + f.reason
 		budgetRep.Flag(nodeClaimDisruptionBudgetRiskGauge, key, []string{f.nodepool, f.reason})
@@ -162,15 +166,19 @@ func (c *nodeClaimGuardCheck) scanKarpenterDisruptionBudgetsDue(
 				ReportingInstance: cmp.Or(sc.Check.CheckName(), CheckNameAutoscalerNodeClaimGuard),
 			})
 		}
-		heal.Escalate(ctx, heal.EscalationEvent{
-			SourceModule:      CheckNameAutoscalerNodeClaimGuard,
-			Severity:          "warning",
-			GuardrailReason:   "karpenter_" + f.reason,
-			TargetKind:        "NodePool",
-			TargetName:        f.nodepool,
-			EvidenceSummary:   f.detail,
-			ManualRunbookHint: fmt.Sprintf("Configure spec.disruption.budgets (<=%d%%) on NodePool %s or annotate %s=true if unbounded disruption is intended.", nodeClaimMaxSafeBudgetPercent, f.nodepool, nodeClaimAnnoBudgetExempt),
-		})
+		escKey := "nodepool.budget." + key
+		if !c.escalateCooldown.CooledDown(escKey, nodeClaimBudgetEscalateCool, now) {
+			c.escalateCooldown.Stamp(escKey, now)
+			policy.Escalate(ctx, heal.EscalationEvent{
+				SourceModule:      CheckNameAutoscalerNodeClaimGuard,
+				Severity:          "warning",
+				GuardrailReason:   "karpenter_" + f.reason,
+				TargetKind:        "NodePool",
+				TargetName:        f.nodepool,
+				EvidenceSummary:   f.detail,
+				ManualRunbookHint: fmt.Sprintf("Configure spec.disruption.budgets (<=%d%%) on NodePool %s or annotate %s=true if unbounded disruption is intended.", nodeClaimMaxSafeBudgetPercent, f.nodepool, nodeClaimAnnoBudgetExempt),
+			})
+		}
 	}
 }
 
@@ -266,15 +274,19 @@ func (c *nodeClaimGuardCheck) scanKarpenterDriftWaveStorm(
 		})
 	}
 	// Strictly observe-only: karpenter.sh/do-not-disrupt does NOT work on NodePool in v1.
-	heal.Escalate(ctx, heal.EscalationEvent{
-		SourceModule:      CheckNameAutoscalerNodeClaimGuard,
-		Severity:          "critical",
-		GuardrailReason:   nodeClaimReasonDriftWaveStorm,
-		TargetKind:        "NodeClaim",
-		TargetName:        "cluster",
-		EvidenceSummary:   detail,
-		ManualRunbookHint: "Observe-only (do-not-disrupt on NodePool is unsupported in Karpenter v1). Tighten spec.disruption.budgets on affected NodePools or pause AMI/EC2NodeClass rollout.",
-	})
+	escKey := "nodeclaim.driftwave"
+	if !c.escalateCooldown.CooledDown(escKey, nodeClaimAlertEscalateCool, sc.Now) {
+		c.escalateCooldown.Stamp(escKey, sc.Now)
+		heal.ResolvePolicy(ctx, sc.Deps.Policy).Escalate(ctx, heal.EscalationEvent{
+			SourceModule:      CheckNameAutoscalerNodeClaimGuard,
+			Severity:          "critical",
+			GuardrailReason:   nodeClaimReasonDriftWaveStorm,
+			TargetKind:        "NodeClaim",
+			TargetName:        "cluster",
+			EvidenceSummary:   detail,
+			ManualRunbookHint: "Observe-only (do-not-disrupt on NodePool is unsupported in Karpenter v1). Tighten spec.disruption.budgets on affected NodePools or pause AMI/EC2NodeClass rollout.",
+		})
+	}
 }
 
 func nodeClaimIsActiveDrifting(nc *unstructured.Unstructured) bool {
@@ -437,6 +449,7 @@ func (c *nodeClaimGuardCheck) scanCloudAPIThrottling(
 	}
 	slices.Sort(keys)
 
+	policy := heal.ResolvePolicy(ctx, sc.Deps.Policy)
 	for _, k := range keys {
 		h := hits[k]
 		throttleRep.Flag(nodeClaimCloudAPIThrottledGauge, k, []string{h.component, h.reason})
@@ -454,15 +467,19 @@ func (c *nodeClaimGuardCheck) scanCloudAPIThrottling(
 				ReportingInstance: cmp.Or(sc.Check.CheckName(), CheckNameAutoscalerNodeClaimGuard),
 			})
 		}
-		heal.Escalate(ctx, heal.EscalationEvent{
-			SourceModule:      CheckNameAutoscalerNodeClaimGuard,
-			Severity:          "warning",
-			GuardrailReason:   "cloud_api_throttled_" + h.component,
-			TargetKind:        "Component",
-			TargetName:        h.component,
-			EvidenceSummary:   h.detail,
-			ManualRunbookHint: "Check cloud provider API quotas/rate limits and reduce concurrent Karpenter/CSI/CCM churn.",
-		})
+		escKey := "cloud.throttle." + k
+		if !c.escalateCooldown.CooledDown(escKey, nodeClaimAlertEscalateCool, now) {
+			c.escalateCooldown.Stamp(escKey, now)
+			policy.Escalate(ctx, heal.EscalationEvent{
+				SourceModule:      CheckNameAutoscalerNodeClaimGuard,
+				Severity:          "warning",
+				GuardrailReason:   "cloud_api_throttled_" + h.component,
+				TargetKind:        "Component",
+				TargetName:        h.component,
+				EvidenceSummary:   h.detail,
+				ManualRunbookHint: "Check cloud provider API quotas/rate limits and reduce concurrent Karpenter/CSI/CCM churn.",
+			})
+		}
 	}
 }
 

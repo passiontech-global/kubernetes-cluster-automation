@@ -164,3 +164,160 @@ func TestRDMARoCEECNCNPStormWithUnsupportedEthtoolGracefulSkip(t *testing.T) {
 		t.Fatalf("expected ecnCNPStreak=2, got %d", r.rdma.ecnCNPStreak["mlx5_1/1"])
 	}
 }
+
+// assertOpenMetricsContiguousFamilies checks OpenMetrics / node_exporter
+// textfile-collector invariants: each metric family has at most one # HELP and
+// one # TYPE header, and all samples for a family appear contiguously with zero
+// interleaving across families.
+func assertOpenMetricsContiguousFamilies(t *testing.T, body string) map[string]int {
+	t.Helper()
+	finished := map[string]bool{}
+	seenHelp := map[string]bool{}
+	seenType := map[string]bool{}
+	sampleCounts := map[string]int{}
+	curFamily := ""
+
+	for line := range strings.SplitSeq(body, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "# HELP "):
+			fields := strings.Fields(line)
+			if len(fields) < 4 {
+				t.Fatalf("malformed HELP line: %q", line)
+			}
+			fam := fields[2]
+			if seenHelp[fam] {
+				t.Fatalf("duplicate # HELP for %s:\n%s", fam, body)
+			}
+			if curFamily != "" && curFamily != fam {
+				finished[curFamily] = true
+			}
+			if finished[fam] {
+				t.Fatalf("interleaved family %s reappeared after closing:\n%s", fam, body)
+			}
+			seenHelp[fam] = true
+			curFamily = fam
+		case strings.HasPrefix(line, "# TYPE "):
+			fields := strings.Fields(line)
+			if len(fields) != 4 {
+				t.Fatalf("malformed TYPE line: %q", line)
+			}
+			fam := fields[2]
+			if seenType[fam] {
+				t.Fatalf("duplicate # TYPE for %s:\n%s", fam, body)
+			}
+			if curFamily != "" && curFamily != fam {
+				finished[curFamily] = true
+			}
+			if finished[fam] {
+				t.Fatalf("interleaved # TYPE for %s:\n%s", fam, body)
+			}
+			seenType[fam] = true
+			curFamily = fam
+		case strings.HasPrefix(line, "#"):
+			continue
+		default:
+			fam := line
+			if idx := strings.IndexAny(fam, "{ "); idx > 0 {
+				fam = fam[:idx]
+			}
+			if !seenType[fam] {
+				t.Fatalf("sample for %s appeared before # TYPE:\n%s", fam, body)
+			}
+			if curFamily != fam {
+				t.Fatalf("interleaved sample for %s while inside family %s:\n%s", fam, curFamily, body)
+			}
+			sampleCounts[fam]++
+		}
+	}
+	return sampleCounts
+}
+
+func TestRDMAPFCMultiHCAOpenMetricsContiguousAndClearsStaleProm(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ibDir := filepath.Join(root, "sys", "class", "infiniband")
+	textDir := filepath.Join(root, "textfile")
+	logFile := filepath.Join(root, "watchdog.log")
+
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	clk := timex.NewCell(func() time.Time { return now })
+
+	p0 := seedRDMAPort(t, ibDir, "mlx5_0", "1", "ens3f0np0", "100000", "10", "5")
+	p1 := seedRDMAPort(t, ibDir, "mlx5_1", "1", "ens4f0np0", "100000", "20", "15")
+
+	statsByIface := map[string]string{
+		"ens3f0np0": "NIC statistics:\n  rx_prio3_pause: 100\n",
+		"ens4f0np0": "NIC statistics:\n  rx_prio3_pause: 200\n",
+	}
+	r := New(Deps{
+		StateDir:         stateDir,
+		HostRoot:         root,
+		TextfileDir:      textDir,
+		SysInfiniBandDir: ibDir,
+		Clock:            clk,
+		Store:            hoststate.New(stateDir, logFile, clk.Now, nil),
+		RunHostCmd: func(_ context.Context, argv ...string) (string, error) {
+			if len(argv) == 3 && argv[0] == "ethtool" && argv[1] == "-S" {
+				if out, ok := statsByIface[argv[2]]; ok {
+					return out, nil
+				}
+			}
+			return "", errors.New("unexpected cmd")
+		},
+	})
+
+	ctx := context.Background()
+	// Tick 0: baseline.
+	r.updateRDMAFabricCtx(ctx)
+
+	// Tick 1 & Tick 2: PFC pause surge on both HCAs with flat xmit_data.
+	for _, delta := range []int{500, 1000} {
+		now = now.Add(30 * time.Second)
+		testutil.WriteFile(t, filepath.Join(p0, "hw_counters", "rp_cnp_handled"), "50\n")
+		testutil.WriteFile(t, filepath.Join(p1, "hw_counters", "rp_cnp_handled"), "80\n")
+		statsByIface["ens3f0np0"] = "NIC statistics:\n  rx_prio3_pause: " + string(rune('0'+delta/500)) + "600\n"
+		statsByIface["ens4f0np0"] = "NIC statistics:\n  rx_prio3_pause: " + string(rune('0'+delta/500)) + "700\n"
+		r.updateRDMAFabricCtx(ctx)
+	}
+
+	promPath := filepath.Join(textDir, rdmaPFCPromFile)
+	promBytes, err := os.ReadFile(promPath)
+	if err != nil {
+		t.Fatalf("read multi-HCA prom: %v", err)
+	}
+	counts := assertOpenMetricsContiguousFamilies(t, string(promBytes))
+	for _, fam := range []string{
+		"node_host_agent_rdma_roce_cnp_handled_delta",
+		"node_host_agent_rdma_roce_ecn_marked_delta",
+		"node_host_agent_rdma_pfc_pause_delta",
+		"node_host_agent_rdma_pfc_pause_storm",
+	} {
+		if counts[fam] != 2 {
+			t.Fatalf("family %s sample count = %d, want 2:\n%s", fam, counts[fam], string(promBytes))
+		}
+	}
+	if !strings.Contains(string(promBytes), `node_host_agent_rdma_pfc_pause_storm{port="mlx5_0/1"} 1`) ||
+		!strings.Contains(string(promBytes), `node_host_agent_rdma_pfc_pause_storm{port="mlx5_1/1"} 1`) {
+		t.Fatalf("expected both HCAs in pfc_pause_storm=1:\n%s", string(promBytes))
+	}
+
+	// Bring both ports DOWN -> len(pfcSamples) == 0 must clear/remove stale .prom
+	// so rdma_pfc_pause_storm 1 never pins forever.
+	now = now.Add(30 * time.Second)
+	testutil.WriteFile(t, filepath.Join(p0, "state"), "1: DOWN\n")
+	testutil.WriteFile(t, filepath.Join(p0, "phys_state"), "2: Polling\n")
+	testutil.WriteFile(t, filepath.Join(p1, "state"), "1: DOWN\n")
+	testutil.WriteFile(t, filepath.Join(p1, "phys_state"), "2: Polling\n")
+	r.updateRDMAFabricCtx(ctx)
+
+	if data, rerr := os.ReadFile(promPath); rerr == nil && strings.Contains(string(data), "node_host_agent_rdma_pfc_pause_storm") {
+		t.Fatalf("stale pfc_pause_storm remained pinned after ports went down:\n%s", string(data))
+	}
+}

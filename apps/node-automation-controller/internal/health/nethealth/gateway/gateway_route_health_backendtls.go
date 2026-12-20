@@ -414,10 +414,6 @@ func (p *gatewayRouteHealthCheck) scanNonIstioEnvoyXDS(
 	xdsRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
 ) {
-	if p.Cfg.HTTPContent.URL == "" && len(p.xdsEmitted.Last()) == 0 {
-		return
-	}
-
 	hasNonIstioGatewayEnvoy := false
 	for _, ctrl := range gcControllers {
 		if ctrl == "io.cilium/gateway-controller" || ctrl == "gateway.envoyproxy.io/gatewayclass-controller" {
@@ -451,7 +447,9 @@ func (p *gatewayRouteHealthCheck) scanNonIstioEnvoyXDS(
 		Limit: 1,
 	})
 	if sw.Skipped() {
-		xdsRep.CarryLedgerTo(&p.xdsEmitted, "envoy xds prom query skipped", summaryRep, nil)
+		if !sw.Unconfigured {
+			xdsRep.CarryLedgerTo(&p.xdsEmitted, "envoy xds prom query skipped", summaryRep, nil)
+		}
 		return
 	}
 	q := sw.At(0)

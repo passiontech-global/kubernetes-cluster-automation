@@ -375,7 +375,9 @@ func (c *vipBGPSpeakerGuardCheck) inspectMetalLB(
 			}
 			bfdDownNodes[nodeLabel] = true
 			c.recordDegraded(ctx, log, now, rep, vipBGPComponentMetalLB, nodeLabel, reason, pod)
-			if pod != nil && pod.DeletionTimestamp == nil {
+			// Only enqueue speaker eviction for true BGP-up/BFD-down asymmetry,
+			// never plain bfd_session_down where BFD peers may simply be down.
+			if reason == vipBGPReasonBFDBGPAsymmetry && pod != nil && pod.DeletionTimestamp == nil {
 				bfdDownPods = append(bfdDownPods, pod)
 			}
 		}

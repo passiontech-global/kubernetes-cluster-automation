@@ -4,6 +4,7 @@
 package certdriftauditor
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -23,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -73,9 +75,33 @@ func TestCertLifetimeWarnThresholdFormula(t *testing.T) {
 		t.Fatalf("47d cert threshold = %s, want 14d", got47d)
 	}
 
-	// 24h cert -> floored at 24h.
-	if got24h := certLifetimeWarnThreshold(base, base.Add(24*time.Hour)); got24h != 24*time.Hour {
-		t.Fatalf("24h cert threshold = %s, want 24h", got24h)
+	// 24h cert -> 0.30 * 24h = 7h12m (does NOT false-alarm from second 0!).
+	if got24h := certLifetimeWarnThreshold(base, base.Add(24*time.Hour)); got24h != time.Duration(float64(24*time.Hour)*0.30) {
+		t.Fatalf("24h cert threshold = %s, want %s", got24h, time.Duration(float64(24*time.Hour)*0.30))
+	}
+
+	// 48h cert -> 0.30 * 48h = 14h24m (< 16h default renewBefore).
+	if got48h := certLifetimeWarnThreshold(base, base.Add(48*time.Hour)); got48h != time.Duration(float64(48*time.Hour)*0.30) {
+		t.Fatalf("48h cert threshold = %s, want %s", got48h, time.Duration(float64(48*time.Hour)*0.30))
+	}
+
+	// Ultra-short 2h cert -> floored at 1h.
+	if got2h := certLifetimeWarnThreshold(base, base.Add(2*time.Hour)); got2h != time.Hour {
+		t.Fatalf("2h cert threshold = %s, want 1h", got2h)
+	}
+}
+
+func TestCertSpecOCSPSigningEKUNotFalseFlagged(t *testing.T) {
+	ocspResponderCert := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "cert-manager.io/v1",
+		"kind":       "Certificate",
+		"metadata":   map[string]any{"namespace": "pki", "name": "ocsp-responder"},
+		"spec": map[string]any{
+			"usages": []any{"digital signature", "ocsp signing"},
+		},
+	}}
+	if certSpecHasMustStapleOrOCSP(ocspResponderCert) {
+		t.Fatal(`standard "ocsp signing" EKU must NOT be false-flagged as OCSP must-staple`)
 	}
 }
 
@@ -211,5 +237,26 @@ func TestCertDriftAuditorOCSPMustStapleAndShortLivedExpiry(t *testing.T) {
 		if act.GetVerb() == "patch" || act.GetVerb() == "update" || act.GetVerb() == "delete" {
 			t.Fatalf("unexpected mutating action %s on %s", act.GetVerb(), act.GetResource().Resource)
 		}
+	}
+
+	// Transient Secret list failure (when cache is empty) must preserve active
+	// x509_must_staple and lifetime_threshold_breached gauges instead of pruning them.
+	a.liveRunSecretSet = false
+	a.liveRunSecretMeta = nil
+	cs.PrependReactor("list", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, context.DeadlineExceeded
+	})
+	if err := a.auditOCSPAndShortLivedCerts(t.Context()); err != nil {
+		t.Fatalf("auditOCSPAndShortLivedCerts under secret list error = %v", err)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_cert_ocsp_posture_risk", map[string]string{
+		"namespace": "apps", "name": "tls-must-staple", "reason": certReasonX509MustStaple,
+	}); !ok || v != 1 {
+		t.Fatalf("expected x509_must_staple preserved on scanTLSSecrets error, got (%v, %v)", v, ok)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_cert_expiry_warning", map[string]string{
+		"namespace": "apps", "name": "tls-short-warn", "reason": certReasonLifetimeThreshold,
+	}); !ok || v != 1 {
+		t.Fatalf("expected lifetime_threshold_breached preserved on scanTLSSecrets error, got (%v, %v)", v, ok)
 	}
 }

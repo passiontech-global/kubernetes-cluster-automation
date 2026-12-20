@@ -28,9 +28,10 @@ const (
 )
 
 var (
-	reFsyncBucket      = regexp.MustCompile(`^etcd_disk_wal_fsync_duration_seconds_bucket\{[^}]*le="([^"]+)"[^}]*\}\s+([0-9eE.+\-]+)`)
-	reCompactionBucket = regexp.MustCompile(`^etcd_mvcc_db_compaction_pause_duration_seconds_bucket\{[^}]*le="([^"]+)"[^}]*\}\s+([0-9eE.+\-]+)`)
-	reLeaderChg        = regexp.MustCompile(`^etcd_server_leader_changes_seen_total(?:\{[^}]*\})?\s+([0-9eE.+\-]+)`)
+	reFsyncBucket         = regexp.MustCompile(`^etcd_disk_wal_fsync_duration_seconds_bucket\{[^}]*le="([^"]+)"[^}]*\}\s+([0-9eE.+\-]+)`)
+	reCompactionBucketMs  = regexp.MustCompile(`^etcd_debugging_mvcc_db_compaction_pause_duration_milliseconds_bucket\{[^}]*le="([^"]+)"[^}]*\}\s+([0-9eE.+\-]+)`)
+	reCompactionBucketSec = regexp.MustCompile(`^etcd_mvcc_db_compaction_pause_duration_seconds_bucket\{[^}]*le="([^"]+)"[^}]*\}\s+([0-9eE.+\-]+)`)
+	reLeaderChg           = regexp.MustCompile(`^etcd_server_leader_changes_seen_total(?:\{[^}]*\})?\s+([0-9eE.+\-]+)`)
 )
 
 type leaderChangeEvent struct {
@@ -102,7 +103,7 @@ func (c *GuardCheck) evalQuorumAndMetrics(ctx context.Context, st etcdStatusInfo
 			if len(buckets) > 0 {
 				fsyncP99, fsyncMeasured = c.qt.computeFsyncP99(buckets, total)
 			}
-			cbuckets, ctotal := parseHistogramBuckets(body, reCompactionBucket)
+			cbuckets, ctotal := parseCompactionBuckets(body)
 			if len(cbuckets) > 0 {
 				compactP99, compactMeasured = c.qt.computeCompactionP99(cbuckets, ctotal)
 			}
@@ -298,10 +299,20 @@ type histBucket struct {
 }
 
 func parseFsyncBuckets(body string) (map[float64]float64, float64) {
-	return parseHistogramBuckets(body, reFsyncBucket)
+	return parseHistogramBucketsScaled(body, reFsyncBucket, 1)
 }
 
-func parseHistogramBuckets(body string, re *regexp.Regexp) (map[float64]float64, float64) {
+// parseCompactionBuckets parses real etcd's millisecond compaction pause
+// histogram (converting le from ms to seconds) and also accepts the
+// forward-compatible seconds histogram when present.
+func parseCompactionBuckets(body string) (map[float64]float64, float64) {
+	if buckets, total := parseHistogramBucketsScaled(body, reCompactionBucketMs, 1000.0); len(buckets) > 0 {
+		return buckets, total
+	}
+	return parseHistogramBucketsScaled(body, reCompactionBucketSec, 1)
+}
+
+func parseHistogramBucketsScaled(body string, re *regexp.Regexp, leDivisor float64) (map[float64]float64, float64) {
 	buckets := make(map[float64]float64)
 	var total float64
 	for rest := body; rest != ""; {
@@ -320,7 +331,7 @@ func parseHistogramBuckets(body string, re *regexp.Regexp) (map[float64]float64,
 			if err != nil {
 				continue
 			}
-			le = v
+			le = v / leDivisor
 		}
 		cnt, err := strconv.ParseFloat(m[2], 64)
 		if err != nil {
@@ -394,13 +405,23 @@ func (qt *quorumTracker) computeCompactionP99(cur map[float64]float64, curTotal 
 	qt.mu.Lock()
 	defer qt.mu.Unlock()
 
-	if curTotal <= 0 {
+	if curTotal < 0 {
+		return 0, false
+	}
+	if curTotal == 0 {
+		if qt.hasPrevCompactBuckets && qt.prevCompactTotal > 0 {
+			// Counter reset after etcd restart: re-baseline at 0 and clear streak.
+			qt.prevCompactBuckets = cur
+			qt.prevCompactTotal = 0
+			qt.compactHighStreak = 0
+		}
 		return 0, false
 	}
 	if !qt.hasPrevCompactBuckets || curTotal < qt.prevCompactTotal {
 		qt.prevCompactBuckets = cur
 		qt.prevCompactTotal = curTotal
 		qt.hasPrevCompactBuckets = true
+		qt.compactHighStreak = 0
 		return 0, false
 	}
 	deltaTotal := curTotal - qt.prevCompactTotal

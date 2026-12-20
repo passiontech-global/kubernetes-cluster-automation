@@ -13,6 +13,7 @@ package lifecycle
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
@@ -30,6 +31,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/fencecfg"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fenceprobe"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/poolx"
 )
 
 const (
@@ -39,6 +41,7 @@ const (
 	fenceReasonCertExpiring = "cert_expiring"
 
 	redfishCertExpiryWarnWindow = 30 * 24 * time.Hour
+	redfishProbeMaxConcurrency  = 4
 )
 
 type redfishTemplate struct {
@@ -160,7 +163,7 @@ func parseRedfishTemplate(obj *unstructured.Unstructured) (redfishTemplate, bool
 		slices.Sort(keys)
 		for _, rawK := range keys {
 			rawV := strings.TrimSpace(fmt.Sprint(sharedRaw[rawK]))
-			normK := fencecfg.NormalizeParamKey(rawK)
+			normK := normalizeRedfishParamKey(rawK)
 			if normK == "" {
 				continue
 			}
@@ -190,13 +193,7 @@ func parseRedfishTemplate(obj *unstructured.Unstructured) (redfishTemplate, bool
 			if !ok {
 				continue
 			}
-			normK := fencecfg.NormalizeParamKey(rawK)
-			switch normK {
-			case "n":
-				normK = "plug"
-			case "a":
-				normK = "ipaddr"
-			}
+			normK := normalizeRedfishParamKey(rawK)
 			if normK == "" {
 				continue
 			}
@@ -317,7 +314,7 @@ func resolveRedfishParams(
 			}
 			slices.Sort(secKeys)
 			for _, rawK := range secKeys {
-				normK := fencecfg.NormalizeParamKey(rawK)
+				normK := normalizeRedfishParamKey(rawK)
 				val := strings.TrimSpace(string(sec.Data[rawK]))
 				if normK != "" && val != "" {
 					params[normK] = val
@@ -381,14 +378,14 @@ func (g *fenceReadinessGuard) scanRedfishReadiness(
 			return nil, err
 		}
 
-		sharedURL := strings.TrimSpace(params["api-url"])
+		sharedURL := cmp.Or(strings.TrimSpace(params["api-url"]), strings.TrimSpace(params["ipaddr"]), strings.TrimSpace(params["ip"]))
 		sharedUser := cmp.Or(strings.TrimSpace(params["username"]), strings.TrimSpace(params["login"]))
 		sharedPass := strings.TrimSpace(params["password"])
 		sharedPlug := cmp.Or(strings.TrimSpace(params["plug"]), strings.TrimSpace(params["port"]))
 		sharedCA := strings.TrimSpace(params["ca-file"])
 		sharedInsecure := cmp.Or(strings.TrimSpace(params["insecure"]), "false")
 
-		hasPerNodeURL := tmpl.hasNodeParam("api-url")
+		hasPerNodeURL := tmpl.hasNodeParam("api-url", "ipaddr", "ip")
 		hasPerNodePlug := tmpl.hasNodeParam("plug", "port")
 
 		if sharedUser == "" && !tmpl.hasNodeParam("username", "login") {
@@ -420,7 +417,7 @@ func (g *fenceReadinessGuard) scanRedfishReadiness(
 				node:     "",
 				provider: fenceProviderRedfish,
 				reason:   fenceReasonMissingSecret,
-				detail:   fmt.Sprintf("template %s (redfish) missing required parameter: api-url", tmpl.key),
+				detail:   fmt.Sprintf("template %s (redfish) missing required parameter: api-url/ipaddr", tmpl.key),
 			})
 			continue
 		}
@@ -432,27 +429,71 @@ func (g *fenceReadinessGuard) scanRedfishReadiness(
 			baseURL  string
 			systemID string
 			username string
+			passHash [32]byte
 			caFile   string
 			insecure string
 		}
-		probed := make(map[probeKey]bool, len(targets))
+		type probeGroup struct {
+			representative redfishProbeTarget
+			nodes          []string
+		}
+		groupIdx := make(map[probeKey]int, len(targets))
+		groups := make([]probeGroup, 0, len(targets))
 		for _, target := range targets {
 			pk := probeKey{
 				baseURL:  target.baseURL,
 				systemID: target.systemID,
 				username: target.username,
+				passHash: sha256.Sum256([]byte(target.password)),
 				caFile:   target.caFile,
 				insecure: target.insecure,
 			}
-			if probed[pk] {
+			if idx, exists := groupIdx[pk]; exists {
+				if target.node != "" && !slices.Contains(groups[idx].nodes, target.node) {
+					groups[idx].nodes = append(groups[idx].nodes, target.node)
+				}
 				continue
 			}
-			probed[pk] = true
-			findings = append(findings, probeRedfishTarget(ctx, sc.Now, tmpl, target)...)
+			groupIdx[pk] = len(groups)
+			groups = append(groups, probeGroup{
+				representative: target,
+				nodes:          []string{target.node},
+			})
+		}
+
+		results := poolx.ForEachBounded(ctx, redfishProbeMaxConcurrency, groups, func(wctx context.Context, grp probeGroup) ([]fenceFinding, error) {
+			return probeRedfishTarget(wctx, sc.Now, tmpl, grp.representative), nil
+		})
+		for idx, res := range results {
+			if len(res.Value) == 0 {
+				continue
+			}
+			for _, nodeName := range groups[idx].nodes {
+				for _, f := range res.Value {
+					f.node = nodeName
+					findings = append(findings, f)
+				}
+			}
 		}
 	}
 
 	return findings, nil
+}
+
+func normalizeRedfishParamKey(raw string) string {
+	normK := fencecfg.NormalizeParamKey(raw)
+	switch normK {
+	case "n":
+		return "plug"
+	case "a", "ip":
+		return "ipaddr"
+	case "l":
+		return "login"
+	case "p", "passwd":
+		return "password"
+	default:
+		return normK
+	}
 }
 
 func buildRedfishTargets(
@@ -465,7 +506,7 @@ func buildRedfishTargets(
 	var findings []fenceFinding
 	for j := range matchingWorkers {
 		nodeName := matchingWorkers[j].Name
-		nodeURL, okURL := tmpl.paramForNode(nodeName, "api-url")
+		nodeURL, okURL := tmpl.paramForNode(nodeName, "api-url", "ipaddr", "ip")
 		if !okURL {
 			nodeURL = sharedURL
 		}

@@ -260,4 +260,22 @@ func TestAPFQuarantineDSRolloutFastTrackOptInAndCoreExemptions(t *testing.T) {
 	if _, err := cs.FlowcontrolV1().FlowSchemas().Get(context.Background(), coreFS, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("core namespace kube-system/cilium must NEVER be quarantined, got err=%v", err)
 	}
+
+	// Sweep 3 (3m later): APF 429 throttling drops respRate < 1 MiB/s -> FlowSchema
+	// MUST stay held during min-hold dwell (no create/delete flap loop).
+	mu.Lock()
+	respRate = 100.0 * 1024.0
+	mu.Unlock()
+	probetest.FreezeNow(d, base.Add(6*time.Minute))
+	_ = probetest.Drive(t, context.Background(), d, chk)
+	if _, err := cs.FlowcontrolV1().FlowSchemas().Get(context.Background(), fsName, metav1.GetOptions{}); err != nil {
+		t.Fatalf("fast-track FlowSchema must NOT flap-delete when throttling drops respRate < 1 MiB/s during min-hold dwell: %v", err)
+	}
+
+	// Sweep 4 (after min-hold dwell elapses with calm traffic): FlowSchema is cleanly removed.
+	probetest.FreezeNow(d, base.Add(3*time.Minute+apfDSRolloutMinHold+time.Minute))
+	_ = probetest.Drive(t, context.Background(), d, chk)
+	if _, err := cs.FlowcontrolV1().FlowSchemas().Get(context.Background(), fsName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected fast-track FlowSchema deleted after min-hold dwell with calm traffic, got err=%v", err)
+	}
 }

@@ -31,21 +31,22 @@ const (
 	distCSICephOSDUtilMax  = 0.85
 	distCSICephEventReason = "CephClusterDegraded"
 
-	distCSICephReasonHealthErr          = "health_err"
-	distCSICephReasonHealthWarn         = "health_warn"
-	distCSICephReasonPGInactive         = "pg_inactive"
-	distCSICephReasonOSDNearfull        = "osd_nearfull"
-	distCSICephReasonMDSHungClients     = "mds_hung_clients"
-	distCSICephReasonMonClockSkew       = "mon_clock_skew"
-	distCSICephReasonOSDSlowOps         = "osd_slow_ops"
-	distCSICephReasonPGAutoscalerWarn   = "pg_autoscaler_warn"
-	distCSICephReasonBlueStoreError     = "bluestore_error"
-	distCSICephReasonOSDFlapping        = "osd_flapping"
-	distCSICephReasonPGAutoscalerThrash = "pg_autoscaler_oscillation"
-	distCSICephReasonOSDReadLatencyHigh = "osd_read_latency_high"
-	distCSICephOSDFlapMinChanges        = 3.0
-	distCSICephPGAutoOscillationSweeps  = 3
-	distCSICephOSDReadLatencyMaxSeconds = 0.1
+	distCSICephReasonHealthErr             = "health_err"
+	distCSICephReasonHealthWarn            = "health_warn"
+	distCSICephReasonPGInactive            = "pg_inactive"
+	distCSICephReasonOSDNearfull           = "osd_nearfull"
+	distCSICephReasonMDSHungClients        = "mds_hung_clients"
+	distCSICephReasonMonClockSkew          = "mon_clock_skew"
+	distCSICephReasonOSDSlowOps            = "osd_slow_ops"
+	distCSICephReasonPGAutoscalerWarn      = "pg_autoscaler_warn"
+	distCSICephReasonBlueStoreError        = "bluestore_error"
+	distCSICephReasonOSDFlapping           = "osd_flapping"
+	distCSICephReasonPGAutoscalerThrash    = "pg_autoscaler_oscillation"
+	distCSICephReasonOSDReadLatencyHigh    = "osd_read_latency_high"
+	distCSICephOSDFlapMinChanges           = 3.0
+	distCSICephPGAutoOscillationMinChanges = 3.0
+	distCSICephPGAutoOscillationSweeps     = 3
+	distCSICephOSDReadLatencyMaxSeconds    = 0.1
 )
 
 var distCSIGVRCephCluster = schema.GroupVersionResource{
@@ -143,8 +144,8 @@ func (c *distCSILockGuardCheck) scanCephClusterHealth(
 			{Name: distCSICephReasonMDSHungClients, Query: `ceph_mds_slow_requests > 0 or ceph_mds_client_hung > 0 or ceph_health_detail{name=~"MDS_CLIENT.*|MDS_SLOW_REQUEST.*"} > 0`, Optional: true},
 			{Name: "ceph_deep_health_detail", Query: `ceph_health_detail{name=~"MON_CLOCK_SKEW|OSD_SLOW_OPS|PG_AUTOSCALER.*|BLUESTORE_.*"} > 0`, Optional: true},
 			{Name: distCSICephReasonOSDFlapping, Query: `changes(ceph_osd_up[15m]) >= 3`, Optional: true},
-			{Name: distCSICephReasonPGAutoscalerThrash, Query: `abs(delta(ceph_pool_pg_num[1h])) > 0`, Optional: true},
-			{Name: distCSICephReasonOSDReadLatencyHigh, Query: `rate(ceph_osd_op_r_latency_sum[5m]) / clamp_min(rate(ceph_osd_op_r_latency_count[5m]), 1) > 0.1`, Optional: true},
+			{Name: distCSICephReasonPGAutoscalerThrash, Query: `changes(ceph_pool_pg_num[1h]) >= 3`, Optional: true},
+			{Name: distCSICephReasonOSDReadLatencyHigh, Query: `(rate(ceph_osd_op_r_latency_sum[5m]) / (rate(ceph_osd_op_r_latency_count[5m]) > 0)) > 0.1`, Optional: true},
 		},
 	})
 	var promPGDegraded, promOSDDegraded, promMDSDegraded bool
@@ -378,7 +379,7 @@ func (c *distCSILockGuardCheck) collectCephPGAutoscalerOscillation(
 	}
 	active := make(map[string]bool)
 	for _, s := range res.Samples {
-		if s.Value <= 0 {
+		if s.Value < distCSICephPGAutoOscillationMinChanges {
 			continue
 		}
 		ns := cmp.Or(s.Namespace(), defaultNS, "rook-ceph")
@@ -391,7 +392,7 @@ func (c *distCSILockGuardCheck) collectCephPGAutoscalerOscillation(
 		c.cephPGAutoStreak[k]++
 		if c.cephPGAutoStreak[k] >= distCSICephPGAutoOscillationSweeps {
 			addCephFinding(findings, ns, cluster, distCSICephReasonPGAutoscalerThrash,
-				fmt.Sprintf("CephCluster %s/%s PG autoscaler oscillating across %d consecutive sweeps (abs(delta(ceph_pool_pg_num[1h]))=%.0f)",
+				fmt.Sprintf("CephCluster %s/%s PG autoscaler oscillating across %d consecutive sweeps (changes(ceph_pool_pg_num[1h])=%.0f)",
 					ns, cluster, c.cephPGAutoStreak[k], s.Value))
 		}
 	}

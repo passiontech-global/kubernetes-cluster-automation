@@ -116,17 +116,18 @@ type gpuFleetStragglerGuardCheck struct {
 	dcgmExporterHealEnabled bool
 	vramZombieTaintEnabled  bool
 
-	zombieFirstSeen    state.FirstSeenLedger
-	prevFBUsed         map[string]string
-	zombieEmitted      state.GaugeLedger[string]
-	shmCadence         probefw.HeavyCadence
-	shmEmitted         state.GaugeLedger[string]
-	dcgmStaleFirstSeen state.FirstSeenLedger
-	dcgmStaleEmitted   state.GaugeLedger[string]
-	xidEvictCooldown   state.CooldownSet
-	xidPodCooldown     state.CooldownSet
-	xidCordonCooldown  state.CooldownSet
-	xidRMACooldown     state.CooldownSet
+	zombieFirstSeen     state.FirstSeenLedger
+	prevFBUsed          map[string]string
+	zombieEmitted       state.GaugeLedger[string]
+	shmCadence          probefw.HeavyCadence
+	shmEmitted          state.GaugeLedger[string]
+	dcgmStaleFirstSeen  state.FirstSeenLedger
+	dcgmStaleEmitted    state.GaugeLedger[string]
+	vramZombieFirstSeen state.FirstSeenLedger
+	xidEvictCooldown    state.CooldownSet
+	xidPodCooldown      state.CooldownSet
+	xidCordonCooldown   state.CooldownSet
+	xidRMACooldown      state.CooldownSet
 }
 
 // NewGPUFleetStragglerGuardCheck constructs the gpu-fleet-straggler-guard check,
@@ -210,6 +211,7 @@ func (c *gpuFleetStragglerGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 
 	var gpuPods []*corev1.Pod
 	gpuPodsByNode := map[string][]*corev1.Pod{}
+	activeGPUUsersByNode := map[string]bool{}
 	podByIP := map[string]*corev1.Pod{}
 	for i := range pods {
 		p := &pods[i]
@@ -222,6 +224,9 @@ func (c *gpuFleetStragglerGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 				gpuPodsByNode[p.Spec.NodeName] = append(gpuPodsByNode[p.Spec.NodeName], p)
 			}
 		}
+		if gpuPodIsActiveNonSystemVRAMUser(p) {
+			activeGPUUsersByNode[p.Spec.NodeName] = true
+		}
 	}
 
 	hasGPUFleet := hasGPUNodes || len(gpuPods) > 0
@@ -229,6 +234,7 @@ func (c *gpuFleetStragglerGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 		// Clean no-op on clusters without GPU nodes or GPU pods (0 PromQL queries).
 		c.zombieFirstSeen.Prune(func(string) bool { return false })
 		c.dcgmStaleFirstSeen.Prune(func(string) bool { return false })
+		c.vramZombieFirstSeen.Prune(func(string) bool { return false })
 		c.prevFBUsed = nil
 		zombieRep.Close(&c.zombieEmitted, gpuZombieWorkloadGauge.DeleteLabelValues)
 		shmRep.Close(&c.shmEmitted, gpuPodShmDefault64MiGauge.DeleteLabelValues)
@@ -357,7 +363,8 @@ func (c *gpuFleetStragglerGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 		}
 	}
 
-	// 2b) Idle VRAM zombie leak detection (>512 MiB used with 0 non-system GPU pods).
+	// 2b) Idle VRAM zombie leak detection (>512 MiB used with 0 active non-system GPU users, sustained >=10m).
+	var liveVRAMZombie map[string]bool
 	if fbErr != nil {
 		if hasGPUFleet && promConfigured {
 			dcgmStragglerQueryFailed = true
@@ -366,7 +373,7 @@ func (c *gpuFleetStragglerGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 			})
 		}
 	} else {
-		evaluateIdleVRAMZombieLeaks(nodeByName, nodeByIP, podByIP, gpuPodsByNode, fbSamples, fbErr, addStraggler)
+		liveVRAMZombie = c.evaluateIdleVRAMZombieLeaks(log, now, nodeByName, nodeByIP, podByIP, activeGPUUsersByNode, fbSamples, fbErr, addStraggler)
 	}
 
 	// Emit straggler gauges & Warning Events deterministically.
@@ -393,7 +400,7 @@ func (c *gpuFleetStragglerGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 
 	// Reconcile soft taint PreferNoSchedule and auto-untaint on clean recovery.
 	if c.taintEnabled || c.vramZombieTaintEnabled {
-		reconcileStragglerTaints(ctx, d, log, now, nodes, nodeByName, stragglerReasons, liveThrottle, dcgmStragglerQueryFailed, c.taintEnabled, c.vramZombieTaintEnabled)
+		reconcileStragglerTaints(ctx, d, log, now, nodes, nodeByName, stragglerReasons, liveThrottle, liveVRAMZombie, dcgmStragglerQueryFailed, c.taintEnabled, c.vramZombieTaintEnabled)
 	}
 
 	// 3) Zombie Allocated GPU workload detection & strictly opt-in eviction.

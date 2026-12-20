@@ -298,7 +298,9 @@ type FreezeCheck struct {
 	apiserverHeapRatioSeen bool
 	apiserverGCRatio       float64
 	apiserverGCRatioSeen   bool
-	apiserverPrevGCSum     float64
+	apiserverPrevGCCPU     float64
+	apiserverPrevTotalCPU  float64
+	apiserverPrevCPUSet    bool
 	apiserverPrevGCAt      time.Time
 	apiserverHeapGCStreak  int
 	apiserverCompactedHits float64

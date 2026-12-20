@@ -240,6 +240,25 @@ func (c *RedfishClient) ensureAuth(ctx context.Context) (*tls.ConnectionState, i
 	return c.loginLocked(ctx)
 }
 
+// sessionLimitError marks an HTTP error response indicating BMC session-table
+// exhaustion without leaking raw response bodies into error strings.
+type sessionLimitError struct {
+	err error
+}
+
+func (e *sessionLimitError) Error() string { return e.err.Error() }
+func (e *sessionLimitError) Unwrap() error { return e.err }
+
+// isRedfishSessionFull reports whether a Redfish HTTP response indicates BMC
+// session-table exhaustion: HTTP 429/503, or HTTP 400 with SessionLimitExceeded
+// in the response body (used by Dell iDRAC and Supermicro BMCs).
+func isRedfishSessionFull(status int, body []byte) bool {
+	if status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
+		return true
+	}
+	return status == http.StatusBadRequest && bytes.Contains(body, []byte("SessionLimitExceeded"))
+}
+
 func (c *RedfishClient) loginLocked(ctx context.Context) (*tls.ConnectionState, int, error) {
 	payload, err := json.Marshal(map[string]string{
 		"UserName": c.username,
@@ -270,7 +289,11 @@ func (c *RedfishClient) loginLocked(ctx context.Context) (*tls.ConnectionState, 
 			c.mu.Unlock()
 			return res.TLS, res.StatusCode, nil
 		}
-		return res.TLS, res.StatusCode, fmt.Errorf("redfish session login: %w", err)
+		err = fmt.Errorf("redfish session login: %w", err)
+		if isRedfishSessionFull(res.StatusCode, res.Body) {
+			err = &sessionLimitError{err: err}
+		}
+		return res.TLS, res.StatusCode, err
 	}
 
 	tok := strings.TrimSpace(res.Header.Get("X-Auth-Token"))
@@ -361,6 +384,9 @@ func (c *RedfishClient) doGet(ctx context.Context, path string) (map[string]any,
 		}
 		res, derr := doHTTPWithRetry(c.client, req, DefaultMaxBodyBytes, false, MaxRetryAttempts)
 		if derr != nil {
+			if isRedfishSessionFull(res.StatusCode, res.Body) {
+				derr = &sessionLimitError{err: derr}
+			}
 			return nil, res.TLS, res.StatusCode, usedTok, derr
 		}
 		obj, jerr := DecodeJSONObject(res.Body)
@@ -583,10 +609,10 @@ func (c *RedfishClient) GetPowerStatus(ctx context.Context, plug string) (PowerS
 }
 
 // ProbeReadiness probes BMC authentication, session-table saturation (HTTP
-// 429/503), peer TLS leaf certificate NotAfter, Systems collection count, and
-// target ComputerSystem PowerState. Even when an error is returned, partial
-// readiness findings (such as CertNotAfter and SessionFull) are populated when
-// observed.
+// 429/503, or HTTP 400 with SessionLimitExceeded), peer TLS leaf certificate
+// NotAfter, Systems collection count, and target ComputerSystem PowerState. Even
+// when an error is returned, partial readiness findings (such as CertNotAfter
+// and SessionFull) are populated when observed.
 func (c *RedfishClient) ProbeReadiness(ctx context.Context) (RedfishReadiness, error) {
 	out := RedfishReadiness{PowerState: PowerUnknown}
 	recordTLS := func(st *tls.ConnectionState) {
@@ -594,8 +620,11 @@ func (c *RedfishClient) ProbeReadiness(ctx context.Context) (RedfishReadiness, e
 			out.CertNotAfter = st.PeerCertificates[0].NotAfter
 		}
 	}
-	checkSessionFull := func(status int) {
-		if status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
+	checkSessionFull := func(status int, err error) {
+		var sle *sessionLimitError
+		if status == http.StatusTooManyRequests ||
+			status == http.StatusServiceUnavailable ||
+			errors.As(err, &sle) {
 			out.SessionFull = true
 		}
 	}
@@ -603,14 +632,14 @@ func (c *RedfishClient) ProbeReadiness(ctx context.Context) (RedfishReadiness, e
 	tlsState, status, err := c.ensureAuth(ctx)
 	recordTLS(tlsState)
 	if err != nil {
-		checkSessionFull(status)
+		checkSessionFull(status, err)
 		return out, err
 	}
 
 	ids, tlsState, status, err := c.listSystemIDs(ctx)
 	recordTLS(tlsState)
 	if err != nil {
-		checkSessionFull(status)
+		checkSessionFull(status, err)
 		return out, err
 	}
 	out.SystemsCount = len(ids)
@@ -630,7 +659,7 @@ func (c *RedfishClient) ProbeReadiness(ctx context.Context) (RedfishReadiness, e
 	obj, tlsState, status, err := c.getSystemRaw(ctx, targetID)
 	recordTLS(tlsState)
 	if err != nil {
-		checkSessionFull(status)
+		checkSessionFull(status, err)
 		return out, err
 	}
 	out.PowerState = redfishPowerState(obj["PowerState"])

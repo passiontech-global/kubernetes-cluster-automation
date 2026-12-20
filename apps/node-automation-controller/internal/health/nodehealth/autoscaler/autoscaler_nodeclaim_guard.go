@@ -104,6 +104,7 @@ type nodeClaimGuardCheck struct {
 	emittedCloudThrottle state.GaugeLedger[string]
 	budgetCadence        probefw.HeavyCadence
 	lastBudgetFindings   []nodeClaimBudgetFinding
+	escalateCooldown     state.CooldownSet
 }
 
 // NewAutoscalerNodeClaimGuard constructs the autoscaler-nodeclaim-guard check,

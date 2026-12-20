@@ -72,6 +72,42 @@ func hasExplicitIntBase(s string) bool {
 	}
 }
 
+// stripYAMLDecimalUnderscores removes valid '_' digit separators from an
+// optionally signed decimal integer string (no leading, trailing, or
+// consecutive underscores). Returns (s, true) when s contains no underscores.
+func stripYAMLDecimalUnderscores(s string) (string, bool) {
+	if !strings.ContainsRune(s, '_') {
+		return s, true
+	}
+	start := 0
+	if len(s) > 0 && (s[0] == '+' || s[0] == '-') {
+		start = 1
+	}
+	if start >= len(s) {
+		return "", false
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	b.WriteString(s[:start])
+	prevDigit := false
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			b.WriteByte(c)
+			prevDigit = true
+		case c == '_':
+			if !prevDigit || i+1 == len(s) {
+				return "", false
+			}
+			prevDigit = false
+		default:
+			return "", false
+		}
+	}
+	return b.String(), true
+}
+
 // isDecimalInt reports whether s is an optionally-signed run of
 // ASCII digits — used to re-classify yaml.v3's !!float-tagged
 // leading-zero decimals ("08", "09") as the ints they are.
@@ -195,15 +231,21 @@ func yamlNodeAt(n *yaml3.Node, depth int, steps *int) (any, error) {
 			}
 			// YAML 1.2 Core Schema: only explicit 0x/0o/0b prefixes use
 			// non-decimal bases; leading-zero digits like "08"/"09"/"010"
-			// parse as decimal (matching parser_expr.go).
-			if i, err := strconv.ParseInt(n.Value, 10, 64); err == nil {
+			// parse as decimal (matching parser_expr.go). Strip valid
+			// digit-separating underscores (e.g. "1_000" -> "1000") since
+			// strconv.ParseInt(..., 10, 64) rejects '_'.
+			dec, ok := stripYAMLDecimalUnderscores(n.Value)
+			if !ok {
+				return n.Value, nil
+			}
+			if i, err := strconv.ParseInt(dec, 10, 64); err == nil {
 				return i, nil
 			}
 			// (MaxInt64, MaxUint64] stays an exact uint64 — the
 			// engine's asUint64/numMag machinery carries it; the
 			// sign-less ParseUint rejects negatives, which keep
 			// the string fallback below.
-			if u, err := strconv.ParseUint(n.Value, 10, 64); err == nil {
+			if u, err := strconv.ParseUint(dec, 10, 64); err == nil {
 				return u, nil
 			}
 			return n.Value, nil

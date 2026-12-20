@@ -62,6 +62,8 @@ type ciliumBPFMapPressureCheck struct {
 	ctStreaks           state.StreakLedger
 	ctHeals             state.CooldownSet
 	ctGCEmitted         state.GaugeLedger[string]
+	ctGCStallStreaks    state.StreakLedger
+	ctGCCleanStreaks    state.StreakLedger
 	ctGCTaintHeals      state.CooldownSet
 	sockLBCadence       probefw.HeavyCadence
 	sockLBEventCooldown state.CooldownSet

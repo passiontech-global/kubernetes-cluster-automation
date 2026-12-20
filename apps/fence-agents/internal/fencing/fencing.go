@@ -736,8 +736,10 @@ func runWithHooks(
 							break
 						}
 						if confirmInterval > 0 {
-							retryWait := min(confirmInterval, rem)
-							if serr := sleepFn(ctx, retryWait); serr != nil {
+							if rem <= confirmInterval {
+								break
+							}
+							if serr := sleepFn(ctx, confirmInterval); serr != nil {
 								return fmt.Errorf("off confirmation retry sleep %d/%d cancelled: %w", read, opts.OffConfirmCount, serr)
 							}
 						}

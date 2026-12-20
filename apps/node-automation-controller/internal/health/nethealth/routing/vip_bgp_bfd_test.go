@@ -188,7 +188,30 @@ func TestVIPBGPSpeakerGuardBFDOnlyDownMultiNodeVetoAndAbsentMetrics(t *testing.T
 		t.Fatalf(">=2 nodes BFD down must veto speaker eviction, got evicted=%v", *evicted1)
 	}
 
-	// 2. Absent BFD metrics -> graceful clean Pass!
+	// 2. Plain single-node bfd_session_down (BGP NOT up) must NOT evict speaker even when BFD heal is enabled!
+	vipBGPSpeakerDegradedGauge.Reset()
+	srvPlainBFD, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if strings.Contains(query, "metallb_bfd_session_up") {
+			return []probetest.PromTestSample{
+				{Labels: map[string]string{"node": "w1", "peer": "10.0.0.1"}, Value: 0},
+			}
+		}
+		return nil
+	})
+	csPlain, evictedPlain := makeMetalLBTestCluster()
+	dPlain := probetest.NewDeps(csPlain, probetest.OpDyn())
+	dPlain.Cfg.HTTPContent.URL = srvPlainBFD.URL + "/-/healthy"
+	dPlain.Policy = pol1
+	chkPlain := NewVIPBGPSpeakerGuardCheck(dPlain)
+	for i := range 3 {
+		probetest.FreezeNow(dPlain, base.Add(time.Duration(i)*2*time.Minute))
+		_ = probetest.Drive(t, context.Background(), dPlain, chkPlain)
+	}
+	if len(*evictedPlain) != 0 {
+		t.Fatalf("plain bfd_session_down (without BGP-up asymmetry) must NOT evict speaker, got evicted=%v", *evictedPlain)
+	}
+
+	// 3. Absent BFD metrics -> graceful clean Pass!
 	vipBGPSpeakerDegradedGauge.Reset()
 	srvEmpty, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample { return nil })
 	cs2, _ := makeMetalLBTestCluster()

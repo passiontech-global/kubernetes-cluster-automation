@@ -46,7 +46,7 @@ const (
 	distCSILonghornReasonIMMemHigh   = "instance_manager_memory_high"
 	distCSILonghornReasonRebuildSat  = "replica_rebuild_saturation"
 	distCSILonghornReasonEngineSkew  = "engine_image_skew"
-	distCSILonghornInstanceMemPromQL = `max by (namespace, pod) (container_memory_working_set_bytes{namespace="longhorn-system",pod=~"instance-manager-.*",container!="POD",container!=""} / clamp_min(kube_pod_container_resource_limits{namespace="longhorn-system",pod=~"instance-manager-.*",resource="memory"}, 1)) >= 0.80`
+	distCSILonghornInstanceMemPromQL = `max by (namespace, pod) (max by (namespace, pod, container) (container_memory_working_set_bytes{namespace="longhorn-system",pod=~"instance-manager-.*",container!="POD",container!=""}) / (max by (namespace, pod, container) (kube_pod_container_resource_limits{namespace="longhorn-system",pod=~"instance-manager-.*",resource="memory"}) > 0)) >= 0.80`
 )
 
 var distCSIGVRLonghornEngine = schema.GroupVersionResource{

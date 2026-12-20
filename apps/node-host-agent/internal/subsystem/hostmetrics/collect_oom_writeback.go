@@ -16,7 +16,9 @@ import (
 )
 
 const (
-	writebackPostureMinMemBytes = uint64(32) << 30 // 32 GiB
+	// 30 GiB cutoff matches real 32 GiB servers (~30.5-31.4 GiB usable MemTotal
+	// after BIOS/crashkernel reservations).
+	writebackPostureMinMemBytes = uint64(30) << 30
 	writebackPostureDirtyRatio  = uint64(15)
 )
 

@@ -18,6 +18,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -215,5 +216,61 @@ func TestGatewayBackendTLSPolicyL4RoutesAndNonIstioEnvoyXDS(t *testing.T) {
 		"namespace": "istio-system", "pod": "istio-ingressgateway-0",
 	}); ok {
 		t.Fatal("Istio proxy must be excluded from non-Istio Envoy xDS disconnect gauge")
+	}
+}
+
+func TestGatewayRouteHealthEnvoyXDSWorksWithoutHTTPContentURL(t *testing.T) {
+	gatewayEnvoyXDSDisconnectedGauge.Reset()
+	t.Cleanup(gatewayEnvoyXDSDisconnectedGauge.Reset)
+
+	base := time.Date(2026, 12, 10, 14, 0, 0, 0, time.UTC)
+	envoyPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "envoy-gateway-system",
+			Name:      "envoy-standalone-0",
+			Labels:    map[string]string{"gateway.envoyproxy.io/owning-gateway-name": "edge"},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	srv, _ := probetest.PromTestServer(t, func(q string) []probetest.PromTestSample {
+		if strings.Contains(q, "envoy_control_plane_connected_state") {
+			return []probetest.PromTestSample{{
+				Labels: map[string]string{"namespace": "envoy-gateway-system", "pod": "envoy-standalone-0"},
+				Value:  0,
+			}}
+		}
+		return nil
+	})
+	t.Setenv("HEALTH_PROMETHEUS_QUERY_URL", srv.URL+"/api/v1/query")
+
+	scheme := runtime.NewScheme()
+	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+		k8smeta.GVRGatewayClass:             "GatewayClassList",
+		k8smeta.GVRGateway:                  "GatewayList",
+		k8smeta.GVRHTTPRoute:                "HTTPRouteList",
+		k8smeta.GVRGRPCRoute:                "GRPCRouteList",
+		k8smeta.GVRTLSRouteV1:               "TLSRouteList",
+		gvrBackendTLSPolicyV1:               "BackendTLSPolicyList",
+		gvrTCPRouteV1Alpha2:                 "TCPRouteList",
+		gvrUDPRouteV1Alpha2:                 "UDPRouteList",
+		k8smeta.GVRCustomResourceDefinition: "CustomResourceDefinitionList",
+	})
+	cs := fake.NewSimpleClientset(envoyPod)
+	p := probefw.NewDeps("cluster-health-probes", cs, dyn, nil, probefw.Config{
+		Timeouts: probefw.TimeoutsConfig{Check: 5 * time.Second, PerCheck: time.Minute},
+		// HTTPContent.URL intentionally empty — must still query Prometheus via HEALTH_PROMETHEUS_QUERY_URL!
+	})
+	p.HTTPClient = srv.Client()
+	p.Prom.HTTP = srv.Client()
+	probetest.FreezeNow(p, base)
+
+	res := probetest.Drive(t, t.Context(), p, NewGatewayRouteHealthCheck(p))
+	if res.Pass {
+		t.Fatalf("expected FAIL when non-Istio Envoy xDS disconnected with HEALTH_PROMETHEUS_QUERY_URL set, got pass")
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_gateway_envoy_xds_disconnected", map[string]string{
+		"namespace": "envoy-gateway-system", "pod": "envoy-standalone-0",
+	}); !ok || v != 1 {
+		t.Fatalf("expected envoy xDS disconnect gauge=1 without HTTPContent.URL, got (%v, %v)", v, ok)
 	}
 }

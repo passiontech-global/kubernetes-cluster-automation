@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -164,6 +166,7 @@ func (c *GPUGuardCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 	if c.d.Cfg.Wave2.GPUGuardMode == envx.ModeOff {
+		c.d.Series.GPUIdleOrphanHolders = 0
 		c.d.CycleResult(wdeps.CheckGPUGuard, "ok")
 		return
 	}
@@ -182,6 +185,7 @@ func (c *GPUGuardCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	if liveOK && live == 0 && len(pods) == 0 {
 		// Zero-GPU node with no plugin pod — the CPU-only dormancy
 		// the MODE=auto contract promises; no API call needed.
+		c.d.Series.GPUIdleOrphanHolders = 0
 		c.desyncSince = time.Time{}
 		c.d.CycleResult(wdeps.CheckGPUGuard, "ok")
 		return
@@ -224,6 +228,7 @@ func (c *GPUGuardCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckGPUGuard, "ok")
 		return
 	}
+	c.d.Series.GPUIdleOrphanHolders = 0
 	if c.desyncSince.IsZero() {
 		c.desyncSince = c.d.Cfg.Seams.Host.Clock.Now()
 	}
@@ -322,7 +327,7 @@ var gpuIdleSystemComms = map[string]bool{
 	"dcgm-exporter":   true,
 	"nv-hostengine":   true,
 	"nvidia-persiste": true,
-	"nvidia-fabricma": true,
+	"nv-fabricmanage": true,
 	"systemd":         true,
 	"containerd":      true,
 	"kubelet":         true,
@@ -330,9 +335,12 @@ var gpuIdleSystemComms = map[string]bool{
 }
 
 func podRequestsGPU(p *corev1.Pod) bool {
-	if p == nil || p.DeletionTimestamp != nil {
+	if p == nil {
 		return false
 	}
+	// Count gracefully terminating pods (DeletionTimestamp != nil) while still
+	// non-terminal so checkpoint flushes and container shutdown never false-fire
+	// orphan GPU holder alerts.
 	if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
 		return false
 	}
@@ -397,7 +405,7 @@ func (c *GPUGuardCheck) observeIdleGPUDeviceHolders(e *wdeps.CycleEnv, live int)
 		return
 	}
 	const maxPIDsScan = 4096
-	const maxFDsPerPID = 256
+	const maxFDsPerPID = 4096
 	var holders []string
 	scanned := 0
 	for _, ent := range ents {
@@ -422,11 +430,20 @@ func (c *GPUGuardCheck) observeIdleGPUDeviceHolders(e *wdeps.CycleEnv, live int)
 		if ferr != nil {
 			continue
 		}
-		for i, fd := range fds {
-			if i >= maxFDsPerPID {
-				break
+		// Sort FDs numerically ascending so low FDs ("3".."9") are never
+		// pushed past maxFDsPerPID by lexicographic ReadDir ordering ("100".."299").
+		fdNums := make([]int, 0, len(fds))
+		for _, fd := range fds {
+			if n, err := strconv.Atoi(fd.Name()); err == nil && n >= 0 {
+				fdNums = append(fdNums, n)
 			}
-			target, rerr := os.Readlink(filepath.Join(fdDir, fd.Name()))
+		}
+		slices.Sort(fdNums)
+		if len(fdNums) > maxFDsPerPID {
+			fdNums = fdNums[:maxFDsPerPID]
+		}
+		for _, fdNum := range fdNums {
+			target, rerr := os.Readlink(filepath.Join(fdDir, strconv.Itoa(fdNum)))
 			if rerr == nil && isNvidiaGPUDevicePath(target) {
 				holders = append(holders, fmt.Sprintf("pid=%s(%s:%s)", name, comm, filepath.Base(target)))
 				break

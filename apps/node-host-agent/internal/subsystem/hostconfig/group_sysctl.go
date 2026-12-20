@@ -203,9 +203,10 @@ func (c *cyc) t16Pairs() [][2]string {
 	}
 	// Wave 19 (#6): cap Linux page-cache writeback backlog on >=32 GiB hosts
 	// (default vm.dirty_ratio=20% lets 12+ GiB queue up before a sudden sync
-	// stall freezes kubelet/etcd). Gated on host MemTotal >= 32 GiB and
-	// /proc/sys/vm/dirty_bytes existence.
-	const writebackMinMemBytes = uint64(32) << 30
+	// stall freezes kubelet/etcd). Uses a 30 GiB MemTotal cutoff because real
+	// 32 GiB servers report ~30.5-31.4 GiB usable MemTotal after BIOS/crashkernel
+	// reservations. Gated on /proc/sys/vm/dirty_bytes existence.
+	const writebackMinMemBytes = uint64(30) << 30
 	if c.hostMemTotalBytes() >= writebackMinMemBytes && c.hostSysctlNodeExists("/proc/sys/vm/dirty_bytes") {
 		p = append(p,
 			[2]string{"vm.dirty_background_bytes", "134217728"},

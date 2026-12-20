@@ -53,20 +53,22 @@ const (
 	ciliumCTGCWarnSeconds   = 5.0
 	ciliumCTGCCritSeconds   = 15.0
 
-	ciliumCTGCStallTaintKey    = "passiontech.dev/cilium-ct-gc-stall"
-	ciliumCTGCStallTaintVal    = "true"
-	ciliumCTGCMinReadyWorkers  = 3
-	ciliumCTGCMaxFleetPct      = 20
-	ciliumCTGCTaintCooldown    = 30 * time.Minute
-	ciliumCTGCEventReason      = "CiliumCTGCStallDetected"
-	ciliumCNITimeoutMaxAge     = 15 * time.Minute
-	ciliumSockLBCfgNS          = "kube-system"
-	ciliumSockLBCfgName        = "cilium-config"
-	ciliumSockLBEventReason    = "CiliumSockLBPinningRisk"
-	ciliumSockLBEventCooldown  = 6 * time.Hour
-	ciliumCTGCWarnSeverity     = "warn"
-	ciliumCTGCCritSeverity     = "crit"
-	ciliumCTGCStallModuleLabel = CheckNameCiliumBPFMapPressure
+	ciliumCTGCStallTaintKey      = "passiontech.dev/cilium-ct-gc-stall"
+	ciliumCTGCStallTaintVal      = "true"
+	ciliumCTGCMinReadyWorkers    = 3
+	ciliumCTGCMaxFleetPct        = 20
+	ciliumCTGCTaintOnsetSweeps   = 2
+	ciliumCTGCUntaintCleanSweeps = 2
+	ciliumCTGCTaintCooldown      = 30 * time.Minute
+	ciliumCTGCEventReason        = "CiliumCTGCStallDetected"
+	ciliumCNITimeoutMaxAge       = 15 * time.Minute
+	ciliumSockLBCfgNS            = "kube-system"
+	ciliumSockLBCfgName          = "cilium-config"
+	ciliumSockLBEventReason      = "CiliumSockLBPinningRisk"
+	ciliumSockLBEventCooldown    = 6 * time.Hour
+	ciliumCTGCWarnSeverity       = "warn"
+	ciliumCTGCCritSeverity       = "crit"
+	ciliumCTGCStallModuleLabel   = CheckNameCiliumBPFMapPressure
 )
 
 var (
@@ -247,7 +249,7 @@ func countRecentCNISandboxTimeoutsByNode(ctx context.Context, sc *probefw.SweepC
 		}
 		msgLow := strings.ToLower(ev.Message)
 		if !strings.Contains(msgLow, "timeout") && !strings.Contains(msgLow, "timed out") &&
-			!strings.Contains(msgLow, "deadline exceeded") && !strings.Contains(msgLow, "cilium") {
+			!strings.Contains(msgLow, "deadline exceeded") {
 			continue
 		}
 		node := strings.TrimSpace(ev.Source.Host)
@@ -291,8 +293,21 @@ func (c *ciliumBPFMapPressureCheck) reconcileCiliumCTGCTaints(
 		return
 	}
 
+	// Update onset hysteresis streaks (>=2 consecutive taint-eligible sweeps).
+	for node, st := range stallsByNode {
+		if st != nil && st.taintEligible {
+			c.ctGCStallStreaks.Hit(node)
+		}
+	}
+	c.ctGCStallStreaks.Prune(func(node string) bool {
+		st := stallsByNode[node]
+		return st != nil && st.taintEligible
+	})
+
 	readyWorkers := 0
-	stalledWorkers := 0
+	affectedWorkers := 0
+	taintEligibleWorkers := 0
+	taintedClean := map[string]bool{}
 	nodeByName := make(map[string]*corev1.Node, len(nodes))
 	for i := range nodes {
 		n := &nodes[i]
@@ -300,37 +315,51 @@ func (c *ciliumBPFMapPressureCheck) reconcileCiliumCTGCTaints(
 		if n.DeletionTimestamp != nil || kube.IsControlPlane(n) {
 			continue
 		}
+		hasTaint := kube.HasTaint(n.Spec.Taints, ciliumCTGCStallTaintKey)
+		st := stallsByNode[n.Name]
+		if hasTaint && st == nil {
+			taintedClean[n.Name] = true
+			c.ctGCCleanStreaks.Hit(n.Name)
+		}
 		if kube.NodeReady(n) {
 			readyWorkers++
-			if st := stallsByNode[n.Name]; st != nil && st.taintEligible {
-				stalledWorkers++
+			eligible := st != nil && st.taintEligible
+			if eligible {
+				taintEligibleWorkers++
+			}
+			// Count BOTH already-tainted nodes and newly taint-eligible nodes
+			// against the <=20% fleet cap so a tainted worker dipping into the
+			// 5s..15s warn band cannot free a fleet-cap slot.
+			if hasTaint || eligible {
+				affectedWorkers++
 			}
 		}
 	}
+	c.ctGCCleanStreaks.Prune(func(node string) bool { return taintedClean[node] })
 
 	nodesDirty := false
-	if stalledWorkers > 0 {
+	if taintEligibleWorkers > 0 {
 		switch {
 		case readyWorkers < ciliumCTGCMinReadyWorkers:
 			sc.Log.Info("skip cilium CT GC soft taint: ready worker fleet below minimum",
 				"readyWorkers", readyWorkers, "min", ciliumCTGCMinReadyWorkers)
-		case stalledWorkers*100 > readyWorkers*ciliumCTGCMaxFleetPct:
-			sc.Log.Info("VETO: cilium CT GC soft taint aborted — >20% of ready worker fleet stalling",
-				"stalledWorkers", stalledWorkers, "readyWorkers", readyWorkers)
+		case affectedWorkers*100 > readyWorkers*ciliumCTGCMaxFleetPct:
+			sc.Log.Info("VETO: cilium CT GC soft taint aborted — >20% of ready worker fleet stalling or tainted",
+				"affectedWorkers", affectedWorkers, "readyWorkers", readyWorkers)
 			pol.Escalate(ctx, heal.EscalationEvent{
 				SourceModule:      ciliumCTGCStallModuleLabel,
 				Severity:          "critical",
 				GuardrailReason:   "cilium_ct_gc_fleet_cap_exceeded",
 				TargetKind:        "Cluster",
 				TargetName:        "cilium-ct-gc",
-				EvidenceSummary:   fmt.Sprintf("%d/%d ready workers stalling on Cilium CT GC (>%d%% cap)", stalledWorkers, readyWorkers, ciliumCTGCMaxFleetPct),
+				EvidenceSummary:   fmt.Sprintf("%d/%d ready workers stalling/tainted on Cilium CT GC (>%d%% cap)", affectedWorkers, readyWorkers, ciliumCTGCMaxFleetPct),
 				ManualRunbookHint: "Cluster-wide Cilium conntrack GC stall detected; tune Cilium conntrack-gc-interval / map sizing rather than tainting fleet.",
 			})
 		default:
 			c.ctGCTaintHeals.PruneExpired(sc.Now, ciliumCTGCTaintCooldown)
-			cands := make([]*ciliumCTGCNodeStall, 0, stalledWorkers)
+			cands := make([]*ciliumCTGCNodeStall, 0, taintEligibleWorkers)
 			for _, st := range stallsByNode {
-				if st.taintEligible {
+				if st.taintEligible && c.ctGCStallStreaks.Count(st.node) >= ciliumCTGCTaintOnsetSweeps {
 					cands = append(cands, st)
 				}
 			}
@@ -402,7 +431,7 @@ func (c *ciliumBPFMapPressureCheck) reconcileCiliumCTGCTaints(
 		}
 	}
 
-	// Auto-untaint nodes whose CT GC p99 has recovered cleanly.
+	// Auto-untaint nodes whose CT GC p99 has recovered cleanly for >=2 consecutive sweeps.
 	for i := range nodes {
 		n := &nodes[i]
 		if n.DeletionTimestamp != nil || kube.IsControlPlane(n) {
@@ -414,6 +443,9 @@ func (c *ciliumBPFMapPressureCheck) reconcileCiliumCTGCTaints(
 		targetKey := "ct-gc/" + n.Name
 		if !kube.HasTaint(n.Spec.Taints, ciliumCTGCStallTaintKey) {
 			sc.Deps.RecordTargetHealthy(ctx, CheckNameCiliumBPFMapPressure, targetKey)
+			continue
+		}
+		if c.ctGCCleanStreaks.Count(n.Name) < ciliumCTGCUntaintCleanSweeps {
 			continue
 		}
 		proceed, unverifiable := sc.Deps.HealAllowed(ctx, sc.Log, heal.GateOpts{
@@ -447,6 +479,7 @@ func (c *ciliumBPFMapPressureCheck) reconcileCiliumCTGCTaints(
 			continue
 		}
 		nodesDirty = true
+		c.ctGCCleanStreaks.Reset(n.Name)
 		sc.Deps.RecordTargetHealthy(ctx, CheckNameCiliumBPFMapPressure, targetKey)
 		sc.Log.Info("UNTAINT: node recovered from Cilium CT GC stall — removed PreferNoSchedule taint", "node", n.Name)
 	}

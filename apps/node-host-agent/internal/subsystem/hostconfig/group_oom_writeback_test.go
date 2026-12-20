@@ -52,13 +52,50 @@ func TestT16WritebackBytesMemThreshold(t *testing.T) {
 		}
 	})
 
-	t.Run("host < 32GiB skips dirty_bytes tuning", func(t *testing.T) {
+	t.Run("real 32GiB host with ~31GiB usable MemTotal matches 30GiB cutoff", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "proc", "sys", "vm"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// 31 GiB (32505856 kB): realistic 32 GiB server after BIOS/crashkernel reservations.
+		if err := os.WriteFile(filepath.Join(root, "proc", "meminfo"),
+			[]byte("MemTotal:       32505856 kB\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "proc", "sys", "vm", "dirty_bytes"),
+			[]byte("0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r, err := New(Config{
+			NodeName:           "node-32g",
+			HostRoot:           root,
+			VarsDir:            t.TempDir(),
+			NebulaCertsDir:     t.TempDir(),
+			WatchdogScriptsDir: t.TempDir(),
+			Runner:             newScripted(nil, nil),
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := &cyc{ctx: context.Background(), r: r}
+		hasBytes := false
+		for _, kv := range c.t16Pairs() {
+			if kv[0] == "vm.dirty_bytes" && kv[1] == "536870912" {
+				hasBytes = true
+			}
+		}
+		if !hasBytes {
+			t.Fatal("expected vm.dirty_bytes on 32GiB-class host reporting 31GiB usable MemTotal")
+		}
+	})
+
+	t.Run("host < 30GiB skips dirty_bytes tuning", func(t *testing.T) {
 		root := t.TempDir()
 		if err := os.MkdirAll(filepath.Join(root, "proc", "sys", "vm"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(root, "proc", "meminfo"),
-			[]byte("MemTotal:       16777216 kB\n"), 0o644); err != nil {
+			[]byte("MemTotal:       29360128 kB\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(root, "proc", "sys", "vm", "dirty_bytes"),
@@ -79,7 +116,7 @@ func TestT16WritebackBytesMemThreshold(t *testing.T) {
 		c := &cyc{ctx: context.Background(), r: r}
 		for _, kv := range c.t16Pairs() {
 			if kv[0] == "vm.dirty_bytes" || kv[0] == "vm.dirty_background_bytes" {
-				t.Fatalf("16GiB host must not emit %s", kv[0])
+				t.Fatalf("28GiB host must not emit %s", kv[0])
 			}
 		}
 	})

@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -78,13 +79,13 @@ func TestMeshRetryStormGuardPromQLAllMeshSchemasAndEscalate(t *testing.T) {
 			return []probetest.PromTestSample{
 				{Labels: map[string]string{"namespace": "checkout", "parent_name": "cart-svc", "route_name": "v2-route"}, Value: 30},
 			}
-		case strings.Contains(query, `retry="true"`):
+		case strings.Contains(query, "route_actual_response_total"):
 			return []probetest.PromTestSample{
-				{Labels: map[string]string{"namespace": "legacy", "dst_service": "orders", "rt_route": "POST /orders"}, Value: 12},
+				{Labels: map[string]string{"namespace": "legacy", "dst": "orders", "rt_route": "POST /orders"}, Value: 12},
 			}
-		case strings.Contains(query, `direction="outbound",rt_route!=""`):
+		case strings.Contains(query, "route_response_total"):
 			return []probetest.PromTestSample{
-				{Labels: map[string]string{"namespace": "legacy", "dst_service": "orders", "rt_route": "POST /orders"}, Value: 25},
+				{Labels: map[string]string{"namespace": "legacy", "dst": "orders", "rt_route": "POST /orders"}, Value: 25},
 			}
 		default:
 			return nil
@@ -246,6 +247,20 @@ func TestMeshRetryStormGuardCRDPostureAudit(t *testing.T) {
 		},
 	}
 
+	// Safe Gateway API HTTPRoute: retry.attempts=1 without backoff must NOT false-flag.
+	safeSingleRetryRoute := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "gateway.networking.k8s.io/v1",
+			"kind":       "HTTPRoute",
+			"metadata":   map[string]any{"name": "safe-retry-1", "namespace": "edge"},
+			"spec": map[string]any{
+				"rules": []any{
+					map[string]any{"retry": map[string]any{"attempts": int64(1)}},
+				},
+			},
+		},
+	}
+
 	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
 		{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"}: "CustomResourceDefinitionList",
 		{Group: "linkerd.io", Version: "v1alpha2", Resource: "serviceprofiles"}:               "ServiceProfileList",
@@ -255,7 +270,7 @@ func TestMeshRetryStormGuardCRDPostureAudit(t *testing.T) {
 		makeCRD(meshRetryCRDServiceProfile, "linkerd.io", "v1alpha2", "ServiceProfile"),
 		makeCRD(meshRetryCRDVirtualService, "networking.istio.io", "v1", "VirtualService"),
 		makeCRD(meshRetryCRDHTTPRoute, "gateway.networking.k8s.io", "v1", "HTTPRoute"),
-		badSPNoBudget, badSPHighRatio, goodSP, badVS, badRoute,
+		badSPNoBudget, badSPHighRatio, goodSP, badVS, badRoute, safeSingleRetryRoute,
 	)
 
 	cs := fake.NewSimpleClientset()
@@ -285,5 +300,74 @@ func TestMeshRetryStormGuardCRDPostureAudit(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(meshRetryStormGauge.WithLabelValues(meshRetryMeshGatewayAPI, "edge", "checkout-route", meshRetryReasonHTTPRouteAggressive)); got != 1 {
 		t.Fatalf("expected httproute_aggressive_retry=1, got %v", got)
+	}
+	if m := probetest.FindMetric(t, "node_automation_mesh_retry_storm", map[string]string{
+		"mesh": meshRetryMeshGatewayAPI, "target": "safe-retry-1",
+	}); m != nil {
+		t.Fatalf("HTTPRoute with retry.attempts=1 without backoff must not false-flag, got %+v", m)
+	}
+}
+
+func TestMeshRetryStormGuardTransientCRDErrorDoesNotCacheEmptyPosture(t *testing.T) {
+	meshRetryStormGauge.Reset()
+	t.Cleanup(func() { meshRetryStormGauge.Reset() })
+
+	scheme := runtime.NewScheme()
+	spCRD := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "apiextensions.k8s.io/v1",
+			"kind":       "CustomResourceDefinition",
+			"metadata":   map[string]any{"name": meshRetryCRDServiceProfile},
+			"spec": map[string]any{
+				"group": "linkerd.io",
+				"names": map[string]any{"kind": "ServiceProfile", "plural": "serviceprofiles"},
+				"versions": []any{
+					map[string]any{"name": "v1alpha2", "served": true, "storage": true},
+				},
+			},
+		},
+	}
+	badSP := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "linkerd.io/v1alpha2",
+			"kind":       "ServiceProfile",
+			"metadata":   map[string]any{"name": "orders.apps.svc.cluster.local", "namespace": "apps"},
+			"spec": map[string]any{
+				"routes": []any{map[string]any{"name": "GET /items", "isRetryable": true}},
+			},
+		},
+	}
+	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+		{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"}: "CustomResourceDefinitionList",
+		{Group: "linkerd.io", Version: "v1alpha2", Resource: "serviceprofiles"}:               "ServiceProfileList",
+	}, spCRD, badSP)
+
+	var failList atomic.Bool
+	failList.Store(true)
+	dyn.PrependReactor("list", "serviceprofiles", func(ktesting.Action) (bool, runtime.Object, error) {
+		if failList.Load() {
+			return true, nil, context.DeadlineExceeded
+		}
+		return false, nil, nil
+	})
+
+	base := time.Date(2026, 12, 20, 19, 0, 0, 0, time.UTC)
+	d := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	d.Cfg.HTTPContent.URL = ""
+	chk := NewMeshRetryStormGuardCheck(d)
+
+	// Sweep 1: transient list error must NOT record HeavyCadence for 30m.
+	probetest.FreezeNow(d, base)
+	_ = probetest.Drive(t, context.Background(), d, chk)
+
+	// Sweep 2 (only 2m later, well within 30m HeavyCadence): recovers and detects badSP immediately!
+	failList.Store(false)
+	probetest.FreezeNow(d, base.Add(2*time.Minute))
+	res2 := probetest.Drive(t, context.Background(), d, chk)
+	if res2.Pass {
+		t.Fatal("expected bad ServiceProfile detected on next sweep after transient list error (must not cache empty posture for 30m)")
+	}
+	if got := testutil.ToFloat64(meshRetryStormGauge.WithLabelValues(meshRetryMeshLinkerd, "apps", "orders.apps.svc.cluster.local", meshRetryReasonMissingRetryBudget)); got != 1 {
+		t.Fatalf("expected missing_retry_budget=1 after transient error recovery, got %v", got)
 	}
 }

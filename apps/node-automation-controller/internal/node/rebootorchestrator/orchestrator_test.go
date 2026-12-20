@@ -1170,4 +1170,131 @@ func TestRebootOrchestratorWave1SafetyFixes(t *testing.T) {
 			t.Fatalf("cordonAndLockNode dry-run = (%v, %v), want (false, nil)", executed, err)
 		}
 	})
+
+	t.Run("mid-drain medik8s remediation aborts even when targetNode cordon shadows Verdict signal", func(t *testing.T) {
+		clk := &fakeClock{t: now}
+		w1 := workerNode("w1", "boot-1", nodecond.NodeRebootRequired, 5*time.Minute, now)
+		w1.Spec.Unschedulable = true
+		w1.Spec.Taints = []corev1.Taint{{
+			Key:       corev1.TaintNodeUnschedulable,
+			Effect:    corev1.TaintEffectNoSchedule,
+			TimeAdded: &metav1.Time{Time: now.Add(-2 * time.Minute)},
+		}}
+		w1.Annotations = map[string]string{kube.AnnoRebootOrchestratorLock: `{"state":"DRAINING"}`}
+		lease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: defaultLeaseNamespace,
+				Name:      defaultLeaseName,
+				UID:       "lease-uid-mid-medik8s",
+				Annotations: map[string]string{
+					leaseAnnoState:  StateDraining,
+					leaseAnnoBootID: "boot-1",
+				},
+			},
+			Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To("w1")},
+		}
+		snr := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "self-node-remediation.medik8s.io/v1alpha1",
+			"kind":       "SelfNodeRemediation",
+			"metadata": map[string]any{
+				"namespace":         "medik8s",
+				"name":              "w1-snr",
+				"creationTimestamp": now.Add(-1 * time.Minute).UTC().Format(time.RFC3339),
+				"annotations": map[string]any{
+					"remediation.medik8s.io/node-name": "w1",
+				},
+			},
+		}}
+		cs := fake.NewSimpleClientset(w1, lease, podOnNode("apps", "web-0", "w1", false))
+		dyn := dynFake(snr)
+		o := newOrchestrator(shared.Deps{
+			Name:        "node-reboot-orchestrator",
+			CS:          cs,
+			Dyn:         dyn,
+			Maintenance: &maintenance.Verdict{},
+		}, configFromEnv(), Hooks{
+			Now:    shared.NewClock(clk.Now),
+			Policy: heal.NewPolicy(),
+		})
+		if err := o.run(ctx); err != nil {
+			t.Fatalf("run mid-drain with medik8s SNR: %v", err)
+		}
+		if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected Lease released on mid-drain medik8s SNR, got err=%v", err)
+		}
+		if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-0", metav1.GetOptions{}); err != nil {
+			t.Fatalf("expected pod NOT evicted when medik8s remediation aborted drain, got err=%v", err)
+		}
+	})
+
+	t.Run("mid-drain kured lock on targetNode aborts drain cleanly", func(t *testing.T) {
+		clk := &fakeClock{t: now}
+		w1 := workerNode("w1", "boot-1", nodecond.NodeRebootRequired, 5*time.Minute, now)
+		w1.Spec.Unschedulable = true
+		w1.Annotations = map[string]string{kube.AnnoRebootOrchestratorLock: `{"state":"DRAINING"}`}
+		lease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: defaultLeaseNamespace,
+				Name:      defaultLeaseName,
+				UID:       "lease-uid-mid-kured",
+				Annotations: map[string]string{
+					leaseAnnoState:  StateDraining,
+					leaseAnnoBootID: "boot-1",
+				},
+			},
+			Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To("w1")},
+		}
+		kuredDS := &appsv1.DaemonSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:   kuredDaemonSetNS,
+				Name:        kuredDaemonSetName,
+				Annotations: map[string]string{nodecond.KuredLockAnno: `{"nodeID":"w1"}`},
+			},
+		}
+		cs := fake.NewSimpleClientset(w1, lease, kuredDS, podOnNode("apps", "web-0", "w1", false))
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{})
+		if err := o.run(ctx); err != nil {
+			t.Fatalf("run mid-drain with kured lock on targetNode: %v", err)
+		}
+		if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected Lease released on mid-drain same-node kured lock, got err=%v", err)
+		}
+	})
+
+	t.Run("suppressed cordonAndLockNode after acquireLease releases Lease instead of leaking", func(t *testing.T) {
+		clk := &fakeClock{t: now}
+		w1 := workerNode("w1", "boot-1", nodecond.NodeRebootRequired, 5*time.Minute, now)
+		cs := fake.NewSimpleClientset(w1)
+		pol := heal.NewPolicy()
+		// Enable dry-run right after Lease creation succeeds so cordonAndLockNode
+		// is suppressed and returns (false, nil), then clear dry-run via the hook
+		// so releaseLeaseBestEffort deletes the Lease cleanly.
+		cs.PrependReactor("create", "leases", func(ktesting.Action) (bool, runtime.Object, error) {
+			pol.ConfigureDryRun(true, nil)
+			return false, nil, nil
+		})
+		deleteCalled := false
+		cs.PrependReactor("delete", "leases", func(ktesting.Action) (bool, runtime.Object, error) {
+			deleteCalled = true
+			return false, nil, nil
+		})
+		pol.SetDryRunHook(func(sig heal.DryRunSignal) {
+			if sig.Action == "reboot-orchestrator-cordon-lock" {
+				pol.ConfigureDryRun(false, nil)
+			}
+		})
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{Policy: pol})
+		if err := o.run(ctx); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if !deleteCalled {
+			t.Fatal("expected releaseLeaseBestEffort to delete Lease when cordonAndLockNode returned (false, nil)")
+		}
+		if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected Lease released after suppressed cordon, got err=%v", err)
+		}
+		if testutil.GetNode(t, cs, "w1").Spec.Unschedulable {
+			t.Fatal("expected w1 to remain uncordoned")
+		}
+	})
 }

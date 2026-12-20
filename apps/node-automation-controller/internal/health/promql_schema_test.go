@@ -13,7 +13,7 @@ import (
 )
 
 var (
-	promMetricIdentRe = regexp.MustCompile(`\b((?:apiserver|etcd|otelcol|cilium|konnectivity)_[a-z0-9_]+)\b`)
+	promMetricIdentRe = regexp.MustCompile(`\b((?:apiserver|etcd|otelcol|cilium|konnectivity)_[a-z0-9_]+|DCGM_FI_[A-Z0-9_]+)\b`)
 	promByClauseRe    = regexp.MustCompile(`\b(?:by|without)\s*\([^)]*\)`)
 	promSelectorRe    = regexp.MustCompile(`([a-z_][a-z0-9_]*)\s*\{([^}]*)\}`)
 	promLabelMatchRe  = regexp.MustCompile(`([a-z_][a-z0-9_]*)\s*(=~|=|!=|!~)\s*"([^"]*)"`)
@@ -143,6 +143,7 @@ func TestPromQLRealSchemaContractDetector(t *testing.T) {
 		`cilium_operator_ipam_used_ips`,
 		`konnectivity_network_proxy_agent_open_server_connections`,
 		`etcd_nonexistent_metric_total`,
+		`time() - max by (node) (timestamp(DCGM_FI_DEV_GPU_TEMP)) > 300`,
 	}
 	for _, q := range badQueries {
 		if issues := checkPromQLRealSchema(q, extractPromQLMetrics(q)); len(issues) == 0 {
@@ -291,6 +292,17 @@ func checkPromQLRealSchema(q string, metrics []string) []string {
 	if strings.Contains(q, "konnectivity_network_proxy_agent_open_server_connections") {
 		if !strings.Contains(q, `namespace="kube-system"`) || !strings.Contains(q, "max by (pod)") {
 			issues = append(issues, "konnectivity_network_proxy_agent_open_server_connections must scope namespace=\"kube-system\" and aggregate `max by (pod)`: "+q)
+		}
+	}
+
+	// 6. DCGM staleness invariants (W3 #9 M3): must use last_over_time lookback
+	// and preserve Hostname/instance labels for stock dcgm-exporter.
+	if strings.Contains(q, "DCGM_FI_DEV_GPU_TEMP") {
+		if !strings.Contains(q, "last_over_time(") {
+			issues = append(issues, "DCGM_FI_DEV_GPU_TEMP staleness query must use last_over_time(...) to exceed Prometheus 5m lookback-delta: "+q)
+		}
+		if !strings.Contains(q, "Hostname") || !strings.Contains(q, "instance") {
+			issues = append(issues, "DCGM_FI_DEV_GPU_TEMP staleness query must preserve Hostname and instance labels: "+q)
 		}
 	}
 	return issues

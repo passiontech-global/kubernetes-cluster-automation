@@ -53,8 +53,14 @@ func TestDistributedCSILockGuardDeepCephPromSaturationAndPGAutoStreak(t *testing
 		case strings.Contains(q, "changes(ceph_osd_up"):
 			return []probetest.PromTestSample{{Labels: map[string]string{"ceph_daemon": "osd.0"}, Value: 4}}
 		case strings.Contains(q, "ceph_pool_pg_num"):
-			return []probetest.PromTestSample{{Labels: map[string]string{"pool_id": "1"}, Value: 32}}
+			if !strings.Contains(q, "changes(ceph_pool_pg_num[1h]) >= 3") {
+				t.Errorf("PG autoscaler query must use changes(ceph_pool_pg_num[1h]) >= 3, got %q", q)
+			}
+			return []probetest.PromTestSample{{Labels: map[string]string{"pool_id": "1"}, Value: 4}}
 		case strings.Contains(q, "ceph_osd_op_r_latency_sum"):
+			if strings.Contains(q, "clamp_min") {
+				t.Errorf("Ceph OSD read latency query must not use clamp_min distortion, got %q", q)
+			}
 			return []probetest.PromTestSample{{Labels: map[string]string{"ceph_daemon": "osd.0"}, Value: 0.25}}
 		default:
 			return nil
@@ -179,6 +185,9 @@ func TestDistributedCSILockGuardLonghornSaturationObserveOnly(t *testing.T) {
 
 	srv, _ := probetest.PromTestServer(t, func(q string) []probetest.PromTestSample {
 		if strings.Contains(q, "instance-manager") {
+			if strings.Count(q, "by (namespace, pod, container)") < 2 {
+				t.Errorf("Longhorn instance-manager memory PromQL must aggregate both sides by (namespace, pod, container), got %q", q)
+			}
 			return []probetest.PromTestSample{{
 				Labels: map[string]string{"namespace": distCSILonghornNamespace, "pod": "instance-manager-abc"},
 				Value:  0.88,

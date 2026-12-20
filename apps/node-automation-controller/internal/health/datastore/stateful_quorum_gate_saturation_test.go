@@ -64,7 +64,19 @@ func TestStatefulQuorumGateVetoesDrainOnCephPromSaturationAndLonghornOOM(t *test
 
 	srv, _ := probetest.PromTestServer(t, func(q string) []probetest.PromTestSample {
 		if strings.Contains(q, "MON_CLOCK_SKEW") {
-			return []probetest.PromTestSample{{Labels: map[string]string{"name": "OSD_SLOW_OPS"}, Value: 1}}
+			// Include external K8s `cluster="prod-eu"` label (distinct from CephCluster CR name "rook-ceph")
+			// to prove the drain veto still fires without cluster-label mismatch!
+			return []probetest.PromTestSample{{
+				Labels: map[string]string{
+					"namespace": "rook-ceph",
+					"cluster":   "prod-eu",
+					"name":      "OSD_SLOW_OPS",
+				},
+				Value: 1,
+			}}
+		}
+		if strings.Contains(q, "ceph_osd_op_r_latency_sum") && strings.Contains(q, "clamp_min") {
+			t.Errorf("Ceph OSD read latency PromQL must not use clamp_min, got %q", q)
 		}
 		return nil
 	})

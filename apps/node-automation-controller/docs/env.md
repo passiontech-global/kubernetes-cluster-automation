@@ -558,6 +558,7 @@ knobs (always-on, no gates).
 | Env var | Module | Default | Notes |
 |---|---|---|---|
 | `NODE_AUTOMATION_CSR_GC_ENABLED` | csr-watcher | off unless `"true"` | Sub-feature gate — enables opt-in bounded (`30`/sweep, `>1h`, `UIDDeleteOptions`, gated by `heal.Allowed`/maintenance/dry-run/self-heal) GC of superseded pending `kubernetes.io/kubelet-serving` CSRs while ALWAYS retaining the newest CSR per node/username. Resolved at Setup. |
+| `NODE_AUTOMATION_OIDC_ISSUER_URLS` | cluster-health-probes (watchdogs/security) | `""` | Comma-separated external HTTPS OIDC issuer base URLs probed on `HeavyCadence` (`/.well-known/openid-configuration` + `jwks_uri` HTTP 200 non-empty `keys` array, `3s` timeout, SSRF-safe `httpx` validation, observe-only) inside `sa-token-cert-lifecycle-guard`. Empty disables probing with zero impact. Resolved at check construction. |
 
 ## Wave 19 — Wired Opt-In Guards & New Tail Health Checks
 
@@ -570,7 +571,6 @@ knobs (always-on, no gates).
 | `NODE_AUTOMATION_VIP_BFD_HEAL_ENABLED` | cluster-health-probes (nethealth/routing) | off unless `"true"` | Sub-feature gate — enables opt-in `metallb-speaker` eviction after `>=2` consecutive sweeps of MetalLB BFD down / BGP-up BFD-down asymmetry inside `vip-bgp-speaker-guard` (reuses `>=2`-node outage veto, `ReadySiblings >= 1`, `HealAllowed`, `TargetBreaker`, `UIDDeleteOptions`). Resolved at check construction. |
 | `NODE_AUTOMATION_MESH_RETRY_STORM_GUARD_ENABLED` | mesh-retry-storm-guard | on unless `"false"` | Registration gate — `mesh-retry-storm-guard` check row (strictly presence-gated, strictly observe-only service mesh retry storm & retry CRD posture guard for Envoy `cluster_name`, Linkerd 2.15+ Gateway API `outbound_http_route_*`, Linkerd legacy `ServiceProfile`, Istio `VirtualService`, and Gateway API `HTTPRoute`). Requires cluster-health-probes. |
 | `NODE_AUTOMATION_SCHEDULER_FRAGMENTATION_GUARD_ENABLED` | scheduler-fragmentation-guard | on unless `"false"` | Registration gate — `scheduler-fragmentation-guard` check row (strictly observe-only, zero-extra-API-call HeavyCadence guard detecting Pending workloads `>=15m` stranded by CPU/memory/GPU fragmentation across `>=2` taint/selector-matched Ready nodes with `>=2.0x` aggregate free capacity). Requires cluster-health-probes. |
-| `NODE_AUTOMATION_OIDC_ISSUER_URLS` | cluster-health-probes (watchdogs/security) | `""` | Comma-separated external HTTPS OIDC issuer base URLs probed on `HeavyCadence` (`/.well-known/openid-configuration` + `jwks_uri` HTTP 200 non-empty `keys` array, `3s` timeout, SSRF-safe `httpx` validation, observe-only) inside `sa-token-cert-lifecycle-guard`. Empty disables probing with zero impact. Resolved at check construction. |
 
 ## Wave 17+ P2 — Quorum-Triangulated Cilium Dataplane Gray Failure
 

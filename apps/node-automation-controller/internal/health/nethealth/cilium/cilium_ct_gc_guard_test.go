@@ -107,6 +107,7 @@ func TestCiliumCTGCStallOptInTaintAndRecovery(t *testing.T) {
 	p.HTTPClient = srv.Client()
 
 	chk := NewCiliumBPFMapPressureCheck(p)
+	// Sweep 1: onset hysteresis requires >=2 consecutive sweeps -> NOT tainted yet.
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("expected FAIL during crit CT GC stall, got %+v", res)
@@ -115,11 +116,25 @@ func TestCiliumCTGCStallOptInTaintAndRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get w1: %v", err)
 	}
-	if !kube.HasTaint(n.Spec.Taints, ciliumCTGCStallTaintKey) {
-		t.Fatalf("expected %s PreferNoSchedule taint on w1 (1/5 workers <= 20%%)", ciliumCTGCStallTaintKey)
+	if kube.HasTaint(n.Spec.Taints, ciliumCTGCStallTaintKey) {
+		t.Fatalf("node w1 must not be tainted on sweep 1 (requires >=2 consecutive sweeps)")
 	}
 
-	// Recovery sweep: taint is automatically removed and gauge is pruned.
+	// Sweep 2: sustained crit CT GC stall -> applies PreferNoSchedule taint.
+	now = now.Add(5 * time.Minute)
+	res1b := probetest.Drive(t, t.Context(), p, chk)
+	if res1b.Pass {
+		t.Fatalf("expected FAIL on sweep 2 during crit CT GC stall, got %+v", res1b)
+	}
+	n, err = cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get w1: %v", err)
+	}
+	if !kube.HasTaint(n.Spec.Taints, ciliumCTGCStallTaintKey) {
+		t.Fatalf("expected %s PreferNoSchedule taint on w1 after 2 consecutive sweeps (1/5 workers <= 20%%)", ciliumCTGCStallTaintKey)
+	}
+
+	// Recovery sweep 1: untaint hysteresis requires >=2 clean sweeps -> taint still held.
 	stalling = false
 	now = now.Add(5 * time.Minute)
 	res2 := probetest.Drive(t, t.Context(), p, chk)
@@ -128,10 +143,24 @@ func TestCiliumCTGCStallOptInTaintAndRecovery(t *testing.T) {
 	}
 	n2, err := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
 	if err != nil {
-		t.Fatalf("get w1 after recovery: %v", err)
+		t.Fatalf("get w1 after recovery 1: %v", err)
 	}
-	if kube.HasTaint(n2.Spec.Taints, ciliumCTGCStallTaintKey) {
-		t.Fatalf("expected %s taint removed after clean recovery", ciliumCTGCStallTaintKey)
+	if !kube.HasTaint(n2.Spec.Taints, ciliumCTGCStallTaintKey) {
+		t.Fatalf("expected %s taint retained after only 1 clean sweep (untaint hysteresis)", ciliumCTGCStallTaintKey)
+	}
+
+	// Recovery sweep 2: 2nd consecutive clean sweep -> taint automatically removed.
+	now = now.Add(5 * time.Minute)
+	res3 := probetest.Drive(t, t.Context(), p, chk)
+	if !res3.Pass {
+		t.Fatalf("expected PASS on recovery sweep 2, got %+v", res3)
+	}
+	n3, err := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get w1 after recovery 2: %v", err)
+	}
+	if kube.HasTaint(n3.Spec.Taints, ciliumCTGCStallTaintKey) {
+		t.Fatalf("expected %s taint removed after 2 consecutive clean sweeps", ciliumCTGCStallTaintKey)
 	}
 }
 
@@ -259,5 +288,92 @@ func TestCiliumSockLBPinningPostureAudit(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(ciliumSockLBPinningRiskGauge); got != 0 {
 		t.Fatalf("cilium_socklb_pinning_risk = %v, want 0", got)
+	}
+}
+
+func TestCiliumCTGCFleetCapCountsAlreadyTaintedWarnNodes(t *testing.T) {
+	t.Setenv(EnvCiliumCTGCTaintEnabled, "true")
+
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if strings.Contains(query, "cilium_datapath_conntrack_gc_duration_seconds_bucket") {
+			// w1 is already tainted and dipped to 8s (warn, !taintEligible);
+			// w2 is >15s (crit, taintEligible). Total affected = 2/5 = 40% > 20% cap -> MUST veto w2 taint!
+			return []probetest.PromTestSample{
+				{Labels: map[string]string{"node": "w1"}, Value: 8.0},
+				{Labels: map[string]string{"node": "w2"}, Value: 22.0},
+			}
+		}
+		return nil
+	})
+	objs := makeReadyWorkerNodes("w1", "w2", "w3", "w4", "w5")
+	objs[0].(*corev1.Node).Spec.Taints = []corev1.Taint{{
+		Key:    ciliumCTGCStallTaintKey,
+		Value:  ciliumCTGCStallTaintVal,
+		Effect: corev1.TaintEffectPreferNoSchedule,
+	}}
+	cs := fake.NewSimpleClientset(objs...)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Now = func() time.Time { return now }
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+
+	chk := NewCiliumBPFMapPressureCheck(p)
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	now = now.Add(5 * time.Minute)
+	_ = probetest.Drive(t, t.Context(), p, chk)
+
+	n2, err := cs.CoreV1().Nodes().Get(t.Context(), "w2", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get w2: %v", err)
+	}
+	if kube.HasTaint(n2.Spec.Taints, ciliumCTGCStallTaintKey) {
+		t.Fatalf("node w2 must NOT be tainted when already-tainted w1 + w2 exceeds 20%% fleet cap")
+	}
+}
+
+func TestCiliumCTGCNonTimeoutCiliumEventNotCountedAsCNITimeout(t *testing.T) {
+	t.Setenv(EnvCiliumCTGCTaintEnabled, "true")
+
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if strings.Contains(query, "cilium_datapath_conntrack_gc_duration_seconds_bucket") {
+			// Warn band (8s): only becomes taintEligible if correlated with actual CNI timeout events.
+			return []probetest.PromTestSample{{
+				Labels: map[string]string{"node": "w1"},
+				Value:  8.0,
+			}}
+		}
+		return nil
+	})
+	objs := makeReadyWorkerNodes("w1", "w2", "w3", "w4", "w5")
+	objs = append(objs, &corev1.Event{
+		ObjectMeta:    metav1.ObjectMeta{Namespace: "apps", Name: "ev-ipam-1"},
+		Reason:        "FailedCreatePodSandBox",
+		Type:          corev1.EventTypeWarning,
+		Message:       "plugin type=\"cilium-cni\" failed (add): unable to allocate IP from pool",
+		Source:        corev1.EventSource{Host: "w1"},
+		LastTimestamp: metav1.NewTime(now.Add(-2 * time.Minute)),
+	})
+	cs := fake.NewSimpleClientset(objs...)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Now = func() time.Time { return now }
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+
+	chk := NewCiliumBPFMapPressureCheck(p)
+	res1 := probetest.Drive(t, t.Context(), p, chk)
+	if strings.Contains(res1.Why, "FailedCreatePodSandBox") {
+		t.Fatalf("non-timeout cilium IPAM event must not match CNI timeout detector: %q", res1.Why)
+	}
+	now = now.Add(5 * time.Minute)
+	_ = probetest.Drive(t, t.Context(), p, chk)
+
+	n1, err := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get w1: %v", err)
+	}
+	if kube.HasTaint(n1.Spec.Taints, ciliumCTGCStallTaintKey) {
+		t.Fatalf("warn-level CT GC stall with non-timeout cilium IPAM error must NOT taint w1")
 	}
 }

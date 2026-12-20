@@ -194,6 +194,8 @@ func (c *pvcLifecycleGuardCheck) emitReclaimDeleteFindings(
 	reclaimRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
 ) {
+	c.g9EscalateCooldown.PruneExpired(now, pvcReclaimDeleteEscalateCool)
+	policy := heal.ResolvePolicy(ctx, c.Policy)
 	for _, f := range findings {
 		reclaimRep.Flag(statefulPVReclaimDeleteGauge, f.key(), []string{f.ns, f.pvc, f.pv, f.storageClass})
 		summaryRep.Find(fmt.Sprintf("%s/%s (pv=%s sc=%s reclaimPolicy=Delete)", f.ns, f.pvc, f.pv, f.storageClass))
@@ -215,7 +217,7 @@ func (c *pvcLifecycleGuardCheck) emitReclaimDeleteFindings(
 		escKey := "reclaim-delete-esc/" + f.key()
 		if !c.g9EscalateCooldown.CooledDown(escKey, pvcReclaimDeleteEscalateCool, now) {
 			c.g9EscalateCooldown.Stamp(escKey, now)
-			heal.Escalate(ctx, heal.EscalationEvent{
+			policy.Escalate(ctx, heal.EscalationEvent{
 				SourceModule:      CheckNamePVCLifecycleGuard,
 				Severity:          "warning",
 				GuardrailReason:   pvcReclaimDeleteGuardrailName,
@@ -237,70 +239,83 @@ func classifyStatefulDBPVC(
 	nsSTSs []*appsv1.StatefulSet,
 	mountedBySTS map[string]*appsv1.StatefulSet,
 ) (string, *appsv1.StatefulSet) {
+	// Resolve backing StatefulSet (if any) first so operator-labeled PVCs
+	// backed by a StatefulSet still honor StatefulSet-level opt-out annotations.
+	var backingSTS *appsv1.StatefulSet
+	for _, ref := range pvc.OwnerReferences {
+		if strings.EqualFold(ref.Kind, "StatefulSet") {
+			for _, sts := range nsSTSs {
+				if sts.Name == ref.Name {
+					backingSTS = sts
+					break
+				}
+			}
+		}
+	}
+	if backingSTS == nil {
+		backingSTS = mountedBySTS[pvc.Name]
+	}
+	if backingSTS == nil {
+		if prefix, _, ok := parseOrphanSTSPVCName(pvc.Name); ok {
+			for _, sts := range nsSTSs {
+				if stsMatchesPVCPrefix(sts, prefix) {
+					backingSTS = sts
+					break
+				}
+			}
+		}
+	}
+
 	// 1. Explicit database/messaging operator ownerReferences or labels.
 	for _, ref := range pvc.OwnerReferences {
 		apiLow := strings.ToLower(ref.APIVersion)
 		kindLow := strings.ToLower(ref.Kind)
 		switch {
 		case strings.Contains(apiLow, "cnpg.io"):
-			return "cnpg/" + ref.Name, nil
+			return "cnpg/" + ref.Name, backingSTS
 		case strings.Contains(apiLow, "percona.com"):
-			return "percona/" + ref.Name, nil
+			return "percona/" + ref.Name, backingSTS
 		case strings.Contains(apiLow, "scylla.scylladb.com"):
-			return "scylla/" + ref.Name, nil
+			return "scylla/" + ref.Name, backingSTS
 		case strings.Contains(apiLow, "kafka.strimzi.io"):
-			return "kafka/" + ref.Name, nil
+			return "kafka/" + ref.Name, backingSTS
 		case strings.Contains(apiLow, "rabbitmq.com"):
-			return "rabbitmq/" + ref.Name, nil
+			return "rabbitmq/" + ref.Name, backingSTS
 		case strings.Contains(apiLow, "nats.io"):
-			return "nats/" + ref.Name, nil
+			return "nats/" + ref.Name, backingSTS
 		case kindLow == "statefulset":
-			for _, sts := range nsSTSs {
-				if sts.Name == ref.Name {
-					return "statefulset/" + sts.Name, sts
-				}
-			}
-			return "statefulset/" + ref.Name, nil
+			return "statefulset/" + ref.Name, backingSTS
 		}
 	}
 
 	labels := pvc.Labels
 	switch {
 	case labels["cnpg.io/cluster"] != "":
-		return "cnpg/" + labels["cnpg.io/cluster"], nil
+		return "cnpg/" + labels["cnpg.io/cluster"], backingSTS
 	case labels["app.kubernetes.io/managed-by"] == "percona-server-mongodb-operator" ||
 		labels["app.kubernetes.io/managed-by"] == "percona-xtradb-cluster-operator" ||
 		labels["app.kubernetes.io/managed-by"] == "percona-postgresql-operator" ||
 		labels["postgres-operator.crunchydata.com/cluster"] != "" ||
 		labels["app.kubernetes.io/part-of"] == "percona-xtradb-cluster":
 		name := cmp.Or(labels["app.kubernetes.io/instance"], labels["postgres-operator.crunchydata.com/cluster"], pvc.Name)
-		return "percona/" + name, nil
+		return "percona/" + name, backingSTS
 	case labels["scylla/cluster"] != "":
-		return "scylla/" + labels["scylla/cluster"], nil
+		return "scylla/" + labels["scylla/cluster"], backingSTS
 	case labels["strimzi.io/cluster"] != "":
-		return "kafka/" + labels["strimzi.io/cluster"], nil
+		return "kafka/" + labels["strimzi.io/cluster"], backingSTS
 	case labels["app.kubernetes.io/part-of"] == "rabbitmq" ||
 		labels["app.kubernetes.io/component"] == "rabbitmq" ||
 		labels["rabbitmq.com/cluster"] != "":
 		name := cmp.Or(labels["app.kubernetes.io/name"], labels["rabbitmq.com/cluster"], pvc.Name)
-		return "rabbitmq/" + name, nil
+		return "rabbitmq/" + name, backingSTS
 	case labels["app.kubernetes.io/name"] == "nats" || labels["app.kubernetes.io/component"] == "nats":
 		name := cmp.Or(labels["app.kubernetes.io/instance"], "nats")
-		return "nats/" + name, nil
+		return "nats/" + name, backingSTS
 	}
 
-	// 2. Direct mount by an active StatefulSet.
-	if sts := mountedBySTS[pvc.Name]; sts != nil {
-		return "statefulset/" + sts.Name, sts
-	}
-
-	// 3. VolumeClaimTemplate naming match (<template>-<sts>-<ordinal>).
-	if prefix, _, ok := parseOrphanSTSPVCName(pvc.Name); ok {
-		for _, sts := range nsSTSs {
-			if stsMatchesPVCPrefix(sts, prefix) {
-				return "statefulset/" + sts.Name, sts
-			}
-		}
+	// 2. Direct mount or VolumeClaimTemplate ownership by an active StatefulSet.
+	if backingSTS != nil {
+		return "statefulset/" + backingSTS.Name, backingSTS
 	}
 	return "", nil
 }
