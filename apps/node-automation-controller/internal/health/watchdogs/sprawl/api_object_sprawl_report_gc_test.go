@@ -5,7 +5,7 @@ package sprawl
 
 import (
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"maps"
@@ -945,7 +945,7 @@ func TestSprawlKineCRDOpenAPIBudgetTier1AndTier2Correlation(t *testing.T) {
 		var escEvts []heal.EscalationEvent
 		escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var ev heal.EscalationEvent
-			if json.NewDecoder(r.Body).Decode(&ev) == nil {
+			if json.UnmarshalRead(r.Body, &ev) == nil {
 				escMu.Lock()
 				escEvts = append(escEvts, ev)
 				escMu.Unlock()
@@ -1095,7 +1095,7 @@ func TestSprawlKineCRDOpenAPIBudgetTier1AndTier2Correlation(t *testing.T) {
 		var escEvts []heal.EscalationEvent
 		escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var ev heal.EscalationEvent
-			if json.NewDecoder(r.Body).Decode(&ev) == nil {
+			if json.UnmarshalRead(r.Body, &ev) == nil {
 				escMu.Lock()
 				escEvts = append(escEvts, ev)
 				escMu.Unlock()
@@ -1187,7 +1187,7 @@ func TestSprawlKineCRDOpenAPIBudgetTier1AndTier2Correlation(t *testing.T) {
 		var escEvts []heal.EscalationEvent
 		escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var ev heal.EscalationEvent
-			if json.NewDecoder(r.Body).Decode(&ev) == nil {
+			if json.UnmarshalRead(r.Body, &ev) == nil {
 				escMu.Lock()
 				escEvts = append(escEvts, ev)
 				escMu.Unlock()
@@ -1504,6 +1504,9 @@ func TestKineLargeObjectsCRDFourOhThreeTier2LimitErrAndOpenAPITimeout(t *testing
 		if !outTimeout.hasLatency || outTimeout.latency < 30*time.Millisecond || outTimeout.hasBytes {
 			t.Fatalf("real HTTP timeout outcome = %+v, want hasLatency=true latency>=30ms hasBytes=false", outTimeout)
 		}
+		// Give fast 503/403 responses generous headroom so CPU contention never
+		// turns a loopback HTTP response into a spurious DeadlineExceeded.
+		chkHTTP.openAPIV3ProbeTimeout = 2 * time.Second
 		srvMode.Store(2)
 		out503 := chkHTTP.probeOpenAPIV3Budget(t.Context())
 		if out503.hasBytes || out503.hasLatency {

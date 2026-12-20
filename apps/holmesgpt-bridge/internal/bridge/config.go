@@ -8,12 +8,6 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
-const (
-	defaultTelegramChatID   = "-1002344134363"
-	defaultTelegramThreadID = "109"
-	envUnsetSentinel        = "\x00UNSET\x00"
-)
-
 // Config holds all bridge runtime configuration.
 type Config struct {
 	Host                         string
@@ -26,8 +20,6 @@ type Config struct {
 	ClusterName                  string
 	TelegramChatID               string
 	TelegramThreadID             string
-	TelegramChatIDUsingDefault   bool
-	TelegramThreadIDUsingDefault bool
 	TelegramBotToken             string
 	TelegramAPIBase              string
 	HolmesURL                    string
@@ -61,22 +53,8 @@ func ConfigFromEnv() Config {
 	if cluster == "" {
 		cluster = "nonprod"
 	}
-	chatIDRaw := strings.TrimSpace(envx.String("TELEGRAM_CHAT_ID", ""))
-	chatIDUsingDefault := chatIDRaw == ""
-	chatID := chatIDRaw
-	if chatIDUsingDefault {
-		chatID = defaultTelegramChatID
-	}
-	// Distinguish an unset TELEGRAM_THREAD_ID (deprecated built-in default)
-	// from an explicitly set empty string (non-forum chat without topic).
-	threadIDRaw := envx.LookupString("TELEGRAM_THREAD_ID", envUnsetSentinel)
-	threadIDUsingDefault := threadIDRaw == envUnsetSentinel
-	threadID := ""
-	if threadIDUsingDefault {
-		threadID = defaultTelegramThreadID
-	} else {
-		threadID = strings.TrimSpace(threadIDRaw)
-	}
+	chatID := strings.TrimSpace(envx.String("TELEGRAM_CHAT_ID", ""))
+	threadID := strings.TrimSpace(envx.String("TELEGRAM_THREAD_ID", ""))
 	botToken := strings.TrimSpace(envx.String("TELEGRAM_BOT_TOKEN", ""))
 	tgBase := strings.TrimRight(envx.String("TELEGRAM_API_BASE", "https://api.telegram.org"), "/")
 	holmesURL := strings.TrimSpace(envx.String("HOLMES_URL", "http://holmesgpt-holmes.holmesgpt.svc.cluster.local/api/chat"))
@@ -121,8 +99,6 @@ func ConfigFromEnv() Config {
 		ClusterName:                  cluster,
 		TelegramChatID:               chatID,
 		TelegramThreadID:             threadID,
-		TelegramChatIDUsingDefault:   chatIDUsingDefault,
-		TelegramThreadIDUsingDefault: threadIDUsingDefault,
 		TelegramBotToken:             botToken,
 		TelegramAPIBase:              tgBase,
 		HolmesURL:                    holmesURL,

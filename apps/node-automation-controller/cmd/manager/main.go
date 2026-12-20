@@ -340,7 +340,7 @@ func run(sigCtx context.Context, args []string) error {
 		Window:     envx.GetenvDuration("NODE_AUTOMATION_PARTITION_GUARD_WINDOW", heal.DefaultPartitionWindow),
 		MinNodes:   envx.GetenvInt("NODE_AUTOMATION_PARTITION_GUARD_MIN_NODES", heal.DefaultPartitionMinNodes),
 	})
-	shared.WirePartitionGuard(cs, leaderNS)
+	shared.WirePartitionGuardWithContext(workCtx, cs, leaderNS)
 
 	// Sibling Lease persistence for heal.Budget and heal.TargetBreaker:
 	// survives controller restarts and leader failovers without touching

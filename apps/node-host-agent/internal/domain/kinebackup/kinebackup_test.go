@@ -3,7 +3,7 @@ package kinebackup
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -273,7 +273,7 @@ func TestRunFullSuccessFallbackAndLiveSafetySkip(t *testing.T) {
 	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tgCalls++
 		var p map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&p)
+		_ = json.UnmarshalRead(r.Body, &p)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer tgSrv.Close()

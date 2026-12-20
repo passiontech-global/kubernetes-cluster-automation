@@ -2,7 +2,7 @@ package main
 
 import (
 	"bufio"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"flag"
 	"net/http"
@@ -283,7 +283,7 @@ func TestBuildAgentConfigEscalateRemainsActiveUntilCleanup(t *testing.T) {
 	received := make(chan escalate.SelfHealPayload, 4)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var p escalate.SelfHealPayload
-		if err := json.NewDecoder(r.Body).Decode(&p); err == nil {
+		if err := json.UnmarshalRead(r.Body, &p); err == nil {
 			select {
 			case received <- p:
 			default:

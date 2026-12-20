@@ -92,8 +92,9 @@ func (d *Deps) buildClient() (*http.Client, error) {
 		return nil, fmt.Errorf("admin client cert: %w", err)
 	}
 	tlsCfg := &tls.Config{
+		MinVersion:         tls.VersionTLS12,
 		Certificates:       []tls.Certificate{pair},
-		InsecureSkipVerify: d.Cfg.InsecureTLS, // mirrors curl -sk
+		InsecureSkipVerify: d.Cfg.InsecureTLS, //nolint:gosec // G402: opt-in InsecureTLS for local/peer apiserver direct-IP probes (curl -sk parity)
 	}
 	if !d.Cfg.InsecureTLS && len(caPEM) > 0 {
 		pool := x509.NewCertPool()

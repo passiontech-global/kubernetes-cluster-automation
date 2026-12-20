@@ -1,7 +1,7 @@
 package apiserver
 
 import (
-	"encoding/json"
+	json "encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -23,7 +23,7 @@ func promVectorServer(t *testing.T, fn func(query string) []map[string]any) *htt
 			res = []map[string]any{}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		_ = json.MarshalWrite(w, map[string]any{
 			"status": "success",
 			"data": map[string]any{
 				"resultType": "vector",

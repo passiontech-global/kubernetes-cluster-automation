@@ -273,11 +273,12 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 					explicitCLI[key] = true
 					continue
 				}
-				if i+1 >= len(args) {
+				rest := args[i+1:]
+				if len(rest) == 0 {
 					return Options{}, fmt.Errorf("missing value for %s", a)
 				}
+				cliVals[key] = rest[0]
 				i++
-				cliVals[key] = args[i]
 				explicitCLI[key] = true
 			}
 			continue
@@ -287,11 +288,12 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 			if !allowedKeys[key] {
 				return Options{}, fmt.Errorf("unknown option %s", a)
 			}
-			if i+1 >= len(args) {
+			rest := args[i+1:]
+			if len(rest) == 0 {
 				return Options{}, fmt.Errorf("missing value for %s", a)
 			}
+			cliVals[key] = rest[0]
 			i++
-			cliVals[key] = args[i]
 			explicitCLI[key] = true
 			continue
 		}

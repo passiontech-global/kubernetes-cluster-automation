@@ -154,7 +154,7 @@ func (c Config) ClientConfig(user string, signer ssh.Signer) *ssh.ClientConfig {
 // HostKeyFingerprint) so a bastion with different key material is
 // not forced under the destination's pin.
 func (c Config) clientConfigFor(user string, signer ssh.Signer, pin string) *ssh.ClientConfig {
-	cb := ssh.InsecureIgnoreHostKey() // documented parity above
+	var cb ssh.HostKeyCallback
 	switch {
 	case c.HostKeyVerify != nil:
 		verify := c.HostKeyVerify
@@ -212,6 +212,11 @@ func (c Config) clientConfigFor(user string, signer ssh.Signer, pin string) *ssh
 				"fingerprint", ssh.FingerprintSHA256(key))
 			return nil
 		}
+	default:
+		// Break-glass fallback when neither HostKeyVerify, HostKeyFingerprint,
+		// nor audit Log is configured (production callers hubsync/nebulapki
+		// always supply HostKeyVerify; see Config doc).
+		cb = ssh.InsecureIgnoreHostKey() //nolint:gosec // G106: explicit break-glass fallback when no host-key verifier/pin is configured; production callers inject HostKeyVerify
 	}
 	return &ssh.ClientConfig{
 		User:            user,

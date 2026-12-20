@@ -7,7 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/json"
+	json "encoding/json/v2"
 	"encoding/pem"
 	"math/big"
 	"net/http"
@@ -57,7 +57,7 @@ func writeSyntheticCAPEM(t *testing.T, path string) {
 
 func TestVirtualizorCAFileVerificationAndDeprecationWarning(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"vs": map[string]any{}})
+		_ = json.MarshalWrite(w, map[string]any{"vs": map[string]any{}})
 	}))
 	defer srv.Close()
 

@@ -440,8 +440,11 @@ var (
 	partitionDispatcher   *partitionHookDispatcher
 )
 
-func newPartitionHookDispatcher(cs kubernetes.Interface, namespace string) *partitionHookDispatcher {
-	ctx, cancel := context.WithCancel(context.Background())
+func newPartitionHookDispatcher(baseCtx context.Context, cs kubernetes.Interface, namespace string) *partitionHookDispatcher {
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(baseCtx)
 	d := &partitionHookDispatcher{
 		cs:        cs,
 		namespace: namespace,
@@ -577,7 +580,8 @@ func (d *partitionHookDispatcher) deliverTrip(sig heal.PartitionGuardSignal) {
 }
 
 // ShutdownPartitionGuard drains and stops the async forensics/event dispatcher
-// installed by WirePartitionGuard up to ctx's deadline.
+// installed by WirePartitionGuard / WirePartitionGuardWithContext up to ctx's
+// deadline.
 func ShutdownPartitionGuard(ctx context.Context) {
 	partitionDispatcherMu.Lock()
 	cur := partitionDispatcher
@@ -599,13 +603,25 @@ func flushPartitionGuard(ctx context.Context) {
 
 // WirePartitionGuard installs the process-global partition guard hook
 // bridging platform/heal's correlated cluster freeze transitions to
-// Prometheus metrics and a deduped Warning Event.
+// Prometheus metrics and a deduped Warning Event using context.Background()
+// as the dispatcher base context. Production callers should prefer
+// WirePartitionGuardWithContext(workCtx, cs, namespace) so in-flight
+// forensics and Warning Event I/O cancel immediately on leader lease loss.
 func WirePartitionGuard(cs kubernetes.Interface, namespace string) {
+	WirePartitionGuardWithContext(context.Background(), cs, namespace)
+}
+
+// WirePartitionGuardWithContext installs the process-global partition guard
+// hook bridging platform/heal's correlated cluster freeze transitions to
+// Prometheus metrics and a deduped Warning Event, binding the async
+// forensics/event dispatcher to baseCtx so in-flight network I/O cancels
+// cleanly on leader lease loss or manager shutdown.
+func WirePartitionGuardWithContext(baseCtx context.Context, cs kubernetes.Interface, namespace string) {
 	var hookMu sync.Mutex
 	if namespace == "" {
 		namespace = metav1.NamespaceDefault
 	}
-	disp := newPartitionHookDispatcher(cs, namespace)
+	disp := newPartitionHookDispatcher(baseCtx, cs, namespace)
 	partitionDispatcherMu.Lock()
 	prev := partitionDispatcher
 	partitionDispatcher = disp

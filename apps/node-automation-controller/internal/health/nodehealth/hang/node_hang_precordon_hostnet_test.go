@@ -4,7 +4,7 @@
 package hang
 
 import (
-	"encoding/json"
+	json "encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -99,7 +99,7 @@ func TestNodeHangSharedNetworkFaultVetoesHostNetworkProblems(t *testing.T) {
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var ev heal.EscalationEvent
-		if json.NewDecoder(r.Body).Decode(&ev) == nil {
+		if json.UnmarshalRead(r.Body, &ev) == nil {
 			mu.Lock()
 			evts = append(evts, ev)
 			mu.Unlock()

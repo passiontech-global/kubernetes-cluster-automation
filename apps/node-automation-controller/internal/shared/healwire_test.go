@@ -2,7 +2,7 @@ package shared
 
 import (
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"io"
 	"net/http"
@@ -560,4 +560,87 @@ func TestWireTargetBreakerAsyncNonBlockingAndShutdown(t *testing.T) {
 		t.Fatalf("events = (%+v, %v), want 1 %s", evs, err, eventReasonRemediationCircuitBreakerOpen)
 	}
 	ShutdownTargetBreaker(t.Context())
+}
+
+func TestWirePartitionGuardWithContextCancelsInFlightForensics(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	cs.PrependReactor("create", "events", func(ktesting.Action) (bool, runtime.Object, error) {
+		t.Error("must not emit Warning Event after baseCtx canceled")
+		return true, nil, errors.New("should not emit event after baseCtx canceled")
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	baseCtx, baseCancel := context.WithCancel(t.Context())
+	defer baseCancel()
+
+	// Block CapturePartitionForensics's initial node list call until the
+	// dispatcher's own child context cancels, proving partitionHookDispatcher
+	// derives its ctx from baseCtx rather than context.Background().
+	var listBlocked sync.Once
+	listEntered := make(chan struct{})
+	dispCtxCanceled := make(chan struct{})
+	cs.PrependReactor("list", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+		listBlocked.Do(func() {
+			close(listEntered)
+			partitionDispatcherMu.Lock()
+			disp := partitionDispatcher
+			partitionDispatcherMu.Unlock()
+			<-disp.ctx.Done()
+			close(dispCtxCanceled)
+		})
+		return true, nil, context.Canceled
+	})
+
+	t.Cleanup(func() {
+		ShutdownPartitionGuard(context.Background())
+		heal.ShutdownEscalation(context.Background())
+		_ = heal.ConfigureEscalation(heal.EscalationConfig{})
+		heal.ConfigurePartitionGuard(heal.PartitionGuardConfig{})
+		metrics.HealPartitionGuardFrozen.Set(0)
+	})
+
+	if err := heal.ConfigureEscalation(heal.EscalationConfig{WebhookURL: srv.URL}); err != nil {
+		t.Fatalf("ConfigureEscalation: %v", err)
+	}
+	heal.ConfigurePartitionGuard(heal.DefaultPartitionGuardConfig())
+	WirePartitionGuardWithContext(baseCtx, cs, "node-ops")
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	workers := []corev1.Node{
+		{ObjectMeta: metav1.ObjectMeta{Name: "w0"}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "w1"}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}},
+	}
+	heal.ObserveClusterNodes(workers, now)
+	workers[0].Status.Conditions[0].Status = corev1.ConditionFalse
+	workers[1].Status.Conditions[0].Status = corev1.ConditionFalse
+	heal.ObserveClusterNodes(workers, now.Add(time.Minute))
+
+	select {
+	case <-listEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("partition guard forensics did not start asynchronously")
+	}
+
+	// Simulate leader lease loss cancelling workCtx: the dispatcher's child
+	// context cancels immediately and skips Warning Event emission.
+	baseCancel()
+	select {
+	case <-dispCtxCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("partitionHookDispatcher.ctx did not cancel when baseCtx canceled")
+	}
+
+	flushPartitionGuard(t.Context())
+	ShutdownPartitionGuard(t.Context())
+	evs, err := cs.EventsV1().Events("node-ops").List(t.Context(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	if len(evs.Items) != 0 {
+		t.Fatalf("expected 0 Warning Events after baseCtx canceled, got %d", len(evs.Items))
+	}
 }

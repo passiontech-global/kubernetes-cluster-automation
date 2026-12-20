@@ -157,20 +157,27 @@ func TestRunBindsAndShutsDown(t *testing.T) {
 // stubSubsystem records that Run was invoked and blocks until ctx is
 // cancelled — the contract every subsystem implements.
 type stubSubsystem struct {
-	ran    atomic.Bool
-	doneCh chan struct{}
+	ran       atomic.Bool
+	startedCh chan struct{}
+	doneCh    chan struct{}
 }
 
 func (s *stubSubsystem) Name() string { return "stub" }
 func (s *stubSubsystem) Run(ctx context.Context) {
 	s.ran.Store(true)
+	if s.startedCh != nil {
+		close(s.startedCh)
+	}
 	<-ctx.Done()
 	close(s.doneCh)
 }
 
 func TestRunStartsSubsystems(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	sub := &stubSubsystem{doneCh: make(chan struct{})}
+	sub := &stubSubsystem{
+		startedCh: make(chan struct{}),
+		doneCh:    make(chan struct{}),
+	}
 	a := New(Config{
 		MetricsAddr: "127.0.0.1:0",
 		ProbeAddr:   "127.0.0.1:0",
@@ -181,13 +188,10 @@ func TestRunStartsSubsystems(t *testing.T) {
 	go func() { done <- a.Run(ctx) }()
 
 	deadline := time.After(5 * time.Second)
-	for !sub.ran.Load() {
-		select {
-		case <-deadline:
-			t.Fatal("subsystem Run was not started")
-		default:
-			time.Sleep(5 * time.Millisecond)
-		}
+	select {
+	case <-sub.startedCh:
+	case <-deadline:
+		t.Fatal("subsystem Run was not started")
 	}
 	cancel()
 	select {
@@ -250,6 +254,7 @@ func TestRegistryAndNodeName(t *testing.T) {
 // subsystem instead of letting the goroutine die.
 type panicOnceSubsystem struct {
 	calls  atomic.Int32
+	first  chan struct{} // closed on the first Run invocation before panicking
 	second chan struct{} // closed on the second Run invocation
 }
 
@@ -257,6 +262,9 @@ func (s *panicOnceSubsystem) Name() string { return "panic-once" }
 
 func (s *panicOnceSubsystem) Run(ctx context.Context) {
 	if s.calls.Add(1) == 1 {
+		if s.first != nil {
+			close(s.first)
+		}
 		panic("boom")
 	}
 	select {
@@ -269,7 +277,10 @@ func (s *panicOnceSubsystem) Run(ctx context.Context) {
 
 func TestRunRecoversSubsystemPanic(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	sub := &panicOnceSubsystem{second: make(chan struct{})}
+	sub := &panicOnceSubsystem{
+		first:  make(chan struct{}),
+		second: make(chan struct{}),
+	}
 	a := New(Config{
 		MetricsAddr: "127.0.0.1:0",
 		ProbeAddr:   "127.0.0.1:0",
@@ -282,15 +293,12 @@ func TestRunRecoversSubsystemPanic(t *testing.T) {
 	// The panic is recovered synchronously — the agent must NOT have
 	// returned while the supervisor waits out its restart backoff.
 	deadline := time.After(10 * time.Second)
-	for sub.calls.Load() != 1 {
-		select {
-		case err := <-done:
-			t.Fatalf("agent exited after subsystem panic: %v", err)
-		case <-deadline:
-			t.Fatal("subsystem was never started")
-		default:
-			time.Sleep(5 * time.Millisecond)
-		}
+	select {
+	case <-sub.first:
+	case err := <-done:
+		t.Fatalf("agent exited after subsystem panic: %v", err)
+	case <-deadline:
+		t.Fatal("subsystem was never started")
 	}
 	// Supervisor restart backoff starts at 5s — poll until the
 	// second Run invocation rather than sleeping a fixed interval.
@@ -828,6 +836,8 @@ func (s *onStartCheckSubsystem) Run(ctx context.Context) {
 
 func TestAgentRunsOnStartSynchronouslyBeforeSubsystems(t *testing.T) {
 	var onStartDone atomic.Bool
+	onStartEntered := make(chan struct{})
+	onStartRelease := make(chan struct{})
 	subDone := make(chan bool, 1)
 	sub := &onStartCheckSubsystem{
 		onRun: func(bool) {
@@ -842,8 +852,9 @@ func TestAgentRunsOnStartSynchronouslyBeforeSubsystems(t *testing.T) {
 		ProbeAddr:   "127.0.0.1:0",
 		Subsystems:  []Subsystem{sub},
 		OnStart: func(context.Context) {
-			// Simulate brief synchronous setup (like ClusterCensus.Start).
-			time.Sleep(20 * time.Millisecond)
+			// Hold OnStart open until the test verifies subsystems haven't started yet.
+			close(onStartEntered)
+			<-onStartRelease
 			onStartDone.Store(true)
 		},
 	})
@@ -851,6 +862,18 @@ func TestAgentRunsOnStartSynchronouslyBeforeSubsystems(t *testing.T) {
 	defer cancel()
 	runDone := make(chan error, 1)
 	go func() { runDone <- a.Run(ctx) }()
+
+	select {
+	case <-onStartEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnStart was not invoked")
+	}
+	select {
+	case <-subDone:
+		t.Fatal("subsystem Run started while OnStart was still blocked")
+	default:
+	}
+	close(onStartRelease)
 
 	select {
 	case sawOnStart := <-subDone:

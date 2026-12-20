@@ -3,7 +3,7 @@ package bridge
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"fmt"
 	"io"
 	"log/slog"
@@ -26,17 +26,12 @@ func TestWave1H1DeprecatedDefaultsWarningsAndMetric(t *testing.T) {
 		t.Setenv("TELEGRAM_CHAT_ID", "")
 		t.Setenv("TELEGRAM_THREAD_ID", "")
 
-		// Unset TELEGRAM_THREAD_ID properly via os.Unsetenv? No, t.Setenv can't unset;
-		// verify explicit empty thread ID disables default while unset uses default.
-		cfgExplicitEmpty := ConfigFromEnv()
-		if !cfgExplicitEmpty.TelegramChatIDUsingDefault {
-			t.Fatal("expected TelegramChatIDUsingDefault=true when TELEGRAM_CHAT_ID is empty")
+		cfgEmpty := ConfigFromEnv()
+		if cfgEmpty.TelegramChatID != "" {
+			t.Fatalf("expected empty TelegramChatID when TELEGRAM_CHAT_ID is empty, got %q", cfgEmpty.TelegramChatID)
 		}
-		if cfgExplicitEmpty.TelegramThreadIDUsingDefault {
-			t.Fatal("expected TelegramThreadIDUsingDefault=false when TELEGRAM_THREAD_ID is explicitly empty")
-		}
-		if cfgExplicitEmpty.TelegramThreadID != "" {
-			t.Fatalf("expected empty TelegramThreadID when explicitly set empty, got %q", cfgExplicitEmpty.TelegramThreadID)
+		if cfgEmpty.TelegramThreadID != "" {
+			t.Fatalf("expected empty TelegramThreadID when TELEGRAM_THREAD_ID is empty, got %q", cfgEmpty.TelegramThreadID)
 		}
 
 		oldLog := slog.Default()
@@ -48,18 +43,17 @@ func TestWave1H1DeprecatedDefaultsWarningsAndMetric(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		errCh := make(chan error, 1)
 		cfg := Config{
-			Host:                         "127.0.0.1",
-			Port:                         port,
-			HolmesURL:                    "http://holmes.local/api/chat",
-			TelegramChatID:               defaultTelegramChatID,
-			TelegramThreadID:             "not-a-number",
-			TelegramChatIDUsingDefault:   true,
-			TelegramThreadIDUsingDefault: true,
+			Host:             "127.0.0.1",
+			Port:             port,
+			HolmesURL:        "http://holmes.local/api/chat",
+			TelegramBotToken: "tok",
+			TelegramThreadID: "not-a-number",
 		}
 		go func() { errCh <- Run(ctx, cfg) }()
 
 		client := &http.Client{Timeout: time.Second}
 		var metricsBody string
+		var readyzStatus int
 		for range 40 {
 			req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/metrics", port), nil)
 			resp, err := client.Do(req)
@@ -68,6 +62,11 @@ func TestWave1H1DeprecatedDefaultsWarningsAndMetric(t *testing.T) {
 				_ = resp.Body.Close()
 				if resp.StatusCode == http.StatusOK {
 					metricsBody = string(raw)
+					rreq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/readyz", port), nil)
+					if rresp, rerr := client.Do(rreq); rerr == nil {
+						readyzStatus = rresp.StatusCode
+						_ = rresp.Body.Close()
+					}
 					break
 				}
 			}
@@ -78,20 +77,24 @@ func TestWave1H1DeprecatedDefaultsWarningsAndMetric(t *testing.T) {
 			t.Fatalf("Run error: %v", err)
 		}
 
-		for _, want := range []string{
-			`holmes_bridge_deprecated_defaults_active{kind="unauthenticated_webhooks"} 1`,
-			`holmes_bridge_deprecated_defaults_active{kind="telegram_chat_id_default"} 1`,
-			`holmes_bridge_deprecated_defaults_active{kind="telegram_thread_id_default"} 1`,
+		if readyzStatus != http.StatusServiceUnavailable {
+			t.Fatalf("expected /readyz 503 when TELEGRAM_CHAT_ID is empty, got %d", readyzStatus)
+		}
+		if want := `holmes_bridge_deprecated_defaults_active{kind="unauthenticated_webhooks"} 1`; !strings.Contains(metricsBody, want) {
+			t.Fatalf("metrics missing %q:\n%s", want, metricsBody)
+		}
+		for _, unwanted := range []string{
+			`kind="telegram_chat_id_default"`,
+			`kind="telegram_thread_id_default"`,
 		} {
-			if !strings.Contains(metricsBody, want) {
-				t.Fatalf("metrics missing %q:\n%s", want, metricsBody)
+			if strings.Contains(metricsBody, unwanted) {
+				t.Fatalf("metrics unexpectedly contained removed gauge %q:\n%s", unwanted, metricsBody)
 			}
 		}
 		logs := logBuf.String()
 		for _, want := range []string{
 			"DEPRECATION: WEBHOOK_AUTH_TOKEN is unset",
-			"DEPRECATION: TELEGRAM_CHAT_ID is unset",
-			"DEPRECATION: TELEGRAM_THREAD_ID is unset",
+			"TELEGRAM_CHAT_ID is unset",
 			"TELEGRAM_THREAD_ID is not numeric",
 		} {
 			if !strings.Contains(logs, want) {
@@ -105,17 +108,17 @@ func TestWave1H1DeprecatedDefaultsWarningsAndMetric(t *testing.T) {
 			AllowUnauthenticatedWebhooks: true,
 			TelegramChatID:               "-100999",
 			TelegramThreadID:             "42",
-			TelegramChatIDUsingDefault:   false,
-			TelegramThreadIDUsingDefault: false,
 		}, nil)
 		metrics := b.RenderPrometheus()
-		for _, want := range []string{
-			`holmes_bridge_deprecated_defaults_active{kind="unauthenticated_webhooks"} 0`,
-			`holmes_bridge_deprecated_defaults_active{kind="telegram_chat_id_default"} 0`,
-			`holmes_bridge_deprecated_defaults_active{kind="telegram_thread_id_default"} 0`,
+		if want := `holmes_bridge_deprecated_defaults_active{kind="unauthenticated_webhooks"} 0`; !strings.Contains(metrics, want) {
+			t.Fatalf("metrics missing %q:\n%s", want, metrics)
+		}
+		for _, unwanted := range []string{
+			`kind="telegram_chat_id_default"`,
+			`kind="telegram_thread_id_default"`,
 		} {
-			if !strings.Contains(metrics, want) {
-				t.Fatalf("metrics missing %q:\n%s", want, metrics)
+			if strings.Contains(metrics, unwanted) {
+				t.Fatalf("metrics unexpectedly contained removed gauge %q:\n%s", unwanted, metrics)
 			}
 		}
 	})
@@ -125,7 +128,7 @@ func TestWave1H1DeprecatedDefaultsWarningsAndMetric(t *testing.T) {
 		var gotPayload map[string]any
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var p map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&p)
+			_ = json.UnmarshalRead(r.Body, &p)
 			mu.Lock()
 			gotPayload = p
 			mu.Unlock()
@@ -254,7 +257,7 @@ func TestWave1H3ShutdownStormBypassAndFastPathDrainAlignment(t *testing.T) {
 			_, _ = w.Write([]byte(`{"analysis":"should not run"}`))
 		case strings.Contains(r.URL.Path, "/sendMessage"):
 			var p map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&p)
+			_ = json.UnmarshalRead(r.Body, &p)
 			tgMu.Lock()
 			tgBodies = append(tgBodies, strVal(p["text"]))
 			tgMu.Unlock()

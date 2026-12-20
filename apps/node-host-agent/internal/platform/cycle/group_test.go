@@ -17,25 +17,37 @@ import (
 // and RunAll returns only after ctx cancel, with the children
 // actually unwound (Every runners exit on ctx.Done).
 func TestRunAllRunsEveryLoop(t *testing.T) {
-	var a, b atomic.Int64
+	aCh, bCh := make(chan struct{}, 1), make(chan struct{}, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
 		RunAll(ctx,
-			Every("a", time.Hour, func(context.Context) { a.Add(1) }),
-			Every("b", time.Hour, func(context.Context) { b.Add(1) }),
+			Every("a", time.Hour, func(context.Context) {
+				select {
+				case aCh <- struct{}{}:
+				default:
+				}
+			}),
+			Every("b", time.Hour, func(context.Context) {
+				select {
+				case bCh <- struct{}{}:
+				default:
+				}
+			}),
 		)
 		close(done)
 	}()
 
 	deadline := time.After(5 * time.Second)
-	for a.Load() != 1 || b.Load() != 1 {
-		select {
-		case <-deadline:
-			t.Fatalf("loops never ran: a=%d b=%d", a.Load(), b.Load())
-		default:
-			time.Sleep(5 * time.Millisecond)
-		}
+	select {
+	case <-aCh:
+	case <-deadline:
+		t.Fatal("loop a never ran")
+	}
+	select {
+	case <-bCh:
+	case <-deadline:
+		t.Fatal("loop b never ran")
 	}
 	cancel()
 	select {
@@ -48,25 +60,27 @@ func TestRunAllRunsEveryLoop(t *testing.T) {
 // TestRunAllSurvivesChildPanic: Spawn recovers a panicking child — a
 // dead loop must neither kill the group nor its sibling.
 func TestRunAllSurvivesChildPanic(t *testing.T) {
-	var ok atomic.Int64
+	okCh := make(chan struct{}, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
 		RunAll(ctx,
 			Every("panics", time.Hour, func(context.Context) { panic("boom") }),
-			Every("lives", time.Hour, func(context.Context) { ok.Add(1) }),
+			Every("lives", time.Hour, func(context.Context) {
+				select {
+				case okCh <- struct{}{}:
+				default:
+				}
+			}),
 		)
 		close(done)
 	}()
 
 	deadline := time.After(5 * time.Second)
-	for ok.Load() != 1 {
-		select {
-		case <-deadline:
-			t.Fatal("sibling loop did not run")
-		default:
-			time.Sleep(5 * time.Millisecond)
-		}
+	select {
+	case <-okCh:
+	case <-deadline:
+		t.Fatal("sibling loop did not run")
 	}
 	// One child is dead but the group must keep parking on ctx —
 	// Run must not return while ctx is live (supervisor contract).
@@ -110,24 +124,26 @@ func TestRunAllReturnsWhenAllChildrenExit(t *testing.T) {
 // TestRunAllParksWhileOneLoopLives: one clean-exiting loop is logged
 // and left dead, but the group still blocks on ctx for the survivor.
 func TestRunAllParksWhileOneLoopLives(t *testing.T) {
-	var alive atomic.Int64
+	aliveCh := make(chan struct{}, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
 		RunAll(ctx,
 			exitLoop{"quits"},
-			Every("alive", time.Hour, func(context.Context) { alive.Add(1) }),
+			Every("alive", time.Hour, func(context.Context) {
+				select {
+				case aliveCh <- struct{}{}:
+				default:
+				}
+			}),
 		)
 		close(done)
 	}()
 	deadline := time.After(5 * time.Second)
-	for alive.Load() != 1 {
-		select {
-		case <-deadline:
-			t.Fatal("surviving loop never ran")
-		default:
-			time.Sleep(5 * time.Millisecond)
-		}
+	select {
+	case <-aliveCh:
+	case <-deadline:
+		t.Fatal("surviving loop never ran")
 	}
 	select {
 	case <-done:
@@ -146,9 +162,14 @@ func TestRunAllParksWhileOneLoopLives(t *testing.T) {
 // the loop keeps ticking — the safeCycle semantics.
 func TestEverySafeRecoversTickPanic(t *testing.T) {
 	var calls, panics atomic.Int64
+	reached := make(chan struct{})
 	r := EverySafe("safe", 10*time.Millisecond, func(context.Context) {
-		if calls.Add(1) == 1 {
+		n := calls.Add(1)
+		if n == 1 {
 			panic("first tick only")
+		}
+		if n == 3 {
+			close(reached)
 		}
 	}, func(name string, _ any) {
 		if name != "safe" {
@@ -169,14 +190,10 @@ func TestEverySafeRecoversTickPanic(t *testing.T) {
 		}
 	}()
 
-	deadline := time.After(5 * time.Second)
-	for calls.Load() < 3 {
-		select {
-		case <-deadline:
-			t.Fatalf("loop died after tick panic: calls=%d", calls.Load())
-		default:
-			time.Sleep(5 * time.Millisecond)
-		}
+	select {
+	case <-reached:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("loop died after tick panic: calls=%d", calls.Load())
 	}
 	if panics.Load() != 1 {
 		t.Fatalf("onPanic fired %d times, want 1", panics.Load())

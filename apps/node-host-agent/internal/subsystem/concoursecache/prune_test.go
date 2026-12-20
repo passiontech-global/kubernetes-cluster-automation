@@ -7,9 +7,8 @@ package concoursecache
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -563,35 +562,9 @@ func TestGoBuildGraceSurvivesSizeCap(t *testing.T) {
 
 func assertNoDuplicateJSONKeys(t *testing.T, line string) map[string]any {
 	t.Helper()
-	dec := json.NewDecoder(strings.NewReader(line))
-	tok, err := dec.Token()
-	if err != nil {
-		t.Fatalf("decode start token for %q: %v", line, err)
-	}
-	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
-		t.Fatalf("expected JSON object for %q, got %v", line, tok)
-	}
-	seen := make(map[string]any)
-	for dec.More() {
-		ktok, err := dec.Token()
-		if err != nil {
-			t.Fatalf("decode key token in %q: %v", line, err)
-		}
-		k, ok := ktok.(string)
-		if !ok {
-			t.Fatalf("expected string key in %q, got %T", line, ktok)
-		}
-		if _, dup := seen[k]; dup {
-			t.Fatalf("duplicate JSON log key %q in line: %s", k, line)
-		}
-		var val any
-		if err := dec.Decode(&val); err != nil {
-			t.Fatalf("decode value for %q in %q: %v", k, line, err)
-		}
-		seen[k] = val
-	}
-	if _, err := dec.Token(); err != nil && err != io.EOF {
-		t.Fatalf("decode closing brace in %q: %v", line, err)
+	var seen map[string]any
+	if err := json.Unmarshal([]byte(line), &seen); err != nil {
+		t.Fatalf("invalid JSON or duplicate key in %q: %v", line, err)
 	}
 	return seen
 }

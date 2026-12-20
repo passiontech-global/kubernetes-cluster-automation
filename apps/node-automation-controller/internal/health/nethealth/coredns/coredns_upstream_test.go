@@ -5,7 +5,7 @@ package coredns
 
 import (
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -494,7 +494,7 @@ func TestCoreDNSUpstreamG9HeadlessServiceFanoutObserveOnly(t *testing.T) {
 	var escEvts []heal.EscalationEvent
 	escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var ev heal.EscalationEvent
-		if json.NewDecoder(r.Body).Decode(&ev) == nil {
+		if json.UnmarshalRead(r.Body, &ev) == nil {
 			escMu.Lock()
 			escEvts = append(escEvts, ev)
 			escMu.Unlock()

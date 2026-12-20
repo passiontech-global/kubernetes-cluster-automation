@@ -251,14 +251,18 @@ func chownPGDir(root string) error {
 }
 
 func chownTree(root string, uid, gid int) error {
-	return filepath.WalkDir(root, func(p string, d fs.DirEntry, werr error) error {
+	dir, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+	return fs.WalkDir(dir.FS(), ".", func(rel string, d fs.DirEntry, werr error) error {
 		if werr != nil {
 			return werr
 		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return os.Lchown(p, uid, gid)
-		}
-		return os.Chown(p, uid, gid)
+		// Use root-scoped Lchown for every entry so symlink swaps cannot
+		// escape the PGDATA root (equivalent to Chown on non-symlinks).
+		return dir.Lchown(rel, uid, gid)
 	})
 }
 

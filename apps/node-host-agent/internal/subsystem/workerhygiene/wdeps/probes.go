@@ -47,7 +47,10 @@ func deletedFDStat(path string) (dev, ino uint64, size int64, ok bool) {
 // transport settings probee uses.
 var kubeletMetricsClient = func() *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // curl -ks parity
+	tr.TLSClientConfig = &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: true, //nolint:gosec // G402: loopback kubelet :10250 metrics probe whose cert lacks loopback SAN (curl -ks parity)
+	}
 	tr.IdleConnTimeout = 90 * time.Second
 	return &http.Client{Transport: tr}
 }()

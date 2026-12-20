@@ -1,7 +1,7 @@
 package security
 
 import (
-	"encoding/json"
+	json "encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -57,7 +57,7 @@ func cloudWIPromServer(t *testing.T, samples []map[string]any) *httptest.Server 
 			samples = []map[string]any{}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		_ = json.MarshalWrite(w, map[string]any{
 			"status": "success",
 			"data": map[string]any{
 				"resultType": "vector",

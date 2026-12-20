@@ -15,9 +15,12 @@ func TestName(t *testing.T) {
 }
 
 func TestEveryRunsImmediately(t *testing.T) {
-	var calls atomic.Int64
+	called := make(chan struct{}, 1)
 	r := Every("immediate", time.Hour, func(context.Context) {
-		calls.Add(1)
+		select {
+		case called <- struct{}{}:
+		default:
+		}
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -26,13 +29,10 @@ func TestEveryRunsImmediately(t *testing.T) {
 
 	// Interval is an hour — only the up-front call can have run.
 	deadline := time.After(5 * time.Second)
-	for calls.Load() != 1 {
-		select {
-		case <-deadline:
-			t.Fatal("fn never ran")
-		default:
-			time.Sleep(5 * time.Millisecond)
-		}
+	select {
+	case <-called:
+	case <-deadline:
+		t.Fatal("fn never ran")
 	}
 	cancel()
 	select {
@@ -44,8 +44,11 @@ func TestEveryRunsImmediately(t *testing.T) {
 
 func TestEveryTicksAtInterval(t *testing.T) {
 	var calls atomic.Int64
+	reached := make(chan struct{})
 	r := Every("ticks", 20*time.Millisecond, func(context.Context) {
-		calls.Add(1)
+		if calls.Add(1) == 3 {
+			close(reached)
+		}
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -62,22 +65,23 @@ func TestEveryTicksAtInterval(t *testing.T) {
 
 	// Immediate call + at least two ticks (~40ms) — generous deadline
 	// for slow CI.
-	deadline := time.After(5 * time.Second)
-	for calls.Load() < 3 {
-		select {
-		case <-deadline:
-			t.Fatalf("fn ran %d times, want >=3 (immediate + ticks)",
-				calls.Load())
-		default:
-			time.Sleep(5 * time.Millisecond)
-		}
+	select {
+	case <-reached:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("fn ran %d times, want >=3 (immediate + ticks)",
+			calls.Load())
 	}
 }
 
 func TestEveryStopsTickingAfterCancel(t *testing.T) {
 	var calls atomic.Int64
+	first := make(chan struct{}, 1)
 	r := Every("stop", 10*time.Millisecond, func(context.Context) {
 		calls.Add(1)
+		select {
+		case first <- struct{}{}:
+		default:
+		}
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -85,13 +89,10 @@ func TestEveryStopsTickingAfterCancel(t *testing.T) {
 	go func() { r.Run(ctx); close(done) }()
 
 	deadline := time.After(5 * time.Second)
-	for calls.Load() < 1 {
-		select {
-		case <-deadline:
-			t.Fatal("fn never ran")
-		default:
-			time.Sleep(5 * time.Millisecond)
-		}
+	select {
+	case <-first:
+	case <-deadline:
+		t.Fatal("fn never ran")
 	}
 	cancel()
 	select {
@@ -99,10 +100,18 @@ func TestEveryStopsTickingAfterCancel(t *testing.T) {
 	case <-deadline:
 		t.Fatal("Run did not return after cancel")
 	}
-	// Give any in-flight tick a moment, then confirm no more calls.
-	time.Sleep(30 * time.Millisecond)
+	// Run has already returned; drain any buffered first-call signal and
+	// confirm no residual tick fires after cancel.
+	select {
+	case <-first:
+	default:
+	}
 	got := calls.Load()
-	time.Sleep(30 * time.Millisecond)
+	select {
+	case <-first:
+		t.Fatalf("fn kept running after cancel: %d → %d", got, calls.Load())
+	case <-time.After(25 * time.Millisecond):
+	}
 	if calls.Load() != got {
 		t.Fatalf("fn kept running after cancel: %d → %d", got, calls.Load())
 	}

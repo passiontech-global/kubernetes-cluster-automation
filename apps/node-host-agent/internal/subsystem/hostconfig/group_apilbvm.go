@@ -76,26 +76,37 @@ func vmPath(livePath, stagedPath string) string {
 // stageCfgCandidate writes candidate bytes next to the live file
 // (same dir, so the throwaway container mounts exactly the candidate
 // a later same-fs promotion would land) and returns the staged path
-// under the HostRoot view. The caller removes it after validation.
-func stageCfgCandidate(livePath string, content []byte) (string, error) {
-	tmp, err := os.CreateTemp(filepath.Dir(livePath), ".haproxy.cfg-*")
+// under the HostRoot view plus a root-confined cleanup func.
+func stageCfgCandidate(livePath string, content []byte) (string, func(), error) {
+	dir := filepath.Clean(filepath.Dir(livePath))
+	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return "", err
+		return "", nil, err
+	}
+	tmp, err := os.CreateTemp(dir, ".haproxy.cfg-*")
+	if err != nil {
+		_ = root.Close()
+		return "", nil, err
+	}
+	base := filepath.Base(tmp.Name())
+	cleanup := func() {
+		_ = root.Remove(base)
+		_ = root.Close()
 	}
 	if _, err := tmp.Write(content); err != nil {
 		_ = tmp.Close()
-		_ = os.Remove(tmp.Name())
-		return "", err
+		cleanup()
+		return "", nil, err
 	}
 	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmp.Name())
-		return "", err
+		cleanup()
+		return "", nil, err
 	}
-	if err := os.Chmod(tmp.Name(), 0o644); err != nil {
-		_ = os.Remove(tmp.Name())
-		return "", err
+	if err := root.Chmod(base, 0o644); err != nil {
+		cleanup()
+		return "", nil, err
 	}
-	return tmp.Name(), nil
+	return filepath.Join(dir, base), cleanup, nil
 }
 
 func (c *cyc) groupAPILBVM() {
@@ -289,13 +300,13 @@ func (c *cyc) apiLBHaproxy(container, sockDir, socket string) {
 		// restart/reboot. runLong: docker run may pull the image
 		// first, which outlives the interactive budget on slow
 		// egress.
-		staged, err := stageCfgCandidate(r.hp(cfgPath), []byte(nb))
+		staged, cleanupStaged, err := stageCfgCandidate(r.hp(cfgPath), []byte(nb))
 		if err != nil {
 			c.err("api-lb-vm: staging candidate haproxy.cfg failed — live cfg untouched",
 				"cfg", cfgPath, "error", err)
 			return
 		}
-		defer func() { _ = os.Remove(staged) }()
+		defer cleanupStaged()
 		if out, err := r.runLong(ctx, "docker", "run", "--rm",
 			"-v", vmPath(cfgPath, staged)+":/tmp/haproxy.cfg:ro",
 			image, "haproxy", "-c", "-f", "/tmp/haproxy.cfg"); err != nil {

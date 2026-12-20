@@ -138,10 +138,17 @@ func TestSweepSnapshotListsUnderSweepCtx(t *testing.T) {
 	}
 
 	close(listRelease)
-	// Wait briefly for flight completion, then read cached census even with a dead ctx.
-	deadline := time.Now().Add(2 * time.Second)
-	for !sweepSnap(sweepCtx).pods.isSet() && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+	// Wait for flight completion, then read cached census even with a dead ctx.
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	for !sweepSnap(sweepCtx).pods.isSet() {
+		select {
+		case <-tick.C:
+		case <-timer.C:
+			t.Fatal("timed out waiting for pods snapshot flight completion")
+		}
 	}
 	if !cs.podListHadCtx || cs.podListCtxErr != nil {
 		t.Fatalf("pod LIST ran under ctx err=%v — the per-check "+

@@ -2,7 +2,7 @@ package apiserver
 
 import (
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"io"
 	"net/http"
@@ -48,7 +48,7 @@ func TestAPIServerAuditPipelineGuardSignalsEventsEscalationAndCleanup(t *testing
 	var escalated []heal.EscalationEvent
 	escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var ev heal.EscalationEvent
-		if json.NewDecoder(r.Body).Decode(&ev) == nil {
+		if json.UnmarshalRead(r.Body, &ev) == nil {
 			escMu.Lock()
 			escalated = append(escalated, ev)
 			escMu.Unlock()
@@ -210,7 +210,7 @@ func TestAPIServerAuditPipelineGuardCarryForwardOnCircuitOpenAndPartialError(t *
 			}}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		_ = json.MarshalWrite(w, map[string]any{
 			"status": "success",
 			"data":   map[string]any{"resultType": "vector", "result": res},
 		})

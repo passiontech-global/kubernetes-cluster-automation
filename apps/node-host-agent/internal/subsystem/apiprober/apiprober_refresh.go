@@ -119,7 +119,8 @@ func (p *Prober) refreshClient() {
 				p.client.CloseIdleConnections()
 			}
 			p.client = &http.Client{Transport: baseTransport(&tls.Config{
-				InsecureSkipVerify: true,
+				MinVersion:         tls.VersionTLS12,
+				InsecureSkipVerify: true, //nolint:gosec // G402: explicit opt-in InsecureTLS for direct backend IP probes without CA bundle
 				ServerName:         p.eff.tlsServerName,
 			})}
 			p.tlsServerName = p.eff.tlsServerName

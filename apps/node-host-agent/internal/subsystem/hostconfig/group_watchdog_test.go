@@ -664,7 +664,6 @@ func TestHostconfigCycleTimeoutBoundsCycleWithErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(2 * time.Millisecond)
 	if errs := r.CycleWithErrors(context.Background()); errs == 0 {
 		t.Fatal("expected CycleWithErrors > 0 when CycleTimeout already expired")
 	}

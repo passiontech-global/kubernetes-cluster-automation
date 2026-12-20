@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -571,12 +570,13 @@ func TestClockSkewINC11SlewVsStepGuards(t *testing.T) {
 				testutil.WriteFile(t, filepath.Join(f.deps.HostRoot, role.file), "role=true\n")
 				testutil.WriteFile(t, filepath.Join(f.deps.HostRoot, "usr", "bin", "chronyc"), "#!/bin/sh\n")
 				var stepped bool
-				var escalated atomic.Int32
-				var escBody string
+				escCh := make(chan string, 4)
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					b, _ := io.ReadAll(r.Body)
-					escBody = string(b)
-					escalated.Add(1)
+					select {
+					case escCh <- string(b):
+					default:
+					}
 					w.WriteHeader(http.StatusOK)
 				}))
 				defer srv.Close()
@@ -619,12 +619,13 @@ func TestClockSkewINC11SlewVsStepGuards(t *testing.T) {
 				if _, err := os.Stat(f.r.statePath(clockSteppedMarkerFile)); !os.IsNotExist(err) {
 					t.Fatalf("%s wrote clock-stepped-at despite slew-only", role.name)
 				}
-				deadline := time.Now().Add(2 * time.Second)
-				for escalated.Load() == 0 && time.Now().Before(deadline) {
-					time.Sleep(10 * time.Millisecond)
-				}
-				if escalated.Load() == 0 || !strings.Contains(escBody, "ClockSkewDetected") {
-					t.Fatalf("%s expected ClockSkewDetected escalation, count=%d body=%q", role.name, escalated.Load(), escBody)
+				select {
+				case escBody := <-escCh:
+					if !strings.Contains(escBody, "ClockSkewDetected") {
+						t.Fatalf("%s expected ClockSkewDetected escalation, body=%q", role.name, escBody)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatalf("%s expected ClockSkewDetected escalation, got none", role.name)
 				}
 			})
 		}

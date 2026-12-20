@@ -2,7 +2,7 @@ package main_test
 
 import (
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"fmt"
 	"net"
 	"net/http"

@@ -237,10 +237,11 @@ func countProcMapsLines(path string) (int64, error) {
 	hasBytes := false
 	for {
 		n, err := f.Read(buf)
-		if n > 0 {
+		if n > 0 && n <= len(buf) {
+			chunk := buf[:n]
 			hasBytes = true
-			lastByte = buf[n-1]
-			count += int64(bytes.Count(buf[:n], []byte{'\n'}))
+			lastByte = chunk[len(chunk)-1]
+			count += int64(bytes.Count(chunk, []byte{'\n'}))
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {

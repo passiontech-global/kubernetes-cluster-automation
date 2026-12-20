@@ -280,10 +280,24 @@ func TestFeederRunReturnsWhenMainPIDNeverAppears(t *testing.T) {
 
 	// A live context polls until cancellation: the interval timer
 	// re-arms between polls and ctx.Done cuts the wait short.
+	var polls atomic.Int32
+	polledTwice := make(chan struct{})
+	origExec := e.H.Cfg.HostExecFn
+	e.H.Cfg.HostExecFn = func(ctx context.Context, combined bool,
+		budget time.Duration, name string, args ...string) (string, error) {
+		if polls.Add(1) == 2 {
+			close(polledTwice)
+		}
+		return origExec(ctx, combined, budget, name, args...)
+	}
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { e.H.Feeder().Run(ctx2); close(done) }()
-	time.Sleep(20 * time.Millisecond)
+	select {
+	case <-polledTwice:
+	case <-time.After(5 * time.Second):
+		t.Fatal("feeder did not poll while MainPID unreadable")
+	}
 	cancel2()
 	select {
 	case <-done:

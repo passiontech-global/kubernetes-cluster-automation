@@ -6,7 +6,7 @@ package bridge
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	json "encoding/json/v2"
 	"fmt"
 	"strings"
 	"sync"
@@ -311,7 +311,7 @@ func AlertmanagerDedupKey(alert map[string]any) string {
 	for k, v := range labels {
 		strMap[k] = strVal(v)
 	}
-	canon, _ := json.Marshal(strMap) // Go encoding/json sorts map keys deterministically
+	canon, _ := json.Marshal(strMap, json.Deterministic(true)) // sort map keys deterministically for stable hash
 	sum := sha256.Sum256(canon)
 	return fmt.Sprintf("am:labels:%s:%s", strVal(labels["alertname"]), hex.EncodeToString(sum[:])[:16])
 }

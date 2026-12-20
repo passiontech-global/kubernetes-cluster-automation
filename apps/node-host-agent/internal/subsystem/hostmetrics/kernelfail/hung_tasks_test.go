@@ -2,7 +2,7 @@ package kernelfail
 
 import (
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -22,14 +22,19 @@ func TestKernelHungTasksCapturesTop5DStateAndWchanClass(t *testing.T) {
 		mu       sync.Mutex
 		received []escalate.SelfHealPayload
 	)
+	gotCh := make(chan struct{}, 4)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var p escalate.SelfHealPayload
-		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+		if err := json.UnmarshalRead(r.Body, &p); err != nil {
 			t.Errorf("decode payload: %v", err)
 		}
 		mu.Lock()
 		received = append(received, p)
 		mu.Unlock()
+		select {
+		case gotCh <- struct{}{}:
+		default:
+		}
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
@@ -74,15 +79,10 @@ func TestKernelHungTasksCapturesTop5DStateAndWchanClass(t *testing.T) {
 	f.r.deps.Store.Enter(latchdefs.LatchDStateStorm, "count=6 runtime=0 wchan_class=remote_storage")
 	f.r.updateHungTasks(context.Background())
 
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		n := len(received)
-		mu.Unlock()
-		if n > 0 {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
+	select {
+	case <-gotCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for escalation payload")
 	}
 
 	mu.Lock()

@@ -117,8 +117,17 @@ func (c *RunTmpfsCheck) runTmpfsGuardWithEnv(ctx context.Context, e *wdeps.Cycle
 	// differs from the walk root's is a different filesystem —
 	// SkipDir prunes it (and everything beneath) outright.
 	rootDir := c.d.Cfg.Disk.HostRunDir
+	root, rootErr := os.OpenRoot(rootDir)
+	if rootErr != nil {
+		if cleaned {
+			c.recordRunTmpfsClean(used, 0)
+		}
+		return false
+	}
+	defer func() { _ = root.Close() }()
+
 	rootDev, rootDevOK := uint64(0), false
-	if rootSt, serr := os.Stat(rootDir); serr == nil {
+	if rootSt, serr := root.Stat("."); serr == nil {
 		if rst, ok := rootSt.Sys().(*syscall.Stat_t); ok {
 			rootDev, rootDevOK = rst.Dev, true
 		}
@@ -144,21 +153,21 @@ func (c *RunTmpfsCheck) runTmpfsGuardWithEnv(ctx context.Context, e *wdeps.Cycle
 	// cycle (deleting blind could unlink a live spool file).
 	var openFDs map[fdID]struct{}
 	openFDsDone, openFDsOK := false, true
-	_ = filepath.WalkDir(rootDir,
-		func(path string, de fs.DirEntry, err error) error {
+	_ = fs.WalkDir(root.FS(), ".",
+		func(rel string, de fs.DirEntry, err error) error {
 			if err != nil {
 				return nil //nolint:nilerr // unreadable entries are skipped, never fatal
 			}
 			if removed >= runTmpfsSweepMax {
 				return fs.SkipAll
 			}
-			if de.IsDir() && path != rootDir {
+			if de.IsDir() && rel != "." {
 				dfi, derr := de.Info()
 				if derr != nil {
-					return filepath.SkipDir
+					return fs.SkipDir
 				}
 				if runTmpfsForeignDev(dfi, rootDev, rootDevOK) {
-					return filepath.SkipDir
+					return fs.SkipDir
 				}
 				return nil
 			}
@@ -187,10 +196,10 @@ func (c *RunTmpfsCheck) runTmpfsGuardWithEnv(ctx context.Context, e *wdeps.Cycle
 				// the ≥80% emergency this sweep serves.
 				c.d.State.AppendLog(fmt.Sprintf(
 					"SKIP open-fd %s — held open, not an orphan; sweep left it alone",
-					path))
+					filepath.Join(rootDir, rel)))
 				return nil
 			}
-			if rerr := os.Remove(path); rerr == nil {
+			if rerr := root.Remove(rel); rerr == nil {
 				removed++
 				cleaned = true
 			}

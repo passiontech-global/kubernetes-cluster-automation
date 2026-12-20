@@ -3,7 +3,6 @@ package main_test
 import (
 	"archive/tar"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -2505,5 +2504,4 @@ exit 0
 	})
 }
 
-var _ = json.Marshal
 var _ = exec.Command

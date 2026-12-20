@@ -512,6 +512,21 @@ func TestKineCNPGTLSConfigAndVerification(t *testing.T) {
 			if err != nil {
 				t.Fatalf("buildPGXConfig: %v", err)
 			}
+			if pcfg.TLSConfig.VerifyConnection == nil {
+				t.Fatalf("%s with Secret CA must set VerifyConnection (G123)", mode)
+			}
+			if pcfg.TLSConfig.VerifyPeerCertificate != nil {
+				t.Fatalf("%s with Secret CA must not use deprecated VerifyPeerCertificate", mode)
+			}
+			if !pcfg.TLSConfig.SessionTicketsDisabled {
+				t.Fatalf("%s with Secret CA must set SessionTicketsDisabled", mode)
+			}
+			if pcfg.TLSConfig.MinVersion < tls.VersionTLS12 {
+				t.Fatalf("%s MinVersion = %#x, want >= TLS 1.2", mode, pcfg.TLSConfig.MinVersion)
+			}
+			if err := pcfg.TLSConfig.VerifyConnection(tls.ConnectionState{}); err == nil {
+				t.Fatalf("%s VerifyConnection must reject empty PeerCertificates", mode)
+			}
 			if err := verifyTLSHandshakeWithConfig(t, trustedLeafNoSAN, pcfg.TLSConfig); err != nil {
 				t.Fatalf("%s expected trusted CA leaf without SAN to succeed, got %v", mode, err)
 			}

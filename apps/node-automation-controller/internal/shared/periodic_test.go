@@ -613,13 +613,24 @@ func TestPeriodicLiveness(t *testing.T) {
 		go func() { done <- p.Start(pctx) }()
 
 		<-nextStarted
-		// Give Start a moment to store the updated staleAfter before waitTimer.
-		time.Sleep(15 * time.Millisecond)
-		// Advance past original 100ms floor, still inside 2*5s+20ms budget.
+		// Advance past original 100ms floor, still inside 2*5s+20ms budget, and
+		// wait deterministically for Start to store the grown staleAfter.
 		fakeNow.Add(int64(2 * time.Second))
-		if err := l.Check(nil); err != nil {
-			cancel()
-			t.Fatalf("adaptive loop Check = %v, want nil with grown staleAfter", err)
+		tick := time.NewTicker(time.Millisecond)
+		defer tick.Stop()
+		deadline := time.NewTimer(2 * time.Second)
+		defer deadline.Stop()
+		for {
+			if err := l.Check(nil); err == nil {
+				break
+			}
+			select {
+			case <-tick.C:
+			case <-deadline.C:
+				err := l.Check(nil)
+				cancel()
+				t.Fatalf("adaptive loop Check = %v, want nil with grown staleAfter", err)
+			}
 		}
 		cancel()
 		<-done

@@ -6,7 +6,7 @@
 package kube
 
 import (
-	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -39,9 +39,17 @@ func JSONSize(v any) (int64, error) {
 	}
 	w := &countingWriter{}
 	// Disable map-key sorting: JSON byte length is invariant to key
-	// order, and DefaultOptionsV1 enables Deterministic(true) which
-	// needlessly sorts large OpenAPI schema maps.
-	if err := jsonv2.MarshalWrite(w, v, jsonv1.DefaultOptionsV1(), jsonv2.Deterministic(false)); err != nil {
+	// order, avoiding needless sorting of large OpenAPI schema maps,
+	// while matching Kubernetes wire encoding (HTML/JS escaping and
+	// nil maps/slices encoded as null).
+	if err := jsonv2.MarshalWrite(
+		w, v,
+		jsonv2.Deterministic(false),
+		jsonv2.FormatNilMapAsNull(true),
+		jsonv2.FormatNilSliceAsNull(true),
+		jsontext.EscapeForHTML(true),
+		jsontext.EscapeForJS(true),
+	); err != nil {
 		return 0, err
 	}
 	return w.n, nil

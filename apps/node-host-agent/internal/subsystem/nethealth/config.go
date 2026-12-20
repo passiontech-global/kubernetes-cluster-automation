@@ -440,7 +440,10 @@ func (c *Config) applyDefaults() {
 		// hostNetwork: true.
 		var hostHTTPClient *http.Client
 		if useHostNetNS {
-			tr := httpx.PooledTransport(0, &tls.Config{InsecureSkipVerify: true})
+			tr := httpx.PooledTransport(0, &tls.Config{
+				MinVersion:         tls.VersionTLS12,
+				InsecureSkipVerify: true, //nolint:gosec // G402: host-netns loopback/local-interface probe parity with probee.HTTPGet
+			})
 			tr.DialContext = func(dctx context.Context, network, addr string) (net.Conn, error) {
 				d := net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
 				return dialInNetNS(true, inNetNS, &d, dctx, network, addr)

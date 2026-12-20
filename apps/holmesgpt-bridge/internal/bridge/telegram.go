@@ -7,7 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"html"
@@ -657,7 +657,7 @@ func (b *Bridge) extractTelegramRetryAfter(hdr http.Header, body []byte) time.Du
 			RetryAfter *float64 `json:"retry_after"`
 		} `json:"parameters"`
 	}
-	if json.Unmarshal(body, &parsed) == nil && parsed.Parameters.RetryAfter != nil && *parsed.Parameters.RetryAfter >= 0 {
+	if json.Unmarshal(body, &parsed, json.MatchCaseInsensitiveNames(true)) == nil && parsed.Parameters.RetryAfter != nil && *parsed.Parameters.RetryAfter >= 0 {
 		ra = time.Duration(*parsed.Parameters.RetryAfter * float64(time.Second))
 	}
 	if ra <= 0 {
@@ -783,7 +783,7 @@ func (b *Bridge) sendTelegramMessage(ctx context.Context, text, parseMode string
 			OK          bool   `json:"ok"`
 			Description string `json:"description"`
 		}
-		if err := json.Unmarshal(body, &tgResp); err != nil {
+		if err := json.Unmarshal(body, &tgResp, json.MatchCaseInsensitiveNames(true)); err != nil {
 			return fmt.Errorf("telegram invalid JSON response: %w", err)
 		}
 		if !tgResp.OK {

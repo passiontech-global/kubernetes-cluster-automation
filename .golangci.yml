@@ -616,7 +616,7 @@ linters:
       checks: ["all", "-QF*", "-ST1000", "-ST1020"]
 
     gosec:
-      excludes: [G101, G106, G115, G122, G123, G204, G301, G302, G304, G306, G402, G404, G602, G703]
+      excludes: [G101, G115, G204, G301, G302, G304, G306, G404]
 
   exclusions:
     rules:

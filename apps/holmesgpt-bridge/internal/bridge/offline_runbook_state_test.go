@@ -2,7 +2,7 @@ package bridge
 
 import (
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -67,7 +67,7 @@ func TestOfflineRunbookFallback(t *testing.T) {
 
 		tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var payload map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&payload)
+			_ = json.UnmarshalRead(r.Body, &payload)
 			mu.Lock()
 			if txt, ok := payload["text"].(string); ok {
 				tgTexts = append(tgTexts, txt)
@@ -238,7 +238,7 @@ func TestClusterStateContextEnrichment(t *testing.T) {
 			var req struct {
 				Ask string `json:"ask"`
 			}
-			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.UnmarshalRead(r.Body, &req)
 			mu.Lock()
 			gotPrompt = req.Ask
 			mu.Unlock()

@@ -153,16 +153,24 @@ func buildPGXConfigWithLog(log logr.Logger, cfg dbConnConfig) (*pgx.ConnConfig, 
 			tlsCopy = &tls.Config{MinVersion: tls.VersionTLS12}
 		}
 		tlsCopy.RootCAs = pool
+		if tlsCopy.MinVersion < tls.VersionTLS12 {
+			tlsCopy.MinVersion = tls.VersionTLS12
+		}
 		switch sslMode {
 		case "require", "verify-ca":
 			// Both sslmode=require with an explicit CA and sslmode=verify-ca
 			// verify the server cert chain against the Secret CA without
 			// requiring a hostname/IP SAN match (libpq verify-ca semantics).
+			// Use VerifyConnection (not VerifyPeerCertificate) and disable
+			// session tickets so resumed TLS sessions cannot bypass CA verification.
 			tlsCopy.InsecureSkipVerify = true
-			tlsCopy.VerifyPeerCertificate = verifyPeerCertChain(pool)
+			tlsCopy.SessionTicketsDisabled = true
+			tlsCopy.VerifyPeerCertificate = nil
+			tlsCopy.VerifyConnection = verifyPeerCertChain(pool)
 		case "verify-full":
 			tlsCopy.InsecureSkipVerify = false
 			tlsCopy.VerifyPeerCertificate = nil
+			tlsCopy.VerifyConnection = nil
 			if tlsCopy.ServerName == "" {
 				tlsCopy.ServerName = host
 			}
@@ -184,27 +192,19 @@ func buildPGXConfigWithLog(log logr.Logger, cfg dbConnConfig) (*pgx.ConnConfig, 
 	return pcfg, nil
 }
 
-func verifyPeerCertChain(roots *x509.CertPool) func([][]byte, [][]*x509.Certificate) error {
-	return func(certificates [][]byte, _ [][]*x509.Certificate) error {
-		if len(certificates) == 0 {
+func verifyPeerCertChain(roots *x509.CertPool) func(tls.ConnectionState) error {
+	return func(cs tls.ConnectionState) error {
+		if len(cs.PeerCertificates) == 0 {
 			return errors.New("server presented no TLS certificates")
-		}
-		certs := make([]*x509.Certificate, len(certificates))
-		for i, asn1Data := range certificates {
-			cert, err := x509.ParseCertificate(asn1Data)
-			if err != nil {
-				return fmt.Errorf("parse server certificate: %w", err)
-			}
-			certs[i] = cert
 		}
 		opts := x509.VerifyOptions{
 			Roots:         roots,
 			Intermediates: x509.NewCertPool(),
 		}
-		for _, cert := range certs[1:] {
+		for _, cert := range cs.PeerCertificates[1:] {
 			opts.Intermediates.AddCert(cert)
 		}
-		_, err := certs[0].Verify(opts)
+		_, err := cs.PeerCertificates[0].Verify(opts)
 		return err
 	}
 }

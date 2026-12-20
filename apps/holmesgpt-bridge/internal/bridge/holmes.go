@@ -5,7 +5,7 @@ package bridge
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
@@ -95,7 +95,7 @@ func (b *Bridge) callHolmes(ctx context.Context, prompt string) (string, error) 
 	var parsed struct {
 		Analysis string `json:"analysis"`
 	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
+	if err := json.Unmarshal(raw, &parsed, json.MatchCaseInsensitiveNames(true)); err != nil {
 		return "", err
 	}
 	analysis := strings.TrimSpace(parsed.Analysis)

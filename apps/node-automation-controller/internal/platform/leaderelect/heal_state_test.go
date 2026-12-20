@@ -23,6 +23,30 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/testhelp"
 )
 
+func waitForHealStateCond(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	if cond() {
+		return
+	}
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-tick.C:
+			if cond() {
+				return
+			}
+		case <-timer.C:
+			if !cond() {
+				t.Fatalf("timed out after %s waiting for %s", timeout, desc)
+			}
+			return
+		}
+	}
+}
+
 func TestHealStateStoreFailoverAndSiblingLeaseIsolation(t *testing.T) {
 	t.Parallel()
 
@@ -45,8 +69,8 @@ func TestHealStateStoreFailoverAndSiblingLeaseIsolation(t *testing.T) {
 		_ = store1.Start(ctx1)
 	}()
 
-	// Allow Start to complete initial hydrate and wire change hook.
-	time.Sleep(30 * time.Millisecond)
+	// Wait deterministically for Start to complete initial hydrate and wire change hook.
+	waitForHealStateCond(t, 2*time.Second, "store1 hydrated", store1.isHydrated)
 
 	dyn := testhelp.NewDynamicClient()
 	// Consume 4 budget grants + 1 refunded, and 2 breaker grants + 1 RecordTargetHealthy.
@@ -262,13 +286,9 @@ func TestHealStateStoreFailedHydrateRefusesWipeAndMergesOnRetry(t *testing.T) {
 
 	// Recover apiserver GETs -> retry timer hydrates remote state, merges with local, and flushes!
 	failGets.Store(false)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if store.isHydrated() && !store.isDirty() {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForHealStateCond(t, 2*time.Second, "store hydrated and flushed", func() bool {
+		return store.isHydrated() && !store.isDirty()
+	})
 	cancel()
 	<-done
 
@@ -317,7 +337,7 @@ func TestHealStateStoreSkipsShutdownFlushOnLeadershipLoss(t *testing.T) {
 			defer close(done)
 			_ = store.Start(ctx)
 		}()
-		time.Sleep(20 * time.Millisecond)
+		waitForHealStateCond(t, 2*time.Second, "store hydrated", store.isHydrated)
 
 		// Deposed leader gets dirty local state, then loses leadership.
 		p.TryAcquireTarget("x", "y", now)
@@ -360,7 +380,7 @@ func TestHealStateStoreSkipsShutdownFlushOnLeadershipLoss(t *testing.T) {
 			defer close(done)
 			_ = store.Start(ctx)
 		}()
-		time.Sleep(20 * time.Millisecond)
+		waitForHealStateCond(t, 2*time.Second, "store hydrated", store.isHydrated)
 
 		store.MarkDirty()
 		cancel()
@@ -400,10 +420,7 @@ func TestHealStateStoreRetriesFailedDebouncedFlushWithBackoff(t *testing.T) {
 	}()
 
 	// Wait for initial hydrate, then mutate ONCE.
-	deadline := time.Now().Add(time.Second)
-	for !store.isHydrated() && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitForHealStateCond(t, time.Second, "store hydrated", store.isHydrated)
 	dyn := testhelp.NewDynamicClient()
 	if ok, _ := heal.Allowed(t.Context(), logr.Discard(), heal.GateOpts{
 		Policy: p, CS: cs, Dyn: dyn, Key: "once", Now: now,
@@ -412,13 +429,9 @@ func TestHealStateStoreRetriesFailedDebouncedFlushWithBackoff(t *testing.T) {
 	}
 
 	// Without any second MarkDirty, timer backoff must retry failed Flush and succeed on 3rd attempt.
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if writeAttempts.Load() >= 3 && !store.isDirty() {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForHealStateCond(t, 2*time.Second, "store retried and flushed", func() bool {
+		return writeAttempts.Load() >= 3 && !store.isDirty()
+	})
 	cancel()
 	<-done
 
@@ -489,10 +502,7 @@ func TestHealStateStoreRestoresDirtyOnMarshalErrorAndSkipsDebouncedFlushOnLeader
 			defer close(done)
 			_ = store.Start(ctx)
 		}()
-		deadline := time.Now().Add(time.Second)
-		for !store.isHydrated() && time.Now().Before(deadline) {
-			time.Sleep(5 * time.Millisecond)
-		}
+		waitForHealStateCond(t, time.Second, "store hydrated", store.isHydrated)
 
 		// Lose leadership before debounced timer fires.
 		stolen.Store(true)
@@ -560,8 +570,10 @@ func TestHealStateStoreRestoresDirtyOnMarshalErrorAndSkipsDebouncedFlushOnLeader
 		cs := fake.NewSimpleClientset(leaderLease)
 		var failLeaderGet atomic.Bool
 		failLeaderGet.Store(true)
+		var failedGetCount atomic.Int32
 		cs.PrependReactor("get", "leases", func(a ktesting.Action) (bool, runtime.Object, error) {
 			if a.(ktesting.GetAction).GetName() == DefaultLeaseName && failLeaderGet.Load() {
+				failedGetCount.Add(1)
 				return true, nil, errors.New("transient apiserver 500 on leader lease")
 			}
 			return false, nil, nil
@@ -581,28 +593,23 @@ func TestHealStateStoreRestoresDirtyOnMarshalErrorAndSkipsDebouncedFlushOnLeader
 			defer close(done)
 			_ = store.Start(ctx)
 		}()
-		deadline := time.Now().Add(time.Second)
-		for !store.isHydrated() && time.Now().Before(deadline) {
-			time.Sleep(5 * time.Millisecond)
-		}
+		waitForHealStateCond(t, time.Second, "store hydrated", store.isHydrated)
 
 		p.TryAcquireTarget("mod-retry", "node-1", now)
 		store.MarkDirty()
-		// Wait long enough for at least one failed debounced Flush attempt.
-		time.Sleep(45 * time.Millisecond)
+		// Wait deterministically for at least one failed debounced Flush attempt.
+		waitForHealStateCond(t, 2*time.Second, "failed leader-Lease Get", func() bool {
+			return failedGetCount.Load() >= 1
+		})
 		if !store.isDirty() {
 			t.Fatal("dirty state must stay dirty across transient leader-Lease Get error")
 		}
 
 		// Recover leader-Lease Get -> Start backoff retry must flush dirty state.
 		failLeaderGet.Store(false)
-		deadline = time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			if !store.isDirty() {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
+		waitForHealStateCond(t, 2*time.Second, "store flushed after recovery", func() bool {
+			return !store.isDirty()
+		})
 		cancel()
 		<-done
 

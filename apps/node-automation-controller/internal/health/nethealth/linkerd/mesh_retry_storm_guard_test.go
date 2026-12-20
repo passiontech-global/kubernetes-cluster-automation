@@ -2,7 +2,7 @@ package linkerd
 
 import (
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -96,7 +96,7 @@ func TestMeshRetryStormGuardPromQLAllMeshSchemasAndEscalate(t *testing.T) {
 	var escalations []heal.EscalationEvent
 	escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var ev heal.EscalationEvent
-		if json.NewDecoder(r.Body).Decode(&ev) == nil {
+		if json.UnmarshalRead(r.Body, &ev) == nil {
 			escMu.Lock()
 			escalations = append(escalations, ev)
 			escMu.Unlock()

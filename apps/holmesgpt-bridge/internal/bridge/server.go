@@ -7,7 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -37,7 +37,7 @@ func (b *Bridge) ServeMux() *http.ServeMux {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		if b.workerAlive.Load() && isValidHTTPURL(b.cfg.HolmesURL) &&
 			(b.cfg.TelegramAPIBase == "" || isValidHTTPURL(b.cfg.TelegramAPIBase)) &&
-			b.cfg.TelegramBotToken != "" {
+			b.cfg.TelegramBotToken != "" && strings.TrimSpace(b.cfg.TelegramChatID) != "" {
 			_, _ = w.Write([]byte("ready\n"))
 			return
 		}
@@ -335,7 +335,7 @@ func (b *Bridge) prepareFluxJob(w http.ResponseWriter, raw []byte) (Job, []storm
 
 func (b *Bridge) prepareSelfHealJob(w http.ResponseWriter, raw []byte) (Job, []stormAlert, []string, time.Time, *SelfHealPayload, bool) {
 	var sh SelfHealPayload
-	if err := json.Unmarshal(raw, &sh); err != nil {
+	if err := json.Unmarshal(raw, &sh, json.MatchCaseInsensitiveNames(true)); err != nil {
 		b.incWebhook("selfheal", "invalid")
 		writeJSONStatus(w, http.StatusBadRequest, `{"error":"invalid selfheal JSON payload"}`+"\n")
 		return Job{}, nil, nil, time.Time{}, nil, false
@@ -634,11 +634,8 @@ func runWithHandlerWrapper(ctx context.Context, cfg Config, wrapWebhook func(htt
 			log.Warn("DEPRECATION: WEBHOOK_AUTH_TOKEN is unset and ALLOW_UNAUTHENTICATED_WEBHOOKS is not true; /webhook/alertmanager and /webhook/flux are unauthenticated (future releases will fail closed)")
 		}
 	}
-	if cfg.TelegramChatIDUsingDefault {
-		log.Warn("DEPRECATION: TELEGRAM_CHAT_ID is unset; using built-in default chat ID (explicitly configure TELEGRAM_CHAT_ID before future releases remove this default)")
-	}
-	if cfg.TelegramThreadIDUsingDefault {
-		log.Warn("DEPRECATION: TELEGRAM_THREAD_ID is unset; using built-in default thread ID (explicitly configure TELEGRAM_THREAD_ID or set it empty before future releases remove this default)")
+	if strings.TrimSpace(cfg.TelegramChatID) == "" {
+		log.Warn("TELEGRAM_CHAT_ID is unset; /readyz will remain unready and Telegram notifications will fail until configured")
 	}
 	if tid := strings.TrimSpace(cfg.TelegramThreadID); tid != "" {
 		if _, err := strconv.ParseInt(tid, 10, 64); err != nil {

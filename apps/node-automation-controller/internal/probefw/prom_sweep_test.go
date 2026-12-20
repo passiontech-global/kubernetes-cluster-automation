@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -455,12 +456,20 @@ func TestPromSweepPartialErrorCarryLedgerWhereVsCircuitOpenCarryAsInfra(t *testi
 		}
 		// Also test when sweepSnap(sctx2).promOpen is tripped concurrently while required succeeds:
 		s3 := sweepSnap(sctx2)
-		// Use a custom server that trips s3.promOpen when opt_trip2 runs while req_concurrent2 succeeds.
+		// Synchronize so opt_trip2 waits until req_concurrent2 has entered the
+		// handler (past the pre-flight promOpen check) before tripping s3.promOpen.
+		reqEntered := make(chan struct{})
+		var reqOnce sync.Once
 		srv3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_ = r.ParseForm()
 			if r.FormValue("query") == "req_concurrent2" {
+				reqOnce.Do(func() { close(reqEntered) })
 				_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1,"11"]}]}}`)
 				return
+			}
+			select {
+			case <-reqEntered:
+			case <-r.Context().Done():
 			}
 			s3.promMu.Lock()
 			s3.promOpen = true

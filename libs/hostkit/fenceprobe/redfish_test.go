@@ -3,7 +3,7 @@ package fenceprobe
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
@@ -79,7 +79,7 @@ func TestHTTPRetryBoundedTransientAndNever4xx(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				n := attempts.Add(1)
 				var payload map[string]string
-				_ = json.NewDecoder(r.Body).Decode(&payload)
+				_ = json.UnmarshalRead(r.Body, &payload)
 				mu.Lock()
 				bodies = append(bodies, payload["action"])
 				mu.Unlock()
@@ -380,7 +380,7 @@ func TestRedfishSessionLifecycleAndBasicAuthFallback(t *testing.T) {
 			case r.Method == http.MethodPost && r.URL.Path == "/redfish/v1/SessionService/Sessions":
 				loginCount.Add(1)
 				var creds map[string]string
-				_ = json.NewDecoder(r.Body).Decode(&creds)
+				_ = json.UnmarshalRead(r.Body, &creds)
 				if creds["UserName"] != "root" || creds["Password"] != "calvin" {
 					w.WriteHeader(http.StatusUnauthorized)
 					return

@@ -3,7 +3,7 @@ package escalate
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"io"
 	"log/slog"
 	"net/http"

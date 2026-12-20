@@ -260,14 +260,23 @@ func TestEndpointGuardStartCycles(t *testing.T) {
 	go func() { done <- g.Start(cctx) }()
 
 	waitActions := func(want int) bool {
-		dl := time.Now().Add(10 * time.Second)
-		for time.Now().Before(dl) {
-			if len(cs.Actions()) >= want {
-				return true
-			}
-			time.Sleep(25 * time.Millisecond)
+		if len(cs.Actions()) >= want {
+			return true
 		}
-		return false
+		tick := time.NewTicker(2 * time.Millisecond)
+		defer tick.Stop()
+		timer := time.NewTimer(10 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case <-tick.C:
+				if len(cs.Actions()) >= want {
+					return true
+				}
+			case <-timer.C:
+				return len(cs.Actions()) >= want
+			}
+		}
 	}
 
 	// Cycle 1 (~30s tick): missing Endpoints -> run errors -> the

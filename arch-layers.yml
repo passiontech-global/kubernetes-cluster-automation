@@ -35,26 +35,18 @@ linters:
     - "-ST1000"
     - "-ST1020"
   # Keep high-signal gosec rules active on production code (G102, G103, G104,
-  # G107-G112, G114, G118, G201-G203, G303, G305, G307, G401, G403, G405-G407,
-  # G501-G507, G601, G701-G702, G704-G705, G710). Exclude noisy host-agent/fs
-  # rules (G101, G115, G204, G301, G302, G304, G306, G404) and pre-existing
-  # app-side backlog rules (G106, G122, G123, G402, G602, G703) so all 7
-  # modules pass cleanly while apps address the backlog in follow-up changes.
+  # G106-G112, G114, G118, G122-G123, G201-G203, G303, G305, G307, G401-G403,
+  # G405-G407, G501-G507, G601-G602, G701-G705, G710). Exclude only noisy
+  # host-agent/fs rules (G101, G115, G204, G301, G302, G304, G306, G404).
   gosec_excludes:
     - G101
-    - G106
     - G115
-    - G122
-    - G123
     - G204
     - G301
     - G302
     - G304
     - G306
-    - G402
     - G404
-    - G602
-    - G703
   exclusions:
     - linters: [errcheck, gosec, perfsprint, unconvert, usestdlibvars, unused]
       path: '_test\.go$'

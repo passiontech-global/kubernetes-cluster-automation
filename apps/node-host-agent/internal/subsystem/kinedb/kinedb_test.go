@@ -218,6 +218,15 @@ func TestRunLoopsRunUntilCancel(t *testing.T) {
 	cfg.ProbeInterval = 5 * time.Millisecond
 	cfg.GuardInterval = 5 * time.Millisecond
 	cfg.MaintInterval = 5 * time.Millisecond
+	ran := make(chan struct{}, 1)
+	origRun := cfg.Run
+	cfg.Run = func(ctx context.Context, env, args []string, stdin string) (string, error) {
+		select {
+		case ran <- struct{}{}:
+		default:
+		}
+		return origRun(ctx, env, args, stdin)
+	}
 	k, err := New(cfg, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -225,9 +234,12 @@ func TestRunLoopsRunUntilCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { k.Run(ctx); close(done) }()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && fr.Count() == 0 {
-		time.Sleep(2 * time.Millisecond)
+	select {
+	case <-ran:
+	case <-time.After(2 * time.Second):
+		cancel()
+		<-done
+		t.Fatal("no cycle ran")
 	}
 	cancel()
 	select {
@@ -251,7 +263,12 @@ func TestRunCountsPanics(t *testing.T) {
 	cfg.MaintInterval = 5 * time.Millisecond
 	// A panicking runner must be recovered: cycles{loop,"panic"}
 	// increments and the loop keeps ticking until ctx is cancelled.
+	panicked := make(chan struct{}, 1)
 	cfg.Run = func(context.Context, []string, []string, string) (string, error) {
+		select {
+		case panicked <- struct{}{}:
+		default:
+		}
 		panic("boom")
 	}
 	reg := prometheus.NewRegistry()
@@ -262,7 +279,11 @@ func TestRunCountsPanics(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { k.Run(ctx); close(done) }()
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-panicked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("panicking runner was never invoked")
+	}
 	cancel()
 	select {
 	case <-done:
@@ -353,6 +374,8 @@ func TestRunClosesPGPoolsAndAllowsCleanRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	var activeConns, totalAccepted atomic.Int64
+	acceptedCh := make(chan struct{}, 16)
+	idleCh := make(chan struct{}, 16)
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -364,10 +387,21 @@ func TestRunClosesPGPoolsAndAllowsCleanRestart(t *testing.T) {
 			}
 			activeConns.Add(1)
 			totalAccepted.Add(1)
+			select {
+			case acceptedCh <- struct{}{}:
+			default:
+			}
 			wg.Add(1)
 			go func(conn net.Conn) {
 				defer wg.Done()
-				defer activeConns.Add(-1)
+				defer func() {
+					if activeConns.Add(-1) == 0 {
+						select {
+						case idleCh <- struct{}{}:
+						default:
+						}
+					}
+				}()
 				defer func() { _ = conn.Close() }()
 				r := bufio.NewReader(conn)
 				for {
@@ -442,18 +476,21 @@ func TestRunClosesPGPoolsAndAllowsCleanRestart(t *testing.T) {
 	}
 
 	runOnce := func() {
-		before := totalAccepted.Load()
+		for len(acceptedCh) > 0 {
+			<-acceptedCh
+		}
+		for len(idleCh) > 0 {
+			<-idleCh
+		}
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
 		go func() {
 			k.Run(ctx)
 			close(done)
 		}()
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) && totalAccepted.Load() == before {
-			time.Sleep(5 * time.Millisecond)
-		}
-		if totalAccepted.Load() == before {
+		select {
+		case <-acceptedCh:
+		case <-time.After(2 * time.Second):
 			cancel()
 			<-done
 			t.Fatal("expected pgwire connection during Run")
@@ -464,13 +501,17 @@ func TestRunClosesPGPoolsAndAllowsCleanRestart(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("Run did not return after cancel")
 		}
-		// Wait briefly for server goroutine to observe TCP close.
-		closeDeadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(closeDeadline) && activeConns.Load() != 0 {
-			time.Sleep(5 * time.Millisecond)
-		}
-		if got := activeConns.Load(); got != 0 {
-			t.Fatalf("active pgwire conns = %d after Run exit, want 0 (pool leaked)", got)
+		// Wait for server goroutines to observe TCP close. Loop so a stale
+		// idleCh signal from an earlier connection closing mid-Run cannot
+		// terminate the wait before activeConns drains to zero.
+		deadline := time.NewTimer(2 * time.Second)
+		defer deadline.Stop()
+		for activeConns.Load() != 0 {
+			select {
+			case <-idleCh:
+			case <-deadline.C:
+				t.Fatalf("active pgwire conns = %d after Run exit, want 0 (pool leaked)", activeConns.Load())
+			}
 		}
 	}
 

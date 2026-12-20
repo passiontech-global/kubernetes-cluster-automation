@@ -7,7 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/json"
+	json "encoding/json/v2"
 	"encoding/pem"
 	"math/big"
 	"net/http"
@@ -25,7 +25,7 @@ func TestVirtualizorCAFileAndValidateAll(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Query().Get("act") {
 		case "listvs":
-			_ = json.NewEncoder(w).Encode(map[string]any{"vs": map[string]any{}})
+			_ = json.MarshalWrite(w, map[string]any{"vs": map[string]any{}})
 		default:
 			http.NotFound(w, r)
 		}

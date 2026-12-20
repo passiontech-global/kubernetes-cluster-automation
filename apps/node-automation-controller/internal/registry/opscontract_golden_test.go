@@ -11,7 +11,8 @@
 package registry
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"flag"
 	"go/ast"
 	"go/parser"
@@ -104,7 +105,7 @@ func writeOpsContractGolden(t *testing.T) {
 		MetricFamilies:  metrics,
 		AnnoKeys:        annos,
 	}
-	encoded, err := json.MarshalIndent(g, "", "  ")
+	encoded, err := json.Marshal(g, json.Deterministic(true), jsontext.WithIndent("  "))
 	if err != nil {
 		t.Fatalf("marshal %s: %v", goldenPath, err)
 	}

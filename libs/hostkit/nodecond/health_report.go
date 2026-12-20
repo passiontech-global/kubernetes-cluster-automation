@@ -6,7 +6,7 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"maps"
@@ -349,7 +349,7 @@ func EncodeHealthReport(r NodeHealthReport) (string, error) {
 	sortProjectedConditions(conds)
 	r.Conditions = conds
 
-	raw, err := json.Marshal(r)
+	raw, err := json.Marshal(r, json.Deterministic(true))
 	if err != nil {
 		return "", fmt.Errorf("nodecond: marshal health report: %w", err)
 	}
@@ -369,7 +369,7 @@ func EncodeHealthReport(r NodeHealthReport) (string, error) {
 			if len(r.Diagnostics) == 0 {
 				r.Diagnostics = nil
 			}
-			raw, err = json.Marshal(r)
+			raw, err = json.Marshal(r, json.Deterministic(true))
 			if err != nil {
 				return "", fmt.Errorf("nodecond: marshal health report: %w", err)
 			}
@@ -406,7 +406,7 @@ func EncodeHealthReport(r NodeHealthReport) (string, error) {
 			combined = append(combined, falseConds...)
 			sortProjectedConditions(combined)
 			r.Conditions = combined
-			raw, err = json.Marshal(r)
+			raw, err = json.Marshal(r, json.Deterministic(true))
 			if err != nil {
 				return "", fmt.Errorf("nodecond: marshal health report: %w", err)
 			}

@@ -26,7 +26,10 @@ func TLSPeerCert(ctx context.Context, addr string, timeout time.Duration) (*x509
 	defer cancel()
 	d := &tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: timeout},
-		Config:    &tls.Config{InsecureSkipVerify: true}, // drift/SAN-less probes inspect the presented cert
+		Config: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: true, //nolint:gosec // G402: raw TLS peer-certificate inspector for drift/SAN-less loopback/IP probes
+		},
 	}
 	conn, err := d.DialContext(cctx, "tcp", addr)
 	if err != nil {

@@ -9,8 +9,8 @@ package olm
 
 import (
 	"context"
-	jsonv1 "encoding/json"
 	json "encoding/json/v2"
+	"strconv"
 	"testing"
 	"time"
 
@@ -31,6 +31,12 @@ import (
 // unstructuredNumber — the int64/float64/json.Number coercion
 // ---------------------------------------------------------------------------
 
+type testJSONNumber string
+
+func (n testJSONNumber) Float64() (float64, error) {
+	return strconv.ParseFloat(string(n), 64)
+}
+
 func TestUnstructuredNumber(t *testing.T) {
 	cases := []struct {
 		name string
@@ -41,8 +47,8 @@ func TestUnstructuredNumber(t *testing.T) {
 		{"int64", int64(60), 60, true},
 		{"float64", float64(60.5), 60.5, true},
 		{"int", int(7), 7, true},
-		{"json.Number", jsonv1.Number("42"), 42, true},
-		{"json.Number bad", jsonv1.Number("abc"), 0, false},
+		{"json.Number", testJSONNumber("42"), 42, true},
+		{"json.Number bad", testJSONNumber("abc"), 0, false},
 		{"string", "60", 0, false},
 		{"nil", nil, 0, false},
 		{"bool", true, 0, false},

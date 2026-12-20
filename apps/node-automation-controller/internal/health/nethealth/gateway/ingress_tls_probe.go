@@ -54,8 +54,9 @@ func defaultIngressTLSDial(ctx context.Context, addr, serverName string) (*x509.
 	d := &tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: ingressTLSProbeTimeout},
 		Config: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
 			ServerName:         serverName,
-			InsecureSkipVerify: true, // internal ClusterIP/PodIP serial check with explicit SNI
+			InsecureSkipVerify: true, //nolint:gosec // G402: internal ClusterIP/PodIP cert serial inspection with explicit SNI
 		},
 	}
 	conn, err := d.DialContext(pctx, "tcp", addr)

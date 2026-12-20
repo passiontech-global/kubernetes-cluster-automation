@@ -290,6 +290,9 @@ func (d *Deps) buildConnConfigDB(addr, db, user, pass, appName string, isDirect 
 			if tc == nil {
 				return
 			}
+			if tc.MinVersion < tls.VersionTLS12 {
+				tc.MinVersion = tls.VersionTLS12
+			}
 			tc.InsecureSkipVerify = true
 			tc.VerifyPeerCertificate = nil
 			tc.RootCAs = nil

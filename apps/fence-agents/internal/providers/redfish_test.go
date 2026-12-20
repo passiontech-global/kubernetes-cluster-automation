@@ -2,7 +2,7 @@ package providers
 
 import (
 	"bytes"
-	"encoding/json"
+	json "encoding/json/v2"
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
@@ -42,7 +42,7 @@ func TestRedfishEndToEndActionsAndSessionCleanup(t *testing.T) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/redfish/v1/SessionService/Sessions":
 			var creds map[string]string
-			_ = json.NewDecoder(r.Body).Decode(&creds)
+			_ = json.UnmarshalRead(r.Body, &creds)
 			if creds["UserName"] != "bmcadmin" || creds["Password"] != "bmcpass" {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
@@ -51,7 +51,7 @@ func TestRedfishEndToEndActionsAndSessionCleanup(t *testing.T) {
 			w.Header().Set("X-Auth-Token", "rf-tok")
 			w.Header().Set("Location", "/redfish/v1/SessionService/Sessions/1")
 			w.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(w).Encode(map[string]any{"Id": n})
+			_ = json.MarshalWrite(w, map[string]any{"Id": n})
 		case r.Method == http.MethodDelete && r.URL.Path == "/redfish/v1/SessionService/Sessions/1":
 			if r.Header.Get("X-Auth-Token") != "rf-tok" {
 				w.WriteHeader(http.StatusUnauthorized)
@@ -73,7 +73,7 @@ func TestRedfishEndToEndActionsAndSessionCleanup(t *testing.T) {
 			mu.Lock()
 			ps := powerState
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_ = json.MarshalWrite(w, map[string]any{
 				"Id":         "System.Embedded.1",
 				"HostName":   "bm-worker-01",
 				"PowerState": ps,
@@ -84,7 +84,7 @@ func TestRedfishEndToEndActionsAndSessionCleanup(t *testing.T) {
 				return
 			}
 			var reqBody map[string]string
-			_ = json.NewDecoder(r.Body).Decode(&reqBody)
+			_ = json.UnmarshalRead(r.Body, &reqBody)
 			rt := reqBody["ResetType"]
 			mu.Lock()
 			resets = append(resets, rt)
@@ -269,7 +269,7 @@ func TestProviderPowerActionsRetry429And503(t *testing.T) {
 				w.WriteHeader(http.StatusNoContent)
 			case r.Method == http.MethodPost && r.URL.Path == "/redfish/v1/Systems/1/Actions/ComputerSystem.Reset":
 				var body map[string]string
-				_ = json.NewDecoder(r.Body).Decode(&body)
+				_ = json.UnmarshalRead(r.Body, &body)
 				if body["ResetType"] != "ForceOff" {
 					w.WriteHeader(http.StatusBadRequest)
 					return
@@ -378,7 +378,7 @@ func TestProviderPowerActionsRetry429And503(t *testing.T) {
 				_, _ = w.Write([]byte(`{"data":{"id":55,"hostname":"dh-1","status":"running"}}`))
 			case r.Method == http.MethodPost && r.URL.Path == "/portal/vps/services/55/action":
 				var body map[string]string
-				_ = json.NewDecoder(r.Body).Decode(&body)
+				_ = json.UnmarshalRead(r.Body, &body)
 				if body["action"] != "stop" {
 					w.WriteHeader(http.StatusBadRequest)
 					return

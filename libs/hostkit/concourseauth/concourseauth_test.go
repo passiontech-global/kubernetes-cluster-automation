@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
@@ -492,191 +493,198 @@ func TestTokenSourceSingleflightCancelAndPanic(t *testing.T) {
 
 	t.Run("leader_cancel_does_not_abort_waiter", func(t *testing.T) {
 		t.Parallel()
-		started := make(chan struct{})
-		release := make(chan struct{})
-		ts := NewTokenSource(Config{
-			BaseURL:  "http://atc.example",
-			User:     "u",
-			Password: "p",
-			HTTPClient: &http.Client{
-				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-					close(started)
-					<-release
-					if r.Context().Err() != nil {
-						return nil, r.Context().Err()
-					}
-					return &http.Response{
-						StatusCode: http.StatusOK,
-						Header:     http.Header{"Content-Type": {"application/json"}},
-						Body:       io.NopCloser(strings.NewReader(`{"access_token":"shared","expires_in":3600}`)),
-						Request:    r,
-					}, nil
-				}),
-			},
+		synctest.Test(t, func(t *testing.T) {
+			started := make(chan struct{})
+			release := make(chan struct{})
+			ts := NewTokenSource(Config{
+				BaseURL:  "http://atc.example",
+				User:     "u",
+				Password: "p",
+				HTTPClient: &http.Client{
+					Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						close(started)
+						<-release
+						if r.Context().Err() != nil {
+							return nil, r.Context().Err()
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": {"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"access_token":"shared","expires_in":3600}`)),
+							Request:    r,
+						}, nil
+					}),
+				},
+			})
+
+			leaderCtx, cancelLeader := context.WithCancel(t.Context())
+			leaderErr := make(chan error, 1)
+			go func() {
+				req, _ := http.NewRequestWithContext(leaderCtx, http.MethodGet, "http://atc.example/x", nil)
+				_, err := ts.Authorize(leaderCtx, req)
+				leaderErr <- err
+			}()
+			<-started
+
+			waiterTok := make(chan string, 1)
+			waiterErr := make(chan error, 1)
+			go func() {
+				req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://atc.example/x", nil)
+				tok, err := ts.Authorize(t.Context(), req)
+				waiterTok <- tok
+				waiterErr <- err
+			}()
+			synctest.Wait()
+			cancelLeader()
+			if err := <-leaderErr; !errors.Is(err, context.Canceled) {
+				t.Fatalf("leader err=%v want context.Canceled", err)
+			}
+			close(release)
+			if err := <-waiterErr; err != nil {
+				t.Fatalf("waiter err=%v", err)
+			}
+			if tok := <-waiterTok; tok != "shared" {
+				t.Fatalf("waiter tok=%q want shared", tok)
+			}
 		})
-
-		leaderCtx, cancelLeader := context.WithCancel(t.Context())
-		leaderErr := make(chan error, 1)
-		go func() {
-			req, _ := http.NewRequestWithContext(leaderCtx, http.MethodGet, "http://atc.example/x", nil)
-			_, err := ts.Authorize(leaderCtx, req)
-			leaderErr <- err
-		}()
-		<-started
-
-		waiterTok := make(chan string, 1)
-		waiterErr := make(chan error, 1)
-		go func() {
-			req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://atc.example/x", nil)
-			tok, err := ts.Authorize(t.Context(), req)
-			waiterTok <- tok
-			waiterErr <- err
-		}()
-		time.Sleep(15 * time.Millisecond)
-		cancelLeader()
-		if err := <-leaderErr; !errors.Is(err, context.Canceled) {
-			t.Fatalf("leader err=%v want context.Canceled", err)
-		}
-		close(release)
-		if err := <-waiterErr; err != nil {
-			t.Fatalf("waiter err=%v", err)
-		}
-		if tok := <-waiterTok; tok != "shared" {
-			t.Fatalf("waiter tok=%q want shared", tok)
-		}
 	})
 
 	t.Run("all_callers_cancel_cancels_mint_and_recovers", func(t *testing.T) {
 		t.Parallel()
-		started := make(chan struct{})
-		mintCancelled := make(chan struct{})
-		var calls atomic.Int32
-		ts := NewTokenSource(Config{
-			BaseURL:  "http://atc.example",
-			User:     "u",
-			Password: "p",
-			HTTPClient: &http.Client{
-				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-					if calls.Add(1) == 1 {
-						close(started)
-						<-r.Context().Done()
-						close(mintCancelled)
-						return nil, r.Context().Err()
-					}
-					return &http.Response{
-						StatusCode: http.StatusOK,
-						Header:     http.Header{"Content-Type": {"application/json"}},
-						Body:       io.NopCloser(strings.NewReader(`{"access_token":"recovered-after-cancel","expires_in":3600}`)),
-						Request:    r,
-					}, nil
-				}),
-			},
+		synctest.Test(t, func(t *testing.T) {
+			started := make(chan struct{})
+			mintCancelled := make(chan struct{})
+			var calls atomic.Int32
+			ts := NewTokenSource(Config{
+				BaseURL:  "http://atc.example",
+				User:     "u",
+				Password: "p",
+				HTTPClient: &http.Client{
+					Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						if calls.Add(1) == 1 {
+							close(started)
+							<-r.Context().Done()
+							close(mintCancelled)
+							return nil, r.Context().Err()
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": {"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"access_token":"recovered-after-cancel","expires_in":3600}`)),
+							Request:    r,
+						}, nil
+					}),
+				},
+			})
+
+			c1, cancel1 := context.WithCancel(t.Context())
+			c2, cancel2 := context.WithCancel(t.Context())
+			errCh1 := make(chan error, 1)
+			errCh2 := make(chan error, 1)
+
+			go func() {
+				req, _ := http.NewRequestWithContext(c1, http.MethodGet, "http://atc.example/x", nil)
+				_, err := ts.Authorize(c1, req)
+				errCh1 <- err
+			}()
+			<-started
+			go func() {
+				req, _ := http.NewRequestWithContext(c2, http.MethodGet, "http://atc.example/x", nil)
+				_, err := ts.Authorize(c2, req)
+				errCh2 <- err
+			}()
+			synctest.Wait()
+
+			// Cancel caller 1: mint stays alive while caller 2 still waits.
+			cancel1()
+			if err := <-errCh1; !errors.Is(err, context.Canceled) {
+				t.Fatalf("caller 1 err=%v, want context.Canceled", err)
+			}
+			synctest.Wait()
+			select {
+			case <-mintCancelled:
+				t.Fatal("mint cancelled prematurely while caller 2 was still waiting")
+			default:
+			}
+
+			// Cancel caller 2 (last waiter): mint HTTP request must cancel promptly.
+			cancel2()
+			if err := <-errCh2; !errors.Is(err, context.Canceled) {
+				t.Fatalf("caller 2 err=%v, want context.Canceled", err)
+			}
+			select {
+			case <-mintCancelled:
+			case <-time.After(2 * time.Second):
+				t.Fatal("background mint request did not cancel after all callers cancelled")
+			}
+
+			// Subsequent caller starts a fresh mint and succeeds.
+			req3, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://atc.example/x", nil)
+			tok, err := ts.Authorize(t.Context(), req3)
+			if err != nil || tok != "recovered-after-cancel" {
+				t.Fatalf("post-cancel Authorize = (%q, %v), want recovered-after-cancel", tok, err)
+			}
 		})
-
-		c1, cancel1 := context.WithCancel(t.Context())
-		c2, cancel2 := context.WithCancel(t.Context())
-		errCh1 := make(chan error, 1)
-		errCh2 := make(chan error, 1)
-
-		go func() {
-			req, _ := http.NewRequestWithContext(c1, http.MethodGet, "http://atc.example/x", nil)
-			_, err := ts.Authorize(c1, req)
-			errCh1 <- err
-		}()
-		<-started
-		go func() {
-			req, _ := http.NewRequestWithContext(c2, http.MethodGet, "http://atc.example/x", nil)
-			_, err := ts.Authorize(c2, req)
-			errCh2 <- err
-		}()
-		time.Sleep(15 * time.Millisecond)
-
-		// Cancel caller 1: mint stays alive while caller 2 still waits.
-		cancel1()
-		if err := <-errCh1; !errors.Is(err, context.Canceled) {
-			t.Fatalf("caller 1 err=%v, want context.Canceled", err)
-		}
-		select {
-		case <-mintCancelled:
-			t.Fatal("mint cancelled prematurely while caller 2 was still waiting")
-		case <-time.After(20 * time.Millisecond):
-		}
-
-		// Cancel caller 2 (last waiter): mint HTTP request must cancel promptly.
-		cancel2()
-		if err := <-errCh2; !errors.Is(err, context.Canceled) {
-			t.Fatalf("caller 2 err=%v, want context.Canceled", err)
-		}
-		select {
-		case <-mintCancelled:
-		case <-time.After(2 * time.Second):
-			t.Fatal("background mint request did not cancel after all callers cancelled")
-		}
-
-		// Subsequent caller starts a fresh mint and succeeds.
-		req3, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://atc.example/x", nil)
-		tok, err := ts.Authorize(t.Context(), req3)
-		if err != nil || tok != "recovered-after-cancel" {
-			t.Fatalf("post-cancel Authorize = (%q, %v), want recovered-after-cancel", tok, err)
-		}
 	})
 
 	t.Run("mint_panic_recovers_and_unblocks", func(t *testing.T) {
 		t.Parallel()
-		started := make(chan struct{})
-		release := make(chan struct{})
-		var calls atomic.Int32
-		ts := NewTokenSource(Config{
-			BaseURL:  "http://atc.example",
-			User:     "u",
-			Password: "p",
-			Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
-			HTTPClient: &http.Client{
-				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-					if calls.Add(1) == 1 {
-						close(started)
-						<-release
-						panic("boom-mint")
-					}
-					return &http.Response{
-						StatusCode: http.StatusOK,
-						Header:     http.Header{"Content-Type": {"application/json"}},
-						Body:       io.NopCloser(strings.NewReader(`{"access_token":"after-panic","expires_in":3600}`)),
-						Request:    r,
-					}, nil
-				}),
-			},
-		})
+		synctest.Test(t, func(t *testing.T) {
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var calls atomic.Int32
+			ts := NewTokenSource(Config{
+				BaseURL:  "http://atc.example",
+				User:     "u",
+				Password: "p",
+				Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+				HTTPClient: &http.Client{
+					Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						if calls.Add(1) == 1 {
+							close(started)
+							<-release
+							panic("boom-mint")
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": {"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"access_token":"after-panic","expires_in":3600}`)),
+							Request:    r,
+						}, nil
+					}),
+				},
+			})
 
-		leaderErr := make(chan error, 1)
-		go func() {
-			req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://atc.example/x", nil)
-			_, err := ts.Authorize(t.Context(), req)
-			leaderErr <- err
-		}()
-		<-started
+			leaderErr := make(chan error, 1)
+			go func() {
+				req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://atc.example/x", nil)
+				_, err := ts.Authorize(t.Context(), req)
+				leaderErr <- err
+			}()
+			<-started
 
-		waiterErr := make(chan error, 1)
-		go func() {
-			req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://atc.example/x", nil)
-			_, err := ts.Authorize(t.Context(), req)
-			waiterErr <- err
-		}()
-		time.Sleep(15 * time.Millisecond)
-		close(release)
+			waiterErr := make(chan error, 1)
+			go func() {
+				req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://atc.example/x", nil)
+				_, err := ts.Authorize(t.Context(), req)
+				waiterErr <- err
+			}()
+			synctest.Wait()
+			close(release)
 
-		for _, ch := range []chan error{leaderErr, waiterErr} {
-			err := <-ch
-			if err == nil || !strings.Contains(err.Error(), "panicked") {
-				t.Fatalf("err=%v want panic error", err)
+			for _, ch := range []chan error{leaderErr, waiterErr} {
+				err := <-ch
+				if err == nil || !strings.Contains(err.Error(), "panicked") {
+					t.Fatalf("err=%v want panic error", err)
+				}
 			}
-		}
 
-		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://atc.example/x", nil)
-		tok, err := ts.Authorize(t.Context(), req)
-		if err != nil || tok != "after-panic" {
-			t.Fatalf("post-panic Authorize = (%q, %v)", tok, err)
-		}
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://atc.example/x", nil)
+			tok, err := ts.Authorize(t.Context(), req)
+			if err != nil || tok != "after-panic" {
+				t.Fatalf("post-panic Authorize = (%q, %v)", tok, err)
+			}
+		})
 	})
 
 	t.Run("nil_request_and_url_error_stripped", func(t *testing.T) {

@@ -27,11 +27,14 @@ if [ -n "${ACTIONS_RUNTIME_TOKEN:-}" ] &&
   )
 fi
 
+BUILD_EPOCH="${BUILD_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || date +%s)}"
+
 exec docker buildx build \
   --platform "${PLATFORMS:-linux/amd64}" \
   --push \
   ${cache_args[@]+"${cache_args[@]}"} \
   --build-arg "VERSION=${VERSION:-dev}" \
+  --build-arg "BUILD_EPOCH=${BUILD_EPOCH}" \
   "${tag_args[@]}" \
   -f "${PWD}/Dockerfile" \
   "${PWD}/../.."

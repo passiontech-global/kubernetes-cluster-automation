@@ -6,7 +6,7 @@ package kafka
 import (
 	"cmp"
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"slices"
 	"strconv"
 	"strings"

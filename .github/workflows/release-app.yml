@@ -281,10 +281,13 @@ jobs:
           } > notes.md
           cat notes.md
 
+          build_epoch=$(git log -1 --format=%ct 2>/dev/null || date +%s)
+
           echo "REL_VERSION=$rel_version" >>"$GITHUB_ENV"
           echo "REL_DOCKER_VERSION=$rel_docker_version" >>"$GITHUB_ENV"
           echo "REL_PRERELEASE=$rel_prerelease" >>"$GITHUB_ENV"
           echo "REL_TAG=$rel_tag" >>"$GITHUB_ENV"
+          echo "BUILD_EPOCH=$build_epoch" >>"$GITHUB_ENV"
           # Job outputs for callers that need the resolved tag (e.g.
           # the binary-attach job must not re-derive it from git —
           # a stale higher tag could win that lookup).
@@ -294,8 +297,15 @@ jobs:
       - name: Lint, vet, test and build static binary
         env:
           VERSION: ${{ env.REL_VERSION }}
+          BUILD_EPOCH: ${{ env.BUILD_EPOCH }}
         run: |
           moon run "$APP:format" "$APP:lint" "$APP:lint-dockerfile" "$APP:vet" "$APP:test" "$APP:build"
+          if [ "$APP" = "node-host-agent" ]; then
+            # Ensure standalone binary embeds buildEpoch even if moon cache returned a prior build.
+            (cd "apps/$APP" && CGO_ENABLED=0 go build -tags timetzdata -trimpath \
+              -ldflags "-s -w -X main.version=${VERSION} -X main.buildEpoch=${BUILD_EPOCH}" \
+              -o "bin/$APP" ./cmd/agent)
+          fi
           file "apps/$APP/bin/$APP"
           "apps/$APP/bin/$APP" --version
 
@@ -347,6 +357,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ env.REL_VERSION }}
+          BUILD_EPOCH: ${{ env.BUILD_EPOCH }}
           # Only the resolved version tag is pushed here — the
           # floating :latest pointer is attached AFTER `gh release
           # create` via `docker buildx imagetools create` (see the

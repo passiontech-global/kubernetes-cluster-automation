@@ -46,7 +46,7 @@ tasks:
     # -tags timetzdata embeds the IANA tz database (cmd/agent/tzdata.go)
     # — the standalone systemd binary runs on hosts that may lack
     # /usr/share/zoneinfo; the pod image builds without the tag.
-    script: 'CGO_ENABLED=0 go build -tags timetzdata -trimpath -ldflags "-s -w -X main.version=${VERSION:-dev}" -o bin/node-host-agent ./cmd/agent'
+    script: 'CGO_ENABLED=0 go build -tags timetzdata -trimpath -ldflags "-s -w -X main.version=${VERSION:-dev} -X main.buildEpoch=${BUILD_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || date +%s)}" -o bin/node-host-agent ./cmd/agent'
     inputs:
       - '/libs/jinja/**/*.go'
       - '!/libs/jinja/**/*_test.go'

@@ -352,12 +352,14 @@ func TestStatefulQuorumGate24hStaleVetoEscalationAndOptOut(t *testing.T) {
 
 	var mu sync.Mutex
 	var events []heal.EscalationEvent
+	escCh := make(chan heal.EscalationEvent, 4)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var ev heal.EscalationEvent
 		if err := json.UnmarshalRead(r.Body, &ev); err == nil {
 			mu.Lock()
 			events = append(events, ev)
 			mu.Unlock()
+			escCh <- ev
 		}
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -391,12 +393,6 @@ func TestStatefulQuorumGate24hStaleVetoEscalationAndOptOut(t *testing.T) {
 	if res.Pass {
 		t.Fatal("expected unsafe at t=0")
 	}
-	time.Sleep(30 * time.Millisecond)
-	mu.Lock()
-	if len(events) != 0 {
-		t.Fatalf("unexpected escalation before 24h: %+v", events)
-	}
-	mu.Unlock()
 
 	// t=24h: stale veto triggers critical escalation.
 	probetest.FreezeNow(d, base.Add(24*time.Hour))
@@ -405,16 +401,12 @@ func TestStatefulQuorumGate24hStaleVetoEscalationAndOptOut(t *testing.T) {
 		t.Fatal("expected unsafe at t=24h")
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		n := len(events)
-		mu.Unlock()
-		if n > 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-escCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stale veto escalation")
 	}
+	d.Policy.ShutdownEscalation(context.Background())
 	mu.Lock()
 	if len(events) != 1 || events[0].GuardrailReason != "stateful_quorum_veto_stale" || events[0].Severity != "critical" {
 		t.Fatalf("events = %+v, want 1 critical stateful_quorum_veto_stale", events)

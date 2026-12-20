@@ -1,7 +1,7 @@
 package providers
 
 import (
-	"encoding/json"
+	json "encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -22,10 +22,10 @@ func TestContaboHidesErrorBodyAndEscapesID(t *testing.T) {
 		switch {
 		case r.URL.Path == "/token":
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok", "expires_in": 3600})
+			_ = json.MarshalWrite(w, map[string]any{"access_token": "tok", "expires_in": 3600})
 		case r.Method == http.MethodGet && r.URL.Path == "/compute/instances":
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_ = json.MarshalWrite(w, map[string]any{
 				"data": []map[string]any{
 					{"instanceId": "inst/1?x=2#frag", "name": "node-a", "status": "running"},
 				},
@@ -85,7 +85,7 @@ func TestDatahubHidesErrorBodyAndEscapesID(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/portal/vps/services":
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_ = json.MarshalWrite(w, map[string]any{
 				"data": []map[string]any{
 					{"id": "svc/9?a=b#c", "hostname": "node-b", "status": "running"},
 				},

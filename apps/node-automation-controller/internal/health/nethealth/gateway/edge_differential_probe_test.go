@@ -267,16 +267,7 @@ func TestEdgeDifferentialMatrixStreakForensicsAndBackendDown(t *testing.T) {
 		t.Fatalf("app-down gauge = %v, want 0 (both sides failed)", got)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		n := len(escalations)
-		mu.Unlock()
-		if n > 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	d.Policy.ShutdownEscalation(context.Background())
 	mu.Lock()
 	defer mu.Unlock()
 	if len(escalations) != 1 {

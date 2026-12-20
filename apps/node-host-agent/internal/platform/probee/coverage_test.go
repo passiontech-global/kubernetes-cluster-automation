@@ -263,12 +263,16 @@ func TestPGWireProbeHonorsContextDeadlineAndCancel(t *testing.T) {
 			if err != nil {
 				return
 			}
-			select {
-			case accepted <- struct{}{}:
-			default:
-			}
 			go func(conn net.Conn) {
 				defer func() { _ = conn.Close() }()
+				// Wait for the client's 8-byte PGSSLRequest so the cancel arm
+				// fires deterministically while the client blocks on ReadFull.
+				var req [8]byte
+				_, _ = io.ReadFull(conn, req[:])
+				select {
+				case accepted <- struct{}{}:
+				default:
+				}
 				<-done
 			}(c)
 		}
@@ -286,10 +290,14 @@ func TestPGWireProbeHonorsContextDeadlineAndCancel(t *testing.T) {
 	}
 
 	// 2. Active ctx cancellation unblocks in-flight ReadFull immediately via AfterFunc.
+	// Drain any buffered signal from step 1 before starting step 2.
+	select {
+	case <-accepted:
+	default:
+	}
 	ctxCancel, cancel := context.WithCancel(context.Background())
 	go func() {
 		<-accepted
-		time.Sleep(40 * time.Millisecond)
 		cancel()
 	}()
 	start = time.Now()

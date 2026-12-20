@@ -2,7 +2,7 @@ package providers
 
 import (
 	"bytes"
-	"encoding/json"
+	json "encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -39,7 +39,7 @@ func TestContaboPostThenGetNotSticky(t *testing.T) {
 
 		switch {
 		case r.URL.Path == "/compute/instances" && r.Method == http.MethodGet:
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_ = json.MarshalWrite(w, map[string]any{
 				"_pagination": map[string]any{"totalPages": 1},
 				"data": []map[string]any{
 					{
@@ -52,7 +52,7 @@ func TestContaboPostThenGetNotSticky(t *testing.T) {
 				},
 			})
 		case r.URL.Path == "/compute/instances/3507437" && r.Method == http.MethodGet:
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_ = json.MarshalWrite(w, map[string]any{
 				"data": []map[string]any{
 					{"instanceId": 3507437, "name": "vmi3507437", "status": st},
 				},
@@ -127,7 +127,7 @@ func TestDatahubPostThenGetAndIPResolution(t *testing.T) {
 
 		switch {
 		case r.URL.Path == "/portal/vps/services" && r.Method == http.MethodGet:
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_ = json.MarshalWrite(w, map[string]any{
 				"items": []map[string]any{
 					{
 						"vpsid":       52,
@@ -140,7 +140,7 @@ func TestDatahubPostThenGetAndIPResolution(t *testing.T) {
 				"total": 1,
 			})
 		case r.URL.Path == "/portal/vps/services/52" && r.Method == http.MethodGet:
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_ = json.MarshalWrite(w, map[string]any{
 				"vpsid":       52,
 				"hostname":    "datahub-gsw-worker-nonprod-01",
 				"ips":         []string{"103.186.101.23"},
@@ -148,7 +148,7 @@ func TestDatahubPostThenGetAndIPResolution(t *testing.T) {
 			})
 		case r.URL.Path == "/portal/vps/services/52/action" && r.Method == http.MethodPost:
 			var body map[string]string
-			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.UnmarshalRead(r.Body, &body)
 			mu.Lock()
 			if body["action"] == "stop" {
 				powerState = "stopped"
@@ -199,7 +199,7 @@ func TestVirtualizorLifecycle(t *testing.T) {
 		}
 		switch q.Get("act") {
 		case "listvs":
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_ = json.MarshalWrite(w, map[string]any{
 				"vs": map[string]any{
 					"54": map[string]any{
 						"vpsid":    "54",
@@ -214,7 +214,7 @@ func TestVirtualizorLifecycle(t *testing.T) {
 				_, _ = w.Write([]byte(`{"done":true}`))
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"status": status})
+			_ = json.MarshalWrite(w, map[string]any{"status": status})
 		case "poweroff":
 			if q.Get("do") == "1" {
 				status = "0"
@@ -258,7 +258,7 @@ func TestVirtualizorGetPowerStatusAllowlistAndError(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Query().Get("act") {
 		case "listvs":
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_ = json.MarshalWrite(w, map[string]any{
 				"vs": map[string]any{
 					"54": map[string]any{"vpsid": "54", "hostname": "node-1"},
 				},
@@ -267,7 +267,7 @@ func TestVirtualizorGetPowerStatusAllowlistAndError(t *testing.T) {
 			mu.Lock()
 			resp := statusResp
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(resp)
+			_ = json.MarshalWrite(w, resp)
 		}
 	}))
 	defer srv.Close()
@@ -406,12 +406,12 @@ func TestProvidersRejectInvalidJSONOn2xx(t *testing.T) {
 		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/compute/instances":
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				_ = json.MarshalWrite(w, map[string]any{
 					"_pagination": map[string]any{"totalPages": 1},
 					"data":        []map[string]any{{"instanceId": 100, "name": "n1", "status": "running"}},
 				})
 			case "/compute/instances/100":
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				_ = json.MarshalWrite(w, map[string]any{
 					"data": []map[string]any{{"instanceId": 100, "name": "n1", "status": "running"}},
 				})
 			case "/compute/instances/100/actions/stop":
@@ -454,11 +454,11 @@ func TestProvidersRejectInvalidJSONOn2xx(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/portal/vps/services":
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				_ = json.MarshalWrite(w, map[string]any{
 					"items": []map[string]any{{"vpsid": 52, "hostname": "n1", "power_state": "running"}},
 				})
 			case "/portal/vps/services/52":
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				_ = json.MarshalWrite(w, map[string]any{
 					"vpsid": 52, "hostname": "n1", "power_state": "running",
 				})
 			case "/portal/vps/services/52/action":
@@ -521,7 +521,7 @@ func TestVirtualizorTLSAndDoneVariants(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Query().Get("act") {
 		case "listvs":
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_ = json.MarshalWrite(w, map[string]any{
 				"vs": map[string]any{
 					"54": map[string]any{"vpsid": "54", "hostname": "node-1"},
 				},
@@ -530,7 +530,7 @@ func TestVirtualizorTLSAndDoneVariants(t *testing.T) {
 			mu.Lock()
 			dv := doneVal
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{"done": dv})
+			_ = json.MarshalWrite(w, map[string]any{"done": dv})
 		}
 	}))
 	defer srv.Close()
@@ -639,12 +639,12 @@ func TestContaboOAuthRefreshOn401(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/compute/instances":
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_ = json.MarshalWrite(w, map[string]any{
 				"_pagination": map[string]any{"totalPages": 1},
 				"data":        []map[string]any{{"instanceId": 100, "name": "n1", "status": "stopped"}},
 			})
 		case "/compute/instances/100":
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_ = json.MarshalWrite(w, map[string]any{
 				"data": []map[string]any{{"instanceId": 100, "name": "n1", "status": "stopped"}},
 			})
 		}
@@ -703,13 +703,13 @@ func TestSessionCachesPlugToIDCyclingNoRepagination(t *testing.T) {
 			switch r.URL.Path {
 			case "/compute/instances":
 				listCalls.Add(1)
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				_ = json.MarshalWrite(w, map[string]any{
 					"_pagination": map[string]any{"totalPages": 1},
 					"data":        []map[string]any{{"instanceId": 3507437, "name": "node-a", "status": st}},
 				})
 			case "/compute/instances/3507437":
 				getIDCalls.Add(1)
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				_ = json.MarshalWrite(w, map[string]any{
 					"data": []map[string]any{{"instanceId": 3507437, "name": "node-a", "status": st}},
 				})
 			case "/compute/instances/3507437/actions/stop":
@@ -767,12 +767,12 @@ func TestSessionCachesPlugToIDCyclingNoRepagination(t *testing.T) {
 			switch r.URL.Path {
 			case "/portal/vps/services":
 				listCalls.Add(1)
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				_ = json.MarshalWrite(w, map[string]any{
 					"items": []map[string]any{{"vpsid": 52, "hostname": "node-b", "ips": []string{"10.0.0.2"}, "power_state": ps}},
 				})
 			case "/portal/vps/services/52":
 				getIDCalls.Add(1)
-				_ = json.NewEncoder(w).Encode(map[string]any{"vpsid": 52, "hostname": "node-b", "power_state": ps})
+				_ = json.MarshalWrite(w, map[string]any{"vpsid": 52, "hostname": "node-b", "power_state": ps})
 			case "/portal/vps/services/52/action":
 				mu.Lock()
 				powerState = "stopped"
@@ -821,7 +821,7 @@ func TestSessionCachesPlugToIDCyclingNoRepagination(t *testing.T) {
 			switch q.Get("act") {
 			case "listvs":
 				listCalls.Add(1)
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				_ = json.MarshalWrite(w, map[string]any{
 					"vs": map[string]any{"54": map[string]any{"vpsid": "54", "hostname": "node-c"}},
 				})
 			case "poweroff":
@@ -834,7 +834,7 @@ func TestSessionCachesPlugToIDCyclingNoRepagination(t *testing.T) {
 				mu.Lock()
 				st := status
 				mu.Unlock()
-				_ = json.NewEncoder(w).Encode(map[string]any{"status": st})
+				_ = json.MarshalWrite(w, map[string]any{"status": st})
 			}
 		}))
 		defer srv.Close()
@@ -878,7 +878,7 @@ func TestProvidersFailClosedOnAmbiguousAndUnknownPowerState(t *testing.T) {
 	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/compute/instances":
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_ = json.MarshalWrite(w, map[string]any{
 				"_pagination": map[string]any{"totalPages": 1},
 				"data": []map[string]any{
 					{"instanceId": 100, "name": "dup-node", "status": "stopping"},
@@ -887,7 +887,7 @@ func TestProvidersFailClosedOnAmbiguousAndUnknownPowerState(t *testing.T) {
 				},
 			})
 		case "/compute/instances/102":
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_ = json.MarshalWrite(w, map[string]any{
 				"data": []map[string]any{{"instanceId": 102, "name": "uniq-err", "status": "error"}},
 			})
 		default:
@@ -942,11 +942,11 @@ func TestConnectSkipsRedundantListCheckAuthForNonMonitorActions(t *testing.T) {
 			switch r.URL.Path {
 			case "/portal/vps/services":
 				listCalls.Add(1)
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				_ = json.MarshalWrite(w, map[string]any{
 					"items": []map[string]any{{"vpsid": 52, "hostname": "n1", "power_state": "running"}},
 				})
 			case "/portal/vps/services/52":
-				_ = json.NewEncoder(w).Encode(map[string]any{"vpsid": 52, "hostname": "n1", "power_state": "running"})
+				_ = json.MarshalWrite(w, map[string]any{"vpsid": 52, "hostname": "n1", "power_state": "running"})
 			case "/portal/vps/services/52/action":
 				_, _ = w.Write([]byte(`{"ok":true}`))
 			}
@@ -985,11 +985,11 @@ func TestConnectSkipsRedundantListCheckAuthForNonMonitorActions(t *testing.T) {
 			switch q.Get("act") {
 			case "listvs":
 				listCalls.Add(1)
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				_ = json.MarshalWrite(w, map[string]any{
 					"vs": map[string]any{"54": map[string]any{"vpsid": "54", "hostname": "n1", "status": "1"}},
 				})
 			case "start":
-				_ = json.NewEncoder(w).Encode(map[string]any{"status": "1"})
+				_ = json.MarshalWrite(w, map[string]any{"status": "1"})
 			}
 		}))
 		defer srv.Close()
@@ -1041,12 +1041,12 @@ func TestProvidersIdempotentSetPowerStatusFA2(t *testing.T) {
 
 			switch r.URL.Path {
 			case "/compute/instances":
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				_ = json.MarshalWrite(w, map[string]any{
 					"_pagination": map[string]any{"totalPages": 1},
 					"data":        []map[string]any{{"instanceId": 100, "name": "n1", "status": st}},
 				})
 			case "/compute/instances/100":
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				_ = json.MarshalWrite(w, map[string]any{
 					"data": []map[string]any{{"instanceId": 100, "name": "n1", "status": st}},
 				})
 			case "/compute/instances/100/actions/stop":
@@ -1113,12 +1113,12 @@ func TestProvidersIdempotentSetPowerStatusFA2(t *testing.T) {
 		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/compute/instances":
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				_ = json.MarshalWrite(w, map[string]any{
 					"_pagination": map[string]any{"totalPages": 1},
 					"data":        []map[string]any{{"instanceId": 100, "name": "n1", "status": "running"}},
 				})
 			case "/compute/instances/100":
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				_ = json.MarshalWrite(w, map[string]any{
 					"data": []map[string]any{{"instanceId": 100, "name": "n1", "status": "running"}},
 				})
 			case "/compute/instances/100/actions/stop":
@@ -1149,11 +1149,11 @@ func TestProvidersIdempotentSetPowerStatusFA2(t *testing.T) {
 			mu.Unlock()
 			switch r.URL.Path {
 			case "/portal/vps/services":
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				_ = json.MarshalWrite(w, map[string]any{
 					"items": []map[string]any{{"vpsid": 52, "hostname": "n1", "power_state": cur}},
 				})
 			case "/portal/vps/services/52":
-				_ = json.NewEncoder(w).Encode(map[string]any{"vpsid": 52, "hostname": "n1", "power_state": cur})
+				_ = json.MarshalWrite(w, map[string]any{"vpsid": 52, "hostname": "n1", "power_state": cur})
 			case "/portal/vps/services/52/action":
 				http.Error(w, `{"error":"already in requested state"}`, http.StatusUnprocessableEntity)
 			}
@@ -1186,13 +1186,13 @@ func TestProvidersIdempotentSetPowerStatusFA2(t *testing.T) {
 			mu.Unlock()
 			switch r.URL.Query().Get("act") {
 			case "listvs":
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				_ = json.MarshalWrite(w, map[string]any{
 					"vs": map[string]any{"54": map[string]any{"vpsid": "54", "hostname": "n1", "status": cur}},
 				})
 			case "start":
-				_ = json.NewEncoder(w).Encode(map[string]any{"status": cur})
+				_ = json.MarshalWrite(w, map[string]any{"status": cur})
 			case "poweroff":
-				_ = json.NewEncoder(w).Encode(map[string]any{"done": false})
+				_ = json.MarshalWrite(w, map[string]any{"done": false})
 			}
 		}))
 		defer srv.Close()
@@ -1228,13 +1228,13 @@ func TestProvidersSingleProbeOnFailureViaFencingRunFA2(t *testing.T) {
 		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/compute/instances":
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				_ = json.MarshalWrite(w, map[string]any{
 					"_pagination": map[string]any{"totalPages": 1},
 					"data":        []map[string]any{{"instanceId": 100, "name": "n1", "status": "running"}},
 				})
 			case "/compute/instances/100":
 				statusCalls.Add(1)
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				_ = json.MarshalWrite(w, map[string]any{
 					"data": []map[string]any{{"instanceId": 100, "name": "n1", "status": "running"}},
 				})
 			case "/compute/instances/100/actions/stop":
@@ -1271,12 +1271,12 @@ func TestProvidersSingleProbeOnFailureViaFencingRunFA2(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/portal/vps/services":
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				_ = json.MarshalWrite(w, map[string]any{
 					"items": []map[string]any{{"vpsid": 52, "hostname": "n1", "power_state": "running"}},
 				})
 			case "/portal/vps/services/52":
 				statusCalls.Add(1)
-				_ = json.NewEncoder(w).Encode(map[string]any{"vpsid": 52, "hostname": "n1", "power_state": "running"})
+				_ = json.MarshalWrite(w, map[string]any{"vpsid": 52, "hostname": "n1", "power_state": "running"})
 			case "/portal/vps/services/52/action":
 				http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
 			default:
@@ -1307,14 +1307,14 @@ func TestProvidersSingleProbeOnFailureViaFencingRunFA2(t *testing.T) {
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Query().Get("act") {
 			case "listvs":
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				_ = json.MarshalWrite(w, map[string]any{
 					"vs": map[string]any{"54": map[string]any{"vpsid": "54", "hostname": "n1", "status": "1"}},
 				})
 			case "start":
 				statusCalls.Add(1)
-				_ = json.NewEncoder(w).Encode(map[string]any{"status": "1"})
+				_ = json.MarshalWrite(w, map[string]any{"status": "1"})
 			case "poweroff":
-				_ = json.NewEncoder(w).Encode(map[string]any{"done": false})
+				_ = json.MarshalWrite(w, map[string]any{"done": false})
 			default:
 				http.NotFound(w, r)
 			}
