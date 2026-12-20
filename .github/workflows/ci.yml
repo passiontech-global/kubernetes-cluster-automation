@@ -75,7 +75,7 @@ jobs:
     needs: detect
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     env:
       # committed go.work is for local dev; CI resolves deps per-module
       GOWORK: off
@@ -148,7 +148,7 @@ jobs:
   lint-main:
     if: github.event_name == 'push' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
     concurrency:
