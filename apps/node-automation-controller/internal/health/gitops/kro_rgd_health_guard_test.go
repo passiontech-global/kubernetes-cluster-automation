@@ -1,11 +1,13 @@
 package gitops
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 )
 
@@ -506,5 +509,78 @@ func TestKRORGDHealthGuardUnconfiguredPromCarriesControllerTuples(t *testing.T) 
 	}
 	if v, ok := kroGaugeVal(t, "KROController", "kro-system", "ps", kroReasonReconcileErrors); !ok || v != 1 {
 		t.Fatalf("carried KROController gauge=(%v,%v), want (1,true)", v, ok)
+	}
+}
+
+func TestKRORGDHealthGuardPreservesResolvedGVRWhenCRDDiscoveryFails(t *testing.T) {
+	metrics.KRORGDUnhealthy.Reset()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	peopleGVR := schema.GroupVersionResource{Group: "example.io", Version: "v1", Resource: "people"}
+	rgd := makeKRORGD("kro.run/v1", "rgd-person", "Active", "True", "Ready", "active", now.Add(-2*time.Hour),
+		"example.io", "v1", "Person")
+	crd := makeKROCRDUnstruct("example.io", "v1", "Person", "people")
+	stuck := makeKROInstance("example.io/v1", "Person", "hr", "stuck-person", "False", "Error", "eval fail", now.Add(-30*time.Minute))
+
+	listKinds := map[schema.GroupVersionResource]string{
+		k8smeta.GVRKRORGDV1:                 "ResourceGraphDefinitionList",
+		k8smeta.GVRCustomResourceDefinition: "CustomResourceDefinitionList",
+		peopleGVR:                           "PersonList",
+	}
+	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, rgd, crd)
+	if _, err := dyn.Resource(peopleGVR).Namespace("hr").Create(t.Context(), stuck, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("seed stuck person under people GVR: %v", err)
+	}
+
+	var failCRDs, failPeople atomic.Bool
+	dyn.PrependReactor("list", "customresourcedefinitions", func(ktesting.Action) (bool, runtime.Object, error) {
+		if failCRDs.Load() {
+			return true, nil, errors.New("apiserver timeout")
+		}
+		return false, nil, nil
+	})
+	dyn.PrependReactor("list", "people", func(ktesting.Action) (bool, runtime.Object, error) {
+		if failPeople.Load() {
+			return true, nil, errors.New("apiserver timeout")
+		}
+		return false, nil, nil
+	})
+
+	d := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	d.Now = func() time.Time { return now }
+	chk := NewKRORGDHealthGuardCheck(d)
+
+	// Sweep 1 resolves Person -> people and emits stuck-person.
+	if res := chk.Run(t.Context()); res.Pass {
+		t.Fatal("sweep 1 must fail on stuck-person")
+	}
+	if v, ok := kroGaugeVal(t, "Person", "hr", "stuck-person", kroReasonInstNotReady); !ok || v != 1 {
+		t.Fatalf("sweep 1 stuck-person gauge=(%v,%v), want (1,true)", v, ok)
+	}
+
+	// Sweep 2 (after cadence): AllCRDs AND people LIST fail. Last resolved GVR
+	// ("people") must be preserved so stuck-person is retained and heavyCadence
+	// retries on sweep 3.
+	failCRDs.Store(true)
+	failPeople.Store(true)
+	d.Now = func() time.Time { return now.Add(probefw.HeavyScanInterval + time.Minute) }
+	if res := chk.Run(t.Context()); res.Pass {
+		t.Fatal("sweep 2 must preserve stuck-person when AllCRDs and people LIST fail")
+	}
+	if v, ok := kroGaugeVal(t, "Person", "hr", "stuck-person", kroReasonInstNotReady); !ok || v != 1 {
+		t.Fatalf("sweep 2 stuck-person gauge=(%v,%v), want (1,true)", v, ok)
+	}
+
+	// Sweep 3 (1m later, well inside HeavyScanInterval): must retry because sweep 2
+	// was incomplete (!haveCRDs), clearing stuck-person once healthy again.
+	failCRDs.Store(false)
+	failPeople.Store(false)
+	_ = dyn.Resource(peopleGVR).Namespace("hr").Delete(t.Context(), "stuck-person", metav1.DeleteOptions{})
+	d.Now = func() time.Time { return now.Add(probefw.HeavyScanInterval + 2*time.Minute) }
+	if res := chk.Run(t.Context()); !res.Pass {
+		t.Fatalf("sweep 3 must retry incomplete scan and pass after recovery, got %+v", res)
+	}
+	if v, ok := kroGaugeVal(t, "Person", "hr", "stuck-person", kroReasonInstNotReady); ok && v != 0 {
+		t.Fatalf("sweep 3 stuck-person gauge=(%v,%v), want cleared", v, ok)
 	}
 }

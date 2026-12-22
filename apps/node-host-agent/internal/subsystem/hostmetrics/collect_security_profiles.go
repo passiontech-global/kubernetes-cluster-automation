@@ -138,7 +138,10 @@ func (c *Collector) collectSeccompProfiles(ch chan<- prometheus.Metric) {
 		c.secProf.seenSeccomp = make(map[string]bool, len(discovered))
 	}
 	for _, prof := range discovered {
-		if len(c.secProf.seenSeccomp) < maxTrackedSeccompProfiles {
+		if !c.secProf.seenSeccomp[prof] {
+			if len(c.secProf.seenSeccomp) >= maxTrackedSeccompProfiles {
+				continue
+			}
 			c.secProf.seenSeccomp[prof] = true
 		}
 		expected[prof] = true

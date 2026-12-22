@@ -115,8 +115,14 @@ func (c *imageResilienceAuditorCheck) auditImageVolumes(
 			} else {
 				sc.Report.InfraErr(fmt.Errorf("list events for OCI ImageVolume correlation: %w", err))
 			}
+			activeCandVol := make(map[string]bool, len(stuckCandidates))
+			for _, cand := range stuckCandidates {
+				for _, v := range cand.vols {
+					activeCandVol[cand.pod.Namespace+"/"+cand.pod.Name+"/"+v.Name] = true
+				}
+			}
 			imgVolRep.CarryLedgerTo(&c.imageVolumeEmitted, "events list unavailable", &sc.Report, func(_ string, lv []string) bool {
-				return len(lv) >= 4 && lv[3] != imageVolumeReasonUnpinnedTag
+				return len(lv) >= 4 && lv[3] != imageVolumeReasonUnpinnedTag && activeCandVol[lv[0]+"/"+lv[1]+"/"+lv[2]]
 			})
 		} else {
 			findings = append(findings, correlateImageVolumeEvents(stuckCandidates, events)...)
@@ -318,20 +324,41 @@ func matchImageVolumesToEvent(pod *corev1.Pod, vols []corev1.Volume, ev *corev1.
 	return nil
 }
 
-func extractCitedVolumeNames(msg string) (names []string, hasExplicitVol bool) {
-	msgLower := strings.ToLower(msg)
+func indexFoldASCII(s, lowerNeedle string) int {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return 0
+	}
+	for i := 0; i <= len(s)-n; i++ {
+		matched := true
+		for j := range n {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
 
+func extractCitedVolumeNames(msg string) (names []string, hasExplicitVol bool) {
 	for _, marker := range []string{`volume "`, `volume '`} {
 		quote := marker[len(marker)-1]
-		rest, restLower := msg, msgLower
+		rest := msg
 		for {
-			idx := strings.Index(restLower, marker)
+			idx := indexFoldASCII(rest, marker)
 			if idx < 0 {
 				break
 			}
 			hasExplicitVol = true
-			start := idx + len(marker)
-			rest, restLower = rest[start:], restLower[start:]
+			rest = rest[idx+len(marker):]
 			end := strings.IndexByte(rest, quote)
 			if end < 0 {
 				break
@@ -339,18 +366,17 @@ func extractCitedVolumeNames(msg string) (names []string, hasExplicitVol bool) {
 			if name := strings.TrimSpace(rest[:end]); name != "" {
 				names = append(names, name)
 			}
-			rest, restLower = rest[end+1:], restLower[end+1:]
+			rest = rest[end+1:]
 		}
 	}
 
-	rest, restLower := msg, msgLower
+	rest := msg
 	for {
-		idx := strings.Index(restLower, "volumes=[")
+		idx := indexFoldASCII(rest, "volumes=[")
 		if idx < 0 {
 			break
 		}
-		start := idx + len("volumes=[")
-		rest, restLower = rest[start:], restLower[start:]
+		rest = rest[idx+len("volumes=["):]
 		end := strings.IndexByte(rest, ']')
 		if end < 0 {
 			break
@@ -363,22 +389,20 @@ func extractCitedVolumeNames(msg string) (names []string, hasExplicitVol bool) {
 				names = append(names, tok)
 			}
 		}
-		rest, restLower = rest[end+1:], restLower[end+1:]
+		rest = rest[end+1:]
 	}
 
-	rest, restLower = msg, msgLower
+	rest = msg
 	for {
-		idx := strings.Index(restLower, "volume ")
+		idx := indexFoldASCII(rest, "volume ")
 		if idx < 0 {
 			break
 		}
-		if idx > 0 && isVolIdentChar(restLower[idx-1]) {
-			start := idx + len("volume ")
-			rest, restLower = rest[start:], restLower[start:]
+		if idx > 0 && isVolIdentChar(rest[idx-1]) {
+			rest = rest[idx+len("volume "):]
 			continue
 		}
-		start := idx + len("volume ")
-		rest, restLower = rest[start:], restLower[start:]
+		rest = rest[idx+len("volume "):]
 		if len(rest) == 0 || rest[0] == '"' || rest[0] == '\'' {
 			continue
 		}

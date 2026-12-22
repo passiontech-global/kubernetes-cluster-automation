@@ -472,10 +472,15 @@ func parseRingTimestampStrict(raw string) (time.Time, error) {
 
 func severityMatchesCritical(val string, isRegex bool) bool {
 	if !isRegex {
-		return strings.EqualFold(val, "critical")
+		// Alertmanager equality matchers are case-sensitive.
+		return val == "critical"
 	}
 	re, err := regexp.Compile("^(?:" + val + ")$")
 	return err == nil && re.MatchString("critical")
+}
+
+func isExcludeAllRegex(val string) bool {
+	return val == ".*" || val == "^.*$"
 }
 
 func broadCriticalSilenceMatcherReason(s alertmanagerSilence) string {
@@ -494,7 +499,12 @@ func broadCriticalSilenceMatcherReason(s alertmanagerSilence) string {
 		lowName := strings.ToLower(name)
 		wildcard := m.IsRegex && isWildcardRegex(val)
 		if m.IsEqual != nil && !*m.IsEqual {
-			if (lowName == "severity" && severityMatchesCritical(val, m.IsRegex)) || wildcard {
+			// A negated matcher excludes all critical alerts only when it is
+			// severity!="critical" / severity!~matching-critical or a regex
+			// matching empty as well as nonempty values (".*" / "^.*$").
+			// Negated nonempty wildcards like namespace!~".+" still match
+			// every alert whose label is empty or absent.
+			if (lowName == "severity" && severityMatchesCritical(val, m.IsRegex)) || (m.IsRegex && isExcludeAllRegex(val)) {
 				nonCrit = true
 			}
 			continue
