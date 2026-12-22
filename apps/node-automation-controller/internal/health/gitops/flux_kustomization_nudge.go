@@ -39,6 +39,13 @@ func (p *fluxKustomizationHealthCheck) maybeNudgeKustomization(ctx context.Conte
 	log logr.Logger, kust *unstructured.Unstructured, reason string, now time.Time) {
 
 	key := kust.GetNamespace() + "/" + kust.GetName()
+	// W20-7 defense-in-depth: never stamp reconcile.fluxcd.io/requestedAt
+	// while RBAC-403 impersonation denial persists.
+	if sa, denied := fluxObjectRBACImpersonationDenied(kust); denied {
+		log.V(1).Info("skip: kustomization nudge suppressed while impersonation RBAC-403 persists",
+			"kustomization", key, "sa", sa)
+		return
+	}
 	// flux-source-artifact-heal: an ArtifactFailed signature usually means the SOURCE
 	// object's cached artifact is corrupt (source-controller pod
 	// restart mid-fetch) — stamping requestedAt on the Kustomization

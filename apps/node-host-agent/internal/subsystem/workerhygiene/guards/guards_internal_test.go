@@ -67,6 +67,15 @@ func gDeps(t *testing.T) (*wdeps.Deps, *wdepstest.Fixture) {
 	d.CalicoRestartLockDeferred = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "node_host_agent_calico_restart_lock_deferred_total",
 	}, []string{"node"})
+	d.NftablesRulesTotal = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_nftables_rules_total",
+	})
+	d.NftablesSetElementsTotal = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_nftables_set_elements_total",
+	})
+	d.JournaldSuppressedMessages = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "node_host_agent_journald_suppressed_messages_total",
+	}, []string{"unit"})
 	f.Bind(d)
 	return d, f
 }

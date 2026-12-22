@@ -100,6 +100,10 @@ type opStuckResource struct {
 // falls back to a Running pod matching podSelector as the liveness
 // proof — a live pod whose CRs still sit unreconciled is the same
 // zombie shape the Lease renewTime proves for electing operators.
+//
+// observeOnly suppresses healOperatorLeader while keeping frozen
+// gauge/check reporting intact — required for observe-only additions
+// (e.g. kro W20-2) that must never delete operator pods.
 type operatorTarget struct {
 	name          string
 	leaseNS       string
@@ -107,6 +111,7 @@ type operatorTarget struct {
 	podNS         string
 	podSelector   string
 	leaseOptional bool
+	observeOnly   bool
 	stuckMinAge   time.Duration
 	resources     []opStuckResource
 }

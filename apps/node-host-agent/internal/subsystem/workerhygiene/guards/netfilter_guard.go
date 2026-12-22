@@ -59,10 +59,12 @@ import (
 // NetfilterGuardCheck is the P2.11 guard as a Check; it owns the
 // per-pid stuck streaks and the xtables.lock held streak.
 type NetfilterGuardCheck struct {
-	d          *wdeps.Deps
-	seen       map[netfilterPidKey]int // (pid,starttime) → consecutive qualifying cycles
-	lockStreak int                     // consecutive cycles xtables.lock read held
-	lastScan   time.Time               // last full scan — NetfilterGuardIntervalSec spacing
+	d                *wdeps.Deps
+	seen             map[netfilterPidKey]int // (pid,starttime) → consecutive qualifying cycles
+	lockStreak       int                     // consecutive cycles xtables.lock read held
+	lastScan         time.Time               // last full scan — NetfilterGuardIntervalSec spacing
+	lastNftablesScan time.Time               // 10m cadence throttle for read-only nft -j list ruleset
+	nftRulesetFn     func(ctx context.Context) (string, error)
 }
 
 // netfilterPidKey is the streak identity — (pid, starttime jiffies)
@@ -561,6 +563,9 @@ func (c *NetfilterGuardCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	c.d.Actions.WithLabelValues(wdeps.CheckNetfilterGuard, "cmd_kill").Add(float64(killed))
 	if c.d.Cfg.Wave2.NetfilterGuardLegacyProbe && lockOK && !held {
 		c.probeLegacyRules(ctx)
+	}
+	if lockOK && !held {
+		c.probeNftablesBloat(ctx)
 	}
 
 	// Lock wedge — the passive /proc/locks probe's >=3-cycle streak owns the latch.

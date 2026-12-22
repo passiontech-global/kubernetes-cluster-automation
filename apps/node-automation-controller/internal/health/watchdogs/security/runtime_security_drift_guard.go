@@ -211,6 +211,7 @@ type runtimeSecurityDriftGuard struct {
 	heavy             probefw.HeavyCadence
 	rbacEmitted       state.GaugeLedger[string]
 	imageEmitted      state.GaugeLedger[string]
+	ebpfEmitted       state.GaugeLedger[string]
 	cachedHeavyDetail []string
 }
 
@@ -262,6 +263,7 @@ func (g *runtimeSecurityDriftGuard) run(ctx context.Context, sc *probefw.SweepCo
 	}
 
 	g.auditPods(ctx, sc, pods)
+	g.auditEBPFSecurity(ctx, sc, pods)
 
 	due, _ := g.heavy.DueIn(ctx, sc.Now)
 	var rbacRep, imageRep probefw.SweepReport

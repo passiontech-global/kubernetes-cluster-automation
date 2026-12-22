@@ -186,6 +186,11 @@ func privateRegistriesForPodSpec(spec *corev1.PodSpec, publicPrefixes []string) 
 	for i := range spec.EphemeralContainers {
 		check(spec.EphemeralContainers[i].Image)
 	}
+	for i := range spec.Volumes {
+		if volImg := spec.Volumes[i].Image; volImg != nil && volImg.Reference != "" {
+			check(volImg.Reference)
+		}
+	}
 	if len(seen) == 0 {
 		return nil
 	}

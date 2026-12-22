@@ -138,6 +138,9 @@ func (b *Bridge) RenderPrometheus() string {
 		"# HELP holmes_bridge_fast_path_dedup_cache_size Number of active fast-path deduplication keys.",
 		"# TYPE holmes_bridge_fast_path_dedup_cache_size gauge",
 		fmt.Sprintf("holmes_bridge_fast_path_dedup_cache_size %d", fastPathDedupSize),
+		"# HELP holmesgpt_bridge_watchdog_last_received_timestamp_seconds Unix timestamp in seconds of the last firing Watchdog alert received on /webhook/alertmanager.",
+		"# TYPE holmesgpt_bridge_watchdog_last_received_timestamp_seconds gauge",
+		fmt.Sprintf("holmesgpt_bridge_watchdog_last_received_timestamp_seconds %d", b.watchdogLastReceived.Load()),
 		"# HELP holmes_bridge_investigation_duration_seconds Duration of HolmesGPT investigation HTTP calls in seconds.",
 		"# TYPE holmes_bridge_investigation_duration_seconds histogram",
 	)

@@ -52,6 +52,7 @@ type postgresWALArchiveGuardCheck struct {
 	emittedSlot        state.GaugeLedger[string]
 	emittedCNPG        state.GaugeLedger[string]
 	emittedCNPGPosture state.GaugeLedger[string]
+	emittedCNPGBarman  state.GaugeLedger[string]
 	emittedXID         state.GaugeLedger[string]
 	emittedIdleTx      state.GaugeLedger[string]
 	promEmitted        map[string]bool // emitted keys backed by Prometheus on last sweep

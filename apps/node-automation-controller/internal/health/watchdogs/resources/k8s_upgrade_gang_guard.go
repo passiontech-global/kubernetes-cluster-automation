@@ -27,9 +27,11 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -64,7 +66,9 @@ func init() {
 	ctrlmetrics.Registry.MustRegister(k8sUpgradeGangIssueGauge)
 }
 
-type k8sUpgradeGangGuardCheck struct{}
+type k8sUpgradeGangGuardCheck struct {
+	autopilotEmitted state.GaugeLedger[string]
+}
 
 // NewK8sUpgradeGangGuardCheck constructs the k8s-upgrade-gang-guard check.
 func NewK8sUpgradeGangGuardCheck(d *probefw.Deps) probefw.Check {
@@ -100,8 +104,9 @@ func (c *k8sUpgradeGangGuardCheck) run(ctx context.Context, sc *probefw.SweepCon
 	}
 	findings = append(findings, gitFindings...)
 
-	var pgErr, kwErr, kqErr error
-	var pgForbidden, kwForbidden, kqForbidden bool
+	var pgErr, kwErr, kqErr, apErr error
+	var pgForbidden, kwForbidden, kqForbidden, apForbidden bool
+	var autopilotRep probefw.SweepReport
 	if sc.Deps.Dyn != nil {
 		var pgFindings []upgradeGangFinding
 		pgFindings, pgForbidden, pgErr = c.scanPodGroups(ctx, sc)
@@ -144,13 +149,23 @@ func (c *k8sUpgradeGangGuardCheck) run(ctx context.Context, sc *probefw.SweepCon
 			})
 		}
 		findings = append(findings, kqFindings...)
-	}
 
-	if pgErr != nil || pgForbidden || kwErr != nil || kwForbidden || kqErr != nil || kqForbidden {
+		apForbidden, apErr = c.scanAutopilotPlans(ctx, sc, &autopilotRep)
+		if apErr != nil {
+			sc.Report.InfraErr(apErr)
+			autopilotRep.CarryLedgerTo(&c.autopilotEmitted, "autopilot plan scan error", &sc.Report, nil)
+		} else if apForbidden {
+			autopilotRep.CarryLedgerTo(&c.autopilotEmitted, "autopilot plan list forbidden (403)", &sc.Report, nil)
+		}
+	}
+	autopilotRep.Close(&c.autopilotEmitted, metrics.AutopilotPlanStuck.DeleteLabelValues)
+
+	if pgErr != nil || pgForbidden || kwErr != nil || kwForbidden || kqErr != nil || kqForbidden || apErr != nil || apForbidden {
 		sc.Check.FirstSeen().Prune(func(k string) bool {
 			if ((pgErr != nil || pgForbidden) && strings.HasPrefix(k, "podgroup/")) ||
 				((kwErr != nil || kwForbidden) && strings.HasPrefix(k, "kueue/")) ||
-				((kqErr != nil || kqForbidden) && strings.HasPrefix(k, "kueue-cohort/")) {
+				((kqErr != nil || kqForbidden) && strings.HasPrefix(k, "kueue-cohort/")) ||
+				((apErr != nil || apForbidden) && strings.HasPrefix(k, "autopilot/")) {
 				sc.TrackFirstSeen(k)
 			}
 			return true

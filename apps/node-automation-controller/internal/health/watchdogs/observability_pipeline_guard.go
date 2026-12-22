@@ -61,6 +61,9 @@ type observabilityPipelineCheck struct {
 	ringFallbackClient  *http.Client
 	vmQueueSeen         state.FirstSeenLedger
 	vmQueueHeals        state.CooldownSet
+
+	// Wave 20 observe-only sub-audits (observability_pipeline_guard_wave20.go).
+	w20 obsPipelineWave20State
 }
 
 // NewObservabilityPipelineGuardCheck builds the
@@ -237,6 +240,7 @@ func (p *observabilityPipelineCheck) run(ctx context.Context, sc *probefw.SweepC
 		vmQueueIdx = len(queries)
 		queries = append(queries, probefw.PromSweepQuery{Name: "vmagent_pending", Query: obsVMAgentPendingPromQL, Optional: true})
 	}
+	queries = appendWave20Queries(queries)
 	sw := sc.PromSweepManaged(ctx, probefw.PromSweepOpts{
 		Queries: queries,
 	})
@@ -247,6 +251,7 @@ func (p *observabilityPipelineCheck) run(ctx context.Context, sc *probefw.SweepC
 		}
 		p.culpritEmitted.Prune(prometheusCardinalityCulpritGauge.DeleteLabelValues)
 		p.reconcileObsRings(ctx, log, &sc.Report, sc.Now)
+		p.reconcileWave20OnPromSkip(ctx, log, &sc.Report, backend, sc.Now)
 		return sc.Finish()
 	}
 	results := sw.Results
@@ -301,6 +306,7 @@ func (p *observabilityPipelineCheck) run(ctx context.Context, sc *probefw.SweepC
 	if rawBackend == promq.BackendVictoriaMetrics && vmQueueIdx >= 0 {
 		p.reconcileVMAgentQueue(ctx, log, &sc.Report, sc.Now, results[vmQueueIdx])
 	}
+	p.reconcileWave20(ctx, log, &sc.Report, backend, sc.Now, sw)
 	// Recovery prune — a conclusive cycle in which a component is no
 	// longer degraded clears its episode marker so a later relapse
 	// emits a fresh Warning Event instead of being deduped against

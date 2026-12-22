@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -33,6 +34,7 @@ type fluxHRRetriesCheck struct {
 	//     remediator (flux-helmrelease-retries). The requestedAt annotation we stamp is
 	//     the durable half across restarts.
 	hrRetryHealed state.CooldownSet
+	hrRBACEmitted state.GaugeLedger[string]
 }
 
 // newFluxHRRetriesCheck builds the flux-helmrelease-retries check — the constructor
@@ -41,8 +43,10 @@ type fluxHRRetriesCheck struct {
 func NewFluxHRRetriesCheck(d *probefw.Deps) probefw.Check {
 	c := &fluxHRRetriesCheck{Deps: d}
 	return probefw.NewManagedCheck(d, probefw.CheckSpec{
-		Name: CheckNameFluxHRRetries,
-		Run:  c.run,
+		Name:          CheckNameFluxHRRetries,
+		EventCooldown: fluxEventCooldown,
+		EventMaxSweep: fluxMaxEventsPerSweep,
+		Run:           c.run,
 	})
 }
 
@@ -103,6 +107,8 @@ func (p *fluxHRRetriesCheck) run(ctx context.Context, sc *probefw.SweepContext) 
 	}
 	now := sc.Now
 	p.hrRetryHealed.PruneExpired(now, fluxHRHealCooldown)
+	var rbacRep probefw.SweepReport
+	defer rbacRep.Close(&p.hrRBACEmitted, metrics.FluxImpersonationRBACDenied.DeleteLabelValues)
 
 	// Find the served HelmRelease version — v2 then v2beta2 through
 	// the sweep-memoized reader: each GVR's LIST is paid at most once
@@ -114,10 +120,12 @@ func (p *fluxHRRetriesCheck) run(ctx context.Context, sc *probefw.SweepContext) 
 		if kube.IsCRDAbsent(err) {
 			return probefw.Result{Pass: true} // CRD not installed
 		}
+		rbacRep.CarryLedger(&p.hrRBACEmitted, "helmrelease list error")
 		return probefw.Result{Infra: fmt.Errorf("list helmreleases: %w", err)}
 	}
 
 	var stuck []string
+	var rbacFindings []string
 	var hrByKey map[string]*unstructured.Unstructured
 	for i := range hrs {
 		hr := &hrs[i]
@@ -128,6 +136,16 @@ func (p *fluxHRRetriesCheck) run(ctx context.Context, sc *probefw.SweepContext) 
 		status, reason, message, since, ok := fluxHRReadyCondition(hr)
 		if !ok || status != "False" {
 			continue
+		}
+		// W20-7: PA3+ impersonation RBAC-403 detection. Flag impersonation
+		// forbidden failures and suppress futile reconcile nudges while
+		// RBAC-403 persists.
+		sa, rbacDenied := extractFluxImpersonatedSA(message)
+		if rbacDenied {
+			rbacFindings = append(rbacFindings, recordFluxImpersonationRBACDenied(
+				ctx, sc, &rbacRep, CheckNameFluxHRRetries,
+				"HelmRelease", gvr.GroupVersion().String(),
+				hr, sa, message))
 		}
 		if !fluxHRFailureReasons[reason] &&
 			!strings.Contains(strings.ToLower(message), "retries exhausted") {
@@ -142,6 +160,9 @@ func (p *fluxHRRetriesCheck) run(ctx context.Context, sc *probefw.SweepContext) 
 		}
 		key := hr.GetNamespace() + "/" + hr.GetName()
 		stuck = append(stuck, key)
+		if rbacDenied {
+			continue
+		}
 
 		// Only remediate once every upstream dependsOn
 		// HelmRelease is Ready — patching a HR whose dependency is
@@ -157,9 +178,10 @@ func (p *fluxHRRetriesCheck) run(ctx context.Context, sc *probefw.SweepContext) 
 		}
 		p.maybePatchHRRetry(ctx, log, gvr, hr, key, now)
 	}
-	return probefw.WhyFold(probefw.Section(
-		"helmreleases retries-exhausted >=%s: %s",
-		stuck, fluxHRStuckMinAge))
+	return probefw.WhyFold(
+		probefw.Section("helmreleases retries-exhausted >=%s: %s", stuck, fluxHRStuckMinAge),
+		probefw.Section("helmreleases impersonation rbac-403: %s", rbacFindings),
+	)
 }
 
 // fluxHRReadyCondition extracts the Ready condition's status, reason,
@@ -244,6 +266,11 @@ func fluxHRReadyStrings(obj *unstructured.Unstructured) (status, reason, message
 func (p *fluxHRRetriesCheck) maybePatchHRRetry(ctx context.Context, log logr.Logger,
 	gvr schema.GroupVersionResource, hr *unstructured.Unstructured,
 	key string, now time.Time) {
+	if sa, denied := fluxObjectRBACImpersonationDenied(hr); denied {
+		log.V(1).Info("skip: helmrelease retry nudge suppressed while impersonation RBAC-403 persists",
+			"hr", key, "sa", sa)
+		return
+	}
 	ck := probefw.SelfHealKey(CheckNameFluxHRRetries, key)
 	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Obj: hr, AnnoKey: kube.AnnoFluxRequestedAt, Heals: &p.hrRetryHealed, Key: ck, Cooldown: fluxHRHealCooldown, Now: now})
 	if unverifiable {

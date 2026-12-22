@@ -518,4 +518,28 @@ var operatorTargets = []operatorTarget{
 				reason: kcmReasonStaleGen, stuck: staleObservedGeneration},
 		},
 	},
+	{
+		// kro (W20-2): KRO (kro.run) controller in kro-system —
+		// ResourceGraphDefinition CRs (v1 or v1alpha1) stuck without
+		// status conditions or with lagging observedGeneration indicate
+		// a wedged KRO reconciler queue. Strictly observe-only: report
+		// without deleting KRO leader pods.
+		name:          "kro",
+		leaseNS:       "kro-system",
+		leaseNames:    []string{"kro-leader-election", "controller-leader-election-kro", "kro"},
+		podSelector:   "app.kubernetes.io/name=kro",
+		leaseOptional: true,
+		observeOnly:   true,
+		stuckMinAge:   operatorStuckMinAge,
+		resources: []opStuckResource{
+			{gvr: k8smeta.GVRKRORGDV1,
+				reason: opReasonNoConditions, stuck: noStatusConditions},
+			{gvr: k8smeta.GVRKRORGD,
+				reason: opReasonNoConditions, stuck: noStatusConditions},
+			{gvr: k8smeta.GVRKRORGDV1,
+				reason: kcmReasonStaleGen, stuck: staleObservedGeneration},
+			{gvr: k8smeta.GVRKRORGD,
+				reason: kcmReasonStaleGen, stuck: staleObservedGeneration},
+		},
+	},
 }

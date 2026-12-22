@@ -261,6 +261,9 @@ func (b *Bridge) prepareAlertmanagerJob(w http.ResponseWriter, raw []byte) ([]ma
 	if !ok {
 		return nil, 0, nil, nil, time.Time{}, false
 	}
+	if hasFiringWatchdogAlert(payload) {
+		b.watchdogLastReceived.Store(b.now().Unix())
+	}
 	kept := sortAlertsBySeverityDesc(FilterAlertmanagerPayload(payload, b.cfg.IgnoredAlertnames, b.cfg.MinSeverity))
 	if len(kept) == 0 {
 		b.incWebhook("alertmanager", "filtered")

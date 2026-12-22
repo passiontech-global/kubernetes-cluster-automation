@@ -577,3 +577,9 @@ knobs (always-on, no gates).
 | Env var | Module | Default | Notes |
 |---|---|---|---|
 | `NODE_AUTOMATION_CILIUM_GRAY_FAILURE_HEAL_ENABLED` | cluster-health-probes (nethealth/cilium) | on unless `"false"` | Sub-feature gate — enables default-ON graduated remediation in `cilium-datapath-map-guard` for quorum-triangulated single-node Cilium pod-dataplane gray failure (`cilium_unreachable_health_endpoints`, `inDegree >= 0.60`, `>=3` Ready workers, hard-aborted + escalated if `>20%` of Ready workers affected): applies `passiontech.dev/cilium-dataplane-gray-failure=true:PreferNoSchedule` at `>=5m`, cordons with `passiontech.dev/precordoned-by` at `>=10m`, and auto-untaints/uncordons after `>=10m` clean (`inDegree == 0`) behind `H7` safety gates + `RecoveryPacer` (`HealAllowed`, emergency freeze, maintenance, dry-run, and `passiontech.dev/self-heal` gated; opt-out with `"false"`). Resolved at check construction. |
+
+## Wave 20 — P0 & GitOps Guards
+
+| Env var | Module | Default | Notes |
+|---|---|---|---|
+| `NODE_AUTOMATION_KRO_RGD_HEALTH_GUARD_ENABLED` | kro-rgd-health-guard | on unless `"false"` | Registration gate — `kro-rgd-health-guard` check row (strictly presence-gated, strictly observe-only guard for KRO `kro.run` `ResourceGraphDefinition` v1/v1alpha1 readiness/CEL/DAG deadlocks `>=10m`, HeavyCadence dynamically discovered generated-instance `Ready=False >=15m`, and optional PromQL reconcile/workqueue signals). Requires cluster-health-probes. |

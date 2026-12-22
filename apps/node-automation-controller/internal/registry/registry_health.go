@@ -271,4 +271,7 @@ var healthRows = []shared.Module{
 	// execution ordering stays byte-identical.
 	{Name: "mesh-retry-storm-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_MESH_RETRY_STORM_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: linkerd.CheckNameMeshRetryStormGuard, New: linkerd.NewMeshRetryStormGuardCheck}},
 	{Name: "scheduler-fragmentation-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_SCHEDULER_FRAGMENTATION_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: resources.CheckNameSchedulerFragmentationGuard, New: resources.NewSchedulerFragmentationGuardCheck}},
+	// Wave 20 standalone checks — appended strictly at end so existing check
+	// execution ordering stays byte-identical.
+	{Name: "kro-rgd-health-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_KRO_RGD_HEALTH_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: gitops.CheckNameKRORGDHealthGuard, New: gitops.NewKRORGDHealthGuardCheck}},
 }

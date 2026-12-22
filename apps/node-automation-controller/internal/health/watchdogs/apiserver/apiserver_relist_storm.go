@@ -43,8 +43,9 @@ type apiserverRelistStormCheck struct {
 	// starts true so a controller restart still finds CronJobs a
 	// previous process suspended; suspended flips on the first
 	// successful relief patch and re-arms the restore pass.
-	restoreDue bool
-	suspended  bool
+	restoreDue  bool
+	suspended   bool
+	watchStream watchStreamGuard
 }
 
 // NewAPIServerRelistStormCheck builds the apiserver-relist-storm-breaker check.
@@ -112,6 +113,7 @@ const (
 // runs the CronJob relief pass; on recovery it restores only the
 // CronJobs it suspended itself.
 func (p *apiserverRelistStormCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	p.watchStream.run(ctx, sc)
 	return runAPIServerStormBreaker(ctx, sc, stormBreakerSpec{
 		checkName:     CheckNameAPIServerRelistStorm,
 		sigQuery1Name: "watchers",

@@ -475,6 +475,12 @@ var domainTable = []domainEntry{
 			{descWritebackPostureDrift, "node_host_agent_writeback_posture_drift",
 				"1 when MemTotal >= 32GiB with vm.dirty_bytes == 0 and vm.dirty_ratio >= 15."},
 		}},
+	{name: "security-profiles",
+		emit: (*Collector).collectSecurityProfiles,
+		families: []descMeta{
+			{descLocalhostProfileMissing, "node_host_agent_localhost_profile_missing",
+				"Expected Localhost seccomp or AppArmor security profile is missing, corrupt, or unloaded (1 = missing/drift, 0 = healthy)."},
+		}},
 }
 
 // descMetaTable maps each desc to its textfile fqName/help — a

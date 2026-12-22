@@ -58,10 +58,12 @@ func TestWorkflowComputeGuardPresenceGate(t *testing.T) {
 	wfCompDegradedGauge.Reset()
 	t.Cleanup(wfCompDegradedGauge.Reset)
 
-	var coreCalls atomic.Int32
+	var nonPodCoreCalls atomic.Int32
 	cs := fake.NewSimpleClientset()
-	cs.PrependReactor("list", "*", func(_ ktesting.Action) (bool, runtime.Object, error) {
-		coreCalls.Add(1)
+	cs.PrependReactor("list", "*", func(a ktesting.Action) (bool, runtime.Object, error) {
+		if a.GetResource().Resource != "pods" {
+			nonPodCoreCalls.Add(1)
+		}
 		return false, nil, nil
 	})
 	p := probetest.NewDeps(cs, testutil.NewFakeDyn(testutil.DynListKinds()))
@@ -69,10 +71,10 @@ func TestWorkflowComputeGuardPresenceGate(t *testing.T) {
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
-		t.Fatalf("expected Pass=true when no compute CRs exist, got %+v", res)
+		t.Fatalf("expected Pass=true when no compute CRs or build-plane pods exist, got %+v", res)
 	}
-	if coreCalls.Load() != 0 {
-		t.Fatalf("expected 0 core API calls under presence gate, got %d", coreCalls.Load())
+	if nonPodCoreCalls.Load() != 0 {
+		t.Fatalf("expected 0 non-Pod core API calls under presence gate, got %d", nonPodCoreCalls.Load())
 	}
 }
 

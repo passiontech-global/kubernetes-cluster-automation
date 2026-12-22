@@ -174,7 +174,7 @@ func (p *operatorWorkqueueCheck) run(ctx context.Context, sc *probefw.SweepConte
 
 		p.settleOperatorWindows(ctx, log, op, &scan, rep, firstSeen)
 
-		if len(scan.reasonsFrozen) > 0 {
+		if len(scan.reasonsFrozen) > 0 && !op.observeOnly {
 			reasons := make([]string, 0, len(scan.reasonsFrozen))
 			for r := range scan.reasonsFrozen {
 				reasons = append(reasons, r)

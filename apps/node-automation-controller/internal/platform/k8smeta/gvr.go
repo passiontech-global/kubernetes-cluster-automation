@@ -522,4 +522,16 @@ var (
 		Group: "flink.apache.org", Version: "v1beta1", Resource: "flinkdeployments"}
 	GVRVerticalPodAutoscaler = schema.GroupVersionResource{
 		Group: "autoscaling.k8s.io", Version: "v1", Resource: "verticalpodautoscalers"}
+
+	// ---------------------------------------------------------------
+	// Wave 20 P0 & GitOps: CNPG-I Barman Cloud ObjectStore + KRO RGD.
+	// ---------------------------------------------------------------
+	GVRBarmanObjectStore = schema.GroupVersionResource{
+		Group: "barmancloud.cnpg.io", Version: "v1", Resource: "objectstores"}
+	GVRKRORGDV1 = schema.GroupVersionResource{
+		Group: "kro.run", Version: "v1", Resource: "resourcegraphdefinitions"}
+	GVRKRORGD = schema.GroupVersionResource{
+		Group: "kro.run", Version: "v1alpha1", Resource: "resourcegraphdefinitions"}
+	// KRORGDGVRs is the probe order: GA v1 first, then v1alpha1 fallback.
+	KRORGDGVRs = []schema.GroupVersionResource{GVRKRORGDV1, GVRKRORGD}
 )

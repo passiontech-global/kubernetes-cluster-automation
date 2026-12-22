@@ -1828,28 +1828,69 @@ func TestEtcdGuardHADefragLeaseRenewalOwnershipLossAndCleanStop(t *testing.T) {
 			e.H.Cfg.KubeClient = cs
 			e.H.Cfg.EtcdGuard.DefragLeaseRenewInterval = 5 * time.Millisecond
 
+			var stolen atomic.Bool
+			cs.PrependReactor("update", "leases", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				ua, ok := action.(k8stesting.UpdateAction)
+				if !ok {
+					return false, nil, nil
+				}
+				l, ok := ua.GetObject().(*coordinationv1.Lease)
+				if !ok {
+					return false, nil, nil
+				}
+				if stolen.Load() &&
+					ptr.Deref(l.Spec.HolderIdentity, "") == "ctrl-2" &&
+					l.Annotations["node-host-agent/defrag-state"] == "active" {
+					return true, nil, apierrors.NewConflict(
+						schema.GroupResource{Group: "coordination.k8s.io", Resource: "leases"},
+						l.Name, errors.New("stale resourceVersion after external ownership change"))
+				}
+				return false, nil, nil
+			})
+
 			var rescueCtxErr error
 			e.H.Cfg.EtcdRescueFn = func(ctx context.Context, cfg etcdmaint.Config, _ io.Writer) error {
 				g.rescues = append(g.rescues, cfg)
-				cur, err := cs.CoordinationV1().Leases("kube-system").Get(context.Background(), "node-host-agent-etcd-defrag", metav1.GetOptions{})
-				if err != nil {
+				stolen.Store(true)
+				applySteal := func() error {
+					cur, err := cs.CoordinationV1().Leases("kube-system").Get(context.Background(), "node-host-agent-etcd-defrag", metav1.GetOptions{})
+					if err != nil {
+						return err
+					}
+					if ptr.Deref(cur.Spec.HolderIdentity, "") == tc.stealHolder &&
+						cur.Annotations["node-host-agent/defrag-state"] == tc.newDefragState {
+						return nil
+					}
+					mut := cur.DeepCopy()
+					mut.Spec.HolderIdentity = ptr.To(tc.stealHolder)
+					if mut.Annotations == nil {
+						mut.Annotations = map[string]string{}
+					}
+					mut.Annotations["node-host-agent/defrag-state"] = tc.newDefragState
+					_, err = cs.CoordinationV1().Leases("kube-system").Update(context.Background(), mut, metav1.UpdateOptions{})
 					return err
 				}
-				mut := cur.DeepCopy()
-				mut.Spec.HolderIdentity = ptr.To(tc.stealHolder)
-				if mut.Annotations == nil {
-					mut.Annotations = map[string]string{}
-				}
-				mut.Annotations["node-host-agent/defrag-state"] = tc.newDefragState
-				if _, err := cs.CoordinationV1().Leases("kube-system").Update(context.Background(), mut, metav1.UpdateOptions{}); err != nil {
+				if err := applySteal(); err != nil {
 					return err
 				}
-				select {
-				case <-ctx.Done():
-					rescueCtxErr = ctx.Err()
-					return rescueCtxErr
-				case <-time.After(10 * time.Second):
-					return errors.New("timed out waiting for gctx cancel on Lease ownership loss")
+				// Re-assert once if an in-flight renewal passed the reactor
+				// right before stolen.Store(true) and overwrote the tracker.
+				recheck := time.NewTicker(10 * time.Millisecond)
+				defer recheck.Stop()
+				timeout := time.NewTimer(10 * time.Second)
+				defer timeout.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						rescueCtxErr = ctx.Err()
+						return rescueCtxErr
+					case <-recheck.C:
+						if err := applySteal(); err != nil {
+							return err
+						}
+					case <-timeout.C:
+						return errors.New("timed out waiting for gctx cancel on Lease ownership loss")
+					}
 				}
 			}
 

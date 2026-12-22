@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -88,6 +89,7 @@ type imageResilienceAuditorCheck struct {
 	lastEmptyDirRisks          []emptyDirAuditRisk
 	emptyDirEmitted            state.GaugeLedger[string]
 	ghostEphemeralEmitted      state.GaugeLedger[string]
+	imageVolumeEmitted         state.GaugeLedger[string]
 	emptyDirEvents             state.CooldownSet
 }
 
@@ -148,6 +150,7 @@ func (c *imageResilienceAuditorCheck) run(ctx context.Context, sc *probefw.Sweep
 
 	var emptyDirRep probefw.SweepReport
 	var ghostEphemeralRep probefw.SweepReport
+	var imageVolumeRep probefw.SweepReport
 	flagged := map[string]bool{}
 	emptyDirFlagged := map[string]bool{}
 
@@ -167,7 +170,9 @@ func (c *imageResilienceAuditorCheck) run(ctx context.Context, sc *probefw.Sweep
 	}
 
 	c.auditGhostEphemeralStorage(ctx, log, now, pods, &sc.Report, &ghostEphemeralRep)
+	c.auditImageVolumes(ctx, sc, pods, &imageVolumeRep)
 
+	imageVolumeRep.Close(&c.imageVolumeEmitted, metrics.ImageVolumeIssue.DeleteLabelValues)
 	ghostEphemeralRep.Close(&c.ghostEphemeralEmitted, ghostEphemeralStorageGauge.DeleteLabelValues)
 	emptyDirRep.Close(&c.emptyDirEmitted, unboundedEmptyDirGauge.DeleteLabelValues)
 	return sc.Finish()
