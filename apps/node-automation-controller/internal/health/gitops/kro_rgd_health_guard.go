@@ -86,6 +86,7 @@ type kroRGDHealthGuardCheck struct {
 	lastInstances     []kroInstanceFinding
 	rgdCursor         int
 	instCursors       map[schema.GroupVersionResource]int
+	lastResolvedGVRs  map[string]schema.GroupVersionResource
 }
 
 // NewKRORGDHealthGuardCheck builds the presence-gated, strictly observe-only
@@ -124,6 +125,7 @@ func (c *kroRGDHealthGuardCheck) run(ctx context.Context, sc *probefw.SweepConte
 		c.lastInstances = nil
 		c.rgdCursor = 0
 		c.instCursors = nil
+		c.lastResolvedGVRs = nil
 		return sc.Finish()
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("kro resourcegraphdefinitions list skipped (403)", "error", err)
@@ -192,6 +194,7 @@ func (c *kroRGDHealthGuardCheck) run(ctx context.Context, sc *probefw.SweepConte
 		c.lastInstances = nil
 		c.rgdCursor = 0
 		c.instCursors = nil
+		c.lastResolvedGVRs = nil
 	} else if due, _ := c.heavyCadence.DueIn(ctx, now); due {
 		findings, complete := c.scanActiveRGDInstances(ctx, sc, activeRGDs)
 		c.lastInstances = findings
@@ -267,20 +270,58 @@ func (c *kroRGDHealthGuardCheck) scanActiveRGDInstances(
 ) ([]kroInstanceFinding, bool) {
 	log, now := sc.Log, sc.Now
 	crdPluralByGK, haveCRDs := c.indexCRDPlurals(ctx)
+	if haveCRDs && c.lastResolvedGVRs == nil {
+		c.lastResolvedGVRs = map[string]schema.GroupVersionResource{}
+	}
+	complete := true
+	if !haveCRDs {
+		complete = false
+	}
+
+	resolveGVR := func(group, version, kind string) (schema.GroupVersionResource, bool) {
+		gvkKey := group + "/" + version + "/" + kind
+		if haveCRDs {
+			plural, resolved := kroResolvePlural(group, version, kind, crdPluralByGK, true)
+			if !resolved {
+				delete(c.lastResolvedGVRs, gvkKey)
+				return schema.GroupVersionResource{}, false
+			}
+			gvr := schema.GroupVersionResource{Group: group, Version: version, Resource: plural}
+			c.lastResolvedGVRs[gvkKey] = gvr
+			return gvr, true
+		}
+		if prev, ok := c.lastResolvedGVRs[gvkKey]; ok {
+			return prev, true
+		}
+		plural, resolved := kroResolvePlural(group, version, kind, nil, false)
+		if !resolved {
+			return schema.GroupVersionResource{}, false
+		}
+		return schema.GroupVersionResource{Group: group, Version: version, Resource: plural}, true
+	}
 
 	// Track all active RGDs' resolved GVRs so findings/first-seen state for
 	// RGDs outside the current rotating window are preserved intact.
 	allActiveGVRs := make(map[schema.GroupVersionResource]bool, len(activeRGDs))
+	liveGVKs := make(map[string]bool, len(activeRGDs))
 	for _, rgd := range activeRGDs {
 		group, version, kind, ok := kroSchemaGVK(rgd.Object)
 		if !ok {
 			continue
 		}
-		plural, resolved := kroResolvePlural(group, version, kind, crdPluralByGK, haveCRDs)
+		liveGVKs[group+"/"+version+"/"+kind] = true
+		gvr, resolved := resolveGVR(group, version, kind)
 		if !resolved {
 			continue
 		}
-		allActiveGVRs[schema.GroupVersionResource{Group: group, Version: version, Resource: plural}] = true
+		allActiveGVRs[gvr] = true
+	}
+	if haveCRDs {
+		for k := range c.lastResolvedGVRs {
+			if !liveGVKs[k] {
+				delete(c.lastResolvedGVRs, k)
+			}
+		}
 	}
 
 	nextFindings := make(map[string]kroInstanceFinding, len(c.lastInstances))
@@ -292,7 +333,6 @@ func (c *kroRGDHealthGuardCheck) scanActiveRGDInstances(
 	limitRGDs := min(len(activeRGDs), kroMaxRGDsPerSweep)
 	c.rgdCursor = (startRGD + limitRGDs) % len(activeRGDs)
 
-	complete := true
 	seenGVRs := map[schema.GroupVersionResource]bool{}
 	scannedGVRs := map[schema.GroupVersionResource]bool{}
 	failedGVRs := map[schema.GroupVersionResource]bool{}
@@ -306,11 +346,10 @@ func (c *kroRGDHealthGuardCheck) scanActiveRGDInstances(
 		if !ok {
 			continue
 		}
-		plural, resolved := kroResolvePlural(group, version, kind, crdPluralByGK, haveCRDs)
+		gvr, resolved := resolveGVR(group, version, kind)
 		if !resolved {
 			continue
 		}
-		gvr := schema.GroupVersionResource{Group: group, Version: version, Resource: plural}
 		if seenGVRs[gvr] {
 			continue
 		}

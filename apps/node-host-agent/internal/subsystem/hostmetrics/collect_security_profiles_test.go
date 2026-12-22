@@ -4,6 +4,7 @@
 package hostmetrics
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -352,4 +353,46 @@ func TestSecurityProfilesAppArmorMalformedDefaultsPreservesLastGood(t *testing.T
 			t.Fatalf("partial layout without defaults.yaml got=%v want nativelink-sandbox=1", got)
 		}
 	})
+}
+
+func TestSecurityProfilesSeccompTrackingLimitAppliesBeforeEmit(t *testing.T) {
+	root := t.TempDir()
+	profDir := filepath.Join(root, "var", "lib", "kubelet", "seccomp", "profiles")
+	validJSON := `{"defaultAction":"SCMP_ACT_ERRNO"}`
+	for i := range maxTrackedSeccompProfiles {
+		writeTestFile(t, filepath.Join(profDir, fmt.Sprintf("a-%03d.json", i)), validJSON)
+	}
+
+	c := New(Config{
+		NodeName:         "worker-seccomp-cap",
+		HostRoot:         root,
+		ProcRoot:         filepath.Join(root, "proc"),
+		VarsDir:          filepath.Join(root, "vars"),
+		WatchdogStateDir: filepath.Join(root, "state"),
+		collectCacheTTL:  -1,
+	})
+
+	got := gatherProfileMissing(t, c)
+	if len(got) != maxTrackedSeccompProfiles {
+		t.Fatalf("initial seccomp profiles count=%d want %d", len(got), maxTrackedSeccompProfiles)
+	}
+
+	// Replace all 64 profiles with 64 new names: none may be emitted beyond the
+	// bounded admitted set, keeping series cardinality strictly capped at 64.
+	if err := os.RemoveAll(profDir); err != nil {
+		t.Fatal(err)
+	}
+	for i := range maxTrackedSeccompProfiles {
+		writeTestFile(t, filepath.Join(profDir, fmt.Sprintf("b-%03d.json", i)), validJSON)
+	}
+
+	got = gatherProfileMissing(t, c)
+	if len(got) != maxTrackedSeccompProfiles {
+		t.Fatalf("after replacing profiles count=%d want %d (must not emit unadmitted profiles)", len(got), maxTrackedSeccompProfiles)
+	}
+	for k, v := range got {
+		if !strings.Contains(k[1], "/a-") || v != 1 {
+			t.Fatalf("unexpected profile entry %v=%v; want only admitted a-* profiles marked missing=1", k, v)
+		}
+	}
 }

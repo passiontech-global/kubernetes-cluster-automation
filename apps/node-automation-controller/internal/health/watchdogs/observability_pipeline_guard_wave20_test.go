@@ -636,6 +636,30 @@ func TestWave20ReviewFixesSilencesHAMaxGarageDiscoveryAndAlloyMatcher(t *testing
 					mkNegMatcher("severity", "warning", false),
 				}},
 			},
+			{
+				name: "wildcard alertname with wrong-case negated severity",
+				matchers: alertmanagerSilence{Matchers: []struct {
+					Name    string `json:"name"`
+					Value   string `json:"value"`
+					IsRegex bool   `json:"isRegex"`
+					IsEqual *bool  `json:"isEqual"`
+				}{
+					mkMatcher("alertname", ".*", true),
+					mkNegMatcher("severity", "Critical", false),
+				}},
+			},
+			{
+				name: "severity=critical with negated nonempty wildcard namespace",
+				matchers: alertmanagerSilence{Matchers: []struct {
+					Name    string `json:"name"`
+					Value   string `json:"value"`
+					IsRegex bool   `json:"isRegex"`
+					IsEqual *bool  `json:"isEqual"`
+				}{
+					mkMatcher("severity", "critical", false),
+					mkNegMatcher("namespace", ".+", true),
+				}},
+			},
 		}
 		for _, tc := range broad {
 			if got := broadCriticalSilenceMatcherReason(tc.matchers); got == "" {

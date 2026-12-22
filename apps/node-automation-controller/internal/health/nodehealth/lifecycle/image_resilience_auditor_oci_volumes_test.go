@@ -529,4 +529,73 @@ func TestImageResilienceAuditorOCIImageVolumes(t *testing.T) {
 			t.Fatalf("sweep 3 failed_mount = %v, want 0", got)
 		}
 	})
+
+	t.Run("drops recovered candidate finding on Event LIST 403 and parses UTF-8 messages safely", func(t *testing.T) {
+		metrics.ImageVolumeIssue.Reset()
+		t.Cleanup(metrics.ImageVolumeIssue.Reset)
+
+		const pinnedRef = "registry.private.local/ml/model@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		mkPod := func(name string, phase corev1.PodPhase) *corev1.Pod {
+			return &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:         "ml",
+					Name:              name,
+					UID:               types.UID("uid-" + name),
+					CreationTimestamp: metav1.NewTime(now.Add(-20 * time.Minute)),
+				},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "app", Image: "ghcr.io/org/app@sha256:0123456789abcdef"}},
+					Volumes: []corev1.Volume{{
+						Name:         "model-vol",
+						VolumeSource: corev1.VolumeSource{Image: &corev1.ImageVolumeSource{Reference: pinnedRef}},
+					}},
+				},
+				Status: corev1.PodStatus{Phase: phase},
+			}
+		}
+
+		// Turkish dotted I (İ, 2 bytes) lowers to i + combining dot (3 bytes),
+		// which previously shifted byte offsets between restLower and rest.
+		evUTF8 := &corev1.Event{
+			ObjectMeta:     metav1.ObjectMeta{Namespace: "ml", Name: "ev-utf8-a"},
+			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "ml", Name: "pod-a", UID: types.UID("uid-pod-a")},
+			Reason:         "FailedMount",
+			Message:        `İnitial mount failed for volume "model-vol" : image pull error`,
+		}
+		podA := mkPod("pod-a", corev1.PodPending)
+		podB := mkPod("pod-b", corev1.PodPending)
+
+		cs := fake.NewSimpleClientset(podA, podB, evUTF8)
+		var denyEvents atomic.Bool
+		cs.PrependReactor("list", "events", func(ktesting.Action) (bool, runtime.Object, error) {
+			if denyEvents.Load() {
+				return true, nil, apierrors.NewForbidden(corev1.Resource("events"), "", errors.New("forbidden"))
+			}
+			return false, nil, nil
+		})
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, now)
+		chk := NewImageResilienceAuditorCheck(p)
+
+		// Sweep 1 detects pod-a via UTF-8 message parsing.
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+			t.Fatalf("sweep 1 expected FAIL for pod-a UTF-8 FailedMount, got %+v", res)
+		}
+		if got := testutil.ToFloat64(metrics.ImageVolumeIssue.WithLabelValues("ml", "pod-a", "model-vol", imageVolumeReasonFailedMount)); got != 1 {
+			t.Fatalf("sweep 1 pod-a failed_mount = %v, want 1", got)
+		}
+
+		// Sweep 2: pod-a recovered (Running) while pod-b stays Pending and Event LIST returns 403.
+		// Stale pod-a finding must NOT be carried into sc.Report.
+		podARunning := mkPod("pod-a", corev1.PodRunning)
+		_, _ = cs.CoreV1().Pods("ml").Update(t.Context(), podARunning, metav1.UpdateOptions{})
+		denyEvents.Store(true)
+		probetest.FreezeNow(p, now.Add(5*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass || res.Infra != nil {
+			t.Fatalf("sweep 2 expected PASS after pod-a recovered despite pod-b remaining pending and 403, got %+v", res)
+		}
+		if got := testutil.ToFloat64(metrics.ImageVolumeIssue.WithLabelValues("ml", "pod-a", "model-vol", imageVolumeReasonFailedMount)); got != 0 {
+			t.Fatalf("sweep 2 recovered pod-a failed_mount = %v, want 0", got)
+		}
+	})
 }
