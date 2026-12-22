@@ -84,7 +84,7 @@ func (c *k8sUpgradeGangGuardCheck) scanAutopilotPlans(
 			continue
 		}
 
-		fsKey := "autopilot/" + name + "/" + planState
+		fsKey := "autopilot/" + name + "/" + string(u.GetUID()) + "/" + planState
 		switch {
 		case isAutopilotFailedState(planState):
 			if !sc.Persisted(fsKey, autopilotFailedMinAge) {
@@ -190,6 +190,28 @@ func autopilotPlanTimestamp(u *unstructured.Unstructured) time.Time {
 		}
 	}
 
+	considerTargets := func(cmd map[string]any, section string, groups ...string) {
+		sec, ok := k8smeta.NestedMap(cmd, section)
+		if !ok {
+			return
+		}
+		for _, group := range groups {
+			targets, ok := k8smeta.NestedSlice(sec, group)
+			if !ok {
+				continue
+			}
+			for _, target := range targets {
+				tm, ok := target.(map[string]any)
+				if !ok {
+					continue
+				}
+				if raw, ok := k8smeta.NestedString(tm, "lastUpdatedTimestamp"); ok {
+					consider(raw)
+				}
+			}
+		}
+	}
+
 	if raw, ok := k8smeta.NestedString(u.Object, "spec", "timestamp"); ok {
 		consider(raw)
 	}
@@ -202,6 +224,8 @@ func autopilotPlanTimestamp(u *unstructured.Unstructured) time.Time {
 			if raw, ok := k8smeta.NestedString(m, "timestamp"); ok {
 				consider(raw)
 			}
+			considerTargets(m, "k0supdate", "controllers", "workers")
+			considerTargets(m, "airgapupdate", "workers")
 		}
 	}
 	for _, field := range []string{"timestamp", "lastTransitionTime"} {

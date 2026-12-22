@@ -101,10 +101,14 @@ func TestOperatorWatchdogTargetsComplete(t *testing.T) {
 	// notification-controller may only ever watch the Lease — any
 	// CR resource on it would resurrect the static-object false
 	// positive the operator-watchdog-targets incident fix removed.
+	// kro (W20-2) must remain observeOnly so leader pods are never deleted.
 	for _, op := range operatorTargets {
 		if op.name == "notification-controller" && len(op.resources) != 0 {
 			t.Fatalf("notification-controller must carry no CR resources, got %d",
 				len(op.resources))
+		}
+		if op.name == "kro" && !op.observeOnly {
+			t.Fatal("kro operator target must set observeOnly=true")
 		}
 	}
 }
@@ -712,5 +716,42 @@ func TestOperatorWorkqueueSkipsPausedCAPIAndK0smotronObjects(t *testing.T) {
 	}
 	if v, _ := shOpFrozenGauge(t, "capi-controller-manager", kcmReasonStaleGen); v != 0 {
 		t.Fatalf("capi stale_observed_generation frozen gauge after pause = %v, want 0", v)
+	}
+}
+
+func TestCheckOperatorWorkqueuesKROObserveOnlyNeverDeletesPod(t *testing.T) {
+	testutil.CleanupMetric(t, operatorWorkqueueFrozenGauge, "kro", opReasonNoConditions)
+	base := time.Now()
+	kroPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       "kro-system",
+			Name:            "kro-controller-0",
+			UID:             types.UID("kro-uid-1"),
+			Labels:          map[string]string{"app.kubernetes.io/name": "kro"},
+			OwnerReferences: shCtlrOwned("kro-controller"),
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	cs := fake.NewSimpleClientset(kroPod)
+	stuckRGD := probetest.UnstructuredObj("kro.run/v1", "ResourceGraphDefinition", "", "app-rgd", 1, 0)
+	p := probetest.NewDeps(cs, probetest.OpDyn(stuckRGD))
+	p.Now = func() time.Time { return base }
+	chk := newOpWorkqueueTestHarness(p)
+	chk.FirstSeen().Observe("kro/resourcegraphdefinitions//app-rgd/"+opReasonNoConditions, base.Add(-time.Hour))
+
+	res := probetest.Drive(t, t.Context(), p, chk)
+	if res.Pass {
+		t.Fatal("stuck KRO RGD with Running pod must report FAIL")
+	}
+	if v, _ := shOpFrozenGauge(t, "kro", opReasonNoConditions); v != 1 {
+		t.Fatalf("kro frozen gauge = %v, want 1", v)
+	}
+	if _, err := cs.CoreV1().Pods("kro-system").Get(t.Context(), "kro-controller-0", metav1.GetOptions{}); err != nil {
+		t.Fatalf("observe-only kro pod must NEVER be deleted, err=%v", err)
+	}
+	for _, act := range cs.Actions() {
+		if act.GetVerb() == "delete" {
+			t.Fatalf("observe-only kro target issued unexpected delete action: %+v", act)
+		}
 	}
 }

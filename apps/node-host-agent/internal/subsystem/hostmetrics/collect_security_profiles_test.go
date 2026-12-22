@@ -231,3 +231,125 @@ func TestSecurityProfilesAppArmorVarsDir(t *testing.T) {
 		t.Fatalf("textfile missing %q:\n%s", want, string(raw))
 	}
 }
+
+func TestSecurityProfilesSeccompDefaultActionValidation(t *testing.T) {
+	root := t.TempDir()
+	profDir := filepath.Join(root, "var", "lib", "kubelet", "seccomp", "profiles")
+
+	invalid := map[string]string{
+		"missing-default.json": `{"syscalls":[]}`,
+		"invalid-action.json":  `{"defaultAction":"invalid"}`,
+		"empty-action.json":    `{"defaultAction":""}`,
+		"null-action.json":     `{"defaultAction":null}`,
+		"numeric-action.json":  `{"defaultAction":1}`,
+		"padded-action.json":   `{"defaultAction":" SCMP_ACT_ALLOW "}`,
+	}
+	for name, body := range invalid {
+		writeTestFile(t, filepath.Join(profDir, name), body)
+	}
+
+	validActions := []string{
+		"SCMP_ACT_KILL",
+		"SCMP_ACT_KILL_PROCESS",
+		"SCMP_ACT_KILL_THREAD",
+		"SCMP_ACT_TRAP",
+		"SCMP_ACT_ERRNO",
+		"SCMP_ACT_TRACE",
+		"SCMP_ACT_ALLOW",
+		"SCMP_ACT_LOG",
+		"SCMP_ACT_NOTIFY",
+	}
+	for _, action := range validActions {
+		name := strings.ToLower(action) + ".json"
+		writeTestFile(t, filepath.Join(profDir, name), `{"defaultAction":"`+action+`","syscalls":[]}`)
+	}
+
+	c := New(Config{
+		NodeName:         "worker-seccomp-oci",
+		HostRoot:         root,
+		ProcRoot:         filepath.Join(root, "proc"),
+		WatchdogStateDir: filepath.Join(root, "state"),
+		collectCacheTTL:  -1,
+	})
+	got := gatherProfileMissing(t, c)
+	for name := range invalid {
+		key := [2]string{"seccomp", "profiles/" + name}
+		if v, ok := got[key]; !ok || v != 1 {
+			t.Fatalf("invalid profile %s got=%v (present=%v), want 1", name, v, ok)
+		}
+	}
+	for _, action := range validActions {
+		name := strings.ToLower(action) + ".json"
+		key := [2]string{"seccomp", "profiles/" + name}
+		if v, ok := got[key]; !ok || v != 0 {
+			t.Fatalf("valid action profile %s got=%v (present=%v), want 0", name, v, ok)
+		}
+	}
+}
+
+func TestSecurityProfilesAppArmorMalformedDefaultsPreservesLastGood(t *testing.T) {
+	t.Run("malformed defaults.yaml in full topology layout keeps prior missing series", func(t *testing.T) {
+		root := t.TempDir()
+		varsDir := filepath.Join(root, "vars")
+		procRoot := filepath.Join(root, "proc")
+		writeTestFile(t, filepath.Join(varsDir, "interdc_nodes.yaml"), "{}\n")
+		writeTestFile(t, filepath.Join(varsDir, "cluster.yaml"), "{}\n")
+		defaultsPath := filepath.Join(varsDir, "defaults.yaml")
+		writeTestFile(t, defaultsPath, "buildkit_rootless_apparmor_enabled: true\n")
+		writeTestFile(t, filepath.Join(procRoot, "sys", "kernel", "apparmor_restrict_unprivileged_userns"), "1\n")
+		writeTestFile(t, filepath.Join(root, "sys", "kernel", "security", "apparmor", "profiles"), "cri-containerd.apparmor.d (enforce)\n")
+
+		c := New(Config{
+			NodeName:         "worker-full-vars",
+			HostRoot:         root,
+			ProcRoot:         procRoot,
+			VarsDir:          varsDir,
+			WatchdogStateDir: filepath.Join(root, "state"),
+			collectCacheTTL:  -1,
+		})
+
+		got := gatherProfileMissing(t, c)
+		if len(got) != 1 || got[[2]string{"apparmor", "buildkit-rootless"}] != 1 {
+			t.Fatalf("initial full vars got=%v want buildkit-rootless=1", got)
+		}
+
+		// Corrupt defaults.yaml: topology.Load records this in Topology.Errors
+		// while returning nil error; last-good expectations must stay intact.
+		writeTestFile(t, defaultsPath, "buildkit_rootless_apparmor_enabled: [unclosed\n")
+		got = gatherProfileMissing(t, c)
+		if len(got) != 1 || got[[2]string{"apparmor", "buildkit-rootless"}] != 1 {
+			t.Fatalf("malformed defaults.yaml dropped last-good expectation: got=%v want buildkit-rootless=1", got)
+		}
+
+		// Restoring valid defaults.yaml with enabled=false clears the series.
+		writeTestFile(t, defaultsPath, "buildkit_rootless_apparmor_enabled: false\n")
+		got = gatherProfileMissing(t, c)
+		if len(got) != 0 {
+			t.Fatalf("recovered defaults.yaml got=%v want empty", got)
+		}
+	})
+
+	t.Run("partial layout without defaults.yaml still reads cluster.yaml", func(t *testing.T) {
+		root := t.TempDir()
+		varsDir := filepath.Join(root, "vars")
+		procRoot := filepath.Join(root, "proc")
+		writeTestFile(t, filepath.Join(varsDir, "interdc_nodes.yaml"), "{}\n")
+		writeTestFile(t, filepath.Join(varsDir, "cluster.yaml"), "nativelink_sandbox_apparmor_enabled: true\n")
+		writeTestFile(t, filepath.Join(procRoot, "sys", "kernel", "apparmor_restrict_unprivileged_userns"), "1\n")
+		writeTestFile(t, filepath.Join(root, "sys", "kernel", "security", "apparmor", "profiles"), "cri-containerd.apparmor.d (enforce)\n")
+
+		c := New(Config{
+			NodeName:         "worker-partial-vars",
+			HostRoot:         root,
+			ProcRoot:         procRoot,
+			VarsDir:          varsDir,
+			WatchdogStateDir: filepath.Join(root, "state"),
+			collectCacheTTL:  -1,
+		})
+
+		got := gatherProfileMissing(t, c)
+		if len(got) != 1 || got[[2]string{"apparmor", "nativelink-sandbox"}] != 1 {
+			t.Fatalf("partial layout without defaults.yaml got=%v want nativelink-sandbox=1", got)
+		}
+	})
+}

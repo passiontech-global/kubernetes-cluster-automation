@@ -1,12 +1,14 @@
 package lifecycle
 
 import (
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -282,6 +284,33 @@ func TestImageResilienceAuditorOCIImageVolumes(t *testing.T) {
 			Status: corev1.PodStatus{Phase: corev1.PodPending},
 		}
 
+		overlapPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "ml",
+				Name:              "overlap-vol-pod",
+				UID:               types.UID("p-overlap"),
+				CreationTimestamp: metav1.NewTime(now.Add(-20 * time.Minute)),
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "app", Image: "ghcr.io/org/app@sha256:0123456789abcdef"}},
+				Volumes: []corev1.Volume{
+					{
+						Name: "data",
+						VolumeSource: corev1.VolumeSource{
+							Image: &corev1.ImageVolumeSource{Reference: pinnedRef},
+						},
+					},
+					{
+						Name: "data-pvc",
+						VolumeSource: corev1.VolumeSource{
+							PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data-claim"},
+						},
+					},
+				},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodPending},
+		}
+
 		evPVC := &corev1.Event{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "ml", Name: "ev-pvc"},
 			InvolvedObject: corev1.ObjectReference{
@@ -292,6 +321,28 @@ func TestImageResilienceAuditorOCIImageVolumes(t *testing.T) {
 			},
 			Reason:  "FailedMount",
 			Message: `MountVolume.SetUp failed for volume "data-pvc" : rpc error: code = NotFound`,
+		}
+		evOverlap := &corev1.Event{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ml", Name: "ev-overlap"},
+			InvolvedObject: corev1.ObjectReference{
+				Kind:      "Pod",
+				Namespace: "ml",
+				Name:      "overlap-vol-pod",
+				UID:       types.UID("p-overlap"),
+			},
+			Reason:  "FailedMount",
+			Message: `MountVolume.SetUp failed for volume "data-pvc" : rpc error: code = NotFound`,
+		}
+		evOverlapBracket := &corev1.Event{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ml", Name: "ev-overlap-bracket"},
+			InvolvedObject: corev1.ObjectReference{
+				Kind:      "Pod",
+				Namespace: "ml",
+				Name:      "overlap-vol-pod",
+				UID:       types.UID("p-overlap"),
+			},
+			Reason:  "ImageInspectError",
+			Message: `Unable to attach or mount volumes: unmounted volumes=[data-pvc], unattached volumes=[]`,
 		}
 		evPVCInspect := &corev1.Event{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "ml", Name: "ev-pvc-inspect"},
@@ -316,12 +367,18 @@ func TestImageResilienceAuditorOCIImageVolumes(t *testing.T) {
 			Message: `Failed to pull image "ghcr.io/org/app@sha256:0123456789abcdef": manifest unknown`,
 		}
 
-		cs := fake.NewSimpleClientset(pvcPod, appPullPod, evPVC, evPVCInspect, evAppPull)
+		cs := fake.NewSimpleClientset(pvcPod, overlapPod, appPullPod, evPVC, evOverlap, evOverlapBracket, evPVCInspect, evAppPull)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(p, now)
 		res := probetest.Drive(t, t.Context(), p, NewImageResilienceAuditorCheck(p))
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("expected PASS for unrelated PVC FailedMount and app-container ErrImagePull, got %+v", res)
+		}
+		if got := testutil.ToFloat64(metrics.ImageVolumeIssue.WithLabelValues("ml", "overlap-vol-pod", "data", imageVolumeReasonFailedMount)); got != 0 {
+			t.Fatalf("PVC data-pvc FailedMount must not blame ImageVolume data, got %v", got)
+		}
+		if got := testutil.ToFloat64(metrics.ImageVolumeIssue.WithLabelValues("ml", "overlap-vol-pod", "data", imageVolumeReasonImageInspect)); got != 0 {
+			t.Fatalf("unmounted volumes=[data-pvc] ImageInspectError must not blame ImageVolume data, got %v", got)
 		}
 		if got := testutil.ToFloat64(metrics.ImageVolumeIssue.WithLabelValues("ml", "pvc-stuck-pod", "model-vol", imageVolumeReasonFailedMount)); got != 0 {
 			t.Fatalf("unrelated PVC FailedMount must not flag ImageVolume, got %v", got)
@@ -406,6 +463,70 @@ func TestImageResilienceAuditorOCIImageVolumes(t *testing.T) {
 		}
 		if got := testutil.ToFloat64(metrics.ImageVolumeIssue.WithLabelValues("ml", "wording-match-pod", "weights", imageVolumeReasonFailedMount)); got != 1 {
 			t.Fatalf("weights should match explicit image volume wording, got %v", got)
+		}
+	})
+
+	t.Run("carries unresolved correlated event finding into parent report on Event LIST 403 and clears on empty success", func(t *testing.T) {
+		metrics.ImageVolumeIssue.Reset()
+		t.Cleanup(metrics.ImageVolumeIssue.Reset)
+
+		const pinnedRef = "registry.private.local/ml/model@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		stuckPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "ml",
+				Name:              "carry-imgvol",
+				UID:               types.UID("p-carry-imgvol"),
+				CreationTimestamp: metav1.NewTime(now.Add(-20 * time.Minute)),
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "app", Image: "ghcr.io/org/app@sha256:0123456789abcdef"}},
+				Volumes: []corev1.Volume{{
+					Name:         "model-vol",
+					VolumeSource: corev1.VolumeSource{Image: &corev1.ImageVolumeSource{Reference: pinnedRef}},
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodPending},
+		}
+		evMount := &corev1.Event{
+			ObjectMeta:     metav1.ObjectMeta{Namespace: "ml", Name: "ev-carry-mount"},
+			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "ml", Name: "carry-imgvol", UID: types.UID("p-carry-imgvol")},
+			Reason:         "FailedMount",
+			Message:        `MountVolume.SetUp failed for volume "model-vol" : failed to pull image`,
+		}
+
+		cs := fake.NewSimpleClientset(stuckPod, evMount)
+		var denyEvents atomic.Bool
+		cs.PrependReactor("list", "events", func(ktesting.Action) (bool, runtime.Object, error) {
+			if denyEvents.Load() {
+				return true, nil, apierrors.NewForbidden(corev1.Resource("events"), "", errors.New("forbidden"))
+			}
+			return false, nil, nil
+		})
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, now)
+		chk := NewImageResilienceAuditorCheck(p)
+
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+			t.Fatalf("sweep 1 expected FAIL for correlated FailedMount, got %+v", res)
+		}
+
+		denyEvents.Store(true)
+		probetest.FreezeNow(p, now.Add(5*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass || res.Infra != nil {
+			t.Fatalf("sweep 2 expected FAIL without Infra on Event LIST 403 carry, got %+v", res)
+		}
+		if got := testutil.ToFloat64(metrics.ImageVolumeIssue.WithLabelValues("ml", "carry-imgvol", "model-vol", imageVolumeReasonFailedMount)); got != 1 {
+			t.Fatalf("sweep 2 failed_mount = %v, want 1", got)
+		}
+
+		denyEvents.Store(false)
+		_ = cs.CoreV1().Events("ml").Delete(t.Context(), "ev-carry-mount", metav1.DeleteOptions{})
+		probetest.FreezeNow(p, now.Add(10*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass || res.Infra != nil {
+			t.Fatalf("sweep 3 expected PASS after empty Event LIST success, got %+v", res)
+		}
+		if got := testutil.ToFloat64(metrics.ImageVolumeIssue.WithLabelValues("ml", "carry-imgvol", "model-vol", imageVolumeReasonFailedMount)); got != 0 {
+			t.Fatalf("sweep 3 failed_mount = %v, want 0", got)
 		}
 	})
 }

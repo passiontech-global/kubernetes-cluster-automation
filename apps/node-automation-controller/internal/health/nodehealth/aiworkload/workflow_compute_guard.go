@@ -168,7 +168,7 @@ func (c *wfCompGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) pr
 				return len(lv) >= 4 && (lv[3] == wfCompReasonSparkOrphan || lv[3] == wfCompReasonFlinkOrphan)
 			})
 		}
-		bpRep.CarryLedger(&c.buildPlaneEmitted, "pod list error")
+		bpRep.CarryLedgerTo(&c.buildPlaneEmitted, "pod list error", &sc.Report, nil)
 	} else {
 		c.wfCompAuditBuildPlane(ctx, sc, pods, &bpRep)
 	}

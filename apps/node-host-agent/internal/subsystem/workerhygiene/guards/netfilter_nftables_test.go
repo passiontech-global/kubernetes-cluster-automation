@@ -45,6 +45,62 @@ func TestParseNftablesRulesetCounts(t *testing.T) {
 		}
 	})
 
+	t.Run("anonymous_inline_sets_and_maps_with_named_refs_no_double_count", func(t *testing.T) {
+		raw := `{
+			"nftables": [
+				{"metainfo": {"version": "1.0.9", "json_schema_version": 1}},
+				{"table": {"family": "inet", "name": "filter", "handle": 1}},
+				{"set": {"family": "inet", "table": "filter", "name": "allowed_ips", "type": "ipv4_addr", "elem": ["10.0.0.1", "10.0.0.2"]}},
+				{"map": {"family": "inet", "table": "filter", "name": "svc_map", "elem": [["10.0.0.1", {"jump": {"target": "SVC_1"}}]]}},
+				{"rule": {"family": "inet", "table": "filter", "chain": "input", "handle": 10, "expr": [
+					{"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}}, "right": {"set": ["192.0.2.1", "192.0.2.2"]}}},
+					{"accept": null}
+				]}},
+				{"rule": {"family": "inet", "table": "filter", "chain": "input", "handle": 11, "expr": [
+					{"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}}, "right": "@allowed_ips"}},
+					{"accept": null}
+				]}},
+				{"rule": {"family": "inet", "table": "filter", "chain": "input", "handle": 12, "expr": [
+					{"set": {"op": "add", "elem": {"payload": {"protocol": "ip", "field": "saddr"}}, "set": "@allowed_ips"}}
+				]}},
+				{"rule": {"family": "inet", "table": "filter", "chain": "input", "handle": 13, "expr": [
+					{"vmap": {"key": {"payload": {"protocol": "ip", "field": "protocol"}}, "data": {"set": [["tcp", {"accept": null}], ["udp", {"drop": null}]]}}}
+				]}},
+				{"rule": {"family": "inet", "table": "filter", "chain": "prerouting", "handle": 14, "expr": [
+					{"dnat": {"addr": {"map": {"key": {"payload": {"protocol": "ip", "field": "daddr"}}, "data": {"set": [["10.96.0.1", "10.244.0.1"], ["10.96.0.2", "10.244.0.2"]]}}}}}
+				]}},
+				{"rule": {"family": "inet", "table": "filter", "chain": "input", "handle": 15, "expr": [
+					{"match": {"op": "==", "left": {"concat": [{"payload": {"protocol": "ip", "field": "saddr"}}, {"payload": {"protocol": "tcp", "field": "dport"}}]}, "right": {"set": [
+						{"concat": ["192.0.2.1", 80]},
+						{"prefix": {"addr": "192.0.2.0", "len": 24}},
+						{"range": ["192.0.2.10", "192.0.2.20"]}
+					]}}},
+					{"accept": null}
+				]}},
+				{"rule": {"family": "inet", "table": "filter", "chain": "prerouting", "handle": 16, "expr": [
+					{"vmap": {"key": {"payload": {"protocol": "ip", "field": "daddr"}}, "data": "@svc_map"}}
+				]}},
+				{"rule": {"family": "inet", "table": "filter", "chain": "input", "handle": 17, "expr": [
+					{"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}}, "right": {"set": [
+						{"elem": {"val": "198.51.100.1", "timeout": 60}},
+						"198.51.100.2"
+					]}}},
+					{"drop": null}
+				]}}
+			]
+		}`
+		rules, elems, err := parseNftablesRulesetCounts(raw)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if rules != 8 {
+			t.Fatalf("rules=%d want 8", rules)
+		}
+		if elems != 14 {
+			t.Fatalf("setElems=%d want 14 (top-level 2+1, inline 2+0+0+2+2+3+0+2)", elems)
+		}
+	})
+
 	t.Run("empty_ruleset", func(t *testing.T) {
 		rules, elems, err := parseNftablesRulesetCounts(`{"nftables":[{"metainfo":{"version":"1.0.9"}}]}`)
 		if err != nil {
@@ -170,6 +226,33 @@ func TestNetfilterGuardNftablesBloatSuspectLog(t *testing.T) {
 		}
 		if log := f.LogLines(t); !strings.Contains(log, fmt.Sprintf("set_elements=%d", nftablesSetElemBloatLimit+1)) {
 			t.Fatalf("expected suspect nftables-bloat log for set elements, got:\n%s", log)
+		}
+	})
+
+	t.Run("inline_anonymous_set_elements_over_50000", func(t *testing.T) {
+		d, f := gDeps(t)
+		c := nfCheck(t, d)
+		var sb strings.Builder
+		sb.WriteString(`{"nftables":[{"rule":{"expr":[{"match":{"op":"==","right":{"set":[`)
+		for i := range nftablesSetElemBloatLimit + 1 {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(`"1"`)
+		}
+		sb.WriteString(`]}}}]}}]}`)
+		raw := sb.String()
+		c.nftRulesetFn = func(_ context.Context) (string, error) { return raw, nil }
+
+		c.Run(context.Background(), nfEnv())
+		if got := testutil.ToFloat64(d.NftablesRulesTotal); got != 1 {
+			t.Fatalf("rules=%v want 1", got)
+		}
+		if got := testutil.ToFloat64(d.NftablesSetElementsTotal); got != float64(nftablesSetElemBloatLimit+1) {
+			t.Fatalf("setElems=%v want %d", got, nftablesSetElemBloatLimit+1)
+		}
+		if log := f.LogLines(t); !strings.Contains(log, fmt.Sprintf("set_elements=%d", nftablesSetElemBloatLimit+1)) {
+			t.Fatalf("expected suspect nftables-bloat log for inline set elements, got:\n%s", log)
 		}
 	})
 }

@@ -7,6 +7,7 @@
 package guards
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
@@ -43,8 +44,13 @@ type nftElemSetWrapper struct {
 	Set []jsontext.Value `json:"set"`
 }
 
+type nftRuleDoc struct {
+	Expr jsontext.Value `json:"expr"`
+}
+
 // parseNftablesRulesetCounts parses the JSON emitted by `nft -j list ruleset`
-// and returns the total count of rule entries and set/map element entries.
+// and returns the total count of rule entries and set/map element entries,
+// including anonymous inline sets/maps serialized inside rule expressions.
 func parseNftablesRulesetCounts(raw string) (rules, setElems int64, err error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -60,6 +66,10 @@ func parseNftablesRulesetCounts(raw string) (rules, setElems int64, err error) {
 	for _, entry := range doc.Nftables {
 		if len(entry.Rule) > 0 && entry.Rule.Kind() == '{' {
 			rules++
+			var rule nftRuleDoc
+			if err := json.Unmarshal(entry.Rule, &rule); err == nil && len(rule.Expr) > 0 {
+				setElems += countInlineNftSetElems(rule.Expr)
+			}
 		}
 		if entry.Set != nil && len(entry.Set.Elem) > 0 {
 			setElems += countNftElems(entry.Set.Elem)
@@ -72,6 +82,75 @@ func parseNftablesRulesetCounts(raw string) (rules, setElems int64, err error) {
 		}
 	}
 	return rules, setElems, nil
+}
+
+// countInlineNftSetElems walks a rule's JSON "expr" array and counts elements
+// of anonymous inline sets and maps (encoded by libnftables as {"set":[...]}).
+// Named set/map references (e.g. "@svc_ips") and dynamic set statements
+// ({"set":{"op":...,"set":"@name"}}) are skipped so top-level named sets are
+// never double-counted.
+func countInlineNftSetElems(raw jsontext.Value) int64 {
+	if len(raw) == 0 || raw.Kind() != '[' {
+		return 0
+	}
+	dec := jsontext.NewDecoder(bytes.NewReader(raw))
+	var count int64
+	_ = walkNftExprElems(dec, &count)
+	return count
+}
+
+func walkNftExprElems(dec *jsontext.Decoder, count *int64) error {
+	switch dec.PeekKind() {
+	case '{':
+		if _, err := dec.ReadToken(); err != nil {
+			return err
+		}
+		for dec.PeekKind() != '}' {
+			tok, err := dec.ReadToken()
+			if err != nil {
+				return err
+			}
+			if tok.String() == "set" && dec.PeekKind() == '[' {
+				if err := countNftSetArray(dec, count); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := walkNftExprElems(dec, count); err != nil {
+				return err
+			}
+		}
+		_, err := dec.ReadToken()
+		return err
+	case '[':
+		if _, err := dec.ReadToken(); err != nil {
+			return err
+		}
+		for dec.PeekKind() != ']' {
+			if err := walkNftExprElems(dec, count); err != nil {
+				return err
+			}
+		}
+		_, err := dec.ReadToken()
+		return err
+	default:
+		_, err := dec.ReadToken()
+		return err
+	}
+}
+
+func countNftSetArray(dec *jsontext.Decoder, count *int64) error {
+	if _, err := dec.ReadToken(); err != nil {
+		return err
+	}
+	for dec.PeekKind() != ']' {
+		*count++
+		if err := walkNftExprElems(dec, count); err != nil {
+			return err
+		}
+	}
+	_, err := dec.ReadToken()
+	return err
 }
 
 // countNftElems counts element entries in an nftables JSON "elem" field.

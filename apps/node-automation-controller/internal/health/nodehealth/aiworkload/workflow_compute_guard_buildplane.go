@@ -27,6 +27,8 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
@@ -111,22 +113,27 @@ func (c *wfCompGuardCheck) wfCompAuditBuildPlane(
 			} else {
 				sc.Report.InfraErr(fmt.Errorf("list deployments for build-plane check: %w", depErr))
 			}
-			bpRep.CarryLedgerWhere(&c.buildPlaneEmitted, "deployment list error", func(_ string, lv []string) bool {
+			bpRep.CarryLedgerTo(&c.buildPlaneEmitted, "deployment list error", &sc.Report, func(_ string, lv []string) bool {
 				return len(lv) >= 2 && lv[1] == wfCompBPReasonReadyShortfall
 			})
 		} else {
-			bkDepFound, nlDepFound, depFindings := wfCompAuditBPDeployments(deps)
+			bkDeps, nlDeps, depFindings := wfCompAuditBPDeployments(deps)
 			findings = append(findings, depFindings...)
 			// Fallback to pod-level Ready shortfall for non-Deployment build-plane
-			// workloads (e.g. StatefulSets/standalone pods).
-			if hasBuildkit && !bkDepFound {
-				if f, ok := wfCompPodReadyShortfall(wfCompBPComponentBuildkitd, buildkitPods, sc.Now); ok {
-					findings = append(findings, f)
+			// workloads (e.g. StatefulSets/standalone pods) and pods not covered by
+			// an audited Deployment in the same namespace.
+			if hasBuildkit {
+				if uncovered := wfCompUncoveredBPPods(buildkitPods, bkDeps); len(uncovered) > 0 {
+					if f, ok := wfCompPodReadyShortfall(wfCompBPComponentBuildkitd, uncovered, sc.Now); ok {
+						findings = append(findings, f)
+					}
 				}
 			}
-			if hasNativeLink && !nlDepFound {
-				if f, ok := wfCompPodReadyShortfall(wfCompBPComponentNativeLink, nativelinkPods, sc.Now); ok {
-					findings = append(findings, f)
+			if hasNativeLink {
+				if uncovered := wfCompUncoveredBPPods(nativelinkPods, nlDeps); len(uncovered) > 0 {
+					if f, ok := wfCompPodReadyShortfall(wfCompBPComponentNativeLink, uncovered, sc.Now); ok {
+						findings = append(findings, f)
+					}
 				}
 			}
 		}
@@ -143,13 +150,13 @@ func (c *wfCompGuardCheck) wfCompAuditBuildPlane(
 			},
 		})
 		if promRes.Degraded() {
-			bpRep.CarryLedgerWhere(&c.buildPlaneEmitted, "prometheus unavailable", func(_ string, lv []string) bool {
+			bpRep.CarryLedgerTo(&c.buildPlaneEmitted, "prometheus unavailable", &sc.Report, func(_ string, lv []string) bool {
 				return len(lv) >= 2 && lv[0] == wfCompBPComponentConcourse && lv[1] == wfCompBPReasonWorkersStalled
 			})
 		} else if !promRes.Unconfigured {
 			if qr, ok := promRes.ByName(wfCompBPReasonWorkersStalled); ok {
 				if qr.Err != nil {
-					bpRep.CarryLedgerWhere(&c.buildPlaneEmitted, "concourse prom query failed", func(_ string, lv []string) bool {
+					bpRep.CarryLedgerTo(&c.buildPlaneEmitted, "concourse prom query failed", &sc.Report, func(_ string, lv []string) bool {
 						return len(lv) >= 2 && lv[0] == wfCompBPComponentConcourse && lv[1] == wfCompBPReasonWorkersStalled
 					})
 				} else {
@@ -248,7 +255,7 @@ func wfCompAuditBPPods(component string, pods []*corev1.Pod, now time.Time) []wf
 	return out
 }
 
-func wfCompAuditBPDeployments(deps []appsv1.Deployment) (bkFound, nlFound bool, findings []wfCompBPFinding) {
+func wfCompAuditBPDeployments(deps []appsv1.Deployment) (bkDeps, nlDeps []*appsv1.Deployment, findings []wfCompBPFinding) {
 	for i := range deps {
 		dep := &deps[i]
 		if dep.DeletionTimestamp != nil {
@@ -256,12 +263,12 @@ func wfCompAuditBPDeployments(deps []appsv1.Deployment) (bkFound, nlFound bool, 
 		}
 		component := ""
 		switch {
-		case wfCompMatchesBuildkitNameOrLabels(dep.Name, dep.Labels):
+		case wfCompIsBuildkitDeployment(dep):
 			component = wfCompBPComponentBuildkitd
-			bkFound = true
-		case wfCompMatchesNativeLinkNameOrLabels(dep.Name, dep.Labels):
+			bkDeps = append(bkDeps, dep)
+		case wfCompIsNativeLinkDeployment(dep):
 			component = wfCompBPComponentNativeLink
-			nlFound = true
+			nlDeps = append(nlDeps, dep)
 		default:
 			continue
 		}
@@ -282,7 +289,62 @@ func wfCompAuditBPDeployments(deps []appsv1.Deployment) (bkFound, nlFound bool, 
 			})
 		}
 	}
-	return bkFound, nlFound, findings
+	return bkDeps, nlDeps, findings
+}
+
+func wfCompUncoveredBPPods(pods []*corev1.Pod, deps []*appsv1.Deployment) []*corev1.Pod {
+	if len(deps) == 0 {
+		return pods
+	}
+	var uncovered []*corev1.Pod
+	for _, p := range pods {
+		covered := false
+		for _, dep := range deps {
+			if wfCompPodCoveredByDeployment(p, dep) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			uncovered = append(uncovered, p)
+		}
+	}
+	return uncovered
+}
+
+func wfCompPodCoveredByDeployment(p *corev1.Pod, dep *appsv1.Deployment) bool {
+	if p.Namespace != dep.Namespace {
+		return false
+	}
+	if owner := metav1.GetControllerOf(p); owner != nil {
+		switch owner.Kind {
+		case "Deployment":
+			return owner.Name == dep.Name && (owner.UID == "" || dep.UID == "" || owner.UID == dep.UID)
+		case "ReplicaSet":
+			suffix, ok := strings.CutPrefix(owner.Name, dep.Name+"-")
+			if !ok || suffix == "" || strings.ContainsRune(suffix, '-') {
+				return false
+			}
+			if dep.Spec.Selector != nil {
+				return wfCompSelectorMatches(dep.Spec.Selector, p.Labels)
+			}
+			return true
+		default:
+			return false
+		}
+	}
+	return wfCompSelectorMatches(dep.Spec.Selector, p.Labels)
+}
+
+func wfCompSelectorMatches(sel *metav1.LabelSelector, podLabels map[string]string) bool {
+	if sel == nil {
+		return false
+	}
+	parsed, err := metav1.LabelSelectorAsSelector(sel)
+	if err != nil || parsed.Empty() {
+		return false
+	}
+	return parsed.Matches(labels.Set(podLabels))
 }
 
 func wfCompPodReadyShortfall(component string, pods []*corev1.Pod, now time.Time) (wfCompBPFinding, bool) {
@@ -362,12 +424,24 @@ func wfCompIsConcoursePod(p *corev1.Pod) bool {
 	return false
 }
 
+func wfCompIsBuildkitDeployment(dep *appsv1.Deployment) bool {
+	if wfCompMatchesBuildkitNameOrLabels(dep.Name, dep.Labels) ||
+		wfCompMatchesBuildkitNameOrLabels("", dep.Spec.Template.Labels) {
+		return true
+	}
+	return wfCompHasBuildkitContainer(dep.Spec.Template.Spec.Containers)
+}
+
 func wfCompIsBuildkitPod(p *corev1.Pod) bool {
 	if wfCompMatchesBuildkitNameOrLabels(p.Name, p.Labels) {
 		return true
 	}
-	for i := range p.Spec.Containers {
-		if strings.EqualFold(p.Spec.Containers[i].Name, "buildkitd") {
+	return wfCompHasBuildkitContainer(p.Spec.Containers)
+}
+
+func wfCompHasBuildkitContainer(containers []corev1.Container) bool {
+	for i := range containers {
+		if strings.EqualFold(containers[i].Name, "buildkitd") {
 			return true
 		}
 	}
@@ -388,12 +462,24 @@ func wfCompMatchesBuildkitNameOrLabels(name string, labels map[string]string) bo
 	return false
 }
 
+func wfCompIsNativeLinkDeployment(dep *appsv1.Deployment) bool {
+	if wfCompMatchesNativeLinkNameOrLabels(dep.Name, dep.Labels) ||
+		wfCompMatchesNativeLinkNameOrLabels("", dep.Spec.Template.Labels) {
+		return true
+	}
+	return wfCompHasNativeLinkContainer(dep.Spec.Template.Spec.Containers)
+}
+
 func wfCompIsNativeLinkPod(p *corev1.Pod) bool {
 	if wfCompMatchesNativeLinkNameOrLabels(p.Name, p.Labels) {
 		return true
 	}
-	for i := range p.Spec.Containers {
-		if strings.HasPrefix(strings.ToLower(p.Spec.Containers[i].Name), "nativelink") {
+	return wfCompHasNativeLinkContainer(p.Spec.Containers)
+}
+
+func wfCompHasNativeLinkContainer(containers []corev1.Container) bool {
+	for i := range containers {
+		if strings.HasPrefix(strings.ToLower(containers[i].Name), "nativelink") {
 			return true
 		}
 	}

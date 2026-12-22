@@ -115,7 +115,7 @@ func (c *imageResilienceAuditorCheck) auditImageVolumes(
 			} else {
 				sc.Report.InfraErr(fmt.Errorf("list events for OCI ImageVolume correlation: %w", err))
 			}
-			imgVolRep.CarryLedgerWhere(&c.imageVolumeEmitted, "events list unavailable", func(_ string, lv []string) bool {
+			imgVolRep.CarryLedgerTo(&c.imageVolumeEmitted, "events list unavailable", &sc.Report, func(_ string, lv []string) bool {
 				return len(lv) >= 4 && lv[3] != imageVolumeReasonUnpinnedTag
 			})
 		} else {
@@ -295,10 +295,12 @@ func correlateImageVolumeEvents(
 
 func matchImageVolumesToEvent(pod *corev1.Pod, vols []corev1.Volume, ev *corev1.Event) []corev1.Volume {
 	msg := ev.Message
+	citedNames, hasExplicitVol := extractCitedVolumeNames(msg)
 	var matched []corev1.Volume
 	for _, v := range vols {
-		if (v.Name != "" && strings.Contains(msg, v.Name)) ||
-			(v.Image != nil && v.Image.Reference != "" && strings.Contains(msg, v.Image.Reference)) {
+		nameMatch := v.Name != "" && slices.Contains(citedNames, v.Name)
+		refMatch := v.Image != nil && v.Image.Reference != "" && strings.Contains(msg, v.Image.Reference)
+		if nameMatch || refMatch {
 			matched = append(matched, v)
 		}
 	}
@@ -310,14 +312,98 @@ func matchImageVolumesToEvent(pod *corev1.Pod, vols []corev1.Volume, ev *corev1.
 		strings.Contains(msg, "ImageInspectError") ||
 		strings.Contains(msgLower, "image volume") ||
 		strings.Contains(msgLower, "imagevolume")
-	if explicitImgVol && !citesOtherVolumeName(pod, vols, msg, msgLower) {
+	if explicitImgVol && !citesOtherVolumeName(pod, vols, citedNames, hasExplicitVol) {
 		return vols
 	}
 	return nil
 }
 
-func citesOtherVolumeName(pod *corev1.Pod, imgVols []corev1.Volume, msg, msgLower string) bool {
-	if strings.Contains(msgLower, `volume "`) || strings.Contains(msgLower, `volume '`) {
+func extractCitedVolumeNames(msg string) (names []string, hasExplicitVol bool) {
+	msgLower := strings.ToLower(msg)
+
+	for _, marker := range []string{`volume "`, `volume '`} {
+		quote := marker[len(marker)-1]
+		rest, restLower := msg, msgLower
+		for {
+			idx := strings.Index(restLower, marker)
+			if idx < 0 {
+				break
+			}
+			hasExplicitVol = true
+			start := idx + len(marker)
+			rest, restLower = rest[start:], restLower[start:]
+			end := strings.IndexByte(rest, quote)
+			if end < 0 {
+				break
+			}
+			if name := strings.TrimSpace(rest[:end]); name != "" {
+				names = append(names, name)
+			}
+			rest, restLower = rest[end+1:], restLower[end+1:]
+		}
+	}
+
+	rest, restLower := msg, msgLower
+	for {
+		idx := strings.Index(restLower, "volumes=[")
+		if idx < 0 {
+			break
+		}
+		start := idx + len("volumes=[")
+		rest, restLower = rest[start:], restLower[start:]
+		end := strings.IndexByte(rest, ']')
+		if end < 0 {
+			break
+		}
+		for _, tok := range strings.FieldsFunc(rest[:end], func(r rune) bool {
+			return r == ' ' || r == '\t' || r == ','
+		}) {
+			if tok != "" {
+				hasExplicitVol = true
+				names = append(names, tok)
+			}
+		}
+		rest, restLower = rest[end+1:], restLower[end+1:]
+	}
+
+	rest, restLower = msg, msgLower
+	for {
+		idx := strings.Index(restLower, "volume ")
+		if idx < 0 {
+			break
+		}
+		if idx > 0 && isVolIdentChar(restLower[idx-1]) {
+			start := idx + len("volume ")
+			rest, restLower = rest[start:], restLower[start:]
+			continue
+		}
+		start := idx + len("volume ")
+		rest, restLower = rest[start:], restLower[start:]
+		if len(rest) == 0 || rest[0] == '"' || rest[0] == '\'' {
+			continue
+		}
+		end := strings.IndexFunc(rest, func(r rune) bool {
+			return r == ' ' || r == '\t' || r == '\n' || r == ':' || r == ',' ||
+				r == ';' || r == ')' || r == ']' || r == '"' || r == '\'' || r == '\\'
+		})
+		tok := rest
+		if end >= 0 {
+			tok = rest[:end]
+		}
+		if tok != "" {
+			names = append(names, tok)
+		}
+	}
+
+	return names, hasExplicitVol
+}
+
+func isVolIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+}
+
+func citesOtherVolumeName(pod *corev1.Pod, imgVols []corev1.Volume, citedNames []string, hasExplicitVol bool) bool {
+	if hasExplicitVol {
 		return true
 	}
 	if pod == nil {
@@ -331,7 +417,7 @@ func citesOtherVolumeName(pod *corev1.Pod, imgVols []corev1.Volume, msg, msgLowe
 	}
 	for i := range pod.Spec.Volumes {
 		name := pod.Spec.Volumes[i].Name
-		if name != "" && !isImgVol[name] && strings.Contains(msg, name) {
+		if name != "" && !isImgVol[name] && slices.Contains(citedNames, name) {
 			return true
 		}
 	}

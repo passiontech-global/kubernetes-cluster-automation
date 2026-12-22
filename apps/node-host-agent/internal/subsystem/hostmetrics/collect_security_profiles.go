@@ -19,6 +19,7 @@ package hostmetrics
 import (
 	"bytes"
 	json "encoding/json/v2"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -192,18 +193,34 @@ func isHealthySeccompProfile(root *os.Root, rel string) bool {
 	return isValidSeccompJSON(data)
 }
 
+// validSeccompActions is the closed set of LinuxSeccompAction values allowed
+// for defaultAction by OCI runtime-spec v1.2.1.
+var validSeccompActions = map[string]bool{
+	"SCMP_ACT_KILL":         true,
+	"SCMP_ACT_KILL_PROCESS": true,
+	"SCMP_ACT_KILL_THREAD":  true,
+	"SCMP_ACT_TRAP":         true,
+	"SCMP_ACT_ERRNO":        true,
+	"SCMP_ACT_TRACE":        true,
+	"SCMP_ACT_ALLOW":        true,
+	"SCMP_ACT_LOG":          true,
+	"SCMP_ACT_NOTIFY":       true,
+}
+
 func isValidSeccompJSON(data []byte) bool {
 	var obj map[string]any
 	if err := json.Unmarshal(data, &obj); err != nil || len(obj) == 0 {
 		return false
 	}
-	if da, ok := obj["defaultAction"]; ok {
-		s, isStr := da.(string)
-		if !isStr || strings.TrimSpace(s) == "" {
-			return false
-		}
+	da, ok := obj["defaultAction"]
+	if !ok {
+		return false
 	}
-	return true
+	s, isStr := da.(string)
+	if !isStr {
+		return false
+	}
+	return validSeccompActions[s]
 }
 
 func (c *Collector) collectAppArmorProfiles(ch chan<- prometheus.Metric) {
@@ -361,6 +378,16 @@ func loadAppArmorVars(varsDir, nodeName string, clock *timex.Cell) (map[string]b
 		NodeName: nodeName,
 		Clock:    clock,
 	}); err == nil {
+		for _, terr := range t.Errors {
+			if strings.HasPrefix(terr, "defaults.yaml:") {
+				// topology.Load records defaults.yaml read/decode errors in
+				// Topology.Errors while returning a nil error; propagate
+				// failures when the file is not simply absent (partial layout).
+				if _, statErr := os.Stat(filepath.Join(varsDir, "defaults.yaml")); !errors.Is(statErr, os.ErrNotExist) {
+					return nil, errors.New(terr)
+				}
+			}
+		}
 		out := map[string]bool{}
 		for _, spec := range managedAppArmorProfiles {
 			if t.Vars.BoolDef(spec.varName, false) {

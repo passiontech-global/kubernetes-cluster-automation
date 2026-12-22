@@ -67,6 +67,7 @@ const (
 )
 
 type kroInstanceFinding struct {
+	gvr        schema.GroupVersionResource
 	kind       string
 	namespace  string
 	name       string
@@ -83,6 +84,8 @@ type kroRGDHealthGuardCheck struct {
 	instanceFirstSeen state.FirstSeenLedger
 	heavyCadence      probefw.HeavyCadence
 	lastInstances     []kroInstanceFinding
+	rgdCursor         int
+	instCursors       map[schema.GroupVersionResource]int
 }
 
 // NewKRORGDHealthGuardCheck builds the presence-gated, strictly observe-only
@@ -119,6 +122,8 @@ func (c *kroRGDHealthGuardCheck) run(ctx context.Context, sc *probefw.SweepConte
 		c.instanceFirstSeen.Prune(func(string) bool { return false })
 		c.heavyCadence.Reset()
 		c.lastInstances = nil
+		c.rgdCursor = 0
+		c.instCursors = nil
 		return sc.Finish()
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("kro resourcegraphdefinitions list skipped (403)", "error", err)
@@ -179,13 +184,20 @@ func (c *kroRGDHealthGuardCheck) run(ctx context.Context, sc *probefw.SweepConte
 	c.firstSeen.Prune(func(k string) bool { return liveFirstSeen[k] })
 
 	// HeavyCadence: dynamically discover generated GVRs for active RGDs and
-	// audit generated instances stuck Ready=False >=15m.
+	// audit generated instances stuck Ready=False >=15m. Incomplete scans
+	// keep prior findings/first-seen state for failed GVRs and retry on the
+	// next sweep without advancing heavyCadence.
 	if len(activeRGDs) == 0 {
 		c.instanceFirstSeen.Prune(func(string) bool { return false })
 		c.lastInstances = nil
+		c.rgdCursor = 0
+		c.instCursors = nil
 	} else if due, _ := c.heavyCadence.DueIn(ctx, now); due {
-		c.lastInstances = c.scanActiveRGDInstances(ctx, sc, activeRGDs)
-		c.heavyCadence.Record(now, probefw.Result{Pass: true})
+		findings, complete := c.scanActiveRGDInstances(ctx, sc, activeRGDs)
+		c.lastInstances = findings
+		if complete {
+			c.heavyCadence.Record(now, probefw.Result{Pass: true})
+		}
 	}
 	for _, f := range c.lastInstances {
 		ns := f.namespace
@@ -232,21 +244,64 @@ func (c *kroRGDHealthGuardCheck) listKRORGDs(ctx context.Context) ([]unstructure
 	return nil, k8smeta.GVRKRORGD, lastErr
 }
 
+func kroInstMapKey(gvr schema.GroupVersionResource, ns, name string) string {
+	return gvr.Group + "|" + gvr.Version + "|" + gvr.Resource + "|" + ns + "|" + name
+}
+
+func kroInstFSKey(gvr schema.GroupVersionResource, ns, name, reason string) string {
+	return "inst|" + gvr.Group + "|" + gvr.Version + "|" + gvr.Resource + "|" + ns + "|" + name + "|" + reason
+}
+
+func parseKROInstFSKey(k string) (schema.GroupVersionResource, string, string, bool) {
+	parts := strings.Split(k, "|")
+	if len(parts) != 7 || parts[0] != "inst" {
+		return schema.GroupVersionResource{}, "", "", false
+	}
+	return schema.GroupVersionResource{Group: parts[1], Version: parts[2], Resource: parts[3]}, parts[4], parts[5], true
+}
+
 func (c *kroRGDHealthGuardCheck) scanActiveRGDInstances(
 	ctx context.Context,
 	sc *probefw.SweepContext,
 	activeRGDs []*unstructured.Unstructured,
-) []kroInstanceFinding {
+) ([]kroInstanceFinding, bool) {
 	log, now := sc.Log, sc.Now
 	crdPluralByGK, haveCRDs := c.indexCRDPlurals(ctx)
 
+	// Track all active RGDs' resolved GVRs so findings/first-seen state for
+	// RGDs outside the current rotating window are preserved intact.
+	allActiveGVRs := make(map[schema.GroupVersionResource]bool, len(activeRGDs))
+	for _, rgd := range activeRGDs {
+		group, version, kind, ok := kroSchemaGVK(rgd.Object)
+		if !ok {
+			continue
+		}
+		plural, resolved := kroResolvePlural(group, version, kind, crdPluralByGK, haveCRDs)
+		if !resolved {
+			continue
+		}
+		allActiveGVRs[schema.GroupVersionResource{Group: group, Version: version, Resource: plural}] = true
+	}
+
+	nextFindings := make(map[string]kroInstanceFinding, len(c.lastInstances))
+	for _, f := range c.lastInstances {
+		nextFindings[kroInstMapKey(f.gvr, f.namespace, f.name)] = f
+	}
+
+	startRGD := c.rgdCursor % len(activeRGDs)
 	limitRGDs := min(len(activeRGDs), kroMaxRGDsPerSweep)
+	c.rgdCursor = (startRGD + limitRGDs) % len(activeRGDs)
+
+	complete := true
 	seenGVRs := map[schema.GroupVersionResource]bool{}
+	scannedGVRs := map[schema.GroupVersionResource]bool{}
+	failedGVRs := map[schema.GroupVersionResource]bool{}
+	existingInGVR := map[schema.GroupVersionResource]map[string]bool{}
+	observedInGVR := map[schema.GroupVersionResource]map[string]bool{}
 	liveInstSeen := map[string]bool{}
-	var findings []kroInstanceFinding
 
 	for i := range limitRGDs {
-		rgd := activeRGDs[i]
+		rgd := activeRGDs[(startRGD+i)%len(activeRGDs)]
 		group, version, kind, ok := kroSchemaGVK(rgd.Object)
 		if !ok {
 			continue
@@ -264,18 +319,28 @@ func (c *kroRGDHealthGuardCheck) scanActiveRGDInstances(
 		items, err := c.SafeAllUnstructured(ctx, gvr)
 		switch {
 		case kube.IsCRDAbsent(err):
+			delete(allActiveGVRs, gvr)
+			delete(c.instCursors, gvr)
 			continue
 		case apierrors.IsForbidden(err):
 			log.V(1).Info("kro generated instance list skipped (403)", "gvr", gvr.String(), "error", err)
+			failedGVRs[gvr] = true
+			complete = false
 			continue
 		case err != nil:
 			log.V(1).Info("kro generated instance list failed — skipping", "gvr", gvr.String(), "error", err)
+			failedGVRs[gvr] = true
+			complete = false
 			continue
 		}
+		scannedGVRs[gvr] = true
 
 		sorted := make([]*unstructured.Unstructured, 0, len(items))
+		existing := make(map[string]bool, len(items))
 		for j := range items {
-			sorted = append(sorted, &items[j])
+			inst := &items[j]
+			sorted = append(sorted, inst)
+			existing[inst.GetNamespace()+"/"+inst.GetName()] = true
 		}
 		slices.SortFunc(sorted, func(a, b *unstructured.Unstructured) int {
 			if a.GetNamespace() != b.GetNamespace() {
@@ -284,40 +349,99 @@ func (c *kroRGDHealthGuardCheck) scanActiveRGDInstances(
 			return cmp.Compare(a.GetName(), b.GetName())
 		})
 
-		limitInst := min(len(sorted), kroMaxInstancesPerRGD)
-		for j := range limitInst {
-			inst := sorted[j]
-			if inst.GetDeletionTimestamp() != nil {
-				continue
+		observed := make(map[string]bool, min(len(sorted), kroMaxInstancesPerRGD))
+		if len(sorted) == 0 {
+			delete(c.instCursors, gvr)
+		} else {
+			if c.instCursors == nil {
+				c.instCursors = map[schema.GroupVersionResource]int{}
 			}
-			cond, hasReady := k8smeta.ConditionOf(inst.Object, "Ready")
-			if !hasReady || cond.Status != "False" {
-				continue
-			}
-			reason := kroReasonInstNotReady
-			if kroLooksLikeCELOrDAG(cond.Reason, cond.Message) {
-				reason = kroReasonInstCELError
-			}
-			ns := inst.GetNamespace()
-			fsKey := fmt.Sprintf("inst/%s/%s/%s/%s", kind, ns, inst.GetName(), reason)
-			if probefw.ConditionAgeOrPersisted(&c.instanceFirstSeen, fsKey, cond.LastTransitionTime, now, kroInstanceUnhealthyMinAge, liveInstSeen, log) {
-				detail := fmt.Sprintf("%s/%s/%s %s (reason=%q msg=%q)",
-					kind, ns, inst.GetName(), reason, cond.Reason, kroTruncate(cond.Message, 140))
-				findings = append(findings, kroInstanceFinding{
-					kind:       kind,
-					namespace:  ns,
-					name:       inst.GetName(),
-					reason:     reason,
-					detail:     detail,
-					apiVersion: gvr.GroupVersion().String(),
-					uid:        string(inst.GetUID()),
-				})
+			startInst := c.instCursors[gvr] % len(sorted)
+			limitInst := min(len(sorted), kroMaxInstancesPerRGD)
+			c.instCursors[gvr] = (startInst + limitInst) % len(sorted)
+
+			for j := range limitInst {
+				inst := sorted[(startInst+j)%len(sorted)]
+				ns, name := inst.GetNamespace(), inst.GetName()
+				observed[ns+"/"+name] = true
+				instID := kroInstMapKey(gvr, ns, name)
+				delete(nextFindings, instID)
+
+				if inst.GetDeletionTimestamp() != nil {
+					continue
+				}
+				cond, hasReady := k8smeta.ConditionOf(inst.Object, "Ready")
+				if !hasReady || cond.Status != "False" {
+					continue
+				}
+				reason := kroReasonInstNotReady
+				if kroLooksLikeCELOrDAG(cond.Reason, cond.Message) {
+					reason = kroReasonInstCELError
+				}
+				fsKey := kroInstFSKey(gvr, ns, name, reason)
+				if probefw.ConditionAgeOrPersisted(&c.instanceFirstSeen, fsKey, cond.LastTransitionTime, now, kroInstanceUnhealthyMinAge, liveInstSeen, log) {
+					detail := fmt.Sprintf("%s/%s/%s %s (reason=%q msg=%q)",
+						kind, ns, name, reason, cond.Reason, kroTruncate(cond.Message, 140))
+					nextFindings[instID] = kroInstanceFinding{
+						gvr:        gvr,
+						kind:       kind,
+						namespace:  ns,
+						name:       name,
+						reason:     reason,
+						detail:     detail,
+						apiVersion: gvr.GroupVersion().String(),
+						uid:        string(inst.GetUID()),
+					}
+				}
 			}
 		}
+		existingInGVR[gvr] = existing
+		observedInGVR[gvr] = observed
 	}
 
-	c.instanceFirstSeen.Prune(func(k string) bool { return liveInstSeen[k] })
-	return findings
+	findings := make([]kroInstanceFinding, 0, len(nextFindings))
+	for _, f := range nextFindings {
+		if !allActiveGVRs[f.gvr] {
+			continue
+		}
+		nn := f.namespace + "/" + f.name
+		if failedGVRs[f.gvr] || !scannedGVRs[f.gvr] || observedInGVR[f.gvr][nn] || existingInGVR[f.gvr][nn] {
+			findings = append(findings, f)
+		}
+	}
+	slices.SortFunc(findings, func(a, b kroInstanceFinding) int {
+		if c := cmp.Compare(a.kind, b.kind); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.namespace, b.namespace); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.name, b.name); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.reason, b.reason)
+	})
+
+	c.instanceFirstSeen.Prune(func(k string) bool {
+		if liveInstSeen[k] {
+			return true
+		}
+		gvr, ns, name, ok := parseKROInstFSKey(k)
+		if !ok || !allActiveGVRs[gvr] {
+			return false
+		}
+		if failedGVRs[gvr] || !scannedGVRs[gvr] {
+			return true
+		}
+		nn := ns + "/" + name
+		return existingInGVR[gvr][nn] && !observedInGVR[gvr][nn]
+	})
+	for gvr := range c.instCursors {
+		if !allActiveGVRs[gvr] {
+			delete(c.instCursors, gvr)
+		}
+	}
+	return findings, complete
 }
 
 func (c *kroRGDHealthGuardCheck) scanKROPromSignals(ctx context.Context, sc *probefw.SweepContext) {
@@ -328,10 +452,12 @@ func (c *kroRGDHealthGuardCheck) scanKROPromSignals(ctx context.Context, sc *pro
 		},
 	})
 	if sw.Skipped() || sw.Err != nil {
-		if sw.Degraded() {
-			sc.Report.CarryLedgerWhere(sc.Check.Emitted(), "carried — prometheus unavailable",
-				func(_ string, lv []string) bool { return len(lv) > 0 && lv[0] == "KROController" })
+		reason := "carried — prometheus unavailable"
+		if sw.Unconfigured {
+			reason = "carried — prometheus unconfigured"
 		}
+		sc.Report.CarryLedgerWhere(sc.Check.Emitted(), reason,
+			func(_ string, lv []string) bool { return len(lv) > 0 && lv[0] == "KROController" })
 		return
 	}
 

@@ -522,12 +522,14 @@ var operatorTargets = []operatorTarget{
 		// kro (W20-2): KRO (kro.run) controller in kro-system —
 		// ResourceGraphDefinition CRs (v1 or v1alpha1) stuck without
 		// status conditions or with lagging observedGeneration indicate
-		// a wedged KRO reconciler queue.
+		// a wedged KRO reconciler queue. Strictly observe-only: report
+		// without deleting KRO leader pods.
 		name:          "kro",
 		leaseNS:       "kro-system",
 		leaseNames:    []string{"kro-leader-election", "controller-leader-election-kro", "kro"},
 		podSelector:   "app.kubernetes.io/name=kro",
 		leaseOptional: true,
+		observeOnly:   true,
 		stuckMinAge:   operatorStuckMinAge,
 		resources: []opStuckResource{
 			{gvr: k8smeta.GVRKRORGDV1,

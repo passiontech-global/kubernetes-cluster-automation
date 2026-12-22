@@ -60,7 +60,7 @@ func (c *kubeletPostureGuardCheck) auditLocalhostSecurityProfiles(
 		} else {
 			sc.Report.InfraErr(fmt.Errorf("list pods for localhost profile check: %w", err))
 		}
-		profileRep.CarryLedger(&c.localhostProfileEmitted, "pod list unavailable")
+		profileRep.CarryLedgerTo(&c.localhostProfileEmitted, "pod list unavailable", &sc.Report, nil)
 		return
 	}
 
@@ -242,22 +242,121 @@ func effectiveLocalhostProfiles(pod *corev1.Pod, containerName string) (seccomp,
 }
 
 func hasProfileMissingMessageHint(msgLower string) bool {
-	return strings.Contains(msgLower, "apparmor") ||
-		strings.Contains(msgLower, "seccomp") ||
-		strings.Contains(msgLower, "profile")
+	return hasProfileFailureVerb(msgLower) &&
+		(strings.Contains(msgLower, "apparmor") ||
+			strings.Contains(msgLower, "seccomp") ||
+			strings.Contains(msgLower, "profile"))
+}
+
+func hasProfileFailureVerb(msgLower string) bool {
+	for _, verb := range []string{
+		"not found",
+		"not loaded",
+		"no such file",
+		"cannot load",
+		"failed to load",
+		"unable to load",
+		"error loading",
+		"failed to open",
+		"unable to open",
+		"failed to apply",
+		"unable to apply",
+		"failed to enforce",
+		"unable to enforce",
+		"failed to parse",
+		"unable to parse",
+		"cannot find",
+		"missing",
+		"unknown",
+		"invalid",
+	} {
+		if strings.Contains(msgLower, verb) {
+			return true
+		}
+	}
+	return false
 }
 
 func matchesKindProfileError(msgLower, kind, profile string) bool {
-	mentionsSeccomp := strings.Contains(msgLower, "seccomp")
-	mentionsAppArmor := strings.Contains(msgLower, "apparmor")
-	mentionsProfileName := profile != "" && strings.Contains(msgLower, strings.ToLower(profile))
-
-	if kind == localhostProfileKindSeccomp {
-		return mentionsSeccomp || mentionsProfileName
+	if !hasProfileFailureVerb(msgLower) {
+		return false
 	}
+	// Strip quoted exec: "..." targets (and paired stat <target>) so a missing
+	// executable named "/seccomp" or "/apparmor" does not trigger a profile alert.
+	sanitized := stripQuotedExecTarget(msgLower)
+	if hasKindProfileContext(sanitized, kind) {
+		return true
+	}
+	return profile != "" &&
+		strings.Contains(sanitized, "profile") &&
+		strings.Contains(sanitized, strings.ToLower(profile))
+}
 
+func hasKindProfileContext(msgLower, kind string) bool {
+	if kind == localhostProfileKindSeccomp {
+		for _, tok := range []string{
+			"seccomp profile",
+			"/kubelet/seccomp/",
+			"/seccomp/",
+			"seccomp:",
+			"load seccomp",
+			"loading seccomp",
+			"apply seccomp",
+			"applying seccomp",
+			"enforce seccomp",
+			"enforcing seccomp",
+			"parse seccomp",
+			"parsing seccomp",
+			"open seccomp",
+		} {
+			if strings.Contains(msgLower, tok) {
+				return true
+			}
+		}
+		return false
+	}
 	// kind == localhostProfileKindAppArmor
-	return mentionsAppArmor || mentionsProfileName
+	for _, tok := range []string{
+		"apparmor profile",
+		"/apparmor/",
+		"apparmor:",
+		"apparmor_parser",
+		"load apparmor",
+		"loading apparmor",
+		"apply apparmor",
+		"applying apparmor",
+		"enforce apparmor",
+		"enforcing apparmor",
+		"parse apparmor",
+		"parsing apparmor",
+		"open apparmor",
+	} {
+		if strings.Contains(msgLower, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripQuotedExecTarget(msgLower string) string {
+	const marker = `exec: "`
+	out := msgLower
+	for {
+		idx := strings.Index(out, marker)
+		if idx < 0 {
+			return out
+		}
+		start := idx + len(marker)
+		end := strings.IndexByte(out[start:], '"')
+		if end < 0 {
+			return out[:idx]
+		}
+		target := out[start : start+end]
+		out = out[:idx] + out[start+end+1:]
+		if target != "" {
+			out = strings.ReplaceAll(out, "stat "+target, "")
+		}
+	}
 }
 
 func dedupAndSortLocalhostProfileFindings(in []localhostProfileFinding) []localhostProfileFinding {

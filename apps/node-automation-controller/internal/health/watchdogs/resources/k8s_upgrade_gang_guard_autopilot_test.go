@@ -260,4 +260,221 @@ func TestK8sUpgradeGangGuardAutopilotPlanStuck(t *testing.T) {
 			t.Fatalf("sweep 4 autopilot-cmd-progress gauge = %v, want 1", got)
 		}
 	})
+
+	t.Run("reads stock k0s v1beta2 nested lastUpdatedTimestamp progress", func(t *testing.T) {
+		metrics.AutopilotPlanStuck.Reset()
+		t.Cleanup(metrics.AutopilotPlanStuck.Reset)
+
+		planCtrl := makeAutopilotPlan("autopilot-k0s-ctrl", "Applying", base.Add(-24*time.Hour))
+		planCtrl.Object["spec"] = map[string]any{
+			"timestamp": base.Add(-3 * time.Hour).UTC().Format(time.RFC3339),
+		}
+		planCtrl.Object["status"] = map[string]any{
+			"state": "Applying",
+			"commands": []any{
+				map[string]any{
+					"id": int64(1),
+					"k0supdate": map[string]any{
+						"controllers": []any{
+							map[string]any{"lastUpdatedTimestamp": base.Add(-10 * time.Minute).UTC().Format(time.RFC3339Nano)},
+						},
+					},
+				},
+			},
+		}
+
+		planWorker := makeAutopilotPlan("autopilot-k0s-worker", "Applying", base.Add(-24*time.Hour))
+		planWorker.Object["spec"] = map[string]any{
+			"timestamp": base.Add(-3 * time.Hour).UTC().Format(time.RFC3339),
+		}
+		planWorker.Object["status"] = map[string]any{
+			"state": "Applying",
+			"commands": []any{
+				map[string]any{
+					"id": int64(1),
+					"k0supdate": map[string]any{
+						"workers": []any{
+							map[string]any{"lastUpdatedTimestamp": base.Add(-10 * time.Minute).UTC().Format(time.RFC3339Nano)},
+						},
+					},
+				},
+			},
+		}
+
+		planAirgap := makeAutopilotPlan("autopilot-airgap-worker", "Applying", base.Add(-24*time.Hour))
+		planAirgap.Object["spec"] = map[string]any{
+			"timestamp": base.Add(-3 * time.Hour).UTC().Format(time.RFC3339),
+		}
+		planAirgap.Object["status"] = map[string]any{
+			"state": "Applying",
+			"commands": []any{
+				map[string]any{
+					"id": int64(1),
+					"airgapupdate": map[string]any{
+						"workers": []any{
+							map[string]any{"lastUpdatedTimestamp": base.Add(-10 * time.Minute).UTC().Format(time.RFC3339Nano)},
+						},
+					},
+				},
+			},
+		}
+
+		cs := fake.NewSimpleClientset()
+		dyn := autopilotTestDyn(planCtrl, planWorker, planAirgap)
+		p := probetest.NewDeps(cs, dyn)
+		probetest.FreezeNow(p, base)
+		chk := NewK8sUpgradeGangGuardCheck(p)
+
+		// 3h-old spec.timestamp, 10m-ago nested lastUpdatedTimestamp -> MUST PASS.
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass || res.Infra != nil {
+			t.Fatalf("sweep 1 expected PASS with recent nested lastUpdatedTimestamp, got %+v", res)
+		}
+
+		// Advance 1h55m -> nested timestamps are now 2h05m old (>2h) -> all three fire.
+		probetest.FreezeNow(p, base.Add(time.Hour+55*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+			t.Fatal("sweep 2 expected FAIL once nested lastUpdatedTimestamp exceeds 2h")
+		}
+		for _, name := range []string{"autopilot-k0s-ctrl", "autopilot-k0s-worker", "autopilot-airgap-worker"} {
+			if got := testutil.ToFloat64(metrics.AutopilotPlanStuck.WithLabelValues(name, "Applying")); got != 1 {
+				t.Fatalf("%s gauge = %v, want 1", name, got)
+			}
+		}
+	})
+
+	t.Run("deleted and recreated Plan with new UID does not inherit previous timer", func(t *testing.T) {
+		metrics.AutopilotPlanStuck.Reset()
+		t.Cleanup(metrics.AutopilotPlanStuck.Reset)
+
+		planFailedOld := makeAutopilotPlan("autopilot-recreated", "ApplyFailed", base)
+		planFailedOld.SetUID("uid-old")
+		planApplyOld := makeAutopilotPlan("autopilot-recreated-apply", "Applying", base.Add(-24*time.Hour))
+		planApplyOld.SetUID("uid-apply-old")
+		planApplyOld.Object["spec"] = map[string]any{"timestamp": "now"}
+
+		cs := fake.NewSimpleClientset()
+		dyn := autopilotTestDyn(planFailedOld, planApplyOld)
+		p := probetest.NewDeps(cs, dyn)
+		probetest.FreezeNow(p, base)
+		chk := NewK8sUpgradeGangGuardCheck(p)
+
+		// Sweep 1 (t=0): seed timers for old UIDs.
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+			t.Fatalf("sweep 1 expected PASS while seeding timers, got %+v", res)
+		}
+
+		// Replace both Plans with new UIDs at t+16m -> must NOT inherit old ApplyFailed timer.
+		_ = dyn.Resource(k8smeta.AutopilotPlanGVR).Delete(t.Context(), "autopilot-recreated", metav1.DeleteOptions{})
+		_ = dyn.Resource(k8smeta.AutopilotPlanGVR).Delete(t.Context(), "autopilot-recreated-apply", metav1.DeleteOptions{})
+		planFailedNew := makeAutopilotPlan("autopilot-recreated", "ApplyFailed", base.Add(16*time.Minute))
+		planFailedNew.SetUID("uid-new")
+		planApplyNew := makeAutopilotPlan("autopilot-recreated-apply", "Applying", base.Add(16*time.Minute))
+		planApplyNew.SetUID("uid-apply-new")
+		planApplyNew.Object["spec"] = map[string]any{"timestamp": "now"}
+		_, _ = dyn.Resource(k8smeta.AutopilotPlanGVR).Create(t.Context(), planFailedNew, metav1.CreateOptions{})
+		_, _ = dyn.Resource(k8smeta.AutopilotPlanGVR).Create(t.Context(), planApplyNew, metav1.CreateOptions{})
+
+		probetest.FreezeNow(p, base.Add(16*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+			t.Fatalf("sweep 2 expected PASS for recreated Plans with new UIDs, got %+v", res)
+		}
+
+		// t+32m: same new UID for ApplyFailed has now persisted 16m -> fires;
+		// Applying has only persisted 16m (<2h) -> stays 0.
+		probetest.FreezeNow(p, base.Add(32*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+			t.Fatal("sweep 3 expected FAIL once new-UID ApplyFailed persists >=15m")
+		}
+		if got := testutil.ToFloat64(metrics.AutopilotPlanStuck.WithLabelValues("autopilot-recreated", "ApplyFailed")); got != 1 {
+			t.Fatalf("autopilot-recreated ApplyFailed = %v, want 1", got)
+		}
+		if got := testutil.ToFloat64(metrics.AutopilotPlanStuck.WithLabelValues("autopilot-recreated-apply", "Applying")); got != 0 {
+			t.Fatalf("autopilot-recreated-apply Applying = %v, want 0 before 2h", got)
+		}
+
+		// t+2h01m: 1h45m after new UID created (<2h from sweep 2, >2h from sweep 1) -> Applying still 0.
+		probetest.FreezeNow(p, base.Add(2*time.Hour+time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if got := testutil.ToFloat64(metrics.AutopilotPlanStuck.WithLabelValues("autopilot-recreated-apply", "Applying")); got != 0 {
+			t.Fatalf("autopilot-recreated-apply Applying = %v, want 0 (must not inherit old UID timer)", got)
+		}
+
+		// t+2h17m: 2h01m after new UID created -> Applying now fires.
+		probetest.FreezeNow(p, base.Add(2*time.Hour+17*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if got := testutil.ToFloat64(metrics.AutopilotPlanStuck.WithLabelValues("autopilot-recreated-apply", "Applying")); got != 1 {
+			t.Fatalf("autopilot-recreated-apply Applying = %v, want 1 after 2h for new UID", got)
+		}
+	})
+
+	t.Run("carries previously flagged Autopilot finding into parent report on 403 and scan error", func(t *testing.T) {
+		metrics.AutopilotPlanStuck.Reset()
+		t.Cleanup(metrics.AutopilotPlanStuck.Reset)
+
+		plan := makeAutopilotPlan("autopilot-carry", "Applying", base.Add(-5*time.Hour))
+		plan.Object["spec"] = map[string]any{
+			"timestamp": base.Add(-3 * time.Hour).UTC().Format(time.RFC3339),
+		}
+		cs := fake.NewSimpleClientset()
+		dyn := autopilotTestDyn(plan)
+		var mode int // 0=ok, 1=403, 2=err
+		dyn.PrependReactor("list", "plans", func(ktesting.Action) (bool, runtime.Object, error) {
+			switch mode {
+			case 1:
+				return true, nil, apierrors.NewForbidden(k8smeta.AutopilotPlanGVR.GroupResource(), "", errors.New("forbidden"))
+			case 2:
+				return true, nil, errors.New("apiserver error")
+			}
+			return false, nil, nil
+		})
+
+		p := probetest.NewDeps(cs, dyn)
+		probetest.FreezeNow(p, base)
+		chk := NewK8sUpgradeGangGuardCheck(p)
+
+		// Sweep 0: initial 403 with empty ledger -> PASS.
+		mode = 1
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass || res.Infra != nil {
+			t.Fatalf("sweep 0 expected PASS on initial 403, got %+v", res)
+		}
+
+		// Sweep 1: flagged Plan -> FAIL.
+		mode = 0
+		probetest.FreezeNow(p, base.Add(5*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+			t.Fatalf("sweep 1 expected FAIL for stalled Plan, got %+v", res)
+		}
+
+		// Sweep 2: 403 after prior finding -> carried into sc.Report so Finish() returns FAIL.
+		mode = 1
+		probetest.FreezeNow(p, base.Add(10*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass || res.Infra != nil {
+			t.Fatalf("sweep 2 expected FAIL without Infra on 403 carry, got %+v", res)
+		}
+		if got := testutil.ToFloat64(metrics.AutopilotPlanStuck.WithLabelValues("autopilot-carry", "Applying")); got != 1 {
+			t.Fatalf("sweep 2 autopilot-carry gauge = %v, want 1", got)
+		}
+
+		// Sweep 3: transient scan error -> carried into sc.Report with Infra!=nil.
+		mode = 2
+		probetest.FreezeNow(p, base.Add(15*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass || res.Infra == nil {
+			t.Fatalf("sweep 3 expected FAIL with Infra on scan error carry, got %+v", res)
+		}
+		if got := testutil.ToFloat64(metrics.AutopilotPlanStuck.WithLabelValues("autopilot-carry", "Applying")); got != 1 {
+			t.Fatalf("sweep 3 autopilot-carry gauge = %v, want 1", got)
+		}
+
+		// Sweep 4: Plan completes -> PASS and gauge pruned.
+		mode = 0
+		done := makeAutopilotPlan("autopilot-carry", "Completed", base.Add(-5*time.Hour))
+		_, _ = dyn.Resource(k8smeta.AutopilotPlanGVR).Update(t.Context(), done, metav1.UpdateOptions{})
+		probetest.FreezeNow(p, base.Add(20*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass || res.Infra != nil {
+			t.Fatalf("sweep 4 expected PASS after completion, got %+v", res)
+		}
+		if got := testutil.ToFloat64(metrics.AutopilotPlanStuck.WithLabelValues("autopilot-carry", "Applying")); got != 0 {
+			t.Fatalf("sweep 4 autopilot-carry gauge = %v, want 0", got)
+		}
+	})
 }

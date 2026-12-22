@@ -14,8 +14,12 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -245,27 +249,33 @@ func TestWave20GarageHealthPresenceGated(t *testing.T) {
 		if strings.Contains(query, "Watchdog") {
 			return []probetest.PromTestSample{{Value: 1}}
 		}
-		if strings.Contains(query, "garage_cluster_connected_nodes") ||
-			strings.Contains(query, "garage_cluster_partitions_quorum") ||
-			strings.Contains(query, "garage_api_s3_error_counter") {
+		if strings.Contains(query, "cluster_partitions_all") {
+			t.Errorf("unexpected deprecated metric cluster_partitions_all in query %q", query)
+			return nil
+		}
+		switch query {
+		case w20PromGarageNodesMismatch, w20PromGaragePartNoQuorum, w20PromGarageS3ErrorSpike:
 			detailQueryCount.Add(1)
 		}
+		// Realistic unprefixed Deuxfleurs Garage scrape: exports cluster_partitions,
+		// cluster_healthy, cluster_connected_nodes, cluster_known_nodes,
+		// cluster_partitions_quorum, and api_s3_error_counter.
 		switch garageMode.Load() {
 		case 0:
 			return nil
 		case 1:
-			switch {
-			case strings.Contains(query, "garage_cluster_healthy"):
+			switch query {
+			case `(cluster_healthy and on(instance) cluster_partitions) or garage_cluster_healthy`:
 				return []probetest.PromTestSample{{Value: 0}}
-			case strings.Contains(query, "garage_cluster_connected_nodes"):
+			case `((cluster_connected_nodes < cluster_known_nodes) and on(instance) cluster_partitions) or (garage_cluster_connected_nodes < garage_cluster_known_nodes)`:
 				return []probetest.PromTestSample{{Value: 2}}
-			case strings.Contains(query, "garage_cluster_partitions_quorum"):
+			case `(cluster_partitions_quorum < cluster_partitions) or (garage_cluster_partitions_quorum < garage_cluster_partitions)`:
 				return []probetest.PromTestSample{{Value: 180}}
-			case strings.Contains(query, "garage_api_s3_error_counter"):
+			case `(sum(increase(api_s3_error_counter{status_code=~"5.."}[10m]) and on(instance) cluster_partitions) > 10) or (sum(increase(garage_api_s3_error_counter{status_code=~"5.."}[10m])) > 10)`:
 				return []probetest.PromTestSample{{Value: 45}}
 			}
 		case 2:
-			if strings.Contains(query, "garage_cluster_healthy") {
+			if query == `(cluster_healthy and on(instance) cluster_partitions) or garage_cluster_healthy` {
 				return []probetest.PromTestSample{{Value: 1}}
 			}
 		}
@@ -443,6 +453,21 @@ func TestWave20ReviewFixesSilencesHAMaxGarageDiscoveryAndAlloyMatcher(t *testing
 			}{Name: name, Value: value, IsRegex: isRegex}
 		}
 
+		mkNegMatcher := func(name, value string, isRegex bool) struct {
+			Name    string `json:"name"`
+			Value   string `json:"value"`
+			IsRegex bool   `json:"isRegex"`
+			IsEqual *bool  `json:"isEqual"`
+		} {
+			eq := false
+			return struct {
+				Name    string `json:"name"`
+				Value   string `json:"value"`
+				IsRegex bool   `json:"isRegex"`
+				IsEqual *bool  `json:"isEqual"`
+			}{Name: name, Value: value, IsRegex: isRegex, IsEqual: &eq}
+		}
+
 		// Targeted silences must NOT fire.
 		benign := []struct {
 			name     string
@@ -509,6 +534,42 @@ func TestWave20ReviewFixesSilencesHAMaxGarageDiscoveryAndAlloyMatcher(t *testing
 					mkMatcher("alertname", ".*", true),
 				}},
 			},
+			{
+				name: "wildcard alertname excluding critical severity",
+				matchers: alertmanagerSilence{Matchers: []struct {
+					Name    string `json:"name"`
+					Value   string `json:"value"`
+					IsRegex bool   `json:"isRegex"`
+					IsEqual *bool  `json:"isEqual"`
+				}{
+					mkMatcher("alertname", ".*", true),
+					mkNegMatcher("severity", "critical", false),
+				}},
+			},
+			{
+				name: "wildcard alertname regex-excluding critical severity",
+				matchers: alertmanagerSilence{Matchers: []struct {
+					Name    string `json:"name"`
+					Value   string `json:"value"`
+					IsRegex bool   `json:"isRegex"`
+					IsEqual *bool  `json:"isEqual"`
+				}{
+					mkMatcher("alertname", ".*", true),
+					mkNegMatcher("severity", "critical|page", true),
+				}},
+			},
+			{
+				name: "wildcard alertname with negated wildcard namespace",
+				matchers: alertmanagerSilence{Matchers: []struct {
+					Name    string `json:"name"`
+					Value   string `json:"value"`
+					IsRegex bool   `json:"isRegex"`
+					IsEqual *bool  `json:"isEqual"`
+				}{
+					mkMatcher("alertname", ".*", true),
+					mkNegMatcher("namespace", ".*", true),
+				}},
+			},
 		}
 		for _, tc := range benign {
 			if got := broadCriticalSilenceMatcherReason(tc.matchers); got != "" {
@@ -563,6 +624,18 @@ func TestWave20ReviewFixesSilencesHAMaxGarageDiscoveryAndAlloyMatcher(t *testing
 					mkMatcher("alertname", ".*", true),
 				}},
 			},
+			{
+				name: "wildcard alertname excluding only warning",
+				matchers: alertmanagerSilence{Matchers: []struct {
+					Name    string `json:"name"`
+					Value   string `json:"value"`
+					IsRegex bool   `json:"isRegex"`
+					IsEqual *bool  `json:"isEqual"`
+				}{
+					mkMatcher("alertname", ".*", true),
+					mkNegMatcher("severity", "warning", false),
+				}},
+			},
 		}
 		for _, tc := range broad {
 			if got := broadCriticalSilenceMatcherReason(tc.matchers); got == "" {
@@ -610,21 +683,24 @@ func TestWave20ReviewFixesSilencesHAMaxGarageDiscoveryAndAlloyMatcher(t *testing
 		}{
 			"healthy": {
 				w20PromGarageHealthy,
-				[]string{`cluster_healthy and on(instance) cluster_partitions_all`, `garage_cluster_healthy`},
+				[]string{`cluster_healthy and on(instance) cluster_partitions`, `garage_cluster_healthy`},
 			},
 			"nodes": {
 				w20PromGarageNodesMismatch,
-				[]string{`cluster_connected_nodes < cluster_known_nodes`, `and on(instance) cluster_partitions_all`, `garage_cluster_connected_nodes < garage_cluster_known_nodes`},
+				[]string{`cluster_connected_nodes < cluster_known_nodes`, `and on(instance) cluster_partitions`, `garage_cluster_connected_nodes < garage_cluster_known_nodes`},
 			},
 			"quorum": {
 				w20PromGaragePartNoQuorum,
-				[]string{`cluster_partitions_quorum < cluster_partitions_all`, `garage_cluster_partitions_quorum < garage_cluster_partitions_all`},
+				[]string{`cluster_partitions_quorum < cluster_partitions`, `garage_cluster_partitions_quorum < garage_cluster_partitions`},
 			},
 			"s3_errors": {
 				w20PromGarageS3ErrorSpike,
-				[]string{`api_s3_error_counter{status_code=~"5.."}`, `and on(instance) cluster_partitions_all`, `garage_api_s3_error_counter{status_code=~"5.."}`},
+				[]string{`api_s3_error_counter{status_code=~"5.."}`, `and on(instance) cluster_partitions`, `garage_api_s3_error_counter{status_code=~"5.."}`},
 			},
 		} {
+			if strings.Contains(q.query, "cluster_partitions_all") {
+				t.Errorf("garage query %s (%q) must use cluster_partitions, not cluster_partitions_all", name, q.query)
+			}
 			for _, want := range q.wants {
 				if !strings.Contains(q.query, want) {
 					t.Errorf("garage query %s (%q) missing %q", name, q.query, want)
@@ -633,7 +709,7 @@ func TestWave20ReviewFixesSilencesHAMaxGarageDiscoveryAndAlloyMatcher(t *testing
 		}
 	})
 
-	t.Run("Alertmanager service discovery skips headless alertmanager-operated", func(t *testing.T) {
+	t.Run("Alertmanager service discovery skips headless alertmanager-operated and carries on error", func(t *testing.T) {
 		headless := &corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace: "monitoring",
@@ -652,16 +728,16 @@ func TestWave20ReviewFixesSilencesHAMaxGarageDiscoveryAndAlloyMatcher(t *testing
 		}
 		p := probetest.NewDeps(fake.NewSimpleClientset(headless, routable), probetest.OpDyn())
 		chk, _ := newObsPipelineTestPair(p)
-		got := chk.resolveAlertmanagerURL(t.Context())
-		if got != "http://alertmanager-main.monitoring.svc:9093" {
-			t.Fatalf("resolveAlertmanagerURL = %q, want routable alertmanager-main", got)
+		got, err := chk.resolveAlertmanagerURL(t.Context())
+		if err != nil || got != "http://alertmanager-main.monitoring.svc:9093" {
+			t.Fatalf("resolveAlertmanagerURL = (%q, %v), want routable alertmanager-main", got, err)
 		}
 
-		// When only headless alertmanager-operated exists, discovery returns empty.
+		// When only headless alertmanager-operated exists, discovery returns empty with nil err.
 		p2 := probetest.NewDeps(fake.NewSimpleClientset(headless), probetest.OpDyn())
 		chk2, _ := newObsPipelineTestPair(p2)
-		if got2 := chk2.resolveAlertmanagerURL(t.Context()); got2 != "" {
-			t.Fatalf("headless-only resolveAlertmanagerURL = %q, want empty", got2)
+		if got2, err2 := chk2.resolveAlertmanagerURL(t.Context()); err2 != nil || got2 != "" {
+			t.Fatalf("headless-only resolveAlertmanagerURL = (%q, %v), want (\"\", nil)", got2, err2)
 		}
 
 		// Routable vmalertmanager-* fallback is discovered.
@@ -674,8 +750,62 @@ func TestWave20ReviewFixesSilencesHAMaxGarageDiscoveryAndAlloyMatcher(t *testing
 		}
 		p3 := probetest.NewDeps(fake.NewSimpleClientset(headless, vmSvc), probetest.OpDyn())
 		chk3, _ := newObsPipelineTestPair(p3)
-		if got3 := chk3.resolveAlertmanagerURL(t.Context()); got3 != "http://vmalertmanager-custom.victoria-metrics.svc:9093" {
-			t.Fatalf("vmalertmanager fallback resolveAlertmanagerURL = %q", got3)
+		if got3, err3 := chk3.resolveAlertmanagerURL(t.Context()); err3 != nil || got3 != "http://vmalertmanager-custom.victoria-metrics.svc:9093" {
+			t.Fatalf("vmalertmanager fallback resolveAlertmanagerURL = (%q, %v)", got3, err3)
+		}
+
+		// AllServices discovery error must carry held broad_critical_silence in both
+		// reconcileWave20OnPromSkip (Prom unconfigured) and reconcileAlertmanagerBlackhole (Prom configured).
+		now := time.Date(2026, 12, 20, 15, 0, 0, 0, time.UTC)
+		amSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":"long-crit","startsAt":"2026-12-19T00:00:00Z","endsAt":"2026-12-23T00:00:00Z","status":{"state":"active"},"matchers":[{"name":"severity","value":"critical","isRegex":false}]}]`))
+		}))
+		defer amSrv.Close()
+		promSrv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			if strings.Contains(query, "Watchdog") {
+				return []probetest.PromTestSample{{Value: 1}}
+			}
+			return nil
+		})
+
+		csErr := fake.NewSimpleClientset()
+		csErr.PrependReactor("list", "services", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "services"}, "", nil)
+		})
+
+		pErr := probetest.NewDeps(csErr, probetest.OpDyn())
+		pErr.HTTPClient = amSrv.Client()
+		probetest.FreezeNow(pErr, now)
+		chkErr, mcErr := newObsPipelineTestPair(pErr)
+		// Seed broad_critical_silence via direct alertmanagerURL on sweep 1.
+		chkErr.w20.alertmanagerURL = amSrv.URL
+		if res := probetest.Drive(t, t.Context(), pErr, mcErr); res.Pass {
+			t.Fatalf("seed sweep must fail for broad_critical_silence, got %+v", res)
+		}
+		// Clear override so discovery hits failing AllServices in Prom-skip path.
+		chkErr.w20.alertmanagerURL = ""
+		if res := probetest.Drive(t, t.Context(), pErr, mcErr); res.Pass {
+			t.Fatalf("AllServices error (Prom-skip path) must carry broad_critical_silence, got %+v", res)
+		}
+		if v, ok := amBlackholeSeries(t, w20AMReasonBroadSilence); !ok || v != 1 {
+			t.Fatalf("carried broad_critical_silence (Prom-skip) = (%v,%v), want (1,true)", v, ok)
+		}
+		// Now enable Prom so reconcileAlertmanagerBlackhole runs and hits failing AllServices.
+		pErr.Cfg.HTTPContent.URL = promSrv.URL
+		if res := probetest.Drive(t, t.Context(), pErr, mcErr); res.Pass {
+			t.Fatalf("AllServices error (Prom-active path) must carry broad_critical_silence, got %+v", res)
+		}
+		if v, ok := amBlackholeSeries(t, w20AMReasonBroadSilence); !ok || v != 1 {
+			t.Fatalf("carried broad_critical_silence (Prom-active) = (%v,%v), want (1,true)", v, ok)
+		}
+		// Successful empty discovery clears broad_critical_silence cleanly.
+		pErr.CS = fake.NewSimpleClientset()
+		if res := probetest.Drive(t, t.Context(), pErr, mcErr); !res.Pass {
+			t.Fatalf("successful empty discovery must stay dormant/Pass, got %+v", res)
+		}
+		if _, ok := amBlackholeSeries(t, w20AMReasonBroadSilence); ok {
+			t.Fatal("broad_critical_silence must clear after successful empty discovery")
 		}
 	})
 

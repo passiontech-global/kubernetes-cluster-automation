@@ -47,7 +47,7 @@ const (
 	tetragonSigkillStormThreshold = 10.0
 
 	promQueryTetragonPolicyLoadError = `tetragon_tracingpolicy_loaded{state=~"error|load_error"} > 0`
-	promQueryTetragonRingbufDrops    = `increase(tetragon_ringbuf_perf_event_lost_total[10m]) > 0`
+	promQueryTetragonRingbufDrops    = `increase(tetragon_observer_ringbuf_events_lost_total[10m]) > 0 or increase(tetragon_ringbuf_perf_event_lost_total[10m]) > 0`
 	promQueryTetragonHandlerErrors   = `increase(tetragon_handler_errors_total[10m]) > 0`
 	promQueryTetragonSigkillStorm    = `increase(tetragon_policy_events_total{action="Sigkill"}[10m]) >= 10`
 	promQueryFalcoKernelDrops        = `increase(falco_kernel_side_evt_drops_total[10m]) > 0`
@@ -95,12 +95,12 @@ func (g *runtimeSecurityDriftGuard) auditEBPFSecurity(
 		if !apierrors.IsForbidden(dsErr) {
 			dsListFailed = true
 			sc.Report.InfraErr(fmt.Errorf("list daemonsets for ebpf security guard: %w", dsErr))
-			ebpfRep.CarryLedgerWhere(&g.ebpfEmitted, "daemonset list error", func(_ string, lv []string) bool {
+			ebpfRep.CarryLedgerTo(&g.ebpfEmitted, "daemonset list error", &sc.Report, func(_ string, lv []string) bool {
 				return len(lv) >= 3 && lv[2] == ebpfReasonDaemonSetUnavailable
 			})
 		} else {
 			sc.Log.V(1).Info("DaemonSet list skipped (403) in ebpf security guard", "error", dsErr)
-			ebpfRep.CarryLedgerWhere(&g.ebpfEmitted, "daemonset list forbidden (403)", func(_ string, lv []string) bool {
+			ebpfRep.CarryLedgerTo(&g.ebpfEmitted, "daemonset list forbidden (403)", &sc.Report, func(_ string, lv []string) bool {
 				return len(lv) >= 3 && lv[2] == ebpfReasonDaemonSetUnavailable
 			})
 		}
@@ -199,11 +199,11 @@ func (g *runtimeSecurityDriftGuard) auditEBPFSecurity(
 	if len(queries) > 0 {
 		promRes := sc.PromSweep(ctx, probefw.PromSweepOpts{Queries: queries})
 		if promRes.Degraded() {
-			ebpfRep.CarryLedgerWhere(&g.ebpfEmitted, "prometheus unavailable", func(_ string, lv []string) bool {
+			ebpfRep.CarryLedgerTo(&g.ebpfEmitted, "prometheus unavailable", &sc.Report, func(_ string, lv []string) bool {
 				return len(lv) >= 3 && isEBPFPromReason(lv[2])
 			})
 		} else if !promRes.Unconfigured {
-			findings = append(findings, collectEBPFPromFindings(promRes, &ebpfRep, &g.ebpfEmitted)...)
+			findings = append(findings, collectEBPFPromFindings(promRes, &ebpfRep, &sc.Report, &g.ebpfEmitted)...)
 		}
 	}
 
@@ -246,6 +246,7 @@ func (g *runtimeSecurityDriftGuard) auditEBPFSecurity(
 func collectEBPFPromFindings(
 	promRes probefw.PromSweepResult,
 	ebpfRep *probefw.SweepReport,
+	summary *probefw.SweepReport,
 	ledger *state.GaugeLedger[string],
 ) []ebpfSecurityFinding {
 	var findings []ebpfSecurityFinding
@@ -309,7 +310,7 @@ func collectEBPFPromFindings(
 		}
 		if qr.Err != nil {
 			reason := sp.name
-			ebpfRep.CarryLedgerWhere(ledger, "prom query "+sp.name+" failed", func(_ string, lv []string) bool {
+			ebpfRep.CarryLedgerTo(ledger, "prom query "+sp.name+" failed", summary, func(_ string, lv []string) bool {
 				return len(lv) >= 3 && lv[2] == reason
 			})
 			continue

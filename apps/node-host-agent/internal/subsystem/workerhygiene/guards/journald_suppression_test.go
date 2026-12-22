@@ -168,3 +168,70 @@ func TestJournaldSuppressionFallbackToSnapshotWhenJournaldSeamEmptyOrNilSystemd(
 		}
 	})
 }
+
+func TestJournaldSuppressionPrimaryFailurePreservesDedupAndUsesFallback(t *testing.T) {
+	e := fixture(t)
+	e.SDReply.Set("is-active k0sworker.service", "active")
+
+	primaryL1 := "Dec 20 18:00:01 node-a systemd-journald[312]: Suppressed 120 messages from k0sworker.service"
+	fallbackL2 := "Dec 20 18:05:01 node-a systemd-journald[312]: Suppressed 50 messages from k0sworker.service"
+	fallbackL3 := "Dec 20 18:07:01 node-a systemd-journald[312]: Suppressed 25 messages from containerd.service"
+	primaryL4 := "Dec 20 18:10:01 node-a systemd-journald[312]: Suppressed 10 messages from k0sworker.service"
+
+	// Cycle 1 (t=0): primary succeeds with L1.
+	e.SDReply.Set("journalctl -u systemd-journald.service", primaryL1)
+	e.Journal = "Dec 20 18:00:00 node-a k0sworker[100]: normal worker log line"
+	e.H.Cycle(context.Background())
+	if got := testutil.ToFloat64(e.H.JournaldSuppressedMessages.WithLabelValues("k0sworker")); got != 120 {
+		t.Fatalf("cycle 1 primary k0sworker=%v want 120", got)
+	}
+	if n := strings.Count(e.LogLines(t), "suspect: journald-suppression unit=k0sworker"); n != 1 {
+		t.Fatalf("cycle 1 k0sworker suspect logs=%d want 1", n)
+	}
+
+	// Cycle 2 (t+5m): primary fails (ENOENT) while fallback has overlapping L1 plus new L2.
+	e.Now = e.Now.Add(5 * time.Minute)
+	e.SDReply.Clear("journalctl -u systemd-journald.service")
+	e.Journal = primaryL1 + "\n" + fallbackL2
+	e.H.Cycle(context.Background())
+	if got := countJournaldUnitCmds(e.SDCmds); got != 2 {
+		t.Fatalf("cycle 2 systemd-journald.service polls=%d want 2", got)
+	}
+	if got := testutil.ToFloat64(e.H.JournaldSuppressedMessages.WithLabelValues("k0sworker")); got != 170 {
+		t.Fatalf("cycle 2 fallback after primary failure k0sworker=%v want 170 (L1 deduped, L2 added)", got)
+	}
+	if n := strings.Count(e.LogLines(t), "suspect: journald-suppression unit=k0sworker"); n != 2 {
+		t.Fatalf("cycle 2 k0sworker suspect logs=%d want 2, log:\n%s", n, e.LogLines(t))
+	}
+
+	// Cycle 3 (t+7m, within 5m throttle): fallback observes L3 with no extra primary fork and dedupes L2.
+	e.Now = e.Now.Add(2 * time.Minute)
+	e.Journal = primaryL1 + "\n" + fallbackL2 + "\n" + fallbackL3
+	e.H.Cycle(context.Background())
+	if got := countJournaldUnitCmds(e.SDCmds); got != 2 {
+		t.Fatalf("cycle 3 within throttle systemd-journald.service polls=%d want 2", got)
+	}
+	if got := testutil.ToFloat64(e.H.JournaldSuppressedMessages.WithLabelValues("k0sworker")); got != 170 {
+		t.Fatalf("cycle 3 k0sworker=%v want 170", got)
+	}
+	if got := testutil.ToFloat64(e.H.JournaldSuppressedMessages.WithLabelValues("containerd")); got != 25 {
+		t.Fatalf("cycle 3 containerd=%v want 25", got)
+	}
+	if n := strings.Count(e.LogLines(t), "suspect: journald-suppression unit=containerd"); n != 1 {
+		t.Fatalf("cycle 3 containerd suspect logs=%d want 1", n)
+	}
+
+	// Cycle 4 (t+10m): primary recovers with L1 + new L4; preserved primary dedup state avoids double-counting L1.
+	e.Now = e.Now.Add(3 * time.Minute)
+	e.SDReply.Set("journalctl -u systemd-journald.service", primaryL1+"\n"+primaryL4)
+	e.H.Cycle(context.Background())
+	if got := countJournaldUnitCmds(e.SDCmds); got != 3 {
+		t.Fatalf("cycle 4 systemd-journald.service polls=%d want 3", got)
+	}
+	if got := testutil.ToFloat64(e.H.JournaldSuppressedMessages.WithLabelValues("k0sworker")); got != 180 {
+		t.Fatalf("cycle 4 primary recovery k0sworker=%v want 180 (L1 not double-counted)", got)
+	}
+	if n := strings.Count(e.LogLines(t), "suspect: journald-suppression unit=k0sworker"); n != 3 {
+		t.Fatalf("cycle 4 k0sworker suspect logs=%d want 3", n)
+	}
+}

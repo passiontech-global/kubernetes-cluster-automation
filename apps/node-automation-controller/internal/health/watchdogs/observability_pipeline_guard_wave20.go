@@ -54,10 +54,10 @@ const (
 	w20PromAMAlertsSuppressed = `max(alertmanager_alerts{state="suppressed"})`
 	w20PromAMAlertsActive     = `max(alertmanager_alerts{state="active"})`
 
-	w20PromGarageHealthy       = `(cluster_healthy and on(instance) cluster_partitions_all) or garage_cluster_healthy`
-	w20PromGarageNodesMismatch = `((cluster_connected_nodes < cluster_known_nodes) and on(instance) cluster_partitions_all) or (garage_cluster_connected_nodes < garage_cluster_known_nodes)`
-	w20PromGaragePartNoQuorum  = `(cluster_partitions_quorum < cluster_partitions_all) or (garage_cluster_partitions_quorum < garage_cluster_partitions_all)`
-	w20PromGarageS3ErrorSpike  = `(sum(increase(api_s3_error_counter{status_code=~"5.."}[10m]) and on(instance) cluster_partitions_all) > 10) or (sum(increase(garage_api_s3_error_counter{status_code=~"5.."}[10m])) > 10)`
+	w20PromGarageHealthy       = `(cluster_healthy and on(instance) cluster_partitions) or garage_cluster_healthy`
+	w20PromGarageNodesMismatch = `((cluster_connected_nodes < cluster_known_nodes) and on(instance) cluster_partitions) or (garage_cluster_connected_nodes < garage_cluster_known_nodes)`
+	w20PromGaragePartNoQuorum  = `(cluster_partitions_quorum < cluster_partitions) or (garage_cluster_partitions_quorum < garage_cluster_partitions)`
+	w20PromGarageS3ErrorSpike  = `(sum(increase(api_s3_error_counter{status_code=~"5.."}[10m]) and on(instance) cluster_partitions) > 10) or (sum(increase(garage_api_s3_error_counter{status_code=~"5.."}[10m])) > 10)`
 
 	w20PromAlloyConfigLoad = `alloy_config_last_load_successful == 0`
 	w20PromAlloyUnhealthy  = `sum(alloy_component_controller_running_components{health_type="unhealthy"}) > 0`
@@ -253,10 +253,7 @@ func (p *observabilityPipelineCheck) reconcileAlertmanagerBlackhole(
 	p.w20.amEvented.Prune(func(k string) bool { return active[k] || held[k] })
 }
 
-func carryWave20Key(
-	ledger *state.GaugeLedger[string], rep, summaryRep *probefw.SweepReport,
-	held map[string]bool, key, tag string,
-) {
+func carryWave20Key(ledger *state.GaugeLedger[string], rep, summaryRep *probefw.SweepReport, held map[string]bool, key, tag string) {
 	if lv, ok := ledger.Last()[key]; ok {
 		rep.Carry(key, lv)
 		held[key] = true
@@ -268,10 +265,7 @@ func (p *observabilityPipelineCheck) carryAMReason(amRep, summaryRep *probefw.Sw
 	carryWave20Key(&p.w20.amEmitted, amRep, summaryRep, held, reason, "alertmanager_blackhole")
 }
 
-func (p *observabilityPipelineCheck) flagAMBlackhole(
-	ctx context.Context, log logr.Logger, summaryRep, amRep *probefw.SweepReport,
-	backend promq.BackendKind, now time.Time, active map[string]bool, reason, detail string,
-) {
+func (p *observabilityPipelineCheck) flagAMBlackhole(ctx context.Context, log logr.Logger, summaryRep, amRep *probefw.SweepReport, backend promq.BackendKind, now time.Time, active map[string]bool, reason, detail string) {
 	active[reason] = true
 	amRep.Flag(metrics.AlertmanagerBlackhole, reason, []string{reason})
 	summaryRep.Find(fmt.Sprintf("alertmanager_blackhole[%s]: %s", reason, detail))
@@ -314,16 +308,16 @@ type alertmanagerSilence struct {
 	} `json:"matchers"`
 }
 
-func (p *observabilityPipelineCheck) resolveAlertmanagerURL(ctx context.Context) string {
+func (p *observabilityPipelineCheck) resolveAlertmanagerURL(ctx context.Context) (string, error) {
 	if u := strings.TrimSpace(p.w20.alertmanagerURL); u != "" {
-		return strings.TrimRight(u, "/")
+		return strings.TrimRight(u, "/"), nil
 	}
 	if p.CS == nil {
-		return ""
+		return "", nil
 	}
 	svcs, err := p.AllServices(ctx)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	// Prefer routable ClusterIP Alertmanager Services in standard monitoring
 	// namespaces (never prefer headless alertmanager-operated over ClusterIP).
@@ -340,7 +334,7 @@ func (p *observabilityPipelineCheck) resolveAlertmanagerURL(ctx context.Context)
 	}
 	for _, key := range preferred {
 		if svc := byKey[key]; isRoutableAlertmanagerService(svc) {
-			return alertmanagerServiceURL(svc)
+			return alertmanagerServiceURL(svc), nil
 		}
 	}
 	// Fallback: routable ClusterIP Alertmanager Service in monitoring namespaces.
@@ -361,7 +355,7 @@ func (p *observabilityPipelineCheck) resolveAlertmanagerURL(ctx context.Context)
 		}
 	}
 	if len(candidates) == 0 {
-		return ""
+		return "", nil
 	}
 	slices.SortFunc(candidates, func(a, b *corev1.Service) int {
 		if a.Namespace != b.Namespace {
@@ -369,7 +363,7 @@ func (p *observabilityPipelineCheck) resolveAlertmanagerURL(ctx context.Context)
 		}
 		return strings.Compare(a.Name, b.Name)
 	})
-	return alertmanagerServiceURL(candidates[0])
+	return alertmanagerServiceURL(candidates[0]), nil
 }
 
 func isRoutableAlertmanagerService(svc *corev1.Service) bool {
@@ -391,7 +385,12 @@ func (p *observabilityPipelineCheck) auditAlertmanagerSilences(
 	ctx context.Context, log logr.Logger, summaryRep, amRep *probefw.SweepReport,
 	backend promq.BackendKind, now time.Time, active, held map[string]bool,
 ) {
-	baseURL := p.resolveAlertmanagerURL(ctx)
+	baseURL, err := p.resolveAlertmanagerURL(ctx)
+	if err != nil {
+		log.V(1).Info("alertmanager service discovery failed — carrying held state", "error", err)
+		p.carryAMReason(amRep, summaryRep, w20AMReasonBroadSilence, held)
+		return
+	}
 	if baseURL == "" {
 		return
 	}
@@ -471,6 +470,14 @@ func parseRingTimestampStrict(raw string) (time.Time, error) {
 	return time.Parse(time.RFC3339, s)
 }
 
+func severityMatchesCritical(val string, isRegex bool) bool {
+	if !isRegex {
+		return strings.EqualFold(val, "critical")
+	}
+	re, err := regexp.Compile("^(?:" + val + ")$")
+	return err == nil && re.MatchString("critical")
+}
+
 func broadCriticalSilenceMatcherReason(s alertmanagerSilence) string {
 	var (
 		posCount                                     int
@@ -483,12 +490,15 @@ func broadCriticalSilenceMatcherReason(s alertmanagerSilence) string {
 		}
 	}
 	for _, m := range s.Matchers {
-		if m.IsEqual != nil && !*m.IsEqual {
-			continue
-		}
 		name, val := strings.TrimSpace(m.Name), strings.TrimSpace(m.Value)
 		lowName := strings.ToLower(name)
 		wildcard := m.IsRegex && isWildcardRegex(val)
+		if m.IsEqual != nil && !*m.IsEqual {
+			if (lowName == "severity" && severityMatchesCritical(val, m.IsRegex)) || wildcard {
+				nonCrit = true
+			}
+			continue
+		}
 		posCount++
 		switch lowName {
 		case "alertname":
@@ -504,12 +514,8 @@ func broadCriticalSilenceMatcherReason(s alertmanagerSilence) string {
 				setFirst(&critReason, name+"=~"+val)
 			case !m.IsRegex && strings.EqualFold(val, "critical"):
 				critReason = "severity=critical"
-			case m.IsRegex:
-				if re, err := regexp.Compile("^(?:" + val + ")$"); err == nil && re.MatchString("critical") {
-					critReason = "severity=~" + val
-				} else {
-					nonCrit = true
-				}
+			case m.IsRegex && severityMatchesCritical(val, true):
+				critReason = "severity=~" + val
 			default:
 				nonCrit = true
 			}
@@ -611,7 +617,7 @@ func (p *observabilityPipelineCheck) reconcileGarageHealth(
 			p.carryGarageReason(&garageRep, summaryRep, w20GarageReasonNoQuorum, held)
 		} else if len(quorumRes.Samples) > 0 {
 			p.flagGarageUnhealthy(ctx, log, summaryRep, &garageRep, backend, now, active,
-				w20GarageReasonNoQuorum, "garage_cluster_partitions_quorum < garage_cluster_partitions_all")
+				w20GarageReasonNoQuorum, "cluster_partitions_quorum < cluster_partitions")
 		}
 
 		s3Res := detailSw.At(2)
@@ -636,10 +642,7 @@ func (p *observabilityPipelineCheck) carryGarageReason(garageRep, summaryRep *pr
 	carryWave20Key(&p.w20.garageEmitted, garageRep, summaryRep, held, w20GarageStoreName+"/"+reason, "object_store_unhealthy")
 }
 
-func (p *observabilityPipelineCheck) flagGarageUnhealthy(
-	ctx context.Context, log logr.Logger, summaryRep, garageRep *probefw.SweepReport,
-	backend promq.BackendKind, now time.Time, active map[string]bool, reason, detail string,
-) {
+func (p *observabilityPipelineCheck) flagGarageUnhealthy(ctx context.Context, log logr.Logger, summaryRep, garageRep *probefw.SweepReport, backend promq.BackendKind, now time.Time, active map[string]bool, reason, detail string) {
 	key := w20GarageStoreName + "/" + reason
 	active[key] = true
 	garageRep.Flag(metrics.ObjectStoreUnhealthy, key, []string{w20GarageStoreName, reason})
@@ -775,10 +778,7 @@ func (p *observabilityPipelineCheck) carryTelemetryKey(telRep, summaryRep *probe
 	carryWave20Key(&p.w20.telemetryEmitted, telRep, summaryRep, held, comp+"/"+reason, "telemetry_agent_degraded")
 }
 
-func (p *observabilityPipelineCheck) flagTelemetryDegraded(
-	ctx context.Context, log logr.Logger, summaryRep, telRep *probefw.SweepReport,
-	backend promq.BackendKind, now time.Time, active map[string]bool, comp, reason, detail string,
-) {
+func (p *observabilityPipelineCheck) flagTelemetryDegraded(ctx context.Context, log logr.Logger, summaryRep, telRep *probefw.SweepReport, backend promq.BackendKind, now time.Time, active map[string]bool, comp, reason, detail string) {
 	key := comp + "/" + reason
 	active[key] = true
 	telRep.Flag(metrics.TelemetryAgentDegraded, key, []string{comp, reason})

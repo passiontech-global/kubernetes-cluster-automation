@@ -83,6 +83,7 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGBarmanPluginAndSyncStandby(
 	defer barmanRep.Close(&p.emittedCNPGBarman, metrics.CNPGBarmanPluginIssue.DeleteLabelValues)
 
 	log, rep, now := sc.Log, &sc.Report, sc.Now
+	emittedKeys := make(map[string]bool)
 	emit := func(ns, cluster, reason, eventReason, severity, detail, hint string, ref corev1.ObjectReference) {
 		if ns == "" {
 			ns = "-"
@@ -91,6 +92,7 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGBarmanPluginAndSyncStandby(
 			cluster = "-"
 		}
 		key := ns + "/" + cluster + "/" + reason
+		emittedKeys[key] = true
 		barmanRep.Flag(metrics.CNPGBarmanPluginIssue, key, []string{ns, cluster, reason})
 		rep.Find(detail)
 		if sc.Events != nil && ref.Namespace != "" && ref.Name != "" {
@@ -116,6 +118,22 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGBarmanPluginAndSyncStandby(
 		})
 	}
 
+	carryReasons := func(ns, cluster, why string, reasons ...string) {
+		if ns == "" {
+			ns = "-"
+		}
+		if cluster == "" {
+			cluster = "-"
+		}
+		prefix := ns + "/" + cluster + "/"
+		barmanRep.CarryLedgerTo(&p.emittedCNPGBarman, why, &sc.Report, func(k string, lv []string) bool {
+			if emittedKeys[k] || len(lv) < 3 || !strings.HasPrefix(k, prefix) {
+				return false
+			}
+			return slices.Contains(reasons, lv[2])
+		})
+	}
+
 	// (1) Synchronous standby quorum-stall audit runs for every non-deleting
 	// CNPG Cluster declaring spec.postgresql.synchronous.
 	var pluginUsers []*unstructured.Unstructured
@@ -132,10 +150,22 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGBarmanPluginAndSyncStandby(
 	}
 
 	// (2) Discover plugin-barman-cloud Deployments (from memoized AllDeployments).
-	pluginDeps := p.findBarmanPluginDeployments(ctx)
+	pluginDeps, depErr := p.findBarmanPluginDeployments(ctx)
+	if depErr != nil {
+		carryWhy := "deployment list error"
+		if apierrors.IsForbidden(depErr) {
+			log.V(1).Info("cnpg barman deployments list skipped (403) — carrying runtime gauges", "error", depErr)
+			carryWhy = "deployment list forbidden (403)"
+		} else {
+			log.Info("WARN: cnpg barman deployments list failed — carrying runtime gauges", "error", depErr)
+		}
+		barmanRep.CarryLedgerTo(&p.emittedCNPGBarman, carryWhy, &sc.Report, func(k string, lv []string) bool {
+			return !emittedKeys[k] && isCNPGBarmanRuntimeReason(k, lv)
+		})
+	}
 
 	// Presence gate: if no CNPG cluster uses the Barman Cloud plugin and no
-	// plugin-barman-cloud Deployment exists, stay completely dormant.
+	// plugin-barman-cloud Deployment was discovered, stay dormant.
 	if len(pluginUsers) == 0 && len(pluginDeps) == 0 {
 		return
 	}
@@ -172,14 +202,19 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGBarmanPluginAndSyncStandby(
 	// (3) ObjectStore resolution + S3/R2 credential Secret & key existence
 	// check (presence-gated & 403-graceful; never inspects Secret values).
 	if len(pluginUsers) > 0 {
-		p.auditCNPGBarmanObjectStores(ctx, sc, &barmanRep, pluginUsers, pluginUserRefs, lookupSecret, emit)
+		p.auditCNPGBarmanObjectStores(ctx, sc, &barmanRep, pluginUsers, pluginUserRefs, lookupSecret, emit, carryReasons)
 	}
 
 	// (4) plugin-barman-cloud Deployment & EndpointSlice readiness + mTLS cert expiry.
-	p.auditCNPGBarmanPluginRuntime(ctx, sc, pluginUsers, pluginDeps, lookupSecret, emit)
+	// Skip when Deployment discovery failed so we never emit plugin_deployment_missing
+	// or clear prior runtime findings without a successful census.
+	if depErr == nil {
+		p.auditCNPGBarmanPluginRuntime(ctx, sc, pluginUsers, pluginDeps, lookupSecret, emit, carryReasons)
+	}
 }
 
 type cnpgBarmanEmitFn func(ns, cluster, reason, eventReason, severity, detail, hint string, ref corev1.ObjectReference)
+type cnpgBarmanCarryFn func(ns, cluster, why string, reasons ...string)
 
 func (p *postgresWALArchiveGuardCheck) checkCNPGSyncStandbyQuorum(
 	cr *unstructured.Unstructured,
@@ -201,6 +236,15 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGSyncStandbyQuorum(
 	}
 	reqStandbys := number
 
+	// External synchronous standbys (standbyNamesPre/Post) cannot be validated
+	// from local readyInstances alone — skip count-based stall inference.
+	if pre, _ := k8smeta.NestedStringSlice(syncMap, "standbyNamesPre"); hasNonEmptyString(pre) {
+		return
+	}
+	if post, _ := k8smeta.NestedStringSlice(syncMap, "standbyNamesPost"); hasNonEmptyString(post) {
+		return
+	}
+
 	ready, rok := k8smeta.NestedNumber(cr.Object, "status", "readyInstances")
 	if !rok {
 		instances, iok := k8smeta.NestedNumber(cr.Object, "status", "instances")
@@ -209,20 +253,55 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGSyncStandbyQuorum(
 		}
 		ready = 0
 	}
-	// Primary accounts for 1 ready instance; remaining ready standbys must be >= number
-	// to satisfy synchronous commit quorum without freezing writes.
-	if ready-1 < reqStandbys {
+	// Primary accounts for 1 ready instance; CNPG also caps in-cluster standby
+	// candidates at maxStandbyNamesFromCluster when set (>= 0).
+	eligible := max(ready-1, 0)
+	maxFromCluster, hasMax := k8smeta.NestedNumber(syncMap, "maxStandbyNamesFromCluster")
+	if hasMax && maxFromCluster >= 0 {
+		eligible = min(eligible, maxFromCluster)
+	}
+	if eligible < reqStandbys {
 		ns, name := cr.GetNamespace(), cr.GetName()
+		capNote := ""
+		if hasMax && maxFromCluster >= 0 {
+			capNote = fmt.Sprintf(", maxStandbyNamesFromCluster=%d", maxFromCluster)
+		}
 		detail := fmt.Sprintf(
-			"%s/%s cnpg synchronous standby quorum stall risk (readyInstances=%d, requiredStandbys=%d, dataDurability=%q; writes may freeze)",
-			ns, name, ready, reqStandbys, durability)
+			"%s/%s cnpg synchronous standby quorum stall risk (readyInstances=%d, eligibleStandbys=%d, requiredStandbys=%d%s, dataDurability=%q; writes may freeze)",
+			ns, name, ready, eligible, reqStandbys, capNote, durability)
 		emit(ns, name,
 			cnpgBarmanReasonSyncStandbyQuorumStall,
 			"CNPGSyncStandbyQuorumStall",
 			"critical",
 			detail,
-			"Restore standby readiness or temporarily switch spec.postgresql.synchronous.dataDurability from required to preferred if writes are frozen.",
+			"Restore standby readiness, raise maxStandbyNamesFromCluster if capped below number, or temporarily switch spec.postgresql.synchronous.dataDurability from required to preferred if writes are frozen.",
 			cnpgClusterObjRef(cr))
+	}
+}
+
+func hasNonEmptyString(vals []string) bool {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func isCNPGBarmanRuntimeReason(_ string, lv []string) bool {
+	if len(lv) < 3 {
+		return false
+	}
+	switch lv[2] {
+	case cnpgBarmanReasonPluginDeploymentMissing,
+		cnpgBarmanReasonPluginNotReady,
+		cnpgBarmanReasonPluginEndpointsNotReady,
+		cnpgBarmanReasonTLSCertExpired,
+		cnpgBarmanReasonTLSCertExpiring,
+		cnpgBarmanReasonTLSCertInvalid:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -248,6 +327,7 @@ func (p *postgresWALArchiveGuardCheck) auditCNPGBarmanObjectStores(
 	pluginUserRefs map[string]string,
 	lookupSecret func(ns, name string) cnpgSecretLookup,
 	emit cnpgBarmanEmitFn,
+	carryReasons cnpgBarmanCarryFn,
 ) {
 	stores, err := p.SafeAllUnstructured(ctx, k8smeta.GVRBarmanObjectStore)
 	objectStoreSkip := false
@@ -304,10 +384,17 @@ func (p *postgresWALArchiveGuardCheck) auditCNPGBarmanObjectStores(
 		}
 
 		// Verify referenced credential Secret names & key names exist (never inspect values).
+		secretReadWhy := ""
 		for _, sref := range extractBarmanObjectStoreSecretRefs(store.Object) {
 			res := lookupSecret(ns, sref.name)
 			switch {
-			case res.forbidden || res.failed:
+			case res.forbidden:
+				if secretReadWhy == "" {
+					secretReadWhy = "secret get forbidden (403)"
+				}
+				continue
+			case res.failed:
+				secretReadWhy = "secret get error"
 				continue
 			case res.notFound:
 				emit(ns, name,
@@ -331,6 +418,9 @@ func (p *postgresWALArchiveGuardCheck) auditCNPGBarmanObjectStores(
 				}
 			}
 		}
+		if secretReadWhy != "" {
+			carryReasons(ns, name, secretReadWhy, cnpgBarmanReasonSecretMissing, cnpgBarmanReasonSecretKeyMissing)
+		}
 	}
 }
 
@@ -341,6 +431,7 @@ func (p *postgresWALArchiveGuardCheck) auditCNPGBarmanPluginRuntime(
 	pluginDeps []appsv1.Deployment,
 	lookupSecret func(ns, name string) cnpgSecretLookup,
 	emit cnpgBarmanEmitFn,
+	carryReasons cnpgBarmanCarryFn,
 ) {
 	if len(pluginDeps) == 0 {
 		for _, cr := range pluginUsers {
@@ -391,26 +482,41 @@ func (p *postgresWALArchiveGuardCheck) auditCNPGBarmanPluginRuntime(
 				depRef)
 		}
 
-		if desired > 0 && sliceErr == nil && barmanPluginEndpointsUnready(dep.Namespace, servicesList, slicesList, svcErr == nil) {
-			emit(dep.Namespace, dep.Name,
-				cnpgBarmanReasonPluginEndpointsNotReady,
-				"CNPGBarmanPluginEndpointsNotReady",
-				"critical",
-				fmt.Sprintf("%s/%s plugin-barman-cloud Service has 0 Ready EndpointSlice addresses",
-					dep.Namespace, dep.Name),
-				"Verify plugin-barman-cloud pod readiness probes and Service selector matching.",
-				depRef)
+		if desired > 0 {
+			switch {
+			case sliceErr != nil:
+				why := "endpointslices list error"
+				if apierrors.IsForbidden(sliceErr) {
+					why = "endpointslices list forbidden (403)"
+				}
+				carryReasons(dep.Namespace, dep.Name, why, cnpgBarmanReasonPluginEndpointsNotReady)
+			case barmanPluginEndpointsUnready(dep.Namespace, servicesList, slicesList, svcErr == nil):
+				emit(dep.Namespace, dep.Name,
+					cnpgBarmanReasonPluginEndpointsNotReady,
+					"CNPGBarmanPluginEndpointsNotReady",
+					"critical",
+					fmt.Sprintf("%s/%s plugin-barman-cloud Service has 0 Ready EndpointSlice addresses",
+						dep.Namespace, dep.Name),
+					"Verify plugin-barman-cloud pod readiness probes and Service selector matching.",
+					depRef)
+			case svcErr != nil:
+				why := "services list error"
+				if apierrors.IsForbidden(svcErr) {
+					why = "services list forbidden (403)"
+				}
+				carryReasons(dep.Namespace, dep.Name, why, cnpgBarmanReasonPluginEndpointsNotReady)
+			}
 		}
 
 		for _, secName := range cnpgBarmanPluginTLSSecrets {
-			p.auditBarmanTLSSecret(dep.Namespace, secName, sc.Now, checkedTLSSecrets, lookupSecret, emit)
+			p.auditBarmanTLSSecret(dep.Namespace, secName, sc.Now, checkedTLSSecrets, lookupSecret, emit, carryReasons)
 		}
 	}
 
 	// Also inspect barman-cloud-client-tls in each plugin-using cluster's namespace
 	// if it lives alongside the CNPG cluster rather than only in pluginNS.
 	for _, cr := range pluginUsers {
-		p.auditBarmanTLSSecret(cr.GetNamespace(), "barman-cloud-client-tls", sc.Now, checkedTLSSecrets, lookupSecret, emit)
+		p.auditBarmanTLSSecret(cr.GetNamespace(), "barman-cloud-client-tls", sc.Now, checkedTLSSecrets, lookupSecret, emit, carryReasons)
 	}
 }
 
@@ -420,6 +526,7 @@ func (p *postgresWALArchiveGuardCheck) auditBarmanTLSSecret(
 	checked map[string]bool,
 	lookupSecret func(ns, name string) cnpgSecretLookup,
 	emit cnpgBarmanEmitFn,
+	carryReasons cnpgBarmanCarryFn,
 ) {
 	k := ns + "/" + secretName
 	if checked[k] {
@@ -428,7 +535,18 @@ func (p *postgresWALArchiveGuardCheck) auditBarmanTLSSecret(
 	checked[k] = true
 
 	res := lookupSecret(ns, secretName)
-	if res.notFound || res.forbidden || res.failed || res.secret == nil {
+	if res.forbidden || res.failed {
+		why := "tls secret get error"
+		if res.forbidden {
+			why = "tls secret get forbidden (403)"
+		}
+		carryReasons(ns, secretName, why,
+			cnpgBarmanReasonTLSCertExpired,
+			cnpgBarmanReasonTLSCertExpiring,
+			cnpgBarmanReasonTLSCertInvalid)
+		return
+	}
+	if res.notFound || res.secret == nil {
 		return
 	}
 	crtBytes := res.secret.Data["tls.crt"]
@@ -477,10 +595,10 @@ func (p *postgresWALArchiveGuardCheck) auditBarmanTLSSecret(
 	}
 }
 
-func (p *postgresWALArchiveGuardCheck) findBarmanPluginDeployments(ctx context.Context) []appsv1.Deployment {
+func (p *postgresWALArchiveGuardCheck) findBarmanPluginDeployments(ctx context.Context) ([]appsv1.Deployment, error) {
 	deps, err := p.AllDeployments(ctx)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var out []appsv1.Deployment
 	for i := range deps {
@@ -498,7 +616,7 @@ func (p *postgresWALArchiveGuardCheck) findBarmanPluginDeployments(ctx context.C
 		}
 		return strings.Compare(a.Name, b.Name)
 	})
-	return out
+	return out, nil
 }
 
 func isBarmanPluginDeployment(d *appsv1.Deployment) bool {

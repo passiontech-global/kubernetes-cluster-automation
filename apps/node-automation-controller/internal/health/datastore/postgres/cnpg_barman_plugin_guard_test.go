@@ -514,3 +514,302 @@ func TestCNPGBarmanPluginGuardDurabilityScaledZeroAndTransientCarry(t *testing.T
 		}
 	})
 }
+
+func TestCNPGBarmanPluginGuardExternalStandbysAndCandidateCap(t *testing.T) {
+	metrics.CNPGBarmanPluginIssue.Reset()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	dyn := testutil.NewDynamicClient(
+		// External standby in standbyNamesPre with maxStandbyNamesFromCluster=0 and 1 ready local primary.
+		makeCNPGClusterWithBarman("db", "pg-ext-pre", "", 1, 1, map[string]any{
+			"method":                     "any",
+			"number":                     int64(1),
+			"dataDurability":             "required",
+			"maxStandbyNamesFromCluster": int64(0),
+			"standbyNamesPre":            []any{"ext-standby-a"},
+		}),
+		// External standby in standbyNamesPost.
+		makeCNPGClusterWithBarman("db", "pg-ext-post", "", 1, 1, map[string]any{
+			"method":                     "any",
+			"number":                     int64(1),
+			"dataDurability":             "required",
+			"maxStandbyNamesFromCluster": int64(0),
+			"standbyNamesPost":           []any{"ext-standby-b"},
+		}),
+		// Local-only with candidate cap below number (3 ready -> 2 standbys, capped at 1 < 2).
+		makeCNPGClusterWithBarman("db", "pg-capped-bad", "", 3, 3, map[string]any{
+			"method":                     "any",
+			"number":                     int64(2),
+			"dataDurability":             "required",
+			"maxStandbyNamesFromCluster": int64(1),
+		}),
+		// Local-only with candidate cap meeting number (3 ready -> 2 standbys, capped at 2 >= 2).
+		makeCNPGClusterWithBarman("db", "pg-capped-ok", "", 3, 3, map[string]any{
+			"method":                     "any",
+			"number":                     int64(2),
+			"dataDurability":             "required",
+			"maxStandbyNamesFromCluster": int64(2),
+		}),
+	)
+	d := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	d.Now = func() time.Time { return now }
+	chk := NewPostgresWALArchiveGuardCheck(d)
+
+	res := chk.Run(t.Context())
+	if res.Pass {
+		t.Fatal("expected FAIL for pg-capped-bad where maxStandbyNamesFromCluster=1 < number=2")
+	}
+	for _, healthy := range []string{"pg-ext-pre", "pg-ext-post", "pg-capped-ok"} {
+		if _, ok := barmanIssueGaugeVal(t, "db", healthy, cnpgBarmanReasonSyncStandbyQuorumStall); ok {
+			t.Errorf("%s must not emit sync_standby_quorum_stall", healthy)
+		}
+	}
+	if v, ok := barmanIssueGaugeVal(t, "db", "pg-capped-bad", cnpgBarmanReasonSyncStandbyQuorumStall); !ok || v != 1 {
+		t.Fatalf("pg-capped-bad gauge=(%v,%v), want (1,true)", v, ok)
+	}
+	if !strings.Contains(res.Why, "maxStandbyNamesFromCluster=1") {
+		t.Fatalf("expected detail to mention maxStandbyNamesFromCluster=1, got %s", res.Why)
+	}
+}
+
+func TestCNPGBarmanPluginGuardDependentReadFailureCarries(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	validCert := testSelfSignedCertPEM(t, now.Add(-24*time.Hour), now.Add(60*24*time.Hour))
+	expiringCert := testSelfSignedCertPEM(t, now.Add(-30*24*time.Hour), now.Add(5*24*time.Hour))
+	credBad := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "r2-creds", Namespace: "db"},
+		Data:       map[string][]byte{"ACCESS_KEY_ID": []byte("a")},
+	}
+	credOK := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "r2-creds", Namespace: "db"},
+		Data:       map[string][]byte{"ACCESS_KEY_ID": []byte("a"), "SECRET_ACCESS_KEY": []byte("b")},
+	}
+	tlsExpiring := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "barman-cloud-server-tls", Namespace: "cnpg-system"},
+		Data:       map[string][]byte{"tls.crt": expiringCert},
+	}
+	tlsOK := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "barman-cloud-server-tls", Namespace: "cnpg-system"},
+		Data:       map[string][]byte{"tls.crt": validCert},
+	}
+	clientTLSOK := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "barman-cloud-client-tls", Namespace: "cnpg-system"},
+		Data:       map[string][]byte{"tls.crt": validCert},
+	}
+
+	t.Run("credential secret read error carries missing key until recovery", func(t *testing.T) {
+		metrics.CNPGBarmanPluginIssue.Reset()
+		cs := fake.NewSimpleClientset(
+			makeBarmanPluginDep("cnpg-system", "plugin-barman-cloud", 1, 1),
+			makeBarmanEndpointSlice("cnpg-system", "barman-cloud", true),
+			credBad, tlsOK, clientTLSOK,
+		)
+		dyn := testutil.NewDynamicClient(
+			makeCNPGClusterWithBarman("db", "pg-sec", "r2-store", 2, 2, nil),
+			makeBarmanObjectStore("db", "r2-store", "r2-creds", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"),
+		)
+		d := probetest.NewDeps(cs, dyn)
+		d.Now = func() time.Time { return now }
+		chk := NewPostgresWALArchiveGuardCheck(d)
+
+		if res := chk.Run(t.Context()); res.Pass {
+			t.Fatal("sweep 1 must fail on missing secret key")
+		}
+		// Sweep 2: 500 on credential secret GET -> carry.
+		csErr := fake.NewSimpleClientset(
+			makeBarmanPluginDep("cnpg-system", "plugin-barman-cloud", 1, 1),
+			makeBarmanEndpointSlice("cnpg-system", "barman-cloud", true),
+			tlsOK, clientTLSOK,
+		)
+		csErr.PrependReactor("get", "secrets", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if a.(ktesting.GetAction).GetName() == "r2-creds" {
+				return true, nil, apierrors.NewInternalError(apierrors.NewServiceUnavailable("boom"))
+			}
+			return false, nil, nil
+		})
+		d.CS = csErr
+		if res := chk.Run(t.Context()); res.Pass {
+			t.Fatalf("sweep 2 must carry missing-key finding on 500, got %+v", res)
+		}
+		if v, ok := barmanIssueGaugeVal(t, "db", "pg-sec", cnpgBarmanReasonSecretKeyMissing); !ok || v != 1 {
+			t.Fatalf("carried secret key gauge=(%v,%v), want (1,true)", v, ok)
+		}
+		// Sweep 3: recovered secret clears finding.
+		d.CS = fake.NewSimpleClientset(
+			makeBarmanPluginDep("cnpg-system", "plugin-barman-cloud", 1, 1),
+			makeBarmanEndpointSlice("cnpg-system", "barman-cloud", true),
+			credOK, tlsOK, clientTLSOK,
+		)
+		if res := chk.Run(t.Context()); !res.Pass {
+			t.Fatalf("sweep 3 must pass after recovery, got %+v", res)
+		}
+		if _, ok := barmanIssueGaugeVal(t, "db", "pg-sec", cnpgBarmanReasonSecretKeyMissing); ok {
+			t.Fatal("stale secret key gauge was not cleared after recovery")
+		}
+	})
+
+	t.Run("endpointslice and service list failures carry plugin_endpoints_not_ready until recovery", func(t *testing.T) {
+		metrics.CNPGBarmanPluginIssue.Reset()
+		cs := fake.NewSimpleClientset(
+			makeBarmanPluginDep("cnpg-system", "plugin-barman-cloud", 1, 1),
+			makeBarmanEndpointSlice("cnpg-system", "barman-cloud", false),
+			credOK, tlsOK, clientTLSOK,
+		)
+		dyn := testutil.NewDynamicClient(
+			makeCNPGClusterWithBarman("db", "pg-ep", "r2-store", 2, 2, nil),
+			makeBarmanObjectStore("db", "r2-store", "r2-creds", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"),
+		)
+		d := probetest.NewDeps(cs, dyn)
+		d.Now = func() time.Time { return now }
+		chk := NewPostgresWALArchiveGuardCheck(d)
+
+		if res := chk.Run(t.Context()); res.Pass {
+			t.Fatal("sweep 1 must fail on unready EndpointSlice")
+		}
+		// Sweep 2: EndpointSlice LIST 500 -> carry.
+		csSliceErr := fake.NewSimpleClientset(
+			makeBarmanPluginDep("cnpg-system", "plugin-barman-cloud", 1, 1),
+			credOK, tlsOK, clientTLSOK,
+		)
+		csSliceErr.PrependReactor("list", "endpointslices", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "endpointslices"}, "", nil)
+		})
+		d.CS = csSliceErr
+		if res := chk.Run(t.Context()); res.Pass {
+			t.Fatalf("sweep 2 must carry endpoints finding on EndpointSlice 403, got %+v", res)
+		}
+		if v, ok := barmanIssueGaugeVal(t, "cnpg-system", "plugin-barman-cloud", cnpgBarmanReasonPluginEndpointsNotReady); !ok || v != 1 {
+			t.Fatalf("carried endpoints gauge=(%v,%v), want (1,true)", v, ok)
+		}
+		// Sweep 3: Service LIST 500 while EndpointSlice list has no unready slice -> carry.
+		csSvcErr := fake.NewSimpleClientset(
+			makeBarmanPluginDep("cnpg-system", "plugin-barman-cloud", 1, 1),
+			credOK, tlsOK, clientTLSOK,
+		)
+		csSvcErr.PrependReactor("list", "services", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewInternalError(apierrors.NewServiceUnavailable("svc err"))
+		})
+		d.CS = csSvcErr
+		if res := chk.Run(t.Context()); res.Pass {
+			t.Fatalf("sweep 3 must carry endpoints finding on Service LIST error, got %+v", res)
+		}
+		// Sweep 4: both reads succeed and EndpointSlice is ready -> pass & prune.
+		d.CS = fake.NewSimpleClientset(
+			makeBarmanPluginDep("cnpg-system", "plugin-barman-cloud", 1, 1),
+			makeBarmanEndpointSlice("cnpg-system", "barman-cloud", true),
+			credOK, tlsOK, clientTLSOK,
+		)
+		if res := chk.Run(t.Context()); !res.Pass {
+			t.Fatalf("sweep 4 must pass after recovery, got %+v", res)
+		}
+		if _, ok := barmanIssueGaugeVal(t, "cnpg-system", "plugin-barman-cloud", cnpgBarmanReasonPluginEndpointsNotReady); ok {
+			t.Fatal("stale endpoints gauge was not cleared after recovery")
+		}
+	})
+
+	t.Run("tls secret read error carries expiring finding until recovery", func(t *testing.T) {
+		metrics.CNPGBarmanPluginIssue.Reset()
+		cs := fake.NewSimpleClientset(
+			makeBarmanPluginDep("cnpg-system", "plugin-barman-cloud", 1, 1),
+			makeBarmanEndpointSlice("cnpg-system", "barman-cloud", true),
+			credOK, tlsExpiring, clientTLSOK,
+		)
+		dyn := testutil.NewDynamicClient(
+			makeCNPGClusterWithBarman("db", "pg-tls", "r2-store", 2, 2, nil),
+			makeBarmanObjectStore("db", "r2-store", "r2-creds", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"),
+		)
+		d := probetest.NewDeps(cs, dyn)
+		d.Now = func() time.Time { return now }
+		chk := NewPostgresWALArchiveGuardCheck(d)
+
+		if res := chk.Run(t.Context()); res.Pass {
+			t.Fatal("sweep 1 must fail on expiring TLS cert")
+		}
+		csTLSErr := fake.NewSimpleClientset(
+			makeBarmanPluginDep("cnpg-system", "plugin-barman-cloud", 1, 1),
+			makeBarmanEndpointSlice("cnpg-system", "barman-cloud", true),
+			credOK, clientTLSOK,
+		)
+		csTLSErr.PrependReactor("get", "secrets", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if a.(ktesting.GetAction).GetName() == "barman-cloud-server-tls" {
+				return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "barman-cloud-server-tls", nil)
+			}
+			return false, nil, nil
+		})
+		d.CS = csTLSErr
+		if res := chk.Run(t.Context()); res.Pass {
+			t.Fatalf("sweep 2 must carry TLS finding on 403, got %+v", res)
+		}
+		if v, ok := barmanIssueGaugeVal(t, "cnpg-system", "barman-cloud-server-tls", cnpgBarmanReasonTLSCertExpiring); !ok || v != 1 {
+			t.Fatalf("carried TLS gauge=(%v,%v), want (1,true)", v, ok)
+		}
+		d.CS = fake.NewSimpleClientset(
+			makeBarmanPluginDep("cnpg-system", "plugin-barman-cloud", 1, 1),
+			makeBarmanEndpointSlice("cnpg-system", "barman-cloud", true),
+			credOK, tlsOK, clientTLSOK,
+		)
+		if res := chk.Run(t.Context()); !res.Pass {
+			t.Fatalf("sweep 3 must pass after TLS renewal, got %+v", res)
+		}
+		if _, ok := barmanIssueGaugeVal(t, "cnpg-system", "barman-cloud-server-tls", cnpgBarmanReasonTLSCertExpiring); ok {
+			t.Fatal("stale TLS gauge was not cleared after renewal")
+		}
+	})
+}
+
+func TestCNPGBarmanPluginGuardDeploymentListFailureDoesNotEmitMissing(t *testing.T) {
+	metrics.CNPGBarmanPluginIssue.Reset()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	cl := makeCNPGClusterWithBarman("db", "pg-dep", "r2-store", 2, 2, nil)
+	store := makeBarmanObjectStore("db", "r2-store", "r2-creds", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY")
+	cred := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "r2-creds", Namespace: "db"},
+		Data:       map[string][]byte{"ACCESS_KEY_ID": []byte("a"), "SECRET_ACCESS_KEY": []byte("b")},
+	}
+
+	// Deployment LIST 403 on first sweep: must NOT emit plugin_deployment_missing.
+	csErr := fake.NewSimpleClientset(cred)
+	csErr.PrependReactor("list", "deployments", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "deployments"}, "", nil)
+	})
+	d := probetest.NewDeps(csErr, testutil.NewDynamicClient(cl, store))
+	d.Now = func() time.Time { return now }
+	chk := NewPostgresWALArchiveGuardCheck(d)
+	if res := chk.Run(t.Context()); !res.Pass {
+		t.Fatalf("Deployment LIST 403 must not emit plugin_deployment_missing, got %+v", res)
+	}
+	if _, ok := barmanIssueGaugeVal(t, "db", "pg-dep", cnpgBarmanReasonPluginDeploymentMissing); ok {
+		t.Fatal("plugin_deployment_missing emitted on Deployment LIST error")
+	}
+
+	// Emit plugin_deployment_not_ready, then fail Deployment LIST -> carry without missing.
+	d.CS = fake.NewSimpleClientset(makeBarmanPluginDep("cnpg-system", "plugin-barman-cloud", 1, 0), cred)
+	if res := chk.Run(t.Context()); res.Pass {
+		t.Fatal("expected FAIL for unready plugin deployment")
+	}
+	csErr2 := fake.NewSimpleClientset(cred)
+	csErr2.PrependReactor("list", "deployments", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewInternalError(apierrors.NewServiceUnavailable("apiserver error"))
+	})
+	d.CS = csErr2
+	if res := chk.Run(t.Context()); res.Pass {
+		t.Fatalf("Deployment LIST 500 must carry prior plugin_deployment_not_ready, got %+v", res)
+	}
+	if v, ok := barmanIssueGaugeVal(t, "cnpg-system", "plugin-barman-cloud", cnpgBarmanReasonPluginNotReady); !ok || v != 1 {
+		t.Fatalf("carried plugin_deployment_not_ready=(%v,%v), want (1,true)", v, ok)
+	}
+	if _, ok := barmanIssueGaugeVal(t, "db", "pg-dep", cnpgBarmanReasonPluginDeploymentMissing); ok {
+		t.Fatal("plugin_deployment_missing emitted on Deployment LIST 500")
+	}
+
+	// Successful empty Deployment LIST DOES emit plugin_deployment_missing.
+	d.CS = fake.NewSimpleClientset(cred)
+	resEmpty := chk.Run(t.Context())
+	if resEmpty.Pass {
+		t.Fatalf("successful empty Deployment LIST must fail with plugin_deployment_missing, got %+v", resEmpty)
+	}
+	if v, ok := barmanIssueGaugeVal(t, "db", "pg-dep", cnpgBarmanReasonPluginDeploymentMissing); !ok || v != 1 {
+		t.Fatalf("plugin_deployment_missing=(%v,%v), want (1,true)", v, ok)
+	}
+}

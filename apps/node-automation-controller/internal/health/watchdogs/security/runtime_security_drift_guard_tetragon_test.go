@@ -2,6 +2,7 @@ package security
 
 import (
 	json "encoding/json/v2"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,9 +14,12 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
@@ -93,7 +97,7 @@ func TestRuntimeSecurityDriftGuardTetragonDSOOMAndPromQL(t *testing.T) {
 			switch {
 			case strings.Contains(q, "tetragon_tracingpolicy_loaded"):
 				result = []map[string]any{{"metric": map[string]string{"node": "worker-1", "policy": "block-exec"}, "value": []any{1700000000, "1"}}}
-			case strings.Contains(q, "tetragon_ringbuf_perf_event_lost_total"):
+			case strings.Contains(q, "tetragon_observer_ringbuf_events_lost_total"):
 				result = []map[string]any{{"metric": map[string]string{"node": "worker-2"}, "value": []any{1700000000, "42"}}}
 			case strings.Contains(q, "tetragon_handler_errors_total"):
 				result = []map[string]any{{"metric": map[string]string{"node": "worker-2"}, "value": []any{1700000000, "7"}}}
@@ -224,10 +228,13 @@ func TestRuntimeSecurityDriftGuardTetragonDSOOMAndPromQL(t *testing.T) {
 		t.Fatal("expected Escalate webhook calls for eBPF security degradation")
 	}
 
-	// Sweep 2: Prom fails with 503 -> Prom gauges must be carried forward, not pruned.
+	// Sweep 2: Prom fails with 503 -> Prom gauges must be carried forward and report FAIL.
 	promHealthy.Store(false)
 	probetest.FreezeNow(p, now.Add(5*time.Minute))
-	_ = probetest.Drive(t, t.Context(), p, chk)
+	res2 := probetest.Drive(t, t.Context(), p, chk)
+	if res2.Pass {
+		t.Fatalf("expected FAIL when Prom outage carries active findings, got %+v", res2)
+	}
 	if got := testutil.ToFloat64(metrics.EBPFSecurityDegraded.WithLabelValues(ebpfEngineTetragon, "worker-1", ebpfReasonPolicyLoadError)); got != 1 {
 		t.Fatalf("expected policy_load_error gauge carried during Prom outage, got %v", got)
 	}
@@ -317,4 +324,157 @@ func TestRuntimeSecurityDriftGuardTetragonOOMRecencyWindow(t *testing.T) {
 	if got := testutil.ToFloat64(metrics.EBPFSecurityDegraded.WithLabelValues(ebpfEngineTetragon, "worker-recent", ebpfReasonPodOOMKilled)); got != 1 {
 		t.Fatalf("5m-old OOMKilled termination MUST trigger pod_oom_killed, got %v", got)
 	}
+}
+
+func TestRuntimeSecurityDriftGuardTetragonCarryPropagatesToParentReport(t *testing.T) {
+	t.Run("prom-only finding stays FAIL on per-query failure and full outage, clears on empty success", func(t *testing.T) {
+		metrics.EBPFSecurityDegraded.Reset()
+		t.Cleanup(metrics.EBPFSecurityDegraded.Reset)
+
+		var mode atomic.Int32 // 0=finding, 1=single-query-err, 2=all-503, 3=empty
+		promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.FormValue("query")
+			switch mode.Load() {
+			case 1:
+				if strings.Contains(q, "tetragon_observer_ringbuf_events_lost_total") {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+			case 2:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			var result []map[string]any
+			if mode.Load() == 0 && strings.Contains(q, "tetragon_observer_ringbuf_events_lost_total") {
+				result = []map[string]any{{"metric": map[string]string{"node": "worker-2"}, "value": []any{1700000000, "9"}}}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			body, _ := json.Marshal(map[string]any{
+				"status": "success",
+				"data":   map[string]any{"resultType": "vector", "result": result},
+			})
+			_, _ = w.Write(body)
+		}))
+		defer promSrv.Close()
+
+		healthyPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "tetragon-ok", UID: types.UID("pod-tet-ok")},
+			Spec:       corev1.PodSpec{NodeName: "worker-2", Containers: []corev1.Container{{Name: "tetragon"}}},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		cs := fake.NewSimpleClientset(healthyPod)
+		p := probetest.NewDeps(cs, secTestDyn())
+		p.Cfg.HTTPContent.URL = promSrv.URL
+		p.Cfg.HTTPContent.URLExplicit = true
+		p.HTTPClient = promSrv.Client()
+		now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+		probetest.FreezeNow(p, now)
+
+		chk := NewRuntimeSecurityDriftGuard(p)
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+			t.Fatalf("sweep 1 expected FAIL for ringbuf_drops, got %+v", res)
+		}
+		if got := testutil.ToFloat64(metrics.EBPFSecurityDegraded.WithLabelValues(ebpfEngineTetragon, "worker-2", ebpfReasonRingbufDrops)); got != 1 {
+			t.Fatalf("sweep 1 ringbuf_drops = %v, want 1", got)
+		}
+
+		// Per-query failure -> carried into sc.Report so Finish() returns FAIL.
+		mode.Store(1)
+		probetest.FreezeNow(p, now.Add(5*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+			t.Fatalf("sweep 2 expected FAIL when ringbuf_drops query fails, got %+v", res)
+		}
+		if got := testutil.ToFloat64(metrics.EBPFSecurityDegraded.WithLabelValues(ebpfEngineTetragon, "worker-2", ebpfReasonRingbufDrops)); got != 1 {
+			t.Fatalf("sweep 2 ringbuf_drops = %v, want 1", got)
+		}
+
+		// Full Prom outage -> carried into sc.Report so Finish() returns FAIL.
+		mode.Store(2)
+		probetest.FreezeNow(p, now.Add(10*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+			t.Fatalf("sweep 3 expected FAIL during full Prom outage, got %+v", res)
+		}
+		if got := testutil.ToFloat64(metrics.EBPFSecurityDegraded.WithLabelValues(ebpfEngineTetragon, "worker-2", ebpfReasonRingbufDrops)); got != 1 {
+			t.Fatalf("sweep 3 ringbuf_drops = %v, want 1", got)
+		}
+
+		// Successful empty result clears recovered finding.
+		mode.Store(3)
+		probetest.FreezeNow(p, now.Add(15*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass || res.Infra != nil {
+			t.Fatalf("sweep 4 expected PASS after empty success, got %+v", res)
+		}
+		if got := testutil.ToFloat64(metrics.EBPFSecurityDegraded.WithLabelValues(ebpfEngineTetragon, "worker-2", ebpfReasonRingbufDrops)); got != 0 {
+			t.Fatalf("sweep 4 ringbuf_drops = %v, want 0", got)
+		}
+	})
+
+	t.Run("daemonset finding stays FAIL on 403 and list error, clears on recovery", func(t *testing.T) {
+		metrics.EBPFSecurityDegraded.Reset()
+		t.Cleanup(metrics.EBPFSecurityDegraded.Reset)
+
+		tetDS := &appsv1.DaemonSet{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "tetragon", UID: types.UID("ds-tet-carry")},
+			Status: appsv1.DaemonSetStatus{
+				DesiredNumberScheduled: 2,
+				NumberReady:            1,
+				NumberUnavailable:      1,
+			},
+		}
+		healthyPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "tetragon-ok", UID: types.UID("pod-tet-ds-carry")},
+			Spec:       corev1.PodSpec{NodeName: "worker-1", Containers: []corev1.Container{{Name: "tetragon"}}},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		cs := fake.NewSimpleClientset(tetDS, healthyPod)
+		var dsMode atomic.Int32 // 0=ok, 1=403, 2=err
+		cs.PrependReactor("list", "daemonsets", func(ktesting.Action) (bool, runtime.Object, error) {
+			switch dsMode.Load() {
+			case 1:
+				return true, nil, apierrors.NewForbidden(appsv1.Resource("daemonsets"), "", errors.New("forbidden"))
+			case 2:
+				return true, nil, errors.New("apiserver timeout")
+			}
+			return false, nil, nil
+		})
+
+		p := probetest.NewDeps(cs, secTestDyn())
+		now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+		probetest.FreezeNow(p, now)
+		chk := NewRuntimeSecurityDriftGuard(p)
+
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+			t.Fatalf("sweep 1 expected FAIL for unavailable DaemonSet, got %+v", res)
+		}
+
+		dsMode.Store(1)
+		probetest.FreezeNow(p, now.Add(5*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass || res.Infra != nil {
+			t.Fatalf("sweep 2 expected FAIL without Infra on DS 403 carry, got %+v", res)
+		}
+		if got := testutil.ToFloat64(metrics.EBPFSecurityDegraded.WithLabelValues(ebpfEngineTetragon, "cluster", ebpfReasonDaemonSetUnavailable)); got != 1 {
+			t.Fatalf("sweep 2 daemonset_unavailable = %v, want 1", got)
+		}
+
+		dsMode.Store(2)
+		probetest.FreezeNow(p, now.Add(10*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass || res.Infra == nil {
+			t.Fatalf("sweep 3 expected FAIL with Infra on DS list error carry, got %+v", res)
+		}
+		if got := testutil.ToFloat64(metrics.EBPFSecurityDegraded.WithLabelValues(ebpfEngineTetragon, "cluster", ebpfReasonDaemonSetUnavailable)); got != 1 {
+			t.Fatalf("sweep 3 daemonset_unavailable = %v, want 1", got)
+		}
+
+		dsMode.Store(0)
+		tetDS.Status.NumberReady = 2
+		tetDS.Status.NumberUnavailable = 0
+		_, _ = cs.AppsV1().DaemonSets("kube-system").Update(t.Context(), tetDS, metav1.UpdateOptions{})
+		probetest.FreezeNow(p, now.Add(15*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass || res.Infra != nil {
+			t.Fatalf("sweep 4 expected PASS after DS recovery, got %+v", res)
+		}
+		if got := testutil.ToFloat64(metrics.EBPFSecurityDegraded.WithLabelValues(ebpfEngineTetragon, "cluster", ebpfReasonDaemonSetUnavailable)); got != 0 {
+			t.Fatalf("sweep 4 daemonset_unavailable = %v, want 0", got)
+		}
+	})
 }

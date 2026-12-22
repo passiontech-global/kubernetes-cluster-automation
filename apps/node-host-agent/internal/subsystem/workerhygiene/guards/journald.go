@@ -65,10 +65,14 @@ type JournaldCheck struct {
 	// envs) falls back to a direct JournalFn read.
 	once func() string
 	ok   func() bool
-	// prevSuppressedLines tracks matching rate-limit suppression lines seen in
-	// the previous rolling window snapshot so overlapping 10m windows never
-	// double-count node_host_agent_journald_suppressed_messages_total.
-	prevSuppressedLines map[string]int
+	// prevSuppressedLines / prevFallbackSuppressedLines track matching
+	// rate-limit suppression lines seen in the previous rolling window
+	// snapshot per source (primary systemd-journald.service vs fallback
+	// k0sworker cycle snapshot) so overlapping 10m windows never double-count
+	// node_host_agent_journald_suppressed_messages_total and transient primary
+	// failures preserve primary dedup state without disabling fallback.
+	prevSuppressedLines         map[string]int
+	prevFallbackSuppressedLines map[string]int
 	// lastSuppressionPoll / lastSuppressionFromSystemd throttle reads of
 	// systemd-journald.service to a 5m cadence and track whether the primary
 	// systemd-journald.service source answered.
@@ -316,7 +320,7 @@ type parsedSuppressionLine struct {
 func (c *JournaldCheck) pollJournaldSuppressions(ctx context.Context, fallbackOut string, fallbackOK bool) {
 	if c.d.Cfg.Systemd == nil {
 		if fallbackOK {
-			c.observeJournaldSuppressions(fallbackOut)
+			c.observeFallbackSuppressions(fallbackOut)
 		}
 		return
 	}
@@ -327,7 +331,7 @@ func (c *JournaldCheck) pollJournaldSuppressions(ctx context.Context, fallbackOu
 	if !c.lastSuppressionPoll.IsZero() {
 		if age := now.Sub(c.lastSuppressionPoll); age >= 0 && age < journaldSuppressionInterval {
 			if !c.lastSuppressionFromSystemd && fallbackOK {
-				c.observeJournaldSuppressions(fallbackOut)
+				c.observeFallbackSuppressions(fallbackOut)
 			}
 			return
 		}
@@ -336,29 +340,39 @@ func (c *JournaldCheck) pollJournaldSuppressions(ctx context.Context, fallbackOu
 	out, err := c.d.Cfg.Systemd.Journal(ctx, journaldSuppressionUnit, journaldSuppressionWindow)
 	if err == nil && strings.TrimSpace(out) != "" {
 		c.lastSuppressionFromSystemd = true
-		c.observeJournaldSuppressions(out)
+		c.observePrimarySuppressions(out)
 		return
 	}
-	if err != nil && c.lastSuppressionFromSystemd {
-		// Preserve prevSuppressedLines across a transient journalctl failure so
-		// the next successful 5m poll does not double-count the rolling window.
-		return
-	}
+	// Preserve prevSuppressedLines across a transient primary journalctl
+	// failure so the next successful 5m primary poll does not double-count the
+	// rolling window, while still processing valid fallback evidence under
+	// separate source state.
 	c.lastSuppressionFromSystemd = false
-	if fallbackOK {
-		c.observeJournaldSuppressions(fallbackOut)
-	} else if err == nil {
+	if err == nil {
 		c.prevSuppressedLines = nil
 	}
+	if fallbackOK {
+		c.observeFallbackSuppressions(fallbackOut)
+	}
+}
+
+func (c *JournaldCheck) observePrimarySuppressions(out string) {
+	c.observeJournaldSuppressions(out, &c.prevSuppressedLines, c.prevFallbackSuppressedLines)
+}
+
+func (c *JournaldCheck) observeFallbackSuppressions(out string) {
+	c.observeJournaldSuppressions(out, &c.prevFallbackSuppressedLines, c.prevSuppressedLines)
 }
 
 // observeJournaldSuppressions scans journal output for systemd-journald
 // rate-limit drop lines, increments
 // node_host_agent_journald_suppressed_messages_total{unit} for newly seen
-// lines, and emits a structured suspect log for critical units.
-func (c *JournaldCheck) observeJournaldSuppressions(out string) {
+// lines (deduplicated against both the source's own prior window and the
+// sibling source's prior window), and emits a structured suspect log for
+// critical units.
+func (c *JournaldCheck) observeJournaldSuppressions(out string, prev *map[string]int, otherPrev map[string]int) {
 	if strings.TrimSpace(out) == "" {
-		c.prevSuppressedLines = nil
+		*prev = nil
 		return
 	}
 	var (
@@ -390,12 +404,13 @@ func (c *JournaldCheck) observeJournaldSuppressions(out string) {
 		curLines[key]++
 	}
 	if len(curLines) == 0 {
-		c.prevSuppressedLines = nil
+		*prev = nil
 		return
 	}
 	critAdded := map[string]int64{}
 	for _, key := range order {
-		delta := curLines[key] - c.prevSuppressedLines[key]
+		seen := max((*prev)[key], otherPrev[key])
+		delta := curLines[key] - seen
 		if delta <= 0 {
 			continue
 		}
@@ -408,7 +423,7 @@ func (c *JournaldCheck) observeJournaldSuppressions(out string) {
 			critAdded[p.unit] += added
 		}
 	}
-	c.prevSuppressedLines = curLines
+	*prev = curLines
 	for _, u := range criticalJournaldUnits {
 		if n := critAdded[u]; n > 0 {
 			c.d.State.AppendLog(fmt.Sprintf(

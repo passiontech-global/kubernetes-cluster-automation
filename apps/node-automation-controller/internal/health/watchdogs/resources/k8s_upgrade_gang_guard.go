@@ -153,9 +153,9 @@ func (c *k8sUpgradeGangGuardCheck) run(ctx context.Context, sc *probefw.SweepCon
 		apForbidden, apErr = c.scanAutopilotPlans(ctx, sc, &autopilotRep)
 		if apErr != nil {
 			sc.Report.InfraErr(apErr)
-			autopilotRep.CarryLedger(&c.autopilotEmitted, "autopilot plan scan error")
+			autopilotRep.CarryLedgerTo(&c.autopilotEmitted, "autopilot plan scan error", &sc.Report, nil)
 		} else if apForbidden {
-			autopilotRep.CarryLedger(&c.autopilotEmitted, "autopilot plan list forbidden (403)")
+			autopilotRep.CarryLedgerTo(&c.autopilotEmitted, "autopilot plan list forbidden (403)", &sc.Report, nil)
 		}
 	}
 	autopilotRep.Close(&c.autopilotEmitted, metrics.AutopilotPlanStuck.DeleteLabelValues)
