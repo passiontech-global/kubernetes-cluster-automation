@@ -27,7 +27,7 @@ func VirtualizorSpec() fencing.AgentSpec {
 			{Name: "api_url", LongOpt: "api-url", Required: true, ShortDesc: "Virtualizor panel base URL (e.g. https://panel.provider:4083)"},
 			{Name: "api_key", LongOpt: "api-key", Required: true, ShortDesc: "Virtualizor API key"},
 			{Name: "api_pass", LongOpt: "api-pass", Required: true, ShortDesc: "Virtualizor API password"},
-			{Name: "insecure", LongOpt: "insecure", Default: "true", ContentType: "boolean", ShortDesc: "Skip TLS verification for self-signed panel certs (deprecated default; prefer --ca-file)"},
+			{Name: "insecure", LongOpt: "insecure", Default: "false", ContentType: "boolean", ShortDesc: "Skip TLS verification for self-signed panel certs (prefer --ca-file)"},
 			{Name: "ca_file", LongOpt: "ca-file", ShortDesc: "Path to PEM CA bundle for verifying Virtualizor panel TLS certificates"},
 		},
 		Connect:         connectVirtualizor,
@@ -37,7 +37,7 @@ func VirtualizorSpec() fencing.AgentSpec {
 
 func validateVirtualizorOptions(opts map[string]string) error {
 	if raw := strings.TrimSpace(opts["insecure"]); raw != "" {
-		if _, err := fenceprobe.ParseInsecureFlag(raw); err != nil {
+		if _, err := fenceprobe.ParseInsecureFlagDefaultFalse(raw); err != nil {
 			return err
 		}
 	}

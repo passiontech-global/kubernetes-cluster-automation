@@ -96,6 +96,7 @@ func NewClientWithTimeout(provider string, params map[string]string, timeout tim
 			APIKey:   params["api-key"],
 			APIPass:  params["api-pass"],
 			Insecure: params["insecure"],
+			CAFile:   params["ca-file"],
 			Timeout:  timeout,
 		})
 		if err != nil {

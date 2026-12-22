@@ -278,6 +278,7 @@ func TestWave2M8RedactSensitiveTextNewFormats(t *testing.T) {
 func TestWave2M12AdditiveMetricsAndL13JSONError(t *testing.T) {
 	b := New(Config{
 		ClusterName:      "prod",
+		WebhookAuthToken: "test-token",
 		TelegramChatID:   "-1001",
 		TelegramBotToken: "tok",
 		HolmesURL:        "http://holmes.local/api/chat",
@@ -323,6 +324,7 @@ func TestWave2M12AdditiveMetricsAndL13JSONError(t *testing.T) {
 	// L13: selfheal validation error returns valid JSON via json.Marshal.
 	mux := b.ServeMux()
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", bytes.NewBufferString(`{"source_module":"m"}`))
+	req.Header.Set("Authorization", "Bearer test-token")
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {

@@ -6,7 +6,7 @@
 | `PORT` | `8080` | HTTP listen port for `/webhook/alertmanager`, `/webhook/flux`, `/webhook/selfheal`, `/healthz`, `/readyz`, and `/metrics` (when `METRICS_PORT` is empty). |
 | `METRICS_HOST` | _(empty)_ | Optional bind host for the dedicated `METRICS_PORT` `/metrics` listener (falls back to `HOST` when empty). |
 | `METRICS_PORT` | _(empty)_ | Optional dedicated listen port on `METRICS_HOST` (or `HOST`) for `/metrics`; when non-empty, `/metrics` is removed from `PORT`. |
-| `WEBHOOK_AUTH_TOKEN` | _(empty)_ | Shared secret for `/webhook/*` (`Authorization: Bearer <token>` or `X-Webhook-Signature-256: sha256=<hmac>`); emits a deprecation warning when unset unless `ALLOW_UNAUTHENTICATED_WEBHOOKS=true` (future releases will fail closed). |
+| `WEBHOOK_AUTH_TOKEN` | _(empty)_ | Shared secret for `/webhook/*` (`Authorization: Bearer <token>` or `X-Webhook-Signature-256: sha256=<hmac>`); required unless `ALLOW_UNAUTHENTICATED_WEBHOOKS=true` (when unset, `/readyz` returns `503` and unauthenticated `/webhook/*` requests fail closed with `401 Unauthorized`). |
 | `SELFHEAL_WEBHOOK_AUTH_TOKEN` | _(empty)_ | Optional dedicated shared secret for `/webhook/selfheal` (Bearer or `X-Webhook-Signature-256` HMAC); falls back to `WEBHOOK_AUTH_TOKEN` when unset. |
 | `ALLOW_UNAUTHENTICATED_WEBHOOKS` | `false` | Explicit opt-in allowing `/webhook/*` to accept unauthenticated requests when `WEBHOOK_AUTH_TOKEN` is unset (for local/dev only). |
 | `CLUSTER_NAME` | `nonprod` | Cluster label included in HolmesGPT prompts and Telegram RCA headers. |
