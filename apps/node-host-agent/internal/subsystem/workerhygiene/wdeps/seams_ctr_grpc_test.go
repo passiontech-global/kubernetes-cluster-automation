@@ -99,6 +99,7 @@ func (s *stubCtrContainers) List(context.Context, *containersv1.ListContainersRe
 	return &containersv1.ListContainersResponse{
 		Containers: []*containersv1.Container{{
 			ID:          "ctr-1",
+			Image:       "registry.local/app:v1",
 			SnapshotKey: "snap-owned-1",
 			Snapshotter: "overlayfs",
 			Sandbox:     "sb-1",
@@ -184,8 +185,8 @@ func TestCtrGRPCFirstAndCLIFallback(t *testing.T) {
 			}
 		}()
 
-		if gotImgs, err := cfg.Seams.Ctr.Images(ctx); err != nil || len(gotImgs) != 1 || gotImgs[0].Ref != "registry.local/app:v1" {
-			t.Fatalf("Images = (%+v, %v)", gotImgs, err)
+		if gotImgs, viaGRPC, err := cfg.Seams.Ctr.ImagesWithTransport(ctx); err != nil || !viaGRPC || len(gotImgs) != 1 || gotImgs[0].Ref != "registry.local/app:v1" {
+			t.Fatalf("ImagesWithTransport = (%+v, %v, %v)", gotImgs, viaGRPC, err)
 		}
 		if err := cfg.Seams.Ctr.RmImage(ctx, "registry.local/app:v1"); err != nil || imgs.deleted != "registry.local/app:v1" {
 			t.Fatalf("RmImage err=%v deleted=%q", err, imgs.deleted)
@@ -206,8 +207,15 @@ func TestCtrGRPCFirstAndCLIFallback(t *testing.T) {
 			!gotSnaps[0].CreatedAt.Equal(now.Add(-2*time.Hour)) || !gotSnaps[0].UpdatedAt.Equal(now.Add(-90*time.Minute)) {
 			t.Fatalf("SnapshotsWithTransport = (%+v, %v, %v)", gotSnaps, viaGRPC, err)
 		}
-		if gotCtrs, err := cfg.Seams.Ctr.ContainersStrict(ctx, true); err != nil || len(gotCtrs) != 1 || gotCtrs[0].SnapshotKey != "snap-owned-1" {
+		if gotCtrs, err := cfg.Seams.Ctr.ContainersStrict(ctx, true); err != nil || len(gotCtrs) != 1 || gotCtrs[0].SnapshotKey != "snap-owned-1" || gotCtrs[0].Image != "registry.local/app:v1" {
 			t.Fatalf("ContainersStrict = (%+v, %v)", gotCtrs, err)
+		}
+		parsedCtrs := wdeps.ParseCtrContainers("CONTAINER IMAGE RUNTIME\n" +
+			"c1 docker.io/library/nginx:1.25 io.containerd.runc.v2\n" +
+			"c2 - io.containerd.runc.v2\n")
+		if len(parsedCtrs) != 2 || parsedCtrs[0].ID != "c1" || parsedCtrs[0].Image != "docker.io/library/nginx:1.25" ||
+			parsedCtrs[1].ID != "c2" || parsedCtrs[1].Image != "" {
+			t.Fatalf("ParseCtrContainers = %+v", parsedCtrs)
 		}
 		if bps, err := cfg.Seams.Ctr.SnapshotBackingPathsStrict(ctx, "snap1", true); err != nil || len(bps) != 2 {
 			t.Fatalf("SnapshotBackingPathsStrict = (%v, %v)", bps, err)

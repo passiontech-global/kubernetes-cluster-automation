@@ -361,6 +361,7 @@ func (c *CtrClient) Containers(ctx context.Context) ([]CtrContainer, error) {
 	for _, ct := range resp.GetContainers() {
 		out = append(out, CtrContainer{
 			ID:          ct.GetID(),
+			Image:       ct.GetImage(),
 			SnapshotKey: ct.GetSnapshotKey(),
 			Snapshotter: ct.GetSnapshotter(),
 			Sandbox:     ct.GetSandbox(),

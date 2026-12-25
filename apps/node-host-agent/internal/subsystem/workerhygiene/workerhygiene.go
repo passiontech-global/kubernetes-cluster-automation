@@ -178,6 +178,20 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		Name: "node_host_agent_workerhygiene_ctr_detached_snapshots_reaped_total",
 		Help: "Detached Active containerd snapshots removed by the opt-in detached snapshot GC.",
 	})
+	d.ImageGCLastSuccessTimestamp = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_image_gc_last_success_timestamp_seconds",
+		Help: "Unix timestamp of the last completed preemptive or periodic containerd image GC pass.",
+	})
+	d.ImageGCCandidates = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_image_gc_candidates",
+		Help: "Number of stale unreferenced containerd image candidates evaluated in the last image GC pass.",
+	})
+	d.ImageGCRemovedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "node_host_agent_image_gc_removed_total",
+		Help: "Total unreferenced containerd image refs removed by image GC, labeled by trigger reason.",
+	}, []string{"reason"})
+	d.ImageGCRemovedTotal.WithLabelValues("watermark")
+	d.ImageGCRemovedTotal.WithLabelValues("periodic")
 	d.CgroupMemoryHighThrottledPods = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "node_host_agent_cgroup_memory_high_throttled_pods",
 		Help: "Number of pod cgroups under kubepods.slice silently throttling on cgroup v2 memory.high.",
@@ -274,7 +288,9 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 	h := &Hygiene{Deps: d, envCell: &wdeps.CycleEnv{}}
 	if err := subframe.RegisterAll(reg,
 		d.Cycles, d.Actions, d.CiliumAllocated, d.CiliumLeaked,
-		d.CtrIngestsCleaned, d.CtrDetachedSnapshotsReaped, d.CgroupMemoryHighThrottledPods,
+		d.CtrIngestsCleaned, d.CtrDetachedSnapshotsReaped,
+		d.ImageGCLastSuccessTimestamp, d.ImageGCCandidates, d.ImageGCRemovedTotal,
+		d.CgroupMemoryHighThrottledPods,
 		d.OrphanSnapshotBytes, d.OrphanSnapshotCount,
 		d.CSIGlobalMountStaleCount,
 		d.ContainerEphemeralBloatBytes, d.ContainerEphemeralBloatOffenders,

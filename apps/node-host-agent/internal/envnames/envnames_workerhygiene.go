@@ -133,9 +133,12 @@ const (
 	EnvCSIGlobalMountUnmountEnabled = "NODE_HOST_AGENT_CSI_GLOBALMOUNT_UNMOUNT_ENABLED"
 
 	// Preemptive imagefs GC (prunes unreferenced old images before kubelet eviction).
-	EnvImageGCWatermark = "NODE_HOST_AGENT_IMAGE_GC_WATERMARK"
-	EnvImageGCMinAge    = "NODE_HOST_AGENT_IMAGE_GC_MIN_AGE"
-	EnvImageGCCooldown  = "NODE_HOST_AGENT_IMAGE_GC_COOLDOWN"
+	EnvImageGCWatermark      = "NODE_HOST_AGENT_IMAGE_GC_WATERMARK"
+	EnvImageGCMinAge         = "NODE_HOST_AGENT_IMAGE_GC_MIN_AGE"
+	EnvImageGCCooldown       = "NODE_HOST_AGENT_IMAGE_GC_COOLDOWN"
+	EnvImageGCInterval       = "NODE_HOST_AGENT_IMAGE_GC_INTERVAL"
+	EnvImageGCMaxTagsPerRepo = "NODE_HOST_AGENT_IMAGE_GC_MAX_TAGS_PER_REPO"
+	EnvImageGCMaxRemove      = "NODE_HOST_AGENT_IMAGE_GC_MAX_REMOVE"
 
 	// Preemptive detached containerd snapshot GC (opt-in, default false).
 	EnvCtrDetachedSnapshotGCEnabled  = "NODE_HOST_AGENT_CTR_DETACHED_SNAPSHOT_GC_ENABLED"

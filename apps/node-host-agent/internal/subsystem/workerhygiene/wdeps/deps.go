@@ -261,6 +261,10 @@ type Deps struct {
 	CtrIngestsCleaned prometheus.Counter
 	// CtrDetachedSnapshotsReaped counts detached Active containerd snapshots removed by ctr-detached-snapshot-gc.
 	CtrDetachedSnapshotsReaped prometheus.Counter
+	// Preemptive / periodic containerd image GC observability.
+	ImageGCLastSuccessTimestamp prometheus.Gauge
+	ImageGCCandidates           prometheus.Gauge
+	ImageGCRemovedTotal         *prometheus.CounterVec // reason="watermark|periodic"
 	// Wave-7 self-healing guards — Prometheus gauges registered on /metrics.
 	CgroupMemoryHighThrottledPods prometheus.Gauge // pods experiencing silent memory.high throttling
 	OrphanSnapshotBytes           prometheus.Gauge // bytes held by orphaned containerd overlayfs snapshots

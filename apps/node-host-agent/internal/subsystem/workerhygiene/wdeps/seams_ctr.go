@@ -216,6 +216,7 @@ func hasControlChars(s string) bool {
 // (or `k0s ctr -n k8s.io containers ls` fallback).
 type CtrContainer struct {
 	ID          string
+	Image       string
 	SnapshotKey string
 	Snapshotter string
 	Sandbox     string
@@ -314,7 +315,11 @@ func ParseCtrContainers(out string) []CtrContainer {
 		if len(f) < 1 || f[0] == "CONTAINER" {
 			continue
 		}
-		outList = append(outList, CtrContainer{ID: f[0]})
+		var image string
+		if len(f) >= 2 && f[1] != "-" {
+			image = f[1]
+		}
+		outList = append(outList, CtrContainer{ID: f[0], Image: image})
 	}
 	return outList
 }
@@ -514,24 +519,32 @@ type CtrImage struct {
 	Digest string
 }
 
+// ImagesWithTransport lists images in the k8s.io containerd namespace and
+// reports whether the result came from gRPC (viaGRPC=true) or the `k0s ctr`
+// CLI fallback so callers can pin subsequent reads (e.g. ContainersStrict)
+// to the same transport without cross-transport drift.
+func (s *Ctr) ImagesWithTransport(ctx context.Context) (imgs []CtrImage, viaGRPC bool, err error) {
+	if c := s.grpcClient(); c != nil {
+		out, gerr := c.Images(ctx)
+		if gerr == nil {
+			return out, true, nil
+		}
+		if !s.shouldFallback(gerr) {
+			return nil, true, gerr
+		}
+	}
+	out, cerr := s.ExecOut(ctx, s.ctrCLIArgv("images", "ls")...)
+	if cerr != nil {
+		return nil, false, cerr
+	}
+	return ParseCtrImages(out), false, nil
+}
+
 // Images lists images in the k8s.io containerd namespace — gRPC Images.List
 // first with `k0s ctr -n k8s.io images ls` + ParseCtrImages fallback.
 func (s *Ctr) Images(ctx context.Context) ([]CtrImage, error) {
-	if c := s.grpcClient(); c != nil {
-		out, err := c.Images(ctx)
-		if err == nil {
-			return out, nil
-		}
-		if !s.shouldFallback(err) {
-			return nil, err
-		}
-	}
-	out, err := s.ExecOut(ctx,
-		"k0s", "ctr", "-n", "k8s.io", "images", "ls")
-	if err != nil {
-		return nil, err
-	}
-	return ParseCtrImages(out), nil
+	imgs, _, err := s.ImagesWithTransport(ctx)
+	return imgs, err
 }
 
 // ParseCtrImages parses `ctr images ls` table output (`REF TYPE DIGEST SIZE PLATFORMS LABELS`).

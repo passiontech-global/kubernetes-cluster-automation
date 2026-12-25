@@ -8,6 +8,10 @@ package wdeps
 
 import (
 	"context"
+	"math"
+	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
@@ -36,10 +40,15 @@ type CtrConfig struct {
 	// stale CSI globalmounts (default false = detect/latch only).
 	CSIGlobalMountUnmountEnabled bool
 	// ImageGC* configures preemptive containerd image GC when /var/lib/k0s
-	// reaches ImageGCWatermark (default 0.78, below kubelet 0.92 eviction).
-	ImageGCWatermark float64
-	ImageGCMinAge    time.Duration
-	ImageGCCooldown  time.Duration
+	// reaches ImageGCWatermark (default 0.78, below kubelet 0.92 eviction),
+	// plus optional periodic sweeps (ImageGCInterval > 0), per-repo tag
+	// retention (ImageGCMaxTagsPerRepo > 0), and per-pass cap (default 20).
+	ImageGCWatermark      float64
+	ImageGCMinAge         time.Duration
+	ImageGCCooldown       time.Duration
+	ImageGCInterval       time.Duration
+	ImageGCMaxTagsPerRepo int
+	ImageGCMaxRemove      int
 	// DetachedSnapshotGC* configures opt-in conservative cleanup of detached
 	// Active containerd snapshots via Snapshots.Remove / `k0s ctr snapshots rm`.
 	DetachedSnapshotGCEnabled  bool
@@ -94,6 +103,15 @@ func (g *CtrConfig) applyDefaults() {
 	if g.ImageGCCooldown <= 0 {
 		g.ImageGCCooldown = defaultImageGCCooldown
 	}
+	if g.ImageGCInterval < 0 {
+		g.ImageGCInterval = defaultImageGCInterval
+	}
+	if g.ImageGCMaxTagsPerRepo < 0 {
+		g.ImageGCMaxTagsPerRepo = defaultImageGCMaxTagsPerRepo
+	}
+	if g.ImageGCMaxRemove <= 0 {
+		g.ImageGCMaxRemove = defaultImageGCMaxRemove
+	}
 	if g.DetachedSnapshotGCMinAge <= 0 {
 		g.DetachedSnapshotGCMinAge = defaultDetachedSnapshotGCMinAge
 	}
@@ -117,10 +135,83 @@ func (g *CtrConfig) envKnobs(hostPath func(string) string) []envx.Knob {
 		envx.Float64RatioKnob(envnames.EnvImageGCWatermark, &g.ImageGCWatermark, defaultImageGCWatermark),
 		envx.DurationKnob(envnames.EnvImageGCMinAge, &g.ImageGCMinAge, defaultImageGCMinAge),
 		envx.DurationKnob(envnames.EnvImageGCCooldown, &g.ImageGCCooldown, defaultImageGCCooldown),
+		{Name: envnames.EnvImageGCInterval, Resolve: func(k string) {
+			g.ImageGCInterval = parseOptionalDurationEnv(k, defaultImageGCInterval)
+		}},
+		{Name: envnames.EnvImageGCMaxTagsPerRepo, Resolve: func(k string) {
+			g.ImageGCMaxTagsPerRepo = parseNonNegativeIntEnv(k, defaultImageGCMaxTagsPerRepo)
+		}},
+		{Name: envnames.EnvImageGCMaxRemove, Resolve: func(k string) {
+			g.ImageGCMaxRemove = parsePositiveIntEnv(k, defaultImageGCMaxRemove)
+		}},
 		envx.BoolKnob(envnames.EnvCtrDetachedSnapshotGCEnabled, &g.DetachedSnapshotGCEnabled, false),
 		envx.DurationKnob(envnames.EnvCtrDetachedSnapshotGCMinAge, &g.DetachedSnapshotGCMinAge, defaultDetachedSnapshotGCMinAge),
 		envx.DurationKnob(envnames.EnvCtrDetachedSnapshotGCCooldown, &g.DetachedSnapshotGCCooldown, defaultDetachedSnapshotGCCooldown),
 		envx.StringKnob(envnames.EnvCtrSnapshotterSockDir, &g.SnapshotterSockDir, ""),
 		envx.BoolKnob(envnames.EnvOrphanRBDUnmapEnabled, &g.OrphanRBDUnmapEnabled, false),
 	}
+}
+
+// parseOptionalDurationEnv parses a non-negative duration where "0"/"0s"
+// explicitly disables the feature without emitting a warning. Unset/empty,
+// negative, overflowing, or unparseable values fall back to def.
+func parseOptionalDurationEnv(key string, def time.Duration) time.Duration {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	if d, err := time.ParseDuration(v); err == nil {
+		if d < 0 {
+			envx.Warnf("negative env duration ignored — using default",
+				"env", key, "value", v, "default", def)
+			return def
+		}
+		return d
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		envx.Warnf("unparseable env duration ignored — using default",
+			"env", key, "value", v, "default", def)
+		return def
+	}
+	if n < 0 {
+		envx.Warnf("negative env duration ignored — using default",
+			"env", key, "value", v, "default", def)
+		return def
+	}
+	const maxSec = int64(math.MaxInt64 / time.Second)
+	if int64(n) > maxSec {
+		envx.Warnf("env duration overflows int64 — using default",
+			"env", key, "value", v, "default", def)
+		return def
+	}
+	return time.Duration(n) * time.Second
+}
+
+func parseNonNegativeIntEnv(key string, def int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		envx.Warnf("invalid non-negative int env value — using default",
+			"env", key, "value", v, "default", def)
+		return def
+	}
+	return n
+}
+
+func parsePositiveIntEnv(key string, def int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		envx.Warnf("invalid positive int env value — using default",
+			"env", key, "value", v, "default", def)
+		return def
+	}
+	return n
 }

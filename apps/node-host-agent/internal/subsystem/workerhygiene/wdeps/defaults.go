@@ -164,10 +164,14 @@ const (
 
 	// imagefs-preemptive-gc: triggers at 78% k0s imagefs usage (well
 	// below kubelet's 92% eviction threshold) to prune unreferenced
-	// images older than 24h on a 1h cooldown.
-	defaultImageGCWatermark = 0.78
-	defaultImageGCMinAge    = 24 * time.Hour
-	defaultImageGCCooldown  = 1 * time.Hour
+	// images older than 24h on a 1h cooldown. Periodic sweep and
+	// per-repo tag cap default to 0 (disabled) for backwards compatibility.
+	defaultImageGCWatermark      = 0.78
+	defaultImageGCMinAge         = 24 * time.Hour
+	defaultImageGCCooldown       = 1 * time.Hour
+	defaultImageGCInterval       = time.Duration(0)
+	defaultImageGCMaxTagsPerRepo = 0
+	defaultImageGCMaxRemove      = 20
 
 	// ctr-detached-snapshot-gc: conservative opt-in cleanup of detached
 	// Active containerd snapshots (>=1h age, 30m cooldown).

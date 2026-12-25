@@ -49,6 +49,9 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv(envnames.EnvImageGCWatermark, "0.80")
 	t.Setenv(envnames.EnvImageGCMinAge, "12h")
 	t.Setenv(envnames.EnvImageGCCooldown, "30m")
+	t.Setenv(envnames.EnvImageGCInterval, "12h")
+	t.Setenv(envnames.EnvImageGCMaxTagsPerRepo, "3")
+	t.Setenv(envnames.EnvImageGCMaxRemove, "100")
 
 	d := testEnvDeps(t)
 	cfg := wdeps.ConfigFromEnv(d)
@@ -112,7 +115,8 @@ func TestConfigFromEnv(t *testing.T) {
 		t.Fatalf("Runtime.SessionsDir=%q", cfg.Runtime.SessionsDir)
 	}
 	if cfg.Ctr.ImageGCWatermark != 0.80 || cfg.Ctr.ImageGCMinAge != 12*time.Hour ||
-		cfg.Ctr.ImageGCCooldown != 30*time.Minute {
+		cfg.Ctr.ImageGCCooldown != 30*time.Minute || cfg.Ctr.ImageGCInterval != 12*time.Hour ||
+		cfg.Ctr.ImageGCMaxTagsPerRepo != 3 || cfg.Ctr.ImageGCMaxRemove != 100 {
 		t.Fatalf("Ctr.ImageGC* = %+v", cfg.Ctr)
 	}
 	// APIBackends derives from the watchdog conf, not env.
@@ -210,8 +214,16 @@ func TestConfigFromEnvDefaults(t *testing.T) {
 		t.Fatalf("Cilium.MetricsURL=%q want http://127.0.0.1:9962/metrics", cfg.Cilium.MetricsURL)
 	}
 	if cfg.Ctr.ImageGCWatermark != 0.78 || cfg.Ctr.ImageGCMinAge != 24*time.Hour ||
-		cfg.Ctr.ImageGCCooldown != time.Hour {
+		cfg.Ctr.ImageGCCooldown != time.Hour || cfg.Ctr.ImageGCInterval != 0 ||
+		cfg.Ctr.ImageGCMaxTagsPerRepo != 0 || cfg.Ctr.ImageGCMaxRemove != 20 {
 		t.Fatalf("Ctr.ImageGC* defaults = %+v", cfg.Ctr)
+	}
+	t.Setenv(envnames.EnvImageGCInterval, "0s")
+	t.Setenv(envnames.EnvImageGCMaxTagsPerRepo, "-2")
+	t.Setenv(envnames.EnvImageGCMaxRemove, "0")
+	cfgZero := wdeps.ConfigFromEnv(testEnvDeps(t))
+	if cfgZero.Ctr.ImageGCInterval != 0 || cfgZero.Ctr.ImageGCMaxTagsPerRepo != 0 || cfgZero.Ctr.ImageGCMaxRemove != 20 {
+		t.Fatalf("Ctr.ImageGC* zero/invalid handling = %+v", cfgZero.Ctr)
 	}
 	if cfg.Runtime.StaleMountUmountEnabled {
 		t.Fatal("Runtime.StaleMountUmountEnabled must default false (opt-in)")
