@@ -264,7 +264,7 @@ func ParseTemplate(obj *unstructured.Unstructured) Template {
 	}
 
 	for _, holder := range []map[string]any{tmplSpecMap, specMap} {
-		for _, field := range []string{"secretName", "credentialSecretName"} {
+		for _, field := range []string{"secretName", "credentialSecretName", "sharedSecretName"} {
 			if s, _ := holder[field].(string); s != "" {
 				addSecret(defaultNS, s)
 			}

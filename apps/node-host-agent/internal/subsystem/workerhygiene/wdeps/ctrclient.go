@@ -35,6 +35,9 @@ const (
 	// DefaultCtrSnapshotter is the k0s default containerd snapshotter.
 	DefaultCtrSnapshotter = "overlayfs"
 	defaultCtrRPCTimeout  = 15 * time.Second
+	// defaultCtrMaxRecvMsgSize raises gRPC's 4 MiB default so large nodes
+	// with hundreds of containers/images don't hit ResourceExhausted.
+	defaultCtrMaxRecvMsgSize = 64 << 20
 )
 
 // ErrCtrUnavailable marks connection, missing-socket, or unimplemented-RPC
@@ -115,7 +118,8 @@ func (c *CtrClient) getConn() (*grpc.ClientConn, error) {
 		return c.conn, nil
 	}
 	conn, err := grpc.NewClient("unix://"+c.socket,
-		grpc.WithTransportCredentials(insecure.NewCredentials()))
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(defaultCtrMaxRecvMsgSize)))
 	if err != nil {
 		return nil, fmt.Errorf("%w: dial %s: %w", ErrCtrUnavailable, c.socket, err)
 	}
@@ -430,7 +434,8 @@ func ProbeSnapshotter(ctx context.Context, socket, snapshotter string, timeout t
 	rctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	conn, err := grpc.NewClient("unix://"+socket,
-		grpc.WithTransportCredentials(insecure.NewCredentials()))
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(defaultCtrMaxRecvMsgSize)))
 	if err != nil {
 		return fmt.Errorf("%w: dial %s: %w", ErrCtrUnavailable, socket, err)
 	}

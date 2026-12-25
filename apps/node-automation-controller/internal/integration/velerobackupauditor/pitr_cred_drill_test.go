@@ -70,7 +70,54 @@ func TestCNPGPITRContinuityAudit(t *testing.T) {
 	})
 	clHealthy.SetCreationTimestamp(metav1.NewTime(now.Add(-72 * time.Hour)))
 
-	dyn := newDynFake(clMissing, clGap, clHealthy)
+	// 4. Plugin-only cluster with null legacy status fields and a completed method=plugin Backup CR -> clean.
+	clPluginOK := testutil.Unstructured(k8smeta.GVRCNPGCluster.GroupVersion().WithKind("Cluster"), "kmc-forge", "cnpg-kine-forge", map[string]any{
+		"spec": map[string]any{
+			"plugins": []any{map[string]any{"name": "barman-cloud.cloudnative-pg.io", "isWALArchiver": true}},
+		},
+		"status": map[string]any{
+			"conditions": []any{
+				map[string]any{"type": "ContinuousArchiving", "status": "True"},
+				map[string]any{"type": "LastBackupSucceeded", "status": "True"},
+			},
+		},
+	})
+	clPluginOK.SetCreationTimestamp(metav1.NewTime(now.Add(-72 * time.Hour)))
+
+	bkPluginOK := testutil.Unstructured(cnpgBackupGVR.GroupVersion().WithKind("Backup"), "kmc-forge", "cnpg-kine-forge-daily-1", map[string]any{
+		"spec": map[string]any{
+			"method":  "plugin",
+			"cluster": map[string]any{"name": "cnpg-kine-forge"},
+		},
+		"status": map[string]any{"phase": "completed"},
+	})
+
+	// 5. Plugin-only aged cluster with NO completed plugin Backup CRs -> flag missing_first_recoverability_point.
+	clPluginMissing := testutil.Unstructured(k8smeta.GVRCNPGCluster.GroupVersion().WithKind("Cluster"), "kmc-empty", "cnpg-kine-empty", map[string]any{
+		"spec": map[string]any{
+			"plugins": []any{map[string]any{"name": "barman-cloud.cloudnative-pg.io", "isWALArchiver": true}},
+		},
+		"status": map[string]any{
+			"conditions": []any{
+				map[string]any{"type": "ContinuousArchiving", "status": "True"},
+			},
+		},
+	})
+	clPluginMissing.SetCreationTimestamp(metav1.NewTime(now.Add(-72 * time.Hour)))
+
+	// 6. Plugin cluster populating *ByMethod maps with WAL continuity gap -> flag wal_continuity_gap.
+	clByMethodGap := testutil.Unstructured(k8smeta.GVRCNPGCluster.GroupVersion().WithKind("Cluster"), "db", "pg-bymethod-gap", map[string]any{
+		"spec": map[string]any{
+			"plugins": []any{map[string]any{"name": "barman-cloud.cloudnative-pg.io", "isWALArchiver": true}},
+		},
+		"status": map[string]any{
+			"firstRecoverabilityPointByMethod": map[string]any{"plugin": now.Add(-1 * time.Hour).Format(time.RFC3339)},
+			"lastSuccessfulBackupByMethod":     map[string]any{"plugin": now.Add(-6 * time.Hour).Format(time.RFC3339)},
+		},
+	})
+	clByMethodGap.SetCreationTimestamp(metav1.NewTime(now.Add(-72 * time.Hour)))
+
+	dyn := newDynFake(clMissing, clGap, clHealthy, clPluginOK, bkPluginOK, clPluginMissing, clByMethodGap)
 	a := newVeleroAuditor(dyn, now)
 	if err := a.auditCNPGClustersPITR(t.Context()); err != nil {
 		t.Fatalf("auditCNPGClustersPITR err = %v", err)
@@ -90,6 +137,21 @@ func TestCNPGPITRContinuityAudit(t *testing.T) {
 		"namespace": "db", "cluster": "pg-healthy",
 	}); ok {
 		t.Fatal("healthy CNPG cluster must not emit PITR continuity issue")
+	}
+	if _, ok := testutil.GaugeSeriesValue(t, "node_automation_cnpg_pitr_continuity_issue", map[string]string{
+		"namespace": "kmc-forge", "cluster": "cnpg-kine-forge",
+	}); ok {
+		t.Fatal("plugin-only CNPG cluster with completed plugin Backup CR must not emit PITR continuity issue")
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_cnpg_pitr_continuity_issue", map[string]string{
+		"namespace": "kmc-empty", "cluster": "cnpg-kine-empty", "reason": cnpgPITRReasonMissingFirstPoint,
+	}); !ok || v != 1 {
+		t.Fatalf("expected missing_first_recoverability_point=1 for plugin-only cluster with zero backups, got (%v, %v)", v, ok)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_cnpg_pitr_continuity_issue", map[string]string{
+		"namespace": "db", "cluster": "pg-bymethod-gap", "reason": cnpgPITRReasonWALContinuityGap,
+	}); !ok || v != 1 {
+		t.Fatalf("expected wal_continuity_gap=1 for *ByMethod gap, got (%v, %v)", v, ok)
 	}
 }
 

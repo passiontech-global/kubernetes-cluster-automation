@@ -118,12 +118,56 @@ func (a *veleroBackupAuditor) auditCNPGBackups(ctx context.Context) error {
 
 // auditCNPGClustersPITR inspects CloudNativePG Clusters where continuous
 // archiving is enabled, verifying status.firstRecoverabilityPoint presence and
-// continuity against status.lastSuccessfulBackup (observe-only). Clusters
-// without the CNPG Cluster CRD (or 403 Forbidden) no-op cleanly.
+// continuity against status.lastSuccessfulBackup (observe-only). Also supports
+// barman-cloud plugin clusters where legacy status fields remain unset:
+// reads *ByMethod status maps and falls back to completed method=plugin
+// Backup CRs. Clusters without the CNPG Cluster CRD (or 403 Forbidden) no-op
+// cleanly.
 func (a *veleroBackupAuditor) auditCNPGClustersPITR(ctx context.Context) error {
 	a.seenCNPGPITR.Begin()
 	log := logf.FromContext(ctx)
 	now := a.now.Now()
+
+	var pluginBackupsLoaded bool
+	var pluginBackupsErr error
+	pluginCompleted := map[string]bool{}
+	loadPluginBackups := func() (map[string]bool, error) {
+		if pluginBackupsLoaded {
+			return pluginCompleted, pluginBackupsErr
+		}
+		pluginBackupsLoaded = true
+		berr := a.veleroListEach(ctx, cnpgBackupGVR, func() {
+			clear(pluginCompleted)
+		}, func(page []unstructured.Unstructured) error {
+			for i := range page {
+				b := &page[i]
+				phase, _ := k8smeta.NestedString(b.Object, "status", "phase")
+				if phase != "completed" {
+					continue
+				}
+				method, _ := k8smeta.NestedString(b.Object, "spec", "method")
+				if method == "" {
+					method, _ = k8smeta.NestedString(b.Object, "status", "method")
+				}
+				if method != "plugin" {
+					continue
+				}
+				owner, _ := k8smeta.NestedString(b.Object, "spec", "cluster", "name")
+				if owner == "" {
+					owner, _ = k8smeta.NestedString(b.Object, "spec", "clusterName")
+				}
+				if owner != "" {
+					pluginCompleted[b.GetNamespace()+"/"+owner] = true
+				}
+			}
+			return nil
+		})
+		if kube.IsCRDAbsent(berr) || apierrors.IsForbidden(berr) {
+			return pluginCompleted, nil
+		}
+		pluginBackupsErr = berr
+		return pluginCompleted, pluginBackupsErr
+	}
 
 	err := a.veleroListEach(ctx, k8smeta.GVRCNPGCluster, func() {
 		a.seenCNPGPITR.Begin()
@@ -137,14 +181,24 @@ func (a *veleroBackupAuditor) auditCNPGClustersPITR(ctx context.Context) error {
 				continue
 			}
 			ns, name := cl.GetNamespace(), cl.GetName()
-			firstPointRaw, _ := k8smeta.NestedString(cl.Object, "status", "firstRecoverabilityPoint")
-			lastSuccessRaw, _ := k8smeta.NestedString(cl.Object, "status", "lastSuccessfulBackup")
-			firstPoint, hasFirst := parseCNPGStatusTime(firstPointRaw)
-			lastSuccess, hasLastSuccess := parseCNPGStatusTime(lastSuccessRaw)
+			firstPoint, hasFirst := cnpgEarliestStatusTime(cl.Object, "firstRecoverabilityPoint", "firstRecoverabilityPointByMethod")
+			lastSuccess, hasLastSuccess := cnpgLatestStatusTime(cl.Object, "lastSuccessfulBackup", "lastSuccessfulBackupByMethod")
 
 			// Missing firstRecoverabilityPoint on an aged cluster or one that
-			// already completed a base backup means PITR cannot recover.
+			// already completed a base backup means PITR cannot recover —
+			// except when the cluster uses the barman-cloud plugin (which
+			// does not populate legacy firstRecoverabilityPoint fields) and
+			// has at least one completed method=plugin Backup CR.
 			if !hasFirst {
+				if cnpgUsesBarmanPlugin(cl.Object) {
+					completedMap, berr := loadPluginBackups()
+					if berr != nil {
+						return fmt.Errorf("list cnpg plugin backups for PITR audit: %w", berr)
+					}
+					if completedMap[ns+"/"+name] {
+						continue
+					}
+				}
 				ct := cl.GetCreationTimestamp()
 				aged := !ct.IsZero() && now.Sub(ct.Time) > cnpgBackupStaleMaxAge
 				if aged || hasLastSuccess {
@@ -179,6 +233,78 @@ func (a *veleroBackupAuditor) auditCNPGClustersPITR(ctx context.Context) error {
 	}
 	a.seenCNPGPITR.Prune(cnpgPITRContinuityGauge.DeleteLabelValues)
 	return nil
+}
+
+func cnpgUsesBarmanPlugin(obj map[string]any) bool {
+	plugins, ok := k8smeta.NestedSlice(obj, "spec", "plugins")
+	if !ok {
+		return false
+	}
+	for _, raw := range plugins {
+		pm, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if enabled, hasEnabled := k8smeta.NestedBool(pm, "enabled"); hasEnabled && !enabled {
+			continue
+		}
+		name, _ := k8smeta.NestedString(pm, "name")
+		isWAL, _ := k8smeta.NestedBool(pm, "isWALArchiver")
+		if isWAL || strings.Contains(name, "barman-cloud") {
+			return true
+		}
+	}
+	return false
+}
+
+func cnpgEarliestStatusTime(obj map[string]any, legacyField, byMethodField string) (time.Time, bool) {
+	var best time.Time
+	var found bool
+	consider := func(raw string) {
+		t, ok := parseCNPGStatusTime(raw)
+		if !ok {
+			return
+		}
+		if !found || t.Before(best) {
+			best, found = t, true
+		}
+	}
+	if raw, ok := k8smeta.NestedString(obj, "status", legacyField); ok {
+		consider(raw)
+	}
+	if m, ok := k8smeta.NestedMap(obj, "status", byMethodField); ok {
+		for _, v := range m {
+			if s, ok := v.(string); ok {
+				consider(s)
+			}
+		}
+	}
+	return best, found
+}
+
+func cnpgLatestStatusTime(obj map[string]any, legacyField, byMethodField string) (time.Time, bool) {
+	var best time.Time
+	var found bool
+	consider := func(raw string) {
+		t, ok := parseCNPGStatusTime(raw)
+		if !ok {
+			return
+		}
+		if !found || t.After(best) {
+			best, found = t, true
+		}
+	}
+	if raw, ok := k8smeta.NestedString(obj, "status", legacyField); ok {
+		consider(raw)
+	}
+	if m, ok := k8smeta.NestedMap(obj, "status", byMethodField); ok {
+		for _, v := range m {
+			if s, ok := v.(string); ok {
+				consider(s)
+			}
+		}
+	}
+	return best, found
 }
 
 func cnpgContinuousArchivingEnabled(obj map[string]any) bool {

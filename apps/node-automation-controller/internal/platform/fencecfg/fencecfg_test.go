@@ -595,3 +595,46 @@ func TestVirtualizorDefaultTLSVerifyAndCAFile(t *testing.T) {
 		t.Fatalf("ListInstances with ca-file failed: %v", err)
 	}
 }
+
+func TestParseTemplateResolvesSharedSecretName(t *testing.T) {
+	t.Parallel()
+
+	obj := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "fence-agents-remediation.medik8s.io/v1alpha1",
+			"kind":       "FenceAgentsRemediationTemplate",
+			"metadata": map[string]any{
+				"namespace": "operators",
+				"name":      "far-datahub-template",
+			},
+			"spec": map[string]any{
+				"template": map[string]any{
+					"spec": map[string]any{
+						"agent":            "fence_datahub",
+						"sharedSecretName": "fence-agents-credentials-datahub",
+						"nodeparameters": map[string]any{
+							"--plug": map[string]any{"worker-01": "10.0.0.1"},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	tmpl := ParseTemplate(obj)
+	if len(tmpl.SecretRefs) != 1 || tmpl.SecretRefs[0] != (SecretRef{Namespace: "operators", Name: "fence-agents-credentials-datahub"}) {
+		t.Fatalf("SecretRefs = %+v, want [operators/fence-agents-credentials-datahub]", tmpl.SecretRefs)
+	}
+
+	cs := fake.NewSimpleClientset(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "operators", Name: "fence-agents-credentials-datahub"},
+		Data:       map[string][]byte{"api-key": []byte("secret-key")},
+	})
+	creds, err := ResolveCredentials(t.Context(), ClientsetSecretGetter(cs), &tmpl, nil)
+	if err != nil {
+		t.Fatalf("ResolveCredentials failed: %v", err)
+	}
+	if creds["api-key"] != "secret-key" {
+		t.Fatalf("creds[api-key] = %q, want %q", creds["api-key"], "secret-key")
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	containersv1 "github.com/containerd/containerd/api/services/containers/v1"
 	contentv1 "github.com/containerd/containerd/api/services/content/v1"
 	imagesv1 "github.com/containerd/containerd/api/services/images/v1"
 	leasesv1 "github.com/containerd/containerd/api/services/leases/v1"
@@ -313,5 +314,51 @@ func TestCtrClientAppliesRPCTimeoutWithLongParentDeadline(t *testing.T) {
 	}
 	if elapsed > 2*time.Second {
 		t.Fatalf("Images RPC took %v; c.timeout did not bound 15m parent deadline", elapsed)
+	}
+}
+
+type fakeLargeContainers struct {
+	containersv1.UnimplementedContainersServer
+	payload string
+}
+
+func (f fakeLargeContainers) List(_ context.Context, _ *containersv1.ListContainersRequest) (*containersv1.ListContainersResponse, error) {
+	// Return > 4 MiB total response (default gRPC maxCallRecvMsgSize = 4 MiB).
+	const count = 6
+	items := make([]*containersv1.Container, count)
+	for i := range count {
+		items[i] = &containersv1.Container{
+			ID:     "ctr-large",
+			Image:  "ghcr.io/org/app:v1",
+			Labels: map[string]string{"pad": f.payload},
+		}
+	}
+	return &containersv1.ListContainersResponse{Containers: items}, nil
+}
+
+func TestCtrClientAllowsLargeContainersListAbove4MiB(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "containerd-large.sock")
+	var lc net.ListenConfig
+	lis, err := lc.Listen(t.Context(), "unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lis.Close() }()
+
+	gs := grpc.NewServer()
+	containersv1.RegisterContainersServer(gs, fakeLargeContainers{
+		payload: string(make([]byte, 1<<20)), // 6 * 1 MiB > 4 MiB default limit
+	})
+	go func() { _ = gs.Serve(lis) }()
+	defer gs.Stop()
+
+	c := NewCtrClient(sock)
+	defer func() { _ = c.Close() }()
+	ctrs, err := c.Containers(t.Context())
+	if err != nil {
+		t.Fatalf("Containers() failed on >4 MiB payload: %v", err)
+	}
+	if len(ctrs) != 6 || ctrs[0].Image != "ghcr.io/org/app:v1" {
+		t.Fatalf("unexpected containers: len=%d first=%+v", len(ctrs), ctrs[0])
 	}
 }
