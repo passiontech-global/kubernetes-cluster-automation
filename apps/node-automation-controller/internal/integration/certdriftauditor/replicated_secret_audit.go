@@ -27,6 +27,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 // ---------------------------------------------------------------------------
@@ -285,6 +286,9 @@ func (a *certDriftAuditor) auditReplicatedSecrets(ctx context.Context,
 		log.Info("replicated tls secret drifted from source across scans",
 			"secret", d.namespace+"/"+d.name, "source", d.source,
 			"consecutiveScans", streak)
+		if !envx.Gate("CERT_DRIFT_REPLICATOR_RESYNC_ENABLED", true) {
+			continue
+		}
 		// Escalate to direct data fallback sync if kubernetes-replicator did
 		// not converge 2+ sweeps after stripping replicated-from-version.
 		if streak >= replicationDirectSyncScans && !a.disableReplicatedDirectSync {

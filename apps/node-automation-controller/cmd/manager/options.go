@@ -182,7 +182,10 @@ func resolveLeaderNamespace() string {
 
 func buildMgrOptions(scheme *runtime.Scheme, metricsAddr, probeAddr string,
 	leaderElect bool, leaseDuration, renewDeadline, retryPeriod time.Duration,
-	leaderNS string, leaderLock resourcelock.Interface, crdSize *kube.CRDSizeTable, watchCRDs, watchPods bool) ctrl.Options {
+	leaderNS, leaseID string, leaderLock resourcelock.Interface, crdSize *kube.CRDSizeTable, watchCRDs, watchPods bool) ctrl.Options {
+	if leaseID == "" {
+		leaseID = leaderElectionID
+	}
 	mgrOptions := ctrl.Options{
 		Scheme: scheme,
 		Metrics: metricsserver.Options{
@@ -191,7 +194,7 @@ func buildMgrOptions(scheme *runtime.Scheme, metricsAddr, probeAddr string,
 		HealthProbeBindAddress:              probeAddr,
 		LeaderElection:                      leaderElect,
 		LeaderElectionNamespace:             leaderNS,
-		LeaderElectionID:                    leaderElectionID,
+		LeaderElectionID:                    leaseID,
 		LeaderElectionReleaseOnCancel:       true,
 		LeaderElectionResourceLockInterface: leaderLock,
 		Cache:                               buildCacheOptions(crdSize, watchCRDs, watchPods),

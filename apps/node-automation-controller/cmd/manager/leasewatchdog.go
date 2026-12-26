@@ -75,6 +75,7 @@ const (
 type leaseLossWatchdog struct {
 	cs        kubernetes.Interface
 	namespace string
+	leaseName string
 	// selfID is the resource lock's Identity() — the hostname_uuid
 	// the leader writes into HolderIdentity on every renew.
 	selfID string
@@ -210,8 +211,12 @@ const (
 func (w *leaseLossWatchdog) pollLease(ctx context.Context) leaseState {
 	gctx, cancel := context.WithTimeout(ctx, leaseWatchTimeout)
 	defer cancel()
+	name := w.leaseName
+	if name == "" {
+		name = leaderElectionID
+	}
 	lease, err := w.cs.CoordinationV1().Leases(w.namespace).Get(
-		gctx, leaderElectionID, metav1.GetOptions{})
+		gctx, name, metav1.GetOptions{})
 	switch {
 	case apierrors.IsNotFound(err):
 		return leaseInconclusive

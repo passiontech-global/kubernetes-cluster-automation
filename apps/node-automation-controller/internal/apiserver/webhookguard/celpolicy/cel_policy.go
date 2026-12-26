@@ -16,6 +16,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -32,16 +33,41 @@ const (
 	defaultRecoverCycles    = 2
 )
 
+// PolicyMode returns "audit" when CEL_POLICY_MODE is set to "audit"
+// (case-insensitive) and "enforce" otherwise. In audit mode celpolicy
+// performs zero mutating calls (including critical-NS patches, breaker
+// trips, and Ignore->Fail restores) and exposes violations via
+// node_automation_cel_policy_audit_violation (ADR-108 Stage 2).
+func PolicyMode() string {
+	if strings.EqualFold(strings.TrimSpace(envx.LookupString("CEL_POLICY_MODE", "enforce")), "audit") {
+		return "audit"
+	}
+	return "enforce"
+}
+
+// AuditOnly reports whether celpolicy is running in strictly read-only mode.
+func AuditOnly() bool {
+	return PolicyMode() == "audit"
+}
+
 // CriticalNSEnforceEnabled reads the critical-NS auto-patch gate per
 // sweep (the sanctioned webhookguard hot-reload exception). Default: true.
+// Always false when CEL_POLICY_MODE=audit.
 func CriticalNSEnforceEnabled() bool {
+	if AuditOnly() {
+		return false
+	}
 	return envx.Gate("CEL_POLICY_CRITICAL_NS_ENFORCE_ENABLED", true)
 }
 
 // CircuitBreakerEnabled reads the CEL circuit-breaker trip gate per
 // sweep (the sanctioned webhookguard hot-reload exception). Default: true.
-// Recovery (Ignore -> Fail) still runs when disabled (RestoreOnly parity).
+// Recovery (Ignore -> Fail) still runs when disabled (RestoreOnly parity),
+// unless CEL_POLICY_MODE=audit.
 func CircuitBreakerEnabled() bool {
+	if AuditOnly() {
+		return false
+	}
 	return envx.Gate("CEL_POLICY_CIRCUIT_BREAKER_ENABLED", true)
 }
 
@@ -54,6 +80,7 @@ type Sweeper struct {
 	recoverStreak          state.StreakLedger
 	brokenEmitted          state.GaugeLedger[string]
 	critNSEmitted          state.GaugeLedger[string]
+	auditViolationEmitted  state.GaugeLedger[string]
 	danglingBindingEmitted state.GaugeLedger[string]
 	celExprErrEmitted      state.GaugeLedger[string]
 	psaDriftEmitted        state.GaugeLedger[string]
@@ -160,11 +187,13 @@ func (s *Sweeper) Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 	}
 
 	censuses := []*kindCensus{&valCensus, &mutCensus}
+	s.auditViolationEmitted.Begin()
 	errPolicies, eventErrPolicies, promErrs, evErrUnverifiable, breakerErr := s.sweepCircuitBreaker(ctx, snap, censuses)
 	if breakerErr != nil {
 		errs = append(errs, breakerErr)
 	}
 	s.sweepCriticalNS(ctx, snap, censuses)
+	s.auditViolationEmitted.Prune(metrics.CELPolicyAuditViolation.DeleteLabelValues)
 	s.sweepDanglingAndCELErrors(ctx, snap, censuses, errPolicies, eventErrPolicies, promErrs, evErrUnverifiable)
 	if psaErr := s.sweepPSADrift(ctx, snap); psaErr != nil {
 		errs = append(errs, psaErr)

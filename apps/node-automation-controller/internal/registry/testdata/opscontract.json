@@ -988,6 +988,7 @@
     "node_automation_capi_control_degraded",
     "node_automation_capi_paused_forgotten",
     "node_automation_cel_policy_actions_total",
+    "node_automation_cel_policy_audit_violation",
     "node_automation_cel_policy_binding_dangling",
     "node_automation_cel_policy_circuit_broken",
     "node_automation_cel_policy_critical_ns_exposed",

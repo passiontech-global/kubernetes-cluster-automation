@@ -21,6 +21,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -396,6 +397,9 @@ func (p *operatorWorkqueueCheck) hasRecentPendingHelmSecret(
 
 	items, err := p.listHelmReleaseSecretsMemo(ctx, storageNS, secretMemo)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			return false, nil
+		}
 		return false, err
 	}
 	for i := range items {
