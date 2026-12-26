@@ -480,7 +480,7 @@ func run(sigCtx context.Context, args []string) error {
 			// are exactly the watch-cache-served snapshots the probe
 			// clientset exists for — a dead-holder proof must not
 			// queue behind the shared client's heavier reads.
-			preemptor: &leaderelect.Preemptor{CS: probeCS, Namespace: leaderNS},
+			preemptor: &leaderelect.Preemptor{CS: probeCS, Namespace: leaderNS, LeaseName: effLeaderID},
 			log:       ctrl.Log.WithName("leader-lease-preemptor"),
 		}); err != nil {
 			log.Error(err, "unable to add leader lease preemptor")
