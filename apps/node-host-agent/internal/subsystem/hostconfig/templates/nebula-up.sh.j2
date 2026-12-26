@@ -107,6 +107,9 @@ if [ "$OVERLAY" = nebula ]; then
     esac
     ip route flush table "$t" 2>/dev/null
   done
+{% for p in interdc_pod_cidr_routes | default([]) %}
+  ip route replace {{ p }} dev $DEV proto 199
+{% endfor %}
 fi
 
 # nft nebnat — doi xung tincnat: marker traffic giu identity tunnel,
@@ -121,6 +124,10 @@ for s in {{ interdc_marker_base }}.0; do
     | while read -r h; do nft delete rule ip nebnat post handle $h; done
   nft list chain ip nebnat post 2>/dev/null | grep -q "saddr $s/24 return" \
     || nft insert rule ip nebnat post oifname $DEV ip saddr $s/24 return
+{% if interdc_pod_cidr | default("") != "" %}
+  nft list chain ip nebnat post 2>/dev/null | grep -q "saddr {{ interdc_pod_cidr }} return" \
+    || nft insert rule ip nebnat post oifname $DEV ip saddr {{ interdc_pod_cidr }} return
+{% endif %}
   if ! nft list chain ip nebnat post 2>/dev/null | grep -q "daddr $s/24 snat"; then
     h=$(nft -a list chain ip nebnat post 2>/dev/null \
       | sed -n "s/.*oifname \"$DEV\" snat to {{ interdc_nebula_node.ip }}.*# handle \([0-9]*\).*/\1/p" | head -1)

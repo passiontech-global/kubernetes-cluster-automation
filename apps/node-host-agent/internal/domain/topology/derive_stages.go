@@ -448,13 +448,40 @@ func stageNebulaRelays(t *Topology, c *deriveCtx) {
 	t.NebulaRelayIPs = ips
 }
 
+// parseNonDefaultIPv4CIDR returns the canonical masked CIDR for a valid
+// non-default IPv4 prefix (ones in [1, 32]).
+func parseNonDefaultIPv4CIDR(raw string) (string, bool) {
+	_, ipNet, err := net.ParseCIDR(raw)
+	if err != nil || ipNet.IP.To4() == nil {
+		return "", false
+	}
+	ones, bits := ipNet.Mask.Size()
+	if bits != 32 || ones <= 0 || ones > 32 {
+		return "", false
+	}
+	return ipNet.String(), true
+}
+
 // stageUnsafeRoutes — remote registry ips + relays routed via the
 // remote marker.
 func stageUnsafeRoutes(t *Topology, c *deriveCtx) {
 	t.walkNodes(func(k string, om *jinja.OMap) {
 		nsite, nm := om.Str("site"), nodeNameOf(om)
 		mk, hasMk := t.Markers[nm]
-		if nsite == c.site || nm == "" || nm == c.self || !hasMk {
+		if nm == "" || nm == c.self || !hasMk {
+			return
+		}
+		if pc := om.Str("pod_cidr"); pc != "" {
+			if canon, ok := parseNonDefaultIPv4CIDR(pc); ok {
+				t.PodCIDRRoutes = append(t.PodCIDRRoutes, UnsafeRoute{canon, mk, 100})
+				t.UnsafeRoutes = append(t.UnsafeRoutes, UnsafeRoute{canon, mk, 100})
+			} else {
+				t.Errors = append(t.Errors, fmt.Sprintf(
+					"node %q (mesh %q): invalid pod_cidr %q — unsafe route skipped",
+					k, nm, pc))
+			}
+		}
+		if nsite == c.site {
 			return
 		}
 		if ip := om.Str("ip"); ip != "" {
@@ -489,6 +516,16 @@ func stageCertSubnets(t *Topology, c *deriveCtx) {
 		t.Errors = append(t.Errors, fmt.Sprintf(
 			"node %q (mesh %q): registry entry has no ip — cert SAN subnets incomplete",
 			t.NodeKey, c.self))
+	}
+	if selfPodCIDR := t.Node.Str("pod_cidr"); selfPodCIDR != "" {
+		if canon, ok := parseNonDefaultIPv4CIDR(selfPodCIDR); ok {
+			t.PodCIDR = canon
+			subnets = append(subnets, canon)
+		} else {
+			t.Errors = append(t.Errors, fmt.Sprintf(
+				"node %q (mesh %q): invalid pod_cidr %q — cert SAN subnet skipped",
+				t.NodeKey, c.self, selfPodCIDR))
+		}
 	}
 	for _, r := range t.RelayMap[c.self] {
 		if r.IP == "" {

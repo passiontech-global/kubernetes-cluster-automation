@@ -87,8 +87,10 @@ type Topology struct {
 
 	Lighthouses    []Lighthouse // ordered by node name
 	AmLighthouse   bool
-	AmRelay        bool     // nebula_am_relay — node forwards relay traffic for peers
-	NebulaRelayIPs []string // VPN IPs (markers) of nebula_relays entries, declaration order
+	AmRelay        bool          // nebula_am_relay — node forwards relay traffic for peers
+	NebulaRelayIPs []string      // VPN IPs (markers) of nebula_relays entries, declaration order
+	PodCIDR        string        // optional per-node PodCIDR (e.g. 10.242.11.0/24) for native routing over neb1
+	PodCIDRRoutes  []UnsafeRoute // peer PodCIDRs (incl. same-site) routed directly via neb1
 	UnsafeRoutes   []UnsafeRoute
 	CertSubnets    []string
 	BwAuditTargets []AuditTarget

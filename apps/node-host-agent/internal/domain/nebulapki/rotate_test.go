@@ -356,6 +356,7 @@ func TestBuildDesiredSpecsUnsafeNetworksBitsTieBreakAndLabelEscape(t *testing.T)
 		"n1": map[string]any{
 			"name":       "node_01",
 			"ip":         "147.93.159.10",
+			"pod_cidr":   "10.242.11.5/24",
 			"nebula_key": b64Key32(1),
 			"relay":      []any{"10.0.0.0/24", "10.0.0.0/16", "10.0.0.0/8"},
 		},
@@ -364,9 +365,20 @@ func TestBuildDesiredSpecsUnsafeNetworksBitsTieBreakAndLabelEscape(t *testing.T)
 	if err != nil {
 		t.Fatalf("BuildDesiredSpecs: %v", err)
 	}
-	want := []string{"10.0.0.0/8", "10.0.0.0/16", "10.0.0.0/24", "147.93.159.10/32"}
+	want := []string{"10.0.0.0/8", "10.0.0.0/16", "10.0.0.0/24", "10.242.11.0/24", "147.93.159.10/32"}
 	if !slices.Equal(specs[0].UnsafeNetworks, want) {
 		t.Fatalf("UnsafeNetworks = %v, want %v", specs[0].UnsafeNetworks, want)
+	}
+
+	if _, err := BuildDesiredSpecs(map[string]any{
+		"bad": map[string]any{
+			"name":       "bad_01",
+			"ip":         "147.93.159.11",
+			"pod_cidr":   "0.0.0.0/0",
+			"nebula_key": b64Key32(2),
+		},
+	}, defaults); err == nil {
+		t.Fatalf("expected error for default pod_cidr 0.0.0.0/0")
 	}
 
 	out := RenderRotateMetrics(map[string]string{

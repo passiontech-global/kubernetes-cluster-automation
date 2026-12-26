@@ -64,6 +64,8 @@ type TemplateView struct {
 	AmRelay              bool
 	NebulaRelays         *jinja.List
 	UnsafeRoutes         *jinja.List
+	PodCIDR              string
+	PodCIDRRoutes        *jinja.List
 	RelayMap             *jinja.OMap
 	Targets              *jinja.List
 	EgressRelays         *jinja.List
@@ -197,6 +199,11 @@ func (t *Topology) TemplateContext(opts TemplateOptions) *TemplateView {
 		markTable = ""
 	}
 
+	podCIDRRouteList := make([]string, 0, len(t.PodCIDRRoutes))
+	for _, pr := range t.PodCIDRRoutes {
+		podCIDRRouteList = append(podCIDRRouteList, pr.Route)
+	}
+
 	return &TemplateView{
 		InterDCNode:          t.Node,
 		InterDCNodes:         t.Nodes,
@@ -215,6 +222,8 @@ func (t *Topology) TemplateContext(opts TemplateOptions) *TemplateView {
 		AmRelay:              t.AmRelay,
 		NebulaRelays:         &jinja.List{V: strSliceToAny(t.NebulaRelayIPs)},
 		UnsafeRoutes:         &jinja.List{V: routes},
+		PodCIDR:              t.PodCIDR,
+		PodCIDRRoutes:        &jinja.List{V: strSliceToAny(podCIDRRouteList)},
 		RelayMap:             relayMap,
 		Targets:              &jinja.List{V: strSliceToAny(t.Targets)},
 		EgressRelays:         &jinja.List{V: strSliceToAny(t.EgressRelays)},
@@ -273,6 +282,8 @@ func (v *TemplateView) ToMap() map[string]any {
 		"interdc_nebula_am_relay":      v.AmRelay,
 		"interdc_nebula_relays":        v.NebulaRelays,
 		"interdc_nebula_unsafe_routes": v.UnsafeRoutes,
+		"interdc_pod_cidr":             v.PodCIDR,
+		"interdc_pod_cidr_routes":      v.PodCIDRRoutes,
 		"interdc_relay_map":            v.RelayMap,
 		"interdc_targets":              v.Targets,
 		"interdc_egress_relays":        v.EgressRelays,

@@ -94,6 +94,12 @@ func RouteDelHost(int, net.IP, int) error { return errNotLinux }
 // RouteReplaceDefault refuses off Linux.
 func RouteReplaceDefault(int, string, net.IP, int) error { return errNotLinux }
 
+// RouteReplaceCIDRDev refuses off Linux.
+func RouteReplaceCIDRDev(int, *net.IPNet, string) error { return errNotLinux }
+
+// RouteSyncOwnedCIDRDev refuses off Linux.
+func RouteSyncOwnedCIDRDev(int, []*net.IPNet, string) error { return errNotLinux }
+
 // RouteFlushTable refuses off Linux.
 func RouteFlushTable(int, int) error { return errNotLinux }
 
@@ -162,6 +168,12 @@ func (*RouteSession) RouteDelHost(net.IP, int) error { return errNotLinux }
 
 // RouteReplaceDefault refuses off Linux.
 func (*RouteSession) RouteReplaceDefault(string, net.IP, int) error { return errNotLinux }
+
+// RouteReplaceCIDRDev refuses off Linux.
+func (*RouteSession) RouteReplaceCIDRDev(*net.IPNet, string) error { return errNotLinux }
+
+// RouteSyncOwnedCIDRDev refuses off Linux.
+func (*RouteSession) RouteSyncOwnedCIDRDev([]*net.IPNet, string) error { return errNotLinux }
 
 // RouteFlushTable refuses off Linux.
 func (*RouteSession) RouteFlushTable(int) error { return errNotLinux }

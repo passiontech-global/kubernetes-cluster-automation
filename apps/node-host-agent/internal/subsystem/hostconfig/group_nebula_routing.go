@@ -40,6 +40,12 @@ func (c *cyc) validateNebulaRoutingVars() (string, string, string, string, strin
 	for _, tgt := range append(append([]string{}, t.Targets...), t.EgressRelays...) {
 		safe = c.shIPCIDR("routing target", tgt) && safe
 	}
+	if t.PodCIDR != "" {
+		safe = c.shIPCIDR("node pod_cidr", t.PodCIDR) && safe
+	}
+	for _, pr := range t.PodCIDRRoutes {
+		safe = c.shIPCIDR("peer pod_cidr", pr.Route) && safe
+	}
 	for _, e := range t.RelayMap[t.MeshName] {
 		safe = c.shIPCIDR("relay ip", e.IP) && safe
 	}
@@ -140,6 +146,21 @@ func (c *cyc) nebulaRouting() {
 					logger().Warn("T5b: route flush marker table failed",
 						"table", markID, "error", err)
 				}
+			}
+		}
+
+		if nl != nil && nl.RouteSyncOwnedCIDRDev != nil {
+			var wantPodDsts []*net.IPNet
+			if devExists && c.t.Overlay == "nebula" {
+				for _, pr := range c.t.PodCIDRRoutes {
+					if dst := parseIPv4Net(pr.Route); dst != nil {
+						wantPodDsts = append(wantPodDsts, dst)
+					}
+				}
+			}
+			if err := nl.RouteSyncOwnedCIDRDev(wantPodDsts, dev); err != nil {
+				logger().Warn("T5b: route sync pod_cidr failed",
+					"count", len(wantPodDsts), "dev", dev, "error", err)
 			}
 		}
 
@@ -353,6 +374,11 @@ func (c *cyc) sweepDisabledNebulaNetlink(pub, mark, mb string) {
 			del.Dst = mbCIDR
 			ruleDelBestEffort(snl, del)
 		}
+		if snl.RouteSyncOwnedCIDRDev != nil {
+			if err := snl.RouteSyncOwnedCIDRDev(nil, c.nebDev()); err != nil {
+				logger().Warn("T5b/disable: route sync pod_cidr cleanup failed", "error", err)
+			}
+		}
 		if snl.RouteFlushTable != nil {
 			if err := snl.RouteFlushTable(pubID); err != nil {
 				logger().Warn("T5b/disable: route flush pub table failed", "table", pubID, "error", err)
@@ -411,7 +437,7 @@ func (c *cyc) convergeNebnatNFT(dev, pubIP, mkIP, mb string) {
 	for _, e := range relays {
 		relayIPs = append(relayIPs, e.IP)
 	}
-	want := desiredNebnatRules(dev, pubIP, mkIP, mb, relayIPs)
+	want := desiredNebnatRules(dev, pubIP, mkIP, mb, relayIPs, c.t.PodCIDR)
 	got := parseNebnatChainRules(out)
 	if slices.Equal(got, want) {
 		return
@@ -427,13 +453,18 @@ func (c *cyc) convergeNebnatNFT(dev, pubIP, mkIP, mb string) {
 	}
 }
 
-func desiredNebnatRules(dev, pubIP, mkIP, mb string, relayIPs []string) []string {
-	rules := make([]string, 0, 3+2*len(relayIPs))
-	// Relay saddr bypasses and marker saddr return run BEFORE SNAT rules.
+func desiredNebnatRules(dev, pubIP, mkIP, mb string, relayIPs []string, selfPodCIDR ...string) []string {
+	rules := make([]string, 0, 4+2*len(relayIPs))
+	// Relay saddr bypasses and marker/pod_cidr saddr return run BEFORE SNAT rules.
 	for _, ip := range relayIPs {
 		rules = append(rules, fmt.Sprintf(`oifname %q ip saddr %s return`, dev, ip))
 	}
 	rules = append(rules, fmt.Sprintf(`oifname %q ip saddr %s.0/24 return`, dev, mb))
+	for _, pc := range selfPodCIDR {
+		if pc != "" {
+			rules = append(rules, fmt.Sprintf(`oifname %q ip saddr %s return`, dev, pc))
+		}
+	}
 	// Marker subnet daddr SNAT precedes catch-all oifname SNAT so marker traffic keeps mkIP.
 	rules = append(rules, fmt.Sprintf(`oifname %q ip daddr %s.0/24 snat to %s`, dev, mb, mkIP))
 	rules = append(rules, fmt.Sprintf(`oifname %q snat to %s`, dev, pubIP))

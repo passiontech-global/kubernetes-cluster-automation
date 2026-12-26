@@ -173,16 +173,18 @@ type Config struct {
 // nebula overlay routing and teardown so tests can swap an in-memory
 // implementation.
 type NebulaNetlink struct {
-	WithSession         func(fn func(*NebulaNetlink) error) error
-	LinkExists          func(name string) (bool, error)
-	Rules               func() ([]netlinkx.Rule, error)
-	RuleAdd             func(rule netlinkx.Rule) error
-	RuleDel             func(rule netlinkx.Rule) error
-	RouteGetVia         func(dst net.IP, mark uint32) (net.IP, error)
-	RouteDelHost        func(dst net.IP, table int) error
-	RouteReplaceDefault func(dev string, src net.IP, table int) error
-	RouteFlushTable     func(table int) error
-	RouteTablesForDev   func(dev string) ([]int, error)
+	WithSession           func(fn func(*NebulaNetlink) error) error
+	LinkExists            func(name string) (bool, error)
+	Rules                 func() ([]netlinkx.Rule, error)
+	RuleAdd               func(rule netlinkx.Rule) error
+	RuleDel               func(rule netlinkx.Rule) error
+	RouteGetVia           func(dst net.IP, mark uint32) (net.IP, error)
+	RouteDelHost          func(dst net.IP, table int) error
+	RouteReplaceDefault   func(dev string, src net.IP, table int) error
+	RouteReplaceCIDRDev   func(dst *net.IPNet, dev string) error
+	RouteSyncOwnedCIDRDev func(dsts []*net.IPNet, dev string) error
+	RouteFlushTable       func(table int) error
+	RouteTablesForDev     func(dev string) ([]int, error)
 }
 
 func (c *Config) applyDefaults() {
@@ -271,14 +273,16 @@ func (c *Config) applyDefaults() {
 				WithSession: func(fn func(*NebulaNetlink) error) error {
 					return netlinkx.WithRouteSession(1, func(s *netlinkx.RouteSession) error {
 						snl := &NebulaNetlink{
-							LinkExists:          s.LinkExists,
-							Rules:               s.RulesV4,
-							RuleAdd:             s.RuleAdd,
-							RuleDel:             s.RuleDel,
-							RouteDelHost:        s.RouteDelHost,
-							RouteReplaceDefault: s.RouteReplaceDefault,
-							RouteFlushTable:     s.RouteFlushTable,
-							RouteTablesForDev:   s.RouteTablesForDev,
+							LinkExists:            s.LinkExists,
+							Rules:                 s.RulesV4,
+							RuleAdd:               s.RuleAdd,
+							RuleDel:               s.RuleDel,
+							RouteDelHost:          s.RouteDelHost,
+							RouteReplaceDefault:   s.RouteReplaceDefault,
+							RouteReplaceCIDRDev:   s.RouteReplaceCIDRDev,
+							RouteSyncOwnedCIDRDev: s.RouteSyncOwnedCIDRDev,
+							RouteFlushTable:       s.RouteFlushTable,
+							RouteTablesForDev:     s.RouteTablesForDev,
 						}
 						if !customRouteGetVia {
 							snl.RouteGetVia = s.RouteGetVia
@@ -303,6 +307,12 @@ func (c *Config) applyDefaults() {
 				},
 				RouteReplaceDefault: func(dev string, src net.IP, table int) error {
 					return netlinkx.RouteReplaceDefault(1, dev, src, table)
+				},
+				RouteReplaceCIDRDev: func(dst *net.IPNet, dev string) error {
+					return netlinkx.RouteReplaceCIDRDev(1, dst, dev)
+				},
+				RouteSyncOwnedCIDRDev: func(dsts []*net.IPNet, dev string) error {
+					return netlinkx.RouteSyncOwnedCIDRDev(1, dsts, dev)
 				},
 				RouteFlushTable: func(table int) error {
 					return netlinkx.RouteFlushTable(1, table)
