@@ -249,8 +249,9 @@ func TestDescribe(t *testing.T) {
 	// + 1 W17-P2-9 system daemon CPU ratio desc.
 	// + 4 Wave 19 (#6) daemon oom_score_adj + Dirty/Writeback/posture drift descs.
 	// + 1 Wave 20 (W20-13) Localhost seccomp/AppArmor profile drift desc.
-	if got := len(ch); got != 105 {
-		t.Fatalf("Describe emitted %d descs want 105", got)
+	// + 1 kernel reboot pending desc (node_host_agent_kernel_reboot_pending).
+	if got := len(ch); got != 106 {
+		t.Fatalf("Describe emitted %d descs want 106", got)
 	}
 }
 

@@ -281,6 +281,12 @@ func (g *fenceReadinessGuard) scanFenceReadiness(
 	}
 
 	parsedTemplates := fencecfg.ParseTemplates(templates)
+	var nhcObjs []unstructured.Unstructured
+	if sc.Deps.Dyn != nil {
+		if items, nerr := sc.Deps.SafeAllUnstructured(ctx, k8smeta.GVRNodeHealthCheck); nerr == nil {
+			nhcObjs = items
+		}
+	}
 	secretCache := make(map[fencecfg.SecretRef]*corev1.Secret)
 	var getSecret fencecfg.SecretGetter
 	if sc.Deps.CS != nil {
@@ -297,7 +303,8 @@ func (g *fenceReadinessGuard) scanFenceReadiness(
 	}
 	for i := range parsedTemplates {
 		tmpl := &parsedTemplates[i]
-		matchingWorkers := fencecfg.FilterNodesBySelector(readyWorkers, tmpl.Selector)
+		effSel := fencecfg.EffectiveSelectorForTemplate(tmpl, nhcObjs)
+		matchingWorkers := fencecfg.FilterNodesBySelector(readyWorkers, effSel)
 		if len(matchingWorkers) == 0 {
 			continue
 		}

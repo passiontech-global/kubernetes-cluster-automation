@@ -274,3 +274,32 @@ func TestSetupWiresNodeReader(t *testing.T) {
 		t.Fatalf("manager client CRD list calls = %d, want 1 (nodeReader wired by Setup)", spy.crdListCalls)
 	}
 }
+
+func TestCABundleContainsSource(t *testing.T) {
+	now := time.Now()
+	oldCA := makeCertPEM(t, now.Add(30*24*time.Hour))
+	newCA := makeCertPEM(t, now.Add(90*24*time.Hour))
+	otherCA := makeCertPEM(t, now.Add(60*24*time.Hour))
+	combined := append(append([]byte{}, oldCA...), newCA...)
+
+	cases := []struct {
+		name   string
+		bundle []byte
+		source []byte
+		want   bool
+	}{
+		{"single exact match", newCA, newCA, true},
+		{"multi-PEM rotation overlap match", combined, newCA, true},
+		{"multi-PEM missing active CA", combined, otherCA, false},
+		{"malformed bundle PEM", []byte("not-a-pem"), newCA, false},
+		{"malformed source PEM", combined, []byte("not-a-pem"), false},
+		{"empty bundle", nil, newCA, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := caBundleContainsSource(tc.bundle, tc.source); got != tc.want {
+				t.Fatalf("caBundleContainsSource() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

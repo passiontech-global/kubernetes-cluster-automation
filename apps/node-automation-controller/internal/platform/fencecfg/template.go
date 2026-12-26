@@ -214,6 +214,102 @@ func FilterNodesBySelector(nodes []corev1.Node, sel labels.Selector) []corev1.No
 	return out
 }
 
+type unionSelector []labels.Selector
+
+func (u unionSelector) Matches(l labels.Labels) bool {
+	for _, s := range u {
+		if s.Matches(l) {
+			return true
+		}
+	}
+	return false
+}
+func (u unionSelector) Empty() bool                               { return len(u) == 0 }
+func (u unionSelector) String() string                            { return "unionSelector" }
+func (u unionSelector) Add(...labels.Requirement) labels.Selector { return u }
+func (u unionSelector) Requirements() (labels.Requirements, bool) { return nil, false }
+func (u unionSelector) DeepCopySelector() labels.Selector {
+	cp := make(unionSelector, len(u))
+	for i, s := range u {
+		cp[i] = s.DeepCopySelector()
+	}
+	return cp
+}
+func (u unionSelector) RequiresExactMatch(string) (string, bool) { return "", false }
+
+// EffectiveSelectorForTemplate returns tmpl.Selector when it is already
+// scoped (non-empty). Otherwise it inspects nhcs for NodeHealthCheck objects
+// referencing tmpl via spec.remediationTemplate or
+// spec.escalatingRemediations[*].remediationTemplate and returns the union of
+// their spec.selector matchers. Falls back to tmpl.Selector (Everything) when
+// no referencing NHC defines a selector.
+func EffectiveSelectorForTemplate(tmpl *Template, nhcs []unstructured.Unstructured) labels.Selector {
+	if tmpl == nil {
+		return labels.Everything()
+	}
+	if tmpl.Selector != nil && !tmpl.Selector.Empty() {
+		return tmpl.Selector
+	}
+	if tmpl.Obj == nil || len(nhcs) == 0 {
+		return tmpl.Selector
+	}
+	tNS, tName := tmpl.Obj.GetNamespace(), tmpl.Obj.GetName()
+	var sels []labels.Selector
+	for i := range nhcs {
+		nhc := &nhcs[i]
+		if !nhcReferencesTemplate(nhc.Object, tNS, tName) {
+			continue
+		}
+		specMap, _ := nhc.Object["spec"].(map[string]any)
+		sel := parseTemplateNodeSelector(specMap)
+		if sel == nil || sel.Empty() {
+			return labels.Everything()
+		}
+		sels = append(sels, sel)
+	}
+	switch len(sels) {
+	case 0:
+		return tmpl.Selector
+	case 1:
+		return sels[0]
+	default:
+		return unionSelector(sels)
+	}
+}
+
+func nhcReferencesTemplate(nhcObj map[string]any, tmplNS, tmplName string) bool {
+	specMap, _ := nhcObj["spec"].(map[string]any)
+	if specMap == nil {
+		return false
+	}
+	matchRef := func(ref map[string]any) bool {
+		if ref == nil {
+			return false
+		}
+		kind, _ := ref["kind"].(string)
+		name, _ := ref["name"].(string)
+		ns, _ := ref["namespace"].(string)
+		return strings.EqualFold(kind, "FenceAgentsRemediationTemplate") &&
+			name == tmplName &&
+			(tmplNS == "" || ns == "" || ns == tmplNS)
+	}
+	if rt, ok := specMap["remediationTemplate"].(map[string]any); ok && matchRef(rt) {
+		return true
+	}
+	if esc, ok := specMap["escalatingRemediations"].([]any); ok {
+		for _, item := range esc {
+			im, _ := item.(map[string]any)
+			if im == nil {
+				continue
+			}
+			if rt, ok := im["remediationTemplate"].(map[string]any); ok && matchRef(rt) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ParseTemplate parses one FenceAgentsRemediationTemplate unstructured object
 // into a normalized Template. Unsupported or missing agents leave Provider empty.
 func ParseTemplate(obj *unstructured.Unstructured) Template {

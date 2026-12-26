@@ -22,6 +22,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -265,6 +267,7 @@ type Deps struct {
 	ImageGCLastSuccessTimestamp prometheus.Gauge
 	ImageGCCandidates           prometheus.Gauge
 	ImageGCRemovedTotal         *prometheus.CounterVec // reason="watermark|periodic"
+	ImageGCErrorsTotal          *prometheus.CounterVec // stage="images|containers|rm"
 	// Wave-7 self-healing guards — Prometheus gauges registered on /metrics.
 	CgroupMemoryHighThrottledPods prometheus.Gauge // pods experiencing silent memory.high throttling
 	OrphanSnapshotBytes           prometheus.Gauge // bytes held by orphaned containerd overlayfs snapshots
@@ -331,6 +334,59 @@ func (d *Deps) CycleProcFDs(e *CycleEnv) ProcFDSnapshot {
 		e.procFDsDone = true
 	}
 	return snap
+}
+
+// CPUPSIOverloaded reads <ProcRoot>/pressure/cpu `some avg60` (memoized onto
+// CycleEnv when MemoPodCgroup is enabled) and reports whether it meets or
+// exceeds Pressure.CPUPSIBackoffAvg60 (default 40.0). Missing/unreadable files
+// return (0, false) so non-PSI hosts/tests never defer erroneously.
+func (d *Deps) CPUPSIOverloaded(e *CycleEnv) (avg60 float64, overloaded bool) {
+	if d == nil {
+		return 0, false
+	}
+	thresh := d.Cfg.Pressure.CPUPSIBackoffAvg60
+	if thresh <= 0 {
+		thresh = defaultCPUPSIBackoffAvg60
+	}
+	if e != nil && e.MemoPodCgroup && e.cpuPSIDone {
+		return e.cpuPSIAvg60, e.cpuPSIOK && e.cpuPSIAvg60 >= thresh
+	}
+	procRoot := d.Cfg.ProcRoot
+	if procRoot == "" {
+		return 0, false
+	}
+	val, ok := readCPUPSISomeAvg60(filepath.Join(procRoot, "pressure", "cpu"))
+	if e != nil && e.MemoPodCgroup {
+		e.cpuPSIDone = true
+		e.cpuPSIOK = ok
+		e.cpuPSIAvg60 = val
+	}
+	return val, ok && val >= thresh
+}
+
+func readCPUPSISomeAvg60(path string) (float64, bool) {
+	b, err := os.ReadFile(path) // #nosec G304 -- procfs path rooted under configured ProcRoot
+	if err != nil {
+		return 0, false
+	}
+	for line := range strings.SplitSeq(string(b), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] != "some" {
+			continue
+		}
+		for _, kv := range fields[1:] {
+			k, v, ok := strings.Cut(kv, "=")
+			if !ok || k != "avg60" {
+				continue
+			}
+			f, err := strconv.ParseFloat(v, 64)
+			if err != nil {
+				return 0, false
+			}
+			return f, true
+		}
+	}
+	return 0, false
 }
 
 // FreshProcFDs performs an uncached /proc/<pid>/fd scan bypassing CycleEnv

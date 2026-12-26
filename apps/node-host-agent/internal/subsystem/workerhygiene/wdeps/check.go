@@ -266,6 +266,9 @@ type CycleEnv struct {
 
 	procFDs     ProcFDSnapshot
 	procFDsDone bool
+	cpuPSIDone  bool
+	cpuPSIOK    bool
+	cpuPSIAvg60 float64
 }
 
 // NetnsUDPDiag holds one pod netns's UDP sock_diag result from a shared

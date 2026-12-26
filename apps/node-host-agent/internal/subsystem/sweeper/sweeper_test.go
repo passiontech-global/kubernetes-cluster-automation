@@ -192,6 +192,24 @@ func TestSkipPVStillBound(t *testing.T) {
 	}
 }
 
+func TestSkipBoundPVYoungerThanMinAgeLogsPVInUseNotTooYoung(t *testing.T) {
+	pv := mkPV(pvcUUID, "Bound", corev1.PersistentVolumeReclaimDelete, "", "")
+	s, base, _ := fixture(t, nhatestutil.FakeKube(pv))
+	dir := mkPVC(t, base, pvcUUID, 10*time.Minute) // younger than MinAge, yet Bound
+
+	s.Sweep(context.Background())
+
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("dir removed while PV Bound: %v", err)
+	}
+	if got := skipCount(t, s, skipPVInUse); got != 1 {
+		t.Fatalf("pv_in_use skips=%v want 1", got)
+	}
+	if got := skipCount(t, s, skipTooYoung); got != 0 {
+		t.Fatalf("too_young skips=%v want 0 for Bound PV", got)
+	}
+}
+
 func TestReleasedPVClaimRefGoneDeletesPVAndDir(t *testing.T) {
 	pv := mkPV(pvcUUID, "Released", corev1.PersistentVolumeReclaimDelete, "app", "data")
 	pv.Finalizers = []string{"kubernetes.io/pv-protection"}

@@ -193,6 +193,14 @@ func (s *Sweeper) sweepCandidate(
 		return false
 	}
 	pv, pvPresent := pvByName[name]
+	// Skip active Bound/Retain PVs at Debug before MinAge so live workloads
+	// with fresh mtimes never emit misleading "younger than min age" INFO lines.
+	if pvPresent && (pv.Status.Phase != corev1.VolumeReleased || pv.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimDelete) {
+		log.Debug("SKIP: PV in use or retained", "dir", name,
+			"phase", pv.Status.Phase, "reclaimPolicy", pv.Spec.PersistentVolumeReclaimPolicy)
+		s.skips.WithLabelValues(skipPVInUse).Inc()
+		return false
+	}
 
 	// Dir must be older than MinAge — avoids racing PV provisioning.
 	info, err := d.Info()

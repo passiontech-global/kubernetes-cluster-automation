@@ -825,3 +825,53 @@ func TestMissingImagePullSecretOCIImageVolume(t *testing.T) {
 		t.Fatalf("did not expect gauge for public OCI ImageVolume, got %v", m)
 	}
 }
+
+func TestPullSecretUnusedServiceAccountBoilerplate(t *testing.T) {
+	t.Cleanup(func() {
+		imagePullSecretUnusedMissingGauge.DeleteLabelValues("empty-ns", "registry-secret")
+		imagePullSecretUnusedMissingGauge.DeleteLabelValues("public-ns", "registry-secret")
+		imagePullSecretUnhealthyGauge.DeleteLabelValues("private-ns", "registry-secret", "missing")
+	})
+
+	saEmpty := &corev1.ServiceAccount{
+		ObjectMeta:       metav1.ObjectMeta{Namespace: "empty-ns", Name: "default"},
+		ImagePullSecrets: []corev1.LocalObjectReference{{Name: "registry-secret"}},
+	}
+	saPublic := &corev1.ServiceAccount{
+		ObjectMeta:       metav1.ObjectMeta{Namespace: "public-ns", Name: "default"},
+		ImagePullSecrets: []corev1.LocalObjectReference{{Name: "registry-secret"}},
+	}
+	podPublic := probetest.PodWithPhase("public-ns", "web", corev1.PodRunning, true, time.Hour)
+	podPublic.Spec.Containers = []corev1.Container{{Name: "app", Image: "ghcr.io/org/app:v1"}}
+
+	saPrivate := &corev1.ServiceAccount{
+		ObjectMeta:       metav1.ObjectMeta{Namespace: "private-ns", Name: "default"},
+		ImagePullSecrets: []corev1.LocalObjectReference{{Name: "registry-secret"}},
+	}
+	podPrivate := probetest.PodWithPhase("private-ns", "api", corev1.PodRunning, true, time.Hour)
+	podPrivate.Spec.Containers = []corev1.Container{{Name: "app", Image: "registry.passiontech.xyz/app/api:v1"}}
+
+	cs := fake.NewSimpleClientset(saEmpty, saPublic, podPublic, saPrivate, podPrivate)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewImagePullSecretAuditorCheck(p))
+	if res.Pass {
+		t.Fatal("expected FAIL because private-ns/api pulls a private image with missing registry-secret")
+	}
+	if m := probetest.FindMetric(t, "node_automation_imagepull_secret_unhealthy", map[string]string{
+		"namespace": "private-ns", "secret": "registry-secret", "reason": "missing",
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected unhealthy missing=1 for private-ns, got %v", m)
+	}
+	for _, ns := range []string{"empty-ns", "public-ns"} {
+		if m := probetest.FindMetric(t, "node_automation_imagepull_secret_unhealthy", map[string]string{
+			"namespace": ns, "secret": "registry-secret", "reason": "missing",
+		}); m != nil {
+			t.Fatalf("did not expect unhealthy missing alert for boilerplate SA in %s, got %v", ns, m)
+		}
+		if m := probetest.FindMetric(t, "node_automation_imagepull_secret_unused_missing", map[string]string{
+			"namespace": ns, "secret": "registry-secret",
+		}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected unused_missing=1 for %s, got %v", ns, m)
+		}
+	}
+}

@@ -59,6 +59,15 @@ func (c *CtrBloatObserveCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	if c.d.Gated(e, wdeps.CheckCtrBloatObserve) {
 		return
 	}
+	if avg60, overloaded := c.d.CPUPSIOverloaded(e); overloaded {
+		if c.d.State != nil {
+			c.d.State.SuspectLog("ctr-bloat-observe-cpu-backoff",
+				fmt.Sprintf("deferring containerd bloat observe sweep under CPU PSI pressure (some avg60=%.1f)", avg60),
+				15*time.Minute)
+		}
+		c.d.CycleResult(wdeps.CheckCtrBloatObserve, "ok")
+		return
+	}
 
 	now := c.d.Cfg.Seams.Host.Clock.Now()
 	ctrReady := c.ctrQueryable()

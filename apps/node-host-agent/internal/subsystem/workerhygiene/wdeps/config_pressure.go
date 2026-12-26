@@ -19,6 +19,7 @@ type PressureConfig struct {
 	DStateStormThreshold  int     // total D-state procs → storm latch (5)
 	ZombieStormThreshold  int     // defunct children of one parent → storm
 	PSIFullAvg60          float64 // PSI memory full avg60 percent (25)
+	CPUPSIBackoffAvg60    float64 // PSI cpu some avg60 percent to defer non-critical sweeps (40)
 	MemFreeMinRatio       float64 // free-mem ratio floor (0.08)
 	PSIEarlyMemAvailRatio float64 // early MemAvailable ratio threshold (0.12)
 	PSIEarlyEvictEnabled  bool    // opt-in eviction at PSIEarlyMemAvailRatio instead of MemFreeMinRatio
@@ -43,6 +44,9 @@ func (p *PressureConfig) applyDefaults() {
 	}
 	if p.PSIFullAvg60 <= 0 {
 		p.PSIFullAvg60 = defaultPSIFullAvg60
+	}
+	if p.CPUPSIBackoffAvg60 <= 0 {
+		p.CPUPSIBackoffAvg60 = defaultCPUPSIBackoffAvg60
 	}
 	if p.MemFreeMinRatio <= 0 {
 		p.MemFreeMinRatio = defaultMemFreeMinRatio

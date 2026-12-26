@@ -241,6 +241,8 @@ type Config struct {
 
 	// Wave-14A: age threshold for <HostRoot>/var/run/reboot-required.
 	RebootRequiredMaxAge time.Duration
+	// BootDir holds installed kernels (vmlinuz-*); defaults to <HostRoot>/boot.
+	BootDir string
 
 	// Wave-15 guards: P0-2 kubelet posture, P1-3 orphan RBD & dm-multipath,
 	// P1-4 conntrack hashsize ratio (+ opt-in live grow) & IPVS conn_reuse_mode.
@@ -445,6 +447,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.ProcRoot == "" {
 		c.ProcRoot = defaultProcRoot
+	}
+	if c.BootDir == "" {
+		c.BootDir = filepath.Join(c.HostRoot, "boot")
 	}
 	if c.IPVSFile == "" {
 		c.IPVSFile = filepath.Join(c.ProcRoot, "1", "net", "ip_vs")

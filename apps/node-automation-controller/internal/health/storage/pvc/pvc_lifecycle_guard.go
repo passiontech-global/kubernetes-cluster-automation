@@ -76,6 +76,11 @@ var (
 		Help: "1 while a non-terminating PersistentVolume remains Released older than NODE_AUTOMATION_PV_RELEASED_MAX_AGE.",
 	}, []string{"pv", "storageclass"})
 
+	pvReleasedDecommissionedNodeGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_pv_released_decommissioned_node",
+		Help: "1 while a Released local/node-pinned PersistentVolume references only nonexistent (decommissioned) Nodes.",
+	}, []string{"pv", "storageclass", "node"})
+
 	storageClassDefaultAnomalyGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "node_automation_storageclass_default_anomaly",
 		Help: "1 when default StorageClass count != 1 (multiple_defaults or zero_defaults).",
@@ -142,6 +147,7 @@ func init() {
 		pvcPendingDeadlockGauge,
 		podFSGroupStallGauge,
 		pvReleasedStaleGauge,
+		pvReleasedDecommissionedNodeGauge,
 		storageClassDefaultAnomalyGauge,
 		rwoRollingUpdateDeadlockGauge,
 		csiVolumePressureGauge,
@@ -177,6 +183,7 @@ type pvcLifecycleGuardCheck struct {
 	fsgroupEmitted        state.GaugeLedger[string]
 	runtimeFSGroupEmitted state.GaugeLedger[string]
 	pvEmitted             state.GaugeLedger[string]
+	pvDecommEmitted       state.GaugeLedger[string]
 	scDefaultEmitted      state.GaugeLedger[string]
 	rwoEmitted            state.GaugeLedger[string]
 	csiEmitted            state.GaugeLedger[string]
@@ -235,11 +242,11 @@ func (c *pvcLifecycleGuardCheck) run(ctx context.Context, sc *probefw.SweepConte
 	c.orphanSTSHeals.PruneExpired(now, orphanSTSPVCCooldown)
 	c.g9EscalateCooldown.PruneExpired(now, pvcScaledDownSTSEscalateCool)
 
-	var pendingRep, fsgroupRep, runtimeFSGroupRep, pvRep, scDefaultRep, rwoRep, csiRep, orphanSTSRep, scaledDownSTSRep, populatorRep, capacityRep, zoneAffinityRep, fsgroupPostureRep, csiSELinuxRep, reclaimDeleteRep probefw.SweepReport
+	var pendingRep, fsgroupRep, runtimeFSGroupRep, pvRep, pvDecommRep, scDefaultRep, rwoRep, csiRep, orphanSTSRep, scaledDownSTSRep, populatorRep, capacityRep, zoneAffinityRep, fsgroupPostureRep, csiSELinuxRep, reclaimDeleteRep probefw.SweepReport
 	summaryRep := &sc.Report
 
 	c.scanPVCsAndFSGroup(ctx, log, now, &pendingRep, &fsgroupRep, &runtimeFSGroupRep, summaryRep)
-	c.scanReleasedPVs(ctx, log, now, &pvRep, summaryRep)
+	c.scanReleasedPVs(ctx, log, now, &pvRep, &pvDecommRep, summaryRep)
 	c.scanDefaultStorageClasses(ctx, log, now, &scDefaultRep, summaryRep)
 	c.scanRWORollingUpdateDeadlocks(ctx, log, now, &rwoRep, summaryRep)
 	c.scanCSINodeVolumePressure(ctx, log, now, &csiRep, summaryRep)
@@ -253,6 +260,7 @@ func (c *pvcLifecycleGuardCheck) run(ctx context.Context, sc *probefw.SweepConte
 	fsgroupRep.Close(&c.fsgroupEmitted, podFSGroupStallGauge.DeleteLabelValues)
 	runtimeFSGroupRep.Close(&c.runtimeFSGroupEmitted, pvcRuntimeFSGroupStallPostureGauge.DeleteLabelValues)
 	pvRep.Close(&c.pvEmitted, pvReleasedStaleGauge.DeleteLabelValues)
+	pvDecommRep.Close(&c.pvDecommEmitted, pvReleasedDecommissionedNodeGauge.DeleteLabelValues)
 	scDefaultRep.Close(&c.scDefaultEmitted, storageClassDefaultAnomalyGauge.DeleteLabelValues)
 	rwoRep.Close(&c.rwoEmitted, rwoRollingUpdateDeadlockGauge.DeleteLabelValues)
 	csiRep.Close(&c.csiEmitted, csiVolumePressureGauge.DeleteLabelValues)

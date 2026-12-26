@@ -638,3 +638,54 @@ func TestParseTemplateResolvesSharedSecretName(t *testing.T) {
 		t.Fatalf("creds[api-key] = %q, want %q", creds["api-key"], "secret-key")
 	}
 }
+
+func TestEffectiveSelectorForTemplateUsesNHCSelectors(t *testing.T) {
+	t.Parallel()
+
+	tmpl := ParseTemplate(makeTemplateObj("operators", "far-datahub-template", "fence_datahub", "dh-sec",
+		nil, map[string]any{"dh-01": "10.0.0.1"}, nil))
+	nhc := unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "remediation.medik8s.io/v1alpha1",
+			"kind":       "NodeHealthCheck",
+			"metadata":   map[string]any{"name": "nhc-datahub"},
+			"spec": map[string]any{
+				"selector": map[string]any{
+					"matchExpressions": []any{
+						map[string]any{
+							"key":      "topology.kubernetes.io/zone",
+							"operator": "In",
+							"values":   []any{"datahub"},
+						},
+					},
+				},
+				"escalatingRemediations": []any{
+					map[string]any{
+						"order": 2,
+						"remediationTemplate": map[string]any{
+							"kind":      "FenceAgentsRemediationTemplate",
+							"namespace": "operators",
+							"name":      "far-datahub-template",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	nodes := []corev1.Node{
+		*makeNode("dh-01", map[string]string{"topology.kubernetes.io/zone": "datahub"}),
+		*makeNode("lanit-01", map[string]string{"topology.kubernetes.io/zone": "lanit"}),
+	}
+	eff := EffectiveSelectorForTemplate(&tmpl, []unstructured.Unstructured{nhc})
+	matched := FilterNodesBySelector(nodes, eff)
+	if len(matched) != 1 || matched[0].Name != "dh-01" {
+		t.Fatalf("matched = %+v, want [dh-01] only", matched)
+	}
+
+	// Without any referencing NHC, falls back to template's own selector (Everything).
+	fallback := FilterNodesBySelector(nodes, EffectiveSelectorForTemplate(&tmpl, nil))
+	if len(fallback) != 2 {
+		t.Fatalf("fallback matched %d nodes, want 2", len(fallback))
+	}
+}

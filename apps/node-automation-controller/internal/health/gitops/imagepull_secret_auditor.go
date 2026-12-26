@@ -43,6 +43,10 @@ type imagePullSecretAuditorCheck struct {
 	// lacking imagePullSecrets on Pod/template and ServiceAccount.
 	missingEmitted state.GaugeLedger[string]
 
+	// unusedMissingEmitted tracks boilerplate ServiceAccount imagePullSecrets
+	// that are missing in namespaces with zero private-registry workloads.
+	unusedMissingEmitted state.GaugeLedger[string]
+
 	// cadence gates the full pull-secret census on HeavyScanCycles
 	// (~30m) and carries the completed Result forward between scans.
 	cadence probefw.HeavyCadence
@@ -150,12 +154,18 @@ var (
 		Name: "node_automation_imagepull_missing_secret",
 		Help: "1 while an active Pod or workload template pulls a private-registry image without imagePullSecrets on itself or its ServiceAccount (K8s 1.35+ KubeletEnsureSecretPulledImages readiness).",
 	}, []string{"namespace", "kind", "name", "registry"})
+
+	imagePullSecretUnusedMissingGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_imagepull_secret_unused_missing",
+		Help: "1 while a ServiceAccount-only imagePullSecrets entry references a missing Secret in a namespace with no active private-registry workloads using that ServiceAccount.",
+	}, []string{"namespace", "secret"})
 )
 
 func init() {
 	ctrlmetrics.Registry.MustRegister(
 		imagePullSecretUnhealthyGauge,
 		imagePullMissingSecretGauge,
+		imagePullSecretUnusedMissingGauge,
 	)
 }
 
@@ -228,12 +238,25 @@ func (p *imagePullSecretAuditorCheck) run(ctx context.Context, sc *probefw.Sweep
 		}
 
 		liveProbeKeys := make(map[string]bool)
+		var unusedMissingRep probefw.SweepReport
+		isUnusedSAOnly := func(ref pullSecretRef) bool {
+			return !census.directRefs[ref] && !census.privateSARefs[ref] && census.saRefs[ref]
+		}
+		recordMissing := func(ref pullSecretRef) {
+			if isUnusedSAOnly(ref) {
+				unusedMissingRep.Flag(imagePullSecretUnusedMissingGauge, ref.ns+"/"+ref.name, []string{ref.ns, ref.name})
+				log.V(1).Info("SKIP: missing boilerplate ServiceAccount imagePullSecret (no active private-registry workload uses it)",
+					"namespace", ref.ns, "secret", ref.name)
+				return
+			}
+			sc.Emit(ref.ns+"/"+ref.name+"/missing",
+				[]string{ref.ns, ref.name, "missing"},
+				fmt.Sprintf("%s/%s(missing)", ref.ns, ref.name))
+		}
 		for ref := range census.refs {
 			meta, ok := metaByRef[ref]
 			if !ok {
-				sc.Emit(ref.ns+"/"+ref.name+"/missing",
-					[]string{ref.ns, ref.name, "missing"},
-					fmt.Sprintf("%s/%s(missing)", ref.ns, ref.name))
+				recordMissing(ref)
 				continue
 			}
 			var sec *corev1.Secret
@@ -245,9 +268,7 @@ func (p *imagePullSecretAuditorCheck) run(ctx context.Context, sc *probefw.Sweep
 				sec, gerr = p.GetSecret(ctx, ref.ns, ref.name)
 				switch {
 				case apierrors.IsNotFound(gerr):
-					sc.Emit(ref.ns+"/"+ref.name+"/missing",
-						[]string{ref.ns, ref.name, "missing"},
-						fmt.Sprintf("%s/%s(missing)", ref.ns, ref.name))
+					recordMissing(ref)
 					continue
 				case gerr != nil:
 					// A single unreadable Secret is a tolerated
@@ -297,6 +318,7 @@ func (p *imagePullSecretAuditorCheck) run(ctx context.Context, sc *probefw.Sweep
 				fmt.Sprintf("%s/%s(%s)", ref.ns, ref.name, reason))
 		}
 		p.pruneLiveProbeCache(liveProbeKeys, now)
+		unusedMissingRep.Close(&p.unusedMissingEmitted, imagePullSecretUnusedMissingGauge.DeleteLabelValues)
 
 		var missingRep probefw.SweepReport
 		p.auditMissingPullSecrets(ctx, em, census, &sc.Report, &missingRep)
@@ -308,6 +330,9 @@ func (p *imagePullSecretAuditorCheck) run(ctx context.Context, sc *probefw.Sweep
 
 type pullSecretCensus struct {
 	refs             map[pullSecretRef]bool
+	directRefs       map[pullSecretRef]bool
+	saRefs           map[pullSecretRef]bool
+	privateSARefs    map[pullSecretRef]bool
 	saHasPullSecrets map[string]bool
 	pods             []corev1.Pod
 	deps             []appsv1.Deployment
@@ -322,17 +347,37 @@ type pullSecretCensus struct {
 func (p *imagePullSecretAuditorCheck) collectPullSecretCensus(ctx context.Context) (*pullSecretCensus, error) {
 	c := &pullSecretCensus{
 		refs:             map[pullSecretRef]bool{},
+		directRefs:       map[pullSecretRef]bool{},
+		saRefs:           map[pullSecretRef]bool{},
+		privateSARefs:    map[pullSecretRef]bool{},
 		saHasPullSecrets: map[string]bool{},
 	}
-	add := func(ns string, lrefs []corev1.LocalObjectReference) bool {
-		hasAny := false
+	saSecretNames := map[string][]string{}
+	prefixes := p.activePublicPrefixes()
+	addDirect := func(ns string, lrefs []corev1.LocalObjectReference) {
 		for _, r := range lrefs {
 			if r.Name != "" {
-				c.refs[pullSecretRef{ns: ns, name: r.Name}] = true
-				hasAny = true
+				ref := pullSecretRef{ns: ns, name: r.Name}
+				c.refs[ref] = true
+				c.directRefs[ref] = true
 			}
 		}
-		return hasAny
+	}
+	markPrivateSA := func(ns, saName string, spec *corev1.PodSpec) {
+		if saName == "" {
+			saName = "default"
+		}
+		key := ns + "/" + saName
+		names := saSecretNames[key]
+		if len(names) == 0 {
+			return
+		}
+		if len(privateRegistriesForPodSpec(spec, prefixes)) == 0 {
+			return
+		}
+		for _, n := range names {
+			c.privateSARefs[pullSecretRef{ns: ns, name: n}] = true
+		}
 	}
 
 	pods, err := p.AllPods(ctx)
@@ -346,7 +391,7 @@ func (p *imagePullSecretAuditorCheck) collectPullSecretCensus(ctx context.Contex
 			pods[i].Status.Phase == corev1.PodFailed {
 			continue
 		}
-		add(pods[i].Namespace, pods[i].Spec.ImagePullSecrets)
+		addDirect(pods[i].Namespace, pods[i].Spec.ImagePullSecrets)
 	}
 
 	sas, err := p.AllServiceAccounts(ctx)
@@ -354,9 +399,29 @@ func (p *imagePullSecretAuditorCheck) collectPullSecretCensus(ctx context.Contex
 		return nil, fmt.Errorf("list serviceaccounts: %w", err)
 	}
 	for i := range sas {
-		if add(sas[i].Namespace, sas[i].ImagePullSecrets) {
-			c.saHasPullSecrets[sas[i].Namespace+"/"+sas[i].Name] = true
+		saKey := sas[i].Namespace + "/" + sas[i].Name
+		for _, r := range sas[i].ImagePullSecrets {
+			if r.Name != "" {
+				ref := pullSecretRef{ns: sas[i].Namespace, name: r.Name}
+				c.refs[ref] = true
+				c.saRefs[ref] = true
+				c.saHasPullSecrets[saKey] = true
+				saSecretNames[saKey] = append(saSecretNames[saKey], r.Name)
+			}
 		}
+	}
+
+	for i := range pods {
+		if pods[i].DeletionTimestamp != nil ||
+			pods[i].Status.Phase == corev1.PodSucceeded ||
+			pods[i].Status.Phase == corev1.PodFailed {
+			continue
+		}
+		saName := pods[i].Spec.ServiceAccountName
+		if saName == "" {
+			saName = pods[i].Spec.DeprecatedServiceAccount
+		}
+		markPrivateSA(pods[i].Namespace, saName, &pods[i].Spec)
 	}
 
 	deps, err := p.AllDeployments(ctx)
@@ -365,7 +430,12 @@ func (p *imagePullSecretAuditorCheck) collectPullSecretCensus(ctx context.Contex
 	}
 	c.deps = deps
 	for i := range deps {
-		add(deps[i].Namespace, deps[i].Spec.Template.Spec.ImagePullSecrets)
+		addDirect(deps[i].Namespace, deps[i].Spec.Template.Spec.ImagePullSecrets)
+		saName := deps[i].Spec.Template.Spec.ServiceAccountName
+		if saName == "" {
+			saName = deps[i].Spec.Template.Spec.DeprecatedServiceAccount
+		}
+		markPrivateSA(deps[i].Namespace, saName, &deps[i].Spec.Template.Spec)
 	}
 
 	stss, err := p.AllStatefulSets(ctx)
@@ -374,7 +444,12 @@ func (p *imagePullSecretAuditorCheck) collectPullSecretCensus(ctx context.Contex
 	}
 	c.stss = stss
 	for i := range stss {
-		add(stss[i].Namespace, stss[i].Spec.Template.Spec.ImagePullSecrets)
+		addDirect(stss[i].Namespace, stss[i].Spec.Template.Spec.ImagePullSecrets)
+		saName := stss[i].Spec.Template.Spec.ServiceAccountName
+		if saName == "" {
+			saName = stss[i].Spec.Template.Spec.DeprecatedServiceAccount
+		}
+		markPrivateSA(stss[i].Namespace, saName, &stss[i].Spec.Template.Spec)
 	}
 
 	dss, err := p.AllDaemonSets(ctx)
@@ -383,7 +458,12 @@ func (p *imagePullSecretAuditorCheck) collectPullSecretCensus(ctx context.Contex
 	}
 	c.dss = dss
 	for i := range dss {
-		add(dss[i].Namespace, dss[i].Spec.Template.Spec.ImagePullSecrets)
+		addDirect(dss[i].Namespace, dss[i].Spec.Template.Spec.ImagePullSecrets)
+		saName := dss[i].Spec.Template.Spec.ServiceAccountName
+		if saName == "" {
+			saName = dss[i].Spec.Template.Spec.DeprecatedServiceAccount
+		}
+		markPrivateSA(dss[i].Namespace, saName, &dss[i].Spec.Template.Spec)
 	}
 
 	rss, err := p.AllTypedReplicaSets(ctx)
@@ -398,7 +478,12 @@ func (p *imagePullSecretAuditorCheck) collectPullSecretCensus(ctx context.Contex
 			continue
 		}
 		c.rss = append(c.rss, rss[i])
-		add(rs.Namespace, rs.Spec.Template.Spec.ImagePullSecrets)
+		addDirect(rs.Namespace, rs.Spec.Template.Spec.ImagePullSecrets)
+		saName := rs.Spec.Template.Spec.ServiceAccountName
+		if saName == "" {
+			saName = rs.Spec.Template.Spec.DeprecatedServiceAccount
+		}
+		markPrivateSA(rs.Namespace, saName, &rs.Spec.Template.Spec)
 	}
 
 	return c, nil

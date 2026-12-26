@@ -187,3 +187,62 @@ func TestPVCLifecycleStatefulPVReclaimPolicyDeleteAudit(t *testing.T) {
 		}
 	}
 }
+
+func TestReleasedPVDecommissionedNodeAudit(t *testing.T) {
+	pvReleasedDecommissionedNodeGauge.Reset()
+	t.Cleanup(pvReleasedDecommissionedNodeGauge.Reset)
+
+	liveNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "prod-01"}}
+	pvOrphan := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pv-dead-node", UID: "pv-dead-uid"},
+		Spec: corev1.PersistentVolumeSpec{
+			StorageClassName: "openebs-hostpath",
+			PersistentVolumeSource: corev1.PersistentVolumeSource{
+				Local: &corev1.LocalVolumeSource{Path: "/var/openebs/local/pv-dead-node"},
+			},
+			NodeAffinity: &corev1.VolumeNodeAffinity{
+				Required: &corev1.NodeSelector{
+					NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+						MatchExpressions: []corev1.NodeSelectorRequirement{{
+							Key:      corev1.LabelHostname,
+							Operator: corev1.NodeSelectorOpIn,
+							Values:   []string{"lanit-02"},
+						}},
+					}},
+				},
+			},
+		},
+		Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeReleased},
+	}
+	pvLive := pvOrphan.DeepCopy()
+	pvLive.Name = "pv-live-node"
+	pvLive.UID = "pv-live-uid"
+	pvLive.Spec.NodeAffinity.Required.NodeSelectorTerms[0].MatchExpressions[0].Values = []string{"prod-01"}
+
+	cs := fake.NewSimpleClientset(liveNode, pvOrphan, pvLive)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), d, NewPVCLifecycleGuardCheck(d))
+	if res.Pass {
+		t.Fatal("expected check FAIL for Released PV pinned to decommissioned node")
+	}
+	if m := probetest.FindMetric(t, "node_automation_pv_released_decommissioned_node", map[string]string{
+		"pv": "pv-dead-node", "storageclass": "openebs-hostpath", "node": "lanit-02",
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected decommissioned-node gauge=1 for pv-dead-node, got %v", m)
+	}
+	if m := probetest.FindMetric(t, "node_automation_pv_released_decommissioned_node", map[string]string{
+		"pv": "pv-live-node",
+	}); m != nil {
+		t.Fatalf("did not expect decommissioned-node gauge for live node PV, got %v", m)
+	}
+	evs, _ := cs.EventsV1().Events("default").List(t.Context(), metav1.ListOptions{})
+	found := false
+	for _, ev := range evs.Items {
+		if ev.Reason == pvReleasedDecommEventReason && ev.Regarding.Name == "pv-dead-node" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected %s warning event for pv-dead-node, got %+v", pvReleasedDecommEventReason, evs.Items)
+	}
+}

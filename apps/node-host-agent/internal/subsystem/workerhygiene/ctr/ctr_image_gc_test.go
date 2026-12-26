@@ -431,6 +431,9 @@ func TestPreemptiveImageGC(t *testing.T) {
 		if got := promtest.ToFloat64(e.H.Deps.ImageGCLastSuccessTimestamp); got != 0 {
 			t.Fatalf("ImageGCLastSuccessTimestamp=%v want 0 after abort", got)
 		}
+		if got := promtest.ToFloat64(e.H.Deps.ImageGCErrorsTotal.WithLabelValues("containers")); got != 1 {
+			t.Fatalf("ImageGCErrorsTotal{containers}=%v want 1", got)
+		}
 
 		// Recovery succeeds immediately because periodic budget was not spent.
 		e.SDReply.Set("k0s ctr -n k8s.io containers ls", "CONTAINER IMAGE RUNTIME\n")
@@ -506,6 +509,9 @@ func TestPreemptiveImageGC(t *testing.T) {
 		if got := promtest.ToFloat64(e.H.Deps.Cycles.WithLabelValues(wdeps.CheckPreemptiveImageGC, "abort")); got != 1 {
 			t.Fatalf("Cycles{abort}=%v want 1", got)
 		}
+		if got := promtest.ToFloat64(e.H.Deps.ImageGCErrorsTotal.WithLabelValues("rm")); got != 1 {
+			t.Fatalf("ImageGCErrorsTotal{rm}=%v want 1", got)
+		}
 
 		// After the 1h cooldown (well before 12h periodic interval), retry succeeds because
 		// periodic budget was NOT burned on 100% rm failure.
@@ -517,6 +523,51 @@ func TestPreemptiveImageGC(t *testing.T) {
 		}
 		if got := promtest.ToFloat64(e.H.Deps.ImageGCLastSuccessTimestamp); got != float64(e.Now.Unix()) {
 			t.Fatalf("ImageGCLastSuccessTimestamp=%v want %v after retry", got, float64(e.Now.Unix()))
+		}
+	})
+
+	t.Run("images_ls_error_increments_images_error_counter", func(t *testing.T) {
+		e := fixture(t)
+		e.DiskUsed = 0.85
+		// Omit images ls from SDReply so sdRun returns ENOENT.
+		if got := promtest.ToFloat64(e.H.Deps.ImageGCErrorsTotal.WithLabelValues("images")); got != 0 {
+			t.Fatalf("pre-init ImageGCErrorsTotal{images}=%v want 0", got)
+		}
+		e.H.Check(wdeps.CheckPreemptiveImageGC).Run(context.Background(), &wdeps.CycleEnv{
+			APIOK:        true,
+			WorkerActive: true,
+		})
+		if got := promtest.ToFloat64(e.H.Deps.ImageGCErrorsTotal.WithLabelValues("images")); got != 1 {
+			t.Fatalf("ImageGCErrorsTotal{images}=%v want 1", got)
+		}
+	})
+
+	t.Run("cpu_psi_backoff_defers_periodic_but_not_watermark", func(t *testing.T) {
+		e := fixture(t)
+		procRoot := t.TempDir()
+		e.H.Cfg.ProcRoot = procRoot
+		e.H.Cfg.Ctr.ImageGCInterval = 12 * time.Hour
+		e.H.Cfg.Ctr.ImageGCMinAge = 12 * time.Hour
+		seedBlobAge(t, e.H.Cfg.K0sDataDir, "sha256:9001", e.Now.Add(-72*time.Hour))
+		wdepstest.WriteFile(t, filepath.Join(procRoot, "pressure", "cpu"),
+			"some avg10=50.00 avg60=45.00 avg300=30.00 total=1234\n")
+		e.SDReply.Set("k0s ctr -n k8s.io images ls", "REF TYPE DIGEST SIZE PLATFORMS LABELS\n"+
+			"ghcr.io/app/stale:v1 application/vnd.oci.image.index.v1+json sha256:9001 10MB - -\n")
+		e.SDReply.Set("k0s ctr -n k8s.io containers ls", "CONTAINER IMAGE RUNTIME\n")
+
+		chk := e.H.Check(wdeps.CheckPreemptiveImageGC)
+		// Periodic sweep defers below watermark under heavy CPU PSI.
+		e.DiskUsed = 0.20
+		chk.Run(context.Background(), &wdeps.CycleEnv{APIOK: true, WorkerActive: true})
+		if e.SDRan("images ls") || e.SDRan("images rm") {
+			t.Fatalf("periodic image GC should defer under CPU PSI >= 40, got cmds=%v", e.SDCmds)
+		}
+
+		// Watermark emergency GC STILL runs despite CPU PSI >= 40.
+		e.DiskUsed = 0.85
+		chk.Run(context.Background(), &wdeps.CycleEnv{APIOK: true, WorkerActive: true})
+		if !e.SDRan("images rm --sync -- ghcr.io/app/stale:v1") {
+			t.Fatalf("watermark emergency image GC must NOT defer under CPU PSI, cmds=%v", e.SDCmds)
 		}
 	})
 }

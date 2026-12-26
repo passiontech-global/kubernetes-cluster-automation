@@ -481,6 +481,12 @@ var domainTable = []domainEntry{
 			{descLocalhostProfileMissing, "node_host_agent_localhost_profile_missing",
 				"Expected Localhost seccomp or AppArmor security profile is missing, corrupt, or unloaded (1 = missing/drift, 0 = healthy)."},
 		}},
+	{name: "kernel-reboot",
+		emit: (*Collector).collectKernelReboot,
+		families: []descMeta{
+			{descKernelRebootPending, "node_host_agent_kernel_reboot_pending",
+				"1 when a host reboot is pending (/var/run/reboot-required exists or running uname -r differs from a newer /boot/vmlinuz-*), else 0."},
+		}},
 }
 
 // descMetaTable maps each desc to its textfile fqName/help — a

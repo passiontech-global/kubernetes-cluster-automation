@@ -17,7 +17,10 @@ package certdriftauditor
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"strings"
@@ -244,7 +247,7 @@ func (a *certDriftAuditor) auditOneWebhookConfig(ctx context.Context,
 	for _, e := range entries {
 		k := webhookMetricKey{kind, cfgName, e.name}
 		v := 0.0
-		if !bytes.Equal(e.caBundle, ca) {
+		if !caBundleContainsSource(e.caBundle, ca) {
 			v = 1
 			if hasInjectCAFrom && a.liveRunInjectDrifted != nil {
 				a.liveRunInjectDrifted[kind+"/"+cfgName] = true
@@ -255,6 +258,57 @@ func (a *certDriftAuditor) auditOneWebhookConfig(ctx context.Context,
 		a.seenWebhooks.Set(metrics.WebhookCABundleMismatch, v,
 			k, k.kind, k.name, k.webhook)
 	}
+}
+
+// caBundleContainsSource reports whether bundle matches source directly or
+// contains every PEM certificate present in source (tolerating cert-manager
+// CA rotation overlap where old and new CAs are concatenated in caBundle).
+// Malformed/empty PEM on either side fails closed to false.
+func caBundleContainsSource(bundle, source []byte) bool {
+	if bytes.Equal(bundle, source) {
+		return true
+	}
+	srcSet, srcOK := parsePEMCertFingerprints(source)
+	if !srcOK {
+		return false
+	}
+	bundleSet, bundleOK := parsePEMCertFingerprints(bundle)
+	if !bundleOK {
+		return false
+	}
+	for fp := range srcSet {
+		if !bundleSet[fp] {
+			return false
+		}
+	}
+	return true
+}
+
+func parsePEMCertFingerprints(raw []byte) (map[[sha256.Size]byte]bool, bool) {
+	rest := raw
+	var out map[[sha256.Size]byte]bool
+	for len(rest) > 0 {
+		block, next := pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		rest = next
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, false
+		}
+		if out == nil {
+			out = make(map[[sha256.Size]byte]bool)
+		}
+		out[sha256.Sum256(cert.Raw)] = true
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
 }
 
 // injectionCA resolves the CA bytes cainjector is configured to write

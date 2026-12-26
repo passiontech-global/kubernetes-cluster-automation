@@ -428,3 +428,73 @@ func TestObservabilityCardinalityAttributionCircuitOpenVsUnconfigured(t *testing
 		t.Fatalf("expected clean skip without InfraErr when unconfigured, got inconclusive=%v verdict=%+v", inconclusiveUnconf, verdictUnconf)
 	}
 }
+
+func TestObservabilityCardinalityTopMetricsAttribution(t *testing.T) {
+	t.Run("resolveTSDBStatusEndpoint preserves subpath", func(t *testing.T) {
+		got, ok := resolveTSDBStatusEndpoint("http://vmselect:8481/select/0/prometheus/api/v1/query")
+		if !ok || got != "http://vmselect:8481/select/0/prometheus/api/v1/status/tsdb?topN=3" {
+			t.Fatalf("got (%q, %v)", got, ok)
+		}
+	})
+
+	t.Run("appends top-3 metrics when tsdb status succeeds", func(t *testing.T) {
+		cs := fake.NewSimpleClientset()
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = "http://vm:8428/health"
+		p.HTTPClient = &http.Client{Transport: obsRTFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.Contains(r.URL.Path, "/api/v1/status/tsdb") {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body: io.NopCloser(strings.NewReader(`{"status":"success","data":{"seriesCountByMetricName":[
+						{"name":"m_alpha","value":12000},
+						{"name":"m_beta","value":9000},
+						{"name":"m_gamma","value":5000},
+						{"name":"m_ignored","value":100}
+					]}}`)),
+					Header: make(http.Header),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"status":"success","data":{"result":[]}}`)),
+				Header:     make(http.Header),
+			}, nil
+		})}
+		chk := NewObservabilityPipelineGuardCheck(p).(*probefw.ManagedCheck)
+		c := &observabilityPipelineCheck{Deps: chk.Deps(), cardCfg: obsCardinalityConfig{headSeriesWarn: 1000, growthPerHourWarn: 500}}
+		var rep probefw.SweepReport
+		inconc := false
+		c.evalCardinality(probetest.SweepCtx(t.Context(), chk.Deps()), logr.Discard(), &rep, promq.BackendVictoriaMetrics, nil, map[string]bool{}, &inconc,
+			[]promq.Sample{{Value: 2000}}, nil, []promq.Sample{{Value: 100}}, nil)
+		evs, err := cs.EventsV1().Events(obsVMEventNS).List(t.Context(), metav1.ListOptions{})
+		if err != nil || len(evs.Items) != 1 {
+			t.Fatalf("events = %+v, err=%v", evs.Items, err)
+		}
+		want := "top metrics: m_alpha(12000), m_beta(9000), m_gamma(5000)"
+		if !strings.Contains(evs.Items[0].Note, want) || strings.Contains(evs.Items[0].Note, "m_ignored") {
+			t.Fatalf("event note = %q, want %q", evs.Items[0].Note, want)
+		}
+	})
+
+	t.Run("graceful fallback when tsdb status returns 500", func(t *testing.T) {
+		cs := fake.NewSimpleClientset()
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = "http://vm:8428/health"
+		p.HTTPClient = &http.Client{Transport: obsRTFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.Contains(r.URL.Path, "/api/v1/status/tsdb") {
+				return &http.Response{StatusCode: http.StatusInternalServerError, Body: io.NopCloser(strings.NewReader("err")), Header: make(http.Header)}, nil
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"status":"success","data":{"result":[]}}`)), Header: make(http.Header)}, nil
+		})}
+		chk := NewObservabilityPipelineGuardCheck(p).(*probefw.ManagedCheck)
+		c := &observabilityPipelineCheck{Deps: chk.Deps(), cardCfg: obsCardinalityConfig{headSeriesWarn: 1000, growthPerHourWarn: 500}}
+		var rep probefw.SweepReport
+		inconc := false
+		c.evalCardinality(probetest.SweepCtx(t.Context(), chk.Deps()), logr.Discard(), &rep, promq.BackendVictoriaMetrics, nil, map[string]bool{}, &inconc,
+			[]promq.Sample{{Value: 2000}}, nil, []promq.Sample{{Value: 100}}, nil)
+		evs, err := cs.EventsV1().Events(obsVMEventNS).List(t.Context(), metav1.ListOptions{})
+		if err != nil || len(evs.Items) != 1 || strings.Contains(evs.Items[0].Note, "top metrics:") {
+			t.Fatalf("unexpected events on 500 fallback: %+v, err=%v", evs.Items, err)
+		}
+	})
+}

@@ -111,6 +111,17 @@ func (c *PreemptiveImageGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckPreemptiveImageGC, "abort")
 		return
 	}
+	// Defer non-critical periodic sweeps under heavy CPU PSI stall; NEVER
+	// defer watermark emergency GC when disk is already past threshold.
+	if reason == imageGCReasonPeriodic {
+		if avg60, overloaded := c.d.CPUPSIOverloaded(e); overloaded {
+			c.d.State.SuspectLog("imagefs-preemptive-gc-cpu-backoff",
+				fmt.Sprintf("deferring periodic image GC under CPU PSI pressure (some avg60=%.1f)", avg60),
+				15*time.Minute)
+			c.d.CycleResult(wdeps.CheckPreemptiveImageGC, "ok")
+			return
+		}
+	}
 	cooldown := c.d.Cfg.Ctr.ImageGCCooldown
 	if !c.d.State.RateOK(preemptiveImageGCCooldownKey, cooldown) {
 		c.d.CycleResult(wdeps.CheckPreemptiveImageGC, "ok")
@@ -134,6 +145,9 @@ func (c *PreemptiveImageGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 
 	images, viaGRPC, err := c.d.Cfg.Seams.Ctr.ImagesWithTransport(ctx)
 	if err != nil {
+		if c.d.ImageGCErrorsTotal != nil {
+			c.d.ImageGCErrorsTotal.WithLabelValues("images").Inc()
+		}
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: imagefs-preemptive-gc images ls failed: %v", err))
 		c.d.CycleResult(wdeps.CheckPreemptiveImageGC, "abort")
@@ -144,6 +158,9 @@ func (c *PreemptiveImageGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// live containers without pod status (e.g. Created/exiting) stay protected.
 	containers, cerr := c.d.Cfg.Seams.Ctr.ContainersStrict(ctx, viaGRPC)
 	if cerr != nil {
+		if c.d.ImageGCErrorsTotal != nil {
+			c.d.ImageGCErrorsTotal.WithLabelValues("containers").Inc()
+		}
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: imagefs-preemptive-gc containers ls failed: %v — fail closed", cerr))
 		c.d.CycleResult(wdeps.CheckPreemptiveImageGC, "abort")
@@ -241,6 +258,9 @@ func (c *PreemptiveImageGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		}
 		if rerr := c.d.Cfg.Seams.Ctr.RmImage(ctx, cand.img.Ref); rerr != nil {
 			rmErrs++
+			if c.d.ImageGCErrorsTotal != nil {
+				c.d.ImageGCErrorsTotal.WithLabelValues("rm").Inc()
+			}
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: imagefs-preemptive-gc rm %s failed: %v", cand.img.Ref, rerr))
 			continue

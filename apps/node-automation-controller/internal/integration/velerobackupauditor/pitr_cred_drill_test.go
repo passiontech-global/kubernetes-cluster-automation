@@ -264,3 +264,57 @@ func TestVeleroRestoreDrillStaleness(t *testing.T) {
 		t.Fatalf("expected 1 %s event, got %+v", veleroRestoreDrillEventReason, evs.Items)
 	}
 }
+
+func TestCNPGPITRPluginBackupRecencyAndCaseInsensitivePhase(t *testing.T) {
+	cnpgPITRContinuityGauge.Reset()
+	t.Cleanup(cnpgPITRContinuityGauge.Reset)
+
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	mkPluginCluster := func(ns, name string) *unstructured.Unstructured {
+		cl := testutil.Unstructured(k8smeta.GVRCNPGCluster.GroupVersion().WithKind("Cluster"), ns, name, map[string]any{
+			"spec": map[string]any{
+				"plugins": []any{
+					map[string]any{"name": "barman-cloud.cloudnative-pg.io", "isWALArchiver": true},
+				},
+			},
+		})
+		cl.SetCreationTimestamp(metav1.NewTime(now.Add(-7 * 24 * time.Hour)))
+		return cl
+	}
+	mkBackup := func(ns, cluster, name, phase string, stoppedAt time.Time) *unstructured.Unstructured {
+		return testutil.Unstructured(cnpgBackupGVR.GroupVersion().WithKind("Backup"), ns, name, map[string]any{
+			"spec": map[string]any{
+				"method":  "plugin",
+				"cluster": map[string]any{"name": cluster},
+			},
+			"status": map[string]any{
+				"phase":     phase,
+				"stoppedAt": stoppedAt.Format(time.RFC3339Nano),
+			},
+		})
+	}
+
+	clFresh := mkPluginCluster("kmc-fresh", "pg-fresh")
+	clStale := mkPluginCluster("kmc-stale", "pg-stale")
+	bFresh := mkBackup("kmc-fresh", "pg-fresh", "b-1", "Completed", now.Add(-6*time.Hour))
+	bStale := mkBackup("kmc-stale", "pg-stale", "b-old", "completed", now.Add(-48*time.Hour))
+
+	a := &veleroBackupAuditor{
+		cs:  kfake.NewSimpleClientset(),
+		dyn: newDynFake(clFresh, clStale, bFresh, bStale),
+		now: func() time.Time { return now },
+	}
+	if err := a.auditCNPGClustersPITR(t.Context()); err != nil {
+		t.Fatalf("auditCNPGClustersPITR err = %v", err)
+	}
+	if _, ok := testutil.GaugeSeriesValue(t, "node_automation_cnpg_pitr_continuity_issue", map[string]string{
+		"namespace": "kmc-fresh", "cluster": "pg-fresh", "reason": cnpgPITRReasonMissingFirstPoint,
+	}); ok {
+		t.Fatal("fresh Completed plugin backup (<36h) must suppress missing_first_recoverability_point")
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_cnpg_pitr_continuity_issue", map[string]string{
+		"namespace": "kmc-stale", "cluster": "pg-stale", "reason": cnpgPITRReasonMissingFirstPoint,
+	}); !ok || v != 1 {
+		t.Fatalf("stale plugin backup (>36h) must still emit missing_first_recoverability_point=1, got (%v, %v)", v, ok)
+	}
+}

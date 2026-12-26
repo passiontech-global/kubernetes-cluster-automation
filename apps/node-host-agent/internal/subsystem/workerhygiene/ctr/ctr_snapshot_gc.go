@@ -97,6 +97,15 @@ func (c *DetachedSnapshotGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckCtrDetachedSnapshotGC, "ok")
 		return
 	}
+	if avg60, overloaded := c.d.CPUPSIOverloaded(e); overloaded {
+		if c.d.State != nil {
+			c.d.State.SuspectLog("ctr-detached-snapshot-gc-cpu-backoff",
+				fmt.Sprintf("deferring detached snapshot GC under CPU PSI pressure (some avg60=%.1f)", avg60),
+				15*time.Minute)
+		}
+		c.d.CycleResult(wdeps.CheckCtrDetachedSnapshotGC, "ok")
+		return
+	}
 	// Fail closed if node pods cannot be verified from the apiserver.
 	if e == nil || !e.APIOK {
 		c.resetTracking()

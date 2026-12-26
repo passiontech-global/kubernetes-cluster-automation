@@ -192,6 +192,13 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 	}, []string{"reason"})
 	d.ImageGCRemovedTotal.WithLabelValues("watermark")
 	d.ImageGCRemovedTotal.WithLabelValues("periodic")
+	d.ImageGCErrorsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "node_host_agent_image_gc_errors_total",
+		Help: "Total preemptive/periodic containerd image GC errors by stage (images|containers|rm).",
+	}, []string{"stage"})
+	d.ImageGCErrorsTotal.WithLabelValues("images")
+	d.ImageGCErrorsTotal.WithLabelValues("containers")
+	d.ImageGCErrorsTotal.WithLabelValues("rm")
 	d.CgroupMemoryHighThrottledPods = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "node_host_agent_cgroup_memory_high_throttled_pods",
 		Help: "Number of pod cgroups under kubepods.slice silently throttling on cgroup v2 memory.high.",
@@ -289,7 +296,7 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 	if err := subframe.RegisterAll(reg,
 		d.Cycles, d.Actions, d.CiliumAllocated, d.CiliumLeaked,
 		d.CtrIngestsCleaned, d.CtrDetachedSnapshotsReaped,
-		d.ImageGCLastSuccessTimestamp, d.ImageGCCandidates, d.ImageGCRemovedTotal,
+		d.ImageGCLastSuccessTimestamp, d.ImageGCCandidates, d.ImageGCRemovedTotal, d.ImageGCErrorsTotal,
 		d.CgroupMemoryHighThrottledPods,
 		d.OrphanSnapshotBytes, d.OrphanSnapshotCount,
 		d.CSIGlobalMountStaleCount,

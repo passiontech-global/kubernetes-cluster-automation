@@ -65,8 +65,10 @@ func (c *cyc) hostUnitExists(unit string) bool {
 
 // convergeOOMScoreAdjDropIn declaratively converges OOMScoreAdjust=-999 for
 // host systemd units (k0sworker.service, containerd.service) when the unit
-// file exists on disk. Never touches cilium-agent DaemonSet pods (kubelet
-// manages pod oom_score_adj via system-node-critical PriorityClass).
+// file exists on disk, and also converges live /proc/<pid>/oom_score_adj for
+// the unit's MainPID (plus k0sworker's direct host containerd child) without
+// requiring a restart. Never touches container PIDs, containerd-shim, or
+// cilium-agent DaemonSet pods.
 func (c *cyc) convergeOOMScoreAdjDropIn(unit, label string) {
 	if !c.hostUnitExists(unit) {
 		return
@@ -79,6 +81,153 @@ func (c *cyc) convergeOOMScoreAdjDropIn(unit, label string) {
 	if ch, _ := c.r.writeManaged(dir+"/10-oom-score-adj.conf", body, 0o644); ch {
 		c.r.daemonReload(c.ctx)
 	}
+	c.convergeLiveOOMScoreAdj(unit, -999)
+}
+
+type oomScoreChange struct {
+	PID    int
+	Comm   string
+	Before int
+	After  int
+}
+
+func (c *cyc) convergeLiveOOMScoreAdj(unit string, target int) {
+	if c.r.cfg.Systemd == nil {
+		return
+	}
+	mainPID, err := c.r.cfg.Systemd.MainPID(c.ctx, unit+".service")
+	if err != nil || mainPID == 0 {
+		return
+	}
+	procRoot := c.r.cfg.ProcRoot
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	for _, ch := range convergeLiveOOMScoreAdjProcs(procRoot, unit, int(mainPID), target) {
+		logger().Info("base: converged live oom_score_adj",
+			"unit", unit, "pid", ch.PID, "comm", ch.Comm,
+			"before", ch.Before, "after", ch.After)
+	}
+}
+
+func convergeLiveOOMScoreAdjProcs(procRoot, unit string, mainPID, target int) []oomScoreChange {
+	if mainPID <= 1 || procRoot == "" {
+		return nil
+	}
+	var changes []oomScoreChange
+	trySet := func(pid int, comm string) {
+		if pid <= 1 {
+			return
+		}
+		adjPath := filepath.Join(procRoot, strconv.Itoa(pid), "oom_score_adj")
+		raw, err := os.ReadFile(adjPath) // #nosec G304 -- procfs path rooted under configured ProcRoot
+		if err != nil {
+			return
+		}
+		cur, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+		if err != nil || cur == target {
+			return
+		}
+		if err := os.WriteFile(adjPath, []byte(strconv.Itoa(target)+"\n"), 0o644); err != nil {
+			logger().Warn("base: failed writing live oom_score_adj",
+				"unit", unit, "pid", pid, "comm", comm, "error", err)
+			return
+		}
+		changes = append(changes, oomScoreChange{
+			PID: pid, Comm: comm, Before: cur, After: target,
+		})
+	}
+
+	readArgv := func(pid int) []string {
+		b, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "cmdline")) // #nosec G304 -- procfs path
+		if err != nil || len(b) == 0 {
+			return nil
+		}
+		return strings.Split(strings.TrimRight(string(b), "\x00"), "\x00")
+	}
+	isContainerCgroup := func(pid int) bool {
+		b, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "cgroup")) // #nosec G304 -- procfs path
+		if err != nil {
+			// Fail closed: never modify oom_score_adj when cgroup membership cannot be verified.
+			return true
+		}
+		return strings.Contains(string(b), "kubepods")
+	}
+	isHostContainerdArgv := func(argv []string) bool {
+		if len(argv) == 0 {
+			return false
+		}
+		base := filepath.Base(argv[0])
+		if base != "containerd" {
+			return false
+		}
+		return strings.HasPrefix(argv[0], "/var/lib/k0s/bin/") ||
+			argv[0] == "/usr/bin/containerd" ||
+			argv[0] == "/usr/local/bin/containerd" ||
+			argv[0] == "containerd"
+	}
+
+	argv := readArgv(mainPID)
+	switch unit {
+	case "k0sworker":
+		if len(argv) >= 2 && filepath.Base(argv[0]) == "k0s" && argv[1] == "worker" && !isContainerCgroup(mainPID) {
+			trySet(mainPID, "k0sworker")
+			// Also converge direct child host containerd process spawned by k0s worker.
+			entries, err := os.ReadDir(procRoot)
+			if err != nil {
+				return changes
+			}
+			for _, ent := range entries {
+				if !ent.IsDir() {
+					continue
+				}
+				pid, err := strconv.Atoi(ent.Name())
+				if err != nil || pid <= 1 || pid == mainPID {
+					continue
+				}
+				ppid, ok := readProcPPID(filepath.Join(procRoot, ent.Name(), "stat"))
+				if !ok || ppid != mainPID {
+					continue
+				}
+				if isContainerCgroup(pid) {
+					continue
+				}
+				cArgv := readArgv(pid)
+				if isHostContainerdArgv(cArgv) {
+					trySet(pid, "containerd")
+				}
+			}
+		}
+	case "containerd":
+		if isHostContainerdArgv(argv) && !isContainerCgroup(mainPID) {
+			trySet(mainPID, "containerd")
+		}
+	}
+	return changes
+}
+
+// readProcPPID extracts field 4 (ppid) from /proc/<pid>/stat, skipping the
+// parenthesized comm field safely (comm may contain spaces or parentheses).
+func readProcPPID(statPath string) (int, bool) {
+	b, err := os.ReadFile(statPath) // #nosec G304 -- procfs path
+	if err != nil {
+		return 0, false
+	}
+	s := string(b)
+	idx := strings.LastIndexByte(s, ')')
+	if idx < 0 || idx+2 >= len(s) {
+		return 0, false
+	}
+	fields := strings.Fields(s[idx+2:])
+	// fields[0]=state, fields[1]=ppid
+	if len(fields) < 2 {
+		return 0, false
+	}
+	ppid, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return 0, false
+	}
+	return ppid, true
 }
 
 // k0sKillModeDropIn manages <unit>.service.d/10-killmode.conf gated

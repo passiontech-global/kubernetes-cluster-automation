@@ -5,8 +5,10 @@ package hostconfig
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -162,6 +164,70 @@ func TestConvergeOOMScoreAdjDropIn(t *testing.T) {
 		contDropIn := filepath.Join(root, "etc", "systemd", "system", "containerd.service.d", "10-oom-score-adj.conf")
 		if _, err := os.Stat(contDropIn); !os.IsNotExist(err) {
 			t.Fatalf("missing containerd.service must not get drop-in, err=%v", err)
+		}
+	})
+
+	t.Run("convergeLiveOOMScoreAdjProcs_protects_only_k0sworker_and_direct_host_containerd", func(t *testing.T) {
+		procRoot := t.TempDir()
+		mkProc := func(pid, ppid int, comm, cmdline, cgroup string, adj string) {
+			dir := filepath.Join(procRoot, strconv.Itoa(pid))
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			_ = os.WriteFile(filepath.Join(dir, "stat"), []byte(fmt.Sprintf("%d (%s) S %d 1 1 0 -1 0\n", pid, comm, ppid)), 0o644)
+			_ = os.WriteFile(filepath.Join(dir, "cmdline"), []byte(cmdline), 0o644)
+			_ = os.WriteFile(filepath.Join(dir, "cgroup"), []byte(cgroup), 0o644)
+			_ = os.WriteFile(filepath.Join(dir, "oom_score_adj"), []byte(adj+"\n"), 0o644)
+		}
+		// k0sworker MainPID=100 (drifted 0 -> -999)
+		mkProc(100, 1, "k0s", "/usr/local/bin/k0s\x00worker\x00", "0::/system.slice/k0sworker.service\n", "0")
+		// direct child host containerd PID=200 (drifted 0 -> -999)
+		mkProc(200, 100, "containerd", "/var/lib/k0s/bin/containerd\x00--config=/run/k0s/containerd.toml\x00", "0::/system.slice/k0sworker.service\n", "0")
+		// containerd-shim PID=300 (MUST NOT touch!)
+		mkProc(300, 100, "containerd-shim", "/var/lib/k0s/bin/containerd-shim-runc-v2\x00-namespace\x00k8s.io\x00", "0::/system.slice/k0sworker.service\n", "-998")
+		// pod container named containerd inside kubepods PID=400 (MUST NOT touch!)
+		mkProc(400, 100, "containerd", "/usr/bin/containerd\x00", "0::/kubepods.slice/kubepods-burstable.slice/pod123\n", "500")
+		// unrelated grandchild containerd PID=500 (ppid=200, MUST NOT touch!)
+		mkProc(500, 200, "containerd", "/usr/bin/containerd\x00", "0::/system.slice/other.service\n", "0")
+		// direct child containerd PID=600 with unreadable/missing cgroup (MUST fail closed!)
+		dir600 := filepath.Join(procRoot, "600")
+		if err := os.MkdirAll(dir600, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(filepath.Join(dir600, "stat"), []byte("600 (containerd) S 100 1 1 0 -1 0\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(dir600, "cmdline"), []byte("/var/lib/k0s/bin/containerd\x00"), 0o644)
+		_ = os.WriteFile(filepath.Join(dir600, "oom_score_adj"), []byte("0\n"), 0o644)
+		// PID 1 guard (MUST NEVER touch PID 1!)
+		mkProc(1, 0, "k0s", "/usr/local/bin/k0s\x00worker\x00", "0::/system.slice/k0sworker.service\n", "0")
+
+		changes := convergeLiveOOMScoreAdjProcs(procRoot, "k0sworker", 100, -999)
+		if len(changes) != 2 {
+			t.Fatalf("changes = %+v, want 2 (pids 100 and 200)", changes)
+		}
+		if pid1Changes := convergeLiveOOMScoreAdjProcs(procRoot, "k0sworker", 1, -999); len(pid1Changes) != 0 {
+			t.Fatalf("pid 1 must never be touched, got %+v", pid1Changes)
+		}
+		checkAdj := func(pid int, want string) {
+			t.Helper()
+			b, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "oom_score_adj"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.TrimSpace(string(b)); got != want {
+				t.Fatalf("pid %d oom_score_adj = %q, want %q", pid, got, want)
+			}
+		}
+		checkAdj(1, "0")
+		checkAdj(100, "-999")
+		checkAdj(200, "-999")
+		checkAdj(300, "-998")
+		checkAdj(400, "500")
+		checkAdj(500, "0")
+		checkAdj(600, "0")
+
+		// Second pass is a no-op.
+		if again := convergeLiveOOMScoreAdjProcs(procRoot, "k0sworker", 100, -999); len(again) != 0 {
+			t.Fatalf("expected idempotent 0 changes, got %+v", again)
 		}
 	})
 }

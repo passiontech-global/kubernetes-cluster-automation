@@ -142,7 +142,7 @@ func (a *veleroBackupAuditor) auditCNPGClustersPITR(ctx context.Context) error {
 			for i := range page {
 				b := &page[i]
 				phase, _ := k8smeta.NestedString(b.Object, "status", "phase")
-				if phase != "completed" {
+				if !strings.EqualFold(phase, "completed") {
 					continue
 				}
 				method, _ := k8smeta.NestedString(b.Object, "spec", "method")
@@ -150,6 +150,10 @@ func (a *veleroBackupAuditor) auditCNPGClustersPITR(ctx context.Context) error {
 					method, _ = k8smeta.NestedString(b.Object, "status", "method")
 				}
 				if method != "plugin" {
+					continue
+				}
+				doneAt := cnpgBackupDone(b)
+				if doneAt.IsZero() || now.Sub(doneAt) > cnpgBackupStaleMaxAge {
 					continue
 				}
 				owner, _ := k8smeta.NestedString(b.Object, "spec", "cluster", "name")
@@ -454,7 +458,7 @@ func cnpgBackupStart(b *unstructured.Unstructured) time.Time {
 // status.startedAt, then creationTimestamp.
 func cnpgBackupDone(b *unstructured.Unstructured) time.Time {
 	if t, ok := k8smeta.NestedString(b.Object, "status", "stoppedAt"); ok {
-		if tt, err := time.Parse(time.RFC3339, t); err == nil {
+		if tt, ok := parseCNPGStatusTime(t); ok {
 			return tt
 		}
 	}
@@ -463,7 +467,7 @@ func cnpgBackupDone(b *unstructured.Unstructured) time.Time {
 
 func cnpgBackupTime(b *unstructured.Unstructured, field string) time.Time {
 	if t, ok := k8smeta.NestedString(b.Object, "status", field); ok {
-		if tt, err := time.Parse(time.RFC3339, t); err == nil {
+		if tt, ok := parseCNPGStatusTime(t); ok {
 			return tt
 		}
 	}

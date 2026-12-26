@@ -10,8 +10,14 @@ package watchdogs
 
 import (
 	"context"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"fmt"
+	"net/http"
+	"net/url"
+	"path"
 	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
@@ -20,6 +26,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
 const (
@@ -215,12 +222,103 @@ func (p *observabilityPipelineCheck) evalCardinality(
 		}
 		note := fmt.Sprintf("%s TSDB cardinality surge (%s); top culprits: %s",
 			backendName, strings.Join(reasons, ", "), summary)
+		if topMetrics := p.fetchTopTSDBMetricsSummary(ctx, log); topMetrics != "" {
+			note += "; top metrics: " + topMetrics
+		}
 		if p.emitCardinalityEvent(ctx, log, backend, note) == nil {
 			p.cardEvented.Add(obsCardinalityEventKey)
 		}
 	}
 
 	p.culpritEmitted.Prune(prometheusCardinalityCulpritGauge.DeleteLabelValues)
+}
+
+const (
+	obsCardinalityTSDBStatusTimeout  = 5 * time.Second
+	obsCardinalityTSDBStatusMaxBytes = 2 << 20
+	obsCardinalityTopMetricsLimit    = 3
+)
+
+func resolveTSDBStatusEndpoint(queryEndpoint string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(queryEndpoint))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "", false
+	}
+	trimmed := strings.TrimRight(u.EscapedPath(), "/")
+	base := strings.TrimSuffix(trimmed, "/api/v1/query")
+	if base == trimmed {
+		return "", false
+	}
+	statusURL, err := url.JoinPath(u.Scheme+"://"+u.Host+base, "api", "v1", "status", "tsdb")
+	if err != nil {
+		return "", false
+	}
+	return statusURL + fmt.Sprintf("?topN=%d", obsCardinalityTopMetricsLimit), true
+}
+
+func (p *observabilityPipelineCheck) fetchTopTSDBMetricsSummary(ctx context.Context, log logr.Logger) string {
+	if p.Deps == nil {
+		return ""
+	}
+	baseURL, err := p.Deps.PromEndpointCtx(ctx)
+	if err != nil {
+		return ""
+	}
+	tsdbURL, ok := resolveTSDBStatusEndpoint(baseURL)
+	if !ok {
+		return ""
+	}
+	client := p.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: obsCardinalityTSDBStatusTimeout}
+	}
+	tctx, cancel := context.WithTimeout(ctx, obsCardinalityTSDBStatusTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(tctx, http.MethodGet, tsdbURL, nil)
+	if err != nil {
+		return ""
+	}
+	resp, err := client.Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
+	if err != nil {
+		log.V(1).Info("TSDB status top-metrics lookup skipped", "url", path.Base(tsdbURL), "error", err)
+		return ""
+	}
+	defer httpx.DrainAndClose(resp.Body, 64<<10)
+	if resp.StatusCode != http.StatusOK {
+		log.V(1).Info("TSDB status top-metrics lookup returned non-200", "status", resp.StatusCode)
+		return ""
+	}
+	body, truncated, err := httpx.ReadBounded(resp.Body, obsCardinalityTSDBStatusMaxBytes)
+	if err != nil || truncated {
+		return ""
+	}
+	var parsed struct {
+		Status string `json:"status"`
+		Data   struct {
+			SeriesCountByMetricName []struct {
+				Name  string `json:"name"`
+				Value int64  `json:"value"`
+			} `json:"seriesCountByMetricName"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &parsed, jsontext.AllowInvalidUTF8(true), jsontext.AllowDuplicateNames(true)); err != nil || parsed.Status != "success" {
+		return ""
+	}
+	items := parsed.Data.SeriesCountByMetricName
+	if len(items) == 0 {
+		return ""
+	}
+	if len(items) > obsCardinalityTopMetricsLimit {
+		items = items[:obsCardinalityTopMetricsLimit]
+	}
+	parts := make([]string, 0, len(items))
+	for _, it := range items {
+		if it.Name == "" {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s(%d)", it.Name, it.Value))
+	}
+	return strings.Join(parts, ", ")
 }
 
 func (p *observabilityPipelineCheck) emitCulpritSamples(samples []promq.Sample) {
