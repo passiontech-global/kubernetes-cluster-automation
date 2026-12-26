@@ -149,14 +149,18 @@ func (c *cyc) nebulaRouting() {
 			}
 		}
 
-		if nl != nil && devExists && c.t.Overlay == "nebula" && nl.RouteReplaceCIDRDev != nil {
-			for _, pr := range c.t.PodCIDRRoutes {
-				if dst := parseIPv4Net(pr.Route); dst != nil {
-					if err := nl.RouteReplaceCIDRDev(dst, dev); err != nil {
-						logger().Warn("T5b: route replace pod_cidr failed",
-							"dst", pr.Route, "dev", dev, "error", err)
+		if nl != nil && nl.RouteSyncOwnedCIDRDev != nil {
+			var wantPodDsts []*net.IPNet
+			if devExists && c.t.Overlay == "nebula" {
+				for _, pr := range c.t.PodCIDRRoutes {
+					if dst := parseIPv4Net(pr.Route); dst != nil {
+						wantPodDsts = append(wantPodDsts, dst)
 					}
 				}
+			}
+			if err := nl.RouteSyncOwnedCIDRDev(wantPodDsts, dev); err != nil {
+				logger().Warn("T5b: route sync pod_cidr failed",
+					"count", len(wantPodDsts), "dev", dev, "error", err)
 			}
 		}
 
@@ -369,6 +373,11 @@ func (c *cyc) sweepDisabledNebulaNetlink(pub, mark, mb string) {
 			del := newIPv4Rule(1490, markID)
 			del.Dst = mbCIDR
 			ruleDelBestEffort(snl, del)
+		}
+		if snl.RouteSyncOwnedCIDRDev != nil {
+			if err := snl.RouteSyncOwnedCIDRDev(nil, c.nebDev()); err != nil {
+				logger().Warn("T5b/disable: route sync pod_cidr cleanup failed", "error", err)
+			}
 		}
 		if snl.RouteFlushTable != nil {
 			if err := snl.RouteFlushTable(pubID); err != nil {

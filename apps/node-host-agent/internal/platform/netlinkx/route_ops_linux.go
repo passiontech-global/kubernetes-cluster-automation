@@ -465,6 +465,10 @@ func validateRouteReplaceCIDRDev(dst *net.IPNet, dev string) error {
 	return nil
 }
 
+// PodCIDRRouteProto tags RT_TABLE_MAIN peer PodCIDR routes owned by node-host-agent
+// so reconciliation and rollback never delete unrelated static or CNI routes.
+const PodCIDRRouteProto = 199
+
 // RouteReplaceCIDRDev replaces a specific non-default IPv4 CIDR route in the
 // main routing table pointing directly out dev (used for peer PodCIDRs over neb1
 // so pref-1499 underlay port bypass rules still resolve PodCIDRs via neb1).
@@ -496,7 +500,104 @@ func (s *RouteSession) RouteReplaceCIDRDev(dst *net.IPNet, dev string) error {
 		Dst:       dst,
 		Table:     unix.RT_TABLE_MAIN,
 		Scope:     netlink.SCOPE_LINK,
+		Protocol:  PodCIDRRouteProto,
 	})
+}
+
+// RouteSyncOwnedCIDRDev reconciles the set of agent-owned (Protocol == PodCIDRRouteProto)
+// non-default IPv4 CIDR routes in RT_TABLE_MAIN pointing out dev. Obsolete owned routes
+// are deleted, while routes with any other protocol are left untouched. Passing an empty
+// dsts slice removes all owned PodCIDR routes (used on rollback/disable).
+func RouteSyncOwnedCIDRDev(pid int, dsts []*net.IPNet, dev string) error {
+	if len(dsts) > 0 && (dev == "" || dev == "lo") {
+		return fmt.Errorf("route sync cidr: refusing to write protected interface %q", dev)
+	}
+	for _, dst := range dsts {
+		if err := validateRouteReplaceCIDRDev(dst, dev); err != nil {
+			return err
+		}
+	}
+	return WithRouteSession(pid, func(s *RouteSession) error {
+		return s.RouteSyncOwnedCIDRDev(dsts, dev)
+	})
+}
+
+// RouteSyncOwnedCIDRDev reconciles agent-owned PodCIDR routes in this session's netns.
+func (s *RouteSession) RouteSyncOwnedCIDRDev(dsts []*net.IPNet, dev string) error {
+	if len(dsts) > 0 && (dev == "" || dev == "lo") {
+		return fmt.Errorf("route sync cidr: refusing to write protected interface %q", dev)
+	}
+	for _, dst := range dsts {
+		if err := validateRouteReplaceCIDRDev(dst, dev); err != nil {
+			return err
+		}
+	}
+	h, err := s.handle()
+	if err != nil {
+		return err
+	}
+	linkIdx := 0
+	if len(dsts) > 0 {
+		link, lerr := h.LinkByName(dev)
+		if lerr != nil {
+			return lerr
+		}
+		linkIdx = link.Attrs().Index
+	} else if dev != "" && dev != "lo" {
+		link, lerr := h.LinkByName(dev)
+		if lerr == nil && link != nil && link.Attrs() != nil {
+			linkIdx = link.Attrs().Index
+		} else if lerr != nil {
+			var notFound netlink.LinkNotFoundError
+			if !errors.As(lerr, &notFound) {
+				return lerr
+			}
+		}
+	}
+
+	want := make(map[string]*net.IPNet, len(dsts))
+	for _, dst := range dsts {
+		want[dst.String()] = dst
+	}
+	var firstErr error
+	for _, dst := range dsts {
+		if rerr := h.RouteReplace(&netlink.Route{
+			LinkIndex: linkIdx,
+			Dst:       dst,
+			Table:     unix.RT_TABLE_MAIN,
+			Scope:     netlink.SCOPE_LINK,
+			Protocol:  PodCIDRRouteProto,
+		}); rerr != nil && firstErr == nil {
+			firstErr = rerr
+		}
+	}
+
+	existing, rerr := retryDumpInterrupted(func() ([]netlink.Route, error) {
+		return h.RouteListFiltered(netlink.FAMILY_V4,
+			&netlink.Route{Table: unix.RT_TABLE_MAIN},
+			netlink.RT_FILTER_TABLE)
+	})
+	if rerr != nil {
+		if firstErr == nil {
+			return rerr
+		}
+		return firstErr
+	}
+	for i := range existing {
+		rt := &existing[i]
+		if rt.Table != unix.RT_TABLE_MAIN || rt.Protocol != PodCIDRRouteProto || rt.Dst == nil {
+			continue
+		}
+		if _, keep := want[rt.Dst.String()]; keep && rt.LinkIndex == linkIdx {
+			continue
+		}
+		if derr := h.RouteDel(rt); derr != nil &&
+			!errors.Is(derr, unix.ESRCH) && !errors.Is(derr, unix.ENOENT) &&
+			firstErr == nil {
+			firstErr = derr
+		}
+	}
+	return firstErr
 }
 
 func validateRouteFlushTable(table int) error {

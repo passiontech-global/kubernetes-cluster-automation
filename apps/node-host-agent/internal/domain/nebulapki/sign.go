@@ -177,6 +177,13 @@ func BuildSignJobs(t *topology.Topology, only string) ([]SignJob, error) {
 			return nil, fmt.Errorf("node %s: invalid ip %q: %w", k, ip, err)
 		}
 		subs := []string{mainPfx.String()}
+		if rawPodCIDR := strings.TrimSpace(om.Str("pod_cidr")); rawPodCIDR != "" {
+			podPfx, err := parsePodCIDR(rawPodCIDR)
+			if err != nil {
+				return nil, fmt.Errorf("node %s: invalid pod_cidr %q: %w", k, rawPodCIDR, err)
+			}
+			subs = append(subs, podPfx.String())
+		}
 		for _, r := range om.Slice("relay") {
 			var rip string
 			if rm, ok := r.(*jinja.OMap); ok {

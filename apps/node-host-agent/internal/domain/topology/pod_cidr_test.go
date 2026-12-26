@@ -70,3 +70,52 @@ node-c:
 		}
 	}
 }
+
+func TestDerivePodCIDRRejectsDefaultPrefix(t *testing.T) {
+	dir := t.TempDir()
+	nodes := `
+node-a:
+  name: datahub_01
+  ip: "103.186.101.23"
+  site: datahub
+  marker_octet: 11
+  pod_cidr: "0.0.0.0/0"
+  overlay: nebula
+node-b:
+  name: datahub_02
+  ip: "103.186.101.22"
+  site: datahub
+  marker_octet: 12
+  pod_cidr: "0.0.0.0/0"
+  overlay: nebula
+`
+	files := map[string]string{
+		"interdc_nodes.yaml":    nodes,
+		"defaults.yaml":         "interdc_nebula_enabled: true\ninterdc_overlay_default: nebula\ninterdc_marker_base: 172.29.0\n",
+		"cluster.yaml":          "{}\n",
+		"interdc_dns_zone.yaml": "{}\n",
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	topo, err := Load(Config{VarsDir: dir, NodeName: "node-a"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if topo.PodCIDR != "" {
+		t.Fatalf("PodCIDR = %q, want empty for 0.0.0.0/0", topo.PodCIDR)
+	}
+	if len(topo.PodCIDRRoutes) != 0 {
+		t.Fatalf("PodCIDRRoutes = %+v, want empty for 0.0.0.0/0", topo.PodCIDRRoutes)
+	}
+	for _, r := range topo.UnsafeRoutes {
+		if r.Route == "0.0.0.0/0" {
+			t.Fatalf("UnsafeRoutes leaked default prefix: %+v", topo.UnsafeRoutes)
+		}
+	}
+	if len(topo.Errors) < 2 {
+		t.Fatalf("Errors = %v, want errors for both self and peer 0.0.0.0/0", topo.Errors)
+	}
+}

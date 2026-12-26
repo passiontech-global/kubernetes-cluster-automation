@@ -448,6 +448,20 @@ func stageNebulaRelays(t *Topology, c *deriveCtx) {
 	t.NebulaRelayIPs = ips
 }
 
+// parseNonDefaultIPv4CIDR returns the canonical masked CIDR for a valid
+// non-default IPv4 prefix (ones in [1, 32]).
+func parseNonDefaultIPv4CIDR(raw string) (string, bool) {
+	_, ipNet, err := net.ParseCIDR(raw)
+	if err != nil || ipNet.IP.To4() == nil {
+		return "", false
+	}
+	ones, bits := ipNet.Mask.Size()
+	if bits != 32 || ones <= 0 || ones > 32 {
+		return "", false
+	}
+	return ipNet.String(), true
+}
+
 // stageUnsafeRoutes — remote registry ips + relays routed via the
 // remote marker.
 func stageUnsafeRoutes(t *Topology, c *deriveCtx) {
@@ -458,8 +472,7 @@ func stageUnsafeRoutes(t *Topology, c *deriveCtx) {
 			return
 		}
 		if pc := om.Str("pod_cidr"); pc != "" {
-			if _, ipNet, err := net.ParseCIDR(pc); err == nil && ipNet.IP.To4() != nil {
-				canon := ipNet.String()
+			if canon, ok := parseNonDefaultIPv4CIDR(pc); ok {
 				t.PodCIDRRoutes = append(t.PodCIDRRoutes, UnsafeRoute{canon, mk, 100})
 				t.UnsafeRoutes = append(t.UnsafeRoutes, UnsafeRoute{canon, mk, 100})
 			} else {
@@ -505,9 +518,9 @@ func stageCertSubnets(t *Topology, c *deriveCtx) {
 			t.NodeKey, c.self))
 	}
 	if selfPodCIDR := t.Node.Str("pod_cidr"); selfPodCIDR != "" {
-		if _, ipNet, err := net.ParseCIDR(selfPodCIDR); err == nil && ipNet.IP.To4() != nil {
-			t.PodCIDR = ipNet.String()
-			subnets = append(subnets, t.PodCIDR)
+		if canon, ok := parseNonDefaultIPv4CIDR(selfPodCIDR); ok {
+			t.PodCIDR = canon
+			subnets = append(subnets, canon)
 		} else {
 			t.Errors = append(t.Errors, fmt.Sprintf(
 				"node %q (mesh %q): invalid pod_cidr %q — cert SAN subnet skipped",

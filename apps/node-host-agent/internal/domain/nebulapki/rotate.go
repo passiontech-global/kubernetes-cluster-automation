@@ -195,6 +195,18 @@ func toCIDR(addr string) (netip.Prefix, error) {
 	return netip.PrefixFrom(ip, ip.BitLen()), nil
 }
 
+func parsePodCIDR(raw string) (netip.Prefix, error) {
+	val := strings.TrimSpace(raw)
+	p, err := netip.ParsePrefix(val)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	if !p.Addr().Is4() || p.Bits() <= 0 || p.Bits() > 32 {
+		return netip.Prefix{}, fmt.Errorf("pod_cidr %q must be a non-default IPv4 prefix", val)
+	}
+	return p.Masked(), nil
+}
+
 func asString(v any) string {
 	if v == nil {
 		return ""
@@ -333,6 +345,14 @@ func BuildDesiredSpecs(nodes, defaults map[string]any) ([]DesiredNodeSpec, error
 			return nil, fmt.Errorf("node %q invalid ip %q: %w", hostname, ipStr, err)
 		}
 		unsafeMap[mainPfx] = true
+
+		if rawPodCIDR := strings.TrimSpace(asString(entry["pod_cidr"])); rawPodCIDR != "" {
+			podPfx, err := parsePodCIDR(rawPodCIDR)
+			if err != nil {
+				return nil, fmt.Errorf("node %q invalid pod_cidr %q: %w", hostname, rawPodCIDR, err)
+			}
+			unsafeMap[podPfx] = true
+		}
 
 		var relays []any
 		if rawRelays, exists := entry["relay"]; exists && rawRelays != nil {

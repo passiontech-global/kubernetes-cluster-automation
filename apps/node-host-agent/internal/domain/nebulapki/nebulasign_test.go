@@ -47,6 +47,7 @@ func TestBuildSignJobs(t *testing.T) {
   name: hub-a
   ip: 10.0.0.1
   marker_octet: 3
+  pod_cidr: 10.242.11.0/24
   nebula_key: UHViQQ==
   relay:
     - ip: 203.0.113.5
@@ -73,8 +74,8 @@ node-b:
 	if a.IPCIDR != "172.29.0.3/24" {
 		t.Fatalf("hub-a marker=%q want 172.29.0.3/24 (marker_octet)", a.IPCIDR)
 	}
-	// Subnets: ip/32 + both relay ips/32, unique+sorted+csv.
-	if a.Subnets != "10.0.0.1/32,198.51.100.9/32,203.0.113.5/32" {
+	// Subnets: ip/32 + pod_cidr + both relay ips/32, unique+sorted+csv.
+	if a.Subnets != "10.0.0.1/32,10.242.11.0/24,198.51.100.9/32,203.0.113.5/32" {
 		t.Fatalf("hub-a subnets=%q", a.Subnets)
 	}
 	if a.Pub != "UHViQQ==" {
