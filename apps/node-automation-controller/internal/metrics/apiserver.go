@@ -136,6 +136,13 @@ var CELPolicyActionsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 	Help: "CEL admission policy guard actions taken (trip, restore, criticalns_patch).",
 }, []string{"kind", "action"})
 
+// CELPolicyAuditViolation marks (1) each CEL admission policy violation
+// detected while CEL_POLICY_MODE=audit (read-only audit mode, ADR-108).
+var CELPolicyAuditViolation = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "node_automation_cel_policy_audit_violation",
+	Help: "1 while the named CEL admission policy has an un-remediated violation observed in CEL_POLICY_MODE=audit.",
+}, []string{"kind", "policy", "reason"})
+
 // ---------------------------------------------------------------------------
 // Operations metrics — cluster-health check series.
 // ---------------------------------------------------------------------------
@@ -223,6 +230,7 @@ var apiserverCollectors = []prometheus.Collector{
 	CELPolicyCircuitBroken,
 	CELPolicyCriticalNSExposed,
 	CELPolicyActionsTotal,
+	CELPolicyAuditViolation,
 	WebhookPostureRisk,
 	PSADriftViolations,
 	CELPolicyBindingDangling,

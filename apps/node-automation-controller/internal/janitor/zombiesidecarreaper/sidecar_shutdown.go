@@ -22,8 +22,17 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	hosthttpx "github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
+
+// JobShutdownProxyReapEnabled reports whether the apiserver pods/proxy
+// shutdown fallback is permitted (ADR-108 Stage 2). Default: true for
+// backward compatibility; set "false" in node-ops-healer once Jobs use
+// native sidecars so pods/proxy can be dropped from ClusterRole.
+func JobShutdownProxyReapEnabled() bool {
+	return envx.Gate("JOB_SHUTDOWN_PROXY_REAP_ENABLED", true)
+}
 
 const (
 	// zombieSidecarShutdownTimeout bounds the admin call — a
@@ -68,6 +77,12 @@ func (r *zombieSidecarReaper) shutdownPod(ctx context.Context, p *corev1.Pod, si
 		} else {
 			directErr = err
 		}
+	}
+	if !JobShutdownProxyReapEnabled() {
+		if directErr != nil {
+			return fmt.Errorf("direct shutdown: %w (proxy shutdown disabled via JOB_SHUTDOWN_PROXY_REAP_ENABLED=false)", directErr)
+		}
+		return errors.New("proxy shutdown disabled via JOB_SHUTDOWN_PROXY_REAP_ENABLED=false")
 	}
 	if r.proxyFn == nil {
 		r.proxyFn = r.proxyShutdown

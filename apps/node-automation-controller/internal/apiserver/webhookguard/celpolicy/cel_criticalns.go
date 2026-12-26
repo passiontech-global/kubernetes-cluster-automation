@@ -71,6 +71,10 @@ func (s *Sweeper) sweepCriticalNS(ctx context.Context, snap *guardstate.Snapshot
 					s.critNSEmitted.Set(metrics.CELPolicyCriticalNSExposed, 1,
 						p.Kind+"/"+p.Name+"/"+ns, p.Kind, p.Name, ns)
 				}
+				if AuditOnly() {
+					s.auditViolationEmitted.Set(metrics.CELPolicyAuditViolation, 1,
+						p.key()+"/critical_ns_exposed", p.Kind, p.Name, "critical_ns_exposed")
+				}
 			}
 
 			if !enforce || criticalPolicyAllowlist[p.key()] || isFluxManagedPolicy(p.Object) {

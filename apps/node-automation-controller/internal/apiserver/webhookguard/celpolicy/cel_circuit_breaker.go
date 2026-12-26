@@ -39,12 +39,13 @@ func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snap
 	g := snap.G
 	log := logf.FromContext(ctx)
 	now := g.Now.Now()
+	auditOnly := AuditOnly()
 	allowTrips := CircuitBreakerEnabled()
 	var discoveryMemo state.KeyedSweepMemo[string, *metav1.APIResourceList]
 
 	var errPolicies map[string]bool
 	var promErrs map[string]error
-	if allowTrips || hasAnyBrokenPolicy(censuses) || g.PromEndpoint != "" || g.PromUnreachable {
+	if allowTrips || auditOnly || hasAnyBrokenPolicy(censuses) || g.PromEndpoint != "" || g.PromUnreachable {
 		errPolicies, promErrs = queryCELErrorPolicies(ctx, g)
 		if joined := errors.Join(promErrs[KindValidatingPolicy], promErrs[KindMutatingPolicy]); joined != nil {
 			metrics.IncError(g.Queue)
@@ -90,7 +91,7 @@ func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snap
 			broken := p.Annotations[kube.AnnoCircuitBrokenCELPolicy] != ""
 			allowlisted := guardstate.IsSecurityAllowlistedObject(ctx, g.SecurityAllowlist, p.Object, p.Name, key)
 
-			if !allowTrips && !broken {
+			if !allowTrips && !auditOnly && !broken {
 				s.recoverStreak.Reset(key)
 				continue
 			}
@@ -99,6 +100,18 @@ func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snap
 			promActive := errPolicies[key]
 			costBudgetActive := p.StatusCostBudgetErr || eventErrPolicies[key]
 			celErrActive := promActive || costBudgetActive
+
+			if auditOnly {
+				if reason := tripReason(paramMissing, promActive, costBudgetActive); reason != "" {
+					s.auditViolationEmitted.Set(metrics.CELPolicyAuditViolation, 1,
+						key+"/"+reason, p.Kind, p.Name, reason)
+				}
+				if broken {
+					s.brokenEmitted.Set(metrics.CELPolicyCircuitBroken, 1, key, p.Kind, p.Name)
+				}
+				s.recoverStreak.Reset(key)
+				continue
+			}
 
 			var paramTripped, celErrTripped bool
 			if allowTrips && !allowlisted {

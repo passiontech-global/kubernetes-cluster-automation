@@ -33,6 +33,7 @@ import (
 	"context"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
@@ -46,7 +47,38 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
+
+// AllowedNamespaces parses HELM_HEAL_NAMESPACES (comma-separated allowlist).
+// Empty returns nil, preserving legacy cluster-wide behavior. Non-empty scopes
+// Helm release Secret list/delete strictly to those namespaces (ADR-108 Stage 2).
+func AllowedNamespaces() []string {
+	raw := strings.TrimSpace(envx.LookupString("HELM_HEAL_NAMESPACES", ""))
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	for tok := range strings.SplitSeq(raw, ",") {
+		ns := strings.TrimSpace(tok)
+		if ns != "" && !seen[ns] {
+			seen[ns] = true
+			out = append(out, ns)
+		}
+	}
+	return out
+}
+
+// NamespaceAllowed reports whether ns is permitted by HELM_HEAL_NAMESPACES
+// (always true when the allowlist is unset/empty).
+func NamespaceAllowed(ns string) bool {
+	allowed := AllowedNamespaces()
+	if len(allowed) == 0 {
+		return true
+	}
+	return slices.Contains(allowed, ns)
+}
 
 // helmReleaseSecretType is the Secret type helm writes per revision.
 const helmReleaseSecretType = "helm.sh/release.v1"
@@ -253,7 +285,43 @@ func PruneSupersededHelmSecretsMetaWithCap(ctx context.Context,
 	var secrets []corev1.Secret
 	var dataSizes map[string]int
 	var err error
-	if meta != nil {
+	if allowed := AllowedNamespaces(); len(allowed) > 0 {
+		for _, ns := range allowed {
+			if meta != nil {
+				items, lerr := k8smeta.ListPartialOrFallback(ctx, meta, cs, dyn, helmSecretsGVR, ns, opts)
+				if lerr != nil {
+					if apierrors.IsForbidden(lerr) {
+						continue
+					}
+					return nil, lerr
+				}
+				for i := range items {
+					p := &items[i]
+					secrets = append(secrets, corev1.Secret{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:              p.Name,
+							Namespace:         p.Namespace,
+							UID:               p.UID,
+							ResourceVersion:   p.ResourceVersion,
+							Labels:            p.Labels,
+							Annotations:       p.Annotations,
+							CreationTimestamp: p.CreationTimestamp,
+							DeletionTimestamp: p.DeletionTimestamp,
+						},
+					})
+				}
+			} else {
+				page, lerr := kube.ListAll(ctx, opts, kube.Secrets(cs, ns))
+				if lerr != nil {
+					if apierrors.IsForbidden(lerr) {
+						continue
+					}
+					return nil, lerr
+				}
+				secrets = append(secrets, page...)
+			}
+		}
+	} else if meta != nil {
 		secrets, err = listHelmSecretsPartial(ctx, meta, cs, dyn, opts)
 	} else {
 		secrets, dataSizes, err = listHelmSecretsTyped(ctx, cs, opts, largeCap.Threshold > 0)

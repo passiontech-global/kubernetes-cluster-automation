@@ -25,6 +25,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/helmprune"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
@@ -133,6 +134,11 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 	// GetStorageNamespace() — spec.storageNamespace || HR namespace;
 	// targetNamespace is NOT part of that chain.
 	storageNS := hrStorageNS(hr)
+	if !helmprune.NamespaceAllowed(storageNS) {
+		log.V(1).Info("skip: storage namespace outside HELM_HEAL_NAMESPACES",
+			"hr", key, "storageNS", storageNS)
+		return false, nil
+	}
 	secrets, err := k8smeta.ListPartialOrFallback(ctx, u.meta, u.cs, u.dyn,
 		corev1.SchemeGroupVersion.WithResource("secrets"), storageNS,
 		metav1.ListOptions{
@@ -142,6 +148,11 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 			FieldSelector:   "type=helm.sh/release.v1",
 		})
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("skip: release secret list forbidden (403) — outside scoped Helm Roles",
+				"hr", key, "storageNS", storageNS, "error", err)
+			return false, nil
+		}
 		return false, fmt.Errorf("list release secrets in %s for %s: %w",
 			storageNS, release, err)
 	}

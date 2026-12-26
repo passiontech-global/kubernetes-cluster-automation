@@ -36,6 +36,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 const (
@@ -495,6 +496,9 @@ func (p *apiObjectSprawlReportGCCheck) collectOrphanSATokenSecrets(
 	now time.Time,
 	historyRep *probefw.SweepReport,
 ) ([]historyGCTarget, bool, error) {
+	if !envx.Gate("WORKLOAD_HISTORY_SA_TOKEN_GC_ENABLED", true) {
+		return nil, false, nil
+	}
 	saCache := map[string]ownerUIDLookup{}
 	saListWarned := false
 	var targets []historyGCTarget

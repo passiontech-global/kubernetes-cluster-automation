@@ -94,7 +94,7 @@ func main() {
 }
 
 func run(sigCtx context.Context, args []string) error {
-	var metricsAddr, probeAddr, pprofAddr, modulesFilter string
+	var metricsAddr, probeAddr, pprofAddr, modulesFilter, modeFlag, leaderIDFlag string
 	var showVersion, leaderElect bool
 	var leaseDuration, renewDeadline, retryPeriod time.Duration
 	fs := flag.NewFlagSet("node-automation-controller", flag.ContinueOnError)
@@ -144,6 +144,13 @@ func run(sigCtx context.Context, args []string) error {
 			"(health-sweep check names count as module names — a check "+
 			"row still needs cluster-health-probes to run) and "+
 			"@<group> expands to a whole section (e.g. @janitors)")
+	fs.StringVar(&modeFlag, "mode", registry.ModeAll,
+		"execution profile: all (default), auditor, or healer (ADR-108 Stage 2); "+
+			"cannot be combined with -modules")
+	fs.StringVar(&leaderIDFlag, "leader-election-id", "",
+		"override coordination.k8s.io Lease name (defaults to "+
+			leaderElectionID+" for all, node-ops-auditor.passiontech.dev for auditor, "+
+			"node-ops-healer.passiontech.dev for healer)")
 	opts := zap.Options{Development: false}
 	opts.BindFlags(fs)
 	if err := fs.Parse(args); err != nil {
@@ -165,17 +172,42 @@ func run(sigCtx context.Context, args []string) error {
 		}
 	}
 
-	// Resolve the -modules allowlist before touching the cluster: an
-	// unknown name fails boot here (fail fast — a typo'd allowlist
-	// silently running the wrong subset is worse than not starting).
+	// Resolve the -mode / -modules allowlist before touching the cluster: an
+	// unknown name or conflicting combination fails boot here (fail fast).
 	moduleNames := registry.ParseModulesFlag(modulesFilter)
+	normMode := strings.ToLower(strings.TrimSpace(modeFlag))
+	if normMode == "" {
+		normMode = registry.ModeAll
+	}
+	if normMode != registry.ModeAll && len(moduleNames) > 0 {
+		return errors.New("-mode and -modules are mutually exclusive when -mode is not 'all'")
+	}
+	if normMode != registry.ModeAll {
+		var merr error
+		moduleNames, merr = registry.ResolveModeModules(normMode)
+		if merr != nil {
+			log.Error(merr, "invalid -mode")
+			return merr
+		}
+	}
+	effLeaderID := strings.TrimSpace(leaderIDFlag)
+	if effLeaderID == "" {
+		switch normMode {
+		case registry.ModeAuditor:
+			effLeaderID = "node-ops-auditor.passiontech.dev"
+		case registry.ModeHealer:
+			effLeaderID = "node-ops-healer.passiontech.dev"
+		default:
+			effLeaderID = leaderElectionID
+		}
+	}
 	mods, err := registry.FilterModules(moduleNames)
 	if err != nil {
 		log.Error(err, "invalid -modules allowlist")
 		return err
 	}
 	if len(moduleNames) > 0 {
-		log.Info("modules allowlist active", "count", len(mods),
+		log.Info("modules allowlist active", "mode", normMode, "count", len(mods),
 			"names", strings.Join(moduleNames, ","))
 	}
 
@@ -261,7 +293,7 @@ func run(sigCtx context.Context, args []string) error {
 	var leaderLock resourcelock.Interface
 	if leaderElect {
 		var err error
-		leaderLock, err = buildLeaderLock(cfg, scheme, leaderNS,
+		leaderLock, err = buildLeaderLockWithID(cfg, scheme, leaderNS, effLeaderID,
 			renewDeadline, &leaseStolen, mgrDone)
 		if err != nil {
 			log.Error(err, "unable to build leader election lock")
@@ -281,7 +313,7 @@ func run(sigCtx context.Context, args []string) error {
 	crdSize := kube.NewCRDSizeTable(1024)
 	mgr, err := ctrl.NewManager(managerConfig(cfg),
 		buildMgrOptions(scheme, metricsAddr, probeAddr, leaderElect,
-			leaseDuration, renewDeadline, retryPeriod, leaderNS, leaderLock, crdSize, watchCRDs, watchPods))
+			leaseDuration, renewDeadline, retryPeriod, leaderNS, effLeaderID, leaderLock, crdSize, watchCRDs, watchPods))
 	if err != nil {
 		log.Error(err, "unable to create manager")
 		return err
@@ -353,7 +385,7 @@ func run(sigCtx context.Context, args []string) error {
 			heal.DefaultPolicy(), ctrl.Log.WithName("heal-state-lease"))
 		if leaderElect {
 			healStateStore.LeaseStolen = &leaseStolen
-			healStateStore.LeaderLeaseName = leaderElectionID
+			healStateStore.LeaderLeaseName = effLeaderID
 			healStateStore.LeaderIdentity = leaderLock.Identity()
 		} else {
 			if err := healStateStore.Hydrate(sigCtx); err != nil {
@@ -462,6 +494,7 @@ func run(sigCtx context.Context, args []string) error {
 		if err := mgr.Add(&leaseLossWatchdog{
 			cs:            probeCS,
 			namespace:     leaderNS,
+			leaseName:     effLeaderID,
 			selfID:        leaderLock.Identity(),
 			stolen:        &leaseStolen,
 			cancel:        workCancel,

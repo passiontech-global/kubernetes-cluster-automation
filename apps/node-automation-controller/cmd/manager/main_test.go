@@ -601,7 +601,7 @@ func TestPprofMuxAndMetricsServerSeparation(t *testing.T) {
 		t.Fatalf("/metrics on pprofMux: got %d, want 404", rec.Code)
 	}
 
-	opts := buildMgrOptions(runtime.NewScheme(), ":9115", ":8081", false, 0, 0, 0, "node-ops", nil, nil, false, false)
+	opts := buildMgrOptions(runtime.NewScheme(), ":9115", ":8081", false, 0, 0, 0, "node-ops", "", nil, nil, false, false)
 	if opts.Metrics.ExtraHandlers != nil {
 		t.Fatalf("Metrics.ExtraHandlers = %v, want nil (pprof must not mount on :9115)", opts.Metrics.ExtraHandlers)
 	}

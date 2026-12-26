@@ -123,6 +123,15 @@ const (
 func buildLeaderLock(cfg *rest.Config, scheme *runtime.Scheme,
 	namespace string, renewDeadline time.Duration,
 	stolen *atomic.Bool, done <-chan struct{}) (resourcelock.Interface, error) {
+	return buildLeaderLockWithID(cfg, scheme, namespace, leaderElectionID, renewDeadline, stolen, done)
+}
+
+func buildLeaderLockWithID(cfg *rest.Config, scheme *runtime.Scheme,
+	namespace, leaseID string, renewDeadline time.Duration,
+	stolen *atomic.Bool, done <-chan struct{}) (resourcelock.Interface, error) {
+	if leaseID == "" {
+		leaseID = leaderElectionID
+	}
 
 	elCfg := leaderClientConfig(cfg, renewDeadline)
 	// Isolate leader-election + event-sink HTTP/2 + TCP pool from
@@ -180,7 +189,7 @@ func buildLeaderLock(cfg *rest.Config, scheme *runtime.Scheme,
 	}()
 
 	lock, err := resourcelock.New(resourcelock.LeasesResourceLock,
-		namespace, leaderElectionID,
+		namespace, leaseID,
 		cs.CoreV1(), cs.CoordinationV1(),
 		resourcelock.ResourceLockConfig{
 			Identity:      identity,
