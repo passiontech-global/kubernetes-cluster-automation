@@ -451,6 +451,54 @@ func (s *RouteSession) RouteReplaceDefault(dev string, src net.IP, table int) er
 	})
 }
 
+func validateRouteReplaceCIDRDev(dst *net.IPNet, dev string) error {
+	if dev == "" || dev == "lo" {
+		return fmt.Errorf("route replace cidr: refusing to write protected interface %q", dev)
+	}
+	if dst == nil || dst.IP == nil || dst.IP.To4() == nil {
+		return fmt.Errorf("route replace cidr: invalid IPv4 dst %v", dst)
+	}
+	ones, bits := dst.Mask.Size()
+	if bits != 32 || ones <= 0 || ones > 32 {
+		return fmt.Errorf("route replace cidr: refusing default or invalid prefix %s", dst)
+	}
+	return nil
+}
+
+// RouteReplaceCIDRDev replaces a specific non-default IPv4 CIDR route in the
+// main routing table pointing directly out dev (used for peer PodCIDRs over neb1
+// so pref-1499 underlay port bypass rules still resolve PodCIDRs via neb1).
+func RouteReplaceCIDRDev(pid int, dst *net.IPNet, dev string) error {
+	if err := validateRouteReplaceCIDRDev(dst, dev); err != nil {
+		return err
+	}
+	return WithRouteSession(pid, func(s *RouteSession) error {
+		return s.RouteReplaceCIDRDev(dst, dev)
+	})
+}
+
+// RouteReplaceCIDRDev replaces a specific non-default IPv4 CIDR route in the
+// main routing table via dev in this session's netns.
+func (s *RouteSession) RouteReplaceCIDRDev(dst *net.IPNet, dev string) error {
+	if err := validateRouteReplaceCIDRDev(dst, dev); err != nil {
+		return err
+	}
+	h, err := s.handle()
+	if err != nil {
+		return err
+	}
+	link, lerr := h.LinkByName(dev)
+	if lerr != nil {
+		return lerr
+	}
+	return h.RouteReplace(&netlink.Route{
+		LinkIndex: link.Attrs().Index,
+		Dst:       dst,
+		Table:     unix.RT_TABLE_MAIN,
+		Scope:     netlink.SCOPE_LINK,
+	})
+}
+
 func validateRouteFlushTable(table int) error {
 	if IsReservedRouteTable(table) {
 		return fmt.Errorf("route flush table: refusing to flush kernel reserved table %d", table)

@@ -181,6 +181,7 @@ type NebulaNetlink struct {
 	RouteGetVia         func(dst net.IP, mark uint32) (net.IP, error)
 	RouteDelHost        func(dst net.IP, table int) error
 	RouteReplaceDefault func(dev string, src net.IP, table int) error
+	RouteReplaceCIDRDev func(dst *net.IPNet, dev string) error
 	RouteFlushTable     func(table int) error
 	RouteTablesForDev   func(dev string) ([]int, error)
 }
@@ -277,6 +278,7 @@ func (c *Config) applyDefaults() {
 							RuleDel:             s.RuleDel,
 							RouteDelHost:        s.RouteDelHost,
 							RouteReplaceDefault: s.RouteReplaceDefault,
+							RouteReplaceCIDRDev: s.RouteReplaceCIDRDev,
 							RouteFlushTable:     s.RouteFlushTable,
 							RouteTablesForDev:   s.RouteTablesForDev,
 						}
@@ -303,6 +305,9 @@ func (c *Config) applyDefaults() {
 				},
 				RouteReplaceDefault: func(dev string, src net.IP, table int) error {
 					return netlinkx.RouteReplaceDefault(1, dev, src, table)
+				},
+				RouteReplaceCIDRDev: func(dst *net.IPNet, dev string) error {
+					return netlinkx.RouteReplaceCIDRDev(1, dst, dev)
 				},
 				RouteFlushTable: func(table int) error {
 					return netlinkx.RouteFlushTable(1, table)

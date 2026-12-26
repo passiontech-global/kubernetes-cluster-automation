@@ -454,7 +454,21 @@ func stageUnsafeRoutes(t *Topology, c *deriveCtx) {
 	t.walkNodes(func(k string, om *jinja.OMap) {
 		nsite, nm := om.Str("site"), nodeNameOf(om)
 		mk, hasMk := t.Markers[nm]
-		if nsite == c.site || nm == "" || nm == c.self || !hasMk {
+		if nm == "" || nm == c.self || !hasMk {
+			return
+		}
+		if pc := om.Str("pod_cidr"); pc != "" {
+			if _, ipNet, err := net.ParseCIDR(pc); err == nil && ipNet.IP.To4() != nil {
+				canon := ipNet.String()
+				t.PodCIDRRoutes = append(t.PodCIDRRoutes, UnsafeRoute{canon, mk, 100})
+				t.UnsafeRoutes = append(t.UnsafeRoutes, UnsafeRoute{canon, mk, 100})
+			} else {
+				t.Errors = append(t.Errors, fmt.Sprintf(
+					"node %q (mesh %q): invalid pod_cidr %q — unsafe route skipped",
+					k, nm, pc))
+			}
+		}
+		if nsite == c.site {
 			return
 		}
 		if ip := om.Str("ip"); ip != "" {
@@ -489,6 +503,16 @@ func stageCertSubnets(t *Topology, c *deriveCtx) {
 		t.Errors = append(t.Errors, fmt.Sprintf(
 			"node %q (mesh %q): registry entry has no ip — cert SAN subnets incomplete",
 			t.NodeKey, c.self))
+	}
+	if selfPodCIDR := t.Node.Str("pod_cidr"); selfPodCIDR != "" {
+		if _, ipNet, err := net.ParseCIDR(selfPodCIDR); err == nil && ipNet.IP.To4() != nil {
+			t.PodCIDR = ipNet.String()
+			subnets = append(subnets, t.PodCIDR)
+		} else {
+			t.Errors = append(t.Errors, fmt.Sprintf(
+				"node %q (mesh %q): invalid pod_cidr %q — cert SAN subnet skipped",
+				t.NodeKey, c.self, selfPodCIDR))
+		}
 	}
 	for _, r := range t.RelayMap[c.self] {
 		if r.IP == "" {
