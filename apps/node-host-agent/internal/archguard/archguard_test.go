@@ -425,3 +425,68 @@ func TestSubtreeRemovalsStayBehindStDevGuard(t *testing.T) {
 		t.Fatalf("subtree removal st_dev guard violations:\n%s", strings.Join(violations, "\n"))
 	}
 }
+
+// TestGRPCNewClientSetsMaxCallRecvMsgSize enforces that every grpc.NewClient
+// call across apps/* explicitly configures grpc.MaxCallRecvMsgSize so no
+// client silently inherits gRPC's 4 MiB default and fails closed on large
+// production nodes.
+func TestGRPCNewClientSetsMaxCallRecvMsgSize(t *testing.T) {
+	appsDir := filepath.Join(moduleRoot, "..")
+	var files []parsedFile
+	var checked int
+	err := filepath.WalkDir(appsDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if name == ".git" || name == "vendor" || name == "testdata" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+			return nil
+		}
+		rel, err := filepath.Rel(appsDir, path)
+		if err != nil {
+			return err
+		}
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			return fmt.Errorf("parse %s: %w", rel, err)
+		}
+		files = append(files, parsedFile{rel: filepath.ToSlash(rel), fset: fset, file: file})
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk apps/: %v", err)
+	}
+
+	var violations []string
+	for _, pf := range files {
+		ast.Inspect(pf.file, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			recv, fn, ok := callName(call)
+			if !ok || recv != "grpc" || fn != "NewClient" {
+				return true
+			}
+			checked++
+			if !hasCallNamed(call, "MaxCallRecvMsgSize") {
+				pos := pf.fset.Position(call.Pos())
+				violations = append(violations, fmt.Sprintf("%s:%d grpc.NewClient missing grpc.MaxCallRecvMsgSize option", pf.rel, pos.Line))
+			}
+			return true
+		})
+	}
+	if checked == 0 {
+		t.Fatal("expected at least 1 grpc.NewClient call under apps/, found 0")
+	}
+	if len(violations) > 0 {
+		t.Fatalf("grpc.NewClient MaxCallRecvMsgSize guard violations:\n%s", strings.Join(violations, "\n"))
+	}
+}

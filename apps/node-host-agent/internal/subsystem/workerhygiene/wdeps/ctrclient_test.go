@@ -362,3 +362,97 @@ func TestCtrClientAllowsLargeContainersListAbove4MiB(t *testing.T) {
 		t.Fatalf("unexpected containers: len=%d first=%+v", len(ctrs), ctrs[0])
 	}
 }
+
+type fakeScaleContainers struct {
+	containersv1.UnimplementedContainersServer
+	pad string
+}
+
+func (f fakeScaleContainers) List(_ context.Context, _ *containersv1.ListContainersRequest) (*containersv1.ListContainersResponse, error) {
+	const count = 200
+	items := make([]*containersv1.Container, count)
+	for i := range count {
+		items[i] = &containersv1.Container{
+			ID:     "ctr-scale",
+			Image:  "ghcr.io/org/app:v1",
+			Labels: map[string]string{"pad": f.pad},
+		}
+	}
+	return &containersv1.ListContainersResponse{Containers: items}, nil
+}
+
+type fakeScaleImages struct {
+	imagesv1.UnimplementedImagesServer
+	pad string
+}
+
+func (f fakeScaleImages) List(_ context.Context, _ *imagesv1.ListImagesRequest) (*imagesv1.ListImagesResponse, error) {
+	const count = 3000
+	items := make([]*imagesv1.Image, count)
+	for i := range count {
+		items[i] = &imagesv1.Image{
+			Name: "ghcr.io/org/img:v1",
+			Target: &types.Descriptor{
+				MediaType: "application/vnd.oci.image.index.v1+json",
+				Digest:    "sha256:abcd",
+			},
+			Labels: map[string]string{"pad": f.pad},
+		}
+	}
+	return &imagesv1.ListImagesResponse{Images: items}, nil
+}
+
+type fakeScaleSnapshots struct {
+	snapshotsv1.UnimplementedSnapshotsServer
+}
+
+func (fakeScaleSnapshots) List(_ *snapshotsv1.ListSnapshotsRequest, srv snapshotsv1.Snapshots_ListServer) error {
+	const total = 3000
+	const batch = 500
+	for i := 0; i < total; i += batch {
+		infos := make([]*snapshotsv1.Info, batch)
+		for j := range batch {
+			infos[j] = &snapshotsv1.Info{
+				Name: "snap-scale",
+				Kind: snapshotsv1.Kind_COMMITTED,
+			}
+		}
+		if err := srv.Send(&snapshotsv1.ListSnapshotsResponse{Info: infos}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestCtrClientScaleEnvelopeAbove16MiB(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "containerd-scale.sock")
+	var lc net.ListenConfig
+	lis, err := lc.Listen(t.Context(), "unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lis.Close() }()
+
+	gs := grpc.NewServer()
+	containersv1.RegisterContainersServer(gs, fakeScaleContainers{pad: string(make([]byte, 90<<10))}) // 200 * 90 KiB ≈ 18 MiB (>16 MiB)
+	imagesv1.RegisterImagesServer(gs, fakeScaleImages{pad: string(make([]byte, 6<<10))})              // 3000 * 6 KiB ≈ 18 MiB (>16 MiB)
+	snapshotsv1.RegisterSnapshotsServer(gs, fakeScaleSnapshots{})
+	go func() { _ = gs.Serve(lis) }()
+	defer gs.Stop()
+
+	c := NewCtrClient(sock)
+	defer func() { _ = c.Close() }()
+
+	ctrs, err := c.Containers(t.Context())
+	if err != nil || len(ctrs) != 200 {
+		t.Fatalf("Containers() scale = (len=%d, err=%v), want (200, nil)", len(ctrs), err)
+	}
+	imgs, err := c.Images(t.Context())
+	if err != nil || len(imgs) != 3000 {
+		t.Fatalf("Images() scale = (len=%d, err=%v), want (3000, nil)", len(imgs), err)
+	}
+	snaps, err := c.Snapshots(t.Context())
+	if err != nil || len(snaps) != 3000 {
+		t.Fatalf("Snapshots() scale = (len=%d, err=%v), want (3000, nil)", len(snaps), err)
+	}
+}
