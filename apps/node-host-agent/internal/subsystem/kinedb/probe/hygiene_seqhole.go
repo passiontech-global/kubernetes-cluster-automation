@@ -22,6 +22,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb/kdeps"
 )
@@ -31,13 +36,16 @@ const (
 	seqHoleBurnMultiplier int64 = 2    // delta(last_value) > 2 * delta(n_tup_ins) => >50% burned IDs
 	seqHoleStormStreak    int64 = 3    // consecutive cycles before flagging KineSequenceHoleBurnStorm
 
-	xactCommitFile     = "last-xact-commit"
-	xactRollbackFile   = "last-xact-rollback"
-	seqHoleLastValFile = "last-seq-last-value"
-	seqHoleTupInsFile  = "last-seq-tup-ins"
-	seqHoleStreakFile  = "consecutive-seq-hole-burn"
-	seqHoleStormState  = "kine-sequence-hole-burn-storm"
-	seqHoleEventReason = "KineSequenceHoleBurnStorm"
+	xactCommitFile         = "last-xact-commit"
+	xactRollbackFile       = "last-xact-rollback"
+	seqHoleLastValFile     = "last-seq-last-value"
+	seqHoleTupInsFile      = "last-seq-tup-ins"
+	seqHoleStreakFile      = "consecutive-seq-hole-burn"
+	seqHoleStormState      = "kine-sequence-hole-burn-storm"
+	seqHoleEventReason     = "KineSequenceHoleBurnStorm"
+	seqHoleEventBudgetFile = "last-kine-seqhole-storm-event"
+	seqHoleEventCooldown   = 5 * time.Minute
+	seqHoleEventTimeout    = 10 * time.Second
 )
 
 func (p *Probe) hygieneSeqHoleWithBatch(ctx context.Context, pg, user, pass string,
@@ -79,7 +87,7 @@ func (p *Probe) hygieneSeqHoleWithBatch(ctx context.Context, pg, user, pass stri
 	}
 
 	p.evalXactRollback(xactLine, h, note)
-	p.evalSeqHoleBurn(seqcliffLine, tupinsLine, h, note)
+	p.evalSeqHoleBurn(ctx, seqcliffLine, tupinsLine, h, note)
 }
 
 func (p *Probe) evalXactRollback(xactLine string, h *hygieneResult, note func(string)) {
@@ -115,7 +123,7 @@ func (p *Probe) evalXactRollback(xactLine string, h *hygieneResult, note func(st
 	p.d.M.XactRollbackRate.Set(rate)
 }
 
-func (p *Probe) evalSeqHoleBurn(seqcliffLine, tupinsLine string, h *hygieneResult, note func(string)) {
+func (p *Probe) evalSeqHoleBurn(ctx context.Context, seqcliffLine, tupinsLine string, h *hygieneResult, note func(string)) {
 	seqcliffLine = strings.TrimSpace(seqcliffLine)
 	tupinsLine = strings.TrimSpace(tupinsLine)
 	if seqcliffLine == "" || tupinsLine == "" {
@@ -193,6 +201,9 @@ func (p *Probe) evalSeqHoleBurn(seqcliffLine, tupinsLine string, h *hygieneResul
 					"delta_n_tup_ins", dIns,
 					"streak", streak,
 					"xact_rollback_rate", h.xactRollbackRate)
+				if p.d.Cfg.Client != nil {
+					p.emitSeqHoleStormEvent(ctx, summary)
+				}
 				if p.d.Cfg.Escalate != nil {
 					p.d.Cfg.Escalate.ReportLatch(
 						"kinedb",
@@ -209,4 +220,65 @@ func (p *Probe) evalSeqHoleBurn(seqcliffLine, tupinsLine string, h *hygieneResul
 	h.seqHoleBurnRatio = ratio
 	h.seqHoleSeen = true
 	p.d.M.SeqHoleBurnRatio.Set(ratio)
+}
+
+func (p *Probe) emitSeqHoleStormEvent(ctx context.Context, summary string) {
+	if !p.d.State.RateTrySpend(seqHoleEventBudgetFile, seqHoleEventCooldown) {
+		return
+	}
+	ns := strings.TrimSpace(p.d.Cfg.EventNamespace)
+	if ns == "" {
+		ns = "default"
+	}
+	nodeName := strings.TrimSpace(p.d.Cfg.NodeName)
+	if nodeName == "" {
+		nodeName = "kinedb"
+	}
+	now := p.d.Cfg.Clock.Now()
+	ectx, cancel := context.WithTimeout(ctx, seqHoleEventTimeout)
+	defer cancel()
+	ev := &eventsv1.Event{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      fmt.Sprintf("%s.kine-seqhole.%x", sanitizeK8sEventToken(nodeName), now.UnixNano()),
+			Namespace: ns,
+		},
+		EventTime:           metav1.NewMicroTime(now),
+		ReportingController: "node-host-agent",
+		ReportingInstance:   nodeName,
+		Action:              seqHoleEventReason,
+		Reason:              seqHoleEventReason,
+		Type:                corev1.EventTypeWarning,
+		Note:                summary,
+		Regarding: corev1.ObjectReference{
+			APIVersion: "v1",
+			Kind:       "Node",
+			Name:       nodeName,
+		},
+	}
+	if _, err := p.d.Cfg.Client.EventsV1().Events(ns).Create(ectx, ev, metav1.CreateOptions{}); err != nil {
+		logger().Warn("kinedb: failed to emit KineSequenceHoleBurnStorm k8s event",
+			"namespace", ns, "error", err)
+	}
+}
+
+func sanitizeK8sEventToken(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	var b strings.Builder
+	b.Grow(len(s))
+	prevDash := false
+	for i := range len(s) {
+		ch := s[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+			b.WriteByte(ch)
+			prevDash = false
+		} else if !prevDash {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	res := strings.Trim(b.String(), "-")
+	if res == "" {
+		return "kinedb"
+	}
+	return res
 }

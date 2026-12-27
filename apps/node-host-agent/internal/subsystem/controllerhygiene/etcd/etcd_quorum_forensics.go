@@ -128,6 +128,13 @@ func (c *GuardCheck) saveQuorumForensicSnapshot(ctx context.Context, dbSize int6
 	if err := os.Chmod(d.Cfg.EtcdBackupDir, 0o700); err != nil {
 		return fmt.Sprintf("error: chmod %v", err)
 	}
+	// Sweep orphaned quorum-forensic-*.db.tmp partials from previously crashed
+	// saves BEFORE statfs so leftover partials cannot deadlock headroom checks.
+	if tmps, gerr := filepath.Glob(filepath.Join(d.Cfg.EtcdBackupDir, "quorum-forensic-*.db.tmp")); gerr == nil {
+		for _, f := range tmps {
+			_ = os.Remove(f)
+		}
+	}
 	freeB, totalB, ferr := d.Cfg.StatFSFn(d.Cfg.EtcdBackupDir)
 	if ferr != nil {
 		return fmt.Sprintf("error: statfs %v", ferr)

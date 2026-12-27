@@ -429,7 +429,7 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 			if !tComplete {
 				inconclusive = true
 				belongsToLivePod = true
-			} else if t, ok := tMap[sid]; ok && podLive[t.UID] {
+			} else if t, ok := tMap[sid]; ok && (podLive[t.UID] || (quorumOK && quorumLiveUIDs[t.UID]) || t.Live) {
 				belongsToLivePod = true
 			}
 		}

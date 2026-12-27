@@ -262,6 +262,30 @@ func (d *Deps) FindProcByCommInCgroupWithStart(name, cgroupSubstr string) (int, 
 	return 0, ""
 }
 
+// FindAPIServerPID locates the lowest-PID root-owned kube-apiserver inside
+// k0scontroller.service (rejecting kubepods/non-root spoofs), using the cycle
+// /proc cache.
+func (d *Deps) FindAPIServerPID() int {
+	c := d.activeProcCache()
+	pids, err := c.sortedPIDs()
+	if err != nil {
+		return 0
+	}
+	for _, pid := range pids {
+		cm, ok := c.comm(pid)
+		if !ok || cm != "kube-apiserver" {
+			continue
+		}
+		if !c.cgroupContains(pid, K0sControllerCgroupSubstr) ||
+			c.cgroupContains(pid, "kubepods") ||
+			!c.isRootUID(pid) {
+			continue
+		}
+		return pid
+	}
+	return 0
+}
+
 // FindAPIServerCmdline locates the root-owned kube-apiserver inside
 // k0scontroller.service using the D-state-safe cycle-scoped /proc cache.
 func (d *Deps) FindAPIServerCmdline() ([]string, bool) {

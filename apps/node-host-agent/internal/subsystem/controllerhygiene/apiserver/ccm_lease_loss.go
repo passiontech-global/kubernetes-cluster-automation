@@ -463,37 +463,62 @@ func (c *CCMLeaseLossCheck) recoverDrainTarget(ctx context.Context, cfg cdeps.CC
 	}
 
 	if len(heldPrimary) > 0 {
-		// Release ccm-lease-loss's companion ledger claims without enabling
-		// companions in HAProxy ONLY for companions that also carry a foreign
-		// owner (apiprober parity), so a sole-owned companion is never orphaned
-		// in MAINT if the foreign owner didn't drain it.
-		snap := c.d.DrainLedger.Snapshot()
+		// Atomically release companion claims shared with a foreign owner
+		// (closing the Snapshot->ExitFrom TOCTOU race), and immediately
+		// re-enable any sole-owned companion so it does not linger in MAINT
+		// for an extra RecoverCycles window.
+		companionFailed := false
+		var enabledCompanions []string
 		for _, be := range cfg.CompanionBackends {
 			if be == "" {
 				continue
 			}
-			owners := snap[be][target]
-			if !slices.Contains(owners, hoststate.HAProxyOwnerCCMLeaseLoss) {
+			released, rerr := c.d.DrainLedger.ReleaseIfForeignHeld(be, target, hoststate.HAProxyOwnerCCMLeaseLoss)
+			if rerr != nil {
+				c.d.State.AppendLogWarn(fmt.Sprintf(
+					"suspect: ccm-lease-loss HAProxy companion ledger release %s/%s failed: %v", be, target, rerr))
+				companionFailed = true
 				continue
 			}
-			hasForeign := false
-			for _, o := range owners {
-				if o != hoststate.HAProxyOwnerCCMLeaseLoss {
-					hasForeign = true
-					break
+			if released {
+				continue
+			}
+			if !slices.Contains(c.d.DrainLedger.Owners(be, target), hoststate.HAProxyOwnerCCMLeaseLoss) {
+				continue
+			}
+			enableComp := func() (bool, error) {
+				return client.ServerActionBackend(ctx, be, "enable", target, true)
+			}
+			res, cerr := c.d.DrainLedger.ArbitrateEnable(be, target, hoststate.HAProxyOwnerCCMLeaseLoss, enableComp)
+			if cerr != nil {
+				if isSocketAbsent(cerr) {
+					_, _, _ = c.d.DrainLedger.ExitFrom(be, target, hoststate.HAProxyOwnerCCMLeaseLoss)
+					continue
 				}
+				c.d.State.AppendLogWarn(fmt.Sprintf(
+					"suspect: ccm-lease-loss HAProxy companion re-enable %s/%s failed: %v", be, target, cerr))
+				if res.HadOwner {
+					companionFailed = true
+				}
+				continue
 			}
-			if hasForeign {
-				_, _, _ = c.d.DrainLedger.ExitFrom(be, target, hoststate.HAProxyOwnerCCMLeaseLoss)
+			if res.Enabled {
+				enabledCompanions = append(enabledCompanions, be)
 			}
+		}
+		if len(enabledCompanions) > 0 {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"ACTION: ccm-lease-loss re-enabled sole-owned HAProxy companion backends for server %s (%s)",
+				target, strings.Join(enabledCompanions, ",")))
 		}
 		c.d.State.AppendLog(fmt.Sprintf(
 			"ACTION: ccm-lease-loss released drain ownership on %s/%s — remaining owners keep server MAINT (%v)",
 			cfg.BackendName, target, heldPrimary))
-		return true
+		return !companionFailed
 	}
 
 	companionFailed := false
+	var enabledCompanions []string
 	for _, be := range cfg.CompanionBackends {
 		if be == "" {
 			continue
@@ -515,10 +540,23 @@ func (c *CCMLeaseLossCheck) recoverDrainTarget(ctx context.Context, cfg cdeps.CC
 			if res.HadOwner {
 				companionFailed = true
 			}
+			continue
+		}
+		if res.Enabled {
+			enabledCompanions = append(enabledCompanions, be)
 		}
 	}
 	if companionFailed {
 		return false
+	}
+
+	if retryCompanionsOnly {
+		if len(enabledCompanions) > 0 {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"ACTION: ccm-lease-loss re-enabled HAProxy companion backends for server %s (%s)",
+				target, strings.Join(enabledCompanions, ",")))
+		}
+		return true
 	}
 
 	c.d.State.AppendLog(fmt.Sprintf(

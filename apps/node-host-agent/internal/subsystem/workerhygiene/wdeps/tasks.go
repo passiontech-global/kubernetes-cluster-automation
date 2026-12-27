@@ -295,6 +295,7 @@ func ParseMountinfo(data []byte) ([]MountEntry, int) {
 		var ent MountEntry
 		if len(f) >= 5 {
 			ent.HasMount = true
+			ent.Root = procfs.UnescapeMountPath(f[3])
 			ent.Mountpoint = procfs.UnescapeMountPath(f[4])
 			if len(f) > 6 {
 				for _, opt := range f[6:] {

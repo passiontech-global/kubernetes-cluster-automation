@@ -93,7 +93,8 @@ func (c *CiliumIPCacheCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// Avoid 2m `k0s ctr tasks exec` fork spam on healthy nodes: run on a 10m
 	// cadence when idle (no active missing-IP streak), and probe immediately on
 	// consecutive cycles once a suspect streak is open so confirmation stays fast.
-	if !c.lastProbeAt.IsZero() && len(c.streaks) == 0 && now.Sub(c.lastProbeAt) < ipcacheProbeInterval {
+	if !c.lastProbeAt.IsZero() && len(c.streaks) == 0 &&
+		now.Sub(c.lastProbeAt) >= 0 && now.Sub(c.lastProbeAt) < ipcacheProbeInterval {
 		c.d.CycleResult(wdeps.CheckCiliumIPCache, "ok")
 		return
 	}
@@ -118,7 +119,6 @@ func (c *CiliumIPCacheCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 
 	execID := fmt.Sprintf("nha-ipcache-%d-%d", now.UnixNano(), c.seq.Add(1))
-	c.lastProbeAt = now
 	out, err := c.d.Cfg.Seams.Ctr.ExecOut(ctx, c.d.Cfg.Seams.Ctr.CtrCLIArgv(
 		"tasks", "exec", "--exec-id", execID, containerID,
 		"cilium-dbg", "bpf", "ipcache", "list")...)
@@ -138,6 +138,7 @@ func (c *CiliumIPCacheCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckCiliumIPCache, "abort")
 		return
 	}
+	c.lastProbeAt = now
 
 	if c.streaks == nil {
 		c.streaks = make(map[netip.Addr]int)

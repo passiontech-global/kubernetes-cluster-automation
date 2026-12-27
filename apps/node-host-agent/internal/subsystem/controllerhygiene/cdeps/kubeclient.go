@@ -295,7 +295,7 @@ func ResolveRelHost(hostRoot, kubeconfig, ref string) string {
 	confinedMode := hostRoot != "" && hr != "/"
 	if filepath.IsAbs(ref) {
 		if confinedMode {
-			joined, err := procfs.JoinConfinedHostPath(hr, ref)
+			joined, err := procfs.JoinResolveConfinedHostPath(hr, ref)
 			if err != nil {
 				return ""
 			}
@@ -311,7 +311,7 @@ func ResolveRelHost(hostRoot, kubeconfig, ref string) string {
 			if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 				return ""
 			}
-			confined, err := procfs.ConfinedHostPath(hr, joined)
+			confined, err := procfs.ResolveConfinedHostPath(hr, joined)
 			if err != nil {
 				return ""
 			}

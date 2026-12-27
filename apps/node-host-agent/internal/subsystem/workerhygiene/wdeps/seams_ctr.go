@@ -424,14 +424,52 @@ func ExtractSnapshotBackingPaths(opts []string) []string {
 }
 
 // ExtractSnapshotBackingPathsFromCLI parses `ctr snapshots mounts` stdout
-// (e.g. `mount -t overlay overlay -o workdir=...,upperdir=...,lowerdir=... /dev/null`)
-// and returns the writable backing paths (upperdir/workdir).
+// (e.g. `mount -t overlay overlay -o workdir=...,upperdir=...,lowerdir=... /dev/null`
+// or `mount -t bind /var/lib/k0s/.../snapshots/<N>/fs /dev/null -o rw,rbind`)
+// and returns the writable backing paths (upperdir/workdir/source).
 func ExtractSnapshotBackingPathsFromCLI(out string) []string {
 	var opts []string
-	for tok := range strings.FieldsSeq(out) {
-		tok = strings.Trim(tok, `"'`)
-		if strings.Contains(tok, "upperdir=") || strings.Contains(tok, "workdir=") {
-			opts = append(opts, tok)
+	for line := range strings.SplitSeq(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		for _, tok := range fields {
+			tok = strings.Trim(tok, `"'`)
+			if strings.Contains(tok, "upperdir=") || strings.Contains(tok, "workdir=") {
+				opts = append(opts, tok)
+			}
+		}
+		if fields[0] == "mount" {
+			isBind := false
+			var positional []string
+			for i := 1; i < len(fields); i++ {
+				tok := strings.Trim(fields[i], `"'`)
+				switch tok {
+				case "-t":
+					if i+1 < len(fields) {
+						i++
+						if strings.Trim(fields[i], `"'`) == "bind" {
+							isBind = true
+						}
+					}
+				case "-o":
+					if i+1 < len(fields) {
+						i++
+					}
+				default:
+					if strings.HasPrefix(tok, "-") {
+						continue
+					}
+					positional = append(positional, tok)
+				}
+			}
+			if isBind && len(positional) >= 2 {
+				src := positional[0]
+				if strings.HasPrefix(src, "/") && src != "/dev/null" {
+					opts = append(opts, "source="+src)
+				}
+			}
 		}
 	}
 	return ExtractSnapshotBackingPaths(opts)

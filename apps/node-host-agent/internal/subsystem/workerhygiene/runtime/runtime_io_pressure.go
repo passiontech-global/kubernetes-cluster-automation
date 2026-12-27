@@ -439,7 +439,15 @@ func (c *IOPressureCheck) verifyShortIOThrottleTarget(e *wdeps.CycleEnv, pid int
 		}
 		return false
 	}
-	argv := c.d.Proc.Cmdline(pid)
+	// Fail closed if cgroup is unreadable or belongs to a container pod so a
+	// container process cannot spoof a host daemon, and avoid blocking on
+	// D-state mm->mmap_lock during active disk IO starvation.
+	cgBytes, err := os.ReadFile(c.d.Proc.File(pid, "cgroup"))
+	if err != nil || strings.Contains(string(cgBytes), "kubepods") {
+		return false
+	}
+	st, ok := c.d.Proc.Stat(pid)
+	argv := c.d.Proc.CmdlineIfUnblocked(pid, st, ok)
 	if len(argv) == 0 {
 		return false
 	}

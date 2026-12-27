@@ -57,6 +57,8 @@ func (c *CiliumBPFNeighCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckCiliumBPFNeigh, "abort")
 		return
 	}
+	c.d.State.PruneExpiredBudgets("last-cilium-bpf-neigh-event-", bpfNeighEventCooldown)
+	c.d.State.PruneExpiredBudgets("last-suspect-cilium-bpf-neigh-", bpfNeighSuspectCadence)
 
 	tasks, reachable := ciliumAgentTasks(c.d, e)
 	if !reachable {
@@ -123,7 +125,7 @@ func (c *CiliumBPFNeighCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			budgetKey := "last-cilium-bpf-neigh-event-" + sanitizeBudgetToken(ip.String())
 			if c.d.State.RateTrySpend(budgetKey, bpfNeighEventCooldown) {
 				_ = c.d.EmitCheckEvent(ctx, wdeps.CheckEvent{
-					Name:      fmt.Sprintf("%s.cilium-bpf-neigh.%s.%x", c.d.Cfg.NodeName, sanitizeBudgetToken(ip.String()), now.UnixNano()),
+					Name:      fmt.Sprintf("%s.cilium-bpf-neigh.%s.%x", c.d.Cfg.NodeName, sanitizeEventToken(ip.String()), now.UnixNano()),
 					Namespace: c.d.Cfg.Host.EventNamespace,
 					Reason:    bpfNeighEventReason,
 					Note:      msg,
@@ -340,4 +342,29 @@ func isZeroMAC(hw net.HardwareAddr) bool {
 
 func sanitizeBudgetToken(s string) string {
 	return strings.NewReplacer(":", "_", "/", "_", ".", "_").Replace(s)
+}
+
+// sanitizeEventToken converts an IP/token into an RFC-1123-safe label segment
+// (lowercase alphanumeric + single hyphens, no leading/trailing hyphens) so
+// Kubernetes apiservers never reject Event metadata.name with HTTP 422.
+func sanitizeEventToken(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	var b strings.Builder
+	b.Grow(len(s))
+	prevDash := false
+	for i := range len(s) {
+		ch := s[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+			b.WriteByte(ch)
+			prevDash = false
+		} else if !prevDash {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	res := strings.Trim(b.String(), "-")
+	if res == "" {
+		return "unknown"
+	}
+	return res
 }

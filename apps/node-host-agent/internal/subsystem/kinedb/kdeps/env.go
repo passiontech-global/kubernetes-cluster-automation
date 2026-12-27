@@ -4,6 +4,8 @@
 package kdeps
 
 import (
+	"k8s.io/client-go/kubernetes"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -17,6 +19,7 @@ import (
 // node-exporter textfile dir via field promotion.
 type EnvDeps struct {
 	hostctx.Deps
+	Client kubernetes.Interface
 }
 
 // ConfigFromEnv resolves every NODE_HOST_AGENT_* knob kinedb reads
@@ -30,6 +33,7 @@ func ConfigFromEnv(d EnvDeps) Config {
 		Clock:       d.Clock,
 		Escalate:    d.Escalate,
 		NodeName:    d.NodeName,
+		Client:      d.Client,
 	}
 	// The env surface, one row per knob in declaration order.
 	envx.Apply([]envx.Knob{

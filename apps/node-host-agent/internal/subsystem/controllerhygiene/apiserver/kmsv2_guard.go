@@ -263,10 +263,13 @@ func (c *KMSv2Check) findEncryptionConfigFromK0sYAML() (string, error) {
 		k0sPath string
 		err     error
 	)
-	if c.d.Cfg.HostRoot != "" {
-		k0sPath, err = c.hostPath("/etc/k0s/k0s.yaml")
-	} else if c.d.Cfg.K0sConfigFile != "" && c.d.Cfg.K0sConfigFile != "/host/etc/k0s/k0s.yaml" {
-		k0sPath = c.d.Cfg.K0sConfigFile
+	hr := filepath.Clean(c.d.Cfg.HostRoot)
+	// Respect an explicit K0sConfigFile override even when HostRoot != "",
+	// while treating the applyDefaults() "/host/etc/k0s/k0s.yaml" fallback
+	// as the default /etc/k0s/k0s.yaml when HostRoot points elsewhere.
+	cfgFile := c.d.Cfg.K0sConfigFile
+	if cfgFile != "" && !(cfgFile == "/host/etc/k0s/k0s.yaml" && c.d.Cfg.HostRoot != "" && hr != "/host") {
+		k0sPath, err = c.hostPath(cfgFile)
 	} else {
 		k0sPath, err = c.hostPath("/etc/k0s/k0s.yaml")
 	}

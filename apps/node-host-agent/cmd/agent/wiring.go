@@ -616,7 +616,13 @@ func (w *wiring) descriptors() []Descriptor {
 				return w.standalone && kinedb.Detect(w.HostRoot, w.VarsDir)
 			},
 			Build: func(w *wiring, _ kubernetes.Interface) ([]agent.Subsystem, error) {
-				cfg := kinedb.ConfigFromEnv(kinedb.EnvDeps{Deps: w.Deps})
+				var kcs kubernetes.Interface
+				if w.csOnce != nil {
+					if cs, err := w.csOnce(); err == nil {
+						kcs = cs
+					}
+				}
+				cfg := kinedb.ConfigFromEnv(kinedb.EnvDeps{Deps: w.Deps, Client: kcs})
 				if ratio, ok := testStatFSFreeRatio(); ok {
 					cfg.StatFSFn = func(string) (float64, error) { return ratio, nil }
 				}

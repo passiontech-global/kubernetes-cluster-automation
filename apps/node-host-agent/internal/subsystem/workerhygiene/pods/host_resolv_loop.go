@@ -25,7 +25,7 @@ import (
 
 const hostResolvLoopEventCooldown = 1 * time.Hour
 
-var kubeletResolvConfYAMLRe = regexp.MustCompile(`(?m)^\s*resolvConf\s*:\s*["']?([^"'\s#]+)["']?`)
+var kubeletResolvConfYAMLRe = regexp.MustCompile(`(?m)^\s*resolvConf\s*:\s*([^\s#]+)`)
 
 // HostResolvLoopCheck correlates host /etc/resolv.conf 127.0.0.53 with an
 // unset kubelet resolvConf setting. Strictly observe-only.
@@ -65,8 +65,8 @@ func (c *HostResolvLoopCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 
-	kubeletResolv := c.effectiveKubeletResolvConf(e)
-	if kubeletResolv != "" && kubeletResolv != "/etc/resolv.conf" {
+	kubeletResolv, explicitEmpty := c.effectiveKubeletResolvConf(e)
+	if explicitEmpty || (kubeletResolv != "" && kubeletResolv != "/etc/resolv.conf") {
 		if c.d.HostResolvLoopRisk != nil {
 			c.d.HostResolvLoopRisk.Set(0)
 		}
@@ -102,12 +102,13 @@ func (c *HostResolvLoopCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	c.d.CycleResult(wdeps.CheckHostResolvLoop, "ok")
 }
 
-func (c *HostResolvLoopCheck) effectiveKubeletResolvConf(e *wdeps.CycleEnv) string {
+func (c *HostResolvLoopCheck) effectiveKubeletResolvConf(e *wdeps.CycleEnv) (path string, explicitEmpty bool) {
 	// 1. Check live kubelet process cmdline for --resolv-conf=<path> FIRST
-	// (CLI flag overrides kubelet config YAML in kubelet).
+	// (CLI flag overrides kubelet config YAML in kubelet). Explicit
+	// --resolv-conf="" disables host resolv.conf inheritance and is safe.
 	info := c.d.InspectKubeletCmdline(e)
 	if info.HasResolvConf {
-		return info.ResolvConf
+		return info.ResolvConf, info.ResolvConf == ""
 	}
 	// 2. Check kubelet config YAML (explicit KubeletConfigPath or auto-discovered
 	// --config= / standard k0s candidates).
@@ -118,11 +119,14 @@ func (c *HostResolvLoopCheck) effectiveKubeletResolvConf(e *wdeps.CycleEnv) stri
 		}
 		if m := kubeletResolvConfYAMLRe.FindSubmatch(b); len(m) >= 2 {
 			val := strings.TrimSpace(string(m[1]))
-			if val != "" && val != `""` && val != `''` {
-				return val
+			if val == `""` || val == `''` {
+				return "", true
+			}
+			if val != "" {
+				return strings.Trim(val, `"'`), false
 			}
 		}
-		return ""
+		return "", false
 	}
-	return ""
+	return "", false
 }

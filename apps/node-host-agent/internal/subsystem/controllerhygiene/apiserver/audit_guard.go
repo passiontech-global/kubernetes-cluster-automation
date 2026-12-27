@@ -24,6 +24,7 @@ package apiserver
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -359,14 +360,16 @@ type rotatedAuditFile struct {
 }
 
 func (c *AuditGuardCheck) activeLogOpenedWithoutAppend(activeReal string) bool {
-	pid := c.d.FindProcByCommInCgroup("kube-apiserver", cdeps.K0sControllerCgroupSubstr)
+	pid := c.d.FindAPIServerPID()
 	if pid == 0 {
 		return false
 	}
 	fdDir := c.d.Proc.File(pid, "fd")
 	entries, err := os.ReadDir(fdDir)
 	if err != nil {
-		return false
+		// Fail closed on non-ENOENT errors (e.g. EACCES/EMFILE) so we never
+		// truncate a non-O_APPEND audit log blindly.
+		return !errors.Is(err, os.ErrNotExist)
 	}
 	// Strip HostRoot prefix when matching against host-namespace /proc/<pid>/fd targets.
 	hostTarget := activeReal
@@ -383,15 +386,24 @@ func (c *AuditGuardCheck) activeLogOpenedWithoutAppend(activeReal string) bool {
 		}
 		info, rerr := os.ReadFile(c.d.Proc.File(pid, "fdinfo", ent.Name()))
 		if rerr != nil {
-			continue
+			return true
 		}
+		foundFlags := false
 		for line := range strings.SplitSeq(string(info), "\n") {
 			if rest, ok := strings.CutPrefix(line, "flags:"); ok {
 				flags, perr := strconv.ParseUint(strings.TrimSpace(rest), 8, 64)
-				if perr == nil && flags&oAppendFlag == 0 {
+				if perr != nil {
 					return true
 				}
+				foundFlags = true
+				if flags&oAppendFlag == 0 {
+					return true
+				}
+				break
 			}
+		}
+		if !foundFlags {
+			return true
 		}
 	}
 	return false

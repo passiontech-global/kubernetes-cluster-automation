@@ -396,6 +396,11 @@ func (c *GuardCheck) maybeFragDefrag(ctx context.Context, st etcdStatusInfo, aer
 			c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "ha_unhealthy").Inc()
 			return
 		}
+		if st.memberID != 0 && st.memberID == st.leader && healthyFollowerID == 0 {
+			c.d.State.AppendLogWarn("etcdguard: blocking HA leader proactive frag defrag — no healthy follower available for move-leader")
+			c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "ha_unhealthy").Inc()
+			return
+		}
 		if st.memberID != 0 && st.memberID == st.leader {
 			deferred, cycleNum := c.bumpLeaderDeferCycle()
 			if deferred {

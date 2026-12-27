@@ -53,60 +53,67 @@ type memoryMinCache struct {
 	warned bool
 }
 
-func readCgroupMemoryMin(dir string, memTotalBytes uint64) (uint64, bool) {
+func readCgroupMemoryMin(dir string) (val uint64, isMax, ok bool) {
 	b, err := os.ReadFile(filepath.Join(dir, "memory.min"))
 	if err != nil {
-		return 0, false
+		return 0, false, false
 	}
 	s := strings.TrimSpace(string(b))
 	if s == "" {
-		return 0, false
+		return 0, false, false
 	}
 	if s == "max" {
-		return memTotalBytes, true
+		return 0, true, true
 	}
 	v, err := strconv.ParseUint(s, 10, 64)
 	if err != nil {
-		return 0, false
+		return 0, false, false
 	}
-	return v, true
+	return v, false, true
 }
 
 // walkKubepodsMemoryMin recursively computes the effective cgroup v2 memory.min
-// under dir matching Linux kernel clamping semantics: each cgroup's effective
-// protection is bounded by parentCap (`effCap = min(ownMin, parentCap)`), and
-// the sum of children's effective memory.min is clamped to `min(childSum, effCap)`.
-func walkKubepodsMemoryMin(dir string, parentCap, memTotalBytes uint64, budget *int) (bytes uint64, readable bool) {
+// under dir matching Linux kernel clamping semantics:
+//   - For finite non-"max" own memory.min: returns min(ownMin, parentCap)
+//     directly (0 if ownMin==0), because Linux protects the subtree up to
+//     min(ownMin, parentCap) regardless of whether children set memory.min.
+//   - For "max" (delegated protection): sums effective child protection clamped
+//     to parentCap, returning 0 when there are no child cgroups (avoiding
+//     false overcommit=1 on empty max-delegated slices).
+//   - Propagates truncated=true if the directory walk budget hits 0 so callers
+//     never publish silently undercounted snapshots.
+func walkKubepodsMemoryMin(dir string, parentCap uint64, budget *int) (bytes uint64, readable, truncated bool) {
 	if *budget <= 0 {
-		return 0, false
+		return 0, false, true
 	}
 	*budget--
 
-	ownMin, ownOK := readCgroupMemoryMin(dir, memTotalBytes)
-	effCap := parentCap
-	if ownOK {
-		effCap = min(ownMin, parentCap)
-		if effCap == 0 {
-			return 0, true
+	ownMin, ownMax, ownOK := readCgroupMemoryMin(dir)
+	if ownOK && !ownMax {
+		if ownMin == 0 {
+			return 0, true, false
 		}
+		return min(ownMin, parentCap), true, false
 	}
+
+	effCap := parentCap
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		if !ownOK {
-			return 0, false
-		}
-		return effCap, true
+		return 0, false, false
 	}
 	var childSum uint64
 	var anyChildOK bool
 	for _, e := range entries {
-		if *budget <= 0 {
-			break
-		}
 		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
 			continue
 		}
-		cMin, cOK := walkKubepodsMemoryMin(filepath.Join(dir, e.Name()), effCap, memTotalBytes, budget)
+		if *budget <= 0 {
+			return 0, false, true
+		}
+		cMin, cOK, cTrunc := walkKubepodsMemoryMin(filepath.Join(dir, e.Name()), effCap, budget)
+		if cTrunc {
+			return 0, false, true
+		}
 		if cOK {
 			anyChildOK = true
 			if ^uint64(0)-childSum < cMin {
@@ -117,12 +124,12 @@ func walkKubepodsMemoryMin(dir string, parentCap, memTotalBytes uint64, budget *
 		}
 	}
 	if !ownOK && !anyChildOK {
-		return 0, false
+		return 0, false, false
 	}
 	if !anyChildOK {
-		return effCap, true
+		return 0, true, false
 	}
-	return min(childSum, effCap), true
+	return min(childSum, effCap), true, false
 }
 
 func (c *Collector) refreshMemoryMinSnapshot() memoryMinSnapshot {
@@ -178,8 +185,8 @@ func (c *Collector) scanKubepodsMemoryMin() memoryMinSnapshot {
 		return memoryMinSnapshot{}
 	}
 	budget := maxMemMinWalkDirs
-	sumBytes, readable := walkKubepodsMemoryMin(kubepodsDir, memTotal, memTotal, &budget)
-	if !readable {
+	sumBytes, readable, truncated := walkKubepodsMemoryMin(kubepodsDir, memTotal, &budget)
+	if !readable || truncated {
 		return memoryMinSnapshot{}
 	}
 	ratio := float64(sumBytes) / float64(memTotal)

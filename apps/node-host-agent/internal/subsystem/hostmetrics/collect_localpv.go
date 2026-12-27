@@ -56,13 +56,13 @@ type localpvCache struct {
 // deliberately inside the lock — bounded by localPVMaxWalkEntries,
 // so the queueing second scrape pays a wait, not a second walk.
 func (s *localpvCache) get(now time.Time, interval time.Duration,
-	walk func() map[string]int64) (bytes map[string]int64, stopped bool) {
+	walk func(prev map[string]int64) map[string]int64) (bytes map[string]int64, stopped bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if age := now.Sub(s.at); s.bytes != nil && age >= 0 && age < interval {
 		return s.bytes, false
 	}
-	if walked := walk(); walked != nil {
+	if walked := walk(s.bytes); walked != nil {
 		s.at, s.bytes, s.fails = now, walked, 0
 		return walked, false
 	}
@@ -105,8 +105,8 @@ func (c *Collector) refreshLocalPV() map[string]int64 {
 
 func (c *Collector) refreshLocalPVCtx(ctx context.Context) map[string]int64 {
 	now := c.cfg.Clock.Now()
-	bytes, stopped := c.lpv.get(now, c.cfg.LocalPVScanInterval, func() map[string]int64 {
-		return c.walkLocalPVDirsCtx(ctx)
+	bytes, stopped := c.lpv.get(now, c.cfg.LocalPVScanInterval, func(prev map[string]int64) map[string]int64 {
+		return c.walkLocalPVDirsCtx(ctx, prev)
 	})
 	if stopped {
 		logger().Warn("hostmetrics: openebs local dir unreadable — "+
@@ -152,7 +152,7 @@ func (c *Collector) collectLocalPVUsage(ch chan<- prometheus.Metric, sc scrapeCt
 // walk is bounded at localPVMaxWalkEntries entries: a runaway PVC
 // with millions of files must not stall the scrape; the emitted
 // count is then a partial sum (documented on the metric).
-func (c *Collector) walkLocalPVDirsCtx(ctx context.Context) map[string]int64 {
+func (c *Collector) walkLocalPVDirsCtx(ctx context.Context, prev map[string]int64) map[string]int64 {
 	if ctx != nil && ctx.Err() != nil {
 		return nil
 	}
@@ -175,11 +175,18 @@ func (c *Collector) walkLocalPVDirsCtx(ctx context.Context) map[string]int64 {
 			pvcDirs = append(pvcDirs, e.Name())
 		}
 	}
-	out := map[string]int64{}
+	out := make(map[string]int64, len(pvcDirs))
 	n := len(pvcDirs)
 	if n == 0 {
 		c.lpv.cursor.Store(0)
 		return out
+	}
+	// Pre-seed live PVCs from prev so rotating cursor truncation never drops
+	// unwalked live PVCs from Prometheus while deleted PVCs are pruned.
+	for _, name := range pvcDirs {
+		if v, ok := prev[name]; ok {
+			out[name] = v
+		}
 	}
 	start := int(c.lpv.cursor.Load() % uint64(n))
 	nextCursor := 0
@@ -195,10 +202,21 @@ func (c *Collector) walkLocalPVDirsCtx(ctx context.Context) map[string]int64 {
 			break
 		}
 		name := pvcDirs[idx]
-		out[name] = dirSizeBytesBudget(
+		walkedBytes := dirSizeBytesBudget(
 			filepath.Join(c.cfg.OpenEBSLocalDir, name),
 			&totalBudget,
 			localPVMaxWalkEntries)
+		if totalBudget <= 0 {
+			// Budget hit 0 mid-PVC: avoid regressing a boundary PVC to a
+			// partial byte sum below its previous known size.
+			if prevBytes, ok := prev[name]; ok && prevBytes > walkedBytes {
+				out[name] = prevBytes
+			} else {
+				out[name] = walkedBytes
+			}
+		} else {
+			out[name] = walkedBytes
+		}
 		if c.cfg.reclaimSlabFn != nil {
 			c.cfg.reclaimSlabFn()
 		}

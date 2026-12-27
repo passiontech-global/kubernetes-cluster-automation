@@ -65,8 +65,8 @@ func (c *RuntimeClassCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckCtrRuntimeClass, "ok")
 		return
 	}
-	c.lastAudit = now
 	if len(rcs.Items) == 0 {
+		c.lastAudit = now
 		if c.d.RuntimeClassMissingHandlers != nil {
 			c.d.RuntimeClassMissingHandlers.Set(0)
 		}
@@ -74,12 +74,34 @@ func (c *RuntimeClassCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 
-	nodeLabels := c.nodeLabels(ctx)
 	configured, foundConfig := c.configuredHandlers()
 	if !foundConfig {
-		c.d.CycleResult(wdeps.CheckCtrRuntimeClass, "ok")
+		c.d.CycleResult(wdeps.CheckCtrRuntimeClass, "abort")
 		return
 	}
+
+	needNodeLabels := false
+	for i := range rcs.Items {
+		rc := &rcs.Items[i]
+		handler := strings.TrimSpace(rc.Handler)
+		if handler == "" || handler == "runc" {
+			continue
+		}
+		if rc.Scheduling != nil && len(rc.Scheduling.NodeSelector) > 0 {
+			needNodeLabels = true
+			break
+		}
+	}
+	var nodeLabels map[string]string
+	if needNodeLabels {
+		var labelsOK bool
+		nodeLabels, labelsOK = c.nodeLabels(ctx)
+		if !labelsOK {
+			c.d.CycleResult(wdeps.CheckCtrRuntimeClass, "abort")
+			return
+		}
+	}
+	c.lastAudit = now
 
 	var missing []string
 	seenMissing := map[string]bool{}
@@ -132,21 +154,21 @@ func (c *RuntimeClassCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	c.d.CycleResult(wdeps.CheckCtrRuntimeClass, "ok")
 }
 
-func (c *RuntimeClassCheck) nodeLabels(ctx context.Context) map[string]string {
+func (c *RuntimeClassCheck) nodeLabels(ctx context.Context) (map[string]string, bool) {
 	if c.d.Cfg.Census != nil {
 		if nodes, ok := c.d.Cfg.Census.Nodes(ctx); ok {
 			for i := range nodes {
 				if nodes[i].Name == c.d.Cfg.NodeName {
-					return nodes[i].Labels
+					return nodes[i].Labels, true
 				}
 			}
 		}
 	}
 	n, err := c.d.Cfg.Client.CoreV1().Nodes().Get(ctx, c.d.Cfg.NodeName, metav1.GetOptions{ResourceVersion: "0"})
 	if err != nil {
-		return nil
+		return nil, false
 	}
-	return n.Labels
+	return n.Labels, true
 }
 
 func (c *RuntimeClassCheck) configuredHandlers() (map[string]bool, bool) {

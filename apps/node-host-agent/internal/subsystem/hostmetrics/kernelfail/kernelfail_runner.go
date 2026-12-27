@@ -112,6 +112,7 @@ func (d *Deps) applyDefaults() {
 	procRoot := d.ProcRoot
 	if procRoot == "" {
 		procRoot = "/proc"
+		d.ProcRoot = procRoot
 	}
 	if d.RouteFile == "" {
 		d.RouteFile = filepath.Join(procRoot, "1", "net", "route")

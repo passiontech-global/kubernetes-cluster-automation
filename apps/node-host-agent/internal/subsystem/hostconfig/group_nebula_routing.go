@@ -446,15 +446,15 @@ func (c *cyc) deleteTCPMSSClamp(chain, iface string) {
 		"--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu")
 }
 
+// sweepDisabledNebulaTCPMSS removes TCPMSS clamps strictly for the Nebula
+// device dev; it never deletes cilium_wg0 or liqo+ clamps owned outside Nebula
+// (especially on non-Nebula clusters where !t.Found).
 func (c *cyc) sweepDisabledNebulaTCPMSS(dev string) {
-	ifaces := []string{"cilium_wg0", "liqo+"}
-	if dev != "" && dev != "lo" {
-		ifaces = append([]string{dev}, ifaces...)
+	if dev == "" || dev == "lo" {
+		return
 	}
 	for _, chain := range []string{"POSTROUTING", "FORWARD"} {
-		for _, iface := range ifaces {
-			c.deleteTCPMSSClamp(chain, iface)
-		}
+		c.deleteTCPMSSClamp(chain, dev)
 	}
 }
 

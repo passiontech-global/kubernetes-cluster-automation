@@ -134,13 +134,14 @@ func scanEpollAndUserNSWithCaps(procRoot, epollMaxFile, userNSMaxFile string, ma
 	perUIDWatches := make(map[uint32]uint64)
 	var scannedPIDs, scannedFDs int
 	var sawAnyPID bool
+	var pidsTruncated, fdsTruncated bool
 
 	for _, name := range names {
 		if !isPidDir(name) {
 			continue
 		}
 		if scannedPIDs >= maxPIDs {
-			snap.epollTruncated = true
+			pidsTruncated = true
 			break
 		}
 		scannedPIDs++
@@ -152,7 +153,7 @@ func scanEpollAndUserNSWithCaps(procRoot, epollMaxFile, userNSMaxFile string, ma
 		}
 
 		if scannedFDs >= maxFDs {
-			snap.epollTruncated = true
+			fdsTruncated = true
 			continue
 		}
 		fdDir := filepath.Join(pidDir, "fd")
@@ -168,7 +169,7 @@ func scanEpollAndUserNSWithCaps(procRoot, epollMaxFile, userNSMaxFile string, ma
 		}
 		for _, fe := range fds {
 			if scannedFDs >= maxFDs {
-				snap.epollTruncated = true
+				fdsTruncated = true
 				break
 			}
 			scannedFDs++
@@ -182,7 +183,9 @@ func scanEpollAndUserNSWithCaps(procRoot, epollMaxFile, userNSMaxFile string, ma
 		}
 	}
 
-	if len(uniqueUserNS) > 0 {
+	snap.epollTruncated = pidsTruncated || fdsTruncated
+
+	if len(uniqueUserNS) > 0 && !pidsTruncated {
 		snap.userNSActiveOK = true
 		snap.userNSActive = uint64(len(uniqueUserNS))
 		if userNSMaxOK && maxUserNS > 0 {
@@ -191,7 +194,7 @@ func scanEpollAndUserNSWithCaps(procRoot, epollMaxFile, userNSMaxFile string, ma
 		}
 	}
 
-	if sawAnyPID && snap.epollMaxOK && !snap.epollTruncated {
+	if sawAnyPID && snap.epollMaxOK && !pidsTruncated && !fdsTruncated {
 		snap.epollUsedOK = true
 		for uid, w := range perUIDWatches {
 			if w > snap.epollMaxUID {

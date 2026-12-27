@@ -105,11 +105,14 @@ func (c *DaemonFDPressureCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.fdRehydrated = true
 		if worst.daemon != "" {
 			// Rehydrate RAM hysteresis once on cold start from the persisted
-			// state-daemon-fd-pressure latch only when meta.db did not alone hold
-			// that shared latch, so a meta.db-only latch cannot arm FD hysteresis
-			// in the [75%, 85%) band.
+			// state-daemon-fd-pressure latch only when the persisted latch
+			// source marker was NOT "meta" (meta.db-only), because
+			// metaBloatSince starts at zero on cold start and !metaLatched
+			// alone cannot distinguish a meta.db-only latch from an FD latch.
 			if rehydrating && !metaLatched && !c.fdLatched && c.d.State.Exists(latchdefs.LatchDaemonFDPressure) {
-				c.fdLatched = true
+				if c.d.State.ReadString(daemonFDLatchSourceFile) != "meta" {
+					c.fdLatched = true
+				}
 			}
 			switch {
 			case worst.ratio >= daemonFDEnterRatio:
@@ -161,6 +164,14 @@ func (c *DaemonFDPressureCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				"cri_latency_s", metaLatSec)
 		}
 		c.d.State.Enter(latchdefs.LatchDaemonFDPressure, strings.Join(parts, "; "))
+		switch {
+		case c.fdLatched && metaLatched:
+			_ = c.d.State.WriteString(daemonFDLatchSourceFile, "fd+meta")
+		case c.fdLatched:
+			_ = c.d.State.WriteString(daemonFDLatchSourceFile, "fd")
+		default:
+			_ = c.d.State.WriteString(daemonFDLatchSourceFile, "meta")
+		}
 		c.d.Actions.WithLabelValues(wdeps.CheckDaemonFDPressure, "detect").Inc()
 		c.d.CycleResult(wdeps.CheckDaemonFDPressure, "ok")
 		return
@@ -171,6 +182,7 @@ func (c *DaemonFDPressureCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 	c.d.State.Exit(latchdefs.LatchDaemonFDPressure, nil)
+	c.d.State.ClearFile(daemonFDLatchSourceFile)
 	c.d.CycleResult(wdeps.CheckDaemonFDPressure, "ok")
 }
 
@@ -394,3 +406,5 @@ func formatFDCategoryCounts(cats []fdCategoryCount) string {
 	}
 	return strings.Join(parts, ",")
 }
+
+const daemonFDLatchSourceFile = "daemon-fd-pressure-source"

@@ -88,14 +88,14 @@ func TestCCMLeaseLossDrainArbitrationRespectsOtherOwner(t *testing.T) {
 	if strings.Contains(gotCmds, "enable server api_local_back/ctl-01") {
 		t.Fatalf("must NOT enable primary while apiprober owns lock:\n%s", gotCmds)
 	}
-	if strings.Contains(gotCmds, "enable server konnectivity_local_back/ctl-01") {
-		t.Fatalf("must NOT enable companion while apiprober still holds primary:\n%s", gotCmds)
-	}
 	// Because apiprober did NOT claim konnectivity_local_back, ccm_lease_loss
-	// keeps its sole-owned companion claim so konnectivity_local_back/ctl-01
-	// is never orphaned in MAINT.
-	if got := ledger.Owners("konnectivity_local_back", "ctl-01"); !slices.Equal(got, []string{hoststate.HAProxyOwnerCCMLeaseLoss}) {
-		t.Fatalf("sole-owned companion claim must remain tracked, got %v", got)
+	// immediately re-enables its sole-owned companion instead of leaving it in
+	// MAINT for an extra RecoverCycles window.
+	if !strings.Contains(gotCmds, "enable server konnectivity_local_back/ctl-01") {
+		t.Fatalf("expected immediate re-enable of sole-owned companion:\n%s", gotCmds)
+	}
+	if got := ledger.Owners("konnectivity_local_back", "ctl-01"); len(got) != 0 {
+		t.Fatalf("sole-owned companion claim should be cleared after immediate re-enable, got %v", got)
 	}
 	if got := ledger.Owners("api_local_back", "ctl-01"); !slices.Equal(got, []string{hoststate.HAProxyOwnerAPIProber}) {
 		t.Fatalf("remaining primary owners=%v want [apiprober]", got)
@@ -496,9 +496,9 @@ func TestCCMLeaseLossPostRebootAndHAProxyRestartLiveStatCheck(t *testing.T) {
 		if got := ledger.Owners("konn_back", "ctl-01"); !slices.Equal(got, []string{hoststate.HAProxyOwnerAPIProber}) {
 			t.Fatalf("shared companion owners=%v want [apiprober]", got)
 		}
-		// Sole-owned companion join_back keeps ccm-lease-loss claim so it is not orphaned in MAINT.
-		if got := ledger.Owners("join_back", "ctl-01"); !slices.Equal(got, []string{hoststate.HAProxyOwnerCCMLeaseLoss}) {
-			t.Fatalf("sole-owned companion orphaned: owners=%v want [ccm_lease_loss]", got)
+		// Sole-owned companion join_back is immediately re-enabled and cleared.
+		if got := ledger.Owners("join_back", "ctl-01"); len(got) != 0 {
+			t.Fatalf("sole-owned companion should be immediately re-enabled and cleared: owners=%v", got)
 		}
 	})
 }

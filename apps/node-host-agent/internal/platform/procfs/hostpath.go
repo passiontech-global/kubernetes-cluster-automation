@@ -51,18 +51,35 @@ func ReadRegularBounded(path string, maxBytes int64) ([]byte, error) {
 
 // ConfinedHostPath validates path against empty/NUL/traversal segments and,
 // when hostRoot is configured (non-empty and not "/") and path is lexically
-// inside hostRoot, verifies via EvalSymlinks that no symlink escapes hostRoot.
+// inside hostRoot, verifies via chrooted symlink resolution that no symlink
+// escapes hostRoot. Returns the lexical confined path so callers that perform
+// os.Lstat anti-symlink checks (e.g. before writing) still observe leaf symlinks.
 func ConfinedHostPath(hostRoot, path string) (string, error) {
-	return confineHostPath(hostRoot, path, false)
+	return confineHostPath(hostRoot, path, false, false)
 }
 
 // JoinConfinedHostPath joins path under hostRoot (unless already prefixed with
-// hostRoot) and validates against traversal and symlink escape outside hostRoot.
+// hostRoot) and validates against traversal and symlink escape outside hostRoot,
+// returning the lexical joined path.
 func JoinConfinedHostPath(hostRoot, path string) (string, error) {
-	return confineHostPath(hostRoot, path, true)
+	return confineHostPath(hostRoot, path, true, false)
 }
 
-func confineHostPath(hostRoot, path string, join bool) (string, error) {
+// ResolveConfinedHostPath is like ConfinedHostPath but returns the chrooted
+// symlink-resolved path under hostRoot so callers opening rotating host
+// absolute symlinks (e.g. kubelet-client-current.pem -> /var/lib/k0s/pki/...)
+// read the real host target instead of evaluating the symlink against container /.
+func ResolveConfinedHostPath(hostRoot, path string) (string, error) {
+	return confineHostPath(hostRoot, path, false, true)
+}
+
+// JoinResolveConfinedHostPath is like JoinConfinedHostPath but returns the
+// chrooted symlink-resolved path under hostRoot.
+func JoinResolveConfinedHostPath(hostRoot, path string) (string, error) {
+	return confineHostPath(hostRoot, path, true, true)
+}
+
+func confineHostPath(hostRoot, path string, join, returnResolved bool) (string, error) {
 	if path == "" || strings.ContainsRune(path, 0) {
 		return "", errors.New("empty or NUL path")
 	}
@@ -97,8 +114,12 @@ func confineHostPath(hostRoot, path string, join bool) (string, error) {
 		}
 		return "", fmt.Errorf("resolve HostRoot %q: %w", hr, err)
 	}
-	if err := checkSymlinkConfinement(hrReal, target, path); err != nil {
+	resolved, err := resolveChrootedHostPath(hrReal, hr, target, path)
+	if err != nil {
 		return "", err
+	}
+	if returnResolved {
+		return resolved, nil
 	}
 	return target, nil
 }
@@ -111,30 +132,130 @@ func withinDir(root, target string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func checkSymlinkConfinement(hrReal, joined, orig string) error {
-	cur := joined
-	for {
-		fi, err := os.Lstat(cur)
-		if err == nil {
-			realCur, rerr := filepath.EvalSymlinks(cur)
-			if rerr != nil {
-				if fi.Mode()&os.ModeSymlink != 0 {
-					return fmt.Errorf("path %q has unresolvable symlink %q: %w", orig, cur, rerr)
-				}
-				return fmt.Errorf("resolve path %q: %w", orig, rerr)
-			}
-			if !withinDir(hrReal, realCur) {
-				return fmt.Errorf("path %q escapes HostRoot via symlink", orig)
-			}
-			return nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("stat path %q: %w", orig, err)
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return nil
-		}
-		cur = parent
+const maxHostPathSymlinkHops = 40
+
+// resolveChrootedHostPath iteratively walks target relative to hrReal,
+// resolving symlinks as if chrooted inside hrReal: absolute symlink targets
+// (such as rotating kubelet-client-current.pem -> /var/lib/k0s/pki/...) are
+// re-prefixed with hrReal instead of evaluated against the container's /,
+// while every hop is checked against withinDir(hrReal, ...) and capped at 40
+// hops. When symlinks were traversed, the resolved path under hrReal is
+// returned so callers open the real host target directly.
+func resolveChrootedHostPath(hrReal, hr, target, orig string) (string, error) {
+	rel, err := filepath.Rel(hr, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path %q escapes HostRoot %q", orig, hr)
 	}
+	parts := splitPathSegments(rel)
+	cur := hrReal
+	hops := 0
+	pendingFromSymlink := 0
+	sawAbsSymlink := false
+
+	for len(parts) > 0 {
+		seg := parts[0]
+		parts = parts[1:]
+		fromSymlink := pendingFromSymlink > 0
+		if fromSymlink {
+			pendingFromSymlink--
+		}
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if cur == hrReal {
+				return "", fmt.Errorf("path %q escapes HostRoot via symlink", orig)
+			}
+			next := filepath.Dir(cur)
+			if !withinDir(hrReal, next) {
+				return "", fmt.Errorf("path %q escapes HostRoot via symlink", orig)
+			}
+			cur = next
+			continue
+		}
+
+		next := filepath.Join(cur, seg)
+		if !withinDir(hrReal, next) {
+			return "", fmt.Errorf("path %q escapes HostRoot via symlink", orig)
+		}
+		fi, lerr := os.Lstat(next)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				if fromSymlink || pendingFromSymlink > 0 {
+					if sawAbsSymlink {
+						return "", fmt.Errorf("path %q escapes HostRoot via symlink", orig)
+					}
+					return "", fmt.Errorf("path %q has unresolvable symlink %q: %w", orig, next, lerr)
+				}
+				// All preceding segments/symlinks resolved inside hrReal; only
+				// a trailing non-symlink component of the original path does
+				// not exist yet.
+				if hops == 0 {
+					return target, nil
+				}
+				tail := append([]string{seg}, parts...)
+				final := filepath.Join(append([]string{cur}, tail...)...)
+				if !withinDir(hrReal, final) {
+					return "", fmt.Errorf("path %q escapes HostRoot via symlink", orig)
+				}
+				return final, nil
+			}
+			return "", fmt.Errorf("stat path %q: %w", orig, lerr)
+		}
+
+		if fi.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > maxHostPathSymlinkHops {
+				return "", fmt.Errorf("path %q exceeds max symlink depth (%d)", orig, maxHostPathSymlinkHops)
+			}
+			linkTarget, rerr := os.Readlink(next)
+			if rerr != nil {
+				return "", fmt.Errorf("readlink %q: %w", next, rerr)
+			}
+			if linkTarget == "" || strings.ContainsRune(linkTarget, 0) {
+				return "", fmt.Errorf("path %q has invalid symlink target %q", orig, linkTarget)
+			}
+			var linkSegs []string
+			if filepath.IsAbs(linkTarget) {
+				cur = hrReal
+				if withinDir(hrReal, linkTarget) {
+					r, _ := filepath.Rel(hrReal, linkTarget)
+					linkSegs = splitPathSegments(r)
+				} else {
+					sawAbsSymlink = true
+					linkSegs = splitPathSegments(strings.TrimPrefix(filepath.ToSlash(linkTarget), "/"))
+				}
+			} else {
+				linkSegs = splitPathSegments(linkTarget)
+			}
+			parts = append(linkSegs, parts...)
+			pendingFromSymlink += len(linkSegs)
+			continue
+		}
+
+		cur = next
+	}
+
+	if !withinDir(hrReal, cur) {
+		return "", fmt.Errorf("path %q escapes HostRoot via symlink", orig)
+	}
+	if hops == 0 {
+		return target, nil
+	}
+	return cur, nil
+}
+
+func splitPathSegments(p string) []string {
+	if p == "" || p == "." {
+		return nil
+	}
+	raw := strings.Split(filepath.ToSlash(p), "/")
+	out := make([]string, 0, len(raw))
+	for _, seg := range raw {
+		if seg == "" || seg == "." {
+			continue
+		}
+		out = append(out, seg)
+	}
+	return out
 }

@@ -208,7 +208,7 @@ func (c *RunTmpfsCheck) runTmpfsGuardWithEnv(ctx context.Context, e *wdeps.Cycle
 	if cleaned {
 		c.recordRunTmpfsClean(used, removed)
 	}
-	return true
+	return openFDsOK
 }
 
 // recordRunTmpfsClean emits the cleanup log + metric for a /run clean
@@ -273,12 +273,14 @@ func (c *RunTmpfsCheck) runTmpfsOpenFDsWithEnv(e *wdeps.CycleEnv) (map[fdID]stru
 	pidCount := len(snap.ByPID)
 	type mntnsFilter struct {
 		netMounts      []string
+		tmpfsMntIDs    map[string]bool
 		nonTmpfsMntIDs map[string]bool
 	}
 	pid1MntNS, pid1MntErr := os.Readlink(c.d.Proc.File(1, "ns", "mnt"))
-	pid1Net, pid1NonTmpfs := c.runTmpfsMountFilters(e)
+	pid1Net, pid1Tmpfs, pid1NonTmpfs := c.runTmpfsMountFilters(e)
 	pid1Filter := mntnsFilter{
 		netMounts:      pid1Net,
+		tmpfsMntIDs:    pid1Tmpfs,
 		nonTmpfsMntIDs: pid1NonTmpfs,
 	}
 	mntnsCache := map[string]mntnsFilter{}
@@ -286,28 +288,30 @@ func (c *RunTmpfsCheck) runTmpfsOpenFDsWithEnv(e *wdeps.CycleEnv) (map[fdID]stru
 		mntnsCache[pid1MntNS] = pid1Filter
 	}
 	filterForPID := func(pid int) mntnsFilter {
+		if pid == 1 {
+			return pid1Filter
+		}
 		if pid1MntErr != nil || pid1MntNS == "" {
 			// Cannot prove whether pid shares PID 1's mount namespace:
-			// never filter by PID 1's mnt_ids (would drop container FDs);
-			// still skip known network/FUSE mount paths.
-			return mntnsFilter{netMounts: pid1Net}
+			// never apply PID 1's netMounts or mnt_ids to potentially foreign
+			// mount namespaces (could drop live container FDs under path collision).
+			return mntnsFilter{}
 		}
 		procMntNS, err := os.Readlink(c.d.Proc.File(pid, "ns", "mnt"))
 		if err != nil || procMntNS == "" {
-			return mntnsFilter{netMounts: pid1Net}
+			return mntnsFilter{}
 		}
 		if f, ok := mntnsCache[procMntNS]; ok {
 			return f
 		}
 		raw, rerr := os.ReadFile(c.d.Proc.File(pid, "mountinfo"))
 		if rerr != nil || len(raw) == 0 {
-			// Transiently unreadable mountinfo (e.g. short-lived PID exited):
-			// fail safe without caching so surviving PIDs in the same mount
-			// namespace still load their own mountinfo and NFS/FUSE exclusions.
-			return mntnsFilter{netMounts: pid1Net}
+			// Transiently unreadable mountinfo in a foreign mount namespace:
+			// fail safe without caching and never apply PID 1's netMounts.
+			return mntnsFilter{}
 		}
-		nm, ntm := parseRunTmpfsMountinfo(raw)
-		f := mntnsFilter{netMounts: nm, nonTmpfsMntIDs: ntm}
+		nm, tm, ntm := parseRunTmpfsMountinfo(raw)
+		f := mntnsFilter{netMounts: nm, tmpfsMntIDs: tm, nonTmpfsMntIDs: ntm}
 		mntnsCache[procMntNS] = f
 		return f
 	}
@@ -317,19 +321,28 @@ func (c *RunTmpfsCheck) runTmpfsOpenFDsWithEnv(e *wdeps.CycleEnv) (map[fdID]stru
 		fdinfoDir := c.d.Proc.File(pid, "fdinfo")
 		mf := filterForPID(pid)
 		for _, ent := range entries {
-			// Skip pseudo-descriptors and known network/FUSE mounts BEFORE
-			// os.Stat so a hung NFS/CIFS/FUSE mount cannot D-state freeze this
-			// goroutine. Skip via mnt_id ONLY when the mnt_id is explicitly
-			// listed as non-tmpfs in THAT process's mount namespace; unknown or
-			// foreign/detached mnt_ids (e.g. host /run FD held across unshare /
-			// pivot_root or received via SCM_RIGHTS) fail safe to statFD.
-			if !runTmpfsCandidateFDTarget(ent.Target, mf.netMounts) {
+			if runTmpfsIsPseudoFDTarget(ent.Target) {
 				continue
 			}
-			if len(mf.nonTmpfsMntIDs) > 0 {
-				if mntID, ok := readFDInfoMountID(filepath.Join(fdinfoDir, ent.FDName)); ok && mf.nonTmpfsMntIDs[mntID] {
+			// Check mnt_id BEFORE mf.netMounts so a tmpfs overmounted beneath
+			// an NFS/FUSE prefix is still statted, and non-tmpfs mounts in
+			// this mount namespace are skipped without calling os.Stat.
+			// Only fall back to mf.netMounts when mnt_id is absent.
+			if mntID, ok := readFDInfoMountID(filepath.Join(fdinfoDir, ent.FDName)); ok {
+				if mf.tmpfsMntIDs[mntID] {
+					statFD(fdDir, ent.FDName)
 					continue
 				}
+				if mf.nonTmpfsMntIDs[mntID] {
+					continue
+				}
+				// Unknown/detached mnt_id (e.g. host /run FD held across
+				// unshare / pivot_root or received via SCM_RIGHTS): fail safe.
+				statFD(fdDir, ent.FDName)
+				continue
+			}
+			if !runTmpfsCandidateFDTarget(ent.Target, mf.netMounts) {
+				continue
 			}
 			statFD(fdDir, ent.FDName)
 		}
@@ -343,15 +356,16 @@ func (c *RunTmpfsCheck) runTmpfsOpenFDsWithEnv(e *wdeps.CycleEnv) (map[fdID]stru
 	return set, true
 }
 
-func (c *RunTmpfsCheck) runTmpfsMountFilters(e *wdeps.CycleEnv) (netMounts []string, nonTmpfsMntIDs map[string]bool) {
+func (c *RunTmpfsCheck) runTmpfsMountFilters(e *wdeps.CycleEnv) (netMounts []string, tmpfsMntIDs, nonTmpfsMntIDs map[string]bool) {
 	raw, err := c.d.ReadMountinfo(e)
 	if err != nil || len(raw) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	return parseRunTmpfsMountinfo(raw)
 }
 
-func parseRunTmpfsMountinfo(raw []byte) (netMounts []string, nonTmpfsMntIDs map[string]bool) {
+func parseRunTmpfsMountinfo(raw []byte) (netMounts []string, tmpfsMntIDs, nonTmpfsMntIDs map[string]bool) {
+	tmpfsMntIDs = map[string]bool{}
 	nonTmpfsMntIDs = map[string]bool{}
 	for line := range strings.SplitSeq(string(raw), "\n") {
 		f := strings.Fields(line)
@@ -372,6 +386,7 @@ func parseRunTmpfsMountinfo(raw []byte) (netMounts []string, nonTmpfsMntIDs map[
 		mp := filepath.Clean(procfs.UnescapeMountPath(f[4]))
 		fsType := strings.ToLower(f[sep+1])
 		if fsType == "tmpfs" {
+			tmpfsMntIDs[mntID] = true
 			continue
 		}
 		nonTmpfsMntIDs[mntID] = true
@@ -379,7 +394,7 @@ func parseRunTmpfsMountinfo(raw []byte) (netMounts []string, nonTmpfsMntIDs map[
 			netMounts = append(netMounts, mp)
 		}
 	}
-	return netMounts, nonTmpfsMntIDs
+	return netMounts, tmpfsMntIDs, nonTmpfsMntIDs
 }
 
 func readFDInfoMountID(path string) (string, bool) {
@@ -398,20 +413,25 @@ func readFDInfoMountID(path string) (string, bool) {
 	return "", false
 }
 
-func runTmpfsCandidateFDTarget(target string, netMounts []string) bool {
+func runTmpfsIsPseudoFDTarget(target string) bool {
 	if target == "" {
-		return false
+		return true
 	}
 	clean := strings.TrimSuffix(target, " (deleted)")
-	if strings.HasPrefix(clean, "socket:[") ||
+	return strings.HasPrefix(clean, "socket:[") ||
 		strings.HasPrefix(clean, "pipe:[") ||
 		strings.HasPrefix(clean, "anon_inode:") ||
 		strings.HasPrefix(clean, "/dev/") ||
 		strings.HasPrefix(clean, "/proc/") ||
 		strings.HasPrefix(clean, "/sys/") ||
-		strings.HasPrefix(clean, "/memfd:") {
+		strings.HasPrefix(clean, "/memfd:")
+}
+
+func runTmpfsCandidateFDTarget(target string, netMounts []string) bool {
+	if runTmpfsIsPseudoFDTarget(target) {
 		return false
 	}
+	clean := strings.TrimSuffix(target, " (deleted)")
 	for _, mp := range netMounts {
 		if clean == mp || strings.HasPrefix(clean, mp+"/") {
 			return false

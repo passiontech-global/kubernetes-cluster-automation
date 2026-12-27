@@ -43,7 +43,7 @@ func TestLocalPVSharedBudgetAndCtxCancel(t *testing.T) {
 	}
 
 	c := New(cfg)
-	got := c.walkLocalPVDirsCtx(context.Background())
+	got := c.walkLocalPVDirsCtx(context.Background(), nil)
 	// With budget=8 and 6 files + 1 dir = 7 entries per PVC, pvc-003 cannot be
 	// walked once the shared cross-PVC budget is exhausted.
 	if len(got) >= 3 {
@@ -68,7 +68,7 @@ func TestLocalPVSharedBudgetAndCtxCancel(t *testing.T) {
 	c2 := New(cfg2)
 	seen := map[string]bool{}
 	for range 5 {
-		for k := range c2.walkLocalPVDirsCtx(context.Background()) {
+		for k := range c2.walkLocalPVDirsCtx(context.Background(), nil) {
 			seen[k] = true
 		}
 	}
@@ -80,7 +80,7 @@ func TestLocalPVSharedBudgetAndCtxCancel(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if res := c.walkLocalPVDirsCtx(ctx); res != nil {
+	if res := c.walkLocalPVDirsCtx(ctx, nil); res != nil {
 		t.Fatalf("cancelled ctx returned %v, want nil", res)
 	}
 }
@@ -323,7 +323,7 @@ func TestCPUDeliveredProbeStopsCleanly(t *testing.T) {
 	c2 := New(cfg2)
 	seen := map[string]bool{}
 	for range 5 {
-		for k := range c2.walkLocalPVDirsCtx(context.Background()) {
+		for k := range c2.walkLocalPVDirsCtx(context.Background(), nil) {
 			seen[k] = true
 		}
 	}

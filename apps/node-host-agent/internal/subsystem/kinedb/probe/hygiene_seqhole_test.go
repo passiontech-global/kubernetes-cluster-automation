@@ -17,6 +17,9 @@ import (
 	"time"
 
 	promtest "github.com/prometheus/client_golang/prometheus/testutil"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/escalate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb/kdeps"
@@ -315,5 +318,56 @@ func TestSeqHoleStandaloneFallbackSQL(t *testing.T) {
 		if cycle == 3 && (!h.seqHoleStorm || len(notes) == 0) {
 			t.Fatalf("cycle 3 fallback did not flag storm: hyg=%+v notes=%v", h, notes)
 		}
+	}
+}
+
+func TestSeqHoleEmitsK8sWarningEventForCrossHostControllers(t *testing.T) {
+	now := time.Unix(kdepstest.TestNow, 0)
+	cs := fake.NewClientset()
+	p, fr, _ := fixture(t, hygieneRules)
+	p.d.Cfg.Client = cs
+	p.d.Cfg.EventNamespace = "default"
+	p.d.Cfg.NodeName = "kine_db.vm1"
+	p.d.Cfg.Clock.Set(func() time.Time { return now })
+
+	// Cycle 0: baseline.
+	fr.On(kdepstest.ProbeBatchSubstr, seqHoleBatchOut(10000, 100, 100000, 9223372036854775807, 50000))
+	p.Cycle(context.Background())
+
+	// Cycles 1-3: 3 consecutive burn cycles emit KineSequenceHoleBurnStorm Event.
+	for cycle := 1; cycle <= 3; cycle++ {
+		now = now.Add(2 * time.Minute)
+		fr.On(kdepstest.ProbeBatchSubstr, seqHoleBatchOut(
+			int64(10000+cycle*1000), int64(100+cycle*4000),
+			int64(100000+cycle*5000), 9223372036854775807, int64(50000+cycle*500),
+		))
+		p.Cycle(context.Background())
+	}
+
+	evs, err := cs.EventsV1().Events("default").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs.Items) != 1 {
+		t.Fatalf("expected 1 KineSequenceHoleBurnStorm event, got %d (%+v)", len(evs.Items), evs.Items)
+	}
+	ev := evs.Items[0]
+	if ev.Reason != seqHoleEventReason || ev.Action != seqHoleEventReason || ev.Type != corev1.EventTypeWarning {
+		t.Fatalf("unexpected event fields: reason=%q action=%q type=%q", ev.Reason, ev.Action, ev.Type)
+	}
+	if strings.Contains(ev.Name, "_") {
+		t.Fatalf("event name %q contains invalid RFC-1123 underscore", ev.Name)
+	}
+
+	// Cycle 4 within 5m cooldown must NOT emit duplicate event.
+	now = now.Add(2 * time.Minute)
+	fr.On(kdepstest.ProbeBatchSubstr, seqHoleBatchOut(14000, 16100, 120000, 9223372036854775807, 52000))
+	p.Cycle(context.Background())
+	evs2, err := cs.EventsV1().Events("default").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs2.Items) != 1 {
+		t.Fatalf("expected rate-limited single event, got %d", len(evs2.Items))
 	}
 }

@@ -108,6 +108,29 @@ func TestResolveRelHostAndLoadCredsCurrentContext(t *testing.T) {
 		}
 	})
 
+	t.Run("ResolveRelHost_resolves_rotating_host_absolute_symlink_under_HostRoot", func(t *testing.T) {
+		hr := t.TempDir()
+		pkiDir := filepath.Join(hr, "var", "lib", "k0s", "pki")
+		if err := os.MkdirAll(pkiDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(pkiDir, "kubelet-client-2026-12-27.pem")
+		writeFileT(t, target, []byte("ROTATING-CERT"))
+		link := filepath.Join(pkiDir, "kubelet-client-current.pem")
+		if err := os.Symlink("/var/lib/k0s/pki/kubelet-client-2026-12-27.pem", link); err != nil {
+			t.Fatal(err)
+		}
+		kc := filepath.Join(hr, "var", "lib", "k0s", "kubelet.conf")
+		got := ResolveRelHost(hr, kc, "/var/lib/k0s/pki/kubelet-client-current.pem")
+		if got != target {
+			t.Fatalf("ResolveRelHost(abs symlink) = %q, want %q", got, target)
+		}
+		b, err := os.ReadFile(got)
+		if err != nil || string(b) != "ROTATING-CERT" {
+			t.Fatalf("ReadFile(%q) = (%q, %v), want ROTATING-CERT", got, b, err)
+		}
+	})
+
 	t.Run("loadCreds_respects_CurrentContext_and_never_mixes_authinfos", func(t *testing.T) {
 		hostRoot := t.TempDir()
 		d := newKubeDeps(t)

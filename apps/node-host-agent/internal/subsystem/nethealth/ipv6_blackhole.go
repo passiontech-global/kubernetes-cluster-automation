@@ -23,8 +23,20 @@ const (
 )
 
 var (
-	reNFTComment = regexp.MustCompile(`\bcomment\s+"[^"]*"`)
-	reNFTCounter = regexp.MustCompile(`\bcounter(?:\s+packets\s+\d+\s+bytes\s+\d+)?\b`)
+	reNFTComment    = regexp.MustCompile(`\bcomment\s+"[^"]*"`)
+	reNFTCounter    = regexp.MustCompile(`\bcounter(?:\s+packets\s+\d+\s+bytes\s+\d+)?\b`)
+	reNFTRejectWith = regexp.MustCompile(`\breject\s+with\b.*`)
+)
+
+const (
+	icmpv6MaskPTB uint8 = 1 << iota // Type 2 (Packet Too Big)
+	icmpv6MaskRS                    // Type 133 (Router Solicitation)
+	icmpv6MaskRA                    // Type 134 (Router Advertisement)
+	icmpv6MaskNS                    // Type 135 (Neighbor Solicitation)
+	icmpv6MaskNA                    // Type 136 (Neighbor Advertisement)
+
+	icmpv6MaskNDP = icmpv6MaskRS | icmpv6MaskRA | icmpv6MaskNS | icmpv6MaskNA
+	icmpv6MaskAll = icmpv6MaskPTB | icmpv6MaskNDP
 )
 
 // hasGlobalIPv6FromProc reads Linux /proc/<pid>/net/if_inet6 and reports
@@ -113,45 +125,67 @@ func extractNFTICMPv6Types(cleaned string) (tokens []string, hasType bool, negat
 	return tokens, true, negated
 }
 
-func icmpv6TokenMatches(tok string) (ptb, ndp bool) {
+func icmpv6TokenMask(tok string) uint8 {
 	switch tok {
 	case "packet-too-big", "2":
-		return true, false
-	case "nd-router-solicit", "nd-router-advert",
-		"nd-neighbor-solicit", "nd-neighbor-advert",
-		"133", "134", "135", "136":
-		return false, true
+		return icmpv6MaskPTB
+	case "nd-router-solicit", "router-solicitation", "133":
+		return icmpv6MaskRS
+	case "nd-router-advert", "router-advertisement", "134":
+		return icmpv6MaskRA
+	case "nd-neighbor-solicit", "neighbour-solicitation", "neighbor-solicitation", "135":
+		return icmpv6MaskNS
+	case "nd-neighbor-advert", "neighbour-advertisement", "neighbor-advertisement", "136":
+		return icmpv6MaskNA
 	}
 	loStr, hiStr, ok := strings.Cut(tok, "-")
 	if !ok {
-		return false, false
+		return 0
 	}
 	lo, err1 := strconv.Atoi(loStr)
 	hi, err2 := strconv.Atoi(hiStr)
 	if err1 != nil || err2 != nil || lo > hi {
-		return false, false
+		return 0
 	}
+	var m uint8
 	if lo <= 2 && 2 <= hi {
-		ptb = true
+		m |= icmpv6MaskPTB
 	}
-	if lo <= 136 && hi >= 133 {
-		ndp = true
+	if lo <= 133 && 133 <= hi {
+		m |= icmpv6MaskRS
 	}
-	return ptb, ndp
+	if lo <= 134 && 134 <= hi {
+		m |= icmpv6MaskRA
+	}
+	if lo <= 135 && 135 <= hi {
+		m |= icmpv6MaskNS
+	}
+	if lo <= 136 && 136 <= hi {
+		m |= icmpv6MaskNA
+	}
+	return m
+}
+
+func isScopedNFTRule(words []string) bool {
+	for _, w := range words {
+		switch w {
+		case "iif", "iifname", "iiftype", "oif", "oifname", "oiftype", "saddr":
+			return true
+		}
+	}
+	return false
 }
 
 func analyzeNFTIPv6Rules(ruleset string) (ptbDropped, ndpDropped bool) {
 	inIPv6Table := false
 	inChain := false
 	chainBraceDepth := 0
-	chainAcceptPTB := false
-	chainAcceptNDP := false
+	var chainAcceptMask uint8
 
 	resetChain := func() {
 		inChain = false
 		chainBraceDepth = 0
-		chainAcceptPTB = false
-		chainAcceptNDP = false
+		chainAcceptMask = 0
 	}
 
 	for raw := range strings.SplitSeq(ruleset, "\n") {
@@ -198,12 +232,6 @@ func analyzeNFTIPv6Rules(ruleset string) (ptbDropped, ndpDropped bool) {
 				deferReset = true
 			}
 		}
-		if !strings.Contains(cleaned, "icmpv6") && !strings.Contains(cleaned, "ipv6-icmp") {
-			if deferReset {
-				resetChain()
-			}
-			continue
-		}
 		words := strings.Fields(cleaned)
 		isAccept := slices.Contains(words, "accept")
 		isDrop := slices.Contains(words, "drop") || slices.Contains(words, "reject")
@@ -214,43 +242,45 @@ func analyzeNFTIPv6Rules(ruleset string) (ptbDropped, ndpDropped bool) {
 			continue
 		}
 
-		typeTokens, hasType, negated := extractNFTICMPv6Types(cleaned)
-		mentionsPTB := false
-		mentionsNDP := false
-		if hasType && !negated {
-			for _, tok := range typeTokens {
-				p, d := icmpv6TokenMatches(tok)
-				mentionsPTB = mentionsPTB || p
-				mentionsNDP = mentionsNDP || d
+		// Strip `reject with ...` action arguments before parsing match expressions
+		// so `reject with icmpv6 type admin-prohibited` never poisons type matching.
+		matchExpr := reNFTRejectWith.ReplaceAllString(cleaned, " ")
+		if !strings.Contains(matchExpr, "icmpv6") && !strings.Contains(matchExpr, "ipv6-icmp") {
+			if deferReset {
+				resetChain()
 			}
-		} else if hasType && negated {
-			// `icmpv6 type != { ... }` matches all types EXCEPT the listed ones.
-			exclPTB, exclNDP := false, false
-			for _, tok := range typeTokens {
-				p, d := icmpv6TokenMatches(tok)
-				exclPTB = exclPTB || p
-				exclNDP = exclNDP || d
-			}
-			mentionsPTB = !exclPTB
-			mentionsNDP = !exclNDP
+			continue
 		}
-		isBlanketICMPv6 := !hasType &&
-			(strings.Contains(cleaned, "ip6 nexthdr ipv6-icmp") || strings.Contains(cleaned, "meta l4proto ipv6-icmp"))
+		matchWords := strings.Fields(matchExpr)
 
-		if isAccept {
-			if isBlanketICMPv6 || mentionsPTB {
-				chainAcceptPTB = true
+		typeTokens, hasType, negated := extractNFTICMPv6Types(matchExpr)
+		var ruleMask uint8
+		if hasType {
+			var matched uint8
+			for _, tok := range typeTokens {
+				matched |= icmpv6TokenMask(tok)
 			}
-			if isBlanketICMPv6 || mentionsNDP {
-				chainAcceptNDP = true
+			if negated {
+				ruleMask = icmpv6MaskAll &^ matched
+			} else {
+				ruleMask = matched
 			}
+		} else if strings.Contains(matchExpr, "ip6 nexthdr ipv6-icmp") || strings.Contains(matchExpr, "meta l4proto ipv6-icmp") {
+			ruleMask = icmpv6MaskAll
 		}
-		if isDrop {
-			if (isBlanketICMPv6 || mentionsPTB) && !chainAcceptPTB {
-				ptbDropped = true
+
+		if ruleMask != 0 {
+			if isAccept && !isScopedNFTRule(matchWords) {
+				chainAcceptMask |= ruleMask
 			}
-			if (isBlanketICMPv6 || mentionsNDP) && !chainAcceptNDP {
-				ndpDropped = true
+			if isDrop {
+				uncovered := ruleMask &^ chainAcceptMask
+				if uncovered&icmpv6MaskPTB != 0 {
+					ptbDropped = true
+				}
+				if uncovered&icmpv6MaskNDP != 0 {
+					ndpDropped = true
+				}
 			}
 		}
 		if deferReset {
@@ -260,22 +290,8 @@ func analyzeNFTIPv6Rules(ruleset string) (ptbDropped, ndpDropped bool) {
 	return ptbDropped, ndpDropped
 }
 
-func ip6tablesICMPv6TypeMatches(typ string) (ptb, ndp bool) {
-	switch typ {
-	case "2", "packet-too-big":
-		return true, false
-	case "133", "134", "135", "136",
-		"router-solicitation", "router-advertisement",
-		"neighbour-solicitation", "neighbour-advertisement",
-		"neighbor-solicitation", "neighbor-advertisement":
-		return false, true
-	}
-	return false, false
-}
-
 func analyzeIP6TablesRules(saveOut string) (ptbDropped, ndpDropped bool) {
-	acceptedPTB := map[string]bool{}
-	acceptedNDP := map[string]bool{}
+	acceptedMask := map[string]uint8{}
 	table := "filter"
 
 	for raw := range strings.SplitSeq(saveOut, "\n") {
@@ -290,9 +306,6 @@ func analyzeIP6TablesRules(saveOut string) (ptbDropped, ndpDropped bool) {
 			continue
 		}
 		cleaned := stripNFTNoise(strings.ToLower(line))
-		if !strings.Contains(cleaned, "icmpv6") && !strings.Contains(cleaned, "ipv6-icmp") {
-			continue
-		}
 		fields := strings.Fields(cleaned)
 		if len(fields) < 2 {
 			continue
@@ -300,11 +313,27 @@ func analyzeIP6TablesRules(saveOut string) (ptbDropped, ndpDropped bool) {
 		chainKey := table + ":" + fields[1]
 		isAccept := false
 		isDrop := false
+		isICMPv6Proto := false
+		scoped := false
 		hasType := false
-		mentionsPTB := false
-		mentionsNDP := false
+		var ruleMask uint8
 		for i := 0; i < len(fields); i++ {
 			switch fields[i] {
+			case "-p", "--protocol":
+				negated := i > 0 && fields[i-1] == "!"
+				valIdx := i + 1
+				if valIdx < len(fields) && fields[valIdx] == "!" {
+					negated = true
+					valIdx++
+				}
+				if valIdx < len(fields) {
+					if !negated && (fields[valIdx] == "ipv6-icmp" || fields[valIdx] == "icmpv6") {
+						isICMPv6Proto = true
+					}
+					i = valIdx
+				}
+			case "-i", "--in-interface", "-o", "--out-interface", "-s", "--source", "--src":
+				scoped = true
 			case "-j", "--jump":
 				if i+1 < len(fields) {
 					switch fields[i+1] {
@@ -313,6 +342,7 @@ func analyzeIP6TablesRules(saveOut string) (ptbDropped, ndpDropped bool) {
 					case "drop", "reject":
 						isDrop = true
 					}
+					i++
 				}
 			case "--icmpv6-type":
 				negated := i > 0 && fields[i-1] == "!"
@@ -324,31 +354,35 @@ func analyzeIP6TablesRules(saveOut string) (ptbDropped, ndpDropped bool) {
 				if valIdx < len(fields) {
 					hasType = true
 					typ, _, _ := strings.Cut(fields[valIdx], "/")
-					ptbMatch, ndpMatch := ip6tablesICMPv6TypeMatches(typ)
+					matched := icmpv6TokenMask(typ)
 					if negated {
-						mentionsPTB = !ptbMatch
-						mentionsNDP = !ndpMatch
+						ruleMask = icmpv6MaskAll &^ matched
 					} else {
-						mentionsPTB = ptbMatch
-						mentionsNDP = ndpMatch
+						ruleMask = matched
 					}
+					i = valIdx
 				}
 			}
 		}
 
-		if isAccept {
-			if !hasType || mentionsPTB {
-				acceptedPTB[chainKey] = true
-			}
-			if !hasType || mentionsNDP {
-				acceptedNDP[chainKey] = true
-			}
+		if !isICMPv6Proto {
+			continue
+		}
+		if !hasType {
+			ruleMask = icmpv6MaskAll
+		}
+		if ruleMask == 0 {
+			continue
+		}
+		if isAccept && !scoped {
+			acceptedMask[chainKey] |= ruleMask
 		}
 		if isDrop {
-			if (!hasType || mentionsPTB) && !acceptedPTB[chainKey] {
+			uncovered := ruleMask &^ acceptedMask[chainKey]
+			if uncovered&icmpv6MaskPTB != 0 {
 				ptbDropped = true
 			}
-			if (!hasType || mentionsNDP) && !acceptedNDP[chainKey] {
+			if uncovered&icmpv6MaskNDP != 0 {
 				ndpDropped = true
 			}
 		}

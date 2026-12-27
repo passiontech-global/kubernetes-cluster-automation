@@ -352,6 +352,7 @@ func (e *CycleEnv) MemoPodCgroupMem(dir string, scan func(string) PodCgroupMemSa
 // orphan_pod_volumes, and network_mount_hung within one cycle.
 type MountEntry struct {
 	HasMount     bool
+	Root         string
 	Mountpoint   string
 	SharedGroups []string
 	HasSep       bool

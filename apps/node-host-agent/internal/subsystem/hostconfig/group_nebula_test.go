@@ -2630,21 +2630,25 @@ func TestNebulaDirectDisableRemovesPref1499AndTCPMSSPreservingKernelRules(t *tes
 				del22D, del22S, del6443D, del6443S, st.deleted)
 		}
 
-		// Verify TCPMSS mangle cleanup on present rules only.
+		// Verify TCPMSS mangle cleanup is scoped strictly to the Nebula device (neb1)
+		// and NEVER deletes cilium_wg0 or liqo+ clamps owned outside Nebula.
 		for _, want := range []string{
 			"iptables -w 5 -t mangle -D POSTROUTING -o neb1 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
 			"iptables -w 5 -t mangle -D FORWARD -o neb1 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
-			"iptables -w 5 -t mangle -D POSTROUTING -o cilium_wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
-			"iptables -w 5 -t mangle -D FORWARD -o cilium_wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
-			"iptables -w 5 -t mangle -D FORWARD -o liqo+ -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
 		} {
 			if len(sr.CallsMatching(want)) != 1 {
-				t.Fatalf("missing expected TCPMSS delete %q; calls=%v", want, sr.Calls())
+				t.Fatalf("missing expected Nebula TCPMSS delete %q; calls=%v", want, sr.Calls())
 			}
 		}
-		absentDel := "iptables -w 5 -t mangle -D POSTROUTING -o liqo+ -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
-		if len(sr.CallsMatching(absentDel)) != 0 {
-			t.Fatalf("deleted absent TCPMSS rule despite -C failing: %v", sr.Calls())
+		for _, forbidden := range []string{
+			"iptables -w 5 -t mangle -D POSTROUTING -o cilium_wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+			"iptables -w 5 -t mangle -D FORWARD -o cilium_wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+			"iptables -w 5 -t mangle -D POSTROUTING -o liqo+ -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+			"iptables -w 5 -t mangle -D FORWARD -o liqo+ -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+		} {
+			if len(sr.CallsMatching(forbidden)) != 0 {
+				t.Fatalf("sweepDisabledNebulaTCPMSS must not delete non-Nebula clamp %q: calls=%v", forbidden, sr.Calls())
+			}
 		}
 	})
 

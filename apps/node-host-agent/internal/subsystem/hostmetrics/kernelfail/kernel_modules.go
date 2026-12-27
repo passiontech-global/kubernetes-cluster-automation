@@ -171,22 +171,26 @@ func (r *Runner) checkLoadedKernelModules() {
 	if allowed == nil {
 		if !r.kmods.baselineCaptured {
 			bootTag := r.kernelBootID()
-			if bootTag == "" {
-				bootTag = "no-boot-id"
+			if bootTag != "" {
+				if persisted, ok := r.loadKernelModulesBaseline(bootTag); ok {
+					// Same boot across agent restart: reuse the persisted boot
+					// baseline so rogue modules present at restart are NEVER
+					// absorbed into the baseline.
+					r.kmods.baseline = persisted
+					r.kmods.baselineCaptured = true
+				}
 			}
-			if persisted, ok := r.loadKernelModulesBaseline(bootTag); ok {
-				// Same boot across agent restart: reuse the persisted boot
-				// baseline so rogue modules present at restart are NEVER
-				// absorbed into the baseline.
-				r.kmods.baseline = persisted
-				r.kmods.baselineCaptured = true
-			} else {
+			if !r.kmods.baselineCaptured {
 				r.kmods.baseline = make(map[string]bool, len(outOfTree))
 				for name := range outOfTree {
 					r.kmods.baseline[name] = true
 				}
 				r.kmods.baselineCaptured = true
-				r.saveKernelModulesBaseline(bootTag, r.kmods.baseline)
+				// When kernel boot_id is unreadable, keep the baseline in
+				// memory only so a constant placeholder never matches across reboots.
+				if bootTag != "" {
+					r.saveKernelModulesBaseline(bootTag, r.kmods.baseline)
+				}
 				if r.deps.Store != nil {
 					r.deps.Store.Exit(latchdefs.LatchUnexpectedKernelModule, nil)
 				}

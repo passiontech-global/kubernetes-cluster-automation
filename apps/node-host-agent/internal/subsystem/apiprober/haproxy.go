@@ -132,27 +132,16 @@ func (p *Prober) releaseOwnedCompanionClaims(svname string) {
 		if be == p.eff.backend {
 			continue
 		}
-		owners := srvs[svname]
-		if !slices.Contains(owners, hoststate.HAProxyOwnerAPIProber) {
-			continue
-		}
-		// Only release companion claims without enabling when a foreign owner
-		// also holds this companion; sole-owned companions keep apiprober's
-		// claim so they are never orphaned in MAINT.
-		hasForeign := false
-		for _, o := range owners {
-			if o != hoststate.HAProxyOwnerAPIProber {
-				hasForeign = true
-				break
-			}
-		}
-		if hasForeign {
+		if slices.Contains(srvs[svname], hoststate.HAProxyOwnerAPIProber) {
 			owned = append(owned, be)
 		}
 	}
 	slices.Sort(owned)
 	for _, be := range owned {
-		if _, _, cerr := p.drainLedger.ExitFrom(be, svname, hoststate.HAProxyOwnerAPIProber); cerr != nil {
+		// Atomically verify under WithTargetLock that a foreign owner still
+		// holds this companion before releasing apiprober's claim without
+		// enabling HAProxy, so concurrent foreign recovery cannot orphan it.
+		if _, cerr := p.drainLedger.ReleaseIfForeignHeld(be, svname, hoststate.HAProxyOwnerAPIProber); cerr != nil {
 			logger().Warn("haproxy companion ledger release failed — tolerated",
 				"backend", be, "server", svname, "error", cerr)
 		}
