@@ -236,19 +236,21 @@ func isSeparatorCell(s string) bool {
 func ParseAlertTables(lines []string) []TableRow {
 	if rows := parseAlertTablesWithMatcher(lines, func(title string) bool {
 		return strings.HasPrefix(title, "4.")
-	}); len(rows) > 0 {
+	}, false); len(rows) > 0 {
 		return rows
 	}
 	return parseAlertTablesWithMatcher(lines, func(title string) bool {
 		low := strings.ToLower(title)
 		return strings.Contains(low, "alert") || strings.Contains(low, "event")
-	})
+	}, true)
 }
 
-func parseAlertTablesWithMatcher(lines []string, matchTopHeading func(string) bool) []TableRow {
+func parseAlertTablesWithMatcher(lines []string, matchTopHeading func(string) bool, requireAlertHeader bool) []TableRow {
 	var rows []TableRow
 	currentSec := ""
 	inSection := false
+	tableHeaderSeen := false
+	tableHeaderOK := false
 	var fenceChar byte
 	var fenceLen int
 	inCode := false
@@ -258,12 +260,16 @@ func parseAlertTablesWithMatcher(lines []string, matchTopHeading func(string) bo
 		nextInCode, nextChar, nextLen := updateCodeFence(line, inCode, fenceChar, fenceLen)
 		if nextInCode != inCode {
 			inCode, fenceChar, fenceLen = nextInCode, nextChar, nextLen
+			tableHeaderSeen = false
+			tableHeaderOK = false
 			continue
 		}
 		if inCode {
 			continue
 		}
 		if hm := headingRE.FindStringSubmatch(line); hm != nil {
+			tableHeaderSeen = false
+			tableHeaderOK = false
 			title := strings.TrimSpace(hm[2])
 			if len(hm[1]) == 2 {
 				inSection = matchTopHeading(title)
@@ -274,6 +280,21 @@ func parseAlertTablesWithMatcher(lines []string, matchTopHeading func(string) bo
 			continue
 		}
 		if !inSection || !strings.HasPrefix(strings.TrimLeft(line, " \t"), "|") {
+			tableHeaderSeen = false
+			tableHeaderOK = false
+			continue
+		}
+		if requireAlertHeader && !tableHeaderSeen {
+			if strings.TrimSpace(strings.Trim(strings.TrimSpace(line), "|")) == "" {
+				continue
+			}
+			cells := splitMDRow(line)
+			tableHeaderSeen = true
+			lowFirst := strings.ToLower(strings.TrimSpace(cells[0]))
+			tableHeaderOK = len(cells) >= 4 && (lowFirst == "alert" || lowFirst == "event reason")
+			continue
+		}
+		if requireAlertHeader && !tableHeaderOK {
 			continue
 		}
 		cells := splitMDRow(line)

@@ -134,3 +134,44 @@ func TestParseAlertTablesFallbackHeading(t *testing.T) {
 		t.Fatalf("expected fallback heading scan to find RenumberedAlert, got %+v", rows)
 	}
 }
+
+func TestParseAlertTablesFallbackRequiresAlertHeader(t *testing.T) {
+	md := `# Runbook
+
+## Alerting Architecture
+
+| Component | Endpoint | Timeout | Owner |
+| --- | --- | --- | --- |
+| Alertmanager | http://am:9093 | 10s | platform |
+
+## Alert Reference
+
+| Component | Endpoint | Timeout | Owner |
+| --- | --- | --- | --- |
+| IgnoreMe | http://ignored | 5s | ops |
+
+| Alert | Expr | Diag | Rem |
+| --- | --- | --- | --- |
+| ` + "`ValidFallbackAlert`" + ` | err > 0 | check logs | restart pod |
+
+| Name | Meaning | Action | Owner |
+| --- | --- | --- | --- |
+| AlsoIgnored | desc | noop | ops |
+
+## Cluster Events
+
+| Event Reason | Condition | Diag | Rem |
+| --- | --- | --- | --- |
+| ` + "`BackOff`" + ` | pod crashloop | describe pod | fix config |
+`
+	rows := ParseAlertTables(strings.Split(md, "\n"))
+	if len(rows) != 2 {
+		t.Fatalf("expected 2 valid fallback rows, got %d: %+v", len(rows), rows)
+	}
+	if !strings.Contains(rows[0].Alert, "ValidFallbackAlert") {
+		t.Fatalf("expected row[0] ValidFallbackAlert, got %+v", rows[0])
+	}
+	if !strings.Contains(rows[1].Alert, "BackOff") {
+		t.Fatalf("expected row[1] BackOff, got %+v", rows[1])
+	}
+}
