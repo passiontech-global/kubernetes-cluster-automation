@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/fence-agents/internal/fencing"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fenceprobe"
@@ -51,9 +52,12 @@ func connectContabo(ctx context.Context, opts map[string]string) (fencing.Sessio
 	if err != nil {
 		return nil, err
 	}
-	if err := client.CheckAuth(ctx); err != nil {
-		_ = client.Close()
-		return nil, err
+	act := strings.ToLower(strings.TrimSpace(opts["action"]))
+	if act == "" || act == "monitor" {
+		if err := client.CheckAuth(ctx); err != nil {
+			_ = client.Close()
+			return nil, err
+		}
 	}
 	return &contaboSession{client: client}, nil
 }
@@ -67,7 +71,7 @@ func (s *contaboSession) doPost(ctx context.Context, path, token string) (int, e
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-request-id", fenceprobe.NewRequestID())
 
-	status, _, err := fenceprobe.DoJSONObject(s.client.HTTPClient(), req, fenceprobe.DefaultMaxBodyBytes, false)
+	status, _, err := fenceprobe.DoJSONObjectNoRetry(s.client.HTTPClient(), req, fenceprobe.DefaultMaxBodyBytes, false)
 	return status, err
 }
 

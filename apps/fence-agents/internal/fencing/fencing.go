@@ -12,11 +12,13 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fenceprobe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
@@ -75,6 +77,7 @@ type Session interface {
 }
 
 const (
+	defaultShellTimeout       = 20 * time.Second
 	defaultOffConfirmCount    = 1
 	defaultOffConfirmInterval = 1 * time.Second
 )
@@ -211,7 +214,6 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 		"reboot-off-dwell":  true,
 		"verbose":           true,
 		"quiet":             true,
-		"insecure":          true,
 	}
 	for _, p := range spec.Params {
 		if p.LongOpt != "" {
@@ -346,6 +348,9 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 	shellTimeout, err := parseSec("shell-timeout", 20)
 	if err != nil {
 		return Options{}, err
+	}
+	if shellTimeout <= 0 {
+		return Options{}, fmt.Errorf("invalid duration for --shell-timeout: %q (must be > 0)", strings.TrimSpace(vals["shell-timeout"]))
 	}
 	powerWait, err := parseSec("power-wait", 5)
 	if err != nil {
@@ -511,9 +516,25 @@ func MetadataXML(spec AgentSpec) string {
 	return xml.Header + string(raw) + "\n"
 }
 
+// IsAuthError reports whether err represents an HTTP 401 Unauthorized or
+// 403 Forbidden response. Auth failures must never be suppressed as
+// "already in target state".
+func IsAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var coder interface{ HTTPStatus() int }
+	if errors.As(err, &coder) {
+		code := coder.HTTPStatus()
+		return code == 401 || code == 403
+	}
+	return false
+}
+
 // isTransientStatusError reports whether err represents an HTTP 429 or 5xx
-// response (matching fenceprobe's "HTTP <code>" formatting or an explicit
-// HTTPStatus() int method).
+// response via a typed HTTPStatus() int method (such as *fenceprobe.HTTPError).
+// Substring matching is intentionally avoided to prevent false positives from
+// echoed provider error text.
 func isTransientStatusError(err error) bool {
 	if err == nil {
 		return false
@@ -523,24 +544,51 @@ func isTransientStatusError(err error) bool {
 		code := coder.HTTPStatus()
 		return code == 429 || (code >= 500 && code <= 599)
 	}
-	msg := err.Error()
-	for idx := strings.Index(msg, "HTTP "); idx >= 0; {
-		rest := msg[idx+5:]
-		if len(rest) >= 3 && rest[0] >= '0' && rest[0] <= '9' && rest[1] >= '0' && rest[1] <= '9' && rest[2] >= '0' && rest[2] <= '9' {
-			if len(rest) == 3 || rest[3] < '0' || rest[3] > '9' {
-				code, convErr := strconv.Atoi(rest[:3])
-				if convErr == nil && (code == 429 || (code >= 500 && code <= 599)) {
-					return true
-				}
-			}
+	return false
+}
+
+// alreadyRetriedByTransport reports whether err was already retried up to
+// fenceprobe.MaxRetryAttempts by fenceprobe (HTTP 429, 502, or 503), so
+// confirmOffReads does not multiply retries during an outage.
+func alreadyRetriedByTransport(err error) bool {
+	var httpErr *fenceprobe.HTTPError
+	if errors.As(err, &httpErr) {
+		switch httpErr.HTTPStatus() {
+		case 429, 502, 503:
+			return true
 		}
-		next := strings.Index(rest, "HTTP ")
-		if next < 0 {
-			break
-		}
-		idx += 5 + next
 	}
 	return false
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSpace(host)
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return ip.Unmap().IsLoopback()
+	}
+	return false
+}
+
+func warnCleartextURLs(stderr io.Writer, specName string, vals map[string]string) {
+	if stderr == nil {
+		return
+	}
+	for _, urlKey := range []string{"api-url", "auth-url"} {
+		raw := strings.TrimSpace(vals[urlKey])
+		if raw == "" {
+			continue
+		}
+		u, err := httpx.ParseHTTPBaseURL(raw)
+		if err != nil {
+			continue
+		}
+		if !strings.EqualFold(u.Scheme, "https") && !isLoopbackHost(u.Hostname()) {
+			_, _ = fmt.Fprintf(stderr, "%s: warning: --%s uses cleartext %s:// transport; use https:// to protect credentials\n", specName, urlKey, strings.ToLower(u.Scheme))
+		}
+	}
 }
 
 // isCharDevice reports whether r backs a character device (e.g. an interactive
@@ -616,6 +664,7 @@ func runWithHooks(
 				}
 			}
 		}
+		warnCleartextURLs(stderr, spec.Name, opts.Values)
 		if spec.ValidateOptions != nil {
 			if err := spec.ValidateOptions(opts.Values); err != nil {
 				_, _ = fmt.Fprintf(stderr, "%s: %v\n", spec.Name, err)
@@ -625,6 +674,8 @@ func runWithHooks(
 		return ExitOK
 	}
 
+	warnCleartextURLs(stderr, spec.Name, opts.Values)
+
 	if opts.Delay > 0 && (opts.Action == "off" || opts.Action == "reboot") {
 		if err := sleepFn(ctx, opts.Delay); err != nil {
 			return ExitError
@@ -632,10 +683,11 @@ func runWithHooks(
 	}
 
 	withShellTimeout := func(parent context.Context) (context.Context, context.CancelFunc) {
-		if opts.ShellTimeout > 0 {
-			return context.WithTimeout(parent, opts.ShellTimeout)
+		d := opts.ShellTimeout
+		if d <= 0 {
+			d = defaultShellTimeout
 		}
-		return context.WithCancel(parent)
+		return context.WithTimeout(parent, d)
 	}
 
 	connCtx, connCancel := withShellTimeout(ctx)
@@ -731,7 +783,7 @@ func runWithHooks(
 				if err == nil {
 					break
 				}
-				if attempt < maxTransientRetries && isTransientStatusError(err) && ctx.Err() == nil {
+				if attempt < maxTransientRetries && isTransientStatusError(err) && !alreadyRetriedByTransport(err) && ctx.Err() == nil {
 					if hasDeadline {
 						rem := time.Until(deadline)
 						if rem <= 0 {
@@ -818,7 +870,7 @@ func runWithHooks(
 		if err == nil {
 			return nil
 		}
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || IsAuthError(err) {
 			return err
 		}
 		checkCtx, checkCancel := withShellTimeout(ctx)
