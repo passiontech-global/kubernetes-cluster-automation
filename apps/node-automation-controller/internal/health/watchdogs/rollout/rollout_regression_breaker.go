@@ -33,6 +33,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -127,26 +128,37 @@ func (c *rolloutRegressionCheck) run(ctx context.Context, sc *probefw.SweepConte
 
 	deployments, err := deps.AllDeployments(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			return sc.CarryFinish("deployments list forbidden (403)")
+		}
 		return probefw.Result{Infra: fmt.Errorf("list deployments: %w", err)}
 	}
 	replicaSets, err := deps.AllTypedReplicaSets(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			return sc.CarryFinish("replicasets list forbidden (403)")
+		}
 		return probefw.Result{Infra: fmt.Errorf("list replicasets: %w", err)}
 	}
 	pods, err := deps.AllPods(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			return sc.CarryFinish("pods list forbidden (403)")
+		}
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
 
 	rsByDep := indexReplicaSetsByDeployment(ctx, replicaSets)
 	podsByRS := indexPodsByReplicaSet(pods)
 
+	liveDeps := make(map[string]bool, len(deployments))
 	for i := range deployments {
 		dep := &deployments[i]
 		if dep.DeletionTimestamp != nil {
 			continue
 		}
 		targetKey := dep.Namespace + "/" + dep.Name
+		liveDeps[targetKey] = true
 
 		if dep.Spec.Paused {
 			c.maybeAutoUnpause(ctx, sc, dep, targetKey)
@@ -174,6 +186,12 @@ func (c *rolloutRegressionCheck) run(ctx context.Context, sc *probefw.SweepConte
 
 		if c.shouldPauseDeployment(ctx, dep) {
 			c.pauseDeployment(ctx, sc, dep, finding, targetKey)
+		}
+	}
+
+	for k := range c.lastSameTplGen {
+		if !liveDeps[k] {
+			delete(c.lastSameTplGen, k)
 		}
 	}
 

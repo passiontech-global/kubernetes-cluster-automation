@@ -359,9 +359,13 @@ func evalRabbitMQCRs(
 				reasons = append(reasons, condType+"=False")
 			}
 		}
-		if sts := stsByKey[ns+"/"+name+"-server"]; sts != nil && sts.Spec.Replicas != nil && *sts.Spec.Replicas > 0 {
-			if sts.Status.ReadyReplicas < *sts.Spec.Replicas {
-				reasons = append(reasons, fmt.Sprintf("under_replicated(%d/%d)", sts.Status.ReadyReplicas, *sts.Spec.Replicas))
+		if sts := stsByKey[ns+"/"+name+"-server"]; sts != nil {
+			desired := int32(1)
+			if sts.Spec.Replicas != nil {
+				desired = *sts.Spec.Replicas
+			}
+			if desired > 0 && sts.Status.ReadyReplicas < desired {
+				reasons = append(reasons, fmt.Sprintf("under_replicated(%d/%d)", sts.Status.ReadyReplicas, desired))
 			}
 		}
 		out = append(out, statefulClusterStatus{

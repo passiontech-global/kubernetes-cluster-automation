@@ -11,9 +11,11 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
@@ -33,18 +35,21 @@ import (
 //     and Subscription lists are disjoint, so one object is never
 //     audited under two GVRs.
 type olmScan struct {
-	live     map[string][]string
-	objByKey map[string]*unstructured.Unstructured
-	audited  map[*unstructured.Unstructured]schema.GroupVersionResource
+	live         map[string][]string
+	objByKey     map[string]*unstructured.Unstructured
+	audited      map[*unstructured.Unstructured]schema.GroupVersionResource
+	csvForbidden bool
+	subForbidden bool
 }
 
 // collectOLMSignatures lists and classifies the two audited OLM
 // surfaces — ClusterServiceVersions and Subscriptions — into the
 // sweep's live signatures. A missing CRD set (OLM not installed on
-// this cluster) means nothing to audit; any other list failure is a
-// run-level infra error, already wrapped for the Infra verdict.
+// this cluster) means nothing to audit; 403 skips that kind cleanly
+// without InfraErr; any other list failure is a run-level infra error,
+// already wrapped for the Infra verdict.
 func (p *olmHealthCheck) collectOLMSignatures(ctx context.Context,
-	now time.Time) (*olmScan, error) {
+	log logr.Logger, now time.Time) (*olmScan, error) {
 
 	scan := &olmScan{
 		live:     map[string][]string{},
@@ -61,6 +66,9 @@ func (p *olmHealthCheck) collectOLMSignatures(ctx context.Context,
 	switch {
 	case kube.IsCRDAbsent(err):
 		// OLM not installed on this cluster — nothing to audit.
+	case apierrors.IsForbidden(err):
+		log.V(1).Info("olm clusterserviceversions list skipped (403)", "error", err)
+		scan.csvForbidden = true
 	case err != nil:
 		return nil, fmt.Errorf("list clusterserviceversions: %w", err)
 	default:
@@ -82,6 +90,9 @@ func (p *olmHealthCheck) collectOLMSignatures(ctx context.Context,
 	subs, err := p.AllUnstructured(ctx, olmSubGVR)
 	switch {
 	case kube.IsCRDAbsent(err):
+	case apierrors.IsForbidden(err):
+		log.V(1).Info("olm subscriptions list skipped (403)", "error", err)
+		scan.subForbidden = true
 	case err != nil:
 		return nil, fmt.Errorf("list subscriptions: %w", err)
 	default:
@@ -123,8 +134,16 @@ func (p *olmHealthCheck) evaluateOLMUnhealthy(ctx context.Context, log logr.Logg
 
 	healReasons := map[string]bool{} // reasons past the heal window (CSV only)
 	p.olmFirstSeen.Prune(func(k string) bool {
-		_, ok := scan.live[k]
-		return ok
+		if _, ok := scan.live[k]; ok {
+			return true
+		}
+		if scan.csvForbidden && strings.HasPrefix(k, olmKindCSV+"/") {
+			return true
+		}
+		if scan.subForbidden && strings.HasPrefix(k, olmKindSubscription+"/") {
+			return true
+		}
+		return false
 	})
 	for k, lv := range scan.live {
 		obj := scan.objByKey[k]

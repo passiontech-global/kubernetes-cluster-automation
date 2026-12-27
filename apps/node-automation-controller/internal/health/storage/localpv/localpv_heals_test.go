@@ -93,8 +93,8 @@ func TestHealStrandedEphemeralForbiddenPVCStamps(t *testing.T) {
 	if _, ok := ch.localPVHealed.Last("app/data-0"); !ok {
 		t.Fatal("forbidden PVC delete did not stamp the cooldown — the check will error-loop every sweep")
 	}
-	if got := strandedRunErrors(t, p) - before; got != 1 {
-		t.Fatalf("run_errors delta = %v, want 1 — the permanent denial surfaces once", got)
+	if got := strandedRunErrors(t, p) - before; got != 0 {
+		t.Fatalf("run_errors delta = %v, want 0 — 403 Forbidden skips cleanly without IncError", got)
 	}
 }
 
@@ -541,13 +541,13 @@ func TestLocalPVStrandedPrunesAbsentPVCCounterSeries(t *testing.T) {
 		t.Fatal("expected ephemeral heals counter series present after heal")
 	}
 
-	// Subsequent sweep sees the deleted PVC is absent and prunes the CounterVec series.
+	// Subsequent sweep sees the deleted PVC is absent and preserves the monotonic _total CounterVec series.
 	p.Now = func() time.Time { return base.Add(2 * time.Minute) }
 	_ = probetest.Drive(t, t.Context(), p, chk)
 	if m := probetest.FindMetric(t, "node_automation_localpv_ephemeral_heals_total",
 		map[string]string{"namespace": "concourse",
-			"pvc": "concourse-work-dir-concourse-worker-0", "node": "dead-node"}); m != nil {
-		t.Fatalf("expected absent PVC CounterVec series deleted, got %v", m)
+			"pvc": "concourse-work-dir-concourse-worker-0", "node": "dead-node"}); m == nil {
+		t.Fatal("expected monotonic _total CounterVec series preserved after PVC deletion")
 	}
 }
 

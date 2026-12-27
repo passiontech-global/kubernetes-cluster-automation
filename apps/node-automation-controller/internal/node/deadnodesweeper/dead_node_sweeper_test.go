@@ -1869,6 +1869,30 @@ func TestDeadNodeSweeperAbortsFenceDuringPartitionFreeze(t *testing.T) {
 	if kube.HasTaint(got.Spec.Taints, kube.TaintNodeOutOfService) {
 		t.Fatal("deadnodesweeper.fenceNode must abort out-of-service taint while PartitionGuard is frozen")
 	}
+
+	// Early short-circuit check: when PartitionFrozen(), run() must skip expensive
+	// cluster-wide Pod/CRD/VA/PVC/PV LISTs and kubelet probes completely.
+	cs2 := fake.NewSimpleClientset(
+		unknownNode("w1", 45*time.Minute),
+		testutil.Node("w-canary", corev1.ConditionTrue, nil),
+		stuckTerminatingPod("db", "pg-0", "w1", 20*time.Minute),
+	)
+	podLists := 0
+	cs2.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		podLists++
+		return false, nil, nil
+	})
+	probes := 0
+	s2 := deadNodeSweeperFor(cs2, deadNodeDynFake(), func(_ context.Context, _ string) (bool, error) {
+		probes++
+		return false, nil
+	})
+	if err := s2.run(heal.WithPolicy(ctx, pol)); err != nil {
+		t.Fatal(err)
+	}
+	if podLists != 0 || probes != 0 {
+		t.Fatalf("PartitionFrozen must short-circuit before pod LISTs and probes: podLists=%d probes=%d", podLists, probes)
+	}
 }
 
 func TestDeadNodeSweeperMaintenanceGatesOnlyHeuristicBranchB(t *testing.T) {

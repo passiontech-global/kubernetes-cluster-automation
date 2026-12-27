@@ -9,6 +9,7 @@ package helmreleaseunlocker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -92,7 +93,9 @@ func (u *helmReleaseUnlocker) unlockDue(ctx context.Context, gvr schema.GroupVer
 			// Tolerated per-HR failure: the run absorbs it (logs +
 			// continues, returns nil) so it never reaches the
 			// wrapper — IncError here keeps it on the alert path.
-			metrics.IncError(u.queue)
+			if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+				metrics.IncError(u.queue)
+			}
 			log.Error(err, "helmrelease unlock failed", "hr", key)
 			continue // per-HR failures must not starve the rest
 		}
@@ -301,8 +304,6 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 	if heal.ObjectSelfHealMode(ctx, hr) != "" {
 		targetObj = hr
 	}
-	log.Info("ACTION: delete stuck pending release secret",
-		"hr", key, "secret", live.Name, "status", live.Labels["status"], "rev", pendingRev)
 	executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
 		CS:            u.cs,
 		Obj:           targetObj,
@@ -331,6 +332,8 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 	if !executed {
 		return false, nil
 	}
+	log.Info("ACTION: delete stuck pending release secret",
+		"hr", key, "secret", live.Name, "status", live.Labels["status"], "rev", pendingRev)
 	// Stamp the in-RAM 24h cooldown as soon as the pending secret delete
 	// succeeds so a transient failure on the HR annotation patch below
 	// cannot re-delete newly created pending secrets on the next sweep (M23).
@@ -347,7 +350,7 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 	if err != nil {
 		return false, err
 	}
-	if _, err := heal.PatchObject(ctx, heal.MutationOpts{
+	hrExecuted, err := heal.PatchObject(ctx, heal.MutationOpts{
 		CS:     u.cs,
 		Obj:    hr,
 		Action: "annotate-helmrelease-unlock",
@@ -356,7 +359,8 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 		_, perr := u.dyn.Resource(gvr).Namespace(hr.GetNamespace()).Patch(ctx, hr.GetName(),
 			types.MergePatchType, patch, metav1.PatchOptions{})
 		return perr
-	}); err != nil {
+	})
+	if err != nil {
 		// The pending secret is already gone but the reconcile
 		// nudge + persisted cooldown never landed — still sweep
 		// the failed hook Jobs so the next attempt is not
@@ -364,7 +368,9 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 		u.cleanFailedHookJobs(ctx, jobCache, hrReleaseNS(hr), hrReleaseName(hr))
 		return false, fmt.Errorf("annotate helmrelease %s: %w", key, err)
 	}
-	log.Info("ACTION: requested HR reconcile", "hr", key)
+	if hrExecuted {
+		log.Info("ACTION: requested HR reconcile", "hr", key)
+	}
 
 	// C3a: failed helm-hook Jobs in the RELEASE namespace are the second
 	// half of this deadlock class — hook Jobs are created where the

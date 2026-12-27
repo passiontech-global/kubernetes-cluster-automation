@@ -204,7 +204,7 @@ func (s *deadNodeSweeper) confirmedDeadWithProbes(ctx context.Context, n *corev1
 		// answers on the same path distinguishes a dead kubelet from
 		// a globally broken konnectivity proxy (or a cluster-wide
 		// Unknown wave, which has no Ready worker canary at all).
-		if probeErrDeadEvidence(ctx, err) && s.canaryCertifies(ctx, canaries...) {
+		if probeErrDeadEvidence(ctx, err) && s.canaryCertifiesWithMemo(ctx, memo, canaries...) {
 			log.Info("fencing evidence: Ready=Unknown>30m + kubelet probe errored (kubelet unreachable through proxy)",
 				"node", n.Name, "err", err)
 			return true, false, "Ready=Unknown>30m + kubelet probe failed", nil
@@ -221,7 +221,7 @@ func (s *deadNodeSweeper) confirmedDeadWithProbes(ctx context.Context, n *corev1
 		return false, false, "", nil
 	}
 	if !ok {
-		if !s.canaryCertifies(ctx, canaries...) {
+		if !s.canaryCertifiesWithMemo(ctx, memo, canaries...) {
 			log.Info("kubelet /healthz unhealthy without Ready canary certification — node skipped this sweep",
 				"node", n.Name)
 			return false, false, "", nil
@@ -240,11 +240,15 @@ func (s *deadNodeSweeper) confirmedDeadWithProbes(ctx context.Context, n *corev1
 // konnectivity proxy outage fails all of them — or yields no Ready
 // worker canary at all — leaving the verdict inconclusive.
 func (s *deadNodeSweeper) canaryCertifies(ctx context.Context, canaries ...string) bool {
+	return s.canaryCertifiesWithMemo(ctx, nil, canaries...)
+}
+
+func (s *deadNodeSweeper) canaryCertifiesWithMemo(ctx context.Context, memo probeMemo, canaries ...string) bool {
 	for _, canary := range canaries {
 		if canary == "" || ctx.Err() != nil {
 			continue
 		}
-		if ok, err := s.probeFn(ctx, canary); err == nil && ok {
+		if ok, err := s.probeWithMemo(ctx, memo, canary); err == nil && ok {
 			return true
 		}
 	}

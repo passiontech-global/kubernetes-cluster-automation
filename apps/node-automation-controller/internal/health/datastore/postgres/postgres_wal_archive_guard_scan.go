@@ -62,6 +62,7 @@ type walGuardSweep struct {
 	promXIDDegraded    bool
 	promIdleTxDegraded bool
 	cnpgForbidden      bool
+	podsForbidden      bool
 }
 
 func newWALGuardSweep(p *postgresWALArchiveGuardCheck, sc *probefw.SweepContext) *walGuardSweep {
@@ -184,6 +185,11 @@ func (s *walGuardSweep) scanCRConditions(ctx context.Context) (
 func (s *walGuardSweep) scanPodLogs(ctx context.Context) error {
 	pods, err := s.p.AllPods(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			s.podsForbidden = true
+			s.log.V(1).Info("postgres pod list skipped (403)", "error", err)
+			return nil
+		}
 		return fmt.Errorf("list pods: %w", err)
 	}
 	var scanIdx []int

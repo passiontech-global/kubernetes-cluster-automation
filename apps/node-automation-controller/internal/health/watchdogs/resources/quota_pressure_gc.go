@@ -22,6 +22,7 @@ package resources
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -147,15 +148,23 @@ func (c *quotaPressureGCCheck) run(ctx context.Context, sc *probefw.SweepContext
 		return sc.Finish()
 	}
 
-	allPods, err := deps.AllPods(ctx)
-	if err != nil {
-		sc.Report.InfraErr(fmt.Errorf("list pods: %w", err))
-		return sc.Finish()
+	allPods, podErr := deps.AllPods(ctx)
+	if podErr != nil {
+		if apierrors.IsForbidden(podErr) {
+			sc.Log.V(1).Info("quota-pressure-gc pod list skipped (403)", "error", podErr)
+		} else {
+			sc.Report.InfraErr(fmt.Errorf("list pods: %w", podErr))
+			return sc.Finish()
+		}
 	}
-	allJobs, err := deps.AllJobs(ctx)
-	if err != nil {
-		sc.Report.InfraErr(fmt.Errorf("list jobs: %w", err))
-		return sc.Finish()
+	allJobs, jobErr := deps.AllJobs(ctx)
+	if jobErr != nil {
+		if apierrors.IsForbidden(jobErr) {
+			sc.Log.V(1).Info("quota-pressure-gc job list skipped (403)", "error", jobErr)
+		} else {
+			sc.Report.InfraErr(fmt.Errorf("list jobs: %w", jobErr))
+			return sc.Finish()
+		}
 	}
 	allCronJobs, cronErr := deps.AllCronJobs(ctx)
 	liveCronJobs := map[string]bool{}
@@ -165,6 +174,13 @@ func (c *quotaPressureGCCheck) run(ctx context.Context, sc *probefw.SweepContext
 				liveCronJobs[allCronJobs[i].Namespace+"/"+allCronJobs[i].Name] = true
 			}
 		}
+	}
+	allHelmSecrets, helmErr := deps.AllHelmReleaseSecretMeta(ctx)
+	if helmErr != nil && !apierrors.IsForbidden(helmErr) {
+		deps.IncError(ctx)
+		sc.Log.Info("WARN: list helm release secret metadata failed in quota-pressure-gc", "error", helmErr)
+	} else if apierrors.IsForbidden(helmErr) {
+		sc.Log.V(1).Info("quota-pressure-gc helm release secret metadata list skipped (403)", "error", helmErr)
 	}
 
 	podsByNS := make(map[string][]*corev1.Pod)
@@ -181,9 +197,16 @@ func (c *quotaPressureGCCheck) run(ctx context.Context, sc *probefw.SweepContext
 			jobsByNS[j.Namespace] = append(jobsByNS[j.Namespace], j)
 		}
 	}
+	helmSecretsByNS := make(map[string][]*corev1.Secret)
+	for i := range allHelmSecrets {
+		s := &allHelmSecrets[i]
+		if hitsByNS[s.Namespace] != nil {
+			helmSecretsByNS[s.Namespace] = append(helmSecretsByNS[s.Namespace], s)
+		}
+	}
 
 	for _, ns := range slices.Sorted(maps.Keys(hitsByNS)) {
-		c.gcNamespace(ctx, sc, ns, podsByNS[ns], jobsByNS[ns], liveCronJobs, cronErr == nil)
+		c.gcNamespace(ctx, sc, ns, podsByNS[ns], jobsByNS[ns], helmSecretsByNS[ns], liveCronJobs, cronErr == nil)
 	}
 
 	return sc.Finish()
@@ -239,6 +262,7 @@ func (c *quotaPressureGCCheck) gcNamespace(
 	ns string,
 	nsPods []*corev1.Pod,
 	nsJobs []*batchv1.Job,
+	nsHelmSecrets []*corev1.Secret,
 	liveCronJobs map[string]bool,
 	cronJobsKnown bool,
 ) {
@@ -249,7 +273,7 @@ func (c *quotaPressureGCCheck) gcNamespace(
 
 	podTargets := selectTerminalQuotaPods(nsPods, sc.Now)
 	jobTargets := selectTerminalQuotaJobs(nsJobs, liveCronJobs, cronJobsKnown, sc.Now)
-	secretTargets := listSupersededHelmTargets(ctx, sc, ns)
+	secretTargets := selectSupersededHelmTargets(nsHelmSecrets)
 
 	if len(podTargets) == 0 && len(jobTargets) == 0 && len(secretTargets) == 0 {
 		return
@@ -418,28 +442,18 @@ type quotaHelmSecretTarget struct {
 	version int
 }
 
-func listSupersededHelmTargets(ctx context.Context, sc *probefw.SweepContext, ns string) []quotaHelmSecretTarget {
-	deps := sc.Deps
-	secrets, err := kube.ListAll(ctx, metav1.ListOptions{
-		LabelSelector: "owner=helm",
-		Limit:         kube.DefaultListPageSize,
-	}, kube.Secrets(deps.CS, ns))
-	if err != nil {
-		if !apierrors.IsForbidden(err) {
-			deps.IncError(ctx)
-			sc.Log.Info("WARN: list helm secrets failed in quota-pressure-gc",
-				"namespace", ns, "error", err)
-		}
+var errQuotaForbiddenBreak = errors.New("quota gc forbidden break")
+
+func selectSupersededHelmTargets(secrets []*corev1.Secret) []quotaHelmSecretTarget {
+	if len(secrets) == 0 {
 		return nil
 	}
-
 	byRelease := make(map[string][]quotaHelmSecretTarget)
-	for i := range secrets {
-		s := &secrets[i]
-		if s.DeletionTimestamp != nil {
+	for _, s := range secrets {
+		if s == nil || s.DeletionTimestamp != nil {
 			continue
 		}
-		if s.Type != quotaPressureHelmReleaseType && !strings.HasPrefix(s.Name, "sh.helm.release.v1.") {
+		if s.Type != "" && s.Type != quotaPressureHelmReleaseType && !strings.HasPrefix(s.Name, "sh.helm.release.v1.") {
 			continue
 		}
 		if s.Labels["status"] != "superseded" {
@@ -500,6 +514,10 @@ func reapQuotaPods(ctx context.Context, sc *probefw.SweepContext, targets []quot
 		return 0
 	}
 	deps := sc.Deps
+	baseOnError := reap.DeleteErrorHandler("pod",
+		func(t quotaPodTarget) string { return t.pod.Namespace + "/" + t.pod.Name },
+		func() { deps.IncError(ctx) })
+	forbidden := false
 	deleted, _, _ := reap.Sweep(ctx, sc.Log, targets, reap.Options[quotaPodTarget]{
 		Cap: quotaPressurePodCapPerNS,
 		Less: func(a, b quotaPodTarget) bool {
@@ -509,6 +527,9 @@ func reapQuotaPods(ctx context.Context, sc *probefw.SweepContext, targets []quot
 			return a.pod.Name < b.pod.Name
 		},
 		Delete: func(dctx context.Context, t quotaPodTarget) error {
+			if forbidden {
+				return errQuotaForbiddenBreak
+			}
 			err := reap.DeleteObjectAdapter(dctx, heal.MutationOpts{
 				CS:     deps.CS,
 				Obj:    t.pod,
@@ -529,9 +550,18 @@ func reapQuotaPods(ctx context.Context, sc *probefw.SweepContext, targets []quot
 			log.Info("DELETE: quota-pressure-gc reaped terminal pod",
 				"pod", t.pod.Namespace+"/"+t.pod.Name, "phase", t.pod.Status.Phase)
 		},
-		OnError: reap.DeleteErrorHandler("pod",
-			func(t quotaPodTarget) string { return t.pod.Namespace + "/" + t.pod.Name },
-			func() { deps.IncError(ctx) }),
+		OnError: func(log logr.Logger, t quotaPodTarget, err error) {
+			if errors.Is(err, errQuotaForbiddenBreak) {
+				return
+			}
+			if apierrors.IsForbidden(err) {
+				forbidden = true
+				log.V(1).Info("SKIP: quota-pressure-gc pod delete forbidden (403) — stopping namespace pod deletes",
+					"pod", t.pod.Namespace+"/"+t.pod.Name, "error", err)
+				return
+			}
+			baseOnError(log, t, err)
+		},
 	})
 	return deleted
 }
@@ -541,6 +571,10 @@ func reapQuotaJobs(ctx context.Context, sc *probefw.SweepContext, targets []*bat
 		return 0
 	}
 	deps := sc.Deps
+	baseOnError := reap.DeleteErrorHandler("job",
+		func(job *batchv1.Job) string { return job.Namespace + "/" + job.Name },
+		func() { deps.IncError(ctx) })
+	forbidden := false
 	deleted, _, _ := reap.Sweep(ctx, sc.Log, targets, reap.Options[*batchv1.Job]{
 		Cap: quotaPressureJobCapPerNS,
 		Less: func(a, b *batchv1.Job) bool {
@@ -550,6 +584,9 @@ func reapQuotaJobs(ctx context.Context, sc *probefw.SweepContext, targets []*bat
 			return a.Name < b.Name
 		},
 		Delete: func(dctx context.Context, job *batchv1.Job) error {
+			if forbidden {
+				return errQuotaForbiddenBreak
+			}
 			return reap.DeleteObjectAdapter(dctx, heal.MutationOpts{
 				CS:     deps.CS,
 				Obj:    job,
@@ -565,9 +602,18 @@ func reapQuotaJobs(ctx context.Context, sc *probefw.SweepContext, targets []*bat
 			log.Info("DELETE: quota-pressure-gc reaped terminal job",
 				"job", job.Namespace+"/"+job.Name)
 		},
-		OnError: reap.DeleteErrorHandler("job",
-			func(job *batchv1.Job) string { return job.Namespace + "/" + job.Name },
-			func() { deps.IncError(ctx) }),
+		OnError: func(log logr.Logger, job *batchv1.Job, err error) {
+			if errors.Is(err, errQuotaForbiddenBreak) {
+				return
+			}
+			if apierrors.IsForbidden(err) {
+				forbidden = true
+				log.V(1).Info("SKIP: quota-pressure-gc job delete forbidden (403) — stopping namespace job deletes",
+					"job", job.Namespace+"/"+job.Name, "error", err)
+				return
+			}
+			baseOnError(log, job, err)
+		},
 	})
 	if deleted > 0 {
 		deps.InvalidateJobs(ctx)
@@ -580,9 +626,16 @@ func reapQuotaHelmSecrets(ctx context.Context, sc *probefw.SweepContext, targets
 		return 0
 	}
 	deps := sc.Deps
+	baseOnError := reap.DeleteErrorHandler("secret",
+		func(t quotaHelmSecretTarget) string { return t.secret.Namespace + "/" + t.secret.Name },
+		func() { deps.IncError(ctx) })
+	forbidden := false
 	deleted, _, _ := reap.Sweep(ctx, sc.Log, targets, reap.Options[quotaHelmSecretTarget]{
 		Cap: quotaPressureSecretCapPerNS,
 		Delete: func(dctx context.Context, t quotaHelmSecretTarget) error {
+			if forbidden {
+				return errQuotaForbiddenBreak
+			}
 			return reap.DeleteObjectAdapter(dctx, heal.MutationOpts{
 				CS:     deps.CS,
 				Obj:    t.secret,
@@ -598,9 +651,18 @@ func reapQuotaHelmSecrets(ctx context.Context, sc *probefw.SweepContext, targets
 			log.Info("DELETE: quota-pressure-gc reaped superseded helm release secret",
 				"secret", t.secret.Namespace+"/"+t.secret.Name, "version", t.version)
 		},
-		OnError: reap.DeleteErrorHandler("secret",
-			func(t quotaHelmSecretTarget) string { return t.secret.Namespace + "/" + t.secret.Name },
-			func() { deps.IncError(ctx) }),
+		OnError: func(log logr.Logger, t quotaHelmSecretTarget, err error) {
+			if errors.Is(err, errQuotaForbiddenBreak) {
+				return
+			}
+			if apierrors.IsForbidden(err) {
+				forbidden = true
+				log.V(1).Info("SKIP: quota-pressure-gc helm secret delete forbidden (403) — stopping namespace secret deletes",
+					"secret", t.secret.Namespace+"/"+t.secret.Name, "error", err)
+				return
+			}
+			baseOnError(log, t, err)
+		},
 	})
 	return deleted
 }

@@ -304,6 +304,9 @@ func (a *certDriftAuditor) auditLiveSockets(ctx context.Context) error {
 func (a *certDriftAuditor) collectTLSSecretMeta(ctx context.Context) (map[secretMetricKey]tlsSecretMeta, error) {
 	log := logf.FromContext(ctx)
 	out := map[secretMetricKey]tlsSecretMeta{}
+	if a.liveRunSecretForbidden {
+		return out, nil
+	}
 	present, err := a.scanTLSSecrets(
 		ctx,
 		func(m *metav1.PartialObjectMetadata, entry tlsSecretCacheEntry) {
@@ -329,6 +332,9 @@ func (a *certDriftAuditor) collectTLSSecretMeta(ctx context.Context) (map[secret
 		return out, nil
 	}
 	if apierrors.IsForbidden(err) {
+		a.liveRunSecretForbidden = true
+		a.liveRunSecretMeta = out
+		a.liveRunSecretSet = true
 		log.V(1).Info("skip: TLS Secret list forbidden (403) in live-socket audit — least-privilege RBAC")
 		return out, nil
 	}

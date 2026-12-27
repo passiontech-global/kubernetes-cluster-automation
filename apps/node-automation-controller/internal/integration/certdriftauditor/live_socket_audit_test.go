@@ -198,7 +198,10 @@ func TestLiveSocketDriftFourClassesStreakEventAndRollout(t *testing.T) {
 		&discoveryv1.EndpointSlice{
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace: "apps", Name: "port-svc-slice",
-				Labels: map[string]string{discoveryv1.LabelServiceName: "port-svc"},
+				Labels: map[string]string{
+					discoveryv1.LabelServiceName: "port-svc",
+					discoveryv1.LabelManagedBy:   endpointSliceControllerManagedBy,
+				},
 			},
 			Endpoints: []discoveryv1.Endpoint{{
 				Addresses: []string{"10.0.0.4"},
@@ -1534,7 +1537,10 @@ func TestLiveSocketAuditProbesMultipleReadyPodsDeterministically(t *testing.T) {
 	es := &discoveryv1.EndpointSlice{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "apps", Name: "mix-svc-slice",
-			Labels: map[string]string{discoveryv1.LabelServiceName: "mix-svc"},
+			Labels: map[string]string{
+				discoveryv1.LabelServiceName: "mix-svc",
+				discoveryv1.LabelManagedBy:   endpointSliceControllerManagedBy,
+			},
 		},
 		Endpoints: []discoveryv1.Endpoint{
 			{Addresses: []string{"10.0.0.1"}, TargetRef: &corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "mix-pod-a"}},
@@ -1616,7 +1622,10 @@ func TestLiveSocketAuditProbesMultipleReadyPodsDeterministically(t *testing.T) {
 func TestBuildReadyEndpointsMapDeterministicDualStack(t *testing.T) {
 	ready := true
 	v4Slice := discoveryv1.EndpointSlice{
-		ObjectMeta:  metav1.ObjectMeta{Namespace: "apps", Name: "svc-v4", Labels: map[string]string{discoveryv1.LabelServiceName: "svc"}},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "svc-v4", Labels: map[string]string{
+			discoveryv1.LabelServiceName: "svc",
+			discoveryv1.LabelManagedBy:   endpointSliceControllerManagedBy,
+		}},
 		AddressType: discoveryv1.AddressTypeIPv4,
 		Endpoints: []discoveryv1.Endpoint{{
 			Addresses:  []string{"10.0.0.1"},
@@ -1625,7 +1634,10 @@ func TestBuildReadyEndpointsMapDeterministicDualStack(t *testing.T) {
 		}},
 	}
 	v6Slice := discoveryv1.EndpointSlice{
-		ObjectMeta:  metav1.ObjectMeta{Namespace: "apps", Name: "svc-v6", Labels: map[string]string{discoveryv1.LabelServiceName: "svc"}},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "svc-v6", Labels: map[string]string{
+			discoveryv1.LabelServiceName: "svc",
+			discoveryv1.LabelManagedBy:   endpointSliceControllerManagedBy,
+		}},
 		AddressType: discoveryv1.AddressTypeIPv6,
 		Endpoints: []discoveryv1.Endpoint{{
 			Addresses:  []string{"fd00::1"},
@@ -1634,7 +1646,10 @@ func TestBuildReadyEndpointsMapDeterministicDualStack(t *testing.T) {
 		}},
 	}
 	multiAddrSlice := discoveryv1.EndpointSlice{
-		ObjectMeta:  metav1.ObjectMeta{Namespace: "apps", Name: "svc-multi", Labels: map[string]string{discoveryv1.LabelServiceName: "svc-multi"}},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "svc-multi", Labels: map[string]string{
+			discoveryv1.LabelServiceName: "svc-multi",
+			discoveryv1.LabelManagedBy:   endpointSliceControllerManagedBy,
+		}},
 		AddressType: discoveryv1.AddressTypeIPv6,
 		Endpoints: []discoveryv1.Endpoint{{
 			Addresses:  []string{"fd00::2", "10.0.0.2"},

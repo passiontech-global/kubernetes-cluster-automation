@@ -23,6 +23,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	batchv1 "k8s.io/api/batch/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -159,6 +160,10 @@ func (p *apiserverRelistStormCheck) suspendOptedInCronJobs(ctx context.Context,
 	}
 	cjs, err := p.AllCronJobs(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("relist storm cronjob list skipped (403)", "error", err)
+			return
+		}
 		p.IncError(ctx)
 		log.Info("WARN: relist storm cronjob list failed", "error", err)
 		return
@@ -215,6 +220,11 @@ func (p *apiserverRelistStormCheck) suspendOptedInCronJobs(ctx context.Context,
 			return perr
 		})
 		if err != nil {
+			if apierrors.IsForbidden(err) {
+				log.V(1).Info("relist storm cronjob suspend skipped (403)",
+					"cronjob", cj.Namespace+"/"+cj.Name, "error", err)
+				break
+			}
 			p.IncError(ctx)
 			log.Error(err, "relist storm cronjob suspend failed",
 				"cronjob", cj.Namespace+"/"+cj.Name)
@@ -260,6 +270,10 @@ func (p *apiserverRelistStormCheck) restoreSuspendedCronJobs(ctx context.Context
 
 	cjs, err := p.AllCronJobs(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("relist storm cronjob restore list skipped (403)", "error", err)
+			return true
+		}
 		p.IncError(ctx)
 		log.Info("WARN: relist storm cronjob restore list failed", "error", err)
 		return false
@@ -301,6 +315,11 @@ func (p *apiserverRelistStormCheck) restoreSuspendedCronJobs(ctx context.Context
 			return perr
 		})
 		if err != nil {
+			if apierrors.IsForbidden(err) {
+				log.V(1).Info("relist storm cronjob restore skipped (403)",
+					"cronjob", cj.Namespace+"/"+cj.Name, "error", err)
+				break
+			}
 			p.IncError(ctx)
 			log.Error(err, "relist storm cronjob restore failed",
 				"cronjob", cj.Namespace+"/"+cj.Name)

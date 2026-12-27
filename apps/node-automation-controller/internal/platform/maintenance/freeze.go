@@ -34,6 +34,7 @@ const (
 	freezeErrorTTL         = 5 * time.Second
 	freezeErrorPreserveTTL = 5 * time.Minute
 	freezeGetTimeout       = 5 * time.Second
+	freezeRetryBackoff     = 50 * time.Millisecond
 	freezeRollingTTL       = 10 * time.Minute
 	// freezeRefreshFloor skips re-patching nodes whose freeze stamp still
 	// reaches past now+5m so 30s stamper ticks do not rewrite every node
@@ -47,6 +48,10 @@ type FreezeState struct {
 	Reason    string
 	ExpiresAt time.Time
 	HasExpiry bool
+	// Preserved is true when a transient non-404 API error occurred inside
+	// freezeErrorPreserveTTL of a prior good read, so callers can distinguish
+	// a recently-verified state from an unverifiable cold-start/expired error.
+	Preserved bool
 }
 
 // FormatFreezeWhy formats the Scope.Why string for an active emergency freeze.
@@ -203,6 +208,17 @@ func (r *FreezeReader) read(ctx context.Context, cs kubernetes.Interface, namesp
 	}()
 
 	cm, err := cs.CoreV1().ConfigMaps(ns).Get(gctx, FreezeConfigMapName, metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) && gctx.Err() == nil {
+		// One bounded retry to absorb single-packet apiserver blips before
+		// failing closed on non-404 errors.
+		timer := time.NewTimer(freezeRetryBackoff)
+		select {
+		case <-gctx.Done():
+			timer.Stop()
+		case <-timer.C:
+			cm, err = cs.CoreV1().ConfigMaps(ns).Get(gctx, FreezeConfigMapName, metav1.GetOptions{})
+		}
+	}
 	completed = true
 
 	var (
@@ -234,7 +250,9 @@ func (r *FreezeReader) read(ctx context.Context, cs kubernetes.Interface, namesp
 		r.at = now
 		r.lastErr = err
 		if r.hasCached && !now.Before(r.lastGoodAt) && now.Sub(r.lastGoodAt) < freezeErrorPreserveTTL {
-			outState, outErr = r.activeAtLocked(now), err
+			st := r.activeAtLocked(now)
+			st.Preserved = true
+			outState, outErr = st, err
 		} else {
 			outState, outErr = FreezeState{}, err
 		}
@@ -257,7 +275,15 @@ func (r *FreezeReader) cachedLocked(now time.Time) (FreezeState, error, bool) {
 	if now.Sub(r.at) >= ttl {
 		return FreezeState{}, nil, false
 	}
-	return r.activeAtLocked(now), r.lastErr, true
+	st := r.activeAtLocked(now)
+	if r.lastErr != nil {
+		if !now.Before(r.lastGoodAt) && now.Sub(r.lastGoodAt) < freezeErrorPreserveTTL {
+			st.Preserved = true
+		} else {
+			return FreezeState{}, r.lastErr, true
+		}
+	}
+	return st, r.lastErr, true
 }
 
 func (r *FreezeReader) activeAtLocked(now time.Time) FreezeState {

@@ -53,7 +53,17 @@ func StreamPodMetrics(ctx context.Context, client *http.Client,
 	if err != nil {
 		return err
 	}
-	resp, err := client.Do(req) //nolint:bodyclose // closed via hosthttpx.DrainAndClose
+	// Disable HTTP redirects on pod /metrics scrapes so a compromised pod
+	// cannot 302-pivot the controller into IMDS, loopback, or internal services.
+	effectiveClient := client
+	if client.CheckRedirect == nil {
+		c := *client
+		c.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		effectiveClient = &c
+	}
+	resp, err := effectiveClient.Do(req) //nolint:bodyclose // closed via hosthttpx.DrainAndClose
 	if err != nil {
 		return err
 	}

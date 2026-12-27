@@ -12,6 +12,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
@@ -249,6 +250,11 @@ func (c *HCPGuardianCheck) run(ctx context.Context, sc *probefw.SweepContext) pr
 		memRatioRep.CarryLedger(&c.memRatioEmitted, CheckNameHCPGuardian)
 		konnPoisonedRep.CarryLedger(&c.konnPoisonedEmitted, CheckNameHCPGuardian)
 		closeSideReports()
+		if apierrors.IsForbidden(kcpErr) {
+			log.V(1).Info("K0smotronControlPlane list skipped (403)", "error", kcpErr)
+			sc.CarryLedger(CheckNameHCPGuardian)
+			return sc.Finish()
+		}
 		return sc.CarryInfraFinish(CheckNameHCPGuardian, fmt.Errorf("list K0smotronControlPlanes: %w", kcpErr))
 	}
 
@@ -310,6 +316,11 @@ func (c *HCPGuardianCheck) run(ctx context.Context, sc *probefw.SweepContext) pr
 		memRatioRep.CarryLedger(&c.memRatioEmitted, CheckNameHCPGuardian)
 		konnPoisonedRep.CarryLedger(&c.konnPoisonedEmitted, CheckNameHCPGuardian)
 		closeSideReports()
+		if apierrors.IsForbidden(clErr) {
+			log.V(1).Info("CAPI Cluster list skipped (403)", "error", clErr)
+			sc.CarryLedger(CheckNameHCPGuardian)
+			return sc.Finish()
+		}
 		return sc.CarryInfraFinish(CheckNameHCPGuardian, fmt.Errorf("list CAPI Clusters: %w", clErr))
 	}
 	filteredKCPs = filterUnpausedCAPI(ctx, filteredKCPs, pausedClusters, true)
@@ -333,6 +344,11 @@ func (c *HCPGuardianCheck) run(ctx context.Context, sc *probefw.SweepContext) pr
 		memRatioRep.CarryLedger(&c.memRatioEmitted, CheckNameHCPGuardian)
 		konnPoisonedRep.CarryLedger(&c.konnPoisonedEmitted, CheckNameHCPGuardian)
 		closeSideReports()
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("pod list for k0smotron HCP audit skipped (403)", "error", err)
+			sc.CarryLedger(CheckNameHCPGuardian)
+			return sc.Finish()
+		}
 		return sc.CarryInfraFinish(CheckNameHCPGuardian, fmt.Errorf("list pods for k0smotron HCP audit: %w", err))
 	}
 
@@ -420,9 +436,13 @@ func (c *HCPGuardianCheck) run(ctx context.Context, sc *probefw.SweepContext) pr
 		}
 		restCfg, cfgErr := c.loadClusterKubeconfig(ctx, ns, clusterName, kcp.GetName())
 		if cfgErr != nil {
-			log.Error(cfgErr, "k0smotron kubeconfig unavailable — skipping RV probe",
-				"cluster", clusterKey)
-			unhealthyRep.InfraErr(fmt.Errorf("cluster %s kubeconfig: %w", clusterKey, cfgErr))
+			if apierrors.IsForbidden(cfgErr) {
+				log.V(1).Info("k0smotron kubeconfig secret skipped (403)", "cluster", clusterKey, "error", cfgErr)
+			} else {
+				log.Error(cfgErr, "k0smotron kubeconfig unavailable — skipping RV probe",
+					"cluster", clusterKey)
+				unhealthyRep.InfraErr(fmt.Errorf("cluster %s kubeconfig: %w", clusterKey, cfgErr))
+			}
 			for _, pod := range hcpPods {
 				activeProbeKeys[clusterKey+"/"+pod.Name] = true
 			}

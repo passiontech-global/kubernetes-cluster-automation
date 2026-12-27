@@ -92,11 +92,18 @@ func runMutation(ctx context.Context, opts MutationOpts, fn func(context.Context
 		refundMutationGrants(pol, opts, now)
 		return false, nil
 	}
+	if !isNilObject(opts.Obj) && !pol.CheckExternalRevertWar(ctx, opts.CS, opts.Obj, opts.FluxKey, now) {
+		refundMutationGrants(pol, opts, now)
+		return false, nil
+	}
 	if err := fn(ctx); err != nil {
 		if isNonExecutedAPIError(err) {
 			refundMutationGrants(pol, opts, now)
 		}
 		return false, err
+	}
+	if !isNilObject(opts.Obj) {
+		pol.RecordDisruptionObjectMutation(opts.Obj, opts.FluxKey, now)
 	}
 	return true, nil
 }

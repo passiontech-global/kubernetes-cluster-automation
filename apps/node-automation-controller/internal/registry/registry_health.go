@@ -274,4 +274,13 @@ var healthRows = []shared.Module{
 	// Wave 20 standalone checks — appended strictly at end so existing check
 	// execution ordering stays byte-identical.
 	{Name: "kro-rgd-health-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_KRO_RGD_HEALTH_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: gitops.CheckNameKRORGDHealthGuard, New: gitops.NewKRORGDHealthGuardCheck}},
+	// Wave 3 standalone observe-only checks — appended strictly at end so all
+	// 161 existing checks keep byte-identical execution ordering.
+	{Name: "apiserver-http2-hotspot-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_APISERVER_HTTP2_HOTSPOT_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: apiserver.CheckNameAPIServerHTTP2HotspotGuard, New: apiserver.NewAPIServerHTTP2HotspotGuard}},
+	{Name: "lb-local-drain-race-audit", Group: groupHealth, GateEnv: "NODE_AUTOMATION_LB_LOCAL_DRAIN_RACE_AUDIT_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: services.CheckNameLBLocalDrainRaceAudit, New: services.NewLBLocalDrainRaceAudit}},
+	{Name: "config-fanout-stampede-audit", Group: groupHealth, GateEnv: "NODE_AUTOMATION_CONFIG_FANOUT_STAMPEDE_AUDIT_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: sprawl.CheckNameConfigFanoutStampedeAudit, New: sprawl.NewConfigFanoutStampedeAudit}},
+	{Name: "ipv6-dualstack-posture-audit", Group: groupHealth, GateEnv: "NODE_AUTOMATION_IPV6_DUALSTACK_POSTURE_AUDIT_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: routing.CheckNameIPv6DualStackPostureAudit, New: routing.NewIPv6DualStackPostureAudit}},
+	{Name: "flux-notification-audit", Group: groupHealth, GateEnv: "NODE_AUTOMATION_FLUX_NOTIFICATION_AUDIT_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: gitops.CheckNameFluxNotificationAudit, New: gitops.NewFluxNotificationAudit}},
+	{Name: "cilium-hairpin-policy-audit", Group: groupHealth, GateEnv: "NODE_AUTOMATION_CILIUM_HAIRPIN_POLICY_AUDIT_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: cilium.CheckNameCiliumHairpinPolicyAudit, New: cilium.NewCiliumHairpinPolicyAudit}},
+	{Name: "runtimeclass-handler-drift-audit", Group: groupHealth, GateEnv: "NODE_AUTOMATION_RUNTIMECLASS_HANDLER_DRIFT_AUDIT_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: lifecycle.CheckNameRuntimeClassHandlerDriftAudit, New: lifecycle.NewRuntimeClassHandlerDriftAudit}},
 }

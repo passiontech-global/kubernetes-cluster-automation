@@ -491,7 +491,7 @@ func TestOLMCollectSignaturesListErrorIsInfra(t *testing.T) {
 		})
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
 	inner, chk := newOlmHealthCheckForTest(p)
-	if _, err := inner.collectOLMSignatures(t.Context(), time.Now()); err == nil {
+	if _, err := inner.collectOLMSignatures(t.Context(), logf.FromContext(t.Context()), time.Now()); err == nil {
 		t.Fatal("CSV list failure must surface an error")
 	}
 	res := probetest.Drive(t, t.Context(), p, chk)

@@ -14,6 +14,7 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/asn1"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -151,9 +152,12 @@ func (a *certDriftAuditor) auditOCSPAndShortLivedCerts(ctx context.Context) erro
 	expEM := k8sevents.NewEventEmitter(a.cs, log, &a.expiryWarnEventCooldown, certOCSPEventCooldown,
 		certOCSPMaxEventsSweep, a.queue, now)
 
+	var errs []error
 	secretScanFailed := false
 	secretMeta := a.cachedTLSSecretMeta()
-	if secretMeta == nil && a.cs != nil {
+	if a.liveRunSecretForbidden {
+		secretScanFailed = true
+	} else if secretMeta == nil && a.cs != nil {
 		secretMeta = map[secretMetricKey]tlsSecretMeta{}
 		if _, err := a.scanTLSSecrets(
 			ctx,
@@ -171,9 +175,13 @@ func (a *certDriftAuditor) auditOCSPAndShortLivedCerts(ctx context.Context) erro
 		); err != nil {
 			secretScanFailed = true
 			if apierrors.IsForbidden(err) {
+				a.liveRunSecretForbidden = true
+				a.liveRunSecretMeta = map[secretMetricKey]tlsSecretMeta{}
+				a.liveRunSecretSet = true
 				log.V(1).Info("skip: TLS Secret scan forbidden (403) in OCSP/short-lived cert audit — least-privilege RBAC")
 			} else {
 				log.Error(err, "TLS Secret scan failed in OCSP/short-lived cert audit — preserving active gauges")
+				errs = append(errs, fmt.Errorf("ocsp audit tls secrets: %w", err))
 			}
 		}
 	}
@@ -239,7 +247,7 @@ func (a *certDriftAuditor) auditOCSPAndShortLivedCerts(ctx context.Context) erro
 	certListFailed := false
 	if a.dyn != nil {
 		var certs []unstructured.Unstructured
-		err := kube.ListEach(ctx, metav1.ListOptions{Limit: kube.DefaultListPageSize},
+		err := kube.ListEach(ctx, metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
 			kube.DynamicPage(a.dyn.Resource(certificateGVR).Namespace(metav1.NamespaceAll)),
 			func(items []unstructured.Unstructured) error {
 				certs = append(certs, items...)
@@ -300,6 +308,7 @@ func (a *certDriftAuditor) auditOCSPAndShortLivedCerts(ctx context.Context) erro
 		default:
 			certListFailed = true
 			log.Error(err, "cert-manager Certificate list failed in OCSP/renewal audit")
+			errs = append(errs, fmt.Errorf("ocsp audit certificates: %w", err))
 		}
 	}
 	if certListFailed {
@@ -319,7 +328,7 @@ func (a *certDriftAuditor) auditOCSPAndShortLivedCerts(ctx context.Context) erro
 	if a.cs != nil {
 		ingListFailed := false
 		var ings []networkingv1.Ingress
-		ingErr := kube.ListEach(ctx, metav1.ListOptions{Limit: kube.DefaultListPageSize},
+		ingErr := kube.ListEach(ctx, metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
 			func(lctx context.Context, opts metav1.ListOptions) ([]networkingv1.Ingress, string, error) {
 				list, err := a.cs.NetworkingV1().Ingresses(metav1.NamespaceAll).List(lctx, opts)
 				if err != nil {
@@ -369,6 +378,7 @@ func (a *certDriftAuditor) auditOCSPAndShortLivedCerts(ctx context.Context) erro
 		default:
 			ingListFailed = true
 			log.Error(ingErr, "Ingress list failed in OCSP audit")
+			errs = append(errs, fmt.Errorf("ocsp audit ingresses: %w", ingErr))
 		}
 		if ingListFailed {
 			for k, lv := range a.seenOCSPPosture.Last() {
@@ -381,7 +391,7 @@ func (a *certDriftAuditor) auditOCSPAndShortLivedCerts(ctx context.Context) erro
 
 	a.seenOCSPPosture.Prune(certOCSPPostureRiskGauge.DeleteLabelValues)
 	a.seenCertExpiryWarn.Prune(certExpiryWarningGauge.DeleteLabelValues)
-	return nil
+	return errors.Join(errs...)
 }
 
 func certRenewalOverdue(

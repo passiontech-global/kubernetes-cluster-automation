@@ -242,9 +242,11 @@ func (g *ciliumDataplaneGrayFailure) run(ctx context.Context, sc *probefw.SweepC
 		}
 	}
 
-	// Hard Abort / Partition Breaker: >20% of the Ready worker fleet shows
-	// unreachable triangulation -> abort all taint/cordon actions and escalate.
-	if len(affectedNames)*100 > readyCount*ciliumGrayFailureMaxAffectedPct {
+	// Hard Abort / Partition Breaker: >20% of the Ready worker fleet (and at
+	// least 2 nodes so a single failing node on a 3–4 worker cluster does not
+	// false-trigger a multi-node partition abort) shows unreachable
+	// triangulation -> abort all taint/cordon actions and escalate.
+	if len(affectedNames) >= 2 && len(affectedNames)*100 > readyCount*ciliumGrayFailureMaxAffectedPct {
 		slices.Sort(affectedNames)
 		g.failureSince.Clear()
 		g.recoverySince.Clear()

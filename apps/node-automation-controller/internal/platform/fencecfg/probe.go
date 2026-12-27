@@ -27,7 +27,19 @@ var (
 	ErrAuthFailed = errors.New("fencecfg: provider authentication failed")
 	// ErrProviderUnreachable indicates a transient provider network, timeout, or API error.
 	ErrProviderUnreachable = errors.New("fencecfg: provider unreachable")
+	// ErrInvalidCAFile indicates ca-file points outside allowed mounted CA directories.
+	ErrInvalidCAFile = errors.New("fencecfg: invalid ca-file path")
 )
+
+// ClientOptions controls provider client construction security guards.
+type ClientOptions struct {
+	Timeout time.Duration
+	// AllowLoopbackForTest disables BlockLoopbackLinkLocal for httptest servers.
+	// Production callers must leave this false.
+	AllowLoopbackForTest bool
+	// AllowedCADirs overrides DefaultAllowedCADirs when non-empty.
+	AllowedCADirs []string
+}
 
 // ClientFactory constructs a read-only fenceprobe.StatusLister for a provider
 // and resolved parameters.
@@ -60,21 +72,31 @@ func NewClient(provider string, params map[string]string) (fenceprobe.StatusList
 }
 
 // NewClientWithTimeout constructs a strictly read-only fenceprobe.StatusLister
-// for provider with the given per-call timeout.
+// for provider with the given per-call timeout, enforcing SSRF loopback/link-local
+// blocking and allowed CA directory checks.
 func NewClientWithTimeout(provider string, params map[string]string, timeout time.Duration) (fenceprobe.StatusLister, error) {
+	return NewClientWithOptions(provider, params, ClientOptions{Timeout: timeout})
+}
+
+// NewClientWithOptions constructs a strictly read-only fenceprobe.StatusLister
+// for provider using opts.
+func NewClientWithOptions(provider string, params map[string]string, opts ClientOptions) (fenceprobe.StatusLister, error) {
+	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = DefaultCallTimeout
 	}
+	blockLoopback := !opts.AllowLoopbackForTest
 	switch provider {
 	case ProviderContabo:
 		c, err := fenceprobe.NewContaboClient(fenceprobe.ContaboConfig{
-			APIURL:       params["api-url"],
-			AuthURL:      params["auth-url"],
-			ClientID:     params["client-id"],
-			ClientSecret: params["client-secret"],
-			Username:     params["username"],
-			Password:     params["password"],
-			Timeout:      timeout,
+			APIURL:                 params["api-url"],
+			AuthURL:                params["auth-url"],
+			ClientID:               params["client-id"],
+			ClientSecret:           params["client-secret"],
+			Username:               params["username"],
+			Password:               params["password"],
+			Timeout:                timeout,
+			BlockLoopbackLinkLocal: blockLoopback,
 		})
 		if err != nil {
 			return nil, err
@@ -82,22 +104,28 @@ func NewClientWithTimeout(provider string, params map[string]string, timeout tim
 		return c, nil
 	case ProviderDatahub:
 		c, err := fenceprobe.NewDatahubClient(fenceprobe.DatahubConfig{
-			APIURL:  params["api-url"],
-			APIKey:  params["api-key"],
-			Timeout: timeout,
+			APIURL:                 params["api-url"],
+			APIKey:                 params["api-key"],
+			Timeout:                timeout,
+			BlockLoopbackLinkLocal: blockLoopback,
 		})
 		if err != nil {
 			return nil, err
 		}
 		return c, nil
 	case ProviderVirtualizor:
+		caFile, err := ValidateCAFilePath(params["ca-file"], opts.AllowedCADirs...)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidCAFile, err)
+		}
 		c, err := fenceprobe.NewVirtualizorClient(fenceprobe.VirtualizorConfig{
-			APIURL:   params["api-url"],
-			APIKey:   params["api-key"],
-			APIPass:  params["api-pass"],
-			Insecure: params["insecure"],
-			CAFile:   params["ca-file"],
-			Timeout:  timeout,
+			APIURL:                 params["api-url"],
+			APIKey:                 params["api-key"],
+			APIPass:                params["api-pass"],
+			Insecure:               params["insecure"],
+			CAFile:                 caFile,
+			Timeout:                timeout,
+			BlockLoopbackLinkLocal: blockLoopback,
 		})
 		if err != nil {
 			return nil, err

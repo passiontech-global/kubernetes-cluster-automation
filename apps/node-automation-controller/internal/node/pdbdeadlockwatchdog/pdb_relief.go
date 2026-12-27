@@ -82,7 +82,18 @@ func (w *pdbDeadlockWatchdog) relieveCordonedBlockWithPods(ctx context.Context,
 		return
 	}
 	key := pdb.Namespace + "/" + pdb.Name + "/" + pod.Name
-	proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Verdict: w.maintenance, CS: w.cs, Dyn: w.dyn, Heals: &w.heals, Key: key, Cooldown: pdbReliefCooldown, Now: now})
+	proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{
+		Scope:    heal.ScopeClusterWideOnly,
+		Pod:      pod,
+		Action:   "delete-pdb-wedged-pod",
+		Verdict:  w.maintenance,
+		CS:       w.cs,
+		Dyn:      w.dyn,
+		Heals:    &w.heals,
+		Key:      key,
+		Cooldown: pdbReliefCooldown,
+		Now:      now,
+	})
 	switch {
 	case unverifiable:
 		metrics.IncError(w.queue)
@@ -91,8 +102,8 @@ func (w *pdbDeadlockWatchdog) relieveCordonedBlockWithPods(ctx context.Context,
 		return
 	}
 
-	// Live-GET confirmation (H31): verify the pod and its cordoned node
-	// against live apiserver state before deleting from an RV="0" census.
+	// Live-GET confirmation (H31): verify the pod, its cordoned node, and
+	// the blocking PDB against live apiserver state before raw DeletePod.
 	livePod, err := w.cs.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
@@ -137,6 +148,37 @@ func (w *pdbDeadlockWatchdog) relieveCordonedBlockWithPods(ctx context.Context,
 		log.Info("PDB relief: node no longer cordoned live — skipping pod delete",
 			"pdb", pdb.Namespace+"/"+pdb.Name,
 			"node", liveNode.Name)
+		return
+	}
+	livePDB, err := w.cs.PolicyV1().PodDisruptionBudgets(pdb.Namespace).Get(ctx, pdb.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+		return
+	}
+	if err != nil {
+		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+		metrics.IncError(w.queue)
+		log.Error(err, "PDB relief live PDB confirm failed",
+			"pdb", pdb.Namespace+"/"+pdb.Name)
+		return
+	}
+	if livePDB.DeletionTimestamp != nil ||
+		livePDB.Status.ExpectedPods <= 0 ||
+		livePDB.Status.DisruptionsAllowed != 0 ||
+		livePDB.Spec.Selector == nil {
+		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+		log.Info("PDB relief: PDB no longer blocking live — skipping pod delete",
+			"pdb", pdb.Namespace+"/"+pdb.Name,
+			"disruptionsAllowed", livePDB.Status.DisruptionsAllowed,
+			"expectedPods", livePDB.Status.ExpectedPods)
+		return
+	}
+	liveSel, selErr := metav1.LabelSelectorAsSelector(livePDB.Spec.Selector)
+	if selErr != nil || !liveSel.Matches(labels.Set(livePod.Labels)) {
+		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+		log.Info("PDB relief: live PDB selector no longer matches pod — skipping pod delete",
+			"pdb", pdb.Namespace+"/"+pdb.Name,
+			"pod", livePod.Namespace+"/"+livePod.Name)
 		return
 	}
 

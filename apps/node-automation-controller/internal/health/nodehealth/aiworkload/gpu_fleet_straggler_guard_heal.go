@@ -14,6 +14,7 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -111,6 +112,10 @@ func reconcileStragglerTaints(
 			return kube.TaintNode(pctx, d.CS, n.Name, gpuStragglerTaintKey, gpuStragglerTaintValue, corev1.TaintEffectPreferNoSchedule)
 		})
 		if err != nil {
+			if apierrors.IsForbidden(err) {
+				log.Info("SKIP: gpu straggler taint forbidden (403)", "node", nodeName, "error", err)
+				continue
+			}
 			d.IncError(ctx)
 			log.Error(err, "gpu straggler taint failed", "node", nodeName)
 			continue
@@ -166,6 +171,10 @@ func reconcileStragglerTaints(
 			return kube.UntaintNode(pctx, d.CS, n.Name, gpuStragglerTaintKey)
 		})
 		if err != nil {
+			if apierrors.IsForbidden(err) {
+				log.Info("SKIP: gpu straggler untaint forbidden (403)", "node", n.Name, "error", err)
+				continue
+			}
 			d.IncError(ctx)
 			log.Error(err, "gpu straggler untaint failed", "node", n.Name)
 			continue
@@ -334,20 +343,17 @@ func (c *gpuFleetStragglerGuardCheck) evaluateZombieGPUWorkloads(
 		if d.Heals.CooledDown(selfHealKey, gpuStragglerZombieCooldown, now) {
 			continue
 		}
-		if allowed, reason := d.TryAcquireTarget(ctx, CheckNameGPUFleetStragglerGuard, targetKey, now); !allowed {
-			log.Info("DEFER: zombie GPU evict target circuit open",
-				"pod", pod.Namespace+"/"+pod.Name, "target", targetKey, "reason", reason)
-			continue
+		outcome := d.DeletePodHealOutcome(ctx, log, probefw.PodHealOpts{
+			Check:            CheckNameGPUFleetStragglerGuard,
+			TargetKey:        targetKey,
+			Pod:              pod,
+			Cooldown:         gpuStragglerZombieCooldown,
+			Now:              now,
+			UseTargetBreaker: true,
+		})
+		if outcome == probefw.DeleteApplied || outcome == probefw.DeleteDryRun {
+			return
 		}
-		deleted := d.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameGPUFleetStragglerGuard, TargetKey: targetKey, Pod: pod, Cooldown: gpuStragglerZombieCooldown, Now: now})
-		if !deleted {
-			d.RefundTarget(ctx, CheckNameGPUFleetStragglerGuard, targetKey, now)
-			if heal.ResolvePolicy(ctx, d.Policy).IsDryRunContext(ctx) {
-				return
-			}
-			continue
-		}
-		return
 	}
 }
 

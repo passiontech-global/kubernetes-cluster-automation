@@ -34,6 +34,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -328,6 +329,11 @@ func (p *apiserverWriteStormCheck) suspendStormFlux(ctx context.Context,
 			return perr
 		})
 		if err != nil {
+			if apierrors.IsForbidden(err) {
+				log.V(1).Info("write storm flux suspend skipped (403) — stopping suspend loop",
+					"kind", t.gvr.Resource, "object", t.ns+"/"+t.name, "error", err)
+				break
+			}
 			p.IncError(ctx)
 			log.Error(err, "write storm flux suspend failed",
 				"kind", t.gvr.Resource, "object", t.ns+"/"+t.name)
@@ -401,6 +407,11 @@ func (p *apiserverWriteStormCheck) restoreSuspendedFlux(ctx context.Context,
 			return perr
 		})
 		if err != nil {
+			if apierrors.IsForbidden(err) {
+				log.V(1).Info("write storm flux restore skipped (403) — stopping restore loop",
+					"kind", t.gvr.Resource, "object", t.ns+"/"+t.name, "error", err)
+				break
+			}
 			p.IncError(ctx)
 			log.Error(err, "write storm flux restore failed",
 				"kind", t.gvr.Resource, "object", t.ns+"/"+t.name)
@@ -454,6 +465,11 @@ func (p *apiserverWriteStormCheck) stormFluxTargetsChecked(ctx context.Context,
 			continue // this Flux kind not installed — nothing to do
 		}
 		if err != nil {
+			if apierrors.IsForbidden(err) {
+				log.V(1).Info("write storm flux census skipped (403)",
+					"kind", gvr.Resource, "error", err)
+				continue
+			}
 			p.IncError(ctx)
 			log.Info("WARN: write storm flux census failed",
 				"kind", gvr.Resource, "error", err)

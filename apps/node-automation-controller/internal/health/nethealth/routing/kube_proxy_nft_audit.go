@@ -11,12 +11,45 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
+
+const (
+	// Wave 3 P2 #11: kubernetes#131765 LoadBalancer + externalIPs + Local posture
+	// and early (>10s) kubeproxy_sync_proxy_rules_duration_seconds warning.
+	kubeProxyReasonLBExternalIPLocal    = "lb_externalip_local_posture"
+	kubeProxyReasonSyncDurationWarn     = "sync_duration_warn"
+	kubeProxyEventLBExternalIPLocalRisk = "KubeProxyLBExternalIPLocalRisk"
+	kubeProxyEventSyncDurationWarn      = "KubeProxySyncDurationSlow"
+	kubeProxyDurationWarnThresholdSec   = 10.0
+	kubeProxySyncDurationWarnQuery      = `histogram_quantile(0.99, sum by (node, kubernetes_node, pod, exported_pod, namespace, exported_namespace, instance, le) (rate(kubeproxy_sync_proxy_rules_duration_seconds_bucket[5m]))) > 10`
+)
+
+var (
+	kubeProxyLBExternalIPLocalRiskGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_kube_proxy_lb_externalip_local_risk",
+		Help: "1 while a LoadBalancer Service sets non-empty externalIPs with externalTrafficPolicy=Local (kubernetes#131765 nftables/kube-proxy hazard).",
+	}, []string{"namespace", "service"})
+
+	kubeProxySyncDurationWarnGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_kube_proxy_sync_duration_warn",
+		Help: "1 while kubeproxy_sync_proxy_rules_duration_seconds p99 exceeds 10s (observe-only early warning).",
+	}, []string{"node"})
+)
+
+func init() {
+	ctrlmetrics.Registry.MustRegister(
+		kubeProxyLBExternalIPLocalRiskGauge,
+		kubeProxySyncDurationWarnGauge,
+	)
+}
 
 func (c *kubeProxySyncGuardCheck) inspectNFTSegfaults(
 	ctx context.Context,
@@ -152,12 +185,16 @@ func (c *kubeProxySyncGuardCheck) auditNFTComments(
 	ctx context.Context,
 	em *k8sevents.EventEmitter,
 	nftRep *probefw.SweepReport,
+	lbExtRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
 ) {
 	svcs, err := c.AllServices(ctx)
 	if err != nil {
-		summaryRep.InfraErr(fmt.Errorf("list services: %w", err))
+		if !apierrors.IsForbidden(err) {
+			summaryRep.InfraErr(fmt.Errorf("list services: %w", err))
+		}
 		nftRep.CarryLedgerTo(&c.nftEmitted, "service list error", summaryRep, nil)
+		lbExtRep.CarryLedgerTo(&c.lbExtIPEmitted, "service list error", summaryRep, nil)
 		return
 	}
 
@@ -166,6 +203,7 @@ func (c *kubeProxySyncGuardCheck) auditNFTComments(
 		comment string
 	}
 	var risks []riskItem
+	var lbExtRisks []*corev1.Service
 	for i := range svcs {
 		svc := &svcs[i]
 		if svc.DeletionTimestamp != nil || svc.Spec.Type == corev1.ServiceTypeExternalName {
@@ -174,12 +212,21 @@ func (c *kubeProxySyncGuardCheck) auditNFTComments(
 		if comment, exceeded := kubeProxyServiceExceedsNFTComment(svc); exceeded {
 			risks = append(risks, riskItem{svc: svc, comment: comment})
 		}
+		if kubeProxyServiceHasLBExternalIPLocalHazard(svc) {
+			lbExtRisks = append(lbExtRisks, svc)
+		}
 	}
 	slices.SortFunc(risks, func(a, b riskItem) int {
 		if x := cmp.Compare(a.svc.Namespace, b.svc.Namespace); x != 0 {
 			return x
 		}
 		return cmp.Compare(a.svc.Name, b.svc.Name)
+	})
+	slices.SortFunc(lbExtRisks, func(a, b *corev1.Service) int {
+		if x := cmp.Compare(a.Namespace, b.Namespace); x != 0 {
+			return x
+		}
+		return cmp.Compare(a.Name, b.Name)
 	})
 
 	for _, r := range risks {
@@ -206,6 +253,37 @@ func (c *kubeProxySyncGuardCheck) auditNFTComments(
 			})
 		}
 	}
+
+	for _, svc := range lbExtRisks {
+		key := svc.Namespace + "/" + svc.Name
+		lbExtRep.Flag(kubeProxyLBExternalIPLocalRiskGauge, key, []string{svc.Namespace, svc.Name})
+		summaryRep.Find(fmt.Sprintf("%s (%s, externalIPs=%d)", key, kubeProxyReasonLBExternalIPLocal, len(svc.Spec.ExternalIPs)))
+
+		if !em.Capped() {
+			cdKey := "kubeproxy.lbextip." + svc.Namespace + "." + svc.Name
+			note := fmt.Sprintf("Service %s/%s sets type=LoadBalancer, externalIPs=%v, and externalTrafficPolicy=Local (kubernetes#131765 kube-proxy/nftables hazard)",
+				svc.Namespace, svc.Name, svc.Spec.ExternalIPs)
+			em.Emit(ctx, cdKey, k8sevents.WarningEvent{
+				Namespace: svc.Namespace,
+				Regarding: corev1.ObjectReference{
+					APIVersion: "v1",
+					Kind:       "Service",
+					Namespace:  svc.Namespace,
+					Name:       svc.Name,
+					UID:        svc.UID,
+				},
+				Reason: kubeProxyEventLBExternalIPLocalRisk,
+				Note:   note,
+			})
+		}
+	}
+}
+
+func kubeProxyServiceHasLBExternalIPLocalHazard(svc *corev1.Service) bool {
+	return svc != nil &&
+		svc.Spec.Type == corev1.ServiceTypeLoadBalancer &&
+		svc.Spec.ExternalTrafficPolicy == corev1.ServiceExternalTrafficPolicyLocal &&
+		len(svc.Spec.ExternalIPs) > 0
 }
 
 func kubeProxyServiceExceedsNFTComment(svc *corev1.Service) (string, bool) {

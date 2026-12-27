@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
@@ -179,6 +180,13 @@ func (p *fluxKustomizationHealthCheck) run(ctx context.Context, sc *probefw.Swee
 		// CRD absent — Flux Kustomizations not installed, though GitRepository
 		// or Flux Operator CRDs might still exist independently.
 		kustRes := sc.Finish()
+		appendWhy(&kustRes, p.reconcileFluxGitRepoIndexLock(ctx, log, now))
+		appendWhy(&kustRes, p.auditFluxOperatorResources(ctx, sc))
+		return kustRes
+	case apierrors.IsForbidden(err):
+		log.V(1).Info("kustomization list skipped (403)", "error", err)
+		rbacRep.CarryLedger(&p.kustRBACEmitted, "kustomization list forbidden (403)")
+		kustRes := sc.CarryFinish("kustomization list forbidden (403)")
 		appendWhy(&kustRes, p.reconcileFluxGitRepoIndexLock(ctx, log, now))
 		appendWhy(&kustRes, p.auditFluxOperatorResources(ctx, sc))
 		return kustRes

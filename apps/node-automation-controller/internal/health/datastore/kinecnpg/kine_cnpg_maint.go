@@ -15,6 +15,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -270,6 +271,7 @@ type KineCNPGMaintCheck struct {
 	deadEmitted        state.GaugeLedger[string]
 	locksEmitted       state.GaugeLedger[string]
 	invalidIdxEmit     state.GaugeLedger[string]
+	maintHeals         state.CooldownSet
 	lastReindexAt      map[string]time.Time
 	lastUrgentReidx    map[string]time.Time
 	historyCleanCursor map[string]int64
@@ -368,7 +370,7 @@ func (c *KineCNPGMaintCheck) run(ctx context.Context, sc *probefw.SweepContext) 
 
 	log := sc.Log
 	now := sc.Now
-	c.Heals.PruneExpired(now, reindexWindowCooldown)
+	c.maintHeals.PruneExpired(now, reindexWindowCooldown)
 	opener := c.opener
 	if opener == nil {
 		opener = openPGXSession
@@ -378,6 +380,11 @@ func (c *KineCNPGMaintCheck) run(ctx context.Context, sc *probefw.SweepContext) 
 		key := tgt.clusterKey()
 		connCfg, err := c.buildConnConfig(ctx, tgt)
 		if err != nil {
+			if apierrors.IsForbidden(err) {
+				log.Info("SKIP: kine-cnpg-maint secret access forbidden (403)", "cluster", key, "error", err)
+				c.carryClusterGauges(key, &horizonRep, &bytesRep, &deadRep, &locksRep, &invalidRep)
+				continue
+			}
 			summaryRep.InfraErr(fmt.Errorf("cluster %s config: %w", key, err))
 			c.carryClusterGauges(key, &horizonRep, &bytesRep, &deadRep, &locksRep, &invalidRep)
 			continue
@@ -391,11 +398,15 @@ func (c *KineCNPGMaintCheck) run(ctx context.Context, sc *probefw.SweepContext) 
 			continue
 		}
 
-		c.runClusterMaint(ctx, log, sess, tgt, now,
-			&horizonRep, &bytesRep, &deadRep, &locksRep, &invalidRep, &summaryRep)
-		if cerr := sess.Close(ctx); cerr != nil {
-			log.V(1).Info("kine-cnpg-maint session close warning", "cluster", key, "error", cerr)
-		}
+		func() {
+			defer func() {
+				if cerr := sess.Close(ctx); cerr != nil {
+					log.V(1).Info("kine-cnpg-maint session close warning", "cluster", key, "error", cerr)
+				}
+			}()
+			c.runClusterMaint(ctx, log, sess, tgt, now,
+				&horizonRep, &bytesRep, &deadRep, &locksRep, &invalidRep, &summaryRep)
+		}()
 	}
 
 	closeAll()
@@ -472,8 +483,15 @@ func (c *KineCNPGMaintCheck) runClusterMaint(
 
 	// Emergency paced chunked compaction when horizon/rows exceeds thresholds.
 	compacted := false
+	sessionPoisoned := false
 	if horizon > c.retainedMax || st.rows > c.rowsMax {
-		compacted = c.runCompaction(ctx, log, sess, tgt, st, horizon, summaryRep)
+		compacted, sessionPoisoned = c.runCompaction(ctx, log, sess, tgt, st, horizon, summaryRep)
+	}
+	if sessionPoisoned {
+		// Drop the poisoned pgx session (timeout, cancellation, or transport
+		// error during compaction/VACUUM) instead of reusing it for REINDEX.
+		log.Info("skip kine-cnpg reindex on poisoned session after compaction error", "cluster", key)
+		return
 	}
 
 	// Scheduled REINDEX TABLE CONCURRENTLY during per-cluster maintenance window,
@@ -519,19 +537,20 @@ func isUrgentIndexBloat(heap, idx int64) bool {
 	return idx > urgentBloatIndexRatio*heap
 }
 
-// allowSQLMaint enforces dry-run mode, per-target cooldown (Heals), and the
-// maintenance/heal budget gate before opening any SQL advisory lock or executing
-// DDL/DML writes on CNPG.
+// allowSQLMaint enforces dry-run mode (including -mode=auditor forced dry-run),
+// per-target cooldown (private maintHeals), and the maintenance/heal budget gate
+// before opening any SQL advisory lock or executing DDL/DML writes on CNPG.
 func (c *KineCNPGMaintCheck) allowSQLMaint(ctx context.Context, log logr.Logger, action, gateSuffix string, cooldown time.Duration, now time.Time) bool {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameKineCNPGMaint)
 	if c.Policy != nil {
 		ctx = heal.WithPolicy(ctx, c.Policy)
 	}
-	if _, dry := heal.DryRunReason(ctx, nil); dry {
-		_ = heal.ResolvePolicy(ctx, c.Policy).CheckDryRunAt(ctx, c.CS, nil, action, now)
+	if _, active := heal.DryRunReason(ctx, nil); active {
+		heal.ResolvePolicy(ctx, c.Policy).CheckDryRunAt(ctx, c.CS, nil, action, now)
 		return false
 	}
 	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{
-		Heals:    &c.Heals,
+		Heals:    &c.maintHeals,
 		Key:      probefw.SelfHealKey(CheckNameKineCNPGMaint, gateSuffix),
 		Cooldown: cooldown,
 		Now:      now,
@@ -551,13 +570,13 @@ func (c *KineCNPGMaintCheck) runCompaction(
 	initial kineStats,
 	initialHorizon int64,
 	summaryRep *probefw.SweepReport,
-) bool {
+) (compacted bool, sessionPoisoned bool) {
 	key := tgt.clusterKey()
 	gateNow := c.Now()
 	gateSuffix := key + "/compact"
 	healKey := probefw.SelfHealKey(CheckNameKineCNPGMaint, gateSuffix)
 	if !c.allowSQLMaint(ctx, log, "compact-kine-cnpg:"+key, gateSuffix, kineCompactionCooldown, gateNow) {
-		return false
+		return false, false
 	}
 	lockCtx, lockCancel := context.WithTimeout(ctx, maintQueryTimeout)
 	defer lockCancel()
@@ -567,13 +586,13 @@ func (c *KineCNPGMaintCheck) runCompaction(
 		c.RefundGrant(ctx, gateNow)
 		kineCNPGCompactionRunsTotal.WithLabelValues(key, "error").Inc()
 		summaryRep.InfraErr(fmt.Errorf("cluster %s advisory lock: %w", key, err))
-		return false
+		return false, true
 	}
 	if !acquired {
 		c.RefundGrant(ctx, gateNow)
 		log.Info("skip kine-cnpg emergency compaction: advisory lock busy", "cluster", key)
 		kineCNPGCompactionRunsTotal.WithLabelValues(key, "skipped_lock_busy").Inc()
-		return false
+		return false, false
 	}
 	defer func() {
 		uCtx, uCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -589,17 +608,17 @@ func (c *KineCNPGMaintCheck) runCompaction(
 		c.RefundGrant(ctx, gateNow)
 		kineCNPGCompactionRunsTotal.WithLabelValues(key, "error").Inc()
 		summaryRep.InfraErr(fmt.Errorf("cluster %s re-read stats under lock: %w", key, err))
-		return false
+		return false, true
 	}
 	horizon := cur.head - cur.compactRev
 	if cur.head <= c.watchTail {
 		c.RefundGrant(ctx, gateNow)
 		log.Info("skip kine-cnpg compaction: head inside watch tail", "cluster", key, "head", cur.head, "tail", c.watchTail)
-		return false
+		return false, false
 	}
 	if horizon <= c.retainedMax && cur.rows <= c.rowsMax {
 		c.RefundGrant(ctx, gateNow)
-		return false
+		return false, false
 	}
 
 	target := cur.head - c.watchTail
@@ -624,14 +643,14 @@ func (c *KineCNPGMaintCheck) runCompaction(
 					c.RefundGrant(ctx, gateNow)
 					log.Info("skip kine-cnpg below-horizon history sweep: inside history-clean cooldown",
 						"cluster", key, "compactRev", cur.compactRev)
-					return false
+					return false, false
 				}
 				curLo = cur.minID
 				firstChunkInclusive = true
 			}
 		} else {
 			c.RefundGrant(ctx, gateNow)
-			return false
+			return false, false
 		}
 	}
 
@@ -648,7 +667,7 @@ func (c *KineCNPGMaintCheck) runCompaction(
 		if cerr != nil {
 			kineCNPGCompactionRunsTotal.WithLabelValues(key, "error").Inc()
 			summaryRep.InfraErr(fmt.Errorf("cluster %s compact chunk (%d..%d): %w", key, curLo, next, cerr))
-			return true
+			return true, true
 		}
 		totalDeleted += deleted
 		curLo = next
@@ -662,7 +681,7 @@ func (c *KineCNPGMaintCheck) runCompaction(
 			if serr := sleepFn(lockCtx, c.chunkPause); serr != nil {
 				kineCNPGCompactionRunsTotal.WithLabelValues(key, "error").Inc()
 				summaryRep.InfraErr(serr)
-				return true
+				return true, true
 			}
 		}
 	}
@@ -677,26 +696,26 @@ func (c *KineCNPGMaintCheck) runCompaction(
 			at:         c.Now(),
 		}
 	}
-	c.Heals.Stamp(healKey, gateNow)
+	c.maintHeals.Stamp(healKey, gateNow)
 	if totalDeleted == 0 {
 		kineCNPGCompactionRunsTotal.WithLabelValues(key, "ok").Inc()
 		log.Info("kine-cnpg compaction sweep completed with 0 rows deleted",
 			"cluster", key, "compactRev", cur.compactRev, "rowsBefore", cur.rows,
 			"cursor", curLo, "advanceMarker", advanceMarker)
-		return true
+		return true, false
 	}
 
 	if verr := sess.VacuumAnalyze(lockCtx, tgt.table); verr != nil {
 		kineCNPGCompactionRunsTotal.WithLabelValues(key, "error").Inc()
 		summaryRep.InfraErr(fmt.Errorf("cluster %s VACUUM (ANALYZE): %w", key, verr))
-		return true
+		return true, true
 	}
 	kineCNPGCompactionRunsTotal.WithLabelValues(key, "ok").Inc()
 	log.Info("kine-cnpg emergency compaction completed",
 		"cluster", key, "initialHorizon", initialHorizon, "deleted", totalDeleted,
 		"rowsBefore", cur.rows, "cursor", curLo, "advanceMarker", advanceMarker)
 	_ = initial
-	return true
+	return true, false
 }
 
 func nextChunkHi(curLo, target, chunkRevs int64) int64 {
@@ -785,7 +804,7 @@ func (c *KineCNPGMaintCheck) runReindex(
 		summaryRep.InfraErr(fmt.Errorf("cluster %s REINDEX TABLE CONCURRENTLY: %w", key, rerr))
 		return false
 	}
-	c.Heals.Stamp(healKey, gateNow)
+	c.maintHeals.Stamp(healKey, gateNow)
 	kineCNPGReindexRunsTotal.WithLabelValues(key, "ok").Inc()
 	log.Info("kine-cnpg REINDEX TABLE CONCURRENTLY completed", "cluster", key, "urgent", urgent)
 	return true

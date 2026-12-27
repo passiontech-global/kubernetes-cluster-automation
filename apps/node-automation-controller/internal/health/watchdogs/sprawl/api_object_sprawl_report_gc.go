@@ -70,6 +70,9 @@ type apiObjectSprawlReportGCCheck struct {
 	// historyGCEnabled is NODE_AUTOMATION_SPRAWL_HISTORY_GC_ENABLED
 	// resolved once at construction (default true).
 	historyGCEnabled bool
+	// saTokenGCDisabled is the inverse of WORKLOAD_HISTORY_SA_TOKEN_GC_ENABLED
+	// resolved once at construction (default enabled => false, zero-value safe).
+	saTokenGCDisabled bool
 	// orphanScrapeGCEnabled is ORPHAN_SCRAPE_CRD_GC_ENABLED resolved
 	// once at construction (default false — detect-only).
 	orphanScrapeGCEnabled bool
@@ -104,6 +107,7 @@ func NewAPIObjectSprawlReportGCCheck(d *probefw.Deps) probefw.Check {
 			StaggerKey: CheckNameAPIObjectSprawlReportGC + "-history",
 		},
 		historyGCEnabled:        envx.Gate("NODE_AUTOMATION_SPRAWL_HISTORY_GC_ENABLED", true),
+		saTokenGCDisabled:       !envx.Gate("WORKLOAD_HISTORY_SA_TOKEN_GC_ENABLED", true),
 		orphanScrapeGCEnabled:   envx.Gate("ORPHAN_SCRAPE_CRD_GC_ENABLED", false),
 		crdCountThreshold:       envx.GetenvIntMin(EnvKineCRDCountThreshold, kineCRDCountDefault, 1),
 		crdTotalBytesThreshold:  int64(envx.GetenvIntMin(EnvKineCRDTotalBytesThreshold, kineCRDTotalBytesDefault, 1)),
@@ -251,6 +255,19 @@ func (p *apiObjectSprawlReportGCCheck) run(ctx context.Context, sc *probefw.Swee
 		switch {
 		case kube.IsCRDAbsent(err):
 			continue // report CRD absent on this cluster — no census, no GC
+		case apierrors.IsForbidden(err):
+			log.V(1).Info("skip: sprawl report list forbidden (403)", "resource", rk.resource, "error", err)
+			for k, lv := range sc.Last() {
+				if len(lv) > 0 && lv[0] == rk.resource {
+					objects.Carry(k, lv)
+				}
+			}
+			for k, lv := range p.emittedOrphans.Last() {
+				if len(lv) > 0 && lv[0] == rk.kind {
+					orphans.Carry(k, lv)
+				}
+			}
+			continue
 		case err != nil:
 			// A failed read makes the sweep partial — bail before any
 			// ledger Prune so live series are not dropped on a flap.
@@ -306,6 +323,14 @@ func (p *apiObjectSprawlReportGCCheck) run(ctx context.Context, sc *probefw.Swee
 			switch {
 			case kube.IsCRDAbsent(err):
 				continue // CRD absent on this cluster — skip silently
+			case apierrors.IsForbidden(err):
+				log.V(1).Info("skip: sprawl CI list forbidden (403)", "resource", rk.resource, "error", err)
+				for k, lv := range sc.Last() {
+					if len(lv) > 0 && lv[0] == rk.resource {
+						objects.Carry(k, lv)
+					}
+				}
+				continue
 			case err != nil:
 				return probefw.Result{Infra: fmt.Errorf("list %s: %w", rk.resource, err)}
 			}
@@ -327,6 +352,19 @@ func (p *apiObjectSprawlReportGCCheck) run(ctx context.Context, sc *probefw.Swee
 		switch {
 		case kube.IsCRDAbsent(err):
 			continue // CRD absent on this cluster — skip silently
+		case apierrors.IsForbidden(err):
+			log.V(1).Info("skip: sprawl CI list forbidden (403)", "resource", rk.resource, "error", err)
+			for k, lv := range sc.Last() {
+				if len(lv) > 0 && lv[0] == rk.resource {
+					objects.Carry(k, lv)
+				}
+			}
+			for k, lv := range p.emittedOrphans.Last() {
+				if len(lv) > 0 && lv[0] == rk.kind {
+					orphans.Carry(k, lv)
+				}
+			}
+			continue
 		case err != nil:
 			return probefw.Result{Infra: fmt.Errorf("list %s: %w", rk.resource, err)}
 		}
@@ -354,6 +392,12 @@ func (p *apiObjectSprawlReportGCCheck) run(ctx context.Context, sc *probefw.Swee
 				var roErr error
 				referencedARs, referencedExps, roErr = p.argoRolloutReferencedChildren(ctx)
 				if roErr != nil {
+					if apierrors.IsForbidden(roErr) {
+						// Fail closed: without Rollout list RBAC we cannot verify
+						// referenced AnalysisRuns/Experiments, so skip GC cleanly.
+						log.V(1).Info("skip: argo rollout reference check forbidden (403)", "error", roErr)
+						continue
+					}
 					return probefw.Result{Infra: roErr}
 				}
 				argoRolloutsLoaded = true

@@ -13,6 +13,7 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -91,6 +92,10 @@ func (p *meshControlPlaneCheck) run(ctx context.Context, sc *probefw.SweepContex
 	// (a) CiliumIPAMExhausted latch.
 	nodes, err := p.AllNodes(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("mesh-controlplane-watchdog node list skipped (403)", "error", err)
+			return sc.Finish()
+		}
 		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
 	}
 	var ipamNodes []string
@@ -145,6 +150,9 @@ func (p *meshControlPlaneCheck) run(ctx context.Context, sc *probefw.SweepContex
 				break
 			}
 		}
+	} else if apierrors.IsForbidden(err) {
+		log.V(1).Info("list linkerd pods skipped (403) — wedge scan skipped",
+			"ns", kube.LinkerdNS, "error", err)
 	} else {
 		// The pod list is the mesh-net-guards scan's only input — a
 		// failure must surface as Infra, not a false PASS: without
@@ -211,6 +219,10 @@ func (p *meshControlPlaneCheck) healComponentPod(ctx context.Context, log logr.L
 	component, ns, prefix string, cooldown time.Duration, now time.Time) {
 	pods, err := p.PodsIn(ctx, ns)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("list pods skipped (403) — heal deferred", "ns", ns, "error", err)
+			return
+		}
 		p.IncError(ctx)
 		log.Info("WARN: list pods failed — heal deferred", "ns", ns, "error", err)
 		return
@@ -265,6 +277,11 @@ func (p *meshControlPlaneCheck) ciliumOperatorLeaderPod(ctx context.Context,
 	}
 	lease, err := p.Lease(ctx, ciliumOperatorNS, ciliumOperatorLease)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("get cilium-operator leader lease skipped (403) — first Running pod fallback",
+				"lease", ciliumOperatorNS+"/"+ciliumOperatorLease, "error", err)
+			return fallback
+		}
 		p.IncError(ctx)
 		log.Info("WARN: get cilium-operator leader lease failed — first Running pod fallback",
 			"lease", ciliumOperatorNS+"/"+ciliumOperatorLease, "error", err)

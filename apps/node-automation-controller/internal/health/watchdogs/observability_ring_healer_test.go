@@ -107,10 +107,14 @@ func TestObservabilityRingHealer(t *testing.T) {
 		promq.InvalidateAutoDetectCache()
 		t.Cleanup(promq.InvalidateAutoDetectCache)
 
+		ctrlTrue := true
 		vmAgentPod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace: "victoria-metrics", Name: "vmagent-0", UID: types.UID("vmagent-uid-0"),
 				Labels: map[string]string{"app.kubernetes.io/name": "vmagent"},
+				OwnerReferences: []metav1.OwnerReference{
+					{APIVersion: "apps/v1", Kind: "StatefulSet", Name: "vmagent", UID: types.UID("sts-vmagent"), Controller: &ctrlTrue},
+				},
 			},
 			Status: corev1.PodStatus{Phase: corev1.PodRunning},
 		}

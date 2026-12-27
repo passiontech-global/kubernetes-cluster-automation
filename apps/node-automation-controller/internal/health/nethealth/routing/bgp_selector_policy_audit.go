@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -121,10 +120,21 @@ func (st *bgpSelectorPostureState) scanPoliciesHeavy(
 	if depErr != nil {
 		return nil, fmt.Errorf("list deployments: %w", depErr)
 	}
-	zeroDeploysByNS := map[string][]appsv1.Deployment{}
+	zeroTemplateLabelsByNS := map[string][]map[string]string{}
 	for i := range deps {
 		if deps[i].DeletionTimestamp == nil && deps[i].Spec.Replicas != nil && *deps[i].Spec.Replicas == 0 {
-			zeroDeploysByNS[deps[i].Namespace] = append(zeroDeploysByNS[deps[i].Namespace], deps[i])
+			zeroTemplateLabelsByNS[deps[i].Namespace] = append(zeroTemplateLabelsByNS[deps[i].Namespace], deps[i].Spec.Template.Labels)
+		}
+	}
+	if stss, stsErr := sc.Deps.AllStatefulSets(ctx); stsErr != nil {
+		if !apierrors.IsForbidden(stsErr) && !kube.IsCRDAbsent(stsErr) {
+			return nil, fmt.Errorf("list statefulsets: %w", stsErr)
+		}
+	} else {
+		for i := range stss {
+			if stss[i].DeletionTimestamp == nil && stss[i].Spec.Replicas != nil && *stss[i].Spec.Replicas == 0 {
+				zeroTemplateLabelsByNS[stss[i].Namespace] = append(zeroTemplateLabelsByNS[stss[i].Namespace], stss[i].Spec.Template.Labels)
+			}
 		}
 	}
 
@@ -151,7 +161,7 @@ func (st *bgpSelectorPostureState) scanPoliciesHeavy(
 			continue
 		}
 		if !anyPodMatches(runningPodsByNS[np.Namespace], sel) &&
-			!anyZeroDeployMatches(zeroDeploysByNS[np.Namespace], sel) {
+			!anyZeroWorkloadMatches(zeroTemplateLabelsByNS[np.Namespace], sel) {
 			fsKey := "netpol/NetworkPolicy/" + np.Namespace + "/" + np.Name
 			liveFirstSeen[fsKey] = true
 			if probefw.Persisted(&st.netpolSeen, fsKey, now, bgpNetpolZeroMinAge, sc.Log) {
@@ -191,7 +201,7 @@ func (st *bgpSelectorPostureState) scanPoliciesHeavy(
 			continue
 		}
 		if !anyPodMatchesCiliumSpecs(specs, ns, runningPodsByNS[ns]) &&
-			!anyZeroDeployMatchesCiliumSpecs(specs, ns, zeroDeploysByNS[ns]) {
+			!anyZeroWorkloadMatchesCiliumSpecs(specs, ns, zeroTemplateLabelsByNS[ns]) {
 			fsKey := "netpol/CiliumNetworkPolicy/" + ns + "/" + name
 			liveFirstSeen[fsKey] = true
 			if probefw.Persisted(&st.netpolSeen, fsKey, now, bgpNetpolZeroMinAge, sc.Log) {
@@ -232,9 +242,9 @@ func anyPodMatches(pods []*corev1.Pod, sel labels.Selector) bool {
 	return false
 }
 
-func anyZeroDeployMatches(deps []appsv1.Deployment, sel labels.Selector) bool {
-	for i := range deps {
-		if sel.Matches(labels.Set(deps[i].Spec.Template.Labels)) {
+func anyZeroWorkloadMatches(templates []map[string]string, sel labels.Selector) bool {
+	for _, lbls := range templates {
+		if sel.Matches(labels.Set(lbls)) {
 			return true
 		}
 	}
@@ -289,9 +299,9 @@ func anyPodMatchesCiliumSpecs(specs []map[string]any, ns string, pods []*corev1.
 	return false
 }
 
-func anyZeroDeployMatchesCiliumSpecs(specs []map[string]any, ns string, deps []appsv1.Deployment) bool {
-	for i := range deps {
-		lbls := labels.Set(deps[i].Spec.Template.Labels)
+func anyZeroWorkloadMatchesCiliumSpecs(specs []map[string]any, ns string, templates []map[string]string) bool {
+	for _, rawLbls := range templates {
+		lbls := labels.Set(rawLbls)
 		for _, sp := range specs {
 			if kube.CiliumSpecMatchesPod(sp, ns, lbls, false) {
 				return true

@@ -128,6 +128,13 @@ func FindEffectiveReinvocationOverlaps(
 	return out
 }
 
+// IfNeededEntriesOverlap reports whether two IfNeeded admission entries (e.g.
+// MutatingWebhookConfiguration hooks or MutatingAdmissionPolicies) overlap on
+// namespaceSelector, objectSelector, CEL matchConditions, and resource rules.
+func IfNeededEntriesOverlap(a, b IfNeededWebhookEntry) (string, bool) {
+	return ifNeededEntriesOverlap(a, b)
+}
+
 func ifNeededEntriesOverlap(a, b IfNeededWebhookEntry) (string, bool) {
 	if !labelSelectorsOverlap(a.NSSel, b.NSSel) {
 		return "", false

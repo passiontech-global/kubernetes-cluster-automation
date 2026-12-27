@@ -665,18 +665,18 @@ func TestHCPGuardianV1Beta2AvailableAndKubeconfigAndPKIInfraAndLogPairing(t *tes
 			t.Fatalf("expected pki_cert_expiring on sweep 1, got %+v", res1)
 		}
 
-		// Inject Forbidden on Secrets GET.
+		// Inject transient InternalError on Secrets GET (non-NotFound, non-Forbidden).
 		cs.PrependReactor("get", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
 			ga := action.(ktesting.GetAction)
 			if ga.GetName() == "pkifail-ca" {
-				return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, ga.GetName(), errors.New("forbidden"))
+				return true, nil, apierrors.NewInternalError(errors.New("apiserver unavailable"))
 			}
 			return false, nil, nil
 		})
 		probetest.FreezeNow(d, base.Add(5*time.Minute))
 		res2 := probetest.Drive(t, t.Context(), d, chk)
-		if res2.Pass || res2.Infra == nil || !strings.Contains(res2.Infra.Error(), "forbidden") {
-			t.Fatalf("expected PKI Secret Forbidden InfraErr, got %+v", res2)
+		if res2.Pass || res2.Infra == nil || !strings.Contains(res2.Infra.Error(), "apiserver unavailable") {
+			t.Fatalf("expected PKI Secret InternalError InfraErr, got %+v", res2)
 		}
 		if got := ptestutil.ToFloat64(hcpPKICertExpirySecondsGauge.WithLabelValues(clusterKey, secLabel)); got <= 0 {
 			t.Fatalf("prior PKI expiry gauge was cleared instead of carried: %v", got)

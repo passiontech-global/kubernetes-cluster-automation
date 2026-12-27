@@ -263,3 +263,17 @@ func TestDeadNodeSweeperFenceBreaker24hCapAndDryRun(t *testing.T) {
 		}
 	})
 }
+
+func TestFenceBreakerClockSkewDoesNotBypassCaps(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	// Backward clock skew: previous fence timestamp appears 30s in the future (age < 0).
+	tripped, _, count60m, count24h := fenceBreakerTripped([]time.Time{now.Add(30 * time.Second)}, now)
+	if !tripped || count60m != 1 || count24h != 1 {
+		t.Fatalf("future-skewed fence entry bypassed 60m cap: tripped=%v count60m=%d count24h=%d", tripped, count60m, count24h)
+	}
+	// Two entries (one old 2h ago, one future-skewed 10s ahead) must count toward 24h cap too.
+	tripped, _, count60m, count24h = fenceBreakerTripped([]time.Time{now.Add(-2 * time.Hour), now.Add(10 * time.Second)}, now)
+	if !tripped || count60m != 1 || count24h != 2 {
+		t.Fatalf("future-skewed entry miscounted: tripped=%v count60m=%d count24h=%d", tripped, count60m, count24h)
+	}
+}

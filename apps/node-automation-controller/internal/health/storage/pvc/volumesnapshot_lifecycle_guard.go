@@ -448,6 +448,10 @@ func (c *volumeSnapshotLifecycleGuardCheck) maybeBounceSnapshotController(
 ) {
 	pods, err := c.AllPods(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.Info("SKIP: volumesnapshot controller pod list forbidden (403)", "error", err)
+			return
+		}
 		c.IncError(ctx)
 		log.Error(err, "volumesnapshot controller pod list failed")
 		return
@@ -651,9 +655,16 @@ func (c *volumeSnapshotLifecycleGuardCheck) gcFailedVolumeSnapshots(
 			log.Info("DELETE: failed VolumeSnapshot (>24h, readyToUse=false) garbage-collected",
 				"volumesnapshot", vs.GetNamespace()+"/"+vs.GetName())
 		},
-		OnError: reap.DeleteErrorHandler("volumesnapshot",
-			func(vs *unstructured.Unstructured) string { return vs.GetNamespace() + "/" + vs.GetName() },
-			func() { c.IncError(ctx) }),
+		OnError: func(log logr.Logger, vs *unstructured.Unstructured, err error) {
+			if apierrors.IsForbidden(err) {
+				log.Info("SKIP: failed VolumeSnapshot GC forbidden (403)",
+					"volumesnapshot", vs.GetNamespace()+"/"+vs.GetName(), "error", err)
+				return
+			}
+			reap.DeleteErrorHandler("volumesnapshot",
+				func(vs *unstructured.Unstructured) string { return vs.GetNamespace() + "/" + vs.GetName() },
+				func() { c.IncError(ctx) })(log, vs, err)
+		},
 	})
 	if capped {
 		log.Info("failed-snapshot GC capped — remaining targets drain next sweep",

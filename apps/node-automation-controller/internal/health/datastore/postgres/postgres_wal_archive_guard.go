@@ -396,6 +396,15 @@ func (p *postgresWALArchiveGuardCheck) run(ctx context.Context, sc *probefw.Swee
 	for k, f := range s.findings {
 		sc.Emit(k, []string{f.ns, f.cluster, f.reason}, k)
 	}
+	if s.podsForbidden {
+		for k, lv := range sc.Last() {
+			if _, fresh := s.findings[k]; fresh {
+				continue
+			}
+			sc.Report.Carry(k, lv)
+			sc.Report.Find(k + " (carried — pod list forbidden)")
+		}
+	}
 	nextPromEmitted := maps.Clone(s.promKeys)
 	if s.promSlotDegraded || s.promVolumeDegraded {
 		// A degraded Prometheus family cannot prove its signals

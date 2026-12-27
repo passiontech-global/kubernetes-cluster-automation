@@ -13,6 +13,7 @@ import (
 	"context"
 	"crypto/sha256"
 	json "encoding/json/v2"
+	"errors"
 	"regexp"
 	"strings"
 	"time"
@@ -27,7 +28,6 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 // ---------------------------------------------------------------------------
@@ -243,8 +243,12 @@ func (a *certDriftAuditor) auditReplicatedSecrets(ctx context.Context,
 				}
 			case apierrors.IsNotFound(res.err):
 				continue // source gone — the replica's problem, not drift
+			case apierrors.IsForbidden(res.err):
+				log.V(1).Info("skip: replicated source get forbidden (403) — least-privilege RBAC",
+					"secret", d.namespace+"/"+d.name, "source", d.source)
+				continue
 			default:
-				if !cached {
+				if !cached && ctx.Err() == nil && !errors.Is(res.err, context.Canceled) {
 					metrics.IncError(cmp.Or(a.queue, "cert-drift-auditor"))
 				}
 				log.Error(res.err, "replicated source get failed — verdict carried forward",
@@ -286,7 +290,7 @@ func (a *certDriftAuditor) auditReplicatedSecrets(ctx context.Context,
 		log.Info("replicated tls secret drifted from source across scans",
 			"secret", d.namespace+"/"+d.name, "source", d.source,
 			"consecutiveScans", streak)
-		if !envx.Gate("CERT_DRIFT_REPLICATOR_RESYNC_ENABLED", true) {
+		if a.disableReplicatedResync {
 			continue
 		}
 		// Escalate to direct data fallback sync if kubernetes-replicator did
@@ -401,6 +405,41 @@ func (a *certDriftAuditor) directSyncReplicatedSecret(ctx context.Context,
 			"ago", now.Sub(last).Truncate(time.Minute))
 		return
 	}
+	// Live re-GET destination Secret right before patching tls.crt/tls.key/ca.crt
+	// so a concurrent type change, annotation removal, or convergence is never
+	// overwritten on stale list/cache state, and pin metadata.resourceVersion.
+	liveDest, err := a.cs.CoreV1().Secrets(d.namespace).Get(ctx, d.name, metav1.GetOptions{})
+	if err != nil {
+		switch {
+		case apierrors.IsNotFound(err):
+			log.Info("skip direct-sync-replicated-secret: destination secret vanished before patch",
+				"secret", d.namespace+"/"+d.name, "source", d.source)
+		case apierrors.IsForbidden(err):
+			log.V(1).Info("skip direct-sync-replicated-secret: destination secret get forbidden (403) — least-privilege RBAC",
+				"secret", d.namespace+"/"+d.name, "source", d.source)
+		default:
+			if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+				metrics.IncError(a.queue)
+			}
+			log.Error(err, "direct-sync-replicated-secret live destination get failed",
+				"secret", d.namespace+"/"+d.name, "source", d.source)
+		}
+		return
+	}
+	if liveDest.DeletionTimestamp != nil || liveDest.Type != corev1.SecretTypeTLS ||
+		strings.TrimSpace(liveDest.Annotations[replicatedFromAnno]) != d.source {
+		log.Info("skip direct-sync-replicated-secret: live destination no longer matches replicated TLS contract",
+			"secret", d.namespace+"/"+d.name, "source", d.source, "type", liveDest.Type,
+			"replicatedFrom", liveDest.Annotations[replicatedFromAnno])
+		return
+	}
+	if bytes.Equal(liveDest.Data["tls.crt"], srcSecret.Data["tls.crt"]) {
+		log.Info("skip direct-sync-replicated-secret: live destination already converged",
+			"secret", d.namespace+"/"+d.name, "source", d.source)
+		return
+	}
+	d.obj = liveDest
+
 	patchData := map[string][]byte{}
 	for _, key := range []string{"tls.crt", "tls.key", "ca.crt"} {
 		if v := srcSecret.Data[key]; len(v) > 0 {
@@ -410,7 +449,11 @@ func (a *certDriftAuditor) directSyncReplicatedSecret(ctx context.Context,
 	if len(patchData) == 0 {
 		return
 	}
-	payload, err := json.Marshal(map[string]any{"data": patchData})
+	patchBody := map[string]any{"data": patchData}
+	if liveDest.ResourceVersion != "" {
+		patchBody["metadata"] = map[string]any{"resourceVersion": liveDest.ResourceVersion}
+	}
+	payload, err := json.Marshal(patchBody)
 	if err != nil {
 		return
 	}
@@ -493,7 +536,19 @@ func (a *certDriftAuditor) patchReplicatedSecret(ctx context.Context,
 				"secret", targetKey, "source", d.source)
 			return false
 		}
-		metrics.IncError(a.queue)
+		if apierrors.IsConflict(err) {
+			log.Info("skip "+action+": replicated secret changed concurrently (409) — retry next sweep",
+				"secret", targetKey, "source", d.source)
+			return false
+		}
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("skip "+action+": replicated secret patch forbidden (403) — least-privilege RBAC",
+				"secret", targetKey, "source", d.source)
+			return false
+		}
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			metrics.IncError(a.queue)
+		}
 		log.Error(err, action+" failed",
 			"secret", targetKey, "source", d.source)
 		return false

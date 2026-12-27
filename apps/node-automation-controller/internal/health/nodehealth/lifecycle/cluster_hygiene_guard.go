@@ -101,10 +101,16 @@ func (c *clusterHygieneGuardCheck) run(ctx context.Context, sc *probefw.SweepCon
 
 	nodes, err := sc.Deps.AllNodes(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			return sc.CarryFinish("node list forbidden (403)")
+		}
 		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
 	}
 	pods, err := sc.Deps.AllPods(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			return sc.CarryFinish("pod list forbidden (403)")
+		}
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
 
@@ -306,6 +312,8 @@ func (c *clusterHygieneGuardCheck) gcTerminalDebugPods(ctx context.Context, d *p
 			d.Census.MarkPodDeleted(pod.UID)
 		case apierrors.IsConflict(rawErr):
 			// Recreated with different UID — skip cleanly.
+		case apierrors.IsForbidden(rawErr):
+			log.Info("SKIP: orphan terminal debug pod GC forbidden (403)", "pod", f.target, "error", err)
 		case err != nil:
 			d.IncError(ctx)
 			log.Error(err, "orphan terminal debug pod GC failed", "pod", f.target)

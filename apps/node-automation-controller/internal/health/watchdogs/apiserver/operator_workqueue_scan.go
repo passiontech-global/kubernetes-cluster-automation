@@ -84,14 +84,18 @@ func (p *operatorWorkqueueCheck) operatorLiveness(ctx context.Context,
 	}
 	switch {
 	case lerr != nil:
-		rep.InfraErr(lerr)
+		if !apierrors.IsForbidden(lerr) {
+			rep.InfraErr(lerr)
+		}
 		return nil, true, false
 	case lease == nil && op.leaseOptional:
 		alive, aerr := p.operatorPodRunning(ctx, op)
 		switch {
 		case aerr != nil:
-			rep.InfraErr(fmt.Errorf("list pods %s selector %q (%s): %w",
-				targetPodNS(op), op.podSelector, op.name, aerr))
+			if !apierrors.IsForbidden(aerr) {
+				rep.InfraErr(fmt.Errorf("list pods %s selector %q (%s): %w",
+					targetPodNS(op), op.podSelector, op.name, aerr))
+			}
 			return nil, true, false
 		case !alive:
 			return nil, false, true
@@ -172,6 +176,10 @@ func (p *operatorWorkqueueCheck) scanOperatorResources(ctx context.Context,
 			case kube.IsCRDAbsent(err):
 				// CRD absent / not yet served — nothing to scan;
 				// the empty cache serves the sibling row too.
+			case apierrors.IsForbidden(err):
+				log.V(1).Info("operator workqueue CR list skipped (403)",
+					"operator", op.name, "resource", res.gvr.Resource, "error", err)
+				scan.evalFailed = true
 			case err != nil:
 				scan.evalFailed = true
 				rep.InfraErr(fmt.Errorf("list %s (%s): %w",
@@ -189,7 +197,9 @@ func (p *operatorWorkqueueCheck) scanOperatorResources(ctx context.Context,
 			paused, pErr := p.isPausedCAPIResource(ctx, log, res.gvr, o, &capiClustersLoaded, &pausedCAPIClusters)
 			if pErr != nil {
 				scan.evalFailed = true
-				rep.InfraErr(fmt.Errorf("list clusters (%s): %w", op.name, pErr))
+				if !apierrors.IsForbidden(pErr) {
+					rep.InfraErr(fmt.Errorf("list clusters (%s): %w", op.name, pErr))
+				}
 				break
 			}
 			if paused || !res.stuck(o) {
@@ -210,6 +220,14 @@ func (p *operatorWorkqueueCheck) scanOperatorResources(ctx context.Context,
 			}
 			scan.live[key] = true
 			scan.liveObjs[objKey] = true
+			if op.observeOnly {
+				// Observe-only targets (e.g. kro) must never mutate CR annotations;
+				// track persistence in RAM only.
+				if probefw.Persisted(firstSeen, key, now, op.stuckMinAge, log) {
+					scan.reasonsFrozen[res.reason] = true
+				}
+				continue
+			}
 			// The window gates healOperatorLeader's leader-pod
 			// delete — an operator restart must not re-arm it
 			// from zero, so the first-seen rides the stuck CR
@@ -307,10 +325,18 @@ func (p *operatorWorkqueueCheck) settleOperatorWindows(ctx context.Context,
 		if scan.live[k] || scan.liveObjs[ro.objKey] {
 			continue
 		}
+		if op.observeOnly {
+			firstSeen.Forget(k)
+			continue
+		}
 		if err := heal.ClearPersistedFirstSeen(ctx, log,
 			firstSeen, ro.o,
 			kube.AnnoFirstSeenOperatorWorkqueue, k,
 			p.opCRPatch(ro.gvr, ro.o)); err != nil {
+			if apierrors.IsForbidden(err) {
+				log.V(1).Info("persisted first-seen clear skipped (403)", "key", k, "error", err)
+				continue
+			}
 			log.Info("WARN: persisted first-seen clear failed — "+
 				"a stale stamp could fast-trip the next stall",
 				"key", k, "error", err)

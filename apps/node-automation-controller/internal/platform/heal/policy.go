@@ -59,6 +59,15 @@ type Policy struct {
 	registryFreeze   atomic.Pointer[registryFreezeState]
 
 	statefulQuorum StatefulQuorumGate
+
+	safetyMu sync.Mutex
+	safety   crossProcessSafetyState
+
+	disruptionMu           sync.Mutex
+	disruption             atomic.Pointer[globalDisruptionBudget]
+	disruptionReadyWorkers int
+	disruptionBudgetHook   func(GlobalDisruptionBudgetSignal)
+	disruptionOscHook      func(CrossControllerOscillationSignal)
 }
 
 var defaultPolicy Policy
@@ -221,17 +230,35 @@ func (p *Policy) SetPartitionGuardHook(fn func(PartitionGuardSignal)) {
 	}
 }
 
-// ObserveClusterNodes feeds a live node snapshot into p's partition guard.
+// ObserveClusterNodes feeds a live node snapshot into p's partition guard
+// and updates the Ready worker count used by the unified disruption budget.
 func (p *Policy) ObserveClusterNodes(nodes []corev1.Node, now time.Time) {
 	if g := p.partition.Load(); g != nil {
 		g.ObserveNodes(nodes, now)
 	}
+	_, ready := FleetCapacityFromNodes(nodes)
+	p.disruptionMu.Lock()
+	p.disruptionReadyWorkers = ready
+	dg := p.disruption.Load()
+	p.disruptionMu.Unlock()
+	if dg != nil {
+		dg.setReadyWorkers(ready)
+	}
 }
 
 // PartitionFrozen reports whether p's partition guard currently freezes
-// destructive heals cluster-wide.
+// destructive heals cluster-wide (failing closed in -mode=healer when
+// cross-process safety verdicts are stale or unreadable).
 func (p *Policy) PartitionFrozen() (bool, string) {
-	if g := p.partition.Load(); g != nil {
+	g := p.partition.Load()
+	now := time.Now()
+	if g != nil {
+		now = g.nowTime()
+	}
+	if !p.IsCrossProcessSafetyFresh(now) {
+		return true, ReasonSafetyVerdictsStale
+	}
+	if g != nil {
 		return g.Status()
 	}
 	return false, ""

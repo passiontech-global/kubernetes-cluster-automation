@@ -220,7 +220,7 @@ func TestImagePullLiveProbeOptInAndSSRFGuard(t *testing.T) {
 		p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
 		p.HTTPClient = srv.Client()
 		chk := &imagePullSecretAuditorCheck{Deps: p}
-		hc := chk.probeHTTPClient(u)
+		hc := chk.probeHTTPClient(u, true)
 		req, reqErr := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
 		if reqErr != nil {
 			t.Fatal(reqErr)
@@ -326,7 +326,7 @@ func TestImagePullLiveProbeOptInAndSSRFGuard(t *testing.T) {
 		if reqErr != nil {
 			t.Fatal(reqErr)
 		}
-		resp, dialErr := inner.probeHTTPClient(req.URL).Do(req)
+		resp, dialErr := inner.probeHTTPClient(req.URL, true).Do(req)
 		if resp != nil {
 			_ = resp.Body.Close()
 		}
@@ -335,7 +335,7 @@ func TestImagePullLiveProbeOptInAndSSRFGuard(t *testing.T) {
 		}
 
 		// 3. Trailing-dot localhost is rejected by validateProbeURL.
-		if _, verr := inner.validateProbeURL(t.Context(), "https://localhost.:5000/v2/", false); !errors.Is(verr, errSSRFBlocked) {
+		if _, _, verr := inner.validateProbeURL(t.Context(), "https://localhost.:5000/v2/", false, true); !errors.Is(verr, errSSRFBlocked) {
 			t.Fatalf("expected trailing-dot localhost rejected with errSSRFBlocked, got %v", verr)
 		}
 	})

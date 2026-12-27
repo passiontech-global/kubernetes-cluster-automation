@@ -40,18 +40,22 @@ const (
 	// CheckNameEtcdClusterHealthGuard is the registry check name for etcd-cluster-health-guard.
 	CheckNameEtcdClusterHealthGuard = "etcd-cluster-health-guard"
 
-	etcdMetricsAbsentTTL         = 30 * time.Minute
-	etcdQuotaWarnRatio           = 0.60
-	etcdQuotaCritRatio           = 0.80
-	etcdFragRatioThreshold       = 0.50
-	etcdFragMinDBBytes           = 100.0 * 1024 * 1024 // 100 MiB
-	etcdWALFsyncP99ThresholdSecs = 0.100               // 100ms
-	etcdLeaderChangesThreshold   = 3.0
-	etcdLearnerMinAge            = 15 * time.Minute
-	etcdEventCooldown            = 30 * time.Minute
-	etcdMaxEventsSweep           = 20
-	etcdEventReason              = "EtcdClusterIssue"
-	etcdEventNamespace           = "kube-system"
+	etcdMetricsAbsentTTL             = 30 * time.Minute
+	etcdQuotaWarnRatio               = 0.60
+	etcdQuotaCritRatio               = 0.80
+	etcdFragRatioThreshold           = 0.50
+	etcdFragMinDBBytes               = 100.0 * 1024 * 1024 // 100 MiB
+	etcdBoltDBFragEarlyMinDBBytes    = 512.0 * 1024 * 1024 // 512 MiB
+	etcdMVCCCompactionStallCycles    = 3
+	etcdWALFsyncP99ThresholdSecs     = 0.100 // 100ms
+	etcdLeaderChangesThreshold       = 3.0
+	etcdLearnerMinAge                = 15 * time.Minute
+	etcdEventCooldown                = 30 * time.Minute
+	etcdMaxEventsSweep               = 20
+	etcdEventReason                  = "EtcdClusterIssue"
+	etcdBoltDBFragWarnEventReason    = "EtcdBoltDBFragmentationWarning"
+	etcdMVCCCompactionLagEventReason = "EtcdMVCCCompactionLag"
+	etcdEventNamespace               = "kube-system"
 
 	etcdReasonDBQuotaWarn     = "db_quota_warn"
 	etcdReasonDBQuotaCrit     = "db_quota_critical"
@@ -76,15 +80,37 @@ const (
 	etcdHasLeaderZeroQuery    = `etcd_server_has_leader == 0`
 	etcdUpSumQuery            = `sum(up{job=~".*etcd.*"})`
 	etcdTargetCountQuery      = `count(up{job=~".*etcd.*"})`
+	etcdMVCCCompactionKeysQ   = `etcd_debugging_mvcc_db_compaction_keys_total`
 )
 
-var etcdClusterIssueGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-	Name: "node_automation_etcd_cluster_issue",
-	Help: "1 while an etcd cluster member exhibits quota pressure, high fragmentation, slow WAL fsync, leader churn, or a stuck learner — etcd-cluster-health-guard.",
-}, []string{"cluster", "member", "reason"})
+var (
+	etcdClusterIssueGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_etcd_cluster_issue",
+		Help: "1 while an etcd cluster member exhibits quota pressure, high fragmentation, slow WAL fsync, leader churn, or a stuck learner — etcd-cluster-health-guard.",
+	}, []string{"cluster", "member", "reason"})
+
+	etcdBoltDBFragWarnGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_etcd_boltdb_fragmentation_warning",
+		Help: "1 while an etcd member exhibits early BoltDB fragmentation (>50% fragmented and db_size > 512MiB) — observe-only.",
+	}, []string{"cluster", "member"})
+
+	etcdMVCCCompactionLagGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_etcd_mvcc_compaction_lag",
+		Help: "1 while etcd_debugging_mvcc_db_compaction_keys_total stalls unchanged across >=3 consecutive cycles — observe-only.",
+	}, []string{"cluster", "member"})
+)
 
 func init() {
-	ctrlmetrics.Registry.MustRegister(etcdClusterIssueGauge)
+	ctrlmetrics.Registry.MustRegister(
+		etcdClusterIssueGauge,
+		etcdBoltDBFragWarnGauge,
+		etcdMVCCCompactionLagGauge,
+	)
+}
+
+type etcdCompactionTrack struct {
+	lastKeys    float64
+	stallCycles int
 }
 
 type etcdClusterHealthGuardCheck struct {
@@ -93,6 +119,10 @@ type etcdClusterHealthGuardCheck struct {
 	learnerSeen        state.FirstSeenLedger
 	etcdAbsentAt       time.Time
 	etcdAbsentEndpoint string
+
+	boltDBFragWarnEmitted state.GaugeLedger[string]
+	mvccCompactionEmitted state.GaugeLedger[string]
+	compactionTrack       map[string]*etcdCompactionTrack
 }
 
 // NewEtcdClusterHealthGuardCheck constructs the etcd-cluster-health-guard check.
@@ -134,8 +164,18 @@ func (c *etcdClusterHealthGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 
 	if c.ClusterTopology(ctx).IsHostedControlPlane() {
 		c.learnerSeen.Clear()
+		clear(c.compactionTrack)
 		c.etcdAbsentAt = time.Time{}
+		var emptyFrag, emptyCompact probefw.SweepReport
+		emptyFrag.Close(&c.boltDBFragWarnEmitted, etcdBoltDBFragWarnGauge.DeleteLabelValues)
+		emptyCompact.Close(&c.mvccCompactionEmitted, etcdMVCCCompactionLagGauge.DeleteLabelValues)
 		return sc.Finish()
+	}
+
+	var boltDBFragWarnRep, mvccCompactionRep probefw.SweepReport
+	closeSideReports := func() {
+		boltDBFragWarnRep.Close(&c.boltDBFragWarnEmitted, etcdBoltDBFragWarnGauge.DeleteLabelValues)
+		mvccCompactionRep.Close(&c.mvccCompactionEmitted, etcdMVCCCompactionLagGauge.DeleteLabelValues)
 	}
 
 	var findings []etcdIssueFinding
@@ -192,6 +232,8 @@ func (c *etcdClusterHealthGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 		promDegraded = sw.Degraded()
 		if !sw.OK() {
 			c.etcdAbsentAt = time.Time{}
+			boltDBFragWarnRep.CarryLedger(&c.boltDBFragWarnEmitted, CheckNameEtcdClusterHealthGuard)
+			mvccCompactionRep.CarryLedger(&c.mvccCompactionEmitted, CheckNameEtcdClusterHealthGuard)
 			log.V(1).Info("etcd-cluster-health-guard skipped: prometheus unavailable", "error", sw.Err, "degraded", promDegraded)
 		} else {
 			totSamples := sw.At(0).Samples
@@ -255,6 +297,21 @@ func (c *etcdClusterHealthGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 					if fragRatio > etcdFragRatioThreshold {
 						addFinding(st.cluster, st.member, etcdReasonDBFragHigh,
 							fmt.Sprintf("etcd db fragmentation %.1f%% (>50%%, total=%.0fMiB)", fragRatio*100, st.total/(1024*1024)))
+						if st.total > etcdBoltDBFragEarlyMinDBBytes {
+							warnKey := st.cluster + "/" + st.member
+							boltDBFragWarnRep.Flag(etcdBoltDBFragWarnGauge, warnKey, []string{st.cluster, st.member})
+							em.Emit(ctx, "etcd.boltdb.frag."+warnKey, k8sevents.WarningEvent{
+								Namespace: etcdEventNamespace,
+								Regarding: corev1.ObjectReference{
+									APIVersion: "v1",
+									Kind:       "Namespace",
+									Name:       etcdEventNamespace,
+								},
+								Reason: etcdBoltDBFragWarnEventReason,
+								Note: fmt.Sprintf("etcd cluster %q member %q early BoltDB fragmentation warning: %.1f%% fragmented (db_size=%.0fMiB > 512MiB, in_use=%.0fMiB)",
+									st.cluster, st.member, fragRatio*100, st.total/(1024*1024), st.inUse/(1024*1024)),
+							})
+						}
 					}
 				}
 			}
@@ -342,12 +399,25 @@ func (c *etcdClusterHealthGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 						{Name: "has_leader_zero", Query: etcdHasLeaderZeroQuery, Optional: true},
 						{Name: "etcd_up_sum", Query: etcdUpSumQuery, Optional: true},
 						{Name: "etcd_target_count", Query: etcdTargetCountQuery, Optional: true},
+						{Name: "mvcc_compaction_keys", Query: etcdMVCCCompactionKeysQ, Optional: true},
+					},
+					CarryPred: func(_ string, lv []string) bool {
+						return len(lv) >= 3 && (lv[2] == etcdReasonNoLeader || lv[2] == etcdReasonQuorumLost)
 					},
 				})
 				if swQuorum.Degraded() {
 					promDegraded = true
 				}
+				if !swQuorum.OK() {
+					mvccCompactionRep.CarryLedger(&c.mvccCompactionEmitted, CheckNameEtcdClusterHealthGuard)
+				}
 				if swQuorum.OK() {
+					compQ := swQuorum.At(3)
+					if compQ.Err != nil {
+						mvccCompactionRep.CarryLedger(&c.mvccCompactionEmitted, CheckNameEtcdClusterHealthGuard)
+					} else {
+						c.observeMVCCCompactionLag(ctx, em, compQ.Samples, &mvccCompactionRep)
+					}
 					noLeaderQ := swQuorum.At(0)
 					upQ := swQuorum.At(1)
 					if noLeaderQ.Err == nil {
@@ -467,8 +537,57 @@ func (c *etcdClusterHealthGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 	}
 
 	c.emitEvents(ctx, em, findings)
+	closeSideReports()
 
 	return sc.Finish()
+}
+
+func (c *etcdClusterHealthGuardCheck) observeMVCCCompactionLag(
+	ctx context.Context,
+	em *k8sevents.EventEmitter,
+	samples []promq.Sample,
+	rep *probefw.SweepReport,
+) {
+	if c.compactionTrack == nil {
+		c.compactionTrack = map[string]*etcdCompactionTrack{}
+	}
+	live := make(map[string]bool, len(samples))
+	for _, s := range samples {
+		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) {
+			continue
+		}
+		cluster, member := extractEtcdIdentity(s)
+		key := cluster + "/" + member
+		live[key] = true
+		tr := c.compactionTrack[key]
+		if tr == nil || s.Value != tr.lastKeys {
+			c.compactionTrack[key] = &etcdCompactionTrack{
+				lastKeys:    s.Value,
+				stallCycles: 1,
+			}
+			continue
+		}
+		tr.stallCycles++
+		if tr.stallCycles >= etcdMVCCCompactionStallCycles {
+			rep.Flag(etcdMVCCCompactionLagGauge, key, []string{cluster, member})
+			em.Emit(ctx, "etcd.mvcc.compaction."+key, k8sevents.WarningEvent{
+				Namespace: etcdEventNamespace,
+				Regarding: corev1.ObjectReference{
+					APIVersion: "v1",
+					Kind:       "Namespace",
+					Name:       etcdEventNamespace,
+				},
+				Reason: etcdMVCCCompactionLagEventReason,
+				Note: fmt.Sprintf("etcd cluster %q member %q MVCC compaction lag warning: etcd_debugging_mvcc_db_compaction_keys_total stalled at %.0f for %d consecutive cycles",
+					cluster, member, s.Value, tr.stallCycles),
+			})
+		}
+	}
+	for k := range c.compactionTrack {
+		if !live[k] {
+			delete(c.compactionTrack, k)
+		}
+	}
 }
 
 func extractEtcdIdentity(s promq.Sample) (cluster, member string) {

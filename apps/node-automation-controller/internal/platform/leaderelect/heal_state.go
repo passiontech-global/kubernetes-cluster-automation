@@ -28,12 +28,29 @@ const (
 	// DefaultHealStateLeaseName is the default sibling Lease name in
 	// leaderNS used to persist heal.Budget and heal.TargetBreaker state.
 	DefaultHealStateLeaseName = "node-automation-controller-heal-state"
+	// DefaultHealerStateLeaseName is the mode-scoped sibling Lease name for
+	// ADR-108 -mode=healer so it never collides with -mode=all or auditor.
+	DefaultHealerStateLeaseName = "node-ops-healer-heal-state"
 
 	defaultHealStateDebounce = 2 * time.Second
 	healStateMaxBackoff      = 30 * time.Second
 	healStateAPITimeout      = 5 * time.Second
 	healStateShutdownTimeout = 3 * time.Second
 )
+
+// DefaultHealStateLeaseNameForMode derives the default heal-state Lease name
+// for the given execution mode ("all", "healer", "auditor"). Auditor mode
+// returns "" because read-only auditor replicas never write heal-state.
+func DefaultHealStateLeaseNameForMode(mode string) string {
+	switch mode {
+	case "auditor":
+		return ""
+	case "healer":
+		return DefaultHealerStateLeaseName
+	default:
+		return DefaultHealStateLeaseName
+	}
+}
 
 // HealStateStore persists and hydrates heal.Policy's Budget and
 // TargetBreaker windows via a dedicated sibling Lease annotation.
@@ -71,6 +88,13 @@ type HealStateStore struct {
 // active leader-election Lease name (DefaultLeaseName), persistence is
 // refused (disabled) to avoid 409 conflicts with client-go's renew loop.
 func NewHealStateStore(cs kubernetes.Interface, namespace, leaseName string, policy *heal.Policy, log logr.Logger) *HealStateStore {
+	return NewHealStateStoreWithLeaderLease(cs, namespace, leaseName, DefaultLeaseName, policy, log)
+}
+
+// NewHealStateStoreWithLeaderLease constructs a HealStateStore and refuses
+// persistence when leaseName collides with either DefaultLeaseName or the
+// configured leaderLeaseName (e.g. mode-suffixed effLeaderID).
+func NewHealStateStoreWithLeaderLease(cs kubernetes.Interface, namespace, leaseName, leaderLeaseName string, policy *heal.Policy, log logr.Logger) *HealStateStore {
 	if namespace == "" {
 		namespace = DefaultNamespace
 	}
@@ -78,18 +102,20 @@ func NewHealStateStore(cs kubernetes.Interface, namespace, leaseName string, pol
 		policy = heal.DefaultPolicy()
 	}
 	s := &HealStateStore{
-		CS:        cs,
-		Namespace: namespace,
-		LeaseName: leaseName,
-		Policy:    policy,
-		Debounce:  defaultHealStateDebounce,
-		Log:       log,
-		notifyCh:  make(chan struct{}, 1),
+		CS:              cs,
+		Namespace:       namespace,
+		LeaseName:       leaseName,
+		LeaderLeaseName: leaderLeaseName,
+		Policy:          policy,
+		Debounce:        defaultHealStateDebounce,
+		Log:             log,
+		notifyCh:        make(chan struct{}, 1),
 	}
-	if leaseName == "" || leaseName == DefaultLeaseName {
-		if leaseName == DefaultLeaseName {
+	collidesLeader := leaseName != "" && (leaseName == DefaultLeaseName || (leaderLeaseName != "" && leaseName == leaderLeaseName))
+	if leaseName == "" || collidesLeader {
+		if collidesLeader {
 			log.Info("WARN: heal-state Lease name matches leader-election Lease — refusing to share Lease, using in-RAM state only",
-				"lease", leaseName)
+				"lease", leaseName, "leaderLease", leaderLeaseName)
 		}
 		s.disabled.Store(true)
 	} else {
@@ -105,7 +131,13 @@ func (s *HealStateStore) now() time.Time {
 }
 
 func (s *HealStateStore) isDisabled() bool {
-	return s == nil || s.disabled.Load() || s.LeaseName == "" || s.CS == nil || s.Policy == nil
+	if s == nil || s.disabled.Load() || s.LeaseName == "" || s.CS == nil || s.Policy == nil {
+		return true
+	}
+	if s.LeaseName == DefaultLeaseName || (s.LeaderLeaseName != "" && s.LeaseName == s.LeaderLeaseName) {
+		return true
+	}
+	return false
 }
 
 func (s *HealStateStore) disableOnForbidden(op string, err error) {
@@ -348,11 +380,31 @@ func (s *HealStateStore) writeLeaseAnnotation(ctx context.Context, payload strin
 			if s.leaseStolen() {
 				return nil
 			}
+			// Re-hydrate remote state before re-marshaling on 409 Conflict so
+			// concurrent writes from another leader/failover are merged rather
+			// than overwritten blind.
+			mergedPayload := payload
+			if fresh.Annotations != nil {
+				if remoteRaw := fresh.Annotations[kube.AnnoHealState]; remoteRaw != "" {
+					if herr := s.Policy.HydrateState([]byte(remoteRaw), s.now()); herr != nil {
+						s.Log.Info("WARN: ignoring unreadable remote heal-state during 409 merge",
+							"namespace", s.Namespace, "lease", s.LeaseName, "error", herr)
+					} else {
+						marshal := s.Policy.MarshalState
+						if s.marshalStateFn != nil {
+							marshal = s.marshalStateFn
+						}
+						if redata, merr := marshal(s.now()); merr == nil {
+							mergedPayload = string(redata)
+						}
+					}
+				}
+			}
 			retryLease := fresh.DeepCopy()
 			if retryLease.Annotations == nil {
 				retryLease.Annotations = make(map[string]string, 1)
 			}
-			retryLease.Annotations[kube.AnnoHealState] = payload
+			retryLease.Annotations[kube.AnnoHealState] = mergedPayload
 			if _, rerr := leases.Update(ctx, retryLease, metav1.UpdateOptions{}); rerr != nil {
 				if apierrors.IsForbidden(rerr) {
 					s.disableOnForbidden("update", rerr)

@@ -69,8 +69,8 @@ func isNodeOverloadedExcludedNamespace(ns string) bool {
 		probefw.IsK0smotronHostedCPNamespace(ns)
 }
 
-func nodeSustainedOverloaded(n *corev1.Node, now time.Time) bool {
-	c := kube.NodeCondition(n, corev1.NodeConditionType(nodecond.NodeOverloaded))
+func nodeSustainedOverloaded(n *corev1.Node, report *nodecond.NodeHealthReport, now time.Time) bool {
+	c := kube.NodeConditionWithReport(n, report, corev1.NodeConditionType(nodecond.NodeOverloaded), now, nodeHangCondHeartbeatMaxAge)
 	return c != nil &&
 		c.Status == corev1.ConditionTrue &&
 		!c.LastTransitionTime.IsZero() &&
@@ -78,9 +78,8 @@ func nodeSustainedOverloaded(n *corev1.Node, now time.Time) bool {
 		kube.CondHeartbeatLive(c, nodeHangCondHeartbeatMaxAge, now)
 }
 
-func nodeIsOverloaded(n *corev1.Node) bool {
-	c := kube.NodeCondition(n, corev1.NodeConditionType(nodecond.NodeOverloaded))
-	return c != nil && c.Status == corev1.ConditionTrue
+func nodeIsOverloaded(n *corev1.Node, report *nodecond.NodeHealthReport, now time.Time) bool {
+	return nodeHasOverloadedCondition(n, report, now)
 }
 
 func nodeIsReady(n *corev1.Node) bool {
@@ -101,16 +100,21 @@ func nodeTaintKeys(n *corev1.Node) []string {
 
 // hasHealthyReceiverWorker reports whether at least one worker other than
 // excludeName is Ready, schedulable (uncordoned), untainted (no remediation,
-// out-of-service, or Cilium-not-ready taints), and not NodeOverloaded.
-func hasHealthyReceiverWorker(nodes []corev1.Node, excludeName string) bool {
+// out-of-service, or Cilium-not-ready taints), and not NodeOverloaded (via
+// NodeCondition or NodeHealthReport Lease).
+func hasHealthyReceiverWorker(nodes []corev1.Node, reports map[string]kube.NodeHealthReportEntry, excludeName string, now time.Time) bool {
 	for i := range nodes {
 		w := &nodes[i]
 		if w.Name == excludeName || kube.IsControlPlane(w) {
 			continue
 		}
+		var rep *nodecond.NodeHealthReport
+		if entry, ok := reports[w.Name]; ok {
+			rep = &entry.Report
+		}
 		if nodeIsReady(w) &&
 			!w.Spec.Unschedulable &&
-			!nodeIsOverloaded(w) &&
+			!nodeIsOverloaded(w, rep, now) &&
 			!kube.HasRemediationOrOutOfServiceTaint(w) &&
 			!kube.HasTaint(w.Spec.Taints, kube.TaintCiliumAgentNotReady) {
 			return true
@@ -124,18 +128,25 @@ func hasHealthyReceiverWorker(nodes []corev1.Node, excludeName string) bool {
 // (10m per-node cooldown) when the cluster has at least one healthy receiver
 // worker.
 func (p *nodeHangCheck) shedOverloadedNodes(ctx context.Context, log logr.Logger,
-	nodes []corev1.Node, now time.Time) {
+	nodes []corev1.Node, reports map[string]kube.NodeHealthReportEntry, now time.Time) {
 
 	if !p.overloadEvictEnabled {
 		return
 	}
 	p.overloadShedCooldown.PruneExpired(now, nodeOverloadedShedCooldown)
 
+	reportFor := func(name string) *nodecond.NodeHealthReport {
+		if entry, ok := reports[name]; ok {
+			return &entry.Report
+		}
+		return nil
+	}
+
 	// Fast path: 0 sustained-overloaded workers pays zero extra API reads.
 	var overloadedNames []string
 	for i := range nodes {
 		n := &nodes[i]
-		if kube.IsControlPlane(n) || !nodeSustainedOverloaded(n, now) {
+		if kube.IsControlPlane(n) || !nodeSustainedOverloaded(n, reportFor(n.Name), now) {
 			continue
 		}
 		overloadedNames = append(overloadedNames, n.Name)
@@ -159,7 +170,7 @@ func (p *nodeHangCheck) shedOverloadedNodes(ctx context.Context, log logr.Logger
 	var activeNodes []*corev1.Node
 	for _, name := range overloadedNames {
 		n := kube.NodeByName(freshNodes, name)
-		if n == nil || !nodeSustainedOverloaded(n, now) {
+		if n == nil || !nodeSustainedOverloaded(n, reportFor(name), now) {
 			continue
 		}
 		if !n.Spec.Unschedulable {
@@ -178,7 +189,7 @@ func (p *nodeHangCheck) shedOverloadedNodes(ctx context.Context, log logr.Logger
 		if p.overloadShedCooldown.CooledDown(name, nodeOverloadedShedCooldown, now) {
 			continue
 		}
-		if !hasHealthyReceiverWorker(freshNodes, name) {
+		if !hasHealthyReceiverWorker(freshNodes, reports, name, now) {
 			log.Info("skip overload shed: no other Ready uncordoned non-overloaded worker available",
 				"node", name)
 			continue

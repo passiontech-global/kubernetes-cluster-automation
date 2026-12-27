@@ -274,6 +274,22 @@ var ClusterTopologyInfo = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 	Help: "1 for the active cluster control-plane topology (cp_hosting, k0smotron_mgmt).",
 }, []string{"cp_hosting", "k0smotron_mgmt"})
 
+// GlobalDisruptionBudgetExhausted marks (1) while the unified fleet-wide
+// rolling 15m remediation disruption budget is tripped (observe-only by
+// default; fails closed when NODE_AUTOMATION_GLOBAL_DISRUPTION_BUDGET_ENFORCE_ENABLED=true).
+var GlobalDisruptionBudgetExhausted = prometheus.NewGauge(prometheus.GaugeOpts{
+	Name: "node_automation_global_disruption_budget_exhausted",
+	Help: "1 while the unified fleet-wide remediation disruption budget is in cool-off.",
+})
+
+// CrossControllerOscillationTotal counts detected managedFields revert wars
+// where an external controller (Flux/ArgoCD/Karpenter/Descheduler) reverted an
+// object shortly after node-automation-controller mutated it.
+var CrossControllerOscillationTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Name: "node_automation_cross_controller_oscillation_total",
+	Help: "Total detected cross-controller managedFields revert wars, by external manager.",
+}, []string{"manager"})
+
 var (
 	clusterTopologyMu     sync.Mutex
 	clusterTopologyActive bool
@@ -318,6 +334,7 @@ var operationsCollectors = []prometheus.Collector{
 	HealPartitionGuardFrozen, HealPartitionGuardTripsTotal,
 	EscalationDroppedTotal,
 	ClusterTopologyInfo,
+	GlobalDisruptionBudgetExhausted, CrossControllerOscillationTotal,
 }
 
 func init() {

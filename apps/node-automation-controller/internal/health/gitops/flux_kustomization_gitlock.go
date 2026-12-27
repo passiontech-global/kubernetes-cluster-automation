@@ -258,7 +258,7 @@ func (p *fluxKustomizationHealthCheck) reconcileFluxGitRepoIndexLock(
 				fluxSourceLockHealsTotal.WithLabelValues("bounce_emptydir").Inc()
 				break
 			}
-			if out == probefw.EvictDeferred || out == probefw.EvictDryRun || out == probefw.EvictUnverifiable || out == probefw.EvictTargetCircuitOpen {
+			if out == probefw.EvictDeferred || out == probefw.EvictDryRun || out == probefw.EvictUnverifiable || out == probefw.EvictTargetCircuitOpen || out == probefw.EvictForbidden {
 				break
 			}
 		}

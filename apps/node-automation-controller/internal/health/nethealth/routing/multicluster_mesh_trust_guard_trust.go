@@ -15,7 +15,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -80,21 +79,17 @@ func (c *multiClusterMeshTrustGuardCheck) maybeBounceClusterMeshPod(
 		if c.Heals.CooledDown(selfHealKey, mcTrustHealCooldown, now) {
 			continue
 		}
-		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameMultiClusterMeshTrustGuard, targetKey, now); !allowed {
-			log.Info("DEFER: clustermesh bounce target circuit open",
-				"pod", pod.Namespace+"/"+pod.Name, "target", targetKey, "reason", reason)
-			continue
+		outcome := c.DeletePodHealOutcome(ctx, log, probefw.PodHealOpts{
+			Check:            CheckNameMultiClusterMeshTrustGuard,
+			TargetKey:        targetKey,
+			Pod:              pod,
+			Cooldown:         mcTrustHealCooldown,
+			Now:              now,
+			UseTargetBreaker: true,
+		})
+		if outcome == probefw.DeleteApplied || outcome == probefw.DeleteDryRun {
+			return
 		}
-
-		deleted := c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameMultiClusterMeshTrustGuard, TargetKey: targetKey, Pod: pod, Cooldown: mcTrustHealCooldown, Now: now})
-		if !deleted {
-			c.RefundTarget(ctx, CheckNameMultiClusterMeshTrustGuard, targetKey, now)
-			if heal.ResolvePolicy(ctx, c.Policy).IsDryRunContext(ctx) {
-				return
-			}
-			continue
-		}
-		return
 	}
 }
 

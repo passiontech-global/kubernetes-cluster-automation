@@ -77,6 +77,23 @@ func (s *deadNodeSweeper) run(ctx context.Context) error {
 		return nil
 	}
 
+	// Early PartitionGuard short-circuit: when the cluster partition guard is
+	// frozen, no out-of-service fencing may execute. Bail before expensive
+	// cluster-wide Pod/CRD/VA/PVC/PV LISTs and kubelet/BMC probes, carrying
+	// forward active stateful-skip gauges for live nodes.
+	if frozen, why := heal.ResolvePolicy(ctx, nil).PartitionFrozen(); frozen {
+		for nodeName, lv := range s.statefulSkipEmitted.Last() {
+			if nodeNames[nodeName] {
+				s.statefulSkipEmitted.Emit(nodeName, lv...)
+			}
+		}
+		log.Info("SKIP: cluster partition guard frozen — skipping pod census, probes, and out-of-service fencing",
+			"notReadyNodes", len(notReadyNodes), "reason", why)
+		s.statefulSkipEmitted.Prune(metrics.DeadNodeUnfencedStatefulSkipped.DeleteLabelValues)
+		s.fencedWithoutSNREmitted.Prune(metrics.DeadNodeFencedWithoutSNRTotal.DeleteLabelValues)
+		return nil
+	}
+
 	// One "now" pins the whole sweep — a stuck verdict measured
 	// against a drifting wall clock inside a thousands-pod page loop
 	// could straddle the threshold mid-pass.

@@ -216,6 +216,7 @@ type certDriftAuditor struct {
 	// directSyncHeals: replicationMetricKey → last direct fallback
 	// data merge-patch (1h cooldown, in-RAM only).
 	directSyncHeals             state.CooldownSet
+	disableReplicatedResync     bool
 	disableReplicatedDirectSync bool
 	// linkerdIssuerSerial: the tracked issuer fingerprint;
 	// linkerdIssuerHeals is the last rollout-stamp moment — the
@@ -278,15 +279,16 @@ type certDriftAuditor struct {
 	// flags distinguish "populated this sweep" from "nil because a
 	// unit test drives one duty in isolation" — the live audit falls
 	// back to its own reads in that case.
-	liveRunSecretMeta    map[secretMetricKey]tlsSecretMeta
-	liveRunSecretSet     bool
-	liveRunMWC           []admissionv1.MutatingWebhookConfiguration
-	liveRunVWC           []admissionv1.ValidatingWebhookConfiguration
-	liveRunWebhooksSet   bool
-	liveRunCRDRefs       map[string][]int32
-	liveRunCRDRefsSet    bool
-	liveRunAPISvcRefs    map[string][]int32
-	liveRunAPISvcRefsSet bool
+	liveRunSecretMeta      map[secretMetricKey]tlsSecretMeta
+	liveRunSecretSet       bool
+	liveRunSecretForbidden bool
+	liveRunMWC             []admissionv1.MutatingWebhookConfiguration
+	liveRunVWC             []admissionv1.ValidatingWebhookConfiguration
+	liveRunWebhooksSet     bool
+	liveRunCRDRefs         map[string][]int32
+	liveRunCRDRefsSet      bool
+	liveRunAPISvcRefs      map[string][]int32
+	liveRunAPISvcRefsSet   bool
 
 	// Shared short-TTL cluster census across periodic modules (nil falls
 	// back to direct ListAll/ListEach).
@@ -326,6 +328,7 @@ func (a *certDriftAuditor) beginLiveRun() {
 func (a *certDriftAuditor) clearLiveRun() {
 	a.liveRunSecretMeta = nil
 	a.liveRunSecretSet = false
+	a.liveRunSecretForbidden = false
 	a.liveRunMWC = nil
 	a.liveRunVWC = nil
 	a.liveRunWebhooksSet = false
@@ -354,6 +357,7 @@ type secretCAMemo struct {
 
 type certDriftConfig struct {
 	liveRolloutEnabled          bool
+	replicatedResyncEnabled     bool
 	replicatedDirectSyncEnabled bool
 	caInjectorBounceEnabled     bool
 }
@@ -367,6 +371,7 @@ func Setup(d shared.Deps) error {
 	return shared.SetupWithConfig(d, func() certDriftConfig {
 		return certDriftConfig{
 			liveRolloutEnabled:          envx.Gate("CERT_LIVE_DRIFT_ROLLOUT_ENABLED", true),
+			replicatedResyncEnabled:     envx.Gate("CERT_DRIFT_REPLICATOR_RESYNC_ENABLED", true),
 			replicatedDirectSyncEnabled: envx.Gate("CERT_REPLICATED_DIRECT_SYNC_ENABLED", true),
 			caInjectorBounceEnabled:     envx.Gate("CERT_DRIFT_CAINJECTOR_BOUNCE_ENABLED", true),
 		}
@@ -381,6 +386,7 @@ func Setup(d shared.Deps) error {
 			queue:                       d.Name,
 			now:                         shared.SystemClock,
 			disableLiveRollout:          !cfg.liveRolloutEnabled,
+			disableReplicatedResync:     !cfg.replicatedResyncEnabled,
 			disableReplicatedDirectSync: !cfg.replicatedDirectSyncEnabled,
 			disableCAInjectorBounce:     !cfg.caInjectorBounceEnabled,
 		}

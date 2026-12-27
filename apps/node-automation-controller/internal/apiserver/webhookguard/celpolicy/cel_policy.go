@@ -74,19 +74,22 @@ func CircuitBreakerEnabled() bool {
 // Sweeper holds the per-sweep persistence ledgers and gauge ledgers for
 // the CEL Admission Policy Guard. Zero value is ready to use.
 type Sweeper struct {
-	paramMissingSince      state.FirstSeenLedger
-	paramMissingStreak     state.StreakLedger
-	celErrorSince          state.FirstSeenLedger
-	recoverStreak          state.StreakLedger
-	brokenEmitted          state.GaugeLedger[string]
-	critNSEmitted          state.GaugeLedger[string]
-	auditViolationEmitted  state.GaugeLedger[string]
-	danglingBindingEmitted state.GaugeLedger[string]
-	celExprErrEmitted      state.GaugeLedger[string]
-	psaDriftEmitted        state.GaugeLedger[string]
-	heals                  state.CooldownSet
-	celAuditEventCooldown  state.CooldownSet
-	psaEventCooldown       state.CooldownSet
+	paramMissingSince             state.FirstSeenLedger
+	paramMissingStreak            state.StreakLedger
+	celErrorSince                 state.FirstSeenLedger
+	recoverStreak                 state.StreakLedger
+	mapReinvocationRecoverStreak  state.StreakLedger
+	brokenEmitted                 state.GaugeLedger[string]
+	critNSEmitted                 state.GaugeLedger[string]
+	auditViolationEmitted         state.GaugeLedger[string]
+	danglingBindingEmitted        state.GaugeLedger[string]
+	celExprErrEmitted             state.GaugeLedger[string]
+	mapReinvocationOverlapEmitted state.GaugeLedger[mapOverlapKey]
+	mapReinvocationBrokenEmitted  state.GaugeLedger[string]
+	psaDriftEmitted               state.GaugeLedger[string]
+	heals                         state.CooldownSet
+	celAuditEventCooldown         state.CooldownSet
+	psaEventCooldown              state.CooldownSet
 
 	// Test seams (zero = production defaults).
 	tripWindow       time.Duration
@@ -123,7 +126,9 @@ type policyView struct {
 	Annotations          map[string]string
 	Object               metav1.Object
 	FailurePolicy        *admissionv1.FailurePolicyType
+	ReinvocationPolicy   admissionv1.ReinvocationPolicyType
 	MatchConstraints     *admissionv1.MatchResources
+	MatchConditions      []admissionv1.MatchCondition
 	ParamKind            *admissionv1.ParamKind
 	TypeCheckingWarnings int
 	StatusCostBudgetErr  bool
@@ -139,7 +144,9 @@ func (p *policyView) applyPatched(next *policyView) {
 	p.Annotations = next.Annotations
 	p.Object = next.Object
 	p.FailurePolicy = next.FailurePolicy
+	p.ReinvocationPolicy = next.ReinvocationPolicy
 	p.MatchConstraints = next.MatchConstraints
+	p.MatchConditions = next.MatchConditions
 	p.ParamKind = next.ParamKind
 	p.TypeCheckingWarnings = next.TypeCheckingWarnings
 	p.StatusCostBudgetErr = next.StatusCostBudgetErr
@@ -195,6 +202,9 @@ func (s *Sweeper) Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 	s.sweepCriticalNS(ctx, snap, censuses)
 	s.auditViolationEmitted.Prune(metrics.CELPolicyAuditViolation.DeleteLabelValues)
 	s.sweepDanglingAndCELErrors(ctx, snap, censuses, errPolicies, eventErrPolicies, promErrs, evErrUnverifiable)
+	if reinvocErr := s.sweepMAPReinvocation(ctx, snap, &mutCensus, errPolicies, eventErrPolicies, promErrs, evErrUnverifiable); reinvocErr != nil {
+		errs = append(errs, reinvocErr)
+	}
 	if psaErr := s.sweepPSADrift(ctx, snap); psaErr != nil {
 		errs = append(errs, psaErr)
 	}
@@ -323,8 +333,11 @@ func hasCostBudgetOrEvalError(text string) bool {
 	lower := strings.ToLower(text)
 	for _, marker := range []string{
 		"cost limit",
+		"cost_limit",
 		"cost budget",
 		"cost-budget",
+		"cost_budget",
+		"runtime cost",
 		"budget exceeded",
 		"exceeded budget",
 		"out of budget",

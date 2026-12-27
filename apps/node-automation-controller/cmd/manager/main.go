@@ -374,14 +374,28 @@ func run(sigCtx context.Context, args []string) error {
 	})
 	shared.WirePartitionGuardWithContext(workCtx, cs, leaderNS)
 
+	// Wave 3 unified fleet-wide remediation disruption budget & cross-controller
+	// managedFields revert-war guard (default observe-only; opt-in enforce via
+	// NODE_AUTOMATION_GLOBAL_DISRUPTION_BUDGET_ENFORCE_ENABLED=true).
+	heal.ConfigureGlobalDisruptionBudget(heal.GlobalDisruptionBudgetConfig{
+		Enabled:      true,
+		Enforce:      envx.Gate("NODE_AUTOMATION_GLOBAL_DISRUPTION_BUDGET_ENFORCE_ENABLED", false),
+		MaxMutations: envx.GetenvInt("NODE_AUTOMATION_GLOBAL_DISRUPTION_BUDGET_MAX", heal.DefaultGlobalDisruptionMaxMutations),
+		Window:       envx.GetenvDuration("NODE_AUTOMATION_GLOBAL_DISRUPTION_BUDGET_WINDOW", heal.DefaultGlobalDisruptionWindow),
+		CordonPct:    envx.GetenvInt("NODE_AUTOMATION_GLOBAL_DISRUPTION_BUDGET_CORDON_PCT", heal.DefaultGlobalDisruptionCordonPct),
+	})
+	shared.WireGlobalDisruptionBudget(workCtx, cs, leaderNS)
+
 	// Sibling Lease persistence for heal.Budget and heal.TargetBreaker:
 	// survives controller restarts and leader failovers without touching
 	// the active leader-election Lease. Empty disables persistence.
-	healStateLeaseName := envx.LookupString("NODE_AUTOMATION_HEAL_STATE_LEASE_NAME",
-		leaderelect.DefaultHealStateLeaseName)
+	// Skipped in -mode=auditor (read-only auditor never spends heal state);
+	// default Lease name is mode-scoped so -mode=healer never collides with -mode=all.
+	defaultHealStateLease := leaderelect.DefaultHealStateLeaseNameForMode(normMode)
+	healStateLeaseName := envx.LookupString("NODE_AUTOMATION_HEAL_STATE_LEASE_NAME", defaultHealStateLease)
 	var healStateStore *leaderelect.HealStateStore
-	if healStateLeaseName != "" {
-		healStateStore = leaderelect.NewHealStateStore(cs, leaderNS, healStateLeaseName,
+	if normMode != registry.ModeAuditor && healStateLeaseName != "" {
+		healStateStore = leaderelect.NewHealStateStoreWithLeaderLease(cs, leaderNS, healStateLeaseName, effLeaderID,
 			heal.DefaultPolicy(), ctrl.Log.WithName("heal-state-lease"))
 		if leaderElect {
 			healStateStore.LeaseStolen = &leaseStolen
@@ -399,11 +413,55 @@ func run(sigCtx context.Context, args []string) error {
 		}
 	}
 
+	// ADR-108 cross-process safety verdicts Lease: in split mode, -mode=auditor
+	// publishes the 4 safety gates (StatefulQuorumGate, RegistryAuthFreeze,
+	// external etcd CP freeze trips, RecoveryPacer storm signals) and
+	// -mode=healer reads them with fail-closed semantics when stale/unreadable.
+	safetyVerdictsLeaseName := envx.LookupString("NODE_AUTOMATION_SAFETY_VERDICTS_LEASE_NAME",
+		leaderelect.DefaultSafetyVerdictsLeaseName)
+	switch normMode {
+	case registry.ModeAuditor:
+		if safetyVerdictsLeaseName != "" {
+			svStore := leaderelect.NewSafetyVerdictStore(cs, leaderNS, safetyVerdictsLeaseName,
+				leaderelect.SafetyVerdictModeWriter, heal.DefaultPolicy(),
+				ctrl.Log.WithName("safety-verdicts-writer"), effLeaderID, healStateLeaseName)
+			if leaderElect {
+				svStore.LeaseStolen = &leaseStolen
+			}
+			if err := mgr.Add(svStore); err != nil {
+				log.Error(err, "unable to add safety verdicts writer")
+				return err
+			}
+		}
+	case registry.ModeHealer:
+		heal.DefaultPolicy().RequireCrossProcessSafety(heal.DefaultStatefulQuorumMaxAge)
+		if safetyVerdictsLeaseName != "" {
+			svStore := leaderelect.NewSafetyVerdictStore(probeCS, leaderNS, safetyVerdictsLeaseName,
+				leaderelect.SafetyVerdictModeReader, heal.DefaultPolicy(),
+				ctrl.Log.WithName("safety-verdicts-reader"), effLeaderID, healStateLeaseName)
+			if err := svStore.SyncOnce(sigCtx); err != nil {
+				log.Info("WARN: boot safety-verdicts Lease hydration failed — healer gates will fail closed until fresh verdicts arrive",
+					"namespace", leaderNS, "lease", safetyVerdictsLeaseName, "error", err)
+			}
+			if err := mgr.Add(svStore); err != nil {
+				log.Error(err, "unable to add safety verdicts reader")
+				return err
+			}
+		}
+	}
+
 	dryRunRaw := envx.Getenv("NODE_AUTOMATION_DRY_RUN_MODULES", "")
 	dryRunSel, err := registry.ResolveDryRunModules(dryRunRaw)
 	if err != nil {
 		log.Error(err, "invalid NODE_AUTOMATION_DRY_RUN_MODULES", "value", dryRunRaw)
 		return err
+	}
+	if normMode == registry.ModeAuditor {
+		// ADR-108 split-RBAC safety: -mode=auditor is strictly read-only, so
+		// force dry-run across all auditor modules (cluster-health-probes,
+		// admission-webhook-guard, pdb-deadlock-watchdog, csr-watcher, etc.)
+		// blocking both K8s mutations and external SQL/HTTP mutations.
+		dryRunSel.All = true
 	}
 	heal.ConfigureDryRun(dryRunSel.All, dryRunSel.Modules)
 	shared.WireDryRun(cs)
@@ -514,14 +572,17 @@ func run(sigCtx context.Context, args []string) error {
 	// maintenance, and removes controller-owned stamps once
 	// maintenance ends. First pass on Start, then every 30s. Plain
 	// Runnable ⇒ leader-gated when election is on, always-on in
-	// single-replica mode.
-	if err := mgr.Add(&maintenanceStamperRunnable{
-		cs: cs, dyn: dyn, nodeReader: mgr.GetClient(),
-		log:     ctrl.Log.WithName("cluster-maintenance-stamper"),
-		tracker: maintenance.StampTracker{FreezeNamespace: freezeNS},
-	}); err != nil {
-		log.Error(err, "unable to add cluster maintenance stamper")
-		return err
+	// single-replica mode. Skipped in -mode=auditor (read-only RBAC
+	// cannot patch Nodes; -mode=healer owns Node maintenance stamping).
+	if normMode != registry.ModeAuditor {
+		if err := mgr.Add(&maintenanceStamperRunnable{
+			cs: cs, dyn: dyn, nodeReader: mgr.GetClient(),
+			log:     ctrl.Log.WithName("cluster-maintenance-stamper"),
+			tracker: maintenance.StampTracker{FreezeNamespace: freezeNS},
+		}); err != nil {
+			log.Error(err, "unable to add cluster maintenance stamper")
+			return err
+		}
 	}
 
 	liveness := shared.NewLiveness()

@@ -99,8 +99,8 @@ func TestSliceReleaseCompletenessAST(t *testing.T) {
 		return true
 	})
 
-	if len(targets) != 161 {
-		t.Fatalf("parsed %d CheckReg targets from registry_health.go, want 161", len(targets))
+	if len(targets) != 168 {
+		t.Fatalf("parsed %d CheckReg targets from registry_health.go, want 168", len(targets))
 	}
 
 	// Cache parsed non-test files per package directory.
@@ -255,7 +255,9 @@ func collectBodyCallsAndSlices(body ast.Node, fn *funcNode) {
 				fn.slices[probefw.SliceEndpoints] = true
 			case "AllCRDs":
 				fn.slices[probefw.SliceCRDs] = true
-			case "AllUnstructured", "AllUnstructuredFirst", "Unstructured", "SafeAllUnstructured", "ListOptionalCRD":
+			case "AllUnstructured", "AllUnstructuredFirst", "Unstructured", "SafeAllUnstructured", "ListOptionalCRD",
+				// Transitive probefw helpers (FleetFaultCorrelator reads CAPI Machine/NodeHealthCheck CRs).
+				"FleetFaultCorrelator", "CorrelateFleetFault", "AssessFleetFault", "CheckFleetFault", "CheckFleetCorrelation":
 				fn.slices[probefw.SliceUnstructReads] = true
 			case "OwnerGone":
 				for _, arg := range call.Args {

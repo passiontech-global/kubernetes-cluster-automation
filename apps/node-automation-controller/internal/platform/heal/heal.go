@@ -159,6 +159,25 @@ func Allowed(ctx context.Context, log logr.Logger, opts GateOpts) (proceed bool,
 		log.Info("heal budget exhausted — heal deferred", "target", opts.Key)
 		return false, false
 	}
+
+	// Wave 3 unified fleet-wide disruption budget (observe-only by default;
+	// Tier-0 emergency breakers via SkipPartitionGuard or WithTier0Emergency
+	// are exempt).
+	if !opts.SkipBudget && !opts.SkipPartitionGuard {
+		kind := DisruptionKindWorkload
+		if _, isNode := opts.Obj.(*corev1.Node); isNode {
+			kind = DisruptionKindNodeCordon
+		} else if strings.Contains(strings.ToLower(opts.Action), "cordon") ||
+			strings.Contains(strings.ToLower(opts.Action), "taint") {
+			kind = DisruptionKindNodeCordon
+		}
+		if !pol.CheckGlobalDisruptionBudget(ctx, kind, ModuleFromContext(ctx), opts.Key, now) {
+			pol.RefundGrant(now)
+			log.Info("global remediation disruption budget tripped (enforced) — heal deferred",
+				"target", opts.Key, "kind", kind)
+			return false, false
+		}
+	}
 	return true, false
 }
 

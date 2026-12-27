@@ -12,6 +12,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -239,5 +240,29 @@ func TestPartitionEvictorZombieHeartbeatNotFlagged(t *testing.T) {
 	}
 	if testutil.PodExistsStrict(t, cs, "flux-system", "nwpd-victim") {
 		t.Fatal("pod not evicted off a NWPD-partitioned node")
+	}
+}
+
+func TestPartitionEvictorTaintFlaggedReusesLiveNodeFromConfirmLive(t *testing.T) {
+	t.Setenv(partitionNSsEnv, "flux-system")
+	// Already-tainted flagged node with no pods: confirmLive issues 1 live Get,
+	// taintFlagged reuses it (0 extra Gets), and kube.TaintNode is not called.
+	p1 := pePartitionedNode("p1", "HostNetworkProblems", 20*time.Minute)
+	p1.Spec.Taints = []corev1.Taint{{Key: partitionTaintKey, Value: "true", Effect: corev1.TaintEffectNoSchedule}}
+	objs := append([]runtime.Object{p1}, peHealthyNodes("h", 2)...)
+	cs := fake.NewSimpleClientset(objs...)
+	var nodeGets int
+	cs.PrependReactor("get", "nodes", func(a ktesting.Action) (bool, runtime.Object, error) {
+		if ga, ok := a.(ktesting.GetAction); ok && ga.GetName() == "p1" {
+			nodeGets++
+		}
+		return false, nil, nil
+	})
+	e := &partitionEvictor{cs: cs}
+	if err := e.run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if nodeGets != 1 {
+		t.Fatalf("expected 1 Nodes().Get call for p1 (confirmLive only; no redundant Get in taintFlagged), got %d", nodeGets)
 	}
 }

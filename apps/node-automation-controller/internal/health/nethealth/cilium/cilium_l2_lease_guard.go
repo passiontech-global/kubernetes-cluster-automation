@@ -334,6 +334,10 @@ func (p *ciliumL2LeaseGuardCheck) deleteStaleLease(
 	case apierrors.IsConflict(rawErr):
 		// UID precondition fired — a fresh Lease replaced the stale one.
 		return true
+	case apierrors.IsForbidden(rawErr):
+		log.Info("SKIP: stale cilium L2 announce lease delete forbidden (403)",
+			"lease", lease.Name, "error", err)
+		return false
 	case err != nil:
 		p.IncError(ctx)
 		log.Info("WARN: stale cilium L2 announce lease delete failed",

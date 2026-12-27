@@ -32,7 +32,9 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 		if apierrors.IsNotFound(err) {
 			log.Info("SKIP: pod not found", "pod", podName)
 		} else {
-			metrics.IncError(cmp.Or(j.queue, "concourse-workdir-janitor"))
+			if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+				metrics.IncError(cmp.Or(j.queue, "concourse-workdir-janitor"))
+			}
 			log.Info("SKIP: pod get failed", "pod", podName, "error", err)
 		}
 		return false, nil
@@ -73,7 +75,7 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 	// path) and re-derive this run's workdir against the stamp —
 	// ~0, the truth for a just-wiped worker.
 	if s.nodefsOK {
-		if _, err := strconv.ParseUint(pod.Annotations[cjBaselineAnno], 10, 64); err != nil {
+		if _, err := strconv.ParseUint(pod.Annotations[cjBaselineAnno], 10, 63); err != nil {
 			if since, ok := kube.PodReadySince(pod); ok &&
 				j.now.Now().Sub(since) < cjBaselineStampWindow {
 				if j.trashDraining(ctx, s.node, log) {
@@ -146,9 +148,10 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 
 	// Evaluate maintenance/heal gate BEFORE j.drain (landWorker) so an
 	// exhausted heal budget or active hold never lands a worker without
-	// deleting/replacing its pod (BUG-10).
-	now := j.nowTime()
-	proceed, unverifiable := heal.Gate(ctx, log, j.maintenance, j.cs, j.dyn, "concourse-worker/"+podName, now)
+	// deleting/replacing its pod (BUG-10). Keep gateNow for budget refunds
+	// since Budget.Refund matches the exact grant timestamp.
+	gateNow := j.nowTime()
+	proceed, unverifiable := heal.Gate(ctx, log, j.maintenance, j.cs, j.dyn, "concourse-worker/"+podName, gateNow)
 	if unverifiable {
 		return false, errors.New("maintenance/heal gate unverifiable — pod delete deferred")
 	}
@@ -168,28 +171,32 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 	if drained {
 		held, why, merr := j.maintenanceActive(ctx)
 		if merr != nil {
-			heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+			heal.ResolvePolicy(ctx, nil).RefundGrant(gateNow)
 			return false, merr
 		}
 		if held {
-			heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+			heal.ResolvePolicy(ctx, nil).RefundGrant(gateNow)
 			log.Info("DEFER: cluster maintenance started during drain — pod delete skipped",
 				"pod", podName, "why", why)
 			return false, nil
 		}
 		pods, lerr := j.listWorkerPods(ctx)
 		if lerr != nil {
-			heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+			heal.ResolvePolicy(ctx, nil).RefundGrant(gateNow)
 			return false, lerr
 		}
 		atcStates := j.listATCWorkerStates(ctx, flyOK, log)
 		if readyWorkerSiblings(pods, podName, atcStates) == 0 {
-			heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+			heal.ResolvePolicy(ctx, nil).RefundGrant(gateNow)
 			log.Info("SKIP: no other Ready worker after drain — aborting delete",
 				"pod", podName)
 			return false, nil
 		}
 	}
+
+	// Refresh now after drain (which can block up to 30m) so post-drain
+	// mutation timestamps / dry-run events never carry a stale pre-drain time.
+	now := j.nowTime()
 
 	// Re-fetch right before delete: the pod snapshot from the top of
 	// processPod is stale after prune+stats+drain (up to ~35m) — bash
@@ -197,18 +204,18 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 	// mid-drain is a run error, same as bash set -e.
 	fresh, err := j.getPod(ctx, podName)
 	if err != nil {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrant(gateNow)
 		return false, fmt.Errorf("re-get pod %s before delete: %w", podName, err)
 	}
 	if pod.UID != "" && fresh.UID != pod.UID {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrant(gateNow)
 		log.Info("SKIP: pod UID changed during drain — replacement pod kept",
 			"pod", podName, "oldUID", pod.UID, "freshUID", fresh.UID)
 		return false, nil
 	}
 	oldUID := fresh.UID
 	log.Info("=== delete — init-rm will wipe work-dir ===", "pod", podName)
-	deleted, err := j.deletePodBudget(ctx, fresh, true, now)
+	deleted, err := j.deletePodBudget(ctx, fresh, true, gateNow, now)
 	if err != nil {
 		return false, err
 	}

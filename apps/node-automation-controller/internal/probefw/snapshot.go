@@ -508,6 +508,9 @@ func WithSweepSnapshot(ctx context.Context, deps ...*Deps) context.Context {
 	snap := newSweepSnapshot(ctx, nowFn)
 	if len(deps) > 0 && deps[0] != nil {
 		snap.verdict.NodeReader = deps[0].NodeReader
+		if deps[0].Maintenance != nil {
+			snap.verdict.FreezeNamespace = deps[0].Maintenance.FreezeNamespace
+		}
 	}
 	ctx = context.WithValue(ctx, sweepCtxKey{}, snap)
 	ctx = kube.WithSweepOverlay(ctx)

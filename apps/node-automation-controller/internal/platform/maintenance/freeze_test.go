@@ -346,3 +346,36 @@ func TestFreezeReaderContextAwareSingleflight(t *testing.T) {
 		t.Fatalf("ConfigMap GET calls = %d, want 1 (singleflight coalesced)", got)
 	}
 }
+
+func TestVerdictScopeEmergencyFreezeFailClosedColdStartAndPostPreserveTTL(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+	// 1. Cold start non-404 error must fail closed (return error, never clear).
+	csCold := fake.NewSimpleClientset()
+	csCold.PrependReactor("get", "configmaps", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("apiserver unavailable")
+	})
+	var vCold Verdict
+	if _, err := vCold.Scope(ctx, csCold, maintenanceDynFake(), now); err == nil {
+		t.Fatal("cold-start non-404 freeze read error must fail closed")
+	}
+
+	// 2. After a prior good 404 read, transient errors past 5m preserve TTL fail closed.
+	csStale := fake.NewSimpleClientset()
+	var failCM atomic.Bool
+	csStale.PrependReactor("get", "configmaps", func(ktesting.Action) (bool, runtime.Object, error) {
+		if failCM.Load() {
+			return true, nil, errors.New("apiserver timeout")
+		}
+		return false, nil, nil
+	})
+	var vStale Verdict
+	if sc, err := vStale.Scope(ctx, csStale, maintenanceDynFake(), now); err != nil || sc.Held {
+		t.Fatalf("initial 404 Scope = (%+v, %v), want clear", sc, err)
+	}
+	failCM.Store(true)
+	if _, err := vStale.Scope(ctx, csStale, maintenanceDynFake(), now.Add(6*time.Minute)); err == nil {
+		t.Fatal("non-404 freeze read error past 5m preserve TTL must fail closed")
+	}
+}

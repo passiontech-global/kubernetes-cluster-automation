@@ -3,7 +3,6 @@ package deschedulerstormgate
 import (
 	json "encoding/json/v2"
 	"errors"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -198,10 +197,10 @@ func TestStormGateNoDeschedulerDeployment(t *testing.T) {
 	}
 }
 
-// condStatusMap keeps only type->status — kubelet heartbeat churn
-// (lastHeartbeatTime/reason/message) must not change the projection,
+// condStatusEqual keeps only type->status — kubelet heartbeat churn
+// (lastHeartbeatTime/reason/message) must not look like a change,
 // or every node update would enqueue a full verdict.
-func TestCondStatusMapIgnoresChurn(t *testing.T) {
+func TestCondStatusEqualIgnoresChurn(t *testing.T) {
 	a := testutil.Node("n1", corev1.ConditionTrue, nil)
 	a.Status.Conditions[0].LastHeartbeatTime = metav1.NewTime(time.Now())
 	a.Status.Conditions[0].Reason = "KubeletReady"
@@ -212,28 +211,30 @@ func TestCondStatusMapIgnoresChurn(t *testing.T) {
 	b.Status.Conditions[0].Reason = "OtherReason"
 	b.Status.Conditions[0].Message = "different message"
 
-	if !reflect.DeepEqual(condStatusMap(a), condStatusMap(b)) {
-		t.Fatal("condStatusMap must drop heartbeat churn fields")
+	if !condStatusEqual(a.Status.Conditions, b.Status.Conditions) {
+		t.Fatal("condStatusEqual must ignore heartbeat churn fields")
 	}
 
-	// A real status change DOES change the projection.
+	// A real status change DOES register as unequal.
 	b.Status.Conditions[0].Status = corev1.ConditionFalse
-	if reflect.DeepEqual(condStatusMap(a), condStatusMap(b)) {
-		t.Fatal("condStatusMap missed a status flip")
+	if condStatusEqual(a.Status.Conditions, b.Status.Conditions) {
+		t.Fatal("condStatusEqual missed a status flip")
 	}
 }
 
-// taintKeys is the jqFilter projection — keys only, in order.
-func TestTaintKeys(t *testing.T) {
-	n := testutil.Node("n1", corev1.ConditionTrue, nil,
+// taintKeysEqual compares taint keys only, ignoring value/effect/order.
+func TestTaintKeysEqual(t *testing.T) {
+	a := testutil.Node("n1", corev1.ConditionTrue, nil,
 		corev1.Taint{Key: "a", Value: "1", Effect: corev1.TaintEffectNoSchedule},
 		corev1.Taint{Key: "b", Effect: corev1.TaintEffectNoExecute})
-	got := taintKeys(n)
-	if len(got) != 2 || got[0] != "a" || got[1] != "b" {
-		t.Fatalf("taintKeys = %v, want [a b]", got)
+	b := testutil.Node("n1", corev1.ConditionTrue, nil,
+		corev1.Taint{Key: "b", Value: "2", Effect: corev1.TaintEffectNoSchedule},
+		corev1.Taint{Key: "a", Effect: corev1.TaintEffectNoExecute})
+	if !taintKeysEqual(a.Spec.Taints, b.Spec.Taints) {
+		t.Fatal("taintKeysEqual must match same keys regardless of value/effect/order")
 	}
-	if got := taintKeys(testutil.Node("n2", corev1.ConditionTrue, nil)); len(got) != 0 {
-		t.Fatalf("taintKeys on untainted node = %v", got)
+	if taintKeysEqual(a.Spec.Taints, testutil.Node("n2", corev1.ConditionTrue, nil).Spec.Taints) {
+		t.Fatal("taintKeysEqual must detect added/removed taint keys")
 	}
 }
 

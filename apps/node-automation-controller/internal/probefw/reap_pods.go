@@ -51,6 +51,11 @@ func (d *Deps) ReapTerminalPodsOnNode(ctx context.Context, log logr.Logger, opts
 	}
 	pods, err := d.PodsOnNode(ctx, opts.Node)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("list pods forbidden — terminal reap skipped",
+				"check", opts.CheckName, "node", opts.Node, "error", err)
+			return 0
+		}
 		d.IncError(ctx)
 		log.Info("WARN: list pods failed — terminal reap deferred",
 			"check", opts.CheckName, "node", opts.Node, "error", err)
@@ -84,6 +89,10 @@ func (d *Deps) ReapTerminalPodsOnNode(ctx context.Context, log logr.Logger, opts
 		case apierrors.IsNotFound(rawErr), apierrors.IsConflict(rawErr):
 			kube.MarkPodDeleted(ctx, pod.UID)
 			d.Census.MarkPodDeleted(pod.UID)
+		case apierrors.IsForbidden(rawErr) || apierrors.IsForbidden(derr):
+			log.V(1).Info("terminal pod reap forbidden — aborting remaining reaps on node",
+				"check", opts.CheckName, "node", opts.Node, "pod", pod.Namespace+"/"+pod.Name)
+			return reaped
 		case derr != nil:
 			d.IncError(ctx)
 			log.Error(derr, "terminal pod reap failed",

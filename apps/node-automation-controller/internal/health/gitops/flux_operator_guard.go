@@ -116,7 +116,7 @@ func recordFluxImpersonationRBACDenied(
 				},
 			})
 	}
-	heal.Escalate(ctx, heal.EscalationEvent{
+	heal.ResolvePolicy(ctx, sc.Deps.Policy).Escalate(ctx, heal.EscalationEvent{
 		SourceModule:      checkName,
 		Severity:          "warning",
 		GuardrailReason:   "flux_impersonation_rbac_denied",
@@ -141,6 +141,7 @@ func (p *fluxKustomizationHealthCheck) auditFluxOperatorResources(
 
 	log, now := sc.Log, sc.Now
 	liveFirstSeen := map[string]bool{}
+	failedKinds := map[string]bool{}
 	var findings []string
 
 	for _, target := range fluxOperatorTargets {
@@ -149,11 +150,13 @@ func (p *fluxKustomizationHealthCheck) auditFluxOperatorResources(
 		case kube.IsCRDAbsent(err):
 			continue
 		case apierrors.IsForbidden(err):
+			failedKinds[target.kind] = true
 			log.V(1).Info("flux operator resource list skipped (403)", "kind", target.kind, "error", err)
 			opRep.CarryLedgerWhere(&p.fluxOpEmitted, target.kind+" list forbidden (403)",
 				func(_ string, lv []string) bool { return len(lv) > 0 && lv[0] == target.kind })
 			continue
 		case err != nil:
+			failedKinds[target.kind] = true
 			log.V(1).Info("flux operator resource list failed — carrying prior series", "kind", target.kind, "error", err)
 			opRep.CarryLedgerWhere(&p.fluxOpEmitted, target.kind+" list error",
 				func(_ string, lv []string) bool { return len(lv) > 0 && lv[0] == target.kind })
@@ -217,7 +220,7 @@ func (p *fluxKustomizationHealthCheck) auditFluxOperatorResources(
 						},
 					})
 			}
-			heal.Escalate(ctx, heal.EscalationEvent{
+			heal.ResolvePolicy(ctx, sc.Deps.Policy).Escalate(ctx, heal.EscalationEvent{
 				SourceModule:      CheckNameFluxKustomizationHealth,
 				Severity:          "warning",
 				GuardrailReason:   "flux_operator_resource_unhealthy",
@@ -230,7 +233,13 @@ func (p *fluxKustomizationHealthCheck) auditFluxOperatorResources(
 		}
 	}
 
-	p.fluxOpFirstSeen.Prune(func(k string) bool { return liveFirstSeen[k] })
+	p.fluxOpFirstSeen.Prune(func(k string) bool {
+		if liveFirstSeen[k] {
+			return true
+		}
+		kind, _, _ := strings.Cut(k, "/")
+		return failedKinds[kind]
+	})
 	findings = append(findings, opRep.Findings()...)
 	if len(findings) == 0 {
 		return ""

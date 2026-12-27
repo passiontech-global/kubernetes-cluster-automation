@@ -6,11 +6,13 @@ package percona
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -150,7 +152,11 @@ func (p *perconaQuorumCheck) run(ctx context.Context, sc *probefw.SweepContext) 
 			if kube.IsCRDAbsent(err) {
 				continue // operator/CRD not installed on this cluster
 			}
-			sc.Report.InfraErr(fmt.Errorf("list %s: %w", gvr.Resource, err))
+			if apierrors.IsForbidden(err) {
+				log.V(1).Info("percona cr list skipped (403) — carrying ledgers", "resource", gvr.Resource, "error", err)
+			} else {
+				sc.Report.InfraErr(fmt.Errorf("list %s: %w", gvr.Resource, err))
+			}
 			failedGVRs[gvr] = true
 			if gvr == k8smeta.GVRPerconaXtraDBCluster {
 				hasPXC = true
@@ -288,6 +294,9 @@ func (p *perconaQuorumCheck) run(ctx context.Context, sc *probefw.SweepContext) 
 					continue
 				}
 				for _, s := range res.Samples {
+					if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) {
+						continue
+					}
 					name := s.Label("wsrep_cluster_name", "cluster", "pod", "instance")
 					if name == "" {
 						name = "-"

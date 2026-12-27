@@ -106,7 +106,7 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGBarmanPluginAndSyncStandby(
 					Regarding: ref,
 				})
 		}
-		heal.Escalate(ctx, heal.EscalationEvent{
+		heal.ResolvePolicy(ctx, p.Policy).Escalate(ctx, heal.EscalationEvent{
 			SourceModule:      CheckNamePostgresWALArchiveGuard,
 			Severity:          severity,
 			GuardrailReason:   "cnpg_barman_" + reason,

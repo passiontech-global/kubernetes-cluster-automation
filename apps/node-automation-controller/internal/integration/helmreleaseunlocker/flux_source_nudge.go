@@ -161,7 +161,9 @@ func (u *helmReleaseUnlocker) nudgeSource(ctx context.Context,
 		Get(ctx, ref.name, metav1.GetOptions{})
 	gone, err := kube.ConfirmAbsent(err)
 	if err != nil {
-		metrics.IncError(u.queue)
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			metrics.IncError(u.queue)
+		}
 		log.Error(err, "flux source get failed", "kind", ref.kind, "source", key)
 		return false
 	}
@@ -180,7 +182,9 @@ func (u *helmReleaseUnlocker) nudgeSource(ctx context.Context,
 	// alert path.
 	proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Obj: src, AnnoKey: fluxLastNudgeAnno, Verdict: u.verdict, CS: u.cs, Dyn: u.dyn, Key: key, Cooldown: sourceNudgeCooldown, Now: now})
 	if unverifiable {
-		metrics.IncError(u.queue)
+		if ctx.Err() == nil {
+			metrics.IncError(u.queue)
+		}
 		log.Error(errors.New("maintenance check unverifiable"),
 			"flux source nudge deferred — mutex unverifiable (fail closed)",
 			"kind", ref.kind, "source", key)
@@ -208,7 +212,9 @@ func (u *helmReleaseUnlocker) nudgeSource(ctx context.Context,
 		return perr
 	})
 	if err != nil {
-		metrics.IncError(u.queue)
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			metrics.IncError(u.queue)
+		}
 		log.Error(err, "flux source nudge patch failed", "kind", ref.kind, "source", key)
 		return false
 	}

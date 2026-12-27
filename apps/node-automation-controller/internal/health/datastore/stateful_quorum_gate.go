@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -449,7 +448,9 @@ func loadInstalledCRDs(ctx context.Context, d *probefw.Deps) (map[string]bool, b
 	}
 	crds, err := d.AllCRDs(ctx)
 	if err != nil {
-		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
+		// Fail closed on 403 Forbidden (and any non-CRDAbsent error) so RBAC
+		// denial can never silently turn stateful drain safety green.
+		if kube.IsCRDAbsent(err) {
 			return nil, false, nil
 		}
 		return nil, false, err
@@ -468,7 +469,9 @@ func loadInstalledCRDs(ctx context.Context, d *probefw.Deps) (map[string]bool, b
 func listEngineCRs(ctx context.Context, d *probefw.Deps, gvr schema.GroupVersionResource) ([]unstructured.Unstructured, error) {
 	items, err := d.SafeAllUnstructured(ctx, gvr)
 	if err != nil {
-		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
+		// Fail closed on 403 Forbidden for an installed CRD so unverifiable
+		// stateful quorum never permits node drains.
+		if kube.IsCRDAbsent(err) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("list %s: %w", gvr.Resource, err)

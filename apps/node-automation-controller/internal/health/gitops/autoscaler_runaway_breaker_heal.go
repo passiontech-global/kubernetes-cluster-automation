@@ -189,6 +189,12 @@ func (c *autoscalerRunawayBreakerCheck) maybePauseRunawayScalers(
 
 		case f.ref.hpa != nil:
 			hpa := f.ref.hpa
+			// Never patch a KEDA-managed HPA directly (e.g. when ScaledObject
+			// listing returned 403/unavailable) — KEDA immediately reverts HPA
+			// spec changes; only pause the owning ScaledObject.
+			if isKEDAManagedHPA(hpa) {
+				continue
+			}
 			if kube.EffectiveAnno(ctx, hpa, annoAutoscalerRunawayPaused) != "" {
 				continue
 			}

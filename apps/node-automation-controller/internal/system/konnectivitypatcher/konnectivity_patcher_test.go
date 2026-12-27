@@ -113,8 +113,8 @@ func TestKonnectivityDrifted(t *testing.T) {
 		}(), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := konnectivityDrifted(tc.ds); got != tc.drifted {
-				t.Fatalf("konnectivityDrifted=%v, want %v", got, tc.drifted)
+			if got := konnectivityDriftedFor(tc.ds, defaultKeepaliveTime.String()); got != tc.drifted {
+				t.Fatalf("konnectivityDriftedFor=%v, want %v", got, tc.drifted)
 			}
 		})
 	}

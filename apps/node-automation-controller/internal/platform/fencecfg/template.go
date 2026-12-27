@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -68,12 +70,85 @@ type SecretRef struct {
 // Template is the parsed read-only representation of one FenceAgentsRemediationTemplate CR.
 type Template struct {
 	Obj          *unstructured.Unstructured
+	Namespace    string
 	Key          string
 	Provider     string
 	Selector     labels.Selector
 	SharedParams map[string]string
 	NodePlugMap  map[string]string
 	SecretRefs   []SecretRef
+}
+
+// DefaultAllowedCADirs are the mounted CA directories accepted for ca-file
+// parameters in FenceAgentsRemediationTemplate CRs.
+var DefaultAllowedCADirs = []string{
+	"/etc/ssl/certs",
+	"/etc/pki",
+	"/var/run/secrets/kubernetes.io/serviceaccount",
+	"/etc/node-automation/ca",
+}
+
+// ValidateCAFilePath validates that raw is an absolute path located inside one
+// of allowedDirs (defaulting to DefaultAllowedCADirs) with no path-traversal
+// escape (including via symlinks when the target exists).
+func ValidateCAFilePath(raw string, allowedDirs ...string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if !filepath.IsAbs(trimmed) {
+		return "", fmt.Errorf("fencecfg: ca-file %q must be an absolute path", trimmed)
+	}
+	cleaned := filepath.Clean(trimmed)
+	dirs := allowedDirs
+	if len(dirs) == 0 {
+		dirs = DefaultAllowedCADirs
+	}
+	checkWithin := func(candidate string) bool {
+		for _, d := range dirs {
+			base := filepath.Clean(strings.TrimSpace(d))
+			if base == "" || !filepath.IsAbs(base) {
+				continue
+			}
+			rel, err := filepath.Rel(base, candidate)
+			if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return true
+			}
+		}
+		return false
+	}
+	if !checkWithin(cleaned) {
+		return "", fmt.Errorf("fencecfg: ca-file %q is outside allowed CA directories", trimmed)
+	}
+	// If the path exists on disk, also verify its symlink-resolved real path
+	// stays inside the allowed CA directories (or their resolved targets).
+	if realPath, err := filepath.EvalSymlinks(cleaned); err == nil {
+		allowedReal := make([]string, 0, len(dirs)*2)
+		for _, d := range dirs {
+			base := filepath.Clean(strings.TrimSpace(d))
+			if base == "" {
+				continue
+			}
+			allowedReal = append(allowedReal, base)
+			if rd, rerr := filepath.EvalSymlinks(base); rerr == nil && rd != base {
+				allowedReal = append(allowedReal, rd)
+			}
+		}
+		ok := false
+		for _, base := range allowedReal {
+			rel, rerr := filepath.Rel(base, realPath)
+			if rerr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return "", fmt.Errorf("fencecfg: ca-file %q symlink resolves outside allowed CA directories", trimmed)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", fmt.Errorf("fencecfg: resolve ca-file symlinks: %w", err)
+	}
+	return cleaned, nil
 }
 
 // NodeMatch captures the resolved FAR template, normalized provider, and plug
@@ -343,6 +418,7 @@ func ParseTemplate(obj *unstructured.Unstructured) Template {
 	}
 
 	defaultNS := cmp.Or(ns, metav1.NamespaceDefault)
+	out.Namespace = defaultNS
 	seenSecret := map[SecretRef]bool{}
 	addSecret := func(secNS, secName string) {
 		secName = strings.TrimSpace(secName)

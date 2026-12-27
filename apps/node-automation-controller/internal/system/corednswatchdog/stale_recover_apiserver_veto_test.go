@@ -6,6 +6,7 @@
 package corednswatchdog
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
 
@@ -79,6 +81,88 @@ func TestCoreDNSRecoverVetosWhenEndpointGuardQuarantinesBackendSlice(t *testing.
 	if testutil.PodExists(t, cs, corednsNS, "cdns-a") {
 		t.Fatal("stale pod should be evicted once apiserver-endpoint-guard clears quarantine")
 	}
+}
+
+func TestLoopRecoverAndNXDOMAINVetoOnAPIServerDegraded(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	quarantinedSlice := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: metav1.NamespaceDefault,
+			Name:      "kubernetes",
+			Labels:    map[string]string{discoveryv1.LabelServiceName: "kubernetes"},
+			Annotations: map[string]string{
+				kube.AnnoQuarantinedEndpoints: "10.0.0.2",
+			},
+		},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Endpoints: []discoveryv1.Endpoint{{
+			Addresses:  []string{"10.0.0.1"},
+			Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)},
+		}},
+	}
+
+	t.Run("loop recovery defers on apiserver degraded EndpointSlice", func(t *testing.T) {
+		pLoop := cdnsPod("cdns-loop", "10.0.0.1")
+		pLoop.UID = "uid-loop"
+		pLoop.Spec.NodeName = "w1"
+		pOK := cdnsPod("cdns-ok", "10.0.0.2")
+		pOK.Spec.NodeName = "w2"
+		cs := fake.NewSimpleClientset(quarantinedSlice, pLoop, pOK, cdnsDeployment(2, 2, nil))
+		w := newCDNSWatchdog(cs)
+		w.now = func() time.Time { return now }
+		if err := w.recoverLoopCrashPods(ctx, []string{"cdns-loop"},
+			map[string]types.UID{"cdns-loop": "uid-loop"},
+			map[string]string{"cdns-loop": "w1"}, 2); err != nil {
+			t.Fatalf("recoverLoopCrashPods: %v", err)
+		}
+		if !testutil.PodExists(t, cs, corednsNS, "cdns-loop") {
+			t.Fatal("loop recovery deleted CoreDNS pod while apiserver backend was quarantined")
+		}
+	})
+
+	t.Run("nxdomain bounce defers on apiserver degraded EndpointSlice", func(t *testing.T) {
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "apps",
+				Name:              "api",
+				CreationTimestamp: metav1.NewTime(now.Add(-5 * time.Minute)),
+			},
+			Spec: corev1.ServiceSpec{ClusterIP: "10.96.1.10"},
+		}
+		appSlice := &discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps",
+				Name:      "api-slice",
+				Labels:    map[string]string{discoveryv1.LabelServiceName: "api"},
+			},
+			AddressType: discoveryv1.AddressTypeIPv4,
+			Endpoints: []discoveryv1.Endpoint{{
+				Addresses:  []string{"10.244.1.5"},
+				Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)},
+			}},
+		}
+		pA := cdnsPod("cdns-a", "10.0.0.1")
+		pA.UID = "uid-a"
+		pB := cdnsPod("cdns-b", "10.0.0.2")
+		pB.UID = "uid-b"
+		cs := fake.NewSimpleClientset(quarantinedSlice, svc, appSlice, pA, pB, cdnsDeployment(2, 2, nil))
+		testutil.EmulateEviction(cs)
+		w := newCDNSWatchdog(cs)
+		w.now = func() time.Time { return now }
+		w.dnsNXDOMAINFn = func(_ context.Context, podIP, _ string) (bool, error) {
+			return podIP == "10.0.0.1", nil
+		}
+		if err := w.sweepNXDOMAINStale(ctx,
+			map[string]string{"cdns-a": "10.0.0.1", "cdns-b": "10.0.0.2"},
+			map[string]types.UID{"cdns-a": "uid-a", "cdns-b": "uid-b"},
+			map[string]string{"cdns-a": "w1", "cdns-b": "w2"},
+			map[string]*corev1.Pod{"cdns-a": pA, "cdns-b": pB}); err != nil {
+			t.Fatalf("sweepNXDOMAINStale: %v", err)
+		}
+		if !testutil.PodExists(t, cs, corednsNS, "cdns-a") {
+			t.Fatal("nxdomain bounce evicted CoreDNS pod while apiserver backend was quarantined")
+		}
+	})
 }
 
 func TestCoreDNSRecoverVetosOnUnreadyEndpointSliceBackend(t *testing.T) {

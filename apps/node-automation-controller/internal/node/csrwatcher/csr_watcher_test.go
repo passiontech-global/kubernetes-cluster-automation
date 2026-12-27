@@ -20,6 +20,7 @@ import (
 	certificatesv1 "k8s.io/api/certificates/v1"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -666,6 +667,78 @@ func TestCSRWatcherDryRunAndSelfHealDisabled(t *testing.T) {
 		}
 		if ok, _ := csrApproved(t, cs, "csr-disabled"); ok {
 			t.Fatal("csr-disabled approved despite passiontech.dev/self-heal=disabled")
+		}
+	})
+
+	t.Run("UpdateApproval error or forced auditor dry-run does not poison same-sweep gcSupersededCSRs", func(t *testing.T) {
+		base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		oldCSR := servingCSR(t, "csr-old", "n1", 2*time.Hour, []string{"n1"}, nil)
+		oldCSR.UID = "uid-old"
+		oldCSR.CreationTimestamp = metav1.NewTime(base.Add(-2 * time.Hour))
+		newCSR := servingCSR(t, "csr-new", "n1", 30*time.Minute, []string{"n1"}, nil)
+		newCSR.UID = "uid-new"
+		newCSR.CreationTimestamp = metav1.NewTime(base.Add(-30 * time.Minute))
+
+		// Case 1: UpdateApproval fails on csr-old -> csr-old stays Pending in csrs slice so GC deletes it.
+		csErr := fake.NewSimpleClientset(
+			oldCSR.DeepCopy(),
+			newCSR.DeepCopy(),
+			addressedNode("n1", corev1.NodeAddress{Type: corev1.NodeHostName, Address: "n1"}),
+		)
+		csErr.PrependReactor("update", "certificatesigningrequests", func(a clienttesting.Action) (bool, runtime.Object, error) {
+			if ua, ok := a.(clienttesting.UpdateAction); ok && ua.GetSubresource() == "approval" {
+				return true, nil, errors.New("approval failed")
+			}
+			return false, nil, nil
+		})
+		wErr := &csrWatcher{
+			cs:        csErr,
+			dyn:       testutil.NewDynamicClient(),
+			approve:   true,
+			gcEnabled: true,
+			queue:     "csr-watcher",
+			now:       shared.NewClock(func() time.Time { return base }),
+		}
+		if err := wErr.run(ctx); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if _, err := csErr.CertificatesV1().CertificateSigningRequests().Get(ctx, "csr-old", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected superseded csr-old GC-deleted after UpdateApproval failure (slice not poisoned), got err=%v", err)
+		}
+		if _, err := csErr.CertificatesV1().CertificateSigningRequests().Get(ctx, "csr-new", metav1.GetOptions{}); err != nil {
+			t.Fatalf("newest csr-new must be retained, got err=%v", err)
+		}
+
+		// Case 2: Forced global dry-run (-mode=auditor) suppresses both UpdateApproval and GC delete.
+		pol := heal.NewPolicy()
+		pol.ConfigureDryRun(true, nil)
+		csDry := fake.NewSimpleClientset(
+			oldCSR.DeepCopy(),
+			newCSR.DeepCopy(),
+			addressedNode("n1", corev1.NodeAddress{Type: corev1.NodeHostName, Address: "n1"}),
+		)
+		var mutations atomic.Int32
+		csDry.PrependReactor("update", "certificatesigningrequests", func(clienttesting.Action) (bool, runtime.Object, error) {
+			mutations.Add(1)
+			return false, nil, nil
+		})
+		csDry.PrependReactor("delete", "certificatesigningrequests", func(clienttesting.Action) (bool, runtime.Object, error) {
+			mutations.Add(1)
+			return false, nil, nil
+		})
+		wDry := &csrWatcher{
+			cs:        csDry,
+			policy:    pol,
+			approve:   true,
+			gcEnabled: true,
+			queue:     "csr-watcher",
+			now:       shared.NewClock(func() time.Time { return base }),
+		}
+		if err := wDry.run(ctx); err != nil {
+			t.Fatalf("auditor dry-run run: %v", err)
+		}
+		if mutations.Load() != 0 {
+			t.Fatalf("expected 0 mutations under forced dry-run, got %d", mutations.Load())
 		}
 	})
 }

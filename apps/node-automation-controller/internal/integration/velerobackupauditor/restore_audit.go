@@ -10,6 +10,7 @@ package velerobackupauditor
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -63,6 +64,7 @@ func (a *veleroBackupAuditor) auditRestores(ctx context.Context) error {
 	var earliestStart time.Time
 	restoresByNS := map[string]int{}
 	newestCompletedByNS := map[string]time.Time{}
+	hasFinishedOrAgedByNS := map[string]bool{}
 
 	err := a.veleroListEach(ctx, veleroRestoreGVR, func() {
 		a.seenStuckRestore.Begin()
@@ -71,17 +73,21 @@ func (a *veleroBackupAuditor) auditRestores(ctx context.Context) error {
 		earliestStart = time.Time{}
 		clear(restoresByNS)
 		clear(newestCompletedByNS)
+		clear(hasFinishedOrAgedByNS)
 	}, func(page []unstructured.Unstructured) error {
 		for i := range page {
 			r := &page[i]
 			ns, name := r.GetNamespace(), r.GetName()
 			phase, _ := k8smeta.NestedString(r.Object, "status", "phase")
 			restoresByNS[ns]++
+			doneAt := veleroRestoreCompletedAt(r)
 			if phase == "Completed" {
-				doneAt := veleroRestoreCompletedAt(r)
 				if prev, ok := newestCompletedByNS[ns]; !ok || doneAt.After(prev) {
 					newestCompletedByNS[ns] = doneAt
 				}
+			} else if phase == "Failed" || phase == "PartiallyFailed" || phase == "FailedValidation" ||
+				(!doneAt.IsZero() && now.Sub(doneAt) > veleroRestoreDrillMaxAge) {
+				hasFinishedOrAgedByNS[ns] = true
 			}
 			if phase == "Failed" || phase == "PartiallyFailed" {
 				log.Info("WARN: velero restore failed",
@@ -139,12 +145,21 @@ func (a *veleroBackupAuditor) auditRestores(ctx context.Context) error {
 			continue
 		}
 		newest, hasCompleted := newestCompletedByNS[ns]
-		if !hasCompleted || now.Sub(newest) <= veleroRestoreDrillMaxAge {
-			continue
+		var note string
+		if hasCompleted {
+			if now.Sub(newest) <= veleroRestoreDrillMaxAge {
+				continue
+			}
+			note = fmt.Sprintf("Velero restore drill in namespace %s is stale: newest Completed Restore was %s ago (>%s)",
+				ns, now.Sub(newest).Truncate(time.Hour), veleroRestoreDrillMaxAge)
+		} else {
+			if !hasFinishedOrAgedByNS[ns] {
+				continue
+			}
+			note = fmt.Sprintf("Velero restore drill in namespace %s is stale: %d Restore CR(s) present but none Completed",
+				ns, count)
 		}
 		a.seenRestoreStale.Set(veleroRestoreDrillStaleGauge, 1, ns, ns)
-		note := fmt.Sprintf("Velero restore drill in namespace %s is stale: newest Completed Restore was %s ago (>%s)",
-			ns, now.Sub(newest).Truncate(time.Hour), veleroRestoreDrillMaxAge)
 		log.Info("WARN: velero restore drill stale", "namespace", ns, "note", note)
 		if a.cs != nil {
 			drillEm.Emit(ctx, "restore-drill/"+ns, k8sevents.WarningEvent{
@@ -199,7 +214,9 @@ func (a *veleroBackupAuditor) bounceWedgedVeleroServer(ctx context.Context,
 		}, kube.Pods(a.cs, a.veleroInstallNS()))
 	}
 	if err != nil {
-		metrics.IncError(a.queue)
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			metrics.IncError(a.queue)
+		}
 		log.Error(err, "velero server pod list failed — bounce skipped",
 			"namespace", a.veleroInstallNS(), "stuckRestores", stuckCount)
 		return
@@ -238,7 +255,9 @@ func (a *veleroBackupAuditor) bounceWedgedVeleroServer(ctx context.Context,
 		return
 	}
 	if err != nil {
-		metrics.IncError(a.queue)
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			metrics.IncError(a.queue)
+		}
 		log.Error(err, "velero server pod eviction failed",
 			"pod", target.Namespace+"/"+target.Name)
 		return

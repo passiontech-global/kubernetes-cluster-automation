@@ -139,7 +139,7 @@ func (c *otelColGuardCheck) healDegradedPods(
 			AllowUnowned:     true,
 			UseTargetBreaker: true,
 		}) {
-		case probefw.EvictUnverifiable, probefw.EvictDryRun, probefw.EvictApplied:
+		case probefw.EvictUnverifiable, probefw.EvictDryRun, probefw.EvictApplied, probefw.EvictForbidden:
 			return
 		}
 	}

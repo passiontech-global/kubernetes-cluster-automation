@@ -1,0 +1,257 @@
+// cel_map_reinvocation_test.go — Wave 3 P2 #15 (global #22) unit tests for
+// MutatingAdmissionPolicy reinvocationPolicy: IfNeeded overlap detection
+// (policy<->policy and policy<->MWC), CEL runtime cost budget exhaustion
+// correlation, observe-only defaults, and the opt-in reinvocation circuit
+// breaker + auto-restore.
+package celpolicy
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
+	admissionv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/utils/ptr"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
+)
+
+func testReinvocMAP(name string, reinvoc admissionv1.ReinvocationPolicyType, resource string, annos map[string]string) *admissionv1.MutatingAdmissionPolicy {
+	fp := admissionv1.Fail
+	return &admissionv1.MutatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        name,
+			UID:         types.UID("uid-map-" + name),
+			Annotations: annos,
+		},
+		Spec: admissionv1.MutatingAdmissionPolicySpec{
+			FailurePolicy:      &fp,
+			ReinvocationPolicy: reinvoc,
+			MatchConstraints: &admissionv1.MatchResources{
+				ResourceRules: []admissionv1.NamedRuleWithOperations{{
+					RuleWithOperations: admissionv1.RuleWithOperations{
+						Operations: []admissionv1.OperationType{admissionv1.Create, admissionv1.Update},
+						Rule: admissionv1.Rule{
+							APIGroups:   []string{""},
+							APIVersions: []string{"v1"},
+							Resources:   []string{resource},
+						},
+					},
+				}},
+			},
+		},
+	}
+}
+
+func testIfNeededMWC(cfgName, hookName, resource string) *admissionv1.MutatingWebhookConfiguration {
+	return &admissionv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: cfgName,
+			UID:  types.UID("uid-mwc-" + cfgName),
+		},
+		Webhooks: []admissionv1.MutatingWebhook{{
+			Name:               hookName,
+			ReinvocationPolicy: ptr.To(admissionv1.IfNeededReinvocationPolicy),
+			Rules: []admissionv1.RuleWithOperations{{
+				Operations: []admissionv1.OperationType{admissionv1.Create},
+				Rule: admissionv1.Rule{
+					APIGroups:   []string{""},
+					APIVersions: []string{"v1"},
+					Resources:   []string{resource},
+				},
+			}},
+		}},
+	}
+}
+
+func TestCELMAPReinvocationOverlapObserveOnly(t *testing.T) {
+	celMAPReinvocationOverlapGauge.Reset()
+	celMAPReinvocationBrokenGauge.Reset()
+	t.Cleanup(func() {
+		celMAPReinvocationOverlapGauge.Reset()
+		celMAPReinvocationBrokenGauge.Reset()
+	})
+	t.Setenv("CEL_POLICY_MODE", "enforce")
+	t.Setenv("CEL_POLICY_CRITICAL_NS_ENFORCE_ENABLED", "false")
+	t.Setenv("CEL_POLICY_CIRCUIT_BREAKER_ENABLED", "false")
+
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	mapA := testReinvocMAP("map-a", admissionv1.IfNeededReinvocationPolicy, "pods", nil)
+	mapB := testReinvocMAP("map-b", admissionv1.IfNeededReinvocationPolicy, "pods", nil)
+	mapDisjoint := testReinvocMAP("map-cm", admissionv1.IfNeededReinvocationPolicy, "configmaps", nil)
+	mapNever := testReinvocMAP("map-never", admissionv1.NeverReinvocationPolicy, "pods", nil)
+	mwc := testIfNeededMWC("mwc-pod", "mutate-pod.example.com", "pods")
+	costEvent := &corev1.Event{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "ev-map-a-cost"},
+		Type:       corev1.EventTypeWarning,
+		Reason:     "FailedAdmission",
+		Message:    "CEL runtime cost budget exceeded during evaluation",
+		InvolvedObject: corev1.ObjectReference{
+			Kind: "MutatingAdmissionPolicy",
+			Name: "map-a",
+		},
+		LastTimestamp: metav1.NewTime(now.Add(-2 * time.Minute)),
+	}
+
+	cs := fake.NewSimpleClientset(mapA, mapB, mapDisjoint, mapNever, mwc, costEvent)
+	g := &guardstate.Guard{
+		CS:                               cs,
+		Queue:                            "admission-webhook-guard",
+		Now:                              func() time.Time { return now },
+		CELMAPReinvocationBreakerEnabled: false, // default observe-only
+	}
+	var s Sweeper
+	if err := s.Sweep(t.Context(), g.TakeSnapshot(t.Context())); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+
+	// Policy <-> Policy and Policy <-> MWC gauges emitted.
+	if got := promtestutil.ToFloat64(celMAPReinvocationOverlapGauge.WithLabelValues("map-a", mapPeerKindPolicy, "map-b")); got != 1 {
+		t.Fatalf("map-a <-> map-b overlap gauge = %v, want 1", got)
+	}
+	if got := promtestutil.ToFloat64(celMAPReinvocationOverlapGauge.WithLabelValues("map-a", mapPeerKindWebhook, "mwc-pod/mutate-pod.example.com")); got != 1 {
+		t.Fatalf("map-a <-> mwc overlap gauge = %v, want 1", got)
+	}
+	if got := promtestutil.ToFloat64(celMAPReinvocationOverlapGauge.WithLabelValues("map-cm", mapPeerKindPolicy, "map-a")); got != 0 {
+		t.Fatalf("disjoint map-cm must not report overlap, got %v", got)
+	}
+	if got := promtestutil.ToFloat64(celMAPReinvocationOverlapGauge.WithLabelValues("map-never", mapPeerKindPolicy, "map-a")); got != 0 {
+		t.Fatalf("Never policy must not report overlap, got %v", got)
+	}
+
+	// Default observe-only must NOT mutate reinvocationPolicy even with active cost-budget event.
+	gotA, err := cs.AdmissionregistrationV1().MutatingAdmissionPolicies().Get(t.Context(), "map-a", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotA.Spec.ReinvocationPolicy != admissionv1.IfNeededReinvocationPolicy {
+		t.Fatalf("observe-only default mutated reinvocationPolicy to %q", gotA.Spec.ReinvocationPolicy)
+	}
+	if got := promtestutil.ToFloat64(celMAPReinvocationBrokenGauge.WithLabelValues("map-a")); got != 0 {
+		t.Fatalf("observe-only must not set broken gauge, got %v", got)
+	}
+
+	// Warning Event emitted mentioning overlap and cost budget exhaustion.
+	evs, err := cs.EventsV1().Events("default").List(t.Context(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundCostNote := false
+	for _, ev := range evs.Items {
+		if ev.Reason == celMAPReinvocationOverlapEventReason && ev.Regarding.Name == "map-a" {
+			if strings.Contains(ev.Note, "cost budget") {
+				foundCostNote = true
+			}
+		}
+	}
+	if !foundCostNote {
+		t.Fatalf("expected CELMAPReinvocationOverlap Warning Event for map-a with cost budget detail, got %+v", evs.Items)
+	}
+}
+
+func TestCELMAPReinvocationBreakerTripProtectAndAutoRestore(t *testing.T) {
+	celMAPReinvocationOverlapGauge.Reset()
+	celMAPReinvocationBrokenGauge.Reset()
+	t.Cleanup(func() {
+		celMAPReinvocationOverlapGauge.Reset()
+		celMAPReinvocationBrokenGauge.Reset()
+	})
+	t.Setenv("CEL_POLICY_MODE", "enforce")
+	t.Setenv("CEL_POLICY_CRITICAL_NS_ENFORCE_ENABLED", "false")
+	t.Setenv("CEL_POLICY_CIRCUIT_BREAKER_ENABLED", "false")
+
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	promActive := true
+	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		q := r.FormValue("query")
+		if promActive && strings.Contains(q, "apiserver_mutating_admission_policy_check_total") {
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"policy":"map-a"},"value":[1700000000,"0.5"]}]}}`)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+	}))
+	defer promSrv.Close()
+
+	mapA := testReinvocMAP("map-a", admissionv1.IfNeededReinvocationPolicy, "pods", nil)
+	mapProtected := testReinvocMAP("map-protected", admissionv1.IfNeededReinvocationPolicy, "pods", map[string]string{
+		kube.AnnoWebhookNeverFailOpen: "true",
+	})
+	mapAllowlisted := testReinvocMAP("disallow-privileged-containers", admissionv1.IfNeededReinvocationPolicy, "pods", nil)
+	cs := fake.NewSimpleClientset(mapA, mapProtected, mapAllowlisted)
+
+	g := &guardstate.Guard{
+		CS:                               cs,
+		Queue:                            "admission-webhook-guard",
+		Now:                              func() time.Time { return now },
+		PromEndpoint:                     promSrv.URL + "/api/v1/query",
+		PromClient:                       promq.Client{HTTP: promSrv.Client(), Timeout: 5 * time.Second},
+		CELMAPReinvocationBreakerEnabled: true,
+	}
+	var s Sweeper
+
+	// Sweep 1: map-a overlaps map-protected/map-allowlisted AND PromQL reports cost/eval errors on map-a.
+	// map-a must trip IfNeeded -> Never; protected & allowlisted policies must stay IfNeeded!
+	if err := s.Sweep(t.Context(), g.TakeSnapshot(t.Context())); err != nil {
+		t.Fatalf("Sweep 1: %v", err)
+	}
+	gotA, _ := cs.AdmissionregistrationV1().MutatingAdmissionPolicies().Get(t.Context(), "map-a", metav1.GetOptions{})
+	if gotA.Spec.ReinvocationPolicy != admissionv1.NeverReinvocationPolicy {
+		t.Fatalf("map-a reinvocationPolicy = %q, want Never", gotA.Spec.ReinvocationPolicy)
+	}
+	if gotA.Annotations[celMAPReinvocationBrokenAnno] == "" {
+		t.Fatal("expected celMAPReinvocationBrokenAnno stamped on map-a")
+	}
+	if got := promtestutil.ToFloat64(celMAPReinvocationBrokenGauge.WithLabelValues("map-a")); got != 1 {
+		t.Fatalf("broken gauge for map-a = %v, want 1", got)
+	}
+
+	for _, name := range []string{"map-protected", "disallow-privileged-containers"} {
+		got, _ := cs.AdmissionregistrationV1().MutatingAdmissionPolicies().Get(t.Context(), name, metav1.GetOptions{})
+		if got.Spec.ReinvocationPolicy != admissionv1.IfNeededReinvocationPolicy {
+			t.Fatalf("protected policy %s was mutated to %q", name, got.Spec.ReinvocationPolicy)
+		}
+	}
+
+	// Disable breaker knob and clear PromQL errors -> RestoreOnly parity must still
+	// auto-restore map-a to IfNeeded after 2 consecutive clean sweeps!
+	promActive = false
+	g.CELMAPReinvocationBreakerEnabled = false
+
+	// Clean sweep 1 (streak=1 < 2): still broken.
+	now = now.Add(5 * time.Minute)
+	if err := s.Sweep(t.Context(), g.TakeSnapshot(t.Context())); err != nil {
+		t.Fatalf("Sweep 2: %v", err)
+	}
+	gotA, _ = cs.AdmissionregistrationV1().MutatingAdmissionPolicies().Get(t.Context(), "map-a", metav1.GetOptions{})
+	if gotA.Spec.ReinvocationPolicy != admissionv1.NeverReinvocationPolicy {
+		t.Fatalf("expected map-a to wait 2 clean sweeps before restoring, got %q", gotA.Spec.ReinvocationPolicy)
+	}
+
+	// Clean sweep 2 (streak=2): restores to IfNeeded and clears annotation + broken gauge.
+	now = now.Add(5 * time.Minute)
+	if err := s.Sweep(t.Context(), g.TakeSnapshot(t.Context())); err != nil {
+		t.Fatalf("Sweep 3: %v", err)
+	}
+	gotA, _ = cs.AdmissionregistrationV1().MutatingAdmissionPolicies().Get(t.Context(), "map-a", metav1.GetOptions{})
+	if gotA.Spec.ReinvocationPolicy != admissionv1.IfNeededReinvocationPolicy {
+		t.Fatalf("expected map-a auto-restored to IfNeeded, got %q", gotA.Spec.ReinvocationPolicy)
+	}
+	if gotA.Annotations[celMAPReinvocationBrokenAnno] != "" {
+		t.Fatalf("expected celMAPReinvocationBrokenAnno cleared on restore, got %q", gotA.Annotations[celMAPReinvocationBrokenAnno])
+	}
+	if got := promtestutil.ToFloat64(celMAPReinvocationBrokenGauge.WithLabelValues("map-a")); got != 0 {
+		t.Fatalf("expected broken gauge pruned after restore, got %v", got)
+	}
+}

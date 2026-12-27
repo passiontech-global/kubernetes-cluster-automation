@@ -98,8 +98,8 @@ func TestPVCLifecycleCSINodeHysteresisTaintAndAutoUntaint(t *testing.T) {
 		t.Fatal("expected [80%, 90%) hysteresis band to retain CSI pressure taint")
 	}
 
-	// Drop to 7/10 (<80%) even with NODE_AUTOMATION_CSINODE_TAINT_ENABLED="false":
-	// recovery auto-untaint still runs.
+	// Drop to 7/10 (<80%) with NODE_AUTOMATION_CSINODE_TAINT_ENABLED="false":
+	// must NOT untaint when taint gate is disabled.
 	_ = cs.StorageV1().VolumeAttachments().Delete(t.Context(), "va-ebs.csi.aws.com-7", metav1.DeleteOptions{})
 	t.Setenv("NODE_AUTOMATION_CSINODE_TAINT_ENABLED", "false")
 	pDisabled := probetest.NewDeps(cs, probetest.OpDyn())
@@ -107,8 +107,19 @@ func TestPVCLifecycleCSINodeHysteresisTaintAndAutoUntaint(t *testing.T) {
 	chkDisabled := NewPVCLifecycleGuardCheck(pDisabled).(*probefw.ManagedCheck)
 	_ = probetest.Drive(t, t.Context(), chkDisabled.Deps(), chkDisabled)
 	gotNode, _ = cs.CoreV1().Nodes().Get(t.Context(), "worker-csi-hyst", metav1.GetOptions{})
+	if !kube.HasTaint(gotNode.Spec.Taints, csiVolumePressureTaint) {
+		t.Fatalf("expected <80%% recovery NOT to untaint when taint gate is false, got %v", gotNode.Spec.Taints)
+	}
+
+	// With NODE_AUTOMATION_CSINODE_TAINT_ENABLED="true": <80% auto-untaints.
+	t.Setenv("NODE_AUTOMATION_CSINODE_TAINT_ENABLED", "true")
+	pEnabled := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(pEnabled, now.Add(2*time.Minute))
+	chkEnabled := NewPVCLifecycleGuardCheck(pEnabled).(*probefw.ManagedCheck)
+	_ = probetest.Drive(t, t.Context(), chkEnabled.Deps(), chkEnabled)
+	gotNode, _ = cs.CoreV1().Nodes().Get(t.Context(), "worker-csi-hyst", metav1.GetOptions{})
 	if kube.HasTaint(gotNode.Spec.Taints, csiVolumePressureTaint) {
-		t.Fatalf("expected <80%% recovery to untaint even when taint gate is false, got %v", gotNode.Spec.Taints)
+		t.Fatalf("expected <80%% recovery to untaint when taint gate is true, got %v", gotNode.Spec.Taints)
 	}
 }
 

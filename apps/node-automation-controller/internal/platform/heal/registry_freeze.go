@@ -190,13 +190,17 @@ func (p *Policy) DegradedRegistries(now time.Time) []string {
 
 // RegistryFreezeBlocksPod reports whether non-emergency evictions or bounces of
 // pod should be deferred at now because one or more of its container images
-// pull from a currently auth-degraded registry.
+// pull from a currently auth-degraded registry (or because -mode=healer lacks
+// fresh cross-process safety verdicts from auditor).
 func (p *Policy) RegistryFreezeBlocksPod(pod *corev1.Pod, now time.Time) bool {
 	if p == nil || pod == nil {
 		return false
 	}
 	if now.IsZero() {
 		now = time.Now()
+	}
+	if !p.IsCrossProcessSafetyFresh(now) {
+		return true
 	}
 	st := p.registryFreeze.Load()
 	if st == nil || st.disabled || len(st.degraded) == 0 {
@@ -228,6 +232,66 @@ func (p *Policy) RegistryFreezeBlocksPod(pod *corev1.Pod, now time.Time) bool {
 		}
 	}
 	return false
+}
+
+func (p *Policy) snapshotDegradedRegistries(now time.Time) map[string]int64 {
+	if p == nil {
+		return nil
+	}
+	st := p.registryFreeze.Load()
+	if st == nil || st.disabled || len(st.degraded) == 0 {
+		return nil
+	}
+	out := make(map[string]int64, len(st.degraded))
+	for reg, exp := range st.degraded {
+		if now.Before(exp) {
+			out[reg] = exp.UTC().UnixNano()
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (p *Policy) hydrateDegradedRegistries(degraded map[string]int64, now time.Time) {
+	if p == nil {
+		return
+	}
+	p.registryFreezeMu.Lock()
+	defer p.registryFreezeMu.Unlock()
+
+	cur := p.registryFreeze.Load()
+	ttl := DefaultRegistryAuthFreezeTTL
+	if cur != nil && cur.ttl > 0 {
+		ttl = cur.ttl
+	}
+	if cur != nil && cur.disabled {
+		return
+	}
+	if len(degraded) == 0 {
+		p.registryFreeze.Store(&registryFreezeState{
+			disabled: false,
+			ttl:      ttl,
+		})
+		return
+	}
+	next := make(map[string]time.Time, len(degraded))
+	for reg, expNS := range degraded {
+		norm := normalizeRegistryName(reg)
+		if norm == "" || expNS <= 0 {
+			continue
+		}
+		exp := time.Unix(0, expNS).UTC()
+		if now.Before(exp) {
+			next[norm] = exp
+		}
+	}
+	p.registryFreeze.Store(&registryFreezeState{
+		disabled: false,
+		ttl:      ttl,
+		degraded: next,
+	})
 }
 
 func normalizeRegistryName(raw string) string {

@@ -275,6 +275,7 @@ func (p *rabbitMQSuspendedCheck) run(ctx context.Context, sc *probefw.SweepConte
 			Cooldown:          rabbitHealCooldown,
 			Now:               now,
 			SkipDefaultMetric: true,
+			RefundOnForbidden: true,
 		}) != probefw.DeleteApplied {
 			continue
 		}

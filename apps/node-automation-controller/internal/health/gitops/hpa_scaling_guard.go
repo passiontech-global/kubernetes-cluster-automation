@@ -33,6 +33,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -143,6 +144,14 @@ func (p *hpaScalingGuardCheck) run(ctx context.Context, sc *probefw.SweepContext
 		emptyPosture.Close(&p.customPostureEmitted, hpaCustomMetricPostureGauge.DeleteLabelValues)
 		return rep.Result(sc.Check.Emitted(), hpaScalingUnhealthyGauge.DeleteLabelValues,
 			"hpas scaling-unhealthy: ", ", ")
+	case apierrors.IsForbidden(err):
+		log.V(1).Info("hpa list skipped (403)", "error", err)
+		maxRep.CarryLedger(&p.maxSaturatedEmitted, "hpa list forbidden (403)")
+		maxRep.Close(&p.maxSaturatedEmitted, hpaMaxReplicasSaturatedGauge.DeleteLabelValues)
+		var emptyPosture probefw.SweepReport
+		emptyPosture.CarryLedger(&p.customPostureEmitted, "hpa list forbidden (403)")
+		emptyPosture.Close(&p.customPostureEmitted, hpaCustomMetricPostureGauge.DeleteLabelValues)
+		return sc.CarryFinish("hpa list forbidden (403)")
 	case err != nil:
 		return probefw.Result{Infra: fmt.Errorf("list hpas: %w", err)}
 	}
@@ -207,8 +216,8 @@ func (p *hpaScalingGuardCheck) run(ctx context.Context, sc *probefw.SweepContext
 	if len(unhealthy) > 0 {
 		if grantSpent {
 			log.Info("SKIP: heal budget already spent this sweep — metrics-server bounce deferred")
-		} else {
-			p.maybeBounceMetricsServer(ctx, log, now)
+		} else if p.maybeBounceMetricsServer(ctx, log, now) {
+			grantSpent = true
 		}
 		p.emitHPAEvent(ctx, log, rep.Findings(), now)
 	}
@@ -319,12 +328,16 @@ func (p *hpaScalingGuardCheck) rescueZeroTarget(ctx context.Context,
 // (an all-unready set is an apiserver/network problem a pod
 // bounce cannot fix), gated on the shared heal cooldown.
 func (p *hpaScalingGuardCheck) maybeBounceMetricsServer(ctx context.Context,
-	log logr.Logger, now time.Time) {
+	log logr.Logger, now time.Time) bool {
 
 	pods, err := p.AllPods(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("metrics-server bounce pod list skipped (403)", "error", err)
+			return false
+		}
 		p.IncError(ctx)
-		return
+		return false
 	}
 	var unready []*corev1.Pod
 	ready := false
@@ -354,13 +367,13 @@ func (p *hpaScalingGuardCheck) maybeBounceMetricsServer(ctx context.Context,
 		unready = append(unready, pod)
 	}
 	if !ready || len(unready) == 0 {
-		return
+		return false
 	}
 	slices.SortFunc(unready, func(a, b *corev1.Pod) int {
 		return strings.Compare(a.Name, b.Name)
 	})
 	target := unready[0]
-	p.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameHPAScalingGuard, TargetKey: kube.PodControllerKey(target), Pod: target, Cooldown: hpaMSBounceCooldown, Now: now})
+	return p.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameHPAScalingGuard, TargetKey: kube.PodControllerKey(target), Pod: target, Cooldown: hpaMSBounceCooldown, Now: now})
 }
 
 // emitHPAEvent fires ONE deduped Warning event per window naming

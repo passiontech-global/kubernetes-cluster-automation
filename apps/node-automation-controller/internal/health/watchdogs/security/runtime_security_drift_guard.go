@@ -433,7 +433,16 @@ func (g *runtimeSecurityDriftGuard) auditClusterAdminRBAC(
 ) bool {
 	crbs, err := sc.Deps.AllClusterRoleBindings(ctx)
 	if err != nil {
-		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
+		if apierrors.IsForbidden(err) {
+			sc.Log.V(1).Info("ClusterRoleBinding list skipped (403) in runtime-security-drift-guard", "error", err)
+			// Preserve previously emitted RBAC drift gauges on 403 so a transient
+			// RBAC denial never wipes live cluster-admin drift series.
+			for k, lv := range g.rbacEmitted.Last() {
+				rbacRep.Carry(k, lv)
+			}
+			return false
+		}
+		if kube.IsCRDAbsent(err) {
 			sc.Log.V(1).Info("ClusterRoleBinding list skipped in runtime-security-drift-guard", "error", err)
 			return false
 		}

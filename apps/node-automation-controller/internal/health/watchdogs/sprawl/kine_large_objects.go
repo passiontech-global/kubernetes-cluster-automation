@@ -13,6 +13,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -123,6 +124,15 @@ func (p *apiObjectSprawlReportGCCheck) auditKineLargeObjects(ctx context.Context
 	// sweep. Flush happens once, after the last source returns.
 	var hits []kineLargeHit
 	var crdCensus kineCRDCensus
+	crdCensusOK := false
+	log := logf.FromContext(ctx)
+	carryKind := func(kind string) {
+		for k, lv := range p.emittedLargeObjects.Last() {
+			if len(lv) > 0 && lv[0] == kind {
+				kineRep.Carry(k, lv)
+			}
+		}
+	}
 
 	// Stream pages instead of materializing the whole census — a
 	// cluster-wide ConfigMap+Secret list is the biggest read this
@@ -144,7 +154,12 @@ func (p *apiObjectSprawlReportGCCheck) auditKineLargeObjects(ctx context.Context
 			return nil
 		})
 	if err != nil {
-		return fmt.Errorf("list configmaps: %w", err)
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("skip: configmap large-object audit forbidden (403)", "error", err)
+			carryKind("configmap")
+		} else {
+			return fmt.Errorf("list configmaps: %w", err)
+		}
 	}
 	err = kube.ListEach(ctx,
 		metav1.ListOptions{Limit: probefw.HealthListPageSize, ResourceVersion: "0"},
@@ -166,7 +181,12 @@ func (p *apiObjectSprawlReportGCCheck) auditKineLargeObjects(ctx context.Context
 			return nil
 		})
 	if err != nil {
-		return fmt.Errorf("list secrets: %w", err)
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("skip: secret large-object audit forbidden (403)", "error", err)
+			carryKind("secret")
+		} else {
+			return fmt.Errorf("list secrets: %w", err)
+		}
 	}
 
 	// CRD-backed kinds — the same row-size guard over the object
@@ -175,37 +195,41 @@ func (p *apiObjectSprawlReportGCCheck) auditKineLargeObjects(ctx context.Context
 	// install descriptors, Argo Application specs and Flux
 	// HelmCharts. The small lists earn an exact measure per item. An
 	// absent CRD/API resource skips quietly
-	// (IsNotFound/IsNoMatchError); any other read failure is infra —
-	// the caller bails before the ledger Close so live series are
-	// never pruned on a flap.
+	// (IsNotFound/IsNoMatchError); 403 Forbidden skips that kind cleanly
+	// without aborting CRD/Node/Lease/ledger closes; any other read
+	// failure is infra.
 	for _, rk := range kineLargeObjectCRDGVRs {
 		if rk.gvr == k8smeta.GVRCustomResourceDefinition {
-			// CRDs are NOT re-listed as full objects here anymore:
-			// the manager's informer cache strips their OpenAPI
-			// schemas on the way in and records each object's full
-			// serialized size into kube.CRDSizeIndex before the
-			// strip — the census reads (name, RV) → size from that
-			// side table via a metadata-only name+RV list, so the
-			// cycle pays kilobytes where the legacy full-object
-			// pages pushed tens of MB through the apiserver/Kine
-			// path. A table miss (informer lag on a just-created
-			// CRD, or an unwired cache in tests) measures that one
-			// object live — the identical legacy measure, so the
-			// gauge bytes never change for unchanged objects.
 			if p.Dyn == nil {
 				return fmt.Errorf("list %s: no dynamic client", rk.gvr.Resource)
 			}
-			var err error
-			crdCensus, err = p.auditKineCRDSize(ctx, &hits)
-			if err != nil {
-				return err
+			var cerr error
+			crdCensus, cerr = p.auditKineCRDSize(ctx, &hits)
+			if cerr != nil {
+				if apierrors.IsForbidden(cerr) {
+					log.V(1).Info("skip: CRD large-object audit forbidden (403)", "error", cerr)
+					carryKind(rk.kind)
+					for k, lv := range p.emittedCRDGroupBytes.Last() {
+						crdGroupRep.Carry(k, lv)
+					}
+					for k, lv := range p.emittedCRDBudget.Last() {
+						crdBudgetRep.Carry(k, lv)
+					}
+					continue
+				}
+				return cerr
 			}
+			crdCensusOK = true
 			continue
 		}
 		items, err := p.AllUnstructured(ctx, rk.gvr)
 		switch {
 		case kube.IsCRDAbsent(err):
 			continue // CRD/API absent on this cluster — skip silently
+		case apierrors.IsForbidden(err):
+			log.V(1).Info("skip: large-object CRD audit forbidden (403)", "resource", rk.gvr.Resource, "error", err)
+			carryKind(rk.kind)
+			continue
 		case err != nil:
 			return fmt.Errorf("list %s: %w", rk.gvr.Resource, err)
 		}
@@ -216,9 +240,7 @@ func (p *apiObjectSprawlReportGCCheck) auditKineLargeObjects(ctx context.Context
 		}
 	}
 
-	// All three read sources returned — publish the buffered hits:
-	// gauge tuples on kineRep (the kine gauge's own scope) plus a
-	// finding per hit on the shared verdict.
+	// Publish buffered hits: gauge tuples on kineRep plus findings on objects.
 	for _, h := range hits {
 		kineRep.Set(kineLargeObjectBytesGauge, float64(h.size),
 			h.kind+"/"+h.ns+"/"+h.name,
@@ -229,7 +251,9 @@ func (p *apiObjectSprawlReportGCCheck) auditKineLargeObjects(ctx context.Context
 
 	// G5 Tier 1 & Tier 2: aggregate CRD OpenAPI budget (works on all clusters
 	// including hosted-k0smotron) + optional kube-apiserver RSS correlation.
-	p.evaluateKineCRDOpenAPIBudget(ctx, crdCensus, objects, kineRep, crdGroupRep, crdBudgetRep)
+	if crdCensusOK {
+		p.evaluateKineCRDOpenAPIBudget(ctx, crdCensus, objects, kineRep, crdGroupRep, crdBudgetRep)
+	}
 	return nil
 }
 

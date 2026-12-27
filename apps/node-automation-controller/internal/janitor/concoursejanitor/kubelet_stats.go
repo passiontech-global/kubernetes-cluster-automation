@@ -76,7 +76,7 @@ func (j *concourseWorkdirJanitor) readStatsMetered(ctx context.Context, pod *cor
 		// Fail-open is deliberate, but a persistently-broken
 		// stats/summary path must show up on the error metric —
 		// every pod will blind-wipe until it is fixed.
-		if meter {
+		if meter && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 			metrics.IncError(j.queue)
 		}
 		logf.FromContext(ctx).Info(
@@ -125,10 +125,11 @@ func (j *concourseWorkdirJanitor) readStatsMetered(ctx context.Context, pod *cor
 		}
 	}
 	// workdir = nodefs_used - baseline. Baseline comes from the
-	// annotation when it is a non-negative integer (bash case-match
-	// `''|*[!0-9]*`), else imageFs_used + 32GiB for OS/k0s/other pods.
+	// annotation when it is a non-negative integer fitting in int64
+	// (63-bit parse avoids uint64->int64 sign-wrap overflow; matches
+	// bash `''|*[!0-9]*`), else imageFs_used + 32GiB for OS/k0s/other pods.
 	var wd int64
-	switch base, err := strconv.ParseUint(pod.Annotations[cjBaselineAnno], 10, 64); {
+	switch base, err := strconv.ParseUint(pod.Annotations[cjBaselineAnno], 10, 63); {
 	case err == nil:
 		wd = s.usedGiB - int64(base)
 	case imgUsed >= 0:

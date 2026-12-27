@@ -19,6 +19,8 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
+const rwoDeadlockMaxHealsPerSweep = 3
+
 func isRWOPVC(pvc *corev1.PersistentVolumeClaim) bool {
 	for _, m := range pvc.Spec.AccessModes {
 		if m == corev1.ReadWriteOnce || m == corev1.ReadWriteOncePod {
@@ -150,6 +152,7 @@ func (c *pvcLifecycleGuardCheck) scanRWORollingUpdateDeadlocks(
 	}
 
 	rwoKeep := map[string]bool{}
+	rwoHealedCount := 0
 	for _, pvc := range pendRWO {
 		pvcKey := pvc.Namespace + "/" + pvc.Name
 		claimPods := podsByPVC[pvcKey]
@@ -238,8 +241,10 @@ func (c *pvcLifecycleGuardCheck) scanRWORollingUpdateDeadlocks(
 				ReportingInstance: c.Name,
 			})
 
-		if c.rwoHealEnabled {
-			c.maybeDeleteOldRWOPod(ctx, log, now, dep.Name, oldPod)
+		if c.rwoHealEnabled && rwoHealedCount < rwoDeadlockMaxHealsPerSweep {
+			if c.maybeDeleteOldRWOPod(ctx, log, now, dep, oldPod) {
+				rwoHealedCount++
+			}
 		}
 	}
 	c.rwoSeen.Prune(func(k string) bool { return rwoKeep[k] })
@@ -249,15 +254,42 @@ func (c *pvcLifecycleGuardCheck) maybeDeleteOldRWOPod(
 	ctx context.Context,
 	log logr.Logger,
 	now time.Time,
-	depName string,
+	dep *appsv1.Deployment,
 	oldPod *corev1.Pod,
-) {
-	ck := probefw.SelfHealKey(CheckNamePVCLifecycleGuard, "rwo/"+oldPod.Namespace+"/"+depName)
+) bool {
+	// Live GET/UID confirmation before deleting the old RWO-holding pod so a
+	// pod recreated, terminating, or already gone since snapshot is skipped.
+	livePod := oldPod
+	if c.CS != nil {
+		fetched, err := c.CS.CoreV1().Pods(oldPod.Namespace).Get(ctx, oldPod.Name, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+				log.V(1).Info("SKIP: old RWO pod live confirm skipped",
+					"pod", oldPod.Namespace+"/"+oldPod.Name, "error", err)
+				return false
+			}
+			c.IncError(ctx)
+			log.Error(err, "old RWO pod live confirm failed", "pod", oldPod.Namespace+"/"+oldPod.Name)
+			return false
+		}
+		if (oldPod.UID != "" && fetched.UID != oldPod.UID) ||
+			fetched.DeletionTimestamp != nil ||
+			fetched.Status.Phase == corev1.PodSucceeded ||
+			fetched.Status.Phase == corev1.PodFailed {
+			log.Info("SKIP: old RWO pod changed state since snapshot",
+				"pod", oldPod.Namespace+"/"+oldPod.Name)
+			return false
+		}
+		livePod = fetched
+	}
+
+	ck := probefw.SelfHealKey(CheckNamePVCLifecycleGuard, "rwo/"+livePod.Namespace+"/"+dep.Name)
 	if c.DeletePodHealOutcome(ctx, log, probefw.PodHealOpts{
 		Check:             CheckNamePVCLifecycleGuard,
 		HealKey:           ck,
-		TargetKey:         "rwo/" + oldPod.Namespace + "/" + depName,
-		Pod:               oldPod,
+		TargetKey:         "rwo/" + livePod.Namespace + "/" + dep.Name,
+		Pod:               livePod,
+		OwnerObj:          dep,
 		Heals:             &c.rwoHeals,
 		Cooldown:          rwoDeadlockHealCooldown,
 		Now:               now,
@@ -265,6 +297,8 @@ func (c *pvcLifecycleGuardCheck) maybeDeleteOldRWOPod(
 		RefundOnForbidden: true,
 	}) == probefw.DeleteApplied {
 		log.Info("ACTION: deleted old RWO-holding pod to unblock Deployment RollingUpdate",
-			"pod", oldPod.Namespace+"/"+oldPod.Name, "deployment", depName, "node", oldPod.Spec.NodeName)
+			"pod", livePod.Namespace+"/"+livePod.Name, "deployment", dep.Name, "node", livePod.Spec.NodeName)
+		return true
 	}
+	return false
 }

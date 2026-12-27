@@ -528,7 +528,7 @@ func (p *observabilityPipelineCheck) reconcileVMAgentQueue(
 			Cooldown:          obsVMAgentEvictCooldown,
 			Now:               now,
 			Scope:             probefw.ScopeForPodOwner(pod),
-			AllowUnowned:      true,
+			AllowUnowned:      false,
 			SkipDefaultMetric: true,
 		})
 		if outcome == probefw.EvictApplied {

@@ -149,6 +149,11 @@ func (g *ciliumEnvoyConfigGuard) auditEnvoyConfigs(
 
 	svcs, serr := sc.Deps.AllServices(ctx)
 	if serr != nil {
+		if apierrors.IsForbidden(serr) {
+			sc.Log.V(1).Info("cilium envoy config audit service list forbidden (403) — carrying held issues", "error", serr)
+			g.carryConfigIssues(envoyRep, summaryRep, "service list forbidden (403)", heldKeys)
+			return
+		}
 		sc.Log.Info("WARN: cilium envoy config audit failed to list Services — carrying held issues", "error", serr)
 		summaryRep.InfraErr(fmt.Errorf("cilium envoy config list services: %w", serr))
 		g.carryConfigIssues(envoyRep, summaryRep, "service list error", heldKeys)
@@ -156,6 +161,11 @@ func (g *ciliumEnvoyConfigGuard) auditEnvoyConfigs(
 	}
 	slicesList, eerr := sc.Deps.AllEndpointSlices(ctx)
 	if eerr != nil {
+		if apierrors.IsForbidden(eerr) {
+			sc.Log.V(1).Info("cilium envoy config audit endpointslice list forbidden (403) — carrying held issues", "error", eerr)
+			g.carryConfigIssues(envoyRep, summaryRep, "endpointslice list forbidden (403)", heldKeys)
+			return
+		}
 		sc.Log.Info("WARN: cilium envoy config audit failed to list EndpointSlices — carrying held issues", "error", eerr)
 		summaryRep.InfraErr(fmt.Errorf("cilium envoy config list endpointslices: %w", eerr))
 		g.carryConfigIssues(envoyRep, summaryRep, "endpointslice list error", heldKeys)
@@ -238,12 +248,18 @@ func (g *ciliumEnvoyConfigGuard) auditEnvoyPods(
 	}
 	pods, err := sc.Deps.AllPods(ctx)
 	if err != nil {
-		sc.Log.Info("WARN: cilium-envoy pod audit failed to list Pods — carrying held issues", "error", err)
-		summaryRep.InfraErr(fmt.Errorf("cilium-envoy list pods: %w", err))
 		pred := func(_ string, lv []string) bool {
 			return len(lv) >= 4 && lv[0] == "Pod" &&
 				(lv[3] == ciliumEnvoyReasonOOMKilled || lv[3] == ciliumEnvoyReasonRestartSpike)
 		}
+		if apierrors.IsForbidden(err) {
+			sc.Log.V(1).Info("cilium-envoy pod audit pod list forbidden (403) — carrying held issues", "error", err)
+			envoyRep.CarryLedgerTo(&g.emitted, "pod list forbidden (403)", summaryRep, pred)
+			markHeldByPred(&g.emitted, pred, heldKeys)
+			return
+		}
+		sc.Log.Info("WARN: cilium-envoy pod audit failed to list Pods — carrying held issues", "error", err)
+		summaryRep.InfraErr(fmt.Errorf("cilium-envoy list pods: %w", err))
 		envoyRep.CarryLedgerTo(&g.emitted, "pod list error", summaryRep, pred)
 		markHeldByPred(&g.emitted, pred, heldKeys)
 		return
@@ -442,6 +458,9 @@ func (g *ciliumEnvoyConfigGuard) recordIssue(
 			if apierrors.IsForbidden(err) {
 				sc.Log.V(1).Info("skip: CiliumEnvoyConfigIssue warning event create forbidden (403) — read-only RBAC",
 					"target", target, "reason", reason)
+				// Mark key as handled so read-only RBAC does not trigger an
+				// infinite Event+Escalate retry loop on every sweep.
+				g.evented.Add(key)
 			} else {
 				sc.Log.Info("WARN: CiliumEnvoyConfigIssue warning event create failed (RBAC?)",
 					"target", target, "reason", reason, "error", err)

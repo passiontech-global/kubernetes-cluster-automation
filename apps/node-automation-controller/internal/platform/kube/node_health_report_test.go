@@ -85,6 +85,20 @@ func TestListNodeHealthReportsCrossModuleRoundTripAndCorruptHandling(t *testing.
 			},
 		},
 	}
+	spoofedLease := &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      nodecond.HealthReportLeaseName("worker-evil"),
+			Namespace: nodecond.HealthReportDefaultNamespace,
+			Labels: map[string]string{
+				nodecond.HealthReportProjectionLabel: nodecond.HealthReportProjectionValue,
+				nodecond.HealthReportNodeLabel:       "worker-evil",
+			},
+			Annotations: map[string]string{
+				// Spoofed payload claiming to be worker-1 inside worker-evil's Lease!
+				nodecond.HealthReportAnnoKey: encoded,
+			},
+		},
+	}
 	unrelatedLease := &coordinationv1.Lease{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "node-ops-operator-leader",
@@ -104,7 +118,7 @@ func TestListNodeHealthReportsCrossModuleRoundTripAndCorruptHandling(t *testing.
 		},
 	}
 
-	cs := fake.NewSimpleClientset(validLease, corruptLease, unrelatedLease, otherNSLease)
+	cs := fake.NewSimpleClientset(validLease, corruptLease, spoofedLease, unrelatedLease, otherNSLease)
 	var listNS string
 	var listCalls atomic.Int32
 	cs.PrependReactor("list", "leases", func(a ktesting.Action) (bool, runtime.Object, error) {
@@ -133,8 +147,8 @@ func TestListNodeHealthReportsCrossModuleRoundTripAndCorruptHandling(t *testing.
 	if !ok {
 		t.Fatalf("missing worker-1 report: %+v", reports)
 	}
-	if got := testutil.ToFloat64(nodeHealthReportDecodeErrorsTotal); got != beforeErrs+1 {
-		t.Fatalf("decode_errors_total = %v, want %v", got, beforeErrs+1)
+	if got := testutil.ToFloat64(nodeHealthReportDecodeErrorsTotal); got != beforeErrs+2 {
+		t.Fatalf("decode_errors_total = %v, want %v (corrupt + spoofed)", got, beforeErrs+2)
 	}
 
 	// Sparse Node omits KernelModulesMissing from Node.status.Conditions,

@@ -58,20 +58,24 @@ type imagePullSecretAuditorCheck struct {
 	publicPrefixes    []string
 	publicPrefixesSet bool
 
-	liveProbeEnabled     bool
-	allowPrivateHosts    privateHostAllowlist
-	liveProbeCache       map[string]cachedLiveProbeResult
-	refresherHeals       state.CooldownSet
-	ssrfMu               sync.Mutex
-	ssrfTransports       map[*http.Transport]*http.Transport
-	defaultSSRFTransport *http.Transport
-	dialResolver         *net.Resolver
+	liveProbeEnabled  bool
+	allowPrivateHosts privateHostAllowlist
+	liveProbeCache    map[string]cachedLiveProbeResult
+	refresherHeals    state.CooldownSet
+	ssrfMu            sync.Mutex
+	ssrfTransports    map[ssrfTransportKey]*http.Transport
+	dialResolver      *net.Resolver
 }
 
 type cachedPullSecret struct {
 	uid             types.UID
 	resourceVersion string
-	secret          *corev1.Secret
+	// secret retains full .Data only when liveProbeEnabled is true; otherwise
+	// Data/StringData are stripped to avoid pinning plaintext credentials in heap.
+	secret        *corev1.Secret
+	staticReason  string    // "", "unexpected_type", or "malformed_json"
+	earliestJWT   time.Time // zero if no embedded JWT
+	parsedSummary bool
 }
 
 // NewImagePullSecretAuditorCheck builds the pullsecret-audit check — the
@@ -224,7 +228,21 @@ func (p *imagePullSecretAuditorCheck) run(ctx context.Context, sc *probefw.Sweep
 		if err != nil {
 			if apierrors.IsForbidden(err) {
 				log.V(1).Info("skip: pull secret list forbidden (403) — least-privilege RBAC")
-				return probefw.Result{}
+				// Carry previously emitted gauges without marking the check failed
+				// (avoids caching Pass=false for 30m under least-privilege RBAC).
+				for k, lv := range sc.Last() {
+					sc.Report.Carry(k, lv)
+				}
+				var unusedMissingRep probefw.SweepReport
+				for k, lv := range p.unusedMissingEmitted.Last() {
+					unusedMissingRep.Carry(k, lv)
+				}
+				unusedMissingRep.Close(&p.unusedMissingEmitted, imagePullSecretUnusedMissingGauge.DeleteLabelValues)
+
+				var missingRep probefw.SweepReport
+				p.auditMissingPullSecrets(ctx, em, census, &sc.Report, &missingRep)
+				missingRep.Close(&p.missingEmitted, imagePullMissingSecretGauge.DeleteLabelValues)
+				return sc.Finish()
 			}
 			return probefw.Result{Infra: fmt.Errorf("list pull secrets: %w", err)}
 		}
@@ -242,6 +260,7 @@ func (p *imagePullSecretAuditorCheck) run(ctx context.Context, sc *probefw.Sweep
 		}
 
 		liveProbeKeys := make(map[string]bool)
+		liveProbesUsed := 0
 		var unusedMissingRep probefw.SweepReport
 		isUnusedSAOnly := func(ref pullSecretRef) bool {
 			return !census.directRefs[ref] && !census.privateSARefs[ref] && census.saRefs[ref]
@@ -263,9 +282,11 @@ func (p *imagePullSecretAuditorCheck) run(ctx context.Context, sc *probefw.Sweep
 				recordMissing(ref)
 				continue
 			}
+			var cachedEntry cachedPullSecret
 			var sec *corev1.Secret
 			if cached, hit := p.secretCache[ref]; hit && meta.UID != "" && meta.ResourceVersion != "" &&
 				cached.uid == meta.UID && cached.resourceVersion == meta.ResourceVersion {
+				cachedEntry = cached
 				sec = cached.secret
 			} else {
 				var gerr error
@@ -273,6 +294,15 @@ func (p *imagePullSecretAuditorCheck) run(ctx context.Context, sc *probefw.Sweep
 				switch {
 				case apierrors.IsNotFound(gerr):
 					recordMissing(ref)
+					continue
+				case apierrors.IsForbidden(gerr):
+					log.V(1).Info("skip: pull secret get forbidden (403) — least-privilege RBAC",
+						"namespace", ref.ns, "secret", ref.name)
+					for k, lv := range sc.Last() {
+						if len(lv) == 3 && lv[0] == ref.ns && lv[1] == ref.name {
+							sc.Report.Carry(k, lv)
+						}
+					}
 					continue
 				case gerr != nil:
 					// A single unreadable Secret is a tolerated
@@ -292,20 +322,39 @@ func (p *imagePullSecretAuditorCheck) run(ctx context.Context, sc *probefw.Sweep
 					}
 					continue
 				}
+				staticReason, earliestJWT := parsePullSecretSummary(sec)
+				cachedSec := sec
+				if !p.liveProbeEnabled && sec != nil {
+					// Drop plaintext .dockerconfigjson payloads from heap when live
+					// probing is disabled; retain only ObjectMeta + Type for refresher/audit.
+					cachedSec = &corev1.Secret{
+						ObjectMeta: *sec.ObjectMeta.DeepCopy(),
+						Type:       sec.Type,
+					}
+				}
+				cachedEntry = cachedPullSecret{
+					uid:             sec.UID,
+					resourceVersion: sec.ResourceVersion,
+					secret:          cachedSec,
+					staticReason:    staticReason,
+					earliestJWT:     earliestJWT,
+					parsedSummary:   true,
+				}
 				if sec != nil && sec.UID != "" && sec.ResourceVersion != "" {
 					if p.secretCache == nil {
 						p.secretCache = map[pullSecretRef]cachedPullSecret{}
 					}
-					p.secretCache[ref] = cachedPullSecret{
-						uid:             sec.UID,
-						resourceVersion: sec.ResourceVersion,
-						secret:          sec,
-					}
+					p.secretCache[ref] = cachedEntry
 				}
 			}
-			reasons := auditPullSecret(sec, now)
+			var reasons []string
+			if cachedEntry.parsedSummary {
+				reasons = evaluatePullSecretSummary(cachedEntry.staticReason, cachedEntry.earliestJWT, now)
+			} else {
+				reasons = auditPullSecret(sec, now)
+			}
 			if p.liveProbeEnabled && !slices.Contains(reasons, "malformed_json") {
-				for _, lr := range p.probeSecretRegistries(ctx, log, sec, now, liveProbeKeys) {
+				for _, lr := range p.probeSecretRegistries(ctx, log, sec, now, liveProbeKeys, &liveProbesUsed) {
 					if !slices.Contains(reasons, lr) {
 						reasons = append(reasons, lr)
 					}
@@ -500,27 +549,34 @@ func isInactiveZeroReplicaSet(rs *appsv1.ReplicaSet) bool {
 // auditPullSecret classifies one referenced Secret — returns the
 // sorted list of reason strings, empty when healthy.
 func auditPullSecret(sec *corev1.Secret, now time.Time) []string {
+	staticReason, earliest := parsePullSecretSummary(sec)
+	return evaluatePullSecretSummary(staticReason, earliest, now)
+}
+
+func parsePullSecretSummary(sec *corev1.Secret) (staticReason string, earliest time.Time) {
+	if sec == nil {
+		return "malformed_json", time.Time{}
+	}
 	switch sec.Type {
 	case corev1.SecretTypeDockercfg:
 		// kubernetes.io/dockercfg is a valid pull-secret type — the
 		// legacy single-registry document. No JWT decode (the format
 		// predates it); presence and type are the audit.
-		return nil
+		return "", time.Time{}
 	case corev1.SecretTypeDockerConfigJson:
 	default:
-		return []string{"unexpected_type"}
+		return "unexpected_type", time.Time{}
 	}
 	raw, ok := sec.Data[corev1.DockerConfigJsonKey]
 	if !ok || len(raw) == 0 {
-		return []string{"malformed_json"}
+		return "malformed_json", time.Time{}
 	}
 	var cfg dockerConfig
 	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return []string{"malformed_json"}
+		return "malformed_json", time.Time{}
 	}
 	// The earliest embedded credential expiry wins — one auths
 	// entry expiring makes the whole secret unreliable.
-	var earliest time.Time
 	for _, entry := range cfg.Auths {
 		for _, token := range pullSecretTokens(entry.Auth, entry.Password, entry.IdentityToken) {
 			exp, ok := jwtExpiry(token)
@@ -531,6 +587,13 @@ func auditPullSecret(sec *corev1.Secret, now time.Time) []string {
 				earliest = exp
 			}
 		}
+	}
+	return "", earliest
+}
+
+func evaluatePullSecretSummary(staticReason string, earliest, now time.Time) []string {
+	if staticReason != "" {
+		return []string{staticReason}
 	}
 	switch {
 	case earliest.IsZero():

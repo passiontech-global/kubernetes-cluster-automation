@@ -131,7 +131,14 @@ func (p *pvcResizeStallGuardCheck) bounceWedgedCSIResizerLeader(
 		log.Info("WARN: list leases failed — falling back to csi-resizer pods", "error", leaseErr)
 	}
 
-	provisioners := p.wedgedPVCProvisioners(ctx, wedgedPVCs)
+	provisioners, scErr := p.wedgedPVCProvisioners(ctx, wedgedPVCs)
+	if scErr != nil {
+		if !apierrors.IsForbidden(scErr) && !kube.IsCRDAbsent(scErr) {
+			p.IncError(ctx)
+		}
+		log.Info("WARN: list storageclasses failed — csi-resizer bounce deferred (fail closed)", "error", scErr)
+		return
+	}
 	target := pickCSIResizerLeaderPod(ctx, pods, leases, provisioners)
 	if target == nil {
 		return
@@ -156,7 +163,7 @@ func (p *pvcResizeStallGuardCheck) bounceWedgedCSIResizerLeader(
 func (p *pvcResizeStallGuardCheck) wedgedPVCProvisioners(
 	ctx context.Context,
 	pvcs []*corev1.PersistentVolumeClaim,
-) []string {
+) ([]string, error) {
 	scNames := make(map[string]bool)
 	for _, pvc := range pvcs {
 		if pvc.Spec.StorageClassName != nil && *pvc.Spec.StorageClassName != "" {
@@ -164,11 +171,11 @@ func (p *pvcResizeStallGuardCheck) wedgedPVCProvisioners(
 		}
 	}
 	if len(scNames) == 0 {
-		return nil
+		return nil, nil
 	}
 	scs, err := p.AllStorageClasses(ctx)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var out []string
 	seen := make(map[string]bool)
@@ -179,7 +186,7 @@ func (p *pvcResizeStallGuardCheck) wedgedPVCProvisioners(
 			out = append(out, sc.Provisioner)
 		}
 	}
-	return out
+	return out, nil
 }
 
 func pickCSIResizerLeaderPod(

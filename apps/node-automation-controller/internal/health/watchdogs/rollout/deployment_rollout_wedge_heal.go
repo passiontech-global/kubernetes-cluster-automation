@@ -70,6 +70,11 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 			if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
 				continue
 			}
+			if apierrors.IsForbidden(err) {
+				log.V(1).Info("rollout wedge terminal pod delete skipped (403)",
+					"pod", ns+"/"+pod.Name, "error", err)
+				break
+			}
 			deps.IncError(ctx)
 			log.Error(err, "rollout wedge terminal pod delete failed",
 				"pod", ns+"/"+pod.Name)
@@ -207,6 +212,11 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 		StampAnno:     kube.AnnoLastDeploymentUnstick,
 	})
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("rollout wedge template nudge skipped (403)",
+				"deployment", ns+"/"+name, "error", err)
+			return false, nil
+		}
 		if attempted {
 			deps.IncError(ctx)
 		}

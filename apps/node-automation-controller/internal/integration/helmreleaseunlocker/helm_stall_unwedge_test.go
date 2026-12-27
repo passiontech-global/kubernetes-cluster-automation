@@ -70,7 +70,15 @@ func stalledHR(ns, name, targetNS, readyMsg string) *unstructured.Unstructured {
 // helm's waiter read.
 func stalledDeploy(ns, name string, replicas int32) *appsv1.Deployment {
 	return &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      name,
+			Labels:    map[string]string{"app.kubernetes.io/managed-by": "Helm"},
+			Annotations: map[string]string{
+				"meta.helm.sh/release-name":      ns + "-connect",
+				"meta.helm.sh/release-namespace": ns,
+			},
+		},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: ptr.To(replicas),
 			Selector: &metav1.LabelSelector{

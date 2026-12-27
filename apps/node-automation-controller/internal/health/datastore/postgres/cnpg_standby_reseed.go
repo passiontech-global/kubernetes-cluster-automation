@@ -32,6 +32,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -89,6 +90,10 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGStandbyReseed(
 
 	pods, err := p.AllPods(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.Info("SKIP: cnpg standby reseed pod census forbidden (403)", "error", err)
+			return
+		}
 		p.IncError(ctx)
 		log.Info("WARN: cnpg standby reseed: pod census failed — skipped (fail closed)", "error", err)
 		return
@@ -120,6 +125,10 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGStandbyReseed(
 
 	nodes, err := p.AllNodes(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.Info("SKIP: cnpg standby reseed node census forbidden (403)", "error", err)
+			return
+		}
 		p.IncError(ctx)
 		log.Info("WARN: cnpg standby reseed: node census failed — skipped (fail closed)", "error", err)
 		return
@@ -131,6 +140,10 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGStandbyReseed(
 
 	pvcs, err := p.AllPVCs(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.Info("SKIP: cnpg standby reseed pvc census forbidden (403)", "error", err)
+			return
+		}
 		p.IncError(ctx)
 		log.Info("WARN: cnpg standby reseed: pvc census failed — skipped (fail closed)", "error", err)
 		return
@@ -142,6 +155,10 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGStandbyReseed(
 
 	pvs, err := p.AllPersistentVolumes(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.Info("SKIP: cnpg standby reseed pv census forbidden (403)", "error", err)
+			return
+		}
 		p.IncError(ctx)
 		log.Info("WARN: cnpg standby reseed: pv census failed — skipped (fail closed)", "error", err)
 		return
@@ -186,6 +203,11 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGStandbyReseed(
 			return false
 		}
 		if berr != nil {
+			if apierrors.IsForbidden(berr) {
+				log.Info("SKIP: cnpg standby reseed backup list forbidden (403)", "error", berr)
+				backupsAvail = false
+				return false
+			}
 			p.IncError(ctx)
 			log.Info("WARN: cnpg standby reseed: backup list failed — skipped (fail closed)", "error", berr)
 			backupsAvail = false

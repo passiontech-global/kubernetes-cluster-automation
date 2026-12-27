@@ -97,7 +97,7 @@ func (h *rabbitHealPass) tryHeal(ctx context.Context, pod *corev1.Pod) {
 	if h.healedCluster[ck] {
 		return // one pod per cluster per sweep
 	}
-	if h.deps.DeletePodHeal(ctx, h.log, probefw.PodHealOpts{Check: CheckNameRabbitMQQuorum, TargetKey: ck, Pod: pod, Cooldown: rabbitQuorumHealCool, Now: h.now}) {
+	if h.deps.DeletePodHeal(ctx, h.log, probefw.PodHealOpts{Check: CheckNameRabbitMQQuorum, TargetKey: ck, Pod: pod, Cooldown: rabbitQuorumHealCool, Now: h.now, RefundOnForbidden: true}) {
 		h.healedCluster[ck] = true
 		// Only discount a pod the census counted Ready
 		// (PodRunningReady): pass-1 deletes of already-unready

@@ -253,7 +253,14 @@ func TestDirectSyncReplicatedSecretCooldownDisabledAndError(t *testing.T) {
 
 	t.Run("patch error counts queue error and does not stamp cooldown", func(t *testing.T) {
 		cs := fake.NewSimpleClientset(&corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "dest-tls"},
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:       "app",
+				Name:            "dest-tls",
+				ResourceVersion: "11",
+				Annotations:     map[string]string{replicatedFromAnno: "ca/ca-src"},
+			},
+			Type: corev1.SecretTypeTLS,
+			Data: map[string][]byte{"tls.crt": []byte("OLD")},
 		})
 		cs.PrependReactor("patch", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("api down")
@@ -494,11 +501,16 @@ func TestReplicatedSecretAuditGatesAndDryRun(t *testing.T) {
 		})
 		dest := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
-				Namespace: "app", Name: "dest-tls",
+				Namespace:       "app",
+				Name:            "dest-tls",
+				ResourceVersion: "12",
+				Annotations:     map[string]string{replicatedFromAnno: "ca/ca-src"},
 				ManagedFields: []metav1.ManagedFieldsEntry{
 					{Manager: "kustomize-controller", Operation: "Update"},
 				},
 			},
+			Type: corev1.SecretTypeTLS,
+			Data: map[string][]byte{"tls.crt": []byte("OLD")},
 		}
 		// Prime FluxPatchGate so next call trips the loop limit (max=2).
 		if !heal.FluxPatchGate("secret", dest, "replicated-secret-audit:app/dest-tls", now.Add(-time.Minute)) {

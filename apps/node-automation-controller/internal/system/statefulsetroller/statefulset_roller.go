@@ -207,9 +207,14 @@ func (r *statefulSetOnDeleteRoller) run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list nodes (safety gate): %w", err)
 	}
-	nodesSafe := len(nodes) > 0
+	realNodes := 0
+	nodesSafe := true
 	for i := range nodes {
 		n := &nodes[i]
+		if kube.IsVirtualNode(n) {
+			continue
+		}
+		realNodes++
 		// The roll deletes a LIVE pod whose replacement must be
 		// rescheduled. A cordoned node — including a STATIC cordon
 		// older than NodeActivelyCordoned's drain window — cannot
@@ -232,7 +237,7 @@ func (r *statefulSetOnDeleteRoller) run(ctx context.Context) error {
 			break
 		}
 	}
-	if !nodesSafe {
+	if realNodes == 0 || !nodesSafe {
 		log.Info("cluster not safe for pod deletes — deferring all OnDelete rolls",
 			"due", len(due))
 		return nil

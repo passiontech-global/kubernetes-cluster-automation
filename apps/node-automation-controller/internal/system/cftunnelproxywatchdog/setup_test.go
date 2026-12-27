@@ -3,6 +3,7 @@
 package cftunnelproxywatchdog
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 func TestSetup(t *testing.T) {
@@ -26,4 +28,21 @@ func TestSetup(t *testing.T) {
 		CS:   fake.NewSimpleClientset(),
 		Dyn:  testutil.StubDyn(),
 	}, "cf-tunnel-proxy-watchdog", 5*time.Minute)
+}
+
+func TestConfigFromEnvInvalidSyncHealModeWarnsViaEnvx(t *testing.T) {
+	var warned string
+	envx.SetWarnf(func(msg string, _ ...any) {
+		warned = msg
+	})
+	defer envx.SetWarnf(nil)
+
+	t.Setenv("CF_TUNNEL_GATEWAY_SYNC_HEAL_MODE", "bogus")
+	cfg := configFromEnv()
+	if cfg.syncHealMode != "evict" {
+		t.Fatalf("syncHealMode = %q, want evict", cfg.syncHealMode)
+	}
+	if !strings.Contains(warned, "CF_TUNNEL_GATEWAY_SYNC_HEAL_MODE") {
+		t.Fatalf("expected envx.Warnf warning for invalid sync heal mode, got %q", warned)
+	}
 }

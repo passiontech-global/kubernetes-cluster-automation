@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -40,6 +41,9 @@ func (p *olmHealthCheck) autoApproveStuckInstallPlans(ctx context.Context,
 	switch {
 	case kube.IsCRDAbsent(err):
 		return
+	case apierrors.IsForbidden(err):
+		log.V(1).Info("olm installplan scan — list skipped (403)", "error", err)
+		return
 	case errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
 		return
 	case err != nil:
@@ -48,7 +52,12 @@ func (p *olmHealthCheck) autoApproveStuckInstallPlans(ctx context.Context,
 		return
 	}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameOLMHealth)
+	approvedCount := 0
 	for i := range plans {
+		if approvedCount >= olmMaxInstallPlanApprovesPerSweep {
+			log.Info("olm installplan auto-approve capped for this sweep", "cap", olmMaxInstallPlanApprovesPerSweep)
+			break
+		}
 		plan := &plans[i]
 		if plan.GetNamespace() != "everest" {
 			continue
@@ -105,6 +114,11 @@ func (p *olmHealthCheck) autoApproveStuckInstallPlans(ctx context.Context,
 			return err
 		})
 		if perr != nil {
+			if apierrors.IsForbidden(perr) {
+				log.V(1).Info("olm installplan auto-approve skipped (403) — stopping sweep loop",
+					"installplan", plan.GetNamespace()+"/"+plan.GetName(), "error", perr)
+				break
+			}
 			p.IncError(ctx)
 			log.Error(perr, "olm installplan auto-approve failed",
 				"installplan", plan.GetNamespace()+"/"+plan.GetName())
@@ -113,6 +127,7 @@ func (p *olmHealthCheck) autoApproveStuckInstallPlans(ctx context.Context,
 		if !executed {
 			continue
 		}
+		approvedCount++
 		kube.RecordAnnoPatch(ctx, plan, patch)
 		p.plansApproved.Stamp(key, now) // delivered-only contract
 		// spec.approved flipped — later checks must not evaluate

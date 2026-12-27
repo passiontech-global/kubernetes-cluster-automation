@@ -41,9 +41,13 @@ func (p *gatewayRouteHealthCheck) serviceBackendUnresolved(ctx context.Context,
 		svcs, err := p.AllServices(ctx)
 		if err != nil {
 			c.svcErr = true
-			p.IncError(ctx)
-			log.Info("WARN: gateway route backend service list failed — verdict inconclusive",
-				"error", err)
+			if apierrors.IsForbidden(err) {
+				log.V(1).Info("gateway route backend service list forbidden (403) — verdict inconclusive", "error", err)
+			} else {
+				p.IncError(ctx)
+				log.Info("WARN: gateway route backend service list failed — verdict inconclusive",
+					"error", err)
+			}
 		} else {
 			c.services = make(map[string]*corev1.Service, len(svcs))
 			for i := range svcs {
@@ -176,7 +180,9 @@ func (p *gatewayRouteHealthCheck) loadEndpointCensus(ctx context.Context,
 	slices, err := p.AllEndpointSlices(ctx)
 	if err != nil {
 		c.esErr = true
-		p.IncError(ctx)
+		if !apierrors.IsForbidden(err) {
+			p.IncError(ctx)
+		}
 		return err
 	}
 	for key, eps := range kube.ReadyEndpointsByService(slices) {
@@ -216,9 +222,13 @@ func (p *gatewayRouteHealthCheck) loadNamespaceWorkloads(ctx context.Context,
 	// tolerated sub-failure the per-namespace lists were).
 	deps, err := p.AllDeployments(ctx)
 	if err != nil {
-		p.IncError(ctx)
-		log.Info("WARN: gateway route health — deployment census failed, downscaler verdict off",
-			"error", err)
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("gateway route health — deployment census forbidden (403), downscaler verdict off", "error", err)
+		} else {
+			p.IncError(ctx)
+			log.Info("WARN: gateway route health — deployment census failed, downscaler verdict off",
+				"error", err)
+		}
 	} else {
 		for i := range deps {
 			d := &deps[i]
@@ -232,9 +242,13 @@ func (p *gatewayRouteHealthCheck) loadNamespaceWorkloads(ctx context.Context,
 	}
 	stss, err := p.AllStatefulSets(ctx)
 	if err != nil {
-		p.IncError(ctx)
-		log.Info("WARN: gateway route health — statefulset census failed, downscaler verdict off",
-			"error", err)
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("gateway route health — statefulset census forbidden (403), downscaler verdict off", "error", err)
+		} else {
+			p.IncError(ctx)
+			log.Info("WARN: gateway route health — statefulset census failed, downscaler verdict off",
+				"error", err)
+		}
 	} else {
 		for i := range stss {
 			s := &stss[i]
@@ -261,7 +275,7 @@ func (p *gatewayRouteHealthCheck) loadNamespaceWorkloads(ctx context.Context,
 		// IsCRDAbsent (not meta.IsNoMatchError) also covers the
 		// fake-dynamic-client "no kind registered" shape the
 		// CRD-aware test client produces.
-		if !kube.IsCRDAbsent(err) && !c.rolloutErrLogged {
+		if !kube.IsCRDAbsent(err) && !apierrors.IsForbidden(err) && !c.rolloutErrLogged {
 			c.rolloutErrLogged = true
 			p.IncError(ctx)
 			log.Info("WARN: gateway route health — rollout census failed, downscaler verdict off",

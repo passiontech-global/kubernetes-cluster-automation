@@ -289,16 +289,16 @@ func TestK8sVersionSkewAPIGuardCachesServerVersionPerCadence(t *testing.T) {
 
 	probetest.FreezeNow(d, base)
 	_ = probetest.Drive(t, context.Background(), d, chk)
-	probetest.FreezeNow(d, base.Add(10*time.Minute))
+	probetest.FreezeNow(d, base.Add(4*time.Minute))
 	_ = probetest.Drive(t, context.Background(), d, chk)
 	if calls != 1 {
-		t.Fatalf("ServerVersion calls within 30m cadence = %d, want 1", calls)
+		t.Fatalf("ServerVersion calls within 5m cache TTL = %d, want 1", calls)
 	}
 
-	probetest.FreezeNow(d, base.Add(31*time.Minute))
+	probetest.FreezeNow(d, base.Add(6*time.Minute))
 	_ = probetest.Drive(t, context.Background(), d, chk)
 	if calls != 2 {
-		t.Fatalf("ServerVersion calls after 30m cadence = %d, want 2", calls)
+		t.Fatalf("ServerVersion calls after 5m cache TTL = %d, want 2", calls)
 	}
 }
 

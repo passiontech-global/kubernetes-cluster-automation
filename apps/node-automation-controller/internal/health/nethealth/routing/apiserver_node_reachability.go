@@ -372,6 +372,11 @@ func (c *apiserverNodeReachabilityCheck) run(ctx context.Context, sc *probefw.Sw
 				kube.TaintApiserverUnreachable, "true", corev1.TaintEffectNoSchedule)
 		})
 		if err != nil {
+			if apierrors.IsForbidden(err) {
+				c.RefundTarget(ctx, CheckNameApiserverNodeReachability, n.Name, now)
+				log.Info("SKIP: taint apiserver-dark node forbidden (403)", "node", n.Name, "error", err)
+				continue
+			}
 			c.RefundTarget(ctx, CheckNameApiserverNodeReachability, n.Name, now)
 			sc.Report.InfraErr(fmt.Errorf("taint %s: %w", n.Name, err))
 			continue

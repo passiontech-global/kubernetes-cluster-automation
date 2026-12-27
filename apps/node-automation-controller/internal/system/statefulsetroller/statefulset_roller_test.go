@@ -1312,3 +1312,44 @@ func TestDragonflyPromSeamConfigAndAutoDetectFailover(t *testing.T) {
 		}
 	})
 }
+
+func TestStatefulSetRollerExcludesVirtualNodes(t *testing.T) {
+	t0 := time.Now()
+	t.Run("NotReady virtual node does not block roll when real nodes are Ready", func(t *testing.T) {
+		sts := srSTS("apps", "db", true)
+		srSetMembership(sts, 1)
+		vnode := natestutil.Node("liqo-virtual-1", corev1.ConditionFalse, map[string]string{
+			"type": "virtual-kubelet",
+		})
+		objs := srNodes(1)
+		objs = append(objs, vnode, sts, srPod("db", 0, "rev-old", 30*time.Minute))
+		cs := fake.NewSimpleClientset(objs...)
+		natestutil.EmulateEviction(cs)
+		r := srRoller(cs, t0)
+		r.driftSince.Observe(srDBDriftKey, t0.Add(-time.Hour))
+		if err := r.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if natestutil.PodExists(t, cs, "apps", "db-0") {
+			t.Fatal("NotReady virtual node blocked OnDelete StatefulSet roll")
+		}
+	})
+
+	t.Run("cluster with only virtual nodes does not roll", func(t *testing.T) {
+		sts := srSTS("apps", "db", true)
+		srSetMembership(sts, 1)
+		vnode := natestutil.Node("liqo-virtual-1", corev1.ConditionTrue, map[string]string{
+			"type": "virtual-kubelet",
+		})
+		cs := fake.NewSimpleClientset(vnode, sts, srPod("db", 0, "rev-old", 30*time.Minute))
+		natestutil.EmulateEviction(cs)
+		r := srRoller(cs, t0)
+		r.driftSince.Observe(srDBDriftKey, t0.Add(-time.Hour))
+		if err := r.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !natestutil.PodExists(t, cs, "apps", "db-0") {
+			t.Fatal("rolled StatefulSet with 0 real nodes")
+		}
+	})
+}

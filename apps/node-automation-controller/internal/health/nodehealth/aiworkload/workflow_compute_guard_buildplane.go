@@ -93,6 +93,7 @@ func (c *wfCompGuardCheck) wfCompAuditBuildPlane(
 	hasBuildkit := len(buildkitPods) > 0
 	hasNativeLink := len(nativelinkPods) > 0
 	if !hasConcourse && !hasBuildkit && !hasNativeLink {
+		c.buildPlaneFirstSeen.Prune(func(string) bool { return false })
 		return
 	}
 
@@ -117,7 +118,9 @@ func (c *wfCompGuardCheck) wfCompAuditBuildPlane(
 				return len(lv) >= 2 && lv[1] == wfCompBPReasonReadyShortfall
 			})
 		} else {
-			bkDeps, nlDeps, depFindings := wfCompAuditBPDeployments(deps)
+			liveBPDepFS := map[string]bool{}
+			bkDeps, nlDeps, depFindings := c.wfCompAuditBPDeployments(deps, sc, liveBPDepFS)
+			c.buildPlaneFirstSeen.Prune(func(k string) bool { return liveBPDepFS[k] })
 			findings = append(findings, depFindings...)
 			// Fallback to pod-level Ready shortfall for non-Deployment build-plane
 			// workloads (e.g. StatefulSets/standalone pods) and pods not covered by
@@ -255,7 +258,43 @@ func wfCompAuditBPPods(component string, pods []*corev1.Pod, now time.Time) []wf
 	return out
 }
 
-func wfCompAuditBPDeployments(deps []appsv1.Deployment) (bkDeps, nlDeps []*appsv1.Deployment, findings []wfCompBPFinding) {
+func wfCompDeploymentInRollout(dep *appsv1.Deployment, now time.Time) bool {
+	desired := int32(1)
+	if dep.Spec.Replicas != nil {
+		desired = *dep.Spec.Replicas
+	}
+	if dep.Generation > 0 && dep.Status.ObservedGeneration > 0 && dep.Status.ObservedGeneration < dep.Generation {
+		return true
+	}
+	if dep.Status.UpdatedReplicas > 0 && dep.Status.UpdatedReplicas < desired {
+		return true
+	}
+	for i := range dep.Status.Conditions {
+		cond := &dep.Status.Conditions[i]
+		if cond.Type != appsv1.DeploymentProgressing {
+			continue
+		}
+		if cond.Status == corev1.ConditionFalse || cond.Reason == "ProgressDeadlineExceeded" {
+			return false
+		}
+		if cond.Status == corev1.ConditionTrue && cond.Reason != "NewReplicaSetAvailable" {
+			ts := cond.LastUpdateTime.Time
+			if ts.IsZero() {
+				ts = cond.LastTransitionTime.Time
+			}
+			if !ts.IsZero() && now.Sub(ts) < wfCompBPNotReadyPodMinAge {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *wfCompGuardCheck) wfCompAuditBPDeployments(
+	deps []appsv1.Deployment,
+	sc *probefw.SweepContext,
+	liveFS map[string]bool,
+) (bkDeps, nlDeps []*appsv1.Deployment, findings []wfCompBPFinding) {
 	for i := range deps {
 		dep := &deps[i]
 		if dep.DeletionTimestamp != nil {
@@ -277,6 +316,13 @@ func wfCompAuditBPDeployments(deps []appsv1.Deployment) (bkDeps, nlDeps []*appsv
 			desired = *dep.Spec.Replicas
 		}
 		if desired > 0 && dep.Status.ReadyReplicas < desired {
+			if wfCompDeploymentInRollout(dep, sc.Now) {
+				fsKey := "bp-dep/" + dep.Namespace + "/" + dep.Name
+				liveFS[fsKey] = true
+				if !probefw.Persisted(&c.buildPlaneFirstSeen, fsKey, sc.Now, wfCompBPNotReadyPodMinAge, sc.Log) {
+					continue
+				}
+			}
 			findings = append(findings, wfCompBPFinding{
 				component:  component,
 				reason:     wfCompBPReasonReadyShortfall,

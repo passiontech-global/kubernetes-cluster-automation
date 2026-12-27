@@ -106,13 +106,11 @@ func (w *coreDNSWatchdog) recoverLoopCrashPodsWithPods(ctx context.Context, loop
 			"pods", loopPods, "notReady", notReady)
 		return nil
 	}
-	wedged, err := w.watchCacheWedgedNode(ctx)
-	if err != nil {
-		return fmt.Errorf("check apiserver watch-cache wedge: %w", err)
-	}
-	if wedged != "" {
-		log.Info("SKIP loop recovery: apiserver watch-cache wedged",
-			"pods", loopPods, "node", wedged)
+	if reason, err := w.apiserverDegradedReason(ctx); err != nil {
+		return fmt.Errorf("check apiserver degraded state: %w", err)
+	} else if reason != "" {
+		log.Info("SKIP loop recovery: control plane degraded — preserving CoreDNS pods",
+			"pods", loopPods, "reason", reason)
 		return nil
 	}
 

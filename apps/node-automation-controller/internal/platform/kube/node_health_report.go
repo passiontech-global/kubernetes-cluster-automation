@@ -72,6 +72,12 @@ func ParseNodeHealthReports(ctx context.Context, leases []coordinationv1.Lease) 
 				"namespace", l.Namespace, "lease", l.Name, "error", err)
 			continue
 		}
+		if wantName := nodecond.HealthReportLeaseName(rep.Node); l.Name != wantName {
+			nodeHealthReportDecodeErrorsTotal.Inc()
+			log.Info("WARN: skipping spoofed NodeHealthReport lease (name mismatch)",
+				"namespace", l.Namespace, "lease", l.Name, "reportNode", rep.Node, "expectedLease", wantName)
+			continue
+		}
 		var renewTime time.Time
 		if l.Spec.RenewTime != nil {
 			renewTime = l.Spec.RenewTime.Time

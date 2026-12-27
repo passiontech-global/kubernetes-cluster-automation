@@ -188,6 +188,13 @@ func (c *zoneGrayFailureGuardCheck) run(ctx context.Context, sc *probefw.SweepCo
 
 	nodes, err := sc.Deps.AllNodes(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			shedRep.CarryLedgerTo(&c.shedEmitted, "node list forbidden (403)", nil, nil)
+			stickyRep.CarryLedgerTo(&c.stickyEmitted, "node list forbidden (403)", &sc.Report, nil)
+			shedRep.Close(&c.shedEmitted, zoneGrayShedGauge.DeleteLabelValues)
+			stickyRep.Close(&c.stickyEmitted, stickyZoneImbalanceGauge.DeleteLabelValues)
+			return sc.CarryFinish("node list forbidden (403)")
+		}
 		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
 	}
 
@@ -224,6 +231,13 @@ func (c *zoneGrayFailureGuardCheck) run(ctx context.Context, sc *probefw.SweepCo
 
 	pods, err := sc.Deps.AllPods(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			shedRep.CarryLedgerTo(&c.shedEmitted, "pod list forbidden (403)", nil, nil)
+			stickyRep.CarryLedgerTo(&c.stickyEmitted, "pod list forbidden (403)", &sc.Report, nil)
+			shedRep.Close(&c.shedEmitted, zoneGrayShedGauge.DeleteLabelValues)
+			stickyRep.Close(&c.stickyEmitted, stickyZoneImbalanceGauge.DeleteLabelValues)
+			return sc.CarryFinish("pod list forbidden (403)")
+		}
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
 	unhealthyPodsByNode := zoneGrayPodHealthByNode(pods)
@@ -617,8 +631,12 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayUntaintZoneWithNodes(
 		})
 		if err != nil {
 			allUntainted = false
-			d.IncError(ctx)
-			log.Error(err, "zone gray-failure untaint failed", "zone", b.zone, "node", w.Name)
+			if apierrors.IsForbidden(err) {
+				log.Info("SKIP: zone gray-failure untaint forbidden (403)", "zone", b.zone, "node", w.Name, "error", err)
+			} else {
+				d.IncError(ctx)
+				log.Error(err, "zone gray-failure untaint failed", "zone", b.zone, "node", w.Name)
+			}
 			continue
 		}
 		if !executed {

@@ -237,8 +237,6 @@ func (c *cloudCNINATGuardCheck) run(ctx context.Context, sc *probefw.SweepContex
 		} else {
 			log.V(1).Info("cloud-cni-nat-guard: prometheus query failed", "error", sw.Err)
 		}
-	} else {
-		sc.CarryLedgerWhere("cloud CNI absent", carryProm)
 	}
 
 	c.firstSeen.Prune(func(k string) bool {
@@ -562,16 +560,16 @@ func (c *cloudCNINATGuardCheck) maybeBounceAWSNode(
 		if c.Heals.CooledDown(selfHealKey, cloudCNIHealCooldown, now) {
 			continue
 		}
-		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameCloudCNINATGuard, targetKey, now); !allowed {
-			log.Info("DEFER: aws-node bounce target circuit open",
-				"pod", pod.Namespace+"/"+pod.Name, "node", nodeName, "reason", reason)
-			continue
-		}
-		if c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameCloudCNINATGuard, TargetKey: targetKey, Pod: pod, Cooldown: cloudCNIHealCooldown, Now: now, Scope: heal.ScopeNode}) {
-			return
-		}
-		c.RefundTarget(ctx, CheckNameCloudCNINATGuard, targetKey, now)
-		if heal.ResolvePolicy(ctx, c.Policy).IsDryRunContext(heal.WithModuleIfUnset(ctx, CheckNameCloudCNINATGuard)) {
+		outcome := c.DeletePodHealOutcome(ctx, log, probefw.PodHealOpts{
+			Check:            CheckNameCloudCNINATGuard,
+			TargetKey:        targetKey,
+			Pod:              pod,
+			Cooldown:         cloudCNIHealCooldown,
+			Now:              now,
+			Scope:            heal.ScopeNode,
+			UseTargetBreaker: true,
+		})
+		if outcome == probefw.DeleteApplied || outcome == probefw.DeleteDryRun {
 			return
 		}
 	}
@@ -647,6 +645,10 @@ func (c *cloudCNINATGuardCheck) reconcileSubnetTaints(
 				return kube.TaintNode(pctx, c.CS, n.Name, cloudCNITaintKey, cloudCNITaintValue, corev1.TaintEffectPreferNoSchedule)
 			})
 			if err != nil {
+				if apierrors.IsForbidden(err) {
+					log.Info("SKIP: aws-cni subnet taint forbidden (403)", "node", n.Name, "error", err)
+					continue
+				}
 				c.IncError(ctx)
 				log.Error(err, "aws-cni subnet taint failed", "node", n.Name)
 				continue
@@ -667,6 +669,10 @@ func (c *cloudCNINATGuardCheck) reconcileSubnetTaints(
 				return kube.UntaintNode(pctx, c.CS, n.Name, cloudCNITaintKey)
 			})
 			if err != nil {
+				if apierrors.IsForbidden(err) {
+					log.Info("SKIP: aws-cni subnet untaint forbidden (403)", "node", n.Name, "error", err)
+					continue
+				}
 				c.IncError(ctx)
 				log.Error(err, "aws-cni subnet untaint failed", "node", n.Name)
 				continue

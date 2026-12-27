@@ -248,6 +248,11 @@ const (
 	// LabelVeleroRetryOf labels an auto-retried Velero Backup with the name
 	// of the failed Backup it replaces.
 	LabelVeleroRetryOf = "passiontech.dev/retry-of"
+	// AnnoSafetyVerdicts stores compact cross-process safety verdicts
+	// (StatefulQuorumGate, RegistryAuthFreeze, external CP freeze trips, and
+	// RecoveryPacer storm signals) on the sibling safety-verdicts Lease for
+	// ADR-108 split-mode auditor -> healer handoff.
+	AnnoSafetyVerdicts = "passiontech.dev/safety-verdicts"
 	// AnnoSelfHeal controls per-object self-healing mode: "audit" or
 	// "disabled" suppresses live mutations, emits
 	// node_automation_dry_run_actions_total and records a k8s Event.

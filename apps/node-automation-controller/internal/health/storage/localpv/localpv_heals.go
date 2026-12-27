@@ -7,7 +7,9 @@
 package localpv
 
 import (
+	"cmp"
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,7 +21,10 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
+
+const localPVMaxEphemeralHealsPerSweep = 5
 
 // healStrandedEphemeral runs the queued ephemeral-volume rescues.
 // HealAllowed folds the per-target cooldown plus the maintenance
@@ -37,7 +42,19 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 		ctx = heal.WithPolicy(ctx, p.deps.Policy)
 	}
 	pol := heal.ResolvePolicy(ctx, p.deps.Policy)
+	slices.SortFunc(heals, func(a, b strandedHeal) int {
+		if d := cmp.Compare(a.pvc.Namespace, b.pvc.Namespace); d != 0 {
+			return d
+		}
+		return cmp.Compare(a.pvc.Name, b.pvc.Name)
+	})
+	healedCount := 0
 	for i := range heals {
+		if healedCount >= localPVMaxEphemeralHealsPerSweep {
+			log.Info("SKIP rest: localpv ephemeral heal per-sweep cap reached",
+				"cap", localPVMaxEphemeralHealsPerSweep)
+			break
+		}
 		h := &heals[i]
 		pvcKey := h.pvc.Namespace + "/" + h.pvc.Name
 		// Free in-RAM cooldown before the mutex/budget preamble.
@@ -66,6 +83,11 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 		livePod, vetted, gone, err := p.strandedPodStillVetted(ctx, log, h)
 		if err != nil {
 			p.deps.RefundGrant(ctx, now)
+			if apierrors.IsForbidden(err) {
+				log.Info("SKIP: stranded pod live confirm forbidden (403)",
+					"pod", h.pod.Namespace+"/"+h.pod.Name, "pvc", pvcKey, "error", err)
+				continue
+			}
 			p.deps.IncError(ctx)
 			log.Error(err, "stranded pod live confirm failed — keeping PVC and pod (fail closed)",
 				"pod", h.pod.Namespace+"/"+h.pod.Name, "pvc", pvcKey)
@@ -79,6 +101,11 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 		livePVC, pvcAlreadyGone, pvcLiveOK, err := p.strandedPVCStillVetted(ctx, log, h)
 		if err != nil {
 			p.deps.RefundGrant(ctx, now)
+			if apierrors.IsForbidden(err) {
+				log.Info("SKIP: stranded pvc live confirm forbidden (403)",
+					"pvc", pvcKey, "pod", h.pod.Namespace+"/"+h.pod.Name, "error", err)
+				continue
+			}
 			p.deps.IncError(ctx)
 			log.Error(err, "stranded pvc live confirm failed — keeping PVC and pod (fail closed)",
 				"pvc", pvcKey, "pod", h.pod.Namespace+"/"+h.pod.Name)
@@ -146,9 +173,8 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 				continue
 			case apierrors.IsForbidden(pvcErr):
 				p.deps.RefundGrant(ctx, now)
-				p.deps.IncError(ctx)
-				log.Error(pvcErr, "ephemeral localpv pvc delete forbidden — RBAC scope blocks the heal; stamping cooldown",
-					"pvc", pvcKey)
+				log.Info("SKIP: ephemeral localpv pvc delete forbidden (403) — stamping cooldown",
+					"pvc", pvcKey, "error", pvcErr)
 				p.localPVHealed.Stamp(pvcKey, now)
 				continue
 			case derr != nil:
@@ -168,9 +194,14 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 			if !mutated {
 				p.deps.RefundGrant(ctx, now)
 			}
-			p.deps.IncError(ctx)
-			log.Error(err, "stranded pod delete failed",
-				"pod", livePod.Namespace+"/"+livePod.Name)
+			if apierrors.IsForbidden(err) {
+				log.Info("SKIP: stranded pod delete forbidden (403)",
+					"pod", livePod.Namespace+"/"+livePod.Name, "error", err)
+			} else {
+				p.deps.IncError(ctx)
+				log.Error(err, "stranded pod delete failed",
+					"pod", livePod.Namespace+"/"+livePod.Name)
+			}
 			continue
 		}
 		if didDelete {
@@ -180,13 +211,10 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 			p.deps.RefundGrant(ctx, now)
 			continue
 		}
+		healedCount++
 		p.localPVHealed.Stamp(pvcKey, now)
 		localPVEphemeralHealsTotal.
 			WithLabelValues(h.pvc.Namespace, h.pvc.Name, h.node).Inc()
-		if p.ephemeralHealSeries == nil {
-			p.ephemeralHealSeries = map[string][3]string{}
-		}
-		p.ephemeralHealSeries[h.pvc.Namespace+"/"+h.pvc.Name+"/"+h.node] = [3]string{h.pvc.Namespace, h.pvc.Name, h.node}
 		log.Info("DELETE: ephemeral localpv pvc+pod stranded on a confirmed-dead node — StatefulSet rebinds on a live node",
 			"pvc", pvcKey, "pod", livePod.Namespace+"/"+livePod.Name,
 			"node", h.node, "reason", h.reason,
@@ -216,6 +244,11 @@ func (p *localPVStrandedCheck) healLocalPVProvisioner(ctx context.Context,
 	var obj metav1.Object
 	dep, err := p.deps.Deployment(ctx, openebsProvisionerNS, openebsProvisionerName)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.Info("SKIP: read localpv provisioner deployment forbidden (403) — heal deferred",
+				"error", err)
+			return
+		}
 		p.deps.IncError(ctx)
 		log.Info("WARN: read localpv provisioner deployment failed — heal deferred",
 			"error", err)
@@ -224,11 +257,6 @@ func (p *localPVStrandedCheck) healLocalPVProvisioner(ctx context.Context,
 	if dep != nil {
 		obj = dep
 	}
-	// Confirm a provisioner pod exists BEFORE the persisted-cooldown
-	// + mutex + budget preamble — an empty/absent pod set must not
-	// spend a global heal token. BounceOperatorPod runs that same
-	// confirm on its own fresh list (pick → empty ⇒ return before
-	// the gate), so the persisted half is all that remains here.
 	if obj != nil && heal.ObjectSelfHealMode(ctx, obj) != "" {
 		log.V(1).Info("SKIP: localpv provisioner self-heal disabled/audit",
 			"deployment", openebsProvisionerNS+"/"+openebsProvisionerName,
@@ -239,46 +267,52 @@ func (p *localPVStrandedCheck) healLocalPVProvisioner(ctx context.Context,
 		pvcProvHealAnno, openebsProvisionerName, pvcProvisionerHealCooldown, now) {
 		return
 	}
-	// BounceOperatorPod: in-RAM cooldown → fresh pod list → pick →
-	// HealAllowed (memoized mutex + budget) → UID deletes. The pick
-	// caps the bounce at ONE controller-owned pod — the old loop
-	// deleted every prefix match, including stray pods no
-	// controller would recreate.
-	deleted := p.deps.BounceOperatorPod(ctx, log, CheckNameLocalPVStranded,
-		openebsProvisionerNS,
-		func(pods []corev1.Pod) []*corev1.Pod {
-			for i := range pods {
-				pod := &pods[i]
-				// Only a RUNNING provisioner replica is the wedged
-				// controller this bounce restarts. A Pending pod is
-				// still starting (or unschedulable — bouncing it
-				// would just queue another), and Succeeded/Failed
-				// pods are finished, not stalled controllers.
-				if !strings.HasPrefix(pod.Name, openebsProvisionerPrefix) ||
-					pod.Status.Phase != corev1.PodRunning ||
-					pod.DeletionTimestamp != nil ||
-					metav1.GetControllerOf(pod) == nil {
-					continue
-				}
-				return []*corev1.Pod{pod}
-			}
-			return nil
-		},
-		&p.pvcProvHealed, openebsProvisionerName,
-		pvcProvisionerHealCooldown, now)
-	if deleted == 0 {
+	if p.pvcProvHealed.CooledDown(openebsProvisionerName, pvcProvisionerHealCooldown, now) {
+		return
+	}
+	allPods, err := p.deps.AllPods(ctx)
+	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.Info("SKIP: list pods forbidden (403) — localpv provisioner heal deferred", "error", err)
+			return
+		}
+		p.deps.IncError(ctx)
+		log.Info("WARN: list pods failed — localpv provisioner heal deferred", "error", err)
+		return
+	}
+	var target *corev1.Pod
+	for i := range allPods {
+		pod := &allPods[i]
+		if pod.Namespace != openebsProvisionerNS ||
+			!strings.HasPrefix(pod.Name, openebsProvisionerPrefix) ||
+			pod.Status.Phase != corev1.PodRunning ||
+			pod.DeletionTimestamp != nil ||
+			metav1.GetControllerOf(pod) == nil {
+			continue
+		}
+		target = pod
+		break
+	}
+	if target == nil {
+		return
+	}
+	if !p.deps.DeletePodHeal(ctx, log, probefw.PodHealOpts{
+		Check:             CheckNameLocalPVStranded,
+		HealKey:           openebsProvisionerName,
+		TargetKey:         openebsProvisionerName,
+		Pod:               target,
+		OwnerObj:          obj,
+		AnnoKey:           pvcProvHealAnno,
+		Heals:             &p.pvcProvHealed,
+		Cooldown:          pvcProvisionerHealCooldown,
+		Now:               now,
+		Scope:             heal.ScopeAny,
+		RefundOnForbidden: true,
+	}) {
 		return
 	}
 	pvcProvisionerHealsTotal.
 		WithLabelValues(openebsProvisionerName).Inc()
-	// Persist the stamp on the Deployment — the durable half of the
-	// cooldown. A patch failure leaves the in-RAM half (the delivered
-	// delete already stamped pvcProvHealed) holding; nil ledger
-	// because the in-RAM key is shared with DeletePod's own stamps.
-	// `obj` (the census Deployment, possibly nil) feeds
-	// RecordAnnoPatch so the stamp lands on the sweep overlay —
-	// later checks reading pvcProvHealAnno via EffectiveAnno see
-	// this heal, not the pre-patch snapshot.
 	if obj != nil {
 		if err := heal.StampPersisted(ctx, obj,
 			func(ctx context.Context, data []byte) error {
@@ -288,9 +322,14 @@ func (p *localPVStrandedCheck) healLocalPVProvisioner(ctx context.Context,
 				return err
 			},
 			pvcProvHealAnno, nil, "", now); err != nil {
-			p.deps.IncError(ctx)
-			log.Error(err, "persist localpv provisioner heal stamp failed",
-				"deployment", openebsProvisionerNS+"/"+openebsProvisionerName)
+			if apierrors.IsForbidden(err) {
+				log.Info("SKIP: persist localpv provisioner heal stamp forbidden (403)",
+					"deployment", openebsProvisionerNS+"/"+openebsProvisionerName, "error", err)
+			} else {
+				p.deps.IncError(ctx)
+				log.Error(err, "persist localpv provisioner heal stamp failed",
+					"deployment", openebsProvisionerNS+"/"+openebsProvisionerName)
+			}
 		}
 	}
 }

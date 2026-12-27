@@ -152,7 +152,10 @@ func (v *Verdict) Scope(ctx context.Context, cs kubernetes.Interface,
 			Signal:      SignalEmergencyFreeze,
 		}, nil
 	} else if ferr != nil {
-		logf.FromContext(ctx).Info("WARN: emergency freeze ConfigMap read failed — continuing normal maintenance check",
+		if !fs.Preserved {
+			return Scope{}, fmt.Errorf("read emergency freeze ConfigMap (fail closed): %w", ferr)
+		}
+		logf.FromContext(ctx).Info("WARN: emergency freeze ConfigMap read failed within preserve TTL — continuing normal maintenance check",
 			"error", ferr)
 	}
 	v.mu.Lock()

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -53,7 +54,45 @@ func (c *HCPGuardianCheck) fetchWorkloadNodes(ctx context.Context, clusterKey st
 	return nil, lastErr
 }
 
+const (
+	konnNodeListPageSize = kube.DefaultListPageSize
+	konnNodeListMaxPages = 100
+)
+
 func fetchWorkloadNodesFromURL(ctx context.Context, client *http.Client, reqURL string) ([]corev1.Node, error) {
+	baseURL, err := url.Parse(reqURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse nodes URL %q: %w", reqURL, err)
+	}
+	var all []corev1.Node
+	continueToken := ""
+	for page := 0; page < konnNodeListMaxPages; page++ {
+		pageURL := *baseURL
+		q := pageURL.Query()
+		q.Set("limit", strconv.Itoa(konnNodeListPageSize))
+		if continueToken == "" {
+			q.Set("resourceVersion", "0")
+			q.Del("continue")
+		} else {
+			q.Del("resourceVersion")
+			q.Set("continue", continueToken)
+		}
+		pageURL.RawQuery = q.Encode()
+
+		nl, err := fetchWorkloadNodesPage(ctx, client, pageURL.String())
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, nl.Items...)
+		continueToken = nl.Continue
+		if continueToken == "" {
+			return all, nil
+		}
+	}
+	return nil, fmt.Errorf("exceeded max pagination pages (%d) listing %s", konnNodeListMaxPages, reqURL)
+}
+
+func fetchWorkloadNodesPage(ctx context.Context, client *http.Client, reqURL string) (*corev1.NodeList, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, konnProbeTimeout)
 	defer cancel()
 
@@ -78,7 +117,7 @@ func fetchWorkloadNodesFromURL(ctx context.Context, client *http.Client, reqURL 
 	if err := json.Unmarshal(body, &nl); err != nil {
 		return nil, fmt.Errorf("decode NodeList: %w", err)
 	}
-	return nl.Items, nil
+	return &nl, nil
 }
 
 func (c *HCPGuardianCheck) runKonnProbe(ctx context.Context, clusterKey string, pod *corev1.Pod, port, sampleNode string, cfg *rest.Config) error {

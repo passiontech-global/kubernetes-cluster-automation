@@ -18,6 +18,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -165,6 +166,9 @@ func (p *linkerdEndpointSyncCheck) run(ctx context.Context, sc *probefw.SweepCon
 	// linkerd_endpoint_sync_scan.go.
 	scan, err := p.scanDesync(ctx, log, now)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			return sc.CarryFinish("linkerd endpoint sync list forbidden (403)")
+		}
 		return probefw.Result{Infra: err}
 	}
 	desynced, staleSlices := scan.desynced, scan.staleSlices

@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -576,7 +577,7 @@ func (c *kroRGDHealthGuardCheck) emitWarningAndEscalate(
 				Regarding: ref,
 			})
 	}
-	heal.Escalate(ctx, heal.EscalationEvent{
+	heal.ResolvePolicy(ctx, c.Policy).Escalate(ctx, heal.EscalationEvent{
 		SourceModule:      CheckNameKRORGDHealthGuard,
 		Severity:          severity,
 		GuardrailReason:   "kro_" + strings.ToLower(eventReason),
@@ -709,8 +710,9 @@ func kroLooksLikeCELOrDAG(reason, msg string) bool {
 
 func kroTruncate(s string, maxLen int) string {
 	s = strings.TrimSpace(s)
-	if len(s) <= maxLen {
+	if maxLen <= 0 || utf8.RuneCountInString(s) <= maxLen {
 		return s
 	}
-	return s[:maxLen] + "..."
+	runes := []rune(s)
+	return string(runes[:maxLen]) + "..."
 }

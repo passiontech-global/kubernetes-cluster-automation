@@ -167,9 +167,9 @@ func ListHelmSecretsMeta(ctx context.Context, meta metadata.Interface,
 		Limit:         kube.DefaultListPageSize,
 	}
 	if meta != nil {
-		return listHelmSecretsPartial(ctx, meta, cs, dyn, opts)
+		return listHelmSecretsPartialNS(ctx, meta, cs, dyn, metav1.NamespaceAll, opts)
 	}
-	secrets, _, err := listHelmSecretsTyped(ctx, cs, opts, false)
+	secrets, _, err := listHelmSecretsTypedNS(ctx, cs, metav1.NamespaceAll, opts, false)
 	return secrets, err
 }
 
@@ -288,30 +288,16 @@ func PruneSupersededHelmSecretsMetaWithCap(ctx context.Context,
 	if allowed := AllowedNamespaces(); len(allowed) > 0 {
 		for _, ns := range allowed {
 			if meta != nil {
-				items, lerr := k8smeta.ListPartialOrFallback(ctx, meta, cs, dyn, helmSecretsGVR, ns, opts)
+				items, lerr := listHelmSecretsPartialNS(ctx, meta, cs, dyn, ns, opts)
 				if lerr != nil {
 					if apierrors.IsForbidden(lerr) {
 						continue
 					}
 					return nil, lerr
 				}
-				for i := range items {
-					p := &items[i]
-					secrets = append(secrets, corev1.Secret{
-						ObjectMeta: metav1.ObjectMeta{
-							Name:              p.Name,
-							Namespace:         p.Namespace,
-							UID:               p.UID,
-							ResourceVersion:   p.ResourceVersion,
-							Labels:            p.Labels,
-							Annotations:       p.Annotations,
-							CreationTimestamp: p.CreationTimestamp,
-							DeletionTimestamp: p.DeletionTimestamp,
-						},
-					})
-				}
+				secrets = append(secrets, items...)
 			} else {
-				page, lerr := kube.ListAll(ctx, opts, kube.Secrets(cs, ns))
+				page, pageSizes, lerr := listHelmSecretsTypedNS(ctx, cs, ns, opts, largeCap.Threshold > 0)
 				if lerr != nil {
 					if apierrors.IsForbidden(lerr) {
 						continue
@@ -319,12 +305,20 @@ func PruneSupersededHelmSecretsMetaWithCap(ctx context.Context,
 					return nil, lerr
 				}
 				secrets = append(secrets, page...)
+				if len(pageSizes) > 0 {
+					if dataSizes == nil {
+						dataSizes = make(map[string]int, len(pageSizes))
+					}
+					for k, v := range pageSizes {
+						dataSizes[k] = v
+					}
+				}
 			}
 		}
 	} else if meta != nil {
-		secrets, err = listHelmSecretsPartial(ctx, meta, cs, dyn, opts)
+		secrets, err = listHelmSecretsPartialNS(ctx, meta, cs, dyn, metav1.NamespaceAll, opts)
 	} else {
-		secrets, dataSizes, err = listHelmSecretsTyped(ctx, cs, opts, largeCap.Threshold > 0)
+		secrets, dataSizes, err = listHelmSecretsTypedNS(ctx, cs, metav1.NamespaceAll, opts, largeCap.Threshold > 0)
 	}
 	if err != nil {
 		return nil, err
@@ -521,16 +515,22 @@ func PruneSupersededHelmSecretsFromList(ctx context.Context,
 func listHelmSecretsPartial(ctx context.Context,
 	meta metadata.Interface, cs kubernetes.Interface,
 	dyn dynamic.Interface, opts metav1.ListOptions) ([]corev1.Secret, error) {
+	return listHelmSecretsPartialNS(ctx, meta, cs, dyn, metav1.NamespaceAll, opts)
+}
+
+func listHelmSecretsPartialNS(ctx context.Context,
+	meta metadata.Interface, cs kubernetes.Interface,
+	dyn dynamic.Interface, namespace string, opts metav1.ListOptions) ([]corev1.Secret, error) {
 
 	poms, err := k8smeta.ListPartialOrFallback(ctx, meta, cs, dyn,
-		helmSecretsGVR, metav1.NamespaceAll, opts)
+		helmSecretsGVR, namespace, opts)
 	if err != nil && apierrors.IsBadRequest(err) {
 		// A field-selector-unsupported apiserver answers 400 —
 		// retry unfiltered rather than fail the sweep on what was
 		// only a wire-bytes optimization (mirrors the typed path).
 		opts.FieldSelector = ""
 		poms, err = k8smeta.ListPartialOrFallback(ctx, meta, cs, dyn,
-			helmSecretsGVR, metav1.NamespaceAll, opts)
+			helmSecretsGVR, namespace, opts)
 	}
 	if err != nil {
 		return nil, err
@@ -574,17 +574,17 @@ func secretJSONSize(s *corev1.Secret) int {
 // field selectors — the Opaque-typed decoy fixtures rely on it.
 // .Data still decodes on this path, but it only ever serves tests
 // and meta-less degraded wiring; production always has Deps.Meta.
-func listHelmSecretsTyped(ctx context.Context, cs kubernetes.Interface,
-	opts metav1.ListOptions, recordSizes bool) ([]corev1.Secret, map[string]int, error) {
+func listHelmSecretsTypedNS(ctx context.Context, cs kubernetes.Interface,
+	namespace string, opts metav1.ListOptions, recordSizes bool) ([]corev1.Secret, map[string]int, error) {
 
-	raw, err := kube.ListAll(ctx, opts, kube.Secrets(cs, metav1.NamespaceAll))
+	raw, err := kube.ListAll(ctx, opts, kube.Secrets(cs, namespace))
 	if err != nil && apierrors.IsBadRequest(err) {
 		// Same defensive retry as before: the client-side Type
 		// filter already guarantees correctness, so an apiserver
 		// that rejects the field selector costs wire bytes, not
 		// the sweep.
 		opts.FieldSelector = ""
-		raw, err = kube.ListAll(ctx, opts, kube.Secrets(cs, metav1.NamespaceAll))
+		raw, err = kube.ListAll(ctx, opts, kube.Secrets(cs, namespace))
 	}
 	if err != nil {
 		return nil, nil, err

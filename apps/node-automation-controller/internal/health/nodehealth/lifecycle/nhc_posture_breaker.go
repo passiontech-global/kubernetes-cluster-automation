@@ -390,6 +390,7 @@ func (g *fenceReadinessGuard) reconcileNHCPartitionBreaker(
 	escalated := false
 	mutatedAny := false
 
+	nhcs = slices.Clone(nhcs)
 	slices.SortFunc(nhcs, func(a, b unstructured.Unstructured) int {
 		return cmp.Compare(a.GetName(), b.GetName())
 	})
@@ -415,8 +416,12 @@ func (g *fenceReadinessGuard) reconcileNHCPartitionBreaker(
 			isFreshTrip := !hasOurEntry || hasExpired
 			executed, activeAfter, perr := g.patchNHCPauseEntry(ctx, sc, nhcName, until, true, now)
 			if perr != nil {
-				sc.Log.Error(perr, "update NodeHealthCheck pauseRequests failed", "nhc", nhcName)
-				sc.Report.InfraErr(perr)
+				if apierrors.IsForbidden(perr) {
+					sc.Log.Info("SKIP: update NodeHealthCheck pauseRequests forbidden (403)", "nhc", nhcName, "error", perr)
+				} else {
+					sc.Log.Error(perr, "update NodeHealthCheck pauseRequests failed", "nhc", nhcName)
+					sc.Report.InfraErr(perr)
+				}
 				if hasOurEntry && !hasExpired {
 					pauseRep.Flag(metrics.NHCCircuitBreakerPaused, nhcName, []string{nhcName})
 				}
@@ -478,8 +483,12 @@ func (g *fenceReadinessGuard) reconcileNHCPartitionBreaker(
 		}
 		executed, activeAfter, perr := g.patchNHCPauseEntry(ctx, sc, nhcName, time.Time{}, false, now)
 		if perr != nil {
-			sc.Log.Error(perr, "clear expired/recovered NodeHealthCheck pauseRequests failed", "nhc", nhcName)
-			sc.Report.InfraErr(perr)
+			if apierrors.IsForbidden(perr) {
+				sc.Log.Info("SKIP: clear NodeHealthCheck pauseRequests forbidden (403)", "nhc", nhcName, "error", perr)
+			} else {
+				sc.Log.Error(perr, "clear expired/recovered NodeHealthCheck pauseRequests failed", "nhc", nhcName)
+				sc.Report.InfraErr(perr)
+			}
 			if !hasExpired {
 				pauseRep.Flag(metrics.NHCCircuitBreakerPaused, nhcName, []string{nhcName})
 			}

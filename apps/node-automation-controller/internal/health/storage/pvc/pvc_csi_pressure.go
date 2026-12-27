@@ -131,12 +131,14 @@ func (c *pvcLifecycleGuardCheck) scanCSINodeVolumePressure(
 				}
 			}
 		case hasMeasuredDriver && allBelow80:
-			if node := nodeByName[cn.Name]; node != nil && kube.HasTaint(node.Spec.Taints, csiVolumePressureTaint) {
-				if c.maybeUntaintCSIPressureNode(ctx, log, now, node) {
-					nodesDirty = true
+			if c.csiTaintEnabled {
+				if node := nodeByName[cn.Name]; node != nil && kube.HasTaint(node.Spec.Taints, csiVolumePressureTaint) {
+					if c.maybeUntaintCSIPressureNode(ctx, log, now, node) {
+						nodesDirty = true
+					}
+				} else {
+					c.RecordTargetHealthy(ctx, CheckNamePVCLifecycleGuard, cn.Name)
 				}
-			} else {
-				c.RecordTargetHealthy(ctx, CheckNamePVCLifecycleGuard, cn.Name)
 			}
 		}
 	}

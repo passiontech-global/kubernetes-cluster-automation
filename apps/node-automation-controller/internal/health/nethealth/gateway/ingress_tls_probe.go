@@ -121,9 +121,9 @@ func (p *ingressHealthGuardCheck) buildIngressTLSProbeTargets(
 		if className == "" {
 			className = defaultClass
 		}
-		controllerName := classControllers[className]
+		controllerName, classExists := classControllers[className]
 
-		ctrlPods := matchIngressControllerPods(pods, className, controllerName)
+		ctrlPods := matchIngressControllerPods(pods, className, controllerName, classExists)
 		dialAddr := resolveControllerDialAddr(svcs, ctrlPods, 443)
 		if dialAddr == "" {
 			continue
@@ -287,7 +287,7 @@ func isRunningReadyPod(pod *corev1.Pod) bool {
 	return pod.DeletionTimestamp == nil && pod.Status.Phase == corev1.PodRunning && kube.PodReadyCond(pod)
 }
 
-func matchIngressControllerPods(pods []corev1.Pod, className, controllerName string) []*corev1.Pod {
+func matchIngressControllerPods(pods []corev1.Pod, className, controllerName string, classExists bool) []*corev1.Pod {
 	ctrlLower := strings.ToLower(controllerName)
 	classLower := strings.ToLower(className)
 	var out []*corev1.Pod
@@ -296,14 +296,14 @@ func matchIngressControllerPods(pods []corev1.Pod, className, controllerName str
 		if !isRunningReadyPod(pod) {
 			continue
 		}
-		if matchesIngressControllerPod(pod, classLower, ctrlLower) {
+		if matchesIngressControllerPod(pod, classLower, ctrlLower, classExists) {
 			out = append(out, pod)
 		}
 	}
 	return out
 }
 
-func matchesIngressControllerPod(pod *corev1.Pod, classLower, ctrlLower string) bool {
+func matchesIngressControllerPod(pod *corev1.Pod, classLower, ctrlLower string, classExists bool) bool {
 	appName := strings.ToLower(pod.Labels["app.kubernetes.io/name"])
 	app := strings.ToLower(pod.Labels["app"])
 	comp := strings.ToLower(pod.Labels["app.kubernetes.io/component"])
@@ -330,7 +330,11 @@ func matchesIngressControllerPod(pod *corev1.Pod, classLower, ctrlLower string) 
 	case strings.Contains(ctrlLower, "nginx.org"):
 		return strings.Contains(appName, "nginx-ingress")
 	}
-	if classLower != "" && (appName == classLower || app == classLower || strings.ToLower(pod.Labels["app.kubernetes.io/instance"]) == classLower) {
+	// Only fall back to matching pods by app=<ingressClassName> when a cluster-
+	// scoped IngressClass with that name actually exists, preventing a tenant
+	// Ingress with an arbitrary ingressClassName from steering TLS dials to
+	// unrelated workload pods.
+	if classExists && classLower != "" && (appName == classLower || app == classLower || strings.ToLower(pod.Labels["app.kubernetes.io/instance"]) == classLower) {
 		return comp == "" || comp == "controller"
 	}
 	return false

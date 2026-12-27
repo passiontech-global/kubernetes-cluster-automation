@@ -48,6 +48,24 @@ func (w *coreDNSWatchdog) nowTime() time.Time {
 	return time.Now()
 }
 
+func (w *coreDNSWatchdog) pruneReloadFailedState(livePods map[string]bool) {
+	for name := range w.reloadFailedPrev {
+		if !livePods[name] {
+			delete(w.reloadFailedPrev, name)
+		}
+	}
+	for name := range w.reloadFailedActive {
+		if !livePods[name] {
+			delete(w.reloadFailedActive, name)
+		}
+	}
+	for name := range w.reloadFailedZeroStreak {
+		if !livePods[name] {
+			delete(w.reloadFailedZeroStreak, name)
+		}
+	}
+}
+
 func (w *coreDNSWatchdog) observeReloadFailed(log logr.Logger, podName string, reloadFailed float64) {
 	if w.reloadFailedPrev == nil {
 		w.reloadFailedPrev = map[string]float64{}

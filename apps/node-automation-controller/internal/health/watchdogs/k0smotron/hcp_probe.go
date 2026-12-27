@@ -115,7 +115,13 @@ func (c *HCPGuardianCheck) httpClientForCluster(clusterKey string, cfg *rest.Con
 	if prev, ok := c.clusterClient[clusterKey]; ok && prev.client != nil {
 		prev.client.CloseIdleConnections()
 	}
-	cli := &http.Client{Transport: rt, Timeout: hcpProbeTimeout}
+	cli := &http.Client{
+		Transport: rt,
+		Timeout:   hcpProbeTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	c.clusterClient[clusterKey] = cachedClusterClient{secretRV: cfg.UserAgent, client: cli}
 	return cli, nil
 }

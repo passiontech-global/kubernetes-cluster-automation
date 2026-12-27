@@ -13,6 +13,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -180,13 +181,23 @@ func (p *olmHealthCheck) run(ctx context.Context, sc *probefw.SweepContext) prob
 	p.plansApproved.PruneExpired(now, olmInstallPlanApproveCooldown)
 
 	// The CSV and Subscription scans — a list-level infra failure
-	// (other than "OLM not installed") is a run-level Infra verdict.
-	scan, lerr := p.collectOLMSignatures(ctx, now)
+	// (other than "OLM not installed" or 403 Forbidden) is a run-level Infra verdict.
+	scan, lerr := p.collectOLMSignatures(ctx, log, now)
 	if lerr != nil {
 		return probefw.Result{Infra: lerr}
 	}
 
 	rep := &sc.Report
+	if scan.csvForbidden {
+		rep.CarryLedgerWhere(sc.Check.Emitted(), "clusterserviceversions list forbidden (403)", func(_ string, lv []string) bool {
+			return len(lv) > 0 && lv[0] == olmKindCSV
+		})
+	}
+	if scan.subForbidden {
+		rep.CarryLedgerWhere(sc.Check.Emitted(), "subscriptions list forbidden (403)", func(_ string, lv []string) bool {
+			return len(lv) > 0 && lv[0] == olmKindSubscription
+		})
+	}
 	healReasons := p.evaluateOLMUnhealthy(ctx, log, scan, now, rep)
 	p.clearOLMResolvedStamps(ctx, log, scan)
 	rep.Close(sc.Check.Emitted(), olmUnhealthyResourcesGauge.DeleteLabelValues)
@@ -235,6 +246,10 @@ func (p *olmHealthCheck) healOLMOperator(ctx context.Context,
 	var obj metav1.Object
 	dep, err := p.Deployment(ctx, olmOperatorNS, olmOperatorPodPrefix)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("read olm-operator deployment skipped (403) — heal deferred", "error", err)
+			return
+		}
 		p.IncError(ctx)
 		log.Info("WARN: read olm-operator deployment failed — heal deferred",
 			"error", err)
@@ -250,6 +265,10 @@ func (p *olmHealthCheck) healOLMOperator(ctx context.Context,
 	// and the mutex verdict slot stay unspent.
 	pods, err := p.AllPods(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("list pods skipped (403) — olm-operator heal deferred", "error", err)
+			return
+		}
 		p.IncError(ctx)
 		log.Info("WARN: list pods failed — olm-operator heal deferred",
 			"error", err)
@@ -308,9 +327,14 @@ func (p *olmHealthCheck) healOLMOperator(ctx context.Context,
 				return err
 			},
 			olmHealAnno, nil, "", now); err != nil {
-			p.IncError(ctx)
-			log.Error(err, "persist olm-operator heal stamp failed",
-				"deployment", olmOperatorNS+"/"+olmOperatorPodPrefix)
+			if apierrors.IsForbidden(err) {
+				log.V(1).Info("persist olm-operator heal stamp skipped (403)",
+					"deployment", olmOperatorNS+"/"+olmOperatorPodPrefix, "error", err)
+			} else {
+				p.IncError(ctx)
+				log.Error(err, "persist olm-operator heal stamp failed",
+					"deployment", olmOperatorNS+"/"+olmOperatorPodPrefix)
+			}
 		}
 	}
 }

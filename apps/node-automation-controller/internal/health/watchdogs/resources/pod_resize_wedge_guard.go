@@ -33,6 +33,7 @@ const (
 	CheckNamePodResizeWedgeGuard = "pod-resize-wedge-guard"
 
 	podResizeDefaultMinAge     = 15 * time.Minute
+	podResizeMinAgeFloor       = time.Minute
 	podResizeEventCooldown     = 30 * time.Minute
 	podResizeEvictCooldown     = 30 * time.Minute
 	podResizeEventReason       = "PodResizeWedged"
@@ -63,8 +64,14 @@ type podResizeWedgeGuardCheck struct {
 
 // NewPodResizeWedgeGuardCheck constructs the pod-resize-wedge-guard check.
 func NewPodResizeWedgeGuardCheck(d *probefw.Deps) probefw.Check {
+	minAge := envx.GetenvDuration("NODE_AUTOMATION_POD_RESIZE_MIN_AGE", podResizeDefaultMinAge)
+	if minAge < podResizeMinAgeFloor {
+		envx.Warnf("NODE_AUTOMATION_POD_RESIZE_MIN_AGE below safe floor — clamping to 1m",
+			"key", "NODE_AUTOMATION_POD_RESIZE_MIN_AGE", "value", minAge, "floor", podResizeMinAgeFloor)
+		minAge = podResizeMinAgeFloor
+	}
 	c := &podResizeWedgeGuardCheck{
-		minAge:       envx.GetenvDuration("NODE_AUTOMATION_POD_RESIZE_MIN_AGE", podResizeDefaultMinAge),
+		minAge:       minAge,
 		evictEnabled: envx.Gate("NODE_AUTOMATION_POD_RESIZE_EVICT_ENABLED", true),
 	}
 	return probefw.NewManagedCheck(d, probefw.CheckSpec{

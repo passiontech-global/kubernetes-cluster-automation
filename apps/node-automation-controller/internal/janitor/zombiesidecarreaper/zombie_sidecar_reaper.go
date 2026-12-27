@@ -71,6 +71,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 const (
@@ -121,6 +122,13 @@ type zombieSidecarReaper struct {
 	// one graceful cycle, then delete. UID is part of the key so a
 	// same-named replacement pod never inherits the ledger entry.
 	poked map[string]bool
+	// disableProxyShutdown disables the apiserver pods/proxy fallback
+	// (JOB_SHUTDOWN_PROXY_REAP_ENABLED=false, parsed once in Setup).
+	disableProxyShutdown bool
+}
+
+type zombieSidecarConfig struct {
+	proxyReapEnabled bool
 }
 
 // Setup registers the 5-minute sweep. Disabled
@@ -128,10 +136,22 @@ type zombieSidecarReaper struct {
 // setupModules into Deps.Disabled) skip registration entirely — same
 // contract as volumeattachment-cleaner.
 func Setup(d shared.Deps) error {
-	return shared.SetupNoConfig(d, func() error {
-		r := &zombieSidecarReaper{cs: d.CS, census: d.Census, meta: d.Meta, dyn: d.Dyn, queue: d.Name,
-			now: shared.SystemClock, shutdownFn: zombieSidecarShutdown,
-			poked: map[string]bool{}}
+	return shared.SetupWithConfig(d, func() zombieSidecarConfig {
+		return zombieSidecarConfig{
+			proxyReapEnabled: envx.Gate("JOB_SHUTDOWN_PROXY_REAP_ENABLED", true),
+		}
+	}, func(cfg zombieSidecarConfig) error {
+		r := &zombieSidecarReaper{
+			cs:                   d.CS,
+			census:               d.Census,
+			meta:                 d.Meta,
+			dyn:                  d.Dyn,
+			queue:                d.Name,
+			now:                  shared.SystemClock,
+			shutdownFn:           zombieSidecarShutdown,
+			poked:                map[string]bool{},
+			disableProxyShutdown: !cfg.proxyReapEnabled,
+		}
 		return shared.AddPeriodic(d.Mgr, r.queue, zombieSidecarReaperInterval, r.run)
 	})
 }
@@ -195,6 +215,26 @@ func (r *zombieSidecarReaper) run(ctx context.Context) error {
 			key := zombieKey(p)
 			seen[key] = true
 			if r.poked[key] {
+				if !liveFromQuorum {
+					live, gerr := r.cs.CoreV1().Pods(p.Namespace).Get(ctx, p.Name, metav1.GetOptions{})
+					if apierrors.IsNotFound(gerr) {
+						delete(seen, key)
+						continue
+					}
+					if gerr != nil {
+						if !errors.Is(ctx.Err(), context.Canceled) && !errors.Is(gerr, context.Canceled) {
+							metrics.IncError(r.queue)
+						}
+						log.Info("WARN: live pod confirm failed — deferring poked zombie delete (fail closed)",
+							"pod", p.Namespace+"/"+p.Name, "error", gerr)
+						continue
+					}
+					if live.UID != p.UID || live.DeletionTimestamp != nil || r.zombiePod(live, now) == "" {
+						delete(seen, key)
+						continue
+					}
+					p = live
+				}
 				targets = append(targets, zombieTarget{pod: p, key: key,
 					reason: "still stuck after sidecar shutdown"})
 				continue

@@ -333,7 +333,15 @@ func schedFragNodeMatchesPod(n *corev1.Node, p *corev1.Pod) bool {
 			return false
 		}
 	}
-	// 2) Every NoSchedule / NoExecute taint on the node must be tolerated by the pod.
+	// 2) Required NodeAffinity terms (OR across terms; AND within a term).
+	if aff := p.Spec.Affinity; aff != nil && aff.NodeAffinity != nil &&
+		aff.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution != nil {
+		terms := aff.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+		if len(terms) > 0 && !schedFragMatchesAnyNodeSelectorTerm(n, terms) {
+			return false
+		}
+	}
+	// 3) Every NoSchedule / NoExecute taint on the node must be tolerated by the pod.
 	for i := range n.Spec.Taints {
 		t := &n.Spec.Taints[i]
 		if t.Effect != corev1.TaintEffectNoSchedule && t.Effect != corev1.TaintEffectNoExecute {
@@ -344,6 +352,72 @@ func schedFragNodeMatchesPod(n *corev1.Node, p *corev1.Pod) bool {
 		}
 	}
 	return true
+}
+
+func schedFragMatchesAnyNodeSelectorTerm(n *corev1.Node, terms []corev1.NodeSelectorTerm) bool {
+	for i := range terms {
+		if schedFragMatchesNodeSelectorTerm(n, &terms[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func schedFragMatchesNodeSelectorTerm(n *corev1.Node, term *corev1.NodeSelectorTerm) bool {
+	for i := range term.MatchExpressions {
+		if !schedFragMatchesNodeSelectorRequirement(n.Labels, &term.MatchExpressions[i]) {
+			return false
+		}
+	}
+	for i := range term.MatchFields {
+		req := &term.MatchFields[i]
+		val := ""
+		exists := false
+		if req.Key == "metadata.name" {
+			val = n.Name
+			exists = true
+		}
+		switch req.Operator {
+		case corev1.NodeSelectorOpIn:
+			if !exists || !slices.Contains(req.Values, val) {
+				return false
+			}
+		case corev1.NodeSelectorOpNotIn:
+			if exists && slices.Contains(req.Values, val) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func schedFragMatchesNodeSelectorRequirement(lbls map[string]string, req *corev1.NodeSelectorRequirement) bool {
+	val, exists := lbls[req.Key]
+	switch req.Operator {
+	case corev1.NodeSelectorOpIn:
+		return exists && slices.Contains(req.Values, val)
+	case corev1.NodeSelectorOpNotIn:
+		return !exists || !slices.Contains(req.Values, val)
+	case corev1.NodeSelectorOpExists:
+		return exists
+	case corev1.NodeSelectorOpDoesNotExist:
+		return !exists
+	case corev1.NodeSelectorOpGt, corev1.NodeSelectorOpLt:
+		if !exists || len(req.Values) != 1 {
+			return false
+		}
+		lhs, lerr := strconv.ParseInt(val, 10, 64)
+		rhs, rerr := strconv.ParseInt(req.Values[0], 10, 64)
+		if lerr != nil || rerr != nil {
+			return false
+		}
+		if req.Operator == corev1.NodeSelectorOpGt {
+			return lhs > rhs
+		}
+		return lhs < rhs
+	default:
+		return false
+	}
 }
 
 func schedFragPodToleratesTaint(tols []corev1.Toleration, t *corev1.Taint) bool {

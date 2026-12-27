@@ -646,7 +646,14 @@ func volsyncScheduleInterval(schedule string) time.Duration {
 	}
 
 	if dowF != "*" {
-		return 7 * 24 * time.Hour
+		if maxGapDays, allDays, ok := volsyncDOWMaxGapDays(dowF); ok {
+			if !allDays {
+				return time.Duration(maxGapDays) * 24 * time.Hour
+			}
+			// All 7 days active (e.g. 0-6, 1-7, */1): fall through to hour/minute interval.
+		} else {
+			return 7 * 24 * time.Hour
+		}
 	}
 
 	if hourF == "*" {
@@ -691,6 +698,110 @@ func volsyncScheduleInterval(schedule string) time.Duration {
 		return 24 * time.Hour
 	}
 	return volsyncDefaultInterval
+}
+
+func volsyncParseDOWToken(tok string) (int, bool) {
+	switch strings.ToUpper(strings.TrimSpace(tok)) {
+	case "SUN":
+		return 0, true
+	case "MON":
+		return 1, true
+	case "TUE":
+		return 2, true
+	case "WED":
+		return 3, true
+	case "THU":
+		return 4, true
+	case "FRI":
+		return 5, true
+	case "SAT":
+		return 6, true
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(tok))
+	if err != nil || n < 0 || n > 7 {
+		return 0, false
+	}
+	if n == 7 {
+		return 0, true
+	}
+	return n, true
+}
+
+// volsyncDOWMaxGapDays parses a cron day-of-week field (e.g. "1-5", "1,3,5",
+// "MON-FRI", "*/2", "0") and returns the maximum gap in days between
+// consecutive scheduled days around the 7-day cycle (e.g. 3 for 1-5 Mon-Fri,
+// 7 for a single weekday, allDays=true when all 7 days are active).
+func volsyncDOWMaxGapDays(dowF string) (maxGap int, allDays bool, ok bool) {
+	var active [7]bool
+	for part := range strings.SplitSeq(dowF, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return 0, false, false
+		}
+		step := 1
+		rangePart := part
+		if base, stepStr, hasStep := strings.Cut(part, "/"); hasStep {
+			s, err := strconv.Atoi(strings.TrimSpace(stepStr))
+			if err != nil || s <= 0 {
+				return 0, false, false
+			}
+			step = s
+			rangePart = strings.TrimSpace(base)
+		}
+		switch {
+		case rangePart == "*":
+			for d := 0; d < 7; d += step {
+				active[d] = true
+			}
+		case strings.Contains(rangePart, "-"):
+			loStr, hiStr, _ := strings.Cut(rangePart, "-")
+			lo, lok := volsyncParseDOWToken(loStr)
+			hi, hok := volsyncParseDOWToken(hiStr)
+			if !lok || !hok {
+				return 0, false, false
+			}
+			if lo <= hi {
+				for d := lo; d <= hi; d += step {
+					active[d%7] = true
+				}
+			} else {
+				for d := lo; d <= hi+7; d += step {
+					active[d%7] = true
+				}
+			}
+		default:
+			d, dok := volsyncParseDOWToken(rangePart)
+			if !dok {
+				return 0, false, false
+			}
+			active[d%7] = true
+		}
+	}
+
+	var days []int
+	for d := range 7 {
+		if active[d] {
+			days = append(days, d)
+		}
+	}
+	if len(days) == 0 {
+		return 0, false, false
+	}
+	if len(days) == 7 {
+		return 1, true, true
+	}
+	maxGap = 0
+	for i := range len(days) {
+		next := days[(i+1)%len(days)]
+		gap := next - days[i]
+		if gap <= 0 {
+			gap += 7
+		}
+		if gap > maxGap {
+			maxGap = gap
+		}
+	}
+	return maxGap, false, true
 }
 
 func volsyncDetectSustainedSyncFailure(

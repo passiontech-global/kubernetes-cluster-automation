@@ -122,7 +122,7 @@ func (c *pvcLifecycleGuardCheck) scanReleasedPVsDecommissionedNodes(
 		summaryRep.Find(fmt.Sprintf("pv/%s (released on decommissioned node %s)", pv.Name, joined))
 		note := fmt.Sprintf("Released PV %s (storageClass=%s) is pinned to nonexistent node(s) %s — per-node sweeper cannot reclaim it; safe to delete once claimRef absence is confirmed",
 			pv.Name, sc, joined)
-		probefw.EmitWarningDeduped(ctx, c.CS, log, c.eventCooldown, "pv-released-decomm/"+pv.Name,
+		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.postureEventCooldown, "pv-released-decomm/"+pv.Name,
 			pvcPostureEventCooldown, now, k8sevents.WarningEvent{
 				Name:      k8sevents.TruncatedEventName("pv-decomm."+pv.Name, pv.Name, now),
 				Namespace: "default",

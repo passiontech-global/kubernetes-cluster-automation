@@ -30,16 +30,11 @@ func (o *Orchestrator) selectAndStartEligible(
 	nodes []corev1.Node,
 	now time.Time,
 ) error {
-	safe, why, err := o.checkSafetyGates(ctx, "", nodes, now)
-	if err != nil {
-		return err
-	}
-	if !safe {
-		log.V(1).Info("SKIP reboot-orchestrator: safety gate blocked new selection", "reason", why)
-		return nil
-	}
-
+	// Fast-path: check informer-cached nodes for an eligible candidate (and
+	// worker fleet capacity >= 2) BEFORE running checkSafetyGates, avoiding
+	// 4 redundant uncached API reads every 60s when 0 eligible nodes exist.
 	cpCount, cpHealthy := controlPlaneHealthyQuorum(nodes)
+	_, readySchedulable := heal.FleetCapacityFromNodes(nodes)
 	sorted := slices.Clone(nodes)
 	slices.SortFunc(sorted, func(a, b corev1.Node) int {
 		return cmp.Compare(a.Name, b.Name)
@@ -49,6 +44,9 @@ func (o *Orchestrator) selectAndStartEligible(
 	var trigger string
 	for i := range sorted {
 		n := &sorted[i]
+		if !kube.IsControlPlane(n) && readySchedulable < 2 {
+			continue
+		}
 		if t, ok := o.nodeEligible(ctx, n, cpCount, cpHealthy, now); ok {
 			candidate = n
 			trigger = t
@@ -56,6 +54,15 @@ func (o *Orchestrator) selectAndStartEligible(
 		}
 	}
 	if candidate == nil {
+		return nil
+	}
+
+	safe, why, err := o.checkSafetyGates(ctx, "", nodes, now)
+	if err != nil {
+		return err
+	}
+	if !safe {
+		log.V(1).Info("SKIP reboot-orchestrator: safety gate blocked new selection", "reason", why)
 		return nil
 	}
 
@@ -71,15 +78,17 @@ func (o *Orchestrator) selectAndStartEligible(
 		return nil
 	}
 
+	// Acquire singleton Lease in StateLocked BEFORE cordoning/locking the Node
+	// so a leader crash between Lease acquire and cordon resumes in StateLocked
+	// and enforces cordon+lock before transitioning to StateDraining.
 	nonce := o.nonceFn()
 	bootID := live.Status.NodeInfo.BootID
 	annos := map[string]string{
-		leaseAnnoState:        StateDraining,
-		leaseAnnoStateSince:   now.UTC().Format(time.RFC3339),
-		leaseAnnoDrainStarted: now.UTC().Format(time.RFC3339),
-		leaseAnnoNonce:        nonce,
-		leaseAnnoBootID:       bootID,
-		leaseAnnoTrigger:      trigger,
+		leaseAnnoState:      StateLocked,
+		leaseAnnoStateSince: now.UTC().Format(time.RFC3339),
+		leaseAnnoNonce:      nonce,
+		leaseAnnoBootID:     bootID,
+		leaseAnnoTrigger:    trigger,
 	}
 
 	lease, acquired, err := o.acquireLease(ctx, log, existingLease, live, annos, now)
@@ -101,12 +110,24 @@ func (o *Orchestrator) selectAndStartEligible(
 		o.releaseLeaseBestEffort(ctx, log, lease, live, now)
 		return nil
 	}
+
+	updatedLease, leaseUpdated, uerr := o.updateLeaseState(ctx, log, lease, live, map[string]string{
+		leaseAnnoState:        StateDraining,
+		leaseAnnoStateSince:   now.UTC().Format(time.RFC3339),
+		leaseAnnoDrainStarted: now.UTC().Format(time.RFC3339),
+	}, now)
+	if uerr != nil {
+		return uerr
+	}
+	if !leaseUpdated {
+		return nil
+	}
 	o.recordState(live.Name, StateDraining)
 
 	log.Info("reboot-orchestrator LOCKED & CORDONED -> DRAINING",
 		"node", live.Name, "trigger", trigger, "bootID", bootID)
 
-	return o.runDrainPass(ctx, log, lease, live, now)
+	return o.runDrainPass(ctx, log, updatedLease, live, now)
 }
 
 func (o *Orchestrator) acquireLease(

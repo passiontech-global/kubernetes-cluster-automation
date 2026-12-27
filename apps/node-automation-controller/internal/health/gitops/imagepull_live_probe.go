@@ -45,6 +45,7 @@ const (
 	imagePullRefresherCooldown          = 30 * time.Minute
 	imagePullLiveProbeMaxTokenBodyBytes = 64 << 10
 	imagePullLiveProbeMaxAuthBodyDrain  = 16 << 10
+	imagePullLiveProbeMaxPerSweep       = 20
 	maxK8sJobNameLen                    = 63
 )
 
@@ -131,6 +132,7 @@ func (p *imagePullSecretAuditorCheck) probeSecretRegistries(
 	sec *corev1.Secret,
 	now time.Time,
 	liveCacheKeys map[string]bool,
+	probesUsed *int,
 ) []string {
 	if !p.liveProbeEnabled || sec == nil || sec.Type != corev1.SecretTypeDockerConfigJson {
 		return nil
@@ -164,13 +166,31 @@ func (p *imagePullSecretAuditorCheck) probeSecretRegistries(
 		cacheKey := hostPort + "|" + hashDockerAuthEntry(entry)
 		liveCacheKeys[cacheKey] = true
 
+		var prevCached cachedLiveProbeResult
+		var hasPrev bool
 		if p.liveProbeCache != nil {
-			if cached, hit := p.liveProbeCache[cacheKey]; hit && now.Sub(cached.checkedAt) < imagePullLiveProbeCooldown {
-				if cached.authReason != "" {
-					reasonSet[cached.authReason] = true
+			if cached, hit := p.liveProbeCache[cacheKey]; hit {
+				prevCached = cached
+				hasPrev = true
+				if now.Sub(cached.checkedAt) < imagePullLiveProbeCooldown {
+					if cached.authReason != "" {
+						reasonSet[cached.authReason] = true
+					}
+					continue
 				}
-				continue
 			}
+		}
+
+		if probesUsed != nil && *probesUsed >= imagePullLiveProbeMaxPerSweep {
+			log.V(1).Info("SKIP: registry live probe sweep cap reached",
+				"secret", sec.Namespace+"/"+sec.Name, "registry", hostPort, "cap", imagePullLiveProbeMaxPerSweep)
+			if hasPrev && prevCached.authReason != "" {
+				reasonSet[prevCached.authReason] = true
+			}
+			continue
+		}
+		if probesUsed != nil {
+			*probesUsed++
 		}
 
 		reason, err := p.probeSingleRegistryV2(ctx, hostPort, isHTTPExplicit, entry)
@@ -183,6 +203,12 @@ func (p *imagePullSecretAuditorCheck) probeSecretRegistries(
 				log.V(1).Info("WARN: registry live probe failed without auth verdict",
 					"secret", sec.Namespace+"/"+sec.Name, "registry", hostPort, "error", safeErr)
 			}
+			// Do not overwrite cache with "" on transient timeout/5xx/error —
+			// preserve any prior 401/403 verdict until a definitive response arrives.
+			if hasPrev && prevCached.authReason != "" {
+				reasonSet[prevCached.authReason] = true
+			}
+			continue
 		}
 		if p.liveProbeCache == nil {
 			p.liveProbeCache = make(map[string]cachedLiveProbeResult)
@@ -290,12 +316,12 @@ func (p *imagePullSecretAuditorCheck) probeSingleRegistryV2(
 		scheme = "http"
 	}
 	rawURL := scheme + "://" + hostPort + "/v2/"
-	parsedURL, err := p.validateProbeURL(probeCtx, rawURL, false)
+	parsedURL, regIsPrivate, err := p.validateProbeURL(probeCtx, rawURL, false, true)
 	if err != nil {
 		return "", err
 	}
 
-	client := p.probeHTTPClient(parsedURL)
+	client := p.probeHTTPClient(parsedURL, regIsPrivate)
 	user, pass, hasBasic := resolveBasicCredentials(entry)
 
 	status, wwwAuth, err := doRegistryGet(probeCtx, client, parsedURL.String(), func(req *http.Request) {
@@ -322,9 +348,15 @@ func (p *imagePullSecretAuditorCheck) probeSingleRegistryV2(
 		return "live_auth_401", nil
 	}
 
-	realmURL, err := p.validateProbeURL(probeCtx, realm, true)
+	// Forbid pivoting from a public registry into allowPrivateHosts / private IPs
+	// and enforce host-relation before sending registry credentials to the realm.
+	realmURL, _, err := p.validateProbeURL(probeCtx, realm, true, regIsPrivate)
 	if err != nil {
 		return "", err
+	}
+	if !isTrustedAuthRealm(parsedURL.Host, realmURL.Host) {
+		return "", fmt.Errorf("%w: untrusted bearer realm %q for registry %q",
+			errSSRFBlocked, realmURL.Host, parsedURL.Host)
 	}
 	q := realmURL.Query()
 	if service != "" && q.Get("service") == "" {
@@ -335,7 +367,7 @@ func (p *imagePullSecretAuditorCheck) probeSingleRegistryV2(
 	}
 	realmURL.RawQuery = q.Encode()
 
-	tokenClient := p.probeHTTPClient(realmURL)
+	tokenClient := p.probeHTTPClient(realmURL, regIsPrivate)
 	tokStatus, tokBody, _, tokErr := httpx.GetBounded(probeCtx, tokenClient, realmURL.String(), 0,
 		imagePullLiveProbeMaxTokenBodyBytes, func(req *http.Request) {
 			if hasBasic {
@@ -410,31 +442,42 @@ func doRegistryGet(
 	return res.status, res.wwwAuth, nil
 }
 
-func (p *imagePullSecretAuditorCheck) newSSRFTransport(base *http.Transport) *http.Transport {
+func (p *imagePullSecretAuditorCheck) newSSRFTransport(base *http.Transport, allowPrivate bool) *http.Transport {
 	var tr *http.Transport
 	if base != nil {
 		tr = base.Clone()
 	} else {
 		tr = httpx.PooledTransport(4, nil)
 	}
+	// Never route registry probes through ambient HTTP_PROXY/HTTPS_PROXY,
+	// which would bypass the dial-time SSRF guard.
+	tr.Proxy = nil
 	dialer := &net.Dialer{
 		Timeout:   imagePullLiveProbeTimeout,
 		KeepAlive: 30 * time.Second,
 		Resolver:  p.dialResolver,
 	}
-	ssrfDial := httpx.NewSSRFSafeDialContextWithIPAllow(dialer, func(host string) bool {
-		if p.allowPrivateHosts.allowsHost(host, host) {
-			return true
+	var hostAllow func(string) bool
+	var ipAllow func(netip.Addr) bool
+	if allowPrivate {
+		hostAllow = func(host string) bool {
+			if p.allowPrivateHosts.allowsHost(host, host) {
+				return true
+			}
+			if ip, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
+				return p.allowPrivateHosts.allowsAddr(ip)
+			}
+			return false
 		}
-		if ip, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
-			return p.allowPrivateHosts.allowsAddr(ip)
-		}
-		return false
-	}, p.allowPrivateHosts.allowsAddr)
+		ipAllow = p.allowPrivateHosts.allowsAddr
+	}
+	ssrfDial := httpx.NewSSRFSafeDialContextWithIPAllow(dialer, hostAllow, ipAllow)
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if host, _, err := net.SplitHostPort(addr); err == nil {
-			if p.allowPrivateHosts.allowsHost(addr, host) {
-				return dialer.DialContext(ctx, network, addr)
+		if allowPrivate {
+			if host, _, err := net.SplitHostPort(addr); err == nil {
+				if p.allowPrivateHosts.allowsHost(addr, host) {
+					return dialer.DialContext(ctx, network, addr)
+				}
 			}
 		}
 		conn, err := ssrfDial(ctx, network, addr)
@@ -449,32 +492,52 @@ func (p *imagePullSecretAuditorCheck) newSSRFTransport(base *http.Transport) *ht
 	return tr
 }
 
-func (p *imagePullSecretAuditorCheck) ssrfTransportFor(base *http.Transport) *http.Transport {
+type ssrfTransportKey struct {
+	base         *http.Transport
+	allowPrivate bool
+}
+
+func (p *imagePullSecretAuditorCheck) ssrfTransportFor(base *http.Transport, allowPrivate bool) *http.Transport {
 	p.ssrfMu.Lock()
 	defer p.ssrfMu.Unlock()
-	if base == nil {
-		if p.defaultSSRFTransport == nil {
-			p.defaultSSRFTransport = p.newSSRFTransport(nil)
-		}
-		return p.defaultSSRFTransport
-	}
 	if p.ssrfTransports == nil {
-		p.ssrfTransports = make(map[*http.Transport]*http.Transport)
+		p.ssrfTransports = make(map[ssrfTransportKey]*http.Transport)
 	}
-	if tr, ok := p.ssrfTransports[base]; ok {
+	key := ssrfTransportKey{base: base, allowPrivate: allowPrivate}
+	if tr, ok := p.ssrfTransports[key]; ok {
 		return tr
 	}
-	tr := p.newSSRFTransport(base)
-	p.ssrfTransports[base] = tr
+	tr := p.newSSRFTransport(base, allowPrivate)
+	p.ssrfTransports[key] = tr
 	return tr
 }
 
-func (p *imagePullSecretAuditorCheck) probeHTTPClient(base *url.URL) *http.Client {
+type ssrfGuardRoundTripper struct {
+	base         http.RoundTripper
+	check        *imagePullSecretAuditorCheck
+	allowPrivate bool
+}
+
+func (s *ssrfGuardRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return nil, fmt.Errorf("%w: nil request URL", errSSRFBlocked)
+	}
+	if _, _, err := s.check.validateProbeURL(req.Context(), req.URL.String(), false, s.allowPrivate); err != nil {
+		return nil, err
+	}
+	return s.base.RoundTrip(req)
+}
+
+func noRedirectPolicy(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func (p *imagePullSecretAuditorCheck) probeHTTPClient(_ *url.URL, allowPrivate bool) *http.Client {
 	if p.HTTPClient == nil {
 		return &http.Client{
 			Timeout:       imagePullLiveProbeTimeout,
-			Transport:     p.ssrfTransportFor(nil),
-			CheckRedirect: httpx.SameOriginRedirectPolicy(base),
+			Transport:     p.ssrfTransportFor(nil, allowPrivate),
+			CheckRedirect: noRedirectPolicy,
 		}
 	}
 	cloned := *p.HTTPClient
@@ -482,41 +545,49 @@ func (p *imagePullSecretAuditorCheck) probeHTTPClient(base *url.URL) *http.Clien
 		cloned.Timeout = imagePullLiveProbeTimeout
 	}
 	if cloned.Transport == nil {
-		cloned.Transport = p.ssrfTransportFor(nil)
+		cloned.Transport = p.ssrfTransportFor(nil, allowPrivate)
 	} else if tr, ok := cloned.Transport.(*http.Transport); ok {
-		cloned.Transport = p.ssrfTransportFor(tr)
+		cloned.Transport = p.ssrfTransportFor(tr, allowPrivate)
+	} else {
+		cloned.Transport = &ssrfGuardRoundTripper{
+			base:         cloned.Transport,
+			check:        p,
+			allowPrivate: allowPrivate,
+		}
 	}
-	if cloned.CheckRedirect == nil {
-		cloned.CheckRedirect = httpx.SameOriginRedirectPolicy(base)
-	}
+	cloned.CheckRedirect = noRedirectPolicy
 	return &cloned
 }
 
-func (p *imagePullSecretAuditorCheck) validateProbeURL(ctx context.Context, rawURL string, requireHTTPS bool) (*url.URL, error) {
+func (p *imagePullSecretAuditorCheck) validateProbeURL(ctx context.Context, rawURL string, requireHTTPS, allowPrivate bool) (*url.URL, bool, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
-		return nil, httpx.StripURLError(err)
+		return nil, false, httpx.StripURLError(err)
 	}
 	hostPort := strings.ToLower(u.Host)
 	host := strings.TrimRight(strings.ToLower(stripPort(hostPort)), ".")
 	scheme := strings.ToLower(u.Scheme)
-	if scheme != "https" && (requireHTTPS || scheme != "http" || !p.allowPrivateHosts.allowsHost(hostPort, host)) {
-		return nil, fmt.Errorf("%w: unsupported scheme %q", errSSRFBlocked, scheme)
+	hostAllowedPrivate := allowPrivate && p.allowPrivateHosts.allowsHost(hostPort, host)
+	if scheme != "https" && (requireHTTPS || scheme != "http" || !hostAllowedPrivate) {
+		return nil, false, fmt.Errorf("%w: unsupported scheme %q", errSSRFBlocked, scheme)
 	}
 	if host == "" {
-		return nil, fmt.Errorf("%w: empty host", errSSRFBlocked)
+		return nil, false, fmt.Errorf("%w: empty host", errSSRFBlocked)
 	}
-	if p.allowPrivateHosts.allowsHost(hostPort, host) {
-		return u, nil
+	if hostAllowedPrivate {
+		return u, true, nil
 	}
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return nil, fmt.Errorf("%w: localhost target %q rejected", errSSRFBlocked, host)
+		return nil, false, fmt.Errorf("%w: localhost target %q rejected", errSSRFBlocked, host)
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
-		if httpx.IsPrivateOrLinkLocalIP(ip) && !p.allowPrivateHosts.allowsAddr(ip) {
-			return nil, fmt.Errorf("%w: private/metadata IP %s rejected", errSSRFBlocked, ip)
+		if httpx.IsPrivateOrLinkLocalIP(ip) {
+			if allowPrivate && p.allowPrivateHosts.allowsAddr(ip) {
+				return u, true, nil
+			}
+			return nil, false, fmt.Errorf("%w: private/metadata IP %s rejected", errSSRFBlocked, ip)
 		}
-		return u, nil
+		return u, false, nil
 	}
 
 	lookup := p.LookupHost
@@ -525,21 +596,97 @@ func (p *imagePullSecretAuditorCheck) validateProbeURL(ctx context.Context, rawU
 	}
 	ips, err := lookup(ctx, host)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if len(ips) == 0 {
-		return nil, fmt.Errorf("lookup %s returned no addresses", host)
+		return nil, false, fmt.Errorf("lookup %s returned no addresses", host)
 	}
+	resolvedPrivate := false
 	for _, raw := range ips {
 		ip, perr := netip.ParseAddr(strings.Trim(raw, "[]"))
 		if perr != nil {
 			continue
 		}
-		if httpx.IsPrivateOrLinkLocalIP(ip) && !p.allowPrivateHosts.allowsAddr(ip) {
-			return nil, fmt.Errorf("%w: host %s resolved to blocked IP %s", errSSRFBlocked, host, ip)
+		if httpx.IsPrivateOrLinkLocalIP(ip) {
+			if allowPrivate && p.allowPrivateHosts.allowsAddr(ip) {
+				resolvedPrivate = true
+				continue
+			}
+			return nil, false, fmt.Errorf("%w: host %s resolved to blocked IP %s", errSSRFBlocked, host, ip)
 		}
 	}
-	return u, nil
+	return u, resolvedPrivate, nil
+}
+
+// multiTenantDomainSuffixes are shared hosting/cloud suffixes where sibling
+// subdomains belong to unrelated tenants and MUST NOT be treated as a shared
+// auth-realm domain.
+var multiTenantDomainSuffixes = map[string]bool{
+	"amazonaws.com":         true,
+	"azurecr.io":            true,
+	"cloudfront.net":        true,
+	"cluster.local":         true,
+	"co.jp":                 true,
+	"co.uk":                 true,
+	"com.au":                true,
+	"com.br":                true,
+	"gcr.io":                true,
+	"github.io":             true,
+	"gitlab.io":             true,
+	"googleapis.com":        true,
+	"googleusercontent.com": true,
+	"net.au":                true,
+	"org.uk":                true,
+	"pkg.dev":               true,
+}
+
+func isTrustedAuthRealm(registryHostPort, realmHostPort string) bool {
+	regHost := strings.TrimRight(strings.ToLower(stripPort(registryHostPort)), ".")
+	realmHost := strings.TrimRight(strings.ToLower(stripPort(realmHostPort)), ".")
+	if regHost == "" || realmHost == "" {
+		return false
+	}
+	if regHost == realmHost {
+		return true
+	}
+	// IP targets only trust their own host.
+	if _, err := netip.ParseAddr(regHost); err == nil {
+		return false
+	}
+	if _, err := netip.ParseAddr(realmHost); err == nil {
+		return false
+	}
+	// Well-known OCI registry -> auth realm pairs.
+	switch {
+	case (regHost == "registry-1.docker.io" || regHost == "docker.io" || regHost == "index.docker.io") && realmHost == "auth.docker.io":
+		return true
+	case (regHost == "gcr.io" || strings.HasSuffix(regHost, ".gcr.io")) && (realmHost == "gcr.io" || strings.HasSuffix(realmHost, ".gcr.io")):
+		return true
+	case strings.HasSuffix(regHost, ".pkg.dev") && strings.HasSuffix(realmHost, ".pkg.dev"):
+		return true
+	}
+	regLabels := strings.Split(regHost, ".")
+	realmLabels := strings.Split(realmHost, ".")
+	if len(regLabels) < 2 || len(realmLabels) < 2 {
+		return false
+	}
+	regSuffix2 := regLabels[len(regLabels)-2] + "." + regLabels[len(regLabels)-1]
+	realmSuffix2 := realmLabels[len(realmLabels)-2] + "." + realmLabels[len(realmLabels)-1]
+	if regSuffix2 != realmSuffix2 {
+		return false
+	}
+	if multiTenantDomainSuffixes[regSuffix2] {
+		// Require matching 3-label registrable domain for multi-tenant/ccTLD suffixes,
+		// except cloud-managed registry suffixes like azurecr.io where each subdomain is a tenant.
+		if regSuffix2 == "azurecr.io" || regSuffix2 == "amazonaws.com" || regSuffix2 == "cluster.local" {
+			return false
+		}
+		if len(regLabels) < 3 || len(realmLabels) < 3 {
+			return false
+		}
+		return regLabels[len(regLabels)-3] == realmLabels[len(realmLabels)-3]
+	}
+	return true
 }
 
 func parseBearerAuthenticate(hdr string) (realm, service, scope string, ok bool) {

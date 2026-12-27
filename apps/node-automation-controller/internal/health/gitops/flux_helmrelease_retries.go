@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
@@ -119,6 +120,11 @@ func (p *fluxHRRetriesCheck) run(ctx context.Context, sc *probefw.SweepContext) 
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
 			return probefw.Result{Pass: true} // CRD not installed
+		}
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("helmrelease list skipped (403)", "error", err)
+			rbacRep.CarryLedger(&p.hrRBACEmitted, "helmrelease list forbidden (403)")
+			return probefw.Result{Pass: true}
 		}
 		rbacRep.CarryLedger(&p.hrRBACEmitted, "helmrelease list error")
 		return probefw.Result{Infra: fmt.Errorf("list helmreleases: %w", err)}
@@ -294,6 +300,10 @@ func (p *fluxHRRetriesCheck) maybePatchHRRetry(ctx context.Context, log logr.Log
 			kube.AnnoFluxResetAt},
 		&p.hrRetryHealed, ck, now); err != nil {
 		if errors.Is(err, probefw.ErrHealSuppressed) {
+			return
+		}
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("helmrelease retry patch skipped (403)", "hr", key, "error", err)
 			return
 		}
 		p.IncError(ctx)

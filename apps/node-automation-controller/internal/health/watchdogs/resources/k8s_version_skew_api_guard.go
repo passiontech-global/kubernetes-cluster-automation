@@ -40,6 +40,7 @@ const (
 	CheckNameK8sVersionSkewAPIGuard = "k8s-version-skew-api-guard"
 
 	k8sSkewMaxMinorLag         = 2
+	k8sServerVersionCacheTTL   = 5 * time.Minute
 	k8sSkewEventCooldown       = 30 * time.Minute
 	k8sSkewMaxEventsSweep      = 20
 	k8sSkewEventReason         = "K8sVersionSkewDetected"
@@ -82,7 +83,9 @@ type k8sMinorVer struct {
 }
 
 type k8sVersionSkewAPIGuardCheck struct {
-	targetMinorOverride k8sMinorVer
+	targetMinorOverride      k8sMinorVer
+	userNSNonIDMapProvs      map[string]bool
+	userNSNonIDMapConfigured bool
 
 	skewEmitted        state.GaugeLedger[string]
 	helmEmitted        state.GaugeLedger[string]
@@ -110,8 +113,12 @@ func NewK8sVersionSkewAPIGuardCheck(d *probefw.Deps) probefw.Check {
 				"key", "NODE_AUTOMATION_TARGET_K8S_MINOR", "value", rawTarget)
 		}
 	}
+	rawNonIDMap := envx.Getenv(envUserNSNonIDMapProvisioners, defaultUserNSNonIDMapProvisioners)
+	nonIDMapProvs := parseLowerCommaSet(rawNonIDMap)
 	c := &k8sVersionSkewAPIGuardCheck{
-		targetMinorOverride: target,
+		targetMinorOverride:      target,
+		userNSNonIDMapProvs:      nonIDMapProvs,
+		userNSNonIDMapConfigured: true,
 		helmCadence: probefw.HeavyCadence{
 			Interval:   probefw.HeavyScanInterval,
 			StaggerKey: CheckNameK8sVersionSkewAPIGuard,
@@ -153,7 +160,7 @@ func (c *k8sVersionSkewAPIGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 
 	var skewRep, helmRep, labelRep probefw.SweepReport
 
-	srvVer, srvErr := c.getServerVersion(deps, now)
+	srvVer, srvFromCache, srvErr := c.getServerVersion(deps, now, false)
 	if srvErr != nil {
 		skewRep.CarryLedgerTo(&c.skewEmitted, "apiserver version query failed", &sc.Report, nil)
 		sc.Report.InfraErr(fmt.Errorf("server version: %w", srvErr))
@@ -167,6 +174,11 @@ func (c *k8sVersionSkewAPIGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 		sc.Report.InfraErr(fmt.Errorf("list nodes: %w", nodeErr))
 	} else {
 		if srvErr == nil {
+			if srvFromCache && hasKubeletNewerThan(nodes, srvVer) {
+				if fresh, _, ferr := c.getServerVersion(deps, now, true); ferr == nil {
+					srvVer = fresh
+				}
+			}
 			nodeFindings := evaluateNodeSkew(nodes, srvVer)
 			for _, f := range nodeFindings {
 				k := f.node + "/" + f.reason
@@ -235,17 +247,13 @@ func (c *k8sVersionSkewAPIGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 	return sc.Finish()
 }
 
-func (c *k8sVersionSkewAPIGuardCheck) getServerVersion(deps *probefw.Deps, now time.Time) (k8sMinorVer, error) {
-	cadenceTTL := c.helmCadence.Interval
-	if cadenceTTL <= 0 {
-		cadenceTTL = probefw.HeavyScanInterval
-	}
-	if !c.serverVerAt.IsZero() && now.Sub(c.serverVerAt) < cadenceTTL {
-		return c.cachedServerVer, nil
+func (c *k8sVersionSkewAPIGuardCheck) getServerVersion(deps *probefw.Deps, now time.Time, forceRefresh bool) (k8sMinorVer, bool, error) {
+	if !forceRefresh && !c.serverVerAt.IsZero() && now.Sub(c.serverVerAt) < k8sServerVersionCacheTTL {
+		return c.cachedServerVer, true, nil
 	}
 	info, err := deps.CS.Discovery().ServerVersion()
 	if err != nil {
-		return k8sMinorVer{}, err
+		return k8sMinorVer{}, false, err
 	}
 	var parsed k8sMinorVer
 	if info != nil {
@@ -255,7 +263,21 @@ func (c *k8sVersionSkewAPIGuardCheck) getServerVersion(deps *probefw.Deps, now t
 	}
 	c.cachedServerVer = parsed
 	c.serverVerAt = now
-	return parsed, nil
+	return parsed, false, nil
+}
+
+func hasKubeletNewerThan(nodes []corev1.Node, srv k8sMinorVer) bool {
+	if !srv.valid || srv.major < 1 {
+		return false
+	}
+	for i := range nodes {
+		if kv, ok := parseK8sMinor(strings.TrimSpace(nodes[i].Status.NodeInfo.KubeletVersion)); ok {
+			if kv.major > srv.major || (kv.major == srv.major && kv.minor > srv.minor) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (c *k8sVersionSkewAPIGuardCheck) resolveTargetMinor(srv k8sMinorVer) k8sMinorVer {

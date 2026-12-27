@@ -582,7 +582,13 @@ func (c *vaultSyncGuardCheck) nudgeWedgedCRs(
 			return err
 		})
 		if perr != nil {
-			if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
+			if apierrors.IsForbidden(perr) {
+				d.RefundGrant(ctx, now)
+				d.RefundTarget(ctx, CheckNameVaultSecretsSyncGuard, targetKey, now)
+				log.V(1).Info("vault secrets sync nudge skipped (403)", "target", targetKey, "error", perr)
+				continue
+			}
+			if !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
 				d.IncError(ctx)
 			}
 			log.Error(perr, "vault secrets sync nudge patch failed", "target", targetKey)

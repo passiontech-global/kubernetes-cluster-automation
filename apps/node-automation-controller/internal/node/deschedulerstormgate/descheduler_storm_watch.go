@@ -102,22 +102,3 @@ func condStatusEqual(a, b []corev1.NodeCondition) bool {
 	}
 	return true
 }
-
-// condStatusMap is the jqFilter projection: condition type -> status,
-// dropping churny fields (lastHeartbeatTime, reason, message).
-func condStatusMap(n *corev1.Node) map[corev1.NodeConditionType]corev1.ConditionStatus {
-	m := make(map[corev1.NodeConditionType]corev1.ConditionStatus, len(n.Status.Conditions))
-	for _, c := range n.Status.Conditions {
-		m[c.Type] = c.Status
-	}
-	return m
-}
-
-// taintKeys is the jqFilter projection: taint keys in order.
-func taintKeys(n *corev1.Node) []string {
-	keys := make([]string, 0, len(n.Spec.Taints))
-	for _, t := range n.Spec.Taints {
-		keys = append(keys, t.Key)
-	}
-	return keys
-}

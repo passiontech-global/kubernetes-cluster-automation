@@ -5,6 +5,7 @@ package gitops
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -367,23 +368,30 @@ func (c *crossplaneResilienceGuardCheck) scanManagedCRs(
 	return false, failedProviders, holdBreakerProviders
 }
 
+var errCrossplaneUnpausedCapReached = errors.New("crossplane unpaused collection cap reached")
+
 // collectUnpausedCRsForCascade re-streams only a GVR that hit the cascade
-// threshold so normal healthy sweeps do not retain unpaused CRs in heap (R7a).
+// threshold so normal healthy sweeps do not retain unpaused CRs in heap (R7a),
+// stopping as soon as crossplaneMaxPausePerSweep (50) candidates are buffered.
 func (c *crossplaneResilienceGuardCheck) collectUnpausedCRsForCascade(
 	ctx context.Context,
 	log logr.Logger,
 	grp *crossplaneCascadeGroup,
 ) {
-	var unpaused []*unstructured.Unstructured
-	if err := c.safeListEach(ctx, grp.gvr, crossplaneManagedCRListOpts(), func(page []unstructured.Unstructured) error {
+	unpaused := make([]*unstructured.Unstructured, 0, crossplaneMaxPausePerSweep)
+	err := c.safeListEach(ctx, grp.gvr, crossplaneManagedCRListOpts(), func(page []unstructured.Unstructured) error {
 		for j := range page {
 			item := page[j]
 			if !strings.EqualFold(strings.TrimSpace(kube.EffectiveAnno(ctx, &item, crossplanePausedAnno)), "true") {
 				unpaused = append(unpaused, &item)
+				if len(unpaused) >= crossplaneMaxPausePerSweep {
+					return errCrossplaneUnpausedCapReached
+				}
 			}
 		}
 		return nil
-	}); err != nil {
+	})
+	if err != nil && !errors.Is(err, errCrossplaneUnpausedCapReached) {
 		log.Info("WARN: collect unpaused crossplane CRs for cascade failed",
 			"gvr", grp.gvr.Resource, "error", err)
 		return

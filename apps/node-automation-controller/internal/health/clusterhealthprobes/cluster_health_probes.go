@@ -438,7 +438,8 @@ func (p *clusterHealthProber) run(ctx context.Context) error {
 				// next cycle reports it.
 				if ctx.Err() == nil {
 					checkCtx := ctx
-					if heal.IsDryRunModule(p.Name) {
+					pol := heal.ResolvePolicy(parentCtx, p.Deps.Policy)
+					if pol.IsDryRunModule(p.Name) || pol.IsDryRunContext(parentCtx) {
 						checkCtx = heal.WithForceDryRun(checkCtx)
 					}
 					outcomes[idx] = runCheckIsolated(p.checks[idx], checkCtx,

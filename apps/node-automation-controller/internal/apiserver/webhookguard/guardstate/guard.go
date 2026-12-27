@@ -99,6 +99,11 @@ type Guard struct {
 	// -> Never tripping when overlapping mutating webhooks correlate with
 	// apiserver_admission_webhook_* p99 latency spikes.
 	ReinvocationBreakerEnabled bool
+	// CELMAPReinvocationBreakerEnabled opts into active reinvocationPolicy:
+	// IfNeeded -> Never tripping for MutatingAdmissionPolicies whose IfNeeded
+	// rules overlap another IfNeeded policy/webhook while CEL runtime cost
+	// budget exhaustion is active.
+	CELMAPReinvocationBreakerEnabled bool
 	// KyvernoVerifyImagesBreakerEnabled opts into temporary Enforce -> Audit
 	// fallback for non-critical Kyverno verifyImages policies experiencing
 	// remote Rekor/TUF verification outages.

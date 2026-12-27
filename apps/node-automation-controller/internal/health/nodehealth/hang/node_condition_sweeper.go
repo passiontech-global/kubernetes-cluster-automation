@@ -27,6 +27,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -189,6 +190,10 @@ func (p *nodeCondSweepCheck) run(ctx context.Context, sc *probefw.SweepContext) 
 	now := sc.Now
 	nodes, err := sc.Deps.AllNodes(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("node condition sweeper skipped: node list forbidden (403)", "error", err)
+			return probefw.Result{Pass: true}
+		}
 		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
 	}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameNodeCondSweeper)
@@ -333,6 +338,10 @@ func (p *nodeCondSweepCheck) run(ctx context.Context, sc *probefw.SweepContext) 
 			return err
 		})
 		if perr != nil {
+			if apierrors.IsForbidden(perr) {
+				log.Info("SKIP: condition sweeper patch forbidden (403)", "node", n.Name, "error", perr)
+				continue
+			}
 			sc.Deps.IncError(ctx)
 			log.Error(perr, "condition sweeper patch failed", "node", n.Name)
 			continue
@@ -408,6 +417,11 @@ func (p *nodeCondSweepCheck) sweepStaleKuredAnnotations(
 			ds, err := d.DaemonSet(ctx, kuredDaemonSetNS, kuredDaemonSetName)
 			switch {
 			case err != nil:
+				if apierrors.IsForbidden(err) {
+					log.Info("SKIP: kured DaemonSet lookup forbidden (403) — skipping stale kured annotation sweep",
+						"error", err)
+					return nodesDirty
+				}
 				log.Info("WARN: kured DaemonSet lookup failed — skipping stale kured annotation sweep",
 					"error", err)
 				d.IncError(ctx)
@@ -443,6 +457,11 @@ func (p *nodeCondSweepCheck) sweepStaleKuredAnnotations(
 			return err
 		})
 		if perr != nil {
+			if apierrors.IsForbidden(perr) {
+				log.Info("SKIP: kured-reboot-in-progress annotation patch forbidden (403)",
+					"node", n.Name, "error", perr)
+				continue
+			}
 			d.IncError(ctx)
 			log.Error(perr, "kured-reboot-in-progress annotation patch failed",
 				"node", n.Name)

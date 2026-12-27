@@ -193,11 +193,11 @@ func (c *dsWedgeGuardCheck) discoverDatastores(
 				continue
 			}
 			if !useTestES && dsWedgeIsESService(svc) {
-				port := dsWedgeESPort(svc)
+				port, scheme := dsWedgeESPortAndScheme(svc)
 				disc.esEndpoints = append(disc.esEndpoints, dsWedgeESEndpoint{
 					ns:      svc.Namespace,
 					svcName: svc.Name,
-					baseURL: fmt.Sprintf("http://%s.%s.svc:%d", svc.Name, svc.Namespace, port),
+					baseURL: fmt.Sprintf("%s://%s.%s.svc:%d", scheme, svc.Name, svc.Namespace, port),
 					svc:     svc,
 				})
 			}
@@ -239,8 +239,7 @@ func (c *dsWedgeGuardCheck) discoverDatastores(
 				continue
 			}
 			disc.podsByNS[p.Namespace] = append(disc.podsByNS[p.Namespace], p)
-			low := strings.ToLower(p.Name)
-			if (strings.Contains(low, "kafka") || strings.Contains(low, "strimzi")) && dsWedgePodReady(p) {
+			if dsWedgeIsKafkaBrokerPod(p) {
 				disc.kafkaReadyNS[p.Namespace] = true
 			}
 			if !disc.hasKafka && dsWedgeMatchesWorkload(p.Name, p.Labels, p.Spec.Containers, "kafka", "strimzi") {
@@ -357,6 +356,16 @@ func (c *dsWedgeGuardCheck) evalElasticsearch(
 		epKey := ep.ns + "/" + ep.svcName
 		blockedIndices, qerr := c.fetchESReadOnlyIndices(ctx, sc.Deps, ep.baseURL)
 		if qerr != nil {
+			if dsWedgeIsESTLSOrAuthMismatch(qerr) {
+				// TLS/HTTPS or authentication mismatch on an ES/OpenSearch endpoint:
+				// skip gracefully without permanent FAIL + IncError churn.
+				liveStreaks[epKey] = true
+				sc.CarryLedgerWhere("elasticsearch tls/auth mismatch", func(k string, _ []string) bool {
+					return k == "es/"+epKey
+				})
+				sc.Log.V(1).Info("skip elasticsearch probe: TLS/HTTPS or auth mismatch", "service", epKey, "error", qerr)
+				continue
+			}
 			// Preserve any prior streak and emitted gauge on transient HTTP/probe
 			// failures without advancing toward unblock (M15).
 			liveStreaks[epKey] = true
@@ -433,7 +442,9 @@ func dsWedgeESPVCMinFree(ep dsWedgeESEndpoint, podsByNS map[string][]*corev1.Pod
 }
 
 func dsWedgeIsESService(svc *corev1.Service) bool {
-	if svc.DeletionTimestamp != nil || svc.Spec.ClusterIP == corev1.ClusterIPNone {
+	if svc.DeletionTimestamp != nil ||
+		svc.Spec.Type == corev1.ServiceTypeExternalName ||
+		svc.Spec.ClusterIP == corev1.ClusterIPNone {
 		return false
 	}
 	low := strings.ToLower(svc.Name)
@@ -447,22 +458,58 @@ func dsWedgeIsESService(svc *corev1.Service) bool {
 	return strings.Contains(app, "elasticsearch") || strings.Contains(app, "opensearch")
 }
 
-func dsWedgeESPort(svc *corev1.Service) int32 {
+func dsWedgeESPortAndScheme(svc *corev1.Service) (int32, string) {
 	for _, p := range svc.Spec.Ports {
-		if p.Port == 9200 || strings.Contains(strings.ToLower(p.Name), "http") {
-			return p.Port
+		pname := strings.ToLower(p.Name)
+		if p.Port == 9200 || strings.Contains(pname, "http") || strings.Contains(pname, "tls") {
+			if p.Port == 443 || strings.Contains(pname, "https") || strings.Contains(pname, "tls") {
+				return p.Port, "https"
+			}
+			return p.Port, "http"
 		}
 	}
-	return 9200
+	return 9200, "http"
 }
 
-var dsWedgeFallbackHTTPClient = &http.Client{Timeout: dsWedgeDefaultHTTPTimeout}
+func dsWedgeNoRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+var dsWedgeFallbackHTTPClient = &http.Client{
+	Timeout:       dsWedgeDefaultHTTPTimeout,
+	CheckRedirect: dsWedgeNoRedirect,
+}
 
 func dsWedgeHTTPClientOrDefault(d *probefw.Deps) *http.Client {
 	if d != nil && d.HTTPClient != nil {
-		return d.HTTPClient
+		cloned := *d.HTTPClient
+		cloned.CheckRedirect = dsWedgeNoRedirect
+		return &cloned
 	}
 	return dsWedgeFallbackHTTPClient
+}
+
+type dsWedgeESTLSAuthErr struct {
+	err error
+}
+
+func (e dsWedgeESTLSAuthErr) Error() string { return e.err.Error() }
+func (e dsWedgeESTLSAuthErr) Unwrap() error { return e.err }
+
+func dsWedgeIsESTLSOrAuthMismatch(err error) bool {
+	if err == nil {
+		return false
+	}
+	var te dsWedgeESTLSAuthErr
+	if errors.As(err, &te) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "malformed http response") ||
+		strings.Contains(msg, "http response to https client") ||
+		strings.Contains(msg, "http request to an https server") ||
+		strings.Contains(msg, "tls:") ||
+		strings.Contains(msg, "x509:")
 }
 
 func (c *dsWedgeGuardCheck) fetchESReadOnlyIndices(ctx context.Context, d *probefw.Deps, baseURL string) ([]string, error) {
@@ -478,6 +525,16 @@ func (c *dsWedgeGuardCheck) fetchESReadOnlyIndices(ctx context.Context, d *probe
 		return nil, err
 	}
 	defer httpx.DrainAndClose(resp.Body, dsWedgeDrainBytes)
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil, dsWedgeESTLSAuthErr{err: fmt.Errorf("GET %s status %d", url, resp.StatusCode)}
+	}
+	if resp.StatusCode == http.StatusBadRequest {
+		if body, _, rerr := httpx.ReadBounded(resp.Body, dsWedgeDrainBytes); rerr == nil &&
+			strings.Contains(strings.ToLower(string(body)), "https") {
+			return nil, dsWedgeESTLSAuthErr{err: fmt.Errorf("GET %s status 400 (HTTPS required)", url)}
+		}
+		return nil, fmt.Errorf("GET %s status %d", url, resp.StatusCode)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("GET %s status %d", url, resp.StatusCode)
 	}
@@ -517,17 +574,10 @@ func (c *dsWedgeGuardCheck) unblockESReadOnly(
 ) {
 	d, log, now := sc.Deps, sc.Log, sc.Now
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameDatastoreWedgeGuard)
+	if d.Policy != nil {
+		ctx = heal.WithPolicy(ctx, d.Policy)
+	}
 	epKey := ep.ns + "/" + ep.svcName
-	healKey := probefw.SelfHealKey(CheckNameDatastoreWedgeGuard, "es-unblock/"+epKey)
-	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Heals: &d.Heals, Key: healKey, Cooldown: dsWedgeESUnblockCool, Now: now})
-	if unverifiable {
-		d.IncError(ctx)
-		return
-	}
-	if !proceed {
-		return
-	}
-
 	var obj corev1.Service
 	if ep.svc != nil {
 		obj = *ep.svc
@@ -536,7 +586,22 @@ func (c *dsWedgeGuardCheck) unblockESReadOnly(
 		obj.Name = ep.svcName
 	}
 	if heal.ResolvePolicy(ctx, d.Policy).CheckDryRunAt(ctx, d.CS, &obj, "es-unblock-readonly", now) {
-		d.RefundGrant(ctx, now)
+		return
+	}
+	healKey := probefw.SelfHealKey(CheckNameDatastoreWedgeGuard, "es-unblock/"+epKey)
+	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{
+		Obj:      &obj,
+		Action:   "es-unblock-readonly",
+		Heals:    &d.Heals,
+		Key:      healKey,
+		Cooldown: dsWedgeESUnblockCool,
+		Now:      now,
+	})
+	if unverifiable {
+		d.IncError(ctx)
+		return
+	}
+	if !proceed {
 		return
 	}
 
@@ -662,6 +727,37 @@ func (c *dsWedgeGuardCheck) evalKafkaAndValkey(
 			c.recordValkeyResult(ctx, sc, vRes, reason)
 		}
 	}
+}
+
+func dsWedgeIsKafkaBrokerPod(p *corev1.Pod) bool {
+	if !dsWedgePodReady(p) {
+		return false
+	}
+	if comp := strings.ToLower(p.Labels["strimzi.io/component-type"]); comp != "" {
+		return comp == "kafka"
+	}
+	if comp := strings.ToLower(p.Labels["app.kubernetes.io/component"]); comp != "" {
+		if comp == "broker" || comp == "kafka" {
+			return true
+		}
+		if strings.Contains(comp, "operator") || strings.Contains(comp, "exporter") ||
+			strings.Contains(comp, "connect") || strings.Contains(comp, "bridge") ||
+			strings.Contains(comp, "mirror") || strings.Contains(comp, "cruise-control") ||
+			strings.Contains(comp, "zookeeper") {
+			return false
+		}
+	}
+	low := strings.ToLower(p.Name)
+	for _, nonBroker := range []string{
+		"operator", "exporter", "connect", "bridge", "mirror",
+		"cruise-control", "zookeeper", "schema-registry", "ksql",
+		"kafka-ui", "console", "entity-",
+	} {
+		if strings.Contains(low, nonBroker) {
+			return false
+		}
+	}
+	return strings.Contains(low, "kafka")
 }
 
 func dsWedgePodReady(p *corev1.Pod) bool {

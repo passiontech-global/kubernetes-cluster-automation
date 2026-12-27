@@ -336,7 +336,7 @@ func reconcileAntiThrashRemovals(
 			TargetKey:    targetKey,
 			Policy:       d.Policy,
 		}, func(pctx context.Context) error {
-			_, err := d.Dyn.Resource(nodeClaimGVRNodePool).Patch(
+			_, err := d.Dyn.Resource(nodePoolGVRFor(np)).Patch(
 				pctx, np.GetName(), types.MergePatchType, patch, metav1.PatchOptions{},
 			)
 			return err
@@ -433,9 +433,9 @@ func (c *nodeClaimGuardCheck) scanKarpenterNodeClassAndDrift(
 		}
 	}
 
-	pools, _, err := kube.ListFirstGVR(ctx, []schema.GroupVersionResource{
+	pools, poolGVR, err := kube.ListFirstGVR(ctx, []schema.GroupVersionResource{
 		nodeClaimGVRNodePool,
-		{Group: "karpenter.sh", Version: "v1beta1", Resource: "nodepools"},
+		nodeClaimGVRNodePoolV1Beta1,
 	}, d.SafeAllUnstructured)
 	switch {
 	case err == nil:
@@ -447,7 +447,7 @@ func (c *nodeClaimGuardCheck) scanKarpenterNodeClassAndDrift(
 			if np.GetDeletionTimestamp() != nil {
 				continue
 			}
-			evalNodePoolHealth(ctx, sc, np, ncRep, liveFirstSeen)
+			evalNodePoolHealth(ctx, sc, poolGVR, np, ncRep, liveFirstSeen)
 		}
 	case kube.IsCRDAbsent(err):
 	case apierrors.IsForbidden(err):
@@ -510,14 +510,29 @@ func evalNodeClassReady(
 	emitNodeClassWarning(ctx, sc, gvr.GroupVersion().String(), kind, name, obj.GetUID(), detail)
 }
 
+var nodeClaimGVRNodePoolV1Beta1 = schema.GroupVersionResource{
+	Group:    "karpenter.sh",
+	Version:  "v1beta1",
+	Resource: "nodepools",
+}
+
+func nodePoolGVRFor(np *unstructured.Unstructured) schema.GroupVersionResource {
+	if np != nil && np.GetAPIVersion() == nodeClaimGVRNodePoolV1Beta1.GroupVersion().String() {
+		return nodeClaimGVRNodePoolV1Beta1
+	}
+	return nodeClaimGVRNodePool
+}
+
 func evalNodePoolHealth(
 	ctx context.Context,
 	sc *probefw.SweepContext,
+	poolGVR schema.GroupVersionResource,
 	np *unstructured.Unstructured,
 	ncRep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
 ) {
 	name := np.GetName()
+	apiVer := cmp.Or(np.GetAPIVersion(), poolGVR.GroupVersion().String(), nodeClaimGVRNodePool.GroupVersion().String())
 	for _, spec := range []struct {
 		condType string
 		reason   string
@@ -541,7 +556,7 @@ func evalNodePoolHealth(
 		ncRep.Flag(nodeClaimNodeClassDriftGauge, tk, []string{"NodePool", name, spec.reason})
 		detail := fmt.Sprintf("NodePool/%s %s=False >=%s (%s)", name, spec.condType, nodeClaimNodeClassMinAge, cond.Message)
 		sc.Report.Find(detail)
-		emitNodeClassWarning(ctx, sc, nodeClaimGVRNodePool.GroupVersion().String(), "NodePool", name, np.GetUID(), detail)
+		emitNodeClassWarning(ctx, sc, apiVer, "NodePool", name, np.GetUID(), detail)
 	}
 }
 

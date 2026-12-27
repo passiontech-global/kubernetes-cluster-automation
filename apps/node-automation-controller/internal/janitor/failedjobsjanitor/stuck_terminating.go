@@ -25,7 +25,9 @@
 package failedjobsjanitor
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -63,6 +65,11 @@ const (
 	// references the claim; a wedged controller (or a deleted pod whose
 	// reference the controller missed) leaves it forever (va-stuck-terminating).
 	pvcProtectionFinalizer = "kubernetes.io/pvc-protection"
+
+	// stuckFinalizerUnstickCap bounds finalizer-strip writes per sweep across
+	// PVCs, PVs, VolumeSnapshots, and VolumeSnapshotContents so a mass-delete
+	// backlog drains cleanly without bursting the apiserver.
+	stuckFinalizerUnstickCap = 20
 )
 
 // auditStuckTerminating marks every namespace/PVC/VolumeAttachment
@@ -147,7 +154,15 @@ func (j *failedJobsJanitor) auditStuckTerminating(ctx context.Context,
 	// per-namespace reference scan rides the run-shared census — the
 	// orphan-PVC pass runs the identical pod scan in the same run.
 	census.batchUnstickFresh = true
+	// Deterministic order over RV="0" lists before applying per-sweep caps.
+	slices.SortFunc(pvcs, func(a, b metav1.PartialObjectMetadata) int {
+		if c := cmp.Compare(a.Namespace, b.Namespace); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
 	reapedTerminalPods := 0
+	unstuckWrites := 0
 	for i := range pvcs {
 		p := &pvcs[i]
 		// P1-4 (default-ON): for any Terminating PVC aged >=10m carrying
@@ -164,13 +179,15 @@ func (j *failedJobsJanitor) auditStuckTerminating(ctx context.Context,
 			// Fallback strictly when >2h Terminating AND zero pods of ANY
 			// phase reference the claim: strip sole pvc-protection finalizer.
 			if now.Sub(p.DeletionTimestamp.Time) > stuckTerminatingMaxAge &&
-				len(p.Finalizers) == 1 && p.Finalizers[0] == pvcProtectionFinalizer {
+				len(p.Finalizers) == 1 && p.Finalizers[0] == pvcProtectionFinalizer &&
+				unstuckWrites < stuckFinalizerUnstickCap {
 				pr, perr, cached := census.probeNamespacePodClaims(ctx, j, p.Namespace)
-				if perr != nil && !cached {
+				if perr != nil && !cached && ctx.Err() == nil && !errors.Is(perr, context.Canceled) {
 					metrics.IncError(j.queue)
 				}
 				if perr == nil && !pr.anyClaims[p.Name] &&
 					j.unstickPVCProtectionWithCensus(ctx, p, census) {
+					unstuckWrites++
 					continue
 				}
 			}
@@ -186,7 +203,7 @@ func (j *failedJobsJanitor) auditStuckTerminating(ctx context.Context,
 		mark("VolumeAttachment", "", v.Name, v.DeletionTimestamp, v.Finalizers)
 	}
 	vas = nil
-	j.processStuckStorage(ctx, storageLists, now, census, mark)
+	j.processStuckStorage(ctx, storageLists, now, census, &unstuckWrites, mark)
 
 	// Hygiene: series for resources that finished terminating are
 	// deleted, not zeroed — a Set(0) leaves the label triple in

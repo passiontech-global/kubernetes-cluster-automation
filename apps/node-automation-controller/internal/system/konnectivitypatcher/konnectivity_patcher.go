@@ -199,13 +199,6 @@ func (r *konnectivityPatcher) Reconcile(ctx context.Context, _ reconcile.Request
 	return res, nil
 }
 
-// konnectivityDrifted reports whether the DS lacks the pinned
-// requests/priorityClassName/keepalive arg. A missing container counts as drifted
-// (the bash jsonpath probe yields an empty $cur then too).
-func konnectivityDrifted(ds *appsv1.DaemonSet) bool {
-	return konnectivityDriftedFor(ds, defaultKeepaliveTime.String())
-}
-
 func konnectivityDriftedFor(ds *appsv1.DaemonSet, wantKeepalive string) bool {
 	_, c := findKonnectivityContainer(ds)
 	if c == nil {

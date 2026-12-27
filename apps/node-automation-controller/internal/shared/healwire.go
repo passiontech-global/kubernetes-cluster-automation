@@ -658,3 +658,106 @@ func WirePartitionGuardWithContext(baseCtx context.Context, cs kubernetes.Interf
 		disp.enqueue(sig)
 	})
 }
+
+const (
+	eventReasonGlobalDisruptionBudget      = "GlobalRemediationBudgetTripped"
+	eventReasonCrossControllerOscillation  = "CrossControllerOscillationDetected"
+	globalDisruptionBudgetEventCooldown    = 15 * time.Minute
+	crossControllerOscillationEventCooloff = 10 * time.Minute
+)
+
+// WireGlobalDisruptionBudget installs the metric, Warning Event, and escalation
+// hooks for the unified fleet-wide remediation disruption budget and
+// cross-controller managedFields revert-war guard.
+func WireGlobalDisruptionBudget(baseCtx context.Context, cs kubernetes.Interface, namespace string) {
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if namespace == "" {
+		namespace = metav1.NamespaceDefault
+	}
+	var eventDedupe state.CooldownSet
+
+	heal.SetGlobalDisruptionBudgetHook(func(sig heal.GlobalDisruptionBudgetSignal) {
+		if !sig.Exhausted {
+			metrics.GlobalDisruptionBudgetExhausted.Set(0)
+			ctrl.Log.WithName("heal").Info("global remediation disruption budget cool-off cleared")
+			return
+		}
+		metrics.GlobalDisruptionBudgetExhausted.Set(1)
+		now := time.Now()
+		if heal.DefaultPolicy().EscalationEnabled() {
+			heal.Escalate(baseCtx, heal.EscalationEvent{
+				SourceModule:      "global-disruption-budget",
+				Severity:          "critical",
+				GuardrailReason:   eventReasonGlobalDisruptionBudget,
+				TargetKind:        "Cluster",
+				TargetNamespace:   namespace,
+				TargetName:        "cluster",
+				EvidenceSummary:   fmt.Sprintf("Global remediation disruption budget tripped (%s, module=%s, target=%s, enforced=%v, readyWorkers=%d)", sig.Reason, sig.Module, sig.Target, sig.Enforced, sig.ReadyWorkers),
+				ManualRunbookHint: "Inspect active remediation storms across modules before increasing budget or re-enabling autonomous heals",
+			})
+		}
+		if cs == nil || baseCtx.Err() != nil {
+			return
+		}
+		key := "global:" + string(sig.Kind)
+		if eventDedupe.CooledDown(key, globalDisruptionBudgetEventCooldown, now) {
+			return
+		}
+		ectx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
+		defer cancel()
+		if err := k8sevents.EmitWarningEvent(ectx, cs, k8sevents.WarningEvent{
+			Namespace:         namespace,
+			Name:              k8sevents.TruncatedEventName("global-disruption-budget", string(sig.Kind), now),
+			Reason:            eventReasonGlobalDisruptionBudget,
+			Note:              fmt.Sprintf("Unified fleet-wide remediation disruption budget tripped (%s, module=%s, target=%s, enforced=%v)", sig.Reason, sig.Module, sig.Target, sig.Enforced),
+			ReportingInstance: "platform/heal",
+			Regarding: corev1.ObjectReference{
+				APIVersion: "v1",
+				Kind:       "Namespace",
+				Namespace:  namespace,
+				Name:       namespace,
+			},
+			Now: now,
+		}); err == nil {
+			eventDedupe.Stamp(key, now)
+		}
+	})
+
+	heal.SetCrossControllerOscillationHook(func(sig heal.CrossControllerOscillationSignal) {
+		mgr := sig.Manager
+		if mgr == "" {
+			mgr = "unknown"
+		}
+		metrics.CrossControllerOscillationTotal.WithLabelValues(mgr).Inc()
+		now := time.Now()
+		if cs == nil || baseCtx.Err() != nil {
+			return
+		}
+		key := "osc:" + sig.Key + ":" + mgr
+		if eventDedupe.CooledDown(key, crossControllerOscillationEventCooloff, now) {
+			return
+		}
+		evNS := sig.Namespace
+		if evNS == "" {
+			evNS = namespace
+		}
+		ectx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
+		defer cancel()
+		if err := k8sevents.EmitWarningEvent(ectx, cs, k8sevents.WarningEvent{
+			Namespace:         evNS,
+			Name:              k8sevents.TruncatedEventName("cross-controller-oscillation", sig.Key+"|"+mgr, now),
+			Reason:            eventReasonCrossControllerOscillation,
+			Note:              fmt.Sprintf("External controller %q reverted %s shortly after %s mutated it (enforced=%v) — fix desired state in Git/external controller", mgr, sig.Key, sig.Module, sig.Enforced),
+			ReportingInstance: "platform/heal",
+			Regarding: corev1.ObjectReference{
+				Namespace: sig.Namespace,
+				Name:      sig.Name,
+			},
+			Now: now,
+		}); err == nil {
+			eventDedupe.Stamp(key, now)
+		}
+	})
+}

@@ -325,7 +325,9 @@ func (c *pvcLifecycleGuardCheck) maybeGCOrphanSTSPVC(
 	// Live-confirm PVC state, Pod mount absence, and StatefulSet absence/replicas.
 	livePVC, err := c.CS.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(ctx, pvc.Name, metav1.GetOptions{})
 	if err != nil {
-		if !apierrors.IsNotFound(err) {
+		if apierrors.IsForbidden(err) {
+			log.Info("SKIP: orphan sts pvc live confirm forbidden (403)", "pvc", pvcKey, "error", err)
+		} else if !apierrors.IsNotFound(err) {
 			c.IncError(ctx)
 		}
 		c.RefundGrant(ctx, now)
@@ -343,7 +345,11 @@ func (c *pvcLifecycleGuardCheck) maybeGCOrphanSTSPVC(
 	if !ok {
 		listed, lerr := kube.ListAll(ctx, metav1.ListOptions{Limit: probefw.HealthListPageSize}, kube.Pods(c.CS, pvc.Namespace))
 		if lerr != nil {
-			c.IncError(ctx)
+			if apierrors.IsForbidden(lerr) {
+				log.Info("SKIP: orphan sts pvc pod list forbidden (403)", "pvc", pvcKey, "error", lerr)
+			} else {
+				c.IncError(ctx)
+			}
 			c.RefundGrant(ctx, now)
 			return false
 		}
@@ -367,6 +373,10 @@ func (c *pvcLifecycleGuardCheck) maybeGCOrphanSTSPVC(
 		liveSTS, gerr := c.CS.AppsV1().StatefulSets(pvc.Namespace).Get(ctx, snapshotOwner.Name, metav1.GetOptions{})
 		switch {
 		case apierrors.IsNotFound(gerr):
+		case apierrors.IsForbidden(gerr):
+			log.Info("SKIP: orphan sts pvc statefulset get forbidden (403)", "pvc", pvcKey, "error", gerr)
+			c.RefundGrant(ctx, now)
+			return false
 		case gerr != nil:
 			c.IncError(ctx)
 			c.RefundGrant(ctx, now)
@@ -394,7 +404,11 @@ func (c *pvcLifecycleGuardCheck) maybeGCOrphanSTSPVC(
 		if !ok {
 			listed, lerr := kube.ListAll(ctx, metav1.ListOptions{Limit: probefw.HealthListPageSize}, kube.StatefulSets(c.CS, pvc.Namespace))
 			if lerr != nil {
-				c.IncError(ctx)
+				if apierrors.IsForbidden(lerr) {
+					log.Info("SKIP: orphan sts pvc statefulset list forbidden (403)", "pvc", pvcKey, "error", lerr)
+				} else {
+					c.IncError(ctx)
+				}
 				c.RefundGrant(ctx, now)
 				return false
 			}
@@ -439,6 +453,10 @@ func (c *pvcLifecycleGuardCheck) maybeGCOrphanSTSPVC(
 			dctx, pvc.Name, kube.UIDDeleteOptions(livePVC.UID, metav1.DeletePropagationBackground))
 	})
 	if derr != nil {
+		if apierrors.IsForbidden(derr) {
+			log.Info("SKIP: GC orphan StatefulSet PVC forbidden (403)", "pvc", pvcKey, "error", derr)
+			return false
+		}
 		c.IncError(ctx)
 		log.Error(derr, "GC orphan StatefulSet PVC failed", "pvc", pvcKey)
 		return false

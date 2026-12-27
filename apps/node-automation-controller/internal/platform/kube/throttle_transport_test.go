@@ -116,17 +116,37 @@ func TestAPIPressureTrackerP99LatencyAndWatchExclusion(t *testing.T) {
 		t.Fatalf("watch stream duration must be excluded from p99, got %+v", snap)
 	}
 
-	// Normal non-watch calls with p99 > 2s trip latency_p99.
-	normalReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://apiserver.local/api/v1/pods", nil)
-	step = 20 * time.Millisecond
-	for range 10 {
-		if resp, err := rt.RoundTrip(normalReq); err == nil && resp != nil {
+	// Slow /log and /proxy/ subresources must NOT trigger latency_p99 pressure.
+	for _, rawURL := range []string{
+		"https://apiserver.local/api/v1/namespaces/apps/pods/p1/log",
+		"https://apiserver.local/api/v1/nodes/w1:10250/proxy/healthz",
+	} {
+		subReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, rawURL, nil)
+		step = 5 * time.Second
+		if resp, err := rt.RoundTrip(subReq); err == nil && resp != nil {
 			_ = resp.Body.Close()
 		}
 	}
+	if under, snap := tracker.UnderPressure(cur); under {
+		t.Fatalf("slow /log and /proxy/ calls must be excluded from p99, got %+v", snap)
+	}
+
+	// Fewer than 20 normal samples must NOT false-trip latency_p99 on 1 outlier.
+	normalReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://apiserver.local/api/v1/pods", nil)
 	step = 2500 * time.Millisecond
 	if resp, err := rt.RoundTrip(normalReq); err == nil && resp != nil {
 		_ = resp.Body.Close()
+	}
+	if under, snap := tracker.UnderPressure(cur); under {
+		t.Fatalf("single slow sample below min floor must not trip latency_p99, got %+v", snap)
+	}
+
+	// Normal non-watch calls (>=20 samples) with p99 > 2s trip latency_p99.
+	step = 20 * time.Millisecond
+	for range 20 {
+		if resp, err := rt.RoundTrip(normalReq); err == nil && resp != nil {
+			_ = resp.Body.Close()
+		}
 	}
 
 	under, snap := tracker.UnderPressure(cur)

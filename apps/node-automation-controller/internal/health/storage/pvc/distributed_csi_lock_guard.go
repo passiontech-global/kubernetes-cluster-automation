@@ -33,6 +33,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -88,23 +89,30 @@ var (
 		Name: "node_automation_longhorn_saturation",
 		Help: "1 while Longhorn exhibits instance-manager OOM/memory pressure, concurrent replica rebuild saturation, or engine image skew (strictly observe-only).",
 	}, []string{"namespace", "target", "reason"})
+
+	distCSILonghornSnapshotChainBloatGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_longhorn_snapshot_chain_bloat",
+		Help: "1 while a Longhorn Volume has a deep snapshot chain (>100 warn, >200 critical) or space amplification (actualSize/size > 2.5x) (strictly observe-only).",
+	}, []string{"namespace", "volume", "reason", "severity"})
 )
 
 func init() {
 	ctrlmetrics.Registry.MustRegister(
 		distCSILockWedgedGauge,
 		distCSICephClusterDegradedGauge,
-		distCSILonghornSaturationGauge)
+		distCSILonghornSaturationGauge,
+		distCSILonghornSnapshotChainBloatGauge)
 }
 
 type distCSILockGuardCheck struct {
 	*probefw.Deps
 
-	healEnabled      bool
-	firstSeen        state.FirstSeenLedger
-	emittedCeph      state.GaugeLedger[string]
-	emittedLonghorn  state.GaugeLedger[string]
-	cephPGAutoStreak map[string]int
+	healEnabled         bool
+	firstSeen           state.FirstSeenLedger
+	emittedCeph         state.GaugeLedger[string]
+	emittedLonghorn     state.GaugeLedger[string]
+	emittedLonghornSnap state.GaugeLedger[string]
+	cephPGAutoStreak    map[string]int
 }
 
 func loadDistCSIHealEnabled() bool {
@@ -190,7 +198,7 @@ func (c *distCSILockGuardCheck) run(ctx context.Context, sc *probefw.SweepContex
 		if lhScanFailed && strings.HasPrefix(k, "lh-attach/") {
 			return true
 		}
-		if cephScanFailed && strings.HasPrefix(k, "ceph-warn/") {
+		if cephScanFailed && (strings.HasPrefix(k, "ceph-warn/") || strings.HasPrefix(k, "ceph-pg-churn/")) {
 			return true
 		}
 		return liveFirstSeen[k]
@@ -349,14 +357,63 @@ func distCSIResolveOldNode(
 	nodeByName map[string]*corev1.Node,
 ) (string, string) {
 	// 1. Cross-check VolumeAttachments for pod's claimed PVCs on another node.
+	// Guard against multi-PVC misattribution: if a pod mounts multiple PVCs,
+	// prefer a PVC/PV explicitly named in msg; if multiple PVCs have VAs on
+	// different remote nodes without disambiguation, fail closed rather than
+	// attributing a dead-node VA from an unrelated PVC to the locked RBD volume.
+	type pvVANode struct {
+		claim  string
+		pvName string
+		nodes  []string
+	}
+	var vaCandidates []pvVANode
+	var msgMatched []pvVANode
 	for _, claim := range kube.PodClaimedPVCs(pod) {
 		pvName := pvcToPV[pod.Namespace+"/"+claim]
 		if pvName == "" {
 			continue
 		}
+		var otherNodes []string
 		for _, nName := range vaNodesByPV[pvName] {
-			if nName != "" && nName != pod.Spec.NodeName {
+			if nName != "" && nName != pod.Spec.NodeName && !slices.Contains(otherNodes, nName) {
+				otherNodes = append(otherNodes, nName)
+			}
+		}
+		if len(otherNodes) == 0 {
+			continue
+		}
+		entry := pvVANode{claim: claim, pvName: pvName, nodes: otherNodes}
+		vaCandidates = append(vaCandidates, entry)
+		if distCSIContainsHostToken(msg, pvName) || distCSIContainsHostToken(msg, claim) {
+			msgMatched = append(msgMatched, entry)
+		}
+	}
+	evalVACands := msgMatched
+	if len(evalVACands) == 0 {
+		evalVACands = vaCandidates
+	}
+	if len(evalVACands) > 0 {
+		distinctNodes := map[string]bool{}
+		for _, c := range evalVACands {
+			for _, nName := range c.nodes {
+				distinctNodes[nName] = true
+			}
+		}
+		if len(distinctNodes) == 1 {
+			for nName := range distinctNodes {
 				return nName, distCSIClassifyNode(nodeByName[nName])
+			}
+		}
+		// Multiple remote VA nodes across PVCs (or on one PV): if any is alive,
+		// fail closed as alive; otherwise fall through to watcher IP / node hint
+		// disambiguation, and if still ambiguous return unknown.
+		for nName := range distinctNodes {
+			if distCSIClassifyNode(nodeByName[nName]) == distCSIOldNodeStateAlive {
+				// Still check if msg explicitly names a watcher/node below only when
+				// msg did not already pin a single PV.
+				if len(msgMatched) > 0 || len(evalVACands) == 1 {
+					return nName, distCSIOldNodeStateAlive
+				}
 			}
 		}
 	}
@@ -572,6 +629,27 @@ func (c *distCSILockGuardCheck) healCSIRBDPlugins(
 	})
 
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameDistributedCSILockGuard)
+	var dsByKey map[string]*appsv1.DaemonSet
+	dsLoaded := false
+	lookupOwnerDS := func(pod *corev1.Pod) metav1.Object {
+		ctrl := metav1.GetControllerOf(pod)
+		if ctrl == nil || ctrl.Kind != "DaemonSet" {
+			return nil
+		}
+		if !dsLoaded {
+			dsLoaded = true
+			if dss, err := c.AllDaemonSets(ctx); err == nil {
+				dsByKey = make(map[string]*appsv1.DaemonSet, len(dss))
+				for i := range dss {
+					dsByKey[dss[i].Namespace+"/"+dss[i].Name] = &dss[i]
+				}
+			}
+		}
+		if ds := dsByKey[pod.Namespace+"/"+ctrl.Name]; ds != nil {
+			return ds
+		}
+		return nil
+	}
 	bounced := 0
 	for _, cand := range candidates {
 		if bounced >= distCSIMaxHealsPerSweep {
@@ -591,6 +669,7 @@ func (c *distCSILockGuardCheck) healCSIRBDPlugins(
 			HealKey:           healKey,
 			TargetKey:         "csi-rbdplugin/" + cand.targetNode,
 			Pod:               pluginPod,
+			OwnerObj:          lookupOwnerDS(pluginPod),
 			Cooldown:          distCSIHealCooldown,
 			Now:               now,
 			Scope:             heal.ScopeNode,

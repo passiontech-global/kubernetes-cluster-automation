@@ -18,9 +18,52 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
+const endpointSliceControllerManagedBy = "endpointslice-controller.k8s.io"
+
 type endpointAddr struct {
 	ip      string
 	podName string
+}
+
+// isSafePodProbeIP rejects loopback, link-local (incl. cloud IMDS
+// 169.254.169.254 and fe80::/10), unspecified, multicast, and IPv4-mapped
+// equivalents so a spoofed EndpointSlice cannot turn the live TLS prober into
+// an SSRF primitive against node/host/metadata endpoints.
+func isSafePodProbeIP(raw string) bool {
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	if !addr.IsValid() || addr.IsUnspecified() || addr.IsLoopback() ||
+		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() {
+		return false
+	}
+	return true
+}
+
+// podOwnsIP reports whether rawIP is a safe probe IP and matches the Pod's
+// kubelet-reported Status.PodIP or Status.PodIPs.
+func podOwnsIP(pod *corev1.Pod, rawIP string) bool {
+	if pod == nil || !isSafePodProbeIP(rawIP) {
+		return false
+	}
+	want, err := netip.ParseAddr(rawIP)
+	if err != nil {
+		return false
+	}
+	want = want.Unmap()
+	if pod.Status.PodIP != "" {
+		if a, err := netip.ParseAddr(pod.Status.PodIP); err == nil && a.Unmap() == want {
+			return true
+		}
+	}
+	for i := range pod.Status.PodIPs {
+		if a, err := netip.ParseAddr(pod.Status.PodIPs[i].IP); err == nil && a.Unmap() == want {
+			return true
+		}
+	}
+	return false
 }
 
 func ipFamilyRank(raw string) int {
@@ -28,7 +71,7 @@ func ipFamilyRank(raw string) int {
 	if err != nil {
 		return 2
 	}
-	if addr.Is4() {
+	if addr.Unmap().Is4() {
 		return 0
 	}
 	return 1
@@ -38,7 +81,7 @@ func pickPreferredEndpointIP(addrs []string) string {
 	best := ""
 	bestRank := 3
 	for _, a := range addrs {
-		if a == "" {
+		if !isSafePodProbeIP(a) {
 			continue
 		}
 		r := ipFamilyRank(a)
@@ -54,6 +97,12 @@ func buildReadyEndpointsMap(slicesList []discoveryv1.EndpointSlice) map[string][
 	out := map[string][]endpointAddr{}
 	for i := range slicesList {
 		es := &slicesList[i]
+		// Only trust EndpointSlices managed by Kubernetes' built-in
+		// endpointslice-controller: user-crafted EndpointSlices can inject
+		// arbitrary IPs (IMDS/loopback/internal services) for SSRF.
+		if es.Labels[discoveryv1.LabelManagedBy] != endpointSliceControllerManagedBy {
+			continue
+		}
 		svcName := es.Labels[discoveryv1.LabelServiceName]
 		if svcName == "" {
 			continue
@@ -69,7 +118,8 @@ func buildReadyEndpointsMap(slicesList []discoveryv1.EndpointSlice) map[string][
 				continue
 			}
 			podName := ""
-			if ep.TargetRef != nil && ep.TargetRef.Kind == "Pod" {
+			if ep.TargetRef != nil && ep.TargetRef.Kind == "Pod" &&
+				(ep.TargetRef.Namespace == "" || ep.TargetRef.Namespace == es.Namespace) {
 				podName = ep.TargetRef.Name
 			}
 			out[key] = append(out[key], endpointAddr{ip: ip, podName: podName})
@@ -117,14 +167,15 @@ func buildProbeTargets(svc *corev1.Service, knownTLSSvcs map[string][]int32,
 			continue
 		}
 		p := podsByNSName[svc.Namespace+"/"+ep.podName]
-		if p != nil && p.DeletionTimestamp == nil && p.Status.Phase == corev1.PodRunning && kube.PodReadyCond(p) {
+		if p != nil && p.DeletionTimestamp == nil && p.Status.Phase == corev1.PodRunning &&
+			kube.PodReadyCond(p) && podOwnsIP(p, ep.ip) {
 			seenPod[ep.podName] = true
 			candidates = append(candidates, probeCandidate{pod: p, ip: ep.ip})
 		}
 	}
 	if len(candidates) == 0 && len(svc.Spec.Selector) > 0 {
 		for _, p := range podsByNS[svc.Namespace] {
-			if p.Status.PodIP != "" && selectorMatches(svc.Spec.Selector, p.Labels) && !seenPod[p.Name] {
+			if isSafePodProbeIP(p.Status.PodIP) && selectorMatches(svc.Spec.Selector, p.Labels) && !seenPod[p.Name] {
 				seenPod[p.Name] = true
 				candidates = append(candidates, probeCandidate{pod: p, ip: p.Status.PodIP})
 			}

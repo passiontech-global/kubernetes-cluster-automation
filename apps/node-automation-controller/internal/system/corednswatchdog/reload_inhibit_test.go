@@ -6,6 +6,7 @@ package corednswatchdog
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -230,5 +232,71 @@ func TestReloadFailedInhibitsPodDeletionAndRolloutRestart(t *testing.T) {
 			t.Fatal("expected re-increment (2 -> 3) to re-inhibit recovery rollout-restart")
 		}
 		_ = reloadFailing
+	})
+}
+
+func TestReloadFailedBaselineSurvivesReadinessBlipAndNoRedirect(t *testing.T) {
+	t.Run("CheckRedirect refuses redirects on :9153/metrics client", func(t *testing.T) {
+		w := newCoreDNSWatchdog(shared.Deps{CS: fake.NewSimpleClientset()})
+		if w.http.CheckRedirect == nil {
+			t.Fatal("expected non-nil CheckRedirect on metrics HTTP client")
+		}
+		if err := w.http.CheckRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
+			t.Fatalf("CheckRedirect = %v, want http.ErrUseLastResponse", err)
+		}
+	})
+
+	t.Run("NotReady blip preserves reloadFailedPrev baseline for live non-terminating pod", func(t *testing.T) {
+		now := time.Date(2026, 12, 3, 14, 0, 0, 0, time.UTC)
+		p1 := cdnsPod("cdns-a", "10.0.0.1")
+		p2 := cdnsPod("cdns-b", "10.0.0.2")
+		cs := fake.NewSimpleClientset(p1, p2, cdnsDeployment(2, 2, nil))
+		w := newCDNSWatchdog(cs)
+		w.now = func() time.Time { return now }
+		w.queue = "coredns-stale-watchdog"
+		w.nxdomainProbeDisabled = true
+		w.logHitFn = func(context.Context, string) string { return "" }
+		w.metricsFn = func(_ context.Context, podIP string) (podMetrics, bool) {
+			if podIP == "10.0.0.1" {
+				return podMetrics{reloadFailed: 2}, true
+			}
+			return podMetrics{}, true
+		}
+
+		// Sweep 1: observe reloadFailed=2 -> active=true, prev=2.
+		// Sweeps 2-3: stable at 2 -> clear active, prev remains 2.
+		for range 3 {
+			if err := w.run(t.Context()); err != nil {
+				t.Fatalf("initial run: %v", err)
+			}
+			now = now.Add(time.Minute)
+		}
+		if len(w.reloadFailedPodNames()) != 0 {
+			t.Fatalf("expected active reload-failure cleared after stable sweeps, got %v", w.reloadFailedPodNames())
+		}
+
+		// Sweep 4: cdns-a briefly blips NotReady (still live, DeletionTimestamp==nil).
+		notReady := p1.DeepCopy()
+		notReady.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
+		if _, err := cs.CoreV1().Pods(corednsNS).UpdateStatus(t.Context(), notReady, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.run(t.Context()); err != nil {
+			t.Fatalf("blip run: %v", err)
+		}
+		if got, ok := w.reloadFailedPrev["cdns-a"]; !ok || got != 2 {
+			t.Fatalf("NotReady blip wiped reloadFailedPrev: got (%v, %v), want (2, true)", got, ok)
+		}
+
+		// Sweep 5: cdns-a returns Ready with same cumulative counter 2 -> delta==0 must NOT falsely re-trigger.
+		if _, err := cs.CoreV1().Pods(corednsNS).UpdateStatus(t.Context(), p1, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.run(t.Context()); err != nil {
+			t.Fatalf("post-blip run: %v", err)
+		}
+		if len(w.reloadFailedPodNames()) != 0 {
+			t.Fatalf("expected delta==0 after readiness blip NOT to re-trigger inhibit, got %v", w.reloadFailedPodNames())
+		}
 	})
 }

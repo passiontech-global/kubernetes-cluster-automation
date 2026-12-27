@@ -88,7 +88,7 @@ func TestCoreDNSCorefileAuditFlagsAndRecovery(t *testing.T) {
 		t.Fatalf("expected %d CoreDNSCorefileRisk Warning events, got %d", len(wantReasons), len(events.Items))
 	}
 	for _, ev := range events.Items {
-		if ev.Reason != coreDNSCorefileEventReason {
+		if ev.Reason != coreDNSCorefileEventReason && ev.Reason != coreDNSNegativeCacheEventReason {
 			t.Fatalf("unexpected event reason %q", ev.Reason)
 		}
 	}

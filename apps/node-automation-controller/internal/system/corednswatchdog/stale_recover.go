@@ -299,33 +299,6 @@ func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string
 // consumers use (mesh watchdog's ciliumIPAMCondHeartbeatMax).
 const watchCacheWedgedHeartbeatMax = 10 * time.Minute
 
-// watchCacheWedgedNode returns the name of the first node holding a
-// FRESH ApiserverWatchCacheWedged=True, or "" when none does — the
-// coredns-stale-watchdog's defer signal while the apiserver serves
-// stale watch-cache reads. A frozen heartbeat means the reporter
-// that owned the True is dead (a zombie the node-condition-sweeper
-// clears), so it does not count.
-func (w *coreDNSWatchdog) watchCacheWedgedNode(ctx context.Context) (string, error) {
-	// Direct apiserver read, NOT the informer cache: this gate only
-	// runs when CoreDNS is already proven stale, which is exactly
-	// when an ApiserverWatchCacheWedged=True condition is live — and
-	// a wedged watch cache freezes the informer cache too, so the
-	// cached read would never see the condition it exists to check.
-	nodes, err := kube.ListNodes(ctx, w.cs)
-	if err != nil {
-		return "", err
-	}
-	now := w.now.Now()
-	for i := range nodes {
-		c := kube.NodeCondition(&nodes[i], nodecond.ApiserverWatchCacheWedged)
-		if c != nil && c.Status == corev1.ConditionTrue &&
-			kube.CondHeartbeatLive(c, watchCacheWedgedHeartbeatMax, now) {
-			return nodes[i].Name, nil
-		}
-	}
-	return "", nil
-}
-
 // apiserverDegradedReason checks both node-level control-plane wedge/quorum
 // conditions and apiserver-endpoint-guard's default/kubernetes EndpointSlice /
 // Endpoints quarantine/readiness state so warm CoreDNS caches are preserved

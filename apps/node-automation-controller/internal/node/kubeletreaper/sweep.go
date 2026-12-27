@@ -38,12 +38,12 @@ type leaseVerdict struct {
 // test call or a node that wasn't dark during the census) falls back
 // to a fresh Lease read so the gate keeps its old standalone shape.
 func (r *kubeletReaper) sweep(ctx context.Context, listed *corev1.Node,
-	st probeState, leases map[string]leaseVerdict) error {
+	st probeState, leases map[string]leaseVerdict) (bool, error) {
 	log := logf.FromContext(ctx)
 
 	if st == probeInconclusive {
 		log.Info("SKIP: probe inconclusive — preserving state", "node", listed.Name)
-		return nil
+		return false, nil
 	}
 	if st == probeOK {
 		// The kubelet serves :10250 — the node's own convergence
@@ -65,7 +65,7 @@ func (r *kubeletReaper) sweep(ctx context.Context, listed *corev1.Node,
 				return kube.UntaintNode(ctx, r.cs, listed.Name, kubeletReaperTaint)
 			})
 			if err != nil {
-				return fmt.Errorf("remove taint %s on node %s: %w",
+				return false, fmt.Errorf("remove taint %s on node %s: %w",
 					kubeletReaperTaint, listed.Name, err)
 			}
 			if executed {
@@ -74,7 +74,7 @@ func (r *kubeletReaper) sweep(ctx context.Context, listed *corev1.Node,
 		} else {
 			log.Info("OK", "node", listed.Name)
 		}
-		return nil
+		return false, nil
 	}
 
 	// Probe failed — re-Get like the bash per-node kubectl get: the
@@ -82,7 +82,7 @@ func (r *kubeletReaper) sweep(ctx context.Context, listed *corev1.Node,
 	// must not stand in for it.
 	node, err := r.cs.CoreV1().Nodes().Get(ctx, listed.Name, metav1.GetOptions{})
 	if err != nil {
-		return fmt.Errorf("get node %s: %w", listed.Name, err)
+		return false, fmt.Errorf("get node %s: %w", listed.Name, err)
 	}
 	// L1<->L3 yield: node-host-agent marks local remediation via
 	// passiontech.dev/local-remediation-until (+3m) or heartbeat-proven
@@ -94,12 +94,12 @@ func (r *kubeletReaper) sweep(ctx context.Context, listed *corev1.Node,
 	if held, signal := heal.NodeInLocalRemediation(ctx, node, r.now.Now()); held {
 		log.Info("YIELD: node-host-agent local remediation in flight — taint deferred",
 			"node", listed.Name, "signal", signal)
-		return nil
+		return false, nil
 	}
 	if kube.NodeActivelyCordoned(node, r.now.Now()) {
 		log.Info("DEFER: node is actively cordoned — refusing to stamp remediation taint",
 			"node", listed.Name)
-		return nil
+		return false, nil
 	}
 	has := kube.HasTaint(node.Spec.Taints, kubeletReaperTaint)
 	name := listed.Name
@@ -120,7 +120,7 @@ func (r *kubeletReaper) sweep(ctx context.Context, listed *corev1.Node,
 		// — tainting on our own read failure would punish live
 		// kubelets during an apiserver flap. The per-node error
 		// path meters it; the next 2m cycle retries.
-		return fmt.Errorf("get lease %s/%s: %w", kubeletLeaseNamespace, name, err)
+		return false, fmt.Errorf("get lease %s/%s: %w", kubeletLeaseNamespace, name, err)
 	}
 	if alive {
 		// Fresh Lease + failed probe is AMBIGUOUS: the fake-ready
@@ -141,7 +141,7 @@ func (r *kubeletReaper) sweep(ctx context.Context, listed *corev1.Node,
 			} else {
 				log.Info("SKIP-TAINT: probe fail but kubelet alive (lease fresh) — persistence window", "node", name)
 			}
-			return nil
+			return false, nil
 		}
 		// Grace expired with the lease still fresh — before tainting,
 		// the fleet guard gets a vote: when >=half the probed workers
@@ -156,7 +156,7 @@ func (r *kubeletReaper) sweep(ctx context.Context, listed *corev1.Node,
 		if r.meshDark {
 			log.Info("SUPPRESS: mesh-wide probe dark — fresh-lease taint deferred",
 				"node", name)
-			return nil
+			return false, nil
 		}
 		// freshFail is NOT forgotten here: the persistence window
 		// only clears once the taint is actually delivered below —
@@ -198,26 +198,27 @@ func (r *kubeletReaper) sweep(ctx context.Context, listed *corev1.Node,
 		if !allowed {
 			log.Info("DEFER: heal target circuit open — taint skipped",
 				"node", name, "reason", reason)
-			return nil
+			return false, nil
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 		if !tainted {
-			return nil
+			return false, nil
 		}
 		// Delivered — the persistence window's job is done; the next
 		// episode starts from zero.
 		r.freshFail.Forget(name)
 		log.Info("TAINT: kubelet :10250 down -> NoSchedule",
 			"node", name, "probes", kubeletReaperProbes)
+		return true, nil
 	} else {
 		// Taint already present — the episode is fenced; clear the
 		// window the same as a delivered taint would.
 		r.freshFail.Forget(name)
 		log.Info("KEEP-TAINT: kubelet dead (lease stale/missing or fake-ready persisted)", "node", name)
 	}
-	return nil
+	return false, nil
 }
 
 // leaseAlive reuses run()'s per-node Lease verdict when present,

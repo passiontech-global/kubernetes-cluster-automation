@@ -888,6 +888,38 @@ func TestUnmeshedRemediationAllPDBRefusedRefundsBudget(t *testing.T) {
 	}
 }
 
+func TestUnmeshedRemediation403ForbiddenSkipsWithoutErrorAndRefundsBudget(t *testing.T) {
+	heal.ConfigureBudget(1, time.Hour)
+	t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+	now := time.Now()
+	cs := upSeed(
+		upNamespace("linkerd", ""),
+		upInjectorCfg(), upReadySlice(),
+		upPod("meshed", "web-a"))
+	cs.PrependReactor("create", "pods",
+		func(a ktesting.Action) (bool, runtime.Object, error) {
+			if ca, ok := a.(ktesting.CreateAction); ok && ca.GetSubresource() == "eviction" {
+				return true, nil, apierrors.NewForbidden(corev1.Resource("pods/eviction"), "web-a", errors.New("rbac"))
+			}
+			return false, nil, nil
+		})
+	a := &Auditor{}
+	g := &guardstate.Guard{CS: cs, Dyn: wgDyn(), Queue: "admission-webhook-guard", Now: func() time.Time { return now }}
+	before := testutil.QueueErrorCount(t, g.Queue)
+	if err := a.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	if delta := testutil.QueueErrorCount(t, g.Queue) - before; delta != 0 {
+		t.Fatalf("403 Forbidden eviction must NOT IncError, got delta=%v", delta)
+	}
+	proceed, unverifiable := heal.Gate(ctx, logr.Discard(), nil, cs, wgDyn(), "after-403", now)
+	if !proceed || unverifiable {
+		t.Fatalf("Gate after 403 Forbidden unmeshed sweep = (%v,%v), want (true,false) — grant not refunded",
+			proceed, unverifiable)
+	}
+}
+
 // The fleet heal grant is taken PER POD, not once for the whole
 // batch: with a one-grant window only the first candidate may be
 // evicted. The batch-gated shape spent one token and evicted both.
