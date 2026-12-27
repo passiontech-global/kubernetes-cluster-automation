@@ -798,6 +798,48 @@ func TestRedfishLoginDoesNotRetryTransportErrors(t *testing.T) {
 	}
 }
 
+func TestRedfishLoginDoesNotRetryTransientHTTPStatuses(t *testing.T) {
+	t.Parallel()
+	for _, status := range []int{
+		http.StatusTooManyRequests,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+	} {
+		t.Run(fmt.Sprintf("http_%d", status), func(t *testing.T) {
+			t.Parallel()
+			var postAttempts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && r.URL.Path == "/redfish/v1/SessionService/Sessions" {
+					postAttempts.Add(1)
+					w.Header().Set("Retry-After", "0")
+					w.WriteHeader(status)
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			defer srv.Close()
+
+			rc, err := NewRedfishClient(RedfishConfig{
+				BaseURL:    srv.URL,
+				Username:   "u",
+				Password:   "p",
+				HTTPClient: srv.Client(),
+			})
+			if err != nil {
+				t.Fatalf("NewRedfishClient: %v", err)
+			}
+			defer func() { _ = rc.Close() }()
+
+			if err := rc.CheckAuth(t.Context()); err == nil {
+				t.Fatalf("status=%d: expected login error", status)
+			}
+			if postAttempts.Load() != 1 {
+				t.Fatalf("status=%d: POST /Sessions retried: got %d attempts, want 1", status, postAttempts.Load())
+			}
+		})
+	}
+}
+
 func TestRedfishSessionCrossOriginLocationDeletesSameOriginFallback(t *testing.T) {
 	t.Parallel()
 	var deleted atomic.Int32

@@ -297,9 +297,11 @@ func (c *RedfishClient) loginLocked(ctx context.Context) (*tls.ConnectionState, 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
-	// Never retry transport errors on non-idempotent session creation POST so
-	// dropped TCP responses cannot mint orphaned BMC sessions.
-	res, err := doHTTPWithRetryOpts(c.client, req, DefaultMaxBodyBytes, false, MaxRetryAttempts, false)
+	// Never retry on non-idempotent session creation POST: dropped TCP
+	// responses or 502/503 gateway errors after backend commit can mint
+	// orphaned BMC sessions, and 429/503 already signal session-table
+	// exhaustion.
+	res, err := doHTTPWithRetryOpts(c.client, req, DefaultMaxBodyBytes, false, 1, false)
 	if err != nil {
 		if res.StatusCode == http.StatusNotFound ||
 			res.StatusCode == http.StatusMethodNotAllowed ||

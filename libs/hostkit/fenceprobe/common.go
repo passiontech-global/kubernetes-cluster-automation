@@ -29,10 +29,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 )
 
 const (
@@ -443,11 +443,7 @@ func truncateErrBody(raw []byte) string {
 	if len(s) <= maxErrBodyBytes {
 		return s
 	}
-	n := maxErrBodyBytes
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n] + "..."
+	return logx.TruncateUTF8(s, maxErrBodyBytes) + "..."
 }
 
 func parseHTTPURL(raw, fieldName string) (*url.URL, string, error) {

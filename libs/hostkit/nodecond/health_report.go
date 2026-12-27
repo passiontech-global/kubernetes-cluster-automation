@@ -12,7 +12,8 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 )
 
 const (
@@ -83,6 +84,10 @@ type NodeHealthReport struct {
 	Diagnostics   map[string]string    `json:"diagnostics,omitempty"`
 }
 
+// Local DNS-1123 helpers mirror libs/hostkit/k8sname because node-host-agent's
+// release workflow (.github/workflows/release-node-host-agent.yml) and
+// Dockerfile do not copy libs/hostkit/k8sname (arch-layers.yml itself permits
+// intra-hostkit imports). Consolidate with k8sname once node-host-agent adds it.
 func shortHash8(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:4])
@@ -273,17 +278,9 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 	}
 	const ellipsis = "..."
 	if maxBytes <= len(ellipsis) {
-		limit := maxBytes
-		for limit > 0 && !utf8.RuneStart(s[limit]) {
-			limit--
-		}
-		return s[:limit]
+		return logx.TruncateUTF8(s, maxBytes)
 	}
-	limit := maxBytes - len(ellipsis)
-	for limit > 0 && !utf8.RuneStart(s[limit]) {
-		limit--
-	}
-	return s[:limit] + ellipsis
+	return logx.TruncateUTF8(s, maxBytes-len(ellipsis)) + ellipsis
 }
 
 func cloneAndCapDiagnostics(in map[string]string) map[string]string {
