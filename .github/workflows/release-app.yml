@@ -437,10 +437,12 @@ jobs:
           # exists (a failed gh release create leaves :latest alone)
           # and never for prereleases.
           if [ "$REL_PRERELEASE" != "true" ]; then
-            # Pin :latest to the exact pushed digest (manifest or
-            # attestation-bearing index) so :latest preserves SBOM and
-            # provenance referrers and never drifts onto another build.
+            # Single-source carbon copy (--prefer-index=false) preserves the
+            # exact IMAGE_DIGEST for both ko single manifests and buildx
+            # attestation-bearing OCI Image Indexes so :latest matches SLSA
+            # provenance attestations and never drifts onto another build.
             docker buildx imagetools create \
+              --prefer-index=false \
               -t "${IMAGE}:latest" "${IMAGE}@${IMAGE_DIGEST}"
           fi
 
