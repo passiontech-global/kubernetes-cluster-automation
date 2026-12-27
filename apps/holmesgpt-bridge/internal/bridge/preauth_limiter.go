@@ -4,12 +4,12 @@
 package bridge
 
 import (
-	"net"
 	"net/http"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
 const (
@@ -30,9 +30,14 @@ type preAuthLimiter struct {
 	bytesByIP     map[string]int64
 	maxPerIP      int
 	deadline      time.Duration
+	ipResolver    *httpx.ClientIPResolver
 }
 
 func newPreAuthLimiter(maxReqs, maxPerIP int, maxBytes, maxBytesPerIP int64, deadline time.Duration) *preAuthLimiter {
+	return newPreAuthLimiterWithResolver(maxReqs, maxPerIP, maxBytes, maxBytesPerIP, deadline, nil)
+}
+
+func newPreAuthLimiterWithResolver(maxReqs, maxPerIP int, maxBytes, maxBytesPerIP int64, deadline time.Duration, resolver *httpx.ClientIPResolver) *preAuthLimiter {
 	if maxReqs <= 0 {
 		maxReqs = defaultMaxPreAuthRequests
 	}
@@ -56,18 +61,8 @@ func newPreAuthLimiter(maxReqs, maxPerIP int, maxBytes, maxBytesPerIP int64, dea
 		bytesByIP:     make(map[string]int64),
 		maxPerIP:      maxPerIP,
 		deadline:      deadline,
+		ipResolver:    resolver,
 	}
-}
-
-func clientIPFromRemoteAddr(remoteAddr string) string {
-	ra := strings.TrimSpace(remoteAddr)
-	if ra == "" {
-		return ""
-	}
-	if host, _, err := net.SplitHostPort(ra); err == nil {
-		return host
-	}
-	return ra
 }
 
 func (l *preAuthLimiter) acquire(w http.ResponseWriter, r *http.Request) (func(), string, string, bool) {
@@ -77,7 +72,7 @@ func (l *preAuthLimiter) acquire(w http.ResponseWriter, r *http.Request) (func()
 		return nil, "", "preauth_sem", false
 	}
 
-	ip := clientIPFromRemoteAddr(r.RemoteAddr)
+	ip := l.ipResolver.ClientIP(r)
 	l.ipMu.Lock()
 	if l.byIP == nil {
 		l.byIP = make(map[string]int)

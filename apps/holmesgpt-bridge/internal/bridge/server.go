@@ -765,6 +765,9 @@ func runWithHandlerWrapper(ctx context.Context, cfg Config, wrapWebhook func(htt
 	if strings.TrimSpace(cfg.ClusterStateURL) != "" && !isValidHTTPURL(cfg.ClusterStateURL) {
 		return errors.New("holmesgpt-bridge invalid CLUSTER_STATE_URL: http/https scheme and host required")
 	}
+	if _, err := httpx.ParseTrustedProxyCIDRs(cfg.TrustedProxyCIDRs); err != nil {
+		return fmt.Errorf("holmesgpt-bridge invalid TRUSTED_PROXY_CIDRS: %w", err)
+	}
 	if strings.TrimSpace(cfg.WebhookAuthToken) == "" && !cfg.AllowUnauthenticatedWebhooks {
 		if strings.TrimSpace(cfg.SelfHealWebhookAuthToken) == "" {
 			log.Warn("WEBHOOK_AUTH_TOKEN is unset and ALLOW_UNAUTHENTICATED_WEBHOOKS is not true; /readyz will remain unready and /webhook/* requests will return 401 Unauthorized")

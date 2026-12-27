@@ -17,6 +17,7 @@ type Config struct {
 	WebhookAuthToken             string
 	SelfHealWebhookAuthToken     string
 	AllowUnauthenticatedWebhooks bool
+	TrustedProxyCIDRs            string
 	ClusterName                  string
 	TelegramChatID               string
 	TelegramThreadID             string
@@ -50,6 +51,7 @@ func ConfigFromEnv() Config {
 	webhookAuthToken := strings.TrimSpace(envx.String("WEBHOOK_AUTH_TOKEN", ""))
 	selfHealWebhookAuthToken := strings.TrimSpace(envx.String("SELFHEAL_WEBHOOK_AUTH_TOKEN", ""))
 	allowUnauthWebhooks := envx.Bool("ALLOW_UNAUTHENTICATED_WEBHOOKS", false)
+	trustedProxyCIDRs := strings.TrimSpace(envx.String("TRUSTED_PROXY_CIDRS", ""))
 	queueFullHTTP503 := envx.Bool("QUEUE_FULL_HTTP_503", false)
 	cluster := strings.TrimSpace(envx.String("CLUSTER_NAME", "nonprod"))
 	if cluster == "" {
@@ -98,6 +100,7 @@ func ConfigFromEnv() Config {
 		WebhookAuthToken:             webhookAuthToken,
 		SelfHealWebhookAuthToken:     selfHealWebhookAuthToken,
 		AllowUnauthenticatedWebhooks: allowUnauthWebhooks,
+		TrustedProxyCIDRs:            trustedProxyCIDRs,
 		ClusterName:                  cluster,
 		TelegramChatID:               chatID,
 		TelegramThreadID:             threadID,

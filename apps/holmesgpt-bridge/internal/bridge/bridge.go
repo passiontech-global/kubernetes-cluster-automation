@@ -15,6 +15,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
@@ -173,6 +174,11 @@ func New(cfg Config, client *http.Client) *Bridge {
 	if stateBase := parseBaseURL(cfg.ClusterStateURL); stateBase != nil {
 		stateClient = httpx.EnsureSameOriginClient(baseClient, stateBase, clusterStateTimeout, 2)
 	}
+	trustedCIDRs, err := httpx.ParseTrustedProxyCIDRs(cfg.TrustedProxyCIDRs)
+	if err != nil {
+		logx.For("holmesgpt-bridge").Warn("invalid TRUSTED_PROXY_CIDRS; ignoring forwarded headers and trusting RemoteAddr only", "error", err)
+		trustedCIDRs = nil
+	}
 	b := &Bridge{
 		cfg:                   cfg,
 		client:                holmesClient,
@@ -180,7 +186,7 @@ func New(cfg Config, client *http.Client) *Bridge {
 		stateClient:           stateClient,
 		runbookSem:            make(chan struct{}, defaultOfflineRunbookConcurrency),
 		offlineRunbookTimeout: defaultOfflineRunbookTimeout,
-		preAuth:               newPreAuthLimiter(defaultMaxPreAuthRequests, defaultMaxPreAuthPerIP, defaultMaxPreAuthBytes, defaultMaxPreAuthBytesIP, defaultPreAuthReadDeadline),
+		preAuth:               newPreAuthLimiterWithResolver(defaultMaxPreAuthRequests, defaultMaxPreAuthPerIP, defaultMaxPreAuthBytes, defaultMaxPreAuthBytesIP, defaultPreAuthReadDeadline, httpx.NewClientIPResolver(trustedCIDRs)),
 		now:                   timex.SystemClock,
 		webhooksReceived:      map[[2]string]int64{},
 		investigations:        map[[2]string]int64{},
