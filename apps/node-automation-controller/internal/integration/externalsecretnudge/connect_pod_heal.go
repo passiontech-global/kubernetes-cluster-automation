@@ -199,7 +199,7 @@ func (n *externalSecretNudge) maybeHealConnect(ctx context.Context,
 		return
 	}
 	if !deleted {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "delete-connect-pod", now)
 		log.Info("DEFER: connect pod delete refused (hold/disruption reservation)",
 			"pod", pod.Namespace+"/"+pod.Name)
 		return

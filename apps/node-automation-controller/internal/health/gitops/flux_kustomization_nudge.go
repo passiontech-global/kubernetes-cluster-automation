@@ -80,6 +80,7 @@ func (p *fluxKustomizationHealthCheck) maybeNudgeKustomization(ctx context.Conte
 			return
 		}
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameFluxKustomizationHealth)
 	ck := probefw.SelfHealKey(CheckNameFluxKustomizationHealth, key)
 	// The preamble is the shared persisted-cooldown shape
 	// (Deps.HealAllowedPersisted → heal.AllowedVPersisted): the
@@ -99,7 +100,6 @@ func (p *fluxKustomizationHealthCheck) maybeNudgeKustomization(ctx context.Conte
 	// {requestedAt: now}}} merge patch through the closure and
 	// stamps the in-RAM ledger only when the patch lands — a failed
 	// patch must not suppress the next attempt for the window.
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameFluxKustomizationHealth)
 	err := heal.StampPersisted(ctx,
 		kust,
 		p.PersistedDynMergePatchFunc(CheckNameFluxKustomizationHealth, fluxKustomizationGVR, kust, "kustomization-requested-at", now),
@@ -152,6 +152,7 @@ func (p *fluxKustomizationHealthCheck) nudgeFluxSourceArtifact(ctx context.Conte
 	if src == nil {
 		return
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameFluxKustomizationHealth)
 	ck := probefw.SelfHealKey(CheckNameFluxKustomizationHealth,
 		"source/"+kind+"/"+ns+"/"+name)
 	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Obj: src, AnnoKey: kube.AnnoFluxRequestedAt, Heals: &p.sourceNudgeHealed, Key: ck, Cooldown: fluxKustHealCooldown, Now: now})
@@ -170,7 +171,6 @@ func (p *fluxKustomizationHealthCheck) nudgeFluxSourceArtifact(ctx context.Conte
 	// read. Stamping only requestedAt left the source looking
 	// un-nudged, so every 5m cycle re-bought a heal-budget slot
 	// for the same broken GitRepository.
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameFluxKustomizationHealth)
 	if err := heal.StampPersistedMulti(ctx,
 		src,
 		p.PersistedDynMergePatchFunc(CheckNameFluxKustomizationHealth, gvr, src, "flux-source-requested-at", now),

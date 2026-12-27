@@ -549,7 +549,7 @@ func (s *partitionSweep) evictPods(ctx context.Context) {
 	// attempted actuation that failed is the documented "spent
 	// token" case.
 	if gateConsumed && deliveredN == 0 && errN == 0 {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(s.now)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "evict-partitioned-pod", s.now)
 	}
 	s.log.Info("sweep done", "evicted", evicted, "flaggedNodes", len(s.flagged))
 }

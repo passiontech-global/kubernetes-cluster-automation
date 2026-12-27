@@ -154,7 +154,7 @@ func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string
 		// reservation per pod inside heal.EvictPodNotFound -> EvictPod.
 		deployKey := corednsNS + "/Deployment/coredns"
 		if !kube.TryReserveWorkloadKey(ctx, deployKey) {
-			pol.RefundGrant(gateNow)
+			pol.RefundGrantForAction(ctx, "coredns-stale-recover", gateNow)
 			log.Info("SKIP restart: workload disruption slot already spent this sweep")
 			return nil
 		}
@@ -169,7 +169,7 @@ func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string
 		var doc map[string]any
 		if err := json.Unmarshal(kube.RestartTemplatePatch(gateNow), &doc); err != nil {
 			kube.ReleaseWorkloadKey(ctx, deployKey)
-			pol.RefundGrant(gateNow)
+			pol.RefundGrantForAction(ctx, "coredns-stale-recover", gateNow)
 			return fmt.Errorf("render restart patch: %w", err)
 		}
 		doc["metadata"] = map[string]any{
@@ -178,7 +178,7 @@ func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string
 		patch, err := json.Marshal(doc)
 		if err != nil {
 			kube.ReleaseWorkloadKey(ctx, deployKey)
-			pol.RefundGrant(gateNow)
+			pol.RefundGrantForAction(ctx, "coredns-stale-recover", gateNow)
 			return err
 		}
 		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
@@ -254,7 +254,7 @@ func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string
 			w.podHeals.Stamp(coolKey, gateNow)
 		}
 		if deleted == 0 {
-			pol.RefundGrant(gateNow)
+			pol.RefundGrantForAction(ctx, "coredns-stale-recover", gateNow)
 			if evictErr != nil {
 				return evictErr
 			}

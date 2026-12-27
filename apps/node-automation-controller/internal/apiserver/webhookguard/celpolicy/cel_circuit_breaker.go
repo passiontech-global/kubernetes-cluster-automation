@@ -39,8 +39,8 @@ func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snap
 	g := snap.G
 	log := logf.FromContext(ctx)
 	now := g.Now.Now()
-	auditOnly := AuditOnly()
-	allowTrips := CircuitBreakerEnabled()
+	auditOnly := auditOnlyForContext(ctx)
+	allowTrips := CircuitBreakerEnabled() && !auditOnly
 	var discoveryMemo state.KeyedSweepMemo[string, *metav1.APIResourceList]
 
 	var errPolicies map[string]bool
@@ -101,20 +101,8 @@ func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snap
 			costBudgetActive := p.StatusCostBudgetErr || eventErrPolicies[key]
 			celErrActive := promActive || costBudgetActive
 
-			if auditOnly {
-				if reason := tripReason(paramMissing, promActive, costBudgetActive); reason != "" {
-					s.auditViolationEmitted.Set(metrics.CELPolicyAuditViolation, 1,
-						key+"/"+reason, p.Kind, p.Name, reason)
-				}
-				if broken {
-					s.brokenEmitted.Set(metrics.CELPolicyCircuitBroken, 1, key, p.Kind, p.Name)
-				}
-				s.recoverStreak.Reset(key)
-				continue
-			}
-
 			var paramTripped, celErrTripped bool
-			if allowTrips && !allowlisted {
+			if (allowTrips || auditOnly) && !allowlisted {
 				faultSeen[key] = true
 				switch {
 				case paramMissing:
@@ -136,6 +124,18 @@ func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snap
 				default:
 					celErrFaultSeen[key] = true
 				}
+			}
+
+			if auditOnly {
+				if reason := tripReason(paramMissing, promActive, costBudgetActive); reason != "" {
+					s.auditViolationEmitted.Set(metrics.CELPolicyAuditViolation, 1,
+						key+"/"+reason, p.Kind, p.Name, reason)
+				}
+				if broken {
+					s.brokenEmitted.Set(metrics.CELPolicyCircuitBroken, 1, key, p.Kind, p.Name)
+				}
+				s.recoverStreak.Reset(key)
+				continue
 			}
 
 			faultActive := paramMissing || celErrActive
@@ -233,14 +233,15 @@ func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snap
 		kind, _, _ := strings.Cut(k, "/")
 		return readableKinds[kind]
 	}
+	trackFaults := allowTrips || auditOnly
 	s.paramMissingSince.Prune(func(k string) bool {
-		return allowTrips && (!keyKindReadable(k) || faultSeen[k])
+		return trackFaults && (!keyKindReadable(k) || faultSeen[k])
 	})
 	s.paramMissingStreak.Prune(func(k string) bool {
-		return allowTrips && (!keyKindReadable(k) || faultSeen[k])
+		return trackFaults && (!keyKindReadable(k) || faultSeen[k])
 	})
 	s.celErrorSince.Prune(func(k string) bool {
-		return allowTrips && (!keyKindReadable(k) || celErrFaultSeen[k])
+		return trackFaults && (!keyKindReadable(k) || celErrFaultSeen[k])
 	})
 	s.recoverStreak.Prune(func(k string) bool {
 		return !keyKindReadable(k) || liveKeys[k]

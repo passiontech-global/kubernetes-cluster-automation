@@ -605,7 +605,7 @@ func (c *dsWedgeGuardCheck) unblockESReadOnly(
 		return
 	}
 	healKey := probefw.SelfHealKey(CheckNameDatastoreWedgeGuard, "es-unblock/"+epKey)
-	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{
+	proceed, unverifiable, disruptionRecorded := d.HealAllowedTracked(ctx, log, heal.GateOpts{
 		Obj:      &obj,
 		Action:   "es-unblock-readonly",
 		Heals:    &d.Heals,
@@ -620,13 +620,20 @@ func (c *dsWedgeGuardCheck) unblockESReadOnly(
 	if !proceed {
 		return
 	}
+	refundBudget := func() {
+		if disruptionRecorded {
+			d.RefundGrant(ctx, now)
+		} else {
+			d.RefundFleetBudget(ctx, now)
+		}
+	}
 
 	putURL := strings.TrimRight(ep.baseURL, "/") + "/_all/_settings"
 	reqCtx, cancel := context.WithTimeout(ctx, dsWedgeDefaultHTTPTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPut, putURL, strings.NewReader(`{"index.blocks.read_only_allow_delete":null}`))
 	if err != nil {
-		d.RefundGrant(ctx, now)
+		refundBudget()
 		d.IncError(ctx)
 		return
 	}
@@ -639,7 +646,7 @@ func (c *dsWedgeGuardCheck) unblockESReadOnly(
 	}
 	defer httpx.DrainAndClose(resp.Body, dsWedgeDrainBytes)
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		d.RefundGrant(ctx, now)
+		refundBudget()
 		d.Heals.Stamp(healKey, now)
 		log.Info("SKIP: elasticsearch unblock PUT unauthorized/forbidden (auth required)",
 			"service", epKey, "status", resp.StatusCode)

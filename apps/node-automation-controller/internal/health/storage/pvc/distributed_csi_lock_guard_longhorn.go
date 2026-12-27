@@ -175,8 +175,11 @@ func (c *distCSILockGuardCheck) scanLonghornSaturation(
 					},
 				}
 			}
-		case kube.IsCRDAbsent(err) || apierrors.IsForbidden(err):
-			// Clean no-op when Engine CRD is absent or unreadable.
+		case kube.IsCRDAbsent(err):
+			// Clean no-op when Engine CRD is absent.
+		case apierrors.IsForbidden(err):
+			enginesScanFailed = true
+			log.V(1).Info("Longhorn Engine list skipped (403) — preserving active gauges", "error", err)
 		default:
 			enginesScanFailed = true
 			rep.InfraErr(fmt.Errorf("list longhorn engines: %w", err))

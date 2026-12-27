@@ -249,7 +249,7 @@ func (w *coreDNSWatchdog) sweepNXDOMAINStale(
 	switch {
 	case notFound, refused, err == nil && !evicted:
 		pol.RefundTarget(w.queue, targetKey, gateNow)
-		pol.RefundGrant(gateNow)
+		pol.RefundGrantForAction(ctx, "delete-coredns-nxdomain-pod", gateNow)
 		return nil
 	case err != nil:
 		pol.RefundTarget(w.queue, targetKey, gateNow)

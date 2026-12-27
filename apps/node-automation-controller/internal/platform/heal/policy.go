@@ -171,20 +171,30 @@ func (p *Policy) RefundFleetBudget(ctx context.Context, now time.Time) {
 	p.refundFleetBudgetOnly(now)
 }
 
-// RefundGrant hands one grant back to p's fleet budget (and unified
-// disruption budget) at now.
+// RefundGrant hands one grant back to p's fleet budget and workload
+// disruption budget at now (no-op when p has global dry-run enabled).
+// Callers with a context should prefer RefundGrantForAction(ctx, action, now)
+// or RefundFleetBudget(ctx, now) so module-scoped dry-run and cordon/recovery
+// buckets are respected.
 func (p *Policy) RefundGrant(now time.Time) {
+	if p == nil {
+		p = &defaultPolicy
+	}
+	if p.IsDryRunModule("") {
+		return
+	}
 	p.refundFleetBudgetOnly(now)
-	p.refundGlobalDisruptionAny(now)
+	p.RefundGlobalDisruptionBudget(DisruptionKindWorkload, now)
 }
 
 // RefundGrantForAction hands one grant back to p's fleet budget and the
 // unified disruption budget bucket matching action (no-op under dry-run
-// context where heal.Allowed consumed no grant). For isolating node
-// cordon/taint actions, cordonHits is refunded first (falling back to
-// refundGlobalDisruptionAny); for Tier-0 emergency contexts or recovery
-// uncordon/untaint actions (which skip CheckGlobalDisruptionBudget in
-// heal.Allowed), only the fleet budget is refunded.
+// context where heal.Allowed consumed no grant). For Tier-0 emergency
+// contexts or recovery uncordon/untaint actions (which skip
+// CheckGlobalDisruptionBudget in heal.Allowed), only the fleet budget is
+// refunded. Never crosses buckets: cordon/taint actions refund only
+// DisruptionKindNodeCordon; all other actions refund only
+// DisruptionKindWorkload.
 func (p *Policy) RefundGrantForAction(ctx context.Context, action string, now time.Time) {
 	if p == nil {
 		p = &defaultPolicy
@@ -197,12 +207,10 @@ func (p *Policy) RefundGrantForAction(ctx context.Context, action string, now ti
 		return
 	}
 	if isNodeCordonOrTaintAction(action) {
-		if !p.RefundGlobalDisruptionBudget(DisruptionKindNodeCordon, now) {
-			p.refundGlobalDisruptionAny(now)
-		}
+		p.RefundGlobalDisruptionBudget(DisruptionKindNodeCordon, now)
 		return
 	}
-	p.refundGlobalDisruptionAny(now)
+	p.RefundGlobalDisruptionBudget(DisruptionKindWorkload, now)
 }
 
 // ConfigureTargetBreaker installs a per-(module,targetKey) circuit breaker on p.

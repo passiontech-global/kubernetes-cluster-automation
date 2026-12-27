@@ -243,6 +243,7 @@ func kargoPhaseStuck(phase string) bool {
 func (p *kargoPromotionHealthCheck) maybeRefreshKargoWarehouse(ctx context.Context,
 	log logr.Logger, wh *unstructured.Unstructured, key string, now time.Time) {
 
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameKargoPromotionHealth)
 	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Obj: wh, AnnoKey: kube.AnnoLastKargoRefresh, Heals: &p.warehouseRefreshHealed, Key: key, Cooldown: kargoWarehouseRefreshCool, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
@@ -262,7 +263,6 @@ func (p *kargoPromotionHealthCheck) maybeRefreshKargoWarehouse(ctx context.Conte
 			"warehouse", key)
 		return
 	}
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameKargoPromotionHealth)
 	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
 		CS:     p.CS,
 		Obj:    wh,

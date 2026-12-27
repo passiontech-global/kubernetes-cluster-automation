@@ -904,6 +904,13 @@ func (d *disruptionHookDispatcher) deliverOscillation(sig heal.CrossControllerOs
 	if evNS == "" {
 		evNS = d.namespace
 	}
+	regarding := heal.ObjectReference(sig.Obj)
+	if regarding.Namespace == "" {
+		regarding.Namespace = sig.Namespace
+	}
+	if regarding.Name == "" {
+		regarding.Name = sig.Name
+	}
 	ectx, cancel := context.WithTimeout(d.ctx, 5*time.Second)
 	defer cancel()
 	if err := k8sevents.EmitWarningEvent(ectx, d.cs, k8sevents.WarningEvent{
@@ -912,11 +919,8 @@ func (d *disruptionHookDispatcher) deliverOscillation(sig heal.CrossControllerOs
 		Reason:            eventReasonCrossControllerOscillation,
 		Note:              fmt.Sprintf("External controller %q reverted %s shortly after %s mutated it (enforced=%v) — fix desired state in Git/external controller", mgr, sig.Key, sig.Module, sig.Enforced),
 		ReportingInstance: "platform/heal",
-		Regarding: corev1.ObjectReference{
-			Namespace: sig.Namespace,
-			Name:      sig.Name,
-		},
-		Now: now,
+		Regarding:         regarding,
+		Now:               now,
 	}); err == nil {
 		d.eventDedupe.Stamp(key, now)
 	}

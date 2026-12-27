@@ -201,7 +201,7 @@ loopPods:
 		log.Info("ACTION: deleted CrashLoopBackOff plugin/loop coredns pod", "pod", corednsNS+"/"+name)
 	}
 	if deleted == 0 {
-		pol.RefundGrant(gateNow)
+		pol.RefundGrantForAction(ctx, "delete-coredns-loop-pod", gateNow)
 		return delErr
 	}
 	return delErr

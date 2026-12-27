@@ -34,6 +34,11 @@ type MutationOpts struct {
 	// BudgetGranted marks whether the caller acquired a fleet Budget grant
 	// at Now to refund on suppression or non-executed API responses.
 	BudgetGranted bool
+	// SkipDisruptionRefund, when BudgetGranted is true, refunds only the
+	// fleet budget (skipping GlobalDisruptionBudget refund) — used by
+	// callers whose HealAllowedTracked returned disruptionRecorded=false
+	// so an unrecorded hit never pops a sibling's hit at the same Now.
+	SkipDisruptionRefund bool
 	// DisruptionKind, when non-empty and BudgetGranted is false, enforces
 	// CheckGlobalDisruptionBudget before executing the write (for direct
 	// cordon/PDB/eviction paths that bypass heal.Allowed's fleet budget) and
@@ -138,12 +143,12 @@ func runMutationWithReason(ctx context.Context, opts MutationOpts, fn func(conte
 
 func refundMutationGrants(ctx context.Context, pol *Policy, opts MutationOpts, now time.Time) {
 	if opts.BudgetGranted && !pol.IsDryRunContext(ctx) {
-		if opts.DisruptionKind != "" {
+		if opts.SkipDisruptionRefund {
+			pol.refundFleetBudgetOnly(now)
+		} else if opts.DisruptionKind != "" {
 			pol.refundFleetBudgetOnly(now)
 			if !IsTier0Emergency(ctx) && !isNodeRecoveryAction(opts.Action) {
-				if !pol.RefundGlobalDisruptionBudget(opts.DisruptionKind, now) {
-					pol.refundGlobalDisruptionAny(now)
-				}
+				pol.RefundGlobalDisruptionBudget(opts.DisruptionKind, now)
 			}
 		} else {
 			pol.RefundGrantForAction(ctx, opts.Action, now)

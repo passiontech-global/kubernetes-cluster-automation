@@ -22,6 +22,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -158,6 +159,16 @@ func runAPIServerHTTP2HotspotGuard(ctx context.Context, sc *probefw.SweepContext
 			Reason: apiserverHTTP2EventReason,
 			Note:   detail,
 		})
+		heal.ResolvePolicy(ctx, sc.Deps.Policy).Escalate(ctx, heal.EscalationEvent{
+			SourceModule:      CheckNameAPIServerHTTP2HotspotGuard,
+			Severity:          "warning",
+			GuardrailReason:   "apiserver_http2_hotspot_skew_" + sig.name,
+			TargetKind:        "Namespace",
+			TargetNamespace:   apiserverHTTP2EventNamespace,
+			TargetName:        hotInst,
+			EvidenceSummary:   detail,
+			ManualRunbookHint: "Inspect kube-apiserver L4 LB stickiness or long-lived HTTP/2 client connections pinned to the hot backend; recycle stuck clients or enable apiserver --goaway-chance.",
+		})
 	}
 
 	return sc.Finish()
@@ -244,36 +255,56 @@ func readyAPIServerBackends(ctx context.Context, d *probefw.Deps) []readyAPIServ
 			if canonical == "" {
 				continue
 			}
-			// Enrich existing EndpointSlice backend matched by Name, PodIP(s), or NodeName.
-			var existing *readyAPIServerBackend
-			for _, b := range byCanonical {
-				if b.canonical == p.Name ||
-					(p.Status.PodIP != "" && b.aliases[p.Status.PodIP]) ||
-					(p.Spec.NodeName != "" && b.aliases[p.Spec.NodeName]) {
-					existing = b
-					break
+			// Collect ALL existing EndpointSlice backends matching this pod
+			// (Name, NodeName, PodIP, or any PodIPs entry). On dual-stack
+			// clusters Kubernetes emits separate IPv4 and IPv6 EndpointSlices
+			// for default/kubernetes without TargetRef/NodeName, so both IP
+			// families initially create separate byCanonical entries; merging
+			// every matching key into a deterministic primary eliminates
+			// phantom 0-RPS backends when Prometheus scrapes only one family.
+			matchesPod := func(b *readyAPIServerBackend) bool {
+				if b.canonical == p.Name || b.aliases[p.Name] {
+					return true
+				}
+				if p.Spec.NodeName != "" && (b.canonical == p.Spec.NodeName || b.aliases[p.Spec.NodeName]) {
+					return true
+				}
+				if p.Status.PodIP != "" && b.aliases[p.Status.PodIP] {
+					return true
 				}
 				for _, pip := range p.Status.PodIPs {
 					if pip.IP != "" && b.aliases[pip.IP] {
-						existing = b
-						break
+						return true
 					}
 				}
-				if existing != nil {
-					break
+				return false
+			}
+			var matchedKeys []string
+			for k, b := range byCanonical {
+				if matchesPod(b) {
+					matchedKeys = append(matchedKeys, k)
 				}
 			}
-			if existing != nil {
-				existing.aliases[p.Name] = true
+			if len(matchedKeys) > 0 {
+				slices.Sort(matchedKeys)
+				primary := byCanonical[matchedKeys[0]]
+				for _, dupKey := range matchedKeys[1:] {
+					dup := byCanonical[dupKey]
+					for alias := range dup.aliases {
+						primary.aliases[alias] = true
+					}
+					delete(byCanonical, dupKey)
+				}
+				primary.aliases[p.Name] = true
 				if p.Status.PodIP != "" {
-					existing.aliases[p.Status.PodIP] = true
+					primary.aliases[p.Status.PodIP] = true
 				}
 				if p.Spec.NodeName != "" {
-					existing.aliases[p.Spec.NodeName] = true
+					primary.aliases[p.Spec.NodeName] = true
 				}
 				for _, pip := range p.Status.PodIPs {
 					if pip.IP != "" {
-						existing.aliases[pip.IP] = true
+						primary.aliases[pip.IP] = true
 					}
 				}
 			} else if !fromEndpointSlices {

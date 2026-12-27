@@ -1581,4 +1581,104 @@ func TestRebootOrchestratorP1Hardening(t *testing.T) {
 			t.Fatalf("emergency freeze must NOT delete reboot Lease: %v", err)
 		}
 	})
+
+	t.Run("emergency freeze halts StateRebooting (no nonce re-stamp or timeout release) and StateSoaking (no uncordon or Lease delete)", func(t *testing.T) {
+		freezeCM := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: defaultLeaseNamespace, Name: "node-automation-freeze"},
+			Data:       map[string]string{"freeze": "true", "reason": "incident"},
+		}
+
+		// Case 1: StateRebooting with missing nonce on Node (would normally re-stamp nonce) AND timed out (would normally clear lock + delete Lease).
+		for _, tc := range []struct {
+			name        string
+			stateSince  time.Duration
+			wantNoNonce bool
+		}{
+			{name: "rebooting-restamp-blocked", stateSince: -2 * time.Minute, wantNoNonce: true},
+			{name: "rebooting-timeout-blocked", stateSince: -45 * time.Minute, wantNoNonce: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				clk := &fakeClock{t: now}
+				w1 := workerNode("w1", "boot-1", "", 0, now)
+				w1.Spec.Unschedulable = true
+				w1.Annotations = map[string]string{kube.AnnoRebootOrchestratorLock: `{"state":"REBOOTING"}`}
+				lease := &coordinationv1.Lease{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace: defaultLeaseNamespace,
+						Name:      defaultLeaseName,
+						UID:       "lease-uid-freeze-reboot",
+						Annotations: map[string]string{
+							leaseAnnoState:      StateRebooting,
+							leaseAnnoStateSince: now.Add(tc.stateSince).UTC().Format(time.RFC3339),
+							leaseAnnoBootID:     "boot-1",
+							leaseAnnoNonce:      "nonce-abc",
+						},
+					},
+					Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To("w1")},
+				}
+				cs := fake.NewSimpleClientset(w1, lease, freezeCM.DeepCopy())
+				o := newTestOrchestrator(cs, dynFake(), clk, Hooks{
+					Maintenance: &maintenance.Verdict{FreezeNamespace: defaultLeaseNamespace},
+				})
+				if err := o.run(ctx); err != nil {
+					t.Fatalf("run during emergency freeze (%s): %v", tc.name, err)
+				}
+				gotNode, err := cs.CoreV1().Nodes().Get(ctx, "w1", metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if gotNode.Annotations[kube.AnnoRebootRequestNonce] != "" || gotNode.Annotations[kube.AnnoRebootRequestBootID] != "" {
+					t.Fatalf("%s: emergency freeze must NOT stamp reboot request annotations, got %v", tc.name, gotNode.Annotations)
+				}
+				if gotNode.Annotations[kube.AnnoRebootOrchestratorLock] == "" {
+					t.Fatalf("%s: emergency freeze must NOT clear lock annotation", tc.name)
+				}
+				if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); err != nil {
+					t.Fatalf("%s: emergency freeze must NOT delete Lease: %v", tc.name, err)
+				}
+			})
+		}
+
+		// Case 2: StateSoaking past SoakDuration (would normally uncordon Node and delete Lease).
+		t.Run("soaking-complete-uncordon-blocked", func(t *testing.T) {
+			clk := &fakeClock{t: now}
+			w1 := workerNode("w1", "boot-2", "", 0, now)
+			w1.Spec.Unschedulable = true
+			w1.Annotations = map[string]string{kube.AnnoRebootOrchestratorLock: `{"state":"SOAKING"}`}
+			lease := &coordinationv1.Lease{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: defaultLeaseNamespace,
+					Name:      defaultLeaseName,
+					UID:       "lease-uid-freeze-soak",
+					Annotations: map[string]string{
+						leaseAnnoState:       StateSoaking,
+						leaseAnnoStateSince:  now.Add(-20 * time.Minute).UTC().Format(time.RFC3339),
+						leaseAnnoSoakStarted: now.Add(-15 * time.Minute).UTC().Format(time.RFC3339),
+						leaseAnnoBootID:      "boot-2",
+					},
+				},
+				Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To("w1")},
+			}
+			cs := fake.NewSimpleClientset(w1, lease, freezeCM.DeepCopy())
+			o := newTestOrchestrator(cs, dynFake(), clk, Hooks{
+				Maintenance: &maintenance.Verdict{FreezeNamespace: defaultLeaseNamespace},
+			})
+			if err := o.run(ctx); err != nil {
+				t.Fatalf("run during emergency freeze (soaking): %v", err)
+			}
+			gotNode, err := cs.CoreV1().Nodes().Get(ctx, "w1", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !gotNode.Spec.Unschedulable {
+				t.Fatal("emergency freeze in StateSoaking must NOT uncordon node")
+			}
+			if gotNode.Annotations[kube.AnnoRebootOrchestratorLock] == "" {
+				t.Fatal("emergency freeze in StateSoaking must NOT clear lock annotation")
+			}
+			if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); err != nil {
+				t.Fatalf("emergency freeze in StateSoaking must NOT delete Lease: %v", err)
+			}
+		})
+	})
 }

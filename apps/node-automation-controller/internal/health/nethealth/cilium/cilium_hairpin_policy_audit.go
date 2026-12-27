@@ -1,9 +1,10 @@
 // cilium_hairpin_policy_audit.go — observe-only audit check
 // "cilium-hairpin-policy-audit" (Wave 3 P3 #13): identifies single-replica
 // Services (Ready == 1 endpoint backed by 1 Pod) whose sole backend Pod is
-// selected by a strict Ingress CiliumNetworkPolicy or Kubernetes NetworkPolicy
-// that does not permit self-ingress (pod hairpinning through its own Service
-// VIP gets silently dropped by ingress policy).
+// selected by a strict Ingress CiliumNetworkPolicy,
+// CiliumClusterwideNetworkPolicy, or Kubernetes NetworkPolicy that does not
+// permit self-ingress (pod hairpinning through its own Service VIP gets
+// silently dropped by ingress policy).
 //
 // Strictly observe-only: emits colocated gauge
 // node_automation_cilium_hairpin_policy_risk{namespace,service} and
@@ -91,6 +92,8 @@ func (c *ciliumHairpinPolicyAuditCheck) run(ctx context.Context, sc *probefw.Swe
 
 	var cnps []unstructured.Unstructured
 	cnpForbidden := false
+	var ccnps []unstructured.Unstructured
+	ccnpForbidden := false
 	if sc.Deps.Dyn != nil {
 		if list, err := sc.Deps.SafeAllUnstructured(ctx, k8smeta.GVRCiliumNetworkPolicy); err != nil {
 			if apierrors.IsForbidden(err) {
@@ -101,13 +104,22 @@ func (c *ciliumHairpinPolicyAuditCheck) run(ctx context.Context, sc *probefw.Swe
 		} else {
 			cnps = list
 		}
+		if list, err := sc.Deps.SafeAllUnstructured(ctx, k8smeta.GVRCiliumClusterwideNetworkPolicy); err != nil {
+			if apierrors.IsForbidden(err) {
+				ccnpForbidden = true
+			} else if !kube.IsCRDAbsent(err) {
+				return sc.CarryInfraFinish("ciliumclusterwidenetworkpolicy list error", fmt.Errorf("list ciliumclusterwidenetworkpolicies: %w", err))
+			}
+		} else {
+			ccnps = list
+		}
 	}
 
-	if npForbidden && (cnpForbidden || sc.Deps.Dyn == nil) {
+	if npForbidden && ((cnpForbidden && ccnpForbidden) || sc.Deps.Dyn == nil) {
 		return sc.CarryFinish("policy list forbidden (403)")
 	}
-	if len(nps) == 0 && len(cnps) == 0 {
-		if npForbidden || cnpForbidden {
+	if len(nps) == 0 && len(cnps) == 0 && len(ccnps) == 0 {
+		if npForbidden || cnpForbidden || ccnpForbidden {
 			return sc.CarryFinish("partial policy list forbidden (403)")
 		}
 		return sc.Finish()
@@ -203,6 +215,13 @@ func (c *ciliumHairpinPolicyAuditCheck) run(ctx context.Context, sc *probefw.Swe
 			cnpsByNS[u.GetNamespace()] = append(cnpsByNS[u.GetNamespace()], u)
 		}
 	}
+	var liveCCNPs []*unstructured.Unstructured
+	for i := range ccnps {
+		u := &ccnps[i]
+		if u.GetDeletionTimestamp() == nil {
+			liveCCNPs = append(liveCCNPs, u)
+		}
+	}
 
 	sortedSvcs := slices.Clone(svcs)
 	slices.SortFunc(sortedSvcs, func(a, b corev1.Service) int {
@@ -235,7 +254,7 @@ func (c *ciliumHairpinPolicyAuditCheck) run(ctx context.Context, sc *probefw.Swe
 			continue
 		}
 
-		blockedBy := hairpinIngressBlockingPolicies(pod, nsLabelsByNS[pod.Namespace], npsByNS[pod.Namespace], cnpsByNS[pod.Namespace])
+		blockedBy := hairpinIngressBlockingPolicies(pod, nsLabelsByNS[pod.Namespace], npsByNS[pod.Namespace], cnpsByNS[pod.Namespace], liveCCNPs)
 		if len(blockedBy) == 0 {
 			continue
 		}
@@ -260,7 +279,7 @@ func (c *ciliumHairpinPolicyAuditCheck) run(ctx context.Context, sc *probefw.Swe
 		}
 	}
 
-	if npForbidden || cnpForbidden {
+	if npForbidden || cnpForbidden || ccnpForbidden {
 		sc.CarryLedgerWhere("partial policy list forbidden (403)", func(k string, _ []string) bool {
 			return !emittedNow[k]
 		})
@@ -281,6 +300,7 @@ func hairpinIngressBlockingPolicies(
 	nsLabels labels.Set,
 	nsNPs []*networkingv1.NetworkPolicy,
 	nsCNPs []*unstructured.Unstructured,
+	ccnps []*unstructured.Unstructured,
 ) []string {
 	podLabels := labels.Set(pod.Labels)
 	var selecting []string
@@ -314,6 +334,26 @@ func hairpinIngressBlockingPolicies(
 		}
 		if matched {
 			selecting = append(selecting, "CiliumNetworkPolicy/"+u.GetName())
+		}
+	}
+
+	for _, u := range ccnps {
+		specs := kube.ExtractCiliumSpecs(u)
+		matched := false
+		for _, sp := range specs {
+			if _, hasIngress := sp["ingress"]; !hasIngress {
+				continue
+			}
+			if !kube.CiliumSpecMatchesPod(sp, pod.Namespace, podLabels, true) {
+				continue
+			}
+			matched = true
+			if ciliumIngressAllowsSelf(sp, pod.Namespace, podLabels) {
+				selfAllowed = true
+			}
+		}
+		if matched {
+			selecting = append(selecting, "CiliumClusterwideNetworkPolicy/"+u.GetName())
 		}
 	}
 

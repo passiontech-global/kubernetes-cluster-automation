@@ -120,7 +120,7 @@ func (j *concourseWorkdirJanitor) deletePodBudget(ctx context.Context, pod *core
 	if err != nil {
 		if budgetGranted && (apierrors.IsNotFound(err) || apierrors.IsConflict(err) ||
 			apierrors.IsTooManyRequests(err) || apierrors.IsForbidden(err)) {
-			heal.ResolvePolicy(ctx, nil).RefundGrant(grantNow)
+			heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "delete-concourse-pod", grantNow)
 		}
 		if !apierrors.IsNotFound(err) {
 			return false, fmt.Errorf("delete pod %s: %w", name, err)
@@ -130,7 +130,7 @@ func (j *concourseWorkdirJanitor) deletePodBudget(ctx context.Context, pod *core
 		// with dry-run suppression (H21).
 	} else if !executed {
 		if budgetGranted {
-			heal.ResolvePolicy(ctx, nil).RefundGrant(grantNow)
+			heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "delete-concourse-pod", grantNow)
 		}
 		return false, nil
 	}

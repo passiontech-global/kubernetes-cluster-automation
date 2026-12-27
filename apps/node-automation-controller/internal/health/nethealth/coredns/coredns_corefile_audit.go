@@ -37,6 +37,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -142,6 +143,18 @@ func (p *coreDNSForwardSaturationCheck) emitCorefileRiskFinding(
 		ReportingInstance: cmp.Or(p.Name, CheckNameCoreDNSForwardSaturation),
 		Now:               now,
 	})
+	if reason == corefileReasonLoopDetected {
+		heal.ResolvePolicy(ctx, p.Policy).Escalate(ctx, heal.EscalationEvent{
+			SourceModule:      CheckNameCoreDNSForwardSaturation,
+			Severity:          "critical",
+			GuardrailReason:   corefileReasonLoopDetected,
+			TargetKind:        regarding.Kind,
+			TargetNamespace:   regarding.Namespace,
+			TargetName:        regarding.Name,
+			EvidenceSummary:   note,
+			ManualRunbookHint: "Inspect node /etc/resolv.conf and kube-system/coredns Corefile `forward .` upstream to break the DNS forwarding loop.",
+		})
+	}
 }
 
 func (p *coreDNSForwardSaturationCheck) auditStaticCorefile(

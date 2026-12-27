@@ -301,7 +301,7 @@ func (a *veleroBackupAuditor) reverifyDeleteTarget(ctx context.Context,
 	ns, name := obj.GetNamespace(), obj.GetName()
 	live, err := a.dyn.Resource(gvr).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "velero-storage-heal", now)
 		if apierrors.IsNotFound(err) {
 			return nil, metav1.DeleteOptions{}, false
 		}
@@ -313,14 +313,14 @@ func (a *veleroBackupAuditor) reverifyDeleteTarget(ctx context.Context,
 		return nil, metav1.DeleteOptions{}, false
 	}
 	if live.GetUID() != obj.GetUID() {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "velero-storage-heal", now)
 		log.Info("skip: live UID changed before delete",
 			"kind", kind, "object", ns+"/"+name, "wantUID", obj.GetUID(), "liveUID", live.GetUID())
 		return nil, metav1.DeleteOptions{}, false
 	}
 	livePhase, _ := k8smeta.NestedString(live.Object, "status", "phase")
 	if livePhase != wantPhase {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "velero-storage-heal", now)
 		log.Info("skip: live phase transitioned before delete",
 			"kind", kind, "object", ns+"/"+name, "wantPhase", wantPhase, "livePhase", livePhase)
 		return nil, metav1.DeleteOptions{}, false

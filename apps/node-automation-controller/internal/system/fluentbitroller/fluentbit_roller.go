@@ -276,7 +276,7 @@ func (r *fluentBitRoller) Reconcile(ctx context.Context, _ reconcile.Request) (c
 	// double-book it. Denial defers to the next reconcile; the
 	// grant goes back since no mutation executed.
 	if !kube.TryReserveWorkloadKey(ctx, "fluent-system/DaemonSet/fluent-bit") {
-		pol.RefundGrant(gateNow)
+		pol.RefundGrantForAction(ctx, "roll-fluent-bit", gateNow)
 		log.Info("SKIP roll: workload disruption slot already spent this sweep",
 			"daemonset", "fluent-system/fluent-bit")
 		return res, nil

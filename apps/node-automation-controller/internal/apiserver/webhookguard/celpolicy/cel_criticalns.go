@@ -35,7 +35,8 @@ func (s *Sweeper) sweepCriticalNS(ctx context.Context, snap *guardstate.Snapshot
 	log := logf.FromContext(ctx)
 	g := snap.G
 	now := g.Now.Now()
-	enforce := CriticalNSEnforceEnabled()
+	auditOnly := auditOnlyForContext(ctx)
+	enforce := CriticalNSEnforceEnabled() && !auditOnly
 	critNS := snap.CriticalNamespaces()
 
 	for _, c := range censuses {
@@ -71,7 +72,7 @@ func (s *Sweeper) sweepCriticalNS(ctx context.Context, snap *guardstate.Snapshot
 					s.critNSEmitted.Set(metrics.CELPolicyCriticalNSExposed, 1,
 						p.Kind+"/"+p.Name+"/"+ns, p.Kind, p.Name, ns)
 				}
-				if AuditOnly() {
+				if auditOnly {
 					s.auditViolationEmitted.Set(metrics.CELPolicyAuditViolation, 1,
 						p.key()+"/critical_ns_exposed", p.Kind, p.Name, "critical_ns_exposed")
 				}
@@ -99,7 +100,7 @@ func (s *Sweeper) sweepCriticalNS(ctx context.Context, snap *guardstate.Snapshot
 				},
 			})
 			if err != nil {
-				heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+				heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "patch-cel-critical-ns", now)
 				metrics.IncError(g.Queue)
 				log.Error(err, "marshal CEL critical-NS exclusion patch", "kind", p.Kind, "policy", p.Name)
 				emitExposed()

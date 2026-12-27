@@ -1,5 +1,18 @@
 // modes.go — ADR-108 Stage 2 convenience profiles mapping -mode=all|auditor|healer
 // onto the existing -modules allowlist without duplicating module metadata.
+//
+// Stage 2 split-mode design scope:
+//   - ModeAuditor owns the entire groupHealth tree (cluster-health-probes + all
+//     168 CheckReg rows) plus the 4 auditorModuleRowNames (csr-watcher,
+//     pdb-deadlock-watchdog, admission-webhook-guard, velero-backup-auditor)
+//     and forces dry-run across all of them (strictly read-only ClusterRole).
+//   - ModeHealer owns the disjoint remaining runnable modules (node lifecycle,
+//     system patchers, janitors, integration unstuckers, apiserver-endpoint-guard,
+//     apiservice-guard) with zero admission-policy write surface.
+//   - Because Stage 2 keeps groupHealth + auditorModuleRowNames strictly
+//     dry-run in split mode, clusters requiring active healing from
+//     cluster-health-probes checks or those 4 modules should run -mode=all
+//     or a dedicated Deployment with an explicit -modules allowlist.
 package registry
 
 import (

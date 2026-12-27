@@ -371,12 +371,15 @@ func PruneSupersededHelmSecretsFromList(ctx context.Context,
 	}
 	secrets = nil // release the cluster-wide slice before issuing deletes
 
+	// Hoist HELM_HEAL_NAMESPACES once per sweep rather than re-reading env
+	// inside the per-release loop (sanctioned hot-reload ops lever).
+	allowedNS := AllowedNamespaces()
 	type revisionSecret struct {
 		s *corev1.Secret
 		v int
 	}
 	for k, relSecrets := range byRelease {
-		if !NamespaceAllowed(k.ns) {
+		if len(allowedNS) > 0 && !slices.Contains(allowedNS, k.ns) {
 			continue
 		}
 		// Pass 1: find highestDeployed (max version with status=="deployed").

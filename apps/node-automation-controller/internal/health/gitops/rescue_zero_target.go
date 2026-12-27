@@ -126,6 +126,7 @@ func rescueZeroScaleTarget(ctx context.Context, d *probefw.Deps,
 		return false
 	}
 
+	ctx = heal.WithModuleIfUnset(ctx, opts.checkName)
 	// Build concrete cooldown key once kind is known when template uses {kind}.
 	cooldownTarget := strings.ReplaceAll(opts.cooldownKey, "{kind}", kind)
 	ck := probefw.SelfHealKey(opts.checkName, cooldownTarget)
@@ -149,7 +150,6 @@ func rescueZeroScaleTarget(ctx context.Context, d *probefw.Deps,
 		return false
 	}
 
-	ctx = heal.WithModuleIfUnset(ctx, opts.checkName)
 	executed, patchErr := heal.PatchObject(ctx, heal.MutationOpts{
 		CS:            d.CS,
 		Obj:           targetObj,

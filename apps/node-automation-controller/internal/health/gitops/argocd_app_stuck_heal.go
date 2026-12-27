@@ -39,6 +39,7 @@ import (
 func (p *argoCDAppStuckCheck) refreshArgoCDApp(ctx context.Context,
 	log logr.Logger, app *unstructured.Unstructured, now time.Time) {
 
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameArgoCDAppStuck)
 	ck := probefw.SelfHealKey(CheckNameArgoCDAppStuck,
 		"refresh/"+app.GetNamespace()+"/"+app.GetName())
 	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Obj: app, AnnoKey: argoCDRefreshHealAnno, Heals: &p.Heals, Key: ck, Cooldown: argocdRefreshCooldown, Now: now})
@@ -58,7 +59,6 @@ func (p *argoCDAppStuckCheck) refreshArgoCDApp(ctx context.Context,
 			"application", app.GetNamespace()+"/"+app.GetName())
 		return
 	}
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameArgoCDAppStuck)
 	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
 		CS:     p.CS,
 		Obj:    app,

@@ -338,6 +338,7 @@ func (c *gitopsMassPruneGuardCheck) maybeSuspendKustomization(
 	if isSusp, _ := k8smeta.NestedBool(u.Object, "spec", "suspend"); isSusp {
 		return false, false
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameGitOpsMassPruneGuard)
 	ns, name := u.GetNamespace(), u.GetName()
 	ck := probefw.SelfHealKey(CheckNameGitOpsMassPruneGuard, "suspend/"+ns+"/"+name)
 	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.suspendHealed, Key: ck, Cooldown: gitopsMassPruneSuspendCooldown, Now: now})
@@ -362,7 +363,6 @@ func (c *gitopsMassPruneGuardCheck) maybeSuspendKustomization(
 		c.IncError(ctx)
 		return false, false
 	}
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameGitOpsMassPruneGuard)
 	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
 		CS:            c.CS,
 		Obj:           u,

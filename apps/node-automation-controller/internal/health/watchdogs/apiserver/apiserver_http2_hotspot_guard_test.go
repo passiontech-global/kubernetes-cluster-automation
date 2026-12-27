@@ -3,7 +3,10 @@ package apiserver
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +23,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -77,10 +81,23 @@ func TestAPIServerHTTP2HotspotGuardSkewPersistenceAndRecovery(t *testing.T) {
 		},
 	}
 
+	var escalated atomic.Int32
+	escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		escalated.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(escSrv.Close)
+
 	cs := fake.NewSimpleClientset(es)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
 	d.Cfg.HTTPContent.URL = srv.URL
 	d.HTTPClient = srv.Client()
+	pol := heal.NewPolicy()
+	if err := pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: escSrv.URL, HTTPClient: escSrv.Client()}); err != nil {
+		t.Fatalf("configure escalation: %v", err)
+	}
+	t.Cleanup(func() { pol.ShutdownEscalation(context.Background()) })
+	d.Policy = pol
 	chk := NewAPIServerHTTP2HotspotGuard(d)
 
 	if tier := probefw.ResolveShedTier(CheckNameAPIServerHTTP2HotspotGuard, chk); tier != probefw.Tier2Posture {
@@ -114,6 +131,10 @@ func TestAPIServerHTTP2HotspotGuardSkewPersistenceAndRecovery(t *testing.T) {
 		if ev.Reason != apiserverHTTP2EventReason {
 			t.Fatalf("unexpected event reason %q", ev.Reason)
 		}
+	}
+	pol.ShutdownEscalation(context.Background())
+	if got := escalated.Load(); got != 2 {
+		t.Fatalf("expected 2 heal.Escalate deliveries on persisted skew, got %d", got)
 	}
 
 	// Recovery prunes gauges.
@@ -369,5 +390,81 @@ func TestAPIServerHTTP2HotspotDualStackNoFalsePositive(t *testing.T) {
 	skewed, ratio, hot, cold, _, _ := evaluateBackendSkew(samples, backends, 10)
 	if skewed {
 		t.Fatalf("dual-stack balanced IPv4 scrape falsely flagged skew: ratio=%.2f hot=%s cold=%s", ratio, hot, cold)
+	}
+}
+
+func TestAPIServerHTTP2HotspotDualStackSeparateEndpointSlicesMergeViaPods(t *testing.T) {
+	// Realistic dual-stack default/kubernetes EndpointSlices: separate IPv4 and
+	// IPv6 slices with NO TargetRef and NO NodeName (Addresses only).
+	sliceV4 := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default", Name: "kubernetes-ipv4",
+			Labels: map[string]string{discoveryv1.LabelServiceName: "kubernetes"},
+		},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Endpoints: []discoveryv1.Endpoint{
+			{Addresses: []string{"10.0.0.1"}, Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)}},
+			{Addresses: []string{"10.0.0.2"}, Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)}},
+		},
+	}
+	sliceV6 := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default", Name: "kubernetes-ipv6",
+			Labels: map[string]string{discoveryv1.LabelServiceName: "kubernetes"},
+		},
+		AddressType: discoveryv1.AddressTypeIPv6,
+		Endpoints: []discoveryv1.Endpoint{
+			{Addresses: []string{"fd00::1"}, Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)}},
+			{Addresses: []string{"fd00::2"}, Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)}},
+		},
+	}
+	pod1 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "kube-system", Name: "kube-apiserver-cp1",
+			Labels: map[string]string{"component": "kube-apiserver"},
+		},
+		Spec: corev1.PodSpec{NodeName: "cp1"},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			PodIP:      "10.0.0.1",
+			PodIPs:     []corev1.PodIP{{IP: "10.0.0.1"}, {IP: "fd00::1"}},
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	pod2 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "kube-system", Name: "kube-apiserver-cp2",
+			Labels: map[string]string{"component": "kube-apiserver"},
+		},
+		Spec: corev1.PodSpec{NodeName: "cp2"},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			PodIP:      "10.0.0.2",
+			PodIPs:     []corev1.PodIP{{IP: "10.0.0.2"}, {IP: "fd00::2"}},
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	d := probetest.NewDeps(fake.NewSimpleClientset(sliceV4, sliceV6, pod1, pod2), probetest.OpDyn())
+	// Run multiple iterations to verify determinism against Go map iteration order.
+	for i := 0; i < 20; i++ {
+		backends := readyAPIServerBackends(t.Context(), d)
+		if len(backends) != 2 {
+			t.Fatalf("iter %d: dual-stack separate EndpointSlices = %d backends (%+v), want 2 merged", i, len(backends), backends)
+		}
+		if backends[0].canonical != "10.0.0.1" || backends[1].canonical != "10.0.0.2" {
+			t.Fatalf("iter %d: non-deterministic canonicals = [%q, %q], want [10.0.0.1, 10.0.0.2]",
+				i, backends[0].canonical, backends[1].canonical)
+		}
+		if !backends[0].aliases["fd00::1"] || !backends[1].aliases["fd00::2"] {
+			t.Fatalf("iter %d: IPv6 aliases not merged into primary backends: %+v", i, backends)
+		}
+		// Prometheus scrapes IPv4 only -> no phantom 0-RPS backend!
+		samples := []promq.Sample{
+			{Metric: map[string]string{"instance": "10.0.0.1:6443"}, Value: 100},
+			{Metric: map[string]string{"instance": "10.0.0.2:6443"}, Value: 95},
+		}
+		if skewed, ratio, hot, cold, _, _ := evaluateBackendSkew(samples, backends, 10); skewed {
+			t.Fatalf("iter %d: dual-stack separate slices falsely flagged skew: ratio=%.2f hot=%s cold=%s", i, ratio, hot, cold)
+		}
 	}
 }

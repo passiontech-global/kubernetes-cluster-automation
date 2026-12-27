@@ -347,26 +347,6 @@ func (g *globalDisruptionBudget) refund(kind DisruptionKind, now time.Time) bool
 	return removed
 }
 
-func (g *globalDisruptionBudget) refundAny(now time.Time) {
-	if g == nil || !g.cfg.Enabled {
-		return
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	for i := len(g.workloadHits) - 1; i >= 0; i-- {
-		if g.workloadHits[i].Equal(now) {
-			g.workloadHits = append(g.workloadHits[:i], g.workloadHits[i+1:]...)
-			return
-		}
-	}
-	for i := len(g.cordonHits) - 1; i >= 0; i-- {
-		if g.cordonHits[i].Equal(now) {
-			g.cordonHits = append(g.cordonHits[:i], g.cordonHits[i+1:]...)
-			return
-		}
-	}
-}
-
 // isNodeRecoveryAction reports whether action is a recovery uncordon/untaint
 // restoring capacity rather than introducing node disruption.
 func isNodeRecoveryAction(action string) bool {
@@ -639,15 +619,6 @@ func (p *Policy) RefundGlobalDisruptionBudget(kind DisruptionKind, now time.Time
 		return g.refund(kind, now)
 	}
 	return false
-}
-
-func (p *Policy) refundGlobalDisruptionAny(now time.Time) {
-	if p == nil {
-		p = &defaultPolicy
-	}
-	if g := p.disruption.Load(); g != nil {
-		g.refundAny(now)
-	}
 }
 
 // CheckExternalRevertWar checks obj.GetManagedFields() against p's recent

@@ -185,4 +185,58 @@ func TestCiliumHairpinPolicyAudit(t *testing.T) {
 	if npIngressAllowsSelf(npSelfByMeta, "other-ns", nil, map[string]string{"app": "api"}) {
 		t.Fatal("npIngressAllowsSelf must reject non-matching kubernetes.io/metadata.name")
 	}
+
+	// CiliumClusterwideNetworkPolicy strict ingress blocking single-replica Service must also flag.
+	svcCCNP := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "solo-ccnp", UID: "svc-ccnp"},
+		Spec:       corev1.ServiceSpec{ClusterIP: "10.96.0.15", Selector: map[string]string{"app": "solo-ccnp"}},
+	}
+	podCCNP := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "solo-ccnp-0", Labels: map[string]string{"app": "solo-ccnp"}},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	esCCNP := &discoveryv1.EndpointSlice{
+		ObjectMeta:  metav1.ObjectMeta{Namespace: "apps", Name: "solo-ccnp-es", Labels: map[string]string{discoveryv1.LabelServiceName: "solo-ccnp"}},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Endpoints: []discoveryv1.Endpoint{{
+			Addresses:  []string{"10.244.0.15"},
+			Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)},
+			TargetRef:  &corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "solo-ccnp-0"},
+		}},
+	}
+	ccnpStrict := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "cilium.io/v2",
+			"kind":       "CiliumClusterwideNetworkPolicy",
+			"metadata":   map[string]any{"name": "strict-clusterwide-ingress"},
+			"spec": map[string]any{
+				"endpointSelector": map[string]any{
+					"matchLabels": map[string]any{
+						"k8s:io.kubernetes.pod.namespace": "apps",
+						"app":                             "solo-ccnp",
+					},
+				},
+				"ingress": []any{
+					map[string]any{
+						"fromEndpoints": []any{
+							map[string]any{"matchLabels": map[string]any{"app": "gateway"}},
+						},
+					},
+				},
+			},
+		},
+	}
+	ciliumHairpinPolicyRiskGauge.Reset()
+	csCCNP := fake.NewSimpleClientset(svcCCNP, podCCNP, esCCNP)
+	dCCNP := probetest.NewDeps(csCCNP, probetest.OpDyn(ccnpStrict))
+	probetest.FreezeNow(dCCNP, base)
+	resCCNP := probetest.Drive(t, t.Context(), dCCNP, NewCiliumHairpinPolicyAudit(dCCNP))
+	if resCCNP.Pass || resCCNP.Infra != nil || !strings.Contains(resCCNP.Why, "CiliumClusterwideNetworkPolicy/strict-clusterwide-ingress") {
+		t.Fatalf("expected CiliumClusterwideNetworkPolicy hairpin FAIL, got %+v", resCCNP)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_cilium_hairpin_policy_risk", map[string]string{
+		"namespace": "apps", "service": "solo-ccnp",
+	}); !ok || v != 1 {
+		t.Fatalf("expected gauge=1 for solo-ccnp, got (%v, %v)", v, ok)
+	}
 }

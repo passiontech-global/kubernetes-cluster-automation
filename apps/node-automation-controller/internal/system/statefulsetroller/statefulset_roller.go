@@ -467,13 +467,13 @@ func (r *statefulSetOnDeleteRoller) rollOne(ctx context.Context,
 		// The pod is already gone — another actor finished the roll,
 		// the goal state — but OUR eviction never executed, so the
 		// gate's grant goes back (refund-on-skip).
-		pol.RefundGrant(now)
+		pol.RefundGrantForAction(ctx, "evict-statefulset-pod", now)
 		log.Info("SKIP: candidate pod already gone — roll objective met",
 			"statefulset", sts.Namespace+"/"+sts.Name,
 			"pod", candidate.Name)
 		return false, nil
 	} else if refused {
-		pol.RefundGrant(now)
+		pol.RefundGrantForAction(ctx, "evict-statefulset-pod", now)
 		log.Info("DEFER: eviction deferred (PDB/UID conflict/hold) — roll retries next sweep",
 			"statefulset", sts.Namespace+"/"+sts.Name,
 			"pod", candidate.Name)

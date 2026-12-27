@@ -91,53 +91,52 @@ func (c *k8sVersionSkewAPIGuardCheck) scanUserNSCompat(
 	findings := evaluateUserNSCompat(pods, nodes)
 	storageFindings, storageDegraded := c.evaluateUserNSStorageIDMap(ctx, sc, userNSPods)
 	findings = append(findings, storageFindings...)
+	if len(findings) > 0 {
+		slices.SortFunc(findings, func(a, b userNSCompatFinding) int {
+			if x := cmp.Compare(a.node, b.node); x != 0 {
+				return x
+			}
+			if x := cmp.Compare(a.pod.Namespace, b.pod.Namespace); x != 0 {
+				return x
+			}
+			if x := cmp.Compare(a.pod.Name, b.pod.Name); x != 0 {
+				return x
+			}
+			return cmp.Compare(a.reason, b.reason)
+		})
+
+		flaggedNodeReason := map[string]bool{}
+		for _, f := range findings {
+			k := f.node + "/" + f.reason
+			if !flaggedNodeReason[k] {
+				flaggedNodeReason[k] = true
+				skewRep.Flag(k8sVersionSkewGauge, k, []string{f.node, f.reason})
+			}
+			sc.Report.Find(fmt.Sprintf("%s/%s on %s (%s: %s)",
+				f.pod.Namespace, f.pod.Name, f.node, f.reason, f.detail))
+			if !em.Capped() {
+				evKey := "userns:" + f.pod.Namespace + "/" + f.pod.Name + "/" + f.reason
+				em.Emit(ctx, evKey, k8sevents.WarningEvent{
+					Name:      k8sevents.TruncatedEventName("userns-incompat."+f.pod.Name, evKey, sc.Now),
+					Namespace: cmp.Or(f.pod.Namespace, "default"),
+					Regarding: corev1.ObjectReference{
+						APIVersion: "v1",
+						Kind:       "Pod",
+						Namespace:  f.pod.Namespace,
+						Name:       f.pod.Name,
+						UID:        f.pod.UID,
+					},
+					Reason: userNSIncompatibleEventReason,
+					Note: fmt.Sprintf("Pod %s/%s sets spec.hostUsers=false on incompatible Node %s: %s",
+						f.pod.Namespace, f.pod.Name, f.node, f.detail),
+				})
+			}
+		}
+	}
 	if storageDegraded {
 		skewRep.CarryLedgerTo(&c.skewEmitted, "userns storage idmap list unavailable", &sc.Report, func(_ string, lv []string) bool {
 			return len(lv) >= 2 && lv[1] == skewReasonUserNSStorageIDMapIncompat
 		})
-	}
-	slices.SortFunc(findings, func(a, b userNSCompatFinding) int {
-		if x := cmp.Compare(a.node, b.node); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.pod.Namespace, b.pod.Namespace); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.pod.Name, b.pod.Name); x != 0 {
-			return x
-		}
-		return cmp.Compare(a.reason, b.reason)
-	})
-	if len(findings) == 0 {
-		return
-	}
-
-	flaggedNodeReason := map[string]bool{}
-	for _, f := range findings {
-		k := f.node + "/" + f.reason
-		if !flaggedNodeReason[k] {
-			flaggedNodeReason[k] = true
-			skewRep.Flag(k8sVersionSkewGauge, k, []string{f.node, f.reason})
-		}
-		sc.Report.Find(fmt.Sprintf("%s/%s on %s (%s: %s)",
-			f.pod.Namespace, f.pod.Name, f.node, f.reason, f.detail))
-		if !em.Capped() {
-			evKey := "userns:" + f.pod.Namespace + "/" + f.pod.Name + "/" + f.reason
-			em.Emit(ctx, evKey, k8sevents.WarningEvent{
-				Name:      k8sevents.TruncatedEventName("userns-incompat."+f.pod.Name, evKey, sc.Now),
-				Namespace: cmp.Or(f.pod.Namespace, "default"),
-				Regarding: corev1.ObjectReference{
-					APIVersion: "v1",
-					Kind:       "Pod",
-					Namespace:  f.pod.Namespace,
-					Name:       f.pod.Name,
-					UID:        f.pod.UID,
-				},
-				Reason: userNSIncompatibleEventReason,
-				Note: fmt.Sprintf("Pod %s/%s sets spec.hostUsers=false on incompatible Node %s: %s",
-					f.pod.Namespace, f.pod.Name, f.node, f.detail),
-			})
-		}
 	}
 }
 

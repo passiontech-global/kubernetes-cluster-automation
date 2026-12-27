@@ -224,6 +224,7 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 		p.emptyScanCooldown.CooledDown(nsName, nsFinalizerEmptyScanCooldown, now) {
 		return nil
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameNamespaceWedged)
 	// Finalizer stripping is a live-object mutation — it rides the
 	// same maintenance mutex + heal budget every destructive sweep
 	// does (fail closed: unverifiable counts as held).
@@ -235,7 +236,6 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 	if !proceed {
 		return nil
 	}
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameNamespaceWedged)
 	if discCache == nil {
 		discCache = &nsDiscoveryCache{}
 	}

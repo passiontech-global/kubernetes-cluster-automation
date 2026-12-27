@@ -170,14 +170,15 @@ func TestValidateSafetyVerdictsLeaseNameRejectsCollisions(t *testing.T) {
 	for _, bad := range []string{
 		"",
 		DefaultLeaseName,
-		"node-ops-healer.passiontech.dev",
+		DefaultAuditorLeaderElectionID,
+		DefaultHealerLeaderElectionID,
 		DefaultHealerStateLeaseName,
 	} {
-		if err := ValidateSafetyVerdictsLeaseName(bad, "node-ops-healer.passiontech.dev", DefaultHealerStateLeaseName); err == nil {
+		if err := ValidateSafetyVerdictsLeaseName(bad, DefaultHealerStateLeaseName); err == nil {
 			t.Fatalf("ValidateSafetyVerdictsLeaseName(%q) = nil, want collision/empty error", bad)
 		}
 	}
-	if err := ValidateSafetyVerdictsLeaseName(DefaultSafetyVerdictsLeaseName, "node-ops-healer.passiontech.dev", DefaultHealerStateLeaseName); err != nil {
+	if err := ValidateSafetyVerdictsLeaseName(DefaultSafetyVerdictsLeaseName, DefaultHealerLeaderElectionID, DefaultHealerStateLeaseName); err != nil {
 		t.Fatalf("ValidateSafetyVerdictsLeaseName(default) = %v, want nil", err)
 	}
 }

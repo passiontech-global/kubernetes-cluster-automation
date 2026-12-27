@@ -194,9 +194,9 @@ func run(sigCtx context.Context, args []string) error {
 	if effLeaderID == "" {
 		switch normMode {
 		case registry.ModeAuditor:
-			effLeaderID = "node-ops-auditor.passiontech.dev"
+			effLeaderID = leaderelect.DefaultAuditorLeaderElectionID
 		case registry.ModeHealer:
-			effLeaderID = "node-ops-healer.passiontech.dev"
+			effLeaderID = leaderelect.DefaultHealerLeaderElectionID
 		default:
 			effLeaderID = leaderElectionID
 		}
@@ -215,10 +215,10 @@ func run(sigCtx context.Context, args []string) error {
 	healStateLeaseName := strings.TrimSpace(envx.LookupString("NODE_AUTOMATION_HEAL_STATE_LEASE_NAME", defaultHealStateLease))
 	safetyVerdictsLeaseName := strings.TrimSpace(envx.LookupString("NODE_AUTOMATION_SAFETY_VERDICTS_LEASE_NAME",
 		leaderelect.DefaultSafetyVerdictsLeaseName))
-	if normMode == registry.ModeHealer {
+	if normMode == registry.ModeHealer || (normMode == registry.ModeAuditor && safetyVerdictsLeaseName != "") {
 		if err := leaderelect.ValidateSafetyVerdictsLeaseName(safetyVerdictsLeaseName, effLeaderID, healStateLeaseName); err != nil {
-			log.Error(err, "invalid safety verdicts Lease configuration in -mode=healer")
-			return fmt.Errorf("invalid NODE_AUTOMATION_SAFETY_VERDICTS_LEASE_NAME in -mode=healer: %w", err)
+			log.Error(err, "invalid safety verdicts Lease configuration", "mode", normMode)
+			return fmt.Errorf("invalid NODE_AUTOMATION_SAFETY_VERDICTS_LEASE_NAME in -mode=%s: %w", normMode, err)
 		}
 	}
 

@@ -140,6 +140,7 @@ func (p *linkerdEndpointSyncCheck) healLinkerdDestination(ctx context.Context,
 		return
 	}
 
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameLinkerdEndpointSync)
 	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Obj: svc, AnnoKey: linkerdDestHealAnno, Heals: &p.linkerdDesyncHealed, Key: svcKey, Cooldown: linkerdDestHealEscalation[fails], Now: now})
 	if unverifiable {
 		p.IncError(ctx)
@@ -149,7 +150,6 @@ func (p *linkerdEndpointSyncCheck) healLinkerdDestination(ctx context.Context,
 		return
 	}
 
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameLinkerdEndpointSync)
 	healed := false
 	apiErr := false
 	for _, sl := range stale {

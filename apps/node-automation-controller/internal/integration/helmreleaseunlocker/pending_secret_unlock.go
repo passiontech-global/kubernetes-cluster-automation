@@ -253,7 +253,7 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 	}
 
 	if heal.ResolvePolicy(ctx, nil).CheckDryRunAt(ctx, u.cs, hr, "unlock-pending-helmrelease", nowT) {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(nowT)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "unlock-pending-helm-secret", nowT)
 		return false, nil
 	}
 
@@ -262,7 +262,7 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 	// secret is never deleted on stale list cache state.
 	live, err := u.cs.CoreV1().Secrets(storageNS).Get(ctx, pending.Name, metav1.GetOptions{})
 	if err != nil {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(nowT)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "unlock-pending-helm-secret", nowT)
 		if apierrors.IsNotFound(err) {
 			log.Info("skip: pending release secret already gone — raced with helm-controller",
 				"hr", key, "secret", storageNS+"/"+pending.Name)
@@ -271,25 +271,25 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 		return false, fmt.Errorf("re-get pending secret %s/%s: %w", storageNS, pending.Name, err)
 	}
 	if live.Type != corev1.SecretType(helmSecretType) {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(nowT)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "unlock-pending-helm-secret", nowT)
 		log.Info("skip: matched secret is not helm release type — refusing delete",
 			"hr", key, "secret", live.Namespace+"/"+live.Name, "type", live.Type)
 		return false, nil
 	}
 	if live.UID != pending.UID {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(nowT)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "unlock-pending-helm-secret", nowT)
 		log.Info("skip: pending release secret UID changed — raced before delete",
 			"hr", key, "secret", live.Namespace+"/"+live.Name, "wantUID", pending.UID, "liveUID", live.UID)
 		return false, nil
 	}
 	if live.DeletionTimestamp != nil {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(nowT)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "unlock-pending-helm-secret", nowT)
 		log.Info("skip: pending release secret already terminating",
 			"hr", key, "secret", live.Namespace+"/"+live.Name)
 		return false, nil
 	}
 	if st := live.Labels["status"]; !strings.HasPrefix(st, "pending-") {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(nowT)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "unlock-pending-helm-secret", nowT)
 		log.Info("skip: pending release secret no longer pending — refusing delete",
 			"hr", key, "secret", live.Namespace+"/"+live.Name, "status", st)
 		return false, nil

@@ -171,23 +171,23 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 	if drained {
 		held, why, merr := j.maintenanceActive(ctx)
 		if merr != nil {
-			heal.ResolvePolicy(ctx, nil).RefundGrant(gateNow)
+			heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "concourse-wipe-cycle", gateNow)
 			return false, merr
 		}
 		if held {
-			heal.ResolvePolicy(ctx, nil).RefundGrant(gateNow)
+			heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "concourse-wipe-cycle", gateNow)
 			log.Info("DEFER: cluster maintenance started during drain — pod delete skipped",
 				"pod", podName, "why", why)
 			return false, nil
 		}
 		pods, lerr := j.listWorkerPods(ctx)
 		if lerr != nil {
-			heal.ResolvePolicy(ctx, nil).RefundGrant(gateNow)
+			heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "concourse-wipe-cycle", gateNow)
 			return false, lerr
 		}
 		atcStates := j.listATCWorkerStates(ctx, flyOK, log)
 		if readyWorkerSiblings(pods, podName, atcStates) == 0 {
-			heal.ResolvePolicy(ctx, nil).RefundGrant(gateNow)
+			heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "concourse-wipe-cycle", gateNow)
 			log.Info("SKIP: no other Ready worker after drain — aborting delete",
 				"pod", podName)
 			return false, nil
@@ -204,11 +204,11 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 	// mid-drain is a run error, same as bash set -e.
 	fresh, err := j.getPod(ctx, podName)
 	if err != nil {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(gateNow)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "concourse-wipe-cycle", gateNow)
 		return false, fmt.Errorf("re-get pod %s before delete: %w", podName, err)
 	}
 	if pod.UID != "" && fresh.UID != pod.UID {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(gateNow)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "concourse-wipe-cycle", gateNow)
 		log.Info("SKIP: pod UID changed during drain — replacement pod kept",
 			"pod", podName, "oldUID", pod.UID, "freshUID", fresh.UID)
 		return false, nil

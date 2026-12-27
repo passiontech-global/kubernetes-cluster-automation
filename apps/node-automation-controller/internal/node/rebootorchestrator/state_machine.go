@@ -47,6 +47,22 @@ func (o *Orchestrator) driveActiveLease(
 	}
 	o.setActiveGauge(targetName, st)
 
+	// Emergency freeze kill-switch takes absolute precedence across ALL
+	// active states (LOCKED, DRAINING, REBOOTING, SOAKING): halt immediately
+	// without patching the Node (no reboot nonce re-stamp, lock clear, or
+	// uncordon) or mutating/deleting the Lease.
+	if o.verdict != nil {
+		scope, verr := o.verdict.Scope(ctx, o.cs, o.dyn, now)
+		if verr != nil {
+			return fmt.Errorf("maintenance verdict unverifiable: %w", verr)
+		}
+		if scope.Signal == maintenance.SignalEmergencyFreeze {
+			log.Info("FREEZE reboot-orchestrator: emergency freeze active — halting without node patch or lease mutation",
+				"node", targetName, "state", st, "why", scope.Why)
+			return nil
+		}
+	}
+
 	switch st {
 	case StateLocked:
 		aborted, aerr := o.checkPreRebootAbort(ctx, log, lease, live, nodes, st, now)
@@ -572,20 +588,6 @@ func (o *Orchestrator) checkPreRebootAbort(
 	now time.Time,
 ) (bool, error) {
 	targetName := live.Name
-	// Emergency freeze kill-switch takes absolute precedence: halt immediately
-	// without patching the Node (no uncordon/annotation mutation) or deleting
-	// the Lease.
-	if o.verdict != nil {
-		scope, verr := o.verdict.Scope(ctx, o.cs, o.dyn, now)
-		if verr != nil {
-			return false, fmt.Errorf("maintenance verdict unverifiable: %w", verr)
-		}
-		if scope.Signal == maintenance.SignalEmergencyFreeze {
-			log.Info("FREEZE reboot-orchestrator pre-reboot: emergency freeze active — halting without node patch or lease delete",
-				"node", targetName, "state", st, "why", scope.Why)
-			return true, nil
-		}
-	}
 	safe, why, serr := o.checkSafetyGates(ctx, targetName, nodes, now)
 	if serr != nil {
 		return false, serr

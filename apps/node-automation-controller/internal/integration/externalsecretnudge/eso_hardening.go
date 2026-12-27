@@ -326,7 +326,7 @@ func (n *externalSecretNudge) maybeHealESOControllerPod(
 	}
 	pol := heal.ResolvePolicy(ctx, nil)
 	if allowed, reason := pol.TryAcquireTarget(n.queue, esoControllerHealKey, now); !allowed {
-		pol.RefundGrant(now)
+		pol.RefundGrantForAction(ctx, "evict-eso-controller-pod", now)
 		log.Info("DEFER: external-secrets controller bounce target circuit open", "reason", reason)
 		return
 	}
@@ -340,7 +340,7 @@ func (n *externalSecretNudge) maybeHealESOControllerPod(
 		return
 	}
 	if refused || !evicted {
-		pol.RefundGrant(now)
+		pol.RefundGrantForAction(ctx, "evict-eso-controller-pod", now)
 		pol.RefundTarget(n.queue, esoControllerHealKey, now)
 		return
 	}

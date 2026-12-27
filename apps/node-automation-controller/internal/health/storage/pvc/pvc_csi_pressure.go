@@ -192,6 +192,7 @@ func (c *pvcLifecycleGuardCheck) maybeTaintCSIPressureNode(
 	now time.Time,
 	nodeName string,
 ) bool {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNamePVCLifecycleGuard)
 	ck := probefw.SelfHealKey(CheckNamePVCLifecycleGuard, "csinode/"+nodeName)
 	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Action: "taint-csinode-volume-pressure", Heals: &c.csiHeals, Key: ck, Cooldown: csiTaintCooldown, Now: now})
 	switch {
@@ -226,7 +227,6 @@ func (c *pvcLifecycleGuardCheck) maybeTaintCSIPressureNode(
 			"node", nodeName, "reason", reason)
 		return false
 	}
-	ctx = heal.WithModuleIfUnset(ctx, CheckNamePVCLifecycleGuard)
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
 		CS:            c.CS,
 		Obj:           nodeObj,

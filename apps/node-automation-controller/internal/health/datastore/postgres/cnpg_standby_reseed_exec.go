@@ -23,6 +23,7 @@ import (
 func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 	ctx context.Context, log logr.Logger, cand *cnpgReseedCandidate, now time.Time) {
 
+	ctx = heal.WithModuleIfUnset(ctx, CheckNamePostgresWALArchiveGuard)
 	ns, clusterName := cand.cr.GetNamespace(), cand.cr.GetName()
 	key := probefw.SelfHealKey(CheckNamePostgresWALArchiveGuard, "cnpg-reseed/"+ns+"/"+clusterName)
 	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Obj: cand.cr, AnnoKey: kube.AnnoLastCNPGReseed, Heals: &p.Heals, Key: key, Cooldown: cnpgStandbyReseedCooldown, Now: now})
@@ -34,7 +35,6 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 		return
 	}
 
-	ctx = heal.WithModuleIfUnset(ctx, CheckNamePostgresWALArchiveGuard)
 	// Enforce NODE_AUTOMATION_DRY_RUN_MODULES and passiontech.dev/self-heal
 	// across the cluster, standby pod, and PVC(s) BEFORE any delete.
 	pol := heal.ResolvePolicy(ctx, p.Policy)

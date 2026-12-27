@@ -430,7 +430,7 @@ func (p *apiserverWriteStormCheck) restoreSuspendedFlux(ctx context.Context,
 		restored++
 	}
 	if restored == 0 {
-		p.RefundGrant(ctx, now)
+		p.RefundFleetBudget(ctx, now)
 	}
 	for gvr := range mutatedGVRs {
 		p.InvalidateUnstructuredGVR(ctx, gvr)

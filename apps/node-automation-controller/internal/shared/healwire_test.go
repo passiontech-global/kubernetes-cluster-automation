@@ -742,3 +742,37 @@ func TestWirePartitionGuardReflectsCrossProcessSafetyFreshnessOnFrozenGauge(t *t
 		t.Fatalf("HealPartitionGuardFrozen after staleness transition = %v, want 1", got)
 	}
 }
+
+func TestDeliverOscillationPopulatesRegardingGVKAndUID(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	d := newDisruptionHookDispatcher(t.Context(), cs, "node-ops")
+	defer d.shutdown(context.Background())
+
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "worker-1",
+			UID:  "uid-worker-1",
+		},
+	}
+	d.deliverOscillation(heal.CrossControllerOscillationSignal{
+		Enforced: true,
+		Module:   "node-labeler",
+		Key:      "uid:uid-worker-1",
+		Name:     node.Name,
+		Manager:  "karpenter",
+		Obj:      node,
+	})
+
+	// Cluster-scoped Regarding (Node) posts to "default" per events.k8s.io/v1 invariants.
+	evs, err := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	if len(evs.Items) != 1 {
+		t.Fatalf("expected 1 oscillation Warning Event, got %d", len(evs.Items))
+	}
+	reg := evs.Items[0].Regarding
+	if reg.Kind != "Node" || reg.APIVersion != "v1" || reg.UID != "uid-worker-1" || reg.Name != "worker-1" {
+		t.Fatalf("Regarding = %+v, want Kind=Node APIVersion=v1 UID=uid-worker-1 Name=worker-1", reg)
+	}
+}

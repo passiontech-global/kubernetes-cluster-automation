@@ -480,6 +480,7 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 		return cmp.Compare(a.Name, b.Name)
 	})
 
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameZoneGrayFailureGuard)
 	healKey := probefw.SelfHealKey(CheckNameZoneGrayFailureGuard, "shed/"+b.zone)
 	proceed, unverifiable, gateDisruptionRecorded := d.HealAllowedTracked(ctx, log, heal.GateOpts{Action: "taint-zone-gray-failure", Heals: &d.Heals, Key: healKey, Cooldown: zoneGrayShedCooldown, Now: now})
 	if unverifiable {
@@ -497,7 +498,6 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 		pol.RefundGlobalDisruptionBudget(heal.DisruptionKindNodeCordon, now)
 	}
 
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameZoneGrayFailureGuard)
 	patched := 0
 	attempted := false
 	for _, w := range untainted {

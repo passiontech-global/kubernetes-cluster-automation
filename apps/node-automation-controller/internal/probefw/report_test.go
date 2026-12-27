@@ -222,6 +222,28 @@ func TestSweepReportCarryLedger(t *testing.T) {
 		}
 	})
 
+	t.Run("CarryLedgerTo skips keys already emitted in r.current", func(t *testing.T) {
+		g := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "test_carry_dedupe"}, []string{"k"})
+		var ledger state.GaugeLedger[string]
+		ledger.Reconcile(map[string][]string{
+			"k1": {"k1"},
+			"k2": {"k2"},
+		}, func(...string) bool { return true })
+
+		var rep, summaryRep SweepReport
+		rep.Flag(g, "k1", []string{"k1"})
+		summaryRep.Find("fresh k1")
+		rep.CarryLedgerTo(&ledger, "degraded", &summaryRep, nil)
+
+		if len(summaryRep.Findings()) != 2 {
+			t.Fatalf("Findings = %v, want 2 (fresh k1 + carried k2 only, no duplicate k1)", summaryRep.Findings())
+		}
+		res := summaryRep.Verdict("", "; ")
+		if res.Why != "fresh k1; k2 (degraded)" {
+			t.Fatalf("summary Why = %q, want %q", res.Why, "fresh k1; k2 (degraded)")
+		}
+	})
+
 	t.Run("CarryAsInfra reports Infra error even when ledger is empty", func(t *testing.T) {
 		var ledger state.GaugeLedger[string]
 		var rep SweepReport

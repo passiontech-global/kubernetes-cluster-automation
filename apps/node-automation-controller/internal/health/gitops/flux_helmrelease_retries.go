@@ -279,6 +279,7 @@ func (p *fluxHRRetriesCheck) maybePatchHRRetry(ctx context.Context, log logr.Log
 			"hr", key, "sa", sa)
 		return
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameFluxHRRetries)
 	ck := probefw.SelfHealKey(CheckNameFluxHRRetries, key)
 	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Obj: hr, AnnoKey: kube.AnnoFluxRequestedAt, Heals: &p.hrRetryHealed, Key: ck, Cooldown: fluxHRHealCooldown, Now: now})
 	if unverifiable {
@@ -288,7 +289,6 @@ func (p *fluxHRRetriesCheck) maybePatchHRRetry(ctx context.Context, log logr.Log
 	if !proceed {
 		return
 	}
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameFluxHRRetries)
 	if err := heal.StampPersistedMulti(ctx, hr,
 		p.PersistedDynMergePatchFunc(CheckNameFluxHRRetries, gvr, hr, "helmrelease-retry-stamp", now),
 		// requestedAt asks for a reconcile, forceAt skips the

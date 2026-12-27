@@ -17,6 +17,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -48,6 +49,14 @@ func PolicyMode() string {
 // AuditOnly reports whether celpolicy is running in strictly read-only mode.
 func AuditOnly() bool {
 	return PolicyMode() == "audit"
+}
+
+// auditOnlyForContext reports whether celpolicy must behave as audit-only for
+// ctx — either via CEL_POLICY_MODE=audit or via process/module dry-run (such
+// as -mode=auditor's forced dry-run) so node_automation_cel_policy_audit_violation
+// is emitted consistently without requiring CEL_POLICY_MODE=audit.
+func auditOnlyForContext(ctx context.Context) bool {
+	return AuditOnly() || heal.ResolvePolicy(ctx, nil).IsDryRunContext(ctx)
 }
 
 // CriticalNSEnforceEnabled reads the critical-NS auto-patch gate per

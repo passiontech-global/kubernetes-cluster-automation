@@ -384,4 +384,71 @@ func TestDisruptionBudgetRefundAsymmetryAndNodeTaintInference(t *testing.T) {
 	if !execT0 || errT0 != nil {
 		t.Fatalf("Tier-0 emergency direct taint = (%v, %v), want (true, nil)", execT0, errT0)
 	}
+
+	// 5. Strict bucket isolation: RefundGrantForAction never crosses buckets
+	// (workload refund must not pop cordonHits; cordon refund must not pop workloadHits).
+	pol5 := NewPolicy()
+	pol5.ConfigureBudget(5, 10*time.Minute)
+	pol5.ConfigureGlobalDisruptionBudget(GlobalDisruptionBudgetConfig{
+		Enabled: true, Enforce: true, MaxMutations: 1, MinCordonFloor: 1, Window: 15 * time.Minute, CoolOff: 15 * time.Minute,
+	})
+	ctx5 := WithPolicy(WithModule(t.Context(), "iso-mod"), pol5)
+	if allow, rec := pol5.CheckGlobalDisruptionBudget(ctx5, DisruptionKindNodeCordon, "cordon-mod", "n/1", now); !allow || !rec {
+		t.Fatalf("cordon hit = (%v, %v), want (true, true)", allow, rec)
+	}
+	// Workload refund at same now (when workloadHits is empty) must NOT steal cordonHits.
+	pol5.RefundGrantForAction(ctx5, "delete-pod", now)
+	if allow, _ := pol5.CheckGlobalDisruptionBudget(ctx5, DisruptionKindNodeCordon, "cordon-mod", "n/2", now.Add(time.Second)); allow {
+		t.Fatal("workload RefundGrantForAction must NOT steal sibling cordon hit at same now")
+	}
+
+	// 6. SkipPartitionGuard + RefundFleetBudget + WithTier0Emergency PatchObject
+	// never pops an earlier live sibling's workload hit at the same sweep now.
+	pol6 := NewPolicy()
+	pol6.ConfigureBudget(2, 10*time.Minute)
+	pol6.ConfigureGlobalDisruptionBudget(GlobalDisruptionBudgetConfig{
+		Enabled: true, Enforce: true, MaxMutations: 1, Window: 15 * time.Minute, CoolOff: 15 * time.Minute,
+	})
+	ctx6 := WithPolicy(WithModule(t.Context(), "restore-mod"), pol6)
+	if ok, _, rec := AllowedTracked(ctx6, logr.Discard(), GateOpts{CS: cs, Dyn: dyn, Key: "live/1", Now: now, Policy: pol6}); !ok || !rec {
+		t.Fatalf("live workload AllowedTracked = (%v, %v), want (true, true)", ok, rec)
+	}
+	if ok, _, rec := AllowedTracked(ctx6, logr.Discard(), GateOpts{CS: cs, Dyn: dyn, Key: "restore/1", Now: now, SkipPartitionGuard: true, Policy: pol6}); !ok || rec {
+		t.Fatalf("SkipPartitionGuard AllowedTracked = (%v, %v), want (true, false)", ok, rec)
+	}
+	// 403 on Tier-0 restore PatchObject refunds fleet budget only, preserving live/1's workload hit.
+	_, _ = PatchObject(WithTier0Emergency(ctx6), MutationOpts{
+		CS: cs, Obj: node, Action: "restore-preempting-job", Now: now, BudgetGranted: true, Policy: pol6,
+	}, func(context.Context) error {
+		return apierrors.NewForbidden(corev1.Resource("jobs"), "j-1", errors.New("rbac"))
+	})
+	if allow, _ := pol6.CheckGlobalDisruptionBudget(ctx6, DisruptionKindWorkload, "live-mod", "live/2", now.Add(time.Second)); allow {
+		t.Fatal("SkipPartitionGuard restore 403 must NOT pop earlier live workload hit at same now")
+	}
+
+	// 7. SkipDisruptionRefund=true in PatchObject preserves earlier workload hit on 403.
+	pol7 := NewPolicy()
+	pol7.ConfigureBudget(5, 10*time.Minute)
+	pol7.ConfigureGlobalDisruptionBudget(GlobalDisruptionBudgetConfig{
+		Enabled: true, Enforce: false, MaxMutations: 1, Window: 15 * time.Minute, CoolOff: 15 * time.Minute,
+	})
+	ctx7 := WithPolicy(WithModule(t.Context(), "resize-mod"), pol7)
+	if ok, _, rec := AllowedTracked(ctx7, logr.Discard(), GateOpts{CS: cs, Dyn: dyn, Key: "w/1", Now: now, Policy: pol7}); !ok || !rec {
+		t.Fatalf("first hit = (%v, %v), want (true, true)", ok, rec)
+	}
+	if ok, _, rec := AllowedTracked(ctx7, logr.Discard(), GateOpts{CS: cs, Dyn: dyn, Key: "w/2", Now: now, Policy: pol7}); !ok || rec {
+		t.Fatalf("second observe-only hit = (%v, %v), want (true, false)", ok, rec)
+	}
+	_, _ = PatchObject(ctx7, MutationOpts{
+		CS: cs, Obj: node, Action: "resize-pod", Now: now, BudgetGranted: true, SkipDisruptionRefund: true, Policy: pol7,
+	}, func(context.Context) error {
+		return apierrors.NewForbidden(corev1.Resource("pods"), "p-2", errors.New("rbac"))
+	})
+	dg7 := pol7.disruption.Load()
+	dg7.mu.Lock()
+	hits7 := len(dg7.workloadHits)
+	dg7.mu.Unlock()
+	if hits7 != 1 {
+		t.Fatalf("SkipDisruptionRefund=true 403 popped prior workload hit: hits=%d, want 1", hits7)
+	}
 }

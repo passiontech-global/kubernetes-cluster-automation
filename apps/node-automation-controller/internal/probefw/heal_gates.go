@@ -322,14 +322,18 @@ func (d *Deps) DeletePodHealOutcome(ctx context.Context, log logr.Logger, opts P
 	return DeleteApplied
 }
 
-// RefundGrant hands one fleet budget grant back through d.Policy / ctx (L3),
-// guarded against dry-run contexts where HealAllowed consumed no grant.
+// RefundGrant hands one fleet budget grant and workload disruption hit back
+// through d.Policy / ctx (L3), guarded against dry-run contexts where
+// HealAllowed consumed no grant.
 func (d *Deps) RefundGrant(ctx context.Context, now time.Time) {
-	pol := heal.ResolvePolicy(ctx, d.Policy)
-	if pol.IsDryRunContext(ctx) {
-		return
-	}
-	pol.RefundGrant(now)
+	heal.ResolvePolicy(ctx, d.Policy).RefundGrantForAction(ctx, "", now)
+}
+
+// RefundFleetBudget hands one fleet budget grant back through d.Policy / ctx
+// without touching the global disruption budget (for SkipPartitionGuard
+// restore paths or unrecorded disruption hits). No-op under dry-run.
+func (d *Deps) RefundFleetBudget(ctx context.Context, now time.Time) {
+	heal.ResolvePolicy(ctx, d.Policy).RefundFleetBudget(ctx, now)
 }
 
 // RefundGrantForAction hands one fleet budget grant and matching disruption

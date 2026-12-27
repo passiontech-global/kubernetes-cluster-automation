@@ -31,6 +31,10 @@ const (
 	// DefaultSafetyVerdictsLeaseName is the default sibling Lease name carrying
 	// cross-process ADR-108 safety verdicts from auditor to healer.
 	DefaultSafetyVerdictsLeaseName = "node-automation-controller-safety-verdicts"
+	// DefaultAuditorLeaderElectionID / DefaultHealerLeaderElectionID are the
+	// default leader-election Lease IDs for ADR-108 split mode.
+	DefaultAuditorLeaderElectionID = "node-ops-auditor.passiontech.dev"
+	DefaultHealerLeaderElectionID  = "node-ops-healer.passiontech.dev"
 
 	defaultSafetyVerdictSyncInterval = 15 * time.Second
 	safetyVerdictAPITimeout          = 5 * time.Second
@@ -64,14 +68,17 @@ type SafetyVerdictStore struct {
 }
 
 // ValidateSafetyVerdictsLeaseName checks that leaseName is non-empty and does
-// not collide with DefaultLeaseName or any caller-supplied reserved Lease name
+// not collide with DefaultLeaseName, the default split-mode leader election
+// Leases (auditor/healer), or any caller-supplied reserved Lease name
 // (leader election Lease, heal-state Lease).
 func ValidateSafetyVerdictsLeaseName(leaseName string, reservedLeases ...string) error {
 	if leaseName == "" {
 		return errors.New("safety-verdicts Lease name must not be empty")
 	}
-	if leaseName == DefaultLeaseName {
-		return fmt.Errorf("safety-verdicts Lease %q collides with reserved Lease %q", leaseName, DefaultLeaseName)
+	for _, builtin := range []string{DefaultLeaseName, DefaultAuditorLeaderElectionID, DefaultHealerLeaderElectionID} {
+		if leaseName == builtin {
+			return fmt.Errorf("safety-verdicts Lease %q collides with reserved Lease %q", leaseName, builtin)
+		}
 	}
 	for _, r := range reservedLeases {
 		if r != "" && leaseName == r {

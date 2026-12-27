@@ -322,7 +322,7 @@ func (s *Sweeper) sweepMAPReinvocation(
 	// 2. Opt-in circuit breaker (IfNeeded -> Never when overlapping AND CEL
 	// runtime cost budget exhaustion is active) + clean-sweep auto-restore
 	// (runs even when breaker is disabled so tripped policies never strand).
-	auditOnly := AuditOnly()
+	auditOnly := auditOnlyForContext(ctx)
 	allowTrip := g.CELMAPReinvocationBreakerEnabled && !auditOnly
 	effectiveOverlaps := findMAPReinvocationOverlaps(mutCensus.policies, mutCensus.bindings, mwcEntries, true)
 	unverifiable := promErrs[KindMutatingPolicy] != nil || evErrUnverifiable || snap.MWCErr != nil

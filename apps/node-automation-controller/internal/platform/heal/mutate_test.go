@@ -564,42 +564,42 @@ func TestTaintActionDisruptionBucketAndFallbackRefund(t *testing.T) {
 		t.Fatalf("expected 403, got %v", err)
 	}
 
-	// Case B: Defensive fallback — even if a caller mis-tagged Allowed (empty Action ->
-	// workloadHits) and passed a taint Action to PatchObject, refundMutationGrants
-	// falls back to refundGlobalDisruptionAny so workloadHits does not leak.
+	// Case B: Strict bucket isolation — a cordon/taint refund when cordonHits
+	// has no entry at now must NOT pop a live sibling's workloadHits entry at
+	// the same sweep timestamp (no cross-bucket theft).
 	pol2 := NewPolicy()
 	pol2.ConfigureBudget(10, 10*time.Minute)
 	pol2.ConfigureGlobalDisruptionBudget(GlobalDisruptionBudgetConfig{
-		Enabled:      true,
-		Enforce:      true,
-		MaxMutations: 1,
-		Window:       15 * time.Minute,
-		CoolOff:      15 * time.Minute,
+		Enabled:        true,
+		Enforce:        true,
+		MaxMutations:   1,
+		MinCordonFloor: 1,
+		Window:         15 * time.Minute,
+		CoolOff:        15 * time.Minute,
 	})
-	ctx2 := WithPolicy(WithModule(t.Context(), "mismatch-mod"), pol2)
+	ctx2 := WithPolicy(WithModule(t.Context(), "sibling-mod"), pol2)
 	proceed, _ = Allowed(ctx2, logr.Discard(), GateOpts{
-		Key:    "mismatch/w-1",
+		Key:    "sibling/w-1",
 		CS:     cs,
 		Dyn:    dyn,
 		Now:    now,
 		Policy: pol2,
 	})
 	if !proceed {
-		t.Fatal("expected Allowed to proceed")
+		t.Fatal("expected sibling workload Allowed to proceed")
 	}
 	_, _ = PatchObject(ctx2, MutationOpts{
 		CS:            fake.NewSimpleClientset(node),
 		Obj:           node,
-		Action:        "taint-mismatch",
+		Action:        "taint-unrecorded",
 		Now:           now,
 		BudgetGranted: true,
 		Policy:        pol2,
 	}, func(context.Context) error {
 		return apierrors.NewForbidden(corev1.Resource("nodes"), "w-1", errors.New("rbac"))
 	})
-	// Workload bucket (max 1) must have been refunded via fallback, so another
-	// workload hit succeeds without tripping the budget.
-	if allow, _ := pol2.CheckGlobalDisruptionBudget(ctx2, DisruptionKindWorkload, "other", "w/2", now.Add(time.Second)); !allow {
-		t.Fatal("expected fallback refund to clear leaked workload hit")
+	// Workload bucket (max 1) must remain intact (blocked), NOT stolen by a cordon refund.
+	if allow, _ := pol2.CheckGlobalDisruptionBudget(ctx2, DisruptionKindWorkload, "other", "w/2", now.Add(time.Second)); allow {
+		t.Fatal("taint refund must NOT steal sibling workload hit from the opposite bucket")
 	}
 }
