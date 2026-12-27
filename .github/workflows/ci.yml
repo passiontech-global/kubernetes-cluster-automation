@@ -106,10 +106,12 @@ jobs:
           shellcheck scripts/*.sh apps/*/scripts/*.sh
 
       # Verify the ko image builds the release pipeline performs —
-      # `moon run <app>:image` runs the same `ko build` flags below.
-      # Nothing else exercises .ko.yaml + `ko` before a release, and
-      # a broken ko config would only surface at release time.
-      # KO_DOCKER_REPO=ko.local + --push=false keeps the build
+      # matches `moon run <app>:image`'s `--bare --platform=linux/amd64`
+      # flags while adding `--sbom=none --push=false` for fast,
+      # registry-free PR verification (releases omit `--sbom=none` so
+      # pushed images keep SBOMs). Nothing else exercises .ko.yaml + `ko`
+      # before a release, and a broken ko config would only surface at
+      # release time. KO_DOCKER_REPO=ko.local keeps the build
       # registry-free; working-directory picks up each app's
       # .ko.yaml. node-host-agent ships via Dockerfile, not ko.
       - name: Verify ko build (node-automation-controller)
@@ -119,7 +121,7 @@ jobs:
           KO_DOCKER_REPO: ko.local
           # Exercise .ko.yaml's .Env.VERSION ldflag template explicitly.
           VERSION: ci
-        run: ko build --bare --sbom=none --push=false ./cmd/...
+        run: ko build --bare --platform=linux/amd64 --sbom=none --push=false ./cmd/...
 
       - name: Verify ko build (webhook-dispatcher)
         if: needs.detect.outputs.ko_wd == 'true'
@@ -127,7 +129,7 @@ jobs:
         env:
           KO_DOCKER_REPO: ko.local
           VERSION: ci
-        run: ko build --bare --sbom=none --push=false ./cmd/...
+        run: ko build --bare --platform=linux/amd64 --sbom=none --push=false ./cmd/...
 
       - name: Run govulncheck
         if: needs.detect.outputs.govulncheck_modules != '[]'
@@ -273,5 +275,5 @@ jobs:
               echo "::group::fuzz $m $pkg $fn"
               (cd "$m" && go test -run='^$' -fuzz="^${fn}$" -fuzztime=10s "$pkg")
               echo "::endgroup::"
-            done < <(grep -rnE '^func Fuzz[A-Za-z0-9_]+\(' --include='*_test.go' "$m" || true)
+            done < <(grep -rE '^func Fuzz[A-Za-z0-9_]+\(' --include='*_test.go' "$m" || true)
           done

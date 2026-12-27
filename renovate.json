@@ -55,14 +55,6 @@
       ]
     },
     {
-      "description": "Keep Go toolchain updates across modules, Dockerfiles, and mise aligned",
-      "matchPackageNames": [
-        "go",
-        "golang"
-      ],
-      "groupName": "go-toolchain"
-    },
-    {
       "description": "Group minor and patch Go module updates per module",
       "matchManagers": [
         "gomod"
@@ -71,10 +63,18 @@
         "minor",
         "patch"
       ],
-      "groupName": "go-modules-non-major",
+      "groupName": "go-modules-non-major-{{packageFileDir}}",
       "schedule": [
         "before 6am on monday"
       ]
+    },
+    {
+      "description": "Keep Go toolchain updates across modules, Dockerfiles, and mise aligned",
+      "matchPackageNames": [
+        "go",
+        "golang"
+      ],
+      "groupName": "go-toolchain"
     }
   ]
 }

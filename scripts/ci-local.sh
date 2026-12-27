@@ -34,7 +34,28 @@ all_gates=(shell go-work ko govulncheck docker)
 scope="${CI_LOCAL_SCOPE:-worktree}"
 
 workdir=$(mktemp -d)
-trap 'rm -rf "$workdir"' EXIT
+gowork_snap=""
+
+restore_go_work() {
+  [ -n "$gowork_snap" ] || return 0
+  local f
+  for f in go.work go.work.sum; do
+    if [ -e "$gowork_snap/$f.existed" ]; then
+      cp -p "$gowork_snap/$f" "$f"
+    else
+      rm -f "$f"
+    fi
+  done
+  gowork_snap=""
+}
+
+cleanup() {
+  restore_go_work
+  rm -rf "$workdir"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 skip_requested() {
   local needle
@@ -111,6 +132,7 @@ gate_go_work() {
       touch "$snap/$f.existed"
     fi
   done
+  gowork_snap="$snap"
 
   env -u GOWORK go work sync || status=$?
 
@@ -127,12 +149,8 @@ gate_go_work() {
       diff -u "$snap/$f" "$f" || true
       status=1
     fi
-    if [ "$existed" -eq 1 ]; then
-      cp -p "$snap/$f" "$f"
-    else
-      rm -f "$f"
-    fi
   done
+  restore_go_work
   return "$status"
 }
 
@@ -147,7 +165,7 @@ gate_ko() {
   while IFS= read -r app; do
     echo "ko: $app"
     ( cd "apps/$app" && KO_DOCKER_REPO=kca-ci.invalid VERSION=ci \
-        ko build --bare --sbom=none --push=false --tarball "$workdir/$app.tar" ./cmd/... )
+        ko build --bare --platform=linux/amd64 --sbom=none --push=false --tarball "$workdir/$app.tar" ./cmd/... )
   done <<<"$apps"
 }
 
