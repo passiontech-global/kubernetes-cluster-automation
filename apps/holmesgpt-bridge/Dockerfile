@@ -9,7 +9,7 @@ COPY apps/holmesgpt-bridge/go.* apps/holmesgpt-bridge/
 WORKDIR /src/apps/holmesgpt-bridge
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    go mod download
+    go mod download && go mod verify
 COPY libs/hostkit/envx/ /src/libs/hostkit/envx/
 COPY libs/hostkit/fsx/ /src/libs/hostkit/fsx/
 COPY libs/hostkit/httpx/ /src/libs/hostkit/httpx/

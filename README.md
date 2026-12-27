@@ -48,8 +48,8 @@ scripts/ci-local.sh            CI gates moon cannot express, driven by the
 
 Each app is an independent Go module with its own dependencies, image
 build (`ko` for `node-automation-controller` and `webhook-dispatcher`;
-Docker `buildx` via `Dockerfile` for `node-host-agent`), and release
-cadence.
+Docker `buildx` via `Dockerfile` for `fence-agents`, `holmesgpt-bridge`,
+and `node-host-agent`), and release cadence.
 
 ## Development
 
@@ -113,9 +113,11 @@ Per-app, independent of each other. Tag scheme: `<app>/vX.Y.Z`.
   `-f version=v0.1.0`, `-f prerelease=true`.
 - Pipeline (`release-app.yml`): `git-cliff` semver bump over
   conventional commits scoped to `apps/<app>` (plus `lib_paths`) →
-  `moon` lint/vet/test/build → `ko` (or `docker buildx` for
-  `node-host-agent`) pushes `ghcr.io/passiontech-global/<app>:{version,latest}` →
-  GitHub Release `<app>/vX.Y.Z`.
+  `moon` lint/vet/test/build + `govulncheck` + repo guards → `ko` (or
+  `docker buildx` for `fence-agents`, `holmesgpt-bridge`, and
+  `node-host-agent`) pushes
+  `ghcr.io/passiontech-global/<app>:{version,latest}` with SBOM + build
+  provenance attestations → GitHub Release `<app>/vX.Y.Z`.
 
 Note: `node-automation-controller`'s pre-monorepo `vX.Y.Z` tags remain
 valid for changelog history; new tags carry the app prefix.

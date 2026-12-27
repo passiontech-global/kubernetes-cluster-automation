@@ -47,7 +47,7 @@ runs:
       shell: bash
       env:
         SCOPE: ${{ inputs.moon-cache-scope }}
-        CONFIG_HASH: ${{ hashFiles('mise.toml', 'arch-layers.yml', '.golangci.yml', '.moon/workspace.yml', '.moon/tasks/*.yml', '**/moon.yml', '**/go.mod', '**/go.sum', 'apps/*/Dockerfile', '.dockerignore', 'apps/*/docs/env.md', 'apps/*/ENV.md', 'apps/node-host-agent/internal/subsystem/hostconfig/templates/**', '**/testdata/**', '.github/workflows/**', '.github/actions/**') }}
+        CONFIG_HASH: ${{ hashFiles('mise.toml', 'arch-layers.yml', '.golangci.yml', '.moon/workspace.yml', '.moon/tasks/*.yml', '**/moon.yml', '**/go.mod', '**/go.sum', 'apps/*/Dockerfile', 'apps/*/.ko.yaml', '.dockerignore', 'scripts/docker-buildx-push.sh', 'scripts/gen-golangci.sh', 'apps/*/docs/env.md', 'apps/*/ENV.md', 'apps/node-host-agent/internal/subsystem/hostconfig/templates/**', '**/testdata/**', '.github/workflows/**', '.github/actions/**') }}
         RUNNER_OS: ${{ runner.os }}
         RUN_ID: ${{ github.run_id }}
         RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -84,10 +84,37 @@ runs:
       # sync must run with GOWORK unset (the job-level GOWORK=off
       # would disable workspace mode and make it a no-op).
       run: |
+        set -euo pipefail
+        snap=$(mktemp -d)
+        cleanup() {
+          for f in go.work go.work.sum; do
+            if [ -e "$snap/$f.existed" ]; then
+              cp -p "$snap/$f" "$f"
+            else
+              rm -f "$f"
+            fi
+          done
+          rm -rf "$snap"
+        }
+        trap cleanup EXIT
+        for f in go.work go.work.sum; do
+          if [ -e "$f" ]; then
+            cp -p "$f" "$snap/$f"
+            touch "$snap/$f.existed"
+          fi
+        done
         env -u GOWORK go work sync
-        untracked=$(git ls-files --others --exclude-standard -- go.work go.work.sum)
-        if ! git diff --exit-code -- go.work go.work.sum || [ -n "$untracked" ]; then
-          git status --short -- go.work go.work.sum
-          [ -n "$untracked" ] && printf '%s\n' "$untracked"
-          exit 1
-        fi
+        status=0
+        for f in go.work go.work.sum; do
+          if [ -e "$snap/$f.existed" ] && [ ! -e "$f" ]; then
+            echo "::error::$f would be deleted by 'go work sync'"
+            status=1
+          elif [ ! -e "$snap/$f.existed" ] && [ -e "$f" ]; then
+            echo "::error::$f would be created by 'go work sync'"
+            status=1
+          elif [ -e "$snap/$f.existed" ] && ! cmp -s "$snap/$f" "$f"; then
+            diff -u "$snap/$f" "$f" || true
+            status=1
+          fi
+        done
+        exit "$status"

@@ -95,22 +95,45 @@ gate_shell() {
   for f in scripts/*.sh; do
     bash -n "$f"
   done
-  sh -n scripts/gen-golangci.sh
-  shellcheck scripts/*.sh
+  sh -n scripts/gen-golangci.sh apps/*/scripts/*.sh
+  shellcheck scripts/*.sh apps/*/scripts/*.sh
 }
 
 gate_go_work() {
   # `go work sync` is a no-op under GOWORK=off, which the hooks export.
-  # Check unstaged working-tree diffs and untracked files so legitimately
-  # staged go.work/go.work.sum updates pass pre-commit.
-  env -u GOWORK go work sync
-  local untracked
-  untracked=$(git ls-files --others --exclude-standard -- go.work go.work.sum)
-  if ! git diff --exit-code -- go.work go.work.sum || [ -n "$untracked" ]; then
-    git status --short -- go.work go.work.sum
-    [ -n "$untracked" ] && printf '%s\n' "$untracked"
-    return 1
-  fi
+  # Snapshot go.work / go.work.sum first and restore on return so drift
+  # checks never mutate the developer's working tree.
+  local snap f existed status=0
+  snap=$(mktemp -d "$workdir/gowork.XXXXXX")
+  for f in go.work go.work.sum; do
+    if [ -e "$f" ]; then
+      cp -p "$f" "$snap/$f"
+      touch "$snap/$f.existed"
+    fi
+  done
+
+  env -u GOWORK go work sync || status=$?
+
+  for f in go.work go.work.sum; do
+    existed=0
+    [ -e "$snap/$f.existed" ] && existed=1
+    if [ "$existed" -eq 1 ] && [ ! -e "$f" ]; then
+      echo "go-work drift: $f would be deleted by 'go work sync'" >&2
+      status=1
+    elif [ "$existed" -eq 0 ] && [ -e "$f" ]; then
+      echo "go-work drift: $f would be created by 'go work sync'" >&2
+      status=1
+    elif [ "$existed" -eq 1 ] && ! cmp -s "$snap/$f" "$f"; then
+      diff -u "$snap/$f" "$f" || true
+      status=1
+    fi
+    if [ "$existed" -eq 1 ]; then
+      cp -p "$snap/$f" "$f"
+    else
+      rm -f "$f"
+    fi
+  done
+  return "$status"
 }
 
 gate_ko() {
@@ -157,9 +180,21 @@ gate_docker() {
     echo "docker: buildx unavailable — CI builds every affected image" >&2
     return 1
   fi
+  # --output type=cacheonly requires a docker-container buildx driver
+  # (matching CI's docker/setup-buildx-action). Detect the active driver
+  # so default `docker` driver setups get a clear error or fallback.
+  local driver
+  driver=$(docker buildx inspect 2>/dev/null | awk '/^Driver:/{print $2; exit}' || true)
+  if [ "$driver" != "docker-container" ]; then
+    echo "docker: note — active buildx driver is '${driver:-unknown}'; '--output type=cacheonly' requires a docker-container builder (create one with: docker buildx create --use --driver docker-container)" >&2
+  fi
   while IFS= read -r app; do
     echo "docker: $app"
-    docker buildx build --output type=cacheonly -f "apps/$app/Dockerfile" .
+    if [ "$driver" = "docker-container" ]; then
+      docker buildx build --output type=cacheonly -f "apps/$app/Dockerfile" .
+    else
+      docker buildx build --load -t "kca-${app}:ci-local" -f "apps/$app/Dockerfile" .
+    fi
   done <<<"$apps"
 }
 

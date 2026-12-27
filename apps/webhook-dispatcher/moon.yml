@@ -27,7 +27,12 @@ tasks:
       - 'bin/webhook-dispatcher'
 
   image:
-    script: 'ko build --bare --sbom=none --tags "${TAGS:-latest}" ./cmd/dispatcher'
+    script: >-
+      ko build --bare --platform=linux/amd64
+      --image-label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY:-passiontech-global/kubernetes-cluster-automation}"
+      --image-label "org.opencontainers.image.revision=${GITHUB_SHA:-$(git rev-parse HEAD 2>/dev/null || echo unknown)}"
+      --image-label "org.opencontainers.image.version=${VERSION:-dev}"
+      --tags "${TAGS:-latest}" ./cmd/dispatcher
     toolchains: 'system'
     env:
       GOWORK: 'off'

@@ -1,0 +1,11 @@
+# Default owners for security-sensitive automation, CI/CD, and architecture contracts.
+# Update team/user handles to match GitHub org teams if needed.
+
+/.github/                                              @passiontech-global/platform
+/arch-layers.yml                                       @passiontech-global/platform
+/.golangci.yml                                         @passiontech-global/platform
+/mise.toml                                             @passiontech-global/platform
+/scripts/                                              @passiontech-global/platform
+/apps/node-host-agent/internal/platform/netlinkx/      @passiontech-global/platform
+/apps/node-host-agent/internal/subsystem/hostconfig/   @passiontech-global/platform
+/apps/node-host-agent/internal/subsystem/nethealth/    @passiontech-global/platform

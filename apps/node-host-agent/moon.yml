@@ -4,6 +4,7 @@ language: 'go'
 layer: 'application'
 stack: 'backend'
 tags:
+  - 'buildx'
   - 'docker'
   - 'go-hostkit-app'
 
@@ -48,6 +49,7 @@ tasks:
     # /usr/share/zoneinfo; the pod image builds without the tag.
     script: 'CGO_ENABLED=0 go build -tags timetzdata -trimpath -ldflags "-s -w -X main.version=${VERSION:-dev} -X main.buildEpoch=${BUILD_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || date +%s)}" -o bin/node-host-agent ./cmd/agent'
     inputs:
+      - '$BUILD_EPOCH'
       - '/libs/jinja/**/*.go'
       - '!/libs/jinja/**/*_test.go'
       - '/libs/jinja/go.mod'
@@ -75,52 +77,5 @@ tasks:
       - '/libs/jinja/**'
     outputs:
       - 'ENV.md'
-    options:
-      cache: false
-
-  image-push:
-    # Builds and pushes directly via docker buildx --push (avoiding
-    # --load into the local daemon followed by a separate docker push).
-    # Login is the caller's job; this task never authenticates itself.
-    script: '../../scripts/docker-buildx-push.sh node-host-agent'
-    toolchains: 'system'
-    env:
-      GOWORK: 'off'
-    inputs:
-      - '$VERSION'
-      - '$TAGS'
-      - '$KO_DOCKER_REPO'
-      - '/scripts/docker-buildx-push.sh'
-      - 'cmd/**/*.go'
-      - 'internal/**/*.go'
-      - '!**/*_test.go'
-      - '!internal/envdoc/**'
-      - '!internal/releaseglob/**'
-      - 'go.mod'
-      - 'go.sum'
-      - 'Dockerfile'
-      - '/.dockerignore'
-      - '/libs/hostkit/**/*.go'
-      - '!/libs/hostkit/**/*_test.go'
-      - '!/libs/hostkit/envdoc/**'
-      - '!/libs/hostkit/releaseglob/**'
-      - '/libs/hostkit/go.mod'
-      - '/libs/hostkit/go.sum'
-      - '/libs/jinja/**/*.go'
-      - '!/libs/jinja/**/*_test.go'
-      - '/libs/jinja/go.mod'
-      - '/libs/jinja/go.sum'
-      - 'internal/subsystem/hostconfig/templates/**'
-      - '/mise.toml'
-    options:
-      cache: false
-
-  # Thin composite kept for the release pipeline: release-app.yml runs
-  # `moon run <app>:image` — build everything, then push. cache:false
-  # so a previously cached composite never satisfies the run without
-  # executing its deps.
-  image:
-    deps:
-      - 'image-push'
     options:
       cache: false

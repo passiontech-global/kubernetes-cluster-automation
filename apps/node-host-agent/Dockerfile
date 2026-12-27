@@ -23,7 +23,7 @@ COPY apps/node-host-agent/go.mod apps/node-host-agent/go.sum apps/node-host-agen
 WORKDIR /src/apps/node-host-agent
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    go mod download
+    go mod download && go mod verify
 # Full source only after deps are cached. ARG VERSION sits just above
 # `go build` so bumping it invalidates the link layer, not the downloads.
 # Destinations are absolute: WORKDIR is already /src/apps/node-host-agent

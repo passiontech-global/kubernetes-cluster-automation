@@ -4,6 +4,7 @@ language: 'go'
 layer: 'application'
 stack: 'backend'
 tags:
+  - 'buildx'
   - 'docker'
   - 'go-hostkit-app'
 
@@ -12,7 +13,7 @@ dependsOn:
 
 project:
   title: 'fence-agents'
-  description: 'ClusterLabs-compatible fence agents (fence_contabo, fence_datahub, fence_virtualizor) for FenceAgentsRemediation.'
+  description: 'ClusterLabs-compatible fence agents (fence_contabo, fence_datahub, fence_virtualizor, fence_redfish) for FenceAgentsRemediation.'
 
 tasks:
   test:
@@ -24,38 +25,3 @@ tasks:
     script: 'CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION:-dev}" -o bin/fence-agents ./cmd/fence-agents'
     outputs:
       - 'bin/fence-agents'
-
-  image-push:
-    script: '../../scripts/docker-buildx-push.sh fence-agents'
-    toolchains: 'system'
-    env:
-      GOWORK: 'off'
-    inputs:
-      - '$VERSION'
-      - '$TAGS'
-      - '$KO_DOCKER_REPO'
-      - '/scripts/docker-buildx-push.sh'
-      - 'cmd/**/*.go'
-      - 'internal/**/*.go'
-      - '!**/*_test.go'
-      - '!internal/envdoc/**'
-      - '!internal/releaseglob/**'
-      - 'go.mod'
-      - 'go.sum'
-      - 'Dockerfile'
-      - '/.dockerignore'
-      - '/libs/hostkit/**/*.go'
-      - '!/libs/hostkit/**/*_test.go'
-      - '!/libs/hostkit/envdoc/**'
-      - '!/libs/hostkit/releaseglob/**'
-      - '/libs/hostkit/go.mod'
-      - '/libs/hostkit/go.sum'
-      - '/mise.toml'
-    options:
-      cache: false
-
-  image:
-    deps:
-      - 'image-push'
-    options:
-      cache: false

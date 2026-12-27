@@ -58,6 +58,7 @@ tasks:
       - '**/*.go'
       - 'go.mod'
       - 'go.sum'
+      - '/go.work'
       - '/mise.toml'
       - '/arch-layers.yml'
       - '/.golangci.yml'

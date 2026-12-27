@@ -18,7 +18,7 @@ COPY apps/webhook-dispatcher/go.mod apps/webhook-dispatcher/go.sum apps/webhook-
 WORKDIR /src/apps/webhook-dispatcher
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    go mod download
+    go mod download && go mod verify
 # Full source only after deps are cached. ARG VERSION sits just above
 # `go build` so bumping it invalidates the link layer, not the downloads.
 # Copy only the imported libs/hostkit subpackages so edits to unrelated
