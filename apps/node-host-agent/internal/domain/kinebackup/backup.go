@@ -237,6 +237,7 @@ func defaultPGDump(ctx context.Context, host, port, password, dumpPath string) e
 		_ = os.Remove(dumpPath)
 		return fmt.Errorf("pg_dump %s:%s produced empty file", host, port)
 	}
+	_ = os.Chmod(dumpPath, 0o600)
 
 	tocOut, err := hostexec.RunCombined(dctx, "pg_restore", "-l", dumpPath)
 	if err != nil || len(tocOut) == 0 {
@@ -407,7 +408,7 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 
 		if !skipFresh && !cfg.PrecheckOnly {
-			if err := os.MkdirAll(cfg.ScratchDir, 0o755); err != nil {
+			if err := os.MkdirAll(cfg.ScratchDir, 0o700); err != nil {
 				runErr = err
 				note = err.Error()
 			} else {

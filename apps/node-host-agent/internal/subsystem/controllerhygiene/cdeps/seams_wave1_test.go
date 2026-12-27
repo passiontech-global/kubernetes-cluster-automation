@@ -81,6 +81,33 @@ func TestResolveRelHostAndLoadCredsCurrentContext(t *testing.T) {
 		}
 	})
 
+	t.Run("ResolveRelHost_rejects_traversal_and_symlink_escape", func(t *testing.T) {
+		hr := t.TempDir()
+		outside := filepath.Join(t.TempDir(), "secret.pem")
+		writeFileT(t, outside, []byte("secret"))
+		pkiDir := filepath.Join(hr, "var", "lib", "k0s", "pki")
+		if err := os.MkdirAll(pkiDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		escapeLink := filepath.Join(pkiDir, "escape.pem")
+		if err := os.Symlink(outside, escapeLink); err != nil {
+			t.Fatal(err)
+		}
+		kc := filepath.Join(hr, "var", "lib", "k0s", "kubelet.conf")
+		if got := ResolveRelHost(hr, kc, "/var/lib/k0s/../../etc/shadow"); got != "" {
+			t.Fatalf("expected empty for abs traversal, got %q", got)
+		}
+		if got := ResolveRelHost(hr, kc, "../../../../../etc/shadow"); got != "" {
+			t.Fatalf("expected empty for rel traversal escaping hostRoot, got %q", got)
+		}
+		if got := ResolveRelHost(hr, kc, "/var/lib/k0s/pki/escape.pem"); got != "" {
+			t.Fatalf("expected empty for abs symlink escape, got %q", got)
+		}
+		if got := ResolveRelHost(hr, kc, "pki/escape.pem"); got != "" {
+			t.Fatalf("expected empty for rel symlink escape, got %q", got)
+		}
+	})
+
 	t.Run("loadCreds_respects_CurrentContext_and_never_mixes_authinfos", func(t *testing.T) {
 		hostRoot := t.TempDir()
 		d := newKubeDeps(t)

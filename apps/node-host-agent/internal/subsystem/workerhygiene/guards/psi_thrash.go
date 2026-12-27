@@ -250,7 +250,11 @@ func podMemoryCurrent(d *wdeps.Deps, rel string) int64 {
 	if rel == "" {
 		return 0
 	}
-	data, err := os.ReadFile(filepath.Join(d.Cfg.Runtime.CgroupRoot, rel, "memory.current"))
+	p, err := procfs.JoinConfinedHostPath(d.Cfg.Runtime.CgroupRoot, filepath.Join(rel, "memory.current"))
+	if err != nil {
+		return 0
+	}
+	data, err := os.ReadFile(p)
 	if err != nil {
 		return 0
 	}

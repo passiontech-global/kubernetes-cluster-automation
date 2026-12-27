@@ -85,7 +85,7 @@ func (s *Store) ClaimRebootNonce(nonce string) (bool, error) {
 		return true, nil
 	}
 
-	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
+	if err := os.MkdirAll(s.Dir, 0o750); err != nil {
 		delete(s.shared.rebootNonces, nonce)
 		return false, err
 	}

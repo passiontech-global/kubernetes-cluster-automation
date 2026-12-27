@@ -190,7 +190,7 @@ func ReadIntFile(path string) (int64, error) {
 // WriteIntFile writes v + "\n" to path atomically, creating the
 // parent dir first.
 func WriteIntFile(path string, v int64) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		logger().Warn("kinedb state file write failed", "file", path, "error", err)
 		return
 	}

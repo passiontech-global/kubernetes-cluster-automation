@@ -880,7 +880,7 @@ func enableSysRqReboot(sysrqCtlPath string) error {
 		return nil
 	}
 	want := cur | sysrqEnableBootBit
-	if err := os.WriteFile(sysrqCtlPath, []byte(strconv.Itoa(want)+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(sysrqCtlPath, []byte(strconv.Itoa(want)+"\n"), 0o600); err != nil {
 		return fmt.Errorf("write %s=%d: %w", sysrqCtlPath, want, err)
 	}
 	verifyRaw, err := os.ReadFile(sysrqCtlPath)

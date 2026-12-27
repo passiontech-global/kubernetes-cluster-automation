@@ -323,6 +323,9 @@ func walkActiveOverlayUpperDirs(
 // the pod uid via its config.json io.kubernetes.pod.uid annotation —
 // either task root may hold it. "" when no dir resolves.
 func taskDirPodUID(d *wdeps.Deps, id string) string {
+	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, "/\\\x00") {
+		return ""
+	}
 	for _, root := range []string{d.Cfg.CtrTaskRoot, d.Cfg.SandboxCtlRoot} {
 		cfgData, err := os.ReadFile(filepath.Join(root, id, "config.json"))
 		if err != nil {

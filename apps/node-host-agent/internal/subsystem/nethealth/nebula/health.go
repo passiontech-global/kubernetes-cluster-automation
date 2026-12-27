@@ -304,7 +304,7 @@ func shouldRaiseTxQueueLen(dev string, raw []byte) (int, bool) {
 // and raises it hitlessly to nebulaMinTxQueueLen when below the floor.
 // Missing sysfs files (e.g. unit tests or unmounted host sysfs) are no-ops.
 func (n *Deps) ensureNebulaTxQueueLen(ctx context.Context, dev string) {
-	if n.LinkSetTxQLen == nil || dev == "" || dev == "lo" {
+	if n.LinkSetTxQLen == nil || dev == "" || dev == "lo" || dev == "." || dev == ".." || strings.ContainsAny(dev, "/\\\x00") {
 		return
 	}
 	raw, err := os.ReadFile(filepath.Join(n.sysClassNetDir(), dev, "tx_queue_len"))

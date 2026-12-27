@@ -279,7 +279,13 @@ type dirBlockInfo struct {
 // compared against are all block-based, so units must never mix).
 func entryBlocks(info os.FileInfo) uint64 {
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		if st.Blocks <= 0 {
+			return 0
+		}
 		return uint64(st.Blocks) * 512
+	}
+	if info.Size() <= 0 {
+		return 0
 	}
 	return uint64(info.Size())
 }

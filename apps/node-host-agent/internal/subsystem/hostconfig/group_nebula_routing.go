@@ -355,12 +355,16 @@ func (c *cyc) sweepDisabledNebulaNetlink(pub, mark, mb string) {
 		return
 	}
 	if err := withNebulaNetlinkSession(nl, func(snl *NebulaNetlink) {
+		rulesOK := false
+		var v4Rules []netlinkx.Rule
 		if snl.Rules != nil {
 			rules, err := snl.Rules()
 			if err != nil {
-				logger().Warn("T5b/disable: netlink rule dump failed — skipping pref-1500 rule sweep", "error", err)
+				logger().Warn("T5b/disable: netlink rule dump failed — skipping pref-1500/1499 rule sweep", "error", err)
 			} else {
-				for _, ru := range netlinkx.FilterIPv4Rules(rules) {
+				rulesOK = true
+				v4Rules = netlinkx.FilterIPv4Rules(rules)
+				for _, ru := range v4Rules {
 					if ru.Priority == 1500 && ru.Table == pubID {
 						del := newIPv4Rule(1500, pubID)
 						del.Dst = ru.Dst
@@ -374,8 +378,22 @@ func (c *cyc) sweepDisabledNebulaNetlink(pub, mark, mb string) {
 			del.Dst = mbCIDR
 			ruleDelBestEffort(snl, del)
 		}
-		if snl.RouteSyncOwnedCIDRDev != nil {
-			if err := snl.RouteSyncOwnedCIDRDev(nil, c.nebDev()); err != nil {
+		// Drop owned pref-1499 Direct-Underlay TCP bypass rules strictly
+		// AFTER pref-1500/1490 are removed (and only when the IPv4 rule dump
+		// succeeded so we never leave pref-1500 active without pref-1499).
+		// Scoped strictly to existing IPv4 rules matching our exact TCP port
+		// bypass specs — never touches built-in kernel rules or foreign rules.
+		if rulesOK {
+			for _, p := range c.nebulaDirectTCPPorts() {
+				for _, spec := range tcpPortBypassRules(p) {
+					if hasRuleMatching(v4Rules, func(ru netlinkx.Rule) bool { return sameTCPRule(ru, spec) }) {
+						ruleDelBestEffort(snl, spec)
+					}
+				}
+			}
+		}
+		if dev := c.nebDev(); snl.RouteSyncOwnedCIDRDev != nil && dev != "" && dev != "lo" {
+			if err := snl.RouteSyncOwnedCIDRDev(nil, dev); err != nil {
 				logger().Warn("T5b/disable: route sync pod_cidr cleanup failed", "error", err)
 			}
 		}
@@ -406,6 +424,38 @@ func (c *cyc) ensureIptablesMangle(chain string, matchAndTarget ...string) {
 func (c *cyc) ensureTCPMSSClamp(chain, iface string) {
 	c.ensureIptablesMangle(chain, "-o", iface, "-p", "tcp",
 		"--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu")
+}
+
+func (c *cyc) deleteIptablesMangle(chain string, matchAndTarget ...string) {
+	checkArgs := append([]string{"-w", "5", "-t", "mangle", "-C", chain}, matchAndTarget...)
+	if _, err := c.r.run(c.ctx, "iptables", checkArgs...); err != nil {
+		return // absent (or uncheckable) — nothing to remove
+	}
+	delArgs := append([]string{"-w", "5", "-t", "mangle", "-D", chain}, matchAndTarget...)
+	if _, derr := c.r.run(c.ctx, "iptables", delArgs...); derr != nil {
+		logger().Warn("T5b/disable: iptables mangle delete failed",
+			"chain", chain, "error", derr)
+	}
+}
+
+func (c *cyc) deleteTCPMSSClamp(chain, iface string) {
+	if iface == "" || iface == "lo" {
+		return
+	}
+	c.deleteIptablesMangle(chain, "-o", iface, "-p", "tcp",
+		"--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu")
+}
+
+func (c *cyc) sweepDisabledNebulaTCPMSS(dev string) {
+	ifaces := []string{"cilium_wg0", "liqo+"}
+	if dev != "" && dev != "lo" {
+		ifaces = append([]string{dev}, ifaces...)
+	}
+	for _, chain := range []string{"POSTROUTING", "FORWARD"} {
+		for _, iface := range ifaces {
+			c.deleteTCPMSSClamp(chain, iface)
+		}
+	}
 }
 
 const nebnatNFTPath = "/etc/nebula-nebnat.nft"

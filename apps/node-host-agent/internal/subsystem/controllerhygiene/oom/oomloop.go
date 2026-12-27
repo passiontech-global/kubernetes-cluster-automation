@@ -98,7 +98,7 @@ func (c *LoopCheck) Run(_ context.Context) {
 			d = maxOOMKillBurst
 		}
 		f, ferr := os.OpenFile(killsPath,
-			os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+			os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 		if ferr == nil {
 			line := strconv.FormatInt(now, 10) + "\n"
 			for i := int64(0); i < d; i++ {
@@ -311,7 +311,7 @@ func (c *LoopCheck) setAdj(comm string, adj int) error {
 		return nil
 	}
 	if err := os.WriteFile(c.d.Proc.File(pid, "oom_score_adj"),
-		[]byte(strconv.Itoa(adj)), 0o644); err != nil {
+		[]byte(strconv.Itoa(adj)), 0o600); err != nil {
 		// A swallowed write failure leaves the shield half-applied
 		// and invisible — surface it once per call (per cycle).
 		c.d.State.AppendLogWarn(fmt.Sprintf(

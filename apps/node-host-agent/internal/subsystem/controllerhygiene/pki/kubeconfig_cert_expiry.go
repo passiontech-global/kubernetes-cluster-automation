@@ -169,6 +169,10 @@ func kubeconfigClientCertsFromBytes(hostRoot, path string, data []byte) ([]*x509
 			pemBytes = a.ClientCertificateData
 		case a.ClientCertificate != "":
 			extPath := cdeps.ResolveRelHost(hostRoot, path, a.ClientCertificate)
+			if extPath == "" {
+				cacheable = false
+				continue
+			}
 			b, k, rerr := procfs.ReadPinned(extPath)
 			if rerr != nil {
 				if os.IsNotExist(rerr) {

@@ -626,7 +626,8 @@ func (n *NetHealth) filterActiveRelays(relays []string) []string {
 }
 
 func readNebulaOverlay(hostRoot, netName, confOverlay string) string {
-	if netName != "" {
+	if netName != "" && netName != "." && netName != ".." &&
+		!strings.ContainsAny(netName, "/\\\x00") {
 		raw, err := os.ReadFile(filepath.Join(hostRoot, "etc/nebula", netName, "overlay"))
 		if err == nil {
 			if v := strings.TrimSpace(string(raw)); v != "" {

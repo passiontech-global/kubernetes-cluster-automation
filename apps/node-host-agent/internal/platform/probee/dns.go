@@ -7,6 +7,7 @@ package probee
 import (
 	"context"
 	"io"
+	"math"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -73,6 +74,9 @@ func probeDeadline(ctx context.Context, timeout time.Duration) time.Time {
 // Mirrors workerhygiene.probeDNSUDP (cilium.go).
 func DNSQuery(ctx context.Context, addr, name string, timeout time.Duration) bool {
 	q := buildDNSAQuery(name, nextDNSQueryID())
+	if len(q) > math.MaxUint16 {
+		return false
+	}
 	deadline := probeDeadline(ctx, timeout)
 	d := net.Dialer{Deadline: deadline}
 	conn, err := d.DialContext(ctx, "udp", addr)
@@ -104,6 +108,9 @@ func DNSQuery(ctx context.Context, addr, name string, timeout time.Duration) boo
 // earlier of ctx's deadline and now+timeout.
 func DNSQueryTCP(ctx context.Context, addr, name string, timeout time.Duration) bool {
 	q := buildDNSAQuery(name, nextDNSQueryID())
+	if len(q) > math.MaxUint16 {
+		return false
+	}
 	deadline := probeDeadline(ctx, timeout)
 	// TCP framing: 2-byte big-endian length prefix on both directions.
 	frame := make([]byte, 2+len(q))

@@ -498,7 +498,7 @@ func (h *Hygiene) Cycle(ctx context.Context) {
 		h.Cycles.WithLabelValues("all", "gated").Inc()
 		return
 	}
-	_ = os.MkdirAll(h.Cfg.WatchdogStateDir, 0o755)
+	_ = os.MkdirAll(h.Cfg.WatchdogStateDir, 0o750)
 	// BUG-H9: hostconfig rewrites /etc/node-watchdog.conf mid-run —
 	// refresh the conf-derived knobs before the checks consume them.
 	h.RefreshWatchdogConf()

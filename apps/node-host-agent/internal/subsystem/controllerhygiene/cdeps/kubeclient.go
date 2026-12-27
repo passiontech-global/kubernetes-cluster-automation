@@ -137,7 +137,11 @@ func (d *Deps) loadCreds() (cert, key, ca []byte, err error) {
 				// cannot read them is not "no creds" — warn so the
 				// blind-cycle no_creds result stays attributable.
 				ref := ResolveRelHost(d.Cfg.HostRoot, d.Cfg.AdminKubeconfig, a.ClientCertificate)
-				if b, rerr := os.ReadFile(ref); rerr != nil {
+				if ref == "" {
+					d.State.AppendLogWarn(fmt.Sprintf(
+						"controllerhygiene: kubeconfig client-cert %q rejected by hostRoot confinement",
+						a.ClientCertificate))
+				} else if b, rerr := os.ReadFile(ref); rerr != nil {
 					d.State.AppendLogWarn(fmt.Sprintf(
 						"controllerhygiene: kubeconfig client-cert %s unreadable: %v",
 						ref, rerr))
@@ -149,7 +153,11 @@ func (d *Deps) loadCreds() (cert, key, ca []byte, err error) {
 				kPEM = a.ClientKeyData
 			} else if a.ClientKey != "" {
 				ref := ResolveRelHost(d.Cfg.HostRoot, d.Cfg.AdminKubeconfig, a.ClientKey)
-				if b, rerr := os.ReadFile(ref); rerr != nil {
+				if ref == "" {
+					d.State.AppendLogWarn(fmt.Sprintf(
+						"controllerhygiene: kubeconfig client-key %q rejected by hostRoot confinement",
+						a.ClientKey))
+				} else if b, rerr := os.ReadFile(ref); rerr != nil {
 					d.State.AppendLogWarn(fmt.Sprintf(
 						"controllerhygiene: kubeconfig client-key %s unreadable: %v",
 						ref, rerr))
@@ -171,8 +179,10 @@ func (d *Deps) loadCreds() (cert, key, ca []byte, err error) {
 			}
 			if cl.CertificateAuthority != "" {
 				ref := ResolveRelHost(d.Cfg.HostRoot, d.Cfg.AdminKubeconfig, cl.CertificateAuthority)
-				if b, rerr := os.ReadFile(ref); rerr == nil {
-					return b
+				if ref != "" {
+					if b, rerr := os.ReadFile(ref); rerr == nil {
+						return b
+					}
 				}
 			}
 			return nil
@@ -250,15 +260,37 @@ func ResolveRel(kubeconfig, ref string) string {
 // rotating host kubeconfig refs such as /var/lib/k0s/pki/kubelet-client-current.pem
 // resolve to /host/var/lib/k0s/pki/kubelet-client-current.pem.
 func ResolveRelHost(hostRoot, kubeconfig, ref string) string {
-	if filepath.IsAbs(ref) {
-		if hostRoot != "" && hostRoot != "/" {
-			if joined, err := procfs.JoinConfinedHostPath(hostRoot, ref); err == nil {
-				return joined
-			}
-		}
-		return ref
+	if ref == "" || strings.ContainsRune(ref, 0) {
+		return ""
 	}
-	return filepath.Join(filepath.Dir(kubeconfig), ref)
+	hr := filepath.Clean(hostRoot)
+	confinedMode := hostRoot != "" && hr != "/"
+	if filepath.IsAbs(ref) {
+		if confinedMode {
+			joined, err := procfs.JoinConfinedHostPath(hr, ref)
+			if err != nil {
+				return ""
+			}
+			return joined
+		}
+		return filepath.Clean(ref)
+	}
+	joined := filepath.Join(filepath.Dir(kubeconfig), ref)
+	if confinedMode {
+		kcClean := filepath.Clean(kubeconfig)
+		if kcClean == hr || strings.HasPrefix(kcClean, hr+string(filepath.Separator)) {
+			rel, rerr := filepath.Rel(hr, joined)
+			if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return ""
+			}
+			confined, err := procfs.ConfinedHostPath(hr, joined)
+			if err != nil {
+				return ""
+			}
+			return confined
+		}
+	}
+	return joined
 }
 
 // ListRV returns the LIST-level resourceVersion of one apiserver

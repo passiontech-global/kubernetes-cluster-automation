@@ -495,10 +495,16 @@ func neighBumpTriplet(cur [3]uint64, ceil [3]int) [3]uint64 {
 		}
 		return doubled
 	}
+	toLimit := func(c int) uint64 {
+		if c <= 0 {
+			return 0
+		}
+		return uint64(c)
+	}
 	var next [3]uint64
-	next[2] = clamp(cur[2], uint64(ceil[2]))
-	next[1] = clamp(cur[1], min(uint64(ceil[1]), next[2]))
-	next[0] = clamp(cur[0], min(uint64(ceil[0]), next[1]))
+	next[2] = clamp(cur[2], toLimit(ceil[2]))
+	next[1] = clamp(cur[1], min(toLimit(ceil[1]), next[2]))
+	next[0] = clamp(cur[0], min(toLimit(ceil[0]), next[1]))
 	return next
 }
 

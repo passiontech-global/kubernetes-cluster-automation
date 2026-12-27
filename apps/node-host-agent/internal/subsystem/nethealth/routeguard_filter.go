@@ -88,9 +88,9 @@ func (n *NetHealth) nebulaRouteFilter() *routeEventFilter {
 		f.tables[routeGuardTablePub] = true
 		return f
 	}
-	pub := uint32(wd.OverlayEgressTable)
-	if pub == 0 {
-		pub = routeGuardTablePub
+	pub := uint32(routeGuardTablePub)
+	if wd.OverlayEgressTable > 0 {
+		pub = uint32(wd.OverlayEgressTable)
 	}
 	f.tables[pub] = true
 	f.nebIf = nebulaIfindex(n.cfg.sysClassNet, wd.NebulaDev)
@@ -109,15 +109,15 @@ func (n *NetHealth) nebulaRouteFilter() *routeEventFilter {
 // nebula not yet up) yields 0 — never a real ifindex, so the OIF
 // match stays inert instead of failing open into the CNI flood.
 func nebulaIfindex(dir, dev string) uint32 {
-	if dev == "" {
+	if dev == "" || dev == "." || dev == ".." || strings.ContainsAny(dev, "/\\\x00") {
 		return 0
 	}
 	b, err := os.ReadFile(filepath.Join(dir, dev, "ifindex"))
 	if err != nil {
 		return 0
 	}
-	v, err := strconv.Atoi(strings.TrimSpace(string(b)))
-	if err != nil || v <= 0 {
+	v, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 32)
+	if err != nil || v == 0 {
 		return 0
 	}
 	return uint32(v)

@@ -372,7 +372,7 @@ func (c *CalicoCheck) recordBreakerEpoch(now time.Time) {
 	}
 	path := filepath.Join(c.d.State.Dir, calicoRestartBreakerFile)
 	tmp := filepath.Join(c.d.State.Dir, "."+calicoRestartBreakerFile+".tmp")
-	if err := os.WriteFile(tmp, []byte(b.String()), 0o644); err == nil {
+	if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err == nil {
 		_ = os.Rename(tmp, path)
 	}
 }

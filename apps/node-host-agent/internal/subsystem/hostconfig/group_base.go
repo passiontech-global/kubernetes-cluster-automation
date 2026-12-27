@@ -128,7 +128,7 @@ func convergeLiveOOMScoreAdjProcs(procRoot, unit string, mainPID, target int) []
 		if err != nil || cur == target {
 			return
 		}
-		if err := os.WriteFile(adjPath, []byte(strconv.Itoa(target)+"\n"), 0o644); err != nil {
+		if err := os.WriteFile(adjPath, []byte(strconv.Itoa(target)+"\n"), 0o600); err != nil {
 			logger().Warn("base: failed writing live oom_score_adj",
 				"unit", unit, "pid", pid, "comm", comm, "error", err)
 			return

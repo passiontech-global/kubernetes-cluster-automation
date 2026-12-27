@@ -123,7 +123,7 @@ func (r *Runner) writeKmsgCursor(cur *kmsgCursor) {
 
 func writeFileAtomicNoSync(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".kmsg-cursor-*")
@@ -136,7 +136,7 @@ func writeFileAtomicNoSync(path string, data []byte) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := tmp.Chmod(0o644); err != nil {
+	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
 		return err

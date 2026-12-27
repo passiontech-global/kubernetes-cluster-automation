@@ -202,6 +202,7 @@ func defaultPGDump(ctx context.Context, host, port, password, dumpPath string) e
 		_ = os.Remove(dumpPath)
 		return fmt.Errorf("pg_dump %s:%s produced empty dump", host, port)
 	}
+	_ = os.Chmod(dumpPath, 0o600)
 	return nil
 }
 

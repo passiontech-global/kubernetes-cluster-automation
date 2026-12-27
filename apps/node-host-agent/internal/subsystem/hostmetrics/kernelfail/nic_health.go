@@ -249,10 +249,12 @@ func (r *Runner) nicSignature(now time.Time) string {
 	// carrier_changes over the trailing 5m.
 	if base, ok := counterAtOrBefore(nic.samples,
 		now.Add(-nicCarrierWindow), func(s nicSample) uint64 { return s.carrier }); ok {
-		if delta := int64(cur.carrier) - int64(base); delta >= 0 &&
-			uint64(delta) >= uint64(r.deps.NICCarrierFlapThreshold) {
-			return "carrier_changes delta " + strconv.FormatInt(delta, 10) +
-				" per 5m on " + nic.iface
+		if cur.carrier >= base && r.deps.NICCarrierFlapThreshold >= 0 {
+			delta := cur.carrier - base
+			if delta >= uint64(r.deps.NICCarrierFlapThreshold) {
+				return "carrier_changes delta " + strconv.FormatUint(delta, 10) +
+					" per 5m on " + nic.iface
+			}
 		}
 	}
 	// rx_crc+rx_frame: the delta must reach the threshold in EACH of
@@ -264,12 +266,12 @@ func (r *Runner) nicSignature(now time.Time) string {
 		func(s nicSample) uint64 { return s.crcFrame })
 	old, okO := counterAtOrBefore(nic.samples, oldT,
 		func(s nicSample) uint64 { return s.crcFrame })
-	if okM && okO {
-		d1 := int64(mid) - int64(old)
-		d2 := int64(cur.crcFrame) - int64(mid)
-		thr := int64(r.deps.NICCRErrorThreshold)
-		if d1 >= 0 && d2 >= 0 && d1 >= thr && d2 >= thr {
-			return "rx_crc+rx_frame errors " + strconv.FormatInt(d1+d2, 10) +
+	if okM && okO && mid >= old && cur.crcFrame >= mid && r.deps.NICCRErrorThreshold >= 0 {
+		d1 := mid - old
+		d2 := cur.crcFrame - mid
+		thr := uint64(r.deps.NICCRErrorThreshold)
+		if d1 >= thr && d2 >= thr {
+			return "rx_crc+rx_frame errors " + strconv.FormatUint(d1+d2, 10) +
 				" over 10m on " + nic.iface
 		}
 	}
@@ -288,9 +290,12 @@ func (r *Runner) nicSignature(now time.Time) string {
 		if base, ok := counterAtOrBeforeMatch(nic.samples, now.Add(-nicCarrierWindow),
 			func(s nicSample) bool { return s.hasRingDrops && s.ringSource == cur.ringSource },
 			func(s nicSample) uint64 { return s.ringDrops }); ok {
-			if delta := int64(cur.ringDrops) - int64(base); delta >= nicRingDropThreshold {
-				return "rx_ring_drops delta " + strconv.FormatInt(delta, 10) +
-					" per 5m on " + nic.iface
+			if cur.ringDrops >= base {
+				delta := cur.ringDrops - base
+				if delta >= nicRingDropThreshold {
+					return "rx_ring_drops delta " + strconv.FormatUint(delta, 10) +
+						" per 5m on " + nic.iface
+				}
 			}
 		}
 	}

@@ -84,19 +84,22 @@ func (c *cyc) groupNebula() {
 
 	if !enabled || !t.Found {
 		// disable path — ansible: stop+disable then sweep the
-		// nebula-owned ip rules and flush BOTH policy tables. The
-		// systemctl cleanup interpolates nothing, so it runs even
-		// when a vars value would fail the charset gate below.
+		// nebula-owned ip rules, TCPMSS mangle clamps, and flush
+		// BOTH policy tables. The systemctl cleanup interpolates
+		// nothing, so it runs even when a vars value would fail
+		// the charset gate below.
 		_ = r.sysd().DisableNow(ctx, "nebula-route-guard.service")
 		_ = r.sysd().DisableNow(ctx, unit)
-		pub, mark := c.tablePub(), c.tableMark()
+		pub, mark, dev := c.tablePub(), c.tableMark(), c.nebDev()
 		// Vars are validated before sweeping rules/tables/nft.
-		if !(c.shToken("interdc_nebula_table_pub", pub) &&
+		if !(c.shToken("interdc_nebula_dev", dev) &&
+			c.shToken("interdc_nebula_table_pub", pub) &&
 			c.shToken("interdc_nebula_table_marker", mark) &&
 			c.shMarkerBase("interdc_marker_base", c.markerBase())) {
 			return
 		}
 		c.sweepDisabledNebulaNetlink(pub, mark, c.markerBase())
+		c.sweepDisabledNebulaTCPMSS(dev)
 		_, _ = r.run(ctx, "nft", "delete", "table", "ip", "nebnat")
 		return
 	}
@@ -126,6 +129,9 @@ func (c *cyc) groupNebula() {
 
 	// certs from CM mounts (NebulaCertsDir, fallback VarsDir).
 	certFile := func(name string) (string, bool) {
+		if name == "" || strings.ContainsAny(name, "/\\") || strings.Contains(name, "..") || strings.ContainsRune(name, 0) {
+			return "", false
+		}
 		for _, d := range []string{r.cfg.NebulaCertsDir, r.cfg.VarsDir} {
 			p := filepath.Join(d, name)
 			if _, err := os.Stat(p); err != nil {

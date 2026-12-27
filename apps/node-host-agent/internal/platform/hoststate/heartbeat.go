@@ -34,7 +34,7 @@ func (s *Store) StampLastRun() {
 // `last-run` rewritten every call — nodereporter's watchdogStale()
 // reads exactly this pair.
 func (s *Store) Heartbeat() {
-	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
+	if err := os.MkdirAll(s.Dir, 0o750); err != nil {
 		s.log().Warn("watchdog heartbeat failed",
 			"dir", s.Dir, "error", err)
 		return
@@ -62,7 +62,7 @@ func (s *Store) Heartbeat() {
 // gate); writes go through the atomic tmp+rename so a reader never
 // observes a truncated epoch.
 func (s *Store) InitHeartbeatFiles() error {
-	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
+	if err := os.MkdirAll(s.Dir, 0o750); err != nil {
 		return fmt.Errorf("mkdir %s: %w", s.Dir, err)
 	}
 	now := s.Now().Unix()

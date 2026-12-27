@@ -95,7 +95,7 @@ func (w SysctlWriter) Write(ctx context.Context, targetPath, value string) error
 		if mapped {
 			err = WriteSysctlDirect(targetPath, value)
 		} else {
-			err = os.WriteFile(targetPath, []byte(value), 0o644)
+			err = os.WriteFile(targetPath, []byte(value), 0o600)
 		}
 		if err == nil || !mapped || !isSysctlFallbackErr(err) {
 			return err

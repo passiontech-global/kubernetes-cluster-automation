@@ -173,9 +173,10 @@ func defaultNetnsOps() netnsOps {
 // dedicated goroutine locked to its OS thread for the setns window;
 // the original ns fd is restored before the thread unlocks. When
 // the restore fails or fn panics the thread is QUARANTINED: the
-// goroutine parks forever without UnlockOSThread, so a possibly
-// foreign-netns M never re-enters the scheduler pool — leaking one
-// thread is cheaper than polluting every goroutine that lands on it.
+// goroutine returns without calling UnlockOSThread, so the Go
+// runtime terminates that locked OS thread cleanly instead of
+// returning a possibly foreign-netns M to the scheduler pool or
+// leaking the goroutine.
 func InNetNS(pid int, fn func() error) error {
 	return inNetNSWith(pid, defaultNetnsOps(), fn)
 }

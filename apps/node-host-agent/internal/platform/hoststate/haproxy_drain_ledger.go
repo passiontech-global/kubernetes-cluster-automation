@@ -596,7 +596,7 @@ func (l *HAProxyDrainLedger) persistOwnersLocked(next map[string]map[string]map[
 	if l.file == "" {
 		return nil, nil
 	}
-	if err := os.MkdirAll(l.dir, 0o755); err != nil {
+	if err := os.MkdirAll(l.dir, 0o750); err != nil {
 		return nil, err
 	}
 	payload := haproxyDrainDisk{
@@ -622,10 +622,10 @@ func (l *HAProxyDrainLedger) withFileLock(exclusive bool, fn func() error) error
 		return fn()
 	}
 	if exclusive {
-		if err := os.MkdirAll(l.dir, 0o755); err != nil {
+		if err := os.MkdirAll(l.dir, 0o750); err != nil {
 			return err
 		}
-		f, err := os.OpenFile(l.lock, os.O_CREATE|os.O_RDWR, 0o644)
+		f, err := os.OpenFile(l.lock, os.O_CREATE|os.O_RDWR, 0o600)
 		if err != nil {
 			return err
 		}
