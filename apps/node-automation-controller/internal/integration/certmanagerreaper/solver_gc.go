@@ -63,6 +63,12 @@ type nsChallengeState struct {
 	hasActive bool
 }
 
+type challengeGetResult struct {
+	obj      *unstructured.Unstructured
+	err      error
+	reported bool
+}
+
 func (r *certManagerReaper) sweepOrphanACMESolvers(ctx context.Context, now time.Time) {
 	if r.cs == nil || r.dyn == nil {
 		return
@@ -140,8 +146,12 @@ func (r *certManagerReaper) sweepOrphanACMESolvers(ctx context.Context, now time
 		if !ok {
 			st = r.loadNSChallenges(ctx, c.ns, now)
 			if st.err != nil {
-				metrics.IncError(r.queue)
-				log.Error(st.err, "list ACME challenges failed — skipping namespace", "namespace", c.ns)
+				if apierrors.IsForbidden(st.err) {
+					log.V(1).Info("SKIP ACME solver namespace: Challenge list forbidden (403)", "namespace", c.ns)
+				} else if ctx.Err() == nil && !errors.Is(st.err, context.Canceled) {
+					metrics.IncError(r.queue)
+					log.Error(st.err, "list ACME challenges failed — skipping namespace", "namespace", c.ns)
+				}
 			}
 			states[c.ns] = st
 		}
@@ -173,10 +183,11 @@ func (r *certManagerReaper) sweepOrphanACMESolvers(ctx context.Context, now time
 		func() { metrics.IncError(r.queue) })
 
 	confirmChallenges := map[string]nsChallengeState{}
+	challengeGets := map[string]*challengeGetResult{}
 	deleted, failed, capped := reap.Sweep(ctx, log, orphans, reap.Options[solverCandidate]{
 		Cap: acmeSolverGCCap,
 		Confirm: func(ctx context.Context, t solverCandidate) (bool, error) {
-			return r.confirmSolverOrphanMemo(ctx, t, now, confirmChallenges)
+			return r.confirmSolverOrphanMemo(ctx, t, now, confirmChallenges, challengeGets)
 		},
 		LogTarget: func(log logr.Logger, t solverCandidate) {
 			log.Info("DELETE: orphan ACME http01 solver",
@@ -190,6 +201,9 @@ func (r *certManagerReaper) sweepOrphanACMESolvers(ctx context.Context, now time
 			return nil
 		},
 		OnError: func(log logr.Logger, t solverCandidate, err error) {
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				return
+			}
 			var ce confirmErr
 			if errors.As(err, &ce) {
 				confirmErrHandler(log, t.kind+" "+t.ns+"/"+t.name, ce.err)
@@ -209,6 +223,9 @@ func (r *certManagerReaper) sweepOrphanACMESolvers(ctx context.Context, now time
 func (r *certManagerReaper) recordSolverListErr(log logr.Logger, kind string, err error) {
 	if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
 		log.Info("SKIP ACME solver list: RBAC forbidden or API absent", "kind", kind, "err", err.Error())
+		return
+	}
+	if errors.Is(err, context.Canceled) {
 		return
 	}
 	metrics.IncError(r.queue)
@@ -237,15 +254,49 @@ func (r *certManagerReaper) loadNSChallenges(ctx context.Context, ns string, now
 	return nsChallengeState{byName: byName, hasActive: hasActive}
 }
 
-func (r *certManagerReaper) confirmSolverOrphanMemo(ctx context.Context, c solverCandidate, now time.Time, memo map[string]nsChallengeState) (bool, error) {
+func (r *certManagerReaper) confirmSolverOrphanMemo(
+	ctx context.Context,
+	c solverCandidate,
+	now time.Time,
+	memo map[string]nsChallengeState,
+	getMemo map[string]*challengeGetResult,
+) (bool, error) {
+	log := logf.FromContext(ctx)
+	getChallenge := func(ns, name string) (*unstructured.Unstructured, error, bool) {
+		k := ns + "/" + name
+		if getMemo != nil {
+			if res, ok := getMemo[k]; ok {
+				alreadyReported := res.reported
+				if res.err != nil {
+					res.reported = true
+				}
+				return res.obj, res.err, alreadyReported
+			}
+		}
+		ch, err := r.dyn.Resource(challengeGVR).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
+		if getMemo != nil {
+			getMemo[k] = &challengeGetResult{obj: ch, err: err, reported: err != nil}
+		}
+		return ch, err, false
+	}
+
 	for _, ref := range c.owners {
 		if ref.Kind != "Challenge" {
 			continue
 		}
-		ch, err := r.dyn.Resource(challengeGVR).Namespace(c.ns).Get(ctx, ref.Name, metav1.GetOptions{})
+		ch, err, reported := getChallenge(c.ns, ref.Name)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				return true, nil
+			}
+			if apierrors.IsForbidden(err) {
+				if !reported {
+					log.V(1).Info("SKIP ACME solver confirm: Challenge get forbidden (403)", "challenge", c.ns+"/"+ref.Name)
+				}
+				return false, nil
+			}
+			if reported {
+				return false, nil
 			}
 			return false, confirmErr{err: err}
 		}
@@ -255,10 +306,19 @@ func (r *certManagerReaper) confirmSolverOrphanMemo(ctx context.Context, c solve
 		return challengeFinishedPast(ch, now, acmeSolverChallengeFinishedAge), nil
 	}
 	if name := solverLinkedChallengeName(c); name != "" {
-		ch, err := r.dyn.Resource(challengeGVR).Namespace(c.ns).Get(ctx, name, metav1.GetOptions{})
+		ch, err, reported := getChallenge(c.ns, name)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				return true, nil
+			}
+			if apierrors.IsForbidden(err) {
+				if !reported {
+					log.V(1).Info("SKIP ACME solver confirm: Challenge get forbidden (403)", "challenge", c.ns+"/"+name)
+				}
+				return false, nil
+			}
+			if reported {
+				return false, nil
 			}
 			return false, confirmErr{err: err}
 		}
@@ -275,6 +335,10 @@ func (r *certManagerReaper) confirmSolverOrphanMemo(ctx context.Context, c solve
 		st = r.loadNSChallenges(ctx, c.ns, now)
 	}
 	if st.err != nil {
+		if apierrors.IsForbidden(st.err) {
+			log.V(1).Info("SKIP ACME solver confirm: Challenge list forbidden (403)", "namespace", c.ns)
+			return false, nil
+		}
 		return false, confirmErr{err: st.err}
 	}
 	return !st.hasActive, nil

@@ -76,6 +76,8 @@ type coreDNSForwardSaturationCheck struct {
 	boostReplicas int32
 	// marshalFn overrides json.Marshal in unit tests (nil = json.Marshal).
 	marshalFn func(any) ([]byte, error)
+	// coreDNSLogFn overrides kube.ReadPodLogText in unit tests for FATAL plugin/loop detection.
+	coreDNSLogFn func(ctx context.Context, pod *corev1.Pod) (string, error)
 }
 
 // NewCoreDNSForwardSaturationCheck builds the check backed by probefw.NewManagedCheck.

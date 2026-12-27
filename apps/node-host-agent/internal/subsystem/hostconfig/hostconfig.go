@@ -164,6 +164,12 @@ type Config struct {
 	// active worker NICs with running pods).
 	NICRingTuneEnabled bool
 	NICRingRxMin       int
+	// LogindInhibitEnabled opts in to converging
+	// /etc/systemd/logind.conf.d/50-node-host-agent-inhibit.conf so
+	// InhibitDelayMaxSec >= kubelet shutdownGracePeriod + 30s (default false;
+	// never auto-restarts systemd-logind during active sessions).
+	LogindInhibitEnabled  bool
+	LogindInhibitDelaySec int
 	// Coord checks cluster maintenance windows before retry heals (e.g.
 	// Nebula SIGHUP reload retry). Nil in standalone mode / unit tests.
 	Coord *nodecoord.Coord

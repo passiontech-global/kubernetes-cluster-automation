@@ -139,9 +139,13 @@ func (p *operatorWorkqueueCheck) scanFluxProgressingStuck(
 			continue
 		}
 		if err != nil {
-			log.Error(err, "flux progressing check list failed", "kind", spec.kind)
+			if apierrors.IsForbidden(err) {
+				log.V(1).Info("flux progressing check list skipped (403)", "kind", spec.kind, "error", err)
+			} else {
+				log.Error(err, "flux progressing check list failed", "kind", spec.kind)
+				rep.InfraErr(fmt.Errorf("list %s for fluxStuckProgressing: %w", spec.kind, err))
+			}
 			p.carryFluxProgForKind(fluxProgRep, spec.kind)
-			rep.InfraErr(fmt.Errorf("list %s for fluxStuckProgressing: %w", spec.kind, err))
 			for k := range p.fluxProgState {
 				if strings.HasPrefix(k, spec.kind+"/") {
 					liveKeys[k] = true
@@ -398,7 +402,10 @@ func (p *operatorWorkqueueCheck) hasRecentPendingHelmSecret(
 	items, err := p.listHelmReleaseSecretsMemo(ctx, storageNS, secretMemo)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
-			return false, nil
+			// Gate 5 fail-CLOSED on 403 Forbidden: when RBAC forbids listing
+			// Helm release secrets we cannot verify whether a release upgrade
+			// is active, so block helm-controller leader-pod deletion cleanly.
+			return true, nil
 		}
 		return false, err
 	}
@@ -536,9 +543,14 @@ func (p *operatorWorkqueueCheck) tryHealFluxController(
 			return perr
 		},
 		operatorHealAnno, nil, "", now); serr != nil {
-		p.IncError(fluxCtx)
-		log.Error(serr, "persist fluxStuckProgressing heal stamp failed",
-			"lease", lease.Namespace+"/"+lease.Name)
+		if apierrors.IsForbidden(serr) || errors.Is(serr, probefw.ErrHealSuppressed) {
+			log.V(1).Info("persist fluxStuckProgressing heal stamp skipped",
+				"lease", lease.Namespace+"/"+lease.Name, "error", serr)
+		} else {
+			p.IncError(fluxCtx)
+			log.Error(serr, "persist fluxStuckProgressing heal stamp failed",
+				"lease", lease.Namespace+"/"+lease.Name)
+		}
 	}
 	p.InvalidateLeases(ctx)
 }

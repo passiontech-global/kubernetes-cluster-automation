@@ -11,7 +11,7 @@ inputs:
     required: false
     default: ""
   check-go-work:
-    description: "Verify go.work and go.work.sum are in sync after toolchain setup"
+    description: "Verify go.work, go.work.sum, and workspace module go.mod/go.sum files are in sync after toolchain setup"
     required: false
     default: "false"
 runs:
@@ -47,7 +47,7 @@ runs:
       shell: bash
       env:
         SCOPE: ${{ inputs.moon-cache-scope }}
-        CONFIG_HASH: ${{ hashFiles('mise.toml', 'arch-layers.yml', '.golangci.yml', '.moon/workspace.yml', '.moon/tasks/*.yml', '**/moon.yml', '**/go.mod', '**/go.sum', 'apps/*/Dockerfile', '.dockerignore', 'apps/*/docs/env.md', 'apps/*/ENV.md', 'apps/node-host-agent/internal/subsystem/hostconfig/templates/**', '**/testdata/**', '.github/workflows/**', '.github/actions/**') }}
+        CONFIG_HASH: ${{ hashFiles('mise.toml', 'arch-layers.yml', '.golangci.yml', '.moon/workspace.yml', '.moon/tasks/*.yml', '**/moon.yml', '**/go.mod', '**/go.sum', 'apps/*/Dockerfile', 'apps/*/.ko.yaml', '.dockerignore', 'scripts/docker-buildx-push.sh', 'scripts/gen-golangci.sh', 'apps/*/docs/env.md', 'apps/*/ENV.md', 'apps/node-host-agent/internal/subsystem/hostconfig/templates/**', '**/testdata/**', '.github/workflows/**', '.github/actions/**') }}
         RUNNER_OS: ${{ runner.os }}
         RUN_ID: ${{ github.run_id }}
         RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -84,10 +84,67 @@ runs:
       # sync must run with GOWORK unset (the job-level GOWORK=off
       # would disable workspace mode and make it a no-op).
       run: |
-        env -u GOWORK go work sync
-        untracked=$(git ls-files --others --exclude-standard -- go.work go.work.sum)
-        if ! git diff --exit-code -- go.work go.work.sum || [ -n "$untracked" ]; then
-          git status --short -- go.work go.work.sum
-          [ -n "$untracked" ] && printf '%s\n' "$untracked"
-          exit 1
-        fi
+        set -euo pipefail
+        snap=$(mktemp -d)
+        list_go_work_files() (
+          shopt -s nullglob
+          local -a matches=(apps/*/go.mod apps/*/go.sum libs/*/go.mod libs/*/go.sum)
+          {
+            printf '%s\n' go.work go.work.sum
+            if [ "${#matches[@]}" -gt 0 ]; then
+              printf '%s\n' "${matches[@]}"
+            fi
+          } | sort -u
+        )
+        cleanup() {
+          local f
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            if [ -e "$snap/existed/$f" ]; then
+              mkdir -p "$(dirname "$f")"
+              cp -p "$snap/tree/$f" "$f"
+            else
+              rm -f "$f"
+            fi
+          done < <(
+            {
+              if [ -e "$snap/manifest" ]; then
+                cat "$snap/manifest"
+              fi
+              list_go_work_files
+            } | sort -u
+          )
+          rm -rf "$snap"
+        }
+        trap cleanup EXIT
+        mkdir -p "$snap/tree" "$snap/existed"
+        list_go_work_files >"$snap/manifest"
+        while IFS= read -r f; do
+          [ -n "$f" ] || continue
+          if [ -e "$f" ]; then
+            mkdir -p "$snap/tree/$(dirname "$f")" "$snap/existed/$(dirname "$f")"
+            cp -p "$f" "$snap/tree/$f"
+            touch "$snap/existed/$f"
+          fi
+        done <"$snap/manifest"
+        status=0
+        env -u GOWORK go work sync || status=$?
+        while IFS= read -r f; do
+          [ -n "$f" ] || continue
+          if [ -e "$snap/existed/$f" ] && [ ! -e "$f" ]; then
+            echo "::error::$f would be deleted by 'go work sync'"
+            status=1
+          elif [ ! -e "$snap/existed/$f" ] && [ -e "$f" ]; then
+            echo "::error::$f would be created by 'go work sync'"
+            status=1
+          elif [ -e "$snap/existed/$f" ] && ! cmp -s "$snap/tree/$f" "$f"; then
+            diff -u "$snap/tree/$f" "$f" || true
+            status=1
+          fi
+        done < <(
+          {
+            cat "$snap/manifest"
+            list_go_work_files
+          } | sort -u
+        )
+        exit "$status"

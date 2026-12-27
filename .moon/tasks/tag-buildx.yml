@@ -1,0 +1,27 @@
+$schema: 'https://moonrepo.dev/schemas/tasks.json'
+
+# Shared image build/push tasks for apps whose container image builds via
+# docker buildx (Dockerfile) instead of ko.
+inheritedBy:
+  tag: 'buildx'
+
+tasks:
+  image-push:
+    # Builds and pushes directly via docker buildx --push (avoiding --load
+    # into the local daemon followed by a separate docker push). Login is
+    # the caller's job; this task never authenticates itself.
+    script: '../../scripts/docker-buildx-push.sh "$(basename "$PWD")"'
+    toolchains: 'system'
+    env:
+      GOWORK: 'off'
+    options:
+      cache: false
+
+  # Thin composite kept for the release pipeline: release-app.yml runs
+  # `moon run <app>:image`. cache:false ensures a cached composite never
+  # skips executing image-push.
+  image:
+    deps:
+      - 'image-push'
+    options:
+      cache: false

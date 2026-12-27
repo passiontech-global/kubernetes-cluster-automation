@@ -1097,3 +1097,49 @@ func TestKonnectivityVerifySkipsDStateAndWrongComm(t *testing.T) {
 		t.Fatalf("killed D-state konnectivity pid: %v", e.Kills)
 	}
 }
+
+// Round 1 #11: HTTP 200 metrics body lacking the ready_backend_connections
+// series (e.g. renamed metric) must NOT trigger SIGKILL; only an actual scrape
+// error (err != nil) falls back to live-PID kill.
+func TestKonnectivityMissingMetricOnHTTP200DoesNotKill(t *testing.T) {
+	e := fixture(t)
+	runDir := t.TempDir()
+	e.H.Cfg.K0sRunDir = runDir
+	sock := filepath.Join(runDir, "konnectivity-server", "konnectivity-server.sock")
+	if err := os.MkdirAll(filepath.Dir(sock), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.H.Client = &http.Client{Transport: nodesTransport{readyWorkers: 2}}
+	e.MkProc(t, 4242, "konnectivity-se", []string{"/var/lib/k0s/bin/konnectivity-server"}, 600)
+
+	// HTTP 200 without konnectivity_network_proxy_server_ready_backend_connections.
+	e.H.Cfg.KCMMetricsFn = func(_ context.Context, url string) (string, error) {
+		if url == "http://127.0.0.1:8091/metrics" {
+			return "go_goroutines 42\n", nil
+		}
+		return "", errors.New("unexpected scrape " + url)
+	}
+	for range 4 {
+		e.H.Cycle(context.Background())
+	}
+	if len(e.Kills) != 0 {
+		t.Fatalf("HTTP 200 missing metric triggered SIGKILL: %v", e.Kills)
+	}
+	if v := promtest.ToFloat64(e.H.KonnReadyBackends); v != -1 {
+		t.Fatalf("KonnReadyBackends=%v want -1 on missing metric", v)
+	}
+
+	// Actual scrape failure (err != nil) with live PID + UDS DOES kill after 3 cycles.
+	e.H.Cfg.KCMMetricsFn = func(_ context.Context, _ string) (string, error) {
+		return "", errors.New("context deadline exceeded")
+	}
+	for range 3 {
+		e.H.Cycle(context.Background())
+	}
+	if len(e.Kills) != 1 || e.Kills[0].PID != 4242 {
+		t.Fatalf("scrape error did not kill hung konnectivity-server: kills=%v", e.Kills)
+	}
+}

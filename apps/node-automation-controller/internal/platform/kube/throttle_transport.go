@@ -25,6 +25,7 @@ const (
 
 	defaultAPIPressureMin503Count = 3
 	defaultAPIPressureMin503Rate  = 0.10
+	defaultAPIPressureMinP99Count = 20
 	maxAPIPressureSamples         = 4096
 )
 
@@ -143,7 +144,7 @@ func (p *pressureRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 	resp, err := p.next.RoundTrip(req)
 	end := p.tracker.nowTime()
 	dur := max(0, end.Sub(start))
-	watch := isWatchRequest(req)
+	excludeLatency := isWatchRequest(req) || isSlowSubresourceRequest(req)
 
 	if resp != nil {
 		// Kubernetes returns HTTP 429 TooManyRequests for normal
@@ -152,11 +153,23 @@ func (p *pressureRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 		if resp.StatusCode == http.StatusTooManyRequests && isPodEvictionRequest(req) {
 			return resp, err
 		}
-		p.tracker.RecordResponse(resp.StatusCode, dur, watch, end)
-	} else if err != nil && !watch && !errors.Is(err, context.Canceled) {
+		p.tracker.RecordResponse(resp.StatusCode, dur, excludeLatency, end)
+	} else if err != nil && !excludeLatency && !errors.Is(err, context.Canceled) {
 		p.tracker.RecordResponse(0, dur, false, end)
 	}
 	return resp, err
+}
+
+func isSlowSubresourceRequest(req *http.Request) bool {
+	if req == nil || req.URL == nil {
+		return false
+	}
+	path := strings.TrimSuffix(req.URL.Path, "/")
+	// Pod log fetches and kubelet/service proxy requests traverse kubelet/worker
+	// networks (e.g. Nebula) and are not apiserver control-plane latency signals.
+	return (strings.HasSuffix(path, "/log") && strings.Contains(path, "/pods/")) ||
+		strings.Contains(path, "/proxy/") ||
+		strings.HasSuffix(path, "/proxy")
 }
 
 func isPodEvictionRequest(req *http.Request) bool {
@@ -278,7 +291,7 @@ func (t *APIPressureTracker) UnderPressure(now time.Time) (bool, PressureSnapsho
 	case c429 > 0:
 		pressureNow = true
 		reason = "http_429"
-	case p99 > t.cfg.P99Threshold:
+	case len(durs) >= defaultAPIPressureMinP99Count && p99 > t.cfg.P99Threshold:
 		pressureNow = true
 		reason = "latency_p99"
 	case c503 >= t.cfg.Min503Count && rate503 >= t.cfg.Min503Rate:

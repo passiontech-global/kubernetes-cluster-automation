@@ -83,6 +83,7 @@ package helmreleaseunlocker
 import (
 	"context"
 	json "encoding/json/v2"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -222,7 +223,9 @@ func (u *helmReleaseUnlocker) unwedgeDue(ctx context.Context,
 			// actuation error path below; IncError keeps it on
 			// the alert path. The attempt budget is spared — an
 			// API error is not a verdict on the signature.
-			metrics.IncError(u.queue)
+			if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+				metrics.IncError(u.queue)
+			}
 			log.Error(err, "helmrelease stall unwedge analysis failed", "hr", key)
 			continue
 		}
@@ -265,7 +268,7 @@ func (u *helmReleaseUnlocker) unwedgeDue(ctx context.Context,
 			targetObj = dep
 		}
 		if heal.ResolvePolicy(ctx, nil).CheckDryRunAt(ctx, u.cs, targetObj, "unwedge-helmrelease", now) {
-			heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+			heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "unwedge-helm-stall", now)
 			continue
 		}
 		prevStamp, hadPrevStamp := u.stall.unwedged.Last(key)
@@ -280,7 +283,9 @@ func (u *helmReleaseUnlocker) unwedgeDue(ctx context.Context,
 		case err != nil:
 			// Tolerated per-HR failure: absorbed (log + continue,
 			// nil return) — IncError keeps it on the alert path.
-			metrics.IncError(u.queue)
+			if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+				metrics.IncError(u.queue)
+			}
 			log.Error(err, "helmrelease stall unwedge failed", "hr", key)
 		case acted:
 			u.stall.unwedged.Stamp(key, now)
@@ -345,17 +350,12 @@ func (u *helmReleaseUnlocker) unwedgeAct(ctx context.Context,
 	if desired < 0 {
 		desired = 0 // unreachable: the plan refuses remove > targetReplicas
 	}
-	log.Info("ACTION: scale old ReplicaSet down to open a scheduling window",
-		"hr", key, "rs", dep.Namespace+"/"+plan.target.Name,
-		"from", plan.targetReplicas, "to", desired,
-		"blockingPods", plan.blocking, "blockedNodes", plan.nodes,
-		"pendingNew", plan.pending)
 	patch, err := json.Marshal(map[string]any{
 		"metadata": map[string]any{"resourceVersion": plan.target.ResourceVersion},
 		"spec":     map[string]any{"replicas": desired},
 	})
 	if err != nil {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(gateNow)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "unwedge-helm-stall", gateNow)
 		return false, err
 	}
 	rsExecuted, err := heal.PatchObject(ctx, heal.MutationOpts{
@@ -381,6 +381,11 @@ func (u *helmReleaseUnlocker) unwedgeAct(ctx context.Context,
 	if !rsExecuted {
 		return false, nil
 	}
+	log.Info("ACTION: scale old ReplicaSet down to open a scheduling window",
+		"hr", key, "rs", dep.Namespace+"/"+plan.target.Name,
+		"from", plan.targetReplicas, "to", desired,
+		"blockingPods", plan.blocking, "blockedNodes", plan.nodes,
+		"pendingNew", plan.pending)
 	// Stamp the cooldown as soon as the RS scale-down lands so a failure
 	// on the subsequent HR annotation patch cannot re-scale another replica
 	// without cooldown/attempt accounting.

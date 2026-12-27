@@ -13,6 +13,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -105,6 +106,9 @@ func (p *kedaScaledObjectGuardCheck) run(ctx context.Context, sc *probefw.SweepC
 		// unevaluated sweep carries last state, per Carry.)
 		p.seen.Prune(func(string) bool { return false })
 		return sc.Finish()
+	case apierrors.IsForbidden(err):
+		log.V(1).Info("keda scaledobjects list skipped (403)", "error", err)
+		return sc.CarryFinish("scaledobjects list forbidden (403)")
 	case err != nil:
 		return probefw.Result{Infra: fmt.Errorf("list scaledobjects: %w", err)}
 	}
@@ -113,6 +117,9 @@ func (p *kedaScaledObjectGuardCheck) run(ctx context.Context, sc *probefw.SweepC
 	var unhealthy []*unstructured.Unstructured
 	for i := range sos {
 		so := &sos[i]
+		if so.GetDeletionTimestamp() != nil || isKEDAScaledObjectPaused(ctx, so) {
+			continue
+		}
 		key := so.GetNamespace() + "/" + so.GetName()
 		// annoPatch delivers this ScaledObject's first-seen merge
 		// patch — the durable half of the window below: the window
@@ -225,4 +232,11 @@ func (p *kedaScaledObjectGuardCheck) rescueZeroTarget(ctx context.Context,
 		cooldownKey:  ns + "/{kind}/" + target,
 		cooldown:     kedaRescueCooldown,
 	}, now)
+}
+
+func isKEDAScaledObjectPaused(ctx context.Context, so *unstructured.Unstructured) bool {
+	if strings.EqualFold(strings.TrimSpace(kube.EffectiveAnno(ctx, so, "autoscaling.keda.sh/paused")), "true") {
+		return true
+	}
+	return strings.TrimSpace(kube.EffectiveAnno(ctx, so, "autoscaling.keda.sh/paused-replicas")) != ""
 }

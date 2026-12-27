@@ -546,7 +546,7 @@ func TestProbeSeqScanAnalyzeTimeoutReapsOrphan(t *testing.T) {
 	var reaped bool
 	origRun := k.d.Cfg.Run
 	k.d.Cfg.Run = func(ctx context.Context, env, argv []string, stdin string) (string, error) {
-		if strings.Contains(strings.Join(argv, " "), "ANALYZE") {
+		if strings.Contains(strings.Join(argv, " "), "ANALYZE") || strings.Contains(stdin, "ANALYZE") {
 			now = now.Add(11 * time.Second)
 			return "", context.DeadlineExceeded
 		}
@@ -1254,4 +1254,134 @@ func TestOrphanPreparedXactsBypassesPgBouncerWireAddr(t *testing.T) {
 	if !strings.Contains(fr.Joined(), "-d kine -tA -v ON_ERROR_STOP=1 -f - ROLLBACK PREPARED 'gid-direct-1'") {
 		t.Fatalf("ROLLBACK PREPARED did not target -d kine directly:\n%s", fr.Joined())
 	}
+}
+
+// P1 #19: hygieneLargeKeys routes over direct PG (PsqlDirectQuery), never
+// hitting PgBouncer WireAddr.
+func TestProbeLargeKeysBypassesPgBouncerWireAddr(t *testing.T) {
+	var lc net.ListenConfig
+	lis, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var wireConns int
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, aerr := lis.Accept()
+			if aerr != nil {
+				return
+			}
+			mu.Lock()
+			wireConns++
+			mu.Unlock()
+			_ = c.Close()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = lis.Close()
+		wg.Wait()
+	})
+
+	cfg, fr, _ := kdepstest.Config(t, hygieneRules)
+	cfg.UseWire = true
+	cfg.WireAddr = lis.Addr().String()
+	d := kdepstest.Deps(t, cfg)
+	t.Cleanup(d.Close)
+	p := New(d)
+
+	fr.On("OCTET_LENGTH(value)", "1048576|/registry/secrets/default/big\n")
+	var notes []string
+	var h hygieneResult
+	p.hygieneLargeKeys(context.Background(), "pg", "postgres", "secret", &h, func(s string) {
+		notes = append(notes, s)
+	})
+	if !h.largeSeen || len(h.largeKeys) != 1 || len(notes) != 0 {
+		t.Fatalf("largeKeys=%+v notes=%v", h, notes)
+	}
+	mu.Lock()
+	gotWire := wireConns
+	mu.Unlock()
+	if gotWire != 0 {
+		t.Fatalf("hygieneLargeKeys hit PgBouncer WireAddr %d times, want 0", gotWire)
+	}
+}
+
+// P1 #19: hygieneSeqScan ANALYZE runs under MaintMu + PG advisory lock
+// 20260921 and skips without burning cooldown when the lock is busy.
+func TestProbeSeqScanAnalyzeLockedUnderMaintMuAndAdvisoryLock(t *testing.T) {
+	k, fr, dir := fixture(t, hygieneRules)
+	kdeps.WriteIntFile(filepath.Join(dir, "guard", seqTupReadFile), 100000)
+	fr.On("-d postgres -v ON_ERROR_STOP=1", kdeps.LockBusyMarker+"\n")
+
+	// Hold MaintMu externally: hygieneSeqScan must block before running ANALYZE.
+	k.d.MaintMu.Lock()
+	done := make(chan struct{})
+	var notes []string
+	h := &hygieneResult{seqSeen: true, seqTupRead: 700000}
+	go func() {
+		defer close(done)
+		k.hygieneSeqScan(context.Background(), "pg", "postgres", "secret", h, func(s string) {
+			notes = append(notes, s)
+		})
+	}()
+	time.Sleep(25 * time.Millisecond)
+	if fr.Ran(`ANALYZE "kine"`) {
+		k.d.MaintMu.Unlock()
+		t.Fatalf("hygieneSeqScan ran ANALYZE while MaintMu was held:\n%s", fr.Joined())
+	}
+	k.d.MaintMu.Unlock()
+	<-done
+
+	if h.analyzeFired {
+		t.Fatal("analyzeFired set when advisory lock was busy")
+	}
+	if !strings.Contains(fr.Joined(), "pg_try_advisory_lock(20260921)") {
+		t.Fatalf("hygieneSeqScan ANALYZE missing advisory lock 20260921:\n%s", fr.Joined())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "guard", kineAnalyzeFile)); !os.IsNotExist(err) {
+		t.Fatalf("busy lock unexpectedly spent kine-analyze cooldown: err=%v", err)
+	}
+	if !strings.Contains(strings.Join(notes, ";"), "lock busy") {
+		t.Fatalf("expected lock busy note, got %v", notes)
+	}
+}
+
+// P2: idle-in-transaction census (batch + standalone fallback) includes
+// 'idle in transaction (aborted)' alongside 'idle in transaction'.
+func TestProbeIdleInTxCensusIncludesAborted(t *testing.T) {
+	batchSQL := probeBatchSQL("kine")
+	if !strings.Contains(batchSQL, "state IN ('idle in transaction', 'idle in transaction (aborted)')") {
+		t.Fatalf("probeBatchSQL missing aborted idle-in-tx state:\n%s", batchSQL)
+	}
+
+	k, fr, _ := fixture(t, hygieneRules)
+	var h hygieneResult
+	k.hygieneScalarStats(context.Background(), "pg", "postgres", "secret", &h, func(string) {})
+	if !strings.Contains(fr.Joined(), "state IN ('idle in transaction', 'idle in transaction (aborted)')") {
+		t.Fatalf("hygieneScalarStats missing aborted idle-in-tx state:\n%s", fr.Joined())
+	}
+}
+
+// P2: slotDropStreak access in hygieneWAL is synchronized under -race.
+func TestProbeSlotDropStreakConcurrentSafe(t *testing.T) {
+	k, fr, _ := fixture(t, hygieneRules)
+	fr.On("pg_replication_slots", "slot-old|16106127360\n")
+	fr.On("pg_drop_replication_slot", "\n")
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 5 {
+				var h hygieneResult
+				k.hygieneWAL(context.Background(), "pg", "postgres", "secret", &h, func(string) {})
+			}
+		}()
+	}
+	wg.Wait()
 }

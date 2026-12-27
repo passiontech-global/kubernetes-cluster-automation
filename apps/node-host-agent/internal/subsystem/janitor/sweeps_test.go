@@ -64,3 +64,29 @@ func TestSweepLatchesPreservesPostRebootLatchesWhenBootIDWriteFails(t *testing.T
 		t.Fatalf("boot-id=%q want boot-new\\n", got)
 	}
 }
+
+func TestSweepIPMonitorsProtectsSystemdScopes(t *testing.T) {
+	e := jfixture(t)
+	// Operator SSH `nohup ip monitor` reparented to init inside a user session scope.
+	testutil.WriteFile(t, filepath.Join(e.proc, "2101", "stat"),
+		"2101 (ip) S 1 2101 2101 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0\n")
+	testutil.WriteFile(t, filepath.Join(e.proc, "2101", "cmdline"), "ip\x00monitor\x00route\x00")
+	testutil.WriteFile(t, filepath.Join(e.proc, "2101", "cgroup"),
+		"0::/user.slice/user-1000.slice/session-42.scope\n")
+
+	// True legacy orphan reparented to init from retired nebula-route-guard.service.
+	testutil.WriteFile(t, filepath.Join(e.proc, "2102", "stat"),
+		"2102 (ip) S 1 2102 2102 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 12346 0 0\n")
+	testutil.WriteFile(t, filepath.Join(e.proc, "2102", "cmdline"), "ip\x00monitor\x00route\x00")
+	testutil.WriteFile(t, filepath.Join(e.proc, "2102", "cgroup"),
+		"0::/system.slice/nebula-route-guard.service\n")
+
+	e.j.sweepIPMonitors()
+
+	if len(e.kills) != 1 || e.kills[0].pid != 2102 {
+		t.Fatalf("kills = %+v, want only legacy pid 2102 (session-42.scope must be protected)", e.kills)
+	}
+	if !e.logContains(t, "belongs to systemd scope session-42.scope") {
+		t.Fatal("missing systemd scope protection skip log for pid 2101")
+	}
+}

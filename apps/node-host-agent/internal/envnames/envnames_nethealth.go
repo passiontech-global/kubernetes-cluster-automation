@@ -21,4 +21,10 @@ const (
 	EnvCiliumRuntimeConfig      = "NODE_HOST_AGENT_CILIUM_RUNTIME_CONFIG"
 	EnvNetlinkRouteGuard        = "NODE_HOST_AGENT_NETLINK_ROUTEGUARD"
 	EnvNetlinkConntrack         = "NODE_HOST_AGENT_NETLINK_CONNTRACK"
+	// Wave 3 (#11): opt-in single-node kube-proxy pod bounce when firewalld/ufw
+	// wipes `table ip kube-proxy` in nftables mode (default false: observe-only).
+	EnvKubeProxyNFTBounceEnabled = "NODE_HOST_AGENT_KUBE_PROXY_NFT_BOUNCE"
+	// Wave 3 (#12): optional dual-stack differential probe targets ("v4:port,v6:port")
+	// for IPv6 egress blackhole observation (empty: firewall-only audit).
+	EnvIPv6ProbeTarget = "NODE_HOST_AGENT_IPV6_PROBE_TARGET"
 )

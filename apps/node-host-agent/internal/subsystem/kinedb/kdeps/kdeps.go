@@ -75,6 +75,7 @@ type Deps struct {
 	nameCache map[string]nameMemo
 
 	pgMu         sync.Mutex
+	pgGen        uint64
 	pgPools      map[pgPoolKey]pgPoolEntry
 	wireWarnOnce *sync.Once
 

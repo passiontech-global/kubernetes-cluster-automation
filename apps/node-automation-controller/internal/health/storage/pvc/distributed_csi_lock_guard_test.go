@@ -931,3 +931,97 @@ func TestDistributedCSICephPromUnconfiguredVsDegraded(t *testing.T) {
 		t.Fatalf("unreachable Ceph PromQL must record InfraErr, got %+v", res)
 	}
 }
+
+func TestDistCSIResolveOldNodeDeterministicSort(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "p0"},
+		Spec: corev1.PodSpec{
+			NodeName: "w-new",
+			Volumes: []corev1.Volume{{
+				Name: "data",
+				VolumeSource: corev1.VolumeSource{
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc-0"},
+				},
+			}},
+		},
+	}
+	pvcToPV := map[string]string{
+		"db/pvc-0": "pv-0",
+	}
+	vaNodesByPV := map[string][]string{
+		"pv-0": {"w-zeta", "w-alpha", "w-mid"},
+	}
+	nodeByName := map[string]*corev1.Node{
+		"w-alpha": {ObjectMeta: metav1.ObjectMeta{Name: "w-alpha"}},
+		"w-mid":   {ObjectMeta: metav1.ObjectMeta{Name: "w-mid"}},
+		"w-zeta":  {ObjectMeta: metav1.ObjectMeta{Name: "w-zeta"}},
+	}
+	for range 20 {
+		gotNode, gotState := distCSIResolveOldNode(pod, "rbd: image locked", pvcToPV, vaNodesByPV, nil, nodeByName)
+		if gotNode != "w-alpha" || gotState != distCSIOldNodeStateAlive {
+			t.Fatalf("distCSIResolveOldNode = (%q, %v), want deterministic (\"w-alpha\", alive)", gotNode, gotState)
+		}
+	}
+}
+
+func TestDistCSICephCRAndPGChurnFailureFlagsStayIndependent(t *testing.T) {
+	distCSICephClusterDegradedGauge.Reset()
+	t.Cleanup(distCSICephClusterDegradedGauge.Reset)
+
+	base := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	var failPGPeering atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.FormValue("query")
+		if failPGPeering.Load() && strings.Contains(q, "ceph_pg_peering") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	cephCR := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "ceph.rook.io/v1",
+		"kind":       "CephCluster",
+		"metadata":   map[string]any{"namespace": "rook-ceph", "name": "rook-ceph"},
+		"status":     map[string]any{"ceph": map[string]any{"health": "HEALTH_OK"}},
+	}}
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(cephCR))
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+	probetest.FreezeNow(p, base)
+	chk := NewDistributedCSILockGuard(p).(*probefw.ManagedCheck)
+	st := &distCSILockGuardCheck{Deps: p}
+	st.firstSeen.Seed("ceph-warn/rook-ceph/rook-ceph", base.Add(-10*time.Minute))
+	st.firstSeen.Seed("ceph-pg-churn/rook-ceph/rook-ceph", base.Add(-10*time.Minute))
+
+	// When only ceph_pg_peering PromQL fails while CephCluster CR is HEALTH_OK,
+	// ceph-pg-churn/ is preserved while cleared ceph-warn/ MUST be pruned!
+	failPGPeering.Store(true)
+	sc := &probefw.SweepContext{Deps: p, Check: chk, Log: logr.Discard(), Now: base}
+	liveFirstSeen := map[string]bool{}
+	crFailed, pgChurnDegraded := st.scanCephClusterHealth(t.Context(), sc, nil, liveFirstSeen)
+	if crFailed {
+		t.Fatal("expected crScanFailed=false when CephCluster CR list succeeded")
+	}
+	if !pgChurnDegraded {
+		t.Fatal("expected promPGChurnDegraded=true when ceph_pg_peering PromQL failed")
+	}
+	st.firstSeen.Prune(func(k string) bool {
+		if crFailed && strings.HasPrefix(k, "ceph-warn/") {
+			return true
+		}
+		if pgChurnDegraded && strings.HasPrefix(k, "ceph-pg-churn/") {
+			return true
+		}
+		return liveFirstSeen[k]
+	})
+	keys := probetest.LedgerKeys(&st.firstSeen)
+	if slices.Contains(keys, "ceph-warn/rook-ceph/rook-ceph") {
+		t.Fatalf("cleared ceph-warn/ should have been pruned when only PG churn PromQL failed, keys=%v", keys)
+	}
+	if !slices.Contains(keys, "ceph-pg-churn/rook-ceph/rook-ceph") {
+		t.Fatalf("ceph-pg-churn/ should have been preserved when PG churn PromQL failed, keys=%v", keys)
+	}
+}

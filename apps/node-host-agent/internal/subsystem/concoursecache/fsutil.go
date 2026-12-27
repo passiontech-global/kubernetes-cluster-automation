@@ -23,6 +23,8 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/concourse"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 const walkHeartbeatStride = 4096
@@ -277,7 +279,13 @@ type dirBlockInfo struct {
 // compared against are all block-based, so units must never mix).
 func entryBlocks(info os.FileInfo) uint64 {
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		if st.Blocks <= 0 {
+			return 0
+		}
 		return uint64(st.Blocks) * 512
+	}
+	if info.Size() <= 0 {
+		return 0
 	}
 	return uint64(info.Size())
 }
@@ -568,6 +576,81 @@ type subtreeRemoveOpts struct {
 	freed            *atomic.Int64
 	yieldCount       *int
 	fstatatFn        func(*dirFDBatch, string) (unix.Stat_t, error)
+	mountsFile       string
+}
+
+// readHostMountPoints parses mount points from mountsFile (or
+// /proc/1/mounts falling back to /proc/self/mounts when unset).
+func readHostMountPoints(mountsFile string) ([]string, error) {
+	var data []byte
+	var err error
+	if mountsFile != "" {
+		data, err = os.ReadFile(mountsFile)
+	} else {
+		data, err = os.ReadFile("/proc/1/mounts")
+		if err != nil {
+			data, err = os.ReadFile("/proc/self/mounts")
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	var mounts []string
+	for line := range strings.SplitSeq(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		mounts = append(mounts, procfs.UnescapeMountPath(fields[1]))
+	}
+	return mounts, nil
+}
+
+func isStrictSubpath(parent, child string) bool {
+	if parent == "/" {
+		return strings.HasPrefix(child, "/") && child != "/"
+	}
+	return strings.HasPrefix(child, parent+"/")
+}
+
+// checkSubtreeBindMounts fails closed if any mount point in the host mount
+// table sits at or inside root/rel, or at an ancestor strictly between root
+// and root/rel — catching same-device bind mounts that share st_dev with the
+// parent filesystem.
+func checkSubtreeBindMounts(root *os.Root, rel, mountsFile string) error {
+	mounts, err := readHostMountPoints(mountsFile)
+	if err != nil {
+		return fmt.Errorf("%w: cannot read mount table for %s: %w", errCrossDeviceMount, rel, err)
+	}
+	rootName := root.Name()
+	if resolved, rerr := filepath.EvalSymlinks(rootName); rerr == nil && resolved != "" {
+		rootName = resolved
+	}
+	rootClean := filepath.Clean(rootName)
+	target := filepath.Clean(filepath.Join(rootClean, filepath.FromSlash(rel)))
+	type candPair struct {
+		root   string
+		target string
+	}
+	candidates := []candPair{{root: rootClean, target: target}}
+	if hostTarget := fsx.HostSidePath(target); hostTarget != target {
+		candidates = append(candidates, candPair{
+			root:   filepath.Clean(fsx.HostSidePath(rootClean)),
+			target: filepath.Clean(hostTarget),
+		})
+	}
+	for _, mp := range mounts {
+		cleanMP := filepath.Clean(mp)
+		for _, cand := range candidates {
+			if cleanMP == cand.target || isStrictSubpath(cand.target, cleanMP) {
+				return fmt.Errorf("%w: mountpoint %q inside %s", errCrossDeviceMount, cleanMP, rel)
+			}
+			if isStrictSubpath(cand.root, cleanMP) && isStrictSubpath(cleanMP, cand.target) {
+				return fmt.Errorf("%w: ancestor mountpoint %q above %s", errCrossDeviceMount, cleanMP, rel)
+			}
+		}
+	}
+	return nil
 }
 
 // removeSubtreeOneFS recursively removes rel under root on a single
@@ -591,6 +674,11 @@ func removeSubtreeOneFS(ctx context.Context, root *os.Root, rel string, opts sub
 		}
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		// Guard against same-device bind mounts at rel or an ancestor strictly
+		// between root and rel before unlinking a non-directory child.
+		if err := checkSubtreeBindMounts(root, rel, opts.mountsFile); err != nil {
+			return err
+		}
 		if uerr := unlinkRootNoFollow(root, rel, 0); uerr != nil && !errors.Is(uerr, fs.ErrNotExist) {
 			return uerr
 		}
@@ -619,6 +707,11 @@ func removeSubtreeOneFS(ctx context.Context, root *os.Root, rel string, opts sub
 		_ = sub.Close()
 		return fmt.Errorf("%w: %s (dev=%d want=%d)", errCrossDeviceMount, rel, rootDev, expectedOuterDev)
 	}
+	// Guard against same-device bind mounts inside rel that share st_dev.
+	if err := checkSubtreeBindMounts(root, rel, opts.mountsFile); err != nil {
+		_ = sub.Close()
+		return err
+	}
 	fstatatFn := opts.fstatatFn
 	if fstatatFn == nil {
 		fstatatFn = func(b *dirFDBatch, p string) (unix.Stat_t, error) {
@@ -628,10 +721,12 @@ func removeSubtreeOneFS(ctx context.Context, root *os.Root, rel string, opts sub
 	batch := newDirFDBatch(sub, 64)
 	var dirs []string
 	var walkErr error
+	var visited int
 	_ = fs.WalkDir(sub.FS(), ".", func(subRel string, d fs.DirEntry, werr error) error {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
 		}
+		heartbeatTick(ctx, &visited)
 		if werr != nil {
 			if walkErr == nil {
 				walkErr = werr
@@ -699,6 +794,7 @@ func removeSubtreeOneFS(ctx context.Context, root *os.Root, rel string, opts sub
 			_ = sub.Close()
 			return ctx.Err()
 		}
+		heartbeatTick(ctx, &visited)
 		rerr := batch.unlink(dirs[i], unix.AT_REMOVEDIR)
 		if opts.allowChmod && isPermErr(rerr) {
 			batch.chmodDirWritable(path.Dir(dirs[i]))
@@ -725,12 +821,12 @@ func removeSubtreeOneFS(ctx context.Context, root *os.Root, rel string, opts sub
 	return nil
 }
 
-func removeTreeRootWithStat(parent *os.Root, rel string, allowChmod bool, fstatatFn func(*dirFDBatch, string) (unix.Stat_t, error)) error {
+func removeTreeRootWithStatCtx(ctx context.Context, parent *os.Root, rel string, allowChmod bool, fstatatFn func(*dirFDBatch, string) (unix.Stat_t, error)) error {
 	parentDev, ok := rootDevID(parent)
 	if !ok {
 		return fmt.Errorf("%w: fstat parent for %s", errCrossDeviceMount, rel)
 	}
-	return removeSubtreeOneFS(context.Background(), parent, rel, subtreeRemoveOpts{
+	return removeSubtreeOneFS(ctx, parent, rel, subtreeRemoveOpts{
 		parentDev:        parentDev,
 		requireParentDev: true,
 		allowChmod:       allowChmod,
@@ -738,12 +834,20 @@ func removeTreeRootWithStat(parent *os.Root, rel string, allowChmod bool, fstata
 	})
 }
 
-func removeTreeRootNoChmod(parent *os.Root, rel string) error {
-	return removeTreeRootWithStat(parent, rel, false, nil)
+func removeTreeRootWithStat(parent *os.Root, rel string, allowChmod bool, fstatatFn func(*dirFDBatch, string) (unix.Stat_t, error)) error {
+	return removeTreeRootWithStatCtx(context.Background(), parent, rel, allowChmod, fstatatFn)
+}
+
+func removeTreeRootNoChmodCtx(ctx context.Context, parent *os.Root, rel string) error {
+	return removeTreeRootWithStatCtx(ctx, parent, rel, false, nil)
+}
+
+func removeTreeRootCtx(ctx context.Context, parent *os.Root, rel string) error {
+	return removeTreeRootWithStatCtx(ctx, parent, rel, true, nil)
 }
 
 func removeTreeRoot(parent *os.Root, rel string) error {
-	return removeTreeRootWithStat(parent, rel, true, nil)
+	return removeTreeRootCtx(context.Background(), parent, rel)
 }
 
 // makeWritableDirs adds u+w to every DIRECTORY under root on the same

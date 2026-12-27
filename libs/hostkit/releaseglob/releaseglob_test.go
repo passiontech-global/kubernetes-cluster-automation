@@ -362,5 +362,17 @@ COPY libs/hostkit/httpx/ /src/libs/hostkit/httpx/
 		if err := checkDockerfileHostkitCopies(dfMissingOnCont, imported); err == nil {
 			t.Fatal("continued COPY with httpx/pprofx/ instead of httpx/ should fail")
 		}
+
+		dfJSONArray := "COPY [\"libs/hostkit/go.*\", \"libs/hostkit/\"]\n" +
+			"COPY [\"libs/hostkit/envx/\", \"libs/hostkit/httpx/\", \"libs/hostkit/logx/\", \"/src/libs/hostkit/\"]\n"
+		if err := checkDockerfileHostkitCopies(dfJSONArray, imported); err != nil {
+			t.Fatalf("JSON-array COPY lines rejected: %v", err)
+		}
+
+		dfJSONBad := "COPY [\"libs/hostkit/go.*\", \"libs/hostkit/\"]\n" +
+			"COPY [\"libs/hostkit/envx/\", \"/src/libs/hostkit/\"]\n"
+		if err := checkDockerfileHostkitCopies(dfJSONBad, imported); err == nil {
+			t.Fatal("JSON-array COPY missing httpx/ and logx/ should fail")
+		}
 	})
 }

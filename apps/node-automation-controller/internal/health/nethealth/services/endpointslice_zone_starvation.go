@@ -271,6 +271,7 @@ func (p *endpointSliceZoneStarvationCheck) stripConflictingTopologyMode(
 	if p.CS == nil {
 		return
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameEndpointSliceZoneStarvation)
 	key := probefw.SelfHealKey(CheckNameEndpointSliceZoneStarvation, "topology-mode-strip:"+svc.Namespace+"/"+svc.Name)
 	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: key, Cooldown: topologyModeStripCooldown, Now: now})
 	if unverifiable {
@@ -280,7 +281,6 @@ func (p *endpointSliceZoneStarvationCheck) stripConflictingTopologyMode(
 	if !proceed {
 		return
 	}
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameEndpointSliceZoneStarvation)
 	patch := []byte(`{"metadata":{"annotations":{"service.kubernetes.io/topology-mode":null}}}`)
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
 		CS:            p.CS,

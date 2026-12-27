@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
 const (
@@ -68,7 +70,7 @@ func (l *preAuthLimiter) effectiveMaxBytesPerIP() int64 {
 	return DefaultMaxPreAuthBytesPerIP
 }
 
-func (l *preAuthLimiter) acquire(w http.ResponseWriter, r *http.Request, resolver *ClientIPResolver) (func(), string, string, bool) {
+func (l *preAuthLimiter) acquire(w http.ResponseWriter, r *http.Request, resolver *httpx.ClientIPResolver) (func(), string, string, bool) {
 	select {
 	case l.sem <- struct{}{}:
 	default:

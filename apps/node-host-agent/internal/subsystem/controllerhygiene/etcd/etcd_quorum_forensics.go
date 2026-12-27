@@ -43,6 +43,11 @@ func quorumForensicSnapshots(dir string) []string {
 }
 
 func pruneQuorumForensic(dir string) {
+	if tmps, err := filepath.Glob(filepath.Join(dir, "quorum-forensic-*.db.tmp")); err == nil {
+		for _, f := range tmps {
+			_ = os.Remove(f)
+		}
+	}
 	snaps := quorumForensicSnapshots(dir)
 	for i := etcdQuorumForensicKeep; i < len(snaps); i++ {
 		_ = os.Remove(snaps[i])
@@ -123,6 +128,13 @@ func (c *GuardCheck) saveQuorumForensicSnapshot(ctx context.Context, dbSize int6
 	if err := os.Chmod(d.Cfg.EtcdBackupDir, 0o700); err != nil {
 		return fmt.Sprintf("error: chmod %v", err)
 	}
+	// Sweep orphaned quorum-forensic-*.db.tmp partials from previously crashed
+	// saves BEFORE statfs so leftover partials cannot deadlock headroom checks.
+	if tmps, gerr := filepath.Glob(filepath.Join(d.Cfg.EtcdBackupDir, "quorum-forensic-*.db.tmp")); gerr == nil {
+		for _, f := range tmps {
+			_ = os.Remove(f)
+		}
+	}
 	freeB, totalB, ferr := d.Cfg.StatFSFn(d.Cfg.EtcdBackupDir)
 	if ferr != nil {
 		return fmt.Sprintf("error: statfs %v", ferr)
@@ -145,30 +157,36 @@ func (c *GuardCheck) saveQuorumForensicSnapshot(ctx context.Context, dbSize int6
 	name := filepath.Join(d.Cfg.EtcdBackupDir, fmt.Sprintf("quorum-forensic-%d.db", d.Cfg.Clock.Now().Unix()))
 	tmpName := name + ".tmp"
 	_ = os.Remove(tmpName)
-	d.State.RateSpend(cdeps.FileRateEtcdQuorumForensicSnap)
+	published := false
+	defer func() {
+		if !published {
+			_ = os.Remove(tmpName)
+		}
+	}()
 
 	snapCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if _, err := d.Cfg.EtcdctlFn(snapCtx, "snapshot", "save", tmpName); err != nil {
-		_ = os.Remove(tmpName)
 		d.State.AppendLogWarn(fmt.Sprintf("etcd-quorum: forensic snapshot save: %v", err))
 		return fmt.Sprintf("error: snapshot save: %v", err)
 	}
 	fi, serr := os.Stat(tmpName)
 	if serr != nil || fi.Size() == 0 {
-		_ = os.Remove(tmpName)
 		return "error: snapshot file missing or empty"
 	}
 	statusOut, verr := d.Cfg.EtcdctlFn(snapCtx, "snapshot", "status", tmpName, "-w", "json")
 	if verr != nil {
-		_ = os.Remove(tmpName)
 		return fmt.Sprintf("error: snapshot status: %v", verr)
 	}
-	_ = os.Chmod(tmpName, 0o600)
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		d.State.AppendLogWarn(fmt.Sprintf("etcd-quorum: forensic snapshot chmod: %v", err))
+		return fmt.Sprintf("error: snapshot chmod: %v", err)
+	}
 	if err := os.Rename(tmpName, name); err != nil {
-		_ = os.Remove(tmpName)
 		return fmt.Sprintf("error: snapshot rename: %v", err)
 	}
+	published = true
+	d.State.RateSpend(cdeps.FileRateEtcdQuorumForensicSnap)
 	pruneQuorumForensic(d.Cfg.EtcdBackupDir)
 	d.State.AppendLog("ACTION: etcd-quorum forensic snapshot saved to " + name)
 

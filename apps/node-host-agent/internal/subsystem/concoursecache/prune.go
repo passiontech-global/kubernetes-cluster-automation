@@ -23,7 +23,7 @@ import (
 
 func (p *Pruner) recordAgePrune(bucket string, n, failed int, bytes int64, lastErr error, log *slog.Logger) {
 	if n > 0 {
-		p.filesDeleted.WithLabelValues(bucket).Add(float64(n))
+		p.filesDeleted.WithLabelValues(canonicalFilesDeletedBucket(bucket)).Add(float64(n))
 		p.bytesFreed.Add(float64(bytes))
 		log.Info("age prune", "bucket", bucket,
 			"files", n, "freedGiB", float64(bytes)/(1<<30))
@@ -262,9 +262,9 @@ func (p *Pruner) trimTopLevelDirsRoot(ctx context.Context, dirRoot *os.Root, buc
 		dsz := int64(perDir[d.path])
 		var err error
 		if writable {
-			err = removeTreeRoot(dirRoot, d.path)
+			err = removeTreeRootCtx(ctx, dirRoot, d.path)
 		} else {
-			err = removeTreeRootNoChmod(dirRoot, d.path)
+			err = removeTreeRootNoChmodCtx(ctx, dirRoot, d.path)
 		}
 		if err == nil {
 			p.bytesFreed.Add(float64(dsz))
@@ -475,7 +475,7 @@ func (p *Pruner) pruneAndCapSharedTopLevelDirsRoot(ctx context.Context, scRoot *
 			break
 		}
 		dsz := int64(d.blocks)
-		if err := removeTreeRootNoChmod(d.dirRoot, d.path); err == nil {
+		if err := removeTreeRootNoChmodCtx(ctx, d.dirRoot, d.path); err == nil {
 			p.bytesFreed.Add(float64(dsz))
 			perBucket[d.bucket] -= min(perBucket[d.bucket], d.blocks)
 		} else {
@@ -580,7 +580,7 @@ func (p *Pruner) pruneAndCapBucketFilesRoot(ctx context.Context, scRoot *os.Root
 		if err := unlinkRootNoFollow(dirRoot, f.path, 0); err == nil {
 			deleted++
 			freed += f.size
-			p.filesDeleted.WithLabelValues(bucket).Inc()
+			p.filesDeleted.WithLabelValues(canonicalFilesDeletedBucket(bucket)).Inc()
 			p.bytesFreed.Add(float64(f.size))
 		} else {
 			failed++

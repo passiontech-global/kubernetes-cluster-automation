@@ -130,6 +130,10 @@ func fixture(t *testing.T, wd *watchdogconf.Config) *env {
 	n.cfg.Clock.Set(func() time.Time { return e.now })
 	n.cfg.runHostCmd = e.host.Run
 	n.cfg.runMountCmd = e.host.Run
+	// Hermetic default: don't inherit the test runner's live /proc/1/net/if_inet6
+	// or live kube-proxy process; dedicated Wave 3 tests opt in explicitly.
+	n.cfg.hasGlobalIPv6Fn = func() bool { return false }
+	n.cfg.kubeProxyNFTActiveFn = func() bool { return false }
 	n.cfg.dnsProbe = func(_ context.Context, ns, name string) (string, error) {
 		if ip, ok := e.dnsOK[ns+"|"+name]; ok {
 			return ip, nil

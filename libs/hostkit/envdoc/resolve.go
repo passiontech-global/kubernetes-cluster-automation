@@ -75,11 +75,10 @@ func EnvxHelpers(envxDir string) (map[string]bool, error) {
 	return helpers, nil
 }
 
-// PackageStringConsts collects a package's string consts so an env
-// key written as `envx.String(someConst, ...)` still resolves to a
 // PackageStringConsts collects package-level string constants
 // (literals, string concatenations, parenthesized expressions, and
-// same-package const aliases) mapped from identifier name to value.
+// same-package const aliases) mapped from identifier name to value,
+// so an env key written as `envx.String(someConst, ...)` still resolves.
 // Bare rows in a const block repeat the previous expression, handled
 // by carrying `vals` forward. files must be the parsed non-test
 // sources of ONE directory (one package).

@@ -8,36 +8,6 @@ import (
 	"testing"
 )
 
-func TestParseClientAddrBracketedIPv6(t *testing.T) {
-	cases := []struct {
-		raw    string
-		wantOK bool
-		want   string
-	}{
-		{"[2001:db8::1]", true, "2001:db8::1"},
-		{" [2001:db8::1] ", true, "2001:db8::1"},
-		{"[2001:db8::1]:44321", true, "2001:db8::1"},
-		{"[::ffff:10.0.0.1]", true, "10.0.0.1"},
-		{"[::ffff:10.0.0.1]:8080", true, "10.0.0.1"},
-		{"[2001:db8::1%eth0]", false, ""},
-		{"[]", false, ""},
-		{"[not-an-ip]", false, ""},
-		{"[10.0.0.1]", false, ""},
-		{"[10.0.0.1]:8080", false, ""},
-		{"10.0.0.1:8080", true, "10.0.0.1"},
-	}
-	for _, tc := range cases {
-		got, ok := parseClientAddr(tc.raw)
-		if ok != tc.wantOK {
-			t.Errorf("parseClientAddr(%q) ok=%v, want %v (addr=%v)", tc.raw, ok, tc.wantOK, got)
-			continue
-		}
-		if ok && got.String() != tc.want {
-			t.Errorf("parseClientAddr(%q) = %q, want %q", tc.raw, got.String(), tc.want)
-		}
-	}
-}
-
 func TestClientIPXFFBracketedIPv6AndMappedProxyCIDR(t *testing.T) {
 	h := NewWithOptions(testSecret, &fakeBackend{}, Options{
 		TrustedProxyCIDRs: []netip.Prefix{
@@ -101,32 +71,6 @@ func TestClientIPMalformedXFFAfterTrustedProxyFallsBack(t *testing.T) {
 	req3.Header.Set("CF-Connecting-IP", "198.51.100.77")
 	if got := h.ipResolver.ClientIP(req3); got != "198.51.100.77" {
 		t.Fatalf("clientIP with empty XFF and CF-Connecting-IP = %q, want 198.51.100.77", got)
-	}
-}
-
-func TestClientIPFromXFFZeroAllocAndEdgeCases(t *testing.T) {
-	h := NewWithOptions(testSecret, &fakeBackend{}, Options{
-		TrustedProxyCIDRs: []netip.Prefix{
-			netip.MustParsePrefix("10.0.0.0/8"),
-		},
-	})
-
-	xff := []string{"1.1.1.1, 203.0.113.5", "10.0.0.2, 10.0.0.3"}
-	allocs := testing.AllocsPerRun(100, func() {
-		ip, ok := h.ipResolver.clientIPFromXFF(xff)
-		if !ok || ip != netip.MustParseAddr("203.0.113.5") {
-			t.Fatalf("clientIPFromXFF = (%v, %v), want 203.0.113.5", ip, ok)
-		}
-	})
-	if allocs != 0 {
-		t.Fatalf("clientIPFromXFF allocs = %v, want 0", allocs)
-	}
-
-	if ip, ok := h.ipResolver.clientIPFromXFF([]string{"", "   "}); ok || ip.IsValid() {
-		t.Fatalf("whitespace-only XFF = (%v, %v), want (invalid, false)", ip, ok)
-	}
-	if ip, ok := h.ipResolver.clientIPFromXFF([]string{"203.0.113.5, ", "10.0.0.2"}); ok || ip.IsValid() {
-		t.Fatalf("trailing empty hop XFF = (%v, %v), want (invalid, false)", ip, ok)
 	}
 }
 

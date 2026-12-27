@@ -4,10 +4,12 @@
 package hostmetrics
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -17,10 +19,11 @@ import (
 
 const (
 	// LocalPV telemetry: the openebs localpv-provisioner
-	// hostPath root + the du-walk cache TTL + per-volume entry cap.
-	defaultOpenEBSLocalDir  = "/var/openebs/local"
-	defaultLocalPVScanEvery = 15 * time.Minute
-	localPVMaxWalkEntries   = 20000
+	// hostPath root + the du-walk cache TTL + per-volume & cross-PVC entry caps.
+	defaultOpenEBSLocalDir     = "/var/openebs/local"
+	defaultLocalPVScanEvery    = 15 * time.Minute
+	localPVMaxWalkEntries      = 20000
+	localPVMaxTotalWalkEntries = 60000
 	// localPVMaxStaleWalks — how many consecutive failed walks the
 	// last good snapshot still serves. Past it the series stop
 	// until a walk succeeds: volumes deleted while the root is
@@ -37,10 +40,11 @@ const (
 // per scrape is too heavy on a node with hundreds of LocalPVs). The
 // mutex is private.
 type localpvCache struct {
-	mu    sync.Mutex
-	at    time.Time
-	bytes map[string]int64
-	fails int // consecutive failed walks over the cached snapshot
+	mu     sync.Mutex
+	at     time.Time
+	bytes  map[string]int64
+	fails  int // consecutive failed walks over the cached snapshot
+	cursor atomic.Uint64
 }
 
 // get returns the per-PVC bytes, walking at most once under the
@@ -52,13 +56,13 @@ type localpvCache struct {
 // deliberately inside the lock — bounded by localPVMaxWalkEntries,
 // so the queueing second scrape pays a wait, not a second walk.
 func (s *localpvCache) get(now time.Time, interval time.Duration,
-	walk func() map[string]int64) (bytes map[string]int64, stopped bool) {
+	walk func(prev map[string]int64) map[string]int64) (bytes map[string]int64, stopped bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if age := now.Sub(s.at); s.bytes != nil && age >= 0 && age < interval {
 		return s.bytes, false
 	}
-	if walked := walk(); walked != nil {
+	if walked := walk(s.bytes); walked != nil {
 		s.at, s.bytes, s.fails = now, walked, 0
 		return walked, false
 	}
@@ -96,8 +100,14 @@ type localpvSnapshot struct {
 }
 
 func (c *Collector) refreshLocalPV() map[string]int64 {
+	return c.refreshLocalPVCtx(context.Background())
+}
+
+func (c *Collector) refreshLocalPVCtx(ctx context.Context) map[string]int64 {
 	now := c.cfg.Clock.Now()
-	bytes, stopped := c.lpv.get(now, c.cfg.LocalPVScanInterval, c.walkLocalPVDirs)
+	bytes, stopped := c.lpv.get(now, c.cfg.LocalPVScanInterval, func(prev map[string]int64) map[string]int64 {
+		return c.walkLocalPVDirsCtx(ctx, prev)
+	})
 	if stopped {
 		logger().Warn("hostmetrics: openebs local dir unreadable — "+
 			"localpv metrics stopped until the root is readable again",
@@ -142,7 +152,10 @@ func (c *Collector) collectLocalPVUsage(ch chan<- prometheus.Metric, sc scrapeCt
 // walk is bounded at localPVMaxWalkEntries entries: a runaway PVC
 // with millions of files must not stall the scrape; the emitted
 // count is then a partial sum (documented on the metric).
-func (c *Collector) walkLocalPVDirs() map[string]int64 {
+func (c *Collector) walkLocalPVDirsCtx(ctx context.Context, prev map[string]int64) map[string]int64 {
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
 	entries, err := os.ReadDir(c.cfg.OpenEBSLocalDir)
 	if err != nil {
 		if !os.IsNotExist(err) {
@@ -152,26 +165,87 @@ func (c *Collector) walkLocalPVDirs() map[string]int64 {
 		}
 		return nil
 	}
-	out := map[string]int64{}
+	totalBudget := localPVMaxTotalWalkEntries
+	if c.cfg.localPVTotalBudget > 0 {
+		totalBudget = c.cfg.localPVTotalBudget
+	}
+	var pvcDirs []string
 	for _, e := range entries {
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), "pvc-") {
-			continue
+		if e.IsDir() && strings.HasPrefix(e.Name(), "pvc-") {
+			pvcDirs = append(pvcDirs, e.Name())
 		}
-		out[e.Name()] = dirSizeBytes(
-			filepath.Join(c.cfg.OpenEBSLocalDir, e.Name()),
+	}
+	out := make(map[string]int64, len(pvcDirs))
+	n := len(pvcDirs)
+	if n == 0 {
+		c.lpv.cursor.Store(0)
+		return out
+	}
+	// Pre-seed live PVCs from prev so rotating cursor truncation never drops
+	// unwalked live PVCs from Prometheus while deleted PVCs are pruned.
+	for _, name := range pvcDirs {
+		if v, ok := prev[name]; ok {
+			out[name] = v
+		}
+	}
+	start := int(c.lpv.cursor.Load() % uint64(n))
+	nextCursor := 0
+	truncated := false
+	for i := range n {
+		if ctx != nil && ctx.Err() != nil {
+			return nil
+		}
+		idx := (start + i) % n
+		if totalBudget <= 0 {
+			nextCursor = idx
+			truncated = true
+			break
+		}
+		name := pvcDirs[idx]
+		walkedBytes := dirSizeBytesBudget(
+			filepath.Join(c.cfg.OpenEBSLocalDir, name),
+			&totalBudget,
 			localPVMaxWalkEntries)
+		if totalBudget <= 0 {
+			// Budget hit 0 mid-PVC: avoid regressing a boundary PVC to a
+			// partial byte sum below its previous known size.
+			if prevBytes, ok := prev[name]; ok && prevBytes > walkedBytes {
+				out[name] = prevBytes
+			} else {
+				out[name] = walkedBytes
+			}
+		} else {
+			out[name] = walkedBytes
+		}
 		if c.cfg.reclaimSlabFn != nil {
 			c.cfg.reclaimSlabFn()
 		}
+		if totalBudget <= 0 && i+1 < n {
+			// Advance to the next unwalked PVC (or retry this partially walked
+			// PVC on the next cycle while always advancing past start).
+			if idx != start {
+				nextCursor = idx
+			} else {
+				nextCursor = (start + 1) % n
+			}
+			truncated = true
+			break
+		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
+	if truncated {
+		c.lpv.cursor.Store(uint64(nextCursor))
+	} else {
+		c.lpv.cursor.Store(0)
 	}
 	return out
 }
 
-// dirSizeBytes is a bounded du: sums regular-file sizes under root,
-// stopping after maxEntries entries. Unreadable entries are
-// skipped — a permission-denied subtree under-counts rather than
-// failing the whole volume.
-func dirSizeBytes(root string, maxEntries int) int64 {
-	total, _, _ := fsx.WalkBytesBounded(root, nil, maxEntries)
+// dirSizeBytesBudget is a bounded du: sums regular-file sizes under root,
+// stopping after maxEntries entries or when the shared cross-PVC budget hits 0.
+func dirSizeBytesBudget(root string, budget *int, maxEntries int) int64 {
+	total, _, _ := fsx.WalkBytesBounded(root, budget, maxEntries)
 	return total
 }

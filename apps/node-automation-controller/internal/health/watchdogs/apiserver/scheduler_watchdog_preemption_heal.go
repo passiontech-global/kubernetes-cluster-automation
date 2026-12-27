@@ -340,7 +340,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 		allowed, _ := d.TryAcquireTarget(ctx, CheckNameSchedulerWatchdog, targetKey, now)
 		if !allowed {
 			stillPending = true
-			d.RefundGrant(ctx, now)
+			d.RefundFleetBudget(ctx, now)
 			continue
 		}
 		patch, err := kube.MergePatchAnnosWithFields(
@@ -349,11 +349,11 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 		)
 		if err != nil {
 			stillPending = true
-			d.RefundGrant(ctx, now)
+			d.RefundFleetBudget(ctx, now)
 			d.RefundTarget(ctx, CheckNameSchedulerWatchdog, targetKey, now)
 			continue
 		}
-		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+		executed, perr := heal.PatchObject(heal.WithTier0Emergency(ctx), heal.MutationOpts{
 			CS:            d.CS,
 			Obj:           job,
 			Action:        "restore-preempting-job",
@@ -479,7 +479,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 		if !allowed {
 			stillPending = true
 			kube.ReleaseWorkloadKey(ctx, key)
-			d.RefundGrant(ctx, now)
+			d.RefundFleetBudget(ctx, now)
 			continue
 		}
 
@@ -494,11 +494,11 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 		if err != nil {
 			stillPending = true
 			kube.ReleaseWorkloadKey(ctx, key)
-			d.RefundGrant(ctx, now)
+			d.RefundFleetBudget(ctx, now)
 			d.RefundTarget(ctx, CheckNameSchedulerWatchdog, targetKey, now)
 			continue
 		}
-		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+		executed, perr := heal.PatchObject(heal.WithTier0Emergency(ctx), heal.MutationOpts{
 			CS:            d.CS,
 			Obj:           dep,
 			Action:        "restore-preempting-deployment",

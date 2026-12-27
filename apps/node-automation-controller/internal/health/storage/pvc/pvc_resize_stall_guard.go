@@ -29,6 +29,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -63,6 +64,8 @@ type pvcResizeStallGuardCheck struct {
 	bounceEnabled             bool
 	cnpgPrimaryRecycleEnabled bool
 	cnpgPrimaryBreaker        *heal.TargetBreaker
+	healedResizeTargets       map[string]bool
+	healedCNPGTargets         map[string]string // breakerKey -> pvcKey
 
 	modEmitted state.GaugeLedger[string]
 }
@@ -177,6 +180,26 @@ func (p *pvcResizeStallGuardCheck) run(ctx context.Context, sc *probefw.SweepCon
 	}
 	p.checkModifyVolumeStatus(ctx, sc, pvcs, now, minAge, &modRep)
 
+	stalledFSKeys := make(map[string]bool, len(fsResizeStalled))
+	for _, pvc := range fsResizeStalled {
+		stalledFSKeys[pvc.Namespace+"/"+pvc.Name] = true
+	}
+	for k := range p.healedResizeTargets {
+		if !stalledFSKeys[k] {
+			p.RecordTargetHealthy(ctx, CheckNamePVCResizeStallGuard, k)
+			delete(p.healedResizeTargets, k)
+		}
+	}
+	for breakerKey, pvcKey := range p.healedCNPGTargets {
+		if !stalledFSKeys[pvcKey] {
+			if p.cnpgPrimaryBreaker != nil {
+				p.cnpgPrimaryBreaker.RecordTargetHealthy(CheckNamePVCResizeStallGuard, breakerKey)
+			}
+			p.RecordTargetHealthy(ctx, CheckNamePVCResizeStallGuard, breakerKey)
+			delete(p.healedCNPGTargets, breakerKey)
+		}
+	}
+
 	if len(fsResizeStalled) > 0 {
 		p.bounceStalledFSResizePods(ctx, log, fsResizeStalled, now)
 		if p.cnpgPrimaryRecycleEnabled {
@@ -212,7 +235,9 @@ func (p *pvcResizeStallGuardCheck) bounceStalledFSResizePods(
 
 	pods, err := p.AllPods(ctx)
 	if err != nil {
-		p.IncError(ctx)
+		if !apierrors.IsForbidden(err) {
+			p.IncError(ctx)
+		}
 		log.Info("WARN: list pods failed — pvc resize bounce skipped", "error", err)
 		return
 	}
@@ -288,6 +313,10 @@ func (p *pvcResizeStallGuardCheck) bounceStalledFSResizePods(
 			Now:              now,
 			UseTargetBreaker: true,
 		}) == probefw.EvictApplied {
+			if p.healedResizeTargets == nil {
+				p.healedResizeTargets = map[string]bool{}
+			}
+			p.healedResizeTargets[pvcKey] = true
 			log.Info("EVICT: bounced pod for offline FileSystemResizePending PVC",
 				"pvc", pvcKey, "pod", podKey)
 		}
@@ -319,7 +348,9 @@ func (p *pvcResizeStallGuardCheck) recycleStalledCNPGPrimaryPods(
 
 	pods, err := p.AllPods(ctx)
 	if err != nil {
-		p.IncError(ctx)
+		if !apierrors.IsForbidden(err) {
+			p.IncError(ctx)
+		}
 		log.Info("WARN: list pods failed — CNPG primary resize recycle skipped", "error", err)
 		return
 	}
@@ -422,17 +453,22 @@ func (p *pvcResizeStallGuardCheck) recycleStalledCNPGPrimaryPods(
 		}
 
 		deleted := p.DeletePodHeal(ctx, log, probefw.PodHealOpts{
-			Check:     CheckNamePVCResizeStallGuard,
-			TargetKey: breakerKey,
-			Pod:       pod,
-			Cooldown:  pvcResizeBounceCooldown,
-			Now:       now,
-			Scope:     heal.ScopeAny,
+			Check:             CheckNamePVCResizeStallGuard,
+			TargetKey:         breakerKey,
+			Pod:               pod,
+			Cooldown:          pvcResizeBounceCooldown,
+			Now:               now,
+			Scope:             heal.ScopeAny,
+			RefundOnForbidden: true,
 		})
 		if !deleted {
 			p.cnpgPrimaryBreaker.Refund(CheckNamePVCResizeStallGuard, breakerKey, now)
 			continue
 		}
+		if p.healedCNPGTargets == nil {
+			p.healedCNPGTargets = map[string]string{}
+		}
+		p.healedCNPGTargets[breakerKey] = cand.pvcKey
 
 		if evErr := k8sevents.EmitNormalEvent(ctx, p.CS, k8sevents.WarningEvent{
 			Name:      k8sevents.TruncatedEventName("cnpg-primary-resize-recycle", pod.Namespace+"/"+pod.Name, now),

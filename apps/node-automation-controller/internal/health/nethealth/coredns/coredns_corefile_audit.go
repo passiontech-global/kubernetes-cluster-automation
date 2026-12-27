@@ -37,7 +37,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -46,6 +48,8 @@ const (
 	coreDNSConfigMapName                  = "coredns"
 	coreDNSCorefileKey                    = "Corefile"
 	coreDNSCorefileEventReason            = "CoreDNSCorefileRisk"
+	coreDNSNegativeCacheEventReason       = "CoreDNSNegativeCacheUnbounded"
+	coreDNSLoopDetectedEventReason        = "CoreDNSLoopDetected"
 	coreDNSCorefileEventCool              = 6 * time.Hour
 	corefileReasonAutopath                = "autopath_kubernetes"
 	corefileReasonForwardNoLoop           = "forward_resolv_conf_missing_loop"
@@ -53,12 +57,15 @@ const (
 	corefileReasonUnboundedDenial         = "cache_unbounded_denial"
 	corefileReasonMemoryHigh              = "coredns_memory_high"
 	corefileReasonOOMKilled               = "coredns_oom_killed"
+	corefileReasonLoopDetected            = "coredns_loop_detected"
 	corefileReasonCiliumDropCorrelation   = "cilium_ingress_policy_drop_correlation"
 	coreDNSMaxSafeDenialCap               = 10000
 	coreDNSMaxSafeDenialTTL               = 60 * time.Second
 	coreDNSDefaultCacheTTL                = 3600 * time.Second
 	coreDNSMemoryHighRatio                = 0.80
 	coreDNSOOMRecentWindow                = 30 * time.Minute
+	coreDNSLoopLogTailLines               = int64(100)
+	coreDNSLoopLogSinceSec                = int64(900)
 	coreDNSPodMemoryQuery                 = `max by (namespace, pod) (container_memory_working_set_bytes{namespace="kube-system",pod=~"coredns.*",container!="POD",container!=""})`
 	coreDNSCiliumIngressPolicyDropQuery   = `sum(increase(cilium_drop_count_total{reason=~".*Policy denied.*",direction="INGRESS"}[10m]))`
 	coreDNSCorrelatedErrTimeoutSignalProm = `(sum(increase(coredns_dns_responses_total{rcode=~"SERVFAIL|REFUSED"}[10m])) or vector(0)) + (sum(increase(coredns_forward_healthcheck_failures_total[10m])) or vector(0)) + (sum(increase(coredns_proxy_healthcheck_failures_total[10m])) or vector(0)) + (sum(increase(coredns_forward_max_concurrent_rejects_total[10m])) or vector(0))`
@@ -66,7 +73,7 @@ const (
 
 var coreDNSConfigRiskGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 	Name: "node_automation_coredns_config_risk",
-	Help: "1 while kube-system/coredns carries a hazardous Corefile/memory/drop posture (autopath_kubernetes, forward_resolv_conf_missing_loop, cache_missing_serve_stale, cache_unbounded_denial, coredns_memory_high, coredns_oom_killed, cilium_ingress_policy_drop_correlation).",
+	Help: "1 while kube-system/coredns carries a hazardous Corefile/memory/drop posture (autopath_kubernetes, forward_resolv_conf_missing_loop, cache_missing_serve_stale, cache_unbounded_denial, coredns_memory_high, coredns_oom_killed, coredns_loop_detected, cilium_ingress_policy_drop_correlation).",
 }, []string{"namespace", "name", "reason"})
 
 func init() {
@@ -98,7 +105,8 @@ func isStaticCorefileConfigRiskKey(key string, _ []string) bool {
 }
 
 func isCoreDNSOOMRiskKey(key string, _ []string) bool {
-	return strings.HasSuffix(key, "/"+corefileReasonOOMKilled)
+	return strings.HasSuffix(key, "/"+corefileReasonOOMKilled) ||
+		strings.HasSuffix(key, "/"+corefileReasonLoopDetected)
 }
 
 func isCoreDNSPromRiskKey(key string, _ []string) bool {
@@ -118,16 +126,35 @@ func (p *coreDNSForwardSaturationCheck) emitCorefileRiskFinding(
 	key := ns + "/" + name + "/" + reason
 	corefileRep.Flag(coreDNSConfigRiskGauge, key, []string{ns, name, reason})
 	summaryRep.Find(fmt.Sprintf("%s/%s (%s)", ns, name, reason))
+	evReason := coreDNSCorefileEventReason
+	switch reason {
+	case corefileReasonUnboundedDenial:
+		evReason = coreDNSNegativeCacheEventReason
+	case corefileReasonLoopDetected:
+		evReason = coreDNSLoopDetectedEventReason
+	}
 	ck := probefw.SelfHealKey(CheckNameCoreDNSForwardSaturation, "corefile/"+ns+"/"+name+"/"+reason)
 	probefw.EmitWarningDeduped(ctx, p.CS, log, &p.corefileEventCooldown, ck, coreDNSCorefileEventCool, now, k8sevents.WarningEvent{
 		Name:              k8sevents.TruncatedEventName("coredns-corefile."+name+"."+reason, key, now),
 		Namespace:         ns,
 		Regarding:         regarding,
-		Reason:            coreDNSCorefileEventReason,
+		Reason:            evReason,
 		Note:              note,
 		ReportingInstance: cmp.Or(p.Name, CheckNameCoreDNSForwardSaturation),
 		Now:               now,
 	})
+	if reason == corefileReasonLoopDetected {
+		heal.ResolvePolicy(ctx, p.Policy).Escalate(ctx, heal.EscalationEvent{
+			SourceModule:      CheckNameCoreDNSForwardSaturation,
+			Severity:          "critical",
+			GuardrailReason:   corefileReasonLoopDetected,
+			TargetKind:        regarding.Kind,
+			TargetNamespace:   regarding.Namespace,
+			TargetName:        regarding.Name,
+			EvidenceSummary:   note,
+			ManualRunbookHint: "Inspect node /etc/resolv.conf and kube-system/coredns Corefile `forward .` upstream to break the DNS forwarding loop.",
+		})
+	}
 }
 
 func (p *coreDNSForwardSaturationCheck) auditStaticCorefile(
@@ -242,22 +269,107 @@ func (p *coreDNSForwardSaturationCheck) auditCoreDNSPodOOM(
 		if !oom {
 			container, oom = containerRecentOOMKilled(pod.Status.InitContainerStatuses, now)
 		}
-		if !oom {
-			continue
+		if oom {
+			note := fmt.Sprintf("CoreDNS pod %s/%s container %s recently terminated with OOMKilled (risk of DNS cache eviction and query stalls)",
+				pod.Namespace, pod.Name, container)
+			p.emitCorefileRiskFinding(ctx, log, now, summaryRep, corefileRep,
+				pod.Namespace, pod.Name, corefileReasonOOMKilled, note,
+				corev1.ObjectReference{
+					APIVersion: "v1",
+					Kind:       "Pod",
+					Namespace:  pod.Namespace,
+					Name:       pod.Name,
+					UID:        pod.UID,
+				})
 		}
-		note := fmt.Sprintf("CoreDNS pod %s/%s container %s recently terminated with OOMKilled (risk of DNS cache eviction and query stalls)",
-			pod.Namespace, pod.Name, container)
-		p.emitCorefileRiskFinding(ctx, log, now, summaryRep, corefileRep,
-			pod.Namespace, pod.Name, corefileReasonOOMKilled, note,
-			corev1.ObjectReference{
-				APIVersion: "v1",
-				Kind:       "Pod",
-				Namespace:  pod.Namespace,
-				Name:       pod.Name,
-				UID:        pod.UID,
-			})
+
+		if loopDetail, detected := p.detectCoreDNSFatalLoop(ctx, pod, now); detected {
+			note := fmt.Sprintf("CoreDNS pod %s/%s hit FATAL plugin/loop (%s) — check node /etc/resolv.conf forwarding loop",
+				pod.Namespace, pod.Name, loopDetail)
+			p.emitCorefileRiskFinding(ctx, log, now, summaryRep, corefileRep,
+				pod.Namespace, pod.Name, corefileReasonLoopDetected, note,
+				corev1.ObjectReference{
+					APIVersion: "v1",
+					Kind:       "Pod",
+					Namespace:  pod.Namespace,
+					Name:       pod.Name,
+					UID:        pod.UID,
+				})
+		}
 	}
 	return byKey, true
+}
+
+func (p *coreDNSForwardSaturationCheck) detectCoreDNSFatalLoop(ctx context.Context, pod *corev1.Pod, now time.Time) (string, bool) {
+	wantPrevious := false
+	wantCurrent := false
+	for i := range pod.Status.ContainerStatuses {
+		cs := &pod.Status.ContainerStatuses[i]
+		if cs.State.Terminated != nil {
+			if hasCoreDNSLoopSignature(cs.State.Terminated.Message) {
+				return "termination message: plugin/loop", true
+			}
+			if cs.State.Terminated.ExitCode != 0 {
+				wantCurrent = true
+			}
+		}
+		if t := cs.LastTerminationState.Terminated; t != nil {
+			recent := t.FinishedAt.IsZero() || (now.Sub(t.FinishedAt.Time) >= -time.Minute && now.Sub(t.FinishedAt.Time) <= coreDNSOOMRecentWindow)
+			if recent && hasCoreDNSLoopSignature(t.Message) {
+				return "last termination message: plugin/loop", true
+			}
+			if recent && t.ExitCode != 0 {
+				wantPrevious = true
+			}
+		}
+		if cs.State.Waiting != nil && cs.State.Waiting.Reason == "CrashLoopBackOff" {
+			wantPrevious = true
+		}
+	}
+	if !wantPrevious && !wantCurrent {
+		return "", false
+	}
+	if p.coreDNSLogFn != nil {
+		text, err := p.coreDNSLogFn(ctx, pod)
+		if err == nil && hasCoreDNSLoopSignature(text) {
+			return "pod logs: FATAL plugin/loop", true
+		}
+		return "", false
+	}
+	if p.CS == nil {
+		return "", false
+	}
+	readLogs := func(previous bool) bool {
+		text, err := kube.ReadPodLogText(ctx, p.CS, pod, kube.PodLogOpts{
+			TailLines:    coreDNSLoopLogTailLines,
+			SinceSeconds: coreDNSLoopLogSinceSec,
+			MaxBytes:     probefw.LogMaxBytes,
+			Timeout:      probefw.LogTimeout,
+			Previous:     previous,
+		})
+		return err == nil && hasCoreDNSLoopSignature(text)
+	}
+	// CoreDNS exits immediately on plugin/loop without writing a termination
+	// log and sits in CrashLoopBackOff (State.Waiting), where current logs
+	// return 400 or empty. Prefer Previous:true whenever CrashLoopBackOff or
+	// LastTerminationState.Terminated is present, falling back to current logs
+	// when State.Terminated != nil.
+	if wantPrevious && readLogs(true) {
+		return "pod logs: FATAL plugin/loop", true
+	}
+	if wantCurrent && readLogs(false) {
+		return "pod logs: FATAL plugin/loop", true
+	}
+	return "", false
+}
+
+func hasCoreDNSLoopSignature(s string) bool {
+	if s == "" {
+		return false
+	}
+	lower := strings.ToLower(s)
+	return strings.Contains(lower, "plugin/loop") &&
+		(strings.Contains(lower, "fatal") || strings.Contains(lower, "loop (") || strings.Contains(lower, "detected"))
 }
 
 func (p *coreDNSForwardSaturationCheck) auditCoreDNSPromPosture(
@@ -289,12 +401,17 @@ func (p *coreDNSForwardSaturationCheck) auditCoreDNSPromPosture(
 	}
 
 	memQ := sw.At(0)
-	if memQ.Err != nil {
-		log.V(1).Info("coredns memory audit PromQL failed", "error", memQ.Err)
-		corefileRep.CarryLedgerTo(&p.corefileEmitted, "coredns memory query failed", summaryRep, func(k string, _ []string) bool {
+	if memQ.Err != nil || !podsOK {
+		reason := "coredns memory query failed"
+		if memQ.Err != nil {
+			log.V(1).Info("coredns memory audit PromQL failed", "error", memQ.Err)
+		} else {
+			reason = "coredns pod list unavailable"
+		}
+		corefileRep.CarryLedgerTo(&p.corefileEmitted, reason, summaryRep, func(k string, _ []string) bool {
 			return strings.HasSuffix(k, "/"+corefileReasonMemoryHigh)
 		})
-	} else if podsOK {
+	} else {
 		type memHit struct {
 			pod   *corev1.Pod
 			bytes float64

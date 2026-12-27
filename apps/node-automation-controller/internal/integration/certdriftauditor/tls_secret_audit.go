@@ -137,6 +137,9 @@ func (a *certDriftAuditor) auditTLSSecrets(ctx context.Context) error {
 	)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
+			a.liveRunSecretForbidden = true
+			a.liveRunSecretMeta = secretMeta
+			a.liveRunSecretSet = true
 			log.V(1).Info("skip: TLS Secret list forbidden (403) — least-privilege RBAC")
 			return nil
 		}

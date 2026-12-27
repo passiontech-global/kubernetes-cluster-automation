@@ -35,6 +35,12 @@ const (
 	// DefaultCtrSnapshotter is the k0s default containerd snapshotter.
 	DefaultCtrSnapshotter = "overlayfs"
 	defaultCtrRPCTimeout  = 15 * time.Second
+	// defaultCtrGCSyncTimeout bounds synchronous lease-delete GC passes which
+	// can take longer than routine metadata RPCs on a full content store.
+	defaultCtrGCSyncTimeout = 60 * time.Second
+	// defaultCtrGCLeaseExpire attaches a containerd.io/gc.expire deadline to
+	// the temporary GC lease so a crash or RPC timeout can never leak a lease.
+	defaultCtrGCLeaseExpire = 5 * time.Minute
 	// defaultCtrMaxRecvMsgSize raises gRPC's 4 MiB default so large nodes
 	// with hundreds of containers/images don't hit ResourceExhausted.
 	defaultCtrMaxRecvMsgSize = 64 << 20
@@ -139,9 +145,13 @@ func (c *CtrClient) dropConn(conn *grpc.ClientConn) {
 }
 
 func (c *CtrClient) rpcCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return c.rpcCtxWithTimeout(ctx, c.timeout)
+}
+
+func (c *CtrClient) rpcCtxWithTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	cancel := func() {}
-	if c.timeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, c.timeout)
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, timeout)
 	}
 	return metadata.AppendToOutgoingContext(ctx, "containerd-namespace", c.namespace), cancel
 }
@@ -229,6 +239,58 @@ func (c *CtrClient) AbortIngest(ctx context.Context, ref string) error {
 		Ref: ref,
 	})
 	return c.wrapErr(conn, "content.Abort", err)
+}
+
+// ListActiveIngests returns the set of active content ingest references
+// reported by containerd's Content.ListStatuses RPC.
+func (c *CtrClient) ListActiveIngests(ctx context.Context) (map[string]bool, error) {
+	conn, err := c.getConn()
+	if err != nil {
+		return nil, err
+	}
+	rctx, cancel := c.rpcCtx(ctx)
+	defer cancel()
+	resp, err := contentv1.NewContentClient(conn).ListStatuses(rctx, &contentv1.ListStatusesRequest{})
+	if err != nil {
+		return nil, c.wrapErr(conn, "content.ListStatuses", err)
+	}
+	active := make(map[string]bool, len(resp.GetStatuses()))
+	for _, st := range resp.GetStatuses() {
+		if ref := strings.TrimSpace(st.GetRef()); ref != "" {
+			active[ref] = true
+		}
+	}
+	return active, nil
+}
+
+// PruneContent triggers a synchronous containerd garbage-collection pass
+// over gRPC by creating a temporary lease and deleting it with Sync=true.
+// (Upstream `ctr` has no `content prune` subcommand; deleting a lease with
+// Sync=true is containerd's native synchronous GC trigger.)
+func (c *CtrClient) PruneContent(ctx context.Context) error {
+	conn, err := c.getConn()
+	if err != nil {
+		return err
+	}
+	rctx, cancel := c.rpcCtxWithTimeout(ctx, max(c.timeout, defaultCtrGCSyncTimeout))
+	defer cancel()
+	lc := leasesv1.NewLeasesClient(conn)
+	now := time.Now()
+	id := fmt.Sprintf("nha-gc-sync-%d", now.UnixNano())
+	expireAt := now.Add(defaultCtrGCLeaseExpire).UTC().Format(time.RFC3339)
+	if _, err := lc.Create(rctx, &leasesv1.CreateRequest{
+		ID:     id,
+		Labels: map[string]string{"containerd.io/gc.expire": expireAt},
+	}); err != nil {
+		if st, ok := status.FromError(err); !ok || st.Code() != codes.AlreadyExists {
+			return c.wrapErr(conn, "leases.Create", err)
+		}
+	}
+	_, err = lc.Delete(rctx, &leasesv1.DeleteRequest{
+		ID:   id,
+		Sync: true,
+	})
+	return c.wrapErr(conn, "leases.Delete(sync)", err)
 }
 
 // ContentAges streams content store metadata and computes age relative to now.

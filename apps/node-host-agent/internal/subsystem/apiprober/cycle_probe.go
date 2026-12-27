@@ -108,7 +108,7 @@ func (p *Prober) probeBackends(ctx context.Context, backends []backend,
 				primaryFresh++
 			}
 		}
-		if res.verdict.probeErr && res.updated.discovered && !res.updated.vip() && !states[idx].drained {
+		if res.verdict.probeErr && res.updated.discovered && !res.updated.vip() && !states[idx].drained && res.updated.up() {
 			probeErrPrimary++
 		}
 	}

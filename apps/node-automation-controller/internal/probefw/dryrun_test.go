@@ -69,4 +69,35 @@ func TestDryRunEnforcementInProbefw(t *testing.T) {
 			t.Fatalf("DryRunActionsTotal = %v, want %v", after, before+1)
 		}
 	})
+
+	t.Run("dry-run RefundGrant and DeletePodHealOutcome do not steal live sibling grant", func(t *testing.T) {
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(1, 10*time.Minute)
+		pol.ConfigureGlobalDisruptionBudget(heal.GlobalDisruptionBudgetConfig{
+			Enabled: true, Enforce: true, MaxMutations: 1, Window: 15 * time.Minute, CoolOff: 15 * time.Minute,
+		})
+		pol.ConfigureDryRun(false, map[string]bool{"dry-check": true})
+
+		pod := ownedPod("apps", "app-1", "u1", true, false)
+		cs := fake.NewSimpleClientset(&pod)
+		d := NewDeps("cluster-health-probes", cs, testhelp.NewDynamicClient(), nil, Config{})
+		d.Policy = pol
+
+		liveCtx := heal.WithModule(t.Context(), "live-check")
+		if ok, _ := d.HealAllowed(liveCtx, logr.Discard(), heal.GateOpts{Key: "live/1", Now: now}); !ok {
+			t.Fatal("live check grant must succeed")
+		}
+		// Dry-run sibling calls RefundGrant and DeletePodHealOutcome at the same now.
+		dryCtx := heal.WithModule(t.Context(), "dry-check")
+		d.RefundGrant(dryCtx, now)
+		if out := d.DeletePodHealOutcome(dryCtx, logr.Discard(), PodHealOpts{
+			Check: "dry-check", Pod: &pod, Cooldown: time.Hour, Now: now,
+		}); out != DeleteDryRun {
+			t.Fatalf("DeletePodHealOutcome under dry-run = %v, want DeleteDryRun", out)
+		}
+		// Live sibling's budget slot must still be consumed (next live check denied).
+		if ok, _ := d.HealAllowed(liveCtx, logr.Discard(), heal.GateOpts{Key: "live/2", Now: now.Add(time.Second)}); ok {
+			t.Fatal("dry-run refund stole live sibling's fleet/disruption grant")
+		}
+	})
 }

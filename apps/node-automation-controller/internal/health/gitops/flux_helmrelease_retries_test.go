@@ -5,10 +5,12 @@ package gitops
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -253,5 +255,33 @@ func TestMaybePatchHRRetrySuppressedDoesNotStampCooldownOrOverlay(t *testing.T) 
 	}
 	if got := kube.EffectiveAnno(sctx, hr, kube.AnnoFluxRequestedAt); got != "" {
 		t.Fatalf("suppressed patch polluted sweep overlay with requestedAt=%q", got)
+	}
+}
+
+func TestFluxHRRetries403FoldsCarriedRBACFindings(t *testing.T) {
+	now := time.Now()
+	hr := shHR("apps", "hr-rbac", "False", "UpgradeFailed",
+		`deployments.apps is forbidden: User "system:serviceaccount:apps:deployer" cannot update resource`,
+		now.Add(-20*time.Minute))
+	forbidHR := false
+	dyn := probetest.OpDyn(hr)
+	dyn.PrependReactor("list", "helmreleases", func(ktesting.Action) (bool, runtime.Object, error) {
+		if forbidHR {
+			return true, nil, apierrors.NewForbidden(hrRetryGVR.GroupResource(), "", nil)
+		}
+		return false, nil, nil
+	})
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	p.Now = func() time.Time { return now }
+	chk := NewFluxHRRetriesCheck(p)
+
+	res1 := probetest.Drive(t, t.Context(), p, chk)
+	if res1.Pass || !strings.Contains(res1.Why, "impersonation rbac-403") {
+		t.Fatalf("sweep 1 expected FAIL with impersonation rbac-403, got %+v", res1)
+	}
+	forbidHR = true
+	res2 := probetest.Drive(t, t.Context(), p, chk)
+	if res2.Pass || !strings.Contains(res2.Why, "impersonation rbac-403") {
+		t.Fatalf("sweep 2 on 403 expected carried FAIL folding rbacRep into Why, got %+v", res2)
 	}
 }

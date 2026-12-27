@@ -216,7 +216,13 @@ func (s *Sweeper) tripPolicyWithFlux(ctx context.Context, snap *guardstate.Snaps
 	log.Info("PATCH: circuit-breaking CEL policy to failurePolicy=Ignore",
 		"kind", p.Kind, "policy", p.Name, "reason", reason)
 	var patched *policyView
-	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+	tripCtx := ctx
+	if fluxKind == "" {
+		// Emergency Fail -> Ignore flip is a Tier-0 anti-deadlock breaker
+		// exempt from managedFields revert-war enforcement.
+		tripCtx = heal.WithTier0Emergency(ctx)
+	}
+	executed, err := heal.PatchObject(tripCtx, heal.MutationOpts{
 		CS:       g.CS,
 		Obj:      p.Object,
 		Action:   "trip-cel-policy",
@@ -287,14 +293,14 @@ func (s *Sweeper) restorePolicy(ctx context.Context, snap *guardstate.Snapshot,
 		},
 	}, json.FormatNilMapAsNull(true))
 	if err != nil {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundFleetBudget(ctx, now)
 		return false, false, fmt.Errorf("marshal CEL restore patch %s: %w", p.key(), err)
 	}
 
 	log.Info("PATCH: restoring CEL policy to failurePolicy=Fail",
 		"kind", p.Kind, "policy", p.Name)
 	var patched *policyView
-	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+	executed, err := heal.PatchObject(heal.WithTier0Emergency(ctx), heal.MutationOpts{
 		CS:            g.CS,
 		Obj:           p.Object,
 		Action:        "restore-cel-policy",

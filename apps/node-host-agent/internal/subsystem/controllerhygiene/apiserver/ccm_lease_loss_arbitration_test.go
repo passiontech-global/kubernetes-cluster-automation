@@ -88,8 +88,14 @@ func TestCCMLeaseLossDrainArbitrationRespectsOtherOwner(t *testing.T) {
 	if strings.Contains(gotCmds, "enable server api_local_back/ctl-01") {
 		t.Fatalf("must NOT enable primary while apiprober owns lock:\n%s", gotCmds)
 	}
+	// Because apiprober did NOT claim konnectivity_local_back, ccm_lease_loss
+	// immediately re-enables its sole-owned companion instead of leaving it in
+	// MAINT for an extra RecoverCycles window.
 	if !strings.Contains(gotCmds, "enable server konnectivity_local_back/ctl-01") {
-		t.Fatalf("expected companion with 0 remaining owners to re-enable:\n%s", gotCmds)
+		t.Fatalf("expected immediate re-enable of sole-owned companion:\n%s", gotCmds)
+	}
+	if got := ledger.Owners("konnectivity_local_back", "ctl-01"); len(got) != 0 {
+		t.Fatalf("sole-owned companion claim should be cleared after immediate re-enable, got %v", got)
 	}
 	if got := ledger.Owners("api_local_back", "ctl-01"); !slices.Equal(got, []string{hoststate.HAProxyOwnerAPIProber}) {
 		t.Fatalf("remaining primary owners=%v want [apiprober]", got)
@@ -431,6 +437,68 @@ func TestCCMLeaseLossPostRebootAndHAProxyRestartLiveStatCheck(t *testing.T) {
 		mu.Unlock()
 		if !slices.Contains(afterCmds, "disable server api_local_back/ctl-01") {
 			t.Fatalf("expected re-disable after HAProxy restart cleared MAINT, cmds=%v", afterCmds)
+		}
+	})
+
+	t.Run("primary_held_by_foreign_owner_keeps_sole_owned_companion_claim", func(t *testing.T) {
+		e := fixture(t)
+		ledger := hoststate.NewHAProxyDrainLedger(e.Cfg.WatchdogStateDir)
+		e.H.DrainLedger = ledger
+		e.H.Cfg.HAProxyDialFn = func(_ context.Context, _ string) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			go func() {
+				defer func() { _ = c2.Close() }()
+				line, err := bufio.NewReader(c2).ReadString('\n')
+				if err != nil {
+					return
+				}
+				if strings.TrimSpace(line) == "show stat" {
+					_, _ = c2.Write([]byte("# pxname,svname,status,addr\n" +
+						"api_local_back,ctl-01,UP,10.0.0.1:6443\n" +
+						"api_local_back,ctl-02,UP,10.0.0.2:6443\n"))
+				}
+			}()
+			return c1, nil
+		}
+		e.H.Cfg.CCMLeaseLoss = cdeps.CCMLeaseLossConfig{
+			Enabled:           true,
+			Window:            30 * time.Minute,
+			MaxFailures:       2,
+			Mode:              "enforce",
+			RecoverCycles:     1,
+			SocketPath:        "/unused",
+			BackendName:       "api_local_back",
+			CompanionBackends: []string{"konn_back", "join_back"},
+			ServerName:        "ctl-01",
+			DrainLedger:       ledger,
+		}
+		e.H.Cfg.Hub.PeerAPI = "https://10.0.0.2:6443"
+
+		chk := cdepstest.Check[*apiserver.CCMLeaseLossCheck](e.H, cdeps.CheckCCMLeaseLoss)
+		e.Journal = "cloud-controller-manager: Failed to renew lease kube-system/cloud-controller-manager: err\n" +
+			"cloud-controller-manager: Failed to renew lease kube-system/cloud-controller-manager: err\n"
+		chk.Run(context.Background())
+
+		// Foreign owner claims primary + konn_back, but NOT join_back.
+		if err := ledger.EnterFrom("api_local_back", "ctl-01", hoststate.HAProxyOwnerAPIProber); err != nil {
+			t.Fatal(err)
+		}
+		if err := ledger.EnterFrom("konn_back", "ctl-01", hoststate.HAProxyOwnerAPIProber); err != nil {
+			t.Fatal(err)
+		}
+
+		// CCM recovers while primary is held by apiprober.
+		e.Now = e.Now.Add(35 * time.Minute)
+		e.Journal = "2026-12-06T00:35:00Z ctl-01 k0s: clean"
+		chk.Run(context.Background())
+
+		// Shared companion konn_back releases ccm-lease-loss claim.
+		if got := ledger.Owners("konn_back", "ctl-01"); !slices.Equal(got, []string{hoststate.HAProxyOwnerAPIProber}) {
+			t.Fatalf("shared companion owners=%v want [apiprober]", got)
+		}
+		// Sole-owned companion join_back is immediately re-enabled and cleared.
+		if got := ledger.Owners("join_back", "ctl-01"); len(got) != 0 {
+			t.Fatalf("sole-owned companion should be immediately re-enabled and cleared: owners=%v", got)
 		}
 	})
 }

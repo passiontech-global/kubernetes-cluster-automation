@@ -2,7 +2,9 @@ package providers
 
 import (
 	"bytes"
+	"context"
 	json "encoding/json/v2"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -191,13 +193,23 @@ func TestDatahubPostThenGetAndIPResolution(t *testing.T) {
 
 func TestVirtualizorLifecycle(t *testing.T) {
 	status := "1"
+	var sawPoweroffPOST bool
+	var poweroffRawQuery string
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		if q.Get("apikey") != "vk" || q.Get("apipass") != "vp" || q.Get("api") != "json" {
+		if r.Method == http.MethodPost {
+			_ = r.ParseForm()
+		}
+		getParam := func(k string) string {
+			if r.Method == http.MethodPost {
+				return r.PostForm.Get(k)
+			}
+			return r.URL.Query().Get(k)
+		}
+		if getParam("apikey") != "vk" || getParam("apipass") != "vp" || getParam("api") != "json" {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		switch q.Get("act") {
+		switch getParam("act") {
 		case "listvs":
 			_ = json.MarshalWrite(w, map[string]any{
 				"vs": map[string]any{
@@ -209,14 +221,18 @@ func TestVirtualizorLifecycle(t *testing.T) {
 				},
 			})
 		case "start":
-			if q.Get("do") == "1" {
+			if getParam("do") == "1" {
 				status = "1"
 				_, _ = w.Write([]byte(`{"done":true}`))
 				return
 			}
 			_ = json.MarshalWrite(w, map[string]any{"status": status})
 		case "poweroff":
-			if q.Get("do") == "1" {
+			if r.Method == http.MethodPost {
+				sawPoweroffPOST = true
+				poweroffRawQuery = r.URL.RawQuery
+			}
+			if getParam("do") == "1" {
 				status = "0"
 				_, _ = w.Write([]byte(`{"done":true}`))
 				return
@@ -240,6 +256,9 @@ func TestVirtualizorLifecycle(t *testing.T) {
 
 	if err := sess.SetPowerStatus(t.Context(), "datahub-gsw-controller-nonprod-01", "off"); err != nil {
 		t.Fatalf("poweroff: %v", err)
+	}
+	if !sawPoweroffPOST || poweroffRawQuery != "" {
+		t.Fatalf("expected poweroff via POST with empty query string, got post=%v rawQuery=%q", sawPoweroffPOST, poweroffRawQuery)
 	}
 	st, err := sess.GetPowerStatus(t.Context(), "103.186.101.25")
 	if err != nil || st != fencing.PowerOff {
@@ -519,7 +538,12 @@ func TestVirtualizorTLSAndDoneVariants(t *testing.T) {
 	var doneVal any = true
 
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Query().Get("act") {
+		act := r.URL.Query().Get("act")
+		if r.Method == http.MethodPost {
+			_ = r.ParseForm()
+			act = r.PostForm.Get("act")
+		}
+		switch act {
 		case "listvs":
 			_ = json.MarshalWrite(w, map[string]any{
 				"vs": map[string]any{
@@ -842,8 +866,12 @@ func TestSessionCachesPlugToIDCyclingNoRepagination(t *testing.T) {
 		var mu sync.Mutex
 
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			q := r.URL.Query()
-			switch q.Get("act") {
+			act := r.URL.Query().Get("act")
+			if r.Method == http.MethodPost {
+				_ = r.ParseForm()
+				act = r.PostForm.Get("act")
+			}
+			switch act {
 			case "listvs":
 				listCalls.Add(1)
 				_ = json.MarshalWrite(w, map[string]any{
@@ -1209,7 +1237,12 @@ func TestProvidersIdempotentSetPowerStatusFA2(t *testing.T) {
 			mu.Lock()
 			cur := status
 			mu.Unlock()
-			switch r.URL.Query().Get("act") {
+			act := r.URL.Query().Get("act")
+			if r.Method == http.MethodPost {
+				_ = r.ParseForm()
+				act = r.PostForm.Get("act")
+			}
+			switch act {
 			case "listvs":
 				_ = json.MarshalWrite(w, map[string]any{
 					"vs": map[string]any{"54": map[string]any{"vpsid": "54", "hostname": "n1", "status": cur}},
@@ -1330,7 +1363,12 @@ func TestProvidersSingleProbeOnFailureViaFencingRunFA2(t *testing.T) {
 	t.Run("virtualizor_genuine_failure_probes_status_once", func(t *testing.T) {
 		var statusCalls atomic.Int32
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Query().Get("act") {
+			act := r.URL.Query().Get("act")
+			if r.Method == http.MethodPost {
+				_ = r.ParseForm()
+				act = r.PostForm.Get("act")
+			}
+			switch act {
 			case "listvs":
 				_ = json.MarshalWrite(w, map[string]any{
 					"vs": map[string]any{"54": map[string]any{"vpsid": "54", "hostname": "n1", "status": "1"}},
@@ -1364,4 +1402,209 @@ func TestProvidersSingleProbeOnFailureViaFencingRunFA2(t *testing.T) {
 			t.Fatalf("virtualizor GetPowerStatus (act=start) calls on SetPowerStatus failure = %d, want 1", got)
 		}
 	})
+}
+
+func TestVirtualizorPostWithSafeGetFallback(t *testing.T) {
+	t.Run("fallback_on_method_incompatible_status", func(t *testing.T) {
+		for _, postStatus := range []int{http.StatusMethodNotAllowed, http.StatusNotImplemented} {
+			var methods []string
+			var mu sync.Mutex
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Query().Get("act") == "listvs" {
+					_ = json.MarshalWrite(w, map[string]any{"vs": map[string]any{"54": map[string]any{"vpsid": "54", "hostname": "n1", "status": 1}}})
+					return
+				}
+				mu.Lock()
+				methods = append(methods, r.Method)
+				mu.Unlock()
+				if r.Method == http.MethodPost {
+					w.WriteHeader(postStatus)
+					return
+				}
+				if r.URL.Query().Get("act") == "poweroff" && r.URL.Query().Get("apikey") == "vk" && r.URL.Query().Get("apipass") == "vp" {
+					_ = json.MarshalWrite(w, map[string]any{"done": 1})
+					return
+				}
+				http.Error(w, "bad fallback", http.StatusBadRequest)
+			}))
+
+			var errBuf bytes.Buffer
+			sess, err := connectVirtualizor(fencing.WithStderr(t.Context(), &errBuf), map[string]string{
+				"api-url":  srv.URL,
+				"api-key":  "vk",
+				"api-pass": "vp",
+				"action":   "off",
+			})
+			if err != nil {
+				t.Fatalf("postStatus=%d connect: %v", postStatus, err)
+			}
+			if err := sess.SetPowerStatus(fencing.WithCallerIdempotencyCheck(t.Context()), "n1", "off"); err != nil {
+				t.Fatalf("postStatus=%d fallback off failed: %v", postStatus, err)
+			}
+			_ = sess.Close()
+			srv.Close()
+
+			mu.Lock()
+			got := strings.Join(methods, ",")
+			mu.Unlock()
+			if got != "POST,GET" {
+				t.Fatalf("postStatus=%d methods = %q, want POST,GET", postStatus, got)
+			}
+			if !strings.Contains(errBuf.String(), "falling back to GET") {
+				t.Fatalf("postStatus=%d expected GET fallback warning, got %q", postStatus, errBuf.String())
+			}
+		}
+	})
+
+	t.Run("no_fallback_on_bad_request_or_not_found", func(t *testing.T) {
+		for _, postStatus := range []int{http.StatusBadRequest, http.StatusNotFound} {
+			var methods []string
+			var mu sync.Mutex
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Query().Get("act") == "listvs" {
+					_ = json.MarshalWrite(w, map[string]any{"vs": map[string]any{"54": map[string]any{"vpsid": "54", "hostname": "n1", "status": 1}}})
+					return
+				}
+				mu.Lock()
+				methods = append(methods, r.Method)
+				mu.Unlock()
+				w.WriteHeader(postStatus)
+			}))
+
+			var errBuf bytes.Buffer
+			sess, err := connectVirtualizor(fencing.WithStderr(t.Context(), &errBuf), map[string]string{
+				"api-url":  srv.URL,
+				"api-key":  "vk",
+				"api-pass": "vp",
+				"action":   "off",
+			})
+			if err != nil {
+				t.Fatalf("postStatus=%d connect: %v", postStatus, err)
+			}
+			if err := sess.SetPowerStatus(fencing.WithCallerIdempotencyCheck(t.Context()), "n1", "off"); err == nil {
+				_ = sess.Close()
+				srv.Close()
+				t.Fatalf("postStatus=%d expected error without GET fallback", postStatus)
+			}
+			_ = sess.Close()
+			srv.Close()
+
+			mu.Lock()
+			got := strings.Join(methods, ",")
+			mu.Unlock()
+			if got != "POST" {
+				t.Fatalf("postStatus=%d methods = %q, want POST only (no GET fallback)", postStatus, got)
+			}
+			if strings.Contains(errBuf.String(), "falling back to GET") {
+				t.Fatalf("postStatus=%d unexpected GET fallback warning: %q", postStatus, errBuf.String())
+			}
+		}
+	})
+
+	t.Run("no_fallback_on_auth_or_server_errors", func(t *testing.T) {
+		for _, postStatus := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable} {
+			var powerCalls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Query().Get("act") == "listvs" {
+					_ = json.MarshalWrite(w, map[string]any{"vs": map[string]any{"54": map[string]any{"vpsid": "54", "hostname": "n1", "status": 1}}})
+					return
+				}
+				powerCalls.Add(1)
+				w.WriteHeader(postStatus)
+			}))
+
+			sess, err := connectVirtualizor(t.Context(), map[string]string{
+				"api-url":  srv.URL,
+				"api-key":  "vk",
+				"api-pass": "vp",
+				"action":   "off",
+			})
+			if err != nil {
+				t.Fatalf("postStatus=%d connect: %v", postStatus, err)
+			}
+			if err := sess.SetPowerStatus(fencing.WithCallerIdempotencyCheck(t.Context()), "n1", "off"); err == nil {
+				t.Fatalf("postStatus=%d expected error", postStatus)
+			}
+			_ = sess.Close()
+			srv.Close()
+			if got := powerCalls.Load(); got != 1 {
+				t.Fatalf("postStatus=%d powerCalls = %d, want 1 (must not fall back to GET)", postStatus, got)
+			}
+		}
+	})
+}
+
+func TestContaboCheckAuthGatedByAction(t *testing.T) {
+	var listCalls atomic.Int32
+	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"access_token":"tok"}`))
+	}))
+	defer authSrv.Close()
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/compute/instances":
+			listCalls.Add(1)
+			_ = json.MarshalWrite(w, map[string]any{
+				"_pagination": map[string]any{"totalPages": 1},
+				"data":        []map[string]any{{"instanceId": 100, "name": "n1", "status": "running"}},
+			})
+		case "/compute/instances/100":
+			_ = json.MarshalWrite(w, map[string]any{
+				"data": []map[string]any{{"instanceId": 100, "name": "n1", "status": "running"}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apiSrv.Close()
+
+	var out, errBuf bytes.Buffer
+	code := fencing.Run(t.Context(), ContaboSpec(), []string{
+		"--api-url", apiSrv.URL,
+		"--auth-url", authSrv.URL,
+		"--client-id", "cid",
+		"--client-secret", "csec",
+		"--username", "u",
+		"--password", "p",
+		"--plug", "n1",
+		"-o", "status",
+	}, "v1.0.0", nil, &out, &errBuf)
+	if code != fencing.ExitOK {
+		t.Fatalf("contabo status failed: code=%d err=%s", code, errBuf.String())
+	}
+	if got := listCalls.Load(); got != 1 {
+		t.Fatalf("contabo status listCalls = %d, want 1 (CheckAuth must be skipped for non-monitor)", got)
+	}
+
+	listCalls.Store(0)
+	code = fencing.Run(t.Context(), ContaboSpec(), []string{
+		"--api-url", apiSrv.URL,
+		"--auth-url", authSrv.URL,
+		"--client-id", "cid",
+		"--client-secret", "csec",
+		"--username", "u",
+		"--password", "p",
+		"-o", "monitor",
+	}, "v1.0.0", nil, &out, &errBuf)
+	if code != fencing.ExitOK || listCalls.Load() != 1 {
+		t.Fatalf("contabo monitor = (code=%d, calls=%d), want (0, 1)", code, listCalls.Load())
+	}
+}
+
+func TestTolerateAlreadyInStateDoesNotSuppressAuthErrors(t *testing.T) {
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		orig := &fenceprobe.HTTPError{StatusCode: code}
+		probed := false
+		err := tolerateAlreadyInState(t.Context(), "off", orig, func(context.Context) (fencing.PowerState, error) {
+			probed = true
+			return fencing.PowerOff, nil
+		})
+		if !errors.Is(err, orig) {
+			t.Fatalf("HTTP %d: expected original auth error, got %v", code, err)
+		}
+		if probed {
+			t.Fatalf("HTTP %d: should not probe status on auth error", code)
+		}
+	}
 }

@@ -17,6 +17,7 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -704,4 +705,57 @@ func TestWriteStormSuspendParentKustomizationAndFluxPatchGate(t *testing.T) {
 			t.Fatal("expected a-child-hr skipped after z-parent-ks suspended")
 		}
 	})
+}
+
+func TestWriteStormPerObject403ContinuesAndKeepsReliefArmed(t *testing.T) {
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	// Suspend loop: 403 on first Kustomization must continue and suspend the second.
+	ksDeny := fluxKS("alpha", "ks-deny", false, nil, true)
+	ksAllow := fluxKS("beta", "ks-allow", false, nil, true)
+	dynSusp := probetest.OpDyn(ksDeny, ksAllow)
+	dynSusp.PrependReactor("patch", "kustomizations", func(a ktesting.Action) (bool, runtime.Object, error) {
+		pa := a.(ktesting.PatchAction)
+		if pa.GetName() == "ks-deny" {
+			return true, nil, apierrors.NewForbidden(k8smeta.GVRFluxKustomization.GroupResource(), "ks-deny", errors.New("rbac"))
+		}
+		return false, nil, nil
+	})
+	dSusp, _ := stormDeps(t, 200, 3, nil)
+	dSusp.Dyn = dynSusp
+	probetest.FreezeNow(dSusp, base)
+	chSusp := stormCheck(dSusp, true)
+	chSusp.mc.FirstSeen().Seed("storm", base.Add(-writeStormMinAge-time.Minute))
+	_ = probetest.Drive(t, t.Context(), dSusp, chSusp)
+	gotAllow, _ := dynSusp.Resource(k8smeta.GVRFluxKustomization).Namespace("beta").Get(t.Context(), "ks-allow", metav1.GetOptions{})
+	if susp, _, _ := unstructured.NestedBool(gotAllow.Object, "spec", "suspend"); !susp {
+		t.Fatal("expected ks-allow suspended despite 403 on ks-deny")
+	}
+
+	// Restore loop: 403 on first Kustomization must continue to restore second AND keep reliefDue armed.
+	stamp := map[string]string{kube.AnnoWriteStormSuspendedBy: "2026-11-09T00:00:00Z"}
+	ksDenyR := fluxKS("alpha", "ks-deny", true, stamp, false)
+	ksAllowR := fluxKS("beta", "ks-allow", true, stamp, false)
+	dynRest := probetest.OpDyn(ksDenyR, ksAllowR)
+	dynRest.PrependReactor("patch", "kustomizations", func(a ktesting.Action) (bool, runtime.Object, error) {
+		pa := a.(ktesting.PatchAction)
+		if pa.GetName() == "ks-deny" {
+			return true, nil, apierrors.NewForbidden(k8smeta.GVRFluxKustomization.GroupResource(), "ks-deny", errors.New("rbac"))
+		}
+		return false, nil, nil
+	})
+	dRest, _ := stormDeps(t, 1, 0.05, nil)
+	dRest.Dyn = dynRest
+	probetest.FreezeNow(dRest, base)
+	chRest := stormCheck(dRest, true)
+	chRest.suspended = true
+	chRest.reliefDue = true
+	_ = probetest.Drive(t, t.Context(), dRest, chRest)
+	gotAllowR, _ := dynRest.Resource(k8smeta.GVRFluxKustomization).Namespace("beta").Get(t.Context(), "ks-allow", metav1.GetOptions{})
+	if susp, _, _ := unstructured.NestedBool(gotAllowR.Object, "spec", "suspend"); susp {
+		t.Fatal("expected ks-allow restored despite 403 on ks-deny")
+	}
+	if !chRest.reliefDue {
+		t.Fatal("expected reliefDue to remain armed when ks-deny returned 403")
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math"
 	"strconv"
 	"time"
 
@@ -238,7 +239,11 @@ func (r *Reporter) upsertHealthLease(
 	leases := r.cfg.Client.CoordinationV1().Leases(namespace)
 	holder := r.cfg.NodeName
 	microNow := metav1.NewMicroTime(now.UTC())
-	durSec := int32(max(int64((hbInterval * 5).Seconds()), int64(defaultHealthLeaseDuration.Seconds())))
+	durSec64 := max(int64((hbInterval * 5).Seconds()), int64(defaultHealthLeaseDuration.Seconds()))
+	if durSec64 > math.MaxInt32 {
+		durSec64 = math.MaxInt32
+	}
+	durSec := int32(durSec64)
 	nodeLabel := nodecond.HealthReportNodeLabelValue(r.cfg.NodeName)
 
 	applyDesired := func(l *coordv1.Lease) {

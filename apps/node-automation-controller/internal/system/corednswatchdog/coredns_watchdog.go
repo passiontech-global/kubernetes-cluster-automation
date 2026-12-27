@@ -198,10 +198,16 @@ func newCoreDNSWatchdog(d shared.Deps) *coreDNSWatchdog {
 		verdict: d.Maintenance,
 		cs:      d.CS,
 		dyn:     d.Dyn,
-		http:    &http.Client{Timeout: 5 * time.Second, Transport: hosthttpx.PooledTransport(16, nil)},
-		queue:   d.Name,
-		now:     shared.SystemClock,
-		census:  d.Census,
+		http: &http.Client{
+			Timeout:   5 * time.Second,
+			Transport: hosthttpx.PooledTransport(16, nil),
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		queue:  d.Name,
+		now:    shared.SystemClock,
+		census: d.Census,
 	}
 	w.nodeReader = d.CachedClient()
 	if kube.KubeSystemPodInformerEnabled() {
@@ -264,6 +270,7 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 	// L1 local-remediation yield without pinning the full pod list.
 	podMap := map[string]*corev1.Pod{}
 	totalPods := 0
+	livePods := map[string]bool{}
 	var crashLoopPods []*corev1.Pod
 	loopUID := map[string]types.UID{}
 	// The loop-recovery cooldown and target breaker are node-keyed —
@@ -276,6 +283,7 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 		p := &podItems[i]
 		if p.DeletionTimestamp == nil {
 			totalPods++
+			livePods[p.Name] = true
 			if p.Spec.NodeName != "" {
 				scheduledLoopNodes["loop-node/"+p.Spec.NodeName] = true
 			}
@@ -384,21 +392,10 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 	w.podHeals.PruneExpired(w.nowTime(), corednsCooldownS*time.Second)
 	w.nxdomainHeals.PruneExpired(w.nowTime(), corednsCooldownS*time.Second)
 	w.reloadFailedEvents.PruneExpired(w.nowTime(), corednsReloadFailedEventCooldown)
-	for name := range w.reloadFailedPrev {
-		if _, ok := podIP[name]; !ok {
-			delete(w.reloadFailedPrev, name)
-		}
-	}
-	for name := range w.reloadFailedActive {
-		if _, ok := podIP[name]; !ok {
-			delete(w.reloadFailedActive, name)
-		}
-	}
-	for name := range w.reloadFailedZeroStreak {
-		if _, ok := podIP[name]; !ok {
-			delete(w.reloadFailedZeroStreak, name)
-		}
-	}
+	// Prune reload-failure baseline/inhibit state against ALL live
+	// non-terminating CoreDNS pods (not just Ready podIPs) so a single
+	// readiness blip does not wipe reloadFailedPrev and lose counter deltas.
+	w.pruneReloadFailedState(livePods)
 	stale := map[string]bool{}
 
 	// ===== Layer 1: log fast-path =====

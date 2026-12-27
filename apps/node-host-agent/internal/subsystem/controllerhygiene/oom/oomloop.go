@@ -27,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -97,7 +98,7 @@ func (c *LoopCheck) Run(_ context.Context) {
 			d = maxOOMKillBurst
 		}
 		f, ferr := os.OpenFile(killsPath,
-			os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+			os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 		if ferr == nil {
 			line := strconv.FormatInt(now, 10) + "\n"
 			for i := int64(0); i < d; i++ {
@@ -184,22 +185,30 @@ func (c *LoopCheck) Run(_ context.Context) {
 // spiral this loop exists to break (kine must die FIRST so the
 // apiserver survives each refill).
 func (c *LoopCheck) reassertShields() {
-	c.setAdj("kube-apiserver", c.d.Cfg.OOMLoop.APIServerShieldAdj)
-	c.setAdj("kine", c.d.Cfg.OOMLoop.KineShieldAdj)
+	_ = c.setAdj("kube-apiserver", c.d.Cfg.OOMLoop.APIServerShieldAdj)
+	_ = c.setAdj("kine", c.d.Cfg.OOMLoop.KineShieldAdj)
 }
 
 // unshieldOOM drops the apiserver/kine oom_score_adj shield when the
 // latch file is present — loop-clear AND every non-enforce mode (a
 // mode flip must not strand an enforce-era shield on the processes
 // forever). why joins the log line ("oom-loop <why> — unshield ...").
+// Keeps FileOOMShielded on disk if any unshield write fails so a later
+// cycle retries instead of stranding the shield permanently.
 func (c *LoopCheck) unshieldOOM(dir, why string) {
 	if _, err := os.Stat(filepath.Join(dir, cdeps.FileOOMShielded)); err != nil {
 		return
 	}
 	c.d.State.AppendLog(fmt.Sprintf(
 		"oom-loop %s — unshield kube-apiserver/kine (oom_score_adj=0)", why))
-	c.setAdj("kube-apiserver", 0)
-	c.setAdj("kine", 0)
+	errAPI := c.setAdj("kube-apiserver", 0)
+	errKine := c.setAdj("kine", 0)
+	if errAPI != nil || errKine != nil {
+		c.d.State.AppendLogWarn(fmt.Sprintf(
+			"oomloop: unshield incomplete (apiserver=%v kine=%v) — keeping %s to retry next cycle",
+			errAPI, errKine, cdeps.FileOOMShielded))
+		return
+	}
 	c.d.State.ResetCounter(cdeps.FileOOMShielded)
 	c.d.Actions.WithLabelValues(cdeps.CheckOOMLoop, "unshield").Inc()
 }
@@ -259,23 +268,56 @@ func (c *LoopCheck) pruneKills(killsPath string, now int64) int {
 	return len(kept)
 }
 
-// setAdj writes oom_score_adj for the first process named comm —
-// `pgrep -x <comm> | head -1` + `echo adj > /proc/pid/oom_score_adj`.
-// Idempotent and silent when the process is absent (the shell's
-// `|| return 0` / `|| true`). The lookup is cgroup-scoped: a
-// same-named process outside k0scontroller.service (foreign
-// daemon, recycled pid) must never get its adj rewritten.
-func (c *LoopCheck) setAdj(comm string, adj int) {
-	pid := c.d.FindProcByCommInCgroup(comm, cdeps.K0sControllerCgroupSubstr)
+// findLiveProcInCgroup scans /proc directly (bypassing procCycleCache,
+// which may have been populated before storelocal.NewPool killed/restarted
+// kine or blocked up to 100s) and returns the lowest matching PID plus its
+// live /proc/<pid>/stat starttime.
+func (c *LoopCheck) findLiveProcInCgroup(comm, cgroupSubstr string) (int, string) {
+	pids, err := c.d.Proc.PIDs()
+	if err != nil {
+		return 0, ""
+	}
+	slices.Sort(pids)
+	for _, pid := range pids {
+		liveComm, liveStart, ok := c.d.Proc.Identity(pid)
+		if !ok || liveComm != comm {
+			continue
+		}
+		if !c.d.Proc.CgroupContains(pid, cgroupSubstr) {
+			continue
+		}
+		return pid, liveStart
+	}
+	return 0, ""
+}
+
+// setAdj writes oom_score_adj for the first live process named comm inside
+// k0scontroller.service. Bypasses procCycleCache and re-verifies live
+// (comm, cgroup, starttime) immediately before writing oom_score_adj so a
+// recycled PID can never have its oom_score_adj rewritten. Returns nil when
+// the process is absent or the write succeeds, and an error on write failure.
+func (c *LoopCheck) setAdj(comm string, adj int) error {
+	pid, startTime := c.findLiveProcInCgroup(comm, cdeps.K0sControllerCgroupSubstr)
 	if pid == 0 {
-		return
+		return nil
+	}
+	// Re-verify live (comm, cgroup, starttime) immediately before writing.
+	curComm, curStart, ok := c.d.Proc.Identity(pid)
+	if !ok || curComm != comm || (startTime != "" && curStart != startTime) ||
+		!c.d.Proc.CgroupContains(pid, cdeps.K0sControllerCgroupSubstr) {
+		c.d.State.AppendLogWarn(fmt.Sprintf(
+			"oomloop: pid=%d identity changed before oom_score_adj=%d write (want comm=%s start=%s, got comm=%s start=%s) — skipped",
+			pid, adj, comm, startTime, curComm, curStart))
+		return nil
 	}
 	if err := os.WriteFile(c.d.Proc.File(pid, "oom_score_adj"),
-		[]byte(strconv.Itoa(adj)), 0o644); err != nil {
+		[]byte(strconv.Itoa(adj)), 0o600); err != nil {
 		// A swallowed write failure leaves the shield half-applied
 		// and invisible — surface it once per call (per cycle).
 		c.d.State.AppendLogWarn(fmt.Sprintf(
 			"oomloop: write oom_score_adj=%d comm=%s pid=%d failed: %v",
 			adj, comm, pid, err))
+		return err
 	}
+	return nil
 }

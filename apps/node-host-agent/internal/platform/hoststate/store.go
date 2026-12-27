@@ -250,7 +250,7 @@ func (s *Store) SetLatchMeta(name, meta string) {
 		s.shared.ramMu.Unlock()
 		return
 	}
-	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
+	if err := os.MkdirAll(s.Dir, 0o750); err != nil {
 		s.shared.ramMu.Lock()
 		if s.shared.ramMeta == nil {
 			s.shared.ramMeta = map[string]string{}
@@ -409,7 +409,7 @@ func (s *Store) enterLocked(name string) bool {
 			if epoch <= 0 {
 				epoch = s.Now().Unix()
 			}
-			if os.MkdirAll(s.Dir, 0o755) == nil && writeEpochFile(p, epoch) == nil {
+			if os.MkdirAll(s.Dir, 0o750) == nil && writeEpochFile(p, epoch) == nil {
 				s.shared.ramMu.Lock()
 				delete(s.shared.ramEpochs, key)
 				s.shared.ramMu.Unlock()
@@ -433,7 +433,7 @@ func (s *Store) flushRAMMetaLocked(name string) {
 	if meta == "" {
 		return
 	}
-	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
+	if err := os.MkdirAll(s.Dir, 0o750); err != nil {
 		return
 	}
 	if err := fsx.WriteFileAtomic(mp, meta+"\n"); err != nil {
@@ -673,7 +673,7 @@ func (s *Store) WriteString(name, val string) error {
 	}
 	s.shared.mu.Lock()
 	defer s.shared.mu.Unlock()
-	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
+	if err := os.MkdirAll(s.Dir, 0o750); err != nil {
 		return err
 	}
 	return fsx.WriteFileAtomic(filepath.Join(s.Dir, name), val+"\n")

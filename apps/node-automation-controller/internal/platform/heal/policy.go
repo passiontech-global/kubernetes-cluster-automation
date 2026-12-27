@@ -59,6 +59,15 @@ type Policy struct {
 	registryFreeze   atomic.Pointer[registryFreezeState]
 
 	statefulQuorum StatefulQuorumGate
+
+	safetyMu sync.Mutex
+	safety   crossProcessSafetyState
+
+	disruptionMu           sync.Mutex
+	disruption             atomic.Pointer[globalDisruptionBudget]
+	disruptionReadyWorkers int
+	disruptionBudgetHook   func(GlobalDisruptionBudgetSignal)
+	disruptionOscHook      func(CrossControllerOscillationSignal)
 }
 
 var defaultPolicy Policy
@@ -144,11 +153,64 @@ func (p *Policy) budgetGate(now time.Time) bool {
 	return false
 }
 
-// RefundGrant hands one grant back to p's budget at now.
-func (p *Policy) RefundGrant(now time.Time) {
+func (p *Policy) refundFleetBudgetOnly(now time.Time) {
 	if b := p.budget.Load(); b != nil {
 		b.Refund(now)
 	}
+}
+
+// RefundFleetBudget hands one grant back to p's fleet budget at now
+// (no-op under dry-run context where heal.Allowed consumed no grant).
+func (p *Policy) RefundFleetBudget(ctx context.Context, now time.Time) {
+	if p == nil {
+		p = &defaultPolicy
+	}
+	if p.IsDryRunContext(ctx) {
+		return
+	}
+	p.refundFleetBudgetOnly(now)
+}
+
+// RefundGrant hands one grant back to p's fleet budget and workload
+// disruption budget at now (no-op when p has global dry-run enabled).
+// Callers with a context should prefer RefundGrantForAction(ctx, action, now)
+// or RefundFleetBudget(ctx, now) so module-scoped dry-run and cordon/recovery
+// buckets are respected.
+func (p *Policy) RefundGrant(now time.Time) {
+	if p == nil {
+		p = &defaultPolicy
+	}
+	if p.IsDryRunModule("") {
+		return
+	}
+	p.refundFleetBudgetOnly(now)
+	p.RefundGlobalDisruptionBudget(DisruptionKindWorkload, now)
+}
+
+// RefundGrantForAction hands one grant back to p's fleet budget and the
+// unified disruption budget bucket matching action (no-op under dry-run
+// context where heal.Allowed consumed no grant). For Tier-0 emergency
+// contexts or recovery uncordon/untaint actions (which skip
+// CheckGlobalDisruptionBudget in heal.Allowed), only the fleet budget is
+// refunded. Never crosses buckets: cordon/taint actions refund only
+// DisruptionKindNodeCordon; all other actions refund only
+// DisruptionKindWorkload.
+func (p *Policy) RefundGrantForAction(ctx context.Context, action string, now time.Time) {
+	if p == nil {
+		p = &defaultPolicy
+	}
+	if p.IsDryRunContext(ctx) {
+		return
+	}
+	p.refundFleetBudgetOnly(now)
+	if IsTier0Emergency(ctx) || isNodeRecoveryAction(action) {
+		return
+	}
+	if isNodeCordonOrTaintAction(action) {
+		p.RefundGlobalDisruptionBudget(DisruptionKindNodeCordon, now)
+		return
+	}
+	p.RefundGlobalDisruptionBudget(DisruptionKindWorkload, now)
 }
 
 // ConfigureTargetBreaker installs a per-(module,targetKey) circuit breaker on p.
@@ -221,28 +283,58 @@ func (p *Policy) SetPartitionGuardHook(fn func(PartitionGuardSignal)) {
 	}
 }
 
-// ObserveClusterNodes feeds a live node snapshot into p's partition guard.
+// ObserveClusterNodes feeds a live node snapshot into p's partition guard
+// and updates the Ready worker count used by the unified disruption budget.
 func (p *Policy) ObserveClusterNodes(nodes []corev1.Node, now time.Time) {
 	if g := p.partition.Load(); g != nil {
 		g.ObserveNodes(nodes, now)
 	}
+	_, ready := FleetCapacityFromNodes(nodes)
+	p.disruptionMu.Lock()
+	p.disruptionReadyWorkers = ready
+	dg := p.disruption.Load()
+	p.disruptionMu.Unlock()
+	if dg != nil {
+		dg.setReadyWorkers(ready)
+		// Proactively clear an expired cool-off so GlobalDisruptionBudgetExhausted
+		// resets to 0 on node observation sweeps even when no new heals execute.
+		dg.status(now)
+	}
 }
 
 // PartitionFrozen reports whether p's partition guard currently freezes
-// destructive heals cluster-wide.
+// destructive heals cluster-wide (failing closed in -mode=healer when
+// cross-process safety verdicts are stale or unreadable).
 func (p *Policy) PartitionFrozen() (bool, string) {
-	if g := p.partition.Load(); g != nil {
+	g := p.partition.Load()
+	now := time.Now()
+	if g != nil {
+		now = g.nowTime()
+	}
+	if !p.IsCrossProcessSafetyFresh(now) {
+		return true, ReasonSafetyVerdictsStale
+	}
+	if g != nil {
 		return g.Status()
 	}
 	return false, ""
 }
 
 // CurrentPartitionFrozen returns the last computed frozen state of p's
-// partition guard without recomputing TTL expiries or invoking hooks.
+// partition guard (including fail-closed cross-process safety staleness in
+// -mode=healer) without recomputing TTL expiries or invoking hooks.
 // Safe to call from inside a PartitionGuardHook without re-entrant deadlocks.
 func (p *Policy) CurrentPartitionFrozen() (bool, string) {
-	if g := p.partition.Load(); g != nil {
-		return g.CurrentFrozen()
+	g := p.partition.Load()
+	now := time.Now()
+	if g != nil {
+		now = g.nowTime()
+		if frozen, reason := g.CurrentFrozen(); frozen {
+			return true, reason
+		}
+	}
+	if !p.isCrossProcessSafetyFreshNoNotify(now) {
+		return true, ReasonSafetyVerdictsStale
 	}
 	return false, ""
 }

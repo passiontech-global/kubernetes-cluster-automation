@@ -355,16 +355,43 @@ func TestMainManagerStartFails(t *testing.T) {
 	}
 }
 
-// The DefaultTransform wired into cache.Options must strip
-// managedFields on every cached type and additionally nil
-// .Status.Images on Nodes — the two biggest informer-memory items
-// no module reads. Other objects pass through otherwise untouched.
+// The DefaultTransform wired into cache.Options must compact
+// managedFields to {Manager, Time} on every cached type (preserving
+// heal.CheckExternalRevertWar / heal.FluxManagerOf while dropping
+// FieldsV1 bulk) and additionally nil .Status.Images on Nodes.
+// Other objects pass through otherwise untouched.
 func TestDefaultCacheTransform(t *testing.T) {
-	t.Run("node loses images and managedFields", func(t *testing.T) {
+	ts := metav1.NewTime(time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC))
+	makeEntry := func(mgr string) metav1.ManagedFieldsEntry {
+		return metav1.ManagedFieldsEntry{
+			Manager:     mgr,
+			Operation:   metav1.ManagedFieldsOperationApply,
+			APIVersion:  "v1",
+			Time:        &ts,
+			FieldsType:  "FieldsV1",
+			FieldsV1:    &metav1.FieldsV1{Raw: []byte(`{"f:metadata":{"f:labels":{}}}`)},
+			Subresource: "status",
+		}
+	}
+	assertCompacted := func(t *testing.T, got []metav1.ManagedFieldsEntry, wantMgr string) {
+		t.Helper()
+		if len(got) != 1 {
+			t.Fatalf("managedFields len = %d, want 1 (%+v)", len(got), got)
+		}
+		e := got[0]
+		if e.Manager != wantMgr || e.Time == nil || !e.Time.Time.Equal(ts.Time) {
+			t.Fatalf("managedFields entry {Manager, Time} not preserved: %+v", e)
+		}
+		if e.FieldsV1 != nil || e.FieldsType != "" || e.Operation != "" || e.APIVersion != "" || e.Subresource != "" {
+			t.Fatalf("managedFields entry not compacted: %+v", e)
+		}
+	}
+
+	t.Run("node loses images and compacts managedFields to Manager+Time", func(t *testing.T) {
 		n := &corev1.Node{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:          "n1",
-				ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "kubelet"}},
+				ManagedFields: []metav1.ManagedFieldsEntry{makeEntry("karpenter")},
 			},
 			Status: corev1.NodeStatus{
 				Images: []corev1.ContainerImage{{Names: []string{"img:latest"}}},
@@ -384,20 +411,18 @@ func TestDefaultCacheTransform(t *testing.T) {
 		if got.Status.Images != nil {
 			t.Fatalf("Status.Images not stripped: %+v", got.Status.Images)
 		}
-		if got.GetManagedFields() != nil {
-			t.Fatalf("managedFields not stripped: %+v", got.GetManagedFields())
-		}
+		assertCompacted(t, got.GetManagedFields(), "karpenter")
 		if got.Name != "n1" || len(got.Status.Conditions) != 1 {
 			t.Fatalf("transform mangled the node: %+v", got)
 		}
 	})
 
-	t.Run("non-node keeps its fields, loses managedFields", func(t *testing.T) {
+	t.Run("non-node keeps its fields and compacts managedFields", func(t *testing.T) {
 		s := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:          "passiontech-pipeline",
 				Namespace:     "fluent-system",
-				ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "fluent-operator"}},
+				ManagedFields: []metav1.ManagedFieldsEntry{makeEntry("helm-controller")},
 			},
 			Data: map[string][]byte{"k": []byte("v")},
 		}
@@ -412,16 +437,14 @@ func TestDefaultCacheTransform(t *testing.T) {
 		if string(got.Data["k"]) != "v" {
 			t.Fatal("transform mangled secret data")
 		}
-		if got.GetManagedFields() != nil {
-			t.Fatal("managedFields not stripped on a non-Node object")
-		}
+		assertCompacted(t, got.GetManagedFields(), "helm-controller")
 	})
 
-	t.Run("tombstone re-wraps node with preserved key and strips fields", func(t *testing.T) {
+	t.Run("tombstone re-wraps node with preserved key, strips images, and compacts managedFields", func(t *testing.T) {
 		n := &corev1.Node{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:          "n-del",
-				ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "kubelet"}},
+				ManagedFields: []metav1.ManagedFieldsEntry{makeEntry("kubelet")},
 			},
 			Status: corev1.NodeStatus{
 				Images: []corev1.ContainerImage{{Names: []string{"img:latest"}}},
@@ -448,9 +471,7 @@ func TestDefaultCacheTransform(t *testing.T) {
 		if got.Status.Images != nil {
 			t.Fatalf("Status.Images not stripped: %+v", got.Status.Images)
 		}
-		if got.GetManagedFields() != nil {
-			t.Fatalf("managedFields not stripped: %+v", got.GetManagedFields())
-		}
+		assertCompacted(t, got.GetManagedFields(), "kubelet")
 	})
 
 	t.Run("tombstone with nil Obj stays wrapped safely", func(t *testing.T) {
@@ -882,5 +903,17 @@ func TestRunPprofBindAddressEmptyEnvDisablesListener(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "loopback") {
 		t.Fatalf("unexpected loopback validation error: %v", err)
+	}
+}
+
+func TestRunHealerRejectsEmptySafetyVerdictsLeaseName(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_SAFETY_VERDICTS_LEASE_NAME", "")
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "nonexistent"))
+	err := run(t.Context(), []string{"-mode=healer"})
+	if err == nil {
+		t.Fatal("expected error when NODE_AUTOMATION_SAFETY_VERDICTS_LEASE_NAME is empty in -mode=healer")
+	}
+	if !strings.Contains(err.Error(), "NODE_AUTOMATION_SAFETY_VERDICTS_LEASE_NAME") {
+		t.Fatalf("err = %v, want explicit NODE_AUTOMATION_SAFETY_VERDICTS_LEASE_NAME error", err)
 	}
 }

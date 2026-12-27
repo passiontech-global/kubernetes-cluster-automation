@@ -129,6 +129,15 @@ func (c *Collector) maybeGrowConntrackHashsize(ctx context.Context) {
 		// NEVER shrink hashsize.
 		return
 	}
+	if c.wr.tried.CooledDown(c.cfg.ConntrackHashsizeFile, hostWriteRetryInterval, c.cfg.Clock.Now()) {
+		return
+	}
+	if c.holdLocalAction(ctx) {
+		c.state.SuspectLog("conntrack-hashsize-grow-hold",
+			"suspect: nf_conntrack hashsize grow held during cluster maintenance",
+			time.Hour)
+		return
+	}
 	if c.attemptHostWrite(ctx, c.cfg.ConntrackHashsizeFile, strconv.FormatUint(target, 10)) {
 		c.state.AppendLog(fmt.Sprintf("%sgrew nf_conntrack hashsize %d->%d (max=%d)",
 			latchdefs.ActionPrefix, buckets, target, limit))
@@ -213,6 +222,15 @@ func (c *Collector) maybeRestoreClocksource(ctx context.Context) {
 	if !available["kvm-clock"] {
 		return
 	}
+	if c.wr.tried.CooledDown(c.cfg.ClocksourceCurrentFile, hostWriteRetryInterval, c.cfg.Clock.Now()) {
+		return
+	}
+	if c.holdLocalAction(ctx) {
+		c.state.SuspectLog("clocksource-restore-hold",
+			"suspect: kvm-clock restore held during cluster maintenance",
+			time.Hour)
+		return
+	}
 	if c.attemptHostWrite(ctx, c.cfg.ClocksourceCurrentFile, "kvm-clock\n") {
 		c.state.Exit(latchdefs.LatchClocksourceUnstable, nil)
 		logger().Warn("hostmetrics: clocksource drifted to "+current+
@@ -236,6 +254,15 @@ func (c *Collector) maybeBumpAIOMax(ctx context.Context) {
 	bumped := mx * 2
 	if bumped > aioMaxTarget {
 		bumped = aioMaxTarget
+	}
+	if c.wr.tried.CooledDown(c.cfg.aioMaxFile, hostWriteRetryInterval, c.cfg.Clock.Now()) {
+		return
+	}
+	if c.holdLocalAction(ctx) {
+		c.state.SuspectLog("aio-max-bump-hold",
+			"suspect: aio-max-nr bump held during cluster maintenance",
+			time.Hour)
+		return
 	}
 	if c.attemptHostWrite(ctx, c.cfg.aioMaxFile, strconv.FormatUint(bumped, 10)) {
 		logger().Warn("hostmetrics: aio-max-nr bumped",

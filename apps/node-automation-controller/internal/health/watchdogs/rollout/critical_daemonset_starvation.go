@@ -42,6 +42,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -169,6 +170,10 @@ func compatLabelsForNode(n *corev1.Node) map[string]string {
 func runCriticalDaemonSetStarvation(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
 	dss, err := sc.Deps.AllDaemonSets(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			sc.Log.V(1).Info("critical-daemonset-starvation daemonset list skipped (403)", "error", err)
+			return sc.CarryFinish("daemonset list forbidden (403)")
+		}
 		return sc.CarryInfraFinish("daemonset list error", fmt.Errorf("list daemonsets: %w", err))
 	}
 	healCandidates := map[string][]string{} // dsKey → deprecated keys
@@ -248,6 +253,10 @@ func healCompatLabels(ctx context.Context, sc *probefw.SweepContext, candidates 
 
 	nodes, err := deps.AllNodes(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("critical DS starvation node census skipped (403)", "error", err)
+			return
+		}
 		deps.IncError(ctx)
 		log.Info("WARN: critical DS starvation node census failed", "error", err)
 		return
@@ -321,6 +330,11 @@ func healCompatLabels(ctx context.Context, sc *probefw.SweepContext, candidates 
 				return perr
 			})
 			if err != nil {
+				if apierrors.IsForbidden(err) {
+					log.V(1).Info("critical DS starvation compat-label patch skipped (403)",
+						"node", np.name, "daemonset", key, "error", err)
+					break
+				}
 				deps.IncError(ctx)
 				log.Error(err, "critical DS starvation compat-label patch failed",
 					"node", np.name, "daemonset", key)

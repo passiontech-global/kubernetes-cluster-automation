@@ -346,3 +346,45 @@ func TestQuotaPressureGCListErrorGaugeRecoveryAndCountJobsBatch(t *testing.T) {
 		t.Fatalf("expected 0 quotaPressureGCGauge series after recovery (no gauge leak), got %d", cnt)
 	}
 }
+
+func TestSelectSupersededHelmTargetsRejectsNonHelmSecrets(t *testing.T) {
+	makeSec := func(name string, typ corev1.SecretType, labels map[string]string) *corev1.Secret {
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: name, Labels: labels},
+			Type:       typ,
+		}
+	}
+	// Non-Helm Opaque secrets with sh.helm.release.v1.* prefix must be ignored.
+	opaque1 := makeSec("sh.helm.release.v1.fake.v1", corev1.SecretTypeOpaque, map[string]string{"owner": "helm", "name": "fake", "status": "superseded", "version": "1"})
+	opaque2 := makeSec("sh.helm.release.v1.fake.v2", corev1.SecretTypeOpaque, map[string]string{"owner": "helm", "name": "fake", "status": "superseded", "version": "2"})
+	opaque3 := makeSec("sh.helm.release.v1.fake.v3", corev1.SecretTypeOpaque, map[string]string{"owner": "helm", "name": "fake", "status": "superseded", "version": "3"})
+	opaque4 := makeSec("sh.helm.release.v1.fake.v4", corev1.SecretTypeOpaque, map[string]string{"owner": "helm", "name": "fake", "status": "superseded", "version": "4"})
+
+	// Missing owner=helm label must be ignored even with empty Type (PartialObjectMetadata).
+	noOwner1 := makeSec("sh.helm.release.v1.noown.v1", "", map[string]string{"name": "noown", "status": "superseded", "version": "1"})
+	noOwner2 := makeSec("sh.helm.release.v1.noown.v2", "", map[string]string{"name": "noown", "status": "superseded", "version": "2"})
+	noOwner3 := makeSec("sh.helm.release.v1.noown.v3", "", map[string]string{"name": "noown", "status": "superseded", "version": "3"})
+	noOwner4 := makeSec("sh.helm.release.v1.noown.v4", "", map[string]string{"name": "noown", "status": "superseded", "version": "4"})
+
+	// PartialObjectMetadata (Type=="") without sh.helm.release.v1. prefix must be ignored.
+	badPrefix1 := makeSec("app-secret-1", "", map[string]string{"owner": "helm", "name": "bp", "status": "superseded", "version": "1"})
+	badPrefix2 := makeSec("app-secret-2", "", map[string]string{"owner": "helm", "name": "bp", "status": "superseded", "version": "2"})
+	badPrefix3 := makeSec("app-secret-3", "", map[string]string{"owner": "helm", "name": "bp", "status": "superseded", "version": "3"})
+	badPrefix4 := makeSec("app-secret-4", "", map[string]string{"owner": "helm", "name": "bp", "status": "superseded", "version": "4"})
+
+	// Legitimate Helm release secrets (empty Type from PartialObjectMetadata + prefix + owner=helm) ARE selected.
+	real1 := makeSec("sh.helm.release.v1.good.v1", "", map[string]string{"owner": "helm", "name": "good", "status": "superseded", "version": "1"})
+	real2 := makeSec("sh.helm.release.v1.good.v2", "", map[string]string{"owner": "helm", "name": "good", "status": "superseded", "version": "2"})
+	real3 := makeSec("sh.helm.release.v1.good.v3", "", map[string]string{"owner": "helm", "name": "good", "status": "superseded", "version": "3"})
+	real4 := makeSec("sh.helm.release.v1.good.v4", "", map[string]string{"owner": "helm", "name": "good", "status": "superseded", "version": "4"})
+
+	targets := selectSupersededHelmTargets([]*corev1.Secret{
+		opaque1, opaque2, opaque3, opaque4,
+		noOwner1, noOwner2, noOwner3, noOwner4,
+		badPrefix1, badPrefix2, badPrefix3, badPrefix4,
+		real1, real2, real3, real4,
+	})
+	if len(targets) != 1 || targets[0].secret.Name != "sh.helm.release.v1.good.v1" {
+		t.Fatalf("selectSupersededHelmTargets = %+v, want only sh.helm.release.v1.good.v1", targets)
+	}
+}

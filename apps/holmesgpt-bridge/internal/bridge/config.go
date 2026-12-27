@@ -17,6 +17,7 @@ type Config struct {
 	WebhookAuthToken             string
 	SelfHealWebhookAuthToken     string
 	AllowUnauthenticatedWebhooks bool
+	TrustedProxyCIDRs            string
 	ClusterName                  string
 	TelegramChatID               string
 	TelegramThreadID             string
@@ -28,6 +29,7 @@ type Config struct {
 	ClusterStateURL              string
 	DedupTTL                     time.Duration
 	QueueMaxSize                 int
+	QueueFullHTTP503             bool
 	MinInvestigationInterval     time.Duration
 	RateLimitCooldown            time.Duration
 	TelegramMinInterval          time.Duration
@@ -49,6 +51,8 @@ func ConfigFromEnv() Config {
 	webhookAuthToken := strings.TrimSpace(envx.String("WEBHOOK_AUTH_TOKEN", ""))
 	selfHealWebhookAuthToken := strings.TrimSpace(envx.String("SELFHEAL_WEBHOOK_AUTH_TOKEN", ""))
 	allowUnauthWebhooks := envx.Bool("ALLOW_UNAUTHENTICATED_WEBHOOKS", false)
+	trustedProxyCIDRs := strings.TrimSpace(envx.String("TRUSTED_PROXY_CIDRS", ""))
+	queueFullHTTP503 := envx.Bool("QUEUE_FULL_HTTP_503", false)
 	cluster := strings.TrimSpace(envx.String("CLUSTER_NAME", "nonprod"))
 	if cluster == "" {
 		cluster = "nonprod"
@@ -96,6 +100,7 @@ func ConfigFromEnv() Config {
 		WebhookAuthToken:             webhookAuthToken,
 		SelfHealWebhookAuthToken:     selfHealWebhookAuthToken,
 		AllowUnauthenticatedWebhooks: allowUnauthWebhooks,
+		TrustedProxyCIDRs:            trustedProxyCIDRs,
 		ClusterName:                  cluster,
 		TelegramChatID:               chatID,
 		TelegramThreadID:             threadID,
@@ -107,6 +112,7 @@ func ConfigFromEnv() Config {
 		ClusterStateURL:              clusterStateURL,
 		DedupTTL:                     time.Duration(dedupTTLSec) * time.Second,
 		QueueMaxSize:                 queueSize,
+		QueueFullHTTP503:             queueFullHTTP503,
 		MinInvestigationInterval:     parseFloatSec(envx.String("MIN_INVESTIGATION_INTERVAL_SEC", ""), 0, 0),
 		RateLimitCooldown:            parseFloatSec(envx.String("RATE_LIMIT_COOLDOWN_SEC", ""), 120*time.Second, 0),
 		TelegramMinInterval:          parseFloatSec(envx.String("TELEGRAM_MIN_INTERVAL_SEC", ""), 0, 0),

@@ -372,19 +372,22 @@ func (r *Runner) statfsHostMount(ctx context.Context, mp string) (procfs.StatfsM
 	if !joined {
 		go func() {
 			var st unix.Statfs_t
-			err := fn(cpath, &st)
+			var err error
+			defer func() {
+				flight.st = st
+				flight.err = err
+
+				r.xfsFrag.mu.Lock()
+				if r.xfsFrag.inflight[mp] == flight {
+					delete(r.xfsFrag.inflight, mp)
+				}
+				r.xfsFrag.mu.Unlock()
+				close(flight.done)
+			}()
+			err = fn(cpath, &st)
 			if err != nil && cpath != mp {
 				err = fn(mp, &st)
 			}
-			flight.st = st
-			flight.err = err
-
-			r.xfsFrag.mu.Lock()
-			if r.xfsFrag.inflight[mp] == flight {
-				delete(r.xfsFrag.inflight, mp)
-			}
-			r.xfsFrag.mu.Unlock()
-			close(flight.done)
 		}()
 	}
 

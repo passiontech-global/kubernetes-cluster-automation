@@ -15,6 +15,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/k0sconfig"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/cdeps"
 )
 
@@ -68,7 +69,7 @@ func (c *DriftCheck) readExternalAddressCached() string {
 	if cfgPath == "" {
 		return ""
 	}
-	resolved, err := k0sconfig.ConfinedHostPath(c.d.Cfg.HostRoot, cfgPath)
+	resolved, err := procfs.ResolveConfinedHostPath(c.d.Cfg.HostRoot, cfgPath)
 	if err != nil {
 		return ""
 	}
@@ -94,7 +95,7 @@ func (c *DriftCheck) readExternalAddressCached() string {
 func (c *DriftCheck) verifyKonnectivityLiveTLS(ctx context.Context, addr string, liveCert *x509.Certificate) {
 	extAddr := c.readExternalAddressCached()
 	if liveCert == nil {
-		if extAddr == "" || c.d.Cfg.TLSCertFn == nil {
+		if c.d.Cfg.TLSCertFn == nil {
 			return
 		}
 		cert, err := c.d.Cfg.TLSCertFn(ctx, addr)

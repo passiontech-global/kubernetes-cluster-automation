@@ -116,7 +116,16 @@ func regexReplaceBounded(entry *regexEntry, s, repl string) (string, error) {
 	if isLit {
 		return replaceLiteralBounded(s, lit, repl)
 	}
-	if isEmpty && !hasExpand {
+	if isEmpty {
+		// Handle empty-match regexes (OpEmptyMatch) explicitly so
+		// scanRegexBatches' !isEmpty precondition always holds.
+		if hasExpand {
+			var eb strings.Builder
+			if err := expandStringBounded(re, &eb, repl, "", []int{0, 0}); err != nil {
+				return "", err
+			}
+			repl = eb.String()
+		}
 		return replaceEmptyBounded(s, repl)
 	}
 	if isLinePrefix {

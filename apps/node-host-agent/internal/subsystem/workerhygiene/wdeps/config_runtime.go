@@ -45,6 +45,9 @@ type RuntimeConfig struct {
 	StaleMountUmountEnabled bool
 	// P14: strictly opt-in runaway-stateless pod PID/inotify shedder (default false).
 	KernelResourceShedEnabled bool
+	// Wave 3 (#6/#14): strictly opt-in PDB-safe pod eviction for sustained cgroup v2
+	// memory.max file-backed page-cache direct-reclaim livelock (default false).
+	MemoryMaxLivelockEvictEnabled bool
 }
 
 const (
@@ -111,5 +114,6 @@ func (r *RuntimeConfig) envKnobs(hostPath func(string) string) []envx.Knob {
 			defaultEmptyDirMemoryUnboundedBytes),
 		envx.BoolKnob(envnames.EnvStaleMountUmountEnabled, &r.StaleMountUmountEnabled, false),
 		envx.BoolKnob(envnames.EnvKernelResourceShedEnabled, &r.KernelResourceShedEnabled, false),
+		envx.BoolKnob(envnames.EnvMemoryMaxLivelockEvictEnabled, &r.MemoryMaxLivelockEvictEnabled, false),
 	}
 }

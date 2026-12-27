@@ -146,19 +146,41 @@ func (p *Pruner) SweepTrash(ctx context.Context, openebsRoot string) error {
 	}
 
 	if len(pending) == 0 {
+		clear(p.seenTrash)
 		p.setTrashBytesFromCleaner(0, false)
 		return nil
 	}
 
-	// Publish trash_bytes > 0 immediately before draining and clear stale
-	// pre-wipe baggageclaim_bytes so concoursejanitor neither stamps an
-	// inflated baseline nor sees a stale pre-wipe gauge for up to 15m.
-	p.setTrashBytesFromCleaner(uint64(len(pending))*4096, true)
-	p.resetBaggageclaimOnTrash()
+	// Track previously observed .trash-* entries so a stuck directory
+	// (e.g. cross-device mount or EBUSY) does NOT repeatedly zero
+	// baggageclaim_bytes, bump trashGen, and force 500k-inode slow scans
+	// on every 15m Sweep. Only newly observed .trash-* dirs reset the
+	// pre-wipe gauge and slow-scan cadence.
+	curSet := make(map[string]struct{}, len(pending))
+	hasNewTrash := false
+	for _, item := range pending {
+		key := item.pvcName + "/" + item.name
+		curSet[key] = struct{}{}
+		if _, seen := p.seenTrash[key]; !seen {
+			hasNewTrash = true
+		}
+	}
+	p.seenTrash = curSet
+
+	if hasNewTrash {
+		// Publish trash_bytes > 0 immediately before draining and clear stale
+		// pre-wipe baggageclaim_bytes so concoursejanitor neither stamps an
+		// inflated baseline nor sees a stale pre-wipe gauge for up to 15m.
+		p.setTrashBytesFromCleaner(uint64(len(pending))*4096, true)
+		p.resetBaggageclaimOnTrash()
+	} else {
+		p.setTrashBytesFromCleaner(uint64(len(pending))*4096, false)
+	}
 
 	log := logger().With("subsystem", "concourse-cache")
 	now := p.cfg.Clock.Now()
 	var remainingDirs uint64
+	deletedAny := false
 
 	for _, item := range pending {
 		if err := ctx.Err(); err != nil {
@@ -203,6 +225,8 @@ func (p *Pruner) SweepTrash(ctx context.Context, openebsRoot string) error {
 			}
 			continue
 		}
+		deletedAny = true
+		delete(p.seenTrash, item.pvcName+"/"+item.name)
 		deletedBytes := uint64(max(0, freed.Load()))
 		p.trashDirsDeleted.Inc()
 		p.trashBytesFreed.Add(float64(deletedBytes))
@@ -213,7 +237,7 @@ func (p *Pruner) SweepTrash(ctx context.Context, openebsRoot string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	p.setTrashBytesFromCleaner(remainingDirs*4096, true)
+	p.setTrashBytesFromCleaner(remainingDirs*4096, deletedAny)
 	return nil
 }
 
@@ -252,10 +276,19 @@ func rootDevID(root *os.Root) (uint64, bool) {
 // using a bounded worker pool over first/second-level subtrees with
 // periodic yields so active builds sharing the disk are not starved.
 func removeTrashTreeGentle(ctx context.Context, pvcRoot, trashRoot *os.Root, trashName string, pvcDev uint64, freed *atomic.Int64) error {
+	return removeTrashTreeGentleWithMounts(ctx, pvcRoot, trashRoot, trashName, pvcDev, freed, "")
+}
+
+func removeTrashTreeGentleWithMounts(ctx context.Context, pvcRoot, trashRoot *os.Root, trashName string, pvcDev uint64, freed *atomic.Int64, mountsFile string) error {
 	if pvcDev != 0 {
 		if tDev, ok := rootDevID(trashRoot); !ok || tDev != pvcDev {
 			return fmt.Errorf("%w: %s (dev=%d want=%d)", errCrossDeviceMount, trashName, tDev, pvcDev)
 		}
+	}
+	// Guard against same-device bind mounts at .trash-*, .trash-*/<top>, or
+	// .trash-*/<top>/live BEFORE collectTrashWorkUnits emits child work units.
+	if err := checkSubtreeBindMounts(pvcRoot, trashName, mountsFile); err != nil {
+		return err
 	}
 	work, containerDirs, err := collectTrashWorkUnits(trashRoot, pvcDev)
 	if err != nil {
@@ -280,7 +313,7 @@ func removeTrashTreeGentle(ctx context.Context, pvcRoot, trashRoot *os.Root, tra
 					if ctx.Err() != nil {
 						return
 					}
-					if err := removeSubtreeGentleRoot(ctx, trashRoot, rel, pvcDev, freed, &removedCount); err != nil {
+					if err := removeSubtreeGentleRootWithMounts(ctx, trashRoot, rel, pvcDev, freed, &removedCount, mountsFile); err != nil {
 						errCopy := err
 						firstErr.CompareAndSwap(nil, &errCopy)
 					}
@@ -413,7 +446,18 @@ func collectTrashWorkUnits(trashRoot *os.Root, pvcDev uint64) (units, containerD
 }
 
 func removeSubtreeGentleRoot(ctx context.Context, root *os.Root, rel string, pvcDev uint64, freed *atomic.Int64, count *int) error {
-	return removeSubtreeGentleRootWithStat(ctx, root, rel, pvcDev, freed, count, nil)
+	return removeSubtreeGentleRootWithMounts(ctx, root, rel, pvcDev, freed, count, "")
+}
+
+func removeSubtreeGentleRootWithMounts(ctx context.Context, root *os.Root, rel string, pvcDev uint64, freed *atomic.Int64, count *int, mountsFile string) error {
+	return removeSubtreeOneFS(ctx, root, rel, subtreeRemoveOpts{
+		parentDev:        pvcDev,
+		allowChmod:       true,
+		chmodOuterParent: true,
+		freed:            freed,
+		yieldCount:       count,
+		mountsFile:       mountsFile,
+	})
 }
 
 func removeSubtreeGentleRootWithStat(ctx context.Context, root *os.Root, rel string, pvcDev uint64, freed *atomic.Int64, count *int, fstatatFn func(*dirFDBatch, string) (unix.Stat_t, error)) error {

@@ -1,15 +1,14 @@
 // cilium_bpf_neigh_test.go — realistic-fixture unit tests for the W17-P1-5
-// L1 stale eBPF neighbor MAC blackhole guard: real `cilium-dbg bpf neigh list`
-// output + mock netlink.Neigh fixtures, strict lo/non-NUD_REACHABLE exclusion,
-// 2-cycle observe vs 3-cycle targeted `cilium-dbg bpf neigh delete`, cooldown,
-// CycleHoldLocalAction, and dry-run.
+// L1 host neighbor table guard on Cilium nodes: verifies zero broken
+// `cilium-dbg bpf neigh` CLI execs, strict lo/link-local/NUD_REACHABLE
+// exclusion, 2-cycle observe-only NUD_FAILED Warning Event + metric, and
+// pure helper parsing/diffing behavior.
 package cilium_test
 
 import (
 	"context"
 	"net"
 	"net/netip"
-	"strings"
 	"testing"
 	"time"
 
@@ -17,11 +16,9 @@ import (
 	"github.com/vishvananda/netlink"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/cilium"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 const realCiliumBPFNeighListOutput = `IP ADDRESS          MAC ADDRESS         INTERFACE
@@ -112,128 +109,90 @@ func TestParseAndDiffCiliumBPFNeighList(t *testing.T) {
 	}
 }
 
-func TestCiliumBPFNeighObserveAt2AndDeleteAt3WithGates(t *testing.T) {
+func TestCiliumBPFNeighObservesKernelFailedWithoutBrokenCLIExec(t *testing.T) {
 	ifaceByIdx := map[int]string{1: "lo", 2: "eth0"}
 	kernelNeighs := []netlink.Neigh{
+		// lo NUD_FAILED must be ignored.
+		{
+			LinkIndex: 1,
+			IP:        net.ParseIP("10.0.0.5"),
+			State:     netlink.NUD_FAILED,
+		},
+		// Link-local NUD_FAILED must be ignored.
+		{
+			LinkIndex: 2,
+			IP:        net.ParseIP("fe80::1"),
+			State:     netlink.NUD_FAILED,
+		},
+		// Reachable neighbor -> clean.
 		{
 			LinkIndex:    2,
 			IP:           net.ParseIP("10.0.0.1"),
 			HardwareAddr: macMust("aa:bb:cc:dd:ee:01"),
 			State:        netlink.NUD_REACHABLE,
 		},
+		// Persistent NUD_FAILED neighbor on eth0 -> observe at 2 cycles.
 		{
+			LinkIndex: 2,
+			IP:        net.ParseIP("172.29.0.1"),
+			State:     netlink.NUD_FAILED,
+		},
+	}
+
+	e := fixture(t)
+	e.MkCiliumTask(t, 9801)
+	e.H.Cfg.Seams.Host.HostNeighListFn = func(int) ([]netlink.Neigh, map[int]string, error) {
+		return kernelNeighs, ifaceByIdx, nil
+	}
+	e.H.Cfg.Seams.Ctr.ExecOut = func(context.Context, ...string) (string, error) {
+		t.Fatal("cilium-bpf-neigh must NOT exec nonexistent `cilium-dbg bpf neigh` CLI")
+		return "", nil
+	}
+	e.H.Cfg.Seams.Ctr.Exec = func(context.Context, ...string) error {
+		t.Fatal("cilium-bpf-neigh must NOT exec nonexistent `cilium-dbg bpf neigh delete` CLI")
+		return nil
+	}
+
+	chk := wdepstest.Check[*cilium.CiliumBPFNeighCheck](e.H, wdeps.CheckCiliumBPFNeigh)
+	cycle := &wdeps.CycleEnv{WorkerActive: true, APIOK: true}
+
+	// Cycle 1: suspect only -> no event yet.
+	chk.Run(t.Context(), cycle)
+	if got := testutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckCiliumBPFNeigh, "detect")); got != 0 {
+		t.Fatalf("cycle 1 detect = %v, want 0", got)
+	}
+
+	// Cycle 2: confirmed -> Warning Event + detect metric.
+	chk.Run(t.Context(), cycle)
+	if got := testutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckCiliumBPFNeigh, "detect")); got != 1 {
+		t.Fatalf("cycle 2 detect = %v, want 1", got)
+	}
+	evs, err := e.CS.EventsV1().Events(e.H.Cfg.Host.EventNamespace).List(t.Context(), metav1.ListOptions{})
+	if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != "CiliumBPFNeighStaleMAC" {
+		t.Fatalf("expected 1 CiliumBPFNeighStaleMAC Warning event, got %+v (err=%v)", evs.Items, err)
+	}
+
+	// Cycle 3 within event cooldown -> detect increments, no duplicate event spam.
+	e.Now = e.Now.Add(2 * time.Minute)
+	chk.Run(t.Context(), cycle)
+	evs, _ = e.CS.EventsV1().Events(e.H.Cfg.Host.EventNamespace).List(t.Context(), metav1.ListOptions{})
+	if len(evs.Items) != 1 {
+		t.Fatalf("event cooldown should suppress duplicate events, got %d", len(evs.Items))
+	}
+
+	// Recovery: neighbor becomes NUD_REACHABLE -> streak clears.
+	e.H.Cfg.Seams.Host.HostNeighListFn = func(int) ([]netlink.Neigh, map[int]string, error) {
+		return []netlink.Neigh{{
 			LinkIndex:    2,
 			IP:           net.ParseIP("172.29.0.1"),
 			HardwareAddr: macMust("11:22:33:44:55:66"),
 			State:        netlink.NUD_REACHABLE,
-		},
+		}}, ifaceByIdx, nil
 	}
-
-	t.Run("2-cycle observe vs 3-cycle targeted delete + cooldown", func(t *testing.T) {
-		e := fixture(t)
-		e.MkCiliumTask(t, 9801)
-		e.H.Cfg.Seams.Host.HostNeighListFn = func(int) ([]netlink.Neigh, map[int]string, error) {
-			return kernelNeighs, ifaceByIdx, nil
-		}
-		e.H.Cfg.Seams.Ctr.ExecOut = func(context.Context, ...string) (string, error) {
-			return realCiliumBPFNeighListOutput, nil
-		}
-		var deletes [][]string
-		e.H.Cfg.Seams.Ctr.Exec = func(_ context.Context, argv ...string) error {
-			deletes = append(deletes, argv)
-			return nil
-		}
-
-		chk := wdepstest.Check[*cilium.CiliumBPFNeighCheck](e.H, wdeps.CheckCiliumBPFNeigh)
-		cycle := &wdeps.CycleEnv{WorkerActive: true, APIOK: true}
-
-		// Cycle 1: suspect only -> no event, no delete.
-		chk.Run(t.Context(), cycle)
-		if got := testutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckCiliumBPFNeigh, "detect")); got != 0 {
-			t.Fatalf("cycle 1 detect = %v, want 0", got)
-		}
-		if len(deletes) != 0 {
-			t.Fatalf("cycle 1 must not delete, got %v", deletes)
-		}
-
-		// Cycle 2: observe -> Warning Event + detect, still NO delete.
-		chk.Run(t.Context(), cycle)
-		if got := testutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckCiliumBPFNeigh, "detect")); got != 1 {
-			t.Fatalf("cycle 2 detect = %v, want 1", got)
-		}
-		if len(deletes) != 0 {
-			t.Fatalf("cycle 2 must observe only (delete requires >=3 cycles), got %v", deletes)
-		}
-		evs, err := e.CS.EventsV1().Events(e.H.Cfg.Host.EventNamespace).List(t.Context(), metav1.ListOptions{})
-		if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != "CiliumBPFNeighStaleMAC" {
-			t.Fatalf("expected 1 CiliumBPFNeighStaleMAC Warning event, got %+v (err=%v)", evs.Items, err)
-		}
-
-		// Cycle 3: targeted `cilium-dbg bpf neigh delete 172.29.0.1`!
-		chk.Run(t.Context(), cycle)
-		if len(deletes) != 1 {
-			t.Fatalf("cycle 3 deletes = %d, want 1 (%v)", len(deletes), deletes)
-		}
-		joined := strings.Join(deletes[0], " ")
-		if !strings.Contains(joined, "cilium-dbg bpf neigh delete 172.29.0.1") {
-			t.Fatalf("unexpected delete argv: %q", joined)
-		}
-		if got := testutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckCiliumBPFNeigh, "bpf_neigh_delete")); got != 1 {
-			t.Fatalf("bpf_neigh_delete = %v, want 1", got)
-		}
-
-		// Re-trigger 3 cycles inside 30m cooldown -> cooldown blocks second delete.
-		e.Now = e.Now.Add(5 * time.Minute)
-		chk.Run(t.Context(), cycle)
-		chk.Run(t.Context(), cycle)
-		chk.Run(t.Context(), cycle)
-		if len(deletes) != 1 {
-			t.Fatalf("cooldown must block repeat delete inside 30m, got %v", deletes)
-		}
-	})
-
-	t.Run("CycleHoldLocalAction and DryRun suppress delete", func(t *testing.T) {
-		e := fixture(t)
-		e.MkCiliumTask(t, 9802)
-		e.H.Cfg.Seams.Host.HostNeighListFn = func(int) ([]netlink.Neigh, map[int]string, error) {
-			return kernelNeighs, ifaceByIdx, nil
-		}
-		e.H.Cfg.Seams.Ctr.ExecOut = func(context.Context, ...string) (string, error) {
-			return realCiliumBPFNeighListOutput, nil
-		}
-		var deletes [][]string
-		e.H.Cfg.Seams.Ctr.Exec = func(_ context.Context, argv ...string) error {
-			deletes = append(deletes, argv)
-			return nil
-		}
-		e.H.Cfg.Coord = &nodecoord.Coord{
-			GetAnnos: func(context.Context) (map[string]string, error) {
-				return map[string]string{
-					nodecond.AnnoClusterMaintenanceUntil: e.Now.Add(time.Hour).UTC().Format(time.RFC3339),
-				}, nil
-			},
-		}
-
-		chk := wdepstest.Check[*cilium.CiliumBPFNeighCheck](e.H, wdeps.CheckCiliumBPFNeigh)
-		cycle := &wdeps.CycleEnv{WorkerActive: true, APIOK: true}
-		chk.Run(t.Context(), cycle)
-		chk.Run(t.Context(), cycle)
-		chk.Run(t.Context(), cycle)
-		if len(deletes) != 0 {
-			t.Fatalf("maintenance hold must block delete, got %v", deletes)
-		}
-
-		// Clear hold, enable dry-run -> logs dryrun_delete, zero exec deletes.
-		e.H.Cfg.Coord = nil
-		e.H.Cfg.Cilium.BPFNeighDryRun = true
-		chk.Run(t.Context(), cycle)
-		if len(deletes) != 0 {
-			t.Fatalf("dry-run must block delete, got %v", deletes)
-		}
-		if got := testutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckCiliumBPFNeigh, "dryrun_delete")); got != 1 {
-			t.Fatalf("dryrun_delete = %v, want 1", got)
-		}
-	})
+	chk.Run(t.Context(), cycle)
+	if got := testutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckCiliumBPFNeigh, "detect")); got != 2 {
+		t.Fatalf("detect after recovery = %v, want unchanged 2", got)
+	}
 }
 
 func TestCiliumBPFNeighExcludesDualNICLinkLocalAndConflictingMultiNIC(t *testing.T) {
@@ -295,22 +254,11 @@ fe80::1             11:22:33:44:55:02   (0)
 	e.H.Cfg.Seams.Host.HostNeighListFn = func(int) ([]netlink.Neigh, map[int]string, error) {
 		return kernelNeighs, ifaceByIdx, nil
 	}
-	e.H.Cfg.Seams.Ctr.ExecOut = func(context.Context, ...string) (string, error) {
-		return dualNICBPFOut, nil
-	}
-	var deletes [][]string
-	e.H.Cfg.Seams.Ctr.Exec = func(_ context.Context, argv ...string) error {
-		deletes = append(deletes, argv)
-		return nil
-	}
 
 	chk := wdepstest.Check[*cilium.CiliumBPFNeighCheck](e.H, wdeps.CheckCiliumBPFNeigh)
 	cycle := &wdeps.CycleEnv{WorkerActive: true, APIOK: true}
 	for range 4 {
 		chk.Run(t.Context(), cycle)
-	}
-	if len(deletes) != 0 {
-		t.Fatalf("dual-NIC link-local / ambiguous entries triggered false deletes: %v", deletes)
 	}
 	if got := testutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckCiliumBPFNeigh, "detect")); got != 0 {
 		t.Fatalf("detect = %v, want 0 for dual-NIC link-local/ambiguous entries", got)

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -216,10 +217,20 @@ func kafkaConnAnyPermanentForTask(connTrace string, tasks []kafkaConnTaskStatus,
 
 func kafkaConnTruncate(s string, maxLen int) string {
 	s = strings.TrimSpace(s)
+	if maxLen <= 0 {
+		return ""
+	}
 	if len(s) <= maxLen {
 		return s
 	}
-	return s[:maxLen]
+	cut := maxLen
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	for cut > 0 && !utf8.ValidString(s[:cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func kafkaConnDedupAndSort(findings []kafkaConnFinding) []kafkaConnFinding {

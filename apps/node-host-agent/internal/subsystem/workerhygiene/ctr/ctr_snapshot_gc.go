@@ -300,6 +300,12 @@ func (c *DetachedSnapshotGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				}
 				continue
 			}
+			if len(backingPaths) == 0 {
+				c.d.State.AppendLog(fmt.Sprintf(
+					"suspect: %s snapshots mounts %s returned empty backing paths — skipping candidate (fail closed)",
+					wdeps.CheckCtrDetachedSnapshotGC, cand.key))
+				continue
+			}
 			if snapshotBackingPathsInMounts(backingPaths, freshMounts) {
 				continue
 			}
@@ -497,8 +503,21 @@ func snapshotBackingPathsInMounts(backingPaths []string, entries []wdeps.MountEn
 		if !ent.HasMount {
 			continue
 		}
-		if matchesPath(ent.Mountpoint) || matchesPath(ent.Source) {
+		if matchesPath(ent.Mountpoint) || matchesPath(ent.Source) || matchesPath(ent.Root) {
 			return true
+		}
+		// Separate-partition bind mount: mountinfo field 3 (Root) is relative to
+		// that filesystem's root (e.g. /containerd/.../snapshots/77/fs when
+		// /var/lib/k0s is its own mount). Require >=2 path segments so an unrelated
+		// single-segment bind mount (e.g. Root == "/fs" or "/work") cannot suffix-
+		// match every snapshot backing path and stall GC.
+		if rootClean := filepath.Clean(ent.Root); rootClean != "" && rootClean != "/" && rootClean != "." &&
+			strings.HasPrefix(rootClean, "/") && strings.Count(rootClean, "/") >= 2 {
+			for wp := range watchSet {
+				if strings.HasSuffix(wp, rootClean) {
+					return true
+				}
+			}
 		}
 		if !ent.HasSep {
 			continue

@@ -93,7 +93,7 @@ const stuckSessionPredicate = "WHERE datname IN ('postgres', 'kine') " +
 	"AND backend_start < now() - interval '" + maintSessionMaxAge + "') OR " +
 	"(application_name NOT IN ('pg_repack', 'pg_dump', 'nha_probe', 'nha_compact', 'nha_maint') " +
 	"AND application_name NOT LIKE 'nha_%-hold-%' " +
-	"AND ((state = 'idle in transaction' " +
+	"AND ((state IN ('idle in transaction', 'idle in transaction (aborted)') " +
 	"AND state_change < now() - interval '5 minutes') OR " +
 	"(state = 'active' AND query_start < now() - interval '10 minutes' " +
 	"AND query NOT ILIKE '%VACUUM%' AND query NOT ILIKE '%REINDEX%' " +
@@ -137,7 +137,7 @@ func (p *Probe) reapStuckSessions(ctx context.Context, pg, user, pass string,
 	}
 	if n > 0 {
 		p.d.M.IdleTxTerm.Add(float64(n))
-		p.d.M.IdleTermTotal += int64(n) // textfile mirror of the counter
+		p.d.M.IdleTermTotal.Add(int64(n)) // textfile mirror of the counter
 		note(fmt.Sprintf("reaped %d stuck kine session(s)", n))
 		logger().Warn("kinedb: terminated stuck kine sessions", "count", n)
 	}

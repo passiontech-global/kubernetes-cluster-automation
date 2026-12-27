@@ -32,20 +32,23 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
-// EnsureNebulaCert resolves an existing nebula-cert binary or downloads and
-// SHA-256 verifies the tarball from defaults.interdc_nebula_tgz_url.
+// EnsureNebulaCert resolves an existing nebula-cert binary at binPath or
+// downloads and SHA-256 verifies the pinned tarball from
+// defaults.interdc_nebula_tgz_url. It only falls back to $PATH lookup when no
+// pinned URL+SHA256 is configured so an unverified $PATH binary cannot bypass
+// SHA-256 verification.
 func EnsureNebulaCert(ctx context.Context, binPath string, defaults map[string]any, client *http.Client) (string, error) {
 	if binPath != "" {
 		if info, err := os.Stat(binPath); err == nil && !info.IsDir() {
 			return binPath, nil
 		}
 	}
-	if p, err := exec.LookPath("nebula-cert"); err == nil {
-		return p, nil
-	}
 	tgzURL := asString(defaults["interdc_nebula_tgz_url"])
 	wantSHA := strings.ToLower(asString(defaults["interdc_nebula_tgz_sha256"]))
 	if tgzURL == "" || wantSHA == "" || binPath == "" {
+		if p, err := exec.LookPath("nebula-cert"); err == nil {
+			return p, nil
+		}
 		return "", errors.New("nebula-cert not found and missing interdc_nebula_tgz_url/interdc_nebula_tgz_sha256")
 	}
 
@@ -184,6 +187,14 @@ func sameStringSet(a, b []string) bool {
 	return slices.Equal(sa, sb)
 }
 
+const nebulaCertExecTimeout = 30 * time.Second
+
+func runNebulaCert(ctx context.Context, argv ...string) (string, error) {
+	cctx, cancel := context.WithTimeout(ctx, nebulaCertExecTimeout)
+	defer cancel()
+	return hostexec.RunCombined(cctx, argv...)
+}
+
 // InspectCert checks whether an existing certificate needs re-signing.
 func InspectCert(
 	ctx context.Context,
@@ -198,11 +209,11 @@ func InspectCert(
 		return true, "missing", 0
 	}
 
-	if out, err := hostexec.RunCombined(ctx, nebulaCertBin, "verify", "-ca", caCrtPath, "-crt", crtPath); err != nil {
+	if out, err := runNebulaCert(ctx, nebulaCertBin, "verify", "-ca", caCrtPath, "-crt", crtPath); err != nil {
 		return true, "verify_failed: " + strings.TrimSpace(out), 0
 	}
 
-	pOut, err := hostexec.RunCombined(ctx, nebulaCertBin, "print", "-json", "-path", crtPath)
+	pOut, err := runNebulaCert(ctx, nebulaCertBin, "print", "-json", "-path", crtPath)
 	if err != nil {
 		return true, "print_failed: " + strings.TrimSpace(pOut), 0
 	}
@@ -300,10 +311,10 @@ func signAndVerifyCert(
 	if len(spec.Groups) > 0 {
 		args = append(args, "-groups", strings.Join(spec.Groups, ","))
 	}
-	if out, err := hostexec.RunCombined(ctx, args...); err != nil {
+	if out, err := runNebulaCert(ctx, args...); err != nil {
 		return "", fmt.Errorf("nebula-cert sign: %w: %s", err, strings.TrimSpace(out))
 	}
-	if out, err := hostexec.RunCombined(ctx, nebulaCertBin, "verify", "-ca", caCrtPath, "-crt", crtPath); err != nil {
+	if out, err := runNebulaCert(ctx, nebulaCertBin, "verify", "-ca", caCrtPath, "-crt", crtPath); err != nil {
 		return "", fmt.Errorf("nebula-cert verify: %w: %s", err, strings.TrimSpace(out))
 	}
 	return crtPath, nil
@@ -319,7 +330,7 @@ func SignCert(
 	if err != nil {
 		return nil, 0, fmt.Errorf("%s: %w", spec.Name, err)
 	}
-	pOut, err := hostexec.RunCombined(ctx, nebulaCertBin, "print", "-json", "-path", crtPath)
+	pOut, err := runNebulaCert(ctx, nebulaCertBin, "print", "-json", "-path", crtPath)
 	if err != nil {
 		return nil, 0, fmt.Errorf("nebula-cert print failed for %s: %w: %s", spec.Name, err, strings.TrimSpace(pOut))
 	}

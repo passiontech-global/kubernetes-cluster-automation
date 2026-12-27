@@ -332,7 +332,15 @@ func TestIngressTLSServingDriftOptInHealReloadGatedAndGatewaySupport(t *testing.
 		}
 		return false, nil, nil
 	})
-	dyn := gwOpDyn(t, gw)
+	gc := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "gateway.networking.k8s.io/v1",
+			"kind":       "GatewayClass",
+			"metadata":   map[string]any{"name": "envoy"},
+			"spec":       map[string]any{"controllerName": "gateway.envoyproxy.io/gatewayclass-controller"},
+		},
+	}
+	dyn := gwOpDyn(t, gc, gw)
 	p := probetest.NewDeps(cs, dyn)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
@@ -483,8 +491,16 @@ func TestIngressTLSServingDriftGatewayOnlyBlockedPreservesSeriesAndStreaks(t *te
 	svcFake := makeGatewayClusterIPService("apps", "gw-fake-svc", "gw-fake", "10.96.30.10")
 	svcStale := makeGatewayClusterIPService("apps", "gw-stale-svc", "gw-stale", "10.96.30.11")
 
+	gc := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "gateway.networking.k8s.io/v1",
+			"kind":       "GatewayClass",
+			"metadata":   map[string]any{"name": "envoy"},
+			"spec":       map[string]any{"controllerName": "gateway.envoyproxy.io/gatewayclass-controller"},
+		},
+	}
 	cs := fake.NewSimpleClientset(sec, svcFake, svcStale)
-	dyn := gwOpDyn(t, gwFake, gwStale)
+	dyn := gwOpDyn(t, gc, gwFake, gwStale)
 	var blockErr atomic.Pointer[error]
 	dyn.PrependReactor("list", "gateways", func(ktesting.Action) (bool, runtime.Object, error) {
 		if errPtr := blockErr.Load(); errPtr != nil && *errPtr != nil {
@@ -588,8 +604,16 @@ func TestIngressTLSServingDriftMixedClusterGatewayBlockedPreservesGatewayAndUpda
 	svcFake := makeGatewayClusterIPService("apps", "gw-fake-svc", "gw-fake", "10.96.40.10")
 	svcStale := makeGatewayClusterIPService("apps", "gw-stale-svc", "gw-stale", "10.96.40.11")
 
+	gc := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "gateway.networking.k8s.io/v1",
+			"kind":       "GatewayClass",
+			"metadata":   map[string]any{"name": "envoy"},
+			"spec":       map[string]any{"controllerName": "gateway.envoyproxy.io/gatewayclass-controller"},
+		},
+	}
 	cs := fake.NewSimpleClientset(ic, ctrlSvc, ctrlPod, ingBad, sec, svcExt, svcFake, svcStale)
-	dyn := gwOpDyn(t, gwFake, gwStale)
+	dyn := gwOpDyn(t, gc, gwFake, gwStale)
 	var blockErr atomic.Pointer[error]
 	dyn.PrependReactor("list", "gateways", func(ktesting.Action) (bool, runtime.Object, error) {
 		if errPtr := blockErr.Load(); errPtr != nil && *errPtr != nil {
@@ -1053,4 +1077,224 @@ func TestIngressTLSDriftHealGuardsH9(t *testing.T) {
 			t.Fatalf("expected 0 evictions during L1 hold, got %d", evictions.Load())
 		}
 	})
+}
+
+func TestGatewayTLSDriftEnforcesReferenceGrant(t *testing.T) {
+	t.Cleanup(ingressTLSServingDriftGauge.Reset)
+	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	_, newCrt, newKey := makeTestCertWithSerial(t, 200, "gw.example.com", []string{"gw.example.com"}, base.Add(-time.Hour), base.Add(90*24*time.Hour))
+	fakeCert, _, _ := makeTestCertWithSerial(t, 1, "Kubernetes Ingress Controller Fake Certificate", []string{"ingress.local"}, base.Add(-time.Hour), base.Add(365*24*time.Hour))
+
+	gw := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1",
+		"kind":       "Gateway",
+		"metadata":   map[string]any{"namespace": "tenant-a", "name": "edge-gw", "uid": "gw-uid-rg"},
+		"spec": map[string]any{
+			"gatewayClassName": "cilium",
+			"listeners": []any{map[string]any{
+				"name":     "https",
+				"protocol": "HTTPS",
+				"port":     int64(443),
+				"hostname": "gw.example.com",
+				"tls": map[string]any{
+					"certificateRefs": []any{map[string]any{
+						"kind":      "Secret",
+						"namespace": "secret-ns",
+						"name":      "cross-ns-tls",
+					}},
+				},
+			}},
+		},
+	}}
+	gwSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "tenant-a",
+			Name:      "cilium-gateway-edge-gw",
+			Labels:    map[string]string{"gateway.networking.k8s.io/gateway-name": "edge-gw"},
+		},
+		Spec: corev1.ServiceSpec{
+			ClusterIP: "10.96.55.10",
+			Ports:     []corev1.ServicePort{{Name: "https", Port: 443, Protocol: corev1.ProtocolTCP}},
+		},
+	}
+	crossSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "secret-ns", Name: "cross-ns-tls", UID: "sec-xns", ResourceVersion: "1"},
+		Data:       map[string][]byte{"tls.crt": newCrt, "tls.key": newKey},
+	}
+
+	// Case 1: No ReferenceGrant -> cross-namespace Secret must NOT be read or dialed!
+	cs1 := fake.NewSimpleClientset(gwSvc, crossSec)
+	var secGets1 atomic.Int32
+	cs1.PrependReactor("get", "secrets", func(a ktesting.Action) (bool, runtime.Object, error) {
+		if a.GetNamespace() == "secret-ns" {
+			secGets1.Add(1)
+		}
+		return false, nil, nil
+	})
+	gc := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "gateway.networking.k8s.io/v1",
+			"kind":       "GatewayClass",
+			"metadata":   map[string]any{"name": "cilium"},
+			"spec":       map[string]any{"controllerName": "io.cilium/gateway-controller"},
+		},
+	}
+	p1 := probetest.NewDeps(cs1, gwOpDyn(t, gc, gw))
+	probetest.FreezeNow(p1, base)
+	var dials1 atomic.Int32
+	chk1 := newIngressTLSDriftTestCheck(p1, func(context.Context, string, string) (*x509.Certificate, error) {
+		dials1.Add(1)
+		return fakeCert, nil
+	})
+	_ = probetest.Drive(t, t.Context(), p1, chk1)
+	if secGets1.Load() != 0 || dials1.Load() != 0 {
+		t.Fatalf("without ReferenceGrant expected 0 cross-ns secret gets and 0 dials, got gets=%d dials=%d", secGets1.Load(), dials1.Load())
+	}
+
+	// Case 2: Matching ReferenceGrant -> cross-namespace Secret IS read and probed!
+	rg := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1beta1",
+		"kind":       "ReferenceGrant",
+		"metadata":   map[string]any{"namespace": "secret-ns", "name": "allow-gw"},
+		"spec": map[string]any{
+			"from": []any{map[string]any{
+				"group":     "gateway.networking.k8s.io",
+				"kind":      "Gateway",
+				"namespace": "tenant-a",
+			}},
+			"to": []any{map[string]any{
+				"group": "",
+				"kind":  "Secret",
+				"name":  "cross-ns-tls",
+			}},
+		},
+	}}
+	cs2 := fake.NewSimpleClientset(gwSvc, crossSec)
+	p2 := probetest.NewDeps(cs2, gwOpDyn(t, gc, gw, rg))
+	probetest.FreezeNow(p2, base)
+	var dials2 atomic.Int32
+	chk2 := newIngressTLSDriftTestCheck(p2, func(context.Context, string, string) (*x509.Certificate, error) {
+		dials2.Add(1)
+		return fakeCert, nil
+	})
+	res2 := probetest.Drive(t, t.Context(), p2, chk2)
+	if dials2.Load() != 1 || res2.Pass {
+		t.Fatalf("with matching ReferenceGrant expected 1 dial and FAIL on fake cert, got dials=%d res=%+v", dials2.Load(), res2)
+	}
+}
+
+func TestIngressTLSDriftRound2TenantSteeringAndGatewayCertRefGuards(t *testing.T) {
+	t.Cleanup(ingressTLSServingDriftGauge.Reset)
+	base := time.Date(2026, 12, 27, 16, 0, 0, 0, time.UTC)
+	_, newCrt, newKey := makeTestCertWithSerial(t, 700, "app.example.com", []string{"app.example.com"}, base.Add(-time.Hour), base.Add(90*24*time.Hour))
+	fakeCert, _, _ := makeTestCertWithSerial(t, 1, "Kubernetes Ingress Controller Fake Certificate", []string{"ingress.local"}, base.Add(-time.Hour), base.Add(365*24*time.Hour))
+
+	// 1. Without IngressClass "nginx", tenant Ingress with ingressClassName=nginx must NOT match pods.
+	_, ctrlSvc, ctrlPod := ingressNginxControllerFixtures(base)
+	sec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "app-a", Name: "tls-a", UID: "sec-a", ResourceVersion: "1"},
+		Data:       map[string][]byte{"tls.crt": newCrt, "tls.key": newKey},
+	}
+	ing := &networkingv1.Ingress{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "app-a", Name: "evil-ing", UID: "ing-a"},
+		Spec: networkingv1.IngressSpec{
+			IngressClassName: ptr.To("nginx"),
+			TLS:              []networkingv1.IngressTLS{{Hosts: []string{"app.example.com"}, SecretName: "tls-a"}},
+		},
+	}
+	csNoIC := fake.NewSimpleClientset(ctrlSvc, ctrlPod, sec, ing)
+	pNoIC := probetest.NewDeps(csNoIC, gwOpDyn(t))
+	probetest.FreezeNow(pNoIC, base)
+	var noICDials atomic.Int32
+	_ = probetest.Drive(t, t.Context(), pNoIC, newIngressTLSDriftTestCheck(pNoIC, func(context.Context, string, string) (*x509.Certificate, error) {
+		noICDials.Add(1)
+		return fakeCert, nil
+	}))
+	if noICDials.Load() != 0 {
+		t.Fatalf("missing IngressClass must yield 0 dials, got %d", noICDials.Load())
+	}
+
+	// 2. Tenant in namespace "app-a" (sorting before "ingress-nginx") creating a fake
+	// Service+Pod labeled app=ingress-nginx must NOT hijack dials or populate real
+	// ingress-nginx pods into a tenant-dialed target.
+	ic, realSvc, realPod1 := ingressNginxControllerFixtures(base)
+	realPod2 := ctrlPodSibling(realPod1, "ingress-nginx-controller-1", "worker-2", "10.244.2.5", base.Add(-time.Hour))
+	tenantPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "app-a", Name: "fake-nginx-0",
+			Labels: map[string]string{"app": "ingress-nginx"},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning, PodIP: "10.244.9.9",
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	tenantSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "app-a", Name: "fake-nginx-svc"},
+		Spec: corev1.ServiceSpec{
+			ClusterIP: "10.96.1.1",
+			Selector:  map[string]string{"app": "ingress-nginx"},
+			Ports:     []corev1.ServicePort{{Name: "https", Port: 443, Protocol: corev1.ProtocolTCP}},
+		},
+	}
+	// Resolve prefers known controller namespace ingress-nginx over app-a.
+	dialAddr, resolvedPods := resolveControllerDialAddr(
+		[]corev1.Service{*tenantSvc, *realSvc},
+		[]*corev1.Pod{tenantPod, realPod1, realPod2},
+		443,
+	)
+	if dialAddr != "10.96.10.20:443" {
+		t.Fatalf("dialAddr = %q, want real ingress-nginx ClusterIP 10.96.10.20:443", dialAddr)
+	}
+	for _, rp := range resolvedPods {
+		if rp.Namespace != "ingress-nginx" {
+			t.Fatalf("resolvedPods must only include ingress-nginx pods, got %s/%s", rp.Namespace, rp.Name)
+		}
+	}
+	// Even if only tenantSvc exists, resolvedPods must never contain ingress-nginx pods!
+	_, tenantResolvedPods := resolveControllerDialAddr(
+		[]corev1.Service{*tenantSvc},
+		[]*corev1.Pod{tenantPod, realPod1, realPod2},
+		443,
+	)
+	for _, rp := range tenantResolvedPods {
+		if rp.Namespace != "app-a" {
+			t.Fatalf("tenant-service resolvedPods leaked cross-namespace pod %s/%s", rp.Namespace, rp.Name)
+		}
+	}
+	_ = ic
+
+	// 3. Gateway with non-core certificateRefs group (e.g. cert-manager.io) or missing GatewayClass is rejected.
+	gc := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1",
+		"kind":       "GatewayClass",
+		"metadata":   map[string]any{"name": "cilium"},
+		"spec":       map[string]any{"controllerName": "io.cilium/gateway-controller"},
+	}}
+	gwBadGroup := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1",
+		"kind":       "Gateway",
+		"metadata":   map[string]any{"namespace": "app-a", "name": "gw-bad-grp", "uid": "gw-bg"},
+		"spec": map[string]any{
+			"gatewayClassName": "cilium",
+			"listeners": []any{map[string]any{
+				"name": "https", "protocol": "HTTPS", "port": int64(443), "hostname": "app.example.com",
+				"tls": map[string]any{
+					"certificateRefs": []any{map[string]any{"group": "cert-manager.io", "kind": "Secret", "name": "tls-a"}},
+				},
+			}},
+		},
+	}}
+	gwSvc := makeGatewayClusterIPService("app-a", "gw-bad-grp-svc", "gw-bad-grp", "10.96.60.10")
+	csGW := fake.NewSimpleClientset(sec, gwSvc)
+	pGW := probetest.NewDeps(csGW, gwOpDyn(t, gc, gwBadGroup))
+	probetest.FreezeNow(pGW, base)
+	var gwDials atomic.Int32
+	_ = probetest.Drive(t, t.Context(), pGW, newIngressTLSDriftTestCheck(pGW, func(context.Context, string, string) (*x509.Certificate, error) {
+		gwDials.Add(1)
+		return fakeCert, nil
+	}))
+	if gwDials.Load() != 0 {
+		t.Fatalf("non-core certificateRefs group must be ignored, got %d dials", gwDials.Load())
+	}
 }

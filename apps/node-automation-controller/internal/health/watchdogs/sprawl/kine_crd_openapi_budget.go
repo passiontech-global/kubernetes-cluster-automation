@@ -389,11 +389,7 @@ func isOpenAPIV3UnavailableErr(err error) bool {
 		return true
 	}
 	var se *apierrors.StatusError
-	if errors.As(err, &se) && (se.ErrStatus.Code == 403 || se.ErrStatus.Code == 404) {
-		return true
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "403") || strings.Contains(msg, "404")
+	return errors.As(err, &se) && (se.ErrStatus.Code == 403 || se.ErrStatus.Code == 404)
 }
 
 func (p *apiObjectSprawlReportGCCheck) probeOpenAPIV3Budget(ctx context.Context) openAPIV3ProbeOutcome {

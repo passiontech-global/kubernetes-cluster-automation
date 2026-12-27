@@ -151,6 +151,9 @@ func (r *SweepReport) CarryLedgerTo(ledger *state.GaugeLedger[string], reason st
 	}
 	slices.Sort(keys)
 	for _, k := range keys {
+		if _, exists := r.current[k]; exists {
+			continue
+		}
 		r.Carry(k, last[k])
 		detail := k
 		if reason != "" {

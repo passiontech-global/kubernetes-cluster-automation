@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -2530,5 +2531,253 @@ func TestNebulaRoutingNetlinkSessionErrorRecordsCycleError(t *testing.T) {
 	c.nebulaRouting()
 	if c.errs == 0 {
 		t.Fatal("expected nebulaRouting to call noteErr when netlink session open fails")
+	}
+}
+
+func TestNebulaDirectDisableRemovesPref1499AndTCPMSSPreservingKernelRules(t *testing.T) {
+	t.Run("removes_owned_pref1499_after_pref1500_and_present_tcpmss_rules", func(t *testing.T) {
+		vars := writeVarsDir(t, "interdc_nebula_enabled: false\n")
+		sr := newScripted(nil, map[string]bool{
+			// Simulate liqo+ TCPMSS absent in POSTROUTING so -D must not fire for it.
+			"iptables -w 5 -t mangle -C POSTROUTING -o liqo+ -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu": true,
+		})
+
+		foreign1499 := newIPv4Rule(1499, unix.RT_TABLE_MAIN)
+		foreign1499.IPProto = unix.IPPROTO_TCP
+		foreign1499.Dport = netlinkx.NewRulePortRange(8080, 8080)
+
+		ipv61499 := netlinkx.Rule{
+			Family:   unix.AF_INET6,
+			Priority: 1499,
+			IPProto:  unix.IPPROTO_TCP,
+			Table:    unix.RT_TABLE_MAIN,
+			Dport:    netlinkx.NewRulePortRange(22, 22),
+		}
+		ipv61500 := netlinkx.Rule{
+			Family:   unix.AF_INET6,
+			Priority: 1500,
+			Table:    100,
+			Dst:      parseIPv4Net("10.0.1.10"),
+		}
+		seed1500 := newIPv4Rule(1500, 100)
+		seed1500.Dst = parseIPv4Net("10.0.1.10")
+		seed1490 := newIPv4Rule(1490, 101)
+		seed1490.Dst = parseIPv4Net("172.29.0.0/24")
+
+		seedRules := []netlinkx.Rule{
+			newIPv4Rule(0, unix.RT_TABLE_LOCAL),
+			{Family: unix.AF_INET6, Priority: 0, Table: unix.RT_TABLE_LOCAL},
+			newIPv4Rule(32766, unix.RT_TABLE_MAIN),
+			{Family: unix.AF_INET6, Priority: 32766, Table: unix.RT_TABLE_MAIN},
+			newIPv4Rule(32767, unix.RT_TABLE_DEFAULT),
+			ipv61499,
+			ipv61500,
+			foreign1499,
+			seed1500,
+			seed1490,
+		}
+		seedRules = append(seedRules, tcpPortBypassRules("22")...)
+		seedRules = append(seedRules, tcpPortBypassRules("6443")...)
+
+		nl, st := newFakeNebulaNetlink(seedRules...)
+		r, err := New(Config{
+			NodeName: "node-b", HostRoot: t.TempDir(),
+			VarsDir: vars, Runner: sr, NebulaNetlink: nl,
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		loadCyc(t, r, vars, "node-b").groupNebula()
+
+		// Verify pref-1500 deleted strictly before pref-1499.
+		idx1500, idx1499 := -1, -1
+		for i, op := range st.ops {
+			if op == "del:1500" && idx1500 < 0 {
+				idx1500 = i
+			}
+			if op == "del:1499" && idx1499 < 0 {
+				idx1499 = i
+			}
+		}
+		if idx1500 < 0 || idx1499 < 0 || idx1500 >= idx1499 {
+			t.Fatalf("direct disable must delete pref-1500 (%d) before pref-1499 (%d): ops=%v", idx1500, idx1499, st.ops)
+		}
+
+		// Verify owned 22 & 6443 dport/sport removed, and kernel/IPv6/foreign rules untouched.
+		var del22D, del22S, del6443D, del6443S bool
+		for _, ru := range st.deleted {
+			if ru.Family != unix.AF_INET || netlinkx.IsProtectedKernelRule(ru) {
+				t.Fatalf("deleted non-IPv4 or protected kernel rule: %+v", ru)
+			}
+			if sameTCPRule(ru, foreign1499) {
+				t.Fatalf("deleted foreign pref-1499 rule (port 8080): %+v", ru)
+			}
+			if ru.Priority == 1499 && ru.Dport != nil && ru.Dport.Start == 22 {
+				del22D = true
+			}
+			if ru.Priority == 1499 && ru.Sport != nil && ru.Sport.Start == 22 {
+				del22S = true
+			}
+			if ru.Priority == 1499 && ru.Dport != nil && ru.Dport.Start == 6443 {
+				del6443D = true
+			}
+			if ru.Priority == 1499 && ru.Sport != nil && ru.Sport.Start == 6443 {
+				del6443S = true
+			}
+		}
+		if !del22D || !del22S || !del6443D || !del6443S {
+			t.Fatalf("missing owned pref-1499 deletes (22d=%v 22s=%v 6443d=%v 6443s=%v) deleted=%+v",
+				del22D, del22S, del6443D, del6443S, st.deleted)
+		}
+
+		// Verify TCPMSS mangle cleanup is scoped strictly to the Nebula device (neb1)
+		// and NEVER deletes cilium_wg0 or liqo+ clamps owned outside Nebula.
+		for _, want := range []string{
+			"iptables -w 5 -t mangle -D POSTROUTING -o neb1 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+			"iptables -w 5 -t mangle -D FORWARD -o neb1 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+		} {
+			if len(sr.CallsMatching(want)) != 1 {
+				t.Fatalf("missing expected Nebula TCPMSS delete %q; calls=%v", want, sr.Calls())
+			}
+		}
+		for _, forbidden := range []string{
+			"iptables -w 5 -t mangle -D POSTROUTING -o cilium_wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+			"iptables -w 5 -t mangle -D FORWARD -o cilium_wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+			"iptables -w 5 -t mangle -D POSTROUTING -o liqo+ -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+			"iptables -w 5 -t mangle -D FORWARD -o liqo+ -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+		} {
+			if len(sr.CallsMatching(forbidden)) != 0 {
+				t.Fatalf("sweepDisabledNebulaTCPMSS must not delete non-Nebula clamp %q: calls=%v", forbidden, sr.Calls())
+			}
+		}
+	})
+
+	t.Run("never_touches_lo_when_dev_is_lo", func(t *testing.T) {
+		vars := writeVarsDir(t, "interdc_nebula_enabled: false\ninterdc_nebula_dev: lo\n")
+		sr := newScripted(nil, nil)
+		nl, _ := newFakeNebulaNetlink()
+		syncCalled := false
+		nl.RouteSyncOwnedCIDRDev = func([]*net.IPNet, string) error {
+			syncCalled = true
+			return nil
+		}
+		r, err := New(Config{
+			NodeName: "node-b", HostRoot: t.TempDir(),
+			VarsDir: vars, Runner: sr, NebulaNetlink: nl,
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		loadCyc(t, r, vars, "node-b").groupNebula()
+		if syncCalled {
+			t.Fatal("RouteSyncOwnedCIDRDev called for dev=lo")
+		}
+		if len(sr.CallsMatching("-o lo")) != 0 {
+			t.Fatalf("iptables touched loopback interface lo: %v", sr.Calls())
+		}
+	})
+
+	t.Run("fail_closed_on_rules_dump_error_preserves_pref1499", func(t *testing.T) {
+		vars := writeVarsDir(t, "interdc_nebula_enabled: false\n")
+		sr := newScripted(nil, nil)
+		nl, st := newFakeNebulaNetlink()
+		nl.Rules = func() ([]netlinkx.Rule, error) {
+			return nil, errors.New("netlink EBADF")
+		}
+		r, err := New(Config{
+			NodeName: "node-b", HostRoot: t.TempDir(),
+			VarsDir: vars, Runner: sr, NebulaNetlink: nl,
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		loadCyc(t, r, vars, "node-b").groupNebula()
+		for _, ru := range st.deleted {
+			if ru.Priority == 1499 {
+				t.Fatalf("deleted pref-1499 despite Rules() failing: %+v", ru)
+			}
+		}
+	})
+}
+
+func TestNebulaUpScriptNebnatOrderMatchesConvergeNoReload(t *testing.T) {
+	vars := writeVarsDir(t, "interdc_nebula_enabled: true\n")
+	patchVarsFile(t, vars, "interdc_nodes.yaml", `node-a:
+  name: a
+  ip: 10.0.1.50
+  site: s1
+  hub: true
+  pod_cidr: 10.244.1.0/24
+  relay:
+    - ip: 198.18.0.10
+    - ip: 198.18.0.11
+`)
+	srRender := newScripted(nil, nil)
+	rRender, err := New(Config{
+		NodeName: "node-a", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: srRender,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cRender := loadCyc(t, rRender, vars, "node-a")
+	renderedBytes, err := rRender.render("nebula-up.sh.j2", cRender.tplCtx())
+	if err != nil {
+		t.Fatalf("render nebula-up.sh.j2: %v", err)
+	}
+	script := string(renderedBytes)
+
+	// Simulate executing every `nft insert rule ip nebnat post ...` (prepend)
+	// and `nft add rule ip nebnat post ...` (append) line in script order on
+	// an empty chain.
+	var chain []string
+	for line := range strings.SplitSeq(script, "\n") {
+		trimmed := strings.TrimSpace(line)
+		var op, expr string
+		if _, after, ok := strings.Cut(trimmed, "nft insert rule ip nebnat post "); ok {
+			op, expr = "insert", after
+		} else if _, after, ok := strings.Cut(trimmed, "nft add rule ip nebnat post "); ok {
+			op, expr = "add", after
+		} else {
+			continue
+		}
+		expr = strings.ReplaceAll(expr, "$DEV", `"neb1"`)
+		expr = strings.ReplaceAll(expr, "$s", "172.29.0.0")
+		if op == "insert" {
+			chain = append([]string{expr}, chain...)
+		} else {
+			chain = append(chain, expr)
+		}
+	}
+
+	want := desiredNebnatRules("neb1", "10.0.1.50", "172.29.0.50", "172.29.0",
+		[]string{"198.18.0.10", "198.18.0.11"}, "10.244.1.0/24")
+	if !slices.Equal(chain, want) {
+		t.Fatalf("nebula-up.sh nebnat chain order mismatches desiredNebnatRules:\n got: %q\nwant: %q\nscript:\n%s",
+			chain, want, script)
+	}
+
+	// Feed the simulated nft list output into convergeNebnatNFT and prove
+	// first-cycle convergence is a complete no-op (zero nft -c / nft -f).
+	var dump strings.Builder
+	dump.WriteString("table ip nebnat {\n\tchain post { # handle 1\n\t\ttype nat hook postrouting priority srcnat - 11; policy accept;\n")
+	for i, ru := range chain {
+		fmt.Fprintf(&dump, "\t\t%s # handle %d\n", ru, i+2)
+	}
+	dump.WriteString("\t}\n}\n")
+
+	srConv := newScripted(map[string]string{
+		"nft -a list chain ip nebnat post": dump.String(),
+	}, nil)
+	rConv, err := New(Config{
+		NodeName: "node-a", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: srConv,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, rConv, vars, "node-a").convergeNebnatNFT("neb1", "10.0.1.50", "172.29.0.50", "172.29.0")
+	if len(srConv.CallsMatching("nft -c -f")) != 0 || len(srConv.CallsMatching("nft -f")) != 0 {
+		t.Fatalf("convergeNebnatNFT reloaded redundantly on first cycle after nebula-up.sh: %v", srConv.Calls())
 	}
 }

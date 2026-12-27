@@ -19,6 +19,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 const (
@@ -85,20 +86,6 @@ func jitteredRetryDelay(base time.Duration) time.Duration {
 	maxExtra := max(int64(1), int64(base/4))
 	extra := int64(binary.LittleEndian.Uint64(b[:]) % uint64(maxExtra)) //nolint:gosec // bounded by maxExtra >= 1
 	return base + time.Duration(extra)
-}
-
-func sleepContext(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return ctx.Err()
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
 }
 
 // computeRetryWait determines the bounded sleep duration before the next retry
@@ -176,6 +163,22 @@ func doHTTPWithRetry(
 	includeErrBody bool,
 	maxAttempts int,
 ) (httpResult, error) {
+	return doHTTPWithRetryOpts(client, req, maxBodyBytes, includeErrBody, maxAttempts, true)
+}
+
+// doHTTPWithRetryOpts executes req via client with bounded jittered retries on
+// HTTP 429/502/503 (and transport/read errors only when retryTransportErrors is
+// true), up to maxAttempts total attempts strictly within req.Context() and
+// client.Timeout budgets. Non-idempotent session-creation POSTs should pass
+// retryTransportErrors=false so dropped responses never mint orphaned sessions.
+func doHTTPWithRetryOpts(
+	client *http.Client,
+	req *http.Request,
+	maxBodyBytes int64,
+	includeErrBody bool,
+	maxAttempts int,
+	retryTransportErrors bool,
+) (httpResult, error) {
 	if client == nil {
 		return httpResult{}, errors.New("fenceprobe: nil HTTP client")
 	}
@@ -208,10 +211,10 @@ func doHTTPWithRetry(
 		if err != nil {
 			lastRes = httpResult{}
 			lastErr = httpx.StripURLError(err)
-			if attempt < maxAttempts-1 && canReplayBody && ctx.Err() == nil {
+			if retryTransportErrors && attempt < maxAttempts-1 && canReplayBody && ctx.Err() == nil {
 				wait, shouldRetry := computeRetryWait(ctx, attempt, nil, client.Timeout, time.Now())
 				if shouldRetry {
-					if serr := sleepContext(ctx, wait); serr == nil {
+					if serr := timex.Sleep(ctx, wait); serr == nil {
 						continue
 					}
 				}
@@ -231,10 +234,10 @@ func doHTTPWithRetry(
 		if readErr != nil {
 			lastRes = res
 			lastErr = readErr
-			if attempt < maxAttempts-1 && canReplayBody && ctx.Err() == nil {
+			if retryTransportErrors && attempt < maxAttempts-1 && canReplayBody && ctx.Err() == nil {
 				wait, shouldRetry := computeRetryWait(ctx, attempt, nil, client.Timeout, time.Now())
 				if shouldRetry {
-					if serr := sleepContext(ctx, wait); serr == nil {
+					if serr := timex.Sleep(ctx, wait); serr == nil {
 						continue
 					}
 				}
@@ -242,19 +245,22 @@ func doHTTPWithRetry(
 			return lastRes, lastErr
 		}
 		if truncated {
-			return res, fmt.Errorf("HTTP %d: %w (%d bytes)", resp.StatusCode, httpx.ErrBodyTooLarge, maxBodyBytes)
+			return res, &HTTPError{
+				StatusCode: resp.StatusCode,
+				Err:        fmt.Errorf("%w (%d bytes)", httpx.ErrBodyTooLarge, maxBodyBytes),
+			}
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			httpErr := &HTTPError{StatusCode: resp.StatusCode}
 			if includeErrBody {
-				lastErr = fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncateErrBody(raw))
-			} else {
-				lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+				httpErr.Body = truncateErrBody(raw)
 			}
+			lastErr = httpErr
 			lastRes = res
 			if isRetryableStatus(resp.StatusCode) && attempt < maxAttempts-1 && canReplayBody && ctx.Err() == nil {
 				wait, shouldRetry := computeRetryWait(ctx, attempt, resp.Header, client.Timeout, time.Now())
 				if shouldRetry {
-					if serr := sleepContext(ctx, wait); serr == nil {
+					if serr := timex.Sleep(ctx, wait); serr == nil {
 						continue
 					}
 				}

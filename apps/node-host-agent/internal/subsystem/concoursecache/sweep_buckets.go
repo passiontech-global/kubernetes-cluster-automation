@@ -119,7 +119,7 @@ func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, e
 
 	// Scanner/tool/package caches: 15d files + empty dirs (bun uses its
 	// dedicated LRU + companion-symlink pruner with a 5->3 GiB cap).
-	sz, ok = p.pruneBunRoot(ctx, root, eff, log)
+	sz, ok = p.pruneBunRoot(ctx, root, eff, doSlowScan, log)
 	record("bun", sz, ok)
 	if stepHeartbeat(ctx) {
 		return partitionPruneResult{}
@@ -332,7 +332,7 @@ func (p *Pruner) pruneCtrfRoot(ctx context.Context, scRoot *os.Root, maxAge time
 				newest = info.ModTime()
 			}
 			if now.Sub(newest) > maxAge {
-				if rerr := removeTreeRoot(dirRoot, name); rerr == nil {
+				if rerr := removeTreeRootCtx(ctx, dirRoot, name); rerr == nil {
 					dirsRemoved++
 					freed += int64(subSz)
 					p.filesDeleted.WithLabelValues("ctrf").Inc()
@@ -447,7 +447,7 @@ func (p *Pruner) pruneCiToolRoot(ctx context.Context, scRoot *os.Root, cfg Confi
 		if i >= keep && now.Sub(it.modTime) > cfg.CiToolMinAge {
 			var rerr error
 			if it.isDir {
-				rerr = removeTreeRoot(dirRoot, it.name)
+				rerr = removeTreeRootCtx(ctx, dirRoot, it.name)
 			} else if unlinkErr := unlinkRootNoFollow(dirRoot, it.name, 0); unlinkErr != nil {
 				rerr = unlinkErr
 			}

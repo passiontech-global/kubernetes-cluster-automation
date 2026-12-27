@@ -359,3 +359,58 @@ func TestOrphanACMESolverGCReusesWarmSharedCensus(t *testing.T) {
 		t.Fatal("deleting solver Service must invalidate SharedCensus Services")
 	}
 }
+
+func TestP2SolverGCMemoizesChallengeGetsAndSkips403WithoutIncError(t *testing.T) {
+	now := time.Now()
+	t.Run("memoizes Challenge GET across Pod, Service, and Ingress", func(t *testing.T) {
+		p := solverPod("ns-memo", "cm-acme-http-solver-x", "ch-done", "uid-done")
+		s := solverSvc("ns-memo", "cm-acme-http-solver-x", "ch-done", "uid-done")
+		ing := solverIngress("ns-memo", "cm-acme-http-solver-x", "ch-done", "uid-done")
+		for _, obj := range []metav1.Object{p, s, ing} {
+			obj.SetCreationTimestamp(metav1.NewTime(now.Add(-2 * time.Hour)))
+		}
+		cs := fake.NewSimpleClientset(p, s, ing)
+		dyn := testutil.NewDynWithCRDs(
+			acmeChallengeObj("ns-memo", "ch-done", "uid-done", "valid", 2*time.Hour),
+		)
+		var getCalls int
+		dyn.PrependReactor("get", "challenges", func(clienttesting.Action) (bool, runtime.Object, error) {
+			getCalls++
+			return false, nil, nil
+		})
+		r := &certManagerReaper{cs: cs, dyn: dyn, queue: "certmanager-reaper-memo"}
+		r.sweepOrphanACMESolvers(context.Background(), now)
+		if getCalls != 1 {
+			t.Fatalf("Challenge GET calls for 3 sibling solver objects = %d, want 1 (memoized)", getCalls)
+		}
+		if _, err := cs.CoreV1().Pods("ns-memo").Get(context.Background(), p.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("solver Pod not deleted: %v", err)
+		}
+		if _, err := cs.CoreV1().Services("ns-memo").Get(context.Background(), s.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("solver Service not deleted: %v", err)
+		}
+		if _, err := cs.NetworkingV1().Ingresses("ns-memo").Get(context.Background(), ing.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("solver Ingress not deleted: %v", err)
+		}
+	})
+
+	t.Run("403 Forbidden on Challenge GET skips without IncError and keeps solver", func(t *testing.T) {
+		p := solverPod("ns-403", "cm-acme-http-solver-403", "ch-gone", "uid-403")
+		p.CreationTimestamp = metav1.NewTime(now.Add(-2 * time.Hour))
+		cs := fake.NewSimpleClientset(p)
+		dyn := testutil.NewDynWithCRDs()
+		dyn.PrependReactor("get", "challenges", func(clienttesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "acme.cert-manager.io", Resource: "challenges"}, "ch-gone", errors.New("rbac"))
+		})
+		const queue = "certmanager-reaper-p2-403"
+		r := &certManagerReaper{cs: cs, dyn: dyn, queue: queue}
+		before := testutil.QueueErrorCount(t, queue)
+		r.sweepOrphanACMESolvers(context.Background(), now)
+		if delta := testutil.QueueErrorCount(t, queue) - before; delta != 0 {
+			t.Fatalf("403 Challenge GET incremented IncError by %v, want 0", delta)
+		}
+		if _, err := cs.CoreV1().Pods("ns-403").Get(context.Background(), p.Name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("solver Pod deleted despite 403 Challenge GET (must fail closed): %v", err)
+		}
+	})
+}

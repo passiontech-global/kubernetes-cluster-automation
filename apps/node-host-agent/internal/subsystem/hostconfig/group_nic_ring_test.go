@@ -68,6 +68,9 @@ func TestNICRingSizingGuardSkipsVirtualAndActivePods(t *testing.T) {
 		c.convergeNICRing()
 
 		unit := hostRead(t, r, nicRingUnitPath)
+		if !strings.Contains(unit, "\n[Unit]\n") {
+			t.Fatalf("missing newline before [Unit] header (P1 regression):\n%s", unit)
+		}
 		if !strings.Contains(unit, "ExecStart=-/usr/sbin/ethtool -G eth0 rx 2048") {
 			t.Fatalf("missing eth0 ExecStart in unit:\n%s", unit)
 		}

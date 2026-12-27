@@ -277,7 +277,7 @@ type watchdogConfig struct {
 func configFromEnv() watchdogConfig {
 	mode := strings.ToLower(strings.TrimSpace(envx.Getenv("CF_TUNNEL_GATEWAY_SYNC_HEAL_MODE", "evict")))
 	if mode != "evict" && mode != "resync" {
-		logf.Log.Info("WARN: invalid CF_TUNNEL_GATEWAY_SYNC_HEAL_MODE — falling back to evict", "value", mode)
+		envx.Warnf("invalid CF_TUNNEL_GATEWAY_SYNC_HEAL_MODE — falling back to evict", "value", mode)
 		mode = "evict"
 	}
 	return watchdogConfig{

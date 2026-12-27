@@ -42,6 +42,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/probee"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/sdnotify"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
@@ -196,7 +197,16 @@ func (s *Seams) applyDefaults(c *Config) {
 	}
 	if s.NotifyFn == nil && c.Feeder.NotifySocket != "" {
 		sock := c.Feeder.NotifySocket
-		s.NotifyFn = func(msg string) error { return sdNotify(sock, msg) }
+		s.NotifyFn = func(msg string) error {
+			// Avoid colliding WATCHDOG=1 writes with agent/sdnotify.go when
+			// standalone mode already claimed NOTIFY_SOCKET for the agent's
+			// own systemd unit; return nil so the feeder keeps probing the
+			// local apiserver and running inline RunRemediate.
+			if sdnotify.IsProcessOwned(sock) {
+				return nil
+			}
+			return sdNotify(sock, msg)
+		}
 	}
 	if s.StatFSFn == nil {
 		s.StatFSFn = statfsFreeBytes
@@ -328,6 +338,10 @@ func keepKCMetricsLine(ln []byte) bool {
 var etcdMetricsPrefixes = [][]byte{
 	[]byte("etcd_disk_wal_fsync_duration_seconds_bucket"),
 	[]byte("etcd_server_leader_changes_seen_total"),
+	[]byte("etcd_mvcc_db_compaction_pause_duration_"),
+	[]byte("etcd_debugging_mvcc_db_compaction_pause_duration_"),
+	[]byte("etcd_debugging_mvcc_db_compaction_keys_total"),
+	[]byte("etcd_mvcc_db_compaction_keys_total"),
 }
 
 func keepEtcdMetricsLine(ln []byte) bool {

@@ -13,6 +13,7 @@ package releaseglob
 
 import (
 	"context"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"os"
@@ -347,23 +348,42 @@ func checkDockerfileHostkitCopies(dockerfileContent string, imported map[string]
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		fields := strings.Fields(line)
-		if len(fields) < 3 || !strings.EqualFold(fields[0], "COPY") {
+		// Parse COPY instruction args (supporting both shell form and JSON-array
+		// exec form COPY ["src", "dst"]), skipping leading --flags and ignoring
+		// multi-stage COPY --from=... lines.
+		rest := strings.TrimSpace(line)
+		if len(rest) < 5 || !strings.EqualFold(rest[:4], "COPY") || (rest[4] != ' ' && rest[4] != '\t') {
+			continue
+		}
+		rest = strings.TrimSpace(rest[4:])
+		fromStage := false
+		for strings.HasPrefix(rest, "--") {
+			sp := strings.IndexAny(rest, " \t")
+			var flag string
+			if sp < 0 {
+				flag = rest
+				rest = ""
+			} else {
+				flag = rest[:sp]
+				rest = strings.TrimSpace(rest[sp:])
+			}
+			if strings.HasPrefix(strings.ToLower(flag), "--from=") {
+				fromStage = true
+				break
+			}
+		}
+		if fromStage || rest == "" {
 			continue
 		}
 		var args []string
-		fromStage := false
-		for _, f := range fields[1:] {
-			if strings.HasPrefix(f, "--") && len(args) == 0 {
-				if strings.HasPrefix(strings.ToLower(f), "--from=") {
-					fromStage = true
-					break
-				}
-				continue
+		if strings.HasPrefix(rest, "[") && strings.HasSuffix(rest, "]") {
+			if err := json.Unmarshal([]byte(rest), &args); err != nil {
+				return fmt.Errorf("invalid JSON-array COPY instruction %q: %w", line, err)
 			}
-			args = append(args, f)
+		} else {
+			args = strings.Fields(rest)
 		}
-		if fromStage || len(args) < 2 {
+		if len(args) < 2 {
 			continue
 		}
 		srcs := args[:len(args)-1]

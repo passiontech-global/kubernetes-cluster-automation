@@ -143,7 +143,7 @@ func (p *cjForbidZombieCheck) run(ctx context.Context, sc *probefw.SweepContext)
 	for i := range jobList {
 		jobsByKey[jobList[i].Namespace+"/"+jobList[i].Name] = &jobList[i]
 	}
-	// Pods owned by each Job (controller ref Kind=Job).
+	// Pods owned by each Job (controller ref Kind=Job, matching live Job UID).
 	podsByJob := map[string][]*corev1.Pod{}
 	for i := range podList {
 		pod := &podList[i]
@@ -152,6 +152,9 @@ func (p *cjForbidZombieCheck) run(ctx context.Context, sc *probefw.SweepContext)
 			continue
 		}
 		key := pod.Namespace + "/" + ref.Name
+		if job := jobsByKey[key]; job != nil && ref.UID != "" && job.UID != "" && ref.UID != job.UID {
+			continue
+		}
 		podsByJob[key] = append(podsByJob[key], pod)
 	}
 

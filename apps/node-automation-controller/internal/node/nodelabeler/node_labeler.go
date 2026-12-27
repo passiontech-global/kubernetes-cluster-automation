@@ -23,6 +23,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -170,6 +171,18 @@ func (r *nodeLabeler) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.
 				log.Info("WARN: labels.txt line has no key=value — applying empty value",
 					"line", line, "path", r.configPath)
 			}
+			if errs := validation.IsQualifiedName(key); len(errs) > 0 {
+				metrics.IncError(r.queue)
+				log.Info("WARN: invalid label key in labels.txt — skipping entry",
+					"key", key, "line", line, "path", r.configPath, "errors", errs)
+				continue
+			}
+			if errs := validation.IsValidLabelValue(val); len(errs) > 0 {
+				metrics.IncError(r.queue)
+				log.Info("WARN: invalid label value in labels.txt — skipping entry",
+					"key", key, "value", val, "line", line, "path", r.configPath, "errors", errs)
+				continue
+			}
 			for _, name := range fields[1:] {
 				if _, ok := byName[name]; !ok {
 					metrics.IncError(r.queue)
@@ -232,21 +245,9 @@ func (r *nodeLabeler) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.
 		if !executed {
 			continue
 		}
-		mirrorNodeLabels(byName, node, diff)
 		labeled += len(diff)
 		log.Info("labeled", "node", name, "labels", diff)
 	}
 	log.Info("sweep done", "labeled", labeled)
 	return res, nil
-}
-
-// mirrorNodeLabels DeepCopys n before applying kv to Labels and updates
-// byName so shared cached nodes from ListNodesCached are never mutated.
-func mirrorNodeLabels(byName map[string]*corev1.Node, n *corev1.Node, kv map[string]string) {
-	cp := n.DeepCopy()
-	if cp.Labels == nil {
-		cp.Labels = map[string]string{}
-	}
-	maps.Copy(cp.Labels, kv)
-	byName[cp.Name] = cp
 }

@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"strings"
 	"time"
@@ -123,6 +124,9 @@ func dnsExchangeAddr(ctx context.Context, network, addr string, q []byte) ([]net
 
 	payload := q
 	if network == "tcp" {
+		if len(q) > math.MaxUint16 {
+			return nil, false, fmt.Errorf("dnsprobe: query too large (%d bytes)", len(q))
+		}
 		// TCP DNS frames carry a 2-byte length prefix.
 		payload = make([]byte, 2+len(q))
 		binary.BigEndian.PutUint16(payload, uint16(len(q)))

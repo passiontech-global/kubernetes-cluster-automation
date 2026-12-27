@@ -134,7 +134,7 @@ func (w *cfTunnelProxyWatchdog) healCloudflaredWedges(ctx context.Context) (int,
 		// was refused as already-gone/held: no mutation executed.
 		// A delete error keeps the grant consumed — the API may
 		// have partially applied it, so fail closed on the budget.
-		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "delete-cloudflared-pod", now)
 	}
 	return healed, nil
 }

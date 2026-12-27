@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 )
@@ -68,41 +69,114 @@ type layerIdentity struct {
 }
 
 var (
-	layer1Keywords = []string{
-		"apiserver",
-		"etcd",
-		"kine",
-		"k0scontroller",
-		"k0s-controller",
-		"kube-controller-manager",
-		"kube-scheduler",
-		"control-plane",
-		"controlplane",
+	controlPlaneNamespaces = map[string]bool{
+		"kube-system":   true,
+		"etcd":          true,
+		"kine":          true,
+		"k0s-system":    true,
+		"kube-public":   true,
+		"control-plane": true,
 	}
-	layer2Keywords = []string{
-		"cilium",
-		"nebula",
-		"coredns",
-		"dns",
-		"bgp",
-		"netpol",
+	layer1Tokens = map[string]bool{
+		"apiserver":               true,
+		"etcd":                    true,
+		"kine":                    true,
+		"k0scontroller":           true,
+		"k0s-controller":          true,
+		"kube-controller-manager": true,
+		"kube-scheduler":          true,
+		"control-plane":           true,
+		"controlplane":            true,
 	}
-	layer3Keywords = []string{
-		"node",
-		"kubelet",
-		"containerd",
-		"disk",
-		"memory",
-		"oom",
-		"kernel",
-		"nhc",
-		"fenc",
+	layer2Tokens = map[string]bool{
+		"cilium":  true,
+		"nebula":  true,
+		"coredns": true,
+		"dns":     true,
+		"bgp":     true,
+		"netpol":  true,
+	}
+	layer3Tokens = map[string]bool{
+		"node":       true,
+		"kubelet":    true,
+		"containerd": true,
+		"disk":       true,
+		"memory":     true,
+		"oom":        true,
+		"kernel":     true,
+		"nhc":        true,
+		"fence":      true,
+		"fencing":    true,
 	}
 )
 
-func containsAnyKeyword(haystack string, keywords []string) bool {
-	for _, kw := range keywords {
-		if strings.Contains(haystack, kw) {
+func isLayerDelimiter(r rune) bool {
+	return r == '-' || r == '_' || r == '/' || r == '.' || r == ':' || unicode.IsSpace(r) || (!unicode.IsLetter(r) && !unicode.IsDigit(r))
+}
+
+func splitCamelTokens(word string) []string {
+	runes := []rune(word)
+	if len(runes) == 0 {
+		return nil
+	}
+	var out []string
+	start := 0
+	for i := 1; i < len(runes); i++ {
+		prev := runes[i-1]
+		cur := runes[i]
+		split := false
+		if unicode.IsLower(prev) && unicode.IsUpper(cur) {
+			split = true
+		} else if i+1 < len(runes) && unicode.IsUpper(prev) && unicode.IsUpper(cur) && unicode.IsLower(runes[i+1]) {
+			split = true
+		}
+		if split {
+			out = append(out, strings.ToLower(string(runes[start:i])))
+			start = i
+		}
+	}
+	out = append(out, strings.ToLower(string(runes[start:])))
+	return out
+}
+
+// extractLayerTokens splits fields on token boundaries (-, _, /, ., :, space)
+// and camelCase boundaries, and adds adjacent 2- and 3-token compound forms so
+// names like KubeAPIServerDown, CoreDNSLatency, NHCFenceError, and
+// kube-controller-manager match accurately without substring false positives
+// on workloads like nodejs-api, bloom-service, cdnserver, or offence-api.
+func extractLayerTokens(fields []string) map[string]bool {
+	tokens := map[string]bool{}
+	for _, f := range fields {
+		if strings.TrimSpace(f) == "" {
+			continue
+		}
+		rawParts := strings.FieldsFunc(f, isLayerDelimiter)
+		var camelSeq []string
+		for _, part := range rawParts {
+			low := strings.ToLower(part)
+			tokens[low] = true
+			cs := splitCamelTokens(part)
+			for _, ct := range cs {
+				tokens[ct] = true
+			}
+			camelSeq = append(camelSeq, cs...)
+		}
+		for i := range len(camelSeq) - 1 {
+			pair := camelSeq[i] + camelSeq[i+1]
+			tokens[pair] = true
+			tokens[camelSeq[i]+"-"+camelSeq[i+1]] = true
+		}
+		for i := range len(camelSeq) - 2 {
+			triple := camelSeq[i] + "-" + camelSeq[i+1] + "-" + camelSeq[i+2]
+			tokens[triple] = true
+		}
+	}
+	return tokens
+}
+
+func hasAnyToken(tokens map[string]bool, want map[string]bool) bool {
+	for tok := range tokens {
+		if want[tok] {
 			return true
 		}
 	}
@@ -113,37 +187,38 @@ func classifyLayer(id layerIdentity) int {
 	if id.isBreakerTrip {
 		return layerControlPlane
 	}
+	ns := strings.ToLower(strings.TrimSpace(id.namespace))
 	// Note: labels["node"] (the scheduled node hostname on pod alerts) is
 	// intentionally excluded so workload pod alerts on a worker node stay in Layer 4.
+	// pod/container are only inspected in explicit control-plane namespaces so
+	// workload names such as etcd-backup-viewer in app namespaces do not preempt
+	// real L1 alerts. Empty-namespace alerts are cluster/host-scoped scrapes
+	// (e.g. TargetDown{job="etcd"}), so they still inspect job/targetName/involvedName.
 	fields := []string{
 		id.alertName,
-		id.namespace,
-		id.pod,
 		id.component,
-		id.job,
-		id.container,
 		id.sourceModule,
 		id.guardrailReason,
 		id.targetKind,
-		id.targetName,
 		id.involvedKind,
-		id.involvedName,
 		id.reason,
 	}
-	combined := strings.ToLower(strings.Join(fields, " "))
+	if controlPlaneNamespaces[ns] {
+		fields = append(fields, id.namespace, id.pod, id.job, id.container, id.targetName, id.involvedName)
+	} else if ns == "" {
+		fields = append(fields, id.job, id.targetName, id.involvedName)
+	}
+	tokens := extractLayerTokens(fields)
 
-	if containsAnyKeyword(combined, layer1Keywords) ||
-		(strings.Contains(combined, "selfheal") && (strings.Contains(combined, "breaker") || strings.Contains(combined, "circuit"))) {
+	isSelfHealBreaker := strings.EqualFold(id.source, "selfheal") && (tokens["breaker"] || tokens["circuit"])
+	if hasAnyToken(tokens, layer1Tokens) || isSelfHealBreaker {
 		return layerControlPlane
 	}
-	if containsAnyKeyword(combined, layer2Keywords) {
+	if hasAnyToken(tokens, layer2Tokens) {
 		return layerCNIMeshDNS
 	}
-	if containsAnyKeyword(combined, layer3Keywords) {
+	if hasAnyToken(tokens, layer3Tokens) {
 		return layerNodeHost
-	}
-	if strings.EqualFold(id.source, "selfheal") && (strings.Contains(combined, "breaker") || strings.Contains(combined, "circuit")) {
-		return layerControlPlane
 	}
 	return layerWorkload
 }
@@ -225,11 +300,8 @@ func classifySelfHealLayer(p SelfHealPayload) int {
 }
 
 func isHighPrioritySelfHeal(p SelfHealPayload) bool {
-	sev := normalizedSelfHealSeverity(p.Severity)
-	if sev == "critical" || sev == "p0" || isSelfHealBreakerTrip(p) {
-		return true
-	}
-	return classifySelfHealLayer(p) == layerControlPlane
+	_ = p
+	return true
 }
 
 func stormAlertsFromAlertmanager(alerts []map[string]any, reservedKeys []string, reservedAt, now time.Time) []stormAlert {
@@ -309,7 +381,7 @@ func stormAlertFromSelfHeal(p SelfHealPayload, dedupKey string, reservedAt, now 
 		ReceivedAt:    now,
 		Layer:         layer,
 		IsBreakerTrip: breaker,
-		HighPriority:  sev == "critical" || sev == "p0" || breaker || layer == layerControlPlane,
+		HighPriority:  isHighPrioritySelfHeal(p),
 	}
 }
 
@@ -654,12 +726,16 @@ func (b *Bridge) enqueueStormBatch(alerts []stormAlert, trigger string, forceOnF
 		return
 	}
 	job := b.synthesizeStormJob(alerts, trigger)
-	if b.enqueueJob(job) {
+	if forceOnFull {
+		if b.queue.TryPush(job) {
+			b.stormCoalescedTotal.Add(1)
+			return
+		}
+		b.queue.ForcePushHigh(job)
 		b.stormCoalescedTotal.Add(1)
 		return
 	}
-	if forceOnFull {
-		b.queue.ForcePushHigh(job)
+	if b.enqueueJob(job) {
 		b.stormCoalescedTotal.Add(1)
 		return
 	}

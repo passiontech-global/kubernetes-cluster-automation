@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -97,7 +98,12 @@ func (s *stubContainerServer) List(context.Context, *containersv1.ListContainers
 
 func startStubSnapGRPC(t *testing.T, snapSrv *stubSnapServer, ctrSrv *stubContainerServer) (string, *grpc.Server) {
 	t.Helper()
-	sock := filepath.Join(t.TempDir(), "containerd.sock")
+	sockDir, err := os.MkdirTemp("", "ctrgc-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "c.sock")
 	var lc net.ListenConfig
 	lis, err := lc.Listen(context.Background(), "unix", sock)
 	if err != nil {
@@ -686,6 +692,57 @@ func TestDetachedSnapshotGC_CLIFallbackFirstSeenResetAgeCooldownHoldAndFailClose
 		}
 		if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCtrDetachedSnapshotGC, "abort")); got != 5 {
 			t.Fatalf("abort cycles=%v want 5", got)
+		}
+	})
+
+	t.Run("single_segment_mount_root_does_not_false_match_snapshot_backing_paths", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.Ctr.DetachedSnapshotGCEnabled = true
+		e.H.Cfg.Ctr.DetachedSnapshotGCMinAge = 1 * time.Hour
+		e.H.Cfg.Ctr.DetachedSnapshotGCCooldown = 30 * time.Minute
+		e.H.Cfg.MountinfoFile = filepath.Join(t.TempDir(), "mountinfo")
+		// Unrelated single-segment bind mounts with Root == "/fs" and "/work"
+		// must NOT suffix-match .../snapshots/301/fs or .../work and stall GC,
+		// while a multi-segment separate-partition Root matching snapshots/302/fs MUST protect snapB.
+		testutil.WriteFile(t, e.H.Cfg.MountinfoFile,
+			"36 1 8:1 / / rw - ext4 /dev/sda1 rw\n"+
+				"40 36 8:2 /fs /mnt/unrelated-fs rw - ext4 /dev/sdb1 rw\n"+
+				"41 36 8:2 /work /mnt/unrelated-work rw - ext4 /dev/sdb1 rw\n"+
+				"42 36 8:3 /containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/302/fs /mnt/active-302 rw - ext4 /dev/sdc1 rw\n")
+
+		oldAt := timestamppb.New(e.Now.Add(-3 * time.Hour))
+		snapA := shaHex('a')
+		snapB := shaHex('b')
+		snapSrv := &stubSnapServer{
+			snaps: []*snapshotsv1.Info{
+				{Name: snapA, Kind: snapshotsv1.Kind_ACTIVE, CreatedAt: oldAt, UpdatedAt: oldAt},
+				{Name: snapB, Kind: snapshotsv1.Kind_ACTIVE, CreatedAt: oldAt, UpdatedAt: oldAt},
+			},
+			mountsByID: map[string][]*ctrtypes.Mount{
+				snapA: overlayMountForNum(301),
+				snapB: overlayMountForNum(302),
+			},
+		}
+		sock, _ := startStubSnapGRPC(t, snapSrv, nil)
+		e.H.Cfg.CtrSocket = sock
+		e.H.Cfg.Seams.Ctr = wdeps.Ctr{Client: wdeps.NewCtrClient(sock)}
+		t.Cleanup(func() { _ = e.H.Cfg.Seams.Ctr.Client.Close() })
+
+		chk := wdepstest.Check[*ctr.DetachedSnapshotGCCheck](e.H, wdeps.CheckCtrDetachedSnapshotGC)
+		ce := &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			TasksOnce:    func() (map[string][]wdeps.CtrTask, bool) { return map[string][]wdeps.CtrTask{}, true },
+		}
+		chk.Run(context.Background(), ce)
+		e.Now = e.Now.Add(time.Minute)
+		chk.Run(context.Background(), ce)
+
+		snapSrv.mu.Lock()
+		removed := append([]string(nil), snapSrv.removed...)
+		snapSrv.mu.Unlock()
+		if len(removed) != 1 || removed[0] != snapA {
+			t.Fatalf("removed=%v want [%s] (single-segment /fs,/work must not stall GC; multi-segment 302/fs must protect snapB)", removed, snapA)
 		}
 	})
 }

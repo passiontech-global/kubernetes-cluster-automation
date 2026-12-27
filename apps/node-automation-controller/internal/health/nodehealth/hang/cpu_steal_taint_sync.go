@@ -14,6 +14,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -138,6 +139,12 @@ func (p *cpuStealTaintSyncCheck) run(ctx context.Context, sc *probefw.SweepConte
 	now := sc.Now
 	nodes, err := sc.Deps.AllNodes(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			var thermalRep probefw.SweepReport
+			thermalRep.CarryLedgerTo(&p.thermalEmitted, "node list forbidden (403)", &sc.Report, nil)
+			thermalRep.Close(&p.thermalEmitted, cpuThermalTaintedGauge.DeleteLabelValues)
+			return sc.CarryFinish("node list forbidden (403)")
+		}
 		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
 	}
 
@@ -275,7 +282,7 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, sc *probefw.
 					// maintenance mutex → fleet budget) runs BEFORE
 					// the per-target circuit so a maintenance hold
 					// defers without burning breaker credit.
-					proceed, unverifiable := sc.Deps.HealAllowed(ctx, log, heal.GateOpts{Heals: &sc.Deps.Heals, Key: axis.healKeyPrefix + n.Name, Cooldown: axis.cooldown, Now: now})
+					proceed, unverifiable := sc.Deps.HealAllowed(ctx, log, heal.GateOpts{Action: axis.taintAction, Heals: &sc.Deps.Heals, Key: axis.healKeyPrefix + n.Name, Cooldown: axis.cooldown, Now: now})
 					switch {
 					case unverifiable:
 						rep.InfraErr(fmt.Errorf(
@@ -289,7 +296,7 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, sc *probefw.
 						// CPU steal and CPU thermal circuits do not collide.
 						if allowed, reason := sc.Deps.TryAcquireTarget(ctx,
 							CheckNameCPUStealTaintSync, breakerKey, now); !allowed {
-							sc.Deps.RefundGrant(ctx, now)
+							sc.Deps.RefundGrantForAction(ctx, axis.taintAction, now)
 							log.Info("DEFER: heal target circuit open — taint skipped",
 								"node", n.Name, "axis", axis.label, "reason", reason)
 						} else {
@@ -301,8 +308,12 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, sc *probefw.
 								})
 							if err != nil {
 								sc.Deps.RefundTarget(ctx, CheckNameCPUStealTaintSync, breakerKey, now)
-								sc.Deps.IncError(ctx)
-								log.Error(err, axis.label+" taint failed", "node", n.Name)
+								if apierrors.IsForbidden(err) {
+									log.Info("SKIP: "+axis.label+" taint forbidden (403)", "node", n.Name, "error", err)
+								} else {
+									sc.Deps.IncError(ctx)
+									log.Error(err, axis.label+" taint failed", "node", n.Name)
+								}
 							} else if !executed {
 								sc.Deps.RefundTarget(ctx, CheckNameCPUStealTaintSync, breakerKey, now)
 							} else {
@@ -344,8 +355,12 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, sc *probefw.
 								return kube.UntaintNode(ctx, sc.Deps.CS, n.Name, axis.taintKey)
 							})
 						if err != nil {
-							sc.Deps.IncError(ctx)
-							log.Error(err, axis.label+" untaint failed", "node", n.Name)
+							if apierrors.IsForbidden(err) {
+								log.Info("SKIP: "+axis.label+" untaint forbidden (403)", "node", n.Name, "error", err)
+							} else {
+								sc.Deps.IncError(ctx)
+								log.Error(err, axis.label+" untaint failed", "node", n.Name)
+							}
 						} else if executed {
 							nodesDirty = true
 							tainted = false

@@ -216,14 +216,28 @@ func (r *Runner) LatestThermal() ThermalSnapshot {
 }
 
 func (r *Runner) updateThermal() {
+	// Snapshot the cached cpuinfo_max_freq map under the lock and release it
+	// BEFORE walking sysfs and /proc/stat so concurrent Prometheus scrapes
+	// calling LatestThermal() never block behind sysfs I/O.
 	r.thermal.mu.Lock()
-	if r.thermal.maxFreq == nil {
-		r.thermal.maxFreq = map[string]uint64{}
+	maxFreqCopy := make(map[string]uint64, len(r.thermal.maxFreq))
+	for k, v := range r.thermal.maxFreq {
+		maxFreqCopy[k] = v
 	}
-	snap, counts := readThermalDetailed(r.deps.SysCPUDir, r.thermal.maxFreq)
+	r.thermal.mu.Unlock()
+
+	snap, counts := readThermalDetailed(r.deps.SysCPUDir, maxFreqCopy)
+	statSample := r.readProcStatCPU()
 	now := r.deps.Clock.Now()
 	snap.At = now
 
+	r.thermal.mu.Lock()
+	if r.thermal.maxFreq == nil {
+		r.thermal.maxFreq = make(map[string]uint64, len(maxFreqCopy))
+	}
+	for k, v := range maxFreqCopy {
+		r.thermal.maxFreq[k] = v
+	}
 	if r.thermal.prevCounts == nil {
 		r.thermal.prevCounts = make(map[string]uint64, len(counts))
 	}
@@ -236,7 +250,6 @@ func (r *Runner) updateThermal() {
 	}
 	snap.ThrottleDelta = throttleDelta
 	r.thermal.latest = snap
-	statSample := r.readProcStatCPU()
 	busyRatio, busyOK := r.thermal.busyRatioFromSample(statSample)
 	r.thermal.mu.Unlock()
 

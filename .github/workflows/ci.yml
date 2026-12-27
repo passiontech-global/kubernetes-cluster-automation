@@ -45,10 +45,10 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Install Go (mise)
+      - name: Install Go and jq (mise)
         uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
-          install_args: go
+          install_args: go jq
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -101,15 +101,17 @@ jobs:
           # shellcheck is pinned in mise.toml, so the toolchain action
           # always provides it; no `command -v` escape hatch (a missing
           # linter must fail the gate, not silently shrink it).
-          bash -n scripts/*.sh
-          sh -n scripts/gen-golangci.sh
-          shellcheck scripts/*.sh
+          for f in scripts/*.sh; do bash -n "$f"; done
+          for f in scripts/gen-golangci.sh apps/*/scripts/*.sh; do sh -n "$f"; done
+          shellcheck scripts/*.sh apps/*/scripts/*.sh
 
       # Verify the ko image builds the release pipeline performs —
-      # `moon run <app>:image` runs the same `ko build` flags below.
-      # Nothing else exercises .ko.yaml + `ko` before a release, and
-      # a broken ko config would only surface at release time.
-      # KO_DOCKER_REPO=ko.local + --push=false keeps the build
+      # matches `moon run <app>:image`'s `--bare --platform=linux/amd64`
+      # flags while adding `--sbom=none --push=false` for fast,
+      # registry-free PR verification (releases omit `--sbom=none` so
+      # pushed images keep SBOMs). Nothing else exercises .ko.yaml + `ko`
+      # before a release, and a broken ko config would only surface at
+      # release time. KO_DOCKER_REPO=ko.local keeps the build
       # registry-free; working-directory picks up each app's
       # .ko.yaml. node-host-agent ships via Dockerfile, not ko.
       - name: Verify ko build (node-automation-controller)
@@ -119,7 +121,7 @@ jobs:
           KO_DOCKER_REPO: ko.local
           # Exercise .ko.yaml's .Env.VERSION ldflag template explicitly.
           VERSION: ci
-        run: ko build --bare --sbom=none --push=false ./cmd/...
+        run: ko build --bare --platform=linux/amd64 --sbom=none --push=false ./cmd/...
 
       - name: Verify ko build (webhook-dispatcher)
         if: needs.detect.outputs.ko_wd == 'true'
@@ -127,7 +129,7 @@ jobs:
         env:
           KO_DOCKER_REPO: ko.local
           VERSION: ci
-        run: ko build --bare --sbom=none --push=false ./cmd/...
+        run: ko build --bare --platform=linux/amd64 --sbom=none --push=false ./cmd/...
 
       - name: Run govulncheck
         if: needs.detect.outputs.govulncheck_modules != '[]'
@@ -175,9 +177,9 @@ jobs:
       - name: Check shell scripts
         run: |
           set -euo pipefail
-          bash -n scripts/*.sh
-          sh -n scripts/gen-golangci.sh
-          shellcheck scripts/*.sh
+          for f in scripts/*.sh; do bash -n "$f"; done
+          for f in scripts/gen-golangci.sh apps/*/scripts/*.sh; do sh -n "$f"; done
+          shellcheck scripts/*.sh apps/*/scripts/*.sh
 
       # Release workflows skip **/*.md, libs/hostkit/envdoc/**,
       # .golangci.yml, and ci.yml; running :test across all projects
@@ -236,3 +238,42 @@ jobs:
           tags: kca-${{ matrix.app }}:ci
           cache-from: type=gha,scope=${{ matrix.app }}
           cache-to: type=gha,scope=${{ matrix.app }},mode=max,ignore-error=true
+
+  # Weekly fuzz smoke across every Fuzz* target in the monorepo (all
+  # fuzz_test.go files plus FuzzHealthReportLeaseNameAndDecode).
+  fuzz-smoke:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      GOWORK: off
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up workspace and caches
+        uses: ./.github/actions/setup-workspace
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run fuzz smoke (10s per target)
+        run: |
+          set -euo pipefail
+          for m in libs/hostkit libs/jinja apps/fence-agents apps/holmesgpt-bridge apps/webhook-dispatcher apps/node-automation-controller apps/node-host-agent; do
+            while IFS= read -r entry; do
+              [ -z "$entry" ] && continue
+              file="${entry%%:*}"
+              rest="${entry#*:}"
+              fn=$(printf '%s\n' "$rest" | sed -E 's/^func (Fuzz[A-Za-z0-9_]+)\(.*/\1/')
+              dir=$(dirname "$file")
+              pkg="./${dir#"$m"/}"
+              [ "$dir" = "$m" ] && pkg="."
+              echo "::group::fuzz $m $pkg $fn"
+              (cd "$m" && go test -run='^$' -fuzz="^${fn}$" -fuzztime=10s "$pkg")
+              echo "::endgroup::"
+            done < <(grep -rE '^func Fuzz[A-Za-z0-9_]+\(' --include='*_test.go' "$m" || true)
+          done

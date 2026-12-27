@@ -32,6 +32,13 @@ import (
 	"strconv"
 )
 
+// ErrOfflineDefragRequired is returned when OnlineOnly mode succeeded in
+// disarming NOSPACE and restoring writes (canary put/del passed), but online
+// defrag could not reclaim enough BoltDB bloat and a manual offline defrag is
+// still needed.
+var ErrOfflineDefragRequired = errors.New("etcd still bloated — offline defrag " +
+	"required (rerun rescue-etcd manually, without OnlineOnly)")
+
 // Run executes the six-step rescue flow, printing progress in the
 // script's phrasing. Returns an error (→ exit 1) on any fatal step —
 // including a failed write canary, matching the script's exit-1 tail.
@@ -164,8 +171,7 @@ Next steps:
 - If the service keeps restarting: journalctl -u %s and dmesg | grep -i oom
 `, r.cfg.Svc, r.cfg.Svc)
 	if offlinePending {
-		return errors.New("etcd still bloated — offline defrag " +
-			"required (rerun rescue-etcd manually, without OnlineOnly)")
+		return ErrOfflineDefragRequired
 	}
 	return nil
 }

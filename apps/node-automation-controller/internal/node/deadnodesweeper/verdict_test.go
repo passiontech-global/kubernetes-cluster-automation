@@ -339,6 +339,38 @@ func TestConfirmedDeadProbeErrorClassification(t *testing.T) {
 		}
 	})
 
+	t.Run("canaryCertifies routes through probeWithMemo and tolerates nil probeFn", func(t *testing.T) {
+		n, cs := suspect()
+		var canaryCalls int
+		s := deadNodeSweeperFor(cs, deadNodeDynFake(),
+			func(_ context.Context, node string) (bool, error) {
+				if node == "canary" {
+					canaryCalls++
+					return true, nil
+				}
+				return false, deadEvidence()
+			})
+		memo := make(probeMemo)
+		for range 2 {
+			dead, _, _, err := s.confirmedDeadWithProbes(ctx, n, &remediationCache{},
+				map[string]bool{"w1": true}, memo, "canary")
+			if err != nil || !dead {
+				t.Fatalf("confirmedDeadWithProbes = (%v, %v), want (true, nil)", dead, err)
+			}
+		}
+		if canaryCalls != 1 {
+			t.Fatalf("expected canary probe memoized to 1 call across suspects, got %d", canaryCalls)
+		}
+
+		// Nil probeFn must not panic (falls back to s.probe).
+		sNil := &deadNodeSweeper{cs: cs}
+		cctx, cancel := context.WithCancel(ctx)
+		cancel()
+		if sNil.canaryCertifies(cctx, "canary") {
+			t.Fatal("cancelled context must not certify canary")
+		}
+	})
+
 	t.Run("no Ready canary withholds the verdict", func(t *testing.T) {
 		// Every node Unknown — the global-outage wave shape: nothing
 		// can certify the path, so nothing fences on transport

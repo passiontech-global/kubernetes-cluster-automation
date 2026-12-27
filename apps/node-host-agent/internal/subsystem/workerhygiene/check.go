@@ -156,6 +156,14 @@ func (h *Hygiene) initChecks() {
 	add(ctr.NewDetachedSnapshotGC(d)) // wdeps.CheckCtrDetachedSnapshotGC
 	// Wave 19 (#1) observe-only Cilium runtime socket-LB posture check — appended strictly at the tail.
 	add(cilium.NewCiliumConfigObserve(d)) // wdeps.CheckCiliumConfigObserve
+	// Wave 3 observe-only (plus opt-in memory.max livelock) checks — appended strictly at the tail.
+	add(kubelet.NewShutdownInhibit(d))         // wdeps.CheckKubeletShutdownInhibit
+	add(runtime.NewCgroupMemoryMaxLivelock(d)) // wdeps.CheckCgroupMemoryMaxLivelock
+	add(ctr.NewUpgradeReadiness(d))            // wdeps.CheckCtrUpgradeReadiness
+	add(kubelet.NewEventedPLEG(d))             // wdeps.CheckKubeletEventedPLEG
+	add(ctr.NewRuntimeClass(d))                // wdeps.CheckCtrRuntimeClass
+	add(kubelet.NewHairpin(d))                 // wdeps.CheckKubeletHairpin
+	add(pods.NewHostResolvLoop(d))             // wdeps.CheckHostResolvLoop
 	// A single UNGATED group: the unit-file and uptime gates return
 	// early in Cycle and workerActive gates inside each check
 	// (per-check cycles{check,"gated"}) — none map onto

@@ -397,3 +397,41 @@ func TestDaemonFDPressureMetaDBLatchDoesNotContaminateFDHysteresis(t *testing.T)
 		t.Fatal("meta.db-only LatchDaemonFDPressure cross-contaminated fdLatched at 80% FDs")
 	}
 }
+
+func TestDaemonFDPressureDoesNotClearLatchWhenAPIUnreachable(t *testing.T) {
+	e := fixture(t)
+	chk := wdepstest.Check[*runtime.DaemonFDPressureCheck](e.H, wdeps.CheckDaemonFDPressure)
+	ciliumUID := "11111111-1111-1111-1111-111111111111"
+	seedProcDaemonFDs(t, e.ProcDir, 808, "cilium-agent", nil, 100, makeTargets(90, "socket:[1]"))
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "808", "cgroup"),
+		"0::/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod11111111_1111_1111_1111_111111111111.slice/cri-containerd-cilium.scope\n")
+
+	ceOK := &wdeps.CycleEnv{
+		WorkerActive: true,
+		APIOK:        true,
+		Pods: []corev1.Pod{{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "cilium-x", UID: types.UID(ciliumUID)},
+		}},
+		PidsOnce: func() []int { return []int{808} },
+		PidsOK:   func() bool { return true },
+	}
+	for range 3 {
+		chk.Run(context.Background(), ceOK)
+	}
+	if !e.H.State.Exists(latchdefs.LatchDaemonFDPressure) {
+		t.Fatal("setup: expected LatchDaemonFDPressure armed for cilium-agent")
+	}
+
+	// API outage (!APIOK): cilium-agent cannot be verified against kube-system ->
+	// must NOT clear LatchDaemonFDPressure!
+	ceDown := &wdeps.CycleEnv{
+		WorkerActive: true,
+		APIOK:        false,
+		PidsOnce:     func() []int { return []int{808} },
+		PidsOK:       func() bool { return true },
+	}
+	chk.Run(context.Background(), ceDown)
+	if !e.H.State.Exists(latchdefs.LatchDaemonFDPressure) {
+		t.Fatal("LatchDaemonFDPressure was falsely cleared during !APIOK")
+	}
+}

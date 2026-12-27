@@ -186,13 +186,11 @@ func (w *coreDNSWatchdog) sweepNXDOMAINStale(
 		return nil
 	}
 
-	wedged, wedgeErr := w.watchCacheWedgedNode(ctx)
-	if wedgeErr != nil {
-		return fmt.Errorf("check apiserver watch-cache wedge: %w", wedgeErr)
-	}
-	if wedged != "" {
-		log.Info("SKIP nxdomain bounce: apiserver watch-cache wedged — deferring DNS pod churn",
-			"node", wedged)
+	if reason, degErr := w.apiserverDegradedReason(ctx); degErr != nil {
+		return fmt.Errorf("check apiserver degraded state: %w", degErr)
+	} else if reason != "" {
+		log.Info("SKIP nxdomain bounce: control plane degraded — preserving warm CoreDNS caches",
+			"reason", reason)
 		return nil
 	}
 
@@ -251,7 +249,7 @@ func (w *coreDNSWatchdog) sweepNXDOMAINStale(
 	switch {
 	case notFound, refused, err == nil && !evicted:
 		pol.RefundTarget(w.queue, targetKey, gateNow)
-		pol.RefundGrant(gateNow)
+		pol.RefundGrantForAction(ctx, "delete-coredns-nxdomain-pod", gateNow)
 		return nil
 	case err != nil:
 		pol.RefundTarget(w.queue, targetKey, gateNow)

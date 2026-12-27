@@ -40,7 +40,11 @@ func (p *perconaQuorumCheck) checkPatroniLeaderLock(ctx context.Context,
 		ns, name := cr.GetNamespace(), cr.GetName()
 		running, err := p.perconaPGRunningPods(ctx, ns, name)
 		if err != nil {
-			sc.Report.InfraErr(err)
+			if apierrors.IsForbidden(err) {
+				log.V(1).Info("percona pg pod list skipped (403) — carrying patroni ledger", "cluster", ns+"/"+name, "error", err)
+			} else {
+				sc.Report.InfraErr(err)
+			}
 			// Can't tell — the pod census failed so the lock verdict
 			// is unverifiable, not resolved: keep the patroni
 			// first-seen stamp and carry any emitted tuple, or one
@@ -145,6 +149,11 @@ func (p *perconaQuorumCheck) patroniLeaderVacant(ctx context.Context,
 	leaseVacant, leaseSeen := true, false
 	lease, err := p.Lease(ctx, ns, name+"-leader")
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("patroni leader lease fetch forbidden (403) — lock verdict inconclusive",
+				"lease", ns+"/"+name+"-leader", "error", err)
+			return false, true
+		}
 		log.Info("WARN: patroni leader lease fetch failed — lock verdict inconclusive",
 			"lease", ns+"/"+name+"-leader", "error", err)
 		rep.InfraErr(fmt.Errorf("get patroni leader lease %s/%s: %w",
@@ -168,6 +177,10 @@ func (p *perconaQuorumCheck) patroniLeaderVacant(ctx context.Context,
 		epSeen = true
 		epVacant = corev1EndpointsVacant(ep)
 	case apierrors.IsNotFound(err):
+	case apierrors.IsForbidden(err):
+		log.V(1).Info("patroni leader endpoints fetch forbidden (403) — lock verdict inconclusive",
+			"endpoints", ns+"/"+name+"-leader", "error", err)
+		return false, true
 	default:
 		log.Info("WARN: patroni leader endpoints fetch failed — lock verdict inconclusive",
 			"endpoints", ns+"/"+name+"-leader", "error", err)
@@ -201,6 +214,10 @@ func (p *perconaQuorumCheck) patroniLeaderVacant(ctx context.Context,
 		return corev1EndpointsVacant(pooler), false
 	case apierrors.IsNotFound(err):
 		return true, false
+	case apierrors.IsForbidden(err):
+		log.V(1).Info("pgbouncer endpoints fetch forbidden (403) — lock verdict inconclusive",
+			"endpoints", ns+"/"+name+"-pgbouncer", "error", err)
+		return false, true
 	default:
 		log.Info("WARN: pgbouncer endpoints fetch failed — lock verdict inconclusive",
 			"endpoints", ns+"/"+name+"-pgbouncer", "error", err)

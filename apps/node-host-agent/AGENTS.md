@@ -6,9 +6,9 @@ standalone systemd service on out-of-cluster hosts (`--standalone` /
 `NODE_HOST_AGENT_STANDALONE=1`, e.g. the units hubsync writes). The
 interface contract is Prometheus metrics on `:9115/metrics` plus
 `/healthz`+`/readyz` on the probe port — `:8081` in pod mode, `:8091`
-on standalone targets (hubsync picks 8091 because lixo-fabric owns
+on standalone targets (hubsync picks 8091 because liqo-fabric owns
 8081 there); the units hubsync writes bind `127.0.0.1:9117` — loopback
-only, for the same lixo-fabric reason. All periodic subsystems are
+only, for the same liqo-fabric reason. All periodic subsystems are
 env-gated behind `NODE_HOST_AGENT_ENABLE_*` knobs.
 
 ## Directory map
@@ -41,47 +41,47 @@ env-gated behind `NODE_HOST_AGENT_ENABLE_*` knobs.
   `KnownLatchName`/`SharedOwners` lookups, and `CondDefs` — the
   latch→NodeCondition surface registry (type name, OK/problem
   reason+message, alt latches) that nodereporter projects into its
-  rendered-condition order. The NodeCondition surface is 97 name
-  constants in `libs/hostkit/nodecond` (90 in the latch-backed
+  rendered-condition order. The NodeCondition surface is 102 name
+  constants in `libs/hostkit/nodecond` (95 in the latch-backed
   declaration block + 5 monitor/kubelet-owned + `SpotTerminationPending`
-  + the nodes/status `CondLocalRemediation`), of which 90 are latch-backed — 89
+  + the nodes/status `CondLocalRemediation`), of which 95 are latch-backed — 94
   `CondDefs` rows plus the `WatchdogStale` probe entry in
-  `nodereporter`'s 90-entry `conditionOrder`;
-  `TestHeartbeatSweptCoversLatchBackedExactly` pins the same 90
-  (plus `ReadonlyFilesystem`, 91 in `HeartbeatSweptNames`).
+  `nodereporter`'s 95-entry `conditionOrder`;
+  `TestHeartbeatSweptCoversLatchBackedExactly` pins the same 95
+  (plus `ReadonlyFilesystem`, 96 in `HeartbeatSweptNames`).
   `Stdlib+nodecond`-only; both the platform leaf (`hoststate` imports it for
   shared-owner validation) and every producing subsystem import it.
 - `internal/platform/*` — leaf libraries: cycle (period loop +
-  loop liveness registry), subframe (the shared ordered-check
-  dispatcher — declared check/group order is load-bearing — plus
-  shared streak/progress bookkeeping `Pending`/`Progress`),
-  hoststate (`state-*`/`last-*`
+  loop liveness registry), escalate (S4 self-heal webhook client),
+  fileconf (content-fingerprint dir watcher), haproxy (admin socket
+  drain/enable helpers), hostctx (shared host-side env/Deps
+  resolution), hostexec (host command exec with systemd-env scrubbing
+  + page-cache eviction helpers), hoststate (`state-*`/`last-*`
   latch files; the latch NAMES' registry lives in
-  `internal/latchdefs`), hostexec (host command exec with
-  systemd-env scrubbing + page-cache eviction helpers), procfs (/proc + sysfs readers — the
-  old hostutil's surviving half; fs helpers moved to
-  libs/hostkit/fsx), systemd (D-Bus client + CLI fallback),
-  watchdogconf, probee (http/dns/postgres/unix probes),
-  journalwatch (the shared journalctl Multiplexer +
-  ClassifyRead), promfile (node-exporter textfile writer),
-  kmsg (/dev/kmsg drain),
-  kubeutil (UID-preconditioned delete/evict options — the
-  controller's `kube.UIDDeleteOptions` parity),
-  sshclient (ctx-aware SSH dial/handshake), netlinkx (netlink
-  sock-diag: TCP states, listener destroy, LinkDel), nodecoord
-  (L1↔L3 node coordination: maintenance verdicts, coord
-  annotations, StampLocalRemediation), sdnotify (sd_notify
-  unixgram sender), hostctx (shared host-side env/Deps
-  resolution), fileconf (content-fingerprint dir watcher).
-- `internal/subsystem/*` — the 12 periodic subsystems (sweeper,
+  `internal/latchdefs`), journalwatch (the shared journalctl
+  Multiplexer + ClassifyRead), kmsg (/dev/kmsg drain), kubeutil
+  (UID-preconditioned delete/evict options — the controller's
+  `kube.UIDDeleteOptions` parity — plus `ClusterCensus`), netlinkx
+  (netlink sock-diag: TCP states, listener destroy, LinkDel, IPVS/route
+  guards), nodecoord (L1↔L3 node coordination: maintenance verdicts,
+  coord annotations, StampLocalRemediation), probee
+  (http/dns/postgres/unix probes), procfs (/proc + sysfs readers +
+  host-root path confinement), promfile (node-exporter textfile
+  writer), s3v4 (SigV4 S3 client), sdnotify (sd_notify unixgram
+  sender), sshclient (ctx-aware SSH dial/handshake), subframe (the
+  shared ordered-check dispatcher — declared check/group order is
+  load-bearing — plus shared streak/progress bookkeeping
+  `Pending`/`Progress`), systemd (D-Bus client + CLI fallback),
+  telegram (Telegram notification client), watchdogconf.
+- `internal/subsystem/*` — the 14 periodic subsystems (sweeper,
   concoursecache, apiprober, hostmetrics, workerhygiene, nethealth,
   janitor, nodereporter, controllerhygiene, hostconfig, hubsync,
-  kinedb). Convention: `Config` struct + `EnvDeps` (non-env inputs) +
-  `ConfigFromEnv(EnvDeps) Config` + `New(cfg, reg)`. Subsystems big
-  enough to have distinct duties split into domain subpackages with
-  a shared deps bundle + exported test fixture: workerhygiene
-  (`{cilium,ctr,guards,kubelet,pods,runtime}` + `wdeps` +
-  `wdepstest`), controllerhygiene
+  kinedb, rebootexec, selffence). Convention: `Config` struct +
+  `EnvDeps` (non-env inputs) + `ConfigFromEnv(EnvDeps) Config` +
+  `New(cfg, reg)`. Subsystems big enough to have distinct duties split
+  into domain subpackages with a shared deps bundle + exported test
+  fixture: workerhygiene (`{cilium,ctr,guards,kubelet,pods,runtime}` +
+  `wdeps` + `wdepstest`), controllerhygiene
   (`{apiserver,etcd,feeder,oom,pki,storelocal}` + `cdeps` + `cdepstest`
    — `storelocal` owns the kine TTL/pool/storage checks),
   kinedb (`{probe,compact,maint}` + `kdeps` + `kdepstest`),
@@ -89,25 +89,28 @@ env-gated behind `NODE_HOST_AGENT_ENABLE_*` knobs.
   `Monitor`/`Deps`/`Sink` injection boundary; no deps bundle since
   the parent stays the only consumer).
 - `internal/domain/*` — importable domain libraries shared by
-  subsystems and ops (etcdmaint, eventpurge, topology): the
-  `Run(ctx, Config, ...)`-style logic behind a one-shot op that a
-  periodic subsystem also drives (topology is the inter-DC
+  subsystems and ops (`concourse`, `drverify`, `etcdmaint`,
+  `eventpurge`, `k0sconfig`, `kinebackup`, `nebulapki`, `topology`):
+  the `Run(ctx, Config, ...)`-style logic behind a one-shot op that a
+  periodic subsystem also drives (`topology` is the inter-DC
   vars-files → derived-topology pass consumed by hostconfig,
   hubsync, workerhygiene, and ops/nebulasign — those consumers
-  use libs/jinja directly for the ordered-map/render
-  surface). Domain pkgs sit
-  above platform (they may use hostexec/hostkit) and below
+  use libs/jinja directly for the ordered-map/render surface). Domain
+  pkgs sit above platform (they may use hostexec/hostkit) and below
   subsystem/ops — they must not import either.
-- `internal/ops/*` — one-shot subcommand packages: thin
-  `Cmd(ctx, args) int` wrappers (exit 0 clean / 1 runtime / 2 usage)
-  over internal/domain libs (evpurge -> domain/eventpurge,
-  etcdrescue -> domain/etcdmaint) or, for self-contained ops whose
-  domain logic nobody else reuses, the logic lives inside the Cmd
-  package itself (concourseinit, nebulasign). Ops MAY import
-  internal/domain and internal/subsystem (ops/kinecheckdb wraps
-  subsystem/kinedb; hostconverge -> hostconfig; k0sdrift ->
-  hostmetrics) — the arrow is one-directional: subsystem must NOT
-  import ops.
+- `internal/ops/*` — one-shot subcommand packages (`concourseinit`,
+  `drverify`, `etcdrescue`, `evpurge`, `hostconverge`, `k0sdrift`,
+  `kinebackup`, `kinecheckdb`, `nebularotate`, `nebulasign`, `opsx`):
+  thin `Cmd(ctx, args) int` wrappers (exit 0 clean / 1 runtime / 2
+  usage) over internal/domain libs (`evpurge` -> `domain/eventpurge`,
+  `etcdrescue` -> `domain/etcdmaint`, `drverify` -> `domain/drverify`,
+  `kinebackup` -> `domain/kinebackup`, `nebularotate` ->
+  `domain/nebulapki`) or, for self-contained ops whose domain logic
+  nobody else reuses, the logic lives inside the Cmd package itself
+  (`concourseinit`, `nebulasign`). Ops MAY import internal/domain and
+  internal/subsystem (`ops/kinecheckdb` wraps `subsystem/kinedb`;
+  `hostconverge` -> `hostconfig`; `k0sdrift` -> `hostmetrics`) — the
+  arrow is one-directional: subsystem must NOT import ops.
 - `internal/testutil` — shared fakes/fixture builders for the
   internal test suites.
 - `internal/envdoc` — test-only AST scanner + `cmd/genenvdoc` that

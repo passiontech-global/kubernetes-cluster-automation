@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
 )
 
@@ -136,7 +138,7 @@ func (p *Pruner) pruneGoBuildRoot(ctx context.Context, scRoot *os.Root, cfg Conf
 			if err := batchFor(cand.dirIdx).unlink(cand.cf.path, 0); err == nil {
 				freed += cand.cf.size
 				ds.sz = subSat(ds.sz, cand.cf.size)
-				p.filesDeleted.WithLabelValues(ds.bucket).Inc()
+				p.filesDeleted.WithLabelValues(canonicalSharedCacheBucket(ds.bucket)).Inc()
 				p.bytesFreed.Add(float64(cand.cf.size))
 			} else {
 				failed++
@@ -308,7 +310,7 @@ func (p *Pruner) pruneGoBuildDirPass1(ctx context.Context, ds *goBuildDirState, 
 	}
 
 	if ds.ageDeleted > 0 {
-		p.filesDeleted.WithLabelValues(ds.bucket).Add(float64(ds.ageDeleted))
+		p.filesDeleted.WithLabelValues(canonicalSharedCacheBucket(ds.bucket)).Add(float64(ds.ageDeleted))
 		p.bytesFreed.Add(float64(ds.ageFreed))
 		log.Info("age prune", "bucket", ds.bucket,
 			"files", ds.ageDeleted, "freedGiB", float64(ds.ageFreed)/(1<<30))
@@ -327,24 +329,59 @@ type goModModuleDir struct {
 }
 
 type goModWalkResult struct {
-	totalSz     uint64
-	cacheFiles  []cacheFile
-	moduleDirs  []goModModuleDir
-	ancestorDir []dirBlockInfo
-	activeLocks map[string]struct{}
+	totalSz       uint64
+	cacheFiles    []cacheFile
+	moduleDirs    []goModModuleDir
+	ancestorDir   []dirBlockInfo
+	activeLocks   map[string]struct{}
+	atimeAdvances bool
 }
 
-func entryLastUsedTime(info os.FileInfo) time.Time {
-	t := info.ModTime()
+func isNoAtimeRoot(root *os.Root) bool {
+	if root == nil {
+		return false
+	}
+	f, err := root.Open(".")
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	var st unix.Statfs_t
+	if err := unix.Fstatfs(int(f.Fd()), &st); err != nil {
+		return false
+	}
+	return st.Flags&unix.ST_NOATIME != 0
+}
+
+func entryLastUsedTimeMode(info os.FileInfo) (time.Time, bool) {
+	mtime := info.ModTime()
+	var atime, ctime time.Time
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		if st.Atim.Sec > 0 || st.Atim.Nsec > 0 {
-			at := time.Unix(st.Atim.Sec, st.Atim.Nsec)
-			if at.After(t) {
-				return at
-			}
+			atime = time.Unix(st.Atim.Sec, st.Atim.Nsec)
+		}
+		if st.Ctim.Sec > 0 || st.Ctim.Nsec > 0 {
+			ctime = time.Unix(st.Ctim.Sec, st.Ctim.Nsec)
 		}
 	}
-	return t
+	return entryLastUsedTimeForFS(mtime, atime, ctime)
+}
+
+// entryLastUsedTimeForFS computes an entry's last-used timestamp: uses atime
+// when it has advanced past mtime (relatime/atime or explicit touch), and
+// gracefully falls back to mtime (or ctime when mtime is zero/epoch) on
+// noatime filesystems where reads do not advance atime.
+func entryLastUsedTimeForFS(mtime, atime, ctime time.Time) (time.Time, bool) {
+	if !atime.IsZero() && atime.After(mtime) {
+		return atime, true
+	}
+	if !mtime.IsZero() && mtime.Unix() > 0 {
+		return mtime, false
+	}
+	if !ctime.IsZero() && ctime.Unix() > 0 {
+		return ctime, false
+	}
+	return mtime, false
 }
 
 // isGoModModuleDirName reports whether a directory name outside `cache/`
@@ -373,15 +410,16 @@ func isGoModActiveLockSibling(rel string, activeLocks map[string]struct{}) bool 
 	return ok
 }
 
-func scanGoModModuleDir(ctx context.Context, goModRoot *os.Root, rel string) (uint64, time.Time, bool) {
+func scanGoModModuleDir(ctx context.Context, goModRoot *os.Root, rel string) (uint64, time.Time, bool, bool) {
 	subRoot, err := openSubRootNoSymlink(goModRoot, rel)
 	if err != nil {
-		return 0, time.Time{}, false
+		return 0, time.Time{}, false, false
 	}
 	defer func() { _ = subRoot.Close() }()
 	var sz uint64
 	var fileLastUsed, dirLastUsed time.Time
 	hasFiles := false
+	atimeAdv := false
 	var visited int
 	_ = fs.WalkDir(subRoot.FS(), ".", func(_ string, d fs.DirEntry, werr error) error {
 		if cerr := ctx.Err(); cerr != nil {
@@ -396,7 +434,10 @@ func scanGoModModuleDir(ctx context.Context, goModRoot *os.Root, rel string) (ui
 			return nil //nolint:nilerr // unreadable or symlinked entries are skipped, never fatal
 		}
 		sz += entryBlocks(info)
-		t := entryLastUsedTime(info)
+		t, adv := entryLastUsedTimeMode(info)
+		if adv {
+			atimeAdv = true
+		}
 		if !d.IsDir() && d.Type().IsRegular() {
 			hasFiles = true
 			if fileLastUsed.IsZero() || t.After(fileLastUsed) {
@@ -408,12 +449,12 @@ func scanGoModModuleDir(ctx context.Context, goModRoot *os.Root, rel string) (ui
 		return nil
 	})
 	if ctx.Err() != nil {
-		return 0, time.Time{}, false
+		return 0, time.Time{}, false, false
 	}
 	if hasFiles {
-		return sz, fileLastUsed, true
+		return sz, fileLastUsed, atimeAdv, true
 	}
-	return sz, dirLastUsed, true
+	return sz, dirLastUsed, atimeAdv, true
 }
 
 func walkGoModRoot(ctx context.Context, goModRoot *os.Root, now time.Time, graceAge time.Duration, log *slog.Logger) (goModWalkResult, bool) {
@@ -439,7 +480,10 @@ func walkGoModRoot(ctx context.Context, goModRoot *os.Root, now time.Time, grace
 		if rel != "." && d.IsDir() {
 			inCache := rel == "cache" || strings.HasPrefix(rel, "cache/")
 			if !inCache && isGoModModuleDirName(d.Name()) {
-				if modSz, lastUsed, ok := scanGoModModuleDir(ctx, goModRoot, rel); ok {
+				if modSz, lastUsed, adv, ok := scanGoModModuleDir(ctx, goModRoot, rel); ok {
+					if adv {
+						res.atimeAdvances = true
+					}
 					res.totalSz += modSz
 					res.moduleDirs = append(res.moduleDirs, goModModuleDir{
 						path:     rel,
@@ -455,7 +499,10 @@ func walkGoModRoot(ctx context.Context, goModRoot *os.Root, now time.Time, grace
 		}
 		res.totalSz += sz
 		if !d.IsDir() && d.Type().IsRegular() {
-			lastUsed := entryLastUsedTime(info)
+			lastUsed, adv := entryLastUsedTimeMode(info)
+			if adv {
+				res.atimeAdvances = true
+			}
 			if pfx, isLock := goModLockPrefix(rel); isLock {
 				if now.Sub(lastUsed) < graceAge {
 					if res.activeLocks == nil {
@@ -511,6 +558,7 @@ func (p *Pruner) pruneGoModRoot(ctx context.Context, scRoot *os.Root, cfg Config
 	if graceAge <= 0 {
 		graceAge = ccGoBuildGraceAge
 	}
+	noatime := isNoAtimeRoot(goModRoot)
 	res, ok := walkGoModRoot(ctx, goModRoot, now, graceAge, log)
 	if !ok {
 		return 0, false
@@ -518,6 +566,10 @@ func (p *Pruner) pruneGoModRoot(ctx context.Context, scRoot *os.Root, cfg Config
 	sz := res.totalSz
 	if int64(sz) <= cfg.GoModHighMark {
 		return sz, true
+	}
+	if noatime || !res.atimeAdvances {
+		log.Debug("go-mod: atime unavailable or not advancing — using mtime/ctime fallback ordering",
+			"noatime", noatime)
 	}
 
 	need := int64(sz) - cfg.GoModLowMark
@@ -563,10 +615,10 @@ func (p *Pruner) pruneGoModRoot(ctx context.Context, scRoot *os.Root, cfg Config
 			if now.Sub(m.lastUsed) < graceAge {
 				continue
 			}
-			rerr := removeTreeRoot(goModRoot, m.path)
+			rerr := removeTreeRootCtx(ctx, goModRoot, m.path)
 			if isPermErr(rerr) {
 				batch.chmodDirWritable(path.Dir(m.path))
-				rerr = removeTreeRoot(goModRoot, m.path)
+				rerr = removeTreeRootCtx(ctx, goModRoot, m.path)
 			}
 			if rerr == nil {
 				acc += m.size

@@ -380,6 +380,10 @@ func deleteOrphanExecutorPods(
 				log.Info("SKIP: orphan executor pod GC forbidden (403)", "pod", pod.Namespace+"/"+pod.Name, "error", err)
 				continue
 			}
+			if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+				log.V(1).Info("orphan executor pod GC raced with deletion/update", "pod", pod.Namespace+"/"+pod.Name, "error", err)
+				continue
+			}
 			d.IncError(ctx)
 			log.Error(err, "orphan executor pod GC delete failed", "pod", pod.Namespace+"/"+pod.Name)
 			continue

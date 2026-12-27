@@ -18,19 +18,23 @@ import (
 )
 
 const (
-	etcdQuorumPromFile           = "node-agent-etcd-quorum.prom"
-	etcdQuorumConfirmCycles      = 3
-	etcdLeaderChangeWindow       = 10 * time.Minute
-	etcdLeaderChangeStormMin     = 3
-	etcdCompactionPauseWarnSec   = 0.5
-	etcdCompactionConfirmCycles  = 2
-	logKeyEtcdMVCCCompactionSlow = "etcd-mvcc-compaction-pause"
+	etcdQuorumPromFile             = "node-agent-etcd-quorum.prom"
+	etcdQuorumConfirmCycles        = 3
+	etcdLeaderChangeWindow         = 10 * time.Minute
+	etcdLeaderChangeStormMin       = 3
+	etcdCompactionPauseWarnSec     = 0.5
+	etcdCompactionConfirmCycles    = 2
+	etcdCompactionLagStallDuration = 15 * time.Minute
+	logKeyEtcdMVCCCompactionSlow   = "etcd-mvcc-compaction-pause"
+	logKeyEtcdMVCCCompactionLag    = "etcd-mvcc-compaction-lag"
 )
 
 var (
 	reFsyncBucket         = regexp.MustCompile(`^etcd_disk_wal_fsync_duration_seconds_bucket\{[^}]*le="([^"]+)"[^}]*\}\s+([0-9eE.+\-]+)`)
 	reCompactionBucketMs  = regexp.MustCompile(`^etcd_debugging_mvcc_db_compaction_pause_duration_milliseconds_bucket\{[^}]*le="([^"]+)"[^}]*\}\s+([0-9eE.+\-]+)`)
 	reCompactionBucketSec = regexp.MustCompile(`^etcd_mvcc_db_compaction_pause_duration_seconds_bucket\{[^}]*le="([^"]+)"[^}]*\}\s+([0-9eE.+\-]+)`)
+	reCompactionKeysDebug = regexp.MustCompile(`^etcd_debugging_mvcc_db_compaction_keys_total(?:\{[^}]*\})?\s+([0-9eE.+\-]+)`)
+	reCompactionKeys      = regexp.MustCompile(`^etcd_mvcc_db_compaction_keys_total(?:\{[^}]*\})?\s+([0-9eE.+\-]+)`)
 	reLeaderChg           = regexp.MustCompile(`^etcd_server_leader_changes_seen_total(?:\{[^}]*\})?\s+([0-9eE.+\-]+)`)
 )
 
@@ -63,6 +67,14 @@ type quorumTracker struct {
 	compactMeasured       bool
 	compactHighStreak     int
 
+	// Wave 3 P1 #2: observe-only MVCC compaction keys lag/stall tracker.
+	hasPrevCompactKeys bool
+	prevCompactKeys    float64
+	prevCompactRev     int64
+	compactLastAdvance time.Time
+	compactRevAdvanced bool
+	compactLagStalled  bool
+
 	fsyncHighStreak int
 	cleanStreak     int
 	// corruptArmed is sticky within the process: once a CORRUPT alarm was
@@ -81,6 +93,13 @@ func (c *GuardCheck) corruptBlocked() bool {
 	return c.qt.corruptArmed
 }
 
+// walFsyncP99 returns the last measured WAL fsync p99 duration in seconds.
+func (c *GuardCheck) walFsyncP99() (float64, bool) {
+	c.qt.mu.Lock()
+	defer c.qt.mu.Unlock()
+	return c.qt.lastFsyncP99, c.qt.fsyncMeasured
+}
+
 func (c *GuardCheck) evalQuorumAndMetrics(ctx context.Context, st etcdStatusInfo,
 	corrupt, alarmReadOK bool) {
 	now := c.d.Cfg.Clock.Now()
@@ -90,6 +109,8 @@ func (c *GuardCheck) evalQuorumAndMetrics(ctx context.Context, st etcdStatusInfo
 		fsyncMeasured   bool
 		compactP99      float64
 		compactMeasured bool
+		compactKeys     float64
+		hasCompactKeys  bool
 		metricsErr      bool
 		leaderMetric    float64
 		hasLeaderChg    bool
@@ -106,6 +127,10 @@ func (c *GuardCheck) evalQuorumAndMetrics(ctx context.Context, st etcdStatusInfo
 			cbuckets, ctotal := parseCompactionBuckets(body)
 			if len(cbuckets) > 0 {
 				compactP99, compactMeasured = c.qt.computeCompactionP99(cbuckets, ctotal)
+			}
+			if ck, ok := parseCompactionKeysTotal(body); ok {
+				compactKeys = ck
+				hasCompactKeys = true
 			}
 			if lc, ok := parseLeaderChanges(body); ok {
 				leaderMetric = lc
@@ -145,6 +170,45 @@ func (c *GuardCheck) evalQuorumAndMetrics(ctx context.Context, st etcdStatusInfo
 		}
 	} else if !c.qt.compactMeasured && c.d.EtcdMVCCCompactionPauseSec != nil {
 		c.d.EtcdMVCCCompactionPauseSec.Set(-1)
+	}
+
+	// Wave 3 P1 #2: observe-only MVCC compaction keys stall detection gated on
+	// wall-clock time since last compaction_keys_total advance (>=15m, 3x the
+	// default 5m --etcd-compaction-interval) while etcd revisions advance.
+	if hasCompactKeys {
+		if !c.qt.hasPrevCompactKeys || compactKeys < c.qt.prevCompactKeys || st.revision < c.qt.prevCompactRev {
+			c.qt.hasPrevCompactKeys = true
+			c.qt.prevCompactKeys = compactKeys
+			c.qt.prevCompactRev = st.revision
+			c.qt.compactLastAdvance = now
+			c.qt.compactRevAdvanced = false
+		} else if compactKeys > c.qt.prevCompactKeys {
+			c.qt.prevCompactKeys = compactKeys
+			c.qt.prevCompactRev = st.revision
+			c.qt.compactLastAdvance = now
+			c.qt.compactRevAdvanced = false
+		} else if st.revision > c.qt.prevCompactRev {
+			c.qt.prevCompactRev = st.revision
+			if !c.qt.compactRevAdvanced {
+				c.qt.compactLastAdvance = now
+			}
+			c.qt.compactRevAdvanced = true
+		}
+		stalledFor := now.Sub(c.qt.compactLastAdvance)
+		c.qt.compactLagStalled = c.qt.compactRevAdvanced && stalledFor >= etcdCompactionLagStallDuration
+		if c.d.EtcdMVCCCompactionStall != nil {
+			if c.qt.compactLagStalled {
+				c.d.EtcdMVCCCompactionStall.Set(1)
+			} else {
+				c.d.EtcdMVCCCompactionStall.Set(0)
+			}
+		}
+		if c.qt.compactLagStalled {
+			c.d.State.SuspectLog(logKeyEtcdMVCCCompactionLag, fmt.Sprintf(
+				"suspect: embedded etcd MVCC compaction stalled (compaction_keys_total=%.0f unchanged for %s while revision=%d advanced; observe-only)",
+				compactKeys, stalledFor.Truncate(time.Second), st.revision),
+				c.d.Cfg.SuspectLogCadence)
+		}
 	}
 
 	// A conclusive alarm read updates the sticky armed state; an
@@ -249,7 +313,8 @@ func (c *GuardCheck) evalQuorumAndMetrics(ctx context.Context, st etcdStatusInfo
 
 	c.emitQuorumTextfile(st.isLearner, corruptNow, alarmReadOK,
 		c.qt.fsyncMeasured, c.qt.lastFsyncP99,
-		c.qt.compactMeasured, c.qt.lastCompactP99)
+		c.qt.compactMeasured, c.qt.lastCompactP99,
+		c.qt.hasPrevCompactKeys, c.qt.compactLagStalled)
 	c.qt.mu.Unlock()
 
 	if escalateReason != "" {
@@ -260,7 +325,8 @@ func (c *GuardCheck) evalQuorumAndMetrics(ctx context.Context, st etcdStatusInfo
 
 func (c *GuardCheck) emitQuorumTextfile(isLearner, corrupt, alarmReadOK,
 	fsyncMeasured bool, fsyncP99 float64,
-	compactMeasured bool, compactP99 float64) {
+	compactMeasured bool, compactP99 float64,
+	compactKeysSeen, compactLagStalled bool) {
 	var b promfile.Builder
 	corruptHelp := "1 while the embedded etcd carries a CORRUPT alarm (embedded-etcd controllers only)."
 	if alarmReadOK {
@@ -289,6 +355,16 @@ func (c *GuardCheck) emitQuorumTextfile(isLearner, corrupt, alarmReadOK,
 		b.Gauge("node_host_agent_etcd_mvcc_compaction_pause_seconds", compactHelp, compactP99)
 	} else {
 		b.Header("node_host_agent_etcd_mvcc_compaction_pause_seconds", compactHelp)
+	}
+	stallHelp := "1 when embedded-etcd MVCC compaction keys counter has stalled for >=15m while revisions advanced (observe-only)."
+	if compactKeysSeen {
+		v := 0.0
+		if compactLagStalled {
+			v = 1
+		}
+		b.Gauge("node_host_agent_etcd_mvcc_compaction_lag_stalled", stallHelp, v)
+	} else {
+		b.Header("node_host_agent_etcd_mvcc_compaction_lag_stalled", stallHelp)
 	}
 	c.d.WriteTextfileProm(etcdQuorumPromFile, b.String())
 }
@@ -343,6 +419,23 @@ func parseHistogramBucketsScaled(body string, re *regexp.Regexp, leDivisor float
 		}
 	}
 	return buckets, total
+}
+
+func parseCompactionKeysTotal(body string) (float64, bool) {
+	for _, re := range []*regexp.Regexp{reCompactionKeysDebug, reCompactionKeys} {
+		for rest := body; rest != ""; {
+			line, after, _ := strings.Cut(rest, "\n")
+			rest = after
+			line = strings.TrimSpace(line)
+			if m := re.FindStringSubmatch(line); len(m) == 2 {
+				if v, err := strconv.ParseFloat(m[1], 64); err == nil &&
+					!math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
+					return v, true
+				}
+			}
+		}
+	}
+	return 0, false
 }
 
 func parseLeaderChanges(body string) (float64, bool) {

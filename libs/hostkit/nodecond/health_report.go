@@ -4,16 +4,15 @@ package nodecond
 
 import (
 	"cmp"
-	"crypto/sha256"
-	"encoding/hex"
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/k8sname"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 )
 
 const (
@@ -52,8 +51,10 @@ const (
 	// NodeHealthReport.
 	HealthReportMaxDiagnostics = 64
 
-	healthReportMaxSubdomainLen = 253
-	healthReportMaxLabelLen     = 63
+	// HealthReportMaxDiagnosticValueBytes caps individual diagnostic entry
+	// values in a NodeHealthReport so one oversized value cannot crowd out
+	// sibling keys on payload overflow.
+	HealthReportMaxDiagnosticValueBytes = 4 * 1024
 )
 
 // ProjectedCondition is a compact off-node representation of a single
@@ -79,92 +80,12 @@ type NodeHealthReport struct {
 	Diagnostics   map[string]string    `json:"diagnostics,omitempty"`
 }
 
-func shortHash8(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:4])
-}
-
-func isLowerAlnum(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+func isAlnumAnyCase(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
 func isLabelChar(b byte) bool {
-	return isLowerAlnum(b) || (b >= 'A' && b <= 'Z') || b == '-' || b == '_' || b == '.'
-}
-
-func isAlnumAnyCase(b byte) bool {
-	return isLowerAlnum(b) || (b >= 'A' && b <= 'Z')
-}
-
-func isValidDNS1123Label(s string) bool {
-	if len(s) == 0 || len(s) > healthReportMaxLabelLen {
-		return false
-	}
-	if !isLowerAlnum(s[0]) || !isLowerAlnum(s[len(s)-1]) {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if !isLowerAlnum(s[i]) && s[i] != '-' {
-			return false
-		}
-	}
-	return true
-}
-
-func isValidDNS1123Subdomain(s string) bool {
-	if len(s) == 0 || len(s) > healthReportMaxSubdomainLen {
-		return false
-	}
-	for lbl := range strings.SplitSeq(s, ".") {
-		if !isValidDNS1123Label(lbl) {
-			return false
-		}
-	}
-	return true
-}
-
-func sanitizeDNSLabelRaw(s string) string {
-	if s == "" {
-		return ""
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	prevDash := false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if isLowerAlnum(c) {
-			b.WriteByte(c)
-			prevDash = false
-			continue
-		}
-		if b.Len() > 0 && !prevDash {
-			b.WriteByte('-')
-			prevDash = true
-		}
-	}
-	return strings.TrimRight(b.String(), "-")
-}
-
-func truncateDNSLabel(clean, hashInput string, maxLen int) string {
-	if len(clean) <= maxLen {
-		return clean
-	}
-	hash := shortHash8(hashInput)
-	if maxLen <= len(hash) {
-		return hash[:maxLen]
-	}
-	if maxLen == len(hash)+1 {
-		return hash
-	}
-	budget := maxLen - len(hash) - 1
-	cut := strings.TrimRight(clean[:budget], "-")
-	if cut == "" {
-		return hash
-	}
-	return cut + "-" + hash
+	return isAlnumAnyCase(b) || b == '-' || b == '_' || b == '.'
 }
 
 // HealthReportLeaseName returns a deterministic, RFC-1123 DNS-subdomain-safe
@@ -173,28 +94,28 @@ func truncateDNSLabel(clean, hashInput string, maxLen int) string {
 // truncation, a deterministic SHA-256 hash suffix is appended to prevent
 // collisions.
 func HealthReportLeaseName(nodeName string) string {
-	if isValidDNS1123Subdomain(nodeName) {
+	if k8sname.IsValidDNS1123Subdomain(nodeName) {
 		candidate := HealthReportLeasePrefix + nodeName
-		if len(candidate) <= healthReportMaxSubdomainLen {
+		if len(candidate) <= k8sname.MaxSubdomainLen {
 			firstEnd := strings.IndexByte(candidate, '.')
 			if firstEnd < 0 {
 				firstEnd = len(candidate)
 			}
-			if firstEnd <= healthReportMaxLabelLen {
+			if firstEnd <= k8sname.MaxLabelLen {
 				return candidate
 			}
 		}
 	}
 
-	hash := shortHash8(nodeName)
+	hash := k8sname.ShortHash8(nodeName)
 	var labels []string
 	for raw := range strings.SplitSeq(nodeName, ".") {
-		clean := sanitizeDNSLabelRaw(raw)
+		clean := k8sname.SanitizeLabelRaw(raw)
 		if clean == "" {
 			continue
 		}
-		if len(clean) > healthReportMaxLabelLen {
-			clean = truncateDNSLabel(clean, raw, healthReportMaxLabelLen)
+		if len(clean) > k8sname.MaxLabelLen {
+			clean = k8sname.TruncateLabelWithHash(clean, raw, k8sname.MaxLabelLen)
 		}
 		labels = append(labels, clean)
 	}
@@ -203,8 +124,8 @@ func HealthReportLeaseName(nodeName string) string {
 	}
 
 	first := HealthReportLeasePrefix + labels[0]
-	if len(first) > healthReportMaxLabelLen {
-		avail := healthReportMaxLabelLen - len(HealthReportLeasePrefix)
+	if len(first) > k8sname.MaxLabelLen {
+		avail := k8sname.MaxLabelLen - len(HealthReportLeasePrefix)
 		cut := strings.TrimRight(labels[0][:avail], "-")
 		if cut == "" {
 			first = "node-health"
@@ -218,7 +139,7 @@ func HealthReportLeaseName(nodeName string) string {
 	// Always append ".<8-hex-hash>" whenever sanitization/truncation ran so
 	// distinct inputs (e.g. "Worker_1" vs "worker-1", or long truncated names)
 	// cannot collide.
-	budget := healthReportMaxSubdomainLen - 1 - len(hash)
+	budget := k8sname.MaxSubdomainLen - 1 - len(hash)
 	if len(joined) > budget {
 		joined = strings.TrimRight(joined[:budget], ".-")
 	}
@@ -232,7 +153,7 @@ func HealthReportLeaseName(nodeName string) string {
 // bytes) representing nodeName, using a deterministic hash suffix if nodeName
 // exceeds 63 bytes or contains invalid label characters.
 func HealthReportNodeLabelValue(nodeName string) string {
-	if len(nodeName) > 0 && len(nodeName) <= healthReportMaxLabelLen &&
+	if len(nodeName) > 0 && len(nodeName) <= k8sname.MaxLabelLen &&
 		isAlnumAnyCase(nodeName[0]) && isAlnumAnyCase(nodeName[len(nodeName)-1]) {
 		valid := true
 		for i := 0; i < len(nodeName); i++ {
@@ -245,12 +166,12 @@ func HealthReportNodeLabelValue(nodeName string) string {
 			return nodeName
 		}
 	}
-	clean := sanitizeDNSLabelRaw(nodeName)
+	clean := k8sname.SanitizeLabelRaw(nodeName)
 	if clean == "" {
-		return shortHash8(nodeName)
+		return k8sname.ShortHash8(nodeName)
 	}
-	hash := shortHash8(nodeName)
-	budget := healthReportMaxLabelLen - 1 - len(hash)
+	hash := k8sname.ShortHash8(nodeName)
+	budget := k8sname.MaxLabelLen - 1 - len(hash)
 	if len(clean) > budget {
 		clean = strings.TrimRight(clean[:budget], "-")
 	}
@@ -269,17 +190,9 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 	}
 	const ellipsis = "..."
 	if maxBytes <= len(ellipsis) {
-		limit := maxBytes
-		for limit > 0 && !utf8.RuneStart(s[limit]) {
-			limit--
-		}
-		return s[:limit]
+		return logx.TruncateUTF8(s, maxBytes)
 	}
-	limit := maxBytes - len(ellipsis)
-	for limit > 0 && !utf8.RuneStart(s[limit]) {
-		limit--
-	}
-	return s[:limit] + ellipsis
+	return logx.TruncateUTF8(s, maxBytes-len(ellipsis)) + ellipsis
 }
 
 func cloneAndCapDiagnostics(in map[string]string) map[string]string {
@@ -287,7 +200,11 @@ func cloneAndCapDiagnostics(in map[string]string) map[string]string {
 		return nil
 	}
 	if len(in) <= HealthReportMaxDiagnostics {
-		return maps.Clone(in)
+		out := make(map[string]string, len(in))
+		for k, v := range in {
+			out[k] = truncateUTF8Bytes(v, HealthReportMaxDiagnosticValueBytes)
+		}
+		return out
 	}
 	keys := make([]string, 0, len(in))
 	for k := range in {
@@ -296,7 +213,7 @@ func cloneAndCapDiagnostics(in map[string]string) map[string]string {
 	slices.Sort(keys)
 	out := make(map[string]string, HealthReportMaxDiagnostics)
 	for _, k := range keys[:HealthReportMaxDiagnostics] {
-		out[k] = in[k]
+		out[k] = truncateUTF8Bytes(in[k], HealthReportMaxDiagnosticValueBytes)
 	}
 	return out
 }
@@ -357,29 +274,49 @@ func EncodeHealthReport(r NodeHealthReport) (string, error) {
 		return string(raw), nil
 	}
 
-	// Progressive trim 1: drop Diagnostics entries deterministically.
+	// Progressive trim 1: drop Diagnostics entries deterministically using
+	// binary search over sorted keys so overflow takes O(log N) marshals.
 	if len(r.Diagnostics) > 0 {
-		keys := make([]string, 0, len(r.Diagnostics))
-		for k := range r.Diagnostics {
+		origDiag := r.Diagnostics
+		keys := make([]string, 0, len(origDiag))
+		for k := range origDiag {
 			keys = append(keys, k)
 		}
 		slices.Sort(keys)
-		for i := len(keys) - 1; i >= 0; i-- {
-			delete(r.Diagnostics, keys[i])
-			if len(r.Diagnostics) == 0 {
-				r.Diagnostics = nil
+
+		r.Diagnostics = nil
+		raw, err = json.Marshal(r, json.Deterministic(true))
+		if err != nil {
+			return "", fmt.Errorf("nodecond: marshal health report: %w", err)
+		}
+		if len(raw) <= HealthReportMaxPayloadBytes {
+			// Find the largest prefix keys[:best] that still fits within the cap.
+			lo, hi := 0, len(keys)-1
+			bestRaw := raw
+			for lo < hi {
+				mid := (lo + hi + 1) / 2
+				sub := make(map[string]string, mid)
+				for _, k := range keys[:mid] {
+					sub[k] = origDiag[k]
+				}
+				r.Diagnostics = sub
+				cand, merr := json.Marshal(r, json.Deterministic(true))
+				if merr != nil {
+					return "", fmt.Errorf("nodecond: marshal health report: %w", merr)
+				}
+				if len(cand) <= HealthReportMaxPayloadBytes {
+					lo = mid
+					bestRaw = cand
+				} else {
+					hi = mid - 1
+				}
 			}
-			raw, err = json.Marshal(r, json.Deterministic(true))
-			if err != nil {
-				return "", fmt.Errorf("nodecond: marshal health report: %w", err)
-			}
-			if len(raw) <= HealthReportMaxPayloadBytes {
-				return string(raw), nil
-			}
+			return string(bestRaw), nil
 		}
 	}
 
-	// Progressive trim 2: drop non-True (False tombstone) conditions, oldest first.
+	// Progressive trim 2: drop non-True (False tombstone) conditions, oldest
+	// first, using binary search over retained newest suffix.
 	var trueConds []ProjectedCondition
 	var falseConds []ProjectedCondition
 	for _, c := range r.Conditions {
@@ -399,20 +336,38 @@ func EncodeHealthReport(r NodeHealthReport) (string, error) {
 			}
 			return cmp.Compare(a.Type, b.Type)
 		})
-		for len(falseConds) > 0 {
-			falseConds = falseConds[1:]
-			combined := make([]ProjectedCondition, 0, len(trueConds)+len(falseConds))
+		buildCombined := func(keep int) []ProjectedCondition {
+			tail := falseConds[len(falseConds)-keep:]
+			combined := make([]ProjectedCondition, 0, len(trueConds)+len(tail))
 			combined = append(combined, trueConds...)
-			combined = append(combined, falseConds...)
+			combined = append(combined, tail...)
 			sortProjectedConditions(combined)
-			r.Conditions = combined
-			raw, err = json.Marshal(r, json.Deterministic(true))
-			if err != nil {
-				return "", fmt.Errorf("nodecond: marshal health report: %w", err)
+			return combined
+		}
+
+		r.Conditions = buildCombined(0)
+		raw, err = json.Marshal(r, json.Deterministic(true))
+		if err != nil {
+			return "", fmt.Errorf("nodecond: marshal health report: %w", err)
+		}
+		if len(raw) <= HealthReportMaxPayloadBytes {
+			lo, hi := 0, len(falseConds)-1
+			bestRaw := raw
+			for lo < hi {
+				mid := (lo + hi + 1) / 2
+				r.Conditions = buildCombined(mid)
+				cand, merr := json.Marshal(r, json.Deterministic(true))
+				if merr != nil {
+					return "", fmt.Errorf("nodecond: marshal health report: %w", merr)
+				}
+				if len(cand) <= HealthReportMaxPayloadBytes {
+					lo = mid
+					bestRaw = cand
+				} else {
+					hi = mid - 1
+				}
 			}
-			if len(raw) <= HealthReportMaxPayloadBytes {
-				return string(raw), nil
-			}
+			return string(bestRaw), nil
 		}
 	}
 
@@ -444,6 +399,9 @@ func DecodeHealthReport(raw string) (NodeHealthReport, error) {
 	}
 	if r.UpdatedAt.IsZero() {
 		return NodeHealthReport{}, errors.New("nodecond: health report missing updatedAt")
+	}
+	if r.ActiveCount < 0 {
+		return NodeHealthReport{}, errors.New("nodecond: health report activeCount must be non-negative")
 	}
 	return r, nil
 }

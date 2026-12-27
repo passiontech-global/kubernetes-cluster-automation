@@ -43,10 +43,11 @@ import (
 // re-stubs, h.State, h.JournalReads, the EtcdDB*/Cycles gauges)
 // keeps compiling.
 type Deps struct {
-	Cfg    Config
-	Proc   procfs.FS    // /proc view bound to Cfg.ProcRoot
-	Client *http.Client // mTLS client for rv probes; nil when creds absent
-	CredFP string       // credential-file fingerprint the client was built from
+	Cfg            Config
+	Proc           procfs.FS    // /proc view bound to Cfg.ProcRoot
+	Client         *http.Client // mTLS client for rv probes; nil when creds absent
+	CredFP         string       // credential-file fingerprint the client was built from
+	credExtraFiles []string     // resolved external cert/key/CA paths referenced by admin.conf
 
 	// State is the shared hoststate Store — every state-*/last-*/
 	// consecutive-*/last-suspect-* file and the watchdog log append
@@ -142,6 +143,12 @@ type Deps struct {
 	ApiserverGCCPURatio          prometheus.Gauge
 	ApiserverEtcdCompactedEvents prometheus.Gauge
 	EtcdMVCCCompactionPauseSec   prometheus.Gauge
+	// Wave 3 P1 #1: HA kube-apiserver --goaway-chance posture observe-only gauges.
+	ApiserverGoawayChanceMissing prometheus.Gauge
+	ApiserverGoawayChance        prometheus.Gauge
+	// Wave 3 P1 #2: embedded etcd BoltDB fragmentation ratio & MVCC compaction lag observe-only gauges.
+	EtcdDBFragmentationRatio prometheus.Gauge
+	EtcdMVCCCompactionStall  prometheus.Gauge
 }
 
 // KillPIDVerified re-verifies /proc/<pid>/stat comm and starttime

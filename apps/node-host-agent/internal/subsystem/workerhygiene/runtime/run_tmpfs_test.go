@@ -312,3 +312,191 @@ func TestRunTmpfsBindMountedFDTargetAndFreshScanProtected(t *testing.T) {
 		t.Fatalf("expected SKIP open-fd log for bind-mounted target:\n%s", e.LogLines(t))
 	}
 }
+
+func TestRunTmpfsContainerMountNamespaceDoesNotDropOpenFDs(t *testing.T) {
+	e := fixture(t)
+	e.DiskUsed = 0.85
+	base := t.TempDir()
+	runDir := filepath.Join(base, "host-run")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.H.Cfg.Disk.HostRunDir = runDir
+
+	heldTmp := filepath.Join(runDir, "cilium-active.tmp")
+	wdepstest.WriteFile(t, heldTmp, "live-container-spool\n")
+	old := e.Now.Add(-3 * time.Hour)
+	if err := os.Chtimes(heldTmp, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	// PID 1 mount namespace has /run tmpfs at mnt_id=22.
+	pid1MI := filepath.Join(e.ProcDir, "1", "mountinfo")
+	wdepstest.WriteFile(t, pid1MI,
+		"22 1 0:21 / /run rw,nosuid,nodev - tmpfs tmpfs rw\n"+
+			"30 1 8:1 / / rw - ext4 /dev/sda1 rw\n")
+	e.H.Cfg.MountinfoFile = pid1MI
+	if err := os.MkdirAll(filepath.Join(e.ProcDir, "1", "ns"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("mnt:[4026531840]", filepath.Join(e.ProcDir, "1", "ns", "mnt")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Container PID 7700 lives in a DIFFERENT mount namespace where hostPath /run
+	// has a different mnt_id (415 != 22). Its open FD MUST NOT be dropped!
+	ctrDir := filepath.Join(e.ProcDir, "7700")
+	if err := os.MkdirAll(filepath.Join(ctrDir, "ns"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("mnt:[4026532999]", filepath.Join(ctrDir, "ns", "mnt")); err != nil {
+		t.Fatal(err)
+	}
+	wdepstest.WriteFile(t, filepath.Join(ctrDir, "mountinfo"),
+		"410 400 8:1 / / rw - ext4 /dev/sda1 rw\n"+
+			"415 410 0:21 / /host-run rw - tmpfs tmpfs rw\n")
+	if err := os.MkdirAll(filepath.Join(ctrDir, "fd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(heldTmp, filepath.Join(ctrDir, "fd", "7")); err != nil {
+		t.Fatal(err)
+	}
+	wdepstest.WriteFile(t, filepath.Join(ctrDir, "fdinfo", "7"), "pos:\t0\nflags:\t0100002\nmnt_id:\t415\n")
+
+	e.H.Check(wdeps.CheckRunTmpfs).Run(context.Background(), &wdeps.CycleEnv{
+		WorkerActive: true,
+		APIOK:        true,
+	})
+	if _, err := os.Stat(heldTmp); err != nil {
+		t.Fatalf("container open .tmp file in separate mount namespace was wrongly unlinked: %v", err)
+	}
+	if !strings.Contains(e.LogLines(t), "SKIP open-fd "+heldTmp) {
+		t.Fatalf("expected SKIP open-fd log for container FD:\n%s", e.LogLines(t))
+	}
+}
+
+func TestRunTmpfsForeignMntIDFailSafeAndTransientMountinfoNotCached(t *testing.T) {
+	t.Run("foreign_mnt_id_not_in_mountinfo_is_preserved_in_openFDs", func(t *testing.T) {
+		e := fixture(t)
+		e.DiskUsed = 0.85
+		runDir := filepath.Join(t.TempDir(), "host-run")
+		if err := os.MkdirAll(runDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		e.H.Cfg.Disk.HostRunDir = runDir
+
+		heldTmp := filepath.Join(runDir, "pre-unshare.tmp")
+		wdepstest.WriteFile(t, heldTmp, "opened-before-pivot-root\n")
+		old := e.Now.Add(-3 * time.Hour)
+		if err := os.Chtimes(heldTmp, old, old); err != nil {
+			t.Fatal(err)
+		}
+
+		pid1MI := filepath.Join(e.ProcDir, "1", "mountinfo")
+		wdepstest.WriteFile(t, pid1MI,
+			"22 1 0:21 / /run rw,nosuid,nodev - tmpfs tmpfs rw\n"+
+				"30 1 8:1 / / rw - ext4 /dev/sda1 rw\n")
+		e.H.Cfg.MountinfoFile = pid1MI
+		if err := os.MkdirAll(filepath.Join(e.ProcDir, "1", "ns"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("mnt:[4026531840]", filepath.Join(e.ProcDir, "1", "ns", "mnt")); err != nil {
+			t.Fatal(err)
+		}
+
+		// Process in a private mount ns holds an FD whose originating mnt_id (999)
+		// is NOT present in its mountinfo (e.g. inherited across unshare/pivot_root
+		// or received over SCM_RIGHTS). Must fail safe to statFD and NOT unlink.
+		ctrDir := filepath.Join(e.ProcDir, "8801")
+		if err := os.MkdirAll(filepath.Join(ctrDir, "ns"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("mnt:[4026533111]", filepath.Join(ctrDir, "ns", "mnt")); err != nil {
+			t.Fatal(err)
+		}
+		wdepstest.WriteFile(t, filepath.Join(ctrDir, "mountinfo"),
+			"410 400 8:1 / / rw - ext4 /dev/sda1 rw\n"+
+				"415 410 0:21 / /tmp rw - tmpfs tmpfs rw\n")
+		if err := os.MkdirAll(filepath.Join(ctrDir, "fd"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(heldTmp, filepath.Join(ctrDir, "fd", "5")); err != nil {
+			t.Fatal(err)
+		}
+		wdepstest.WriteFile(t, filepath.Join(ctrDir, "fdinfo", "5"), "pos:\t0\nflags:\t0100002\nmnt_id:\t999\n")
+
+		e.H.Check(wdeps.CheckRunTmpfs).Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+		})
+		if _, err := os.Stat(heldTmp); err != nil {
+			t.Fatalf("foreign/detached mnt_id open .tmp file was wrongly unlinked: %v", err)
+		}
+	})
+
+	t.Run("transient_mountinfo_read_failure_does_not_poison_mntns_cache", func(t *testing.T) {
+		e := fixture(t)
+		e.DiskUsed = 0.85
+		runDir := filepath.Join(t.TempDir(), "host-run")
+		if err := os.MkdirAll(runDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		e.H.Cfg.Disk.HostRunDir = runDir
+
+		// Create an orphan .tmp so the lazy open-fd scan actually executes.
+		orphanTmp := filepath.Join(runDir, "orphan.tmp")
+		wdepstest.WriteFile(t, orphanTmp, "orphan\n")
+		old := e.Now.Add(-3 * time.Hour)
+		if err := os.Chtimes(orphanTmp, old, old); err != nil {
+			t.Fatal(err)
+		}
+
+		pid1MI := filepath.Join(e.ProcDir, "1", "mountinfo")
+		wdepstest.WriteFile(t, pid1MI,
+			"22 1 0:21 / /run rw - tmpfs tmpfs rw\n"+
+				"30 1 8:1 / / rw - ext4 /dev/sda1 rw\n")
+		e.H.Cfg.MountinfoFile = pid1MI
+		if err := os.MkdirAll(filepath.Join(e.ProcDir, "1", "ns"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("mnt:[4026531840]", filepath.Join(e.ProcDir, "1", "ns", "mnt")); err != nil {
+			t.Fatal(err)
+		}
+
+		// Two PIDs share mount namespace mnt:[4026534444]:
+		// PID 9001 has NO mountinfo (simulates transient ENOENT from exiting PID),
+		// PID 9002 has mountinfo with a container-private NFS mount at /mnt/nfs (mnt_id 555)
+		// and a non-regular/unreadable symlink pointing under /mnt/nfs that would
+		// trigger nonENOENT if statFD were NOT skipped by PID 9002's mountinfo!
+		for _, pid := range []string{"9001", "9002"} {
+			d := filepath.Join(e.ProcDir, pid)
+			if err := os.MkdirAll(filepath.Join(d, "ns"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("mnt:[4026534444]", filepath.Join(d, "ns", "mnt")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(d, "fd"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// PID 9001 intentionally lacks mountinfo; PID 9002 has private NFS mount.
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "9002", "mountinfo"),
+			"555 400 0:99 / /mnt/nfs rw - nfs4 10.0.0.1:/export rw\n")
+		// Put an unreadable target dir under a 0o000 parent to make os.Stat fail with EACCES
+		// if PID 9002's NFS mount exclusion was poisoned by PID 9001's missing mountinfo.
+		if err := os.Symlink("/mnt/nfs/hung-file", filepath.Join(e.ProcDir, "9002", "fd", "9")); err != nil {
+			t.Fatal(err)
+		}
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "9002", "fdinfo", "9"), "pos:\t0\nflags:\t0100002\nmnt_id:\t555\n")
+
+		e.H.Check(wdeps.CheckRunTmpfs).Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+		})
+		// Orphan .tmp must be removed (proving the scan stayed clean and skipped PID 9002's NFS fd).
+		if _, err := os.Stat(orphanTmp); !os.IsNotExist(err) {
+			t.Fatalf("orphan .tmp was not removed: err=%v", err)
+		}
+	})
+}

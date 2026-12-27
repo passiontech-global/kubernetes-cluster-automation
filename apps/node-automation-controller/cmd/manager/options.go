@@ -11,6 +11,8 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -28,16 +30,38 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/leaderelect"
 )
 
-// stripManagedFields is the shared managedFields stripper — a factory
-// product built once, not re-allocated per transformed object.
-var stripManagedFields = cache.TransformStripManagedFields()
+// compactManagedFields trims every ManagedFieldsEntry down to {Manager, Time}
+// only (clearing FieldsV1, FieldsType, Operation, APIVersion, Subresource).
+// That keeps ~99.9% of the informer-memory savings (FieldsV1 JSON trees are the
+// bulk) while preserving the manager identity and write timestamps read by
+// heal.CheckExternalRevertWar and heal.FluxManagerOf on informer-cached objects.
+func compactManagedFields(obj any) {
+	accessor, err := meta.Accessor(obj)
+	if err != nil {
+		return
+	}
+	mfs := accessor.GetManagedFields()
+	if len(mfs) == 0 {
+		accessor.SetManagedFields(nil)
+		return
+	}
+	compacted := make([]metav1.ManagedFieldsEntry, len(mfs))
+	for i := range mfs {
+		compacted[i] = metav1.ManagedFieldsEntry{
+			Manager: mfs[i].Manager,
+			Time:    mfs[i].Time,
+		}
+	}
+	accessor.SetManagedFields(compacted)
+}
 
-// defaultCacheTransform trims informer memory: managedFields is a
-// large chunk of every cached object and .Status.Images alone is
-// 50-80% of a Node's size — no module reads either field.
+// defaultCacheTransform trims informer memory: managedFields is compacted to
+// {Manager, Time} (dropping bulky FieldsV1 payloads while preserving
+// CheckExternalRevertWar / FluxManagerOf signals) and .Status.Images (50-80%
+// of a Node's size, unread by any module) is cleared on Nodes.
 func defaultCacheTransform(obj interface{}) (interface{}, error) {
 	// A delete delta can arrive wrapped in the DeltaFIFO tombstone —
-	// unwrap before stripping, then re-wrap with Key preserved so
+	// unwrap before transforming, then re-wrap with Key preserved so
 	// downstream DeltaFIFO delete consumers still receive a valid
 	// tombstone.
 	tomb, isTombstone := obj.(toolscache.DeletedFinalStateUnknown)
@@ -45,9 +69,7 @@ func defaultCacheTransform(obj interface{}) (interface{}, error) {
 		obj = tomb.Obj
 	}
 	if obj != nil {
-		if _, err := stripManagedFields(obj); err != nil {
-			return nil, err
-		}
+		compactManagedFields(obj)
 		if n, ok := obj.(*corev1.Node); ok {
 			n.Status.Images = nil
 		}

@@ -1,13 +1,39 @@
-// ipextract.go — trusted-proxy client IP extraction via right-to-left
+// clientip.go — trusted-proxy client IP extraction via right-to-left
 // X-Forwarded-For hop walking and CF-Connecting-IP fallback.
-package handler
+package httpx
 
 import (
+	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
 	"strings"
 )
+
+// ParseTrustedProxyCIDRs parses a comma-separated list of CIDR prefixes
+// (trimming whitespace and skipping empty segments). Returns (nil, nil) when
+// raw is empty or contains only whitespace/commas.
+func ParseTrustedProxyCIDRs(raw string) ([]netip.Prefix, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var prefixes []netip.Prefix
+	for part := range strings.SplitSeq(raw, ",") {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			continue
+		}
+		pfx, err := netip.ParsePrefix(item)
+		if err != nil {
+			return nil, fmt.Errorf("invalid trusted proxy CIDR %q: %w", item, err)
+		}
+		prefixes = append(prefixes, pfx)
+	}
+	if len(prefixes) == 0 {
+		return nil, nil
+	}
+	return prefixes, nil
+}
 
 // ClientIPResolver extracts the client IP for pre-auth rate limiting.
 // Trusted proxy CIDRs are pre-normalized once at construction so
@@ -52,9 +78,12 @@ func (r *ClientIPResolver) IsTrustedProxy(addr netip.Addr) bool {
 }
 
 // ClientIP returns the peer IP used for pre-auth rate limiting.
-// When TrustedProxyCIDRs is empty or the TCP peer is outside it,
+// When trustedProxyCIDRs is empty or the TCP peer is outside it,
 // proxy headers are ignored to prevent IP spoofing.
 func (r *ClientIPResolver) ClientIP(req *http.Request) string {
+	if req == nil {
+		return ""
+	}
 	peerHost, peerAddr, hasPeerAddr := parseRemotePeer(req.RemoteAddr)
 	if r == nil || len(r.trustedProxyCIDRs) == 0 || !hasPeerAddr || !r.IsTrustedProxy(peerAddr) {
 		if hasPeerAddr {

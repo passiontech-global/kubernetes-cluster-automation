@@ -6,7 +6,6 @@ package fenceprobe
 import (
 	"cmp"
 	"context"
-	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -57,15 +56,16 @@ func ValidateCAFile(caFile string) (*x509.CertPool, error) {
 
 // VirtualizorConfig configures a read-only VirtualizorClient.
 type VirtualizorConfig struct {
-	APIURL        string
-	APIKey        string
-	APIPass       string
-	Insecure      string
-	CAFile        string
-	Timeout       time.Duration
-	HTTPClient    *http.Client
-	WarningWriter io.Writer
-	Logger        *slog.Logger
+	APIURL                 string
+	APIKey                 string
+	APIPass                string
+	Insecure               string
+	CAFile                 string
+	Timeout                time.Duration
+	HTTPClient             *http.Client
+	WarningWriter          io.Writer
+	Logger                 *slog.Logger
+	BlockLoopbackLinkLocal bool
 }
 
 // VirtualizorClient implements StatusLister against the Virtualizor Enduser API.
@@ -98,45 +98,19 @@ func NewVirtualizorClient(cfg VirtualizorConfig) (*VirtualizorClient, error) {
 	if err != nil {
 		return nil, err
 	}
-	caFile := strings.TrimSpace(cfg.CAFile)
-	var rootCAs *x509.CertPool
-	if caFile != "" {
-		rootCAs, err = ValidateCAFile(caFile)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if cfg.HTTPClient == nil && insecure {
-		msg := "fence_virtualizor: warning: TLS certificate verification is disabled (--insecure=true; prefer --ca-file)"
-		if caFile != "" {
-			msg = "fence_virtualizor: warning: TLS certificate verification is disabled because --insecure=true overrides --ca-file"
-		}
-		if cfg.WarningWriter != nil {
-			_, _ = fmt.Fprintln(cfg.WarningWriter, msg)
-		} else if cfg.Logger != nil {
-			cfg.Logger.Warn(strings.TrimPrefix(msg, "fence_virtualizor: "))
-		} else {
-			slog.Default().With("logger", "fence_virtualizor").Warn(strings.TrimPrefix(msg, "fence_virtualizor: "))
-		}
-	}
-
-	var client *http.Client
-	if cfg.HTTPClient == nil {
-		tlsCfg := &tls.Config{
-			InsecureSkipVerify: insecure, //nolint:gosec // Default false; explicitly opt-in via --insecure=true
-			MinVersion:         tls.VersionTLS12,
-		}
-		if !insecure && rootCAs != nil {
-			tlsCfg.RootCAs = rootCAs
-		}
-		tr := httpx.PooledTransport(4, tlsCfg)
-		client = &http.Client{
-			Timeout:       timeout,
-			Transport:     tr,
-			CheckRedirect: httpx.SameOriginRedirectPolicy(parsed),
-		}
-	} else {
-		client = httpx.EnsureSameOriginClient(cfg.HTTPClient, parsed, timeout, 4)
+	client, err := buildTLSClient(
+		"fence_virtualizor",
+		parsed,
+		timeout,
+		insecure,
+		cfg.CAFile,
+		cfg.HTTPClient,
+		cfg.WarningWriter,
+		cfg.Logger,
+		cfg.BlockLoopbackLinkLocal,
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	return &VirtualizorClient{
@@ -171,7 +145,7 @@ func CheckVirtualizorError(res map[string]any) error {
 	switch t := errVal.(type) {
 	case string:
 		if s := strings.TrimSpace(t); s != "" {
-			return fmt.Errorf("virtualizor error: %s", s)
+			return fmt.Errorf("virtualizor error: %s", truncateErrBody([]byte(redactErrorText(s))))
 		}
 	case bool:
 		if t {
@@ -187,15 +161,15 @@ func CheckVirtualizorError(res map[string]any) error {
 		}
 	case []any:
 		if len(t) > 0 {
-			return fmt.Errorf("virtualizor error: %v", t)
+			return fmt.Errorf("virtualizor error: %s", truncateErrBody([]byte(redactErrorText(fmt.Sprint(t)))))
 		}
 	case map[string]any:
 		if len(t) > 0 {
-			return fmt.Errorf("virtualizor error: %v", t)
+			return fmt.Errorf("virtualizor error: %s", truncateErrBody([]byte(redactErrorText(fmt.Sprint(t)))))
 		}
 	default:
 		if s := strings.TrimSpace(fmt.Sprint(t)); s != "" {
-			return fmt.Errorf("virtualizor error: %s", s)
+			return fmt.Errorf("virtualizor error: %s", truncateErrBody([]byte(redactErrorText(s))))
 		}
 	}
 	return nil
@@ -227,9 +201,6 @@ func (c *VirtualizorClient) get(ctx context.Context, params map[string]string) (
 func (c *VirtualizorClient) listVPSRaw(ctx context.Context) (map[string]map[string]any, error) {
 	res, err := c.get(ctx, map[string]string{"act": "listvs"})
 	if err != nil {
-		return nil, err
-	}
-	if err := CheckVirtualizorError(res); err != nil {
 		return nil, err
 	}
 	var vses map[string]any

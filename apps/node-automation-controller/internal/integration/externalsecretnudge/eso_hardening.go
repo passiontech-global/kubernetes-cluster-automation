@@ -12,6 +12,7 @@ package externalsecretnudge
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -266,7 +267,9 @@ func (n *externalSecretNudge) maybeHealESOControllerPod(
 
 	pods, err := kube.ListAll(ctx, metav1.ListOptions{Limit: kube.DefaultListPageSize}, kube.Pods(n.cs, esoNamespace))
 	if err != nil {
-		metrics.IncError(n.queue)
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			metrics.IncError(n.queue)
+		}
 		log.Error(err, "list external-secrets controller pods failed")
 		return
 	}
@@ -323,19 +326,21 @@ func (n *externalSecretNudge) maybeHealESOControllerPod(
 	}
 	pol := heal.ResolvePolicy(ctx, nil)
 	if allowed, reason := pol.TryAcquireTarget(n.queue, esoControllerHealKey, now); !allowed {
-		pol.RefundGrant(now)
+		pol.RefundGrantForAction(ctx, "evict-eso-controller-pod", now)
 		log.Info("DEFER: external-secrets controller bounce target circuit open", "reason", reason)
 		return
 	}
 
 	evicted, refused, eerr := heal.EvictPod(ctx, n.cs, &n.controllerHeals, esoControllerHealKey, pod, now)
 	if eerr != nil {
-		metrics.IncError(n.queue)
+		if ctx.Err() == nil && !errors.Is(eerr, context.Canceled) {
+			metrics.IncError(n.queue)
+		}
 		log.Error(eerr, "external-secrets controller pod eviction failed", "pod", pod.Namespace+"/"+pod.Name)
 		return
 	}
 	if refused || !evicted {
-		pol.RefundGrant(now)
+		pol.RefundGrantForAction(ctx, "evict-eso-controller-pod", now)
 		pol.RefundTarget(n.queue, esoControllerHealKey, now)
 		return
 	}
@@ -360,7 +365,10 @@ func isESOControllerPod(pod *corev1.Pod) bool {
 		return false
 	}
 	appName := strings.ToLower(pod.Labels["app.kubernetes.io/name"])
-	return appName == "external-secrets" ||
-		comp == "controller" ||
-		strings.HasPrefix(lowName, "external-secrets-")
+	if appName != "" {
+		return appName == "external-secrets"
+	}
+	instance := strings.ToLower(pod.Labels["app.kubernetes.io/instance"])
+	return strings.HasPrefix(lowName, "external-secrets-") ||
+		(comp == "controller" && instance == "external-secrets")
 }

@@ -15,6 +15,7 @@ import (
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -56,6 +57,11 @@ func (c *apiserverNodeReachabilityCheck) untaintRecovered(ctx context.Context,
 				kube.TaintApiserverUnreachable)
 		})
 		if err != nil {
+			if apierrors.IsForbidden(err) {
+				logf.FromContext(ctx).Info("SKIP: untaint recovered node forbidden (403)",
+					"node", n.Name, "error", err)
+				continue
+			}
 			rep.InfraErr(fmt.Errorf("untaint %s: %w", n.Name, err))
 			continue
 		}
@@ -218,6 +224,10 @@ func (c *apiserverNodeReachabilityCheck) evictWebhookBackends(
 
 	backends, err := c.webhookBackendPods(ctx, darkNodes)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.Info("SKIP: webhook backend lookup forbidden (403)", "error", err)
+			return
+		}
 		rep.InfraErr(err)
 		return
 	}
@@ -226,6 +236,10 @@ func (c *apiserverNodeReachabilityCheck) evictWebhookBackends(
 	}
 	pods, err := c.AllPods(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.Info("SKIP: pod list for webhook backends forbidden (403)", "error", err)
+			return
+		}
 		rep.InfraErr(fmt.Errorf("list pods for webhook backends: %w", err))
 		return
 	}

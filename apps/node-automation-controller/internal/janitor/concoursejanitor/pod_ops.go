@@ -93,11 +93,12 @@ func (j *concourseWorkdirJanitor) workerReplicas(ctx context.Context) (int32, er
 // "Gone" is uid-scoped: a same-named replacement created before our
 // first poll still confirms the old object's deletion.
 func (j *concourseWorkdirJanitor) deletePod(ctx context.Context, pod *corev1.Pod) (bool, error) {
-	return j.deletePodBudget(ctx, pod, false, j.nowTime())
+	now := j.nowTime()
+	return j.deletePodBudget(ctx, pod, false, now, now)
 }
 
 func (j *concourseWorkdirJanitor) deletePodBudget(ctx context.Context, pod *corev1.Pod,
-	budgetGranted bool, now time.Time) (bool, error) {
+	budgetGranted bool, grantNow, now time.Time) (bool, error) {
 	dctx, cancel := context.WithTimeout(ctx, j.cfg.deleteTimeout)
 	defer cancel()
 	name := pod.Name
@@ -105,17 +106,22 @@ func (j *concourseWorkdirJanitor) deletePodBudget(ctx context.Context, pod *core
 	// UID precondition: pod was re-fetched right before this call
 	// — if the object already churned to a new UID, the delete must
 	// conflict rather than remove a pod we never vetted.
+	// Pass BudgetGranted: false here and refund grantNow explicitly below so
+	// post-drain mutations use refreshed `now` while refunds match `grantNow`.
 	executed, err := heal.DeleteObject(dctx, heal.MutationOpts{
-		CS:            j.cs,
-		Obj:           pod,
-		Action:        "delete-concourse-worker-pod",
-		Now:           now,
-		BudgetGranted: budgetGranted,
+		CS:     j.cs,
+		Obj:    pod,
+		Action: "delete-concourse-worker-pod",
+		Now:    now,
 	}, func(c context.Context) error {
 		return j.cs.CoreV1().Pods(cjNamespace).Delete(c, name,
 			kube.UIDDeleteOptions(oldUID, ""))
 	})
 	if err != nil {
+		if budgetGranted && (apierrors.IsNotFound(err) || apierrors.IsConflict(err) ||
+			apierrors.IsTooManyRequests(err) || apierrors.IsForbidden(err)) {
+			heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "delete-concourse-pod", grantNow)
+		}
 		if !apierrors.IsNotFound(err) {
 			return false, fmt.Errorf("delete pod %s: %w", name, err)
 		}
@@ -123,6 +129,9 @@ func (j *concourseWorkdirJanitor) deletePodBudget(ctx context.Context, pod *core
 		// to wait/prune and signal replacement rather than conflating
 		// with dry-run suppression (H21).
 	} else if !executed {
+		if budgetGranted {
+			heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "delete-concourse-pod", grantNow)
+		}
 		return false, nil
 	}
 	err = wait.PollUntilContextCancel(dctx, j.cfg.fastPoll, true,

@@ -253,7 +253,12 @@ func (c *OrphanRBDUnmapCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				orphanRBDLogCadence)
 			continue
 		}
-
+		// Spend cooldown atomically BEFORE exec so persistent failures cannot
+		// trigger a 2m retry storm.
+		if !c.d.State.RateTrySpend(cdKey, orphanRBDUnmapCooldown) {
+			continue
+		}
+		unmapped++
 		devPath := "/dev/rbd" + id
 		out, uerr := c.d.Cfg.Seams.Host.HostExecFn(ctx, orphanRBDUnmapTimeout, "rbd", "unmap", devPath)
 		if uerr != nil {
@@ -263,8 +268,6 @@ func (c *OrphanRBDUnmapCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			continue
 		}
 
-		unmapped++
-		c.d.State.RateSpend(cdKey)
 		c.d.State.ClearBudget(orphanRBDMarkerPrefix + id)
 		delete(c.streak, id)
 		c.d.Actions.WithLabelValues(wdeps.CheckOrphanRBDUnmap, "unmap").Inc()

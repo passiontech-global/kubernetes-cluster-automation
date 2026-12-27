@@ -136,7 +136,7 @@ func (c *cyc) convergeNICRing() {
 
 	var unit strings.Builder
 	unit.WriteString(managedDropInPrefix)
-	unit.WriteString("[Unit]\n")
+	unit.WriteString("\n[Unit]\n")
 	unit.WriteString("Description=Configure physical NIC RX ring buffers before workloads start\n")
 	unit.WriteString("After=network-pre.target\n")
 	unit.WriteString("Before=network-online.target containerd.service k0sworker.service\n\n")

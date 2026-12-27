@@ -131,11 +131,84 @@ func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source st
 		}
 	}
 
+	if r.ContentLength > defaultMaxBodyBytes {
+		w.Header().Set("Connection", "close")
+		b.incWebhook(source, "too_large")
+		writeJSONStatus(w, http.StatusRequestEntityTooLarge, `{"error":"request body too large"}`+"\n")
+		return
+	}
+
+	var (
+		preAuthRelease  func()
+		preAuthIP       string
+		preAuthReserved int64
+		incrementalCap  bool
+	)
+	if authEnabled && !bearerOK && b.preAuth != nil {
+		var reason string
+		var ok bool
+		preAuthRelease, preAuthIP, reason, ok = b.preAuth.acquire(w, r)
+		if !ok {
+			b.incWebhook(source, reason)
+			w.Header().Set("Retry-After", "1")
+			writeJSONStatus(w, http.StatusServiceUnavailable, `{"error":"too many concurrent pre-auth requests"}`+"\n")
+			return
+		}
+		defer preAuthRelease()
+
+		if r.ContentLength >= 0 {
+			reserve := r.ContentLength
+			if reason := b.preAuth.tryReserveBytes(preAuthIP, reserve); reason != "" {
+				b.incWebhook(source, reason)
+				w.Header().Set("Retry-After", "1")
+				writeJSONStatus(w, http.StatusServiceUnavailable, `{"error":"pre-auth buffer budget exhausted"}`+"\n")
+				return
+			}
+			preAuthReserved = reserve
+		} else {
+			// Chunked requests reserve incrementally via cappedBodyWriter so
+			// small webhooks do not hold full defaultMaxBodyBytes slots.
+			incrementalCap = true
+		}
+		defer func() {
+			if preAuthReserved > 0 {
+				b.preAuth.releaseBytes(preAuthIP, preAuthReserved)
+			}
+		}()
+	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, defaultMaxBodyBytes)
-	raw, err := io.ReadAll(r.Body)
+	var (
+		raw []byte
+		err error
+	)
+	if incrementalCap {
+		cw := cappedBodyWriter{
+			max: defaultMaxBodyBytes,
+			reserve: func(delta int64) string {
+				if reason := b.preAuth.tryReserveBytes(preAuthIP, delta); reason != "" {
+					return reason
+				}
+				preAuthReserved += delta
+				return ""
+			},
+		}
+		_, err = io.Copy(&cw, r.Body)
+		raw = cw.buf
+	} else {
+		raw, err = io.ReadAll(r.Body)
+	}
 	if err != nil {
+		var budgetErr *preAuthBudgetError
+		if errors.As(err, &budgetErr) {
+			b.incWebhook(source, budgetErr.reason)
+			w.Header().Set("Retry-After", "1")
+			writeJSONStatus(w, http.StatusServiceUnavailable, `{"error":"pre-auth buffer budget exhausted"}`+"\n")
+			return
+		}
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
+			w.Header().Set("Connection", "close")
 			b.incWebhook(source, "too_large")
 			writeJSONStatus(w, http.StatusRequestEntityTooLarge, `{"error":"request body too large"}`+"\n")
 			return
@@ -149,6 +222,13 @@ func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source st
 			b.rejectUnauthorized(w, source)
 			return
 		}
+	}
+	if preAuthReserved > 0 && b.preAuth != nil {
+		b.preAuth.releaseBytes(preAuthIP, preAuthReserved)
+		preAuthReserved = 0
+	}
+	if preAuthRelease != nil {
+		preAuthRelease()
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -223,6 +303,11 @@ func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source st
 		}
 		b.rollbackDedup(reservedKeys, reservedAt)
 		b.incWebhook(source, "dropped_queue_full")
+		if b.cfg.QueueFullHTTP503 {
+			w.Header().Set("Retry-After", "5")
+			writeJSONStatus(w, http.StatusServiceUnavailable, `{"status":"dropped_queue_full"}`+"\n")
+			return
+		}
 		writeJSONStatus(w, http.StatusAccepted, `{"status":"dropped_queue_full"}`+"\n")
 	}
 }
@@ -506,6 +591,12 @@ func (b *Bridge) deliverFastPath(item fastPathItem) {
 }
 
 func (b *Bridge) waitFastPath(budget time.Duration) {
+	b.fastPathMu.Lock()
+	idle := b.fastPathWorkers == 0 && len(b.fastPathQueue) == 0
+	b.fastPathMu.Unlock()
+	if idle {
+		return
+	}
 	if budget <= 0 {
 		budget = defaultFastPathDrainBudget
 	}
@@ -519,7 +610,35 @@ func (b *Bridge) waitFastPath(budget time.Duration) {
 	select {
 	case <-done:
 	case <-timer.C:
+		b.fastPathMu.Lock()
+		remQueued := len(b.fastPathQueue)
+		remWorkers := b.fastPathWorkers
+		b.fastPathMu.Unlock()
+		logx.For("holmesgpt-bridge").Warn("fast-path drain budget expired before all alerts finished",
+			"remaining_queued", remQueued,
+			"active_workers", remWorkers,
+			"budget", budget.String(),
+		)
 	}
+}
+
+func (b *Bridge) logAndCountDroppedOnDrain(budget time.Duration) {
+	remHigh, remNormal, remStorm := b.queue.LaneDepths()
+	if remHigh == 0 && remNormal == 0 {
+		return
+	}
+	if remHigh > 0 {
+		b.droppedTotal[priorityHigh].Add(int64(remHigh))
+	}
+	if remNormal > 0 {
+		b.droppedTotal[priorityNormal].Add(int64(remNormal))
+	}
+	logx.For("holmesgpt-bridge").Warn("shutdown drain budget expired; dropping remaining queued jobs",
+		"dropped_high", remHigh,
+		"dropped_normal", remNormal,
+		"dropped_storm_digests", remStorm,
+		"budget", budget.String(),
+	)
 }
 
 func (b *Bridge) drainQueue(parentCtx context.Context, first *Job) {
@@ -537,6 +656,7 @@ func (b *Bridge) drainQueue(parentCtx context.Context, first *Job) {
 	}
 	for {
 		if drainCtx.Err() != nil {
+			b.logAndCountDroppedOnDrain(budget)
 			return
 		}
 		job, ok := b.tryDequeueJob()
@@ -545,6 +665,18 @@ func (b *Bridge) drainQueue(parentCtx context.Context, first *Job) {
 		}
 		b.ProcessJob(drainCtx, job)
 	}
+}
+
+func (b *Bridge) shutdownDrain(ctx context.Context, first *Job) {
+	b.flushStormOnShutdown()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		b.waitFastPath(b.fastPathDrainBudget)
+	}()
+	b.drainQueue(ctx, first)
+	wg.Wait()
 }
 
 // withShutdownGrace returns a child context that stays active until budget
@@ -588,16 +720,12 @@ func (b *Bridge) StartWorker(ctx context.Context) <-chan struct{} {
 		}()
 		for {
 			if ctx.Err() != nil {
-				b.flushStormOnShutdown()
-				b.drainQueue(ctx, nil)
-				b.waitFastPath(b.fastPathDrainBudget)
+				b.shutdownDrain(ctx, nil)
 				return
 			}
 			if job, ok := b.tryDequeueJob(); ok {
 				if ctx.Err() != nil {
-					b.flushStormOnShutdown()
-					b.drainQueue(ctx, &job)
-					b.waitFastPath(b.fastPathDrainBudget)
+					b.shutdownDrain(ctx, &job)
 					return
 				}
 				jobCtx, jobCancel := withShutdownGrace(ctx, b.shutdownDrainBudget)
@@ -607,9 +735,7 @@ func (b *Bridge) StartWorker(ctx context.Context) <-chan struct{} {
 			}
 			select {
 			case <-ctx.Done():
-				b.flushStormOnShutdown()
-				b.drainQueue(ctx, nil)
-				b.waitFastPath(b.fastPathDrainBudget)
+				b.shutdownDrain(ctx, nil)
 				return
 			case <-b.queue.Notify():
 			}
@@ -638,6 +764,9 @@ func runWithHandlerWrapper(ctx context.Context, cfg Config, wrapWebhook func(htt
 	}
 	if strings.TrimSpace(cfg.ClusterStateURL) != "" && !isValidHTTPURL(cfg.ClusterStateURL) {
 		return errors.New("holmesgpt-bridge invalid CLUSTER_STATE_URL: http/https scheme and host required")
+	}
+	if _, err := httpx.ParseTrustedProxyCIDRs(cfg.TrustedProxyCIDRs); err != nil {
+		return fmt.Errorf("holmesgpt-bridge invalid TRUSTED_PROXY_CIDRS: %w", err)
 	}
 	if strings.TrimSpace(cfg.WebhookAuthToken) == "" && !cfg.AllowUnauthenticatedWebhooks {
 		if strings.TrimSpace(cfg.SelfHealWebhookAuthToken) == "" {

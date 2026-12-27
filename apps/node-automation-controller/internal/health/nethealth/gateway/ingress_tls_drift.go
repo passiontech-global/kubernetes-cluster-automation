@@ -228,7 +228,14 @@ func (p *ingressHealthGuardCheck) auditLiveTLSServingDrift(
 		targets = append(targets, p.buildIngressTLSProbeTargets(ctx, log, now, ings, svcs, pods, seenSecrets, secretVerdicts)...)
 	}
 	if gwAvail && len(gws) > 0 {
-		targets = append(targets, p.buildGatewayTLSProbeTargets(ctx, log, now, gws, svcs, pods, seenSecrets, secretVerdicts)...)
+		gwSeen := map[types.NamespacedName]bool{}
+		targets = append(targets, p.buildGatewayTLSProbeTargets(ctx, log, now, gws, svcs, pods, gwSeen, secretVerdicts)...)
+		for nn := range gwSeen {
+			seenSecrets[nn] = true
+		}
+		p.lastGWSecrets = gwSeen
+	} else if !gwBlocked {
+		p.lastGWSecrets = nil
 	}
 
 	slices.SortFunc(targets, func(a, b ingressTLSProbeTarget) int {

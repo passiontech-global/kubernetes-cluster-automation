@@ -20,7 +20,10 @@ import (
 // attribute errors (jinja2 raises UndefinedError — a silently-wrong
 // sort order is worse than a loud one). Positional args follow the
 // jinja2 signature; kwargs win.
-func filterSort(v any, args []any, kw map[string]any) (any, error) {
+func filterSort(v any, args []any, kw map[string]any, totalSteps *int) (any, error) {
+	if totalSteps == nil {
+		totalSteps = new(int)
+	}
 	ap := argParser{args: args, kw: kw}
 	reverse := ap.boolArg("reverse", 0, false)
 	caseSensitive := ap.boolArg("case_sensitive", 1, false)
@@ -38,13 +41,12 @@ func filterSort(v any, args []any, kw map[string]any) (any, error) {
 		elem any
 	}
 	pairs := make([]keyed, len(rawItems))
-	var totalSteps int
 	for i, el := range rawItems {
 		k, err := sortKeyOf(el, attribute, caseSensitive)
 		if err != nil {
 			return nil, err
 		}
-		sk, err := newSortKeyAt(k, caseSensitive, 0, &totalSteps)
+		sk, err := newSortKeyAt(k, caseSensitive, 0, totalSteps)
 		if err != nil {
 			return nil, err
 		}
@@ -193,17 +195,6 @@ func sortKeyRank(v any) int {
 		return 2
 	}
 	return 3
-}
-
-// newSortKey decorates one resolved sort key. String keys arrive
-// already case-folded by sortKeyOf (jinja2 ignore_case).
-func newSortKey(v any) sortKey {
-	var steps int
-	sk, err := newSortKeyAt(v, true, 0, &steps)
-	if err != nil {
-		return sortKey{rank: 3, str: Stringify(v)}
-	}
-	return sk
 }
 
 func newSortKeyAt(v any, caseSensitive bool, depth int, steps *int) (sortKey, error) {

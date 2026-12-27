@@ -197,6 +197,9 @@ func (p *ciliumMissingEndpointsCheck) run(ctx context.Context, sc *probefw.Sweep
 	}
 	pods, err := sc.Deps.AllPods(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			return sc.CarryFinish("pod list forbidden (403)")
+		}
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
 
@@ -439,6 +442,9 @@ func (p *ciliumMissingEndpointsCheck) reconcileOrphanIPReuseCEPs(
 		switch {
 		case apierrors.IsNotFound(rawErr), apierrors.IsConflict(rawErr):
 			sc.Deps.Heals.Stamp(key, now)
+		case apierrors.IsForbidden(rawErr):
+			log.Info("SKIP: orphan CiliumEndpoint delete forbidden (403)",
+				"cep", c.cep.GetNamespace()+"/"+c.cep.GetName(), "error", derr)
 		case derr != nil:
 			sc.Deps.IncError(healCtx)
 			log.Info("WARN: orphan CiliumEndpoint delete failed",
@@ -452,6 +458,9 @@ func (p *ciliumMissingEndpointsCheck) reconcileOrphanIPReuseCEPs(
 				"activePod", c.activePod.Namespace+"/"+c.activePod.Name,
 				"ip", c.claimedIP)
 		}
+	}
+	if deleted > 0 {
+		sc.Deps.InvalidateUnstructuredGVR(ctx, k8smeta.GVRCiliumEndpoint)
 	}
 }
 

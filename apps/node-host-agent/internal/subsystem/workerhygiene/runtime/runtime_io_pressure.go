@@ -61,10 +61,17 @@ var (
 	// io-pressure throttler deprioritizes — backup, scanner and
 	// maintenance agents whose bulk reads/writes starve
 	// latency-critical work but tolerate idle-class scheduling.
+	// Short/ambiguous comms ("ig" = Inspektor Gadget, "obi" = OpenTelemetry
+	// eBPF Instrumentation) require additional cmdline/pod verification so
+	// unrelated tenant binaries are never throttled.
 	ioThrottleTargets = map[string]bool{
 		"kopia": true, "velero": true, "trivy": true,
 		"maltrail": true, "fstrim": true, "falco": true,
 		"ig": true, "obi": true,
+	}
+	ioThrottleShortComms = map[string]bool{
+		"ig":  true,
+		"obi": true,
 	}
 )
 
@@ -140,16 +147,21 @@ func psiIOFullAvgs(d *wdeps.Deps) (avg60, avg300 float64, ok bool) {
 	return procfs.ParsePSIFull(filepath.Join(d.Cfg.ProcRoot, "pressure", "io"))
 }
 
+type ioThrottledIdent struct {
+	comm      string
+	startTime string
+}
+
 // IOPressureCheck is the disk-IO starvation guard as a Check. It
 // keeps the previous diskstats snapshot for the delta math, the
-// pid→comm throttle ledger (pid reuse protection), the disk-slow-io
-// consecutive-cycle disk-slow-io streak and the disk-inflight-freeze-watch
-// inflight-freeze streak.
+// pid→(comm,starttime) throttle ledger (pid reuse protection), the
+// disk-slow-io consecutive-cycle disk-slow-io streak and the
+// disk-inflight-freeze-watch inflight-freeze streak.
 type IOPressureCheck struct {
 	d                   *wdeps.Deps
 	lastDisk            map[string]diskIOStat
 	lastTime            time.Time
-	throttled           map[int]string
+	throttled           map[int]ioThrottledIdent
 	diskSlowFails       int
 	inflightFreezeFails int
 }
@@ -329,7 +341,7 @@ func (c *IOPressureCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 	if c.throttled == nil {
-		c.throttled = map[int]string{}
+		c.throttled = map[int]ioThrottledIdent{}
 	}
 	pids, pidsOK := c.d.CyclePIDs(e)
 	if !pidsOK {
@@ -337,8 +349,7 @@ func (c *IOPressureCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 	// Prune dead pids from the ledger — and a recycled pid whose
-	// comm changed re-qualifies below (the entry still matches only
-	// the same comm).
+	// (comm, starttime) changed re-qualifies below.
 	alive := map[int]bool{}
 	for _, pid := range pids {
 		alive[pid] = true
@@ -357,8 +368,23 @@ func (c *IOPressureCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 		if !ioThrottleTargets[comm] {
 			continue
 		}
-		if prevComm, done := c.throttled[pid]; done && prevComm == comm {
+		if ioThrottleShortComms[comm] && !c.verifyShortIOThrottleTarget(e, pid, comm) {
 			continue
+		}
+		idComm, startTime, idOK := c.d.Proc.Identity(pid)
+		if idOK && idComm != "" && idComm != comm {
+			continue // PID recycled between comm and stat reads
+		}
+		if prev, done := c.throttled[pid]; done && prev.comm == comm && (prev.startTime == "" || prev.startTime == startTime) {
+			continue
+		}
+		// Re-verify (comm, starttime) immediately before deprioritizing so a
+		// rapid PID recycle cannot renice/ionice an unrelated process.
+		if idOK {
+			curComm, curStart, curOK := c.d.Proc.Identity(pid)
+			if !curOK || curComm != idComm || curStart != startTime {
+				continue
+			}
 		}
 		// Deprioritize BOTH dimensions: renice +19 (CPU) and ionice
 		// idle (the process only gets the disk when nothing else
@@ -382,7 +408,7 @@ func (c *IOPressureCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 		if !anyOK {
 			continue
 		}
-		c.throttled[pid] = comm
+		c.throttled[pid] = ioThrottledIdent{comm: comm, startTime: startTime}
 		c.d.IOThrottledProcs++
 		c.d.State.AppendLog(fmt.Sprintf(
 			"ACTION: io-pressure-throttler deprioritized pid=%d comm=%s (await=%.1fms psi60=%.1f psi300=%.1f)",
@@ -390,4 +416,53 @@ func (c *IOPressureCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 		c.d.Actions.WithLabelValues(wdeps.CheckIOPressure, "throttle").Inc()
 	}
 	c.d.CycleResult(wdeps.CheckIOPressure, "ok")
+}
+
+// verifyShortIOThrottleTarget prevents short 2-3 char comms ("ig", "obi") from
+// matching unrelated host or tenant binaries: requires either a DaemonSet pod
+// in an observability/system namespace OR a matching Inspektor Gadget /
+// OpenTelemetry eBPF Instrumentation cmdline.
+func (c *IOPressureCheck) verifyShortIOThrottleTarget(e *wdeps.CycleEnv, pid int, comm string) bool {
+	if uid, inPod := wdeps.PodUIDForPID(c.d, pid); inPod {
+		if e == nil || !e.APIOK {
+			return false
+		}
+		pod := e.PodByUID()[uid]
+		if pod == nil || !isDaemonSetPod(pod) {
+			return false
+		}
+		ns := strings.ToLower(pod.Namespace)
+		if ns == "kube-system" || strings.Contains(ns, "gadget") ||
+			strings.Contains(ns, "observ") || strings.Contains(ns, "monitor") ||
+			strings.Contains(ns, "otel") || strings.Contains(ns, "telemetry") {
+			return true
+		}
+		return false
+	}
+	// Fail closed if cgroup is unreadable or belongs to a container pod so a
+	// container process cannot spoof a host daemon, and avoid blocking on
+	// D-state mm->mmap_lock during active disk IO starvation.
+	cgBytes, err := os.ReadFile(c.d.Proc.File(pid, "cgroup"))
+	if err != nil || strings.Contains(string(cgBytes), "kubepods") {
+		return false
+	}
+	st, ok := c.d.Proc.Stat(pid)
+	argv := c.d.Proc.CmdlineIfUnblocked(pid, st, ok)
+	if len(argv) == 0 {
+		return false
+	}
+	joined := strings.ToLower(strings.Join(argv, " "))
+	switch comm {
+	case "ig":
+		return strings.Contains(joined, "inspektor-gadget") ||
+			strings.Contains(joined, "gadget") ||
+			strings.Contains(joined, "daemon")
+	case "obi":
+		return strings.Contains(joined, "opentelemetry") ||
+			strings.Contains(joined, "otel") ||
+			strings.Contains(joined, "beyla") ||
+			strings.Contains(joined, "ebpf")
+	default:
+		return false
+	}
 }

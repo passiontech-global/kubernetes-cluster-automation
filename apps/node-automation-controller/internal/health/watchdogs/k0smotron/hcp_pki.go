@@ -66,8 +66,12 @@ func (c *HCPGuardianCheck) auditCertificateRefs(
 			continue
 		}
 		if err != nil {
-			log.Error(err, "k0smotron PKI secret read failed", "cluster", clusterKey, "secret", secNS+"/"+secName)
-			unhealthyRep.InfraErr(fmt.Errorf("cluster %s read certificateRefs secret %s/%s: %w", clusterKey, secNS, secName, err))
+			if apierrors.IsForbidden(err) {
+				log.V(1).Info("k0smotron PKI secret read skipped (403)", "cluster", clusterKey, "secret", secNS+"/"+secName, "error", err)
+			} else {
+				log.Error(err, "k0smotron PKI secret read failed", "cluster", clusterKey, "secret", secNS+"/"+secName)
+				unhealthyRep.InfraErr(fmt.Errorf("cluster %s read certificateRefs secret %s/%s: %w", clusterKey, secNS, secName, err))
+			}
 			secLabel := secNS + "/" + secName
 			pkiKey := clusterKey + "/" + secLabel
 			if lv, ok := c.pkiExpiryEmitted.Last()[pkiKey]; ok {

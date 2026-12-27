@@ -148,8 +148,13 @@ func (p *linkerdProtocolDetectionStallCheck) restartStalePod(ctx context.Context
 
 	if ref := metav1.GetControllerOf(pod); ref != nil && ref.Kind == "StatefulSet" {
 		if _, err := p.AllStatefulSets(ctx); err != nil {
-			p.IncError(ctx)
 			p.RefundGrant(ctx, now)
+			if apierrors.IsForbidden(err) {
+				log.Info("SKIP: linkerd heal — statefulset census forbidden (403), deferring restart",
+					"statefulset", pod.Namespace+"/"+ref.Name, "pod", pod.Namespace+"/"+pod.Name, "error", err)
+				return
+			}
+			p.IncError(ctx)
 			log.Info("WARN: linkerd heal — statefulset census failed, deferring restart (fail-closed)",
 				"statefulset", pod.Namespace+"/"+ref.Name, "pod", pod.Namespace+"/"+pod.Name, "error", err)
 			return

@@ -30,6 +30,9 @@ func (c *pvcAutoExpandCheck) expandCandidates(
 	ctx context.Context,
 	sc *probefw.SweepContext,
 	candidates []*corev1.PersistentVolumeClaim,
+	inodeTriggered map[string]bool,
+	nonInodeTriggered map[string]bool,
+	inodesTotalByPVC map[string]float64,
 	now time.Time,
 ) {
 	log := sc.Log
@@ -50,8 +53,21 @@ func (c *pvcAutoExpandCheck) expandCandidates(
 		return cmp.Compare(a.Name, b.Name)
 	})
 
+	expandedCount := 0
 	for _, pvc := range candidates {
+		if expandedCount >= pvcAutoExpandMaxExpandsPerSweep {
+			log.Info("SKIP rest: pvc-auto-expand per-sweep cap reached",
+				"cap", pvcAutoExpandMaxExpandsPerSweep)
+			break
+		}
 		key := pvc.Namespace + "/" + pvc.Name
+
+		// Scope ext4_inode_stagnation veto to inode-only triggers so genuine
+		// byte/burn-rate space exhaustion on the same PVC can still expand.
+		if base := c.inodeExpandBaseline[key]; base != nil && base.stagnated && inodeTriggered[key] && !nonInodeTriggered[key] {
+			log.Info("VETO: pvc-auto-expand blocked by ext4_inode_stagnation (inode-only trigger)", "pvc", key)
+			continue
+		}
 
 		if pvcHasActiveResizeCondition(pvc) {
 			log.V(1).Info("skip pvc-auto-expand: resize condition active", "pvc", key)
@@ -70,9 +86,9 @@ func (c *pvcAutoExpandCheck) expandCandidates(
 			continue
 		}
 		if vetoed, poolMsg := poolGate.vetoForPVC(pvc, scMap, defaultSC); vetoed {
-			log.Info("VETO: pvc-auto-expand backing storage-pool free ratio <20%", "pvc", key, "pool", poolMsg)
+			log.Info("VETO: pvc-auto-expand backing storage-pool/Ceph health veto", "pvc", key, "pool", poolMsg)
 			c.emitPausedEvent(ctx, sc, pvc, pvcPoolHeadroomVetoReason,
-				fmt.Sprintf("PVC %s auto-expansion vetoed: backing storage pool headroom <20%% (%s)", key, poolMsg), now)
+				fmt.Sprintf("PVC %s auto-expansion vetoed: backing storage pool/Ceph health (%s)", key, poolMsg), now)
 			continue
 		}
 
@@ -135,7 +151,43 @@ func (c *pvcAutoExpandCheck) expandCandidates(
 			continue
 		}
 
-		executed, err := c.patchPVCStorage(ctx, pvc, targetQty, baselineQty, !hasBaseline, now)
+		// Live GET/UID confirmation before patching so a recreated, terminating,
+		// already-resizing, or externally-expanded PVC is skipped cleanly.
+		livePVC := pvc
+		if c.CS != nil {
+			fetched, getErr := c.CS.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(ctx, pvc.Name, metav1.GetOptions{})
+			if getErr != nil {
+				c.RefundTarget(ctx, CheckNamePVCAutoExpand, key, now)
+				c.RefundGrant(ctx, now)
+				if !apierrors.IsNotFound(getErr) && !apierrors.IsForbidden(getErr) {
+					c.IncError(ctx)
+					log.Error(getErr, "pvc-auto-expand live confirm failed", "pvc", key)
+				}
+				continue
+			}
+			if (pvc.UID != "" && fetched.UID != pvc.UID) ||
+				fetched.DeletionTimestamp != nil ||
+				fetched.Status.Phase != corev1.ClaimBound ||
+				pvcHasActiveResizeCondition(fetched) {
+				c.RefundTarget(ctx, CheckNamePVCAutoExpand, key, now)
+				c.RefundGrant(ctx, now)
+				continue
+			}
+			if liveReq, liveCap, liveOK := pvcCurrentStorage(fetched); liveOK {
+				liveEff := liveReq
+				if liveCap.Cmp(liveEff) > 0 {
+					liveEff = liveCap
+				}
+				if targetQty.Cmp(liveEff) <= 0 {
+					c.RefundTarget(ctx, CheckNamePVCAutoExpand, key, now)
+					c.RefundGrant(ctx, now)
+					continue
+				}
+			}
+			livePVC = fetched
+		}
+
+		executed, err := c.patchPVCStorage(ctx, livePVC, targetQty, baselineQty, !hasBaseline, now)
 		if err != nil {
 			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) || apierrors.IsConflict(err) {
 				if apierrors.IsForbidden(err) {
@@ -151,8 +203,24 @@ func (c *pvcAutoExpandCheck) expandCandidates(
 			continue
 		}
 
+		expandedCount++
 		c.Heals.Stamp(healKey, now)
 		c.recordExpansion(key, now)
+		if inodeTriggered[key] && (c.inodeExpandBaseline[key] == nil || !c.inodeExpandBaseline[key].stagnated) {
+			preCap := curCap.Value()
+			if preCap <= 0 {
+				preCap = curReq.Value()
+			}
+			if c.inodeExpandBaseline == nil {
+				c.inodeExpandBaseline = map[string]*pvcInodeExpandBaseline{}
+			}
+			c.inodeExpandBaseline[key] = &pvcInodeExpandBaseline{
+				uid:              livePVC.UID,
+				preCapacityBytes: preCap,
+				preInodesTotal:   inodesTotalByPVC[key],
+				expandedAt:       now,
+			}
+		}
 		metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNamePVCAutoExpand).Inc()
 		log.Info("ACTION: expanded PVC storage request",
 			"pvc", key, "from", curReq.String(), "to", targetQty.String(), "max", maxQty.String())
@@ -421,20 +489,24 @@ func computeExpandedStorage(cur, maxQty resource.Quantity) resource.Quantity {
 }
 
 type storagePoolHeadroomGate struct {
-	degraded          bool
-	cephHasNamedPools bool
-	cephLowByPool     map[string]float64
-	cephLowMsg        string
-	openebsLowByPool  map[string]float64
-	openebsLowMsg     string
+	degraded           bool
+	cephHasNamedPools  bool
+	cephLowByPool      map[string]float64
+	cephLowMsg         string
+	cephOSDNearfullMsg string
+	cephPGStormMsg     string
+	openebsLowByPool   map[string]float64
+	openebsLowMsg      string
 }
 
 func (c *pvcAutoExpandCheck) queryStoragePoolHeadroom(ctx context.Context, log logr.Logger) storagePoolHeadroomGate {
 	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{
 			{Name: "ceph_headroom", Query: pvcCephPoolHeadroomQuery},
-			{Name: "ceph_headroom_raw", Query: pvcCephPoolRawHeadroomQuery, Optional: true},
+			{Name: "ceph_headroom_raw", Query: pvcCephPoolRawHeadroomQuery},
 			{Name: "openebs_headroom", Query: pvcOpenEBSPoolHeadroomQuery},
+			{Name: "ceph_osd_nearfull", Query: pvcCephOSDNearfullQuery, Optional: true},
+			{Name: "ceph_pg_storm", Query: pvcCephPGStormQuery, Optional: true},
 		},
 	})
 	if sw.Degraded() {
@@ -477,8 +549,13 @@ func (c *pvcAutoExpandCheck) queryStoragePoolHeadroom(ctx context.Context, log l
 
 	// Fallback to raw Ceph headroom when ceph_pool_metadata join returned no
 	// named pools (e.g. metadata exporter absent) so low Ceph pools fail closed.
-	if !gate.cephHasNamedPools {
-		if cephRaw, ok := sw.ByName("ceph_headroom_raw"); ok && cephRaw.Err == nil {
+	// Always fail closed if ceph_headroom_raw returned an error.
+	if cephRaw, ok := sw.ByName("ceph_headroom_raw"); ok {
+		if cephRaw.Err != nil {
+			log.V(1).Info("pvc-auto-expand ceph_headroom_raw query failed (fail closed)", "error", cephRaw.Err)
+			return storagePoolHeadroomGate{degraded: true}
+		}
+		if !gate.cephHasNamedPools {
 			for _, s := range cephRaw.Samples {
 				if s.Label("persistentvolumeclaim", "pvc") != "" {
 					continue
@@ -501,6 +578,33 @@ func (c *pvcAutoExpandCheck) queryStoragePoolHeadroom(ctx context.Context, log l
 					gate.cephLowMsg = fmt.Sprintf("%s free=%.1f%%", label, s.Value*100)
 				}
 			}
+		}
+	}
+
+	// Wave 3 P2 #17: Veto Ceph PVC expansions when any OSD >=85% or PG peering/backfill storm is active.
+	if osdRes, ok := sw.ByName("ceph_osd_nearfull"); ok && osdRes.Err == nil {
+		for _, s := range osdRes.Samples {
+			if s.Label("persistentvolumeclaim", "pvc") != "" {
+				continue
+			}
+			if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value < 0.85 {
+				continue
+			}
+			osdID := cmp.Or(s.Label("ceph_daemon", "osd", "osd_id", "daemon"), "osd")
+			gate.cephOSDNearfullMsg = fmt.Sprintf("hot %s utilization=%.1f%% (>=85%%)", osdID, s.Value*100)
+			break
+		}
+	}
+	if pgRes, ok := sw.ByName("ceph_pg_storm"); ok && pgRes.Err == nil {
+		for _, s := range pgRes.Samples {
+			if s.Label("persistentvolumeclaim", "pvc") != "" {
+				continue
+			}
+			if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value <= 0 {
+				continue
+			}
+			gate.cephPGStormMsg = fmt.Sprintf("PG peering/backfill storm active (%.0f PGs)", s.Value)
+			break
 		}
 	}
 
@@ -536,7 +640,8 @@ func (g storagePoolHeadroomGate) vetoForPVC(
 	if g.degraded {
 		return true, "prometheus degraded"
 	}
-	if len(g.cephLowByPool) == 0 && g.cephLowMsg == "" && len(g.openebsLowByPool) == 0 && g.openebsLowMsg == "" {
+	if len(g.cephLowByPool) == 0 && g.cephLowMsg == "" && g.cephOSDNearfullMsg == "" && g.cephPGStormMsg == "" &&
+		len(g.openebsLowByPool) == 0 && g.openebsLowMsg == "" {
 		return false, ""
 	}
 	sc := pvcStorageClassFor(pvc, scMap, defaultSC)
@@ -559,6 +664,12 @@ func (g storagePoolHeadroomGate) vetoForPVC(
 	}
 
 	if isCeph {
+		if g.cephOSDNearfullMsg != "" {
+			return true, g.cephOSDNearfullMsg
+		}
+		if g.cephPGStormMsg != "" {
+			return true, g.cephPGStormMsg
+		}
 		if poolParam != "" {
 			if ratio, ok := g.cephLowByPool[poolParam]; ok {
 				return true, fmt.Sprintf("%s free=%.1f%%", poolParam, ratio*100)

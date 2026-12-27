@@ -24,6 +24,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 const (
@@ -32,6 +33,7 @@ const (
 	DefaultRebootRequiredMaxAge = 7 * 24 * time.Hour
 
 	kernelModulesMissingTicks = 2
+	kernelModulesBaselineFile = "kernel-modules-baseline"
 )
 
 type kernelModulesState struct {
@@ -168,15 +170,32 @@ func (r *Runner) checkLoadedKernelModules() {
 	}
 	if allowed == nil {
 		if !r.kmods.baselineCaptured {
-			r.kmods.baseline = make(map[string]bool, len(outOfTree))
-			for name := range outOfTree {
-				r.kmods.baseline[name] = true
+			bootTag := r.kernelBootID()
+			if bootTag != "" {
+				if persisted, ok := r.loadKernelModulesBaseline(bootTag); ok {
+					// Same boot across agent restart: reuse the persisted boot
+					// baseline so rogue modules present at restart are NEVER
+					// absorbed into the baseline.
+					r.kmods.baseline = persisted
+					r.kmods.baselineCaptured = true
+				}
 			}
-			r.kmods.baselineCaptured = true
-			if r.deps.Store != nil {
-				r.deps.Store.Exit(latchdefs.LatchUnexpectedKernelModule, nil)
+			if !r.kmods.baselineCaptured {
+				r.kmods.baseline = make(map[string]bool, len(outOfTree))
+				for name := range outOfTree {
+					r.kmods.baseline[name] = true
+				}
+				r.kmods.baselineCaptured = true
+				// When kernel boot_id is unreadable, keep the baseline in
+				// memory only so a constant placeholder never matches across reboots.
+				if bootTag != "" {
+					r.saveKernelModulesBaseline(bootTag, r.kmods.baseline)
+				}
+				if r.deps.Store != nil {
+					r.deps.Store.Exit(latchdefs.LatchUnexpectedKernelModule, nil)
+				}
+				return
 			}
-			return
 		}
 		allowed = r.kmods.baseline
 	}
@@ -197,6 +216,51 @@ func (r *Runner) checkLoadedKernelModules() {
 	latchName := latchdefs.LatchFilePrefix + latchdefs.LatchUnexpectedKernelModule
 	r.ensureStateLatch(r.statePath(latchName), latchName,
 		"unexpected out-of-tree modules: "+strings.Join(unexpected, ","))
+}
+
+func (r *Runner) loadKernelModulesBaseline(bootTag string) (map[string]bool, bool) {
+	if r.deps.StateDir == "" {
+		return nil, false
+	}
+	data, err := os.ReadFile(r.statePath(kernelModulesBaselineFile))
+	if err != nil {
+		return nil, false
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "boot="+bootTag {
+		return nil, false
+	}
+	base := make(map[string]bool, max(0, len(lines)-1))
+	for _, line := range lines[1:] {
+		if name := strings.TrimSpace(line); name != "" {
+			base[name] = true
+		}
+	}
+	return base, true
+}
+
+func (r *Runner) saveKernelModulesBaseline(bootTag string, base map[string]bool) {
+	if r.deps.StateDir == "" {
+		return
+	}
+	names := make([]string, 0, len(base))
+	for name := range base {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var b strings.Builder
+	b.WriteString("boot=")
+	b.WriteString(bootTag)
+	b.WriteByte('\n')
+	for _, name := range names {
+		b.WriteString(name)
+		b.WriteByte('\n')
+	}
+	p := r.statePath(kernelModulesBaselineFile)
+	if err := fsx.WriteFileAtomicBytes(p, []byte(b.String())); err != nil {
+		logger().Debug("hostmetrics: kernel-modules baseline write failed",
+			"path", p, "error", err)
+	}
 }
 
 func parseOutOfTreeModules(content string) map[string]string {

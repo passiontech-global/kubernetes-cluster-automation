@@ -188,6 +188,13 @@ func (c *zoneGrayFailureGuardCheck) run(ctx context.Context, sc *probefw.SweepCo
 
 	nodes, err := sc.Deps.AllNodes(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			shedRep.CarryLedgerTo(&c.shedEmitted, "node list forbidden (403)", nil, nil)
+			stickyRep.CarryLedgerTo(&c.stickyEmitted, "node list forbidden (403)", &sc.Report, nil)
+			shedRep.Close(&c.shedEmitted, zoneGrayShedGauge.DeleteLabelValues)
+			stickyRep.Close(&c.stickyEmitted, stickyZoneImbalanceGauge.DeleteLabelValues)
+			return sc.CarryFinish("node list forbidden (403)")
+		}
 		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
 	}
 
@@ -224,6 +231,13 @@ func (c *zoneGrayFailureGuardCheck) run(ctx context.Context, sc *probefw.SweepCo
 
 	pods, err := sc.Deps.AllPods(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			shedRep.CarryLedgerTo(&c.shedEmitted, "pod list forbidden (403)", nil, nil)
+			stickyRep.CarryLedgerTo(&c.stickyEmitted, "pod list forbidden (403)", &sc.Report, nil)
+			shedRep.Close(&c.shedEmitted, zoneGrayShedGauge.DeleteLabelValues)
+			stickyRep.Close(&c.stickyEmitted, stickyZoneImbalanceGauge.DeleteLabelValues)
+			return sc.CarryFinish("pod list forbidden (403)")
+		}
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
 	unhealthyPodsByNode := zoneGrayPodHealthByNode(pods)
@@ -466,8 +480,9 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 		return cmp.Compare(a.Name, b.Name)
 	})
 
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameZoneGrayFailureGuard)
 	healKey := probefw.SelfHealKey(CheckNameZoneGrayFailureGuard, "shed/"+b.zone)
-	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Heals: &d.Heals, Key: healKey, Cooldown: zoneGrayShedCooldown, Now: now})
+	proceed, unverifiable, gateDisruptionRecorded := d.HealAllowedTracked(ctx, log, heal.GateOpts{Action: "taint-zone-gray-failure", Heals: &d.Heals, Key: healKey, Cooldown: zoneGrayShedCooldown, Now: now})
 	if unverifiable {
 		d.IncError(ctx)
 		return false
@@ -475,17 +490,24 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 	if !proceed {
 		return false
 	}
+	pol := heal.ResolvePolicy(ctx, d.Policy)
+	// Return the single zone-gate cordon hit so the per-worker loop below
+	// charges exactly one DisruptionKindNodeCordon hit per worker node via
+	// heal.PatchObject (and refunds each non-executed worker symmetrically).
+	if gateDisruptionRecorded {
+		pol.RefundGlobalDisruptionBudget(heal.DisruptionKindNodeCordon, now)
+	}
 
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameZoneGrayFailureGuard)
 	patched := 0
 	attempted := false
 	for _, w := range untainted {
 		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:     d.CS,
-			Obj:    w,
-			Action: "taint-zone-gray-failure",
-			Now:    now,
-			Policy: d.Policy,
+			CS:             d.CS,
+			Obj:            w,
+			Action:         "taint-zone-gray-failure",
+			Now:            now,
+			DisruptionKind: heal.DisruptionKindNodeCordon,
+			Policy:         d.Policy,
 		}, func(pctx context.Context) error {
 			return kube.TaintNode(pctx, d.CS, w.Name, zoneGrayTaintKey, zoneGrayTaintValue,
 				corev1.TaintEffectPreferNoSchedule)
@@ -505,7 +527,7 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 		patched++
 	}
 	if !attempted {
-		d.RefundGrant(ctx, now)
+		pol.RefundFleetBudget(ctx, now)
 	}
 	if patched == 0 {
 		return false
@@ -617,8 +639,12 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayUntaintZoneWithNodes(
 		})
 		if err != nil {
 			allUntainted = false
-			d.IncError(ctx)
-			log.Error(err, "zone gray-failure untaint failed", "zone", b.zone, "node", w.Name)
+			if apierrors.IsForbidden(err) {
+				log.Info("SKIP: zone gray-failure untaint forbidden (403)", "zone", b.zone, "node", w.Name, "error", err)
+			} else {
+				d.IncError(ctx)
+				log.Error(err, "zone gray-failure untaint failed", "zone", b.zone, "node", w.Name)
+			}
 			continue
 		}
 		if !executed {

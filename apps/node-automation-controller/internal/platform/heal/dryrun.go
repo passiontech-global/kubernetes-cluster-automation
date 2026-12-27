@@ -349,22 +349,9 @@ func (p *Policy) emitDryRunEvent(ctx context.Context, cs kubernetes.Interface,
 		return
 	}
 	ns := "default"
-	var regarding corev1.ObjectReference
-	if !isNilObject(obj) {
-		if objNS := obj.GetNamespace(); objNS != "" {
-			ns = objNS
-		}
-		regarding.Namespace = obj.GetNamespace()
-		regarding.Name = obj.GetName()
-		regarding.UID = obj.GetUID()
-		if ro, ok := obj.(runtime.Object); ok {
-			gvk := ro.GetObjectKind().GroupVersionKind()
-			regarding.APIVersion = gvk.GroupVersion().String()
-			regarding.Kind = gvk.Kind
-		}
-		if regarding.Kind == "" {
-			regarding.APIVersion, regarding.Kind = inferTypedGVK(obj)
-		}
+	regarding := ObjectReference(obj)
+	if regarding.Namespace != "" {
+		ns = regarding.Namespace
 	}
 	namePrefix := fmt.Sprintf("dryrun.%s.%s", module, action)
 	evName := k8sevents.TruncatedEventName(namePrefix, target+"|"+module+"|"+action, now)
@@ -383,6 +370,28 @@ func (p *Policy) emitDryRunEvent(ctx context.Context, cs kubernetes.Interface,
 		return
 	}
 	p.dryRunEventLimiter.Stamp(eventKey, now)
+}
+
+// ObjectReference builds a corev1.ObjectReference (Namespace, Name, UID,
+// APIVersion, Kind) from obj so emitted Kubernetes Events attach cleanly to
+// `kubectl describe` even when client-go stripped TypeMeta on typed objects.
+func ObjectReference(obj metav1.Object) corev1.ObjectReference {
+	var ref corev1.ObjectReference
+	if isNilObject(obj) {
+		return ref
+	}
+	ref.Namespace = obj.GetNamespace()
+	ref.Name = obj.GetName()
+	ref.UID = obj.GetUID()
+	if ro, ok := obj.(runtime.Object); ok {
+		gvk := ro.GetObjectKind().GroupVersionKind()
+		ref.APIVersion = gvk.GroupVersion().String()
+		ref.Kind = gvk.Kind
+	}
+	if ref.Kind == "" {
+		ref.APIVersion, ref.Kind = inferTypedGVK(obj)
+	}
+	return ref
 }
 
 func inferTypedGVK(obj metav1.Object) (apiVersion, kind string) {

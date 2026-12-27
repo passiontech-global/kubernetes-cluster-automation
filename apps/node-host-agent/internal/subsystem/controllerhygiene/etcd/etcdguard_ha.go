@@ -6,6 +6,7 @@
 package etcd
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -34,10 +35,13 @@ const (
 	etcdDefragLeaseFinishedAnno  = "node-host-agent/defrag-finished-at"
 	etcdDefragLeaseCallTimeout   = 10 * time.Second
 
-	etcdLeaderDeferCycles  = 2
-	etcdNospaceSlotWidth   = 90 * time.Second
-	etcdLearnerLagMaxIndex = uint64(100)
-	etcdLearnerLagMaxRev   = int64(100)
+	etcdLeaderDeferCycles       = 2
+	etcdNospaceSlotWidth        = 90 * time.Second
+	etcdLearnerLagMaxIndex      = uint64(100)
+	etcdLearnerLagMaxRev        = int64(100)
+	etcdDefragMaxWALFsyncP99Sec = 0.05
+	etcdMoveLeaderVerifyPolls   = 7
+	etcdMoveLeaderVerifyStep    = 250 * time.Millisecond
 )
 
 func (c *GuardCheck) etcdMembers(ctx context.Context) ([]etcdmaint.MemberInfo, error) {
@@ -50,10 +54,30 @@ func (c *GuardCheck) etcdMembers(ctx context.Context) ([]etcdmaint.MemberInfo, e
 
 func (c *GuardCheck) etcdClusterHealth(ctx context.Context) ([]etcdmaint.EndpointHealth, error) {
 	b, err := c.d.Cfg.EtcdctlFn(ctx, "endpoint", "health", "--cluster", "-w", "json")
-	if err != nil {
-		return nil, err
+	// Real etcdctl exits non-zero whenever ANY member is unhealthy while still
+	// printing the full per-endpoint JSON array on stdout (matching
+	// etcd_learner_remove.go). Parse non-empty stdout JSON even on non-zero exit.
+	trimmed := bytes.TrimSpace(b)
+	if len(trimmed) == 0 {
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New("endpoint health --cluster returned empty output")
 	}
-	return etcdmaint.ParseEndpointHealthJSON(b)
+	entries, perr := etcdmaint.ParseEndpointHealthJSON(trimmed)
+	if perr != nil {
+		if err != nil {
+			return nil, fmt.Errorf("%w (parse: %w)", err, perr)
+		}
+		return nil, perr
+	}
+	if len(entries) == 0 {
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New("endpoint health --cluster returned zero entries")
+	}
+	return entries, nil
 }
 
 func (c *GuardCheck) etcdClusterStatus(ctx context.Context) ([]etcdmaint.EndpointStatus, error) {
@@ -457,63 +481,43 @@ func (c *GuardCheck) startDefragLeaseRenewer(
 	}
 }
 
-func (c *GuardCheck) moveLeaderBeforeDefrag(ctx context.Context, st etcdStatusInfo, followerID uint64) {
-	if st.memberID == 0 || st.memberID != st.leader || followerID == 0 {
-		return
+// moveLeaderBeforeDefrag transfers Raft leadership to followerID and confirms
+// via `endpoint status` that the local member is no longer the Raft leader
+// before allowing proactive online defrag on the former leader. Returns false
+// (hard-abort) if move-leader fails or leadership transfer is not confirmed.
+func (c *GuardCheck) moveLeaderBeforeDefrag(ctx context.Context, st etcdStatusInfo, followerID uint64) bool {
+	if st.memberID == 0 || st.memberID != st.leader {
+		return true
+	}
+	if followerID == 0 {
+		c.d.State.AppendLogWarn("etcdguard: blocking leader defrag — no healthy follower target for move-leader")
+		return false
 	}
 	followerHex := etcdmaint.FormatMemberID(followerID)
 	if _, err := c.d.Cfg.EtcdctlFn(ctx, "move-leader", followerHex); err != nil {
 		c.d.State.AppendLogWarn(fmt.Sprintf(
-			"etcdguard: move-leader -> %s failed (continuing with Lease lock): %v", followerHex, err))
-		return
+			"etcdguard: move-leader -> %s failed — aborting leader online defrag: %v", followerHex, err))
+		return false
 	}
-	c.d.State.AppendLog(fmt.Sprintf(
-		"ACTION: etcdguard move-leader -> %s before leader online defrag", followerHex))
-	c.d.Actions.WithLabelValues(cdeps.CheckEtcd, "move_leader").Inc()
-}
-
-func (c *GuardCheck) pickHealthyFollowerForMoveLeader(
-	ctx context.Context, st etcdStatusInfo, members []etcdmaint.MemberInfo,
-) uint64 {
-	if st.memberID == 0 || st.memberID != st.leader {
-		return 0
-	}
-	var fallback uint64
-	for _, m := range members {
-		if !m.IsLearner && m.ID != st.memberID {
-			fallback = m.ID
-			break
+	for attempt := range etcdMoveLeaderVerifyPolls {
+		if ctx.Err() != nil {
+			return false
+		}
+		if st2, serr := c.etcdStatus(ctx); serr == nil && st2.leader != 0 && st2.leader != st.memberID {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"ACTION: etcdguard move-leader -> %s confirmed (new leader=%s) before leader online defrag",
+				followerHex, etcdmaint.FormatMemberID(st2.leader)))
+			c.d.Actions.WithLabelValues(cdeps.CheckEtcd, "move_leader").Inc()
+			return true
+		}
+		if attempt+1 < etcdMoveLeaderVerifyPolls && c.d.Cfg.SleepFn != nil {
+			c.d.Cfg.SleepFn(etcdMoveLeaderVerifyStep)
 		}
 	}
-	if fallback == 0 {
-		return 0
-	}
-	healthEntries, err := c.etcdClusterHealth(ctx)
-	if err != nil {
-		return fallback
-	}
-	healthByURL := make(map[string]etcdmaint.EndpointHealth, len(healthEntries))
-	for _, h := range healthEntries {
-		healthByURL[normalizeEndpointURL(h.Endpoint)] = h
-	}
-	sawAnyPeerHealth := false
-	for _, m := range members {
-		if m.IsLearner || m.ID == st.memberID {
-			continue
-		}
-		for _, cu := range m.ClientURLs {
-			if h, ok := healthByURL[normalizeEndpointURL(cu)]; ok {
-				sawAnyPeerHealth = true
-				if h.Health {
-					return m.ID
-				}
-			}
-		}
-	}
-	if sawAnyPeerHealth {
-		return 0
-	}
-	return fallback
+	c.d.State.AppendLogWarn(fmt.Sprintf(
+		"etcdguard: move-leader -> %s not confirmed via endpoint status (local member %s still leader) — aborting leader online defrag",
+		followerHex, etcdmaint.FormatMemberID(st.memberID)))
+	return false
 }
 
 // waitNospaceHAStagger returns true if this member's deterministic sorted

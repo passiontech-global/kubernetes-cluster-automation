@@ -618,4 +618,42 @@ func TestCSIGlobalMountFreshVerifyBeforeLazyUmount(t *testing.T) {
 			t.Fatalf("expected fresh /proc/*/fd recheck to abort umount, got %v", cmds)
 		}
 	})
+
+	t.Run("failed_umount_spends_cooldown_to_prevent_retry_storm", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.Ctr.CSIGlobalMountUnmountEnabled = true
+		kubeletRoot := filepath.Dir(e.H.Cfg.PodsDir)
+		gmPath := filepath.Join(kubeletRoot, "plugins", "kubernetes.io", "csi", "ebs.csi.aws.com", "volhash-fail", "globalmount")
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile,
+			"200 1 259:1 / "+gmPath+" rw - ext4 /dev/nvme1n1 rw\n")
+
+		// Leaving e.SDReply["umount"] unset causes LazyUmount to fail.
+		chk := e.H.Check(wdeps.CheckCSIGlobalMount)
+		ce := &wdeps.CycleEnv{APIOK: true, WorkerActive: true}
+		chk.Run(context.Background(), ce)
+		e.Now = e.Now.Add(35 * time.Minute)
+		chk.Run(context.Background(), ce)
+		firstAttempts := 0
+		for _, cmd := range e.SDCmds {
+			if strings.Contains(strings.Join(cmd, " "), "umount") {
+				firstAttempts++
+			}
+		}
+		if firstAttempts != 1 {
+			t.Fatalf("first umount attempts = %d, want 1", firstAttempts)
+		}
+
+		// 2 minutes later (inside 10m cooldown) -> must NOT retry!
+		e.Now = e.Now.Add(2 * time.Minute)
+		chk.Run(context.Background(), ce)
+		afterRetryAttempts := 0
+		for _, cmd := range e.SDCmds {
+			if strings.Contains(strings.Join(cmd, " "), "umount") {
+				afterRetryAttempts++
+			}
+		}
+		if afterRetryAttempts != 1 {
+			t.Fatalf("failed umount retried inside cooldown (retry storm): attempts=%d", afterRetryAttempts)
+		}
+	})
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -750,7 +751,7 @@ func TestRepackHeadroomFailurePaths(t *testing.T) {
 // target without collateral matches.
 func failOn(next kdeps.Runner, substr string) kdeps.Runner {
 	return func(ctx context.Context, env, argv []string, stdin string) (string, error) {
-		if strings.Contains(strings.Join(argv, " "), substr) {
+		if strings.Contains(strings.Join(argv, " "), substr) || strings.Contains(stdin, substr) {
 			return "", fmt.Errorf("forced failure: %s", substr)
 		}
 		return next(ctx, env, argv, stdin)
@@ -1240,5 +1241,179 @@ func TestMaintCreateExtensionPropagatesPGSSLMODE(t *testing.T) {
 	}
 	if !sawExtArg || !sawExtEnv {
 		t.Fatalf("CREATE EXTENSION missing PGSSLMODE=require: sawExtArg=%v sawExtEnv=%v cmds=%v", sawExtArg, sawExtEnv, fr.Cmds())
+	}
+}
+
+// P1 #19: CREATE EXTENSION pg_repack forwards -e PGOPTIONS (statement_timeout).
+func TestMaintCreateExtensionForwardsPGOPTIONS(t *testing.T) {
+	k, fr, _ := fixture(t, maintBloatRules)
+	res := &Result{heapBytes: 300000000, deadPct: 50, statsOK: true, okRepack: true}
+	k.runRepackIfBloated(context.Background(), "pg", "postgres", "secret", res, func(string) {})
+	if res.repackState != "done" {
+		t.Fatalf("repackState=%q notes=%v", res.repackState, res.notes)
+	}
+	var sawOptArg, sawOptEnv bool
+	for i, argv := range fr.Cmds() {
+		joined := strings.Join(argv, " ")
+		if strings.Contains(joined, "CREATE EXTENSION IF NOT EXISTS pg_repack") {
+			sawOptArg = strings.Contains(joined, "-e PGOPTIONS")
+			for _, kv := range fr.Envs()[i] {
+				if strings.HasPrefix(kv, "PGOPTIONS=") && strings.Contains(kv, "statement_timeout=") {
+					sawOptEnv = true
+				}
+			}
+		}
+	}
+	if !sawOptArg || !sawOptEnv {
+		t.Fatalf("CREATE EXTENSION missing -e PGOPTIONS statement_timeout: sawOptArg=%v sawOptEnv=%v cmds=%v", sawOptArg, sawOptEnv, fr.Cmds())
+	}
+}
+
+// P1 #19: dropRepackLeftovers routes over direct PG (PsqlDirectQuery), never
+// hitting PgBouncer WireAddr.
+func TestMaintDropRepackLeftoversBypassesPgBouncerWireAddr(t *testing.T) {
+	var lc net.ListenConfig
+	lis, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var wireConns int
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, aerr := lis.Accept()
+			if aerr != nil {
+				return
+			}
+			mu.Lock()
+			wireConns++
+			mu.Unlock()
+			_ = c.Close()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = lis.Close()
+		wg.Wait()
+	})
+
+	cfg, fr, _ := kdepstest.Config(t, []testutil.ExecRule{
+		{Substr: "DROP EXTENSION IF EXISTS pg_repack CASCADE", Out: ""},
+	})
+	cfg.UseWire = true
+	cfg.WireAddr = lis.Addr().String()
+	d := kdepstest.Deps(t, cfg)
+	t.Cleanup(d.Close)
+	m := New(d)
+
+	var notes []string
+	m.dropRepackLeftovers(context.Background(), "pg", "postgres", "secret", func(s string) {
+		notes = append(notes, s)
+	})
+	mu.Lock()
+	gotWire := wireConns
+	mu.Unlock()
+	if gotWire != 0 {
+		t.Fatalf("dropRepackLeftovers hit PgBouncer WireAddr %d times, want 0", gotWire)
+	}
+	if !strings.Contains(fr.Joined(), "DROP EXTENSION IF EXISTS pg_repack CASCADE") {
+		t.Fatalf("dropRepackLeftovers did not run via direct CLI:\n%s", fr.Joined())
+	}
+	if !containsNote(notes, "repack leftovers cleared") {
+		t.Fatalf("notes=%v", notes)
+	}
+}
+
+// P1 #19: fallback VACUUM on low headroom runs under advisory lock 20260921,
+// skips on LockBusyMarker, and reaps orphaned maint backends on timeout.
+func TestMaintFallbackVacuumAdvisoryLockedAndReapsOrphan(t *testing.T) {
+	t.Run("advisory_locked_and_lock_busy_skip", func(t *testing.T) {
+		k, fr, _ := fixture(t, []testutil.ExecRule{
+			{Substr: "inspect", Out: "true"},
+			{Substr: "pg_ls_waldir", Out: "50000000\n"},
+			{Substr: "df", Out: "Avail\n800000000\n"},
+			{Substr: "VACUUM (ANALYZE)", Out: kdeps.LockBusyMarker + "\n"},
+		})
+		res := &Result{heapBytes: 300000000, deadPct: 50, statsOK: true, okRepack: true}
+		var notes []string
+		k.runRepackIfBloated(context.Background(), "pg", "postgres", "secret", res, func(s string) {
+			notes = append(notes, s)
+		})
+		if res.repackState != "skipped-headroom" {
+			t.Fatalf("repackState=%q want skipped-headroom", res.repackState)
+		}
+		if !strings.Contains(fr.Joined(), "pg_try_advisory_lock(20260921)") ||
+			!strings.Contains(fr.Joined(), `VACUUM (ANALYZE) "kine"`) {
+			t.Fatalf("fallback VACUUM missing advisory lock 20260921:\n%s", fr.Joined())
+		}
+		if !containsNote(notes, "fallback-vacuum-skipped: compact-guard advisory lock busy") {
+			t.Fatalf("notes=%v want lock-busy skip note", notes)
+		}
+	})
+
+	t.Run("timeout_reaps_orphaned_maint", func(t *testing.T) {
+		now := time.Unix(kdepstest.TestNow, 0)
+		k, _, _ := fixture(t, []testutil.ExecRule{
+			{Substr: "pg_ls_waldir", Out: "50000000\n"},
+			{Substr: "df", Out: "Avail\n800000000\n"},
+			{Substr: "pg_terminate_backend", Out: "t\n"},
+		})
+		k.d.Cfg.LongCmdTimeout = 10 * time.Second
+		k.d.Cfg.CmdTimeout = 5 * time.Second
+		k.d.Cfg.Clock.Set(func() time.Time { return now })
+
+		var reaped bool
+		origRun := k.d.Cfg.Run
+		k.d.Cfg.Run = func(ctx context.Context, env, argv []string, stdin string) (string, error) {
+			if strings.Contains(stdin, "VACUUM (ANALYZE)") {
+				now = now.Add(11 * time.Second)
+				return "", context.DeadlineExceeded
+			}
+			if strings.Contains(stdin, "pg_terminate_backend") {
+				reaped = true
+			}
+			return origRun(ctx, env, argv, stdin)
+		}
+		res := &Result{heapBytes: 300000000, deadPct: 50, statsOK: true, okRepack: true}
+		var notes []string
+		k.runRepackIfBloated(context.Background(), "pg", "postgres", "secret", res, func(s string) {
+			notes = append(notes, s)
+		})
+		if !reaped {
+			t.Fatalf("fallback VACUUM timeout did not reap orphaned maint sessions: notes=%v", notes)
+		}
+		if !containsNote(notes, "fallback-vacuum-fail") {
+			t.Fatalf("notes=%v want fallback-vacuum-fail", notes)
+		}
+	})
+}
+
+// P2: !heavy path urgentReindex must serialize under MaintMu.
+func TestMaintNotHeavyUrgentReindexSerializedUnderMaintMu(t *testing.T) {
+	k, fr, dir := fixture(t, []testutil.ExecRule{
+		{Substr: "inspect", Out: "true"},
+		// Bloated index (>3x heap and >1GiB) triggers urgentReindex on !heavy cycle.
+		{Substr: "pg_indexes_size", Out: "100000000|2147483648|10|90\n"},
+		{Substr: "REINDEX TABLE CONCURRENTLY", Out: "REINDEX\n"},
+	})
+	writeEpoch(t, dir, time.Hour) // fresh epoch -> !heavy path
+
+	k.d.MaintMu.Lock()
+	done := make(chan *Result, 1)
+	go func() {
+		done <- k.Cycle(context.Background())
+	}()
+	time.Sleep(25 * time.Millisecond)
+	if fr.Ran("REINDEX TABLE CONCURRENTLY") {
+		k.d.MaintMu.Unlock()
+		t.Fatalf("!heavy urgentReindex ran while MaintMu was held:\n%s", fr.Joined())
+	}
+	k.d.MaintMu.Unlock()
+
+	res := <-done
+	if res.urgentState != "done" || !res.okUrgent {
+		t.Fatalf("res=%+v notes=%v", res, res.notes)
 	}
 }

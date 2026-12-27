@@ -388,6 +388,14 @@ func (c *NetfilterGuardCheck) lockHeld() (held, ok bool) {
 		return false, false
 	}
 	target := fmt.Sprintf("%02x:%02x:%d", unix.Major(st.Dev), unix.Minor(st.Dev), st.Ino)
+	var btrfsInoSuffix string
+	var stfs unix.Statfs_t
+	if unix.Statfs(c.lockPath(), &stfs) == nil && stfs.Type == unix.BTRFS_SUPER_MAGIC {
+		// On Btrfs, stat(2) returns the subvolume's anonymous st_dev while
+		// /proc/locks formats inode->i_sb->s_dev (a different 00:<minor>
+		// for the filesystem superblock). Match 00:<minor>:<ino>.
+		btrfsInoSuffix = ":" + strconv.FormatUint(st.Ino, 10)
+	}
 	var data []byte
 	var err error
 	if c.d.Cfg.ProcRoot != "" {
@@ -408,8 +416,10 @@ func (c *NetfilterGuardCheck) lockHeld() (held, ok bool) {
 	for line := range strings.SplitSeq(string(data), "\n") {
 		fields := strings.Fields(line)
 		// Expected fields: N: FLOCK ADVISORY WRITE PID MAJ:MIN:INO START END
-		if len(fields) >= 6 && fields[5] == target {
-			return true, true
+		if len(fields) >= 6 {
+			if fields[5] == target || (btrfsInoSuffix != "" && strings.HasPrefix(fields[5], "00:") && strings.HasSuffix(fields[5], btrfsInoSuffix)) {
+				return true, true
+			}
 		}
 	}
 	return false, true

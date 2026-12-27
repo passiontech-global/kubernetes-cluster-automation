@@ -5,6 +5,7 @@ package failedjobsjanitor
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -51,7 +52,9 @@ func (j *failedJobsJanitor) unstickPVCProtectionWithCensus(ctx context.Context,
 		pr = pvcUseProbe{}
 		pr.claims, pr.err = j.claimedPVCNames(ctx, pvc.Namespace)
 		if pr.err != nil {
-			metrics.IncError(j.queue)
+			if ctx.Err() == nil && !errors.Is(pr.err, context.Canceled) {
+				metrics.IncError(j.queue)
+			}
 		}
 		cache[pvc.Namespace] = pr
 	}
@@ -72,7 +75,7 @@ func (j *failedJobsJanitor) unstickPVCProtectionWithCensus(ctx context.Context,
 	if census.batchUnstickFresh {
 		prLive, liveErr, liveCached := census.probeNamespacePodClaimsLive(ctx, j, pvc.Namespace)
 		if liveErr != nil {
-			if !liveCached {
+			if !liveCached && ctx.Err() == nil && !errors.Is(liveErr, context.Canceled) {
 				metrics.IncError(j.queue)
 			}
 			log.Error(liveErr, "fresh pod re-query failed — keeping pvc-protection finalizer (fail closed)",
@@ -83,7 +86,9 @@ func (j *failedJobsJanitor) unstickPVCProtectionWithCensus(ctx context.Context,
 	} else {
 		freshClaims, err = j.claimedPVCNamesLive(ctx, pvc.Namespace)
 		if err != nil {
-			metrics.IncError(j.queue)
+			if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+				metrics.IncError(j.queue)
+			}
 			log.Error(err, "fresh pod re-query failed — keeping pvc-protection finalizer (fail closed)",
 				"pvc", pvc.Namespace+"/"+pvc.Name)
 			return false
@@ -102,9 +107,6 @@ func (j *failedJobsJanitor) unstickPVCProtectionWithCensus(ctx context.Context,
 		return false
 	}
 	now := j.now.Now()
-	log.Info("PATCH-FINALIZER: stuck PVC unreferenced by every live pod — removing pvc-protection",
-		"pvc", pvc.Namespace+"/"+pvc.Name,
-		"terminatingFor", now.Sub(pvc.DeletionTimestamp.Time).Truncate(time.Minute))
 	payload, err := kube.MergePatchFinalizers(pvc.ResourceVersion, nil)
 	if err != nil {
 		metrics.IncError(j.queue)
@@ -134,13 +136,25 @@ func (j *failedJobsJanitor) unstickPVCProtectionWithCensus(ctx context.Context,
 			log.Info("SKIP: pvc-protection target changed since the list — retry next sweep",
 				"pvc", pvc.Namespace+"/"+pvc.Name)
 			return false
+		case apierrors.IsForbidden(err):
+			log.V(1).Info("SKIP: pvc-protection patch forbidden (403) — least-privilege RBAC",
+				"pvc", pvc.Namespace+"/"+pvc.Name)
+			return false
 		}
-		metrics.IncError(j.queue)
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			metrics.IncError(j.queue)
+		}
 		log.Error(err, "pvc-protection finalizer strip failed",
 			"pvc", pvc.Namespace+"/"+pvc.Name)
 		return false
 	}
-	return executed
+	if !executed {
+		return false
+	}
+	log.Info("PATCH-FINALIZER: stuck PVC unreferenced by every live pod — removing pvc-protection",
+		"pvc", pvc.Namespace+"/"+pvc.Name,
+		"terminatingFor", now.Sub(pvc.DeletionTimestamp.Time).Truncate(time.Minute))
+	return true
 }
 
 // pvcMountThreatenable reports whether the claim's volume may still
@@ -173,8 +187,15 @@ func (j *failedJobsJanitor) pvcMountThreatenableWithCensus(ctx context.Context,
 	if apierrors.IsNotFound(err) {
 		return false // claim already gone — nothing left to protect
 	}
+	if apierrors.IsForbidden(err) {
+		log.V(1).Info("SKIP: full pvc read forbidden (403) — keeping pvc-protection finalizer (fail closed)",
+			"pvc", pvc.Namespace+"/"+pvc.Name)
+		return true
+	}
 	if err != nil {
-		metrics.IncError(j.queue)
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			metrics.IncError(j.queue)
+		}
 		log.Error(err, "full pvc read failed — keeping pvc-protection finalizer (fail closed)",
 			"pvc", pvc.Namespace+"/"+pvc.Name)
 		return true
@@ -186,7 +207,7 @@ func (j *failedJobsJanitor) pvcMountThreatenableWithCensus(ctx context.Context,
 	if pvName != "" {
 		attached, err, cached := j.vaAttachedToPVWithCensus(ctx, census, pvName)
 		if err != nil {
-			if !cached {
+			if !cached && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 				metrics.IncError(j.queue)
 			}
 			log.Error(err, "volumeattachment list failed — keeping pvc-protection finalizer (fail closed)",
@@ -204,7 +225,7 @@ func (j *failedJobsJanitor) pvcMountThreatenableWithCensus(ctx context.Context,
 	// kubelet released the mount when the node itself is gone.
 	dead, err, cached := j.failedPodOnDeadNodeWithCensus(ctx, census, pvc.Namespace, pvc.Name)
 	if err != nil {
-		if !cached {
+		if !cached && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 			metrics.IncError(j.queue)
 		}
 		log.Error(err, "dead-node pod scan failed — keeping pvc-protection finalizer (fail closed)",

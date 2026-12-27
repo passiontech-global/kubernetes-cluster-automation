@@ -82,7 +82,18 @@ func (w *pdbDeadlockWatchdog) relieveCordonedBlockWithPods(ctx context.Context,
 		return
 	}
 	key := pdb.Namespace + "/" + pdb.Name + "/" + pod.Name
-	proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Verdict: w.maintenance, CS: w.cs, Dyn: w.dyn, Heals: &w.heals, Key: key, Cooldown: pdbReliefCooldown, Now: now})
+	proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{
+		Scope:    heal.ScopeClusterWideOnly,
+		Pod:      pod,
+		Action:   "delete-pdb-wedged-pod",
+		Verdict:  w.maintenance,
+		CS:       w.cs,
+		Dyn:      w.dyn,
+		Heals:    &w.heals,
+		Key:      key,
+		Cooldown: pdbReliefCooldown,
+		Now:      now,
+	})
 	switch {
 	case unverifiable:
 		metrics.IncError(w.queue)
@@ -91,18 +102,18 @@ func (w *pdbDeadlockWatchdog) relieveCordonedBlockWithPods(ctx context.Context,
 		return
 	}
 
-	// Live-GET confirmation (H31): verify the pod and its cordoned node
-	// against live apiserver state before deleting from an RV="0" census.
+	// Live-GET confirmation (H31): verify the pod, its cordoned node, and
+	// the blocking PDB against live apiserver state before raw DeletePod.
 	livePod, err := w.cs.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "pdb-relief", now)
 		if w.census != nil {
 			w.census.MarkPodDeleted(pod.UID)
 		}
 		return
 	}
 	if err != nil {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "pdb-relief", now)
 		metrics.IncError(w.queue)
 		log.Error(err, "PDB relief live pod confirm failed",
 			"pdb", pdb.Namespace+"/"+pdb.Name,
@@ -112,20 +123,20 @@ func (w *pdbDeadlockWatchdog) relieveCordonedBlockWithPods(ctx context.Context,
 	if livePod.UID != pod.UID || livePod.DeletionTimestamp != nil ||
 		metav1.GetControllerOf(livePod) == nil || podHasDBQuorumLabel(livePod) ||
 		livePod.Spec.NodeName == "" || !podInReliefErrorState(livePod) {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "pdb-relief", now)
 		return
 	}
 	if unreadyFor, ok := kube.PodUnreadyFor(livePod, now); !ok || unreadyFor < pdbReliefDeleteMinAge {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "pdb-relief", now)
 		return
 	}
 	liveNode, err := w.cs.CoreV1().Nodes().Get(ctx, livePod.Spec.NodeName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "pdb-relief", now)
 		return
 	}
 	if err != nil {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "pdb-relief", now)
 		metrics.IncError(w.queue)
 		log.Error(err, "PDB relief live node confirm failed",
 			"pdb", pdb.Namespace+"/"+pdb.Name,
@@ -133,10 +144,41 @@ func (w *pdbDeadlockWatchdog) relieveCordonedBlockWithPods(ctx context.Context,
 		return
 	}
 	if !liveNode.Spec.Unschedulable {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "pdb-relief", now)
 		log.Info("PDB relief: node no longer cordoned live — skipping pod delete",
 			"pdb", pdb.Namespace+"/"+pdb.Name,
 			"node", liveNode.Name)
+		return
+	}
+	livePDB, err := w.cs.PolicyV1().PodDisruptionBudgets(pdb.Namespace).Get(ctx, pdb.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "pdb-relief", now)
+		return
+	}
+	if err != nil {
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "pdb-relief", now)
+		metrics.IncError(w.queue)
+		log.Error(err, "PDB relief live PDB confirm failed",
+			"pdb", pdb.Namespace+"/"+pdb.Name)
+		return
+	}
+	if livePDB.DeletionTimestamp != nil ||
+		livePDB.Status.ExpectedPods <= 0 ||
+		livePDB.Status.DisruptionsAllowed != 0 ||
+		livePDB.Spec.Selector == nil {
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "pdb-relief", now)
+		log.Info("PDB relief: PDB no longer blocking live — skipping pod delete",
+			"pdb", pdb.Namespace+"/"+pdb.Name,
+			"disruptionsAllowed", livePDB.Status.DisruptionsAllowed,
+			"expectedPods", livePDB.Status.ExpectedPods)
+		return
+	}
+	liveSel, selErr := metav1.LabelSelectorAsSelector(livePDB.Spec.Selector)
+	if selErr != nil || !liveSel.Matches(labels.Set(livePod.Labels)) {
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "pdb-relief", now)
+		log.Info("PDB relief: live PDB selector no longer matches pod — skipping pod delete",
+			"pdb", pdb.Namespace+"/"+pdb.Name,
+			"pod", livePod.Namespace+"/"+livePod.Name)
 		return
 	}
 
@@ -149,7 +191,7 @@ func (w *pdbDeadlockWatchdog) relieveCordonedBlockWithPods(ctx context.Context,
 		return
 	}
 	if !deleted {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "pdb-relief", now)
 		return
 	}
 	if w.census != nil {
@@ -277,12 +319,13 @@ func (w *pdbDeadlockWatchdog) patchUnhealthyEvictionPolicy(ctx context.Context,
 
 	patch := []byte(`{"spec":{"unhealthyPodEvictionPolicy":"AlwaysAllow"}}`)
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-		CS:       w.cs,
-		Obj:      pdb,
-		Action:   "patch-pdb-unhealthy-eviction-policy",
-		Now:      now,
-		FluxKind: "pdb",
-		FluxKey:  "pdb/" + key,
+		CS:             w.cs,
+		Obj:            pdb,
+		Action:         "patch-pdb-unhealthy-eviction-policy",
+		Now:            now,
+		DisruptionKind: heal.DisruptionKindWorkload,
+		FluxKind:       "pdb",
+		FluxKey:        "pdb/" + key,
 	}, func(ctx context.Context) error {
 		_, perr := w.cs.PolicyV1().PodDisruptionBudgets(pdb.Namespace).Patch(
 			ctx, pdb.Name, types.MergePatchType, patch, metav1.PatchOptions{})

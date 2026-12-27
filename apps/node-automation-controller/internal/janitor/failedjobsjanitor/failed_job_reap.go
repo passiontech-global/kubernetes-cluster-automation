@@ -9,6 +9,7 @@ package failedjobsjanitor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -136,6 +137,15 @@ func (j *failedJobsJanitor) sweepFailedJobs(ctx context.Context) error {
 		// The cap bounds delete attempts (failed deletes churn the
 		// apiserver the same way) — leftover targets drain next run.
 		Cap: failedJobCap,
+		Less: func(a, b failedJobTarget) bool {
+			if a.ageHours != b.ageHours {
+				return a.ageHours > b.ageHours
+			}
+			if a.ns != b.ns {
+				return a.ns < b.ns
+			}
+			return a.name < b.name
+		},
 		LogTarget: func(log logr.Logger, t failedJobTarget) {
 			log.Info("DELETE: Failed past retention",
 				"job", t.ns+"/"+t.name, "failedForHours", t.ageHours)
@@ -199,7 +209,9 @@ func (j *failedJobsJanitor) sweepSucceededJobs(ctx context.Context, log logr.Log
 			metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
 			kube.CronJobs(j.cs, metav1.NamespaceAll))
 		if err != nil {
-			metrics.IncError(j.queue)
+			if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+				metrics.IncError(j.queue)
+			}
 			log.Error(err, "list cronjobs failed — skipping CronJob-owned Complete Job GC (fail closed)")
 		} else {
 			live := make(map[string]bool, len(cronJobs))
@@ -218,6 +230,15 @@ func (j *failedJobsJanitor) sweepSucceededJobs(ctx context.Context, log logr.Log
 	}
 	deleted, failed, capped := reap.Sweep(ctx, log, targets, reap.Options[failedJobTarget]{
 		Cap: succeededJobCap,
+		Less: func(a, b failedJobTarget) bool {
+			if a.ageHours != b.ageHours {
+				return a.ageHours > b.ageHours
+			}
+			if a.ns != b.ns {
+				return a.ns < b.ns
+			}
+			return a.name < b.name
+		},
 		LogTarget: func(log logr.Logger, t failedJobTarget) {
 			log.Info("DELETE: Complete Job without TTL past 7d retention",
 				"job", t.ns+"/"+t.name, "completeForHours", t.ageHours)

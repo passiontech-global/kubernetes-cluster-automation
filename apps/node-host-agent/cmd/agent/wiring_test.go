@@ -303,12 +303,16 @@ func TestKineDBGating(t *testing.T) {
 			}
 		}
 	})
-	t.Run("true forces on", func(t *testing.T) {
+	t.Run("true forces on in standalone mode and stays off in pod mode", func(t *testing.T) {
 		t.Setenv(envnames.EnvEnableKinedb, "true")
-		cfg, _ := testBuildAgentConfig("n", "p", false)
-		got := subsystemNames(cfg)
+		podCfg, _ := testBuildAgentConfig("n", "p", false)
+		if got := subsystemNames(podCfg); len(got) != 0 {
+			t.Fatalf("pod mode subsystems=%v want [] (StandaloneOnly)", got)
+		}
+		standaloneCfg, _ := testBuildAgentConfig("n", "p", true)
+		got := subsystemNames(standaloneCfg)
 		if len(got) != 1 || got[0] != "kinedb" {
-			t.Fatalf("subsystems=%v want [kinedb]", got)
+			t.Fatalf("standalone subsystems=%v want [kinedb]", got)
 		}
 	})
 }

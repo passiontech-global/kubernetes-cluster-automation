@@ -1,12 +1,12 @@
-// cilium_bpf_neigh.go — W17-P1-5 L1 stale eBPF neighbor MAC blackhole guard:
-// parses `cilium-dbg bpf neigh list` nexthop MAC entries and diffs them against
-// authoritative kernel `netlink.NeighList` entries (NUD_REACHABLE only, strictly
-// excluding `lo`, invalid/zero MACs, and reserved/non-normal entries).
+// cilium_bpf_neigh.go — W17-P1-5 L1 host neighbor table guard for Cilium
+// nodes: upstream Cilium has no `cilium-dbg bpf neigh` subcommand, so this
+// check inspects the authoritative host kernel neighbor table directly via
+// `netlink.NeighList` (zero container execs, strictly excluding `lo`,
+// `NTF_SELF`, loopback, unspecified, and link-local entries) to surface
+// persistent `NUD_FAILED` nexthop entries in observe-only mode.
 //
-// Tracks MAC mismatches across cycles:
-//   - >=2 consecutive cycles: observe + emit Warning Event + detect metric.
-//   - >=3 consecutive cycles: issue targeted `cilium-dbg bpf neigh delete <ip>`
-//     gated by Gated(), CycleHoldLocalAction(), per-IP cooldown, and dry-run.
+// Preserves CheckCiliumBPFNeigh name, dispatch ordering, metric surface,
+// and exported helpers without 2m broken-CLI fork spam.
 package cilium
 
 import (
@@ -16,7 +16,6 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -27,25 +26,22 @@ import (
 
 const (
 	bpfNeighObserveStreak  = 2
-	bpfNeighDeleteStreak   = 3
-	bpfNeighDeleteCooldown = 30 * time.Minute
 	bpfNeighEventCooldown  = 30 * time.Minute
 	bpfNeighSuspectCadence = 15 * time.Minute
 	bpfNeighEventReason    = "CiliumBPFNeighStaleMAC"
-	bpfNeighMaxDeleteCycle = 5
 )
 
-// BPFNeighEntry represents one parsed row from `cilium-dbg bpf neigh list`.
+// BPFNeighEntry represents one parsed neighbor table entry.
 type BPFNeighEntry struct {
 	IP  netip.Addr
 	MAC string
 }
 
-// CiliumBPFNeighCheck detects and remediates stale MAC addresses in Cilium's
-// eBPF neighbor map compared against kernel NUD_REACHABLE neighbors.
+// CiliumBPFNeighCheck observes persistent kernel NUD_FAILED neighbor entries
+// on Cilium worker nodes via netlink (observe-only; does not invoke the
+// nonexistent `cilium-dbg bpf neigh` CLI).
 type CiliumBPFNeighCheck struct {
 	d       *wdeps.Deps
-	seq     atomic.Uint64
 	streaks map[netip.Addr]int
 }
 
@@ -61,6 +57,8 @@ func (c *CiliumBPFNeighCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckCiliumBPFNeigh, "abort")
 		return
 	}
+	c.d.State.PruneExpiredBudgets("last-cilium-bpf-neigh-event-", bpfNeighEventCooldown)
+	c.d.State.PruneExpiredBudgets("last-suspect-cilium-bpf-neigh-", bpfNeighSuspectCadence)
 
 	tasks, reachable := ciliumAgentTasks(c.d, e)
 	if !reachable {
@@ -72,44 +70,8 @@ func (c *CiliumBPFNeighCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckCiliumBPFNeigh, "ok")
 		return
 	}
-
-	containerID := resolveCiliumContainerID(e, c.d.Cfg.NodeName, tasks)
-	if containerID == "" {
-		c.d.State.SuspectLog(wdeps.CheckCiliumBPFNeigh+"-nocontainer",
-			"suspect: cilium-bpf-neigh failed closed — running cilium-agent containerID not found",
-			bpfNeighSuspectCadence)
+	if c.d.Cfg.Seams.Host.HostNeighListFn == nil {
 		c.d.CycleResult(wdeps.CheckCiliumBPFNeigh, "abort")
-		return
-	}
-	if c.d.Cfg.Seams.Ctr.ExecOut == nil || c.d.Cfg.Seams.Host.HostNeighListFn == nil {
-		c.d.CycleResult(wdeps.CheckCiliumBPFNeigh, "abort")
-		return
-	}
-
-	now := c.d.Cfg.Seams.Host.Clock.Now()
-	execID := fmt.Sprintf("nha-bpf-neigh-%d-%d", now.UnixNano(), c.seq.Add(1))
-	out, err := c.d.Cfg.Seams.Ctr.ExecOut(ctx,
-		"k0s", "ctr", "-n", "k8s.io", "tasks", "exec", "--exec-id", execID, containerID,
-		"cilium-dbg", "bpf", "neigh", "list")
-	if err != nil {
-		c.d.State.SuspectLog(wdeps.CheckCiliumBPFNeigh+"-exec-err",
-			fmt.Sprintf("suspect: cilium-bpf-neigh exec failed: %v", err),
-			bpfNeighSuspectCadence)
-		c.d.CycleResult(wdeps.CheckCiliumBPFNeigh, "abort")
-		return
-	}
-
-	bpfEntries, parsedOK := ParseCiliumBPFNeighList(out)
-	if !parsedOK {
-		c.d.State.SuspectLog(wdeps.CheckCiliumBPFNeigh+"-parse-err",
-			"suspect: cilium-bpf-neigh unparseable `cilium-dbg bpf neigh list` output — failing closed",
-			bpfNeighSuspectCadence)
-		c.d.CycleResult(wdeps.CheckCiliumBPFNeigh, "abort")
-		return
-	}
-	if len(bpfEntries) == 0 {
-		clear(c.streaks)
-		c.d.CycleResult(wdeps.CheckCiliumBPFNeigh, "ok")
 		return
 	}
 
@@ -122,52 +84,48 @@ func (c *CiliumBPFNeighCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 
-	kernelMACs := KernelReachableMACs(kernelNeighs, ifaceByIdx)
-	mismatches := DiffBPFNeighAgainstKernel(bpfEntries, kernelMACs)
-
+	failed := KernelFailedNeighbors(kernelNeighs, ifaceByIdx)
 	if c.streaks == nil {
 		c.streaks = make(map[netip.Addr]int)
 	}
-	mismatchNow := make(map[netip.Addr]BPFNeighMismatch, len(mismatches))
-	var observeList, deleteList []BPFNeighMismatch
-	for _, m := range mismatches {
-		mismatchNow[m.IP] = m
-		c.streaks[m.IP]++
-		if c.streaks[m.IP] >= bpfNeighObserveStreak {
-			observeList = append(observeList, m)
-		}
-		if c.streaks[m.IP] >= bpfNeighDeleteStreak {
-			deleteList = append(deleteList, m)
+	failedNow := make(map[netip.Addr]string, len(failed))
+	var observeList []netip.Addr
+	for _, fn := range failed {
+		failedNow[fn.IP] = fn.Iface
+		c.streaks[fn.IP]++
+		if c.streaks[fn.IP] >= bpfNeighObserveStreak {
+			observeList = append(observeList, fn.IP)
 		}
 	}
 	for ip := range c.streaks {
-		if _, ok := mismatchNow[ip]; !ok {
+		if _, ok := failedNow[ip]; !ok {
 			delete(c.streaks, ip)
 		}
 	}
 
-	if len(mismatchNow) == 0 {
+	if len(failedNow) == 0 {
 		c.d.CycleResult(wdeps.CheckCiliumBPFNeigh, "ok")
 		return
 	}
 	if len(observeList) == 0 {
 		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: cilium-bpf-neigh MAC mismatch on %d nexthop(s) (1/%d)",
-			len(mismatchNow), bpfNeighObserveStreak))
+			"suspect: cilium-bpf-neigh NUD_FAILED on %d neighbor(s) (1/%d)",
+			len(failedNow), bpfNeighObserveStreak))
 		c.d.CycleResult(wdeps.CheckCiliumBPFNeigh, "ok")
 		return
 	}
 
-	for _, m := range observeList {
-		msg := fmt.Sprintf("Cilium BPF neighbor stale MAC for %s: bpf=%s kernel=%s (streak=%d)",
-			m.IP, m.BPFMAC, m.KernelMAC, c.streaks[m.IP])
-		c.d.State.SuspectLog(wdeps.CheckCiliumBPFNeigh+"-"+m.IP.String(), "suspect: "+msg, bpfNeighSuspectCadence)
+	now := c.d.Cfg.Seams.Host.Clock.Now()
+	for _, ip := range observeList {
+		msg := fmt.Sprintf("Kernel neighbor NUD_FAILED for %s on %s (streak=%d)",
+			ip, failedNow[ip], c.streaks[ip])
+		c.d.State.SuspectLog(wdeps.CheckCiliumBPFNeigh+"-"+ip.String(), "suspect: "+msg, bpfNeighSuspectCadence)
 		c.d.Actions.WithLabelValues(wdeps.CheckCiliumBPFNeigh, "detect").Inc()
 		if c.d.Cfg.Client != nil {
-			budgetKey := "last-cilium-bpf-neigh-event-" + sanitizeBudgetToken(m.IP.String())
+			budgetKey := "last-cilium-bpf-neigh-event-" + sanitizeBudgetToken(ip.String())
 			if c.d.State.RateTrySpend(budgetKey, bpfNeighEventCooldown) {
 				_ = c.d.EmitCheckEvent(ctx, wdeps.CheckEvent{
-					Name:      fmt.Sprintf("%s.cilium-bpf-neigh.%s.%x", c.d.Cfg.NodeName, sanitizeBudgetToken(m.IP.String()), now.UnixNano()),
+					Name:      fmt.Sprintf("%s.cilium-bpf-neigh.%s.%x", c.d.Cfg.NodeName, sanitizeEventToken(ip.String()), now.UnixNano()),
 					Namespace: c.d.Cfg.Host.EventNamespace,
 					Reason:    bpfNeighEventReason,
 					Note:      msg,
@@ -183,65 +141,60 @@ func (c *CiliumBPFNeighCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		}
 	}
 
-	if len(deleteList) == 0 {
-		c.d.CycleResult(wdeps.CheckCiliumBPFNeigh, "ok")
-		return
-	}
-
-	if c.d.CycleHoldLocalAction(ctx, e) {
-		c.d.State.SuspectLog(wdeps.CheckCiliumBPFNeigh+"-hold",
-			"suspect: cilium-bpf-neigh delete held — cluster maintenance in progress",
-			bpfNeighSuspectCadence)
-		c.d.CycleResult(wdeps.CheckCiliumBPFNeigh, "ok")
-		return
-	}
-
-	if c.d.Cfg.Cilium.BPFNeighDryRun {
-		for _, m := range deleteList {
-			c.d.State.AppendLog(fmt.Sprintf(
-				"DRY-RUN: would delete stale Cilium BPF neighbor %s (bpf=%s != kernel=%s, streak=%d)",
-				m.IP, m.BPFMAC, m.KernelMAC, c.streaks[m.IP]))
-			c.d.Actions.WithLabelValues(wdeps.CheckCiliumBPFNeigh, "dryrun_delete").Inc()
-		}
-		c.d.CycleResult(wdeps.CheckCiliumBPFNeigh, "ok")
-		return
-	}
-
-	deleted := 0
-	for _, m := range deleteList {
-		if deleted >= bpfNeighMaxDeleteCycle {
-			break
-		}
-		if ctx.Err() != nil {
-			c.d.CycleResult(wdeps.CheckCiliumBPFNeigh, "abort")
-			return
-		}
-		budgetKey := "last-cilium-bpf-neigh-" + sanitizeBudgetToken(m.IP.String())
-		if !c.d.State.RateOK(budgetKey, bpfNeighDeleteCooldown) {
-			c.d.State.SuspectLog(wdeps.CheckCiliumBPFNeigh+"-cooldown-"+m.IP.String(),
-				fmt.Sprintf("suspect: cilium-bpf-neigh delete %s skipped — cooldown active", m.IP),
-				bpfNeighSuspectCadence)
-			continue
-		}
-		delExecID := fmt.Sprintf("nha-bpf-neigh-del-%d-%d", now.UnixNano(), c.seq.Add(1))
-		err := c.d.Cfg.Seams.Ctr.TasksExec(ctx, delExecID, containerID,
-			"cilium-dbg", "bpf", "neigh", "delete", m.IP.String())
-		c.d.State.RateSpend(budgetKey)
-		if err != nil {
-			c.d.State.AppendLogWarn(fmt.Sprintf(
-				"suspect: cilium-bpf-neigh delete %s failed: %v", m.IP, err))
-			c.d.Actions.WithLabelValues(wdeps.CheckCiliumBPFNeigh, "delete_error").Inc()
-			continue
-		}
-		deleted++
-		delete(c.streaks, m.IP)
-		c.d.State.AppendLog(fmt.Sprintf(
-			"ACTION: cilium-bpf-neigh deleted stale BPF neighbor %s (bpf=%s != kernel=%s)",
-			m.IP, m.BPFMAC, m.KernelMAC))
-		c.d.Actions.WithLabelValues(wdeps.CheckCiliumBPFNeigh, "bpf_neigh_delete").Inc()
-	}
-
 	c.d.CycleResult(wdeps.CheckCiliumBPFNeigh, "ok")
+}
+
+// KernelFailedNeighbor describes one non-loopback neighbor stuck in NUD_FAILED.
+type KernelFailedNeighbor struct {
+	IP    netip.Addr
+	Iface string
+}
+
+// KernelFailedNeighbors extracts sorted non-loopback, non-link-local, non-self
+// neighbor entries in NUD_FAILED state (ignoring nil/unknown interface maps and
+// `lo`, and skipping any IP that also has an authoritative NUD_REACHABLE entry).
+func KernelFailedNeighbors(neighs []netlink.Neigh, ifaceByIdx map[int]string) []KernelFailedNeighbor {
+	if ifaceByIdx == nil {
+		return nil
+	}
+	reachable := KernelReachableMACs(neighs, ifaceByIdx)
+	seen := make(map[netip.Addr]bool)
+	var out []KernelFailedNeighbor
+	for i := range neighs {
+		n := &neighs[i]
+		if n.LinkIndex <= 0 {
+			continue
+		}
+		ifaceName, ok := ifaceByIdx[n.LinkIndex]
+		if !ok || ifaceName == "lo" {
+			continue
+		}
+		if n.Flags&netlink.NTF_SELF != 0 {
+			continue
+		}
+		if n.State&netlink.NUD_FAILED == 0 {
+			continue
+		}
+		addr, ok := netip.AddrFromSlice(n.IP)
+		if !ok || !addr.IsValid() {
+			continue
+		}
+		addr = addr.Unmap()
+		if addr.IsLoopback() || addr.IsUnspecified() ||
+			addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
+			continue
+		}
+		if _, isReachable := reachable[addr]; isReachable {
+			continue
+		}
+		if seen[addr] {
+			continue
+		}
+		seen[addr] = true
+		out = append(out, KernelFailedNeighbor{IP: addr, Iface: ifaceName})
+	}
+	slices.SortFunc(out, func(a, b KernelFailedNeighbor) int { return a.IP.Compare(b.IP) })
+	return out
 }
 
 // BPFNeighMismatch describes one nexthop IP whose Cilium eBPF neighbor MAC
@@ -389,4 +342,29 @@ func isZeroMAC(hw net.HardwareAddr) bool {
 
 func sanitizeBudgetToken(s string) string {
 	return strings.NewReplacer(":", "_", "/", "_", ".", "_").Replace(s)
+}
+
+// sanitizeEventToken converts an IP/token into an RFC-1123-safe label segment
+// (lowercase alphanumeric + single hyphens, no leading/trailing hyphens) so
+// Kubernetes apiservers never reject Event metadata.name with HTTP 422.
+func sanitizeEventToken(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	var b strings.Builder
+	b.Grow(len(s))
+	prevDash := false
+	for i := range len(s) {
+		ch := s[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+			b.WriteByte(ch)
+			prevDash = false
+		} else if !prevDash {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	res := strings.Trim(b.String(), "-")
+	if res == "" {
+		return "unknown"
+	}
+	return res
 }

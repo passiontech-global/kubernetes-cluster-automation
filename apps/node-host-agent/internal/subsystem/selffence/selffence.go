@@ -38,6 +38,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
@@ -89,6 +90,8 @@ type Config struct {
 	MaintenanceHoldFn func(ctx context.Context) bool
 	SyncFn            func()
 	FenceFn           func(ctx context.Context) error
+	RebootFn          func(cmd int) error
+	InNetNSFn         func(pid int, fn func() error) error
 	syncTimeout       time.Duration
 }
 
@@ -118,9 +121,25 @@ func (c *Config) applyDefaults() {
 		c.Clock = timex.NewCell(nil)
 	}
 	if c.HTTPClient == nil {
+		tr := httpx.PooledTransport(4, nil)
+		inNetNS := c.hostNetNSRunner()
+		if inNetNS != nil {
+			tr.DialContext = func(dctx context.Context, network, addr string) (net.Conn, error) {
+				// Disable Happy Eyeballs parallel racing so socket+connect stay
+				// strictly on the OS thread locked inside InNetNS(1, ...).
+				d := net.Dialer{Timeout: c.PeerTimeout, FallbackDelay: -1}
+				var conn net.Conn
+				err := inNetNS(1, func() error {
+					var derr error
+					conn, derr = d.DialContext(dctx, network, addr)
+					return derr
+				})
+				return conn, err
+			}
+		}
 		c.HTTPClient = &http.Client{
 			Timeout:   c.PeerTimeout,
-			Transport: httpx.PooledTransport(4, nil),
+			Transport: tr,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -129,6 +148,31 @@ func (c *Config) applyDefaults() {
 	if c.syncTimeout <= 0 {
 		c.syncTimeout = defaultSyncTimeout
 	}
+}
+
+// hostNetNSRunner returns the host-netns wrapper when selffence should bind
+// and dial in PID 1's network namespace (e.g., containerized DaemonSet pods
+// without hostNetwork: true). Returns nil when already sharing PID 1's netns
+// or when running standalone.
+func (c *Config) hostNetNSRunner() func(pid int, fn func() error) error {
+	if c.InNetNSFn != nil {
+		return c.InNetNSFn
+	}
+	if c.HostRoot == "" || c.HostRoot == "/" {
+		return nil
+	}
+	same, err := netlinkx.SameNetNS(1)
+	if err != nil {
+		if c.HostRoot == hostexec.DefaultHostRoot {
+			logger().Warn("selffence: cannot inspect host netns (/proc/1/ns/net) — ensure hostNetwork: true or hostPID+CAP_SYS_ADMIN",
+				"error", err)
+		}
+		return nil
+	}
+	if same {
+		return nil
+	}
+	return netlinkx.InNetNS
 }
 
 // ValidateMeshListenAddr ensures ListenAddr specifies an explicit host/IP and
@@ -340,13 +384,22 @@ func (sf *SelfFence) Run(ctx context.Context) {
 		srvDone <-chan error
 	)
 	if sf.cfg.ListenAddr != "" {
-		var err error
-		srv, err = httpx.New(sf.cfg.ListenAddr, sf.Handler(), httpx.Opts{
+		opts := httpx.Opts{
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       10 * time.Second,
 			WriteTimeout:      10 * time.Second,
 			IdleTimeout:       60 * time.Second,
-		})
+		}
+		var err error
+		if inNetNS := sf.cfg.hostNetNSRunner(); inNetNS != nil {
+			err = inNetNS(1, func() error {
+				var lerr error
+				srv, lerr = httpx.New(sf.cfg.ListenAddr, sf.Handler(), opts)
+				return lerr
+			})
+		} else {
+			srv, err = httpx.New(sf.cfg.ListenAddr, sf.Handler(), opts)
+		}
 		if err != nil {
 			logger().Error("selffence: failed to bind mesh HTTP listener",
 				"addr", sf.cfg.ListenAddr, "error", err)
@@ -806,12 +859,66 @@ func (sf *SelfFence) syncHost() {
 	}
 }
 
+const sysrqEnableBootBit = 0x80
+
+// enableSysRqReboot ensures kernel.sysrq permits immediate reboot ("b") by
+// setting the SYSRQ_ENABLE_BOOT bit (0x80) when kernel.sysrq is neither 1
+// (all functions) nor already carrying 0x80. On hardened kernels where
+// kernel.sysrq defaults to 0, writing "b" to /proc/sysrq-trigger returns nil
+// while silently doing nothing — enabling and verifying kernel.sysrq first
+// prevents silent split-brain no-ops.
+func enableSysRqReboot(sysrqCtlPath string) error {
+	raw, err := os.ReadFile(sysrqCtlPath)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", sysrqCtlPath, err)
+	}
+	cur, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		return fmt.Errorf("parse %s (%q): %w", sysrqCtlPath, strings.TrimSpace(string(raw)), err)
+	}
+	if cur == 1 || (cur&sysrqEnableBootBit) != 0 {
+		return nil
+	}
+	want := cur | sysrqEnableBootBit
+	if err := os.WriteFile(sysrqCtlPath, []byte(strconv.Itoa(want)+"\n"), 0o600); err != nil {
+		return fmt.Errorf("write %s=%d: %w", sysrqCtlPath, want, err)
+	}
+	verifyRaw, err := os.ReadFile(sysrqCtlPath)
+	if err != nil {
+		return fmt.Errorf("verify %s: %w", sysrqCtlPath, err)
+	}
+	got, err := strconv.Atoi(strings.TrimSpace(string(verifyRaw)))
+	if err != nil || (got != 1 && (got&sysrqEnableBootBit) == 0) {
+		return fmt.Errorf("%s did not retain reboot bit (got %q)", sysrqCtlPath, strings.TrimSpace(string(verifyRaw)))
+	}
+	return nil
+}
+
 func (sf *SelfFence) triggerFence(ctx context.Context) error {
 	if sf.cfg.FenceFn != nil {
 		return sf.cfg.FenceFn(ctx)
 	}
-	sysrqPath := filepath.Join(sf.cfg.ProcRoot, "sysrq-trigger")
-	return os.WriteFile(sysrqPath, []byte("b"), 0o200)
+	sysrqCtlPath := filepath.Join(sf.cfg.ProcRoot, "sys", "kernel", "sysrq")
+	sysrqTrigPath := filepath.Join(sf.cfg.ProcRoot, "sysrq-trigger")
+
+	sysrqErr := enableSysRqReboot(sysrqCtlPath)
+	if sysrqErr == nil {
+		if err := os.WriteFile(sysrqTrigPath, []byte("b"), 0o200); err == nil {
+			return nil
+		} else {
+			sysrqErr = fmt.Errorf("write %s: %w", sysrqTrigPath, err)
+		}
+	}
+	logger().Warn("selffence: SysRq reboot unavailable — falling back to reboot(2)",
+		"node", sf.cfg.NodeName, "error", sysrqErr)
+	rebootFn := sf.cfg.RebootFn
+	if rebootFn == nil {
+		rebootFn = unix.Reboot
+	}
+	if rerr := rebootFn(unix.LINUX_REBOOT_CMD_RESTART); rerr != nil {
+		return fmt.Errorf("sysrq (%w) and reboot(2) fallback failed: %w", sysrqErr, rerr)
+	}
+	return nil
 }
 
 func hasControlPlaneUnit(hostRoot string) bool {

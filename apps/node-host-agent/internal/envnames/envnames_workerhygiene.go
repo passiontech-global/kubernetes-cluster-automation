@@ -185,4 +185,11 @@ const (
 	EnvPSIMemFreeMinRatio    = "NODE_HOST_AGENT_PSI_MEM_FREE_MIN_RATIO"
 	EnvPSIEarlyMemAvailRatio = "NODE_HOST_AGENT_PSI_EARLY_MEM_AVAIL_RATIO"
 	EnvPSIEarlyEvictEnabled  = "NODE_HOST_AGENT_PSI_EARLY_EVICT_ENABLED"
+
+	// Wave 3 (2026 incidents) workerhygiene checks: opt-in memory.max direct-reclaim
+	// livelock eviction (default false) and host config path overrides.
+	EnvMemoryMaxLivelockEvictEnabled = "NODE_HOST_AGENT_MEMORY_MAX_LIVELOCK_EVICT_ENABLED"
+	EnvKubeletConfigPath             = "NODE_HOST_AGENT_KUBELET_CONFIG_PATH"
+	EnvLogindConfDir                 = "NODE_HOST_AGENT_LOGIND_CONF_DIR"
+	EnvContainerdConfigPath          = "NODE_HOST_AGENT_CONTAINERD_CONFIG_PATH"
 )

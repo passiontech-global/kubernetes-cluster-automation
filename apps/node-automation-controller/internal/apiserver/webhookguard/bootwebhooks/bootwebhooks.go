@@ -191,7 +191,7 @@ func Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 			continue
 		}
 		var patched *admissionv1.ValidatingWebhookConfiguration
-		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		executed, err := heal.PatchObject(heal.WithTier0Emergency(ctx), heal.MutationOpts{
 			CS:     snap.G.CS,
 			Obj:    cfg,
 			Action: "boot-webhook-fail-open",

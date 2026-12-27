@@ -15,9 +15,11 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
@@ -1298,4 +1300,95 @@ func TestPostgresWALVolumePressureHostpathVsDedicatedAndBacklog(t *testing.T) {
 			t.Fatalf("carried wal_volume_pressure gauge = %v,%v want 1,true", v, ok)
 		}
 	})
+}
+
+func TestPostgresWALPodsForbiddenScopesCarryAndDoesNotShadowCRForbidden(t *testing.T) {
+	postgresWALUnhealthyGauge.Reset()
+	t.Cleanup(postgresWALUnhealthyGauge.Reset)
+
+	base := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	var podsForbidden atomic.Bool
+	var crForbidden atomic.Bool
+	var archiveHealthy atomic.Bool
+
+	mkCNPG := func(healthy bool) *unstructured.Unstructured {
+		condStatus := "False"
+		if healthy {
+			condStatus = "True"
+		}
+		return &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "postgresql.cnpg.io/v1",
+			"kind":       "Cluster",
+			"metadata":   map[string]any{"namespace": "db", "name": "pg-a"},
+			"status": map[string]any{
+				"conditions": []any{map[string]any{
+					"type":               "ContinuousArchiving",
+					"status":             condStatus,
+					"lastTransitionTime": base.Add(-2 * time.Hour).Format(time.RFC3339),
+				}},
+			},
+		}}
+	}
+
+	pod := pgPod("db", "pg-a-1", "pg-a")
+	cs := fake.NewSimpleClientset(pod)
+	cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		if podsForbidden.Load() {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", nil)
+		}
+		return false, nil, nil
+	})
+	cs.PrependReactor("get", "pods", testutil.ProbeLogReactor("FATAL: pg_wal: no space left on device\n", nil))
+
+	dyn := probetest.OpDyn(mkCNPG(false))
+	dyn.PrependReactor("list", "clusters", func(ktesting.Action) (bool, runtime.Object, error) {
+		if crForbidden.Load() {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "postgresql.cnpg.io", Resource: "clusters"}, "", nil)
+		}
+		if archiveHealthy.Load() {
+			return true, &unstructured.UnstructuredList{Items: []unstructured.Unstructured{*mkCNPG(true)}}, nil
+		}
+		return false, nil, nil
+	})
+
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
+	chk := NewPostgresWALArchiveGuardCheck(p)
+
+	// Sweep 1: both archive_condition (CR) and wal_disk_full (pod log) fire.
+	res1 := probetest.Drive(t, t.Context(), p, chk)
+	if res1.Pass {
+		t.Fatal("sweep 1 expected FAIL")
+	}
+
+	// Sweep 2: pods list 403 while CR recovers -> wal_disk_full carried, archive_condition PRUNED!
+	podsForbidden.Store(true)
+	archiveHealthy.Store(true)
+	probetest.FreezeNow(p, base.Add(time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if _, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
+		map[string]string{"namespace": "db", "cluster": "pg-a", "reason": "archive_condition"}); ok {
+		t.Fatal("podsForbidden must NOT pin cleared archive_condition gauge")
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
+		map[string]string{"namespace": "db", "cluster": "pg-a", "reason": "wal_disk_full"}); !ok || v != 1 {
+		t.Fatalf("podsForbidden must carry pod-log wal_disk_full gauge, got (%v, %v)", v, ok)
+	}
+
+	// Sweep 3: CR fails again while pods ok -> sweep 4: BOTH podsForbidden AND crForbidden -> BOTH carried!
+	podsForbidden.Store(false)
+	archiveHealthy.Store(false)
+	probetest.FreezeNow(p, base.Add(2*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+
+	podsForbidden.Store(true)
+	crForbidden.Store(true)
+	probetest.FreezeNow(p, base.Add(3*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	for _, reason := range []string{"archive_condition", "wal_disk_full"} {
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
+			map[string]string{"namespace": "db", "cluster": "pg-a", "reason": reason}); !ok || v != 1 {
+			t.Fatalf("podsForbidden+crForbidden must carry %s, got (%v, %v)", reason, v, ok)
+		}
+	}
 }

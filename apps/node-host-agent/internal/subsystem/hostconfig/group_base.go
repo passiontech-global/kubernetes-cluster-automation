@@ -128,7 +128,7 @@ func convergeLiveOOMScoreAdjProcs(procRoot, unit string, mainPID, target int) []
 		if err != nil || cur == target {
 			return
 		}
-		if err := os.WriteFile(adjPath, []byte(strconv.Itoa(target)+"\n"), 0o644); err != nil {
+		if err := os.WriteFile(adjPath, []byte(strconv.Itoa(target)+"\n"), 0o600); err != nil {
 			logger().Warn("base: failed writing live oom_score_adj",
 				"unit", unit, "pid", pid, "comm", comm, "error", err)
 			return
@@ -414,6 +414,9 @@ func (c *cyc) groupBase() {
 	c.convergeFstrimTimer()
 	// P14 opt-in boot-time-safe NIC RX ring sizing (never live-flaps active pods).
 	c.convergeNICRing()
+	// Wave 3 (#4): opt-in systemd-logind InhibitDelayMaxSec drop-in for
+	// kubelet GracefulNodeShutdown (never restarts systemd-logind).
+	c.convergeLogindInhibit()
 	// A4 assert: effective == expected (informational fail like
 	// ansible) — best-effort verify; the apply failures above are
 	// what count the group error. Skipped entirely when

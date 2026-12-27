@@ -17,10 +17,14 @@ import (
 
 func (p *Probe) execPoolerPsql(ctx context.Context, container, poolerSSL string, baseEnv, envVars []string, psqlArgs ...string) (string, error) {
 	env := baseEnv
-	fwd := make([]string, 0, 1+len(envVars))
+	fwd := make([]string, 0, 2+len(envVars))
 	if poolerSSL != "" {
 		fwd = append(fwd, "PGSSLMODE")
-		env = kdeps.WithPGSSLMode(baseEnv, poolerSSL)
+		env = kdeps.WithPGSSLMode(env, poolerSSL)
+	}
+	if rootCert := p.d.ExplicitPGSSLRootCert(); rootCert != "" {
+		fwd = append(fwd, "PGSSLROOTCERT")
+		env = kdeps.WithPGSSLRootCert(env, rootCert)
 	}
 	fwd = append(fwd, envVars...)
 	cmd := append([]string{"psql"}, psqlArgs...)
@@ -34,10 +38,12 @@ func (p *Probe) probeAppChecks(ctx context.Context, pg, pgb, user, pass string,
 
 	// (c) e2e auth — psql inside the postgres container THROUGH the
 	// pooler, SCRAM-SHA-256 end to end (client auth + backend auth +
-	// query): the exact path kine takes. When pgbouncer listens on
-	// in-container port 5432 with credentials in pgbouncer.ini +
-	// userlist.txt (edoburu/pgbouncer compose stack), fall back to
-	// querying 127.0.0.1:5432 inside the pgbouncer container.
+	// query): the exact path kine takes. When pgbouncer only listens on
+	// in-container loopback :5432 (edoburu/pgbouncer compose stack),
+	// fall back to querying 127.0.0.1:5432 inside the pgbouncer
+	// container using the SAME .env (user, pass) — never substituting
+	// admin_users/stats_users from pgbouncer.ini, which would silently
+	// mask .env POSTGRES_USER / POSTGRES_PASSWORD drift.
 	poolerSSL := p.d.ExplicitPoolerSSLMode()
 	out, used, err := p.d.WirePoolQuery(ctx, "postgres", user, pass, kdeps.AppNameProbe, "select 1", false)
 	if !used {
@@ -45,19 +51,13 @@ func (p *Probe) probeAppChecks(ctx context.Context, pg, pgb, user, pass string,
 			kdeps.PsqlPassEnv(pass, kdeps.AppNameProbe), []string{"PGPASSWORD", "PGAPPNAME"},
 			"-h", pgb, "-p", p.d.Cfg.PoolerPort,
 			"-U", user, "-d", "postgres", "-tAc", "select 1")
-	}
-	if err != nil || strings.TrimSpace(out) != "1" {
-		// The pgbouncer-container fallback — pgbouncer.go's
-		// Go-native port of the old in-container sh -c pipeline
-		// (admin_users → stats_users → userlist.txt password).
-		if u, pw, ok := p.pgbouncerCreds(ctx, pgb,
-			"admin_users", "stats_users"); ok {
-			out, err = p.execPoolerPsql(ctx, pgb, poolerSSL,
-				[]string{"PGPASSWORD=" + pw}, []string{"PGPASSWORD"},
+		if err != nil || strings.TrimSpace(out) != "1" {
+			if out2, err2 := p.execPoolerPsql(ctx, pgb, poolerSSL,
+				kdeps.PsqlPassEnv(pass, kdeps.AppNameProbe), []string{"PGPASSWORD", "PGAPPNAME"},
 				"-h", "127.0.0.1", "-p", "5432",
-				"-U", u, "postgres", "-tAc", "select 1")
-		} else if !used {
-			err = errPGBCredsUnavailable
+				"-U", user, "-d", "postgres", "-tAc", "select 1"); err2 == nil && strings.TrimSpace(out2) == "1" {
+				out, err = out2, nil
+			}
 		}
 	}
 	if err == nil && strings.TrimSpace(out) == "1" {
@@ -328,7 +328,7 @@ func (p *Probe) emitProbe(res *Result) {
 	b.HeaderType("node_agent_kine_pg_idle_in_tx_terminated_total",
 		"Stuck kine sessions terminated by the session reaper.",
 		"counter")
-	b.Line(fmt.Sprintf("node_agent_kine_pg_idle_in_tx_terminated_total %d", p.d.M.IdleTermTotal))
+	b.Line(fmt.Sprintf("node_agent_kine_pg_idle_in_tx_terminated_total %d", p.d.M.IdleTermTotal.Load()))
 	ts := float64(p.d.Cfg.Clock.Now().Unix())
 	b.Gauge("kine_db_probe_last_run_timestamp_seconds",
 		"Last probe run", ts)

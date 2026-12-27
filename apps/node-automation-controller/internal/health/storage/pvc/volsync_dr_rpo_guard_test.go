@@ -92,6 +92,15 @@ func TestVolSyncScheduleIntervalAndThreshold(t *testing.T) {
 			t.Fatalf("volsyncRPOThreshold(%q) = %s, want %s", tc.sched, got, tc.want)
 		}
 	}
+
+	// Regression: "0-7" must span all 7 days (allDays=true, maxGap=1) and "1/2"
+	// must apply step across the week (days 1,3,5 -> maxGap=3).
+	if gap, all, ok := volsyncDOWMaxGapDays("0-7"); !ok || !all || gap != 1 {
+		t.Fatalf("volsyncDOWMaxGapDays(\"0-7\") = (%d, %v, %v), want (1, true, true)", gap, all, ok)
+	}
+	if gap, all, ok := volsyncDOWMaxGapDays("1/2"); !ok || all || gap != 3 {
+		t.Fatalf("volsyncDOWMaxGapDays(\"1/2\") = (%d, %v, %v), want (3, false, true)", gap, all, ok)
+	}
 }
 
 func TestVolSyncDRRPOGuardPresenceGate(t *testing.T) {

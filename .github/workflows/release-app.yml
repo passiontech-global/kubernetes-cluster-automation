@@ -62,6 +62,8 @@ jobs:
     permissions:
       contents: write
       packages: write
+      id-token: write
+      attestations: write
     outputs:
       rel_tag: ${{ steps.rel.outputs.rel_tag }}
       rel_version: ${{ steps.rel.outputs.rel_version }}
@@ -300,14 +302,22 @@ jobs:
           BUILD_EPOCH: ${{ env.BUILD_EPOCH }}
         run: |
           moon run "$APP:format" "$APP:lint" "$APP:lint-dockerfile" "$APP:vet" "$APP:test" "$APP:build"
-          if [ "$APP" = "node-host-agent" ]; then
-            # Ensure standalone binary embeds buildEpoch even if moon cache returned a prior build.
-            (cd "apps/$APP" && CGO_ENABLED=0 go build -tags timetzdata -trimpath \
-              -ldflags "-s -w -X main.version=${VERSION} -X main.buildEpoch=${BUILD_EPOCH}" \
-              -o "bin/$APP" ./cmd/agent)
-          fi
           file "apps/$APP/bin/$APP"
           "apps/$APP/bin/$APP" --version
+
+      - name: Run govulncheck and repository contract guards
+        run: |
+          set -euo pipefail
+          modules=("apps/$APP" "libs/hostkit")
+          if [ "$APP" = "node-host-agent" ]; then
+            modules+=("libs/jinja")
+          fi
+          for m in "${modules[@]}"; do
+            echo "::group::govulncheck $m"
+            (cd "$m" && govulncheck ./...)
+            echo "::endgroup::"
+          done
+          moon run hostkit:test-repo-guards
 
       - name: Package assets
         env:
@@ -354,6 +364,7 @@ jobs:
         uses: ./.github/actions/gha-cache-env
 
       - name: Build and push GHCR image
+        id: image
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ env.REL_VERSION }}
@@ -374,6 +385,25 @@ jobs:
           # ko publishes directly: --bare keeps the image name exactly
           # $IMAGE (no <hash> suffix); tags come from --tags.
           moon run "$APP:image"
+          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE}:${REL_DOCKER_VERSION}")
+          if [ -z "$digest" ]; then
+            echo "::error::failed to resolve pushed image digest for ${IMAGE}:${REL_DOCKER_VERSION}" >&2
+            exit 1
+          fi
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+          echo "IMAGE_DIGEST=$digest" >>"$GITHUB_ENV"
+
+      - name: Attest container image build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest release binaries build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: apps/${{ inputs.app }}/dist/*
 
       - name: Scrub GHA cache env
         if: ${{ always() && inputs.uses_buildx && steps.gha_cache_env.conclusion != 'skipped' }}
@@ -407,15 +437,13 @@ jobs:
           # exists (a failed gh release create leaves :latest alone)
           # and never for prereleases.
           if [ "$REL_PRERELEASE" != "true" ]; then
-            # --prefer-index=false: imagetools' default wraps the single
-            # source manifest in a manifest LIST, giving :latest a
-            # different digest than the semver tag (they no longer
-            # appear together on the package page). Forcing a plain
-            # manifest copy keeps :latest on the SAME digest, matching
-            # the old ko --tags "vX.Y.Z,latest" behavior.
+            # Single-source carbon copy (--prefer-index=false) preserves the
+            # exact IMAGE_DIGEST for both ko single manifests and buildx
+            # attestation-bearing OCI Image Indexes so :latest matches SLSA
+            # provenance attestations and never drifts onto another build.
             docker buildx imagetools create \
               --prefer-index=false \
-              -t "${IMAGE}:latest" "${IMAGE}:${REL_DOCKER_VERSION}"
+              -t "${IMAGE}:latest" "${IMAGE}@${IMAGE_DIGEST}"
           fi
 
       - name: Log out of GHCR

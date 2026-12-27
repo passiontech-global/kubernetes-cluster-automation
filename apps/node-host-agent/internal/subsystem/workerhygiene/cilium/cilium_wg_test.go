@@ -698,3 +698,33 @@ func TestCiliumWGNativeNetlinkPeersAndErrorHandling(t *testing.T) {
 		}
 	})
 }
+
+// TestCiliumWGExcludesSelfFromClusterNodes — realistic 3-node Cilium
+// /v1/healthz where cluster.nodes includes cluster.self: cilium_wg0 holds
+// 2 healthy remote peers (N-1), so the check must stay green without
+// latching or SIGKILLing cilium-agent.
+func TestCiliumWGExcludesSelfFromClusterNodes(t *testing.T) {
+	e, env, dump, now := wgFixture(t)
+	e.UnixBody = []byte(`{
+		"cluster": {
+			"self": "k8s/worker-1",
+			"nodes": [
+				{"name": "k8s/worker-1"},
+				{"name": "k8s/worker-2"},
+				{"name": "k8s/worker-3"}
+			]
+		}
+	}`)
+	for i := range 4 {
+		*now = now.Add(time.Minute)
+		*dump = wgPeer("pub2", "10.244.2.0/24", now.Unix()-20, 1000+int64(i)*100, 2000+int64(i)*100) +
+			wgPeer("pub3", "10.244.3.0/24", now.Unix()-20, 1000+int64(i)*100, 2000+int64(i)*100)
+		wdepstest.Check[*cilium.CiliumWGCheck](e.H, wdeps.CheckCiliumWG).Run(t.Context(), env)
+	}
+	if e.H.State.Exists(latchdefs.LatchCiliumWGPeerWipe) {
+		t.Fatalf("healthy 3-node cluster with self in cluster.nodes must not latch; log=\n%s", wgLog(t, e))
+	}
+	if len(e.Kills) != 0 {
+		t.Fatalf("healthy 3-node cluster must not SIGKILL cilium-agent, kills=%v", e.Kills)
+	}
+}

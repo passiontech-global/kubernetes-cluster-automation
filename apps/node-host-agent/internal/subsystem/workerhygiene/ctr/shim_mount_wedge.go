@@ -24,6 +24,8 @@ import (
 	"syscall"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
@@ -34,6 +36,7 @@ const (
 	shimWedgeCooldown           = 10 * time.Minute
 	shimWedgeCooldownPrefix     = "last-shim-wedge-"
 	shimWedgeMarkerPrefix       = "shim-wedge-seen-"
+	shimWedgeOrphanAgePrefix    = "shim-wedge-orphan-"
 )
 
 type deadPodMount struct {
@@ -121,22 +124,12 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 	deadMounts := extractDeadPodMountsEntries(entries, hostPodsDir, podLive)
 	if len(deadMounts) == 0 {
 		c.d.State.PruneMarkers(shimWedgeMarkerPrefix, nil)
+		c.d.State.PruneMarkers(shimWedgeOrphanAgePrefix, nil)
 		c.d.State.ExitFrom(latchdefs.LatchPodTeardownWedged, wdeps.CheckMountinfo, nil)
 		return true
 	}
 
-	pids, pidsOK := c.d.CyclePIDs(e)
-	if !pidsOK {
-		return false
-	}
-
-	deadMountByUID := make(map[string]deadPodMount, len(deadMounts))
-	for _, dm := range deadMounts {
-		if _, exists := deadMountByUID[dm.uid]; !exists {
-			deadMountByUID[dm.uid] = dm
-		}
-	}
-
+	var taskByUID map[string][]wdeps.CtrTask
 	var taskByID map[string]wdeps.CtrTask
 	taskByIDComplete := false
 	taskByIDLoaded := false
@@ -151,6 +144,7 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 		} else {
 			tm, taskByIDComplete = c.d.CycleTasks(e)
 		}
+		taskByUID = tm
 		taskByID = make(map[string]wdeps.CtrTask)
 		for _, list := range tm {
 			for _, t := range list {
@@ -160,6 +154,120 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 			}
 		}
 		return taskByID, taskByIDComplete
+	}
+
+	// Gate dead-pod mount candidates on zero live containerd tasks (!t.Live),
+	// podDir mtime >= 30m (when present on disk), AND either a linearizable
+	// quorum API confirmation that the pod UID is NotFound (eliminating stale
+	// RV="0" watch-cache omissions) or a 30m ConfirmMarker (including when
+	// podDir is missing on disk) before any lazy-unmount or shim SIGKILL.
+	now := c.d.Cfg.Seams.Host.Clock.Now()
+	_, tasksOK := loadTaskByID()
+	inconclusive := !tasksOK
+
+	quorumChecked := false
+	quorumOK := false
+	quorumLiveUIDs := map[string]bool{}
+	ensureQuorumPodUIDs := func() {
+		if quorumChecked {
+			return
+		}
+		quorumChecked = true
+		if c.d.Cfg.Client == nil {
+			return
+		}
+		qctx, cancel := context.WithTimeout(ctx, wdeps.ProbeTimeout)
+		defer cancel()
+		opts := metav1.ListOptions{} // empty ResourceVersion = linearizable quorum read
+		if c.d.Cfg.NodeName != "" {
+			opts.FieldSelector = "spec.nodeName=" + c.d.Cfg.NodeName
+		}
+		list, err := c.d.Cfg.Client.CoreV1().Pods("").List(qctx, opts)
+		if err != nil {
+			return
+		}
+		quorumOK = true
+		for i := range list.Items {
+			p := &list.Items[i]
+			if c.d.Cfg.NodeName != "" && p.Spec.NodeName != "" && p.Spec.NodeName != c.d.Cfg.NodeName {
+				continue
+			}
+			quorumLiveUIDs[string(p.UID)] = true
+		}
+	}
+
+	seenOrphanUIDs := map[string]bool{}
+	filteredDead := make([]deadPodMount, 0, len(deadMounts))
+	for _, dm := range deadMounts {
+		if !tasksOK {
+			continue
+		}
+		hasLiveTask := false
+		for _, t := range taskByUID[dm.uid] {
+			if t.Live {
+				hasLiveTask = true
+				break
+			}
+		}
+		if hasLiveTask {
+			continue
+		}
+		ensureQuorumPodUIDs()
+		if quorumOK && quorumLiveUIDs[dm.uid] {
+			// Pod still exists at quorum despite missing from RV="0" cache.
+			continue
+		}
+		podDirMissing := false
+		if c.d.Cfg.PodsDir != "" {
+			podDir := filepath.Join(c.d.Cfg.PodsDir, dm.uid)
+			if fi, serr := os.Stat(podDir); serr == nil {
+				if now.Sub(fi.ModTime()) < mountinfoOrphanAge {
+					continue
+				}
+			} else if os.IsNotExist(serr) {
+				podDirMissing = true
+			} else {
+				inconclusive = true
+				continue
+			}
+		} else {
+			podDirMissing = true
+		}
+		if !quorumOK {
+			// Quorum API confirmation unavailable: require a 30m ConfirmMarker
+			// (including when podDir is missing on disk).
+			seenOrphanUIDs[dm.uid] = true
+			if _, confirmed := c.d.State.ConfirmMarker(shimWedgeOrphanAgePrefix+dm.uid, mountinfoOrphanAge); !confirmed {
+				_ = podDirMissing
+				continue
+			}
+		}
+		filteredDead = append(filteredDead, dm)
+	}
+	if !inconclusive {
+		c.d.State.PruneMarkers(shimWedgeOrphanAgePrefix, func(id string) bool {
+			return seenOrphanUIDs[id]
+		})
+	}
+	deadMounts = filteredDead
+	if len(deadMounts) == 0 {
+		if !inconclusive {
+			c.d.State.PruneMarkers(shimWedgeMarkerPrefix, nil)
+			c.d.State.ExitFrom(latchdefs.LatchPodTeardownWedged, wdeps.CheckMountinfo, nil)
+		}
+		return !inconclusive
+	}
+
+	pids, pidsOK := c.d.CyclePIDs(e)
+	if !pidsOK {
+		return false
+	}
+
+	deadMountByUID := make(map[string]deadPodMount, len(deadMounts))
+	for _, dm := range deadMounts {
+		if _, exists := deadMountByUID[dm.uid]; !exists {
+			deadMountByUID[dm.uid] = dm
+		}
 	}
 
 	pid1MntNS, pid1MntErr := os.Readlink(c.d.Proc.File(1, "ns", "mnt"))
@@ -172,7 +280,6 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 		stats = e.StatsOnce()
 	}
 
-	inconclusive := false
 	var (
 		fdSnap       wdeps.ProcFDSnapshot
 		fdSnapLoaded bool
@@ -322,7 +429,7 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 			if !tComplete {
 				inconclusive = true
 				belongsToLivePod = true
-			} else if t, ok := tMap[sid]; ok && podLive[t.UID] {
+			} else if t, ok := tMap[sid]; ok && (podLive[t.UID] || (quorumOK && quorumLiveUIDs[t.UID]) || t.Live) {
 				belongsToLivePod = true
 			}
 		}

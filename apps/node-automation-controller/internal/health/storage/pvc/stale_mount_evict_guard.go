@@ -30,6 +30,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -81,7 +82,8 @@ func init() {
 }
 
 type staleMountEvictCheck struct {
-	evictEnabled bool
+	evictEnabled   bool
+	trackedTargets map[string]bool
 }
 
 // NewStaleMountEvictGuardCheck constructs the stale-mount-evict-guard check,
@@ -271,7 +273,36 @@ func (c *staleMountEvictCheck) run(ctx context.Context, sc *probefw.SweepContext
 		}
 	}
 
-	corr, _ := sc.Deps.FleetFaultCorrelator(ctx)
+	// Clear TargetBreaker history for previously tracked controller targets
+	// once Prometheus is healthy and no active stale-mount candidates remain
+	// for those targets. Run before FleetFaultCorrelator so healthy sweeps
+	// still clear tracked targets and exit cleanly without querying correlator.
+	activeTargets := make(map[string]bool, len(candidates))
+	for _, cand := range candidates {
+		activeTargets[staleMountTargetKey(cand.pod, cand.node)] = true
+	}
+	if sw.OK() && len(c.trackedTargets) > 0 {
+		for tk := range c.trackedTargets {
+			if !activeTargets[tk] {
+				sc.Deps.RecordTargetHealthy(ctx, CheckNameStaleMountEvictGuard, tk)
+				delete(c.trackedTargets, tk)
+			}
+		}
+	}
+
+	if len(staleNodes) == 0 && len(candidates) == 0 {
+		return sc.Finish()
+	}
+
+	corr, corrErr := sc.Deps.FleetFaultCorrelator(ctx)
+	if corrErr != nil {
+		sc.Log.Info("WARN: stale-mount-evict-guard fleet fault correlator failed — halting evictions (fail closed)",
+			"error", corrErr)
+		if !apierrors.IsForbidden(corrErr) {
+			sc.Report.InfraErr(fmt.Errorf("fleet fault correlator: %w", corrErr))
+		}
+		return sc.Finish()
+	}
 	nodeByName := make(map[string]*corev1.Node, len(nodes))
 	for i := range nodes {
 		nodeByName[nodes[i].Name] = &nodes[i]
@@ -349,25 +380,39 @@ func (c *staleMountEvictCheck) run(ctx context.Context, sc *probefw.SweepContext
 			continue
 		}
 
-		healKey := probefw.SelfHealKey(CheckNameStaleMountEvictGuard, pod.Namespace+"/"+pod.Name)
+		targetKey := staleMountTargetKey(pod, cand.node)
+		healKey := probefw.SelfHealKey(CheckNameStaleMountEvictGuard, targetKey)
 		outcome := sc.Deps.EvictPodHeal(ctx, sc.Log, probefw.PodEvictOpts{
 			Check:             CheckNameStaleMountEvictGuard,
 			HealKey:           healKey,
-			TargetKey:         pod.Namespace + "/" + pod.Name,
+			TargetKey:         targetKey,
 			Pod:               pod,
 			Cooldown:          staleMountEvictCooldown,
 			Now:               sc.Now,
+			UseTargetBreaker:  true,
 			SkipDefaultMetric: true,
 		})
 		if outcome == probefw.EvictApplied {
 			evictedCount++
+			if c.trackedTargets == nil {
+				c.trackedTargets = map[string]bool{}
+			}
+			c.trackedTargets[targetKey] = true
 			staleMountEvictedTotal.WithLabelValues(pod.Namespace, cand.fstype).Inc()
 			sc.Log.Info("EVICT: stale-mount pod evicted cleanly via policy/v1",
-				"pod", pod.Namespace+"/"+pod.Name, "node", cand.node, "fstype", cand.fstype)
+				"pod", pod.Namespace+"/"+pod.Name, "target", targetKey, "node", cand.node, "fstype", cand.fstype)
 		}
 	}
 
 	return sc.Finish()
+}
+
+func staleMountTargetKey(pod *corev1.Pod, node string) string {
+	key := kube.PodControllerKey(pod)
+	if node != "" && node != "unknown" {
+		return key + "@" + node
+	}
+	return key
 }
 
 func checkStaleMountBlastRadius(

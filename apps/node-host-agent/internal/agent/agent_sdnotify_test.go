@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/sdnotify"
 )
 
 type warnSignalHandler struct {
@@ -287,5 +289,74 @@ func TestSdNotifyLoopSendFailureWarns(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("sdNotifyLoop did not exit after send failures")
+	}
+}
+
+type claimCheckSubsystem struct {
+	sock        string
+	startOwned  chan bool
+	afterCancel chan bool
+}
+
+func (s *claimCheckSubsystem) Name() string { return "claim-check" }
+func (s *claimCheckSubsystem) Run(ctx context.Context) {
+	s.startOwned <- sdnotify.IsProcessOwned(s.sock)
+	<-ctx.Done()
+	// Give sdNotifyLoop a moment to unwind; Agent.Run must still hold the
+	// process socket claim until waitSubsystems(&wg) finishes.
+	time.Sleep(30 * time.Millisecond)
+	s.afterCancel <- sdnotify.IsProcessOwned(s.sock)
+}
+
+func TestAgentRunClaimsNotifySocketBeforeSuperviseAndReleasesAfterWait(t *testing.T) {
+	path, _ := notifySink(t)
+	t.Setenv("NOTIFY_SOCKET", path)
+
+	sub := &claimCheckSubsystem{
+		sock:        path,
+		startOwned:  make(chan bool, 1),
+		afterCancel: make(chan bool, 1),
+	}
+	a := New(Config{
+		NodeName:    "node-a",
+		MetricsAddr: "127.0.0.1:0",
+		ProbeAddr:   "127.0.0.1:0",
+		Subsystems:  []Subsystem{sub},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- a.Run(ctx) }()
+
+	select {
+	case owned := <-sub.startOwned:
+		if !owned {
+			t.Fatal("NOTIFY_SOCKET was NOT claimed before subsystem Run started")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("subsystem did not start")
+	}
+
+	cancel()
+	select {
+	case owned := <-sub.afterCancel:
+		if !owned {
+			t.Fatal("NOTIFY_SOCKET was released before subsystem exited")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("subsystem did not observe cancel")
+	}
+
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("Agent.Run = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Agent.Run did not return")
+	}
+
+	if sdnotify.IsProcessOwned(path) {
+		t.Fatal("NOTIFY_SOCKET still claimed after Agent.Run returned")
 	}
 }

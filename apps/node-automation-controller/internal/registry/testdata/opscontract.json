@@ -779,6 +779,34 @@
     {
       "name": "kro-rgd-health-guard",
       "group": "health"
+    },
+    {
+      "name": "apiserver-http2-hotspot-guard",
+      "group": "health"
+    },
+    {
+      "name": "lb-local-drain-race-audit",
+      "group": "health"
+    },
+    {
+      "name": "config-fanout-stampede-audit",
+      "group": "health"
+    },
+    {
+      "name": "ipv6-dualstack-posture-audit",
+      "group": "health"
+    },
+    {
+      "name": "flux-notification-audit",
+      "group": "health"
+    },
+    {
+      "name": "cilium-hairpin-policy-audit",
+      "group": "health"
+    },
+    {
+      "name": "runtimeclass-handler-drift-audit",
+      "group": "health"
     }
   ],
   "checkSweepOrder": [
@@ -942,7 +970,14 @@
     "runtime-security-drift-guard",
     "mesh-retry-storm-guard",
     "scheduler-fragmentation-guard",
-    "kro-rgd-health-guard"
+    "kro-rgd-health-guard",
+    "apiserver-http2-hotspot-guard",
+    "lb-local-drain-race-audit",
+    "config-fanout-stampede-audit",
+    "ipv6-dualstack-posture-audit",
+    "flux-notification-audit",
+    "cilium-hairpin-policy-audit",
+    "runtimeclass-handler-drift-audit"
   ],
   "metricFamilies": [
     "node_automation_admission_webhook_exposed",
@@ -962,6 +997,7 @@
     "node_automation_apiserver_audit_degraded",
     "node_automation_apiserver_cluster_events_total",
     "node_automation_apiserver_event_flooder",
+    "node_automation_apiserver_http2_hotspot_skew",
     "node_automation_apiserver_jwks_kid_skew",
     "node_automation_apiserver_node_dark",
     "node_automation_apiserver_quarantined",
@@ -987,6 +1023,8 @@
     "node_automation_build_plane_degraded",
     "node_automation_capi_control_degraded",
     "node_automation_capi_paused_forgotten",
+    "node_automation_cel_map_reinvocation_broken",
+    "node_automation_cel_map_reinvocation_overlap",
     "node_automation_cel_policy_actions_total",
     "node_automation_cel_policy_audit_violation",
     "node_automation_cel_policy_binding_dangling",
@@ -1014,6 +1052,7 @@
     "node_automation_cilium_egress_gateway_degraded",
     "node_automation_cilium_endpoints_collected_total",
     "node_automation_cilium_envoy_config_issue",
+    "node_automation_cilium_hairpin_policy_risk",
     "node_automation_cilium_identities_collected_total",
     "node_automation_cilium_ipam_free_ratio",
     "node_automation_cilium_l2_stale_lease",
@@ -1038,6 +1077,7 @@
     "node_automation_cnpg_max_slot_wal_keep_size_risk",
     "node_automation_cnpg_pitr_continuity_issue",
     "node_automation_cnpg_standby_reseeds_total",
+    "node_automation_config_fanout_amplification_risk",
     "node_automation_controller_lease_thrashing",
     "node_automation_controller_lease_unhealthy",
     "node_automation_controlplane_pod_heals_total",
@@ -1056,6 +1096,7 @@
     "node_automation_cronjob_allow_runaway",
     "node_automation_cronjob_forbid_stalled",
     "node_automation_cronjob_too_many_missed_starts",
+    "node_automation_cross_controller_oscillation_total",
     "node_automation_crossplane_cluster_crd_bytes",
     "node_automation_crossplane_cluster_crd_count",
     "node_automation_crossplane_crd_budget_exceeded",
@@ -1095,7 +1136,9 @@
     "node_automation_escalation_dropped_total",
     "node_automation_eso_store_deletion_policy_risk",
     "node_automation_eso_store_ratelimited",
+    "node_automation_etcd_boltdb_fragmentation_warning",
     "node_automation_etcd_cluster_issue",
+    "node_automation_etcd_mvcc_compaction_lag",
     "node_automation_externaldns_unhealthy",
     "node_automation_externalsecret_empty_key",
     "node_automation_externalsecret_short_refresh_interval",
@@ -1105,6 +1148,7 @@
     "node_automation_flux_image_automation_unhealthy",
     "node_automation_flux_impersonation_rbac_denied",
     "node_automation_flux_kustomization_stuck",
+    "node_automation_flux_notification_unhealthy",
     "node_automation_flux_operator_resource_unhealthy",
     "node_automation_flux_progressing_stuck",
     "node_automation_flux_source_git_lock_stale",
@@ -1125,6 +1169,7 @@
     "node_automation_gitops_mass_prune_alert",
     "node_automation_gitops_mass_prune_suspends_total",
     "node_automation_gitops_resourceset_inventory_drop",
+    "node_automation_global_disruption_budget_exhausted",
     "node_automation_gpu_dcgm_exporter_stale",
     "node_automation_gpu_pod_shm_default_64mi",
     "node_automation_gpu_straggler_node",
@@ -1164,6 +1209,7 @@
     "node_automation_ingress_unhealthy",
     "node_automation_init_container_wedge_evictions_total",
     "node_automation_init_container_wedged",
+    "node_automation_ipv6_dualstack_posture_risk",
     "node_automation_istio_envoy_issue",
     "node_automation_job_tracking_wedge",
     "node_automation_k0smotron_hcp_memory_ratio",
@@ -1202,14 +1248,17 @@
     "node_automation_kms_secrets_unmigrated",
     "node_automation_konnectivity_agent_half_open",
     "node_automation_kro_rgd_unhealthy",
+    "node_automation_kube_proxy_lb_externalip_local_risk",
     "node_automation_kube_proxy_nft_comment_risk",
     "node_automation_kube_proxy_sync_degraded",
+    "node_automation_kube_proxy_sync_duration_warn",
     "node_automation_kubelet_posture_risk",
     "node_automation_kubevirt_migration_degraded",
     "node_automation_kyverno_updaterequests_stuck",
     "node_automation_kyverno_verify_images_broken",
     "node_automation_lb_ippool_exhausted",
     "node_automation_lb_ippool_warning",
+    "node_automation_lb_local_drain_race_risk",
     "node_automation_leader_lease_preemptions_total",
     "node_automation_linkerd_endpoint_desync",
     "node_automation_linkerd_gitops_opaque_drift",
@@ -1230,6 +1279,7 @@
     "node_automation_localpv_stranded_pods",
     "node_automation_localpv_stranded_stateful_pod",
     "node_automation_longhorn_saturation",
+    "node_automation_longhorn_snapshot_chain_bloat",
     "node_automation_mesh_retry_storm",
     "node_automation_mesh_trust_bundle_unhealthy",
     "node_automation_mounted_secret_drift",
@@ -1290,6 +1340,7 @@
     "node_automation_pv_zone_affinity_stranded",
     "node_automation_pvc_burn_rate_breach",
     "node_automation_pvc_fsgroup_posture_risk",
+    "node_automation_pvc_inode_stagnation",
     "node_automation_pvc_low_free_inodes",
     "node_automation_pvc_low_free_space",
     "node_automation_pvc_orphan_sts",
@@ -1310,6 +1361,7 @@
     "node_automation_reboot_orchestrator_drain_blocks_total",
     "node_automation_reboot_orchestrator_transitions_total",
     "node_automation_reconcile_errors_total",
+    "node_automation_redfish_bmc_session_table_near_full",
     "node_automation_registry_auth_freeze",
     "node_automation_registry_pull_outage",
     "node_automation_replicated_secret_drift",
@@ -1317,6 +1369,7 @@
     "node_automation_root_ca_drift",
     "node_automation_runtime_heap_exceeds_limit",
     "node_automation_runtime_security_pod_drift",
+    "node_automation_runtimeclass_handler_drift",
     "node_automation_rwo_rollingupdate_deadlock",
     "node_automation_sa_token_cert_issue",
     "node_automation_scheduler_fragmentation_stranded",
@@ -1668,6 +1721,10 @@
       "value": "passiontech.dev/circuit-broken-cel-policy"
     },
     {
+      "key": "AnnoCircuitBrokenCELReinvocation",
+      "value": "passiontech.dev/circuit-broken-cel-reinvocation"
+    },
+    {
       "key": "AnnoMassPruneGuard",
       "value": "passiontech.dev/mass-prune-guard"
     },
@@ -1690,6 +1747,10 @@
     {
       "key": "LabelVeleroRetryOf",
       "value": "passiontech.dev/retry-of"
+    },
+    {
+      "key": "AnnoSafetyVerdicts",
+      "value": "passiontech.dev/safety-verdicts"
     },
     {
       "key": "AnnoSelfHeal",

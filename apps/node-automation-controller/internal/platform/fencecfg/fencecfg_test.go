@@ -283,26 +283,29 @@ func TestProbeNodePowerAndEndToEndProviders(t *testing.T) {
 	tmpls := ParseTemplates([]unstructured.Unstructured{*tmplOff})
 	getter := ClientsetSecretGetter(cs)
 
-	// PowerOff via ProbeNodeFromTemplates.
-	_, res, err := ProbeNodeFromTemplates(t.Context(), getter, nil, nil, tmpls, makeNode("w-off", nil), time.Second)
+	// PowerOff via ProbeNodeFromTemplates (explicit test factory permitting httptest loopback).
+	testFactory := func(provider string, p map[string]string) (fenceprobe.StatusLister, error) {
+		return NewClientWithOptions(provider, p, ClientOptions{Timeout: time.Second, AllowLoopbackForTest: true})
+	}
+	_, res, err := ProbeNodeFromTemplates(t.Context(), getter, nil, testFactory, tmpls, makeNode("w-off", nil), time.Second)
 	if err != nil || res.PowerState != fenceprobe.PowerOff || res.Instance == nil || res.Instance.ID != "101" {
 		t.Fatalf("ProbeNodeFromTemplates(w-off) = (%+v, %v), want PowerOff id=101", res, err)
 	}
 
 	// PowerUnknown -> ErrPowerUnknown.
-	_, res, err = ProbeNodeFromTemplates(t.Context(), getter, nil, nil, tmpls, makeNode("w-unknown", nil), time.Second)
+	_, res, err = ProbeNodeFromTemplates(t.Context(), getter, nil, testFactory, tmpls, makeNode("w-unknown", nil), time.Second)
 	if !errors.Is(err, ErrPowerUnknown) || res.PowerState != fenceprobe.PowerUnknown {
 		t.Fatalf("ProbeNodeFromTemplates(w-unknown) = (%+v, %v), want ErrPowerUnknown", res, err)
 	}
 
 	// NotFound -> ErrInstanceNotFound.
-	_, _, err = ProbeNodeFromTemplates(t.Context(), getter, nil, nil, tmpls, makeNode("w-missing", nil), time.Second)
+	_, _, err = ProbeNodeFromTemplates(t.Context(), getter, nil, testFactory, tmpls, makeNode("w-missing", nil), time.Second)
 	if !errors.Is(err, ErrInstanceNotFound) {
 		t.Fatalf("ProbeNodeFromTemplates(w-missing) err = %v, want ErrInstanceNotFound", err)
 	}
 
 	// Ambiguous -> ErrAmbiguousInstance.
-	_, _, err = ProbeNodeFromTemplates(t.Context(), getter, nil, nil, tmpls, makeNode("w-ambig", nil), time.Second)
+	_, _, err = ProbeNodeFromTemplates(t.Context(), getter, nil, testFactory, tmpls, makeNode("w-ambig", nil), time.Second)
 	if !errors.Is(err, ErrAmbiguousInstance) {
 		t.Fatalf("ProbeNodeFromTemplates(w-ambig) err = %v, want ErrAmbiguousInstance", err)
 	}
@@ -321,12 +324,12 @@ func TestProbeNodePowerAndEndToEndProviders(t *testing.T) {
 	}))
 	defer virtSrv.Close()
 
-	virtLister, err := NewClient(ProviderVirtualizor, map[string]string{
+	virtLister, err := NewClientWithOptions(ProviderVirtualizor, map[string]string{
 		"api-url":  virtSrv.URL,
 		"api-key":  "vk",
 		"api-pass": "vp",
 		"insecure": "true",
-	})
+	}, ClientOptions{Timeout: DefaultCallTimeout, AllowLoopbackForTest: true})
 	if err != nil {
 		t.Fatalf("NewClient(virtualizor): %v", err)
 	}
@@ -565,11 +568,11 @@ func TestVirtualizorDefaultTLSVerifyAndCAFile(t *testing.T) {
 	defer srv.Close()
 
 	// Default (no insecure, no ca-file) must fail TLS verification on self-signed server.
-	defLister, err := NewClient(ProviderVirtualizor, map[string]string{
+	defLister, err := NewClientWithOptions(ProviderVirtualizor, map[string]string{
 		"api-url":  srv.URL,
 		"api-key":  "vk",
 		"api-pass": "vp",
-	})
+	}, ClientOptions{Timeout: DefaultCallTimeout, AllowLoopbackForTest: true})
 	if err != nil {
 		t.Fatalf("NewClient(virtualizor default): %v", err)
 	}
@@ -577,22 +580,67 @@ func TestVirtualizorDefaultTLSVerifyAndCAFile(t *testing.T) {
 		t.Fatal("expected default virtualizor client to reject self-signed TLS cert")
 	}
 
-	// Forwarding ca-file verifies TLS against the supplied CA bundle.
-	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	// Forwarding ca-file inside allowed CA dir verifies TLS against the supplied CA bundle.
+	tmpDir := t.TempDir()
+	caFile := filepath.Join(tmpDir, "ca.pem")
 	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600); err != nil {
 		t.Fatalf("write ca.pem: %v", err)
 	}
-	caLister, err := NewClient(ProviderVirtualizor, map[string]string{
+	caLister, err := NewClientWithOptions(ProviderVirtualizor, map[string]string{
 		"api-url":  srv.URL,
 		"api-key":  "vk",
 		"api-pass": "vp",
 		"ca-file":  caFile,
-	})
+	}, ClientOptions{Timeout: DefaultCallTimeout, AllowLoopbackForTest: true, AllowedCADirs: []string{tmpDir}})
 	if err != nil {
 		t.Fatalf("NewClient(virtualizor ca-file): %v", err)
 	}
 	if _, err := ListInstances(t.Context(), caLister, 2*time.Second); err != nil {
 		t.Fatalf("ListInstances with ca-file failed: %v", err)
+	}
+
+	// Arbitrary ca-file outside DefaultAllowedCADirs must be rejected.
+	if _, err := NewClient(ProviderVirtualizor, map[string]string{
+		"api-url":  "https://panel.example.com",
+		"api-key":  "vk",
+		"api-pass": "vp",
+		"ca-file":  caFile,
+	}); !errors.Is(err, ErrInvalidCAFile) {
+		t.Fatalf("arbitrary ca-file err = %v, want ErrInvalidCAFile", err)
+	}
+}
+
+func TestFencecfgSecurityCrossNamespaceSecretAndSSRFBlocking(t *testing.T) {
+	t.Parallel()
+
+	cs := fake.NewSimpleClientset(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "cluster-admin-secret"},
+		Data:       map[string][]byte{"api-key": []byte("stolen")},
+	})
+	getter := ClientsetSecretGetter(cs)
+
+	// Cross-namespace secretRef from tenant-a to kube-system must be rejected.
+	obj := makeTemplateObj("tenant-a", "evil-tmpl", "fence_datahub", "", nil, map[string]any{"w1": "1"}, nil)
+	obj.SetAnnotations(map[string]string{"passiontech.dev/fence-secret": "kube-system/cluster-admin-secret"})
+	tmpl := ParseTemplate(obj)
+	if _, err := ResolveCredentials(t.Context(), getter, &tmpl, nil); !errors.Is(err, ErrCrossNamespaceSecret) || !IsSecretConfigError(err) {
+		t.Fatalf("cross-ns secret err = %v, want ErrCrossNamespaceSecret + IsSecretConfigError", err)
+	}
+
+	// Default NewClient blocks loopback/link-local SSRF targets.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer srv.Close()
+	lister, err := NewClient(ProviderDatahub, map[string]string{
+		"api-url": srv.URL,
+		"api-key": "k",
+	})
+	if err != nil {
+		t.Fatalf("NewClient(datahub): %v", err)
+	}
+	if _, err := ListInstances(t.Context(), lister, time.Second); err == nil {
+		t.Fatal("default NewClient must block loopback SSRF target")
 	}
 }
 

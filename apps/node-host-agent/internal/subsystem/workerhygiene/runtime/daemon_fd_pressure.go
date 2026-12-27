@@ -96,6 +96,7 @@ func (c *DaemonFDPressureCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 
+	apiOK := e != nil && e.APIOK
 	now := c.d.Cfg.Seams.Host.Clock.Now()
 	metaBytes, metaLatSec, metaLatched := c.evaluateMetaDB(ctx, now)
 	worst, scanOK := c.scanWorstDaemonFD(e)
@@ -104,11 +105,14 @@ func (c *DaemonFDPressureCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.fdRehydrated = true
 		if worst.daemon != "" {
 			// Rehydrate RAM hysteresis once on cold start from the persisted
-			// state-daemon-fd-pressure latch only when meta.db did not alone hold
-			// that shared latch, so a meta.db-only latch cannot arm FD hysteresis
-			// in the [75%, 85%) band.
+			// state-daemon-fd-pressure latch only when the persisted latch
+			// source marker was NOT "meta" (meta.db-only), because
+			// metaBloatSince starts at zero on cold start and !metaLatched
+			// alone cannot distinguish a meta.db-only latch from an FD latch.
 			if rehydrating && !metaLatched && !c.fdLatched && c.d.State.Exists(latchdefs.LatchDaemonFDPressure) {
-				c.fdLatched = true
+				if c.d.State.ReadString(daemonFDLatchSourceFile) != "meta" {
+					c.fdLatched = true
+				}
 			}
 			switch {
 			case worst.ratio >= daemonFDEnterRatio:
@@ -124,8 +128,9 @@ func (c *DaemonFDPressureCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				// but hold an already-armed latch until utilization drops <75%.
 				c.fdHighStreak = 0
 			}
-		} else {
-			// No watched daemons found on this scan — clear FD pressure.
+		} else if apiOK {
+			// No watched daemons found on this scan (and API was reachable so
+			// cilium-agent wasn't merely unverified) — clear FD pressure.
 			c.fdHighStreak = 0
 			c.fdLatched = false
 		}
@@ -159,6 +164,14 @@ func (c *DaemonFDPressureCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				"cri_latency_s", metaLatSec)
 		}
 		c.d.State.Enter(latchdefs.LatchDaemonFDPressure, strings.Join(parts, "; "))
+		switch {
+		case c.fdLatched && metaLatched:
+			_ = c.d.State.WriteString(daemonFDLatchSourceFile, "fd+meta")
+		case c.fdLatched:
+			_ = c.d.State.WriteString(daemonFDLatchSourceFile, "fd")
+		default:
+			_ = c.d.State.WriteString(daemonFDLatchSourceFile, "meta")
+		}
 		c.d.Actions.WithLabelValues(wdeps.CheckDaemonFDPressure, "detect").Inc()
 		c.d.CycleResult(wdeps.CheckDaemonFDPressure, "ok")
 		return
@@ -169,6 +182,7 @@ func (c *DaemonFDPressureCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 	c.d.State.Exit(latchdefs.LatchDaemonFDPressure, nil)
+	c.d.State.ClearFile(daemonFDLatchSourceFile)
 	c.d.CycleResult(wdeps.CheckDaemonFDPressure, "ok")
 }
 
@@ -199,6 +213,12 @@ func (c *DaemonFDPressureCheck) scanWorstDaemonFD(e *wdeps.CycleEnv) (daemonFDSa
 		} else if raw, err := os.ReadFile(c.d.Proc.File(pid, "comm")); err == nil {
 			comm = strings.TrimSpace(string(raw))
 		} else if !procfs.IsGone(err) {
+			scanOK = false
+			continue
+		}
+		if comm == "cilium-agent" && (e == nil || !e.APIOK) {
+			// API unreachable: cannot verify whether cilium-agent belongs to
+			// kube-system, so mark scan inconclusive and never clear a live latch.
 			scanOK = false
 			continue
 		}
@@ -386,3 +406,5 @@ func formatFDCategoryCounts(cats []fdCategoryCount) string {
 	}
 	return strings.Join(parts, ",")
 }
+
+const daemonFDLatchSourceFile = "daemon-fd-pressure-source"

@@ -1,17 +1,14 @@
-// tests.go — the `is <test>` predicate dispatch (runTest), the
+// tests.go — the `is <test>` predicate dispatch (runTestInScope), the
 // engine's ansible test-plugin surface.
 package jinja
 
 import (
 	"fmt"
 	"log/slog"
+	"unicode/utf8"
 )
 
 // ---------------- tests ----------------
-
-func runTest(name string, v any, args []any) (bool, error) {
-	return runTestInScope(name, v, args, nil)
-}
 
 func runTestInScope(name string, v any, args []any, s *scope) (bool, error) {
 	switch name {
@@ -54,11 +51,21 @@ func runTestInScope(name string, v any, args []any, s *scope) (bool, error) {
 		if len(args) == 0 {
 			return false, nil
 		}
-		re, err := cachedRegexp(Stringify(args[0]))
+		pat := Stringify(args[0])
+		re, err := cachedRegexp(pat)
 		if err != nil {
-			// an unparseable pattern is no match, not a template error
+			// an unparseable or oversized pattern is no match, not a template error
+			const maxLogPatBytes = 256
+			logPat := pat
+			if len(logPat) > maxLogPatBytes {
+				cut := maxLogPatBytes
+				for cut > 0 && !utf8.RuneStart(logPat[cut]) {
+					cut--
+				}
+				logPat = logPat[:cut] + "..."
+			}
 			slog.Debug("jinja: search pattern does not compile — no match",
-				"pattern", Stringify(args[0]), "error", err)
+				"pattern", logPat, "error", err)
 			return false, nil
 		}
 		s := Stringify(v)

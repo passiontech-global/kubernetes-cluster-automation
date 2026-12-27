@@ -218,7 +218,7 @@ func (p *hpaScalingGuardCheck) maybeBouncePrometheusAdapter(
 				"pod", target.Namespace+"/"+target.Name, "blindHPAs", strings.Join(blindHPAs, ","))
 			return
 		}
-		if out == probefw.EvictDeferred || out == probefw.EvictDryRun || out == probefw.EvictUnverifiable || out == probefw.EvictTargetCircuitOpen {
+		if out == probefw.EvictDeferred || out == probefw.EvictDryRun || out == probefw.EvictUnverifiable || out == probefw.EvictTargetCircuitOpen || out == probefw.EvictForbidden {
 			return
 		}
 	}

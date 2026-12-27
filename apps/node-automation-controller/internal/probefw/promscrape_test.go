@@ -172,3 +172,15 @@ func TestParseMetricValueRejectsNaNInf(t *testing.T) {
 		t.Fatalf("finite value rejected: (%v,%v)", v, ok)
 	}
 }
+
+func TestFetchPodMetricsBlocksRedirects(t *testing.T) {
+	client := &http.Client{Transport: &testhelp.StubTransport{
+		Fn: func(r *http.Request) (*http.Response, error) {
+			resp := testhelp.ProbeResponse(http.StatusFound, "")
+			resp.Header.Set("Location", "http://169.254.169.254/latest/meta-data/")
+			return resp, nil
+		}}}
+	if _, err := FetchPodMetrics(t.Context(), client, "10.1.2.3", 9180, time.Second, 1024); err == nil {
+		t.Fatal("expected FetchPodMetrics to reject 302 redirect")
+	}
+}

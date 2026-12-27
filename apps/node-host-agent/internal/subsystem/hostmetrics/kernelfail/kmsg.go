@@ -40,9 +40,10 @@ const (
 // release the session — the old sync.Map leaked both the entry and
 // the /dev/kmsg fd for the process lifetime.
 type kernelScanState struct {
-	sess       *kmsgSession    // nil until the session is (re)built
-	oomPending *oomKillCtx     // constraint line awaiting its kill line
-	batch      *kmsgWriteBatch // non-nil while draining kmsg/dmesg to coalesce disk writes
+	sess              *kmsgSession    // nil until the session is (re)built
+	oomPending        *oomKillCtx     // constraint line awaiting its kill line
+	batch             *kmsgWriteBatch // non-nil while draining kmsg/dmesg to coalesce disk writes
+	lastCursorContent string          // last persisted kmsg-cursor line to skip redundant writes
 }
 
 // kmsgWriteBatch buffers persistent marker/evidence writes across a single
@@ -234,6 +235,8 @@ func (r *Runner) drainKmsg(ctx context.Context, st *kernelScanState) bool {
 	// clobbering the stored timestamp AND paying WriteFileAtomic's
 	// two fsyncs every scan interval on a quiet node.
 	if maxSeq > sess.seq {
+		sess.seq = maxSeq
+		sess.usec = maxUsec
 		r.writeKmsgCursor(&kmsgCursor{
 			mode: "kmsg", bootID: bootID, seq: maxSeq, usec: maxUsec})
 	}

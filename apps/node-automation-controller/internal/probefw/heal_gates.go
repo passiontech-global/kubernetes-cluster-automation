@@ -67,6 +67,13 @@ func (m maintSnapshot) DaemonSets(ctx context.Context) ([]appsv1.DaemonSet, erro
 // RAM+annotation cooldown, maintenance-mutex scope, and optional fleet
 // heal budget) against the sweep-scoped maintenance verdict and Deps.Policy.
 func (d *Deps) HealAllowed(ctx context.Context, log logr.Logger, opts heal.GateOpts) (proceed, unverifiable bool) {
+	proceed, unverifiable, _ = d.HealAllowedTracked(ctx, log, opts)
+	return proceed, unverifiable
+}
+
+// HealAllowedTracked runs HealAllowed and additionally reports whether a hit
+// was recorded in the unified global disruption budget.
+func (d *Deps) HealAllowedTracked(ctx context.Context, log logr.Logger, opts heal.GateOpts) (proceed, unverifiable, disruptionRecorded bool) {
 	ctx, v := d.sweepHealGate(ctx)
 	opts.Verdict = v
 	if opts.CS == nil {
@@ -81,7 +88,7 @@ func (d *Deps) HealAllowed(ctx context.Context, log logr.Logger, opts heal.GateO
 	if opts.Policy == nil {
 		opts.Policy = d.Policy
 	}
-	return heal.Allowed(ctx, log, opts)
+	return heal.AllowedTracked(ctx, log, opts)
 }
 
 // sweepHealGate resolves the ctx and Verdict for a heal gate: inside
@@ -215,7 +222,7 @@ func (d *Deps) DeletePodHealOutcome(ctx context.Context, log logr.Logger, opts P
 	if opts.Scope == heal.ScopeNode {
 		nodeName = pod.Spec.NodeName
 	}
-	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{
+	proceed, unverifiable, disruptionRecorded := d.HealAllowedTracked(ctx, log, heal.GateOpts{
 		Scope:                  opts.Scope,
 		NodeName:               nodeName,
 		Obj:                    opts.OwnerObj,
@@ -241,11 +248,20 @@ func (d *Deps) DeletePodHealOutcome(ctx context.Context, log logr.Logger, opts P
 		ctx = heal.WithSkipRegistryAuthFreeze(ctx)
 	}
 
+	refundBudget := func() {
+		if opts.SkipBudget || pol.IsDryRunContext(ctx) {
+			return
+		}
+		if disruptionRecorded {
+			pol.RefundGrantForAction(ctx, "delete-pod", now)
+		} else {
+			pol.RefundFleetBudget(ctx, now)
+		}
+	}
+
 	if opts.UseTargetBreaker {
 		if allowed, reason := pol.TryAcquireTarget(opts.Check, targetKey, now); !allowed {
-			if !opts.SkipBudget {
-				pol.RefundGrant(now)
-			}
+			refundBudget()
 			log.Info("DEFER: pod delete target circuit open",
 				"check", opts.Check, "target", targetKey, "reason", reason)
 			return DeleteTargetCircuitOpen
@@ -253,9 +269,7 @@ func (d *Deps) DeletePodHealOutcome(ctx context.Context, log logr.Logger, opts P
 	}
 
 	refund := func() {
-		if !opts.SkipBudget {
-			pol.RefundGrant(now)
-		}
+		refundBudget()
 		if opts.UseTargetBreaker {
 			pol.RefundTarget(opts.Check, targetKey, now)
 		}
@@ -308,9 +322,24 @@ func (d *Deps) DeletePodHealOutcome(ctx context.Context, log logr.Logger, opts P
 	return DeleteApplied
 }
 
-// RefundGrant hands one fleet budget grant back through d.Policy / ctx (L3).
+// RefundGrant hands one fleet budget grant and workload disruption hit back
+// through d.Policy / ctx (L3), guarded against dry-run contexts where
+// HealAllowed consumed no grant.
 func (d *Deps) RefundGrant(ctx context.Context, now time.Time) {
-	heal.ResolvePolicy(ctx, d.Policy).RefundGrant(now)
+	heal.ResolvePolicy(ctx, d.Policy).RefundGrantForAction(ctx, "", now)
+}
+
+// RefundFleetBudget hands one fleet budget grant back through d.Policy / ctx
+// without touching the global disruption budget (for SkipPartitionGuard
+// restore paths or unrecorded disruption hits). No-op under dry-run.
+func (d *Deps) RefundFleetBudget(ctx context.Context, now time.Time) {
+	heal.ResolvePolicy(ctx, d.Policy).RefundFleetBudget(ctx, now)
+}
+
+// RefundGrantForAction hands one fleet budget grant and matching disruption
+// budget bucket grant back through d.Policy / ctx (no-op under dry-run).
+func (d *Deps) RefundGrantForAction(ctx context.Context, action string, now time.Time) {
+	heal.ResolvePolicy(ctx, d.Policy).RefundGrantForAction(ctx, action, now)
 }
 
 // TryAcquireTarget checks and records a target circuit-breaker grant through
@@ -416,7 +445,7 @@ func (d *Deps) EvictPodHeal(ctx context.Context, log logr.Logger, opts PodEvictO
 		nodeName = pod.Spec.NodeName
 	}
 
-	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{
+	proceed, unverifiable, disruptionRecorded := d.HealAllowedTracked(ctx, log, heal.GateOpts{
 		Scope:                  opts.Scope,
 		NodeName:               nodeName,
 		Pod:                    pod,
@@ -439,11 +468,20 @@ func (d *Deps) EvictPodHeal(ctx context.Context, log logr.Logger, opts PodEvictO
 		ctx = heal.WithSkipRegistryAuthFreeze(ctx)
 	}
 
+	refundBudget := func() {
+		if opts.SkipBudget || pol.IsDryRunContext(ctx) {
+			return
+		}
+		if disruptionRecorded {
+			pol.RefundGrantForAction(ctx, "evict-pod", now)
+		} else {
+			pol.RefundFleetBudget(ctx, now)
+		}
+	}
+
 	if opts.UseTargetBreaker {
 		if allowed, reason := pol.TryAcquireTarget(opts.Check, targetKey, now); !allowed {
-			if !opts.SkipBudget {
-				pol.RefundGrant(now)
-			}
+			refundBudget()
 			log.Info("DEFER: pod evict target circuit open",
 				"check", opts.Check, "target", targetKey, "reason", reason)
 			return EvictTargetCircuitOpen
@@ -451,9 +489,7 @@ func (d *Deps) EvictPodHeal(ctx context.Context, log logr.Logger, opts PodEvictO
 	}
 
 	refund := func() {
-		if !opts.SkipBudget {
-			pol.RefundGrant(now)
-		}
+		refundBudget()
 		if opts.UseTargetBreaker {
 			pol.RefundTarget(opts.Check, targetKey, now)
 		}

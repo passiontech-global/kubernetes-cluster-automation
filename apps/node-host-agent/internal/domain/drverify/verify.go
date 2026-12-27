@@ -202,6 +202,7 @@ func defaultPGDump(ctx context.Context, host, port, password, dumpPath string) e
 		_ = os.Remove(dumpPath)
 		return fmt.Errorf("pg_dump %s:%s produced empty dump", host, port)
 	}
+	_ = os.Chmod(dumpPath, 0o600)
 	return nil
 }
 
@@ -304,11 +305,20 @@ func FilterTOCList(toc string) string {
 	return strings.Join(kept, "\n")
 }
 
+const (
+	drVerifyTOCExecTimeout   = 2 * time.Minute
+	drVerifyInitDBTimeout    = 2 * time.Minute
+	drVerifyCreateDBTimeout  = 1 * time.Minute
+	drVerifyPGRestoreTimeout = 15 * time.Minute
+)
+
 func defaultRestoreAndVerifyPGDump(ctx context.Context, scratchDir, dumpPath, dbName string) (int64, int64, error) {
 	if err := VerifyPGDMPHeader(dumpPath); err != nil {
 		return 0, 0, err
 	}
-	tocOut, err := hostexec.RunCombined(ctx, "pg_restore", "-l", dumpPath)
+	tocCtx, tocCancel := context.WithTimeout(ctx, drVerifyTOCExecTimeout)
+	tocOut, err := hostexec.RunCombined(tocCtx, "pg_restore", "-l", dumpPath)
+	tocCancel()
 	if err != nil || len(tocOut) == 0 {
 		return 0, 0, errors.New("pg_restore -l fail: header dump loi")
 	}
@@ -347,19 +357,28 @@ func defaultRestoreAndVerifyPGDump(ctx context.Context, scratchDir, dumpPath, db
 		_ = os.RemoveAll(pgDir)
 	}()
 
-	if out, err := runAsPostgres(ctx, "initdb", "-D", pgDir, "-U", "postgres"); err != nil {
-		return 0, 0, fmt.Errorf("initdb failed: %w: %s", err, hostctx.TailRunes(out, 400))
+	initCtx, initCancel := context.WithTimeout(ctx, drVerifyInitDBTimeout)
+	initOut, err := runAsPostgres(initCtx, "initdb", "-D", pgDir, "-U", "postgres")
+	initCancel()
+	if err != nil {
+		return 0, 0, fmt.Errorf("initdb failed: %w: %s", err, hostctx.TailRunes(initOut, 400))
 	}
 	if err := startScratchPostgres(ctx, pgDir, pgPort); err != nil {
 		return 0, 0, err
 	}
-	if out, err := hostexec.RunCombined(ctx, "createdb", "-h", "127.0.0.1", "-p", portStr, "-U", "postgres", dbName); err != nil {
-		return 0, 0, fmt.Errorf("createdb failed: %w: %s", err, hostctx.TailRunes(out, 400))
+	createCtx, createCancel := context.WithTimeout(ctx, drVerifyCreateDBTimeout)
+	createOut, err := hostexec.RunCombined(createCtx, "createdb", "-h", "127.0.0.1", "-p", portStr, "-U", "postgres", dbName)
+	createCancel()
+	if err != nil {
+		return 0, 0, fmt.Errorf("createdb failed: %w: %s", err, hostctx.TailRunes(createOut, 400))
 	}
-	if out, err := hostexec.RunCombined(ctx, "pg_restore",
+	restoreCtx, restoreCancel := context.WithTimeout(ctx, drVerifyPGRestoreTimeout)
+	restoreOut, err := hostexec.RunCombined(restoreCtx, "pg_restore",
 		"-h", "127.0.0.1", "-p", portStr, "-U", "postgres",
-		"-O", "-x", "-L", listPath, "-d", dbName, dumpPath); err != nil {
-		return 0, 0, fmt.Errorf("pg_restore vao scratch DB fail — dump khong khoi phuc duoc: %w: %s", err, hostctx.TailRunes(out, 400))
+		"-O", "-x", "-L", listPath, "-d", dbName, dumpPath)
+	restoreCancel()
+	if err != nil {
+		return 0, 0, fmt.Errorf("pg_restore vao scratch DB fail — dump khong khoi phuc duoc: %w: %s", err, hostctx.TailRunes(restoreOut, 400))
 	}
 
 	dsn := fmt.Sprintf("postgres://postgres@127.0.0.1:%d/%s?sslmode=disable", pgPort, url.PathEscape(dbName))

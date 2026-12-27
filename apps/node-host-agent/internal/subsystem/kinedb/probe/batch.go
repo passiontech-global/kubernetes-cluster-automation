@@ -70,7 +70,7 @@ func probeBatchSQL(table string) string {
 		"COALESCE((SELECT n_live_tup FROM pg_stat_user_tables WHERE relname=" + tblQ + "),0); " +
 		"SELECT 'idle', COUNT(pid) FROM pg_stat_activity " +
 		"WHERE datname IN ('postgres', 'kine') " +
-		"AND state = 'idle in transaction' " +
+		"AND state IN ('idle in transaction', 'idle in transaction (aborted)') " +
 		"AND state_change < now() - interval '3 minutes'; " +
 		"SELECT 'dead', COALESCE((SELECT n_dead_tup FROM pg_stat_user_tables WHERE relname=" + tblQ + "),0), " +
 		"COALESCE((SELECT n_live_tup FROM pg_stat_user_tables WHERE relname=" + tblQ + "),0); " +

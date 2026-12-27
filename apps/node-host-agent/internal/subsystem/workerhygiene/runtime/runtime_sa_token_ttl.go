@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -167,12 +168,12 @@ func (c *SATokenTTLCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			tokenReadErr = true
 		}
 		for _, tf := range files {
-			if fi, serr := os.Stat(tf); serr == nil && !fi.Mode().IsRegular() {
-				continue
-			}
-			data, err := os.ReadFile(tf)
+			// Open non-blockingly, verify regular file via fstat, and bound
+			// read size (64 KiB covers any valid projected SA JWT) to avoid
+			// Stat-to-ReadFile TOCTOU, FIFO hangs, or unbounded reads.
+			data, err := procfs.ReadRegularBounded(tf, 64*1024)
 			if err != nil {
-				if !os.IsNotExist(err) {
+				if !os.IsNotExist(err) && !strings.Contains(err.Error(), "non-regular file") {
 					tokenReadErr = true
 				}
 				continue

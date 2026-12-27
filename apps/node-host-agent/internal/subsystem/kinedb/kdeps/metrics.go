@@ -49,7 +49,7 @@ type Metrics struct {
 	IdleInTx       prometheus.Gauge
 	IdleInTxAlias  prometheus.Gauge
 	IdleTxTerm     prometheus.Counter
-	IdleTermTotal  int64
+	IdleTermTotal  atomic.Int64
 	DeadTupleRatio prometheus.Gauge
 	XidAge         prometheus.Gauge
 	WalBytes       prometheus.Gauge

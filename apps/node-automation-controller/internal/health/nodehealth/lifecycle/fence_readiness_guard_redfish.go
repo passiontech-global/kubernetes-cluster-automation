@@ -17,16 +17,19 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"path"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/fencecfg"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -37,12 +40,25 @@ import (
 const (
 	fenceProviderRedfish = "redfish"
 
-	fenceReasonSessionFull  = "session_full"
-	fenceReasonCertExpiring = "cert_expiring"
+	fenceReasonSessionFull           = "session_full"
+	fenceReasonSessionTableNearFull  = "session_table_near_full"
+	fenceReasonCertExpiring          = "cert_expiring"
+	redfishEventSessionTableNearFull = "RedfishBMCSessionTableNearFull"
 
-	redfishCertExpiryWarnWindow = 30 * 24 * time.Hour
-	redfishProbeMaxConcurrency  = 4
+	redfishCertExpiryWarnWindow    = 30 * 24 * time.Hour
+	redfishProbeMaxConcurrency     = 4
+	redfishSessionTableNearFullPct = 75
+	defaultRedfishSessionCapacity  = 16
 )
+
+var redfishSessionTableNearFullGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "node_automation_redfish_bmc_session_table_near_full",
+	Help: "1 while a Redfish BMC /redfish/v1/SessionService/Sessions table exceeds 75% of capacity.",
+}, []string{"template", "node"})
+
+func init() {
+	ctrlmetrics.Registry.MustRegister(redfishSessionTableNearFullGauge)
+}
 
 type redfishTemplate struct {
 	obj          *unstructured.Unstructured
@@ -348,13 +364,14 @@ func (g *fenceReadinessGuard) scanRedfishReadiness(
 	readyWorkers []corev1.Node,
 	getSecret fencecfg.SecretGetter,
 	secretCache map[fencecfg.SecretRef]*corev1.Secret,
-) ([]fenceFinding, error) {
+) ([]fenceFinding, map[string]bool, error) {
 	redfishTemplates := parseRedfishTemplates(templates)
 	if len(redfishTemplates) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	var findings []fenceFinding
+	var secretForbidden map[string]bool
 	for i := range redfishTemplates {
 		tmpl := &redfishTemplates[i]
 		matchingWorkers := fencecfg.FilterNodesBySelector(readyWorkers, tmpl.selector)
@@ -362,8 +379,33 @@ func (g *fenceReadinessGuard) scanRedfishReadiness(
 			continue
 		}
 
+		tmplNS := ""
+		if tmpl.obj != nil {
+			tmplNS = tmpl.obj.GetNamespace()
+		}
+		if secErr := validateFenceSecretRefs(tmplNS, tmpl.key, fenceProviderRedfish, tmpl.secretRefs, g.allowedSecretNS); secErr != nil {
+			findings = append(findings, fenceFinding{
+				tmplObj:  tmpl.obj,
+				template: tmpl.key,
+				node:     "",
+				provider: fenceProviderRedfish,
+				reason:   fenceReasonMissingSecret,
+				detail:   secErr.Error(),
+			})
+			continue
+		}
+
 		params, err := resolveRedfishParams(ctx, getSecret, tmpl, secretCache)
 		if err != nil {
+			if errors.Is(err, fencecfg.ErrSecretForbidden) {
+				sc.Log.V(1).Info("SKIP: redfish fence template credential secret read forbidden (403 RBAC)",
+					"template", tmpl.key, "error", err)
+				if secretForbidden == nil {
+					secretForbidden = map[string]bool{}
+				}
+				secretForbidden[tmpl.key] = true
+				continue
+			}
 			if fencecfg.IsSecretConfigError(err) {
 				findings = append(findings, fenceFinding{
 					tmplObj:  tmpl.obj,
@@ -375,7 +417,7 @@ func (g *fenceReadinessGuard) scanRedfishReadiness(
 				})
 				continue
 			}
-			return nil, err
+			return nil, nil, err
 		}
 
 		sharedURL := cmp.Or(strings.TrimSpace(params["api-url"]), strings.TrimSpace(params["ipaddr"]), strings.TrimSpace(params["ip"]))
@@ -462,7 +504,7 @@ func (g *fenceReadinessGuard) scanRedfishReadiness(
 		}
 
 		results := poolx.ForEachBounded(ctx, redfishProbeMaxConcurrency, groups, func(wctx context.Context, grp probeGroup) ([]fenceFinding, error) {
-			return probeRedfishTarget(wctx, sc.Now, tmpl, grp.representative), nil
+			return g.probeRedfishTarget(wctx, sc.Now, tmpl, grp.representative), nil
 		})
 		for idx, res := range results {
 			if len(res.Value) == 0 {
@@ -477,7 +519,7 @@ func (g *fenceReadinessGuard) scanRedfishReadiness(
 		}
 	}
 
-	return findings, nil
+	return findings, secretForbidden, nil
 }
 
 func normalizeRedfishParamKey(raw string) string {
@@ -571,15 +613,28 @@ func buildRedfishTargets(
 	return targets, findings
 }
 
-func probeRedfishTarget(ctx context.Context, now time.Time, tmpl *redfishTemplate, target redfishProbeTarget) []fenceFinding {
+func (g *fenceReadinessGuard) probeRedfishTarget(ctx context.Context, now time.Time, tmpl *redfishTemplate, target redfishProbeTarget) []fenceFinding {
+	caFile, caErr := validateFenceCAFilePath(target.caFile, g.allowedCADirs)
+	if caErr != nil {
+		return []fenceFinding{{
+			tmplObj:  tmpl.obj,
+			template: tmpl.key,
+			node:     target.node,
+			provider: fenceProviderRedfish,
+			reason:   fenceReasonMissingSecret,
+			detail:   fmt.Sprintf("template %s (redfish) invalid ca-file: %v", tmpl.key, caErr),
+		}}
+	}
+
 	client, err := fenceprobe.NewRedfishClient(fenceprobe.RedfishConfig{
-		BaseURL:  target.baseURL,
-		Username: target.username,
-		Password: target.password,
-		SystemID: target.systemID,
-		CAFile:   target.caFile,
-		Insecure: target.insecure,
-		Timeout:  fenceProviderCallTimeout,
+		BaseURL:                target.baseURL,
+		Username:               target.username,
+		Password:               target.password,
+		SystemID:               target.systemID,
+		CAFile:                 caFile,
+		Insecure:               target.insecure,
+		Timeout:                fenceProviderCallTimeout,
+		BlockLoopbackLinkLocal: !g.redfishAllowLoopbackTest,
 	})
 	if err != nil {
 		return []fenceFinding{{
@@ -639,9 +694,93 @@ func probeRedfishTarget(ctx context.Context, now time.Time, tmpl *redfishTemplat
 			reason:   classifyRedfishError(probeErr),
 			detail:   fmt.Sprintf("template %s (redfish) read-only ProbeReadiness failed: %v", tmpl.key, probeErr),
 		})
+	} else if count, capacity, ok := auditRedfishSessionTable(callCtx, client, g.redfishDefaultSessionCap); ok &&
+		capacity > 0 && count*100 > capacity*redfishSessionTableNearFullPct {
+		pct := (count * 100) / capacity
+		findings = append(findings, fenceFinding{
+			tmplObj:     tmpl.obj,
+			template:    tmpl.key,
+			node:        target.node,
+			provider:    fenceProviderRedfish,
+			reason:      fenceReasonSessionTableNearFull,
+			eventReason: redfishEventSessionTableNearFull,
+			detail: fmt.Sprintf("template %s (redfish) BMC session table near full (%d/%d sessions, %d%% > %d%%)",
+				tmpl.key, count, capacity, pct, redfishSessionTableNearFullPct),
+		})
 	}
 
 	return findings
+}
+
+func auditRedfishSessionTable(ctx context.Context, client *fenceprobe.RedfishClient, defaultCapacity int) (count, capacity int, ok bool) {
+	if client == nil || client.HTTPClient() == nil {
+		return 0, 0, false
+	}
+	sessionsObj, err := redfishGetJSON(ctx, client, "/redfish/v1/SessionService/Sessions")
+	if err != nil {
+		return 0, 0, false
+	}
+	count = extractRedfishSessionCount(sessionsObj)
+	capacity = extractRedfishSessionCapacity(sessionsObj)
+	if capacity <= 0 {
+		if svcObj, serr := redfishGetJSON(ctx, client, "/redfish/v1/SessionService"); serr == nil {
+			capacity = extractRedfishSessionCapacity(svcObj)
+		}
+	}
+	if capacity <= 0 {
+		capacity = defaultCapacity
+	}
+	return count, capacity, true
+}
+
+func redfishGetJSON(ctx context.Context, client *fenceprobe.RedfishClient, uriPath string) (map[string]any, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, client.BaseURL()+uriPath, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	if _, err := client.ApplyAuth(ctx, req); err != nil {
+		return nil, err
+	}
+	_, obj, err := fenceprobe.DoJSONObject(client.HTTPClient(), req, fenceprobe.DefaultMaxBodyBytes, false)
+	return obj, err
+}
+
+func extractRedfishSessionCount(obj map[string]any) int {
+	if obj == nil {
+		return 0
+	}
+	count := 0
+	if members, ok := obj["Members"].([]any); ok && len(members) > count {
+		count = len(members)
+	}
+	if rawCount, ok := obj["Members@odata.count"]; ok {
+		if n, parsed := fenceprobe.ToIntAny(rawCount); parsed && n > count {
+			count = n
+		}
+	}
+	return count
+}
+
+func extractRedfishSessionCapacity(obj map[string]any) int {
+	if obj == nil {
+		return 0
+	}
+	for _, k := range []string{"MaxSessions", "MaxNumberOfSessions", "SessionLimit", "MaxSessionCount"} {
+		if n, ok := fenceprobe.ToIntAny(obj[k]); ok && n > 0 {
+			return n
+		}
+	}
+	if oem, ok := obj["Oem"].(map[string]any); ok {
+		for _, v := range oem {
+			if sub, ok := v.(map[string]any); ok {
+				if n := extractRedfishSessionCapacity(sub); n > 0 {
+					return n
+				}
+			}
+		}
+	}
+	return 0
 }
 
 func classifyRedfishError(err error) string {

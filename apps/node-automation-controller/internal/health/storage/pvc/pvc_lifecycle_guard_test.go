@@ -650,8 +650,9 @@ func TestPVCLifecycleExtensionsRefundTargetBreakerAndL1Hold(t *testing.T) {
 		chk := &pvcLifecycleGuardCheck{Deps: p, rwoHealEnabled: true}
 		sctx := probetest.SweepCtx(t.Context(), chk.Deps)
 
+		webDep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web"}}
 		// L1 hold active -> heal.DeletePod defers cleanly without deleting and refunds budget grant.
-		chk.maybeDeleteOldRWOPod(sctx, logr.Discard(), now, "web", pod)
+		chk.maybeDeleteOldRWOPod(sctx, logr.Discard(), now, webDep, pod)
 		if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "old-pod", metav1.GetOptions{}); err != nil {
 			t.Fatalf("L1-held pod should not be deleted, err=%v", err)
 		}
@@ -670,7 +671,7 @@ func TestPVCLifecycleExtensionsRefundTargetBreakerAndL1Hold(t *testing.T) {
 			podLists++
 			return false, nil, nil
 		})
-		chk.maybeDeleteOldRWOPod(sctx2, logr.Discard(), now.Add(time.Minute), "web", pod)
+		chk.maybeDeleteOldRWOPod(sctx2, logr.Discard(), now.Add(time.Minute), webDep, pod)
 		if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "old-pod", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("unheld pod should be deleted, err=%v", err)
 		}

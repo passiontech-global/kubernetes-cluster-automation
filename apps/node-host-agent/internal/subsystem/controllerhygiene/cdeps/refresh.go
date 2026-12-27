@@ -4,6 +4,7 @@
 package cdeps
 
 import (
+	"path/filepath"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
@@ -123,6 +124,19 @@ func (d *Deps) RefreshWatchdogConf() {
 	}
 	if d.Cfg.CCMLeaseLoss.BackendName == strOf(old.APILBBackend, defaultCCMLeaseLossBackend) {
 		d.Cfg.CCMLeaseLoss.BackendName = strOf(wd.APILBBackend, defaultCCMLeaseLossBackend)
+	}
+	joinHost := func(p string) string {
+		if d.Cfg.HostRoot == "" || d.Cfg.HostRoot == "/" {
+			return p
+		}
+		return filepath.Join(d.Cfg.HostRoot, p)
+	}
+	const defaultAPILBSock = "/run/api-local-lb-admin.sock"
+	oldSock := joinHost(strOf(old.APILBSocket, defaultAPILBSock))
+	newSock := joinHost(strOf(wd.APILBSocket, defaultAPILBSock))
+	if d.Cfg.CCMLeaseLoss.SocketPath == oldSock ||
+		(old.APILBSocket == "" && d.Cfg.CCMLeaseLoss.SocketPath == defaultCCMLeaseLossSocket) {
+		d.Cfg.CCMLeaseLoss.SocketPath = newSock
 	}
 	if len(wd.APILBServers) > 0 {
 		d.Cfg.CCMLeaseLoss.Servers = append([]watchdogconf.APIBackend(nil), wd.APILBServers...)

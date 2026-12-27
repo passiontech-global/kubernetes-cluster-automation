@@ -138,7 +138,7 @@ func (g *ciliumDataplaneGrayFailure) cordonWorkerNode(
 		kube.AnnoPreCordonedBy: ciliumGrayFailurePreCordonedValue,
 	})
 	if merr != nil {
-		sc.Deps.RefundGrant(ctx, now)
+		sc.Deps.RefundGrantForAction(ctx, "cordon-cilium-dataplane-gray-failure", now)
 		sc.Deps.IncError(ctx)
 		sc.Log.Error(merr, "cilium gray-failure cordon patch marshal failed", "node", n.Name)
 		return false

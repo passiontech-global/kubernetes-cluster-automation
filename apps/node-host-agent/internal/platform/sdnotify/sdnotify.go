@@ -21,8 +21,51 @@ package sdnotify
 import (
 	"net"
 	"strings"
+	"sync"
 	"time"
 )
+
+var (
+	processSocketMu    sync.Mutex
+	processSocketCount = map[string]int{}
+)
+
+// ClaimProcessSocket marks sock as exclusively owned by the agent's
+// own sd_notify self-watchdog loop so secondary subsystems (such as
+// controllerhygiene's apiserver feeder) do not emit colliding
+// WATCHDOG=1 datagrams to the same systemd unit socket. Call the
+// returned release function when the owner loop exits.
+func ClaimProcessSocket(sock string) func() {
+	if sock == "" {
+		return func() {}
+	}
+	processSocketMu.Lock()
+	processSocketCount[sock]++
+	processSocketMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			processSocketMu.Lock()
+			if processSocketCount[sock] <= 1 {
+				delete(processSocketCount, sock)
+			} else {
+				processSocketCount[sock]--
+			}
+			processSocketMu.Unlock()
+		})
+	}
+}
+
+// IsProcessOwned reports whether sock is currently owned by the
+// agent's primary sd_notify self-watchdog loop.
+func IsProcessOwned(sock string) bool {
+	if sock == "" {
+		return false
+	}
+	processSocketMu.Lock()
+	defer processSocketMu.Unlock()
+	return processSocketCount[sock] > 0
+}
 
 // SocketEnv is the env var name systemd uses to publish the notify
 // socket address — a systemd contract, not a NODE_HOST_AGENT_* knob

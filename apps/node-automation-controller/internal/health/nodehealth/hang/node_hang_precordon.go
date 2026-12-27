@@ -699,12 +699,18 @@ func (p *nodeHangCheck) run(ctx context.Context, sc *probefw.SweepContext) probe
 
 	// Write passes (node_hang_writes.go) — lift our own cordons
 	// first so freed capacity counts toward the 35% ratio, clean
-	// stale stamps, then the ratio-capped cordon pass, then guarded
-	// stateless pod shedding on sustained NodeOverloaded workers.
-	cordoned = p.uncordonCleared(ctx, log, uncordon, cordoned, nodes)
-	p.clearStaleStamps(ctx, log, staleStamp, nodes)
-	p.cordonLatched(ctx, log, &sc.Report, nodes, workers, cordoned, now)
-	p.shedOverloadedNodes(ctx, log, nodes, now)
+	// stale stamps, then the ratio-capped cordon pass, invalidating
+	// the node census once after all three passes so maintenance
+	// gate evaluations share the memoized census before guarded
+	// stateless pod shedding re-reads post-cordon node state.
+	var dirtyUncordon, dirtyStamp, dirtyCordon bool
+	cordoned, dirtyUncordon = p.uncordonCleared(ctx, log, uncordon, cordoned, nodes)
+	dirtyStamp = p.clearStaleStamps(ctx, log, staleStamp, nodes)
+	_, dirtyCordon = p.cordonLatched(ctx, log, &sc.Report, nodes, workers, cordoned, now)
+	if dirtyUncordon || dirtyStamp || dirtyCordon {
+		p.deps.InvalidateNodes(ctx)
+	}
+	p.shedOverloadedNodes(ctx, log, nodes, reports, now)
 	numaWhy := p.reconcileNUMATopologyTaints(ctx, log, nodes, now)
 	// Complete sweep — retire cordon/uncordon series whose node has
 	// now missed two consecutive censuses.

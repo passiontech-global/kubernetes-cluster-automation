@@ -34,7 +34,7 @@ func TestBunPrunerDefaultsPRHalfAndPressureEscalation(t *testing.T) {
 
 	pCrit := ccPruner(t, func(c *Config) { c.statfsFn = ccStatfs(86, 10) })
 	effCrit := pCrit.escalatedLimits("/tmp", logger())
-	if effCrit.BunHighMark != effCrit.BunLowMark || effCrit.BunMaxAge != ccCritFloorAge || effCrit.BunGraceAge != ccCritFloorAge {
+	if effCrit.BunHighMark != effCrit.BunLowMark || effCrit.BunMaxAge != ccCritFloorAge || effCrit.BunGraceAge != ccBunGraceCritFloor {
 		t.Fatalf("DiskCrit bun = (high=%d low=%d age=%v grace=%v)",
 			effCrit.BunHighMark, effCrit.BunLowMark, effCrit.BunMaxAge, effCrit.BunGraceAge)
 	}
@@ -429,4 +429,31 @@ func TestBunInstallActiveFIFODoesNotHang(t *testing.T) {
 		t.Fatalf("Sweep with FIFO .install-lease failed: %v", err)
 	}
 	ccMissing(t, oldPkg)
+}
+
+// TestBunPrunerDiskCritProtectsUnscopedPkgWithinGraceFloor verifies that under
+// DiskCrit (where cfg.BunMaxAge collapses to 5m), unscoped top-level packages
+// aged between 5m and 15m still respect the 15m bunMaxAge floor.
+func TestBunPrunerDiskCritProtectsUnscopedPkgWithinGraceFloor(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("bun-crit-floor"))
+	bunDir := filepath.Join(sc, "bun")
+
+	recentUnscoped := filepath.Join(bunDir, "lodash@4.17.21@@@1")
+	ccFile(t, filepath.Join(recentUnscoped, "index.js"), 4096, 10*time.Minute)
+	ccDir(t, recentUnscoped, 10*time.Minute)
+
+	staleUnscoped := filepath.Join(bunDir, "ancient@1.0.0@@@1")
+	ccFile(t, filepath.Join(staleUnscoped, "index.js"), 4096, 20*time.Minute)
+	ccDir(t, staleUnscoped, 20*time.Minute)
+
+	p := ccPruner(t, func(cfg *Config) {
+		cfg.BunMaxAge = 5 * time.Minute // simulates DiskCrit collapsed max age
+		cfg.BunGraceAge = 15 * time.Minute
+	})
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatalf("Sweep failed: %v", err)
+	}
+	ccPresent(t, filepath.Join(recentUnscoped, "index.js"))
+	ccMissing(t, staleUnscoped)
 }

@@ -465,3 +465,16 @@ func TestW019CiliumIPAMPeakZeroFreePreservesLatchWithoutFalseNonPool(t *testing.
 		}
 	})
 }
+
+func TestCiliumIPAMNonCiliumNodeQuietlyOK(t *testing.T) {
+	e := fixture(t)
+	e.UnixErr = os.ErrNotExist
+	chk := wdepstest.Check[*cilium.CiliumIPAMCheck](e.H, wdeps.CheckCiliumIPAM)
+	chk.Run(t.Context(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCiliumIPAM, "abort")); got != 0 {
+		t.Fatalf("non-Cilium node should not abort, got abort=%v", got)
+	}
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCiliumIPAM, "ok")); got != 1 {
+		t.Fatalf("non-Cilium node should record ok=1, got %v", got)
+	}
+}

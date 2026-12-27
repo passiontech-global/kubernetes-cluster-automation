@@ -30,6 +30,7 @@ import (
 const (
 	ipcacheConsecNeeded   = 2
 	ipcacheMinPodReadyAge = 30 * time.Second
+	ipcacheProbeInterval  = 10 * time.Minute
 	ipcacheEventCooldown  = 30 * time.Minute
 	ipcacheSuspectCadence = 15 * time.Minute
 	ipcacheEventBudget    = "last-cilium-ipcache-event"
@@ -41,9 +42,10 @@ const (
 // CiliumIPCacheCheck detects local Ready pod IPs missing from Cilium's
 // BPF ipcache map across consecutive cycles.
 type CiliumIPCacheCheck struct {
-	d       *wdeps.Deps
-	seq     atomic.Uint64
-	streaks map[netip.Addr]int
+	d           *wdeps.Deps
+	seq         atomic.Uint64
+	streaks     map[netip.Addr]int
+	lastProbeAt time.Time
 }
 
 // Name returns the check label / WD_SIG key.
@@ -88,6 +90,14 @@ func (c *CiliumIPCacheCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 
 	now := c.d.Cfg.Seams.Host.Clock.Now()
+	// Avoid 2m `k0s ctr tasks exec` fork spam on healthy nodes: run on a 10m
+	// cadence when idle (no active missing-IP streak), and probe immediately on
+	// consecutive cycles once a suspect streak is open so confirmation stays fast.
+	if !c.lastProbeAt.IsZero() && len(c.streaks) == 0 &&
+		now.Sub(c.lastProbeAt) >= 0 && now.Sub(c.lastProbeAt) < ipcacheProbeInterval {
+		c.d.CycleResult(wdeps.CheckCiliumIPCache, "ok")
+		return
+	}
 	localIPs := localReadyPodIPs(pods, c.d.Cfg.NodeName, now)
 	if len(localIPs) == 0 {
 		clear(c.streaks)
@@ -109,9 +119,9 @@ func (c *CiliumIPCacheCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 
 	execID := fmt.Sprintf("nha-ipcache-%d-%d", now.UnixNano(), c.seq.Add(1))
-	out, err := c.d.Cfg.Seams.Ctr.ExecOut(ctx,
-		"k0s", "ctr", "-n", "k8s.io", "tasks", "exec", "--exec-id", execID, containerID,
-		"cilium-dbg", "bpf", "ipcache", "list")
+	out, err := c.d.Cfg.Seams.Ctr.ExecOut(ctx, c.d.Cfg.Seams.Ctr.CtrCLIArgv(
+		"tasks", "exec", "--exec-id", execID, containerID,
+		"cilium-dbg", "bpf", "ipcache", "list")...)
 	if err != nil {
 		c.d.State.SuspectLog(wdeps.CheckCiliumIPCache+"-exec-err",
 			fmt.Sprintf("suspect: cilium-ipcache exec failed: %v", err),
@@ -128,6 +138,7 @@ func (c *CiliumIPCacheCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckCiliumIPCache, "abort")
 		return
 	}
+	c.lastProbeAt = now
 
 	if c.streaks == nil {
 		c.streaks = make(map[netip.Addr]int)
@@ -264,8 +275,9 @@ func (c *CiliumIPCacheCheck) vetoBounce(ctx context.Context, pods []kubeutil.Cen
 			unhealthyOtherNodes++
 		}
 	}
-	if totalCiliumNodes == 0 || (unhealthyOtherNodes+1)*100 >= ipcacheMaxFleetPct*totalCiliumNodes {
-		return true, fmt.Sprintf("exceeds <15%% fleet blast-radius cap (unhealthyOther=%d totalCiliumNodes=%d)", unhealthyOtherNodes, totalCiliumNodes)
+	maxAllowed := max(1, (totalCiliumNodes*ipcacheMaxFleetPct)/100)
+	if totalCiliumNodes == 0 || unhealthyOtherNodes+1 > maxAllowed {
+		return true, fmt.Sprintf("exceeds fleet blast-radius cap (unhealthyOther=%d totalCiliumNodes=%d maxAllowed=%d)", unhealthyOtherNodes, totalCiliumNodes, maxAllowed)
 	}
 
 	if c.d.Cfg.Client == nil {

@@ -93,12 +93,21 @@ func (c *pvcLifecycleGuardCheck) auditStatefulPVReclaimDelete(
 	}
 
 	nsExempt := map[string]bool{}
-	if nss, nsErr := c.AllNamespaces(ctx); nsErr == nil {
-		for i := range nss {
-			annos := kube.EffectiveAnnos(ctx, &nss[i])
-			if strings.EqualFold(strings.TrimSpace(annos[annoReclaimDeleteExempt]), "true") {
-				nsExempt[nss[i].Name] = true
-			}
+	nss, nsErr := c.AllNamespaces(ctx)
+	if nsErr != nil {
+		if apierrors.IsForbidden(nsErr) {
+			log.V(1).Info("Namespace list skipped for reclaimPolicy audit (403)", "error", nsErr)
+			reclaimRep.CarryLedgerTo(&c.reclaimDeleteEmitted, "namespace list skipped", summaryRep, nil)
+			return nil, true, false
+		}
+		summaryRep.InfraErr(fmt.Errorf("list namespaces for reclaimPolicy audit: %w", nsErr))
+		reclaimRep.CarryLedgerTo(&c.reclaimDeleteEmitted, "namespace list error", summaryRep, nil)
+		return nil, false, true
+	}
+	for i := range nss {
+		annos := kube.EffectiveAnnos(ctx, &nss[i])
+		if strings.EqualFold(strings.TrimSpace(annos[annoReclaimDeleteExempt]), "true") {
+			nsExempt[nss[i].Name] = true
 		}
 	}
 

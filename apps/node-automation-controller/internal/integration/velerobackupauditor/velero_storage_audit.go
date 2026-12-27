@@ -9,6 +9,7 @@ package velerobackupauditor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -51,9 +52,10 @@ func (a *veleroBackupAuditor) auditBSLs(ctx context.Context,
 	avail := map[string]bool{}
 	defaultBSL := map[string]string{}
 	type bslSecretEntry struct {
-		sec       *corev1.Secret
-		notFound  bool
-		forbidden bool
+		sec          *corev1.Secret
+		notFound     bool
+		forbidden    bool
+		transientErr bool
 	}
 	secretCache := map[string]bslSecretEntry{}
 	err := a.veleroListEach(ctx, veleroBSLGVR,
@@ -84,15 +86,27 @@ func (a *veleroBackupAuditor) auditBSLs(ctx context.Context,
 							log.V(1).Info("velero BSL credential secret read skipped (403)",
 								"bsl", ns+"/"+name, "secret", sk)
 						default:
-							ent = bslSecretEntry{forbidden: true}
-							log.Info("WARN: velero BSL credential secret read failed — skipping",
-								"bsl", ns+"/"+name, "secret", sk, "error", serr)
+							ent = bslSecretEntry{transientErr: true}
+							if ctx.Err() == nil && !errors.Is(serr, context.Canceled) {
+								metrics.IncError(a.queue)
+							}
+							log.Error(serr, "velero BSL credential secret read failed — carrying prior gauge",
+								"bsl", ns+"/"+name, "secret", sk)
 						}
 						secretCache[sk] = ent
 					}
 					switch {
 					case ent.forbidden:
-						// Graceful skip on RBAC 403 or transient read error.
+						// Graceful skip on RBAC 403.
+					case ent.transientErr:
+						// Carry forward previously-emitted credential issue series for
+						// this BSL so a transient Secret GET failure does not silently
+						// drop an active alert.
+						for k, lv := range a.seenBSLCred.Last() {
+							if k.namespace == ns && k.name == name {
+								a.seenBSLCred.Emit(k, lv...)
+							}
+						}
 					case ent.notFound:
 						a.seenBSLCred.Set(veleroBSLCredentialIssueGauge, 1,
 							repoKey{ns, name, veleroBSLCredReasonMissingSecret},
@@ -259,7 +273,9 @@ func (a *veleroBackupAuditor) reinitStaleRepo(ctx context.Context,
 		}
 		log.Error(err, "stale backup repository delete failed",
 			"repo", ns+"/"+name)
-		metrics.IncError(a.queue)
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			metrics.IncError(a.queue)
+		}
 		return
 	}
 	if !executed {
@@ -285,24 +301,26 @@ func (a *veleroBackupAuditor) reverifyDeleteTarget(ctx context.Context,
 	ns, name := obj.GetNamespace(), obj.GetName()
 	live, err := a.dyn.Resource(gvr).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "velero-storage-heal", now)
 		if apierrors.IsNotFound(err) {
 			return nil, metav1.DeleteOptions{}, false
 		}
 		log.Error(err, "live re-get before delete failed — skipping",
 			"kind", kind, "object", ns+"/"+name)
-		metrics.IncError(a.queue)
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			metrics.IncError(a.queue)
+		}
 		return nil, metav1.DeleteOptions{}, false
 	}
 	if live.GetUID() != obj.GetUID() {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "velero-storage-heal", now)
 		log.Info("skip: live UID changed before delete",
 			"kind", kind, "object", ns+"/"+name, "wantUID", obj.GetUID(), "liveUID", live.GetUID())
 		return nil, metav1.DeleteOptions{}, false
 	}
 	livePhase, _ := k8smeta.NestedString(live.Object, "status", "phase")
 	if livePhase != wantPhase {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "velero-storage-heal", now)
 		log.Info("skip: live phase transitioned before delete",
 			"kind", kind, "object", ns+"/"+name, "wantPhase", wantPhase, "livePhase", livePhase)
 		return nil, metav1.DeleteOptions{}, false

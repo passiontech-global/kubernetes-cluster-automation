@@ -182,8 +182,9 @@ func isRunbookMiss(out string) bool {
 }
 
 // lookupOfflineRunbook performs a best-effort bounded offline runbook lookup
-// (<=500ms budget, <=1200 chars redacted) for Telegram fallback messages when
-// HolmesGPT is unavailable. Errors, misses, or timeouts gracefully return "".
+// (<=500ms budget, bounded concurrency semaphore, single cached parse across
+// candidate alert names, <=1200 chars redacted) for Telegram fallback messages
+// when HolmesGPT is unavailable. Errors, misses, or timeouts return "".
 func (b *Bridge) lookupOfflineRunbook(ctx context.Context, job Job) string {
 	rbPath := strings.TrimSpace(b.cfg.RunbookPath)
 	if rbPath == "" {
@@ -214,16 +215,36 @@ func (b *Bridge) lookupOfflineRunbook(ctx context.Context, job Job) string {
 		}
 	}
 
-	lookupFn := b.runbookLookupFn
-	if lookupFn == nil {
-		lookupFn = runbook.LookupAlert
+	if b.runbookSem != nil {
+		select {
+		case b.runbookSem <- struct{}{}:
+		default:
+			logx.For("holmesgpt-bridge").Warn("offline runbook lookup concurrency cap reached; skipping lookup",
+				"source", job.Source,
+				"title", job.Title,
+			)
+			return ""
+		}
 	}
 
+	lookupFn := b.runbookLookupFn
 	lookupCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 
 	resCh := make(chan string, 1)
 	go func() {
+		if b.runbookSem != nil {
+			defer func() { <-b.runbookSem }()
+		}
+		if lookupFn == nil {
+			out, err := runbook.LookupAlertNames(rbPath, candidates)
+			if err != nil || isRunbookMiss(out) {
+				resCh <- ""
+				return
+			}
+			resCh <- out
+			return
+		}
 		for _, name := range candidates {
 			if lookupCtx.Err() != nil {
 				resCh <- ""
@@ -301,10 +322,46 @@ func (b *Bridge) fetchClusterStateContext(ctx context.Context) string {
 	return sanitizeClusterStateContext(string(raw))
 }
 
+func (b *Bridge) recordHolmesFailure(now time.Time) {
+	b.mu.Lock()
+	if b.holmesDownSince.IsZero() {
+		b.holmesDownSince = now
+	}
+	b.mu.Unlock()
+}
+
+func (b *Bridge) recordHolmesSuccess() {
+	b.mu.Lock()
+	b.holmesDownSince = time.Time{}
+	b.mu.Unlock()
+}
+
+func (b *Bridge) shouldBypassHolmesForOutage(job Job, now time.Time) (bool, time.Duration) {
+	if effectiveJobPriority(job) < priorityHigh {
+		return false, 0
+	}
+	b.mu.Lock()
+	downSince := b.holmesDownSince
+	lastCall := b.lastHolmesCallAt
+	b.mu.Unlock()
+	if downSince.IsZero() {
+		return false, 0
+	}
+	downFor := now.Sub(downSince)
+	if downFor <= holmesBypassAfter {
+		return false, 0
+	}
+	// Periodically allow a probe if no HolmesGPT call has been attempted in a long window.
+	if !lastCall.IsZero() && now.Sub(lastCall) >= holmesRecoveryProbeInterval {
+		return false, 0
+	}
+	return true, downFor
+}
+
 func (b *Bridge) handleHolmesRateLimited(ctx context.Context, job Job, cooldownUntil time.Time, reason string) {
 	b.incInvestigation(job.Source, "rate_limited")
 	b.shortenJobDedup(job, cooldownUntil)
-	if isCriticalOrErrorSeverity(job.Severity) || job.StormDigest != "" {
+	if isCriticalOrErrorSeverity(job.Severity) || job.StormDigest != "" || effectiveJobPriority(job) >= priorityHigh {
 		tgCtx, tgCancel := b.telegramDeliveryContext(ctx)
 		defer tgCancel()
 		offlineRB := b.lookupOfflineRunbook(tgCtx, job)
@@ -364,6 +421,25 @@ func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
 		return
 	}
 
+	if bypass, downFor := b.shouldBypassHolmesForOutage(job, b.now()); bypass {
+		reason := fmt.Sprintf("HolmesGPT unavailable >2m (%s); bypassing LLM enrichment for high-priority escalation", downFor.Round(time.Second))
+		tgCtx, tgCancel := b.telegramDeliveryContext(ctx)
+		defer tgCancel()
+		offlineRB := b.lookupOfflineRunbook(tgCtx, job)
+		fallbackBody := buildFallbackBody(reason, job.FallbackSummary, offlineRB)
+		if serr := b.sendTelegramWithFallback(tgCtx, job.Title, fallbackBody, true); serr != nil {
+			b.handleTelegramFailure(ctx, job, "telegram outage-bypass delivery failed", serr)
+			return
+		}
+		b.incInvestigation(job.Source, "llm_bypass")
+		log.Warn("bypassed HolmesGPT for high-priority job during sustained outage",
+			"source", job.Source,
+			"title", job.Title,
+			"down_for", downFor.Round(time.Second).String(),
+		)
+		return
+	}
+
 	if b.cfg.MinInvestigationInterval > 0 && effectiveJobPriority(job) < priorityHigh {
 		b.mu.Lock()
 		lastCall := b.lastHolmesCallAt
@@ -406,6 +482,8 @@ func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
 		}
 		var rlErr *RateLimitError
 		if errors.As(err, &rlErr) {
+			// Single 429s are governed by rateLimitedUntil so a transient rate limit
+			// does not trigger ~8m extra LLM outage bypass after cooldown expires.
 			cooldown, until := b.openRateLimitCooldown(rlErr.RetryAfter)
 			log.Warn("holmesgpt rate limited; cooldown active",
 				"source", job.Source,
@@ -415,6 +493,7 @@ func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
 			b.handleHolmesRateLimited(ctx, job, until, rlErr.Error())
 			return
 		}
+		b.recordHolmesFailure(invEnd)
 		b.incInvestigation(job.Source, "error")
 		log.Warn("holmesgpt investigation failed",
 			"source", job.Source,
@@ -431,6 +510,7 @@ func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
 		return
 	}
 
+	b.recordHolmesSuccess()
 	redactedAnalysis := RedactSensitiveText(analysis)
 	tgBody := redactedAnalysis
 	if job.StormDigest != "" {

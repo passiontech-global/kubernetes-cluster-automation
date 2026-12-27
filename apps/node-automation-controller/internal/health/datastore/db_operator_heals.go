@@ -15,7 +15,7 @@ import (
 
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
-	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -130,20 +130,39 @@ func dbOperatorForLabels(labelSets []map[string]string,
 func (p *statefulMasterlessCheck) healDBOperator(ctx context.Context, d *probefw.Deps, log logr.Logger,
 	sig masterSvc, operator string, now time.Time) {
 	const dbOperatorHealCooldown = 30 * time.Minute
-	deleted := d.BounceOperatorPod(ctx, log, operator, "",
-		func(pods []corev1.Pod) []*corev1.Pod {
-			// The Percona operators answer to two Deployment
-			// spellings (dbOperatorPodPrefixes) — every alias prefix is tried so
-			// a short-name match still finds the long-named pods.
-			target := heal.OldestRunningPod(pods,
-				dbOperatorPodPrefixes(operator)...)
-			if target == nil {
-				return nil
-			}
-			return []*corev1.Pod{target}
-		},
-		&d.Heals, operator, dbOperatorHealCooldown, now)
-	if deleted == 0 {
+	if d.Heals.CooledDown(operator, dbOperatorHealCooldown, now) {
+		return
+	}
+	allPods, err := d.AllPods(ctx)
+	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.Info("SKIP: list pods forbidden (403) — operator heal deferred",
+				"operator", operator, "error", err)
+			return
+		}
+		d.IncError(ctx)
+		log.Info("WARN: list pods failed — operator heal deferred",
+			"operator", operator, "error", err)
+		return
+	}
+	// The Percona operators answer to two Deployment spellings
+	// (dbOperatorPodPrefixes) — every alias prefix is tried so a short-name
+	// match still finds the long-named pods.
+	target := heal.OldestRunningPod(allPods, dbOperatorPodPrefixes(operator)...)
+	if target == nil {
+		return
+	}
+	if !d.DeletePodHeal(ctx, log, probefw.PodHealOpts{
+		Check:             operator,
+		HealKey:           operator,
+		TargetKey:         operator,
+		Pod:               target,
+		Heals:             &d.Heals,
+		Cooldown:          dbOperatorHealCooldown,
+		Now:               now,
+		Scope:             heal.ScopeAny,
+		RefundOnForbidden: true,
+	}) {
 		return
 	}
 	log.Info("DELETE: db operator pod — masterless service, forcing re-election",

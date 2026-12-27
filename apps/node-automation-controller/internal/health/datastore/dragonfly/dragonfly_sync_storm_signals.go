@@ -161,7 +161,7 @@ func (p *dragonflyReplicaSyncStormCheck) evalLinkSeries(
 		// The cooldown keys on the pod's CONTROLLER — the deleted
 		// replica is recreated under a fresh suffix, so a pod-name
 		// key never suppressed the re-heal of the same desync.
-		d.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameDragonflySyncStorm, TargetKey: kube.PodControllerKey(pod), Pod: pod, Cooldown: dragonflySyncHealCool, Now: now})
+		d.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameDragonflySyncStorm, TargetKey: kube.PodControllerKey(pod), Pod: pod, Cooldown: dragonflySyncHealCool, Now: now, RefundOnForbidden: true})
 	}
 	return seenKeep
 }

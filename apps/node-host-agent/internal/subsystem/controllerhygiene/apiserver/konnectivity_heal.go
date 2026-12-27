@@ -69,13 +69,13 @@ func (c *FreezeCheck) probeKonnectivityServer(ctx context.Context) {
 	} else {
 		d.KonnReadyBackends.Set(-1)
 	}
-	c.probeKonnectivityTunnel(ctx, backends, ok)
+	c.probeKonnectivityTunnel(ctx, backends, ok, err != nil)
 	c.probeKonnectivityLeak(ctx, goroutines, goroutinesOK)
 }
 
 // probeKonnectivityTunnel heals a dead/unconnected tunnel (missing UDS or
 // ready_backend_connections==0 for 3 cycles while >=1 Ready worker exists).
-func (c *FreezeCheck) probeKonnectivityTunnel(ctx context.Context, backends float64, ok bool) {
+func (c *FreezeCheck) probeKonnectivityTunnel(ctx context.Context, backends float64, ok, scrapeErr bool) {
 	d := c.d
 	// The ready-backends gauge and the agent UDS are the evidence —
 	// no healthz GET: it fed no verdict (an absent listener on an
@@ -83,7 +83,18 @@ func (c *FreezeCheck) probeKonnectivityTunnel(ctx context.Context, backends floa
 	// per-cycle request was pure waste.
 	sock := filepath.Join(d.Cfg.K0sRunDir, konnUDSRel)
 	_, sockErr := os.Stat(sock)
-	bad := sockErr != nil || (ok && backends == 0)
+	metricsBad := ok && backends == 0
+	if !ok && scrapeErr {
+		// Hung konnectivity-server with a leftover UDS inode times out
+		// :8091/metrics (scrapeErr == true). Count consecutive scrape failures
+		// toward konnBadCycles when the konnectivity-server PID is alive.
+		// A healthy HTTP 200 scrape that merely lacks the metric name
+		// (scrapeErr == false, ok == false) must NOT trigger SIGKILL.
+		if pid, _ := c.konnectivityPID(); pid != 0 {
+			metricsBad = true
+		}
+	}
+	bad := sockErr != nil || metricsBad
 	if bad {
 		c.konnBadCycles++
 	} else {

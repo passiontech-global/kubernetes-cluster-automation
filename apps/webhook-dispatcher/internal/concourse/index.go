@@ -56,25 +56,66 @@ func (c *Client) clock() time.Time {
 // below is written against.
 func (c *Client) since(t time.Time) time.Duration { return c.clock().Sub(t) }
 
-// runFetch executes one index fetch on a caller-detached context and
-// publishes the outcome: success replaces the index/lookup wholesale,
-// failure records the cold-start negative cache and wakes joiners
-// via flight.err. It owns the flight's whole lifecycle — install,
-// clear, done-close — so EVERY caller (starter included) is just a
-// waiter on done; no caller blocks inside fetchIndex itself.
-func (c *Client) runFetch(callerCtx context.Context, flight *fetchFlight,
+// ensureShutdownCtx returns the detached context for a background fetch:
+// unaffected by caller deadlines/cancellation, canceled only by
+// Client.Close during graceful shutdown. Guarded by c.mu so a zero-value
+// Client cannot race between lazy initialization and Close.
+func (c *Client) ensureShutdownCtx() context.Context {
+	c.mu.Lock()
+	if c.shutdownCtx == nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		if c.closed {
+			cancel()
+		}
+		c.shutdownCtx = ctx
+		c.shutdownCancel = cancel
+	}
+	ctx := c.shutdownCtx
+	c.mu.Unlock()
+	return ctx
+}
+
+// startFetchLocked increments activeFetches (creating fetchDone on the
+// 0 -> 1 transition). Caller must hold c.mu.
+func (c *Client) startFetchLocked() {
+	if c.activeFetches == 0 {
+		c.fetchDone = make(chan struct{})
+	}
+	c.activeFetches++
+}
+
+// finishFetchLocked decrements activeFetches (closing fetchDone on the
+// 1 -> 0 transition). Caller must hold c.mu.
+func (c *Client) finishFetchLocked() {
+	c.activeFetches--
+	if c.activeFetches == 0 && c.fetchDone != nil {
+		close(c.fetchDone)
+		c.fetchDone = nil
+	}
+}
+
+// runFetch executes one index fetch on a caller-detached context
+// (canceled only on Client.Close) and publishes the outcome: success
+// replaces the index/lookup wholesale, failure records the cold-start
+// negative cache and wakes joiners via flight.err. It owns the
+// flight's whole lifecycle — install, clear, done-close — so EVERY
+// caller (starter included) is just a waiter on done; no caller blocks
+// inside fetchIndex itself.
+func (c *Client) runFetch(_ context.Context, flight *fetchFlight,
 	prev []Resource, prevUpdated map[pipelineKey]int64,
 	prevFetchedAt time.Time) {
-	// WithoutCancel strips the caller's deadline AND cancellation:
-	// the fetch is shared work — a 7s wait-budget expiring on one
-	// delivery must not abort the fetch other deliveries joined.
+	// Derive from shutdownCtx rather than callerCtx: the fetch is
+	// shared work — a 7s wait-budget expiring on one delivery must not
+	// abort the fetch other deliveries joined, while Client.Close can
+	// still cancel it cleanly during shutdown.
 	fetchCtx, cancel := context.WithTimeout(
-		context.WithoutCancel(callerCtx), fetchFlightBudget)
+		c.ensureShutdownCtx(), fetchFlightBudget)
 	defer cancel()
 	settled := false
 	defer func() {
-		if r := recover(); r != nil {
-			c.mu.Lock()
+		r := recover()
+		c.mu.Lock()
+		if r != nil {
 			if c.flight == flight {
 				c.flight = nil
 			}
@@ -88,7 +129,10 @@ func (c *Client) runFetch(callerCtx context.Context, flight *fetchFlight,
 			}
 			indexFetchErrorsTotal.Inc()
 			indexTeamsFailed.Set(float64(len(c.teams)))
-			c.mu.Unlock()
+		}
+		c.finishFetchLocked()
+		c.mu.Unlock()
+		if r != nil {
 			logger().Error("concourse index fetch panicked",
 				"concourse_url", c.safeBaseURL(), "teams", c.teams, "panic", r)
 		}
@@ -281,6 +325,10 @@ func (c *Client) resources(ctx context.Context, clone bool) ([]Resource, error) 
 			c.mu.Unlock()
 			return nil, err
 		}
+		if c.closed {
+			c.mu.Unlock()
+			return nil, context.Canceled
+		}
 		// No fetch running: stamp the attempt (concurrent callers
 		// hitting the checks above must see a fresh lastAttemptAt
 		// and be served the existing index / join this flight
@@ -291,6 +339,7 @@ func (c *Client) resources(ctx context.Context, clone bool) ([]Resource, error) 
 			c.since(c.lastFullFetchedAt) >= c.maxIncrementalAge()
 		flight := new(fetchFlight{done: make(chan struct{}), forced: fullSweep})
 		c.flight = flight
+		c.startFetchLocked()
 		// fetchIndex only reads prev (it builds its own carry-over
 		// map of value copies), so the current index can be handed
 		// over without a defensive clone.
@@ -481,9 +530,14 @@ func (c *Client) refresh(ctx context.Context, clone bool) ([]Resource, error) {
 		// detached — see runFetch — so this stamp can never be
 		// "restored" by a caller unwind: a started fetch really did
 		// happen.
+		if c.closed {
+			c.mu.Unlock()
+			return nil, context.Canceled
+		}
 		c.lastForceRefreshAt = c.clock()
 		flight := new(fetchFlight{done: make(chan struct{}), forced: true})
 		c.flight = flight
+		c.startFetchLocked()
 		// Same as resources: fetchIndex never mutates prev — no
 		// defensive clone needed.
 		prev := c.index

@@ -198,7 +198,10 @@ func TestLiveSocketDriftFourClassesStreakEventAndRollout(t *testing.T) {
 		&discoveryv1.EndpointSlice{
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace: "apps", Name: "port-svc-slice",
-				Labels: map[string]string{discoveryv1.LabelServiceName: "port-svc"},
+				Labels: map[string]string{
+					discoveryv1.LabelServiceName: "port-svc",
+					discoveryv1.LabelManagedBy:   endpointSliceControllerManagedBy,
+				},
 			},
 			Endpoints: []discoveryv1.Endpoint{{
 				Addresses: []string{"10.0.0.4"},
@@ -1534,7 +1537,10 @@ func TestLiveSocketAuditProbesMultipleReadyPodsDeterministically(t *testing.T) {
 	es := &discoveryv1.EndpointSlice{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "apps", Name: "mix-svc-slice",
-			Labels: map[string]string{discoveryv1.LabelServiceName: "mix-svc"},
+			Labels: map[string]string{
+				discoveryv1.LabelServiceName: "mix-svc",
+				discoveryv1.LabelManagedBy:   endpointSliceControllerManagedBy,
+			},
 		},
 		Endpoints: []discoveryv1.Endpoint{
 			{Addresses: []string{"10.0.0.1"}, TargetRef: &corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "mix-pod-a"}},
@@ -1616,7 +1622,10 @@ func TestLiveSocketAuditProbesMultipleReadyPodsDeterministically(t *testing.T) {
 func TestBuildReadyEndpointsMapDeterministicDualStack(t *testing.T) {
 	ready := true
 	v4Slice := discoveryv1.EndpointSlice{
-		ObjectMeta:  metav1.ObjectMeta{Namespace: "apps", Name: "svc-v4", Labels: map[string]string{discoveryv1.LabelServiceName: "svc"}},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "svc-v4", Labels: map[string]string{
+			discoveryv1.LabelServiceName: "svc",
+			discoveryv1.LabelManagedBy:   endpointSliceControllerManagedBy,
+		}},
 		AddressType: discoveryv1.AddressTypeIPv4,
 		Endpoints: []discoveryv1.Endpoint{{
 			Addresses:  []string{"10.0.0.1"},
@@ -1625,7 +1634,10 @@ func TestBuildReadyEndpointsMapDeterministicDualStack(t *testing.T) {
 		}},
 	}
 	v6Slice := discoveryv1.EndpointSlice{
-		ObjectMeta:  metav1.ObjectMeta{Namespace: "apps", Name: "svc-v6", Labels: map[string]string{discoveryv1.LabelServiceName: "svc"}},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "svc-v6", Labels: map[string]string{
+			discoveryv1.LabelServiceName: "svc",
+			discoveryv1.LabelManagedBy:   endpointSliceControllerManagedBy,
+		}},
 		AddressType: discoveryv1.AddressTypeIPv6,
 		Endpoints: []discoveryv1.Endpoint{{
 			Addresses:  []string{"fd00::1"},
@@ -1634,7 +1646,10 @@ func TestBuildReadyEndpointsMapDeterministicDualStack(t *testing.T) {
 		}},
 	}
 	multiAddrSlice := discoveryv1.EndpointSlice{
-		ObjectMeta:  metav1.ObjectMeta{Namespace: "apps", Name: "svc-multi", Labels: map[string]string{discoveryv1.LabelServiceName: "svc-multi"}},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "svc-multi", Labels: map[string]string{
+			discoveryv1.LabelServiceName: "svc-multi",
+			discoveryv1.LabelManagedBy:   endpointSliceControllerManagedBy,
+		}},
 		AddressType: discoveryv1.AddressTypeIPv6,
 		Endpoints: []discoveryv1.Endpoint{{
 			Addresses:  []string{"fd00::2", "10.0.0.2"},
@@ -1861,5 +1876,33 @@ func TestM7KnownRefServiceWithoutNameOrServedMatchSkipsBlindFallback(t *testing.
 	gotNamedDep, _ := cs.AppsV1().Deployments("apps").Get(ctx, "named-wh-dep", metav1.GetOptions{})
 	if gotNamedDep.Spec.Template.Annotations[kube.RestartedAtAnno] == "" {
 		t.Fatal("known-ref Deployment with Service-name/SAN match must be rolled out")
+	}
+}
+
+func TestLiveSocketAuditPreservesGaugesAndStreaksWhenSecretListForbidden(t *testing.T) {
+	metrics.TLSLiveSocketDrift.Reset()
+	t.Cleanup(metrics.TLSLiveSocketDrift.Reset)
+
+	cs := fake.NewSimpleClientset()
+	a := &certDriftAuditor{cs: cs, now: func() time.Time { return time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC) }}
+	// Seed an active live drift gauge and streak from a prior sweep.
+	a.seenLiveDrift.Begin()
+	a.seenLiveDrift.Emit(liveDriftMetricKey{namespace: "apps", service: "api", secret: "api-tls"}, "apps", "api", "api-tls")
+	metrics.TLSLiveSocketDrift.WithLabelValues("apps", "api", "api-tls").Set(1)
+	a.liveDriftStreak.Hit("apps/api/api-tls")
+
+	// Simulate Check B seeing 403 Forbidden on TLS secret list -> empty secrets + liveRunSecretForbidden=true.
+	a.liveRunSecretSet = true
+	a.liveRunSecretForbidden = true
+	a.liveRunSecretMeta = map[secretMetricKey]tlsSecretMeta{}
+
+	if err := a.auditLiveSockets(ctx); err != nil {
+		t.Fatalf("auditLiveSockets on secret 403: %v", err)
+	}
+	if v := ptestutil.ToFloat64(metrics.TLSLiveSocketDrift.WithLabelValues("apps", "api", "api-tls")); v != 1 {
+		t.Fatalf("TLSLiveSocketDrift pruned on liveRunSecretForbidden: got %v, want 1", v)
+	}
+	if a.liveDriftStreak.Count("apps/api/api-tls") != 1 {
+		t.Fatal("liveDriftStreak was pruned on liveRunSecretForbidden")
 	}
 }

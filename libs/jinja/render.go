@@ -12,6 +12,7 @@ type renderBudget struct {
 	seqOps       int // render-scoped cumulative sequence-filter compare budget
 	seqElems     int // render-scoped cumulative sequence-filter linear element budget
 	flattenSteps int // render-scoped cumulative |flatten walk step counter
+	sortSteps    int // render-scoped cumulative |sort and |min/|max key-walk step counter
 }
 
 func (b *renderBudget) loopStepsPtr() *int {
@@ -40,6 +41,13 @@ func (b *renderBudget) flattenStepsPtr() *int {
 		return nil
 	}
 	return &b.flattenSteps
+}
+
+func (b *renderBudget) sortStepsPtr() *int {
+	if b == nil {
+		return new(int)
+	}
+	return &b.sortSteps
 }
 
 type scope struct {
@@ -168,6 +176,9 @@ type tnode interface {
 type textNode string
 
 func (t textNode) render(_ *scope, b *strings.Builder) error {
+	if b.Len() > maxStringBytes || len(t) > maxStringBytes-b.Len() {
+		return fmt.Errorf("render: output exceeds %d bytes", maxStringBytes)
+	}
 	b.WriteString(string(t))
 	return nil
 }
@@ -336,9 +347,11 @@ func (n forNode) render(s *scope, b *strings.Builder) error {
 	// when the body never references `loop`) and its seven keys are
 	// re-Set (overwrite-in-place, insertion order preserved) per
 	// iteration — a fresh OMap per iteration allocated identical
-	// content every round. The inner.vars["loop"] assignment must STAY
-	// inside the loop: a {% set loop = x %} inside the body writes
-	// this map slot, and the next iteration must re-install the
+	// content every round. Note: capturing `loop` itself in a list
+	// across iterations aliases this single mutated OMap (all entries
+	// reflect the final iteration). The inner.vars["loop"] assignment
+	// must STAY inside the loop: a {% set loop = x %} inside the body
+	// writes this map slot, and the next iteration must re-install the
 	// shared loop OMap. NewOMapCap(7): the seven loop.* keys are
 	// known up front — no grow-realloc on first Set.
 	var loop *OMap

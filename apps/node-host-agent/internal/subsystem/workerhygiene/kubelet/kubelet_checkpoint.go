@@ -182,8 +182,13 @@ func (c *CheckpointCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 
+	type backupPair struct {
+		src string
+		bak string
+	}
 	epoch := c.d.Cfg.Seams.Host.Clock.Now().Unix()
 	var backedUp []string
+	pairs := make([]backupPair, 0, len(files))
 	for _, src := range files {
 		bak := fmt.Sprintf("%s.bak.%d", src, epoch)
 		if err := fsx.CopyFileAtomic(src, bak, 0o600); err != nil {
@@ -193,15 +198,26 @@ func (c *CheckpointCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			c.d.CycleResult(wdeps.CheckKubeletCheckpoint, "abort")
 			return
 		}
+		pairs = append(pairs, backupPair{src: src, bak: bak})
 		backedUp = append(backedUp, filepath.Base(src)+"->"+filepath.Base(bak))
 	}
-	for _, src := range files {
-		if err := os.Remove(src); err != nil && !os.IsNotExist(err) {
+	var removed []backupPair
+	for _, p := range pairs {
+		if err := os.Remove(p.src); err != nil && !os.IsNotExist(err) {
 			c.d.State.AppendLog(fmt.Sprintf(
-				"suspect: kubelet-checkpoint unlink %s failed: %v", src, err))
+				"suspect: kubelet-checkpoint unlink %s failed: %v — restoring %d already-removed checkpoint(s)",
+				p.src, err, len(removed)))
+			for _, prev := range removed {
+				if rerr := fsx.CopyFileAtomic(prev.bak, prev.src, 0o600); rerr != nil {
+					c.d.State.AppendLogWarn(fmt.Sprintf(
+						"suspect: kubelet-checkpoint restore %s -> %s failed: %v",
+						prev.bak, prev.src, rerr))
+				}
+			}
 			c.d.CycleResult(wdeps.CheckKubeletCheckpoint, "abort")
 			return
 		}
+		removed = append(removed, p)
 	}
 
 	c.d.State.RateSpend(kubeletCheckpointResetBudget)

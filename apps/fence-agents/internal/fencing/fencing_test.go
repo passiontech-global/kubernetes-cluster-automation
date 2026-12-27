@@ -112,9 +112,18 @@ func TestMetadataListMonitorReboot(t *testing.T) {
 
 func TestParseArgsInsecureShortFlagsStdinAndDurations(t *testing.T) {
 	spec := testSpec(&fakeSession{state: PowerOn})
+	insecureSpec := testSpec(&fakeSession{state: PowerOn})
+	insecureSpec.Params = append(insecureSpec.Params, ParamSpec{
+		Name: "insecure", LongOpt: "insecure", Default: "false", ContentType: "boolean",
+	})
+
+	// --insecure must be rejected on specs that do not declare it.
+	if _, err := ParseArgs(spec, []string{"--insecure=true", "--plug", "n1"}, nil); err == nil || !strings.Contains(err.Error(), "unknown option") {
+		t.Fatalf("expected unknown option for --insecure on spec without insecure param, got %v", err)
+	}
 
 	for _, val := range []string{"false", "0", "no", "true", "1"} {
-		opts, err := ParseArgs(spec, []string{"--insecure", val, "--plug", "n1"}, nil)
+		opts, err := ParseArgs(insecureSpec, []string{"--insecure", val, "--plug", "n1"}, nil)
 		if err != nil {
 			t.Fatalf("--insecure %s failed: %v", val, err)
 		}
@@ -123,7 +132,7 @@ func TestParseArgsInsecureShortFlagsStdinAndDurations(t *testing.T) {
 		}
 	}
 
-	opts, err := ParseArgs(spec, []string{"--insecure", "-o=off", "-n=node=1"}, nil)
+	opts, err := ParseArgs(insecureSpec, []string{"--insecure", "-o=off", "-n=node=1"}, nil)
 	if err != nil {
 		t.Fatalf("short flags with = failed: %v", err)
 	}

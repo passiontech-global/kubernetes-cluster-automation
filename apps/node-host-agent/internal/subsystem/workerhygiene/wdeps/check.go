@@ -149,6 +149,15 @@ const (
 
 	// Wave 19 (#1): observe-only Cilium runtime socket-LB / CT posture check.
 	CheckCiliumConfigObserve = "cilium-config-observe"
+
+	// Wave 3 (2026 incidents) observe-only checks — appended strictly at the tail.
+	CheckKubeletShutdownInhibit  = "kubelet-shutdown-inhibit"   // P1 #4 GracefulNodeShutdown / logind InhibitDelayMaxSec mismatch
+	CheckCgroupMemoryMaxLivelock = "cgroup-memory-max-livelock" // P2 #6 cgroup v2 memory.max direct-reclaim livelock + memory.min ratio
+	CheckCtrUpgradeReadiness     = "ctr-upgrade-readiness"      // P2 #8 containerd 2.x config/deprecations + hosts.toml mirror fallback
+	CheckKubeletEventedPLEG      = "kubelet-evented-pleg"       // P3 #9 EventedPLEG stream desync metrics/journal audit
+	CheckCtrRuntimeClass         = "ctr-runtimeclass"           // P3 #9 RuntimeClass handler availability audit
+	CheckKubeletHairpin          = "kubelet-hairpin-mode"       // P3 #13 bridge brport/hairpin_mode sysfs audit
+	CheckHostResolvLoop          = "host-resolv-loop"           // P3 #14 host /etc/resolv.conf 127.0.0.53 vs kubelet resolvConf audit
 )
 
 // CycleEnv is the per-cycle shared context Cycle hands to every
@@ -343,6 +352,7 @@ func (e *CycleEnv) MemoPodCgroupMem(dir string, scan func(string) PodCgroupMemSa
 // orphan_pod_volumes, and network_mount_hung within one cycle.
 type MountEntry struct {
 	HasMount     bool
+	Root         string
 	Mountpoint   string
 	SharedGroups []string
 	HasSep       bool

@@ -69,6 +69,11 @@ func measureNodeObjectBreakdown(n *corev1.Node) (nodeObjectBreakdown, error) {
 		condCount:  len(n.Status.Conditions),
 		imageCount: len(n.Status.Images),
 	}
+	// Skip the 5 per-section JSONSize passes when total is below the 512 KiB
+	// warning threshold — per-section contributors are only reported at/above warn.
+	if total < nodeObjectWarnBytes {
+		return b, nil
+	}
 	if len(n.Status.Conditions) > 0 {
 		if sz, sErr := kube.JSONSize(n.Status.Conditions); sErr == nil {
 			b.conditions = sz
@@ -140,6 +145,13 @@ func (p *apiObjectSprawlReportGCCheck) auditKineNodeObjects(
 	nodes, err := p.AllNodes(ctx)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("skip: node size audit forbidden (403)", "error", err)
+			for k, lv := range p.emittedNodeSizes.Last() {
+				nodeSizeRep.Carry(k, lv)
+			}
 			return nil
 		}
 		return fmt.Errorf("list nodes for size audit: %w", err)

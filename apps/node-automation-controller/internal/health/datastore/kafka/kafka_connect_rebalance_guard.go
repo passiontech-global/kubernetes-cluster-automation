@@ -29,6 +29,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -417,6 +418,9 @@ func (c *kafkaConnGuardCheck) evaluateProm(
 
 	var out []kafkaConnFinding
 	for _, s := range res.Samples {
+		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) {
+			continue
+		}
 		st := s.Label("state")
 		if st != "" && (!strings.EqualFold(st, "failed") || s.Value <= 0) {
 			continue

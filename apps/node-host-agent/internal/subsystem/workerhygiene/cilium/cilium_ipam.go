@@ -9,7 +9,9 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -220,8 +222,19 @@ func (c *CiliumIPAMCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 	body, err := c.d.CiliumHealthz(ctx, e)
 	if err != nil {
-		// Socket unreadable — inconclusive: keep counters/latch
-		// (same rule as checkCiliumInitStuck).
+		if errors.Is(err, os.ErrNotExist) {
+			// Non-Cilium node (no cilium socket and no cilium-agent task):
+			// quietly no-op as "ok" instead of aborting every 2m.
+			if tasks, reachable := ciliumAgentTasks(c.d, e); reachable && len(tasks) == 0 {
+				c.Fails = 0
+				c.seenZombies = nil
+				c.d.State.Exit(latchdefs.LatchCiliumIPAMExhausted, nil)
+				c.d.CycleResult(wdeps.CheckCiliumIPAM, "ok")
+				return
+			}
+		}
+		// Socket unreadable on a Cilium node — inconclusive: keep
+		// counters/latch (same rule as checkCiliumInitStuck).
 		c.d.CycleResult(wdeps.CheckCiliumIPAM, "abort")
 		return
 	}

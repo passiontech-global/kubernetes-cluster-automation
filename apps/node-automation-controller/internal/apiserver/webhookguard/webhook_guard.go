@@ -114,35 +114,37 @@ const (
 )
 
 type guardConfig struct {
-	promEndpoint       string
-	promResolver       *promq.EndpointResolver
-	autoDetectProm     bool
-	obsBackendMode     promq.ObsBackendMode
-	errRateThreshold   float64
-	latP99Threshold    float64
-	latencyTripEnabled bool
-	reinvocationBreak  bool
-	kyvernoVerifyBreak bool
-	timeoutClampOn     bool
-	maxTimeoutSeconds  int32
-	extraCriticalNS    []string
+	promEndpoint            string
+	promResolver            *promq.EndpointResolver
+	autoDetectProm          bool
+	obsBackendMode          promq.ObsBackendMode
+	errRateThreshold        float64
+	latP99Threshold         float64
+	latencyTripEnabled      bool
+	reinvocationBreak       bool
+	celMAPReinvocationBreak bool
+	kyvernoVerifyBreak      bool
+	timeoutClampOn          bool
+	maxTimeoutSeconds       int32
+	extraCriticalNS         []string
 }
 
 func configFromEnv() guardConfig {
 	resolver := promq.NewEndpointResolverFromEnv(defaultPromFallbackURL)
 	return guardConfig{
-		promEndpoint:       resolver.ExplicitEndpoint,
-		promResolver:       resolver,
-		autoDetectProm:     resolver.AutoDetect,
-		obsBackendMode:     resolver.Mode,
-		errRateThreshold:   envx.GetenvFloatPositive("WEBHOOK_ERROR_RATE_THRESHOLD", defaultErrorRateThreshold),
-		latP99Threshold:    envx.GetenvFloatPositive("WEBHOOK_LATENCY_P99_SECONDS", defaultLatencyP99Seconds),
-		latencyTripEnabled: envx.Gate("WEBHOOK_LATENCY_BREAKER_TRIP_ENABLED", true),
-		reinvocationBreak:  envx.Gate("NODE_AUTOMATION_WEBHOOK_REINVOCATION_BREAKER_ENABLED", false),
-		kyvernoVerifyBreak: envx.Gate("NODE_AUTOMATION_KYVERNO_VERIFY_IMAGES_BREAKER_ENABLED", false),
-		timeoutClampOn:     envx.Gate("WEBHOOK_TIMEOUT_CLAMP_ENABLED", true),
-		maxTimeoutSeconds:  int32(envx.GetenvIntMin("WEBHOOK_MAX_TIMEOUT_SECONDS", defaultMaxTimeoutSeconds, 1)),
-		extraCriticalNS:    guardstate.ParseExtraCriticalNamespaces(envx.Getenv("CRITICAL_SELF_HEALING_NAMESPACES_EXTRA", "")),
+		promEndpoint:            resolver.ExplicitEndpoint,
+		promResolver:            resolver,
+		autoDetectProm:          resolver.AutoDetect,
+		obsBackendMode:          resolver.Mode,
+		errRateThreshold:        envx.GetenvFloatPositive("WEBHOOK_ERROR_RATE_THRESHOLD", defaultErrorRateThreshold),
+		latP99Threshold:         envx.GetenvFloatPositive("WEBHOOK_LATENCY_P99_SECONDS", defaultLatencyP99Seconds),
+		latencyTripEnabled:      envx.Gate("WEBHOOK_LATENCY_BREAKER_TRIP_ENABLED", true),
+		reinvocationBreak:       envx.Gate("NODE_AUTOMATION_WEBHOOK_REINVOCATION_BREAKER_ENABLED", false),
+		celMAPReinvocationBreak: envx.Gate("NODE_AUTOMATION_CEL_MAP_REINVOCATION_BREAKER_ENABLED", false),
+		kyvernoVerifyBreak:      envx.Gate("NODE_AUTOMATION_KYVERNO_VERIFY_IMAGES_BREAKER_ENABLED", false),
+		timeoutClampOn:          envx.Gate("WEBHOOK_TIMEOUT_CLAMP_ENABLED", true),
+		maxTimeoutSeconds:       int32(envx.GetenvIntMin("WEBHOOK_MAX_TIMEOUT_SECONDS", defaultMaxTimeoutSeconds, 1)),
+		extraCriticalNS:         guardstate.ParseExtraCriticalNamespaces(envx.Getenv("CRITICAL_SELF_HEALING_NAMESPACES_EXTRA", "")),
 	}
 }
 
@@ -182,6 +184,7 @@ func Setup(d shared.Deps) error {
 			"unmeshedRemediation", unmeshed.RemediationEnabled(),
 			"latencyTrip", cfg.latencyTripEnabled,
 			"reinvocationBreaker", cfg.reinvocationBreak,
+			"celMAPReinvocationBreaker", cfg.celMAPReinvocationBreak,
 			"kyvernoVerifyImagesBreaker", cfg.kyvernoVerifyBreak,
 			"timeoutClamp", cfg.timeoutClampOn,
 			"maxTimeoutSeconds", cfg.maxTimeoutSeconds,
@@ -201,6 +204,7 @@ func Setup(d shared.Deps) error {
 			WebhookLatencyP99Seconds:           cfg.latP99Threshold,
 			LatencyBreakerTripEnabled:          cfg.latencyTripEnabled,
 			ReinvocationBreakerEnabled:         cfg.reinvocationBreak,
+			CELMAPReinvocationBreakerEnabled:   cfg.celMAPReinvocationBreak,
 			KyvernoVerifyImagesBreakerEnabled:  cfg.kyvernoVerifyBreak,
 			TimeoutClampEnabled:                cfg.timeoutClampOn,
 			MaxWebhookTimeoutSeconds:           cfg.maxTimeoutSeconds,

@@ -15,25 +15,16 @@ package probe
 
 import (
 	"context"
-	"errors"
 	"strings"
 )
 
-// errPGBCredsUnavailable marks the fallback's "could not even read
-// the ini" exit — the psql attempt is skipped (it could only fail)
-// while the caller's inconclusive-note path still fires.
-var errPGBCredsUnavailable = errors.New("pgbouncer console credentials unavailable")
-
 // pgbouncerCreds reads the pgbouncer console credentials the
 // in-container fallback needs: the first non-empty value among keys
-// (the e2e-auth path asks admin_users then stats_users; the
-// SHOW POOLS path asks stats_users alone — the shell's two call
-// sites differed exactly this way), then that user's password out
-// of userlist.txt's `"user" "hash"` lines. ok=false only when the
-// ini itself cannot be read or no listed key yields a user — a
-// missing userlist or an unparseable password yields "" (the psql
-// attempt then fails exactly like the shell version's empty
-// PGPASSWORD did).
+// (SHOW POOLS asks stats_users; RECONNECT asks admin_users), then
+// that user's password out of userlist.txt's `"user" "hash"` lines.
+// ok=false only when the ini itself cannot be read or no listed key
+// yields a user — a missing userlist or an unparseable password
+// yields "" (the psql attempt then fails like an empty PGPASSWORD).
 func (p *Probe) pgbouncerCreds(ctx context.Context, pgb string,
 	keys ...string) (user, pass string, ok bool) {
 	ini, err := p.d.Exec(ctx, []string{p.d.Cfg.Runtime, "exec", pgb,

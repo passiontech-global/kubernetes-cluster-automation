@@ -73,6 +73,7 @@ func (a *certDriftAuditor) auditTrustBundles(ctx context.Context) error {
 	// The trust-roots ConfigMap is optional — clusters without
 	// linkerd (or a differently-named install) simply skip.
 	var trustRootsPEM []byte
+	cmAbsent := false
 	cm, err := a.cs.CoreV1().ConfigMaps(kube.LinkerdNS).
 		Get(ctx, linkerdTrustRootsCM, metav1.GetOptions{})
 	switch {
@@ -80,7 +81,11 @@ func (a *certDriftAuditor) auditTrustBundles(ctx context.Context) error {
 		trustRootsPEM = []byte(cm.Data[linkerdTrustRootsKey])
 		a.emitTrustBundle(ctx, kube.LinkerdNS, linkerdTrustRootsCM,
 			trustRootsPEM)
-	case !apierrors.IsNotFound(err):
+	case apierrors.IsNotFound(err):
+		cmAbsent = true
+	case apierrors.IsForbidden(err):
+		logf.FromContext(ctx).V(1).Info("skip: Linkerd trust-roots ConfigMap get forbidden (403) — least-privilege RBAC")
+	default:
 		return fmt.Errorf("get linkerd trust-roots configmap: %w", err)
 	}
 
@@ -92,6 +97,10 @@ func (a *certDriftAuditor) auditTrustBundles(ctx context.Context) error {
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			logf.FromContext(ctx).V(1).Info("skip: Linkerd Secret list forbidden (403) — least-privilege RBAC")
+			if cmAbsent {
+				metrics.LinkerdTrustAnchorSkew.Set(0)
+			}
+			a.seenTrustBundles.Prune(metrics.TrustBundleDaysToExpiry.DeleteLabelValues)
 			return nil
 		}
 		return fmt.Errorf("list linkerd secrets: %w", err)
@@ -121,7 +130,7 @@ func (a *certDriftAuditor) auditTrustBundles(ctx context.Context) error {
 		}
 		a.emitTrustBundle(ctx, s.Namespace, s.Name, bundle)
 	}
-	a.auditTrustAnchorSkew(ctx, trustRootsPEM, issuerPEM, issuerSeen)
+	a.auditTrustAnchorSkew(ctx, trustRootsPEM, issuerPEM, issuerSeen, cmAbsent)
 
 	// Prune series for bundles deleted since the last sweep — the
 	// same seen-set lifecycle as the other two gauges.
@@ -158,9 +167,9 @@ func (a *certDriftAuditor) emitTrustBundle(ctx context.Context, ns, name string,
 // parseable X.509" signal, and an unverifiable read must not clear
 // a real skew.
 func (a *certDriftAuditor) auditTrustAnchorSkew(ctx context.Context,
-	trustRootsPEM, issuerPEM []byte, issuerSeen bool) {
+	trustRootsPEM, issuerPEM []byte, issuerSeen, cmAbsent bool) {
 
-	if !issuerSeen {
+	if !issuerSeen || cmAbsent {
 		metrics.LinkerdTrustAnchorSkew.Set(0)
 		return
 	}

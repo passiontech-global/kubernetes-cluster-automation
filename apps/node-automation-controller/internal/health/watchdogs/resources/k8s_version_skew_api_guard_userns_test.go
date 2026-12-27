@@ -7,6 +7,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/version"
 	fakediscovery "k8s.io/client-go/discovery/fake"
@@ -97,5 +98,23 @@ func TestK8sVersionSkewGuardHostUsersCompatibility(t *testing.T) {
 		if ev.Reason != userNSIncompatibleEventReason || ev.Regarding.Name != "userns-bad" {
 			t.Fatalf("unexpected event: %+v", ev)
 		}
+	}
+}
+
+func TestUserNSStaticPVCExplicitEmptyStorageClassNotTreatedAsDefault(t *testing.T) {
+	empty := ""
+	pvcStatic := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "static-claim"},
+		Spec:       corev1.PersistentVolumeClaimSpec{StorageClassName: &empty},
+	}
+	scByName := map[string]*storagev1.StorageClass{
+		"default-nfs": {
+			ObjectMeta:  metav1.ObjectMeta{Name: "default-nfs"},
+			Provisioner: "nfs.csi.k8s.io",
+		},
+	}
+	nonIDMap := parseLowerCommaSet(defaultUserNSNonIDMapProvisioners)
+	if prov, bad := pvcNonIDMapProvisioner(pvcStatic, nil, scByName, "default-nfs", nonIDMap); bad {
+		t.Fatalf("static PV with *StorageClassName==\"\" must NOT fall back to defaultSC, got (%q, true)", prov)
 	}
 }

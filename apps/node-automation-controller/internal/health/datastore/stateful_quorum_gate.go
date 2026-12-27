@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -135,7 +134,10 @@ func (st *statefulQuorumState) run(ctx context.Context, sc *probefw.SweepContext
 		return st.failClosedOnCoreErr(ctx, sc, "statefulset list error", "list_statefulsets", fmt.Errorf("list statefulsets: %w", err), now)
 	}
 
-	nsLabels, nsAnnos := loadNamespacePolicies(ctx, sc.Deps)
+	nsLabels, nsAnnos, nsErr := loadNamespacePolicies(ctx, sc.Deps)
+	if nsErr != nil && st.criticalOnly {
+		return st.failClosedOnCoreErr(ctx, sc, "namespace list error", "list_namespaces", fmt.Errorf("list namespaces: %w", nsErr), now)
+	}
 	installedCRDs, crdKnown, crdErr := loadInstalledCRDs(ctx, sc.Deps)
 	if crdErr != nil {
 		return st.failClosedOnCoreErr(ctx, sc, "crd list error", "list_crds", fmt.Errorf("list crds: %w", crdErr), now)
@@ -264,7 +266,7 @@ func (st *statefulQuorumState) run(ctx context.Context, sc *probefw.SweepContext
 		}
 		if st.initialized && !st.clusterSafe {
 			for _, r := range st.lastUnsafeReasons {
-				if !slices.Contains(unsafeReasons, r) {
+				if !strings.HasPrefix(r, "scan_unverifiable:") && !slices.Contains(unsafeReasons, r) {
 					unsafeReasons = append(unsafeReasons, r)
 					sc.Report.Find(r)
 				}
@@ -303,7 +305,7 @@ func (st *statefulQuorumState) failClosedOnCoreErr(
 	reasons := []string{"scan_unverifiable: " + reason + ": " + err.Error()}
 	if st.initialized && !st.clusterSafe {
 		for _, r := range st.lastUnsafeReasons {
-			if !slices.Contains(reasons, r) {
+			if !strings.HasPrefix(r, "scan_unverifiable:") && !slices.Contains(reasons, r) {
 				reasons = append(reasons, r)
 			}
 		}
@@ -426,21 +428,21 @@ func isQuorumCritical(m map[string]string) bool {
 	return false
 }
 
-func loadNamespacePolicies(ctx context.Context, d *probefw.Deps) (labelsByNS, annosByNS map[string]map[string]string) {
+func loadNamespacePolicies(ctx context.Context, d *probefw.Deps) (labelsByNS, annosByNS map[string]map[string]string, err error) {
 	labelsByNS = map[string]map[string]string{}
 	annosByNS = map[string]map[string]string{}
 	if d.CS == nil {
-		return labelsByNS, annosByNS
+		return labelsByNS, annosByNS, nil
 	}
 	nss, err := d.AllNamespaces(ctx)
 	if err != nil {
-		return labelsByNS, annosByNS
+		return labelsByNS, annosByNS, err
 	}
 	for i := range nss {
 		labelsByNS[nss[i].Name] = nss[i].Labels
 		annosByNS[nss[i].Name] = nss[i].Annotations
 	}
-	return labelsByNS, annosByNS
+	return labelsByNS, annosByNS, nil
 }
 
 func loadInstalledCRDs(ctx context.Context, d *probefw.Deps) (map[string]bool, bool, error) {
@@ -449,7 +451,9 @@ func loadInstalledCRDs(ctx context.Context, d *probefw.Deps) (map[string]bool, b
 	}
 	crds, err := d.AllCRDs(ctx)
 	if err != nil {
-		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
+		// Fail closed on 403 Forbidden (and any non-CRDAbsent error) so RBAC
+		// denial can never silently turn stateful drain safety green.
+		if kube.IsCRDAbsent(err) {
 			return nil, false, nil
 		}
 		return nil, false, err
@@ -468,7 +472,9 @@ func loadInstalledCRDs(ctx context.Context, d *probefw.Deps) (map[string]bool, b
 func listEngineCRs(ctx context.Context, d *probefw.Deps, gvr schema.GroupVersionResource) ([]unstructured.Unstructured, error) {
 	items, err := d.SafeAllUnstructured(ctx, gvr)
 	if err != nil {
-		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
+		// Fail closed on 403 Forbidden for an installed CRD so unverifiable
+		// stateful quorum never permits node drains.
+		if kube.IsCRDAbsent(err) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("list %s: %w", gvr.Resource, err)

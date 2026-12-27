@@ -154,7 +154,7 @@ func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string
 		// reservation per pod inside heal.EvictPodNotFound -> EvictPod.
 		deployKey := corednsNS + "/Deployment/coredns"
 		if !kube.TryReserveWorkloadKey(ctx, deployKey) {
-			pol.RefundGrant(gateNow)
+			pol.RefundGrantForAction(ctx, "coredns-stale-recover", gateNow)
 			log.Info("SKIP restart: workload disruption slot already spent this sweep")
 			return nil
 		}
@@ -169,7 +169,7 @@ func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string
 		var doc map[string]any
 		if err := json.Unmarshal(kube.RestartTemplatePatch(gateNow), &doc); err != nil {
 			kube.ReleaseWorkloadKey(ctx, deployKey)
-			pol.RefundGrant(gateNow)
+			pol.RefundGrantForAction(ctx, "coredns-stale-recover", gateNow)
 			return fmt.Errorf("render restart patch: %w", err)
 		}
 		doc["metadata"] = map[string]any{
@@ -178,7 +178,7 @@ func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string
 		patch, err := json.Marshal(doc)
 		if err != nil {
 			kube.ReleaseWorkloadKey(ctx, deployKey)
-			pol.RefundGrant(gateNow)
+			pol.RefundGrantForAction(ctx, "coredns-stale-recover", gateNow)
 			return err
 		}
 		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
@@ -254,7 +254,7 @@ func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string
 			w.podHeals.Stamp(coolKey, gateNow)
 		}
 		if deleted == 0 {
-			pol.RefundGrant(gateNow)
+			pol.RefundGrantForAction(ctx, "coredns-stale-recover", gateNow)
 			if evictErr != nil {
 				return evictErr
 			}
@@ -298,33 +298,6 @@ func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string
 // same 10m freshness window the other heartbeat-gated condition
 // consumers use (mesh watchdog's ciliumIPAMCondHeartbeatMax).
 const watchCacheWedgedHeartbeatMax = 10 * time.Minute
-
-// watchCacheWedgedNode returns the name of the first node holding a
-// FRESH ApiserverWatchCacheWedged=True, or "" when none does — the
-// coredns-stale-watchdog's defer signal while the apiserver serves
-// stale watch-cache reads. A frozen heartbeat means the reporter
-// that owned the True is dead (a zombie the node-condition-sweeper
-// clears), so it does not count.
-func (w *coreDNSWatchdog) watchCacheWedgedNode(ctx context.Context) (string, error) {
-	// Direct apiserver read, NOT the informer cache: this gate only
-	// runs when CoreDNS is already proven stale, which is exactly
-	// when an ApiserverWatchCacheWedged=True condition is live — and
-	// a wedged watch cache freezes the informer cache too, so the
-	// cached read would never see the condition it exists to check.
-	nodes, err := kube.ListNodes(ctx, w.cs)
-	if err != nil {
-		return "", err
-	}
-	now := w.now.Now()
-	for i := range nodes {
-		c := kube.NodeCondition(&nodes[i], nodecond.ApiserverWatchCacheWedged)
-		if c != nil && c.Status == corev1.ConditionTrue &&
-			kube.CondHeartbeatLive(c, watchCacheWedgedHeartbeatMax, now) {
-			return nodes[i].Name, nil
-		}
-	}
-	return "", nil
-}
 
 // apiserverDegradedReason checks both node-level control-plane wedge/quorum
 // conditions and apiserver-endpoint-guard's default/kubernetes EndpointSlice /

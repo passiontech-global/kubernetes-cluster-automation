@@ -343,7 +343,7 @@ func (c *ciliumBPFMapPressureCheck) reconcileCiliumCTGCTaints(
 		case readyWorkers < ciliumCTGCMinReadyWorkers:
 			sc.Log.Info("skip cilium CT GC soft taint: ready worker fleet below minimum",
 				"readyWorkers", readyWorkers, "min", ciliumCTGCMinReadyWorkers)
-		case affectedWorkers*100 > readyWorkers*ciliumCTGCMaxFleetPct:
+		case affectedWorkers >= 2 && affectedWorkers*100 > readyWorkers*ciliumCTGCMaxFleetPct:
 			sc.Log.Info("VETO: cilium CT GC soft taint aborted — >20% of ready worker fleet stalling or tainted",
 				"affectedWorkers", affectedWorkers, "readyWorkers", readyWorkers)
 			pol.Escalate(ctx, heal.EscalationEvent{
@@ -382,6 +382,7 @@ func (c *ciliumBPFMapPressureCheck) reconcileCiliumCTGCTaints(
 					Scope:    heal.ScopeAny,
 					NodeName: n.Name,
 					Obj:      n,
+					Action:   "taint-cilium-ct-gc-stall",
 					Heals:    &c.ctGCTaintHeals,
 					Key:      healKey,
 					Cooldown: ciliumCTGCTaintCooldown,
@@ -399,7 +400,7 @@ func (c *ciliumBPFMapPressureCheck) reconcileCiliumCTGCTaints(
 				}
 				targetKey := "ct-gc/" + n.Name
 				if allowed, reason := sc.Deps.TryAcquireTarget(ctx, CheckNameCiliumBPFMapPressure, targetKey, sc.Now); !allowed {
-					sc.Deps.RefundGrant(ctx, sc.Now)
+					sc.Deps.RefundGrantForAction(ctx, "taint-cilium-ct-gc-stall", sc.Now)
 					sc.Log.Info("DEFER: cilium CT GC soft taint target circuit open", "node", n.Name, "reason", reason)
 					continue
 				}
@@ -416,6 +417,10 @@ func (c *ciliumBPFMapPressureCheck) reconcileCiliumCTGCTaints(
 					return kube.TaintNode(pctx, sc.Deps.CS, n.Name, ciliumCTGCStallTaintKey, ciliumCTGCStallTaintVal, corev1.TaintEffectPreferNoSchedule)
 				})
 				if perr != nil {
+					if apierrors.IsForbidden(perr) {
+						sc.Log.Info("SKIP: cilium CT GC soft taint forbidden (403)", "node", n.Name, "error", perr)
+						continue
+					}
 					sc.Deps.IncError(ctx)
 					sc.Log.Error(perr, "cilium CT GC soft taint failed", "node", n.Name)
 					continue
@@ -471,6 +476,10 @@ func (c *ciliumBPFMapPressureCheck) reconcileCiliumCTGCTaints(
 			return kube.UntaintNode(pctx, sc.Deps.CS, n.Name, ciliumCTGCStallTaintKey)
 		})
 		if perr != nil {
+			if apierrors.IsForbidden(perr) {
+				sc.Log.Info("SKIP: cilium CT GC untaint forbidden (403)", "node", n.Name, "error", perr)
+				continue
+			}
 			sc.Deps.IncError(ctx)
 			sc.Log.Error(perr, "cilium CT GC untaint failed", "node", n.Name)
 			continue

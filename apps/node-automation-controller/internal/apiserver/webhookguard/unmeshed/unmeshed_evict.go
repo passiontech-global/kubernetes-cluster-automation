@@ -15,6 +15,7 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
@@ -182,7 +183,7 @@ func (a *Auditor) evictCandidates(ctx context.Context, g *guardstate.Guard,
 			// exactly once, symmetric with heal.EvictPodV's per-pod
 			// refund. Real API failures keep their grant (an
 			// attempted write is not a free retry).
-			heal.ResolvePolicy(ctx, nil).RefundGrant(now)
+			heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "evict-unmeshed-pod", now)
 			if notFound {
 				// The pod vanished between census and evict — an
 				// ordinary race, not a PDB/L1/quorum refusal. Keep
@@ -195,6 +196,12 @@ func (a *Auditor) evictCandidates(ctx context.Context, g *guardstate.Guard,
 			continue
 		}
 		if err != nil {
+			if apierrors.IsForbidden(err) {
+				heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "evict-unmeshed-pod", now)
+				log.Info("SKIP: unmeshed pod eviction forbidden (403 RBAC) — keeping pod alive",
+					"pod", p.Namespace+"/"+p.Name, "error", err)
+				continue
+			}
 			// A real API failure is an absorbed sub-failure —
 			// metered, never returned; its grant stays spent.
 			log.Error(err, "unmeshed pod eviction failed", "pod", p.Namespace+"/"+p.Name)

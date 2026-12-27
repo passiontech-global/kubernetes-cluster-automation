@@ -96,7 +96,10 @@ var tcpStateNames = []struct {
 func (c *Collector) collectTCPCensus(ch chan<- prometheus.Metric, sc scrapeCtx) {
 	census, ok := sc.tcpCensus, sc.tcpCensusOK
 	if sc.tcpCensusFresh {
-		census, ok = c.refreshTCPCensus(true)
+		// Standalone mode uses the 60s TCP table cache (force=false) instead of
+		// dumping NETLINK_SOCK_DIAG on every WriteTextfile tick; non-standalone
+		// synchronous WriteTextfile calls keep fresh=true semantics.
+		census, ok = c.refreshTCPCensus(!c.cfg.Standalone)
 	}
 	if !ok {
 		return

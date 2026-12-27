@@ -92,7 +92,7 @@ func (p *Pruner) trimOpenBucketFilesToTarget(ctx context.Context, dirRoot *os.Ro
 		if err := unlinkRootNoFollow(dirRoot, f.path, 0); err == nil {
 			deleted++
 			freed += f.size
-			p.filesDeleted.WithLabelValues(bucket).Inc()
+			p.filesDeleted.WithLabelValues(canonicalFilesDeletedBucket(bucket)).Inc()
 			p.bytesFreed.Add(float64(f.size))
 		} else {
 			failed++
@@ -231,7 +231,7 @@ func (p *Pruner) collectAndAgePruneGradleWrapper(ctx context.Context, gradleRoot
 			}
 			cycle.Heartbeat(ctx)
 			if now.Sub(modTime) > maxAge {
-				if rerr := removeTreeRoot(distSubRoot, he.Name()); rerr == nil {
+				if rerr := removeTreeRootCtx(ctx, distSubRoot, he.Name()); rerr == nil {
 					p.filesDeleted.WithLabelValues("gradle").Inc()
 					p.bytesFreed.Add(float64(hsz))
 					log.Info("gradle: expired wrapper dist removed",
@@ -355,7 +355,7 @@ func (p *Pruner) collectAndAgePruneGradleCaches(ctx context.Context, gradleRoot 
 		if now.Sub(verMod) > maxAge {
 			vsz := diskUsageRoot(ctx, verRoot)
 			_ = verRoot.Close()
-			if rerr := removeTreeRoot(cachesRoot, name); rerr == nil {
+			if rerr := removeTreeRootCtx(ctx, cachesRoot, name); rerr == nil {
 				p.filesDeleted.WithLabelValues("gradle").Inc()
 				p.bytesFreed.Add(float64(vsz))
 				log.Info("gradle: expired cache dir removed",
@@ -383,7 +383,7 @@ func (p *Pruner) collectAndAgePruneGradleCaches(ctx context.Context, gradleRoot 
 					hsz := diskUsageRoot(ctx, hRoot)
 					_ = hRoot.Close()
 					if now.Sub(hMod) > maxAge {
-						if rerr := removeTreeRoot(trRoot, he.Name()); rerr == nil {
+						if rerr := removeTreeRootCtx(ctx, trRoot, he.Name()); rerr == nil {
 							p.filesDeleted.WithLabelValues("gradle").Inc()
 							p.bytesFreed.Add(float64(hsz))
 							continue
@@ -496,7 +496,7 @@ func (p *Pruner) pruneGradleRoot(ctx context.Context, scRoot *os.Root, cfg Confi
 			if !u.isWrap && cacheRemaining <= 1 {
 				continue
 			}
-			if rerr := removeTreeRoot(u.parent, u.rel); rerr == nil {
+			if rerr := removeTreeRootCtx(ctx, u.parent, u.rel); rerr == nil {
 				if u.isWrap {
 					wrapRemaining--
 				} else {

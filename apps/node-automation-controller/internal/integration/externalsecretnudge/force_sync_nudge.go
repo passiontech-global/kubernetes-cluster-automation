@@ -13,9 +13,11 @@
 package externalsecretnudge
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -32,6 +34,11 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
+
+// esForceSyncMaxPerSweep bounds force-sync annotation patches per sweep so a
+// large backlog of stuck ExternalSecrets drains smoothly instead of hammering
+// the apiserver / ESO reconcile queue in one burst.
+const esForceSyncMaxPerSweep = 20
 
 // nudge stamps force-sync on every eligible ExternalSecret Ready=
 // False for longer than esStuckAge, at most once per esNudgeCooldown.
@@ -155,12 +162,37 @@ func (n *externalSecretNudge) nudge(ctx context.Context, recovered, anyReady boo
 		return nil
 	}
 
-	nudgedNow := 0
+	// Deterministic order over RV="0" lists so capped sweeps drain the same
+	// subset consistently across retries.
+	ordered := make([]*unstructured.Unstructured, len(list.Items))
 	for i := range list.Items {
+		ordered[i] = &list.Items[i]
+	}
+	slices.SortFunc(ordered, func(a, b *unstructured.Unstructured) int {
+		if c := cmp.Compare(a.GetNamespace(), b.GetNamespace()); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.GetName(), b.GetName())
+	})
+
+	const (
+		esForceSyncMaxForbiddenPerNS    = 3
+		esForceSyncMaxForbiddenPerSweep = 20
+	)
+	nudgedNow := 0
+	forbiddenTotal := 0
+	forbiddenPerNS := map[string]int{}
+	for _, es := range ordered {
 		if ctx.Err() != nil {
 			break
 		}
-		es := &list.Items[i]
+		if nudgedNow >= esForceSyncMaxPerSweep {
+			log.Info("SKIP rest: force-sync nudge cap reached", "cap", esForceSyncMaxPerSweep)
+			break
+		}
+		if forbiddenPerNS[es.GetNamespace()] >= esForceSyncMaxForbiddenPerNS {
+			continue
+		}
 		key := es.GetNamespace() + "/" + es.GetName()
 		c, _ := k8smeta.ConditionOf(es.Object, "Ready")
 		if c.Status != "False" {
@@ -246,6 +278,21 @@ func (n *externalSecretNudge) nudge(ctx context.Context, recovered, anyReady boo
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 				break
+			}
+			if apierrors.IsNotFound(err) {
+				log.Info("skip: ExternalSecret vanished before force-sync patch", "es", key)
+				continue
+			}
+			if apierrors.IsForbidden(err) {
+				forbiddenPerNS[es.GetNamespace()]++
+				forbiddenTotal++
+				log.V(1).Info("skip: force-sync patch forbidden (403) — least-privilege RBAC",
+					"es", key, "nsForbidden", forbiddenPerNS[es.GetNamespace()])
+				if forbiddenTotal >= esForceSyncMaxForbiddenPerSweep {
+					log.V(1).Info("SKIP rest: force-sync forbidden cap reached", "cap", esForceSyncMaxForbiddenPerSweep)
+					break
+				}
+				continue
 			}
 			// Tolerated per-ES failure: absorbed (log + continue,
 			// nil return) so it never reaches the periodic wrapper —

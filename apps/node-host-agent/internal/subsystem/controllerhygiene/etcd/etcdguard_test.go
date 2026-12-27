@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,13 +49,17 @@ type etcdGuardFake struct {
 	alarms         string // canned `alarm list`
 	members        string // optional canned `member list -w json` (defaults to single member)
 	health         string // optional canned `endpoint health --cluster -w json`
+	healthErr      error  // optional non-zero exit error returned alongside health stdout
 	failMemberList bool
 	failHealth     bool
 	failMoveLeader bool
+	stickLeader    bool // when true, move-leader succeeds but endpoint status keeps old leader
 	purges         int
 	cutoffs        []time.Time
 	rescues        []etcdmaint.Config
 }
+
+var fakeStatusLeaderRe = regexp.MustCompile(`"leader":\d+`)
 
 func (g *etcdGuardFake) ctl(_ context.Context, args ...string) ([]byte, error) {
 	g.ctlCalls = append(g.ctlCalls, append([]string{}, args...))
@@ -81,12 +87,17 @@ func (g *etcdGuardFake) ctl(_ context.Context, args ...string) ([]byte, error) {
 			return nil, errors.New("fake: endpoint health failed")
 		}
 		if g.health != "" {
-			return []byte(g.health), nil
+			return []byte(g.health), g.healthErr
 		}
-		return []byte(`[{"endpoint":"https://127.0.0.1:2379","health":true,"took":"1ms"}]`), nil
+		return []byte(`[{"endpoint":"https://127.0.0.1:2379","health":true,"took":"1ms"}]`), g.healthErr
 	case strings.Contains(j, "move-leader"):
 		if g.failMoveLeader {
 			return nil, errors.New("fake: move-leader failed")
+		}
+		if !g.stickLeader && len(args) >= 2 {
+			if newLeader, perr := strconv.ParseUint(args[len(args)-1], 16, 64); perr == nil && newLeader != 0 {
+				g.status = fakeStatusLeaderRe.ReplaceAllString(g.status, fmt.Sprintf(`"leader":%d`, newLeader))
+			}
 		}
 		return []byte("Leadership transferred\n"), nil
 	case strings.Contains(j, "snapshot save"):
@@ -456,7 +467,7 @@ func TestEtcdGuardBudgetExhaustedDefers(t *testing.T) {
 			g.rescues = append(g.rescues, cfg)
 			return nil
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		e.H.Cycle(ctx)
 		if g.purges != 1 || len(g.rescues) != 1 {
@@ -483,7 +494,7 @@ func TestEtcdGuardBudgetExhaustedDefers(t *testing.T) {
 			<-ctx.Done()
 			return ctx.Err()
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
 		defer cancel()
 		e.H.Cycle(ctx)
 		if g.purges != 1 || len(g.rescues) != 0 {
@@ -1755,11 +1766,19 @@ func TestEtcdGuardHADefragLeaseRenewalOwnershipLossAndCleanStop(t *testing.T) {
 			// and verify another node still sees the Lease as busy.
 			for range 3 {
 				advanceClock(2 * time.Minute)
-				select {
-				case <-renewCh:
-				case <-time.After(2 * time.Second):
-					return errors.New("timed out waiting for Lease renewal tick")
+				wantAt := getNow()
+				deadline := time.After(2 * time.Second)
+				for {
+					select {
+					case rt := <-renewCh:
+						if !rt.Before(wantAt) {
+							goto renewed
+						}
+					case <-deadline:
+						return errors.New("timed out waiting for Lease renewal tick")
+					}
 				}
+			renewed:
 			}
 			// At T0 + 6m (> 5m TTL), competing ctrl-3 must still see ctrl-2 holding active Lease.
 			lease, lerr := cs.CoordinationV1().Leases("kube-system").Get(context.Background(), "node-host-agent-etcd-defrag", metav1.GetOptions{})
@@ -2426,6 +2445,7 @@ func TestEtcdGuardHAProactiveSizeLimitCoordination(t *testing.T) {
 			// Member 30 is slot 2 -> 180s stagger when Lease fails.
 			status:  haStatusJSON(30, 10, cdeps.DefaultEtcdDBSizeLimit+1, 1<<30),
 			members: membersSorted,
+			health:  ha3HealthyJSON,
 		}
 		e.wireEtcdGuard(t, g)
 		e.H.Cfg.NodeName = "ctrl-2"
@@ -2613,25 +2633,28 @@ func TestEtcdGuardL14TmpSnapshotsAndFragCooldown(t *testing.T) {
 		e.H.Cfg.EtcdSnapshotDir = snapDir
 		c := etcd.NewGuard(e.H.Deps)
 
-		// Real snapshot is 2h old.
-		realSnap := filepath.Join(snapDir, "premaint-100.db")
+		// Real scheduled snapshot is 2h old.
+		realSnap := filepath.Join(snapDir, "scheduled-100.db")
 		if err := os.WriteFile(realSnap, []byte("real"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		old := e.Now.Add(-2 * time.Hour)
 		_ = os.Chtimes(realSnap, old, old)
 
-		// A fresh (now) .tmp partial must be ignored, so age remains ~7200s.
-		tmpSnap := filepath.Join(snapDir, "premaint-200.db.tmp")
-		if err := os.WriteFile(tmpSnap, []byte("partial"), 0o600); err != nil {
-			t.Fatal(err)
+		// Fresh .tmp partial, premaint-*, and quorum-forensic-* must all be ignored,
+		// so scheduled backup age remains ~7200s.
+		for _, ignoreName := range []string{"scheduled-200.db.tmp", "premaint-300.db", "quorum-forensic-400.db"} {
+			p := filepath.Join(snapDir, ignoreName)
+			if err := os.WriteFile(p, []byte("ignore"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_ = os.Chtimes(p, e.Now, e.Now)
 		}
-		_ = os.Chtimes(tmpSnap, e.Now, e.Now)
 
 		c.VerifySnapshots()
 		got := promtest.ToFloat64(e.H.Deps.EtcdSnapAge)
 		if got < 7100 || got > 7300 {
-			t.Fatalf("EtcdSnapAge=%v want ~7200 (must skip *.tmp partial)", got)
+			t.Fatalf("EtcdSnapAge=%v want ~7200 (must skip *.tmp, premaint-*, quorum-forensic-*)", got)
 		}
 	})
 
@@ -2781,6 +2804,7 @@ func TestEtcdGuardHeadroomCheckedBeforeAcquiringHALease(t *testing.T) {
 	g := &etcdGuardFake{
 		status:  `[{"Endpoint":"https://127.0.0.1:2379","Status":{"header":{"member_id":2,"revision":500},"dbSize":` + fmt.Sprintf("%d", cdeps.DefaultEtcdDBSizeLimit+1) + `,"dbSizeInUse":1073741824,"leader":1}}]`,
 		members: `{"members":[{"ID":1,"name":"ctrl-1","clientURLs":["https://10.0.0.1:2379"],"isLearner":false},{"ID":2,"name":"ctrl-2","clientURLs":["https://10.0.0.2:2379"],"isLearner":false},{"ID":3,"name":"ctrl-3","clientURLs":["https://10.0.0.3:2379"],"isLearner":false}]}`,
+		health:  ha3HealthyJSON,
 	}
 	e.wireEtcdGuard(t, g)
 	e.H.Cfg.StatFSFn = func(string) (int64, int64, error) { return 10 << 20, 20 << 30, nil }

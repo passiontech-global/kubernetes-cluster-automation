@@ -142,19 +142,6 @@ func mustStartAtTextBegin(r *syntax.Regexp) bool {
 	return false
 }
 
-func classifyRegexReplace(pat string, hasExpand bool) (mode int, lit string, isLit, isEmpty, isLinePrefix bool) {
-	if !hasExpand && !strings.ContainsAny(pat, `^$\.*+?()[]{}|`) {
-		if utf8.ValidString(pat) && pat != "" && !strings.ContainsRune(pat, utf8.RuneError) {
-			return regexLeftFree, pat, true, false, false
-		}
-	}
-	ast, err := syntax.Parse(pat, syntax.Perl)
-	if err != nil {
-		return regexLeftFull, "", false, false, false
-	}
-	return classifyRegexReplaceAST(pat, ast, hasExpand)
-}
-
 func classifyRegexReplaceAST(pat string, ast *syntax.Regexp, hasExpand bool) (mode int, lit string, isLit, isEmpty, isLinePrefix bool) {
 	if !hasExpand && !strings.ContainsAny(pat, `^$\.*+?()[]{}|`) {
 		if utf8.ValidString(pat) && pat != "" && !strings.ContainsRune(pat, utf8.RuneError) {

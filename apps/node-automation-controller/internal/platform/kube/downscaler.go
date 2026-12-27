@@ -14,6 +14,7 @@ package kube
 
 import (
 	"context"
+	"math"
 	"strconv"
 	"strings"
 
@@ -89,7 +90,7 @@ func DownscaledClusterCRs(ctx context.Context, items []unstructured.Unstructured
 	for i := range items {
 		cr := &items[i]
 		var reps *int32
-		if n, found, err := unstructured.NestedInt64(cr.Object, "spec", "replicas"); found && err == nil {
+		if n, found, err := unstructured.NestedInt64(cr.Object, "spec", "replicas"); found && err == nil && n >= math.MinInt32 && n <= math.MaxInt32 {
 			r := int32(n)
 			reps = &r
 		}

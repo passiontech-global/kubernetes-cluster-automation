@@ -355,67 +355,97 @@ func (s *Sweeper) releaseStalePV(
 		s.skips.WithLabelValues(skipClaimRefUnclear).Inc()
 		return false
 	}
-	// A Released PV can hold the pv-protection finalizer when
-	// the provisioner was evicted at the wrong moment — strip,
-	// then delete; the re-GET below returns NotFound → rm dir.
-	// The strip is UID+resourceVersion-preconditioned: between
-	// the quorum GET and this patch the PV could be mutated,
-	// rebound, or RECREATED under the same pvc-<uuid> name — an
-	// unconditional merge patch would strip the replacement's
-	// finalizers too. A stale object fails the test op with 409.
+	// Issue Delete BEFORE stripping finalizers so we never remove
+	// pv-protection from a live non-deleting PV if Delete fails or
+	// conflicts. If the PV already carries DeletionTimestamp, skip the
+	// redundant Delete and strip its remaining finalizers directly.
 	log.Info("PV Released+Delete, claimRef gone — deleting PV object",
 		"pv", name, "pvc", orDash(cns)+"/"+orDash(cname))
-	rv := livePV.ResourceVersion
-	alreadyDeleting := livePV.DeletionTimestamp != nil
-	if len(livePV.Finalizers) > 0 {
+
+	stripFinalizers := func(target *corev1.PersistentVolume) bool {
+		if len(target.Finalizers) == 0 {
+			return true
+		}
+		if target.DeletionTimestamp == nil {
+			log.Info("SKIP: refusing to strip finalizers without DeletionTimestamp",
+				"dir", name, "pv", name)
+			s.skips.WithLabelValues(skipPVPatchFailed).Inc()
+			return false
+		}
 		fpatch, _ := json.Marshal([]map[string]any{
 			{"op": "test", "path": "/metadata/uid",
-				"value": string(livePV.UID)},
+				"value": string(target.UID)},
 			{"op": "test", "path": "/metadata/resourceVersion",
-				"value": livePV.ResourceVersion},
+				"value": target.ResourceVersion},
 			{"op": "replace", "path": "/metadata/finalizers",
 				"value": []any{}},
 		})
 		apiCtx, cancel := s.apiCtx(ctx)
-		patchedPV, patchErr := s.cfg.Client.CoreV1().PersistentVolumes().Patch(apiCtx, name,
+		_, patchErr := s.cfg.Client.CoreV1().PersistentVolumes().Patch(apiCtx, name,
 			types.JSONPatchType, fpatch,
 			metav1.PatchOptions{})
 		cancel()
-		if patchErr != nil {
+		if patchErr != nil && !apierrors.IsNotFound(patchErr) {
 			log.Info("SKIP: patch finalizers failed", "dir", name, "error", patchErr)
 			s.skips.WithLabelValues(skipPVPatchFailed).Inc()
 			return false
 		}
-		if patchedPV != nil {
-			if patchedPV.ResourceVersion != "" {
-				rv = patchedPV.ResourceVersion
-			}
-			if patchedPV.DeletionTimestamp != nil {
-				alreadyDeleting = true
-			}
-		}
-	}
-	if alreadyDeleting {
 		return true
 	}
-	apiCtx, cancel = s.apiCtx(ctx)
+
+	if livePV.DeletionTimestamp != nil {
+		return stripFinalizers(livePV)
+	}
+
 	// UID + ResourceVersion precondition: between the quorum GET
-	// (or finalizer Patch) and this delete the PV could be
-	// recreated or rebound/updated with the same UID — the
-	// preconditions refuse to kill the changed object.
+	// and this delete the PV could be recreated or rebound/updated
+	// with the same UID — the preconditions refuse to kill the
+	// changed object.
+	rv := livePV.ResourceVersion
 	delOpts := kubeutil.UIDDeleteOptions(livePV.UID, "")
 	if rv != "" {
 		delOpts.Preconditions.ResourceVersion = &rv
 	}
+	apiCtx, cancel = s.apiCtx(ctx)
 	err = s.cfg.Client.CoreV1().PersistentVolumes().
 		Delete(apiCtx, name, delOpts)
 	cancel()
-	if err != nil && !apierrors.IsNotFound(err) {
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return true
+		}
 		log.Info("SKIP: delete pv failed", "dir", name, "error", err)
 		s.skips.WithLabelValues(skipPVDeleteFailed).Inc()
 		return false
 	}
-	return true
+	if len(livePV.Finalizers) == 0 {
+		return true
+	}
+
+	// Re-fetch after Delete: in real Kubernetes a PV with finalizers now
+	// carries DeletionTimestamp and a bumped ResourceVersion; strip its
+	// finalizers only after verifying UID and DeletionTimestamp.
+	apiCtx, cancel = s.apiCtx(ctx)
+	postDelPV, getErr := s.cfg.Client.CoreV1().PersistentVolumes().
+		Get(apiCtx, name, metav1.GetOptions{})
+	cancel()
+	if getErr != nil {
+		if apierrors.IsNotFound(getErr) {
+			return true
+		}
+		log.Info("SKIP: post-delete quorum get pv failed",
+			"dir", name, "pv", name, "error", getErr)
+		s.skips.WithLabelValues(skipPVGetError).Inc()
+		return false
+	}
+	if postDelPV.UID != livePV.UID {
+		log.Info("SKIP: post-delete PV UID changed",
+			"dir", name, "pv", name,
+			"expectedUID", livePV.UID, "liveUID", postDelPV.UID)
+		s.skips.WithLabelValues(skipPVInUse).Inc()
+		return false
+	}
+	return stripFinalizers(postDelPV)
 }
 
 func claimRefEqual(a, b *corev1.ObjectReference) bool {

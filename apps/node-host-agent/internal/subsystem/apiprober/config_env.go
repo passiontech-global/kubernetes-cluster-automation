@@ -38,6 +38,11 @@ type proberInputs struct {
 // APIBackends static fallback).
 func resolveProberInputs(wd *watchdogconf.Config,
 	g GuardDefaults) proberInputs {
+	return resolveProberInputsWithDefaults(wd, g, defaultSocketPath)
+}
+
+func resolveProberInputsWithDefaults(wd *watchdogconf.Config,
+	g GuardDefaults, defaultSock string) proberInputs {
 
 	var static []StaticBackend
 	switch {
@@ -60,7 +65,7 @@ func resolveProberInputs(wd *watchdogconf.Config,
 	// knob in declaration order.
 	envx.Apply([]envx.Knob{
 		envx.StrOrKnob(envnames.EnvApiproberSocket, &pi.socket,
-			g.SocketPath, defaultSocketPath),
+			g.SocketPath, defaultSock),
 		envx.StrOrKnob(envnames.EnvApiproberBackend, &pi.backend,
 			g.BackendName, defaultBackendName),
 		// empty env → nil → the conf's companion set (filtered against effective primary).
@@ -95,7 +100,7 @@ func resolveProberInputs(wd *watchdogconf.Config,
 func ConfigFromEnv(d EnvDeps) Config {
 	var guardPath string
 	envx.Apply([]envx.Knob{
-		envx.StringKnob(envnames.EnvAPIGuardConf, &guardPath, defaultGuardConfPath),
+		envx.StringKnob(envnames.EnvAPIGuardConf, &guardPath, d.PathJoin(defaultGuardConfPath)),
 	})
 	guardConf, gerr := LoadGuardConf(guardPath)
 	if gerr != nil {
@@ -103,7 +108,8 @@ func ConfigFromEnv(d EnvDeps) Config {
 			"path", guardPath, "error", gerr)
 		guardConf = GuardDefaults{}
 	}
-	pi := resolveProberInputs(d.Watchdog, guardConf)
+	defaultSock := d.PathJoin(defaultSocketPath)
+	pi := resolveProberInputsWithDefaults(d.Watchdog, guardConf, defaultSock)
 	var watchdogStatics []StaticBackend
 	wdTLSServerName := ""
 	if d.Watchdog != nil {
@@ -116,6 +122,7 @@ func ConfigFromEnv(d EnvDeps) Config {
 	cfg := Config{
 		GuardConfPath:     guardPath,
 		SocketPath:        pi.socket,
+		defaultSocketPath: defaultSock,
 		BackendName:       pi.backend,
 		CompanionBackends: pi.companions,
 		StaticBackends:    pi.static,

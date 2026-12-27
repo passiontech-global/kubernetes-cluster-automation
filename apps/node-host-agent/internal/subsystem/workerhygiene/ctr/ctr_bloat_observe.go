@@ -28,6 +28,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 const (
@@ -49,6 +50,10 @@ type CtrBloatObserveCheck struct {
 	hasPrevSample    bool
 	prevSampleAt     time.Time
 	prevTotalShimRSS int64
+	// blobRefCache memoizes child sha256 hex digests parsed from immutable
+	// content-addressed OCI index/manifest JSON blobs so we don't re-read and
+	// re-parse every manifest JSON every 2m.
+	blobRefCache map[string][]string
 }
 
 // Name returns the check label / WD_SIG key.
@@ -181,7 +186,7 @@ func (c *CtrBloatObserveCheck) scanDetachedSnapshots(ctx context.Context, e *wde
 	if !ctrReady || !tasksOK {
 		return 0, 0, false
 	}
-	snaps, err := c.d.Cfg.Seams.Ctr.Snapshots(ctx)
+	snaps, viaGRPC, err := c.d.Cfg.Seams.Ctr.SnapshotsWithTransport(ctx)
 	if err != nil {
 		return 0, 0, false
 	}
@@ -190,6 +195,10 @@ func (c *CtrBloatObserveCheck) scanDetachedSnapshots(ctx context.Context, e *wde
 		if s.Parent != "" {
 			parents[s.Parent] = true
 		}
+	}
+	hostSnapRoot := ""
+	if c.d.Cfg.Disk.WLayerSnapshotsDir != "" {
+		hostSnapRoot = filepath.Clean(fsx.HostSidePath(c.d.Cfg.Disk.WLayerSnapshotsDir))
 	}
 	for _, s := range snaps {
 		if !strings.EqualFold(s.Kind, "Active") {
@@ -207,14 +216,53 @@ func (c *CtrBloatObserveCheck) scanDetachedSnapshots(ctx context.Context, e *wde
 			continue
 		}
 		count++
-		if c.d.Cfg.Disk.WLayerSnapshotsDir != "" && !strings.ContainsAny(s.Key, "/\\") {
-			snapDir := filepath.Join(c.d.Cfg.Disk.WLayerSnapshotsDir, s.Key)
-			if sz, _ := c.d.WalkBudgeted(e, snapDir); sz > 0 {
-				totalBytes += sz
-			}
+		if c.d.Cfg.Disk.WLayerSnapshotsDir != "" {
+			totalBytes += c.detachedSnapshotBytes(ctx, e, s.Key, viaGRPC, hostSnapRoot)
 		}
 	}
 	return count, totalBytes, true
+}
+
+// detachedSnapshotBytes resolves the snapshot's actual numeric overlayfs
+// backing directory via SnapshotBackingPathsStrict (mapping host upperdir/
+// workdir paths under WLayerSnapshotsDir) before falling back to
+// WLayerSnapshotsDir/<key> for legacy test layouts.
+func (c *CtrBloatObserveCheck) detachedSnapshotBytes(ctx context.Context, e *wdeps.CycleEnv, key string, viaGRPC bool, hostSnapRoot string) int64 {
+	if backingPaths, err := c.d.Cfg.Seams.Ctr.SnapshotBackingPathsStrict(ctx, key, viaGRPC); err == nil && len(backingPaths) > 0 {
+		seenDirs := make(map[string]bool, len(backingPaths))
+		var sum int64
+		for _, p := range backingPaths {
+			dir := filepath.Clean(p)
+			if base := filepath.Base(dir); base == "fs" || base == "work" {
+				dir = filepath.Dir(dir)
+			}
+			// Translate host-side path (e.g. /var/lib/k0s/.../snapshots/42)
+			// into container-visible WLayerSnapshotsDir (/host/var/lib/k0s/.../snapshots/42).
+			localDir := dir
+			if hostSnapRoot != "" && hostSnapRoot != c.d.Cfg.Disk.WLayerSnapshotsDir {
+				if rel, ok := strings.CutPrefix(dir, hostSnapRoot+"/"); ok {
+					localDir = filepath.Join(c.d.Cfg.Disk.WLayerSnapshotsDir, rel)
+				}
+			}
+			if seenDirs[localDir] {
+				continue
+			}
+			seenDirs[localDir] = true
+			if sz, _ := c.d.WalkBudgeted(e, localDir); sz > 0 {
+				sum += sz
+			}
+		}
+		if sum > 0 {
+			return sum
+		}
+	}
+	if !strings.ContainsAny(key, "/\\") {
+		snapDir := filepath.Join(c.d.Cfg.Disk.WLayerSnapshotsDir, key)
+		if sz, _ := c.d.WalkBudgeted(e, snapDir); sz > 0 {
+			return sz
+		}
+	}
+	return 0
 }
 
 type ociManifestRef struct {
@@ -223,6 +271,7 @@ type ociManifestRef struct {
 
 type ociManifestDoc struct {
 	Config    ociManifestRef   `json:"config"`
+	Subject   *ociManifestRef  `json:"subject"`
 	Layers    []ociManifestRef `json:"layers"`
 	Manifests []ociManifestRef `json:"manifests"`
 }
@@ -240,7 +289,21 @@ func (c *CtrBloatObserveCheck) scanUnreferencedBlobs(ctx context.Context, now ti
 	if err != nil {
 		return 0, 0, false
 	}
-	referenced := collectReferencedSHA256Hexes(blobsDir, imgs)
+	onDisk := make(map[string]bool, len(entries))
+	for _, ent := range entries {
+		if isHex64(ent.Name()) {
+			onDisk[ent.Name()] = true
+		}
+	}
+	if c.blobRefCache == nil {
+		c.blobRefCache = make(map[string][]string)
+	}
+	for h := range c.blobRefCache {
+		if !onDisk[h] {
+			delete(c.blobRefCache, h)
+		}
+	}
+	referenced := collectReferencedSHA256Hexes(blobsDir, imgs, c.blobRefCache)
 	for _, ent := range entries {
 		name := ent.Name()
 		if !isHex64(name) || referenced[name] {
@@ -259,16 +322,20 @@ func (c *CtrBloatObserveCheck) scanUnreferencedBlobs(ctx context.Context, now ti
 	return count, totalBytes, true
 }
 
-func collectReferencedSHA256Hexes(blobsDir string, imgs []wdeps.CtrImage) map[string]bool {
+func collectReferencedSHA256Hexes(blobsDir string, imgs []wdeps.CtrImage, cache map[string][]string) map[string]bool {
 	ref := make(map[string]bool, len(imgs)*4)
 	queue := make([]string, 0, len(imgs)*4)
-	enqueue := func(digest string) {
-		hexPart, ok := strings.CutPrefix(strings.TrimSpace(digest), "sha256:")
-		if !isHex64(hexPart) || !ok || ref[hexPart] {
+	enqueueHex := func(hexPart string) {
+		if !isHex64(hexPart) || ref[hexPart] {
 			return
 		}
 		ref[hexPart] = true
 		queue = append(queue, hexPart)
+	}
+	enqueue := func(digest string) {
+		if hexPart, ok := strings.CutPrefix(strings.TrimSpace(digest), "sha256:"); ok {
+			enqueueHex(hexPart)
+		}
 	}
 	for _, img := range imgs {
 		enqueue(img.Digest)
@@ -276,9 +343,20 @@ func collectReferencedSHA256Hexes(blobsDir string, imgs []wdeps.CtrImage) map[st
 	for len(queue) > 0 {
 		h := queue[0]
 		queue = queue[1:]
+		if cache != nil {
+			if children, cached := cache[h]; cached {
+				for _, ch := range children {
+					enqueueHex(ch)
+				}
+				continue
+			}
+		}
 		p := filepath.Join(blobsDir, h)
 		info, err := os.Stat(p)
 		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxManifestInspectBytes {
+			if cache != nil && err == nil && info.Mode().IsRegular() && info.Size() > maxManifestInspectBytes {
+				cache[h] = nil
+			}
 			continue
 		}
 		data, rerr := os.ReadFile(p)
@@ -287,18 +365,37 @@ func collectReferencedSHA256Hexes(blobsDir string, imgs []wdeps.CtrImage) map[st
 		}
 		data = []byte(strings.TrimSpace(string(data)))
 		if len(data) == 0 || data[0] != '{' {
+			if cache != nil {
+				cache[h] = nil
+			}
 			continue
 		}
 		var doc ociManifestDoc
 		if err := json.Unmarshal(data, &doc); err != nil {
+			if cache != nil {
+				cache[h] = nil
+			}
 			continue
 		}
-		enqueue(doc.Config.Digest)
+		var children []string
+		addChild := func(digest string) {
+			if hexPart, ok := strings.CutPrefix(strings.TrimSpace(digest), "sha256:"); ok && isHex64(hexPart) {
+				children = append(children, hexPart)
+				enqueueHex(hexPart)
+			}
+		}
+		addChild(doc.Config.Digest)
+		if doc.Subject != nil {
+			addChild(doc.Subject.Digest)
+		}
 		for _, m := range doc.Manifests {
-			enqueue(m.Digest)
+			addChild(m.Digest)
 		}
 		for _, l := range doc.Layers {
-			enqueue(l.Digest)
+			addChild(l.Digest)
+		}
+		if cache != nil {
+			cache[h] = children
 		}
 	}
 	return ref

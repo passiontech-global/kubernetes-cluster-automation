@@ -7,6 +7,7 @@ import (
 	"context"
 	json "encoding/json/v2"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -103,9 +104,12 @@ func evalCephClusterQuorum(
 func evalCephPromSaturation(ctx context.Context, d *probefw.Deps, knownClusters map[string]bool) map[string][]string {
 	sw := probefw.PromSweep(ctx, d, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{
-			{Name: "ceph_detail", Query: `ceph_health_detail{name=~"MON_CLOCK_SKEW|OSD_SLOW_OPS|PG_AUTOSCALER.*|BLUESTORE_.*"} > 0`, Optional: true},
+			{Name: "ceph_detail", Query: `ceph_health_detail{name=~"MON_CLOCK_SKEW|OSD_SLOW_OPS|OSD_NEARFULL|OSD_FULL|PG_AUTOSCALER.*|BLUESTORE_.*|MDS_TRIM.*"} > 0`, Optional: true},
 			{Name: "ceph_osd_flap", Query: `changes(ceph_osd_up[15m]) >= 3`, Optional: true},
 			{Name: "ceph_osd_latency", Query: `(rate(ceph_osd_op_r_latency_sum[5m]) / (rate(ceph_osd_op_r_latency_count[5m]) > 0)) > 0.1`, Optional: true},
+			{Name: "ceph_osd_nearfull", Query: `((ceph_osd_stat_bytes_used / (ceph_osd_stat_bytes > 0)) >= 0.85) or (ceph_osd_utilization >= 0.85)`, Optional: true},
+			{Name: "ceph_pg_churn", Query: `(ceph_pg_peering > 0) or (ceph_pg_backfilling > 0)`, Optional: true},
+			{Name: "ceph_mds_trim", Query: `(ceph_mds_cache_num_strays > 100000) or (ceph_health_detail{name=~"MDS_TRIM.*"} > 0)`, Optional: true},
 		},
 	})
 	if sw.Skipped() {
@@ -133,22 +137,47 @@ func evalCephPromSaturation(ctx context.Context, d *probefw.Deps, knownClusters 
 	}
 	if res := sw.At(0); res.Err == nil {
 		for _, s := range res.Samples {
-			if s.Value > 0 {
+			if !math.IsNaN(s.Value) && !math.IsInf(s.Value, 0) && s.Value > 0 {
 				add(s.Namespace(), s.Label("ceph_cluster", "rook_cluster"), s.Label("cluster"), "ceph_detail="+cmp.Or(s.Label("name"), "saturated"))
 			}
 		}
 	}
 	if res := sw.At(1); res.Err == nil {
 		for _, s := range res.Samples {
-			if s.Value >= 3 {
+			if !math.IsNaN(s.Value) && !math.IsInf(s.Value, 0) && s.Value >= 3 {
 				add(s.Namespace(), s.Label("ceph_cluster", "rook_cluster"), s.Label("cluster"), "osd_flapping")
 			}
 		}
 	}
 	if res := sw.At(2); res.Err == nil {
 		for _, s := range res.Samples {
-			if s.Value > 0.1 {
+			if !math.IsNaN(s.Value) && !math.IsInf(s.Value, 0) && s.Value > 0.1 {
 				add(s.Namespace(), s.Label("ceph_cluster", "rook_cluster"), s.Label("cluster"), "osd_read_latency_high")
+			}
+		}
+	}
+	if res := sw.At(3); res.Err == nil {
+		for _, s := range res.Samples {
+			if !math.IsNaN(s.Value) && !math.IsInf(s.Value, 0) && s.Value >= 0.85 {
+				reason := "osd_nearfull"
+				if osdID := s.Label("ceph_daemon", "osd", "osd_id", "daemon"); osdID != "" {
+					reason = "osd_nearfull(" + osdID + ")"
+				}
+				add(s.Namespace(), s.Label("ceph_cluster", "rook_cluster"), s.Label("cluster"), reason)
+			}
+		}
+	}
+	if res := sw.At(4); res.Err == nil {
+		for _, s := range res.Samples {
+			if !math.IsNaN(s.Value) && !math.IsInf(s.Value, 0) && s.Value > 0 {
+				add(s.Namespace(), s.Label("ceph_cluster", "rook_cluster"), s.Label("cluster"), "pg_peering_backfill_storm")
+			}
+		}
+	}
+	if res := sw.At(5); res.Err == nil {
+		for _, s := range res.Samples {
+			if !math.IsNaN(s.Value) && !math.IsInf(s.Value, 0) && s.Value > 0 {
+				add(s.Namespace(), s.Label("ceph_cluster", "rook_cluster"), s.Label("cluster"), "mds_trim_lag")
 			}
 		}
 	}

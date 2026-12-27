@@ -185,7 +185,7 @@ func (p *argoCDAppStuckCheck) reconcileArgoCDRepoServerEphemeral(
 			argoCDRepoServerBouncesTotal.Inc()
 			break
 		}
-		if out == probefw.EvictDeferred || out == probefw.EvictDryRun || out == probefw.EvictUnverifiable || out == probefw.EvictTargetCircuitOpen {
+		if out == probefw.EvictDeferred || out == probefw.EvictDryRun || out == probefw.EvictUnverifiable || out == probefw.EvictTargetCircuitOpen || out == probefw.EvictForbidden {
 			break
 		}
 	}
@@ -199,6 +199,7 @@ func (p *argoCDAppStuckCheck) reconcileArgoCDRepoServerEphemeral(
 			return tombstones[i].Name < tombstones[j].Name
 		})
 		limit := min(len(tombstones), argocdMaxTombstonesCleanedPerSweep)
+	tombLoop:
 		for i := range limit {
 			tomb := tombstones[i]
 			if tomb.DeletionTimestamp != nil || tomb.Status.Phase != corev1.PodFailed ||
@@ -232,6 +233,7 @@ func (p *argoCDAppStuckCheck) reconcileArgoCDRepoServerEphemeral(
 			case apierrors.IsForbidden(delErr):
 				log.V(1).Info("WARN: evicted argocd-repo-server tombstone delete forbidden (403)",
 					"pod", tomb.Namespace+"/"+tomb.Name, "error", delErr)
+				break tombLoop
 			case apierrors.IsConflict(delErr):
 				log.V(1).Info("SKIP: evicted argocd-repo-server tombstone delete conflict (409)",
 					"pod", tomb.Namespace+"/"+tomb.Name, "error", delErr)

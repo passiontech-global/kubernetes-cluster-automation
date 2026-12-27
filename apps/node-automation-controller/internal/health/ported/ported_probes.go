@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -169,6 +170,57 @@ const httpBodyReadCap = 1 << 20
 // a body containing the expected string (live check: prometheus
 // /-/healthy answers "Prometheus Server is Healthy.", expected
 // substring "Healthy", or VictoriaMetrics /health answers "OK").
+func noRedirectHTTPClient(base *http.Client) *http.Client {
+	if base == nil {
+		return &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	cloned := *base
+	cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &cloned
+}
+
+func redactTargetURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "<invalid-url>"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
+func parseClusterServiceHost(rawURL string) (svcName, ns string, ok bool) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", "", false
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if host == "" {
+		return "", "", false
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return "", "", false
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) >= 3 && parts[2] == "svc" {
+		if parts[0] == "" || parts[1] == "" {
+			return "", "", false
+		}
+		return parts[0], parts[1], true
+	}
+	if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
+		return parts[0], parts[1], true
+	}
+	return "", "", false
+}
+
 func runHTTPContentCheck(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
 	d := sc.Deps
 	ctx, cancel := context.WithTimeout(ctx, d.Cfg.Timeouts.Check)
@@ -184,10 +236,23 @@ func runHTTPContentCheck(ctx context.Context, sc *probefw.SweepContext) probefw.
 			expected = target.ExpectedBody
 		}
 	}
-	res, err := httpx.Get(ctx, d.HTTPClient, targetURL, 0, func(resp *http.Response) (probefw.Result, error) {
+	safeURL := redactTargetURL(targetURL)
+	if svcName, ns, ok := parseClusterServiceHost(targetURL); ok && d.CS != nil {
+		svcs, err := d.AllServices(ctx)
+		if err != nil {
+			return probefw.Result{Infra: fmt.Errorf("list services to verify %s/%s: %w", ns, svcName, err)}
+		}
+		for i := range svcs {
+			svc := &svcs[i]
+			if svc.Namespace == ns && svc.Name == svcName && svc.Spec.Type == corev1.ServiceTypeExternalName {
+				return probefw.Result{Why: fmt.Sprintf("GET %s: refusing ExternalName service %s/%s", safeURL, ns, svcName)}
+			}
+		}
+	}
+	res, err := httpx.Get(ctx, noRedirectHTTPClient(d.HTTPClient), targetURL, 0, func(resp *http.Response) (probefw.Result, error) {
 		if resp.StatusCode != http.StatusOK {
 			return probefw.Result{Why: fmt.Sprintf("GET %s: status %d, want 200",
-				targetURL, resp.StatusCode)}, nil
+				safeURL, resp.StatusCode)}, nil
 		}
 		body, truncated, err := httpx.ReadBounded(resp.Body, httpBodyReadCap)
 		if err != nil {
@@ -209,7 +274,7 @@ func runHTTPContentCheck(ctx context.Context, sc *probefw.SweepContext) probefw.
 		return probefw.Result{Pass: true}, nil
 	})
 	if err != nil {
-		return probefw.Result{Why: fmt.Sprintf("GET %s: %v", targetURL, err)}
+		return probefw.Result{Why: fmt.Sprintf("GET %s: %v", safeURL, httpx.StripURLError(err))}
 	}
 	return res
 }
@@ -236,7 +301,8 @@ func (p *podRestartsCheck) run(ctx context.Context, sc *probefw.SweepContext) pr
 			pod.Status.ContainerStatuses,
 			pod.Status.EphemeralContainerStatuses,
 		} {
-			for _, s := range statuses {
+			for j := range statuses {
+				s := &statuses[j]
 				if s.RestartCount > p.cfg.MaxRestarts &&
 					restartRecentlyActive(s, now) {
 					offenders = append(offenders,
@@ -261,7 +327,7 @@ const podRestartRecentWindow = 24 * time.Hour
 // reports Waiting while the restart loop is live). A container that
 // crossed the threshold and has run clean since reports neither and
 // is ignored.
-func restartRecentlyActive(s corev1.ContainerStatus, now time.Time) bool {
+func restartRecentlyActive(s *corev1.ContainerStatus, now time.Time) bool {
 	if t := s.LastTerminationState.Terminated; t != nil &&
 		!t.FinishedAt.IsZero() &&
 		now.Sub(t.FinishedAt.Time) < podRestartRecentWindow {

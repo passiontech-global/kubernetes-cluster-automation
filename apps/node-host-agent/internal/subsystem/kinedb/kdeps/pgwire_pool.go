@@ -38,9 +38,10 @@ type pgPoolKey struct {
 }
 
 type pgPoolEntry struct {
-	pass    string
-	sslMode string
-	pool    *pgxpool.Pool
+	pass        string
+	sslMode     string
+	sslRootCert string
+	pool        *pgxpool.Pool
 }
 
 func normalizeSSLMode(v string) string {
@@ -151,6 +152,12 @@ func (d *Deps) explicitPGSSLRootCert() string {
 	return strings.TrimSpace(d.envFileValue("PGSSLROOTCERT"))
 }
 
+// ExplicitPGSSLRootCert returns the configured libpq sslrootcert path when
+// explicitly set via PGSSLROOTCERT (process env or stack .env), or "" if unset.
+func (d *Deps) ExplicitPGSSLRootCert() string {
+	return d.explicitPGSSLRootCert()
+}
+
 func libpqQuote(v string) string {
 	v = strings.ReplaceAll(v, `\`, `\\`)
 	v = strings.ReplaceAll(v, `'`, `\'`)
@@ -223,6 +230,7 @@ func (d *Deps) closePGPools() {
 		return
 	}
 	d.pgMu.Lock()
+	d.pgGen++
 	pools := d.pgPools
 	d.pgPools = nil
 	d.pgMu.Unlock()
@@ -276,8 +284,12 @@ func (d *Deps) buildConnConfigDB(addr, db, user, pass, appName string, isDirect 
 		return nil, err
 	}
 	sslMode := d.sslMode(isDirect)
+	rootCert := d.explicitPGSSLRootCert()
 	connStr := fmt.Sprintf("host=%s port=%d dbname=%s user=%s sslmode=%s",
 		libpqQuote(host), port, libpqQuote(db), libpqQuote(user), libpqQuote(sslMode))
+	if rootCert != "" {
+		connStr += " sslrootcert=" + libpqQuote(rootCert)
+	}
 	cfg, err := pgx.ParseConfig(connStr)
 	if err != nil {
 		return nil, err
@@ -285,7 +297,7 @@ func (d *Deps) buildConnConfigDB(addr, db, user, pass, appName string, isDirect 
 	// Self-signed/internal PgBouncer & Postgres certs use sslmode=require/prefer
 	// without CA verification unless PGSSLROOTCERT is explicitly configured.
 	if (sslMode == "prefer" || sslMode == "allow" || sslMode == "require") &&
-		d.explicitPGSSLRootCert() == "" {
+		rootCert == "" {
 		clearRootCAVerify := func(tc *tls.Config) {
 			if tc == nil {
 				return
@@ -325,6 +337,7 @@ func (d *Deps) pgPoolDB(addr, db, user, pass, appName string, isMaint, isDirect 
 		db = pgWireDatabase
 	}
 	sslMode := d.sslMode(isDirect)
+	sslRootCert := d.explicitPGSSLRootCert()
 	key := pgPoolKey{
 		addr:     addr,
 		user:     user,
@@ -335,8 +348,9 @@ func (d *Deps) pgPoolDB(addr, db, user, pass, appName string, isMaint, isDirect 
 	}
 	var superseded *pgxpool.Pool
 	d.pgMu.Lock()
+	gen := d.pgGen
 	if entry, ok := d.pgPools[key]; ok {
-		if entry.pass == pass && entry.sslMode == sslMode {
+		if entry.pass == pass && entry.sslMode == sslMode && entry.sslRootCert == sslRootCert {
 			d.pgMu.Unlock()
 			return entry.pool, nil
 		}
@@ -389,18 +403,25 @@ func (d *Deps) pgPoolDB(addr, db, user, pass, appName string, isMaint, isDirect 
 	}
 
 	d.pgMu.Lock()
+	if d.pgGen != gen {
+		// Close() ran while NewWithConfig was in flight — close this
+		// pool immediately instead of installing and leaking it.
+		d.pgMu.Unlock()
+		pool.Close()
+		return nil, puddle.ErrClosedPool
+	}
 	if d.pgPools == nil {
 		d.pgPools = make(map[pgPoolKey]pgPoolEntry)
 	}
 	if existing, ok := d.pgPools[key]; ok {
-		if existing.pass == pass && existing.sslMode == sslMode {
+		if existing.pass == pass && existing.sslMode == sslMode && existing.sslRootCert == sslRootCert {
 			d.pgMu.Unlock()
 			go pool.Close()
 			return existing.pool, nil
 		}
 		superseded = existing.pool
 	}
-	d.pgPools[key] = pgPoolEntry{pass: pass, sslMode: sslMode, pool: pool}
+	d.pgPools[key] = pgPoolEntry{pass: pass, sslMode: sslMode, sslRootCert: sslRootCert, pool: pool}
 	d.pgMu.Unlock()
 	if superseded != nil {
 		go superseded.Close()

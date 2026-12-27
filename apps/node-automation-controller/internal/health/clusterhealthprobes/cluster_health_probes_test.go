@@ -59,8 +59,8 @@ func testProberDyn(cs *fake.Clientset, dyn dynamic.Interface) *clusterHealthProb
 }
 
 // sampleCheckRegs wires the small representative subset of checks exercised by
-// clusterhealthprobes' unit tests without duplicating the 142-row registry
-// (full 142-check fleet wiring is tested in internal/registry).
+// clusterhealthprobes' unit tests without duplicating the 168-row health check
+// registry (full 168-check fleet wiring is tested in internal/registry).
 func sampleCheckRegs() []shared.CheckReg {
 	return []shared.CheckReg{
 		{Name: ported.CheckNameDNS, New: ported.NewDNSStatusCheck},

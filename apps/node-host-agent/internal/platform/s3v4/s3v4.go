@@ -111,8 +111,14 @@ func (c *Client) httpClient() *http.Client {
 		c.defaultClient.Store(&http.Client{
 			// Per-phase transport timeouts govern slow/stalled connections
 			// without cutting off legitimate large backup transfers mid-stream.
+			// Never auto-follow redirects on SigV4-signed requests: the
+			// Authorization header is bound to the original Host/URI and
+			// following redirects can leak or break PUT/POST bodies.
 			Timeout:   0,
 			Transport: tr,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		})
 	})
 	return c.defaultClient.Load()

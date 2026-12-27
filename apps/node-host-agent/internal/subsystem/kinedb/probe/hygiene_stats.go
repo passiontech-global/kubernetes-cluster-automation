@@ -57,7 +57,7 @@ func (p *Probe) hygieneScalarStatsWithBatch(ctx context.Context, pg, user, pass 
 		// — the probe contract bans a bare COUNT(*) on the kine heap).
 		"SELECT COUNT(pid) FROM pg_stat_activity "+
 			"WHERE datname IN ('postgres', 'kine') "+
-			"AND state = 'idle in transaction' "+
+			"AND state IN ('idle in transaction', 'idle in transaction (aborted)') "+
 			"AND state_change < now() - interval '3 minutes'; "+
 			// 2. dead/live tuples — scalar subqueries so a missing
 			// stats row still yields one "0|0" line (positional

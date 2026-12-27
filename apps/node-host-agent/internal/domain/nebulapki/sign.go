@@ -184,6 +184,7 @@ func BuildSignJobs(t *topology.Topology, only string) ([]SignJob, error) {
 			}
 			subs = append(subs, podPfx.String())
 		}
+		hasRelay := false
 		for _, r := range om.Slice("relay") {
 			var rip string
 			if rm, ok := r.(*jinja.OMap); ok {
@@ -197,6 +198,7 @@ func BuildSignJobs(t *topology.Topology, only string) ([]SignJob, error) {
 					return nil, fmt.Errorf("node %s: invalid relay %q: %w", k, rip, err)
 				}
 				subs = append(subs, pfx.String())
+				hasRelay = true
 			}
 		}
 		user := om.Str("ssh_user")
@@ -227,7 +229,7 @@ func BuildSignJobs(t *topology.Topology, only string) ([]SignJob, error) {
 				hasExplicitGroups = true
 			}
 		}
-		groups := deriveGroups(hasExplicitGroups, groupList, om.Bool("hub"), om.Str("site"), len(subs) > 1)
+		groups := deriveGroups(hasExplicitGroups, groupList, om.Bool("hub"), om.Str("site"), hasRelay)
 		jobs = append(jobs, SignJob{
 			Hostname:  k,
 			Name:      name,

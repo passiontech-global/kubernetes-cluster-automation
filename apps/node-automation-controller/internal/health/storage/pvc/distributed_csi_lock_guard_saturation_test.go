@@ -9,12 +9,14 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
@@ -236,5 +238,55 @@ func TestDistributedCSILockGuardLonghornSaturationObserveOnly(t *testing.T) {
 		if act.GetVerb() == "delete" || act.GetVerb() == "patch" || act.GetVerb() == "update" {
 			t.Fatalf("MUST NEVER mutate or bounce Longhorn pods, got %s on %s", act.GetVerb(), act.GetResource().Resource)
 		}
+	}
+}
+
+func TestDistributedCSILockGuardLonghornEngine403CarriesActiveGauges(t *testing.T) {
+	distCSILonghornSaturationGauge.Reset()
+	t.Cleanup(distCSILonghornSaturationGauge.Reset)
+
+	base := time.Date(2026, 12, 27, 13, 0, 0, 0, time.UTC)
+	eng := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "longhorn.io/v1beta2",
+		"kind":       "Engine",
+		"metadata":   map[string]any{"namespace": distCSILonghornNamespace, "name": "pvc-1-e", "uid": "eng-1"},
+		"spec":       map[string]any{"image": "longhornio/longhorn-engine:v1.7.2"},
+		"status":     map[string]any{"currentImage": "longhornio/longhorn-engine:v1.6.0"},
+	}}
+	scheme := runtime.NewScheme()
+	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+		distCSIGVRCephCluster:     "CephClusterList",
+		k8smeta.GVRLonghornVolume: "VolumeList",
+		distCSIGVRLonghornEngine:  "EngineList",
+	}, eng)
+	cs := fake.NewSimpleClientset()
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
+	chk := NewDistributedCSILockGuard(p)
+
+	// Sweep 1: engine image skew emits gauge=1.
+	res1 := probetest.Drive(t, t.Context(), p, chk)
+	if res1.Pass {
+		t.Fatalf("sweep 1 expected FAIL on engine image skew, got %+v", res1)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_longhorn_saturation", map[string]string{
+		"namespace": distCSILonghornNamespace, "target": "pvc-1-e", "reason": distCSILonghornReasonEngineSkew,
+	}); !ok || v != 1 {
+		t.Fatalf("sweep 1 gauge = (%v, %v), want (1, true)", v, ok)
+	}
+
+	// Sweep 2: transient 403 Forbidden listing Longhorn Engines must carry the active gauge!
+	dyn.PrependReactor("list", "engines", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "longhorn.io", Resource: "engines"}, "", nil)
+	})
+	probetest.FreezeNow(p, base.Add(2*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
+	if res2.Pass {
+		t.Fatalf("sweep 2 expected carried FAIL on 403 Forbidden listing Longhorn engines, got %+v", res2)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_longhorn_saturation", map[string]string{
+		"namespace": distCSILonghornNamespace, "target": "pvc-1-e", "reason": distCSILonghornReasonEngineSkew,
+	}); !ok || v != 1 {
+		t.Fatalf("sweep 2 active engine_image_skew gauge was pruned on 403 Forbidden: got (%v, %v), want (1, true)", v, ok)
 	}
 }

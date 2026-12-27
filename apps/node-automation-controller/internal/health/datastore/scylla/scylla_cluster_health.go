@@ -14,6 +14,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -247,6 +248,11 @@ func (p *scyllaHealthCheck) run(ctx context.Context, sc *probefw.SweepContext) p
 	case kube.IsCRDAbsent(err):
 		// ScyllaDB stack not installed on this cluster — (b)/(c)
 		// still run: member services/pods could outlive the CRD.
+	case apierrors.IsForbidden(err):
+		log.V(1).Info("scylla clusters list skipped (403) — carrying degraded_condition", "error", err)
+		sc.CarryLedgerWhere("scyllaclusters list forbidden (403)", func(_ string, lv []string) bool {
+			return len(lv) >= 3 && lv[2] == scyllaReasonDegraded
+		})
 	case err != nil:
 		return probefw.Result{Infra: fmt.Errorf("list scyllaclusters: %w", err)}
 	default:
@@ -274,17 +280,45 @@ func (p *scyllaHealthCheck) run(ctx context.Context, sc *probefw.SweepContext) p
 	// census per sweep.
 	pods, err := d.AllPods(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("scylla pod list skipped (403) — carrying member gauges", "error", err)
+			for k := range p.lastPending {
+				sc.TrackFirstSeen(k)
+			}
+			for k, f := range emitted {
+				sc.Emit(k, []string{f.ns, f.cluster, f.reason}, k)
+			}
+			sc.CarryLedgerWhere("pod list forbidden (403)", func(_ string, lv []string) bool {
+				return len(lv) >= 3 && lv[2] != scyllaReasonDegraded
+			})
+			return sc.Finish()
+		}
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
+	desyncForbidden := false
 	svcs, err := d.AllServices(ctx)
 	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list services: %w", err)}
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("scylla service list skipped (403) — carrying member_service_desync", "error", err)
+			desyncForbidden = true
+		} else {
+			return probefw.Result{Infra: fmt.Errorf("list services: %w", err)}
+		}
 	}
-	slices, err := d.AllEndpointSlices(ctx)
-	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list endpointslices: %w", err)}
+	var esAddrs map[string]map[string]bool
+	if !desyncForbidden {
+		slices, err := d.AllEndpointSlices(ctx)
+		if err != nil {
+			if apierrors.IsForbidden(err) {
+				log.V(1).Info("scylla endpointslices list skipped (403) — carrying member_service_desync", "error", err)
+				desyncForbidden = true
+			} else {
+				return probefw.Result{Infra: fmt.Errorf("list endpointslices: %w", err)}
+			}
+		} else {
+			esAddrs = endpointAddrs(slices) // "ns/svc" -> ready endpoint addresses
+		}
 	}
-	esAddrs := endpointAddrs(slices) // "ns/svc" -> ready endpoint addresses
 
 	podsByKey := map[string]*corev1.Pod{}
 	for i := range pods {
@@ -294,7 +328,23 @@ func (p *scyllaHealthCheck) run(ctx context.Context, sc *probefw.SweepContext) p
 	// (b) member_service_desync + (c) gossip/raft + tombstone stall
 	// — the member-level signature phases (scylla_member_signals.go).
 	inconclusive := map[string]bool{} // "ns/pod/uid" — log scan failed
-	memberDesyncFindings(svcs, podsByKey, esAddrs, pending)
+	var carriedDesync map[string]scyllaFinding
+	if desyncForbidden {
+		sc.CarryLedgerWhere("service/endpointslice list forbidden (403)", func(_ string, lv []string) bool {
+			return len(lv) >= 3 && lv[2] == scyllaReasonMemberDesync
+		})
+		for k, f := range p.lastPending {
+			if f.reason == scyllaReasonMemberDesync {
+				sc.TrackFirstSeen(k)
+				if carriedDesync == nil {
+					carriedDesync = map[string]scyllaFinding{}
+				}
+				carriedDesync[k] = f
+			}
+		}
+	} else {
+		memberDesyncFindings(svcs, podsByKey, esAddrs, pending)
+	}
 	p.memberStallFindings(ctx, d, log, pods, pending, inconclusive)
 	// A pod whose log scan failed is "can't tell", not "resolved":
 	// restore last sweep's pending entries for it so the first-seen
@@ -308,7 +358,6 @@ func (p *scyllaHealthCheck) run(ctx context.Context, sc *probefw.SweepContext) p
 			}
 		}
 	}
-	p.lastPending = pending
 
 	// Persistence window + gauge emission — same first-seen /
 	// DeleteLabelValues hygiene as the OLM and masterless checks.
@@ -317,6 +366,10 @@ func (p *scyllaHealthCheck) run(ctx context.Context, sc *probefw.SweepContext) p
 			emitted[f.ns+"/"+f.cluster+"/"+f.reason] = f
 		}
 	}
+	for k, f := range carriedDesync {
+		pending[k] = f
+	}
+	p.lastPending = pending
 	for k, f := range emitted {
 		sc.Emit(k, []string{f.ns, f.cluster, f.reason}, k)
 	}

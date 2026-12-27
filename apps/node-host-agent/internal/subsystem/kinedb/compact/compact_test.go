@@ -719,3 +719,100 @@ func TestGuardCycleSweepCursorResetsAtMinIDAndOnHealthyRows(t *testing.T) {
 		}
 	})
 }
+
+// P1 #17: On an active cluster (>1.67 writes/s), head - Tail > crev holds
+// every cycle, so gating sweepBelow on target <= crev made it unreachable
+// and wiped sweep-cursor on every cycle. When rows > RowsMax && minID < crev
+// and retained <= RetainedMax, sweepBelow must run even with head - Tail > crev;
+// a burst forward-compact cycle (retained > RetainedMax) must preserve
+// sweep-cursor until completion (sweepLo <= minID or rows <= RowsMax).
+func TestGuardCycleSweepBelowActiveClusterHeadMinusTailAboveCrev(t *testing.T) {
+	stats := "50005000|50000000|500000|1\n"
+	after := "50000000|480000\n"
+	k, fr, dir := fixture(t, []testutil.ExecRule{
+		{Substr: "inspect", Out: "true"},
+		{Substr: "-d postgres -v ON_ERROR_STOP=1", Out: "NOTICE:  deleted=20000\n"},
+	})
+	origRun := k.d.Cfg.Run
+	k.d.Cfg.Run = func(ctx context.Context, env, argv []string, stdin string) (string, error) {
+		switch {
+		case strings.Contains(stdin, "COALESCE(MIN(id),0)"):
+			return stats, nil
+		case strings.Contains(stdin, "SELECT COALESCE((SELECT MAX(prev_revision)"):
+			return after, nil
+		default:
+			return origRun(ctx, env, argv, stdin)
+		}
+	}
+
+	cursorPath := filepath.Join(dir, "guard", guardFileSweepCursor)
+
+	// Cycle 1: active cluster — head - Tail (50004000) > crev (50000000),
+	// retained=5000 <= RetainedMax, rows=500000 > RowsMax, minID=1 < crev.
+	res1 := k.Cycle(context.Background())
+	if !res1.ok || !res1.fired || res1.deleted != 20000 {
+		t.Fatalf("cycle 1: res=%+v notes=%v", res1, res1.notes)
+	}
+	j1 := fr.Joined()
+	if !strings.Contains(j1, "kp.id >= 47000000 AND kp.id <= 47150000") {
+		t.Fatalf("cycle 1 did not run sweepBelow with head-Tail>crev:\n%s", j1)
+	}
+	if strings.Contains(j1, "SET prev_revision") {
+		t.Fatalf("cycle 1 sweepBelow unexpectedly updated compact_rev_key:\n%s", j1)
+	}
+	if cur, cerr := kdeps.ReadIntFile(cursorPath); cerr != nil || cur != 47000000 {
+		t.Fatalf("cycle 1 sweep-cursor = (%d, %v), want 47000000", cur, cerr)
+	}
+
+	// Cycle 2: active cluster advances head & crev while still head-Tail > crev;
+	// sweepBelow must continue downward from sweep-cursor=47000000.
+	fr.ClearLog()
+	stats = "50010000|50005000|500000|1\n"
+	after = "50005000|460000\n"
+	res2 := k.Cycle(context.Background())
+	if !res2.ok || !res2.fired {
+		t.Fatalf("cycle 2: res=%+v notes=%v", res2, res2.notes)
+	}
+	j2 := fr.Joined()
+	if !strings.Contains(j2, "kp.id >= 44000000 AND kp.id <= 44150000") {
+		t.Fatalf("cycle 2 did not resume from sweep-cursor=47000000:\n%s", j2)
+	}
+	if cur, cerr := kdeps.ReadIntFile(cursorPath); cerr != nil || cur != 44000000 {
+		t.Fatalf("cycle 2 sweep-cursor = (%d, %v), want 44000000", cur, cerr)
+	}
+
+	// Cycle 3: temporary write burst pushes retained > RetainedMax (295000 > 150000);
+	// forward compaction runs first, but afterRows=450000 > RowsMax, so
+	// sweep-cursor=44000000 MUST be preserved (not wiped!).
+	fr.ClearLog()
+	stats = "50300000|50005000|500000|1\n"
+	after = "50299000|450000\n"
+	res3 := k.Cycle(context.Background())
+	if !res3.ok || !res3.fired {
+		t.Fatalf("cycle 3: res=%+v notes=%v", res3, res3.notes)
+	}
+	j3 := fr.Joined()
+	if !strings.Contains(j3, "SET prev_revision = GREATEST(prev_revision") {
+		t.Fatalf("cycle 3 burst did not run forward compaction:\n%s", j3)
+	}
+	if cur, cerr := kdeps.ReadIntFile(cursorPath); cerr != nil || cur != 44000000 {
+		t.Fatalf("cycle 3 forward compact wiped sweep-cursor: got (%d, %v), want 44000000", cur, cerr)
+	}
+
+	// Cycle 4: retained back under RetainedMax with minID=43000000; sweepBelow
+	// finishes [43000000, 44000000] (sweepLo <= minID) and clears sweep-cursor.
+	fr.ClearLog()
+	stats = "50305000|50299000|450000|43000000\n"
+	after = "50299000|420000\n"
+	res4 := k.Cycle(context.Background())
+	if !res4.ok || !res4.fired {
+		t.Fatalf("cycle 4: res=%+v notes=%v", res4, res4.notes)
+	}
+	j4 := fr.Joined()
+	if !strings.Contains(j4, "kp.id >= 43000000 AND kp.id <= 43150000") {
+		t.Fatalf("cycle 4 did not finish final sweep slice:\n%s", j4)
+	}
+	if _, err := os.Stat(cursorPath); !os.IsNotExist(err) {
+		t.Fatalf("sweep-cursor not cleared at completion (sweepLo <= minID): err=%v", err)
+	}
+}

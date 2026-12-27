@@ -23,6 +23,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	batchv1 "k8s.io/api/batch/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -159,6 +160,10 @@ func (p *apiserverRelistStormCheck) suspendOptedInCronJobs(ctx context.Context,
 	}
 	cjs, err := p.AllCronJobs(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("relist storm cronjob list skipped (403)", "error", err)
+			return
+		}
 		p.IncError(ctx)
 		log.Info("WARN: relist storm cronjob list failed", "error", err)
 		return
@@ -188,6 +193,7 @@ func (p *apiserverRelistStormCheck) suspendOptedInCronJobs(ctx context.Context,
 		// suppress the next storm's real suspend for the window.
 		return
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameAPIServerRelistStorm)
 	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: ck, Cooldown: relistStormReliefCooldown, Now: now})
 	switch {
 	case unverifiable:
@@ -196,7 +202,6 @@ func (p *apiserverRelistStormCheck) suspendOptedInCronJobs(ctx context.Context,
 	case !proceed:
 		return
 	}
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameAPIServerRelistStorm)
 	patched := 0
 	for _, cj := range targets {
 		patch := []byte(fmt.Sprintf(
@@ -215,6 +220,11 @@ func (p *apiserverRelistStormCheck) suspendOptedInCronJobs(ctx context.Context,
 			return perr
 		})
 		if err != nil {
+			if apierrors.IsForbidden(err) {
+				log.V(1).Info("relist storm cronjob suspend skipped (403)",
+					"cronjob", cj.Namespace+"/"+cj.Name, "error", err)
+				continue
+			}
 			p.IncError(ctx)
 			log.Error(err, "relist storm cronjob suspend failed",
 				"cronjob", cj.Namespace+"/"+cj.Name)
@@ -260,6 +270,10 @@ func (p *apiserverRelistStormCheck) restoreSuspendedCronJobs(ctx context.Context
 
 	cjs, err := p.AllCronJobs(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("relist storm cronjob restore list skipped (403)", "error", err)
+			return true
+		}
 		p.IncError(ctx)
 		log.Info("WARN: relist storm cronjob restore list failed", "error", err)
 		return false
@@ -274,6 +288,7 @@ func (p *apiserverRelistStormCheck) restoreSuspendedCronJobs(ctx context.Context
 	if len(targets) == 0 {
 		return true
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameAPIServerRelistStorm)
 	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameAPIServerRelistStorm, "cronjob-restore"), Now: now, SkipPartitionGuard: true})
 	switch {
 	case unverifiable:
@@ -282,7 +297,6 @@ func (p *apiserverRelistStormCheck) restoreSuspendedCronJobs(ctx context.Context
 	case !proceed:
 		return false
 	}
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameAPIServerRelistStorm)
 	ok := true
 	restored := 0
 	for _, cj := range targets {
@@ -301,6 +315,12 @@ func (p *apiserverRelistStormCheck) restoreSuspendedCronJobs(ctx context.Context
 			return perr
 		})
 		if err != nil {
+			if apierrors.IsForbidden(err) {
+				log.V(1).Info("relist storm cronjob restore skipped (403)",
+					"cronjob", cj.Namespace+"/"+cj.Name, "error", err)
+				ok = false
+				continue
+			}
 			p.IncError(ctx)
 			log.Error(err, "relist storm cronjob restore failed",
 				"cronjob", cj.Namespace+"/"+cj.Name)
@@ -320,7 +340,7 @@ func (p *apiserverRelistStormCheck) restoreSuspendedCronJobs(ctx context.Context
 		restored++
 	}
 	if restored == 0 {
-		p.RefundGrant(ctx, now)
+		p.RefundFleetBudget(ctx, now)
 	}
 	if restored > 0 {
 		// Refresh the CronJob census for checks still to run this sweep

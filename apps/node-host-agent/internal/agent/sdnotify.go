@@ -53,6 +53,8 @@ func (a *Agent) sdNotifyLoop(ctx context.Context) {
 			"socket", sock, "error", err)
 		return
 	}
+	release := sdnotify.ClaimProcessSocket(sock)
+	defer release()
 	defer func() { _ = conn.Close() }()
 	send := func(msg string) {
 		if err := sdnotify.Send(conn, msg); err != nil {

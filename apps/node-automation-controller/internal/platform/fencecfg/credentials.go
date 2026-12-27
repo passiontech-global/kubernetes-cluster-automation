@@ -23,6 +23,9 @@ var (
 	ErrSecretNotFound = errors.New("fencecfg: credential Secret not found")
 	// ErrSecretForbidden indicates a referenced Secret returned 403 Forbidden.
 	ErrSecretForbidden = errors.New("fencecfg: credential Secret forbidden")
+	// ErrCrossNamespaceSecret indicates a template attempted to reference a
+	// Secret outside its own namespace (and outside any explicit admin allowlist).
+	ErrCrossNamespaceSecret = errors.New("fencecfg: cross-namespace credential Secret reference rejected")
 	// ErrSecretEmpty indicates a referenced Secret had no data keys.
 	ErrSecretEmpty = errors.New("fencecfg: credential Secret empty")
 	// ErrMissingCredentials indicates required provider credentials were missing after resolution.
@@ -49,6 +52,7 @@ func ClientsetSecretGetter(cs kubernetes.Interface) SecretGetter {
 func IsSecretConfigError(err error) bool {
 	return errors.Is(err, ErrSecretNotFound) ||
 		errors.Is(err, ErrSecretForbidden) ||
+		errors.Is(err, ErrCrossNamespaceSecret) ||
 		errors.Is(err, ErrSecretEmpty) ||
 		errors.Is(err, ErrMissingCredentials) ||
 		errors.Is(err, ErrNoClientset)
@@ -56,20 +60,45 @@ func IsSecretConfigError(err error) bool {
 
 // ResolveCredentials merges tmpl.SharedParams with normalized data from all
 // referenced Secrets (cached per sweep when cache is non-nil) and validates
-// required provider parameters. On 403/404/empty/missing creds it returns an
-// error matching IsSecretConfigError(err); transient API errors are returned
-// directly without wrapping those sentinels.
+// required provider parameters. Cross-namespace Secret references are rejected
+// with ErrCrossNamespaceSecret (use ResolveCredentialsWithAllowedNamespaces to
+// opt specific admin namespaces in). On 403/404/cross-ns/empty/missing creds
+// it returns an error matching IsSecretConfigError(err); transient API errors
+// are returned directly without wrapping those sentinels.
 func ResolveCredentials(
 	ctx context.Context,
 	getSecret SecretGetter,
 	tmpl *Template,
 	cache map[SecretRef]*corev1.Secret,
 ) (map[string]string, error) {
+	return ResolveCredentialsWithAllowedNamespaces(ctx, getSecret, tmpl, cache, nil)
+}
+
+// ResolveCredentialsWithAllowedNamespaces is ResolveCredentials with an
+// optional set of admin namespaces permitted for cross-namespace Secret refs.
+func ResolveCredentialsWithAllowedNamespaces(
+	ctx context.Context,
+	getSecret SecretGetter,
+	tmpl *Template,
+	cache map[SecretRef]*corev1.Secret,
+	allowedSecretNamespaces map[string]bool,
+) (map[string]string, error) {
 	if tmpl == nil {
 		return nil, fmt.Errorf("%w: nil template", ErrTemplateNotFound)
 	}
 	params := make(map[string]string, len(tmpl.SharedParams))
 	maps.Copy(params, tmpl.SharedParams)
+
+	tmplNS := tmpl.Namespace
+	if tmplNS == "" && tmpl.Obj != nil {
+		tmplNS = tmpl.Obj.GetNamespace()
+	}
+	for _, ref := range tmpl.SecretRefs {
+		if tmplNS != "" && ref.Namespace != "" && ref.Namespace != tmplNS && !allowedSecretNamespaces[ref.Namespace] {
+			return nil, fmt.Errorf("%w: template %s (%s) in namespace %q cannot reference Secret %s/%s",
+				ErrCrossNamespaceSecret, tmpl.Key, tmpl.Provider, tmplNS, ref.Namespace, ref.Name)
+		}
+	}
 
 	if getSecret != nil {
 		for _, ref := range tmpl.SecretRefs {

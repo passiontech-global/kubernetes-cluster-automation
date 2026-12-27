@@ -12,7 +12,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -35,16 +34,17 @@ const (
 
 // RedfishConfig configures a read-only RedfishClient.
 type RedfishConfig struct {
-	BaseURL       string
-	Username      string
-	Password      string
-	SystemID      string // optional — auto-discover single system from /redfish/v1/Systems if empty
-	CAFile        string
-	Insecure      string // MUST default to false (TLS verification enabled by default)
-	Timeout       time.Duration
-	HTTPClient    *http.Client
-	WarningWriter io.Writer
-	Logger        *slog.Logger
+	BaseURL                string
+	Username               string
+	Password               string
+	SystemID               string // optional — auto-discover single system from /redfish/v1/Systems if empty
+	CAFile                 string
+	Insecure               string // MUST default to false (TLS verification enabled by default)
+	Timeout                time.Duration
+	HTTPClient             *http.Client
+	WarningWriter          io.Writer
+	Logger                 *slog.Logger
+	BlockLoopbackLinkLocal bool // when true and HTTPClient is nil, reject localhost/loopback/link-local/IMDS (allow RFC1918/ULA BMC LANs)
 }
 
 // RedfishReadiness captures read-only BMC health and readiness signals.
@@ -68,6 +68,7 @@ type RedfishClient struct {
 
 	authMu       sync.Mutex
 	mu           sync.Mutex
+	closed       bool
 	sessionToken string
 	sessionURI   string
 	useBasicAuth bool
@@ -105,45 +106,19 @@ func NewRedfishClient(cfg RedfishConfig) (*RedfishClient, error) {
 	if err != nil {
 		return nil, err
 	}
-	caFile := strings.TrimSpace(cfg.CAFile)
-	var rootCAs *x509.CertPool
-	if caFile != "" {
-		rootCAs, err = ValidateCAFile(caFile)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if cfg.HTTPClient == nil && insecure {
-		msg := "fence_redfish: warning: TLS certificate verification is disabled (--insecure=true; prefer --ca-file)"
-		if caFile != "" {
-			msg = "fence_redfish: warning: TLS certificate verification is disabled because --insecure=true overrides --ca-file"
-		}
-		if cfg.WarningWriter != nil {
-			_, _ = fmt.Fprintln(cfg.WarningWriter, msg)
-		} else if cfg.Logger != nil {
-			cfg.Logger.Warn(strings.TrimPrefix(msg, "fence_redfish: "))
-		} else {
-			slog.Default().With("logger", "fence_redfish").Warn(strings.TrimPrefix(msg, "fence_redfish: "))
-		}
-	}
-
-	var client *http.Client
-	if cfg.HTTPClient == nil {
-		tlsCfg := &tls.Config{
-			InsecureSkipVerify: insecure, //nolint:gosec // Default false; explicitly opt-in via --insecure=true
-			MinVersion:         tls.VersionTLS12,
-		}
-		if !insecure && rootCAs != nil {
-			tlsCfg.RootCAs = rootCAs
-		}
-		tr := httpx.PooledTransport(4, tlsCfg)
-		client = &http.Client{
-			Timeout:       timeout,
-			Transport:     tr,
-			CheckRedirect: httpx.SameOriginRedirectPolicy(parsed),
-		}
-	} else {
-		client = httpx.EnsureSameOriginClient(cfg.HTTPClient, parsed, timeout, 4)
+	client, err := buildTLSClient(
+		"fence_redfish",
+		parsed,
+		timeout,
+		insecure,
+		cfg.CAFile,
+		cfg.HTTPClient,
+		cfg.WarningWriter,
+		cfg.Logger,
+		cfg.BlockLoopbackLinkLocal,
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	return &RedfishClient{
@@ -170,6 +145,7 @@ func (c *RedfishClient) SystemID() string { return c.systemID }
 // timeout) and closes idle HTTP connections. Safe to defer and idempotent.
 func (c *RedfishClient) Close() error {
 	c.mu.Lock()
+	c.closed = true
 	tok := c.sessionToken
 	uri := c.sessionURI
 	c.sessionToken = ""
@@ -212,8 +188,7 @@ func (c *RedfishClient) resolveSameOriginSessionURI(raw string) (string, error) 
 		return "", fmt.Errorf("redfish: invalid session URI %q", trimmed)
 	}
 	resolved := c.parsedBase.ResolveReference(u)
-	if !strings.EqualFold(resolved.Scheme, c.parsedBase.Scheme) ||
-		!strings.EqualFold(resolved.Host, c.parsedBase.Host) {
+	if !httpx.SameOrigin(resolved, c.parsedBase) {
 		return "", errors.New("redfish: refusing cross-origin session URI")
 	}
 	return resolved.String(), nil
@@ -221,8 +196,12 @@ func (c *RedfishClient) resolveSameOriginSessionURI(raw string) (string, error) 
 
 func (c *RedfishClient) ensureAuth(ctx context.Context) (*tls.ConnectionState, int, error) {
 	c.mu.Lock()
+	closed := c.closed
 	ready := c.sessionToken != "" || c.useBasicAuth
 	c.mu.Unlock()
+	if closed {
+		return nil, 0, errors.New("redfish: client closed")
+	}
 	if ready {
 		return nil, 0, nil
 	}
@@ -231,8 +210,12 @@ func (c *RedfishClient) ensureAuth(ctx context.Context) (*tls.ConnectionState, i
 	defer c.authMu.Unlock()
 
 	c.mu.Lock()
+	closed = c.closed
 	ready = c.sessionToken != "" || c.useBasicAuth
 	c.mu.Unlock()
+	if closed {
+		return nil, 0, errors.New("redfish: client closed")
+	}
 	if ready {
 		return nil, 0, nil
 	}
@@ -259,7 +242,42 @@ func isRedfishSessionFull(status int, body []byte) bool {
 	return status == http.StatusBadRequest && bytes.Contains(body, []byte("SessionLimitExceeded"))
 }
 
+// IsRedfishSessionFull reports whether err indicates Redfish BMC session-table
+// exhaustion (HTTP 429/503, or HTTP 400 with SessionLimitExceeded).
+func IsRedfishSessionFull(err error) bool {
+	if err == nil {
+		return false
+	}
+	var sle *sessionLimitError
+	if errors.As(err, &sle) {
+		return true
+	}
+	var coder interface{ HTTPStatus() int }
+	if errors.As(err, &coder) {
+		code := coder.HTTPStatus()
+		return code == http.StatusTooManyRequests || code == http.StatusServiceUnavailable
+	}
+	return false
+}
+
+// ApplyBasicAuth attaches HTTP Basic Auth credentials to req without creating
+// a Redfish session — intended for emergency ForceOff fencing calls when BMC
+// session-table creation fails with 503/session-exhausted.
+func (c *RedfishClient) ApplyBasicAuth(req *http.Request) {
+	if c == nil || req == nil {
+		return
+	}
+	req.SetBasicAuth(c.username, c.password)
+}
+
 func (c *RedfishClient) loginLocked(ctx context.Context) (*tls.ConnectionState, int, error) {
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return nil, 0, errors.New("redfish session login: client closed")
+	}
+
 	payload, err := json.Marshal(map[string]string{
 		"UserName": c.username,
 		"Password": c.password,
@@ -279,13 +297,19 @@ func (c *RedfishClient) loginLocked(ctx context.Context) (*tls.ConnectionState, 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
-	res, err := doHTTPWithRetry(c.client, req, DefaultMaxBodyBytes, false, MaxRetryAttempts)
+	// Never retry on non-idempotent session creation POST: dropped TCP
+	// responses or 502/503 gateway errors after backend commit can mint
+	// orphaned BMC sessions, and 429/503 already signal session-table
+	// exhaustion.
+	res, err := doHTTPWithRetryOpts(c.client, req, DefaultMaxBodyBytes, false, 1, false)
 	if err != nil {
 		if res.StatusCode == http.StatusNotFound ||
 			res.StatusCode == http.StatusMethodNotAllowed ||
 			res.StatusCode == http.StatusNotImplemented {
 			c.mu.Lock()
-			c.useBasicAuth = true
+			if !c.closed {
+				c.useBasicAuth = true
+			}
 			c.mu.Unlock()
 			return res.TLS, res.StatusCode, nil
 		}
@@ -301,21 +325,42 @@ func (c *RedfishClient) loginLocked(ctx context.Context) (*tls.ConnectionState, 
 		return res.TLS, res.StatusCode, errors.New("redfish session login: response missing X-Auth-Token header")
 	}
 
-	locRaw := strings.TrimSpace(res.Header.Get("Location"))
-	if locRaw == "" && len(bytes.TrimSpace(res.Body)) > 0 {
+	odataID := ""
+	if len(bytes.TrimSpace(res.Body)) > 0 {
 		if obj, derr := DecodeJSONObject(res.Body); derr == nil {
-			locRaw = strings.TrimSpace(AnyToString(obj["@odata.id"]))
+			odataID = strings.TrimSpace(AnyToString(obj["@odata.id"]))
 		}
+	}
+	locRaw := strings.TrimSpace(res.Header.Get("Location"))
+	if locRaw == "" {
+		locRaw = odataID
 	}
 	sessionURL, err := c.resolveSameOriginSessionURI(locRaw)
 	if err != nil {
+		// Never send X-Auth-Token to an invalid/cross-origin Location; only
+		// attempt best-effort DELETE when @odata.id provides a verified
+		// same-origin session URI.
+		if odataID != "" && odataID != locRaw {
+			if fallbackURI, ferr := c.resolveSameOriginSessionURI(odataID); ferr == nil && fallbackURI != "" && c.client != nil {
+				_ = c.deleteSession(tok, fallbackURI)
+			}
+		}
 		return res.TLS, res.StatusCode, err
 	}
 
 	c.mu.Lock()
-	c.sessionToken = tok
-	c.sessionURI = sessionURL
+	closed = c.closed
+	if !closed {
+		c.sessionToken = tok
+		c.sessionURI = sessionURL
+	}
 	c.mu.Unlock()
+	if closed {
+		if sessionURL != "" && c.client != nil {
+			_ = c.deleteSession(tok, sessionURL)
+		}
+		return res.TLS, res.StatusCode, errors.New("redfish session login: client closed during login")
+	}
 	return res.TLS, res.StatusCode, nil
 }
 
@@ -348,6 +393,10 @@ func (c *RedfishClient) RefreshSession(ctx context.Context, staleToken string) e
 	defer c.authMu.Unlock()
 
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return errors.New("redfish: client closed")
+	}
 	curTok := c.sessionToken
 	curURI := c.sessionURI
 	basic := c.useBasicAuth
@@ -431,16 +480,16 @@ func (c *RedfishClient) listSystemIDs(ctx context.Context) ([]string, *tls.Conne
 		return nil, tlsState, status, err
 	}
 	members, _ := obj["Members"].([]any)
-	ids := make([]string, 0, len(members))
+	ids := make([]string, 0, min(len(members), maxRedfishSystems))
 	for _, item := range members {
-		if len(ids) >= maxRedfishSystems {
-			break
-		}
 		m, ok := item.(map[string]any)
 		if !ok {
 			continue
 		}
 		if id := extractRedfishMemberID(AnyToString(m["@odata.id"])); id != "" && !SliceContains(ids, id) {
+			if len(ids) >= maxRedfishSystems {
+				return nil, tlsState, status, fmt.Errorf("redfish: /redfish/v1/Systems contains more than %d systems (limit exceeded)", maxRedfishSystems)
+			}
 			ids = append(ids, id)
 		}
 	}

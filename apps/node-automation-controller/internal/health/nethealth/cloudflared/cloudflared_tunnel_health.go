@@ -10,6 +10,7 @@ package cloudflared
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -131,7 +132,18 @@ func isCloudflaredPod(pod *corev1.Pod) bool {
 func (p *cloudflaredTunnelHealthCheck) cfTunnelHAConnections(ctx context.Context,
 	pod *corev1.Pod) (float64, bool) {
 
-	body, err := probefw.FetchPodMetrics(ctx, p.HTTPClient, pod.Status.PodIP,
+	if pod == nil || pod.Spec.HostNetwork {
+		return 0, false
+	}
+	var client *http.Client
+	if p.HTTPClient != nil {
+		cp := *p.HTTPClient
+		cp.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		client = &cp
+	}
+	body, err := probefw.FetchPodMetrics(ctx, client, pod.Status.PodIP,
 		cfTunnelMetricsPort, cfTunnelHTTPTimeout, cfTunnelMetricsMaxByte)
 	if err != nil {
 		return 0, false

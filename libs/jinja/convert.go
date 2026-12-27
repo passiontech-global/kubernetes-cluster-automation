@@ -66,15 +66,6 @@ func toYAMLNode(v any) (*yaml3.Node, error) {
 	return yamlValueBudgetAt(v, 0, &steps, &bytes)
 }
 
-// yamlValueAt walks under the same walkMaxDepth / walkMaxSteps
-// budgets as jsonValueAt: past the depth cap a "[...]" placeholder
-// keeps the document acyclic and marshal-safe, while an
-// exponentially branching structure errors the render.
-func yamlValueAt(v any, depth int, steps *int) (*yaml3.Node, error) {
-	bytes := 1
-	return yamlValueBudgetAt(v, depth, steps, &bytes)
-}
-
 func addYAMLBudget(bytes *int, n int) error {
 	if bytes == nil || n <= 0 {
 		return nil

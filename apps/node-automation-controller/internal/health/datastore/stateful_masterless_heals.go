@@ -126,6 +126,7 @@ func (p *statefulMasterlessCheck) healDragonflyOperator(ctx context.Context, d *
 		Cooldown:          dragonflyHealCooldown,
 		Now:               now,
 		SkipDefaultMetric: true,
+		RefundOnForbidden: true,
 	}) != probefw.DeleteApplied {
 		return
 	}
@@ -327,6 +328,7 @@ func (p *statefulMasterlessCheck) healDragonflyReplicaDeadlock(ctx context.Conte
 		Cooldown:          dragonflyPodHealCooldown,
 		Now:               now,
 		SkipDefaultMetric: true,
+		RefundOnForbidden: true,
 	}) != probefw.DeleteApplied {
 		return
 	}

@@ -41,10 +41,11 @@ var tmcStatusOn = map[string]bool{
 
 // DatahubConfig configures a read-only DatahubClient.
 type DatahubConfig struct {
-	APIURL     string
-	APIKey     string
-	Timeout    time.Duration
-	HTTPClient *http.Client
+	APIURL                 string
+	APIKey                 string
+	Timeout                time.Duration
+	HTTPClient             *http.Client
+	BlockLoopbackLinkLocal bool
 }
 
 // DatahubClient implements StatusLister against the TMC / Datahub Portal API.
@@ -73,7 +74,7 @@ func NewDatahubClient(cfg DatahubConfig) (*DatahubClient, error) {
 	return &DatahubClient{
 		baseURL: apiURL,
 		token:   cfg.APIKey,
-		client:  httpx.EnsureSameOriginClient(cfg.HTTPClient, parsedAPI, timeout, 4),
+		client:  buildProviderClient(cfg.HTTPClient, parsedAPI, timeout, 4, cfg.BlockLoopbackLinkLocal),
 	}, nil
 }
 
@@ -209,20 +210,14 @@ func tmcServiceIPs(svc map[string]any) []string {
 	collect := func(v any) {
 		switch t := v.(type) {
 		case string:
-			if t != "" {
-				ips = append(ips, t)
-			}
+			ips = appendUniqueNonEmpty(ips, t)
 		case []any:
 			for _, item := range t {
-				if s := AnyToString(item); s != "" {
-					ips = append(ips, s)
-				}
+				ips = appendUniqueNonEmpty(ips, AnyToString(item))
 			}
 		case map[string]any:
 			for _, item := range t {
-				if s := AnyToString(item); s != "" {
-					ips = append(ips, s)
-				}
+				ips = appendUniqueNonEmpty(ips, AnyToString(item))
 			}
 		}
 	}

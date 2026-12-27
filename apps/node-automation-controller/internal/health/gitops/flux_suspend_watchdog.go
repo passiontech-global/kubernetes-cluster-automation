@@ -37,6 +37,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -81,24 +82,31 @@ var gitopsSuspendTargets = []gitopsSuspendTarget{
 	{kind: "HelmRepository", gvrs: []schema.GroupVersionResource{k8smeta.GVRFluxHelmRepository}},
 }
 
+type fluxSuspendWatchdogCheck struct {
+	firstSeen state.FirstSeenLedger
+}
+
 // NewFluxSuspendWatchdog builds the flux-suspend-watchdog check backed by
 // probefw.NewManagedCheck.
 func NewFluxSuspendWatchdog(d *probefw.Deps) probefw.Check {
+	c := &fluxSuspendWatchdogCheck{}
 	return probefw.NewManagedCheck(d, probefw.CheckSpec{
 		Name:      CheckNameFluxSuspendWatchdog,
 		Gauge:     fluxSuspendWatchdogGauge,
 		WhyPrefix: "forgotten suspended GitOps resources: ",
 		JoinSep:   ", ",
-		Run:       runFluxSuspendWatchdog,
+		Run:       c.run,
 	})
 }
 
-func runFluxSuspendWatchdog(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+func (c *fluxSuspendWatchdogCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
 	if r := sc.Deps.RequireDyn("flux suspend watchdog"); r != nil {
 		return *r
 	}
 	now := sc.Now
 	ctx = heal.WithModuleIfUnset(ctx, sc.Check.SpecName())
+	liveFirstSeen := map[string]bool{}
+	failedKinds := map[string]bool{}
 
 	for _, target := range gitopsSuspendTargets {
 		items, gvr, err := sc.Deps.AllUnstructuredFirst(ctx, target.gvrs)
@@ -106,6 +114,7 @@ func runFluxSuspendWatchdog(ctx context.Context, sc *probefw.SweepContext) probe
 			if kube.IsCRDAbsent(err) {
 				continue
 			}
+			failedKinds[target.kind] = true
 			if apierrors.IsForbidden(err) {
 				sc.Log.V(1).Info("WARN: list GitOps resource forbidden (403)",
 					"kind", target.kind, "error", err)
@@ -144,8 +153,7 @@ func runFluxSuspendWatchdog(ctx context.Context, sc *probefw.SweepContext) probe
 			}
 
 			key := target.kind + "/" + ns + "/" + name
-			age, fromFirstSeen := suspendAge(sc, key, u, now)
-			_ = fromFirstSeen
+			age, _ := c.suspendAge(key, u, now, liveFirstSeen)
 
 			switch {
 			case age >= fluxSuspendCritAge:
@@ -157,7 +165,15 @@ func runFluxSuspendWatchdog(ctx context.Context, sc *probefw.SweepContext) probe
 		}
 	}
 
-	auditArgoCDSuspend(ctx, sc, now)
+	c.auditArgoCDSuspend(ctx, sc, now, liveFirstSeen, failedKinds)
+
+	c.firstSeen.Prune(func(k string) bool {
+		if liveFirstSeen[k] {
+			return true
+		}
+		kind, _, _ := strings.Cut(k, "/")
+		return failedKinds[kind]
+	})
 
 	return sc.Finish()
 }
@@ -165,12 +181,18 @@ func runFluxSuspendWatchdog(ctx context.Context, sc *probefw.SweepContext) probe
 // auditArgoCDSuspend observes ArgoCD Applications whose spec.syncPolicy.automated
 // is nil/disabled. ArgoCD Applications have no spec.suspend field, so this path
 // is strictly observe-only and never patches spec.suspend.
-func auditArgoCDSuspend(ctx context.Context, sc *probefw.SweepContext, now time.Time) {
+func (c *fluxSuspendWatchdogCheck) auditArgoCDSuspend(
+	ctx context.Context,
+	sc *probefw.SweepContext,
+	now time.Time,
+	liveFirstSeen, failedKinds map[string]bool,
+) {
 	items, _, err := sc.Deps.AllUnstructuredFirst(ctx, []schema.GroupVersionResource{k8smeta.GVRArgoCDApplication})
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
 			return
 		}
+		failedKinds["Application"] = true
 		if apierrors.IsForbidden(err) {
 			sc.Log.V(1).Info("WARN: list GitOps resource forbidden (403)",
 				"kind", "Application", "error", err)
@@ -199,7 +221,7 @@ func auditArgoCDSuspend(ctx context.Context, sc *probefw.SweepContext, now time.
 		ns := cmp.Or(u.GetNamespace(), "default")
 		name := u.GetName()
 		key := "Application/" + ns + "/" + name
-		age, _ := suspendAge(sc, key, u, now)
+		age, _ := c.suspendAge(key, u, now, liveFirstSeen)
 		switch {
 		case age >= fluxSuspendCritAge:
 			emitSuspendedFinding(sc, "Application", ns, name, "critical", age)
@@ -218,7 +240,8 @@ func suspendKindPred(kind string) func(key string, lv []string) bool {
 
 func isGuardedByOwnCircuitBreaker(ctx context.Context, u *unstructured.Unstructured) bool {
 	return kube.EffectiveAnno(ctx, u, kube.AnnoMassPruneSuspendedBy) != "" ||
-		kube.EffectiveAnno(ctx, u, kube.AnnoWriteStormSuspendedBy) != ""
+		kube.EffectiveAnno(ctx, u, kube.AnnoWriteStormSuspendedBy) != "" ||
+		kube.EffectiveAnno(ctx, u, crossplaneCRDBudgetPauseAnno) != ""
 }
 
 func isSuspendExempt(ctx context.Context, u *unstructured.Unstructured, now time.Time) bool {
@@ -313,12 +336,12 @@ func tryAutoResumeGitOps(
 	return true
 }
 
-func suspendAge(sc *probefw.SweepContext, key string, u *unstructured.Unstructured, now time.Time) (time.Duration, bool) {
+func (c *fluxSuspendWatchdogCheck) suspendAge(key string, u *unstructured.Unstructured, now time.Time, liveFirstSeen map[string]bool) (time.Duration, bool) {
 	if ts, ok := suspendTimestampFromObject(u); ok && !ts.After(now) {
 		return now.Sub(ts), false
 	}
-	sc.TrackFirstSeen(key)
-	firstSeen, _ := sc.Check.FirstSeen().Observe(key, now)
+	liveFirstSeen[key] = true
+	firstSeen, _ := c.firstSeen.Observe(key, now)
 	if firstSeen.IsZero() || firstSeen.After(now) {
 		return 0, true
 	}

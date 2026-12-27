@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"strings"
 	"time"
@@ -165,6 +166,9 @@ func dnsWireCheckNXDOMAINOnAddr(ctx context.Context, addr, fqdn string) (bool, e
 		defer func() { _ = tConn.Close() }()
 		if dl, ok := qCtx.Deadline(); ok {
 			_ = tConn.SetDeadline(dl)
+		}
+		if len(pkt) > math.MaxUint16 {
+			return false, fmt.Errorf("dns query packet length %d exceeds uint16 max", len(pkt))
 		}
 		lenBuf := make([]byte, 2+len(pkt))
 		binary.BigEndian.PutUint16(lenBuf[:2], uint16(len(pkt)))

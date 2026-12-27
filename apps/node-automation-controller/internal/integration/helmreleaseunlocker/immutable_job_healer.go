@@ -8,6 +8,7 @@ package helmreleaseunlocker
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"strings"
 	"time"
@@ -29,9 +30,11 @@ const (
 	// immutable-Job apply error gets the completed/failed Job
 	// deleted so kustomize-controller recreates it; the cooldown is
 	// per-Kustomization (in-RAM + persisted annotation).
-	immutableJobMinAge   = 15 * time.Minute
-	immutableJobCooldown = 30 * time.Minute
-	immutableJobHealAnno = kube.AnnoLastImmutableJobHeal
+	immutableJobMinAge        = 15 * time.Minute
+	immutableJobCooldown      = 30 * time.Minute
+	immutableJobHealAnno      = kube.AnnoLastImmutableJobHeal
+	fluxKustomizeNameLabel    = "kustomize.toolkit.fluxcd.io/name"
+	fluxKustomizeNamespaceLbl = "kustomize.toolkit.fluxcd.io/namespace"
 )
 
 // immutableJobRe extracts the Job reference out of the kustomize
@@ -118,26 +121,48 @@ func (u *helmReleaseUnlocker) healImmutableJobs(ctx context.Context,
 			immutableJobHealAnno, key, immutableJobCooldown, now) {
 			continue
 		}
-		// The Job lives where the manifests apply — the namespace
-		// the Flux/apiserver message named wins; absent that,
-		// spec.targetNamespace wins, else the Kustomization's own
-		// namespace.
+		// Resolve the Job's namespace: when spec.targetNamespace is set,
+		// enforce jobRefNS == targetNamespace strictly; when empty, allow
+		// cluster-admin flux-system Kustomizations to target workload
+		// namespaces (still gated by Flux ownership labels below), while
+		// pinning tenant Kustomizations to their own namespace.
+		tns, _ := k8smeta.NestedString(k.Object, "spec", "targetNamespace")
 		jobNS := k.GetNamespace()
-		if tns, _ := k8smeta.NestedString(k.Object, "spec", "targetNamespace"); tns != "" {
+		if tns != "" {
 			jobNS = tns
-		}
-		if jobRefNS != "" {
-			jobNS = jobRefNS
+			if jobRefNS != "" && jobRefNS != jobNS {
+				log.Info("skip: immutable Job namespace does not match Kustomization target namespace",
+					"kustomization", key, "expectedNS", jobNS, "messageNS", jobRefNS, "job", jobName)
+				continue
+			}
+		} else if jobRefNS != "" && jobRefNS != jobNS {
+			if k.GetNamespace() == "flux-system" {
+				jobNS = jobRefNS
+			} else {
+				log.Info("skip: immutable Job namespace does not match Kustomization target namespace",
+					"kustomization", key, "expectedNS", jobNS, "messageNS", jobRefNS, "job", jobName)
+				continue
+			}
 		}
 		job, err := u.cs.BatchV1().Jobs(jobNS).Get(ctx, jobName, metav1.GetOptions{})
 		gone, err := kube.ConfirmAbsent(err)
 		if err != nil {
-			metrics.IncError(u.queue)
+			if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+				metrics.IncError(u.queue)
+			}
 			log.Error(err, "immutable-job lookup failed", "kustomization", key, "job", jobNS+"/"+jobName)
 			continue
 		}
 		if gone {
 			continue // already gone — nothing to reap
+		}
+		if job.Labels[fluxKustomizeNameLabel] != k.GetName() ||
+			job.Labels[fluxKustomizeNamespaceLbl] != k.GetNamespace() {
+			log.Info("skip: immutable Job does not carry matching Flux Kustomization ownership labels",
+				"kustomization", key, "job", jobNS+"/"+job.Name,
+				"labelName", job.Labels[fluxKustomizeNameLabel],
+				"labelNamespace", job.Labels[fluxKustomizeNamespaceLbl])
+			continue
 		}
 		if job.DeletionTimestamp != nil {
 			log.Info("skip: immutable Job already terminating",
@@ -172,7 +197,9 @@ func (u *helmReleaseUnlocker) healImmutableJobs(ctx context.Context,
 					"kustomization", key, "job", jobNS+"/"+job.Name)
 				continue
 			}
-			metrics.IncError(u.queue)
+			if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+				metrics.IncError(u.queue)
+			}
 			log.Error(err, "immutable job delete failed", "job", jobNS+"/"+job.Name)
 			continue
 		}
@@ -202,7 +229,9 @@ func (u *helmReleaseUnlocker) healImmutableJobs(ctx context.Context,
 				Patch(ctx, k.GetName(), types.MergePatchType, payload, metav1.PatchOptions{})
 			return perr
 		}); err != nil {
-			metrics.IncError(u.queue)
+			if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+				metrics.IncError(u.queue)
+			}
 			log.Error(err, "immutable-job heal stamp failed", "kustomization", key)
 		}
 	}

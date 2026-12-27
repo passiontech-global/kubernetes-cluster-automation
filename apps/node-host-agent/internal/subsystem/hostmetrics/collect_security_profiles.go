@@ -20,12 +20,14 @@ import (
 	"bytes"
 	json "encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -65,14 +67,20 @@ var descLocalhostProfileMissing = prometheus.NewDesc(
 	"Expected Localhost seccomp or AppArmor security profile is missing, corrupt, or unloaded (1 = missing/drift, 0 = healthy).",
 	[]string{"node", "kind", "profile"}, nil)
 
+type seccompCacheEntry struct {
+	statKey string
+	valid   bool
+}
+
 type secProfilesState struct {
-	mu          sync.Mutex
-	seenSeccomp map[string]bool
-	varsDir     string
-	varsNode    string
-	varsKey     string
-	varsEnabled map[string]bool
-	varsErr     bool
+	mu           sync.Mutex
+	seenSeccomp  map[string]bool
+	seccompValid map[string]seccompCacheEntry
+	varsDir      string
+	varsNode     string
+	varsKey      string
+	varsEnabled  map[string]bool
+	varsErr      bool
 }
 
 func (c *Collector) collectSecurityProfiles(ch chan<- prometheus.Metric) {
@@ -171,7 +179,7 @@ func (c *Collector) collectSeccompProfiles(ch chan<- prometheus.Metric) {
 
 	for _, prof := range profiles {
 		missing := 1.0
-		if root != nil && isHealthySeccompProfile(root, prof) {
+		if root != nil && c.isHealthySeccompProfileCached(root, seccompRoot, prof) {
 			missing = 0.0
 		}
 		emitConstMetric(ch, descLocalhostProfileMissing,
@@ -179,21 +187,57 @@ func (c *Collector) collectSeccompProfiles(ch chan<- prometheus.Metric) {
 	}
 }
 
-func isHealthySeccompProfile(root *os.Root, rel string) bool {
+func seccompFileStatKey(fi os.FileInfo) string {
+	var ino, dev uint64
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		ino, dev = st.Ino, st.Dev
+	}
+	return fmt.Sprintf("%d:%d:%d:%d", dev, ino, fi.Size(), fi.ModTime().UnixNano())
+}
+
+// isHealthySeccompProfileCached caches parsed seccomp JSON validation by
+// (dev, ino, size, mtime) so scrapes never re-read and re-unmarshal up to
+// 64x1MiB JSON profiles every 10s when files are unchanged.
+func (c *Collector) isHealthySeccompProfileCached(root *os.Root, seccompRoot, rel string) bool {
+	cacheKey := seccompRoot + "\x00" + rel
 	f, err := root.Open(rel)
 	if err != nil {
+		c.secProf.mu.Lock()
+		delete(c.secProf.seccompValid, cacheKey)
+		c.secProf.mu.Unlock()
 		return false
 	}
 	defer func() { _ = f.Close() }()
 	fi, err := f.Stat()
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() <= 0 || fi.Size() > maxSeccompProfileBytes {
+		c.secProf.mu.Lock()
+		delete(c.secProf.seccompValid, cacheKey)
+		c.secProf.mu.Unlock()
 		return false
 	}
+	sk := seccompFileStatKey(fi)
+	c.secProf.mu.Lock()
+	if ent, ok := c.secProf.seccompValid[cacheKey]; ok && ent.statKey == sk {
+		c.secProf.mu.Unlock()
+		return ent.valid
+	}
+	c.secProf.mu.Unlock()
+
 	data, err := io.ReadAll(io.LimitReader(f, maxSeccompProfileBytes+1))
 	if err != nil || int64(len(data)) > maxSeccompProfileBytes {
 		return false
 	}
-	return isValidSeccompJSON(data)
+	valid := isValidSeccompJSON(data)
+	c.secProf.mu.Lock()
+	if c.secProf.seccompValid == nil {
+		c.secProf.seccompValid = make(map[string]seccompCacheEntry)
+	}
+	if len(c.secProf.seccompValid) >= maxTrackedSeccompProfiles*2 {
+		clear(c.secProf.seccompValid)
+	}
+	c.secProf.seccompValid[cacheKey] = seccompCacheEntry{statKey: sk, valid: valid}
+	c.secProf.mu.Unlock()
+	return valid
 }
 
 // validSeccompActions is the closed set of LinuxSeccompAction values allowed

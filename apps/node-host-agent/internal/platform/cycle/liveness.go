@@ -287,16 +287,14 @@ func (l *Liveness) collectFallbacks(out *[]*Beat) {
 	children := append([]*Liveness(nil), l.children...)
 	fb := l.fallback
 	l.mu.Unlock()
-	childLoops := 0
-	for _, c := range children {
-		childLoops += c.LoopCount()
-	}
-	if loops+childLoops == 0 {
-		*out = append(*out, fb)
+	if len(children) > 0 {
+		for _, c := range children {
+			c.collectFallbacks(out)
+		}
 		return
 	}
-	for _, c := range children {
-		c.collectFallbacks(out)
+	if loops == 0 {
+		*out = append(*out, fb)
 	}
 }
 

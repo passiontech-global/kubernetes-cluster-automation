@@ -87,7 +87,9 @@ func initMutatingPolicyView(
 	apiVersion string,
 	meta metav1.Object,
 	fp *admissionv1.FailurePolicyType,
+	rp admissionv1.ReinvocationPolicyType,
 	mc *admissionv1.MatchResources,
+	conds []admissionv1.MatchCondition,
 	pk *admissionv1.ParamKind,
 ) policyView {
 	v.Kind = KindMutatingPolicy
@@ -97,9 +99,22 @@ func initMutatingPolicyView(
 	v.Annotations = meta.GetAnnotations()
 	v.Object = meta
 	v.FailurePolicy = fp
+	v.ReinvocationPolicy = rp
 	v.MatchConstraints = mc
+	v.MatchConditions = conds
 	v.ParamKind = pk
 	return v
+}
+
+func convertMatchConditions[S any](in []S) []admissionv1.MatchCondition {
+	if len(in) == 0 {
+		return nil
+	}
+	dst := convertViaJSON[[]S, []admissionv1.MatchCondition](&in)
+	if dst == nil {
+		return nil
+	}
+	return *dst
 }
 
 func mutatingVersionClients(g *guardstate.Guard) []mutatingVersionClient {
@@ -116,7 +131,8 @@ func mutatingVersionClients(g *guardstate.Guard) []mutatingVersionClient {
 				return &v, nil
 			},
 		}, "admissionregistration.k8s.io/v1", p,
-			p.Spec.FailurePolicy, p.Spec.MatchConstraints, p.Spec.ParamKind)
+			p.Spec.FailurePolicy, p.Spec.ReinvocationPolicy,
+			p.Spec.MatchConstraints, p.Spec.MatchConditions, p.Spec.ParamKind)
 	}
 
 	var toV1Beta1View func(*admissionv1beta1.MutatingAdmissionPolicy) policyView
@@ -133,7 +149,9 @@ func mutatingVersionClients(g *guardstate.Guard) []mutatingVersionClient {
 			},
 		}, "admissionregistration.k8s.io/v1beta1", p,
 			convertFailurePolicy(p.Spec.FailurePolicy),
+			p.Spec.ReinvocationPolicy,
 			convertViaJSON[admissionv1beta1.MatchResources, admissionv1.MatchResources](p.Spec.MatchConstraints),
+			convertMatchConditions(p.Spec.MatchConditions),
 			convertViaJSON[admissionv1beta1.ParamKind, admissionv1.ParamKind](p.Spec.ParamKind))
 	}
 
@@ -151,7 +169,9 @@ func mutatingVersionClients(g *guardstate.Guard) []mutatingVersionClient {
 			},
 		}, "admissionregistration.k8s.io/v1alpha1", p,
 			convertFailurePolicy(p.Spec.FailurePolicy),
+			p.Spec.ReinvocationPolicy,
 			convertViaJSON[admissionv1alpha1.MatchResources, admissionv1.MatchResources](p.Spec.MatchConstraints),
+			convertMatchConditions(p.Spec.MatchConditions),
 			convertViaJSON[admissionv1alpha1.ParamKind, admissionv1.ParamKind](p.Spec.ParamKind))
 	}
 

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -27,6 +28,27 @@ func (c *csiStaleVolumeInUseGuardCheck) maybeBounceCSINodePlugins(
 ) {
 	healed := 0
 	attemptedTargets := map[string]bool{}
+	var dsByKey map[string]*appsv1.DaemonSet
+	dsLoaded := false
+	lookupOwnerDS := func(pod *corev1.Pod) metav1.Object {
+		ctrl := metav1.GetControllerOf(pod)
+		if ctrl == nil || ctrl.Kind != "DaemonSet" {
+			return nil
+		}
+		if !dsLoaded {
+			dsLoaded = true
+			if dss, err := c.AllDaemonSets(ctx); err == nil {
+				dsByKey = make(map[string]*appsv1.DaemonSet, len(dss))
+				for i := range dss {
+					dsByKey[dss[i].Namespace+"/"+dss[i].Name] = &dss[i]
+				}
+			}
+		}
+		if ds := dsByKey[pod.Namespace+"/"+ctrl.Name]; ds != nil {
+			return ds
+		}
+		return nil
+	}
 	for _, f := range findings {
 		if healed >= csiStaleVolumeMaxHealsPerSweep {
 			log.Info("SKIP rest: csi-stale-volume-inuse-guard heal cap reached",
@@ -60,6 +82,7 @@ func (c *csiStaleVolumeInUseGuardCheck) maybeBounceCSINodePlugins(
 			HealKey:           ck,
 			TargetKey:         targetKey,
 			Pod:               csiPod,
+			OwnerObj:          lookupOwnerDS(csiPod),
 			Cooldown:          csiStaleVolumeHealCooldown,
 			Now:               now,
 			Scope:             heal.ScopeNode,

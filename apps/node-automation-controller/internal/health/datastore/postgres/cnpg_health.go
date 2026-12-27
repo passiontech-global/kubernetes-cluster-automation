@@ -450,6 +450,11 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGFencedInstances(
 			executed, err := p.unfenceCNPGInstance(ctx, cr, curRV, inst,
 				instances, removed, now, &nextRV)
 			if err != nil {
+				if apierrors.IsForbidden(err) {
+					log.Info("SKIP: cnpg unfence patch forbidden (403)",
+						"cluster", ns+"/"+name, "instance", inst, "error", err)
+					break
+				}
 				if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
 					log.Info("SKIP: cnpg unfence raced (cluster changed or gone)",
 						"cluster", ns+"/"+name, "instance", inst, "error", err)
@@ -468,6 +473,7 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGFencedInstances(
 			}
 			removed[inst] = true
 			p.Heals.Stamp(key, now)
+			p.InvalidateUnstructuredGVR(ctx, k8smeta.GVRCNPGCluster)
 			log.Info("ACTION: cnpg unfence — instance pod verified on healthy node",
 				"cluster", ns+"/"+name, "instance", inst)
 		}

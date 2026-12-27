@@ -1,6 +1,6 @@
 # webhook-dispatcher
 
-GitHub org webhook fan-out to Concourse resource check webhooks (push/release/tag-create -> git, pull_request -> github-pr).
+GitHub org webhook fan-out to Concourse resource check webhooks (push/release/tag-create/merge_group -> git, pull_request -> github-pr).
 
 Receives GitHub org webhook deliveries and fans out instant resource
 checks to the Concourse ATC — `push` deliveries check matching `git`
@@ -29,3 +29,6 @@ the raw body); a single resource failure never fails the delivery.
 | `LISTEN_ADDR`           |          | `:8080`                     | Public listen address                             |
 | `METRICS_ADDR`          |          | `:9115`                     | Internal metrics listen address (`/metrics`)      |
 | `PPROF_ADDR`            |          | `127.0.0.1:9116`            | Loopback-only pprof address (`/debug/pprof/*`; empty disables) |
+| `TRUSTED_PROXY_CIDRS`   |          | `""`                        | Comma-separated trusted proxy CIDRs for client IP extraction   |
+| `WEBHOOK_MAX_PREAUTH_PER_IP` |     | `32`                        | Max concurrent pre-auth body reads per client IP               |
+| `WEBHOOK_DEDUP_TTL`     |          | `0` (disabled)              | Post-HMAC `X-GitHub-Delivery` dedup TTL (`0`/`0s` disables)    |

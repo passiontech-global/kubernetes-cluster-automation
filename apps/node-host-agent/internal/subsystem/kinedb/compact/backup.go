@@ -81,6 +81,10 @@ func (g *Guard) backupVerify(ctx context.Context, pg, user, pass string,
 	if err := os.Chmod(g.d.Cfg.BackupDir, 0o700); err != nil {
 		note(fmt.Sprintf("backup-dir-chmod-fail: %v", err))
 	}
+	// Sweep orphaned *.dump.tmp partials from a previously crashed cp
+	// BEFORE the 30% free-space gate so a multi-GB leftover partial
+	// cannot deadlock future backups below the headroom threshold.
+	sweepDumpTmps(g.d.Cfg.BackupDir)
 	// Stale/absent: only create when the host backup fs AND container /tmp
 	// have headroom (pg_dump -Fc stages inside container /tmp before cp).
 	if st, err := g.d.Cfg.StatFSFn(g.d.Cfg.BackupDir); err != nil ||
@@ -121,8 +125,13 @@ func (g *Guard) backupVerify(ctx context.Context, pg, user, pass string,
 			tmp = tmpDir + "/kine.dump"
 			t0 = g.d.Cfg.Clock.Now()
 			dumpEnv := kdeps.WithPGSSLMode(kdeps.PsqlPassEnv(pass, kdeps.AppNameCompact), g.d.DirectSSLMode())
+			dumpFwd := []string{"PGSSLMODE", "PGPASSWORD", "PGAPPNAME"}
+			if rc := g.d.ExplicitPGSSLRootCert(); rc != "" {
+				dumpEnv = kdeps.WithPGSSLRootCert(dumpEnv, rc)
+				dumpFwd = append(dumpFwd, "PGSSLROOTCERT")
+			}
 			_, dumpErr = g.d.ExecLongEnv(ctx, dumpEnv, g.d.ExecEnvArgs(pg, false,
-				[]string{"PGSSLMODE", "PGPASSWORD", "PGAPPNAME"},
+				dumpFwd,
 				"sh", "-c", `umask 077 && exec pg_dump -Fc -h 127.0.0.1 -U "$1" -d postgres -f "$2"`,
 				"pg_dump", user, tmp), "")
 			if dumpErr != nil && g.d.LongBudgetExceeded(t0, dumpErr) {
@@ -216,17 +225,23 @@ func (g *Guard) containerTmpLowFree(ctx context.Context, pg string) (low bool, r
 	return false, 0, false
 }
 
+// sweepDumpTmps removes orphaned *.dump.tmp partials left behind by
+// a crashed cp. Best-effort: unremovable files are skipped.
+func sweepDumpTmps(dir string) {
+	if tmps, err := filepath.Glob(filepath.Join(dir, "*.dump.tmp")); err == nil {
+		for _, f := range tmps {
+			_ = os.Remove(f)
+		}
+	}
+}
+
 // pruneDumps deletes all but the newest backupKeepDumps *.dump
 // files under dir — oldest first by mtime — plus any *.tmp
 // partial a crashed cp never published. Best-effort: an
 // unremovable file is skipped, never fatal to the verify.
 func pruneDumps(dir string) {
 	// *.dump.tmp partials are never valid dumps — always sweep.
-	if tmps, err := filepath.Glob(filepath.Join(dir, "*.dump.tmp")); err == nil {
-		for _, f := range tmps {
-			_ = os.Remove(f)
-		}
-	}
+	sweepDumpTmps(dir)
 	m, err := filepath.Glob(filepath.Join(dir, "*.dump"))
 	if err != nil || len(m) <= backupKeepDumps {
 		return

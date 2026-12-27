@@ -214,7 +214,7 @@ func (c *DriftCheck) skipPort2379Pair(pair cdeps.PKIDriftPair) bool {
 	kineStandalonePID := c.d.FindProcByCommInCgroup("kine", cdeps.KineServiceCgroupSubstr)
 	kineEmbeddedPID := c.d.FindProcByCommInCgroup("kine", cdeps.K0sControllerCgroupSubstr)
 	if pair.Unit == cdeps.KineServiceCgroupSubstr {
-		return etcdPID != 0 && kineStandalonePID == 0
+		return kineStandalonePID == 0 && (etcdPID != 0 || kineEmbeddedPID != 0)
 	}
 	return etcdPID == 0 && (kineStandalonePID != 0 || kineEmbeddedPID != 0)
 }
@@ -295,7 +295,7 @@ func (c *DriftCheck) Run(ctx context.Context) {
 			State:         cdeps.StatePKIReloadStale,
 			Budget:        budget,
 			Cooldown:      c.d.Cfg.PKIDrift.RestartInterval,
-			NeedQuorum:    pair.Unit == c.d.Cfg.RestartUnit,
+			NeedQuorum:    pair.Unit == c.d.Cfg.RestartUnit || pair.Unit == cdeps.KineServiceCgroupSubstr,
 			HoldPrefix:    "cp-cert-reload-stale " + pair.CertFile,
 			Unit:          pair.Unit,
 			Mode:          c.d.Cfg.Sig13.Mode,

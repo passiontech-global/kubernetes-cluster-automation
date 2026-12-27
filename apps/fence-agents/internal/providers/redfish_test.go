@@ -251,13 +251,15 @@ func TestRedfishDefaultInsecureFalseAndErrorRedactionAndPathEscape(t *testing.T)
 	}
 }
 
-func TestProviderPowerActionsRetry429And503(t *testing.T) {
+func TestProviderPowerActionsDoNotRetryMutations(t *testing.T) {
 	t.Parallel()
 
-	t.Run("redfish_reset_retries_429_and_succeeds", func(t *testing.T) {
+	t.Run("redfish_reset_does_not_retry_429_502_503", func(t *testing.T) {
 		t.Parallel()
 		var resetAttempts atomic.Int32
 		var deletes atomic.Int32
+		var statusToReturn atomic.Int32
+		statusToReturn.Store(http.StatusTooManyRequests)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method == http.MethodPost && r.URL.Path == "/redfish/v1/SessionService/Sessions":
@@ -268,18 +270,9 @@ func TestProviderPowerActionsRetry429And503(t *testing.T) {
 				deletes.Add(1)
 				w.WriteHeader(http.StatusNoContent)
 			case r.Method == http.MethodPost && r.URL.Path == "/redfish/v1/Systems/1/Actions/ComputerSystem.Reset":
-				var body map[string]string
-				_ = json.UnmarshalRead(r.Body, &body)
-				if body["ResetType"] != "ForceOff" {
-					w.WriteHeader(http.StatusBadRequest)
-					return
-				}
-				if resetAttempts.Add(1) < 3 {
-					w.Header().Set("Retry-After", "0")
-					w.WriteHeader(http.StatusTooManyRequests)
-					return
-				}
-				w.WriteHeader(http.StatusNoContent)
+				resetAttempts.Add(1)
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(int(statusToReturn.Load()))
 			case r.Method == http.MethodGet && r.URL.Path == "/redfish/v1/Systems/1":
 				_, _ = w.Write([]byte(`{"Id":"1","PowerState":"On"}`))
 			default:
@@ -298,21 +291,25 @@ func TestProviderPowerActionsRetry429And503(t *testing.T) {
 		if err != nil {
 			t.Fatalf("connectRedfish: %v", err)
 		}
-		if err := sess.SetPowerStatus(fencing.WithCallerIdempotencyCheck(t.Context()), "1", "off"); err != nil {
-			t.Fatalf("SetPowerStatus failed after 429 retries: %v", err)
+		for _, code := range []int{http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable} {
+			resetAttempts.Store(0)
+			statusToReturn.Store(int32(code))
+			if err := sess.SetPowerStatus(fencing.WithCallerIdempotencyCheck(t.Context()), "1", "off"); err == nil {
+				t.Fatalf("expected HTTP %d error on redfish reset", code)
+			}
+			if got := resetAttempts.Load(); got != 1 {
+				t.Fatalf("HTTP %d: redfish resetAttempts = %d, want 1", code, got)
+			}
 		}
 		if err := sess.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
-		}
-		if resetAttempts.Load() != 3 {
-			t.Fatalf("resetAttempts = %d, want 3", resetAttempts.Load())
 		}
 		if deletes.Load() != 1 {
 			t.Fatalf("session deletes = %d, want 1", deletes.Load())
 		}
 	})
 
-	t.Run("contabo_power_action_retries_429_and_never_retries_403", func(t *testing.T) {
+	t.Run("contabo_power_action_does_not_retry_429_502_503_403", func(t *testing.T) {
 		t.Parallel()
 		authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = w.Write([]byte(`{"access_token":"c-tok"}`))
@@ -327,12 +324,9 @@ func TestProviderPowerActionsRetry429And503(t *testing.T) {
 			case r.Method == http.MethodGet && r.URL.Path == "/compute/instances/101":
 				_, _ = w.Write([]byte(`{"data":[{"instanceId":101,"name":"n1","status":"running"}]}`))
 			case r.Method == http.MethodPost && r.URL.Path == "/compute/instances/101/actions/stop":
-				if stopAttempts.Add(1) < 2 {
-					w.Header().Set("Retry-After", "0")
-					w.WriteHeader(http.StatusTooManyRequests)
-					return
-				}
-				_, _ = w.Write([]byte(`{"data":[]}`))
+				stopAttempts.Add(1)
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusTooManyRequests)
 			case r.Method == http.MethodPost && r.URL.Path == "/compute/instances/101/actions/start":
 				startAttempts.Add(1)
 				w.WriteHeader(http.StatusForbidden)
@@ -349,17 +343,18 @@ func TestProviderPowerActionsRetry429And503(t *testing.T) {
 			"client-secret": "csec",
 			"username":      "u",
 			"password":      "p",
+			"action":        "off",
 		})
 		if err != nil {
 			t.Fatalf("connectContabo: %v", err)
 		}
 		defer func() { _ = sess.Close() }()
 
-		if err := sess.SetPowerStatus(fencing.WithCallerIdempotencyCheck(t.Context()), "101", "off"); err != nil {
-			t.Fatalf("contabo off 429 retry failed: %v", err)
+		if err := sess.SetPowerStatus(fencing.WithCallerIdempotencyCheck(t.Context()), "101", "off"); err == nil {
+			t.Fatal("expected HTTP 429 error on contabo stop")
 		}
-		if stopAttempts.Load() != 2 {
-			t.Fatalf("contabo stopAttempts = %d, want 2", stopAttempts.Load())
+		if stopAttempts.Load() != 1 {
+			t.Fatalf("contabo stopAttempts = %d, want 1 (must not retry 429)", stopAttempts.Load())
 		}
 		if err := sess.SetPowerStatus(fencing.WithCallerIdempotencyCheck(t.Context()), "101", "on"); err == nil {
 			t.Fatal("expected HTTP 403 error on contabo start")
@@ -369,7 +364,7 @@ func TestProviderPowerActionsRetry429And503(t *testing.T) {
 		}
 	})
 
-	t.Run("datahub_power_action_retries_503_with_body_replay", func(t *testing.T) {
+	t.Run("datahub_power_action_does_not_retry_503", func(t *testing.T) {
 		t.Parallel()
 		var actionAttempts atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -377,18 +372,9 @@ func TestProviderPowerActionsRetry429And503(t *testing.T) {
 			case r.Method == http.MethodGet && r.URL.Path == "/portal/vps/services/55":
 				_, _ = w.Write([]byte(`{"data":{"id":55,"hostname":"dh-1","status":"running"}}`))
 			case r.Method == http.MethodPost && r.URL.Path == "/portal/vps/services/55/action":
-				var body map[string]string
-				_ = json.UnmarshalRead(r.Body, &body)
-				if body["action"] != "stop" {
-					w.WriteHeader(http.StatusBadRequest)
-					return
-				}
-				if actionAttempts.Add(1) < 2 {
-					w.Header().Set("Retry-After", "0")
-					w.WriteHeader(http.StatusServiceUnavailable)
-					return
-				}
-				_, _ = w.Write([]byte(`{"ok":true}`))
+				actionAttempts.Add(1)
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusServiceUnavailable)
 			default:
 				http.NotFound(w, r)
 			}
@@ -405,32 +391,29 @@ func TestProviderPowerActionsRetry429And503(t *testing.T) {
 		}
 		defer func() { _ = sess.Close() }()
 
-		if err := sess.SetPowerStatus(fencing.WithCallerIdempotencyCheck(t.Context()), "55", "off"); err != nil {
-			t.Fatalf("datahub off 503 retry failed: %v", err)
+		if err := sess.SetPowerStatus(fencing.WithCallerIdempotencyCheck(t.Context()), "55", "off"); err == nil {
+			t.Fatal("expected HTTP 503 error on datahub stop")
 		}
-		if actionAttempts.Load() != 2 {
-			t.Fatalf("datahub actionAttempts = %d, want 2", actionAttempts.Load())
+		if actionAttempts.Load() != 1 {
+			t.Fatalf("datahub actionAttempts = %d, want 1", actionAttempts.Load())
 		}
 	})
 
-	t.Run("virtualizor_power_action_retries_502", func(t *testing.T) {
+	t.Run("virtualizor_power_action_does_not_retry_502", func(t *testing.T) {
 		t.Parallel()
 		var powerAttempts atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			act := r.URL.Query().Get("act")
-			switch {
-			case act == "listvs":
+			if r.Method == http.MethodGet && r.URL.Query().Get("act") == "listvs" {
 				_, _ = w.Write([]byte(`{"vs":{"77":{"vpsid":"77","hostname":"vz-1","status":1}}}`))
-			case act == "poweroff" && r.URL.Query().Get("do") == "1":
-				if powerAttempts.Add(1) < 2 {
-					w.Header().Set("Retry-After", "0")
-					w.WriteHeader(http.StatusBadGateway)
-					return
-				}
-				_, _ = w.Write([]byte(`{"done":1}`))
-			default:
-				http.NotFound(w, r)
+				return
 			}
+			if r.Method == http.MethodPost {
+				powerAttempts.Add(1)
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			http.NotFound(w, r)
 		}))
 		defer srv.Close()
 
@@ -438,7 +421,6 @@ func TestProviderPowerActionsRetry429And503(t *testing.T) {
 			"api-url":  srv.URL,
 			"api-key":  "vk",
 			"api-pass": "vp",
-			"insecure": "true",
 			"action":   "off",
 		})
 		if err != nil {
@@ -446,11 +428,152 @@ func TestProviderPowerActionsRetry429And503(t *testing.T) {
 		}
 		defer func() { _ = sess.Close() }()
 
-		if err := sess.SetPowerStatus(fencing.WithCallerIdempotencyCheck(t.Context()), "vz-1", "off"); err != nil {
-			t.Fatalf("virtualizor off 502 retry failed: %v", err)
+		if err := sess.SetPowerStatus(fencing.WithCallerIdempotencyCheck(t.Context()), "vz-1", "off"); err == nil {
+			t.Fatal("expected HTTP 502 error on virtualizor poweroff")
 		}
-		if powerAttempts.Load() != 2 {
-			t.Fatalf("virtualizor powerAttempts = %d, want 2", powerAttempts.Load())
+		if powerAttempts.Load() != 1 {
+			t.Fatalf("virtualizor powerAttempts = %d, want 1 (must not retry 502 or fall back to GET)", powerAttempts.Load())
+		}
+	})
+}
+
+func TestRedfishBasicAuthFallbackOnSessionFull(t *testing.T) {
+	t.Parallel()
+
+	newBMC := func(t *testing.T, sessionStatus int, sessionBody string) (*httptest.Server, *atomic.Int32, *[]string, *sync.Mutex) {
+		t.Helper()
+		var mu sync.Mutex
+		powerState := "On"
+		var resets []string
+		var basicCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/redfish/v1/SessionService/Sessions":
+				w.WriteHeader(sessionStatus)
+				if sessionBody != "" {
+					_, _ = w.Write([]byte(sessionBody))
+				}
+			case r.Method == http.MethodGet && r.URL.Path == "/redfish/v1/Systems":
+				u, p, ok := r.BasicAuth()
+				if !ok || u != "bmcadmin" || p != "bmcpass" {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				basicCalls.Add(1)
+				_, _ = w.Write([]byte(`{"Members":[{"@odata.id":"/redfish/v1/Systems/1"}]}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/redfish/v1/Systems/1":
+				u, p, ok := r.BasicAuth()
+				if !ok || u != "bmcadmin" || p != "bmcpass" {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				basicCalls.Add(1)
+				mu.Lock()
+				ps := powerState
+				mu.Unlock()
+				_ = json.MarshalWrite(w, map[string]any{"Id": "1", "HostName": "bm-1", "PowerState": ps})
+			case r.Method == http.MethodPost && r.URL.Path == "/redfish/v1/Systems/1/Actions/ComputerSystem.Reset":
+				u, p, ok := r.BasicAuth()
+				if !ok || u != "bmcadmin" || p != "bmcpass" {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				basicCalls.Add(1)
+				var body map[string]string
+				_ = json.UnmarshalRead(r.Body, &body)
+				rt := body["ResetType"]
+				mu.Lock()
+				resets = append(resets, rt)
+				if rt == "ForceOff" {
+					powerState = "Off"
+				} else if rt == "On" {
+					powerState = "On"
+				}
+				mu.Unlock()
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		return srv, &basicCalls, &resets, &mu
+	}
+
+	t.Run("503_off_falls_back_with_plug_and_warns", func(t *testing.T) {
+		t.Parallel()
+		srv, basicCalls, resets, mu := newBMC(t, http.StatusServiceUnavailable, "")
+		var out, errBuf bytes.Buffer
+		code := fencing.Run(t.Context(), RedfishSpec(), []string{
+			"--api-url=" + srv.URL,
+			"--username=bmcadmin",
+			"--password=bmcpass",
+			"--plug=1",
+			"--power-wait=0",
+			"--power-timeout=3",
+			"-o", "off",
+		}, "test", nil, &out, &errBuf)
+		if code != fencing.ExitOK {
+			t.Fatalf("expected ExitOK via Basic Auth fallback on 503, got %d (stderr=%q)", code, errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "Basic Auth") {
+			t.Fatalf("expected Basic Auth fallback warning on stderr, got %q", errBuf.String())
+		}
+		if basicCalls.Load() == 0 {
+			t.Fatal("expected Basic Auth calls during fallback")
+		}
+		mu.Lock()
+		gotResets := append([]string(nil), (*resets)...)
+		mu.Unlock()
+		if strings.Join(gotResets, ",") != "ForceOff" {
+			t.Fatalf("resets = %v, want [ForceOff]", gotResets)
+		}
+	})
+
+	t.Run("400_SessionLimitExceeded_reboot_auto_discover_falls_back", func(t *testing.T) {
+		t.Parallel()
+		srv, _, resets, mu := newBMC(t, http.StatusBadRequest, `{"error":{"code":"Base.1.0.SessionLimitExceeded"}}`)
+		var out, errBuf bytes.Buffer
+		code := fencing.Run(t.Context(), RedfishSpec(), []string{
+			"--api-url=" + srv.URL,
+			"--username=bmcadmin",
+			"--password=bmcpass",
+			"--power-wait=0",
+			"--power-timeout=3",
+			"-o", "reboot",
+		}, "test", nil, &out, &errBuf)
+		if code != fencing.ExitOK {
+			t.Fatalf("expected ExitOK via Basic Auth fallback on SessionLimitExceeded, got %d (stderr=%q)", code, errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "Basic Auth") {
+			t.Fatalf("expected Basic Auth fallback warning on stderr, got %q", errBuf.String())
+		}
+		mu.Lock()
+		gotResets := append([]string(nil), (*resets)...)
+		mu.Unlock()
+		if strings.Join(gotResets, ",") != "ForceOff,On" {
+			t.Fatalf("resets = %v, want [ForceOff On]", gotResets)
+		}
+	})
+
+	t.Run("non_emergency_actions_do_not_fall_back", func(t *testing.T) {
+		t.Parallel()
+		srv, basicCalls, _, _ := newBMC(t, http.StatusServiceUnavailable, "")
+		for _, act := range []string{"monitor", "status", "on"} {
+			var out, errBuf bytes.Buffer
+			code := fencing.Run(t.Context(), RedfishSpec(), []string{
+				"--api-url=" + srv.URL,
+				"--username=bmcadmin",
+				"--password=bmcpass",
+				"--plug=1",
+				"--power-wait=0",
+				"-o", act,
+			}, "test", nil, &out, &errBuf)
+			if code != fencing.ExitError {
+				t.Fatalf("action %s: expected ExitError on 503 session-full, got %d", act, code)
+			}
+		}
+		if got := basicCalls.Load(); got != 0 {
+			t.Fatalf("non-emergency actions must not fall back to Basic Auth, got %d Basic Auth calls", got)
 		}
 	})
 }

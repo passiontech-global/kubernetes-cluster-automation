@@ -21,12 +21,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -47,12 +51,25 @@ const (
 	distCSILonghornReasonRebuildSat  = "replica_rebuild_saturation"
 	distCSILonghornReasonEngineSkew  = "engine_image_skew"
 	distCSILonghornInstanceMemPromQL = `max by (namespace, pod) (max by (namespace, pod, container) (container_memory_working_set_bytes{namespace="longhorn-system",pod=~"instance-manager-.*",container!="POD",container!=""}) / (max by (namespace, pod, container) (kube_pod_container_resource_limits{namespace="longhorn-system",pod=~"instance-manager-.*",resource="memory"}) > 0)) >= 0.80`
+
+	distCSILonghornSnapWarnDepth    = 100
+	distCSILonghornSnapCritDepth    = 200
+	distCSILonghornSpaceAmpMaxRatio = 2.5
+	distCSILonghornSnapEventReason  = "LonghornSnapshotChainBloated"
+	distCSILonghornReasonSnapDepth  = "snapshot_chain_depth"
+	distCSILonghornReasonSpaceAmp   = "space_amplification"
 )
 
 var distCSIGVRLonghornEngine = schema.GroupVersionResource{
 	Group:    "longhorn.io",
 	Version:  "v1beta2",
 	Resource: "engines",
+}
+
+var distCSIGVRLonghornSnapshot = schema.GroupVersionResource{
+	Group:    "longhorn.io",
+	Version:  "v1beta2",
+	Resource: "snapshots",
 }
 
 type distCSILonghornFinding struct {
@@ -94,6 +111,7 @@ func (c *distCSILockGuardCheck) scanLonghornSaturation(
 	}
 
 	var enginesScanFailed, volumesScanFailed bool
+	var longhornVols []unstructured.Unstructured
 	hasLonghornCR := false
 	if c.Dyn != nil {
 		engines, err := c.SafeAllUnstructured(ctx, distCSIGVRLonghornEngine)
@@ -157,8 +175,11 @@ func (c *distCSILockGuardCheck) scanLonghornSaturation(
 					},
 				}
 			}
-		case kube.IsCRDAbsent(err) || apierrors.IsForbidden(err):
-			// Clean no-op when Engine CRD is absent or unreadable.
+		case kube.IsCRDAbsent(err):
+			// Clean no-op when Engine CRD is absent.
+		case apierrors.IsForbidden(err):
+			enginesScanFailed = true
+			log.V(1).Info("Longhorn Engine list skipped (403) — preserving active gauges", "error", err)
 		default:
 			enginesScanFailed = true
 			rep.InfraErr(fmt.Errorf("list longhorn engines: %w", err))
@@ -168,6 +189,7 @@ func (c *distCSILockGuardCheck) scanLonghornSaturation(
 		vols, verr := c.SafeAllUnstructured(ctx, k8smeta.GVRLonghornVolume)
 		switch {
 		case verr == nil:
+			longhornVols = vols
 			if len(vols) > 0 {
 				hasLonghornCR = true
 			}
@@ -225,7 +247,10 @@ func (c *distCSILockGuardCheck) scanLonghornSaturation(
 					}
 				}
 			}
-		case kube.IsCRDAbsent(verr) || apierrors.IsForbidden(verr):
+		case kube.IsCRDAbsent(verr):
+		case apierrors.IsForbidden(verr):
+			volumesScanFailed = true
+			log.V(1).Info("Longhorn Volume list skipped (403) — preserving active gauges", "error", verr)
 		default:
 			volumesScanFailed = true
 			rep.InfraErr(fmt.Errorf("list longhorn volumes for saturation: %w", verr))
@@ -234,6 +259,8 @@ func (c *distCSILockGuardCheck) scanLonghornSaturation(
 
 	if !hasLonghornPods && !hasLonghornCR && !enginesScanFailed && !volumesScanFailed {
 		lhRep.Close(&c.emittedLonghorn, distCSILonghornSaturationGauge.DeleteLabelValues)
+		var snapRep probefw.SweepReport
+		snapRep.Close(&c.emittedLonghornSnap, distCSILonghornSnapshotChainBloatGauge.DeleteLabelValues)
 		return
 	}
 
@@ -282,7 +309,7 @@ func (c *distCSILockGuardCheck) scanLonghornSaturation(
 				rep.InfraErr(fmt.Errorf("longhorn instance-manager memory PromQL: %w", res.Err))
 			} else {
 				for _, s := range res.Samples {
-					if s.Value < distCSILonghornMemRatioMax {
+					if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value < distCSILonghornMemRatioMax {
 						continue
 					}
 					ns := cmp.Or(s.Namespace(), distCSILonghornNamespace)
@@ -325,7 +352,7 @@ func (c *distCSILockGuardCheck) scanLonghornSaturation(
 			ReportingInstance: cmp.Or(c.Name, CheckNameDistributedCSILockGuard),
 		})
 		if f.reason == distCSILonghornReasonIMOOM || f.reason == distCSILonghornReasonRebuildSat {
-			heal.Escalate(ctx, heal.EscalationEvent{
+			heal.ResolvePolicy(ctx, c.Policy).Escalate(ctx, heal.EscalationEvent{
 				SourceModule:      CheckNameDistributedCSILockGuard,
 				Severity:          "warning",
 				GuardrailReason:   "longhorn_" + f.reason,
@@ -354,6 +381,200 @@ func (c *distCSILockGuardCheck) scanLonghornSaturation(
 		})
 	}
 	lhRep.Close(&c.emittedLonghorn, distCSILonghornSaturationGauge.DeleteLabelValues)
+
+	c.auditLonghornSnapshotChainBloat(ctx, sc, longhornVols, volumesScanFailed)
+}
+
+type distCSILonghornSnapFinding struct {
+	ns       string
+	volume   string
+	reason   string
+	severity string
+	detail   string
+	ref      corev1.ObjectReference
+}
+
+// auditLonghornSnapshotChainBloat implements Wave 3 P3 #18 (strictly observe-only):
+// presence-gated on Longhorn Volume + Snapshot CRs, flagging deep snapshot chains
+// (>100 warn, >200 critical) and space amplification (actualSize/size > 2.5x).
+func (c *distCSILockGuardCheck) auditLonghornSnapshotChainBloat(
+	ctx context.Context,
+	sc *probefw.SweepContext,
+	vols []unstructured.Unstructured,
+	volumesScanFailed bool,
+) {
+	var snapRep probefw.SweepReport
+	defer snapRep.Close(&c.emittedLonghornSnap, distCSILonghornSnapshotChainBloatGauge.DeleteLabelValues)
+
+	log := sc.Log
+	now := sc.Now
+	rep := &sc.Report
+
+	if volumesScanFailed {
+		snapRep.CarryLedgerTo(&c.emittedLonghornSnap, "longhorn volumes list error", rep, nil)
+		return
+	}
+	if c.Dyn == nil || len(vols) == 0 {
+		return
+	}
+
+	volByKey := make(map[string]*unstructured.Unstructured, len(vols))
+	findings := make(map[string]distCSILonghornSnapFinding)
+
+	for i := range vols {
+		v := &vols[i]
+		if v.GetDeletionTimestamp() != nil {
+			continue
+		}
+		ns, name := v.GetNamespace(), v.GetName()
+		volByKey[ns+"/"+name] = v
+
+		specSize, okSpec := parseLonghornByteField(v.Object, "spec", "size")
+		actualSize, okActual := parseLonghornByteField(v.Object, "status", "actualSize")
+		if okSpec && okActual && specSize > 0 {
+			ratio := float64(actualSize) / float64(specSize)
+			if ratio > distCSILonghornSpaceAmpMaxRatio {
+				sev := "warning"
+				k := ns + "/" + name + "/" + distCSILonghornReasonSpaceAmp + "/" + sev
+				findings[k] = distCSILonghornSnapFinding{
+					ns:       ns,
+					volume:   name,
+					reason:   distCSILonghornReasonSpaceAmp,
+					severity: sev,
+					detail: fmt.Sprintf("Longhorn Volume %s/%s space amplification %.2fx (>%.1fx: actualSize=%dB size=%dB)",
+						ns, name, ratio, distCSILonghornSpaceAmpMaxRatio, actualSize, specSize),
+					ref: corev1.ObjectReference{
+						APIVersion: k8smeta.GVRLonghornVolume.GroupVersion().String(),
+						Kind:       "Volume",
+						Namespace:  ns,
+						Name:       name,
+						UID:        v.GetUID(),
+					},
+				}
+			}
+		}
+	}
+
+	snapsScanFailed := false
+	snaps, serr := c.SafeAllUnstructured(ctx, distCSIGVRLonghornSnapshot)
+	switch {
+	case serr == nil:
+		countsByVol := make(map[string]int)
+		for i := range snaps {
+			sn := &snaps[i]
+			if sn.GetDeletionTimestamp() != nil {
+				continue
+			}
+			ns := sn.GetNamespace()
+			volName, _ := k8smeta.NestedString(sn.Object, "spec", "volume")
+			if volName == "" {
+				volName = sn.GetLabels()["longhornvolume"]
+			}
+			if volName == "" {
+				continue
+			}
+			countsByVol[ns+"/"+volName]++
+		}
+		for vk, cnt := range countsByVol {
+			var sev string
+			switch {
+			case cnt > distCSILonghornSnapCritDepth:
+				sev = "critical"
+			case cnt > distCSILonghornSnapWarnDepth:
+				sev = "warning"
+			default:
+				continue
+			}
+			ns, volName, _ := strings.Cut(vk, "/")
+			ref := corev1.ObjectReference{
+				APIVersion: k8smeta.GVRLonghornVolume.GroupVersion().String(),
+				Kind:       "Volume",
+				Namespace:  ns,
+				Name:       volName,
+			}
+			if v := volByKey[vk]; v != nil {
+				ref.UID = v.GetUID()
+			}
+			k := ns + "/" + volName + "/" + distCSILonghornReasonSnapDepth + "/" + sev
+			findings[k] = distCSILonghornSnapFinding{
+				ns:       ns,
+				volume:   volName,
+				reason:   distCSILonghornReasonSnapDepth,
+				severity: sev,
+				detail: fmt.Sprintf("Longhorn Volume %s/%s has %d snapshots (%s threshold >%d/%d) — snapshot chain bloat degrades IO and risks disk exhaustion",
+					ns, volName, cnt, sev, distCSILonghornSnapWarnDepth, distCSILonghornSnapCritDepth),
+				ref: ref,
+			}
+		}
+	case kube.IsCRDAbsent(serr):
+		// Snapshot CRD absent — keep space amplification findings only.
+	case apierrors.IsForbidden(serr):
+		snapsScanFailed = true
+		log.V(1).Info("longhorn snapshots list skipped (403) — carrying snapshot_chain_depth gauges", "error", serr)
+	default:
+		snapsScanFailed = true
+		rep.InfraErr(fmt.Errorf("list longhorn snapshots: %w", serr))
+	}
+
+	keys := make([]string, 0, len(findings))
+	for k := range findings {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	pol := heal.ResolvePolicy(ctx, c.Policy)
+	for _, k := range keys {
+		f := findings[k]
+		snapRep.Flag(distCSILonghornSnapshotChainBloatGauge, k, []string{f.ns, f.volume, f.reason, f.severity})
+		rep.Find(f.detail)
+
+		cdKey := "distcsi.lh.snapbloat." + k
+		probefw.EmitWarningDeduped(ctx, c.CS, log, sc.Check.EventCooldown(), cdKey, distCSIEventCooldown, now, k8sevents.WarningEvent{
+			Namespace:         cmp.Or(f.ns, distCSILonghornNamespace),
+			Regarding:         f.ref,
+			Reason:            distCSILonghornSnapEventReason,
+			Note:              f.detail,
+			ReportingInstance: cmp.Or(c.Name, CheckNameDistributedCSILockGuard),
+		})
+		pol.Escalate(ctx, heal.EscalationEvent{
+			SourceModule:      CheckNameDistributedCSILockGuard,
+			Severity:          f.severity,
+			GuardrailReason:   "longhorn_" + f.reason,
+			TargetKind:        "Volume",
+			TargetNamespace:   f.ns,
+			TargetName:        f.volume,
+			EvidenceSummary:   f.detail,
+			ManualRunbookHint: "Observe-only Longhorn snapshot-chain bloat audit; inspect recurring snapshot retention policies and trigger snapshot purge/cleanup via Longhorn UI/API.",
+		})
+	}
+
+	if snapsScanFailed {
+		snapRep.CarryLedgerTo(&c.emittedLonghornSnap, "longhorn snapshots list unavailable", rep, func(key string, lv []string) bool {
+			if _, fresh := findings[key]; fresh || len(lv) < 3 {
+				return false
+			}
+			return lv[2] == distCSILonghornReasonSnapDepth
+		})
+	}
+}
+
+func parseLonghornByteField(obj map[string]any, path ...string) (int64, bool) {
+	if n, ok := k8smeta.NestedNumber(obj, path...); ok {
+		return n, true
+	}
+	if s, ok := k8smeta.NestedString(obj, path...); ok {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return 0, false
+		}
+		if v, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return v, true
+		}
+		if q, err := resource.ParseQuantity(s); err == nil {
+			return q.Value(), true
+		}
+	}
+	return 0, false
 }
 
 func distCSIIsLonghornInstanceManager(p *corev1.Pod) bool {

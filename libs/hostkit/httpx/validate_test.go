@@ -212,15 +212,12 @@ func TestVerifyHMACSHA256Header(t *testing.T) {
 		t.Fatal("wrong secret must fail verification")
 	}
 
-	rawSig, ok := ParseSHA256Signature(sig)
-	if !ok || len(rawSig) != sha256.Size {
-		t.Fatalf("ParseSHA256Signature(%q) = (%x, %v)", sig, rawSig, ok)
+	rawSig, ok := ParseHMACSHA256Header(sig)
+	if !ok || rawSig == ([sha256.Size]byte{}) {
+		t.Fatalf("ParseHMACSHA256Header(%q) = (%x, %v)", sig, rawSig, ok)
 	}
-	if _, ok := ParseSHA256Signature("sha1=deadbeef"); ok {
-		t.Fatal("ParseSHA256Signature accepted non-sha256 header")
-	}
-	if !VerifyHMACSHA256(secret, body, sig) || VerifyHMACSHA256(nil, body, sig) {
-		t.Fatal("VerifyHMACSHA256 unexpected result")
+	if _, ok := ParseHMACSHA256Header("sha1=deadbeef"); ok {
+		t.Fatal("ParseHMACSHA256Header accepted non-sha256 header")
 	}
 }
 

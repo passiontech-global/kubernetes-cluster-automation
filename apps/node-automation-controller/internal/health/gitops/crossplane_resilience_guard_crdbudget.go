@@ -48,10 +48,11 @@ const (
 	crossplaneCRDGetMissThreshold = 10
 	crossplaneCRDFallbackPageSize = int64(25)
 
-	crossplaneCRDBudgetPauseAnno       = "passiontech.dev/crossplane-crd-budget-paused"
-	crossplaneCRDBudgetPrevSuspendAnno = "passiontech.dev/crossplane-crd-budget-prev-suspend"
-	crossplaneCRDBudgetPrevPausedAnno  = "passiontech.dev/crossplane-crd-budget-prev-paused"
-	crossplaneCRDBudgetPauseCooldown   = 30 * time.Minute
+	crossplaneCRDBudgetPauseAnno         = "passiontech.dev/crossplane-crd-budget-paused"
+	crossplaneCRDBudgetPrevSuspendAnno   = "passiontech.dev/crossplane-crd-budget-prev-suspend"
+	crossplaneCRDBudgetPrevPausedAnno    = "passiontech.dev/crossplane-crd-budget-prev-paused"
+	crossplaneCRDBudgetPauseCooldown     = 30 * time.Minute
+	crossplaneCRDBudgetMaxPausesPerSweep = 10
 )
 
 var (
@@ -191,8 +192,12 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneRolloutsForCRDBudget(
 		}
 	}
 
+	pausedCount := 0
 	// 1. Pause matching Crossplane HelmReleases (spec.suspend = true with restore annotation).
 	for _, hrGVR := range k8smeta.HelmReleaseGVRs {
+		if pausedCount >= crossplaneCRDBudgetMaxPausesPerSweep {
+			break
+		}
 		hrs, err := c.SafeAllUnstructured(ctx, hrGVR)
 		if err != nil {
 			if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
@@ -214,6 +219,10 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneRolloutsForCRDBudget(
 			return hrs[i].GetName() < hrs[j].GetName()
 		})
 		for i := range hrs {
+			if pausedCount >= crossplaneCRDBudgetMaxPausesPerSweep {
+				log.Info("Crossplane CRD budget pause capped for this sweep", "cap", crossplaneCRDBudgetMaxPausesPerSweep)
+				break
+			}
 			hr := &hrs[i]
 			if !isCrossplaneHelmRelease(hr, installedProviders) {
 				continue
@@ -224,6 +233,7 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneRolloutsForCRDBudget(
 			}
 			if c.pauseCrossplaneHelmRelease(ctx, log, now, hrGVR, hr, em) {
 				pausedAny = true
+				pausedCount++
 			}
 		}
 		break
@@ -231,6 +241,10 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneRolloutsForCRDBudget(
 
 	// 2. Pause Crossplane Providers (crossplane.io/paused = "true" with restore annotation).
 	for i := range sortedProviders {
+		if pausedCount >= crossplaneCRDBudgetMaxPausesPerSweep {
+			log.Info("Crossplane CRD budget pause capped for this sweep", "cap", crossplaneCRDBudgetMaxPausesPerSweep)
+			break
+		}
 		prov := &sortedProviders[i]
 		if kube.EffectiveAnno(ctx, prov, crossplanePausedAnno) == "true" ||
 			kube.EffectiveAnno(ctx, prov, crossplaneCRDBudgetPauseAnno) != "" {
@@ -238,6 +252,7 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneRolloutsForCRDBudget(
 		}
 		if c.pauseCrossplaneProvider(ctx, log, now, prov, em) {
 			pausedAny = true
+			pausedCount++
 		}
 	}
 

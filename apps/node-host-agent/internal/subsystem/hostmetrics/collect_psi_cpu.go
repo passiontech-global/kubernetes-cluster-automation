@@ -6,6 +6,7 @@
 package hostmetrics
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"runtime"
@@ -34,7 +35,7 @@ const (
 	// cpuDeliveredTarget is the fixed busy-loop work (~0.3 cpu-s —
 	// ~0.1% of a 5m cycle on a healthy node, ~6s wall at 95% steal).
 	cpuDeliveredTarget    = 0.3
-	cpuDeliveredMaxWall   = 60 * time.Second
+	cpuDeliveredMaxWall   = 15 * time.Second
 	defaultCPUDeliveredIn = 5 * time.Minute
 )
 
@@ -124,6 +125,8 @@ var (
 type cpuDeliveredProbe struct {
 	mu      sync.Mutex
 	running bool
+	stopped bool
+	cancel  context.CancelFunc
 	last    time.Time
 	ratio   float64
 	wall    float64
@@ -131,22 +134,37 @@ type cpuDeliveredProbe struct {
 	sink    uint64 // busy-loop sink, mu-guarded
 }
 
-// rearm reports whether a fresh probe should start: false while one
-// is in flight or while interval hasn't elapsed since the last
-// completion. A true return marks the probe running — the caller
-// MUST call complete when the measurement finishes.
+// rearm reports whether a fresh probe should start: false while stopped,
+// while one is in flight, or while interval hasn't elapsed since the last
+// completion. A true return marks the probe running and returns a cancellable
+// context — the caller MUST call complete when the measurement finishes.
 func (p *cpuDeliveredProbe) rearm(now time.Time,
-	interval time.Duration) bool {
+	interval time.Duration) (context.Context, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.running || (!p.last.IsZero() && func() bool {
+	if p.stopped || p.running || (!p.last.IsZero() && func() bool {
 		age := now.Sub(p.last)
 		return age >= 0 && age < interval
 	}()) {
-		return false
+		return nil, false
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	p.running = true
-	return true
+	p.cancel = cancel
+	return ctx, true
+}
+
+// stop cancels any in-flight busy-loop probe and prevents new ones from
+// launching after subsystem shutdown.
+func (p *cpuDeliveredProbe) stop() {
+	p.mu.Lock()
+	p.stopped = true
+	cancel := p.cancel
+	p.cancel = nil
+	p.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // complete parks a finished probe's result — a failed measurement
@@ -155,11 +173,21 @@ func (p *cpuDeliveredProbe) complete(now time.Time, ratio, wall float64,
 	ok bool) {
 	p.mu.Lock()
 	p.running = false
+	cancel := p.cancel
+	p.cancel = nil
 	p.last = now
 	if ok {
 		p.ratio, p.wall, p.ok = ratio, wall, true
 	}
 	p.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// stopCPUProbe interrupts any in-flight LockOSThread busy-loop probe on shutdown.
+func (c *Collector) stopCPUProbe() {
+	c.cpu.stop()
 }
 
 // setSink records the busy-loop's checksum sink — kept mu-guarded
@@ -183,13 +211,18 @@ func (p *cpuDeliveredProbe) result() (ratio, wall float64, ok bool) {
 // scrape never blocks on wall-clock steal; the gauges serve the last
 // completed measurement.
 func (c *Collector) maybeMeasureCPU() {
-	if !c.cpu.rearm(c.cfg.Clock.Now(), c.cfg.CPUDeliveredInterval) {
+	ctx, ok := c.cpu.rearm(c.cfg.Clock.Now(), c.cfg.CPUDeliveredInterval)
+	if !ok {
 		return
 	}
 	go func() {
-		ratio, wall, ok := c.measureCPU()
-		c.cpu.complete(c.cfg.Clock.Now(), ratio, wall, ok)
-		if !ok {
+		var ratio, wall float64
+		var measured bool
+		defer func() {
+			c.cpu.complete(c.cfg.Clock.Now(), ratio, wall, measured)
+		}()
+		ratio, wall, measured = c.measureCPUCtx(ctx)
+		if !measured && ctx.Err() == nil {
 			logger().Warn("hostmetrics: cpu-delivered probe did not " +
 				"complete — serving previous result",
 			)
@@ -203,8 +236,15 @@ func (c *Collector) maybeMeasureCPU() {
 // other goroutines' CPU — the shell measured the whole-process
 // jiffies; a locked thread is the closest Go equivalent.
 func (c *Collector) measureCPU() (ratio, wall float64, ok bool) {
+	return c.measureCPUCtx(context.Background())
+}
+
+func (c *Collector) measureCPUCtx(ctx context.Context) (ratio, wall float64, ok bool) {
 	if c.cfg.cpuMeasure != nil {
 		return c.cfg.cpuMeasure()
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return 0, 0, false
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -221,6 +261,9 @@ func (c *Collector) measureCPU() (ratio, wall float64, ok bool) {
 	for i := uint64(0); ; i++ {
 		sink += i // any real work — jiffie-counted CPU
 		if i%65536 == 0 {
+			if ctx != nil && ctx.Err() != nil {
+				return 0, 0, false
+			}
 			if unix.Getrusage(unix.RUSAGE_THREAD, &ru1) != nil {
 				return 0, 0, false
 			}

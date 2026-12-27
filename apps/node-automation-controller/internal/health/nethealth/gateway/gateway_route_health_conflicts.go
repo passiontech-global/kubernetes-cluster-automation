@@ -87,6 +87,7 @@ func gatewayAllCertSecretRefs(gw *unstructured.Unstructured) []gatewayCertRef {
 func (p *gatewayRouteHealthCheck) scanGatewayTLSCertRefs(
 	ctx context.Context,
 	log logr.Logger,
+	census *gatewayRouteCensus,
 	gws []unstructured.Unstructured,
 	live map[string][]string,
 	immediate map[string]bool,
@@ -102,6 +103,15 @@ func (p *gatewayRouteHealthCheck) scanGatewayTLSCertRefs(
 		ct := gw.GetCreationTimestamp()
 		persistedNow := !ct.IsZero() && now.Sub(ct.Time) >= gatewayRouteUnhealthyMinAge
 		for _, ref := range gatewayAllCertSecretRefs(gw) {
+			if ref.ns != ns {
+				if census == nil {
+					continue
+				}
+				granted, conclusive := p.refGranted(ctx, log, census, "Gateway", ns, ref.ns, "", "Secret", ref.name)
+				if !conclusive || !granted {
+					continue
+				}
+			}
 			sec, err := p.GetSecret(ctx, ref.ns, ref.name)
 			if err != nil {
 				switch {

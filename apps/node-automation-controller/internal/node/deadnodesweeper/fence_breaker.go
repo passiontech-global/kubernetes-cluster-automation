@@ -102,7 +102,10 @@ func fenceBreakerTripped(history []time.Time, now time.Time) (tripped bool, reas
 	for _, ts := range history {
 		age := now.Sub(ts)
 		if age < 0 {
-			continue
+			// Clamp backward clock skew to 0 instead of dropping recent
+			// timestamps so NTP steps or replica skew cannot bypass the
+			// 1/60m and 2/24h dead-hardware fence-loop breaker.
+			age = 0
 		}
 		if age < fenceBreakerWindowShort {
 			count60m++

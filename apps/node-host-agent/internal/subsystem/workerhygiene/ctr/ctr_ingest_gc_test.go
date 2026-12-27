@@ -96,8 +96,8 @@ func TestCtrIngestGCDueRescanCapsAndSkipsFresh(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(e.IngestDir, "a-file")); err != nil {
 		t.Fatal("non-dir ingest entry removed")
 	}
-	if !e.SDRan("content ingest rm -- ref-stale-1") {
-		t.Fatalf("no ctr ingest rm for the stale ref:\n%s", e.LogLines(t))
+	if !e.SDRan("content.Abort ref-stale-1") {
+		t.Fatalf("no ctr content.Abort for the stale ref:\n%s", e.LogLines(t))
 	}
 	if !strings.Contains(e.LogLines(t), "still pending cap=1") {
 		t.Fatalf("missing cap suspect line:\n%s", e.LogLines(t))
@@ -144,22 +144,53 @@ func TestCtrIngestGCReadErrorAbortsAndRetries(t *testing.T) {
 	}
 }
 
-// TestCtrIngestGCRmFailureFallsBackToRemoveAll: a failed ctr exec
-// still reclaims the bytes — the dir is removed directly.
+// TestCtrIngestGCRmFailureFallsBackToRemoveAllOnlyWhenVerifiedAbsent:
+// a failed content.Abort only falls back to os.RemoveAll when
+// content.ListStatuses verifies the ingest is absent; when ListStatuses
+// fails or still lists the ingest, direct removal fails closed.
 func TestCtrIngestGCRmFailureFallsBackToRemoveAll(t *testing.T) {
-	e := fixture(t)
-	e.DiskUsed = 0.90
-	stale := staleIngestDir(t, e, "ref-stuck", 4*time.Hour)
-	e.H.Cfg.Seams.Ctr.Exec = func(context.Context, ...string) error {
-		return errors.New("ctr unavailable")
-	}
-	e.H.Cycle(context.Background())
-	if _, err := os.Stat(stale); !os.IsNotExist(err) {
-		t.Fatal("stale ingest dir kept after the ctr rm failed")
-	}
-	if !strings.Contains(e.LogLines(t), "failed: ctr unavailable — removing dir directly") {
-		t.Fatalf("missing fallback line:\n%s", e.LogLines(t))
-	}
+	t.Run("verified_absent_removes_dir", func(t *testing.T) {
+		e := fixture(t)
+		e.DiskUsed = 0.90
+		stale := staleIngestDir(t, e, "ref-stuck", 4*time.Hour)
+		e.H.Cfg.Seams.Ctr.RmIngestFn = func(context.Context, string) error {
+			return errors.New("ctr abort failed")
+		}
+		e.H.Cfg.Seams.Ctr.ListActiveIngestsFn = func(context.Context) (map[string]bool, error) {
+			return map[string]bool{}, nil
+		}
+		e.H.Cycle(context.Background())
+		if _, err := os.Stat(stale); !os.IsNotExist(err) {
+			t.Fatal("stale ingest dir kept after verified absence from content.ListStatuses")
+		}
+		if !strings.Contains(e.LogLines(t), "verified absent from content.ListStatuses, removing dir directly") {
+			t.Fatalf("missing fallback line:\n%s", e.LogLines(t))
+		}
+	})
+
+	t.Run("active_or_unavailable_liststatuses_fails_closed", func(t *testing.T) {
+		e := fixture(t)
+		e.DiskUsed = 0.90
+		staleActive := staleIngestDir(t, e, "ref-still-active", 4*time.Hour)
+		e.H.Cfg.Seams.Ctr.RmIngestFn = func(context.Context, string) error {
+			return errors.New("ctr abort failed")
+		}
+		e.H.Cfg.Seams.Ctr.ListActiveIngestsFn = func(context.Context) (map[string]bool, error) {
+			return map[string]bool{"ref-still-active": true}, nil
+		}
+		e.H.Cycle(context.Background())
+		if _, err := os.Stat(staleActive); err != nil {
+			t.Fatalf("active ingest dir must NOT be removed when present in content.ListStatuses: %v", err)
+		}
+
+		e.H.Cfg.Seams.Ctr.ListActiveIngestsFn = func(context.Context) (map[string]bool, error) {
+			return nil, wdeps.ErrCtrUnavailable
+		}
+		e.H.Cycle(context.Background())
+		if _, err := os.Stat(staleActive); err != nil {
+			t.Fatalf("ingest dir must NOT be removed when content.ListStatuses fails: %v", err)
+		}
+	})
 }
 
 // TestCtrIngestGCLeaseListErrorStillPrunes: an unreadable lease list
@@ -174,7 +205,7 @@ func TestCtrIngestGCLeaseListErrorStillPrunes(t *testing.T) {
 	if !strings.Contains(e.LogLines(t), "lease list failed") {
 		t.Fatalf("missing lease-list suspect line:\n%s", e.LogLines(t))
 	}
-	if !e.SDRan("content prune") {
+	if !e.SDRan("leases.Delete(sync)") {
 		t.Fatal("the store prune never ran — the lease outage ate the budget")
 	}
 }
@@ -237,15 +268,15 @@ func TestCtrIngestGCLeaseCapBoundsThePass(t *testing.T) {
 func TestCtrIngestGCPruneFailureConsumesItsBudget(t *testing.T) {
 	e := fixture(t)
 	e.DiskUsed = 0.90
-	e.H.Cfg.Seams.Ctr.Exec = func(context.Context, ...string) error {
+	e.H.Cfg.Seams.Ctr.PruneContentFn = func(context.Context) error {
 		return errors.New("prune failed")
 	}
 	e.H.Cycle(context.Background())
 	if !strings.Contains(e.LogLines(t), "content prune failed") {
 		t.Fatalf("missing prune-failure suspect line:\n%s", e.LogLines(t))
 	}
-	e.H.Cfg.Seams.Ctr.Exec = func(context.Context, ...string) error {
-		t.Error("prune exec ran again inside its 6h budget")
+	e.H.Cfg.Seams.Ctr.PruneContentFn = func(context.Context) error {
+		t.Error("prune ran again inside its 6h budget")
 		return nil
 	}
 	e.H.Cycle(context.Background())
@@ -277,7 +308,7 @@ func TestCtrIngestGCHoldLocalAction(t *testing.T) {
 	}
 
 	e.H.Cycle(context.Background())
-	if e.SDRan("leases rm") || e.SDRan("content prune") || e.SDRan("content ingest rm") {
+	if e.SDRan("leases rm") || e.SDRan("leases.Delete(sync)") || e.SDRan("content.Abort") {
 		t.Fatalf("ingest gc acted despite HoldLocalAction: sdcmds=%v", e.SDCmds)
 	}
 	if _, err := os.Stat(stale); err != nil {
@@ -298,7 +329,7 @@ func TestCtrIngestGCInodeTriggeredWatermark(t *testing.T) {
 	stale := staleIngestDir(t, e, "ingest-inode-stale", 4*time.Hour)
 	e.H.Cycle(context.Background())
 
-	if !e.SDRan("content prune") {
+	if !e.SDRan("leases.Delete(sync)") {
 		t.Fatalf("content prune did not trigger on inode watermark, sdcmds=%v", e.SDCmds)
 	}
 	if _, err := os.Stat(stale); !os.IsNotExist(err) {
@@ -416,13 +447,10 @@ func TestCtrIngestGCStalledActivePullUnwedge(t *testing.T) {
 
 		var rmRefs []string
 		failHashRef := true
-		e.H.Cfg.Seams.Ctr.Exec = func(_ context.Context, argv ...string) error {
-			if len(argv) >= 9 && argv[5] == "ingest" && argv[6] == "rm" {
-				ref := argv[len(argv)-1]
-				rmRefs = append(rmRefs, ref)
-				if failHashRef && ref == "layer-sha256:abc123" {
-					return errors.New("ingest locked")
-				}
+		e.H.Cfg.Seams.Ctr.RmIngestFn = func(_ context.Context, ref string) error {
+			rmRefs = append(rmRefs, ref)
+			if failHashRef && ref == "layer-sha256:abc123" {
+				return errors.New("ingest locked")
 			}
 			return nil
 		}

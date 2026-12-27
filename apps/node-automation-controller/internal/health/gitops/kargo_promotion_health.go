@@ -20,6 +20,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -115,24 +116,28 @@ func (p *kargoPromotionHealthCheck) run(ctx context.Context, sc *probefw.SweepCo
 
 	// List all 3 CRD families BEFORE emitting any gauges so a later list
 	// error cannot leave orphaned series in Prometheus without reconciling
-	// its GaugeLedger. Each family tolerates NotFound/NoMatch (CRD absent).
+	// its GaugeLedger. Each family tolerates NotFound/NoMatch (CRD absent)
+	// and skips 403 Forbidden cleanly while carrying prior gauges.
 	promotions, promErr := p.AllUnstructured(ctx, k8smeta.GVRKargoPromotion)
-	if promErr != nil && !kube.IsCRDAbsent(promErr) {
+	if promErr != nil && !kube.IsCRDAbsent(promErr) && !apierrors.IsForbidden(promErr) {
 		return probefw.Result{Infra: fmt.Errorf("list kargo promotions: %w", promErr)}
 	}
 	warehouses, whErr := p.AllUnstructured(ctx, k8smeta.GVRKargoWarehouse)
-	if whErr != nil && !kube.IsCRDAbsent(whErr) {
+	if whErr != nil && !kube.IsCRDAbsent(whErr) && !apierrors.IsForbidden(whErr) {
 		return probefw.Result{Infra: fmt.Errorf("list kargo warehouses: %w", whErr)}
 	}
 	analysisRuns, arErr := p.AllUnstructured(ctx, k8smeta.GVRArgoAnalysisRun)
-	if arErr != nil && !kube.IsCRDAbsent(arErr) {
+	if arErr != nil && !kube.IsCRDAbsent(arErr) && !apierrors.IsForbidden(arErr) {
 		return probefw.Result{Infra: fmt.Errorf("list argo analysisruns: %w", arErr)}
 	}
 
 	var promRep, whRep, arRep probefw.SweepReport
 
 	// Promotions — Running/Pending past the hour.
-	if promErr == nil {
+	if apierrors.IsForbidden(promErr) {
+		log.V(1).Info("kargo promotions list skipped (403)", "error", promErr)
+		promRep.CarryLedger(sc.Check.Emitted(), "kargo promotions list forbidden (403)")
+	} else if promErr == nil {
 		for i := range promotions {
 			pr := &promotions[i]
 			phase, _ := k8smeta.NestedString(pr.Object, "status", "phase")
@@ -154,7 +159,10 @@ func (p *kargoPromotionHealthCheck) run(ctx context.Context, sc *probefw.SweepCo
 	// Warehouses — Ready=False past the half hour; each qualifying
 	// object also gets the refresh nudge under the persisted
 	// cooldown.
-	if whErr == nil {
+	if apierrors.IsForbidden(whErr) {
+		log.V(1).Info("kargo warehouses list skipped (403)", "error", whErr)
+		whRep.CarryLedger(&p.emittedWarehouses, "kargo warehouses list forbidden (403)")
+	} else if whErr == nil {
 		for i := range warehouses {
 			wh := &warehouses[i]
 			c, ok := k8smeta.ConditionOf(wh.Object, "Ready")
@@ -179,7 +187,10 @@ func (p *kargoPromotionHealthCheck) run(ctx context.Context, sc *probefw.SweepCo
 
 	// AnalysisRuns — Running past the hour. Same lifetime-clock
 	// reasoning as Promotions.
-	if arErr == nil {
+	if apierrors.IsForbidden(arErr) {
+		log.V(1).Info("argo analysisruns list skipped (403)", "error", arErr)
+		arRep.CarryLedger(&p.emittedAnalysisRuns, "argo analysisruns list forbidden (403)")
+	} else if arErr == nil {
 		for i := range analysisRuns {
 			ar := &analysisRuns[i]
 			phase, _ := k8smeta.NestedString(ar.Object, "status", "phase")
@@ -232,6 +243,7 @@ func kargoPhaseStuck(phase string) bool {
 func (p *kargoPromotionHealthCheck) maybeRefreshKargoWarehouse(ctx context.Context,
 	log logr.Logger, wh *unstructured.Unstructured, key string, now time.Time) {
 
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameKargoPromotionHealth)
 	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Obj: wh, AnnoKey: kube.AnnoLastKargoRefresh, Heals: &p.warehouseRefreshHealed, Key: key, Cooldown: kargoWarehouseRefreshCool, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
@@ -251,7 +263,6 @@ func (p *kargoPromotionHealthCheck) maybeRefreshKargoWarehouse(ctx context.Conte
 			"warehouse", key)
 		return
 	}
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameKargoPromotionHealth)
 	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
 		CS:     p.CS,
 		Obj:    wh,
@@ -265,6 +276,11 @@ func (p *kargoPromotionHealthCheck) maybeRefreshKargoWarehouse(ctx context.Conte
 		return err
 	})
 	if perr != nil {
+		if apierrors.IsForbidden(perr) {
+			log.V(1).Info("kargo warehouse refresh patch skipped (403)",
+				"warehouse", key, "error", perr)
+			return
+		}
 		p.IncError(ctx)
 		log.Error(perr, "kargo warehouse refresh patch failed",
 			"warehouse", key)

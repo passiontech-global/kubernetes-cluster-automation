@@ -208,7 +208,8 @@ func TestCiliumIPCacheObserveByDefaultAndOptInBounceWithVetoes(t *testing.T) {
 		}
 	})
 
-	t.Run("opt-in bounce vetoed when <15% fleet cap exceeded (6 nodes) or sole-VIP held", func(t *testing.T) {
+	t.Run("opt-in bounce allows <=6-node healthy cluster via max(1,...) and vetoes degraded or sole-VIP", func(t *testing.T) {
+		// 6 healthy Cilium nodes -> max(1, 6*15/100) = 1 allows bouncing 1 node.
 		smallObjs := append(makeCiliumAgentPods(6),
 			makeLocalReadyPod("apps", "web-evicted", "test-node", "10.244.1.11"),
 		)
@@ -225,10 +226,30 @@ func TestCiliumIPCacheObserveByDefaultAndOptInBounceWithVetoes(t *testing.T) {
 		cycle := &wdeps.CycleEnv{WorkerActive: true, APIOK: true}
 		chk.Run(t.Context(), cycle)
 		chk.Run(t.Context(), cycle)
-		if len(e.Kills) != 0 {
-			t.Fatalf("6-node cluster (16.7%% >= 15%%) must veto bounce, kills=%v", e.Kills)
+		if len(e.Kills) == 0 {
+			t.Fatal("6-node healthy cluster must allow single-node bounce via max(1, 15% cap)")
 		}
-		if got := testutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckCiliumIPCache, "veto")); got != 1 {
+
+		// 6 nodes with 1 other NotReady cilium pod -> 2 > max(1, 0) -> VETOED.
+		smallDegraded := append(makeCiliumAgentPods(6),
+			makeLocalReadyPod("apps", "web-evicted", "test-node", "10.244.1.11"),
+		)
+		smallDegraded[2].(*corev1.Pod).Status.Conditions[0].Status = corev1.ConditionFalse
+		eSmallDeg := fixture(t, smallDegraded...)
+		eSmallDeg.H.Cfg.NodeName = "test-node"
+		eSmallDeg.H.Cfg.Census = makeSyncedCensus(t, eSmallDeg.CS)
+		eSmallDeg.H.Cfg.Cilium.IPCacheRecoverEnabled = true
+		eSmallDeg.MkCiliumTask(t, 9707)
+		eSmallDeg.H.Cfg.Seams.Ctr.ExecOut = func(context.Context, ...string) (string, error) {
+			return realIPCacheOutputWithMissingPod, nil
+		}
+		chkSmallDeg := wdepstest.Check[*cilium.CiliumIPCacheCheck](eSmallDeg.H, wdeps.CheckCiliumIPCache)
+		chkSmallDeg.Run(t.Context(), cycle)
+		chkSmallDeg.Run(t.Context(), cycle)
+		if len(eSmallDeg.Kills) != 0 {
+			t.Fatalf("6-node cluster with 1 unhealthy peer must veto bounce, kills=%v", eSmallDeg.Kills)
+		}
+		if got := testutil.ToFloat64(eSmallDeg.H.Actions.WithLabelValues(wdeps.CheckCiliumIPCache, "veto")); got != 1 {
 			t.Fatalf("veto count = %v, want 1", got)
 		}
 

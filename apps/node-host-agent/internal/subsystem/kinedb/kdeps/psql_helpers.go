@@ -12,13 +12,13 @@ import (
 
 // GuardRateTrySpend ensures GuardStateDir exists before RateTrySpend.
 func (d *Deps) GuardRateTrySpend(name string, interval time.Duration) bool {
-	_ = os.MkdirAll(d.Cfg.GuardStateDir, 0o755)
+	_ = os.MkdirAll(d.Cfg.GuardStateDir, 0o700)
 	return d.State.RateTrySpend(name, interval)
 }
 
 // GuardRateSpend ensures GuardStateDir exists before RateSpend.
 func (d *Deps) GuardRateSpend(name string) {
-	_ = os.MkdirAll(d.Cfg.GuardStateDir, 0o755)
+	_ = os.MkdirAll(d.Cfg.GuardStateDir, 0o700)
 	d.State.RateSpend(name)
 }
 

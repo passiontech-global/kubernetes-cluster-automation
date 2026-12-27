@@ -273,6 +273,9 @@ func (c *EphemeralBloatCheck) resolveSnapshotIdentity(
 }
 
 func taskDirIdentity(d *wdeps.Deps, id string) (uid, container string) {
+	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, "/\\\x00") {
+		return "", ""
+	}
 	for _, root := range []string{d.Cfg.CtrTaskRoot, d.Cfg.SandboxCtlRoot} {
 		cfgData, err := os.ReadFile(filepath.Join(root, id, "config.json"))
 		if err != nil {

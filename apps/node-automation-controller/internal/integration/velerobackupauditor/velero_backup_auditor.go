@@ -470,13 +470,11 @@ func (a *veleroBackupAuditor) run(ctx context.Context) error {
 		// the four ledgers owned by audits BELOW this return —
 		// in-flight transfers, wedged PVB/PVR and data movement
 		// never ran, so without these prunes their series pin at 1
-		// forever. seenEverest/seenCNPG are NOT pruned here: their
-		// audits already ran and self-pruned above (a second Prune
-		// would delete series they just re-asserted).
+		// forever. seenEverest/seenCNPG and seenBSL/seenBSLCred are NOT
+		// pruned here: their audits already ran and self-pruned above
+		// (a second Prune would delete series they just re-asserted).
 		a.seenPaused.Prune(metrics.VeleroSchedulePaused.DeleteLabelValues)
 		a.seenBad.Prune(metrics.VeleroBackupEmptyOrErrored.DeleteLabelValues)
-		a.seenBSL.Prune(metrics.VeleroBSLUnavailable.DeleteLabelValues)
-		a.seenBSLCred.Prune(veleroBSLCredentialIssueGauge.DeleteLabelValues)
 		a.seenRepo.Prune(metrics.VeleroRepoUnhealthy.DeleteLabelValues)
 		a.seenStuckBackup.Prune(metrics.VeleroBackupStuck.DeleteLabelValues)
 		a.seenWedgedPVB.Prune(metrics.VeleroPodVolumeBackupWedged.DeleteLabelValues)

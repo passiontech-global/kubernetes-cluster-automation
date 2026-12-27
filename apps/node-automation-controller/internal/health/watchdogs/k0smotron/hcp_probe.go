@@ -71,9 +71,44 @@ func (c *HCPGuardianCheck) loadClusterKubeconfig(ctx context.Context, ns, cluste
 		if len(raw) == 0 {
 			return nil, fmt.Errorf("kubeconfig secret %s/%s has empty value/kubeconfig", ns, secName)
 		}
-		cfg, err := clientcmd.RESTConfigFromKubeConfig(raw)
+		rawCfg, err := clientcmd.Load(raw)
 		if err != nil {
 			return nil, fmt.Errorf("parse kubeconfig %s/%s: %w", ns, secName, err)
+		}
+		for _, cl := range rawCfg.Clusters {
+			if cl == nil {
+				continue
+			}
+			if cl.CertificateAuthority != "" {
+				return nil, fmt.Errorf("unsafe kubeconfig %s/%s: certificate-authority file is not permitted", ns, secName)
+			}
+			if cl.ProxyURL != "" {
+				return nil, fmt.Errorf("unsafe kubeconfig %s/%s: proxy-url is not permitted", ns, secName)
+			}
+		}
+		for _, ai := range rawCfg.AuthInfos {
+			if ai == nil {
+				continue
+			}
+			switch {
+			case ai.Exec != nil:
+				return nil, fmt.Errorf("unsafe kubeconfig %s/%s: exec provider is not permitted", ns, secName)
+			case ai.AuthProvider != nil:
+				return nil, fmt.Errorf("unsafe kubeconfig %s/%s: auth-provider is not permitted", ns, secName)
+			case ai.TokenFile != "":
+				return nil, fmt.Errorf("unsafe kubeconfig %s/%s: tokenFile is not permitted", ns, secName)
+			case ai.ClientCertificate != "":
+				return nil, fmt.Errorf("unsafe kubeconfig %s/%s: client-certificate file is not permitted", ns, secName)
+			case ai.ClientKey != "":
+				return nil, fmt.Errorf("unsafe kubeconfig %s/%s: client-key file is not permitted", ns, secName)
+			}
+		}
+		cfg, err := clientcmd.NewDefaultClientConfig(*rawCfg, &clientcmd.ConfigOverrides{}).ClientConfig()
+		if err != nil {
+			return nil, fmt.Errorf("parse kubeconfig %s/%s: %w", ns, secName, err)
+		}
+		if err := validateClusterRESTConfig(cfg); err != nil {
+			return nil, fmt.Errorf("unsafe kubeconfig %s/%s: %w", ns, secName, err)
 		}
 		// Tag ServerName so direct Pod-IP TLS verification succeeds against apiserver serving certs.
 		if cfg.TLSClientConfig.ServerName == "" {
@@ -89,9 +124,32 @@ func (c *HCPGuardianCheck) loadClusterKubeconfig(ctx context.Context, ns, cluste
 	return nil, lastErr
 }
 
-func (c *HCPGuardianCheck) httpClientForCluster(clusterKey string, cfg *rest.Config) (*http.Client, error) {
+func validateClusterRESTConfig(cfg *rest.Config) error {
 	if cfg == nil {
-		return nil, errors.New("nil kubeconfig")
+		return errors.New("nil kubeconfig")
+	}
+	switch {
+	case cfg.ExecProvider != nil:
+		return errors.New("kubeconfig exec provider is not permitted")
+	case cfg.AuthProvider != nil:
+		return errors.New("kubeconfig auth provider is not permitted")
+	case cfg.BearerTokenFile != "":
+		return errors.New("kubeconfig bearerTokenFile is not permitted")
+	case cfg.TLSClientConfig.CAFile != "":
+		return errors.New("kubeconfig certificate-authority file is not permitted")
+	case cfg.TLSClientConfig.CertFile != "":
+		return errors.New("kubeconfig client-certificate file is not permitted")
+	case cfg.TLSClientConfig.KeyFile != "":
+		return errors.New("kubeconfig client-key file is not permitted")
+	case cfg.Proxy != nil:
+		return errors.New("kubeconfig proxy is not permitted")
+	}
+	return nil
+}
+
+func (c *HCPGuardianCheck) httpClientForCluster(clusterKey string, cfg *rest.Config) (*http.Client, error) {
+	if err := validateClusterRESTConfig(cfg); err != nil {
+		return nil, err
 	}
 	c.clientMu.Lock()
 	defer c.clientMu.Unlock()
@@ -115,7 +173,13 @@ func (c *HCPGuardianCheck) httpClientForCluster(clusterKey string, cfg *rest.Con
 	if prev, ok := c.clusterClient[clusterKey]; ok && prev.client != nil {
 		prev.client.CloseIdleConnections()
 	}
-	cli := &http.Client{Transport: rt, Timeout: hcpProbeTimeout}
+	cli := &http.Client{
+		Transport: rt,
+		Timeout:   hcpProbeTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	c.clusterClient[clusterKey] = cachedClusterClient{secretRV: cfg.UserAgent, client: cli}
 	return cli, nil
 }

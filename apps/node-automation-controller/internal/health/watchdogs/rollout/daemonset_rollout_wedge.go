@@ -141,14 +141,32 @@ func (p *dsRolloutWedgeCheck) run(ctx context.Context, sc *probefw.SweepContext)
 
 	dsList, err := deps.AllDaemonSets(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			sc.Log.V(1).Info("daemonset-rollout-wedge daemonset list skipped (403)", "error", err)
+			hostPortRep.CarryLedger(&p.hostPortEmitted, CheckNameDaemonSetRolloutWedge)
+			hostPortRep.Close(&p.hostPortEmitted, dsRolloutDeadlockGauge.DeleteLabelValues)
+			return sc.CarryFinish("daemonset list forbidden (403)")
+		}
 		return probefw.Result{Infra: err}
 	}
 	podList, err := deps.AllPods(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			sc.Log.V(1).Info("daemonset-rollout-wedge pod list skipped (403)", "error", err)
+			hostPortRep.CarryLedger(&p.hostPortEmitted, CheckNameDaemonSetRolloutWedge)
+			hostPortRep.Close(&p.hostPortEmitted, dsRolloutDeadlockGauge.DeleteLabelValues)
+			return sc.CarryFinish("pod list forbidden (403)")
+		}
 		return probefw.Result{Infra: err}
 	}
 	nodeList, err := deps.AllNodes(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			sc.Log.V(1).Info("daemonset-rollout-wedge node list skipped (403)", "error", err)
+			hostPortRep.CarryLedger(&p.hostPortEmitted, CheckNameDaemonSetRolloutWedge)
+			hostPortRep.Close(&p.hostPortEmitted, dsRolloutDeadlockGauge.DeleteLabelValues)
+			return sc.CarryFinish("node list forbidden (403)")
+		}
 		return probefw.Result{Infra: err}
 	}
 
@@ -481,6 +499,9 @@ func (p *dsRolloutWedgeCheck) maybeHealPod(ctx context.Context,
 		if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
 			deps.RefundTarget(ctx, CheckNameDaemonSetRolloutWedge, targetKey, now)
 			deps.RefundGrant(ctx, now)
+			log.V(1).Info("daemonset wedge pod delete skipped",
+				"daemonset", dsKey, "pod", pod.Namespace+"/"+pod.Name, "error", err)
+			return
 		}
 		deps.IncError(ctx)
 		log.Error(err, "daemonset wedge pod delete failed",

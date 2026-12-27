@@ -30,6 +30,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -261,7 +262,15 @@ func (c *csiReadonlyVolumeCheck) run(ctx context.Context, sc *probefw.SweepConte
 	}
 
 	policy := heal.ResolvePolicy(ctx, sc.Deps.Policy)
-	corr, _ := sc.Deps.FleetFaultCorrelator(ctx)
+	corr, corrErr := sc.Deps.FleetFaultCorrelator(ctx)
+	if corrErr != nil {
+		sc.Log.Info("WARN: csi-readonly-volume-guard fleet fault correlator failed — halting evictions (fail closed)",
+			"error", corrErr)
+		if !apierrors.IsForbidden(corrErr) {
+			sc.Report.InfraErr(fmt.Errorf("fleet fault correlator: %w", corrErr))
+		}
+		return sc.Finish()
+	}
 
 	halted, haltReason, haltTargetKind, haltTargetName, haltSummary := checkCSIReadonlyBlastRadius(roNodes, roPVCsByNode)
 	if !halted && corr.SharedStorageFault {
@@ -304,11 +313,18 @@ func (c *csiReadonlyVolumeCheck) run(ctx context.Context, sc *probefw.SweepConte
 
 	var nodeByName map[string]*corev1.Node
 	if len(corr.ZoneFaults) > 0 {
-		if nodes, nerr := sc.Deps.AllNodes(ctx); nerr == nil {
-			nodeByName = make(map[string]*corev1.Node, len(nodes))
-			for i := range nodes {
-				nodeByName[nodes[i].Name] = &nodes[i]
+		nodes, nerr := sc.Deps.AllNodes(ctx)
+		if nerr != nil {
+			sc.Log.Info("WARN: csi-readonly-volume-guard node list failed during ZoneFault check — halting evictions (fail closed)",
+				"error", nerr)
+			if !apierrors.IsForbidden(nerr) {
+				sc.Report.InfraErr(fmt.Errorf("list nodes: %w", nerr))
 			}
+			return sc.Finish()
+		}
+		nodeByName = make(map[string]*corev1.Node, len(nodes))
+		for i := range nodes {
+			nodeByName[nodes[i].Name] = &nodes[i]
 		}
 	}
 

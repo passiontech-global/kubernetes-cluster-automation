@@ -657,4 +657,335 @@ func WirePartitionGuardWithContext(baseCtx context.Context, cs kubernetes.Interf
 		// PartitionGuard.obsMu via the bounded async dispatcher.
 		disp.enqueue(sig)
 	})
+
+	// ADR-108 -mode=healer observability: keep HealPartitionGuardFrozen aligned
+	// with cross-process safety verdict freshness transitions so operators see
+	// fail-closed staleness on the partition-guard freeze gauge.
+	heal.SetCrossProcessSafetyHook(func(fresh bool) {
+		hookMu.Lock()
+		frozen, _ := heal.DefaultPolicy().CurrentPartitionFrozen()
+		if frozen {
+			metrics.HealPartitionGuardFrozen.Set(1)
+		} else {
+			metrics.HealPartitionGuardFrozen.Set(0)
+		}
+		hookMu.Unlock()
+		if !fresh {
+			ctrl.Log.WithName("heal").Info("WARN: cross-process safety verdicts stale/unreadable — destructive heals frozen (fail-closed)")
+		}
+	})
+}
+
+const (
+	eventReasonGlobalDisruptionBudget      = "GlobalRemediationBudgetTripped"
+	eventReasonCrossControllerOscillation  = "CrossControllerOscillationDetected"
+	globalDisruptionBudgetEventCooldown    = 15 * time.Minute
+	crossControllerOscillationEventCooloff = 10 * time.Minute
+	disruptionHookQueueSize                = 32
+)
+
+type disruptionHookJob struct {
+	budgetSig *heal.GlobalDisruptionBudgetSignal
+	oscSig    *heal.CrossControllerOscillationSignal
+	barrier   chan struct{}
+}
+
+type disruptionHookDispatcher struct {
+	cs        kubernetes.Interface
+	namespace string
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+
+	mu          sync.RWMutex
+	closed      bool
+	ch          chan disruptionHookJob
+	eventDedupe state.CooldownSet
+}
+
+var (
+	disruptionDispatcherMu sync.Mutex
+	disruptionDispatcher   *disruptionHookDispatcher
+)
+
+func newDisruptionHookDispatcher(baseCtx context.Context, cs kubernetes.Interface, namespace string) *disruptionHookDispatcher {
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(baseCtx)
+	d := &disruptionHookDispatcher{
+		cs:        cs,
+		namespace: namespace,
+		ctx:       ctx,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+		ch:        make(chan disruptionHookJob, disruptionHookQueueSize),
+	}
+	go d.run()
+	return d
+}
+
+func (d *disruptionHookDispatcher) enqueue(job disruptionHookJob) {
+	d.mu.RLock()
+	if d.closed {
+		d.mu.RUnlock()
+		return
+	}
+	select {
+	case d.ch <- job:
+	default:
+		ctrl.Log.WithName("heal").Info("WARN: global disruption budget async hook queue full — dropping event delivery")
+	}
+	d.mu.RUnlock()
+}
+
+func (d *disruptionHookDispatcher) flush(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	barrier := make(chan struct{})
+	d.mu.RLock()
+	if d.closed {
+		d.mu.RUnlock()
+		<-d.done
+		return
+	}
+	var enqueued bool
+	select {
+	case d.ch <- disruptionHookJob{barrier: barrier}:
+		enqueued = true
+	case <-d.done:
+	case <-ctx.Done():
+	}
+	d.mu.RUnlock()
+	if !enqueued {
+		return
+	}
+	select {
+	case <-barrier:
+	case <-d.done:
+	case <-ctx.Done():
+	}
+}
+
+func (d *disruptionHookDispatcher) shutdown(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	d.mu.Lock()
+	if !d.closed {
+		d.closed = true
+		close(d.ch)
+	}
+	d.mu.Unlock()
+	select {
+	case <-d.done:
+	case <-ctx.Done():
+		d.cancel()
+		<-d.done
+	}
+}
+
+func (d *disruptionHookDispatcher) run() {
+	defer d.cancel()
+	defer close(d.done)
+	var coolOffTimer *time.Timer
+	var coolOffCh <-chan time.Time
+	stopTimer := func() {
+		if coolOffTimer != nil {
+			if !coolOffTimer.Stop() {
+				select {
+				case <-coolOffTimer.C:
+				default:
+				}
+			}
+			coolOffTimer = nil
+			coolOffCh = nil
+		}
+	}
+	defer stopTimer()
+
+	for {
+		select {
+		case job, ok := <-d.ch:
+			if !ok {
+				return
+			}
+			if job.barrier != nil {
+				close(job.barrier)
+				continue
+			}
+			if job.budgetSig != nil {
+				if job.budgetSig.Exhausted && job.budgetSig.CoolOffRemaining > 0 {
+					stopTimer()
+					coolOffTimer = time.NewTimer(job.budgetSig.CoolOffRemaining + 50*time.Millisecond)
+					coolOffCh = coolOffTimer.C
+				} else if !job.budgetSig.Exhausted {
+					stopTimer()
+				}
+				d.deliverBudgetTrip(*job.budgetSig)
+			}
+			if job.oscSig != nil {
+				d.deliverOscillation(*job.oscSig)
+			}
+		case <-coolOffCh:
+			coolOffTimer = nil
+			coolOffCh = nil
+			if d.ctx.Err() == nil {
+				heal.DefaultPolicy().GlobalDisruptionBudgetStatus(time.Now())
+			}
+		case <-d.ctx.Done():
+			return
+		}
+	}
+}
+
+func (d *disruptionHookDispatcher) deliverBudgetTrip(sig heal.GlobalDisruptionBudgetSignal) {
+	if d.ctx.Err() != nil || !sig.Exhausted {
+		return
+	}
+	now := time.Now()
+	d.eventDedupe.PruneExpired(now, globalDisruptionBudgetEventCooldown)
+	if heal.DefaultPolicy().EscalationEnabled() {
+		heal.Escalate(d.ctx, heal.EscalationEvent{
+			SourceModule:      "global-disruption-budget",
+			Severity:          "critical",
+			GuardrailReason:   eventReasonGlobalDisruptionBudget,
+			TargetKind:        "Cluster",
+			TargetNamespace:   d.namespace,
+			TargetName:        "cluster",
+			EvidenceSummary:   fmt.Sprintf("Global remediation disruption budget tripped (%s, module=%s, target=%s, enforced=%v, readyWorkers=%d)", sig.Reason, sig.Module, sig.Target, sig.Enforced, sig.ReadyWorkers),
+			ManualRunbookHint: "Inspect active remediation storms across modules before increasing budget or re-enabling autonomous heals",
+		})
+	}
+	if d.cs == nil || d.ctx.Err() != nil {
+		return
+	}
+	key := "global:" + string(sig.Kind)
+	if d.eventDedupe.CooledDown(key, globalDisruptionBudgetEventCooldown, now) {
+		return
+	}
+	ectx, cancel := context.WithTimeout(d.ctx, 5*time.Second)
+	defer cancel()
+	if err := k8sevents.EmitWarningEvent(ectx, d.cs, k8sevents.WarningEvent{
+		Namespace:         d.namespace,
+		Name:              k8sevents.TruncatedEventName("global-disruption-budget", string(sig.Kind), now),
+		Reason:            eventReasonGlobalDisruptionBudget,
+		Note:              fmt.Sprintf("Unified fleet-wide remediation disruption budget tripped (%s, module=%s, target=%s, enforced=%v)", sig.Reason, sig.Module, sig.Target, sig.Enforced),
+		ReportingInstance: "platform/heal",
+		Regarding: corev1.ObjectReference{
+			APIVersion: "v1",
+			Kind:       "Namespace",
+			Namespace:  d.namespace,
+			Name:       d.namespace,
+		},
+		Now: now,
+	}); err == nil {
+		d.eventDedupe.Stamp(key, now)
+	}
+}
+
+func (d *disruptionHookDispatcher) deliverOscillation(sig heal.CrossControllerOscillationSignal) {
+	if d.ctx.Err() != nil || d.cs == nil {
+		return
+	}
+	mgr := sig.Manager
+	if mgr == "" {
+		mgr = "unknown"
+	}
+	now := time.Now()
+	d.eventDedupe.PruneExpired(now, globalDisruptionBudgetEventCooldown)
+	key := "osc:" + sig.Key + ":" + mgr
+	if d.eventDedupe.CooledDown(key, crossControllerOscillationEventCooloff, now) {
+		return
+	}
+	evNS := sig.Namespace
+	if evNS == "" {
+		evNS = d.namespace
+	}
+	regarding := heal.ObjectReference(sig.Obj)
+	if regarding.Namespace == "" {
+		regarding.Namespace = sig.Namespace
+	}
+	if regarding.Name == "" {
+		regarding.Name = sig.Name
+	}
+	ectx, cancel := context.WithTimeout(d.ctx, 5*time.Second)
+	defer cancel()
+	if err := k8sevents.EmitWarningEvent(ectx, d.cs, k8sevents.WarningEvent{
+		Namespace:         evNS,
+		Name:              k8sevents.TruncatedEventName("cross-controller-oscillation", sig.Key+"|"+mgr, now),
+		Reason:            eventReasonCrossControllerOscillation,
+		Note:              fmt.Sprintf("External controller %q reverted %s shortly after %s mutated it (enforced=%v) — fix desired state in Git/external controller", mgr, sig.Key, sig.Module, sig.Enforced),
+		ReportingInstance: "platform/heal",
+		Regarding:         regarding,
+		Now:               now,
+	}); err == nil {
+		d.eventDedupe.Stamp(key, now)
+	}
+}
+
+// ShutdownGlobalDisruptionBudget drains and stops the async event/cool-off
+// dispatcher installed by WireGlobalDisruptionBudget up to ctx's deadline.
+func ShutdownGlobalDisruptionBudget(ctx context.Context) {
+	disruptionDispatcherMu.Lock()
+	cur := disruptionDispatcher
+	disruptionDispatcher = nil
+	disruptionDispatcherMu.Unlock()
+	if cur != nil {
+		cur.shutdown(ctx)
+	}
+}
+
+func flushGlobalDisruptionBudget(ctx context.Context) {
+	disruptionDispatcherMu.Lock()
+	cur := disruptionDispatcher
+	disruptionDispatcherMu.Unlock()
+	if cur != nil {
+		cur.flush(ctx)
+	}
+}
+
+// WireGlobalDisruptionBudget installs the metric, async Warning Event, and
+// escalation hooks for the unified fleet-wide remediation disruption budget
+// and cross-controller managedFields revert-war guard.
+func WireGlobalDisruptionBudget(baseCtx context.Context, cs kubernetes.Interface, namespace string) {
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if namespace == "" {
+		namespace = metav1.NamespaceDefault
+	}
+	disp := newDisruptionHookDispatcher(baseCtx, cs, namespace)
+	disruptionDispatcherMu.Lock()
+	prev := disruptionDispatcher
+	disruptionDispatcher = disp
+	disruptionDispatcherMu.Unlock()
+	if prev != nil {
+		prev.shutdown(context.Background())
+	}
+
+	heal.SetGlobalDisruptionBudgetHook(func(sig heal.GlobalDisruptionBudgetSignal) {
+		if !sig.Exhausted {
+			metrics.GlobalDisruptionBudgetExhausted.Set(0)
+			ctrl.Log.WithName("heal").Info("global remediation disruption budget cool-off cleared")
+			sigCopy := sig
+			disp.enqueue(disruptionHookJob{budgetSig: &sigCopy})
+			return
+		}
+		metrics.GlobalDisruptionBudgetExhausted.Set(1)
+		sigCopy := sig
+		disp.enqueue(disruptionHookJob{budgetSig: &sigCopy})
+	})
+
+	heal.SetCrossControllerOscillationHook(func(sig heal.CrossControllerOscillationSignal) {
+		mgr := sig.Manager
+		if mgr == "" {
+			mgr = "unknown"
+		}
+		metrics.CrossControllerOscillationTotal.WithLabelValues(mgr).Inc()
+		sigCopy := sig
+		disp.enqueue(disruptionHookJob{oscSig: &sigCopy})
+	})
 }

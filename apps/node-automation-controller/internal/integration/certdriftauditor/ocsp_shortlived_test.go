@@ -12,6 +12,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"testing"
 	"time"
@@ -246,8 +247,8 @@ func TestCertDriftAuditorOCSPMustStapleAndShortLivedExpiry(t *testing.T) {
 	cs.PrependReactor("list", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
 		return true, nil, context.DeadlineExceeded
 	})
-	if err := a.auditOCSPAndShortLivedCerts(t.Context()); err != nil {
-		t.Fatalf("auditOCSPAndShortLivedCerts under secret list error = %v", err)
+	if err := a.auditOCSPAndShortLivedCerts(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("auditOCSPAndShortLivedCerts under secret list error = %v, want context.DeadlineExceeded", err)
 	}
 	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_cert_ocsp_posture_risk", map[string]string{
 		"namespace": "apps", "name": "tls-must-staple", "reason": certReasonX509MustStaple,

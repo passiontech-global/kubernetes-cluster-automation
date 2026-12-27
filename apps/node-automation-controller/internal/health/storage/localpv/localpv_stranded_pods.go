@@ -52,7 +52,6 @@ type localPVStrandedCheck struct {
 	pvcProvHealed           state.CooldownSet
 	stsHOLEscalated         state.CooldownSet
 	stsHOLEventCooldown     state.CooldownSet
-	ephemeralHealSeries     map[string][3]string
 }
 
 // NewLocalPVStrandedCheck builds the localpv-stranded-pods check backed by
@@ -299,12 +298,6 @@ func (p *localPVStrandedCheck) run(ctx context.Context, sc *probefw.SweepContext
 	snap, err := p.collectLocalPVSnapshot(ctx, sc)
 	if err != nil {
 		return probefw.Result{Infra: err}
-	}
-	for k, labels := range p.ephemeralHealSeries {
-		if snap.pvcsByKey[labels[0]+"/"+labels[1]] == nil {
-			localPVEphemeralHealsTotal.DeleteLabelValues(labels[0], labels[1], labels[2])
-			delete(p.ephemeralHealSeries, k)
-		}
 	}
 
 	// sc.Report/stalledRep/statefulRep accumulate each live gauge key's

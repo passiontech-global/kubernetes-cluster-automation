@@ -75,6 +75,11 @@ const (
 	// olmLivenessMinInitialDelay is the floor the plan puts on
 	// livenessProbe.initialDelaySeconds once a startupProbe exists.
 	olmLivenessMinInitialDelay = int64(60)
+
+	// olmMaxCSVPatchesPerSweep bounds CSV autopatch fan-out per sweep.
+	olmMaxCSVPatchesPerSweep = 10
+	// olmMaxInstallPlanApprovesPerSweep bounds everest InstallPlan approvals per sweep.
+	olmMaxInstallPlanApprovesPerSweep = 10
 )
 
 // olmInstallPlanGVR is the operators.coreos.com/v1alpha1 InstallPlan
@@ -101,6 +106,9 @@ func (p *olmHealthCheck) autoPatchOperatorCSVs(ctx context.Context,
 	switch {
 	case kube.IsCRDAbsent(err):
 		return // OLM not installed (or its CRDs absent — same quiet skip)
+	case apierrors.IsForbidden(err):
+		log.V(1).Info("olm csv auto-patch — list skipped (403)", "error", err)
+		return
 	case errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
 		return
 	case err != nil:
@@ -109,7 +117,12 @@ func (p *olmHealthCheck) autoPatchOperatorCSVs(ctx context.Context,
 		return
 	}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameOLMHealth)
+	patchedCount := 0
 	for i := range csvs {
+		if patchedCount >= olmMaxCSVPatchesPerSweep {
+			log.Info("olm csv auto-patch capped for this sweep", "cap", olmMaxCSVPatchesPerSweep)
+			break
+		}
 		csv := &csvs[i]
 		// The ensure/strip mutators write through unstructured
 		// SetNested* — run them on a CLONE: csvs is the sweep's
@@ -204,6 +217,11 @@ func (p *olmHealthCheck) autoPatchOperatorCSVs(ctx context.Context,
 			return err
 		})
 		if perr != nil {
+			if apierrors.IsForbidden(perr) {
+				log.V(1).Info("olm csv auto-patch skipped (403) — stopping sweep loop",
+					"csv", csv.GetNamespace()+"/"+csv.GetName(), "error", perr)
+				break
+			}
 			if apierrors.IsNotFound(perr) || apierrors.IsConflict(perr) {
 				// The CSV was deleted under us or changed since the
 				// snapshot — a raced outcome retries next sweep,
@@ -222,6 +240,7 @@ func (p *olmHealthCheck) autoPatchOperatorCSVs(ctx context.Context,
 		if !executed {
 			continue
 		}
+		patchedCount++
 		// Record the annotation half of the delivered patch on the
 		// sweep overlay — a later check reading this CSV's
 		// olmCSVPatchHealAnno through EffectiveAnno/AnnoTimeCtx sees

@@ -910,3 +910,30 @@ func TestEnsureSameOriginClient(t *testing.T) {
 		}
 	})
 }
+
+func TestSameOrigin(t *testing.T) {
+	mustParse := func(raw string) *url.URL {
+		t.Helper()
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("parse %q: %v", raw, err)
+		}
+		return u
+	}
+	cases := []struct {
+		a, b *url.URL
+		want bool
+	}{
+		{mustParse("https://BMC.Example"), mustParse("https://bmc.example:443/redfish/v1"), true},
+		{mustParse("http://host.local"), mustParse("HTTP://HOST.LOCAL:80/api"), true},
+		{mustParse("https://host.local:8443"), mustParse("https://host.local:443"), false},
+		{mustParse("http://host.local"), mustParse("https://host.local"), false},
+		{nil, mustParse("https://host.local"), false},
+		{mustParse("https://host.local"), nil, false},
+	}
+	for _, tc := range cases {
+		if got := SameOrigin(tc.a, tc.b); got != tc.want {
+			t.Errorf("SameOrigin(%v, %v) = %v, want %v", tc.a, tc.b, got, tc.want)
+		}
+	}
+}

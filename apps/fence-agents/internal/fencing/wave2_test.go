@@ -7,7 +7,23 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fenceprobe"
 )
+
+type httpStatusError struct {
+	code int
+	msg  string
+}
+
+func (e httpStatusError) Error() string {
+	if e.msg != "" {
+		return e.msg
+	}
+	return "HTTP status error"
+}
+
+func (e httpStatusError) HTTPStatus() int { return e.code }
 
 type sequenceSession struct {
 	fakeSession
@@ -79,7 +95,7 @@ func TestConfirmOffReadsToleratesSingleTransientRetry(t *testing.T) {
 			name: "single 429 retried and succeeds",
 			results: []statusResult{
 				{state: PowerOff},
-				{err: errors.New("HTTP 429")},
+				{err: httpStatusError{code: 429, msg: "HTTP 429"}},
 				{state: PowerOff},
 			},
 			wantCode: ExitOK,
@@ -88,7 +104,7 @@ func TestConfirmOffReadsToleratesSingleTransientRetry(t *testing.T) {
 			name: "single 503 retried and succeeds",
 			results: []statusResult{
 				{state: PowerOff},
-				{err: errors.New("HTTP 503: service unavailable")},
+				{err: httpStatusError{code: 503, msg: "HTTP 503: service unavailable"}},
 				{state: PowerOff},
 			},
 			wantCode: ExitOK,
@@ -97,8 +113,8 @@ func TestConfirmOffReadsToleratesSingleTransientRetry(t *testing.T) {
 			name: "two consecutive 502 fail",
 			results: []statusResult{
 				{state: PowerOff},
-				{err: errors.New("HTTP 502")},
-				{err: errors.New("HTTP 502")},
+				{err: httpStatusError{code: 502, msg: "HTTP 502"}},
+				{err: httpStatusError{code: 502, msg: "HTTP 502"}},
 			},
 			wantCode: ExitError,
 		},
@@ -106,7 +122,7 @@ func TestConfirmOffReadsToleratesSingleTransientRetry(t *testing.T) {
 			name: "non-transient 401 fails immediately without retry",
 			results: []statusResult{
 				{state: PowerOff},
-				{err: errors.New("HTTP 401")},
+				{err: httpStatusError{code: 401, msg: "HTTP 401"}},
 				{state: PowerOff},
 			},
 			wantCode: ExitError,
@@ -204,6 +220,141 @@ func TestMetadataExportsDelayVerboseQuietAndValidateAllChecksURLs(t *testing.T) 
 		args := append([]string{"--api-key=k", "-o", "validate-all"}, bad...)
 		if code := Run(t.Context(), spec, args, "v1.0.0", nil, &out, &errBuf); code != ExitError {
 			t.Fatalf("expected ExitError for %v, got %d (stderr=%q)", bad, code, errBuf.String())
+		}
+	}
+}
+
+func TestIsTransientStatusErrorTypedOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"fenceprobe 429", &fenceprobe.HTTPError{StatusCode: 429}, true},
+		{"fenceprobe 500", &fenceprobe.HTTPError{StatusCode: 500}, true},
+		{"fenceprobe 502", &fenceprobe.HTTPError{StatusCode: 502}, true},
+		{"fenceprobe 503", &fenceprobe.HTTPError{StatusCode: 503}, true},
+		{"fenceprobe 504", &fenceprobe.HTTPError{StatusCode: 504}, true},
+		{"fenceprobe 401", &fenceprobe.HTTPError{StatusCode: 401}, false},
+		{"fenceprobe 403", &fenceprobe.HTTPError{StatusCode: 403}, false},
+		{"fenceprobe 404", &fenceprobe.HTTPError{StatusCode: 404}, false},
+		{"untyped substring HTTP 500", errors.New("provider echoed HTTP 500 in body"), false},
+		{"untyped substring HTTP 429", errors.New("HTTP 429"), false},
+		{"custom HTTPStatus 503", httpStatusError{code: 503}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isTransientStatusError(tc.err); got != tc.want {
+				t.Fatalf("isTransientStatusError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestConfirmOffReadsDoesNotMultiplyFenceprobeRetries(t *testing.T) {
+	for _, code := range []int{429, 502, 503} {
+		sess := &sequenceSession{
+			fakeSession: fakeSession{state: PowerOff},
+			results: []statusResult{
+				{state: PowerOff},
+				{err: &fenceprobe.HTTPError{StatusCode: code}},
+				{state: PowerOff},
+			},
+		}
+		var out, errBuf bytes.Buffer
+		exit := runWithHooks(
+			t.Context(),
+			testSpec(sess),
+			[]string{
+				"--api-key=k", "--plug=n1", "-o", "off",
+				"--power-wait=0", "--power-timeout=5", "--shell-timeout=5",
+				"--off-confirm-count=2",
+			},
+			"v1.0.0",
+			nil, &out, &errBuf,
+			func(_ context.Context, _ time.Duration) error { return nil },
+			time.Millisecond,
+		)
+		if exit != ExitError {
+			t.Fatalf("code %d: expected ExitError without stacked retry, got %d", code, exit)
+		}
+		if sess.statusCalls != 2 {
+			t.Fatalf("code %d: statusCalls = %d, want 2 (no stacked retry on fenceprobe HTTPError)", code, sess.statusCalls)
+		}
+	}
+}
+
+func TestSetPowerDoesNotSuppressAuthErrors(t *testing.T) {
+	for _, authCode := range []int{401, 403} {
+		sess := &idempotentRejectSession{
+			state:  PowerOff,
+			setErr: &fenceprobe.HTTPError{StatusCode: authCode},
+		}
+		var out, errBuf bytes.Buffer
+		code := Run(t.Context(), testSpec(sess), []string{
+			"--api-key=k", "--plug=n1", "-o", "off", "--power-wait=0",
+		}, "v1.0.0", nil, &out, &errBuf)
+		if code != ExitError {
+			t.Fatalf("HTTP %d: expected ExitError even when target reads PowerOff, got %d (stderr=%q)", authCode, code, errBuf.String())
+		}
+	}
+}
+
+func TestShellTimeoutRejectsZeroAndNegative(t *testing.T) {
+	spec := testSpec(&fakeSession{state: PowerOn})
+	for _, arg := range []string{"--shell-timeout=0", "--shell-timeout=-5"} {
+		if _, err := ParseArgs(spec, []string{arg}, nil); err == nil {
+			t.Fatalf("expected error for %s", arg)
+		}
+		var out, errBuf bytes.Buffer
+		if code := Run(t.Context(), spec, []string{"--api-key=k", "-o", "monitor", arg}, "v1.0.0", nil, &out, &errBuf); code != ExitError {
+			t.Fatalf("expected ExitError for %s, got %d", arg, code)
+		}
+	}
+}
+
+func TestCleartextURLWarnings(t *testing.T) {
+	spec := AgentSpec{
+		Name: "fence_warn_test",
+		Params: []ParamSpec{
+			{Name: "api_url", LongOpt: "api-url", Required: true},
+			{Name: "auth_url", LongOpt: "auth-url"},
+		},
+		Connect: func(_ context.Context, _ map[string]string) (Session, error) {
+			return &fakeSession{state: PowerOn}, nil
+		},
+	}
+
+	var out, errBuf bytes.Buffer
+	// Non-loopback http:// warns in validate-all and monitor (Connect).
+	for _, action := range []string{"validate-all", "monitor"} {
+		errBuf.Reset()
+		code := Run(t.Context(), spec, []string{
+			"--api-url=http://bmc.example.com",
+			"--auth-url=http://10.0.0.5",
+			"-o", action,
+		}, "v1.0.0", nil, &out, &errBuf)
+		if code != ExitOK {
+			t.Fatalf("%s failed: code=%d err=%q", action, code, errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "--api-url uses cleartext http://") ||
+			!strings.Contains(errBuf.String(), "--auth-url uses cleartext http://") {
+			t.Fatalf("%s missing cleartext warnings: %q", action, errBuf.String())
+		}
+	}
+
+	// Loopback and https:// do NOT warn.
+	for _, urls := range [][]string{
+		{"--api-url=http://127.0.0.1:8080", "--auth-url=http://localhost:8081"},
+		{"--api-url=https://bmc.example.com", "--auth-url=https://auth.example.com"},
+	} {
+		errBuf.Reset()
+		args := append(append([]string{}, urls...), "-o", "validate-all")
+		if code := Run(t.Context(), spec, args, "v1.0.0", nil, &out, &errBuf); code != ExitOK {
+			t.Fatalf("%v failed: code=%d err=%q", urls, code, errBuf.String())
+		}
+		if errBuf.Len() != 0 {
+			t.Fatalf("%v emitted unexpected warning: %q", urls, errBuf.String())
 		}
 	}
 }

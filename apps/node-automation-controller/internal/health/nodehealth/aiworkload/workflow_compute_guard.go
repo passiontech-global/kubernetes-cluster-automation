@@ -86,8 +86,9 @@ func init() {
 }
 
 type wfCompGuardCheck struct {
-	gcEnabled         bool
-	buildPlaneEmitted state.GaugeLedger[string]
+	gcEnabled           bool
+	buildPlaneEmitted   state.GaugeLedger[string]
+	buildPlaneFirstSeen state.FirstSeenLedger
 }
 
 // NewWorkflowComputeGuardCheck constructs the workflow-compute-guard check.
@@ -445,6 +446,10 @@ func deleteAgedWorkflows(
 		if err != nil {
 			if apierrors.IsForbidden(err) {
 				log.Info("SKIP: argo workflow GC forbidden (403)", "workflow", ns+"/"+name, "error", err)
+				continue
+			}
+			if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+				log.V(1).Info("argo workflow GC raced with deletion/update", "workflow", ns+"/"+name, "error", err)
 				continue
 			}
 			d.IncError(ctx)

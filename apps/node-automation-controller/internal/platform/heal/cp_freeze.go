@@ -253,6 +253,90 @@ func (g *PartitionGuard) pruneExpiredCPTripsLocked(now time.Time) {
 	}
 }
 
+// SnapshotCPTrips returns active unexpired external CP freeze trips sorted by
+// reason for ADR-108 cross-process safety verdict persistence.
+func (g *PartitionGuard) SnapshotCPTrips(now time.Time) []PersistedCPTrip {
+	if g == nil {
+		return nil
+	}
+	if now.IsZero() {
+		now = g.nowTime()
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.cfg.Enabled || g.cfg.DisableControlPlaneFreeze || len(g.cpTrips) == 0 {
+		return nil
+	}
+	g.pruneExpiredCPTripsLocked(now)
+	if len(g.cpTrips) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(g.cpTrips))
+	for k := range g.cpTrips {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	out := make([]PersistedCPTrip, 0, len(keys))
+	for _, k := range keys {
+		e := g.cpTrips[k]
+		if e == nil {
+			continue
+		}
+		out = append(out, PersistedCPTrip{
+			Reason:    e.reason,
+			TrippedAt: e.trippedAt.UTC().UnixNano(),
+			ExpiresAt: e.expiresAt.UTC().UnixNano(),
+		})
+	}
+	return out
+}
+
+// SyncExternalCPTrips replaces g's active external CP trips with the remote
+// auditor snapshot (dropping expired entries) and recomputes freeze state.
+func (g *PartitionGuard) SyncExternalCPTrips(trips []PersistedCPTrip, now time.Time) {
+	if g == nil {
+		return
+	}
+	if now.IsZero() {
+		now = g.nowTime()
+	}
+	g.obsMu.Lock()
+	defer g.obsMu.Unlock()
+
+	g.mu.Lock()
+	if !g.cfg.Enabled || g.cfg.DisableControlPlaneFreeze {
+		g.mu.Unlock()
+		return
+	}
+	next := make(map[string]*cpTripEntry, len(trips))
+	for _, t := range trips {
+		if t.Reason == "" || t.ExpiresAt <= 0 {
+			continue
+		}
+		exp := time.Unix(0, t.ExpiresAt).UTC()
+		if !now.Before(exp) {
+			continue
+		}
+		tripAt := now
+		if t.TrippedAt > 0 {
+			tripAt = time.Unix(0, t.TrippedAt).UTC()
+		}
+		next[t.Reason] = &cpTripEntry{
+			reason:    t.Reason,
+			trippedAt: tripAt,
+			expiresAt: exp,
+		}
+	}
+	g.cpTrips = next
+	sig := g.recomputeFreezeLocked(now)
+	hook := g.hook
+	g.mu.Unlock()
+
+	if sig != nil && hook != nil {
+		hook(*sig)
+	}
+}
+
 func (g *PartitionGuard) recomputeFreezeLocked(now time.Time) *PartitionGuardSignal {
 	g.pruneExpiredCPTripsLocked(now)
 

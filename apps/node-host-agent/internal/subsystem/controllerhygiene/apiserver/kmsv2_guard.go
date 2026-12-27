@@ -30,18 +30,20 @@ import (
 )
 
 const (
-	maxKMSConfigBytes    = 1 << 20
-	kmsHealthzMaxRead    = 64 << 10
-	kmsHealthzTimeout    = 2 * time.Second
-	kmsMaxProvidersProbe = 16
-	kmsLatchStreakNeeded = 2
-	kmsRestartBaseStreak = 2
+	maxKMSConfigBytes            = 1 << 20
+	kmsHealthzMaxRead            = 64 << 10
+	kmsHealthzTimeout            = 2 * time.Second
+	kmsMaxProvidersProbe         = 16
+	kmsLatchStreakNeeded         = 2
+	kmsRestartBaseStreak         = 2
+	kmsUnconfiguredProbeInterval = 30 * time.Minute
 )
 
 // KMSv2Check is the KMSv2 encryption plugin health & socket guard.
 type KMSv2Check struct {
-	d         *cdeps.Deps
-	badCycles int
+	d                     *cdeps.Deps
+	badCycles             int
+	unconfiguredCheckedAt time.Time
 }
 
 // Name returns the check label / log context.
@@ -63,7 +65,20 @@ func (c *KMSv2Check) Run(ctx context.Context) {
 		probeCount = kmsMaxProvidersProbe
 	}
 
-	healthzConfigured, hzReasons := c.probeHealthzProviders(ctx, probeCount, kmsConfigured)
+	var (
+		healthzConfigured bool
+		hzReasons         []string
+	)
+	now := c.d.Cfg.Clock.Now()
+	if kmsConfigured || c.unconfiguredCheckedAt.IsZero() || now.Sub(c.unconfiguredCheckedAt) >= kmsUnconfiguredProbeInterval {
+		var probed bool
+		healthzConfigured, hzReasons, probed = c.probeHealthzProviders(ctx, probeCount, kmsConfigured)
+		if !kmsConfigured && probed && !healthzConfigured && len(hzReasons) == 0 {
+			c.unconfiguredCheckedAt = now
+		} else if kmsConfigured || healthzConfigured || len(hzReasons) > 0 {
+			c.unconfiguredCheckedAt = time.Time{}
+		}
+	}
 	reasons = append(reasons, hzReasons...)
 
 	if !kmsConfigured && !healthzConfigured && len(reasons) == 0 {
@@ -73,9 +88,11 @@ func (c *KMSv2Check) Run(ctx context.Context) {
 		return
 	}
 
+	socketFailed := false
 	if c.d.Cfg.KMSProbeFn != nil {
 		for _, sock := range sockets {
 			if err := c.d.Cfg.KMSProbeFn(ctx, sock); err != nil {
+				socketFailed = true
 				reasons = append(reasons, fmt.Sprintf("socket %s: %v", sock, err))
 			}
 		}
@@ -98,6 +115,17 @@ func (c *KMSv2Check) Run(ctx context.Context) {
 	c.d.State.Enter(cdeps.StateKMSv2Unhealthy, reason)
 	c.d.State.SuspectLog(cdeps.StateKMSv2Unhealthy,
 		"suspect: kmsv2-unhealthy "+reason, c.d.Cfg.SuspectLogCadence)
+
+	// When the external KMS Unix socket itself is dead on a single-controller
+	// (SPOF) node, restarting kube-apiserver cannot fix the external KMS daemon
+	// and would take down the sole apiserver — stay observe-only (latched).
+	if socketFailed && c.d.SingleController() {
+		c.d.State.SuspectLog(cdeps.StateKMSv2Unhealthy+"-spof-sock",
+			"suspect: kmsv2 external socket dead on SPOF controller — refusing k0scontroller restart (cannot heal external KMS plugin)",
+			c.d.Cfg.SuspectLogCadence)
+		c.d.Cycles.WithLabelValues(cdeps.CheckKMSv2, "spof_external_kms_dead").Inc()
+		return
+	}
 
 	if c.badCycles < c.d.StreakCycles(kmsRestartBaseStreak) {
 		c.d.Cycles.WithLabelValues(cdeps.CheckKMSv2, "suspect").Inc()
@@ -123,7 +151,7 @@ func (c *KMSv2Check) Run(ctx context.Context) {
 }
 
 func (c *KMSv2Check) hostPath(p string) (string, error) {
-	return procfs.JoinConfinedHostPath(c.d.Cfg.HostRoot, p)
+	return procfs.JoinResolveConfinedHostPath(c.d.Cfg.HostRoot, p)
 }
 
 func readHostConfigBounded(path string, maxBytes int64) ([]byte, error) {
@@ -150,7 +178,7 @@ func (c *KMSv2Check) discoverKMSv2() (sockets []string, providerCount int, confi
 	}
 
 	encCfgPath := c.findEncryptionConfigFromProc()
-	if encCfgPath == "" && c.d.Cfg.HostRoot != "" {
+	if encCfgPath == "" {
 		var k0sErr error
 		encCfgPath, k0sErr = c.findEncryptionConfigFromK0sYAML()
 		if k0sErr != nil {
@@ -231,7 +259,20 @@ func (c *KMSv2Check) findEncryptionConfigFromProc() string {
 }
 
 func (c *KMSv2Check) findEncryptionConfigFromK0sYAML() (string, error) {
-	k0sPath, err := c.hostPath("/etc/k0s/k0s.yaml")
+	var (
+		k0sPath string
+		err     error
+	)
+	hr := filepath.Clean(c.d.Cfg.HostRoot)
+	// Respect an explicit K0sConfigFile override even when HostRoot != "",
+	// while treating the applyDefaults() "/host/etc/k0s/k0s.yaml" fallback
+	// as the default /etc/k0s/k0s.yaml when HostRoot points elsewhere.
+	cfgFile := c.d.Cfg.K0sConfigFile
+	if cfgFile != "" && !(cfgFile == "/host/etc/k0s/k0s.yaml" && c.d.Cfg.HostRoot != "" && hr != "/host") {
+		k0sPath, err = c.hostPath(cfgFile)
+	} else {
+		k0sPath, err = c.hostPath("/etc/k0s/k0s.yaml")
+	}
 	if err != nil {
 		return "", fmt.Errorf("resolve k0s config path: %w", err)
 	}
@@ -255,10 +296,10 @@ func (c *KMSv2Check) findEncryptionConfigFromK0sYAML() (string, error) {
 	return cfg.Spec.API.ExtraArgs["encryption-provider-config"], nil
 }
 
-func (c *KMSv2Check) probeHealthzProviders(ctx context.Context, count int, kmsConfigured bool) (configured bool, reasons []string) {
+func (c *KMSv2Check) probeHealthzProviders(ctx context.Context, count int, kmsConfigured bool) (configured bool, reasons []string, probed bool) {
 	client := c.d.EnsureClient()
 	if client == nil {
-		return false, nil
+		return false, nil, false
 	}
 	ep := c.d.Cfg.Hub.SelfAPI
 	if ep == "" {
@@ -268,7 +309,7 @@ func (c *KMSv2Check) probeHealthzProviders(ctx context.Context, count int, kmsCo
 	ep = strings.TrimPrefix(ep, "http://")
 	ep = strings.TrimSuffix(ep, "/")
 	if ep == "" {
-		return false, nil
+		return false, nil, false
 	}
 
 	timeout := kmsHealthzTimeout
@@ -292,6 +333,7 @@ func (c *KMSv2Check) probeHealthzProviders(ctx context.Context, count int, kmsCo
 			}
 			continue
 		}
+		probed = true
 		var body []byte
 		if !kmsConfigured && resp.StatusCode == http.StatusInternalServerError {
 			body, _ = io.ReadAll(io.LimitReader(resp.Body, kmsHealthzMaxRead))
@@ -321,5 +363,5 @@ func (c *KMSv2Check) probeHealthzProviders(ctx context.Context, count int, kmsCo
 			reasons = append(reasons, fmt.Sprintf("/healthz/kms-provider-%d HTTP %d", i, resp.StatusCode))
 		}
 	}
-	return configured, reasons
+	return configured, reasons, probed
 }

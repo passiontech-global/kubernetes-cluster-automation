@@ -27,7 +27,18 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
+
+func newTestRedfishGuardCheck(d *probefw.Deps, caFile string) probefw.Check {
+	g := &fenceReadinessGuard{
+		redfishAllowLoopbackTest: true,
+	}
+	if caFile != "" {
+		g.allowedCADirs = []string{filepath.Dir(caFile)}
+	}
+	return newFenceReadinessGuardCheckWithFactory(d, g)
+}
 
 func newTestRedfishTLSServer(t *testing.T, notBefore, notAfter time.Time, handler http.Handler) (*httptest.Server, string) {
 	t.Helper()
@@ -181,7 +192,7 @@ func TestFenceReadinessGuardRedfishHealthy(t *testing.T) {
 	)
 	d := probetest.NewDeps(cs, probetest.OpDyn(tmpl))
 	probetest.FreezeNow(d, now)
-	chk := NewFenceReadinessGuardCheck(d)
+	chk := newTestRedfishGuardCheck(d, caFile)
 
 	res := probetest.Drive(t, context.Background(), d, chk)
 	if !res.Pass {
@@ -227,7 +238,7 @@ func TestFenceReadinessGuardRedfishHealthyAliases(t *testing.T) {
 	)
 	d := probetest.NewDeps(cs, probetest.OpDyn(tmpl))
 	probetest.FreezeNow(d, now)
-	chk := NewFenceReadinessGuardCheck(d)
+	chk := newTestRedfishGuardCheck(d, caFile)
 
 	res := probetest.Drive(t, context.Background(), d, chk)
 	if !res.Pass {
@@ -278,7 +289,7 @@ func TestFenceReadinessGuardRedfishSessionFull503(t *testing.T) {
 	)
 	d := probetest.NewDeps(cs, probetest.OpDyn(tmpl))
 	probetest.FreezeNow(d, now)
-	chk := NewFenceReadinessGuardCheck(d)
+	chk := newTestRedfishGuardCheck(d, caFile)
 
 	res := probetest.Drive(t, context.Background(), d, chk)
 	if res.Pass {
@@ -332,7 +343,7 @@ func TestFenceReadinessGuardRedfishCertExpiring(t *testing.T) {
 	)
 	d := probetest.NewDeps(cs, probetest.OpDyn(tmpl))
 	probetest.FreezeNow(d, now)
-	chk := NewFenceReadinessGuardCheck(d)
+	chk := newTestRedfishGuardCheck(d, caFile)
 
 	res := probetest.Drive(t, context.Background(), d, chk)
 	if res.Pass {
@@ -384,7 +395,7 @@ func TestFenceReadinessGuardRedfishAuthFailed(t *testing.T) {
 	)
 	d := probetest.NewDeps(cs, probetest.OpDyn(tmpl))
 	probetest.FreezeNow(d, now)
-	chk := NewFenceReadinessGuardCheck(d)
+	chk := newTestRedfishGuardCheck(d, caFile)
 
 	res := probetest.Drive(t, context.Background(), d, chk)
 	if res.Pass {
@@ -425,7 +436,7 @@ func TestFenceReadinessGuardRedfishEmptySystemsAndMissingSecret(t *testing.T) {
 
 	d := probetest.NewDeps(cs, probetest.OpDyn(tEmpty, tMissing))
 	probetest.FreezeNow(d, now)
-	chk := NewFenceReadinessGuardCheck(d)
+	chk := newTestRedfishGuardCheck(d, caFile)
 
 	res := probetest.Drive(t, context.Background(), d, chk)
 	if res.Pass {
@@ -467,7 +478,7 @@ func TestFenceReadinessGuardRedfishInsecureDefaultRejectsUntrustedCert(t *testin
 
 	d := probetest.NewDeps(cs, probetest.OpDyn(tmpl))
 	probetest.FreezeNow(d, now)
-	chk := NewFenceReadinessGuardCheck(d)
+	chk := newTestRedfishGuardCheck(d, "")
 
 	res := probetest.Drive(t, context.Background(), d, chk)
 	if res.Pass {
@@ -520,7 +531,7 @@ func TestFenceReadinessGuardRedfishAliasesAndSharedBMCFanout(t *testing.T) {
 
 	d := probetest.NewDeps(cs, probetest.OpDyn(tmpl))
 	probetest.FreezeNow(d, now)
-	chk := NewFenceReadinessGuardCheck(d)
+	chk := newTestRedfishGuardCheck(d, caFile)
 
 	res := probetest.Drive(t, context.Background(), d, chk)
 	if res.Pass {

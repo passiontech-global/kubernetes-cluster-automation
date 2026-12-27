@@ -64,14 +64,18 @@ func (c *crossplaneResilienceGuardCheck) pauseManagedCRs(
 	paused := 0
 	grantConsumed := false
 
+	fluxKind := strings.ToLower(grp.kind)
 	for _, cr := range grp.unpausedCRs[:limit] {
 		ns, name := cr.GetNamespace(), cr.GetName()
+		fluxKey := grp.provider + "/" + fluxKind + "/" + ns + "/" + name
 		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
 			CS:            c.CS,
 			Obj:           cr,
 			Action:        "crossplane-pause-managed-cr",
 			Now:           now,
 			BudgetGranted: false,
+			FluxKind:      fluxKind,
+			FluxKey:       fluxKey,
 			Policy:        c.Policy,
 		}, func(pctx context.Context) error {
 			if ns != "" {

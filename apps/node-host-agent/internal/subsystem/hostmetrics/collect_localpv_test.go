@@ -3,6 +3,7 @@
 package hostmetrics
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -231,5 +232,47 @@ func TestLocalPVDirBytesStaleSnapshotBound(t *testing.T) {
 	if _, ok := metricValue(t, c, "node_host_agent_localpv_dir_bytes",
 		map[string]string{"node": "node-a", "pvc_volume": "pvc-doomed"}); ok {
 		t.Fatal("deleted PVC series resurrected after recovery")
+	}
+}
+
+func TestLocalPVCtxCancelMidLoopDoesNotCachePartialSnapshot(t *testing.T) {
+	cfg, _ := fixture(t)
+	root := t.TempDir()
+	cfg.OpenEBSLocalDir = root
+	fc, cell := newFakeClock(time.Now())
+	cfg.Clock = cell
+
+	for _, name := range []string{"pvc-aaa", "pvc-bbb"} {
+		vol := filepath.Join(root, name)
+		if err := os.MkdirAll(vol, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		testutil.WriteFile(t, filepath.Join(vol, "data.bin"), strings.Repeat("a", 128))
+	}
+
+	c := New(cfg)
+	// Seed complete 2-PVC snapshot.
+	snap1 := c.refreshLocalPVCtx(context.Background())
+	if len(snap1) != 2 || snap1["pvc-aaa"] != 128 || snap1["pvc-bbb"] != 128 {
+		t.Fatalf("initial snapshot = %v, want both pvc-aaa and pvc-bbb = 128", snap1)
+	}
+
+	// Expire cache and cancel ctx mid-loop right after the first PVC is walked.
+	fc.Advance(16 * time.Minute)
+	ctx, cancel := context.WithCancel(context.Background())
+	c.cfg.reclaimSlabFn = func() { cancel() }
+	snap2 := c.refreshLocalPVCtx(ctx)
+	if len(snap2) != 2 || snap2["pvc-aaa"] != 128 || snap2["pvc-bbb"] != 128 {
+		t.Fatalf("mid-loop cancel overwrote cache with partial map: %v", snap2)
+	}
+
+	// Next tick (only 1m later, well under 15m TTL) with live ctx MUST retry
+	// immediately because the failed walk did not stamp the 15m cache fresh.
+	c.cfg.reclaimSlabFn = nil
+	testutil.WriteFile(t, filepath.Join(root, "pvc-bbb", "data.bin"), strings.Repeat("b", 256))
+	fc.Advance(time.Minute)
+	snap3 := c.refreshLocalPVCtx(context.Background())
+	if snap3["pvc-bbb"] != 256 {
+		t.Fatalf("cache was stamped fresh on partial walk (expected immediate retry): %v", snap3)
 	}
 }

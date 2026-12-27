@@ -207,9 +207,14 @@ func (r *statefulSetOnDeleteRoller) run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list nodes (safety gate): %w", err)
 	}
-	nodesSafe := len(nodes) > 0
+	realNodes := 0
+	nodesSafe := true
 	for i := range nodes {
 		n := &nodes[i]
+		if kube.IsVirtualNode(n) {
+			continue
+		}
+		realNodes++
 		// The roll deletes a LIVE pod whose replacement must be
 		// rescheduled. A cordoned node — including a STATIC cordon
 		// older than NodeActivelyCordoned's drain window — cannot
@@ -232,7 +237,7 @@ func (r *statefulSetOnDeleteRoller) run(ctx context.Context) error {
 			break
 		}
 	}
-	if !nodesSafe {
+	if realNodes == 0 || !nodesSafe {
 		log.Info("cluster not safe for pod deletes — deferring all OnDelete rolls",
 			"due", len(due))
 		return nil
@@ -462,13 +467,13 @@ func (r *statefulSetOnDeleteRoller) rollOne(ctx context.Context,
 		// The pod is already gone — another actor finished the roll,
 		// the goal state — but OUR eviction never executed, so the
 		// gate's grant goes back (refund-on-skip).
-		pol.RefundGrant(now)
+		pol.RefundGrantForAction(ctx, "evict-statefulset-pod", now)
 		log.Info("SKIP: candidate pod already gone — roll objective met",
 			"statefulset", sts.Namespace+"/"+sts.Name,
 			"pod", candidate.Name)
 		return false, nil
 	} else if refused {
-		pol.RefundGrant(now)
+		pol.RefundGrantForAction(ctx, "evict-statefulset-pod", now)
 		log.Info("DEFER: eviction deferred (PDB/UID conflict/hold) — roll retries next sweep",
 			"statefulset", sts.Namespace+"/"+sts.Name,
 			"pod", candidate.Name)

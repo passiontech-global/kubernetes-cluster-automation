@@ -139,7 +139,21 @@ func TestFenceReadinessGuardHealthyContaboAndHeavyCadence(t *testing.T) {
 	base := time.Date(2026, 12, 6, 2, 0, 0, 0, time.UTC)
 	d := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(d, base)
-	chk := NewFenceReadinessGuardCheck(d)
+	// Inject srv.Client() so httptest.Server on 127.0.0.1 is reachable in tests;
+	// production BlockLoopbackLinkLocal SSRF rejection is covered by dedicated tests.
+	chk := newFenceReadinessGuardCheckWithFactory(d, &fenceReadinessGuard{
+		newLister: func(_ string, params map[string]string) (fenceprobe.StatusLister, error) {
+			return fenceprobe.NewContaboClient(fenceprobe.ContaboConfig{
+				APIURL:       params["api-url"],
+				AuthURL:      params["auth-url"],
+				ClientID:     params["client-id"],
+				ClientSecret: params["client-secret"],
+				Username:     params["username"],
+				Password:     params["password"],
+				HTTPClient:   srv.Client(),
+			})
+		},
+	})
 
 	// Run 1 at T0 executes provider list once.
 	res1 := probetest.Drive(t, context.Background(), d, chk)

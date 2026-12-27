@@ -125,7 +125,8 @@ func (c *MountinfoCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	sawIncompleteTasks := false
 	sawTaskStatErr := false
 	sawVolScanErr := false
-	reaped := 0        // per-cycle umount blast radius
+	reaped := 0 // per-cycle umount blast radius
+	reapedMounts := map[string]bool{}
 	capLogged := false // the reap-cap suspect line logs once per cycle
 	umountHoldChecked := false
 	umountHeld := false
@@ -198,6 +199,7 @@ func (c *MountinfoCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				}
 				if c.umountOrphan(ctx, mount) {
 					reaped++
+					reapedMounts[filepath.Clean(mount)] = true
 					c.d.State.ClearBudget(marker)
 				}
 				continue
@@ -275,6 +277,7 @@ func (c *MountinfoCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			}
 			if c.umountOrphan(ctx, mount) {
 				reaped++
+				reapedMounts[filepath.Clean(mount)] = true
 			} else {
 				pendingVol[uid] = true
 			}
@@ -288,6 +291,23 @@ func (c *MountinfoCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 	if podVolEligible && !sawIncompleteTasks && !sawVolScanErr {
 		c.d.State.PruneMarkers("mi-vol-seen-", func(id string) bool { return pendingVol[id] })
+	}
+
+	if len(reapedMounts) > 0 {
+		// Refresh/filter entries after orphan unmounts so downstream pressure,
+		// loop, and shim-wedge checks never act on stale pre-unmount rows.
+		if freshEntries, ferr := c.d.FreshMountinfoEntries(); ferr == nil {
+			entries = freshEntries
+		}
+		filtered := make([]wdeps.MountEntry, 0, len(entries))
+		for _, ent := range entries {
+			if ent.HasMount && reapedMounts[filepath.Clean(ent.Mountpoint)] {
+				continue
+			}
+			filtered = append(filtered, ent)
+		}
+		entries = filtered
+		lines = len(entries)
 	}
 
 	if lines > mountinfoBloatLines {

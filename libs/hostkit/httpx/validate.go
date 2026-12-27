@@ -89,9 +89,6 @@ type urlValidateConfig struct {
 // URLOption configures ValidateHTTPURL and ParseHTTPBaseURL.
 type URLOption func(*urlValidateConfig)
 
-// URLOpt is an alias for URLOption.
-type URLOpt = URLOption
-
 // WithRejectPrivateIPs rejects literal private, loopback, link-local,
 // unspecified, multicast IPs and localhost hostnames to guard against SSRF.
 // URL validation alone cannot catch DNS rebinding or alternate numeric IPv4
@@ -131,7 +128,7 @@ func ValidateHTTPURL(raw string, opts ...URLOption) (*url.URL, error) {
 // ParseHTTPBaseURL validates raw as an http/https base URL (rejecting queries,
 // fragments, and embedded userinfo by default unless AllowUserinfo() is passed)
 // and strips trailing slashes from the path.
-func ParseHTTPBaseURL(raw string, opts ...URLOpt) (*url.URL, error) {
+func ParseHTTPBaseURL(raw string, opts ...URLOption) (*url.URL, error) {
 	u, err := validateHTTPURLWithConfig(raw, urlValidateConfig{
 		rejectQueryFrag: true,
 		rejectUserinfo:  true,
@@ -214,18 +211,6 @@ func ParseHMACSHA256Header(header string) ([sha256.Size]byte, bool) {
 	return sig, err == nil && n == sha256.Size
 }
 
-// ParseSHA256Signature parses a "sha256=<64-hex>" signature header and returns
-// the decoded 32-byte digest slice.
-func ParseSHA256Signature(header string) ([]byte, bool) {
-	sig, ok := ParseHMACSHA256Header(header)
-	if !ok {
-		return nil, false
-	}
-	out := make([]byte, sha256.Size)
-	copy(out, sig[:])
-	return out, true
-}
-
 // HasHMACSHA256HeaderFormat reports whether header matches "sha256=<64-hex>".
 func HasHMACSHA256HeaderFormat(header string) bool {
 	_, ok := ParseHMACSHA256Header(header)
@@ -248,11 +233,6 @@ func VerifyHMACSHA256Header(secret, body []byte, header string) bool {
 	var digest [sha256.Size]byte
 	mac.Sum(digest[:0])
 	return hmac.Equal(expected[:], digest[:])
-}
-
-// VerifyHMACSHA256 is an alias for VerifyHMACSHA256Header.
-func VerifyHMACSHA256(secret, body []byte, header string) bool {
-	return VerifyHMACSHA256Header(secret, body, header)
 }
 
 // SplitHostPortIPv6Safe splits addr into host and port, handling hostnames,

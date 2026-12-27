@@ -253,3 +253,52 @@ func TestAuditGuardStdoutDashSkipsRotationAndConfine(t *testing.T) {
 		t.Fatalf("unexpected audit suspect logs for stdout '-':\n%s", logs)
 	}
 }
+
+func TestAuditGuardReliefDoesNotDeleteNonMatchingExtensionSiblings(t *testing.T) {
+	e := fixture(t)
+	hostRoot := t.TempDir()
+	auditDir := filepath.Join(hostRoot, "var", "log", "k0s")
+	if err := os.MkdirAll(auditDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeSized := func(name string, size int, age time.Duration) string {
+		p := filepath.Join(auditDir, name)
+		if err := os.WriteFile(p, make([]byte, size), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ts := e.Now.Add(-age)
+		if err := os.Chtimes(p, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	active := writeSized("audit.log", 2048, 1*time.Minute)
+	rot1 := writeSized("audit-2026-12-27T01.log", 1024, 2*time.Minute)
+	rot2 := writeSized("audit-2026-12-27T02.log.gz", 1024, 3*time.Minute)
+	rot3 := writeSized("audit-2026-12-27T03.log", 1024, 4*time.Minute)
+	// Static sibling configs with older mtime MUST NEVER be deleted!
+	policy := writeSized("audit-policy.yaml", 512, 24*time.Hour)
+	webhook := writeSized("audit-webhook.yaml", 512, 24*time.Hour)
+
+	e.H.Cfg.HostRoot = hostRoot
+	e.H.Cfg.AuditLogReliefEnabled = true
+	e.H.Cfg.StatFSFn = func(string) (int64, int64, error) {
+		return 1000, 10000, nil // 10% free (<12%), dirShare > 20%
+	}
+	plantAuditAPIServerProc(t, e.Proc, "4040",
+		"/var/lib/k0s/bin/kube-apiserver",
+		"--audit-log-path=/var/log/k0s/audit.log",
+	)
+
+	cdepstest.Check[*apiserver.AuditGuardCheck](e.H, cdeps.CheckAuditGuard).Run(context.Background())
+
+	// rot3 (oldest rotated .log) deleted; active, rot1, rot2, audit-policy.yaml, audit-webhook.yaml preserved.
+	if _, err := os.Stat(rot3); !os.IsNotExist(err) {
+		t.Fatalf("expected oldest rotated audit log %s to be deleted, err=%v", rot3, err)
+	}
+	for _, keep := range []string{active, rot1, rot2, policy, webhook} {
+		if _, err := os.Stat(keep); err != nil {
+			t.Fatalf("expected file %s to be preserved, err=%v", keep, err)
+		}
+	}
+}

@@ -512,3 +512,42 @@ func TestH10NodeLabelerSkipsVirtualNodes(t *testing.T) {
 		t.Fatalf("H10: virtual node patched %d times, want 0", got)
 	}
 }
+
+func TestNodeLabelerSkipsMalformedLabelsTxtEntries(t *testing.T) {
+	cfg := writeLabelsFile(t,
+		"-badkey/invalid=ok w1\n"+
+			"passiontech.dev/badval=bad!value w1\n"+
+			"passiontech.dev/workload=app w1\n")
+	cs := fake.NewSimpleClientset(testutil.Node("w1", corev1.ConditionTrue, map[string]string{
+		"kubernetes.io/os": "linux",
+	}))
+	r := &nodeLabeler{
+		cs:         cs,
+		queue:      "node-labeler",
+		configPath: cfg,
+		compatHeal: true,
+	}
+	before := testutil.QueueErrorCount(t, r.queue)
+	if _, err := r.Reconcile(t.Context(), reconcile.Request{}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	got := testutil.GetNode(t, cs, "w1")
+	if _, ok := got.Labels[workerRoleLabel]; !ok {
+		t.Fatal("worker-role label must still be applied when labels.txt contains malformed entries")
+	}
+	if got.Labels["passiontech.dev/workload"] != "app" {
+		t.Fatalf("valid labels.txt entry not applied, got %v", got.Labels)
+	}
+	if got.Labels["beta.kubernetes.io/os"] != "linux" {
+		t.Fatalf("compat label not applied, got %v", got.Labels)
+	}
+	if _, bad := got.Labels["-badkey/invalid"]; bad {
+		t.Fatal("malformed key must not be patched")
+	}
+	if _, bad := got.Labels["passiontech.dev/badval"]; bad {
+		t.Fatal("malformed value must not be patched")
+	}
+	if delta := testutil.QueueErrorCount(t, r.queue) - before; delta != 2 {
+		t.Fatalf("expected 2 IncError counts for 2 malformed entries, got %v", delta)
+	}
+}

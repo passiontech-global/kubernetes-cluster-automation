@@ -26,15 +26,16 @@ const (
 
 // ContaboConfig configures a read-only ContaboClient.
 type ContaboConfig struct {
-	APIURL       string
-	AuthURL      string
-	ClientID     string
-	ClientSecret string
-	Username     string
-	Password     string
-	Timeout      time.Duration
-	HTTPClient   *http.Client
-	AuthClient   *http.Client
+	APIURL                 string
+	AuthURL                string
+	ClientID               string
+	ClientSecret           string
+	Username               string
+	Password               string
+	Timeout                time.Duration
+	HTTPClient             *http.Client
+	AuthClient             *http.Client
+	BlockLoopbackLinkLocal bool
 }
 
 // ContaboClient implements StatusLister against the Contabo REST API v1.
@@ -87,8 +88,8 @@ func NewContaboClient(cfg ContaboConfig) (*ContaboClient, error) {
 		baseURL:    apiURL,
 		authURL:    authURL,
 		formBody:   form,
-		client:     httpx.EnsureSameOriginClient(cfg.HTTPClient, parsedAPI, timeout, 4),
-		authClient: httpx.EnsureSameOriginClient(cfg.AuthClient, parsedAuth, timeout, 2),
+		client:     buildProviderClient(cfg.HTTPClient, parsedAPI, timeout, 4, cfg.BlockLoopbackLinkLocal),
+		authClient: buildProviderClient(cfg.AuthClient, parsedAuth, timeout, 2, cfg.BlockLoopbackLinkLocal),
 	}, nil
 }
 
@@ -150,7 +151,7 @@ func (c *ContaboClient) fetchToken(ctx context.Context) (string, error) {
 		return "", httpx.StripURLError(err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	res, err := doHTTPWithRetry(hc, req, 1<<20, true, MaxRetryAttempts)
+	res, err := doHTTPWithRetry(hc, req, 1<<20, false, MaxRetryAttempts)
 	if err != nil {
 		return "", fmt.Errorf("token request: %w", err)
 	}

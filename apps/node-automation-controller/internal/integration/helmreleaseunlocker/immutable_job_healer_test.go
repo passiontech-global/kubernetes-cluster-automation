@@ -43,7 +43,14 @@ func immutableKust(ns, name, jobName string) *unstructured.Unstructured {
 // shape the healer reaps.
 func completedJob(ns, name string) *batchv1.Job {
 	return &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      name,
+			Labels: map[string]string{
+				fluxKustomizeNameLabel:    "web",
+				fluxKustomizeNamespaceLbl: "apps",
+			},
+		},
 		Status: batchv1.JobStatus{
 			Succeeded: 1,
 			Conditions: []batchv1.JobCondition{{
@@ -178,7 +185,14 @@ func TestImmutableJobHealSkipsActiveParallelJobs(t *testing.T) {
 		{
 			name: "failed job with Active=0 is deleted and cooldown stamped",
 			job: &batchv1.Job{
-				ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web-migrate"},
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "apps",
+					Name:      "web-migrate",
+					Labels: map[string]string{
+						fluxKustomizeNameLabel:    "web",
+						fluxKustomizeNamespaceLbl: "apps",
+					},
+				},
 				Status: batchv1.JobStatus{
 					Failed:     1,
 					Active:     0,
@@ -226,6 +240,9 @@ func TestM23HealImmutableJobsMultiErrorDoesNotOverwriteJobName(t *testing.T) {
 	now := time.Now()
 	msg := `Job/other/first-job dry-run failed: unauthorized; Job.batch "target-ns/second-job" is invalid: spec.template: field is immutable`
 	ks := testutil.Unstructured(fluxKustomizationGVR.GroupVersion().WithKind("Kustomization"), "apps", "web", map[string]any{
+		"spec": map[string]any{
+			"targetNamespace": "target-ns",
+		},
 		"status": map[string]any{
 			"conditions": []any{map[string]any{
 				"type":               "Ready",
@@ -237,6 +254,10 @@ func TestM23HealImmutableJobsMultiErrorDoesNotOverwriteJobName(t *testing.T) {
 	})
 	firstJob := plainFailedJob("other", "first-job")
 	secondJob := plainFailedJob("target-ns", "second-job")
+	secondJob.Labels = map[string]string{
+		fluxKustomizeNameLabel:    "web",
+		fluxKustomizeNamespaceLbl: "apps",
+	}
 	cs := kfake.NewSimpleClientset(firstJob, secondJob)
 	dyn := newDynFake(ks)
 
@@ -280,6 +301,10 @@ func TestImmutableJobHealer409ConflictSkipsWithoutIncError(t *testing.T) {
 	k := immutableKust("apps", "web", "web-migrate")
 	job := plainFailedJob("apps", "web-migrate")
 	job.UID = "uid-job-1"
+	job.Labels = map[string]string{
+		fluxKustomizeNameLabel:    "web",
+		fluxKustomizeNamespaceLbl: "apps",
+	}
 	cs := kfake.NewSimpleClientset(job)
 	cs.PrependReactor("delete", "jobs", func(ktesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewConflict(batchv1.Resource("jobs"), "web-migrate", nil)

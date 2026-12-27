@@ -324,6 +324,16 @@ func (c *gpuFleetStragglerGuardCheck) evaluateDCGMExporterStaleness(
 		dcgmRep.CarryLedgerTo(&c.dcgmStaleEmitted, "dcgm promql error", summaryRep, nil)
 		return
 	}
+	if upErr != nil {
+		dcgmRep.CarryLedgerTo(&c.dcgmStaleEmitted, "dcgm up query error", summaryRep, func(_ string, lv []string) bool {
+			return len(lv) > 1 && lv[1] == gpuDCGMReasonTargetDown
+		})
+	}
+	if staleErr != nil {
+		dcgmRep.CarryLedgerTo(&c.dcgmStaleEmitted, "dcgm stale query error", summaryRep, func(_ string, lv []string) bool {
+			return len(lv) > 1 && lv[1] == gpuDCGMReasonMetricsStale
+		})
+	}
 
 	staleByNode := map[string]map[string]string{} // node -> reason -> detail
 	addStale := func(nodeName, reason, detail string) {

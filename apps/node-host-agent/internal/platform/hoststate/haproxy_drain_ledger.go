@@ -319,6 +319,71 @@ func (l *HAProxyDrainLedger) ArbitrateEnable(
 	return res, err
 }
 
+// ReleaseIfForeignHeld atomically releases owner's drain claim on
+// (backend, server) ONLY if at least one foreign owner still holds a claim
+// while holding WithTargetLock(backend, server) and the ledger lock.
+// This closes the TOCTOU window between Snapshot() and ExitFrom() when two
+// owners recover concurrently.
+func (l *HAProxyDrainLedger) ReleaseIfForeignHeld(backend, server, owner string) (released bool, err error) {
+	if l == nil {
+		return false, nil
+	}
+	backend = strings.TrimSpace(backend)
+	server = strings.TrimSpace(server)
+	owner = strings.TrimSpace(owner)
+	if backend == "" || server == "" || owner == "" {
+		return false, errors.New("hoststate: haproxy drain ledger requires non-empty backend, server, and owner")
+	}
+	err = l.WithTargetLock(backend, server, func() error {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return l.withFileLock(true, func() error {
+			if err := l.reloadLocked(); err != nil {
+				return err
+			}
+			srvs := l.owners[backend]
+			if srvs == nil {
+				return nil
+			}
+			set := srvs[server]
+			if len(set) == 0 {
+				return nil
+			}
+			if _, had := set[owner]; !had {
+				return nil
+			}
+			hasForeign := false
+			for o := range set {
+				if o != owner {
+					hasForeign = true
+					break
+				}
+			}
+			if !hasForeign {
+				return nil
+			}
+			next := cloneOwners(l.owners)
+			delete(next[backend][server], owner)
+			if len(next[backend][server]) == 0 {
+				delete(next[backend], server)
+			}
+			if len(next[backend]) == 0 {
+				delete(next, backend)
+			}
+			raw, perr := l.persistOwnersLocked(next)
+			if perr != nil {
+				l.lastRaw = nil
+				return perr
+			}
+			l.owners = next
+			l.lastRaw = raw
+			released = true
+			return nil
+		})
+	})
+	return released, err
+}
+
 // EnterFrom records owner as holding a MAINT drain on (backend, server).
 func (l *HAProxyDrainLedger) EnterFrom(backend, server, owner string) error {
 	_, err := l.enterFromTracked(backend, server, owner)
@@ -596,7 +661,7 @@ func (l *HAProxyDrainLedger) persistOwnersLocked(next map[string]map[string]map[
 	if l.file == "" {
 		return nil, nil
 	}
-	if err := os.MkdirAll(l.dir, 0o755); err != nil {
+	if err := os.MkdirAll(l.dir, 0o750); err != nil {
 		return nil, err
 	}
 	payload := haproxyDrainDisk{
@@ -622,10 +687,10 @@ func (l *HAProxyDrainLedger) withFileLock(exclusive bool, fn func() error) error
 		return fn()
 	}
 	if exclusive {
-		if err := os.MkdirAll(l.dir, 0o755); err != nil {
+		if err := os.MkdirAll(l.dir, 0o750); err != nil {
 			return err
 		}
-		f, err := os.OpenFile(l.lock, os.O_CREATE|os.O_RDWR, 0o644)
+		f, err := os.OpenFile(l.lock, os.O_CREATE|os.O_RDWR, 0o600)
 		if err != nil {
 			return err
 		}

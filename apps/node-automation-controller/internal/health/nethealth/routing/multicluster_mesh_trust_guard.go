@@ -314,6 +314,7 @@ func (c *multiClusterMeshTrustGuardCheck) scanClusterMeshSecrets(
 		}
 	}
 	if len(matchedMeta) == 0 {
+		c.x509Cache.Prune(func(string) bool { return false })
 		return false
 	}
 
@@ -322,12 +323,14 @@ func (c *multiClusterMeshTrustGuardCheck) scanClusterMeshSecrets(
 	})
 
 	var matched []*corev1.Secret
+	allReadOK := true
 	for i := range matchedMeta {
 		s, gerr := c.GetSecret(ctx, matchedMeta[i].Namespace, matchedMeta[i].Name)
 		if gerr != nil {
 			if apierrors.IsNotFound(gerr) {
 				continue
 			}
+			allReadOK = false
 			if apierrors.IsForbidden(gerr) {
 				log.V(1).Info("WARN: clustermesh secret get skipped (403)", "secret", matchedMeta[i].Namespace+"/"+matchedMeta[i].Name, "error", gerr)
 				meshRep.CarryLedgerTo(&c.meshEmitted, "secret get forbidden (403)", summaryRep, func(_ string, lv []string) bool {
@@ -347,11 +350,15 @@ func (c *multiClusterMeshTrustGuardCheck) scanClusterMeshSecrets(
 		matched = append(matched, s)
 	}
 	if len(matched) == 0 {
+		if allReadOK {
+			c.x509Cache.Prune(func(string) bool { return false })
+		}
 		return true
 	}
 
+	liveCertKeys := map[string]bool{}
 	for _, s := range matched {
-		soonest, ok := c.mcTrustEarliestSecretCertNotAfter(s)
+		soonest, ok := c.mcTrustEarliestSecretCertNotAfter(s, liveCertKeys)
 		if !ok {
 			continue
 		}
@@ -382,10 +389,13 @@ func (c *multiClusterMeshTrustGuardCheck) scanClusterMeshSecrets(
 			})
 		}
 	}
+	if allReadOK {
+		c.x509Cache.Prune(func(k string) bool { return liveCertKeys[k] })
+	}
 	return true
 }
 
-func (c *multiClusterMeshTrustGuardCheck) mcTrustEarliestSecretCertNotAfter(s *corev1.Secret) (time.Time, bool) {
+func (c *multiClusterMeshTrustGuardCheck) mcTrustEarliestSecretCertNotAfter(s *corev1.Secret, liveKeys map[string]bool) (time.Time, bool) {
 	var earliest time.Time
 	has := false
 	for _, key := range []string{"tls.crt", "ca.crt"} {
@@ -393,7 +403,11 @@ func (c *multiClusterMeshTrustGuardCheck) mcTrustEarliestSecretCertNotAfter(s *c
 		if len(pemBytes) == 0 {
 			continue
 		}
-		if t, ok := c.x509Cache.EarliestNotAfter(s.Namespace+"/"+s.Name+"/"+key, s, pemBytes); ok {
+		cacheKey := s.Namespace + "/" + s.Name + "/" + key
+		if liveKeys != nil {
+			liveKeys[cacheKey] = true
+		}
+		if t, ok := c.x509Cache.EarliestNotAfter(cacheKey, s, pemBytes); ok {
 			if !has || t.Before(earliest) {
 				earliest = t
 				has = true
@@ -412,7 +426,11 @@ func (c *multiClusterMeshTrustGuardCheck) mcTrustEarliestSecretCertNotAfter(s *c
 	}
 	slices.Sort(keys)
 	for _, k := range keys {
-		if t, ok := c.x509Cache.EarliestNotAfter(s.Namespace+"/"+s.Name+"/"+k, s, s.Data[k]); ok {
+		cacheKey := s.Namespace + "/" + s.Name + "/" + k
+		if liveKeys != nil {
+			liveKeys[cacheKey] = true
+		}
+		if t, ok := c.x509Cache.EarliestNotAfter(cacheKey, s, s.Data[k]); ok {
 			if !has || t.Before(earliest) {
 				earliest = t
 				has = true

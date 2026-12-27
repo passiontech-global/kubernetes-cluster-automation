@@ -7,7 +7,6 @@
 package wdeps
 
 import (
-	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"net"
 	"os"
@@ -81,23 +80,39 @@ func ParseWGDump(out string) []WGDumpPeer {
 }
 
 // ParseCiliumHealthNodes counts remote cluster members in the
-// agent's /v1/healthz payload ({"cluster":{"nodes":[...]}} — the
-// same source `cilium status` reports "Cluster health: N/M"). Every
-// entry is a remote node running cilium-agent, i.e. one WireGuard
-// peer this node should hold; virtual/liqo nodes run no agent and
-// never appear. ok=false when the section is absent or empty — the
-// caller then falls back to the node-list heuristic.
+// agent's /v1/healthz payload ({"cluster":{"self":...,"nodes":[...]}} —
+// the same source `cilium status` reports "Cluster health: N/M").
+// Cilium's ClusterStatus.Nodes includes the local node (`cluster.self`),
+// so any node entry whose name matches `cluster.self` is excluded to
+// count only REMOTE peers this node should hold WireGuard tunnels to;
+// virtual/liqo nodes run no agent and never appear. ok=false when the
+// section is absent, empty, or contains only self — the caller then
+// falls back to the node-list heuristic.
 func ParseCiliumHealthNodes(body []byte) (int, bool) {
 	var resp struct {
 		Cluster *struct {
-			Nodes []jsontext.Value `json:"nodes"`
+			Self  string `json:"self"`
+			Nodes []struct {
+				Name string `json:"name"`
+			} `json:"nodes"`
 		} `json:"cluster"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil ||
 		resp.Cluster == nil || len(resp.Cluster.Nodes) == 0 {
 		return 0, false
 	}
-	return len(resp.Cluster.Nodes), true
+	self := strings.TrimSpace(resp.Cluster.Self)
+	n := 0
+	for _, node := range resp.Cluster.Nodes {
+		if self != "" && strings.TrimSpace(node.Name) == self {
+			continue
+		}
+		n++
+	}
+	if n == 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 type ciliumServiceWire struct {

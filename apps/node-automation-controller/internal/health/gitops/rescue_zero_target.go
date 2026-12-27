@@ -126,6 +126,7 @@ func rescueZeroScaleTarget(ctx context.Context, d *probefw.Deps,
 		return false
 	}
 
+	ctx = heal.WithModuleIfUnset(ctx, opts.checkName)
 	// Build concrete cooldown key once kind is known when template uses {kind}.
 	cooldownTarget := strings.ReplaceAll(opts.cooldownKey, "{kind}", kind)
 	ck := probefw.SelfHealKey(opts.checkName, cooldownTarget)
@@ -149,7 +150,6 @@ func rescueZeroScaleTarget(ctx context.Context, d *probefw.Deps,
 		return false
 	}
 
-	ctx = heal.WithModuleIfUnset(ctx, opts.checkName)
 	executed, patchErr := heal.PatchObject(ctx, heal.MutationOpts{
 		CS:            d.CS,
 		Obj:           targetObj,
@@ -180,10 +180,15 @@ func rescueZeroScaleTarget(ctx context.Context, d *probefw.Deps,
 				"target", kind+" "+opts.ns+"/"+opts.targetName)
 			return false
 		}
+		if apierrors.IsForbidden(patchErr) {
+			log.V(1).Info("SKIP: "+opts.sourceLabel+" cold-start rescue forbidden (403)",
+				"target", kind+" "+opts.ns+"/"+opts.targetName, "error", patchErr)
+			return false
+		}
 		d.IncError(ctx)
 		log.Error(patchErr, opts.sourceLabel+" cold-start rescue scale patch failed",
 			"target", kind+" "+opts.ns+"/"+opts.targetName, "replicas", opts.rescue)
-		return !apierrors.IsForbidden(patchErr)
+		return true
 	}
 	if !executed {
 		return false

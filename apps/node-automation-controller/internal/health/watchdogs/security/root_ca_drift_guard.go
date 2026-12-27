@@ -448,7 +448,7 @@ func (c *rootCADriftGuardCheck) healDriftedNamespaces(
 				"data": map[string]string{"ca.crt": refRaw},
 			})
 			if merr != nil {
-				heal.ResolvePolicy(ctx, sc.Deps.Policy).RefundGrant(sc.Now)
+				heal.ResolvePolicy(ctx, sc.Deps.Policy).RefundGrantForAction(ctx, "patch-root-ca", sc.Now)
 				sc.Deps.IncError(ctx)
 				sc.Log.Error(merr, "marshal kube-root-ca.crt patch failed", "namespace", cand.ns.Name)
 				continue

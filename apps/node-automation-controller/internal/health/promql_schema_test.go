@@ -191,14 +191,15 @@ func evalStringExpr(expr ast.Expr, consts map[string]string) (string, bool) {
 
 var (
 	allowedEtcdMetrics = map[string]bool{
-		"etcd_mvcc_db_total_size_in_bytes":            true,
-		"etcd_mvcc_db_total_size_in_use_in_bytes":     true,
-		"etcd_server_quota_backend_bytes":             true,
-		"etcd_disk_wal_fsync_duration_seconds_bucket": true,
-		"etcd_server_leader_changes_seen_total":       true,
-		"etcd_server_has_leader":                      true,
-		"etcd_server_is_learner":                      true,
-		"etcd_server_has_alarm":                       true,
+		"etcd_mvcc_db_total_size_in_bytes":             true,
+		"etcd_mvcc_db_total_size_in_use_in_bytes":      true,
+		"etcd_server_quota_backend_bytes":              true,
+		"etcd_disk_wal_fsync_duration_seconds_bucket":  true,
+		"etcd_server_leader_changes_seen_total":        true,
+		"etcd_server_has_leader":                       true,
+		"etcd_server_is_learner":                       true,
+		"etcd_server_has_alarm":                        true,
+		"etcd_debugging_mvcc_db_compaction_keys_total": true,
 	}
 	allowedOtelcolMetrics = map[string]bool{
 		"otelcol_processor_refused_spans_total":            true,

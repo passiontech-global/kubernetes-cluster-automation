@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/sdnotify"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx/pprofx"
 )
@@ -157,6 +159,12 @@ func (a *Agent) Run(ctx context.Context) error {
 	// Run that already reported failure.
 	sctx, stop := context.WithCancel(ctx)
 	defer stop()
+	// Claim the process NOTIFY_SOCKET synchronously BEFORE starting
+	// subsystems (e.g. controllerhygiene's feeder) so no subsystem can emit
+	// colliding WATCHDOG=1 datagrams at startup, and hold the claim until
+	// after waitSubsystems(&wg) joins every goroutine on shutdown.
+	releaseNotify := sdnotify.ClaimProcessSocket(os.Getenv(sdnotify.SocketEnv))
+	defer releaseNotify()
 	var wg sync.WaitGroup
 	// Initialize daemon-lifetime hooks (e.g. ClusterCensus.Start) synchronously
 	// before starting subsystems so tick-0 runs never race initialization.

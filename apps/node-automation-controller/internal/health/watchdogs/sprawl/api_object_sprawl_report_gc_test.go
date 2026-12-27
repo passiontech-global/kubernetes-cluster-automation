@@ -1576,3 +1576,25 @@ func TestSprawlGCSkipsAnalysisRunStillReferencedByRollout(t *testing.T) {
 		t.Fatalf("sweep with only Rollout-referenced AnalysisRuns must pass, got %+v", res2)
 	}
 }
+
+func TestSprawlGCArgoRollout403SkipsRemainingItemsWithoutRetryLoop(t *testing.T) {
+	ar1 := sprawlArgoCR(k8smeta.GVRArgoAnalysisRun, "AnalysisRun", "apps", "ar-1", 4*time.Hour, "Successful")
+	ar2 := sprawlArgoCR(k8smeta.GVRArgoAnalysisRun, "AnalysisRun", "apps", "ar-2", 4*time.Hour, "Successful")
+	ar3 := sprawlArgoCR(k8smeta.GVRArgoAnalysisRun, "AnalysisRun", "apps", "ar-3", 4*time.Hour, "Successful")
+	dyn := sprawlDyn(ar1, ar2, ar3).(*dynamicfake.FakeDynamicClient)
+	var rolloutListCalls atomic.Int32
+	dyn.PrependReactor("list", "rollouts", func(ktesting.Action) (bool, runtime.Object, error) {
+		rolloutListCalls.Add(1)
+		return true, nil, apierrors.NewForbidden(k8smeta.GVRArgoRollout.GroupResource(), "", errors.New("rbac"))
+	})
+	testutil.CleanupMetric(t, apiObjectCountGauge, "analysisruns", "apps")
+
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	res := probetest.Drive(t, t.Context(), p, NewAPIObjectSprawlReportGCCheck(p))
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("expected clean Pass when Rollouts list returns 403, got %+v", res)
+	}
+	if got := rolloutListCalls.Load(); got != 1 {
+		t.Fatalf("expected Rollouts list called once before setting argoRolloutsForbidden, got %d", got)
+	}
+}

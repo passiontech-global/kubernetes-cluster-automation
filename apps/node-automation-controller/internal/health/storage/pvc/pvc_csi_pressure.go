@@ -131,12 +131,14 @@ func (c *pvcLifecycleGuardCheck) scanCSINodeVolumePressure(
 				}
 			}
 		case hasMeasuredDriver && allBelow80:
-			if node := nodeByName[cn.Name]; node != nil && kube.HasTaint(node.Spec.Taints, csiVolumePressureTaint) {
-				if c.maybeUntaintCSIPressureNode(ctx, log, now, node) {
-					nodesDirty = true
+			if c.csiTaintEnabled {
+				if node := nodeByName[cn.Name]; node != nil && kube.HasTaint(node.Spec.Taints, csiVolumePressureTaint) {
+					if c.maybeUntaintCSIPressureNode(ctx, log, now, node) {
+						nodesDirty = true
+					}
+				} else {
+					c.RecordTargetHealthy(ctx, CheckNamePVCLifecycleGuard, cn.Name)
 				}
-			} else {
-				c.RecordTargetHealthy(ctx, CheckNamePVCLifecycleGuard, cn.Name)
 			}
 		}
 	}
@@ -190,8 +192,9 @@ func (c *pvcLifecycleGuardCheck) maybeTaintCSIPressureNode(
 	now time.Time,
 	nodeName string,
 ) bool {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNamePVCLifecycleGuard)
 	ck := probefw.SelfHealKey(CheckNamePVCLifecycleGuard, "csinode/"+nodeName)
-	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.csiHeals, Key: ck, Cooldown: csiTaintCooldown, Now: now})
+	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Action: "taint-csinode-volume-pressure", Heals: &c.csiHeals, Key: ck, Cooldown: csiTaintCooldown, Now: now})
 	switch {
 	case unverifiable:
 		c.IncError(ctx)
@@ -201,7 +204,7 @@ func (c *pvcLifecycleGuardCheck) maybeTaintCSIPressureNode(
 	}
 	nodes, nerr := c.AllNodes(ctx)
 	if nerr != nil {
-		c.RefundGrant(ctx, now)
+		c.RefundGrantForAction(ctx, "taint-csinode-volume-pressure", now)
 		if !apierrors.IsForbidden(nerr) {
 			c.IncError(ctx)
 		}
@@ -215,16 +218,15 @@ func (c *pvcLifecycleGuardCheck) maybeTaintCSIPressureNode(
 		}
 	}
 	if nodeObj == nil {
-		c.RefundGrant(ctx, now)
+		c.RefundGrantForAction(ctx, "taint-csinode-volume-pressure", now)
 		return false
 	}
 	if allowed, reason := c.TryAcquireTarget(ctx, CheckNamePVCLifecycleGuard, nodeName, now); !allowed {
-		c.RefundGrant(ctx, now)
+		c.RefundGrantForAction(ctx, "taint-csinode-volume-pressure", now)
 		log.Info("DEFER: CSINode volume-pressure target circuit open — taint skipped",
 			"node", nodeName, "reason", reason)
 		return false
 	}
-	ctx = heal.WithModuleIfUnset(ctx, CheckNamePVCLifecycleGuard)
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
 		CS:            c.CS,
 		Obj:           nodeObj,

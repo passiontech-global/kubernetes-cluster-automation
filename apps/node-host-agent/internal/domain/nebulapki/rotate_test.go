@@ -117,6 +117,12 @@ func TestBuildDesiredSpecsAndValidation(t *testing.T) {
 }
 
 func TestEnsureNebulaCertDownloadAndSHA256(t *testing.T) {
+	// Place a fake nebula-cert on PATH to prove pinned URL+SHA256 always
+	// takes precedence over an unverified $PATH binary.
+	fakePathDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(fakePathDir, "nebula-cert"), []byte("#!/bin/sh\necho from-path\n"), 0o755)
+	t.Setenv("PATH", fakePathDir)
+
 	var tgzBuf bytes.Buffer
 	gw := gzip.NewWriter(&tgzBuf)
 	tw := tar.NewWriter(gw)

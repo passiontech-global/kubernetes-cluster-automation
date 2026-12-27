@@ -781,3 +781,45 @@ func TestZoneGrayUntaintBypassesPartitionGuard(t *testing.T) {
 		t.Fatal("expected zoneGrayUntaintZone to remove taint despite PartitionGuard freeze")
 	}
 }
+
+func TestZoneGrayShedZoneChargesDisruptionBudgetPerWorker(t *testing.T) {
+	now := time.Date(2026, 12, 27, 15, 0, 0, 0, time.UTC)
+	pol := heal.NewPolicy()
+	pol.ConfigureBudget(10, 10*time.Minute)
+	pol.ConfigureGlobalDisruptionBudget(heal.GlobalDisruptionBudgetConfig{
+		Enabled:        true,
+		Enforce:        true,
+		MaxMutations:   10,
+		MinCordonFloor: 2,
+		CordonPct:      5,
+		Window:         15 * time.Minute,
+		CoolOff:        15 * time.Minute,
+	})
+
+	w1 := zoneGrayTestWorker("w1", "az-a", true)
+	w2 := zoneGrayTestWorker("w2", "az-a", true)
+	w3 := zoneGrayTestWorker("w3", "az-a", true)
+	cs := fake.NewSimpleClientset(w1, w2, w3)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Policy = pol
+	probetest.FreezeNow(p, now)
+
+	chk := &zoneGrayFailureGuardCheck{}
+	ok := chk.zoneGrayShedZone(t.Context(), p, logr.Discard(), now, &zoneGrayZoneBucket{
+		zone:            "az-a",
+		workers:         []*corev1.Node{w1, w2, w3},
+		degradedWorkers: []*corev1.Node{w1, w2, w3},
+	})
+	if !ok {
+		t.Fatal("expected zoneGrayShedZone to taint up to cordon budget floor (2)")
+	}
+	tainted := 0
+	for _, name := range []string{"w1", "w2", "w3"} {
+		if kube.HasTaint(testutil.GetNode(t, cs, name).Spec.Taints, zoneGrayTaintKey) {
+			tainted++
+		}
+	}
+	if tainted != 2 {
+		t.Fatalf("tainted %d of 3 workers with cordon cap=2, want 2 (1 cordon hit per worker)", tainted)
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
@@ -119,6 +120,13 @@ func (p *fluxHRRetriesCheck) run(ctx context.Context, sc *probefw.SweepContext) 
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
 			return probefw.Result{Pass: true} // CRD not installed
+		}
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("helmrelease list skipped (403)", "error", err)
+			rbacRep.CarryLedger(&p.hrRBACEmitted, "helmrelease list forbidden (403)")
+			return probefw.WhyFold(
+				probefw.Section("helmreleases impersonation rbac-403: %s", rbacRep.Sorted()),
+			)
 		}
 		rbacRep.CarryLedger(&p.hrRBACEmitted, "helmrelease list error")
 		return probefw.Result{Infra: fmt.Errorf("list helmreleases: %w", err)}
@@ -271,6 +279,7 @@ func (p *fluxHRRetriesCheck) maybePatchHRRetry(ctx context.Context, log logr.Log
 			"hr", key, "sa", sa)
 		return
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameFluxHRRetries)
 	ck := probefw.SelfHealKey(CheckNameFluxHRRetries, key)
 	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Obj: hr, AnnoKey: kube.AnnoFluxRequestedAt, Heals: &p.hrRetryHealed, Key: ck, Cooldown: fluxHRHealCooldown, Now: now})
 	if unverifiable {
@@ -280,7 +289,6 @@ func (p *fluxHRRetriesCheck) maybePatchHRRetry(ctx context.Context, log logr.Log
 	if !proceed {
 		return
 	}
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameFluxHRRetries)
 	if err := heal.StampPersistedMulti(ctx, hr,
 		p.PersistedDynMergePatchFunc(CheckNameFluxHRRetries, gvr, hr, "helmrelease-retry-stamp", now),
 		// requestedAt asks for a reconcile, forceAt skips the
@@ -294,6 +302,10 @@ func (p *fluxHRRetriesCheck) maybePatchHRRetry(ctx context.Context, log logr.Log
 			kube.AnnoFluxResetAt},
 		&p.hrRetryHealed, ck, now); err != nil {
 		if errors.Is(err, probefw.ErrHealSuppressed) {
+			return
+		}
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("helmrelease retry patch skipped (403)", "hr", key, "error", err)
 			return
 		}
 		p.IncError(ctx)

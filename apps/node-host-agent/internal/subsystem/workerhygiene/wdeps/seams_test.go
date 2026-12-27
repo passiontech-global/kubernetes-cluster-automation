@@ -43,10 +43,6 @@ func TestCtrMethodsBuildArgv(t *testing.T) {
 	}{
 		{"RmImage", func() error { return e.D.Cfg.Seams.Ctr.RmImage(ctx, "img:tag") },
 			[]string{"k0s", "ctr", "--namespace", "k8s.io", "images", "rm", "--sync", "--", "img:tag"}},
-		{"RmIngest", func() error { return e.D.Cfg.Seams.Ctr.RmIngest(ctx, "sha256:abc") },
-			[]string{"k0s", "ctr", "-n", "k8s.io", "content", "ingest", "rm", "--", "sha256:abc"}},
-		{"PruneContent", func() error { return e.D.Cfg.Seams.Ctr.PruneContent(ctx) },
-			[]string{"k0s", "ctr", "-n", "k8s.io", "content", "prune"}},
 		{"RmLease", func() error { return e.D.Cfg.Seams.Ctr.RmLease(ctx, "lease-1") },
 			[]string{"k0s", "ctr", "-n", "k8s.io", "leases", "rm", "--", "lease-1"}},
 	}
@@ -57,6 +53,19 @@ func TestCtrMethodsBuildArgv(t *testing.T) {
 		if strings.Join(argv, " ") != strings.Join(tc.want, " ") {
 			t.Fatalf("%s argv=%v want %v", tc.name, argv, tc.want)
 		}
+	}
+	// gRPC-only RmIngest and PruneContent never shell out to nonexistent CLI subcommands.
+	argv = nil
+	e.D.Cfg.Seams.Ctr.RmIngestFn = nil
+	e.D.Cfg.Seams.Ctr.PruneContentFn = nil
+	if err := e.D.Cfg.Seams.Ctr.RmIngest(ctx, "sha256:abc"); !errors.Is(err, wdeps.ErrCtrUnavailable) {
+		t.Fatalf("RmIngest without gRPC = %v, want ErrCtrUnavailable", err)
+	}
+	if err := e.D.Cfg.Seams.Ctr.PruneContent(ctx); !errors.Is(err, wdeps.ErrCtrUnavailable) {
+		t.Fatalf("PruneContent without gRPC = %v, want ErrCtrUnavailable", err)
+	}
+	if len(argv) != 0 {
+		t.Fatalf("gRPC-only methods must not call CLI Exec, got %v", argv)
 	}
 
 	// Error propagation — the exec failure IS the method's failure.

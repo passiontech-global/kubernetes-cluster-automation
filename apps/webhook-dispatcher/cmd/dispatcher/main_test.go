@@ -27,6 +27,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/webhook-dispatcher/internal/concourse"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/webhook-dispatcher/internal/handler"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/concourseauth"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
 func TestParseLocalUsersIntegration(t *testing.T) {
@@ -38,13 +39,13 @@ func TestParseLocalUsersIntegration(t *testing.T) {
 
 func TestParseTrustedProxyCIDRs(t *testing.T) {
 	t.Run("empty", func(t *testing.T) {
-		got, err := parseTrustedProxyCIDRs("  ,  ")
+		got, err := httpx.ParseTrustedProxyCIDRs("  ,  ")
 		if err != nil || len(got) != 0 {
-			t.Fatalf("parseTrustedProxyCIDRs(empty) = (%v, %v)", got, err)
+			t.Fatalf("ParseTrustedProxyCIDRs(empty) = (%v, %v)", got, err)
 		}
 	})
 	t.Run("valid_v4_and_v6", func(t *testing.T) {
-		got, err := parseTrustedProxyCIDRs("10.0.0.0/8, fd00::/8")
+		got, err := httpx.ParseTrustedProxyCIDRs("10.0.0.0/8, fd00::/8")
 		if err != nil {
 			t.Fatalf("unexpected err: %v", err)
 		}
@@ -54,7 +55,7 @@ func TestParseTrustedProxyCIDRs(t *testing.T) {
 		}
 	})
 	t.Run("invalid_cidr_errors", func(t *testing.T) {
-		if _, err := parseTrustedProxyCIDRs("10.0.0.0/8,not-a-cidr"); err == nil {
+		if _, err := httpx.ParseTrustedProxyCIDRs("10.0.0.0/8,not-a-cidr"); err == nil {
 			t.Fatal("expected error for invalid CIDR")
 		}
 	})

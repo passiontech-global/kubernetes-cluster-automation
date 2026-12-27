@@ -7,6 +7,7 @@
 package runtime
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
@@ -17,6 +18,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
@@ -321,6 +323,9 @@ func walkActiveOverlayUpperDirs(
 // the pod uid via its config.json io.kubernetes.pod.uid annotation —
 // either task root may hold it. "" when no dir resolves.
 func taskDirPodUID(d *wdeps.Deps, id string) string {
+	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, "/\\\x00") {
+		return ""
+	}
 	for _, root := range []string{d.Cfg.CtrTaskRoot, d.Cfg.SandboxCtlRoot} {
 		cfgData, err := os.ReadFile(filepath.Join(root, id, "config.json"))
 		if err != nil {
@@ -453,8 +458,8 @@ func (c *DiskBloatCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 
-	victim, victimBytes, victimDelta, preEvict := c.pickEvictVictim(used, podTotals, prevPodBytes, podByUID)
-	if victim == nil {
+	candidates := c.rankEvictVictims(used, podTotals, prevPodBytes, podByUID)
+	if len(candidates) == 0 {
 		c.d.CycleResult(wdeps.CheckDiskBloat, "ok")
 		return
 	}
@@ -463,52 +468,57 @@ func (c *DiskBloatCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckDiskBloat, "abort")
 		return
 	}
-	// L1↔L3 hold: check maintenance BEFORE spending the cooldown
-	// budget so a drain does not burn last-disk-bloat-evict.
+	// L1↔L3 hold: check maintenance BEFORE attempting eviction so a
+	// drain does not burn last-disk-bloat-evict.
 	if c.d.CycleHoldLocalAction(ctx, e) {
 		c.d.State.AppendLog("cleanup: disk-bloat evict held — " +
 			"cluster maintenance in progress")
 		c.d.CycleResult(wdeps.CheckDiskBloat, "ok")
 		return
 	}
-	if !c.d.State.RateTrySpend("last-disk-bloat-evict", diskBloatEvictInterval) {
+	if !c.d.State.RateOK("last-disk-bloat-evict", diskBloatEvictInterval) {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: disk-bloat victim %s/%s bytes=%d - in evict cooldown (<15m), skip",
-			victim.Namespace, victim.Name, victimBytes))
+			candidates[0].pod.Namespace, candidates[0].pod.Name, candidates[0].bytes))
 		c.d.CycleResult(wdeps.CheckDiskBloat, "ok")
 		return
 	}
-	// Budget spent atomically BEFORE the eviction (rate_spend parity
-	// — a failed evict still consumed it). policy/v1 Eviction — NOT
-	// a raw pod delete: the apiserver enforces the victim's
-	// PodDisruptionBudget atomically, so a PDB-protected pod is
-	// refused instead of silently disrupted (psi-memory-thrash
-	// evict parity). The UID precondition closes the listing→evict
-	// race: a same-name pod is a different object and the apiserver
-	// refuses (kubeutil.EvictPodV1).
-	ev := kubeutil.EvictPodV1(victim)
-	if err := c.d.Cfg.Client.PolicyV1().Evictions(victim.Namespace).
-		Evict(ctx, ev); err != nil {
+	// Walk ranked candidates: skip HTTP 429 (PDB-blocked) victims so a
+	// PDB-protected top offender never starves eviction of #2, and spend
+	// the 15m cooldown ONLY on eviction success.
+	for _, cand := range candidates {
+		ev := kubeutil.EvictPodV1(cand.pod)
+		err := c.d.Cfg.Client.PolicyV1().Evictions(cand.pod.Namespace).Evict(ctx, ev)
+		if err == nil {
+			c.d.State.RateSpend("last-disk-bloat-evict")
+			if cand.preEvict {
+				c.d.State.AppendLog(fmt.Sprintf(
+					"ACTION: disk-bloat evicted pod %s/%s - runaway +%d bytes (total %d bytes), /var/lib/k0s at %.1f%% (pre-DiskPressure)",
+					cand.pod.Namespace, cand.pod.Name, cand.delta, cand.bytes, used*100))
+			} else {
+				c.d.State.AppendLog(fmt.Sprintf(
+					"ACTION: disk-bloat evicted pod %s/%s - emptyDir holds %d bytes, /var/lib/k0s at %.1f%%",
+					cand.pod.Namespace, cand.pod.Name, cand.bytes, used*100))
+			}
+			c.d.Actions.WithLabelValues(wdeps.CheckDiskBloat, "pod_evict").Inc()
+			if c.d.WLayerPodBytes != nil {
+				delete(c.d.WLayerPodBytes, string(cand.pod.UID))
+			}
+			if c.d.WLayerOffenderBytes != nil {
+				delete(c.d.WLayerOffenderBytes, string(cand.pod.UID))
+			}
+			break
+		}
+		if apierrors.IsTooManyRequests(err) {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: disk-bloat evict %s/%s blocked by PDB (429): %v — trying next candidate",
+				cand.pod.Namespace, cand.pod.Name, err))
+			continue
+		}
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: disk-bloat evict %s/%s failed: %v",
-			victim.Namespace, victim.Name, err))
-	} else {
-		if preEvict {
-			c.d.State.AppendLog(fmt.Sprintf(
-				"ACTION: disk-bloat evicted pod %s/%s - runaway +%d bytes (total %d bytes), /var/lib/k0s at %.1f%% (pre-DiskPressure)",
-				victim.Namespace, victim.Name, victimDelta, victimBytes, used*100))
-		} else {
-			c.d.State.AppendLog(fmt.Sprintf(
-				"ACTION: disk-bloat evicted pod %s/%s - emptyDir holds %d bytes, /var/lib/k0s at %.1f%%",
-				victim.Namespace, victim.Name, victimBytes, used*100))
-		}
-		c.d.Actions.WithLabelValues(wdeps.CheckDiskBloat, "pod_evict").Inc()
-		if c.d.WLayerPodBytes != nil {
-			delete(c.d.WLayerPodBytes, string(victim.UID))
-		}
-		if c.d.WLayerOffenderBytes != nil {
-			delete(c.d.WLayerOffenderBytes, string(victim.UID))
-		}
+			cand.pod.Namespace, cand.pod.Name, err))
+		break
 	}
 	c.d.CycleResult(wdeps.CheckDiskBloat, "ok")
 }
@@ -542,36 +552,44 @@ func podAllContainersEphemeralLimited(pod *corev1.Pod) bool {
 	return true
 }
 
-// pickEvictVictim selects at most one eviction target:
-//   - Critical band (used > BloatCriticalWatermark): largest unprotected
-//     pod exceeding BloatPodThresholdBytes.
-//   - Warn band (used > BloatWatermark): Wave 6 pre-DiskPressure runaway
-//     pre-eviction — a single unprotected pod WITHOUT full ephemeral-storage
-//     limits that grew >=256 MiB since the previous scan, holds >=40% of
-//     total bloated pod bytes, and exceeds BloatPodThresholdBytes.
-func (c *DiskBloatCheck) pickEvictVictim(
+type diskBloatCandidate struct {
+	pod      *corev1.Pod
+	bytes    int64
+	delta    int64
+	score    int64
+	preEvict bool
+}
+
+// rankEvictVictims returns all eligible eviction targets ordered from highest
+// priority to lowest so HTTP 429 PDB rejections on #1 can fall through to #2.
+func (c *DiskBloatCheck) rankEvictVictims(
 	used float64,
 	podTotals, prevPodBytes map[string]int64,
 	podByUID map[string]*corev1.Pod,
-) (victim *corev1.Pod, victimBytes, victimDelta int64, preEvict bool) {
+) []diskBloatCandidate {
 	eligible := func(p *corev1.Pod, total int64) bool {
 		return total > c.d.Cfg.Disk.BloatPodThresholdBytes &&
 			wdeps.CanEvictPod(p, wdeps.EvictPolicy{})
 	}
+	var out []diskBloatCandidate
 	if used > c.d.Cfg.Disk.BloatCriticalWatermark {
 		for uid, total := range podTotals {
 			p := podByUID[uid]
 			if !eligible(p, total) {
 				continue
 			}
-			if victim == nil || total > victimBytes || (total == victimBytes && uid < string(victim.UID)) {
-				victim, victimBytes = p, total
-			}
+			out = append(out, diskBloatCandidate{pod: p, bytes: total})
 		}
-		return victim, victimBytes, 0, false
+		slices.SortFunc(out, func(a, b diskBloatCandidate) int {
+			if c := cmp.Compare(b.bytes, a.bytes); c != 0 {
+				return c
+			}
+			return cmp.Compare(string(a.pod.UID), string(b.pod.UID))
+		})
+		return out
 	}
 	if prevPodBytes == nil {
-		return nil, 0, 0, false
+		return nil
 	}
 	var totalPodBytes int64
 	for _, total := range podTotals {
@@ -580,9 +598,8 @@ func (c *DiskBloatCheck) pickEvictVictim(
 		}
 	}
 	if totalPodBytes <= 0 {
-		return nil, 0, 0, false
+		return nil
 	}
-	var bestScore int64 = -1
 	for uid, total := range podTotals {
 		p := podByUID[uid]
 		if !eligible(p, total) || podAllContainersEphemeralLimited(p) {
@@ -598,10 +615,25 @@ func (c *DiskBloatCheck) pickEvictVictim(
 			continue
 		}
 		score := max(delta, 0) + wlayerOffender + wlayerPod
-		if victim == nil || score > bestScore ||
-			(score == bestScore && (delta > victimDelta || (delta == victimDelta && (total > victimBytes || (total == victimBytes && uid < string(victim.UID)))))) {
-			victim, victimBytes, victimDelta, bestScore = p, total, delta, score
-		}
+		out = append(out, diskBloatCandidate{
+			pod:      p,
+			bytes:    total,
+			delta:    delta,
+			score:    score,
+			preEvict: true,
+		})
 	}
-	return victim, victimBytes, victimDelta, victim != nil
+	slices.SortFunc(out, func(a, b diskBloatCandidate) int {
+		if c := cmp.Compare(b.score, a.score); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(b.delta, a.delta); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(b.bytes, a.bytes); c != 0 {
+			return c
+		}
+		return cmp.Compare(string(a.pod.UID), string(b.pod.UID))
+	})
+	return out
 }

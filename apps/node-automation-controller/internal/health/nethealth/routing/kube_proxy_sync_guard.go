@@ -146,6 +146,8 @@ type kubeProxySyncGuardCheck struct {
 	syncStreaks        state.StreakLedger
 	syncEmitted        state.GaugeLedger[string]
 	nftEmitted         state.GaugeLedger[string]
+	lbExtIPEmitted     state.GaugeLedger[string]
+	syncWarnEmitted    state.GaugeLedger[string]
 	eventCooldown      state.CooldownSet
 	nftLogScanCooldown state.CooldownSet
 	nftSegfaultPods    state.SeenSet
@@ -172,14 +174,18 @@ func (c *kubeProxySyncGuardCheck) run(ctx context.Context, sc *probefw.SweepCont
 	now := c.Now()
 	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, kubeProxyEventCooldown, kubeProxyMaxEvents, cmp.Or(c.Name, CheckNameKubeProxySyncGuard), now)
 
-	var syncRep, nftRep probefw.SweepReport
+	var syncRep, nftRep, lbExtRep, syncWarnRep probefw.SweepReport
 
 	pods, err := c.AllPods(ctx)
 	if err != nil {
 		syncRep.CarryLedgerTo(&c.syncEmitted, "pod list error", &sc.Report, nil)
 		nftRep.CarryLedgerTo(&c.nftEmitted, "pod list error", &sc.Report, nil)
+		lbExtRep.CarryLedgerTo(&c.lbExtIPEmitted, "pod list error", &sc.Report, nil)
+		syncWarnRep.CarryLedgerTo(&c.syncWarnEmitted, "pod list error", &sc.Report, nil)
 		syncRep.Close(&c.syncEmitted, kubeProxySyncDegradedGauge.DeleteLabelValues)
 		nftRep.Close(&c.nftEmitted, kubeProxyNFTCommentRiskGauge.DeleteLabelValues)
+		lbExtRep.Close(&c.lbExtIPEmitted, kubeProxyLBExternalIPLocalRiskGauge.DeleteLabelValues)
+		syncWarnRep.Close(&c.syncWarnEmitted, kubeProxySyncDurationWarnGauge.DeleteLabelValues)
 		sc.Report.InfraErr(fmt.Errorf("list pods: %w", err))
 		return sc.Finish()
 	}
@@ -217,6 +223,8 @@ func (c *kubeProxySyncGuardCheck) run(ctx context.Context, sc *probefw.SweepCont
 		c.nftSegfaultPods.Clear()
 		syncRep.Close(&c.syncEmitted, kubeProxySyncDegradedGauge.DeleteLabelValues)
 		nftRep.Close(&c.nftEmitted, kubeProxyNFTCommentRiskGauge.DeleteLabelValues)
+		lbExtRep.Close(&c.lbExtIPEmitted, kubeProxyLBExternalIPLocalRiskGauge.DeleteLabelValues)
+		syncWarnRep.Close(&c.syncWarnEmitted, kubeProxySyncDurationWarnGauge.DeleteLabelValues)
 		return sc.Finish()
 	}
 
@@ -226,9 +234,14 @@ func (c *kubeProxySyncGuardCheck) run(ctx context.Context, sc *probefw.SweepCont
 	anyNFTQueryFailed := false
 	emittedSyncTuples := map[string]bool{}
 
-	queries := make([]probefw.PromSweepQuery, len(kubeProxyQueries))
+	queries := make([]probefw.PromSweepQuery, len(kubeProxyQueries)+1)
 	for i, q := range kubeProxyQueries {
 		queries[i] = probefw.PromSweepQuery{Name: q.reason, Query: q.query, Optional: true}
+	}
+	queries[len(kubeProxyQueries)] = probefw.PromSweepQuery{
+		Name:     kubeProxyReasonSyncDurationWarn,
+		Query:    kubeProxySyncDurationWarnQuery,
+		Optional: true,
 	}
 	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{Queries: queries})
 	switch {
@@ -238,11 +251,20 @@ func (c *kubeProxySyncGuardCheck) run(ctx context.Context, sc *probefw.SweepCont
 		sc.Report.InfraErr(sw.Err)
 		log.V(1).Info("kube-proxy-sync-guard promql circuit open, skipping sync queries", "error", sw.Err)
 		syncRep.CarryLedgerTo(&c.syncEmitted, "prometheus circuit open", &sc.Report, nil)
+		syncWarnRep.CarryLedgerTo(&c.syncWarnEmitted, "prometheus circuit open", &sc.Report, nil)
 	case sw.Unconfigured:
 		anyBounceQueryFailed = true
 		anyNFTQueryFailed = true
 		log.V(1).Info("kube-proxy-sync-guard promql unconfigured, skipping sync queries")
 		syncRep.CarryLedgerTo(&c.syncEmitted, "prometheus unconfigured", &sc.Report, nil)
+		syncWarnRep.CarryLedgerTo(&c.syncWarnEmitted, "prometheus unconfigured", &sc.Report, nil)
+	case sw.Err != nil:
+		anyBounceQueryFailed = true
+		anyNFTQueryFailed = true
+		sc.Report.InfraErr(sw.Err)
+		log.V(1).Info("kube-proxy-sync-guard promql sweep failed, skipping sync queries", "error", sw.Err)
+		syncRep.CarryLedgerTo(&c.syncEmitted, "prometheus error", &sc.Report, nil)
+		syncWarnRep.CarryLedgerTo(&c.syncWarnEmitted, "prometheus error", &sc.Report, nil)
 	default:
 		for i, q := range kubeProxyQueries {
 			qres := sw.At(i)
@@ -292,6 +314,38 @@ func (c *kubeProxySyncGuardCheck) run(ctx context.Context, sc *probefw.SweepCont
 				}
 			}
 		}
+
+		// Wave 3 P2 #11: observe-only early warning when kube-proxy sync duration p99 > 10s.
+		warnRes := sw.At(len(kubeProxyQueries))
+		if warnRes.Err != nil {
+			syncWarnRep.CarryLedgerTo(&c.syncWarnEmitted, "promql error", &sc.Report, nil)
+		} else {
+			emittedWarn := map[string]bool{}
+			for _, s := range warnRes.Samples {
+				if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value <= kubeProxyDurationWarnThresholdSec {
+					continue
+				}
+				nodeName := kubeProxyResolveNode(s, podByNSName, podByIP)
+				if emittedWarn[nodeName] {
+					continue
+				}
+				emittedWarn[nodeName] = true
+				syncWarnRep.Flag(kubeProxySyncDurationWarnGauge, nodeName, []string{nodeName})
+				sc.Report.Find(fmt.Sprintf("node %s (%s=%.1fs>10s)", nodeName, kubeProxyReasonSyncDurationWarn, s.Value))
+				if !em.Capped() {
+					em.Emit(ctx, "kubeproxy.syncwarn."+nodeName, k8sevents.WarningEvent{
+						Namespace: metav1.NamespaceDefault,
+						Regarding: corev1.ObjectReference{
+							APIVersion: "v1",
+							Kind:       "Node",
+							Name:       nodeName,
+						},
+						Reason: kubeProxyEventSyncDurationWarn,
+						Note:   fmt.Sprintf("kube-proxy sync duration p99=%.1fs (>10s) on node %s (observe-only warning)", s.Value, nodeName),
+					})
+				}
+			}
+		}
 	}
 
 	// Detect kube-proxy nft segfaults (k8s#136786) and suppress useless pod
@@ -323,8 +377,9 @@ func (c *kubeProxySyncGuardCheck) run(ctx context.Context, sc *probefw.SweepCont
 		c.syncStreaks.Prune(func(k string) bool { return trackedNodes[k] })
 	}
 
-	// Audit Services for >128-char nftables rule comments (kubernetes#139515).
-	c.auditNFTComments(ctx, em, &nftRep, &sc.Report)
+	// Audit Services for >128-char nftables rule comments (kubernetes#139515)
+	// and LoadBalancer + externalIPs + Local posture (kubernetes#131765).
+	c.auditNFTComments(ctx, em, &nftRep, &lbExtRep, &sc.Report)
 
 	// Default-ON safe heal: bounce at most 1 wedged kube-proxy DaemonSet pod
 	// on a Ready node after >=2 consecutive sweeps of stale/failed sync.
@@ -334,6 +389,8 @@ func (c *kubeProxySyncGuardCheck) run(ctx context.Context, sc *probefw.SweepCont
 
 	syncRep.Close(&c.syncEmitted, kubeProxySyncDegradedGauge.DeleteLabelValues)
 	nftRep.Close(&c.nftEmitted, kubeProxyNFTCommentRiskGauge.DeleteLabelValues)
+	lbExtRep.Close(&c.lbExtIPEmitted, kubeProxyLBExternalIPLocalRiskGauge.DeleteLabelValues)
+	syncWarnRep.Close(&c.syncWarnEmitted, kubeProxySyncDurationWarnGauge.DeleteLabelValues)
 	return sc.Finish()
 }
 

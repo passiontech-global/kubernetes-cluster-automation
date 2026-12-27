@@ -119,6 +119,9 @@ func (c *netpolLockoutCheck) run(ctx context.Context, sc *probefw.SweepContext) 
 
 	pods, err := c.AllPods(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			return sc.CarryFinish("pod list forbidden (403)")
+		}
 		return sc.CarryInfraFinish("policy list error", fmt.Errorf("list pods: %w", err))
 	}
 
@@ -151,8 +154,12 @@ func (c *netpolLockoutCheck) run(ctx context.Context, sc *probefw.SweepContext) 
 		return sc.CarryInfraFinish("policy list error", ccnpErr)
 	}
 
-	if npBlocked || cnpBlocked || ccnpBlocked {
-		return sc.CarryFinish("policy list skipped (403)")
+	if npBlocked {
+		return sc.CarryFinish("NetworkPolicy list skipped (403)")
+	}
+	if cnpBlocked || ccnpBlocked {
+		log.V(1).Info("Cilium policy CRD list skipped (403) — continuing Kubernetes NetworkPolicy audit",
+			"cnpBlocked", cnpBlocked, "ccnpBlocked", ccnpBlocked)
 	}
 
 	var kubeSystemLabels map[string]string
@@ -284,6 +291,7 @@ func (c *netpolLockoutCheck) run(ctx context.Context, sc *probefw.SweepContext) 
 	}
 	sort.Strings(nsNames)
 
+	emittedNow := map[string]bool{}
 	for _, ns := range nsNames {
 		dropCount := dropsByNS[ns]
 		var recentPolicies []string
@@ -319,6 +327,7 @@ func (c *netpolLockoutCheck) run(ctx context.Context, sc *probefw.SweepContext) 
 					policySet[pn] = true
 				}
 				tupleKey := ns + "/" + v.pod.Name + "/" + reason
+				emittedNow[tupleKey] = true
 				detail := fmt.Sprintf("%s/%s (%s; policies=%s%s)",
 					ns, v.pod.Name, reason, strings.Join(v.selectingPolicies, ","), corrNote)
 				sc.Emit(tupleKey, []string{ns, v.pod.Name, reason}, detail)
@@ -332,6 +341,12 @@ func (c *netpolLockoutCheck) run(ctx context.Context, sc *probefw.SweepContext) 
 
 			c.netpolLockoutEmitWarning(ctx, log, now, ns, reason, verdicts[0].pod, podNames, policies, corrNote)
 		}
+	}
+
+	if cnpBlocked || ccnpBlocked {
+		sc.CarryLedgerWhere("cilium policy list skipped (403)", func(k string, _ []string) bool {
+			return !emittedNow[k]
+		})
 	}
 
 	return sc.Finish()

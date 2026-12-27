@@ -1340,7 +1340,7 @@ func findKineDryRunHelpers(files []parsedFile) map[string]bool {
 				if sel.Sel.Name == "CheckDryRun" || sel.Sel.Name == "CheckDryRunAt" {
 					hasCheckDry = true
 				}
-				if sel.Sel.Name == "HealAllowed" {
+				if sel.Sel.Name == "HealAllowed" || sel.Sel.Name == "HealAllowedTracked" {
 					hasHealAllowed = true
 				}
 				return true
@@ -1396,7 +1396,8 @@ func hasPreWriteSQLGuard(body *ast.BlockStmt, firstWritePos token.Pos, healIdent
 		if healIdent != "" && condCalls("DryRunReason", healIdent) {
 			hasDry = true
 		}
-		if condCalls("HealAllowed", "") || (healIdent != "" && condCalls("Allowed", healIdent)) {
+		if condCalls("HealAllowed", "") || condCalls("HealAllowedTracked", "") ||
+			(healIdent != "" && (condCalls("Allowed", healIdent) || condCalls("AllowedTracked", healIdent))) {
 			hasHeal = true
 		}
 		if hasDry && hasHeal {

@@ -28,13 +28,14 @@ import (
 // (partitioned) set, the live-confirmed action set, and the
 // evictable-node denominator the mesh-wide guard reads.
 type partitionSweep struct {
-	e       *partitionEvictor
-	log     logr.Logger
-	now     time.Time
-	nodes   []corev1.Node
-	flagged map[string]bool
-	total   int
-	action  map[string]bool
+	e          *partitionEvictor
+	log        logr.Logger
+	now        time.Time
+	nodes      []corev1.Node
+	flagged    map[string]bool
+	total      int
+	action     map[string]bool
+	liveAction map[string]*corev1.Node
 	// taintedNode/breakerCharged carry the taint pass's outcome into
 	// the eviction pass: a node is evictable only once its
 	// NoSchedule fence actually landed (pods deleted off an
@@ -78,6 +79,7 @@ func (s *partitionSweep) census(ctx context.Context) error {
 // Detection stays on the cache; the action set does not trust it.
 func (s *partitionSweep) confirmLive(ctx context.Context) {
 	s.action = make(map[string]bool, len(s.flagged))
+	s.liveAction = make(map[string]*corev1.Node, len(s.flagged))
 	for name := range s.flagged {
 		live, err := s.e.cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
@@ -106,6 +108,7 @@ func (s *partitionSweep) confirmLive(ctx context.Context) {
 		}
 		if nodePartitioned(live, s.now) {
 			s.action[name] = true
+			s.liveAction[name] = live
 			continue
 		}
 		// Live truth overrides the cache: drop the node from
@@ -218,26 +221,23 @@ func (s *partitionSweep) taintFlagged(ctx context.Context) {
 	s.taintedNode = map[string]bool{}
 	s.breakerCharged = map[string]bool{}
 	for _, name := range s.sortedAction() {
-		// Live-confirm the fence before trusting it: the census's
-		// cached spec is stale by the same seconds-to-minutes lag
-		// confirmLive exists for — a fence removed live while the
-		// cache still shows it must not let evictions fire onto an
-		// unfenced node (deleted pods would reschedule straight
-		// back onto the blackholed host).
-		live, err := s.e.cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			// Node vanished inside the recovery window — nothing to
-			// fence or evict; benign skip, not an error (same
-			// treatment confirmLive and untaintRecovered give it).
-			s.log.Info("SKIP: node gone at live confirm", "node", name)
-			continue
-		}
-		if err != nil {
-			// Fail closed: no live fence confirmation, no eviction
-			// this sweep — the next run retries.
-			metrics.IncError(s.e.queue)
-			s.log.Error(err, "live node get failed — evictions skipped this sweep", "node", name)
-			continue
+		// Reuse the live Node object already fetched by confirmLive in this
+		// same sweep to avoid a redundant Nodes().Get per flagged node.
+		// Fall back to a direct live Get only when liveAction was not
+		// populated (e.g. unit tests invoking taintFlagged directly).
+		live := s.liveAction[name]
+		if live == nil {
+			var err error
+			live, err = s.e.cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				s.log.Info("SKIP: node gone at live confirm", "node", name)
+				continue
+			}
+			if err != nil {
+				metrics.IncError(s.e.queue)
+				s.log.Error(err, "live node get failed — evictions skipped this sweep", "node", name)
+				continue
+			}
 		}
 		if kube.HasTaint(live.Spec.Taints, partitionTaintKey) {
 			// Already fenced live — evictions may proceed without a
@@ -549,7 +549,7 @@ func (s *partitionSweep) evictPods(ctx context.Context) {
 	// attempted actuation that failed is the documented "spent
 	// token" case.
 	if gateConsumed && deliveredN == 0 && errN == 0 {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(s.now)
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "evict-partitioned-pod", s.now)
 	}
 	s.log.Info("sweep done", "evicted", evicted, "flaggedNodes", len(s.flagged))
 }

@@ -1,0 +1,96 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "enabledManagers": [
+    "custom.regex",
+    "github-actions",
+    "dockerfile",
+    "gomod",
+    "mise"
+  ],
+  "labels": [
+    "dependencies"
+  ],
+  "gomod": {
+    "managerFilePatterns": [
+      "/(^|/)go\\.(mod|work)$/"
+    ],
+    "postUpdateOptions": [
+      "gomodTidy"
+    ]
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Update defaultBaseImage digests in ko configs",
+      "managerFilePatterns": [
+        "/(^|/)\\.ko\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "defaultBaseImage:\\s*(?<depName>[^@\\s]+?):(?<currentValue>[^:@\\s]+)@(?<currentDigest>sha256:[a-f0-9]+)"
+      ],
+      "datasourceTemplate": "docker",
+      "versioningTemplate": "docker"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Group GitHub Actions updates weekly",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "groupName": "github-actions",
+      "pinDigests": true,
+      "schedule": [
+        "before 6am on monday"
+      ]
+    },
+    {
+      "description": "Pin and group Docker base image updates",
+      "matchManagers": [
+        "dockerfile",
+        "custom.regex"
+      ],
+      "groupName": "docker-base-images",
+      "pinDigests": true,
+      "schedule": [
+        "before 6am on monday"
+      ]
+    },
+    {
+      "description": "Group mise toolchain updates",
+      "matchManagers": [
+        "mise"
+      ],
+      "groupName": "mise-tools",
+      "schedule": [
+        "before 6am on monday"
+      ]
+    },
+    {
+      "description": "Group minor and patch Go module updates per module",
+      "matchManagers": [
+        "gomod"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "go-modules-non-major-{{packageFileDir}}",
+      "schedule": [
+        "before 6am on monday"
+      ]
+    },
+    {
+      "description": "Keep Go toolchain updates across modules, Dockerfiles, and mise aligned",
+      "matchPackageNames": [
+        "go",
+        "golang"
+      ],
+      "groupName": "go-toolchain"
+    }
+  ]
+}

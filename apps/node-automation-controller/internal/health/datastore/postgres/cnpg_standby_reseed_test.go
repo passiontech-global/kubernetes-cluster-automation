@@ -537,4 +537,68 @@ func TestCNPGStandbyReseed(t *testing.T) {
 			t.Fatalf("cnpgPVNodeNames with unpinned zone term = %v, want nil (fail closed)", got)
 		}
 	})
+
+	t.Run("partial PVC delete failure stamps in-RAM cooldown only without persisted annotation, metric, or success event", func(t *testing.T) {
+		cnpgStandbyReseedsTotal.Reset()
+		cr, b, pod, pvc, pv, node := makeCNPGStandbyFixture(now, struct {
+			instances     int64
+			ready         int64
+			curPrimary    string
+			tgtPrimary    string
+			archivingTrue bool
+			backupAge     time.Duration
+			withBackup    bool
+			podName       string
+			podRole       string
+			podPendingAge time.Duration
+			nodeExists    bool
+			nodeOutOfSvc  bool
+			clusterAnnos  map[string]string
+			podAnnos      map[string]string
+			maintenance   bool
+		}{
+			instances: 2, ready: 1, curPrimary: "pg-main-1", tgtPrimary: "pg-main-1",
+			withBackup: true, backupAge: 30 * time.Minute,
+			podName: "pg-main-2", podRole: "replica", podPendingAge: 35 * time.Minute,
+			nodeExists: true, nodeOutOfSvc: true,
+		})
+		cs := fake.NewSimpleClientset(pod, pvc, pv, node)
+		cs.PrependReactor("delete", "persistentvolumeclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(corev1.Resource("persistentvolumeclaims"), pvc.Name, errors.New("rbac"))
+		})
+		dyn := probetest.OpDyn(cr, b)
+		var clusterPatched bool
+		dyn.PrependReactor("patch", "clusters", func(ktesting.Action) (bool, runtime.Object, error) {
+			clusterPatched = true
+			return false, nil, nil
+		})
+		p := probetest.NewDeps(cs, dyn)
+		chk := NewPostgresWALArchiveGuardCheck(p)
+		probetest.FreezeNow(p, now)
+		probetest.Drive(t, t.Context(), p, chk)
+
+		if clusterPatched {
+			t.Fatal("must NOT stamp AnnoLastCNPGReseed on Cluster when PVC deletion aborted/failed")
+		}
+		if got := testutil.ToFloat64(cnpgStandbyReseedsTotal.WithLabelValues("db", "pg-main")); got != 0 {
+			t.Fatalf("cnpgStandbyReseedsTotal = %v, want 0 on partial PVC failure", got)
+		}
+		evs, _ := cs.EventsV1().Events("db").List(t.Context(), metav1.ListOptions{})
+		for _, ev := range evs.Items {
+			if ev.Reason == "CNPGStandbyReseed" {
+				t.Fatalf("must NOT emit success CNPGStandbyReseed Event on partial PVC failure: %+v", ev)
+			}
+		}
+		// In-RAM cooldown MUST still block rapid re-deletion on the next sweep.
+		newPod := pod.DeepCopy()
+		newPod.UID = "pod-2-recreated-partial"
+		if _, err := cs.CoreV1().Pods("db").Create(t.Context(), newPod, metav1.CreateOptions{}); err != nil {
+			t.Fatalf("recreate pod: %v", err)
+		}
+		probetest.FreezeNow(p, now.Add(10*time.Minute))
+		probetest.Drive(t, t.Context(), p, chk)
+		if _, err := cs.CoreV1().Pods("db").Get(t.Context(), newPod.Name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("in-RAM cooldown must block immediate re-deletion after partial PVC failure: %v", err)
+		}
+	})
 }

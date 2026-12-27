@@ -9,6 +9,7 @@ import (
 	"crypto/x509/pkix"
 	json "encoding/json/v2"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -179,5 +180,120 @@ func TestVirtualizorCAFileVerificationAndDeprecationWarning(t *testing.T) {
 	}
 	if err := vcInsecure.CheckAuth(t.Context()); err != nil {
 		t.Fatalf("CheckAuth with explicit insecure=true should succeed: %v", err)
+	}
+}
+
+func TestRedactErrorTextAndTruncateErrBody(t *testing.T) {
+	cases := []struct {
+		name      string
+		in        string
+		wantGone  []string
+		wantMatch []string
+	}{
+		{
+			name:      "quoted_password_with_spaces",
+			in:        `{"password": "my secret pass", "ok": true}`,
+			wantGone:  []string{"my secret pass"},
+			wantMatch: []string{`"password": "[REDACTED]"`, `"ok": true`},
+		},
+		{
+			name:      "quoted_escaped_secret",
+			in:        `{"client_secret": "my \"escaped\" secret"}`,
+			wantGone:  []string{"my \\", "escaped", " secret"},
+			wantMatch: []string{`"client_secret": "[REDACTED]"`},
+		},
+		{
+			name:      "single_quoted_with_spaces",
+			in:        `{'access_token': 'tok with spaces'}`,
+			wantGone:  []string{"tok with spaces"},
+			wantMatch: []string{`'access_token': '[REDACTED]'`},
+		},
+		{
+			name:      "json_authorization_bearer",
+			in:        `{"authorization": "Bearer eyJhbGciOi.secret.sig"}`,
+			wantGone:  []string{"eyJhbGciOi", "secret.sig"},
+			wantMatch: []string{`"authorization": "[REDACTED]"`},
+		},
+		{
+			name:      "bearer_header",
+			in:        `upstream rejected Authorization: Bearer tok_super_secret_123`,
+			wantGone:  []string{"tok_super_secret_123"},
+			wantMatch: []string{`Bearer [REDACTED]`},
+		},
+		{
+			name:      "basic_header",
+			in:        `auth failed: Basic dXNlcjpwYXNz`,
+			wantGone:  []string{"dXNlcjpwYXNz"},
+			wantMatch: []string{`Basic [REDACTED]`},
+		},
+		{
+			name:      "query_params",
+			in:        `GET /api?apikey=key123&apipass=pass456&keep=yes`,
+			wantGone:  []string{"key123", "pass456"},
+			wantMatch: []string{`apikey=[REDACTED]`, `apipass=[REDACTED]`, `keep=yes`},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := redactErrorText(tc.in)
+			for _, bad := range tc.wantGone {
+				if strings.Contains(got, bad) {
+					t.Fatalf("redactErrorText(%q) leaked %q -> %q", tc.in, bad, got)
+				}
+			}
+			for _, want := range tc.wantMatch {
+				if !strings.Contains(got, want) {
+					t.Fatalf("redactErrorText(%q) missing %q -> %q", tc.in, want, got)
+				}
+			}
+			// Strictly idempotent (including when called via virtualizor.go -> truncateErrBody).
+			if twice := redactErrorText(got); twice != got {
+				t.Fatalf("redactErrorText not idempotent: first=%q second=%q", got, twice)
+			}
+			if trunc := truncateErrBody([]byte(got)); trunc != got {
+				t.Fatalf("truncateErrBody altered already-redacted string: %q -> %q", got, trunc)
+			}
+		})
+	}
+
+	// Token straddling maxErrBodyBytes must be redacted BEFORE truncation.
+	prefix := strings.Repeat("x", maxErrBodyBytes-10)
+	longBody := prefix + `"access_token":"super_secret_straddle_token"`
+	truncated := truncateErrBody([]byte(longBody))
+	if strings.Contains(truncated, "super_secret") || strings.Contains(truncated, "straddle") {
+		t.Fatalf("truncateErrBody leaked straddling secret prefix: %q", truncated[len(truncated)-40:])
+	}
+	if !strings.HasSuffix(truncated, "...") {
+		t.Fatalf("expected truncated ellipsis suffix, got len=%d", len(truncated))
+	}
+}
+
+func TestDoHTTPWithRetryRedactsIncludeErrBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"bad creds","password": "my secret","access_token":"echoed-tok-999","hdr":"Authorization: Bearer b-tok-888"}`))
+	}))
+	defer srv.Close()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = doHTTPWithRetry(srv.Client(), req, DefaultMaxBodyBytes, true, 1)
+	var httpErr *HTTPError
+	if !errors.As(err, &httpErr) {
+		t.Fatalf("expected *HTTPError, got %v", err)
+	}
+	if httpErr.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("StatusCode = %d, want 401", httpErr.StatusCode)
+	}
+	for _, secret := range []string{"my secret", "echoed-tok-999", "b-tok-888"} {
+		if strings.Contains(httpErr.Body, secret) || strings.Contains(err.Error(), secret) {
+			t.Fatalf("HTTPError leaked secret %q: body=%q", secret, httpErr.Body)
+		}
+	}
+	if !strings.Contains(httpErr.Body, "[REDACTED]") {
+		t.Fatalf("HTTPError.Body missing [REDACTED]: %q", httpErr.Body)
 	}
 }

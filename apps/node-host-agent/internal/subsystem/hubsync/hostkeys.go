@@ -37,6 +37,7 @@ import (
 const (
 	tofuConfigMapName = "node-host-agent-hubsync-known-hosts"
 	tofuConfigMapKey  = "known_hosts"
+	tofuCMPullTTL     = 60 * time.Second
 )
 
 // hostKeyPolicy resolves trust for one hostname. It is built once
@@ -72,6 +73,7 @@ type hostKeyPolicy struct {
 	client      kubernetes.Interface
 	cmNamespace string
 	cmForbidden atomic.Bool
+	lastCMPull  time.Time
 }
 
 // parseHostKeySpec splits NODE_HOST_AGENT_HUBSYNC_SSH_HOST_KEY_
@@ -245,24 +247,49 @@ func (p *hostKeyPolicy) checkTOFU(host string, key ssh.PublicKey, port int) erro
 	p.tofuMu.Lock()
 	defer p.tofuMu.Unlock()
 
-	p.pullTOFUFromConfigMapLocked()
+	if p.lastCMPull.IsZero() || time.Since(p.lastCMPull) >= tofuCMPullTTL {
+		p.pullTOFUFromConfigMapLocked()
+	}
 
-	if _, err := os.Stat(p.tofuPath); err == nil {
-		matched, unlisted, cerr := sshclient.CheckKnownHosts(p.tofuPath, host, port, key)
-		if cerr == nil && matched {
+	checkLocal := func() (matched, unlisted bool, err error) {
+		if _, statErr := os.Stat(p.tofuPath); statErr == nil {
+			matched, unlisted, cerr := sshclient.CheckKnownHosts(p.tofuPath, host, port, key)
+			if cerr == nil && matched {
+				return true, false, nil
+			}
+			if errors.Is(cerr, sshclient.ErrKnownHostsParse) {
+				return false, false, fmt.Errorf("hubsync: tofu known_hosts parse: %w", cerr)
+			}
+			if !unlisted {
+				return false, false, fmt.Errorf("ssh host key for %s changed since "+
+					"first trust — refusing (possible MITM); remove %s "+
+					"to re-pin", host, p.tofuPath)
+			}
+			return false, true, nil
+		} else if !os.IsNotExist(statErr) {
+			return false, false, fmt.Errorf("hubsync: tofu known_hosts stat: %w", statErr)
+		}
+		return false, true, nil
+	}
+
+	matched, unlisted, err := checkLocal()
+	if err != nil {
+		return err
+	}
+	if matched {
+		return nil
+	}
+	// Unknown host locally while within TTL: pull once fresh so keys recorded
+	// by another hubsync replica since the last TTL tick are seen before TOFU.
+	if unlisted && !p.lastCMPull.IsZero() && time.Since(p.lastCMPull) < tofuCMPullTTL {
+		p.pullTOFUFromConfigMapLocked()
+		matched, _, err = checkLocal()
+		if err != nil {
+			return err
+		}
+		if matched {
 			return nil
 		}
-		if errors.Is(cerr, sshclient.ErrKnownHostsParse) {
-			return fmt.Errorf("hubsync: tofu known_hosts parse: %w", cerr)
-		}
-		if !unlisted {
-			return fmt.Errorf("ssh host key for %s changed since "+
-				"first trust — refusing (possible MITM); remove %s "+
-				"to re-pin", host, p.tofuPath)
-		}
-		// Unknown host → record below.
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("hubsync: tofu known_hosts stat: %w", err)
 	}
 
 	// First contact (or a host new to the file): append the key
@@ -294,6 +321,7 @@ func (p *hostKeyPolicy) pullTOFUFromConfigMapLocked() {
 	if p.client == nil || p.cmNamespace == "" || p.cmForbidden.Load() {
 		return
 	}
+	p.lastCMPull = time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cm, err := p.client.CoreV1().ConfigMaps(p.cmNamespace).Get(ctx, tofuConfigMapName, metav1.GetOptions{})

@@ -690,8 +690,8 @@ func TestTokenSourceSingleflightCancelAndPanic(t *testing.T) {
 	t.Run("nil_request_and_url_error_stripped", func(t *testing.T) {
 		t.Parallel()
 		ts := NewTokenSource(Config{BaseURL: "http://user:secret@127.0.0.1:1", User: "u", Password: "p"})
-		if strings.Contains(ts.baseURL, "secret") || strings.Contains(ts.safeBaseURL, "secret") {
-			t.Fatalf("NewTokenSource retained userinfo in baseURL=%q safeBaseURL=%q", ts.baseURL, ts.safeBaseURL)
+		if strings.Contains(ts.baseURL, "secret") {
+			t.Fatalf("NewTokenSource retained userinfo in baseURL=%q", ts.baseURL)
 		}
 		if _, err := ts.Authorize(t.Context(), nil); err == nil {
 			t.Fatal("Authorize(nil) succeeded, want error")

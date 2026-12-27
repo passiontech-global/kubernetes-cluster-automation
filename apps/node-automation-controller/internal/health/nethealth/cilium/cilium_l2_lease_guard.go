@@ -299,6 +299,7 @@ func (p *ciliumL2LeaseGuardCheck) deleteStaleLease(
 	ctx context.Context, log logr.Logger, lease *coordinationv1.Lease,
 	now time.Time) bool {
 
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameCiliumL2LeaseGuard)
 	key := probefw.SelfHealKey(CheckNameCiliumL2LeaseGuard,
 		"lease/"+lease.Name)
 	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: key, Cooldown: ciliumL2LeaseHealCool, Now: now})
@@ -309,7 +310,6 @@ func (p *ciliumL2LeaseGuardCheck) deleteStaleLease(
 	if !proceed {
 		return false
 	}
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameCiliumL2LeaseGuard)
 	var rawErr error
 	executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
 		CS:            p.CS,
@@ -334,6 +334,10 @@ func (p *ciliumL2LeaseGuardCheck) deleteStaleLease(
 	case apierrors.IsConflict(rawErr):
 		// UID precondition fired — a fresh Lease replaced the stale one.
 		return true
+	case apierrors.IsForbidden(rawErr):
+		log.Info("SKIP: stale cilium L2 announce lease delete forbidden (403)",
+			"lease", lease.Name, "error", err)
+		return false
 	case err != nil:
 		p.IncError(ctx)
 		log.Info("WARN: stale cilium L2 announce lease delete failed",

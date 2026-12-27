@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"k8s.io/client-go/kubernetes"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/escalate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
@@ -181,6 +182,16 @@ type Config struct {
 	Escalate *escalate.Client
 	NodeName string
 
+	// Client is an optional Kubernetes clientset used to emit cross-host
+	// events.k8s.io/v1 Warning Events (e.g. KineSequenceHoleBurnStorm) so
+	// controllers on separate hosts observe DB-side sequence-hole burn storms.
+	// On standalone DB VMs, provision optional KUBECONFIG (with RBAC to create
+	// events.k8s.io/v1 Events in EventNamespace) so KubeClientFn can lazily
+	// build Client after boot.
+	Client         kubernetes.Interface
+	KubeClientFn   func() (kubernetes.Interface, error)
+	EventNamespace string
+
 	// ReadOnly suppresses every mutating path in the probe checks
 	// and the WAL/XID hygiene block — the check-kine-db CLI mode:
 	// pg_terminate_backend, VACUUM/ANALYZE, ROLLBACK PREPARED,
@@ -258,6 +269,9 @@ func (c *Config) ApplyDefaults() error {
 	}
 	if c.Table == "" {
 		c.Table = defaultTable
+	}
+	if strings.TrimSpace(c.EventNamespace) == "" {
+		c.EventNamespace = "default"
 	}
 	if !ReTableIdent.MatchString(c.Table) {
 		return fmt.Errorf("kinedb: Table %q is not a plain SQL identifier", c.Table)

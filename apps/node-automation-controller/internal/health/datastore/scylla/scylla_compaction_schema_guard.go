@@ -16,6 +16,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -227,7 +229,8 @@ func (p *scyllaCompactionSchemaGuardCheck) scyllaPodMetrics(ctx context.Context,
 	// saves the parse call on non-matching lines; acceptance semantics
 	// are byte-identical to the old per-family scans.
 	var readTimeouts, queueOverloads, cacheDrops float64
-	err := probefw.StreamPodMetrics(ctx, d.HTTPClient,
+	httpClient := scyllaNoRedirectClient(d.HTTPClient)
+	err := probefw.StreamPodMetrics(ctx, httpClient,
 		pod.Status.PodIP, scyllaMetricsPort, scyllaMetricsTimeout, 16<<20,
 		func(r io.Reader) error {
 			scanner := bufio.NewScanner(r)
@@ -292,13 +295,56 @@ func (p *scyllaCompactionSchemaGuardCheck) scyllaPodMetrics(ctx context.Context,
 	return sc, true
 }
 
-// scyllaLabelValue extracts key="value" from a metric line's
-// {label set} — a first-wins scan, which is fine because the scylla
-// exposition writes each label key once per series.
+func scyllaNoRedirectClient(base *http.Client) *http.Client {
+	if base == nil {
+		return &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	cloned := *base
+	cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &cloned
+}
+
+// scyllaLabelValue extracts key="value" from a metric line's {label set},
+// scanning quotes safely so OpenMetrics trailing exemplars (`# {trace_id=...}`)
+// or `}` inside quoted label values cannot corrupt the label slice.
 func scyllaLabelValue(line, key string) (string, bool) {
-	lb := strings.Index(line, "{")
-	rb := strings.LastIndex(line, "}")
-	if lb < 0 || rb <= lb {
+	lb := strings.IndexByte(line, '{')
+	if lb < 0 {
+		return "", false
+	}
+	rb := -1
+	inQuote := false
+	escaped := false
+	for i := lb + 1; i < len(line); i++ {
+		ch := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuote {
+			if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inQuote = true
+			continue
+		}
+		if ch == '}' {
+			rb = i
+			break
+		}
+	}
+	if rb <= lb {
 		return "", false
 	}
 	for kv := range strings.SplitSeq(line[lb+1:rb], ",") {
@@ -321,6 +367,25 @@ func (p *scyllaCompactionSchemaGuardCheck) run(ctx context.Context, sc *probefw.
 	d, log := sc.Deps, sc.Log
 	pods, err := d.AllPods(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.Info("SKIP: scylla-compaction-schema-guard pod list forbidden (403)", "error", err)
+			var backlogRep, splitRep, shardRep, overloadRep probefw.SweepReport
+			const carryReason = "pod list forbidden (403)"
+			backlogRep.CarryLedger(sc.Check.Emitted(), carryReason)
+			splitRep.CarryLedger(&p.emittedSplit, carryReason)
+			shardRep.CarryLedger(&p.emittedShard, carryReason)
+			overloadRep.CarryLedger(&p.emittedOverload, carryReason)
+			backlogRep.Close(sc.Check.Emitted(), scyllaCompactionBacklogGauge.DeleteLabelValues)
+			splitRep.Close(&p.emittedSplit, scyllaSchemaSplitGauge.DeleteLabelValues)
+			shardRep.Close(&p.emittedShard, scyllaShardImbalanceGauge.DeleteLabelValues)
+			overloadRep.Close(&p.emittedOverload, scyllaOverloadStallGauge.DeleteLabelValues)
+			return probefw.WhyFold(
+				probefw.Section("compaction backlog >%d: %s",
+					backlogRep.Sorted(), scyllaCompactionBacklogMax),
+				probefw.Section("schema splits: %s", splitRep.Sorted()),
+				probefw.Section("shard imbalance: %s", shardRep.Sorted()),
+				probefw.Section("overload stalls: %s", overloadRep.Sorted()))
+		}
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
 
@@ -651,12 +716,13 @@ func (p *scyllaCompactionSchemaGuardCheck) maybeHealSingleDivergentSchemaPods(
 		}
 
 		deleted := d.DeletePodHeal(ctx, log, probefw.PodHealOpts{
-			Check:     CheckNameScyllaCompactionSchemaGuard,
-			TargetKey: ck,
-			Pod:       divPod,
-			Cooldown:  scyllaSchemaHealCooldown,
-			Now:       now,
-			Scope:     heal.ScopeAny,
+			Check:             CheckNameScyllaCompactionSchemaGuard,
+			TargetKey:         ck,
+			Pod:               divPod,
+			Cooldown:          scyllaSchemaHealCooldown,
+			Now:               now,
+			Scope:             heal.ScopeAny,
+			RefundOnForbidden: true,
 		})
 		if !deleted {
 			p.schemaHealBreaker.Refund(CheckNameScyllaCompactionSchemaGuard, ck, now)

@@ -12,28 +12,41 @@ const (
 )
 
 // priorityQueue is a bounded 2-tier FIFO dispatch queue where high-priority
-// jobs (P0, critical severity, control-plane, selfheal breaker trips) preempt
-// normal/workload jobs while preserving a single shared QueueMaxSize capacity.
+// jobs (P0, critical severity, control-plane, selfheal escalations) preempt
+// normal/workload jobs. When maxSize >= 2, highReserve slots are reserved
+// strictly for the high-priority lane so noisy normal-priority workload storms
+// cannot starve P0/critical/selfheal escalations.
 type priorityQueue struct {
-	mu      sync.Mutex
-	maxSize int
-	high    []Job
-	normal  []Job
-	notify  chan struct{}
+	mu          sync.Mutex
+	maxSize     int
+	highReserve int
+	normalMax   int
+	high        []Job
+	normal      []Job
+	notify      chan struct{}
 }
 
 func newPriorityQueue(maxSize int) *priorityQueue {
 	if maxSize <= 0 {
 		maxSize = 100
 	}
+	highReserve := 0
+	if maxSize >= 2 {
+		highReserve = max(1, maxSize/4)
+	}
 	return &priorityQueue{
-		maxSize: maxSize,
-		notify:  make(chan struct{}, 1),
+		maxSize:     maxSize,
+		highReserve: highReserve,
+		normalMax:   maxSize - highReserve,
+		notify:      make(chan struct{}, 1),
 	}
 }
 
 func effectiveJobPriority(job Job) int {
 	if job.Priority >= priorityHigh {
+		return priorityHigh
+	}
+	if strings.EqualFold(strings.TrimSpace(job.Source), "selfheal") {
 		return priorityHigh
 	}
 	sev := strings.ToLower(strings.TrimSpace(job.Severity))
@@ -52,6 +65,10 @@ func (q *priorityQueue) TryPush(job Job) bool {
 		q.mu.Unlock()
 		return false
 	}
+	if prio < priorityHigh && q.normalMax > 0 && len(q.normal) >= q.normalMax {
+		q.mu.Unlock()
+		return false
+	}
 	if prio >= priorityHigh {
 		q.high = append(q.high, job)
 	} else {
@@ -64,6 +81,24 @@ func (q *priorityQueue) TryPush(job Job) bool {
 	default:
 	}
 	return true
+}
+
+func (q *priorityQueue) LaneDepths() (high, normal, storm int) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	high = len(q.high)
+	normal = len(q.normal)
+	for _, j := range q.high {
+		if j.StormDigest != "" {
+			storm++
+		}
+	}
+	for _, j := range q.normal {
+		if j.StormDigest != "" {
+			storm++
+		}
+	}
+	return high, normal, storm
 }
 
 // ForcePushHigh enqueues a job into the high-priority tier without checking
@@ -112,7 +147,19 @@ func (q *priorityQueue) Notify() <-chan struct{} {
 }
 
 func (b *Bridge) enqueueJob(job Job) bool {
-	return b.queue.TryPush(job)
+	ok := b.queue.TryPush(job)
+	if !ok {
+		b.incDropped(effectiveJobPriority(job))
+	}
+	return ok
+}
+
+func (b *Bridge) incDropped(prio int) {
+	if prio >= priorityHigh {
+		b.droppedTotal[priorityHigh].Add(1)
+	} else {
+		b.droppedTotal[priorityNormal].Add(1)
+	}
 }
 
 func (b *Bridge) tryDequeueJob() (Job, bool) {

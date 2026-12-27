@@ -18,6 +18,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/jackc/pgx/v5"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -250,7 +251,12 @@ func (s *pgxSession) AdvisoryUnlock(ctx context.Context, lockID int64) error {
 	return s.conn.QueryRow(ctx, "SELECT pg_advisory_unlock($1)", lockID).Scan(&unlocked)
 }
 
+var errDryRunSQLBlocked = errors.New("SQL mutation blocked by dry-run mode")
+
 func (s *pgxSession) CompactChunk(ctx context.Context, table string, lo, hi int64, inclusiveLo, advanceMarker bool) (int64, error) {
+	if heal.ResolvePolicy(ctx, nil).IsDryRunContext(ctx) {
+		return 0, errDryRunSQLBlocked
+	}
 	qTable, err := quoteIdent(table)
 	if err != nil {
 		return 0, err
@@ -259,7 +265,15 @@ func (s *pgxSession) CompactChunk(ctx context.Context, table string, lo, hi int6
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer rbCancel()
+		_ = tx.Rollback(rbCtx)
+	}()
 
 	if advanceMarker {
 		updateSQL := fmt.Sprintf("UPDATE %s SET prev_revision = GREATEST(prev_revision, $1) WHERE name = $2", qTable)
@@ -286,10 +300,14 @@ func (s *pgxSession) CompactChunk(ctx context.Context, table string, lo, hi int6
 	if err := tx.Commit(ctx); err != nil {
 		return 0, err
 	}
+	committed = true
 	return tag.RowsAffected(), nil
 }
 
 func (s *pgxSession) VacuumAnalyze(ctx context.Context, table string) error {
+	if heal.ResolvePolicy(ctx, nil).IsDryRunContext(ctx) {
+		return errDryRunSQLBlocked
+	}
 	qTable, err := quoteIdent(table)
 	if err != nil {
 		return err
@@ -343,6 +361,9 @@ func dropInvalidIndexSQL(idx invalidIndex) (string, error) {
 }
 
 func (s *pgxSession) DropIndexConcurrently(ctx context.Context, idx invalidIndex) error {
+	if heal.ResolvePolicy(ctx, nil).IsDryRunContext(ctx) {
+		return errDryRunSQLBlocked
+	}
 	sqlStmt, err := dropInvalidIndexSQL(idx)
 	if err != nil {
 		return err
@@ -352,6 +373,9 @@ func (s *pgxSession) DropIndexConcurrently(ctx context.Context, idx invalidIndex
 }
 
 func (s *pgxSession) ReindexConcurrently(ctx context.Context, table string) error {
+	if heal.ResolvePolicy(ctx, nil).IsDryRunContext(ctx) {
+		return errDryRunSQLBlocked
+	}
 	qTable, err := quoteIdent(table)
 	if err != nil {
 		return err
@@ -400,6 +424,19 @@ func (c *KineCNPGMaintCheck) buildConnConfig(ctx context.Context, tgt targetConf
 	sslMode := tgt.sslMode
 	if sslMode == "" {
 		sslMode = c.defaultSSLMode
+	}
+	// Auto-read CNPG's <cluster>-ca Secret ca.crt when the credentials Secret
+	// did not carry ca.crt so TLS verifies against the cluster CA instead of
+	// falling back to InsecureSkipVerify. Skip 403/404 cleanly.
+	if len(ca) == 0 && sslMode != "disable" && tgt.cluster != "" {
+		caSecretName := tgt.cluster + "-ca"
+		caSec, caErr := c.GetSecret(ctx, tgt.namespace, caSecretName)
+		if caErr == nil && caSec != nil && len(caSec.Data["ca.crt"]) > 0 {
+			ca = caSec.Data["ca.crt"]
+		} else if caErr != nil && !apierrors.IsNotFound(caErr) && !apierrors.IsForbidden(caErr) {
+			logf.FromContext(ctx).V(1).Info("optional CNPG CA secret read failed",
+				"cluster", tgt.clusterKey(), "secret", caSecretName, "error", caErr)
+		}
 	}
 	return dbConnConfig{
 		Host:     host,

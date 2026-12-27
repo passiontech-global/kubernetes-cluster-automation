@@ -100,23 +100,18 @@ func (c *kubeProxySyncGuardCheck) maybeBounceWedgedPod(
 			continue
 		}
 
-		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameKubeProxySyncGuard, targetKey, now); !allowed {
-			log.Info("DEFER: kube-proxy bounce target circuit open",
-				"pod", pod.Namespace+"/"+pod.Name, "node", nodeName, "target", targetKey, "reason", reason)
-			continue
+		outcome := c.DeletePodHealOutcome(ctx, log, probefw.PodHealOpts{
+			Check:            CheckNameKubeProxySyncGuard,
+			TargetKey:        targetKey,
+			Pod:              pod,
+			Cooldown:         kubeProxyHealCooldown,
+			Now:              now,
+			Scope:            heal.ScopeNode,
+			UseTargetBreaker: true,
+		})
+		if outcome == probefw.DeleteApplied || outcome == probefw.DeleteDryRun {
+			// Bounce at most 1 wedged kube-proxy pod per sweep (or stop on dry-run).
+			return
 		}
-
-		deleted := c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameKubeProxySyncGuard, TargetKey: targetKey, Pod: pod, Cooldown: kubeProxyHealCooldown, Now: now, Scope: heal.ScopeNode})
-		if !deleted {
-			c.RefundTarget(ctx, CheckNameKubeProxySyncGuard, targetKey, now)
-			// If dry-run suppressed the mutation, stop this sweep rather than
-			// attempting a second pod.
-			if heal.ResolvePolicy(ctx, c.Policy).IsDryRunContext(heal.WithModuleIfUnset(ctx, CheckNameKubeProxySyncGuard)) {
-				return
-			}
-			continue
-		}
-		// Bounce at most 1 wedged kube-proxy pod per sweep.
-		return
 	}
 }

@@ -104,10 +104,11 @@ type wiring struct {
 // fatal: the metrics/probe endpoints and other subsystems still
 // serve), and PodModeOnly entries never run on standalone hosts.
 type Needs struct {
-	Kube        bool // lazily-built shared clientset via csOnce
-	NodeName    bool // non-empty resolved node name
-	PodName     bool // non-empty POD_NAME
-	PodModeOnly bool // skipped when w.standalone
+	Kube           bool // lazily-built shared clientset via csOnce
+	NodeName       bool // non-empty resolved node name
+	PodName        bool // non-empty POD_NAME
+	PodModeOnly    bool // skipped when w.standalone
+	StandaloneOnly bool // skipped when !w.standalone
 }
 
 // Descriptor is one row of the subsystem registry: the env flag and
@@ -607,11 +608,28 @@ func (w *wiring) descriptors() []Descriptor {
 			Name:    "kinedb",
 			EnvFlag: envnames.EnvEnableKinedb,
 			Default: envx.ModeAuto,
+			Needs:   Needs{StandaloneOnly: true},
 			Auto: func(w *wiring) bool {
-				return kinedb.Detect(w.HostRoot, w.VarsDir)
+				// Auto-enable only in standalone systemd mode so DaemonSet
+				// pods on nodes with /opt/apps/postgres/.env never auto-enable
+				// container-CLI kinedb probes in pod mount/net namespaces.
+				return w.standalone && kinedb.Detect(w.HostRoot, w.VarsDir)
 			},
 			Build: func(w *wiring, _ kubernetes.Interface) ([]agent.Subsystem, error) {
-				cfg := kinedb.ConfigFromEnv(kinedb.EnvDeps{Deps: w.Deps})
+				var kcs kubernetes.Interface
+				var clientFn func() (kubernetes.Interface, error)
+				if w.csOnce != nil {
+					if cs, err := w.csOnce(); err == nil && cs != nil {
+						kcs = cs
+					} else {
+						clientFn = w.csOnce
+					}
+				}
+				cfg := kinedb.ConfigFromEnv(kinedb.EnvDeps{
+					Deps:         w.Deps,
+					Client:       kcs,
+					KubeClientFn: clientFn,
+				})
 				if ratio, ok := testStatFSFreeRatio(); ok {
 					cfg.StatFSFn = func(string) (float64, error) { return ratio, nil }
 				}
@@ -672,7 +690,7 @@ func (w *wiring) descriptors() []Descriptor {
 // that actually appended a subsystem.
 func (w *wiring) resolveAndBuild(d Descriptor) {
 	resolved := true
-	if d.Needs.PodModeOnly && w.standalone {
+	if (d.Needs.PodModeOnly && w.standalone) || (d.Needs.StandaloneOnly && !w.standalone) {
 		resolved = false
 	} else if d.EnvFlag != "" {
 		switch mode := envx.ModeEnv(d.EnvFlag, d.Default); mode {

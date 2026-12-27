@@ -59,6 +59,15 @@ func openDirectWrite(path string) (*os.File, bool, error) {
 		}
 		f, err = root.OpenFile(base, os.O_WRONLY|os.O_TRUNC, 0o600)
 		if err == nil {
+			fi, statErr := f.Stat()
+			if statErr != nil {
+				_ = f.Close()
+				return nil, false, statErr
+			}
+			if !fi.Mode().IsRegular() {
+				_ = f.Close()
+				return nil, false, fmt.Errorf("open direct write %s: target is not a regular file (mode %s)", path, fi.Mode())
+			}
 			return f, false, nil
 		}
 		if errors.Is(err, fs.ErrNotExist) {

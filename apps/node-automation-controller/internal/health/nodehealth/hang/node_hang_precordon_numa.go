@@ -320,6 +320,7 @@ func (p *nodeHangCheck) tryApplyNUMATaint(
 		Scope:    heal.ScopeAny,
 		NodeName: n.Name,
 		Obj:      n,
+		Action:   "numa-topology-taint",
 		Heals:    &p.numaTaintCooldown,
 		Key:      cooldownKey,
 		Cooldown: numaTaintCooldown,
@@ -332,7 +333,7 @@ func (p *nodeHangCheck) tryApplyNUMATaint(
 		return taintedCount
 	}
 	if allowed, reason := p.deps.TryAcquireTarget(ctx, CheckNameNodeHang, breakerKey, now); !allowed {
-		p.deps.RefundGrant(ctx, now)
+		p.deps.RefundGrantForAction(ctx, "numa-topology-taint", now)
 		log.Info("DEFER: heal target circuit open — NUMA topology taint skipped",
 			"node", n.Name, "reason", reason)
 		return taintedCount

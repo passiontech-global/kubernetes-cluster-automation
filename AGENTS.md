@@ -9,12 +9,12 @@ per-module there).
 
 | Module | Kind | Owns |
 |--------|------|------|
-| `apps/fence-agents` | Go module | ClusterLabs-compatible fence agents (`fence_contabo`, `fence_datahub`, `fence_virtualizor`) |
+| `apps/fence-agents` | Go module | ClusterLabs-compatible fence agents (`fence_contabo`, `fence_datahub`, `fence_redfish`, `fence_virtualizor`) |
 | `apps/holmesgpt-bridge` | Go module | Alertmanager/Flux -> HolmesGPT `/api/chat` -> Telegram bridge + `search-runbook` CLI |
-| `apps/node-automation-controller` | Go module | controller-runtime operator: 34 modules (33 moduleRows + cluster-health-probes) + 161-check cluster-health sweep |
+| `apps/node-automation-controller` | Go module | controller-runtime operator: 34 modules (33 moduleRows + cluster-health-probes) + 168-check cluster-health sweep |
 | `apps/node-host-agent` | Go module | per-node agent (DaemonSet + standalone systemd unit) |
 | `apps/webhook-dispatcher` | Go module | GitHub org webhook → Concourse check fan-out |
-| `libs/hostkit` | Go module, stdlib-only leaf | `envx` (env knobs), `envdoc` (AST env-coverage scanner), `releaseglob` (workflow/glob drift guard), `concourseauth` (ATC dual-mode auth), `logx`, `timex`, `nodecond`, `fsx` (atomic file IO), `ledger` (cooldown/first-seen/streak/seen ledgers), `httpx` (+`pprofx`) |
+| `libs/hostkit` | Go module, stdlib-only leaf | `envx` (env knobs), `envdoc` (AST env-coverage scanner), `releaseglob` (workflow/glob drift guard), `concourseauth` (ATC dual-mode auth), `fenceprobe` (shared fence-agent HTTP/retry/redaction helpers), `k8sname` (Kubernetes DNS-1123 name/label helpers), `poolx` (worker-pool/concurrency helpers), `logx`, `timex`, `nodecond`, `fsx` (atomic file IO), `ledger` (cooldown/first-seen/streak/seen ledgers), `httpx` (+`pprofx`) |
 | `libs/jinja` | Go module, leaf | mini-Jinja2 evaluator + ordered-map/YAML values (only dep: `go.yaml.in/yaml/v3`) |
 
 Dependency direction is strictly downward: apps → libs/hostkit,
@@ -46,7 +46,8 @@ read it before editing that module:
 - Annotation/taint keys, `UIDDeleteOptions` on deletes, node-watchdog
   latch paths, NPD log formats (`STATE-ENTER:`/`STATE-EXIT:`/`ACTION`).
 - Env var names are contracts — documented in each app's `docs/env.md`
-  (envdoc tests enforce coverage).
+  (or `apps/node-host-agent/ENV.md` for `node-host-agent`; envdoc tests
+  enforce coverage).
 - Host-networking mutations (`netlinkx`, `hostconfig`, `nethealth`) must
   never touch kernel reserved routing tables (`0`, `252..255`), built-in
   policy rules (`pref 0/32766/32767`), or `lo`, and every shell→kernel
@@ -67,10 +68,10 @@ for m in libs/hostkit libs/jinja apps/fence-agents apps/holmesgpt-bridge \
     GOWORK=off golangci-lint run ./...)
 done
 hadolint apps/*/Dockerfile
-moon run :format :vet :lint :lint-dockerfile :test :build
+moon run :format :vet :lint :lint-dockerfile :test :test-repo-guards :build
 ```
 
-`lefthook.yml` runs the same six targets as `pre-commit`/`pre-push` hooks
+`lefthook.yml` runs the same seven targets as `pre-commit`/`pre-push` hooks
 through `mise exec --`, plus `scripts/ci-local.sh` for what moon cannot
 express: `pre-commit` adds shellcheck + `go.work` sync drift on the staged
 files; `pre-push` adds shellcheck, `go.work` sync drift, `ko build`,

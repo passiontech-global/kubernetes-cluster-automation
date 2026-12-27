@@ -12,6 +12,27 @@ import (
 
 var investigationDurationBuckets = [...]float64{0.5, 1, 2.5, 5, 10, 30, 60, 90, 120}
 
+var promLabelEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
+
+func promEscapeLabelValue(s string) string {
+	return promLabelEscaper.Replace(s)
+}
+
+func (b *Bridge) recordTelegramDeliverySuccess() {
+	b.mu.Lock()
+	b.tgFailureStreakSince = time.Time{}
+	b.mu.Unlock()
+}
+
+func (b *Bridge) recordTelegramDeliveryFailure() {
+	now := b.now()
+	b.mu.Lock()
+	if b.tgFailureStreakSince.IsZero() {
+		b.tgFailureStreakSince = now
+	}
+	b.mu.Unlock()
+}
+
 func (b *Bridge) observeInvestigationDuration(d time.Duration) {
 	secs := max(0.0, d.Seconds())
 	b.mu.Lock()
@@ -63,6 +84,10 @@ func (b *Bridge) RenderPrometheus() string {
 	if b.rateLimitedUntil.After(now) {
 		cooldownRem = b.rateLimitedUntil.Sub(now).Seconds()
 	}
+	var deliveryStreak float64
+	if !b.tgFailureStreakSince.IsZero() && now.After(b.tgFailureStreakSince) {
+		deliveryStreak = now.Sub(b.tgFailureStreakSince).Seconds()
+	}
 	durBuckets := b.invDurBuckets
 	durSum := b.invDurSum
 	durCount := b.invDurCount
@@ -93,7 +118,7 @@ func (b *Bridge) RenderPrometheus() string {
 		return whKeys[i][1] < whKeys[j][1]
 	})
 	for _, k := range whKeys {
-		lines = append(lines, fmt.Sprintf(`holmes_bridge_webhooks_received_total{source="%s",outcome="%s"} %d`, k[0], k[1], wh[k]))
+		lines = append(lines, fmt.Sprintf(`holmes_bridge_webhooks_received_total{source="%s",outcome="%s"} %d`, promEscapeLabelValue(k[0]), promEscapeLabelValue(k[1]), wh[k]))
 	}
 
 	lines = append(lines,
@@ -111,7 +136,7 @@ func (b *Bridge) RenderPrometheus() string {
 		return invKeys[i][1] < invKeys[j][1]
 	})
 	for _, k := range invKeys {
-		lines = append(lines, fmt.Sprintf(`holmes_bridge_investigations_total{source="%s",status="%s"} %d`, k[0], k[1], inv[k]))
+		lines = append(lines, fmt.Sprintf(`holmes_bridge_investigations_total{source="%s",status="%s"} %d`, promEscapeLabelValue(k[0]), promEscapeLabelValue(k[1]), inv[k]))
 	}
 
 	lines = append(lines,
@@ -136,6 +161,13 @@ func (b *Bridge) RenderPrometheus() string {
 		"# HELP holmesgpt_bridge_watchdog_last_received_timestamp_seconds Unix timestamp in seconds of the last firing Watchdog alert received on /webhook/alertmanager.",
 		"# TYPE holmesgpt_bridge_watchdog_last_received_timestamp_seconds gauge",
 		fmt.Sprintf("holmesgpt_bridge_watchdog_last_received_timestamp_seconds %d", b.watchdogLastReceived.Load()),
+		"# HELP holmesgpt_bridge_delivery_failure_streak_seconds Duration in seconds of the current consecutive Telegram delivery failure streak (0 when healthy).",
+		"# TYPE holmesgpt_bridge_delivery_failure_streak_seconds gauge",
+		fmt.Sprintf("holmesgpt_bridge_delivery_failure_streak_seconds %.3f", deliveryStreak),
+		"# HELP holmesgpt_bridge_dropped_total Total queued jobs dropped by priority lane due to full queue or shutdown drain expiry.",
+		"# TYPE holmesgpt_bridge_dropped_total counter",
+		fmt.Sprintf(`holmesgpt_bridge_dropped_total{priority="%s"} %d`, promEscapeLabelValue("high"), b.droppedTotal[priorityHigh].Load()),
+		fmt.Sprintf(`holmesgpt_bridge_dropped_total{priority="%s"} %d`, promEscapeLabelValue("normal"), b.droppedTotal[priorityNormal].Load()),
 		"# HELP holmes_bridge_investigation_duration_seconds Duration of HolmesGPT investigation HTTP calls in seconds.",
 		"# TYPE holmes_bridge_investigation_duration_seconds histogram",
 	)

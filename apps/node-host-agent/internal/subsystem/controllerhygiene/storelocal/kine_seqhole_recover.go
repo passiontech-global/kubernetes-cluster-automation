@@ -50,10 +50,13 @@ const (
 
 	kineSeqHoleEventMaxAge       = 15 * time.Minute
 	kineSeqHoleReasonStorm       = "KineSequenceHoleBurnStorm"
+	kineSeqHoleReasonObserve     = "KineSequenceHoleBurnStormObserved"
 	kineSeqHoleActionObserve     = "KineSequenceHoleObserve"
 	kineSeqHoleReasonRecover     = "KineSequenceHoleRecovery"
 	kineSeqHoleObserveBudgetFile = "last-kine-seqhole-observe-event"
 	kineSeqHoleLogKey            = "kine-seqhole-recover"
+	kineSeqHoleEventPageLimit    = 100
+	kineSeqHoleEventMaxPages     = 5
 )
 
 func (c *TTLCheck) checkKineSeqHoleRecovery(ctx context.Context) {
@@ -79,7 +82,10 @@ func (c *TTLCheck) checkKineSeqHoleRecovery(ctx context.Context) {
 		c.d.Actions.WithLabelValues(cdeps.CheckKineTTL, "seqhole_observe").Inc()
 		if c.d.State.RateTrySpend(kineSeqHoleObserveBudgetFile, c.d.Cfg.SuspectLogCadence) {
 			if cs, err := c.d.EnsureKubeClient(); err == nil {
-				c.emitSeqHoleWarningEvent(ctx, cs, kineSeqHoleReasonStorm, kineSeqHoleActionObserve, fmt.Sprintf(
+				// Use a distinct observe Reason (not KineSequenceHoleBurnStorm)
+				// so observe-only events never fill the storm query window and
+				// blind storm recovery.
+				c.emitSeqHoleWarningEvent(ctx, cs, kineSeqHoleReasonObserve, kineSeqHoleActionObserve, fmt.Sprintf(
 					"KineSequenceHoleBurnStorm paired with ApiserverWatchCacheWedged on %s (%s); opt-in Lease-serialized recovery disabled (observe-only).",
 					c.d.Cfg.NodeName, stormDetail))
 			}
@@ -213,46 +219,54 @@ func (c *TTLCheck) kineSeqHoleBurnStormActive(ctx context.Context) (bool, string
 	ectx, cancel := context.WithTimeout(ctx, kineSeqHoleCallTimeout)
 	defer cancel()
 	now := c.d.Cfg.Clock.Now()
-	opts := metav1.ListOptions{
-		FieldSelector: "reason=" + kineSeqHoleReasonStorm,
-		Limit:         10,
-	}
+	// Query EventsV1 only (not both EventsV1 and CoreV1) with bounded
+	// pagination so older storm events cannot hide a fresh one behind a
+	// tiny Limit.
 	for _, ns := range []string{"default", "kube-system", "node-ops"} {
-		if evs, lerr := cs.EventsV1().Events(ns).List(ectx, opts); lerr == nil {
+		cont := ""
+		for range kineSeqHoleEventMaxPages {
+			opts := metav1.ListOptions{
+				FieldSelector: "reason=" + kineSeqHoleReasonStorm,
+				Limit:         kineSeqHoleEventPageLimit,
+				Continue:      cont,
+			}
+			evs, lerr := cs.EventsV1().Events(ns).List(ectx, opts)
+			if lerr != nil {
+				break
+			}
 			for i := range evs.Items {
 				ev := &evs.Items[i]
 				if ev.Reason != kineSeqHoleReasonStorm || ev.Type != corev1.EventTypeWarning || ev.Action == kineSeqHoleActionObserve {
 					continue
 				}
-				ts := ev.EventTime.Time
-				if ts.IsZero() {
-					ts = ev.CreationTimestamp.Time
-				}
+				ts := seqHoleEventTimestamp(ev)
 				if isFreshSeqHoleTimestamp(ts, now) {
 					return true, fmt.Sprintf("k8s-eventsv1:%s/%s", ns, ev.Name)
 				}
 			}
-		}
-		if evs, lerr := cs.CoreV1().Events(ns).List(ectx, opts); lerr == nil {
-			for i := range evs.Items {
-				ev := &evs.Items[i]
-				if ev.Reason != kineSeqHoleReasonStorm || ev.Type != corev1.EventTypeWarning || ev.Action == kineSeqHoleActionObserve {
-					continue
-				}
-				ts := ev.LastTimestamp.Time
-				if ts.IsZero() {
-					ts = ev.EventTime.Time
-				}
-				if ts.IsZero() {
-					ts = ev.CreationTimestamp.Time
-				}
-				if isFreshSeqHoleTimestamp(ts, now) {
-					return true, fmt.Sprintf("k8s-corev1-event:%s/%s", ns, ev.Name)
-				}
+			if evs.Continue == "" {
+				break
 			}
+			cont = evs.Continue
 		}
 	}
 	return false, ""
+}
+
+func seqHoleEventTimestamp(ev *eventsv1.Event) time.Time {
+	var newest time.Time
+	consider := func(t time.Time) {
+		if !t.IsZero() && (newest.IsZero() || t.After(newest)) {
+			newest = t
+		}
+	}
+	if ev.Series != nil {
+		consider(ev.Series.LastObservedTime.Time)
+	}
+	consider(ev.DeprecatedLastTimestamp.Time)
+	consider(ev.EventTime.Time)
+	consider(ev.CreationTimestamp.Time)
+	return newest
 }
 
 func isFreshSeqHoleTimestamp(ts, now time.Time) bool {

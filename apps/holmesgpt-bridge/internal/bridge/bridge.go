@@ -13,24 +13,28 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/holmesgpt-bridge/internal/runbook"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 const (
-	defaultShutdownDrainBudget           = 3 * time.Second
-	defaultSelfHealFastPathTimeout       = 10 * time.Second
-	defaultFastPathDrainBudget           = defaultSelfHealFastPathTimeout
-	defaultTelegramDeliveryGrace         = 5 * time.Second
-	defaultFastPathMaxConcurrency        = 8
-	defaultFastPathQueueSize             = 32
-	minViableHolmesDrainBudget           = 5 * time.Second
-	defaultOfflineRunbookTimeout         = 500 * time.Millisecond
-	offlineRunbookMaxChars               = 1200
-	clusterStateTimeout                  = 1500 * time.Millisecond
-	clusterStateMaxBytes           int64 = 4 << 10
+	defaultShutdownDrainBudget             = 10 * time.Second
+	defaultSelfHealFastPathTimeout         = 10 * time.Second
+	defaultFastPathDrainBudget             = defaultSelfHealFastPathTimeout
+	defaultTelegramDeliveryGrace           = 5 * time.Second
+	defaultTelegramSendDeadline            = 45 * time.Second
+	defaultFastPathMaxConcurrency          = 8
+	defaultFastPathQueueSize               = 32
+	minViableHolmesDrainBudget             = 5 * time.Second
+	defaultOfflineRunbookTimeout           = 500 * time.Millisecond
+	defaultOfflineRunbookConcurrency       = 2
+	offlineRunbookMaxChars                 = 1200
+	holmesBypassAfter                      = 2 * time.Minute
+	holmesRecoveryProbeInterval            = 10 * time.Minute
+	clusterStateTimeout                    = 1500 * time.Millisecond
+	clusterStateMaxBytes             int64 = 4 << 10
 )
 
 // fastPathItem pairs a critical self-heal escalation with its dedup
@@ -73,23 +77,28 @@ type Bridge struct {
 	tgClient              *http.Client
 	stateClient           *http.Client
 	runbookLookupFn       func(runbookPath, alertName string) (string, error)
+	runbookSem            chan struct{}
 	offlineRunbookTimeout time.Duration
+	preAuth               *preAuthLimiter
 	now                   timex.Clock
 
-	mu               sync.Mutex
-	webhooksReceived map[[2]string]int64
-	investigations   map[[2]string]int64
-	invDurBuckets    [len(investigationDurationBuckets)]int64
-	invDurSum        float64
-	invDurCount      int64
-	dedup            dedupCache
-	fastPathDedup    dedupCache
-	rateLimitedUntil time.Time
-	lastHolmesCallAt time.Time
-	tgMu             sync.Mutex
-	lastTelegramSent time.Time
+	mu                   sync.Mutex
+	webhooksReceived     map[[2]string]int64
+	investigations       map[[2]string]int64
+	invDurBuckets        [len(investigationDurationBuckets)]int64
+	invDurSum            float64
+	invDurCount          int64
+	dedup                dedupCache
+	fastPathDedup        dedupCache
+	rateLimitedUntil     time.Time
+	holmesDownSince      time.Time
+	tgFailureStreakSince time.Time
+	lastHolmesCallAt     time.Time
+	tgMu                 sync.Mutex
+	lastTelegramSent     time.Time
 
 	queue                *priorityQueue
+	droppedTotal         [2]atomic.Int64
 	workerAlive          atomic.Bool
 	watchdogLastReceived atomic.Int64
 	fastPathMu           sync.Mutex
@@ -165,13 +174,19 @@ func New(cfg Config, client *http.Client) *Bridge {
 	if stateBase := parseBaseURL(cfg.ClusterStateURL); stateBase != nil {
 		stateClient = httpx.EnsureSameOriginClient(baseClient, stateBase, clusterStateTimeout, 2)
 	}
+	trustedCIDRs, err := httpx.ParseTrustedProxyCIDRs(cfg.TrustedProxyCIDRs)
+	if err != nil {
+		logx.For("holmesgpt-bridge").Warn("invalid TRUSTED_PROXY_CIDRS; ignoring forwarded headers and trusting RemoteAddr only", "error", err)
+		trustedCIDRs = nil
+	}
 	b := &Bridge{
 		cfg:                   cfg,
 		client:                holmesClient,
 		tgClient:              tgClient,
 		stateClient:           stateClient,
-		runbookLookupFn:       runbook.LookupAlert,
+		runbookSem:            make(chan struct{}, defaultOfflineRunbookConcurrency),
 		offlineRunbookTimeout: defaultOfflineRunbookTimeout,
+		preAuth:               newPreAuthLimiterWithResolver(defaultMaxPreAuthRequests, defaultMaxPreAuthPerIP, defaultMaxPreAuthBytes, defaultMaxPreAuthBytesIP, defaultPreAuthReadDeadline, httpx.NewClientIPResolver(trustedCIDRs)),
 		now:                   timex.SystemClock,
 		webhooksReceived:      map[[2]string]int64{},
 		investigations:        map[[2]string]int64{},

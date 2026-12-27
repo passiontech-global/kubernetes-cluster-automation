@@ -9,12 +9,12 @@ package gitops
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/go-logr/logr"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/flux"
@@ -80,6 +80,7 @@ func (p *fluxKustomizationHealthCheck) maybeNudgeKustomization(ctx context.Conte
 			return
 		}
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameFluxKustomizationHealth)
 	ck := probefw.SelfHealKey(CheckNameFluxKustomizationHealth, key)
 	// The preamble is the shared persisted-cooldown shape
 	// (Deps.HealAllowedPersisted → heal.AllowedVPersisted): the
@@ -99,27 +100,19 @@ func (p *fluxKustomizationHealthCheck) maybeNudgeKustomization(ctx context.Conte
 	// {requestedAt: now}}} merge patch through the closure and
 	// stamps the in-RAM ledger only when the patch lands — a failed
 	// patch must not suppress the next attempt for the window.
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameFluxKustomizationHealth)
 	err := heal.StampPersisted(ctx,
 		kust,
-		func(ctx context.Context, data []byte) error {
-			_, err := heal.PatchObject(ctx, heal.MutationOpts{
-				CS:     p.CS,
-				Obj:    kust,
-				Action: "kustomization-requested-at",
-				Now:    now,
-				Policy: p.Policy,
-			}, func(pctx context.Context) error {
-				_, perr := p.Dyn.Resource(fluxKustomizationGVR).
-					Namespace(kust.GetNamespace()).
-					Patch(pctx, kust.GetName(), types.MergePatchType,
-						data, metav1.PatchOptions{})
-				return perr
-			})
-			return err
-		},
+		p.PersistedDynMergePatchFunc(CheckNameFluxKustomizationHealth, fluxKustomizationGVR, kust, "kustomization-requested-at", now),
 		kube.AnnoFluxRequestedAt, &p.reconcileHealed, ck, now)
 	if err != nil {
+		if errors.Is(err, probefw.ErrHealSuppressed) {
+			return
+		}
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("kustomization requestedAt patch skipped (403)",
+				"kustomization", key, "error", err)
+			return
+		}
 		p.IncError(ctx)
 		log.Error(err, "kustomization requestedAt patch failed",
 			"kustomization", key)
@@ -159,6 +152,7 @@ func (p *fluxKustomizationHealthCheck) nudgeFluxSourceArtifact(ctx context.Conte
 	if src == nil {
 		return
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameFluxKustomizationHealth)
 	ck := probefw.SelfHealKey(CheckNameFluxKustomizationHealth,
 		"source/"+kind+"/"+ns+"/"+name)
 	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Obj: src, AnnoKey: kube.AnnoFluxRequestedAt, Heals: &p.sourceNudgeHealed, Key: ck, Cooldown: fluxKustHealCooldown, Now: now})
@@ -177,26 +171,19 @@ func (p *fluxKustomizationHealthCheck) nudgeFluxSourceArtifact(ctx context.Conte
 	// read. Stamping only requestedAt left the source looking
 	// un-nudged, so every 5m cycle re-bought a heal-budget slot
 	// for the same broken GitRepository.
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameFluxKustomizationHealth)
 	if err := heal.StampPersistedMulti(ctx,
 		src,
-		func(ctx context.Context, data []byte) error {
-			_, err := heal.PatchObject(ctx, heal.MutationOpts{
-				CS:     p.CS,
-				Obj:    src,
-				Action: "flux-source-requested-at",
-				Now:    now,
-				Policy: p.Policy,
-			}, func(pctx context.Context) error {
-				_, perr := p.Dyn.Resource(gvr).Namespace(ns).
-					Patch(pctx, name, types.MergePatchType,
-						data, metav1.PatchOptions{})
-				return perr
-			})
-			return err
-		},
+		p.PersistedDynMergePatchFunc(CheckNameFluxKustomizationHealth, gvr, src, "flux-source-requested-at", now),
 		[]string{kube.AnnoFluxRequestedAt, kube.AnnoLastSourceNudge},
 		&p.sourceNudgeHealed, ck, now); err != nil {
+		if errors.Is(err, probefw.ErrHealSuppressed) {
+			return
+		}
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("flux source requestedAt patch skipped (403)",
+				"source", kind+"/"+ns+"/"+name, "error", err)
+			return
+		}
 		p.IncError(ctx)
 		log.Error(err, "flux source requestedAt patch failed",
 			"source", kind+"/"+ns+"/"+name)

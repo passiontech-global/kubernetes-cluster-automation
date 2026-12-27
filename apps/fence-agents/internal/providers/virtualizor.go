@@ -5,6 +5,7 @@ package providers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -50,10 +51,11 @@ func validateVirtualizorOptions(opts map[string]string) error {
 }
 
 type virtualizorSession struct {
-	client  *fenceprobe.VirtualizorClient
-	apiKey  string
-	apiPass string
-	cache   plugCache
+	client     *fenceprobe.VirtualizorClient
+	apiKey     string
+	apiPass    string
+	warnWriter io.Writer
+	cache      plugCache
 }
 
 func connectVirtualizor(ctx context.Context, opts map[string]string) (fencing.Session, error) {
@@ -81,26 +83,69 @@ func connectVirtualizor(ctx context.Context, opts map[string]string) (fencing.Se
 		}
 	}
 	return &virtualizorSession{
-		client:  client,
-		apiKey:  opts["api-key"],
-		apiPass: opts["api-pass"],
+		client:     client,
+		apiKey:     opts["api-key"],
+		apiPass:    opts["api-pass"],
+		warnWriter: warnWriter,
 	}, nil
 }
 
-func (s *virtualizorSession) send(ctx context.Context, params map[string]string) (map[string]any, error) {
-	q := url.Values{}
-	for k, v := range params {
-		q.Set(k, v)
+// shouldFallbackVirtualizorGET only falls back when the panel explicitly rejects
+// POST as unsupported (405/501). Never fall back on 400/404: a mistyped URL or
+// bad parameter must not leak credentials into GET query logs or risk
+// double-submitting a non-idempotent power mutation.
+func shouldFallbackVirtualizorGET(err error) bool {
+	if err == nil {
+		return false
 	}
-	q.Set("api", "json")
-	q.Set("apikey", s.apiKey)
-	q.Set("apipass", s.apiPass)
+	var coder interface{ HTTPStatus() int }
+	if errors.As(err, &coder) {
+		switch coder.HTTPStatus() {
+		case http.StatusMethodNotAllowed, http.StatusNotImplemented:
+			return true
+		}
+	}
+	return false
+}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.client.BaseURL()+"?"+q.Encode(), nil)
+func (s *virtualizorSession) send(ctx context.Context, params map[string]string) (map[string]any, error) {
+	form := url.Values{}
+	for k, v := range params {
+		form.Set(k, v)
+	}
+	form.Set("api", "json")
+	form.Set("apikey", s.apiKey)
+	form.Set("apipass", s.apiPass)
+
+	encoded := form.Encode()
+	// Prefer POST with form-encoded body so credentials never land in URL query
+	// strings or reverse-proxy access logs. Never retry non-idempotent power
+	// mutations on transport errors or 429/502/503.
+	postReq, err := http.NewRequestWithContext(ctx, http.MethodPost, s.client.BaseURL(), strings.NewReader(encoded))
 	if err != nil {
 		return nil, httpx.StripURLError(err)
 	}
-	_, result, err := fenceprobe.DoJSONObject(s.client.HTTPClient(), req, fenceprobe.DefaultMaxBodyBytes, false)
+	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postReq.Header.Set("Accept", "application/json")
+
+	_, result, err := fenceprobe.DoJSONObjectNoRetry(s.client.HTTPClient(), postReq, fenceprobe.DefaultMaxBodyBytes, false)
+	if err != nil && shouldFallbackVirtualizorGET(err) {
+		w := s.warnWriter
+		if w == nil {
+			if cw, ok := fencing.StderrFromContext(ctx); ok {
+				w = cw
+			}
+		}
+		if w != nil {
+			_, _ = fmt.Fprintln(w, "fence_virtualizor: warning: panel rejected POST power action; falling back to GET")
+		}
+		getReq, gerr := http.NewRequestWithContext(ctx, http.MethodGet, s.client.BaseURL()+"?"+encoded, nil)
+		if gerr != nil {
+			return nil, httpx.StripURLError(gerr)
+		}
+		getReq.Header.Set("Accept", "application/json")
+		_, result, err = fenceprobe.DoJSONObjectNoRetry(s.client.HTTPClient(), getReq, fenceprobe.DefaultMaxBodyBytes, false)
+	}
 	if err != nil {
 		return nil, err
 	}

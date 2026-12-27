@@ -16,6 +16,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 )
 
 const defaultCMRefreshInterval = 30 * time.Second
@@ -166,7 +167,10 @@ func (e *CMExporter) ServeMux() *http.ServeMux {
 
 // Run starts the HTTP metrics server, polls until ctx cancels, and shuts down.
 func (e *CMExporter) Run(ctx context.Context) error {
-	_ = e.RefreshOnce(ctx)
+	if err := e.RefreshOnce(ctx); err != nil {
+		logx.For("kubeutil").Warn("cmexporter: initial refresh failed",
+			"name", e.cfg.Name, "namespace", e.cfg.Namespace, "configmap", e.cfg.StatusConfigMap, "error", err)
+	}
 
 	srv, err := httpx.New(e.cfg.ListenAddr, e.ServeMux(), httpx.Opts{})
 	if err != nil {
@@ -187,7 +191,10 @@ func (e *CMExporter) Run(ctx context.Context) error {
 		case err := <-serveCh:
 			return err
 		case <-ticker.C:
-			_ = e.RefreshOnce(ctx)
+			if err := e.RefreshOnce(ctx); err != nil {
+				logx.For("kubeutil").Warn("cmexporter: periodic refresh failed",
+					"name", e.cfg.Name, "namespace", e.cfg.Namespace, "configmap", e.cfg.StatusConfigMap, "error", err)
+			}
 		}
 	}
 }

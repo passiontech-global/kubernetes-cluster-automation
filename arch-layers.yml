@@ -34,22 +34,60 @@ linters:
     - "-QF*"
     - "-ST1000"
     - "-ST1020"
-  # Keep high-signal gosec rules active on production code (G102, G103, G104,
-  # G106-G112, G114, G118, G122-G123, G201-G203, G303, G305, G307, G401-G403,
-  # G405-G407, G501-G507, G601-G602, G701-G705, G710). Exclude only noisy
-  # host-agent/fs rules (G101, G115, G204, G301, G302, G304, G306, G404).
-  gosec_excludes:
-    - G101
-    - G115
-    - G204
-    - G301
-    - G302
-    - G304
-    - G306
-    - G404
+  # Keep all high-signal gosec rules active repo-wide (including G101, G115,
+  # G204, G301, G302, G304, G306, G404). Legacy noisy exclusions are
+  # path-scoped below under exclusions so new packages (and all of
+  # apps/fence-agents) run with zero gosec rule suppressions.
   exclusions:
     - linters: [errcheck, gosec, perfsprint, unconvert, usestdlibvars, unused]
       path: '_test\.go$'
+    # Legacy path-scoped gosec exclusions (remove once module owners add
+    # targeted fixes or inline //nolint:gosec justifications).
+    - linters: [gosec]
+      path: '^apps/node-host-agent/'
+      text: '^G(101|115|301|302|304):'
+    - linters: [gosec]
+      path: '^apps/node-host-agent/internal/platform/hostexec/hostexec\.go$'
+      text: '^G204:'
+    - linters: [gosec]
+      path: '^apps/node-host-agent/internal/agent/supervisor\.go$'
+      text: '^G404:'
+    - linters: [gosec]
+      path: '^apps/node-host-agent/internal/(envdoc/cmd/genenvdoc/main|subsystem/workerhygiene/wdepstest/helpers|testutil/fs)\.go$'
+      text: '^G306:'
+    - linters: [gosec]
+      path: '^apps/node-automation-controller/cmd/manager/options\.go$'
+      text: '^G404:'
+    - linters: [gosec]
+      path: '^apps/node-automation-controller/internal/shared/periodic\.go$'
+      text: '^G404:'
+    - linters: [gosec]
+      path: '^apps/node-automation-controller/internal/'
+      text: '^G(101|115):'
+    - linters: [gosec]
+      path: '^apps/holmesgpt-bridge/internal/bridge/telegram\.go$'
+      text: '^G115:'
+    - linters: [gosec]
+      path: '^apps/holmesgpt-bridge/internal/runbook/search\.go$'
+      text: '^G304:'
+    - linters: [gosec]
+      path: '^apps/webhook-dispatcher/cmd/dispatcher/config\.go$'
+      text: '^G101:'
+    - linters: [gosec]
+      path: '^apps/webhook-dispatcher/internal/handler/dispatch\.go$'
+      text: '^G115:'
+    - linters: [gosec]
+      path: '^libs/hostkit/(envdoc|fsx|releaseglob)/'
+      text: '^G304:'
+    - linters: [gosec]
+      path: '^libs/hostkit/fsx/multicall\.go$'
+      text: '^G301:'
+    - linters: [gosec]
+      path: '^libs/hostkit/releaseglob/cmd/gengolangci/main\.go$'
+      text: '^G306:'
+    - linters: [gosec]
+      path: '^libs/jinja/(num|view)\.go$'
+      text: '^G115:'
     # Keep leaf allow-list checks (hostkit-stdlib-only, jinja-allowed-deps)
     # active on test files; only exclude app test scaffolding rules.
     - linters: [depguard]

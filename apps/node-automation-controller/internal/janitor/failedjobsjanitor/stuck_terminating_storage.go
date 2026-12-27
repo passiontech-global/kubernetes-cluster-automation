@@ -16,7 +16,9 @@
 package failedjobsjanitor
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -104,17 +106,37 @@ func (j *failedJobsJanitor) processStuckStorage(
 	lists stuckStorageLists,
 	now time.Time,
 	census *pvcCensus,
+	unstuckWrites *int,
 	mark func(kind, ns, name string, terminatingSince *metav1.Time, finalizers []string),
 ) {
 	if census == nil {
 		census = &pvcCensus{}
 	}
+	localWrites := 0
+	if unstuckWrites == nil {
+		unstuckWrites = &localWrites
+	}
+	slices.SortFunc(lists.pvs, func(a, b corev1.PersistentVolume) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	slices.SortFunc(lists.vss, func(a, b unstructured.Unstructured) int {
+		if c := cmp.Compare(a.GetNamespace(), b.GetNamespace()); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.GetName(), b.GetName())
+	})
+	slices.SortFunc(lists.vscs, func(a, b unstructured.Unstructured) int {
+		return cmp.Compare(a.GetName(), b.GetName())
+	})
+
 	for i := range lists.pvs {
 		pv := &lists.pvs[i]
 		if pv.DeletionTimestamp != nil &&
 			now.Sub(pv.DeletionTimestamp.Time) > stuckTerminatingMaxAge &&
 			len(pv.Finalizers) == 1 && pv.Finalizers[0] == pvProtectionFinalizer &&
+			*unstuckWrites < stuckFinalizerUnstickCap &&
 			j.unstickPVProtectionWithCensus(ctx, pv, census) {
+			*unstuckWrites++
 			continue
 		}
 		mark("PersistentVolume", "", pv.Name, pv.DeletionTimestamp, pv.Finalizers)
@@ -124,10 +146,13 @@ func (j *failedJobsJanitor) processStuckStorage(
 		ts := vs.GetDeletionTimestamp()
 		finalizers := vs.GetFinalizers()
 		if ts != nil && now.Sub(ts.Time) > stuckTerminatingMaxAge &&
-			slices.Contains(finalizers, vsBoundProtectionFinalizer) {
+			slices.Contains(finalizers, vsBoundProtectionFinalizer) &&
+			*unstuckWrites < stuckFinalizerUnstickCap {
 			if fullyUnblocked, remaining := j.unstickVolumeSnapshot(ctx, vs, finalizers); fullyUnblocked {
+				*unstuckWrites++
 				continue
-			} else {
+			} else if len(remaining) < len(finalizers) {
+				*unstuckWrites++
 				finalizers = remaining
 			}
 		}
@@ -138,10 +163,13 @@ func (j *failedJobsJanitor) processStuckStorage(
 		ts := vsc.GetDeletionTimestamp()
 		finalizers := vsc.GetFinalizers()
 		if ts != nil && now.Sub(ts.Time) > stuckTerminatingMaxAge &&
-			slices.Contains(finalizers, vscBoundProtectionFinalizer) {
+			slices.Contains(finalizers, vscBoundProtectionFinalizer) &&
+			*unstuckWrites < stuckFinalizerUnstickCap {
 			if fullyUnblocked, remaining := j.unstickVolumeSnapshotContent(ctx, vsc, finalizers); fullyUnblocked {
+				*unstuckWrites++
 				continue
-			} else {
+			} else if len(remaining) < len(finalizers) {
+				*unstuckWrites++
 				finalizers = remaining
 			}
 		}
@@ -177,8 +205,14 @@ func (j *failedJobsJanitor) unstickPVProtectionWithCensus(ctx context.Context, p
 	if err == nil {
 		return false // bound PVC still exists — protection finalizer valid
 	}
+	if apierrors.IsForbidden(err) {
+		log.V(1).Info("SKIP: claimRef PVC lookup forbidden (403) — keeping pv-protection (fail closed)", "pv", pv.Name)
+		return false
+	}
 	if !apierrors.IsNotFound(err) {
-		metrics.IncError(j.queue)
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			metrics.IncError(j.queue)
+		}
 		log.Error(err, "claimRef PVC lookup failed — keeping pv-protection (fail closed)", "pv", pv.Name)
 		return false
 	}
@@ -186,7 +220,7 @@ func (j *failedJobsJanitor) unstickPVProtectionWithCensus(ctx context.Context, p
 	// Gate 4: no VolumeAttachment attached (or unconfirmed detach) for this PV.
 	attached, err, cached := j.vaAttachedToPVWithCensus(ctx, census, pv.Name)
 	if err != nil {
-		if !cached {
+		if !cached && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 			metrics.IncError(j.queue)
 		}
 		log.Error(err, "volumeattachment check failed — keeping pv-protection (fail closed)",
@@ -201,7 +235,7 @@ func (j *failedJobsJanitor) unstickPVProtectionWithCensus(ctx context.Context, p
 	// Gate 5: cluster-wide Pod scan confirms no live pod or dead-node failed pod uses the PVC.
 	inUse, err, cached := j.clusterPodUsesClaimRefWithCensus(ctx, pv.Spec.ClaimRef, census)
 	if err != nil {
-		if !cached {
+		if !cached && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 			metrics.IncError(j.queue)
 		}
 		log.Error(err, "cluster pod scan failed — keeping pv-protection (fail closed)",
@@ -241,7 +275,9 @@ func (j *failedJobsJanitor) unstickPVProtectionWithCensus(ctx context.Context, p
 			log.V(1).Info("SKIP: persistentvolume patch forbidden — keeping pv-protection", "pv", pv.Name, "error", err)
 			return false
 		}
-		metrics.IncError(j.queue)
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			metrics.IncError(j.queue)
+		}
 		log.Error(err, "pv-protection finalizer strip failed", "pv", pv.Name)
 		return false
 	}
@@ -376,7 +412,9 @@ func (j *failedJobsJanitor) unstickSnapshotCounterpart(
 			spec.targetKind, targetDisplay, spec.counterpartLogField, cpDisplay, "error", err)
 		return false, finalizers
 	default:
-		metrics.IncError(j.queue)
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			metrics.IncError(j.queue)
+		}
 		log.Error(err, "counterpart "+spec.counterpartKind+" lookup failed — fail closed",
 			spec.targetKind, targetDisplay, spec.counterpartLogField, cpDisplay)
 		return false, finalizers
@@ -415,7 +453,9 @@ func (j *failedJobsJanitor) unstickSnapshotCounterpart(
 				spec.targetKind, targetDisplay, "error", err)
 			return false, finalizers
 		}
-		metrics.IncError(j.queue)
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			metrics.IncError(j.queue)
+		}
 		log.Error(err, spec.targetLabel+" bound-protection finalizer strip failed",
 			spec.targetKind, targetDisplay)
 		return false, finalizers

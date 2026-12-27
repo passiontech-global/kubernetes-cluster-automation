@@ -4,7 +4,8 @@
 # .github/workflows/ci.yml performs.
 #
 #   shell        bash -n, sh -n and shellcheck over scripts/
-#   go-work      `go work sync` leaves go.work / go.work.sum unchanged
+#   go-work      `go work sync` leaves go.work / go.work.sum and module
+#                go.mod / go.sum files unchanged
 #   ko           ko build for every affected ko app (.ko.yaml ldflags)
 #   govulncheck  govulncheck for every affected module
 #   docker       buildx build for every affected Dockerfile (no push)
@@ -34,7 +35,48 @@ all_gates=(shell go-work ko govulncheck docker)
 scope="${CI_LOCAL_SCOPE:-worktree}"
 
 workdir=$(mktemp -d)
-trap 'rm -rf "$workdir"' EXIT
+gowork_snap=""
+
+list_go_work_files() (
+  shopt -s nullglob
+  local -a matches=(apps/*/go.mod apps/*/go.sum libs/*/go.mod libs/*/go.sum)
+  {
+    printf '%s\n' go.work go.work.sum
+    if [ "${#matches[@]}" -gt 0 ]; then
+      printf '%s\n' "${matches[@]}"
+    fi
+  } | sort -u
+)
+
+restore_go_work() {
+  [ -n "$gowork_snap" ] || return 0
+  local f
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if [ -e "$gowork_snap/existed/$f" ]; then
+      mkdir -p "$(dirname "$f")"
+      cp -p "$gowork_snap/tree/$f" "$f"
+    else
+      rm -f "$f"
+    fi
+  done < <(
+    {
+      if [ -e "$gowork_snap/manifest" ]; then
+        cat "$gowork_snap/manifest"
+      fi
+      list_go_work_files
+    } | sort -u
+  )
+  gowork_snap=""
+}
+
+cleanup() {
+  restore_go_work
+  rm -rf "$workdir"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 skip_requested() {
   local needle
@@ -95,22 +137,55 @@ gate_shell() {
   for f in scripts/*.sh; do
     bash -n "$f"
   done
-  sh -n scripts/gen-golangci.sh
-  shellcheck scripts/*.sh
+  for f in scripts/gen-golangci.sh apps/*/scripts/*.sh; do
+    sh -n "$f"
+  done
+  shellcheck scripts/*.sh apps/*/scripts/*.sh
 }
 
 gate_go_work() {
   # `go work sync` is a no-op under GOWORK=off, which the hooks export.
-  # Check unstaged working-tree diffs and untracked files so legitimately
-  # staged go.work/go.work.sum updates pass pre-commit.
-  env -u GOWORK go work sync
-  local untracked
-  untracked=$(git ls-files --others --exclude-standard -- go.work go.work.sum)
-  if ! git diff --exit-code -- go.work go.work.sum || [ -n "$untracked" ]; then
-    git status --short -- go.work go.work.sum
-    [ -n "$untracked" ] && printf '%s\n' "$untracked"
-    return 1
-  fi
+  # Snapshot go.work, go.work.sum, and every workspace module's go.mod/
+  # go.sum first and restore on return so drift checks never mutate the
+  # developer's working tree.
+  local snap f existed status=0
+  snap=$(mktemp -d "$workdir/gowork.XXXXXX")
+  mkdir -p "$snap/tree" "$snap/existed"
+  list_go_work_files >"$snap/manifest"
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if [ -e "$f" ]; then
+      mkdir -p "$snap/tree/$(dirname "$f")" "$snap/existed/$(dirname "$f")"
+      cp -p "$f" "$snap/tree/$f"
+      touch "$snap/existed/$f"
+    fi
+  done <"$snap/manifest"
+  gowork_snap="$snap"
+
+  env -u GOWORK go work sync || status=$?
+
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    existed=0
+    [ -e "$snap/existed/$f" ] && existed=1
+    if [ "$existed" -eq 1 ] && [ ! -e "$f" ]; then
+      echo "go-work drift: $f would be deleted by 'go work sync'" >&2
+      status=1
+    elif [ "$existed" -eq 0 ] && [ -e "$f" ]; then
+      echo "go-work drift: $f would be created by 'go work sync'" >&2
+      status=1
+    elif [ "$existed" -eq 1 ] && ! cmp -s "$snap/tree/$f" "$f"; then
+      diff -u "$snap/tree/$f" "$f" || true
+      status=1
+    fi
+  done < <(
+    {
+      cat "$snap/manifest"
+      list_go_work_files
+    } | sort -u
+  )
+  restore_go_work
+  return "$status"
 }
 
 gate_ko() {
@@ -124,7 +199,7 @@ gate_ko() {
   while IFS= read -r app; do
     echo "ko: $app"
     ( cd "apps/$app" && KO_DOCKER_REPO=kca-ci.invalid VERSION=ci \
-        ko build --bare --sbom=none --push=false --tarball "$workdir/$app.tar" ./cmd/... )
+        ko build --bare --platform=linux/amd64 --sbom=none --push=false --tarball "$workdir/$app.tar" ./cmd/... )
   done <<<"$apps"
 }
 
@@ -157,9 +232,21 @@ gate_docker() {
     echo "docker: buildx unavailable — CI builds every affected image" >&2
     return 1
   fi
+  # --output type=cacheonly requires a docker-container buildx driver
+  # (matching CI's docker/setup-buildx-action). Detect the active driver
+  # so default `docker` driver setups get a clear error or fallback.
+  local driver
+  driver=$(docker buildx inspect 2>/dev/null | awk '/^Driver:/{print $2; exit}' || true)
+  if [ "$driver" != "docker-container" ]; then
+    echo "docker: note — active buildx driver is '${driver:-unknown}'; '--output type=cacheonly' requires a docker-container builder (create one with: docker buildx create --use --driver docker-container)" >&2
+  fi
   while IFS= read -r app; do
     echo "docker: $app"
-    docker buildx build --output type=cacheonly -f "apps/$app/Dockerfile" .
+    if [ "$driver" = "docker-container" ]; then
+      docker buildx build --output type=cacheonly -f "apps/$app/Dockerfile" .
+    else
+      docker buildx build --load -t "kca-${app}:ci-local" -f "apps/$app/Dockerfile" .
+    fi
   done <<<"$apps"
 }
 

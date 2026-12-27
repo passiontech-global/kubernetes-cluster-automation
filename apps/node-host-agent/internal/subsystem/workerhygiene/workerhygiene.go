@@ -291,6 +291,38 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		Name: "node_host_agent_journald_suppressed_messages_total",
 		Help: "Messages dropped by systemd-journald rate limiting parsed from the cycle journal snapshot, by bounded unit label.",
 	}, []string{"unit"})
+	d.KubeletShutdownInhibitMismatch = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_kubelet_shutdown_inhibit_mismatch",
+		Help: "1 when kubelet shutdownGracePeriod exceeds systemd-logind InhibitDelayMaxSec, inhibitor lock is missing, or shutdown manager failed to start (observe-only).",
+	})
+	d.CgroupMemoryMaxLivelockPods = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_cgroup_memory_max_livelock_pods",
+		Help: "Count of pod cgroups under kubepods.slice experiencing sustained (>=5m) cgroup v2 memory.max direct-reclaim livelock (memory.events:max growth + PSI full avg60 > 40% + oom_kill unchanged).",
+	})
+	d.ContainerdDeprecationCount = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_containerd_deprecation_count",
+		Help: "Count of containerd 2.x config deprecations (version=2, io.containerd.grpc.v1.cri, inline registry.mirrors) plus `ctr deprecations list` hits (observe-only).",
+	})
+	d.RegistryMirrorFallbackTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "node_host_agent_registry_mirror_fallback_total",
+		Help: "Observed containerd hosts.toml silent registry mirror fallback events from journald, labeled by bounded mirror endpoint.",
+	}, []string{"mirror"})
+	d.KubeletEventedPLEGDegraded = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_kubelet_evented_pleg_degraded",
+		Help: "1 when kubelet EventedPLEG metrics or journald report connection/discard stream desync errors (observe-only).",
+	})
+	d.RuntimeClassMissingHandlers = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_runtimeclass_missing_handlers",
+		Help: "Count of node-scheduled RuntimeClass handlers missing from containerd config.toml (observe-only).",
+	})
+	d.BridgeHairpinDisabledPorts = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_bridge_hairpin_disabled_ports",
+		Help: "Count of non-loopback bridge ports under /sys/class/net/*/brport/hairpin_mode with hairpin_mode=0 (observe-only).",
+	})
+	d.HostResolvLoopRisk = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_host_resolv_loop_risk",
+		Help: "1 when host /etc/resolv.conf contains systemd-resolved stub 127.0.0.53 while kubelet resolvConf is unset (observe-only).",
+	})
 
 	h := &Hygiene{Deps: d, envCell: &wdeps.CycleEnv{}}
 	if err := subframe.RegisterAll(reg,
@@ -309,7 +341,12 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		d.CtrUnreferencedBlobsCount, d.CtrUnreferencedBlobsBytes,
 		d.CtrOrphanShimsCount, d.CtrShimRSSGrowthRateBytesPerSec,
 		d.NftablesRulesTotal, d.NftablesSetElementsTotal,
-		d.JournaldSuppressedMessages); err != nil {
+		d.JournaldSuppressedMessages,
+		d.KubeletShutdownInhibitMismatch,
+		d.CgroupMemoryMaxLivelockPods,
+		d.ContainerdDeprecationCount, d.RegistryMirrorFallbackTotal,
+		d.KubeletEventedPLEGDegraded, d.RuntimeClassMissingHandlers,
+		d.BridgeHairpinDisabledPorts, d.HostResolvLoopRisk); err != nil {
 		return nil, fmt.Errorf("register workerhygiene metrics: %w", err)
 	}
 	h.initChecks()

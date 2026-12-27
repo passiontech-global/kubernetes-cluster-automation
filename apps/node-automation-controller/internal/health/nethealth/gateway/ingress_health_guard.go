@@ -115,6 +115,7 @@ type ingressHealthGuardCheck struct {
 	eventCooldown        state.CooldownSet
 	tlsHealCooldown      state.CooldownSet
 	x509Cache            probefw.X509Cache
+	lastGWSecrets        map[types.NamespacedName]bool
 	tlsDriftCadence      probefw.HeavyCadence
 	lastTLSDriftFindings []ingressTLSDriftFinding
 	sawGateways          bool
@@ -175,6 +176,7 @@ func (p *ingressHealthGuardCheck) run(ctx context.Context, sc *probefw.SweepCont
 		if !gwBlocked {
 			p.tlsDriftStreak.Prune(func(string) bool { return false })
 			p.lastTLSDriftFindings = nil
+			p.lastGWSecrets = nil
 			p.x509Cache.Prune(func(string) bool { return false })
 		} else {
 			p.pruneIngressTLSDriftState()
@@ -239,9 +241,16 @@ func (p *ingressHealthGuardCheck) run(ctx context.Context, sc *probefw.SweepCont
 	p.auditLiveTLSServingDrift(ctx, log, now, sortedIngs, gws, gwAvail, gwBlocked, gwHadErr, svcs, svcErr, seenSecrets, secretVerdicts, &tlsDriftRep, &sc.Report, em)
 
 	if !gwBlocked {
+		if !gwAvail || len(gws) == 0 {
+			p.lastGWSecrets = nil
+		}
 		p.x509Cache.Prune(func(k string) bool {
 			ns, name, ok := strings.Cut(k, "/")
-			return ok && seenSecrets[types.NamespacedName{Namespace: ns, Name: name}]
+			if !ok {
+				return false
+			}
+			nn := types.NamespacedName{Namespace: ns, Name: name}
+			return seenSecrets[nn] || p.lastGWSecrets[nn]
 		})
 	}
 

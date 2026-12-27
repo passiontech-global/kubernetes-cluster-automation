@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
@@ -248,7 +250,11 @@ func podMemoryCurrent(d *wdeps.Deps, rel string) int64 {
 	if rel == "" {
 		return 0
 	}
-	data, err := os.ReadFile(filepath.Join(d.Cfg.Runtime.CgroupRoot, rel, "memory.current"))
+	p, err := procfs.JoinConfinedHostPath(d.Cfg.Runtime.CgroupRoot, filepath.Join(rel, "memory.current"))
+	if err != nil {
+		return 0
+	}
+	data, err := os.ReadFile(p)
 	if err != nil {
 		return 0
 	}
@@ -353,8 +359,8 @@ func (c *PSIThrashCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckPSIThrash, "inconclusive")
 		return
 	}
-	victim, mem := highestRSSPod(c.d, e.Pods, pids)
-	if victim == nil {
+	candidates := rankedRSSPods(c.d, e.Pods, pids)
+	if len(candidates) == 0 {
 		// No eligible victim above the memory floor — latch only;
 		// the kernel OOM verdict then stands (nothing ours worth
 		// giving it).
@@ -366,39 +372,45 @@ func (c *PSIThrashCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckPSIThrash, "abort")
 		return
 	}
-	// L1↔L3 hold: check maintenance BEFORE spending the cooldown
-	// budget so a drain does not burn last-psi-evict.
+	// L1↔L3 hold: check maintenance BEFORE attempting eviction so a
+	// drain does not burn last-psi-evict.
 	if c.d.CycleHoldLocalAction(ctx, e) {
 		c.d.State.AppendLog("cleanup: psi-memory-thrash evict held — " +
 			"cluster maintenance in progress")
 		c.d.CycleResult(wdeps.CheckPSIThrash, "ok")
 		return
 	}
-	if !c.d.State.RateTrySpend("last-psi-evict", psiEvictInterval) {
+	if !c.d.State.RateOK("last-psi-evict", psiEvictInterval) {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: psi-memory-thrash victim %s/%s mem=%d - in evict cooldown (<15m), skip",
-			victim.Namespace, victim.Name, mem))
+			candidates[0].pod.Namespace, candidates[0].pod.Name, candidates[0].mem))
 		c.d.CycleResult(wdeps.CheckPSIThrash, "ok")
 		return
 	}
-	// Budget spent atomically BEFORE the eviction (rate_spend
-	// parity). policy/v1 Eviction — NOT a raw pod delete: the
-	// apiserver enforces the victim's PodDisruptionBudget
-	// atomically, so a PDB-protected pod is refused instead of
-	// silently disrupted. The UID precondition closes the
-	// listing→evict race: a same-name pod is a different object and
-	// the apiserver refuses (kubeutil.EvictPodV1).
-	ev := kubeutil.EvictPodV1(victim)
-	if err := c.d.Cfg.Client.PolicyV1().Evictions(victim.Namespace).
-		Evict(ctx, ev); err != nil {
+	// Walk ranked candidates: skip HTTP 429 (PDB-blocked) victims so a
+	// PDB-protected top consumer never starves eviction of #2, and spend
+	// the 15m cooldown ONLY on eviction success.
+	for _, cand := range candidates {
+		ev := kubeutil.EvictPodV1(cand.pod)
+		err := c.d.Cfg.Client.PolicyV1().Evictions(cand.pod.Namespace).Evict(ctx, ev)
+		if err == nil {
+			c.d.State.RateSpend("last-psi-evict")
+			c.d.State.AppendLog(fmt.Sprintf(
+				"ACTION: psi-memory-thrash evicted pod %s/%s - mem=%d bytes, psi_full_avg60=%.1f mem_free=%.3f",
+				cand.pod.Namespace, cand.pod.Name, cand.mem, avg60, free))
+			c.d.Actions.WithLabelValues(wdeps.CheckPSIThrash, "pod_evict").Inc()
+			break
+		}
+		if apierrors.IsTooManyRequests(err) {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: psi-memory-thrash evict %s/%s blocked by PDB (429): %v — trying next candidate",
+				cand.pod.Namespace, cand.pod.Name, err))
+			continue
+		}
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: psi-memory-thrash evict %s/%s failed: %v",
-			victim.Namespace, victim.Name, err))
-	} else {
-		c.d.State.AppendLog(fmt.Sprintf(
-			"ACTION: psi-memory-thrash evicted pod %s/%s - mem=%d bytes, psi_full_avg60=%.1f mem_free=%.3f",
-			victim.Namespace, victim.Name, mem, avg60, free))
-		c.d.Actions.WithLabelValues(wdeps.CheckPSIThrash, "pod_evict").Inc()
+			cand.pod.Namespace, cand.pod.Name, err))
+		break
 	}
 	c.d.CycleResult(wdeps.CheckPSIThrash, "ok")
 }

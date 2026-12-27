@@ -15,6 +15,7 @@ package volumeattachmentcleaner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -84,7 +85,9 @@ func (c *volumeAttachmentCleaner) stuckTerminatingNodeDead(ctx context.Context,
 		if pr := livePods[node.Name]; !pr.reported {
 			pr.reported = true
 			livePods[node.Name] = pr
-			metrics.IncError(c.queue)
+			if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+				metrics.IncError(c.queue)
+			}
 		}
 		log.Error(err, "pod list failed — keeping stuck VA finalizers (fail closed)",
 			"node", node.Name)
@@ -136,11 +139,6 @@ func (c *volumeAttachmentCleaner) stripFinalizersExec(ctx context.Context,
 		}
 	}
 	now := c.now.Now()
-	log.Info("PATCH-FINALIZERS: stuck VolumeAttachment on a dead node — stripping attacher finalizers to free the volume",
-		"va", va.Name, "node", va.Spec.NodeName,
-		"pv", ptr.Deref(va.Spec.Source.PersistentVolumeName, "?"),
-		"terminatingFor", now.Sub(va.DeletionTimestamp.Time).Truncate(time.Minute),
-		"finalizers", va.Finalizers, "keeping", kept)
 	payload, err := kube.MergePatchFinalizers(va.ResourceVersion, kept)
 	if err != nil {
 		return false, err
@@ -169,7 +167,9 @@ func (c *volumeAttachmentCleaner) stripFinalizersExec(ctx context.Context,
 				"va", va.Name, "node", va.Spec.NodeName)
 			return false, nil
 		}
-		metrics.IncError(c.queue)
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			metrics.IncError(c.queue)
+		}
 		log.Error(err, "stuck volumeattachment finalizer strip failed",
 			"va", va.Name, "node", va.Spec.NodeName)
 		return false, err
@@ -177,6 +177,11 @@ func (c *volumeAttachmentCleaner) stripFinalizersExec(ctx context.Context,
 	if !executed {
 		return false, nil
 	}
+	log.Info("PATCH-FINALIZERS: stuck VolumeAttachment on a dead node — stripping attacher finalizers to free the volume",
+		"va", va.Name, "node", va.Spec.NodeName,
+		"pv", ptr.Deref(va.Spec.Source.PersistentVolumeName, "?"),
+		"terminatingFor", now.Sub(va.DeletionTimestamp.Time).Truncate(time.Minute),
+		"finalizers", va.Finalizers, "keeping", kept)
 	metrics.VolumeAttachmentFinalizersRemovedTotal.
 		WithLabelValues(va.Spec.NodeName).Inc()
 	// The counter is never decremented by its own code path — the
@@ -328,7 +333,9 @@ func (c *volumeAttachmentCleaner) podsUsingVolume(ctx context.Context,
 		if !pr.reported {
 			pr.reported = true
 			nodePods[node] = pr
-			metrics.IncError(c.queue)
+			if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+				metrics.IncError(c.queue)
+			}
 		}
 		log.Error(pr.err, "pod list failed — keeping stuck VA finalizers (fail closed)",
 			"node", node)
@@ -384,7 +391,9 @@ func (c *volumeAttachmentCleaner) pvcBoundVolume(ctx context.Context,
 		if !pr.reported {
 			pr.reported = true
 			pvcPVs[key] = pr
-			metrics.IncError(c.queue)
+			if ctx.Err() == nil && !errors.Is(pr.err, context.Canceled) {
+				metrics.IncError(c.queue)
+			}
 		}
 		log.Error(pr.err, "pvc lookup failed — keeping stuck VA finalizers (fail closed)",
 			"pvc", key)
@@ -421,7 +430,9 @@ func (c *volumeAttachmentCleaner) volumeOnNode(ctx context.Context,
 		if !pr.reported {
 			pr.reported = true
 			pvNames[pvName] = pr
-			metrics.IncError(c.queue)
+			if ctx.Err() == nil && !errors.Is(pr.err, context.Canceled) {
+				metrics.IncError(c.queue)
+			}
 		}
 		log.Error(pr.err, "pv lookup failed — keeping stuck VA finalizers (fail closed)",
 			"pv", pvName)

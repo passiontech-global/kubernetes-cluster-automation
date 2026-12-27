@@ -2,8 +2,13 @@
 package jinja
 
 import (
+	"regexp/syntax"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
+
+	yaml3 "go.yaml.in/yaml/v3"
 )
 
 // renderBounded runs Render on a goroutine so a regression that
@@ -45,4 +50,65 @@ func branchingCycle() *List {
 	l := &List{}
 	l.V = []any{l, l}
 	return l
+}
+
+// Test-only convenience wrappers kept out of production files.
+
+func yamlValueAt(v any, depth int, steps *int) (*yaml3.Node, error) {
+	bytes := 1
+	return yamlValueBudgetAt(v, depth, steps, &bytes)
+}
+
+func writeJSONString(s string, b *strings.Builder) {
+	_ = writeJSONStringBounded(s, b, 0)
+}
+
+func splitWS(s string) []any {
+	var out []any
+	for f := range strings.FieldsSeq(s) {
+		out = append(out, f)
+	}
+	return out
+}
+
+func filterUnique(v any) (any, error) {
+	return filterUniqueBudget(v, new(int), new(int))
+}
+
+func filterDifference(v any, args []any) (any, error) {
+	return filterDifferenceBudget(v, args, new(int), new(int))
+}
+
+func filterUnion(v any, args []any) (any, error) {
+	return filterUnionBudget(v, args, new(int), new(int))
+}
+
+func appendUnique(out, items []any, limit int, filter string) ([]any, error) {
+	return appendUniqueBudget(out, items, limit, filter, new(int))
+}
+
+func runTest(name string, v any, args []any) (bool, error) {
+	return runTestInScope(name, v, args, nil)
+}
+
+func newSortKey(v any) sortKey {
+	var steps int
+	sk, err := newSortKeyAt(v, true, 0, &steps)
+	if err != nil {
+		return sortKey{rank: 3, str: Stringify(v)}
+	}
+	return sk
+}
+
+func classifyRegexReplace(pat string, hasExpand bool) (mode int, lit string, isLit, isEmpty, isLinePrefix bool) {
+	if !hasExpand && !strings.ContainsAny(pat, `^$\.*+?()[]{}|`) {
+		if utf8.ValidString(pat) && pat != "" && !strings.ContainsRune(pat, utf8.RuneError) {
+			return regexLeftFree, pat, true, false, false
+		}
+	}
+	ast, err := syntax.Parse(pat, syntax.Perl)
+	if err != nil {
+		return regexLeftFull, "", false, false, false
+	}
+	return classifyRegexReplaceAST(pat, ast, hasExpand)
 }

@@ -7,6 +7,9 @@
 package guards
 
 import (
+	"cmp"
+	"slices"
+
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
@@ -53,19 +56,25 @@ func evictablePodOnNode(p *corev1.Pod) bool {
 //
 // Pids are attributed to pods via the same /proc/<pid>/cgroup uid
 // extraction the zombie check uses.
-func highestRSSPod(d *wdeps.Deps, pods []corev1.Pod, pids []int) (victim *corev1.Pod, mem int64) {
-	type candidate struct {
-		pod       *corev1.Pod
-		mem       int64
-		preferred bool // Burstable/BestEffort && !StatefulSet-owned
-	}
-	byUID := map[string]*candidate{}
+type psiCandidate struct {
+	pod       *corev1.Pod
+	mem       int64
+	preferred bool // Burstable/BestEffort && !StatefulSet-owned
+}
+
+// rankedRSSPods returns all eligible eviction candidates >= MinEvictMemBytes
+// ordered with preferred (non-Guaranteed, non-StatefulSet) pods first, then
+// descending by pod cgroup memory.current, tie-broken by namespace/name.
+// Ranking allows callers to skip a PDB-blocked (HTTP 429) #1 candidate and
+// evict #2 without starving the node.
+func rankedRSSPods(d *wdeps.Deps, pods []corev1.Pod, pids []int) []psiCandidate {
+	byUID := map[string]*psiCandidate{}
 	for i := range pods {
 		p := &pods[i]
 		if !evictablePodOnNode(p) {
 			continue
 		}
-		byUID[string(p.UID)] = &candidate{
+		byUID[string(p.UID)] = &psiCandidate{
 			pod: p,
 			// Guaranteed QoS (or empty — the API always sets the
 			// class on real pods; empty only shows in tests) is
@@ -77,7 +86,7 @@ func highestRSSPod(d *wdeps.Deps, pods []corev1.Pod, pids []int) (victim *corev1
 		}
 	}
 	if len(byUID) == 0 || len(pids) == 0 {
-		return nil, 0
+		return nil
 	}
 	// One pod cgroup read per pod — memory.current already accounts
 	// every container in the pod, so per-pid reads would only repeat
@@ -101,26 +110,37 @@ func highestRSSPod(d *wdeps.Deps, pods []corev1.Pod, pids []int) (victim *corev1
 			}
 		}
 	}
+	var ranked []psiCandidate
 	for uid, rel := range relByUID {
 		if c, ok := byUID[uid]; ok {
 			c.mem = podMemoryCurrent(d, rel)
-		}
-	}
-	// Tiered selection: preferred candidates first; only when none
-	// clears the memory floor does the fallback tier compete.
-	for _, wantPreferred := range []bool{true, false} {
-		var best *candidate
-		for _, c := range byUID {
-			if c.preferred != wantPreferred || c.mem < MinEvictMemBytes {
-				continue
-			}
-			if best == nil || c.mem > best.mem {
-				best = c
+			if c.mem >= MinEvictMemBytes {
+				ranked = append(ranked, *c)
 			}
 		}
-		if best != nil {
-			return best.pod, best.mem
-		}
 	}
-	return nil, 0
+	slices.SortFunc(ranked, func(a, b psiCandidate) int {
+		if a.preferred != b.preferred {
+			if a.preferred {
+				return -1
+			}
+			return 1
+		}
+		if c := cmp.Compare(b.mem, a.mem); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.pod.Namespace, b.pod.Namespace); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.pod.Name, b.pod.Name)
+	})
+	return ranked
+}
+
+func highestRSSPod(d *wdeps.Deps, pods []corev1.Pod, pids []int) (victim *corev1.Pod, mem int64) {
+	ranked := rankedRSSPods(d, pods, pids)
+	if len(ranked) == 0 {
+		return nil, 0
+	}
+	return ranked[0].pod, ranked[0].mem
 }

@@ -24,13 +24,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/netip"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -44,11 +47,27 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fenceprobe"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
 const (
 	// CheckNameFenceReadinessGuard is the registry check name for fence-readiness-guard.
 	CheckNameFenceReadinessGuard = "fence-readiness-guard"
+
+	// EnvFenceAllowedSecretNamespaces is an optional comma-separated allowlist
+	// of Secret namespaces that FAR templates may reference cross-namespace.
+	// Empty by default (same-namespace Secret references only).
+	EnvFenceAllowedSecretNamespaces = "NODE_AUTOMATION_FENCE_ALLOWED_SECRET_NAMESPACES"
+
+	// EnvFenceAllowedCADirs is a comma-separated allowlist of absolute mounted
+	// CA directories permitted for fence provider ca-file parameters.
+	EnvFenceAllowedCADirs = "NODE_AUTOMATION_FENCE_ALLOWED_CA_DIRS"
+
+	// EnvRedfishSessionCapacity configures the fallback Redfish BMC session
+	// table capacity used when the BMC does not advertise MaxSessions.
+	EnvRedfishSessionCapacity = "NODE_AUTOMATION_REDFISH_SESSION_CAPACITY"
+
+	defaultFenceAllowedCADirs = "/etc/ssl/certs,/var/run/secrets/kubernetes.io/serviceaccount"
 
 	fenceReasonMissingNodeMapping  = fencecfg.ReasonMissingNodeMapping
 	fenceReasonMissingSecret       = fencecfg.ReasonMissingSecret
@@ -80,19 +99,25 @@ func init() {
 }
 
 type fenceReadinessGuard struct {
-	newLister               fencecfg.ClientFactory
-	escCooldown             state.CooldownSet
-	nhcBreakerEnabled       bool
-	heavyCadence            probefw.HeavyCadence
-	lastFenceBlocked        bool
-	lastFenceFindings       []fenceFinding
-	nhcPostureEmitted       state.GaugeLedger[string]
-	lastNHCBlocked          bool
-	lastNHCPostureFindings  []nhcPostureFinding
-	nhcBreakerPausedEmitted state.GaugeLedger[string]
-	prevWorkerReady         map[string]bool
-	notReadyFlipAt          map[string]time.Time
-	nhcCleanSince           time.Time
+	newLister                fencecfg.ClientFactory
+	allowedSecretNS          map[string]bool
+	allowedCADirs            []string
+	redfishDefaultSessionCap int
+	redfishAllowLoopbackTest bool
+	escCooldown              state.CooldownSet
+	nhcBreakerEnabled        bool
+	heavyCadence             probefw.HeavyCadence
+	lastFenceBlocked         bool
+	lastFenceFindings        []fenceFinding
+	lastFenceSecretForbidden map[string]bool
+	redfishNearFullEmitted   state.GaugeLedger[string]
+	nhcPostureEmitted        state.GaugeLedger[string]
+	lastNHCBlocked           bool
+	lastNHCPostureFindings   []nhcPostureFinding
+	nhcBreakerPausedEmitted  state.GaugeLedger[string]
+	prevWorkerReady          map[string]bool
+	notReadyFlipAt           map[string]time.Time
+	nhcCleanSince            time.Time
 }
 
 // NewFenceReadinessGuardCheck constructs the fence-readiness-guard check
@@ -100,15 +125,24 @@ type fenceReadinessGuard struct {
 // NHC global partition pause breaker).
 func NewFenceReadinessGuardCheck(d *probefw.Deps) probefw.Check {
 	g := &fenceReadinessGuard{
-		newLister:         fencecfg.NewClient,
-		nhcBreakerEnabled: envx.Gate(EnvNHCCircuitBreakerEnabled, false),
+		newLister:                newHardenedFenceClient,
+		allowedSecretNS:          parseFenceCSVSet(envx.String(EnvFenceAllowedSecretNamespaces, "")),
+		allowedCADirs:            parseFenceAllowedCADirs(envx.String(EnvFenceAllowedCADirs, defaultFenceAllowedCADirs)),
+		redfishDefaultSessionCap: min(10000, max(1, envx.Int(EnvRedfishSessionCapacity, defaultRedfishSessionCapacity))),
+		nhcBreakerEnabled:        envx.Gate(EnvNHCCircuitBreakerEnabled, false),
 	}
 	return newFenceReadinessGuardCheckWithFactory(d, g)
 }
 
 func newFenceReadinessGuardCheckWithFactory(d *probefw.Deps, g *fenceReadinessGuard) probefw.Check {
 	if g.newLister == nil {
-		g.newLister = fencecfg.NewClient
+		g.newLister = newHardenedFenceClient
+	}
+	if len(g.allowedCADirs) == 0 {
+		g.allowedCADirs = parseFenceAllowedCADirs(defaultFenceAllowedCADirs)
+	}
+	if g.redfishDefaultSessionCap <= 0 {
+		g.redfishDefaultSessionCap = defaultRedfishSessionCapacity
 	}
 	if g.heavyCadence.Interval <= 0 && g.heavyCadence.Cycles <= 0 {
 		g.heavyCadence.Interval = probefw.HeavyScanInterval
@@ -127,13 +161,116 @@ func newFenceReadinessGuardCheckWithFactory(d *probefw.Deps, g *fenceReadinessGu
 	})
 }
 
+func newPublicOnlyFenceHTTPClient() *http.Client {
+	tr := httpx.PooledTransport(4, nil)
+	tr.Proxy = nil
+	tr.DialContext = httpx.NewSSRFSafeDialContext(nil, nil)
+	return &http.Client{
+		Timeout:   fenceProviderCallTimeout,
+		Transport: tr,
+	}
+}
+
+func newHardenedFenceClient(provider string, params map[string]string) (fenceprobe.StatusLister, error) {
+	switch provider {
+	case fenceProviderContabo:
+		return fenceprobe.NewContaboClient(fenceprobe.ContaboConfig{
+			APIURL:       params["api-url"],
+			AuthURL:      params["auth-url"],
+			ClientID:     params["client-id"],
+			ClientSecret: params["client-secret"],
+			Username:     params["username"],
+			Password:     params["password"],
+			Timeout:      fenceProviderCallTimeout,
+			HTTPClient:   newPublicOnlyFenceHTTPClient(),
+			AuthClient:   newPublicOnlyFenceHTTPClient(),
+		})
+	case fenceProviderDatahub:
+		return fenceprobe.NewDatahubClient(fenceprobe.DatahubConfig{
+			APIURL:     params["api-url"],
+			APIKey:     params["api-key"],
+			Timeout:    fenceProviderCallTimeout,
+			HTTPClient: newPublicOnlyFenceHTTPClient(),
+		})
+	case fenceProviderVirtualizr:
+		return fenceprobe.NewVirtualizorClient(fenceprobe.VirtualizorConfig{
+			APIURL:                 params["api-url"],
+			APIKey:                 params["api-key"],
+			APIPass:                params["api-pass"],
+			Insecure:               params["insecure"],
+			CAFile:                 params["ca-file"],
+			Timeout:                fenceProviderCallTimeout,
+			BlockLoopbackLinkLocal: true,
+		})
+	default:
+		return nil, fmt.Errorf("unsupported fence provider %q", provider)
+	}
+}
+
+func parseFenceCSVSet(raw string) map[string]bool {
+	var out map[string]bool
+	for item := range strings.SplitSeq(raw, ",") {
+		s := strings.TrimSpace(item)
+		if s == "" {
+			continue
+		}
+		if out == nil {
+			out = map[string]bool{}
+		}
+		out[s] = true
+	}
+	return out
+}
+
+func parseFenceAllowedCADirs(raw string) []string {
+	var dirs []string
+	for item := range strings.SplitSeq(raw, ",") {
+		s := strings.TrimSpace(item)
+		if s == "" || !filepath.IsAbs(s) || slices.Contains(strings.Split(s, "/"), "..") {
+			continue
+		}
+		cleaned := filepath.Clean(s)
+		if !slices.Contains(dirs, cleaned) {
+			dirs = append(dirs, cleaned)
+		}
+	}
+	return dirs
+}
+
+func validateFenceSecretRefs(tmplNS, tmplKey, provider string, refs []fencecfg.SecretRef, allowedNS map[string]bool) error {
+	expectedNS := cmp.Or(strings.TrimSpace(tmplNS), metav1.NamespaceDefault)
+	for _, ref := range refs {
+		ns := cmp.Or(strings.TrimSpace(ref.Namespace), expectedNS)
+		if ns != expectedNS && !allowedNS[ns] {
+			return fmt.Errorf("%w: template %s (%s) cross-namespace Secret ref %s/%s rejected (must match template namespace %s)",
+				fencecfg.ErrCrossNamespaceSecret, tmplKey, provider, ns, ref.Name, expectedNS)
+		}
+	}
+	return nil
+}
+
+func validateFenceCAFilePath(raw string, allowedDirs []string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.ContainsRune(trimmed, '\x00') {
+		return "", errors.New("ca-file path contains NUL byte")
+	}
+	if slices.Contains(strings.Split(trimmed, "/"), "..") || strings.Contains(trimmed, "\\") {
+		return "", fmt.Errorf("ca-file %q must not contain path traversal segments", trimmed)
+	}
+	return fencecfg.ValidateCAFilePath(trimmed, allowedDirs...)
+}
+
 type fenceFinding struct {
-	tmplObj  *unstructured.Unstructured
-	template string
-	node     string
-	provider string
-	reason   string
-	detail   string
+	tmplObj     *unstructured.Unstructured
+	template    string
+	node        string
+	provider    string
+	reason      string
+	eventReason string
+	detail      string
 }
 
 func (g *fenceReadinessGuard) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
@@ -173,11 +310,12 @@ func (g *fenceReadinessGuard) run(ctx context.Context, sc *probefw.SweepContext)
 	}
 
 	var (
-		ranHeavyScan  bool
-		fenceScanErr  error
-		nhcPostureErr error
-		nhcPostureRep probefw.SweepReport
-		nhcBreakerRep probefw.SweepReport
+		ranHeavyScan   bool
+		fenceScanErr   error
+		nhcPostureErr  error
+		redfishNearRep probefw.SweepReport
+		nhcPostureRep  probefw.SweepReport
+		nhcBreakerRep  probefw.SweepReport
 	)
 
 	g.heavyCadence.RunIn(ctx, sc.Now, func() probefw.Result {
@@ -186,14 +324,17 @@ func (g *fenceReadinessGuard) run(ctx context.Context, sc *probefw.SweepContext)
 
 		// 1. FAR template readiness scan (when FenceAgentsRemediationTemplate exists).
 		var fFindings []fenceFinding
+		var fSecretForbidden map[string]bool
 		var fBlocked bool
-		fFindings, fBlocked, fenceScanErr = g.scanFenceReadiness(ctx, sc, readyWkrs, nerr)
+		fFindings, fSecretForbidden, fBlocked, fenceScanErr = g.scanFenceReadiness(ctx, sc, readyWkrs, nerr)
 		if fenceScanErr == nil {
 			g.lastFenceBlocked = fBlocked
 			if !fBlocked {
 				g.lastFenceFindings = fFindings
+				g.lastFenceSecretForbidden = fSecretForbidden
 			} else {
 				g.lastFenceFindings = nil
+				g.lastFenceSecretForbidden = nil
 			}
 		}
 
@@ -223,11 +364,14 @@ func (g *fenceReadinessGuard) run(ctx context.Context, sc *probefw.SweepContext)
 	switch {
 	case fenceScanErr != nil:
 		sc.CarryAsInfra("fence readiness scan error", fenceScanErr)
+		redfishNearRep.CarryLedgerTo(&g.redfishNearFullEmitted, "fence readiness scan error", nil, nil)
 	case g.lastFenceBlocked:
 		sc.CarryLedger("FenceAgentsRemediationTemplate list blocked")
+		redfishNearRep.CarryLedgerTo(&g.redfishNearFullEmitted, "FenceAgentsRemediationTemplate list blocked", nil, nil)
 	default:
-		g.recordFindings(ctx, sc, g.lastFenceFindings, ranHeavyScan)
+		g.recordFindings(ctx, sc, &redfishNearRep, g.lastFenceFindings, ranHeavyScan)
 	}
+	redfishNearRep.Close(&g.redfishNearFullEmitted, redfishSessionTableNearFullGauge.DeleteLabelValues)
 
 	switch {
 	case nhcPostureErr != nil:
@@ -264,20 +408,20 @@ func (g *fenceReadinessGuard) scanFenceReadiness(
 	sc *probefw.SweepContext,
 	readyWorkers []corev1.Node,
 	nodesErr error,
-) (findings []fenceFinding, blocked bool, infraErr error) {
+) (findings []fenceFinding, secretForbidden map[string]bool, blocked bool, infraErr error) {
 	templates, avail, blocked := sc.Deps.ListOptionalCRD(ctx, sc.Log, k8smeta.GVRFenceAgentsRemediationTemplate, probefw.OptionalCRDOpts{
 		Kind:   "FenceAgentsRemediationTemplate",
 		Rep:    &sc.Report,
 		Ledger: sc.Check.Emitted(),
 	})
 	if blocked {
-		return nil, true, nil
+		return nil, nil, true, nil
 	}
 	if !avail || len(templates) == 0 {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 	if nodesErr != nil {
-		return nil, false, nodesErr
+		return nil, nil, false, nodesErr
 	}
 
 	parsedTemplates := fencecfg.ParseTemplates(templates)
@@ -326,8 +470,33 @@ func (g *fenceReadinessGuard) scanFenceReadiness(
 			mappedWorkers = append(mappedWorkers, w)
 		}
 
-		params, err := fencecfg.ResolveCredentials(ctx, getSecret, tmpl, secretCache)
+		tmplNS := ""
+		if tmpl.Obj != nil {
+			tmplNS = tmpl.Obj.GetNamespace()
+		}
+		if secErr := validateFenceSecretRefs(tmplNS, tmpl.Key, tmpl.Provider, tmpl.SecretRefs, g.allowedSecretNS); secErr != nil {
+			findings = append(findings, fenceFinding{
+				tmplObj:  tmpl.Obj,
+				template: tmpl.Key,
+				node:     "",
+				provider: tmpl.Provider,
+				reason:   fenceReasonMissingSecret,
+				detail:   secErr.Error(),
+			})
+			continue
+		}
+
+		params, err := fencecfg.ResolveCredentialsWithAllowedNamespaces(ctx, getSecret, tmpl, secretCache, g.allowedSecretNS)
 		if err != nil {
+			if errors.Is(err, fencecfg.ErrSecretForbidden) {
+				sc.Log.V(1).Info("SKIP: fence template credential secret read forbidden (403 RBAC)",
+					"template", tmpl.Key, "provider", tmpl.Provider, "error", err)
+				if secretForbidden == nil {
+					secretForbidden = map[string]bool{}
+				}
+				secretForbidden[tmpl.Key] = true
+				continue
+			}
 			if fencecfg.IsSecretConfigError(err) {
 				findings = append(findings, fenceFinding{
 					tmplObj:  tmpl.Obj,
@@ -339,7 +508,21 @@ func (g *fenceReadinessGuard) scanFenceReadiness(
 				})
 				continue
 			}
-			return nil, false, err
+			return nil, nil, false, err
+		}
+
+		if caFile, caErr := validateFenceCAFilePath(params["ca-file"], g.allowedCADirs); caErr != nil {
+			findings = append(findings, fenceFinding{
+				tmplObj:  tmpl.Obj,
+				template: tmpl.Key,
+				node:     "",
+				provider: tmpl.Provider,
+				reason:   fenceReasonMissingSecret,
+				detail:   fmt.Sprintf("template %s (%s) invalid ca-file: %v", tmpl.Key, tmpl.Provider, caErr),
+			})
+			continue
+		} else if caFile != "" {
+			params["ca-file"] = caFile
 		}
 
 		lister, err := g.newLister(tmpl.Provider, params)
@@ -403,17 +586,24 @@ func (g *fenceReadinessGuard) scanFenceReadiness(
 		}
 	}
 
-	redfishFindings, redfishErr := g.scanRedfishReadiness(ctx, sc, templates, readyWorkers, getSecret, secretCache)
+	redfishFindings, redfishForbidden, redfishErr := g.scanRedfishReadiness(ctx, sc, templates, readyWorkers, getSecret, secretCache)
 	if redfishErr != nil {
-		return nil, false, redfishErr
+		return nil, nil, false, redfishErr
 	}
 	findings = append(findings, redfishFindings...)
+	for k := range redfishForbidden {
+		if secretForbidden == nil {
+			secretForbidden = map[string]bool{}
+		}
+		secretForbidden[k] = true
+	}
 
-	return findings, false, nil
+	return findings, secretForbidden, false, nil
 }
 
-func (g *fenceReadinessGuard) recordFindings(ctx context.Context, sc *probefw.SweepContext, findings []fenceFinding, emitSideEffects bool) {
+func (g *fenceReadinessGuard) recordFindings(ctx context.Context, sc *probefw.SweepContext, redfishNearRep *probefw.SweepReport, findings []fenceFinding, emitSideEffects bool) {
 	seen := make(map[string]bool, len(findings))
+	seenRedfishNear := map[string]bool{}
 	for _, f := range findings {
 		tupleKey := f.template + "\x00" + f.node + "\x00" + f.provider + "\x00" + f.reason
 		if seen[tupleKey] {
@@ -421,6 +611,11 @@ func (g *fenceReadinessGuard) recordFindings(ctx context.Context, sc *probefw.Sw
 		}
 		seen[tupleKey] = true
 		sc.Emit(tupleKey, []string{f.template, f.node, f.provider, f.reason}, f.detail)
+		if f.reason == fenceReasonSessionTableNearFull && redfishNearRep != nil {
+			rk := f.template + "\x00" + f.node
+			seenRedfishNear[rk] = true
+			redfishNearRep.Flag(redfishSessionTableNearFullGauge, rk, []string{f.template, f.node})
+		}
 
 		if !emitSideEffects {
 			sc.TrackFirstSeen("escalate/" + tupleKey)
@@ -428,6 +623,7 @@ func (g *fenceReadinessGuard) recordFindings(ctx context.Context, sc *probefw.Sw
 		}
 
 		if sc.Events != nil && !sc.Events.Capped() && f.tmplObj != nil {
+			evReason := cmp.Or(f.eventReason, fenceEventReason)
 			sc.Events.Emit(ctx, "fence."+tupleKey, k8sevents.WarningEvent{
 				Namespace: f.tmplObj.GetNamespace(),
 				Regarding: corev1.ObjectReference{
@@ -437,7 +633,7 @@ func (g *fenceReadinessGuard) recordFindings(ctx context.Context, sc *probefw.Sw
 					Name:       f.tmplObj.GetName(),
 					UID:        f.tmplObj.GetUID(),
 				},
-				Reason: fenceEventReason,
+				Reason: evReason,
 				Note:   f.detail,
 			})
 		}
@@ -462,7 +658,7 @@ func (g *fenceReadinessGuard) recordFindings(ctx context.Context, sc *probefw.Sw
 			switch f.reason {
 			case fenceReasonMissingSecret, fenceReasonAuthFailed, fenceReasonInstanceAmbiguous, fenceReasonTemplateAmbiguous, fenceReasonSessionFull:
 				severity = "critical"
-			case fenceReasonIPDrift, fenceReasonCertExpiring:
+			case fenceReasonIPDrift, fenceReasonCertExpiring, fenceReasonSessionTableNearFull:
 				severity = "warning"
 			}
 			heal.ResolvePolicy(ctx, sc.Deps.Policy).Escalate(ctx, heal.EscalationEvent{
@@ -474,6 +670,16 @@ func (g *fenceReadinessGuard) recordFindings(ctx context.Context, sc *probefw.Sw
 				TargetName:        targetName,
 				EvidenceSummary:   f.detail,
 				ManualRunbookHint: fmt.Sprintf("Inspect FenceAgentsRemediationTemplate %s (%s) credentials, nodeparameters, and provider API reachability before dead-node fencing relies on it", f.template, f.provider),
+			})
+		}
+	}
+	if len(g.lastFenceSecretForbidden) > 0 {
+		sc.CarryLedgerWhere("fence template secret read forbidden (403)", func(k string, lv []string) bool {
+			return !seen[k] && len(lv) > 0 && g.lastFenceSecretForbidden[lv[0]]
+		})
+		if redfishNearRep != nil {
+			redfishNearRep.CarryLedgerTo(&g.redfishNearFullEmitted, "fence template secret read forbidden (403)", nil, func(k string, lv []string) bool {
+				return !seenRedfishNear[k] && len(lv) > 0 && g.lastFenceSecretForbidden[lv[0]]
 			})
 		}
 	}

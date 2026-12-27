@@ -1,6 +1,7 @@
 package hubsync
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -479,6 +481,12 @@ func TestSystemdUnitPrevRollbackGuard(t *testing.T) {
 	if strings.Contains(readyzProbeScript, "8091") {
 		t.Fatalf("readyzProbeScript must not fall back to :8091: %s", readyzProbeScript)
 	}
+	if !strings.Contains(readyzProbeScript, "timeout 5") || !strings.Contains(readyzProbeScript, "wget -q -T 5") {
+		t.Fatalf("readyzProbeScript must bound /dev/tcp with timeout and handle BusyBox wget: %s", readyzProbeScript)
+	}
+	if !strings.Contains(u, "timeout 1") {
+		t.Fatalf("rendered unit ExecStartPost /dev/tcp fallback must include timeout 1:\n%s", u)
+	}
 }
 
 func extractUnitExecCmd(t *testing.T, unit, key string) string {
@@ -515,11 +523,92 @@ func unescapeSystemdSpecifiers(s string) string {
 	return b.String()
 }
 
+// parseSystemdExecLine splits a systemd Exec* command line into argv using
+// systemd.syntax(7) quoting and C-unescaping rules (EXTRACT_UNQUOTE |
+// EXTRACT_CUNESCAPE), returning an error on unknown escape sequences (such as
+// `\$`) or unclosed quotes — matching systemd's unit parser and
+// `systemd-analyze verify`.
+func parseSystemdExecLine(line string) ([]string, error) {
+	var args []string
+	var cur strings.Builder
+	inWord := false
+	var quote byte
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if quote == 0 && (ch == ' ' || ch == '\t') {
+			if inWord {
+				args = append(args, cur.String())
+				cur.Reset()
+				inWord = false
+			}
+			continue
+		}
+		inWord = true
+		if quote == 0 && (ch == '\'' || ch == '"') {
+			quote = ch
+			continue
+		}
+		if quote != 0 && ch == quote {
+			quote = 0
+			continue
+		}
+		if ch == '\\' {
+			if i+1 >= len(line) {
+				return nil, fmt.Errorf("dangling trailing backslash in %q", line)
+			}
+			i++
+			switch line[i] {
+			case '\\':
+				cur.WriteByte('\\')
+			case '"':
+				cur.WriteByte('"')
+			case '\'':
+				cur.WriteByte('\'')
+			case 'n':
+				cur.WriteByte('\n')
+			case 'r':
+				cur.WriteByte('\r')
+			case 't':
+				cur.WriteByte('\t')
+			case 'a':
+				cur.WriteByte('\a')
+			case 'b':
+				cur.WriteByte('\b')
+			case 'f':
+				cur.WriteByte('\f')
+			case 'v':
+				cur.WriteByte('\v')
+			case 's':
+				cur.WriteByte(' ')
+			default:
+				return nil, fmt.Errorf("unknown systemd C-escape sequence \\%c", line[i])
+			}
+			continue
+		}
+		cur.WriteByte(ch)
+	}
+	if quote != 0 {
+		return nil, fmt.Errorf("unclosed quote %q in %q", quote, line)
+	}
+	if inWord {
+		args = append(args, cur.String())
+	}
+	return args, nil
+}
+
 func runExtractedUnitHook(t *testing.T, hookLine, pathEnv, stampPath, serviceResult string) error {
 	t.Helper()
-	// Unescape systemd %% specifiers before invoking sh -c, matching systemd's Exec* behavior.
+	// Unescape systemd %% specifiers and parse Exec* quoting/C-escapes,
+	// matching systemd's real ExecStart*/ExecStop* execution semantics.
 	expanded := unescapeSystemdSpecifiers(hookLine)
-	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", expanded)
+	argv, err := parseSystemdExecLine(expanded)
+	if err != nil {
+		return fmt.Errorf("systemd parse %q: %w", hookLine, err)
+	}
+	if len(argv) == 0 {
+		return errors.New("empty systemd Exec* command")
+	}
+	cmd := exec.CommandContext(t.Context(), argv[0], argv[1:]...) // #nosec G204 -- test executes rendered unit hook
 	cmd.Env = []string{
 		"PATH=" + pathEnv,
 		"HUBSYNC_READY_STAMP=" + stampPath,
@@ -530,6 +619,128 @@ func runExtractedUnitHook(t *testing.T, hookLine, pathEnv, stampPath, serviceRes
 		return errors.New(err.Error() + ": " + string(out))
 	}
 	return nil
+}
+
+func TestSystemdUnitExecStartPostUnescapeAndDevTCPFallback(t *testing.T) {
+	u, err := systemdUnit(Target{Name: "ctrl-01"},
+		"/usr/local/bin/node-host-agent",
+		"/etc/node-host-agent/vars",
+		"/etc/node-host-agent/nebula-certs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"ExecStartPre", "ExecStartPost", "ExecStopPost"} {
+		raw := extractUnitExecCmd(t, u, key)
+		expanded := unescapeSystemdSpecifiers(raw)
+		argv, perr := parseSystemdExecLine(expanded)
+		if perr != nil {
+			t.Fatalf("%s failed systemd C-unescape check: %v\nline: %s", key, perr, raw)
+		}
+		if len(argv) < 3 || argv[0] != "/bin/sh" || argv[1] != "-c" {
+			t.Fatalf("%s unexpected argv prefix: %v", key, argv)
+		}
+		if strings.ContainsAny(argv[2], "\r\n") {
+			t.Fatalf("%s unescaped into raw CR/LF inside sh -c script (broken systemd escaping):\n%q", key, argv[2])
+		}
+		// Verify shell syntax of the unescaped script via `sh -n`.
+		chk := exec.CommandContext(t.Context(), "/bin/sh", "-n", "-c", argv[2])
+		if out, serr := chk.CombinedOutput(); serr != nil {
+			t.Fatalf("%s unescaped script has shell syntax error: %v\n%s\nscript: %s", key, serr, string(out), argv[2])
+		}
+	}
+
+	// Verify with systemd-analyze when installed (mirrors real host reload).
+	if sa, err := exec.LookPath("systemd-analyze"); err == nil {
+		dir := t.TempDir()
+		unitPath := filepath.Join(dir, "node-host-agent.service")
+		if werr := os.WriteFile(unitPath, []byte(u), 0o644); werr != nil {
+			t.Fatal(werr)
+		}
+		cmd := exec.CommandContext(t.Context(), sa, "verify", unitPath)
+		out, _ := cmd.CombinedOutput()
+		if strings.Contains(string(out), "Ignoring unknown escape") ||
+			strings.Contains(string(out), "Failed to parse") ||
+			strings.Contains(string(out), "Unbalanced quoting") {
+			t.Fatalf("systemd-analyze verify reported escape/parse warning:\n%s", string(out))
+		}
+	}
+
+	// Exercise the unescaped /dev/tcp fallback in bash with curl/wget absent.
+	bashPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not installed")
+	}
+	// Start a minimal HTTP/1.0 200 listener on loopback to validate /dev/tcp end-to-end.
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+				br := bufio.NewReader(c)
+				var req strings.Builder
+				for {
+					line, rerr := br.ReadString('\n')
+					req.WriteString(line)
+					if rerr != nil || line == "\r\n" || line == "\n" {
+						break
+					}
+				}
+				if strings.Contains(req.String(), "GET /readyz HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n") {
+					_, _ = c.Write([]byte("HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+				} else {
+					_, _ = c.Write([]byte("HTTP/1.0 400 Bad Request\r\n\r\n"))
+				}
+			}(conn)
+		}
+	}()
+
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "tools")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(bashPath, filepath.Join(binDir, "bash")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "sleep"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "date"), []byte("#!/bin/sh\necho 1700000000\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if rmPath, rerr := exec.LookPath("rm"); rerr == nil {
+		_ = os.Symlink(rmPath, filepath.Join(binDir, "rm"))
+	}
+	fakeBin := filepath.Join(dir, "node-host-agent")
+	stamp := filepath.Join(dir, "ready")
+	if err := os.WriteFile(fakeBin, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	uTest, err := systemdUnit(Target{Name: "ctrl-01"}, fakeBin, "/etc/vars", "/etc/certs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	postLine := strings.ReplaceAll(extractUnitExecCmd(t, uTest, "ExecStartPost"), "127.0.0.1/9117", "127.0.0.1/"+port)
+	// PATH has ONLY binDir (no curl, no wget), forcing the /dev/tcp bash fallback.
+	if err := runExtractedUnitHook(t, postLine, binDir, stamp, ""); err != nil {
+		t.Fatalf("ExecStartPost /dev/tcp fallback failed after systemd C-unescaping: %v", err)
+	}
+	if _, err := os.Stat(stamp); err != nil {
+		t.Fatalf("ExecStartPost /dev/tcp fallback did not create ready stamp: %v", err)
+	}
 }
 
 func TestSystemdUnitRollbackScriptsExecution(t *testing.T) {

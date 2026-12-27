@@ -13,6 +13,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/helmprune"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -68,11 +69,15 @@ func (p *apiObjectSprawlReportGCCheck) pruneHelmSecrets(ctx context.Context,
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("skip: helm release secret list forbidden (403) — least-privilege RBAC")
+			for k, lv := range p.emittedHelm.Last() {
+				helmRep.Carry(k, lv)
+			}
 			return nil
 		}
 		return fmt.Errorf("list helm release secrets: %w", err)
 	}
-	secrets = helmprune.PruneSupersededHelmSecretsFromList(ctx, p.CS, secrets, nil,
+	pruneCtx := heal.WithPolicy(heal.WithModuleIfUnset(ctx, CheckNameAPIObjectSprawlReportGC), p.Policy)
+	secrets = helmprune.PruneSupersededHelmSecretsFromList(pruneCtx, p.CS, secrets, nil,
 		sprawlMaxSuperseded, helmprune.LargeSecretCap{
 			Threshold:     kineLargeObjectThreshold,
 			MaxSuperseded: sprawlLargeMaxSuperseded,
@@ -92,6 +97,11 @@ func (p *apiObjectSprawlReportGCCheck) pruneHelmSecrets(ctx context.Context,
 					"secret", s.Name, "status", s.Labels["status"], "version", version)
 			},
 			DeleteFailed: func(s *corev1.Secret, err error) {
+				if apierrors.IsForbidden(err) {
+					log.V(1).Info("skip: superseded helm secret delete forbidden (403)",
+						"secret", s.Namespace+"/"+s.Name, "error", err)
+					return
+				}
 				p.IncError(ctx)
 				log.Error(err, "superseded helm secret delete failed",
 					"secret", s.Namespace+"/"+s.Name)

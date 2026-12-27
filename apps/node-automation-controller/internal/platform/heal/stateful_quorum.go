@@ -105,7 +105,29 @@ func (p *Policy) SetStatefulDrainSafe(safe bool, reasons []string, now time.Time
 
 // IsStatefulDrainSafe reports whether p considers stateful workloads drain-safe.
 func (p *Policy) IsStatefulDrainSafe() (bool, []string) {
+	if !p.IsCrossProcessSafetyFresh(time.Now()) {
+		return false, []string{ReasonSafetyVerdictsStale}
+	}
+	if p.CrossProcessSafetyRequired() && !p.StatefulQuorumGate().Status().Observed {
+		return false, []string{ReasonStatefulQuorumUnobserved}
+	}
 	return p.StatefulQuorumGate().IsSafe()
+}
+
+// IsStatefulDrainSafeAt reports whether p considers stateful workloads
+// drain-safe at now within maxAge, failing closed when cross-process safety
+// verdicts are required (-mode=healer) and stale, unreadable, or unobserved.
+func (p *Policy) IsStatefulDrainSafeAt(now time.Time, maxAge time.Duration) (bool, []string) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if !p.IsCrossProcessSafetyFresh(now) {
+		return false, []string{ReasonSafetyVerdictsStale}
+	}
+	if p.CrossProcessSafetyRequired() && !p.StatefulQuorumGate().Status().Observed {
+		return false, []string{ReasonStatefulQuorumUnobserved}
+	}
+	return p.StatefulQuorumGate().IsSafeAt(now, maxAge)
 }
 
 // StatefulQuorumStatus returns the full stateful quorum status snapshot on p.
@@ -122,13 +144,13 @@ func SetClusterStatefulDrainSafe(safe bool, reasons []string, now time.Time) {
 // IsClusterStatefulDrainSafe reports whether the process-default Policy
 // considers stateful workloads drain-safe.
 func IsClusterStatefulDrainSafe() (bool, []string) {
-	return defaultPolicy.statefulQuorum.IsSafe()
+	return defaultPolicy.IsStatefulDrainSafe()
 }
 
 // IsClusterStatefulDrainSafeAt reports whether the process-default Policy
 // considers stateful workloads drain-safe at now within maxAge.
 func IsClusterStatefulDrainSafeAt(now time.Time, maxAge time.Duration) (bool, []string) {
-	return defaultPolicy.statefulQuorum.IsSafeAt(now, maxAge)
+	return defaultPolicy.IsStatefulDrainSafeAt(now, maxAge)
 }
 
 // ClusterStatefulQuorumStatus returns the full stateful quorum status snapshot

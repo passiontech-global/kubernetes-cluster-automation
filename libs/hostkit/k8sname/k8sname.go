@@ -23,7 +23,9 @@ const (
 	defaultFallback = "item"
 )
 
-func shortHash8(s string) string {
+// ShortHash8 returns the first 8 lowercase hex characters of the SHA-256
+// digest of s for deterministic collision-avoidance suffixes.
+func ShortHash8(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:4])
 }
@@ -32,7 +34,10 @@ func isLowerAlnum(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
 }
 
-func sanitizeLabelRaw(s string) string {
+// SanitizeLabelRaw lowercases s and replaces runs of non-DNS-1123 characters
+// with a single hyphen, trimming leading and trailing hyphens. Returns "" when
+// s contains no ASCII alphanumeric characters.
+func SanitizeLabelRaw(s string) string {
 	if s == "" {
 		return ""
 	}
@@ -94,10 +99,10 @@ func IsValidDNS1123Subdomain(s string) bool {
 // truncation), replacing invalid characters with collapsed hyphens and falling
 // back to fallback (or "item") when empty.
 func SanitizeLabel(s, fallback string) string {
-	if clean := sanitizeLabelRaw(s); clean != "" {
+	if clean := SanitizeLabelRaw(s); clean != "" {
 		return clean
 	}
-	if fb := sanitizeLabelRaw(fallback); fb != "" {
+	if fb := SanitizeLabelRaw(fallback); fb != "" {
 		return fb
 	}
 	return defaultFallback
@@ -108,17 +113,20 @@ func SanitizeLabel(s, fallback string) string {
 // truncation is needed, a deterministic 8-hex SHA-256 suffix of the original
 // name is appended so distinct overlong inputs do not collide.
 func DNSLabelWithHash(name string, maxLen int) string {
-	return truncateCleanLabelWithHash(SanitizeLabel(name, defaultFallback), name, maxLen)
+	return TruncateLabelWithHash(SanitizeLabel(name, defaultFallback), name, maxLen)
 }
 
-func truncateCleanLabelWithHash(clean, hashInput string, maxLen int) string {
+// TruncateLabelWithHash bounds an already-sanitized DNS-1123 label clean to
+// maxLen bytes (<=0 or >MaxLabelLen clamps to MaxLabelLen). If len(clean)
+// exceeds maxLen, a deterministic ShortHash8(hashInput) suffix is appended.
+func TruncateLabelWithHash(clean, hashInput string, maxLen int) string {
 	if maxLen <= 0 || maxLen > MaxLabelLen {
 		maxLen = MaxLabelLen
 	}
 	if len(clean) <= maxLen {
 		return clean
 	}
-	hash := shortHash8(hashInput)
+	hash := ShortHash8(hashInput)
 	if maxLen <= len(hash) {
 		return hash[:maxLen]
 	}
@@ -137,8 +145,8 @@ func truncateCleanLabelWithHash(clean, hashInput string, maxLen int) string {
 // to maxLen bytes (<=0 or >63 clamps to MaxLabelLen), appending a deterministic
 // short SHA-256 suffix when truncated.
 func TruncateLabel(prefix, name string, maxLen int) string {
-	p := sanitizeLabelRaw(prefix)
-	n := sanitizeLabelRaw(name)
+	p := SanitizeLabelRaw(prefix)
+	n := SanitizeLabelRaw(name)
 	switch {
 	case p == "" && n == "":
 		return DNSLabelWithHash(defaultFallback, maxLen)
@@ -147,7 +155,7 @@ func TruncateLabel(prefix, name string, maxLen int) string {
 	case n == "":
 		return DNSLabelWithHash(prefix, maxLen)
 	default:
-		return truncateCleanLabelWithHash(p+"-"+n, prefix+"\x00"+name, maxLen)
+		return TruncateLabelWithHash(p+"-"+n, prefix+"\x00"+name, maxLen)
 	}
 }
 
@@ -159,7 +167,7 @@ func TruncateLabelWithSuffix(name, suffix string, maxLen int) string {
 	if maxLen <= 0 || maxLen > MaxLabelLen {
 		maxLen = MaxLabelLen
 	}
-	suf := sanitizeLabelRaw(suffix)
+	suf := SanitizeLabelRaw(suffix)
 	if suf == "" {
 		return DNSLabelWithHash(name, maxLen)
 	}
@@ -169,20 +177,20 @@ func TruncateLabelWithSuffix(name, suffix string, maxLen int) string {
 	}
 	avail := maxLen - len(suf) - 1
 	if avail <= 0 {
-		return truncateCleanLabelWithHash(cleanName+"-"+suf, name+"\x00"+suffix, maxLen)
+		return TruncateLabelWithHash(cleanName+"-"+suf, name+"\x00"+suffix, maxLen)
 	}
-	return truncateCleanLabelWithHash(cleanName, name, avail) + "-" + suf
+	return TruncateLabelWithHash(cleanName, name, avail) + "-" + suf
 }
 
 func sanitizeSubdomainRaw(s string) string {
 	var labels []string
 	for raw := range strings.SplitSeq(s, ".") {
-		clean := sanitizeLabelRaw(raw)
+		clean := SanitizeLabelRaw(raw)
 		if clean == "" {
 			continue
 		}
 		if len(clean) > MaxLabelLen {
-			clean = truncateCleanLabelWithHash(clean, raw, MaxLabelLen)
+			clean = TruncateLabelWithHash(clean, raw, MaxLabelLen)
 		}
 		labels = append(labels, clean)
 	}
@@ -214,7 +222,7 @@ func TruncateSubdomain(name string, maxLen int) string {
 	if len(clean) <= maxLen {
 		return clean
 	}
-	hash := shortHash8(name)
+	hash := ShortHash8(name)
 	if maxLen <= len(hash) {
 		return hash[:maxLen]
 	}
@@ -237,7 +245,7 @@ func EventName(prefix, uniqueKey string, now time.Time) string {
 	if keyInput == "" {
 		keyInput = prefix
 	}
-	suffix := "." + shortHash8(keyInput) + "." + strconv.FormatUint(uint64(now.UnixNano()), 16)
+	suffix := "." + ShortHash8(keyInput) + "." + strconv.FormatUint(uint64(now.UnixNano()), 16)
 	budget := MaxSubdomainLen - len(suffix)
 	clean := SanitizeSubdomain(prefix, "event")
 	if len(clean) > budget {

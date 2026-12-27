@@ -83,15 +83,20 @@ func (c *Collector) procSnapshotAt() (map[string]procScan, time.Time, bool) {
 	c.proc.done = done
 	c.proc.mu.Unlock()
 
-	procs := sweepProcs(c.cfg.ProcRoot)
-	now := c.cfg.Clock.Now()
-	c.proc.mu.Lock()
-	c.proc.at = now
-	c.proc.procs, c.proc.scanned = procs, procs != nil
-	c.proc.sweeping = false
-	c.proc.done = nil
-	c.proc.mu.Unlock()
-	close(done)
+	var procs map[string]procScan
+	var now time.Time
+	defer func() {
+		c.proc.mu.Lock()
+		c.proc.at = now
+		c.proc.procs, c.proc.scanned = procs, procs != nil
+		c.proc.sweeping = false
+		c.proc.done = nil
+		c.proc.mu.Unlock()
+		close(done)
+	}()
+
+	procs = sweepProcs(c.cfg.ProcRoot)
+	now = c.cfg.Clock.Now()
 	return procs, now, procs != nil
 }
 

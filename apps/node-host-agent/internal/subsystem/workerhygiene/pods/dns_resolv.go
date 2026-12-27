@@ -131,22 +131,26 @@ func equalNS(a, b []string) bool {
 // dnsStale is one drifted DNS pod: the pause pid to SIGKILL and the
 // pod name for logging.
 type dnsStale struct {
-	pod       string
-	pid       int
-	comm      string
-	startTime string
+	pod         string
+	pid         int
+	comm        string
+	startTime   string
+	containerID string
 }
 
-// pausePIDOf finds the live pause (sandbox infra) task pid for a pod
-// UID — container name "pause" (CRI) or "POD" (containerd internal
-// name) in the task config.json annotations.
-func pausePIDOf(tasks []wdeps.CtrTask) int {
+// pauseTaskOf finds the live pause (sandbox infra) task for a pod UID
+// — container name "pause" (CRI) or "POD" (containerd internal name)
+// in the task config.json annotations. Returning the full CtrTask
+// preserves the (Comm, StartTime, ID) captured when BuildTaskMap read
+// init.pid, closing the PID-reuse gap before reading resolv.conf or
+// sending SIGKILL.
+func pauseTaskOf(tasks []wdeps.CtrTask) (wdeps.CtrTask, bool) {
 	for _, t := range tasks {
 		if t.Live && (t.Name == "pause" || t.Name == "POD") {
-			return t.PID
+			return t, true
 		}
 	}
-	return 0
+	return wdeps.CtrTask{}, false
 }
 
 // resolvCacheKey includes the pause pid: a recreated sandbox with the
@@ -173,6 +177,7 @@ type resolvInspect struct {
 	overflow  bool
 	detail    string
 	evented   bool
+	comm      string
 	startTime string
 }
 
@@ -373,8 +378,10 @@ func (c *DNSResolvCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			if !needDNS {
 				if prev, ok := c.resolvCacheByUID[uid]; ok && c.d.PidLive(prev.pid) {
 					if prevEntry, ok := c.resolvCache[prev]; ok {
-						_, curStart, _ := c.d.Proc.Identity(prev.pid)
-						if prevEntry.startTime == "" || curStart == prevEntry.startTime {
+						curComm, curStart, idOK := c.d.Proc.Identity(prev.pid)
+						sameComm := prevEntry.comm == "" || (idOK && curComm == prevEntry.comm)
+						sameStart := prevEntry.startTime == "" || (idOK && curStart == prevEntry.startTime)
+						if sameComm && sameStart {
 							key = prev
 							entry = prevEntry
 							cached = true
@@ -391,18 +398,28 @@ func (c *DNSResolvCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 					c.d.CycleResult(wdeps.CheckDNS, "abort")
 					return
 				}
-				pid = pausePIDOf(taskMap[uid])
+				if pt, ok := pauseTaskOf(taskMap[uid]); ok {
+					pid = pt.PID
+				}
 				if pid != 0 {
 					key = resolvCacheKey{uid: uid, pid: pid}
 					if prevEntry, ok := c.resolvCache[key]; ok {
-						entry = prevEntry
-						cached = true
-					} else if ov, det, ok := checkResolvOverflow(c.d.Proc.File(pid, "root/etc/resolv.conf")); ok {
-						_, st, _ := c.d.Proc.Identity(pid)
-						entry = resolvInspect{overflow: ov, detail: det, startTime: st}
-						c.resolvCache[key] = entry
-						c.resolvCacheByUID[uid] = key
-						cached = true
+						curComm, curStart, idOK := c.d.Proc.Identity(pid)
+						sameComm := prevEntry.comm == "" || (idOK && curComm == prevEntry.comm)
+						sameStart := prevEntry.startTime == "" || (idOK && curStart == prevEntry.startTime)
+						if sameComm && sameStart {
+							entry = prevEntry
+							cached = true
+						}
+					}
+					if !cached {
+						if ov, det, ok := checkResolvOverflow(c.d.Proc.File(pid, "root/etc/resolv.conf")); ok {
+							cm, st, _ := c.d.Proc.Identity(pid)
+							entry = resolvInspect{overflow: ov, detail: det, comm: cm, startTime: st}
+							c.resolvCache[key] = entry
+							c.resolvCacheByUID[uid] = key
+							cached = true
+						}
 					}
 				}
 			}
@@ -439,9 +456,21 @@ func (c *DNSResolvCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			c.d.CycleResult(wdeps.CheckDNS, "abort")
 			return
 		}
-		pid = pausePIDOf(taskMap[uid])
-		if pid == 0 {
+		pauseTask, hasPause := pauseTaskOf(taskMap[uid])
+		if !hasPause || pauseTask.PID == 0 {
 			continue // no live pause task — can't see the pod's resolv.conf
+		}
+		pid = pauseTask.PID
+		// Verify PID identity before reading /proc/<pid>/root/etc/resolv.conf
+		// so a recycled PID cannot be misattributed as this sandbox's pause.
+		preComm, preStart, preIDOK := c.d.Proc.Identity(pid)
+		if pauseTask.StartTime != "" && (!preIDOK || preStart != pauseTask.StartTime || (pauseTask.Comm != "" && preComm != pauseTask.Comm)) {
+			continue
+		}
+		if pauseTask.ID != "" {
+			if _, cgErr := os.Stat(c.d.Proc.File(pid, "cgroup")); cgErr == nil && !c.d.Proc.CgroupContains(pid, pauseTask.ID) {
+				continue
+			}
 		}
 		// Read the POD's resolv.conf through the pause mount ns —
 		// ProcRoot/<pid>/root is the task's filesystem view.
@@ -454,14 +483,28 @@ func (c *DNSResolvCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		if clusterLocal || len(podNS) == 0 {
 			continue
 		}
+		// Re-check identity after reading resolv.conf to close TOCTOU PID reuse.
+		postComm, postStart, postIDOK := c.d.Proc.Identity(pid)
+		if preIDOK && (!postIDOK || postStart != preStart || postComm != preComm) {
+			continue
+		}
 		podStub := slices.Contains(podNS, systemdStubNS)
 		podExt := nonLoopbackNS(podNS)
 		podHasLoopback := slices.ContainsFunc(podNS, isLoopbackNS)
 		hostHasLoopback := slices.ContainsFunc(hostNS, isLoopbackNS)
 
 		addStale := func() {
-			comm, startTime, _ := c.d.Proc.Identity(pid)
-			stale = append(stale, dnsStale{pod: p.Name, pid: pid, comm: comm, startTime: startTime})
+			comm, startTime := pauseTask.Comm, pauseTask.StartTime
+			if startTime == "" {
+				comm, startTime = preComm, preStart
+			}
+			stale = append(stale, dnsStale{
+				pod:         p.Name,
+				pid:         pid,
+				comm:        comm,
+				startTime:   startTime,
+				containerID: pauseTask.ID,
+			})
 		}
 		switch {
 		case !hostHasExternal:
@@ -567,6 +610,14 @@ func (c *DNSResolvCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.StampLocalRemediation(ctx)
 		// budget already spent atomically — spend BEFORE action (lib.sh)
 		for _, s := range stale {
+			if s.containerID != "" {
+				if _, cgErr := os.Stat(c.d.Proc.File(s.pid, "cgroup")); cgErr == nil && !c.d.Proc.CgroupContains(s.pid, s.containerID) {
+					c.d.State.AppendLog(fmt.Sprintf(
+						"suspect: kill pause %d (%s) refused — pid no longer in sandbox cgroup %.12s (recycled pid?)",
+						s.pid, s.pod, s.containerID))
+					continue
+				}
+			}
 			// SIGKILL on the PAUSE pid — NOT the app container
 			// (restarting the app keeps the old sandbox +
 			// resolv.conf; the pod object itself is fine).

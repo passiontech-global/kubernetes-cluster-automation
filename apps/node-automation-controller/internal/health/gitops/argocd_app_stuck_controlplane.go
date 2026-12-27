@@ -94,34 +94,39 @@ func (p *argoCDAppStuckCheck) auditArgoCDControlPlaneAndWebhook(
 			StaggerKey: CheckNameArgoCDAppStuck + "-webhook",
 		}
 	}
+	carriedWebhook := false
 	if due, _ := p.webhookCadence.DueIn(ctx, now); due {
 		findings, ok := p.scanArgoCDWebhookPosture(ctx, log)
 		if ok {
 			p.lastWebhookFindings = findings
 			p.webhookCadence.Record(now, probefw.Result{Pass: true})
 		} else {
+			carriedWebhook = true
 			whRep.CarryLedger(&p.webhookEmitted, "argocd webhook posture check inconclusive")
+			notes = append(notes, whRep.Findings()...)
 		}
 	}
-	whEM := k8sevents.NewEventEmitter(p.CS, log, &p.webhookEventCooldown, argocdWebhookEventCooldown,
-		10, cmp.Or(p.Name, CheckNameArgoCDAppStuck), now)
-	for _, f := range p.lastWebhookFindings {
-		k := f.namespace + "/" + f.service
-		whRep.Emit(argoCDWebhookUnauthenticatedGauge, k, []string{f.namespace, f.service},
-			fmt.Sprintf("argocd webhook unauthenticated %s/%s (%s)", f.namespace, f.service, f.detail))
-		notes = append(notes, fmt.Sprintf("argocd webhook unauthenticated %s/%s (%s)", f.namespace, f.service, f.detail))
-		whEM.Emit(ctx, "argocd-webhook/"+k, k8sevents.WarningEvent{
-			Name:      k8sevents.TruncatedEventName("argocd-webhook."+f.service, k, now),
-			Namespace: f.namespace,
-			Regarding: corev1.ObjectReference{
-				APIVersion: "v1",
-				Kind:       "Service",
-				Namespace:  f.namespace,
-				Name:       f.service,
-			},
-			Reason: argocdWebhookEventReason,
-			Note:   fmt.Sprintf("Externally exposed argocd-server Service %s/%s has unauthenticated /api/webhook: %s", f.namespace, f.service, f.detail),
-		})
+	if !carriedWebhook {
+		whEM := k8sevents.NewEventEmitter(p.CS, log, &p.webhookEventCooldown, argocdWebhookEventCooldown,
+			10, cmp.Or(p.Name, CheckNameArgoCDAppStuck), now)
+		for _, f := range p.lastWebhookFindings {
+			k := f.namespace + "/" + f.service
+			whRep.Emit(argoCDWebhookUnauthenticatedGauge, k, []string{f.namespace, f.service},
+				fmt.Sprintf("argocd webhook unauthenticated %s/%s (%s)", f.namespace, f.service, f.detail))
+			notes = append(notes, fmt.Sprintf("argocd webhook unauthenticated %s/%s (%s)", f.namespace, f.service, f.detail))
+			whEM.Emit(ctx, "argocd-webhook/"+k, k8sevents.WarningEvent{
+				Name:      k8sevents.TruncatedEventName("argocd-webhook."+f.service, k, now),
+				Namespace: f.namespace,
+				Regarding: corev1.ObjectReference{
+					APIVersion: "v1",
+					Kind:       "Service",
+					Namespace:  f.namespace,
+					Name:       f.service,
+				},
+				Reason: argocdWebhookEventReason,
+				Note:   fmt.Sprintf("Externally exposed argocd-server Service %s/%s has unauthenticated /api/webhook: %s", f.namespace, f.service, f.detail),
+			})
+		}
 	}
 	whRep.Close(&p.webhookEmitted, argoCDWebhookUnauthenticatedGauge.DeleteLabelValues)
 
@@ -134,6 +139,7 @@ func (p *argoCDAppStuckCheck) auditArgoCDControlPlaneAndWebhook(
 		return ""
 	}
 	slices.Sort(notes)
+	notes = slices.Compact(notes)
 	return strings.Join(notes, "; ")
 }
 

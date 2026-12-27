@@ -3,7 +3,10 @@
 package jinja
 
 import (
+	"crypto/md5"  //nolint:gosec // Ansible hash('md5') filter parity; not used for security
+	"crypto/sha1" //nolint:gosec // Ansible hash('sha1') filter parity; not used for security
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -155,9 +158,28 @@ func filterB64Encode(v any) (string, error) {
 	return sb.String(), nil
 }
 
-func filterHash(v any) string {
-	h := sha256.Sum256([]byte(Stringify(v)))
-	return hex.EncodeToString(h[:])
+func filterHash(v any, args []any, kw map[string]any) (string, error) {
+	algo := strings.ToLower(argParser{args: args, kw: kw}.strArg("hashtype", 0, "sha256"))
+	data := []byte(Stringify(v))
+	switch algo {
+	case "sha256":
+		h := sha256.Sum256(data)
+		return hex.EncodeToString(h[:]), nil
+	case "sha384":
+		h := sha512.Sum384(data)
+		return hex.EncodeToString(h[:]), nil
+	case "sha512":
+		h := sha512.Sum512(data)
+		return hex.EncodeToString(h[:]), nil
+	case "sha1":
+		h := sha1.Sum(data) //nolint:gosec // Ansible hash('sha1') filter parity; not used for security
+		return hex.EncodeToString(h[:]), nil
+	case "md5":
+		h := md5.Sum(data) //nolint:gosec // Ansible hash('md5') filter parity; not used for security
+		return hex.EncodeToString(h[:]), nil
+	default:
+		return "", fmt.Errorf("hash: unsupported algorithm %q", algo)
+	}
 }
 
 func filterIndent(v any, args []any, kw map[string]any) (string, error) {

@@ -192,7 +192,9 @@ func (g *PartitionGuard) IsFrozen() bool {
 	hook := g.hook
 	g.mu.Unlock()
 	if sig != nil && hook != nil {
+		g.obsMu.Lock()
 		hook(*sig)
+		g.obsMu.Unlock()
 	}
 	return frozen
 }
@@ -212,7 +214,9 @@ func (g *PartitionGuard) Status() (frozen bool, reason string) {
 	hook := g.hook
 	g.mu.Unlock()
 	if sig != nil && hook != nil {
+		g.obsMu.Lock()
 		hook(*sig)
+		g.obsMu.Unlock()
 	}
 	return frozen, reason
 }

@@ -278,6 +278,17 @@ version: '
 	}
 }
 
+func TestParseYAMLInlineMaxDepth(t *testing.T) {
+	deep := strings.Repeat("[", maxYAMLInlineDepth+2) + "1" + strings.Repeat("]", maxYAMLInlineDepth+2)
+	if _, err := parseYAMLInlineValue(deep, 1); err == nil || !strings.Contains(err.Error(), "max depth") {
+		t.Fatalf("expected max depth error, got %v", err)
+	}
+	okDepth := strings.Repeat("[", 4) + "1" + strings.Repeat("]", 4)
+	if _, err := parseYAMLInlineValue(okDepth, 1); err != nil {
+		t.Fatalf("expected shallow inline list to succeed, got %v", err)
+	}
+}
+
 func readSubdirs(t *testing.T, dir string) []string {
 	t.Helper()
 	entries, err := os.ReadDir(dir)

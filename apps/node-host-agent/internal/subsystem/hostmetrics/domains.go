@@ -55,6 +55,8 @@ type scrapeCtx struct {
 	tcpCensusFresh bool
 	inotify        inotifySnapshotData
 	ebpf           ebpfSnapshotData
+	memMin         memoryMinSnapshot
+	epollNS        epollUserNSSnapshot
 }
 
 // SAPubHashHelp is the canonical # HELP text for node_k0s_sa_pub_fingerprint_hash,
@@ -486,6 +488,44 @@ var domainTable = []domainEntry{
 		families: []descMeta{
 			{descKernelRebootPending, "node_host_agent_kernel_reboot_pending",
 				"1 when a host reboot is pending (/var/run/reboot-required exists or running uname -r differs from a newer /boot/vmlinuz-*), else 0."},
+		}},
+	{name: "nic-irq-skew",
+		emit: (*Collector).collectNICSkew,
+		families: []descMeta{
+			{descNICIRQCPUSkewRatio, "node_host_agent_nic_irq_cpu_skew_ratio",
+				"Max single-CPU share of primary physical NIC IRQ deltas from /proc/interrupts (observe-only)."},
+			{descNICSoftnetCPUSkewRatio, "node_host_agent_nic_softnet_cpu_skew_ratio",
+				"Max single-CPU share of /proc/net/softnet_stat dropped+time_squeeze deltas (observe-only)."},
+			{descNICCPUSoftirqMaxRatio, "node_host_agent_nic_cpu_softirq_max_ratio",
+				"Max per-CPU softirq fraction from /proc/stat (observe-only)."},
+			{descNICRSSQueueCollapsed, "node_host_agent_nic_rss_queue_collapsed",
+				"1 when ethtool -l reports a multi-queue primary NIC collapsed to 1 active channel (observe-only)."},
+			{descKsoftirqdCPUMaxRatio, "node_host_agent_ksoftirqd_cpu_max_ratio",
+				"Highest single-core ksoftirqd/N CPU utilization ratio (0..1; observe-only)."},
+		}},
+	{name: "cgroup-memory-min",
+		emitCtx: (*Collector).collectCgroupMemoryMin,
+		families: []descMeta{
+			{descKubepodsMemoryMinBytes, "node_host_agent_cgroup_kubepods_memory_min_bytes",
+				"Effective node-wide sum of cgroup v2 memory.min across kubepods.slice in bytes (observe-only)."},
+			{descKubepodsMemoryMinRatio, "node_host_agent_cgroup_kubepods_memory_min_ratio",
+				"Ratio of kubepods.slice effective memory.min bytes to host MemTotal (observe-only)."},
+			{descKubepodsMemoryMinOvercommit, "node_host_agent_cgroup_kubepods_memory_min_overcommit",
+				"1 when kubepods.slice effective memory.min exceeds 80% of host MemTotal, else 0 (observe-only)."},
+		}},
+	{name: "epoll-userns",
+		emitCtx: (*Collector).collectEpollUserNS,
+		families: []descMeta{
+			{descEpollMaxWatches, "node_host_agent_epoll_max_user_watches",
+				"/proc/sys/fs/epoll/max_user_watches — kernel per-UID epoll watch ceiling (observe-only)."},
+			{descEpollWatchesMaxUID, "node_host_agent_epoll_watches_max_uid",
+				"Highest per-UID active epoll watches across /proc/*/fdinfo/* (observe-only)."},
+			{descEpollWatchesUsedRatio, "node_host_agent_epoll_watches_used_ratio",
+				"Highest per-UID active epoll watches divided by fs.epoll.max_user_watches (observe-only)."},
+			{descUserNSActive, "node_host_agent_user_namespaces_active",
+				"Count of unique user namespaces observed across /proc/*/ns/user (observe-only)."},
+			{descUserNSUsedRatio, "node_host_agent_user_namespaces_used_ratio",
+				"Active unique user namespaces divided by user.max_user_namespaces (observe-only)."},
 		}},
 }
 

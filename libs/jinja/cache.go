@@ -33,6 +33,7 @@
 package jinja
 
 import (
+	"fmt"
 	"regexp"
 	"regexp/syntax"
 	"sync"
@@ -225,6 +226,12 @@ const regexCacheCap = 512
 // adversarial patterns cannot pin memory across regexCache slots.
 const maxCachedRegexBytes = 4 << 10
 
+// maxRegexPatternBytes caps regex pattern length before regexp.Compile and
+// syntax.Parse run, preventing unbounded CPU/memory spikes on uncached
+// adversarial patterns (kept above maxCachedRegexBytes so uncached valid
+// patterns up to 16 KiB still compile without entering regexCache).
+const maxRegexPatternBytes = 16 << 10
+
 func classifyRegexClass(pat string, ast *syntax.Regexp, hasExpand bool) regexClass {
 	mode, lit, isLit, isEmpty, isLinePrefix := classifyRegexReplaceAST(pat, ast, hasExpand)
 	return regexClass{
@@ -237,6 +244,9 @@ func classifyRegexClass(pat string, ast *syntax.Regexp, hasExpand bool) regexCla
 }
 
 func cachedRegexpEntry(pattern string) (*regexEntry, error) {
+	if len(pattern) > maxRegexPatternBytes {
+		return nil, fmt.Errorf("regex pattern exceeds %d bytes", maxRegexPatternBytes)
+	}
 	if len(pattern) <= maxCachedRegexBytes {
 		if entry, ok := regexCache.get(pattern); ok {
 			return entry, nil

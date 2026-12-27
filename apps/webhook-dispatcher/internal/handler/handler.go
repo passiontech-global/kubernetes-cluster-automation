@@ -11,8 +11,9 @@
 // This file owns the Handler configuration, admission entrypoints and
 // the ServeHTTP front half — headers, signature verification, payload
 // parsing and the pre-index filters. Pre-auth admission and body
-// buffering live in preauth.go, trusted-proxy client IP extraction in
-// ipextract.go, and pre-auth rate/byte limiters in preauth_limiter.go;
+// buffering live in preauth.go, trusted-proxy client IP extraction
+// uses hostkit's httpx.ClientIPResolver, and pre-auth rate/byte
+// limiters live in preauth_limiter.go;
 // the post-verification half (index ensure, repo match, zero-match
 // refresh retry and detached fan-out) lives in dispatch.go; the shared
 // response/log-safety helpers live in respond.go.
@@ -28,6 +29,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/webhook-dispatcher/internal/concourse"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/webhook-dispatcher/internal/verify"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
@@ -194,16 +196,22 @@ type Handler struct {
 	reqSem chan struct{}
 	// ipResolver extracts trusted-proxy client IPs and preAuth bounds
 	// concurrent pre-verification reads, per-IP counts, and body bytes.
-	ipResolver *ClientIPResolver
+	ipResolver *httpx.ClientIPResolver
 	preAuth    *preAuthLimiter
 	deduper    DeliveryDeduper
 	now        timex.Clock
-	// drainMu guards draining + the request-scope wg.Add: Wait sets
-	// draining under this lock, and admit() takes the same lock to
+	// drainMu guards draining + the request-scope admission check: Wait
+	// sets draining under this lock, and admit() takes the same lock to
 	// register — so once draining flips, no new request can slip a
-	// wg.Add past Wait's observation of an empty WaitGroup.
-	drainMu  sync.Mutex
-	draining bool
+	// trackStart past Wait's observation of an idle counter.
+	// waitMu guards activeCount + idleCh so Wait selects on drain
+	// completion vs ctx.Done() without spawning a leaking waiter
+	// goroutine. Lock order is strictly drainMu -> waitMu.
+	drainMu     sync.Mutex
+	draining    bool
+	waitMu      sync.Mutex
+	activeCount int
+	idleCh      chan struct{}
 	// onBodyPut, when non-nil (test seam), overrides bodyPool.Put in
 	// releaseBuf so tests can deterministically observe buffer returns
 	// under -race (where sync.Pool.Put drops ~25% of pooled items).
@@ -226,7 +234,7 @@ func NewWithOptions(secret string, b Backend, opts Options) *Handler {
 		sem:        make(chan struct{}, fanoutWorkers),
 		budget:     fanoutBudget,
 		reqSem:     make(chan struct{}, maxInflightRequests),
-		ipResolver: NewClientIPResolver(opts.TrustedProxyCIDRs),
+		ipResolver: httpx.NewClientIPResolver(opts.TrustedProxyCIDRs),
 		preAuth:    newPreAuthLimiterWithBytes(opts.MaxPreAuthPerIP, opts.MaxPreAuthBytesPerIP),
 		deduper:    opts.Deduper,
 		now:        timex.SystemClock,

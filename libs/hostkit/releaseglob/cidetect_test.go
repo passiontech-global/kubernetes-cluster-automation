@@ -135,6 +135,27 @@ func TestResolveAffected(t *testing.T) {
 			wantVuln:   allModules,
 		},
 		{
+			name:       "moon workspace config triggers everything",
+			changed:    []string{".moon/workspace.yml"},
+			wantKo:     allKo,
+			wantDocker: allDocker,
+			wantMatrix: `{"app":["fence-agents","holmesgpt-bridge","node-automation-controller","node-host-agent","webhook-dispatcher"]}`,
+			wantVuln:   allModules,
+		},
+		{
+			name:       "moon task yaml triggers everything",
+			changed:    []string{".moon/tasks/tag-go-hostkit-app.yml"},
+			wantKo:     allKo,
+			wantDocker: allDocker,
+			wantMatrix: `{"app":["fence-agents","holmesgpt-bridge","node-automation-controller","node-host-agent","webhook-dispatcher"]}`,
+			wantVuln:   allModules,
+		},
+		{
+			name:       "nested or non-yml moon task file ignored",
+			changed:    []string{".moon/tasks/nested/foo.yml", ".moon/tasks/notes.txt", ".moon/tasks/.yml"},
+			wantMatrix: `{"app":[]}`,
+		},
+		{
 			name:       "dockerignore triggers docker only",
 			changed:    []string{".dockerignore"},
 			wantDocker: allDocker,

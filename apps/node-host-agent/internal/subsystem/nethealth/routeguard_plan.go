@@ -46,6 +46,7 @@ type NebulaRestoreSpec struct {
 	MarkerBase     string
 	Targets        []string
 	ActiveRelays   []string
+	PodCIDRRoutes  []string
 	DirectTCPPorts []int // nil -> defaultNebulaDirectTCPPorts; empty non-nil -> no 1499 rules
 }
 
@@ -53,14 +54,16 @@ type NebulaRestoreSpec struct {
 // from current kernel state. Already-present entries are never deleted
 // or re-added, preventing routeGuardMonitor self-retriggering.
 type RestorePlan struct {
-	RoutesToAdd   []NebulaRouteAdd
-	RulesToAdd    []netlinkx.Rule
-	SkippedReason string
+	RoutesToAdd        []NebulaRouteAdd
+	RulesToAdd         []netlinkx.Rule
+	PodCIDRRoutesToAdd []*net.IPNet
+	WantPodCIDRRoutes  []*net.IPNet
+	SkippedReason      string
 }
 
 // IsEmpty reports whether no route or rule mutations are needed.
 func (p RestorePlan) IsEmpty() bool {
-	return len(p.RoutesToAdd) == 0 && len(p.RulesToAdd) == 0
+	return len(p.RoutesToAdd) == 0 && len(p.RulesToAdd) == 0 && len(p.PodCIDRRoutesToAdd) == 0
 }
 
 // ComputeNebulaRestorePlan computes the idempotent minimal set of
@@ -182,7 +185,42 @@ func ComputeNebulaRestorePlan(currentRoutes []netlink.Route, currentRules []netl
 		haveRules = append(haveRules, ru)
 	}
 
+	// T2.3: proto-199 peer pod_cidr routes in RT_TABLE_MAIN out desired.Dev.
+	seenPodCIDR := make(map[string]struct{}, len(desired.PodCIDRRoutes))
+	for _, raw := range desired.PodCIDRRoutes {
+		dst := parseUsableIPv4CIDR(raw)
+		if dst == nil {
+			continue
+		}
+		key := dst.String()
+		if _, dup := seenPodCIDR[key]; dup {
+			continue
+		}
+		seenPodCIDR[key] = struct{}{}
+		plan.WantPodCIDRRoutes = append(plan.WantPodCIDRRoutes, dst)
+		if !hasPodCIDRRoute(currentRoutes, desired.DevIfIndex, dst) {
+			plan.PodCIDRRoutesToAdd = append(plan.PodCIDRRoutesToAdd, dst)
+		}
+	}
+
 	return plan
+}
+
+func hasPodCIDRRoute(routes []netlink.Route, devIfIdx int, dst *net.IPNet) bool {
+	want := dst.String()
+	for _, r := range routes {
+		if r.Table != unix.RT_TABLE_MAIN || r.Protocol != netlinkx.PodCIDRRouteProto || r.Dst == nil {
+			continue
+		}
+		if r.Dst.String() != want {
+			continue
+		}
+		if devIfIdx > 0 && r.LinkIndex != devIfIdx {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func newIPv4PolicyRule(prio, table int) netlinkx.Rule {
@@ -389,6 +427,13 @@ func (n *NetHealth) resolveFromTopology(wd *watchdogconf.Config) (NebulaRestoreS
 		}
 	}
 
+	podCIDRs := make([]string, 0, len(t.PodCIDRRoutes))
+	for _, pr := range t.PodCIDRRoutes {
+		if s := strings.TrimSpace(pr.Route); s != "" {
+			podCIDRs = append(podCIDRs, s)
+		}
+	}
+
 	return NebulaRestoreSpec{
 		Dev:            dev,
 		PubTable:       pubID,
@@ -399,6 +444,7 @@ func (n *NetHealth) resolveFromTopology(wd *watchdogconf.Config) (NebulaRestoreS
 		MarkerBase:     markerBase,
 		Targets:        slices.Clone(t.Targets),
 		ActiveRelays:   n.filterActiveRelays(t.EgressRelays),
+		PodCIDRRoutes:  podCIDRs,
 		DirectTCPPorts: directTCPPortsFromTopology(t.Vars, n.cfg.NebulaDirectTCPPorts),
 	}, true, nil
 }
@@ -430,6 +476,7 @@ var (
 	reNebulaUpDirectPorts = regexp.MustCompile(`(?m)^\s*for p in ([0-9 ]+); do\s*$`)
 	reNebulaUpTargets     = regexp.MustCompile(`(?ms)^\s*for d in ([^;\n]+); do\s+ip rule list \| grep -E?q "to (?:\$d|\$\{d\}) lookup (?:\$PUB|\$\{PUB\})(?:\(\$\| \))?"`)
 	reNebulaUpRelays      = regexp.MustCompile(`(?ms)^\s*for d in ([^;\n]*); do\s+if \[ "\$\(cat [^"]*egress-state-\$d`)
+	reNebulaUpPodCIDR     = regexp.MustCompile(`(?m)^\s*ip route replace ([0-9./]+) dev \$DEV proto 199\s*$`)
 	reK0sNodeIP           = regexp.MustCompile(`--node-ip=([0-9.]+)`)
 )
 
@@ -543,6 +590,13 @@ func parseRenderedNebulaUpScript(
 		}
 	}
 
+	var podCIDRs []string
+	for _, m := range reNebulaUpPodCIDR.FindAllStringSubmatch(src, -1) {
+		if len(m) >= 2 && strings.TrimSpace(m[1]) != "" {
+			podCIDRs = append(podCIDRs, strings.TrimSpace(m[1]))
+		}
+	}
+
 	return NebulaRestoreSpec{
 		Dev:            dev,
 		PubTable:       pubID,
@@ -553,6 +607,7 @@ func parseRenderedNebulaUpScript(
 		MarkerBase:     markerBase,
 		Targets:        targets,
 		ActiveRelays:   activeRelays,
+		PodCIDRRoutes:  podCIDRs,
 		DirectTCPPorts: ports,
 	}, true, nil
 }
@@ -571,7 +626,8 @@ func (n *NetHealth) filterActiveRelays(relays []string) []string {
 }
 
 func readNebulaOverlay(hostRoot, netName, confOverlay string) string {
-	if netName != "" {
+	if netName != "" && netName != "." && netName != ".." &&
+		!strings.ContainsAny(netName, "/\\\x00") {
 		raw, err := os.ReadFile(filepath.Join(hostRoot, "etc/nebula", netName, "overlay"))
 		if err == nil {
 			if v := strings.TrimSpace(string(raw)); v != "" {

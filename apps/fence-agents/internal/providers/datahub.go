@@ -89,7 +89,7 @@ func (s *datahubSession) SetPowerStatus(ctx context.Context, plug, action string
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
-	if _, _, err = fenceprobe.DoJSONAny(s.client.HTTPClient(), req, fenceprobe.DefaultMaxBodyBytes, false); err != nil {
+	if _, _, err = fenceprobe.DoJSONAnyNoRetry(s.client.HTTPClient(), req, fenceprobe.DefaultMaxBodyBytes, false); err != nil {
 		return tolerateAlreadyInState(ctx, action, err, func(gctx context.Context) (fencing.PowerState, error) {
 			return s.GetPowerStatus(gctx, plug)
 		})

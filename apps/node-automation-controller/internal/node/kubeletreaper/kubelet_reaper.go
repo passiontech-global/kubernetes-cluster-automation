@@ -284,14 +284,9 @@ func (r *kubeletReaper) run(ctx context.Context) error {
 		}
 	}
 	wasDark := r.meshDark
-	switch {
-	case definiteCount == 2:
-		r.meshDark = darkFresh == 2
-	case definiteCount >= 3:
-		r.meshDark = darkFresh > 0 && darkFresh*2 >= definiteCount
-	default:
-		r.meshDark = false
-	}
+	// Note: definiteCount == 2 with darkFresh == 2 is unreachable here
+	// because (!anyOK && definiteCount > 1) already aborted above.
+	r.meshDark = definiteCount >= 3 && darkFresh > 0 && darkFresh*2 >= definiteCount
 	if r.meshDark {
 		log.Info("mesh-dark guard: >=half of probed workers fail with fresh leases — fresh-lease taints suppressed",
 			"darkFresh", darkFresh, "probed", definiteCount)
@@ -350,7 +345,8 @@ func (r *kubeletReaper) run(ctx context.Context) error {
 				"node", n.Name)
 			continue
 		}
-		if err := r.sweep(ctx, n, st, leaseAlive); err != nil {
+		tainted, err := r.sweep(ctx, n, st, leaseAlive)
+		if err != nil {
 			// Best-effort per node — like the bash loop a failure on
 			// one node must not skip the rest of the sweep. The run
 			// absorbs it (returns nil), so it IncErrors here —
@@ -359,12 +355,11 @@ func (r *kubeletReaper) run(ctx context.Context) error {
 			metrics.IncError(r.queue)
 			log.Error(err, "sweep failed — node skipped", "node", n.Name)
 		}
-		if atRisk {
-			// Conservatively spend the capacity slot even if sweep()
-			// deferred (lease grace, circuit breaker, L1 yield):
-			// under-counting capacity here can only make THIS sweep
-			// more conservative — no sibling may be fenced on the
-			// same pass.
+		if atRisk && tainted {
+			// Spend the fleet capacity slot ONLY when sweep() actually
+			// stamped the taint: deferred/suppressed/failed attempts did
+			// not reduce schedulable capacity and must not starve a
+			// sibling on a 2-worker fleet.
 			delete(schedulable, n.Name)
 		}
 	}

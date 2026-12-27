@@ -208,8 +208,13 @@ func NewDeps(name string, cs kubernetes.Interface, dyn dynamic.Interface,
 		NodeReader: nodeReader,
 		Cfg:        cfg,
 		LookupHost: (&net.Resolver{}).LookupHost,
-		HTTPClient: &http.Client{Transport: hosthttpx.PooledTransport(16, nil)},
-		Now:        time.Now,
+		HTTPClient: &http.Client{
+			Transport: hosthttpx.PooledTransport(16, nil),
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		Now: time.Now,
 	}
 	deps.Prom = promq.Client{HTTP: deps.HTTPClient, Timeout: cfg.Timeouts.Check}
 	deps.promEndpointOverride = envx.Getenv("HEALTH_PROMETHEUS_QUERY_URL", "")

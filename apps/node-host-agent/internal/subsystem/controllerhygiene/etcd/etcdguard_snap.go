@@ -107,6 +107,10 @@ func (c *GuardCheck) checkPreMaintSnapshotHeadroom(dbSize int64) ([]string, bool
 			d.Cfg.EtcdBackupDir, err))
 		return nil, false
 	}
+	// Sweep orphaned premaint-*.db.tmp partials from previously crashed
+	// snapshot saves BEFORE the headroom gate so a multi-GB leftover
+	// cannot deadlock future snapshots below the 2*dbSize threshold.
+	sweepPremaintTmps(d.Cfg.EtcdBackupDir)
 	// Headroom gate before every attempt — the incoming save tracks
 	// the live db size, which the newest existing snapshot estimates.
 	freeB, totalB, ferr := d.Cfg.StatFSFn(d.Cfg.EtcdBackupDir)
@@ -258,11 +262,8 @@ func (c *GuardCheck) savePreMaintSnapshot(ctx context.Context, dbSize int64) boo
 	return true
 }
 
-// prunePremaint deletes stale premaint-*.db.tmp partials and all but the
-// newest etcdPremaintKeep premaint-*.db snapshots under dir — oldest first
-// by name — and returns how many were removed. Best-effort: an
-// unremovable file is skipped, never fatal to the guard.
-func prunePremaint(dir string) int {
+// sweepPremaintTmps deletes stale premaint-*.db.tmp partial files under dir.
+func sweepPremaintTmps(dir string) int {
 	removed := 0
 	if tmps, err := filepath.Glob(filepath.Join(dir, "premaint-*.db.tmp")); err == nil {
 		for _, f := range tmps {
@@ -271,6 +272,15 @@ func prunePremaint(dir string) int {
 			}
 		}
 	}
+	return removed
+}
+
+// prunePremaint deletes stale premaint-*.db.tmp partials and all but the
+// newest etcdPremaintKeep premaint-*.db snapshots under dir — oldest first
+// by name — and returns how many were removed. Best-effort: an
+// unremovable file is skipped, never fatal to the guard.
+func prunePremaint(dir string) int {
+	removed := sweepPremaintTmps(dir)
 	snaps := premaintSnapshots(dir)
 	if len(snaps) <= etcdPremaintKeep {
 		return removed

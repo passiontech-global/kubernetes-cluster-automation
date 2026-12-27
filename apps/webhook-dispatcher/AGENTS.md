@@ -47,7 +47,8 @@ BEFORE the signal loop: a port collision aborts boot, not readiness.
 Env surface: `GITHUB_WEBHOOK_SECRET`, `CI_WEBHOOK_TOKEN`,
 `LOCAL_USERS` required (missing vars abort boot with a logged list);
 `CONCOURSE_URL`, `CONCOURSE_TEAMS`, `CONCOURSE_TEAM`, `LISTEN_ADDR`, `METRICS_ADDR`,
-`PPROF_ADDR` optional via `envx.String`. Env is read in exactly one
+`PPROF_ADDR`, `TRUSTED_PROXY_CIDRS`, `WEBHOOK_MAX_PREAUTH_PER_IP`,
+`WEBHOOK_DEDUP_TTL` optional via `envx`. Env is read in exactly one
 place — `cmd/dispatcher/config.go`; the full operator-facing catalog
 lives in `docs/env.md` (hand-maintained; update it when adding a knob).
 
@@ -70,8 +71,11 @@ lives in `docs/env.md` (hand-maintained; update it when adding a knob).
   refresh slots), request admission (`maxInflightRequests`, 503 when
   saturated or draining), the detached fan-out, and `Wait`. Metrics
   live in `metrics.go` (`webhook_dispatcher_deliveries_total{event,status}`,
+  `webhook_dispatcher_deliveries_deduplicated_total`,
   `webhook_dispatcher_fanout_total{result}`,
-  `webhook_dispatcher_fanout_duration_seconds`).
+  `webhook_dispatcher_fanout_duration_seconds`,
+  `webhook_dispatcher_fanout_retries_total`,
+  `webhook_dispatcher_preauth_refusals_total{reason}`).
 - `internal/concourse` — the small ATC API slice: pipeline/resource
   listing → repo index, `CheckWebhook` POSTs, `NormalizeRepo`
   (scp-like SSH / SSH / HTTPS / bare `org/repo` → lowercase
@@ -89,7 +93,8 @@ lives in `docs/env.md` (hand-maintained; update it when adding a knob).
   `vars.Flatten`; the ATC does NOT accept a single `?vars=<json>`).
   Metrics in `metrics.go`
   (`webhook_dispatcher_concourse_index_last_refresh_timestamp_seconds`,
-  `webhook_dispatcher_concourse_index_fetch_errors_total`).
+  `webhook_dispatcher_concourse_index_fetch_errors_total`,
+  `webhook_dispatcher_index_teams_failed`).
 - `internal/envdoc` — test-only package keeping `docs/env.md`
   honest: it walks `cmd/dispatcher` + `internal/` for every env var
   the code can read (envx helpers, `os.Getenv`-family, range-bound
@@ -98,7 +103,7 @@ lives in `docs/env.md` (hand-maintained; update it when adding a knob).
 - `internal/releaseglob` — test-only package keeping the CI/release
   path contract honest: compares the `paths:` globs of
   `release-webhook-dispatcher.yml` (plus its `lib_paths` git-cliff
-  include) and the `jq consumers()` docker-detect arms of `ci.yml`
+  include) and `ci.yml` (`cidetect`)
   against `go list -deps ./cmd/...`, so a changed hostkit/jinja
   subtree never silently skips — nor over-fires — a release or image
   build.
@@ -118,7 +123,7 @@ lives in `docs/env.md` (hand-maintained; update it when adding a knob).
   goes through `handler.logSafe` (hex+hyphen UUID alphabet, length
   cap) before ANY logging; the signature header is never logged; the
   event header is normalized onto the fixed
-  `push|pull_request|release|create|none|other` label set
+  `push|pull_request|release|create|merge_group|none|other` label set
   (`metricEventLabel`) before it feeds `deliveriesTotal` or logs —
   raw header values must not be echoed (logs or metric series) ahead
   of the HMAC check. Post-verification logs may carry raw values.

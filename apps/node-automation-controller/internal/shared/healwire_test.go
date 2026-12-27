@@ -644,3 +644,135 @@ func TestWirePartitionGuardWithContextCancelsInFlightForensics(t *testing.T) {
 		t.Fatalf("expected 0 Warning Events after baseCtx canceled, got %d", len(evs.Items))
 	}
 }
+
+func TestWireGlobalDisruptionBudgetAsyncEventsAndCoolOffExpiry(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	testhelp.EmulateEventsV1Validation(cs)
+
+	t.Cleanup(func() {
+		ShutdownGlobalDisruptionBudget(context.Background())
+		heal.ConfigureGlobalDisruptionBudget(heal.GlobalDisruptionBudgetConfig{})
+		heal.SetGlobalDisruptionBudgetHook(nil)
+		heal.SetCrossControllerOscillationHook(nil)
+		metrics.GlobalDisruptionBudgetExhausted.Set(0)
+	})
+
+	cfg := heal.DefaultGlobalDisruptionBudgetConfig()
+	cfg.MaxMutations = 1
+	cfg.CoolOff = 150 * time.Millisecond
+	heal.ConfigureGlobalDisruptionBudget(cfg)
+	WireGlobalDisruptionBudget(t.Context(), cs, "node-ops")
+
+	now := time.Now()
+	ctx := heal.WithModule(t.Context(), "test-mod")
+	_, _ = heal.DefaultPolicy().CheckGlobalDisruptionBudget(ctx, heal.DisruptionKindWorkload, "test-mod", "ns/p1", now)
+	_, _ = heal.DefaultPolicy().CheckGlobalDisruptionBudget(ctx, heal.DisruptionKindWorkload, "test-mod", "ns/p2", now.Add(time.Millisecond))
+
+	if got := promtest.ToFloat64(metrics.GlobalDisruptionBudgetExhausted); got != 1 {
+		t.Fatalf("GlobalDisruptionBudgetExhausted = %v, want 1", got)
+	}
+
+	flushGlobalDisruptionBudget(t.Context())
+	evs, err := cs.EventsV1().Events("node-ops").List(t.Context(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	if len(evs.Items) != 1 || evs.Items[0].Reason != eventReasonGlobalDisruptionBudget {
+		t.Fatalf("expected 1 %s Warning Event dispatched asynchronously, got %+v", eventReasonGlobalDisruptionBudget, evs.Items)
+	}
+
+	// Wait for automatic cool-off timer to clear GlobalDisruptionBudgetExhausted back to 0 without any further heals.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if promtest.ToFloat64(metrics.GlobalDisruptionBudgetExhausted) == 0 {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("GlobalDisruptionBudgetExhausted stayed %v after cool-off expiry, want 0",
+		promtest.ToFloat64(metrics.GlobalDisruptionBudgetExhausted))
+}
+
+func TestWirePartitionGuardReflectsCrossProcessSafetyFreshnessOnFrozenGauge(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	now := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	curNow := now
+
+	t.Cleanup(func() {
+		heal.DefaultPolicy().DisableCrossProcessSafetyRequirement()
+		heal.SetCrossProcessSafetyHook(nil)
+		heal.SetPartitionGuardHook(nil)
+		heal.ConfigurePartitionGuard(heal.PartitionGuardConfig{Enabled: false})
+		ShutdownPartitionGuard(context.Background())
+		metrics.HealPartitionGuardFrozen.Set(0)
+	})
+
+	heal.ConfigurePartitionGuard(heal.PartitionGuardConfig{
+		Enabled: true,
+		Now:     func() time.Time { return curNow },
+	})
+	WirePartitionGuardWithContext(t.Context(), cs, "node-ops")
+
+	// Cold start in -mode=healer -> HealPartitionGuardFrozen must flip to 1.
+	heal.DefaultPolicy().RequireCrossProcessSafety(15 * time.Minute)
+	if got := promtest.ToFloat64(metrics.HealPartitionGuardFrozen); got != 1 {
+		t.Fatalf("HealPartitionGuardFrozen after RequireCrossProcessSafety = %v, want 1", got)
+	}
+
+	// Hydrate fresh clean payload -> HealPartitionGuardFrozen must flip to 0.
+	auditor := heal.NewPolicy()
+	auditor.SetStatefulDrainSafe(true, nil, curNow)
+	payload, err := auditor.MarshalSafetyVerdicts(curNow, nil)
+	if err != nil {
+		t.Fatalf("MarshalSafetyVerdicts: %v", err)
+	}
+	if err := heal.DefaultPolicy().HydrateSafetyVerdicts(payload, curNow); err != nil {
+		t.Fatalf("HydrateSafetyVerdicts: %v", err)
+	}
+	if got := promtest.ToFloat64(metrics.HealPartitionGuardFrozen); got != 0 {
+		t.Fatalf("HealPartitionGuardFrozen after fresh HydrateSafetyVerdicts = %v, want 0", got)
+	}
+
+	// Verdict ages past 15m -> PartitionFrozen flips HealPartitionGuardFrozen back to 1.
+	curNow = curNow.Add(16 * time.Minute)
+	if frozen, reason := heal.DefaultPolicy().PartitionFrozen(); !frozen || reason != heal.ReasonSafetyVerdictsStale {
+		t.Fatalf("PartitionFrozen = (%v, %q), want (true, %q)", frozen, reason, heal.ReasonSafetyVerdictsStale)
+	}
+	if got := promtest.ToFloat64(metrics.HealPartitionGuardFrozen); got != 1 {
+		t.Fatalf("HealPartitionGuardFrozen after staleness transition = %v, want 1", got)
+	}
+}
+
+func TestDeliverOscillationPopulatesRegardingGVKAndUID(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	d := newDisruptionHookDispatcher(t.Context(), cs, "node-ops")
+	defer d.shutdown(context.Background())
+
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "worker-1",
+			UID:  "uid-worker-1",
+		},
+	}
+	d.deliverOscillation(heal.CrossControllerOscillationSignal{
+		Enforced: true,
+		Module:   "node-labeler",
+		Key:      "uid:uid-worker-1",
+		Name:     node.Name,
+		Manager:  "karpenter",
+		Obj:      node,
+	})
+
+	// Cluster-scoped Regarding (Node) posts to "default" per events.k8s.io/v1 invariants.
+	evs, err := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	if len(evs.Items) != 1 {
+		t.Fatalf("expected 1 oscillation Warning Event, got %d", len(evs.Items))
+	}
+	reg := evs.Items[0].Regarding
+	if reg.Kind != "Node" || reg.APIVersion != "v1" || reg.UID != "uid-worker-1" || reg.Name != "worker-1" {
+		t.Fatalf("Regarding = %+v, want Kind=Node APIVersion=v1 UID=uid-worker-1 Name=worker-1", reg)
+	}
+}

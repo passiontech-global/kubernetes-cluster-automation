@@ -273,6 +273,15 @@ func (j *evictedPodJanitor) run(ctx context.Context) error {
 	onUnknownConfirmErr := reap.ConfirmErrorHandler("pod", func() { metrics.IncError(j.queue) })
 	uDeleted, uFailed, uCapped := reap.Sweep(ctx, log, unknownTargets, reap.Options[*unknownTarget]{
 		Cap: unknownPodCap,
+		Less: func(a, b *unknownTarget) bool {
+			if a.ageMinutes != b.ageMinutes {
+				return a.ageMinutes > b.ageMinutes
+			}
+			if a.ns != b.ns {
+				return a.ns < b.ns
+			}
+			return a.name < b.name
+		},
 		Confirm: func(ctx context.Context, t *unknownTarget) (bool, error) {
 			livePod, getErr := j.cs.CoreV1().Pods(t.ns).Get(ctx, t.name, metav1.GetOptions{})
 			if apierrors.IsNotFound(getErr) {
@@ -361,6 +370,15 @@ func (j *evictedPodJanitor) sweepFailedPods(
 		// The cap bounds delete attempts (failed deletes churn the
 		// apiserver the same way) — leftover targets drain next run.
 		Cap: capLimit,
+		Less: func(a, b failedPodTarget) bool {
+			if a.ageHours != b.ageHours {
+				return a.ageHours > b.ageHours
+			}
+			if a.ns != b.ns {
+				return a.ns < b.ns
+			}
+			return a.name < b.name
+		},
 		LogTarget: func(log logr.Logger, t failedPodTarget) {
 			log.Info(logMsg,
 				"pod", t.ns+"/"+t.name, "node", t.node,

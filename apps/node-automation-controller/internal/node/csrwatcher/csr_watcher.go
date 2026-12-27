@@ -191,8 +191,12 @@ func (w *csrWatcher) run(ctx context.Context) error {
 		// LastUpdateTime AND LastTransitionTime, and consumers that
 		// key on transition time (kubectl certificate, cert-manager's
 		// approver parity checks) read it as unset otherwise.
+		// DeepCopy before mutating Status.Conditions so dry-run
+		// suppression or UpdateApproval failure never poisons csrs[i]
+		// for same-sweep gcSupersededCSRs.
 		stamp := metav1.NewTime(now)
-		csr.Status.Conditions = append(csr.Status.Conditions,
+		toApprove := csr.DeepCopy()
+		toApprove.Status.Conditions = append(toApprove.Status.Conditions,
 			certificatesv1.CertificateSigningRequestCondition{
 				Type:               certificatesv1.CertificateApproved,
 				Status:             corev1.ConditionTrue,
@@ -201,6 +205,7 @@ func (w *csrWatcher) run(ctx context.Context) error {
 				LastUpdateTime:     stamp,
 				LastTransitionTime: stamp,
 			})
+		var updatedCSR *certificatesv1.CertificateSigningRequest
 		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
 			CS:     w.cs,
 			Obj:    csr,
@@ -208,8 +213,9 @@ func (w *csrWatcher) run(ctx context.Context) error {
 			Now:    now,
 			Policy: w.policy,
 		}, func(ctx context.Context) error {
-			_, uerr := w.cs.CertificatesV1().CertificateSigningRequests().
-				UpdateApproval(ctx, csr.Name, csr, metav1.UpdateOptions{})
+			var uerr error
+			updatedCSR, uerr = w.cs.CertificatesV1().CertificateSigningRequests().
+				UpdateApproval(ctx, toApprove.Name, toApprove, metav1.UpdateOptions{})
 			return uerr
 		})
 		if err != nil {
@@ -219,6 +225,11 @@ func (w *csrWatcher) run(ctx context.Context) error {
 		}
 		if !executed {
 			continue
+		}
+		if updatedCSR != nil {
+			csrs[i] = *updatedCSR
+		} else {
+			csrs[i] = *toApprove
 		}
 		approved++
 		log.Info("APPROVED kubelet-serving CSR",

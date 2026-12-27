@@ -323,7 +323,9 @@ func (c *podTerminatingSigkillGuardCheck) forceDeleteSandboxNoIPPod(
 			c.deps.RefundTarget(ctx, CheckNamePodTerminatingSigkillGuard, targetKey, now)
 			c.deps.RefundGrant(ctx, now)
 		}
-		if !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+		if apierrors.IsForbidden(err) {
+			log.Info("SKIP: force-delete PodSandboxNotReady terminating pod forbidden (403)", "pod", podKey, "error", err)
+		} else if !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
 			c.deps.IncError(ctx)
 			log.Error(err, "force-delete PodSandboxNotReady terminating pod failed", "pod", podKey)
 		}

@@ -25,6 +25,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
@@ -632,6 +633,64 @@ func TestStaleMountEvictGuardCanonicalizesInstanceAndTerminatingPodAttribution(t
 		}
 		if len(*evicted) != 0 {
 			t.Fatalf("SharedStorageFault must halt eviction, got %v", *evicted)
+		}
+	})
+
+	t.Run("healthy sweep clears tracked targets without tripping on unrelated SharedStorageFault", func(t *testing.T) {
+		staleMountDetectedGauge.Reset()
+		staleMountEvictedTotal.Reset()
+		t.Cleanup(func() {
+			staleMountDetectedGauge.Reset()
+			staleMountEvictedTotal.Reset()
+		})
+		now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+		srv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample {
+			return nil // zero stale mounts
+		})
+		// Nodes carry unrelated SharedStorageFault conditions — healthy sweep must
+		// NOT call FleetFaultCorrelator or emit a false halt finding.
+		w1 := staleMountNode("w1", false)
+		w1.Status.Conditions = append(w1.Status.Conditions, corev1.NodeCondition{
+			Type:              corev1.NodeConditionType(nodecond.KernelHungTasks),
+			Status:            corev1.ConditionTrue,
+			Message:           "wchan_class=remote_storage",
+			LastHeartbeatTime: metav1.NewTime(now),
+		})
+		w2 := staleMountNode("w2", false)
+		w2.Status.Conditions = append(w2.Status.Conditions, corev1.NodeCondition{
+			Type:              corev1.NodeConditionType(nodecond.StorageFabricDegraded),
+			Status:            corev1.ConditionTrue,
+			LastHeartbeatTime: metav1.NewTime(now),
+		})
+		cs := fake.NewSimpleClientset(w1, w2)
+		pol := heal.NewPolicy()
+		pol.ConfigureTargetBreaker(1, time.Hour)
+		if ok, _ := pol.TryAcquireTarget(CheckNameStaleMountEvictGuard, "apps/Deployment/web@w1", now); !ok {
+			t.Fatal("seed target breaker failed")
+		}
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		d.Policy = pol
+		d.Cfg.HTTPContent.URL = srv.URL
+		d.HTTPClient = srv.Client()
+		probetest.FreezeNow(d, now)
+
+		st := &staleMountEvictCheck{
+			trackedTargets: map[string]bool{"apps/Deployment/web@w1": true},
+		}
+		chk := probefw.NewManagedCheck(d, probefw.CheckSpec{
+			Name:  CheckNameStaleMountEvictGuard,
+			Gauge: staleMountDetectedGauge,
+			Run:   st.run,
+		})
+		res := probetest.Drive(t, context.Background(), d, chk)
+		if !res.Pass || res.Infra != nil {
+			t.Fatalf("healthy sweep with 0 stale mounts must PASS without correlator halt, got %+v", res)
+		}
+		if len(st.trackedTargets) != 0 {
+			t.Fatalf("expected trackedTargets cleared on healthy sweep, got %v", st.trackedTargets)
+		}
+		if ok, reason := pol.TryAcquireTarget(CheckNameStaleMountEvictGuard, "apps/Deployment/web@w1", now.Add(time.Minute)); !ok {
+			t.Fatalf("expected RecordTargetHealthy to reset breaker, got reason=%q", reason)
 		}
 	})
 }

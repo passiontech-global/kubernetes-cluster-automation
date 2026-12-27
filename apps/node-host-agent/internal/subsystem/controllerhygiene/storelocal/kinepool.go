@@ -30,9 +30,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
@@ -40,10 +42,6 @@ import (
 )
 
 var (
-	// endpointPortRe is the --endpoint=postgres://...:PORT/db match on
-	// the kine cmdline (the sed 's/^--endpoint=.*:\([0-9][0-9]*\)\/[^/]*$/\1/p'
-	// of k0s-kine-pool-probe.sh, applied per argv entry).
-	endpointPortRe = regexp.MustCompile(`^--endpoint=.*:([0-9]+)/[^/]*$`)
 	// sockInodeRe matches socket:[<inode>] fd symlink targets.
 	sockInodeRe = regexp.MustCompile(`^socket:\[([0-9]+)\]$`)
 )
@@ -169,12 +167,14 @@ func (c *PoolCheck) Run(ctx context.Context) {
 	switch c.d.Cfg.KinePool.Mode {
 	case cdeps.ModeEnforce:
 		if standalone {
+			// Spend cooldown BEFORE the blocking 90s systemctl restart so a
+			// timeout or concurrent cycle cannot double-restart kine.service.
+			c.d.State.RateSpend(cdeps.FileRatePoolKill)
 			if err := c.d.Restart(ctx, cdeps.KineServiceCgroupSubstr); err != nil {
 				c.d.State.AppendLogWarn(fmt.Sprintf(
 					"suspect: restart %s failed: %v", cdeps.KineServiceCgroupSubstr, err))
 				break
 			}
-			c.d.State.RateSpend(cdeps.FileRatePoolKill)
 			c.d.State.ResetCounter(cdeps.FileCtrPool)
 			c.d.State.AppendLog(fmt.Sprintf(
 				"ACTION: restart %s (pid=%d) — conns-to-db=%d > %d x%d",
@@ -208,18 +208,52 @@ func (c *PoolCheck) Run(ctx context.Context) {
 	c.d.Cycles.WithLabelValues(cdeps.CheckKinePool, "ok").Inc()
 }
 
-// kineDBPort parses the datastore port out of kine's --endpoint argv:
-// `--endpoint=postgres://...:PORT/db`. Fallback 6432 when absent —
-// the same default the probe's shell header documents.
+// kineDBPort parses the datastore port out of kine's --endpoint argv
+// (both `--endpoint=<dsn>` and `--endpoint <dsn>`, including TLS query
+// params such as `?sslrootcert=/etc/...`). Falls back to DBPortFallback
+// (default 6432) when absent or unparseable.
 func (c *PoolCheck) kineDBPort(kpid int) int {
-	for _, arg := range c.d.Proc.Cmdline(kpid) {
-		if m := endpointPortRe.FindStringSubmatch(arg); m != nil {
-			if p, err := strconv.Atoi(m[1]); err == nil {
+	return parseKineEndpointPort(c.d.Proc.Cmdline(kpid), c.d.Cfg.KinePool.DBPortFallback)
+}
+
+func parseKineEndpointPort(argv []string, fallback int) int {
+	for i := 0; i < len(argv); i++ {
+		var raw string
+		switch {
+		case strings.HasPrefix(argv[i], "--endpoint="):
+			raw = strings.TrimPrefix(argv[i], "--endpoint=")
+		case argv[i] == "--endpoint" && i+1 < len(argv):
+			i++
+			raw = argv[i]
+		default:
+			continue
+		}
+		raw = strings.Trim(strings.TrimSpace(raw), `"'`)
+		if raw == "" {
+			continue
+		}
+		if u, err := url.Parse(raw); err == nil && u.Port() != "" {
+			if p, perr := strconv.Atoi(u.Port()); perr == nil && p > 0 && p <= 65535 {
 				return p
 			}
 		}
+		// Fallback for DSNs with unescaped characters in userinfo that fail
+		// strict url.Parse: strip query/fragment and inspect host:port before '/'.
+		noQuery, _, _ := strings.Cut(raw, "?")
+		noQuery, _, _ = strings.Cut(noQuery, "#")
+		if _, afterScheme, ok := strings.Cut(noQuery, "://"); ok {
+			authority, _, _ := strings.Cut(afterScheme, "/")
+			if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+				authority = authority[at+1:]
+			}
+			if colon := strings.LastIndexByte(authority, ':'); colon >= 0 {
+				if p, perr := strconv.Atoi(authority[colon+1:]); perr == nil && p > 0 && p <= 65535 {
+					return p
+				}
+			}
+		}
 	}
-	return c.d.Cfg.KinePool.DBPortFallback
+	return fallback
 }
 
 // kineDBConnStats counts pid's TCP sockets whose remote port is

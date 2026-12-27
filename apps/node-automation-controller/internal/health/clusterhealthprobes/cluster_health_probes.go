@@ -1,5 +1,5 @@
 // cluster_health_probes.go — the sweep module root: Setup and the
-// prober. The 161 checks it drives live in per-domain subpackages
+// prober. The 168 checks it drives live in per-domain subpackages
 // under internal/health on top of the shared probefw framework (checks
 // needing longer deadlines such as kine-cnpg-maint implement
 // probefw.PerCheckTimeoutProvider); the roster itself is a registry
@@ -438,7 +438,8 @@ func (p *clusterHealthProber) run(ctx context.Context) error {
 				// next cycle reports it.
 				if ctx.Err() == nil {
 					checkCtx := ctx
-					if heal.IsDryRunModule(p.Name) {
+					pol := heal.ResolvePolicy(parentCtx, p.Deps.Policy)
+					if pol.IsDryRunModule(p.Name) || pol.IsDryRunContext(parentCtx) {
 						checkCtx = heal.WithForceDryRun(checkCtx)
 					}
 					outcomes[idx] = runCheckIsolated(p.checks[idx], checkCtx,

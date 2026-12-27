@@ -136,7 +136,7 @@ func (c *KubeCertCheck) kubeconfigClientCertsCached(path string) ([]*x509.Certif
 		return true
 	}
 	ent, err := c.kcCache.Get(path, valid, func(data []byte) (cachedKubeCerts, bool, error) {
-		certs, extStats, cacheable, err := kubeconfigClientCertsFromBytes(path, data)
+		certs, extStats, cacheable, err := kubeconfigClientCertsFromBytes(c.d.Cfg.HostRoot, path, data)
 		if err != nil {
 			return cachedKubeCerts{}, false, err
 		}
@@ -154,7 +154,7 @@ func (c *KubeCertCheck) kubeconfigClientCertsCached(path string) ([]*x509.Certif
 // paths resolved relative to the kubeconfig dir (loadCreds parity),
 // reading each referenced file FD-pinned so its stat key and bytes come
 // from the same descriptor. Unparseable files/certs are skipped, never fatal.
-func kubeconfigClientCertsFromBytes(path string, data []byte) ([]*x509.Certificate, map[string]string, bool, error) {
+func kubeconfigClientCertsFromBytes(hostRoot, path string, data []byte) ([]*x509.Certificate, map[string]string, bool, error) {
 	kc, err := clientcmd.Load(data)
 	if err != nil {
 		return nil, nil, false, err
@@ -168,7 +168,11 @@ func kubeconfigClientCertsFromBytes(path string, data []byte) ([]*x509.Certifica
 		case len(a.ClientCertificateData) > 0:
 			pemBytes = a.ClientCertificateData
 		case a.ClientCertificate != "":
-			extPath := cdeps.ResolveRel(path, a.ClientCertificate)
+			extPath := cdeps.ResolveRelHost(hostRoot, path, a.ClientCertificate)
+			if extPath == "" {
+				cacheable = false
+				continue
+			}
 			b, k, rerr := procfs.ReadPinned(extPath)
 			if rerr != nil {
 				if os.IsNotExist(rerr) {

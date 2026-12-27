@@ -6,7 +6,8 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 )
 
 // ForensicMaxBytes caps the cumulative size of all snippet values in a
@@ -44,20 +45,6 @@ func NewForensicBundle(kind, target, node string, now time.Time) *ForensicBundle
 	}
 }
 
-func truncateUTF8Bytes(s string, maxBytes int) string {
-	if maxBytes <= 0 {
-		return ""
-	}
-	if len(s) <= maxBytes {
-		return s
-	}
-	n := maxBytes
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n]
-}
-
 // AddSnippet adds or replaces key in b.Snippets while enforcing a rune-safe
 // cumulative ForensicMaxBytes cap across all snippet values. If the snippet
 // must be trimmed (or dropped because the budget is exhausted), Truncated is
@@ -68,7 +55,7 @@ func (b *ForensicBundle) AddSnippet(key, val string) {
 	}
 	if len(key) > ForensicMaxKeyBytes {
 		b.Truncated = true
-		key = truncateUTF8Bytes(key, ForensicMaxKeyBytes)
+		key = logx.TruncateUTF8(key, ForensicMaxKeyBytes)
 		if strings.TrimSpace(key) == "" {
 			return
 		}
@@ -87,7 +74,7 @@ func (b *ForensicBundle) AddSnippet(key, val string) {
 	remaining := max(0, ForensicMaxBytes-used)
 	if len(val) > remaining {
 		b.Truncated = true
-		val = truncateUTF8Bytes(val, remaining)
+		val = logx.TruncateUTF8(val, remaining)
 		if val == "" {
 			delete(b.Snippets, key)
 			if len(b.Snippets) == 0 {
@@ -125,7 +112,7 @@ func (b *ForensicBundle) Clamp() {
 		ck := k
 		if len(ck) > ForensicMaxKeyBytes {
 			b.Truncated = true
-			ck = truncateUTF8Bytes(ck, ForensicMaxKeyBytes)
+			ck = logx.TruncateUTF8(ck, ForensicMaxKeyBytes)
 			if strings.TrimSpace(ck) == "" {
 				continue
 			}
@@ -133,7 +120,7 @@ func (b *ForensicBundle) Clamp() {
 		remaining := max(0, ForensicMaxBytes-used)
 		if len(v) > remaining {
 			b.Truncated = true
-			v = truncateUTF8Bytes(v, remaining)
+			v = logx.TruncateUTF8(v, remaining)
 			if v == "" {
 				continue
 			}
@@ -264,7 +251,7 @@ func (b *ForensicBundle) SummaryLines(maxLines int) []string {
 			continue
 		}
 		if len(compact) > summaryLineMaxBytes {
-			compact = truncateUTF8Bytes(compact, summaryLineMaxBytes-3) + "..."
+			compact = logx.TruncateUTF8(compact, summaryLineMaxBytes-3) + "..."
 		}
 		lines = append(lines, cleanKey+": "+compact)
 	}

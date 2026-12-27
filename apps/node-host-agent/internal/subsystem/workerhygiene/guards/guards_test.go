@@ -14,8 +14,11 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/guards"
@@ -660,5 +663,72 @@ func TestW13CalicoVethLeakExitPrunesMarkers(t *testing.T) {
 		if strings.HasPrefix(ent.Name(), "veth-seen-") {
 			t.Fatalf("stale marker %s survived latch exit", ent.Name())
 		}
+	}
+}
+
+func TestPSIThrash429FallbackToSecondCandidateAndCooldownOnSuccess(t *testing.T) {
+	e := fixture(t)
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "pressure", "memory"),
+		"some avg10=50.00 avg60=50.00 avg300=50.00 total=100\n"+
+			"full avg10=50.00 avg60=50.00 avg300=50.00 total=100\n")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "meminfo"),
+		"MemTotal: 1000000 kB\nMemAvailable: 10000 kB\nSUnreclaim: 10000 kB\n")
+
+	isCtrl := true
+	mkVictim := func(name, uid string, pid int, memBytes int64) corev1.Pod {
+		cgRel := "kubepods.slice/kubepods-pod" + strings.ReplaceAll(uid, "-", "_") + ".slice"
+		wdepstest.WriteFile(t, filepath.Join(e.H.Cfg.Runtime.CgroupRoot, cgRel, "memory.current"),
+			fmt.Sprintf("%d\n", memBytes))
+		e.MkStatProc(t, pid, name, "S", "")
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, fmt.Sprintf("%d", pid), "cgroup"), "0::/"+cgRel+"/c.scope\n")
+		p := corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name, Namespace: "default", UID: types.UID(uid),
+				OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "rs-" + name, Controller: &isCtrl}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		if _, err := e.CS.CoreV1().Pods("default").Create(context.Background(), &p, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	pod1 := mkVictim("pdb-blocked-1", wdepstest.UIDA, 6001, 4<<30)
+	pod2 := mkVictim("fallback-2", wdepstest.UIDB, 6002, 2<<30)
+
+	var attempted []string
+	e.CS.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() != "eviction" {
+			return false, nil, nil
+		}
+		ca := action.(k8stesting.CreateAction)
+		obj := ca.GetObject().(metav1.Object)
+		attempted = append(attempted, obj.GetName())
+		if obj.GetName() == "pdb-blocked-1" {
+			return true, nil, apierrors.NewTooManyRequests("Cannot evict pod as it would violate the pod's disruption budget", 0)
+		}
+		return true, ca.GetObject(), nil
+	})
+
+	chk := wdepstest.Check[*guards.PSIThrashCheck](e.H, wdeps.CheckPSIThrash)
+	ce := &wdeps.CycleEnv{
+		WorkerActive: true,
+		APIOK:        true,
+		Pods:         []corev1.Pod{pod1, pod2},
+		PidsOnce:     func() []int { return []int{6001, 6002} },
+		PidsOK:       func() bool { return true },
+	}
+	chk.Run(context.Background(), ce)
+	chk.Run(context.Background(), ce)
+
+	if len(attempted) != 2 || attempted[0] != "pdb-blocked-1" || attempted[1] != "fallback-2" {
+		t.Fatalf("eviction attempts = %v, want [pdb-blocked-1 fallback-2]", attempted)
+	}
+	if _, err := os.Stat(filepath.Join(e.StateDir, "last-psi-evict")); err != nil {
+		t.Fatalf("expected last-psi-evict cooldown spent on successful #2 eviction: %v", err)
+	}
+	if got := testutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckPSIThrash, "pod_evict")); got != 1 {
+		t.Fatalf("pod_evict action = %v, want 1", got)
 	}
 }

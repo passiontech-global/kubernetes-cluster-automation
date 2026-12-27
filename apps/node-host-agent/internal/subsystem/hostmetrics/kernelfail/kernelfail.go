@@ -377,6 +377,7 @@ type Runner struct {
 	// fills ride updateNeighborTable's local map, not Runner state).
 	neighPinned         map[string]int
 	nic                 nicState
+	nicSkew             nicSkewState
 	ebpfStreak          int       // Wave-3 #10 consecutive NEW SCANS >= EBPFProgsMax / EBPFMapsMax
 	ebpfLastScanAt      time.Time // stamp of the snapshot the streak last consumed (zero = none)
 	ebpfJITStreak       int       // Wave-14A consecutive NEW SCANS bpf_jit_alloc_exec >= 80% of bpf_jit_limit

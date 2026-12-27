@@ -20,6 +20,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -351,8 +352,15 @@ func (p *linkerdProtocolDetectionStallCheck) patchTemplatePorts(ctx context.Cont
 		return false, false, false, false
 	}
 	if patchErr != nil {
-		// Forbidden until the RBAC rollout lands patch on pods /
-		// daemonsets / jobs — log and fail closed (no pod delete).
+		if apierrors.IsForbidden(patchErr) {
+			// RBAC rejected the write before any mutation could land:
+			// return attempted=false so the caller refunds the fleet budget
+			// grant and does not increment run_errors.
+			log.Info("SKIP: linkerd heal — template patch forbidden (403)",
+				"kind", kind, "workload", ns+"/"+name, "error", patchErr)
+			return false, false, false, false
+		}
+		// Non-403 failure: log and fail closed (no pod delete).
 		// attempted=true: the Patch call reached the apiserver, so
 		// the gate's budget grant is SPENT even though the write
 		// failed. The caller must not RefundGrant here — only a

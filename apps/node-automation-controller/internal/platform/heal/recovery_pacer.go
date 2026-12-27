@@ -140,10 +140,18 @@ func FleetCapacityFromNodes(nodes []corev1.Node) (workerFleet, readySchedulable 
 	return workerFleet, readySchedulable
 }
 
-// ActiveStormSignals inspects controller-runtime's Prometheus registry for
-// active storm gauges (apiserver-relist-storm, image-pull-storm,
-// coredns-forward-saturation) without creating circular package imports.
+// ActiveStormSignals returns active cluster storm signals from local
+// Prometheus gauges combined with synced cross-process auditor verdicts (and
+// fails closed with StormSignalSafetyVerdictsStale in -mode=healer when
+// verdicts are stale or unreadable).
 func ActiveStormSignals() []string {
+	return defaultPolicy.ActiveStormSignals(time.Now())
+}
+
+// LocalActiveStormSignals inspects controller-runtime's Prometheus registry
+// for active storm gauges (apiserver-relist-storm, image-pull-storm,
+// coredns-forward-saturation) without creating circular package imports.
+func LocalActiveStormSignals() []string {
 	fams, err := ctrlmetrics.Registry.Gather()
 	if err != nil {
 		return nil

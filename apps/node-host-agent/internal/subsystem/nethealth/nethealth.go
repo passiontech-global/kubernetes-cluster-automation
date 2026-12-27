@@ -83,6 +83,8 @@ const (
 	checkOrphanKubeProxy   = "orphan-kube-proxy"
 	checkNetstackTuning    = "netstack-tuning"
 	checkLBHealthCheckPort = "lb-healthcheck-port"
+	checkKubeProxyNFT      = "kube-proxy-nftables"
+	checkIPv6Blackhole     = "ipv6-blackhole"
 )
 
 // NetHealth runs the network checks on one ticker.
@@ -151,6 +153,10 @@ type NetHealth struct {
 	orphanKPRCycles          int
 	lbHealthCheckPortSkew    *prometheus.GaugeVec // namespace, service
 	lbHealthCheck            *lbHealthCheckState
+	kubeProxyNFTTableMissing prometheus.Gauge
+	kubeProxyNFTMissingFails int
+	ipv6Blackhole            *prometheus.GaugeVec // reason
+	ipv6LastAudit            time.Time
 
 	// groups is the ordered per-Cycle dispatch table — initChecks
 	// fills it; the order + the uptime-gated first group preserve
@@ -201,7 +207,15 @@ func New(cfg Config, reg prometheus.Registerer) (*NetHealth, error) {
 		Name: "node_host_agent_lb_healthcheck_port_skew",
 		Help: "1 when a LoadBalancer Service with externalTrafficPolicy=Local shows sustained skew (>=3 cycles) between local Ready endpoints and its healthCheckNodePort /healthz response (detect-only).",
 	}, []string{"namespace", "service"})
-	if err := subframe.RegisterAll(reg, n.cycles, n.actions, n.cniPMTUBlackhole, n.orphanKubeProxyArtifacts, n.lbHealthCheckPortSkew); err != nil {
+	n.kubeProxyNFTTableMissing = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_kube_proxy_nft_table_missing",
+		Help: "1 when kube-proxy runs in nftables mode alongside active firewalld/ufw and table ip kube-proxy is missing for >=2 consecutive cycles.",
+	})
+	n.ipv6Blackhole = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_host_agent_ipv6_blackhole",
+		Help: "1 when a dual-stack node detects ICMPv6 PTB/NDP firewall drop posture or IPv6 vs IPv4 egress differential failure (observe-only).",
+	}, []string{"reason"})
+	if err := subframe.RegisterAll(reg, n.cycles, n.actions, n.cniPMTUBlackhole, n.orphanKubeProxyArtifacts, n.lbHealthCheckPortSkew, n.kubeProxyNFTTableMissing, n.ipv6Blackhole); err != nil {
 		return nil, fmt.Errorf("register nethealth metrics: %w", err)
 	}
 	n.neb = newNebulaDeps(n)
@@ -294,6 +308,8 @@ func (n *NetHealth) initChecks() {
 		{
 			Entries: []subframe.Entry{
 				{Name: checkLBHealthCheckPort, Run: n.checkLBHealthCheckPort},
+				{Name: checkKubeProxyNFT, Run: n.checkKubeProxyNFT},
+				{Name: checkIPv6Blackhole, Run: n.checkIPv6Blackhole},
 			},
 		},
 	}

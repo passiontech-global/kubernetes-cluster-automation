@@ -261,17 +261,21 @@ func (c *istioAmbientEnvoyGuardCheck) auditAmbientProbeDrops(
 		if c.Heals.CooledDown(healKey, istioAmbientHealCooldown, now) {
 			continue
 		}
-		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameIstioAmbientEnvoyGuard, nodeName, now); !allowed {
-			log.Info("DEFER: istio-cni-node target circuit open — bounce skipped",
-				"node", nodeName, "reason", reason)
-			continue
-		}
-		if c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameIstioAmbientEnvoyGuard, TargetKey: nodeName, Pod: cniPod, Cooldown: istioAmbientHealCooldown, Now: now, Scope: heal.ScopeNode}) {
+		outcome := c.DeletePodHealOutcome(ctx, log, probefw.PodHealOpts{
+			Check:            CheckNameIstioAmbientEnvoyGuard,
+			TargetKey:        nodeName,
+			Pod:              cniPod,
+			Cooldown:         istioAmbientHealCooldown,
+			Now:              now,
+			Scope:            heal.ScopeNode,
+			UseTargetBreaker: true,
+		})
+		if outcome == probefw.DeleteApplied {
 			healed++
 			log.Info("ACTION: bounced istio-cni-node pod after sustained ambient probe drops",
 				"node", nodeName, "pod", cniPod.Namespace+"/"+cniPod.Name)
-		} else {
-			c.RefundTarget(ctx, CheckNameIstioAmbientEnvoyGuard, nodeName, now)
+		} else if outcome == probefw.DeleteDryRun {
+			break
 		}
 	}
 }

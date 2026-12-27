@@ -53,6 +53,7 @@ const (
 	gitopsMassPruneDropPercent     = 40
 	gitopsMassPruneEventCooldown   = 30 * time.Minute
 	gitopsMassPruneSuspendCooldown = 30 * time.Minute
+	gitopsMassPruneMaxSuspendsRun  = 10
 	gitopsMassPruneEventReason     = "GitOpsMassPruneDetected"
 	annoMassCreateExpected         = "passiontech.dev/mass-create-expected"
 	appSetReasonRunawayMassCreate  = "runaway_mass_creation"
@@ -213,6 +214,7 @@ func (c *gitopsMassPruneGuardCheck) scanSource(
 
 	seenKeys := make(map[string]bool, len(items))
 	kindWarmed := c.warmedUp[src.kind]
+	suspendsThisSweep := 0
 
 	for i := range items {
 		u := &items[i]
@@ -247,12 +249,17 @@ func (c *gitopsMassPruneGuardCheck) scanSource(
 		if src.canSuspend && strings.EqualFold(
 			strings.TrimSpace(kube.EffectiveAnno(ctx, u, kube.AnnoMassPruneGuard)),
 			"suspend") {
-			if c.maybeSuspendKustomization(ctx, log, now, u) {
+			if suspendsThisSweep >= gitopsMassPruneMaxSuspendsRun {
+				log.V(1).Info("gitops mass-prune suspend cap reached for sweep",
+					"cap", gitopsMassPruneMaxSuspendsRun, "object", ns+"/"+name)
+			} else if suspended, vanished := c.maybeSuspendKustomization(ctx, log, now, u); vanished {
 				// Target vanished between list and patch — drop its baseline
 				// and skip alert emission so GaugeLedger prunes any stale series.
 				delete(seenKeys, key)
 				delete(c.prevInventory, key)
 				continue
+			} else if suspended {
+				suspendsThisSweep++
 			}
 		}
 
@@ -327,19 +334,20 @@ func (c *gitopsMassPruneGuardCheck) maybeSuspendKustomization(
 	log logr.Logger,
 	now time.Time,
 	u *unstructured.Unstructured,
-) (vanished bool) {
-	if suspended, _ := k8smeta.NestedBool(u.Object, "spec", "suspend"); suspended {
-		return false
+) (suspended, vanished bool) {
+	if isSusp, _ := k8smeta.NestedBool(u.Object, "spec", "suspend"); isSusp {
+		return false, false
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameGitOpsMassPruneGuard)
 	ns, name := u.GetNamespace(), u.GetName()
 	ck := probefw.SelfHealKey(CheckNameGitOpsMassPruneGuard, "suspend/"+ns+"/"+name)
 	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.suspendHealed, Key: ck, Cooldown: gitopsMassPruneSuspendCooldown, Now: now})
 	switch {
 	case unverifiable:
 		c.IncError(ctx)
-		return false
+		return false, false
 	case !proceed:
-		return false
+		return false, false
 	}
 
 	patch, err := json.Marshal(map[string]any{
@@ -353,9 +361,8 @@ func (c *gitopsMassPruneGuardCheck) maybeSuspendKustomization(
 	if err != nil {
 		c.RefundGrant(ctx, now)
 		c.IncError(ctx)
-		return false
+		return false, false
 	}
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameGitOpsMassPruneGuard)
 	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
 		CS:            c.CS,
 		Obj:           u,
@@ -379,15 +386,15 @@ func (c *gitopsMassPruneGuardCheck) maybeSuspendKustomization(
 			}
 			log.V(1).Info("WARN: Flux Kustomization mass-prune suspend target not found (404)",
 				"object", ns+"/"+name, "error", perr)
-			return true
+			return false, true
 		default:
 			c.IncError(ctx)
 			log.Error(perr, "Flux Kustomization mass-prune suspend failed", "object", ns+"/"+name)
 		}
-		return false
+		return false, false
 	}
 	if !executed {
-		return false
+		return false, false
 	}
 	c.suspendHealed.Stamp(ck, now)
 	kube.RecordAnnoPatch(ctx, u, patch)
@@ -395,7 +402,7 @@ func (c *gitopsMassPruneGuardCheck) maybeSuspendKustomization(
 	gitopsMassPruneSuspendsTotal.WithLabelValues("Kustomization").Inc()
 	log.Info("ACTION: suspended Flux Kustomization via mass-prune circuit breaker",
 		"object", ns+"/"+name)
-	return false
+	return true, false
 }
 
 func (c *gitopsMassPruneGuardCheck) scanResourceSets(
@@ -579,10 +586,16 @@ func (c *gitopsMassPruneGuardCheck) scanApplicationSets(
 	case apierrors.IsForbidden(appsErr):
 		log.V(1).Info("WARN: applicationset child application count skipped (403)", "error", appsErr)
 		sc.CarryLedgerWhere("Application list forbidden (403)", massPruneKindPred("ApplicationSet"))
+		appSetRep.CarryLedgerTo(&c.appSetEmitted, "Application list forbidden (403)", &sc.Report, func(_ string, lv []string) bool {
+			return len(lv) >= 3 && lv[2] == appSetReasonRunawayMassCreate
+		})
 	default:
 		log.V(1).Info("WARN: applicationset child application count skipped", "error", appsErr)
 		sc.Report.InfraErr(fmt.Errorf("list applications for applicationsets: %w", appsErr))
 		sc.CarryLedgerWhere("Application list error", massPruneKindPred("ApplicationSet"))
+		appSetRep.CarryLedgerTo(&c.appSetEmitted, "Application list error", &sc.Report, func(_ string, lv []string) bool {
+			return len(lv) >= 3 && lv[2] == appSetReasonRunawayMassCreate
+		})
 	}
 
 	seenKeys := make(map[string]bool, len(appSets))

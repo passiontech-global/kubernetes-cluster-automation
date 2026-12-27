@@ -173,7 +173,7 @@ func (d *Deps) BounceOperatorPod(ctx context.Context, log logr.Logger,
 	if len(targets) == 0 {
 		return 0
 	}
-	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{
+	proceed, unverifiable, disruptionRecorded := d.HealAllowedTracked(ctx, log, heal.GateOpts{
 		Heals:    heals,
 		Key:      key,
 		Cooldown: cooldown,
@@ -219,8 +219,14 @@ func (d *Deps) BounceOperatorPod(ctx context.Context, log logr.Logger,
 		// Every target deferred before any mutation — the grant
 		// HealAllowed consumed bought no heal. Exactly once for the
 		// whole bounce: the per-target deletes share the one grant,
-		// so a per-skip refund would over-credit the window.
-		heal.ResolvePolicy(ctx, d.Policy).RefundGrant(now)
+		// so a per-skip refund would over-credit the window. Only
+		// refund the global disruption bucket when this call actually
+		// recorded a hit.
+		if disruptionRecorded {
+			d.RefundGrant(ctx, now)
+		} else {
+			d.RefundFleetBudget(ctx, now)
+		}
 	}
 	return deleted
 }

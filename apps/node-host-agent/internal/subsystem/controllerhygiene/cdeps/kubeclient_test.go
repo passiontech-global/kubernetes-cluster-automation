@@ -151,6 +151,41 @@ func TestEnsureClientBuildsAndRebuildsOnRotation(t *testing.T) {
 	}
 }
 
+func TestEnsureClientRebuildsOnExternalKubeconfigCertRotation(t *testing.T) {
+	d := newKubeDeps(t)
+	certPEM, keyPEM, caPEM := genTestCert(t, "admin-v1")
+	kcDir := filepath.Dir(d.Cfg.AdminKubeconfig)
+	if err := os.MkdirAll(kcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	extCert := filepath.Join(kcDir, "client.crt")
+	extKey := filepath.Join(kcDir, "client.key")
+	extCA := filepath.Join(kcDir, "ca.crt")
+	writeFileT(t, extCert, certPEM)
+	writeFileT(t, extKey, keyPEM)
+	writeFileT(t, extCA, caPEM)
+	writeKubeconfig(t, d.Cfg.AdminKubeconfig, "", "", "", "refs")
+
+	c1 := d.EnsureClient()
+	if c1 == nil {
+		t.Fatal("client not built from kubeconfig external cert refs")
+	}
+	// Cached when external files are unchanged.
+	if c2 := d.EnsureClient(); c2 != c1 {
+		t.Fatal("client rebuilt without external cert rotation")
+	}
+
+	// Rotate external client.crt / client.key WITHOUT touching admin.conf!
+	certPEM2, keyPEM2, _ := genTestCert(t, "admin-v2-rotated")
+	writeFileT(t, extCert, append(certPEM2, '\n'))
+	writeFileT(t, extKey, append(keyPEM2, '\n'))
+
+	c3 := d.EnsureClient()
+	if c3 == nil || c3 == c1 {
+		t.Fatal("client not rebuilt after rotating external cert/key referenced by admin.conf")
+	}
+}
+
 func TestEnsureClientAbsentCreds(t *testing.T) {
 	d := newKubeDeps(t)
 	// The absent-host path returns nil quietly (a non-controller

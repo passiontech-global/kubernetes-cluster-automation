@@ -4,6 +4,7 @@ language: 'go'
 layer: 'application'
 stack: 'backend'
 tags:
+  - 'buildx'
   - 'docker'
   - 'go-hostkit-app'
 
@@ -24,38 +25,3 @@ tasks:
     script: 'CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION:-dev}" -o bin/holmesgpt-bridge ./cmd/holmesgpt-bridge'
     outputs:
       - 'bin/holmesgpt-bridge'
-
-  image-push:
-    script: '../../scripts/docker-buildx-push.sh holmesgpt-bridge'
-    toolchains: 'system'
-    env:
-      GOWORK: 'off'
-    inputs:
-      - '$VERSION'
-      - '$TAGS'
-      - '$KO_DOCKER_REPO'
-      - '/scripts/docker-buildx-push.sh'
-      - 'cmd/**/*.go'
-      - 'internal/**/*.go'
-      - '!**/*_test.go'
-      - '!internal/envdoc/**'
-      - '!internal/releaseglob/**'
-      - 'go.mod'
-      - 'go.sum'
-      - 'Dockerfile'
-      - '/.dockerignore'
-      - '/libs/hostkit/**/*.go'
-      - '!/libs/hostkit/**/*_test.go'
-      - '!/libs/hostkit/envdoc/**'
-      - '!/libs/hostkit/releaseglob/**'
-      - '/libs/hostkit/go.mod'
-      - '/libs/hostkit/go.sum'
-      - '/mise.toml'
-    options:
-      cache: false
-
-  image:
-    deps:
-      - 'image-push'
-    options:
-      cache: false

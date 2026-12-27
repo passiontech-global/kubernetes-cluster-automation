@@ -106,7 +106,9 @@ func podOnNode(ns, name, nodeName string, daemonSet bool) *corev1.Pod {
 		},
 	}
 	if daemonSet {
-		p.OwnerReferences = []metav1.OwnerReference{{Kind: "DaemonSet", Name: "ds-" + name}}
+		p.OwnerReferences = []metav1.OwnerReference{{Kind: "DaemonSet", Name: "ds-" + name, Controller: ptr.To(true)}}
+	} else {
+		p.OwnerReferences = []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "rs-" + name, Controller: ptr.To(true)}}
 	}
 	return p
 }
@@ -402,8 +404,9 @@ func TestRebootOrchestratorPDBDrainTimeoutAbortEscalatesAndReleasesLease(t *test
 	}
 
 	w1 := workerNode("w1", "boot-1", nodecond.DiskPreFail, 5*time.Minute, now)
+	w2 := workerNode("w2", "boot-2", "", 0, now)
 	stuckPod := podOnNode("db", "pg-0", "w1", false)
-	cs := fake.NewSimpleClientset(w1, stuckPod)
+	cs := fake.NewSimpleClientset(w1, w2, stuckPod)
 	cs.PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
 		if ca, ok := a.(ktesting.CreateAction); ok && ca.GetSubresource() == "eviction" {
 			return true, nil, apierrors.NewTooManyRequests("pdb deadlock", 0)
@@ -634,8 +637,9 @@ func TestRebootOrchestratorPreRebootAbortsUncordonAndSoakAbortStaysCordoned(t *t
 		clk := &fakeClock{t: now}
 		safe := true
 		w1 := workerNode("w1", "boot-1", nodecond.NodeRebootRequired, 5*time.Minute, now)
+		w2 := workerNode("w2", "boot-2", "", 0, now)
 		appPod := podOnNode("apps", "web-0", "w1", false)
-		cs := fake.NewSimpleClientset(w1, appPod)
+		cs := fake.NewSimpleClientset(w1, w2, appPod)
 		cs.PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
 			if ca, ok := a.(ktesting.CreateAction); ok && ca.GetSubresource() == "eviction" {
 				return true, nil, apierrors.NewTooManyRequests("pdb", 0)
@@ -669,7 +673,7 @@ func TestRebootOrchestratorPreRebootAbortsUncordonAndSoakAbortStaysCordoned(t *t
 		}
 	})
 
-	t.Run("mid-drain CP quorum abort uncordons node", func(t *testing.T) {
+	t.Run("mid-drain CP quorum abort keeps node cordoned and releases Lease", func(t *testing.T) {
 		t.Setenv("NODE_REBOOT_ORCHESTRATOR_ALLOW_CP", "true")
 		clk := &fakeClock{t: now}
 		cs := fake.NewSimpleClientset(
@@ -698,8 +702,14 @@ func TestRebootOrchestratorPreRebootAbortsUncordonAndSoakAbortStaysCordoned(t *t
 			t.Fatal(err)
 		}
 		got := testutil.GetNode(t, cs, "cp1")
-		if got.Spec.Unschedulable {
-			t.Fatal("expected cp1 uncordoned after mid-drain CP quorum abort")
+		if !got.Spec.Unschedulable {
+			t.Fatal("expected cp1 to stay cordoned on CP quorum loss hold")
+		}
+		if _, ok := got.Annotations[kube.AnnoRebootOrchestratorLock]; ok {
+			t.Fatal("expected lock annotation cleared on CP quorum abort")
+		}
+		if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected Lease released on CP quorum abort, got err=%v", err)
 		}
 	})
 
@@ -1037,7 +1047,8 @@ func TestRebootOrchestratorWave1SafetyFixes(t *testing.T) {
 	t.Run("RBAC 403 on kured DaemonSet and AutopilotPlan fails closed", func(t *testing.T) {
 		clk := &fakeClock{t: now}
 		w1 := workerNode("w1", "boot-1", nodecond.NodeRebootRequired, 5*time.Minute, now)
-		cs := fake.NewSimpleClientset(w1)
+		w2 := workerNode("w2", "boot-2", "", 0, now)
+		cs := fake.NewSimpleClientset(w1, w2)
 		cs.PrependReactor("get", "daemonsets", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewForbidden(appsv1.Resource("daemonsets"), kuredDaemonSetName, context.DeadlineExceeded)
 		})
@@ -1057,7 +1068,7 @@ func TestRebootOrchestratorWave1SafetyFixes(t *testing.T) {
 		dyn403.PrependReactor("list", "plans", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewForbidden(coordinationv1.Resource("plans"), "autopilot", context.DeadlineExceeded)
 		})
-		oPlan := newTestOrchestrator(fake.NewSimpleClientset(w1), dyn403, clk, Hooks{})
+		oPlan := newTestOrchestrator(fake.NewSimpleClientset(w1.DeepCopy(), w2.DeepCopy()), dyn403, clk, Hooks{})
 		if err := oPlan.run(ctx); err == nil {
 			t.Fatal("expected fail-closed error on 403 AutopilotPlan LIST")
 		}
@@ -1264,7 +1275,8 @@ func TestRebootOrchestratorWave1SafetyFixes(t *testing.T) {
 	t.Run("suppressed cordonAndLockNode after acquireLease releases Lease instead of leaking", func(t *testing.T) {
 		clk := &fakeClock{t: now}
 		w1 := workerNode("w1", "boot-1", nodecond.NodeRebootRequired, 5*time.Minute, now)
-		cs := fake.NewSimpleClientset(w1)
+		w2 := workerNode("w2", "boot-2", "", 0, now)
+		cs := fake.NewSimpleClientset(w1, w2)
 		pol := heal.NewPolicy()
 		// Enable dry-run right after Lease creation succeeds so cordonAndLockNode
 		// is suppressed and returns (false, nil), then clear dry-run via the hook
@@ -1296,5 +1308,377 @@ func TestRebootOrchestratorWave1SafetyFixes(t *testing.T) {
 		if testutil.GetNode(t, cs, "w1").Spec.Unschedulable {
 			t.Fatal("expected w1 to remain uncordoned")
 		}
+	})
+}
+
+func TestRebootOrchestratorP1Hardening(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+
+	t.Run("StateLocked crash recovery cordons and locks before transitioning to StateDraining", func(t *testing.T) {
+		clk := &fakeClock{t: now}
+		// Simulate leader crash after acquiring Lease in StateLocked but BEFORE cordonAndLockNode ran.
+		w1 := workerNode("w1", "boot-1", nodecond.NodeRebootRequired, 5*time.Minute, now)
+		w2 := workerNode("w2", "boot-2", "", 0, now)
+		appPod := podOnNode("apps", "web-0", "w1", false)
+		lease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: defaultLeaseNamespace,
+				Name:      defaultLeaseName,
+				UID:       "lease-uid-locked",
+				Annotations: map[string]string{
+					leaseAnnoState:      StateLocked,
+					leaseAnnoStateSince: now.Add(-time.Minute).UTC().Format(time.RFC3339),
+					leaseAnnoBootID:     "boot-1",
+					leaseAnnoNonce:      "nonce-locked",
+					leaseAnnoTrigger:    nodecond.NodeRebootRequired,
+				},
+			},
+			Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To("w1")},
+		}
+		cs := fake.NewSimpleClientset(w1, w2, appPod, lease)
+		testhelp.EmulateEviction(cs)
+		var cordonBeforeEvict bool
+		var sawCordon bool
+		cs.PrependReactor("patch", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+			sawCordon = true
+			return false, nil, nil
+		})
+		cs.PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if ca, ok := a.(ktesting.CreateAction); ok && ca.GetSubresource() == "eviction" {
+				cordonBeforeEvict = sawCordon
+			}
+			return false, nil, nil
+		})
+
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{})
+		if err := o.run(ctx); err != nil {
+			t.Fatalf("StateLocked resume run: %v", err)
+		}
+		if !cordonBeforeEvict {
+			t.Fatal("expected StateLocked resume to cordon+lock Node BEFORE evicting pods")
+		}
+		got := testutil.GetNode(t, cs, "w1")
+		if !got.Spec.Unschedulable || got.Annotations[kube.AnnoRebootOrchestratorLock] == "" {
+			t.Fatalf("expected w1 cordoned and locked, got unschedulable=%v annos=%v", got.Spec.Unschedulable, got.Annotations)
+		}
+		gotLease, _ := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{})
+		if gotLease.Annotations[leaseAnnoState] != StateDraining {
+			t.Fatalf("Lease state = %q, want %q", gotLease.Annotations[leaseAnnoState], StateDraining)
+		}
+	})
+
+	t.Run("standalone controller-less pod is refused and blocks drain/reboot", func(t *testing.T) {
+		clk := &fakeClock{t: now}
+		w1 := workerNode("w1", "boot-1", nodecond.NodeRebootRequired, 5*time.Minute, now)
+		w2 := workerNode("w2", "boot-2", "", 0, now)
+		standalone := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps",
+				Name:      "standalone-job",
+				UID:       types.UID("uid-standalone"),
+			},
+			Spec:   corev1.PodSpec{NodeName: "w1"},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		cs := fake.NewSimpleClientset(w1, w2, standalone)
+		testhelp.EmulateEviction(cs)
+		evictCalls := 0
+		cs.PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if ca, ok := a.(ktesting.CreateAction); ok && ca.GetSubresource() == "eviction" {
+				evictCalls++
+			}
+			return false, nil, nil
+		})
+
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{})
+		if err := o.run(ctx); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if evictCalls != 0 {
+			t.Fatalf("expected 0 evictions for standalone pod, got %d", evictCalls)
+		}
+		if _, err := cs.CoreV1().Pods("apps").Get(ctx, "standalone-job", metav1.GetOptions{}); err != nil {
+			t.Fatalf("standalone pod must remain alive, got err=%v", err)
+		}
+		gotLease, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("expected Lease still held in DRAINING, got err=%v", err)
+		}
+		if gotLease.Annotations[leaseAnnoState] != StateDraining {
+			t.Fatalf("standalone pod must prevent entering REBOOTING, got state=%q", gotLease.Annotations[leaseAnnoState])
+		}
+	})
+
+	t.Run("requires readySchedulable >= 2 for worker candidates", func(t *testing.T) {
+		clk := &fakeClock{t: now}
+		w1 := workerNode("w1", "boot-1", nodecond.NodeRebootRequired, 5*time.Minute, now)
+		w2Cordoned := workerNode("w2", "boot-2", "", 0, now)
+		w2Cordoned.Spec.Unschedulable = true
+		cs := fake.NewSimpleClientset(w1, w2Cordoned)
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{})
+		if err := o.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatal("must refuse worker reboot when readySchedulable < 2")
+		}
+	})
+
+	t.Run("fast-path skips uncached safety-gate reads when 0 eligible nodes exist", func(t *testing.T) {
+		clk := &fakeClock{t: now}
+		w1 := workerNode("w1", "boot-1", "", 0, now)
+		w2 := workerNode("w2", "boot-2", "", 0, now)
+		cs := fake.NewSimpleClientset(w1, w2)
+		dyn := testutil.NewDynamicClient()
+		dsGets, dynLists := 0, 0
+		cs.PrependReactor("get", "daemonsets", func(ktesting.Action) (bool, runtime.Object, error) {
+			dsGets++
+			return false, nil, nil
+		})
+		dyn.PrependReactor("list", "*", func(ktesting.Action) (bool, runtime.Object, error) {
+			dynLists++
+			return false, nil, nil
+		})
+		o := newTestOrchestrator(cs, dyn, clk, Hooks{})
+		if err := o.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if dsGets != 0 || dynLists != 0 {
+			t.Fatalf("expected 0 uncached safety-gate API reads with 0 eligible nodes, got dsGets=%d dynLists=%d", dsGets, dynLists)
+		}
+	})
+
+	t.Run("abort uncordon guards hold cordon on medik8s/kured/partition/notready/missing-lock/taint", func(t *testing.T) {
+		readyLocked := workerNode("w1", "b1", "", 0, now)
+		readyLocked.Spec.Unschedulable = true
+		readyLocked.Annotations = map[string]string{kube.AnnoRebootOrchestratorLock: `{"state":"DRAINING"}`}
+
+		// Safe non-hold abort with lock + Ready + clean taints -> uncordons.
+		if got := shouldUncordonOnAbort(readyLocked, "stateful_drain_unsafe"); got == nil || *got != false {
+			t.Fatalf("expected uncordon on stateful_drain_unsafe with lock+Ready, got %v", got)
+		}
+		// Hold reasons must NEVER uncordon.
+		for _, reason := range []string{
+			"medik8s_remediation_active: w1",
+			"kured_lock_active: w1",
+			"maintenance_target_node: hold",
+			"partition_guard_frozen: ratio",
+			"cp_quorum_lost",
+		} {
+			if got := shouldUncordonOnAbort(readyLocked, reason); got != nil {
+				t.Fatalf("reason %q must NOT uncordon, got %v", reason, *got)
+			}
+		}
+		// Missing lock -> do NOT uncordon.
+		noLock := readyLocked.DeepCopy()
+		delete(noLock.Annotations, kube.AnnoRebootOrchestratorLock)
+		if got := shouldUncordonOnAbort(noLock, "stateful_drain_unsafe"); got != nil {
+			t.Fatalf("missing lock must NOT uncordon, got %v", *got)
+		}
+		// NotReady -> do NOT uncordon.
+		notReady := readyLocked.DeepCopy()
+		notReady.Status.Conditions[0].Status = corev1.ConditionFalse
+		if got := shouldUncordonOnAbort(notReady, "stateful_drain_unsafe"); got != nil {
+			t.Fatalf("NotReady node must NOT uncordon, got %v", *got)
+		}
+		// medik8s / out-of-service taint -> do NOT uncordon.
+		medTaint := readyLocked.DeepCopy()
+		medTaint.Spec.Taints = []corev1.Taint{{Key: "remediation.medik8s.io/self-node-remediation", Effect: corev1.TaintEffectNoExecute}}
+		if got := shouldUncordonOnAbort(medTaint, "stateful_drain_unsafe"); got != nil {
+			t.Fatalf("medik8s taint must NOT uncordon, got %v", *got)
+		}
+		oosTaint := readyLocked.DeepCopy()
+		oosTaint.Spec.Taints = []corev1.Taint{{Key: kube.TaintNodeOutOfService, Effect: corev1.TaintEffectNoExecute}}
+		if got := shouldUncordonOnAbort(oosTaint, "stateful_drain_unsafe"); got != nil {
+			t.Fatalf("out-of-service taint must NOT uncordon, got %v", *got)
+		}
+	})
+
+	t.Run("CaptureNodeForensics skipped when escalation is disabled", func(t *testing.T) {
+		clk := &fakeClock{t: now}
+		w1 := workerNode("w1", "boot-1", "", 0, now)
+		w1.Spec.Unschedulable = true
+		w1.Annotations = map[string]string{kube.AnnoRebootOrchestratorLock: `{"state":"REBOOTING"}`}
+		lease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: defaultLeaseNamespace,
+				Name:      defaultLeaseName,
+				UID:       "lease-uid-no-forensics",
+				Annotations: map[string]string{
+					leaseAnnoState:      StateRebooting,
+					leaseAnnoStateSince: now.Add(-40 * time.Minute).UTC().Format(time.RFC3339),
+					leaseAnnoBootID:     "boot-1",
+				},
+			},
+			Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To("w1")},
+		}
+		cs := fake.NewSimpleClientset(w1, lease)
+		podLists := 0
+		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			podLists++
+			return false, nil, nil
+		})
+		pol := heal.NewPolicy() // escalation disabled
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{Policy: pol})
+		if err := o.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if podLists != 0 {
+			t.Fatalf("expected 0 forensics pod LIST calls when escalation disabled, got %d", podLists)
+		}
+	})
+
+	t.Run("emergency freeze halts checkPreRebootAbort without patching Node or deleting Lease and hold reasons include cluster-wide/autopilot", func(t *testing.T) {
+		for _, r := range []string{
+			"maintenance_cluster_wide: emergency-freeze:manual",
+			"autopilot_plan_active: upgrade-k0s",
+		} {
+			if !isHoldAbortReason(r) {
+				t.Fatalf("isHoldAbortReason(%q) = false, want true", r)
+			}
+		}
+
+		clk := &fakeClock{t: now}
+		w1 := workerNode("w1", "boot-1", "", 0, now)
+		w1.Spec.Unschedulable = true
+		w1.Annotations = map[string]string{kube.AnnoRebootOrchestratorLock: `{"state":"DRAINING"}`}
+		lease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: defaultLeaseNamespace,
+				Name:      defaultLeaseName,
+				UID:       "lease-uid-freeze",
+				Annotations: map[string]string{
+					leaseAnnoState:      StateDraining,
+					leaseAnnoStateSince: now.Add(-2 * time.Minute).UTC().Format(time.RFC3339),
+					leaseAnnoBootID:     "boot-1",
+				},
+			},
+			Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To("w1")},
+		}
+		freezeCM := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: defaultLeaseNamespace, Name: "node-automation-freeze"},
+			Data:       map[string]string{"freeze": "true", "reason": "incident"},
+		}
+		cs := fake.NewSimpleClientset(w1, lease, freezeCM)
+		verdict := &maintenance.Verdict{FreezeNamespace: defaultLeaseNamespace}
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{Maintenance: verdict})
+
+		if err := o.run(ctx); err != nil {
+			t.Fatalf("run during emergency freeze: %v", err)
+		}
+		gotNode, err := cs.CoreV1().Nodes().Get(ctx, "w1", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !gotNode.Spec.Unschedulable {
+			t.Fatal("emergency freeze must NOT uncordon node")
+		}
+		if gotNode.Annotations[kube.AnnoRebootOrchestratorLock] == "" {
+			t.Fatal("emergency freeze must NOT clear lock annotation")
+		}
+		if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); err != nil {
+			t.Fatalf("emergency freeze must NOT delete reboot Lease: %v", err)
+		}
+	})
+
+	t.Run("emergency freeze halts StateRebooting (no nonce re-stamp or timeout release) and StateSoaking (no uncordon or Lease delete)", func(t *testing.T) {
+		freezeCM := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: defaultLeaseNamespace, Name: "node-automation-freeze"},
+			Data:       map[string]string{"freeze": "true", "reason": "incident"},
+		}
+
+		// Case 1: StateRebooting with missing nonce on Node (would normally re-stamp nonce) AND timed out (would normally clear lock + delete Lease).
+		for _, tc := range []struct {
+			name        string
+			stateSince  time.Duration
+			wantNoNonce bool
+		}{
+			{name: "rebooting-restamp-blocked", stateSince: -2 * time.Minute, wantNoNonce: true},
+			{name: "rebooting-timeout-blocked", stateSince: -45 * time.Minute, wantNoNonce: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				clk := &fakeClock{t: now}
+				w1 := workerNode("w1", "boot-1", "", 0, now)
+				w1.Spec.Unschedulable = true
+				w1.Annotations = map[string]string{kube.AnnoRebootOrchestratorLock: `{"state":"REBOOTING"}`}
+				lease := &coordinationv1.Lease{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace: defaultLeaseNamespace,
+						Name:      defaultLeaseName,
+						UID:       "lease-uid-freeze-reboot",
+						Annotations: map[string]string{
+							leaseAnnoState:      StateRebooting,
+							leaseAnnoStateSince: now.Add(tc.stateSince).UTC().Format(time.RFC3339),
+							leaseAnnoBootID:     "boot-1",
+							leaseAnnoNonce:      "nonce-abc",
+						},
+					},
+					Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To("w1")},
+				}
+				cs := fake.NewSimpleClientset(w1, lease, freezeCM.DeepCopy())
+				o := newTestOrchestrator(cs, dynFake(), clk, Hooks{
+					Maintenance: &maintenance.Verdict{FreezeNamespace: defaultLeaseNamespace},
+				})
+				if err := o.run(ctx); err != nil {
+					t.Fatalf("run during emergency freeze (%s): %v", tc.name, err)
+				}
+				gotNode, err := cs.CoreV1().Nodes().Get(ctx, "w1", metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if gotNode.Annotations[kube.AnnoRebootRequestNonce] != "" || gotNode.Annotations[kube.AnnoRebootRequestBootID] != "" {
+					t.Fatalf("%s: emergency freeze must NOT stamp reboot request annotations, got %v", tc.name, gotNode.Annotations)
+				}
+				if gotNode.Annotations[kube.AnnoRebootOrchestratorLock] == "" {
+					t.Fatalf("%s: emergency freeze must NOT clear lock annotation", tc.name)
+				}
+				if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); err != nil {
+					t.Fatalf("%s: emergency freeze must NOT delete Lease: %v", tc.name, err)
+				}
+			})
+		}
+
+		// Case 2: StateSoaking past SoakDuration (would normally uncordon Node and delete Lease).
+		t.Run("soaking-complete-uncordon-blocked", func(t *testing.T) {
+			clk := &fakeClock{t: now}
+			w1 := workerNode("w1", "boot-2", "", 0, now)
+			w1.Spec.Unschedulable = true
+			w1.Annotations = map[string]string{kube.AnnoRebootOrchestratorLock: `{"state":"SOAKING"}`}
+			lease := &coordinationv1.Lease{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: defaultLeaseNamespace,
+					Name:      defaultLeaseName,
+					UID:       "lease-uid-freeze-soak",
+					Annotations: map[string]string{
+						leaseAnnoState:       StateSoaking,
+						leaseAnnoStateSince:  now.Add(-20 * time.Minute).UTC().Format(time.RFC3339),
+						leaseAnnoSoakStarted: now.Add(-15 * time.Minute).UTC().Format(time.RFC3339),
+						leaseAnnoBootID:      "boot-2",
+					},
+				},
+				Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To("w1")},
+			}
+			cs := fake.NewSimpleClientset(w1, lease, freezeCM.DeepCopy())
+			o := newTestOrchestrator(cs, dynFake(), clk, Hooks{
+				Maintenance: &maintenance.Verdict{FreezeNamespace: defaultLeaseNamespace},
+			})
+			if err := o.run(ctx); err != nil {
+				t.Fatalf("run during emergency freeze (soaking): %v", err)
+			}
+			gotNode, err := cs.CoreV1().Nodes().Get(ctx, "w1", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !gotNode.Spec.Unschedulable {
+				t.Fatal("emergency freeze in StateSoaking must NOT uncordon node")
+			}
+			if gotNode.Annotations[kube.AnnoRebootOrchestratorLock] == "" {
+				t.Fatal("emergency freeze in StateSoaking must NOT clear lock annotation")
+			}
+			if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); err != nil {
+				t.Fatalf("emergency freeze in StateSoaking must NOT delete Lease: %v", err)
+			}
+		})
 	})
 }

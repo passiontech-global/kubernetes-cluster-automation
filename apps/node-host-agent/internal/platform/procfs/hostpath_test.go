@@ -46,3 +46,89 @@ func TestHostPathConfinement(t *testing.T) {
 		t.Fatal("expected size limit error")
 	}
 }
+
+func TestResolveConfinedHostPathChrootedAbsoluteSymlink(t *testing.T) {
+	root := t.TempDir()
+	hostRoot := filepath.Join(root, "host")
+	pkiDir := filepath.Join(hostRoot, "var", "lib", "k0s", "pki")
+	if err := os.MkdirAll(pkiDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realCert := filepath.Join(pkiDir, "kubelet-client-2026-12-27.pem")
+	if err := os.WriteFile(realCert, []byte("CERTDATA"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Rotating absolute symlink as created by k8s client-go/util/certificate.
+	curLink := filepath.Join(pkiDir, "kubelet-client-current.pem")
+	if err := os.Symlink("/var/lib/k0s/pki/kubelet-client-2026-12-27.pem", curLink); err != nil {
+		t.Fatal(err)
+	}
+
+	resolved, err := JoinResolveConfinedHostPath(hostRoot, "/var/lib/k0s/pki/kubelet-client-current.pem")
+	if err != nil {
+		t.Fatalf("JoinResolveConfinedHostPath rotating abs symlink failed: %v", err)
+	}
+	if resolved != realCert {
+		t.Fatalf("resolved = %q, want %q", resolved, realCert)
+	}
+	data, err := os.ReadFile(resolved)
+	if err != nil || string(data) != "CERTDATA" {
+		t.Fatalf("ReadFile(%q) = (%q, %v), want CERTDATA", resolved, data, err)
+	}
+
+	// Symlink loop (>40 hops) must fail cleanly.
+	loopA := filepath.Join(pkiDir, "loopA")
+	loopB := filepath.Join(pkiDir, "loopB")
+	if err := os.Symlink("/var/lib/k0s/pki/loopB", loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/var/lib/k0s/pki/loopA", loopB); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := JoinResolveConfinedHostPath(hostRoot, "/var/lib/k0s/pki/loopA"); err == nil || !strings.Contains(err.Error(), "max symlink depth") {
+		t.Fatalf("expected max symlink depth error, got %v", err)
+	}
+
+	// Relative symlink escaping hostRoot must still be rejected.
+	relEscape := filepath.Join(pkiDir, "rel-escape.pem")
+	if err := os.Symlink("../../../../../../etc/passwd", relEscape); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := JoinResolveConfinedHostPath(hostRoot, "/var/lib/k0s/pki/rel-escape.pem"); err == nil || !strings.Contains(err.Error(), "escapes HostRoot") {
+		t.Fatalf("expected escapes HostRoot error on relative escape, got %v", err)
+	}
+
+	// Non-resolving ConfinedHostPath / JoinConfinedHostPath MUST reject absolute
+	// symlinks even when the chrooted target exists inside hostRoot (otherwise
+	// callers opening the lexical path would follow -> /etc/... against container /).
+	etcDir := filepath.Join(hostRoot, "etc")
+	if err := os.MkdirAll(etcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hostPasswd := filepath.Join(etcDir, "passwd")
+	if err := os.WriteFile(hostPasswd, []byte("host-passwd"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	absLink := filepath.Join(etcDir, "link")
+	if err := os.Symlink("/etc/passwd", absLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ConfinedHostPath(hostRoot, absLink); err == nil || !strings.Contains(err.Error(), "escapes HostRoot via absolute symlink") {
+		t.Fatalf("ConfinedHostPath on abs symlink err = %v, want escapes HostRoot via absolute symlink", err)
+	}
+	if _, err := JoinConfinedHostPath(hostRoot, "/etc/link"); err == nil || !strings.Contains(err.Error(), "escapes HostRoot via absolute symlink") {
+		t.Fatalf("JoinConfinedHostPath on abs symlink err = %v, want escapes HostRoot via absolute symlink", err)
+	}
+	// ResolveConfinedHostPath safely returns the resolved /host/... path.
+	gotResolved, err := ResolveConfinedHostPath(hostRoot, absLink)
+	if err != nil {
+		t.Fatalf("ResolveConfinedHostPath on abs symlink failed: %v", err)
+	}
+	if gotResolved != hostPasswd {
+		t.Fatalf("ResolveConfinedHostPath = %q, want %q", gotResolved, hostPasswd)
+	}
+	gotData, err := os.ReadFile(gotResolved)
+	if err != nil || string(gotData) != "host-passwd" {
+		t.Fatalf("ReadFile(%q) = (%q, %v), want host-passwd", gotResolved, gotData, err)
+	}
+}

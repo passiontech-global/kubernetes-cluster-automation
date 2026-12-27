@@ -675,21 +675,17 @@ func TestOrphanCNINetnsReappearedResetsWindow(t *testing.T) {
 
 // --- content-store-prune: containerd content-store prune ---
 
-// stubPruneCount stubs the single Seams.Ctr.Exec seam to count
-// `content prune` execs (the argv the PruneContent method builds —
-// "prune" is the last element); an ingest-rm exec in the same
-// cycle must not inflate the count.
+// stubPruneCount stubs Seams.Ctr.PruneContentFn to count synchronous
+// content-store GC calls.
 func stubPruneCount(e *env, n *int) {
-	e.H.Cfg.Seams.Ctr.Exec = func(_ context.Context, argv ...string) error {
-		if argv[len(argv)-1] == "prune" {
-			*n++
-		}
+	e.H.Cfg.Seams.Ctr.PruneContentFn = func(context.Context) error {
+		*n++
 		return nil
 	}
 }
 
 // TestCtrIngestGCContentPruneAboveWatermark: above the disk high
-// watermark the store-wide `content prune` fires on its own 6h
+// watermark the store-wide content GC fires on its own 6h
 // budget — in addition to the stale-ingest sweep.
 func TestCtrIngestGCContentPruneAboveWatermark(t *testing.T) {
 	e := fixture(t)
@@ -739,11 +735,8 @@ func TestCtrIngestGCNoPruneBelowWatermark(t *testing.T) {
 func TestCtrIngestGCPruneFailureSuspect(t *testing.T) {
 	e := fixture(t)
 	e.DiskUsed = 0.80
-	e.H.Cfg.Seams.Ctr.Exec = func(_ context.Context, argv ...string) error {
-		if argv[len(argv)-1] == "prune" {
-			return errors.New("ctr content prune: exit status 1")
-		}
-		return nil
+	e.H.Cfg.Seams.Ctr.PruneContentFn = func(context.Context) error {
+		return errors.New("ctr content prune: exit status 1")
 	}
 	wdepstest.Check[*ctr.IngestGCCheck](e.H, wdeps.CheckIngestGC).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
 	if got := e.LogLines(t); !strings.Contains(got, "content prune failed") {

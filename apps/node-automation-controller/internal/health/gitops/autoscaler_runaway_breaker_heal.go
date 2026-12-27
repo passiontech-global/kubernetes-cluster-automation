@@ -189,6 +189,12 @@ func (c *autoscalerRunawayBreakerCheck) maybePauseRunawayScalers(
 
 		case f.ref.hpa != nil:
 			hpa := f.ref.hpa
+			// Never patch a KEDA-managed HPA directly (e.g. when ScaledObject
+			// listing returned 403/unavailable) — KEDA immediately reverts HPA
+			// spec changes; only pause the owning ScaledObject.
+			if isKEDAManagedHPA(hpa) {
+				continue
+			}
 			if kube.EffectiveAnno(ctx, hpa, annoAutoscalerRunawayPaused) != "" {
 				continue
 			}
@@ -364,11 +370,11 @@ func (c *autoscalerRunawayBreakerCheck) maybeAutoUnpauseScalers(
 			},
 		)
 		if err != nil {
-			c.RefundGrant(ctx, now)
+			c.RefundFleetBudget(ctx, now)
 			c.IncError(ctx)
 			continue
 		}
-		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+		executed, perr := heal.PatchObject(heal.WithTier0Emergency(ctx), heal.MutationOpts{
 			CS:            c.CS,
 			Obj:           hpa,
 			Action:        "unpause-recovered-hpa",
@@ -443,11 +449,11 @@ func (c *autoscalerRunawayBreakerCheck) maybeAutoUnpauseScalers(
 			annoKEDAPausedReplicas:      nil,
 		})
 		if err != nil {
-			c.RefundGrant(ctx, now)
+			c.RefundFleetBudget(ctx, now)
 			c.IncError(ctx)
 			continue
 		}
-		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+		executed, perr := heal.PatchObject(heal.WithTier0Emergency(ctx), heal.MutationOpts{
 			CS:            c.CS,
 			Obj:           so,
 			Action:        "unpause-recovered-scaledobject",

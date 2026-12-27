@@ -135,7 +135,7 @@ func TestSetupExtendsBudgetForPerCheckTimeoutProvider(t *testing.T) {
 		t.Fatalf("single PerCheckTimeoutProvider RunTimeout = %v, want 13m", pSingle.RunTimeout)
 	}
 
-	// Full 151-check fleet preserves the 39m RunTimeout contract.
+	// Synthetic 151-check fleet verifies the 39m RunTimeout formula.
 	m := testutil.NewStubManager()
 	regs := make([]shared.CheckReg, 151)
 	for i := range regs {

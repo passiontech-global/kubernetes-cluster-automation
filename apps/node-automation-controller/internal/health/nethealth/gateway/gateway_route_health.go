@@ -255,7 +255,7 @@ func (p *gatewayRouteHealthCheck) run(ctx context.Context, sc *probefw.SweepCont
 				bounceCandidates = append(bounceCandidates, cand)
 			}
 		}
-		p.scanGatewayTLSCertRefs(ctx, log, gws, live, immediate, now)
+		p.scanGatewayTLSCertRefs(ctx, log, census, gws, live, immediate, now)
 	}
 
 	conflictRep.Close(&p.conflictEmitted, gatewayRouteConflictGauge.DeleteLabelValues)

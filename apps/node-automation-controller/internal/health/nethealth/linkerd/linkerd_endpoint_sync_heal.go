@@ -82,6 +82,10 @@ func (p *linkerdEndpointSyncCheck) healLinkerdDestination(ctx context.Context,
 	// leaving delivered slice deletes unstamped.
 	pods, err := p.PodsIn(ctx, kube.LinkerdNS)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.Info("SKIP: list linkerd pods forbidden (403) — heal deferred", "error", err)
+			return
+		}
 		p.IncError(ctx)
 		log.Info("WARN: list linkerd pods failed — heal deferred",
 			"error", err)
@@ -136,6 +140,7 @@ func (p *linkerdEndpointSyncCheck) healLinkerdDestination(ctx context.Context,
 		return
 	}
 
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameLinkerdEndpointSync)
 	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Obj: svc, AnnoKey: linkerdDestHealAnno, Heals: &p.linkerdDesyncHealed, Key: svcKey, Cooldown: linkerdDestHealEscalation[fails], Now: now})
 	if unverifiable {
 		p.IncError(ctx)
@@ -145,7 +150,6 @@ func (p *linkerdEndpointSyncCheck) healLinkerdDestination(ctx context.Context,
 		return
 	}
 
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameLinkerdEndpointSync)
 	healed := false
 	apiErr := false
 	for _, sl := range stale {
@@ -170,6 +174,9 @@ func (p *linkerdEndpointSyncCheck) healLinkerdDestination(ctx context.Context,
 		case apierrors.IsNotFound(rawErr):
 			// Already gone — another actor or the controller beat
 			// us to it; nothing to heal.
+		case apierrors.IsForbidden(rawErr):
+			log.Info("SKIP: stale endpointslice delete forbidden (403)",
+				"endpointslice", sl.ns+"/"+sl.name, "service", svcKey, "error", err)
 		case err != nil:
 			apiErr = true
 			p.IncError(ctx)
@@ -191,10 +198,15 @@ func (p *linkerdEndpointSyncCheck) healLinkerdDestination(ctx context.Context,
 		// though this sweep's stamp landed first.
 		didDelete, err := heal.DeletePod(ctx, p.CS, &p.Heals, ck, target, now)
 		if err != nil {
-			apiErr = true
-			p.IncError(ctx)
-			log.Error(err, "linkerd-destination delete failed",
-				"pod", target.Namespace+"/"+target.Name)
+			if apierrors.IsForbidden(err) {
+				log.Info("SKIP: linkerd-destination delete forbidden (403)",
+					"pod", target.Namespace+"/"+target.Name, "error", err)
+			} else {
+				apiErr = true
+				p.IncError(ctx)
+				log.Error(err, "linkerd-destination delete failed",
+					"pod", target.Namespace+"/"+target.Name)
+			}
 		} else if !didDelete {
 			// Quorum reservation denied — a sibling check already
 			// spent this workload's one-disruption slot this sweep.
@@ -234,6 +246,11 @@ func (p *linkerdEndpointSyncCheck) stampLinkerdDestinationHeal(
 	// same patch closure — reuse it for the heal stamp.
 	if err := heal.StampPersisted(ctx, svc, p.linkerdSvcPatch(svc),
 		linkerdDestHealAnno, nil, "", now); err != nil {
+		if apierrors.IsForbidden(err) {
+			log.Info("SKIP: persist linkerd endpoint heal stamp forbidden (403)",
+				"service", svcKey, "error", err)
+			return
+		}
 		p.IncError(ctx)
 		log.Error(err, "persist linkerd endpoint heal stamp failed",
 			"service", svcKey)

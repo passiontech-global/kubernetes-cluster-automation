@@ -299,12 +299,13 @@ type Config struct {
 	// aioNrFile / aioMaxFile / maxUserNSFile and runHostCmd /
 	// kmsgDevicePaths default in applyDefaults; tests override them per
 	// Config instance rather than mutating package globals.
-	aioNrFile       string
-	aioMaxFile      string
-	maxUserNSFile   string
-	runHostCmd      func(ctx context.Context, argv ...string) (string, error)
-	neighFlushFn    func(ctx context.Context, ipv6 bool, nud string) error
-	kmsgDevicePaths func(hostRoot string) []string
+	aioNrFile           string
+	aioMaxFile          string
+	maxUserNSFile       string
+	epollMaxWatchesFile string
+	runHostCmd          func(ctx context.Context, argv ...string) (string, error)
+	neighFlushFn        func(ctx context.Context, ipv6 bool, nud string) error
+	kmsgDevicePaths     func(hostRoot string) []string
 	// latchExistsFn injects a custom latch existence probe in collectWatchdog for
 	// hermetic ramEpochs testing (nil in production; RAM-only latches use RAMLatches).
 	latchExistsFn func(name string) bool
@@ -316,6 +317,8 @@ type Config struct {
 	// slab after heavy directory walks — seam for tests;
 	// nil → hostexec.ReclaimSelfCgroupSlab(DefaultSelfSlabThreshold, DefaultSelfSlabKeep).
 	reclaimSlabFn func()
+	// localPVTotalBudget overrides localPVMaxTotalWalkEntries for tests.
+	localPVTotalBudget int
 }
 
 func (c *Config) applyDefaults() {
@@ -545,7 +548,10 @@ func (c *Config) applyDefaults() {
 		c.aioMaxFile = defaultAIOMaxFile
 	}
 	if c.maxUserNSFile == "" {
-		c.maxUserNSFile = defaultMaxUserNSFile
+		c.maxUserNSFile = filepath.Join(c.ProcRoot, "sys", "user", "max_user_namespaces")
+	}
+	if c.epollMaxWatchesFile == "" {
+		c.epollMaxWatchesFile = filepath.Join(c.ProcRoot, "sys", "fs", "epoll", "max_user_watches")
 	}
 	if c.SysCPUDir == "" {
 		c.SysCPUDir = filepath.Join(c.HostRoot, "sys", "devices", "system", "cpu")

@@ -181,6 +181,7 @@ type Config struct {
 	// the old conf-wins-everything behavior.
 	envSet                guardEnvSet
 	fromEnv               bool
+	defaultSocketPath     string
 	staticsFromWatchdog   bool
 	watchdogStatics       []StaticBackend
 	watchdogTLSServerName string
@@ -352,7 +353,7 @@ func New(cfg Config, reg prometheus.Registerer) (*Prober, error) {
 			// or backends from guard.conf reverts cleanly instead of
 			// staying pinned to startup conf values.
 			if !cfg.envSet.socket {
-				cfg.SocketPath = defaultSocketPath
+				cfg.SocketPath = firstNonEmpty(cfg.defaultSocketPath, defaultSocketPath)
 			}
 			if !cfg.envSet.backend {
 				cfg.BackendName = defaultBackendName

@@ -273,6 +273,7 @@ func (c *gpuFleetStragglerGuardCheck) handleXid63Node(
 		Scope:    heal.ScopeAny,
 		NodeName: n.Name,
 		Obj:      n,
+		Action:   "gpu-xid63-cordon-reboot",
 		Heals:    &c.xidCordonCooldown,
 		Key:      cooldownKey,
 		Cooldown: gpuXidEvictCooldown,
@@ -286,7 +287,7 @@ func (c *gpuFleetStragglerGuardCheck) handleXid63Node(
 	}
 
 	if allowed, _ := d.TryAcquireTarget(ctx, CheckNameGPUFleetStragglerGuard, breakerKey, now); !allowed {
-		d.RefundGrant(ctx, now)
+		d.RefundGrantForAction(ctx, "gpu-xid63-cordon-reboot", now)
 		return c.handleXid63RMARecurrence(ctx, d, log, now, n, prevBootID, curBootID, em)
 	}
 
@@ -386,13 +387,14 @@ func (c *gpuFleetStragglerGuardCheck) handleXid63RMARecurrence(
 		} else {
 			ts := now.UTC().Format(time.RFC3339)
 			executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-				CS:           d.CS,
-				Obj:          n,
-				Action:       "gpu-xid63-rma-cordon",
-				Now:          now,
-				TargetModule: CheckNameGPUFleetStragglerGuard,
-				TargetKey:    "xid63-rma/" + n.Name,
-				Policy:       d.Policy,
+				CS:             d.CS,
+				Obj:            n,
+				Action:         "gpu-xid63-rma-cordon",
+				Now:            now,
+				DisruptionKind: heal.DisruptionKindNodeCordon,
+				TargetModule:   CheckNameGPUFleetStragglerGuard,
+				TargetKey:      "xid63-rma/" + n.Name,
+				Policy:         d.Policy,
 			}, func(pctx context.Context) error {
 				patch, mErr := json.Marshal(map[string]any{
 					"spec": map[string]any{"unschedulable": true},

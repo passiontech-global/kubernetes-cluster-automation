@@ -5,6 +5,7 @@
 package heal
 
 import (
+	"cmp"
 	"context"
 	"strings"
 	"time"
@@ -33,6 +34,16 @@ type MutationOpts struct {
 	// BudgetGranted marks whether the caller acquired a fleet Budget grant
 	// at Now to refund on suppression or non-executed API responses.
 	BudgetGranted bool
+	// SkipDisruptionRefund, when BudgetGranted is true, refunds only the
+	// fleet budget (skipping GlobalDisruptionBudget refund) — used by
+	// callers whose HealAllowedTracked returned disruptionRecorded=false
+	// so an unrecorded hit never pops a sibling's hit at the same Now.
+	SkipDisruptionRefund bool
+	// DisruptionKind, when non-empty and BudgetGranted is false, enforces
+	// CheckGlobalDisruptionBudget before executing the write (for direct
+	// cordon/PDB/eviction paths that bypass heal.Allowed's fleet budget) and
+	// refunds the hit on non-executed API responses.
+	DisruptionKind DisruptionKind
 	// FluxKind and FluxKey, when FluxKind != "", enforce FluxPatchGate
 	// before executing the write.
 	FluxKind string
@@ -79,31 +90,69 @@ func CreateObject(ctx context.Context, opts MutationOpts, createFn func(context.
 }
 
 func runMutation(ctx context.Context, opts MutationOpts, fn func(context.Context) error) (bool, error) {
+	executed, _, err := runMutationWithReason(ctx, opts, fn)
+	return executed, err
+}
+
+func runMutationWithReason(ctx context.Context, opts MutationOpts, fn func(context.Context) error) (bool, string, error) {
 	now := opts.Now
 	if now.IsZero() {
 		now = time.Now()
 	}
 	pol := ResolvePolicy(ctx, opts.Policy)
 	if pol.CheckDryRunAt(ctx, opts.CS, opts.Obj, opts.Action, now) {
-		refundMutationGrants(pol, opts, now)
-		return false, nil
+		refundMutationGrants(ctx, pol, opts, now)
+		return false, "dry_run", nil
 	}
 	if opts.FluxKind != "" && !pol.FluxPatchGate(opts.FluxKind, opts.Obj, opts.FluxKey, now) {
-		refundMutationGrants(pol, opts, now)
-		return false, nil
+		refundMutationGrants(ctx, pol, opts, now)
+		return false, "flux_gate", nil
+	}
+	if !isNilObject(opts.Obj) && !pol.CheckExternalRevertWar(ctx, opts.CS, opts.Obj, opts.FluxKey, now) {
+		refundMutationGrants(ctx, pol, opts, now)
+		return false, "revert_war", nil
+	}
+	disruptionKind := opts.DisruptionKind
+	if !opts.BudgetGranted && disruptionKind == "" && isNodeCordonOrTaintAction(opts.Action) {
+		disruptionKind = DisruptionKindNodeCordon
+	}
+	disruptionRecorded := false
+	if !opts.BudgetGranted && disruptionKind != "" {
+		target := objectOscillationKey(opts.Obj, opts.Action)
+		allow, recorded := pol.CheckGlobalDisruptionBudget(ctx, disruptionKind, ModuleFromContext(ctx), target, now)
+		if !allow {
+			refundMutationGrants(ctx, pol, opts, now)
+			return false, "disruption_budget", nil
+		}
+		disruptionRecorded = recorded
 	}
 	if err := fn(ctx); err != nil {
 		if isNonExecutedAPIError(err) {
-			refundMutationGrants(pol, opts, now)
+			refundMutationGrants(ctx, pol, opts, now)
+			if disruptionRecorded {
+				pol.RefundGlobalDisruptionBudget(disruptionKind, now)
+			}
 		}
-		return false, err
+		return false, "", err
 	}
-	return true, nil
+	if !isNilObject(opts.Obj) {
+		pol.RecordDisruptionObjectMutation(opts.Obj, opts.FluxKey, now)
+	}
+	return true, "", nil
 }
 
-func refundMutationGrants(pol *Policy, opts MutationOpts, now time.Time) {
-	if opts.BudgetGranted {
-		pol.RefundGrant(now)
+func refundMutationGrants(ctx context.Context, pol *Policy, opts MutationOpts, now time.Time) {
+	if opts.BudgetGranted && !pol.IsDryRunContext(ctx) {
+		if opts.SkipDisruptionRefund {
+			pol.refundFleetBudgetOnly(now)
+		} else if opts.DisruptionKind != "" {
+			pol.refundFleetBudgetOnly(now)
+			if !IsTier0Emergency(ctx) && !isNodeRecoveryAction(opts.Action) {
+				pol.RefundGlobalDisruptionBudget(opts.DisruptionKind, now)
+			}
+		} else {
+			pol.RefundGrantForAction(ctx, opts.Action, now)
+		}
 	}
 	if opts.TargetModule != "" && opts.TargetKey != "" {
 		pol.RefundTarget(opts.TargetModule, opts.TargetKey, now)
@@ -146,7 +195,7 @@ type WorkloadPatchOpts struct {
 type WorkloadPatchResult struct {
 	Patched    bool
 	Attempted  bool
-	SkipReason string // "workload_key", "flux_gate", or "dry_run" when cleanly skipped
+	SkipReason string // "workload_key", "flux_gate", "dry_run", or "revert_war" when cleanly skipped
 	StampErr   error  // non-nil when PatchFn succeeded but StampPersisted failed
 	Err        error
 }
@@ -164,7 +213,7 @@ func WorkloadPatchAndStamp(ctx context.Context, opts WorkloadPatchOpts) Workload
 		ctx = WithPolicy(ctx, opts.Policy)
 	}
 	if opts.WorkloadKey != "" && !kube.TryReserveWorkloadKey(ctx, opts.WorkloadKey) {
-		refundMutationGrants(pol, MutationOpts{
+		refundMutationGrants(ctx, pol, MutationOpts{
 			BudgetGranted: opts.BudgetGranted,
 			TargetModule:  opts.TargetModule,
 			TargetKey:     opts.TargetKey,
@@ -183,7 +232,7 @@ func WorkloadPatchAndStamp(ctx context.Context, opts WorkloadPatchOpts) Workload
 		if opts.WorkloadKey != "" {
 			kube.ReleaseWorkloadKey(ctx, opts.WorkloadKey)
 		}
-		refundMutationGrants(pol, MutationOpts{
+		refundMutationGrants(ctx, pol, MutationOpts{
 			BudgetGranted: opts.BudgetGranted,
 			TargetModule:  opts.TargetModule,
 			TargetKey:     opts.TargetKey,
@@ -195,7 +244,7 @@ func WorkloadPatchAndStamp(ctx context.Context, opts WorkloadPatchOpts) Workload
 		if opts.WorkloadKey != "" {
 			kube.ReleaseWorkloadKey(ctx, opts.WorkloadKey)
 		}
-		refundMutationGrants(pol, MutationOpts{
+		refundMutationGrants(ctx, pol, MutationOpts{
 			BudgetGranted: opts.BudgetGranted,
 			TargetModule:  opts.TargetModule,
 			TargetKey:     opts.TargetKey,
@@ -203,7 +252,7 @@ func WorkloadPatchAndStamp(ctx context.Context, opts WorkloadPatchOpts) Workload
 		}, now)
 		return WorkloadPatchResult{SkipReason: "flux_gate"}
 	}
-	executed, perr := PatchObject(ctx, MutationOpts{
+	executed, skipReason, perr := runMutationWithReason(ctx, MutationOpts{
 		CS:            opts.CS,
 		Obj:           opts.Obj,
 		Action:        action,
@@ -226,7 +275,7 @@ func WorkloadPatchAndStamp(ctx context.Context, opts WorkloadPatchOpts) Workload
 		if opts.WorkloadKey != "" {
 			kube.ReleaseWorkloadKey(ctx, opts.WorkloadKey)
 		}
-		return WorkloadPatchResult{SkipReason: "dry_run"}
+		return WorkloadPatchResult{SkipReason: cmp.Or(skipReason, "dry_run")}
 	}
 	if opts.RecordAnnoPatch && !isNilObject(opts.Obj) && len(opts.RecordPayload) > 0 {
 		kube.RecordAnnoPatch(ctx, opts.Obj, opts.RecordPayload)

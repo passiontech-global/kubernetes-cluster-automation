@@ -9,6 +9,7 @@ package rabbitmq
 
 import (
 	"context"
+	"math"
 
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
@@ -176,6 +177,9 @@ func rabbitAlarmFindings(log logr.Logger, c *rabbitCensus,
 			continue
 		}
 		for _, s := range res.Samples {
+			if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) {
+				continue
+			}
 			podName := s.Pod()
 			// Fail-closed: a series without a namespace label cannot
 			// be attributed — a bare pod name is ambiguous across
@@ -232,6 +236,9 @@ func rabbitLeaderlessFindings(log logr.Logger, c *rabbitCensus,
 	}
 	byQueue := map[string]*queueTally{}
 	for _, s := range res.Samples {
+		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) {
+			continue
+		}
 		podName := s.Pod()
 		// Fail-closed like the alarm loop: no namespace label →
 		// unattributable series, never resolved by bare pod name.
@@ -298,6 +305,9 @@ func rabbitSkewFindings(log logr.Logger, c *rabbitCensus,
 	// than being skipped silently.
 	maxTermByCluster := map[string]float64{}
 	for _, s := range res.Samples {
+		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) {
+			continue
+		}
 		podName := s.Pod()
 		ns := s.Namespace()
 		pod := c.resolvePod(ns, podName)
@@ -315,6 +325,9 @@ func rabbitSkewFindings(log logr.Logger, c *rabbitCensus,
 		}
 	}
 	for _, s := range res.Samples {
+		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) {
+			continue
+		}
 		podName := s.Pod()
 		ns := s.Namespace()
 		pod := c.resolvePod(ns, podName)

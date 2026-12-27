@@ -89,7 +89,13 @@ var descCgroupPids = prometheus.NewDesc(
 // unified-hierarchy only — k0s hosts are v2; on a v1 host the
 // files simply don't exist and no series emits.
 func (c *Collector) collectCgroupPids(ch chan<- prometheus.Metric) {
+	seen := make(map[string]bool, len(c.cfg.CgroupPidsSlices))
 	for _, slice := range c.cfg.CgroupPidsSlices {
+		lbl := sanitizeMetricLabel(slice)
+		if seen[lbl] {
+			continue
+		}
+		seen[lbl] = true
 		cur, ok := fsx.ReadUintFile(filepath.Join(
 			c.cfg.CgroupRoot, slice, "pids.current"))
 		if !ok {
@@ -102,7 +108,7 @@ func (c *Collector) collectCgroupPids(ch chan<- prometheus.Metric) {
 		}
 		emitConstMetric(ch, descCgroupPids,
 			prometheus.GaugeValue, float64(cur)/float64(mx),
-			c.cfg.NodeName, slice)
+			c.cfg.NodeName, lbl)
 	}
 }
 
@@ -301,8 +307,14 @@ func (c *Collector) collectCgroupMemEvents(ch chan<- prometheus.Metric) {
 				prometheus.CounterValue, float64(v), c.cfg.NodeName, unit)
 		}
 	}
+	seen := make(map[string]bool, len(c.cfg.CgroupMemUnits)+1)
 	for _, unit := range c.cfg.CgroupMemUnits {
-		emit(unit, filepath.Join("system.slice", unit))
+		lbl := sanitizeMetricLabel(unit)
+		if lbl == "kubepods.slice" || seen[lbl] {
+			continue
+		}
+		seen[lbl] = true
+		emit(lbl, filepath.Join("system.slice", unit))
 	}
 	emit("kubepods.slice", "kubepods.slice")
 }

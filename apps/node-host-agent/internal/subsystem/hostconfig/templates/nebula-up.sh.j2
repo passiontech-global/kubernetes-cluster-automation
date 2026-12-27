@@ -122,12 +122,15 @@ for s in {{ interdc_marker_base }}.0; do
   nft -a list chain ip nebnat post 2>/dev/null \
     | sed -n "s/.*ip daddr $s\/24 return.*# handle \([0-9]*\).*/\1/p" \
     | while read -r h; do nft delete rule ip nebnat post handle $h; done
-  nft list chain ip nebnat post 2>/dev/null | grep -q "saddr $s/24 return" \
-    || nft insert rule ip nebnat post oifname $DEV ip saddr $s/24 return
+  # `nft insert` prepends at index 0, so insert return rules in reverse
+  # canonical order (pod_cidr -> marker saddr -> relays reversed) to match
+  # desiredNebnatRules() and prevent a redundant first-cycle nebnat reload.
 {% if interdc_pod_cidr | default("") != "" %}
   nft list chain ip nebnat post 2>/dev/null | grep -q "saddr {{ interdc_pod_cidr }} return" \
     || nft insert rule ip nebnat post oifname $DEV ip saddr {{ interdc_pod_cidr }} return
 {% endif %}
+  nft list chain ip nebnat post 2>/dev/null | grep -q "saddr $s/24 return" \
+    || nft insert rule ip nebnat post oifname $DEV ip saddr $s/24 return
   if ! nft list chain ip nebnat post 2>/dev/null | grep -q "daddr $s/24 snat"; then
     h=$(nft -a list chain ip nebnat post 2>/dev/null \
       | sed -n "s/.*oifname \"$DEV\" snat to {{ interdc_nebula_node.ip }}.*# handle \([0-9]*\).*/\1/p" | head -1)
@@ -137,9 +140,14 @@ for s in {{ interdc_marker_base }}.0; do
 done
 nft list chain ip nebnat post 2>/dev/null | grep -q "oifname \"$DEV\" snat to" \
   || nft add rule ip nebnat post oifname $DEV snat to {{ interdc_nebula_node.ip }}
-{% for r in interdc_relay_map[interdc_nebula_node.name] | default([]) %}
+{% set _relays = interdc_relay_map[interdc_nebula_node.name] | default([]) %}
+{% set _n = _relays | length %}
+{% for _i in range(_n) %}
+{% set r = _relays[_n - 1 - _i] %}
 nft list chain ip nebnat post | grep -q "saddr {{ r.ip }} return" \
   || nft insert rule ip nebnat post oifname $DEV ip saddr {{ r.ip }} return
+{% endfor %}
+{% for r in _relays %}
 nft list chain ip nebnat post | grep -q "daddr {{ r.ip }} snat" \
   || nft add rule ip nebnat post oifname != $DEV ip daddr {{ r.ip }} snat to {{ interdc_nebula_node.ip }}
 {% endfor %}

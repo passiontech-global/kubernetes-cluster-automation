@@ -8,6 +8,7 @@ package externalsecretnudge
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -150,23 +151,59 @@ func (n *externalSecretNudge) maybeHealConnect(ctx context.Context,
 		return
 	}
 
-	// Same fail-closed gate as every pod kill in this module, via
-	// the shared persisted-cooldown preamble: nil obj + empty
-	// annoKey (this heal stamps no annotation on any object — the
-	// ledger check above is the whole cooldown) collapses
-	// AllowedVPersisted to the maintenance-mutex + heal-budget gate.
+	// Same fail-closed gate as every pod kill in this module: pass
+	// Obj: pod (with empty AnnoKey since the ledger check above is the
+	// whole cooldown) so per-object self-heal/dry-run annotations and
+	// the registry auth freeze guard evaluate before spending a grant.
 	// Cordon/drain/kured or an in-flight upgrade defers the bounce,
 	// and "cannot verify" (unverifiable) skips it AND IncErrors the
 	// queue.
-	proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{Obj: nil, AnnoKey: "", Verdict: n.verdict, CS: n.cs, Dyn: n.dyn, Heals: &n.connectHeals, Key: esConnectPodPrefix, Cooldown: esConnectHealCooldown, Now: now})
+	proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{
+		Obj:      pod,
+		Action:   "delete-connect-pod",
+		AnnoKey:  "",
+		Verdict:  n.verdict,
+		CS:       n.cs,
+		Dyn:      n.dyn,
+		Heals:    &n.connectHeals,
+		Key:      esConnectPodPrefix,
+		Cooldown: esConnectHealCooldown,
+		Now:      now,
+	})
 	switch {
 	case unverifiable:
-		metrics.IncError(n.queue)
+		if ctx.Err() == nil {
+			metrics.IncError(n.queue)
+		}
 		return
 	case !proceed:
 		return
 	}
 
+	// DeletePod UID-preconditions the delete and stamps the cooldown
+	// on a DELIVERED delete only — a failed delete leaves the pod
+	// stuck and the next sweep retries. The Allowed gate above already
+	// spent one fleet grant: a (false, nil) return — local-remediation
+	// hold, dry-run suppression, or the sweep's one-disruption
+	// reservation — delivered no heal, so the grant goes back
+	// (refund-on-skip contract; an API error is an attempted
+	// actuation and keeps it).
+	deleted, err := heal.DeletePod(ctx, n.cs, &n.connectHeals,
+		esConnectPodPrefix, pod, now)
+	if err != nil {
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			metrics.IncError(n.queue)
+		}
+		log.Error(err, "connect pod delete failed",
+			"pod", pod.Namespace+"/"+pod.Name)
+		return
+	}
+	if !deleted {
+		heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "delete-connect-pod", now)
+		log.Info("DEFER: connect pod delete refused (hold/disruption reservation)",
+			"pod", pod.Namespace+"/"+pod.Name)
+		return
+	}
 	if degradedPod != nil {
 		log.Info("ACTION: deleting degraded onepassword-connect pod — "+
 			"connect-sync sustained degraded", "pod",
@@ -177,28 +214,6 @@ func (n *externalSecretNudge) maybeHealConnect(ctx context.Context,
 			"sustained store outage/storm", "pod",
 			pod.Namespace+"/"+pod.Name,
 			"storeDown", storeDown, "stormLong", stormLong)
-	}
-	// DeletePod UID-preconditions the delete and stamps the cooldown
-	// on a DELIVERED delete only — a failed delete leaves the pod
-	// stuck and the next sweep retries. The AllowedVPersisted gate
-	// above already spent one fleet grant: a (false, nil) return —
-	// local-remediation hold or the sweep's one-disruption
-	// reservation — delivered no heal, so the grant goes back
-	// (refund-on-skip contract; an API error is an attempted
-	// actuation and keeps it).
-	deleted, err := heal.DeletePod(ctx, n.cs, &n.connectHeals,
-		esConnectPodPrefix, pod, now)
-	if err != nil {
-		metrics.IncError(n.queue)
-		log.Error(err, "connect pod delete failed",
-			"pod", pod.Namespace+"/"+pod.Name)
-		return
-	}
-	if !deleted {
-		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
-		log.Info("DEFER: connect pod delete refused (hold/disruption reservation)",
-			"pod", pod.Namespace+"/"+pod.Name)
-		return
 	}
 }
 
@@ -287,7 +302,9 @@ func (n *externalSecretNudge) scanConnectSyncPods(ctx context.Context,
 					// keeping them as "unverifiable" forever.
 					listedOK[ns] = true
 				} else {
-					metrics.IncError(n.queue)
+					if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+						metrics.IncError(n.queue)
+					}
 					log.Error(err, "connect pod list failed", "namespace", ns)
 				}
 				continue

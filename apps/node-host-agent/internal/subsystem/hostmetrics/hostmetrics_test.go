@@ -250,8 +250,11 @@ func TestDescribe(t *testing.T) {
 	// + 4 Wave 19 (#6) daemon oom_score_adj + Dirty/Writeback/posture drift descs.
 	// + 1 Wave 20 (W20-13) Localhost seccomp/AppArmor profile drift desc.
 	// + 1 kernel reboot pending desc (node_host_agent_kernel_reboot_pending).
-	if got := len(ch); got != 106 {
-		t.Fatalf("Describe emitted %d descs want 106", got)
+	// + 5 Wave-3 P2 #5 NIC IRQ/softnet/softirq/RSS/ksoftirqd skew descs.
+	// + 3 Wave-3 P2 #6 cgroup v2 kubepods.slice memory.min overcommit descs.
+	// + 5 Wave-3 P3 #7 epoll max_user_watches & user.max_user_namespaces descs.
+	if got := len(ch); got != 119 {
+		t.Fatalf("Describe emitted %d descs want 119", got)
 	}
 }
 

@@ -439,16 +439,20 @@ func (c *cloudWorkloadIdentityGuardCheck) maybeBounceProxyPod(
 		if d.Heals.CooledDown(selfHealKey, cloudWIHealCooldown, now) {
 			continue
 		}
-		if allowed, reason := d.TryAcquireTarget(ctx, CheckNameCloudWorkloadIdentityGuard, targetKey, now); !allowed {
-			log.Info("DEFER: workload identity proxy bounce target circuit open",
-				"pod", podKey, "node", cand.node, "reason", reason)
-			continue
-		}
-		if d.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameCloudWorkloadIdentityGuard, TargetKey: targetKey, Pod: pod, Cooldown: cloudWIHealCooldown, Now: now, Scope: heal.ScopeNode}) {
-			return
-		}
-		d.RefundTarget(ctx, CheckNameCloudWorkloadIdentityGuard, targetKey, now)
-		if heal.ResolvePolicy(ctx, d.Policy).IsDryRunContext(heal.WithModuleIfUnset(ctx, CheckNameCloudWorkloadIdentityGuard)) {
+		// Delegate TargetBreaker acquisition/refund to DeletePodHealOutcome so
+		// DeleteError keeps the breaker hit instead of refunding it, while clean
+		// deferrals (dry-run, L1 hold, 403/404/409) refund cleanly.
+		switch d.DeletePodHealOutcome(ctx, log, probefw.PodHealOpts{
+			Check:             CheckNameCloudWorkloadIdentityGuard,
+			TargetKey:         targetKey,
+			Pod:               pod,
+			Cooldown:          cloudWIHealCooldown,
+			Now:               now,
+			Scope:             heal.ScopeNode,
+			UseTargetBreaker:  true,
+			RefundOnForbidden: true,
+		}) {
+		case probefw.DeleteApplied, probefw.DeleteDryRun, probefw.DeleteUnverifiable:
 			return
 		}
 	}

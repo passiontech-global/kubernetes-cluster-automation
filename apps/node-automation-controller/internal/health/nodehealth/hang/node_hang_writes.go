@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -41,18 +42,23 @@ func (p *nodeHangCheck) pacer() *heal.RecoveryPacer {
 // BEFORE the cordon pass so freed capacity counts toward the 35%
 // ratio. Returns the updated cordoned-worker count.
 func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
-	uncordon []string, cordoned int, nodes []corev1.Node) int {
+	uncordon []string, cordoned int, nodes []corev1.Node) (int, bool) {
 	if len(uncordon) == 0 {
-		return cordoned
+		return cordoned, false
 	}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameNodeHang)
 	now := p.deps.Now()
 	ds, dsErr := p.deps.DaemonSet(ctx, kuredDaemonSetNS, kuredDaemonSetName)
 	if dsErr != nil {
+		if apierrors.IsForbidden(dsErr) {
+			log.Info("SKIP: kured DaemonSet lookup forbidden (403) — deferring hang precordon uncordon",
+				"error", dsErr)
+			return cordoned, false
+		}
 		log.Info("WARN: kured DaemonSet lookup failed — deferring hang precordon uncordon",
 			"error", dsErr)
 		p.deps.IncError(ctx)
-		return cordoned
+		return cordoned, false
 	}
 	var dsLockRaw string
 	if ds != nil {
@@ -76,7 +82,7 @@ func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
 		eligible = append(eligible, name)
 	}
 	if len(eligible) == 0 {
-		return cordoned
+		return cordoned, false
 	}
 
 	workerFleet, readySchedulable := heal.FleetCapacityFromNodes(nodes)
@@ -104,10 +110,7 @@ func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
 		})
 		if unverifiable {
 			p.deps.IncError(ctx)
-			if nodesDirty {
-				p.deps.InvalidateNodes(ctx)
-			}
-			return cordoned
+			return cordoned, nodesDirty
 		}
 		if !proceed {
 			continue
@@ -140,6 +143,10 @@ func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
 			return err
 		})
 		if perr != nil {
+			if apierrors.IsForbidden(perr) {
+				log.Info("SKIP: hang precordon uncordon patch forbidden (403)", "node", name, "error", perr)
+				continue
+			}
 			p.deps.IncError(ctx)
 			log.Error(perr, "hang precordon uncordon patch failed", "node", name)
 			continue
@@ -160,10 +167,7 @@ func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
 		log.Info("UNCORDON: node hang condition cleared",
 			"node", name)
 	}
-	if nodesDirty {
-		p.deps.InvalidateNodes(ctx) // node spec changed — drop the node census, arm a CS re-read
-	}
-	return cordoned
+	return cordoned, nodesDirty
 }
 
 // clearStaleStamps drops the precordon stamp from schedulable
@@ -171,7 +175,7 @@ func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
 // ours to clean, otherwise a later deliberate cordon would inherit
 // the auto-uncordon.
 func (p *nodeHangCheck) clearStaleStamps(ctx context.Context, log logr.Logger,
-	staleStamp []string, nodes []corev1.Node) {
+	staleStamp []string, nodes []corev1.Node) bool {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameNodeHang)
 	now := p.deps.Now()
 	slices.Sort(staleStamp)
@@ -202,6 +206,10 @@ func (p *nodeHangCheck) clearStaleStamps(ctx context.Context, log logr.Logger,
 			return err
 		})
 		if perr != nil {
+			if apierrors.IsForbidden(perr) {
+				log.Info("SKIP: hang precordon stale-stamp patch forbidden (403)", "node", name, "error", perr)
+				continue
+			}
 			p.deps.IncError(ctx)
 			log.Error(perr, "hang precordon stale-stamp patch failed", "node", name)
 			continue
@@ -216,9 +224,7 @@ func (p *nodeHangCheck) clearStaleStamps(ctx context.Context, log logr.Logger,
 		log.Info("CORDON STAMP CLEARED: schedulable node carried a stale pre-cordon annotation",
 			"node", name)
 	}
-	if nodesDirty {
-		p.deps.InvalidateNodes(ctx) // node annotations changed — drop the node census, arm a CS re-read
-	}
+	return nodesDirty
 }
 
 // nodeHangLocalRemediationLease matches node-host-agent's
@@ -246,7 +252,7 @@ func nodeLocalRemediationActive(ctx context.Context, n *corev1.Node, now time.Ti
 // storage backend outage). Returns the updated cordoned count.
 func (p *nodeHangCheck) cordonLatched(ctx context.Context, log logr.Logger,
 	rep *probefw.SweepReport, nodes []corev1.Node, workers, cordoned int,
-	now time.Time) int {
+	now time.Time) (int, bool) {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameNodeHang)
 	nodesDirty := false
 	for _, entry := range rep.Sorted() {
@@ -258,6 +264,24 @@ func (p *nodeHangCheck) cordonLatched(ctx context.Context, log logr.Logger,
 		if nodeLocalRemediationActive(ctx, target, now) {
 			log.Info("YIELD: node-host-agent local remediation in flight — precordon deferred",
 				"node", name, "condition", entry)
+			continue
+		}
+		ck := probefw.SelfHealKey(CheckNameNodeHang, "cordon/"+name)
+		proceed, unverifiable := p.deps.HealAllowed(ctx, log, heal.GateOpts{
+			Key:                ck,
+			Now:                now,
+			Scope:              heal.ScopeClusterWideOnly,
+			NodeName:           name,
+			Obj:                target,
+			Action:             "node-hang-precordon",
+			SkipBudget:         true,
+			SkipPartitionGuard: true,
+		})
+		if unverifiable {
+			p.deps.IncError(ctx)
+			return cordoned, nodesDirty
+		}
+		if !proceed {
 			continue
 		}
 		// Cap invariant: after this cordon at most
@@ -300,17 +324,22 @@ func (p *nodeHangCheck) cordonLatched(ctx context.Context, log logr.Logger,
 			continue
 		}
 		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:     p.deps.CS,
-			Obj:    target,
-			Action: "node-hang-precordon",
-			Now:    now,
-			Policy: p.deps.Policy,
+			CS:             p.deps.CS,
+			Obj:            target,
+			Action:         "node-hang-precordon",
+			Now:            now,
+			DisruptionKind: heal.DisruptionKindNodeCordon,
+			Policy:         p.deps.Policy,
 		}, func(pctx context.Context) error {
 			_, err := p.deps.CS.CoreV1().Nodes().Patch(pctx, name,
 				types.MergePatchType, payload, metav1.PatchOptions{})
 			return err
 		})
 		if perr != nil {
+			if apierrors.IsForbidden(perr) {
+				log.Info("SKIP: hang precordon patch forbidden (403)", "node", name, "error", perr)
+				continue
+			}
 			p.deps.IncError(ctx)
 			log.Error(perr, "hang precordon patch failed", "node", name)
 			continue
@@ -328,8 +357,5 @@ func (p *nodeHangCheck) cordonLatched(ctx context.Context, log logr.Logger,
 		log.Info("CORDON: node carrying a sustained hang latch — unschedulable before NHC/SNR reboots it",
 			"node", name, "condition", entry)
 	}
-	if nodesDirty {
-		p.deps.InvalidateNodes(ctx) // node spec changed — drop the node census, arm a CS re-read
-	}
-	return cordoned
+	return cordoned, nodesDirty
 }

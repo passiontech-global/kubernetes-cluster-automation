@@ -3,8 +3,12 @@
 package coredns
 
 import (
+	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +23,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -88,7 +93,7 @@ func TestCoreDNSCorefileAuditFlagsAndRecovery(t *testing.T) {
 		t.Fatalf("expected %d CoreDNSCorefileRisk Warning events, got %d", len(wantReasons), len(events.Items))
 	}
 	for _, ev := range events.Items {
-		if ev.Reason != coreDNSCorefileEventReason {
+		if ev.Reason != coreDNSCorefileEventReason && ev.Reason != coreDNSNegativeCacheEventReason {
 			t.Fatalf("unexpected event reason %q", ev.Reason)
 		}
 	}
@@ -478,4 +483,137 @@ func TestCoreDNSPodMemoryHighOOMKilledAndCiliumDropCorrelation(t *testing.T) {
 		t.Fatalf("expected PASS after memory drops below 80%%, OOM ages past 30m, and CoreDNS error signal clears: %+v", res2)
 	}
 	_ = probefw.Result{}
+}
+
+func TestCoreDNSMemoryHighCarriedWhenPodListFails(t *testing.T) {
+	t.Cleanup(coreDNSConfigRiskGauge.Reset)
+	base := time.Date(2026, 12, 5, 14, 0, 0, 0, time.UTC)
+
+	safeCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "coredns", UID: "cm-carry"},
+		Data: map[string]string{
+			"Corefile": `.:53 {
+    errors
+    loop
+    cache 30 {
+        denial 9984 30
+        serve_stale 60s immediate
+    }
+    forward . /etc/resolv.conf
+}`,
+		},
+	}
+	podMemHigh := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "kube-system",
+			Name:      "coredns-mem-carry",
+			UID:       "pod-mem-carry",
+			Labels:    map[string]string{"k8s-app": "kube-dns"},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name: "coredns",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("100Mi")},
+				},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if strings.Contains(query, "container_memory_working_set_bytes") {
+			return []probetest.PromTestSample{{
+				Labels: map[string]string{"namespace": "kube-system", "pod": "coredns-mem-carry"},
+				Value:  float64(90 * 1024 * 1024),
+			}}
+		}
+		return nil
+	})
+
+	forbidPods := false
+	cs := fake.NewSimpleClientset(safeCM, podMemHigh)
+	cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		if forbidPods {
+			return true, nil, apierrors.NewForbidden(corev1.Resource("pods"), "", errors.New("rbac"))
+		}
+		return false, nil, nil
+	})
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	d.Cfg.HTTPContent.URL = srv.URL
+	d.HTTPClient = srv.Client()
+	probetest.FreezeNow(d, base)
+
+	chk := NewCoreDNSForwardSaturationCheck(d)
+	res1 := probetest.Drive(t, t.Context(), d, chk)
+	if res1.Pass {
+		t.Fatalf("sweep 1 expected FAIL on memory_high, got %+v", res1)
+	}
+
+	// Sweep 2: pod list returns 403 while PromQL succeeds -> memory_high must be carried!
+	forbidPods = true
+	probetest.FreezeNow(d, base.Add(2*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), d, chk)
+	if res2.Pass {
+		t.Fatalf("sweep 2 expected FAIL with carried memory_high on pod list 403, got %+v", res2)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_coredns_config_risk", map[string]string{
+		"namespace": "kube-system", "name": "coredns-mem-carry", "reason": corefileReasonMemoryHigh,
+	}); !ok || v != 1 {
+		t.Fatalf("expected carried memory_high gauge=1 on pod list 403, got (%v, %v)", v, ok)
+	}
+}
+
+func TestCoreDNSLoopDetectedEscalates(t *testing.T) {
+	coreDNSConfigRiskGauge.Reset()
+	t.Cleanup(coreDNSConfigRiskGauge.Reset)
+
+	base := time.Date(2026, 12, 27, 14, 0, 0, 0, time.UTC)
+	loopPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "kube-system",
+			Name:      "coredns-loop-1",
+			UID:       "uid-loop-1",
+			Labels:    map[string]string{"k8s-app": "kube-dns"},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: "coredns",
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						ExitCode:   1,
+						Message:    "plugin/loop: Loop (127.0.0.1:53 -> :53) detected for zone \".\"",
+						FinishedAt: metav1.NewTime(base.Add(-2 * time.Minute)),
+					},
+				},
+			}},
+		},
+	}
+
+	var escalated atomic.Int32
+	escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		escalated.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(escSrv.Close)
+
+	cs := fake.NewSimpleClientset(loopPod)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	pol := heal.NewPolicy()
+	if err := pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: escSrv.URL, HTTPClient: escSrv.Client()}); err != nil {
+		t.Fatalf("configure escalation: %v", err)
+	}
+	t.Cleanup(func() { pol.ShutdownEscalation(context.Background()) })
+	d.Policy = pol
+	probetest.FreezeNow(d, base)
+
+	chk := NewCoreDNSForwardSaturationCheck(d)
+	res := probetest.Drive(t, t.Context(), d, chk)
+	if res.Pass {
+		t.Fatalf("expected FAIL on CoreDNSLoopDetected, got %+v", res)
+	}
+	pol.ShutdownEscalation(context.Background())
+	if got := escalated.Load(); got != 1 {
+		t.Fatalf("expected 1 heal.Escalate delivery for %s, got %d", corefileReasonLoopDetected, got)
+	}
 }

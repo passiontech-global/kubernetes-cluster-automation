@@ -837,6 +837,7 @@ func runTier2Tests(t *testing.T, bin string) {
 		t.Run("KinedbRetentionPrunesOlderThan4Dumps", func(t *testing.T) {
 			t.Parallel()
 			sb := newReqSandbox(t, map[string]string{
+				"NODE_HOST_AGENT_STANDALONE":             "true",
 				"NODE_HOST_AGENT_ENABLE_KINEDB":          "true",
 				"NODE_HOST_AGENT_KINEDB_BACKUP_INTERVAL": "6h",
 			})
@@ -869,6 +870,7 @@ func runTier2Tests(t *testing.T, bin string) {
 		t.Run("KinedbInvalidMagicTriggersRegen", func(t *testing.T) {
 			t.Parallel()
 			sb := newReqSandbox(t, map[string]string{
+				"NODE_HOST_AGENT_STANDALONE":             "true",
 				"NODE_HOST_AGENT_ENABLE_KINEDB":          "true",
 				"NODE_HOST_AGENT_KINEDB_BACKUP_INTERVAL": "6h",
 			})
@@ -998,6 +1000,7 @@ exit 0
 		t.Run("KinedbLowFreeRatioSkipsBackup", func(t *testing.T) {
 			t.Parallel()
 			sb := newReqSandbox(t, map[string]string{
+				"NODE_HOST_AGENT_STANDALONE":             "true",
 				"NODE_HOST_AGENT_ENABLE_KINEDB":          "true",
 				"NODE_HOST_AGENT_KINEDB_BACKUP_INTERVAL": "6h",
 				"NHA_E2E_STATFS_FREE_RATIO":              "0.10",
@@ -1984,6 +1987,8 @@ exit 0
 
 			deadMount := filepath.Join(sb.kubeletPods, "dead-dstate", "volumes", "kubernetes.io~empty-dir", "c")
 			_ = os.MkdirAll(deadMount, 0o755)
+			oldMT := time.Now().Add(-45 * time.Minute)
+			_ = os.Chtimes(filepath.Join(sb.kubeletPods, "dead-dstate"), oldMT, oldMT)
 			_ = os.WriteFile(sb.envMap["NODE_HOST_AGENT_MOUNTINFO_FILE"],
 				[]byte(fmt.Sprintf("214 1 8:1 / %s rw - tmpfs tmpfs rw\n", deadMount)), 0o644)
 
