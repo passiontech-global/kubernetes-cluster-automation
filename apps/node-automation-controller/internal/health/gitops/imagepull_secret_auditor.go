@@ -222,6 +222,10 @@ func (p *imagePullSecretAuditorCheck) run(ctx context.Context, sc *probefw.Sweep
 		// via GetSecret and cached by (UID, ResourceVersion) across scans.
 		metaList, err := p.AllSecretMeta(ctx)
 		if err != nil {
+			if apierrors.IsForbidden(err) {
+				log.V(1).Info("skip: pull secret list forbidden (403) — least-privilege RBAC")
+				return probefw.Result{}
+			}
 			return probefw.Result{Infra: fmt.Errorf("list pull secrets: %w", err)}
 		}
 		metaByRef := make(map[pullSecretRef]metav1.PartialObjectMetadata, len(metaList))

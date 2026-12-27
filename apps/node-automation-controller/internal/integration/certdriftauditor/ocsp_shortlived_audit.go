@@ -170,7 +170,11 @@ func (a *certDriftAuditor) auditOCSPAndShortLivedCerts(ctx context.Context) erro
 			nil,
 		); err != nil {
 			secretScanFailed = true
-			log.Error(err, "TLS Secret scan failed in OCSP/short-lived cert audit — preserving active gauges")
+			if apierrors.IsForbidden(err) {
+				log.V(1).Info("skip: TLS Secret scan forbidden (403) in OCSP/short-lived cert audit — least-privilege RBAC")
+			} else {
+				log.Error(err, "TLS Secret scan failed in OCSP/short-lived cert audit — preserving active gauges")
+			}
 		}
 	}
 

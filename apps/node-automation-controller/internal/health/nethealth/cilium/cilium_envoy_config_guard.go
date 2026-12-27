@@ -18,6 +18,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -438,8 +439,13 @@ func (g *ciliumEnvoyConfigGuard) recordIssue(
 			ReportingInstance: sc.Check.SpecName(),
 			Now:               sc.Now,
 		}); err != nil {
-			sc.Log.Info("WARN: CiliumEnvoyConfigIssue warning event create failed (RBAC?)",
-				"target", target, "reason", reason, "error", err)
+			if apierrors.IsForbidden(err) {
+				sc.Log.V(1).Info("skip: CiliumEnvoyConfigIssue warning event create forbidden (403) — read-only RBAC",
+					"target", target, "reason", reason)
+			} else {
+				sc.Log.Info("WARN: CiliumEnvoyConfigIssue warning event create failed (RBAC?)",
+					"target", target, "reason", reason, "error", err)
+			}
 		} else {
 			g.evented.Add(key)
 		}

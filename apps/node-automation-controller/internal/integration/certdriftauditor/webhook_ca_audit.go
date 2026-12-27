@@ -422,11 +422,14 @@ func (a *certDriftAuditor) secretCAUncached(ctx context.Context,
 	log := logf.FromContext(ctx)
 	s, err := a.cs.CoreV1().Secrets(ns).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		if !apierrors.IsNotFound(err) {
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("skip: inject-source secret get forbidden (403) — least-privilege RBAC",
+				"kind", kind, "config", cfgName, "secret", ns+"/"+name)
+		} else if !apierrors.IsNotFound(err) {
 			log.Error(err, "inject-source secret get failed",
 				"kind", kind, "config", cfgName, "secret", ns+"/"+name)
 		}
-		return nil, false // NotFound is routine (cert not issued yet)
+		return nil, false // NotFound is routine (cert not issued yet); Forbidden is least-privilege
 	}
 	if ca := s.Data["ca.crt"]; len(ca) > 0 {
 		return ca, true
