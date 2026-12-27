@@ -199,6 +199,7 @@ func FilterAlertmanagerPayload(payload map[string]any, ignored map[string]bool, 
 		return nil
 	}
 	topStatus, _ := payload["status"].(string)
+	topStatus = strings.TrimSpace(topStatus)
 	if topStatus == "" {
 		topStatus = "firing"
 	}
@@ -209,10 +210,11 @@ func FilterAlertmanagerPayload(payload map[string]any, ignored map[string]bool, 
 			continue
 		}
 		status, _ := alert["status"].(string)
+		status = strings.TrimSpace(status)
 		if status == "" {
 			status = topStatus
 		}
-		if strings.EqualFold(status, "resolved") {
+		if !strings.EqualFold(status, "firing") {
 			continue
 		}
 		labels, _ := alert["labels"].(map[string]any)
@@ -257,9 +259,11 @@ var (
 	ghTokenRE      = regexp.MustCompile(`\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b`)
 	slackTokenRE   = regexp.MustCompile(`\bxox[bp]-[A-Za-z0-9-]{10,}\b`)
 	llmKeyRE       = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}\b`)
-	kvDoubleRE     = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|x[_-]?api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token|token)\b(["']?\s*[:=]\s*)"(?:\\.|[^"\\\r\n]){4,}"`)
-	kvSingleRE     = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|x[_-]?api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token|token)\b(["']?\s*[:=]\s*)'(?:\\.|[^'\\\r\n]){4,}'`)
-	kvBareRE       = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|x[_-]?api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token|token)\b(\s*[:=]\s*)[^\s'",;}{]{4,}`)
+	kvKeyCore      = `(?:password|passwd|api[_-]?pass|secret|api[_-]?key|x[_-]?api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token|token)`
+	kvPrefix       = `(^|[^A-Za-z0-9_-])([A-Za-z0-9_-]*` + kvKeyCore + `)`
+	kvDoubleRE     = regexp.MustCompile(`(?i)` + kvPrefix + `(["']?\s*[:=]\s*)"(?:\\.|[^"\\\r\n]){4,}"`)
+	kvSingleRE     = regexp.MustCompile(`(?i)` + kvPrefix + `(["']?\s*[:=]\s*)'(?:\\.|[^'\\\r\n]){4,}'`)
+	kvBareRE       = regexp.MustCompile(`(?i)` + kvPrefix + `(\s*[:=]\s*)[^\s'",;}{]{4,}`)
 )
 
 func isAlreadyRedactedValue(val string) bool {
@@ -299,9 +303,9 @@ func RedactSensitiveText(text string) string {
 	s = ghTokenRE.ReplaceAllString(s, "[REDACTED_GITHUB_TOKEN]")
 	s = slackTokenRE.ReplaceAllString(s, "[REDACTED_SLACK_TOKEN]")
 	s = llmKeyRE.ReplaceAllString(s, "[REDACTED_API_KEY]")
-	s = kvDoubleRE.ReplaceAllString(s, `$1$2"[REDACTED]"`)
-	s = kvSingleRE.ReplaceAllString(s, `$1$2'[REDACTED]'`)
-	s = kvBareRE.ReplaceAllString(s, `$1$2[REDACTED]`)
+	s = kvDoubleRE.ReplaceAllString(s, `$1$2$3"[REDACTED]"`)
+	s = kvSingleRE.ReplaceAllString(s, `$1$2$3'[REDACTED]'`)
+	s = kvBareRE.ReplaceAllString(s, `$1$2$3[REDACTED]`)
 	s = tgBotTokenRE.ReplaceAllString(s, "[REDACTED_TELEGRAM_TOKEN]")
 	return s
 }
@@ -626,12 +630,16 @@ func codeFenceFor(s string) string {
 	return strings.Repeat("`", max(3, maxRun+1))
 }
 
+func sanitizeInlineCodeField(s string) string {
+	return strings.ReplaceAll(s, "`", "'")
+}
+
 // BuildSelfHealFastPathBody formats an immediate redacted Telegram alert for critical self-heal escalations.
 func BuildSelfHealFastPathBody(p SelfHealPayload) string {
-	sev := RedactSensitiveText(normalizedSelfHealSeverity(p.Severity))
-	sourceMod := RedactSensitiveText(strings.TrimSpace(p.SourceModule))
-	reason := RedactSensitiveText(strings.TrimSpace(p.GuardrailReason))
-	target := RedactSensitiveText(formatSelfHealTarget(p))
+	sev := sanitizeInlineCodeField(RedactSensitiveText(normalizedSelfHealSeverity(p.Severity)))
+	sourceMod := sanitizeInlineCodeField(RedactSensitiveText(strings.TrimSpace(p.SourceModule)))
+	reason := sanitizeInlineCodeField(RedactSensitiveText(strings.TrimSpace(p.GuardrailReason)))
+	target := sanitizeInlineCodeField(RedactSensitiveText(formatSelfHealTarget(p)))
 	evidence := RedactSensitiveText(strings.TrimSpace(p.EvidenceSummary))
 	hint := RedactSensitiveText(strings.TrimSpace(p.ManualRunbookHint))
 

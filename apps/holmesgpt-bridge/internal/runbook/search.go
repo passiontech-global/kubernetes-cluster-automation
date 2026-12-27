@@ -10,7 +10,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 	"unicode"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
@@ -23,7 +25,28 @@ const (
 	SearchOutputMaxChars = 8000
 	// MaxRunbookBytes caps runbook file reads to 4 MiB.
 	MaxRunbookBytes = 4 << 20
+	// maxCachedRunbooks bounds the in-memory parsed runbook cache.
+	maxCachedRunbooks = 8
 )
+
+type cachedRunbook struct {
+	modTime  time.Time
+	size     int64
+	rows     []TableRow
+	sections []Section
+}
+
+var (
+	runbookCacheMu sync.RWMutex
+	runbookCache   = map[string]*cachedRunbook{}
+)
+
+// ClearCache clears the parsed runbook cache (useful for deterministic tests).
+func ClearCache() {
+	runbookCacheMu.Lock()
+	clear(runbookCache)
+	runbookCacheMu.Unlock()
+}
 
 var (
 	headingRE  = regexp.MustCompile(`^(#{2,4})\s+(.+?)\s*$`)
@@ -205,11 +228,26 @@ func isSeparatorCell(s string) bool {
 	return true
 }
 
-// ParseAlertTables extracts Markdown table rows from Section 4.*.
+// ParseAlertTables extracts Markdown table rows from Section 4.* alert/event
+// reference headings. If no rows are found under Section 4.*, it falls back to
+// scanning tables under any ## heading whose title mentions "alert" or "event"
+// and whose header row starts with "alert" or "event reason".
 func ParseAlertTables(lines []string) []TableRow {
+	if rows := parseAlertTablesWithMatcher(lines, func(title string) bool {
+		return strings.HasPrefix(title, "4.")
+	}); len(rows) > 0 {
+		return rows
+	}
+	return parseAlertTablesWithMatcher(lines, func(title string) bool {
+		low := strings.ToLower(title)
+		return strings.Contains(low, "alert") || strings.Contains(low, "event")
+	})
+}
+
+func parseAlertTablesWithMatcher(lines []string, matchTopHeading func(string) bool) []TableRow {
 	var rows []TableRow
 	currentSec := ""
-	inSection4 := false
+	inSection := false
 	var fenceChar byte
 	var fenceLen int
 	inCode := false
@@ -227,14 +265,14 @@ func ParseAlertTables(lines []string) []TableRow {
 		if hm := headingRE.FindStringSubmatch(line); hm != nil {
 			title := strings.TrimSpace(hm[2])
 			if len(hm[1]) == 2 {
-				inSection4 = strings.HasPrefix(title, "4.")
+				inSection = matchTopHeading(title)
 			}
-			if inSection4 {
+			if inSection {
 				currentSec = title
 			}
 			continue
 		}
-		if !inSection4 || !strings.HasPrefix(strings.TrimLeft(line, " \t"), "|") {
+		if !inSection || !strings.HasPrefix(strings.TrimLeft(line, " \t"), "|") {
 			continue
 		}
 		cells := splitMDRow(line)
@@ -291,22 +329,32 @@ func tokenize(text string) []string {
 	return tokens
 }
 
-func readRunbookBounded(runbookPath string) ([]byte, error) {
+func openRegularRunbook(runbookPath string) (*os.File, os.FileInfo, error) {
 	// Open with O_NONBLOCK so a FIFO/named pipe cannot block open(), then
 	// verify the opened descriptor itself is a regular file (eliminates
 	// stat-vs-open TOCTOU).
 	f, err := os.OpenFile(runbookPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	defer func() { _ = f.Close() }()
 	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("runbook path %q is not a regular file", runbookPath)
+	}
+	return f, fi, nil
+}
+
+func readRunbookBounded(runbookPath string) ([]byte, error) {
+	f, _, err := openRegularRunbook(runbookPath)
 	if err != nil {
 		return nil, err
 	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("runbook path %q is not a regular file", runbookPath)
-	}
+	defer func() { _ = f.Close() }()
 	raw, err := httpx.ReadAllBounded(f, MaxRunbookBytes)
 	if err != nil {
 		return nil, fmt.Errorf("read runbook %q: %w", runbookPath, err)
@@ -314,26 +362,58 @@ func readRunbookBounded(runbookPath string) ([]byte, error) {
 	return raw, nil
 }
 
-// LookupAlert finds Section 4 alert table entries and related sections for alertName.
-func LookupAlert(runbookPath, alertName string) (string, error) {
-	query := strings.TrimSpace(alertName)
-	if query == "" {
-		return "Error: alert_name is empty.", nil
-	}
-	raw, err := readRunbookBounded(runbookPath)
+func loadParsedRunbook(runbookPath string) (*cachedRunbook, error) {
+	f, fi, err := openRegularRunbook(runbookPath)
 	if err != nil {
-		return "", err
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	modTime := fi.ModTime()
+	size := fi.Size()
+
+	runbookCacheMu.RLock()
+	if entry, ok := runbookCache[runbookPath]; ok && entry.size == size && entry.modTime.Equal(modTime) {
+		runbookCacheMu.RUnlock()
+		return entry, nil
+	}
+	runbookCacheMu.RUnlock()
+
+	raw, err := httpx.ReadAllBounded(f, MaxRunbookBytes)
+	if err != nil {
+		return nil, fmt.Errorf("read runbook %q: %w", runbookPath, err)
 	}
 	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	entry := &cachedRunbook{
+		modTime:  modTime,
+		size:     size,
+		rows:     ParseAlertTables(lines),
+		sections: ParseSections(lines),
+	}
+
+	runbookCacheMu.Lock()
+	if len(runbookCache) >= maxCachedRunbooks {
+		if _, exists := runbookCache[runbookPath]; !exists {
+			clear(runbookCache)
+		}
+	}
+	runbookCache[runbookPath] = entry
+	runbookCacheMu.Unlock()
+	return entry, nil
+}
+
+func lookupAlertFromParsed(rb *cachedRunbook, alertName string) (string, bool) {
+	query := strings.TrimSpace(alertName)
+	if query == "" {
+		return "Error: alert_name is empty.", false
+	}
 	qLow := strings.ToLower(query)
 
-	rows := ParseAlertTables(lines)
 	type scoredRow struct {
 		score int
 		row   TableRow
 	}
 	var scoredRows []scoredRow
-	for _, r := range rows {
+	for _, r := range rb.rows {
 		alertLow := strings.ToLower(r.Alert)
 		tokens := alnumTokRE.FindAllString(alertLow, -1)
 		exactTok := false
@@ -359,13 +439,12 @@ func LookupAlert(runbookPath, alertName string) (string, error) {
 		return scoredRows[i].row.LineNo < scoredRows[j].row.LineNo
 	})
 
-	sections := ParseSections(lines)
 	type scoredSec struct {
 		score int
 		sec   Section
 	}
 	var matchedSections []scoredSec
-	for _, sec := range sections {
+	for _, sec := range rb.sections {
 		if strings.HasPrefix(sec.Breadcrumb, "4.") {
 			continue
 		}
@@ -391,7 +470,7 @@ func LookupAlert(runbookPath, alertName string) (string, error) {
 	})
 
 	if len(scoredRows) == 0 && len(matchedSections) == 0 {
-		return fmt.Sprintf("No runbook entry found for alert '%s'. Try search_runbook with broader keywords.", query), nil
+		return fmt.Sprintf("No runbook entry found for alert '%s'. Try search_runbook with broader keywords.", query), false
 	}
 
 	out := []string{"# Runbook Lookup for Alert: " + query}
@@ -414,7 +493,39 @@ func LookupAlert(runbookPath, alertName string) (string, error) {
 		}
 	}
 
-	return truncateChars(strings.Join(out, "\n"), AlertOutputMaxChars), nil
+	return truncateChars(strings.Join(out, "\n"), AlertOutputMaxChars), true
+}
+
+// LookupAlert finds Section 4 alert table entries and related sections for alertName.
+func LookupAlert(runbookPath, alertName string) (string, error) {
+	query := strings.TrimSpace(alertName)
+	if query == "" {
+		return "Error: alert_name is empty.", nil
+	}
+	rb, err := loadParsedRunbook(runbookPath)
+	if err != nil {
+		return "", err
+	}
+	out, _ := lookupAlertFromParsed(rb, query)
+	return out, nil
+}
+
+// LookupAlertNames loads and parses runbookPath at most once (cached by path,
+// mtime, and size) and returns the first matching entry across alertNames.
+func LookupAlertNames(runbookPath string, alertNames []string) (string, error) {
+	if len(alertNames) == 0 {
+		return "", nil
+	}
+	rb, err := loadParsedRunbook(runbookPath)
+	if err != nil {
+		return "", err
+	}
+	for _, name := range alertNames {
+		if out, found := lookupAlertFromParsed(rb, name); found {
+			return out, nil
+		}
+	}
+	return "", nil
 }
 
 // SearchRunbook performs bounded keyword search across runbook sections.
@@ -425,12 +536,11 @@ func SearchRunbook(runbookPath, query string, maxSections int) (string, error) {
 	}
 	limit := min(max(1, maxSections), 5)
 
-	raw, err := readRunbookBounded(runbookPath)
+	rb, err := loadParsedRunbook(runbookPath)
 	if err != nil {
 		return "", err
 	}
-	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
-	sections := ParseSections(lines)
+	sections := rb.sections
 	terms := tokenize(q)
 	if len(terms) == 0 {
 		terms = []string{strings.ToLower(q)}

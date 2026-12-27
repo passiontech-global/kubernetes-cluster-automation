@@ -799,7 +799,7 @@ func (b *Bridge) sendTelegramMessage(ctx context.Context, text, parseMode string
 		}
 		return nil
 	}
-	return nil
+	return errors.New("telegram send failed: exhausted retry attempts")
 }
 
 func buildFallbackBody(reason, alertSummary, offlineRunbook string) string {
@@ -839,16 +839,21 @@ func isTelegramParseEntityError(raw string) bool {
 }
 
 func (b *Bridge) sendTelegramWithFallback(ctx context.Context, title, body string, isFallback bool) error {
+	sendCtx, cancel := context.WithTimeout(ctx, defaultTelegramSendDeadline)
+	defer cancel()
 	htmlMsg := FormatTelegramHTML(title, b.cfg.ClusterName, body, isFallback)
-	if terr := b.sendTelegramMessage(ctx, htmlMsg, "HTML"); terr != nil {
+	if terr := b.sendTelegramMessage(sendCtx, htmlMsg, "HTML"); terr != nil {
 		var parseErr *telegramParseError
 		if !errors.As(terr, &parseErr) {
+			b.recordTelegramDeliveryFailure()
 			return terr
 		}
 		plainMsg := FormatTelegramPlain(title, b.cfg.ClusterName, body, isFallback)
-		if perr := b.sendTelegramMessage(ctx, plainMsg, ""); perr != nil {
+		if perr := b.sendTelegramMessage(sendCtx, plainMsg, ""); perr != nil {
+			b.recordTelegramDeliveryFailure()
 			return perr
 		}
 	}
+	b.recordTelegramDeliverySuccess()
 	return nil
 }
