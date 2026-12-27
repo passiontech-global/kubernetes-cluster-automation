@@ -164,3 +164,45 @@ func (l *preAuthLimiter) releaseBytes(ip string, n int64) {
 	}
 	l.bytes.Add(-n)
 }
+
+type preAuthBudgetError struct {
+	reason string
+}
+
+func (e *preAuthBudgetError) Error() string {
+	return "pre-auth buffer budget exhausted: " + e.reason
+}
+
+// cappedBodyWriter appends read chunks into buf without doubling past max and
+// charges capacity growth incrementally against reserve when set, avoiding
+// reserving defaultMaxBodyBytes upfront for small chunked webhooks.
+type cappedBodyWriter struct {
+	buf      []byte
+	max      int
+	reserved int64
+	reserve  func(int64) string
+}
+
+func (w *cappedBodyWriter) Write(p []byte) (int, error) {
+	need := len(w.buf) + len(p)
+	if need > cap(w.buf) {
+		newCap := max(cap(w.buf)*2, need, 512)
+		if w.max > 0 && newCap > w.max {
+			newCap = max(w.max, need)
+		}
+		if w.reserve != nil {
+			delta := int64(newCap) - w.reserved
+			if delta > 0 {
+				if reason := w.reserve(delta); reason != "" {
+					return 0, &preAuthBudgetError{reason: reason}
+				}
+				w.reserved += delta
+			}
+		}
+		grown := make([]byte, len(w.buf), newCap)
+		copy(grown, w.buf)
+		w.buf = grown
+	}
+	w.buf = append(w.buf, p...)
+	return len(p), nil
+}

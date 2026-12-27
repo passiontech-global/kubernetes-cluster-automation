@@ -38,6 +38,12 @@ func TestRedactSensitiveTextCompoundKeys(t *testing.T) {
 		{"multi_on_one_line_a", "access_token=first_secret_11 refresh_token=second_secret_22", "first_secret_11"},
 		{"multi_on_one_line_b", "access_token=first_secret_11 refresh_token=second_secret_22", "second_secret_22"},
 		{"client_secret_nested", `my_app_client_secret="nested_secret_42"`, "nested_secret_42"},
+		{"private_key_env", "PRIVATE_KEY=priv_key_material_99", "priv_key_material_99"},
+		{"private_key_bare", "private_key=priv_key_bare_88", "priv_key_bare_88"},
+		{"db_pass_bare", "db_pass=db_secret_pw_77", "db_secret_pw_77"},
+		{"signing_key_json", `{"jwt_signing_key":"sig_secret_val_66"}`, "sig_secret_val_66"},
+		{"json_authorization_opaque", `{"authorization": "opaque-auth-secret-55"}`, "opaque-auth-secret-55"},
+		{"json_authorization_bearer", `{"authorization": "Bearer bearer_secret_val_44"}`, "bearer_secret_val_44"},
 	}
 
 	for _, tc := range cases {
@@ -62,6 +68,11 @@ func TestRedactSensitiveTextCompoundKeys(t *testing.T) {
 		"tokens=4096",
 		"password_policy=strict",
 		"secret_name=my-secret",
+		"max_token=4096",
+		"input_token=1000",
+		"output_token=2048",
+		`"max_token": "4096"`,
+		`{"authorization": "system:serviceaccount:kube-system:coredns"}`,
 	}
 	for _, s := range nonSecrets {
 		if got := RedactSensitiveText(s); got != s {
@@ -247,6 +258,13 @@ func TestClassifyLayerTokenBoundaries(t *testing.T) {
 		{"nhc_fence_error_is_l3", layerIdentity{alertName: "NHCFenceError"}, layerNodeHost},
 		{"node_oom_is_l3", layerIdentity{alertName: "NodeOOMKilled"}, layerNodeHost},
 		{"selfheal_breaker_is_l1", layerIdentity{source: "selfheal", guardrailReason: "circuit_breaker_tripped"}, layerControlPlane},
+		{"empty_ns_target_down_etcd_is_l1", layerIdentity{alertName: "TargetDown", job: "etcd"}, layerControlPlane},
+		{"empty_ns_target_down_apiserver_is_l1", layerIdentity{alertName: "TargetDown", job: "kube-apiserver"}, layerControlPlane},
+		{"empty_ns_target_down_coredns_is_l2", layerIdentity{alertName: "TargetDown", job: "coredns"}, layerCNIMeshDNS},
+		{"empty_ns_target_down_node_exporter_is_l3", layerIdentity{alertName: "TargetDown", job: "node-exporter"}, layerNodeHost},
+		{"empty_ns_target_name_etcd_is_l1", layerIdentity{alertName: "TargetDown", targetName: "etcd"}, layerControlPlane},
+		{"app_ns_job_etcd_backup_is_l4", layerIdentity{alertName: "TargetDown", namespace: "apps", job: "etcd-backup"}, layerWorkload},
+		{"app_ns_job_node_exporter_helper_is_l4", layerIdentity{alertName: "TargetDown", namespace: "apps", job: "node-exporter-helper"}, layerWorkload},
 	}
 
 	for _, tc := range cases {
@@ -548,5 +566,138 @@ func TestShutdownDrainCountsAndLogsDroppedJobs(t *testing.T) {
 
 	if got := b.droppedTotal[priorityNormal].Load(); got == 0 {
 		t.Fatalf("expected dropped normal count > 0, got %d", got)
+	}
+}
+
+func TestPreAuthChunkedIncrementalReservation(t *testing.T) {
+	t.Parallel()
+
+	b := New(Config{
+		ClusterName:      "prod",
+		WebhookAuthToken: "super-secret",
+		HolmesURL:        "http://holmes.local/api/chat",
+		TelegramBotToken: "tok",
+		TelegramChatID:   "123",
+	}, nil)
+	b.preAuth = newPreAuthLimiter(8, 8, 4096, 2048, 5*time.Second)
+	mux := b.ServeMux()
+
+	// 1. Small chunked request (ContentLength == -1) succeeds even though
+	// maxBytesPerIP (2 KiB) is far below defaultMaxBodyBytes (2 MiB).
+	small := `{"alerts":[]}`
+	reqSmall := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(small))
+	reqSmall.ContentLength = -1
+	reqSmall.RemoteAddr = "10.0.0.42:1001"
+	reqSmall.Header.Set("X-Webhook-Signature-256", "sha256="+strings.Repeat("0", 64))
+	recSmall := httptest.NewRecorder()
+	mux.ServeHTTP(recSmall, reqSmall)
+	if recSmall.Code != http.StatusUnauthorized {
+		t.Fatalf("small chunked status = %d, want 401 (body=%s)", recSmall.Code, recSmall.Body.String())
+	}
+	if got := b.preAuth.bytes.Load(); got != 0 {
+		t.Fatalf("expected preAuth bytes released to 0 after small chunked request, got %d", got)
+	}
+
+	// 2. Chunked request exceeding per-IP byte budget fails with 503 + Retry-After: 1
+	// and releases all reserved bytes.
+	big := strings.Repeat("a", 3000)
+	reqBig := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(big))
+	reqBig.ContentLength = -1
+	reqBig.RemoteAddr = "10.0.0.42:1002"
+	reqBig.Header.Set("X-Webhook-Signature-256", "sha256="+strings.Repeat("0", 64))
+	recBig := httptest.NewRecorder()
+	mux.ServeHTTP(recBig, reqBig)
+	if recBig.Code != http.StatusServiceUnavailable {
+		t.Fatalf("oversized chunked status = %d, want 503 (body=%s)", recBig.Code, recBig.Body.String())
+	}
+	if recBig.Header().Get("Retry-After") != "1" {
+		t.Fatalf("Retry-After = %q, want 1", recBig.Header().Get("Retry-After"))
+	}
+	if got := b.preAuth.bytes.Load(); got != 0 {
+		t.Fatalf("expected preAuth bytes released to 0 after oversized chunked request, got %d", got)
+	}
+	b.preAuth.ipMu.Lock()
+	leftover := len(b.preAuth.bytesByIP)
+	b.preAuth.ipMu.Unlock()
+	if leftover != 0 {
+		t.Fatalf("expected bytesByIP empty after release, got %d entries", leftover)
+	}
+}
+
+func TestSingle429DoesNotTriggerOutageBypass(t *testing.T) {
+	t.Parallel()
+
+	var clockMu sync.Mutex
+	cur := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return cur
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		cur = cur.Add(d)
+		clockMu.Unlock()
+	}
+
+	var holmesCalls atomic.Int32
+	holmesSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if holmesCalls.Add(1) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"rate limited"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"analysis":"recovered after 429"}`))
+	}))
+	defer holmesSrv.Close()
+
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer tgSrv.Close()
+
+	b := New(Config{
+		ClusterName:           "prod",
+		HolmesURL:             holmesSrv.URL,
+		HolmesTimeout:         5 * time.Second,
+		RateLimitCooldown:     120 * time.Second,
+		TelegramAPIBase:       tgSrv.URL,
+		TelegramBotToken:      "tok",
+		TelegramChatID:        "123",
+		TelegramMaxRetryAfter: time.Second,
+	}, nil)
+	b.now = timex.Clock(nowFn)
+
+	b.ProcessJob(t.Context(), Job{
+		Source:   "selfheal",
+		Title:    "SelfHeal 429: pod/a",
+		Prompt:   "investigate",
+		Severity: "critical",
+		Priority: priorityHigh,
+	})
+	if holmesCalls.Load() != 1 {
+		t.Fatalf("expected 1 initial holmes call, got %d", holmesCalls.Load())
+	}
+	b.mu.Lock()
+	downSince := b.holmesDownSince
+	b.mu.Unlock()
+	if !downSince.IsZero() {
+		t.Fatalf("single 429 must not set holmesDownSince, got %v", downSince)
+	}
+
+	// After the 120s rate-limit cooldown expires, the very next high-priority
+	// job must call HolmesGPT instead of bypassing LLM enrichment for ~8m.
+	advance(125 * time.Second)
+	b.ProcessJob(t.Context(), Job{
+		Source:   "selfheal",
+		Title:    "SelfHeal post-429: pod/b",
+		Prompt:   "investigate",
+		Severity: "critical",
+		Priority: priorityHigh,
+	})
+	if holmesCalls.Load() != 2 {
+		t.Fatalf("expected high-priority job after 429 cooldown to call HolmesGPT, calls=%d", holmesCalls.Load())
 	}
 }

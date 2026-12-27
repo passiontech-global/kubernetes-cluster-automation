@@ -30,6 +30,7 @@ const (
 )
 
 type cachedRunbook struct {
+	info     os.FileInfo
 	modTime  time.Time
 	size     int64
 	rows     []TableRow
@@ -372,7 +373,10 @@ func loadParsedRunbook(runbookPath string) (*cachedRunbook, error) {
 	size := fi.Size()
 
 	runbookCacheMu.RLock()
-	if entry, ok := runbookCache[runbookPath]; ok && entry.size == size && entry.modTime.Equal(modTime) {
+	if entry, ok := runbookCache[runbookPath]; ok &&
+		entry.size == size &&
+		entry.modTime.Equal(modTime) &&
+		os.SameFile(entry.info, fi) {
 		runbookCacheMu.RUnlock()
 		return entry, nil
 	}
@@ -384,6 +388,7 @@ func loadParsedRunbook(runbookPath string) (*cachedRunbook, error) {
 	}
 	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
 	entry := &cachedRunbook{
+		info:     fi,
 		modTime:  modTime,
 		size:     size,
 		rows:     ParseAlertTables(lines),

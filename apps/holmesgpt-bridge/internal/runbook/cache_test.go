@@ -67,6 +67,59 @@ func TestLookupAlertNamesCachesAndInvalidates(t *testing.T) {
 	}
 }
 
+func TestLookupAlertNamesInvalidatesOnAtomicSwapSameSizeAndMTime(t *testing.T) {
+	ClearCache()
+	dir := t.TempDir()
+	p := filepath.Join(dir, "runbook.md")
+	initial := `# Runbook
+
+## 4.1 Alerts
+
+| Alert | Expr | Diag | Rem |
+| --- | --- | --- | --- |
+| ` + "`AlphaAlert`" + ` | up == 0 | diag A | remedy alpha1 |
+`
+	updated := strings.ReplaceAll(initial, "remedy alpha1", "remedy bravo2")
+	if len(initial) != len(updated) {
+		t.Fatalf("test setup error: len mismatch %d vs %d", len(initial), len(updated))
+	}
+	if err := os.WriteFile(p, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fixedTime := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(p, fixedTime, fixedTime); err != nil {
+		t.Fatal(err)
+	}
+
+	out1, err := LookupAlertNames(p, []string{"AlphaAlert"})
+	if err != nil {
+		t.Fatalf("initial LookupAlertNames: %v", err)
+	}
+	if !strings.Contains(out1, "remedy alpha1") {
+		t.Fatalf("expected remedy alpha1, got:\n%s", out1)
+	}
+
+	// Atomically replace with a new inode having identical byte size and mtime.
+	tmp := filepath.Join(dir, "runbook.md.tmp")
+	if err := os.WriteFile(tmp, []byte(updated), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(tmp, fixedTime, fixedTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		t.Fatal(err)
+	}
+
+	out2, err := LookupAlertNames(p, []string{"AlphaAlert"})
+	if err != nil {
+		t.Fatalf("LookupAlertNames after atomic swap: %v", err)
+	}
+	if !strings.Contains(out2, "remedy bravo2") {
+		t.Fatalf("expected cache invalidation on inode change with same size/mtime, got:\n%s", out2)
+	}
+}
+
 func TestParseAlertTablesFallbackHeading(t *testing.T) {
 	md := `# Runbook
 

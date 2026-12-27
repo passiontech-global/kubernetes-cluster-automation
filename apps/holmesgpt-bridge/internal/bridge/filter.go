@@ -250,6 +250,7 @@ var (
 	truncPrivKeyRE = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$`)
 	authHdrRE      = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
 	hdrSecretRE    = regexp.MustCompile(`(?i)\b(x-api-key|authorization)(\s*:\s*)((?:(?:Bearer|Basic|Token|Digest|Negotiate)\s+)?[^\s,;'"<>]+)`)
+	jsonAuthHdrRE  = regexp.MustCompile(`(?i)"(authorization)"(\s*:\s*)"([^"\r\n]+)"`)
 	hdrCookieRE    = regexp.MustCompile(`(?i)\b(cookie)(\s*:\s*)([^\s=;,<>'"]+=[^\s;,<>'"]+(?:\s*;\s*[^\s=;,<>'"]+=[^\s;,<>'"]+)*)`)
 	dsnPassRE      = regexp.MustCompile(`(?i)(https?|postgres(?:ql)?|mysql|rediss?|amqps?|nats|mongodb(?:\+srv)?)://([^:\s/@]*):([^@\s/]+)@`)
 	tgBotURLRE     = regexp.MustCompile(`/bot\d+:[A-Za-z0-9_-]+`)
@@ -259,12 +260,42 @@ var (
 	ghTokenRE      = regexp.MustCompile(`\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b`)
 	slackTokenRE   = regexp.MustCompile(`\bxox[bp]-[A-Za-z0-9-]{10,}\b`)
 	llmKeyRE       = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}\b`)
-	kvKeyCore      = `(?:password|passwd|api[_-]?pass|secret|api[_-]?key|x[_-]?api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token|token)`
+	kvKeyCore      = `(?:password|passwd|api[_-]?pass|db[_-]?pass|secret|api[_-]?key|x[_-]?api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|signing[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token|token)`
 	kvPrefix       = `(^|[^A-Za-z0-9_-])([A-Za-z0-9_-]*` + kvKeyCore + `)`
 	kvDoubleRE     = regexp.MustCompile(`(?i)` + kvPrefix + `(["']?\s*[:=]\s*)"(?:\\.|[^"\\\r\n]){4,}"`)
 	kvSingleRE     = regexp.MustCompile(`(?i)` + kvPrefix + `(["']?\s*[:=]\s*)'(?:\\.|[^'\\\r\n]){4,}'`)
 	kvBareRE       = regexp.MustCompile(`(?i)` + kvPrefix + `(\s*[:=]\s*)[^\s'",;}{]{4,}`)
+
+	nonSecretTokenKeys = []string{
+		"max_token",
+		"input_token",
+		"output_token",
+		"prompt_token",
+		"completion_token",
+		"context_token",
+		"total_token",
+	}
 )
+
+func isNonSecretKVKey(key string) bool {
+	norm := strings.ReplaceAll(strings.ToLower(key), "-", "_")
+	for _, suffix := range nonSecretTokenKeys {
+		if norm == suffix || strings.HasSuffix(norm, "_"+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func replaceKV(s string, re *regexp.Regexp, redaction string) string {
+	return re.ReplaceAllStringFunc(s, func(m string) string {
+		parts := re.FindStringSubmatch(m)
+		if len(parts) < 4 || isNonSecretKVKey(parts[2]) {
+			return m
+		}
+		return parts[1] + parts[2] + parts[3] + redaction
+	})
+}
 
 func isAlreadyRedactedValue(val string) bool {
 	trimmed := strings.TrimSpace(val)
@@ -289,12 +320,28 @@ func redactHeaderSecret(m string) string {
 	return parts[1] + parts[2] + "[REDACTED]"
 }
 
+func redactJSONAuthHeader(m string) string {
+	parts := jsonAuthHdrRE.FindStringSubmatch(m)
+	if len(parts) < 4 {
+		return m
+	}
+	val := parts[3]
+	if isAlreadyRedactedValue(val) {
+		return m
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(val)), "system:") {
+		return m
+	}
+	return `"` + parts[1] + `"` + parts[2] + `"[REDACTED]"`
+}
+
 // RedactSensitiveText scrubs credentials, tokens, private keys, and DSN passwords.
 func RedactSensitiveText(text string) string {
 	s := privKeyRE.ReplaceAllString(text, "[REDACTED_PRIVATE_KEY]")
 	s = truncPrivKeyRE.ReplaceAllString(s, "[REDACTED_PRIVATE_KEY]")
 	s = authHdrRE.ReplaceAllString(s, "$1 [REDACTED]")
 	s = hdrSecretRE.ReplaceAllStringFunc(s, redactHeaderSecret)
+	s = jsonAuthHdrRE.ReplaceAllStringFunc(s, redactJSONAuthHeader)
 	s = hdrCookieRE.ReplaceAllString(s, "$1$2[REDACTED]")
 	s = dsnPassRE.ReplaceAllString(s, "$1://$2:[REDACTED]@")
 	s = tgBotURLRE.ReplaceAllString(s, "/bot[REDACTED]")
@@ -303,9 +350,9 @@ func RedactSensitiveText(text string) string {
 	s = ghTokenRE.ReplaceAllString(s, "[REDACTED_GITHUB_TOKEN]")
 	s = slackTokenRE.ReplaceAllString(s, "[REDACTED_SLACK_TOKEN]")
 	s = llmKeyRE.ReplaceAllString(s, "[REDACTED_API_KEY]")
-	s = kvDoubleRE.ReplaceAllString(s, `$1$2$3"[REDACTED]"`)
-	s = kvSingleRE.ReplaceAllString(s, `$1$2$3'[REDACTED]'`)
-	s = kvBareRE.ReplaceAllString(s, `$1$2$3[REDACTED]`)
+	s = replaceKV(s, kvDoubleRE, `"[REDACTED]"`)
+	s = replaceKV(s, kvSingleRE, `'[REDACTED]'`)
+	s = replaceKV(s, kvBareRE, `[REDACTED]`)
 	s = tgBotTokenRE.ReplaceAllString(s, "[REDACTED_TELEGRAM_TOKEN]")
 	return s
 }

@@ -142,6 +142,7 @@ func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source st
 		preAuthRelease  func()
 		preAuthIP       string
 		preAuthReserved int64
+		incrementalCap  bool
 	)
 	if authEnabled && !bearerOK && b.preAuth != nil {
 		var reason string
@@ -155,17 +156,20 @@ func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source st
 		}
 		defer preAuthRelease()
 
-		reserve := r.ContentLength
-		if reserve < 0 {
-			reserve = defaultMaxBodyBytes
+		if r.ContentLength >= 0 {
+			reserve := r.ContentLength
+			if reason := b.preAuth.tryReserveBytes(preAuthIP, reserve); reason != "" {
+				b.incWebhook(source, reason)
+				w.Header().Set("Retry-After", "1")
+				writeJSONStatus(w, http.StatusServiceUnavailable, `{"error":"pre-auth buffer budget exhausted"}`+"\n")
+				return
+			}
+			preAuthReserved = reserve
+		} else {
+			// Chunked requests reserve incrementally via cappedBodyWriter so
+			// small webhooks do not hold full defaultMaxBodyBytes slots.
+			incrementalCap = true
 		}
-		if reason := b.preAuth.tryReserveBytes(preAuthIP, reserve); reason != "" {
-			b.incWebhook(source, reason)
-			w.Header().Set("Retry-After", "1")
-			writeJSONStatus(w, http.StatusServiceUnavailable, `{"error":"pre-auth buffer budget exhausted"}`+"\n")
-			return
-		}
-		preAuthReserved = reserve
 		defer func() {
 			if preAuthReserved > 0 {
 				b.preAuth.releaseBytes(preAuthIP, preAuthReserved)
@@ -174,8 +178,34 @@ func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source st
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, defaultMaxBodyBytes)
-	raw, err := io.ReadAll(r.Body)
+	var (
+		raw []byte
+		err error
+	)
+	if incrementalCap {
+		cw := cappedBodyWriter{
+			max: defaultMaxBodyBytes,
+			reserve: func(delta int64) string {
+				if reason := b.preAuth.tryReserveBytes(preAuthIP, delta); reason != "" {
+					return reason
+				}
+				preAuthReserved += delta
+				return ""
+			},
+		}
+		_, err = io.Copy(&cw, r.Body)
+		raw = cw.buf
+	} else {
+		raw, err = io.ReadAll(r.Body)
+	}
 	if err != nil {
+		var budgetErr *preAuthBudgetError
+		if errors.As(err, &budgetErr) {
+			b.incWebhook(source, budgetErr.reason)
+			w.Header().Set("Retry-After", "1")
+			writeJSONStatus(w, http.StatusServiceUnavailable, `{"error":"pre-auth buffer budget exhausted"}`+"\n")
+			return
+		}
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			w.Header().Set("Connection", "close")

@@ -482,7 +482,8 @@ func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
 		}
 		var rlErr *RateLimitError
 		if errors.As(err, &rlErr) {
-			b.recordHolmesFailure(invEnd)
+			// Single 429s are governed by rateLimitedUntil so a transient rate limit
+			// does not trigger ~8m extra LLM outage bypass after cooldown expires.
 			cooldown, until := b.openRateLimitCooldown(rlErr.RetryAfter)
 			log.Warn("holmesgpt rate limited; cooldown active",
 				"source", job.Source,

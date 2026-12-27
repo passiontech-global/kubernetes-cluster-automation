@@ -190,9 +190,10 @@ func classifyLayer(id layerIdentity) int {
 	ns := strings.ToLower(strings.TrimSpace(id.namespace))
 	// Note: labels["node"] (the scheduled node hostname on pod alerts) is
 	// intentionally excluded so workload pod alerts on a worker node stay in Layer 4.
-	// Likewise, pod/container/targetName/involvedName are only inspected when the
-	// namespace is an explicit control-plane namespace so workload names such as
-	// etcd-backup-viewer in app namespaces do not preempt real L1 alerts.
+	// pod/container are only inspected in explicit control-plane namespaces so
+	// workload names such as etcd-backup-viewer in app namespaces do not preempt
+	// real L1 alerts. Empty-namespace alerts are cluster/host-scoped scrapes
+	// (e.g. TargetDown{job="etcd"}), so they still inspect job/targetName/involvedName.
 	fields := []string{
 		id.alertName,
 		id.component,
@@ -204,6 +205,8 @@ func classifyLayer(id layerIdentity) int {
 	}
 	if controlPlaneNamespaces[ns] {
 		fields = append(fields, id.namespace, id.pod, id.job, id.container, id.targetName, id.involvedName)
+	} else if ns == "" {
+		fields = append(fields, id.job, id.targetName, id.involvedName)
 	}
 	tokens := extractLayerTokens(fields)
 
