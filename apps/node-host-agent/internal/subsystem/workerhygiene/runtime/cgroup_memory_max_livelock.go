@@ -34,9 +34,11 @@ const (
 	memMaxLivelockPSIFullAvg60   = 40.0
 	memMaxLivelockSustainWindow  = 5 * time.Minute
 	memMaxLivelockEventCooldown  = 30 * time.Minute
+	memMaxLivelockEventPrefix    = "last-memmax-livelock-event-"
 	memMaxLivelockEvictCooldown  = 30 * time.Minute
 	memMaxLivelockEvictBudgetKey = "last-memmax-livelock-evict"
 	memMinOvercommitWarnRatio    = 0.80
+	memMinMaxWalkDirs            = 8192
 )
 
 type memMaxSample struct {
@@ -68,6 +70,7 @@ func (c *CgroupMemoryMaxLivelockCheck) Run(ctx context.Context, e *wdeps.CycleEn
 	if c.d.Gated(e, wdeps.CheckCgroupMemoryMaxLivelock) {
 		return
 	}
+	c.d.State.PruneExpiredBudgets(memMaxLivelockEventPrefix, memMaxLivelockEventCooldown)
 	kubepods := filepath.Join(c.d.Cfg.Runtime.CgroupRoot, "kubepods.slice")
 	if _, err := os.Stat(kubepods); err != nil {
 		c.d.CycleResult(wdeps.CheckCgroupMemoryMaxLivelock, "abort")
@@ -85,13 +88,9 @@ func (c *CgroupMemoryMaxLivelockCheck) Run(ctx context.Context, e *wdeps.CycleEn
 	now := c.d.Cfg.Seams.Host.Clock.Now()
 	seen := make(map[string]bool, len(dirs))
 	var livelockUIDs []string
-	var totalMemMinBytes int64
 
 	for _, dir := range dirs {
 		seen[dir] = true
-		if mm, ok := readCgroupMemoryMin(filepath.Join(dir, "memory.min")); ok {
-			totalMemMinBytes += mm
-		}
 		samp := e.MemoPodCgroupMem(dir, scanPodCgroupMem)
 		if samp.EventsErr != nil || !samp.HasMax || !samp.PSIOK {
 			continue
@@ -107,7 +106,7 @@ func (c *CgroupMemoryMaxLivelockCheck) Run(ctx context.Context, e *wdeps.CycleEn
 		}
 
 		maxGrew := samp.Max > prev.maxEvents
-		oomUnchanged := samp.OOMKill == prev.oomKill && samp.OOMKill == 0
+		oomUnchanged := samp.OOMKill == prev.oomKill
 		psiHigh := samp.PSI.FullAvg60 > memMaxLivelockPSIFullAvg60
 		livelocking := maxGrew && oomUnchanged && psiHigh
 
@@ -136,7 +135,7 @@ func (c *CgroupMemoryMaxLivelockCheck) Run(ctx context.Context, e *wdeps.CycleEn
 		}
 	}
 
-	c.observeMemoryMinOvercommit(totalMemMinBytes)
+	c.observeMemoryMinOvercommit(kubepods)
 
 	if c.d.CgroupMemoryMaxLivelockPods != nil {
 		c.d.CgroupMemoryMaxLivelockPods.Set(float64(len(livelockUIDs)))
@@ -160,9 +159,9 @@ func (c *CgroupMemoryMaxLivelockCheck) Run(ctx context.Context, e *wdeps.CycleEn
 				continue
 			}
 			if c.d.Cfg.Client != nil &&
-				c.d.State.RateTrySpend("last-memmax-livelock-event-"+uid, memMaxLivelockEventCooldown) {
+				c.d.State.RateTrySpend(memMaxLivelockEventPrefix+uid, memMaxLivelockEventCooldown) {
 				_ = c.d.EmitPodEvent(ctx, pod, "memmax-livelock", "PodMemoryDirectReclaimLivelock",
-					"pod cgroup v2 memory.max direct-reclaim livelock sustained >=5m (PSI full avg60 > 40%, oom_kill == 0)")
+					"pod cgroup v2 memory.max direct-reclaim livelock sustained >=5m (PSI full avg60 > 40%, oom_kill unchanged)")
 			}
 		}
 		if c.d.Cfg.Runtime.MemoryMaxLivelockEvictEnabled {
@@ -173,18 +172,20 @@ func (c *CgroupMemoryMaxLivelockCheck) Run(ctx context.Context, e *wdeps.CycleEn
 	c.d.CycleResult(wdeps.CheckCgroupMemoryMaxLivelock, "ok")
 }
 
-func (c *CgroupMemoryMaxLivelockCheck) observeMemoryMinOvercommit(totalMemMinBytes int64) {
+func (c *CgroupMemoryMaxLivelockCheck) observeMemoryMinOvercommit(kubepods string) {
 	mi, err := procfs.ReadMeminfo(filepath.Join(c.d.Cfg.ProcRoot, "meminfo"))
 	if err != nil || !mi.HasMemTotal || mi.MemTotalKB == 0 {
 		return
 	}
-	memTotalBytes := float64(mi.MemTotalKB) * 1024.0
-	ratio := float64(totalMemMinBytes) / memTotalBytes
-	if c.d.KubepodsMemoryMinRatio != nil {
-		c.d.KubepodsMemoryMinRatio.Set(ratio)
+	memTotalBytes := mi.MemTotalKB * 1024
+	budget := memMinMaxWalkDirs
+	totalMemMinBytes, ok := walkKubepodsMemoryMin(kubepods, memTotalBytes, &budget)
+	if !ok {
+		return
 	}
+	ratio := float64(totalMemMinBytes) / float64(memTotalBytes)
 	if ratio > memMinOvercommitWarnRatio {
-		msg := fmt.Sprintf("kubepods.slice sum(memory.min)=%d bytes exceeds %.0f%% of MemTotal (ratio=%.2f) — kswapd starvation risk",
+		msg := fmt.Sprintf("kubepods.slice effective memory.min=%d bytes exceeds %.0f%% of MemTotal (ratio=%.2f) — kswapd starvation risk",
 			totalMemMinBytes, memMinOvercommitWarnRatio*100, ratio)
 		c.d.State.SuspectLog(wdeps.CheckCgroupMemoryMaxLivelock+"-memmin", "suspect: "+msg, memMaxLivelockEventCooldown)
 		logger().Warn(msg)
@@ -262,18 +263,62 @@ func (c *CgroupMemoryMaxLivelockCheck) hasReadySibling(ctx context.Context, vict
 	return false
 }
 
-func readCgroupMemoryMin(path string) (int64, bool) {
-	b, err := os.ReadFile(path) // #nosec G304 -- cgroup v2 path under CgroupRoot
+// readCgroupMemoryMin matches hostmetrics/collect_memory_min.go: treats
+// "max" as memTotalBytes and parses numeric byte values.
+func readCgroupMemoryMin(dir string, memTotalBytes uint64) (uint64, bool) {
+	b, err := os.ReadFile(filepath.Join(dir, "memory.min")) // #nosec G304 -- cgroup v2 path under CgroupRoot
 	if err != nil {
 		return 0, false
 	}
 	raw := strings.TrimSpace(string(b))
-	if raw == "" || raw == "max" {
+	if raw == "" {
 		return 0, false
 	}
-	v, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || v < 0 {
+	if raw == "max" {
+		return memTotalBytes, true
+	}
+	v, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
 		return 0, false
 	}
 	return v, true
+}
+
+// walkKubepodsMemoryMin mirrors hostmetrics/collect_memory_min.go: walks
+// kubepods.slice including container scopes and computes effective memory.min
+// as max(ownMin, sum(children)) to avoid double-counting nested cgroups.
+func walkKubepodsMemoryMin(dir string, memTotalBytes uint64, budget *int) (uint64, bool) {
+	if *budget <= 0 {
+		return 0, false
+	}
+	*budget--
+
+	ownMin, ownOK := readCgroupMemoryMin(dir, memTotalBytes)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ownMin, ownOK
+	}
+	var childSum uint64
+	var anyChildOK bool
+	for _, e := range entries {
+		if *budget <= 0 {
+			break
+		}
+		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		cMin, cOK := walkKubepodsMemoryMin(filepath.Join(dir, e.Name()), memTotalBytes, budget)
+		if cOK {
+			anyChildOK = true
+			if ^uint64(0)-childSum < cMin {
+				childSum = ^uint64(0)
+			} else {
+				childSum += cMin
+			}
+		}
+	}
+	if !ownOK && !anyChildOK {
+		return 0, false
+	}
+	return max(ownMin, childSum), true
 }

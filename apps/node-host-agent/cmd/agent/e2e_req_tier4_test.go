@@ -133,8 +133,10 @@ exit 0
 			if v, ok := parseMetricValue(m, "node_host_agent_hostconfig_cycles_total", `group="kine"`, `result="error"`); !ok || v < 1 {
 				return fmt.Errorf("hostconfig kine ok=%v v=%v", ok, v)
 			}
-			if v, ok := parseMetricValue(m, "kine_db_backup_valid"); !ok || v != 1 {
-				return fmt.Errorf("kinedb valid ok=%v v=%v", ok, v)
+			// kinedb is StandaloneOnly: even with NODE_HOST_AGENT_ENABLE_KINEDB=true,
+			// pod mode must never start kinedb.
+			if _, ok := parseMetricValue(m, "kine_db_backup_valid"); ok {
+				return fmt.Errorf("kinedb unexpectedly active in pod mode")
 			}
 			snaps, _ := filepath.Glob(filepath.Join(etcdBackupDir, "premaint-*.db"))
 			if len(snaps) == 0 {

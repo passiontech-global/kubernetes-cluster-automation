@@ -32,14 +32,15 @@ type fakeCtrServer struct {
 	leasesv1.UnimplementedLeasesServer
 	snapshotsv1.UnimplementedSnapshotsServer
 
-	mu         sync.Mutex
-	namespaces []string
-	delImage   string
-	delContent string
-	abortedRef string
-	delLease   string
-	rmSnap     string
-	now        time.Time
+	mu           sync.Mutex
+	namespaces   []string
+	delImage     string
+	delContent   string
+	abortedRef   string
+	createdLease *leasesv1.CreateRequest
+	delLease     string
+	rmSnap       string
+	now          time.Time
 }
 
 func (f *fakeCtrServer) recordNS(ctx context.Context) {
@@ -138,6 +139,14 @@ func (fl fakeLeases) List(ctx context.Context, _ *leasesv1.ListRequest) (*leases
 			},
 		},
 	}, nil
+}
+
+func (fl fakeLeases) Create(ctx context.Context, req *leasesv1.CreateRequest) (*leasesv1.CreateResponse, error) {
+	fl.s.recordNS(ctx)
+	fl.s.mu.Lock()
+	fl.s.createdLease = req
+	fl.s.mu.Unlock()
+	return &leasesv1.CreateResponse{Lease: &leasesv1.Lease{ID: req.GetID(), Labels: req.GetLabels()}}, nil
 }
 
 func (fl fakeLeases) Delete(ctx context.Context, req *leasesv1.DeleteRequest) (*emptypb.Empty, error) {
@@ -454,5 +463,54 @@ func TestCtrClientScaleEnvelopeAbove16MiB(t *testing.T) {
 	snaps, err := c.Snapshots(t.Context())
 	if err != nil || len(snaps) != 3000 {
 		t.Fatalf("Snapshots() scale = (len=%d, err=%v), want (3000, nil)", len(snaps), err)
+	}
+}
+
+func TestCtrPruneGCExpire(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "gc.sock")
+	var lc net.ListenConfig
+	lis, err := lc.Listen(t.Context(), "unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lis.Close() }()
+
+	srvState := &fakeCtrServer{now: time.Now()}
+	gs := grpc.NewServer()
+	leasesv1.RegisterLeasesServer(gs, fakeLeases{s: srvState})
+	go func() { _ = gs.Serve(lis) }()
+	defer gs.Stop()
+
+	c := NewCtrClient(sock)
+	defer func() { _ = c.Close() }()
+
+	if err := c.PruneContent(t.Context()); err != nil {
+		t.Fatalf("PruneContent: %v", err)
+	}
+	srvState.mu.Lock()
+	req := srvState.createdLease
+	delID := srvState.delLease
+	srvState.mu.Unlock()
+	if req == nil {
+		t.Fatal("PruneContent did not call leases.Create")
+	}
+	if exp := req.GetLabels()["containerd.io/gc.expire"]; exp == "" {
+		t.Fatalf("PruneContent lease missing containerd.io/gc.expire label: %+v", req.GetLabels())
+	} else if _, perr := time.Parse(time.RFC3339, exp); perr != nil {
+		t.Fatalf("invalid containerd.io/gc.expire=%q: %v", exp, perr)
+	}
+	if delID != req.GetID() {
+		t.Fatalf("PruneContent deleted lease %q != created %q", delID, req.GetID())
+	}
+
+	// Custom socket ending with /run/k0s/containerd.sock must NOT be stripped by HasSuffix.
+	custom := &Ctr{Client: NewCtrClient("/opt/custom/run/k0s/containerd.sock")}
+	if got := custom.ctrHostSocket(); got != "/opt/custom/run/k0s/containerd.sock" {
+		t.Fatalf("ctrHostSocket() = %q, want /opt/custom/run/k0s/containerd.sock", got)
+	}
+	// Default host socket (/host/run/k0s/containerd.sock -> /run/k0s/containerd.sock) omits --address.
+	def := &Ctr{Client: NewCtrClient("/host/run/k0s/containerd.sock")}
+	if got := def.ctrHostSocket(); got != "" {
+		t.Fatalf("default ctrHostSocket() = %q, want empty", got)
 	}
 }

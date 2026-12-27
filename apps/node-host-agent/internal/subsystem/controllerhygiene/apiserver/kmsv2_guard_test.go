@@ -133,6 +133,32 @@ func TestKMSv2GuardTableAndScenarios(t *testing.T) {
 		}
 	})
 
+	t.Run("nil_client_at_startup_does_not_stamp_30m_unconfigured_backoff", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.K0sRunDir = t.TempDir()
+		e.H.Cfg.HTTPClient = nil
+		e.H.Client = nil
+
+		// Cycle 1: client not ready yet -> must NOT arm 30m unconfigured backoff.
+		runKMSCheck(e)
+
+		// Cycle 2 (1m later, well under 30m): client becomes ready and KMSv2 is present -> MUST probe!
+		var probed atomic.Bool
+		setupKMSHTTP(t, e, 2, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/healthz/kms-provider-0" {
+				probed.Store(true)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		})
+		e.Now = e.Now.Add(time.Minute)
+		runKMSCheck(e)
+		if !probed.Load() {
+			t.Fatal("nil EnsureClient() at startup stamped 30m backoff and skipped /healthz/kms-provider-0 probe once client became ready")
+		}
+	})
+
 	t.Run("healthy_socket_and_200_healthz_ok", func(t *testing.T) {
 		e := fixture(t)
 		runDir := t.TempDir()

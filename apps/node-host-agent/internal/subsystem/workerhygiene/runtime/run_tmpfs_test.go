@@ -312,3 +312,65 @@ func TestRunTmpfsBindMountedFDTargetAndFreshScanProtected(t *testing.T) {
 		t.Fatalf("expected SKIP open-fd log for bind-mounted target:\n%s", e.LogLines(t))
 	}
 }
+
+func TestRunTmpfsContainerMountNamespaceDoesNotDropOpenFDs(t *testing.T) {
+	e := fixture(t)
+	e.DiskUsed = 0.85
+	base := t.TempDir()
+	runDir := filepath.Join(base, "host-run")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.H.Cfg.Disk.HostRunDir = runDir
+
+	heldTmp := filepath.Join(runDir, "cilium-active.tmp")
+	wdepstest.WriteFile(t, heldTmp, "live-container-spool\n")
+	old := e.Now.Add(-3 * time.Hour)
+	if err := os.Chtimes(heldTmp, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	// PID 1 mount namespace has /run tmpfs at mnt_id=22.
+	pid1MI := filepath.Join(e.ProcDir, "1", "mountinfo")
+	wdepstest.WriteFile(t, pid1MI,
+		"22 1 0:21 / /run rw,nosuid,nodev - tmpfs tmpfs rw\n"+
+			"30 1 8:1 / / rw - ext4 /dev/sda1 rw\n")
+	e.H.Cfg.MountinfoFile = pid1MI
+	if err := os.MkdirAll(filepath.Join(e.ProcDir, "1", "ns"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("mnt:[4026531840]", filepath.Join(e.ProcDir, "1", "ns", "mnt")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Container PID 7700 lives in a DIFFERENT mount namespace where hostPath /run
+	// has a different mnt_id (415 != 22). Its open FD MUST NOT be dropped!
+	ctrDir := filepath.Join(e.ProcDir, "7700")
+	if err := os.MkdirAll(filepath.Join(ctrDir, "ns"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("mnt:[4026532999]", filepath.Join(ctrDir, "ns", "mnt")); err != nil {
+		t.Fatal(err)
+	}
+	wdepstest.WriteFile(t, filepath.Join(ctrDir, "mountinfo"),
+		"410 400 8:1 / / rw - ext4 /dev/sda1 rw\n"+
+			"415 410 0:21 / /host-run rw - tmpfs tmpfs rw\n")
+	if err := os.MkdirAll(filepath.Join(ctrDir, "fd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(heldTmp, filepath.Join(ctrDir, "fd", "7")); err != nil {
+		t.Fatal(err)
+	}
+	wdepstest.WriteFile(t, filepath.Join(ctrDir, "fdinfo", "7"), "pos:\t0\nflags:\t0100002\nmnt_id:\t415\n")
+
+	e.H.Check(wdeps.CheckRunTmpfs).Run(context.Background(), &wdeps.CycleEnv{
+		WorkerActive: true,
+		APIOK:        true,
+	})
+	if _, err := os.Stat(heldTmp); err != nil {
+		t.Fatalf("container open .tmp file in separate mount namespace was wrongly unlinked: %v", err)
+	}
+	if !strings.Contains(e.LogLines(t), "SKIP open-fd "+heldTmp) {
+		t.Fatalf("expected SKIP open-fd log for container FD:\n%s", e.LogLines(t))
+	}
+}

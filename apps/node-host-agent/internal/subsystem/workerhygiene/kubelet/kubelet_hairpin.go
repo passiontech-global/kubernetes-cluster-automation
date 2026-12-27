@@ -58,6 +58,10 @@ func (c *HairpinCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		if name == "" || name == "lo" {
 			continue
 		}
+		bridge := bridgeMasterName(sysNet, name)
+		if !isCNIBridge(bridge) {
+			continue
+		}
 		raw, rerr := os.ReadFile(filepath.Join(sysNet, name, "brport", "hairpin_mode")) // #nosec G304 -- sysfs path under SysClassNet
 		if rerr != nil {
 			continue // not a bridge port
@@ -104,4 +108,27 @@ func (c *HairpinCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		})
 	}
 	c.d.CycleResult(wdeps.CheckKubeletHairpin, "ok")
+}
+
+// bridgeMasterName resolves the parent bridge name of a sysfs bridge port via
+// /sys/class/net/<port>/brport/bridge (falling back to /sys/class/net/<port>/master).
+func bridgeMasterName(sysNet, port string) string {
+	for _, rel := range []string{filepath.Join("brport", "bridge"), "master"} {
+		if target, err := os.Readlink(filepath.Join(sysNet, port, rel)); err == nil {
+			base := filepath.Base(target)
+			if base != "" && base != "." && base != "/" {
+				return base
+			}
+		}
+	}
+	return ""
+}
+
+// isCNIBridge filters brport/hairpin_mode checks to Kubernetes CNI bridges so
+// host/VM/Docker bridges (br0, virbr0, docker0) never false-alert.
+func isCNIBridge(bridge string) bool {
+	return bridge == "cni0" ||
+		bridge == "cbr0" ||
+		strings.HasPrefix(bridge, "flannel") ||
+		strings.HasPrefix(bridge, "lx")
 }

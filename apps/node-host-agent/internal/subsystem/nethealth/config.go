@@ -577,11 +577,7 @@ func (c *Config) applyDefaults() {
 		c.ipvsFile = filepath.Join(c.procRoot, "1", "net", "ip_vs")
 	}
 	if c.ifInet6File == "" {
-		if c.HostRoot != "" && c.HostRoot != "/" {
-			c.ifInet6File = filepath.Join(c.HostRoot, "proc", "1", "net", "if_inet6")
-		} else {
-			c.ifInet6File = filepath.Join(c.procRoot, "1", "net", "if_inet6")
-		}
+		c.ifInet6File = filepath.Join(c.procRoot, "1", "net", "if_inet6")
 	}
 	if c.ipv6AuditInterval <= 0 {
 		c.ipv6AuditInterval = defaultIPv6AuditInterval

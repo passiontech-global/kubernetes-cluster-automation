@@ -47,7 +47,17 @@ func TestKubeletEventedPLEGMetricsDeltaAndJournal(t *testing.T) {
 		t.Fatalf("degraded=%v want 0 when counters stable", got)
 	}
 
-	// Cycle 4: journal reports Evented PLEG disconnect -> degraded=1.
+	// Cycle 4: benign Evented PLEG startup/info log MUST NOT trigger degraded.
+	ce.JournalOnce = func() string {
+		return "I1227 kubelet: Evented PLEG starting event stream\nI1227 kubelet: Evented PLEG relist period set to 3m0s\n"
+	}
+	ce.JournalOK = func() bool { return true }
+	chk.Run(context.Background(), ce)
+	if got := promtest.ToFloat64(e.H.Deps.KubeletEventedPLEGDegraded); got != 0 {
+		t.Fatalf("benign Evented PLEG info logs false-positived degraded=%v, want 0", got)
+	}
+
+	// Cycle 5: journal reports Evented PLEG disconnect -> degraded=1.
 	ce.JournalOnce = func() string { return "E1227 kubelet: Evented PLEG stream disconnect: EOF" }
 	ce.JournalOK = func() bool { return true }
 	chk.Run(context.Background(), ce)

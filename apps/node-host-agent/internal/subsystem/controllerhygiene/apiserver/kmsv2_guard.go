@@ -71,10 +71,11 @@ func (c *KMSv2Check) Run(ctx context.Context) {
 	)
 	now := c.d.Cfg.Clock.Now()
 	if kmsConfigured || c.unconfiguredCheckedAt.IsZero() || now.Sub(c.unconfiguredCheckedAt) >= kmsUnconfiguredProbeInterval {
-		healthzConfigured, hzReasons = c.probeHealthzProviders(ctx, probeCount, kmsConfigured)
-		if !kmsConfigured && !healthzConfigured && len(hzReasons) == 0 {
+		var probed bool
+		healthzConfigured, hzReasons, probed = c.probeHealthzProviders(ctx, probeCount, kmsConfigured)
+		if !kmsConfigured && probed && !healthzConfigured && len(hzReasons) == 0 {
 			c.unconfiguredCheckedAt = now
-		} else {
+		} else if kmsConfigured || healthzConfigured || len(hzReasons) > 0 {
 			c.unconfiguredCheckedAt = time.Time{}
 		}
 	}
@@ -292,10 +293,10 @@ func (c *KMSv2Check) findEncryptionConfigFromK0sYAML() (string, error) {
 	return cfg.Spec.API.ExtraArgs["encryption-provider-config"], nil
 }
 
-func (c *KMSv2Check) probeHealthzProviders(ctx context.Context, count int, kmsConfigured bool) (configured bool, reasons []string) {
+func (c *KMSv2Check) probeHealthzProviders(ctx context.Context, count int, kmsConfigured bool) (configured bool, reasons []string, probed bool) {
 	client := c.d.EnsureClient()
 	if client == nil {
-		return false, nil
+		return false, nil, false
 	}
 	ep := c.d.Cfg.Hub.SelfAPI
 	if ep == "" {
@@ -305,7 +306,7 @@ func (c *KMSv2Check) probeHealthzProviders(ctx context.Context, count int, kmsCo
 	ep = strings.TrimPrefix(ep, "http://")
 	ep = strings.TrimSuffix(ep, "/")
 	if ep == "" {
-		return false, nil
+		return false, nil, false
 	}
 
 	timeout := kmsHealthzTimeout
@@ -329,6 +330,7 @@ func (c *KMSv2Check) probeHealthzProviders(ctx context.Context, count int, kmsCo
 			}
 			continue
 		}
+		probed = true
 		var body []byte
 		if !kmsConfigured && resp.StatusCode == http.StatusInternalServerError {
 			body, _ = io.ReadAll(io.LimitReader(resp.Body, kmsHealthzMaxRead))
@@ -358,5 +360,5 @@ func (c *KMSv2Check) probeHealthzProviders(ctx context.Context, count int, kmsCo
 			reasons = append(reasons, fmt.Sprintf("/healthz/kms-provider-%d HTTP %d", i, resp.StatusCode))
 		}
 	}
-	return configured, reasons
+	return configured, reasons, probed
 }

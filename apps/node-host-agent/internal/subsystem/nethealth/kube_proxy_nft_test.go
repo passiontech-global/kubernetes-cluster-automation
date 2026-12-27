@@ -53,6 +53,46 @@ func TestDetectKubeProxyNFTablesMode(t *testing.T) {
 	if hasKubeProxyNFTTable("table inet firewalld\ntable ip nat\n") {
 		t.Fatal("unexpected table ip kube-proxy match")
 	}
+
+	t.Run("detects mode nftables via --config YAML", func(t *testing.T) {
+		procCfg := t.TempDir()
+		pidDir := filepath.Join(procCfg, "5151")
+		cfgDir := filepath.Join(pidDir, "root", "var", "lib", "kube-proxy")
+		if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, "config.conf"),
+			[]byte("apiVersion: kubeproxy.config.k8s.io/v1alpha1\nkind: KubeProxyConfiguration\nmode: \"nftables\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pidDir, "cmdline"),
+			[]byte("/usr/local/bin/kube-proxy\x00--config=/var/lib/kube-proxy/config.conf\x00"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if !detectKubeProxyNFTablesMode(procCfg) {
+			t.Fatal("expected nftables kube-proxy detection via --config YAML to return true")
+		}
+	})
+
+	t.Run("ignores --config YAML when mode is iptables", func(t *testing.T) {
+		procCfg := t.TempDir()
+		pidDir := filepath.Join(procCfg, "5152")
+		cfgDir := filepath.Join(pidDir, "root", "var", "lib", "kube-proxy")
+		if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, "config.conf"),
+			[]byte("apiVersion: kubeproxy.config.k8s.io/v1alpha1\nkind: KubeProxyConfiguration\nmode: iptables\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pidDir, "cmdline"),
+			[]byte("/usr/local/bin/kube-proxy\x00--config\x00/var/lib/kube-proxy/config.conf\x00"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if detectKubeProxyNFTablesMode(procCfg) {
+			t.Fatal("expected iptables mode in --config YAML to return false")
+		}
+	})
 }
 
 func TestCheckKubeProxyNFTObserveAndOptInBounce(t *testing.T) {

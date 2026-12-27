@@ -545,3 +545,99 @@ func TestDialTCPHonorsEarlierCtxDeadline(t *testing.T) {
 	_ = client.Close()
 	_ = nc.Close()
 }
+
+// TestDialViaClosesLateDirectTCPIPConnOnTimeout verifies that when DialVia
+// times out against a live bastion (which answers keepalive promptly) and the
+// direct-tcpip open completes AFTER DialVia has returned, the late chanConn
+// is deterministically closed instead of leaking inside a buffered channel.
+func TestDialViaClosesLateDirectTCPIPConnOnTimeout(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+	srvCfg.AddHostKey(hostSigner)
+
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	releaseAccept := make(chan struct{})
+	closedCh := make(chan struct{}, 16)
+	go func() {
+		for {
+			nc, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				sconn, chans, reqs, err := ssh.NewServerConn(nc, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sconn.Close()
+				go func() {
+					for req := range reqs {
+						_ = req.Reply(true, nil)
+					}
+				}()
+				for ch := range chans {
+					if ch.ChannelType() != "direct-tcpip" {
+						_ = ch.Reject(ssh.Prohibited, "only direct-tcpip")
+						continue
+					}
+					go func(newCh ssh.NewChannel) {
+						<-releaseAccept
+						dconn, creqs, err := newCh.Accept()
+						if err != nil {
+							return
+						}
+						go ssh.DiscardRequests(creqs)
+						defer dconn.Close()
+						_, _ = io.Copy(io.Discard, dconn)
+						closedCh <- struct{}{}
+					}(ch)
+				}
+			}()
+		}
+	}()
+
+	cfg := dialTestConfig(t, nil)
+	cfg.Port = 22
+	cfg.Timeout = 80 * time.Millisecond
+
+	b, err := cfg.OpenBastion(context.Background(), "root@"+ln.Addr().String())
+	if err != nil {
+		t.Fatalf("OpenBastion: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+
+	// Run several iterations to catch any 50/50 buffered-channel race.
+	const iters = 6
+	for range iters {
+		_, err := cfg.DialVia(context.Background(), "root", "10.0.0.99", b)
+		if err == nil {
+			t.Fatal("expected DialVia timeout error")
+		}
+		if b.Closed() {
+			t.Fatal("healthy bastion must stay open when keepalive responds")
+		}
+	}
+
+	// Now unblock all delayed direct-tcpip Accepts; every late chanConn MUST
+	// be closed promptly by the abandoned goroutine.
+	close(releaseAccept)
+	for i := range iters {
+		select {
+		case <-closedCh:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("late direct-tcpip chanConn #%d leaked (not closed after DialVia timeout)", i+1)
+		}
+	}
+}

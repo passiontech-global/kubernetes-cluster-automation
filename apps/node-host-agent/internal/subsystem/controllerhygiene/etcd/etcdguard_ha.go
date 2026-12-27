@@ -40,8 +40,8 @@ const (
 	etcdLearnerLagMaxIndex      = uint64(100)
 	etcdLearnerLagMaxRev        = int64(100)
 	etcdDefragMaxWALFsyncP99Sec = 0.05
-	etcdMoveLeaderVerifyPolls   = 3
-	etcdMoveLeaderVerifyStep    = 200 * time.Millisecond
+	etcdMoveLeaderVerifyPolls   = 7
+	etcdMoveLeaderVerifyStep    = 250 * time.Millisecond
 )
 
 func (c *GuardCheck) etcdMembers(ctx context.Context) ([]etcdmaint.MemberInfo, error) {
@@ -100,9 +100,6 @@ func (c *GuardCheck) checkHAClusterHealthyForDefrag(
 	}
 	if st.isLearner {
 		return 0, false, "local member is a learner"
-	}
-	if p99, measured := c.walFsyncP99(); measured && p99 > etcdDefragMaxWALFsyncP99Sec {
-		return 0, false, fmt.Sprintf("WAL fsync p99=%.3fs > %.3fs", p99, etcdDefragMaxWALFsyncP99Sec)
 	}
 	healthEntries, err := c.etcdClusterHealth(ctx)
 	if err != nil {
@@ -521,36 +518,6 @@ func (c *GuardCheck) moveLeaderBeforeDefrag(ctx context.Context, st etcdStatusIn
 		"etcdguard: move-leader -> %s not confirmed via endpoint status (local member %s still leader) — aborting leader online defrag",
 		followerHex, etcdmaint.FormatMemberID(st.memberID)))
 	return false
-}
-
-// pickHealthyFollowerForMoveLeader returns the ID of a confirmed-healthy
-// voting follower, failing CLOSED (0) on any cluster health read error or when
-// no peer is explicitly confirmed healthy.
-func (c *GuardCheck) pickHealthyFollowerForMoveLeader(
-	ctx context.Context, st etcdStatusInfo, members []etcdmaint.MemberInfo,
-) uint64 {
-	if st.memberID == 0 || st.memberID != st.leader {
-		return 0
-	}
-	healthEntries, err := c.etcdClusterHealth(ctx)
-	if err != nil || len(healthEntries) == 0 {
-		return 0
-	}
-	healthByURL := make(map[string]etcdmaint.EndpointHealth, len(healthEntries))
-	for _, h := range healthEntries {
-		healthByURL[normalizeEndpointURL(h.Endpoint)] = h
-	}
-	for _, m := range members {
-		if m.IsLearner || m.ID == st.memberID {
-			continue
-		}
-		for _, cu := range m.ClientURLs {
-			if h, ok := healthByURL[normalizeEndpointURL(cu)]; ok && h.Health {
-				return m.ID
-			}
-		}
-	}
-	return 0
 }
 
 // waitNospaceHAStagger returns true if this member's deterministic sorted

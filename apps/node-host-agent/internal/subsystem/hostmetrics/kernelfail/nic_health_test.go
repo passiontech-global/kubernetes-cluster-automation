@@ -533,11 +533,16 @@ func TestNICEthtoolNegativeCacheAndCtxPropagation(t *testing.T) {
 		f := kfixture(t)
 		nf := seedNICFixture(t, f)
 		nf.setCounters(t, 1, 0, 0)
-		var calls int
+		var callsS, callsL int
 		var sawCanceled bool
 		f.r.deps.RunHostCmd = func(ctx context.Context, argv ...string) (string, error) {
-			if len(argv) >= 1 && argv[0] == "ethtool" {
-				calls++
+			if len(argv) >= 2 && argv[0] == "ethtool" {
+				switch argv[1] {
+				case "-S":
+					callsS++
+				case "-l":
+					callsL++
+				}
 				if ctx.Err() != nil {
 					sawCanceled = true
 					return "", ctx.Err()
@@ -552,12 +557,15 @@ func TestNICEthtoolNegativeCacheAndCtxPropagation(t *testing.T) {
 		if !sawCanceled {
 			t.Fatal("parent ctx cancellation did not propagate into ethtool call")
 		}
-		// Now run with live ctx returning unsupported -> cached for next tick.
+		// Now run with live ctx returning unsupported -> cached separately for -S and -l on next tick.
 		f.r.updateNICHealthCtx(context.Background())
 		nf.now = nf.now.Add(30 * time.Second)
 		f.r.updateNICHealthCtx(context.Background())
-		if calls != 2 {
-			t.Fatalf("expected 2 total calls (1 canceled + 1 unsupported cached), got %d", calls)
+		if callsS != 2 {
+			t.Fatalf("expected 2 ethtool -S calls (1 canceled + 1 unsupported cached), got %d", callsS)
+		}
+		if callsL != 1 {
+			t.Fatalf("expected 1 ethtool -l call (1 unsupported cached independently of -S), got %d", callsL)
 		}
 	})
 }

@@ -837,6 +837,7 @@ func runTier2Tests(t *testing.T, bin string) {
 		t.Run("KinedbRetentionPrunesOlderThan4Dumps", func(t *testing.T) {
 			t.Parallel()
 			sb := newReqSandbox(t, map[string]string{
+				"NODE_HOST_AGENT_STANDALONE":             "true",
 				"NODE_HOST_AGENT_ENABLE_KINEDB":          "true",
 				"NODE_HOST_AGENT_KINEDB_BACKUP_INTERVAL": "6h",
 			})
@@ -869,6 +870,7 @@ func runTier2Tests(t *testing.T, bin string) {
 		t.Run("KinedbInvalidMagicTriggersRegen", func(t *testing.T) {
 			t.Parallel()
 			sb := newReqSandbox(t, map[string]string{
+				"NODE_HOST_AGENT_STANDALONE":             "true",
 				"NODE_HOST_AGENT_ENABLE_KINEDB":          "true",
 				"NODE_HOST_AGENT_KINEDB_BACKUP_INTERVAL": "6h",
 			})
@@ -998,6 +1000,7 @@ exit 0
 		t.Run("KinedbLowFreeRatioSkipsBackup", func(t *testing.T) {
 			t.Parallel()
 			sb := newReqSandbox(t, map[string]string{
+				"NODE_HOST_AGENT_STANDALONE":             "true",
 				"NODE_HOST_AGENT_ENABLE_KINEDB":          "true",
 				"NODE_HOST_AGENT_KINEDB_BACKUP_INTERVAL": "6h",
 				"NHA_E2E_STATFS_FREE_RATIO":              "0.10",

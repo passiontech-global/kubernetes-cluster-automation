@@ -3,7 +3,9 @@ package runtime_test
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -64,17 +66,20 @@ func TestCgroupMemoryMaxLivelockObserveDefaultAndOptInEvict(t *testing.T) {
 	setupCgroupV2Root(t, cgRoot)
 	e.H.Cfg.Runtime.CgroupRoot = cgRoot
 
-	// MemTotal = 10 GiB (10485760 kB); sum(memory.min) = 9 GiB -> ratio 0.9 (> 0.80 warn).
+	// MemTotal = 10 GiB (10485760 kB); container scope under dirA has memory.min=5GiB
+	// and dirB has memory.min=4GiB -> effective sum 9 GiB (ratio 0.9 > 0.80 warn).
 	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "meminfo"), "MemTotal:       10485760 kB\nMemAvailable:    2097152 kB\n")
 	dirA := makePodSliceDir(t, cgRoot, wdepstest.UIDA)
 	dirB := makePodSliceDir(t, cgRoot, wdepstest.UIDB)
 	const giB = int64(1 << 30)
-	wdepstest.WriteFile(t, filepath.Join(dirA, "memory.min"), fmt.Sprintf("%d\n", 5*giB))
+	// Test child container scope memory.min walk alignment with hostmetrics/collect_memory_min.go.
+	wdepstest.WriteFile(t, filepath.Join(dirA, "memory.min"), "0\n")
+	wdepstest.WriteFile(t, filepath.Join(dirA, "cri-containerd-app.scope", "memory.min"), fmt.Sprintf("%d\n", 5*giB))
 	wdepstest.WriteFile(t, filepath.Join(dirB, "memory.min"), fmt.Sprintf("%d\n", 4*giB))
 
-	writeMemState := func(dir string, maxEv int64, fullAvg60 float64) {
+	writeMemState := func(dir string, maxEv, oomKill int64, fullAvg60 float64) {
 		wdepstest.WriteFile(t, filepath.Join(dir, "memory.events"),
-			fmt.Sprintf("low 0\nhigh 0\nmax %d\noom 0\noom_kill 0\n", maxEv))
+			fmt.Sprintf("low 0\nhigh 0\nmax %d\noom 0\noom_kill %d\n", maxEv, oomKill))
 		wdepstest.WriteFile(t, filepath.Join(dir, "memory.pressure"),
 			fmt.Sprintf("some avg10=50.00 avg60=%.2f avg300=40.00 total=100\nfull avg10=50.00 avg60=%.2f avg300=40.00 total=100\n", fullAvg60, fullAvg60))
 	}
@@ -88,33 +93,35 @@ func TestCgroupMemoryMaxLivelockObserveDefaultAndOptInEvict(t *testing.T) {
 		})
 	}
 
-	// Cycle 1: baseline establishes counters + memory.min ratio=0.9.
-	writeMemState(dirA, 10, 55.0)
-	writeMemState(dirB, 10, 55.0)
+	// Cycle 1: baseline establishes counters (dirB already has prior oom_kill=2,
+	// which MUST NOT blind future livelock detection when oom_kill stays unchanged).
+	writeMemState(dirA, 10, 0, 55.0)
+	writeMemState(dirB, 10, 2, 55.0)
 	runPass()
 	if got := promtest.ToFloat64(e.H.Deps.CgroupMemoryMaxLivelockPods); got != 0 {
 		t.Fatalf("baseline livelock pods=%v want 0", got)
 	}
-	if got := promtest.ToFloat64(e.H.Deps.KubepodsMemoryMinRatio); got < 0.89 || got > 0.91 {
-		t.Fatalf("KubepodsMemoryMinRatio=%v want ~0.9", got)
+	if !strings.Contains(e.LogLines(t), "memory.min=") {
+		t.Fatalf("expected memory.min overcommit suspect log from aligned container-scope walk:\n%s", e.LogLines(t))
 	}
 
-	// Cycle 2 (+1m): max grows with PSI full avg60 > 40% and oom_kill==0 -> starts 5m sustain timer.
+	// Cycle 2 (+1m): max grows with PSI full avg60 > 40% and oom_kill unchanged -> starts 5m sustain timer.
 	e.Now = e.Now.Add(1 * time.Minute)
-	writeMemState(dirA, 25, 55.0)
-	writeMemState(dirB, 25, 55.0)
+	writeMemState(dirA, 25, 0, 55.0)
+	writeMemState(dirB, 25, 2, 55.0)
 	runPass()
 	if got := promtest.ToFloat64(e.H.Deps.CgroupMemoryMaxLivelockPods); got != 0 {
 		t.Fatalf("livelock pods before 5m sustain=%v want 0", got)
 	}
 
-	// Cycle 3 (+6m total, >=5m sustained): default observe-only sets gauge=2, emits events, NEVER evicts.
+	// Cycle 3 (+6m total, >=5m sustained): default observe-only sets gauge=2 (including pod with prior oom_kill=2),
+	// emits per-UID events, NEVER evicts.
 	e.Now = e.Now.Add(5 * time.Minute)
-	writeMemState(dirA, 50, 55.0)
-	writeMemState(dirB, 50, 55.0)
+	writeMemState(dirA, 50, 0, 55.0)
+	writeMemState(dirB, 50, 2, 55.0)
 	runPass()
 	if got := promtest.ToFloat64(e.H.Deps.CgroupMemoryMaxLivelockPods); got != 2 {
-		t.Fatalf("sustained livelock pods=%v want 2", got)
+		t.Fatalf("sustained livelock pods=%v want 2 (including prior oom_kill>0 pod)", got)
 	}
 	if evs := wdepstest.EvictActions(e.CS); len(evs) != 0 {
 		t.Fatalf("observe-only default evicted pods: %v", evs)
@@ -123,12 +130,21 @@ func TestCgroupMemoryMaxLivelockObserveDefaultAndOptInEvict(t *testing.T) {
 	// Enable opt-in eviction: evicts Deployment pod web-1 (has ready sibling web-2), never StatefulSet db-0.
 	e.H.Cfg.Runtime.MemoryMaxLivelockEvictEnabled = true
 	e.Now = e.Now.Add(1 * time.Minute)
-	writeMemState(dirA, 80, 55.0)
-	writeMemState(dirB, 80, 55.0)
+	writeMemState(dirA, 80, 0, 55.0)
+	writeMemState(dirB, 80, 2, 55.0)
 	runPass()
 	evs := wdepstest.EvictActions(e.CS)
 	if len(evs) != 1 || evs[0] != "web-1" {
 		t.Fatalf("evictions=%v want [web-1]", evs)
+	}
+
+	// Verify expired last-memmax-livelock-event-<uid> state files are pruned after 30m cooldown.
+	e.Now = e.Now.Add(35 * time.Minute)
+	writeMemState(dirA, 80, 0, 5.0)
+	writeMemState(dirB, 80, 2, 5.0)
+	runPass()
+	if _, err := os.Stat(filepath.Join(e.StateDir, "last-memmax-livelock-event-"+wdepstest.UIDA)); !os.IsNotExist(err) {
+		t.Fatalf("expired per-UID livelock event budget file was not pruned: err=%v", err)
 	}
 }
 

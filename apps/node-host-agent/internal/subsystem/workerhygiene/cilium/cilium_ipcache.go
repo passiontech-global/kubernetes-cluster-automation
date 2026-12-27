@@ -119,9 +119,9 @@ func (c *CiliumIPCacheCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 
 	execID := fmt.Sprintf("nha-ipcache-%d-%d", now.UnixNano(), c.seq.Add(1))
 	c.lastProbeAt = now
-	out, err := c.d.Cfg.Seams.Ctr.ExecOut(ctx,
-		"k0s", "ctr", "-n", "k8s.io", "tasks", "exec", "--exec-id", execID, containerID,
-		"cilium-dbg", "bpf", "ipcache", "list")
+	out, err := c.d.Cfg.Seams.Ctr.ExecOut(ctx, c.d.Cfg.Seams.Ctr.CtrCLIArgv(
+		"tasks", "exec", "--exec-id", execID, containerID,
+		"cilium-dbg", "bpf", "ipcache", "list")...)
 	if err != nil {
 		c.d.State.SuspectLog(wdeps.CheckCiliumIPCache+"-exec-err",
 			fmt.Sprintf("suspect: cilium-ipcache exec failed: %v", err),

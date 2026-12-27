@@ -299,10 +299,6 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		Name: "node_host_agent_cgroup_memory_max_livelock_pods",
 		Help: "Count of pod cgroups under kubepods.slice experiencing sustained (>=5m) cgroup v2 memory.max direct-reclaim livelock (memory.events:max growth + PSI full avg60 > 40% + oom_kill unchanged).",
 	})
-	d.KubepodsMemoryMinRatio = prometheus.NewGauge(prometheus.GaugeOpts{
-		Name: "node_host_agent_kubepods_memory_min_ratio",
-		Help: "Ratio of sum(pod memory.min) across kubepods.slice to node MemTotal (>0.80 risks kswapd starvation).",
-	})
 	d.ContainerdDeprecationCount = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "node_host_agent_containerd_deprecation_count",
 		Help: "Count of containerd 2.x config deprecations (version=2, io.containerd.grpc.v1.cri, inline registry.mirrors) plus `ctr deprecations list` hits (observe-only).",
@@ -347,7 +343,7 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		d.NftablesRulesTotal, d.NftablesSetElementsTotal,
 		d.JournaldSuppressedMessages,
 		d.KubeletShutdownInhibitMismatch,
-		d.CgroupMemoryMaxLivelockPods, d.KubepodsMemoryMinRatio,
+		d.CgroupMemoryMaxLivelockPods,
 		d.ContainerdDeprecationCount, d.RegistryMirrorFallbackTotal,
 		d.KubeletEventedPLEGDegraded, d.RuntimeClassMissingHandlers,
 		d.BridgeHairpinDisabledPorts, d.HostResolvLoopRisk); err != nil {

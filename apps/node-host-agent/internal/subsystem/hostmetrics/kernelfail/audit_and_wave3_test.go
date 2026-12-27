@@ -368,18 +368,108 @@ func TestNICIRQSoftnetSkewAndRSSCollapseObserveOnly(t *testing.T) {
 	if nicLatchSet(f.r) {
 		t.Fatal("observe-only NIC IRQ skew armed HostNetworkProblems latch")
 	}
-	promBytes, err := os.ReadFile(filepath.Join(textDir, nicHealthPromName))
-	if err != nil {
-		t.Fatalf("read nic health prom: %v", err)
-	}
-	promStr := string(promBytes)
-	for _, want := range []string{
-		`node_host_agent_nic_irq_cpu_skew_ratio{iface="eth0"}`,
-		`node_host_agent_nic_rss_queue_collapsed{iface="eth0"} 1`,
-		`node_host_agent_ksoftirqd_cpu_max_ratio`,
-	} {
-		if !strings.Contains(promStr, want) {
-			t.Fatalf("missing %q in %s:\n%s", want, nicHealthPromName, promStr)
+	// NIC skew metrics MUST NOT be emitted into node-agent-nic-health.prom
+	// (hostmetrics/collect_nic_skew.go is the single emitter for both :9115/metrics
+	// and standalone node-watchdog.prom; duplicating them breaks node_exporter textfile scrape).
+	if promBytes, err := os.ReadFile(filepath.Join(textDir, nicHealthPromName)); err == nil {
+		promStr := string(promBytes)
+		for _, forbidden := range []string{
+			"node_host_agent_nic_irq_cpu_skew_ratio",
+			"node_host_agent_nic_rss_queue_collapsed",
+			"node_host_agent_ksoftirqd_cpu_max_ratio",
+		} {
+			if strings.Contains(promStr, forbidden) {
+				t.Fatalf("duplicate skew metric %q must not appear in %s:\n%s", forbidden, nicHealthPromName, promStr)
+			}
 		}
 	}
+}
+
+func TestNICDeviceIDsVirtioAndParentPCI(t *testing.T) {
+	t.Run("virtio_net_matches_virtio_irqs_and_parent_pci_without_prefix_collision", func(t *testing.T) {
+		root := t.TempDir()
+		pciDev := filepath.Join(root, "sys", "devices", "pci0000:00", "0000:00:03.0", "virtio1")
+		if err := os.MkdirAll(pciDev, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sysNet := filepath.Join(root, "sys", "class", "net")
+		if err := os.MkdirAll(filepath.Join(sysNet, "ens3"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(pciDev, filepath.Join(sysNet, "ens3", "device")); err != nil {
+			t.Fatal(err)
+		}
+
+		ids := nicDeviceIDs(sysNet, "ens3")
+		if len(ids) < 2 || ids[0] != "virtio1" || ids[1] != "0000:00:03.0" {
+			t.Fatalf("nicDeviceIDs = %v, want [virtio1 0000:00:03.0]", ids)
+		}
+		if got := nicPCISlot(sysNet, "ens3"); got != "virtio1" {
+			t.Fatalf("nicPCISlot = %q, want virtio1", got)
+		}
+
+		interrupts := "" +
+			"           CPU0       CPU1\n" +
+			" 24:        500         50   PCI-MSI 49153-edge      virtio1-input.0\n" +
+			" 25:        100        900   PCI-MSI 49154-edge      virtio10-input.0\n" +
+			" 26:         40         10   PCI-MSI 49155-edge      0000:00:03.0-misc\n"
+		perCPU, n, ok := parseProcInterruptsForIDs(interrupts, "ens3", ids)
+		if !ok || n != 2 {
+			t.Fatalf("parseProcInterruptsForIDs ok=%v n=%d", ok, n)
+		}
+		// Should sum IRQ 24 (virtio1-input.0) + IRQ 26 (parent PCI 0000:00:03.0),
+		// and NOT include IRQ 25 (virtio10-input.0).
+		if perCPU[0] != 540 || perCPU[1] != 60 {
+			t.Fatalf("perCPU = %v, want [540 60]", perCPU)
+		}
+	})
+
+	t.Run("ethtool_S_unsupported_does_not_block_ethtool_l_and_ksoftirqd_rediscovery_persists", func(t *testing.T) {
+		f := kfixture(t)
+		nf := seedNICFixture(t, f)
+		nf.setCounters(t, 1, 0, 0)
+		f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
+			if len(argv) >= 2 && argv[0] == "ethtool" && argv[1] == "-S" {
+				return "no stats available", os.ErrInvalid
+			}
+			if len(argv) >= 2 && argv[0] == "ethtool" && argv[1] == "-l" {
+				return "Channel parameters for eth0:\nPre-set maximums:\nCombined:\t4\nCurrent hardware settings:\nCombined:\t1\n", nil
+			}
+			return "", nil
+		}
+		// Seed initial ksoftirqd PID 14 for cpu0, then replace it with PID 24
+		// inside ksoftirqdPIDRefreshInterval so cache invalidates & rediscovers.
+		procDir := f.r.deps.ProcRoot
+		if err := os.MkdirAll(filepath.Join(procDir, "14"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(procDir, "14", "stat"),
+			[]byte("14 (ksoftirqd/0) S 2 0 0 0 -1 69238880 0 0 0 0 10 20 0 0 20 0 1 0 100 0 0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		f.r.updateNICHealthCtx(context.Background())
+		snap := f.r.LatestNICSkew()
+		if !snap.ChannelsReadable || !snap.RSSQueueCollapsed {
+			t.Fatalf("ethtool -l was blocked by ethtool -S unsupported: %+v", snap)
+		}
+
+		// Replace ksoftirqd/0 PID 14 -> PID 24 within 30s (< ksoftirqdPIDRefreshInterval).
+		_ = os.RemoveAll(filepath.Join(procDir, "14"))
+		if err := os.MkdirAll(filepath.Join(procDir, "24"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(procDir, "24", "stat"),
+			[]byte("24 (ksoftirqd/0) S 2 0 0 0 -1 69238880 0 0 0 0 15 25 0 0 20 0 1 0 200 0 0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		nf.now = nf.now.Add(30 * time.Second)
+		f.r.updateNICHealthCtx(context.Background())
+		f.r.nicSkew.mu.Lock()
+		gotPID := f.r.nicSkew.ksoftirqdPIDs[0].pid
+		f.r.nicSkew.mu.Unlock()
+		if gotPID != "24" {
+			t.Fatalf("rediscovered ksoftirqd/0 PID not persisted: got %q, want \"24\"", gotPID)
+		}
+	})
 }

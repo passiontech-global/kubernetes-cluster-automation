@@ -18,9 +18,26 @@ func TestKubeletHairpinModeAudit(t *testing.T) {
 	sysNet := t.TempDir()
 	e.H.Cfg.SysClassNet = sysNet
 
-	// veth0 disabled (counted), veth1 enabled (ignored), lo disabled (ignored), eth0 not a bridge port (ignored).
+	// veth0 on cni0 disabled (counted), veth1 on cni0 enabled (ignored),
+	// vnet0 on virbr0 and vethd on docker0 disabled (non-CNI bridges -> ignored),
+	// lo disabled (ignored), eth0 not a bridge port (ignored).
+	linkBridge := func(port, bridge string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(sysNet, port, "brport"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("../../"+bridge, filepath.Join(sysNet, port, "brport", "bridge")); err != nil {
+			t.Fatal(err)
+		}
+	}
 	wdepstest.WriteFile(t, filepath.Join(sysNet, "veth0", "brport", "hairpin_mode"), "0\n")
+	linkBridge("veth0", "cni0")
 	wdepstest.WriteFile(t, filepath.Join(sysNet, "veth1", "brport", "hairpin_mode"), "1\n")
+	linkBridge("veth1", "cni0")
+	wdepstest.WriteFile(t, filepath.Join(sysNet, "vnet0", "brport", "hairpin_mode"), "0\n")
+	linkBridge("vnet0", "virbr0")
+	wdepstest.WriteFile(t, filepath.Join(sysNet, "vethd", "brport", "hairpin_mode"), "0\n")
+	linkBridge("vethd", "docker0")
 	wdepstest.WriteFile(t, filepath.Join(sysNet, "lo", "brport", "hairpin_mode"), "0\n")
 	if err := os.MkdirAll(filepath.Join(sysNet, "eth0"), 0o755); err != nil {
 		t.Fatal(err)

@@ -339,7 +339,7 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 	})
 	d.EtcdMVCCCompactionStall = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "node_host_agent_etcd_mvcc_compaction_lag_stalled",
-		Help: "1 when embedded-etcd MVCC compaction keys counter has stalled across >=3 consecutive cycles while revisions advanced (observe-only).",
+		Help: "1 when embedded-etcd MVCC compaction keys counter has stalled for >=15m while revisions advanced (observe-only).",
 	})
 
 	h := &Hygiene{Deps: d}

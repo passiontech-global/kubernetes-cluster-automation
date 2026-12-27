@@ -430,10 +430,13 @@ func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, 
 	}
 
 	now := p.cfg.Clock.Now()
-	graceAge := min(cfg.BunGraceAge, cfg.BunMaxAge)
+	graceAge := cfg.BunGraceAge
 	if graceAge < 0 {
 		graceAge = 0
 	}
+	// Never let age-out prune entries younger than BunGraceAge (e.g. under
+	// DiskCrit where BunMaxAge collapses to 5m while BunGraceAge holds >=15m).
+	bunMaxAge := max(cfg.BunMaxAge, graceAge)
 
 	entries, err := fs.ReadDir(bunRoot.FS(), ".")
 	if err != nil {
@@ -501,7 +504,7 @@ func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, 
 					subSz, newest, inUse = bunPkgUsageRoot(ctx, sub, sInfo.ModTime())
 					_ = sub.Close()
 				}
-				if !inUse && now.Sub(newest) > cfg.BunMaxAge {
+				if !inUse && now.Sub(newest) > bunMaxAge {
 					if removeTreeRootCtx(ctx, dirRoot, sName) == nil {
 						ageDeleted++
 						ageFreed += int64(subSz)
@@ -512,7 +515,7 @@ func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, 
 				continue
 			}
 			blocks := entryBlocks(sInfo)
-			if sInfo.Mode().IsRegular() && now.Sub(sInfo.ModTime()) > cfg.BunMaxAge {
+			if sInfo.Mode().IsRegular() && now.Sub(sInfo.ModTime()) > bunMaxAge {
 				if unlinkRootNoFollow(dirRoot, sName, 0) == nil {
 					ageDeleted++
 					ageFreed += int64(blocks)
@@ -556,7 +559,7 @@ func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, 
 				})
 				continue
 			}
-			if now.Sub(info.ModTime()) > cfg.BunMaxAge {
+			if now.Sub(info.ModTime()) > bunMaxAge {
 				if unlinkRootNoFollow(bunRoot, name, 0) == nil {
 					ageDeleted++
 					ageFreed += int64(blocks)
@@ -581,7 +584,7 @@ func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, 
 			ageFreed += freed
 
 		case strings.HasPrefix(name, ".bunx-"):
-			surv, bxCands, del, freed := p.pruneBunxDirRoot(ctx, bunRoot, name, cfg.BunMaxAge, cfg.NodeDepsLockAge, now)
+			surv, bxCands, del, freed := p.pruneBunxDirRoot(ctx, bunRoot, name, bunMaxAge, cfg.NodeDepsLockAge, now)
 			totalBytes += surv
 			ageDeleted += del
 			ageFreed += freed
@@ -653,7 +656,7 @@ func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, 
 					}
 					if !sInfo.IsDir() {
 						blocks := entryBlocks(sInfo)
-						if sInfo.Mode().IsRegular() && now.Sub(sInfo.ModTime()) > cfg.BunMaxAge {
+						if sInfo.Mode().IsRegular() && now.Sub(sInfo.ModTime()) > bunMaxAge {
 							if unlinkRootNoFollow(scopeRoot, subName, 0) == nil {
 								ageDeleted++
 								ageFreed += int64(blocks)
@@ -673,7 +676,7 @@ func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, 
 						}
 						rel := path.Join(name, subName)
 						symRel := bunCompanionSymlinkRel(name, subName)
-						if !inUse && now.Sub(newest) > cfg.BunMaxAge {
+						if !inUse && now.Sub(newest) > bunMaxAge {
 							if removeTreeRootCtx(ctx, scopeRoot, subName) == nil {
 								ageDeleted++
 								ageFreed += int64(pkgBytes)
@@ -713,7 +716,7 @@ func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, 
 			return cmp.Compare(b.relPath, a.relPath)
 		})
 		for _, rt := range bunRuntimes[1:] {
-			if now.Sub(rt.modTime) > cfg.BunMaxAge {
+			if now.Sub(rt.modTime) > bunMaxAge {
 				if unlinkRootNoFollow(bunRoot, rt.relPath, 0) == nil {
 					ageDeleted++
 					ageFreed += rt.size

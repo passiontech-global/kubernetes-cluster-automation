@@ -18,15 +18,15 @@ import (
 )
 
 const (
-	etcdQuorumPromFile           = "node-agent-etcd-quorum.prom"
-	etcdQuorumConfirmCycles      = 3
-	etcdLeaderChangeWindow       = 10 * time.Minute
-	etcdLeaderChangeStormMin     = 3
-	etcdCompactionPauseWarnSec   = 0.5
-	etcdCompactionConfirmCycles  = 2
-	etcdCompactionLagStallCycles = 3
-	logKeyEtcdMVCCCompactionSlow = "etcd-mvcc-compaction-pause"
-	logKeyEtcdMVCCCompactionLag  = "etcd-mvcc-compaction-lag"
+	etcdQuorumPromFile             = "node-agent-etcd-quorum.prom"
+	etcdQuorumConfirmCycles        = 3
+	etcdLeaderChangeWindow         = 10 * time.Minute
+	etcdLeaderChangeStormMin       = 3
+	etcdCompactionPauseWarnSec     = 0.5
+	etcdCompactionConfirmCycles    = 2
+	etcdCompactionLagStallDuration = 15 * time.Minute
+	logKeyEtcdMVCCCompactionSlow   = "etcd-mvcc-compaction-pause"
+	logKeyEtcdMVCCCompactionLag    = "etcd-mvcc-compaction-lag"
 )
 
 var (
@@ -71,7 +71,8 @@ type quorumTracker struct {
 	hasPrevCompactKeys bool
 	prevCompactKeys    float64
 	prevCompactRev     int64
-	compactStallStreak int
+	compactLastAdvance time.Time
+	compactRevAdvanced bool
 	compactLagStalled  bool
 
 	fsyncHighStreak int
@@ -171,23 +172,27 @@ func (c *GuardCheck) evalQuorumAndMetrics(ctx context.Context, st etcdStatusInfo
 		c.d.EtcdMVCCCompactionPauseSec.Set(-1)
 	}
 
-	// Wave 3 P1 #2: observe-only MVCC compaction keys stall detection across
-	// >=3 consecutive cycles while etcd revisions continue to advance.
+	// Wave 3 P1 #2: observe-only MVCC compaction keys stall detection gated on
+	// wall-clock time since last compaction_keys_total advance (>=15m, 3x the
+	// default 5m --etcd-compaction-interval) while etcd revisions advance.
 	if hasCompactKeys {
 		if !c.qt.hasPrevCompactKeys || compactKeys < c.qt.prevCompactKeys || st.revision < c.qt.prevCompactRev {
 			c.qt.hasPrevCompactKeys = true
 			c.qt.prevCompactKeys = compactKeys
 			c.qt.prevCompactRev = st.revision
-			c.qt.compactStallStreak = 0
+			c.qt.compactLastAdvance = now
+			c.qt.compactRevAdvanced = false
 		} else if compactKeys > c.qt.prevCompactKeys {
 			c.qt.prevCompactKeys = compactKeys
 			c.qt.prevCompactRev = st.revision
-			c.qt.compactStallStreak = 0
+			c.qt.compactLastAdvance = now
+			c.qt.compactRevAdvanced = false
 		} else if st.revision > c.qt.prevCompactRev {
 			c.qt.prevCompactRev = st.revision
-			c.qt.compactStallStreak++
+			c.qt.compactRevAdvanced = true
 		}
-		c.qt.compactLagStalled = c.qt.compactStallStreak >= etcdCompactionLagStallCycles
+		stalledFor := now.Sub(c.qt.compactLastAdvance)
+		c.qt.compactLagStalled = c.qt.compactRevAdvanced && stalledFor >= etcdCompactionLagStallDuration
 		if c.d.EtcdMVCCCompactionStall != nil {
 			if c.qt.compactLagStalled {
 				c.d.EtcdMVCCCompactionStall.Set(1)
@@ -197,8 +202,8 @@ func (c *GuardCheck) evalQuorumAndMetrics(ctx context.Context, st etcdStatusInfo
 		}
 		if c.qt.compactLagStalled {
 			c.d.State.SuspectLog(logKeyEtcdMVCCCompactionLag, fmt.Sprintf(
-				"suspect: embedded etcd MVCC compaction stalled (compaction_keys_total=%.0f unchanged across %d cycles while revision=%d advanced; observe-only)",
-				compactKeys, c.qt.compactStallStreak, st.revision),
+				"suspect: embedded etcd MVCC compaction stalled (compaction_keys_total=%.0f unchanged for %s while revision=%d advanced; observe-only)",
+				compactKeys, stalledFor.Truncate(time.Second), st.revision),
 				c.d.Cfg.SuspectLogCadence)
 		}
 	}
@@ -348,7 +353,7 @@ func (c *GuardCheck) emitQuorumTextfile(isLearner, corrupt, alarmReadOK,
 	} else {
 		b.Header("node_host_agent_etcd_mvcc_compaction_pause_seconds", compactHelp)
 	}
-	stallHelp := "1 when embedded-etcd MVCC compaction keys counter has stalled across >=3 consecutive cycles while revisions advanced (observe-only)."
+	stallHelp := "1 when embedded-etcd MVCC compaction keys counter has stalled for >=15m while revisions advanced (observe-only)."
 	if compactKeysSeen {
 		v := 0.0
 		if compactLagStalled {

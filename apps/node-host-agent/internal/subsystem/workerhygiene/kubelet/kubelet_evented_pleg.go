@@ -23,7 +23,7 @@ import (
 
 const eventedPLEGEventCooldown = 30 * time.Minute
 
-var eventedPLEGJournalRe = regexp.MustCompile(`(?i)evented\s*pleg.*(error|disconnect|stream|fallback|relist|eof)`)
+var eventedPLEGJournalRe = regexp.MustCompile(`(?i)evented\s*pleg.*(error|disconnect|eof|fallback|failed|watch.*closed|stream.*(?:closed|broken|reset|ended|terminated))`)
 
 // EventedPLEGCheck observes kubelet EventedPLEG connection/discard stream
 // errors via kubelet /metrics and journald. Strictly observe-only.

@@ -88,8 +88,11 @@ func TestCCMLeaseLossDrainArbitrationRespectsOtherOwner(t *testing.T) {
 	if strings.Contains(gotCmds, "enable server api_local_back/ctl-01") {
 		t.Fatalf("must NOT enable primary while apiprober owns lock:\n%s", gotCmds)
 	}
-	if !strings.Contains(gotCmds, "enable server konnectivity_local_back/ctl-01") {
-		t.Fatalf("expected companion with 0 remaining owners to re-enable:\n%s", gotCmds)
+	if strings.Contains(gotCmds, "enable server konnectivity_local_back/ctl-01") {
+		t.Fatalf("must NOT enable companion while apiprober still holds primary:\n%s", gotCmds)
+	}
+	if got := ledger.Owners("konnectivity_local_back", "ctl-01"); len(got) != 0 {
+		t.Fatalf("expected ccm_lease_loss to release companion claim while primary held, got %v", got)
 	}
 	if got := ledger.Owners("api_local_back", "ctl-01"); !slices.Equal(got, []string{hoststate.HAProxyOwnerAPIProber}) {
 		t.Fatalf("remaining primary owners=%v want [apiprober]", got)

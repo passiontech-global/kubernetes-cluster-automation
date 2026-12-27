@@ -261,15 +261,33 @@ func (s *Ctr) ctrHostSocket() string {
 	}
 	sock := strings.TrimSpace(fsx.HostSidePath(s.Client.socket))
 	if sock == "" || sock == defaultK0sHostCtrSocket ||
-		strings.HasSuffix(sock, defaultK0sHostCtrSocket) ||
 		strings.HasPrefix(sock, "-") || hasControlChars(sock) {
 		return ""
 	}
 	return sock
 }
 
-func (s *Ctr) ctrCLIArgv(args ...string) []string {
+// CtrCLIArgv builds `k0s ctr [--address <sock>] -n k8s.io <args...>` for CLI
+// subcommands operating inside the Kubernetes containerd namespace.
+func (s *Ctr) CtrCLIArgv(args ...string) []string {
 	return s.ctrCLIArgvFlag("-n", args...)
+}
+
+// CtrCLIArgvGlobal builds `k0s ctr [--address <sock>] <args...>` for global
+// containerd CLI subcommands (such as `deprecations list`) that do not take
+// a namespace flag.
+func (s *Ctr) CtrCLIArgvGlobal(args ...string) []string {
+	argv := make([]string, 0, len(args)+4)
+	argv = append(argv, "k0s", "ctr")
+	if sock := s.ctrHostSocket(); sock != "" {
+		argv = append(argv, "--address", sock)
+	}
+	argv = append(argv, args...)
+	return argv
+}
+
+func (s *Ctr) ctrCLIArgv(args ...string) []string {
+	return s.CtrCLIArgv(args...)
 }
 
 func (s *Ctr) ctrCLIArgvFlag(nsFlag string, args ...string) []string {

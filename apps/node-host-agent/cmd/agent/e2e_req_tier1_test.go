@@ -784,7 +784,8 @@ func runTier1Tests(t *testing.T, bin string) {
 				if err != nil {
 					return err
 				}
-				want := "k0s ctr --namespace k8s.io images rm --sync -- registry.example.com/app:v1"
+				want := fmt.Sprintf("k0s ctr --address %s --namespace k8s.io images rm --sync -- registry.example.com/app:v1",
+					sb.envMap["NODE_HOST_AGENT_CONTAINERD_SOCKET"])
 				if !strings.Contains(string(b), want) {
 					return fmt.Errorf("toolLog missing %q:\n%s", want, string(b))
 				}
@@ -830,7 +831,9 @@ func runTier1Tests(t *testing.T, bin string) {
 				return nil
 			})
 			b, _ := os.ReadFile(sb.toolLog)
-			got := strings.Count("\n"+string(b), "\nk0s ctr --namespace k8s.io images rm --sync -- registry.example.com/badarch:v2")
+			wantLine := fmt.Sprintf("\nk0s ctr --address %s --namespace k8s.io images rm --sync -- registry.example.com/badarch:v2",
+				sb.envMap["NODE_HOST_AGENT_CONTAINERD_SOCKET"])
+			got := strings.Count("\n"+string(b), wantLine)
 			if got != 1 {
 				t.Fatalf("expected 1 deduped RmImage invocation with --, got %d in:\n%s", got, string(b))
 			}
@@ -1035,6 +1038,7 @@ func runTier1Tests(t *testing.T, bin string) {
 		t.Run("KinedbBackupDir0700AndDump0600", func(t *testing.T) {
 			t.Parallel()
 			sb := newReqSandbox(t, map[string]string{
+				"NODE_HOST_AGENT_STANDALONE":             "true",
 				"NODE_HOST_AGENT_ENABLE_KINEDB":          "true",
 				"NODE_HOST_AGENT_KINEDB_BACKUP_INTERVAL": "6h",
 			})
@@ -1084,6 +1088,7 @@ func runTier1Tests(t *testing.T, bin string) {
 		t.Run("KinedbPgDumpFailureCleansTmpWithoutCancel", func(t *testing.T) {
 			t.Parallel()
 			sb := newReqSandbox(t, map[string]string{
+				"NODE_HOST_AGENT_STANDALONE":    "true",
 				"NODE_HOST_AGENT_ENABLE_KINEDB": "true",
 			})
 			backupDir := filepath.Join(sb.hostroot, "var", "backups", "kine")
@@ -1113,6 +1118,7 @@ func runTier1Tests(t *testing.T, bin string) {
 		t.Run("KinedbSIGTERMRunsWithoutCancelCleanup", func(t *testing.T) {
 			t.Parallel()
 			sb := newReqSandbox(t, map[string]string{
+				"NODE_HOST_AGENT_STANDALONE":    "true",
 				"NODE_HOST_AGENT_ENABLE_KINEDB": "true",
 			})
 			envFile := filepath.Join(sb.hostroot, "opt", "apps", "postgres", ".env")

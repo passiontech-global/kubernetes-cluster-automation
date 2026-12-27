@@ -20,7 +20,7 @@ const (
 )
 
 var (
-	reKubeletShutdownGrace = regexp.MustCompile(`(?m)^\s*shutdownGracePeriod\s*:\s*["']?([0-9]+[smhSMH0-9]*)["']?\s*$`)
+	reKubeletShutdownGrace = regexp.MustCompile(`(?m)^\s*shutdownGracePeriod\s*:\s*["']?([0-9]+[smhSMH0-9]*)["']?\s*(?:#.*)?$`)
 )
 
 // kubeletShutdownGraceSec reads kubelet's configured shutdownGracePeriod

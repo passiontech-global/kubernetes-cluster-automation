@@ -303,7 +303,6 @@ type Deps struct {
 	// Wave 3 (2026 incidents) observe-only posture & livelock metrics.
 	KubeletShutdownInhibitMismatch prometheus.Gauge
 	CgroupMemoryMaxLivelockPods    prometheus.Gauge
-	KubepodsMemoryMinRatio         prometheus.Gauge
 	ContainerdDeprecationCount     prometheus.Gauge
 	RegistryMirrorFallbackTotal    *prometheus.CounterVec // mirror
 	KubeletEventedPLEGDegraded     prometheus.Gauge

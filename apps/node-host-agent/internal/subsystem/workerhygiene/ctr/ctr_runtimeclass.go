@@ -11,7 +11,6 @@ package ctr
 import (
 	"context"
 	"fmt"
-	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -151,21 +150,20 @@ func (c *RuntimeClassCheck) nodeLabels(ctx context.Context) map[string]string {
 }
 
 func (c *RuntimeClassCheck) configuredHandlers() (map[string]bool, bool) {
-	for _, p := range containerdConfigCandidates(c.d.Cfg.Ctr.ConfigPath) {
-		b, err := os.ReadFile(p) // #nosec G304 -- configured host containerd config path
-		if err != nil {
-			continue
-		}
-		return ParseContainerdRuntimeHandlers(string(b)), true
+	text, ok := readContainerdConfigWithImports(c.d.Cfg.Ctr.ConfigPath, c.d.Cfg.HostRoot)
+	if !ok {
+		return nil, false
 	}
-	return nil, false
+	return ParseContainerdRuntimeHandlers(text), true
 }
 
 // ParseContainerdRuntimeHandlers extracts configured CRI runtime handler names
-// from containerd config.toml (`[plugins.*.runtimes.<handler>]`).
+// from containerd config.toml (`[plugins.*.runtimes.<handler>]`), ignoring `#`
+// TOML comments.
 func ParseContainerdRuntimeHandlers(tomlText string) map[string]bool {
+	cleaned := stripTOMLComments(tomlText)
 	handlers := map[string]bool{"runc": true}
-	for _, m := range ctrRuntimeHandlerRe.FindAllStringSubmatch(tomlText, -1) {
+	for _, m := range ctrRuntimeHandlerRe.FindAllStringSubmatch(cleaned, -1) {
 		if len(m) >= 2 && m[1] != "" {
 			handlers[m[1]] = true
 		}

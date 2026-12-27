@@ -369,6 +369,14 @@ func (c *GuardCheck) maybeFragDefrag(ctx context.Context, st etcdStatusInfo, aer
 		return
 	}
 
+	if p99, measured := c.walFsyncP99(); measured && p99 > etcdDefragMaxWALFsyncP99Sec {
+		c.d.State.AppendLogWarn(fmt.Sprintf(
+			"etcdguard: blocking proactive frag defrag — WAL fsync p99=%.3fs > %.3fs",
+			p99, etcdDefragMaxWALFsyncP99Sec))
+		c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "fsync_high").Inc()
+		return
+	}
+
 	members, merr := c.etcdMembers(ctx)
 	if merr != nil || len(members) == 0 {
 		c.d.State.AppendLogWarn(fmt.Sprintf(
@@ -414,13 +422,6 @@ func (c *GuardCheck) maybeFragDefrag(ctx context.Context, st etcdStatusInfo, aer
 		}
 	} else {
 		c.resetLeaderDeferCycle()
-		if p99, measured := c.walFsyncP99(); measured && p99 > etcdDefragMaxWALFsyncP99Sec {
-			c.d.State.AppendLogWarn(fmt.Sprintf(
-				"etcdguard: blocking proactive frag defrag — WAL fsync p99=%.3fs > %.3fs",
-				p99, etcdDefragMaxWALFsyncP99Sec))
-			c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "fsync_high").Inc()
-			return
-		}
 	}
 
 	gctx, gcancel := context.WithTimeout(ctx, cdeps.DefaultEtcdGuardBudget)

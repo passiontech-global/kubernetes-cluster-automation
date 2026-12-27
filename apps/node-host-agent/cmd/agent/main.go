@@ -169,9 +169,14 @@ func buildAgentConfig(cfg agent.Config, standaloneFlag bool) (agent.Config, wire
 	reg := prometheus.NewRegistry()
 
 	// Host root: "/host" in the DaemonSet (host fs bind-mounted),
-	// "/" for the standalone systemd binary on the host itself.
-	hostRoot := strings.TrimRight(envx.String(envnames.EnvHostRoot, "/host"), "/")
-	if hostRoot == "" || standalone {
+	// "/" for the standalone systemd binary on the host itself (unless
+	// NODE_HOST_AGENT_HOST_ROOT is explicitly overridden).
+	rawHostRoot := envx.String(envnames.EnvHostRoot, "/host")
+	if standalone && os.Getenv(envnames.EnvHostRoot) == "" {
+		rawHostRoot = "/"
+	}
+	hostRoot := strings.TrimRight(rawHostRoot, "/")
+	if hostRoot == "" {
 		hostRoot = "/"
 	}
 	hostPath := func(p string) string {

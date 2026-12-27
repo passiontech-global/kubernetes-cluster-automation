@@ -170,7 +170,7 @@ func (c *Collector) walkLocalPVDirsCtx(ctx context.Context) map[string]int64 {
 	out := map[string]int64{}
 	for _, e := range entries {
 		if ctx != nil && ctx.Err() != nil {
-			break
+			return nil
 		}
 		if !e.IsDir() || !strings.HasPrefix(e.Name(), "pvc-") {
 			continue
@@ -185,6 +185,9 @@ func (c *Collector) walkLocalPVDirsCtx(ctx context.Context) map[string]int64 {
 		if c.cfg.reclaimSlabFn != nil {
 			c.cfg.reclaimSlabFn()
 		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil
 	}
 	return out
 }

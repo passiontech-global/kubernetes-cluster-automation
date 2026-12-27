@@ -479,6 +479,12 @@ func TestSystemdUnitPrevRollbackGuard(t *testing.T) {
 	if strings.Contains(readyzProbeScript, "8091") {
 		t.Fatalf("readyzProbeScript must not fall back to :8091: %s", readyzProbeScript)
 	}
+	if !strings.Contains(readyzProbeScript, "timeout 5") || !strings.Contains(readyzProbeScript, "wget -q -T 5") {
+		t.Fatalf("readyzProbeScript must bound /dev/tcp with timeout and handle BusyBox wget: %s", readyzProbeScript)
+	}
+	if !strings.Contains(u, "timeout 1") {
+		t.Fatalf("rendered unit ExecStartPost /dev/tcp fallback must include timeout 1:\n%s", u)
+	}
 }
 
 func extractUnitExecCmd(t *testing.T, unit, key string) string {

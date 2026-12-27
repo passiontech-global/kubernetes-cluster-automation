@@ -100,7 +100,7 @@ func (c *UnlinkedOpenFilesCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckUnlinkedOpenFiles, "ok")
 		return
 	}
-	total, count, holderBytes, holderPids, holderIdents, holderUnitKeys, sweepOK := c.sweep(e)
+	total, count, holderBytes, holderPids, holderIdents, holderUnitKeys, unitBytes, sweepOK := c.sweep(e)
 	if !sweepOK {
 		c.d.CycleResult(wdeps.CheckUnlinkedOpenFiles, "inconclusive")
 		return
@@ -112,12 +112,9 @@ func (c *UnlinkedOpenFilesCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckUnlinkedOpenFiles, "ok")
 		return
 	}
-	// Evaluate the 512MiB threshold per pod/PID unit rather than summing
-	// across unrelated PIDs so two moderate holders never trigger SIGHUP.
-	unitBytes := make(map[string]int64, len(holderPids))
-	for _, pid := range holderPids {
-		unitBytes[holderUnitKeys[pid]] += holderBytes[pid]
-	}
+	// Evaluate the 512MiB threshold per pod/PID unit (already deduped by
+	// (dev, ino) per unitKey in sweep so sibling PIDs sharing one deleted
+	// inode are never double-counted).
 	var eligiblePids []int
 	var maxUnitBytes int64
 	for _, pid := range holderPids {
@@ -235,18 +232,20 @@ func isLoggingShipperPod(p *corev1.Pod) bool {
 // deleted-file bytes/count on K0sDataDir's filesystem plus the per-pid
 // held bytes of verified log-shipper DaemonSet/host processes.
 func (c *UnlinkedOpenFilesCheck) sweep(e *wdeps.CycleEnv) (total int64,
-	count int, holderBytes map[int]int64, holderPids []int, holderIdents map[int]procIdent, holderUnitKeys map[int]string, sweepOK bool) {
+	count int, holderBytes map[int]int64, holderPids []int, holderIdents map[int]procIdent, holderUnitKeys map[int]string, unitBytes map[string]int64, sweepOK bool) {
 	pids, pidsOK := c.d.CyclePIDs(e)
 	if !pidsOK {
-		return 0, 0, nil, nil, nil, nil, false
+		return 0, 0, nil, nil, nil, nil, nil, false
 	}
 	dataDev, haveDataDev := c.k0sDataDirDev()
 	type inodeKey struct{ dev, ino uint64 }
 	seen := map[inodeKey]bool{}
 	shipperSeen := map[int]map[inodeKey]bool{}
+	unitSeen := map[string]map[inodeKey]bool{}
 	holderBytes = map[int]int64{}
 	holderIdents = map[int]procIdent{}
 	holderUnitKeys = map[int]string{}
+	unitBytes = map[string]int64{}
 	verifiedShipper := map[int]bool{}
 	checkedShipper := map[int]bool{}
 	nonENOENT := 0
@@ -255,7 +254,7 @@ func (c *UnlinkedOpenFilesCheck) sweep(e *wdeps.CycleEnv) (total int64,
 	if useSnap {
 		fdSnap = c.d.CycleProcFDs(e)
 		if !fdSnap.OK {
-			return 0, 0, nil, nil, nil, nil, false
+			return 0, 0, nil, nil, nil, nil, nil, false
 		}
 		if fdSnap.NonGone {
 			nonENOENT++
@@ -288,10 +287,11 @@ func (c *UnlinkedOpenFilesCheck) sweep(e *wdeps.CycleEnv) (total int64,
 			total += size
 			count++
 		}
-		// Shipper attribution is per-(pid,inode), independent
+		// Shipper attribution is per-(unitKey,inode), independent
 		// of the global dedup — a file shared with a non-shipper
 		// holder still counts toward the shipper's SIGHUP call,
-		// strictly gated on verified logging DaemonSet/host identity.
+		// while sibling PIDs in the same pod sharing one deleted
+		// inode are deduped so they never double-count past 512MiB.
 		if comm := c.procComm(pid); unlinkedSighupComms[comm] {
 			if !checkedShipper[pid] {
 				checkedShipper[pid] = true
@@ -313,6 +313,14 @@ func (c *UnlinkedOpenFilesCheck) sweep(e *wdeps.CycleEnv) (total int64,
 			if !shipperSeen[pid][k] {
 				shipperSeen[pid][k] = true
 				holderBytes[pid] += size
+			}
+			ukey := holderUnitKeys[pid]
+			if unitSeen[ukey] == nil {
+				unitSeen[ukey] = map[inodeKey]bool{}
+			}
+			if !unitSeen[ukey][k] {
+				unitSeen[ukey][k] = true
+				unitBytes[ukey] += size
 			}
 		}
 	}
@@ -344,12 +352,12 @@ func (c *UnlinkedOpenFilesCheck) sweep(e *wdeps.CycleEnv) (total int64,
 		}
 	}
 	if nonENOENT > 0 {
-		return 0, 0, nil, nil, nil, nil, false
+		return 0, 0, nil, nil, nil, nil, nil, false
 	}
 	for pid := range holderBytes {
 		holderPids = append(holderPids, pid)
 	}
-	return total, count, holderBytes, holderPids, holderIdents, holderUnitKeys, true
+	return total, count, holderBytes, holderPids, holderIdents, holderUnitKeys, unitBytes, true
 }
 
 // procComm reads /proc/<pid>/comm trimmed — "" on a raced exit.

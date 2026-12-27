@@ -462,6 +462,21 @@ func (c *CCMLeaseLossCheck) recoverDrainTarget(ctx context.Context, cfg cdeps.CC
 		heldPrimary = res.RemainingOwners
 	}
 
+	if len(heldPrimary) > 0 {
+		// Release ccm-lease-loss's companion ledger claims without enabling
+		// companions in HAProxy so the foreign owner holding primary stays
+		// in control of the drained backend group (apiprober parity).
+		for _, be := range cfg.CompanionBackends {
+			if be != "" {
+				_, _, _ = c.d.DrainLedger.ExitFrom(be, target, hoststate.HAProxyOwnerCCMLeaseLoss)
+			}
+		}
+		c.d.State.AppendLog(fmt.Sprintf(
+			"ACTION: ccm-lease-loss released drain ownership on %s/%s — remaining owners keep server MAINT (%v)",
+			cfg.BackendName, target, heldPrimary))
+		return true
+	}
+
 	companionFailed := false
 	for _, be := range cfg.CompanionBackends {
 		if be == "" {
@@ -490,12 +505,6 @@ func (c *CCMLeaseLossCheck) recoverDrainTarget(ctx context.Context, cfg cdeps.CC
 		return false
 	}
 
-	if len(heldPrimary) > 0 {
-		c.d.State.AppendLog(fmt.Sprintf(
-			"ACTION: ccm-lease-loss released drain ownership on %s/%s — remaining owners keep server MAINT (%v)",
-			cfg.BackendName, target, heldPrimary))
-		return true
-	}
 	c.d.State.AppendLog(fmt.Sprintf(
 		"ACTION: ccm-lease-loss re-enabled HAProxy server %s in %s", target, cfg.BackendName))
 	c.d.Actions.WithLabelValues(cdeps.CheckCCMLeaseLoss, "enable").Inc()

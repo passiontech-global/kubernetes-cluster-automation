@@ -96,7 +96,7 @@ func applyPressureLimits(eff Config, crit bool) Config {
 	ages := []*time.Duration{
 		&eff.GoBuildMaxAge, &eff.ArtifactMaxAge, &eff.StaleMaxAge,
 		&eff.GraphMaxAge, &eff.ToolMaxAge, &eff.GoPathMaxAge,
-		&eff.BunMaxAge, &eff.BunGraceAge,
+		&eff.BunMaxAge,
 		&eff.AndroidMaxAge, &eff.GradleMaxAge, &eff.BundleMaxAge,
 		&eff.NodeDepsDirMaxAge,
 	}
@@ -121,6 +121,15 @@ func applyPressureLimits(eff Config, crit bool) Config {
 		}
 	} else {
 		eff.NodeDepsLockAge = max(eff.NodeDepsLockAge/2, min(eff.NodeDepsLockAge, ccNodeDepsLockCritFloor))
+	}
+	// Preserve a >=15m floor on BunGraceAge even at DiskCrit so active bun
+	// installs are not pruned mid-flight (never raising a shorter override).
+	if crit {
+		if eff.BunGraceAge <= 0 || eff.BunGraceAge > ccBunGraceCritFloor {
+			eff.BunGraceAge = ccBunGraceCritFloor
+		}
+	} else {
+		eff.BunGraceAge = max(eff.BunGraceAge/2, min(eff.BunGraceAge, ccBunGraceCritFloor))
 	}
 	if crit {
 		casCrit := eff.CasPkgsCritMaxAge

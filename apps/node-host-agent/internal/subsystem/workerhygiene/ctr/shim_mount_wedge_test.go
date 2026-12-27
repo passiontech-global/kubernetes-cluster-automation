@@ -984,4 +984,74 @@ func TestShimMountWedgeForeignScopeAndKillFailure(t *testing.T) {
 			t.Fatalf("expected exactly 1 umount after age>=30m and !Live, got %d (%v)", umountCount, e.SDCmds)
 		}
 	})
+
+	t.Run("stale_rv0_cache_omits_live_pod_but_quorum_list_protects_it", func(t *testing.T) {
+		liveUID := "quorum-live-uid"
+		livePod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "flushing-db",
+				Namespace: "default",
+				UID:       types.UID(liveUID),
+			},
+			Spec: corev1.PodSpec{NodeName: "node-a"},
+		}
+		e := fixture(t, livePod)
+		e.H.Cfg.ConsecNeeded = 1
+		e.SDReply.Set("umount", "")
+
+		// Old podDir (>30m) + empty RV="0" e.Pods + !Live task, BUT livePod still exists at quorum!
+		podDir := filepath.Join(e.KubepodsDir, liveUID)
+		if err := os.MkdirAll(podDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		old := e.Now.Add(-2 * time.Hour)
+		if err := os.Chtimes(podDir, old, old); err != nil {
+			t.Fatal(err)
+		}
+		liveMount := filepath.Join(podDir, "volumes", "kubernetes.io~csi", "pvc-1", "mount")
+		writeMountinfo(t, e, []string{miLine(liveMount)})
+		setupPinningProc(t, e, 43020, "containerd-shim", "S",
+			"0::/system.slice/k0sworker.service\n",
+			"Uid:\t0\t0\t0\t0\n",
+			liveMount, miLine(liveMount))
+
+		// Pass empty Pods slice to simulate stale RV="0" watch-cache omission.
+		runMountinfoCycle(e, true)
+		if e.SDRan("umount") || len(e.Kills) != 0 {
+			t.Fatalf("quorum-live pod was unmounted/killed despite existing in apiserver: umount=%v kills=%v", e.SDRan("umount"), e.Kills)
+		}
+	})
+
+	t.Run("unavailable_quorum_with_missing_poddir_requires_30m_confirm_marker", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.ConsecNeeded = 1
+		e.H.Cfg.Client = nil // quorum API unavailable
+		e.SDReply.Set("umount", "")
+
+		// Note: podDir does NOT exist on disk (os.IsNotExist).
+		deadMount := filepath.Join(e.KubepodsDir, "missing-poddir-uid", "volumes", "kubernetes.io~empty-dir", "c")
+		writeMountinfo(t, e, []string{miLine(deadMount)})
+		setupPinningProc(t, e, 43021, "containerd-shim", "S",
+			"0::/system.slice/k0sworker.service\n",
+			"Uid:\t0\t0\t0\t0\n",
+			deadMount, miLine(deadMount))
+
+		// t=0: arms 30m ConfirmMarker; must NOT unmount or kill.
+		runMountinfoCycle(e, true)
+		if e.SDRan("umount") || len(e.Kills) != 0 {
+			t.Fatalf("acted immediately without quorum confirmation or 30m marker: umount=%v kills=%v", e.SDRan("umount"), e.Kills)
+		}
+		// t=+10m: still <30m -> must NOT unmount or kill.
+		e.Now = e.Now.Add(10 * time.Minute)
+		runMountinfoCycle(e, true)
+		if e.SDRan("umount") || len(e.Kills) != 0 {
+			t.Fatalf("acted at 10m (<30m ConfirmMarker) without quorum: umount=%v kills=%v", e.SDRan("umount"), e.Kills)
+		}
+		// t=+31m: >=30m ConfirmMarker elapsed -> confirms and unmounts.
+		e.Now = e.Now.Add(21 * time.Minute)
+		runMountinfoCycle(e, true)
+		if !e.SDRan("umount") {
+			t.Fatal("expected umount after 30m ConfirmMarker elapsed")
+		}
+	})
 }

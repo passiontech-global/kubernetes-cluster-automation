@@ -56,4 +56,20 @@ func TestConvergeLogindInhibit(t *testing.T) {
 			t.Fatalf("must NEVER auto-restart systemd-logind: %v", calls)
 		}
 	})
+
+	t.Run("parses shutdownGracePeriod with inline YAML comments", func(t *testing.T) {
+		cases := []struct {
+			yaml string
+			want int
+		}{
+			{"shutdownGracePeriod: 180s # graceful drain\n", 180},
+			{"shutdownGracePeriod: \"2m30s\"   # quoted with comment\n", 150},
+			{"shutdownGracePeriod: '3m'#tight comment\n", 180},
+		}
+		for _, tc := range cases {
+			if got := parseShutdownGracePeriodSeconds(tc.yaml); got != tc.want {
+				t.Fatalf("parseShutdownGracePeriodSeconds(%q) = %d, want %d", tc.yaml, got, tc.want)
+			}
+		}
+	})
 }

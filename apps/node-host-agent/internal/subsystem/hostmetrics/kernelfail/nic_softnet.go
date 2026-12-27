@@ -164,24 +164,48 @@ func readSoftnetStat(procRoot string) (dropped, timeSqueeze uint64, ok bool) {
 }
 
 func nicPCISlot(sysClassNetDir, iface string) string {
-	if sysClassNetDir == "" || iface == "" {
+	ids := nicDeviceIDs(sysClassNetDir, iface)
+	if len(ids) == 0 {
 		return ""
 	}
-	target, err := os.Readlink(filepath.Join(sysClassNetDir, iface, "device"))
-	if err != nil {
-		return ""
-	}
-	base := filepath.Base(target)
-	if strings.Count(base, ":") >= 2 {
-		return base
-	}
-	return ""
+	return ids[0]
 }
 
-// parseProcInterrupts parses /proc/interrupts for primary physical NIC IRQ
-// distribution across CPUs. Matches IRQ action names carrying iface
-// (exact or iface-/iface:/iface_ queue suffix) or its PCI BDF slot.
-func parseProcInterrupts(data, iface, pciSlot string) (perCPU []uint64, numCPUs int, ok bool) {
+// nicDeviceIDs resolves /sys/class/net/<iface>/device to matching IRQ action
+// identifiers: PCI BDF (e.g. "0000:03:00.0") and, on KVM virtio_net VMs,
+// both the virtio bus device ("virtio0") and its parent PCI BDF when present.
+func nicDeviceIDs(sysClassNetDir, iface string) []string {
+	if sysClassNetDir == "" || iface == "" {
+		return nil
+	}
+	devLink := filepath.Join(sysClassNetDir, iface, "device")
+	target, err := os.Readlink(devLink)
+	if err != nil {
+		return nil
+	}
+	base := filepath.Base(target)
+	var ids []string
+	if strings.Count(base, ":") >= 2 || strings.HasPrefix(base, "virtio") {
+		ids = append(ids, base)
+	}
+	if strings.HasPrefix(base, "virtio") {
+		parent := filepath.Base(filepath.Dir(target))
+		if strings.Count(parent, ":") >= 2 {
+			ids = append(ids, parent)
+		} else if resolved, rerr := filepath.EvalSymlinks(devLink); rerr == nil {
+			rp := filepath.Base(filepath.Dir(resolved))
+			if strings.Count(rp, ":") >= 2 {
+				ids = append(ids, rp)
+			}
+		}
+	}
+	return ids
+}
+
+// parseProcInterruptsForIDs parses /proc/interrupts for primary physical NIC
+// IRQ distribution across CPUs. Matches IRQ action names carrying iface
+// (exact or iface-/iface:/iface_ queue suffix), its PCI BDF slot, or virtio ID.
+func parseProcInterruptsForIDs(data, iface string, devIDs []string) (perCPU []uint64, numCPUs int, ok bool) {
 	if iface == "" {
 		return nil, 0, false
 	}
@@ -209,7 +233,7 @@ func parseProcInterrupts(data, iface, pciSlot string) (perCPU []uint64, numCPUs 
 		}
 		// Numeric IRQ lines carry <irq>: <c0> ... <cN-1> <type...> <actions...>.
 		actionFields := fields[1+numCPUs:]
-		if !irqActionMatchesNIC(actionFields, iface, pciSlot) {
+		if !irqActionMatchesNIC(actionFields, iface, devIDs) {
 			continue
 		}
 		parsedRow := true
@@ -233,21 +257,35 @@ func parseProcInterrupts(data, iface, pciSlot string) (perCPU []uint64, numCPUs 
 	return perCPU, numCPUs, ok
 }
 
-func irqActionMatchesNIC(actionFields []string, iface, pciSlot string) bool {
+func irqTokenHasPrefixBoundary(tok, prefix string) bool {
+	return tok == prefix ||
+		strings.HasPrefix(tok, prefix+"-") ||
+		strings.HasPrefix(tok, prefix+":") ||
+		strings.HasPrefix(tok, prefix+"_") ||
+		strings.HasPrefix(tok, prefix+".")
+}
+
+func irqActionMatchesNIC(actionFields []string, iface string, devIDs []string) bool {
 	for _, raw := range actionFields {
 		for tok := range strings.SplitSeq(raw, ",") {
 			tok = strings.TrimSpace(tok)
 			if tok == "" {
 				continue
 			}
-			if tok == iface ||
-				strings.HasPrefix(tok, iface+"-") ||
-				strings.HasPrefix(tok, iface+":") ||
-				strings.HasPrefix(tok, iface+"_") {
+			if irqTokenHasPrefixBoundary(tok, iface) {
 				return true
 			}
-			if pciSlot != "" && strings.Contains(tok, pciSlot) {
-				return true
+			for _, id := range devIDs {
+				if id == "" {
+					continue
+				}
+				if strings.HasPrefix(id, "virtio") {
+					if irqTokenHasPrefixBoundary(tok, id) {
+						return true
+					}
+				} else if strings.Contains(tok, id) {
+					return true
+				}
 			}
 		}
 	}
@@ -404,8 +442,9 @@ func parseKsoftirqdStat(data []byte) (cpu int, ticks, startTime uint64, ok bool)
 
 // readKsoftirqdTicks reads utime+stime ticks for all ksoftirqd/<N> kernel
 // threads, caching discovered PIDs so routine 30s ticks only read O(numCPUs)
-// stat files instead of walking all of /proc.
-func readKsoftirqdTicks(procRoot string, cached map[int]ksoftirqdProc, forceDiscover bool) (ticks map[int]uint64, nextCached map[int]ksoftirqdProc, ok bool) {
+// stat files instead of walking all of /proc. rediscovered is true whenever
+// the full /proc scan ran (initial discovery, forced refresh, or cache miss).
+func readKsoftirqdTicks(procRoot string, cached map[int]ksoftirqdProc, forceDiscover bool) (ticks map[int]uint64, nextCached map[int]ksoftirqdProc, rediscovered, ok bool) {
 	if procRoot == "" {
 		procRoot = "/proc"
 	}
@@ -426,18 +465,18 @@ func readKsoftirqdTicks(procRoot string, cached map[int]ksoftirqdProc, forceDisc
 			ticks[cpu] = t
 		}
 		if allValid {
-			return ticks, cached, true
+			return ticks, cached, false, true
 		}
 	}
 
 	d, err := os.Open(procRoot)
 	if err != nil {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	names, rerr := d.Readdirnames(-1)
 	_ = d.Close()
 	if rerr != nil {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	ticks = make(map[int]uint64)
 	nextCached = make(map[int]ksoftirqdProc)
@@ -466,7 +505,7 @@ func readKsoftirqdTicks(procRoot string, cached map[int]ksoftirqdProc, forceDisc
 		ticks[cpu] = t
 		nextCached[cpu] = ksoftirqdProc{pid: name, startTime: st}
 	}
-	return ticks, nextCached, len(ticks) > 0
+	return ticks, nextCached, true, len(ticks) > 0
 }
 
 func maxShareOfDeltas(cur, prev []uint64) (ratio float64, hotCPU int, totalDelta uint64) {
@@ -501,12 +540,12 @@ func (r *Runner) updateNICSkewCtx(
 
 	// Perform all file/exec reads outside r.nicSkew.mu so scrapes reading
 	// LatestNICSkew() never block on I/O or ethtool subprocesses.
-	pciSlot := nicPCISlot(r.deps.SysClassNetDir, iface)
+	devIDs := nicDeviceIDs(r.deps.SysClassNetDir, iface)
 	var irqPerCPU []uint64
 	var numCPUs int
 	var irqOK bool
 	if rawInt, err := os.ReadFile(filepath.Join(procRoot, "interrupts")); err == nil {
-		irqPerCPU, numCPUs, irqOK = parseProcInterrupts(string(rawInt), iface, pciSlot)
+		irqPerCPU, numCPUs, irqOK = parseProcInterruptsForIDs(string(rawInt), iface, devIDs)
 	}
 
 	var statSoftirq, statTotal []uint64
@@ -537,16 +576,18 @@ func (r *Runner) updateNICSkewCtx(
 		cachedPIDs[k] = v
 	}
 	needPIDDiscover := r.nicSkew.ksoftirqdPIDsAt.IsZero() || now.Sub(r.nicSkew.ksoftirqdPIDsAt) >= ksoftirqdPIDRefreshInterval
+	// Gate `ethtool -l` ONLY on binary availability (ethtoolMissing), NOT on
+	// `ethtool -S` unsupported cache — drivers like virtio_net may support `-l`
+	// channels while omitting `-S` ring-drop stats.
 	ethtoolReady := (ctx == nil || ctx.Err() == nil) &&
-		(statsOutcome == ethtoolOutcomeOK || statsOutcome == ethtoolOutcomeSkipped) &&
-		!(!r.nic.ethtoolMissingUntil.IsZero() && now.Before(r.nic.ethtoolMissingUntil)) &&
-		!(r.nic.ethtoolUnsupportedIface == iface && !r.nic.ethtoolUnsupportedUntil.IsZero() && now.Before(r.nic.ethtoolUnsupportedUntil))
+		statsOutcome != ethtoolOutcomeMissing &&
+		!(!r.nic.ethtoolMissingUntil.IsZero() && now.Before(r.nic.ethtoolMissingUntil))
 	needChannelsProbe := ethtoolReady &&
 		(r.nicSkew.channelsLastIface != iface || r.nicSkew.channelsLastAt.IsZero() || now.Sub(r.nicSkew.channelsLastAt) >= ethtoolChannelsPollInterval) &&
 		!(r.nicSkew.channelsUnsupportedIface == iface && !r.nicSkew.channelsUnsupportedUntil.IsZero() && now.Before(r.nicSkew.channelsUnsupportedUntil))
 	r.nicSkew.mu.Unlock()
 
-	ksoftTicks, nextPIDs, ksoftOK := readKsoftirqdTicks(procRoot, cachedPIDs, needPIDDiscover)
+	ksoftTicks, nextPIDs, ksoftRediscovered, ksoftOK := readKsoftirqdTicks(procRoot, cachedPIDs, needPIDDiscover)
 
 	var chCur, chMax int
 	var chCollapsed bool
@@ -664,7 +705,7 @@ func (r *Runner) updateNICSkewCtx(
 
 	// 5. ksoftirqd/N per-core CPU utilization.
 	if ksoftOK {
-		if needPIDDiscover || len(r.nicSkew.ksoftirqdPIDs) == 0 {
+		if needPIDDiscover || ksoftRediscovered || len(r.nicSkew.ksoftirqdPIDs) == 0 {
 			r.nicSkew.ksoftirqdPIDs = nextPIDs
 			r.nicSkew.ksoftirqdPIDsAt = now
 		}
@@ -837,12 +878,11 @@ func (r *Runner) writeNICTelemetryProm(
 	iface string,
 	ringOK bool, rxMissed, rxNoBuf, ringDelta uint64, hasRingDelta bool,
 	softnetDroppedDelta, softnetSqueezeDelta uint64, hasSoftnetDelta bool,
-	skew NICSkewSnapshot,
 ) {
 	if r.deps.TextfileDir == "" && r.deps.HostRoot == "" {
 		return
 	}
-	if !ringOK && !hasSoftnetDelta && !skew.Sampled {
+	if !ringOK && !hasSoftnetDelta {
 		return
 	}
 	var b promfile.Builder
@@ -864,25 +904,10 @@ func (r *Runner) writeNICTelemetryProm(
 		b.Gauge("node_host_agent_nic_softnet_time_squeeze_delta",
 			"Aggregate per-CPU /proc/net/softnet_stat time_squeeze delta.", float64(softnetSqueezeDelta))
 	}
-	if skew.IRQSkewReadable {
-		b.GaugeLabels("node_host_agent_nic_irq_cpu_skew_ratio",
-			"Max single-CPU share of primary physical NIC IRQ deltas from /proc/interrupts (observe-only).",
-			ifaceLabel, skew.IRQSkewRatio)
-	}
-	if skew.ChannelsReadable {
-		v := 0.0
-		if skew.RSSQueueCollapsed {
-			v = 1.0
-		}
-		b.GaugeLabels("node_host_agent_nic_rss_queue_collapsed",
-			"1 when ethtool -l reports a multi-queue NIC collapsed to 1 active channel (observe-only).",
-			ifaceLabel, v)
-	}
-	if skew.KsoftirqdReadable {
-		b.Gauge("node_host_agent_ksoftirqd_cpu_max_ratio",
-			"Highest single-core ksoftirqd/N CPU utilization ratio (0..1; observe-only).",
-			skew.KsoftirqdMaxRatio)
-	}
+	// NIC IRQ skew, RSS queue collapse, and ksoftirqd saturation metrics are
+	// emitted exclusively by hostmetrics/collect_nic_skew.go (both :9115/metrics
+	// and standalone node-watchdog.prom) so node_exporter's textfile collector
+	// never sees duplicate metric families across .prom files.
 	_ = promfile.WriteLogged(r.textfileDir(), nicHealthPromName, []byte(b.String()),
 		func(dir, _ string, err error) {
 			logger().Warn("hostmetrics: nic telemetry textfile install failed", "dir", dir, "error", err)

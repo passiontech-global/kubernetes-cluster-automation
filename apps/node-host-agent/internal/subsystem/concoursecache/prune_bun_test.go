@@ -34,7 +34,7 @@ func TestBunPrunerDefaultsPRHalfAndPressureEscalation(t *testing.T) {
 
 	pCrit := ccPruner(t, func(c *Config) { c.statfsFn = ccStatfs(86, 10) })
 	effCrit := pCrit.escalatedLimits("/tmp", logger())
-	if effCrit.BunHighMark != effCrit.BunLowMark || effCrit.BunMaxAge != ccCritFloorAge || effCrit.BunGraceAge != ccCritFloorAge {
+	if effCrit.BunHighMark != effCrit.BunLowMark || effCrit.BunMaxAge != ccCritFloorAge || effCrit.BunGraceAge != ccBunGraceCritFloor {
 		t.Fatalf("DiskCrit bun = (high=%d low=%d age=%v grace=%v)",
 			effCrit.BunHighMark, effCrit.BunLowMark, effCrit.BunMaxAge, effCrit.BunGraceAge)
 	}

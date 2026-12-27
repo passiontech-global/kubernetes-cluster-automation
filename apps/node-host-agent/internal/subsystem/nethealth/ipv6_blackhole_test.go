@@ -76,6 +76,64 @@ COMMIT`
 			t.Fatalf("got (ptb=%t, ndp=%t), want (true, false)", ptb, ndp)
 		}
 	})
+
+	t.Run("nft counters and comments with 133-136 or type 200 do not false-positive", func(t *testing.T) {
+		nft := `table inet filter {
+	chain input {
+		type filter hook input priority 0; policy accept;
+		icmpv6 type echo-request limit rate 5/second counter packets 134 bytes 1350 drop comment "drop 135 icmpv6 echo"
+		icmpv6 type 200 counter packets 136 bytes 1330 drop comment "type 2 experimental"
+	}
+}`
+		ptb, ndp := analyzeIPv6FirewallRules(nft, "")
+		if ptb || ndp {
+			t.Fatalf("counter/comment/type-200 false positive: got (ptb=%t, ndp=%t), want (false, false)", ptb, ndp)
+		}
+	})
+
+	t.Run("nft dead post-drop accept does not mask earlier blanket drop", func(t *testing.T) {
+		nft := `table ip6 filter {
+	chain input {
+		type filter hook input priority 0; policy accept;
+		ip6 nexthdr ipv6-icmp counter packets 5 bytes 400 drop
+		icmpv6 type { packet-too-big, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
+	}
+}`
+		ptb, ndp := analyzeIPv6FirewallRules(nft, "")
+		if !ptb || !ndp {
+			t.Fatalf("dead post-drop accept masked earlier blanket drop: got (ptb=%t, ndp=%t), want (true, true)", ptb, ndp)
+		}
+	})
+
+	t.Run("ip6tables type 200 does not prefix-match type 2", func(t *testing.T) {
+		ip6 := `*filter
+:INPUT ACCEPT [0:0]
+-A INPUT -p ipv6-icmp --icmpv6-type 200 -j DROP
+COMMIT`
+		ptb, ndp := analyzeIPv6FirewallRules("", ip6)
+		if ptb || ndp {
+			t.Fatalf("type 200 prefix-matched PTB: got (ptb=%t, ndp=%t), want (false, false)", ptb, ndp)
+		}
+	})
+}
+
+func TestConfigIfInet6FileUsesProcRoot(t *testing.T) {
+	proc := t.TempDir()
+	host := t.TempDir()
+	nh, err := New(Config{
+		Base: subframe.Base{
+			HostRoot:         host,
+			WatchdogStateDir: t.TempDir(),
+		},
+		procRoot: proc,
+	}, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(proc, "1", "net", "if_inet6")
+	if nh.cfg.ifInet6File != want {
+		t.Fatalf("ifInet6File = %q, want %q (must use procRoot, not HostRoot/proc)", nh.cfg.ifInet6File, want)
+	}
 }
 
 func TestCheckIPv6BlackholeDifferentialAndFirewall(t *testing.T) {

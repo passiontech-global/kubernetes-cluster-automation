@@ -66,3 +66,42 @@ func TestCtrRuntimeClassHandlerAudit(t *testing.T) {
 		t.Fatalf("RuntimeClassMissingHandlers=%v want 0 after handler added", got)
 	}
 }
+
+func TestCtrRuntimeClassFollowsImportsUnderHostRootAndIgnoresComments(t *testing.T) {
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "node-a",
+			Labels: map[string]string{"gpu": "nvidia"},
+		},
+	}
+	rcNvidia := &nodev1.RuntimeClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "nvidia"},
+		Handler:    "nvidia",
+		Scheduling: &nodev1.Scheduling{NodeSelector: map[string]string{"gpu": "nvidia"}},
+	}
+
+	e := fixture(t, node, rcNvidia)
+	hostRoot := t.TempDir()
+	e.H.Cfg.HostRoot = hostRoot
+	mainCfg := filepath.Join(hostRoot, "run", "k0s", "containerd.toml")
+	testutil.WriteFile(t, mainCfg, "version = 3\nimports = [\"/etc/k0s/containerd.d/*.toml\"]\n# [plugins.\"io.containerd.cri.v1.runtime\".containerd.runtimes.nvidia]\n")
+	e.H.Cfg.Ctr.ConfigPath = mainCfg
+
+	chk := e.H.Check(wdeps.CheckCtrRuntimeClass)
+	ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true}
+
+	// Commented-out handler in mainCfg must NOT satisfy nvidia -> missing=1.
+	chk.Run(context.Background(), ce)
+	if got := promtest.ToFloat64(e.H.Deps.RuntimeClassMissingHandlers); got != 1 {
+		t.Fatalf("commented-out nvidia handler falsely counted: missing=%v want 1", got)
+	}
+
+	// Adding drop-in under <HostRoot>/etc/k0s/containerd.d/nvidia.toml clears missing to 0.
+	testutil.WriteFile(t, filepath.Join(hostRoot, "etc", "k0s", "containerd.d", "nvidia.toml"),
+		"[plugins.\"io.containerd.cri.v1.runtime\".containerd.runtimes.nvidia]\n")
+	e.Now = e.Now.Add(11 * time.Minute)
+	chk.Run(context.Background(), ce)
+	if got := promtest.ToFloat64(e.H.Deps.RuntimeClassMissingHandlers); got != 0 {
+		t.Fatalf("imported drop-in nvidia handler not discovered: missing=%v want 0", got)
+	}
+}

@@ -91,6 +91,7 @@ type nicState struct {
 	ethtoolMissingUntil     time.Time // host-wide negative cache when ethtool binary is absent
 	ethtoolUnsupportedIface string    // iface whose driver does not expose ring-drop ethtool -S stats
 	ethtoolUnsupportedUntil time.Time
+	ethtoolLastIface        string    // iface for ethtoolLastAt / ethtoolLastRx*
 	ethtoolLastAt           time.Time // last successful ethtool -S probe timestamp
 	ethtoolLastRxMissed     uint64
 	ethtoolLastRxNoBuf      uint64
@@ -404,7 +405,8 @@ func (r *Runner) updateNICHealthCtx(ctx context.Context) {
 	var rxMissed, rxNoBuf uint64
 	var ringSrc nicRingSource
 	var ethtoolOutcome ethtoolProbeOutcome
-	ethtoolRateLimited := !r.nic.ethtoolLastAt.IsZero() &&
+	ethtoolRateLimited := r.nic.ethtoolLastIface == iface &&
+		!r.nic.ethtoolLastAt.IsZero() &&
 		now.Sub(r.nic.ethtoolLastAt) >= 0 &&
 		now.Sub(r.nic.ethtoolLastAt) < ethtoolStatsPollInterval &&
 		r.nic.ethtoolLastRingSrc == nicRingSourceEthtool
@@ -434,6 +436,7 @@ func (r *Runner) updateNICHealthCtx(ctx context.Context) {
 			r.nic.ethtoolUnsupportedIface = ""
 			r.nic.ethtoolUnsupportedUntil = time.Time{}
 		}
+		r.nic.ethtoolLastIface = iface
 		r.nic.ethtoolLastAt = now
 		r.nic.ethtoolLastRxMissed = rxMissed
 		r.nic.ethtoolLastRxNoBuf = rxNoBuf
@@ -475,10 +478,10 @@ func (r *Runner) updateNICHealthCtx(ctx context.Context) {
 		r.nic.softnetPrevOK = false
 	}
 
-	skewSnap := r.updateNICSkewCtx(ctx, now, iface, ethtoolOutcome, snDropPerCPU, snSqueezePerCPU, snOK)
+	_ = r.updateNICSkewCtx(ctx, now, iface, ethtoolOutcome, snDropPerCPU, snSqueezePerCPU, snOK)
 
 	r.writeNICTelemetryProm(iface, ringOK, rxMissed, rxNoBuf, ringDelta, hasRingDelta,
-		softnetDropDelta, softnetSqueezeDelta, hasSoftnetDelta, skewSnap)
+		softnetDropDelta, softnetSqueezeDelta, hasSoftnetDelta)
 
 	r.nic.samples = append(r.nic.samples, nicSample{
 		at: now, carrier: carrier, crcFrame: crcFrame,

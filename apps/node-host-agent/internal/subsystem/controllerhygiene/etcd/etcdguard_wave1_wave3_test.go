@@ -293,6 +293,50 @@ func TestEtcdGuardWave3MoveLeaderVerificationFsyncAbortFragAndCompactionLag(t *t
 		}
 	})
 
+	t.Run("wal_fsync_p99_over_50ms_does_not_block_near_quota_ha_rescue", func(t *testing.T) {
+		e := fixture(t)
+		g := &etcdGuardFake{
+			// Follower member 202 at dbSize >= 1.5 GiB near-quota rescue threshold.
+			status:  haStatusJSON(202, 101, cdeps.DefaultEtcdDBSizeLimit+1, 1<<30),
+			members: ha3MembersJSON,
+			health:  ha3HealthyJSON,
+		}
+		e.wireEtcdGuard(t, g)
+		e.H.Cfg.NodeName = "ctrl-2"
+		e.H.Cfg.KubeClient = fake.NewClientset()
+
+		// Seed WAL fsync p99 at ~75ms (>50ms frag gate, <100ms degraded threshold).
+		scrapes := []string{
+			"etcd_disk_wal_fsync_duration_seconds_bucket{le=\"0.032\"} 10\n" +
+				"etcd_disk_wal_fsync_duration_seconds_bucket{le=\"0.064\"} 10\n" +
+				"etcd_disk_wal_fsync_duration_seconds_bucket{le=\"0.08\"} 10\n" +
+				"etcd_disk_wal_fsync_duration_seconds_bucket{le=\"+Inf\"} 10\n",
+			"etcd_disk_wal_fsync_duration_seconds_bucket{le=\"0.032\"} 10\n" +
+				"etcd_disk_wal_fsync_duration_seconds_bucket{le=\"0.064\"} 10\n" +
+				"etcd_disk_wal_fsync_duration_seconds_bucket{le=\"0.08\"} 110\n" +
+				"etcd_disk_wal_fsync_duration_seconds_bucket{le=\"+Inf\"} 110\n",
+		}
+		idx := 0
+		e.H.Cfg.EtcdMetricsFn = func(context.Context, string) (string, error) {
+			s := scrapes[idx]
+			if idx < len(scrapes)-1 {
+				idx++
+			}
+			return s, nil
+		}
+		// Cycle 1: under quota to establish baseline histogram.
+		g.status = haStatusJSON(202, 101, 500<<20, 400<<20)
+		e.H.Cfg.EtcdGuard.DefragMinSizeMiB = 0
+		e.H.Cycle(context.Background())
+
+		// Cycle 2: dbSize exceeds 1.5 GiB while WAL fsync p99 is ~75ms -> rescue MUST run.
+		g.status = haStatusJSON(202, 101, cdeps.DefaultEtcdDBSizeLimit+1, 1<<30)
+		e.H.Cycle(context.Background())
+		if len(g.rescues) != 1 || g.purges != 1 {
+			t.Fatalf("near-quota HA rescue was blocked by 50ms WAL fsync gate: purges=%d rescues=%d", g.purges, len(g.rescues))
+		}
+	})
+
 	t.Run("boltdb_fragmentation_and_mvcc_compaction_lag_observe_only_metrics_and_warnings", func(t *testing.T) {
 		e := fixture(t)
 		rev := int64(1000)
@@ -309,16 +353,30 @@ func TestEtcdGuardWave3MoveLeaderVerificationFsyncAbortFragAndCompactionLag(t *t
 			}
 			return g.ctl(ctx, args...)
 		}
-		// Compaction keys counter stays flat at 5000 across 4 scrapes (baseline + 3 stalled cycles).
+		// Compaction keys counter stays flat at 5000 while revisions advance.
 		e.H.Cfg.EtcdMetricsFn = func(context.Context, string) (string, error) {
 			return "etcd_debugging_mvcc_db_compaction_keys_total 5000\n", nil
 		}
 
 		chk := cdepstest.Check[*etcd.GuardCheck](e.H, cdeps.CheckEtcd)
+		// 4 cycles across 4 minutes (normal <5m Kubernetes compaction interval)
+		// MUST NOT trip the stall gauge.
 		for i := range 4 {
 			rev = int64(1000 + i*100)
+			if i > 0 {
+				e.Now = e.Now.Add(time.Minute)
+			}
 			chk.Run(context.Background())
 		}
+		if got := promtest.ToFloat64(e.H.EtcdMVCCCompactionStall); got != 0 {
+			t.Fatalf("EtcdMVCCCompactionStall=%v want 0 within 4m (<15m stall threshold)", got)
+		}
+
+		// Advancing wall-clock past 15m with flat compaction_keys_total and
+		// advancing revisions MUST trip the stall gauge.
+		e.Now = e.Now.Add(12 * time.Minute) // total elapsed = 15m
+		rev += 100
+		chk.Run(context.Background())
 
 		// BoltDB fragmentation ratio = (800 - 250) / 800 = 0.6875 (>0.50 and >512MiB).
 		if got := promtest.ToFloat64(e.H.EtcdDBFragmentationRatio); got < 0.68 || got > 0.69 {
@@ -328,7 +386,7 @@ func TestEtcdGuardWave3MoveLeaderVerificationFsyncAbortFragAndCompactionLag(t *t
 			t.Fatalf("missing BoltDB fragmentation observe-only warning:\n%s", e.LogLines())
 		}
 		if got := promtest.ToFloat64(e.H.EtcdMVCCCompactionStall); got != 1 {
-			t.Fatalf("EtcdMVCCCompactionStall=%v want 1 after 3 stalled cycles", got)
+			t.Fatalf("EtcdMVCCCompactionStall=%v want 1 after >=15m stall", got)
 		}
 		if !strings.Contains(e.LogLines(), "MVCC compaction stalled") {
 			t.Fatalf("missing MVCC compaction lag warning:\n%s", e.LogLines())
@@ -341,6 +399,7 @@ func TestEtcdGuardWave3MoveLeaderVerificationFsyncAbortFragAndCompactionLag(t *t
 			return "etcd_debugging_mvcc_db_compaction_keys_total 6200\n", nil
 		}
 		rev += 100
+		e.Now = e.Now.Add(time.Minute)
 		chk.Run(context.Background())
 		if got := promtest.ToFloat64(e.H.EtcdMVCCCompactionStall); got != 0 {
 			t.Fatalf("EtcdMVCCCompactionStall=%v want 0 after compaction keys advanced", got)

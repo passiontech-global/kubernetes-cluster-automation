@@ -146,6 +146,10 @@ const (
 	// even at DiskCrit (>=85% disk) so slow live CI installs do not
 	// lose active staging dirs or lock files mid-flight.
 	ccNodeDepsLockCritFloor = 30 * time.Minute
+	// ccBunGraceCritFloor keeps a >=15m floor on BunGraceAge even at
+	// DiskCrit (>=85% disk) so active bun installs are not pruned
+	// mid-flight.
+	ccBunGraceCritFloor = 15 * time.Minute
 	// ccGoBuildGraceAge is the absolute in-flight floor for the
 	// go-build buckets: entries younger than this are never pruned —
 	// not by the age rules (which collapse to ccCritFloorAge under

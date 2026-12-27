@@ -10,6 +10,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
 )
 
@@ -68,5 +69,21 @@ func TestKinedbGatedStandaloneOnly(t *testing.T) {
 	standaloneWiring.resolveAndBuild(kinedbDesc)
 	if !standaloneWiring.resolved["kinedb"] {
 		t.Fatal("kinedb should resolve enabled in standalone mode when postgres .env exists")
+	}
+
+	// Explicit NODE_HOST_AGENT_ENABLE_KINEDB=true MUST still resolve false in
+	// pod mode (standalone=false) because kinedb requires Needs.StandaloneOnly.
+	t.Setenv(envnames.EnvEnableKinedb, "true")
+	podExplicitWiring := &wiring{
+		reg:        prometheus.NewRegistry(),
+		resolved:   map[string]bool{},
+		built:      map[string]bool{},
+		standalone: false,
+		Deps:       hostctx.Deps{HostRoot: hostRoot},
+	}
+	podExplicitWiring.resolveAndBuild(kinedbDesc)
+	if podExplicitWiring.resolved["kinedb"] || podExplicitWiring.built["kinedb"] {
+		t.Fatalf("kinedb unexpectedly enabled with explicit env=true in pod mode: resolved=%t built=%t",
+			podExplicitWiring.resolved["kinedb"], podExplicitWiring.built["kinedb"])
 	}
 }

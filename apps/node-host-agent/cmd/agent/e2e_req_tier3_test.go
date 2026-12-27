@@ -679,6 +679,7 @@ exit 0
 	t.Run("Pair14_F9xF10_HostconfigKineRedactAndKinedbBackup", func(t *testing.T) {
 		t.Parallel()
 		sb := newReqSandbox(t, map[string]string{
+			"NODE_HOST_AGENT_STANDALONE":          "true",
 			"NODE_HOST_AGENT_ENABLE_HOSTCONFIG":   "true",
 			"NODE_HOST_AGENT_HOSTCONFIG_INTERVAL": "400ms",
 			"NODE_HOST_AGENT_ENABLE_KINEDB":       "true",

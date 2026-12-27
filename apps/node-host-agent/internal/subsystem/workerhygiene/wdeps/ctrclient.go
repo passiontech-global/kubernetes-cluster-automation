@@ -35,6 +35,12 @@ const (
 	// DefaultCtrSnapshotter is the k0s default containerd snapshotter.
 	DefaultCtrSnapshotter = "overlayfs"
 	defaultCtrRPCTimeout  = 15 * time.Second
+	// defaultCtrGCSyncTimeout bounds synchronous lease-delete GC passes which
+	// can take longer than routine metadata RPCs on a full content store.
+	defaultCtrGCSyncTimeout = 60 * time.Second
+	// defaultCtrGCLeaseExpire attaches a containerd.io/gc.expire deadline to
+	// the temporary GC lease so a crash or RPC timeout can never leak a lease.
+	defaultCtrGCLeaseExpire = 5 * time.Minute
 	// defaultCtrMaxRecvMsgSize raises gRPC's 4 MiB default so large nodes
 	// with hundreds of containers/images don't hit ResourceExhausted.
 	defaultCtrMaxRecvMsgSize = 64 << 20
@@ -139,9 +145,13 @@ func (c *CtrClient) dropConn(conn *grpc.ClientConn) {
 }
 
 func (c *CtrClient) rpcCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return c.rpcCtxWithTimeout(ctx, c.timeout)
+}
+
+func (c *CtrClient) rpcCtxWithTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	cancel := func() {}
-	if c.timeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, c.timeout)
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, timeout)
 	}
 	return metadata.AppendToOutgoingContext(ctx, "containerd-namespace", c.namespace), cancel
 }
@@ -262,11 +272,16 @@ func (c *CtrClient) PruneContent(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	rctx, cancel := c.rpcCtx(ctx)
+	rctx, cancel := c.rpcCtxWithTimeout(ctx, max(c.timeout, defaultCtrGCSyncTimeout))
 	defer cancel()
 	lc := leasesv1.NewLeasesClient(conn)
-	id := fmt.Sprintf("nha-gc-sync-%d", time.Now().UnixNano())
-	if _, err := lc.Create(rctx, &leasesv1.CreateRequest{ID: id}); err != nil {
+	now := time.Now()
+	id := fmt.Sprintf("nha-gc-sync-%d", now.UnixNano())
+	expireAt := now.Add(defaultCtrGCLeaseExpire).UTC().Format(time.RFC3339)
+	if _, err := lc.Create(rctx, &leasesv1.CreateRequest{
+		ID:     id,
+		Labels: map[string]string{"containerd.io/gc.expire": expireAt},
+	}); err != nil {
 		if st, ok := status.FromError(err); !ok || st.Code() != codes.AlreadyExists {
 			return c.wrapErr(conn, "leases.Create", err)
 		}

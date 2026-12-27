@@ -16,10 +16,12 @@ import (
 	"strings"
 	"time"
 
+	"go.yaml.in/yaml/v3"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 )
 
 const (
@@ -28,9 +30,14 @@ const (
 	fileRateKubeProxyNFTBounce = "last-kube-proxy-nft-bounce"
 )
 
-// detectKubeProxyNFTablesMode inspects /proc/*/cmdline to determine whether a
-// kube-proxy process is actively running in nftables mode on this host.
+// detectKubeProxyNFTablesMode inspects /proc/*/cmdline (and any referenced
+// --config KubeProxyConfiguration YAML) to determine whether a kube-proxy
+// process is actively running in nftables mode on this host.
 func detectKubeProxyNFTablesMode(procRoot string) bool {
+	return detectKubeProxyNFTablesModeWithHostRoot(procRoot, "")
+}
+
+func detectKubeProxyNFTablesModeWithHostRoot(procRoot, hostRoot string) bool {
 	if procRoot == "" {
 		procRoot = defaultProcRoot
 	}
@@ -42,10 +49,11 @@ func detectKubeProxyNFTablesMode(procRoot string) bool {
 		if !ent.IsDir() {
 			continue
 		}
-		if _, err := strconv.Atoi(ent.Name()); err != nil {
+		pid := ent.Name()
+		if _, err := strconv.Atoi(pid); err != nil {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(procRoot, ent.Name(), "cmdline"))
+		raw, err := os.ReadFile(filepath.Join(procRoot, pid, "cmdline"))
 		if err != nil || len(raw) == 0 {
 			continue
 		}
@@ -65,23 +73,75 @@ func detectKubeProxyNFTablesMode(procRoot string) bool {
 		if !isKubeProxy {
 			continue
 		}
-		if kubeProxyArgsUseNFTables(args) {
+		readCfg := func(cfgPath string) ([]byte, error) {
+			return readKubeProxyConfigFile(procRoot, hostRoot, pid, cfgPath)
+		}
+		if kubeProxyArgsUseNFTables(args, readCfg) {
 			return true
 		}
 	}
 	return false
 }
 
-func kubeProxyArgsUseNFTables(args []string) bool {
+func readKubeProxyConfigFile(procRoot, hostRoot, pid, cfgPath string) ([]byte, error) {
+	const maxKubeProxyConfigBytes = 1 << 20
+	if !filepath.IsAbs(cfgPath) {
+		return nil, os.ErrInvalid
+	}
+	roots := []string{filepath.Join(procRoot, pid, "root")}
+	if hostRoot != "" && hostRoot != "/" {
+		roots = append(roots, hostRoot)
+	}
+	roots = append(roots, "/")
+	var lastErr error
+	for _, root := range roots {
+		resolved, err := procfs.JoinConfinedHostPath(root, cfgPath)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		b, err := procfs.ReadRegularBounded(resolved, maxKubeProxyConfigBytes)
+		if err == nil {
+			return b, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func kubeProxyArgsUseNFTables(args []string, readConfig func(string) ([]byte, error)) bool {
+	var configPath string
 	for i, a := range args {
-		if strings.HasPrefix(a, "--proxy-mode=") {
-			return strings.EqualFold(strings.TrimPrefix(a, "--proxy-mode="), "nftables")
+		if v, ok := strings.CutPrefix(a, "--proxy-mode="); ok {
+			return strings.EqualFold(strings.TrimSpace(v), "nftables")
 		}
 		if a == "--proxy-mode" && i+1 < len(args) {
-			return strings.EqualFold(args[i+1], "nftables")
+			return strings.EqualFold(strings.TrimSpace(args[i+1]), "nftables")
+		}
+		if v, ok := strings.CutPrefix(a, "--config="); ok {
+			configPath = strings.TrimSpace(v)
+		} else if a == "--config" && i+1 < len(args) {
+			configPath = strings.TrimSpace(args[i+1])
 		}
 	}
-	return false
+	if configPath == "" || readConfig == nil {
+		return false
+	}
+	raw, err := readConfig(configPath)
+	if err != nil {
+		return false
+	}
+	return kubeProxyConfigUsesNFTables(raw)
+}
+
+func kubeProxyConfigUsesNFTables(raw []byte) bool {
+	var cfg struct {
+		Mode string `yaml:"mode"`
+	}
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(cfg.Mode), "nftables")
 }
 
 // hasKubeProxyNFTTable returns true when `nft list tables` output contains a
@@ -102,7 +162,7 @@ func (n *NetHealth) kubeProxyNFTActive() bool {
 	if n.cfg.kubeProxyNFTActiveFn != nil {
 		return n.cfg.kubeProxyNFTActiveFn()
 	}
-	return detectKubeProxyNFTablesMode(n.cfg.procRoot)
+	return detectKubeProxyNFTablesModeWithHostRoot(n.cfg.procRoot, n.cfg.HostRoot)
 }
 
 func (n *NetHealth) hostFirewallActive(ctx context.Context) (string, bool) {

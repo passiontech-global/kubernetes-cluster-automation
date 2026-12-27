@@ -17,7 +17,9 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -36,8 +38,10 @@ var (
 	ctrConfigVersion2Re = regexp.MustCompile(`(?m)^\s*version\s*=\s*2\b`)
 	ctrDeprecatedCRIRe  = regexp.MustCompile(`io\.containerd\.grpc\.v1\.cri`)
 	ctrInlineMirrorsRe  = regexp.MustCompile(`(?m)^\s*\[plugins\.[^\]]*registry\.mirrors`)
-	ctrMirrorFallbackRe = regexp.MustCompile(`(?i)(mirror.*falling back|trying next host|fall(?:ing)?\s+back\s+to)`)
+	ctrMirrorFallbackRe = regexp.MustCompile(`(?i)(trying next host|mirror.*fall(?:ing)?\s+back|(?:registry|mirror|endpoint|hosts\.toml|host[=\s]+[^\s]+).*fall(?:ing)?\s+back\s+to|fall(?:ing)?\s+back\s+to\s+(?:https?://|registry|mirror|upstream|default\s+host|docker\.io|registry-1\.docker\.io))`)
 	ctrMirrorURLRe      = regexp.MustCompile(`https?://[^\s"',\])]+`)
+	ctrImportsBlockRe   = regexp.MustCompile(`(?ms)^\s*imports\s*=\s*\[([^\]]*)\]`)
+	ctrQuotedStringRe   = regexp.MustCompile(`"([^"]+)"|'([^']+)'`)
 )
 
 // UpgradeReadinessCheck observes containerd 2.x config/deprecation drift and
@@ -89,46 +93,203 @@ func (c *UpgradeReadinessCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 }
 
 func (c *UpgradeReadinessCheck) auditContainerdConfig() []string {
-	paths := containerdConfigCandidates(c.d.Cfg.Ctr.ConfigPath)
-	for _, p := range paths {
+	text, ok := readContainerdConfigWithImports(c.d.Cfg.Ctr.ConfigPath, c.d.Cfg.HostRoot)
+	if !ok {
+		return nil
+	}
+	return ParseContainerdConfigDeprecations(text)
+}
+
+func containerdConfigCandidates(configured, hostRoot string) []string {
+	if configured != "" {
+		// Explicit ConfigPath set: never silently fall back to host default paths.
+		return []string{configured}
+	}
+	var paths []string
+	add := func(p string) {
+		p = filepath.Clean(p)
+		if p != "" && !slices.Contains(paths, p) {
+			paths = append(paths, p)
+		}
+	}
+	if hostRoot != "" && hostRoot != "/" {
+		add(filepath.Join(hostRoot, "etc", "k0s", "containerd.toml"))
+		add(filepath.Join(hostRoot, "run", "k0s", "containerd.toml"))
+	}
+	add("/etc/k0s/containerd.toml")
+	add("/run/k0s/containerd.toml")
+	return paths
+}
+
+// stripTOMLComments removes `#` comments outside single/double quoted strings
+// on each line so commented-out TOML blocks never false-match deprecation or
+// runtime handler regexes.
+func stripTOMLComments(tomlText string) string {
+	var b strings.Builder
+	b.Grow(len(tomlText))
+	for line := range strings.SplitSeq(tomlText, "\n") {
+		inDouble := false
+		inSingle := false
+		escaped := false
+		cut := len(line)
+		for i := 0; i < len(line); i++ {
+			ch := line[i]
+			if inDouble {
+				if escaped {
+					escaped = false
+					continue
+				}
+				if ch == '\\' {
+					escaped = true
+				} else if ch == '"' {
+					inDouble = false
+				}
+				continue
+			}
+			if inSingle {
+				if ch == '\'' {
+					inSingle = false
+				}
+				continue
+			}
+			switch ch {
+			case '"':
+				inDouble = true
+			case '\'':
+				inSingle = true
+			case '#':
+				cut = i
+				i = len(line) // break
+			}
+		}
+		b.WriteString(line[:cut])
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func parseTOMLImports(tomlText string) []string {
+	cleaned := stripTOMLComments(tomlText)
+	var out []string
+	for _, blk := range ctrImportsBlockRe.FindAllStringSubmatch(cleaned, -1) {
+		if len(blk) < 2 {
+			continue
+		}
+		for _, q := range ctrQuotedStringRe.FindAllStringSubmatch(blk[1], -1) {
+			if len(q) >= 2 && q[1] != "" {
+				out = append(out, q[1])
+			} else if len(q) >= 3 && q[2] != "" {
+				out = append(out, q[2])
+			}
+		}
+	}
+	return out
+}
+
+// readContainerdConfigWithImports reads the primary containerd config TOML
+// plus any drop-ins referenced via `imports = [...]` (and sibling
+// `containerd.d/*.toml` / `<HostRoot>/etc/k0s/containerd.d/*.toml` when
+// present), resolving host-absolute import patterns under hostRoot.
+func readContainerdConfigWithImports(configured, hostRoot string) (string, bool) {
+	candidates := containerdConfigCandidates(configured, hostRoot)
+	var mainPath string
+	var mainBytes []byte
+	for _, p := range candidates {
 		b, err := os.ReadFile(p) // #nosec G304 -- configured host containerd config path
 		if err != nil {
 			continue
 		}
-		return ParseContainerdConfigDeprecations(string(b))
+		mainPath = p
+		mainBytes = b
+		break
 	}
-	return nil
-}
+	if mainPath == "" {
+		return "", false
+	}
 
-func containerdConfigCandidates(configured string) []string {
-	var paths []string
-	if configured != "" {
-		paths = append(paths, configured)
+	const maxFiles = 64
+	const maxDepth = 4
+	visited := map[string]bool{filepath.Clean(mainPath): true}
+	var buf strings.Builder
+	buf.Write(mainBytes)
+	buf.WriteByte('\n')
+
+	resolveImportGlob := func(baseDir, pat string) []string {
+		pat = strings.TrimSpace(pat)
+		if pat == "" {
+			return nil
+		}
+		var globs []string
+		if filepath.IsAbs(pat) {
+			if hostRoot != "" && hostRoot != "/" &&
+				!strings.HasPrefix(pat, filepath.Clean(hostRoot)+string(filepath.Separator)) {
+				globs = append(globs, filepath.Join(hostRoot, strings.TrimPrefix(pat, "/")))
+			}
+			globs = append(globs, pat)
+		} else {
+			globs = append(globs, filepath.Join(baseDir, pat))
+		}
+		var matches []string
+		for _, g := range globs {
+			if m, err := filepath.Glob(g); err == nil && len(m) > 0 {
+				matches = append(matches, m...)
+				break
+			}
+		}
+		slices.Sort(matches)
+		return matches
 	}
-	for _, fallback := range []string{
-		"/host/etc/k0s/containerd.toml",
-		"/host/run/k0s/containerd.toml",
-		"/etc/k0s/containerd.toml",
-		"/run/k0s/containerd.toml",
-	} {
-		if fallback != configured {
-			paths = append(paths, fallback)
+
+	var walk func(baseDir, text string, depth int)
+	walk = func(baseDir, text string, depth int) {
+		if depth > maxDepth || len(visited) >= maxFiles {
+			return
+		}
+		patterns := parseTOMLImports(text)
+		// Also check k0s's drop-in directory alongside the config file (and
+		// /etc/k0s/containerd.d/*.toml when using default auto-discovery).
+		if depth == 0 {
+			patterns = append(patterns, filepath.Join(baseDir, "containerd.d", "*.toml"))
+			if configured == "" {
+				patterns = append(patterns, "/etc/k0s/containerd.d/*.toml")
+			}
+		}
+		for _, pat := range patterns {
+			for _, match := range resolveImportGlob(baseDir, pat) {
+				if len(visited) >= maxFiles {
+					return
+				}
+				clean := filepath.Clean(match)
+				if visited[clean] {
+					continue
+				}
+				visited[clean] = true
+				raw, err := os.ReadFile(clean) // #nosec G304 -- containerd config import drop-in
+				if err != nil {
+					continue
+				}
+				buf.Write(raw)
+				buf.WriteByte('\n')
+				walk(filepath.Dir(clean), string(raw), depth+1)
+			}
 		}
 	}
-	return paths
+	walk(filepath.Dir(mainPath), string(mainBytes), 0)
+	return buf.String(), true
 }
 
 // ParseContainerdConfigDeprecations scans a containerd config TOML for
-// containerd 2.x breaking deprecations.
+// containerd 2.x breaking deprecations (ignoring `#` TOML comments).
 func ParseContainerdConfigDeprecations(tomlText string) []string {
+	cleaned := stripTOMLComments(tomlText)
 	var findings []string
-	if ctrConfigVersion2Re.MatchString(tomlText) {
+	if ctrConfigVersion2Re.MatchString(cleaned) {
 		findings = append(findings, "version=2")
 	}
-	if ctrDeprecatedCRIRe.MatchString(tomlText) {
+	if ctrDeprecatedCRIRe.MatchString(cleaned) {
 		findings = append(findings, "io.containerd.grpc.v1.cri")
 	}
-	if ctrInlineMirrorsRe.MatchString(tomlText) {
+	if ctrInlineMirrorsRe.MatchString(cleaned) {
 		findings = append(findings, "inline_registry.mirrors")
 	}
 	return findings
@@ -143,7 +304,7 @@ func (c *UpgradeReadinessCheck) auditDeprecationsCLI(ctx context.Context, now ti
 		return c.lastDepListCount
 	}
 	c.lastDepListAt = now
-	out, err := c.d.Cfg.Seams.Ctr.ExecOut(ctx, "k0s", "ctr", "deprecations", "list")
+	out, err := c.d.Cfg.Seams.Ctr.ExecOut(ctx, c.d.Cfg.Seams.Ctr.CtrCLIArgvGlobal("deprecations", "list")...)
 	if err != nil {
 		return c.lastDepListCount
 	}

@@ -608,6 +608,7 @@ func (w *wiring) descriptors() []Descriptor {
 			Name:    "kinedb",
 			EnvFlag: envnames.EnvEnableKinedb,
 			Default: envx.ModeAuto,
+			Needs:   Needs{StandaloneOnly: true},
 			Auto: func(w *wiring) bool {
 				// Auto-enable only in standalone systemd mode so DaemonSet
 				// pods on nodes with /opt/apps/postgres/.env never auto-enable

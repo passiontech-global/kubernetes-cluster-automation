@@ -580,3 +580,49 @@ func TestW09UnlinkedOpenFilesProcIdentityFailClosed(t *testing.T) {
 		t.Fatalf("KillPIDVerified must not be invoked when Proc.Identity returns !ok:\n%s", logs)
 	}
 }
+
+func TestUnlinkedOpenFilesDedupSharedInodeAcrossSiblingPIDsInSameUnit(t *testing.T) {
+	isCtrl := true
+	dsPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "fluent-bit-node-a",
+			Namespace: "logging",
+			UID:       types.UID(wdepstest.UIDA),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "DaemonSet", Name: "fluent-bit", Controller: &isCtrl,
+			}},
+		},
+		Spec: corev1.PodSpec{NodeName: "node-a"},
+	}
+	e := fixture(t, dsPod)
+	e.DiskUsed = 0.90
+	cgLine := "0::/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod" +
+		strings.ReplaceAll(wdepstest.UIDA, "-", "_") + ".slice/cri-containerd-abc.scope\n"
+	dataDev := k0sDataDev(t, e.H.Cfg.K0sDataDir)
+
+	// Two sibling fluent-bit PIDs in the SAME DaemonSet pod hold FDs to the
+	// SAME 300MiB deleted inode (dev=dataDev, ino=9001). Deduped per unitKey,
+	// unitBytes is 300MiB (< 512MiB) so SIGHUP MUST NOT fire!
+	for _, pid := range []int{5501, 5502} {
+		e.MkStatProc(t, pid, "fluent-bit", "S", "")
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, strconv.Itoa(pid), "cgroup"), cgLine)
+		e.mkDeletedFD(t, pid, 3, "/var/log/containers/shared.log")
+	}
+	e.stubDeletedFDStats(map[string]deletedStat{
+		"5501:3": {dev: dataDev, ino: 9001, size: mib(300)},
+		"5502:3": {dev: dataDev, ino: 9001, size: mib(300)},
+	})
+
+	wdepstest.Check[*runtime.UnlinkedOpenFilesCheck](e.H, wdeps.CheckUnlinkedOpenFiles).Run(
+		context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			Pods:         []corev1.Pod{*dsPod},
+		})
+	if e.H.UnlinkedOpenFileBytes != mib(300) || e.H.UnlinkedOpenFileCount != 1 {
+		t.Fatalf("gauges=%d/%d want %d/1", e.H.UnlinkedOpenFileBytes, e.H.UnlinkedOpenFileCount, mib(300))
+	}
+	if len(e.Kills) != 0 {
+		t.Fatalf("sibling PIDs sharing one 300MiB inode double-counted past 512MiB and fired SIGHUP: %+v", e.Kills)
+	}
+}

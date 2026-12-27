@@ -71,3 +71,60 @@ func TestCtrUpgradeReadinessConfigCLIAndMirrorFallback(t *testing.T) {
 		t.Fatalf("duplicate journal line incremented mirror fallback counter to %v", got)
 	}
 }
+
+func TestCtrUpgradeReadinessCommentsImportsExplicitPathAndRegexPrecision(t *testing.T) {
+	t.Run("ignores_toml_comments_and_follows_imports_under_hostroot", func(t *testing.T) {
+		e := fixture(t)
+		hostRoot := t.TempDir()
+		e.H.Cfg.HostRoot = hostRoot
+		mainCfg := filepath.Join(hostRoot, "run", "k0s", "containerd.toml")
+		testutil.WriteFile(t, mainCfg, strings.Join([]string{
+			"version = 3",
+			`# [plugins."io.containerd.grpc.v1.cri"]`,
+			`imports = ["/etc/k0s/containerd.d/*.toml"]`,
+		}, "\n"))
+		dropIn := filepath.Join(hostRoot, "etc", "k0s", "containerd.d", "legacy.toml")
+		testutil.WriteFile(t, dropIn, "[plugins.\"io.containerd.grpc.v1.cri\".registry.mirrors.\"docker.io\"]\n")
+		e.H.Cfg.Ctr.ConfigPath = mainCfg
+		e.H.Cfg.Seams.Ctr.ExecOut = func(context.Context, ...string) (string, error) { return "", nil }
+
+		e.H.Check(wdeps.CheckCtrUpgradeReadiness).Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			JournalOnce: func() string {
+				return "kubelet: falling back to cgroupfs driver\nsystemd: falling back to default target\n"
+			},
+			JournalOK: func() bool { return true },
+		})
+		// Drop-in has io.containerd.grpc.v1.cri + inline_registry.mirrors (=2); main version=3 & comment ignored.
+		if got := promtest.ToFloat64(e.H.Deps.ContainerdDeprecationCount); got != 2 {
+			t.Fatalf("ContainerdDeprecationCount=%v want 2 from imported drop-in", got)
+		}
+		if got := promtest.ToFloat64(e.H.Deps.RegistryMirrorFallbackTotal.WithLabelValues("unknown")); got != 0 {
+			t.Fatalf("unrelated falling back journal lines incremented mirror fallback: %v", got)
+		}
+	})
+
+	t.Run("explicit_missing_config_path_does_not_fallback_to_host_and_passes_custom_address", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.Ctr.ConfigPath = filepath.Join(t.TempDir(), "does-not-exist.toml")
+		e.H.Cfg.Seams.Ctr.Client = wdeps.NewCtrClient("/opt/custom/run/k0s/containerd.sock")
+		var gotArgv []string
+		e.H.Cfg.Seams.Ctr.ExecOut = func(_ context.Context, argv ...string) (string, error) {
+			gotArgv = append([]string(nil), argv...)
+			return "", nil
+		}
+
+		e.H.Check(wdeps.CheckCtrUpgradeReadiness).Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+		})
+		if got := promtest.ToFloat64(e.H.Deps.ContainerdDeprecationCount); got != 0 {
+			t.Fatalf("missing explicit ConfigPath fell back to host config: count=%v", got)
+		}
+		joined := strings.Join(gotArgv, " ")
+		if !strings.Contains(joined, "--address /opt/custom/run/k0s/containerd.sock") {
+			t.Fatalf("deprecations list missing --address for custom socket: %v", gotArgv)
+		}
+	})
+}

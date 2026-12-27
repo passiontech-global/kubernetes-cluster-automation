@@ -74,7 +74,7 @@ func TestMaybeRemoveDeadLearnerRespectsCorruptBlocked(t *testing.T) {
 	}
 }
 
-func TestPickHealthyFollowerForMoveLeaderFailsClosed(t *testing.T) {
+func TestCheckHAClusterHealthyForDefragFailsClosed(t *testing.T) {
 	members := []etcdmaint.MemberInfo{
 		{ID: 101, Name: "ctrl-1", ClientURLs: []string{"https://10.0.0.1:2379"}},
 		{ID: 202, Name: "ctrl-2", ClientURLs: []string{"https://10.0.0.2:2379"}},
@@ -82,7 +82,7 @@ func TestPickHealthyFollowerForMoveLeaderFailsClosed(t *testing.T) {
 	}
 	st := etcdStatusInfo{memberID: 101, leader: 101}
 
-	t.Run("error_without_stdout_returns_zero", func(t *testing.T) {
+	t.Run("error_without_stdout_fails_closed", func(t *testing.T) {
 		chk := &GuardCheck{d: &cdeps.Deps{Cfg: cdeps.Config{
 			Seams: cdeps.Seams{Etcd: cdeps.Etcd{
 				EtcdctlFn: func(context.Context, ...string) ([]byte, error) {
@@ -90,12 +90,12 @@ func TestPickHealthyFollowerForMoveLeaderFailsClosed(t *testing.T) {
 				},
 			}},
 		}}}
-		if got := chk.pickHealthyFollowerForMoveLeader(context.Background(), st, members); got != 0 {
-			t.Fatalf("got=%d want 0 (fail-closed on health error)", got)
+		if got, ok, _ := chk.checkHAClusterHealthyForDefrag(context.Background(), st, members); ok || got != 0 {
+			t.Fatalf("got=(%d, %t) want (0, false) on health error", got, ok)
 		}
 	})
 
-	t.Run("nonzero_exit_mixed_json_picks_only_healthy_peer", func(t *testing.T) {
+	t.Run("nonzero_exit_mixed_json_blocks_ha_defrag", func(t *testing.T) {
 		chk := &GuardCheck{d: &cdeps.Deps{Cfg: cdeps.Config{
 			Seams: cdeps.Seams{Etcd: cdeps.Etcd{
 				EtcdctlFn: func(context.Context, ...string) ([]byte, error) {
@@ -107,25 +107,25 @@ func TestPickHealthyFollowerForMoveLeaderFailsClosed(t *testing.T) {
 				},
 			}},
 		}}}
-		if got := chk.pickHealthyFollowerForMoveLeader(context.Background(), st, members); got != 303 {
-			t.Fatalf("got=%d want 303 (healthy peer from non-zero stdout JSON)", got)
+		if got, ok, _ := chk.checkHAClusterHealthyForDefrag(context.Background(), st, members); ok || got != 0 {
+			t.Fatalf("got=(%d, %t) want (0, false) when any peer is unhealthy", got, ok)
 		}
 	})
 
-	t.Run("nonzero_exit_all_peers_unhealthy_returns_zero", func(t *testing.T) {
+	t.Run("all_healthy_returns_follower_id", func(t *testing.T) {
 		chk := &GuardCheck{d: &cdeps.Deps{Cfg: cdeps.Config{
 			Seams: cdeps.Seams{Etcd: cdeps.Etcd{
 				EtcdctlFn: func(context.Context, ...string) ([]byte, error) {
 					return []byte(`[
 						{"endpoint":"https://10.0.0.1:2379","health":true},
-						{"endpoint":"https://10.0.0.2:2379","health":false,"error":"down"},
-						{"endpoint":"https://10.0.0.3:2379","health":false,"error":"down"}
-					]`), errors.New("exit status 1")
+						{"endpoint":"https://10.0.0.2:2379","health":true},
+						{"endpoint":"https://10.0.0.3:2379","health":true}
+					]`), nil
 				},
 			}},
 		}}}
-		if got := chk.pickHealthyFollowerForMoveLeader(context.Background(), st, members); got != 0 {
-			t.Fatalf("got=%d want 0 (all peers unhealthy)", got)
+		if got, ok, reason := chk.checkHAClusterHealthyForDefrag(context.Background(), st, members); !ok || got != 202 {
+			t.Fatalf("got=(%d, %t, %q) want (202, true)", got, ok, reason)
 		}
 	})
 }

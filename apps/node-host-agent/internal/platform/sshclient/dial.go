@@ -206,10 +206,18 @@ func (c Config) DialVia(ctx context.Context, user, host string,
 		nc  net.Conn
 		err error
 	}
-	ch := make(chan dialResult, 1)
+	ch := make(chan dialResult)
 	abandoned := make(chan struct{})
 	go func() {
 		nc, derr := b.Client.Dial("tcp", addr)
+		select {
+		case <-abandoned:
+			if nc != nil {
+				_ = nc.Close()
+			}
+			return
+		default:
+		}
 		select {
 		case ch <- dialResult{nc: nc, err: derr}:
 		case <-abandoned:
