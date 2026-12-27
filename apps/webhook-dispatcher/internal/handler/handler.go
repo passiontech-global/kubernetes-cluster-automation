@@ -11,8 +11,9 @@
 // This file owns the Handler configuration, admission entrypoints and
 // the ServeHTTP front half — headers, signature verification, payload
 // parsing and the pre-index filters. Pre-auth admission and body
-// buffering live in preauth.go, trusted-proxy client IP extraction in
-// ipextract.go, and pre-auth rate/byte limiters in preauth_limiter.go;
+// buffering live in preauth.go, trusted-proxy client IP extraction
+// uses hostkit's httpx.ClientIPResolver, and pre-auth rate/byte
+// limiters live in preauth_limiter.go;
 // the post-verification half (index ensure, repo match, zero-match
 // refresh retry and detached fan-out) lives in dispatch.go; the shared
 // response/log-safety helpers live in respond.go.
@@ -28,6 +29,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/webhook-dispatcher/internal/concourse"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/webhook-dispatcher/internal/verify"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
@@ -194,7 +196,7 @@ type Handler struct {
 	reqSem chan struct{}
 	// ipResolver extracts trusted-proxy client IPs and preAuth bounds
 	// concurrent pre-verification reads, per-IP counts, and body bytes.
-	ipResolver *ClientIPResolver
+	ipResolver *httpx.ClientIPResolver
 	preAuth    *preAuthLimiter
 	deduper    DeliveryDeduper
 	now        timex.Clock
@@ -232,7 +234,7 @@ func NewWithOptions(secret string, b Backend, opts Options) *Handler {
 		sem:        make(chan struct{}, fanoutWorkers),
 		budget:     fanoutBudget,
 		reqSem:     make(chan struct{}, maxInflightRequests),
-		ipResolver: NewClientIPResolver(opts.TrustedProxyCIDRs),
+		ipResolver: httpx.NewClientIPResolver(opts.TrustedProxyCIDRs),
 		preAuth:    newPreAuthLimiterWithBytes(opts.MaxPreAuthPerIP, opts.MaxPreAuthBytesPerIP),
 		deduper:    opts.Deduper,
 		now:        timex.SystemClock,

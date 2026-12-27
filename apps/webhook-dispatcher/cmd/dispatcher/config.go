@@ -104,7 +104,7 @@ func loadConfig() (dispatcherConfig, error) {
 		return dispatcherConfig{}, err
 	}
 
-	trustedProxies, err := parseTrustedProxyCIDRs(trustedProxiesRaw)
+	trustedProxies, err := httpx.ParseTrustedProxyCIDRs(trustedProxiesRaw)
 	if err != nil {
 		logger().Error("invalid TRUSTED_PROXY_CIDRS", "error", err)
 		return dispatcherConfig{}, err
@@ -162,22 +162,6 @@ func dedupTeams(items []string) []string {
 		out = append(out, item)
 	}
 	return out
-}
-
-func parseTrustedProxyCIDRs(raw string) ([]netip.Prefix, error) {
-	items := envx.SplitCommaList(raw)
-	if len(items) == 0 {
-		return nil, nil
-	}
-	prefixes := make([]netip.Prefix, 0, len(items))
-	for _, item := range items {
-		pfx, err := netip.ParsePrefix(item)
-		if err != nil {
-			return nil, fmt.Errorf("invalid TRUSTED_PROXY_CIDRS entry %q: %w", item, err)
-		}
-		prefixes = append(prefixes, pfx)
-	}
-	return prefixes, nil
 }
 
 // parseDedupTTL parses WEBHOOK_DEDUP_TTL without warning on explicit

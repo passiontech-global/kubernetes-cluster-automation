@@ -1,6 +1,7 @@
 // preauth.go — pre-authentication admission controls, bounded body
 // buffering, and HMAC verification paths (delegating IP resolution to
-// ipextract.go and pre-auth concurrency/byte budgeting to preauth_limiter.go).
+// httpx.ClientIPResolver and pre-auth concurrency/byte budgeting to
+// preauth_limiter.go).
 package handler
 
 import (

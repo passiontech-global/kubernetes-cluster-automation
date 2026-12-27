@@ -47,7 +47,8 @@ BEFORE the signal loop: a port collision aborts boot, not readiness.
 Env surface: `GITHUB_WEBHOOK_SECRET`, `CI_WEBHOOK_TOKEN`,
 `LOCAL_USERS` required (missing vars abort boot with a logged list);
 `CONCOURSE_URL`, `CONCOURSE_TEAMS`, `CONCOURSE_TEAM`, `LISTEN_ADDR`, `METRICS_ADDR`,
-`PPROF_ADDR` optional via `envx.String`. Env is read in exactly one
+`PPROF_ADDR`, `TRUSTED_PROXY_CIDRS`, `WEBHOOK_MAX_PREAUTH_PER_IP`,
+`WEBHOOK_DEDUP_TTL` optional via `envx`. Env is read in exactly one
 place — `cmd/dispatcher/config.go`; the full operator-facing catalog
 lives in `docs/env.md` (hand-maintained; update it when adding a knob).
 
@@ -102,7 +103,7 @@ lives in `docs/env.md` (hand-maintained; update it when adding a knob).
 - `internal/releaseglob` — test-only package keeping the CI/release
   path contract honest: compares the `paths:` globs of
   `release-webhook-dispatcher.yml` (plus its `lib_paths` git-cliff
-  include) and the `jq consumers()` docker-detect arms of `ci.yml`
+  include) and `ci.yml` (`cidetect`)
   against `go list -deps ./cmd/...`, so a changed hostkit/jinja
   subtree never silently skips — nor over-fires — a release or image
   build.
