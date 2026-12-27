@@ -453,7 +453,7 @@ func selectSupersededHelmTargets(secrets []*corev1.Secret) []quotaHelmSecretTarg
 		if s == nil || s.DeletionTimestamp != nil {
 			continue
 		}
-		if s.Type != "" && s.Type != quotaPressureHelmReleaseType && !strings.HasPrefix(s.Name, "sh.helm.release.v1.") {
+		if (s.Type != "" && s.Type != quotaPressureHelmReleaseType) || !strings.HasPrefix(s.Name, "sh.helm.release.v1.") || s.Labels["owner"] != "helm" {
 			continue
 		}
 		if s.Labels["status"] != "superseded" {

@@ -70,6 +70,75 @@ type crossProcessSafetyState struct {
 	hasSync     bool
 	publishedAt time.Time
 	storms      []string
+	hook        func(fresh bool)
+	notified    bool
+	lastFresh   bool
+}
+
+// SetCrossProcessSafetyHook registers fn to run whenever p's cross-process
+// safety verdict freshness changes (fresh=false when failing closed on stale
+// or unreadable verdicts in -mode=healer; fresh=true when hydrated/disabled).
+func (p *Policy) SetCrossProcessSafetyHook(fn func(fresh bool)) {
+	if p == nil {
+		p = &defaultPolicy
+	}
+	p.safetyMu.Lock()
+	p.safety.hook = fn
+	p.safety.notified = false
+	p.safetyMu.Unlock()
+}
+
+// SetCrossProcessSafetyHook registers fn on DefaultPolicy().
+func SetCrossProcessSafetyHook(fn func(fresh bool)) {
+	defaultPolicy.SetCrossProcessSafetyHook(fn)
+}
+
+func (p *Policy) isCrossProcessSafetyFreshLocked(now time.Time) bool {
+	if !p.safety.required {
+		return true
+	}
+	if !p.safety.hasSync || p.safety.publishedAt.IsZero() {
+		return false
+	}
+	age := now.Sub(p.safety.publishedAt)
+	if age < -2*time.Minute {
+		return false
+	}
+	return age <= p.safety.maxAge
+}
+
+func (p *Policy) isCrossProcessSafetyFreshNoNotify(now time.Time) bool {
+	if p == nil {
+		p = &defaultPolicy
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	p.safetyMu.Lock()
+	defer p.safetyMu.Unlock()
+	return p.isCrossProcessSafetyFreshLocked(now)
+}
+
+func (p *Policy) notifyCrossProcessSafetyFreshness(now time.Time) bool {
+	if p == nil {
+		p = &defaultPolicy
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	p.safetyMu.Lock()
+	fresh := p.isCrossProcessSafetyFreshLocked(now)
+	var hook func(bool)
+	if p.safety.hook != nil && (!p.safety.notified || p.safety.lastFresh != fresh) {
+		p.safety.notified = true
+		p.safety.lastFresh = fresh
+		hook = p.safety.hook
+	}
+	p.safetyMu.Unlock()
+	if hook != nil {
+		hook(fresh)
+	}
+	return fresh
 }
 
 // RequireCrossProcessSafety arms fail-closed cross-process safety verdict
@@ -82,10 +151,15 @@ func (p *Policy) RequireCrossProcessSafety(maxAge time.Duration) {
 	if maxAge <= 0 {
 		maxAge = DefaultStatefulQuorumMaxAge
 	}
+	now := time.Now()
+	if g := p.partition.Load(); g != nil {
+		now = g.nowTime()
+	}
 	p.safetyMu.Lock()
-	defer p.safetyMu.Unlock()
 	p.safety.required = true
 	p.safety.maxAge = maxAge
+	p.safetyMu.Unlock()
+	p.notifyCrossProcessSafetyFreshness(now)
 }
 
 // DisableCrossProcessSafetyRequirement clears cross-process safety enforcement
@@ -95,8 +169,17 @@ func (p *Policy) DisableCrossProcessSafetyRequirement() {
 		p = &defaultPolicy
 	}
 	p.safetyMu.Lock()
-	defer p.safetyMu.Unlock()
-	p.safety = crossProcessSafetyState{}
+	hook := p.safety.hook
+	wasStale := p.safety.notified && !p.safety.lastFresh
+	p.safety = crossProcessSafetyState{hook: hook}
+	if hook != nil && wasStale {
+		p.safety.notified = true
+		p.safety.lastFresh = true
+	}
+	p.safetyMu.Unlock()
+	if hook != nil && wasStale {
+		hook(true)
+	}
 }
 
 // CrossProcessSafetyRequired reports whether p requires fresh cross-process
@@ -114,25 +197,7 @@ func (p *Policy) CrossProcessSafetyRequired() bool {
 // either not required (single-binary -mode=all) or have been synced within
 // maxAge as of now (rejecting future clock skew beyond 2m).
 func (p *Policy) IsCrossProcessSafetyFresh(now time.Time) bool {
-	if p == nil {
-		p = &defaultPolicy
-	}
-	if now.IsZero() {
-		now = time.Now()
-	}
-	p.safetyMu.Lock()
-	defer p.safetyMu.Unlock()
-	if !p.safety.required {
-		return true
-	}
-	if !p.safety.hasSync || p.safety.publishedAt.IsZero() {
-		return false
-	}
-	age := now.Sub(p.safety.publishedAt)
-	if age < -2*time.Minute {
-		return false
-	}
-	return age <= p.safety.maxAge
+	return p.notifyCrossProcessSafetyFreshness(now)
 }
 
 // MarkCrossProcessSafetyUnreadable records that the latest read of the sibling
@@ -147,10 +212,11 @@ func (p *Policy) MarkCrossProcessSafetyUnreadable(now time.Time) {
 		now = time.Now()
 	}
 	p.safetyMu.Lock()
-	defer p.safetyMu.Unlock()
 	if p.safety.hasSync && now.Sub(p.safety.publishedAt) > p.safety.maxAge {
 		p.safety.hasSync = false
 	}
+	p.safetyMu.Unlock()
+	p.notifyCrossProcessSafetyFreshness(now)
 }
 
 // MarshalSafetyVerdicts serializes all 4 safety gate verdicts on p at now
@@ -265,6 +331,7 @@ func (p *Policy) HydrateSafetyVerdicts(data []byte, now time.Time) error {
 	p.safety.publishedAt = pubAt
 	p.safety.storms = storms
 	p.safetyMu.Unlock()
+	p.notifyCrossProcessSafetyFreshness(now)
 	return nil
 }
 

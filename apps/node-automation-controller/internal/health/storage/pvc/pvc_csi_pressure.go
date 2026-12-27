@@ -203,7 +203,7 @@ func (c *pvcLifecycleGuardCheck) maybeTaintCSIPressureNode(
 	}
 	nodes, nerr := c.AllNodes(ctx)
 	if nerr != nil {
-		c.RefundGrant(ctx, now)
+		c.RefundGrantForAction(ctx, "taint-csinode-volume-pressure", now)
 		if !apierrors.IsForbidden(nerr) {
 			c.IncError(ctx)
 		}
@@ -217,11 +217,11 @@ func (c *pvcLifecycleGuardCheck) maybeTaintCSIPressureNode(
 		}
 	}
 	if nodeObj == nil {
-		c.RefundGrant(ctx, now)
+		c.RefundGrantForAction(ctx, "taint-csinode-volume-pressure", now)
 		return false
 	}
 	if allowed, reason := c.TryAcquireTarget(ctx, CheckNamePVCLifecycleGuard, nodeName, now); !allowed {
-		c.RefundGrant(ctx, now)
+		c.RefundGrantForAction(ctx, "taint-csinode-volume-pressure", now)
 		log.Info("DEFER: CSINode volume-pressure target circuit open — taint skipped",
 			"node", nodeName, "reason", reason)
 		return false

@@ -395,7 +395,7 @@ func (c *volsyncDRRPOGuardCheck) maybeUnlockResticRepo(
 	pol := heal.ResolvePolicy(ctx, c.Policy)
 	allowed, breakReason := c.unlockBreaker.TryAcquireTarget(CheckNameVolSyncDRRPOGuard, targetKey, now)
 	if !allowed {
-		pol.RefundGrant(now)
+		c.RefundGrant(ctx, now)
 		escKey := "unlock-breaker/" + targetKey
 		if !c.escalateCooling.CooledDown(escKey, volsyncUnlockCooldown, now) {
 			c.escalateCooling.Stamp(escKey, now)
@@ -422,7 +422,7 @@ func (c *volsyncDRRPOGuardCheck) maybeUnlockResticRepo(
 		},
 	})
 	if merr != nil {
-		pol.RefundGrant(now)
+		c.RefundGrant(ctx, now)
 		c.unlockBreaker.Refund(CheckNameVolSyncDRRPOGuard, targetKey, now)
 		return
 	}

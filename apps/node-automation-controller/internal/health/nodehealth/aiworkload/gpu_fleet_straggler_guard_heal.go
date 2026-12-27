@@ -94,7 +94,7 @@ func reconcileStragglerTaints(
 			continue
 		}
 		if allowed, reason := d.TryAcquireTarget(ctx, CheckNameGPUFleetStragglerGuard, nodeName, now); !allowed {
-			d.RefundGrant(ctx, now)
+			d.RefundGrantForAction(ctx, "taint-gpu-straggler", now)
 			log.Info("DEFER: gpu straggler taint target circuit open", "node", nodeName, "reason", reason)
 			continue
 		}

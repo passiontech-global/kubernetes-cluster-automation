@@ -1878,3 +1878,31 @@ func TestM7KnownRefServiceWithoutNameOrServedMatchSkipsBlindFallback(t *testing.
 		t.Fatal("known-ref Deployment with Service-name/SAN match must be rolled out")
 	}
 }
+
+func TestLiveSocketAuditPreservesGaugesAndStreaksWhenSecretListForbidden(t *testing.T) {
+	metrics.TLSLiveSocketDrift.Reset()
+	t.Cleanup(metrics.TLSLiveSocketDrift.Reset)
+
+	cs := fake.NewSimpleClientset()
+	a := &certDriftAuditor{cs: cs, now: func() time.Time { return time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC) }}
+	// Seed an active live drift gauge and streak from a prior sweep.
+	a.seenLiveDrift.Begin()
+	a.seenLiveDrift.Emit(liveDriftMetricKey{namespace: "apps", service: "api", secret: "api-tls"}, "apps", "api", "api-tls")
+	metrics.TLSLiveSocketDrift.WithLabelValues("apps", "api", "api-tls").Set(1)
+	a.liveDriftStreak.Hit("apps/api/api-tls")
+
+	// Simulate Check B seeing 403 Forbidden on TLS secret list -> empty secrets + liveRunSecretForbidden=true.
+	a.liveRunSecretSet = true
+	a.liveRunSecretForbidden = true
+	a.liveRunSecretMeta = map[secretMetricKey]tlsSecretMeta{}
+
+	if err := a.auditLiveSockets(ctx); err != nil {
+		t.Fatalf("auditLiveSockets on secret 403: %v", err)
+	}
+	if v := ptestutil.ToFloat64(metrics.TLSLiveSocketDrift.WithLabelValues("apps", "api", "api-tls")); v != 1 {
+		t.Fatalf("TLSLiveSocketDrift pruned on liveRunSecretForbidden: got %v, want 1", v)
+	}
+	if a.liveDriftStreak.Count("apps/api/api-tls") != 1 {
+		t.Fatal("liveDriftStreak was pruned on liveRunSecretForbidden")
+	}
+}

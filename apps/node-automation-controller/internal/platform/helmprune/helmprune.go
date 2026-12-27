@@ -156,15 +156,36 @@ func cachedHelmSecretSize(ctx context.Context, cs kubernetes.Interface, s *corev
 	return sz, true
 }
 
-// ListHelmSecretsMeta lists all Helm release Secrets using PartialObjectMetadata
-// (or typed fallback when meta is nil), stripping Data payloads on fallback so
-// callers can share one cluster-wide metadata census per sweep.
+// ListHelmSecretsMeta lists Helm release Secrets using PartialObjectMetadata
+// (or typed fallback when meta is nil), scoping to AllowedNamespaces() when
+// configured and stripping Data payloads on fallback so callers can share one
+// metadata census per sweep.
 func ListHelmSecretsMeta(ctx context.Context, meta metadata.Interface,
 	cs kubernetes.Interface, dyn dynamic.Interface) ([]corev1.Secret, error) {
 	opts := metav1.ListOptions{
 		LabelSelector: "owner=helm",
 		FieldSelector: "type=" + helmReleaseSecretType,
 		Limit:         kube.DefaultListPageSize,
+	}
+	if allowed := AllowedNamespaces(); len(allowed) > 0 {
+		var secrets []corev1.Secret
+		for _, ns := range allowed {
+			var items []corev1.Secret
+			var lerr error
+			if meta != nil {
+				items, lerr = listHelmSecretsPartialNS(ctx, meta, cs, dyn, ns, opts)
+			} else {
+				items, _, lerr = listHelmSecretsTypedNS(ctx, cs, ns, opts, false)
+			}
+			if lerr != nil {
+				if apierrors.IsForbidden(lerr) {
+					continue
+				}
+				return nil, lerr
+			}
+			secrets = append(secrets, items...)
+		}
+		return secrets, nil
 	}
 	if meta != nil {
 		return listHelmSecretsPartialNS(ctx, meta, cs, dyn, metav1.NamespaceAll, opts)
@@ -355,6 +376,9 @@ func PruneSupersededHelmSecretsFromList(ctx context.Context,
 		v int
 	}
 	for k, relSecrets := range byRelease {
+		if !NamespaceAllowed(k.ns) {
+			continue
+		}
 		// Pass 1: find highestDeployed (max version with status=="deployed").
 		highestDeployed := -1
 		for i := range relSecrets {

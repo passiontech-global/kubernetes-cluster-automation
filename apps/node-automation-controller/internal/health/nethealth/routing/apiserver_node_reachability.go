@@ -355,7 +355,7 @@ func (c *apiserverNodeReachabilityCheck) run(ctx context.Context, sc *probefw.Sw
 			CheckNameApiserverNodeReachability, n.Name, now); !allowed {
 			// The budget grant HealAllowed spent buys a
 			// mutation — the circuit denial means none happens.
-			c.RefundGrant(ctx, now)
+			c.RefundGrantForAction(ctx, "taint-dark-node", now)
 			log.Info("DEFER: heal target circuit open — fence skipped",
 				"node", n.Name, "reason", reason)
 			continue

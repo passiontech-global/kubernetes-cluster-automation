@@ -170,8 +170,16 @@ func TestIngressHealthGuardPreservesGatewaySecretsInX509CacheOnNon15mSweeps(t *t
 		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web"},
 		Spec:       networkingv1.IngressSpec{IngressClassName: ptr.To("nginx")},
 	}
+	gc := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "gateway.networking.k8s.io/v1",
+			"kind":       "GatewayClass",
+			"metadata":   map[string]any{"name": "cilium"},
+			"spec":       map[string]any{"controllerName": "io.cilium/gateway-controller"},
+		},
+	}
 	cs := fake.NewSimpleClientset(gwSecret, gwSvc, ing)
-	d := probetest.NewDeps(cs, gwOpDyn(t, gw))
+	d := probetest.NewDeps(cs, gwOpDyn(t, gc, gw))
 	probetest.FreezeNow(d, base)
 
 	c := &ingressHealthGuardCheck{

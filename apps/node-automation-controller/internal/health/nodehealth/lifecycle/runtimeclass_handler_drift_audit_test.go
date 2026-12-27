@@ -1,13 +1,17 @@
 package lifecycle
 
 import (
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	nodev1 "k8s.io/api/node/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
@@ -103,5 +107,16 @@ func TestRuntimeClassHandlerDriftAudit(t *testing.T) {
 		if ev.Reason != runtimeClassEventReason {
 			t.Fatalf("unexpected event reason %q", ev.Reason)
 		}
+	}
+
+	// On subsequent sweep with event list failure, freshly-emitted handler_missing
+	// finding from pod status must NOT be duplicated in Why by CarryLedgerWhere.
+	cs.PrependReactor("list", "events", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("events unavailable")
+	})
+	probetest.FreezeNow(d, base.Add(time.Minute))
+	resEvErr := probetest.Drive(t, t.Context(), d, chk)
+	if cnt := strings.Count(resEvErr.Why, "apps/p-nvidia"); cnt != 1 {
+		t.Fatalf("CarryLedgerWhere duplicated freshly-emitted handler_missing finding (count=%d): %q", cnt, resEvErr.Why)
 	}
 }

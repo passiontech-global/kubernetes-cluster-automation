@@ -139,6 +139,10 @@ func (a *certDriftAuditor) auditLiveSockets(ctx context.Context) error {
 			return fmt.Errorf("live socket audit secrets: %w", err)
 		}
 	}
+	if a.liveRunSecretForbidden {
+		log.V(1).Info("SKIP: live socket audit skipped — TLS secret list forbidden (403); preserving existing gauges")
+		return nil
+	}
 	if len(secrets) == 0 {
 		prune()
 		return nil

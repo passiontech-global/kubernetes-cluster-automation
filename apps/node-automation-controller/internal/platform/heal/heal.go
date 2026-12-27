@@ -67,6 +67,16 @@ type GateOpts struct {
 // cooldown check, maintenance-mutex scope evaluation (fail closed on error),
 // and optional fleet heal budget gate.
 func Allowed(ctx context.Context, log logr.Logger, opts GateOpts) (proceed bool, unverifiable bool) {
+	proceed, unverifiable, _ = AllowedTracked(ctx, log, opts)
+	return proceed, unverifiable
+}
+
+// AllowedTracked runs the same unified heal preamble as Allowed and additionally
+// reports whether CheckGlobalDisruptionBudget actually recorded a hit into the
+// unified disruption budget window (so callers refunding unused grants never
+// pop a sibling's hit when SkipPartitionGuard, observe-only exhaustion, or
+// dry-run left no hit recorded).
+func AllowedTracked(ctx context.Context, log logr.Logger, opts GateOpts) (proceed bool, unverifiable bool, disruptionRecorded bool) {
 	now := opts.Now
 	if now.IsZero() {
 		now = time.Now()
@@ -76,20 +86,20 @@ func Allowed(ctx context.Context, log logr.Logger, opts GateOpts) (proceed bool,
 	if !isNilObject(opts.Obj) && opts.AnnoKey != "" {
 		if PersistedCooledDown(ctx, opts.Heals, opts.Obj, opts.AnnoKey, opts.Key, opts.Cooldown, now) {
 			log.Info("skip heal: persisted stamp inside cooldown", "target", opts.Key)
-			return false, false
+			return false, false, false
 		}
 	} else if opts.Heals != nil && opts.Heals.CooledDown(opts.Key, opts.Cooldown, now) {
 		log.Info("skip heal: inside cooldown", "target", opts.Key)
-		return false, false
+		return false, false, false
 	}
 	action := cmp.Or(opts.Action, "heal")
 	if !isNilObject(opts.Obj) && ObjectSelfHealMode(ctx, opts.Obj) != "" {
 		pol.CheckDryRunAt(ctx, opts.CS, opts.Obj, action, now)
-		return false, false
+		return false, false, false
 	}
 	if !isNilObject(opts.Pod) && ObjectSelfHealMode(ctx, opts.Pod) != "" {
 		pol.CheckDryRunAt(ctx, opts.CS, opts.Pod, action, now)
-		return false, false
+		return false, false, false
 	}
 
 	if !opts.SkipPartitionGuard && !opts.SkipRegistryAuthFreeze && !SkipRegistryAuthFreezeFromContext(ctx) {
@@ -100,7 +110,7 @@ func Allowed(ctx context.Context, log logr.Logger, opts GateOpts) (proceed bool,
 		if pod != nil && pol.RegistryFreezeBlocksPod(pod, now) {
 			log.Info("registry auth freeze active — heal deferred",
 				"target", opts.Key, "pod", pod.Namespace+"/"+pod.Name)
-			return false, false
+			return false, false, false
 		}
 	}
 
@@ -114,36 +124,36 @@ func Allowed(ctx context.Context, log logr.Logger, opts GateOpts) (proceed bool,
 		if err != nil {
 			log.Info("WARN: maintenance check unverifiable — "+
 				"heal deferred (fail closed)", "target", opts.Key, "error", err)
-			return false, true
+			return false, true, false
 		}
 		if scope.ClusterWide || (opts.NodeName != "" && scope.Nodes[opts.NodeName]) {
 			log.Info("maintenance in progress — heal deferred",
 				"target", opts.Key, "node", opts.NodeName, "why", scope.Why)
-			return false, false
+			return false, false, false
 		}
 	case ScopeClusterWideOnly:
 		scope, err := v.Scope(ctx, opts.CS, opts.Dyn, now)
 		if err != nil {
 			log.Info("WARN: maintenance check unverifiable — "+
 				"heal deferred (fail closed)", "target", opts.Key, "error", err)
-			return false, true
+			return false, true, false
 		}
 		if scope.ClusterWide {
 			log.Info("cluster-wide maintenance in progress — heal deferred",
 				"target", opts.Key, "why", scope.Why)
-			return false, false
+			return false, false, false
 		}
 	default:
 		held, why, err := v.Active(ctx, opts.CS, opts.Dyn, now)
 		if err != nil {
 			log.Info("WARN: maintenance check unverifiable — "+
 				"heal deferred (fail closed)", "target", opts.Key, "error", err)
-			return false, true
+			return false, true, false
 		}
 		if held {
 			log.Info("maintenance in progress — heal deferred",
 				"target", opts.Key, "why", why)
-			return false, false
+			return false, false, false
 		}
 	}
 
@@ -151,13 +161,13 @@ func Allowed(ctx context.Context, log logr.Logger, opts GateOpts) (proceed bool,
 		if frozen, why := pol.PartitionFrozen(); frozen {
 			log.Info("cluster partition guard frozen — heal deferred",
 				"target", opts.Key, "reason", why)
-			return false, false
+			return false, false, false
 		}
 	}
 
 	if !opts.SkipBudget && !pol.IsDryRunContext(ctx) && !pol.budgetGate(now) {
 		log.Info("heal budget exhausted — heal deferred", "target", opts.Key)
-		return false, false
+		return false, false, false
 	}
 
 	// Wave 3 unified fleet-wide disruption budget (observe-only by default;
@@ -168,14 +178,16 @@ func Allowed(ctx context.Context, log logr.Logger, opts GateOpts) (proceed bool,
 		if isNodeCordonOrTaintAction(opts.Action) {
 			kind = DisruptionKindNodeCordon
 		}
-		if !pol.CheckGlobalDisruptionBudget(ctx, kind, ModuleFromContext(ctx), opts.Key, now) {
+		allow, recorded := pol.CheckGlobalDisruptionBudget(ctx, kind, ModuleFromContext(ctx), opts.Key, now)
+		if !allow {
 			pol.refundFleetBudgetOnly(now)
 			log.Info("global remediation disruption budget tripped (enforced) — heal deferred",
 				"target", opts.Key, "kind", kind)
-			return false, false
+			return false, false, false
 		}
+		disruptionRecorded = recorded
 	}
-	return true, false
+	return true, false, disruptionRecorded
 }
 
 // preparePodDisruption runs the shared preflight for DeletePod and EvictPod:
@@ -491,7 +503,8 @@ func EvictPodV(ctx context.Context, log logr.Logger, v *maintenance.Verdict,
 	if now.IsZero() {
 		now = time.Now()
 	}
-	proceed, unverifiable = Allowed(ctx, log, GateOpts{
+	var disruptionRecorded bool
+	proceed, unverifiable, disruptionRecorded = AllowedTracked(ctx, log, GateOpts{
 		Verdict:  v,
 		CS:       cs,
 		Dyn:      dyn,
@@ -512,7 +525,13 @@ func EvictPodV(ctx context.Context, log logr.Logger, v *maintenance.Verdict,
 		// target cannot starve the rest of the fleet. Exactly once:
 		// EvictPod itself never refunds, so this is the single
 		// hand-back for the grant Allowed consumed above.
-		ResolvePolicy(ctx, nil).RefundGrant(now)
+		pol := ResolvePolicy(ctx, nil)
+		if !pol.IsDryRunContext(ctx) {
+			pol.refundFleetBudgetOnly(now)
+			if disruptionRecorded {
+				pol.RefundGlobalDisruptionBudget(DisruptionKindWorkload, now)
+			}
+		}
 	}
 	return proceed, unverifiable, evicted, refused, err
 }

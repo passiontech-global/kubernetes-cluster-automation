@@ -193,6 +193,7 @@ func (p *apiserverRelistStormCheck) suspendOptedInCronJobs(ctx context.Context,
 		// suppress the next storm's real suspend for the window.
 		return
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameAPIServerRelistStorm)
 	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: ck, Cooldown: relistStormReliefCooldown, Now: now})
 	switch {
 	case unverifiable:
@@ -201,7 +202,6 @@ func (p *apiserverRelistStormCheck) suspendOptedInCronJobs(ctx context.Context,
 	case !proceed:
 		return
 	}
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameAPIServerRelistStorm)
 	patched := 0
 	for _, cj := range targets {
 		patch := []byte(fmt.Sprintf(
@@ -288,6 +288,7 @@ func (p *apiserverRelistStormCheck) restoreSuspendedCronJobs(ctx context.Context
 	if len(targets) == 0 {
 		return true
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameAPIServerRelistStorm)
 	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameAPIServerRelistStorm, "cronjob-restore"), Now: now, SkipPartitionGuard: true})
 	switch {
 	case unverifiable:
@@ -296,7 +297,6 @@ func (p *apiserverRelistStormCheck) restoreSuspendedCronJobs(ctx context.Context
 	case !proceed:
 		return false
 	}
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameAPIServerRelistStorm)
 	ok := true
 	restored := 0
 	for _, cj := range targets {

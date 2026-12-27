@@ -211,12 +211,15 @@ func run(sigCtx context.Context, args []string) error {
 			"names", strings.Join(moduleNames, ","))
 	}
 
+	defaultHealStateLease := leaderelect.DefaultHealStateLeaseNameForMode(normMode)
+	healStateLeaseName := strings.TrimSpace(envx.LookupString("NODE_AUTOMATION_HEAL_STATE_LEASE_NAME", defaultHealStateLease))
 	safetyVerdictsLeaseName := strings.TrimSpace(envx.LookupString("NODE_AUTOMATION_SAFETY_VERDICTS_LEASE_NAME",
 		leaderelect.DefaultSafetyVerdictsLeaseName))
-	if normMode == registry.ModeHealer && safetyVerdictsLeaseName == "" {
-		err := errors.New("NODE_AUTOMATION_SAFETY_VERDICTS_LEASE_NAME must not be empty in -mode=healer")
-		log.Error(err, "invalid safety verdicts Lease configuration")
-		return err
+	if normMode == registry.ModeHealer {
+		if err := leaderelect.ValidateSafetyVerdictsLeaseName(safetyVerdictsLeaseName, effLeaderID, healStateLeaseName); err != nil {
+			log.Error(err, "invalid safety verdicts Lease configuration in -mode=healer")
+			return fmt.Errorf("invalid NODE_AUTOMATION_SAFETY_VERDICTS_LEASE_NAME in -mode=healer: %w", err)
+		}
 	}
 
 	scheme := runtime.NewScheme()
@@ -399,8 +402,6 @@ func run(sigCtx context.Context, args []string) error {
 	// the active leader-election Lease. Empty disables persistence.
 	// Skipped in -mode=auditor (read-only auditor never spends heal state);
 	// default Lease name is mode-scoped so -mode=healer never collides with -mode=all.
-	defaultHealStateLease := leaderelect.DefaultHealStateLeaseNameForMode(normMode)
-	healStateLeaseName := envx.LookupString("NODE_AUTOMATION_HEAL_STATE_LEASE_NAME", defaultHealStateLease)
 	var healStateStore *leaderelect.HealStateStore
 	if normMode != registry.ModeAuditor && healStateLeaseName != "" {
 		healStateStore = leaderelect.NewHealStateStoreWithLeaderLease(cs, leaderNS, healStateLeaseName, effLeaderID,

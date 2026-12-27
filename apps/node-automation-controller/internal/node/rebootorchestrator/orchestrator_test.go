@@ -1528,4 +1528,57 @@ func TestRebootOrchestratorP1Hardening(t *testing.T) {
 			t.Fatalf("expected 0 forensics pod LIST calls when escalation disabled, got %d", podLists)
 		}
 	})
+
+	t.Run("emergency freeze halts checkPreRebootAbort without patching Node or deleting Lease and hold reasons include cluster-wide/autopilot", func(t *testing.T) {
+		for _, r := range []string{
+			"maintenance_cluster_wide: emergency-freeze:manual",
+			"autopilot_plan_active: upgrade-k0s",
+		} {
+			if !isHoldAbortReason(r) {
+				t.Fatalf("isHoldAbortReason(%q) = false, want true", r)
+			}
+		}
+
+		clk := &fakeClock{t: now}
+		w1 := workerNode("w1", "boot-1", "", 0, now)
+		w1.Spec.Unschedulable = true
+		w1.Annotations = map[string]string{kube.AnnoRebootOrchestratorLock: `{"state":"DRAINING"}`}
+		lease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: defaultLeaseNamespace,
+				Name:      defaultLeaseName,
+				UID:       "lease-uid-freeze",
+				Annotations: map[string]string{
+					leaseAnnoState:      StateDraining,
+					leaseAnnoStateSince: now.Add(-2 * time.Minute).UTC().Format(time.RFC3339),
+					leaseAnnoBootID:     "boot-1",
+				},
+			},
+			Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To("w1")},
+		}
+		freezeCM := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: defaultLeaseNamespace, Name: "node-automation-freeze"},
+			Data:       map[string]string{"freeze": "true", "reason": "incident"},
+		}
+		cs := fake.NewSimpleClientset(w1, lease, freezeCM)
+		verdict := &maintenance.Verdict{FreezeNamespace: defaultLeaseNamespace}
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{Maintenance: verdict})
+
+		if err := o.run(ctx); err != nil {
+			t.Fatalf("run during emergency freeze: %v", err)
+		}
+		gotNode, err := cs.CoreV1().Nodes().Get(ctx, "w1", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !gotNode.Spec.Unschedulable {
+			t.Fatal("emergency freeze must NOT uncordon node")
+		}
+		if gotNode.Annotations[kube.AnnoRebootOrchestratorLock] == "" {
+			t.Fatal("emergency freeze must NOT clear lock annotation")
+		}
+		if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); err != nil {
+			t.Fatalf("emergency freeze must NOT delete reboot Lease: %v", err)
+		}
+	})
 }

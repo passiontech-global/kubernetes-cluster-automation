@@ -5,11 +5,13 @@ import (
 	"context"
 	json "encoding/json/v2"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -643,6 +645,29 @@ func TestStatefulQuorumGateFailClosedOmitEmptyAndNotReadyCP(t *testing.T) {
 		}
 		if safe, reasons := d.Policy.IsStatefulDrainSafe(); safe || len(reasons) == 0 {
 			t.Fatalf("expected drain safety fail-closed, got safe=%v reasons=%v", safe, reasons)
+		}
+	})
+
+	t.Run("varying transient scan errors do not grow st.lastUnsafeReasons without bound", func(t *testing.T) {
+		resetStatefulQuorumGauges(t)
+		now := time.Date(2026, 12, 27, 15, 0, 0, 0, time.UTC)
+		var attempt atomic.Int32
+		cs := fake.NewClientset(makeStatefulCPNode("cp-1", true))
+		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			n := attempt.Add(1)
+			return true, nil, fmt.Errorf("transient timeout #%d", n)
+		})
+		d := probetest.NewDeps(cs, statefulQuorumTestDyn())
+		d.Policy = heal.NewPolicy()
+		chk := NewStatefulQuorumGate(d)
+
+		for i := range 5 {
+			probetest.FreezeNow(d, now.Add(time.Duration(i)*time.Minute))
+			_ = probetest.Drive(t, context.Background(), d, chk)
+		}
+		_, reasons := d.Policy.IsStatefulDrainSafe()
+		if len(reasons) != 1 {
+			t.Fatalf("expected bounded 1 current scan_unverifiable reason across 5 varying errors, got %d: %v", len(reasons), reasons)
 		}
 	})
 }

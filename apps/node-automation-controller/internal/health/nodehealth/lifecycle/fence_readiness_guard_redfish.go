@@ -364,13 +364,14 @@ func (g *fenceReadinessGuard) scanRedfishReadiness(
 	readyWorkers []corev1.Node,
 	getSecret fencecfg.SecretGetter,
 	secretCache map[fencecfg.SecretRef]*corev1.Secret,
-) ([]fenceFinding, error) {
+) ([]fenceFinding, map[string]bool, error) {
 	redfishTemplates := parseRedfishTemplates(templates)
 	if len(redfishTemplates) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	var findings []fenceFinding
+	var secretForbidden map[string]bool
 	for i := range redfishTemplates {
 		tmpl := &redfishTemplates[i]
 		matchingWorkers := fencecfg.FilterNodesBySelector(readyWorkers, tmpl.selector)
@@ -396,6 +397,15 @@ func (g *fenceReadinessGuard) scanRedfishReadiness(
 
 		params, err := resolveRedfishParams(ctx, getSecret, tmpl, secretCache)
 		if err != nil {
+			if errors.Is(err, fencecfg.ErrSecretForbidden) {
+				sc.Log.V(1).Info("SKIP: redfish fence template credential secret read forbidden (403 RBAC)",
+					"template", tmpl.key, "error", err)
+				if secretForbidden == nil {
+					secretForbidden = map[string]bool{}
+				}
+				secretForbidden[tmpl.key] = true
+				continue
+			}
 			if fencecfg.IsSecretConfigError(err) {
 				findings = append(findings, fenceFinding{
 					tmplObj:  tmpl.obj,
@@ -407,7 +417,7 @@ func (g *fenceReadinessGuard) scanRedfishReadiness(
 				})
 				continue
 			}
-			return nil, err
+			return nil, nil, err
 		}
 
 		sharedURL := cmp.Or(strings.TrimSpace(params["api-url"]), strings.TrimSpace(params["ipaddr"]), strings.TrimSpace(params["ip"]))
@@ -509,7 +519,7 @@ func (g *fenceReadinessGuard) scanRedfishReadiness(
 		}
 	}
 
-	return findings, nil
+	return findings, secretForbidden, nil
 }
 
 func normalizeRedfishParamKey(raw string) string {

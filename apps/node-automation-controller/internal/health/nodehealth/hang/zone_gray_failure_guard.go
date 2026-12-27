@@ -481,7 +481,7 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 	})
 
 	healKey := probefw.SelfHealKey(CheckNameZoneGrayFailureGuard, "shed/"+b.zone)
-	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Action: "taint-zone-gray-failure", Heals: &d.Heals, Key: healKey, Cooldown: zoneGrayShedCooldown, Now: now})
+	proceed, unverifiable, gateDisruptionRecorded := d.HealAllowedTracked(ctx, log, heal.GateOpts{Action: "taint-zone-gray-failure", Heals: &d.Heals, Key: healKey, Cooldown: zoneGrayShedCooldown, Now: now})
 	if unverifiable {
 		d.IncError(ctx)
 		return false
@@ -489,17 +489,25 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 	if !proceed {
 		return false
 	}
+	pol := heal.ResolvePolicy(ctx, d.Policy)
+	// Return the single zone-gate cordon hit so the per-worker loop below
+	// charges exactly one DisruptionKindNodeCordon hit per worker node via
+	// heal.PatchObject (and refunds each non-executed worker symmetrically).
+	if gateDisruptionRecorded {
+		pol.RefundGlobalDisruptionBudget(heal.DisruptionKindNodeCordon, now)
+	}
 
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameZoneGrayFailureGuard)
 	patched := 0
 	attempted := false
 	for _, w := range untainted {
 		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:     d.CS,
-			Obj:    w,
-			Action: "taint-zone-gray-failure",
-			Now:    now,
-			Policy: d.Policy,
+			CS:             d.CS,
+			Obj:            w,
+			Action:         "taint-zone-gray-failure",
+			Now:            now,
+			DisruptionKind: heal.DisruptionKindNodeCordon,
+			Policy:         d.Policy,
 		}, func(pctx context.Context) error {
 			return kube.TaintNode(pctx, d.CS, w.Name, zoneGrayTaintKey, zoneGrayTaintValue,
 				corev1.TaintEffectPreferNoSchedule)
@@ -519,7 +527,7 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 		patched++
 	}
 	if !attempted {
-		d.RefundGrant(ctx, now)
+		pol.RefundFleetBudget(ctx, now)
 	}
 	if patched == 0 {
 		return false

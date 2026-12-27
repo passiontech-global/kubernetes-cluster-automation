@@ -287,7 +287,7 @@ func (c *gpuFleetStragglerGuardCheck) handleXid63Node(
 	}
 
 	if allowed, _ := d.TryAcquireTarget(ctx, CheckNameGPUFleetStragglerGuard, breakerKey, now); !allowed {
-		d.RefundGrant(ctx, now)
+		d.RefundGrantForAction(ctx, "gpu-xid63-cordon-reboot", now)
 		return c.handleXid63RMARecurrence(ctx, d, log, now, n, prevBootID, curBootID, em)
 	}
 

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
 func TestDatastoreWedgeGuard_PresenceGateRedisAndClickHouse(t *testing.T) {
@@ -429,6 +431,77 @@ func TestDatastoreWedgeGuard_M14InfraOnOptionalQueryErrAndL5Dedup(t *testing.T) 
 		}
 		if cnt := strings.Count(res.Why, "Redis/Valkey cache/redis-main bgsave_misconf"); cnt != 1 {
 			t.Fatalf("expected deduplicated finding (count=1), got %d in %q", cnt, res.Why)
+		}
+	})
+
+	t.Run("ES unblock PUT 401/403 skips without IncError, refunds grant, and stamps cooldown", func(t *testing.T) {
+		for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+			dsWedgeGauge.Reset()
+			var putCalls atomic.Int32
+			esSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPut {
+					putCalls.Add(1)
+					w.WriteHeader(status)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, `{"logs":{"settings":{"index":{"blocks":{"read_only_allow_delete":"true"}}}}}`)
+			}))
+			defer esSrv.Close()
+
+			esProm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				q := r.FormValue("query")
+				if strings.Contains(q, "kubelet_volume_stats_available_bytes") {
+					_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"logging","persistentvolumeclaim":"es-data-0"},"value":[1700000000,"0.35"]}]}}`)
+					return
+				}
+				_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+			}))
+			defer esProm.Close()
+
+			esPod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "logging", Name: "es-data-0", Labels: map[string]string{"app": "es"}},
+				Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
+					Name:         "data",
+					VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "es-data-0"}},
+				}}},
+				Status: corev1.PodStatus{Phase: corev1.PodRunning},
+			}
+			esSvc := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "logging", Name: "es-http"},
+				Spec:       corev1.ServiceSpec{Selector: map[string]string{"app": "es"}, Ports: []corev1.ServicePort{{Port: 9200}}},
+			}
+			pol := heal.NewPolicy()
+			pol.ConfigureBudget(1, time.Hour)
+			p := probetest.NewDeps(fake.NewSimpleClientset(esPod, esSvc), probetest.OpDyn())
+			p.Name = fmt.Sprintf("es-put-%d-test", status)
+			p.Cfg.HTTPContent.URL = esProm.URL
+			p.HTTPClient = esProm.Client()
+			p.Policy = pol
+			probetest.FreezeNow(p, base)
+			chk, st := newDatastoreWedgeGuardForTest(p)
+			st.esUnblockEnabled = true
+			st.esStreaks["logging/es-http"] = dsWedgeESMinSweeps
+			st.esEndpoints = []dsWedgeESEndpoint{{ns: "logging", svcName: "es-http", baseURL: esSrv.URL, svc: esSvc}}
+
+			beforeErr := testutil.QueueErrorCount(t, p.Name)
+			_ = probetest.Drive(t, t.Context(), p, chk)
+			if putCalls.Load() != 1 {
+				t.Fatalf("status=%d: expected 1 PUT attempt, got %d", status, putCalls.Load())
+			}
+			if afterErr := testutil.QueueErrorCount(t, p.Name); afterErr != beforeErr {
+				t.Fatalf("status=%d: expected 0 IncError on 401/403 PUT, got delta=%v", status, afterErr-beforeErr)
+			}
+			// Budget grant must have been refunded (1-slot budget still available).
+			if ok, _ := p.HealAllowed(probetest.SweepCtx(t.Context(), p), logr.Discard(), heal.GateOpts{Key: "verify-refund", Now: base, Policy: pol}); !ok {
+				t.Fatalf("status=%d: 401/403 PUT leaked fleet budget grant", status)
+			}
+			// Cooldown must be stamped so immediate second sweep does not re-issue PUT.
+			_ = probetest.Drive(t, t.Context(), p, chk)
+			if putCalls.Load() != 1 {
+				t.Fatalf("status=%d: expected cooldown to suppress 2nd PUT, got %d calls", status, putCalls.Load())
+			}
 		}
 	})
 }

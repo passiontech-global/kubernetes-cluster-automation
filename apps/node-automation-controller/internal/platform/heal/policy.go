@@ -159,10 +159,49 @@ func (p *Policy) refundFleetBudgetOnly(now time.Time) {
 	}
 }
 
+// RefundFleetBudget hands one grant back to p's fleet budget at now
+// (no-op under dry-run context where heal.Allowed consumed no grant).
+func (p *Policy) RefundFleetBudget(ctx context.Context, now time.Time) {
+	if p == nil {
+		p = &defaultPolicy
+	}
+	if p.IsDryRunContext(ctx) {
+		return
+	}
+	p.refundFleetBudgetOnly(now)
+}
+
 // RefundGrant hands one grant back to p's fleet budget (and unified
 // disruption budget) at now.
 func (p *Policy) RefundGrant(now time.Time) {
 	p.refundFleetBudgetOnly(now)
+	p.refundGlobalDisruptionAny(now)
+}
+
+// RefundGrantForAction hands one grant back to p's fleet budget and the
+// unified disruption budget bucket matching action (no-op under dry-run
+// context where heal.Allowed consumed no grant). For isolating node
+// cordon/taint actions, cordonHits is refunded first (falling back to
+// refundGlobalDisruptionAny); for Tier-0 emergency contexts or recovery
+// uncordon/untaint actions (which skip CheckGlobalDisruptionBudget in
+// heal.Allowed), only the fleet budget is refunded.
+func (p *Policy) RefundGrantForAction(ctx context.Context, action string, now time.Time) {
+	if p == nil {
+		p = &defaultPolicy
+	}
+	if p.IsDryRunContext(ctx) {
+		return
+	}
+	p.refundFleetBudgetOnly(now)
+	if IsTier0Emergency(ctx) || isNodeRecoveryAction(action) {
+		return
+	}
+	if isNodeCordonOrTaintAction(action) {
+		if !p.RefundGlobalDisruptionBudget(DisruptionKindNodeCordon, now) {
+			p.refundGlobalDisruptionAny(now)
+		}
+		return
+	}
 	p.refundGlobalDisruptionAny(now)
 }
 
@@ -274,11 +313,20 @@ func (p *Policy) PartitionFrozen() (bool, string) {
 }
 
 // CurrentPartitionFrozen returns the last computed frozen state of p's
-// partition guard without recomputing TTL expiries or invoking hooks.
+// partition guard (including fail-closed cross-process safety staleness in
+// -mode=healer) without recomputing TTL expiries or invoking hooks.
 // Safe to call from inside a PartitionGuardHook without re-entrant deadlocks.
 func (p *Policy) CurrentPartitionFrozen() (bool, string) {
-	if g := p.partition.Load(); g != nil {
-		return g.CurrentFrozen()
+	g := p.partition.Load()
+	now := time.Now()
+	if g != nil {
+		now = g.nowTime()
+		if frozen, reason := g.CurrentFrozen(); frozen {
+			return true, reason
+		}
+	}
+	if !p.isCrossProcessSafetyFreshNoNotify(now) {
+		return true, ReasonSafetyVerdictsStale
 	}
 	return false, ""
 }

@@ -253,8 +253,8 @@ func parseProbeRegistryHost(raw string) (hostPort string, isHTTPExplicit bool) {
 	} else if strings.HasPrefix(lower, "https://") {
 		s = s[len("https://"):]
 	}
-	if slash := strings.IndexByte(s, '/'); slash >= 0 {
-		s = s[:slash]
+	if cut := strings.IndexAny(s, "/?#"); cut >= 0 {
+		s = s[:cut]
 	}
 	// Strip any embedded userinfo from malformed registry keys.
 	if at := strings.LastIndexByte(s, '@'); at >= 0 {
@@ -348,9 +348,21 @@ func (p *imagePullSecretAuditorCheck) probeSingleRegistryV2(
 		return "live_auth_401", nil
 	}
 
-	// Forbid pivoting from a public registry into allowPrivateHosts / private IPs
-	// and enforce host-relation before sending registry credentials to the realm.
-	realmURL, _, err := p.validateProbeURL(probeCtx, realm, true, regIsPrivate)
+	// Forbid pivoting from a public registry (or an unallowlisted realm host)
+	// into allowPrivateHosts / private IPs, and enforce host-relation before
+	// sending registry credentials to the realm.
+	realmAllowPrivate := false
+	if regIsPrivate {
+		if ru, perr := url.Parse(strings.TrimSpace(realm)); perr == nil {
+			rHostPort := strings.ToLower(ru.Host)
+			rHost := strings.TrimRight(strings.ToLower(stripPort(rHostPort)), ".")
+			regHost := strings.TrimRight(strings.ToLower(stripPort(parsedURL.Host)), ".")
+			if p.allowPrivateHosts.allowsHost(rHostPort, rHost) || (rHost != "" && rHost == regHost) {
+				realmAllowPrivate = true
+			}
+		}
+	}
+	realmURL, realmIsPrivate, err := p.validateProbeURL(probeCtx, realm, true, realmAllowPrivate)
 	if err != nil {
 		return "", err
 	}
@@ -367,7 +379,7 @@ func (p *imagePullSecretAuditorCheck) probeSingleRegistryV2(
 	}
 	realmURL.RawQuery = q.Encode()
 
-	tokenClient := p.probeHTTPClient(realmURL, regIsPrivate)
+	tokenClient := p.probeHTTPClientFor(realmURL, realmIsPrivate, true)
 	tokStatus, tokBody, _, tokErr := httpx.GetBounded(probeCtx, tokenClient, realmURL.String(), 0,
 		imagePullLiveProbeMaxTokenBodyBytes, func(req *http.Request) {
 			if hasBasic {
@@ -516,13 +528,14 @@ type ssrfGuardRoundTripper struct {
 	base         http.RoundTripper
 	check        *imagePullSecretAuditorCheck
 	allowPrivate bool
+	isRealm      bool
 }
 
 func (s *ssrfGuardRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req == nil || req.URL == nil {
 		return nil, fmt.Errorf("%w: nil request URL", errSSRFBlocked)
 	}
-	if _, _, err := s.check.validateProbeURL(req.Context(), req.URL.String(), false, s.allowPrivate); err != nil {
+	if _, _, err := s.check.validateProbeURL(req.Context(), req.URL.String(), s.isRealm, s.allowPrivate); err != nil {
 		return nil, err
 	}
 	return s.base.RoundTrip(req)
@@ -532,7 +545,11 @@ func noRedirectPolicy(*http.Request, []*http.Request) error {
 	return http.ErrUseLastResponse
 }
 
-func (p *imagePullSecretAuditorCheck) probeHTTPClient(_ *url.URL, allowPrivate bool) *http.Client {
+func (p *imagePullSecretAuditorCheck) probeHTTPClient(u *url.URL, allowPrivate bool) *http.Client {
+	return p.probeHTTPClientFor(u, allowPrivate, false)
+}
+
+func (p *imagePullSecretAuditorCheck) probeHTTPClientFor(_ *url.URL, allowPrivate, isRealm bool) *http.Client {
 	if p.HTTPClient == nil {
 		return &http.Client{
 			Timeout:       imagePullLiveProbeTimeout,
@@ -553,6 +570,7 @@ func (p *imagePullSecretAuditorCheck) probeHTTPClient(_ *url.URL, allowPrivate b
 			base:         cloned.Transport,
 			check:        p,
 			allowPrivate: allowPrivate,
+			isRealm:      isRealm,
 		}
 	}
 	cloned.CheckRedirect = noRedirectPolicy
@@ -563,6 +581,15 @@ func (p *imagePullSecretAuditorCheck) validateProbeURL(ctx context.Context, rawU
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return nil, false, httpx.StripURLError(err)
+	}
+	if u.User != nil {
+		return nil, false, fmt.Errorf("%w: embedded URL userinfo rejected", errSSRFBlocked)
+	}
+	if u.Fragment != "" {
+		return nil, false, fmt.Errorf("%w: URL fragment rejected", errSSRFBlocked)
+	}
+	if !requireHTTPS && (u.RawQuery != "" || u.ForceQuery) {
+		return nil, false, fmt.Errorf("%w: query string rejected on /v2/ probe URL", errSSRFBlocked)
 	}
 	hostPort := strings.ToLower(u.Host)
 	host := strings.TrimRight(strings.ToLower(stripPort(hostPort)), ".")
@@ -601,7 +628,8 @@ func (p *imagePullSecretAuditorCheck) validateProbeURL(ctx context.Context, rawU
 	if len(ips) == 0 {
 		return nil, false, fmt.Errorf("lookup %s returned no addresses", host)
 	}
-	resolvedPrivate := false
+	sawPrivate := false
+	sawPublic := false
 	for _, raw := range ips {
 		ip, perr := netip.ParseAddr(strings.Trim(raw, "[]"))
 		if perr != nil {
@@ -609,13 +637,20 @@ func (p *imagePullSecretAuditorCheck) validateProbeURL(ctx context.Context, rawU
 		}
 		if httpx.IsPrivateOrLinkLocalIP(ip) {
 			if allowPrivate && p.allowPrivateHosts.allowsAddr(ip) {
-				resolvedPrivate = true
+				sawPrivate = true
 				continue
 			}
 			return nil, false, fmt.Errorf("%w: host %s resolved to blocked IP %s", errSSRFBlocked, host, ip)
 		}
+		sawPublic = true
 	}
-	return u, resolvedPrivate, nil
+	if sawPrivate && sawPublic {
+		return nil, false, fmt.Errorf("%w: host %s resolved to mixed public and private IPs", errSSRFBlocked, host)
+	}
+	if !sawPrivate && !sawPublic {
+		return nil, false, fmt.Errorf("lookup %s returned no valid IP addresses", host)
+	}
+	return u, sawPrivate, nil
 }
 
 // multiTenantDomainSuffixes are shared hosting/cloud suffixes where sibling
@@ -775,7 +810,7 @@ func (p *imagePullSecretAuditorCheck) maybeTriggerRefresherCronJob(
 
 	ctx = heal.WithModuleIfUnset(ctx, cmp.Or(p.Name, CheckNameImagePullSecretAuditor))
 	healKey := probefw.SelfHealKey(CheckNameImagePullSecretAuditor,
-		"refresher/"+sec.Namespace+"/"+sec.Name+"->"+cjNS+"/"+cjName)
+		"refresher/"+cjNS+"/"+cjName)
 
 	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{
 		Heals:    &p.refresherHeals,
@@ -800,6 +835,14 @@ func (p *imagePullSecretAuditorCheck) maybeTriggerRefresherCronJob(
 			return
 		}
 		rep.InfraErr(fmt.Errorf("get refresher cronjob %s/%s: %w", cjNS, cjName, err))
+		return
+	}
+	if cj.DeletionTimestamp != nil ||
+		(cj.Spec.Suspend != nil && *cj.Spec.Suspend) ||
+		(cj.Spec.ConcurrencyPolicy == batchv1.ForbidConcurrent && len(cj.Status.Active) > 0) {
+		p.RefundGrant(ctx, now)
+		log.V(1).Info("SKIP: refresher CronJob terminating, suspended, or active with ForbidConcurrent",
+			"secret", sec.Namespace+"/"+sec.Name, "cronjob", cjNS+"/"+cjName)
 		return
 	}
 	if cjNS != sec.Namespace && strings.TrimSpace(kube.EffectiveAnno(ctx, cj, annoAllowRefresherTrigger)) != "true" {

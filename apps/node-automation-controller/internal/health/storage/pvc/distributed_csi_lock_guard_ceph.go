@@ -73,7 +73,7 @@ func (c *distCSILockGuardCheck) scanCephClusterHealth(
 	sc *probefw.SweepContext,
 	pods []corev1.Pod,
 	liveFirstSeen map[string]bool,
-) bool {
+) (bool, bool) {
 	log := sc.Log
 	now := sc.Now
 	rep := &sc.Report
@@ -144,7 +144,7 @@ func (c *distCSILockGuardCheck) scanCephClusterHealth(
 	hasCeph := hasCephCR || crScanFailed || distCSIHasCephPods(pods) || c.hasCephStorageClass(ctx)
 	if !hasCeph {
 		cephRep.Close(&c.emittedCeph, distCSICephClusterDegradedGauge.DeleteLabelValues)
-		return crScanFailed
+		return crScanFailed, false
 	}
 
 	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
@@ -324,7 +324,7 @@ func (c *distCSILockGuardCheck) scanCephClusterHealth(
 	}
 
 	cephRep.Close(&c.emittedCeph, distCSICephClusterDegradedGauge.DeleteLabelValues)
-	return crScanFailed || promPGChurnDegraded
+	return crScanFailed, promPGChurnDegraded
 }
 
 func addCephFinding(findings map[string]cephDegradedFinding, ns, cluster, reason, detail string) {

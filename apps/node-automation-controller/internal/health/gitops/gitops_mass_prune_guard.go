@@ -586,10 +586,16 @@ func (c *gitopsMassPruneGuardCheck) scanApplicationSets(
 	case apierrors.IsForbidden(appsErr):
 		log.V(1).Info("WARN: applicationset child application count skipped (403)", "error", appsErr)
 		sc.CarryLedgerWhere("Application list forbidden (403)", massPruneKindPred("ApplicationSet"))
+		appSetRep.CarryLedgerTo(&c.appSetEmitted, "Application list forbidden (403)", &sc.Report, func(_ string, lv []string) bool {
+			return len(lv) >= 3 && lv[2] == appSetReasonRunawayMassCreate
+		})
 	default:
 		log.V(1).Info("WARN: applicationset child application count skipped", "error", appsErr)
 		sc.Report.InfraErr(fmt.Errorf("list applications for applicationsets: %w", appsErr))
 		sc.CarryLedgerWhere("Application list error", massPruneKindPred("ApplicationSet"))
+		appSetRep.CarryLedgerTo(&c.appSetEmitted, "Application list error", &sc.Report, func(_ string, lv []string) bool {
+			return len(lv) >= 3 && lv[2] == appSetReasonRunawayMassCreate
+		})
 	}
 
 	seenKeys := make(map[string]bool, len(appSets))

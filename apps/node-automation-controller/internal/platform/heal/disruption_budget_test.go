@@ -42,13 +42,14 @@ func TestGlobalDisruptionBudgetObserveOnlyAndEnforceAndTier0Exempt(t *testing.T)
 
 	ctx := WithModule(t.Context(), "test-mod")
 	for i := range 3 {
-		if !polObs.CheckGlobalDisruptionBudget(ctx, DisruptionKindWorkload, "test-mod", "ns/p", now.Add(time.Duration(i)*time.Second)) {
-			t.Fatalf("mutation %d unexpectedly denied in observe-only", i)
+		allow, rec := polObs.CheckGlobalDisruptionBudget(ctx, DisruptionKindWorkload, "test-mod", "ns/p", now.Add(time.Duration(i)*time.Second))
+		if !allow || !rec {
+			t.Fatalf("mutation %d unexpectedly (%v, %v) in observe-only", i, allow, rec)
 		}
 	}
-	// 4th mutation exceeds cap 3 -> trips hook, still allows because Enforce=false.
-	if !polObs.CheckGlobalDisruptionBudget(ctx, DisruptionKindWorkload, "test-mod", "ns/p4", now.Add(4*time.Second)) {
-		t.Fatal("observe-only must not deny mutation")
+	// 4th mutation exceeds cap 3 -> trips hook, still allows because Enforce=false, recorded=false.
+	if allow, rec := polObs.CheckGlobalDisruptionBudget(ctx, DisruptionKindWorkload, "test-mod", "ns/p4", now.Add(4*time.Second)); !allow || rec {
+		t.Fatalf("observe-only exhausted = (%v, %v), want (true, false)", allow, rec)
 	}
 	if trips != 1 {
 		t.Fatalf("expected 1 trip signal, got %d", trips)
@@ -71,18 +72,18 @@ func TestGlobalDisruptionBudgetObserveOnlyAndEnforceAndTier0Exempt(t *testing.T)
 	cfgEnf.Enforce = true
 	polEnf.ConfigureGlobalDisruptionBudget(cfgEnf)
 
-	if !polEnf.CheckGlobalDisruptionBudget(ctx, DisruptionKindWorkload, "m", "t1", now) {
-		t.Fatal("1st mutation must proceed")
+	if allow, rec := polEnf.CheckGlobalDisruptionBudget(ctx, DisruptionKindWorkload, "m", "t1", now); !allow || !rec {
+		t.Fatalf("1st mutation = (%v, %v), want (true, true)", allow, rec)
 	}
-	if !polEnf.CheckGlobalDisruptionBudget(ctx, DisruptionKindWorkload, "m", "t2", now.Add(time.Second)) {
-		t.Fatal("2nd mutation must proceed")
+	if allow, rec := polEnf.CheckGlobalDisruptionBudget(ctx, DisruptionKindWorkload, "m", "t2", now.Add(time.Second)); !allow || !rec {
+		t.Fatalf("2nd mutation = (%v, %v), want (true, true)", allow, rec)
 	}
-	if polEnf.CheckGlobalDisruptionBudget(ctx, DisruptionKindWorkload, "m", "t3", now.Add(2*time.Second)) {
-		t.Fatal("3rd Tier-1/2 mutation must be blocked in enforce mode")
+	if allow, rec := polEnf.CheckGlobalDisruptionBudget(ctx, DisruptionKindWorkload, "m", "t3", now.Add(2*time.Second)); allow || rec {
+		t.Fatalf("3rd Tier-1/2 mutation = (%v, %v), want (false, false)", allow, rec)
 	}
-	// Tier-0 emergency bypasses the disruption budget even while exhausted.
-	if !polEnf.CheckGlobalDisruptionBudget(WithTier0Emergency(ctx), DisruptionKindWorkload, "webhook-breaker", "wh", now.Add(3*time.Second)) {
-		t.Fatal("Tier-0 emergency mutation must bypass disruption budget")
+	// Tier-0 emergency bypasses the disruption budget even while exhausted (recorded=false).
+	if allow, rec := polEnf.CheckGlobalDisruptionBudget(WithTier0Emergency(ctx), DisruptionKindWorkload, "webhook-breaker", "wh", now.Add(3*time.Second)); !allow || rec {
+		t.Fatalf("Tier-0 emergency mutation = (%v, %v), want (true, false)", allow, rec)
 	}
 
 	// 3. Cordon budget = max(2, 5% Ready workers): 60 ready workers => 3 cordons allowed.
@@ -101,12 +102,12 @@ func TestGlobalDisruptionBudgetObserveOnlyAndEnforceAndTier0Exempt(t *testing.T)
 	}
 	polCordon.ObserveClusterNodes(nodes, now)
 	for i := range 3 {
-		if !polCordon.CheckGlobalDisruptionBudget(ctx, DisruptionKindNodeCordon, "m", "w", now.Add(time.Duration(i)*time.Second)) {
-			t.Fatalf("cordon %d of 3 (5%% of 60) must be allowed", i+1)
+		if allow, rec := polCordon.CheckGlobalDisruptionBudget(ctx, DisruptionKindNodeCordon, "m", "w", now.Add(time.Duration(i)*time.Second)); !allow || !rec {
+			t.Fatalf("cordon %d of 3 (5%% of 60) = (%v, %v), want (true, true)", i+1, allow, rec)
 		}
 	}
-	if polCordon.CheckGlobalDisruptionBudget(ctx, DisruptionKindNodeCordon, "m", "w4", now.Add(4*time.Second)) {
-		t.Fatal("4th cordon must be blocked when 5% of 60 Ready workers = 3")
+	if allow, rec := polCordon.CheckGlobalDisruptionBudget(ctx, DisruptionKindNodeCordon, "m", "w4", now.Add(4*time.Second)); allow || rec {
+		t.Fatalf("4th cordon = (%v, %v), want (false, false)", allow, rec)
 	}
 }
 
@@ -173,8 +174,8 @@ func TestGlobalDisruptionBudgetDryRunSkipRefundAndActionClassification(t *testin
 	})
 	dryCtx := WithModule(t.Context(), "test-mod")
 	for i := range 5 {
-		if !polDry.CheckGlobalDisruptionBudget(dryCtx, DisruptionKindWorkload, "test-mod", fmt.Sprintf("ns/p-%d", i), now.Add(time.Duration(i)*time.Second)) {
-			t.Fatalf("dry-run CheckGlobalDisruptionBudget returned false at %d", i)
+		if allow, rec := polDry.CheckGlobalDisruptionBudget(dryCtx, DisruptionKindWorkload, "test-mod", fmt.Sprintf("ns/p-%d", i), now.Add(time.Duration(i)*time.Second)); !allow || rec {
+			t.Fatalf("dry-run CheckGlobalDisruptionBudget = (%v, %v) at %d, want (true, false)", allow, rec, i)
 		}
 	}
 	if dryTrips != 0 {
@@ -280,5 +281,107 @@ func TestGlobalDisruptionBudgetDryRunSkipRefundAndActionClassification(t *testin
 	dg.mu.Unlock()
 	if gotLen > maxTrackedRevertObjects {
 		t.Fatalf("lastMutatedAt len = %d, want <= %d", gotLen, maxTrackedRevertObjects)
+	}
+}
+
+func TestDisruptionBudgetRefundAsymmetryAndNodeTaintInference(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 27, 15, 0, 0, 0, time.UTC)
+	cs := fake.NewClientset()
+	dyn := testhelp.NewDynamicClient()
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "w-1", UID: "uid-w1"}}
+
+	// 1. Dry-run RefundGrantForAction must NOT steal a live sibling's grant at the same now.
+	pol1 := NewPolicy()
+	pol1.ConfigureBudget(1, 10*time.Minute)
+	pol1.ConfigureGlobalDisruptionBudget(GlobalDisruptionBudgetConfig{
+		Enabled: true, Enforce: true, MaxMutations: 1, Window: 15 * time.Minute, CoolOff: 15 * time.Minute,
+	})
+	pol1.ConfigureDryRun(false, map[string]bool{"dry-mod": true})
+
+	liveCtx := WithPolicy(WithModule(t.Context(), "live-mod"), pol1)
+	dryCtx := WithPolicy(WithModule(t.Context(), "dry-mod"), pol1)
+	if ok, _ := Allowed(liveCtx, logr.Discard(), GateOpts{CS: cs, Dyn: dyn, Key: "live/1", Now: now, Policy: pol1}); !ok {
+		t.Fatal("live sibling grant must succeed")
+	}
+	// Dry-run sibling calls RefundGrantForAction at the same now -> must be a no-op.
+	pol1.RefundGrantForAction(dryCtx, "delete-pod", now)
+	if ok, _ := Allowed(liveCtx, logr.Discard(), GateOpts{CS: cs, Dyn: dyn, Key: "live/2", Now: now.Add(time.Second), Policy: pol1}); ok {
+		t.Fatal("dry-run RefundGrantForAction stole live sibling's budget grant")
+	}
+
+	// 2. RefundGrantForAction for taint/cordon refunds cordonHits without erasing workloadHits at same now.
+	pol2 := NewPolicy()
+	pol2.ConfigureBudget(5, 10*time.Minute)
+	pol2.ConfigureGlobalDisruptionBudget(GlobalDisruptionBudgetConfig{
+		Enabled: true, Enforce: true, MaxMutations: 1, MinCordonFloor: 1, Window: 15 * time.Minute, CoolOff: 15 * time.Minute,
+	})
+	ctx2 := WithPolicy(WithModule(t.Context(), "mixed-mod"), pol2)
+	if ok, _ := Allowed(ctx2, logr.Discard(), GateOpts{CS: cs, Dyn: dyn, Action: "delete-pod", Key: "w/1", Now: now, Policy: pol2}); !ok {
+		t.Fatal("workload grant must succeed")
+	}
+	if ok, _ := Allowed(ctx2, logr.Discard(), GateOpts{CS: cs, Dyn: dyn, Action: "taint-dark-node", Key: "n/1", Now: now, Policy: pol2}); !ok {
+		t.Fatal("cordon grant must succeed")
+	}
+	pol2.RefundGrantForAction(ctx2, "taint-dark-node", now)
+	// Cordon bucket was refunded -> new cordon succeeds.
+	if allow, _ := pol2.CheckGlobalDisruptionBudget(ctx2, DisruptionKindNodeCordon, "m", "n/2", now.Add(time.Second)); !allow {
+		t.Fatal("expected cordon bucket to have been refunded")
+	}
+	// Workload bucket (max 1) was NOT touched -> next workload hit must be blocked.
+	if allow, _ := pol2.CheckGlobalDisruptionBudget(ctx2, DisruptionKindWorkload, "m", "w/2", now.Add(2*time.Second)); allow {
+		t.Fatal("taint RefundGrantForAction must not pop sibling workload hit at same now")
+	}
+
+	// 3. Observe-only exhausted (recorded=false) + 403 in PatchObject must NOT pop prior hit at same now.
+	pol3 := NewPolicy()
+	pol3.ConfigureGlobalDisruptionBudget(GlobalDisruptionBudgetConfig{
+		Enabled: true, Enforce: false, MaxMutations: 1, Window: 15 * time.Minute, CoolOff: 15 * time.Minute,
+	})
+	ctx3 := WithPolicy(WithModule(t.Context(), "obs-mod"), pol3)
+	if allow, rec := pol3.CheckGlobalDisruptionBudget(ctx3, DisruptionKindWorkload, "m", "t/1", now); !allow || !rec {
+		t.Fatalf("first hit = (%v, %v), want (true, true)", allow, rec)
+	}
+	// Second mutation at same now hits observe-only exhaustion (recorded=false) and returns 403.
+	_, _ = PatchObject(ctx3, MutationOpts{
+		CS: cs, Obj: node, Action: "patch-workload", DisruptionKind: DisruptionKindWorkload, Now: now, Policy: pol3,
+	}, func(context.Context) error {
+		return apierrors.NewForbidden(corev1.Resource("nodes"), "w-1", errors.New("rbac"))
+	})
+	dg3 := pol3.disruption.Load()
+	dg3.mu.Lock()
+	gotWorkloadHits := len(dg3.workloadHits)
+	dg3.mu.Unlock()
+	if gotWorkloadHits != 1 {
+		t.Fatalf("observe-only unrecorded 403 popped prior hit: workloadHits=%d, want 1", gotWorkloadHits)
+	}
+
+	// 4. Direct node-taint PatchObject infers DisruptionKindNodeCordon when BudgetGranted=false & DisruptionKind=="".
+	pol4 := NewPolicy()
+	pol4.ConfigureGlobalDisruptionBudget(GlobalDisruptionBudgetConfig{
+		Enabled: true, Enforce: true, MaxMutations: 10, MinCordonFloor: 2, Window: 15 * time.Minute, CoolOff: 15 * time.Minute,
+	})
+	ctx4 := WithPolicy(WithModule(t.Context(), "partition-pod-evictor"), pol4)
+	for i := range 2 {
+		exec, err := PatchObject(ctx4, MutationOpts{
+			CS: cs, Obj: node, Action: "taint-partitioned-node", Now: now.Add(time.Duration(i) * time.Second), Policy: pol4,
+		}, func(context.Context) error { return nil })
+		if !exec || err != nil {
+			t.Fatalf("direct taint %d = (%v, %v), want (true, nil)", i+1, exec, err)
+		}
+	}
+	exec3, err3 := PatchObject(ctx4, MutationOpts{
+		CS: cs, Obj: node, Action: "taint-kubelet-reaper-node", Now: now.Add(3 * time.Second), Policy: pol4,
+	}, func(context.Context) error { return nil })
+	if exec3 || err3 != nil {
+		t.Fatalf("3rd direct taint = (%v, %v), want blocked (false, nil)", exec3, err3)
+	}
+	// Tier-0 emergency explicitly opts out.
+	execT0, errT0 := PatchObject(WithTier0Emergency(ctx4), MutationOpts{
+		CS: cs, Obj: node, Action: "taint-dead-node-out-of-service", Now: now.Add(4 * time.Second), Policy: pol4,
+	}, func(context.Context) error { return nil })
+	if !execT0 || errT0 != nil {
+		t.Fatalf("Tier-0 emergency direct taint = (%v, %v), want (true, nil)", execT0, errT0)
 	}
 }

@@ -657,6 +657,23 @@ func WirePartitionGuardWithContext(baseCtx context.Context, cs kubernetes.Interf
 		// PartitionGuard.obsMu via the bounded async dispatcher.
 		disp.enqueue(sig)
 	})
+
+	// ADR-108 -mode=healer observability: keep HealPartitionGuardFrozen aligned
+	// with cross-process safety verdict freshness transitions so operators see
+	// fail-closed staleness on the partition-guard freeze gauge.
+	heal.SetCrossProcessSafetyHook(func(fresh bool) {
+		hookMu.Lock()
+		frozen, _ := heal.DefaultPolicy().CurrentPartitionFrozen()
+		if frozen {
+			metrics.HealPartitionGuardFrozen.Set(1)
+		} else {
+			metrics.HealPartitionGuardFrozen.Set(0)
+		}
+		hookMu.Unlock()
+		if !fresh {
+			ctrl.Log.WithName("heal").Info("WARN: cross-process safety verdicts stale/unreadable — destructive heals frozen (fail-closed)")
+		}
+	})
 }
 
 const (

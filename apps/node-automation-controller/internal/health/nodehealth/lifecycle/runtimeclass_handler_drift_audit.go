@@ -292,8 +292,10 @@ func (c *runtimeClassHandlerDriftAuditCheck) run(ctx context.Context, sc *probef
 		return cmp.Compare(a.reason, b.reason)
 	})
 
+	emittedNow := map[string]bool{}
 	for _, f := range findings {
 		key := f.rcName + "/" + f.node + "/" + f.reason
+		emittedNow[key] = true
 		sc.Emit(key, []string{f.rcName, f.node, f.reason}, f.detail)
 		if sc.Events != nil && !sc.Events.Capped() {
 			sc.Events.Emit(ctx, "rcdrift."+key, k8sevents.WarningEvent{
@@ -306,8 +308,8 @@ func (c *runtimeClassHandlerDriftAuditCheck) run(ctx context.Context, sc *probef
 	}
 
 	if eventsFailed {
-		sc.CarryLedgerWhere("event list unavailable", func(_ string, lv []string) bool {
-			return len(lv) >= 3 && lv[2] == runtimeClassReasonHandlerMissing
+		sc.CarryLedgerWhere("event list unavailable", func(k string, lv []string) bool {
+			return !emittedNow[k] && len(lv) >= 3 && lv[2] == runtimeClassReasonHandlerMissing
 		})
 	}
 

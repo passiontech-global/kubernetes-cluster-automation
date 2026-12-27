@@ -1,6 +1,7 @@
 package cilium
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -148,9 +149,16 @@ func TestCiliumHairpinPolicyAudit(t *testing.T) {
 	})
 	d403 := probetest.NewDeps(cs, dyn403)
 	probetest.FreezeNow(d403, base)
-	res403 := probetest.Drive(t, t.Context(), d403, NewCiliumHairpinPolicyAudit(d403))
+	chk403 := NewCiliumHairpinPolicyAudit(d403)
+	res403 := probetest.Drive(t, t.Context(), d403, chk403)
 	if res403.Pass || res403.Infra != nil {
 		t.Fatalf("expected K8s NetworkPolicy hairpin detection to still work on CNP 403, got %+v", res403)
+	}
+	// Repeat sweep under CNP 403 must NOT duplicate freshly-emitted findings in Why.
+	probetest.FreezeNow(d403, base.Add(time.Minute))
+	res403b := probetest.Drive(t, t.Context(), d403, chk403)
+	if cnt := strings.Count(res403b.Why, "apps/solo-np"); cnt != 1 {
+		t.Fatalf("CarryLedgerWhere duplicated freshly-emitted finding in Why (count=%d): %q", cnt, res403b.Why)
 	}
 
 	// Self-namespace NetworkPolicy using kubernetes.io/metadata.name must be treated as allowing self!

@@ -296,7 +296,7 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, sc *probefw.
 						// CPU steal and CPU thermal circuits do not collide.
 						if allowed, reason := sc.Deps.TryAcquireTarget(ctx,
 							CheckNameCPUStealTaintSync, breakerKey, now); !allowed {
-							sc.Deps.RefundGrant(ctx, now)
+							sc.Deps.RefundGrantForAction(ctx, axis.taintAction, now)
 							log.Info("DEFER: heal target circuit open — taint skipped",
 								"node", n.Name, "axis", axis.label, "reason", reason)
 						} else {

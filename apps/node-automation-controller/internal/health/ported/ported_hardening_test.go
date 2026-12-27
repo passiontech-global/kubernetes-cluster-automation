@@ -1,6 +1,7 @@
 package ported
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,7 +11,9 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 )
@@ -79,6 +82,37 @@ func TestHTTPContentCheckDisablesRedirectsRejectsExternalNameAndRedactsURL(t *te
 		}
 		if strings.Contains(res.Why, "supersecretpass") || strings.Contains(res.Why, "topsecrettoken") || strings.Contains(res.Why, "alice") {
 			t.Fatalf("targetURL credentials/query leaked in Why: %q", res.Why)
+		}
+	})
+
+	t.Run("rejects 2-label svc.ns ExternalName and fails closed on AllServices error", func(t *testing.T) {
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "monitoring", Name: "prom-ext"},
+			Spec: corev1.ServiceSpec{
+				Type:         corev1.ServiceTypeExternalName,
+				ExternalName: "169.254.169.254",
+			},
+		}
+		p := probetest.NewDeps(fake.NewSimpleClientset(svc), probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = "http://prom-ext.monitoring:9090/-/healthy"
+		p.Cfg.HTTPContent.URLExplicit = true
+
+		res := probetest.Drive(t, t.Context(), p, NewHTTPContentCheck(p))
+		if res.Pass || !strings.Contains(res.Why, "ExternalName") {
+			t.Fatalf("expected ExternalName refusal for 2-label svc.ns, got %+v", res)
+		}
+
+		csErr := fake.NewSimpleClientset()
+		csErr.PrependReactor("list", "services", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("apiserver unavailable")
+		})
+		pErr := probetest.NewDeps(csErr, probetest.OpDyn())
+		pErr.Cfg.HTTPContent.URL = "http://prom-ext.monitoring.svc.cluster.local:9090/-/healthy"
+		pErr.Cfg.HTTPContent.URLExplicit = true
+
+		resErr := probetest.Drive(t, t.Context(), pErr, NewHTTPContentCheck(pErr))
+		if resErr.Infra == nil {
+			t.Fatalf("expected Infra error when AllServices fails on cluster service host, got %+v", resErr)
 		}
 	})
 }

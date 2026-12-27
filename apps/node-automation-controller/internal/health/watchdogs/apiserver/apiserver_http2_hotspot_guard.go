@@ -205,11 +205,29 @@ func readyAPIServerBackends(ctx context.Context, d *probefw.Deps) []readyAPIServ
 				if ep.TargetRef != nil {
 					targetName = ep.TargetRef.Name
 				}
+				var firstAddr string
 				for _, addr := range ep.Addresses {
 					if addr != "" {
-						addBackend(addr, nodeName, targetName)
+						firstAddr = addr
+						break
 					}
 				}
+				// Key by physical backend (pod/node identity first, falling back
+				// to firstAddr) and fold all ep.Addresses (IPv4 + IPv6 on
+				// dual-stack clusters) into that backend's aliases so an
+				// unscraped IP family is never seeded as a phantom 0-RPS backend.
+				canonical := cmp.Or(targetName, nodeName, firstAddr)
+				if canonical == "" {
+					continue
+				}
+				aliases := make([]string, 0, len(ep.Addresses)+2)
+				aliases = append(aliases, nodeName, targetName)
+				for _, addr := range ep.Addresses {
+					if addr != "" {
+						aliases = append(aliases, addr)
+					}
+				}
+				addBackend(canonical, aliases...)
 			}
 		}
 	}
@@ -222,18 +240,51 @@ func readyAPIServerBackends(ctx context.Context, d *probefw.Deps) []readyAPIServ
 			if p.Labels["component"] != "kube-apiserver" && !strings.HasPrefix(p.Name, "kube-apiserver") {
 				continue
 			}
-			canonical := cmp.Or(p.Status.PodIP, p.Name)
+			canonical := cmp.Or(p.Name, p.Spec.NodeName, p.Status.PodIP)
 			if canonical == "" {
 				continue
 			}
-			// Enrich existing EndpointSlice backend matched by PodIP/NodeName, or add pod backend.
-			if b, ok := byCanonical[p.Status.PodIP]; ok {
-				b.aliases[p.Name] = true
+			// Enrich existing EndpointSlice backend matched by Name, PodIP(s), or NodeName.
+			var existing *readyAPIServerBackend
+			for _, b := range byCanonical {
+				if b.canonical == p.Name ||
+					(p.Status.PodIP != "" && b.aliases[p.Status.PodIP]) ||
+					(p.Spec.NodeName != "" && b.aliases[p.Spec.NodeName]) {
+					existing = b
+					break
+				}
+				for _, pip := range p.Status.PodIPs {
+					if pip.IP != "" && b.aliases[pip.IP] {
+						existing = b
+						break
+					}
+				}
+				if existing != nil {
+					break
+				}
+			}
+			if existing != nil {
+				existing.aliases[p.Name] = true
+				if p.Status.PodIP != "" {
+					existing.aliases[p.Status.PodIP] = true
+				}
 				if p.Spec.NodeName != "" {
-					b.aliases[p.Spec.NodeName] = true
+					existing.aliases[p.Spec.NodeName] = true
+				}
+				for _, pip := range p.Status.PodIPs {
+					if pip.IP != "" {
+						existing.aliases[pip.IP] = true
+					}
 				}
 			} else if !fromEndpointSlices {
-				addBackend(canonical, p.Status.PodIP, p.Name, p.Spec.NodeName)
+				aliases := make([]string, 0, len(p.Status.PodIPs)+3)
+				aliases = append(aliases, p.Status.PodIP, p.Name, p.Spec.NodeName)
+				for _, pip := range p.Status.PodIPs {
+					if pip.IP != "" {
+						aliases = append(aliases, pip.IP)
+					}
+				}
+				addBackend(canonical, aliases...)
 			}
 		}
 	}

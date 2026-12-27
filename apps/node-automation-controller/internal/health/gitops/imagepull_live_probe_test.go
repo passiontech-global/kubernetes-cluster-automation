@@ -622,3 +622,137 @@ func TestImagePullRefresherCronJobTrigger(t *testing.T) {
 
 	_ = probefw.HeavyScanCycles
 }
+
+func TestImagePullLiveProbeRound2SecurityAndRefresherGuards(t *testing.T) {
+	t.Cleanup(func() { imagePullSecretUnhealthyGauge.Reset() })
+	t.Setenv(envImagePullLiveProbeEnabled, "true")
+	now := time.Date(2026, 12, 27, 16, 0, 0, 0, time.UTC)
+
+	t.Run("parseProbeRegistryHost strips query and fragment and validateProbeURL rejects userinfo/query/fragment", func(t *testing.T) {
+		if h, _ := parseProbeRegistryHost("registry.internal:5000?admin=1"); h != "registry.internal:5000" {
+			t.Fatalf("query host = %q, want registry.internal:5000", h)
+		}
+		if h, _ := parseProbeRegistryHost("registry.internal:5000#frag"); h != "registry.internal:5000" {
+			t.Fatalf("fragment host = %q, want registry.internal:5000", h)
+		}
+		p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+		p.LookupHost = func(context.Context, string) ([]string, error) { return []string{"93.184.216.34"}, nil }
+		inner, _ := newImagePullSecretAuditorCheckForTest(p)
+		for _, bad := range []string{
+			"https://user:pass@registry.example.com/v2/",
+			"https://registry.example.com/v2/?admin=1",
+			"https://registry.example.com/v2/#frag",
+		} {
+			if _, _, err := inner.validateProbeURL(t.Context(), bad, false, true); !errors.Is(err, errSSRFBlocked) {
+				t.Fatalf("validateProbeURL(%q) = %v, want errSSRFBlocked", bad, err)
+			}
+		}
+		if _, _, err := inner.validateProbeURL(t.Context(), "https://user:pass@auth.example.com/token", true, false); !errors.Is(err, errSSRFBlocked) {
+			t.Fatalf("validateProbeURL realm userinfo = %v, want errSSRFBlocked", err)
+		}
+	})
+
+	t.Run("rejects mixed public+private DNS and unallowlisted private realm pivot", func(t *testing.T) {
+		t.Setenv(envImagePullProbeAllowPrivateHosts, "10.0.0.0/8")
+		p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+		p.LookupHost = func(_ context.Context, host string) ([]string, error) {
+			switch host {
+			case "mixed.attacker.com":
+				return []string{"93.184.216.34", "10.0.0.5"}, nil
+			case "priv.attacker.com":
+				return []string{"10.0.0.5"}, nil
+			case "internal.attacker.com":
+				return []string{"10.0.0.6"}, nil
+			default:
+				return []string{"93.184.216.34"}, nil
+			}
+		}
+		var realmHits atomic.Int32
+		p.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "priv.attacker.com" {
+				return httpResp(http.StatusUnauthorized, "",
+					"WWW-Authenticate", `Bearer realm="https://internal.attacker.com/secret?x=1"`), nil
+			}
+			realmHits.Add(1)
+			return httpResp(http.StatusOK, `{"token":"ok"}`), nil
+		})}
+		inner, _ := newImagePullSecretAuditorCheckForTest(p)
+		if _, _, err := inner.validateProbeURL(t.Context(), "https://mixed.attacker.com/v2/", false, true); !errors.Is(err, errSSRFBlocked) {
+			t.Fatalf("mixed public+private DNS must fail closed with errSSRFBlocked, got %v", err)
+		}
+		if _, err := inner.probeSingleRegistryV2(t.Context(), "priv.attacker.com", false, dockerAuthEntry{Username: "u", Password: "p"}); !errors.Is(err, errSSRFBlocked) {
+			t.Fatalf("unallowlisted private realm hop must fail with errSSRFBlocked, got %v", err)
+		}
+		if realmHits.Load() != 0 {
+			t.Fatalf("realm pivot must not dial internal.attacker.com, got %d hits", realmHits.Load())
+		}
+	})
+
+	t.Run("refresher CronJob cooldown keyed by CronJob and skips suspended/terminating/active ForbidConcurrent", func(t *testing.T) {
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(1, time.Hour)
+		mkCJ := func(ns, name string, suspend bool) *batchv1.CronJob {
+			cj := &batchv1.CronJob{
+				ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
+				Spec: batchv1.CronJobSpec{
+					JobTemplate: batchv1.JobTemplateSpec{
+						Spec: batchv1.JobSpec{
+							Template: corev1.PodTemplateSpec{
+								Spec: corev1.PodSpec{
+									Containers: []corev1.Container{{Name: "refresh", Image: "alpine"}},
+								},
+							},
+						},
+					},
+				},
+			}
+			if suspend {
+				cj.Spec.Suspend = &suspend
+			}
+			return cj
+		}
+
+		secA := dockerSecret("apps", "cred-a", dockerDocWithAuth(jwtFor(now.Add(-time.Hour))))
+		secA.Annotations = map[string]string{kube.AnnoImagePullRefresherCronJob: "apps/shared-refresh"}
+		secB := dockerSecret("apps", "cred-b", dockerDocWithAuth(jwtFor(now.Add(-time.Hour))))
+		secB.Annotations = map[string]string{kube.AnnoImagePullRefresherCronJob: "apps/shared-refresh"}
+		cjShared := mkCJ("apps", "shared-refresh", false)
+
+		secSusp := dockerSecret("apps", "cred-susp", dockerDocWithAuth(jwtFor(now.Add(-time.Hour))))
+		secSusp.Annotations = map[string]string{kube.AnnoImagePullRefresherCronJob: "apps/susp-refresh"}
+		cjSusp := mkCJ("apps", "susp-refresh", true)
+
+		secTerm := dockerSecret("apps", "cred-term", dockerDocWithAuth(jwtFor(now.Add(-time.Hour))))
+		secTerm.Annotations = map[string]string{kube.AnnoImagePullRefresherCronJob: "apps/term-refresh"}
+		cjTerm := mkCJ("apps", "term-refresh", false)
+		ts := metav1.NewTime(now)
+		cjTerm.DeletionTimestamp = &ts
+
+		secForbid := dockerSecret("apps", "cred-forbid", dockerDocWithAuth(jwtFor(now.Add(-time.Hour))))
+		secForbid.Annotations = map[string]string{kube.AnnoImagePullRefresherCronJob: "apps/forbid-refresh"}
+		cjForbid := mkCJ("apps", "forbid-refresh", false)
+		cjForbid.Spec.ConcurrencyPolicy = batchv1.ForbidConcurrent
+		cjForbid.Status.Active = []corev1.ObjectReference{{Name: "running-job"}}
+
+		cs := fake.NewSimpleClientset(
+			pullPod("apps", "w-susp", "cred-susp"),
+			pullPod("apps", "w-term", "cred-term"),
+			pullPod("apps", "w-forbid", "cred-forbid"),
+			pullPod("apps", "w-a", "cred-a"),
+			pullPod("apps", "w-b", "cred-b"),
+			secSusp, cjSusp, secTerm, cjTerm, secForbid, cjForbid, secA, secB, cjShared,
+		)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Policy = pol
+		p.Now = func() time.Time { return now }
+
+		_ = probetest.Drive(t, t.Context(), p, NewImagePullSecretAuditorCheck(p))
+		jobs, _ := cs.BatchV1().Jobs("apps").List(t.Context(), metav1.ListOptions{})
+		if len(jobs.Items) != 1 {
+			t.Fatalf("expected exactly 1 refresher Job (suspended/terminating/forbid skipped & refunded, secA+secB deduped), got %d", len(jobs.Items))
+		}
+		if !strings.HasPrefix(jobs.Items[0].Name, "shared-refresh-") {
+			t.Fatalf("unexpected refresher Job created: %s", jobs.Items[0].Name)
+		}
+	})
+}

@@ -19,6 +19,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
@@ -571,6 +572,20 @@ func (o *Orchestrator) checkPreRebootAbort(
 	now time.Time,
 ) (bool, error) {
 	targetName := live.Name
+	// Emergency freeze kill-switch takes absolute precedence: halt immediately
+	// without patching the Node (no uncordon/annotation mutation) or deleting
+	// the Lease.
+	if o.verdict != nil {
+		scope, verr := o.verdict.Scope(ctx, o.cs, o.dyn, now)
+		if verr != nil {
+			return false, fmt.Errorf("maintenance verdict unverifiable: %w", verr)
+		}
+		if scope.Signal == maintenance.SignalEmergencyFreeze {
+			log.Info("FREEZE reboot-orchestrator pre-reboot: emergency freeze active — halting without node patch or lease delete",
+				"node", targetName, "state", st, "why", scope.Why)
+			return true, nil
+		}
+	}
 	safe, why, serr := o.checkSafetyGates(ctx, targetName, nodes, now)
 	if serr != nil {
 		return false, serr
@@ -644,6 +659,8 @@ func isHoldAbortReason(reason string) bool {
 	return strings.HasPrefix(reason, "medik8s_remediation_active") ||
 		strings.HasPrefix(reason, "kured_lock_active") ||
 		strings.HasPrefix(reason, "maintenance_target_node") ||
+		strings.HasPrefix(reason, "maintenance_cluster_wide") ||
+		strings.HasPrefix(reason, "autopilot_plan_active") ||
 		strings.HasPrefix(reason, "partition_guard_frozen") ||
 		reason == "cp_quorum_lost"
 }

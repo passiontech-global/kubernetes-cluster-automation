@@ -665,8 +665,8 @@ func TestWireGlobalDisruptionBudgetAsyncEventsAndCoolOffExpiry(t *testing.T) {
 
 	now := time.Now()
 	ctx := heal.WithModule(t.Context(), "test-mod")
-	_ = heal.DefaultPolicy().CheckGlobalDisruptionBudget(ctx, heal.DisruptionKindWorkload, "test-mod", "ns/p1", now)
-	_ = heal.DefaultPolicy().CheckGlobalDisruptionBudget(ctx, heal.DisruptionKindWorkload, "test-mod", "ns/p2", now.Add(time.Millisecond))
+	_, _ = heal.DefaultPolicy().CheckGlobalDisruptionBudget(ctx, heal.DisruptionKindWorkload, "test-mod", "ns/p1", now)
+	_, _ = heal.DefaultPolicy().CheckGlobalDisruptionBudget(ctx, heal.DisruptionKindWorkload, "test-mod", "ns/p2", now.Add(time.Millisecond))
 
 	if got := promtest.ToFloat64(metrics.GlobalDisruptionBudgetExhausted); got != 1 {
 		t.Fatalf("GlobalDisruptionBudgetExhausted = %v, want 1", got)
@@ -691,4 +691,54 @@ func TestWireGlobalDisruptionBudgetAsyncEventsAndCoolOffExpiry(t *testing.T) {
 	}
 	t.Fatalf("GlobalDisruptionBudgetExhausted stayed %v after cool-off expiry, want 0",
 		promtest.ToFloat64(metrics.GlobalDisruptionBudgetExhausted))
+}
+
+func TestWirePartitionGuardReflectsCrossProcessSafetyFreshnessOnFrozenGauge(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	now := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	curNow := now
+
+	t.Cleanup(func() {
+		heal.DefaultPolicy().DisableCrossProcessSafetyRequirement()
+		heal.SetCrossProcessSafetyHook(nil)
+		heal.SetPartitionGuardHook(nil)
+		heal.ConfigurePartitionGuard(heal.PartitionGuardConfig{Enabled: false})
+		ShutdownPartitionGuard(context.Background())
+		metrics.HealPartitionGuardFrozen.Set(0)
+	})
+
+	heal.ConfigurePartitionGuard(heal.PartitionGuardConfig{
+		Enabled: true,
+		Now:     func() time.Time { return curNow },
+	})
+	WirePartitionGuardWithContext(t.Context(), cs, "node-ops")
+
+	// Cold start in -mode=healer -> HealPartitionGuardFrozen must flip to 1.
+	heal.DefaultPolicy().RequireCrossProcessSafety(15 * time.Minute)
+	if got := promtest.ToFloat64(metrics.HealPartitionGuardFrozen); got != 1 {
+		t.Fatalf("HealPartitionGuardFrozen after RequireCrossProcessSafety = %v, want 1", got)
+	}
+
+	// Hydrate fresh clean payload -> HealPartitionGuardFrozen must flip to 0.
+	auditor := heal.NewPolicy()
+	auditor.SetStatefulDrainSafe(true, nil, curNow)
+	payload, err := auditor.MarshalSafetyVerdicts(curNow, nil)
+	if err != nil {
+		t.Fatalf("MarshalSafetyVerdicts: %v", err)
+	}
+	if err := heal.DefaultPolicy().HydrateSafetyVerdicts(payload, curNow); err != nil {
+		t.Fatalf("HydrateSafetyVerdicts: %v", err)
+	}
+	if got := promtest.ToFloat64(metrics.HealPartitionGuardFrozen); got != 0 {
+		t.Fatalf("HealPartitionGuardFrozen after fresh HydrateSafetyVerdicts = %v, want 0", got)
+	}
+
+	// Verdict ages past 15m -> PartitionFrozen flips HealPartitionGuardFrozen back to 1.
+	curNow = curNow.Add(16 * time.Minute)
+	if frozen, reason := heal.DefaultPolicy().PartitionFrozen(); !frozen || reason != heal.ReasonSafetyVerdictsStale {
+		t.Fatalf("PartitionFrozen = (%v, %q), want (true, %q)", frozen, reason, heal.ReasonSafetyVerdictsStale)
+	}
+	if got := promtest.ToFloat64(metrics.HealPartitionGuardFrozen); got != 1 {
+		t.Fatalf("HealPartitionGuardFrozen after staleness transition = %v, want 1", got)
+	}
 }

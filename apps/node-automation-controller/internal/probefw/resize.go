@@ -470,7 +470,7 @@ func (d *Deps) ResizeContainerInPlace(ctx context.Context, log logr.Logger,
 
 	targetKey := kube.PodControllerKey(pod)
 	if allowed, reason := pol.TryAcquireTarget(opts.CheckName, targetKey, opts.Now); !allowed {
-		pol.RefundGrant(opts.Now)
+		d.RefundGrant(ctx, opts.Now)
 		log.Info("DEFER: inplace-resize target circuit open",
 			"check", opts.CheckName, "pod", podKey, "target", targetKey, "reason", reason)
 		return ResizeSkipped, curLimit, newLimit, origLimit, nil
@@ -481,7 +481,7 @@ func (d *Deps) ResizeContainerInPlace(ctx context.Context, log logr.Logger,
 	patchBytes, berr := BuildResizePatch(opts.Container, opts.InitContainer, opts.Resource, newLimit, includeReq)
 	if berr != nil {
 		pol.RefundTarget(opts.CheckName, targetKey, opts.Now)
-		pol.RefundGrant(opts.Now)
+		d.RefundGrant(ctx, opts.Now)
 		d.IncError(ctx)
 		return ResizeFailed, curLimit, newLimit, origLimit, berr
 	}
@@ -508,7 +508,7 @@ func (d *Deps) ResizeContainerInPlace(ctx context.Context, log logr.Logger,
 			if !apierrors.IsForbidden(patchErr) && !apierrors.IsNotFound(patchErr) &&
 				!apierrors.IsConflict(patchErr) && !apierrors.IsAlreadyExists(patchErr) {
 				pol.RefundTarget(opts.CheckName, targetKey, opts.Now)
-				pol.RefundGrant(opts.Now)
+				d.RefundGrant(ctx, opts.Now)
 			}
 			return ResizeUnsupportedOrGone, curLimit, newLimit, origLimit, patchErr
 		}

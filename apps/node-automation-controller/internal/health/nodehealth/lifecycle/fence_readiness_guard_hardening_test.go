@@ -1,6 +1,7 @@
 package lifecycle
 
 import (
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -20,10 +21,12 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/fencecfg"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fenceprobe"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
 func TestFenceReadinessGuardRejectsCrossNamespaceSecretsUnlessAllowed(t *testing.T) {
@@ -322,5 +325,60 @@ func TestLifecycle403WriteSuppression(t *testing.T) {
 	after := testutil.QueueErrorCount(t, d.Name)
 	if after != before {
 		t.Fatalf("expected 0 IncError on 403 debug pod GC delete, got delta=%v", after-before)
+	}
+}
+
+func TestFenceReadinessGuardRound2Auditor403AndCloudProviderRFC1918Block(t *testing.T) {
+	fenceReadinessUnhealthyGauge.Reset()
+	t.Cleanup(fenceReadinessUnhealthyGauge.Reset)
+
+	// 1. validateFenceSecretRefs wraps ErrCrossNamespaceSecret (not ErrSecretForbidden).
+	xErr := validateFenceSecretRefs("medik8s", "medik8s/dh", "datahub",
+		[]fencecfg.SecretRef{{Namespace: "kube-system", Name: "stolen"}}, nil)
+	if !errors.Is(xErr, fencecfg.ErrCrossNamespaceSecret) || errors.Is(xErr, fencecfg.ErrSecretForbidden) {
+		t.Fatalf("validateFenceSecretRefs err = %v, want ErrCrossNamespaceSecret only", xErr)
+	}
+
+	// 2. Under -mode=auditor (403 on same-namespace Secret GET), skip cleanly without missing_secret!
+	cs := fake.NewSimpleClientset(makeWorkerWithReady("worker-1", true, nil))
+	cs.PrependReactor("get", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "fence-creds", nil)
+	})
+	tmpl := makeFARTemplate("medik8s", "dh-auditor", "fence_datahub", "fence-creds",
+		map[string]any{}, map[string]any{"worker-1": "10.0.0.1"}, nil)
+	d := probetest.NewDeps(cs, probetest.OpDyn(tmpl))
+	probetest.FreezeNow(d, time.Date(2026, 12, 27, 16, 0, 0, 0, time.UTC))
+	res := probetest.Drive(t, t.Context(), d, NewFenceReadinessGuardCheck(d))
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("same-namespace Secret 403 in -mode=auditor must skip cleanly, got %+v", res)
+	}
+	if got := ptestutil.ToFloat64(fenceReadinessUnhealthyGauge.WithLabelValues("medik8s/dh-auditor", "", "datahub", fenceReasonMissingSecret)); got != 0 {
+		t.Fatalf("expected 0 missing_secret gauge on 403 Secret GET, got %v", got)
+	}
+
+	// 3. Public cloud providers (contabo/datahub) block RFC1918 private IPs via httpx.NewSSRFSafeDialContext.
+	dhClient, err := newHardenedFenceClient(fenceProviderDatahub, map[string]string{
+		"api-url": "https://10.96.0.1/api",
+		"api-key": "test-key",
+	})
+	if err != nil {
+		t.Fatalf("newHardenedFenceClient(datahub): %v", err)
+	}
+	if _, listErr := dhClient.ListInstances(t.Context()); !errors.Is(listErr, httpx.ErrSSRFBlocked) {
+		t.Fatalf("datahub RFC1918 dial err = %v, want httpx.ErrSSRFBlocked", listErr)
+	}
+	ctClient, err := newHardenedFenceClient(fenceProviderContabo, map[string]string{
+		"api-url":       "https://192.168.1.1/v1",
+		"auth-url":      "https://192.168.1.1/token",
+		"client-id":     "cid",
+		"client-secret": "csec",
+		"username":      "u",
+		"password":      "p",
+	})
+	if err != nil {
+		t.Fatalf("newHardenedFenceClient(contabo): %v", err)
+	}
+	if _, listErr := ctClient.ListInstances(t.Context()); !errors.Is(listErr, httpx.ErrSSRFBlocked) {
+		t.Fatalf("contabo RFC1918 dial err = %v, want httpx.ErrSSRFBlocked", listErr)
 	}
 }

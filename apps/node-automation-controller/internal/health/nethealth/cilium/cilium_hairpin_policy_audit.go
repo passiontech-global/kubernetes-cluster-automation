@@ -212,6 +212,7 @@ func (c *ciliumHairpinPolicyAuditCheck) run(ctx context.Context, sc *probefw.Swe
 		return cmp.Compare(a.Name, b.Name)
 	})
 
+	emittedNow := map[string]bool{}
 	for i := range sortedSvcs {
 		svc := &sortedSvcs[i]
 		if svc.DeletionTimestamp != nil ||
@@ -240,6 +241,7 @@ func (c *ciliumHairpinPolicyAuditCheck) run(ctx context.Context, sc *probefw.Swe
 		}
 
 		detail := fmt.Sprintf("%s (Ready=1 pod=%s blocked by %s)", svcKey, pod.Name, strings.Join(blockedBy, ","))
+		emittedNow[svcKey] = true
 		sc.Emit(svcKey, []string{svc.Namespace, svc.Name}, detail)
 		if sc.Events != nil && !sc.Events.Capped() {
 			sc.Events.Emit(ctx, "hairpin."+svc.Namespace+"."+svc.Name, k8sevents.WarningEvent{
@@ -259,7 +261,9 @@ func (c *ciliumHairpinPolicyAuditCheck) run(ctx context.Context, sc *probefw.Swe
 	}
 
 	if npForbidden || cnpForbidden {
-		sc.CarryLedgerWhere("partial policy list forbidden (403)", nil)
+		sc.CarryLedgerWhere("partial policy list forbidden (403)", func(k string, _ []string) bool {
+			return !emittedNow[k]
+		})
 	}
 
 	return sc.Finish()

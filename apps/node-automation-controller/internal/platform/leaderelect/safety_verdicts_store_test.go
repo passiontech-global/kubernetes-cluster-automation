@@ -163,3 +163,21 @@ func TestHealStateStoreModeDefaultLeaderCollisionAnd409Merge(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateSafetyVerdictsLeaseNameRejectsCollisions(t *testing.T) {
+	t.Parallel()
+
+	for _, bad := range []string{
+		"",
+		DefaultLeaseName,
+		"node-ops-healer.passiontech.dev",
+		DefaultHealerStateLeaseName,
+	} {
+		if err := ValidateSafetyVerdictsLeaseName(bad, "node-ops-healer.passiontech.dev", DefaultHealerStateLeaseName); err == nil {
+			t.Fatalf("ValidateSafetyVerdictsLeaseName(%q) = nil, want collision/empty error", bad)
+		}
+	}
+	if err := ValidateSafetyVerdictsLeaseName(DefaultSafetyVerdictsLeaseName, "node-ops-healer.passiontech.dev", DefaultHealerStateLeaseName); err != nil {
+		t.Fatalf("ValidateSafetyVerdictsLeaseName(default) = %v, want nil", err)
+	}
+}

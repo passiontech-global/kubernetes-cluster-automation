@@ -220,7 +220,7 @@ func (d *Deps) BounceOperatorPod(ctx context.Context, log logr.Logger,
 		// HealAllowed consumed bought no heal. Exactly once for the
 		// whole bounce: the per-target deletes share the one grant,
 		// so a per-skip refund would over-credit the window.
-		heal.ResolvePolicy(ctx, d.Policy).RefundGrant(now)
+		d.RefundGrant(ctx, now)
 	}
 	return deleted
 }

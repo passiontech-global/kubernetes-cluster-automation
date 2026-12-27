@@ -266,7 +266,7 @@ func (st *statefulQuorumState) run(ctx context.Context, sc *probefw.SweepContext
 		}
 		if st.initialized && !st.clusterSafe {
 			for _, r := range st.lastUnsafeReasons {
-				if !slices.Contains(unsafeReasons, r) {
+				if !strings.HasPrefix(r, "scan_unverifiable:") && !slices.Contains(unsafeReasons, r) {
 					unsafeReasons = append(unsafeReasons, r)
 					sc.Report.Find(r)
 				}
@@ -305,7 +305,7 @@ func (st *statefulQuorumState) failClosedOnCoreErr(
 	reasons := []string{"scan_unverifiable: " + reason + ": " + err.Error()}
 	if st.initialized && !st.clusterSafe {
 		for _, r := range st.lastUnsafeReasons {
-			if !slices.Contains(reasons, r) {
+			if !strings.HasPrefix(r, "scan_unverifiable:") && !slices.Contains(reasons, r) {
 				reasons = append(reasons, r)
 			}
 		}

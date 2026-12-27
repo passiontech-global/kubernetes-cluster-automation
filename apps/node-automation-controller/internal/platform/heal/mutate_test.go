@@ -546,7 +546,7 @@ func TestTaintActionDisruptionBucketAndFallbackRefund(t *testing.T) {
 		t.Fatal("expected taint Allowed to proceed")
 	}
 	// Workload bucket (max 1) must still be untouched.
-	if !pol.CheckGlobalDisruptionBudget(ctx, DisruptionKindWorkload, "other", "w/1", now.Add(time.Second)) {
+	if allow, _ := pol.CheckGlobalDisruptionBudget(ctx, DisruptionKindWorkload, "other", "w/1", now.Add(time.Second)); !allow {
 		t.Fatal("expected workload bucket to remain untouched by taint Action")
 	}
 	// Refund via 403 on PatchObject clears the cordon hit.
@@ -599,7 +599,7 @@ func TestTaintActionDisruptionBucketAndFallbackRefund(t *testing.T) {
 	})
 	// Workload bucket (max 1) must have been refunded via fallback, so another
 	// workload hit succeeds without tripping the budget.
-	if !pol2.CheckGlobalDisruptionBudget(ctx2, DisruptionKindWorkload, "other", "w/2", now.Add(time.Second)) {
+	if allow, _ := pol2.CheckGlobalDisruptionBudget(ctx2, DisruptionKindWorkload, "other", "w/2", now.Add(time.Second)); !allow {
 		t.Fatal("expected fallback refund to clear leaked workload hit")
 	}
 }

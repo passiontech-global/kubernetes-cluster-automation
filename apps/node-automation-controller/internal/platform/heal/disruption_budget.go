@@ -217,18 +217,19 @@ func (g *globalDisruptionBudget) status(now time.Time) (exhausted bool, reason s
 
 // checkAndRecord evaluates the rolling 15m fleet budget for kind and records
 // the mutation timestamp. Returns allow=false ONLY when Enforce=true and the
-// budget is exhausted.
+// budget is exhausted; recorded=true ONLY when a hit was actually appended to
+// kind's sliding window.
 func (g *globalDisruptionBudget) checkAndRecord(
 	ctx context.Context,
 	kind DisruptionKind,
 	module, target string,
 	now time.Time,
-) (allow bool, exhausted bool, reason string) {
+) (allow bool, recorded bool, exhausted bool, reason string) {
 	if g == nil || !g.cfg.Enabled {
-		return true, false, ""
+		return true, false, false, ""
 	}
 	if IsTier0Emergency(ctx) {
-		return true, false, ""
+		return true, false, false, ""
 	}
 	if now.IsZero() {
 		now = time.Now()
@@ -264,9 +265,9 @@ func (g *globalDisruptionBudget) checkAndRecord(
 			hook(*clearSig)
 		}
 		if enforced {
-			return false, true, r
+			return false, false, true, r
 		}
-		return true, true, r
+		return true, false, true, r
 	}
 
 	var count, limit int
@@ -302,9 +303,9 @@ func (g *globalDisruptionBudget) checkAndRecord(
 			hook(tripSig)
 		}
 		if enforced {
-			return false, true, r
+			return false, false, true, r
 		}
-		return true, true, r
+		return true, false, true, r
 	}
 
 	if kind == DisruptionKindNodeCordon {
@@ -317,7 +318,7 @@ func (g *globalDisruptionBudget) checkAndRecord(
 	if clearSig != nil && hook != nil {
 		hook(*clearSig)
 	}
-	return true, false, ""
+	return true, true, false, ""
 }
 
 func (g *globalDisruptionBudget) refund(kind DisruptionKind, now time.Time) bool {
@@ -600,31 +601,32 @@ func (p *Policy) GlobalDisruptionBudgetStatus(now time.Time) (bool, string) {
 }
 
 // CheckGlobalDisruptionBudget evaluates and records a Tier-1/2 disruption
-// mutation on p. In observe-only mode (default), returns true even when
-// tripped (after emitting metrics/events/escalation).
+// mutation on p. In observe-only mode (default), returns allow=true even when
+// tripped (after emitting metrics/events/escalation). recorded is true ONLY
+// when a hit was actually appended to kind's sliding window.
 func (p *Policy) CheckGlobalDisruptionBudget(
 	ctx context.Context,
 	kind DisruptionKind,
 	module, target string,
 	now time.Time,
-) bool {
+) (allow bool, recorded bool) {
 	if p == nil {
 		p = &defaultPolicy
 	}
 	if p.IsDryRunContext(ctx) {
-		return true
+		return true, false
 	}
 	g := p.disruption.Load()
 	if g == nil {
-		return true
+		return true, false
 	}
-	allow, exhausted, reason := g.checkAndRecord(ctx, kind, module, target, now)
+	allow, recorded, exhausted, reason := g.checkAndRecord(ctx, kind, module, target, now)
 	if exhausted {
 		logf.FromContext(ctx).Info("GlobalRemediationBudgetTripped",
 			"module", module, "kind", kind, "target", target,
 			"enforced", !allow, "reason", reason)
 	}
-	return allow
+	return allow, recorded
 }
 
 // RefundGlobalDisruptionBudget refunds a previously recorded disruption hit on p

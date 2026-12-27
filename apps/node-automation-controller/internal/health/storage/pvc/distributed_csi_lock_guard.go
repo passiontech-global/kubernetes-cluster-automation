@@ -190,7 +190,7 @@ func (c *distCSILockGuardCheck) run(ctx context.Context, sc *probefw.SweepContex
 	}
 	lhScanFailed := c.scanLonghornVolumes(ctx, sc, nodeByName, liveFirstSeen)
 	c.scanLonghornSaturation(ctx, sc, pods)
-	cephScanFailed := c.scanCephClusterHealth(ctx, sc, pods, liveFirstSeen)
+	cephCRFailed, cephPGChurnDegraded := c.scanCephClusterHealth(ctx, sc, pods, liveFirstSeen)
 
 	c.firstSeen.Prune(func(k string) bool {
 		if evErr != nil && strings.HasPrefix(k, "rbd/") {
@@ -199,7 +199,10 @@ func (c *distCSILockGuardCheck) run(ctx context.Context, sc *probefw.SweepContex
 		if lhScanFailed && strings.HasPrefix(k, "lh-attach/") {
 			return true
 		}
-		if cephScanFailed && (strings.HasPrefix(k, "ceph-warn/") || strings.HasPrefix(k, "ceph-pg-churn/")) {
+		if cephCRFailed && strings.HasPrefix(k, "ceph-warn/") {
+			return true
+		}
+		if cephPGChurnDegraded && strings.HasPrefix(k, "ceph-pg-churn/") {
 			return true
 		}
 		return liveFirstSeen[k]

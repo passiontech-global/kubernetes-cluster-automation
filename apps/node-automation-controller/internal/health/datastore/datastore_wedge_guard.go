@@ -638,6 +638,13 @@ func (c *dsWedgeGuardCheck) unblockESReadOnly(
 		return
 	}
 	defer httpx.DrainAndClose(resp.Body, dsWedgeDrainBytes)
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		d.RefundGrant(ctx, now)
+		d.Heals.Stamp(healKey, now)
+		log.Info("SKIP: elasticsearch unblock PUT unauthorized/forbidden (auth required)",
+			"service", epKey, "status", resp.StatusCode)
+		return
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		d.IncError(ctx)
 		log.Error(fmt.Errorf("HTTP %d", resp.StatusCode), "elasticsearch unblock PUT rejected", "service", epKey)

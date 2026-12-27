@@ -240,6 +240,7 @@ func (p *apiserverWriteStormCheck) suspendStormFlux(ctx context.Context,
 		// suspend for the whole window.
 		return
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameAPIServerWriteStorm)
 	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: ck, Cooldown: writeStormReliefCooldown, Now: now})
 	switch {
 	case unverifiable:
@@ -292,7 +293,6 @@ func (p *apiserverWriteStormCheck) suspendStormFlux(ctx context.Context,
 			strings.Compare(a.name, b.name),
 		)
 	})
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameAPIServerWriteStorm)
 	suspendedKS := make(map[string]bool)
 	patched := 0
 	mutatedGVRs := map[schema.GroupVersionResource]struct{}{}
@@ -379,6 +379,7 @@ func (p *apiserverWriteStormCheck) restoreSuspendedFlux(ctx context.Context,
 	if len(targets) == 0 {
 		return allOK
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameAPIServerWriteStorm)
 	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameAPIServerWriteStorm, "flux-restore"), Now: now, SkipPartitionGuard: true})
 	switch {
 	case unverifiable:
@@ -387,7 +388,6 @@ func (p *apiserverWriteStormCheck) restoreSuspendedFlux(ctx context.Context,
 	case !proceed:
 		return false
 	}
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameAPIServerWriteStorm)
 	ok := allOK
 	restored := 0
 	mutatedGVRs := map[schema.GroupVersionResource]struct{}{}

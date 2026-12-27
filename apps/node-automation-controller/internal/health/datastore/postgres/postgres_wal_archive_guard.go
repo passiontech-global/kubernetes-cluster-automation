@@ -401,10 +401,17 @@ func (p *postgresWALArchiveGuardCheck) run(ctx context.Context, sc *probefw.Swee
 			if _, fresh := s.findings[k]; fresh {
 				continue
 			}
-			sc.Report.Carry(k, lv)
-			sc.Report.Find(k + " (carried — pod list forbidden)")
+			if p.promEmitted[k] || len(lv) < 3 {
+				continue
+			}
+			switch lv[2] {
+			case "wal_disk_full", "archiver_failing", "inactive_slot":
+				sc.Report.Carry(k, lv)
+				sc.Report.Find(k + " (carried — pod list forbidden)")
+			}
 		}
-	} else if s.crForbidden {
+	}
+	if s.crForbidden {
 		for k, lv := range sc.Last() {
 			if _, fresh := s.findings[k]; fresh {
 				continue

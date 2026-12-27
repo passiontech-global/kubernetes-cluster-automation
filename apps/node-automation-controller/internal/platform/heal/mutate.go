@@ -107,20 +107,25 @@ func runMutationWithReason(ctx context.Context, opts MutationOpts, fn func(conte
 		refundMutationGrants(ctx, pol, opts, now)
 		return false, "revert_war", nil
 	}
+	disruptionKind := opts.DisruptionKind
+	if !opts.BudgetGranted && disruptionKind == "" && isNodeCordonOrTaintAction(opts.Action) {
+		disruptionKind = DisruptionKindNodeCordon
+	}
 	disruptionRecorded := false
-	if !opts.BudgetGranted && opts.DisruptionKind != "" {
+	if !opts.BudgetGranted && disruptionKind != "" {
 		target := objectOscillationKey(opts.Obj, opts.Action)
-		if !pol.CheckGlobalDisruptionBudget(ctx, opts.DisruptionKind, ModuleFromContext(ctx), target, now) {
+		allow, recorded := pol.CheckGlobalDisruptionBudget(ctx, disruptionKind, ModuleFromContext(ctx), target, now)
+		if !allow {
 			refundMutationGrants(ctx, pol, opts, now)
 			return false, "disruption_budget", nil
 		}
-		disruptionRecorded = true
+		disruptionRecorded = recorded
 	}
 	if err := fn(ctx); err != nil {
 		if isNonExecutedAPIError(err) {
 			refundMutationGrants(ctx, pol, opts, now)
 			if disruptionRecorded {
-				pol.RefundGlobalDisruptionBudget(opts.DisruptionKind, now)
+				pol.RefundGlobalDisruptionBudget(disruptionKind, now)
 			}
 		}
 		return false, "", err
@@ -135,16 +140,13 @@ func refundMutationGrants(ctx context.Context, pol *Policy, opts MutationOpts, n
 	if opts.BudgetGranted && !pol.IsDryRunContext(ctx) {
 		if opts.DisruptionKind != "" {
 			pol.refundFleetBudgetOnly(now)
-			if !pol.RefundGlobalDisruptionBudget(opts.DisruptionKind, now) {
-				pol.refundGlobalDisruptionAny(now)
-			}
-		} else if isNodeCordonOrTaintAction(opts.Action) {
-			pol.refundFleetBudgetOnly(now)
-			if !pol.RefundGlobalDisruptionBudget(DisruptionKindNodeCordon, now) {
-				pol.refundGlobalDisruptionAny(now)
+			if !IsTier0Emergency(ctx) && !isNodeRecoveryAction(opts.Action) {
+				if !pol.RefundGlobalDisruptionBudget(opts.DisruptionKind, now) {
+					pol.refundGlobalDisruptionAny(now)
+				}
 			}
 		} else {
-			pol.RefundGrant(now)
+			pol.RefundGrantForAction(ctx, opts.Action, now)
 		}
 	}
 	if opts.TargetModule != "" && opts.TargetKey != "" {

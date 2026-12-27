@@ -400,7 +400,7 @@ func (c *ciliumBPFMapPressureCheck) reconcileCiliumCTGCTaints(
 				}
 				targetKey := "ct-gc/" + n.Name
 				if allowed, reason := sc.Deps.TryAcquireTarget(ctx, CheckNameCiliumBPFMapPressure, targetKey, sc.Now); !allowed {
-					sc.Deps.RefundGrant(ctx, sc.Now)
+					sc.Deps.RefundGrantForAction(ctx, "taint-cilium-ct-gc-stall", sc.Now)
 					sc.Log.Info("DEFER: cilium CT GC soft taint target circuit open", "node", n.Name, "reason", reason)
 					continue
 				}

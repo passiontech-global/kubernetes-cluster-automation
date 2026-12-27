@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -201,14 +202,23 @@ func parseClusterServiceHost(rawURL string) (svcName, ns string, ok bool) {
 		return "", "", false
 	}
 	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if host == "" {
+		return "", "", false
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return "", "", false
+	}
 	parts := strings.Split(host, ".")
-	if len(parts) < 3 || parts[2] != "svc" {
-		return "", "", false
+	if len(parts) >= 3 && parts[2] == "svc" {
+		if parts[0] == "" || parts[1] == "" {
+			return "", "", false
+		}
+		return parts[0], parts[1], true
 	}
-	if parts[0] == "" || parts[1] == "" {
-		return "", "", false
+	if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
+		return parts[0], parts[1], true
 	}
-	return parts[0], parts[1], true
+	return "", "", false
 }
 
 func runHTTPContentCheck(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
@@ -228,12 +238,14 @@ func runHTTPContentCheck(ctx context.Context, sc *probefw.SweepContext) probefw.
 	}
 	safeURL := redactTargetURL(targetURL)
 	if svcName, ns, ok := parseClusterServiceHost(targetURL); ok && d.CS != nil {
-		if svcs, err := d.AllServices(ctx); err == nil {
-			for i := range svcs {
-				svc := &svcs[i]
-				if svc.Namespace == ns && svc.Name == svcName && svc.Spec.Type == corev1.ServiceTypeExternalName {
-					return probefw.Result{Why: fmt.Sprintf("GET %s: refusing ExternalName service %s/%s", safeURL, ns, svcName)}
-				}
+		svcs, err := d.AllServices(ctx)
+		if err != nil {
+			return probefw.Result{Infra: fmt.Errorf("list services to verify %s/%s: %w", ns, svcName, err)}
+		}
+		for i := range svcs {
+			svc := &svcs[i]
+			if svc.Namespace == ns && svc.Name == svcName && svc.Spec.Type == corev1.ServiceTypeExternalName {
+				return probefw.Result{Why: fmt.Sprintf("GET %s: refusing ExternalName service %s/%s", safeURL, ns, svcName)}
 			}
 		}
 	}

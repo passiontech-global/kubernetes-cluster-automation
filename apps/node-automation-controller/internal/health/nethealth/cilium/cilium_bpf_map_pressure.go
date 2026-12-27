@@ -315,7 +315,7 @@ func (c *ciliumBPFMapPressureCheck) maybeAuthorizeCTFlush(ctx context.Context, s
 			nodecond.AnnoCiliumCTFlushUntil: until,
 		})
 		if merr != nil {
-			pol.RefundGrant(sc.Now)
+			sc.Deps.RefundGrant(ctx, sc.Now)
 			return
 		}
 		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{

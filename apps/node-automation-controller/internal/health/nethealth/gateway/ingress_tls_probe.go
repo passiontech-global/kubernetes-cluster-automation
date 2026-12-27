@@ -124,7 +124,7 @@ func (p *ingressHealthGuardCheck) buildIngressTLSProbeTargets(
 		controllerName, classExists := classControllers[className]
 
 		ctrlPods := matchIngressControllerPods(pods, className, controllerName, classExists)
-		dialAddr := resolveControllerDialAddr(svcs, ctrlPods, 443)
+		dialAddr, resolvedPods := resolveControllerDialAddr(svcs, ctrlPods, 443)
 		if dialAddr == "" {
 			continue
 		}
@@ -157,7 +157,7 @@ func (p *ingressHealthGuardCheck) buildIngressTLSProbeTargets(
 				secretCert:     verdict.leafCert,
 				className:      className,
 				controllerName: controllerName,
-				controllerPods: ctrlPods,
+				controllerPods: resolvedPods,
 			})
 		}
 	}
@@ -242,7 +242,10 @@ func (p *ingressHealthGuardCheck) buildGatewayTLSProbeTargets(
 		}
 		ns, name := gw.GetNamespace(), gw.GetName()
 		className, _ := k8smeta.NestedString(gw.Object, "spec", "gatewayClassName")
-		controllerName := gcControllers[className]
+		controllerName, classExists := gcControllers[className]
+		if !classExists {
+			continue
+		}
 		ctrlPods := matchGatewayControllerPods(pods, ns, name, controllerName, className)
 
 		listeners, _, _ := unstructured.NestedSlice(gw.Object, "spec", "listeners")
@@ -274,6 +277,10 @@ func (p *ingressHealthGuardCheck) buildGatewayTLSProbeTargets(
 				if !ok {
 					continue
 				}
+				groupStr, _ := rm["group"].(string)
+				if groupStr != "" && groupStr != "core" {
+					continue
+				}
 				kindStr, _ := rm["kind"].(string)
 				if kindStr != "" && kindStr != "Secret" {
 					continue
@@ -291,7 +298,7 @@ func (p *ingressHealthGuardCheck) buildGatewayTLSProbeTargets(
 				if secNS != ns && !crossNSGranted(ns, secNS, secName) {
 					continue
 				}
-				dialAddr := resolveGatewayDialAddr(svcs, ns, name, ctrlPods, preferredPort)
+				dialAddr, resolvedPods := resolveGatewayDialAddr(svcs, ns, name, ctrlPods, preferredPort)
 				if dialAddr == "" {
 					continue
 				}
@@ -328,7 +335,7 @@ func (p *ingressHealthGuardCheck) buildGatewayTLSProbeTargets(
 					secretCert:     verdict.leafCert,
 					className:      className,
 					controllerName: controllerName,
-					controllerPods: ctrlPods,
+					controllerPods: resolvedPods,
 				})
 			}
 		}
@@ -357,6 +364,9 @@ func matchIngressControllerPods(pods []corev1.Pod, className, controllerName str
 }
 
 func matchesIngressControllerPod(pod *corev1.Pod, classLower, ctrlLower string, classExists bool) bool {
+	if !classExists {
+		return false
+	}
 	appName := strings.ToLower(pod.Labels["app.kubernetes.io/name"])
 	app := strings.ToLower(pod.Labels["app"])
 	comp := strings.ToLower(pod.Labels["app.kubernetes.io/component"])
@@ -383,11 +393,9 @@ func matchesIngressControllerPod(pod *corev1.Pod, classLower, ctrlLower string, 
 	case strings.Contains(ctrlLower, "nginx.org"):
 		return strings.Contains(appName, "nginx-ingress")
 	}
-	// Only fall back to matching pods by app=<ingressClassName> when a cluster-
-	// scoped IngressClass with that name actually exists, preventing a tenant
-	// Ingress with an arbitrary ingressClassName from steering TLS dials to
-	// unrelated workload pods.
-	if classExists && classLower != "" && (appName == classLower || app == classLower || strings.ToLower(pod.Labels["app.kubernetes.io/instance"]) == classLower) {
+	// Fall back to matching pods by app=<ingressClassName> only when a cluster-
+	// scoped IngressClass with that name exists (enforced above).
+	if classLower != "" && (appName == classLower || app == classLower || strings.ToLower(pod.Labels["app.kubernetes.io/instance"]) == classLower) {
 		return comp == "" || comp == "controller"
 	}
 	return false
@@ -438,43 +446,102 @@ func matchGatewayControllerPods(pods []corev1.Pod, gwNS, gwName, controllerName,
 	return out
 }
 
-func resolveGatewayDialAddr(svcs []corev1.Service, gwNS, gwName string, ctrlPods []*corev1.Pod, preferredPort int32) string {
+var knownIngressControllerNamespaces = map[string]bool{
+	"ingress-nginx":            true,
+	"kube-system":              true,
+	"traefik":                  true,
+	"traefik-system":           true,
+	"haproxy-controller":       true,
+	"envoy-gateway-system":     true,
+	"nginx-gateway":            true,
+	"istio-system":             true,
+	"cilium":                   true,
+	"cloudflare-tunnel-system": true,
+	"gateway-system":           true,
+}
+
+func filterPodsByNamespace(pods []*corev1.Pod, ns string) []*corev1.Pod {
+	var out []*corev1.Pod
+	for _, p := range pods {
+		if p != nil && p.Namespace == ns {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func resolveGatewayDialAddr(svcs []corev1.Service, gwNS, gwName string, ctrlPods []*corev1.Pod, preferredPort int32) (string, []*corev1.Pod) {
 	for i := range svcs {
 		svc := &svcs[i]
 		if svc.Namespace != gwNS || svc.Labels["gateway.networking.k8s.io/gateway-name"] != gwName {
 			continue
 		}
 		if addr := internalServiceDialAddr(svc, preferredPort); addr != "" {
-			return addr
+			if sameNS := filterPodsByNamespace(ctrlPods, svc.Namespace); len(sameNS) > 0 {
+				return addr, sameNS
+			}
+			// Control-plane Gateway controllers (e.g. Cilium in kube-system)
+			// serve a per-Gateway Service in gwNS while controller pods live in
+			// a known controller namespace.
+			var known []*corev1.Pod
+			for _, p := range ctrlPods {
+				if p != nil && knownIngressControllerNamespaces[p.Namespace] {
+					known = append(known, p)
+				}
+			}
+			return addr, known
 		}
 	}
 	return resolveControllerDialAddr(svcs, ctrlPods, preferredPort)
 }
 
-func resolveControllerDialAddr(svcs []corev1.Service, ctrlPods []*corev1.Pod, preferredPort int32) string {
-	for i := range svcs {
-		svc := &svcs[i]
-		if len(svc.Spec.Selector) == 0 {
-			continue
-		}
-		sel := labels.SelectorFromSet(svc.Spec.Selector)
-		for _, pod := range ctrlPods {
-			if pod.Namespace == svc.Namespace && sel.Matches(labels.Set(pod.Labels)) {
+func resolveControllerDialAddr(svcs []corev1.Service, ctrlPods []*corev1.Pod, preferredPort int32) (string, []*corev1.Pod) {
+	// Pass 1 prefers Services in known controller namespaces so a tenant in an
+	// alphabetically earlier namespace (e.g. app-a) cannot hijack TLS probes or
+	// trigger cross-namespace eviction of real Ingress controller pods.
+	for _, onlyKnown := range []bool{true, false} {
+		for i := range svcs {
+			svc := &svcs[i]
+			if onlyKnown && !knownIngressControllerNamespaces[svc.Namespace] {
+				continue
+			}
+			if !onlyKnown && knownIngressControllerNamespaces[svc.Namespace] {
+				continue
+			}
+			if len(svc.Spec.Selector) == 0 {
+				continue
+			}
+			sel := labels.SelectorFromSet(svc.Spec.Selector)
+			var matched []*corev1.Pod
+			for _, pod := range ctrlPods {
+				if pod.Namespace == svc.Namespace && sel.Matches(labels.Set(pod.Labels)) {
+					matched = append(matched, pod)
+				}
+			}
+			if len(matched) > 0 {
 				if addr := internalServiceDialAddr(svc, preferredPort); addr != "" {
-					return addr
+					return addr, matched
 				}
 			}
 		}
 	}
-	for _, pod := range ctrlPods {
-		ip, err := netip.ParseAddr(strings.TrimSpace(pod.Status.PodIP))
-		if err != nil || !isInternalDialIP(ip) {
-			continue
+	for _, onlyKnown := range []bool{true, false} {
+		for _, pod := range ctrlPods {
+			if onlyKnown && !knownIngressControllerNamespaces[pod.Namespace] {
+				continue
+			}
+			if !onlyKnown && knownIngressControllerNamespaces[pod.Namespace] {
+				continue
+			}
+			ip, err := netip.ParseAddr(strings.TrimSpace(pod.Status.PodIP))
+			if err != nil || !isInternalDialIP(ip) {
+				continue
+			}
+			port := podTLSPort(pod, preferredPort)
+			return net.JoinHostPort(ip.String(), strconv.Itoa(int(port))), filterPodsByNamespace(ctrlPods, pod.Namespace)
 		}
-		port := podTLSPort(pod, preferredPort)
-		return net.JoinHostPort(ip.String(), strconv.Itoa(int(port)))
 	}
-	return ""
+	return "", nil
 }
 
 func internalServiceDialAddr(svc *corev1.Service, preferredPort int32) string {

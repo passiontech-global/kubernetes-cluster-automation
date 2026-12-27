@@ -420,7 +420,7 @@ func (c *pvcAutoExpandCheck) evaluateInodeStagnation(
 			lowInodeGrowth := base.preInodesTotal > 0 && hasCurInodes && curInodes < base.preInodesTotal*pvcInodeStagnationMinGrowth
 			stillLowFree := false
 			if inodeQueryOK {
-				if b, ok := inodeBreaches[key]; ok && b.freeRatio < pvcInodeMinFreeRatio {
+				if _, ok := inodeBreaches[key]; ok {
 					stillLowFree = true
 				}
 			}

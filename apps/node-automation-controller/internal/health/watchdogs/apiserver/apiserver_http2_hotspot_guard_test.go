@@ -343,3 +343,31 @@ func TestAPIServerHTTP2HotspotPodFallbackIncludesAllReadyPods(t *testing.T) {
 		t.Fatalf("readyAPIServerBackends without EndpointSlices = %d backends (%+v), want 2", len(backends), backends)
 	}
 }
+
+func TestAPIServerHTTP2HotspotDualStackNoFalsePositive(t *testing.T) {
+	sliceV4 := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default", Name: "kubernetes-v4",
+			Labels: map[string]string{discoveryv1.LabelServiceName: "kubernetes"},
+		},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Endpoints: []discoveryv1.Endpoint{
+			{Addresses: []string{"10.0.0.1", "fd00::1"}, NodeName: ptr.To("cp1"), Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)}},
+			{Addresses: []string{"10.0.0.2", "fd00::2"}, NodeName: ptr.To("cp2"), Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)}},
+		},
+	}
+	d := probetest.NewDeps(fake.NewSimpleClientset(sliceV4), probetest.OpDyn())
+	backends := readyAPIServerBackends(t.Context(), d)
+	if len(backends) != 2 {
+		t.Fatalf("dual-stack readyAPIServerBackends = %d, want 2 (1 per physical backend)", len(backends))
+	}
+	// Prometheus scrapes only IPv4 addresses; neither backend should be seeded as 0.
+	samples := []promq.Sample{
+		{Metric: map[string]string{"instance": "10.0.0.1:6443"}, Value: 100},
+		{Metric: map[string]string{"instance": "10.0.0.2:6443"}, Value: 95},
+	}
+	skewed, ratio, hot, cold, _, _ := evaluateBackendSkew(samples, backends, 10)
+	if skewed {
+		t.Fatalf("dual-stack balanced IPv4 scrape falsely flagged skew: ratio=%.2f hot=%s cold=%s", ratio, hot, cold)
+	}
+}

@@ -11,6 +11,8 @@ package leaderelect
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync/atomic"
 	"time"
 
@@ -61,6 +63,24 @@ type SafetyVerdictStore struct {
 	disabled atomic.Bool
 }
 
+// ValidateSafetyVerdictsLeaseName checks that leaseName is non-empty and does
+// not collide with DefaultLeaseName or any caller-supplied reserved Lease name
+// (leader election Lease, heal-state Lease).
+func ValidateSafetyVerdictsLeaseName(leaseName string, reservedLeases ...string) error {
+	if leaseName == "" {
+		return errors.New("safety-verdicts Lease name must not be empty")
+	}
+	if leaseName == DefaultLeaseName {
+		return fmt.Errorf("safety-verdicts Lease %q collides with reserved Lease %q", leaseName, DefaultLeaseName)
+	}
+	for _, r := range reservedLeases {
+		if r != "" && leaseName == r {
+			return fmt.Errorf("safety-verdicts Lease %q collides with reserved Lease %q", leaseName, r)
+		}
+	}
+	return nil
+}
+
 // NewSafetyVerdictStore constructs a SafetyVerdictStore, disabling persistence
 // if leaseName is empty or collides with any reserved Lease name.
 func NewSafetyVerdictStore(
@@ -88,17 +108,13 @@ func NewSafetyVerdictStore(
 		LocalStormsFn:  heal.LocalActiveStormSignals,
 		ReservedLeases: reservedLeases,
 	}
-	if leaseName == "" || leaseName == DefaultLeaseName {
+	if err := ValidateSafetyVerdictsLeaseName(leaseName, reservedLeases...); err != nil {
+		if leaseName != "" {
+			log.Info("WARN: safety-verdicts Lease collides with reserved Lease — refusing to share Lease",
+				"lease", leaseName, "error", err)
+		}
 		s.disabled.Store(true)
 		return s
-	}
-	for _, r := range reservedLeases {
-		if r != "" && leaseName == r {
-			log.Info("WARN: safety-verdicts Lease collides with reserved Lease — refusing to share Lease",
-				"lease", leaseName, "reserved", r)
-			s.disabled.Store(true)
-			return s
-		}
 	}
 	return s
 }

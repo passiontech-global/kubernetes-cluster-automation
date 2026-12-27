@@ -2,6 +2,7 @@ package gitops
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"testing"
@@ -159,5 +160,69 @@ func TestGitOpsMassPruneApplicationSetAuditsAndDrop(t *testing.T) {
 		"namespace": "argocd", "name": "appset-err", "reason": "error_occurred",
 	}); !ok || got != 1 {
 		t.Fatalf("appSetEmitted dropped on 403 ApplicationSet list: (%v, %v)", got, ok)
+	}
+}
+
+func TestApplicationSetRunawayMassCreationCarriedOnAppsListError(t *testing.T) {
+	gitopsMassPruneAlertGauge.Reset()
+	argoAppSetUnhealthyGauge.Reset()
+	t.Cleanup(func() {
+		gitopsMassPruneAlertGauge.Reset()
+		argoAppSetUnhealthyGauge.Reset()
+	})
+
+	now := time.Date(2026, 12, 27, 15, 0, 0, 0, time.UTC)
+	appSet := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "argoproj.io/v1alpha1",
+		"kind":       "ApplicationSet",
+		"metadata":   map[string]any{"namespace": "argocd", "name": "appset-surge", "uid": "as-s"},
+		"spec": map[string]any{
+			"syncPolicy": map[string]any{"preserveResourcesOnDeletion": true},
+		},
+	}}
+	mkApp := func(name string) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "argoproj.io/v1alpha1",
+			"kind":       "Application",
+			"metadata": map[string]any{
+				"namespace": "argocd", "name": name,
+				"labels": map[string]any{"argocd.argoproj.io/application-set-name": "appset-surge"},
+			},
+		}}
+	}
+	objs := []runtime.Object{appSet}
+	for i := range 5 {
+		objs = append(objs, mkApp(fmt.Sprintf("app-%d", i)))
+	}
+	p := newAppSetDyn(objs...)
+	probetest.FreezeNow(p, now)
+	chk := NewGitOpsMassPruneGuardCheck(p)
+
+	// Sweep 1: warm-up baseline = 5.
+	_ = probetest.Drive(t, t.Context(), p, chk)
+
+	// Surge to 35 child Applications (>=3x and >=+25) -> runaway_mass_creation=1.
+	for i := 5; i < 35; i++ {
+		_, _ = p.Dyn.Resource(k8smeta.GVRArgoCDApplication).Namespace("argocd").Create(t.Context(), mkApp(fmt.Sprintf("app-%d", i)), metav1.CreateOptions{})
+	}
+	probetest.FreezeNow(p, now.Add(5*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if got, ok := testutil.GaugeSeriesValue(t, "node_automation_gitops_applicationset_unhealthy", map[string]string{
+		"namespace": "argocd", "name": "appset-surge", "reason": appSetReasonRunawayMassCreate,
+	}); !ok || got != 1 {
+		t.Fatalf("expected runaway_mass_creation=1 on surge, got (%v, %v)", got, ok)
+	}
+
+	// Sweep 3: Application list errors -> runaway_mass_creation gauge MUST be carried!
+	dynFake := p.Dyn.(*dynamicfake.FakeDynamicClient)
+	dynFake.PrependReactor("list", "applications", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("apiserver timeout")
+	})
+	probetest.FreezeNow(p, now.Add(10*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if got, ok := testutil.GaugeSeriesValue(t, "node_automation_gitops_applicationset_unhealthy", map[string]string{
+		"namespace": "argocd", "name": "appset-surge", "reason": appSetReasonRunawayMassCreate,
+	}); !ok || got != 1 {
+		t.Fatalf("runaway_mass_creation gauge wiped on Application list error: (%v, %v)", got, ok)
 	}
 }
