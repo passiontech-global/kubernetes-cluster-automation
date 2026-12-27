@@ -10,6 +10,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/helmprune"
@@ -65,6 +66,10 @@ func (p *apiObjectSprawlReportGCCheck) pruneHelmSecrets(ctx context.Context,
 
 	secrets, err := p.AllHelmReleaseSecretMeta(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("skip: helm release secret list forbidden (403) — least-privilege RBAC")
+			return nil
+		}
 		return fmt.Errorf("list helm release secrets: %w", err)
 	}
 	secrets = helmprune.PruneSupersededHelmSecretsFromList(ctx, p.CS, secrets, nil,

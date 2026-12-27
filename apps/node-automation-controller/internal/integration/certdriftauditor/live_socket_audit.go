@@ -23,6 +23,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -325,6 +326,11 @@ func (a *certDriftAuditor) collectTLSSecretMeta(ctx context.Context) (map[secret
 		a.pruneTLSSecretMetaCache(present)
 		a.liveRunSecretMeta = out
 		a.liveRunSecretSet = true
+		return out, nil
+	}
+	if apierrors.IsForbidden(err) {
+		log.V(1).Info("skip: TLS Secret list forbidden (403) in live-socket audit — least-privilege RBAC")
+		return out, nil
 	}
 	return out, err
 }

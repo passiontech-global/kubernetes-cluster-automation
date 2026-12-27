@@ -90,6 +90,10 @@ func (a *certDriftAuditor) auditTrustBundles(ctx context.Context) error {
 		metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
 		kube.Secrets(a.cs, kube.LinkerdNS))
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			logf.FromContext(ctx).V(1).Info("skip: Linkerd Secret list forbidden (403) — least-privilege RBAC")
+			return nil
+		}
 		return fmt.Errorf("list linkerd secrets: %w", err)
 	}
 	for i := range secrets {

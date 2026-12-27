@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/ledger"
@@ -113,6 +114,11 @@ func (e *EventEmitter) Emit(ctx context.Context, cooldownKey string, we WarningE
 		we.ReportingInstance = e.Check
 	}
 	if err := EmitWarningEvent(ctx, e.CS, we); err != nil {
+		if apierrors.IsForbidden(err) {
+			e.Log.V(1).Info("skip: "+we.Reason+" event create forbidden (403) — read-only RBAC",
+				"key", cooldownKey)
+			return false
+		}
 		e.Log.Info("WARN: "+we.Reason+" event create failed (RBAC?)",
 			"key", cooldownKey, "error", err)
 		if e.OnError != nil {
