@@ -101,8 +101,8 @@ jobs:
           # shellcheck is pinned in mise.toml, so the toolchain action
           # always provides it; no `command -v` escape hatch (a missing
           # linter must fail the gate, not silently shrink it).
-          bash -n scripts/*.sh
-          sh -n scripts/gen-golangci.sh apps/*/scripts/*.sh
+          for f in scripts/*.sh; do bash -n "$f"; done
+          for f in scripts/gen-golangci.sh apps/*/scripts/*.sh; do sh -n "$f"; done
           shellcheck scripts/*.sh apps/*/scripts/*.sh
 
       # Verify the ko image builds the release pipeline performs —
@@ -177,8 +177,8 @@ jobs:
       - name: Check shell scripts
         run: |
           set -euo pipefail
-          bash -n scripts/*.sh
-          sh -n scripts/gen-golangci.sh apps/*/scripts/*.sh
+          for f in scripts/*.sh; do bash -n "$f"; done
+          for f in scripts/gen-golangci.sh apps/*/scripts/*.sh; do sh -n "$f"; done
           shellcheck scripts/*.sh apps/*/scripts/*.sh
 
       # Release workflows skip **/*.md, libs/hostkit/envdoc/**,

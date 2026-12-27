@@ -116,7 +116,9 @@ gate_shell() {
   for f in scripts/*.sh; do
     bash -n "$f"
   done
-  sh -n scripts/gen-golangci.sh apps/*/scripts/*.sh
+  for f in scripts/gen-golangci.sh apps/*/scripts/*.sh; do
+    sh -n "$f"
+  done
   shellcheck scripts/*.sh apps/*/scripts/*.sh
 }
 
