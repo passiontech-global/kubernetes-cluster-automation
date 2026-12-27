@@ -572,6 +572,8 @@ func isLoopbackHost(host string) bool {
 	return false
 }
 
+// warnCleartextURLs intentionally ignores --quiet so operators are always
+// alerted when credentials are configured over non-loopback cleartext HTTP.
 func warnCleartextURLs(stderr io.Writer, specName string, vals map[string]string) {
 	if stderr == nil {
 		return

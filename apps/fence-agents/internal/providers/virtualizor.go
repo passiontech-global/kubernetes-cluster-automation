@@ -90,6 +90,10 @@ func connectVirtualizor(ctx context.Context, opts map[string]string) (fencing.Se
 	}, nil
 }
 
+// shouldFallbackVirtualizorGET only falls back when the panel explicitly rejects
+// POST as unsupported (405/501). Never fall back on 400/404: a mistyped URL or
+// bad parameter must not leak credentials into GET query logs or risk
+// double-submitting a non-idempotent power mutation.
 func shouldFallbackVirtualizorGET(err error) bool {
 	if err == nil {
 		return false
@@ -97,7 +101,7 @@ func shouldFallbackVirtualizorGET(err error) bool {
 	var coder interface{ HTTPStatus() int }
 	if errors.As(err, &coder) {
 		switch coder.HTTPStatus() {
-		case http.StatusMethodNotAllowed, http.StatusNotImplemented, http.StatusBadRequest, http.StatusNotFound:
+		case http.StatusMethodNotAllowed, http.StatusNotImplemented:
 			return true
 		}
 	}

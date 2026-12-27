@@ -1406,7 +1406,7 @@ func TestProvidersSingleProbeOnFailureViaFencingRunFA2(t *testing.T) {
 
 func TestVirtualizorPostWithSafeGetFallback(t *testing.T) {
 	t.Run("fallback_on_method_incompatible_status", func(t *testing.T) {
-		for _, postStatus := range []int{http.StatusMethodNotAllowed, http.StatusNotImplemented, http.StatusBadRequest, http.StatusNotFound} {
+		for _, postStatus := range []int{http.StatusMethodNotAllowed, http.StatusNotImplemented} {
 			var methods []string
 			var mu sync.Mutex
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1452,6 +1452,51 @@ func TestVirtualizorPostWithSafeGetFallback(t *testing.T) {
 			}
 			if !strings.Contains(errBuf.String(), "falling back to GET") {
 				t.Fatalf("postStatus=%d expected GET fallback warning, got %q", postStatus, errBuf.String())
+			}
+		}
+	})
+
+	t.Run("no_fallback_on_bad_request_or_not_found", func(t *testing.T) {
+		for _, postStatus := range []int{http.StatusBadRequest, http.StatusNotFound} {
+			var methods []string
+			var mu sync.Mutex
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Query().Get("act") == "listvs" {
+					_ = json.MarshalWrite(w, map[string]any{"vs": map[string]any{"54": map[string]any{"vpsid": "54", "hostname": "n1", "status": 1}}})
+					return
+				}
+				mu.Lock()
+				methods = append(methods, r.Method)
+				mu.Unlock()
+				w.WriteHeader(postStatus)
+			}))
+
+			var errBuf bytes.Buffer
+			sess, err := connectVirtualizor(fencing.WithStderr(t.Context(), &errBuf), map[string]string{
+				"api-url":  srv.URL,
+				"api-key":  "vk",
+				"api-pass": "vp",
+				"action":   "off",
+			})
+			if err != nil {
+				t.Fatalf("postStatus=%d connect: %v", postStatus, err)
+			}
+			if err := sess.SetPowerStatus(fencing.WithCallerIdempotencyCheck(t.Context()), "n1", "off"); err == nil {
+				_ = sess.Close()
+				srv.Close()
+				t.Fatalf("postStatus=%d expected error without GET fallback", postStatus)
+			}
+			_ = sess.Close()
+			srv.Close()
+
+			mu.Lock()
+			got := strings.Join(methods, ",")
+			mu.Unlock()
+			if got != "POST" {
+				t.Fatalf("postStatus=%d methods = %q, want POST only (no GET fallback)", postStatus, got)
+			}
+			if strings.Contains(errBuf.String(), "falling back to GET") {
+				t.Fatalf("postStatus=%d unexpected GET fallback warning: %q", postStatus, errBuf.String())
 			}
 		}
 	})
