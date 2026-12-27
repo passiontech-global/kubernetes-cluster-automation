@@ -311,10 +311,32 @@ func buildProviderClient(hc *http.Client, parsed *url.URL, timeout time.Duration
 	return httpx.NewSameOriginClient(parsed, timeout, maxIdle)
 }
 
-var errRedactQueryCredsRe = regexp.MustCompile(`(?i)\b(apikey|apipass|api_key|api_pass|password|passwd|client_secret|access_token|token)(["']?\s*[:=]\s*["']?)([^&\s"';\]]+)`)
+var (
+	errRedactAuthSchemeRe  = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+`)
+	errRedactQuotedCredsRe = regexp.MustCompile(`(?i)\b(apikey|apipass|api_key|api_pass|password|passwd|client_secret|access_token|token|authorization)(["']?\s*[:=]\s*)("(?:\\.|[^"\\\r\n])+"|'(?:\\.|[^'\\\r\n])+')`)
+	errRedactQueryCredsRe  = regexp.MustCompile(`(?i)\b(apikey|apipass|api_key|api_pass|password|passwd|client_secret|access_token|token)(["']?\s*[:=]\s*["']?)(\[REDACTED\]|[^&\s"';\]]+)`)
+)
 
 func redactErrorText(s string) string {
-	return errRedactQueryCredsRe.ReplaceAllString(s, "$1$2[REDACTED]")
+	s = errRedactQuotedCredsRe.ReplaceAllStringFunc(s, func(match string) string {
+		parts := errRedactQuotedCredsRe.FindStringSubmatch(match)
+		if len(parts) != 4 {
+			return match
+		}
+		q := parts[3][:1]
+		if parts[3] == q+"[REDACTED]"+q {
+			return match
+		}
+		return parts[1] + parts[2] + q + "[REDACTED]" + q
+	})
+	s = errRedactAuthSchemeRe.ReplaceAllString(s, "$1 [REDACTED]")
+	return errRedactQueryCredsRe.ReplaceAllStringFunc(s, func(match string) string {
+		parts := errRedactQueryCredsRe.FindStringSubmatch(match)
+		if len(parts) != 4 || parts[3] == "[REDACTED]" {
+			return match
+		}
+		return parts[1] + parts[2] + "[REDACTED]"
+	})
 }
 
 // ParseInsecureFlagDefaultFalse parses a boolean --insecure flag whose empty
@@ -439,7 +461,8 @@ func doReadBoundedAttempts(client *http.Client, req *http.Request, maxBodyBytes 
 }
 
 func truncateErrBody(raw []byte) string {
-	s := strings.TrimSpace(string(raw))
+	// Redact before truncating so credentials straddling maxErrBodyBytes cannot leak partial prefixes.
+	s := redactErrorText(strings.TrimSpace(string(raw)))
 	if len(s) <= maxErrBodyBytes {
 		return s
 	}

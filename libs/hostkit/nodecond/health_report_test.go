@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/k8sname"
 )
 
 func TestHealthReportLeaseNameValidationAndCollisionResistance(t *testing.T) {
@@ -31,7 +33,7 @@ func TestHealthReportLeaseNameValidationAndCollisionResistance(t *testing.T) {
 		if !strings.HasPrefix(got, HealthReportLeasePrefix) {
 			t.Fatalf("HealthReportLeaseName(%q) = %q, missing prefix %q", in, got, HealthReportLeasePrefix)
 		}
-		if !isValidDNS1123Subdomain(got) {
+		if !k8sname.IsValidDNS1123Subdomain(got) {
 			t.Fatalf("HealthReportLeaseName(%q) = %q is not a valid DNS-1123 subdomain (len=%d)", in, got, len(got))
 		}
 		if prev, dup := seen[got]; dup {
@@ -380,11 +382,11 @@ func FuzzHealthReportLeaseNameAndDecode(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, s string) {
 		leaseName := HealthReportLeaseName(s)
-		if !strings.HasPrefix(leaseName, HealthReportLeasePrefix) || !isValidDNS1123Subdomain(leaseName) {
+		if !strings.HasPrefix(leaseName, HealthReportLeasePrefix) || !k8sname.IsValidDNS1123Subdomain(leaseName) {
 			t.Fatalf("invalid lease name %q for input %q", leaseName, s)
 		}
 		lbl := HealthReportNodeLabelValue(s)
-		if len(lbl) > healthReportMaxLabelLen {
+		if len(lbl) > k8sname.MaxLabelLen {
 			t.Fatalf("label too long: %q", lbl)
 		}
 		// Decode must never panic on arbitrary bytes.

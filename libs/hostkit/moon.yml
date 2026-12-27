@@ -29,7 +29,7 @@ tasks:
       - 'test'
       - '-race'
       - '-skip'
-      - '^Test(AllAppDockerfilesHostkitCopies|LoadWorkspaceGraphAndResolveLiveRepo|RunModes|GolangciYMLMatchesArchLayers|ArchLayersMatricesCoverOnDiskPackages)$'
+      - '^Test(AllAppDockerfilesHostkitCopies|LoadWorkspaceGraphAndResolveLiveRepo|RunModes|GolangciYMLMatchesArchLayers|ArchLayersMatricesCoverOnDiskPackages|GengolangciCLI)$'
       - './...'
     options:
       mergeArgs: 'replace'
@@ -47,7 +47,7 @@ tasks:
       - 'test'
       - '-race'
       - '-run'
-      - '^Test(AllAppDockerfilesHostkitCopies|LoadWorkspaceGraphAndResolveLiveRepo|RunModes|GolangciYMLMatchesArchLayers|ArchLayersMatricesCoverOnDiskPackages)$'
+      - '^Test(AllAppDockerfilesHostkitCopies|LoadWorkspaceGraphAndResolveLiveRepo|RunModes|GolangciYMLMatchesArchLayers|ArchLayersMatricesCoverOnDiskPackages|GengolangciCLI)$'
       - './releaseglob/...'
     toolchains: 'system'
     options:

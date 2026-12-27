@@ -4,8 +4,6 @@ package nodecond
 
 import (
 	"cmp"
-	"crypto/sha256"
-	"encoding/hex"
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -13,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/k8sname"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 )
 
@@ -56,9 +55,6 @@ const (
 	// values in a NodeHealthReport so one oversized value cannot crowd out
 	// sibling keys on payload overflow.
 	HealthReportMaxDiagnosticValueBytes = 4 * 1024
-
-	healthReportMaxSubdomainLen = 253
-	healthReportMaxLabelLen     = 63
 )
 
 // ProjectedCondition is a compact off-node representation of a single
@@ -84,96 +80,12 @@ type NodeHealthReport struct {
 	Diagnostics   map[string]string    `json:"diagnostics,omitempty"`
 }
 
-// Local DNS-1123 helpers mirror libs/hostkit/k8sname because node-host-agent's
-// release workflow (.github/workflows/release-node-host-agent.yml) and
-// Dockerfile do not copy libs/hostkit/k8sname (arch-layers.yml itself permits
-// intra-hostkit imports). Consolidate with k8sname once node-host-agent adds it.
-func shortHash8(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:4])
-}
-
-func isLowerAlnum(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+func isAlnumAnyCase(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
 func isLabelChar(b byte) bool {
-	return isLowerAlnum(b) || (b >= 'A' && b <= 'Z') || b == '-' || b == '_' || b == '.'
-}
-
-func isAlnumAnyCase(b byte) bool {
-	return isLowerAlnum(b) || (b >= 'A' && b <= 'Z')
-}
-
-func isValidDNS1123Label(s string) bool {
-	if len(s) == 0 || len(s) > healthReportMaxLabelLen {
-		return false
-	}
-	if !isLowerAlnum(s[0]) || !isLowerAlnum(s[len(s)-1]) {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if !isLowerAlnum(s[i]) && s[i] != '-' {
-			return false
-		}
-	}
-	return true
-}
-
-func isValidDNS1123Subdomain(s string) bool {
-	if len(s) == 0 || len(s) > healthReportMaxSubdomainLen {
-		return false
-	}
-	for lbl := range strings.SplitSeq(s, ".") {
-		if !isValidDNS1123Label(lbl) {
-			return false
-		}
-	}
-	return true
-}
-
-func sanitizeDNSLabelRaw(s string) string {
-	if s == "" {
-		return ""
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	prevDash := false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if isLowerAlnum(c) {
-			b.WriteByte(c)
-			prevDash = false
-			continue
-		}
-		if b.Len() > 0 && !prevDash {
-			b.WriteByte('-')
-			prevDash = true
-		}
-	}
-	return strings.TrimRight(b.String(), "-")
-}
-
-func truncateDNSLabel(clean, hashInput string, maxLen int) string {
-	if len(clean) <= maxLen {
-		return clean
-	}
-	hash := shortHash8(hashInput)
-	if maxLen <= len(hash) {
-		return hash[:maxLen]
-	}
-	if maxLen == len(hash)+1 {
-		return hash
-	}
-	budget := maxLen - len(hash) - 1
-	cut := strings.TrimRight(clean[:budget], "-")
-	if cut == "" {
-		return hash
-	}
-	return cut + "-" + hash
+	return isAlnumAnyCase(b) || b == '-' || b == '_' || b == '.'
 }
 
 // HealthReportLeaseName returns a deterministic, RFC-1123 DNS-subdomain-safe
@@ -182,28 +94,28 @@ func truncateDNSLabel(clean, hashInput string, maxLen int) string {
 // truncation, a deterministic SHA-256 hash suffix is appended to prevent
 // collisions.
 func HealthReportLeaseName(nodeName string) string {
-	if isValidDNS1123Subdomain(nodeName) {
+	if k8sname.IsValidDNS1123Subdomain(nodeName) {
 		candidate := HealthReportLeasePrefix + nodeName
-		if len(candidate) <= healthReportMaxSubdomainLen {
+		if len(candidate) <= k8sname.MaxSubdomainLen {
 			firstEnd := strings.IndexByte(candidate, '.')
 			if firstEnd < 0 {
 				firstEnd = len(candidate)
 			}
-			if firstEnd <= healthReportMaxLabelLen {
+			if firstEnd <= k8sname.MaxLabelLen {
 				return candidate
 			}
 		}
 	}
 
-	hash := shortHash8(nodeName)
+	hash := k8sname.ShortHash8(nodeName)
 	var labels []string
 	for raw := range strings.SplitSeq(nodeName, ".") {
-		clean := sanitizeDNSLabelRaw(raw)
+		clean := k8sname.SanitizeLabelRaw(raw)
 		if clean == "" {
 			continue
 		}
-		if len(clean) > healthReportMaxLabelLen {
-			clean = truncateDNSLabel(clean, raw, healthReportMaxLabelLen)
+		if len(clean) > k8sname.MaxLabelLen {
+			clean = k8sname.TruncateLabelWithHash(clean, raw, k8sname.MaxLabelLen)
 		}
 		labels = append(labels, clean)
 	}
@@ -212,8 +124,8 @@ func HealthReportLeaseName(nodeName string) string {
 	}
 
 	first := HealthReportLeasePrefix + labels[0]
-	if len(first) > healthReportMaxLabelLen {
-		avail := healthReportMaxLabelLen - len(HealthReportLeasePrefix)
+	if len(first) > k8sname.MaxLabelLen {
+		avail := k8sname.MaxLabelLen - len(HealthReportLeasePrefix)
 		cut := strings.TrimRight(labels[0][:avail], "-")
 		if cut == "" {
 			first = "node-health"
@@ -227,7 +139,7 @@ func HealthReportLeaseName(nodeName string) string {
 	// Always append ".<8-hex-hash>" whenever sanitization/truncation ran so
 	// distinct inputs (e.g. "Worker_1" vs "worker-1", or long truncated names)
 	// cannot collide.
-	budget := healthReportMaxSubdomainLen - 1 - len(hash)
+	budget := k8sname.MaxSubdomainLen - 1 - len(hash)
 	if len(joined) > budget {
 		joined = strings.TrimRight(joined[:budget], ".-")
 	}
@@ -241,7 +153,7 @@ func HealthReportLeaseName(nodeName string) string {
 // bytes) representing nodeName, using a deterministic hash suffix if nodeName
 // exceeds 63 bytes or contains invalid label characters.
 func HealthReportNodeLabelValue(nodeName string) string {
-	if len(nodeName) > 0 && len(nodeName) <= healthReportMaxLabelLen &&
+	if len(nodeName) > 0 && len(nodeName) <= k8sname.MaxLabelLen &&
 		isAlnumAnyCase(nodeName[0]) && isAlnumAnyCase(nodeName[len(nodeName)-1]) {
 		valid := true
 		for i := 0; i < len(nodeName); i++ {
@@ -254,12 +166,12 @@ func HealthReportNodeLabelValue(nodeName string) string {
 			return nodeName
 		}
 	}
-	clean := sanitizeDNSLabelRaw(nodeName)
+	clean := k8sname.SanitizeLabelRaw(nodeName)
 	if clean == "" {
-		return shortHash8(nodeName)
+		return k8sname.ShortHash8(nodeName)
 	}
-	hash := shortHash8(nodeName)
-	budget := healthReportMaxLabelLen - 1 - len(hash)
+	hash := k8sname.ShortHash8(nodeName)
+	budget := k8sname.MaxLabelLen - 1 - len(hash)
 	if len(clean) > budget {
 		clean = strings.TrimRight(clean[:budget], "-")
 	}

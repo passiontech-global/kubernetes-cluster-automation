@@ -148,3 +148,21 @@ func TestTruncateSubdomainAndEventName(t *testing.T) {
 		t.Fatalf("SanitizeSubdomain empty+empty = %q, want item", got)
 	}
 }
+
+func TestExportedLabelHelpers(t *testing.T) {
+	t.Parallel()
+
+	if h := ShortHash8("worker-01"); len(h) != 8 || h != ShortHash8("worker-01") || h == ShortHash8("worker-02") {
+		t.Fatalf("ShortHash8 unexpected: %q", h)
+	}
+	if got := SanitizeLabelRaw("Worker_01!!"); got != "worker-01" {
+		t.Fatalf("SanitizeLabelRaw = %q, want worker-01", got)
+	}
+	if got := SanitizeLabelRaw("___"); got != "" {
+		t.Fatalf("SanitizeLabelRaw empty = %q, want empty", got)
+	}
+	longClean := strings.Repeat("a", 70)
+	if got := TruncateLabelWithHash(longClean, "orig-a", MaxLabelLen); !IsValidDNS1123Label(got) || !strings.HasSuffix(got, "-"+ShortHash8("orig-a")) {
+		t.Fatalf("TruncateLabelWithHash = %q", got)
+	}
+}
