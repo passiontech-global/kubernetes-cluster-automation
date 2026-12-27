@@ -26,7 +26,8 @@
 //	keyword args (jinja2/ansible parity): sort(reverse=, case_sensitive=,
 //	         attribute=), int(default=, base=), float(default=),
 //	         default(default_value=, boolean=), items2dict(key_name=,
-//	         value_name=), indent(blank=), map(attribute=, default=)
+//	         value_name=), indent(blank=), map(attribute=, default=),
+//	         hash(hashtype=)
 //	functions: lookup('file'|'ansible.builtin.file'|'pipe'|...), range(...)
 //
 // NOT supported (unused by the ported sources): namespace(), macros,
@@ -95,6 +96,10 @@ const maxLoopSteps = 1_000_000
 // filters (unique, difference, union) when inputs fall off the O(N)
 // hash-set fast paths, turning O(N^2) scans into a prompt error.
 const maxSeqCompareOps = 1_000_000
+
+// maxRenderSeqElems bounds cumulative sequence elements processed across
+// fast-path sequence set filters (unique, difference, union) in one render.
+const maxRenderSeqElems = 10_000_000
 
 // Env carries render-time hooks.
 type Env struct {

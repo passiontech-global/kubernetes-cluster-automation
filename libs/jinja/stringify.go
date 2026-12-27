@@ -121,7 +121,7 @@ func writeStringifyAt(v any, b *strings.Builder, depth int, steps *int) {
 		}
 		return
 	case string:
-		if b.Len()+len(t) > maxStringBytes {
+		if b.Len() > maxStringBytes || len(t) > maxStringBytes-b.Len() {
 			b.WriteString("[...]")
 			return
 		}
@@ -144,7 +144,12 @@ func writeStringifyAt(v any, b *strings.Builder, depth int, steps *int) {
 		b.WriteString(strconv.FormatUint(u, 10))
 		return
 	}
-	b.WriteString(fmt.Sprint(v))
+	s := fmt.Sprint(v)
+	if b.Len() > maxStringBytes || len(s) > maxStringBytes-b.Len() {
+		b.WriteString("[...]")
+		return
+	}
+	b.WriteString(s)
 }
 
 func writeStringifySeq(sv seqView, b *strings.Builder, depth int, steps *int) {
@@ -393,16 +398,12 @@ var jsonHTMLSafe = func() [utf8.RuneSelf]bool {
 
 const jsonHexDigits = "0123456789abcdef"
 
-// writeJSONString writes s as a JSON string exactly as
-// encoding/json's default (HTML-escaping) encoder does — `<`/`>`/`&`
+// writeJSONStringBounded writes s as a JSON string matching
+// encoding/json's default (HTML-escaping) encoder — `<`/`>`/`&`
 // as \u003c/\u003e/\u0026, \u2028/\u2029 escaped for JSONP safety,
 // control chars short-escaped (\n \r \t \b \f) or \u00XX, invalid
-// UTF-8 bytes as \ufffd, everything else verbatim. Straight into b:
-// no intermediate []byte per string.
-func writeJSONString(s string, b *strings.Builder) {
-	_ = writeJSONStringBounded(s, b, 0)
-}
-
+// UTF-8 bytes as raw U+FFFD replacement bytes (ef bf bd), everything
+// else verbatim. Straight into b: no intermediate []byte per string.
 func writeJSONStringBounded(s string, b *strings.Builder, maxBytes int) bool {
 	b.WriteByte('"')
 	start := 0

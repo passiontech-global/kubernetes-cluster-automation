@@ -339,8 +339,7 @@ func magFloatCmp(neg bool, mag uint64, f float64) int {
 }
 
 // finiteFloat reports whether v is a float64/float32 that is neither
-// NaN nor ±Inf — the only float values magFloatCmp can order exactly
-// (SetFloat64 returns nil for non-finite input).
+// NaN nor ±Inf — the only float values magFloatCmp can order exactly.
 func finiteFloat(v any) (float64, bool) {
 	var f float64
 	switch t := v.(type) {
@@ -448,7 +447,7 @@ func numEq(l, r any) bool {
 	// Mixed integer/float pairs compare EXACTLY — routing a uint64
 	// past 2^53 through float64 rounds it onto a neighboring float,
 	// so two distinct integers could equal the same float and ==
-	// lost transitivity. big.Rat keeps the pair honest.
+	// lost transitivity. magFloatCmp keeps the pair exact with zero allocs.
 	if lneg, lm, lok := numMag(l); lok {
 		if f, ok := finiteFloat(r); ok {
 			return magFloatCmp(lneg, lm, f) == 0

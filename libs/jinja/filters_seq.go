@@ -7,16 +7,12 @@ import (
 	"slices"
 )
 
-// filterUnique keeps the first occurrence of each element —
+// filterUniqueBudget keeps the first occurrence of each element —
 // membership is deepEq (whose scalar arm is numEq), so 1 and 1.0
 // dedupe together. All-plain-string inputs take the O(N) hash-set
 // path: deepEq on two plain strings is plain equality, so first-seen
 // dedupe through a set is semantics-free — anything else (1 vs 1.0,
 // mixed shapes) stays on the deepEq scan.
-func filterUnique(v any) (any, error) {
-	return filterUniqueBudget(v, new(int), new(int))
-}
-
 func filterUniqueBudget(v any, ops, elems *int) (any, error) {
 	if ops == nil {
 		ops = new(int)
@@ -214,14 +210,10 @@ func dedupInt64Seq(items seqView, elems *int) (*List, error) {
 	return &List{out}, nil
 }
 
-// filterDifference drops every element that deep-equals a member of
-// the exclusion list (args[0]). Both operands all-plain-string →
+// filterDifferenceBudget drops every element that deep-equals a member
+// of the exclusion list (args[0]). Both operands all-plain-string →
 // hash-set membership (equality, like deepEq's string arm); the
 // deepEq scan would be O(len(v)×len(excl)).
-func filterDifference(v any, args []any) (any, error) {
-	return filterDifferenceBudget(v, args, new(int), new(int))
-}
-
 func filterDifferenceBudget(v any, args []any, ops, elems *int) (any, error) {
 	if ops == nil {
 		ops = new(int)
@@ -357,14 +349,10 @@ func diffInt64Seq(items, excl seqView, elems *int) (*List, error) {
 	return &List{out}, nil
 }
 
-// filterUnion is the ansible set union: unique elements across ALL
-// operands — the seed operand's own duplicates collapse too,
+// filterUnionBudget is the ansible set union: unique elements across
+// ALL operands — the seed operand's own duplicates collapse too,
 // keeping the first occurrence of each value. Every operand
 // all-plain-string → one shared hash set across the sweep.
-func filterUnion(v any, args []any) (any, error) {
-	return filterUnionBudget(v, args, new(int), new(int))
-}
-
 func filterUnionBudget(v any, args []any, ops, elems *int) (any, error) {
 	if ops == nil {
 		ops = new(int)
@@ -569,14 +557,10 @@ func allPlain[T string | int64](items []any) bool {
 	return true
 }
 
-// appendUnique appends every item of items not already present in
+// appendUniqueBudget appends every item of items not already present in
 // out, preserving first-occurrence order — the shared core of
 // unique/union (the three filters used to spell the same nested
 // deepEq loop out three times).
-func appendUnique(out, items []any, limit int, filter string) ([]any, error) {
-	return appendUniqueBudget(out, items, limit, filter, new(int))
-}
-
 func appendUniqueBudget(out, items []any, limit int, filter string, ops *int) ([]any, error) {
 	for _, it := range items {
 		hit, err := containsDeepEqBudget(out, it, ops, filter)
@@ -597,7 +581,6 @@ func chargeSeqElems(elems *int, n int, filter string) error {
 	if elems == nil || n <= 0 {
 		return nil
 	}
-	const maxRenderSeqElems = 10_000_000
 	if *elems >= maxRenderSeqElems || n > maxRenderSeqElems-*elems {
 		*elems = maxRenderSeqElems + 1
 		return fmt.Errorf("%s: sequence element budget exceeded (%d)", filter, maxRenderSeqElems)
@@ -726,7 +709,10 @@ func filterFlattenBudget(v any, steps *int) (any, error) {
 // extreme element under minMaxLess — numeric when both operands are
 // numbers, lexical on the string form otherwise. Empty input yields
 // the named Undefined like jinja2's undefined-on-empty.
-func filterMinMax(v any, name string, wantMax bool) (any, error) {
+func filterMinMax(v any, name string, wantMax bool, totalSteps *int) (any, error) {
+	if totalSteps == nil {
+		totalSteps = new(int)
+	}
 	l, err := toIterBounded(v, maxSeqElems)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
@@ -735,16 +721,15 @@ func filterMinMax(v any, name string, wantMax bool) (any, error) {
 		return Undefined{name}, nil
 	}
 	best := l[0]
-	var totalSteps int
 	for _, it := range l[1:] {
 		var (
 			less bool
 			err  error
 		)
 		if wantMax {
-			less, err = minMaxLess(best, it, &totalSteps)
+			less, err = minMaxLess(best, it, totalSteps)
 		} else {
-			less, err = minMaxLess(it, best, &totalSteps)
+			less, err = minMaxLess(it, best, totalSteps)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", name, err)

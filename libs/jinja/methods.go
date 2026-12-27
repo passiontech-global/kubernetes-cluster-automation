@@ -134,14 +134,17 @@ func (m boundMethod) call(args []any, s *scope) (any, error) {
 			return &List{pairs}, nil
 		}
 	case "append":
+		if len(args) != 1 {
+			return nil, errors.New("append: expected exactly one argument")
+		}
 		if l, ok := m.obj.(*List); ok {
 			if l == nil {
 				return nil, errors.New("append: cannot mutate a nil *List")
 			}
-			if len(l.V)+len(args) > maxSeqElems {
+			if len(l.V)+1 > maxSeqElems {
 				return nil, fmt.Errorf("append: list exceeds %d elements", maxSeqElems)
 			}
-			l.V = append(l.V, args...)
+			l.V = append(l.V, args[0])
 			return nil, nil
 		}
 		if sv, ok := asSeq(m.obj); ok {
@@ -321,14 +324,6 @@ func immutableSeqErr(op string, kind seqKind) error {
 	default:
 		return fmt.Errorf("%s: cannot mutate an immutable []any sequence (convert with | list first)", op)
 	}
-}
-
-func splitWS(s string) []any {
-	var out []any
-	for f := range strings.FieldsSeq(s) {
-		out = append(out, f)
-	}
-	return out
 }
 
 func splitWSBounded(s string) ([]any, error) {

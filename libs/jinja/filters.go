@@ -151,7 +151,9 @@ func init() {
 		"count":  filterLength,
 		"first":  filterFirst,
 		"last":   filterLast,
-		"sort":   func(v any, args []any, kw map[string]any, _ *scope) (any, error) { return filterSort(v, args, kw) },
+		"sort": func(v any, args []any, kw map[string]any, s *scope) (any, error) {
+			return filterSort(v, args, kw, s.getBudget().sortStepsPtr())
+		},
 		"unique": func(v any, _ []any, _ map[string]any, s *scope) (any, error) {
 			b := s.getBudget()
 			return filterUniqueBudget(v, b.seqOpsPtr(), b.seqElemsPtr())
@@ -207,11 +209,17 @@ func init() {
 		"to_nice_yaml":  func(v any, _ []any, _ map[string]any, _ *scope) (any, error) { return filterToYAML(v) },
 		"b64decode":     func(v any, _ []any, _ map[string]any, _ *scope) (any, error) { return filterB64Decode(v) },
 		"b64encode":     func(v any, _ []any, _ map[string]any, _ *scope) (any, error) { return filterB64Encode(v) },
-		"hash":          func(v any, _ []any, _ map[string]any, _ *scope) (any, error) { return filterHash(v), nil },
-		"min":           func(v any, _ []any, _ map[string]any, _ *scope) (any, error) { return filterMinMax(v, "min", false) },
-		"max":           func(v any, _ []any, _ map[string]any, _ *scope) (any, error) { return filterMinMax(v, "max", true) },
-		"format":        func(v any, args []any, _ map[string]any, _ *scope) (any, error) { return pyFormat(Stringify(v), args) },
-		"indent":        func(v any, args []any, kw map[string]any, _ *scope) (any, error) { return filterIndent(v, args, kw) },
+		"hash": func(v any, args []any, kw map[string]any, _ *scope) (any, error) {
+			return filterHash(v, args, kw)
+		},
+		"min": func(v any, _ []any, _ map[string]any, s *scope) (any, error) {
+			return filterMinMax(v, "min", false, s.getBudget().sortStepsPtr())
+		},
+		"max": func(v any, _ []any, _ map[string]any, s *scope) (any, error) {
+			return filterMinMax(v, "max", true, s.getBudget().sortStepsPtr())
+		},
+		"format": func(v any, args []any, _ map[string]any, _ *scope) (any, error) { return pyFormat(Stringify(v), args) },
+		"indent": func(v any, args []any, kw map[string]any, _ *scope) (any, error) { return filterIndent(v, args, kw) },
 		"flatten": func(v any, _ []any, _ map[string]any, s *scope) (any, error) {
 			return filterFlattenBudget(v, s.getBudget().flattenStepsPtr())
 		},
