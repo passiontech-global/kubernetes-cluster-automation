@@ -357,29 +357,49 @@ func EncodeHealthReport(r NodeHealthReport) (string, error) {
 		return string(raw), nil
 	}
 
-	// Progressive trim 1: drop Diagnostics entries deterministically.
+	// Progressive trim 1: drop Diagnostics entries deterministically using
+	// binary search over sorted keys so overflow takes O(log N) marshals.
 	if len(r.Diagnostics) > 0 {
-		keys := make([]string, 0, len(r.Diagnostics))
-		for k := range r.Diagnostics {
+		origDiag := r.Diagnostics
+		keys := make([]string, 0, len(origDiag))
+		for k := range origDiag {
 			keys = append(keys, k)
 		}
 		slices.Sort(keys)
-		for i := len(keys) - 1; i >= 0; i-- {
-			delete(r.Diagnostics, keys[i])
-			if len(r.Diagnostics) == 0 {
-				r.Diagnostics = nil
+
+		r.Diagnostics = nil
+		raw, err = json.Marshal(r, json.Deterministic(true))
+		if err != nil {
+			return "", fmt.Errorf("nodecond: marshal health report: %w", err)
+		}
+		if len(raw) <= HealthReportMaxPayloadBytes {
+			// Find the largest prefix keys[:best] that still fits within the cap.
+			lo, hi := 0, len(keys)-1
+			bestRaw := raw
+			for lo < hi {
+				mid := (lo + hi + 1) / 2
+				sub := make(map[string]string, mid)
+				for _, k := range keys[:mid] {
+					sub[k] = origDiag[k]
+				}
+				r.Diagnostics = sub
+				cand, merr := json.Marshal(r, json.Deterministic(true))
+				if merr != nil {
+					return "", fmt.Errorf("nodecond: marshal health report: %w", merr)
+				}
+				if len(cand) <= HealthReportMaxPayloadBytes {
+					lo = mid
+					bestRaw = cand
+				} else {
+					hi = mid - 1
+				}
 			}
-			raw, err = json.Marshal(r, json.Deterministic(true))
-			if err != nil {
-				return "", fmt.Errorf("nodecond: marshal health report: %w", err)
-			}
-			if len(raw) <= HealthReportMaxPayloadBytes {
-				return string(raw), nil
-			}
+			return string(bestRaw), nil
 		}
 	}
 
-	// Progressive trim 2: drop non-True (False tombstone) conditions, oldest first.
+	// Progressive trim 2: drop non-True (False tombstone) conditions, oldest
+	// first, using binary search over retained newest suffix.
 	var trueConds []ProjectedCondition
 	var falseConds []ProjectedCondition
 	for _, c := range r.Conditions {
@@ -399,20 +419,38 @@ func EncodeHealthReport(r NodeHealthReport) (string, error) {
 			}
 			return cmp.Compare(a.Type, b.Type)
 		})
-		for len(falseConds) > 0 {
-			falseConds = falseConds[1:]
-			combined := make([]ProjectedCondition, 0, len(trueConds)+len(falseConds))
+		buildCombined := func(keep int) []ProjectedCondition {
+			tail := falseConds[len(falseConds)-keep:]
+			combined := make([]ProjectedCondition, 0, len(trueConds)+len(tail))
 			combined = append(combined, trueConds...)
-			combined = append(combined, falseConds...)
+			combined = append(combined, tail...)
 			sortProjectedConditions(combined)
-			r.Conditions = combined
-			raw, err = json.Marshal(r, json.Deterministic(true))
-			if err != nil {
-				return "", fmt.Errorf("nodecond: marshal health report: %w", err)
+			return combined
+		}
+
+		r.Conditions = buildCombined(0)
+		raw, err = json.Marshal(r, json.Deterministic(true))
+		if err != nil {
+			return "", fmt.Errorf("nodecond: marshal health report: %w", err)
+		}
+		if len(raw) <= HealthReportMaxPayloadBytes {
+			lo, hi := 0, len(falseConds)-1
+			bestRaw := raw
+			for lo < hi {
+				mid := (lo + hi + 1) / 2
+				r.Conditions = buildCombined(mid)
+				cand, merr := json.Marshal(r, json.Deterministic(true))
+				if merr != nil {
+					return "", fmt.Errorf("nodecond: marshal health report: %w", merr)
+				}
+				if len(cand) <= HealthReportMaxPayloadBytes {
+					lo = mid
+					bestRaw = cand
+				} else {
+					hi = mid - 1
+				}
 			}
-			if len(raw) <= HealthReportMaxPayloadBytes {
-				return string(raw), nil
-			}
+			return string(bestRaw), nil
 		}
 	}
 
@@ -444,6 +482,9 @@ func DecodeHealthReport(raw string) (NodeHealthReport, error) {
 	}
 	if r.UpdatedAt.IsZero() {
 		return NodeHealthReport{}, errors.New("nodecond: health report missing updatedAt")
+	}
+	if r.ActiveCount < 0 {
+		return NodeHealthReport{}, errors.New("nodecond: health report activeCount must be non-negative")
 	}
 	return r, nil
 }

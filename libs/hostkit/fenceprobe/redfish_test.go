@@ -5,6 +5,9 @@ import (
 	"context"
 	json "encoding/json/v2"
 	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -171,27 +174,34 @@ func TestHTTPRetryBoundedTransientAndNever4xx(t *testing.T) {
 	t.Run("honors_retry_after_and_caps_by_context_deadline", func(t *testing.T) {
 		t.Parallel()
 		var attempts atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
 			attempts.Add(1)
-			w.Header().Set("Retry-After", "60")
-			w.WriteHeader(http.StatusTooManyRequests)
-		}))
-		defer srv.Close()
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Header:     http.Header{"Retry-After": []string{"60"}},
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		})
+		hc := &http.Client{Transport: rt}
 
-		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
 		start := time.Now()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://bmc.example/redfish/v1/Systems", nil)
 		if err != nil {
 			t.Fatalf("new request: %v", err)
 		}
-		code, _, err := DoJSONObject(srv.Client(), req, DefaultMaxBodyBytes, false)
+		code, _, err := DoJSONObject(hc, req, DefaultMaxBodyBytes, false)
 		elapsed := time.Since(start)
 		if err == nil || code != http.StatusTooManyRequests {
 			t.Fatalf("expected HTTP 429 error, got code=%d err=%v", code, err)
 		}
-		if elapsed > 500*time.Millisecond {
-			t.Fatalf("Retry-After: 60 was not bounded by 120ms ctx deadline; elapsed=%v", elapsed)
+		var httpErr *HTTPError
+		if !errors.As(err, &httpErr) || httpErr.HTTPStatus() != http.StatusTooManyRequests {
+			t.Fatalf("expected *HTTPError with status 429, got %T %v", err, err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("Retry-After: 60 was not bounded by 1s ctx deadline; elapsed=%v", elapsed)
 		}
 		if attempts.Load() != 1 {
 			t.Fatalf("expected 1 attempt when Retry-After exceeds remaining deadline, got %d", attempts.Load())
@@ -692,4 +702,330 @@ func TestRedfishSessionLifecycleAndBasicAuthFallback(t *testing.T) {
 			t.Fatalf("expected cross-origin session URI rejection, got %v", err)
 		}
 	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestRedfishCloseDuringLoginDeletesLeakedSession(t *testing.T) {
+	t.Parallel()
+	loginStarted := make(chan struct{})
+	releaseLogin := make(chan struct{})
+	var deleted atomic.Int32
+	var deletedToken atomic.Value
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/redfish/v1/SessionService/Sessions":
+			close(loginStarted)
+			<-releaseLogin
+			w.Header().Set("X-Auth-Token", "late-tok")
+			w.Header().Set("Location", "/redfish/v1/SessionService/Sessions/late")
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodDelete && r.URL.Path == "/redfish/v1/SessionService/Sessions/late":
+			deleted.Add(1)
+			deletedToken.Store(r.Header.Get("X-Auth-Token"))
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	rc, err := NewRedfishClient(RedfishConfig{
+		BaseURL:    srv.URL,
+		Username:   "u",
+		Password:   "p",
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewRedfishClient: %v", err)
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- rc.CheckAuth(t.Context())
+	}()
+
+	<-loginStarted
+	if err := rc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	close(releaseLogin)
+
+	loginErr := <-errCh
+	if loginErr == nil || !strings.Contains(loginErr.Error(), "closed") {
+		t.Fatalf("expected closed error from in-flight login, got %v", loginErr)
+	}
+	if deleted.Load() != 1 || deletedToken.Load() != "late-tok" {
+		t.Fatalf("expected late session DELETE with late-tok, got count=%d tok=%v", deleted.Load(), deletedToken.Load())
+	}
+	// Subsequent calls must not start a new login.
+	if err := rc.CheckAuth(t.Context()); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("expected closed error after Close(), got %v", err)
+	}
+}
+
+func TestRedfishLoginDoesNotRetryTransportErrors(t *testing.T) {
+	t.Parallel()
+	var postAttempts atomic.Int32
+	hc := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodPost {
+				postAttempts.Add(1)
+				return nil, errors.New("connection reset by peer")
+			}
+			return nil, errors.New("unexpected request")
+		}),
+	}
+	rc, err := NewRedfishClient(RedfishConfig{
+		BaseURL:    "https://bmc.example",
+		Username:   "u",
+		Password:   "p",
+		HTTPClient: hc,
+	})
+	if err != nil {
+		t.Fatalf("NewRedfishClient: %v", err)
+	}
+	defer func() { _ = rc.Close() }()
+
+	if err := rc.CheckAuth(t.Context()); err == nil {
+		t.Fatal("expected login error on transport reset")
+	}
+	if postAttempts.Load() != 1 {
+		t.Fatalf("POST /Sessions retried on transport error: got %d attempts, want 1", postAttempts.Load())
+	}
+}
+
+func TestRedfishSessionCrossOriginLocationDeletesSameOriginFallback(t *testing.T) {
+	t.Parallel()
+	var deleted atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/redfish/v1/SessionService/Sessions":
+			w.Header().Set("X-Auth-Token", "tok-fallback")
+			w.Header().Set("Location", "https://evil.example/redfish/v1/SessionService/Sessions/evil")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"@odata.id":"/redfish/v1/SessionService/Sessions/real"}`))
+		case r.Method == http.MethodDelete && r.URL.Path == "/redfish/v1/SessionService/Sessions/real":
+			deleted.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	rc, err := NewRedfishClient(RedfishConfig{
+		BaseURL:    srv.URL,
+		Username:   "u",
+		Password:   "p",
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewRedfishClient: %v", err)
+	}
+	defer func() { _ = rc.Close() }()
+
+	if err := rc.CheckAuth(t.Context()); err == nil || !strings.Contains(err.Error(), "cross-origin") {
+		t.Fatalf("expected cross-origin error, got %v", err)
+	}
+	if deleted.Load() != 1 {
+		t.Fatalf("expected best-effort DELETE on same-origin @odata.id fallback, got %d", deleted.Load())
+	}
+}
+
+func TestRedfishSameOriginDefaultPortAndSystemsLimit(t *testing.T) {
+	t.Parallel()
+	rc, err := NewRedfishClient(RedfishConfig{
+		BaseURL:  "https://BMC.Example",
+		Username: "u",
+		Password: "p",
+	})
+	if err != nil {
+		t.Fatalf("NewRedfishClient: %v", err)
+	}
+	defer func() { _ = rc.Close() }()
+
+	got, err := rc.resolveSameOriginSessionURI("https://bmc.example:443/redfish/v1/SessionService/Sessions/1")
+	if err != nil || !strings.Contains(got, "/Sessions/1") {
+		t.Fatalf("expected canonical default-port match, got (%q, %v)", got, err)
+	}
+
+	members := make([]map[string]string, 0, maxRedfishSystems+1)
+	for i := range maxRedfishSystems + 1 {
+		members = append(members, map[string]string{"@odata.id": fmt.Sprintf("/redfish/v1/Systems/s-%d", i)})
+	}
+	raw, err := json.Marshal(map[string]any{"Members": members})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/redfish/v1/SessionService/Sessions":
+			w.WriteHeader(http.StatusNotFound)
+		case "/redfish/v1/Systems":
+			_, _ = w.Write(raw)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	rc2, err := NewRedfishClient(RedfishConfig{
+		BaseURL:    srv.URL,
+		Username:   "u",
+		Password:   "p",
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewRedfishClient: %v", err)
+	}
+	defer func() { _ = rc2.Close() }()
+
+	if err := rc2.CheckAuth(t.Context()); err == nil || !strings.Contains(err.Error(), "exceeded") {
+		t.Fatalf("expected explicit error when systems > %d, got %v", maxRedfishSystems, err)
+	}
+}
+
+func TestRedfishSessionFullAndBasicAuthHelper(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redfish/v1/SessionService/Sessions" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	rc, err := NewRedfishClient(RedfishConfig{
+		BaseURL:    srv.URL,
+		Username:   "admin",
+		Password:   "secret",
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewRedfishClient: %v", err)
+	}
+	defer func() { _ = rc.Close() }()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/redfish/v1/Systems/1/Actions/ComputerSystem.Reset", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	_, err = rc.ApplyAuth(t.Context(), req)
+	if !IsRedfishSessionFull(err) {
+		t.Fatalf("expected IsRedfishSessionFull(err)=true on 503, got %v", err)
+	}
+	var coder interface{ HTTPStatus() int }
+	if !errors.As(err, &coder) || coder.HTTPStatus() != http.StatusServiceUnavailable {
+		t.Fatalf("expected HTTPStatus() == 503, got %v", err)
+	}
+	rc.ApplyBasicAuth(req)
+	u, p, ok := req.BasicAuth()
+	if !ok || u != "admin" || p != "secret" {
+		t.Fatalf("ApplyBasicAuth did not attach expected Basic Auth: ok=%v u=%q", ok, u)
+	}
+}
+
+func TestDoJSONNoRetryAndBlockLoopbackLinkLocal(t *testing.T) {
+	t.Parallel()
+	var attempts atomic.Int32
+	hc := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			attempts.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusServiceUnavailable,
+				Header:     http.Header{"Retry-After": []string{"0"}},
+				Body:       io.NopCloser(strings.NewReader(`{}`)),
+			}, nil
+		}),
+	}
+	req1, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.example/stop", nil)
+	code, _, err := DoJSONObjectNoRetry(hc, req1, DefaultMaxBodyBytes, false)
+	if err == nil || code != http.StatusServiceUnavailable || attempts.Load() != 1 {
+		t.Fatalf("DoJSONObjectNoRetry = (%d, %v), attempts=%d; want (503, err, 1)", code, err, attempts.Load())
+	}
+	req2, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.example/stop", nil)
+	code, _, err = DoJSONAnyNoRetry(hc, req2, DefaultMaxBodyBytes, false)
+	if err == nil || code != http.StatusServiceUnavailable || attempts.Load() != 2 {
+		t.Fatalf("DoJSONAnyNoRetry = (%d, %v), attempts=%d; want (503, err, 2)", code, err, attempts.Load())
+	}
+
+	// BlockLoopbackLinkLocal must reject loopback and IMDS while permitting RFC1918 checks.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	rc, err := NewRedfishClient(RedfishConfig{
+		BaseURL:                srv.URL,
+		Username:               "u",
+		Password:               "p",
+		BlockLoopbackLinkLocal: true,
+	})
+	if err != nil {
+		t.Fatalf("NewRedfishClient: %v", err)
+	}
+	defer func() { _ = rc.Close() }()
+	if err := rc.CheckAuth(t.Context()); err == nil || !strings.Contains(err.Error(), "SSRF") {
+		t.Fatalf("expected SSRF block for loopback server, got %v", err)
+	}
+
+	dial := NewBlockLoopbackLinkLocalDialContext(nil)
+	if _, err := dial(t.Context(), "tcp", "169.254.169.254:80"); err == nil || !strings.Contains(err.Error(), "SSRF") {
+		t.Fatalf("expected SSRF block for IMDS 169.254.169.254, got %v", err)
+	}
+}
+
+func TestContaboFetchTokenOmitsErrBodyAndVirtualizorRedactsAndDatahubDedupes(t *testing.T) {
+	t.Parallel()
+	// 1. Contabo fetchToken must not leak response body on error.
+	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`super-secret-echo`))
+	}))
+	defer authSrv.Close()
+	cc, err := NewContaboClient(ContaboConfig{
+		APIURL:       "https://api.example/v1",
+		AuthURL:      authSrv.URL,
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		Username:     "u",
+		Password:     "p",
+		AuthClient:   authSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewContaboClient: %v", err)
+	}
+	defer func() { _ = cc.Close() }()
+	if _, err := cc.Token(t.Context()); err == nil || strings.Contains(err.Error(), "super-secret-echo") {
+		t.Fatalf("fetchToken leaked error body or succeeded: %v", err)
+	}
+
+	// 2. CheckVirtualizorError caps and redacts credential-like query pairs.
+	longMsg := "failed apikey=MYKEY&apipass=MYPASS " + strings.Repeat("x", maxErrBodyBytes*2)
+	verr := CheckVirtualizorError(map[string]any{"error": longMsg})
+	if verr == nil {
+		t.Fatal("expected virtualizor error")
+	}
+	msg := verr.Error()
+	if strings.Contains(msg, "MYKEY") || strings.Contains(msg, "MYPASS") {
+		t.Fatalf("CheckVirtualizorError failed to redact creds: %q", msg)
+	}
+	if len(msg) > maxErrBodyBytes+64 {
+		t.Fatalf("CheckVirtualizorError failed to cap error length: %d", len(msg))
+	}
+
+	// 3. tmcServiceIPs deduplicates IPs.
+	ips := tmcServiceIPs(map[string]any{
+		"ip":   "198.51.100.1",
+		"ipv4": "198.51.100.1",
+		"ips":  []any{"198.51.100.2", "198.51.100.1"},
+	})
+	if len(ips) != 2 || ips[0] != "198.51.100.1" || ips[1] != "198.51.100.2" {
+		t.Fatalf("tmcServiceIPs = %v, want deduplicated [198.51.100.1 198.51.100.2]", ips)
+	}
 }

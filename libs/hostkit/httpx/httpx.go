@@ -493,6 +493,15 @@ func canonicalOrigin(u *url.URL) (scheme, hostPort string, ok bool) {
 	return scheme, net.JoinHostPort(hostname, port), true
 }
 
+// SameOrigin reports whether a and b share the same canonical origin
+// (case-insensitive scheme and host, treating default ports :80 for http
+// and :443 for https as equivalent to an omitted port).
+func SameOrigin(a, b *url.URL) bool {
+	aScheme, aHostPort, aOK := canonicalOrigin(a)
+	bScheme, bHostPort, bOK := canonicalOrigin(b)
+	return aOK && bOK && aScheme == bScheme && aHostPort == bHostPort
+}
+
 // SameOriginRedirectPolicy builds an http.Client CheckRedirect hook that
 // permits redirects only back to the same origin (scheme + host + port) as
 // base, treating default ports (:80 for http, :443 for https) as equivalent

@@ -352,7 +352,16 @@ func splitYAMLKeyValue(s string) (key, val string, ok bool) {
 	return "", "", false
 }
 
+const maxYAMLInlineDepth = 32
+
 func parseYAMLInlineValue(s string, line int) (*yamlNode, error) {
+	return parseYAMLInlineValueAt(s, line, 0)
+}
+
+func parseYAMLInlineValueAt(s string, line, depth int) (*yamlNode, error) {
+	if depth > maxYAMLInlineDepth {
+		return nil, fmt.Errorf("line %d: inline collection nesting exceeds max depth %d", line, maxYAMLInlineDepth)
+	}
 	s = strings.TrimSpace(s)
 	if strings.HasPrefix(s, "[") {
 		if !strings.HasSuffix(s, "]") {
@@ -368,7 +377,7 @@ func parseYAMLInlineValue(s string, line int) (*yamlNode, error) {
 			return nil, err
 		}
 		for _, p := range parts {
-			child, err := parseYAMLInlineValue(p, line)
+			child, err := parseYAMLInlineValueAt(p, line, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -403,7 +412,7 @@ func parseYAMLInlineValue(s string, line int) (*yamlNode, error) {
 				return nil, fmt.Errorf("line %d: duplicate key %q in inline map", line, key)
 			}
 			seen[key] = true
-			val, err := parseYAMLInlineValue(v, line)
+			val, err := parseYAMLInlineValueAt(v, line, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -483,6 +492,9 @@ func splitYAMLInlineItems(s string, line int) ([]string, error) {
 	return out, nil
 }
 
+// parseYAMLScalar decodes a YAML scalar using a strict subset (double-quoted
+// strings use Go escape semantics via strconv.Unquote; single-quoted strings
+// unescape ” to ').
 func parseYAMLScalar(s string, line int) (string, error) {
 	s = strings.TrimSpace(s)
 	if len(s) >= 1 && s[0] == '"' {

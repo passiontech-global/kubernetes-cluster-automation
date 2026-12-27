@@ -709,3 +709,41 @@ func TestMemoAllWaitersCancelAndResetForgetCancellation(t *testing.T) {
 		wg.Wait()
 	})
 }
+
+func TestMemoNilContextDefaultsToBackground(t *testing.T) {
+	var sf ledger.Singleflight[int]
+	//nolint:staticcheck // intentionally testing nil context normalization
+	v, err := sf.Do(nil, func(ctx context.Context) (int, error) {
+		if ctx == nil {
+			t.Fatal("expected non-nil flight context")
+		}
+		return 1, nil
+	})
+	if err != nil || v != 1 {
+		t.Fatalf("Singleflight.Do(nil) = (%d, %v), want (1, nil)", v, err)
+	}
+
+	var sm ledger.SweepMemo[int]
+	//nolint:staticcheck // intentionally testing nil context normalization
+	v, err = sm.GetCtx(nil, func(ctx context.Context) (int, error) {
+		if ctx == nil {
+			t.Fatal("expected non-nil memo context")
+		}
+		return 2, nil
+	})
+	if err != nil || v != 2 {
+		t.Fatalf("SweepMemo.GetCtx(nil) = (%d, %v), want (2, nil)", v, err)
+	}
+
+	var km ledger.KeyedMemo[string, int]
+	//nolint:staticcheck // intentionally testing nil context normalization
+	v, err = km.GetCtx(nil, "k", func(ctx context.Context) (int, error) {
+		if ctx == nil {
+			t.Fatal("expected non-nil keyed memo context")
+		}
+		return 3, nil
+	})
+	if err != nil || v != 3 {
+		t.Fatalf("KeyedMemo.GetCtx(nil) = (%d, %v), want (3, nil)", v, err)
+	}
+}

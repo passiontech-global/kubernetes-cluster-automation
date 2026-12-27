@@ -34,6 +34,9 @@ type Singleflight[T any] struct {
 // waiter remains active; if all waiters cancel, the derived context is
 // cancelled and the flight is detached.
 func (s *Singleflight[T]) Do(ctx context.Context, fn func(context.Context) (T, error)) (T, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		var zero T
 		return zero, err
@@ -155,6 +158,9 @@ func (m *SweepMemo[T]) GetLive(ctx context.Context, load func(context.Context) (
 }
 
 func (m *SweepMemo[T]) get(ctx context.Context, cacheErr bool, load func(context.Context) (T, error)) (T, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		var zero T
 		return zero, err
@@ -303,6 +309,9 @@ func (m *KeyedMemo[K, T]) GetLive(ctx context.Context, key K, load func(context.
 }
 
 func (m *KeyedMemo[K, T]) get(ctx context.Context, key K, cacheErr bool, load func(context.Context) (T, error)) (T, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		var zero T
 		return zero, err

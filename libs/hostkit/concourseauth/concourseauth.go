@@ -115,14 +115,13 @@ type mintOutcome struct {
 // caching, singleflight token minting, expiry refresh, and automatic
 // fallback to HTTP Basic auth on legacy ATC web nodes.
 type TokenSource struct {
-	client      *http.Client
-	baseURL     string
-	safeBaseURL string
-	user        string
-	pass        string
-	form        string
-	now         timex.Clock
-	logger      *slog.Logger
+	client  *http.Client
+	baseURL string
+	user    string
+	pass    string
+	form    string
+	now     timex.Clock
+	logger  *slog.Logger
 
 	flight ledger.Singleflight[mintOutcome]
 
@@ -159,13 +158,12 @@ func NewTokenSource(cfg Config) *TokenSource {
 	}
 	hc := httpx.EnsureSameOriginClient(cfg.HTTPClient, parsedBase, defaultHTTPClientTimeout, 4)
 	return &TokenSource{
-		client:      hc,
-		baseURL:     base,
-		safeBaseURL: base,
-		user:        cfg.User,
-		pass:        cfg.Password,
-		now:         timex.NewClock(cfg.Now),
-		logger:      cfg.Logger,
+		client:  hc,
+		baseURL: base,
+		user:    cfg.User,
+		pass:    cfg.Password,
+		now:     timex.NewClock(cfg.Now),
+		logger:  cfg.Logger,
 		form: url.Values{
 			"grant_type": {"password"},
 			"username":   {cfg.User},
@@ -246,7 +244,7 @@ func (ts *TokenSource) RecoverBasicOn401() bool {
 	ts.mode = ModeAuto
 	ts.basicRetryAt = now.Add(basicRecoveryBackoff)
 	ts.log().Warn("concourse API returned 401 in basic-auth mode — resetting to auto to probe token endpoints",
-		"concourse_url", ts.safeBaseURL)
+		"concourse_url", ts.baseURL)
 	return true
 }
 
@@ -282,7 +280,7 @@ func (ts *TokenSource) resolve(ctx context.Context) (token string, basic bool, e
 			if r := recover(); r != nil {
 				mintErr = fmt.Errorf("concourse token mint panicked: %v", r)
 				ts.log().Error("concourse token mint panicked",
-					"concourse_url", ts.safeBaseURL, "panic", r)
+					"concourse_url", ts.baseURL, "panic", r)
 			}
 		}()
 
@@ -301,7 +299,7 @@ func (ts *TokenSource) resolve(ctx context.Context) (token string, basic bool, e
 				// Bearer succeeded earlier; 404/405 on both token endpoints
 				// during an ATC rollout is transient — never downgrade.
 				ts.log().Warn("token endpoints returned 404/405 in bearer mode — keeping bearer auth",
-					"concourse_url", ts.safeBaseURL)
+					"concourse_url", ts.baseURL)
 				return mintOutcome{}, errors.New("concourse token endpoints unavailable (404/405) in bearer mode")
 			}
 			ts.mode = ModeBasic
