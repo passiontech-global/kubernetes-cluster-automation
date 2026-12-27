@@ -308,7 +308,7 @@ func (p *apiObjectSprawlReportGCCheck) run(ctx context.Context, sc *probefw.Swee
 	// finding fires when the combined build-system CR population
 	// crosses the sprawl ceiling (retention knobs missing upstream).
 	ciTotal := 0
-	var argoRolloutsLoaded bool
+	var argoRolloutsLoaded, argoRolloutsForbidden bool
 	var referencedARs, referencedExps map[string]bool
 	for _, rk := range sprawlCIKinds {
 		if !rk.gcCompleted {
@@ -388,13 +388,18 @@ func (p *apiObjectSprawlReportGCCheck) run(ctx context.Context, sc *probefw.Swee
 			if !argoCompletedPhases[phase] {
 				continue
 			}
+			if argoRolloutsForbidden {
+				continue
+			}
 			if !argoRolloutsLoaded {
 				var roErr error
 				referencedARs, referencedExps, roErr = p.argoRolloutReferencedChildren(ctx)
 				if roErr != nil {
 					if apierrors.IsForbidden(roErr) {
 						// Fail closed: without Rollout list RBAC we cannot verify
-						// referenced AnalysisRuns/Experiments, so skip GC cleanly.
+						// referenced AnalysisRuns/Experiments, so skip GC cleanly
+						// for the remaining items in this sweep.
+						argoRolloutsForbidden = true
 						log.V(1).Info("skip: argo rollout reference check forbidden (403)", "error", roErr)
 						continue
 					}

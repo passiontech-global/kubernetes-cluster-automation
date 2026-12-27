@@ -330,9 +330,9 @@ func (p *apiserverWriteStormCheck) suspendStormFlux(ctx context.Context,
 		})
 		if err != nil {
 			if apierrors.IsForbidden(err) {
-				log.V(1).Info("write storm flux suspend skipped (403) — stopping suspend loop",
+				log.V(1).Info("write storm flux suspend skipped (403)",
 					"kind", t.gvr.Resource, "object", t.ns+"/"+t.name, "error", err)
-				break
+				continue
 			}
 			p.IncError(ctx)
 			log.Error(err, "write storm flux suspend failed",
@@ -408,9 +408,10 @@ func (p *apiserverWriteStormCheck) restoreSuspendedFlux(ctx context.Context,
 		})
 		if err != nil {
 			if apierrors.IsForbidden(err) {
-				log.V(1).Info("write storm flux restore skipped (403) — stopping restore loop",
+				log.V(1).Info("write storm flux restore skipped (403)",
 					"kind", t.gvr.Resource, "object", t.ns+"/"+t.name, "error", err)
-				break
+				ok = false
+				continue
 			}
 			p.IncError(ctx)
 			log.Error(err, "write storm flux restore failed",

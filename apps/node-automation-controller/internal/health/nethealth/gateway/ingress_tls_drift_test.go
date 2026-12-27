@@ -1054,3 +1054,99 @@ func TestIngressTLSDriftHealGuardsH9(t *testing.T) {
 		}
 	})
 }
+
+func TestGatewayTLSDriftEnforcesReferenceGrant(t *testing.T) {
+	t.Cleanup(ingressTLSServingDriftGauge.Reset)
+	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	_, newCrt, newKey := makeTestCertWithSerial(t, 200, "gw.example.com", []string{"gw.example.com"}, base.Add(-time.Hour), base.Add(90*24*time.Hour))
+	fakeCert, _, _ := makeTestCertWithSerial(t, 1, "Kubernetes Ingress Controller Fake Certificate", []string{"ingress.local"}, base.Add(-time.Hour), base.Add(365*24*time.Hour))
+
+	gw := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1",
+		"kind":       "Gateway",
+		"metadata":   map[string]any{"namespace": "tenant-a", "name": "edge-gw", "uid": "gw-uid-rg"},
+		"spec": map[string]any{
+			"gatewayClassName": "cilium",
+			"listeners": []any{map[string]any{
+				"name":     "https",
+				"protocol": "HTTPS",
+				"port":     int64(443),
+				"hostname": "gw.example.com",
+				"tls": map[string]any{
+					"certificateRefs": []any{map[string]any{
+						"kind":      "Secret",
+						"namespace": "secret-ns",
+						"name":      "cross-ns-tls",
+					}},
+				},
+			}},
+		},
+	}}
+	gwSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "tenant-a",
+			Name:      "cilium-gateway-edge-gw",
+			Labels:    map[string]string{"gateway.networking.k8s.io/gateway-name": "edge-gw"},
+		},
+		Spec: corev1.ServiceSpec{
+			ClusterIP: "10.96.55.10",
+			Ports:     []corev1.ServicePort{{Name: "https", Port: 443, Protocol: corev1.ProtocolTCP}},
+		},
+	}
+	crossSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "secret-ns", Name: "cross-ns-tls", UID: "sec-xns", ResourceVersion: "1"},
+		Data:       map[string][]byte{"tls.crt": newCrt, "tls.key": newKey},
+	}
+
+	// Case 1: No ReferenceGrant -> cross-namespace Secret must NOT be read or dialed!
+	cs1 := fake.NewSimpleClientset(gwSvc, crossSec)
+	var secGets1 atomic.Int32
+	cs1.PrependReactor("get", "secrets", func(a ktesting.Action) (bool, runtime.Object, error) {
+		if a.GetNamespace() == "secret-ns" {
+			secGets1.Add(1)
+		}
+		return false, nil, nil
+	})
+	p1 := probetest.NewDeps(cs1, gwOpDyn(t, gw))
+	probetest.FreezeNow(p1, base)
+	var dials1 atomic.Int32
+	chk1 := newIngressTLSDriftTestCheck(p1, func(context.Context, string, string) (*x509.Certificate, error) {
+		dials1.Add(1)
+		return fakeCert, nil
+	})
+	_ = probetest.Drive(t, t.Context(), p1, chk1)
+	if secGets1.Load() != 0 || dials1.Load() != 0 {
+		t.Fatalf("without ReferenceGrant expected 0 cross-ns secret gets and 0 dials, got gets=%d dials=%d", secGets1.Load(), dials1.Load())
+	}
+
+	// Case 2: Matching ReferenceGrant -> cross-namespace Secret IS read and probed!
+	rg := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1beta1",
+		"kind":       "ReferenceGrant",
+		"metadata":   map[string]any{"namespace": "secret-ns", "name": "allow-gw"},
+		"spec": map[string]any{
+			"from": []any{map[string]any{
+				"group":     "gateway.networking.k8s.io",
+				"kind":      "Gateway",
+				"namespace": "tenant-a",
+			}},
+			"to": []any{map[string]any{
+				"group": "",
+				"kind":  "Secret",
+				"name":  "cross-ns-tls",
+			}},
+		},
+	}}
+	cs2 := fake.NewSimpleClientset(gwSvc, crossSec)
+	p2 := probetest.NewDeps(cs2, gwOpDyn(t, gw, rg))
+	probetest.FreezeNow(p2, base)
+	var dials2 atomic.Int32
+	chk2 := newIngressTLSDriftTestCheck(p2, func(context.Context, string, string) (*x509.Certificate, error) {
+		dials2.Add(1)
+		return fakeCert, nil
+	})
+	res2 := probetest.Drive(t, t.Context(), p2, chk2)
+	if dials2.Load() != 1 || res2.Pass {
+		t.Fatalf("with matching ReferenceGrant expected 1 dial and FAIL on fake cert, got dials=%d res=%+v", dials2.Load(), res2)
+	}
+}

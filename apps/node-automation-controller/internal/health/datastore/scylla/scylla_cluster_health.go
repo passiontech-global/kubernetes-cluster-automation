@@ -282,6 +282,9 @@ func (p *scyllaHealthCheck) run(ctx context.Context, sc *probefw.SweepContext) p
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("scylla pod list skipped (403) — carrying member gauges", "error", err)
+			for k := range p.lastPending {
+				sc.TrackFirstSeen(k)
+			}
 			for k, f := range emitted {
 				sc.Emit(k, []string{f.ns, f.cluster, f.reason}, k)
 			}
@@ -325,10 +328,20 @@ func (p *scyllaHealthCheck) run(ctx context.Context, sc *probefw.SweepContext) p
 	// (b) member_service_desync + (c) gossip/raft + tombstone stall
 	// — the member-level signature phases (scylla_member_signals.go).
 	inconclusive := map[string]bool{} // "ns/pod/uid" — log scan failed
+	var carriedDesync map[string]scyllaFinding
 	if desyncForbidden {
 		sc.CarryLedgerWhere("service/endpointslice list forbidden (403)", func(_ string, lv []string) bool {
 			return len(lv) >= 3 && lv[2] == scyllaReasonMemberDesync
 		})
+		for k, f := range p.lastPending {
+			if f.reason == scyllaReasonMemberDesync {
+				sc.TrackFirstSeen(k)
+				if carriedDesync == nil {
+					carriedDesync = map[string]scyllaFinding{}
+				}
+				carriedDesync[k] = f
+			}
+		}
 	} else {
 		memberDesyncFindings(svcs, podsByKey, esAddrs, pending)
 	}
@@ -345,7 +358,6 @@ func (p *scyllaHealthCheck) run(ctx context.Context, sc *probefw.SweepContext) p
 			}
 		}
 	}
-	p.lastPending = pending
 
 	// Persistence window + gauge emission — same first-seen /
 	// DeleteLabelValues hygiene as the OLM and masterless checks.
@@ -354,6 +366,10 @@ func (p *scyllaHealthCheck) run(ctx context.Context, sc *probefw.SweepContext) p
 			emitted[f.ns+"/"+f.cluster+"/"+f.reason] = f
 		}
 	}
+	for k, f := range carriedDesync {
+		pending[k] = f
+	}
+	p.lastPending = pending
 	for k, f := range emitted {
 		sc.Emit(k, []string{f.ns, f.cluster, f.reason}, k)
 	}

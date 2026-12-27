@@ -85,7 +85,7 @@ func reconcileStragglerTaints(
 			continue
 		}
 		healKey := CheckNameGPUFleetStragglerGuard + "/taint/" + nodeName
-		proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Heals: &d.Heals, Key: healKey, Cooldown: gpuStragglerTaintCooldown, Now: now})
+		proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Action: "taint-gpu-straggler", Heals: &d.Heals, Key: healKey, Cooldown: gpuStragglerTaintCooldown, Now: now})
 		if unverifiable {
 			d.IncError(ctx)
 			continue

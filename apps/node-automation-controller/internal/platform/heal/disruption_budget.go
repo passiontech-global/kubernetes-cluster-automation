@@ -320,9 +320,9 @@ func (g *globalDisruptionBudget) checkAndRecord(
 	return true, false, ""
 }
 
-func (g *globalDisruptionBudget) refund(kind DisruptionKind, now time.Time) {
+func (g *globalDisruptionBudget) refund(kind DisruptionKind, now time.Time) bool {
 	if g == nil || !g.cfg.Enabled {
-		return
+		return false
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -330,9 +330,11 @@ func (g *globalDisruptionBudget) refund(kind DisruptionKind, now time.Time) {
 	if kind == DisruptionKindNodeCordon {
 		hits = g.cordonHits
 	}
+	removed := false
 	for i := len(hits) - 1; i >= 0; i-- {
 		if hits[i].Equal(now) {
 			hits = append(hits[:i], hits[i+1:]...)
+			removed = true
 			break
 		}
 	}
@@ -341,6 +343,7 @@ func (g *globalDisruptionBudget) refund(kind DisruptionKind, now time.Time) {
 	} else {
 		g.workloadHits = hits
 	}
+	return removed
 }
 
 func (g *globalDisruptionBudget) refundAny(now time.Time) {
@@ -624,14 +627,16 @@ func (p *Policy) CheckGlobalDisruptionBudget(
 	return allow
 }
 
-// RefundGlobalDisruptionBudget refunds a previously recorded disruption hit on p.
-func (p *Policy) RefundGlobalDisruptionBudget(kind DisruptionKind, now time.Time) {
+// RefundGlobalDisruptionBudget refunds a previously recorded disruption hit on p
+// and reports whether a matching hit was removed from kind's bucket.
+func (p *Policy) RefundGlobalDisruptionBudget(kind DisruptionKind, now time.Time) bool {
 	if p == nil {
 		p = &defaultPolicy
 	}
 	if g := p.disruption.Load(); g != nil {
-		g.refund(kind, now)
+		return g.refund(kind, now)
 	}
+	return false
 }
 
 func (p *Policy) refundGlobalDisruptionAny(now time.Time) {

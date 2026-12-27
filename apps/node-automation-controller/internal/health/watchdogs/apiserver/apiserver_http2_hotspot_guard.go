@@ -213,6 +213,7 @@ func readyAPIServerBackends(ctx context.Context, d *probefw.Deps) []readyAPIServ
 			}
 		}
 	}
+	fromEndpointSlices := len(byCanonical) > 0
 	if pods, err := d.PodsIn(ctx, "kube-system"); err == nil {
 		for _, p := range pods {
 			if p.DeletionTimestamp != nil || !kube.PodReadyCond(p) {
@@ -231,7 +232,7 @@ func readyAPIServerBackends(ctx context.Context, d *probefw.Deps) []readyAPIServ
 				if p.Spec.NodeName != "" {
 					b.aliases[p.Spec.NodeName] = true
 				}
-			} else if len(byCanonical) == 0 {
+			} else if !fromEndpointSlices {
 				addBackend(canonical, p.Status.PodIP, p.Name, p.Spec.NodeName)
 			}
 		}

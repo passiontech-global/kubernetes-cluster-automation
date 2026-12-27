@@ -626,7 +626,7 @@ func (c *cloudCNINATGuardCheck) reconcileSubnetTaints(
 				continue
 			}
 			healKey := probefw.SelfHealKey(CheckNameCloudCNINATGuard, "taint/"+n.Name)
-			proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeNode, NodeName: n.Name, Heals: &c.Heals, Key: healKey, Cooldown: cloudCNITaintCooldown, Now: now})
+			proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeNode, NodeName: n.Name, Action: "taint-aws-cni-ipam-exhausted", Heals: &c.Heals, Key: healKey, Cooldown: cloudCNITaintCooldown, Now: now})
 			if unverifiable {
 				c.IncError(ctx)
 				continue

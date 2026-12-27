@@ -2,6 +2,7 @@ package security
 
 import (
 	json "encoding/json/v2"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -729,4 +730,48 @@ func TestRuntimeSecurityDriftGuardVibaseBuildkitdAndAllowPodsEnv(t *testing.T) {
 			t.Fatalf("image digest drift audit must still run on ALLOW_PODS pods, got %v (why=%q)", got, resEnv.Why)
 		}
 	})
+}
+
+func TestRuntimeSecurityDriftGuardCRB403CarriesFindingAndCachesDetail(t *testing.T) {
+	rbacAdminDriftGauge.Reset()
+	t.Cleanup(rbacAdminDriftGauge.Reset)
+
+	base := time.Date(2026, 12, 18, 8, 0, 0, 0, time.UTC)
+	crb := &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "rogue-admin-binding"},
+		RoleRef:    rbacv1.RoleRef{Kind: "ClusterRole", Name: "cluster-admin"},
+		Subjects:   []rbacv1.Subject{{Kind: "User", Name: "rogue-user"}},
+	}
+	forbidCRB := false
+	cs := fake.NewSimpleClientset(crb)
+	cs.PrependReactor("list", "clusterrolebindings", func(ktesting.Action) (bool, runtime.Object, error) {
+		if forbidCRB {
+			return true, nil, apierrors.NewForbidden(rbacv1.Resource("clusterrolebindings"), "", errors.New("rbac"))
+		}
+		return false, nil, nil
+	})
+	p := probetest.NewDeps(cs, secTestDyn())
+	chk := NewRuntimeSecurityDriftGuard(p)
+
+	// Sweep 1 (due): detects rogue-admin-binding -> FAIL and gauge=1.
+	probetest.FreezeNow(p, base)
+	res1 := probetest.Drive(t, t.Context(), p, chk)
+	if res1.Pass {
+		t.Fatalf("sweep 1 expected FAIL on rogue cluster-admin CRB, got %+v", res1)
+	}
+
+	// Sweep 2 (+31m, due again): CRB list 403 -> must FAIL with carried finding (not PASS while gauge=1).
+	forbidCRB = true
+	probetest.FreezeNow(p, base.Add(31*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
+	if res2.Pass {
+		t.Fatalf("sweep 2 on CRB 403 must FAIL with carried finding, got %+v", res2)
+	}
+
+	// Sweep 3 (+35m, inside 30m heavy cadence): cachedHeavyDetail must still FAIL.
+	probetest.FreezeNow(p, base.Add(35*time.Minute))
+	res3 := probetest.Drive(t, t.Context(), p, chk)
+	if res3.Pass {
+		t.Fatalf("sweep 3 inside heavy cadence must retain carried CRB finding, got %+v", res3)
+	}
 }

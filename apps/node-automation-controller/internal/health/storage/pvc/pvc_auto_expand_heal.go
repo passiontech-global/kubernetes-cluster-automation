@@ -206,7 +206,7 @@ func (c *pvcAutoExpandCheck) expandCandidates(
 		expandedCount++
 		c.Heals.Stamp(healKey, now)
 		c.recordExpansion(key, now)
-		if inodeTriggered[key] {
+		if inodeTriggered[key] && (c.inodeExpandBaseline[key] == nil || !c.inodeExpandBaseline[key].stagnated) {
 			preCap := curCap.Value()
 			if preCap <= 0 {
 				preCap = curReq.Value()

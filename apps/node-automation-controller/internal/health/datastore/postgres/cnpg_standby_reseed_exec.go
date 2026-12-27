@@ -124,6 +124,7 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 	p.Census.MarkPodDeleted(livePod.UID)
 
 	mutated := false
+	deletedPVCs := 0
 	pvcLoopDone := false
 	for _, pvc := range cand.pvcs {
 		if pvcLoopDone {
@@ -147,6 +148,7 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 				p.Heals.Stamp(key, now)
 			}
 			mutated = true
+			deletedPVCs++
 			kube.MarkPVCDeleted(ctx, pvc.UID)
 		case apierrors.IsNotFound(rawErr):
 			kube.MarkPVCDeleted(ctx, pvc.UID)
@@ -171,9 +173,15 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 		return
 	}
 	// Stamp the in-RAM cooldown immediately once pod/PVC deletion succeeded so
-	// a subsequent Cluster annotation patch failure (403/409/500) cannot cause
-	// rapid re-deletion on the next sweep.
+	// a subsequent failure cannot cause rapid re-deletion on the next sweep.
 	p.Heals.Stamp(key, now)
+	if pvcLoopDone {
+		log.Info("WARN: cnpg standby LocalPV reseed incomplete — PVC delete failed or aborted; skipping persisted cooldown stamp, metric, and success event",
+			"cluster", ns+"/"+clusterName, "pod", livePod.Name,
+			"deadNode", cand.deadNode, "reason", cand.reason,
+			"deletedPVCs", deletedPVCs, "totalPVCs", len(cand.pvcs))
+		return
+	}
 
 	if err := heal.StampPersisted(ctx, liveCR,
 		func(sctx context.Context, data []byte) error {
@@ -214,7 +222,7 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 		},
 		Reason: "CNPGStandbyReseed",
 		Note: fmt.Sprintf("Deleted stranded CNPG standby pod %s and %d bound LocalPV PVC(s) pinned to dead node %s (%s) so CNPG can reseed standby",
-			livePod.Name, len(cand.pvcs), cand.deadNode, cand.reason),
+			livePod.Name, deletedPVCs, cand.deadNode, cand.reason),
 		ReportingInstance: p.Name,
 		Now:               now,
 	}); err != nil {
@@ -223,5 +231,6 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 	}
 	log.Info("ACTION: cnpg standby LocalPV reseed — deleted stranded standby PVC+Pod",
 		"cluster", ns+"/"+clusterName, "pod", livePod.Name,
-		"deadNode", cand.deadNode, "reason", cand.reason, "pvcs", len(cand.pvcs))
+		"deadNode", cand.deadNode, "reason", cand.reason,
+		"deletedPVCs", deletedPVCs, "pvcs", len(cand.pvcs))
 }

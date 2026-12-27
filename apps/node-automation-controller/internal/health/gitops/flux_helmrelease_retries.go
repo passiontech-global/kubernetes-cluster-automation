@@ -124,7 +124,9 @@ func (p *fluxHRRetriesCheck) run(ctx context.Context, sc *probefw.SweepContext) 
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("helmrelease list skipped (403)", "error", err)
 			rbacRep.CarryLedger(&p.hrRBACEmitted, "helmrelease list forbidden (403)")
-			return probefw.Result{Pass: true}
+			return probefw.WhyFold(
+				probefw.Section("helmreleases impersonation rbac-403: %s", rbacRep.Sorted()),
+			)
 		}
 		rbacRep.CarryLedger(&p.hrRBACEmitted, "helmrelease list error")
 		return probefw.Result{Infra: fmt.Errorf("list helmreleases: %w", err)}

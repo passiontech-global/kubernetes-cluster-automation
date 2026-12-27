@@ -435,10 +435,14 @@ func (g *runtimeSecurityDriftGuard) auditClusterAdminRBAC(
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			sc.Log.V(1).Info("ClusterRoleBinding list skipped (403) in runtime-security-drift-guard", "error", err)
-			// Preserve previously emitted RBAC drift gauges on 403 so a transient
-			// RBAC denial never wipes live cluster-admin drift series.
-			for k, lv := range g.rbacEmitted.Last() {
-				rbacRep.Carry(k, lv)
+			// Preserve previously emitted RBAC drift gauges and findings across
+			// both this sweep and the 30m heavy-cadence cache so a 403 never
+			// leaves gauge=1 while reporting PASS.
+			var carried probefw.SweepReport
+			rbacRep.CarryLedgerTo(&g.rbacEmitted, "clusterrolebinding list forbidden (403)", &carried, nil)
+			for _, d := range carried.Sorted() {
+				sc.Report.Find(d)
+				g.cachedHeavyDetail = append(g.cachedHeavyDetail, d)
 			}
 			return false
 		}

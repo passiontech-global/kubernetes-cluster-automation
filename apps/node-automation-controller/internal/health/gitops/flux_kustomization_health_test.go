@@ -4,13 +4,17 @@
 package gitops
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/flux"
@@ -484,3 +488,36 @@ func TestFluxKustHealthNonArtifactReasonIgnoresSourceNudge(t *testing.T) {
 }
 
 func ptrTime(t time.Time) *time.Time { return &t }
+
+func TestFluxKustHealth403FoldsCarriedRBACFindings(t *testing.T) {
+	base := time.Now()
+	k := shKust("flux-system", "apps-rbac", "False", "ReconciliationFailed", base.Add(-20*time.Minute))
+	_ = unstructured.SetNestedSlice(k.Object, []any{map[string]any{
+		"type":               "Ready",
+		"status":             "False",
+		"reason":             "ReconciliationFailed",
+		"message":            `deployments.apps is forbidden: User "system:serviceaccount:apps:deployer" cannot patch`,
+		"lastTransitionTime": base.Add(-20 * time.Minute).UTC().Format(time.RFC3339),
+	}}, "status", "conditions")
+	forbidKust := false
+	dyn := probetest.OpDyn(k)
+	dyn.PrependReactor("list", "kustomizations", func(ktesting.Action) (bool, runtime.Object, error) {
+		if forbidKust {
+			return true, nil, apierrors.NewForbidden(fluxKustGVR.GroupResource(), "", nil)
+		}
+		return false, nil, nil
+	})
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	p.Now = func() time.Time { return base }
+	chk := NewFluxKustomizationHealthCheck(p)
+
+	res1 := probetest.Drive(t, t.Context(), p, chk)
+	if res1.Pass || !strings.Contains(res1.Why, "impersonation rbac-403") {
+		t.Fatalf("sweep 1 expected FAIL with impersonation rbac-403, got %+v", res1)
+	}
+	forbidKust = true
+	res2 := probetest.Drive(t, t.Context(), p, chk)
+	if res2.Pass || !strings.Contains(res2.Why, "impersonation rbac-403") {
+		t.Fatalf("sweep 2 on 403 expected carried FAIL folding rbacRep into Why, got %+v", res2)
+	}
+}

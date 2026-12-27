@@ -19,6 +19,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -81,14 +82,17 @@ func TestCNPGStandbyReseedStampsCooldownWhenSubsequentPVCDeleteFails(t *testing.
 		reason:   "missing_node",
 	}, now)
 
-	if !stamped.Load() {
-		t.Fatal("expected AnnoLastCNPGReseed to be stamped on Cluster CR even when 2nd PVC delete failed")
+	if stamped.Load() {
+		t.Fatal("must NOT stamp AnnoLastCNPGReseed on Cluster CR when 2nd PVC delete failed")
+	}
+	if !d.Heals.CooledDown(probefw.SelfHealKey(CheckNamePostgresWALArchiveGuard, "cnpg-reseed/db/pg-main"), cnpgStandbyReseedCooldown, now) {
+		t.Fatal("expected in-RAM cooldown stamped after partial pod/PVC deletion")
 	}
 	gotCR, err := dyn.Resource(k8smeta.GVRCNPGCluster).Namespace("db").Get(t.Context(), "pg-main", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotCR.GetAnnotations()[kube.AnnoLastCNPGReseed] == "" {
-		t.Fatalf("expected %s annotation on Cluster CR, got %v", kube.AnnoLastCNPGReseed, gotCR.GetAnnotations())
+	if gotCR.GetAnnotations()[kube.AnnoLastCNPGReseed] != "" {
+		t.Fatalf("expected %s annotation absent on partial PVC failure, got %v", kube.AnnoLastCNPGReseed, gotCR.GetAnnotations())
 	}
 }

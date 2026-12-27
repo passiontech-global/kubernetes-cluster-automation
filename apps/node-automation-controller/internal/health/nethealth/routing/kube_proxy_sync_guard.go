@@ -258,6 +258,13 @@ func (c *kubeProxySyncGuardCheck) run(ctx context.Context, sc *probefw.SweepCont
 		log.V(1).Info("kube-proxy-sync-guard promql unconfigured, skipping sync queries")
 		syncRep.CarryLedgerTo(&c.syncEmitted, "prometheus unconfigured", &sc.Report, nil)
 		syncWarnRep.CarryLedgerTo(&c.syncWarnEmitted, "prometheus unconfigured", &sc.Report, nil)
+	case sw.Err != nil:
+		anyBounceQueryFailed = true
+		anyNFTQueryFailed = true
+		sc.Report.InfraErr(sw.Err)
+		log.V(1).Info("kube-proxy-sync-guard promql sweep failed, skipping sync queries", "error", sw.Err)
+		syncRep.CarryLedgerTo(&c.syncEmitted, "prometheus error", &sc.Report, nil)
+		syncWarnRep.CarryLedgerTo(&c.syncWarnEmitted, "prometheus error", &sc.Report, nil)
 	default:
 		for i, q := range kubeProxyQueries {
 			qres := sw.At(i)

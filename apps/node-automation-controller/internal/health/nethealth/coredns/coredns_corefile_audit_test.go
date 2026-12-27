@@ -479,3 +479,82 @@ func TestCoreDNSPodMemoryHighOOMKilledAndCiliumDropCorrelation(t *testing.T) {
 	}
 	_ = probefw.Result{}
 }
+
+func TestCoreDNSMemoryHighCarriedWhenPodListFails(t *testing.T) {
+	t.Cleanup(coreDNSConfigRiskGauge.Reset)
+	base := time.Date(2026, 12, 5, 14, 0, 0, 0, time.UTC)
+
+	safeCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "coredns", UID: "cm-carry"},
+		Data: map[string]string{
+			"Corefile": `.:53 {
+    errors
+    loop
+    cache 30 {
+        denial 9984 30
+        serve_stale 60s immediate
+    }
+    forward . /etc/resolv.conf
+}`,
+		},
+	}
+	podMemHigh := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "kube-system",
+			Name:      "coredns-mem-carry",
+			UID:       "pod-mem-carry",
+			Labels:    map[string]string{"k8s-app": "kube-dns"},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name: "coredns",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("100Mi")},
+				},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if strings.Contains(query, "container_memory_working_set_bytes") {
+			return []probetest.PromTestSample{{
+				Labels: map[string]string{"namespace": "kube-system", "pod": "coredns-mem-carry"},
+				Value:  float64(90 * 1024 * 1024),
+			}}
+		}
+		return nil
+	})
+
+	forbidPods := false
+	cs := fake.NewSimpleClientset(safeCM, podMemHigh)
+	cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		if forbidPods {
+			return true, nil, apierrors.NewForbidden(corev1.Resource("pods"), "", errors.New("rbac"))
+		}
+		return false, nil, nil
+	})
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	d.Cfg.HTTPContent.URL = srv.URL
+	d.HTTPClient = srv.Client()
+	probetest.FreezeNow(d, base)
+
+	chk := NewCoreDNSForwardSaturationCheck(d)
+	res1 := probetest.Drive(t, t.Context(), d, chk)
+	if res1.Pass {
+		t.Fatalf("sweep 1 expected FAIL on memory_high, got %+v", res1)
+	}
+
+	// Sweep 2: pod list returns 403 while PromQL succeeds -> memory_high must be carried!
+	forbidPods = true
+	probetest.FreezeNow(d, base.Add(2*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), d, chk)
+	if res2.Pass {
+		t.Fatalf("sweep 2 expected FAIL with carried memory_high on pod list 403, got %+v", res2)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_coredns_config_risk", map[string]string{
+		"namespace": "kube-system", "name": "coredns-mem-carry", "reason": corefileReasonMemoryHigh,
+	}); !ok || v != 1 {
+		t.Fatalf("expected carried memory_high gauge=1 on pod list 403, got (%v, %v)", v, ok)
+	}
+}

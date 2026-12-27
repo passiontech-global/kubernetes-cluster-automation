@@ -223,7 +223,7 @@ func (p *apiserverRelistStormCheck) suspendOptedInCronJobs(ctx context.Context,
 			if apierrors.IsForbidden(err) {
 				log.V(1).Info("relist storm cronjob suspend skipped (403)",
 					"cronjob", cj.Namespace+"/"+cj.Name, "error", err)
-				break
+				continue
 			}
 			p.IncError(ctx)
 			log.Error(err, "relist storm cronjob suspend failed",
@@ -318,7 +318,8 @@ func (p *apiserverRelistStormCheck) restoreSuspendedCronJobs(ctx context.Context
 			if apierrors.IsForbidden(err) {
 				log.V(1).Info("relist storm cronjob restore skipped (403)",
 					"cronjob", cj.Namespace+"/"+cj.Name, "error", err)
-				break
+				ok = false
+				continue
 			}
 			p.IncError(ctx)
 			log.Error(err, "relist storm cronjob restore failed",

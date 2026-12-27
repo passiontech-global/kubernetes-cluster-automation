@@ -282,7 +282,7 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, sc *probefw.
 					// maintenance mutex → fleet budget) runs BEFORE
 					// the per-target circuit so a maintenance hold
 					// defers without burning breaker credit.
-					proceed, unverifiable := sc.Deps.HealAllowed(ctx, log, heal.GateOpts{Heals: &sc.Deps.Heals, Key: axis.healKeyPrefix + n.Name, Cooldown: axis.cooldown, Now: now})
+					proceed, unverifiable := sc.Deps.HealAllowed(ctx, log, heal.GateOpts{Action: axis.taintAction, Heals: &sc.Deps.Heals, Key: axis.healKeyPrefix + n.Name, Cooldown: axis.cooldown, Now: now})
 					switch {
 					case unverifiable:
 						rep.InfraErr(fmt.Errorf(

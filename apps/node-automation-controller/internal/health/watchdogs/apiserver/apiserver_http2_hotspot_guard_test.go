@@ -317,3 +317,29 @@ func TestOperatorWorkqueueObserveOnlyKRONDoesNotPatchCR(t *testing.T) {
 	}
 	_ = k8smeta.GVRKRORGD
 }
+
+func TestAPIServerHTTP2HotspotPodFallbackIncludesAllReadyPods(t *testing.T) {
+	pod1 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "kube-apiserver-cp1", Labels: map[string]string{"component": "kube-apiserver"}},
+		Spec:       corev1.PodSpec{NodeName: "cp1"},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			PodIP:      "10.0.0.1",
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	pod2 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "kube-apiserver-cp2", Labels: map[string]string{"component": "kube-apiserver"}},
+		Spec:       corev1.PodSpec{NodeName: "cp2"},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			PodIP:      "10.0.0.2",
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	d := probetest.NewDeps(fake.NewSimpleClientset(pod1, pod2), probetest.OpDyn())
+	backends := readyAPIServerBackends(t.Context(), d)
+	if len(backends) != 2 {
+		t.Fatalf("readyAPIServerBackends without EndpointSlices = %d backends (%+v), want 2", len(backends), backends)
+	}
+}

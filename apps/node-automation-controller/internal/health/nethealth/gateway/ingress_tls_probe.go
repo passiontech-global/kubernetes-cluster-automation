@@ -184,6 +184,56 @@ func (p *ingressHealthGuardCheck) buildGatewayTLSProbeTargets(
 		}
 	}
 
+	var (
+		grantsLoaded bool
+		grantsErr    bool
+		grants       []routeGrant
+	)
+	crossNSGranted := func(fromNS, toNS, secName string) bool {
+		if !grantsLoaded {
+			grantsLoaded = true
+			if p.Dyn == nil {
+				grantsErr = true
+			} else {
+				loadedAny := false
+				forbiddenAny := false
+				for _, gvr := range k8smeta.ReferenceGrantGVRs {
+					l, err := p.AllUnstructured(ctx, gvr)
+					switch {
+					case kube.IsCRDAbsent(err):
+						continue
+					case apierrors.IsForbidden(err):
+						forbiddenAny = true
+						continue
+					case err != nil:
+						grantsErr = true
+						log.V(1).Info("gateway TLS drift referencegrant list failed (fail closed)",
+							"resource", gvr.Resource, "error", err)
+					}
+					if grantsErr {
+						break
+					}
+					loadedAny = true
+					for j := range l {
+						grants = append(grants, decodeRouteGrant(&l[j]))
+					}
+				}
+				if forbiddenAny && !loadedAny {
+					grantsErr = true
+				}
+			}
+		}
+		if grantsErr {
+			return false
+		}
+		for _, g := range grants {
+			if g.ns == toNS && g.permitsRef("gateway.networking.k8s.io", "Gateway", fromNS, "", "Secret", secName) {
+				return true
+			}
+		}
+		return false
+	}
+
 	var targets []ingressTLSProbeTarget
 	for i := range gws {
 		gw := &gws[i]
@@ -237,6 +287,9 @@ func (p *ingressHealthGuardCheck) buildGatewayTLSProbeTargets(
 				secNS = strings.TrimSpace(secNS)
 				if secNS == "" {
 					secNS = ns
+				}
+				if secNS != ns && !crossNSGranted(ns, secNS, secName) {
+					continue
 				}
 				dialAddr := resolveGatewayDialAddr(svcs, ns, name, ctrlPods, preferredPort)
 				if dialAddr == "" {

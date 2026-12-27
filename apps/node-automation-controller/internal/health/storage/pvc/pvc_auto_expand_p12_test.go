@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -176,6 +179,37 @@ func TestPVCAutoExpandInodesUsedBurnRateMaxSizeAndPoolHeadroomVeto(t *testing.T)
 		got, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "degraded-pvc", metav1.GetOptions{})
 		if q := pvcReqStorage(got); q.Value() != 4*pvcAutoExpandOneGiB {
 			t.Fatalf("degraded pool headroom PromQL must veto expansion fail-closed, got %s", q.String())
+		}
+	})
+
+	t.Run("bytes-triggered expansion preserves stagnated inodeExpandBaseline flag", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_PVC_AUTO_EXPAND_HEAL_ENABLED", "true")
+		sc := makeExpandableSC("ceph-csi", true)
+		pvc := makeBoundPVC("apps", "stag-pvc", "ceph-csi", "4Gi", "4Gi", nil)
+		cs := fake.NewSimpleClientset(sc, pvc)
+		p := pvcAutoExpandProber(cs)
+		c := &pvcAutoExpandCheck{
+			Deps:        p,
+			healEnabled: true,
+			inodeExpandBaseline: map[string]*pvcInodeExpandBaseline{
+				"apps/stag-pvc": {
+					uid:              pvc.UID,
+					preCapacityBytes: 3 * pvcAutoExpandOneGiB,
+					preInodesTotal:   1000,
+					expandedAt:       base.Add(-30 * time.Minute),
+					stagnated:        true,
+				},
+			},
+		}
+		scCtx := &probefw.SweepContext{Deps: p, Log: logr.Discard(), Now: base}
+		c.expandCandidates(probetest.SweepCtx(t.Context(), p), scCtx, []*corev1.PersistentVolumeClaim{pvc},
+			map[string]bool{"apps/stag-pvc": true},
+			map[string]bool{"apps/stag-pvc": true},
+			map[string]float64{"apps/stag-pvc": 1000},
+			base,
+		)
+		if c.inodeExpandBaseline["apps/stag-pvc"] == nil || !c.inodeExpandBaseline["apps/stag-pvc"].stagnated {
+			t.Fatalf("expected stagnated=true preserved after mixed bytes+inode expansion, got %+v", c.inodeExpandBaseline["apps/stag-pvc"])
 		}
 	})
 }

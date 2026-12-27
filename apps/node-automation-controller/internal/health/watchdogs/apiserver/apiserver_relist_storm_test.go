@@ -22,8 +22,11 @@ import (
 	"github.com/go-logr/logr"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
@@ -651,5 +654,63 @@ func TestRelistStormRestoreBypassesPartitionGuard(t *testing.T) {
 	}
 	if ch.restoreDue || ch.suspended {
 		t.Fatalf("expected restoreDue/suspended cleared after restore, got restoreDue=%v suspended=%v", ch.restoreDue, ch.suspended)
+	}
+}
+
+func TestRelistStormPerObject403ContinuesAndKeepsRestoreArmed(t *testing.T) {
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	// Suspend loop: 403 on first CronJob must continue and suspend the second.
+	csSusp := fake.NewSimpleClientset(
+		stormCronJob("alpha", "cj-deny", true, ptr.To(false), ""),
+		stormCronJob("beta", "cj-allow", true, ptr.To(false), ""),
+	)
+	csSusp.PrependReactor("patch", "cronjobs", func(a ktesting.Action) (bool, runtime.Object, error) {
+		pa := a.(ktesting.PatchAction)
+		if pa.GetName() == "cj-deny" {
+			return true, nil, apierrors.NewForbidden(batchv1.Resource("cronjobs"), "cj-deny", errors.New("rbac"))
+		}
+		return false, nil, nil
+	})
+	pSusp := relistStormProber(t, csSusp, 20, 9, []probetest.PromTestSample{{
+		Labels: map[string]string{"client": "c1", "resource": "pods"},
+		Value:  10,
+	}})
+	chSusp := relistStormCheck(t, pSusp)
+	chSusp.FirstSeen().Seed("storm", base.Add(-relistStormMinAge-time.Minute))
+	probetest.FreezeNow(pSusp, base)
+	_ = probetest.Drive(t, t.Context(), chSusp.Deps, chSusp)
+	gotAllow, err := csSusp.BatchV1().CronJobs("beta").Get(t.Context(), "cj-allow", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotAllow.Spec.Suspend == nil || !*gotAllow.Spec.Suspend {
+		t.Fatal("expected cj-allow suspended despite 403 on cj-deny")
+	}
+
+	// Restore loop: 403 on first CronJob must continue to restore second AND keep restoreDue armed.
+	csRest := fake.NewSimpleClientset(
+		stormCronJob("alpha", "cj-deny", false, ptr.To(true), "2026-11-09T00:00:00Z"),
+		stormCronJob("beta", "cj-allow", false, ptr.To(true), "2026-11-09T00:00:00Z"),
+	)
+	csRest.PrependReactor("patch", "cronjobs", func(a ktesting.Action) (bool, runtime.Object, error) {
+		pa := a.(ktesting.PatchAction)
+		if pa.GetName() == "cj-deny" {
+			return true, nil, apierrors.NewForbidden(batchv1.Resource("cronjobs"), "cj-deny", errors.New("rbac"))
+		}
+		return false, nil, nil
+	})
+	pRest := relistStormProber(t, csRest, 0.1, 0.2, nil)
+	probetest.FreezeNow(pRest, base)
+	chRest := relistStormCheck(t, pRest)
+	chRest.suspended = true
+	chRest.restoreDue = true
+	_ = probetest.Drive(t, t.Context(), chRest.Deps, chRest)
+	gotRest, _ := csRest.BatchV1().CronJobs("beta").Get(t.Context(), "cj-allow", metav1.GetOptions{})
+	if gotRest.Spec.Suspend == nil || *gotRest.Spec.Suspend {
+		t.Fatal("expected cj-allow restored despite 403 on cj-deny")
+	}
+	if !chRest.restoreDue {
+		t.Fatal("expected restoreDue to remain armed when cj-deny returned 403")
 	}
 }

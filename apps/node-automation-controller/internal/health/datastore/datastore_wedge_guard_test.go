@@ -590,3 +590,30 @@ func TestDatastoreWedgeGuardESCarryAndPresenceErrors(t *testing.T) {
 		t.Fatalf("expected Infra error when AllPods fails, got %+v", resErr)
 	}
 }
+
+func TestDSWedgeESPortAndSchemeIgnoresTransportPort(t *testing.T) {
+	svc := &corev1.Service{
+		Spec: corev1.ServiceSpec{
+			Ports: []corev1.ServicePort{
+				{Name: "transport-tls", Port: 9300},
+				{Name: "http", Port: 9200},
+			},
+		},
+	}
+	port, scheme := dsWedgeESPortAndScheme(svc)
+	if port != 9200 || scheme != "http" {
+		t.Fatalf("dsWedgeESPortAndScheme = (%d, %q), want (9200, \"http\")", port, scheme)
+	}
+	svcTLS := &corev1.Service{
+		Spec: corev1.ServiceSpec{
+			Ports: []corev1.ServicePort{
+				{Name: "transport-tls", Port: 9300},
+				{Name: "https", Port: 9200},
+			},
+		},
+	}
+	port, scheme = dsWedgeESPortAndScheme(svcTLS)
+	if port != 9200 || scheme != "https" {
+		t.Fatalf("dsWedgeESPortAndScheme(https) = (%d, %q), want (9200, \"https\")", port, scheme)
+	}
+}

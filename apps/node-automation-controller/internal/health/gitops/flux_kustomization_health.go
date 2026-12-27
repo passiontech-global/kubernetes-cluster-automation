@@ -187,6 +187,9 @@ func (p *fluxKustomizationHealthCheck) run(ctx context.Context, sc *probefw.Swee
 		log.V(1).Info("kustomization list skipped (403)", "error", err)
 		rbacRep.CarryLedger(&p.kustRBACEmitted, "kustomization list forbidden (403)")
 		kustRes := sc.CarryFinish("kustomization list forbidden (403)")
+		if carried := rbacRep.Sorted(); len(carried) > 0 {
+			appendWhy(&kustRes, "flux kustomizations impersonation rbac-403: "+strings.Join(carried, ", "))
+		}
 		appendWhy(&kustRes, p.reconcileFluxGitRepoIndexLock(ctx, log, now))
 		appendWhy(&kustRes, p.auditFluxOperatorResources(ctx, sc))
 		return kustRes

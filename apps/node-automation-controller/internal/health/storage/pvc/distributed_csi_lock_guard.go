@@ -25,6 +25,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"net/netip"
 	"regexp"
 	"slices"
@@ -405,9 +406,10 @@ func distCSIResolveOldNode(
 			}
 		}
 		// Multiple remote VA nodes across PVCs (or on one PV): if any is alive,
-		// fail closed as alive; otherwise fall through to watcher IP / node hint
-		// disambiguation, and if still ambiguous return unknown.
-		for nName := range distinctNodes {
+		// fail closed as alive (deterministic order by node name); otherwise fall
+		// through to watcher IP / node hint disambiguation, and if still ambiguous
+		// return unknown.
+		for _, nName := range slices.Sorted(maps.Keys(distinctNodes)) {
 			if distCSIClassifyNode(nodeByName[nName]) == distCSIOldNodeStateAlive {
 				// Still check if msg explicitly names a watcher/node below only when
 				// msg did not already pin a single PV.

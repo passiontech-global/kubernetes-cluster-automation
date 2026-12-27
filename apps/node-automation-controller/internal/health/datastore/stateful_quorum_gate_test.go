@@ -625,4 +625,24 @@ func TestStatefulQuorumGateFailClosedOmitEmptyAndNotReadyCP(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("criticalOnly fails closed when namespace list errors", func(t *testing.T) {
+		resetStatefulQuorumGauges(t)
+		t.Setenv(envStatefulQuorumCriticalOnly, "true")
+		cs := fake.NewClientset()
+		cs.PrependReactor("list", "namespaces", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("namespace list failed")
+		})
+		d := probetest.NewDeps(cs, statefulQuorumTestDyn())
+		d.Policy = heal.NewPolicy()
+		probetest.FreezeNow(d, time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC))
+
+		res := probetest.Drive(t, context.Background(), d, NewStatefulQuorumGate(d))
+		if res.Pass || res.Infra == nil {
+			t.Fatalf("criticalOnly + namespace list error must fail closed with Infra error, got %+v", res)
+		}
+		if safe, reasons := d.Policy.IsStatefulDrainSafe(); safe || len(reasons) == 0 {
+			t.Fatalf("expected drain safety fail-closed, got safe=%v reasons=%v", safe, reasons)
+		}
+	})
 }

@@ -211,6 +211,14 @@ func run(sigCtx context.Context, args []string) error {
 			"names", strings.Join(moduleNames, ","))
 	}
 
+	safetyVerdictsLeaseName := strings.TrimSpace(envx.LookupString("NODE_AUTOMATION_SAFETY_VERDICTS_LEASE_NAME",
+		leaderelect.DefaultSafetyVerdictsLeaseName))
+	if normMode == registry.ModeHealer && safetyVerdictsLeaseName == "" {
+		err := errors.New("NODE_AUTOMATION_SAFETY_VERDICTS_LEASE_NAME must not be empty in -mode=healer")
+		log.Error(err, "invalid safety verdicts Lease configuration")
+		return err
+	}
+
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	// The manager cache carries CustomResourceDefinitions (the
@@ -417,8 +425,6 @@ func run(sigCtx context.Context, args []string) error {
 	// publishes the 4 safety gates (StatefulQuorumGate, RegistryAuthFreeze,
 	// external etcd CP freeze trips, RecoveryPacer storm signals) and
 	// -mode=healer reads them with fail-closed semantics when stale/unreadable.
-	safetyVerdictsLeaseName := envx.LookupString("NODE_AUTOMATION_SAFETY_VERDICTS_LEASE_NAME",
-		leaderelect.DefaultSafetyVerdictsLeaseName)
 	switch normMode {
 	case registry.ModeAuditor:
 		if safetyVerdictsLeaseName != "" {
@@ -435,18 +441,16 @@ func run(sigCtx context.Context, args []string) error {
 		}
 	case registry.ModeHealer:
 		heal.DefaultPolicy().RequireCrossProcessSafety(heal.DefaultStatefulQuorumMaxAge)
-		if safetyVerdictsLeaseName != "" {
-			svStore := leaderelect.NewSafetyVerdictStore(probeCS, leaderNS, safetyVerdictsLeaseName,
-				leaderelect.SafetyVerdictModeReader, heal.DefaultPolicy(),
-				ctrl.Log.WithName("safety-verdicts-reader"), effLeaderID, healStateLeaseName)
-			if err := svStore.SyncOnce(sigCtx); err != nil {
-				log.Info("WARN: boot safety-verdicts Lease hydration failed — healer gates will fail closed until fresh verdicts arrive",
-					"namespace", leaderNS, "lease", safetyVerdictsLeaseName, "error", err)
-			}
-			if err := mgr.Add(svStore); err != nil {
-				log.Error(err, "unable to add safety verdicts reader")
-				return err
-			}
+		svStore := leaderelect.NewSafetyVerdictStore(probeCS, leaderNS, safetyVerdictsLeaseName,
+			leaderelect.SafetyVerdictModeReader, heal.DefaultPolicy(),
+			ctrl.Log.WithName("safety-verdicts-reader"), effLeaderID, healStateLeaseName)
+		if err := svStore.SyncOnce(sigCtx); err != nil {
+			log.Info("WARN: boot safety-verdicts Lease hydration failed — healer gates will fail closed until fresh verdicts arrive",
+				"namespace", leaderNS, "lease", safetyVerdictsLeaseName, "error", err)
+		}
+		if err := mgr.Add(svStore); err != nil {
+			log.Error(err, "unable to add safety verdicts reader")
+			return err
 		}
 	}
 

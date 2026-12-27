@@ -155,7 +155,7 @@ func Allowed(ctx context.Context, log logr.Logger, opts GateOpts) (proceed bool,
 		}
 	}
 
-	if !opts.SkipBudget && !pol.budgetGate(now) {
+	if !opts.SkipBudget && !pol.IsDryRunContext(ctx) && !pol.budgetGate(now) {
 		log.Info("heal budget exhausted — heal deferred", "target", opts.Key)
 		return false, false
 	}

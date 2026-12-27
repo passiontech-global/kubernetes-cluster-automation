@@ -6,6 +6,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -13,6 +14,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 )
 
 func reconcileErrorsFor(t *testing.T, queue string) float64 {
@@ -76,5 +78,35 @@ func TestSecretProbeForbiddenSkipsWithoutErrorMetric(t *testing.T) {
 	after := reconcileErrorsFor(t, queue)
 	if after != before {
 		t.Fatalf("reconcile errors incremented on 403 Forbidden: before=%v after=%v", before, after)
+	}
+}
+
+func TestForceSyncNudgeContinuesPastPerObject403(t *testing.T) {
+	now := time.Now()
+	css := cssObj("op", "True")
+	esAlpha := esObj("alpha", "es-deny", "False", 30*time.Minute)
+	esStoreRef(esAlpha, "ClusterSecretStore", "op")
+	esBeta := esObj("beta", "es-allow", "False", 30*time.Minute)
+	esStoreRef(esBeta, "ClusterSecretStore", "op")
+
+	dyn := newDynFake(css, esAlpha, esBeta)
+	dyn.PrependReactor("patch", "externalsecrets", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		pa := a.(k8stesting.PatchAction)
+		if pa.GetNamespace() == "alpha" {
+			return true, nil, apierrors.NewForbidden(k8smeta.GVRExternalSecretV1.GroupResource(), pa.GetName(), nil)
+		}
+		return false, nil, nil
+	})
+	n := newNudge(dyn)
+	n.now = func() time.Time { return now }
+	if err := n.run(t.Context()); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	gotBeta, err := dyn.Resource(k8smeta.GVRExternalSecretV1).Namespace("beta").Get(t.Context(), "es-allow", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotBeta.GetAnnotations()[esForceSyncAnno] == "" {
+		t.Fatalf("expected beta/es-allow nudged despite 403 on alpha/es-deny, annos=%v", gotBeta.GetAnnotations())
 	}
 }

@@ -158,4 +158,33 @@ func TestP1ImmutableJobHealerNamespaceAndFluxOwnershipGuards(t *testing.T) {
 			t.Fatal("Job owned by another Kustomization was deleted")
 		}
 	})
+
+	t.Run("allows flux-system Kustomization without targetNamespace to heal owned workload Job, enforces explicit targetNamespace", func(t *testing.T) {
+		owned := completedJob("workloads", "db-migrate")
+		owned.Labels = map[string]string{
+			fluxKustomizeNameLabel:    "apps-root",
+			fluxKustomizeNamespaceLbl: "flux-system",
+		}
+		ksFlux := makeKS("flux-system", "apps-root", "", `Job.batch "workloads/db-migrate" is invalid: spec.template: field is immutable`)
+
+		// Explicit targetNamespace="other-ns" must still reject Job in "workloads".
+		pinnedJob := completedJob("workloads", "pinned-migrate")
+		pinnedJob.Labels = map[string]string{
+			fluxKustomizeNameLabel:    "pinned-root",
+			fluxKustomizeNamespaceLbl: "flux-system",
+		}
+		ksPinned := makeKS("flux-system", "pinned-root", "other-ns", `Job.batch "workloads/pinned-migrate" is invalid: spec.template: field is immutable`)
+
+		cs := kfake.NewSimpleClientset(owned, pinnedJob)
+		u := newUnlocker(cs, newDynFake(ksFlux, ksPinned), 0, "")
+		if err := u.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if jobExists(t, cs, "workloads", "db-migrate") {
+			t.Fatal("expected flux-system Kustomization without targetNamespace to delete owned workload Job")
+		}
+		if !jobExists(t, cs, "workloads", "pinned-migrate") {
+			t.Fatal("expected explicit spec.targetNamespace mismatch to block deletion")
+		}
+	})
 }

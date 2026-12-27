@@ -369,7 +369,22 @@ func (p *scyllaCompactionSchemaGuardCheck) run(ctx context.Context, sc *probefw.
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.Info("SKIP: scylla-compaction-schema-guard pod list forbidden (403)", "error", err)
-			return probefw.Result{Pass: true}
+			var backlogRep, splitRep, shardRep, overloadRep probefw.SweepReport
+			const carryReason = "pod list forbidden (403)"
+			backlogRep.CarryLedger(sc.Check.Emitted(), carryReason)
+			splitRep.CarryLedger(&p.emittedSplit, carryReason)
+			shardRep.CarryLedger(&p.emittedShard, carryReason)
+			overloadRep.CarryLedger(&p.emittedOverload, carryReason)
+			backlogRep.Close(sc.Check.Emitted(), scyllaCompactionBacklogGauge.DeleteLabelValues)
+			splitRep.Close(&p.emittedSplit, scyllaSchemaSplitGauge.DeleteLabelValues)
+			shardRep.Close(&p.emittedShard, scyllaShardImbalanceGauge.DeleteLabelValues)
+			overloadRep.Close(&p.emittedOverload, scyllaOverloadStallGauge.DeleteLabelValues)
+			return probefw.WhyFold(
+				probefw.Section("compaction backlog >%d: %s",
+					backlogRep.Sorted(), scyllaCompactionBacklogMax),
+				probefw.Section("schema splits: %s", splitRep.Sorted()),
+				probefw.Section("shard imbalance: %s", shardRep.Sorted()),
+				probefw.Section("overload stalls: %s", overloadRep.Sorted()))
 		}
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}

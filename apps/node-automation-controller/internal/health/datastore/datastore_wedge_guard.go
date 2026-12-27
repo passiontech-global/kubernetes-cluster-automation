@@ -459,9 +459,25 @@ func dsWedgeIsESService(svc *corev1.Service) bool {
 }
 
 func dsWedgeESPortAndScheme(svc *corev1.Service) (int32, string) {
+	// Prefer explicit HTTP API port 9200 first, ignoring inter-node transport ports.
 	for _, p := range svc.Spec.Ports {
 		pname := strings.ToLower(p.Name)
-		if p.Port == 9200 || strings.Contains(pname, "http") || strings.Contains(pname, "tls") {
+		if strings.Contains(pname, "transport") {
+			continue
+		}
+		if p.Port == 9200 {
+			if strings.Contains(pname, "https") || strings.Contains(pname, "tls") {
+				return p.Port, "https"
+			}
+			return p.Port, "http"
+		}
+	}
+	for _, p := range svc.Spec.Ports {
+		pname := strings.ToLower(p.Name)
+		if strings.Contains(pname, "transport") || p.Port == 9300 {
+			continue
+		}
+		if strings.Contains(pname, "http") || strings.Contains(pname, "tls") {
 			if p.Port == 443 || strings.Contains(pname, "https") || strings.Contains(pname, "tls") {
 				return p.Port, "https"
 			}

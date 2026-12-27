@@ -481,7 +481,7 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 	})
 
 	healKey := probefw.SelfHealKey(CheckNameZoneGrayFailureGuard, "shed/"+b.zone)
-	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Heals: &d.Heals, Key: healKey, Cooldown: zoneGrayShedCooldown, Now: now})
+	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Action: "taint-zone-gray-failure", Heals: &d.Heals, Key: healKey, Cooldown: zoneGrayShedCooldown, Now: now})
 	if unverifiable {
 		d.IncError(ctx)
 		return false

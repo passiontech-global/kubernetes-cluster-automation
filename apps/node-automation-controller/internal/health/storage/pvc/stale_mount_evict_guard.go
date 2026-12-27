@@ -273,6 +273,27 @@ func (c *staleMountEvictCheck) run(ctx context.Context, sc *probefw.SweepContext
 		}
 	}
 
+	// Clear TargetBreaker history for previously tracked controller targets
+	// once Prometheus is healthy and no active stale-mount candidates remain
+	// for those targets. Run before FleetFaultCorrelator so healthy sweeps
+	// still clear tracked targets and exit cleanly without querying correlator.
+	activeTargets := make(map[string]bool, len(candidates))
+	for _, cand := range candidates {
+		activeTargets[staleMountTargetKey(cand.pod, cand.node)] = true
+	}
+	if sw.OK() && len(c.trackedTargets) > 0 {
+		for tk := range c.trackedTargets {
+			if !activeTargets[tk] {
+				sc.Deps.RecordTargetHealthy(ctx, CheckNameStaleMountEvictGuard, tk)
+				delete(c.trackedTargets, tk)
+			}
+		}
+	}
+
+	if len(staleNodes) == 0 && len(candidates) == 0 {
+		return sc.Finish()
+	}
+
 	corr, corrErr := sc.Deps.FleetFaultCorrelator(ctx)
 	if corrErr != nil {
 		sc.Log.Info("WARN: stale-mount-evict-guard fleet fault correlator failed — halting evictions (fail closed)",
@@ -285,22 +306,6 @@ func (c *staleMountEvictCheck) run(ctx context.Context, sc *probefw.SweepContext
 	nodeByName := make(map[string]*corev1.Node, len(nodes))
 	for i := range nodes {
 		nodeByName[nodes[i].Name] = &nodes[i]
-	}
-
-	// Clear TargetBreaker history for previously tracked controller targets
-	// once Prometheus is healthy and no active stale-mount candidates remain
-	// for those targets.
-	activeTargets := make(map[string]bool, len(candidates))
-	for _, cand := range candidates {
-		activeTargets[staleMountTargetKey(cand.pod, cand.node)] = true
-	}
-	if sw.OK() && len(c.trackedTargets) > 0 {
-		for tk := range c.trackedTargets {
-			if !activeTargets[tk] {
-				sc.Deps.RecordTargetHealthy(ctx, CheckNameStaleMountEvictGuard, tk)
-				delete(c.trackedTargets, tk)
-			}
-		}
 	}
 
 	// Blast-radius halt guard: >=2 nodes OR >=50% nodes sharing the same export/fstype,

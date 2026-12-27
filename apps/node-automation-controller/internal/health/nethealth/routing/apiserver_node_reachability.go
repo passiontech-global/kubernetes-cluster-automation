@@ -340,7 +340,7 @@ func (c *apiserverNodeReachabilityCheck) run(ctx context.Context, sc *probefw.Sw
 		// drain scoped to a different node does not — or every
 		// held sweep would burn breaker credit on a fence it
 		// could never deliver.
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeNode, NodeName: n.Name, Heals: &c.Heals, Key: CheckNameApiserverNodeReachability + "/fence/" + n.Name, Cooldown: darkHealCool, Now: now})
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeNode, NodeName: n.Name, Action: "taint-dark-node", Heals: &c.Heals, Key: CheckNameApiserverNodeReachability + "/fence/" + n.Name, Cooldown: darkHealCool, Now: now})
 		if unverifiable {
 			sc.Report.InfraErr(fmt.Errorf(
 				"maintenance verdict unverifiable — fence %s deferred", n.Name))

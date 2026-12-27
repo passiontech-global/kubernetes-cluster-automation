@@ -320,6 +320,7 @@ func (p *nodeHangCheck) tryApplyNUMATaint(
 		Scope:    heal.ScopeAny,
 		NodeName: n.Name,
 		Obj:      n,
+		Action:   "numa-topology-taint",
 		Heals:    &p.numaTaintCooldown,
 		Key:      cooldownKey,
 		Cooldown: numaTaintCooldown,

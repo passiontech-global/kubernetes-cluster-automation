@@ -721,9 +721,6 @@ func volsyncParseDOWToken(tok string) (int, bool) {
 	if err != nil || n < 0 || n > 7 {
 		return 0, false
 	}
-	if n == 7 {
-		return 0, true
-	}
 	return n, true
 }
 
@@ -740,7 +737,8 @@ func volsyncDOWMaxGapDays(dowF string) (maxGap int, allDays bool, ok bool) {
 		}
 		step := 1
 		rangePart := part
-		if base, stepStr, hasStep := strings.Cut(part, "/"); hasStep {
+		base, stepStr, hasStep := strings.Cut(part, "/")
+		if hasStep {
 			s, err := strconv.Atoi(strings.TrimSpace(stepStr))
 			if err != nil || s <= 0 {
 				return 0, false, false
@@ -760,6 +758,11 @@ func volsyncDOWMaxGapDays(dowF string) (maxGap int, allDays bool, ok bool) {
 			if !lok || !hok {
 				return 0, false, false
 			}
+			// Preserve raw hi==7 so "0-7" spans all 7 days instead of
+			// collapsing to lo==hi==0; normalize lo==7 when hi!=7 (e.g. "7-3").
+			if lo == 7 && hi != 7 {
+				lo = 0
+			}
 			if lo <= hi {
 				for d := lo; d <= hi; d += step {
 					active[d%7] = true
@@ -770,11 +773,18 @@ func volsyncDOWMaxGapDays(dowF string) (maxGap int, allDays bool, ok bool) {
 				}
 			}
 		default:
-			d, dok := volsyncParseDOWToken(rangePart)
+			start, dok := volsyncParseDOWToken(rangePart)
 			if !dok {
 				return 0, false, false
 			}
-			active[d%7] = true
+			start %= 7
+			if hasStep {
+				for d := start; d < 7; d += step {
+					active[d] = true
+				}
+			} else {
+				active[start] = true
+			}
 		}
 	}
 

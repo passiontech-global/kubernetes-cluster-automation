@@ -388,12 +388,17 @@ func (p *coreDNSForwardSaturationCheck) auditCoreDNSPromPosture(
 	}
 
 	memQ := sw.At(0)
-	if memQ.Err != nil {
-		log.V(1).Info("coredns memory audit PromQL failed", "error", memQ.Err)
-		corefileRep.CarryLedgerTo(&p.corefileEmitted, "coredns memory query failed", summaryRep, func(k string, _ []string) bool {
+	if memQ.Err != nil || !podsOK {
+		reason := "coredns memory query failed"
+		if memQ.Err != nil {
+			log.V(1).Info("coredns memory audit PromQL failed", "error", memQ.Err)
+		} else {
+			reason = "coredns pod list unavailable"
+		}
+		corefileRep.CarryLedgerTo(&p.corefileEmitted, reason, summaryRep, func(k string, _ []string) bool {
 			return strings.HasSuffix(k, "/"+corefileReasonMemoryHigh)
 		})
-	} else if podsOK {
+	} else {
 		type memHit struct {
 			pod   *corev1.Pod
 			bytes float64

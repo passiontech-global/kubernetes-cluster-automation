@@ -884,3 +884,15 @@ func TestRunPprofBindAddressEmptyEnvDisablesListener(t *testing.T) {
 		t.Fatalf("unexpected loopback validation error: %v", err)
 	}
 }
+
+func TestRunHealerRejectsEmptySafetyVerdictsLeaseName(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_SAFETY_VERDICTS_LEASE_NAME", "")
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "nonexistent"))
+	err := run(t.Context(), []string{"-mode=healer"})
+	if err == nil {
+		t.Fatal("expected error when NODE_AUTOMATION_SAFETY_VERDICTS_LEASE_NAME is empty in -mode=healer")
+	}
+	if !strings.Contains(err.Error(), "NODE_AUTOMATION_SAFETY_VERDICTS_LEASE_NAME") {
+		t.Fatalf("err = %v, want explicit NODE_AUTOMATION_SAFETY_VERDICTS_LEASE_NAME error", err)
+	}
+}

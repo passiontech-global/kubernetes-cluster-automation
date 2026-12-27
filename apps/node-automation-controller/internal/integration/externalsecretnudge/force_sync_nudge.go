@@ -175,7 +175,13 @@ func (n *externalSecretNudge) nudge(ctx context.Context, recovered, anyReady boo
 		return cmp.Compare(a.GetName(), b.GetName())
 	})
 
+	const (
+		esForceSyncMaxForbiddenPerNS    = 3
+		esForceSyncMaxForbiddenPerSweep = 20
+	)
 	nudgedNow := 0
+	forbiddenTotal := 0
+	forbiddenPerNS := map[string]int{}
 	for _, es := range ordered {
 		if ctx.Err() != nil {
 			break
@@ -183,6 +189,9 @@ func (n *externalSecretNudge) nudge(ctx context.Context, recovered, anyReady boo
 		if nudgedNow >= esForceSyncMaxPerSweep {
 			log.Info("SKIP rest: force-sync nudge cap reached", "cap", esForceSyncMaxPerSweep)
 			break
+		}
+		if forbiddenPerNS[es.GetNamespace()] >= esForceSyncMaxForbiddenPerNS {
+			continue
 		}
 		key := es.GetNamespace() + "/" + es.GetName()
 		c, _ := k8smeta.ConditionOf(es.Object, "Ready")
@@ -275,8 +284,15 @@ func (n *externalSecretNudge) nudge(ctx context.Context, recovered, anyReady boo
 				continue
 			}
 			if apierrors.IsForbidden(err) {
-				log.V(1).Info("skip: force-sync patch forbidden (403) — least-privilege RBAC", "es", key)
-				break
+				forbiddenPerNS[es.GetNamespace()]++
+				forbiddenTotal++
+				log.V(1).Info("skip: force-sync patch forbidden (403) — least-privilege RBAC",
+					"es", key, "nsForbidden", forbiddenPerNS[es.GetNamespace()])
+				if forbiddenTotal >= esForceSyncMaxForbiddenPerSweep {
+					log.V(1).Info("SKIP rest: force-sync forbidden cap reached", "cap", esForceSyncMaxForbiddenPerSweep)
+					break
+				}
+				continue
 			}
 			// Tolerated per-ES failure: absorbed (log + continue,
 			// nil return) so it never reaches the periodic wrapper —

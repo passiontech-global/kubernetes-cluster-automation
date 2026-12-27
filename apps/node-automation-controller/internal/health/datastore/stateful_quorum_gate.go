@@ -134,7 +134,10 @@ func (st *statefulQuorumState) run(ctx context.Context, sc *probefw.SweepContext
 		return st.failClosedOnCoreErr(ctx, sc, "statefulset list error", "list_statefulsets", fmt.Errorf("list statefulsets: %w", err), now)
 	}
 
-	nsLabels, nsAnnos := loadNamespacePolicies(ctx, sc.Deps)
+	nsLabels, nsAnnos, nsErr := loadNamespacePolicies(ctx, sc.Deps)
+	if nsErr != nil && st.criticalOnly {
+		return st.failClosedOnCoreErr(ctx, sc, "namespace list error", "list_namespaces", fmt.Errorf("list namespaces: %w", nsErr), now)
+	}
 	installedCRDs, crdKnown, crdErr := loadInstalledCRDs(ctx, sc.Deps)
 	if crdErr != nil {
 		return st.failClosedOnCoreErr(ctx, sc, "crd list error", "list_crds", fmt.Errorf("list crds: %w", crdErr), now)
@@ -425,21 +428,21 @@ func isQuorumCritical(m map[string]string) bool {
 	return false
 }
 
-func loadNamespacePolicies(ctx context.Context, d *probefw.Deps) (labelsByNS, annosByNS map[string]map[string]string) {
+func loadNamespacePolicies(ctx context.Context, d *probefw.Deps) (labelsByNS, annosByNS map[string]map[string]string, err error) {
 	labelsByNS = map[string]map[string]string{}
 	annosByNS = map[string]map[string]string{}
 	if d.CS == nil {
-		return labelsByNS, annosByNS
+		return labelsByNS, annosByNS, nil
 	}
 	nss, err := d.AllNamespaces(ctx)
 	if err != nil {
-		return labelsByNS, annosByNS
+		return labelsByNS, annosByNS, err
 	}
 	for i := range nss {
 		labelsByNS[nss[i].Name] = nss[i].Labels
 		annosByNS[nss[i].Name] = nss[i].Annotations
 	}
-	return labelsByNS, annosByNS
+	return labelsByNS, annosByNS, nil
 }
 
 func loadInstalledCRDs(ctx context.Context, d *probefw.Deps) (map[string]bool, bool, error) {

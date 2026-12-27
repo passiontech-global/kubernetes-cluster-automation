@@ -121,18 +121,28 @@ func (u *helmReleaseUnlocker) healImmutableJobs(ctx context.Context,
 			immutableJobHealAnno, key, immutableJobCooldown, now) {
 			continue
 		}
-		// The Job must live in the Kustomization's target namespace
-		// (spec.targetNamespace if set, else the Kustomization's own
-		// namespace). Never let a parsed namespace token cross out of
-		// that boundary into another namespace.
+		// Resolve the Job's namespace: when spec.targetNamespace is set,
+		// enforce jobRefNS == targetNamespace strictly; when empty, allow
+		// cluster-admin flux-system Kustomizations to target workload
+		// namespaces (still gated by Flux ownership labels below), while
+		// pinning tenant Kustomizations to their own namespace.
+		tns, _ := k8smeta.NestedString(k.Object, "spec", "targetNamespace")
 		jobNS := k.GetNamespace()
-		if tns, _ := k8smeta.NestedString(k.Object, "spec", "targetNamespace"); tns != "" {
+		if tns != "" {
 			jobNS = tns
-		}
-		if jobRefNS != "" && jobRefNS != jobNS {
-			log.Info("skip: immutable Job namespace does not match Kustomization target namespace",
-				"kustomization", key, "expectedNS", jobNS, "messageNS", jobRefNS, "job", jobName)
-			continue
+			if jobRefNS != "" && jobRefNS != jobNS {
+				log.Info("skip: immutable Job namespace does not match Kustomization target namespace",
+					"kustomization", key, "expectedNS", jobNS, "messageNS", jobRefNS, "job", jobName)
+				continue
+			}
+		} else if jobRefNS != "" && jobRefNS != jobNS {
+			if k.GetNamespace() == "flux-system" {
+				jobNS = jobRefNS
+			} else {
+				log.Info("skip: immutable Job namespace does not match Kustomization target namespace",
+					"kustomization", key, "expectedNS", jobNS, "messageNS", jobRefNS, "job", jobName)
+				continue
+			}
 		}
 		job, err := u.cs.BatchV1().Jobs(jobNS).Get(ctx, jobName, metav1.GetOptions{})
 		gone, err := kube.ConfirmAbsent(err)

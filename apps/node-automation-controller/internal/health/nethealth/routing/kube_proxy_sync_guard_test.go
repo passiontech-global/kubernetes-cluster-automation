@@ -780,3 +780,79 @@ func TestKubeProxySurfacesCNIDataplaneConflictNodeCondition(t *testing.T) {
 		t.Fatalf("expected CNIDataplaneConflict warning event, got %#v", evList.Items)
 	}
 }
+
+func TestKubeProxySyncGuardCarriesLedgersOnPromSweepErr(t *testing.T) {
+	kubeProxySyncDegradedGauge.Reset()
+	kubeProxySyncDurationWarnGauge.Reset()
+	t.Cleanup(func() {
+		kubeProxySyncDegradedGauge.Reset()
+		kubeProxySyncDurationWarnGauge.Reset()
+	})
+	now := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
+	n := probetest.ReadyWorkerNode("worker-1", "", 0, false)
+	kp := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "kube-system",
+			Name:      "kube-proxy-w1",
+			Labels:    map[string]string{"k8s-app": "kube-proxy"},
+		},
+		Spec:   corev1.PodSpec{NodeName: "worker-1"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.10"},
+	}
+	srv, _ := probetest.PromTestServer(t, func(q string) []probetest.PromTestSample {
+		switch {
+		case strings.Contains(q, "sync_proxy_rules_duration_seconds_bucket"):
+			return []probetest.PromTestSample{{Labels: map[string]string{"pod": "kube-proxy-w1", "namespace": "kube-system"}, Value: 15.0}}
+		case strings.Contains(q, "sync_proxy_rules_last_timestamp_seconds"):
+			return []probetest.PromTestSample{{Labels: map[string]string{"pod": "kube-proxy-w1", "namespace": "kube-system"}, Value: 600}}
+		default:
+			return nil
+		}
+	})
+	cs := fake.NewSimpleClientset(n, kp)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+	probetest.FreezeNow(p, now)
+	chk := NewKubeProxySyncGuardCheck(p)
+
+	// Sweep 1: emit both sync_stale and sync_duration_warn.
+	res1 := probetest.Drive(t, t.Context(), p, chk)
+	if res1.Pass {
+		t.Fatalf("sweep 1 expected FAIL, got %+v", res1)
+	}
+
+	// Sweep 2: cancel context so PromSweep returns sw.Err != nil (without CircuitOpen).
+	cctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	probetest.FreezeNow(p, now.Add(time.Minute))
+	// Use an HTTP client that returns a transport error on AutoDetect so sw.Err != nil cleanly
+	// without causing AllNodes/AllPods to see canceled ctx.
+	p.Cfg.HTTPContent = probefw.HTTPContentConfig{AutoDetect: true}
+	p.Cfg.ObsBackendMode = promq.ObsBackendAuto
+	p.HTTPClient = &http.Client{Transport: kpTestRTFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("prom backend unreachable")
+	})}
+	_ = cctx
+	promq.InvalidateAutoDetectCache()
+	t.Cleanup(promq.InvalidateAutoDetectCache)
+
+	res2 := probetest.Drive(t, t.Context(), p, chk)
+	if res2.Pass || res2.Infra == nil {
+		t.Fatalf("sweep 2 expected carried FAIL + Infra error on sw.Err, got %+v", res2)
+	}
+	if m := probetest.FindMetric(t, "node_automation_kube_proxy_sync_degraded", map[string]string{
+		"node": "worker-1", "reason": kubeProxyReasonSyncStale,
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected sync_stale gauge carried on sw.Err, got %v", m)
+	}
+	if m := probetest.FindMetric(t, "node_automation_kube_proxy_sync_duration_warn", map[string]string{
+		"node": "worker-1",
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected sync_duration_warn gauge carried on sw.Err, got %v", m)
+	}
+}
+
+type kpTestRTFunc func(*http.Request) (*http.Response, error)
+
+func (f kpTestRTFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

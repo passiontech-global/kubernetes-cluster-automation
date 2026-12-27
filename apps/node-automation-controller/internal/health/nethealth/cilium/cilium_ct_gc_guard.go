@@ -382,6 +382,7 @@ func (c *ciliumBPFMapPressureCheck) reconcileCiliumCTGCTaints(
 					Scope:    heal.ScopeAny,
 					NodeName: n.Name,
 					Obj:      n,
+					Action:   "taint-cilium-ct-gc-stall",
 					Heals:    &c.ctGCTaintHeals,
 					Key:      healKey,
 					Cooldown: ciliumCTGCTaintCooldown,

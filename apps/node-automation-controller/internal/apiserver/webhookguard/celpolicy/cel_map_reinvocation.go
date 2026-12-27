@@ -140,6 +140,7 @@ func collectIfNeededMWCEntries(mwc *admissionv1.MutatingWebhookConfigurationList
 
 func findMAPReinvocationOverlaps(
 	policies []policyView,
+	bindings map[string][]bindingView,
 	mwcEntries []guardstate.IfNeededWebhookEntry,
 	includeBroken bool,
 ) map[string]mapOverlapResult {
@@ -150,6 +151,12 @@ func findMAPReinvocationOverlaps(
 	var active []indexedPolicy
 	for i := range policies {
 		p := &policies[i]
+		// Unbound MutatingAdmissionPolicies are never invoked by kube-apiserver;
+		// exclude them from overlap/trip calculations (already-broken ones still
+		// route through auto-restore below).
+		if len(bindings[p.Name]) == 0 {
+			continue
+		}
 		isIfNeeded := p.ReinvocationPolicy == admissionv1.IfNeededReinvocationPolicy
 		isBroken := p.Annotations[kube.AnnoCircuitBrokenCELReinvocation] != ""
 		if !isIfNeeded && (!includeBroken || !isBroken) {
@@ -266,7 +273,7 @@ func (s *Sweeper) sweepMAPReinvocation(
 	}
 
 	// 1. Observe-only overlap detection (active IfNeeded MAPs).
-	observedOverlaps := findMAPReinvocationOverlaps(mutCensus.policies, mwcEntries, false)
+	observedOverlaps := findMAPReinvocationOverlaps(mutCensus.policies, mutCensus.bindings, mwcEntries, false)
 	for i := range mutCensus.policies {
 		p := &mutCensus.policies[i]
 		ov, ok := observedOverlaps[p.Name]
@@ -317,7 +324,7 @@ func (s *Sweeper) sweepMAPReinvocation(
 	// (runs even when breaker is disabled so tripped policies never strand).
 	auditOnly := AuditOnly()
 	allowTrip := g.CELMAPReinvocationBreakerEnabled && !auditOnly
-	effectiveOverlaps := findMAPReinvocationOverlaps(mutCensus.policies, mwcEntries, true)
+	effectiveOverlaps := findMAPReinvocationOverlaps(mutCensus.policies, mutCensus.bindings, mwcEntries, true)
 	unverifiable := promErrs[KindMutatingPolicy] != nil || evErrUnverifiable || snap.MWCErr != nil
 
 	liveNames := map[string]bool{}
@@ -341,8 +348,16 @@ func (s *Sweeper) sweepMAPReinvocation(
 
 		if !isBroken {
 			s.mapReinvocationRecoverStreak.Reset(p.Name)
-			if !allowTrip || protected || !hasOverlap || !costActive ||
-				p.ReinvocationPolicy != admissionv1.IfNeededReinvocationPolicy {
+			if !allowTrip || protected || p.ReinvocationPolicy != admissionv1.IfNeededReinvocationPolicy ||
+				len(mutCensus.bindings[p.Name]) == 0 {
+				continue
+			}
+			if !hasOverlap || !costActive {
+				// Transient PromQL/Event/MWC flap: preserve any already-maturing
+				// trip timer without starting a new one.
+				if unverifiable {
+					faultActiveNames[p.Name] = true
+				}
 				continue
 			}
 			faultActiveNames[p.Name] = true

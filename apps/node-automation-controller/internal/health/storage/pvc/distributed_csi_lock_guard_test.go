@@ -931,3 +931,35 @@ func TestDistributedCSICephPromUnconfiguredVsDegraded(t *testing.T) {
 		t.Fatalf("unreachable Ceph PromQL must record InfraErr, got %+v", res)
 	}
 }
+
+func TestDistCSIResolveOldNodeDeterministicSort(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "p0"},
+		Spec: corev1.PodSpec{
+			NodeName: "w-new",
+			Volumes: []corev1.Volume{{
+				Name: "data",
+				VolumeSource: corev1.VolumeSource{
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc-0"},
+				},
+			}},
+		},
+	}
+	pvcToPV := map[string]string{
+		"db/pvc-0": "pv-0",
+	}
+	vaNodesByPV := map[string][]string{
+		"pv-0": {"w-zeta", "w-alpha", "w-mid"},
+	}
+	nodeByName := map[string]*corev1.Node{
+		"w-alpha": {ObjectMeta: metav1.ObjectMeta{Name: "w-alpha"}},
+		"w-mid":   {ObjectMeta: metav1.ObjectMeta{Name: "w-mid"}},
+		"w-zeta":  {ObjectMeta: metav1.ObjectMeta{Name: "w-zeta"}},
+	}
+	for range 20 {
+		gotNode, gotState := distCSIResolveOldNode(pod, "rbd: image locked", pvcToPV, vaNodesByPV, nil, nodeByName)
+		if gotNode != "w-alpha" || gotState != distCSIOldNodeStateAlive {
+			t.Fatalf("distCSIResolveOldNode = (%q, %v), want deterministic (\"w-alpha\", alive)", gotNode, gotState)
+		}
+	}
+}

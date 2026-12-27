@@ -278,6 +278,14 @@ func listCELErrorEvents(ctx context.Context, g *guardstate.Guard, now time.Time)
 			if ev.InvolvedObject.Name == "" {
 				continue
 			}
+			// Skip self-emitted Warning Events so our own diagnostic/overlap
+			// events can never form a feedback loop that trips CEL breakers.
+			if ev.ReportingController == "node-automation-controller" ||
+				ev.Source.Component == "node-automation-controller" ||
+				ev.Reason == "CELPolicyExpressionError" ||
+				ev.Reason == celMAPReinvocationOverlapEventReason {
+				continue
+			}
 			var kind string
 			switch ev.InvolvedObject.Kind {
 			case "ValidatingAdmissionPolicy":
