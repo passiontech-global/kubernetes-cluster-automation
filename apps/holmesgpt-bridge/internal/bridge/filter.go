@@ -250,7 +250,7 @@ var (
 	truncPrivKeyRE = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$`)
 	authHdrRE      = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
 	hdrSecretRE    = regexp.MustCompile(`(?i)\b(x-api-key|authorization)(\s*:\s*)((?:(?:Bearer|Basic|Token|Digest|Negotiate)\s+)?[^\s,;'"<>]+)`)
-	jsonAuthHdrRE  = regexp.MustCompile(`(?i)"(authorization)"(\s*:\s*)"([^"\r\n]+)"`)
+	jsonAuthHdrRE  = regexp.MustCompile(`(?i)"(authorization)"(\s*:\s*)"((?:\\.|[^"\\\r\n])+)"`)
 	hdrCookieRE    = regexp.MustCompile(`(?i)\b(cookie)(\s*:\s*)([^\s=;,<>'"]+=[^\s;,<>'"]+(?:\s*;\s*[^\s=;,<>'"]+=[^\s;,<>'"]+)*)`)
 	dsnPassRE      = regexp.MustCompile(`(?i)(https?|postgres(?:ql)?|mysql|rediss?|amqps?|nats|mongodb(?:\+srv)?)://([^:\s/@]*):([^@\s/]+)@`)
 	tgBotURLRE     = regexp.MustCompile(`/bot\d+:[A-Za-z0-9_-]+`)

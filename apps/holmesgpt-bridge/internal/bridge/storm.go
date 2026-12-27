@@ -381,7 +381,7 @@ func stormAlertFromSelfHeal(p SelfHealPayload, dedupKey string, reservedAt, now 
 		ReceivedAt:    now,
 		Layer:         layer,
 		IsBreakerTrip: breaker,
-		HighPriority:  sev == "critical" || sev == "p0" || breaker || layer == layerControlPlane,
+		HighPriority:  isHighPrioritySelfHeal(p),
 	}
 }
 

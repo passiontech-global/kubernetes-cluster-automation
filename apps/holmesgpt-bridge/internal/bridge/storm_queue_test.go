@@ -918,3 +918,82 @@ func TestAlertmanagerP0SeverityRankingAndFiltering(t *testing.T) {
 		t.Fatalf("expected P0Outage kept in prompt with omitted count:\n%s", job.Prompt)
 	}
 }
+
+func TestStormModeSelfHealNonCriticalKeepsHighPriority(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	var mu sync.Mutex
+	b := New(Config{
+		ClusterName:                  "prod",
+		HolmesURL:                    "http://holmes.local/api/chat",
+		AllowUnauthenticatedWebhooks: true,
+		TelegramBotToken:             "tok",
+		DedupTTL:                     30 * time.Minute,
+		QueueMaxSize:                 20,
+		StormWindow:                  120 * time.Second,
+		StormThreshold:               1,
+		StormMaxBuffer:               50,
+		StormFlushWindow:             3 * time.Minute,
+	}, nil)
+	b.now = timex.Clock(func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	})
+	mux := b.ServeMux()
+
+	// Trigger storm mode with one L4 alert.
+	rec1 := httptest.NewRecorder()
+	mux.ServeHTTP(rec1, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager",
+		strings.NewReader(makeAlertmanagerBody("sh-storm-1", "PodCrashLooping", "warning", "apps", "web-0", "w1", "crash"))))
+	if !strings.Contains(rec1.Body.String(), `"storm_buffered"`) {
+		t.Fatalf("expected alertmanager storm_buffered, got %s", rec1.Body.String())
+	}
+
+	// Send a non-critical, non-L1, non-breaker /webhook/selfheal escalation during storm mode.
+	shPayload := SelfHealPayload{
+		SourceModule:    "node-hang",
+		GuardrailReason: "fleet_cap",
+		Severity:        "error",
+		TargetKind:      "Node",
+		TargetName:      "worker-7",
+		EvidenceSummary: "fleet cap reached",
+	}
+	shBody, err := json.Marshal(shPayload)
+	if err != nil {
+		t.Fatalf("marshal selfheal: %v", err)
+	}
+	sa := stormAlertFromSelfHeal(shPayload, "selfheal-k", now, now)
+	if !sa.HighPriority {
+		t.Fatalf("stormAlertFromSelfHeal(non-critical selfheal).HighPriority = false, want true")
+	}
+	if sa.Layer == layerControlPlane {
+		t.Fatalf("expected non-L1 layer for regression test, got %d", sa.Layer)
+	}
+
+	recSH := httptest.NewRecorder()
+	mux.ServeHTTP(recSH, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal",
+		strings.NewReader(string(shBody))))
+	if !strings.Contains(recSH.Body.String(), `"storm_buffered"`) {
+		t.Fatalf("expected selfheal storm_buffered, got %s", recSH.Body.String())
+	}
+
+	mu.Lock()
+	now = now.Add(4 * time.Minute)
+	mu.Unlock()
+	if !b.FlushStormIfExpired() {
+		t.Fatal("expected FlushStormIfExpired to flush buffered storm alerts")
+	}
+	job, ok := b.tryDequeueJob()
+	if !ok {
+		t.Fatal("expected flushed storm job")
+	}
+	if job.Source != "storm" {
+		t.Fatalf("job.Source = %q, want storm", job.Source)
+	}
+	if job.Priority != priorityHigh {
+		t.Fatalf("job.Priority = %d, want priorityHigh (%d)", job.Priority, priorityHigh)
+	}
+	if got := effectiveJobPriority(job); got != priorityHigh {
+		t.Fatalf("effectiveJobPriority(job) = %d, want priorityHigh (%d)", got, priorityHigh)
+	}
+}

@@ -44,6 +44,7 @@ func TestRedactSensitiveTextCompoundKeys(t *testing.T) {
 		{"signing_key_json", `{"jwt_signing_key":"sig_secret_val_66"}`, "sig_secret_val_66"},
 		{"json_authorization_opaque", `{"authorization": "opaque-auth-secret-55"}`, "opaque-auth-secret-55"},
 		{"json_authorization_bearer", `{"authorization": "Bearer bearer_secret_val_44"}`, "bearer_secret_val_44"},
+		{"json_authorization_escaped_quote", `{"authorization": "pre\"secret_tail_9999"}`, "secret_tail_9999"},
 	}
 
 	for _, tc := range cases {
