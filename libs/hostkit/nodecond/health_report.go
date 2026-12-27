@@ -9,7 +9,6 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -51,6 +50,11 @@ const (
 	// HealthReportMaxDiagnostics caps the number of Diagnostics entries in a
 	// NodeHealthReport.
 	HealthReportMaxDiagnostics = 64
+
+	// HealthReportMaxDiagnosticValueBytes caps individual diagnostic entry
+	// values in a NodeHealthReport so one oversized value cannot crowd out
+	// sibling keys on payload overflow.
+	HealthReportMaxDiagnosticValueBytes = 4 * 1024
 
 	healthReportMaxSubdomainLen = 253
 	healthReportMaxLabelLen     = 63
@@ -287,7 +291,11 @@ func cloneAndCapDiagnostics(in map[string]string) map[string]string {
 		return nil
 	}
 	if len(in) <= HealthReportMaxDiagnostics {
-		return maps.Clone(in)
+		out := make(map[string]string, len(in))
+		for k, v := range in {
+			out[k] = truncateUTF8Bytes(v, HealthReportMaxDiagnosticValueBytes)
+		}
+		return out
 	}
 	keys := make([]string, 0, len(in))
 	for k := range in {
@@ -296,7 +304,7 @@ func cloneAndCapDiagnostics(in map[string]string) map[string]string {
 	slices.Sort(keys)
 	out := make(map[string]string, HealthReportMaxDiagnostics)
 	for _, k := range keys[:HealthReportMaxDiagnostics] {
-		out[k] = in[k]
+		out[k] = truncateUTF8Bytes(in[k], HealthReportMaxDiagnosticValueBytes)
 	}
 	return out
 }

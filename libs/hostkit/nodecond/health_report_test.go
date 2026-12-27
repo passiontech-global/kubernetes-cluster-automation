@@ -327,6 +327,51 @@ func TestEncodeHealthReportBinarySearchTrim(t *testing.T) {
 	}
 }
 
+func TestEncodeHealthReportCapsIndividualDiagnosticValues(t *testing.T) {
+	now := time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC)
+	hugeASCII := strings.Repeat("a", HealthReportMaxPayloadBytes+1024)
+	hugeUTF8 := strings.Repeat("é", HealthReportMaxDiagnosticValueBytes) // 8 KiB multi-byte UTF-8
+
+	diags := map[string]string{
+		"alpha_small": "ok",
+		"beta_huge":   hugeASCII,
+		"gamma_utf8":  hugeUTF8,
+		"zeta_small":  "preserved",
+	}
+	raw, err := EncodeHealthReport(NodeHealthReport{
+		Node:        "worker-01",
+		UpdatedAt:   now,
+		Diagnostics: diags,
+	})
+	if err != nil {
+		t.Fatalf("EncodeHealthReport: %v", err)
+	}
+	if len(raw) > HealthReportMaxPayloadBytes {
+		t.Fatalf("encoded length %d > max %d", len(raw), HealthReportMaxPayloadBytes)
+	}
+	// Input map must not be mutated.
+	if len(diags["beta_huge"]) != len(hugeASCII) {
+		t.Fatalf("input diagnostics map was mutated")
+	}
+
+	dec, err := DecodeHealthReport(raw)
+	if err != nil {
+		t.Fatalf("DecodeHealthReport: %v", err)
+	}
+	if len(dec.Diagnostics) != 4 {
+		t.Fatalf("expected all 4 diagnostic keys preserved, got %d: %v", len(dec.Diagnostics), dec.Diagnostics)
+	}
+	if dec.Diagnostics["alpha_small"] != "ok" || dec.Diagnostics["zeta_small"] != "preserved" {
+		t.Fatalf("small diagnostic keys altered: %q, %q", dec.Diagnostics["alpha_small"], dec.Diagnostics["zeta_small"])
+	}
+	for _, k := range []string{"beta_huge", "gamma_utf8"} {
+		v := dec.Diagnostics[k]
+		if len(v) > HealthReportMaxDiagnosticValueBytes || !utf8.ValidString(v) || !strings.HasSuffix(v, "...") {
+			t.Fatalf("diagnostic %q improperly truncated: len=%d validUTF8=%v suffix=%q", k, len(v), utf8.ValidString(v), v[max(0, len(v)-6):])
+		}
+	}
+}
+
 func FuzzHealthReportLeaseNameAndDecode(f *testing.F) {
 	f.Add("worker-01")
 	f.Add("Worker_01.Example.COM")

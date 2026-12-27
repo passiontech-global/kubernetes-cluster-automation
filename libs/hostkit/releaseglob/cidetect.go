@@ -187,7 +187,7 @@ func ResolveAffected(changed []string, g WorkspaceGraph) AffectedResult {
 			continue
 		}
 		switch {
-		case p == "mise.toml":
+		case p == "mise.toml" || p == ".moon/workspace.yml" || isMoonTaskFile(p):
 			addAllKo()
 			addAllDocker()
 			addAllModules()
@@ -290,6 +290,11 @@ func appUsesLibModule(meta AppMeta, libMod string) bool {
 		}
 	}
 	return false
+}
+
+func isMoonTaskFile(p string) bool {
+	rest, ok := strings.CutPrefix(p, ".moon/tasks/")
+	return ok && len(rest) > len(".yml") && strings.HasSuffix(rest, ".yml") && !strings.Contains(rest, "/")
 }
 
 func isGoCodeOrMod(rel string) bool {
