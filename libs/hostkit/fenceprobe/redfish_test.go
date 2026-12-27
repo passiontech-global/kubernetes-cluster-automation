@@ -1061,6 +1061,43 @@ func TestContaboFetchTokenOmitsErrBodyAndVirtualizorRedactsAndDatahubDedupes(t *
 		t.Fatalf("CheckVirtualizorError failed to cap error length: %d", len(msg))
 	}
 
+	// 2b. CheckVirtualizorError redacts colon-delimited credentials in maps/slices/JSON strings.
+	for _, tc := range []struct {
+		name    string
+		payload map[string]any
+		secrets []string
+	}{
+		{
+			name:    "map",
+			payload: map[string]any{"error": map[string]any{"apikey": "MYKEY_MAP", "apipass": "MYPASS_MAP"}},
+			secrets: []string{"MYKEY_MAP", "MYPASS_MAP"},
+		},
+		{
+			name:    "slice",
+			payload: map[string]any{"error": []any{map[string]any{"token": "MYTOK_SLICE", "password": "MYPWD_SLICE"}}},
+			secrets: []string{"MYTOK_SLICE", "MYPWD_SLICE"},
+		},
+		{
+			name:    "quoted_json",
+			payload: map[string]any{"error": `{"apikey": "MYKEY_JSON", "client_secret": "MYSEC_JSON"}`},
+			secrets: []string{"MYKEY_JSON", "MYSEC_JSON"},
+		},
+	} {
+		err := CheckVirtualizorError(tc.payload)
+		if err == nil {
+			t.Fatalf("%s: expected virtualizor error", tc.name)
+		}
+		errMsg := err.Error()
+		for _, sec := range tc.secrets {
+			if strings.Contains(errMsg, sec) {
+				t.Fatalf("%s: CheckVirtualizorError leaked %q in %q", tc.name, sec, errMsg)
+			}
+		}
+		if !strings.Contains(errMsg, "[REDACTED]") {
+			t.Fatalf("%s: CheckVirtualizorError missing [REDACTED] in %q", tc.name, errMsg)
+		}
+	}
+
 	// 3. tmcServiceIPs deduplicates IPs.
 	ips := tmcServiceIPs(map[string]any{
 		"ip":   "198.51.100.1",

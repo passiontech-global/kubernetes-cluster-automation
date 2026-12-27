@@ -311,10 +311,10 @@ func buildProviderClient(hc *http.Client, parsed *url.URL, timeout time.Duration
 	return httpx.NewSameOriginClient(parsed, timeout, maxIdle)
 }
 
-var errRedactQueryCredsRe = regexp.MustCompile(`(?i)\b(apikey|apipass|api_key|api_pass|password|passwd|client_secret|access_token|token)=([^&\s"';]+)`)
+var errRedactQueryCredsRe = regexp.MustCompile(`(?i)\b(apikey|apipass|api_key|api_pass|password|passwd|client_secret|access_token|token)(["']?\s*[:=]\s*["']?)([^&\s"';\]]+)`)
 
 func redactErrorText(s string) string {
-	return errRedactQueryCredsRe.ReplaceAllString(s, "$1=[REDACTED]")
+	return errRedactQueryCredsRe.ReplaceAllString(s, "$1$2[REDACTED]")
 }
 
 // ParseInsecureFlagDefaultFalse parses a boolean --insecure flag whose empty
