@@ -11,7 +11,7 @@ inputs:
     required: false
     default: ""
   check-go-work:
-    description: "Verify go.work and go.work.sum are in sync after toolchain setup"
+    description: "Verify go.work, go.work.sum, and workspace module go.mod/go.sum files are in sync after toolchain setup"
     required: false
     default: "false"
 runs:
@@ -86,35 +86,65 @@ runs:
       run: |
         set -euo pipefail
         snap=$(mktemp -d)
+        list_go_work_files() (
+          shopt -s nullglob
+          local -a matches=(apps/*/go.mod apps/*/go.sum libs/*/go.mod libs/*/go.sum)
+          {
+            printf '%s\n' go.work go.work.sum
+            if [ "${#matches[@]}" -gt 0 ]; then
+              printf '%s\n' "${matches[@]}"
+            fi
+          } | sort -u
+        )
         cleanup() {
-          for f in go.work go.work.sum; do
-            if [ -e "$snap/$f.existed" ]; then
-              cp -p "$snap/$f" "$f"
+          local f
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            if [ -e "$snap/existed/$f" ]; then
+              mkdir -p "$(dirname "$f")"
+              cp -p "$snap/tree/$f" "$f"
             else
               rm -f "$f"
             fi
-          done
+          done < <(
+            {
+              if [ -e "$snap/manifest" ]; then
+                cat "$snap/manifest"
+              fi
+              list_go_work_files
+            } | sort -u
+          )
           rm -rf "$snap"
         }
         trap cleanup EXIT
-        for f in go.work go.work.sum; do
+        mkdir -p "$snap/tree" "$snap/existed"
+        list_go_work_files >"$snap/manifest"
+        while IFS= read -r f; do
+          [ -n "$f" ] || continue
           if [ -e "$f" ]; then
-            cp -p "$f" "$snap/$f"
-            touch "$snap/$f.existed"
+            mkdir -p "$snap/tree/$(dirname "$f")" "$snap/existed/$(dirname "$f")"
+            cp -p "$f" "$snap/tree/$f"
+            touch "$snap/existed/$f"
           fi
-        done
-        env -u GOWORK go work sync
+        done <"$snap/manifest"
         status=0
-        for f in go.work go.work.sum; do
-          if [ -e "$snap/$f.existed" ] && [ ! -e "$f" ]; then
+        env -u GOWORK go work sync || status=$?
+        while IFS= read -r f; do
+          [ -n "$f" ] || continue
+          if [ -e "$snap/existed/$f" ] && [ ! -e "$f" ]; then
             echo "::error::$f would be deleted by 'go work sync'"
             status=1
-          elif [ ! -e "$snap/$f.existed" ] && [ -e "$f" ]; then
+          elif [ ! -e "$snap/existed/$f" ] && [ -e "$f" ]; then
             echo "::error::$f would be created by 'go work sync'"
             status=1
-          elif [ -e "$snap/$f.existed" ] && ! cmp -s "$snap/$f" "$f"; then
-            diff -u "$snap/$f" "$f" || true
+          elif [ -e "$snap/existed/$f" ] && ! cmp -s "$snap/tree/$f" "$f"; then
+            diff -u "$snap/tree/$f" "$f" || true
             status=1
           fi
-        done
+        done < <(
+          {
+            cat "$snap/manifest"
+            list_go_work_files
+          } | sort -u
+        )
         exit "$status"

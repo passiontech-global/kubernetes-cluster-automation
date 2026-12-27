@@ -6,7 +6,7 @@ one app in this workspace, alongside the per-node host agent.
 
 ## Apps
 
-- [fence-agents](apps/fence-agents/README.md) — ClusterLabs-compatible Go fence agents (`fence_contabo`, `fence_datahub`, `fence_virtualizor`) for `FenceAgentsRemediation`.
+- [fence-agents](apps/fence-agents/README.md) — ClusterLabs-compatible Go fence agents (`fence_contabo`, `fence_datahub`, `fence_redfish`, `fence_virtualizor`) for `FenceAgentsRemediation`.
 - [holmesgpt-bridge](apps/holmesgpt-bridge/README.md) — closed-loop Alertmanager/Flux -> HolmesGPT `/api/chat` -> Telegram bridge and bounded `search-runbook` CLI.
 - [node-automation-controller](apps/node-automation-controller/README.md) — controller-runtime operator replacing the shell-operator Deployment + bash hooks for node lifecycle automation.
 - [node-host-agent](apps/node-host-agent/README.md) — per-node agent (DaemonSet) for the kubernetes-node-automation stack.
@@ -31,16 +31,22 @@ apps/
   node-host-agent/             moon project (own go.mod, Dockerfile)
   webhook-dispatcher/          moon project (own go.mod, .ko.yaml, Dockerfile)
 libs/
-  hostkit/                   shared leaf module (stdlib-only): envx, envdoc,
-                             ledger, nodecond, fsx, httpx (+pprofx), logx, timex
+  hostkit/                   shared leaf module (stdlib-only): concourseauth,
+                             envdoc, envx, fenceprobe, fsx, httpx (+pprofx),
+                             k8sname, ledger, logx, nodecond, poolx,
+                             releaseglob, timex
   jinja/                     shared leaf module: mini-jinja2 evaluator +
                              ordered-map/YAML values (node-host-agent)
 .github/workflows/
-  ci.yml                         PR gate — moon ci on affected projects
+  ci.yml                         PR gate — moon ci on affected projects +
+                                 weekly `fuzz-smoke` schedule job
   release-app.yml                reusable release pipeline
   release-<app>.yml              per-app release triggers
 mise.toml                      tool pins: go, git-cliff, ko, golangci-lint,
                                hadolint, shellcheck, jq, moon, govulncheck
+renovate.json                  Renovate dependency & digest update config
+                               (Go modules/toolchain, Actions, Docker, mise, ko)
+SECURITY.md                    vulnerability reporting policy
 scripts/ci-local.sh            CI gates moon cannot express, driven by the
                                git hooks (shellcheck, go.work sync, ko,
                                govulncheck, Dockerfile buildx builds)

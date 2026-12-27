@@ -45,7 +45,16 @@ linters:
     # targeted fixes or inline //nolint:gosec justifications).
     - linters: [gosec]
       path: '^apps/node-host-agent/'
-      text: '^G(101|115|204|301|302|304|306|404):'
+      text: '^G(101|115|301|302|304):'
+    - linters: [gosec]
+      path: '^apps/node-host-agent/internal/platform/hostexec/hostexec\.go$'
+      text: '^G204:'
+    - linters: [gosec]
+      path: '^apps/node-host-agent/internal/agent/supervisor\.go$'
+      text: '^G404:'
+    - linters: [gosec]
+      path: '^apps/node-host-agent/internal/(envdoc/cmd/genenvdoc/main|subsystem/workerhygiene/wdepstest/helpers|testutil/fs)\.go$'
+      text: '^G306:'
     - linters: [gosec]
       path: '^apps/node-automation-controller/cmd/manager/options\.go$'
       text: '^G404:'

@@ -5,6 +5,7 @@
     "helpers:pinGitHubActionDigests"
   ],
   "enabledManagers": [
+    "custom.regex",
     "github-actions",
     "dockerfile",
     "gomod",
@@ -15,12 +16,26 @@
   ],
   "gomod": {
     "managerFilePatterns": [
-      "/(^|/)go\\.mod$/"
+      "/(^|/)go\\.(mod|work)$/"
     ],
     "postUpdateOptions": [
       "gomodTidy"
     ]
   },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Update defaultBaseImage digests in ko configs",
+      "managerFilePatterns": [
+        "/(^|/)\\.ko\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "defaultBaseImage:\\s*(?<depName>[^@\\s]+?):(?<currentValue>[^:@\\s]+)@(?<currentDigest>sha256:[a-f0-9]+)"
+      ],
+      "datasourceTemplate": "docker",
+      "versioningTemplate": "docker"
+    }
+  ],
   "packageRules": [
     {
       "description": "Group GitHub Actions updates weekly",
@@ -36,7 +51,8 @@
     {
       "description": "Pin and group Docker base image updates",
       "matchManagers": [
-        "dockerfile"
+        "dockerfile",
+        "custom.regex"
       ],
       "groupName": "docker-base-images",
       "pinDigests": true,

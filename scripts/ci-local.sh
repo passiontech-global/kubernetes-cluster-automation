@@ -4,7 +4,8 @@
 # .github/workflows/ci.yml performs.
 #
 #   shell        bash -n, sh -n and shellcheck over scripts/
-#   go-work      `go work sync` leaves go.work / go.work.sum unchanged
+#   go-work      `go work sync` leaves go.work / go.work.sum and module
+#                go.mod / go.sum files unchanged
 #   ko           ko build for every affected ko app (.ko.yaml ldflags)
 #   govulncheck  govulncheck for every affected module
 #   docker       buildx build for every affected Dockerfile (no push)
@@ -36,16 +37,36 @@ scope="${CI_LOCAL_SCOPE:-worktree}"
 workdir=$(mktemp -d)
 gowork_snap=""
 
+list_go_work_files() (
+  shopt -s nullglob
+  local -a matches=(apps/*/go.mod apps/*/go.sum libs/*/go.mod libs/*/go.sum)
+  {
+    printf '%s\n' go.work go.work.sum
+    if [ "${#matches[@]}" -gt 0 ]; then
+      printf '%s\n' "${matches[@]}"
+    fi
+  } | sort -u
+)
+
 restore_go_work() {
   [ -n "$gowork_snap" ] || return 0
   local f
-  for f in go.work go.work.sum; do
-    if [ -e "$gowork_snap/$f.existed" ]; then
-      cp -p "$gowork_snap/$f" "$f"
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if [ -e "$gowork_snap/existed/$f" ]; then
+      mkdir -p "$(dirname "$f")"
+      cp -p "$gowork_snap/tree/$f" "$f"
     else
       rm -f "$f"
     fi
-  done
+  done < <(
+    {
+      if [ -e "$gowork_snap/manifest" ]; then
+        cat "$gowork_snap/manifest"
+      fi
+      list_go_work_files
+    } | sort -u
+  )
   gowork_snap=""
 }
 
@@ -124,34 +145,45 @@ gate_shell() {
 
 gate_go_work() {
   # `go work sync` is a no-op under GOWORK=off, which the hooks export.
-  # Snapshot go.work / go.work.sum first and restore on return so drift
-  # checks never mutate the developer's working tree.
+  # Snapshot go.work, go.work.sum, and every workspace module's go.mod/
+  # go.sum first and restore on return so drift checks never mutate the
+  # developer's working tree.
   local snap f existed status=0
   snap=$(mktemp -d "$workdir/gowork.XXXXXX")
-  for f in go.work go.work.sum; do
+  mkdir -p "$snap/tree" "$snap/existed"
+  list_go_work_files >"$snap/manifest"
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
     if [ -e "$f" ]; then
-      cp -p "$f" "$snap/$f"
-      touch "$snap/$f.existed"
+      mkdir -p "$snap/tree/$(dirname "$f")" "$snap/existed/$(dirname "$f")"
+      cp -p "$f" "$snap/tree/$f"
+      touch "$snap/existed/$f"
     fi
-  done
+  done <"$snap/manifest"
   gowork_snap="$snap"
 
   env -u GOWORK go work sync || status=$?
 
-  for f in go.work go.work.sum; do
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
     existed=0
-    [ -e "$snap/$f.existed" ] && existed=1
+    [ -e "$snap/existed/$f" ] && existed=1
     if [ "$existed" -eq 1 ] && [ ! -e "$f" ]; then
       echo "go-work drift: $f would be deleted by 'go work sync'" >&2
       status=1
     elif [ "$existed" -eq 0 ] && [ -e "$f" ]; then
       echo "go-work drift: $f would be created by 'go work sync'" >&2
       status=1
-    elif [ "$existed" -eq 1 ] && ! cmp -s "$snap/$f" "$f"; then
-      diff -u "$snap/$f" "$f" || true
+    elif [ "$existed" -eq 1 ] && ! cmp -s "$snap/tree/$f" "$f"; then
+      diff -u "$snap/tree/$f" "$f" || true
       status=1
     fi
-  done
+  done < <(
+    {
+      cat "$snap/manifest"
+      list_go_work_files
+    } | sort -u
+  )
   restore_go_work
   return "$status"
 }

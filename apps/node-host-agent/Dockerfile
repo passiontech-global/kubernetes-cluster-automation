@@ -33,6 +33,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 COPY libs/hostkit/envx/ /src/libs/hostkit/envx/
 COPY libs/hostkit/fsx/ /src/libs/hostkit/fsx/
 COPY libs/hostkit/httpx/ /src/libs/hostkit/httpx/
+COPY libs/hostkit/k8sname/ /src/libs/hostkit/k8sname/
 COPY libs/hostkit/ledger/ /src/libs/hostkit/ledger/
 COPY libs/hostkit/logx/ /src/libs/hostkit/logx/
 COPY libs/hostkit/nodecond/ /src/libs/hostkit/nodecond/
