@@ -202,11 +202,13 @@ func serveAndShutdownWithPprof(ctx context.Context, publicSrv, internalSrv, ppro
 	waitCtx, waitCancel := context.WithTimeout(context.Background(), handler.WaitBudget)
 	wh.Wait(waitCtx)
 	waitCancel()
-	// Fan-outs are done (or abandoned) — drop the keep-alive
-	// connections the ATC client pooled during dispatch so the process
-	// exits without lingering sockets.
+	// Fan-outs are done (or abandoned) — cancel any detached background
+	// index fetches and drop pooled keep-alive connections so the
+	// process exits cleanly without lingering goroutines or sockets.
 	if client != nil {
-		client.CloseIdleConnections()
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), time.Second)
+		_ = client.Close(closeCtx)
+		closeCancel()
 	}
 	return exitErr
 }

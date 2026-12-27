@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -79,11 +80,11 @@ func loadConfig() (dispatcherConfig, error) {
 	pprofAddr := envx.LookupString(envPprofAddr, "127.0.0.1:9116")
 	trustedProxiesRaw := envx.String(envTrustedProxyCIDRs, "")
 	maxPreAuthPerIP := envx.GetenvIntMin(envWebhookMaxPreAuthIP, handler.DefaultMaxPreAuthPerIP, 1)
-	dedupTTL := envx.Duration(envWebhookDedupTTL, 0)
-	if dedupTTL < 0 {
-		logger().Warn("negative WEBHOOK_DEDUP_TTL disables deduplication; clamping to 0", "value", dedupTTL.String())
-		dedupTTL = 0
-	}
+	// Handle explicit 0/0s before envx.Duration because envx's lenient
+	// duration parser enforces >0 and would emit a spurious warning.
+	dedupTTL := parseDedupTTL(envWebhookDedupTTL, os.Getenv(envWebhookDedupTTL), func() time.Duration {
+		return envx.Duration(envWebhookDedupTTL, 0)
+	})
 
 	// LOCAL_USERS carries Concourse basic auth as "user:password" —
 	// the Concourse web node also accepts a comma-separated user list;
@@ -177,6 +178,38 @@ func parseTrustedProxyCIDRs(raw string) ([]netip.Prefix, error) {
 		prefixes = append(prefixes, pfx)
 	}
 	return prefixes, nil
+}
+
+// parseDedupTTL parses WEBHOOK_DEDUP_TTL without warning on explicit
+// zero values ("0", "0s", etc.), clamping negative Go durations or
+// negative bare-integer seconds to 0 with a warning keyed by "key"
+// (matching envx.GetenvIntMin). Unparseable or overflowing inputs fall
+// through to fallback (envx.Duration).
+func parseDedupTTL(envKey, raw string, fallback func() time.Duration) time.Duration {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0
+	}
+	if d, err := time.ParseDuration(trimmed); err == nil {
+		if d == 0 {
+			return 0
+		}
+		if d < 0 {
+			logger().Warn("negative WEBHOOK_DEDUP_TTL disables deduplication; clamping to 0", "key", envKey, "value", d.String())
+			return 0
+		}
+		return d
+	}
+	if secs, err := strconv.Atoi(trimmed); err == nil {
+		if secs == 0 {
+			return 0
+		}
+		if secs < 0 {
+			logger().Warn("negative WEBHOOK_DEDUP_TTL disables deduplication; clamping to 0", "key", envKey, "value", trimmed)
+			return 0
+		}
+	}
+	return fallback()
 }
 
 // validateConcourseURL verifies CONCOURSE_URL at boot: must be an

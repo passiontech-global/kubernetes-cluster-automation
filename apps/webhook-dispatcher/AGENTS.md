@@ -70,8 +70,11 @@ lives in `docs/env.md` (hand-maintained; update it when adding a knob).
   refresh slots), request admission (`maxInflightRequests`, 503 when
   saturated or draining), the detached fan-out, and `Wait`. Metrics
   live in `metrics.go` (`webhook_dispatcher_deliveries_total{event,status}`,
+  `webhook_dispatcher_deliveries_deduplicated_total`,
   `webhook_dispatcher_fanout_total{result}`,
-  `webhook_dispatcher_fanout_duration_seconds`).
+  `webhook_dispatcher_fanout_duration_seconds`,
+  `webhook_dispatcher_fanout_retries_total`,
+  `webhook_dispatcher_preauth_refusals_total{reason}`).
 - `internal/concourse` — the small ATC API slice: pipeline/resource
   listing → repo index, `CheckWebhook` POSTs, `NormalizeRepo`
   (scp-like SSH / SSH / HTTPS / bare `org/repo` → lowercase
@@ -89,7 +92,8 @@ lives in `docs/env.md` (hand-maintained; update it when adding a knob).
   `vars.Flatten`; the ATC does NOT accept a single `?vars=<json>`).
   Metrics in `metrics.go`
   (`webhook_dispatcher_concourse_index_last_refresh_timestamp_seconds`,
-  `webhook_dispatcher_concourse_index_fetch_errors_total`).
+  `webhook_dispatcher_concourse_index_fetch_errors_total`,
+  `webhook_dispatcher_index_teams_failed`).
 - `internal/envdoc` — test-only package keeping `docs/env.md`
   honest: it walks `cmd/dispatcher` + `internal/` for every env var
   the code can read (envx helpers, `os.Getenv`-family, range-bound
@@ -118,7 +122,7 @@ lives in `docs/env.md` (hand-maintained; update it when adding a knob).
   goes through `handler.logSafe` (hex+hyphen UUID alphabet, length
   cap) before ANY logging; the signature header is never logged; the
   event header is normalized onto the fixed
-  `push|pull_request|release|create|none|other` label set
+  `push|pull_request|release|create|merge_group|none|other` label set
   (`metricEventLabel`) before it feeds `deliveriesTotal` or logs —
   raw header values must not be echoed (logs or metric series) ahead
   of the HMAC check. Post-verification logs may carry raw values.

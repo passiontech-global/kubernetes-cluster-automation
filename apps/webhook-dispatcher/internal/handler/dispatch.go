@@ -8,8 +8,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"net/http"
+	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,17 +21,40 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
+// trackStart / trackDone keep h.wg (for tests calling h.wg.Wait) and
+// activeCount/idleCh (for leak-free ctx-bounded Wait) in lockstep.
+func (h *Handler) trackStart() {
+	h.wg.Add(1)
+	h.waitMu.Lock()
+	if h.activeCount == 0 {
+		h.idleCh = make(chan struct{})
+	}
+	h.activeCount++
+	h.waitMu.Unlock()
+}
+
+func (h *Handler) trackDone() {
+	h.waitMu.Lock()
+	h.activeCount--
+	if h.activeCount == 0 && h.idleCh != nil {
+		close(h.idleCh)
+		h.idleCh = nil
+	}
+	h.waitMu.Unlock()
+	h.wg.Done()
+}
+
 // fanoutReserve registers a delivery's would-be fan-out with the
 // WaitGroup BEFORE the index fetch (closing the Handler.Wait race).
 // fanoutCancel releases a reserved slot when no fan-out goroutine is
 // spawned; fanoutStart promotes the reservation into an active
 // in-flight fan-out tracked by inFlight until fanoutDone runs.
 func (h *Handler) fanoutReserve() {
-	h.wg.Add(1)
+	h.trackStart()
 }
 
 func (h *Handler) fanoutCancel() {
-	h.wg.Done()
+	h.trackDone()
 }
 
 func (h *Handler) fanoutStart() {
@@ -36,10 +62,11 @@ func (h *Handler) fanoutStart() {
 }
 
 func (h *Handler) fanoutDone() {
-	// Counted down BEFORE wg.Done: a Wait that observes the WaitGroup
-	// drain must never read a stale inFlight count.
+	// Counted down BEFORE trackDone: a Wait that observes the drain
+	// channel close (or wg.Wait return) must never read a stale
+	// inFlight count.
 	h.inFlight.Add(-1)
-	h.wg.Done()
+	h.trackDone()
 }
 
 // StartDrain marks the handler draining so new webhook deliveries fail
@@ -58,21 +85,23 @@ func (h *Handler) StartDrain() {
 // process exits (the fan-outs run on detached contexts and otherwise
 // outlive the listener). The budget is what makes the shutdown
 // contract honest: Shutdown(10s) + Wait ≤ ~25s, under the pod's 30s
-// SIGKILL grace. On expiry it logs how many fan-outs were abandoned
-// (their own fanoutBudget or the process kill ends them — they are
-// never left waiting forever) and returns that count; a clean drain
-// returns 0.
+// SIGKILL grace. Wait observes idleCh directly without spawning a
+// waiter goroutine, so short budgets never leak waiters. On expiry it
+// logs how many fan-outs were abandoned (their own fanoutBudget or the
+// process kill ends them — they are never left waiting forever) and
+// returns that count; a clean drain returns 0.
 func (h *Handler) Wait(ctx context.Context) int {
 	// Flip draining FIRST: requests still inside ServeHTTP finish
 	// normally, but anything reaching admit() from here on is
-	// rejected 503 — Wait's WaitGroup observation can't be raced by
-	// a request that slipped its Add in after the check.
+	// rejected 503 — Wait's idleCh observation can't be raced by
+	// a request that slipped its trackStart in after the check.
 	h.StartDrain()
-	done := make(chan struct{})
-	go func() {
-		h.wg.Wait()
-		close(done)
-	}()
+	h.waitMu.Lock()
+	done := h.idleCh
+	h.waitMu.Unlock()
+	if done == nil {
+		return 0
+	}
 	select {
 	case <-done:
 		return 0
@@ -270,7 +299,7 @@ func (h *Handler) dispatch(resources []concourse.Resource,
 
 func isRetryableCheckWebhook(status int, err error) bool {
 	if err != nil {
-		return true
+		return isRetryableCheckWebhookError(err)
 	}
 	switch status {
 	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
@@ -278,6 +307,41 @@ func isRetryableCheckWebhook(status int, err error) bool {
 	default:
 		return false
 	}
+}
+
+// isRetryableCheckWebhookError filters out permanent request/config
+// errors (cancellation, deadline expiry, URL parse/format failures,
+// and redirect-policy refusals) while retrying transient transport
+// errors.
+func isRetryableCheckWebhookError(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var invHost url.InvalidHostError
+	var escErr url.EscapeError
+	if errors.As(err, &invHost) || errors.As(err, &escErr) {
+		return false
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		if urlErr.Op == "parse" || urlErr.Err == nil {
+			return false
+		}
+		return isRetryableCheckWebhookError(urlErr.Err)
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "refusing cross-origin redirect") ||
+		strings.Contains(msg, "refusing redirect:") ||
+		strings.Contains(msg, "stopped after 10 redirects") ||
+		strings.Contains(msg, "unsupported protocol scheme") ||
+		strings.Contains(msg, "missing protocol scheme") ||
+		strings.Contains(msg, "invalid URI for request") ||
+		strings.Contains(msg, "invalid URL") ||
+		strings.Contains(msg, "no Host in request URL") ||
+		strings.Contains(msg, "invalid control character in URL") {
+		return false
+	}
+	return true
 }
 
 func checkWebhookJitter(base time.Duration) time.Duration {

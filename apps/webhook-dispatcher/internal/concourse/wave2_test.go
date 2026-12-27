@@ -1,11 +1,13 @@
 package concourse
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
@@ -111,5 +113,58 @@ func TestIndexTeamsFailedGaugeUpdatedOnPanic(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(indexTeamsFailed); got != 2 {
 		t.Fatalf("indexTeamsFailed after panic = %v, want 2", got)
+	}
+}
+
+func TestClientCloseCancelsInFlightFetch(t *testing.T) {
+	started := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/sky/") {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Path == "/api/v1/teams/main/pipelines" {
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			<-r.Context().Done()
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(Config{
+		BaseURL:      srv.URL,
+		Team:         "main",
+		User:         "u",
+		Password:     "p",
+		WebhookToken: "tok",
+		HTTP:         srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	callerCtx, callerCancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer callerCancel()
+	if err := c.EnsureIndex(callerCtx); err == nil {
+		t.Fatal("expected cold-start EnsureIndex deadline error")
+	}
+	<-started
+
+	closeCtx, closeCancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer closeCancel()
+	if err := c.Close(closeCtx); err != nil {
+		t.Fatalf("Client.Close: %v", err)
+	}
+	// Closing is idempotent and subsequent fetches fail fast with context.Canceled.
+	if err := c.Close(closeCtx); err != nil {
+		t.Fatalf("second Client.Close: %v", err)
+	}
+	if err := c.EnsureIndex(t.Context()); err == nil {
+		t.Fatal("expected EnsureIndex after Close to fail")
 	}
 }

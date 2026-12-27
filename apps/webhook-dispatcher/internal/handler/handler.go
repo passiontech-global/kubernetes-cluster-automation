@@ -198,12 +198,18 @@ type Handler struct {
 	preAuth    *preAuthLimiter
 	deduper    DeliveryDeduper
 	now        timex.Clock
-	// drainMu guards draining + the request-scope wg.Add: Wait sets
-	// draining under this lock, and admit() takes the same lock to
+	// drainMu guards draining + the request-scope admission check: Wait
+	// sets draining under this lock, and admit() takes the same lock to
 	// register — so once draining flips, no new request can slip a
-	// wg.Add past Wait's observation of an empty WaitGroup.
-	drainMu  sync.Mutex
-	draining bool
+	// trackStart past Wait's observation of an idle counter.
+	// waitMu guards activeCount + idleCh so Wait selects on drain
+	// completion vs ctx.Done() without spawning a leaking waiter
+	// goroutine. Lock order is strictly drainMu -> waitMu.
+	drainMu     sync.Mutex
+	draining    bool
+	waitMu      sync.Mutex
+	activeCount int
+	idleCh      chan struct{}
 	// onBodyPut, when non-nil (test seam), overrides bodyPool.Put in
 	// releaseBuf so tests can deterministically observe buffer returns
 	// under -race (where sync.Pool.Put drops ~25% of pooled items).

@@ -154,6 +154,17 @@ type Client struct {
 	lastErr   error
 	lastErrAt time.Time
 
+	// shutdownCtx/shutdownCancel cancel detached background index
+	// fetches during graceful shutdown; activeFetches/fetchDone track
+	// running runFetch goroutines under c.mu so Close can await them
+	// without spawning a waiter goroutine.
+	shutdownOnce   sync.Once
+	shutdownCtx    context.Context
+	shutdownCancel context.CancelFunc
+	closed         bool
+	activeFetches  int
+	fetchDone      chan struct{}
+
 	// auth is the lazily-built dual-mode credential state (bearer
 	// token with basic fallback — see auth.go). It is built ONCE via
 	// authOnce — sync.Once, not c.mu — and published through authPtr
@@ -196,6 +207,7 @@ func NewClient(cfg Config) (*Client, error) {
 	baseURL := *u
 	baseURL.User = nil
 	hc := httpx.EnsureSameOriginClient(cfg.HTTP, &baseURL, 15*time.Second, 32)
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	return &Client{
 		cfg:               cfg,
 		http:              hc,
@@ -205,6 +217,8 @@ func NewClient(cfg Config) (*Client, error) {
 		teams:             teams,
 		teamPrefixes:      teamPrefixes,
 		cachedTokenQuery:  "?webhook_token=" + url.QueryEscape(cfg.WebhookToken),
+		shutdownCtx:       shutdownCtx,
+		shutdownCancel:    shutdownCancel,
 	}, nil
 }
 
@@ -285,6 +299,38 @@ func (c *Client) CloseIdleConnections() {
 		return
 	}
 	c.http.CloseIdleConnections()
+}
+
+// Close stops new background index fetches, cancels any in-flight
+// detached runFetch goroutines, waits for them to exit or for ctx to
+// expire, and closes idle HTTP connections. Safe to call repeatedly or
+// on a nil receiver.
+func (c *Client) Close(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	c.closed = true
+	cancel := c.shutdownCancel
+	done := c.fetchDone
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	var err error
+	if done != nil {
+		if ctx == nil {
+			<-done
+		} else {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				err = ctx.Err()
+			}
+		}
+	}
+	c.CloseIdleConnections()
+	return err
 }
 
 func (c *Client) safeBaseURL() string { return c.SafeBaseURL() }

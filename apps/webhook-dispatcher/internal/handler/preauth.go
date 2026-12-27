@@ -140,13 +140,13 @@ func (h *Handler) admit() (ok bool, reason string) {
 		<-h.reqSem
 		return false, refusalDraining
 	}
-	h.wg.Add(1)
+	h.trackStart()
 	return true, ""
 }
 
 // release pairs admit — called once per admitted request via defer.
 func (h *Handler) release() {
-	h.wg.Done()
+	h.trackDone()
 	<-h.reqSem
 }
 
