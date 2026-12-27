@@ -52,6 +52,7 @@ func (h *Hygiene) initChecks() {
 	add(apiserver.NewKMSv2(h.Deps), &ungated)
 	add(apiserver.NewCCMLeaseLoss(h.Deps), &ungated)
 	add(apiserver.NewAuditGuard(h.Deps), &ungated)
+	add(apiserver.NewGoawayAudit(h.Deps), &ungated)
 
 	// Group 2 — WD_REQUIRES: uptime unit:k0scontroller — the
 	// 20min post-boot grace before the destructive wedge/TTL

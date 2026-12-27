@@ -441,9 +441,10 @@ func TestAPFProbeDefaultSeamEmitAndSampling(t *testing.T) {
 		t.Fatalf("RSS series missing:\n%s", prom)
 	}
 
-	// Scrape 2: every baseline key grows AND a brand-new key appears —
-	// the new key has no baseline (skipped), the rest overflow the
-	// 5-offender sample cap after the delta sort.
+	// Scrape 2: every baseline key grows AND a brand-new key appears (0 -> 999) —
+	// Prometheus counters are lazily created on first rejection, so the new
+	// key MUST be treated as a +999 offender (highest delta, ranked #1), while
+	// total offenders stay capped at apfOffenderSample (5).
 	grow := map[string]float64{"a/b": 110, "c/d": 120, "e/f": 130,
 		"g/h": 140, "i/j": 150, "k/l": 160, "m/n": 170, "new/one": 999}
 	cdepstest.Check[*apiserver.FreezeCheck](e.H, cdeps.CheckCPFreeze).APFMetricsFn =
@@ -452,10 +453,10 @@ func TestAPFProbeDefaultSeamEmitAndSampling(t *testing.T) {
 		}
 	cdepstest.Check[*apiserver.FreezeCheck](e.H, cdeps.CheckCPFreeze).ProbeAPF(context.Background())
 	log := e.LogLines()
-	if n := strings.Count(log, "flow_schema="); n == 0 || n > 5 {
-		t.Fatalf("offender count %d, want 1-5 (sample cap):\n%s", n, log)
+	if n := strings.Count(log, "flow_schema="); n != 5 {
+		t.Fatalf("offender count %d, want 5 (sample cap):\n%s", n, log)
 	}
-	if strings.Contains(log, "flow_schema=new") {
-		t.Fatalf("baseline-less key treated as an offender:\n%s", log)
+	if !strings.Contains(log, "flow_schema=new priority_level=one +999 rejects") {
+		t.Fatalf("first-seen 0->999 spike dropped instead of reported:\n%s", log)
 	}
 }

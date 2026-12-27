@@ -100,12 +100,14 @@ func TestLivenessFallbacks(t *testing.T) {
 		t.Fatalf("empty root Fallbacks() = %v, want [%p]", fbs, root.Fallback())
 	}
 
-	// Child with no loops + empty root: root+children have 0 loops total,
-	// so root's own fallback represents the scope.
+	// Child with no loops + empty root: root has attached children so it
+	// recurses into childNoLoop (whose fallback beat is what Heartbeat(ctx)
+	// inside that child actually stamps — returning root.Fallback() would
+	// falsely report 503 after 15m when all children are bare-Heartbeat loopers).
 	childNoLoop := NewLiveness()
 	root.Attach(childNoLoop)
-	if fbs := root.Fallbacks(); len(fbs) != 1 || fbs[0] != root.Fallback() {
-		t.Fatalf("root+empty child Fallbacks() = %v, want [%p]", fbs, root.Fallback())
+	if fbs := root.Fallbacks(); len(fbs) != 1 || fbs[0] != childNoLoop.Fallback() {
+		t.Fatalf("root+empty child Fallbacks() = %v, want [%p]", fbs, childNoLoop.Fallback())
 	}
 
 	// Add a second child WITH a loop: now root has childLoops > 0, so

@@ -69,6 +69,7 @@ type Probe struct {
 	largeKeysRows []largeKeyRow
 	largeKeysSeen bool
 
+	slotDropMu     sync.Mutex
 	slotDropStreak map[string]int
 
 	// preparedXactRolledBack is the lifetime count behind

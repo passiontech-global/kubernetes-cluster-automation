@@ -229,7 +229,11 @@ func (c *AuditGuardCheck) Run(ctx context.Context) {
 	}
 	if fi, err := os.Lstat(activeReal); err == nil && fi.Mode().IsRegular() {
 		if fi.Size() > auditActiveTruncateBytes && freeAfter < auditFSFreeTruncateRatio {
-			if err := os.Truncate(activeReal, 0); err != nil {
+			if c.activeLogOpenedWithoutAppend(activeReal) {
+				c.d.State.AppendLog(fmt.Sprintf(
+					"suspect: audit-log %s open without O_APPEND — skipping in-place truncate to avoid sparse file",
+					activeReal))
+			} else if err := os.Truncate(activeReal, 0); err != nil {
 				c.d.State.AppendLog(fmt.Sprintf("suspect: audit-log truncate %s failed: %v", activeReal, err))
 			} else {
 				truncated = true
@@ -354,6 +358,64 @@ type rotatedAuditFile struct {
 	modTime int64
 }
 
+func (c *AuditGuardCheck) activeLogOpenedWithoutAppend(activeReal string) bool {
+	pid := c.d.FindProcByCommInCgroup("kube-apiserver", cdeps.K0sControllerCgroupSubstr)
+	if pid == 0 {
+		return false
+	}
+	fdDir := c.d.Proc.File(pid, "fd")
+	entries, err := os.ReadDir(fdDir)
+	if err != nil {
+		return false
+	}
+	// Strip HostRoot prefix when matching against host-namespace /proc/<pid>/fd targets.
+	hostTarget := activeReal
+	if hr := filepath.Clean(c.d.Cfg.HostRoot); hr != "" && hr != "/" {
+		if rest, ok := strings.CutPrefix(activeReal, hr+string(filepath.Separator)); ok {
+			hostTarget = string(filepath.Separator) + rest
+		}
+	}
+	const oAppendFlag = 0o2000 // Linux O_APPEND octal bit in /proc/<pid>/fdinfo/<fd> flags
+	for _, ent := range entries {
+		link, lerr := os.Readlink(filepath.Join(fdDir, ent.Name()))
+		if lerr != nil || (link != activeReal && link != hostTarget) {
+			continue
+		}
+		info, rerr := os.ReadFile(c.d.Proc.File(pid, "fdinfo", ent.Name()))
+		if rerr != nil {
+			continue
+		}
+		for line := range strings.SplitSeq(string(info), "\n") {
+			if rest, ok := strings.CutPrefix(line, "flags:"); ok {
+				flags, perr := strconv.ParseUint(strings.TrimSpace(rest), 8, 64)
+				if perr == nil && flags&oAppendFlag == 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isRotatedAuditName(name, activeBase string) bool {
+	if name == activeBase {
+		return false
+	}
+	if matched, _ := filepath.Match("audit-*.log*", name); matched {
+		return true
+	}
+	if strings.HasPrefix(name, activeBase+".") {
+		return true
+	}
+	if ext := filepath.Ext(activeBase); ext != "" {
+		stem := strings.TrimSuffix(activeBase, ext)
+		if stem != "" && strings.HasPrefix(name, stem+"-") {
+			return true
+		}
+	}
+	return false
+}
+
 func scanAuditDir(dir, activeBase string) (dirBytes int64, rotated []rotatedAuditFile, activeSize int64, err error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -372,7 +434,7 @@ func scanAuditDir(dir, activeBase string) (dirBytes int64, rotated []rotatedAudi
 			activeSize = sz
 			continue
 		}
-		if matched, _ := filepath.Match("audit-*.log*", name); matched {
+		if isRotatedAuditName(name, activeBase) {
 			rotated = append(rotated, rotatedAuditFile{
 				name:    name,
 				modTime: fi.ModTime().UnixNano(),

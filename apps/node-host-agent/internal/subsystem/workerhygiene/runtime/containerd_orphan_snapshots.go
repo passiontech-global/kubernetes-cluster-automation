@@ -51,6 +51,8 @@ const (
 	metaDBCopyAttempts             = 3 // initial copy + up to 2 retries on mid-copy change
 	orphanSnapshotScanInterval     = 15 * time.Minute
 	orphanSnapshotPressureInterval = 5 * time.Minute
+	orphanSnapshotLargeMetaDBBytes = int64(32 << 20) // >32MiB metadata.db skips 5m pressure fast-copy
+	staleMetaDBTempMaxAge          = 10 * time.Minute
 )
 
 type metaDBCacheKey struct {
@@ -100,10 +102,18 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 	}
 	now := c.d.Cfg.Seams.Host.Clock.Now()
 	snapRoot := c.d.Cfg.Disk.WLayerSnapshotsDir
+	metaPath := c.MetaDBPath
+	if metaPath == "" && snapRoot != "" {
+		metaPath = filepath.Join(filepath.Dir(filepath.Clean(snapRoot)), "metadata.db")
+	}
+	// Avoid copying a large (up to 256MiB) metadata.db every 5m when disk is
+	// already >80% full: allow the 5m pressure fast-path only when metadata.db
+	// is small (<=32MiB) or unchanged from cache.
 	due := c.lastScan.IsZero() || now.Sub(c.lastScan) >= orphanSnapshotScanInterval
 	pressureDue := !c.lastScan.IsZero() &&
 		now.Sub(c.lastScan) >= orphanSnapshotPressureInterval &&
-		c.d.DiskUsageAboveWatermark(snapRoot)
+		c.d.DiskUsageAboveWatermark(snapRoot) &&
+		c.allowPressureMetaDBCopy(metaPath)
 	canPruneFollowup := c.d.Cfg.Disk.OrphanSnapshotPruneEnabled &&
 		len(c.prevOrphans) > 0 &&
 		c.d.State.RateOK("last-orphan-snapshot-prune", orphanSnapshotPruneCooldown) &&
@@ -112,6 +122,13 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 		c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "ok")
 		return
 	}
+	// Sweep any stale `.nha-snap-meta-*.db` / `nha-snap-meta-*.db` temp files
+	// stranded by a prior crash/SIGKILL before starting a new scan.
+	metaDir := ""
+	if metaPath != "" {
+		metaDir = filepath.Dir(metaPath)
+	}
+	sweepStaleMetaDBTempFiles(now, c.d.Cfg.WatchdogStateDir, metaDir, os.TempDir())
 	entries, err := os.ReadDir(snapRoot)
 	if err != nil {
 		c.prevOrphans = nil
@@ -179,7 +196,6 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 		return
 	}
 
-	metaPath := c.MetaDBPath
 	if metaPath == "" {
 		metaPath = filepath.Join(filepath.Dir(filepath.Clean(snapRoot)), "metadata.db")
 	}
@@ -299,6 +315,32 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 	c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "ok")
 }
 
+func (c *OrphanContainerdSnapshotsCheck) allowPressureMetaDBCopy(metaPath string) bool {
+	if metaPath == "" {
+		return true
+	}
+	fi, err := os.Stat(metaPath)
+	if err != nil {
+		return true
+	}
+	if fi.Size() <= orphanSnapshotLargeMetaDBBytes {
+		return true
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Dev != 0 && st.Ino != 0 {
+		key := metaDBCacheKey{
+			path:      metaPath,
+			dev:       st.Dev,
+			ino:       st.Ino,
+			size:      fi.Size(),
+			mtimeNano: fi.ModTime().UnixNano(),
+		}
+		if key == c.cachedMetaKey && c.cachedMetaIDs != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *OrphanContainerdSnapshotsCheck) setGauges(bytes int64, count int) {
 	if c.d.OrphanSnapshotBytes != nil {
 		c.d.OrphanSnapshotBytes.Set(float64(bytes))
@@ -409,6 +451,42 @@ func isNumericID(name string) bool {
 // opens the copy read-only via bbolt, and collects every live numeric
 // snapshot ID across all containerd namespaces (`v1` -> `snapshots` ->
 // `<key>` -> `id` uvarint). Fail-closed on any error or corruption.
+// sweepStaleMetaDBTempFiles removes leftover `.nha-snap-meta-*.db` /
+// `nha-snap-meta-*.db` scratch copies older than staleMetaDBTempMaxAge left
+// behind by an earlier process crash or SIGKILL.
+func sweepStaleMetaDBTempFiles(now time.Time, dirs ...string) {
+	seen := make(map[string]bool, len(dirs))
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		clean := filepath.Clean(dir)
+		if seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		ents, err := os.ReadDir(clean)
+		if err != nil {
+			continue
+		}
+		for _, ent := range ents {
+			if ent.IsDir() {
+				continue
+			}
+			name := ent.Name()
+			if !(strings.HasPrefix(name, ".nha-snap-meta-") || strings.HasPrefix(name, "nha-snap-meta-")) ||
+				!strings.HasSuffix(name, ".db") {
+				continue
+			}
+			fi, ierr := ent.Info()
+			if ierr != nil || now.Sub(fi.ModTime()) < staleMetaDBTempMaxAge {
+				continue
+			}
+			_ = os.Remove(filepath.Join(clean, name))
+		}
+	}
+}
+
 func defaultStatfsAvailBytes(dir string) (uint64, error) {
 	var st unix.Statfs_t
 	if err := unix.Statfs(dir, &st); err != nil {

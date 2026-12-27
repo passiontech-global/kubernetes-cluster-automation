@@ -308,11 +308,15 @@ func (r *Runner) updateNeighborTable(ctx context.Context) {
 		}
 		pressured := fill >= neighFillRatio || pending
 		if pressured {
-			// RateTrySpend not RateOK+RateSpend: check-and-spend must
-			// be one atomic budget decision (the conntrack parity).
-			if r.deps.Store.RateTrySpend("last-neigh-bump-"+fam.name, neighBumpEvery) {
+			if r.holdLocalAction(ctx) {
+				logger().Info("neighbor: gc_thresh bump held during cluster maintenance",
+					"family", fam.name)
+			} else if r.deps.Store.RateTrySpend("last-neigh-bump-"+fam.name, neighBumpEvery) {
+				// RateTrySpend not RateOK+RateSpend: check-and-spend must
+				// be one atomic budget decision (the conntrack parity).
 				r.bumpNeighborGC(ctx, fam, entries, thresh3)
 				delete(r.neigh, fam.name)
+				pending = false
 				// Re-read fill against the newly raised gc_thresh3 so
 				// maybeFlushNeighbor and neighPinned never evaluate a
 				// pre-bump fill against the stale ceiling.
@@ -423,6 +427,11 @@ func (r *Runner) maybeFlushNeighbor(ctx context.Context, fam neighFamily,
 	}
 	if atCeiling && cooldown > neighFlushCeilingCooldown {
 		cooldown = neighFlushCeilingCooldown
+	}
+	if r.holdLocalAction(ctx) {
+		logger().Info("neighbor: flush guard held during cluster maintenance",
+			"family", fam.name)
+		return -1
 	}
 	if !r.deps.Store.RateTrySpend("last-neigh-flush-"+fam.name, cooldown) {
 		return -1 // flush on cooldown — caller keeps prior fill

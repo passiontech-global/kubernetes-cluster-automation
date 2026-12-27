@@ -128,12 +128,23 @@ func isGrepNoEntries(out string, err error) bool {
 // whose MESSAGE matches pattern.
 func (d *Deps) JournalTextGrep(ctx context.Context, since time.Time,
 	pattern string) (string, error) {
-	out, err := d.journalGrepRead(ctx, d.Cfg.JournalUnit, since, pattern)
+	return d.JournalTextGrepUnit(ctx, d.Cfg.JournalUnit, since, pattern)
+}
+
+// JournalTextGrepUnit runs a filtered journald read against a specific
+// systemd unit (e.g. kine.service for standalone kine hosts) using the
+// same blindness accounting and error contract as JournalTextGrep.
+func (d *Deps) JournalTextGrepUnit(ctx context.Context, unit string,
+	since time.Time, pattern string) (string, error) {
+	if unit == "" {
+		unit = d.Cfg.JournalUnit
+	}
+	out, err := d.journalGrepRead(ctx, unit, since, pattern)
 	d.noteJournalRead(ctx, out, err)
 	if err != nil {
 		d.State.AppendLogWarn(fmt.Sprintf(
 			"controllerhygiene: journal read failed (unit=%s): %v — journal checks see 0 hits",
-			d.Cfg.JournalUnit, err))
+			unit, err))
 		return "", err
 	}
 	return out, nil

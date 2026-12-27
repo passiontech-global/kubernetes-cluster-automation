@@ -67,6 +67,9 @@ func (d *Deps) psqlExecArgsDB(pg, user, db string, interactive bool,
 	if d.explicitPGSSLMode() != "" {
 		envVars = append(envVars, "PGSSLMODE")
 	}
+	if d.explicitPGSSLRootCert() != "" {
+		envVars = append(envVars, "PGSSLROOTCERT")
+	}
 	envVars = append(envVars, envForward...)
 	cmd := make([]string, 0, 7+len(extra))
 	cmd = append(cmd, "psql", "-h", "127.0.0.1", "-U", user, "-d", db)
@@ -143,12 +146,27 @@ func WithPGSSLMode(env []string, mode string) []string {
 	return append(out, "PGSSLMODE="+mode)
 }
 
+// WithPGSSLRootCert returns a copy of env with PGSSLROOTCERT=cert set
+// (replacing any prior PGSSLROOTCERT entry).
+func WithPGSSLRootCert(env []string, cert string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, "PGSSLROOTCERT=") {
+			out = append(out, kv)
+		}
+	}
+	return append(out, "PGSSLROOTCERT="+cert)
+}
+
 // PsqlQueryEnv is PsqlPassEnv plus the query PGOPTIONS statement_timeout
-// bound derived from CmdTimeout (and PGSSLMODE when explicitly configured).
+// bound derived from CmdTimeout (and PGSSLMODE/PGSSLROOTCERT when configured).
 func (d *Deps) PsqlQueryEnv(pass, appName string) []string {
 	env := append(PsqlPassEnv(pass, appName), "PGOPTIONS="+d.queryPGOptions())
 	if m := d.explicitPGSSLMode(); m != "" {
 		env = append(env, "PGSSLMODE="+m)
+	}
+	if rc := d.explicitPGSSLRootCert(); rc != "" {
+		env = append(env, "PGSSLROOTCERT="+rc)
 	}
 	return env
 }
@@ -178,6 +196,9 @@ func (d *Deps) PsqlMaintEnv(pass, appName string) []string {
 	env := append(PsqlPassEnv(pass, appName), "PGOPTIONS="+d.maintPGOptions())
 	if m := d.explicitPGSSLMode(); m != "" {
 		env = append(env, "PGSSLMODE="+m)
+	}
+	if rc := d.explicitPGSSLRootCert(); rc != "" {
+		env = append(env, "PGSSLROOTCERT="+rc)
 	}
 	return env
 }
@@ -421,6 +442,9 @@ func (d *Deps) holdAdvisoryLock(ctx context.Context, pg, user, pass,
 				"PGOPTIONS="+d.holdPGOptions())
 			if m := d.explicitPGSSLMode(); m != "" {
 				holdEnv = append(holdEnv, "PGSSLMODE="+m)
+			}
+			if rc := d.explicitPGSSLRootCert(); rc != "" {
+				holdEnv = append(holdEnv, "PGSSLROOTCERT="+rc)
 			}
 			holdOut, holdErr = d.Cfg.Run(hctx,
 				holdEnv,

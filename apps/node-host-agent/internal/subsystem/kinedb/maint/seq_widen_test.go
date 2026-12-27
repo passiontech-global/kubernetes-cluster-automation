@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb/kdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
@@ -167,5 +168,30 @@ func TestSeqWidenInt4ColumnWarnsP0WithoutAlterTable(t *testing.T) {
 	}
 	if !foundP0 {
 		t.Fatalf("expected P0 CRITICAL note for int4 >= 50%%, got: %v", res.notes)
+	}
+}
+
+// P2: checkAndWidenSequence ALTER SEQUENCE must serialize under MaintMu.
+func TestSeqWidenSerializedUnderMaintMu(t *testing.T) {
+	k, fr, _ := fixture(t, []testutil.ExecRule{
+		{Substr: "pg_sequences", Out: "20|kine_id_seq\n1500000000|2147483647|integer\n"},
+		{Substr: "ALTER SEQUENCE", Out: "ALTER SEQUENCE\n"},
+	})
+	k.d.MaintMu.Lock()
+	done := make(chan struct{})
+	res := &Result{}
+	go func() {
+		defer close(done)
+		k.checkAndWidenSequence(context.Background(), "pg", "postgres", "secret", res, func(string) {})
+	}()
+	time.Sleep(25 * time.Millisecond)
+	if fr.Ran("ALTER SEQUENCE") {
+		k.d.MaintMu.Unlock()
+		t.Fatalf("checkAndWidenSequence ran ALTER SEQUENCE while MaintMu was held:\n%s", fr.Joined())
+	}
+	k.d.MaintMu.Unlock()
+	<-done
+	if !res.seqWidened {
+		t.Fatalf("expected seqWidened=true after MaintMu released, notes=%v", res.notes)
 	}
 }

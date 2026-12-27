@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb/kdeps"
 )
@@ -56,26 +57,55 @@ func (p *Probe) hygieneSeqScan(ctx context.Context, pg, user, pass string,
 	}
 	note(fmt.Sprintf("seq-tup-read +%d>%d between probes — planner fell back to seq scan; ANALYZE %s",
 		delta, seqTupReadDeltaMax, p.d.Cfg.Table))
-	if !p.d.GuardRateTrySpend(kineAnalyzeFile, kineAnalyzeBudget) {
+	if !p.d.State.RateOK(kineAnalyzeFile, kineAnalyzeBudget) {
 		note("kine-analyze cooldown (<30m)")
 		return
 	}
-	t0 := p.d.Cfg.Clock.Now()
-	if _, aerr := p.d.ExecLongEnv(ctx, p.d.PsqlMaintEnv(pass, kdeps.AppNameProbe), p.d.PsqlMaintArgs(pg, user, false,
-		"-qc", "ANALYZE "+kdeps.SQLIdent(p.d.Cfg.Table)), ""); aerr != nil {
-		if p.d.LongBudgetExceeded(t0, aerr) {
-			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), p.d.Cfg.CmdTimeout)
-			n, rerr := p.d.ReapOrphanedMaintSessions(rctx, pg, user, pass, kdeps.AppNameProbe)
-			rcancel()
-			if rerr != nil {
-				note(fmt.Sprintf("orphan-reap-fail: %v", rerr))
-			} else if n > 0 {
-				note(fmt.Sprintf("terminated %d orphaned probe analyze backend(s) after exec timeout", n))
-				logger().Warn("kinedb: terminated orphaned probe analyze backends after exec timeout",
-					"count", n)
-			}
+	// Serialize ANALYZE under MaintMu + shared advisory lock 20260921
+	// (matching deadTupleVacuum) so it never contends with compact/maint
+	// VACUUM/REINDEX/pg_repack sessions; skip without burning cooldown
+	// when the advisory lock is busy.
+	script := kdeps.WrapAdvisoryLockScript(p.d.Cfg.AdvisoryLockID, "ks_locked",
+		fmt.Sprintf("ANALYZE %s;\n", kdeps.SQLIdent(p.d.Cfg.Table)))
+	var (
+		t0      = p.d.Cfg.Clock.Now()
+		sout    string
+		aerr    error
+		skipped bool
+	)
+	p.d.WithMaintLock(func() {
+		if !p.d.State.RateOK(kineAnalyzeFile, kineAnalyzeBudget) {
+			skipped = true
+			note("kine-analyze cooldown (<30m)")
+			return
 		}
+		t0 = p.d.Cfg.Clock.Now()
+		sout, aerr = p.d.PsqlScript(ctx, pg, user, pass, kdeps.AppNameProbe, script)
+	})
+	if skipped {
+		return
+	}
+	if aerr != nil && p.d.LongBudgetExceeded(t0, aerr) {
+		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), p.d.Cfg.CmdTimeout)
+		n, rerr := p.d.ReapOrphanedMaintSessions(rctx, pg, user, pass, kdeps.AppNameProbe)
+		rcancel()
+		if rerr != nil {
+			note(fmt.Sprintf("orphan-reap-fail: %v", rerr))
+		} else if n > 0 {
+			note(fmt.Sprintf("terminated %d orphaned probe analyze backend(s) after exec timeout", n))
+			logger().Warn("kinedb: terminated orphaned probe analyze backends after exec timeout",
+				"count", n)
+		}
+	}
+	if !strings.Contains(sout, kdeps.LockBusyMarker) {
+		p.d.GuardRateSpend(kineAnalyzeFile)
+	}
+	switch {
+	case aerr != nil:
 		note(fmt.Sprintf("kine-analyze-fail: %v", aerr))
+		return
+	case strings.Contains(sout, kdeps.LockBusyMarker):
+		note("kine-analyze lock busy (compact/maint running)")
 		return
 	}
 	h.analyzeFired = true

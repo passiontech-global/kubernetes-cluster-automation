@@ -134,10 +134,12 @@ func (c *Collector) probeFSResult(mount string) fsProbe {
 	if leader {
 		go func() {
 			var r fsResult
+			defer func() {
+				c.fs.probeDone(mount)
+				flight.res = r
+				close(flight.done) // wakes every sharer, not just one
+			}()
 			r.err = c.cfg.statfsFn(mount, &r.st)
-			c.fs.probeDone(mount)
-			flight.res = r
-			close(flight.done) // wakes every sharer, not just one
 		}()
 	}
 
@@ -268,7 +270,13 @@ func (c *Collector) collectFilesystem(ch chan<- prometheus.Metric, sc scrapeCtx)
 	if sc.fs == nil {
 		return
 	}
+	seen := make(map[string]bool, len(c.cfg.FilesystemTargets))
 	for _, mount := range c.cfg.FilesystemTargets {
+		lbl := sanitizeMetricLabel(mount)
+		if seen[lbl] {
+			continue
+		}
+		seen[lbl] = true
 		pr, probed := sc.fs[mount]
 		if !probed {
 			continue

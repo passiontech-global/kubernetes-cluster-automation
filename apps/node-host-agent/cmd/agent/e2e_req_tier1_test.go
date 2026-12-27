@@ -2247,6 +2247,8 @@ exit 0
 			deadUID := "dead0000-1111-2222-3333-444444444444"
 			deadMount := filepath.Join(sb.kubeletPods, deadUID, "volumes", "kubernetes.io~empty-dir", "cache")
 			_ = os.MkdirAll(deadMount, 0o755)
+			oldMT := time.Now().Add(-45 * time.Minute)
+			_ = os.Chtimes(filepath.Join(sb.kubeletPods, deadUID), oldMT, oldMT)
 			_ = os.WriteFile(sb.envMap["NODE_HOST_AGENT_MOUNTINFO_FILE"],
 				[]byte(fmt.Sprintf("201 1 8:1 / %s rw,relatime - tmpfs tmpfs rw\n", deadMount)), 0o644)
 
@@ -2384,6 +2386,8 @@ exit 0
 			deadUID := "dead0002-1111-2222-3333-444444444444"
 			deadMount := filepath.Join(sb.kubeletPods, deadUID, "volumes", "kubernetes.io~empty-dir", "cache")
 			_ = os.MkdirAll(deadMount, 0o755)
+			oldMT := time.Now().Add(-45 * time.Minute)
+			_ = os.Chtimes(filepath.Join(sb.kubeletPods, deadUID), oldMT, oldMT)
 			_ = os.WriteFile(sb.envMap["NODE_HOST_AGENT_MOUNTINFO_FILE"],
 				[]byte(fmt.Sprintf("204 1 8:1 / %s rw,relatime - tmpfs tmpfs rw\n", deadMount)), 0o644)
 
@@ -2434,6 +2438,8 @@ exit 0
 			deadUID := "dead0003-1111-2222-3333-444444444444"
 			deadMount := filepath.Join(sb.kubeletPods, deadUID, "volumes", "kubernetes.io~empty-dir", "cache")
 			_ = os.MkdirAll(deadMount, 0o755)
+			oldMT := time.Now().Add(-45 * time.Minute)
+			_ = os.Chtimes(filepath.Join(sb.kubeletPods, deadUID), oldMT, oldMT)
 			_ = os.WriteFile(sb.envMap["NODE_HOST_AGENT_MOUNTINFO_FILE"],
 				[]byte(fmt.Sprintf("205 1 8:1 / %s rw,relatime - tmpfs tmpfs rw\n", deadMount)), 0o644)
 

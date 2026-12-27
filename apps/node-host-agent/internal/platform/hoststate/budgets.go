@@ -315,15 +315,18 @@ func (s *Store) ConfirmMarker(marker string, minAge time.Duration) (firstSeen, c
 	if s == nil || s.shared == nil {
 		return false, false
 	}
-	// Epoch (not os.Stat) so a marker whose disk write hit
-	// ENOSPC/EROFS still counts as seen — the RAM fallback table is
-	// part of the same state contract, and os.Stat alone would
-	// report first-seen again and double-spend the marker.
-	if s.Epoch(filepath.Join(s.Dir, marker)) == 0 {
-		s.RateSpend(marker)
+	s.shared.mu.Lock()
+	defer s.shared.mu.Unlock()
+	cleanDir := filepath.Clean(s.Dir)
+	epoch := s.Epoch(filepath.Join(s.Dir, marker))
+	if ram := s.shared.lastSpent[rateSpendKey(cleanDir, marker)]; ram > epoch {
+		epoch = ram
+	}
+	if epoch == 0 {
+		s.rateSpendInLocked(s.Dir, marker)
 		return true, false
 	}
-	return false, s.RateOK(marker, minAge)
+	return false, s.rateOKInLocked(s.Dir, marker, minAge)
 }
 
 func (s *Store) collectMarkerCandidates(prefix string) map[string]struct{} {

@@ -280,9 +280,12 @@ func (c *CSIGlobalMountCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			continue
 		}
 		cdKey := csiGlobalMountCooldownPrefix + gm.key
-		if !c.d.State.RateOK(cdKey, csiGlobalMountUnmountCooldown) {
+		// Spend cooldown atomically BEFORE exec so persistent umount failures
+		// cannot trigger a 2m retry storm.
+		if !c.d.State.RateTrySpend(cdKey, csiGlobalMountUnmountCooldown) {
 			continue
 		}
+		unmounted++
 		out, uerr := c.d.LazyUmount(ctx, gm.mount)
 		if uerr != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
@@ -290,9 +293,7 @@ func (c *CSIGlobalMountCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				wdeps.CheckCSIGlobalMount, gm.mount, uerr, strings.TrimSpace(out)))
 			continue
 		}
-		unmounted++
 		remaining--
-		c.d.State.RateSpend(cdKey)
 		c.d.State.ClearBudget(csiGlobalMountMarkerPrefix + gm.key)
 		c.d.State.AppendLog(fmt.Sprintf(
 			"ACTION: %s umount -l stale globalmount %s (driver=%s)",

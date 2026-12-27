@@ -6,6 +6,7 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -18,8 +19,10 @@ import (
 
 // reapSynSent destroys wedged SYN_SENT sockets per netns — each
 // rep pid's census count gates its own destroy pass inside that
-// netns, bounded by the floor and the kill knob.
-func (c *EphemeralPortsCheck) reapSynSent(ctx context.Context, e *wdeps.CycleEnv, synSentByRep map[int]int) {
+// netns, bounded by the floor and the kill knob. Re-verifies
+// /proc/<rep>/ns/net against repNetns[rep] immediately before
+// SOCK_DESTROY so a recycled PID cannot enter an unrelated netns.
+func (c *EphemeralPortsCheck) reapSynSent(ctx context.Context, e *wdeps.CycleEnv, synSentByRep map[int]int, repNetns map[int]string) {
 	if !c.d.Cfg.Wave2.SynSentKillEnabled {
 		return
 	}
@@ -34,6 +37,15 @@ func (c *EphemeralPortsCheck) reapSynSent(ctx context.Context, e *wdeps.CycleEnv
 	for rep, synSent := range synSentByRep {
 		if synSent < synSentKillFloor {
 			continue
+		}
+		if wantNS := repNetns[rep]; wantNS != "" {
+			curNS, err := os.Readlink(c.d.Proc.File(rep, "ns", "net"))
+			if err != nil || curNS != wantNS {
+				c.d.State.AppendLog(fmt.Sprintf(
+					"suspect: ephemeral-port-pressure skip netns(pid=%d) syn_sent destroy — netns inode changed (%q -> %q)",
+					rep, wantNS, curNS))
+				continue
+			}
 		}
 		if !holdChecked {
 			holdChecked = true

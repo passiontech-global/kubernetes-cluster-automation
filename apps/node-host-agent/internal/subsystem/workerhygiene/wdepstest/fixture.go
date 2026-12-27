@@ -489,13 +489,29 @@ func (f *Fixture) Bind(d *wdeps.Deps) {
 	}
 	// The single Ctr exec seam — record the argv like the systemd
 	// fake does (SDRan substring assertions keep working on the
-	// joined command line) and succeed quietly, the same default
-	// the old CtrRmIngest stub carried. Tests needing exec
-	// failures or argv inspection re-stub Seams.Ctr.Exec.
+	// joined command line) and succeed quietly. For gRPC-only content
+	// operations (Content.Abort, Content.ListStatuses, synchronous GC),
+	// record synthetic gRPC markers into SDCmds so tests inspect them
+	// without invoking nonexistent `ctr` CLI subcommands.
 	d.Cfg.Seams.Ctr.Exec = func(_ context.Context, argv ...string) error {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.SDCmds = append(f.SDCmds, append([]string(nil), argv...))
+		return nil
+	}
+	d.Cfg.Seams.Ctr.RmIngestFn = func(_ context.Context, ref string) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.SDCmds = append(f.SDCmds, []string{"ctr-grpc", "content.Abort", ref})
+		return nil
+	}
+	d.Cfg.Seams.Ctr.ListActiveIngestsFn = func(context.Context) (map[string]bool, error) {
+		return map[string]bool{}, nil
+	}
+	d.Cfg.Seams.Ctr.PruneContentFn = func(context.Context) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.SDCmds = append(f.SDCmds, []string{"ctr-grpc", "leases.Delete(sync)"})
 		return nil
 	}
 }

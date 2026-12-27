@@ -13,6 +13,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/binary"
+	"encoding/pem"
 	"errors"
 	"io"
 	"math/big"
@@ -1648,5 +1649,133 @@ func TestHoldAdvisoryLockWireBoundedCloseOnQueryTimeout(t *testing.T) {
 	}
 	if elapsed > pgWireDialTimeout+2*time.Second {
 		t.Fatalf("holdAdvisoryLockWire took %v — conn.Close was not bounded", elapsed)
+	}
+}
+
+// P2: pgPoolDB racing Close() must not install/leak a stale pool built before
+// Close() incremented pgGen, while still allowing a clean restart after Close().
+func TestPGPoolDBClosedDoesNotLeakPool(t *testing.T) {
+	srv := startFakePG(t, func(_, _ string) fakePGReply {
+		return fakePGReply{cols: []string{"ok"}, rows: [][]string{{"1"}}}
+	})
+	fr := testutil.NewFakeExec()
+	d := wireDepsFixture(t, srv.lis.Addr().String(), fr)
+
+	if _, err := d.pgPoolDB(srv.lis.Addr().String(), pgWireDatabase, "postgres", "pw", AppNameProbe, false, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Race pgPoolDB calls against Close() under -race; final Close() must leave 0 pools.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				_, _ = d.pgPoolDB(srv.lis.Addr().String(), pgWireDatabase, "postgres", "pw-race", AppNameProbe, false, false)
+			}
+		}()
+	}
+	for range 5 {
+		d.Close()
+		time.Sleep(time.Millisecond)
+	}
+	wg.Wait()
+	d.Close()
+
+	d.pgMu.Lock()
+	leaked := len(d.pgPools)
+	genAfterClose := d.pgGen
+	d.pgMu.Unlock()
+	if leaked != 0 || genAfterClose == 0 {
+		t.Fatalf("after Close(): pgGen=%d leakedPools=%d want (>0, 0)", genAfterClose, leaked)
+	}
+
+	// Clean restart after Close() still works and installs a fresh pool.
+	if p, err := d.pgPoolDB(srv.lis.Addr().String(), pgWireDatabase, "postgres", "pw-restart", AppNameProbe, false, false); err != nil || p == nil {
+		t.Fatalf("pgPoolDB after Close() clean restart failed: pool=%v err=%v", p, err)
+	}
+	d.Close()
+}
+
+// P2: PGSSLROOTCERT set in stack .env (not process env) must be passed to
+// pgx.ParseConfig (verifying server TLS certs against the CA), evict cached
+// pools on change, and propagate to CLI psql env/argv helpers.
+func TestPGWireHonorsEnvFilePGSSLRootCert(t *testing.T) {
+	ctx := context.Background()
+	makeSelfSigned := func(cn string) (*tls.Config, string) {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(1),
+			Subject:               pkix.Name{CommonName: cn},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              time.Now().Add(time.Hour),
+			IsCA:                  true,
+			BasicConstraintsValid: true,
+			KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		caPath := filepath.Join(t.TempDir(), cn+".crt")
+		if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return &tls.Config{
+			Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+		}, caPath
+	}
+
+	tlsCfg, goodCA := makeSelfSigned("pg-good-ca")
+	_, wrongCA := makeSelfSigned("pg-wrong-ca")
+
+	tlsSrv := startFakePGWithTLS(t, tlsCfg, true, func(_, _ string) fakePGReply {
+		return fakePGReply{cols: []string{"ok"}, rows: [][]string{{"verified-ok"}}}
+	})
+
+	envPath := filepath.Join(t.TempDir(), ".env")
+	if err := os.WriteFile(envPath, []byte(
+		"POSTGRES_USER=postgres\nPOSTGRES_PASSWORD=pw\n"+
+			"PGSSLMODE=verify-ca\nPGSSLROOTCERT="+goodCA+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fr := testutil.NewFakeExec(testutil.ExecRule{Substr: "-tA -v ON_ERROR_STOP=1 -f -", Out: "cli-fallback\n"})
+	d := wireDepsFixture(t, tlsSrv.lis.Addr().String(), fr)
+	d.Cfg.EnvFile = envPath
+
+	// Good CA in .env -> verify-ca succeeds over pgwire without CLI fallback.
+	out, err := d.PsqlQuery(ctx, "pg", "postgres", "pw", AppNameProbe, "SELECT 1")
+	if err != nil || out != "verified-ok\n" || fr.Count() != 0 {
+		t.Fatalf("verify-ca with matching .env PGSSLROOTCERT = (%q, %v) cli=%d", out, err, fr.Count())
+	}
+
+	// CLI helpers forward PGSSLROOTCERT too.
+	args := strings.Join(d.PsqlMaintArgs("pg", "postgres", false, "-qc", "select 1"), " ")
+	if !strings.Contains(args, "-e PGSSLROOTCERT") {
+		t.Fatalf("PsqlMaintArgs missing -e PGSSLROOTCERT: %s", args)
+	}
+	if !slices.Contains(d.PsqlQueryEnv("pw", AppNameProbe), "PGSSLROOTCERT="+goodCA) {
+		t.Fatalf("PsqlQueryEnv missing PGSSLROOTCERT=%s: %v", goodCA, d.PsqlQueryEnv("pw", AppNameProbe))
+	}
+
+	// Switch .env PGSSLROOTCERT to wrong CA -> pool evicts and TLS verification rejects cert.
+	if err := os.WriteFile(envPath, []byte(
+		"POSTGRES_USER=postgres\nPOSTGRES_PASSWORD=pw\n"+
+			"PGSSLMODE=verify-ca\nPGSSLROOTCERT="+wrongCA+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Ensure mtime/inode changes for FileStatKey cache invalidation.
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(envPath, future, future)
+
+	out, err = d.PsqlQuery(ctx, "pg", "postgres", "pw", AppNameProbe, "SELECT 1")
+	if err != nil || out != "cli-fallback\n" || fr.Count() != 1 {
+		t.Fatalf("verify-ca with wrong .env PGSSLROOTCERT should reject TLS and fall back: out=%q err=%v cli=%d", out, err, fr.Count())
 	}
 }

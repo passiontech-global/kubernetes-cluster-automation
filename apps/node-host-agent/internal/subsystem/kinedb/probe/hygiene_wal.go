@@ -73,9 +73,6 @@ func (p *Probe) hygieneWALWithBatch(ctx context.Context, pg, user, pass string,
 	}
 	h.slotSeen = true // a successful empty read = no inactive slots
 	rows := parseSlotRows(out)
-	if p.slotDropStreak == nil {
-		p.slotDropStreak = make(map[string]int)
-	}
 	seenCritical := make(map[string]bool, len(rows))
 	const slotDropNeedStreak = 2
 	for _, s := range rows {
@@ -88,8 +85,13 @@ func (p *Probe) hygieneWALWithBatch(ctx context.Context, pg, user, pass string,
 				continue
 			}
 			seenCritical[s.name] = true
+			p.slotDropMu.Lock()
+			if p.slotDropStreak == nil {
+				p.slotDropStreak = make(map[string]int)
+			}
 			p.slotDropStreak[s.name]++
 			streak := p.slotDropStreak[s.name]
+			p.slotDropMu.Unlock()
 			if streak < slotDropNeedStreak {
 				note(fmt.Sprintf("inactive slot %s pins %dB WAL (>%dGiB) — confirming (%d/%d)",
 					s.name, s.retained, slotRetainedDrop>>30, streak, slotDropNeedStreak))
@@ -104,7 +106,9 @@ func (p *Probe) hygieneWALWithBatch(ctx context.Context, pg, user, pass string,
 				"SELECT pg_drop_replication_slot(%s)", kdeps.SQLQuote(s.name))); derr != nil {
 				note(fmt.Sprintf("drop-slot-%s-fail: %v", s.name, derr))
 			} else {
+				p.slotDropMu.Lock()
 				delete(p.slotDropStreak, s.name)
+				p.slotDropMu.Unlock()
 				h.slotsDropped++
 				logger().Warn("kinedb: dropped inactive replication slot",
 					"slot", s.name, "retained_bytes", s.retained)
@@ -114,11 +118,13 @@ func (p *Probe) hygieneWALWithBatch(ctx context.Context, pg, user, pass string,
 				s.name, s.retained, slotRetainedWarn>>30))
 		}
 	}
+	p.slotDropMu.Lock()
 	for name := range p.slotDropStreak {
 		if !seenCritical[name] {
 			delete(p.slotDropStreak, name)
 		}
 	}
+	p.slotDropMu.Unlock()
 }
 
 // parseSlotRows parses the `name|bytes` rows of the inactive-slot

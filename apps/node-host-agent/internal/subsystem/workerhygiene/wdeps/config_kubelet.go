@@ -64,6 +64,12 @@ type KubeletConfig struct {
 	// mismatches host hardware and 0 live Guaranteed containers exist
 	// (also controllable via WD_SIG_KUBELET_CHECKPOINT_HEAL=on|off).
 	CheckpointHealEnabled bool
+	// KubeletConfigPath is the host kubelet configuration YAML read by
+	// Wave 3 shutdownGracePeriod and resolvConf posture checks.
+	KubeletConfigPath string
+	// LogindConfDir is the host /etc/systemd directory holding logind.conf
+	// and logind.conf.d/*.conf (default /host/etc/systemd in DaemonSet).
+	LogindConfDir string
 }
 
 func (k *KubeletConfig) applyDefaults() {
@@ -109,6 +115,12 @@ func (k *KubeletConfig) applyDefaults() {
 	if k.CertMinDays <= 0 {
 		k.CertMinDays = defaultKubeletCertMinDays
 	}
+	if k.KubeletConfigPath == "" {
+		k.KubeletConfigPath = "/host/var/lib/k0s/kubelet-config.yaml"
+	}
+	if k.LogindConfDir == "" {
+		k.LogindConfDir = "/host/etc/systemd"
+	}
 }
 
 // envKnobs returns the kubelet domain's NODE_HOST_AGENT_* env rows —
@@ -137,5 +149,9 @@ func (k *KubeletConfig) envKnobs(d EnvDeps) []envx.Knob {
 		envx.StringKnob(envnames.EnvKubeletDir, &k.KubeletDir,
 			d.PathJoin("/var/lib/k0s/kubelet")),
 		envx.BoolKnob(envnames.EnvKubeletCheckpointHeal, &k.CheckpointHealEnabled, false),
+		envx.StringKnob(envnames.EnvKubeletConfigPath, &k.KubeletConfigPath,
+			d.PathJoin("/var/lib/k0s/kubelet-config.yaml")),
+		envx.StringKnob(envnames.EnvLogindConfDir, &k.LogindConfDir,
+			d.PathJoin("/etc/systemd")),
 	}
 }

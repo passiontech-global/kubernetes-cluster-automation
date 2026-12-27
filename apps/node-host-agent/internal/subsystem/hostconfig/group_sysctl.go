@@ -103,40 +103,40 @@ func (c *cyc) t16Pairs() [][2]string {
 	// aio (compiled out leaves no sysctl node; an unconditional key
 	// would fail sysctl --system) — same gating as the conntrack
 	// pairs above.
-	if c.r.fileExists("/proc/sys/fs/aio-max-nr") ||
-		fileExistsNoRoot("/proc/sys/fs/aio-max-nr") {
+	if c.hostSysctlNodeExists("/proc/sys/fs/aio-max-nr") {
 		// kernel-resource-table-tuning: 4M slots — the 1M convergence value still starves
 		// nodes running many DB instances (ScyllaDB/MySQL/CNPG
 		// workers each hold aio contexts); collect_filefd_sockstat's
 		// runtime bump covers the gap before this sysctl lands.
 		p = append(p, [2]string{"fs.aio-max-nr", "4194304"})
 	}
+	// Wave 3 (#19): per-UID epoll watch headroom for dense Envoy/Fluent-Bit/
+	// kubelet nodes — same existence gate as aio/userns.
+	if c.hostSysctlNodeExists("/proc/sys/fs/epoll/max_user_watches") {
+		p = append(p, [2]string{"fs.epoll.max_user_watches", "1048576"})
+	}
 	// user-namespace headroom for rootless/containerd userns-remap
 	// workloads — same existence gate as aio (kernels compiled
 	// without USER_NS leave no sysctl node).
-	if c.r.fileExists("/proc/sys/user/max_user_namespaces") ||
-		fileExistsNoRoot("/proc/sys/user/max_user_namespaces") {
+	if c.hostSysctlNodeExists("/proc/sys/user/max_user_namespaces") {
 		p = append(p, [2]string{"user.max_user_namespaces", "65536"})
 	}
 	// sysctl-hardening: keyring quota headroom — a full keyring fails
 	// keyctl/add_key silently for new sessions.
-	if c.r.fileExists("/proc/sys/kernel/keys/root_maxkeys") ||
-		fileExistsNoRoot("/proc/sys/kernel/keys/root_maxkeys") {
+	if c.hostSysctlNodeExists("/proc/sys/kernel/keys/root_maxkeys") {
 		p = append(p,
 			[2]string{"kernel.keys.root_maxkeys", "1000000"},
 			[2]string{"kernel.keys.root_maxbytes", "25000000"},
 			[2]string{"kernel.keys.maxkeys", "100000"},
 			[2]string{"kernel.keys.maxbytes", "2500000"})
 	}
-	if c.r.fileExists("/proc/sys/net/netfilter/nf_conntrack_max") ||
-		fileExistsNoRoot("/proc/sys/net/netfilter/nf_conntrack_max") {
+	if c.hostSysctlNodeExists("/proc/sys/net/netfilter/nf_conntrack_max") {
 		p = append(p, [2]string{"net.netfilter.nf_conntrack_max",
 			strconv.FormatInt(c.conntrackMax(), 10)})
 	}
 	// sysctl-hardening: shrink dead-flow occupancy of the conntrack table —
 	// TIME_WAIT/CLOSE_WAIT pileups ate the table on WAN flaps.
-	if c.r.fileExists("/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_time_wait") ||
-		fileExistsNoRoot("/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_time_wait") {
+	if c.hostSysctlNodeExists("/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_time_wait") {
 		p = append(p,
 			[2]string{"net.netfilter.nf_conntrack_tcp_timeout_time_wait", "30"},
 			[2]string{"net.netfilter.nf_conntrack_tcp_timeout_close_wait", "60"})
@@ -148,8 +148,7 @@ func (c *cyc) t16Pairs() [][2]string {
 	// from the ipv6_neigh_sysctls var (defaults.yaml, same source
 	// as tcp_keepalive/bbr) with a hardcoded fallback matching the
 	// IPv4 tier so an older vars bundle still gets the tuning.
-	if c.r.fileExists("/proc/sys/net/ipv6/neigh/default/gc_thresh3") ||
-		fileExistsNoRoot("/proc/sys/net/ipv6/neigh/default/gc_thresh3") {
+	if c.hostSysctlNodeExists("/proc/sys/net/ipv6/neigh/default/gc_thresh3") {
 		var v6 [][2]string
 		if c.t != nil {
 			v6 = c.sysctlPairs("ipv6_neigh_sysctls")
@@ -170,8 +169,7 @@ func (c *cyc) t16Pairs() [][2]string {
 	// an unconditional key would fail sysctl --system). Value comes
 	// from the pty_max var (defaults.yaml) with a hardcoded fallback
 	// so an older vars bundle still gets the tuning.
-	if c.r.fileExists("/proc/sys/kernel/pty/max") ||
-		fileExistsNoRoot("/proc/sys/kernel/pty/max") {
+	if c.hostSysctlNodeExists("/proc/sys/kernel/pty/max") {
 		ptyMax := "16384"
 		if c.t != nil {
 			if v := strings.TrimSpace(c.t.Vars.StrDef("pty_max", "")); v != "" {
@@ -197,7 +195,7 @@ func (c *cyc) t16Pairs() [][2]string {
 	}
 	for _, kv := range netstackTuning {
 		procPath := "/proc/sys/" + strings.ReplaceAll(kv[0], ".", "/")
-		if c.r.fileExists(procPath) || fileExistsNoRoot(procPath) {
+		if c.hostSysctlNodeExists(procPath) {
 			p = append(p, kv)
 		}
 	}

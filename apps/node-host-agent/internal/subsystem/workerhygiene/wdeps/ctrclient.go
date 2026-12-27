@@ -231,6 +231,53 @@ func (c *CtrClient) AbortIngest(ctx context.Context, ref string) error {
 	return c.wrapErr(conn, "content.Abort", err)
 }
 
+// ListActiveIngests returns the set of active content ingest references
+// reported by containerd's Content.ListStatuses RPC.
+func (c *CtrClient) ListActiveIngests(ctx context.Context) (map[string]bool, error) {
+	conn, err := c.getConn()
+	if err != nil {
+		return nil, err
+	}
+	rctx, cancel := c.rpcCtx(ctx)
+	defer cancel()
+	resp, err := contentv1.NewContentClient(conn).ListStatuses(rctx, &contentv1.ListStatusesRequest{})
+	if err != nil {
+		return nil, c.wrapErr(conn, "content.ListStatuses", err)
+	}
+	active := make(map[string]bool, len(resp.GetStatuses()))
+	for _, st := range resp.GetStatuses() {
+		if ref := strings.TrimSpace(st.GetRef()); ref != "" {
+			active[ref] = true
+		}
+	}
+	return active, nil
+}
+
+// PruneContent triggers a synchronous containerd garbage-collection pass
+// over gRPC by creating a temporary lease and deleting it with Sync=true.
+// (Upstream `ctr` has no `content prune` subcommand; deleting a lease with
+// Sync=true is containerd's native synchronous GC trigger.)
+func (c *CtrClient) PruneContent(ctx context.Context) error {
+	conn, err := c.getConn()
+	if err != nil {
+		return err
+	}
+	rctx, cancel := c.rpcCtx(ctx)
+	defer cancel()
+	lc := leasesv1.NewLeasesClient(conn)
+	id := fmt.Sprintf("nha-gc-sync-%d", time.Now().UnixNano())
+	if _, err := lc.Create(rctx, &leasesv1.CreateRequest{ID: id}); err != nil {
+		if st, ok := status.FromError(err); !ok || st.Code() != codes.AlreadyExists {
+			return c.wrapErr(conn, "leases.Create", err)
+		}
+	}
+	_, err = lc.Delete(rctx, &leasesv1.DeleteRequest{
+		ID:   id,
+		Sync: true,
+	})
+	return c.wrapErr(conn, "leases.Delete(sync)", err)
+}
+
 // ContentAges streams content store metadata and computes age relative to now.
 func (c *CtrClient) ContentAges(ctx context.Context, now time.Time) (map[string]time.Duration, error) {
 	conn, err := c.getConn()

@@ -125,18 +125,7 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 		return true
 	}
 
-	pids, pidsOK := c.d.CyclePIDs(e)
-	if !pidsOK {
-		return false
-	}
-
-	deadMountByUID := make(map[string]deadPodMount, len(deadMounts))
-	for _, dm := range deadMounts {
-		if _, exists := deadMountByUID[dm.uid]; !exists {
-			deadMountByUID[dm.uid] = dm
-		}
-	}
-
+	var taskByUID map[string][]wdeps.CtrTask
 	var taskByID map[string]wdeps.CtrTask
 	taskByIDComplete := false
 	taskByIDLoaded := false
@@ -151,6 +140,7 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 		} else {
 			tm, taskByIDComplete = c.d.CycleTasks(e)
 		}
+		taskByUID = tm
 		taskByID = make(map[string]wdeps.CtrTask)
 		for _, list := range tm {
 			for _, t := range list {
@@ -160,6 +150,62 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 			}
 		}
 		return taskByID, taskByIDComplete
+	}
+
+	// Gate dead-pod mount candidates on podDir mtime >= 30m (when present on
+	// disk) AND zero live containerd tasks (!t.Live) so force-deleted
+	// PVC-flushing pods, static pods, or RV="0" watch-cache lag pods are never
+	// lazily unmounted or SIGKILLed after 90s.
+	now := c.d.Cfg.Seams.Host.Clock.Now()
+	_, tasksOK := loadTaskByID()
+	inconclusive := !tasksOK
+	filteredDead := make([]deadPodMount, 0, len(deadMounts))
+	for _, dm := range deadMounts {
+		if !tasksOK {
+			continue
+		}
+		hasLiveTask := false
+		for _, t := range taskByUID[dm.uid] {
+			if t.Live {
+				hasLiveTask = true
+				break
+			}
+		}
+		if hasLiveTask {
+			continue
+		}
+		if c.d.Cfg.PodsDir != "" {
+			podDir := filepath.Join(c.d.Cfg.PodsDir, dm.uid)
+			if fi, serr := os.Stat(podDir); serr == nil {
+				if now.Sub(fi.ModTime()) < mountinfoOrphanAge {
+					continue
+				}
+			} else if !os.IsNotExist(serr) {
+				inconclusive = true
+				continue
+			}
+		}
+		filteredDead = append(filteredDead, dm)
+	}
+	deadMounts = filteredDead
+	if len(deadMounts) == 0 {
+		if !inconclusive {
+			c.d.State.PruneMarkers(shimWedgeMarkerPrefix, nil)
+			c.d.State.ExitFrom(latchdefs.LatchPodTeardownWedged, wdeps.CheckMountinfo, nil)
+		}
+		return !inconclusive
+	}
+
+	pids, pidsOK := c.d.CyclePIDs(e)
+	if !pidsOK {
+		return false
+	}
+
+	deadMountByUID := make(map[string]deadPodMount, len(deadMounts))
+	for _, dm := range deadMounts {
+		if _, exists := deadMountByUID[dm.uid]; !exists {
+			deadMountByUID[dm.uid] = dm
+		}
 	}
 
 	pid1MntNS, pid1MntErr := os.Readlink(c.d.Proc.File(1, "ns", "mnt"))
@@ -172,7 +218,6 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 		stats = e.StatsOnce()
 	}
 
-	inconclusive := false
 	var (
 		fdSnap       wdeps.ProcFDSnapshot
 		fdSnapLoaded bool

@@ -109,10 +109,40 @@ func (p *Prober) tryArbitratedEnable(ctx context.Context, svname string,
 	}
 
 	if len(primaryHeld) > 0 {
+		// Release apiprober's companion ledger claims without enabling
+		// companions in HAProxy so the foreign owner holding primary is
+		// never blocked from re-enabling companions when it recovers.
+		p.releaseOwnedCompanionClaims(svname)
 		return false, primaryHeld, nil
 	}
 	p.tryEnableCompanions(ctx, svname)
 	return true, nil, nil
+}
+
+func (p *Prober) releaseOwnedCompanionClaims(svname string) {
+	if p.drainLedger == nil {
+		return
+	}
+	snap := p.drainLedger.Snapshot()
+	if len(snap) == 0 {
+		return
+	}
+	owned := make([]string, 0)
+	for be, srvs := range snap {
+		if be == p.eff.backend {
+			continue
+		}
+		if slices.Contains(srvs[svname], hoststate.HAProxyOwnerAPIProber) {
+			owned = append(owned, be)
+		}
+	}
+	slices.Sort(owned)
+	for _, be := range owned {
+		if _, _, cerr := p.drainLedger.ExitFrom(be, svname, hoststate.HAProxyOwnerAPIProber); cerr != nil {
+			logger().Warn("haproxy companion ledger release failed — tolerated",
+				"backend", be, "server", svname, "error", cerr)
+		}
+	}
 }
 
 func (p *Prober) companionTargetsForEnable(svname string) []string {

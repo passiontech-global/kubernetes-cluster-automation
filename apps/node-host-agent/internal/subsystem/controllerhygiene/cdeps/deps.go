@@ -142,6 +142,12 @@ type Deps struct {
 	ApiserverGCCPURatio          prometheus.Gauge
 	ApiserverEtcdCompactedEvents prometheus.Gauge
 	EtcdMVCCCompactionPauseSec   prometheus.Gauge
+	// Wave 3 P1 #1: HA kube-apiserver --goaway-chance posture observe-only gauges.
+	ApiserverGoawayChanceMissing prometheus.Gauge
+	ApiserverGoawayChance        prometheus.Gauge
+	// Wave 3 P1 #2: embedded etcd BoltDB fragmentation ratio & MVCC compaction lag observe-only gauges.
+	EtcdDBFragmentationRatio prometheus.Gauge
+	EtcdMVCCCompactionStall  prometheus.Gauge
 }
 
 // KillPIDVerified re-verifies /proc/<pid>/stat comm and starttime

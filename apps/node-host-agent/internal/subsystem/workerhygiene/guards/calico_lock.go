@@ -144,6 +144,7 @@ func (c *CalicoCheck) tryRestartCalicoPod(ctx context.Context, e *wdeps.CycleEnv
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: calico-hygiene delete %s/%s failed: %v",
 			felix.Namespace, felix.Name, derr))
+		c.releaseCalicoRestartLease(ctx, holder)
 		return false
 	}
 
@@ -304,6 +305,23 @@ func (c *CalicoCheck) acquireCalicoRestartLease(ctx context.Context, holder stri
 		return false, "", uerr
 	}
 	return true, "", nil
+}
+
+// releaseCalicoRestartLease best-effort clears HolderIdentity on the cluster
+// restart lock when Pods().Delete fails after Lease acquisition, so other
+// nodes are not blocked for the full 180s LeaseDurationSeconds TTL.
+func (c *CalicoCheck) releaseCalicoRestartLease(ctx context.Context, holder string) {
+	if c.d == nil || c.d.Cfg.Client == nil || holder == "" {
+		return
+	}
+	leases := c.d.Cfg.Client.CoordinationV1().Leases(calicoRestartLeaseNamespace)
+	cur, err := leases.Get(ctx, calicoRestartLeaseName, metav1.GetOptions{})
+	if err != nil || cur.Spec.HolderIdentity == nil || *cur.Spec.HolderIdentity != holder {
+		return
+	}
+	next := cur.DeepCopy()
+	next.Spec.HolderIdentity = nil
+	_, _ = leases.Update(ctx, next, metav1.UpdateOptions{})
 }
 
 func pruneBreakerEpochs(epochs []int64, now time.Time) []int64 {

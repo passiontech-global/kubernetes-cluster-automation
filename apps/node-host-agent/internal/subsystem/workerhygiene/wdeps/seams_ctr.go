@@ -6,6 +6,7 @@ package wdeps
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"reflect"
 	"strconv"
@@ -37,6 +38,12 @@ type Ctr struct {
 	// Client is the native containerd gRPC client wired from Cfg.CtrSocket
 	// when ApplyDefaults runs (nil-safe).
 	Client *CtrClient
+	// Optional test seams for gRPC-only content/GC operations that have no
+	// valid upstream `ctr` CLI equivalent (Content.Abort, Content.ListStatuses,
+	// synchronous lease-delete GC). Nil in production -> uses Client gRPC.
+	RmIngestFn          func(ctx context.Context, ref string) error
+	ListActiveIngestsFn func(ctx context.Context) (map[string]bool, error)
+	PruneContentFn      func(ctx context.Context) error
 
 	clock             func() time.Time
 	defaultExecPC     uintptr
@@ -90,7 +97,7 @@ func (s *Ctr) shouldFallback(err error) bool {
 }
 
 // RmImage removes one image from the k8s.io containerd namespace —
-// gRPC Images.Delete first with `k0s ctr --namespace k8s.io images rm --sync -- <image>` fallback.
+// gRPC Images.Delete first with `k0s ctr [--address <sock>] -n k8s.io images rm --sync -- <image>` fallback.
 // Rejects empty or leading-'-' image refs to block flag injection.
 func (s *Ctr) RmImage(ctx context.Context, image string) error {
 	if image == "" || strings.HasPrefix(image, "-") {
@@ -102,38 +109,54 @@ func (s *Ctr) RmImage(ctx context.Context, image string) error {
 			return err
 		}
 	}
-	return s.Exec(ctx,
-		"k0s", "ctr", "--namespace", "k8s.io", "images", "rm", "--sync", "--", image)
+	return s.Exec(ctx, s.ctrCLIArgvFlag("--namespace", "images", "rm", "--sync", "--", image)...)
 }
 
-// RmIngest removes one stale ingest ref — gRPC Content.Abort first with
-// `k0s ctr -n k8s.io content ingest rm -- <ref>` fallback (A3).
-// Rejects empty, leading-'-', or control-newline refs to block flag/arg injection.
+// RmIngest aborts one stale ingest ref over containerd's Content.Abort gRPC
+// RPC (upstream `ctr` has no `content ingest rm` subcommand).
+// Rejects empty, leading-'-', or control-newline refs to block injection.
 func (s *Ctr) RmIngest(ctx context.Context, ref string) error {
 	if ref == "" || strings.HasPrefix(ref, "-") || strings.ContainsAny(ref, "\x00\r\n") {
-		return errors.New("wdeps: invalid ingest ref for ctr content ingest rm")
+		return errors.New("wdeps: invalid ingest ref for ctr content abort")
+	}
+	if s.RmIngestFn != nil {
+		return s.RmIngestFn(ctx, ref)
 	}
 	if c := s.grpcClient(); c != nil {
-		err := c.AbortIngest(ctx, ref)
-		if err == nil || !s.shouldFallback(err) {
-			return err
-		}
+		return c.AbortIngest(ctx, ref)
 	}
-	return s.Exec(ctx,
-		"k0s", "ctr", "-n", "k8s.io", "content", "ingest", "rm", "--", ref)
+	return fmt.Errorf("%w: content.Abort requires containerd gRPC socket", ErrCtrUnavailable)
 }
 
-// PruneContent runs the store-wide content GC — `k0s ctr -n k8s.io
-// content prune` over the Exec seam. It only fires while
-// /var/lib/k0s sits above the high watermark, on the
-// last-content-gc 6h budget.
+// ListActiveIngests returns active ingest references from containerd's
+// Content.ListStatuses gRPC RPC so callers can verify an ingest is truly
+// absent before touching any on-disk ingest directory.
+func (s *Ctr) ListActiveIngests(ctx context.Context) (map[string]bool, error) {
+	if s.ListActiveIngestsFn != nil {
+		return s.ListActiveIngestsFn(ctx)
+	}
+	if c := s.grpcClient(); c != nil {
+		return c.ListActiveIngests(ctx)
+	}
+	return nil, fmt.Errorf("%w: content.ListStatuses requires containerd gRPC socket", ErrCtrUnavailable)
+}
+
+// PruneContent triggers a synchronous containerd content GC pass over gRPC
+// (temporary lease create + synchronous delete; upstream `ctr` has no
+// `content prune` subcommand). It only fires while /var/lib/k0s sits above
+// the high watermark, on the last-content-gc 6h budget.
 func (s *Ctr) PruneContent(ctx context.Context) error {
-	return s.Exec(ctx,
-		"k0s", "ctr", "-n", "k8s.io", "content", "prune")
+	if s.PruneContentFn != nil {
+		return s.PruneContentFn(ctx)
+	}
+	if c := s.grpcClient(); c != nil {
+		return c.PruneContent(ctx)
+	}
+	return fmt.Errorf("%w: content GC prune requires containerd gRPC socket", ErrCtrUnavailable)
 }
 
 // TasksExec runs a command inside containerID in the k8s.io containerd
-// namespace using `k0s ctr -n k8s.io tasks exec --exec-id <execID> <containerID> <cmdArgs...>`.
+// namespace using `k0s ctr [--address <sock>] -n k8s.io tasks exec --exec-id <execID> <containerID> <cmdArgs...>`.
 // Uses the Exec seam so unit tests inspect argv cleanly without real containerd.
 func (s *Ctr) TasksExec(ctx context.Context, execID, containerID string, cmdArgs ...string) error {
 	if execID == "" || strings.HasPrefix(execID, "-") || hasControlChars(execID) {
@@ -150,10 +173,10 @@ func (s *Ctr) TasksExec(ctx context.Context, execID, containerID string, cmdArgs
 			return errors.New("wdeps: invalid command arg for ctr tasks exec")
 		}
 	}
-	argv := make([]string, 0, 8+len(cmdArgs))
-	argv = append(argv, "k0s", "ctr", "-n", "k8s.io", "tasks", "exec", "--exec-id", execID, containerID)
-	argv = append(argv, cmdArgs...)
-	return s.Exec(ctx, argv...)
+	args := make([]string, 0, 4+len(cmdArgs))
+	args = append(args, "tasks", "exec", "--exec-id", execID, containerID)
+	args = append(args, cmdArgs...)
+	return s.Exec(ctx, s.ctrCLIArgv(args...)...)
 }
 
 // CtrLease is one `k0s ctr -n k8s.io leases ls` row — the lease id,
@@ -178,8 +201,7 @@ func (s *Ctr) Leases(ctx context.Context) ([]CtrLease, error) {
 			return nil, err
 		}
 	}
-	out, err := s.ExecOut(ctx,
-		"k0s", "ctr", "-n", "k8s.io", "leases", "ls")
+	out, err := s.ExecOut(ctx, s.ctrCLIArgv("leases", "ls")...)
 	if err != nil {
 		return nil, err
 	}
@@ -187,7 +209,7 @@ func (s *Ctr) Leases(ctx context.Context) ([]CtrLease, error) {
 }
 
 // RmLease removes one lease — gRPC Leases.Delete first with
-// `k0s ctr -n k8s.io leases rm -- <id>` fallback.
+// `k0s ctr [--address <sock>] -n k8s.io leases rm -- <id>` fallback.
 // Rejects empty, leading-'-', or control-char ids to block flag/arg injection.
 func (s *Ctr) RmLease(ctx context.Context, id string) error {
 	if id == "" || strings.HasPrefix(id, "-") || hasControlChars(id) {
@@ -199,8 +221,7 @@ func (s *Ctr) RmLease(ctx context.Context, id string) error {
 			return err
 		}
 	}
-	return s.Exec(ctx,
-		"k0s", "ctr", "-n", "k8s.io", "leases", "rm", "--", id)
+	return s.Exec(ctx, s.ctrCLIArgv("leases", "rm", "--", id)...)
 }
 
 func hasControlChars(s string) bool {
@@ -239,19 +260,25 @@ func (s *Ctr) ctrHostSocket() string {
 		return ""
 	}
 	sock := strings.TrimSpace(fsx.HostSidePath(s.Client.socket))
-	if sock == "" || sock == defaultK0sHostCtrSocket || strings.HasPrefix(sock, "-") || hasControlChars(sock) {
+	if sock == "" || sock == defaultK0sHostCtrSocket ||
+		strings.HasSuffix(sock, defaultK0sHostCtrSocket) ||
+		strings.HasPrefix(sock, "-") || hasControlChars(sock) {
 		return ""
 	}
 	return sock
 }
 
 func (s *Ctr) ctrCLIArgv(args ...string) []string {
+	return s.ctrCLIArgvFlag("-n", args...)
+}
+
+func (s *Ctr) ctrCLIArgvFlag(nsFlag string, args ...string) []string {
 	argv := make([]string, 0, len(args)+6)
 	argv = append(argv, "k0s", "ctr")
 	if sock := s.ctrHostSocket(); sock != "" {
 		argv = append(argv, "--address", sock)
 	}
-	argv = append(argv, "-n", DefaultCtrNamespace)
+	argv = append(argv, nsFlag, DefaultCtrNamespace)
 	argv = append(argv, args...)
 	return argv
 }
@@ -581,8 +608,7 @@ func (s *Ctr) ContentAges(ctx context.Context) (map[string]time.Duration, error)
 			return ages, err
 		}
 	}
-	out, err := s.ExecOut(ctx,
-		"k0s", "ctr", "-n", "k8s.io", "content", "ls")
+	out, err := s.ExecOut(ctx, s.ctrCLIArgv("content", "ls")...)
 	if err != nil {
 		return nil, err
 	}

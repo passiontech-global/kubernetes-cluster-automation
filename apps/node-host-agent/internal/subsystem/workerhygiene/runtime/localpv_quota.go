@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -236,38 +237,65 @@ func (c *LocalPVQuotaCheck) throttlePVTasks(ctx context.Context,
 		return false
 	}
 	throttled := 0
+	throttledPIDs := map[int]bool{}
+	throttlePID := func(pid int, wantComm, wantStart, wantCgroupToken string) {
+		if pid <= 0 || throttledPIDs[pid] {
+			return
+		}
+		// Close PID-reuse gap: re-verify (comm, starttime) and cgroup membership
+		// before deprioritizing the PID.
+		if wantStart != "" {
+			curComm, curStart, idOK := c.d.Proc.Identity(pid)
+			if !idOK || curStart != wantStart || (wantComm != "" && curComm != wantComm) {
+				return
+			}
+		}
+		if wantCgroupToken != "" {
+			if _, cgErr := os.Stat(c.d.Proc.File(pid, "cgroup")); cgErr == nil && !c.d.Proc.CgroupContains(pid, wantCgroupToken) {
+				return
+			}
+		}
+		throttledPIDs[pid] = true
+		if err := c.d.Cfg.Seams.Host.ReniceFn(pid); err != nil {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: localpv-quota renice +19 pid=%d failed: %v", pid, err))
+		}
+		if err := c.d.Cfg.Seams.Host.IoniceIdleFn(pid); err != nil {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: localpv-quota ionice -c3 pid=%d failed: %v", pid, err))
+		}
+		throttled++
+	}
 	for _, t := range tasks[uid] {
 		if !t.Live || t.PID <= 0 {
 			continue
 		}
-		if err := c.d.Cfg.Seams.Host.ReniceFn(t.PID); err != nil {
-			c.d.State.AppendLog(fmt.Sprintf(
-				"suspect: localpv-quota renice +19 pid=%d failed: %v", t.PID, err))
-		}
-		if err := c.d.Cfg.Seams.Host.IoniceIdleFn(t.PID); err != nil {
-			c.d.State.AppendLog(fmt.Sprintf(
-				"suspect: localpv-quota ionice -c3 pid=%d failed: %v", t.PID, err))
-		}
-		throttled++
+		throttlePID(t.PID, t.Comm, t.StartTime, t.ID)
 	}
-	// cgroup v2 io.weight drop — best-effort: write `1` (lowest
-	// weight) on the pod slice's io.weight if the file exists.
+	// cgroup v2 io.weight drop AND cgroup-level process deprioritization:
+	// write `1` (lowest weight) on the pod slice + container scopes AND
+	// deprioritize all live PIDs in cgroup.procs (not just init.pid).
+	uidUnderscore := strings.ReplaceAll(uid, "-", "_")
 	kubepods := filepath.Join(c.d.Cfg.Runtime.CgroupRoot, "kubepods.slice")
 	for _, podDir := range podSliceDirs(kubepods) {
 		if podUIDFromSlice(podDir) != uid {
 			continue
 		}
-		wf := filepath.Join(podDir, "io.weight")
-		if _, err := os.Stat(wf); err == nil {
-			if werr := c.d.WriteSysctl(ctx, wf, "1"); werr != nil {
-				c.d.State.AppendLog(fmt.Sprintf(
-					"suspect: localpv-quota io.weight write %s failed: %v", wf, werr))
-			}
-		}
-		for _, scope := range containerScopeDirs(podDir) {
-			wf := filepath.Join(scope, "io.weight")
+		cgDirs := append([]string{podDir}, containerScopeDirs(podDir)...)
+		for _, cgDir := range cgDirs {
+			wf := filepath.Join(cgDir, "io.weight")
 			if _, err := os.Stat(wf); err == nil {
-				_ = c.d.WriteSysctl(ctx, wf, "1")
+				if werr := c.d.WriteSysctl(ctx, wf, "1"); werr != nil {
+					c.d.State.AppendLog(fmt.Sprintf(
+						"suspect: localpv-quota io.weight write %s failed: %v", wf, werr))
+				}
+			}
+			if rawProcs, err := os.ReadFile(filepath.Join(cgDir, "cgroup.procs")); err == nil {
+				for tok := range strings.FieldsSeq(string(rawProcs)) {
+					if pid, perr := strconv.Atoi(tok); perr == nil && pid > 0 {
+						throttlePID(pid, "", "", uidUnderscore)
+					}
+				}
 			}
 		}
 	}

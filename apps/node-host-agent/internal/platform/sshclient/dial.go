@@ -126,13 +126,15 @@ func (b *Bastion) Closed() bool {
 	return b != nil && b.closed.Load()
 }
 
-// Close shuts the bastion client (which owns Net) — idempotent via
-// the ssh.Client contract callers already rely on.
+// Close shuts the bastion client (which owns Net) — idempotent across
+// explicit caller teardown and escalation paths so a second Close returns nil.
 func (b *Bastion) Close() error {
 	if b == nil {
 		return nil
 	}
-	b.closed.Store(true)
+	if !b.closed.CompareAndSwap(false, true) {
+		return nil
+	}
 	if b.Client != nil {
 		return b.Client.Close()
 	}
@@ -204,7 +206,7 @@ func (c Config) DialVia(ctx context.Context, user, host string,
 		nc  net.Conn
 		err error
 	}
-	ch := make(chan dialResult)
+	ch := make(chan dialResult, 1)
 	abandoned := make(chan struct{})
 	go func() {
 		nc, derr := b.Client.Dial("tcp", addr)
@@ -225,6 +227,35 @@ func (c Config) DialVia(ctx context.Context, user, host string,
 		nc = res.nc
 	case <-dialCtx.Done():
 		close(abandoned)
+		// Probe whether the shared bastion mux itself is still responsive
+		// before deciding whether to tear it down. A live bastion serving a
+		// slow target answers keepalive promptly and stays open for sibling
+		// targets; a blackholed bastion stalls keepalive past defaultCancelGrace
+		// and is ForceClosed so the stuck direct-tcpip goroutine unblocks.
+		kaDone := make(chan struct{}, 1)
+		go func() {
+			_, _, _ = b.Client.SendRequest("keepalive@openssh.com", true, nil)
+			kaDone <- struct{}{}
+		}()
+		grace := time.NewTimer(defaultCancelGrace)
+		select {
+		case res := <-ch:
+			grace.Stop()
+			if res.nc != nil {
+				_ = res.nc.Close()
+			}
+		case <-kaDone:
+			grace.Stop()
+		case <-grace.C:
+			_ = b.Close()
+			select {
+			case res := <-ch:
+				if res.nc != nil {
+					_ = res.nc.Close()
+				}
+			default:
+			}
+		}
 		return nil, fmt.Errorf("jump %s → %s: %w", b.Spec, addr, dialCtx.Err())
 	}
 	// nc here is a chanConn over b.Net — handshake bounds it without

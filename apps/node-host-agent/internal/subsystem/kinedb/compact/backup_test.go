@@ -68,11 +68,17 @@ func TestBackupVerifyCreatesWhenStale(t *testing.T) {
 		t.Fatal(err)
 	}
 	tmpDump := filepath.Join(bdir, "kine-1700000000.dump.tmp")
-	if err := os.WriteFile(tmpDump, []byte("PGDMP fake"), 0o600); err != nil {
-		t.Fatal(err)
+	origRun := k.d.Cfg.Run
+	k.d.Cfg.Run = func(ctx context.Context, env, argv []string, stdin string) (string, error) {
+		if strings.Contains(strings.Join(argv, " "), "cp pg:") {
+			if err := os.WriteFile(tmpDump, []byte("PGDMP fake"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return origRun(ctx, env, argv, stdin)
 	}
-	// A stale partial from a crashed earlier run — pruneDumps must
-	// sweep it even though it never matches the *.dump glob.
+	// A stale partial from a crashed earlier run — swept before the
+	// free-space gate (and pruneDumps) even though it never matches *.dump.
 	staleTmp := filepath.Join(bdir, "kine-1690000000.dump.tmp")
 	if err := os.WriteFile(staleTmp, []byte("PGD"), 0o600); err != nil {
 		t.Fatal(err)
@@ -166,10 +172,16 @@ func TestBackupVerifyInvalidYoungDumpRecreates(t *testing.T) {
 	if err := os.WriteFile(dump, []byte("garbage"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// The fake cp writes no bytes — pre-stage the publish target so
-	// the rename lands and the dump reads back valid.
-	if err := os.WriteFile(dump+".tmp", []byte("PGDMP fake"), 0o600); err != nil {
-		t.Fatal(err)
+	// The fake cp writes no bytes — stage the publish target during
+	// the cp invocation so the rename lands and the dump reads back valid.
+	origRun := k.d.Cfg.Run
+	k.d.Cfg.Run = func(ctx context.Context, env, argv []string, stdin string) (string, error) {
+		if strings.Contains(strings.Join(argv, " "), "cp pg:") {
+			if err := os.WriteFile(dump+".tmp", []byte("PGDMP fake"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return origRun(ctx, env, argv, stdin)
 	}
 	res := &Result{}
 	var notes []string
@@ -624,8 +636,14 @@ func TestBackupVerifyFutureMtimeSelfHeals(t *testing.T) {
 	// test with BackupInterval=30m so 31m < 2h proves healing bounded the skip).
 	k.d.Cfg.BackupInterval = 30 * time.Minute
 	now = now.Add(31 * time.Minute)
-	if err := os.WriteFile(filepath.Join(bdir, "kine-"+fmt.Sprintf("%d", now.Unix())+".dump.tmp"), []byte("PGDMP new"), 0o600); err != nil {
-		t.Fatal(err)
+	origRun := k.d.Cfg.Run
+	k.d.Cfg.Run = func(ctx context.Context, env, argv []string, stdin string) (string, error) {
+		if strings.Contains(strings.Join(argv, " "), "cp pg:") {
+			if err := os.WriteFile(filepath.Join(bdir, "kine-"+fmt.Sprintf("%d", now.Unix())+".dump.tmp"), []byte("PGDMP new"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return origRun(ctx, env, argv, stdin)
 	}
 	res2 := &Result{}
 	k.backupVerify(context.Background(), "pg", "postgres", "secret", res2, func(string) {})
@@ -792,6 +810,53 @@ func TestBackupVerifyRejectsInvalidMktempAndUsesUmaskAndWithoutCancelCleanup(t *
 		}
 		if strings.Contains(fr.Joined(), "pg_dump") {
 			t.Fatalf("pg_dump ran despite container /tmp <30%% free:\n%s", fr.Joined())
+		}
+	})
+
+	t.Run("sweeps_crashed_dump_tmp_before_free_space_gate", func(t *testing.T) {
+		rules := []testutil.ExecRule{
+			{Substr: "mktemp -d", Out: "/tmp/kine-backup.AbC123\n"},
+			{Substr: "pg_locks", Out: "1\n"},
+			{Substr: "pg_dump", Out: ""},
+			{Substr: "pg_restore", Out: "; Archive created\n"},
+			{Substr: "cp pg:", Out: ""},
+			{Substr: "rm -rf", Out: ""},
+		}
+		k, fr, dir := fixture(t, rules)
+		bdir := filepath.Join(dir, "backups-sweep-pregate")
+		k.d.Cfg.BackupDir = bdir
+		if err := os.MkdirAll(bdir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		orphan := filepath.Join(bdir, "kine-1690000000.dump.tmp")
+		if err := os.WriteFile(orphan, []byte("partial-crashed-dump"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate the orphan holding the filesystem below the 30% gate:
+		// StatFSFn reports 0.15 if orphan still exists, 0.90 once swept.
+		k.d.Cfg.StatFSFn = func(p string) (float64, error) {
+			if _, err := os.Stat(orphan); err == nil {
+				return 0.15, nil
+			}
+			return 0.90, nil
+		}
+		origRun := k.d.Cfg.Run
+		k.d.Cfg.Run = func(ctx context.Context, env, argv []string, stdin string) (string, error) {
+			if strings.Contains(strings.Join(argv, " "), "cp pg:") {
+				_ = os.WriteFile(filepath.Join(bdir, "kine-1700000000.dump.tmp"), []byte("PGDMP fresh"), 0o600)
+			}
+			return origRun(ctx, env, argv, stdin)
+		}
+		res := &Result{}
+		var notes []string
+		k.backupVerify(context.Background(), "pg", "postgres", "secret", res, func(s string) {
+			notes = append(notes, s)
+		})
+		if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+			t.Fatalf("orphan .dump.tmp not swept before StatFSFn: err=%v", err)
+		}
+		if !res.backupValid || !strings.Contains(fr.Joined(), "pg_dump -Fc") {
+			t.Fatalf("backup did not proceed after sweeping orphan tmp: res=%+v notes=%v", res, notes)
 		}
 	})
 }

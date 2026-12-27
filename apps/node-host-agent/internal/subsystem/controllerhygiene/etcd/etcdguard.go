@@ -76,6 +76,22 @@ func (c *GuardCheck) Run(ctx context.Context) {
 	}
 	c.d.EtcdDBSize.Set(float64(st.dbSize))
 	c.d.EtcdDBUse.Set(float64(st.dbUse))
+	fragRatio := 0.0
+	if st.dbSize > 0 && st.dbUse >= 0 && st.dbSize >= st.dbUse {
+		fragRatio = float64(st.dbSize-st.dbUse) / float64(st.dbSize)
+	}
+	if c.d.EtcdDBFragmentationRatio != nil {
+		c.d.EtcdDBFragmentationRatio.Set(fragRatio)
+	}
+	const (
+		etcdObserveFragRatioMin = 0.50
+		etcdObserveFragSizeMin  = int64(512) << 20
+	)
+	if fragRatio > etcdObserveFragRatioMin && st.dbSize > etcdObserveFragSizeMin {
+		c.d.State.SuspectLog("etcd-boltdb-fragmentation", fmt.Sprintf(
+			"suspect: embedded etcd BoltDB fragmentation high db_size=%dMiB in_use=%dMiB frag_ratio=%.2f (>0.50 and >512MiB; observe-only warning)",
+			st.dbSize>>20, st.dbUse>>20, fragRatio), c.d.Cfg.SuspectLogCadence)
+	}
 	if st.isLearner {
 		c.d.EtcdIsLearner.Set(1)
 	} else {
@@ -180,8 +196,14 @@ func (c *GuardCheck) Run(ctx context.Context) {
 			return
 		}
 		if len(members) > 1 {
+			healthyFollowerID, ok, why := c.checkHAClusterHealthyForDefrag(ctx, st, members)
+			if !ok {
+				c.d.State.AppendLogWarn("etcdguard: blocking HA proactive size-limit rescue: " + why)
+				c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "ha_unhealthy").Inc()
+				return
+			}
 			if st.memberID != 0 && st.memberID == st.leader {
-				haMoveFollower = c.pickHealthyFollowerForMoveLeader(ctx, st, members)
+				haMoveFollower = healthyFollowerID
 				if haMoveFollower == 0 {
 					c.d.State.AppendLogWarn("etcdguard: blocking HA leader proactive size-limit rescue — no healthy follower available for move-leader")
 					c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "ha_unhealthy").Inc()
@@ -215,12 +237,6 @@ func (c *GuardCheck) Run(ctx context.Context) {
 			c.d.State.ClearBudget(cdeps.FileFirstSeenEtcdNospace)
 		}
 	}
-	c.d.State.AppendLog(fmt.Sprintf(
-		"ACTION: etcdguard %s — evpurge stale events + ONLINE-ONLY "+
-			"etcd rescue (offline defrag forbidden)", reason))
-	// Budget spent before the action — a kill mid-rescue must not
-	// allow a second run inside the window (feeder G6 parity).
-	c.d.State.RateSpend(cdeps.FileRateEtcdGuard)
 	out := &guardLogWriter{d: c.d}
 
 	// The whole remediation runs under a bounded ctx: eventpurge is
@@ -228,8 +244,9 @@ func (c *GuardCheck) Run(ctx context.Context) {
 	// degraded apiserver and the rescue is ~12 sequential etcdctl
 	// calls — on the process-lifetime ctx either could stall this
 	// (synchronous) cycle for hours. Both steps are idempotent and
-	// the rate budget was already spent, so exhausting the deadline
-	// only defers the remainder to the next EtcdGuardMinRun window.
+	// the rate budget is spent once preflight snapshot+move-leader
+	// pass, so exhausting the deadline only defers the remainder to
+	// the next EtcdGuardMinRun window.
 	gctx, gcancel := context.WithTimeout(ctx, cdeps.DefaultEtcdGuardBudget)
 	rescueAttempted := false
 	if haLeaseHeld {
@@ -246,16 +263,27 @@ func (c *GuardCheck) Run(ctx context.Context) {
 	// the backend db — without a verified fresh snapshot in
 	// EtcdBackupDir a defrag fault is unrecoverable on a
 	// single-member etcd. Rate-limited to once per hour; a failed
-	// save or an invalid snapshot aborts the whole remediation —
-	// keep last-good, retry at the next guard window. Run BEFORE
-	// move-leader so a failed snapshot never transfers leadership needlessly.
+	// save or an invalid snapshot aborts the whole remediation
+	// WITHOUT burning the 1h FileRateEtcdGuard budget (so the 5m
+	// snapshot-failure backoff works). Run BEFORE move-leader so a
+	// failed snapshot never transfers leadership needlessly.
 	if !c.savePreMaintSnapshot(gctx, st.dbSize) {
 		c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "snapshot_error").Inc()
 		return
 	}
-	if haLeaseHeld {
-		c.moveLeaderBeforeDefrag(gctx, st, haMoveFollower)
+	if haMoveFollower != 0 {
+		if !c.moveLeaderBeforeDefrag(gctx, st, haMoveFollower) {
+			c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "move_leader_failed").Inc()
+			return
+		}
 	}
+	c.d.State.AppendLog(fmt.Sprintf(
+		"ACTION: etcdguard %s — evpurge stale events + ONLINE-ONLY "+
+			"etcd rescue (offline defrag forbidden)", reason))
+	// Spend the 1h cooldown after pre-maintenance snapshot (and any
+	// required HA move-leader) succeed, immediately before the
+	// destructive compact+defrag+evpurge steps.
+	c.d.State.RateSpend(cdeps.FileRateEtcdGuard)
 	rescueAttempted = true
 
 	var remediated bool
@@ -264,10 +292,17 @@ func (c *GuardCheck) Run(ctx context.Context) {
 		// compact+defrag+alarm-disarm relieves the quota (C-01). Run
 		// EtcdRescueFn first to disarm NOSPACE, then run bounded evpurge
 		// and a follow-up online compact+defrag for the purged revisions.
-		remediated = c.runEtcdRescue(gctx, out) == nil
-		if remediated && gctx.Err() == nil {
+		// ErrOfflineDefragRequired means NOSPACE was disarmed and the write
+		// canary succeeded even though BoltDB remains bloated — still run
+		// evpurge + follow-up rescue so event storms do not immediately
+		// re-trip NOSPACE.
+		rerr := c.runEtcdRescue(gctx, out)
+		remediated = rerr == nil
+		if (rerr == nil || errors.Is(rerr, etcdmaint.ErrOfflineDefragRequired)) && gctx.Err() == nil {
 			if perr := c.runEvpurgeBounded(gctx, out); perr == nil && gctx.Err() == nil {
-				_ = c.runEtcdRescue(gctx, out)
+				if rerr2 := c.runEtcdRescue(gctx, out); rerr2 == nil {
+					remediated = true
+				}
 			}
 		}
 	} else {
@@ -379,6 +414,13 @@ func (c *GuardCheck) maybeFragDefrag(ctx context.Context, st etcdStatusInfo, aer
 		}
 	} else {
 		c.resetLeaderDeferCycle()
+		if p99, measured := c.walFsyncP99(); measured && p99 > etcdDefragMaxWALFsyncP99Sec {
+			c.d.State.AppendLogWarn(fmt.Sprintf(
+				"etcdguard: blocking proactive frag defrag — WAL fsync p99=%.3fs > %.3fs",
+				p99, etcdDefragMaxWALFsyncP99Sec))
+			c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "fsync_high").Inc()
+			return
+		}
 	}
 
 	gctx, gcancel := context.WithTimeout(ctx, cdeps.DefaultEtcdGuardBudget)
@@ -397,13 +439,16 @@ func (c *GuardCheck) maybeFragDefrag(ctx context.Context, st etcdStatusInfo, aer
 		c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "snapshot_error").Inc()
 		return
 	}
+	if haMode && st.memberID != 0 && st.memberID == st.leader {
+		if !c.moveLeaderBeforeDefrag(gctx, st, healthyFollowerID) {
+			c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "move_leader_failed").Inc()
+			return
+		}
+	}
 	c.d.State.AppendLog(fmt.Sprintf(
 		"ACTION: etcdguard frag defrag — db_size=%dMiB in_use=%dMiB frag_ratio=%.2f (>=%.2f) — ONLINE-ONLY compact+defrag",
 		st.dbSize>>20, st.dbUse>>20, fragRatio, c.d.Cfg.EtcdGuard.DefragFragRatio))
 	c.d.State.RateSpend(cdeps.FileRateEtcdFragDefrag)
-	if haMode {
-		c.moveLeaderBeforeDefrag(gctx, st, healthyFollowerID)
-	}
 	c.resetLeaderDeferCycle()
 	rescueAttempted = true
 	out := &guardLogWriter{d: c.d}
@@ -451,7 +496,11 @@ func (c *GuardCheck) VerifySnapshots() {
 			continue
 		}
 		for _, ent := range ents {
-			if ent.IsDir() || strings.HasSuffix(ent.Name(), ".tmp") {
+			name := ent.Name()
+			if ent.IsDir() || strings.HasPrefix(name, ".") ||
+				strings.HasSuffix(name, ".tmp") ||
+				strings.HasPrefix(name, "premaint-") ||
+				strings.HasPrefix(name, "quorum-forensic-") {
 				continue
 			}
 			fi, err := ent.Info()

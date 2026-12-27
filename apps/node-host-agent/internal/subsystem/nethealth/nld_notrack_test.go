@@ -97,8 +97,13 @@ func TestNLDNoTrackCheckOrderAppendedToGroup2Tail(t *testing.T) {
 	if len(e.n.groups[5].Entries) != 1 || e.n.groups[5].Entries[0].Name != checkNetstackTuning {
 		t.Fatalf("group 6 entries = %+v, want [%s]", e.n.groups[5].Entries, checkNetstackTuning)
 	}
-	if len(e.n.groups[6].Entries) != 1 || e.n.groups[6].Entries[0].Name != checkLBHealthCheckPort {
-		t.Fatalf("group 7 entries = %+v, want [%s]", e.n.groups[6].Entries, checkLBHealthCheckPort)
+	var got7 []string
+	for _, ent := range e.n.groups[6].Entries {
+		got7 = append(got7, ent.Name)
+	}
+	want7 := []string{checkLBHealthCheckPort, checkKubeProxyNFT, checkIPv6Blackhole}
+	if !slices.Equal(got7, want7) {
+		t.Fatalf("group 7 entries = %v, want %v", got7, want7)
 	}
 }
 

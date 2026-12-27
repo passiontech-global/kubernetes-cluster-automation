@@ -324,6 +324,23 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		Help: "Estimated p99 MVCC DB compaction pause duration from embedded etcd /metrics (-1 when unknown; observe-only).",
 	})
 	d.EtcdMVCCCompactionPauseSec.Set(-1)
+	d.ApiserverGoawayChanceMissing = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_apiserver_goaway_chance_missing",
+		Help: "1 when kube-apiserver on an HA control plane (>=2 backends) runs without a positive --goaway-chance flag (HTTP/2 hotspotting risk; observe-only).",
+	})
+	d.ApiserverGoawayChance = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_apiserver_goaway_chance",
+		Help: "Configured kube-apiserver --goaway-chance probability (0 when unset/disabled, -1 when kube-apiserver cmdline is unavailable; observe-only).",
+	})
+	d.ApiserverGoawayChance.Set(-1)
+	d.EtcdDBFragmentationRatio = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_controllerhygiene_etcd_db_fragmentation_ratio",
+		Help: "Embedded-etcd BoltDB fragmentation ratio (dbSize - dbInUse) / dbSize (observe-only).",
+	})
+	d.EtcdMVCCCompactionStall = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_etcd_mvcc_compaction_lag_stalled",
+		Help: "1 when embedded-etcd MVCC compaction keys counter has stalled across >=3 consecutive cycles while revisions advanced (observe-only).",
+	})
 
 	h := &Hygiene{Deps: d}
 	if err := subframe.RegisterAll(reg,
@@ -336,7 +353,9 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		d.KonnTLSSANMismatch, d.KonnTLSCertDaysRemaining,
 		d.EtcdBackupAgeSeconds, d.EtcdBackupValid,
 		d.ApiserverHeapPressureRatio, d.ApiserverGCCPURatio,
-		d.ApiserverEtcdCompactedEvents, d.EtcdMVCCCompactionPauseSec); err != nil {
+		d.ApiserverEtcdCompactedEvents, d.EtcdMVCCCompactionPauseSec,
+		d.ApiserverGoawayChanceMissing, d.ApiserverGoawayChance,
+		d.EtcdDBFragmentationRatio, d.EtcdMVCCCompactionStall); err != nil {
 		return nil, fmt.Errorf("register controllerhygiene metrics: %w", err)
 	}
 	if err := subframe.RegisterIfAbsent(reg, hoststate.NewHAProxyDrainCollector(d.DrainLedger)); err != nil {

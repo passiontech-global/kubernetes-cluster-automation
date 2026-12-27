@@ -584,3 +584,80 @@ func TestDrainArbitrationUnownedCompanionsAndEdgeLatchedHoldLog(t *testing.T) {
 		}
 	})
 }
+
+// P2: When both apiprober and a foreign owner (ccm_lease_loss) drained primary
+// and companion backends, and apiprober recovers while the foreign owner still
+// holds primary, tryArbitratedEnable must release apiprober's companion ledger
+// claims (without enabling companions in HAProxy) so the foreign owner is not
+// blocked from re-enabling companions when it later recovers.
+func TestDrainArbitrationReleasesCompanionClaimsWhenPrimaryHeldByForeignOwner(t *testing.T) {
+	dir := t.TempDir()
+	ledger := hoststate.NewHAProxyDrainLedger(dir)
+	bad := newAPIStub(t)
+	good := newAPIStub(t)
+	ha := newFakeHAProxy(t,
+		[2]string{"hub1", bad.addr()},
+		[2]string{"hub2", good.addr()},
+	)
+
+	p, err := New(Config{
+		SocketPath:        ha.sockPath,
+		BackendName:       "kube_apiserver",
+		CompanionBackends: []string{"konn_back"},
+		WatchdogStateDir:  dir,
+		DrainLedger:       ledger,
+		Mode:              ModeEnforce,
+		FailCycles:        1,
+		FrozenCycles:      1,
+		RecoverCycles:     1,
+		GapMin:            10,
+		HTTPClient:        bad.srv.Client(),
+		TokenFile:         "",
+		GuardSrc:          NewGuardReloader(t.TempDir()+"/absent.conf", GuardDefaults{}),
+	}, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// apiprober drains primary + companion on hub1.
+	bad.set(100, 200)
+	good.set(100, 100)
+	p.Cycle(context.Background())
+
+	// ccm_lease_loss also claims both primary and companion on hub1.
+	if err := ledger.EnterFrom("kube_apiserver", "hub1", hoststate.HAProxyOwnerCCMLeaseLoss); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.EnterFrom("konn_back", "hub1", hoststate.HAProxyOwnerCCMLeaseLoss); err != nil {
+		t.Fatal(err)
+	}
+
+	// hub1 recovers for apiprober while ccm_lease_loss still holds primary.
+	bad.set(300, 300)
+	good.set(300, 300)
+	before := len(ha.commands())
+	p.Cycle(context.Background())
+	newCmds := ha.commands()[before:]
+
+	// Must NOT enable primary or companion in HAProxy while foreign owner holds primary.
+	if hasCmd(newCmds, "enable server kube_apiserver/hub1") || hasCmd(newCmds, "enable server konn_back/hub1") {
+		t.Fatalf("unexpected enable while ccm_lease_loss holds primary: cmds=%v", newCmds)
+	}
+	// Both primary AND companion ledger claims for apiprober must be released.
+	if got := ledger.Owners("kube_apiserver", "hub1"); !slices.Equal(got, []string{hoststate.HAProxyOwnerCCMLeaseLoss}) {
+		t.Fatalf("primary owners=%v want [ccm_lease_loss]", got)
+	}
+	if got := ledger.Owners("konn_back", "hub1"); !slices.Equal(got, []string{hoststate.HAProxyOwnerCCMLeaseLoss}) {
+		t.Fatalf("companion owners=%v want [ccm_lease_loss] (apiprober claim not released)", got)
+	}
+
+	// Now ccm_lease_loss recovers and calls ArbitrateEnable on companion: must succeed with 0 remaining owners!
+	compEnabled := false
+	res, err := ledger.ArbitrateEnable("konn_back", "hub1", hoststate.HAProxyOwnerCCMLeaseLoss, func() (bool, error) {
+		compEnabled = true
+		return true, nil
+	})
+	if err != nil || !res.Enabled || !compEnabled || len(res.RemainingOwners) != 0 {
+		t.Fatalf("ccm_lease_loss companion enable blocked: res=%+v compEnabled=%v err=%v", res, compEnabled, err)
+	}
+}

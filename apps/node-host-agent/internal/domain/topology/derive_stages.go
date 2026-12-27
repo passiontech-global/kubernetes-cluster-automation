@@ -462,6 +462,19 @@ func parseNonDefaultIPv4CIDR(raw string) (string, bool) {
 	return ipNet.String(), true
 }
 
+// ensureIPv4CIDR normalizes an IPv4 CIDR string or appends "/32" to a bare
+// IPv4 address so pre-CIDR inputs never become "10.0.0.0/24/32".
+func ensureIPv4CIDR(raw string) string {
+	s := strings.TrimSpace(raw)
+	if strings.Contains(s, "/") {
+		if canon, ok := parseNonDefaultIPv4CIDR(s); ok {
+			return canon
+		}
+		return s
+	}
+	return s + "/32"
+}
+
 // stageUnsafeRoutes — remote registry ips + relays routed via the
 // remote marker.
 func stageUnsafeRoutes(t *Topology, c *deriveCtx) {
@@ -485,7 +498,7 @@ func stageUnsafeRoutes(t *Topology, c *deriveCtx) {
 			return
 		}
 		if ip := om.Str("ip"); ip != "" {
-			t.UnsafeRoutes = append(t.UnsafeRoutes, UnsafeRoute{ip + "/32", mk, 100})
+			t.UnsafeRoutes = append(t.UnsafeRoutes, UnsafeRoute{ensureIPv4CIDR(ip), mk, 100})
 		}
 		for _, r := range t.RelayMap[nm] {
 			siteOK := r.Sites == nil || slices.Contains(r.Sites, c.site)
@@ -499,7 +512,7 @@ func stageUnsafeRoutes(t *Topology, c *deriveCtx) {
 					continue
 				}
 				t.UnsafeRoutes = append(t.UnsafeRoutes,
-					UnsafeRoute{r.IP + "/32", mk, relayWeight(r.Weight)})
+					UnsafeRoute{ensureIPv4CIDR(r.IP), mk, relayWeight(r.Weight)})
 			}
 		}
 	})
@@ -511,7 +524,7 @@ func stageUnsafeRoutes(t *Topology, c *deriveCtx) {
 func stageCertSubnets(t *Topology, c *deriveCtx) {
 	var subnets []string
 	if selfIP := t.Node.Str("ip"); selfIP != "" {
-		subnets = append(subnets, selfIP+"/32")
+		subnets = append(subnets, ensureIPv4CIDR(selfIP))
 	} else {
 		t.Errors = append(t.Errors, fmt.Sprintf(
 			"node %q (mesh %q): registry entry has no ip — cert SAN subnets incomplete",
@@ -534,7 +547,7 @@ func stageCertSubnets(t *Topology, c *deriveCtx) {
 				t.NodeKey, c.self))
 			continue
 		}
-		subnets = append(subnets, r.IP+"/32")
+		subnets = append(subnets, ensureIPv4CIDR(r.IP))
 	}
 	t.CertSubnets = UniqSorted(subnets)
 }

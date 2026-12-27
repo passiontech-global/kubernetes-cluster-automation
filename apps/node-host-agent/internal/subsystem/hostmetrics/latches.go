@@ -66,6 +66,7 @@ func (l *Latches) Name() string { return "hostmetrics" }
 // exit.
 func (l *Latches) Run(ctx context.Context) {
 	defer l.c.kf.Close()
+	defer l.c.stopCPUProbe()
 	cycle.Every("hostmetrics", l.c.cfg.LatchInterval,
 		func(ctx context.Context) { l.refreshLatches(ctx) }).Run(ctx)
 }
@@ -114,10 +115,11 @@ func (l *Latches) refreshLatches(ctx context.Context) {
 		ie.probed++
 	}
 	c.updateInodePressureLatch(ie)
-	// Refresh the bounded LocalPV du walk and heavy 60s walks (/proc,
-	// cgroup scopes, TCP netlink census) off the scrape hotpath before
-	// kernelfail runs so ProcCount reuses the fresh /proc snapshot.
-	c.refreshLocalPV()
+	// Refresh heavy 60s walks (/proc, cgroup scopes, TCP netlink census)
+	// off the scrape hotpath before kernelfail runs so ProcCount reuses the
+	// fresh /proc snapshot. LocalPV walk runs AFTER reconcileHostWritesCtx
+	// and kf.Refresh(ctx) under a shared cross-PVC budget + ctx check so
+	// large PVCs cannot starve critical host heals and kernel latches.
 	procs, procsOK := c.refreshProcSnapshot()
 	c.refreshSystemDaemonCPU(procs, procsOK)
 	c.refreshSystemdScopes()
@@ -142,10 +144,13 @@ func (l *Latches) refreshLatches(ctx context.Context) {
 	// fixed order. Lives in the kernelfail subpackage; ticker-only
 	// — a scrape-side drain would steal records from this loop.
 	c.kf.Refresh(ctx)
-	// Publish background inotify and eBPF fdinfo/bpffs/vmallocinfo snapshots
-	// after kernelfail.Refresh (reusing its 60s singleflight /proc/*/fd sweep).
+	// Publish background LocalPV, inotify, eBPF, memory.min, and epoll/userns
+	// snapshots after kernelfail.Refresh (reusing its 60s singleflight /proc/*/fd sweep).
+	c.refreshLocalPVCtx(ctx)
 	c.refreshInotifySnapshot()
 	c.refreshEBPFSnapshot()
+	c.refreshMemoryMinSnapshot()
+	c.refreshEpollUserNSSnapshot()
 	// BUG-H6: while a latch stays held keep its mtime fresh so the
 	// janitor's LatchMaxAge reap can't retire an active signal.
 	// Restrict strictly to hostmetrics-owned latches that have an active

@@ -7,6 +7,7 @@
 package kernelfail
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,6 +27,10 @@ const kmsgFsErrorFile = "kmsg-fs-error"
 
 func (r *Runner) statePath(name string) string {
 	return filepath.Join(r.deps.StateDir, name)
+}
+
+func (r *Runner) holdLocalAction(ctx context.Context) bool {
+	return r.deps.Coord != nil && r.deps.Coord.HoldLocalAction(ctx)
 }
 
 // ensureStateLatch delegates to Store.EnterFresh so latch creation,

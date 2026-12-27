@@ -17,12 +17,15 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
@@ -113,55 +116,102 @@ func (d *Deps) buildClient() (*http.Client, error) {
 }
 
 // loadCreds resolves the admin client cert/key (+optional CA) PEM
-// blocks: admin.conf kubeconfig first (embedded *-data fields, file
-// refs resolved relative to the kubeconfig dir), then the flat
-// cert/key/ca files.
+// blocks: admin.conf kubeconfig first (respecting CurrentContext and
+// keeping cert/key paired from a single AuthInfo; file refs resolved
+// relative to the kubeconfig dir and HostRoot-confined for absolute
+// paths), then the flat cert/key/ca files.
 func (d *Deps) loadCreds() (cert, key, ca []byte, err error) {
 	if _, statErr := os.Stat(d.Cfg.AdminKubeconfig); statErr == nil {
 		kc, kerr := clientcmd.LoadFromFile(d.Cfg.AdminKubeconfig)
 		if kerr != nil {
 			return nil, nil, nil, fmt.Errorf("load %s: %w", d.Cfg.AdminKubeconfig, kerr)
 		}
-		for _, a := range kc.AuthInfos {
+		readAuthPair := func(a *clientcmdapi.AuthInfo) (cPEM, kPEM []byte) {
+			if a == nil {
+				return nil, nil
+			}
 			if len(a.ClientCertificateData) > 0 {
-				cert = a.ClientCertificateData
+				cPEM = a.ClientCertificateData
 			} else if a.ClientCertificate != "" {
 				// A kubeconfig that REFERENCES cert/key files and
 				// cannot read them is not "no creds" — warn so the
 				// blind-cycle no_creds result stays attributable.
-				ref := ResolveRel(d.Cfg.AdminKubeconfig, a.ClientCertificate)
+				ref := ResolveRelHost(d.Cfg.HostRoot, d.Cfg.AdminKubeconfig, a.ClientCertificate)
 				if b, rerr := os.ReadFile(ref); rerr != nil {
 					d.State.AppendLogWarn(fmt.Sprintf(
 						"controllerhygiene: kubeconfig client-cert %s unreadable: %v",
 						ref, rerr))
 				} else {
-					cert = b
+					cPEM = b
 				}
 			}
 			if len(a.ClientKeyData) > 0 {
-				key = a.ClientKeyData
+				kPEM = a.ClientKeyData
 			} else if a.ClientKey != "" {
-				ref := ResolveRel(d.Cfg.AdminKubeconfig, a.ClientKey)
+				ref := ResolveRelHost(d.Cfg.HostRoot, d.Cfg.AdminKubeconfig, a.ClientKey)
 				if b, rerr := os.ReadFile(ref); rerr != nil {
 					d.State.AppendLogWarn(fmt.Sprintf(
 						"controllerhygiene: kubeconfig client-key %s unreadable: %v",
 						ref, rerr))
 				} else {
-					key = b
+					kPEM = b
 				}
 			}
-			if len(cert) > 0 && len(key) > 0 {
-				break
+			if len(cPEM) == 0 || len(kPEM) == 0 {
+				return nil, nil
 			}
+			return cPEM, kPEM
 		}
-		for _, cl := range kc.Clusters {
+		readClusterCA := func(cl *clientcmdapi.Cluster) []byte {
+			if cl == nil {
+				return nil
+			}
 			if len(cl.CertificateAuthorityData) > 0 {
-				ca = cl.CertificateAuthorityData
-				break
+				return cl.CertificateAuthorityData
 			}
 			if cl.CertificateAuthority != "" {
-				if b, rerr := os.ReadFile(ResolveRel(d.Cfg.AdminKubeconfig, cl.CertificateAuthority)); rerr == nil {
-					ca = b
+				ref := ResolveRelHost(d.Cfg.HostRoot, d.Cfg.AdminKubeconfig, cl.CertificateAuthority)
+				if b, rerr := os.ReadFile(ref); rerr == nil {
+					return b
+				}
+			}
+			return nil
+		}
+
+		// Prefer the active CurrentContext so multi-context kubeconfigs never
+		// select a stale user or mix cert/key across unrelated AuthInfos.
+		if kc.CurrentContext != "" {
+			if curCtx, ok := kc.Contexts[kc.CurrentContext]; ok && curCtx != nil {
+				if a, ok := kc.AuthInfos[curCtx.AuthInfo]; ok {
+					cert, key = readAuthPair(a)
+				}
+				if cl, ok := kc.Clusters[curCtx.Cluster]; ok {
+					ca = readClusterCA(cl)
+				}
+			}
+		}
+		if len(cert) == 0 || len(key) == 0 {
+			names := make([]string, 0, len(kc.AuthInfos))
+			for name := range kc.AuthInfos {
+				names = append(names, name)
+			}
+			slices.Sort(names)
+			for _, name := range names {
+				if cPEM, kPEM := readAuthPair(kc.AuthInfos[name]); len(cPEM) > 0 && len(kPEM) > 0 {
+					cert, key = cPEM, kPEM
+					break
+				}
+			}
+		}
+		if len(ca) == 0 {
+			names := make([]string, 0, len(kc.Clusters))
+			for name := range kc.Clusters {
+				names = append(names, name)
+			}
+			slices.Sort(names)
+			for _, name := range names {
+				if caPEM := readClusterCA(kc.Clusters[name]); len(caPEM) > 0 {
+					ca = caPEM
 					break
 				}
 			}
@@ -191,7 +241,21 @@ func (d *Deps) loadCreds() (cert, key, ca []byte, err error) {
 // ResolveRel resolves a kubeconfig file reference relative to the
 // kubeconfig's directory (clientcmd semantics for non-absolute paths).
 func ResolveRel(kubeconfig, ref string) string {
+	return ResolveRelHost("", kubeconfig, ref)
+}
+
+// ResolveRelHost resolves a kubeconfig file reference: relative paths
+// resolve against kubeconfig's directory, and absolute paths are confined
+// beneath hostRoot (e.g. "/host") when running inside a DaemonSet pod so
+// rotating host kubeconfig refs such as /var/lib/k0s/pki/kubelet-client-current.pem
+// resolve to /host/var/lib/k0s/pki/kubelet-client-current.pem.
+func ResolveRelHost(hostRoot, kubeconfig, ref string) string {
 	if filepath.IsAbs(ref) {
+		if hostRoot != "" && hostRoot != "/" {
+			if joined, err := procfs.JoinConfinedHostPath(hostRoot, ref); err == nil {
+				return joined
+			}
+		}
 		return ref
 	}
 	return filepath.Join(filepath.Dir(kubeconfig), ref)

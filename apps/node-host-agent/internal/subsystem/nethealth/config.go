@@ -165,6 +165,14 @@ type Config struct {
 	ciliumRuntimeConfig           string
 	ipvsFile                      string
 	linkDelFn                     func(pid int, name string) error
+	// Wave 3 (#11): kube-proxy nftables table-wipe check + opt-in single-node bounce.
+	kubeProxyNFTBounceEnabled bool
+	kubeProxyNFTActiveFn      func() bool
+	// Wave 3 (#12): dual-stack IPv6 PTB/NDP firewall & differential egress audit (observe-only).
+	ipv6ProbeTarget   string
+	ipv6AuditInterval time.Duration
+	hasGlobalIPv6Fn   func() bool
+	ifInet6File       string
 
 	// Seams — nil gets production defaults.
 	// runHostCmd executes a host binary (ip, ping): hostexec NSNet —
@@ -234,12 +242,13 @@ type Config struct {
 	// Wave-7 host-netns netlink ports (idempotent Nebula route-guard
 	// restore + canary netlink conntrack table list/delete). Tests
 	// inject deterministic fixtures; applyDefaults fills netlinkx seams.
-	routeSessionFn        func(pid int, fn func(routeSession) error) error
-	routesFn              func(pid int) ([]netlink.Route, error)
-	routeReplaceDefaultFn func(pid int, dev string, src net.IP, table int) error
-	linkIndexFn           func(pid int, name string) (int, error)
-	conntrackListFn       func(pid int, filter netlinkx.ConntrackFilter) ([]netlinkx.ConntrackFlow, error)
-	conntrackDeleteFn     func(pid int, flows []netlinkx.ConntrackFlow) (int, error)
+	routeSessionFn          func(pid int, fn func(routeSession) error) error
+	routesFn                func(pid int) ([]netlink.Route, error)
+	routeReplaceDefaultFn   func(pid int, dev string, src net.IP, table int) error
+	routeSyncOwnedCIDRDevFn func(pid int, dsts []*net.IPNet, dev string) error
+	linkIndexFn             func(pid int, name string) (int, error)
+	conntrackListFn         func(pid int, filter netlinkx.ConntrackFilter) ([]netlinkx.ConntrackFlow, error)
+	conntrackDeleteFn       func(pid int, flows []netlinkx.ConntrackFlow) (int, error)
 	// adjtimexFn reads the kernel clock discipline — a modes==0
 	// (read-only) adjtimex(2) needs no CAP_SYS_TIME. Tests inject.
 	adjtimexFn func(buf *unix.Timex) (int, error)
@@ -488,7 +497,7 @@ func (c *Config) applyDefaults() {
 	}
 	if c.routeSessionFn == nil &&
 		c.routesFn == nil && c.rulesFn == nil && c.linkIndexFn == nil &&
-		c.routeReplaceDefaultFn == nil && c.ruleAddFn == nil {
+		c.routeReplaceDefaultFn == nil && c.routeSyncOwnedCIDRDevFn == nil && c.ruleAddFn == nil {
 		c.routeSessionFn = func(pid int, fn func(routeSession) error) error {
 			return netlinkx.WithRouteSession(pid, func(s *netlinkx.RouteSession) error {
 				return fn(s)
@@ -524,6 +533,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.routeReplaceDefaultFn == nil {
 		c.routeReplaceDefaultFn = netlinkx.RouteReplaceDefault
+	}
+	if c.routeSyncOwnedCIDRDevFn == nil {
+		c.routeSyncOwnedCIDRDevFn = netlinkx.RouteSyncOwnedCIDRDev
 	}
 	if c.linkIndexFn == nil {
 		c.linkIndexFn = netlinkx.LinkIndex
@@ -563,6 +575,16 @@ func (c *Config) applyDefaults() {
 	}
 	if c.ipvsFile == "" {
 		c.ipvsFile = filepath.Join(c.procRoot, "1", "net", "ip_vs")
+	}
+	if c.ifInet6File == "" {
+		if c.HostRoot != "" && c.HostRoot != "/" {
+			c.ifInet6File = filepath.Join(c.HostRoot, "proc", "1", "net", "if_inet6")
+		} else {
+			c.ifInet6File = filepath.Join(c.procRoot, "1", "net", "if_inet6")
+		}
+	}
+	if c.ipv6AuditInterval <= 0 {
+		c.ipv6AuditInterval = defaultIPv6AuditInterval
 	}
 	if c.ciliumRuntimeConfig == "" {
 		c.ciliumRuntimeConfig = defaultCiliumRuntimeConfig

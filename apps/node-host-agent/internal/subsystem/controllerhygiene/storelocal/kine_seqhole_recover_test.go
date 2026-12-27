@@ -89,13 +89,13 @@ func TestKineSeqHoleRecoverDefaultDisabledObserveOnly(t *testing.T) {
 	}
 	foundWarn := false
 	for _, ev := range evs.Items {
-		if ev.Reason == "KineSequenceHoleBurnStorm" && ev.Type == corev1.EventTypeWarning {
+		if ev.Reason == "KineSequenceHoleBurnStormObserved" && ev.Type == corev1.EventTypeWarning {
 			foundWarn = true
 			break
 		}
 	}
 	if !foundWarn {
-		t.Fatalf("expected KineSequenceHoleBurnStorm Warning Event in observe-only mode: %+v", evs.Items)
+		t.Fatalf("expected KineSequenceHoleBurnStormObserved Warning Event in observe-only mode: %+v", evs.Items)
 	}
 	if got := promtest.ToFloat64(e.H.Actions.WithLabelValues(cdeps.CheckKineTTL, "seqhole_observe")); got != 1 {
 		t.Fatalf("seqhole_observe action=%v want 1", got)

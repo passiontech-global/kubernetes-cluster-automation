@@ -27,7 +27,7 @@ func NewOverlayFSStale(d *wdeps.Deps) *OverlayFSStaleCheck {
 
 // NewIOPressure returns the diskstats + PSI io throttler.
 func NewIOPressure(d *wdeps.Deps) *IOPressureCheck {
-	return &IOPressureCheck{d: d, throttled: map[int]string{}}
+	return &IOPressureCheck{d: d, throttled: map[int]ioThrottledIdent{}}
 }
 
 // NewConntrackLiberal returns the neb1 be_liberal fixer.

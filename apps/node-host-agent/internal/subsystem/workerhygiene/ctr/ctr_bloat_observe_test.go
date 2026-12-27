@@ -288,3 +288,69 @@ func TestCtrBloatObservePreservesMetricOnTransientCRIError(t *testing.T) {
 		t.Fatalf("transient CRI error zeroed orphan_shims metric: got %v, want preserved 1", got)
 	}
 }
+
+func TestCtrBloatObserveNumericSnapshotDirAndOCISubjectCache(t *testing.T) {
+	e := fixture(t)
+	k0sData := t.TempDir()
+	e.H.Cfg.K0sDataDir = k0sData
+	e.H.Cfg.CtrSocket = "/run/k0s/containerd.sock"
+	e.H.Cfg.CtrTaskRoot = filepath.Join(k0sData, "containerd", "io.containerd.runtime.v2.task", "k8s.io")
+	snapRoot := filepath.Join(k0sData, "containerd", "io.containerd.snapshotter.v1.overlayfs", "snapshots")
+	e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
+
+	// Realistic containerd layout: 64-hex snapshot metadata key maps to numeric dir "42/fs".
+	detachedKey := shaHex('8')
+	testutil.WriteFile(t, filepath.Join(snapRoot, "42", "fs", "layer.bin"), strings.Repeat("X", 4096))
+
+	// OCI 1.1 referrer manifest with "subject" digest referencing subjectHex.
+	blobsDir := filepath.Join(k0sData, "containerd", "io.containerd.content.v1.content", "blobs", "sha256")
+	refManHex := shaHex('5')
+	subjectHex := shaHex('6')
+	refManPath := filepath.Join(blobsDir, refManHex)
+	subjectPath := filepath.Join(blobsDir, subjectHex)
+	testutil.WriteFile(t, refManPath, fmt.Sprintf(`{"subject":{"digest":"sha256:%s"}}`, subjectHex))
+	testutil.WriteFile(t, subjectPath, "subject-manifest-bytes")
+	old := e.Now.Add(-3 * time.Hour)
+	_ = os.Chtimes(refManPath, old, old)
+	_ = os.Chtimes(subjectPath, old, old)
+
+	e.H.Cfg.Seams.Ctr.ExecOut = func(_ context.Context, argv ...string) (string, error) {
+		line := strings.Join(argv, " ")
+		switch {
+		case strings.Contains(line, "snapshots ls"):
+			return fmt.Sprintf("KEY PARENT KIND\n%s - Active\n", detachedKey), nil
+		case strings.Contains(line, "snapshots mounts"):
+			return fmt.Sprintf("mount -t overlay overlay -o workdir=%s/42/work,upperdir=%s/42/fs /dev/null\n", snapRoot, snapRoot), nil
+		case strings.Contains(line, "images ls"):
+			return fmt.Sprintf("REF TYPE DIGEST SIZE PLATFORMS LABELS\nreg/att:v1 application/vnd.oci.image.manifest.v1+json sha256:%s 1KiB linux/amd64 -\n", refManHex), nil
+		default:
+			return "", nil
+		}
+	}
+
+	chk := wdepstest.Check[*ctr.CtrBloatObserveCheck](e.H, wdeps.CheckCtrBloatObserve)
+	ce := &wdeps.CycleEnv{
+		WorkerActive: true,
+		TasksOnce:    func() (map[string][]wdeps.CtrTask, bool) { return map[string][]wdeps.CtrTask{}, true },
+	}
+	chk.Run(context.Background(), ce)
+
+	if got := promtest.ToFloat64(e.H.Deps.CtrDetachedSnapshotsCount); got != 1 {
+		t.Fatalf("CtrDetachedSnapshotsCount = %v, want 1", got)
+	}
+	if got := promtest.ToFloat64(e.H.Deps.CtrDetachedSnapshotsBytes); got != 4096 {
+		t.Fatalf("CtrDetachedSnapshotsBytes = %v, want 4096 from numeric dir 42/fs", got)
+	}
+	if got := promtest.ToFloat64(e.H.Deps.CtrUnreferencedBlobsCount); got != 0 {
+		t.Fatalf("OCI subject blob falsely counted as unreferenced: count=%v", got)
+	}
+
+	// Cycle 2: corrupting the manifest file on disk (still same sha256 hex) proves
+	// the immutable content-addressed cache avoids re-reading/reparsing it.
+	testutil.WriteFile(t, refManPath, "not-json")
+	_ = os.Chtimes(refManPath, old, old)
+	chk.Run(context.Background(), ce)
+	if got := promtest.ToFloat64(e.H.Deps.CtrUnreferencedBlobsCount); got != 0 {
+		t.Fatalf("expected cached OCI manifest refs to preserve subject without re-parse, got unref=%v", got)
+	}
+}

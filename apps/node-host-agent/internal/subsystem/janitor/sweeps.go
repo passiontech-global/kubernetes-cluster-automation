@@ -344,6 +344,9 @@ func (j *Janitor) ipMonitorCgroupProtected(pid int) (bool, string) {
 			if strings.HasSuffix(seg, ".service") && !isLegacyUnit(seg) {
 				return true, "managed by active systemd unit " + seg
 			}
+			if strings.HasSuffix(seg, ".scope") && !isLegacyUnit(seg) {
+				return true, "belongs to systemd scope " + seg
+			}
 		}
 	}
 	return false, ""

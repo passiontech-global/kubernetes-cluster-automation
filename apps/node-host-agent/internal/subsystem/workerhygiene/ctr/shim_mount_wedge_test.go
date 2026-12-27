@@ -918,4 +918,70 @@ func TestShimMountWedgeForeignScopeAndKillFailure(t *testing.T) {
 			t.Fatalf("ebusy_shim_kill = %v, want 0 when KillFn failed", v)
 		}
 	})
+
+	t.Run("fresh_pod_dir_and_live_task_skipped_and_reaped_mounts_filtered", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.ConsecNeeded = 1
+		e.SDReply.Set("umount", "")
+
+		// 1. Fresh pod dir (< 30m) absent from RV=0 Pods must NOT be unmounted or SIGKILLed.
+		freshUID := "fresh-flushing-pod"
+		freshPodDir := filepath.Join(e.KubepodsDir, freshUID)
+		if err := os.MkdirAll(freshPodDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		freshMtime := e.Now.Add(-5 * time.Minute)
+		if err := os.Chtimes(freshPodDir, freshMtime, freshMtime); err != nil {
+			t.Fatal(err)
+		}
+		freshMount := filepath.Join(freshPodDir, "volumes", "kubernetes.io~csi", "pvc-1", "mount")
+		writeMountinfo(t, e, []string{miLine(freshMount)})
+		setupPinningProc(t, e, 43010, "containerd-shim", "S",
+			"0::/system.slice/k0sworker.service\n",
+			"Uid:\t0\t0\t0\t0\n",
+			freshMount, miLine(freshMount))
+
+		runMountinfoCycle(e, true)
+		if e.SDRan("umount") || len(e.Kills) != 0 {
+			t.Fatalf("fresh <30m pod dir was touched: umount=%v kills=%v", e.SDRan("umount"), e.Kills)
+		}
+
+		// 2. Old pod dir (>= 30m) WITH a live containerd task (t.Live=true) must NOT be touched.
+		oldMtime := e.Now.Add(-45 * time.Minute)
+		if err := os.Chtimes(freshPodDir, oldMtime, oldMtime); err != nil {
+			t.Fatal(err)
+		}
+		e.H.Check(wdeps.CheckMountinfo).Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			TasksOnce: func() (map[string][]wdeps.CtrTask, bool) {
+				return map[string][]wdeps.CtrTask{
+					freshUID: {{ID: strings.Repeat("d", 64), UID: freshUID, PID: 43011, Live: true}},
+				}, true
+			},
+		})
+		if e.SDRan("umount") || len(e.Kills) != 0 {
+			t.Fatalf("live containerd task pod was touched: umount=%v kills=%v", e.SDRan("umount"), e.Kills)
+		}
+
+		// 3. Once pod dir is >=30m AND task is !Live, orphan unmount runs and filters
+		// the reaped mount out of entries so shim_mount_wedge does not double-umount it.
+		e.H.Check(wdeps.CheckMountinfo).Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			TasksOnce: func() (map[string][]wdeps.CtrTask, bool) {
+				return map[string][]wdeps.CtrTask{}, true
+			},
+		})
+		// Orphan pod-vol needs 30m marker first; shim wedge sees it once marker is absent -> 1 umount.
+		umountCount := 0
+		for _, cmd := range e.SDCmds {
+			if strings.Contains(strings.Join(cmd, " "), "umount") {
+				umountCount++
+			}
+		}
+		if umountCount != 1 {
+			t.Fatalf("expected exactly 1 umount after age>=30m and !Live, got %d (%v)", umountCount, e.SDCmds)
+		}
+	})
 }

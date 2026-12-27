@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -97,7 +98,12 @@ func (s *stubContainerServer) List(context.Context, *containersv1.ListContainers
 
 func startStubSnapGRPC(t *testing.T, snapSrv *stubSnapServer, ctrSrv *stubContainerServer) (string, *grpc.Server) {
 	t.Helper()
-	sock := filepath.Join(t.TempDir(), "containerd.sock")
+	sockDir, err := os.MkdirTemp("", "ctrgc-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "c.sock")
 	var lc net.ListenConfig
 	lis, err := lc.Listen(context.Background(), "unix", sock)
 	if err != nil {

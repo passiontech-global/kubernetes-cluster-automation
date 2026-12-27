@@ -7,6 +7,7 @@ package wdeps_test
 import (
 	"context"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -56,13 +57,22 @@ func (s *stubCtrImages) Delete(_ context.Context, req *imagesv1.DeleteImageReque
 
 type stubCtrContent struct {
 	contentv1.UnimplementedContentServer
-	now     time.Time
-	aborted string
+	now      time.Time
+	aborted  string
+	statuses []string
 }
 
 func (s *stubCtrContent) Abort(_ context.Context, req *contentv1.AbortRequest) (*emptypb.Empty, error) {
 	s.aborted = req.GetRef()
 	return &emptypb.Empty{}, nil
+}
+
+func (s *stubCtrContent) ListStatuses(context.Context, *contentv1.ListStatusesRequest) (*contentv1.ListStatusesResponse, error) {
+	out := make([]*contentv1.Status, 0, len(s.statuses))
+	for _, ref := range s.statuses {
+		out = append(out, &contentv1.Status{Ref: ref})
+	}
+	return &contentv1.ListStatusesResponse{Statuses: out}, nil
 }
 
 func (s *stubCtrContent) List(_ *contentv1.ListContentRequest, srv contentv1.Content_ListServer) error {
@@ -76,8 +86,13 @@ func (s *stubCtrContent) List(_ *contentv1.ListContentRequest, srv contentv1.Con
 
 type stubCtrLeases struct {
 	leasesv1.UnimplementedLeasesServer
-	now     time.Time
-	deleted string
+	now         time.Time
+	deleted     string
+	syncDeleted string
+}
+
+func (s *stubCtrLeases) Create(_ context.Context, req *leasesv1.CreateRequest) (*leasesv1.CreateResponse, error) {
+	return &leasesv1.CreateResponse{Lease: &leasesv1.Lease{ID: req.GetID()}}, nil
 }
 
 func (s *stubCtrLeases) List(context.Context, *leasesv1.ListRequest) (*leasesv1.ListResponse, error) {
@@ -87,7 +102,11 @@ func (s *stubCtrLeases) List(context.Context, *leasesv1.ListRequest) (*leasesv1.
 }
 
 func (s *stubCtrLeases) Delete(_ context.Context, req *leasesv1.DeleteRequest) (*emptypb.Empty, error) {
-	s.deleted = req.GetID()
+	if req.GetSync() {
+		s.syncDeleted = req.GetID()
+	} else {
+		s.deleted = req.GetID()
+	}
 	return &emptypb.Empty{}, nil
 }
 
@@ -148,7 +167,14 @@ func TestCtrGRPCFirstAndCLIFallback(t *testing.T) {
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 
 	t.Run("grpc_unix_socket_avoids_cli_exec", func(t *testing.T) {
-		sock := filepath.Join(t.TempDir(), "containerd.sock")
+		// Keep unix socket path well under Linux's 108-byte sun_path limit
+		// even when TMPDIR is a long directory path.
+		sockDir, err := os.MkdirTemp("", "ctrg-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sock := filepath.Join(sockDir, "c.sock")
 		var lc net.ListenConfig
 		lis, err := lc.Listen(ctx, "unix", sock)
 		if err != nil {
@@ -157,7 +183,7 @@ func TestCtrGRPCFirstAndCLIFallback(t *testing.T) {
 		defer func() { _ = lis.Close() }()
 
 		imgs := &stubCtrImages{}
-		cont := &stubCtrContent{now: now}
+		cont := &stubCtrContent{now: now, statuses: []string{"active-ing-1"}}
 		leases := &stubCtrLeases{now: now}
 		snaps := &stubCtrSnapshots{now: now}
 		ctrs := &stubCtrContainers{}
@@ -193,6 +219,12 @@ func TestCtrGRPCFirstAndCLIFallback(t *testing.T) {
 		}
 		if err := cfg.Seams.Ctr.RmIngest(ctx, "ing-1"); err != nil || cont.aborted != "ing-1" {
 			t.Fatalf("RmIngest err=%v aborted=%q", err, cont.aborted)
+		}
+		if activeIngs, err := cfg.Seams.Ctr.ListActiveIngests(ctx); err != nil || !activeIngs["active-ing-1"] {
+			t.Fatalf("ListActiveIngests = (%+v, %v)", activeIngs, err)
+		}
+		if err := cfg.Seams.Ctr.PruneContent(ctx); err != nil || !strings.HasPrefix(leases.syncDeleted, "nha-gc-sync-") {
+			t.Fatalf("PruneContent err=%v syncDeleted=%q", err, leases.syncDeleted)
 		}
 		if ages, err := cfg.Seams.Ctr.ContentAges(ctx); err != nil || ages["sha256:blob9"] != 3*time.Hour {
 			t.Fatalf("ContentAges = (%+v, %v)", ages, err)
@@ -249,8 +281,8 @@ func TestCtrGRPCFirstAndCLIFallback(t *testing.T) {
 		if err != nil || len(leases) != 1 || leases[0].ID != "l-cli" {
 			t.Fatalf("Leases CLI fallback = (%+v, %v)", leases, err)
 		}
-		if !strings.Contains(f.Joined(), "k0s ctr -n k8s.io leases ls") {
-			t.Fatalf("CLI argv missing: %s", f.Joined())
+		if !strings.Contains(f.Joined(), "k0s ctr --address "+cfg.CtrSocket+" -n k8s.io leases ls") {
+			t.Fatalf("CLI argv missing pinned --address: %s", f.Joined())
 		}
 		if err := cfg.Seams.Ctr.RmSnapshot(ctx, "snap-cli"); err != nil {
 			t.Fatalf("RmSnapshot CLI fallback err=%v", err)
@@ -258,13 +290,19 @@ func TestCtrGRPCFirstAndCLIFallback(t *testing.T) {
 		if !strings.Contains(f.Joined(), "k0s ctr --address "+cfg.CtrSocket+" -n k8s.io snapshots rm -- snap-cli") {
 			t.Fatalf("RmSnapshot CLI argv missing pinned --address: %s", f.Joined())
 		}
-		// Strict gRPC mode must NEVER fall back to CLI when socket is unavailable.
+		// gRPC-only content.Abort and PruneContent must NOT invoke nonexistent CLI commands.
 		before := f.Joined()
+		if err := cfg.Seams.Ctr.RmIngest(ctx, "ing-cli"); err == nil {
+			t.Fatal("expected RmIngest to fail when gRPC socket is absent (no invalid CLI fallback)")
+		}
+		if err := cfg.Seams.Ctr.PruneContent(ctx); err == nil {
+			t.Fatal("expected PruneContent to fail when gRPC socket is absent (no invalid CLI fallback)")
+		}
 		if err := cfg.Seams.Ctr.RmSnapshotStrict(ctx, "snap-grpc-only", true); err == nil {
 			t.Fatal("expected RmSnapshotStrict(requireGRPC=true) to fail when socket absent")
 		}
 		if f.Joined() != before {
-			t.Fatalf("RmSnapshotStrict(requireGRPC=true) unexpectedly invoked CLI fallback: %s", f.Joined())
+			t.Fatalf("gRPC-only methods unexpectedly invoked CLI fallback: %s", f.Joined())
 		}
 	})
 }

@@ -94,7 +94,7 @@ func (c *DriftCheck) readExternalAddressCached() string {
 func (c *DriftCheck) verifyKonnectivityLiveTLS(ctx context.Context, addr string, liveCert *x509.Certificate) {
 	extAddr := c.readExternalAddressCached()
 	if liveCert == nil {
-		if extAddr == "" || c.d.Cfg.TLSCertFn == nil {
+		if c.d.Cfg.TLSCertFn == nil {
 			return
 		}
 		cert, err := c.d.Cfg.TLSCertFn(ctx, addr)

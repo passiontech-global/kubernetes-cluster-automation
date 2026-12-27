@@ -399,9 +399,10 @@ func (c *StorageCheck) sqlite3KineLargeObjects(ctx context.Context, dbPath strin
 	r, hostDB := c.sqlite3Host(hostRoot, dbPath)
 	out, err := r.ExecCombinedBounded(ctx, hostexec.NSAll,
 		kineLargeObjectsBudget, "sqlite3", "-readonly", hostDB,
-		"PRAGMA busy_timeout=5000; "+
-			"WITH latest AS (SELECT name, length(value) AS val_len, deleted, ROW_NUMBER() OVER (PARTITION BY name ORDER BY id DESC) AS rn FROM kine) "+
-			"SELECT val_len, name FROM latest WHERE rn = 1 AND deleted = 0 ORDER BY val_len DESC LIMIT 10;")
+		"PRAGMA busy_timeout=5000; PRAGMA query_only=ON; "+
+			"SELECT length(value) AS val_len, name FROM kine "+
+			"WHERE id IN (SELECT MAX(id) FROM kine GROUP BY name) AND deleted = 0 "+
+			"ORDER BY val_len DESC LIMIT 10;")
 	if err != nil {
 		if sqlite3Missing(err, out) {
 			return nil, ErrNoSQLite3

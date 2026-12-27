@@ -185,7 +185,7 @@ func evictCasPkgDir(ctx context.Context, shardRoot *os.Root, name string, maxAge
 				return uerr
 			}
 		}
-		if rerr := removeTreeRoot(shardRoot, name); rerr != nil {
+		if rerr := removeTreeRootCtx(ctx, shardRoot, name); rerr != nil {
 			return rerr
 		}
 		freedBytes = pkgBytes
@@ -288,7 +288,7 @@ func (p *Pruner) pruneCasPkgsRoot(ctx context.Context, scRoot *os.Root, cfg Conf
 							subBytes = diskUsageRoot(ctx, sub)
 							_ = sub.Close()
 						}
-						if rerr := removeTreeRoot(shardRoot, name); rerr == nil {
+						if rerr := removeTreeRootCtx(ctx, shardRoot, name); rerr == nil {
 							stagingDeleted++
 							p.filesDeleted.WithLabelValues("cas-pkgs").Inc()
 							p.bytesFreed.Add(float64(subBytes))

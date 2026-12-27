@@ -76,29 +76,29 @@ func (g *Guard) guardRun(ctx context.Context, pg, user, pass string,
 	// target <= crev implies crev > 0 — the head <= Tail / crev == 0
 	// combinations that used to fall back to target=head are skipped
 	// above, so no never-compacted overshoot remains.
-	target := head - g.d.Cfg.Tail
-	sweepBelow := false
-	if target <= crev {
-		// Fewer than Tail new revisions since the last compact —
-		// pushing compact_revision to head would erase the watch
-		// tail buffer and storm the apiserver with 410 Gone. Hold
-		// at crev instead so the DELETE only sweeps history.
-		target = crev
-		// rows-debt with the marker already at/ahead of the safe
-		// horizon: the forward compact has NO window to advance
-		// through (cur == target → zero chunks), yet dead rows
-		// BELOW compact_rev keep piling up — the table stays over
-		// RowsMax and every cycle re-fires into an empty session.
-		// Sweep [minID, crev] in bounded chunks instead: rows under
-		// the marker are already-compacted history, safe to drop
-		// WITHOUT advancing compact_rev_key (there is no forward
-		// progress to record — the marker only gates deletions).
-		sweepBelow = rows > g.d.Cfg.RowsMax && minID < crev
-		if sweepBelow {
-			note(fmt.Sprintf(
-				"below-horizon sweep: rows=%d min_id=%d compact_rev=%d",
-				rows, minID, crev))
+	//
+	// Below-horizon sweep (sweepBelow): when rows > RowsMax and dead
+	// rows exist below compact_rev (minID < crev), sweep [minID, crev]
+	// in bounded chunks whenever either target <= crev (no forward
+	// window) OR retained <= RetainedMax (rows-debt is dominated by
+	// shadowed history below compact_rev while active writes keep
+	// head - Tail > crev). Forward compaction still takes priority when
+	// retained > RetainedMax, preserving sweep-cursor across cycles.
+	shouldSweepBelow := func(h, c, r, minI, tgt int64) bool {
+		if r <= g.d.Cfg.RowsMax || minI >= c {
+			return false
 		}
+		return tgt <= c || h-c <= g.d.Cfg.RetainedMax
+	}
+	target := head - g.d.Cfg.Tail
+	if target <= crev {
+		target = crev
+	}
+	sweepBelow := shouldSweepBelow(head, crev, rows, minID, target)
+	if sweepBelow {
+		note(fmt.Sprintf(
+			"below-horizon sweep: rows=%d min_id=%d compact_rev=%d",
+			rows, minID, crev))
 	}
 	// MaintMu serializes this advisory-locked session against the
 	// maint loop's heavy window on this host — the pg advisory
@@ -138,11 +138,10 @@ func (g *Guard) guardRun(ctx context.Context, pg, user, pass string,
 			return
 		}
 		target = head - g.d.Cfg.Tail
-		sweepBelow = false
 		if target <= crev {
 			target = crev
-			sweepBelow = rows > g.d.Cfg.RowsMax && minID < crev
 		}
+		sweepBelow = shouldSweepBelow(head, crev, rows, minID, target)
 		target = g.clampStepTarget(crev, target)
 		if !sweepBelow && crev >= target {
 			if rows <= g.d.Cfg.RowsMax {
@@ -204,8 +203,6 @@ func (g *Guard) guardRun(ctx context.Context, pg, user, pass string,
 			} else {
 				g.writeSweepCursor(sweepLo)
 			}
-		} else {
-			g.clearSweepCursor()
 		}
 		// The bash re-read compact_rev + rows after the loop —
 		// how far the chunks actually got and the post-VACUUM

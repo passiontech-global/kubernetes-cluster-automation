@@ -142,6 +142,10 @@ const (
 	// (in-flight lock files / staging dirs) survive even a crit
 	// prune. The cache is rebuildable — an active install isn't.
 	ccCritFloorAge = 5 * time.Minute
+	// ccNodeDepsLockCritFloor keeps a >=30m floor on NodeDepsLockAge
+	// even at DiskCrit (>=85% disk) so slow live CI installs do not
+	// lose active staging dirs or lock files mid-flight.
+	ccNodeDepsLockCritFloor = 30 * time.Minute
 	// ccGoBuildGraceAge is the absolute in-flight floor for the
 	// go-build buckets: entries younger than this are never pruned —
 	// not by the age rules (which collapse to ccCritFloorAge under
@@ -483,6 +487,7 @@ type Pruner struct {
 	trashBytesFreed        prometheus.Counter
 
 	trashMu      sync.Mutex
+	seenTrash    map[string]struct{}
 	trashGaugeMu sync.Mutex
 	trashGen     atomic.Uint64
 
@@ -516,6 +521,23 @@ func canonicalSharedCacheBucket(name string) string {
 		return name
 	}
 	return "other"
+}
+
+// canonicalFilesDeletedBucket normalizes bucket labels emitted on
+// node_host_agent_concourse_cache_files_deleted_total so untrusted 0777
+// directory names (e.g. go-build-<tag>, bundle/ruby/<abi>/cache) collapse
+// onto the bounded canonical bucket set.
+func canonicalFilesDeletedBucket(name string) string {
+	top := name
+	if i := strings.IndexByte(top, '/'); i >= 0 {
+		top = top[:i]
+	}
+	switch top {
+	case "manifests", "overlays":
+		return "node-deps"
+	default:
+		return canonicalSharedCacheBucket(top)
+	}
 }
 
 func newBucketTotalsMap() map[string]uint64 {

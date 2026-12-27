@@ -128,7 +128,13 @@ func (m *Maint) checkAndWidenSequence(ctx context.Context, pg, user, pass string
 			"ALTER SEQUENCE %s AS bigint MAXVALUE %d;\n",
 		kdeps.SQLIdent(seqName), bigintMax)
 	script := kdeps.WrapAdvisoryLockScript(m.d.Cfg.AdvisoryLockID, "kw_locked", stmt)
-	sout, serr := m.d.PsqlScript(ctx, pg, user, pass, kdeps.AppNameMaint, script)
+	var (
+		sout string
+		serr error
+	)
+	m.d.WithMaintLock(func() {
+		sout, serr = m.d.PsqlScript(ctx, pg, user, pass, kdeps.AppNameMaint, script)
+	})
 	if serr != nil {
 		note(fmt.Sprintf("seq-widen-fail: %v", serr))
 		logger().Warn("kinedb: ALTER SEQUENCE AS bigint failed", "seq", seqName, "err", serr)

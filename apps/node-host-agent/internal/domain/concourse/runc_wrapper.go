@@ -94,23 +94,39 @@ func runRuncWrapper(argv []string, env []string, runcReal string,
 // The bool reports `is_create=1 && -n "$bundle"`.
 func createBundle(args []string) (string, bool) {
 	isCreate := false
+	seenSubcmd := false
 	bundle := ""
 	prev := ""
 	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
 		// A `-`-prefixed arg after -b/--bundle is another flag, not
 		// the bundle path — treat it as "no bundle value" instead of
 		// consuming it.
 		if (prev == "--bundle" || prev == "-b") &&
 			!strings.HasPrefix(arg, "-") {
 			bundle = arg
+			prev = arg
+			continue
+		}
+		// Skip values of known runc global/subcommand flags that take a
+		// separate argument so they are not mistaken for the subcommand.
+		if prev == "--root" || prev == "--log" || prev == "--log-format" ||
+			prev == "--pid-file" || prev == "--console-socket" || prev == "-f" {
+			prev = arg
+			continue
 		}
 		switch {
 		case strings.HasPrefix(arg, "--bundle="):
 			bundle = arg[len("--bundle="):]
 		case strings.HasPrefix(arg, "-b="):
 			bundle = arg[len("-b="):]
-		case arg == "create":
-			isCreate = true
+		case !strings.HasPrefix(arg, "-") && !seenSubcmd:
+			seenSubcmd = true
+			if arg == "create" {
+				isCreate = true
+			}
 		}
 		prev = arg
 	}

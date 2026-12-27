@@ -98,6 +98,12 @@ func TestCSIGuardRefusedPruning(t *testing.T) {
 
 	t.Run("preserves_on_error", func(t *testing.T) {
 		d, f := rtDeps(t)
+		shortDir, err := os.MkdirTemp("", "csig-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+		d.Cfg.PodsDir = filepath.Join(shortDir, "pods")
 		d.Cfg.Wave2.CSIGuardMode = envx.ModeOn
 		d.Cfg.Wave2.CSIHealEnabled = false
 		chk := NewCSIGuard(d)

@@ -34,8 +34,24 @@ func defaultKernelRelease() (string, error) {
 	return strings.TrimSpace(string(b)), nil
 }
 
+// parseRC parses a Linux release-candidate segment such as "rc1" or "rc10".
+func parseRC(seg string) (int, bool) {
+	lower := strings.ToLower(seg)
+	rest, ok := strings.CutPrefix(lower, "rc")
+	if !ok || rest == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(rest)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
 // compareKernelVersions compares Debian/Ubuntu kernel release strings such as
-// "6.8.0-155-generic" and "6.8.0-163-generic" numerically per dot/dash segment.
+// "6.8.0-155-generic" and "6.8.0-163-generic" numerically per dot/dash segment,
+// ranking pre-release "-rcN" versions strictly lower than their corresponding
+// release (e.g. 6.8.0-rc1 < 6.8.0-rc10 < 6.8.0 < 6.8.0-1-generic).
 func compareKernelVersions(a, b string) int {
 	split := func(s string) []string {
 		return strings.FieldsFunc(s, func(r rune) bool {
@@ -46,12 +62,34 @@ func compareKernelVersions(a, b string) int {
 	n := max(len(pa), len(pb))
 	for i := range n {
 		if i >= len(pa) {
+			if _, isRC := parseRC(pb[i]); isRC {
+				return 1 // release (a) > pre-release (b)
+			}
 			return -1
 		}
 		if i >= len(pb) {
+			if _, isRC := parseRC(pa[i]); isRC {
+				return -1 // pre-release (a) < release (b)
+			}
 			return 1
 		}
 		sa, sb := pa[i], pb[i]
+		rcA, isRCA := parseRC(sa)
+		rcB, isRCB := parseRC(sb)
+		switch {
+		case isRCA && isRCB:
+			if rcA != rcB {
+				if rcA < rcB {
+					return -1
+				}
+				return 1
+			}
+			continue
+		case isRCA:
+			return -1 // rcN < release/build segment
+		case isRCB:
+			return 1
+		}
 		na, erra := strconv.Atoi(sa)
 		nb, errb := strconv.Atoi(sb)
 		if erra == nil && errb == nil {
@@ -84,10 +122,16 @@ func newestBootKernel(bootDir string) (string, bool) {
 	newest := ""
 	for _, ent := range entries {
 		name := ent.Name()
-		if !strings.HasPrefix(name, "vmlinuz-") || strings.HasSuffix(name, ".old") {
+		if !strings.HasPrefix(name, "vmlinuz-") ||
+			strings.HasSuffix(name, ".old") ||
+			strings.HasSuffix(name, ".bak") ||
+			strings.Contains(name, ".dpkg-") {
 			continue
 		}
 		ver := strings.TrimPrefix(name, "vmlinuz-")
+		// Ubuntu/Debian SecureBoot kernels install vmlinuz-<ver>.efi.signed;
+		// strip the signing suffix so it compares against uname -r cleanly.
+		ver = strings.TrimSuffix(ver, ".efi.signed")
 		if ver == "" {
 			continue
 		}

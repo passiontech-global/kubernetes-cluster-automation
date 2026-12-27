@@ -6,11 +6,13 @@ package etcd
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/etcdmaint"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/cdeps"
 )
 
@@ -70,4 +72,60 @@ func TestMaybeRemoveDeadLearnerRespectsCorruptBlocked(t *testing.T) {
 	if called {
 		t.Fatal("maybeRemoveDeadLearner must fail closed when corruptBlocked() is true")
 	}
+}
+
+func TestPickHealthyFollowerForMoveLeaderFailsClosed(t *testing.T) {
+	members := []etcdmaint.MemberInfo{
+		{ID: 101, Name: "ctrl-1", ClientURLs: []string{"https://10.0.0.1:2379"}},
+		{ID: 202, Name: "ctrl-2", ClientURLs: []string{"https://10.0.0.2:2379"}},
+		{ID: 303, Name: "ctrl-3", ClientURLs: []string{"https://10.0.0.3:2379"}},
+	}
+	st := etcdStatusInfo{memberID: 101, leader: 101}
+
+	t.Run("error_without_stdout_returns_zero", func(t *testing.T) {
+		chk := &GuardCheck{d: &cdeps.Deps{Cfg: cdeps.Config{
+			Seams: cdeps.Seams{Etcd: cdeps.Etcd{
+				EtcdctlFn: func(context.Context, ...string) ([]byte, error) {
+					return nil, errors.New("exit status 1")
+				},
+			}},
+		}}}
+		if got := chk.pickHealthyFollowerForMoveLeader(context.Background(), st, members); got != 0 {
+			t.Fatalf("got=%d want 0 (fail-closed on health error)", got)
+		}
+	})
+
+	t.Run("nonzero_exit_mixed_json_picks_only_healthy_peer", func(t *testing.T) {
+		chk := &GuardCheck{d: &cdeps.Deps{Cfg: cdeps.Config{
+			Seams: cdeps.Seams{Etcd: cdeps.Etcd{
+				EtcdctlFn: func(context.Context, ...string) ([]byte, error) {
+					return []byte(`[
+						{"endpoint":"https://10.0.0.1:2379","health":true},
+						{"endpoint":"https://10.0.0.2:2379","health":false,"error":"down"},
+						{"endpoint":"https://10.0.0.3:2379","health":true}
+					]`), errors.New("exit status 1")
+				},
+			}},
+		}}}
+		if got := chk.pickHealthyFollowerForMoveLeader(context.Background(), st, members); got != 303 {
+			t.Fatalf("got=%d want 303 (healthy peer from non-zero stdout JSON)", got)
+		}
+	})
+
+	t.Run("nonzero_exit_all_peers_unhealthy_returns_zero", func(t *testing.T) {
+		chk := &GuardCheck{d: &cdeps.Deps{Cfg: cdeps.Config{
+			Seams: cdeps.Seams{Etcd: cdeps.Etcd{
+				EtcdctlFn: func(context.Context, ...string) ([]byte, error) {
+					return []byte(`[
+						{"endpoint":"https://10.0.0.1:2379","health":true},
+						{"endpoint":"https://10.0.0.2:2379","health":false,"error":"down"},
+						{"endpoint":"https://10.0.0.3:2379","health":false,"error":"down"}
+					]`), errors.New("exit status 1")
+				},
+			}},
+		}}}
+		if got := chk.pickHealthyFollowerForMoveLeader(context.Background(), st, members); got != 0 {
+			t.Fatalf("got=%d want 0 (all peers unhealthy)", got)
+		}
+	})
 }

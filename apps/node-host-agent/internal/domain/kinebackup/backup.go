@@ -376,20 +376,22 @@ func Run(ctx context.Context, cfg Config) error {
 						objectKey = latest.Key
 						skipFresh = true
 
-						pres := PruneR2Backups(ctx, writer, reader, PruneConfig{
-							Prefix:            cfg.R2Prefix,
-							Cluster:           cfg.ClusterName,
-							RetentionDays:     cfg.RetentionDays,
-							RetentionMinCount: cfg.RetentionMinCount,
-							Now:               cfg.Now(),
-						})
-						pruneOK = pres.PruneOK
-						prunedCount = pres.PrunedCount
-						if pres.PruneOK == 1 && pres.RetainedCount != nil {
-							retainedCount = *pres.RetainedCount
-							note = fmt.Sprintf("%s; retention: kept=%d pruned=%d", note, retainedCount, prunedCount)
-						} else if pres.PruneOK == 0 {
-							note = fmt.Sprintf("%s; prune_error=%s", note, pres.Error)
+						if !cfg.PrecheckOnly {
+							pres := PruneR2Backups(ctx, writer, reader, PruneConfig{
+								Prefix:            cfg.R2Prefix,
+								Cluster:           cfg.ClusterName,
+								RetentionDays:     cfg.RetentionDays,
+								RetentionMinCount: cfg.RetentionMinCount,
+								Now:               cfg.Now(),
+							})
+							pruneOK = pres.PruneOK
+							prunedCount = pres.PrunedCount
+							if pres.PruneOK == 1 && pres.RetainedCount != nil {
+								retainedCount = *pres.RetainedCount
+								note = fmt.Sprintf("%s; retention: kept=%d pruned=%d", note, retainedCount, prunedCount)
+							} else if pres.PruneOK == 0 {
+								note = fmt.Sprintf("%s; prune_error=%s", note, pres.Error)
+							}
 						}
 					} else {
 						fallbackTriggered = 1
@@ -512,9 +514,13 @@ func Run(ctx context.Context, cfg Config) error {
 					}
 				}
 			}
-		} else if cfg.PrecheckOnly && runErr == nil && !skipFresh {
-			return nil
+		} else if cfg.PrecheckOnly {
+			return runErr
 		}
+	}
+
+	if cfg.PrecheckOnly {
+		return runErr
 	}
 
 	endTS := cfg.Now().UTC().Unix()

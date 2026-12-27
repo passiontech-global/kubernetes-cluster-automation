@@ -58,6 +58,8 @@ func ConfigFromEnv(d EnvDeps) Config {
 		envx.StringKnob(envnames.EnvTHPDefrag, &cfg.THPDefrag, ""),
 		envx.BoolKnob(envnames.EnvHostconfigNICRingTuneEnabled, &cfg.NICRingTuneEnabled, false),
 		envx.IntKnob(envnames.EnvHostconfigNICRingRxMin, &cfg.NICRingRxMin, defaultNICRingRxMin),
+		envx.BoolKnob(envnames.EnvHostconfigLogindInhibitEnabled, &cfg.LogindInhibitEnabled, false),
+		envx.IntKnob(envnames.EnvHostconfigLogindInhibitDelaySec, &cfg.LogindInhibitDelaySec, 0),
 	})
 	// vars dir + nebula certs mount — vars/cert changes converge on
 	// the next poll instead of waiting out the full interval. The

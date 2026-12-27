@@ -345,7 +345,7 @@ var (
 	rePEMBlock  = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]+-----.*?(?:-----END [A-Z0-9 ]+-----|\z)`)
 	reBearerHdr = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+`)
 	reURLCreds  = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@:]+:[^\s/@]+)@`)
-	reKVSecret  = regexp.MustCompile(`(?i)\b(token|password|passwd|secret|api[_-]?key|client[_-]?key[_-]?data|authorization)\b(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}\]]+)`)
+	reKVSecret  = regexp.MustCompile(`(?i)\b([A-Za-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?key[_-]?data|authorization)[A-Za-z0-9_.-]*)(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}\]]+)`)
 	reURLQuery  = regexp.MustCompile(`(?i)([?&](?:token|secret|key|sig|signature|access_token)=)[^&\s]+`)
 )
 

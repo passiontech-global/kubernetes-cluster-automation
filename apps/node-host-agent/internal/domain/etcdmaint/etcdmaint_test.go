@@ -535,6 +535,9 @@ func TestRunOnlineOnlySkipsOfflineOnBloat(t *testing.T) {
 	if err == nil {
 		t.Fatal("Run err=nil want offline-required error")
 	}
+	if !errors.Is(err, ErrOfflineDefragRequired) {
+		t.Fatalf("err=%v want errors.Is(ErrOfflineDefragRequired)", err)
+	}
 	if !strings.Contains(err.Error(), "offline defrag") {
 		t.Fatalf("err=%v want offline-defrag hint", err)
 	}
@@ -569,8 +572,8 @@ func TestRunOnlineOnlySkipsOfflineOnDefragError(t *testing.T) {
 	cfg.OnlineOnly = true
 	var out strings.Builder
 	err := Run(context.Background(), cfg, &out)
-	if err == nil {
-		t.Fatal("Run err=nil want offline-required error")
+	if !errors.Is(err, ErrOfflineDefragRequired) {
+		t.Fatalf("err=%v want errors.Is(ErrOfflineDefragRequired)", err)
 	}
 	if i := callIndex(f.calls, "systemctl"); i >= 0 {
 		t.Fatalf("systemctl ran under OnlineOnly:\n%v", f.calls)

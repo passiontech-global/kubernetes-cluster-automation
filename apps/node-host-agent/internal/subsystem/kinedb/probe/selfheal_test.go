@@ -294,6 +294,7 @@ func TestStuckSessionPredicateExemptions(t *testing.T) {
 		"OR application_name LIKE 'nha_%-hold-%'",
 		"application_name NOT IN ('pg_repack', 'pg_dump', 'nha_probe', 'nha_compact', 'nha_maint')",
 		"AND application_name NOT LIKE 'nha_%-hold-%'",
+		"state IN ('idle in transaction', 'idle in transaction (aborted)')",
 		"query NOT ILIKE '%VACUUM%'",
 		"query NOT ILIKE '%REINDEX%'",
 		"query NOT ILIKE '%pg_repack%'",
@@ -421,7 +422,7 @@ func TestReapStuckSessionsTerminateCounts(t *testing.T) {
 		var notes []string
 		k.reapStuckSessions(context.Background(), "pg", "postgres", "secret",
 			func(s string) { notes = append(notes, s) })
-		if got := k.d.M.IdleTermTotal; got != tc.want {
+		if got := k.d.M.IdleTermTotal.Load(); got != tc.want {
 			t.Fatalf("out=%q total=%d want %d", tc.out, got, tc.want)
 		}
 		if tc.want > 0 &&

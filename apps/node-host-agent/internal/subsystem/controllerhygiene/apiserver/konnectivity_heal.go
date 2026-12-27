@@ -83,7 +83,16 @@ func (c *FreezeCheck) probeKonnectivityTunnel(ctx context.Context, backends floa
 	// per-cycle request was pure waste.
 	sock := filepath.Join(d.Cfg.K0sRunDir, konnUDSRel)
 	_, sockErr := os.Stat(sock)
-	bad := sockErr != nil || (ok && backends == 0)
+	metricsBad := ok && backends == 0
+	if !ok {
+		// Hung konnectivity-server with a leftover UDS inode times out
+		// :8091/metrics (ok == false). Count consecutive scrape failures
+		// toward konnBadCycles when the konnectivity-server PID is alive.
+		if pid, _ := c.konnectivityPID(); pid != 0 {
+			metricsBad = true
+		}
+	}
+	bad := sockErr != nil || metricsBad
 	if bad {
 		c.konnBadCycles++
 	} else {

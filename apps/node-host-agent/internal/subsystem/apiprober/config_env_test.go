@@ -7,7 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 )
@@ -186,5 +189,41 @@ func TestConfigFromEnvTLSServerNamePrecedence(t *testing.T) {
 	cfg = ConfigFromEnv(wdDeps)
 	if cfg.TLSServerName != "k8s-env.passiontech.dev" {
 		t.Fatalf("env TLSServerName=%q want k8s-env.passiontech.dev", cfg.TLSServerName)
+	}
+}
+
+// P1 #20: ConfigFromEnv uses d.PathJoin for host-filesystem defaults
+// (GuardConfPath and SocketPath) while keeping pod ServiceAccount paths untouched,
+// and New preserves the PathJoin-derived SocketPath default.
+func TestConfigFromEnvUsesPathJoinForHostDefaults(t *testing.T) {
+	t.Setenv(envnames.EnvAPIGuardConf, "")
+	t.Setenv(envnames.EnvApiproberSocket, "")
+	hostRoot := filepath.Join(t.TempDir(), "host")
+	deps := EnvDeps{
+		Deps: hostctx.Deps{
+			HostPath: func(p string) string { return filepath.Join(hostRoot, p) },
+		},
+	}
+
+	cfg := ConfigFromEnv(deps)
+	wantGuard := filepath.Join(hostRoot, defaultGuardConfPath)
+	wantSock := filepath.Join(hostRoot, defaultSocketPath)
+	if cfg.GuardConfPath != wantGuard {
+		t.Fatalf("GuardConfPath=%q want %q", cfg.GuardConfPath, wantGuard)
+	}
+	if cfg.SocketPath != wantSock {
+		t.Fatalf("SocketPath=%q want %q", cfg.SocketPath, wantSock)
+	}
+	// Pod ServiceAccount projected paths must remain container-local (not under /host).
+	if cfg.TokenFile != defaultTokenFile || cfg.CAFile != defaultCAFile {
+		t.Fatalf("SA paths unexpectedly rewritten: token=%q ca=%q", cfg.TokenFile, cfg.CAFile)
+	}
+
+	p, err := New(cfg, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	if p.eff.socket != wantSock {
+		t.Fatalf("effective socket after New=%q want %q", p.eff.socket, wantSock)
 	}
 }

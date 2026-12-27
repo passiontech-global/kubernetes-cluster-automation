@@ -126,6 +126,8 @@ func runTier3Tests(t *testing.T, bin string) {
 
 		deadMount := filepath.Join(sb.kubeletPods, "dead-p3", "volumes", "kubernetes.io~empty-dir", "c")
 		_ = os.MkdirAll(deadMount, 0o755)
+		oldMT := time.Now().Add(-45 * time.Minute)
+		_ = os.Chtimes(filepath.Join(sb.kubeletPods, "dead-p3"), oldMT, oldMT)
 		_ = os.WriteFile(sb.envMap["NODE_HOST_AGENT_MOUNTINFO_FILE"],
 			[]byte(fmt.Sprintf("220 1 8:1 / %s rw - tmpfs tmpfs rw\n", deadMount)), 0o644)
 

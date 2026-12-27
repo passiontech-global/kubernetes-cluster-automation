@@ -130,7 +130,7 @@ func (p *Pruner) pruneNodeDepsRoot(ctx context.Context, scRoot *os.Root, cfg Con
 				subBytes = diskUsageRoot(ctx, sub)
 				_ = sub.Close()
 			}
-			if err := removeTreeRoot(dirRoot, name); err == nil {
+			if err := removeTreeRootCtx(ctx, dirRoot, name); err == nil {
 				p.filesDeleted.WithLabelValues("node-deps").Inc()
 				p.bytesFreed.Add(float64(subBytes))
 				log.Info("node-deps: stale staging dir removed", "entry", name)
@@ -153,7 +153,7 @@ func (p *Pruner) pruneNodeDepsRoot(ctx context.Context, scRoot *os.Root, cfg Con
 				subBytes = diskUsageRoot(ctx, sub)
 				_ = sub.Close()
 			}
-			if err := removeTreeRoot(dirRoot, name); err == nil {
+			if err := removeTreeRootCtx(ctx, dirRoot, name); err == nil {
 				p.filesDeleted.WithLabelValues("node-deps").Inc()
 				p.bytesFreed.Add(float64(subBytes))
 				log.Info("node-deps: aged cksum dir removed", "entry", name)
@@ -394,7 +394,7 @@ func (p *Pruner) pruneVersionedToolOpenRoot(ctx context.Context, baseRoot *os.Ro
 		if err != nil {
 			continue
 		}
-		rerr := removeTreeRoot(toolRoot, c.ver)
+		rerr := removeTreeRootCtx(ctx, toolRoot, c.ver)
 		_ = toolRoot.Close()
 		if rerr == nil {
 			freed += c.size

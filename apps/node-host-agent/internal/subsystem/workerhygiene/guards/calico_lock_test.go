@@ -422,4 +422,35 @@ func TestCalicoLockPeerReadinessAndLease(t *testing.T) {
 			t.Fatalf("local calico-node pod must survive 0-peer abort: %v", err)
 		}
 	})
+
+	t.Run("pod delete failure releases acquired cluster restart lease", func(t *testing.T) {
+		d, f := gDeps(t)
+		d.Cfg.NodeName = "node-a"
+		localFelix := makeCalicoPod("kube-system", "calico-node-aaaaa", "node-a", "uid-local", true)
+		readyPeer := makeCalicoPod("kube-system", "calico-node-bbbbb", "node-b", "uid-peer", true)
+		for _, p := range []*corev1.Pod{localFelix, readyPeer} {
+			if _, err := f.CS.CoreV1().Pods("kube-system").Create(ctx, p, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.CS.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, localFelix.Name, nil)
+		})
+
+		c := &CalicoCheck{d: d}
+		if c.tryRestartCalicoPod(ctx, nil, localFelix, calicoRestartOpts{
+			kindLabel:          "route-stall",
+			actionCounterLabel: "pod_delete",
+			actionReason:       "delete-fail-releases-lease",
+		}) {
+			t.Fatal("expected tryRestartCalicoPod to return false on Delete error")
+		}
+		lease, err := f.CS.CoordinationV1().Leases(calicoRestartLeaseNamespace).Get(ctx, calicoRestartLeaseName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("expected lease object to exist: %v", err)
+		}
+		if lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity != "" {
+			t.Fatalf("expected HolderIdentity cleared after Delete failure, got %q", *lease.Spec.HolderIdentity)
+		}
+	})
 }

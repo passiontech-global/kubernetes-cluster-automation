@@ -776,3 +776,52 @@ func TestEmergencyUndrainPicksHealthiestCandidate(t *testing.T) {
 		t.Fatalf("expected stale hub1 kept MAINT once hub2 restored UP=1: cmds=%v", ha.commands())
 	}
 }
+
+// P1 #20: Foreign-MAINT (e.g. ccm_lease_loss) or DOWN primary backends hitting a
+// probe-side 401/TLS error must NOT increment probeErrPrimary and hold the VIP
+// in MAINT when zero UP direct controllers remain.
+func TestVIPReEnablesWhenForeignMaintOrDownPeerHasProbeErr(t *testing.T) {
+	for _, peerState := range []string{"MAINT", "DOWN"} {
+		t.Run(peerState, func(t *testing.T) {
+			ctrl1 := newAPIStub(t)
+			ctrl2 := newAPIStub(t)
+			ha := newFakeHAProxy(t,
+				[2]string{"ctrl1", ctrl1.addr()},
+				[2]string{"ctrl2", ctrl2.addr()},
+				[2]string{"api_lb", "127.0.0.1:1"},
+			)
+			p := fixture(t, ha, ModeEnforce, nil)
+
+			// Phase 1: ctrl1 wedges, ctrl2 healthy -> ctrl1 drained, api_lb disabled.
+			ctrl1.set(100, 200)
+			ctrl2.set(50, 50)
+			for range 3 {
+				p.Cycle(context.Background())
+			}
+			if !p.states["ctrl1"].drained || !p.states["api_lb"].drained {
+				t.Fatalf("expected ctrl1 and api_lb drained: ctrl1=%v api_lb=%v",
+					p.states["ctrl1"].drained, p.states["api_lb"].drained)
+			}
+
+			// Phase 2: ctrl2 goes into foreign MAINT or DOWN (not UP, not drained
+			// by apiprober) AND hits probe-side 401. Zero UP direct backends exist,
+			// so probeErrPrimary must be 0 and syncVIP must re-enable api_lb.
+			ha.mu.Lock()
+			if peerState == "MAINT" {
+				ha.disabled["ctrl2"] = true
+			} else {
+				ha.statuses["ctrl2"] = "DOWN"
+			}
+			ha.mu.Unlock()
+			ctrl2.setStatus(http.StatusUnauthorized, http.StatusUnauthorized)
+			p.Cycle(context.Background())
+
+			if !hasCmd(ha.commands(), "enable server kube_apiserver/api_lb") {
+				t.Fatalf("peer=%s with 401 wrongly held VIP in MAINT: cmds=%v", peerState, ha.commands())
+			}
+			if p.states["api_lb"].drained {
+				t.Fatalf("peer=%s: api_lb remained drained", peerState)
+			}
+		})
+	}
+}

@@ -414,6 +414,9 @@ func (c *cyc) groupBase() {
 	c.convergeFstrimTimer()
 	// P14 opt-in boot-time-safe NIC RX ring sizing (never live-flaps active pods).
 	c.convergeNICRing()
+	// Wave 3 (#4): opt-in systemd-logind InhibitDelayMaxSec drop-in for
+	// kubelet GracefulNodeShutdown (never restarts systemd-logind).
+	c.convergeLogindInhibit()
 	// A4 assert: effective == expected (informational fail like
 	// ansible) — best-effort verify; the apply failures above are
 	// what count the group error. Skipped entirely when

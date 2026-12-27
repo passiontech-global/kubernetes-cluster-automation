@@ -451,18 +451,41 @@ func (s *RouteSession) RouteReplaceDefault(dev string, src net.IP, table int) er
 	})
 }
 
-func validateRouteReplaceCIDRDev(dst *net.IPNet, dev string) error {
+var reservedCIDRBlocks = []*net.IPNet{
+	{IP: net.IPv4(0, 0, 0, 0).To4(), Mask: net.CIDRMask(8, 32)},      // RFC 1122 "this network" / unspecified
+	{IP: net.IPv4(127, 0, 0, 0).To4(), Mask: net.CIDRMask(8, 32)},    // RFC 1122 loopback
+	{IP: net.IPv4(169, 254, 0, 0).To4(), Mask: net.CIDRMask(16, 32)}, // RFC 3927 link-local
+	{IP: net.IPv4(224, 0, 0, 0).To4(), Mask: net.CIDRMask(4, 32)},    // RFC 5771 multicast
+	{IP: net.IPv4(240, 0, 0, 0).To4(), Mask: net.CIDRMask(4, 32)},    // RFC 1112 reserved/broadcast
+}
+
+func cidrsOverlapV4(a, b *net.IPNet) bool {
+	return a.Contains(b.IP) || b.Contains(a.IP)
+}
+
+func validateRouteReplaceCIDRDev(dst *net.IPNet, dev string) (*net.IPNet, error) {
 	if dev == "" || dev == "lo" {
-		return fmt.Errorf("route replace cidr: refusing to write protected interface %q", dev)
+		return nil, fmt.Errorf("route replace cidr: refusing to write protected interface %q", dev)
 	}
 	if dst == nil || dst.IP == nil || dst.IP.To4() == nil {
-		return fmt.Errorf("route replace cidr: invalid IPv4 dst %v", dst)
+		return nil, fmt.Errorf("route replace cidr: invalid IPv4 dst %v", dst)
 	}
 	ones, bits := dst.Mask.Size()
 	if bits != 32 || ones <= 0 || ones > 32 {
-		return fmt.Errorf("route replace cidr: refusing default or invalid prefix %s", dst)
+		return nil, fmt.Errorf("route replace cidr: refusing default or invalid prefix %s", dst)
 	}
-	return nil
+	ip4 := dst.IP.To4()
+	mask := net.CIDRMask(ones, 32)
+	canon := &net.IPNet{
+		IP:   ip4.Mask(mask),
+		Mask: mask,
+	}
+	for _, res := range reservedCIDRBlocks {
+		if cidrsOverlapV4(canon, res) {
+			return nil, fmt.Errorf("route replace cidr: refusing reserved IPv4 CIDR %s (overlaps %s)", canon, res)
+		}
+	}
+	return canon, nil
 }
 
 // PodCIDRRouteProto tags RT_TABLE_MAIN peer PodCIDR routes owned by node-host-agent
@@ -473,18 +496,20 @@ const PodCIDRRouteProto = 199
 // main routing table pointing directly out dev (used for peer PodCIDRs over neb1
 // so pref-1499 underlay port bypass rules still resolve PodCIDRs via neb1).
 func RouteReplaceCIDRDev(pid int, dst *net.IPNet, dev string) error {
-	if err := validateRouteReplaceCIDRDev(dst, dev); err != nil {
+	canon, err := validateRouteReplaceCIDRDev(dst, dev)
+	if err != nil {
 		return err
 	}
 	return WithRouteSession(pid, func(s *RouteSession) error {
-		return s.RouteReplaceCIDRDev(dst, dev)
+		return s.RouteReplaceCIDRDev(canon, dev)
 	})
 }
 
 // RouteReplaceCIDRDev replaces a specific non-default IPv4 CIDR route in the
 // main routing table via dev in this session's netns.
 func (s *RouteSession) RouteReplaceCIDRDev(dst *net.IPNet, dev string) error {
-	if err := validateRouteReplaceCIDRDev(dst, dev); err != nil {
+	canon, err := validateRouteReplaceCIDRDev(dst, dev)
+	if err != nil {
 		return err
 	}
 	h, err := s.handle()
@@ -497,7 +522,7 @@ func (s *RouteSession) RouteReplaceCIDRDev(dst *net.IPNet, dev string) error {
 	}
 	return h.RouteReplace(&netlink.Route{
 		LinkIndex: link.Attrs().Index,
-		Dst:       dst,
+		Dst:       canon,
 		Table:     unix.RT_TABLE_MAIN,
 		Scope:     netlink.SCOPE_LINK,
 		Protocol:  PodCIDRRouteProto,
@@ -506,19 +531,23 @@ func (s *RouteSession) RouteReplaceCIDRDev(dst *net.IPNet, dev string) error {
 
 // RouteSyncOwnedCIDRDev reconciles the set of agent-owned (Protocol == PodCIDRRouteProto)
 // non-default IPv4 CIDR routes in RT_TABLE_MAIN pointing out dev. Obsolete owned routes
-// are deleted, while routes with any other protocol are left untouched. Passing an empty
-// dsts slice removes all owned PodCIDR routes (used on rollback/disable).
+// are deleted, while routes with any other protocol are left untouched (and never
+// overwritten on CIDR collision). Passing an empty dsts slice removes all owned
+// PodCIDR routes (used on rollback/disable).
 func RouteSyncOwnedCIDRDev(pid int, dsts []*net.IPNet, dev string) error {
 	if len(dsts) > 0 && (dev == "" || dev == "lo") {
 		return fmt.Errorf("route sync cidr: refusing to write protected interface %q", dev)
 	}
+	canonDsts := make([]*net.IPNet, 0, len(dsts))
 	for _, dst := range dsts {
-		if err := validateRouteReplaceCIDRDev(dst, dev); err != nil {
+		canon, err := validateRouteReplaceCIDRDev(dst, dev)
+		if err != nil {
 			return err
 		}
+		canonDsts = append(canonDsts, canon)
 	}
 	return WithRouteSession(pid, func(s *RouteSession) error {
-		return s.RouteSyncOwnedCIDRDev(dsts, dev)
+		return s.RouteSyncOwnedCIDRDev(canonDsts, dev)
 	})
 }
 
@@ -527,17 +556,26 @@ func (s *RouteSession) RouteSyncOwnedCIDRDev(dsts []*net.IPNet, dev string) erro
 	if len(dsts) > 0 && (dev == "" || dev == "lo") {
 		return fmt.Errorf("route sync cidr: refusing to write protected interface %q", dev)
 	}
+	canonDsts := make([]*net.IPNet, 0, len(dsts))
+	want := make(map[string]*net.IPNet, len(dsts))
 	for _, dst := range dsts {
-		if err := validateRouteReplaceCIDRDev(dst, dev); err != nil {
+		canon, err := validateRouteReplaceCIDRDev(dst, dev)
+		if err != nil {
 			return err
 		}
+		key := canon.String()
+		if _, dup := want[key]; dup {
+			continue
+		}
+		want[key] = canon
+		canonDsts = append(canonDsts, canon)
 	}
 	h, err := s.handle()
 	if err != nil {
 		return err
 	}
 	linkIdx := 0
-	if len(dsts) > 0 {
+	if len(canonDsts) > 0 {
 		link, lerr := h.LinkByName(dev)
 		if lerr != nil {
 			return lerr
@@ -555,12 +593,36 @@ func (s *RouteSession) RouteSyncOwnedCIDRDev(dsts []*net.IPNet, dev string) erro
 		}
 	}
 
-	want := make(map[string]*net.IPNet, len(dsts))
-	for _, dst := range dsts {
-		want[dst.String()] = dst
+	existing, rerr := retryDumpInterrupted(func() ([]netlink.Route, error) {
+		return h.RouteListFiltered(netlink.FAMILY_V4,
+			&netlink.Route{Table: unix.RT_TABLE_MAIN},
+			netlink.RT_FILTER_TABLE)
+	})
+	if rerr != nil {
+		return rerr
 	}
+
+	// Refuse replacing any pre-existing non-PodCIDRRouteProto route in
+	// RT_TABLE_MAIN so a misconfigured peer pod_cidr can never clobber
+	// kernel/connected/CNI/static routes.
+	foreignDst := make(map[string]int)
+	for i := range existing {
+		rt := &existing[i]
+		if rt.Table != unix.RT_TABLE_MAIN || rt.Dst == nil || rt.Protocol == PodCIDRRouteProto {
+			continue
+		}
+		foreignDst[rt.Dst.String()] = int(rt.Protocol)
+	}
+
 	var firstErr error
-	for _, dst := range dsts {
+	for _, dst := range canonDsts {
+		key := dst.String()
+		if proto, conflict := foreignDst[key]; conflict {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("route sync cidr: refusing to overwrite non-owned route %s in main table (proto %d)", key, proto)
+			}
+			continue
+		}
 		if rerr := h.RouteReplace(&netlink.Route{
 			LinkIndex: linkIdx,
 			Dst:       dst,
@@ -572,17 +634,6 @@ func (s *RouteSession) RouteSyncOwnedCIDRDev(dsts []*net.IPNet, dev string) erro
 		}
 	}
 
-	existing, rerr := retryDumpInterrupted(func() ([]netlink.Route, error) {
-		return h.RouteListFiltered(netlink.FAMILY_V4,
-			&netlink.Route{Table: unix.RT_TABLE_MAIN},
-			netlink.RT_FILTER_TABLE)
-	})
-	if rerr != nil {
-		if firstErr == nil {
-			return rerr
-		}
-		return firstErr
-	}
 	for i := range existing {
 		rt := &existing[i]
 		if rt.Table != unix.RT_TABLE_MAIN || rt.Protocol != PodCIDRRouteProto || rt.Dst == nil {

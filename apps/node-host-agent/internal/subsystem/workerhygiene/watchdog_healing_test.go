@@ -578,6 +578,11 @@ func TestCheckPSIThrashLatchesAndEvicts(t *testing.T) {
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
 	pods := []corev1.Pod{*hog, *small}
+	for _, p := range []*corev1.Pod{hog, small} {
+		if _, err := e.CS.CoreV1().Pods(p.Namespace).Create(context.Background(), p, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// Two pids: 5001 belongs to memhog (big pod memory.current),
 	// 5002 to tiny.
 	for pid, uid := range map[int]string{5001: wdepstest.UIDA, 5002: wdepstest.UIDB} {

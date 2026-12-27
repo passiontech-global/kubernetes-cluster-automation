@@ -97,8 +97,10 @@ func (c *EphemeralPortsCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 	reps := make([]int, len(repEntries))
+	repNetns := make(map[int]string, len(repEntries))
 	for i, ent := range repEntries {
 		reps[i] = ent.pid
+		repNetns[ent.pid] = ent.link
 	}
 
 	loPort, hiPort, ceiling, ceilingOK := c.portRangeBounds()
@@ -186,7 +188,7 @@ func (c *EphemeralPortsCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 
 	// Remedies run on evidence, not on the latch — a SYN_SENT pile
 	// or a leaking pod is actionable even below the warn ratio.
-	c.reapSynSent(ctx, e, synSentByRep)
+	c.reapSynSent(ctx, e, synSentByRep, repNetns)
 	evictOK := c.evictPortLeakers(ctx, e, maxCloseWait, ceiling, reps, pids)
 
 	if cleared {

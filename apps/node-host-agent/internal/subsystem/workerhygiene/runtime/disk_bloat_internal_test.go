@@ -451,6 +451,12 @@ func TestDiskBloatWarnBandPreEviction(t *testing.T) {
 			})
 		}
 
+		// Seed podA in the fake clientset so PolicyV1().Evictions().Evict succeeds
+		// and spends the 15m eviction cooldown.
+		if _, err := cs.CoreV1().Pods(podA.Namespace).Create(context.Background(), &podA, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+
 		// Baseline scan.
 		run()
 		// Scan 2: podA grows +300 MiB (total 350 MiB), but 350 / (350+700) = 33.3% < 40%.

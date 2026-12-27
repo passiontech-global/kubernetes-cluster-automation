@@ -90,6 +90,10 @@ func ConfigFromEnv(d EnvDeps) Config {
 			&cfg.NetlinkRouteGuard, false),
 		envx.BoolKnob(envnames.EnvNetlinkConntrack,
 			&cfg.NetlinkConntrack, false),
+		envx.BoolKnob(envnames.EnvKubeProxyNFTBounceEnabled,
+			&cfg.kubeProxyNFTBounceEnabled, false),
+		envx.StringKnob(envnames.EnvIPv6ProbeTarget,
+			&cfg.ipv6ProbeTarget, ""),
 	})
 	return cfg
 }

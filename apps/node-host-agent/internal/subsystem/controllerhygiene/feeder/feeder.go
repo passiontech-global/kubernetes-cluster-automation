@@ -126,6 +126,22 @@ func (f *Feeder) Run(ctx context.Context) {
 		// restart parity). A read ERROR is a transient probe
 		// failure — never counts as an instance change.
 		if now, err := f.d.MainPID(ctx, unit); err == nil && now != mainPID {
+			if now == 0 {
+				f.d.Feeding.Set(0)
+				f.d.State.AppendLog(fmt.Sprintf(
+					"feeder: %s.MainPID transitioned (%d -> 0) — unit stopped, waiting for new MainPID",
+					unit, mainPID))
+				mainPID = f.waitMainPID(ctx, unit)
+				if mainPID == 0 {
+					return
+				}
+				f.d.State.AppendLog(fmt.Sprintf(
+					"feeder: %s restarted MainPID=%d — re-arming grace",
+					unit, mainPID))
+				fails = 0
+				everOK = false
+				continue
+			}
 			f.d.State.AppendLog(fmt.Sprintf(
 				"feeder: %s.MainPID changed (%d -> %d) — instance ended, re-arming grace",
 				unit, mainPID, now))
@@ -395,14 +411,19 @@ func (f *Feeder) RunRemediate(ctx context.Context) {
 				unit, state))
 			return
 		}
-		if entered2, _, terr2 := readEnter(); terr2 == nil {
-			if age2 := int64(f.d.Cfg.Clock.Now().Sub(entered2).Seconds()); age2 <
-				int64(fcfg.RemediateFreshGrace.Seconds()) {
-				f.d.State.AppendLog(fmt.Sprintf(
-					"G4b recheck: %s restarted %ds ago during the hold (< %ds grace) — still initialising, stop",
-					unit, age2, int(fcfg.RemediateFreshGrace.Seconds())))
-				return
-			}
+		entered2, rawTS2, terr2 := readEnter()
+		if terr2 != nil {
+			f.d.State.AppendLog(fmt.Sprintf(
+				"G4b recheck PASS: unreadable ActiveEnterTimestamp='%s' (%v) — never restart blind, stop",
+				rawTS2, terr2))
+			return
+		}
+		if age2 := int64(f.d.Cfg.Clock.Now().Sub(entered2).Seconds()); age2 <
+			int64(fcfg.RemediateFreshGrace.Seconds()) {
+			f.d.State.AppendLog(fmt.Sprintf(
+				"G4b recheck: %s restarted %ds ago during the hold (< %ds grace) — still initialising, stop",
+				unit, age2, int(fcfg.RemediateFreshGrace.Seconds())))
+			return
 		}
 	}
 

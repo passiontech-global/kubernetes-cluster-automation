@@ -33,7 +33,13 @@ var (
 // EVERY configured relay — a 0 while the target is direct vs an
 // absent series for "never relayed" must stay distinguishable.
 func (c *Collector) collectEgressRelay(ch chan<- prometheus.Metric) {
+	seen := make(map[string]bool, len(c.cfg.EgressRelays))
 	for _, r := range c.cfg.EgressRelays {
+		lbl := sanitizeMetricLabel(r)
+		if seen[lbl] {
+			continue
+		}
+		seen[lbl] = true
 		v := 0.0
 		data, err := os.ReadFile(
 			filepath.Join(c.cfg.WatchdogStateDir, "egress-state-"+r))
@@ -41,9 +47,9 @@ func (c *Collector) collectEgressRelay(ch chan<- prometheus.Metric) {
 			v = 1
 		}
 		emitConstMetric(ch, descEgressRelay,
-			prometheus.GaugeValue, v, r)
+			prometheus.GaugeValue, v, lbl)
 		// Legacy alias: prom_emit's node_watchdog_egress_relay{target}.
 		emitConstMetric(ch, descEgressRelayLegacy,
-			prometheus.GaugeValue, v, r)
+			prometheus.GaugeValue, v, lbl)
 	}
 }

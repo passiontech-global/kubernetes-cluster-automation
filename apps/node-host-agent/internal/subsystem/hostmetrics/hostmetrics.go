@@ -193,6 +193,8 @@ type Collector struct {
 	tcp        tcpCensusCache                            // collect_tcp_tables.go — 60s TCP netlink census cache
 	k8s135     k8s135Cache                               // collect_k8s135_readiness.go — k8s 1.35 readiness cache
 	secProf    secProfilesState                          // collect_security_profiles.go — seccomp seen set + VarsDir cache
+	memMin     memoryMinCache                            // collect_memory_min.go — kubepods memory.min overcommit cache
+	epollNS    epollUserNSCache                          // collect_epoll_userns.go — epoll/userns utilization cache
 	certs      certNotAfterCache                         // certcache.go — stat-key memoized X.509 notAfter (pki + nebula)
 	kubeletCfg procfs.PinnedFileCache[kubeletYAMLResult] // stat-key memoized kubelet config.yaml (posture + k8s135)
 	pkiHashes  procfs.PinnedFileCache[string]            // stat-key memoized SHA-256 digests (sa.pub, front-proxy-ca.crt)
@@ -217,6 +219,8 @@ type Collector struct {
 	tcpCached       atomic.Pointer[tcpCensusSnapshot]
 	inotifyCached   atomic.Pointer[inotifySnapshotData]
 	ebpfCached      atomic.Pointer[ebpfSnapshotData]
+	memMinCached    atomic.Pointer[memoryMinSnapshot]
+	epollNSCached   atomic.Pointer[epollUserNSSnapshot]
 	daemonCPUCached atomic.Pointer[daemonCPUSnapshot]
 	daemonCPU       daemonCPUState
 	// kf is the kernel deep-failure engine (kernelfail
@@ -343,6 +347,8 @@ func (c *Collector) collect(ch chan<- prometheus.Metric, fresh bool) {
 		sc.tcpCensusFresh = true
 		sc.inotify = c.refreshInotifySnapshot()
 		sc.ebpf = c.refreshEBPFSnapshot()
+		sc.memMin = c.refreshMemoryMinSnapshot()
+		sc.epollNS = c.refreshEpollUserNSSnapshot()
 		if fresh {
 			c.refreshSystemDaemonCPU(sc.procs, sc.procsOK)
 		}
@@ -354,6 +360,8 @@ func (c *Collector) collect(ch chan<- prometheus.Metric, fresh bool) {
 		sc.tcpCensus, sc.tcpCensusOK = c.cachedTCPCensus()
 		sc.inotify = c.cachedInotifySnapshot()
 		sc.ebpf = c.cachedEBPFSnapshot()
+		sc.memMin = c.cachedMemoryMinSnapshot()
+		sc.epollNS = c.cachedEpollUserNSSnapshot()
 	}
 	for _, d := range domainTable {
 		d.run(c, ch, sc)

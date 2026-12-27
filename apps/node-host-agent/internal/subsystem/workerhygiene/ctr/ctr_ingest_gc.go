@@ -160,12 +160,28 @@ func (c *IngestGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		if rerr := c.d.Cfg.Seams.Ctr.RmIngest(ctx, ingestRef); rerr != nil {
 			if !staleByAge {
 				c.d.State.AppendLog(fmt.Sprintf(
-					"suspect: ctr content ingest rm %s (dir=%s) failed: %v — skipping direct remove for stalled ingest",
+					"suspect: ctr content abort %s (dir=%s) failed: %v — skipping direct remove for stalled ingest",
 					ingestRef, cand.dirName, rerr))
 				continue
 			}
+			// Gate raw os.RemoveAll strictly on verified absence from
+			// containerd's content.ListStatuses so we never race an active
+			// ingest or delete live state when gRPC is unreachable.
+			activeIngests, lerr := c.d.Cfg.Seams.Ctr.ListActiveIngests(ctx)
+			if lerr != nil {
+				c.d.State.AppendLog(fmt.Sprintf(
+					"suspect: ctr content abort %s failed (%v) and content.ListStatuses unavailable (%v) — skipping direct remove",
+					ingestRef, rerr, lerr))
+				continue
+			}
+			if activeIngests[ingestRef] || activeIngests[cand.dirName] {
+				c.d.State.AppendLog(fmt.Sprintf(
+					"suspect: ctr content abort %s failed (%v) and ingest still active in content.ListStatuses — skipping direct remove",
+					ingestRef, rerr))
+				continue
+			}
 			c.d.State.AppendLog(fmt.Sprintf(
-				"suspect: ctr content ingest rm %s failed: %v — removing dir directly", ingestRef, rerr))
+				"suspect: ctr content abort %s failed: %v — verified absent from content.ListStatuses, removing dir directly", ingestRef, rerr))
 		}
 		if _, serr := os.Stat(cand.path); serr == nil {
 			if rerr := os.RemoveAll(cand.path); rerr != nil {

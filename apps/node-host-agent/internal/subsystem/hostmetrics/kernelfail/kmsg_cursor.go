@@ -10,8 +10,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 // kmsgCursorFile is the resume-cursor file inside the watchdog
@@ -108,9 +106,48 @@ func (r *Runner) writeKmsgCursor(cur *kmsgCursor) {
 	case "dmesgRaw":
 		content = fmt.Sprintf("dmesgRaw %d %d\n", cur.lines, cur.hash)
 	}
+	if content == "" || content == r.kscan.lastCursorContent {
+		return
+	}
 	p := r.statePath(kmsgCursorFile)
-	if err := fsx.WriteFileAtomicBytes(p, []byte(content)); err != nil {
+	// Atomic rename without double-fsync: kmsg-cursor is a boot-scoped
+	// resume hint (invalidated on reboot via boot_id anyway), so paying
+	// file+dir fsyncs every 30s on active nodes burns unnecessary SSD I/O.
+	if err := writeFileAtomicNoSync(p, []byte(content)); err != nil {
 		logger().Debug("hostmetrics: kmsg cursor write failed",
 			"path", p, "error", err)
+		return
 	}
+	r.kscan.lastCursorContent = content
+}
+
+func writeFileAtomicNoSync(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".kmsg-cursor-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }

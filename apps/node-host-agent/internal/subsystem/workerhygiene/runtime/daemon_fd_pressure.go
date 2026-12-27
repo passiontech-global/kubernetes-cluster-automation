@@ -96,6 +96,7 @@ func (c *DaemonFDPressureCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 
+	apiOK := e != nil && e.APIOK
 	now := c.d.Cfg.Seams.Host.Clock.Now()
 	metaBytes, metaLatSec, metaLatched := c.evaluateMetaDB(ctx, now)
 	worst, scanOK := c.scanWorstDaemonFD(e)
@@ -124,8 +125,9 @@ func (c *DaemonFDPressureCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				// but hold an already-armed latch until utilization drops <75%.
 				c.fdHighStreak = 0
 			}
-		} else {
-			// No watched daemons found on this scan — clear FD pressure.
+		} else if apiOK {
+			// No watched daemons found on this scan (and API was reachable so
+			// cilium-agent wasn't merely unverified) — clear FD pressure.
 			c.fdHighStreak = 0
 			c.fdLatched = false
 		}
@@ -199,6 +201,12 @@ func (c *DaemonFDPressureCheck) scanWorstDaemonFD(e *wdeps.CycleEnv) (daemonFDSa
 		} else if raw, err := os.ReadFile(c.d.Proc.File(pid, "comm")); err == nil {
 			comm = strings.TrimSpace(string(raw))
 		} else if !procfs.IsGone(err) {
+			scanOK = false
+			continue
+		}
+		if comm == "cilium-agent" && (e == nil || !e.APIOK) {
+			// API unreachable: cannot verify whether cilium-agent belongs to
+			// kube-system, so mark scan inconclusive and never clear a live latch.
 			scanOK = false
 			continue
 		}

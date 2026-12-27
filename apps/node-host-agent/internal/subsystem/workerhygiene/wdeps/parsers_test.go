@@ -58,15 +58,31 @@ func TestParseWGDump(t *testing.T) {
 	}
 }
 
-// TestParseCiliumHealthNodes — the cluster.nodes[] member count;
-// absent/empty sections and garbage are ok=false (the caller falls
-// back to ReadyNodes-1).
+// TestParseCiliumHealthNodes — the cluster.nodes[] remote member count;
+// excludes cluster.self when present, and absent/empty/self-only sections
+// and garbage are ok=false (the caller falls back to ReadyNodes-1).
 func TestParseCiliumHealthNodes(t *testing.T) {
+	// Legacy nameless nodes fixture without cluster.self keeps backwards compat.
 	n, ok := wdeps.ParseCiliumHealthNodes([]byte(`{"cluster":{"nodes":[{},{},{},{}]}}`))
 	if !ok || n != 4 {
 		t.Fatalf("n=%d ok=%v want 4/true", n, ok)
 	}
+	// Realistic Cilium /v1/healthz payload where cluster.nodes includes cluster.self.
+	realistic := []byte(`{
+		"cluster": {
+			"self": "prod/worker-01",
+			"nodes": [
+				{"name": "prod/worker-01", "primary-address": {"ipv4": {"ip": "10.0.0.1"}}},
+				{"name": "prod/worker-02", "primary-address": {"ipv4": {"ip": "10.0.0.2"}}},
+				{"name": "prod/worker-03", "primary-address": {"ipv4": {"ip": "10.0.0.3"}}}
+			]
+		}
+	}`)
+	if n, ok := wdeps.ParseCiliumHealthNodes(realistic); !ok || n != 2 {
+		t.Fatalf("realistic self-excluded: n=%d ok=%v want 2/true", n, ok)
+	}
 	for _, body := range []string{
+		`{"cluster":{"self":"prod/worker-01","nodes":[{"name":"prod/worker-01"}]}}`,
 		`{"cluster":{"nodes":[]}}`,
 		`{}`,
 		`{"cluster":null}`,

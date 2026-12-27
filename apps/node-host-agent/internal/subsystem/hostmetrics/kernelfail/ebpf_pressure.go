@@ -178,6 +178,10 @@ func (r *Runner) maybeBumpBPFJITLimit(ctx context.Context, alloc, limit uint64) 
 	if ceiling == 0 || limit >= ceiling {
 		return
 	}
+	if r.holdLocalAction(ctx) {
+		logger().Info("hostmetrics: bpf_jit_limit bump held during cluster maintenance")
+		return
+	}
 	if !r.deps.Store.RateTrySpend(bpfJITBumpBudgetFile, bpfJITBumpCooldown) {
 		return
 	}

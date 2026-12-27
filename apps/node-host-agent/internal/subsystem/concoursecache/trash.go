@@ -146,19 +146,41 @@ func (p *Pruner) SweepTrash(ctx context.Context, openebsRoot string) error {
 	}
 
 	if len(pending) == 0 {
+		clear(p.seenTrash)
 		p.setTrashBytesFromCleaner(0, false)
 		return nil
 	}
 
-	// Publish trash_bytes > 0 immediately before draining and clear stale
-	// pre-wipe baggageclaim_bytes so concoursejanitor neither stamps an
-	// inflated baseline nor sees a stale pre-wipe gauge for up to 15m.
-	p.setTrashBytesFromCleaner(uint64(len(pending))*4096, true)
-	p.resetBaggageclaimOnTrash()
+	// Track previously observed .trash-* entries so a stuck directory
+	// (e.g. cross-device mount or EBUSY) does NOT repeatedly zero
+	// baggageclaim_bytes, bump trashGen, and force 500k-inode slow scans
+	// on every 15m Sweep. Only newly observed .trash-* dirs reset the
+	// pre-wipe gauge and slow-scan cadence.
+	curSet := make(map[string]struct{}, len(pending))
+	hasNewTrash := false
+	for _, item := range pending {
+		key := item.pvcName + "/" + item.name
+		curSet[key] = struct{}{}
+		if _, seen := p.seenTrash[key]; !seen {
+			hasNewTrash = true
+		}
+	}
+	p.seenTrash = curSet
+
+	if hasNewTrash {
+		// Publish trash_bytes > 0 immediately before draining and clear stale
+		// pre-wipe baggageclaim_bytes so concoursejanitor neither stamps an
+		// inflated baseline nor sees a stale pre-wipe gauge for up to 15m.
+		p.setTrashBytesFromCleaner(uint64(len(pending))*4096, true)
+		p.resetBaggageclaimOnTrash()
+	} else {
+		p.setTrashBytesFromCleaner(uint64(len(pending))*4096, false)
+	}
 
 	log := logger().With("subsystem", "concourse-cache")
 	now := p.cfg.Clock.Now()
 	var remainingDirs uint64
+	deletedAny := false
 
 	for _, item := range pending {
 		if err := ctx.Err(); err != nil {
@@ -203,6 +225,8 @@ func (p *Pruner) SweepTrash(ctx context.Context, openebsRoot string) error {
 			}
 			continue
 		}
+		deletedAny = true
+		delete(p.seenTrash, item.pvcName+"/"+item.name)
 		deletedBytes := uint64(max(0, freed.Load()))
 		p.trashDirsDeleted.Inc()
 		p.trashBytesFreed.Add(float64(deletedBytes))
@@ -213,7 +237,7 @@ func (p *Pruner) SweepTrash(ctx context.Context, openebsRoot string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	p.setTrashBytesFromCleaner(remainingDirs*4096, true)
+	p.setTrashBytesFromCleaner(remainingDirs*4096, deletedAny)
 	return nil
 }
 

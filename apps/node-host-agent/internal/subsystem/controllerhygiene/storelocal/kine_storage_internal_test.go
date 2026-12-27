@@ -221,9 +221,10 @@ exit 0`)
 			!strings.Contains(err.Error(), "kine large objects") ||
 			!strings.Contains(err.Error(), "disk I/O error") ||
 			!strings.Contains(err.Error(),
-				"Q:PRAGMA busy_timeout=5000; "+
-					"WITH latest AS (SELECT name, length(value) AS val_len, deleted, ROW_NUMBER() OVER (PARTITION BY name ORDER BY id DESC) AS rn FROM kine) "+
-					"SELECT val_len, name FROM latest WHERE rn = 1 AND deleted = 0 ORDER BY val_len DESC LIMIT 10;") {
+				"Q:PRAGMA busy_timeout=5000; PRAGMA query_only=ON; "+
+					"SELECT length(value) AS val_len, name FROM kine "+
+					"WHERE id IN (SELECT MAX(id) FROM kine GROUP BY name) AND deleted = 0 "+
+					"ORDER BY val_len DESC LIMIT 10;") {
 			t.Fatalf("err=%v want the wrapped scan failure with its query", err)
 		}
 	})

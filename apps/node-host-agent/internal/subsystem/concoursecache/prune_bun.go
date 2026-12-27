@@ -196,7 +196,7 @@ func (p *Pruner) pruneBunTmpRoot(ctx context.Context, bunRoot *os.Root, lockAge 
 				_ = sub.Close()
 			}
 			if now.Sub(info.ModTime()) > lockAge {
-				if removeTreeRoot(tmpRoot, name) == nil {
+				if removeTreeRootCtx(ctx, tmpRoot, name) == nil {
 					deleted++
 					freed += int64(sz)
 					continue
@@ -301,7 +301,7 @@ func (p *Pruner) pruneBunxDirRoot(ctx context.Context, bunRoot *os.Root, dirName
 			continue
 		}
 		if now.Sub(newest) > maxAge {
-			if removeTreeRoot(bxRoot, name) == nil {
+			if removeTreeRootCtx(ctx, bxRoot, name) == nil {
 				deleted++
 				freed += int64(sz)
 				continue
@@ -409,7 +409,7 @@ func bunInstallActive(bunRoot *os.Root) bool {
 	return false
 }
 
-func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, log *slog.Logger) (uint64, bool) {
+func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, doSlowScan bool, log *slog.Logger) (uint64, bool) {
 	bunRoot, err := openSubRootNoSymlink(scRoot, "bun")
 	if err != nil {
 		return 0, false
@@ -417,16 +417,16 @@ func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, 
 	defer func() { _ = bunRoot.Close() }()
 
 	// An installer holds the lease while it links out of this bucket; deleting
-	// entries then breaks the build instead of reclaiming anything. Report the
-	// bucket's size with ok=false so it is not counted as pruned-but-tiny.
+	// entries then breaks the build instead of reclaiming anything. On slow-scan
+	// sweeps, compute size once on the already-open bunRoot and return ok=true
+	// so summarizePartitionUsageRoot does not re-walk bun; on fast sweeps skip
+	// the walk completely.
 	if bunInstallActive(bunRoot) {
 		log.Info("bun: install lease held — bucket skipped")
-		if sub, serr := openSubRootNoSymlink(scRoot, "bun"); serr == nil {
-			sz := diskUsageRoot(ctx, sub)
-			_ = sub.Close()
-			return sz, false
+		if !doSlowScan {
+			return 0, false
 		}
-		return 0, false
+		return diskUsageRoot(ctx, bunRoot), true
 	}
 
 	now := p.cfg.Clock.Now()
@@ -502,7 +502,7 @@ func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, 
 					_ = sub.Close()
 				}
 				if !inUse && now.Sub(newest) > cfg.BunMaxAge {
-					if removeTreeRoot(dirRoot, sName) == nil {
+					if removeTreeRootCtx(ctx, dirRoot, sName) == nil {
 						ageDeleted++
 						ageFreed += int64(subSz)
 						continue
@@ -603,7 +603,7 @@ func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, 
 			}
 			symRel := bunCompanionSymlinkRel("", name)
 			if !inUse && now.Sub(newest) > cfg.BunMaxAge {
-				if removeTreeRoot(bunRoot, name) == nil {
+				if removeTreeRootCtx(ctx, bunRoot, name) == nil {
 					ageDeleted++
 					ageFreed += int64(pkgBytes)
 					if symBlocks := unlinkBunCompanionSymlink(bunRoot, symRel); symBlocks > 0 {
@@ -674,7 +674,7 @@ func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, 
 						rel := path.Join(name, subName)
 						symRel := bunCompanionSymlinkRel(name, subName)
 						if !inUse && now.Sub(newest) > cfg.BunMaxAge {
-							if removeTreeRoot(scopeRoot, subName) == nil {
+							if removeTreeRootCtx(ctx, scopeRoot, subName) == nil {
 								ageDeleted++
 								ageFreed += int64(pkgBytes)
 								if symBlocks := unlinkBunCompanionSymlink(bunRoot, symRel); symBlocks > 0 {
@@ -806,7 +806,7 @@ func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, 
 			if cand.isFile {
 				rerr = unlinkRootNoFollow(bunRoot, cand.relPath, 0)
 			} else {
-				rerr = removeTreeRoot(bunRoot, cand.relPath)
+				rerr = removeTreeRootCtx(ctx, bunRoot, cand.relPath)
 			}
 			if rerr != nil {
 				log.Warn("bun: LRU removal failed", "entry", cand.relPath, "error", rerr)

@@ -1131,3 +1131,79 @@ func TestProbeAppChecksWirePoolQuery(t *testing.T) {
 		t.Fatalf("expected fallback exec psql calls for -tAc select 1 and SHOW POOLS, got:\n%s", joined)
 	}
 }
+
+// P2: e2e_auth fallback must NEVER substitute admin_users/stats_users from
+// pgbouncer.ini/userlist.txt and mask .env POSTGRES_USER / POSTGRES_PASSWORD drift.
+func TestProbeE2EAuthDoesNotMaskEnvDriftWithAdminUsers(t *testing.T) {
+	t.Run("cli_drift_not_masked_by_pgbouncer_ini", func(t *testing.T) {
+		k, fr, _ := fixture(t, []testutil.ExecRule{
+			{Substr: "inspect", Out: "true\ntrue\ntrue\ntrue\n"},
+			{Substr: "SHOW POOLS", Out: kdepstest.ShowPoolsOut},
+			{Substr: "logs --since", Out: "all quiet"},
+			{Substr: kdepstest.ProbeBatchSubstr, Out: kdepstest.ProbeBatchOKOut},
+			// pgbouncer.ini + userlist.txt hold a different admin user that WOULD succeed if tried.
+			{Substr: "pgbouncer.ini", Out: "admin_users = pgb_admin\n"},
+			{Substr: "userlist.txt", Out: "\"pgb_admin\" \"adminpass\"\n"},
+			{Substr: "-U pgb_admin", Out: "1\n"},
+			// .env user fails e2e auth via pooler (both container-net and loopback :5432).
+			{Substr: "-tAc select 1", Err: errors.New("FATAL: password authentication failed for user \"kine_drifted\"")},
+			{Substr: "select 1", Out: "1\n"},
+		})
+		if err := os.WriteFile(k.d.Cfg.EnvFile, []byte("POSTGRES_USER=kine_drifted\nPOSTGRES_PASSWORD=badpw\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		res := k.Cycle(context.Background())
+		if res.Checks[CheckE2EAuth] != 0 {
+			t.Fatalf("CheckE2EAuth=%d want 0 — .env credential drift was masked", res.Checks[CheckE2EAuth])
+		}
+		if strings.Contains(fr.Joined(), "-U pgb_admin") {
+			t.Fatalf("e2e_auth unexpectedly substituted admin_users from pgbouncer.ini:\n%s", fr.Joined())
+		}
+	})
+
+	t.Run("cli_loopback_fallback_keeps_env_user", func(t *testing.T) {
+		k, fr, _ := fixture(t, []testutil.ExecRule{
+			{Substr: "inspect", Out: "true\ntrue\ntrue\ntrue\n"},
+			{Substr: "SHOW POOLS", Out: kdepstest.ShowPoolsOut},
+			{Substr: "logs --since", Out: "all quiet"},
+			{Substr: kdepstest.ProbeBatchSubstr, Out: kdepstest.ProbeBatchOKOut},
+			// Container-net -h kine-pgbouncer fails, in-container loopback 127.0.0.1:5432 with .env user succeeds.
+			{Substr: "-h kine-pgbouncer -p 5432 -U postgres", Err: errors.New("could not translate host name")},
+			{Substr: "-h 127.0.0.1 -p 5432 -U postgres -d postgres -tAc select 1", Out: "1\n"},
+			{Substr: "select 1", Out: "1\n"},
+		})
+		res := k.Cycle(context.Background())
+		if res.Checks[CheckE2EAuth] != 1 {
+			t.Fatalf("CheckE2EAuth=%d want 1 via loopback :5432 with .env user, notes=%v\ncmds:\n%s",
+				res.Checks[CheckE2EAuth], res.notes, fr.Joined())
+		}
+	})
+}
+
+func TestProbeForwardsPGSSLRootCertFromEnvFile(t *testing.T) {
+	k, fr, _ := fixture(t, kdepstest.ProbeOKRules)
+	if err := os.WriteFile(k.d.Cfg.EnvFile, []byte(
+		"POSTGRES_USER=postgres\nPOSTGRES_PASSWORD=secret\n"+
+			"PGBOUNCER_CLIENT_TLS_SSLMODE=verify-ca\n"+
+			"PGSSLROOTCERT=/etc/kine/pki/ca.crt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res := k.Cycle(context.Background())
+	if res.Checks[CheckE2EAuth] != 1 {
+		t.Fatalf("e2e_auth failed: %v", res.notes)
+	}
+	if !strings.Contains(fr.Joined(), "-e PGSSLROOTCERT") {
+		t.Fatalf("expected -e PGSSLROOTCERT in pooler psql argv:\n%s", fr.Joined())
+	}
+	sawRootCert := false
+	for _, env := range fr.Envs() {
+		for _, kv := range env {
+			if kv == "PGSSLROOTCERT=/etc/kine/pki/ca.crt" {
+				sawRootCert = true
+			}
+		}
+	}
+	if !sawRootCert {
+		t.Fatalf("expected PGSSLROOTCERT=/etc/kine/pki/ca.crt in pooler psql env: %v", fr.Envs())
+	}
+}

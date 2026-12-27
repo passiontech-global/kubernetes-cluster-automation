@@ -15,9 +15,12 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/runtime"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
@@ -382,10 +385,11 @@ func TestClockStepBackwardDoesNotFreezeBloatOrUnlinkedScan(t *testing.T) {
 	t.Run("unlinked_open_files_resumes_after_backward_clock_step", func(t *testing.T) {
 		e := fixture(t)
 		e.DiskUsed = 0.90
+		dataDev := k0sDataDev(t, e.H.Cfg.K0sDataDir)
 		e.MkStatProc(t, 4242, "app", "S", "")
 		e.mkDeletedFD(t, 4242, 3, "/var/log/a.log")
 		e.stubDeletedFDStats(map[string]deletedStat{
-			"4242:3": {dev: 100, ino: 11, size: 64 << 20},
+			"4242:3": {dev: dataDev, ino: 11, size: 64 << 20},
 		})
 		chk := wdepstest.Check[*runtime.UnlinkedOpenFilesCheck](e.H, wdeps.CheckUnlinkedOpenFiles)
 		ce := &wdeps.CycleEnv{WorkerActive: true}
@@ -397,8 +401,8 @@ func TestClockStepBackwardDoesNotFreezeBloatOrUnlinkedScan(t *testing.T) {
 		// Add a second deleted FD and step clock backward 1 hour -> must rescan immediately.
 		e.mkDeletedFD(t, 4242, 4, "/var/log/b.log")
 		e.stubDeletedFDStats(map[string]deletedStat{
-			"4242:3": {dev: 100, ino: 11, size: 64 << 20},
-			"4242:4": {dev: 100, ino: 12, size: 64 << 20},
+			"4242:3": {dev: dataDev, ino: 11, size: 64 << 20},
+			"4242:4": {dev: dataDev, ino: 12, size: 64 << 20},
 		})
 		e.Now = e.Now.Add(-time.Hour)
 		chk.Run(context.Background(), ce)
@@ -406,4 +410,58 @@ func TestClockStepBackwardDoesNotFreezeBloatOrUnlinkedScan(t *testing.T) {
 			t.Fatalf("count after backward clock step=%d want 2", e.H.UnlinkedOpenFileCount)
 		}
 	})
+}
+
+func TestDiskBloat429FallbackToSecondCandidateAndCooldownOnSuccess(t *testing.T) {
+	e := fixture(t)
+	e.DiskUsed = 0.95 // above critical watermark (0.92)
+	e.H.Cfg.Disk.BloatPodThresholdBytes = 100
+
+	mkPod := func(name, uid string, bytes int) corev1.Pod {
+		p := corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name, Namespace: "default", UID: types.UID(uid),
+				OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "rs-" + name}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		if _, err := e.CS.CoreV1().Pods("default").Create(context.Background(), &p, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		vol := filepath.Join(e.KubepodsDir, uid, "volumes", "kubernetes.io~empty-dir", "data", "blob")
+		wdepstest.WriteFile(t, vol, strings.Repeat("x", bytes))
+		return p
+	}
+	pod1 := mkPod("disk-pdb-1", wdepstest.UIDA, 500)
+	pod2 := mkPod("disk-fallback-2", wdepstest.UIDB, 300)
+
+	var attempted []string
+	e.CS.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
+		if action.GetSubresource() != "eviction" {
+			return false, nil, nil
+		}
+		ca := action.(k8stesting.CreateAction)
+		obj := ca.GetObject().(metav1.Object)
+		attempted = append(attempted, obj.GetName())
+		if obj.GetName() == "disk-pdb-1" {
+			return true, nil, apierrors.NewTooManyRequests("PDB blocked", 0)
+		}
+		return true, ca.GetObject(), nil
+	})
+
+	chk := wdepstest.Check[*runtime.DiskBloatCheck](e.H, wdeps.CheckDiskBloat)
+	chk.Run(context.Background(), &wdeps.CycleEnv{
+		WorkerActive: true,
+		APIOK:        true,
+		Pods:         []corev1.Pod{pod1, pod2},
+	})
+	if len(attempted) != 2 || attempted[0] != "disk-pdb-1" || attempted[1] != "disk-fallback-2" {
+		t.Fatalf("eviction attempts = %v, want [disk-pdb-1 disk-fallback-2]", attempted)
+	}
+	if _, err := os.Stat(filepath.Join(e.StateDir, "last-disk-bloat-evict")); err != nil {
+		t.Fatalf("expected last-disk-bloat-evict cooldown spent after #2 succeeded: %v", err)
+	}
+	if got := testutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckDiskBloat, "pod_evict")); got != 1 {
+		t.Fatalf("pod_evict = %v, want 1", got)
+	}
 }

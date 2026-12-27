@@ -42,7 +42,7 @@ func (p *Pruner) removeBundleGemUnit(ctx context.Context, u bundleGemUnit, log *
 	if u.kind == "bundler-git" {
 		if bgRoot, err := openSubRootNoSymlink(u.abiRoot, "bundler"); err == nil {
 			if gRoot, gerr := openSubRootNoSymlink(bgRoot, "gems"); gerr == nil {
-				rerr := removeTreeRoot(gRoot, u.name)
+				rerr := removeTreeRootCtx(ctx, gRoot, u.name)
 				_ = gRoot.Close()
 				_ = bgRoot.Close()
 				if rerr == nil {
@@ -73,10 +73,10 @@ func (p *Pruner) removeBundleGemUnit(ctx context.Context, u bundleGemUnit, log *
 		if ctx.Err() != nil {
 			break
 		}
-		_ = removeTreeRoot(u.abiRoot, extRel)
+		_ = removeTreeRootCtx(ctx, u.abiRoot, extRel)
 	}
 	if u.gemRel != "" {
-		if err := removeTreeRoot(u.abiRoot, u.gemRel); err != nil && !os.IsNotExist(err) {
+		if err := removeTreeRootCtx(ctx, u.abiRoot, u.gemRel); err != nil && !os.IsNotExist(err) {
 			log.Warn("bundle: gem dir removal failed", "abi", u.abi, "gem", u.gemRel, "error", err)
 			return false
 		}
@@ -135,7 +135,7 @@ func collectBundleExtensions(abiRoot *os.Root) map[string][]string {
 func (p *Pruner) collectAndAgePruneBundleABI(ctx context.Context, abiRoot *os.Root, abi string, now time.Time, maxAge time.Duration, log *slog.Logger) []bundleGemUnit {
 	if cacheRoot, err := openSubRootNoSymlink(abiRoot, "cache"); err == nil {
 		cacheLabel := "bundle/ruby/" + abi + "/cache"
-		p.pruneOpenAgeBucketFilteredRoot(ctx, cacheRoot, cacheLabel, cacheLabel, now, maxAge, isLockFile, log)
+		p.pruneOpenAgeBucketFilteredRoot(ctx, cacheRoot, "bundle", cacheLabel, now, maxAge, isLockFile, log)
 		_ = cacheRoot.Close()
 	}
 	if ctx.Err() != nil {

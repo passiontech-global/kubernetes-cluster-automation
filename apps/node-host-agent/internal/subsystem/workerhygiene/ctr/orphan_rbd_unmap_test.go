@@ -391,7 +391,8 @@ func TestOrphanRBDUnmapFiveInvariants(t *testing.T) {
 			t.Fatalf("expected 0 unmaps under HoldLocalAction, got %v", cmds)
 		}
 
-		// Clear maintenance hold and expire Coord cache; failUnmap=true -> 0 ACTION logs!
+		// Clear maintenance hold and expire Coord cache; failUnmap=true -> 0 ACTION logs
+		// and cooldown is spent on attempt to prevent 2m retry storms.
 		held = false
 		e.Now = e.Now.Add(nodecoord.CacheTTL + time.Second)
 		chk := wdepstest.Check[*ctr.OrphanRBDUnmapCheck](e.H, wdeps.CheckOrphanRBDUnmap)
@@ -402,10 +403,22 @@ func TestOrphanRBDUnmapFiveInvariants(t *testing.T) {
 		if strings.Contains(nhatestutil.ReadFile(t, e.Cfg.WatchdogLogFile), "ACTION:") {
 			t.Fatal("ACTION: must NOT be logged when rbd unmap fails")
 		}
+		if len(cmds) != 2 {
+			t.Fatalf("failed attempts must still honor cap=2 per cycle, got %v", cmds)
+		}
 
-		// Now succeed: cycle 1 unmaps max 2 (rbd0, rbd1), leaving rbd2 for next cycle.
+		// Immediate retry inside 30m cooldown must NOT retry rbd0/rbd1 (only rbd2 allowed).
+		cmds = nil
+		e.Now = e.Now.Add(2 * time.Minute)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+		if len(cmds) != 1 || !slices.Equal(cmds[0], []string{"rbd", "unmap", "/dev/rbd2"}) {
+			t.Fatalf("failed rbd0/rbd1 must stay on cooldown, expected only rbd2, got %v", cmds)
+		}
+
+		// Advance past 30m cooldown and succeed: cycle 1 unmaps max 2 (rbd0, rbd1), leaving rbd2 for next cycle.
 		cmds = nil
 		failUnmap = false
+		e.Now = e.Now.Add(31 * time.Minute)
 		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
 		if len(cmds) != 2 ||
 			!slices.Equal(cmds[0], []string{"rbd", "unmap", "/dev/rbd0"}) ||

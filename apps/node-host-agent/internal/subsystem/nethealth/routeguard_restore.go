@@ -119,6 +119,7 @@ type routeSession interface {
 	RulesV4() ([]netlink.Rule, error)
 	LinkIndex(name string) (int, error)
 	RouteReplaceDefault(dev string, src net.IP, table int) error
+	RouteSyncOwnedCIDRDev(dsts []*net.IPNet, dev string) error
 	RuleAdd(rule netlinkx.Rule) error
 }
 
@@ -131,6 +132,9 @@ func (c cfgRouteSession) RulesV4() ([]netlink.Rule, error)   { return c.cfg.rule
 func (c cfgRouteSession) LinkIndex(name string) (int, error) { return c.cfg.linkIndexFn(1, name) }
 func (c cfgRouteSession) RouteReplaceDefault(dev string, src net.IP, table int) error {
 	return c.cfg.routeReplaceDefaultFn(1, dev, src, table)
+}
+func (c cfgRouteSession) RouteSyncOwnedCIDRDev(dsts []*net.IPNet, dev string) error {
+	return c.cfg.routeSyncOwnedCIDRDevFn(1, dsts, dev)
 }
 func (c cfgRouteSession) RuleAdd(rule netlinkx.Rule) error { return c.cfg.ruleAddFn(1, rule) }
 
@@ -222,9 +226,25 @@ func (n *NetHealth) restoreRouteGuardNetlink(spec NebulaRestoreSpec) {
 			}
 		}
 
+		if len(plan.PodCIDRRoutesToAdd) > 0 {
+			if spec.Dev == "" || spec.Dev == "lo" {
+				n.cycles.WithLabelValues(checkRouteGuard, "restore_error").Inc()
+				n.state.AppendLog(fmt.Sprintf("route-guard: refusing unsafe pod_cidr restore (dev=%q)", spec.Dev))
+				return nil
+			}
+			if err := sess.RouteSyncOwnedCIDRDev(plan.WantPodCIDRRoutes, spec.Dev); err != nil {
+				n.cycles.WithLabelValues(checkRouteGuard, "restore_error").Inc()
+				n.state.AppendLog(fmt.Sprintf("route-guard: netlink pod_cidr sync dev %s failed: %v",
+					spec.Dev, err))
+				logger().Warn("route-guard: netlink pod_cidr sync failed",
+					"dev", spec.Dev, "count", len(plan.WantPodCIDRRoutes), "error", err)
+				return nil
+			}
+		}
+
 		n.actions.WithLabelValues(checkRouteGuard, "restored").Inc()
-		n.state.AppendLog(fmt.Sprintf("ACTION: route-guard restored %d routes and %d rules via netlinkx",
-			len(plan.RoutesToAdd), len(plan.RulesToAdd)))
+		n.state.AppendLog(fmt.Sprintf("ACTION: route-guard restored %d routes, %d pod_cidr routes, and %d rules via netlinkx",
+			len(plan.RoutesToAdd), len(plan.PodCIDRRoutesToAdd), len(plan.RulesToAdd)))
 		return nil
 	}
 	if n.cfg.routeSessionFn != nil {

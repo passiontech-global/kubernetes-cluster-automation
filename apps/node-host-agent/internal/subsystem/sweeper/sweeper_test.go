@@ -719,8 +719,10 @@ func TestMountsFileUnreadableSkips(t *testing.T) {
 }
 
 func TestReleasedPVPatchFailsSkips(t *testing.T) {
+	now := metav1.Now()
 	pv := mkPV(pvcUUID, "Released", corev1.PersistentVolumeReclaimDelete, "app", "data")
 	pv.Finalizers = []string{"kubernetes.io/pv-protection"}
+	pv.DeletionTimestamp = &now
 	other := mkPV("pvc-aaaaaaaa-0000-0000-0000-000000000000", "Bound",
 		corev1.PersistentVolumeReclaimDelete, "", "")
 	cs := nhatestutil.FakeKube(pv, other)
@@ -1113,6 +1115,9 @@ func (f *staleCacheFakeServer) install(cs *fake.Clientset) {
 			if f.patchedToRV != "" {
 				pv.ResourceVersion = f.patchedToRV
 			}
+			if pv.DeletionTimestamp != nil {
+				delete(f.livePVs, name)
+			}
 			return true, pv.DeepCopy(), nil
 		})
 	cs.PrependReactor("delete", "persistentvolumes",
@@ -1134,6 +1139,14 @@ func (f *staleCacheFakeServer) install(cs *fake.Clientset) {
 				if opts.Preconditions.ResourceVersion != nil && *opts.Preconditions.ResourceVersion != pv.ResourceVersion {
 					return true, nil, apierrors.NewConflict(corev1.Resource("persistentvolumes"), name, errors.New("resourceVersion precondition mismatch"))
 				}
+			}
+			if len(pv.Finalizers) > 0 {
+				now := metav1.Now()
+				pv.DeletionTimestamp = &now
+				if f.patchedToRV != "" {
+					pv.ResourceVersion = f.patchedToRV
+				}
+				return true, nil, nil
 			}
 			delete(f.livePVs, name)
 			return true, nil, nil
@@ -1304,7 +1317,7 @@ func TestStaleRVZeroSameUIDPVProtected(t *testing.T) {
 		}
 	})
 
-	t.Run("happy_path_with_finalizers_uses_post_patch_RV", func(t *testing.T) {
+	t.Run("happy_path_with_finalizers_deletes_before_patch", func(t *testing.T) {
 		stalePV := mkPV(pvcUUID, "Released", corev1.PersistentVolumeReclaimDelete, "app", "old-data")
 		stalePV.UID = sameUID
 		stalePV.ResourceVersion = "10"
@@ -1332,12 +1345,28 @@ func TestStaleRVZeroSameUIDPVProtected(t *testing.T) {
 		delCalls := append([]metav1.DeleteOptions(nil), srv.deleteCalls...)
 		srv.mu.Unlock()
 		if pvAlive {
-			t.Fatal("PV still present after Delete")
+			t.Fatal("PV still present after Delete+Patch")
 		}
 		if len(delCalls) != 1 || delCalls[0].Preconditions == nil ||
 			delCalls[0].Preconditions.UID == nil || *delCalls[0].Preconditions.UID != sameUID ||
-			delCalls[0].Preconditions.ResourceVersion == nil || *delCalls[0].Preconditions.ResourceVersion != "11" {
-			t.Fatalf("Delete Preconditions = %+v, want UID=%q and post-patch RV=\"11\"", delCalls, sameUID)
+			delCalls[0].Preconditions.ResourceVersion == nil || *delCalls[0].Preconditions.ResourceVersion != "10" {
+			t.Fatalf("Delete Preconditions = %+v, want UID=%q and live RV=\"10\"", delCalls, sameUID)
+		}
+		// Verify Delete happened strictly before Patch.
+		var delIdx, patchIdx = -1, -1
+		for i, a := range cs.Actions() {
+			if a.GetResource().Resource != "persistentvolumes" {
+				continue
+			}
+			if a.GetVerb() == "delete" && delIdx < 0 {
+				delIdx = i
+			}
+			if a.GetVerb() == "patch" && patchIdx < 0 {
+				patchIdx = i
+			}
+		}
+		if delIdx < 0 || patchIdx < 0 || delIdx >= patchIdx {
+			t.Fatalf("expected delete before patch, got delIdx=%d patchIdx=%d", delIdx, patchIdx)
 		}
 	})
 

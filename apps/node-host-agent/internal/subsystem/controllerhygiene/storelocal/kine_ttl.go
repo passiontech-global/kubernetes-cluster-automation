@@ -56,23 +56,20 @@ func (c *TTLCheck) Name() string { return cdeps.CheckKineTTL }
 // (deterministic environment race, not chance).
 func (c *TTLCheck) Run(ctx context.Context) {
 	// cgroup-scoped lookup: a same-named process outside
-	// k0scontroller.service (foreign daemon, recycled pid) must
-	// never inherit the kill trust.
+	// k0scontroller.service / kine.service (foreign daemon, recycled pid)
+	// must never inherit the kill trust.
+	standalone := false
 	kpid := c.d.FindProcByCommInCgroup("kine", cdeps.K0sControllerCgroupSubstr)
 	if kpid == 0 {
 		// Phase-3 split hosts (kine_service_hosts) run kine as the
-		// standalone kine.service unit — its cgroup is not
-		// k0scontroller, so an absent in-unit pid is the expected
-		// shape there. Detect it by cgroup, not by a config knob, so
-		// the verdict stays right if the split is re-enabled without
-		// a controllerhygiene config change.
-		if c.d.FindProcByCommInCgroup("kine", cdeps.KineServiceCgroupSubstr) != 0 {
-			c.d.StateExit(cdeps.StateKineDown)
-			c.exitTTLLatches()
-			c.checkKineSeqHoleRecovery(ctx)
-			c.d.Cycles.WithLabelValues(cdeps.CheckKineTTL, "ok").Inc()
-			return
+		// standalone kine.service unit — support TTL-dead / loop detection
+		// and healing for standalone kine.service as well as embedded kine.
+		if spid := c.d.FindProcByCommInCgroup("kine", cdeps.KineServiceCgroupSubstr); spid != 0 {
+			kpid = spid
+			standalone = true
 		}
+	}
+	if kpid == 0 {
 		if c.isEmbeddedEtcd() {
 			c.d.StateExit(cdeps.StateKineDown)
 			c.exitTTLLatches()
@@ -104,9 +101,13 @@ func (c *TTLCheck) Run(ctx context.Context) {
 		c.d.Cycles.WithLabelValues(cdeps.CheckKineTTL, "kine_down").Inc()
 		return
 	}
-	// A live in-unit pid clears the never-started latch: whatever
+	// A live pid clears the never-started latch: whatever
 	// killed the previous pids is no longer winning.
 	c.d.StateExit(cdeps.StateKineDown)
+	journalUnit := c.d.Cfg.JournalUnit
+	if standalone {
+		journalUnit = cdeps.KineServiceCgroupSubstr
+	}
 	kcomm, kstart, _ := c.d.Proc.Identity(kpid)
 	now := c.d.Cfg.Clock.Now()
 	kage, err := c.d.Proc.PIDAgeSeconds(kpid, cdeps.ClkTck)
@@ -133,7 +134,24 @@ func (c *TTLCheck) Run(ctx context.Context) {
 	ttlDead := matchWedgedPID(savedWedged, kpid, kstart) &&
 		c.d.State.Exists(cdeps.StateKineTTLDead)
 	if !ttlDead {
-		since := now.Add(-time.Duration(kage) * time.Second)
+		// Avoid 1s-truncated `journalctl --since` false-positives on a
+		// fast-respawned PID: a PID younger than 2s shares the same whole
+		// wall-clock second with the dying previous PID's TTL error lines.
+		// Defer until the next cycle rather than misattributing prior logs.
+		if err == nil && kage < 2 {
+			c.checkKineSeqHoleRecovery(ctx)
+			c.d.Cycles.WithLabelValues(cdeps.CheckKineTTL, "ok").Inc()
+			return
+		}
+		since := now.Add(-time.Duration(kage * float64(time.Second)))
+		if since.Nanosecond() > 0 {
+			// Round up to the next whole second so 1s-resolution journalctl
+			// --since cannot include the previous PID's exit second.
+			since = since.Truncate(time.Second).Add(time.Second)
+		}
+		if since.After(now) {
+			since = now
+		}
 		// Bound the journalctl --since window: on a node up for
 		// days a healthy long-lived kine pid would otherwise dump
 		// tens of MiB of old unit logs into hostexec's 16 MiB head
@@ -171,7 +189,7 @@ func (c *TTLCheck) Run(ctx context.Context) {
 		// the pid-age window — best effort, same posture as the
 		// age-unreadable note above.
 		if sd := c.d.Cfg.Systemd; sd != nil {
-			if uage, uerr := sd.ActiveAge(ctx, c.d.Cfg.JournalUnit); uerr == nil && uage > 0 {
+			if uage, uerr := sd.ActiveAge(ctx, journalUnit); uerr == nil && uage > 0 {
 				if unitStart := now.Add(-uage); since.Before(unitStart) {
 					since = unitStart
 				}
@@ -184,7 +202,7 @@ func (c *TTLCheck) Run(ctx context.Context) {
 		// few lines and megabytes per cycle. The client-side
 		// CountMatches below still applies the Go regexp to the
 		// filtered output, so the verdict path is unchanged.
-		jout, jerr := c.d.JournalTextGrep(ctx, since, ttlErrRe.String())
+		jout, jerr := c.d.JournalTextGrepUnit(ctx, journalUnit, since, ttlErrRe.String())
 		if jerr != nil {
 			// Journal unreadable → inconclusive: keep the existing
 			// latch verdicts instead of clearing them on "0 hits".
@@ -262,6 +280,20 @@ func (c *TTLCheck) Run(ctx context.Context) {
 		}
 		switch c.d.Cfg.KineTTL.Mode {
 		case cdeps.ModeEnforce:
+			if standalone {
+				c.d.State.RateSpend(cdeps.FileRateTTLKill)
+				if err := c.d.Restart(ctx, cdeps.KineServiceCgroupSubstr); err != nil {
+					c.d.State.AppendLogWarn(fmt.Sprintf(
+						"suspect: restart %s (pid=%d) failed: %v", cdeps.KineServiceCgroupSubstr, kpid, err))
+					break
+				}
+				c.d.State.AppendLog(fmt.Sprintf(
+					"ACTION: restart %s (pid=%d) — recovery probe kine-ttl-loop (rewedge=%dx, cadence %ds)",
+					cdeps.KineServiceCgroupSubstr, kpid, rew, int(c.d.Cfg.KineTTL.CtlRestart.Seconds())))
+				c.d.Actions.WithLabelValues(cdeps.CheckKineTTL, "kill_kine").Inc()
+				killedThisCycle = true
+				break
+			}
 			if err := c.d.KillPIDVerified(kpid, syscall.SIGTERM, kcomm, kstart); err != nil {
 				c.d.State.AppendLogWarn(fmt.Sprintf(
 					"suspect: kill kine pid=%d failed: %v", kpid, err))
@@ -300,6 +332,20 @@ func (c *TTLCheck) Run(ctx context.Context) {
 		}
 		switch c.d.Cfg.KineTTL.Mode {
 		case cdeps.ModeEnforce:
+			if standalone {
+				c.d.State.RateSpend(cdeps.FileRateTTLKill)
+				if err := c.d.Restart(ctx, cdeps.KineServiceCgroupSubstr); err != nil {
+					c.d.State.AppendLogWarn(fmt.Sprintf(
+						"suspect: restart %s (pid=%d) failed: %v", cdeps.KineServiceCgroupSubstr, kpid, err))
+					break
+				}
+				c.d.State.AppendLog(fmt.Sprintf(
+					"ACTION: restart %s (pid=%d) — TTL workqueue dead",
+					cdeps.KineServiceCgroupSubstr, kpid))
+				c.d.Actions.WithLabelValues(cdeps.CheckKineTTL, "kill_kine").Inc()
+				killedThisCycle = true
+				break
+			}
 			if err := c.d.KillPIDVerified(kpid, syscall.SIGTERM, kcomm, kstart); err != nil {
 				c.d.State.AppendLogWarn(fmt.Sprintf(
 					"suspect: kill kine pid=%d failed: %v", kpid, err))

@@ -56,6 +56,10 @@ const (
 	// nicCleanHold is the no-signature dwell before the latch Exits
 	// — two consecutive clean 5m windows.
 	nicCleanHold = 10 * time.Minute
+	// ethtoolStatsPollInterval rate-limits successful `ethtool -S` forks
+	// so healthy 30s ticks reuse cached ring-drop readings instead of
+	// spawning nsenter+ethtool every 30s while keeping >=2 samples per 5m.
+	ethtoolStatsPollInterval = 2 * time.Minute
 
 	// rtfUp is the RTF_UP route flag bit (linux fib_semantics.h) —
 	// /proc/net/route prints Flags as hex.
@@ -87,6 +91,10 @@ type nicState struct {
 	ethtoolMissingUntil     time.Time // host-wide negative cache when ethtool binary is absent
 	ethtoolUnsupportedIface string    // iface whose driver does not expose ring-drop ethtool -S stats
 	ethtoolUnsupportedUntil time.Time
+	ethtoolLastAt           time.Time // last successful ethtool -S probe timestamp
+	ethtoolLastRxMissed     uint64
+	ethtoolLastRxNoBuf      uint64
+	ethtoolLastRingSrc      nicRingSource
 }
 
 // nicSample is one counter snapshot of the uplink iface.
@@ -393,13 +401,27 @@ func (r *Runner) updateNICHealthCtx(ctx context.Context) {
 	if !ok {
 		return // counters unreadable — inconclusive
 	}
-	var runEthtool func(context.Context, ...string) (string, error)
-	ethtoolSkipped := (!r.nic.ethtoolMissingUntil.IsZero() && now.Before(r.nic.ethtoolMissingUntil)) ||
-		(r.nic.ethtoolUnsupportedIface == iface && !r.nic.ethtoolUnsupportedUntil.IsZero() && now.Before(r.nic.ethtoolUnsupportedUntil))
-	if !ethtoolSkipped {
-		runEthtool = r.deps.RunHostCmd
+	var rxMissed, rxNoBuf uint64
+	var ringSrc nicRingSource
+	var ethtoolOutcome ethtoolProbeOutcome
+	ethtoolRateLimited := !r.nic.ethtoolLastAt.IsZero() &&
+		now.Sub(r.nic.ethtoolLastAt) >= 0 &&
+		now.Sub(r.nic.ethtoolLastAt) < ethtoolStatsPollInterval &&
+		r.nic.ethtoolLastRingSrc == nicRingSourceEthtool
+	if ethtoolRateLimited {
+		rxMissed = r.nic.ethtoolLastRxMissed
+		rxNoBuf = r.nic.ethtoolLastRxNoBuf
+		ringSrc = r.nic.ethtoolLastRingSrc
+		ethtoolOutcome = ethtoolOutcomeSkipped
+	} else {
+		var runEthtool func(context.Context, ...string) (string, error)
+		ethtoolSkipped := (!r.nic.ethtoolMissingUntil.IsZero() && now.Before(r.nic.ethtoolMissingUntil)) ||
+			(r.nic.ethtoolUnsupportedIface == iface && !r.nic.ethtoolUnsupportedUntil.IsZero() && now.Before(r.nic.ethtoolUnsupportedUntil))
+		if !ethtoolSkipped {
+			runEthtool = r.deps.RunHostCmd
+		}
+		rxMissed, rxNoBuf, ringSrc, ethtoolOutcome = readNICRingDrops(ctx, runEthtool, r.deps.SysClassNetDir, iface)
 	}
-	rxMissed, rxNoBuf, ringSrc, ethtoolOutcome := readNICRingDrops(ctx, runEthtool, r.deps.SysClassNetDir, iface)
 	switch ethtoolOutcome {
 	case ethtoolOutcomeMissing:
 		r.nic.ethtoolMissingUntil = now.Add(ethtoolNegCacheTTL)
@@ -412,6 +434,10 @@ func (r *Runner) updateNICHealthCtx(ctx context.Context) {
 			r.nic.ethtoolUnsupportedIface = ""
 			r.nic.ethtoolUnsupportedUntil = time.Time{}
 		}
+		r.nic.ethtoolLastAt = now
+		r.nic.ethtoolLastRxMissed = rxMissed
+		r.nic.ethtoolLastRxNoBuf = rxNoBuf
+		r.nic.ethtoolLastRingSrc = ringSrc
 	}
 	ringOK := ringSrc != nicRingSourceNone
 	ringDrops := rxMissed + rxNoBuf
@@ -430,7 +456,13 @@ func (r *Runner) updateNICHealthCtx(ctx context.Context) {
 
 	var softnetDropDelta, softnetSqueezeDelta uint64
 	var hasSoftnetDelta bool
-	if snDrop, snSqueeze, snOK := readSoftnetStat(r.deps.ProcRoot); snOK {
+	snDropPerCPU, snSqueezePerCPU, snOK := readSoftnetStatPerCPU(r.deps.ProcRoot)
+	if snOK {
+		var snDrop, snSqueeze uint64
+		for i := range snDropPerCPU {
+			snDrop += snDropPerCPU[i]
+			snSqueeze += snSqueezePerCPU[i]
+		}
 		if r.nic.softnetPrevOK {
 			softnetDropDelta = counterDelta(snDrop, r.nic.softnetDropped)
 			softnetSqueezeDelta = counterDelta(snSqueeze, r.nic.softnetSqueeze)
@@ -443,8 +475,10 @@ func (r *Runner) updateNICHealthCtx(ctx context.Context) {
 		r.nic.softnetPrevOK = false
 	}
 
+	skewSnap := r.updateNICSkewCtx(ctx, now, iface, ethtoolOutcome, snDropPerCPU, snSqueezePerCPU, snOK)
+
 	r.writeNICTelemetryProm(iface, ringOK, rxMissed, rxNoBuf, ringDelta, hasRingDelta,
-		softnetDropDelta, softnetSqueezeDelta, hasSoftnetDelta)
+		softnetDropDelta, softnetSqueezeDelta, hasSoftnetDelta, skewSnap)
 
 	r.nic.samples = append(r.nic.samples, nicSample{
 		at: now, carrier: carrier, crcFrame: crcFrame,

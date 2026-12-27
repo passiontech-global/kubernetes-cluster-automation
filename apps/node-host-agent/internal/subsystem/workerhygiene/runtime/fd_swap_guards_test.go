@@ -14,6 +14,9 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
@@ -65,33 +68,64 @@ func mib(n int64) int64 { return n << 20 }
 
 // --- unlinked-open-files ---
 
+func k0sDataDev(t *testing.T, dir string) uint64 {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatal("stat missing syscall.Stat_t")
+	}
+	return st.Dev
+}
+
 func TestUnlinkedOpenFilesSweepAndSighup(t *testing.T) {
 	e := fixture(t)
 	h := e.H
 	ctx := context.Background()
 	e.DiskUsed = 0.90 // above the 80% watermark
+	dataDev := k0sDataDev(t, h.Cfg.K0sDataDir)
 
-	// fluent-bit holds a 300MiB deleted log, vector a 300MiB one
-	// (shipper-held total 600MiB >= 512MiB → SIGHUP both), an
-	// unrelated proc holds a third file — counted, not signalled.
+	// DaemonSet fluent-bit pod holds 600MiB on k0sDataDirDev, host systemd
+	// vector unit holds 600MiB on k0sDataDirDev (both >=512MiB individually ->
+	// SIGHUP both), an unrelated app holds a third file (counted, not signalled).
 	for _, pid := range []int{4242, 4243, 4244} {
 		e.MkStatProc(t, pid, "app", "S", "")
 	}
+	fbUID := "11111111-1111-1111-1111-111111111111"
 	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "4242", "comm"), "fluent-bit\n")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "4242", "cgroup"), "0::/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod11111111_1111_1111_1111_111111111111.slice/cri-containerd-fb.scope\n")
 	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "4243", "comm"), "vector\n")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "4243", "cgroup"), "0::/system.slice/vector.service\n")
 	e.mkDeletedFD(t, 4242, 3, "/var/log/app.log")
 	e.mkDeletedFD(t, 4243, 5, "/var/log/big.log")
 	e.mkDeletedFD(t, 4244, 7, "/tmp/scratch.bin")
 	// vector also holds the same inode as app — global dedup keeps
-	// the total at 3 files but the shipper still gets the bytes.
+	// the total at 3 files while vector still gets its own 600MiB (300+300).
 	e.mkDeletedFD(t, 4243, 9, "/tmp/scratch.bin")
 	e.stubDeletedFDStats(map[string]deletedStat{
-		"4242:3": {dev: 100, ino: 11, size: mib(300)},
-		"4243:5": {dev: 100, ino: 22, size: mib(300)},
-		"4244:7": {dev: 100, ino: 33, size: mib(300)},
-		"4243:9": {dev: 100, ino: 33, size: mib(300)}, // shared inode
+		"4242:3": {dev: dataDev, ino: 11, size: mib(600)},
+		"4243:5": {dev: dataDev, ino: 22, size: mib(300)},
+		"4244:7": {dev: dataDev, ino: 33, size: mib(300)},
+		"4243:9": {dev: dataDev, ino: 33, size: mib(300)}, // shared inode
 	})
-	env := &wdeps.CycleEnv{WorkerActive: true}
+	fbPod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "logging",
+			Name:      "fluent-bit-node-a",
+			UID:       types.UID(fbUID),
+			OwnerReferences: []metav1.OwnerReference{{
+				Kind: "DaemonSet",
+				Name: "fluent-bit",
+			}},
+		},
+	}
+	env := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{fbPod}}
 
 	wdepstest.Check[*runtime.UnlinkedOpenFilesCheck](h, wdeps.CheckUnlinkedOpenFiles).Run(ctx, env)
 
@@ -99,8 +133,8 @@ func TestUnlinkedOpenFilesSweepAndSighup(t *testing.T) {
 		t.Fatalf("count=%d want 3 (shared inode deduped)",
 			h.UnlinkedOpenFileCount)
 	}
-	if h.UnlinkedOpenFileBytes != mib(900) {
-		t.Fatalf("bytes=%d want %d", h.UnlinkedOpenFileBytes, mib(900))
+	if h.UnlinkedOpenFileBytes != mib(1200) {
+		t.Fatalf("bytes=%d want %d", h.UnlinkedOpenFileBytes, mib(1200))
 	}
 	var sigs []wdepstest.KillRecord
 	for _, k := range e.Kills {
@@ -128,30 +162,82 @@ func TestUnlinkedOpenFilesSweepAndSighup(t *testing.T) {
 	if n != 2 {
 		t.Fatalf("SIGHUP repeated inside the 30m budget: kills=%v", e.Kills)
 	}
-	// Shipper-held total below the 512MiB floor → no signal (past
+	// Shipper-held below the 512MiB per-unit floor → no signal (past
 	// the 30m budget too — this is the floor, not the cooldown).
 	e.Kills = nil
 	e.Now = e.Now.Add(31 * time.Minute)
-	for _, fd := range []string{"5", "9"} {
-		if err := os.Remove(filepath.Join(e.ProcDir, "4243", "fd", fd)); err != nil {
-			t.Fatal(err)
-		}
+	e.stubDeletedFDStats(map[string]deletedStat{
+		"4242:3": {dev: dataDev, ino: 11, size: mib(300)},
+		"4243:5": {dev: dataDev, ino: 22, size: mib(300)},
+		"4244:7": {dev: dataDev, ino: 33, size: mib(300)},
+	})
+	if err := os.Remove(filepath.Join(e.ProcDir, "4243", "fd", "9")); err != nil {
+		t.Fatal(err)
 	}
 	wdepstest.Check[*runtime.UnlinkedOpenFilesCheck](h, wdeps.CheckUnlinkedOpenFiles).Run(ctx, env)
 	for _, k := range e.Kills {
 		if k.Sig == syscall.SIGHUP {
-			t.Fatal("SIGHUP fired below the shipper-held floor")
+			t.Fatal("SIGHUP fired when each shipper held only 300MiB (<512MiB per-unit floor)")
 		}
+	}
+}
+
+func TestUnlinkedOpenFilesIsolatesDevTenantWorkloadsAndPerUnitThreshold(t *testing.T) {
+	e := fixture(t)
+	h := e.H
+	e.DiskUsed = 0.90
+	dataDev := k0sDataDev(t, h.Cfg.K0sDataDir)
+
+	// 1. Tenant Deployment pod running a binary named "vector" holding 600MiB on dataDev -> NEVER SIGHUP!
+	tenantUID := "22222222-2222-2222-2222-222222222222"
+	e.MkStatProc(t, 5001, "vector", "S", "")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "5001", "comm"), "vector\n")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "5001", "cgroup"), "0::/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod22222222_2222_2222_2222_222222222222.slice/cri-containerd-vec.scope\n")
+	e.mkDeletedFD(t, 5001, 3, "/var/lib/vector/data.bin")
+
+	// 2. Host fluent-bit holding 700MiB on an UNRELATED PVC device (dev != dataDev) -> ignored!
+	e.MkStatProc(t, 5002, "fluent-bit", "S", "")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "5002", "comm"), "fluent-bit\n")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "5002", "cgroup"), "0::/system.slice/fluent-bit.service\n")
+	e.mkDeletedFD(t, 5002, 4, "/mnt/pvc/old.log")
+
+	e.stubDeletedFDStats(map[string]deletedStat{
+		"5001:3": {dev: dataDev, ino: 101, size: mib(600)},
+		"5002:4": {dev: dataDev + 999, ino: 102, size: mib(700)},
+	})
+	tenantPod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "tenant-ml",
+			Name:      "vector-db-0",
+			UID:       types.UID(tenantUID),
+			OwnerReferences: []metav1.OwnerReference{{
+				Kind: "ReplicaSet",
+				Name: "vector-db",
+			}},
+		},
+	}
+	wdepstest.Check[*runtime.UnlinkedOpenFilesCheck](h, wdeps.CheckUnlinkedOpenFiles).Run(
+		context.Background(),
+		&wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{tenantPod}},
+	)
+	if len(e.Kills) != 0 {
+		t.Fatalf("tenant Deployment vector or foreign-dev fluent-bit must NEVER receive SIGHUP, got %v", e.Kills)
+	}
+	if h.UnlinkedOpenFileCount != 1 || h.UnlinkedOpenFileBytes != mib(600) {
+		t.Fatalf("expected only dataDev file counted (1 file, 600MiB), got count=%d bytes=%d",
+			h.UnlinkedOpenFileCount, h.UnlinkedOpenFileBytes)
 	}
 }
 
 func TestUnlinkedOpenFilesHoldLocalActionPreservesBudget(t *testing.T) {
 	e := fixture(t)
 	e.DiskUsed = 0.90
+	dataDev := k0sDataDev(t, e.H.Cfg.K0sDataDir)
 	e.MkStatProc(t, 4343, "app", "S", "")
 	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "4343", "comm"), "fluent-bit\n")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "4343", "cgroup"), "0::/system.slice/fluent-bit.service\n")
 	e.mkDeletedFD(t, 4343, 3, "/var/log/app.log")
-	e.stubDeletedFDStats(map[string]deletedStat{"4343:3": {dev: 1, ino: 1, size: mib(600)}})
+	e.stubDeletedFDStats(map[string]deletedStat{"4343:3": {dev: dataDev, ino: 1, size: mib(600)}})
 	e.H.Cfg.Coord = &nodecoord.Coord{
 		Now: func() time.Time { return e.Now },
 		GetAnnos: func(context.Context) (map[string]string, error) {
@@ -473,8 +559,9 @@ func TestW09UnlinkedOpenFilesProcIdentityFailClosed(t *testing.T) {
 	// Seed /proc/4499/comm ("fluent-bit") + deleted log fd, WITHOUT /proc/4499/stat
 	// so Proc.Identity(4499) returns !ok. Must meter bytes, refuse KillPIDVerified.
 	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "4499", "comm"), "fluent-bit\n")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "4499", "cgroup"), "0::/system.slice/fluent-bit.service\n")
 	e.mkDeletedFD(t, 4499, 3, "/var/log/app.log")
-	e.stubDeletedFDStats(map[string]deletedStat{"4499:3": {dev: 1, ino: 77, size: mib(600)}})
+	e.stubDeletedFDStats(map[string]deletedStat{"4499:3": {dev: k0sDataDev(t, e.H.Cfg.K0sDataDir), ino: 77, size: mib(600)}})
 
 	wdepstest.Check[*runtime.UnlinkedOpenFilesCheck](e.H, wdeps.CheckUnlinkedOpenFiles).Run(
 		context.Background(), &wdeps.CycleEnv{WorkerActive: true})

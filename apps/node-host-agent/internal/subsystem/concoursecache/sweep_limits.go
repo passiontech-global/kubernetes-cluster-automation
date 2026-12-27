@@ -98,7 +98,7 @@ func applyPressureLimits(eff Config, crit bool) Config {
 		&eff.GraphMaxAge, &eff.ToolMaxAge, &eff.GoPathMaxAge,
 		&eff.BunMaxAge, &eff.BunGraceAge,
 		&eff.AndroidMaxAge, &eff.GradleMaxAge, &eff.BundleMaxAge,
-		&eff.NodeDepsDirMaxAge, &eff.NodeDepsLockAge,
+		&eff.NodeDepsDirMaxAge,
 	}
 	for _, d := range ages {
 		if crit {
@@ -111,6 +111,16 @@ func applyPressureLimits(eff Config, crit bool) Config {
 		} else {
 			*d /= 2 // high: prune twice as eagerly as scheduled
 		}
+	}
+	// Preserve a >=30m floor on NodeDepsLockAge even at DiskCrit so slow
+	// live CI builds do not have active staging dirs or lock files deleted
+	// mid-flight (never raising a shorter explicitly configured override).
+	if crit {
+		if eff.NodeDepsLockAge <= 0 || eff.NodeDepsLockAge > ccNodeDepsLockCritFloor {
+			eff.NodeDepsLockAge = ccNodeDepsLockCritFloor
+		}
+	} else {
+		eff.NodeDepsLockAge = max(eff.NodeDepsLockAge/2, min(eff.NodeDepsLockAge, ccNodeDepsLockCritFloor))
 	}
 	if crit {
 		casCrit := eff.CasPkgsCritMaxAge

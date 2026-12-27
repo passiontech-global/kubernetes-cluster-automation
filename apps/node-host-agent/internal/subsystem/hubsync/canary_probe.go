@@ -19,7 +19,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
-const readyzProbeScript = `code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:9117/readyz 2>/dev/null || true); printf '%s\n' "$code"`
+const readyzProbeScript = `if command -v curl >/dev/null 2>&1; then code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:9117/readyz 2>/dev/null || true); elif command -v wget >/dev/null 2>&1; then code=$(wget -S -T 5 -O /dev/null http://127.0.0.1:9117/readyz 2>&1 | awk '/^  HTTP\//{c=$2} END{print c}'); else code=$(bash -c 'exec 3<>/dev/tcp/127.0.0.1/9117 && printf "GET /readyz HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n" >&3 && head -n1 <&3 | awk "{print \$2}"' 2>/dev/null || true); fi; printf '%s\n' "$code"`
 
 func journalProbeScript(svc string) string {
 	return journalProbeScriptSince(svc, "")

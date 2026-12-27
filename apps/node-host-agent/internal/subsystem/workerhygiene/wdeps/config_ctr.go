@@ -64,6 +64,9 @@ type CtrConfig struct {
 	// confirmed orphan RBD devices (default false; also controllable via
 	// WD_SIG_ORPHAN_RBD_UNMAP=on).
 	OrphanRBDUnmapEnabled bool
+	// ConfigPath overrides the primary containerd config.toml inspected by
+	// Wave 3 upgrade-readiness and RuntimeClass handler audits.
+	ConfigPath string
 	// MetaJournalFn is the KR3 journal probe — the cycle-shared
 	// journal snapshot (`journalctl -u k0sworker -u containerd`,
 	// fetched once per cycle through e.JournalOnce). nil → the
@@ -121,6 +124,9 @@ func (g *CtrConfig) applyDefaults() {
 	if g.SysRBDDevicesDir == "" {
 		g.SysRBDDevicesDir = defaultSysRBDDevicesDir
 	}
+	if g.ConfigPath == "" {
+		g.ConfigPath = "/host/etc/containerd/config.toml"
+	}
 }
 
 // envKnobs returns the ctr domain's env rows — the orphan-pod-
@@ -149,6 +155,8 @@ func (g *CtrConfig) envKnobs(hostPath func(string) string) []envx.Knob {
 		envx.DurationKnob(envnames.EnvCtrDetachedSnapshotGCCooldown, &g.DetachedSnapshotGCCooldown, defaultDetachedSnapshotGCCooldown),
 		envx.StringKnob(envnames.EnvCtrSnapshotterSockDir, &g.SnapshotterSockDir, ""),
 		envx.BoolKnob(envnames.EnvOrphanRBDUnmapEnabled, &g.OrphanRBDUnmapEnabled, false),
+		envx.StringKnob(envnames.EnvContainerdConfigPath, &g.ConfigPath,
+			hostPath("/etc/containerd/config.toml")),
 	}
 }
 

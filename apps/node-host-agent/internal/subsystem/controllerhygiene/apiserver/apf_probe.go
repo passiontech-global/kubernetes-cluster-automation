@@ -478,10 +478,10 @@ func (c *FreezeCheck) ProbeAPF(ctx context.Context) {
 	if c.apfPrevRejected != nil {
 		reset := false
 		for k, cur := range rejected {
-			prev, ok := c.apfPrevRejected[k]
-			if !ok {
-				continue
-			}
+			// Prometheus counters are lazily created on first reject (0 -> N):
+			// once a baseline scrape exists, a newly-appearing series with
+			// cur > 0 is a real delta from 0, not an unknown baseline.
+			prev := c.apfPrevRejected[k]
 			d := cur - prev
 			switch {
 			case d > 0:

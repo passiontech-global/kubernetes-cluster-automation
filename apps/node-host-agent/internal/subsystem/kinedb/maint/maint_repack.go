@@ -43,7 +43,9 @@ func (m *Maint) maintRun(ctx context.Context, pg, user, pass string,
 		logger().Info("kinedb: maint heavy block skipped — epoch inside the skip window")
 		m.readSizes(ctx, pg, user, pass, res, note)
 		if !stampEpoch {
-			m.urgentReindex(ctx, pg, user, pass, res, note)
+			m.d.WithMaintLock(func() {
+				m.urgentReindex(ctx, pg, user, pass, res, note)
+			})
 		} else {
 			res.urgentState = "off"
 		}
@@ -143,9 +145,22 @@ func (m *Maint) runRepackIfBloated(
 		logger().Warn("kinedb: pg_repack skipped — insufficient disk headroom, VACUUM only",
 			"free", free, "heap", res.heapBytes, "wal", wal)
 		res.repackState = "skipped-headroom"
-		if _, err := m.d.ExecLongEnv(ctx, m.d.PsqlMaintEnv(pass, kdeps.AppNameMaint), m.d.PsqlMaintArgs(pg, user, false,
-			"-qc", "VACUUM (ANALYZE) "+kdeps.SQLIdent(m.d.Cfg.Table)), ""); err != nil {
+		// Run fallback VACUUM under the shared advisory lock 20260921
+		// (MaintMu is already held by maintRun) with orphan reap on
+		// long-budget timeout so it never collides with compact/probe.
+		vacScript := kdeps.WrapAdvisoryLockScript(m.d.Cfg.AdvisoryLockID, "km_vac_locked",
+			fmt.Sprintf("VACUUM (ANALYZE) %s;\n", kdeps.SQLIdent(m.d.Cfg.Table)))
+		vt0 := m.d.Cfg.Clock.Now()
+		vsout, err := m.d.PsqlScript(ctx, pg, user, pass, kdeps.AppNameMaint, vacScript)
+		if err != nil {
+			if m.d.LongBudgetExceeded(vt0, err) {
+				rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), m.d.Cfg.CmdTimeout)
+				m.reapOrphanedMaint(rctx, pg, user, pass, note)
+				rcancel()
+			}
 			note(fmt.Sprintf("fallback-vacuum-fail: %v", err))
+		} else if strings.Contains(vsout, kdeps.LockBusyMarker) {
+			note("fallback-vacuum-skipped: compact-guard advisory lock busy")
 		}
 		return
 	}
@@ -184,7 +199,7 @@ func (m *Maint) runRepackIfBloated(
 	// before recreating the extension, so a concurrent pg_repack or
 	// lock holder is never disrupted.
 	m.dropRepackLeftovers(ctx, pg, user, pass, note)
-	if _, err := m.d.ExecEnv(ctx, m.d.PsqlQueryEnv(pass, kdeps.AppNameMaint), m.d.PsqlArgs(pg, user, false,
+	if _, err := m.d.ExecEnv(ctx, m.d.PsqlQueryEnv(pass, kdeps.AppNameMaint), m.d.PsqlMaintArgs(pg, user, false,
 		"-qc", "CREATE EXTENSION IF NOT EXISTS pg_repack"), ""); err != nil {
 		res.okRepack = false
 		res.repackState = "fail"
@@ -193,8 +208,13 @@ func (m *Maint) runRepackIfBloated(
 	}
 	rt0 := m.d.Cfg.Clock.Now()
 	repackEnv := kdeps.WithPGSSLMode(m.d.PsqlMaintEnv(pass, kdeps.AppNameMaint), m.d.DirectSSLMode())
+	repackFwd := []string{"PGSSLMODE", "PGPASSWORD", "PGOPTIONS"}
+	if rc := m.d.ExplicitPGSSLRootCert(); rc != "" {
+		repackEnv = kdeps.WithPGSSLRootCert(repackEnv, rc)
+		repackFwd = append(repackFwd, "PGSSLROOTCERT")
+	}
 	if _, err := m.d.ExecLongEnv(ctx, repackEnv, m.d.ExecEnvArgs(pg, false,
-		[]string{"PGSSLMODE", "PGPASSWORD", "PGOPTIONS"}, repackBin,
+		repackFwd, repackBin,
 		"-h", "127.0.0.1", "-U", user, "-d", "postgres",
 		"-t", "public."+m.d.Cfg.Table,
 		"--no-superuser-check", "--no-order",
@@ -230,12 +250,17 @@ func (m *Maint) dropRepackLeftovers(ctx context.Context, pg, user, pass string,
 	// behind — drop BOTH ONLY when no pg_repack backend is live (a
 	// concurrent repack on another table owns that extension and schema
 	// legitimately).
-	script := "SET lock_timeout = '5s';\n" +
+	// Route over direct PG (bypassing PgBouncer) inside a single
+	// transaction so SET LOCAL lock_timeout never leaks on pooled
+	// direct connections and PgBouncer transaction pooling cannot
+	// interfere with extension/schema cleanup.
+	script := "BEGIN;\nSET LOCAL lock_timeout = '5s';\n" +
 		"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_stat_activity " +
 		"WHERE application_name = 'pg_repack' AND pid <> pg_backend_pid()) " +
 		"THEN EXECUTE 'DROP EXTENSION IF EXISTS pg_repack CASCADE'; " +
-		"EXECUTE 'DROP SCHEMA IF EXISTS repack CASCADE'; END IF; END $$;"
-	if _, err := m.d.PsqlScript(ctx, pg, user, pass, kdeps.AppNameMaint, script); err != nil {
+		"EXECUTE 'DROP SCHEMA IF EXISTS repack CASCADE'; END IF; END $$;\n" +
+		"COMMIT;"
+	if _, err := m.d.PsqlDirectQuery(ctx, pg, user, pass, kdeps.AppNameMaint, script); err != nil {
 		note(fmt.Sprintf("repack-leftover-cleanup-fail: %v", err))
 		return
 	}

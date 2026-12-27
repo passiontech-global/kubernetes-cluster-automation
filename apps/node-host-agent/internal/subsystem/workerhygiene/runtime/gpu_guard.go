@@ -27,10 +27,13 @@ import (
 // is kernelfail's job (gpu_pcie.go → GPUHardwareError); this
 // check owns only the Kubernetes registration surface.
 type GPUGuardCheck struct {
-	d           *wdeps.Deps
-	desyncSince time.Time
-	pciCache    procfs.PCICache
+	d            *wdeps.Deps
+	desyncSince  time.Time
+	lastIdleScan time.Time
+	pciCache     procfs.PCICache
 }
+
+const gpuIdleOrphanScanInterval = 10 * time.Minute
 
 // NewGPUGuard builds the check.
 func NewGPUGuard(d *wdeps.Deps) *GPUGuardCheck {
@@ -229,6 +232,7 @@ func (c *GPUGuardCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 	c.d.Series.GPUIdleOrphanHolders = 0
+	c.lastIdleScan = time.Time{}
 	if c.desyncSince.IsZero() {
 		c.desyncSince = c.d.Cfg.Seams.Host.Clock.Now()
 	}
@@ -387,66 +391,106 @@ func isNvidiaGPUDevicePath(target string) bool {
 // zero scheduled GPU workload pods (orphan VRAM / zombie GPU process leak).
 // Strictly observe-only: NEVER invokes nvidia-smi --gpu-reset or kills PIDs.
 func (c *GPUGuardCheck) observeIdleGPUDeviceHolders(e *wdeps.CycleEnv, live int) {
-	c.d.Series.GPUIdleOrphanHolders = 0
 	if live <= 0 || e == nil {
+		c.d.Series.GPUIdleOrphanHolders = 0
+		c.lastIdleScan = time.Time{}
 		return
 	}
 	for i := range e.Pods {
 		if podRequestsGPU(&e.Pods[i]) {
+			c.d.Series.GPUIdleOrphanHolders = 0
+			c.lastIdleScan = time.Time{}
 			return
 		}
 	}
-	procRoot := c.d.Cfg.ProcRoot
-	if procRoot == "" {
+	now := c.d.Cfg.Seams.Host.Clock.Now()
+	// Avoid walking 4k×4k /proc/*/fd entries uncached every 2m on idle GPU
+	// nodes: throttle steady idle scans to 10m cadence (resetting
+	// immediately whenever GPU workloads come and go).
+	if !c.lastIdleScan.IsZero() && now.Sub(c.lastIdleScan) >= 0 && now.Sub(c.lastIdleScan) < gpuIdleOrphanScanInterval {
 		return
 	}
-	ents, err := os.ReadDir(procRoot)
-	if err != nil {
+	c.lastIdleScan = now
+	c.d.Series.GPUIdleOrphanHolders = 0
+	procRoot := c.d.Cfg.ProcRoot
+	if procRoot == "" {
 		return
 	}
 	const maxPIDsScan = 4096
 	const maxFDsPerPID = 4096
 	var holders []string
-	scanned := 0
-	for _, ent := range ents {
-		if scanned >= maxPIDsScan {
-			break
+	if e.MemoPodCgroup {
+		snap := c.d.CycleProcFDs(e)
+		if !snap.OK {
+			return
 		}
-		name := ent.Name()
-		if !ent.IsDir() || len(name) == 0 || name[0] < '0' || name[0] > '9' {
-			continue
-		}
-		scanned++
-		commBytes, cerr := os.ReadFile(filepath.Join(procRoot, name, "comm")) // #nosec G304 -- procfs path under ProcRoot
-		comm := ""
-		if cerr == nil {
-			comm = strings.TrimSpace(string(commBytes))
-		}
-		if gpuIdleSystemComms[comm] {
-			continue
-		}
-		fdDir := filepath.Join(procRoot, name, "fd")
-		fds, ferr := os.ReadDir(fdDir)
-		if ferr != nil {
-			continue
-		}
-		// Sort FDs numerically ascending so low FDs ("3".."9") are never
-		// pushed past maxFDsPerPID by lexicographic ReadDir ordering ("100".."299").
-		fdNums := make([]int, 0, len(fds))
-		for _, fd := range fds {
-			if n, err := strconv.Atoi(fd.Name()); err == nil && n >= 0 {
-				fdNums = append(fdNums, n)
+		scanned := 0
+		for pid, fds := range snap.ByPID {
+			if scanned >= maxPIDsScan {
+				break
+			}
+			scanned++
+			commBytes, cerr := os.ReadFile(c.d.Proc.File(pid, "comm")) // #nosec G304 -- procfs path under ProcRoot
+			comm := ""
+			if cerr == nil {
+				comm = strings.TrimSpace(string(commBytes))
+			}
+			if gpuIdleSystemComms[comm] {
+				continue
+			}
+			for _, ent := range fds {
+				if isNvidiaGPUDevicePath(ent.Target) {
+					holders = append(holders, fmt.Sprintf("pid=%d(%s:%s)", pid, comm, filepath.Base(ent.Target)))
+					break
+				}
 			}
 		}
-		slices.Sort(fdNums)
-		if len(fdNums) > maxFDsPerPID {
-			fdNums = fdNums[:maxFDsPerPID]
+	} else {
+		ents, err := os.ReadDir(procRoot)
+		if err != nil {
+			return
 		}
-		for _, fdNum := range fdNums {
-			target, rerr := os.Readlink(filepath.Join(fdDir, strconv.Itoa(fdNum)))
-			if rerr == nil && isNvidiaGPUDevicePath(target) {
-				holders = append(holders, fmt.Sprintf("pid=%s(%s:%s)", name, comm, filepath.Base(target)))
+		scanned := 0
+		for _, ent := range ents {
+			if scanned >= maxPIDsScan {
 				break
+			}
+			name := ent.Name()
+			if !ent.IsDir() || len(name) == 0 || name[0] < '0' || name[0] > '9' {
+				continue
+			}
+			scanned++
+			commBytes, cerr := os.ReadFile(filepath.Join(procRoot, name, "comm")) // #nosec G304 -- procfs path under ProcRoot
+			comm := ""
+			if cerr == nil {
+				comm = strings.TrimSpace(string(commBytes))
+			}
+			if gpuIdleSystemComms[comm] {
+				continue
+			}
+			fdDir := filepath.Join(procRoot, name, "fd")
+			fds, ferr := os.ReadDir(fdDir)
+			if ferr != nil {
+				continue
+			}
+			// Sort FDs numerically ascending so low FDs ("3".."9") are never
+			// pushed past maxFDsPerPID by lexicographic ReadDir ordering ("100".."299").
+			fdNums := make([]int, 0, len(fds))
+			for _, fd := range fds {
+				if n, err := strconv.Atoi(fd.Name()); err == nil && n >= 0 {
+					fdNums = append(fdNums, n)
+				}
+			}
+			slices.Sort(fdNums)
+			if len(fdNums) > maxFDsPerPID {
+				fdNums = fdNums[:maxFDsPerPID]
+			}
+			for _, fdNum := range fdNums {
+				target, rerr := os.Readlink(filepath.Join(fdDir, strconv.Itoa(fdNum)))
+				if rerr == nil && isNvidiaGPUDevicePath(target) {
+					holders = append(holders, fmt.Sprintf("pid=%s(%s:%s)", name, comm, filepath.Base(target)))
+					break
+				}
 			}
 		}
 	}

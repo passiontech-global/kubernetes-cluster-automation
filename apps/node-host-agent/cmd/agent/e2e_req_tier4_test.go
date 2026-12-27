@@ -242,6 +242,8 @@ exit 0
 		// K3 EBUSY dead-pod mountinfo + systemd-oomd + netfilter lock.
 		deadMount := filepath.Join(sb.kubeletPods, "dead-s8", "volumes", "kubernetes.io~empty-dir", "c")
 		_ = os.MkdirAll(deadMount, 0o755)
+		oldMT := time.Now().Add(-45 * time.Minute)
+		_ = os.Chtimes(filepath.Join(sb.kubeletPods, "dead-s8"), oldMT, oldMT)
 		_ = os.WriteFile(sb.envMap["NODE_HOST_AGENT_MOUNTINFO_FILE"],
 			[]byte(fmt.Sprintf("240 1 8:1 / %s rw - tmpfs tmpfs rw\n", deadMount)), 0o644)
 		_, pinPID := spawnDummySleep(t, 60)

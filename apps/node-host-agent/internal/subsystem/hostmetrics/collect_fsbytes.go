@@ -21,7 +21,13 @@ var descFSBytesRatio = prometheus.NewDesc(
 // bounded). Unreachable mounts emit nothing (absent vs 0 stays
 // distinguishable).
 func (c *Collector) collectFSBytes(ch chan<- prometheus.Metric, sc scrapeCtx) {
+	seen := make(map[string]bool, len(c.cfg.FSBytesTargets))
 	for _, mount := range c.cfg.FSBytesTargets {
+		lbl := sanitizeMetricLabel(mount)
+		if seen[lbl] {
+			continue
+		}
+		seen[lbl] = true
 		pr := sc.fs[mount]
 		if !pr.ok || pr.st.Blocks == 0 {
 			continue
@@ -32,6 +38,6 @@ func (c *Collector) collectFSBytes(ch chan<- prometheus.Metric, sc scrapeCtx) {
 		}
 		used := float64(st.Blocks-st.Bavail) / float64(st.Blocks)
 		emitConstMetric(ch, descFSBytesRatio,
-			prometheus.GaugeValue, used, c.cfg.NodeName, mount)
+			prometheus.GaugeValue, used, c.cfg.NodeName, lbl)
 	}
 }
