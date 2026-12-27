@@ -184,4 +184,36 @@ func TestCgroupMemoryMinParentClampingPreventsFalseOvercommit(t *testing.T) {
 	if strings.Contains(e.LogLines(t), "memory.min=") {
 		t.Fatalf("zero kubepods.slice memory.min caused false overcommit warning:\n%s", e.LogLines(t))
 	}
+
+	t.Run("empty_max_kubepods_returns_zero_no_false_overcommit", func(t *testing.T) {
+		e2 := fixture(t)
+		cg2 := filepath.Join(t.TempDir(), "cgroup")
+		setupCgroupV2Root(t, cg2)
+		e2.H.Cfg.Runtime.CgroupRoot = cg2
+		wdepstest.WriteFile(t, filepath.Join(e2.ProcDir, "meminfo"), "MemTotal:       10485760 kB\nMemAvailable:    5242880 kB\n")
+		wdepstest.WriteFile(t, filepath.Join(cg2, "kubepods.slice", "memory.min"), "max\n")
+
+		e2.H.Check(wdeps.CheckCgroupMemoryMaxLivelock).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+		if strings.Contains(e2.LogLines(t), "memory.min=") {
+			t.Fatalf("empty kubepods.slice with memory.min=max caused false overcommit warning:\n%s", e2.LogLines(t))
+		}
+	})
+
+	t.Run("finite_parent_memory_min_not_masked_by_zero_child_container_scope", func(t *testing.T) {
+		e3 := fixture(t)
+		cg3 := filepath.Join(t.TempDir(), "cgroup")
+		setupCgroupV2Root(t, cg3)
+		e3.H.Cfg.Runtime.CgroupRoot = cg3
+		wdepstest.WriteFile(t, filepath.Join(e3.ProcDir, "meminfo"), "MemTotal:       10485760 kB\nMemAvailable:    2097152 kB\n")
+		podA := makePodSliceDir(t, cg3, wdepstest.UIDA)
+		wdepstest.WriteFile(t, filepath.Join(cg3, "kubepods.slice", "memory.min"), "max\n")
+		// Parent pod sets finite 9 GiB (>80% of 10 GiB), while child container scope carries default 0.
+		wdepstest.WriteFile(t, filepath.Join(podA, "memory.min"), fmt.Sprintf("%d\n", 9*giB))
+		wdepstest.WriteFile(t, filepath.Join(podA, "cri-containerd-app.scope", "memory.min"), "0\n")
+
+		e3.H.Check(wdeps.CheckCgroupMemoryMaxLivelock).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+		if !strings.Contains(e3.LogLines(t), "memory.min=") {
+			t.Fatalf("finite parent memory.min was masked by zero child container scope:\n%s", e3.LogLines(t))
+		}
+	})
 }

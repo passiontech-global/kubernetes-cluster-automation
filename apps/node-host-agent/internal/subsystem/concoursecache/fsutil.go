@@ -606,9 +606,17 @@ func readHostMountPoints(mountsFile string) ([]string, error) {
 	return mounts, nil
 }
 
+func isStrictSubpath(parent, child string) bool {
+	if parent == "/" {
+		return strings.HasPrefix(child, "/") && child != "/"
+	}
+	return strings.HasPrefix(child, parent+"/")
+}
+
 // checkSubtreeBindMounts fails closed if any mount point in the host mount
-// table sits at or inside root/rel — catching same-device bind mounts that
-// share st_dev with the parent filesystem.
+// table sits at or inside root/rel, or at an ancestor strictly between root
+// and root/rel — catching same-device bind mounts that share st_dev with the
+// parent filesystem.
 func checkSubtreeBindMounts(root *os.Root, rel, mountsFile string) error {
 	mounts, err := readHostMountPoints(mountsFile)
 	if err != nil {
@@ -618,16 +626,27 @@ func checkSubtreeBindMounts(root *os.Root, rel, mountsFile string) error {
 	if resolved, rerr := filepath.EvalSymlinks(rootName); rerr == nil && resolved != "" {
 		rootName = resolved
 	}
-	target := filepath.Clean(filepath.Join(rootName, filepath.FromSlash(rel)))
-	candidates := []string{target}
+	rootClean := filepath.Clean(rootName)
+	target := filepath.Clean(filepath.Join(rootClean, filepath.FromSlash(rel)))
+	type candPair struct {
+		root   string
+		target string
+	}
+	candidates := []candPair{{root: rootClean, target: target}}
 	if hostTarget := fsx.HostSidePath(target); hostTarget != target {
-		candidates = append(candidates, hostTarget)
+		candidates = append(candidates, candPair{
+			root:   filepath.Clean(fsx.HostSidePath(rootClean)),
+			target: filepath.Clean(hostTarget),
+		})
 	}
 	for _, mp := range mounts {
 		cleanMP := filepath.Clean(mp)
 		for _, cand := range candidates {
-			if cleanMP == cand || strings.HasPrefix(cleanMP, cand+"/") {
+			if cleanMP == cand.target || isStrictSubpath(cand.target, cleanMP) {
 				return fmt.Errorf("%w: mountpoint %q inside %s", errCrossDeviceMount, cleanMP, rel)
+			}
+			if isStrictSubpath(cand.root, cleanMP) && isStrictSubpath(cleanMP, cand.target) {
+				return fmt.Errorf("%w: ancestor mountpoint %q above %s", errCrossDeviceMount, cleanMP, rel)
 			}
 		}
 	}
@@ -655,6 +674,11 @@ func removeSubtreeOneFS(ctx context.Context, root *os.Root, rel string, opts sub
 		}
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		// Guard against same-device bind mounts at rel or an ancestor strictly
+		// between root and rel before unlinking a non-directory child.
+		if err := checkSubtreeBindMounts(root, rel, opts.mountsFile); err != nil {
+			return err
+		}
 		if uerr := unlinkRootNoFollow(root, rel, 0); uerr != nil && !errors.Is(uerr, fs.ErrNotExist) {
 			return uerr
 		}

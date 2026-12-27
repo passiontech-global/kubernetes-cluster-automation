@@ -2,8 +2,9 @@
 // cgroup v2 `memory.min` across kubepods.slice vs host MemTotal.
 //
 // Overcommitted memory.min (>80% of MemTotal) starves kswapd and freezes
-// system.slice daemons. To avoid double-counting across nested QoS/pod/container
-// cgroups, each cgroup subtree contributes max(own memory.min, sum(children)).
+// system.slice daemons. Matching Linux cgroup v2 clamping semantics, finite
+// own memory.min contributes min(ownMin, parentCap), while "max" delegates
+// to sum(children) clamped to parentCap (0 when empty).
 package hostmetrics
 
 import (

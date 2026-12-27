@@ -179,8 +179,8 @@ func (c *CgroupMemoryMaxLivelockCheck) observeMemoryMinOvercommit(kubepods strin
 	}
 	memTotalBytes := mi.MemTotalKB * 1024
 	budget := memMinMaxWalkDirs
-	totalMemMinBytes, ok := walkKubepodsMemoryMin(kubepods, memTotalBytes, memTotalBytes, &budget)
-	if !ok {
+	totalMemMinBytes, readable, truncated := walkKubepodsMemoryMin(kubepods, memTotalBytes, &budget)
+	if !readable || truncated {
 		return
 	}
 	ratio := float64(totalMemMinBytes) / float64(memTotalBytes)
@@ -263,62 +263,70 @@ func (c *CgroupMemoryMaxLivelockCheck) hasReadySibling(ctx context.Context, vict
 	return false
 }
 
-// readCgroupMemoryMin matches hostmetrics/collect_memory_min.go: treats
-// "max" as memTotalBytes and parses numeric byte values.
-func readCgroupMemoryMin(dir string, memTotalBytes uint64) (uint64, bool) {
+// readCgroupMemoryMin matches hostmetrics/collect_memory_min.go: parses
+// numeric byte values and distinguishes "max" (delegated protection) from
+// finite values.
+func readCgroupMemoryMin(dir string) (val uint64, isMax, ok bool) {
 	b, err := os.ReadFile(filepath.Join(dir, "memory.min")) // #nosec G304 -- cgroup v2 path under CgroupRoot
 	if err != nil {
-		return 0, false
+		return 0, false, false
 	}
 	raw := strings.TrimSpace(string(b))
 	if raw == "" {
-		return 0, false
+		return 0, false, false
 	}
 	if raw == "max" {
-		return memTotalBytes, true
+		return 0, true, true
 	}
 	v, err := strconv.ParseUint(raw, 10, 64)
 	if err != nil {
-		return 0, false
+		return 0, false, false
 	}
-	return v, true
+	return v, false, true
 }
 
-// walkKubepodsMemoryMin mirrors hostmetrics/collect_memory_min.go: walks
-// kubepods.slice including container scopes and computes effective memory.min
-// matching Linux cgroup v2 clamping semantics (effCap = min(ownMin, parentCap);
-// children clamped to min(childSum, effCap)).
-func walkKubepodsMemoryMin(dir string, parentCap, memTotalBytes uint64, budget *int) (uint64, bool) {
+// walkKubepodsMemoryMin mirrors hostmetrics/collect_memory_min.go: recursively
+// computes effective cgroup v2 memory.min under dir matching Linux kernel
+// clamping semantics:
+//   - For finite non-"max" own memory.min: returns min(ownMin, parentCap)
+//     directly (0 if ownMin==0), because Linux protects the subtree up to
+//     min(ownMin, parentCap) regardless of whether children set memory.min.
+//   - For "max" (delegated protection): sums effective child protection clamped
+//     to parentCap, returning 0 when there are no child cgroups (avoiding
+//     false overcommit warnings on empty max-delegated slices).
+//   - Propagates truncated=true if the directory walk budget hits 0.
+func walkKubepodsMemoryMin(dir string, parentCap uint64, budget *int) (bytes uint64, readable, truncated bool) {
 	if *budget <= 0 {
-		return 0, false
+		return 0, false, true
 	}
 	*budget--
 
-	ownMin, ownOK := readCgroupMemoryMin(dir, memTotalBytes)
-	effCap := parentCap
-	if ownOK {
-		effCap = min(ownMin, parentCap)
-		if effCap == 0 {
-			return 0, true
+	ownMin, ownMax, ownOK := readCgroupMemoryMin(dir)
+	if ownOK && !ownMax {
+		if ownMin == 0 {
+			return 0, true, false
 		}
+		return min(ownMin, parentCap), true, false
 	}
+
+	effCap := parentCap
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		if !ownOK {
-			return 0, false
-		}
-		return effCap, true
+		return 0, false, false
 	}
 	var childSum uint64
 	var anyChildOK bool
 	for _, e := range entries {
-		if *budget <= 0 {
-			break
-		}
 		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
 			continue
 		}
-		cMin, cOK := walkKubepodsMemoryMin(filepath.Join(dir, e.Name()), effCap, memTotalBytes, budget)
+		if *budget <= 0 {
+			return 0, false, true
+		}
+		cMin, cOK, cTrunc := walkKubepodsMemoryMin(filepath.Join(dir, e.Name()), effCap, budget)
+		if cTrunc {
+			return 0, false, true
+		}
 		if cOK {
 			anyChildOK = true
 			if ^uint64(0)-childSum < cMin {
@@ -329,10 +337,10 @@ func walkKubepodsMemoryMin(dir string, parentCap, memTotalBytes uint64, budget *
 		}
 	}
 	if !ownOK && !anyChildOK {
-		return 0, false
+		return 0, false, false
 	}
 	if !anyChildOK {
-		return effCap, true
+		return 0, true, false
 	}
-	return min(childSum, effCap), true
+	return min(childSum, effCap), true, false
 }

@@ -20,17 +20,16 @@ const (
 )
 
 var (
-	reKubeletShutdownGrace = regexp.MustCompile(`(?m)^\s*shutdownGracePeriod\s*:\s*["']?([0-9]+[smhSMH0-9]*)["']?\s*(?:#.*)?$`)
+	reKubeletShutdownGrace = regexp.MustCompile(`(?m)^\s*shutdownGracePeriod\s*:\s*["']?([^"'\s#]+)["']?\s*(?:#.*)?$`)
 )
 
 // kubeletShutdownGraceSec reads kubelet's configured shutdownGracePeriod
 // from common k0s/kubelet config paths under HostRoot. Returns 0 when absent.
 func (c *cyc) kubeletShutdownGraceSec() int {
-	candidates := []string{
-		"/var/lib/k0s/kubelet-config.yaml",
+	candidates := append(append([]string(nil), t7KubeletCfgCandidates...),
 		"/var/lib/kubelet/config.yaml",
 		"/etc/kubernetes/kubelet-config.yaml",
-	}
+	)
 	for _, rel := range candidates {
 		raw, err := os.ReadFile(c.r.hp(rel))
 		if err != nil {

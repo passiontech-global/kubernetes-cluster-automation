@@ -27,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb/kdeps"
 )
@@ -201,9 +202,7 @@ func (p *Probe) evalSeqHoleBurn(ctx context.Context, seqcliffLine, tupinsLine st
 					"delta_n_tup_ins", dIns,
 					"streak", streak,
 					"xact_rollback_rate", h.xactRollbackRate)
-				if p.d.Cfg.Client != nil {
-					p.emitSeqHoleStormEvent(ctx, summary)
-				}
+				p.emitSeqHoleStormEvent(ctx, summary)
 				if p.d.Cfg.Escalate != nil {
 					p.d.Cfg.Escalate.ReportLatch(
 						"kinedb",
@@ -222,7 +221,26 @@ func (p *Probe) evalSeqHoleBurn(ctx context.Context, seqcliffLine, tupinsLine st
 	p.d.M.SeqHoleBurnRatio.Set(ratio)
 }
 
+func (p *Probe) kubeClient() kubernetes.Interface {
+	if p.d.Cfg.Client != nil {
+		return p.d.Cfg.Client
+	}
+	if p.d.Cfg.KubeClientFn == nil {
+		return nil
+	}
+	cs, err := p.d.Cfg.KubeClientFn()
+	if err != nil || cs == nil {
+		return nil
+	}
+	p.d.Cfg.Client = cs
+	return cs
+}
+
 func (p *Probe) emitSeqHoleStormEvent(ctx context.Context, summary string) {
+	cs := p.kubeClient()
+	if cs == nil {
+		return
+	}
 	if !p.d.State.RateTrySpend(seqHoleEventBudgetFile, seqHoleEventCooldown) {
 		return
 	}
@@ -255,7 +273,7 @@ func (p *Probe) emitSeqHoleStormEvent(ctx context.Context, summary string) {
 			Name:       nodeName,
 		},
 	}
-	if _, err := p.d.Cfg.Client.EventsV1().Events(ns).Create(ectx, ev, metav1.CreateOptions{}); err != nil {
+	if _, err := cs.EventsV1().Events(ns).Create(ectx, ev, metav1.CreateOptions{}); err != nil {
 		logger().Warn("kinedb: failed to emit KineSequenceHoleBurnStorm k8s event",
 			"namespace", ns, "error", err)
 	}

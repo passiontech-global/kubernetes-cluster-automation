@@ -185,7 +185,11 @@ type Config struct {
 	// Client is an optional Kubernetes clientset used to emit cross-host
 	// events.k8s.io/v1 Warning Events (e.g. KineSequenceHoleBurnStorm) so
 	// controllers on separate hosts observe DB-side sequence-hole burn storms.
+	// On standalone DB VMs, provision optional KUBECONFIG (with RBAC to create
+	// events.k8s.io/v1 Events in EventNamespace) so KubeClientFn can lazily
+	// build Client after boot.
 	Client         kubernetes.Interface
+	KubeClientFn   func() (kubernetes.Interface, error)
 	EventNamespace string
 
 	// ReadOnly suppresses every mutating path in the probe checks

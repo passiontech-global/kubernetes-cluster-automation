@@ -757,9 +757,16 @@ func (r *Runner) updateNICSkewCtx(
 	}
 
 	// 6. Persistence streaks & observe-only warning logs.
+	// Keep IRQSkewRatio gauge unconditional, but require corroborated network
+	// pressure (softnet drops/squeezes, softirq > 50%, or ksoftirqd > 80%)
+	// before accumulating IRQ-skew warning streaks so quiet multi-core nodes
+	// with >100 IRQs/30s on one core do not spam WARN logs every 10m.
 	irqSkewed := snap.IRQSkewReadable && snap.IRQSkewRatio > nicIRQSkewWarnRatio
 	softnetSkewed := snap.SoftnetSkewReady && snap.SoftnetSkewRatio > nicIRQSkewWarnRatio
-	if numCPUs >= nicSkewMinCPUs && (irqSkewed || softnetSkewed) {
+	irqSkewPressure := softnetSkewed ||
+		(snap.SoftirqReadable && snap.MaxSoftirqRatio > 0.50) ||
+		(snap.KsoftirqdReadable && snap.KsoftirqdMaxRatio > 0.80)
+	if numCPUs >= nicSkewMinCPUs && (softnetSkewed || (irqSkewed && irqSkewPressure)) {
 		curHotCPU := snap.SoftnetHotCPU
 		if irqSkewed {
 			curHotCPU = snap.IRQHotCPU

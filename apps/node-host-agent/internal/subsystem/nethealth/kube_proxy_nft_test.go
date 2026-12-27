@@ -169,7 +169,11 @@ func TestCheckKubeProxyNFTObserveAndOptInBounce(t *testing.T) {
 			Client:               cs,
 			NodeName:             "worker-1",
 			kubeProxyNFTActiveFn: func() bool { return true },
-			runHostCmd: func(_ context.Context, _ []string) (string, error) {
+			runHostCmd: func(_ context.Context, argv []string) (string, error) {
+				t.Fatalf("unexpected runHostCmd (NSNet) call %v; nft must use runMountCmd (NSMountNet)", argv)
+				return "", nil
+			},
+			runMountCmd: func(_ context.Context, _ []string) (string, error) {
 				return "table inet firewalld\n", nil
 			},
 		}, prometheus.NewRegistry())
@@ -207,7 +211,11 @@ func TestCheckKubeProxyNFTObserveAndOptInBounce(t *testing.T) {
 			NodeName:                  "worker-1",
 			kubeProxyNFTBounceEnabled: true,
 			kubeProxyNFTActiveFn:      func() bool { return true },
-			runHostCmd: func(_ context.Context, _ []string) (string, error) {
+			runHostCmd: func(_ context.Context, argv []string) (string, error) {
+				t.Fatalf("unexpected runHostCmd (NSNet) call %v; nft must use runMountCmd (NSMountNet)", argv)
+				return "", nil
+			},
+			runMountCmd: func(_ context.Context, _ []string) (string, error) {
 				return "table inet filter\n", nil
 			},
 		}, prometheus.NewRegistry())
@@ -239,7 +247,11 @@ func TestCheckKubeProxyNFTObserveAndOptInBounce(t *testing.T) {
 			NodeName:                  "worker-1",
 			kubeProxyNFTBounceEnabled: true,
 			kubeProxyNFTActiveFn:      func() bool { return true },
-			runHostCmd: func(_ context.Context, _ []string) (string, error) {
+			runHostCmd: func(_ context.Context, argv []string) (string, error) {
+				t.Fatalf("unexpected runHostCmd (NSNet) call %v; nft must use runMountCmd (NSMountNet)", argv)
+				return "", nil
+			},
+			runMountCmd: func(_ context.Context, _ []string) (string, error) {
 				return "table inet firewalld\n", nil
 			},
 		}, prometheus.NewRegistry())

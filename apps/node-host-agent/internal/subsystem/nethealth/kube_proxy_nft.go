@@ -110,7 +110,7 @@ func readKubeProxyConfigFile(procRoot, hostRoot, pid, cfgPath string) ([]byte, e
 		roots = append(roots, "/")
 		lastErr := err
 		for _, root := range roots {
-			resolved, jerr := procfs.JoinConfinedHostPath(root, cfgPath)
+			resolved, jerr := procfs.JoinResolveConfinedHostPath(root, cfgPath)
 			if jerr != nil {
 				lastErr = jerr
 				continue
@@ -253,7 +253,7 @@ func (n *NetHealth) checkKubeProxyNFT(ctx context.Context) {
 		n.cycles.WithLabelValues(checkKubeProxyNFT, "ok").Inc()
 		return
 	}
-	out, err := n.cfg.runHostCmd(ctx, []string{"nft", "list", "tables"})
+	out, err := n.cfg.runMountCmd(ctx, []string{"nft", "list", "tables"})
 	if err != nil {
 		n.cycles.WithLabelValues(checkKubeProxyNFT, "abort").Inc()
 		return

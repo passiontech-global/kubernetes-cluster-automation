@@ -70,6 +70,19 @@ func TestCtrUpgradeReadinessConfigCLIAndMirrorFallback(t *testing.T) {
 	if got := promtest.ToFloat64(e.H.Deps.RegistryMirrorFallbackTotal.WithLabelValues("mirror.internal:5000")); got != 1 {
 		t.Fatalf("duplicate journal line incremented mirror fallback counter to %v", got)
 	}
+
+	// Cycle 3: bare host=mirror:5000 (without http/https scheme) extracts "mirror:5000" instead of "unknown".
+	e.Now = e.Now.Add(5 * time.Minute)
+	ceBare := &wdeps.CycleEnv{
+		WorkerActive: true,
+		APIOK:        true,
+		JournalOnce:  func() string { return `level=warning msg="trying next host" host=mirror:5000 error="dial tcp timeout"` },
+		JournalOK:    func() bool { return true },
+	}
+	chk.Run(context.Background(), ceBare)
+	if got := promtest.ToFloat64(e.H.Deps.RegistryMirrorFallbackTotal.WithLabelValues("mirror:5000")); got != 1 {
+		t.Fatalf("bare host=mirror:5000 RegistryMirrorFallbackTotal=%v want 1", got)
+	}
 }
 
 func TestCtrUpgradeReadinessCommentsImportsExplicitPathAndRegexPrecision(t *testing.T) {

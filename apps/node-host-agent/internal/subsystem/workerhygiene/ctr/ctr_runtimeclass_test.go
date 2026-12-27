@@ -131,3 +131,34 @@ version = 3
 		}
 	}
 }
+
+func TestCtrRuntimeClassEmptyValueMarkerLabelDoesNotMatchUnlabeledNode(t *testing.T) {
+	rcMarker := &nodev1.RuntimeClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "kata-marker"},
+		Handler:    "kata",
+		Scheduling: &nodev1.Scheduling{NodeSelector: map[string]string{"node-role.kubernetes.io/kata": ""}},
+	}
+	cfgPath := filepath.Join(t.TempDir(), "containerd.toml")
+	testutil.WriteFile(t, cfgPath, "version = 3\n[plugins.\"io.containerd.cri.v1.runtime\".containerd.runtimes.runc]\n")
+
+	// Unlabeled node MUST NOT match empty-value marker selector.
+	unlabeled := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{"os": "linux"}}}
+	e := fixture(t, unlabeled, rcMarker)
+	e.H.Cfg.Ctr.ConfigPath = cfgPath
+	e.H.Check(wdeps.CheckCtrRuntimeClass).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+	if got := promtest.ToFloat64(e.H.Deps.RuntimeClassMissingHandlers); got != 0 {
+		t.Fatalf("unlabeled node falsely matched empty-value marker selector: missing=%v want 0", got)
+	}
+	if evs, _ := e.CS.EventsV1().Events(e.H.Cfg.Host.EventNamespace).List(context.Background(), metav1.ListOptions{}); len(evs.Items) != 0 {
+		t.Fatalf("unlabeled node emitted false RuntimeClassHandlerMissing event: %+v", evs.Items)
+	}
+
+	// Node carrying the marker label with empty string value MUST match.
+	labeled := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{"node-role.kubernetes.io/kata": ""}}}
+	e2 := fixture(t, labeled, rcMarker)
+	e2.H.Cfg.Ctr.ConfigPath = cfgPath
+	e2.H.Check(wdeps.CheckCtrRuntimeClass).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+	if got := promtest.ToFloat64(e2.H.Deps.RuntimeClassMissingHandlers); got != 1 {
+		t.Fatalf("labeled marker node missing=%v want 1", got)
+	}
+}

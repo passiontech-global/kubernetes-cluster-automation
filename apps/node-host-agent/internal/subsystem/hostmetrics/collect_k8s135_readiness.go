@@ -193,7 +193,7 @@ func parseMountinfoHasCgroupV1(data []byte, cgroupRoot string) bool {
 
 func (c *Collector) auditKubeletConfig(add func(reason, key string)) {
 	for _, p := range c.cfg.KubeletConfigPaths {
-		resolved, err := k0sconfig.ConfinedHostPath(c.cfg.HostRoot, p)
+		resolved, err := procfs.ResolveConfinedHostPath(c.cfg.HostRoot, p)
 		if err != nil {
 			add("unreadable", "kubelet-config")
 			return
@@ -252,7 +252,7 @@ func (c *Collector) auditK0sWorkerProfiles(add func(reason, key string)) {
 func (c *Collector) auditKubeProxyIPVS(add func(reason, key string)) {
 	explicitMode := ""
 	for _, p := range c.cfg.KubeProxyConfigPaths {
-		resolved, err := k0sconfig.ConfinedHostPath(c.cfg.HostRoot, p)
+		resolved, err := procfs.ResolveConfinedHostPath(c.cfg.HostRoot, p)
 		if err != nil {
 			continue
 		}
@@ -319,7 +319,7 @@ func (c *Collector) auditContainerdConfigSchema(add func(reason, key string)) {
 		}
 	}
 	for _, p := range paths {
-		resolved, err := k0sconfig.ConfinedHostPath(c.cfg.HostRoot, p)
+		resolved, err := procfs.ResolveConfinedHostPath(c.cfg.HostRoot, p)
 		if err != nil {
 			continue
 		}

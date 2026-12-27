@@ -159,6 +159,80 @@ func TestRemoveSubtreeOneFSRejectsSameDeviceBindMountAndHonorsCtx(t *testing.T) 
 	ccPresent(t, keepFile)
 }
 
+func TestRemoveTrashTreeGentleRejectsSameDeviceBindMountsAtTrashAncestors(t *testing.T) {
+	cases := []struct {
+		name     string
+		mountRel string // relative to pvc dir
+	}{
+		{name: "bind_at_trash_root", mountRel: ".trash-1"},
+		{name: "bind_at_top_dir", mountRel: ".trash-1/overlays"},
+		{name: "bind_at_live_dir", mountRel: ".trash-1/overlays/live"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pvcDir := t.TempDir()
+			trashDir := filepath.Join(pvcDir, ".trash-1")
+			liveDir := filepath.Join(trashDir, "overlays", "live")
+			liveFile := filepath.Join(liveDir, "precious.txt")
+			liveChildDir := filepath.Join(liveDir, "sub", "nested.txt")
+			if err := os.MkdirAll(filepath.Dir(liveChildDir), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(liveFile, []byte("keep-file"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(liveChildDir, []byte("keep-dir"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			mountPath := filepath.Join(pvcDir, filepath.FromSlash(tc.mountRel))
+			resolvedMount, err := filepath.EvalSymlinks(mountPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resolvedPVC, err := filepath.EvalSymlinks(pvcDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mountsFile := filepath.Join(t.TempDir(), "mounts")
+			// Include parent PVC mount (must NOT trigger) + same-device bind mount inside trash.
+			mountsContent := "/dev/sda1 " + resolvedPVC + " ext4 rw 0 0\n" +
+				"/dev/sda1 " + resolvedMount + " ext4 rw 0 0\n"
+			if err := os.WriteFile(mountsFile, []byte(mountsContent), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			pvcRoot, err := openDirRootNoSymlink(pvcDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = pvcRoot.Close() }()
+			trashRoot, err := openSubRootNoSymlink(pvcRoot, ".trash-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = trashRoot.Close() }()
+			pvcDev, ok := rootDevID(pvcRoot)
+			if !ok {
+				t.Fatal("rootDevID failed")
+			}
+
+			err = removeTrashTreeGentleWithMounts(context.Background(), pvcRoot, trashRoot, ".trash-1", pvcDev, nil, mountsFile)
+			if !errors.Is(err, errCrossDeviceMount) {
+				t.Fatalf("removeTrashTreeGentleWithMounts(%s) err=%v, want errCrossDeviceMount", tc.mountRel, err)
+			}
+			ccPresent(t, liveFile)
+			ccPresent(t, liveChildDir)
+
+			// Also verify checkSubtreeBindMounts rejects ancestor mountpoints
+			// strictly between rootName and a deeper child rel (both file and dir).
+			if cerr := checkSubtreeBindMounts(pvcRoot, ".trash-1/overlays/live/precious.txt", mountsFile); !errors.Is(cerr, errCrossDeviceMount) {
+				t.Fatalf("checkSubtreeBindMounts ancestor (%s) err=%v, want errCrossDeviceMount", tc.mountRel, cerr)
+			}
+		})
+	}
+}
+
 func TestStuckTrashDoesNotZeroBaggageclaimOrForceSlowScanEverySweep(t *testing.T) {
 	ccNoPerms(t)
 	root := t.TempDir()

@@ -169,7 +169,7 @@ func icmpv6TokenMask(tok string) uint8 {
 func isScopedNFTRule(words []string) bool {
 	for _, w := range words {
 		switch w {
-		case "iif", "iifname", "iiftype", "oif", "oifname", "oiftype", "saddr":
+		case "iif", "iifname", "iiftype", "oif", "oifname", "oiftype", "saddr", "daddr":
 			return true
 		}
 	}
@@ -332,7 +332,7 @@ func analyzeIP6TablesRules(saveOut string) (ptbDropped, ndpDropped bool) {
 					}
 					i = valIdx
 				}
-			case "-i", "--in-interface", "-o", "--out-interface", "-s", "--source", "--src":
+			case "-i", "--in-interface", "-o", "--out-interface", "-s", "--source", "--src", "-d", "--destination", "--dst":
 				scoped = true
 			case "-j", "--jump":
 				if i+1 < len(fields) {
@@ -413,9 +413,23 @@ func (n *NetHealth) checkIPv6Blackhole(ctx context.Context) {
 	}
 	n.ipv6LastAudit = now
 
-	nftOut, _ := n.cfg.runHostCmd(ctx, []string{"nft", "list", "ruleset"})
-	ip6Out, _ := n.cfg.runHostCmd(ctx, []string{"ip6tables-save"})
-	ptbDropped, ndpDropped := analyzeIPv6FirewallRules(nftOut, ip6Out)
+	nftOut, nftErr := n.cfg.runMountCmd(ctx, []string{"nft", "list", "ruleset"})
+	ip6Out, ip6Err := n.cfg.runMountCmd(ctx, []string{"ip6tables-save"})
+	if nftErr != nil {
+		nftOut = ""
+	}
+	if ip6Err != nil {
+		ip6Out = ""
+	}
+	firewallOK := nftErr == nil || ip6Err == nil
+	var ptbDropped, ndpDropped bool
+	if firewallOK {
+		ptbDropped, ndpDropped = analyzeIPv6FirewallRules(nftOut, ip6Out)
+	} else {
+		logger().Warn("ipv6-blackhole: both nft and ip6tables-save failed — preserving previous firewall gauges",
+			"nft_err", nftErr,
+			"ip6tables_err", ip6Err)
+	}
 
 	egressFail := false
 	if spec := strings.TrimSpace(n.cfg.ipv6ProbeTarget); spec != "" {
@@ -440,8 +454,10 @@ func (n *NetHealth) checkIPv6Blackhole(ctx context.Context) {
 			n.ipv6Blackhole.WithLabelValues(reason).Set(0)
 		}
 	}
-	setBoolGauge(ipv6ReasonPTBDrop, ptbDropped)
-	setBoolGauge(ipv6ReasonNDPDrop, ndpDropped)
+	if firewallOK {
+		setBoolGauge(ipv6ReasonPTBDrop, ptbDropped)
+		setBoolGauge(ipv6ReasonNDPDrop, ndpDropped)
+	}
 	setBoolGauge(ipv6ReasonEgressProbe, egressFail)
 
 	if ptbDropped || ndpDropped || egressFail {
@@ -453,6 +469,10 @@ func (n *NetHealth) checkIPv6Blackhole(ctx context.Context) {
 		n.state.AppendLogWarn(fmt.Sprintf(
 			"ipv6-blackhole: IPv6PathBlackholeDetected ptb_dropped=%t ndp_dropped=%t egress_fail=%t",
 			ptbDropped, ndpDropped, egressFail))
+	}
+	if !firewallOK {
+		n.cycles.WithLabelValues(checkIPv6Blackhole, "abort").Inc()
+		return
 	}
 	n.cycles.WithLabelValues(checkIPv6Blackhole, "ok").Inc()
 }

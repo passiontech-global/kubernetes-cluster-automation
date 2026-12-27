@@ -262,7 +262,7 @@ func ExtractExternalAddress(parsed map[string]any) string {
 // ReadExternalAddress reads and parses a k0s.yaml file (confined to hostRoot
 // and bounded by MaxConfigBytes) and returns spec.api.externalAddress.
 func ReadExternalAddress(hostRoot, path string) (string, error) {
-	resolved, err := ConfinedHostPath(hostRoot, path)
+	resolved, err := procfs.ResolveConfinedHostPath(hostRoot, path)
 	if err != nil {
 		return "", err
 	}

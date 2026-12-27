@@ -169,6 +169,30 @@ COMMIT`
 			t.Fatalf("nested nft block exited chain early: got (ptb=%t, ndp=%t), want (true, false)", ptb, ndp)
 		}
 	})
+
+	t.Run("scoped destination accept (nft daddr and ip6tables -d/--destination/--dst) does not mask blanket drop", func(t *testing.T) {
+		nft := `table inet filter {
+	chain input {
+		type filter hook input priority 0; policy accept;
+		ip6 daddr 2001:db8::1 icmpv6 type packet-too-big accept
+		icmpv6 type packet-too-big drop
+	}
+}`
+		ptb, ndp := analyzeIPv6FirewallRules(nft, "")
+		if !ptb || ndp {
+			t.Fatalf("nft daddr-scoped accept masked blanket PTB drop: got (ptb=%t, ndp=%t), want (true, false)", ptb, ndp)
+		}
+
+		for _, flag := range []string{"-d", "--destination", "--dst"} {
+			ip6 := "*filter\n:INPUT ACCEPT [0:0]\n" +
+				"-A INPUT " + flag + " 2001:db8::1/128 -p ipv6-icmp --icmpv6-type 2 -j ACCEPT\n" +
+				"-A INPUT -p ipv6-icmp --icmpv6-type 2 -j DROP\nCOMMIT\n"
+			ptb, ndp = analyzeIPv6FirewallRules("", ip6)
+			if !ptb || ndp {
+				t.Fatalf("ip6tables %s scoped accept masked blanket PTB drop: got (ptb=%t, ndp=%t), want (true, false)", flag, ptb, ndp)
+			}
+		}
+	})
 }
 
 func TestConfigIfInet6FileUsesProcRoot(t *testing.T) {
@@ -191,11 +215,20 @@ func TestConfigIfInet6FileUsesProcRoot(t *testing.T) {
 }
 
 func TestCheckIPv6BlackholeDifferentialAndFirewall(t *testing.T) {
+	failBoth := false
+	now := time.Unix(1700000000, 0)
 	nh, err := New(Config{
 		Base:            subframe.Base{WatchdogStateDir: t.TempDir()},
 		hasGlobalIPv6Fn: func() bool { return true },
 		ipv6ProbeTarget: "1.1.1.1:443,[2606:4700:4700::1111]:443",
 		runHostCmd: func(_ context.Context, argv []string) (string, error) {
+			t.Fatalf("unexpected runHostCmd (NSNet) call %v; firewall commands must use runMountCmd (NSMountNet)", argv)
+			return "", nil
+		},
+		runMountCmd: func(_ context.Context, argv []string) (string, error) {
+			if failBoth {
+				return "", errors.New("executable file not found in $PATH")
+			}
 			if argv[0] == "nft" {
 				return "table ip6 filter {\n chain input {\n  icmpv6 type packet-too-big drop\n }\n}\n", nil
 			}
@@ -211,6 +244,7 @@ func TestCheckIPv6BlackholeDifferentialAndFirewall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	nh.cfg.Clock.Set(func() time.Time { return now })
 
 	nh.checkIPv6Blackhole(context.Background())
 	if v := testutil.ToFloat64(nh.ipv6Blackhole.WithLabelValues(ipv6ReasonPTBDrop)); v != 1 {
@@ -221,5 +255,17 @@ func TestCheckIPv6BlackholeDifferentialAndFirewall(t *testing.T) {
 	}
 	if v := testutil.ToFloat64(nh.ipv6Blackhole.WithLabelValues(ipv6ReasonEgressProbe)); v != 1 {
 		t.Fatalf("egress gauge = %v, want 1", v)
+	}
+
+	// When both nft and ip6tables-save fail on a subsequent audit, preserve
+	// previous firewall gauges instead of resetting them to 0.
+	failBoth = true
+	now = now.Add(10 * time.Minute)
+	nh.checkIPv6Blackhole(context.Background())
+	if v := testutil.ToFloat64(nh.ipv6Blackhole.WithLabelValues(ipv6ReasonPTBDrop)); v != 1 {
+		t.Fatalf("ptb gauge reset on dual firewall command failure: got %v, want preserved 1", v)
+	}
+	if v := testutil.ToFloat64(nh.cycles.WithLabelValues(checkIPv6Blackhole, "abort")); v != 1 {
+		t.Fatalf("dual firewall failure abort counter = %v, want 1", v)
 	}
 }

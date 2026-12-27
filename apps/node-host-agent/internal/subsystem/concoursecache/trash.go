@@ -276,10 +276,19 @@ func rootDevID(root *os.Root) (uint64, bool) {
 // using a bounded worker pool over first/second-level subtrees with
 // periodic yields so active builds sharing the disk are not starved.
 func removeTrashTreeGentle(ctx context.Context, pvcRoot, trashRoot *os.Root, trashName string, pvcDev uint64, freed *atomic.Int64) error {
+	return removeTrashTreeGentleWithMounts(ctx, pvcRoot, trashRoot, trashName, pvcDev, freed, "")
+}
+
+func removeTrashTreeGentleWithMounts(ctx context.Context, pvcRoot, trashRoot *os.Root, trashName string, pvcDev uint64, freed *atomic.Int64, mountsFile string) error {
 	if pvcDev != 0 {
 		if tDev, ok := rootDevID(trashRoot); !ok || tDev != pvcDev {
 			return fmt.Errorf("%w: %s (dev=%d want=%d)", errCrossDeviceMount, trashName, tDev, pvcDev)
 		}
+	}
+	// Guard against same-device bind mounts at .trash-*, .trash-*/<top>, or
+	// .trash-*/<top>/live BEFORE collectTrashWorkUnits emits child work units.
+	if err := checkSubtreeBindMounts(pvcRoot, trashName, mountsFile); err != nil {
+		return err
 	}
 	work, containerDirs, err := collectTrashWorkUnits(trashRoot, pvcDev)
 	if err != nil {
@@ -304,7 +313,7 @@ func removeTrashTreeGentle(ctx context.Context, pvcRoot, trashRoot *os.Root, tra
 					if ctx.Err() != nil {
 						return
 					}
-					if err := removeSubtreeGentleRoot(ctx, trashRoot, rel, pvcDev, freed, &removedCount); err != nil {
+					if err := removeSubtreeGentleRootWithMounts(ctx, trashRoot, rel, pvcDev, freed, &removedCount, mountsFile); err != nil {
 						errCopy := err
 						firstErr.CompareAndSwap(nil, &errCopy)
 					}
@@ -437,7 +446,18 @@ func collectTrashWorkUnits(trashRoot *os.Root, pvcDev uint64) (units, containerD
 }
 
 func removeSubtreeGentleRoot(ctx context.Context, root *os.Root, rel string, pvcDev uint64, freed *atomic.Int64, count *int) error {
-	return removeSubtreeGentleRootWithStat(ctx, root, rel, pvcDev, freed, count, nil)
+	return removeSubtreeGentleRootWithMounts(ctx, root, rel, pvcDev, freed, count, "")
+}
+
+func removeSubtreeGentleRootWithMounts(ctx context.Context, root *os.Root, rel string, pvcDev uint64, freed *atomic.Int64, count *int, mountsFile string) error {
+	return removeSubtreeOneFS(ctx, root, rel, subtreeRemoveOpts{
+		parentDev:        pvcDev,
+		allowChmod:       true,
+		chmodOuterParent: true,
+		freed:            freed,
+		yieldCount:       count,
+		mountsFile:       mountsFile,
+	})
 }
 
 func removeSubtreeGentleRootWithStat(ctx context.Context, root *os.Root, rel string, pvcDev uint64, freed *atomic.Int64, count *int, fstatatFn func(*dirFDBatch, string) (unix.Stat_t, error)) error {

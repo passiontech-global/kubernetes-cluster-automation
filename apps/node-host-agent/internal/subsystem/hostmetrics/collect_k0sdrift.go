@@ -14,6 +14,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/k0sconfig"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 )
 
 // k0sDriftCache is the k0s.yaml read/parse cache — one slice of
@@ -42,7 +43,7 @@ type k0sDriftCache struct {
 // parse happens outside s.mu so slow/failing I/O never stalls readers.
 func (s *k0sDriftCache) get(hostRoot, path string) (data []byte,
 	parsed map[string]any, ok bool) {
-	resolved, err := k0sconfig.ConfinedHostPath(hostRoot, path)
+	resolved, err := procfs.ResolveConfinedHostPath(hostRoot, path)
 	if err != nil {
 		logger().Debug("hostmetrics: k0s config path rejected — "+
 			"drift reports {unreadable,k0s.yaml}",

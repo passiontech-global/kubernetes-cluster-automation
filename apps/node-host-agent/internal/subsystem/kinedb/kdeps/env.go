@@ -19,7 +19,8 @@ import (
 // node-exporter textfile dir via field promotion.
 type EnvDeps struct {
 	hostctx.Deps
-	Client kubernetes.Interface
+	Client       kubernetes.Interface
+	KubeClientFn func() (kubernetes.Interface, error)
 }
 
 // ConfigFromEnv resolves every NODE_HOST_AGENT_* knob kinedb reads
@@ -29,11 +30,12 @@ type EnvDeps struct {
 // passed.
 func ConfigFromEnv(d EnvDeps) Config {
 	cfg := Config{
-		TextfileDir: d.TextfileDir,
-		Clock:       d.Clock,
-		Escalate:    d.Escalate,
-		NodeName:    d.NodeName,
-		Client:      d.Client,
+		TextfileDir:  d.TextfileDir,
+		Clock:        d.Clock,
+		Escalate:     d.Escalate,
+		NodeName:     d.NodeName,
+		Client:       d.Client,
+		KubeClientFn: d.KubeClientFn,
 	}
 	// The env surface, one row per knob in declaration order.
 	envx.Apply([]envx.Knob{
@@ -61,6 +63,10 @@ func ConfigFromEnv(d EnvDeps) Config {
 		// Wave-3 #1: auto-widen narrow sequence when kine.id is already bigint.
 		envx.BoolKnob(envnames.EnvKineSeqWidenEnabled,
 			&cfg.SeqWidenEnabled, true),
+		// Cross-host KineSequenceHoleBurnStorm Event namespace when standalone
+		// DB VMs provision an optional KUBECONFIG for event emission.
+		envx.StringKnob(envnames.EnvEventNamespace,
+			&cfg.EventNamespace, "default"),
 	})
 	return cfg
 }

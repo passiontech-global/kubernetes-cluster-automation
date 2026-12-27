@@ -19,8 +19,10 @@ import (
 	promtest "github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/escalate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb/kdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb/kdepstest"
@@ -369,5 +371,64 @@ func TestSeqHoleEmitsK8sWarningEventForCrossHostControllers(t *testing.T) {
 	}
 	if len(evs2.Items) != 1 {
 		t.Fatalf("expected rate-limited single event, got %d", len(evs2.Items))
+	}
+}
+
+func TestSeqHoleLazyKubeClientRetryAndEventNamespaceEnv(t *testing.T) {
+	t.Setenv(envnames.EnvEventNamespace, "node-ops")
+	envCfg := kdeps.ConfigFromEnv(kdeps.EnvDeps{})
+	if envCfg.EventNamespace != "node-ops" {
+		t.Fatalf("ConfigFromEnv EventNamespace = %q, want node-ops", envCfg.EventNamespace)
+	}
+
+	now := time.Unix(kdepstest.TestNow, 0)
+	cs := fake.NewClientset()
+	attempts := 0
+	p, fr, _ := fixture(t, hygieneRules)
+	p.d.Cfg.Client = nil
+	p.d.Cfg.EventNamespace = envCfg.EventNamespace
+	p.d.Cfg.NodeName = "kine-db-vm1"
+	p.d.Cfg.Clock.Set(func() time.Time { return now })
+	p.d.Cfg.KubeClientFn = func() (kubernetes.Interface, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, io.EOF // transient boot/kubeconfig unavailability
+		}
+		return cs, nil
+	}
+
+	// Cycle 0: baseline.
+	fr.On(kdepstest.ProbeBatchSubstr, seqHoleBatchOut(10000, 100, 100000, 9223372036854775807, 50000))
+	p.Cycle(context.Background())
+
+	// Cycles 1-3: storm fires on cycle 3, KubeClientFn fails transiently (attempt 1) without spending budget.
+	for cycle := 1; cycle <= 3; cycle++ {
+		now = now.Add(2 * time.Minute)
+		fr.On(kdepstest.ProbeBatchSubstr, seqHoleBatchOut(
+			int64(10000+cycle*1000), int64(100+cycle*4000),
+			int64(100000+cycle*5000), 9223372036854775807, int64(50000+cycle*500),
+		))
+		p.Cycle(context.Background())
+	}
+	if attempts != 1 {
+		t.Fatalf("KubeClientFn attempts after cycle 3 = %d, want 1", attempts)
+	}
+	if evs, _ := cs.EventsV1().Events("node-ops").List(context.Background(), metav1.ListOptions{}); len(evs.Items) != 0 {
+		t.Fatalf("expected 0 events before KubeClientFn recovered, got %d", len(evs.Items))
+	}
+
+	// Cycle 4: KubeClientFn recovers (attempt 2) and immediately emits into configured EventNamespace ("node-ops").
+	now = now.Add(2 * time.Minute)
+	fr.On(kdepstest.ProbeBatchSubstr, seqHoleBatchOut(14000, 16100, 120000, 9223372036854775807, 52000))
+	p.Cycle(context.Background())
+	if attempts != 2 {
+		t.Fatalf("KubeClientFn attempts after recovery = %d, want 2", attempts)
+	}
+	evs, err := cs.EventsV1().Events("node-ops").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs.Items) != 1 || evs.Items[0].Reason != seqHoleEventReason {
+		t.Fatalf("expected 1 KineSequenceHoleBurnStorm event in node-ops after lazy retry, got %+v", evs.Items)
 	}
 }

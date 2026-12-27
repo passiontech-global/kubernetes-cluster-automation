@@ -519,25 +519,41 @@ func TestNICSkewMinDeltaFloorsHotCPUResetIndependentWrapAndProcStatGuest(t *test
 			t.Fatalf("below-floor SkewStreak = %d, want 0", snap.SkewStreak)
 		}
 
-		// Tick 2: skewed on CPU 0 (>=100 IRQs) -> streak=1.
+		// Tick 2: IRQ skew ALONE without softnet/softirq/ksoftirqd pressure keeps
+		// the gauge unconditional (IRQSkewRatio > 0.70) while SkewStreak stays 0.
 		nf.now = nf.now.Add(30 * time.Second)
 		writeInts(1510, 1000, 1000, 1000)
+		f.r.updateNICHealthCtx(context.Background())
+		snap = f.r.LatestNICSkew()
+		if !snap.IRQSkewReadable || snap.IRQSkewRatio <= 0.70 {
+			t.Fatalf("IRQ skew alone must still populate gauge: readable=%v ratio=%v", snap.IRQSkewReadable, snap.IRQSkewRatio)
+		}
+		if snap.SkewStreak != 0 {
+			t.Fatalf("IRQ skew without softnet/softirq/ksoftirqd pressure must not bump SkewStreak: got %d, want 0", snap.SkewStreak)
+		}
+
+		// Tick 3: skewed on CPU 0 (>=100 IRQs) WITH softnet pressure -> streak=1.
+		nf.now = nf.now.Add(30 * time.Second)
+		writeInts(2010, 1000, 1000, 1000)
+		writeSoftnet([4]uint64{10, 10, 10, 10}, [4]uint64{31, 10, 10, 10})
 		f.r.updateNICHealthCtx(context.Background())
 		if got := f.r.LatestNICSkew().SkewStreak; got != 1 {
 			t.Fatalf("CPU0 tick 1 SkewStreak = %d, want 1", got)
 		}
 
-		// Tick 3: skewed on CPU 0 again -> streak=2.
+		// Tick 4: skewed on CPU 0 again with softnet pressure -> streak=2.
 		nf.now = nf.now.Add(30 * time.Second)
-		writeInts(2010, 1000, 1000, 1000)
+		writeInts(2510, 1000, 1000, 1000)
+		writeSoftnet([4]uint64{10, 10, 10, 10}, [4]uint64{51, 10, 10, 10})
 		f.r.updateNICHealthCtx(context.Background())
 		if got := f.r.LatestNICSkew().SkewStreak; got != 2 {
 			t.Fatalf("CPU0 tick 2 SkewStreak = %d, want 2", got)
 		}
 
-		// Tick 4: hot CPU switches to CPU 1 -> streak MUST reset to 1 (not increment to 3)!
+		// Tick 5: hot CPU switches to CPU 1 with softnet pressure -> streak MUST reset to 1 (not increment to 3)!
 		nf.now = nf.now.Add(30 * time.Second)
-		writeInts(2010, 1500, 1000, 1000)
+		writeInts(2510, 1500, 1000, 1000)
+		writeSoftnet([4]uint64{10, 10, 10, 10}, [4]uint64{51, 30, 10, 10})
 		f.r.updateNICHealthCtx(context.Background())
 		if got := f.r.LatestNICSkew().SkewStreak; got != 1 {
 			t.Fatalf("hotCPU change did not reset SkewStreak: got %d, want 1", got)

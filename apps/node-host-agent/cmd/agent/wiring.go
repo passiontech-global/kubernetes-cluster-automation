@@ -617,12 +617,19 @@ func (w *wiring) descriptors() []Descriptor {
 			},
 			Build: func(w *wiring, _ kubernetes.Interface) ([]agent.Subsystem, error) {
 				var kcs kubernetes.Interface
+				var clientFn func() (kubernetes.Interface, error)
 				if w.csOnce != nil {
-					if cs, err := w.csOnce(); err == nil {
+					if cs, err := w.csOnce(); err == nil && cs != nil {
 						kcs = cs
+					} else {
+						clientFn = w.csOnce
 					}
 				}
-				cfg := kinedb.ConfigFromEnv(kinedb.EnvDeps{Deps: w.Deps, Client: kcs})
+				cfg := kinedb.ConfigFromEnv(kinedb.EnvDeps{
+					Deps:         w.Deps,
+					Client:       kcs,
+					KubeClientFn: clientFn,
+				})
 				if ratio, ok := testStatFSFreeRatio(); ok {
 					cfg.StatFSFn = func(string) (float64, error) { return ratio, nil }
 				}

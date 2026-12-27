@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/k0sconfig"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
@@ -103,7 +104,7 @@ func (c *Collector) readFirstKubeletConfig() (map[string]any, bool) {
 		paths = append(paths, filepath.Join(c.cfg.HostRoot, p))
 	}
 	for _, p := range paths {
-		resolved, err := k0sconfig.ConfinedHostPath(c.cfg.HostRoot, p)
+		resolved, err := procfs.ResolveConfinedHostPath(c.cfg.HostRoot, p)
 		if err != nil {
 			continue
 		}

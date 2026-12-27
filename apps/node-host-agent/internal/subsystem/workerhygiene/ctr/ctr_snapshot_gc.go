@@ -508,8 +508,11 @@ func snapshotBackingPathsInMounts(backingPaths []string, entries []wdeps.MountEn
 		}
 		// Separate-partition bind mount: mountinfo field 3 (Root) is relative to
 		// that filesystem's root (e.g. /containerd/.../snapshots/77/fs when
-		// /var/lib/k0s is its own mount).
-		if rootClean := filepath.Clean(ent.Root); rootClean != "" && rootClean != "/" && rootClean != "." {
+		// /var/lib/k0s is its own mount). Require >=2 path segments so an unrelated
+		// single-segment bind mount (e.g. Root == "/fs" or "/work") cannot suffix-
+		// match every snapshot backing path and stall GC.
+		if rootClean := filepath.Clean(ent.Root); rootClean != "" && rootClean != "/" && rootClean != "." &&
+			strings.HasPrefix(rootClean, "/") && strings.Count(rootClean, "/") >= 2 {
 			for wp := range watchSet {
 				if strings.HasSuffix(wp, rootClean) {
 					return true

@@ -35,13 +35,14 @@ const (
 )
 
 var (
-	ctrConfigVersion2Re = regexp.MustCompile(`(?m)^\s*version\s*=\s*2\b`)
-	ctrDeprecatedCRIRe  = regexp.MustCompile(`io\.containerd\.grpc\.v1\.cri`)
-	ctrInlineMirrorsRe  = regexp.MustCompile(`(?m)^\s*\[plugins\.[^\]]*registry\.mirrors`)
-	ctrMirrorFallbackRe = regexp.MustCompile(`(?i)(trying next host|mirror.*fall(?:ing)?\s+back|(?:registry|mirror|endpoint|hosts\.toml|host[=\s]+[^\s]+).*fall(?:ing)?\s+back\s+to|fall(?:ing)?\s+back\s+to\s+(?:https?://|registry|mirror|upstream|default\s+host|docker\.io|registry-1\.docker\.io))`)
-	ctrMirrorURLRe      = regexp.MustCompile(`https?://[^\s"',\])]+`)
-	ctrImportsBlockRe   = regexp.MustCompile(`(?ms)^\s*imports\s*=\s*\[([^\]]*)\]`)
-	ctrQuotedStringRe   = regexp.MustCompile(`"([^"]+)"|'([^']+)'`)
+	ctrConfigVersion2Re  = regexp.MustCompile(`(?m)^\s*version\s*=\s*2\b`)
+	ctrDeprecatedCRIRe   = regexp.MustCompile(`io\.containerd\.grpc\.v1\.cri`)
+	ctrInlineMirrorsRe   = regexp.MustCompile(`(?m)^\s*\[plugins\.[^\]]*registry\.mirrors`)
+	ctrMirrorFallbackRe  = regexp.MustCompile(`(?i)(trying next host|mirror.*fall(?:ing)?\s+back|(?:registry|mirror|endpoint|hosts\.toml|host[=\s]+[^\s]+).*fall(?:ing)?\s+back\s+to|fall(?:ing)?\s+back\s+to\s+(?:https?://|registry|mirror|upstream|default\s+host|docker\.io|registry-1\.docker\.io))`)
+	ctrMirrorURLRe       = regexp.MustCompile(`https?://[^\s"',\])]+`)
+	ctrMirrorHostFieldRe = regexp.MustCompile(`(?i)\bhost=(?:"([^"]+)"|'([^']+)'|([^\s"',\])]+))`)
+	ctrImportsBlockRe    = regexp.MustCompile(`(?ms)^\s*imports\s*=\s*\[([^\]]*)\]`)
+	ctrQuotedStringRe    = regexp.MustCompile(`"([^"]+)"|'([^']+)'`)
 )
 
 // UpgradeReadinessCheck observes containerd 2.x config/deprecation drift and
@@ -405,6 +406,18 @@ func extractMirrorLabel(line string) string {
 	if raw := ctrMirrorURLRe.FindString(line); raw != "" {
 		if u, err := url.Parse(raw); err == nil && u.Host != "" {
 			return strings.ToLower(u.Host)
+		}
+	}
+	if m := ctrMirrorHostFieldRe.FindStringSubmatch(line); len(m) > 1 {
+		for _, g := range m[1:] {
+			h := strings.TrimSpace(g)
+			if h == "" {
+				continue
+			}
+			if u, err := url.Parse("http://" + h); err == nil && u.Host != "" {
+				return strings.ToLower(u.Host)
+			}
+			return strings.ToLower(h)
 		}
 	}
 	return "unknown"

@@ -151,7 +151,7 @@ func (c *KMSv2Check) Run(ctx context.Context) {
 }
 
 func (c *KMSv2Check) hostPath(p string) (string, error) {
-	return procfs.JoinConfinedHostPath(c.d.Cfg.HostRoot, p)
+	return procfs.JoinResolveConfinedHostPath(c.d.Cfg.HostRoot, p)
 }
 
 func readHostConfigBounded(path string, maxBytes int64) ([]byte, error) {
