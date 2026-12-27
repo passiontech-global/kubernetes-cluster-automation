@@ -77,6 +77,7 @@ type Sweeper struct {
 	paramMissingSince             state.FirstSeenLedger
 	paramMissingStreak            state.StreakLedger
 	celErrorSince                 state.FirstSeenLedger
+	mapReinvocationFaultSince     state.FirstSeenLedger
 	recoverStreak                 state.StreakLedger
 	mapReinvocationRecoverStreak  state.StreakLedger
 	brokenEmitted                 state.GaugeLedger[string]

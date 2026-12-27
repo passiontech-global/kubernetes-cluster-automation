@@ -74,6 +74,8 @@ const (
 	pvcAutoExpandCapReason        = "PVCAutoExpandCapReached"
 	pvcInodeStagnationEventReason = "PVCInodeExpansionIneffective"
 	pvcInodeStagnationReasonLabel = "ext4_inode_stagnation"
+	pvcInodeStagnationSettleDelay = 5 * time.Minute
+	pvcInodeStagnationMinSweeps   = 2
 )
 
 var (
@@ -113,7 +115,10 @@ type pvcInodeExpandBaseline struct {
 	preCapacityBytes int64
 	preInodesTotal   float64
 	expandedAt       time.Time
+	resizeSettledAt  time.Time
+	stagnateSweeps   int
 	stagnated        bool
+	escalated        bool
 }
 
 type pvcAutoExpandBreach struct {
@@ -283,11 +288,14 @@ func (c *pvcAutoExpandCheck) run(ctx context.Context, sc *probefw.SweepContext) 
 
 	expandSeen := map[string]bool{}
 	inodeTriggered := map[string]bool{}
+	nonInodeTriggered := map[string]bool{}
 	var expandCandidates []*corev1.PersistentVolumeClaim
 	addCandidate := func(pvc *corev1.PersistentVolumeClaim, kind pvcBreachKind) {
 		k := pvc.Namespace + "/" + pvc.Name
 		if kind == pvcBreachInodes {
 			inodeTriggered[k] = true
+		} else {
+			nonInodeTriggered[k] = true
 		}
 		if expandSeen[k] {
 			return
@@ -323,7 +331,7 @@ func (c *pvcAutoExpandCheck) run(ctx context.Context, sc *probefw.SweepContext) 
 	}
 
 	if len(expandCandidates) > 0 {
-		c.expandCandidates(ctx, sc, expandCandidates, inodeTriggered, inodesTotalByPVC, now)
+		c.expandCandidates(ctx, sc, expandCandidates, inodeTriggered, nonInodeTriggered, inodesTotalByPVC, now)
 	}
 
 	inodeRep.Close(&c.inodeEmitted, pvcLowFreeInodesGauge.DeleteLabelValues)
@@ -378,6 +386,17 @@ func (c *pvcAutoExpandCheck) evaluateInodeStagnation(
 			delete(c.inodeExpandBaseline, key)
 			continue
 		}
+		curInodes, hasCurInodes := inodesTotalByPVC[key]
+		// Clear stagnation tracking once inode pressure resolves (e.g. files pruned)
+		// or total inodes grew by >=5% (delayed kubelet/Prometheus stats caught up).
+		if inodeQueryOK {
+			_, stillInodeBreach := inodeBreaches[key]
+			inodesGrew := base.preInodesTotal > 0 && hasCurInodes && curInodes >= base.preInodesTotal*pvcInodeStagnationMinGrowth
+			if !stillInodeBreach || inodesGrew {
+				delete(c.inodeExpandBaseline, key)
+				continue
+			}
+		}
 		if !base.stagnated {
 			if pvcHasActiveResizeCondition(pvc) {
 				continue
@@ -386,9 +405,18 @@ func (c *pvcAutoExpandCheck) evaluateInodeStagnation(
 			if !sizeOK || curCap.Value() <= base.preCapacityBytes {
 				continue
 			}
-			// Expansion completed (status.capacity grew): inspect post-expansion inode growth
-			// and free-inode ratio to detect ext4 fixed-inode-table stagnation.
-			curInodes, hasCurInodes := inodesTotalByPVC[key]
+			// Record when capacity growth was first observed and wait for the
+			// post-resize settle window (5m) before counting stagnation sweeps
+			// so kubelet/Prometheus volume stats lag never causes a false latch.
+			if base.resizeSettledAt.IsZero() {
+				base.resizeSettledAt = now
+			}
+			if now.Sub(base.resizeSettledAt) < pvcInodeStagnationSettleDelay ||
+				now.Sub(base.expandedAt) < pvcInodeStagnationSettleDelay {
+				continue
+			}
+			// Expansion settled (status.capacity grew >= 5m ago): inspect post-expansion
+			// inode growth and free-inode ratio across >= 2 sweeps before latching.
 			lowInodeGrowth := base.preInodesTotal > 0 && hasCurInodes && curInodes < base.preInodesTotal*pvcInodeStagnationMinGrowth
 			stillLowFree := false
 			if inodeQueryOK {
@@ -397,6 +425,10 @@ func (c *pvcAutoExpandCheck) evaluateInodeStagnation(
 				}
 			}
 			if lowInodeGrowth || stillLowFree {
+				base.stagnateSweeps++
+				if base.stagnateSweeps < pvcInodeStagnationMinSweeps {
+					continue
+				}
 				base.stagnated = true
 			} else if inodeQueryOK && (base.preInodesTotal == 0 || hasCurInodes) {
 				// Expansion succeeded in growing inodes and relieving inode pressure.
@@ -407,25 +439,28 @@ func (c *pvcAutoExpandCheck) evaluateInodeStagnation(
 			}
 		}
 
-		// Stagnated: emit gauge, finding, PVCInodeExpansionIneffective Warning Event, and Escalate.
-		curInodes := inodesTotalByPVC[key]
+		// Stagnated: emit gauge, finding, PVCInodeExpansionIneffective Warning Event,
+		// and a single deduped Escalate per stagnation latch.
 		_, curCap, _ := pvcCurrentStorage(pvc)
-		msg := fmt.Sprintf("PVC %s classified as %s: capacity grew %dB -> %dB after inode-triggered expansion yet inodes stagnated (pre=%.0f cur=%.0f); vetoing further auto-expansions",
+		msg := fmt.Sprintf("PVC %s classified as %s: capacity grew %dB -> %dB after inode-triggered expansion yet inodes stagnated (pre=%.0f cur=%.0f); vetoing further inode-triggered auto-expansions",
 			key, pvcInodeStagnationReasonLabel, base.preCapacityBytes, curCap.Value(), base.preInodesTotal, curInodes)
 		stagRep.Flag(pvcInodeStagnationGauge, key+"/"+pvcInodeStagnationReasonLabel,
 			[]string{pvc.Namespace, pvc.Name, pvcInodeStagnationReasonLabel})
 		sc.Report.Find(msg)
 		c.emitPausedEvent(ctx, sc, pvc, pvcInodeStagnationEventReason, msg, now)
-		pol.Escalate(ctx, heal.EscalationEvent{
-			SourceModule:      CheckNamePVCAutoExpand,
-			Severity:          "warning",
-			GuardrailReason:   pvcInodeStagnationReasonLabel,
-			TargetKind:        "PersistentVolumeClaim",
-			TargetNamespace:   pvc.Namespace,
-			TargetName:        pvc.Name,
-			EvidenceSummary:   msg,
-			ManualRunbookHint: fmt.Sprintf("PVC %s/%s likely uses ext4 with fixed/small bytes-per-inode ratio; further storage expansion will not relieve inode exhaustion — migrate data to a volume formatted with higher inode density (mkfs.ext4 -i / xfs) or prune small files.", pvc.Namespace, pvc.Name),
-		})
+		if !base.escalated {
+			base.escalated = true
+			pol.Escalate(ctx, heal.EscalationEvent{
+				SourceModule:      CheckNamePVCAutoExpand,
+				Severity:          "warning",
+				GuardrailReason:   pvcInodeStagnationReasonLabel,
+				TargetKind:        "PersistentVolumeClaim",
+				TargetNamespace:   pvc.Namespace,
+				TargetName:        pvc.Name,
+				EvidenceSummary:   msg,
+				ManualRunbookHint: fmt.Sprintf("PVC %s/%s likely uses ext4 with fixed/small bytes-per-inode ratio; further storage expansion will not relieve inode exhaustion — migrate data to a volume formatted with higher inode density (mkfs.ext4 -i / xfs) or prune small files.", pvc.Namespace, pvc.Name),
+			})
+		}
 	}
 }
 

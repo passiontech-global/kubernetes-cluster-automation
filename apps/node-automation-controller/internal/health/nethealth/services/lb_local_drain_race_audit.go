@@ -195,25 +195,41 @@ func (c *lbLocalDrainRaceAuditCheck) checkPodDrainPosture(pod *corev1.Pod) strin
 		graceSec = *pod.Spec.TerminationGracePeriodSeconds
 	}
 	for i := range pod.Spec.Containers {
-		ctr := &pod.Spec.Containers[i]
-		if isMeshSidecarContainer(ctr.Name) {
+		if msg := c.checkContainerDrainPosture(&pod.Spec.Containers[i], graceSec); msg != "" {
+			return msg
+		}
+	}
+	// Also inspect native sidecar proxies (Spec.InitContainers with RestartPolicy=Always).
+	for i := range pod.Spec.InitContainers {
+		ctr := &pod.Spec.InitContainers[i]
+		if ctr.RestartPolicy == nil || *ctr.RestartPolicy != corev1.ContainerRestartPolicyAlways {
 			continue
 		}
-		if ctr.Lifecycle == nil || ctr.Lifecycle.PreStop == nil {
-			return fmt.Sprintf("container %s missing lifecycle.preStop sleep", ctr.Name)
+		if msg := c.checkContainerDrainPosture(ctr, graceSec); msg != "" {
+			return msg
 		}
-		sleepSec, ok := extractPreStopSleepSeconds(ctr.Lifecycle.PreStop)
-		if !ok {
-			return fmt.Sprintf("container %s preStop hook lacks verifiable sleep >=%ds", ctr.Name, c.minPreStopSec)
-		}
-		if sleepSec < c.minPreStopSec {
-			return fmt.Sprintf("container %s preStop sleep %ds < %ds", ctr.Name, sleepSec, c.minPreStopSec)
-		}
-		minGrace := sleepSec + lbLocalGracePadSec
-		if graceSec < minGrace {
-			return fmt.Sprintf("container %s terminationGracePeriodSeconds=%ds < preStop(%ds)+%ds (%ds)",
-				ctr.Name, graceSec, sleepSec, lbLocalGracePadSec, minGrace)
-		}
+	}
+	return ""
+}
+
+func (c *lbLocalDrainRaceAuditCheck) checkContainerDrainPosture(ctr *corev1.Container, graceSec int64) string {
+	if isMeshSidecarContainer(ctr.Name) {
+		return ""
+	}
+	if ctr.Lifecycle == nil || ctr.Lifecycle.PreStop == nil {
+		return fmt.Sprintf("container %s missing lifecycle.preStop sleep", ctr.Name)
+	}
+	sleepSec, ok := extractPreStopSleepSeconds(ctr.Lifecycle.PreStop)
+	if !ok {
+		return fmt.Sprintf("container %s preStop hook lacks verifiable sleep >=%ds", ctr.Name, c.minPreStopSec)
+	}
+	if sleepSec < c.minPreStopSec {
+		return fmt.Sprintf("container %s preStop sleep %ds < %ds", ctr.Name, sleepSec, c.minPreStopSec)
+	}
+	minGrace := sleepSec + lbLocalGracePadSec
+	if graceSec < minGrace {
+		return fmt.Sprintf("container %s terminationGracePeriodSeconds=%ds < preStop(%ds)+%ds (%ds)",
+			ctr.Name, graceSec, sleepSec, lbLocalGracePadSec, minGrace)
 	}
 	return ""
 }

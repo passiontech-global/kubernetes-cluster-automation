@@ -319,12 +319,13 @@ func (w *pdbDeadlockWatchdog) patchUnhealthyEvictionPolicy(ctx context.Context,
 
 	patch := []byte(`{"spec":{"unhealthyPodEvictionPolicy":"AlwaysAllow"}}`)
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-		CS:       w.cs,
-		Obj:      pdb,
-		Action:   "patch-pdb-unhealthy-eviction-policy",
-		Now:      now,
-		FluxKind: "pdb",
-		FluxKey:  "pdb/" + key,
+		CS:             w.cs,
+		Obj:            pdb,
+		Action:         "patch-pdb-unhealthy-eviction-policy",
+		Now:            now,
+		DisruptionKind: heal.DisruptionKindWorkload,
+		FluxKind:       "pdb",
+		FluxKey:        "pdb/" + key,
 	}, func(ctx context.Context) error {
 		_, perr := w.cs.PolicyV1().PodDisruptionBudgets(pdb.Namespace).Patch(
 			ctx, pdb.Name, types.MergePatchType, patch, metav1.PatchOptions{})

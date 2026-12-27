@@ -288,7 +288,8 @@ func (p *coreDNSForwardSaturationCheck) auditCoreDNSPodOOM(
 }
 
 func (p *coreDNSForwardSaturationCheck) detectCoreDNSFatalLoop(ctx context.Context, pod *corev1.Pod, now time.Time) (string, bool) {
-	shouldReadLogs := false
+	wantPrevious := false
+	wantCurrent := false
 	for i := range pod.Status.ContainerStatuses {
 		cs := &pod.Status.ContainerStatuses[i]
 		if cs.State.Terminated != nil {
@@ -296,7 +297,7 @@ func (p *coreDNSForwardSaturationCheck) detectCoreDNSFatalLoop(ctx context.Conte
 				return "termination message: plugin/loop", true
 			}
 			if cs.State.Terminated.ExitCode != 0 {
-				shouldReadLogs = true
+				wantCurrent = true
 			}
 		}
 		if t := cs.LastTerminationState.Terminated; t != nil {
@@ -305,32 +306,45 @@ func (p *coreDNSForwardSaturationCheck) detectCoreDNSFatalLoop(ctx context.Conte
 				return "last termination message: plugin/loop", true
 			}
 			if recent && t.ExitCode != 0 {
-				shouldReadLogs = true
+				wantPrevious = true
 			}
 		}
 		if cs.State.Waiting != nil && cs.State.Waiting.Reason == "CrashLoopBackOff" {
-			shouldReadLogs = true
+			wantPrevious = true
 		}
 	}
-	if !shouldReadLogs {
+	if !wantPrevious && !wantCurrent {
 		return "", false
 	}
-	var text string
-	var err error
 	if p.coreDNSLogFn != nil {
-		text, err = p.coreDNSLogFn(ctx, pod)
-	} else if p.CS != nil {
-		text, err = kube.ReadPodLogText(ctx, p.CS, pod, kube.PodLogOpts{
+		text, err := p.coreDNSLogFn(ctx, pod)
+		if err == nil && hasCoreDNSLoopSignature(text) {
+			return "pod logs: FATAL plugin/loop", true
+		}
+		return "", false
+	}
+	if p.CS == nil {
+		return "", false
+	}
+	readLogs := func(previous bool) bool {
+		text, err := kube.ReadPodLogText(ctx, p.CS, pod, kube.PodLogOpts{
 			TailLines:    coreDNSLoopLogTailLines,
 			SinceSeconds: coreDNSLoopLogSinceSec,
 			MaxBytes:     probefw.LogMaxBytes,
 			Timeout:      probefw.LogTimeout,
+			Previous:     previous,
 		})
+		return err == nil && hasCoreDNSLoopSignature(text)
 	}
-	if err != nil {
-		return "", false
+	// CoreDNS exits immediately on plugin/loop without writing a termination
+	// log and sits in CrashLoopBackOff (State.Waiting), where current logs
+	// return 400 or empty. Prefer Previous:true whenever CrashLoopBackOff or
+	// LastTerminationState.Terminated is present, falling back to current logs
+	// when State.Terminated != nil.
+	if wantPrevious && readLogs(true) {
+		return "pod logs: FATAL plugin/loop", true
 	}
-	if hasCoreDNSLoopSignature(text) {
+	if wantCurrent && readLogs(false) {
 		return "pod logs: FATAL plugin/loop", true
 	}
 	return "", false

@@ -153,11 +153,17 @@ func (p *Policy) budgetGate(now time.Time) bool {
 	return false
 }
 
-// RefundGrant hands one grant back to p's budget at now.
-func (p *Policy) RefundGrant(now time.Time) {
+func (p *Policy) refundFleetBudgetOnly(now time.Time) {
 	if b := p.budget.Load(); b != nil {
 		b.Refund(now)
 	}
+}
+
+// RefundGrant hands one grant back to p's fleet budget (and unified
+// disruption budget) at now.
+func (p *Policy) RefundGrant(now time.Time) {
+	p.refundFleetBudgetOnly(now)
+	p.refundGlobalDisruptionAny(now)
 }
 
 // ConfigureTargetBreaker installs a per-(module,targetKey) circuit breaker on p.
@@ -243,6 +249,9 @@ func (p *Policy) ObserveClusterNodes(nodes []corev1.Node, now time.Time) {
 	p.disruptionMu.Unlock()
 	if dg != nil {
 		dg.setReadyWorkers(ready)
+		// Proactively clear an expired cool-off so GlobalDisruptionBudgetExhausted
+		// resets to 0 on node observation sweeps even when no new heals execute.
+		dg.status(now)
 	}
 }
 

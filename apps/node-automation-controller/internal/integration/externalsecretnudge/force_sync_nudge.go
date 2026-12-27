@@ -276,7 +276,7 @@ func (n *externalSecretNudge) nudge(ctx context.Context, recovered, anyReady boo
 			}
 			if apierrors.IsForbidden(err) {
 				log.V(1).Info("skip: force-sync patch forbidden (403) — least-privilege RBAC", "es", key)
-				continue
+				break
 			}
 			// Tolerated per-ES failure: absorbed (log + continue,
 			// nil return) so it never reaches the periodic wrapper —

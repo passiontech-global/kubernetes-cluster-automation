@@ -344,6 +344,7 @@ func (p *meshControlPlaneCheck) healNamedPod(ctx context.Context, log logr.Logge
 		Cooldown:          cooldown,
 		Now:               now,
 		SkipDefaultMetric: true,
+		RefundOnForbidden: true,
 	}) == probefw.DeleteApplied {
 		metrics.ControlPlanePodHealsTotal.WithLabelValues(component).Inc()
 		log.Info("DELETE: wedged control-plane pod — forcing re-roll",

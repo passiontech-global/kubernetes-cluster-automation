@@ -40,7 +40,6 @@ import (
 )
 
 const (
-	celMAPReinvocationBrokenAnno         = "passiontech.dev/circuit-broken-cel-reinvocation"
 	celMAPReinvocationOverlapEventReason = "CELMAPReinvocationOverlap"
 
 	mapPeerKindPolicy  = "mutating_admission_policy"
@@ -152,7 +151,7 @@ func findMAPReinvocationOverlaps(
 	for i := range policies {
 		p := &policies[i]
 		isIfNeeded := p.ReinvocationPolicy == admissionv1.IfNeededReinvocationPolicy
-		isBroken := p.Annotations[celMAPReinvocationBrokenAnno] != ""
+		isBroken := p.Annotations[kube.AnnoCircuitBrokenCELReinvocation] != ""
 		if !isIfNeeded && (!includeBroken || !isBroken) {
 			continue
 		}
@@ -239,6 +238,7 @@ func (s *Sweeper) sweepMAPReinvocation(
 	if mutCensus == nil || mutCensus.absent {
 		s.mapReinvocationOverlapEmitted.Prune(celMAPReinvocationOverlapGauge.DeleteLabelValues)
 		s.mapReinvocationBrokenEmitted.Prune(celMAPReinvocationBrokenGauge.DeleteLabelValues)
+		s.mapReinvocationFaultSince.Prune(func(string) bool { return false })
 		s.mapReinvocationRecoverStreak.Prune(func(string) bool { return false })
 		return nil
 	}
@@ -321,11 +321,12 @@ func (s *Sweeper) sweepMAPReinvocation(
 	unverifiable := promErrs[KindMutatingPolicy] != nil || evErrUnverifiable || snap.MWCErr != nil
 
 	liveNames := map[string]bool{}
+	faultActiveNames := map[string]bool{}
 	var patchErrs []error
 	for i := range mutCensus.policies {
 		p := &mutCensus.policies[i]
 		liveNames[p.Name] = true
-		isBroken := p.Annotations[celMAPReinvocationBrokenAnno] != ""
+		isBroken := p.Annotations[kube.AnnoCircuitBrokenCELReinvocation] != ""
 		ov, hasOverlap := effectiveOverlaps[p.Name]
 		costActive := hasOverlap && mapCostBudgetActive(p, ov.peers, errPolicies, eventErrPolicies)
 		protected := isProtectedMAPReinvocation(ctx, g, p)
@@ -344,6 +345,11 @@ func (s *Sweeper) sweepMAPReinvocation(
 				p.ReinvocationPolicy != admissionv1.IfNeededReinvocationPolicy {
 				continue
 			}
+			faultActiveNames[p.Name] = true
+			first, _ := s.mapReinvocationFaultSince.Observe(p.Name, now)
+			if now.Sub(first) < s.effTripWindow() {
+				continue
+			}
 			reason := mapReinvocationTripReason(ov)
 			tripped, vanished, err := s.tripMAPReinvocation(ctx, g, p, reason, now)
 			if err != nil {
@@ -352,6 +358,7 @@ func (s *Sweeper) sweepMAPReinvocation(
 			}
 			if vanished {
 				delete(liveNames, p.Name)
+				delete(faultActiveNames, p.Name)
 				continue
 			}
 			if tripped {
@@ -360,7 +367,7 @@ func (s *Sweeper) sweepMAPReinvocation(
 			continue
 		}
 
-		// Policy currently carries celMAPReinvocationBrokenAnno.
+		// Policy currently carries kube.AnnoCircuitBrokenCELReinvocation.
 		// Protected/allowlisted policies bypass fault re-assertion and route straight to restore.
 		faultActive := hasOverlap && costActive
 		if !protected && (faultActive || unverifiable) {
@@ -409,6 +416,7 @@ func (s *Sweeper) sweepMAPReinvocation(
 
 	s.mapReinvocationOverlapEmitted.Prune(celMAPReinvocationOverlapGauge.DeleteLabelValues)
 	s.mapReinvocationBrokenEmitted.Prune(celMAPReinvocationBrokenGauge.DeleteLabelValues)
+	s.mapReinvocationFaultSince.Prune(func(k string) bool { return faultActiveNames[k] })
 	s.mapReinvocationRecoverStreak.Prune(func(k string) bool { return liveNames[k] })
 	return errors.Join(patchErrs...)
 }
@@ -460,7 +468,7 @@ func (s *Sweeper) tripMAPReinvocation(
 	payload, err := json.Marshal(map[string]any{
 		"metadata": map[string]any{
 			"annotations": map[string]any{
-				celMAPReinvocationBrokenAnno: stamp,
+				kube.AnnoCircuitBrokenCELReinvocation: stamp,
 			},
 		},
 		"spec": map[string]any{
@@ -527,7 +535,7 @@ func (s *Sweeper) restoreMAPReinvocation(
 	payload, err := json.Marshal(map[string]any{
 		"metadata": map[string]any{
 			"annotations": map[string]any{
-				celMAPReinvocationBrokenAnno: nil,
+				kube.AnnoCircuitBrokenCELReinvocation: nil,
 			},
 		},
 		"spec": map[string]any{
@@ -541,9 +549,9 @@ func (s *Sweeper) restoreMAPReinvocation(
 	log.Info("RECOVER: restoring MutatingAdmissionPolicy reinvocationPolicy=IfNeeded after clean sweeps",
 		"policy", p.Name)
 	var patched *policyView
-	// Pure restore is exempt from FluxPatchGate so a tripped Flux loop never
-	// strands a healthy policy at Never.
-	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+	// Pure restore is exempt from FluxPatchGate and revert-war enforcement so
+	// a tripped Flux loop never strands a healthy policy at Never.
+	executed, err := heal.PatchObject(heal.WithTier0Emergency(ctx), heal.MutationOpts{
 		CS:     g.CS,
 		Obj:    p.Object,
 		Action: "restore-cel-map-reinvocation",

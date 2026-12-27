@@ -152,4 +152,29 @@ func TestCiliumHairpinPolicyAudit(t *testing.T) {
 	if res403.Pass || res403.Infra != nil {
 		t.Fatalf("expected K8s NetworkPolicy hairpin detection to still work on CNP 403, got %+v", res403)
 	}
+
+	// Self-namespace NetworkPolicy using kubernetes.io/metadata.name must be treated as allowing self!
+	npSelfByMeta := &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "allow-same-ns-meta"},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "api"}},
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+			Ingress: []networkingv1.NetworkPolicyIngressRule{{
+				From: []networkingv1.NetworkPolicyPeer{{
+					NamespaceSelector: &metav1.LabelSelector{
+						MatchLabels: map[string]string{corev1.LabelMetadataName: "prod"},
+					},
+					PodSelector: &metav1.LabelSelector{
+						MatchLabels: map[string]string{"app": "api"},
+					},
+				}},
+			}},
+		},
+	}
+	if !npIngressAllowsSelf(npSelfByMeta, "prod", nil, map[string]string{"app": "api"}) {
+		t.Fatal("npIngressAllowsSelf must allow self when NamespaceSelector matches kubernetes.io/metadata.name")
+	}
+	if npIngressAllowsSelf(npSelfByMeta, "other-ns", nil, map[string]string{"app": "api"}) {
+		t.Fatal("npIngressAllowsSelf must reject non-matching kubernetes.io/metadata.name")
+	}
 }

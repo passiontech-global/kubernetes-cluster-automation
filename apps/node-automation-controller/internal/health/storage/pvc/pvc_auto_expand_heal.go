@@ -31,6 +31,7 @@ func (c *pvcAutoExpandCheck) expandCandidates(
 	sc *probefw.SweepContext,
 	candidates []*corev1.PersistentVolumeClaim,
 	inodeTriggered map[string]bool,
+	nonInodeTriggered map[string]bool,
 	inodesTotalByPVC map[string]float64,
 	now time.Time,
 ) {
@@ -61,8 +62,10 @@ func (c *pvcAutoExpandCheck) expandCandidates(
 		}
 		key := pvc.Namespace + "/" + pvc.Name
 
-		if base := c.inodeExpandBaseline[key]; base != nil && base.stagnated {
-			log.Info("VETO: pvc-auto-expand blocked by ext4_inode_stagnation", "pvc", key)
+		// Scope ext4_inode_stagnation veto to inode-only triggers so genuine
+		// byte/burn-rate space exhaustion on the same PVC can still expand.
+		if base := c.inodeExpandBaseline[key]; base != nil && base.stagnated && inodeTriggered[key] && !nonInodeTriggered[key] {
+			log.Info("VETO: pvc-auto-expand blocked by ext4_inode_stagnation (inode-only trigger)", "pvc", key)
 			continue
 		}
 

@@ -814,7 +814,7 @@ func (g *fenceReadinessGuard) patchNHCPauseEntry(
 		// matching webhookguard/bootwebhooks). Use res.Update on live with its
 		// ResourceVersion for optimistic concurrency (CAS) so concurrent human
 		// pauseRequests can never be overwritten.
-		executed, err = heal.PatchObject(ctx, heal.MutationOpts{
+		executed, err = heal.PatchObject(heal.WithTier0Emergency(ctx), heal.MutationOpts{
 			CS:     sc.Deps.CS,
 			Obj:    live,
 			Action: action,

@@ -119,6 +119,35 @@ func TestConfigFanoutStampedeAuditSizeAndRVChurn(t *testing.T) {
 	if err != nil || len(evs.Items) < 2 {
 		t.Fatalf("expected ConfigFanoutAmplificationRisk Warning events, got %d (err=%v)", len(evs.Items), err)
 	}
+
+	// Single-node Secret must be filtered out before live GetSecret (0 GETs).
+	singleNodeSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "single-node-secret", UID: "sec-single"},
+		Data:       map[string][]byte{"k": []byte("secret-value")},
+	}
+	singlePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "solo-pod"},
+		Spec: corev1.PodSpec{
+			NodeName: "node-solo",
+			Volumes: []corev1.Volume{{
+				Name:         "s",
+				VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "single-node-secret"}},
+			}},
+			Containers: []corev1.Container{{Name: "app", Image: "busybox"}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	csFloor := fake.NewSimpleClientset(singleNodeSec, singlePod)
+	secretGets := 0
+	csFloor.PrependReactor("get", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
+		secretGets++
+		return false, nil, nil
+	})
+	dFloor := probetest.NewDeps(csFloor, sprawlDyn())
+	_ = probetest.Drive(t, context.Background(), dFloor, NewConfigFanoutStampedeAudit(dFloor))
+	if secretGets != 0 {
+		t.Fatalf("single-node Secret triggered %d live GetSecret calls, want 0", secretGets)
+	}
 }
 
 func TestWorkloadHistorySATokenEnvParsedOnceAtConstruction(t *testing.T) {

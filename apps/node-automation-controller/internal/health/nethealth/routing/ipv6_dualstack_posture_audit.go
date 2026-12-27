@@ -234,7 +234,7 @@ func (c *ipv6DualStackPostureAuditCheck) run(ctx context.Context, sc *probefw.Sw
 			Optional: true,
 		}},
 	})
-	if sw.Skipped() || !sw.OK() {
+	if sw.Skipped() || !sw.OK() || sw.At(0).Err != nil {
 		sc.CarryLedgerWhere("ipv6 promql unavailable", func(_ string, lv []string) bool {
 			return len(lv) >= 2 && lv[1] == ipv6ReasonPromDropSpike
 		})

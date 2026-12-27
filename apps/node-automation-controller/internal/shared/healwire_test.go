@@ -644,3 +644,51 @@ func TestWirePartitionGuardWithContextCancelsInFlightForensics(t *testing.T) {
 		t.Fatalf("expected 0 Warning Events after baseCtx canceled, got %d", len(evs.Items))
 	}
 }
+
+func TestWireGlobalDisruptionBudgetAsyncEventsAndCoolOffExpiry(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	testhelp.EmulateEventsV1Validation(cs)
+
+	t.Cleanup(func() {
+		ShutdownGlobalDisruptionBudget(context.Background())
+		heal.ConfigureGlobalDisruptionBudget(heal.GlobalDisruptionBudgetConfig{})
+		heal.SetGlobalDisruptionBudgetHook(nil)
+		heal.SetCrossControllerOscillationHook(nil)
+		metrics.GlobalDisruptionBudgetExhausted.Set(0)
+	})
+
+	cfg := heal.DefaultGlobalDisruptionBudgetConfig()
+	cfg.MaxMutations = 1
+	cfg.CoolOff = 150 * time.Millisecond
+	heal.ConfigureGlobalDisruptionBudget(cfg)
+	WireGlobalDisruptionBudget(t.Context(), cs, "node-ops")
+
+	now := time.Now()
+	ctx := heal.WithModule(t.Context(), "test-mod")
+	_ = heal.DefaultPolicy().CheckGlobalDisruptionBudget(ctx, heal.DisruptionKindWorkload, "test-mod", "ns/p1", now)
+	_ = heal.DefaultPolicy().CheckGlobalDisruptionBudget(ctx, heal.DisruptionKindWorkload, "test-mod", "ns/p2", now.Add(time.Millisecond))
+
+	if got := promtest.ToFloat64(metrics.GlobalDisruptionBudgetExhausted); got != 1 {
+		t.Fatalf("GlobalDisruptionBudgetExhausted = %v, want 1", got)
+	}
+
+	flushGlobalDisruptionBudget(t.Context())
+	evs, err := cs.EventsV1().Events("node-ops").List(t.Context(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	if len(evs.Items) != 1 || evs.Items[0].Reason != eventReasonGlobalDisruptionBudget {
+		t.Fatalf("expected 1 %s Warning Event dispatched asynchronously, got %+v", eventReasonGlobalDisruptionBudget, evs.Items)
+	}
+
+	// Wait for automatic cool-off timer to clear GlobalDisruptionBudgetExhausted back to 0 without any further heals.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if promtest.ToFloat64(metrics.GlobalDisruptionBudgetExhausted) == 0 {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("GlobalDisruptionBudgetExhausted stayed %v after cool-off expiry, want 0",
+		promtest.ToFloat64(metrics.GlobalDisruptionBudgetExhausted))
+}

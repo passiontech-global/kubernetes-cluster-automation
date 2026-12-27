@@ -752,7 +752,10 @@ func TestHelmStallUnwedgeBudgetRefundContract(t *testing.T) {
 		hr, objs := stallFixture()
 		for _, o := range objs {
 			if d, ok := o.(*appsv1.Deployment); ok {
-				d.Annotations = map[string]string{kube.AnnoSelfHeal: "audit"}
+				if d.Annotations == nil {
+					d.Annotations = map[string]string{}
+				}
+				d.Annotations[kube.AnnoSelfHeal] = "audit"
 			}
 		}
 		dyn := newDynFake(hr)

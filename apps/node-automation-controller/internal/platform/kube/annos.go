@@ -229,6 +229,10 @@ const (
 	// ValidatingAdmissionPolicy or MutatingAdmissionPolicy tripped to
 	// failurePolicy=Ignore by webhookguard/celpolicy.
 	AnnoCircuitBrokenCELPolicy = "passiontech.dev/circuit-broken-cel-policy"
+	// AnnoCircuitBrokenCELReinvocation records the timestamp and reason on a
+	// MutatingAdmissionPolicy tripped from reinvocationPolicy=IfNeeded to Never
+	// by webhookguard/celpolicy.
+	AnnoCircuitBrokenCELReinvocation = "passiontech.dev/circuit-broken-cel-reinvocation"
 	// AnnoMassPruneGuard opts a Flux Kustomization into automatic suspend
 	// (when set to "suspend") on a gitops-mass-prune-guard inventory drop.
 	AnnoMassPruneGuard = "passiontech.dev/mass-prune-guard"

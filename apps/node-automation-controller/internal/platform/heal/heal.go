@@ -162,17 +162,14 @@ func Allowed(ctx context.Context, log logr.Logger, opts GateOpts) (proceed bool,
 
 	// Wave 3 unified fleet-wide disruption budget (observe-only by default;
 	// Tier-0 emergency breakers via SkipPartitionGuard or WithTier0Emergency
-	// are exempt).
-	if !opts.SkipBudget && !opts.SkipPartitionGuard {
+	// and recovery uncordons/untaints are exempt).
+	if !opts.SkipBudget && !opts.SkipPartitionGuard && !isNodeRecoveryAction(opts.Action) {
 		kind := DisruptionKindWorkload
-		if _, isNode := opts.Obj.(*corev1.Node); isNode {
-			kind = DisruptionKindNodeCordon
-		} else if strings.Contains(strings.ToLower(opts.Action), "cordon") ||
-			strings.Contains(strings.ToLower(opts.Action), "taint") {
+		if isNodeCordonOrTaintAction(opts.Action) {
 			kind = DisruptionKindNodeCordon
 		}
 		if !pol.CheckGlobalDisruptionBudget(ctx, kind, ModuleFromContext(ctx), opts.Key, now) {
-			pol.RefundGrant(now)
+			pol.refundFleetBudgetOnly(now)
 			log.Info("global remediation disruption budget tripped (enforced) — heal deferred",
 				"target", opts.Key, "kind", kind)
 			return false, false

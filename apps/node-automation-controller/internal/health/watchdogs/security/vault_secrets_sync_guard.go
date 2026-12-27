@@ -583,10 +583,9 @@ func (c *vaultSyncGuardCheck) nudgeWedgedCRs(
 		})
 		if perr != nil {
 			if apierrors.IsForbidden(perr) {
-				d.RefundGrant(ctx, now)
-				d.RefundTarget(ctx, CheckNameVaultSecretsSyncGuard, targetKey, now)
+				// heal.PatchObject already refunded FleetBudget and TargetBreaker on 403.
 				log.V(1).Info("vault secrets sync nudge skipped (403)", "target", targetKey, "error", perr)
-				continue
+				break
 			}
 			if !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
 				d.IncError(ctx)

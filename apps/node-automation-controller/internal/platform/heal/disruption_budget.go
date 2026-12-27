@@ -258,9 +258,10 @@ func (g *globalDisruptionBudget) checkAndRecord(
 	if g.tripped && now.Before(g.coolOffUntil) {
 		enforced := g.cfg.Enforce
 		r := g.tripReason
+		hook := g.budgetHook
 		g.mu.Unlock()
-		if clearSig != nil && g.budgetHook != nil {
-			g.budgetHook(*clearSig)
+		if clearSig != nil && hook != nil {
+			hook(*clearSig)
 		}
 		if enforced {
 			return false, true, r
@@ -340,6 +341,44 @@ func (g *globalDisruptionBudget) refund(kind DisruptionKind, now time.Time) {
 	} else {
 		g.workloadHits = hits
 	}
+}
+
+func (g *globalDisruptionBudget) refundAny(now time.Time) {
+	if g == nil || !g.cfg.Enabled {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for i := len(g.workloadHits) - 1; i >= 0; i-- {
+		if g.workloadHits[i].Equal(now) {
+			g.workloadHits = append(g.workloadHits[:i], g.workloadHits[i+1:]...)
+			return
+		}
+	}
+	for i := len(g.cordonHits) - 1; i >= 0; i-- {
+		if g.cordonHits[i].Equal(now) {
+			g.cordonHits = append(g.cordonHits[:i], g.cordonHits[i+1:]...)
+			return
+		}
+	}
+}
+
+// isNodeRecoveryAction reports whether action is a recovery uncordon/untaint
+// restoring capacity rather than introducing node disruption.
+func isNodeRecoveryAction(action string) bool {
+	lower := strings.ToLower(strings.TrimSpace(action))
+	return strings.Contains(lower, "uncordon") || strings.Contains(lower, "untaint")
+}
+
+// isNodeCordonOrTaintAction reports whether action is an isolating node
+// cordon or taint (explicitly excluding recovery uncordons/untaints and
+// non-cordon node label/condition patches).
+func isNodeCordonOrTaintAction(action string) bool {
+	lower := strings.ToLower(strings.TrimSpace(action))
+	if lower == "" || isNodeRecoveryAction(lower) {
+		return false
+	}
+	return strings.Contains(lower, "cordon") || strings.Contains(lower, "taint")
 }
 
 // externalOscillationManagers matches GitOps/autoscaling controllers that can
@@ -467,6 +506,30 @@ func (g *globalDisruptionBudget) recordOwnMutation(obj metav1.Object, key string
 				delete(g.lastMutatedAt, mk)
 			}
 		}
+		if len(g.lastMutatedAt) > maxTrackedRevertObjects {
+			type trackedEntry struct {
+				k  string
+				ts time.Time
+			}
+			entries := make([]trackedEntry, 0, len(g.lastMutatedAt))
+			for mk, ts := range g.lastMutatedAt {
+				entries = append(entries, trackedEntry{k: mk, ts: ts})
+			}
+			slices.SortFunc(entries, func(a, b trackedEntry) int {
+				if a.ts.Before(b.ts) {
+					return -1
+				}
+				if a.ts.After(b.ts) {
+					return 1
+				}
+				return strings.Compare(a.k, b.k)
+			})
+			targetSize := maxTrackedRevertObjects - maxTrackedRevertObjects/8
+			toEvict := len(entries) - targetSize
+			for i := 0; i < toEvict && i < len(entries); i++ {
+				delete(g.lastMutatedAt, entries[i].k)
+			}
+		}
 	}
 }
 
@@ -545,6 +608,9 @@ func (p *Policy) CheckGlobalDisruptionBudget(
 	if p == nil {
 		p = &defaultPolicy
 	}
+	if p.IsDryRunContext(ctx) {
+		return true
+	}
 	g := p.disruption.Load()
 	if g == nil {
 		return true
@@ -565,6 +631,15 @@ func (p *Policy) RefundGlobalDisruptionBudget(kind DisruptionKind, now time.Time
 	}
 	if g := p.disruption.Load(); g != nil {
 		g.refund(kind, now)
+	}
+}
+
+func (p *Policy) refundGlobalDisruptionAny(now time.Time) {
+	if p == nil {
+		p = &defaultPolicy
+	}
+	if g := p.disruption.Load(); g != nil {
+		g.refundAny(now)
 	}
 }
 

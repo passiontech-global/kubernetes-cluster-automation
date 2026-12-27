@@ -325,12 +325,13 @@ func (o *Orchestrator) cordonAndLockNode(ctx context.Context, node *corev1.Node,
 	if err != nil {
 		return false, err
 	}
-	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-		CS:     o.cs,
-		Obj:    node,
-		Action: "reboot-orchestrator-cordon-lock",
-		Now:    now,
-		Policy: o.policy,
+	executed, perr := heal.PatchObject(heal.WithModuleIfUnset(ctx, "node-reboot-orchestrator"), heal.MutationOpts{
+		CS:             o.cs,
+		Obj:            node,
+		Action:         "reboot-orchestrator-cordon-lock",
+		Now:            now,
+		DisruptionKind: heal.DisruptionKindNodeCordon,
+		Policy:         o.policy,
 	}, func(pctx context.Context) error {
 		_, err := o.cs.CoreV1().Nodes().Patch(pctx, node.Name, types.MergePatchType, payload, metav1.PatchOptions{})
 		return err

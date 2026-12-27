@@ -244,7 +244,10 @@ func (c *distCSILockGuardCheck) scanLonghornSaturation(
 					}
 				}
 			}
-		case kube.IsCRDAbsent(verr) || apierrors.IsForbidden(verr):
+		case kube.IsCRDAbsent(verr):
+		case apierrors.IsForbidden(verr):
+			volumesScanFailed = true
+			log.V(1).Info("Longhorn Volume list skipped (403) — preserving active gauges", "error", verr)
 		default:
 			volumesScanFailed = true
 			rep.InfraErr(fmt.Errorf("list longhorn volumes for saturation: %w", verr))

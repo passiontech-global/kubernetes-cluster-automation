@@ -199,6 +199,31 @@ func TestLBLocalDrainRaceAuditEnvOverrideAnd403(t *testing.T) {
 		t.Fatalf("expected FAIL when preStop=20s < configured min=25s")
 	}
 
+	// Native sidecar proxy in Spec.InitContainers (RestartPolicy=Always) without preStop must also fail.
+	podNativeSidecar := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "api-sidecar-0", Labels: map[string]string{"app": "api"}},
+		Spec: corev1.PodSpec{
+			TerminationGracePeriodSeconds: ptr.To(int64(45)),
+			InitContainers: []corev1.Container{{
+				Name:          "nginx-sidecar",
+				RestartPolicy: ptr.To(corev1.ContainerRestartPolicyAlways),
+			}},
+			Containers: []corev1.Container{{
+				Name: "api",
+				Lifecycle: &corev1.Lifecycle{
+					PreStop: &corev1.LifecycleHandler{Sleep: &corev1.SleepAction{Seconds: 25}},
+				},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	csSidecar := fake.NewSimpleClientset(svc, podNativeSidecar)
+	dSidecar := probetest.NewDeps(csSidecar, probetest.OpDyn())
+	chkSidecar := NewLBLocalDrainRaceAudit(dSidecar)
+	if res := probetest.Drive(t, t.Context(), dSidecar, chkSidecar); res.Pass {
+		t.Fatal("expected FAIL when native sidecar InitContainer lacks preStop sleep")
+	}
+
 	cs403 := fake.NewSimpleClientset()
 	cs403.PrependReactor("list", "services", func(ktesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "services"}, "", nil)

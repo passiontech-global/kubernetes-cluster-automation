@@ -108,3 +108,45 @@ func TestSafetyVerdictsCrossProcessRoundTripAndFailClosed(t *testing.T) {
 		t.Fatalf("stale healer ActiveStormSignals = %v, want %q", storms, StormSignalSafetyVerdictsStale)
 	}
 }
+
+func TestHydrateSafetyVerdictsUnobservedStatefulQuorumFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+
+	// Fresh auditor before P07 has run its first sweep: Observed == false.
+	auditor := NewPolicy()
+	payload, err := auditor.MarshalSafetyVerdicts(now, nil)
+	if err != nil {
+		t.Fatalf("MarshalSafetyVerdicts: %v", err)
+	}
+
+	healer := NewPolicy()
+	healer.RequireCrossProcessSafety(15 * time.Minute)
+	if err := healer.HydrateSafetyVerdicts(payload, now); err != nil {
+		t.Fatalf("HydrateSafetyVerdicts: %v", err)
+	}
+
+	// Must NOT fabricate Safe=true before auditor observes P07!
+	safe, reasons := healer.IsStatefulDrainSafeAt(now.Add(10*time.Second), 15*time.Minute)
+	if safe {
+		t.Fatalf("unobserved StatefulQuorum must fail closed, got safe=true reasons=%v", reasons)
+	}
+	if !slices.Contains(reasons, ReasonStatefulQuorumUnobserved) {
+		t.Fatalf("reasons = %v, want %q", reasons, ReasonStatefulQuorumUnobserved)
+	}
+
+	// Once auditor runs P07 and publishes Safe=true, healer unblocks.
+	obsAt := now.Add(time.Minute)
+	auditor.SetStatefulDrainSafe(true, nil, obsAt)
+	obsPayload, err := auditor.MarshalSafetyVerdicts(obsAt, nil)
+	if err != nil {
+		t.Fatalf("MarshalSafetyVerdicts(observed): %v", err)
+	}
+	if err := healer.HydrateSafetyVerdicts(obsPayload, obsAt); err != nil {
+		t.Fatalf("HydrateSafetyVerdicts(observed): %v", err)
+	}
+	if safe, reasons := healer.IsStatefulDrainSafeAt(obsAt.Add(5*time.Second), 15*time.Minute); !safe || len(reasons) != 0 {
+		t.Fatalf("observed Safe=true StatefulDrainSafeAt = (%v, %v), want (true, nil)", safe, reasons)
+	}
+}

@@ -227,7 +227,7 @@ func (c *distCSILockGuardCheck) scanCephClusterHealth(
 				if strings.HasPrefix(strings.ToUpper(s.Label("name")), "MDS_TRIM") {
 					return s.Value > 0
 				}
-				return s.Value > distCSICephMDSStraysThreshold || s.Value > 0
+				return s.Value > distCSICephMDSStraysThreshold
 			},
 			defaultNS, defaultCluster, distCSICephReasonMDSTrimLag,
 			func(ns, cluster string, v float64) string {

@@ -81,6 +81,22 @@ func TestP1StalledDeploymentNamespaceAndHelmOwnershipGuards(t *testing.T) {
 		if got, refuse, err := u.stalledDeployment(ctx, hrWithStallMessage("upgrade retries exhausted")); err != nil || got != nil || refuse == "" {
 			t.Fatalf("fallback scan = (%v, %q, %v), want refusal", got, refuse, err)
 		}
+		// Bare managed-by=Helm without meta.helm.sh/release-* or matching app.kubernetes.io/instance -> refused!
+		bareHelm := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "onepassword",
+				Name:      "unrelated-helm",
+				Labels:    map[string]string{"app.kubernetes.io/managed-by": "Helm"},
+			},
+		}
+		if helmDeploymentOwnedByRelease(bareHelm, "onepassword-connect", "onepassword") {
+			t.Fatal("bare managed-by=Helm without release metadata or matching instance must be rejected")
+		}
+		// Explicit managed-by=Helm + app.kubernetes.io/instance == releaseName -> accepted.
+		bareHelm.Labels["app.kubernetes.io/instance"] = "onepassword-connect"
+		if !helmDeploymentOwnedByRelease(bareHelm, "onepassword-connect", "onepassword") {
+			t.Fatal("managed-by=Helm with matching app.kubernetes.io/instance must be accepted")
+		}
 	})
 }
 

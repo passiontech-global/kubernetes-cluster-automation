@@ -201,17 +201,27 @@ func TestCELMAPReinvocationBreakerTripProtectAndAutoRestore(t *testing.T) {
 	}
 	var s Sweeper
 
-	// Sweep 1: map-a overlaps map-protected/map-allowlisted AND PromQL reports cost/eval errors on map-a.
-	// map-a must trip IfNeeded -> Never; protected & allowlisted policies must stay IfNeeded!
+	// Sweep 1: fault first observed — must wait for tripWindow before tripping!
 	if err := s.Sweep(t.Context(), g.TakeSnapshot(t.Context())); err != nil {
 		t.Fatalf("Sweep 1: %v", err)
 	}
 	gotA, _ := cs.AdmissionregistrationV1().MutatingAdmissionPolicies().Get(t.Context(), "map-a", metav1.GetOptions{})
+	if gotA.Spec.ReinvocationPolicy != admissionv1.IfNeededReinvocationPolicy {
+		t.Fatalf("map-a tripped prematurely before tripWindow: got %q", gotA.Spec.ReinvocationPolicy)
+	}
+
+	// Sweep 2 (past tripWindow): map-a overlaps map-protected/map-allowlisted AND PromQL reports cost/eval errors on map-a.
+	// map-a must trip IfNeeded -> Never; protected & allowlisted policies must stay IfNeeded!
+	now = now.Add(s.effTripWindow() + time.Minute)
+	if err := s.Sweep(t.Context(), g.TakeSnapshot(t.Context())); err != nil {
+		t.Fatalf("Sweep 2: %v", err)
+	}
+	gotA, _ = cs.AdmissionregistrationV1().MutatingAdmissionPolicies().Get(t.Context(), "map-a", metav1.GetOptions{})
 	if gotA.Spec.ReinvocationPolicy != admissionv1.NeverReinvocationPolicy {
 		t.Fatalf("map-a reinvocationPolicy = %q, want Never", gotA.Spec.ReinvocationPolicy)
 	}
-	if gotA.Annotations[celMAPReinvocationBrokenAnno] == "" {
-		t.Fatal("expected celMAPReinvocationBrokenAnno stamped on map-a")
+	if gotA.Annotations[kube.AnnoCircuitBrokenCELReinvocation] == "" {
+		t.Fatal("expected AnnoCircuitBrokenCELReinvocation stamped on map-a")
 	}
 	if got := promtestutil.ToFloat64(celMAPReinvocationBrokenGauge.WithLabelValues("map-a")); got != 1 {
 		t.Fatalf("broken gauge for map-a = %v, want 1", got)
@@ -232,7 +242,7 @@ func TestCELMAPReinvocationBreakerTripProtectAndAutoRestore(t *testing.T) {
 	// Clean sweep 1 (streak=1 < 2): still broken.
 	now = now.Add(5 * time.Minute)
 	if err := s.Sweep(t.Context(), g.TakeSnapshot(t.Context())); err != nil {
-		t.Fatalf("Sweep 2: %v", err)
+		t.Fatalf("Sweep 3: %v", err)
 	}
 	gotA, _ = cs.AdmissionregistrationV1().MutatingAdmissionPolicies().Get(t.Context(), "map-a", metav1.GetOptions{})
 	if gotA.Spec.ReinvocationPolicy != admissionv1.NeverReinvocationPolicy {
@@ -242,14 +252,14 @@ func TestCELMAPReinvocationBreakerTripProtectAndAutoRestore(t *testing.T) {
 	// Clean sweep 2 (streak=2): restores to IfNeeded and clears annotation + broken gauge.
 	now = now.Add(5 * time.Minute)
 	if err := s.Sweep(t.Context(), g.TakeSnapshot(t.Context())); err != nil {
-		t.Fatalf("Sweep 3: %v", err)
+		t.Fatalf("Sweep 4: %v", err)
 	}
 	gotA, _ = cs.AdmissionregistrationV1().MutatingAdmissionPolicies().Get(t.Context(), "map-a", metav1.GetOptions{})
 	if gotA.Spec.ReinvocationPolicy != admissionv1.IfNeededReinvocationPolicy {
 		t.Fatalf("expected map-a auto-restored to IfNeeded, got %q", gotA.Spec.ReinvocationPolicy)
 	}
-	if gotA.Annotations[celMAPReinvocationBrokenAnno] != "" {
-		t.Fatalf("expected celMAPReinvocationBrokenAnno cleared on restore, got %q", gotA.Annotations[celMAPReinvocationBrokenAnno])
+	if gotA.Annotations[kube.AnnoCircuitBrokenCELReinvocation] != "" {
+		t.Fatalf("expected AnnoCircuitBrokenCELReinvocation cleared on restore, got %q", gotA.Annotations[kube.AnnoCircuitBrokenCELReinvocation])
 	}
 	if got := promtestutil.ToFloat64(celMAPReinvocationBrokenGauge.WithLabelValues("map-a")); got != 0 {
 		t.Fatalf("expected broken gauge pruned after restore, got %v", got)

@@ -1721,6 +1721,10 @@
       "value": "passiontech.dev/circuit-broken-cel-policy"
     },
     {
+      "key": "AnnoCircuitBrokenCELReinvocation",
+      "value": "passiontech.dev/circuit-broken-cel-reinvocation"
+    },
+    {
       "key": "AnnoMassPruneGuard",
       "value": "passiontech.dev/mass-prune-guard"
     },

@@ -107,6 +107,9 @@ func (c *ciliumHairpinPolicyAuditCheck) run(ctx context.Context, sc *probefw.Swe
 		return sc.CarryFinish("policy list forbidden (403)")
 	}
 	if len(nps) == 0 && len(cnps) == 0 {
+		if npForbidden || cnpForbidden {
+			return sc.CarryFinish("partial policy list forbidden (403)")
+		}
 		return sc.Finish()
 	}
 
@@ -173,6 +176,19 @@ func (c *ciliumHairpinPolicyAuditCheck) run(ctx context.Context, sc *probefw.Swe
 		}
 	}
 
+	nsLabelsByNS := map[string]labels.Set{}
+	if namespaces, nsErr := sc.Deps.AllNamespaces(ctx); nsErr == nil {
+		for i := range namespaces {
+			ns := &namespaces[i]
+			ls := labels.Set{}
+			for k, v := range ns.Labels {
+				ls[k] = v
+			}
+			ls[corev1.LabelMetadataName] = ns.Name
+			nsLabelsByNS[ns.Name] = ls
+		}
+	}
+
 	npsByNS := map[string][]*networkingv1.NetworkPolicy{}
 	for i := range nps {
 		np := &nps[i]
@@ -218,7 +234,7 @@ func (c *ciliumHairpinPolicyAuditCheck) run(ctx context.Context, sc *probefw.Swe
 			continue
 		}
 
-		blockedBy := hairpinIngressBlockingPolicies(pod, npsByNS[pod.Namespace], cnpsByNS[pod.Namespace])
+		blockedBy := hairpinIngressBlockingPolicies(pod, nsLabelsByNS[pod.Namespace], npsByNS[pod.Namespace], cnpsByNS[pod.Namespace])
 		if len(blockedBy) == 0 {
 			continue
 		}
@@ -242,6 +258,10 @@ func (c *ciliumHairpinPolicyAuditCheck) run(ctx context.Context, sc *probefw.Swe
 		}
 	}
 
+	if npForbidden || cnpForbidden {
+		sc.CarryLedgerWhere("partial policy list forbidden (403)", nil)
+	}
+
 	return sc.Finish()
 }
 
@@ -254,6 +274,7 @@ func networkPolicyAffectsIngress(np *networkingv1.NetworkPolicy) bool {
 
 func hairpinIngressBlockingPolicies(
 	pod *corev1.Pod,
+	nsLabels labels.Set,
 	nsNPs []*networkingv1.NetworkPolicy,
 	nsCNPs []*unstructured.Unstructured,
 ) []string {
@@ -267,7 +288,7 @@ func hairpinIngressBlockingPolicies(
 			continue
 		}
 		selecting = append(selecting, "NetworkPolicy/"+np.Name)
-		if npIngressAllowsSelf(np, podLabels) {
+		if npIngressAllowsSelf(np, pod.Namespace, nsLabels, podLabels) {
 			selfAllowed = true
 		}
 	}
@@ -299,7 +320,14 @@ func hairpinIngressBlockingPolicies(
 	return selecting
 }
 
-func npIngressAllowsSelf(np *networkingv1.NetworkPolicy, podLabels labels.Set) bool {
+func npIngressAllowsSelf(np *networkingv1.NetworkPolicy, podNS string, nsLabels, podLabels labels.Set) bool {
+	effNSLabels := labels.Set{}
+	for k, v := range nsLabels {
+		effNSLabels[k] = v
+	}
+	if podNS != "" && effNSLabels[corev1.LabelMetadataName] == "" {
+		effNSLabels[corev1.LabelMetadataName] = podNS
+	}
 	for i := range np.Spec.Ingress {
 		rule := &np.Spec.Ingress[i]
 		if len(rule.From) == 0 {
@@ -311,14 +339,13 @@ func npIngressAllowsSelf(np *networkingv1.NetworkPolicy, podLabels labels.Set) b
 				continue
 			}
 			if peer.NamespaceSelector != nil {
-				// Without namespace labels we cannot guarantee NamespaceSelector matches self,
-				// unless it is an empty selector `{}` matching all namespaces.
-				if len(peer.NamespaceSelector.MatchLabels) > 0 || len(peer.NamespaceSelector.MatchExpressions) > 0 {
+				nsSel, err := metav1.LabelSelectorAsSelector(peer.NamespaceSelector)
+				if err != nil || !nsSel.Matches(effNSLabels) {
 					continue
 				}
 			}
 			if peer.PodSelector == nil {
-				// Empty NamespaceSelector `{}` with nil PodSelector allows all pods in all namespaces.
+				// NamespaceSelector matched self namespace with nil PodSelector -> allows all pods in self namespace.
 				if peer.NamespaceSelector != nil {
 					return true
 				}

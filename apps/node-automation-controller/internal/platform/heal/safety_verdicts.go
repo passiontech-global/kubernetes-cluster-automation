@@ -29,6 +29,10 @@ const (
 	// ReasonSafetyVerdictsStale is the canonical fail-closed reason used when
 	// -mode=healer cannot read fresh cross-process safety verdicts from auditor.
 	ReasonSafetyVerdictsStale = "cross_process_safety_verdicts_stale"
+	// ReasonStatefulQuorumUnobserved is the fail-closed reason used when
+	// -mode=auditor published safety verdicts before P07
+	// (stateful-quorum-maintenance-gate) has completed its first sweep.
+	ReasonStatefulQuorumUnobserved = "stateful_quorum_unobserved"
 	// StormSignalSafetyVerdictsStale pauses RecoveryPacer waves in -mode=healer
 	// when cross-process safety verdicts are stale or unreadable.
 	StormSignalSafetyVerdictsStale = "safety-verdicts-stale"
@@ -229,7 +233,8 @@ func (p *Policy) HydrateSafetyVerdicts(data []byte, now time.Time) error {
 
 	pubAt := time.Unix(0, env.PublishedAt).UTC()
 
-	// 1. StatefulQuorumGate
+	// 1. StatefulQuorumGate: never fabricate Safe=true before auditor's P07
+	// sweep has actually observed stateful quorum state.
 	if env.StatefulQuorum.Observed {
 		sqAt := pubAt
 		if env.StatefulQuorum.UpdatedAt > 0 {
@@ -237,7 +242,7 @@ func (p *Policy) HydrateSafetyVerdicts(data []byte, now time.Time) error {
 		}
 		p.statefulQuorum.Set(env.StatefulQuorum.Safe, env.StatefulQuorum.Reasons, sqAt)
 	} else {
-		p.statefulQuorum.Set(true, nil, pubAt)
+		p.statefulQuorum.Set(false, []string{ReasonStatefulQuorumUnobserved}, pubAt)
 	}
 
 	// 2. RegistryAuthFreeze

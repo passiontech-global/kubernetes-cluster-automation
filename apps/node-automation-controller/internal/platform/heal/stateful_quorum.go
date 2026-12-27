@@ -108,18 +108,24 @@ func (p *Policy) IsStatefulDrainSafe() (bool, []string) {
 	if !p.IsCrossProcessSafetyFresh(time.Now()) {
 		return false, []string{ReasonSafetyVerdictsStale}
 	}
+	if p.CrossProcessSafetyRequired() && !p.StatefulQuorumGate().Status().Observed {
+		return false, []string{ReasonStatefulQuorumUnobserved}
+	}
 	return p.StatefulQuorumGate().IsSafe()
 }
 
 // IsStatefulDrainSafeAt reports whether p considers stateful workloads
 // drain-safe at now within maxAge, failing closed when cross-process safety
-// verdicts are required (-mode=healer) and stale or unreadable.
+// verdicts are required (-mode=healer) and stale, unreadable, or unobserved.
 func (p *Policy) IsStatefulDrainSafeAt(now time.Time, maxAge time.Duration) (bool, []string) {
 	if now.IsZero() {
 		now = time.Now()
 	}
 	if !p.IsCrossProcessSafetyFresh(now) {
 		return false, []string{ReasonSafetyVerdictsStale}
+	}
+	if p.CrossProcessSafetyRequired() && !p.StatefulQuorumGate().Status().Observed {
+		return false, []string{ReasonStatefulQuorumUnobserved}
 	}
 	return p.StatefulQuorumGate().IsSafeAt(now, maxAge)
 }

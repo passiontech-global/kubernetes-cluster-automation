@@ -50,6 +50,7 @@ const (
 	etcdWALFsyncP99ThresholdSecs     = 0.100 // 100ms
 	etcdLeaderChangesThreshold       = 3.0
 	etcdLearnerMinAge                = 15 * time.Minute
+	etcdMVCCCompactionMinStallAge    = 15 * time.Minute
 	etcdEventCooldown                = 30 * time.Minute
 	etcdMaxEventsSweep               = 20
 	etcdEventReason                  = "EtcdClusterIssue"
@@ -109,8 +110,11 @@ func init() {
 }
 
 type etcdCompactionTrack struct {
-	lastKeys    float64
-	stallCycles int
+	lastKeys       float64
+	firstSeen      time.Time
+	initialDBBytes float64
+	hasDBBytes     bool
+	stallCycles    int
 }
 
 type etcdClusterHealthGuardCheck struct {
@@ -416,7 +420,7 @@ func (c *etcdClusterHealthGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 					if compQ.Err != nil {
 						mvccCompactionRep.CarryLedger(&c.mvccCompactionEmitted, CheckNameEtcdClusterHealthGuard)
 					} else {
-						c.observeMVCCCompactionLag(ctx, em, compQ.Samples, &mvccCompactionRep)
+						c.observeMVCCCompactionLag(ctx, sc, em, compQ.Samples, dbStats, &mvccCompactionRep, now)
 					}
 					noLeaderQ := swQuorum.At(0)
 					upQ := swQuorum.At(1)
@@ -544,9 +548,12 @@ func (c *etcdClusterHealthGuardCheck) run(ctx context.Context, sc *probefw.Sweep
 
 func (c *etcdClusterHealthGuardCheck) observeMVCCCompactionLag(
 	ctx context.Context,
+	sc *probefw.SweepContext,
 	em *k8sevents.EventEmitter,
 	samples []promq.Sample,
+	dbStats map[string]*etcdMemberDBStats,
 	rep *probefw.SweepReport,
+	now time.Time,
 ) {
 	if c.compactionTrack == nil {
 		c.compactionTrack = map[string]*etcdCompactionTrack{}
@@ -559,17 +566,37 @@ func (c *etcdClusterHealthGuardCheck) observeMVCCCompactionLag(
 		cluster, member := extractEtcdIdentity(s)
 		key := cluster + "/" + member
 		live[key] = true
+		var curDBBytes float64
+		var curHasDB bool
+		if st := dbStats[key]; st != nil && st.hasTot && !math.IsNaN(st.total) && !math.IsInf(st.total, 0) {
+			curDBBytes = st.total
+			curHasDB = true
+		}
 		tr := c.compactionTrack[key]
 		if tr == nil || s.Value != tr.lastKeys {
 			c.compactionTrack[key] = &etcdCompactionTrack{
-				lastKeys:    s.Value,
-				stallCycles: 1,
+				lastKeys:       s.Value,
+				firstSeen:      now,
+				initialDBBytes: curDBBytes,
+				hasDBBytes:     curHasDB,
+				stallCycles:    1,
 			}
 			continue
 		}
+		if !tr.hasDBBytes && curHasDB {
+			tr.initialDBBytes = curDBBytes
+			tr.hasDBBytes = true
+		}
 		tr.stallCycles++
-		if tr.stallCycles >= etcdMVCCCompactionStallCycles {
+		stalledFor := now.Sub(tr.firstSeen)
+		dbGrew := tr.hasDBBytes && curHasDB && curDBBytes > tr.initialDBBytes
+		if tr.stallCycles >= etcdMVCCCompactionStallCycles &&
+			stalledFor >= etcdMVCCCompactionMinStallAge &&
+			dbGrew {
+			msg := fmt.Sprintf("etcd cluster %q member %q MVCC compaction lag warning: etcd_debugging_mvcc_db_compaction_keys_total stalled at %.0f for %s (%d cycles) while DB grew %.0fB -> %.0fB",
+				cluster, member, s.Value, stalledFor.Truncate(time.Second), tr.stallCycles, tr.initialDBBytes, curDBBytes)
 			rep.Flag(etcdMVCCCompactionLagGauge, key, []string{cluster, member})
+			sc.Report.Find(msg)
 			em.Emit(ctx, "etcd.mvcc.compaction."+key, k8sevents.WarningEvent{
 				Namespace: etcdEventNamespace,
 				Regarding: corev1.ObjectReference{
@@ -578,8 +605,7 @@ func (c *etcdClusterHealthGuardCheck) observeMVCCCompactionLag(
 					Name:       etcdEventNamespace,
 				},
 				Reason: etcdMVCCCompactionLagEventReason,
-				Note: fmt.Sprintf("etcd cluster %q member %q MVCC compaction lag warning: etcd_debugging_mvcc_db_compaction_keys_total stalled at %.0f for %d consecutive cycles",
-					cluster, member, s.Value, tr.stallCycles),
+				Note:   msg,
 			})
 		}
 	}

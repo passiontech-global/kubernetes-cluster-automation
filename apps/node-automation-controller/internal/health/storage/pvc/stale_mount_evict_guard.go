@@ -30,6 +30,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -276,7 +277,9 @@ func (c *staleMountEvictCheck) run(ctx context.Context, sc *probefw.SweepContext
 	if corrErr != nil {
 		sc.Log.Info("WARN: stale-mount-evict-guard fleet fault correlator failed — halting evictions (fail closed)",
 			"error", corrErr)
-		sc.Report.InfraErr(fmt.Errorf("fleet fault correlator: %w", corrErr))
+		if !apierrors.IsForbidden(corrErr) {
+			sc.Report.InfraErr(fmt.Errorf("fleet fault correlator: %w", corrErr))
+		}
 		return sc.Finish()
 	}
 	nodeByName := make(map[string]*corev1.Node, len(nodes))

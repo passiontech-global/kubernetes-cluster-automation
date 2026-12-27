@@ -323,14 +323,28 @@ func TestPVCAutoExpandRawHeadroomFailClosedCephVetoAndExt4InodeStagnation(t *tes
 		}
 		inodesTotal = 101000.0
 
-		// Advance past 6h cooldown (+7h): must detect ext4_inode_stagnation, escalate, emit Event, and VETO 2nd expansion!
+		// Sweep 3 (+14m, 2m after expand): capacity grew, settles clock starts;
+		// must NOT latch immediately before 5m settle delay.
+		probetest.FreezeNow(d, base.Add(14*time.Minute))
+		if res := probetest.Drive(t, t.Context(), d, chk); strings.Contains(res.Why, pvcInodeStagnationReasonLabel) {
+			t.Fatalf("must not latch ext4_inode_stagnation before post-resize settle delay, got %+v", res)
+		}
+
+		// Sweep 4 (+20m, 6m after settle): 1st settled stagnation sweep (need >=2).
+		probetest.FreezeNow(d, base.Add(20*time.Minute))
+		if res := probetest.Drive(t, t.Context(), d, chk); strings.Contains(res.Why, pvcInodeStagnationReasonLabel) {
+			t.Fatalf("must require >=2 settled sweeps before latching ext4_inode_stagnation, got %+v", res)
+		}
+
+		// Sweep 5: Advance past 6h cooldown (+7h): 2nd settled sweep latches
+		// ext4_inode_stagnation, escalates ONCE, emits Event, and VETOES 2nd inode-only expansion!
 		probetest.FreezeNow(d, base.Add(7*time.Hour))
 		res := probetest.Drive(t, t.Context(), d, chk)
 		if res.Pass || !strings.Contains(res.Why, pvcInodeStagnationReasonLabel) {
 			t.Fatalf("expected ext4_inode_stagnation finding, got %+v", res)
 		}
 		if patchCount.Load() != 1 {
-			t.Fatalf("ext4_inode_stagnation must veto further expansions, got %d patches", patchCount.Load())
+			t.Fatalf("ext4_inode_stagnation must veto further inode-only expansions, got %d patches", patchCount.Load())
 		}
 		if got := testutil.ToFloat64(pvcInodeStagnationGauge.WithLabelValues("apps", "ext4-pvc", pvcInodeStagnationReasonLabel)); got != 1 {
 			t.Fatalf("pvcInodeStagnationGauge = %v, want 1", got)
@@ -342,6 +356,25 @@ func TestPVCAutoExpandRawHeadroomFailClosedCephVetoAndExt4InodeStagnation(t *tes
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("timed out waiting for ext4_inode_stagnation escalation")
+		}
+		// Sweep 6 (+7h2m): escalation must be deduped (no second escalation).
+		probetest.FreezeNow(d, base.Add(7*time.Hour+2*time.Minute))
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		select {
+		case ev := <-escCh:
+			t.Fatalf("unexpected duplicate escalation on subsequent sweep: %+v", ev)
+		case <-time.After(150 * time.Millisecond):
+		}
+
+		// Sweep 7 (+7h5m): once total inodes grow >=5% (106000 >= 105000), baseline clears and gauge resets!
+		inodesTotal = 106000.0
+		probetest.FreezeNow(d, base.Add(7*time.Hour+5*time.Minute))
+		resClear := probetest.Drive(t, t.Context(), d, chk)
+		if strings.Contains(resClear.Why, pvcInodeStagnationReasonLabel) {
+			t.Fatalf("expected ext4_inode_stagnation to clear after inode growth, got %+v", resClear)
+		}
+		if got := testutil.ToFloat64(pvcInodeStagnationGauge.WithLabelValues("apps", "ext4-pvc", pvcInodeStagnationReasonLabel)); got != 0 {
+			t.Fatalf("pvcInodeStagnationGauge after recovery = %v, want 0", got)
 		}
 		evList, _ := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 		foundEvent := false

@@ -489,6 +489,7 @@ func run(sigCtx context.Context, args []string) error {
 		defer dcancel()
 		shared.ShutdownTargetBreaker(dctx)
 		shared.ShutdownPartitionGuard(dctx)
+		shared.ShutdownGlobalDisruptionBudget(dctx)
 		heal.ShutdownEscalation(dctx)
 	}()
 

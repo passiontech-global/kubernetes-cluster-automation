@@ -124,11 +124,16 @@ func (s *circuitSweep) runJobs(ctx context.Context) {
 		// payloads stay gated under the duty-prefixed circuit_sweep/
 		// keyspace inside PatchObject (after dry-run checks).
 		var fluxKind, fluxKey string
+		patchCtx := ctx
 		if !emergencyPatch(payload) && !recoveryPatch(payload) {
 			fluxKind = job.Kind
 			fluxKey = "circuit_sweep/" + job.Kind + "/" + job.Name
+		} else {
+			// Tier-0 emergency fail-open / recovery flip must never be
+			// suppressed by managedFields revert-war enforcement.
+			patchCtx = heal.WithTier0Emergency(ctx)
 		}
-		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		executed, err := heal.PatchObject(patchCtx, heal.MutationOpts{
 			CS:       s.g.CS,
 			Obj:      job.Object,
 			Action:   "circuit-breaker-patch",

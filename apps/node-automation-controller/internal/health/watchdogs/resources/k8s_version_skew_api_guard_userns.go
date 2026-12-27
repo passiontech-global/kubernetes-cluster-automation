@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -35,6 +36,7 @@ const (
 	userNSMinCRIOMinor       = 28
 	userNSMinKernelMajor     = 6
 	userNSMinKernelMinor     = 3
+	userNSIDMapEventLookback = 30 * time.Minute
 )
 
 func parseLowerCommaSet(raw string) map[string]bool {
@@ -87,8 +89,13 @@ func (c *k8sVersionSkewAPIGuardCheck) scanUserNSCompat(
 	}
 
 	findings := evaluateUserNSCompat(pods, nodes)
-	storageFindings := c.evaluateUserNSStorageIDMap(ctx, sc, userNSPods)
+	storageFindings, storageDegraded := c.evaluateUserNSStorageIDMap(ctx, sc, userNSPods)
 	findings = append(findings, storageFindings...)
+	if storageDegraded {
+		skewRep.CarryLedgerTo(&c.skewEmitted, "userns storage idmap list unavailable", &sc.Report, func(_ string, lv []string) bool {
+			return len(lv) >= 2 && lv[1] == skewReasonUserNSStorageIDMapIncompat
+		})
+	}
 	slices.SortFunc(findings, func(a, b userNSCompatFinding) int {
 		if x := cmp.Compare(a.node, b.node); x != 0 {
 			return x
@@ -249,7 +256,7 @@ func (c *k8sVersionSkewAPIGuardCheck) evaluateUserNSStorageIDMap(
 	ctx context.Context,
 	sc *probefw.SweepContext,
 	userNSPods []*corev1.Pod,
-) []userNSCompatFinding {
+) ([]userNSCompatFinding, bool) {
 	nonIDMap := c.activeNonIDMapProvisioners()
 
 	needsPVC := false
@@ -269,20 +276,27 @@ func (c *k8sVersionSkewAPIGuardCheck) evaluateUserNSStorageIDMap(
 	pvByName := map[string]*corev1.PersistentVolume{}
 	scByName := map[string]*storagev1.StorageClass{}
 	defaultSC := ""
+	degraded := false
 	if needsPVC {
 		if pvcs, err := sc.Deps.AllPVCs(ctx); err == nil {
 			for i := range pvcs {
 				pvcByKey[pvcs[i].Namespace+"/"+pvcs[i].Name] = &pvcs[i]
 			}
-		} else if !apierrors.IsForbidden(err) {
-			sc.Log.V(1).Info("userns MOUNT_ATTR_IDMAP audit: PVC list skipped", "error", err)
+		} else {
+			degraded = true
+			if !apierrors.IsForbidden(err) {
+				sc.Log.V(1).Info("userns MOUNT_ATTR_IDMAP audit: PVC list skipped", "error", err)
+			}
 		}
 		if pvs, err := sc.Deps.AllPersistentVolumes(ctx); err == nil {
 			for i := range pvs {
 				pvByName[pvs[i].Name] = &pvs[i]
 			}
-		} else if !apierrors.IsForbidden(err) {
-			sc.Log.V(1).Info("userns MOUNT_ATTR_IDMAP audit: PV list skipped", "error", err)
+		} else {
+			degraded = true
+			if !apierrors.IsForbidden(err) {
+				sc.Log.V(1).Info("userns MOUNT_ATTR_IDMAP audit: PV list skipped", "error", err)
+			}
 		}
 		if scs, err := sc.Deps.AllStorageClasses(ctx); err == nil {
 			for i := range scs {
@@ -291,16 +305,24 @@ func (c *k8sVersionSkewAPIGuardCheck) evaluateUserNSStorageIDMap(
 					defaultSC = scs[i].Name
 				}
 			}
-		} else if !apierrors.IsForbidden(err) {
-			sc.Log.V(1).Info("userns MOUNT_ATTR_IDMAP audit: StorageClass list skipped", "error", err)
+		} else {
+			degraded = true
+			if !apierrors.IsForbidden(err) {
+				sc.Log.V(1).Info("userns MOUNT_ATTR_IDMAP audit: StorageClass list skipped", "error", err)
+			}
 		}
 	}
 
 	idmapEventByPod := map[string]string{}
+	evCutoff := sc.Now.Add(-userNSIDMapEventLookback)
 	if evs, err := sc.Deps.AllEvents(ctx); err == nil {
 		for i := range evs {
 			ev := &evs[i]
 			if ev.Type != corev1.EventTypeWarning || ev.InvolvedObject.Kind != "Pod" {
+				continue
+			}
+			ts := userNSEventTimestamp(ev)
+			if !ts.IsZero() && ts.Before(evCutoff) {
 				continue
 			}
 			if strings.Contains(strings.ToUpper(ev.Message), "MOUNT_ATTR_IDMAP") {
@@ -310,8 +332,11 @@ func (c *k8sVersionSkewAPIGuardCheck) evaluateUserNSStorageIDMap(
 				}
 			}
 		}
-	} else if !apierrors.IsForbidden(err) {
-		sc.Log.V(1).Info("userns MOUNT_ATTR_IDMAP audit: Event list skipped", "error", err)
+	} else {
+		degraded = true
+		if !apierrors.IsForbidden(err) {
+			sc.Log.V(1).Info("userns MOUNT_ATTR_IDMAP audit: Event list skipped", "error", err)
+		}
 	}
 
 	var findings []userNSCompatFinding
@@ -355,7 +380,20 @@ func (c *k8sVersionSkewAPIGuardCheck) evaluateUserNSStorageIDMap(
 			detail: strings.Join(reasons, "; "),
 		})
 	}
-	return findings
+	return findings, degraded
+}
+
+func userNSEventTimestamp(ev *corev1.Event) time.Time {
+	if !ev.LastTimestamp.IsZero() {
+		return ev.LastTimestamp.Time
+	}
+	if !ev.EventTime.IsZero() {
+		return ev.EventTime.Time
+	}
+	if !ev.FirstTimestamp.IsZero() {
+		return ev.FirstTimestamp.Time
+	}
+	return ev.CreationTimestamp.Time
 }
 
 func hasPodVolumeDevices(p *corev1.Pod) bool {
@@ -410,7 +448,12 @@ func pvcNonIDMapProvisioner(
 		}
 	}
 	scName := ""
-	if pvc.Spec.StorageClassName != nil && *pvc.Spec.StorageClassName != "" {
+	if pvc.Spec.StorageClassName != nil {
+		if *pvc.Spec.StorageClassName == "" {
+			// Explicit empty StorageClassName binds to a static PV; do not fall
+			// back to the cluster default StorageClass.
+			return "", false
+		}
 		scName = *pvc.Spec.StorageClassName
 	} else if ann := pvc.Annotations["volume.beta.kubernetes.io/storage-class"]; ann != "" {
 		scName = ann

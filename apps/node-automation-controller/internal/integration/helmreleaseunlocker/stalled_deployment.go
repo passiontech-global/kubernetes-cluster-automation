@@ -26,14 +26,15 @@ import (
 const (
 	helmReleaseNamespaceAnno = "meta.helm.sh/release-namespace"
 	k8sManagedByLabel        = "app.kubernetes.io/managed-by"
+	k8sInstanceLabel         = "app.kubernetes.io/instance"
 )
 
 // helmDeploymentOwnedByRelease verifies that dep lives in releaseNS and carries
-// Helm release ownership metadata matching (releaseName, releaseNS) — preventing
-// a crafted HR condition message or ambiguous namespace scan from scaling down
-// an unrelated Deployment.
+// explicit Helm release ownership metadata matching (releaseName, releaseNS) —
+// preventing a crafted HR condition message or ambiguous namespace scan from
+// scaling down an unrelated Deployment in the same namespace.
 func helmDeploymentOwnedByRelease(dep *appsv1.Deployment, releaseName, releaseNS string) bool {
-	if dep == nil || dep.Namespace != releaseNS {
+	if dep == nil || dep.Namespace != releaseNS || releaseName == "" {
 		return false
 	}
 	relName := dep.Annotations[helmReleaseNameLabel]
@@ -53,7 +54,7 @@ func helmDeploymentOwnedByRelease(dep *appsv1.Deployment, releaseName, releaseNS
 	if relName == releaseName && relNS == releaseNS {
 		return true
 	}
-	return dep.Labels[k8sManagedByLabel] == "Helm"
+	return dep.Labels[k8sManagedByLabel] == "Helm" && dep.Labels[k8sInstanceLabel] == releaseName
 }
 
 // stalledDeployment resolves which Deployment helm was waiting on.

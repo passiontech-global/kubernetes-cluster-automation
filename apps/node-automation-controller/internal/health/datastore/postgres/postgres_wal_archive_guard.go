@@ -404,6 +404,16 @@ func (p *postgresWALArchiveGuardCheck) run(ctx context.Context, sc *probefw.Swee
 			sc.Report.Carry(k, lv)
 			sc.Report.Find(k + " (carried — pod list forbidden)")
 		}
+	} else if s.crForbidden {
+		for k, lv := range sc.Last() {
+			if _, fresh := s.findings[k]; fresh {
+				continue
+			}
+			if len(lv) >= 3 && lv[2] == "archive_condition" {
+				sc.Report.Carry(k, lv)
+				sc.Report.Find(k + " (carried — postgres CR list forbidden)")
+			}
+		}
 	}
 	nextPromEmitted := maps.Clone(s.promKeys)
 	if s.promSlotDegraded || s.promVolumeDegraded {

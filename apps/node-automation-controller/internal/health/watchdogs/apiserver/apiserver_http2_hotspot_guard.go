@@ -106,10 +106,14 @@ func runAPIServerHTTP2HotspotGuard(ctx context.Context, sc *probefw.SweepContext
 		},
 	})
 	if !sw.OK() {
+		// Preserve FirstSeenLedger across transient Prometheus outages so the
+		// 15m persistence timer is not reset on a brief scrape/Prom flap.
+		sc.TrackFirstSeen(apiserverHTTP2SignalRequestRate)
+		sc.TrackFirstSeen(apiserverHTTP2SignalLongRunning)
 		return sc.Finish()
 	}
 
-	readyIPs := readyAPIServerBackendIPs(ctx, sc.Deps)
+	readyBackends := readyAPIServerBackends(ctx, sc.Deps)
 
 	type signalSpec struct {
 		name  string
@@ -130,7 +134,7 @@ func runAPIServerHTTP2HotspotGuard(ctx context.Context, sc *probefw.SweepContext
 			sc.TrackFirstSeen(sig.name)
 			continue
 		}
-		skewed, ratio, hotInst, coldInst, maxVal, minVal := evaluateBackendSkew(qRes.Samples, readyIPs, sig.floor)
+		skewed, ratio, hotInst, coldInst, maxVal, minVal := evaluateBackendSkew(qRes.Samples, readyBackends, sig.floor)
 		if !skewed {
 			continue
 		}
@@ -159,42 +163,90 @@ func runAPIServerHTTP2HotspotGuard(ctx context.Context, sc *probefw.SweepContext
 	return sc.Finish()
 }
 
-func readyAPIServerBackendIPs(ctx context.Context, d *probefw.Deps) map[string]bool {
+type readyAPIServerBackend struct {
+	canonical string
+	aliases   map[string]bool
+}
+
+func readyAPIServerBackends(ctx context.Context, d *probefw.Deps) []readyAPIServerBackend {
 	if d == nil || d.CS == nil {
 		return nil
 	}
-	ready := map[string]bool{}
-	if slices, err := d.EndpointSlicesForService(ctx, "default", "kubernetes"); err == nil {
-		for i := range slices {
-			for _, ep := range slices[i].Endpoints {
+	byCanonical := map[string]*readyAPIServerBackend{}
+	addBackend := func(canonical string, aliases ...string) {
+		if canonical == "" {
+			return
+		}
+		b := byCanonical[canonical]
+		if b == nil {
+			b = &readyAPIServerBackend{
+				canonical: canonical,
+				aliases:   map[string]bool{canonical: true},
+			}
+			byCanonical[canonical] = b
+		}
+		for _, a := range aliases {
+			if a != "" {
+				b.aliases[a] = true
+			}
+		}
+	}
+
+	if epSlices, err := d.EndpointSlicesForService(ctx, "default", "kubernetes"); err == nil {
+		for i := range epSlices {
+			for _, ep := range epSlices[i].Endpoints {
 				if ep.Conditions.Ready != nil && !*ep.Conditions.Ready {
 					continue
 				}
+				var nodeName, targetName string
+				if ep.NodeName != nil {
+					nodeName = *ep.NodeName
+				}
+				if ep.TargetRef != nil {
+					targetName = ep.TargetRef.Name
+				}
 				for _, addr := range ep.Addresses {
 					if addr != "" {
-						ready[addr] = true
+						addBackend(addr, nodeName, targetName)
 					}
 				}
 			}
 		}
 	}
-	if len(ready) > 0 {
-		return ready
-	}
 	if pods, err := d.PodsIn(ctx, "kube-system"); err == nil {
 		for _, p := range pods {
-			if p.DeletionTimestamp != nil || p.Status.PodIP == "" || !kube.PodReadyCond(p) {
+			if p.DeletionTimestamp != nil || !kube.PodReadyCond(p) {
 				continue
 			}
-			if p.Labels["component"] == "kube-apiserver" || strings.HasPrefix(p.Name, "kube-apiserver") {
-				ready[p.Status.PodIP] = true
+			if p.Labels["component"] != "kube-apiserver" && !strings.HasPrefix(p.Name, "kube-apiserver") {
+				continue
+			}
+			canonical := cmp.Or(p.Status.PodIP, p.Name)
+			if canonical == "" {
+				continue
+			}
+			// Enrich existing EndpointSlice backend matched by PodIP/NodeName, or add pod backend.
+			if b, ok := byCanonical[p.Status.PodIP]; ok {
+				b.aliases[p.Name] = true
+				if p.Spec.NodeName != "" {
+					b.aliases[p.Spec.NodeName] = true
+				}
+			} else if len(byCanonical) == 0 {
+				addBackend(canonical, p.Status.PodIP, p.Name, p.Spec.NodeName)
 			}
 		}
 	}
-	if len(ready) == 0 {
+	if len(byCanonical) == 0 {
 		return nil
 	}
-	return ready
+	out := make([]readyAPIServerBackend, 0, len(byCanonical))
+	for _, b := range byCanonical {
+		out = append(out, *b)
+	}
+	slices.SortFunc(out, func(a, b readyAPIServerBackend) int {
+		return cmp.Compare(a.canonical, b.canonical)
+	})
+	return out
 }
 
 type backendSample struct {
@@ -202,10 +254,22 @@ type backendSample struct {
 	value    float64
 }
 
-func evaluateBackendSkew(samples []promq.Sample, readyIPs map[string]bool, floor float64) (
+func evaluateBackendSkew(samples []promq.Sample, readyBackends []readyAPIServerBackend, floor float64) (
 	skewed bool, ratio float64, hotInst, coldInst string, maxVal, minVal float64,
 ) {
-	byInst := map[string]float64{}
+	allByInst := map[string]float64{}
+	filteredByInst := map[string]float64{}
+	matchedBackendIdx := map[int]bool{}
+
+	matchBackend := func(host string) int {
+		for i := range readyBackends {
+			if readyBackends[i].aliases[host] {
+				return i
+			}
+		}
+		return -1
+	}
+
 	for _, s := range samples {
 		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value < 0 {
 			continue
@@ -214,10 +278,32 @@ func evaluateBackendSkew(samples []promq.Sample, readyIPs map[string]bool, floor
 		if inst == "" {
 			continue
 		}
-		if len(readyIPs) > 0 && !readyIPs[instanceHost(inst)] {
-			continue
+		allByInst[inst] += s.Value
+		if len(readyBackends) > 0 {
+			host := instanceHost(inst)
+			idx := matchBackend(host)
+			if idx < 0 {
+				if podLbl := s.Label("pod"); podLbl != "" {
+					idx = matchBackend(podLbl)
+				}
+			}
+			if idx >= 0 {
+				filteredByInst[inst] += s.Value
+				matchedBackendIdx[idx] = true
+			}
 		}
-		byInst[inst] += s.Value
+	}
+
+	byInst := allByInst
+	if len(readyBackends) > 0 && len(filteredByInst) > 0 {
+		byInst = filteredByInst
+		// Seed missing Ready backends as 0 so 100%-vs-0% single-backend HTTP/2
+		// pinning is still detected when idle backends emit no series.
+		for i := range readyBackends {
+			if !matchedBackendIdx[i] {
+				byInst[readyBackends[i].canonical] = 0
+			}
+		}
 	}
 	if len(byInst) < 2 {
 		return false, 0, "", "", 0, 0

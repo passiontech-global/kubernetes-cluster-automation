@@ -201,8 +201,17 @@ func (c *configFanoutStampedeAuditCheck) run(ctx context.Context, sc *probefw.Sw
 		}
 	}
 
+	// Skip low-fanout objects before issuing live GetConfigMap/GetSecret calls
+	// so single-node Secrets/ConfigMaps never cause 400 GETs/sweep. Both
+	// rv_churn (>=20 nodes) and >50MiB size_fanout (under etcd's 1.5MiB object
+	// limit, ~35+ nodes) are unreachable below this floor.
+	const configFanoutCandidateMinNodes = 10
+
 	var cmCandidates, secCandidates []configFanoutCandidate
 	for ref, nodeSet := range nodesByRef {
+		if len(nodeSet) < configFanoutCandidateMinNodes {
+			continue
+		}
 		cand := configFanoutCandidate{ref: ref, nodes: len(nodeSet)}
 		if ref.kind == "ConfigMap" {
 			cmCandidates = append(cmCandidates, cand)
@@ -232,12 +241,10 @@ func (c *configFanoutStampedeAuditCheck) run(ctx context.Context, sc *probefw.Sw
 		c.rvTrack = map[configFanoutRef]*configFanoutRVTrack{}
 	}
 	liveRefs := map[configFanoutRef]bool{}
-	carryRef := func(ref configFanoutRef) {
-		for k, lv := range sc.Last() {
-			if len(lv) >= 3 && lv[0] == ref.kind && lv[1] == ref.ns && lv[2] == ref.name {
-				sc.Report.Carry(k, lv)
-			}
-		}
+	carryRef := func(ref configFanoutRef, why string) {
+		sc.CarryLedgerWhere(why, func(_ string, lv []string) bool {
+			return len(lv) >= 3 && lv[0] == ref.kind && lv[1] == ref.ns && lv[2] == ref.name
+		})
 	}
 
 	now := sc.Now
@@ -295,12 +302,12 @@ func (c *configFanoutStampedeAuditCheck) run(ctx context.Context, sc *probefw.Sw
 			}
 			if apierrors.IsForbidden(gerr) {
 				sc.Log.V(1).Info("config-fanout audit skipped ConfigMap (403)", "object", cand.ref.ns+"/"+cand.ref.name)
-				carryRef(cand.ref)
+				carryRef(cand.ref, "configmap get forbidden (403)")
 				liveRefs[cand.ref] = true
 				continue
 			}
 			sc.Report.InfraErr(fmt.Errorf("get configmap %s/%s: %w", cand.ref.ns, cand.ref.name, gerr))
-			carryRef(cand.ref)
+			carryRef(cand.ref, "configmap get error")
 			liveRefs[cand.ref] = true
 			continue
 		}
@@ -319,12 +326,12 @@ func (c *configFanoutStampedeAuditCheck) run(ctx context.Context, sc *probefw.Sw
 			}
 			if apierrors.IsForbidden(gerr) {
 				sc.Log.V(1).Info("config-fanout audit skipped Secret (403)", "object", cand.ref.ns+"/"+cand.ref.name)
-				carryRef(cand.ref)
+				carryRef(cand.ref, "secret get forbidden (403)")
 				liveRefs[cand.ref] = true
 				continue
 			}
 			sc.Report.InfraErr(fmt.Errorf("get secret %s/%s: %w", cand.ref.ns, cand.ref.name, gerr))
-			carryRef(cand.ref)
+			carryRef(cand.ref, "secret get error")
 			liveRefs[cand.ref] = true
 			continue
 		}

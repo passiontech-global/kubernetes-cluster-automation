@@ -23,6 +23,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 )
 
 func TestAPIServerHTTP2HotspotGuardSkewPersistenceAndRecovery(t *testing.T) {
@@ -129,6 +130,23 @@ func TestAPIServerHTTP2HotspotGuardSkewPersistenceAndRecovery(t *testing.T) {
 	}
 }
 
+func TestAPIServerHTTP2HotspotHostnameAndIdleZeroBackend(t *testing.T) {
+	// Hostname/node-labeled Prometheus instance matching Ready backend aliases,
+	// with a second Ready backend emitting no series (seeded as 0 -> 100%-vs-0% skew).
+	backends := []readyAPIServerBackend{
+		{canonical: "10.0.0.1", aliases: map[string]bool{"10.0.0.1": true, "cp-1": true, "kube-apiserver-cp-1": true}},
+		{canonical: "10.0.0.2", aliases: map[string]bool{"10.0.0.2": true, "cp-2": true, "kube-apiserver-cp-2": true}},
+	}
+	samples := []promq.Sample{
+		{Metric: map[string]string{"instance": "cp-1:6443"}, Value: 50},
+	}
+	skewed, _, hot, cold, maxV, minV := evaluateBackendSkew(samples, backends, apiserverHTTP2ReqRateFloor)
+	if !skewed || hot != "cp-1:6443" || cold != "10.0.0.2" || maxV != 50 || minV != 0 {
+		t.Fatalf("evaluateBackendSkew hostname+idle = (%v, hot=%q cold=%q max=%v min=%v), want skewed hot=cp-1:6443 cold=10.0.0.2 min=0",
+			skewed, hot, cold, maxV, minV)
+	}
+}
+
 func TestEtcdEarlyBoltDBFragAndMVCCCompactionLag(t *testing.T) {
 	etcdClusterIssueGauge.Reset()
 	etcdBoltDBFragWarnGauge.Reset()
@@ -141,11 +159,12 @@ func TestEtcdEarlyBoltDBFragAndMVCCCompactionLag(t *testing.T) {
 
 	base := time.Date(2026, 12, 27, 11, 0, 0, 0, time.UTC)
 	compactionVal := 12345.0
+	etcd0DBBytes := float64(600 * 1024 * 1024)
 	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
 		switch {
 		case strings.Contains(query, "etcd_mvcc_db_total_size_in_bytes"):
 			return []probetest.PromTestSample{
-				{Labels: map[string]string{"cluster": "main", "member": "etcd-0"}, Value: 600 * 1024 * 1024}, // >512MiB
+				{Labels: map[string]string{"cluster": "main", "member": "etcd-0"}, Value: etcd0DBBytes},      // >512MiB
 				{Labels: map[string]string{"cluster": "main", "member": "etcd-1"}, Value: 256 * 1024 * 1024}, // <512MiB
 			}
 		case strings.Contains(query, "etcd_mvcc_db_total_size_in_use_in_bytes"):
@@ -181,18 +200,29 @@ func TestEtcdEarlyBoltDBFragAndMVCCCompactionLag(t *testing.T) {
 		t.Fatalf("MVCC compaction lag must not fire on cycle 1")
 	}
 
-	// Cycle 2: still stalled (2 cycles) -> not yet.
-	probetest.FreezeNow(d, base.Add(5*time.Minute))
+	// Cycle 2 (+8m): still stalled (2 cycles, <15m) -> not yet.
+	probetest.FreezeNow(d, base.Add(8*time.Minute))
 	_ = probetest.Drive(t, context.Background(), d, chk)
 	if m := probetest.FindMetric(t, "node_automation_etcd_mvcc_compaction_lag", map[string]string{"cluster": "main", "member": "etcd-0"}); m != nil {
-		t.Fatalf("MVCC compaction lag must not fire on cycle 2")
+		t.Fatalf("MVCC compaction lag must not fire on cycle 2 (<15m)")
 	}
 
-	// Cycle 3: stalled across 3 cycles -> fires metric + Warning Event!
-	probetest.FreezeNow(d, base.Add(10*time.Minute))
+	// Cycle 3 (+16m) with FLAT DB size -> must NOT fire without DB growth.
+	probetest.FreezeNow(d, base.Add(16*time.Minute))
 	_ = probetest.Drive(t, context.Background(), d, chk)
+	if m := probetest.FindMetric(t, "node_automation_etcd_mvcc_compaction_lag", map[string]string{"cluster": "main", "member": "etcd-0"}); m != nil {
+		t.Fatalf("MVCC compaction lag must not fire when DB size has not grown")
+	}
+
+	// Cycle 4 (+18m) with DB growth while compaction keys remain stalled -> fires metric, Finding (Pass=false), + Warning Event!
+	etcd0DBBytes = float64(640 * 1024 * 1024)
+	probetest.FreezeNow(d, base.Add(18*time.Minute))
+	resLag := probetest.Drive(t, context.Background(), d, chk)
+	if resLag.Pass || !strings.Contains(resLag.Why, "MVCC compaction lag") {
+		t.Fatalf("expected MVCC compaction lag finding (Pass=false), got %+v", resLag)
+	}
 	if got := testutil.ToFloat64(etcdMVCCCompactionLagGauge.WithLabelValues("main", "etcd-0")); got != 1 {
-		t.Fatalf("expected mvcc compaction lag=1 after 3 stalled cycles, got %v", got)
+		t.Fatalf("expected mvcc compaction lag=1 after >=15m stall with DB growth, got %v", got)
 	}
 	evs, err := cs.EventsV1().Events(etcdEventNamespace).List(context.Background(), metav1.ListOptions{})
 	if err != nil {
@@ -211,9 +241,9 @@ func TestEtcdEarlyBoltDBFragAndMVCCCompactionLag(t *testing.T) {
 		t.Fatalf("expected both EtcdBoltDBFragmentationWarning and EtcdMVCCCompactionLag events, got frag=%v compact=%v", hasFragEv, hasCompactEv)
 	}
 
-	// Cycle 4: compaction counter advances -> gauge clears.
+	// Cycle 5: compaction counter advances -> gauge clears.
 	compactionVal = 20000.0
-	probetest.FreezeNow(d, base.Add(15*time.Minute))
+	probetest.FreezeNow(d, base.Add(22*time.Minute))
 	_ = probetest.Drive(t, context.Background(), d, chk)
 	if m := probetest.FindMetric(t, "node_automation_etcd_mvcc_compaction_lag", map[string]string{"cluster": "main", "member": "etcd-0"}); m != nil {
 		t.Fatalf("expected MVCC compaction lag cleared once counter advances")

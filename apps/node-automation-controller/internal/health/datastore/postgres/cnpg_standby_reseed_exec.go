@@ -170,6 +170,10 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 		p.RefundGrant(ctx, now)
 		return
 	}
+	// Stamp the in-RAM cooldown immediately once pod/PVC deletion succeeded so
+	// a subsequent Cluster annotation patch failure (403/409/500) cannot cause
+	// rapid re-deletion on the next sweep.
+	p.Heals.Stamp(key, now)
 
 	if err := heal.StampPersisted(ctx, liveCR,
 		func(sctx context.Context, data []byte) error {

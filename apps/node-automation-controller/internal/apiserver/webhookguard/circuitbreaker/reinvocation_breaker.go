@@ -267,14 +267,17 @@ func (s *circuitSweep) reconcileMWCReinvocation(
 	}
 
 	var fluxKind, fluxKey string
+	patchCtx := ctx
 	// Exempt pure restore patches so a tripped FluxPatchGate never strands
 	// a healthy MutatingWebhookConfiguration with reinvocationPolicy=Never.
 	if !(len(newTrips) == 0 && len(stillBroken) == 0 && len(recovered) > 0) {
 		fluxKind = "MutatingWebhookConfiguration"
 		fluxKey = "reinvocation_breaker/" + cfg.Name
+	} else {
+		patchCtx = heal.WithTier0Emergency(ctx)
 	}
 
-	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+	executed, err := heal.PatchObject(patchCtx, heal.MutationOpts{
 		CS:       s.g.CS,
 		Obj:      cfg,
 		Action:   "reinvocation-circuit-breaker",

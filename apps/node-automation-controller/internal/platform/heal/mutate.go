@@ -33,6 +33,11 @@ type MutationOpts struct {
 	// BudgetGranted marks whether the caller acquired a fleet Budget grant
 	// at Now to refund on suppression or non-executed API responses.
 	BudgetGranted bool
+	// DisruptionKind, when non-empty and BudgetGranted is false, enforces
+	// CheckGlobalDisruptionBudget before executing the write (for direct
+	// cordon/PDB/eviction paths that bypass heal.Allowed's fleet budget) and
+	// refunds the hit on non-executed API responses.
+	DisruptionKind DisruptionKind
 	// FluxKind and FluxKey, when FluxKind != "", enforce FluxPatchGate
 	// before executing the write.
 	FluxKind string
@@ -96,9 +101,21 @@ func runMutation(ctx context.Context, opts MutationOpts, fn func(context.Context
 		refundMutationGrants(pol, opts, now)
 		return false, nil
 	}
+	disruptionRecorded := false
+	if !opts.BudgetGranted && opts.DisruptionKind != "" {
+		target := objectOscillationKey(opts.Obj, opts.Action)
+		if !pol.CheckGlobalDisruptionBudget(ctx, opts.DisruptionKind, ModuleFromContext(ctx), target, now) {
+			refundMutationGrants(pol, opts, now)
+			return false, nil
+		}
+		disruptionRecorded = true
+	}
 	if err := fn(ctx); err != nil {
 		if isNonExecutedAPIError(err) {
 			refundMutationGrants(pol, opts, now)
+			if disruptionRecorded {
+				pol.RefundGlobalDisruptionBudget(opts.DisruptionKind, now)
+			}
 		}
 		return false, err
 	}
@@ -110,7 +127,15 @@ func runMutation(ctx context.Context, opts MutationOpts, fn func(context.Context
 
 func refundMutationGrants(pol *Policy, opts MutationOpts, now time.Time) {
 	if opts.BudgetGranted {
-		pol.RefundGrant(now)
+		if opts.DisruptionKind != "" {
+			pol.refundFleetBudgetOnly(now)
+			pol.RefundGlobalDisruptionBudget(opts.DisruptionKind, now)
+		} else if isNodeCordonOrTaintAction(opts.Action) {
+			pol.refundFleetBudgetOnly(now)
+			pol.RefundGlobalDisruptionBudget(DisruptionKindNodeCordon, now)
+		} else {
+			pol.RefundGrant(now)
+		}
 	}
 	if opts.TargetModule != "" && opts.TargetKey != "" {
 		pol.RefundTarget(opts.TargetModule, opts.TargetKey, now)

@@ -131,8 +131,14 @@ func (c *runtimeClassHandlerDriftAuditCheck) run(ctx context.Context, sc *probef
 	}
 
 	var events []corev1.Event
+	eventsFailed := false
 	if evList, evErr := sc.Deps.AllEvents(ctx); evErr == nil {
 		events = evList
+	} else {
+		eventsFailed = true
+		if !apierrors.IsForbidden(evErr) {
+			sc.Report.InfraErr(fmt.Errorf("list events: %w", evErr))
+		}
 	}
 
 	type rcFinding struct {
@@ -194,10 +200,14 @@ func (c *runtimeClassHandlerDriftAuditCheck) run(ctx context.Context, sc *probef
 		}
 	}
 
-	// 2. Check recent Events for handler-missing / InvalidRuntimeClass failures.
+	// 2. Check recent Pod Events for handler-missing / InvalidRuntimeClass failures
+	// scoped to currently active failing/unready pods requesting a RuntimeClass.
 	cutoff := sc.Now.Add(-runtimeClassRecentEventWindow)
 	for i := range events {
 		ev := &events[i]
+		if ev.InvolvedObject.Kind != "Pod" {
+			continue
+		}
 		ts := rcEventTimestamp(ev)
 		if !ts.IsZero() && ts.Before(cutoff) {
 			continue
@@ -207,22 +217,18 @@ func (c *runtimeClassHandlerDriftAuditCheck) run(ctx context.Context, sc *probef
 		}
 		podKey := ev.InvolvedObject.Namespace + "/" + ev.InvolvedObject.Name
 		pod := podByKey[podKey]
-		rcName := ""
-		nodeName := strings.TrimSpace(ev.Source.Host)
-		if pod != nil {
-			if pod.Spec.RuntimeClassName != nil {
-				rcName = strings.TrimSpace(*pod.Spec.RuntimeClassName)
-			}
-			if nodeName == "" {
-				nodeName = pod.Spec.NodeName
-			}
+		if pod == nil || pod.Spec.RuntimeClassName == nil {
+			continue
 		}
+		if pod.Status.Phase == corev1.PodSucceeded ||
+			(pod.Status.Phase == corev1.PodRunning && kube.PodReadyCond(pod)) {
+			continue
+		}
+		rcName := strings.TrimSpace(*pod.Spec.RuntimeClassName)
 		if rcName == "" {
-			rcName = "unknown"
+			continue
 		}
-		if nodeName == "" {
-			nodeName = "unscheduled"
-		}
+		nodeName := cmp.Or(strings.TrimSpace(ev.Source.Host), pod.Spec.NodeName, "unscheduled")
 		addFinding(rcFinding{
 			rcName:    rcName,
 			node:      nodeName,
@@ -297,6 +303,12 @@ func (c *runtimeClassHandlerDriftAuditCheck) run(ctx context.Context, sc *probef
 				Note:      f.detail,
 			})
 		}
+	}
+
+	if eventsFailed {
+		sc.CarryLedgerWhere("event list unavailable", func(_ string, lv []string) bool {
+			return len(lv) >= 3 && lv[2] == runtimeClassReasonHandlerMissing
+		})
 	}
 
 	return sc.Finish()

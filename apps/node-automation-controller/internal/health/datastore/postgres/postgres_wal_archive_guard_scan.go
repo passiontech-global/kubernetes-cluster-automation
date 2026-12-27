@@ -62,6 +62,7 @@ type walGuardSweep struct {
 	promXIDDegraded    bool
 	promIdleTxDegraded bool
 	cnpgForbidden      bool
+	crForbidden        bool
 	podsForbidden      bool
 }
 
@@ -144,6 +145,7 @@ func (s *walGuardSweep) scanCRConditions(ctx context.Context) (
 			continue
 		case apierrors.IsForbidden(err):
 			s.log.V(1).Info("postgres cr list skipped (403)", "resource", rk.gvr.Resource, "error", err)
+			s.crForbidden = true
 			if rk.gvr == k8smeta.GVRCNPGCluster {
 				s.cnpgForbidden = true
 			}

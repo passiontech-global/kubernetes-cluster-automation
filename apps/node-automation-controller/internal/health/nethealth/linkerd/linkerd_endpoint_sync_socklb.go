@@ -75,6 +75,10 @@ func (p *linkerdEndpointSyncCheck) auditCiliumLinkerdSockLB(
 	case apierrors.IsNotFound(err):
 		ciliumLinkerdSockLBConflictGauge.Set(0)
 		return
+	case apierrors.IsForbidden(err):
+		log.V(1).Info("WARN: cilium-config get forbidden (403) — socket-LB audit skipped",
+			"error", err)
+		return
 	case err != nil:
 		log.Info("WARN: cilium-config get failed — socket-LB audit inconclusive",
 			"error", err)

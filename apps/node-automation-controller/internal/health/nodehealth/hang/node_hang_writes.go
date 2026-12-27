@@ -324,11 +324,12 @@ func (p *nodeHangCheck) cordonLatched(ctx context.Context, log logr.Logger,
 			continue
 		}
 		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:     p.deps.CS,
-			Obj:    target,
-			Action: "node-hang-precordon",
-			Now:    now,
-			Policy: p.deps.Policy,
+			CS:             p.deps.CS,
+			Obj:            target,
+			Action:         "node-hang-precordon",
+			Now:            now,
+			DisruptionKind: heal.DisruptionKindNodeCordon,
+			Policy:         p.deps.Policy,
 		}, func(pctx context.Context) error {
 			_, err := p.deps.CS.CoreV1().Nodes().Patch(pctx, name,
 				types.MergePatchType, payload, metav1.PatchOptions{})
