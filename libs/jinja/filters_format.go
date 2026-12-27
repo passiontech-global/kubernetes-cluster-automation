@@ -196,6 +196,7 @@ func writePyInt(b *strings.Builder, a any, spec string, conv byte) error {
 	} else if iv, ok := ToInt(a); ok {
 		if iv < 0 {
 			neg = true
+			//nolint:gosec // iv < 0 so -(iv+1) is in [0, math.MaxInt64]
 			mag = uint64(-(iv + 1)) + 1
 		} else {
 			mag = uint64(iv)
