@@ -60,6 +60,7 @@ type probeStatus int
 const (
 	probeOK probeStatus = iota
 	probeNotFound
+	probeForbidden
 	probeError
 )
 
@@ -126,6 +127,11 @@ func (n *externalSecretNudge) buildSecretIndex(ctx context.Context,
 			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 				return
 			}
+			if apierrors.IsForbidden(err) {
+				log.V(1).Info("skip: cluster-wide secret index list forbidden (403) — least-privilege RBAC",
+					"namespaces", len(namespaces))
+				return
+			}
 			metrics.IncError(n.queue)
 			log.Error(err, "cluster-wide secret index list failed — target-secret probes fall back to live GETs",
 				"namespaces", len(namespaces))
@@ -154,6 +160,11 @@ func (n *externalSecretNudge) buildSecretIndex(ctx context.Context,
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 				break
+			}
+			if apierrors.IsForbidden(err) {
+				log.V(1).Info("skip: secret index list forbidden (403) — least-privilege RBAC",
+					"namespace", ns)
+				continue
 			}
 			metrics.IncError(n.queue)
 			log.Error(err, "secret index list failed — target-secret probes fall back to live GETs",
@@ -216,6 +227,8 @@ func (n *externalSecretNudge) secretVerdict(ctx context.Context,
 	switch {
 	case apierrors.IsNotFound(err):
 		return nil, probeNotFound, nil
+	case apierrors.IsForbidden(err):
+		return nil, probeForbidden, err
 	case err != nil:
 		return nil, probeError, err
 	}

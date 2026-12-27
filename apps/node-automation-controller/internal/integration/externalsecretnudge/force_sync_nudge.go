@@ -331,6 +331,10 @@ func (n *externalSecretNudge) auditEmptySecretKeys(ctx context.Context,
 		switch status {
 		case probeNotFound:
 			continue // no Secret yet — nothing to audit, not an error
+		case probeForbidden:
+			log.V(1).Info("skip: target secret probe forbidden (403) — least-privilege RBAC",
+				"es", ns+"/"+name, "secret", target)
+			continue
 		case probeError:
 			if errors.Is(perr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 				return
@@ -457,6 +461,10 @@ func (n *externalSecretNudge) deleteEmptySkeletonSecret(ctx context.Context,
 	switch status {
 	case probeNotFound:
 		return // no skeleton at all — the common path
+	case probeForbidden:
+		log.V(1).Info("skip: target secret probe forbidden (403) — skeleton kept (least-privilege)",
+			"es", ns+"/"+name, "secret", target)
+		return
 	case probeError:
 		if errors.Is(perr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 			return
@@ -475,6 +483,11 @@ func (n *externalSecretNudge) deleteEmptySkeletonSecret(ctx context.Context,
 	liveSec, rerr := n.cs.CoreV1().Secrets(ns).Get(ctx, target, metav1.GetOptions{})
 	if rerr != nil {
 		if apierrors.IsNotFound(rerr) || errors.Is(rerr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return
+		}
+		if apierrors.IsForbidden(rerr) {
+			log.V(1).Info("skip: live skeleton secret confirm forbidden (403) — kept (least-privilege)",
+				"es", ns+"/"+name, "secret", target)
 			return
 		}
 		metrics.IncError(n.queue)
@@ -512,6 +525,11 @@ func (n *externalSecretNudge) deleteEmptySkeletonSecret(ctx context.Context,
 		if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
 			log.Info("skip: empty skeleton secret changed concurrently",
 				"es", ns+"/"+name, "secret", target, "error", err)
+			return
+		}
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("skip: empty skeleton secret delete forbidden (403) — least-privilege",
+				"es", ns+"/"+name, "secret", target)
 			return
 		}
 		metrics.IncError(n.queue)
