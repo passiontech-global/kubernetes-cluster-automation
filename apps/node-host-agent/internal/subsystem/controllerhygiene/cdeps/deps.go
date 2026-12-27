@@ -43,10 +43,11 @@ import (
 // re-stubs, h.State, h.JournalReads, the EtcdDB*/Cycles gauges)
 // keeps compiling.
 type Deps struct {
-	Cfg    Config
-	Proc   procfs.FS    // /proc view bound to Cfg.ProcRoot
-	Client *http.Client // mTLS client for rv probes; nil when creds absent
-	CredFP string       // credential-file fingerprint the client was built from
+	Cfg            Config
+	Proc           procfs.FS    // /proc view bound to Cfg.ProcRoot
+	Client         *http.Client // mTLS client for rv probes; nil when creds absent
+	CredFP         string       // credential-file fingerprint the client was built from
+	credExtraFiles []string     // resolved external cert/key/CA paths referenced by admin.conf
 
 	// State is the shared hoststate Store — every state-*/last-*/
 	// consecutive-*/last-suspect-* file and the watchdog log append

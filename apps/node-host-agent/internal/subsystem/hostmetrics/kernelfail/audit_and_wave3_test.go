@@ -473,3 +473,99 @@ func TestNICDeviceIDsVirtioAndParentPCI(t *testing.T) {
 		}
 	})
 }
+
+func TestNICSkewMinDeltaFloorsHotCPUResetIndependentWrapAndProcStatGuest(t *testing.T) {
+	t.Run("below_floor_emits_zero_and_hot_cpu_change_resets_streak", func(t *testing.T) {
+		f := kfixture(t)
+		nf := seedNICFixture(t, f)
+		nf.setCounters(t, 1, 0, 0)
+		procRoot := f.r.deps.ProcRoot
+		intPath := filepath.Join(procRoot, "interrupts")
+		softnetPath := filepath.Join(procRoot, "net", "softnet_stat")
+
+		writeInts := func(c0, c1, c2, c3 uint64) {
+			writePrefailFile(t, intPath, fmt.Sprintf(
+				"           CPU0       CPU1       CPU2       CPU3\n"+
+					" 42:      %5d      %5d      %5d      %5d   IR-PCI-MSI 524288-edge      eth0-TxRx-0\n",
+				c0, c1, c2, c3))
+		}
+		writeSoftnet := func(drops, squeezes [4]uint64) {
+			writePrefailFile(t, softnetPath, fmt.Sprintf(
+				"00010000 %08x %08x 00000000\n"+
+					"00010000 %08x %08x 00000000\n"+
+					"00010000 %08x %08x 00000000\n"+
+					"00010000 %08x %08x 00000000\n",
+				drops[0], squeezes[0], drops[1], squeezes[1], drops[2], squeezes[2], drops[3], squeezes[3]))
+		}
+
+		// Tick 0: baseline.
+		writeInts(1000, 1000, 1000, 1000)
+		writeSoftnet([4]uint64{10, 10, 10, 10}, [4]uint64{10, 10, 10, 10})
+		f.r.updateNICHealthCtx(context.Background())
+
+		// Tick 1: single event below floor (10 IRQs < 100, 1 squeeze < 10) -> ratios MUST emit 0, streak=0!
+		nf.now = nf.now.Add(30 * time.Second)
+		writeInts(1010, 1000, 1000, 1000)
+		writeSoftnet([4]uint64{10, 10, 10, 10}, [4]uint64{11, 10, 10, 10})
+		f.r.updateNICHealthCtx(context.Background())
+		snap := f.r.LatestNICSkew()
+		if !snap.IRQSkewReadable || snap.IRQSkewRatio != 0 {
+			t.Fatalf("below-floor IRQ skew = (readable=%v ratio=%v), want (true, 0)", snap.IRQSkewReadable, snap.IRQSkewRatio)
+		}
+		if !snap.SoftnetSkewReady || snap.SoftnetSkewRatio != 0 {
+			t.Fatalf("below-floor softnet skew = (ready=%v ratio=%v), want (true, 0)", snap.SoftnetSkewReady, snap.SoftnetSkewRatio)
+		}
+		if snap.SkewStreak != 0 {
+			t.Fatalf("below-floor SkewStreak = %d, want 0", snap.SkewStreak)
+		}
+
+		// Tick 2: skewed on CPU 0 (>=100 IRQs) -> streak=1.
+		nf.now = nf.now.Add(30 * time.Second)
+		writeInts(1510, 1000, 1000, 1000)
+		f.r.updateNICHealthCtx(context.Background())
+		if got := f.r.LatestNICSkew().SkewStreak; got != 1 {
+			t.Fatalf("CPU0 tick 1 SkewStreak = %d, want 1", got)
+		}
+
+		// Tick 3: skewed on CPU 0 again -> streak=2.
+		nf.now = nf.now.Add(30 * time.Second)
+		writeInts(2010, 1000, 1000, 1000)
+		f.r.updateNICHealthCtx(context.Background())
+		if got := f.r.LatestNICSkew().SkewStreak; got != 2 {
+			t.Fatalf("CPU0 tick 2 SkewStreak = %d, want 2", got)
+		}
+
+		// Tick 4: hot CPU switches to CPU 1 -> streak MUST reset to 1 (not increment to 3)!
+		nf.now = nf.now.Add(30 * time.Second)
+		writeInts(2010, 1500, 1000, 1000)
+		f.r.updateNICHealthCtx(context.Background())
+		if got := f.r.LatestNICSkew().SkewStreak; got != 1 {
+			t.Fatalf("hotCPU change did not reset SkewStreak: got %d, want 1", got)
+		}
+
+		// Independent softnet wrap: dropped resets (100 -> 0) while time_squeeze rises (+20 on CPU 2).
+		// Computing counterDelta independently preserves the +20 squeeze delta (ratio = 1.0 on CPU 2).
+		nf.now = nf.now.Add(30 * time.Second)
+		writeSoftnet([4]uint64{100, 10, 100, 10}, [4]uint64{11, 10, 10, 10})
+		f.r.updateNICHealthCtx(context.Background())
+		nf.now = nf.now.Add(30 * time.Second)
+		writeSoftnet([4]uint64{100, 10, 0, 10}, [4]uint64{11, 10, 30, 10})
+		f.r.updateNICHealthCtx(context.Background())
+		snap = f.r.LatestNICSkew()
+		if !snap.SoftnetSkewReady || math.Abs(snap.SoftnetSkewRatio-1.0) > 0.01 || snap.SoftnetHotCPU != 2 {
+			t.Fatalf("independent softnet delta wrap failed: ready=%v ratio=%v hotCPU=%d",
+				snap.SoftnetSkewReady, snap.SoftnetSkewRatio, snap.SoftnetHotCPU)
+		}
+	})
+
+	t.Run("proc_stat_excludes_guest_and_guest_nice_from_total", func(t *testing.T) {
+		// user=500 (already includes guest=400), nice=100 (includes guest_nice=50),
+		// system=100, idle=200, iowait=0, irq=0, softirq=100, steal=0 -> real total = 1000 (not 1450!).
+		data := "cpu  500 100 100 200 0 0 100 0 400 50\n" +
+			"cpu0 500 100 100 200 0 0 100 0 400 50\n"
+		si, tot, ok := parseProcStatPerCPUSoftirq(data)
+		if !ok || len(si) != 1 || si[0] != 100 || tot[0] != 1000 {
+			t.Fatalf("parseProcStatPerCPUSoftirq = (si=%v tot=%v ok=%v), want ([100], [1000], true)", si, tot, ok)
+		}
+	})
+}

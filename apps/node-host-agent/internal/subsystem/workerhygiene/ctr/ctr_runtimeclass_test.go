@@ -11,6 +11,7 @@ import (
 	nodev1 "k8s.io/api/node/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/ctr"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 )
@@ -103,5 +104,30 @@ func TestCtrRuntimeClassFollowsImportsUnderHostRootAndIgnoresComments(t *testing
 	chk.Run(context.Background(), ce)
 	if got := promtest.ToFloat64(e.H.Deps.RuntimeClassMissingHandlers); got != 0 {
 		t.Fatalf("imported drop-in nvidia handler not discovered: missing=%v want 0", got)
+	}
+}
+
+func TestParseContainerdRuntimeHandlersSubtablesAndQuotes(t *testing.T) {
+	toml := `
+version = 3
+[plugins."io.containerd.cri.v1.runtime".containerd.runtimes.nvidia.options]
+  BinaryName = "/usr/bin/nvidia-container-runtime"
+[plugins."io.containerd.cri.v1.runtime".containerd.runtimes."kata-qemu".options]
+  ConfigPath = "/etc/kata-containers/configuration.toml"
+[plugins."io.containerd.cri.v1.runtime".containerd.runtimes.'gvisor.v2'.options]
+  TypeUrl = "io.containerd.runsc.v1.options"
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.firecracker]
+# [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.commented.options]
+`
+	got := ctr.ParseContainerdRuntimeHandlers(toml)
+	for _, want := range []string{"runc", "nvidia", "kata-qemu", "gvisor.v2", "firecracker"} {
+		if !got[want] {
+			t.Fatalf("missing expected runtime handler %q in %v", want, got)
+		}
+	}
+	for _, unwanted := range []string{"nvidia.options", "kata-qemu.options", "gvisor.v2.options", "commented"} {
+		if got[unwanted] {
+			t.Fatalf("unexpected runtime handler %q captured in %v", unwanted, got)
+		}
 	}
 }

@@ -605,7 +605,7 @@ func (p *Pruner) pruneBunRoot(ctx context.Context, scRoot *os.Root, cfg Config, 
 				_ = sub.Close()
 			}
 			symRel := bunCompanionSymlinkRel("", name)
-			if !inUse && now.Sub(newest) > cfg.BunMaxAge {
+			if !inUse && now.Sub(newest) > bunMaxAge {
 				if removeTreeRootCtx(ctx, bunRoot, name) == nil {
 					ageDeleted++
 					ageFreed += int64(pkgBytes)

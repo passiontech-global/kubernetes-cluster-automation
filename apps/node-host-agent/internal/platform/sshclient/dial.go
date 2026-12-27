@@ -240,10 +240,10 @@ func (c Config) DialVia(ctx context.Context, user, host string,
 		// slow target answers keepalive promptly and stays open for sibling
 		// targets; a blackholed bastion stalls keepalive past defaultCancelGrace
 		// and is ForceClosed so the stuck direct-tcpip goroutine unblocks.
-		kaDone := make(chan struct{}, 1)
+		kaDone := make(chan error, 1)
 		go func() {
-			_, _, _ = b.Client.SendRequest("keepalive@openssh.com", true, nil)
-			kaDone <- struct{}{}
+			_, _, err := b.Client.SendRequest("keepalive@openssh.com", true, nil)
+			kaDone <- err
 		}()
 		grace := time.NewTimer(defaultCancelGrace)
 		select {
@@ -252,8 +252,11 @@ func (c Config) DialVia(ctx context.Context, user, host string,
 			if res.nc != nil {
 				_ = res.nc.Close()
 			}
-		case <-kaDone:
+		case kaErr := <-kaDone:
 			grace.Stop()
+			if kaErr != nil {
+				_ = b.Close()
+			}
 		case <-grace.C:
 			_ = b.Close()
 			select {

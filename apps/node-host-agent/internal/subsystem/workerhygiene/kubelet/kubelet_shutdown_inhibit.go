@@ -63,7 +63,7 @@ func (c *ShutdownInhibitCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 	now := c.d.Cfg.Seams.Host.Clock.Now()
 
-	gracePeriod, hasGrace := readKubeletShutdownGracePeriod(c.d.Cfg.Kubelet.KubeletConfigPath)
+	gracePeriod, hasGrace := c.readKubeletShutdownGracePeriod(e)
 	inhibitMax := readLogindInhibitDelayMax(c.d.Cfg.Kubelet.LogindConfDir)
 
 	var issues []string
@@ -140,23 +140,23 @@ func (c *ShutdownInhibitCheck) probeKubeletInhibitor(ctx context.Context, now ti
 	return c.lastInhibitHasKub, true
 }
 
-func readKubeletShutdownGracePeriod(path string) (time.Duration, bool) {
-	if path == "" {
-		return 0, false
+func (c *ShutdownInhibitCheck) readKubeletShutdownGracePeriod(e *wdeps.CycleEnv) (time.Duration, bool) {
+	for _, p := range c.d.KubeletConfigCandidates(e) {
+		b, err := os.ReadFile(p) // #nosec G304 -- configured/discovered host kubelet config path
+		if err != nil {
+			continue
+		}
+		m := shutdownGracePeriodRe.FindSubmatch(b)
+		if len(m) < 2 {
+			return 0, false
+		}
+		d, err := time.ParseDuration(strings.TrimSpace(string(m[1])))
+		if err != nil {
+			return 0, false
+		}
+		return d, true
 	}
-	b, err := os.ReadFile(path) // #nosec G304 -- configured host kubelet config path
-	if err != nil {
-		return 0, false
-	}
-	m := shutdownGracePeriodRe.FindSubmatch(b)
-	if len(m) < 2 {
-		return 0, false
-	}
-	d, err := time.ParseDuration(strings.TrimSpace(string(m[1])))
-	if err != nil {
-		return 0, false
-	}
-	return d, true
+	return 0, false
 }
 
 // readLogindInhibitDelayMax evaluates systemd-logind's effective

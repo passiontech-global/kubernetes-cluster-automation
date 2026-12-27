@@ -143,11 +143,13 @@ func icmpv6TokenMatches(tok string) (ptb, ndp bool) {
 func analyzeNFTIPv6Rules(ruleset string) (ptbDropped, ndpDropped bool) {
 	inIPv6Table := false
 	inChain := false
+	chainBraceDepth := 0
 	chainAcceptPTB := false
 	chainAcceptNDP := false
 
 	resetChain := func() {
 		inChain = false
+		chainBraceDepth = 0
 		chainAcceptPTB = false
 		chainAcceptNDP = false
 	}
@@ -164,26 +166,51 @@ func analyzeNFTIPv6Rules(ruleset string) (ptbDropped, ndpDropped bool) {
 		if !inIPv6Table {
 			continue
 		}
+		cleaned := stripNFTNoise(lower)
 		if strings.HasPrefix(lower, "chain ") {
 			resetChain()
-			inChain = true
-			continue
-		}
-		if line == "}" && inChain {
-			resetChain()
+			openB := strings.Count(cleaned, "{")
+			closeB := strings.Count(cleaned, "}")
+			if openB > 0 {
+				chainBraceDepth = openB - closeB
+				inChain = chainBraceDepth > 0
+			} else {
+				inChain = true
+				chainBraceDepth = 1
+			}
 			continue
 		}
 		if !inChain {
 			continue
 		}
-		cleaned := stripNFTNoise(lower)
+		braceDelta := strings.Count(cleaned, "{") - strings.Count(cleaned, "}")
+		if line == "}" {
+			chainBraceDepth += braceDelta
+			if chainBraceDepth <= 0 {
+				resetChain()
+			}
+			continue
+		}
+		deferReset := false
+		if braceDelta != 0 {
+			chainBraceDepth += braceDelta
+			if chainBraceDepth <= 0 {
+				deferReset = true
+			}
+		}
 		if !strings.Contains(cleaned, "icmpv6") && !strings.Contains(cleaned, "ipv6-icmp") {
+			if deferReset {
+				resetChain()
+			}
 			continue
 		}
 		words := strings.Fields(cleaned)
 		isAccept := slices.Contains(words, "accept")
 		isDrop := slices.Contains(words, "drop") || slices.Contains(words, "reject")
 		if !isAccept && !isDrop {
+			if deferReset {
+				resetChain()
+			}
 			continue
 		}
 
@@ -226,16 +253,39 @@ func analyzeNFTIPv6Rules(ruleset string) (ptbDropped, ndpDropped bool) {
 				ndpDropped = true
 			}
 		}
+		if deferReset {
+			resetChain()
+		}
 	}
 	return ptbDropped, ndpDropped
+}
+
+func ip6tablesICMPv6TypeMatches(typ string) (ptb, ndp bool) {
+	switch typ {
+	case "2", "packet-too-big":
+		return true, false
+	case "133", "134", "135", "136",
+		"router-solicitation", "router-advertisement",
+		"neighbour-solicitation", "neighbour-advertisement",
+		"neighbor-solicitation", "neighbor-advertisement":
+		return false, true
+	}
+	return false, false
 }
 
 func analyzeIP6TablesRules(saveOut string) (ptbDropped, ndpDropped bool) {
 	acceptedPTB := map[string]bool{}
 	acceptedNDP := map[string]bool{}
+	table := "filter"
 
 	for raw := range strings.SplitSeq(saveOut, "\n") {
 		line := strings.TrimSpace(raw)
+		if strings.HasPrefix(line, "*") {
+			if t := strings.ToLower(strings.TrimSpace(line[1:])); t != "" {
+				table = t
+			}
+			continue
+		}
 		if !strings.HasPrefix(line, "-A ") {
 			continue
 		}
@@ -247,7 +297,7 @@ func analyzeIP6TablesRules(saveOut string) (ptbDropped, ndpDropped bool) {
 		if len(fields) < 2 {
 			continue
 		}
-		chain := fields[1]
+		chainKey := table + ":" + fields[1]
 		isAccept := false
 		isDrop := false
 		hasType := false
@@ -265,17 +315,22 @@ func analyzeIP6TablesRules(saveOut string) (ptbDropped, ndpDropped bool) {
 					}
 				}
 			case "--icmpv6-type":
-				if i+1 < len(fields) {
+				negated := i > 0 && fields[i-1] == "!"
+				valIdx := i + 1
+				if valIdx < len(fields) && fields[valIdx] == "!" {
+					negated = true
+					valIdx++
+				}
+				if valIdx < len(fields) {
 					hasType = true
-					typ, _, _ := strings.Cut(fields[i+1], "/")
-					switch typ {
-					case "2", "packet-too-big":
-						mentionsPTB = true
-					case "133", "134", "135", "136",
-						"router-solicitation", "router-advertisement",
-						"neighbour-solicitation", "neighbour-advertisement",
-						"neighbor-solicitation", "neighbor-advertisement":
-						mentionsNDP = true
+					typ, _, _ := strings.Cut(fields[valIdx], "/")
+					ptbMatch, ndpMatch := ip6tablesICMPv6TypeMatches(typ)
+					if negated {
+						mentionsPTB = !ptbMatch
+						mentionsNDP = !ndpMatch
+					} else {
+						mentionsPTB = ptbMatch
+						mentionsNDP = ndpMatch
 					}
 				}
 			}
@@ -283,17 +338,17 @@ func analyzeIP6TablesRules(saveOut string) (ptbDropped, ndpDropped bool) {
 
 		if isAccept {
 			if !hasType || mentionsPTB {
-				acceptedPTB[chain] = true
+				acceptedPTB[chainKey] = true
 			}
 			if !hasType || mentionsNDP {
-				acceptedNDP[chain] = true
+				acceptedNDP[chainKey] = true
 			}
 		}
 		if isDrop {
-			if (!hasType || mentionsPTB) && !acceptedPTB[chain] {
+			if (!hasType || mentionsPTB) && !acceptedPTB[chainKey] {
 				ptbDropped = true
 			}
-			if (!hasType || mentionsNDP) && !acceptedNDP[chain] {
+			if (!hasType || mentionsNDP) && !acceptedNDP[chainKey] {
 				ndpDropped = true
 			}
 		}

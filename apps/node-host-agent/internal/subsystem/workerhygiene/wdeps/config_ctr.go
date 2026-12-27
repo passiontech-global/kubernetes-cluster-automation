@@ -124,9 +124,6 @@ func (g *CtrConfig) applyDefaults() {
 	if g.SysRBDDevicesDir == "" {
 		g.SysRBDDevicesDir = defaultSysRBDDevicesDir
 	}
-	if g.ConfigPath == "" {
-		g.ConfigPath = "/host/etc/containerd/config.toml"
-	}
 }
 
 // envKnobs returns the ctr domain's env rows — the orphan-pod-
@@ -155,8 +152,7 @@ func (g *CtrConfig) envKnobs(hostPath func(string) string) []envx.Knob {
 		envx.DurationKnob(envnames.EnvCtrDetachedSnapshotGCCooldown, &g.DetachedSnapshotGCCooldown, defaultDetachedSnapshotGCCooldown),
 		envx.StringKnob(envnames.EnvCtrSnapshotterSockDir, &g.SnapshotterSockDir, ""),
 		envx.BoolKnob(envnames.EnvOrphanRBDUnmapEnabled, &g.OrphanRBDUnmapEnabled, false),
-		envx.StringKnob(envnames.EnvContainerdConfigPath, &g.ConfigPath,
-			hostPath("/etc/containerd/config.toml")),
+		envx.StringKnob(envnames.EnvContainerdConfigPath, &g.ConfigPath, ""),
 	}
 }
 

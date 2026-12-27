@@ -372,9 +372,9 @@ func TestEtcdGuardWave3MoveLeaderVerificationFsyncAbortFragAndCompactionLag(t *t
 			t.Fatalf("EtcdMVCCCompactionStall=%v want 0 within 4m (<15m stall threshold)", got)
 		}
 
-		// Advancing wall-clock past 15m with flat compaction_keys_total and
-		// advancing revisions MUST trip the stall gauge.
-		e.Now = e.Now.Add(12 * time.Minute) // total elapsed = 15m
+		// Advancing wall-clock past 15m from the first revision advance (at T+1m)
+		// with flat compaction_keys_total and advancing revisions MUST trip the stall gauge.
+		e.Now = e.Now.Add(13 * time.Minute) // T+16m -> 15m since first rev advance at T+1m
 		rev += 100
 		chk.Run(context.Background())
 
@@ -403,6 +403,50 @@ func TestEtcdGuardWave3MoveLeaderVerificationFsyncAbortFragAndCompactionLag(t *t
 		chk.Run(context.Background())
 		if got := promtest.ToFloat64(e.H.EtcdMVCCCompactionStall); got != 0 {
 			t.Fatalf("EtcdMVCCCompactionStall=%v want 0 after compaction keys advanced", got)
+		}
+	})
+
+	t.Run("mvcc_compaction_stall_reanchors_after_idle_period_before_first_write", func(t *testing.T) {
+		e := fixture(t)
+		rev := int64(2000)
+		g := &etcdGuardFake{alarms: ""}
+		e.wireEtcdGuard(t, g)
+		e.H.Cfg.EtcdGuard.DefragMinSizeMiB = 0
+		e.H.Cfg.EtcdctlFn = func(ctx context.Context, args ...string) ([]byte, error) {
+			if strings.Contains(strings.Join(args, " "), "endpoint status") {
+				return []byte(fmt.Sprintf(`[{"Endpoint":"https://127.0.0.1:2379","Status":{"header":{"member_id":1,"revision":%d},"dbSize":%d,"dbSizeInUse":%d,"leader":1}}]`,
+					rev, int64(200)<<20, int64(180)<<20)), nil
+			}
+			return g.ctl(ctx, args...)
+		}
+		e.H.Cfg.EtcdMetricsFn = func(context.Context, string) (string, error) {
+			return "etcd_debugging_mvcc_db_compaction_keys_total 1000\n", nil
+		}
+
+		chk := cdepstest.Check[*etcd.GuardCheck](e.H, cdeps.CheckEtcd)
+		// T=0: baseline.
+		chk.Run(context.Background())
+		// T=20m: cluster was completely idle (rev unchanged). First write arrives now ->
+		// compactLastAdvance must re-anchor to T=20m, NOT fire stall immediately!
+		e.Now = e.Now.Add(20 * time.Minute)
+		rev = 2001
+		chk.Run(context.Background())
+		if got := promtest.ToFloat64(e.H.EtcdMVCCCompactionStall); got != 0 {
+			t.Fatalf("EtcdMVCCCompactionStall=%v want 0 immediately after idle period + first write", got)
+		}
+		// T=34m (14m since first write): still below 15m stall threshold.
+		e.Now = e.Now.Add(14 * time.Minute)
+		rev = 2005
+		chk.Run(context.Background())
+		if got := promtest.ToFloat64(e.H.EtcdMVCCCompactionStall); got != 0 {
+			t.Fatalf("EtcdMVCCCompactionStall=%v want 0 at 14m after first write", got)
+		}
+		// T=35m (15m since first write without compaction): now trips stall=1.
+		e.Now = e.Now.Add(1 * time.Minute)
+		rev = 2010
+		chk.Run(context.Background())
+		if got := promtest.ToFloat64(e.H.EtcdMVCCCompactionStall); got != 1 {
+			t.Fatalf("EtcdMVCCCompactionStall=%v want 1 at 15m after first write", got)
 		}
 	})
 }

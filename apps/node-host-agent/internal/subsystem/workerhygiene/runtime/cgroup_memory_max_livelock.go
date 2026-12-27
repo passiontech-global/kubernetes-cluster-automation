@@ -179,7 +179,7 @@ func (c *CgroupMemoryMaxLivelockCheck) observeMemoryMinOvercommit(kubepods strin
 	}
 	memTotalBytes := mi.MemTotalKB * 1024
 	budget := memMinMaxWalkDirs
-	totalMemMinBytes, ok := walkKubepodsMemoryMin(kubepods, memTotalBytes, &budget)
+	totalMemMinBytes, ok := walkKubepodsMemoryMin(kubepods, memTotalBytes, memTotalBytes, &budget)
 	if !ok {
 		return
 	}
@@ -286,17 +286,28 @@ func readCgroupMemoryMin(dir string, memTotalBytes uint64) (uint64, bool) {
 
 // walkKubepodsMemoryMin mirrors hostmetrics/collect_memory_min.go: walks
 // kubepods.slice including container scopes and computes effective memory.min
-// as max(ownMin, sum(children)) to avoid double-counting nested cgroups.
-func walkKubepodsMemoryMin(dir string, memTotalBytes uint64, budget *int) (uint64, bool) {
+// matching Linux cgroup v2 clamping semantics (effCap = min(ownMin, parentCap);
+// children clamped to min(childSum, effCap)).
+func walkKubepodsMemoryMin(dir string, parentCap, memTotalBytes uint64, budget *int) (uint64, bool) {
 	if *budget <= 0 {
 		return 0, false
 	}
 	*budget--
 
 	ownMin, ownOK := readCgroupMemoryMin(dir, memTotalBytes)
+	effCap := parentCap
+	if ownOK {
+		effCap = min(ownMin, parentCap)
+		if effCap == 0 {
+			return 0, true
+		}
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return ownMin, ownOK
+		if !ownOK {
+			return 0, false
+		}
+		return effCap, true
 	}
 	var childSum uint64
 	var anyChildOK bool
@@ -307,7 +318,7 @@ func walkKubepodsMemoryMin(dir string, memTotalBytes uint64, budget *int) (uint6
 		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
 			continue
 		}
-		cMin, cOK := walkKubepodsMemoryMin(filepath.Join(dir, e.Name()), memTotalBytes, budget)
+		cMin, cOK := walkKubepodsMemoryMin(filepath.Join(dir, e.Name()), effCap, memTotalBytes, budget)
 		if cOK {
 			anyChildOK = true
 			if ^uint64(0)-childSum < cMin {
@@ -320,5 +331,8 @@ func walkKubepodsMemoryMin(dir string, memTotalBytes uint64, budget *int) (uint6
 	if !ownOK && !anyChildOK {
 		return 0, false
 	}
-	return max(ownMin, childSum), true
+	if !anyChildOK {
+		return effCap, true
+	}
+	return min(childSum, effCap), true
 }

@@ -127,4 +127,28 @@ func TestCtrUpgradeReadinessCommentsImportsExplicitPathAndRegexPrecision(t *test
 			t.Fatalf("deprecations list missing --address for custom socket: %v", gotArgv)
 		}
 	})
+
+	t.Run("default_empty_config_path_autodiscovers_k0s_containerd_toml_and_falls_back_to_etc_containerd", func(t *testing.T) {
+		// Default ConfigPath must be "" so k0s paths are auto-discovered.
+		cfg := wdeps.ConfigFromEnv(wdeps.EnvDeps{})
+		if cfg.Ctr.ConfigPath != "" {
+			t.Fatalf("default Ctr.ConfigPath = %q, want empty for k0s auto-discovery", cfg.Ctr.ConfigPath)
+		}
+
+		e := fixture(t)
+		hostRoot := t.TempDir()
+		e.H.Cfg.HostRoot = hostRoot
+		e.H.Cfg.Ctr.ConfigPath = "" // default
+		e.H.Cfg.Seams.Ctr.ExecOut = func(context.Context, ...string) (string, error) { return "", nil }
+		testutil.WriteFile(t, filepath.Join(hostRoot, "run", "k0s", "containerd.toml"),
+			"version = 2\n")
+
+		e.H.Check(wdeps.CheckCtrUpgradeReadiness).Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+		})
+		if got := promtest.ToFloat64(e.H.Deps.ContainerdDeprecationCount); got != 1 {
+			t.Fatalf("auto-discovered k0s containerd.toml deprecation count = %v, want 1", got)
+		}
+	})
 }

@@ -189,6 +189,9 @@ func (c *GuardCheck) evalQuorumAndMetrics(ctx context.Context, st etcdStatusInfo
 			c.qt.compactRevAdvanced = false
 		} else if st.revision > c.qt.prevCompactRev {
 			c.qt.prevCompactRev = st.revision
+			if !c.qt.compactRevAdvanced {
+				c.qt.compactLastAdvance = now
+			}
 			c.qt.compactRevAdvanced = true
 		}
 		stalledFor := now.Sub(c.qt.compactLastAdvance)

@@ -132,7 +132,21 @@ func (p *Prober) releaseOwnedCompanionClaims(svname string) {
 		if be == p.eff.backend {
 			continue
 		}
-		if slices.Contains(srvs[svname], hoststate.HAProxyOwnerAPIProber) {
+		owners := srvs[svname]
+		if !slices.Contains(owners, hoststate.HAProxyOwnerAPIProber) {
+			continue
+		}
+		// Only release companion claims without enabling when a foreign owner
+		// also holds this companion; sole-owned companions keep apiprober's
+		// claim so they are never orphaned in MAINT.
+		hasForeign := false
+		for _, o := range owners {
+			if o != hoststate.HAProxyOwnerAPIProber {
+				hasForeign = true
+				break
+			}
+		}
+		if hasForeign {
 			owned = append(owned, be)
 		}
 	}

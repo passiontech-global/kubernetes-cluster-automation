@@ -118,6 +118,10 @@ func containerdConfigCandidates(configured, hostRoot string) []string {
 	}
 	add("/etc/k0s/containerd.toml")
 	add("/run/k0s/containerd.toml")
+	if hostRoot != "" && hostRoot != "/" {
+		add(filepath.Join(hostRoot, "etc", "containerd", "config.toml"))
+	}
+	add("/etc/containerd/config.toml")
 	return paths
 }
 

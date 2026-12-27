@@ -27,7 +27,7 @@ const (
 	runtimeClassEventCooldown = 1 * time.Hour
 )
 
-var ctrRuntimeHandlerRe = regexp.MustCompile(`(?m)^\s*\[plugins\.[^\]]*\.runtimes\.["']?([a-zA-Z0-9._-]+)["']?\]`)
+var ctrRuntimeHandlerRe = regexp.MustCompile(`(?m)^\s*\[plugins\.[^\]]*\.runtimes\.(?:"([^"]+)"|'([^']+)'|([a-zA-Z0-9_-]+))(?:\.[^\]]+)?\]`)
 
 // RuntimeClassCheck audits RuntimeClass handlers scheduled for this node
 // against containerd's configured runtime handlers. Strictly observe-only.
@@ -164,8 +164,11 @@ func ParseContainerdRuntimeHandlers(tomlText string) map[string]bool {
 	cleaned := stripTOMLComments(tomlText)
 	handlers := map[string]bool{"runc": true}
 	for _, m := range ctrRuntimeHandlerRe.FindAllStringSubmatch(cleaned, -1) {
-		if len(m) >= 2 && m[1] != "" {
-			handlers[m[1]] = true
+		for _, g := range m[1:] {
+			if g != "" {
+				handlers[g] = true
+				break
+			}
 		}
 	}
 	return handlers

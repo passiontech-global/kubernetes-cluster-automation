@@ -34,6 +34,8 @@ const (
 	// Wave 3 P2 #5 (global #9) NIC IRQ/softnet skew thresholds (observe-only).
 	nicSkewMinCPUs              = 4
 	nicIRQSkewWarnRatio         = 0.70
+	nicIRQSkewMinDelta          = 100
+	nicSoftnetSkewMinDelta      = 10
 	nicKsoftirqdWarnRatio       = 0.85
 	nicSkewConfirmTicks         = 3
 	nicSkewWarnCooldown         = 10 * time.Minute
@@ -98,6 +100,8 @@ type nicSkewState struct {
 	channelsCurCombined      int
 	channelsMaxCombined      int
 	skewStreak               int
+	prevSkewHotCPU           int
+	hasPrevSkewHotCPU        bool
 	ksoftirqdStreak          int
 	lastSkewWarnAt           time.Time
 	lastKsoftirqdWarnAt      time.Time
@@ -310,7 +314,10 @@ func parseProcStatPerCPUSoftirq(data string) (softirq, total []uint64, ok bool) 
 		}
 		var sum, si uint64
 		valid := true
-		for i := 1; i < len(fields); i++ {
+		// Cap at fields[1:min(len(fields),9)] (user..steal): guest (col 9) and
+		// guest_nice (col 10) are already included in user and nice by the Linux kernel.
+		end := min(len(fields), 9)
+		for i := 1; i < end; i++ {
 			v, perr := strconv.ParseUint(fields[i], 10, 64)
 			if perr != nil {
 				valid = false
@@ -566,6 +573,7 @@ func (r *Runner) updateNICSkewCtx(
 		r.nicSkew.prevIRQPerCPU = nil
 		r.nicSkew.prevIRQOK = false
 		r.nicSkew.skewStreak = 0
+		r.nicSkew.hasPrevSkewHotCPU = false
 		r.nicSkew.channelsLastAt = time.Time{}
 		r.nicSkew.channelsLastIface = ""
 		r.nicSkew.channelsReadable = false
@@ -608,8 +616,8 @@ func (r *Runner) updateNICSkewCtx(
 	if irqOK && len(irqPerCPU) > 0 {
 		if r.nicSkew.prevIRQOK && len(r.nicSkew.prevIRQPerCPU) == len(irqPerCPU) {
 			ratio, hotCPU, totalDelta := maxShareOfDeltas(irqPerCPU, r.nicSkew.prevIRQPerCPU)
-			if totalDelta > 0 {
-				snap.IRQSkewReadable = true
+			snap.IRQSkewReadable = true
+			if totalDelta >= nicIRQSkewMinDelta {
 				snap.IRQSkewRatio = ratio
 				snap.IRQHotCPU = hotCPU
 			}
@@ -619,18 +627,24 @@ func (r *Runner) updateNICSkewCtx(
 	}
 
 	// 2. Per-CPU /proc/net/softnet_stat dropped + time_squeeze skew.
+	// Compute counterDelta independently for dropped and time_squeeze before
+	// summing so independent 32-bit wraps cannot corrupt the per-CPU delta.
 	if snOK && len(snDropPerCPU) > 0 {
 		if r.nicSkew.prevSoftnetOK && len(r.nicSkew.prevSoftnetDrop) == len(snDropPerCPU) {
-			combinedCur := make([]uint64, len(snDropPerCPU))
-			combinedPrev := make([]uint64, len(snDropPerCPU))
+			var maxD, totalDelta uint64
+			var hotCPU int
 			for i := range snDropPerCPU {
-				combinedCur[i] = snDropPerCPU[i] + snSqueezePerCPU[i]
-				combinedPrev[i] = r.nicSkew.prevSoftnetDrop[i] + r.nicSkew.prevSoftnetSqueeze[i]
+				d := counterDelta(snDropPerCPU[i], r.nicSkew.prevSoftnetDrop[i]) +
+					counterDelta(snSqueezePerCPU[i], r.nicSkew.prevSoftnetSqueeze[i])
+				totalDelta += d
+				if d > maxD {
+					maxD = d
+					hotCPU = i
+				}
 			}
-			ratio, hotCPU, totalDelta := maxShareOfDeltas(combinedCur, combinedPrev)
-			if totalDelta > 0 {
-				snap.SoftnetSkewReady = true
-				snap.SoftnetSkewRatio = ratio
+			snap.SoftnetSkewReady = true
+			if totalDelta >= nicSoftnetSkewMinDelta {
+				snap.SoftnetSkewRatio = float64(maxD) / float64(totalDelta)
 				snap.SoftnetHotCPU = hotCPU
 			}
 		}
@@ -743,11 +757,23 @@ func (r *Runner) updateNICSkewCtx(
 	}
 
 	// 6. Persistence streaks & observe-only warning logs.
-	if numCPUs >= nicSkewMinCPUs && ((snap.IRQSkewReadable && snap.IRQSkewRatio > nicIRQSkewWarnRatio) ||
-		(snap.SoftnetSkewReady && snap.SoftnetSkewRatio > nicIRQSkewWarnRatio)) {
-		r.nicSkew.skewStreak++
+	irqSkewed := snap.IRQSkewReadable && snap.IRQSkewRatio > nicIRQSkewWarnRatio
+	softnetSkewed := snap.SoftnetSkewReady && snap.SoftnetSkewRatio > nicIRQSkewWarnRatio
+	if numCPUs >= nicSkewMinCPUs && (irqSkewed || softnetSkewed) {
+		curHotCPU := snap.SoftnetHotCPU
+		if irqSkewed {
+			curHotCPU = snap.IRQHotCPU
+		}
+		if r.nicSkew.hasPrevSkewHotCPU && r.nicSkew.prevSkewHotCPU != curHotCPU {
+			r.nicSkew.skewStreak = 1
+		} else {
+			r.nicSkew.skewStreak++
+		}
+		r.nicSkew.prevSkewHotCPU = curHotCPU
+		r.nicSkew.hasPrevSkewHotCPU = true
 	} else {
 		r.nicSkew.skewStreak = 0
+		r.nicSkew.hasPrevSkewHotCPU = false
 	}
 	snap.SkewStreak = r.nicSkew.skewStreak
 

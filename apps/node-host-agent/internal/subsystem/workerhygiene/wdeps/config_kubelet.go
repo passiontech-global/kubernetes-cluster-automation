@@ -5,6 +5,10 @@
 package wdeps
 
 import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
@@ -115,9 +119,6 @@ func (k *KubeletConfig) applyDefaults() {
 	if k.CertMinDays <= 0 {
 		k.CertMinDays = defaultKubeletCertMinDays
 	}
-	if k.KubeletConfigPath == "" {
-		k.KubeletConfigPath = "/host/var/lib/k0s/kubelet-config.yaml"
-	}
 	if k.LogindConfDir == "" {
 		k.LogindConfDir = "/host/etc/systemd"
 	}
@@ -149,9 +150,133 @@ func (k *KubeletConfig) envKnobs(d EnvDeps) []envx.Knob {
 		envx.StringKnob(envnames.EnvKubeletDir, &k.KubeletDir,
 			d.PathJoin("/var/lib/k0s/kubelet")),
 		envx.BoolKnob(envnames.EnvKubeletCheckpointHeal, &k.CheckpointHealEnabled, false),
-		envx.StringKnob(envnames.EnvKubeletConfigPath, &k.KubeletConfigPath,
-			d.PathJoin("/var/lib/k0s/kubelet-config.yaml")),
+		envx.StringKnob(envnames.EnvKubeletConfigPath, &k.KubeletConfigPath, ""),
 		envx.StringKnob(envnames.EnvLogindConfDir, &k.LogindConfDir,
 			d.PathJoin("/etc/systemd")),
 	}
+}
+
+// KubeletCmdlineInfo holds kubelet CLI flags relevant to Wave 3 posture
+// checks (--config and --resolv-conf).
+type KubeletCmdlineInfo struct {
+	ConfigPath    string
+	HasResolvConf bool
+	ResolvConf    string
+}
+
+var defaultKubeletConfigCandidates = []string{
+	"/run/k0s/kubelet-config.yaml",
+	"/var/lib/k0s/kubelet-config.yaml",
+	"/run/k0s/kubelet/config.yaml",
+	"/var/lib/k0s/kubelet/config.yaml",
+}
+
+// InspectKubeletCmdline scans live /proc/<pid> entries for the host kubelet
+// process and extracts its --config and --resolv-conf flags.
+func (d *Deps) InspectKubeletCmdline(e *CycleEnv) KubeletCmdlineInfo {
+	pids, ok := d.CyclePIDs(e)
+	if !ok || len(pids) == 0 {
+		return KubeletCmdlineInfo{}
+	}
+	sorted := slices.Clone(pids)
+	slices.Sort(sorted)
+
+	var fallbackArgv []string
+	parseFlags := func(argv []string) KubeletCmdlineInfo {
+		var info KubeletCmdlineInfo
+		for i := 0; i < len(argv); i++ {
+			arg := argv[i]
+			switch {
+			case strings.HasPrefix(arg, "--config="):
+				info.ConfigPath = strings.TrimSpace(strings.TrimPrefix(arg, "--config="))
+			case arg == "--config" && i+1 < len(argv):
+				i++
+				info.ConfigPath = strings.TrimSpace(argv[i])
+			case strings.HasPrefix(arg, "--resolv-conf="):
+				info.HasResolvConf = true
+				info.ResolvConf = strings.TrimSpace(strings.TrimPrefix(arg, "--resolv-conf="))
+			case arg == "--resolv-conf" && i+1 < len(argv):
+				i++
+				info.HasResolvConf = true
+				info.ResolvConf = strings.TrimSpace(argv[i])
+			}
+		}
+		return info
+	}
+
+	for _, pid := range sorted {
+		st, sok := d.Proc.Stat(pid)
+		if !sok || !st.HasComm || st.Comm != "kubelet" {
+			continue
+		}
+		if cg, cerr := os.ReadFile(d.Proc.File(pid, "cgroup")); cerr == nil {
+			s := string(cg)
+			if strings.Contains(s, "kubepods") {
+				continue
+			}
+			argv := d.Proc.CmdlineIfUnblocked(pid, st, true)
+			if len(argv) == 0 {
+				continue
+			}
+			if strings.Contains(s, "k0sworker.service") || strings.Contains(s, "k0scontroller.service") {
+				return parseFlags(argv)
+			}
+			if fallbackArgv == nil {
+				fallbackArgv = argv
+			}
+			continue
+		}
+		argv := d.Proc.CmdlineIfUnblocked(pid, st, true)
+		if len(argv) > 0 && fallbackArgv == nil {
+			fallbackArgv = argv
+		}
+	}
+	if fallbackArgv != nil {
+		return parseFlags(fallbackArgv)
+	}
+	return KubeletCmdlineInfo{}
+}
+
+func resolveKubeletHostPath(hostRoot, hostPath string) string {
+	if hostPath == "" || strings.ContainsRune(hostPath, 0) || !filepath.IsAbs(hostPath) {
+		return ""
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(hostPath), "/") {
+		if seg == ".." {
+			return ""
+		}
+	}
+	cleaned := filepath.Clean(hostPath)
+	if hostRoot == "" || filepath.Clean(hostRoot) == "/" {
+		return cleaned
+	}
+	hr := filepath.Clean(hostRoot)
+	if cleaned == hr || strings.HasPrefix(cleaned, hr+string(filepath.Separator)) {
+		return cleaned
+	}
+	return filepath.Join(hr, strings.TrimPrefix(cleaned, "/"))
+}
+
+// KubeletConfigCandidates returns the kubelet config YAML paths to probe.
+// When KubeletConfigPath is explicitly configured, only that path is returned.
+// When unset, live kubelet `--config=` (resolved under HostRoot) is tried first,
+// followed by standard k0s kubelet-config.yaml paths under HostRoot.
+func (d *Deps) KubeletConfigCandidates(e *CycleEnv) []string {
+	if p := d.Cfg.Kubelet.KubeletConfigPath; p != "" {
+		return []string{p}
+	}
+	var out []string
+	add := func(p string) {
+		if p != "" && !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	info := d.InspectKubeletCmdline(e)
+	if info.ConfigPath != "" {
+		add(resolveKubeletHostPath(d.Cfg.HostRoot, info.ConfigPath))
+	}
+	for _, cand := range defaultKubeletConfigCandidates {
+		add(resolveKubeletHostPath(d.Cfg.HostRoot, cand))
+	}
+	return out
 }

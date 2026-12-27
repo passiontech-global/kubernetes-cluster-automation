@@ -22,11 +22,10 @@ import (
 )
 
 const (
-	defaultEpollMaxWatchesFile = "/proc/sys/fs/epoll/max_user_watches"
-	defaultEpollUserNSScanTTL  = 60 * time.Second
-	epollUserNSWarnRatio       = 0.80
-	maxEpollUserNSPIDs         = 4096
-	maxEpollScanFDs            = 65536
+	defaultEpollUserNSScanTTL = 60 * time.Second
+	epollUserNSWarnRatio      = 0.80
+	maxEpollUserNSPIDs        = 4096
+	maxEpollScanFDs           = 65536
 )
 
 var (
@@ -56,6 +55,7 @@ type epollUserNSSnapshot struct {
 	epollMaxOK     bool
 	epollMax       uint64
 	epollUsedOK    bool
+	epollTruncated bool
 	epollMaxUID    uint64
 	epollTopUID    uint32
 	epollRatioOK   bool
@@ -106,6 +106,10 @@ func readUserNSIdentity(nsPath string) (string, bool) {
 }
 
 func scanEpollAndUserNS(procRoot, epollMaxFile, userNSMaxFile string) epollUserNSSnapshot {
+	return scanEpollAndUserNSWithCaps(procRoot, epollMaxFile, userNSMaxFile, maxEpollUserNSPIDs, maxEpollScanFDs)
+}
+
+func scanEpollAndUserNSWithCaps(procRoot, epollMaxFile, userNSMaxFile string, maxPIDs, maxFDs int) epollUserNSSnapshot {
 	var snap epollUserNSSnapshot
 	if v, ok := fsx.ReadUintFile(epollMaxFile); ok {
 		snap.epollMaxOK = true
@@ -135,7 +139,8 @@ func scanEpollAndUserNS(procRoot, epollMaxFile, userNSMaxFile string) epollUserN
 		if !isPidDir(name) {
 			continue
 		}
-		if scannedPIDs >= maxEpollUserNSPIDs {
+		if scannedPIDs >= maxPIDs {
+			snap.epollTruncated = true
 			break
 		}
 		scannedPIDs++
@@ -146,7 +151,8 @@ func scanEpollAndUserNS(procRoot, epollMaxFile, userNSMaxFile string) epollUserN
 			uniqueUserNS[id] = struct{}{}
 		}
 
-		if scannedFDs >= maxEpollScanFDs {
+		if scannedFDs >= maxFDs {
+			snap.epollTruncated = true
 			continue
 		}
 		fdDir := filepath.Join(pidDir, "fd")
@@ -161,7 +167,8 @@ func scanEpollAndUserNS(procRoot, epollMaxFile, userNSMaxFile string) epollUserN
 			}
 		}
 		for _, fe := range fds {
-			if scannedFDs >= maxEpollScanFDs {
+			if scannedFDs >= maxFDs {
+				snap.epollTruncated = true
 				break
 			}
 			scannedFDs++
@@ -184,7 +191,7 @@ func scanEpollAndUserNS(procRoot, epollMaxFile, userNSMaxFile string) epollUserN
 		}
 	}
 
-	if sawAnyPID && snap.epollMaxOK {
+	if sawAnyPID && snap.epollMaxOK && !snap.epollTruncated {
 		snap.epollUsedOK = true
 		for uid, w := range perUIDWatches {
 			if w > snap.epollMaxUID {

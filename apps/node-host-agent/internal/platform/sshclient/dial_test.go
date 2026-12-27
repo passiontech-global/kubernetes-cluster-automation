@@ -641,3 +641,64 @@ func TestDialViaClosesLateDirectTCPIPConnOnTimeout(t *testing.T) {
 		}
 	}
 }
+
+// TestDialViaKeepaliveErrorClosesDeadBastion verifies that when DialVia times
+// out and the keepalive SendRequest probe fails (EOF / dead bastion), DialVia
+// closes the Bastion instead of leaving b.Closed()==false.
+func TestDialViaKeepaliveErrorClosesDeadBastion(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+	srvCfg.AddHostKey(hostSigner)
+
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		nc, aerr := ln.Accept()
+		if aerr != nil {
+			return
+		}
+		sconn, chans, reqs, serr := ssh.NewServerConn(nc, srvCfg)
+		if serr != nil {
+			return
+		}
+		// Close the bastion connection as soon as keepalive arrives so
+		// SendRequest returns an error (EOF) while direct-tcpip is stalled.
+		go func() {
+			for range reqs {
+				_ = sconn.Close()
+				return
+			}
+		}()
+		for range chans {
+			// Hold direct-tcpip unaccepted until DialVia times out and probes keepalive.
+		}
+	}()
+
+	cfg := dialTestConfig(t, nil)
+	cfg.Port = 22
+	cfg.Timeout = 80 * time.Millisecond
+
+	b, err := cfg.OpenBastion(context.Background(), "root@"+ln.Addr().String())
+	if err != nil {
+		t.Fatalf("OpenBastion: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+
+	if _, err := cfg.DialVia(context.Background(), "root", "10.0.0.99", b); err == nil {
+		t.Fatal("expected DialVia timeout error")
+	}
+	if !b.Closed() {
+		t.Fatal("dead bastion whose keepalive SendRequest returned error must be closed (b.Closed()==false)")
+	}
+}

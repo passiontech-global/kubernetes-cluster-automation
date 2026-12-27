@@ -661,3 +661,59 @@ func TestDrainArbitrationReleasesCompanionClaimsWhenPrimaryHeldByForeignOwner(t 
 		t.Fatalf("ccm_lease_loss companion enable blocked: res=%+v compEnabled=%v err=%v", res, compEnabled, err)
 	}
 }
+
+func TestDrainArbitrationPrimaryHeldForeignDoesNotOrphanSoleOwnedCompanion(t *testing.T) {
+	dir := t.TempDir()
+	ledger := hoststate.NewHAProxyDrainLedger(dir)
+	bad := newAPIStub(t)
+	good := newAPIStub(t)
+	ha := newFakeHAProxy(t,
+		[2]string{"hub1", bad.addr()},
+		[2]string{"hub2", good.addr()},
+	)
+	p, err := New(Config{
+		SocketPath:        ha.sockPath,
+		BackendName:       "kube_apiserver",
+		CompanionBackends: []string{"konn_back", "join_back"},
+		WatchdogStateDir:  dir,
+		DrainLedger:       ledger,
+		Mode:              ModeEnforce,
+		FailCycles:        1,
+		FrozenCycles:      1,
+		RecoverCycles:     1,
+		GapMin:            10,
+		HTTPClient:        bad.srv.Client(),
+		TokenFile:         "",
+		GuardSrc:          NewGuardReloader(t.TempDir()+"/absent.conf", GuardDefaults{}),
+	}, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// apiprober drains primary + both companions.
+	bad.set(100, 200)
+	good.set(100, 100)
+	p.Cycle(context.Background())
+
+	// Foreign owner holds primary + konn_back, but did NOT drain join_back.
+	if err := ledger.EnterFrom("kube_apiserver", "hub1", hoststate.HAProxyOwnerCCMLeaseLoss); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.EnterFrom("konn_back", "hub1", hoststate.HAProxyOwnerCCMLeaseLoss); err != nil {
+		t.Fatal(err)
+	}
+
+	// hub1 recovers for apiprober while primary is still held by ccm_lease_loss.
+	bad.set(300, 300)
+	good.set(300, 300)
+	p.Cycle(context.Background())
+
+	// Shared companion konn_back releases apiprober's claim so foreign owner isn't blocked.
+	if got := ledger.Owners("konn_back", "hub1"); !slices.Equal(got, []string{hoststate.HAProxyOwnerCCMLeaseLoss}) {
+		t.Fatalf("shared companion owners=%v want [ccm_lease_loss]", got)
+	}
+	// Sole-owned companion join_back MUST keep apiprober's claim so it isn't orphaned in MAINT.
+	if got := ledger.Owners("join_back", "hub1"); !slices.Equal(got, []string{hoststate.HAProxyOwnerAPIProber}) {
+		t.Fatalf("sole-owned companion orphaned: owners=%v want [apiprober]", got)
+	}
+}

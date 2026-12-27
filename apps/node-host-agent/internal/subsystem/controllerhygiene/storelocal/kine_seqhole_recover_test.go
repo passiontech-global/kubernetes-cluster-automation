@@ -488,3 +488,55 @@ func TestKineSeqHoleRecoverRespectsAndSpendsSharedFileRateRestart(t *testing.T) 
 		}
 	})
 }
+
+func TestKineSeqHoleRecoverUsesNewestEventTimestampAcrossSeriesAndDeprecated(t *testing.T) {
+	t.Run("series_last_observed_time_freshens_old_event", func(t *testing.T) {
+		e, cs := setupSeqHoleFixture(t, "ctrl-1")
+		e.H.Cfg.KineSeqHole.RecoverEnabled = true
+		e.H.State.Enter(cdeps.StateCacheWedged, "gap=25000")
+		ev := &eventsv1.Event{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "storm-series",
+				Namespace:         "default",
+				CreationTimestamp: metav1.NewTime(e.Now.Add(-40 * time.Minute)),
+			},
+			EventTime: metav1.NewMicroTime(e.Now.Add(-40 * time.Minute)),
+			Series: &eventsv1.EventSeries{
+				Count:            12,
+				LastObservedTime: metav1.NewMicroTime(e.Now.Add(-2 * time.Minute)),
+			},
+			Reason: "KineSequenceHoleBurnStorm",
+			Type:   corev1.EventTypeWarning,
+		}
+		if _, err := cs.EventsV1().Events("default").Create(context.Background(), ev, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		e.H.Check(cdeps.CheckKineTTL).Run(context.Background())
+		if e.RstN() != 1 {
+			t.Fatalf("expected recovery using fresh Series.LastObservedTime, got restarts=%v", e.Rst)
+		}
+	})
+
+	t.Run("deprecated_last_timestamp_freshens_projected_corev1_event", func(t *testing.T) {
+		e, cs := setupSeqHoleFixture(t, "ctrl-1")
+		e.H.Cfg.KineSeqHole.RecoverEnabled = true
+		e.H.State.Enter(cdeps.StateCacheWedged, "gap=25000")
+		ev := &eventsv1.Event{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "storm-corev1-projected",
+				Namespace:         "default",
+				CreationTimestamp: metav1.NewTime(e.Now.Add(-45 * time.Minute)),
+			},
+			DeprecatedLastTimestamp: metav1.NewTime(e.Now.Add(-3 * time.Minute)),
+			Reason:                  "KineSequenceHoleBurnStorm",
+			Type:                    corev1.EventTypeWarning,
+		}
+		if _, err := cs.EventsV1().Events("default").Create(context.Background(), ev, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		e.H.Check(cdeps.CheckKineTTL).Run(context.Background())
+		if e.RstN() != 1 {
+			t.Fatalf("expected recovery using fresh DeprecatedLastTimestamp, got restarts=%v", e.Rst)
+		}
+	})
+}

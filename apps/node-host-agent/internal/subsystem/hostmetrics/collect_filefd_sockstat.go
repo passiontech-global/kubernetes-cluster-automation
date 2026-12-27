@@ -42,9 +42,8 @@ const (
 	// io_uring/aio engines exhaust (EAGAIN masquerading as slow
 	// storage). Path seam vars (not Config fields) so tests can
 	// point them at fixture files without touching config.go.
-	defaultAIONrFile     = "/proc/sys/fs/aio-nr"
-	defaultAIOMaxFile    = "/proc/sys/fs/aio-max-nr"
-	defaultMaxUserNSFile = "/proc/sys/user/max_user_namespaces"
+	defaultAIONrFile  = "/proc/sys/fs/aio-nr"
+	defaultAIOMaxFile = "/proc/sys/fs/aio-max-nr"
 )
 
 const (

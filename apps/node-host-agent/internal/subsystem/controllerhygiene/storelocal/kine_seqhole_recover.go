@@ -239,10 +239,7 @@ func (c *TTLCheck) kineSeqHoleBurnStormActive(ctx context.Context) (bool, string
 				if ev.Reason != kineSeqHoleReasonStorm || ev.Type != corev1.EventTypeWarning || ev.Action == kineSeqHoleActionObserve {
 					continue
 				}
-				ts := ev.EventTime.Time
-				if ts.IsZero() {
-					ts = ev.CreationTimestamp.Time
-				}
+				ts := seqHoleEventTimestamp(ev)
 				if isFreshSeqHoleTimestamp(ts, now) {
 					return true, fmt.Sprintf("k8s-eventsv1:%s/%s", ns, ev.Name)
 				}
@@ -254,6 +251,22 @@ func (c *TTLCheck) kineSeqHoleBurnStormActive(ctx context.Context) (bool, string
 		}
 	}
 	return false, ""
+}
+
+func seqHoleEventTimestamp(ev *eventsv1.Event) time.Time {
+	var newest time.Time
+	consider := func(t time.Time) {
+		if !t.IsZero() && (newest.IsZero() || t.After(newest)) {
+			newest = t
+		}
+	}
+	if ev.Series != nil {
+		consider(ev.Series.LastObservedTime.Time)
+	}
+	consider(ev.DeprecatedLastTimestamp.Time)
+	consider(ev.EventTime.Time)
+	consider(ev.CreationTimestamp.Time)
+	return newest
 }
 
 func isFreshSeqHoleTimestamp(ts, now time.Time) bool {

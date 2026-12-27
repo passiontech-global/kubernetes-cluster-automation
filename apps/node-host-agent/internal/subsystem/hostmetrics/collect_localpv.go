@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -39,10 +40,11 @@ const (
 // per scrape is too heavy on a node with hundreds of LocalPVs). The
 // mutex is private.
 type localpvCache struct {
-	mu    sync.Mutex
-	at    time.Time
-	bytes map[string]int64
-	fails int // consecutive failed walks over the cached snapshot
+	mu     sync.Mutex
+	at     time.Time
+	bytes  map[string]int64
+	fails  int // consecutive failed walks over the cached snapshot
+	cursor atomic.Uint64
 }
 
 // get returns the per-PVC bytes, walking at most once under the
@@ -167,27 +169,58 @@ func (c *Collector) walkLocalPVDirsCtx(ctx context.Context) map[string]int64 {
 	if c.cfg.localPVTotalBudget > 0 {
 		totalBudget = c.cfg.localPVTotalBudget
 	}
-	out := map[string]int64{}
+	var pvcDirs []string
 	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), "pvc-") {
+			pvcDirs = append(pvcDirs, e.Name())
+		}
+	}
+	out := map[string]int64{}
+	n := len(pvcDirs)
+	if n == 0 {
+		c.lpv.cursor.Store(0)
+		return out
+	}
+	start := int(c.lpv.cursor.Load() % uint64(n))
+	nextCursor := 0
+	truncated := false
+	for i := range n {
 		if ctx != nil && ctx.Err() != nil {
 			return nil
 		}
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), "pvc-") {
-			continue
-		}
+		idx := (start + i) % n
 		if totalBudget <= 0 {
+			nextCursor = idx
+			truncated = true
 			break
 		}
-		out[e.Name()] = dirSizeBytesBudget(
-			filepath.Join(c.cfg.OpenEBSLocalDir, e.Name()),
+		name := pvcDirs[idx]
+		out[name] = dirSizeBytesBudget(
+			filepath.Join(c.cfg.OpenEBSLocalDir, name),
 			&totalBudget,
 			localPVMaxWalkEntries)
 		if c.cfg.reclaimSlabFn != nil {
 			c.cfg.reclaimSlabFn()
 		}
+		if totalBudget <= 0 && i+1 < n {
+			// Advance to the next unwalked PVC (or retry this partially walked
+			// PVC on the next cycle while always advancing past start).
+			if idx != start {
+				nextCursor = idx
+			} else {
+				nextCursor = (start + 1) % n
+			}
+			truncated = true
+			break
+		}
 	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil
+	}
+	if truncated {
+		c.lpv.cursor.Store(uint64(nextCursor))
+	} else {
+		c.lpv.cursor.Store(0)
 	}
 	return out
 }

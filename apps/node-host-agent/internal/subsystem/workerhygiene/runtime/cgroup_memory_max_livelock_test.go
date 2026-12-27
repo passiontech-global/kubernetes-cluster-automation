@@ -72,8 +72,10 @@ func TestCgroupMemoryMaxLivelockObserveDefaultAndOptInEvict(t *testing.T) {
 	dirA := makePodSliceDir(t, cgRoot, wdepstest.UIDA)
 	dirB := makePodSliceDir(t, cgRoot, wdepstest.UIDB)
 	const giB = int64(1 << 30)
-	// Test child container scope memory.min walk alignment with hostmetrics/collect_memory_min.go.
-	wdepstest.WriteFile(t, filepath.Join(dirA, "memory.min"), "0\n")
+	// Test child container scope memory.min walk alignment with hostmetrics/collect_memory_min.go
+	// under Linux cgroup v2 parent clamping semantics.
+	wdepstest.WriteFile(t, filepath.Join(cgRoot, "kubepods.slice", "memory.min"), "max\n")
+	wdepstest.WriteFile(t, filepath.Join(dirA, "memory.min"), fmt.Sprintf("%d\n", 5*giB))
 	wdepstest.WriteFile(t, filepath.Join(dirA, "cri-containerd-app.scope", "memory.min"), fmt.Sprintf("%d\n", 5*giB))
 	wdepstest.WriteFile(t, filepath.Join(dirB, "memory.min"), fmt.Sprintf("%d\n", 4*giB))
 
@@ -158,5 +160,28 @@ func TestCgroupMemoryMaxLivelockEnvDefaultsOff(t *testing.T) {
 	cfg = wdeps.ConfigFromEnv(wdeps.EnvDeps{})
 	if !cfg.Runtime.MemoryMaxLivelockEvictEnabled {
 		t.Fatal("MemoryMaxLivelockEvictEnabled not enabled by env")
+	}
+}
+
+func TestCgroupMemoryMinParentClampingPreventsFalseOvercommit(t *testing.T) {
+	e := fixture(t)
+	cgRoot := filepath.Join(t.TempDir(), "cgroup")
+	setupCgroupV2Root(t, cgRoot)
+	e.H.Cfg.Runtime.CgroupRoot = cgRoot
+
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "meminfo"), "MemTotal:       10485760 kB\nMemAvailable:    5242880 kB\n")
+	dirA := makePodSliceDir(t, cgRoot, wdepstest.UIDA)
+	dirB := makePodSliceDir(t, cgRoot, wdepstest.UIDB)
+	const giB = int64(1 << 30)
+	// kubepods.slice memory.min is 0 (or capped at 4 GiB), while child pods request 9 GiB.
+	// Linux cgroup v2 clamps descendants to parent effective cap -> no overcommit warning.
+	wdepstest.WriteFile(t, filepath.Join(cgRoot, "kubepods.slice", "memory.min"), "0\n")
+	wdepstest.WriteFile(t, filepath.Join(dirA, "memory.min"), fmt.Sprintf("%d\n", 5*giB))
+	wdepstest.WriteFile(t, filepath.Join(dirB, "memory.min"), fmt.Sprintf("%d\n", 4*giB))
+
+	chk := e.H.Check(wdeps.CheckCgroupMemoryMaxLivelock)
+	chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+	if strings.Contains(e.LogLines(t), "memory.min=") {
+		t.Fatalf("zero kubepods.slice memory.min caused false overcommit warning:\n%s", e.LogLines(t))
 	}
 }

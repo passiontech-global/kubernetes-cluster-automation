@@ -93,6 +93,47 @@ func TestDetectKubeProxyNFTablesMode(t *testing.T) {
 			t.Fatal("expected iptables mode in --config YAML to return false")
 		}
 	})
+
+	t.Run("opens containerized /proc/<pid>/root symlink via OpenRoot without collapsing to host /", func(t *testing.T) {
+		procCfg := t.TempDir()
+		containerRoot := t.TempDir()
+		// Simulate Kubernetes ConfigMap symlink chain inside the container rootfs.
+		dataDir := filepath.Join(containerRoot, "var", "lib", "kube-proxy", "..2026_12_27")
+		if err := os.MkdirAll(dataDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dataDir, "config.conf"),
+			[]byte("apiVersion: kubeproxy.config.k8s.io/v1alpha1\nkind: KubeProxyConfiguration\nmode: nftables\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		kpDir := filepath.Join(containerRoot, "var", "lib", "kube-proxy")
+		if err := os.Symlink("..2026_12_27", filepath.Join(kpDir, "..data")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("..data/config.conf", filepath.Join(kpDir, "config.conf")); err != nil {
+			t.Fatal(err)
+		}
+		pidDir := filepath.Join(procCfg, "6161")
+		if err := os.MkdirAll(pidDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(containerRoot, filepath.Join(pidDir, "root")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pidDir, "cmdline"),
+			[]byte("/usr/local/bin/kube-proxy\x00--config=/var/lib/kube-proxy/config.conf\x00"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if !detectKubeProxyNFTablesModeWithHostRoot(procCfg, filepath.Join(t.TempDir(), "empty-host")) {
+			t.Fatal("expected nftables detection through /proc/<pid>/root symlinked container rootfs")
+		}
+		// Traversal / NUL / relative paths must be rejected.
+		for _, bad := range []string{"", "relative/config.conf", "/var/lib/../../etc/passwd", "/var/lib/kube-proxy/bad\x00.conf"} {
+			if _, err := readKubeProxyConfigFromProcRoot(procCfg, "6161", bad, 1<<20); err == nil {
+				t.Fatalf("expected invalid path %q to be rejected", bad)
+			}
+		}
+	})
 }
 
 func TestCheckKubeProxyNFTObserveAndOptInBounce(t *testing.T) {

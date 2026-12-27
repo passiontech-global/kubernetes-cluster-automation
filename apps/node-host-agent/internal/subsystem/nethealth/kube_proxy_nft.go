@@ -9,11 +9,14 @@ package nethealth
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"go.yaml.in/yaml/v3"
@@ -85,28 +88,86 @@ func detectKubeProxyNFTablesModeWithHostRoot(procRoot, hostRoot string) bool {
 
 func readKubeProxyConfigFile(procRoot, hostRoot, pid, cfgPath string) ([]byte, error) {
 	const maxKubeProxyConfigBytes = 1 << 20
-	if !filepath.IsAbs(cfgPath) {
+	if cfgPath == "" || strings.ContainsRune(cfgPath, 0) || !filepath.IsAbs(cfgPath) {
 		return nil, os.ErrInvalid
 	}
-	roots := []string{filepath.Join(procRoot, pid, "root")}
-	if hostRoot != "" && hostRoot != "/" {
-		roots = append(roots, hostRoot)
-	}
-	roots = append(roots, "/")
-	var lastErr error
-	for _, root := range roots {
-		resolved, err := procfs.JoinConfinedHostPath(root, cfgPath)
-		if err != nil {
-			lastErr = err
-			continue
+	for _, seg := range strings.Split(filepath.ToSlash(cfgPath), "/") {
+		if seg == ".." {
+			return nil, fmt.Errorf("kube-proxy config path %q contains traversal segment", cfgPath)
 		}
-		b, err := procfs.ReadRegularBounded(resolved, maxKubeProxyConfigBytes)
-		if err == nil {
-			return b, nil
-		}
-		lastErr = err
 	}
-	return nil, lastErr
+	// Open directly under /proc/<pid>/root via os.OpenRoot instead of
+	// procfs.JoinConfinedHostPath: on Linux readlink("/proc/<pid>/root") is "/",
+	// so filepath.EvalSymlinks collapses the container mount-ns magic link back
+	// to the agent's own "/" and misses pod-mounted ConfigMap files.
+	if b, err := readKubeProxyConfigFromProcRoot(procRoot, pid, cfgPath, maxKubeProxyConfigBytes); err == nil {
+		return b, nil
+	} else {
+		var roots []string
+		if hostRoot != "" && hostRoot != "/" {
+			roots = append(roots, hostRoot)
+		}
+		roots = append(roots, "/")
+		lastErr := err
+		for _, root := range roots {
+			resolved, jerr := procfs.JoinConfinedHostPath(root, cfgPath)
+			if jerr != nil {
+				lastErr = jerr
+				continue
+			}
+			b, rerr := procfs.ReadRegularBounded(resolved, maxKubeProxyConfigBytes)
+			if rerr == nil {
+				return b, nil
+			}
+			lastErr = rerr
+		}
+		return nil, lastErr
+	}
+}
+
+func readKubeProxyConfigFromProcRoot(procRoot, pid, cfgPath string, maxBytes int64) ([]byte, error) {
+	if cfgPath == "" || strings.ContainsRune(cfgPath, 0) || !filepath.IsAbs(cfgPath) {
+		return nil, os.ErrInvalid
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(cfgPath), "/") {
+		if seg == ".." {
+			return nil, fmt.Errorf("kube-proxy config path %q contains traversal segment", cfgPath)
+		}
+	}
+	rel := strings.TrimPrefix(filepath.Clean(cfgPath), "/")
+	if rel == "" || rel == "." || rel == ".." {
+		return nil, os.ErrInvalid
+	}
+	r, err := os.OpenRoot(filepath.Join(procRoot, pid, "root"))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = r.Close() }()
+
+	f, err := r.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, errors.New("kube-proxy config is not a regular file")
+	}
+	if fi.Size() > maxBytes {
+		return nil, fmt.Errorf("kube-proxy config exceeds %d bytes", maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("kube-proxy config exceeds %d bytes", maxBytes)
+	}
+	return data, nil
 }
 
 func kubeProxyArgsUseNFTables(args []string, readConfig func(string) ([]byte, error)) bool {

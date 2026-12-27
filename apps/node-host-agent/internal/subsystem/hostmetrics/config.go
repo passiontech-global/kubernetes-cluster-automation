@@ -548,10 +548,10 @@ func (c *Config) applyDefaults() {
 		c.aioMaxFile = defaultAIOMaxFile
 	}
 	if c.maxUserNSFile == "" {
-		c.maxUserNSFile = defaultMaxUserNSFile
+		c.maxUserNSFile = filepath.Join(c.ProcRoot, "sys", "user", "max_user_namespaces")
 	}
 	if c.epollMaxWatchesFile == "" {
-		c.epollMaxWatchesFile = defaultEpollMaxWatchesFile
+		c.epollMaxWatchesFile = filepath.Join(c.ProcRoot, "sys", "fs", "epoll", "max_user_watches")
 	}
 	if c.SysCPUDir == "" {
 		c.SysCPUDir = filepath.Join(c.HostRoot, "sys", "devices", "system", "cpu")

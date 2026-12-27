@@ -50,6 +50,34 @@ func TestLocalPVSharedBudgetAndCtxCancel(t *testing.T) {
 		t.Fatalf("shared cross-PVC budget did not cap walks: got %d PVCs (%v), want < 3", len(got), got)
 	}
 
+	// Verify cursor rotation prevents permanent starvation of later PVCs (#3..#5).
+	pvcRoot2 := t.TempDir()
+	cfg2, _ := fixture(t)
+	cfg2.OpenEBSLocalDir = pvcRoot2
+	cfg2.localPVTotalBudget = 8
+	allPVCs := []string{"pvc-001", "pvc-002", "pvc-003", "pvc-004", "pvc-005"}
+	for _, pvc := range allPVCs {
+		dir := filepath.Join(pvcRoot2, pvc)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 6 {
+			testutil.WriteFile(t, filepath.Join(dir, fmt.Sprintf("f%d.bin", i)), "0123456789")
+		}
+	}
+	c2 := New(cfg2)
+	seen := map[string]bool{}
+	for range 5 {
+		for k := range c2.walkLocalPVDirsCtx(context.Background()) {
+			seen[k] = true
+		}
+	}
+	for _, pvc := range allPVCs {
+		if !seen[pvc] {
+			t.Fatalf("PVC %s was permanently starved across 5 rotating scans: seen=%v", pvc, seen)
+		}
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if res := c.walkLocalPVDirsCtx(ctx); res != nil {
@@ -277,6 +305,34 @@ func TestStandaloneUses60sTCPCache(t *testing.T) {
 func TestCPUDeliveredProbeStopsCleanly(t *testing.T) {
 	cfg, _ := fixture(t)
 	c := New(cfg)
+	// Verify cursor rotation prevents permanent starvation of later PVCs (#3..#5).
+	pvcRoot2 := t.TempDir()
+	cfg2, _ := fixture(t)
+	cfg2.OpenEBSLocalDir = pvcRoot2
+	cfg2.localPVTotalBudget = 8
+	allPVCs := []string{"pvc-001", "pvc-002", "pvc-003", "pvc-004", "pvc-005"}
+	for _, pvc := range allPVCs {
+		dir := filepath.Join(pvcRoot2, pvc)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 6 {
+			testutil.WriteFile(t, filepath.Join(dir, fmt.Sprintf("f%d.bin", i)), "0123456789")
+		}
+	}
+	c2 := New(cfg2)
+	seen := map[string]bool{}
+	for range 5 {
+		for k := range c2.walkLocalPVDirsCtx(context.Background()) {
+			seen[k] = true
+		}
+	}
+	for _, pvc := range allPVCs {
+		if !seen[pvc] {
+			t.Fatalf("PVC %s was permanently starved across 5 rotating scans: seen=%v", pvc, seen)
+		}
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, _, ok := c.measureCPUCtx(ctx); ok {
@@ -295,11 +351,12 @@ func TestKubepodsMemoryMinOvercommitObserveOnly(t *testing.T) {
 	const memTotalBytes = uint64(10) << 30
 	testutil.WriteFile(t, cfg.MeminfoFile, fmt.Sprintf("MemTotal: %d kB\n", memTotalBytes/1024))
 
-	// Nested hierarchy: kubepods.slice (0) -> burstable (0) -> podA (4 GiB) -> ctr1 (4 GiB)
+	// Nested hierarchy with cgroup v2 memory.min propagation:
+	// kubepods.slice (max) -> burstable (max) -> podA (4 GiB) -> ctr1 (4 GiB)
 	// + podB (3 GiB) -> effective sum = 7 GiB (70%, NOT double-counted as 11 GiB!).
 	kp := filepath.Join(cfg.CgroupRoot, "kubepods.slice")
-	testutil.WriteFile(t, filepath.Join(kp, "memory.min"), "0\n")
-	testutil.WriteFile(t, filepath.Join(kp, "kubepods-burstable.slice", "memory.min"), "0\n")
+	testutil.WriteFile(t, filepath.Join(kp, "memory.min"), "max\n")
+	testutil.WriteFile(t, filepath.Join(kp, "kubepods-burstable.slice", "memory.min"), "max\n")
 	testutil.WriteFile(t, filepath.Join(kp, "kubepods-burstable.slice", "podA.slice", "memory.min"),
 		fmt.Sprintf("%d\n", uint64(4)<<30))
 	testutil.WriteFile(t, filepath.Join(kp, "kubepods-burstable.slice", "podA.slice", "cri-containerd-1.scope", "memory.min"),
@@ -327,6 +384,25 @@ func TestKubepodsMemoryMinOvercommitObserveOnly(t *testing.T) {
 	ov, ok = metricValue(t, c, "node_host_agent_cgroup_kubepods_memory_min_overcommit", map[string]string{"node": "node-a"})
 	if !ok || ov != 1 {
 		t.Fatalf("overcommit at 90%% = (%v, %v), want (1, true)", ov, ok)
+	}
+
+	// Linux cgroup v2 parent clamping: kubepods.slice capped at 5 GiB clamps
+	// 9 GiB of child pod memory.min down to 5 GiB (50% -> overcommit=0).
+	testutil.WriteFile(t, filepath.Join(kp, "memory.min"), fmt.Sprintf("%d\n", uint64(5)<<30))
+	bytesGot, ok = metricValue(t, c, "node_host_agent_cgroup_kubepods_memory_min_bytes", map[string]string{"node": "node-a"})
+	if !ok || uint64(bytesGot) != uint64(5)<<30 {
+		t.Fatalf("parent-capped memory_min_bytes = (%v, %v), want %d", bytesGot, ok, uint64(5)<<30)
+	}
+	ov, ok = metricValue(t, c, "node_host_agent_cgroup_kubepods_memory_min_overcommit", map[string]string{"node": "node-a"})
+	if !ok || ov != 0 {
+		t.Fatalf("overcommit with 5GiB kubepods cap = (%v, %v), want (0, true)", ov, ok)
+	}
+
+	// kubepods.slice memory.min=0 clamps all descendants to 0 effective protection.
+	testutil.WriteFile(t, filepath.Join(kp, "memory.min"), "0\n")
+	bytesGot, ok = metricValue(t, c, "node_host_agent_cgroup_kubepods_memory_min_bytes", map[string]string{"node": "node-a"})
+	if !ok || uint64(bytesGot) != 0 {
+		t.Fatalf("zero-parent memory_min_bytes = (%v, %v), want 0", bytesGot, ok)
 	}
 }
 
@@ -388,5 +464,26 @@ func TestEpollAndUserNSAuditObserveOnly(t *testing.T) {
 	gotNSRatio, ok := metricValue(t, c, "node_host_agent_user_namespaces_used_ratio", map[string]string{"node": "node-a"})
 	if !ok || math.Abs(gotNSRatio-0.20) > 0.001 {
 		t.Fatalf("user_namespaces_used_ratio = (%v, %v), want 0.20", gotNSRatio, ok)
+	}
+
+	// Round 1 #20: epollMaxWatchesFile and maxUserNSFile must default under ProcRoot,
+	// and hitting the FD scan cap must mark epollTruncated=true and epollUsedOK=false.
+	cfgDef := Config{ProcRoot: filepath.Join(t.TempDir(), "custom-proc")}
+	cfgDef.applyDefaults()
+	wantEpoll := filepath.Join(cfgDef.ProcRoot, "sys", "fs", "epoll", "max_user_watches")
+	wantUserNS := filepath.Join(cfgDef.ProcRoot, "sys", "user", "max_user_namespaces")
+	if cfgDef.epollMaxWatchesFile != wantEpoll || cfgDef.maxUserNSFile != wantUserNS {
+		t.Fatalf("defaults ignored ProcRoot: epoll=%q (want %q), userns=%q (want %q)",
+			cfgDef.epollMaxWatchesFile, wantEpoll, cfgDef.maxUserNSFile, wantUserNS)
+	}
+	// Create 3 FDs under pid1 and scan with maxFDs=2 -> must truncate and leave epollUsedOK=false.
+	for _, fd := range []string{"8", "9"} {
+		if err := os.Symlink("/dev/null", filepath.Join(pid1, "fd", fd)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	truncSnap := scanEpollAndUserNSWithCaps(cfg.ProcRoot, cfg.epollMaxWatchesFile, cfg.maxUserNSFile, 4096, 2)
+	if !truncSnap.epollTruncated || truncSnap.epollUsedOK || truncSnap.epollRatioOK {
+		t.Fatalf("truncated scan must set epollTruncated=true and epollUsedOK=false: %+v", truncSnap)
 	}
 }

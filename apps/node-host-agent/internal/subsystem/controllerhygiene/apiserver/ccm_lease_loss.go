@@ -464,10 +464,26 @@ func (c *CCMLeaseLossCheck) recoverDrainTarget(ctx context.Context, cfg cdeps.CC
 
 	if len(heldPrimary) > 0 {
 		// Release ccm-lease-loss's companion ledger claims without enabling
-		// companions in HAProxy so the foreign owner holding primary stays
-		// in control of the drained backend group (apiprober parity).
+		// companions in HAProxy ONLY for companions that also carry a foreign
+		// owner (apiprober parity), so a sole-owned companion is never orphaned
+		// in MAINT if the foreign owner didn't drain it.
+		snap := c.d.DrainLedger.Snapshot()
 		for _, be := range cfg.CompanionBackends {
-			if be != "" {
+			if be == "" {
+				continue
+			}
+			owners := snap[be][target]
+			if !slices.Contains(owners, hoststate.HAProxyOwnerCCMLeaseLoss) {
+				continue
+			}
+			hasForeign := false
+			for _, o := range owners {
+				if o != hoststate.HAProxyOwnerCCMLeaseLoss {
+					hasForeign = true
+					break
+				}
+			}
+			if hasForeign {
 				_, _, _ = c.d.DrainLedger.ExitFrom(be, target, hoststate.HAProxyOwnerCCMLeaseLoss)
 			}
 		}

@@ -103,36 +103,26 @@ func (c *HostResolvLoopCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 }
 
 func (c *HostResolvLoopCheck) effectiveKubeletResolvConf(e *wdeps.CycleEnv) string {
-	// 1. Check kubelet config YAML (KubeletConfigPath).
-	if p := c.d.Cfg.Kubelet.KubeletConfigPath; p != "" {
-		if b, err := os.ReadFile(p); err == nil { // #nosec G304 -- configured kubelet config path
-			if m := kubeletResolvConfYAMLRe.FindSubmatch(b); len(m) >= 2 {
-				val := strings.TrimSpace(string(m[1]))
-				if val != "" && val != `""` && val != `''` {
-					return val
-				}
-			}
-		}
+	// 1. Check live kubelet process cmdline for --resolv-conf=<path> FIRST
+	// (CLI flag overrides kubelet config YAML in kubelet).
+	info := c.d.InspectKubeletCmdline(e)
+	if info.HasResolvConf {
+		return info.ResolvConf
 	}
-	// 2. Check live kubelet process cmdline for --resolv-conf=<path>.
-	pids, ok := c.d.CyclePIDs(e)
-	if !ok {
-		return ""
-	}
-	for _, pid := range pids {
-		st, sok := c.d.Proc.Stat(pid)
-		if !sok || !st.HasComm || st.Comm != "kubelet" {
+	// 2. Check kubelet config YAML (explicit KubeletConfigPath or auto-discovered
+	// --config= / standard k0s candidates).
+	for _, p := range c.d.KubeletConfigCandidates(e) {
+		b, err := os.ReadFile(p) // #nosec G304 -- configured/discovered host kubelet config path
+		if err != nil {
 			continue
 		}
-		argv := c.d.Proc.CmdlineIfUnblocked(pid, st, true)
-		for i := 0; i < len(argv); i++ {
-			if val, found := strings.CutPrefix(argv[i], "--resolv-conf="); found {
-				return strings.TrimSpace(val)
-			}
-			if argv[i] == "--resolv-conf" && i+1 < len(argv) {
-				return strings.TrimSpace(argv[i+1])
+		if m := kubeletResolvConfYAMLRe.FindSubmatch(b); len(m) >= 2 {
+			val := strings.TrimSpace(string(m[1]))
+			if val != "" && val != `""` && val != `''` {
+				return val
 			}
 		}
+		return ""
 	}
 	return ""
 }

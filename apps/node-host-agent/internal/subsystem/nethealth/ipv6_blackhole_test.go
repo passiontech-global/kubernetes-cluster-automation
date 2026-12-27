@@ -115,6 +115,60 @@ COMMIT`
 			t.Fatalf("type 200 prefix-matched PTB: got (ptb=%t, ndp=%t), want (false, false)", ptb, ndp)
 		}
 	})
+
+	t.Run("ip6tables ACCEPT in mangle does not silence DROP in filter", func(t *testing.T) {
+		ip6 := `*mangle
+:INPUT ACCEPT [0:0]
+-A INPUT -p ipv6-icmp --icmpv6-type 2 -j ACCEPT
+COMMIT
+*filter
+:INPUT ACCEPT [0:0]
+-A INPUT -p ipv6-icmp --icmpv6-type 2 -j DROP
+COMMIT`
+		ptb, ndp := analyzeIPv6FirewallRules("", ip6)
+		if !ptb || ndp {
+			t.Fatalf("mangle ACCEPT silenced filter DROP: got (ptb=%t, ndp=%t), want (true, false)", ptb, ndp)
+		}
+	})
+
+	t.Run("ip6tables negated icmpv6-type DROP and ACCEPT handled", func(t *testing.T) {
+		// `! --icmpv6-type 128 -j DROP` drops everything except echo-request (so drops PTB + NDP).
+		ip6Drop := `*filter
+:INPUT ACCEPT [0:0]
+-A INPUT -p ipv6-icmp ! --icmpv6-type 128 -j DROP
+COMMIT`
+		ptb, ndp := analyzeIPv6FirewallRules("", ip6Drop)
+		if !ptb || !ndp {
+			t.Fatalf("negated DROP missed PTB/NDP: got (ptb=%t, ndp=%t), want (true, true)", ptb, ndp)
+		}
+		// `! --icmpv6-type 2 -j ACCEPT` accepts NDP, NOT PTB; subsequent blanket DROP still drops PTB!
+		ip6Acc := `*filter
+:INPUT ACCEPT [0:0]
+-A INPUT -p ipv6-icmp ! --icmpv6-type 2 -j ACCEPT
+-A INPUT -p ipv6-icmp -j DROP
+COMMIT`
+		ptb, ndp = analyzeIPv6FirewallRules("", ip6Acc)
+		if !ptb || ndp {
+			t.Fatalf("negated ACCEPT wrong: got (ptb=%t, ndp=%t), want (true, false)", ptb, ndp)
+		}
+	})
+
+	t.Run("nft nested multiline set brace does not exit chain prematurely", func(t *testing.T) {
+		nft := `table inet filter {
+	chain input {
+		type filter hook input priority 0; policy accept;
+		ip6 saddr {
+			2001:db8::1,
+			2001:db8::2
+		} accept
+		icmpv6 type packet-too-big drop
+	}
+}`
+		ptb, ndp := analyzeIPv6FirewallRules(nft, "")
+		if !ptb || ndp {
+			t.Fatalf("nested nft block exited chain early: got (ptb=%t, ndp=%t), want (true, false)", ptb, ndp)
+		}
+	})
 }
 
 func TestConfigIfInet6FileUsesProcRoot(t *testing.T) {

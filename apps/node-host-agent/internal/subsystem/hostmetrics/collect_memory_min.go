@@ -72,19 +72,30 @@ func readCgroupMemoryMin(dir string, memTotalBytes uint64) (uint64, bool) {
 	return v, true
 }
 
-// walkKubepodsMemoryMin recursively computes the effective memory.min under
-// dir as max(ownMin, sum(childEffective)) so MemoryQoS hierarchies that set
-// memory.min on both pod and container cgroups are never double-counted.
-func walkKubepodsMemoryMin(dir string, memTotalBytes uint64, budget *int) (bytes uint64, readable bool) {
+// walkKubepodsMemoryMin recursively computes the effective cgroup v2 memory.min
+// under dir matching Linux kernel clamping semantics: each cgroup's effective
+// protection is bounded by parentCap (`effCap = min(ownMin, parentCap)`), and
+// the sum of children's effective memory.min is clamped to `min(childSum, effCap)`.
+func walkKubepodsMemoryMin(dir string, parentCap, memTotalBytes uint64, budget *int) (bytes uint64, readable bool) {
 	if *budget <= 0 {
 		return 0, false
 	}
 	*budget--
 
 	ownMin, ownOK := readCgroupMemoryMin(dir, memTotalBytes)
+	effCap := parentCap
+	if ownOK {
+		effCap = min(ownMin, parentCap)
+		if effCap == 0 {
+			return 0, true
+		}
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return ownMin, ownOK
+		if !ownOK {
+			return 0, false
+		}
+		return effCap, true
 	}
 	var childSum uint64
 	var anyChildOK bool
@@ -95,7 +106,7 @@ func walkKubepodsMemoryMin(dir string, memTotalBytes uint64, budget *int) (bytes
 		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
 			continue
 		}
-		cMin, cOK := walkKubepodsMemoryMin(filepath.Join(dir, e.Name()), memTotalBytes, budget)
+		cMin, cOK := walkKubepodsMemoryMin(filepath.Join(dir, e.Name()), effCap, memTotalBytes, budget)
 		if cOK {
 			anyChildOK = true
 			if ^uint64(0)-childSum < cMin {
@@ -108,7 +119,10 @@ func walkKubepodsMemoryMin(dir string, memTotalBytes uint64, budget *int) (bytes
 	if !ownOK && !anyChildOK {
 		return 0, false
 	}
-	return max(ownMin, childSum), true
+	if !anyChildOK {
+		return effCap, true
+	}
+	return min(childSum, effCap), true
 }
 
 func (c *Collector) refreshMemoryMinSnapshot() memoryMinSnapshot {
@@ -164,7 +178,7 @@ func (c *Collector) scanKubepodsMemoryMin() memoryMinSnapshot {
 		return memoryMinSnapshot{}
 	}
 	budget := maxMemMinWalkDirs
-	sumBytes, readable := walkKubepodsMemoryMin(kubepodsDir, memTotal, &budget)
+	sumBytes, readable := walkKubepodsMemoryMin(kubepodsDir, memTotal, memTotal, &budget)
 	if !readable {
 		return memoryMinSnapshot{}
 	}

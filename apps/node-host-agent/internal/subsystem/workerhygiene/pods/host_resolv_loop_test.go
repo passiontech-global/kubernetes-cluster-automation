@@ -66,3 +66,41 @@ func TestHostResolvLoopCorrelation(t *testing.T) {
 		t.Fatalf("HostResolvLoopRisk=%v want 0 without 127.0.0.53", got)
 	}
 }
+
+func TestHostResolvLoopCLIOverridesYAMLAndAutoDiscoversRunK0s(t *testing.T) {
+	// Default KubeletConfigPath must be "" to allow auto-discovery.
+	if cfg := wdeps.ConfigFromEnv(wdeps.EnvDeps{}); cfg.Kubelet.KubeletConfigPath != "" {
+		t.Fatalf("default KubeletConfigPath = %q, want empty", cfg.Kubelet.KubeletConfigPath)
+	}
+
+	e := fixture(t)
+	hostRoot := t.TempDir()
+	e.H.Cfg.HostRoot = hostRoot
+	e.H.Cfg.Kubelet.KubeletConfigPath = "" // auto-discover
+	wdepstest.WriteFile(t, e.ResolvConf, "nameserver 127.0.0.53\n")
+	// /run/k0s/kubelet-config.yaml sets resolvConf=/etc/resolv.conf (bad),
+	// but kubelet CLI passes --resolv-conf=/run/systemd/resolve/resolv.conf (good, overrides YAML!).
+	wdepstest.WriteFile(t, filepath.Join(hostRoot, "run", "k0s", "kubelet-config.yaml"),
+		"apiVersion: kubelet.config.k8s.io/v1beta1\nresolvConf: /etc/resolv.conf\n")
+	e.MkProc(t, 888, "S", "", "")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "888", "stat"),
+		"888 (kubelet) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "888", "cmdline"),
+		"/usr/bin/kubelet\x00--resolv-conf=/run/systemd/resolve/resolv.conf\x00")
+
+	chk := e.H.Check(wdeps.CheckHostResolvLoop)
+	ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, PidsOnce: wdepstest.PidsOf(888)}
+	chk.Run(context.Background(), ce)
+	if got := promtest.ToFloat64(e.H.Deps.HostResolvLoopRisk); got != 0 {
+		t.Fatalf("CLI --resolv-conf did not override YAML resolvConf: risk=%v want 0", got)
+	}
+
+	// Without CLI --resolv-conf, auto-discovery finds /run/k0s/kubelet-config.yaml.
+	wdepstest.WriteFile(t, filepath.Join(hostRoot, "run", "k0s", "kubelet-config.yaml"),
+		"apiVersion: kubelet.config.k8s.io/v1beta1\nresolvConf: /run/systemd/resolve/resolv.conf\n")
+	ce.PidsOnce = wdepstest.PidsOf()
+	chk.Run(context.Background(), ce)
+	if got := promtest.ToFloat64(e.H.Deps.HostResolvLoopRisk); got != 0 {
+		t.Fatalf("auto-discovered /run/k0s/kubelet-config.yaml failed: risk=%v want 0", got)
+	}
+}

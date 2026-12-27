@@ -272,16 +272,14 @@ func (c *RunTmpfsCheck) runTmpfsOpenFDsWithEnv(e *wdeps.CycleEnv) (map[fdID]stru
 	}
 	pidCount := len(snap.ByPID)
 	type mntnsFilter struct {
-		netMounts   []string
-		tmpfsMntIDs map[string]bool
-		hasMntIDs   bool
+		netMounts      []string
+		nonTmpfsMntIDs map[string]bool
 	}
 	pid1MntNS, pid1MntErr := os.Readlink(c.d.Proc.File(1, "ns", "mnt"))
-	pid1Net, pid1Tmpfs, pid1HasMntIDs := c.runTmpfsMountFilters(e)
+	pid1Net, pid1NonTmpfs := c.runTmpfsMountFilters(e)
 	pid1Filter := mntnsFilter{
-		netMounts:   pid1Net,
-		tmpfsMntIDs: pid1Tmpfs,
-		hasMntIDs:   pid1HasMntIDs,
+		netMounts:      pid1Net,
+		nonTmpfsMntIDs: pid1NonTmpfs,
 	}
 	mntnsCache := map[string]mntnsFilter{}
 	if pid1MntErr == nil && pid1MntNS != "" {
@@ -303,14 +301,13 @@ func (c *RunTmpfsCheck) runTmpfsOpenFDsWithEnv(e *wdeps.CycleEnv) (map[fdID]stru
 		}
 		raw, rerr := os.ReadFile(c.d.Proc.File(pid, "mountinfo"))
 		if rerr != nil || len(raw) == 0 {
-			// Unreadable mountinfo for this namespace: fail safe by not
-			// dropping FDs via mnt_id (keep PID 1 network-mount path guard).
-			f := mntnsFilter{netMounts: pid1Net}
-			mntnsCache[procMntNS] = f
-			return f
+			// Transiently unreadable mountinfo (e.g. short-lived PID exited):
+			// fail safe without caching so surviving PIDs in the same mount
+			// namespace still load their own mountinfo and NFS/FUSE exclusions.
+			return mntnsFilter{netMounts: pid1Net}
 		}
-		nm, tm, hm := parseRunTmpfsMountinfo(raw)
-		f := mntnsFilter{netMounts: nm, tmpfsMntIDs: tm, hasMntIDs: hm}
+		nm, ntm := parseRunTmpfsMountinfo(raw)
+		f := mntnsFilter{netMounts: nm, nonTmpfsMntIDs: ntm}
 		mntnsCache[procMntNS] = f
 		return f
 	}
@@ -322,15 +319,15 @@ func (c *RunTmpfsCheck) runTmpfsOpenFDsWithEnv(e *wdeps.CycleEnv) (map[fdID]stru
 		for _, ent := range entries {
 			// Skip pseudo-descriptors and known network/FUSE mounts BEFORE
 			// os.Stat so a hung NFS/CIFS/FUSE mount cannot D-state freeze this
-			// goroutine. Apply mnt_id filtering strictly against THAT process's
-			// own mount namespace's mountinfo so container bind mounts onto
-			// hostPath /run (which have distinct mnt_ids from PID 1) are never
-			// dropped from openFDs.
+			// goroutine. Skip via mnt_id ONLY when the mnt_id is explicitly
+			// listed as non-tmpfs in THAT process's mount namespace; unknown or
+			// foreign/detached mnt_ids (e.g. host /run FD held across unshare /
+			// pivot_root or received via SCM_RIGHTS) fail safe to statFD.
 			if !runTmpfsCandidateFDTarget(ent.Target, mf.netMounts) {
 				continue
 			}
-			if mf.hasMntIDs {
-				if mntID, ok := readFDInfoMountID(filepath.Join(fdinfoDir, ent.FDName)); ok && !mf.tmpfsMntIDs[mntID] {
+			if len(mf.nonTmpfsMntIDs) > 0 {
+				if mntID, ok := readFDInfoMountID(filepath.Join(fdinfoDir, ent.FDName)); ok && mf.nonTmpfsMntIDs[mntID] {
 					continue
 				}
 			}
@@ -346,16 +343,16 @@ func (c *RunTmpfsCheck) runTmpfsOpenFDsWithEnv(e *wdeps.CycleEnv) (map[fdID]stru
 	return set, true
 }
 
-func (c *RunTmpfsCheck) runTmpfsMountFilters(e *wdeps.CycleEnv) (netMounts []string, tmpfsMntIDs map[string]bool, hasMntIDs bool) {
+func (c *RunTmpfsCheck) runTmpfsMountFilters(e *wdeps.CycleEnv) (netMounts []string, nonTmpfsMntIDs map[string]bool) {
 	raw, err := c.d.ReadMountinfo(e)
 	if err != nil || len(raw) == 0 {
-		return nil, nil, false
+		return nil, nil
 	}
 	return parseRunTmpfsMountinfo(raw)
 }
 
-func parseRunTmpfsMountinfo(raw []byte) (netMounts []string, tmpfsMntIDs map[string]bool, hasMntIDs bool) {
-	tmpfsMntIDs = map[string]bool{}
+func parseRunTmpfsMountinfo(raw []byte) (netMounts []string, nonTmpfsMntIDs map[string]bool) {
+	nonTmpfsMntIDs = map[string]bool{}
 	for line := range strings.SplitSeq(string(raw), "\n") {
 		f := strings.Fields(line)
 		if len(f) < 9 {
@@ -375,15 +372,14 @@ func parseRunTmpfsMountinfo(raw []byte) (netMounts []string, tmpfsMntIDs map[str
 		mp := filepath.Clean(procfs.UnescapeMountPath(f[4]))
 		fsType := strings.ToLower(f[sep+1])
 		if fsType == "tmpfs" {
-			tmpfsMntIDs[mntID] = true
-			hasMntIDs = true
 			continue
 		}
+		nonTmpfsMntIDs[mntID] = true
 		if isNetworkOrFUSEFSType(fsType) && mp != "/" && mp != "" {
 			netMounts = append(netMounts, mp)
 		}
 	}
-	return netMounts, tmpfsMntIDs, hasMntIDs
+	return netMounts, nonTmpfsMntIDs
 }
 
 func readFDInfoMountID(path string) (string, bool) {

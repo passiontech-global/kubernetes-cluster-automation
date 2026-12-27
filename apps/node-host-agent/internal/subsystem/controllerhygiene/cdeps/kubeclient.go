@@ -64,17 +64,29 @@ func (d *Deps) EnsureClient() *http.Client {
 		d.Client.CloseIdleConnections() // drop the rotated client's pool
 	}
 	d.Client = c
-	d.CredFP = fp
+	d.CredFP = d.credFingerprint()
 	return c
 }
 
 // credFingerprint stamps mtime+size of every credential source file —
-// a k0s admin.conf/cert rotation changes it and triggers a rebuild.
+// a k0s admin.conf/cert rotation (including external cert/key/CA files
+// referenced by admin.conf) changes it and triggers a rebuild.
 func (d *Deps) credFingerprint() string {
 	var b strings.Builder
-	for _, f := range []string{
-		d.Cfg.AdminKubeconfig, d.Cfg.AdminCert, d.Cfg.AdminKey, d.Cfg.AdminCA,
-	} {
+	paths := make([]string, 0, 4+len(d.credExtraFiles))
+	add := func(f string) {
+		if f != "" && !slices.Contains(paths, f) {
+			paths = append(paths, f)
+		}
+	}
+	add(d.Cfg.AdminKubeconfig)
+	add(d.Cfg.AdminCert)
+	add(d.Cfg.AdminKey)
+	add(d.Cfg.AdminCA)
+	for _, f := range d.credExtraFiles {
+		add(f)
+	}
+	for _, f := range paths {
 		if fi, err := os.Stat(f); err == nil {
 			fmt.Fprintf(&b, "%s:%x:%x;", f, fi.ModTime().UnixNano(), fi.Size())
 		}
@@ -126,6 +138,12 @@ func (d *Deps) loadCreds() (cert, key, ca []byte, err error) {
 		if kerr != nil {
 			return nil, nil, nil, fmt.Errorf("load %s: %w", d.Cfg.AdminKubeconfig, kerr)
 		}
+		var extraFiles []string
+		recordExtra := func(ref string) {
+			if ref != "" && !slices.Contains(extraFiles, ref) {
+				extraFiles = append(extraFiles, ref)
+			}
+		}
 		readAuthPair := func(a *clientcmdapi.AuthInfo) (cPEM, kPEM []byte) {
 			if a == nil {
 				return nil, nil
@@ -141,12 +159,15 @@ func (d *Deps) loadCreds() (cert, key, ca []byte, err error) {
 					d.State.AppendLogWarn(fmt.Sprintf(
 						"controllerhygiene: kubeconfig client-cert %q rejected by hostRoot confinement",
 						a.ClientCertificate))
-				} else if b, rerr := os.ReadFile(ref); rerr != nil {
-					d.State.AppendLogWarn(fmt.Sprintf(
-						"controllerhygiene: kubeconfig client-cert %s unreadable: %v",
-						ref, rerr))
 				} else {
-					cPEM = b
+					recordExtra(ref)
+					if b, rerr := os.ReadFile(ref); rerr != nil {
+						d.State.AppendLogWarn(fmt.Sprintf(
+							"controllerhygiene: kubeconfig client-cert %s unreadable: %v",
+							ref, rerr))
+					} else {
+						cPEM = b
+					}
 				}
 			}
 			if len(a.ClientKeyData) > 0 {
@@ -157,12 +178,15 @@ func (d *Deps) loadCreds() (cert, key, ca []byte, err error) {
 					d.State.AppendLogWarn(fmt.Sprintf(
 						"controllerhygiene: kubeconfig client-key %q rejected by hostRoot confinement",
 						a.ClientKey))
-				} else if b, rerr := os.ReadFile(ref); rerr != nil {
-					d.State.AppendLogWarn(fmt.Sprintf(
-						"controllerhygiene: kubeconfig client-key %s unreadable: %v",
-						ref, rerr))
 				} else {
-					kPEM = b
+					recordExtra(ref)
+					if b, rerr := os.ReadFile(ref); rerr != nil {
+						d.State.AppendLogWarn(fmt.Sprintf(
+							"controllerhygiene: kubeconfig client-key %s unreadable: %v",
+							ref, rerr))
+					} else {
+						kPEM = b
+					}
 				}
 			}
 			if len(cPEM) == 0 || len(kPEM) == 0 {
@@ -180,6 +204,7 @@ func (d *Deps) loadCreds() (cert, key, ca []byte, err error) {
 			if cl.CertificateAuthority != "" {
 				ref := ResolveRelHost(d.Cfg.HostRoot, d.Cfg.AdminKubeconfig, cl.CertificateAuthority)
 				if ref != "" {
+					recordExtra(ref)
 					if b, rerr := os.ReadFile(ref); rerr == nil {
 						return b
 					}
@@ -226,8 +251,11 @@ func (d *Deps) loadCreds() (cert, key, ca []byte, err error) {
 				}
 			}
 		}
+		slices.Sort(extraFiles)
+		d.credExtraFiles = extraFiles
 		return cert, key, ca, nil
 	}
+	d.credExtraFiles = nil
 	if _, statErr := os.Stat(d.Cfg.AdminCert); statErr != nil {
 		// not a controller / k0s not initialised
 		logger().Debug("controllerhygiene: admin cert absent — apiserver checks idle",

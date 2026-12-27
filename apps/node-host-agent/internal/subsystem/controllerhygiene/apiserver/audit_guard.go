@@ -410,7 +410,10 @@ func isRotatedAuditName(name, activeBase string) bool {
 	if ext := filepath.Ext(activeBase); ext != "" {
 		stem := strings.TrimSuffix(activeBase, ext)
 		if stem != "" && strings.HasPrefix(name, stem+"-") {
-			return true
+			rest := name[len(stem)+1:]
+			if strings.HasSuffix(rest, ext) || strings.Contains(rest, ext+".") {
+				return true
+			}
 		}
 	}
 	return false
