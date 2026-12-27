@@ -7,6 +7,7 @@ package handler
 import (
 	"context"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"net/http"
@@ -314,12 +315,16 @@ func isRetryableCheckWebhook(status int, err error) bool {
 // and redirect-policy refusals) while retrying transient transport
 // errors.
 func isRetryableCheckWebhookError(err error) bool {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, http.ErrSchemeMismatch) {
 		return false
 	}
 	var invHost url.InvalidHostError
 	var escErr url.EscapeError
-	if errors.As(err, &invHost) || errors.As(err, &escErr) {
+	var unknownAuthErr x509.UnknownAuthorityError
+	var certInvalidErr x509.CertificateInvalidError
+	var hostnameErr x509.HostnameError
+	if errors.As(err, &invHost) || errors.As(err, &escErr) ||
+		errors.As(err, &unknownAuthErr) || errors.As(err, &certInvalidErr) || errors.As(err, &hostnameErr) {
 		return false
 	}
 	var urlErr *url.Error

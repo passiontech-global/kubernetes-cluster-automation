@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -166,5 +167,32 @@ func TestClientCloseCancelsInFlightFetch(t *testing.T) {
 	}
 	if err := c.EnsureIndex(t.Context()); err == nil {
 		t.Fatal("expected EnsureIndex after Close to fail")
+	}
+}
+
+func TestZeroValueClientCloseAndEnsureShutdownCtxNoRace(t *testing.T) {
+	for range 50 {
+		var c Client
+		var wg sync.WaitGroup
+		wg.Add(2)
+		ctxCh := make(chan context.Context, 1)
+		go func() {
+			defer wg.Done()
+			ctxCh <- c.ensureShutdownCtx()
+		}()
+		go func() {
+			defer wg.Done()
+			_ = c.Close(t.Context())
+		}()
+		wg.Wait()
+		gotCtx := <-ctxCh
+		if gotCtx == nil {
+			t.Fatal("ensureShutdownCtx returned nil")
+		}
+		select {
+		case <-gotCtx.Done():
+		default:
+			t.Fatal("expected shutdown context to be canceled after Close")
+		}
 	}
 }

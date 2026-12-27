@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net/http"
@@ -193,6 +194,12 @@ func TestIsRetryableCheckWebhook(t *testing.T) {
 		{name: "url_err_cross_origin_redirect", err: &url.Error{Op: "Post", URL: "http://atc", Err: errors.New("refusing cross-origin redirect from a to b")}, want: false},
 		{name: "stripped_invalid_redirect_origin", err: errors.New("refusing redirect: invalid origin"), want: false},
 		{name: "too_many_redirects", err: errors.New("stopped after 10 redirects"), want: false},
+		{name: "scheme_mismatch", err: http.ErrSchemeMismatch, want: false},
+		{name: "wrapped_scheme_mismatch", err: &url.Error{Op: "Post", URL: "https://atc", Err: http.ErrSchemeMismatch}, want: false},
+		{name: "x509_unknown_authority", err: x509.UnknownAuthorityError{}, want: false},
+		{name: "wrapped_x509_unknown_authority", err: &url.Error{Op: "Post", URL: "https://atc", Err: x509.UnknownAuthorityError{}}, want: false},
+		{name: "x509_certificate_invalid", err: x509.CertificateInvalidError{Reason: x509.Expired}, want: false},
+		{name: "x509_hostname_error", err: x509.HostnameError{Host: "atc.example"}, want: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

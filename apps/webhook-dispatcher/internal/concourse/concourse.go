@@ -155,10 +155,9 @@ type Client struct {
 	lastErrAt time.Time
 
 	// shutdownCtx/shutdownCancel cancel detached background index
-	// fetches during graceful shutdown; activeFetches/fetchDone track
-	// running runFetch goroutines under c.mu so Close can await them
-	// without spawning a waiter goroutine.
-	shutdownOnce   sync.Once
+	// fetches during graceful shutdown; guarded under c.mu alongside
+	// closed/activeFetches/fetchDone so a zero-value Client cannot race
+	// between lazy initialization and Close.
 	shutdownCtx    context.Context
 	shutdownCancel context.CancelFunc
 	closed         bool

@@ -56,16 +56,23 @@ func (c *Client) clock() time.Time {
 // below is written against.
 func (c *Client) since(t time.Time) time.Duration { return c.clock().Sub(t) }
 
-// fetchCtx returns the detached context for a background fetch:
+// ensureShutdownCtx returns the detached context for a background fetch:
 // unaffected by caller deadlines/cancellation, canceled only by
-// Client.Close during graceful shutdown.
+// Client.Close during graceful shutdown. Guarded by c.mu so a zero-value
+// Client cannot race between lazy initialization and Close.
 func (c *Client) ensureShutdownCtx() context.Context {
-	c.shutdownOnce.Do(func() {
-		if c.shutdownCtx == nil {
-			c.shutdownCtx, c.shutdownCancel = context.WithCancel(context.Background())
+	c.mu.Lock()
+	if c.shutdownCtx == nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		if c.closed {
+			cancel()
 		}
-	})
-	return c.shutdownCtx
+		c.shutdownCtx = ctx
+		c.shutdownCancel = cancel
+	}
+	ctx := c.shutdownCtx
+	c.mu.Unlock()
+	return ctx
 }
 
 // startFetchLocked increments activeFetches (creating fetchDone on the
