@@ -112,7 +112,7 @@ func TestConcourseJanitorMaintenanceRecheckedPerWorker(t *testing.T) {
 			return 160 * gib, 200 * gib, 10 * gib, nil // would wipe
 		}}
 	j := cjTestJanitor(cs, st,
-		&cjFakeATC{events: &events, states: map[string]string{}})
+		&cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-1")})
 	// A drain starts once worker-1 has been wiped (after its delete/replace) —
 	// worker-0 must be deferred before its stats read or delete.
 	cs.PrependReactor("delete", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
@@ -158,7 +158,7 @@ func TestConcourseJanitorUsesMemoizedVerdictWithinTTL(t *testing.T) {
 		fn: func(string, int) (int64, int64, int64, error) {
 			return 10 * gib, 200 * gib, 10 * gib, nil // clean -> no wipe
 		}}
-	j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+	j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-1")})
 	j.maintenance = &maintenance.Verdict{}
 	now := time.Unix(1_700_000_000, 0)
 	j.now = func() time.Time { return now }

@@ -115,6 +115,9 @@ Parsing rules (`libs/hostkit/envx` — the strict `Getenv*`/`Gate` family):
 | Env var | Module | Default | Notes |
 |---|---|---|---|
 | `CONCOURSE_JANITOR_ENABLED` | concourse-workdir-janitor | opt-in (`"true"`) | Registration gate — cleans Concourse worker work-dir cruft. |
+| `CONCOURSE_JANITOR_ATC_URL` | concourse-workdir-janitor | `http://concourse-web.concourse:8080` | Concourse ATC base URL (must be an absolute URL). |
+| `CONCOURSE_JANITOR_SECRET_NAMESPACE` | concourse-workdir-janitor | `concourse` | Namespace holding the ATC credentials Secret (`local-users` key). |
+| `CONCOURSE_JANITOR_SECRET_NAME` | concourse-workdir-janitor | `concourse-web` | Name of the Secret holding the ATC `local-users` credentials. |
 | `CONCOURSE_JANITOR_MAX_WORKDIR_GIB` | concourse-workdir-janitor | `65` | Baggageclaim work-dir GiB ceiling before replacing a worker pod (`shared_cache_bytes` is never counted toward pod deletion). |
 | `CONCOURSE_JANITOR_MIN_NODEFS_PCT` | concourse-workdir-janitor | `75` | Nodefs used-percent pressure threshold (clamped/validated `1..99`, defaults to `75` if out of range) requiring `workdir >= CONCOURSE_JANITOR_MIN_RECLAIMABLE_GIB` before replacing a worker pod. |
 | `CONCOURSE_JANITOR_MIN_RECLAIMABLE_GIB` | concourse-workdir-janitor | `25` | Minimum Concourse baggageclaim GiB required to justify a nodefs-pressure pod replacement (`>= 1`). |

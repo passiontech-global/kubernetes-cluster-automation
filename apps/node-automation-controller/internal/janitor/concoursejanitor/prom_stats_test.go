@@ -86,6 +86,49 @@ func TestCJPromMetricsQuery(t *testing.T) {
 		}
 	})
 
+	t.Run("502 on vmauth falls back to vmsingle via ResolveExcluding", func(t *testing.T) {
+		var vmAuthHits, vmSingleHits int
+		vmAuthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			vmAuthHits++
+			w.WriteHeader(http.StatusBadGateway)
+		}))
+		defer vmAuthSrv.Close()
+
+		vmSingleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			vmSingleHits++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[`+
+				`{"metric":{"node":"worker-1"},"value":[1700000000,"%d"]}]}}`, 22*gib)
+		}))
+		defer vmSingleSrv.Close()
+
+		pm := &cjPromMetrics{
+			ok:         true,
+			autoDetect: true,
+			client:     promq.Client{HTTP: vmAuthSrv.Client()},
+			resolver: &promq.EndpointResolver{
+				AutoDetect: true,
+				Mode:       promq.ObsBackendVictoriaMetrics,
+				DetectFn: func(context.Context, *http.Client, promq.ObsBackendMode) (promq.ObsTarget, bool) {
+					return promq.ObsTarget{Backend: promq.BackendVictoriaMetrics, QueryURL: vmAuthSrv.URL + "/api/v1/query"}, true
+				},
+				DetectExcludingFn: func(_ context.Context, _ *http.Client, _ promq.ObsBackendMode, excl string) (promq.ObsTarget, bool) {
+					if excl != vmAuthSrv.URL+"/api/v1/query" {
+						return promq.ObsTarget{}, false
+					}
+					return promq.ObsTarget{Backend: promq.BackendVictoriaMetrics, QueryURL: vmSingleSrv.URL + "/api/v1/query"}, true
+				},
+			},
+		}
+		v, ok, err := pm.BaggageclaimBytes(ctx, "worker-1")
+		if err != nil || !ok || v != 22*gib {
+			t.Fatalf("BaggageclaimBytes = (%d, %v, %v), want (%d, true, nil)", v, ok, err, 22*gib)
+		}
+		if vmAuthHits != 1 || vmSingleHits != 1 {
+			t.Fatalf("hits = (vmauth:%d, vmsingle:%d), want (1, 1)", vmAuthHits, vmSingleHits)
+		}
+	})
+
 	t.Run("autoDetect skips cleanly when no backend detected (B6)", func(t *testing.T) {
 		var hits int
 		pm := &cjPromMetrics{

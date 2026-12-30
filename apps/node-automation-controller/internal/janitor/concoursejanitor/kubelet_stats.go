@@ -7,11 +7,11 @@
 package concoursejanitor
 
 import (
+	"cmp"
 	"context"
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
-	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes"
@@ -27,8 +27,9 @@ import (
 
 const gib = 1024 * 1024 * 1024
 
-// cjStats is the typed projection of a pod's disk reading; the *OK
-// flags mirror the bash "-n $VAR" checks (empty = unknown → fail-open).
+// cjStats is the typed projection of a pod's disk reading; wipe
+// decisions fail closed unless nodefsOK, workdirOK, and fromProm are
+// all true.
 type cjStats struct {
 	node       string
 	usedGiB    int64
@@ -41,46 +42,39 @@ type cjStats struct {
 	fromProm   bool
 }
 
-// readStats turns kubelet stats/summary + the baseline annotation
-// into the numbers the wipe decision needs.
+// readStats turns kubelet stats/summary + the node-host-agent
+// Concourse baggageclaim Prometheus metric into the numbers the wipe
+// decision needs. Fails closed: never estimates workdir from
+// nodefs - imageFs - 32GiB or a pod annotation.
 //
-// Metering contract: every terminal fail-open return (no node, an
-// errored node-proxy read, missing nodefs counters, no usable
-// baseline) IncErrors the queue exactly ONCE — the wipe decision in
-// processPod logs the blind wipe but must not count the same broken
-// read a second time. Callers whose read feeds NO decision (the
-// post-wipe baseline re-read, bash's `|| true`) pass meter=false:
-// its failures are logged but never metered — the pre-wipe read of
-// the same pod already counted the broken path this run.
+// Metering contract: every terminal unreadable/non-Prometheus return
+// IncErrors the queue once when meter=true; processPod skips without
+// double-counting. Post-wipe informational re-reads pass meter=false.
 func (j *concourseWorkdirJanitor) readStats(ctx context.Context, pod *corev1.Pod) cjStats {
 	return j.readStatsMetered(ctx, pod, true)
 }
 
 func (j *concourseWorkdirJanitor) readStatsMetered(ctx context.Context, pod *corev1.Pod, meter bool) cjStats {
+	queue := cmp.Or(j.queue, "concourse-workdir-janitor")
 	s := cjStats{node: pod.Spec.NodeName}
 	if s.node == "" {
-		// An unscheduled worker pod has no node to read — the wipe
-		// decision will run blind, so the missing reading is metered.
 		if meter {
-			metrics.IncError(j.queue)
+			metrics.IncError(queue)
 		}
 		logf.FromContext(ctx).Info(
-			"WARN: worker pod has no node — disk unknown, fail-open",
+			"WARN: worker pod has no node — disk unknown, fail-closed",
 			"pod", pod.Name)
 		return s
 	}
 	cctx, cancel := context.WithTimeout(ctx, j.cfg.reqTimeout)
 	defer cancel()
-	used, capBytes, imgUsed, err := j.stats.Summary(cctx, s.node)
+	used, capBytes, _, err := j.stats.Summary(cctx, s.node)
 	if err != nil {
-		// Fail-open is deliberate, but a persistently-broken
-		// stats/summary path must show up on the error metric —
-		// every pod will blind-wipe until it is fixed.
 		if meter && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
-			metrics.IncError(j.queue)
+			metrics.IncError(queue)
 		}
 		logf.FromContext(ctx).Info(
-			"WARN: stats/summary unreadable — disk unknown, fail-open",
+			"WARN: stats/summary unreadable — disk unknown, fail-closed",
 			"pod", pod.Name, "node", s.node, "error", err)
 		return s
 	}
@@ -91,70 +85,54 @@ func (j *concourseWorkdirJanitor) readStatsMetered(ctx context.Context, pod *cor
 		s.nodefsOK = true
 	}
 	if !s.nodefsOK {
-		// A summary without usable fs counters is the same broken
-		// metrics path as an errored read — meter it too.
 		if meter {
-			metrics.IncError(j.queue)
+			metrics.IncError(queue)
 		}
 		logf.FromContext(ctx).Info(
-			"WARN: stats/summary counters missing — disk unknown, fail-open",
+			"WARN: stats/summary counters missing — disk unknown, fail-closed",
 			"pod", pod.Name, "node", s.node)
 		return s
 	}
-	// Prefer accurate node-host-agent Concourse baggageclaim metric via
-	// promq when available — excludes shared-cache, .trash-*, and
-	// non-Concourse PVCs (Garage/CNPG/Loki). Fall back to kubelet-stats
-	// nodefsUsed - baseline when Prometheus is unavailable or has no sample.
-	if j.prom != nil {
-		pctx, pcancel := context.WithTimeout(ctx, j.cfg.reqTimeout)
-		bcBytes, ok, perr := j.prom.BaggageclaimBytes(pctx, s.node)
-		pcancel()
-		if perr != nil {
-			logf.FromContext(ctx).Info(
-				"WARN: concourse baggageclaim Prometheus query failed — falling back to baseline",
-				"pod", pod.Name, "node", s.node, "error", perr)
-		} else if ok {
-			if bcBytes < 0 {
-				bcBytes = 0
-			}
-			s.bcBytes = bcBytes
-			s.workdirGiB = bcBytes / gib
-			s.workdirOK = true
-			s.fromProm = true
-			return s
-		}
-	}
-	// workdir = nodefs_used - baseline. Baseline comes from the
-	// annotation when it is a non-negative integer fitting in int64
-	// (63-bit parse avoids uint64->int64 sign-wrap overflow; matches
-	// bash `''|*[!0-9]*`), else imageFs_used + 32GiB for OS/k0s/other pods.
-	var wd int64
-	switch base, err := strconv.ParseUint(pod.Annotations[cjBaselineAnno], 10, 63); {
-	case err == nil:
-		wd = s.usedGiB - int64(base)
-	case imgUsed >= 0:
-		if anno := pod.Annotations[cjBaselineAnno]; anno != "" {
-			logf.FromContext(ctx).Info(
-				"WARN: baseline annotation invalid — estimating from imageFs",
-				"pod", pod.Name, "annotation", anno,
-				"osBaselineGiB", cjOSBaselineGiB)
-		}
-		wd = s.usedGiB - imgUsed/gib - cjOSBaselineGiB
-	default:
-		// No baseline path at all → workdir unknown → fail-open wipe.
-		if meter {
-			metrics.IncError(j.queue)
+	// Require accurate node-host-agent Concourse baggageclaim metric via
+	// promq — excludes shared-cache, .trash-*, and non-Concourse PVCs
+	// (Garage/CNPG/Loki). Never fall back to nodefs - imageFs - 32GiB.
+	if j.prom == nil {
+		if meter && ctx.Err() == nil {
+			metrics.IncError(queue)
 		}
 		logf.FromContext(ctx).Info(
-			"WARN: no usable baseline (imageFs missing) — workdir unknown, fail-open",
-			"pod", pod.Name, "annotation", pod.Annotations[cjBaselineAnno])
+			"WARN: concourse baggageclaim Prometheus reader unavailable — workdir unknown, fail-closed",
+			"pod", pod.Name, "node", s.node)
 		return s
 	}
-	if wd < 0 {
-		wd = 0
+	pctx, pcancel := context.WithTimeout(ctx, j.cfg.reqTimeout)
+	bcBytes, ok, perr := j.prom.BaggageclaimBytes(pctx, s.node)
+	pcancel()
+	if perr != nil {
+		if meter && ctx.Err() == nil && !errors.Is(perr, context.Canceled) {
+			metrics.IncError(queue)
+		}
+		logf.FromContext(ctx).Info(
+			"WARN: concourse baggageclaim Prometheus query failed — workdir unknown, fail-closed",
+			"pod", pod.Name, "node", s.node, "error", perr)
+		return s
 	}
-	s.workdirGiB = wd
+	if !ok {
+		if meter && ctx.Err() == nil {
+			metrics.IncError(queue)
+		}
+		logf.FromContext(ctx).Info(
+			"WARN: concourse baggageclaim Prometheus metric missing — workdir unknown, fail-closed",
+			"pod", pod.Name, "node", s.node)
+		return s
+	}
+	if bcBytes < 0 {
+		bcBytes = 0
+	}
+	s.bcBytes = bcBytes
+	s.workdirGiB = bcBytes / gib
 	s.workdirOK = true
+	s.fromProm = true
 	return s
 }
 

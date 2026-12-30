@@ -273,6 +273,13 @@ func AutoDetectTarget(ctx context.Context, httpClient *http.Client, mode ObsBack
 	return defaultTargetDetector.Detect(ctx, httpClient, mode)
 }
 
+// AutoDetectTargetExcluding probes observability endpoints in priority
+// order, evicting any cached entry for excludeQueryURL and skipping
+// that endpoint during probing (e.g. bypassing vmauth on HTTP 502).
+func AutoDetectTargetExcluding(ctx context.Context, httpClient *http.Client, mode ObsBackendMode, excludeQueryURL string) (ObsTarget, bool) {
+	return defaultTargetDetector.DetectExcluding(ctx, httpClient, mode, excludeQueryURL)
+}
+
 // InvalidateAutoDetectCache clears cached detections on the package-level
 // detector so the next AutoDetectTarget call probes live endpoints.
 func InvalidateAutoDetectCache() {
@@ -287,6 +294,78 @@ func (d *TargetDetector) Invalidate() {
 	clear(d.cache)
 	clear(d.flights)
 	d.mu.Unlock()
+}
+
+// DetectExcluding evicts any cached entry matching excludeQueryURL and
+// probes remaining healthy targets allowed by mode (e.g. falling back
+// from vmauth to vmsingle directly when vmauth /health is 200 OK but
+// /api/v1/query returns 502/503/504). When a fallback target succeeds,
+// it replaces the cache entry for TTL so subsequent queries avoid the
+// degraded endpoint until TTL expires.
+func (d *TargetDetector) DetectExcluding(ctx context.Context, httpClient *http.Client, mode ObsBackendMode, excludeQueryURL string) (ObsTarget, bool) {
+	if excludeQueryURL == "" {
+		return d.Detect(ctx, httpClient, mode)
+	}
+	normalizedMode, ok := ParseObsBackendMode(string(mode))
+	if !ok {
+		normalizedMode = ObsBackendAuto
+	}
+	if httpClient == nil {
+		httpClient = defaultHTTPClient
+	}
+	ttl := d.TTL
+	if ttl == 0 {
+		ttl = defaultDetectTTL
+	}
+	nowFn := d.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	key := cacheKey{mode: normalizedMode, client: httpClient}
+	d.mu.Lock()
+	if entry, found := d.cache[key]; found && entry.target.QueryURL == excludeQueryURL {
+		delete(d.cache, key)
+	}
+	d.epoch++
+	epoch := d.epoch
+	d.mu.Unlock()
+
+	if ctx != nil && ctx.Err() != nil {
+		return d.fallbackForMode(normalizedMode), false
+	}
+
+	timeout := d.ProbeTimeout
+	if timeout <= 0 {
+		timeout = defaultProbeTimeout
+	}
+	for _, candidate := range d.candidatesForMode(normalizedMode) {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		if candidate.QueryURL == excludeQueryURL {
+			continue
+		}
+		if probeHealthTarget(ctx, httpClient, candidate, timeout) {
+			if ttl > 0 {
+				now := nowFn()
+				d.mu.Lock()
+				if d.epoch == epoch {
+					if d.cache == nil {
+						d.cache = map[cacheKey]cachedTarget{}
+					}
+					d.pruneCacheLocked(now)
+					d.cache[key] = cachedTarget{
+						target:    candidate,
+						expiresAt: now.Add(ttl),
+					}
+				}
+				d.mu.Unlock()
+			}
+			return candidate, true
+		}
+	}
+	return d.fallbackForMode(normalizedMode), false
 }
 
 // Detect returns the highest-priority healthy target allowed by mode.

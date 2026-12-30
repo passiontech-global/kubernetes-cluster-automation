@@ -110,6 +110,7 @@ package concoursejanitor
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"time"
@@ -121,8 +122,8 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	hosthttpx "github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
@@ -133,11 +134,13 @@ const (
 	cjStatefulSet = "concourse-worker"
 	// The controller runs in ns node-ops — the cross-namespace short
 	// DNS name is required (bare "concourse-web" would not resolve).
-	cjATCBase      = "http://concourse-web.concourse:8080"
-	cjSecretName   = "concourse-web"
-	cjSecretKey    = "local-users"
-	cjBaselineAnno = kube.AnnoConcourseBaselineNodeFSGiB
+	cjATCBase    = "http://concourse-web.concourse:8080"
+	cjSecretName = "concourse-web"
+	cjSecretKey  = "local-users"
 
+	cjATCURLEnv            = "CONCOURSE_JANITOR_ATC_URL"
+	cjSecretNamespaceEnv   = "CONCOURSE_JANITOR_SECRET_NAMESPACE"
+	cjSecretNameEnv        = "CONCOURSE_JANITOR_SECRET_NAME"
 	cjMaxWorkdirGiBEnv     = "CONCOURSE_JANITOR_MAX_WORKDIR_GIB"
 	cjMinNodefsPctEnv      = "CONCOURSE_JANITOR_MIN_NODEFS_PCT"
 	cjMinReclaimableGiBEnv = "CONCOURSE_JANITOR_MIN_RECLAIMABLE_GIB"
@@ -147,8 +150,6 @@ const (
 	cjCombinedWarnGiB   = 85 // warn when shared_cache_bytes + baggageclaim_bytes exceeds this
 	cjMinNodefsPct      = 75 // nodefs pressure threshold (requires >= minReclaimableGiB)
 	cjMinReclaimableGiB = 25 // minimum Concourse baggageclaim GiB to wipe on nodefs pressure
-	cjMinReclaimDropGiB = 5  // minimum post-wipe nodefs drop confirming sync reclaim (vs async .trash-*)
-	cjOSBaselineGiB     = 32 // OS + k0s + other pods beyond imageFs (no anno)
 
 	cjRunTimeout   = 190 * time.Minute // was activeDeadlineSeconds=11400
 	cjDrainTimeout = 30 * time.Minute  // wait for in-flight builds post-land
@@ -177,16 +178,13 @@ const (
 	// under-cap cache. Under 15m the pod may still be finishing
 	// init-rm from a previous wipe — replacing it again would thrash.
 	cjSteadyWorkerMinAge = 15 * time.Minute
-	// cjBaselineStampWindow bounds the fresh-init baseline stamp:
-	// a worker pod (re)created outside this janitor's wipe path
-	// (node reboot, manual delete, STS rollout) runs init-rm on
-	// start but carries no baseline-nodefs-gib annotation. While
-	// it is still this fresh out of Ready the work-dir is
-	// near-empty, so the current nodefs reading IS the baseline.
-	// Exceeds the 30m sweep interval plus delay margin so a pod
-	// recreated just after a sweep is still caught on the next run
-	// rather than falling back to the imageFs+32GiB estimate.
-	cjBaselineStampWindow = 40 * time.Minute
+	// cjWipeMinSteadyAge requires a Ready worker pod to stay steady
+	// for at least 2h before a wipe cycle replaces it, avoiding thrash
+	// after node reboots or recent replacements.
+	cjWipeMinSteadyAge = 2 * time.Hour
+	// cjWipeCooldown enforces a minimum 6h interval between wipes of
+	// the same worker pod name.
+	cjWipeCooldown = 6 * time.Hour
 	// The Garden/baggageclaim fault signatures appear in the
 	// concourse-worker container's stdout; a bounded tail suffices —
 	// the lines repeat on every volume/container creation attempt.
@@ -205,6 +203,7 @@ type nodeStatsReader interface {
 // (was `fly` in bash — see concourse_janitor_atc.go).
 type atcIface interface {
 	login(ctx context.Context, user, pass string) error
+	workers(ctx context.Context) ([]workerRef, error)
 	workerState(ctx context.Context, name string) (string, error)
 	workerStates(ctx context.Context) (map[string]string, error)
 	landWorker(ctx context.Context, name string) error
@@ -229,6 +228,9 @@ type cjConfig struct {
 	minNodefsPct      int64
 	minReclaimableGiB int64
 	combinedWarnGiB   int64
+	atcURL            string
+	secretNamespace   string
+	secretName        string
 }
 
 type concourseWorkdirJanitor struct {
@@ -248,6 +250,9 @@ type concourseWorkdirJanitor struct {
 	// is deterministic. nil -> time.Now.
 	now shared.Clock
 	cfg cjConfig
+	// wipeCooldowns tracks the last successful wipe timestamp per pod
+	// name so a worker is never wiped more than once per cjWipeCooldown.
+	wipeCooldowns state.CooldownSet
 	// workerLogTail fetches the tail of the pod's concourse-worker
 	// container log — the injected seam in tests, the bounded
 	// GetLogs tail in production (nil → real fetch).
@@ -260,6 +265,9 @@ type cjSetupConfig struct {
 	minNodefsPct      int64
 	minReclaimableGiB int64
 	combinedWarnGiB   int64
+	atcURL            string
+	secretNamespace   string
+	secretName        string
 }
 
 func loadCJSetupConfig() cjSetupConfig {
@@ -273,6 +281,9 @@ func loadCJSetupConfig() cjSetupConfig {
 		minNodefsPct:      int64(minNodefsPct),
 		minReclaimableGiB: int64(envx.GetenvIntMin(cjMinReclaimableGiBEnv, cjMinReclaimableGiB, 1)),
 		combinedWarnGiB:   int64(envx.GetenvIntMin(cjCombinedWarnGiBEnv, cjCombinedWarnGiB, 1)),
+		atcURL:            envx.Getenv(cjATCURLEnv, cjATCBase),
+		secretNamespace:   envx.Getenv(cjSecretNamespaceEnv, cjNamespace),
+		secretName:        envx.Getenv(cjSecretNameEnv, cjSecretName),
 	}
 }
 
@@ -284,13 +295,16 @@ func loadCJSetupConfig() cjSetupConfig {
 func Setup(d shared.Deps) error {
 	mgr, cs, dyn := d.Mgr, d.CS, d.Dyn
 	return shared.SetupWithConfig(d, loadCJSetupConfig, func(sc cjSetupConfig) error {
-		atcURL, _ := url.Parse(cjATCBase)
+		atcURL, err := url.Parse(sc.atcURL)
+		if err != nil || atcURL.Scheme == "" || atcURL.Host == "" {
+			return fmt.Errorf("invalid %s %q: must be an absolute URL", cjATCURLEnv, sc.atcURL)
+		}
 		j := &concourseWorkdirJanitor{
 			cs:          cs,
 			queue:       d.Name,
 			stats:       &kubeletStatsReader{cs: cs},
 			prom:        sc.prom,
-			atc:         newATCClient(cjATCBase, hosthttpx.NewSameOriginClient(atcURL, cjATCTimeout, 16)),
+			atc:         newATCClient(sc.atcURL, hosthttpx.NewSameOriginClient(atcURL, cjATCTimeout, 16)),
 			dyn:         dyn,
 			maintenance: d.Maintenance,
 			now:         shared.SystemClock,
@@ -310,10 +324,21 @@ func Setup(d shared.Deps) error {
 				minNodefsPct:      sc.minNodefsPct,
 				minReclaimableGiB: sc.minReclaimableGiB,
 				combinedWarnGiB:   sc.combinedWarnGiB,
+				atcURL:            sc.atcURL,
+				secretNamespace:   sc.secretNamespace,
+				secretName:        sc.secretName,
 			},
 		}
 		return shared.AddPeriodicWithTimeout(mgr, j.queue, 30*time.Minute, j.cfg.runTimeout, j.run)
 	})
+}
+
+func (j *concourseWorkdirJanitor) secretNamespace() string {
+	return cmp.Or(j.cfg.secretNamespace, cjNamespace)
+}
+
+func (j *concourseWorkdirJanitor) secretName() string {
+	return cmp.Or(j.cfg.secretName, cjSecretName)
 }
 
 func (j *concourseWorkdirJanitor) maxWorkdirGiB() int64 {
@@ -380,20 +405,27 @@ func (j *concourseWorkdirJanitor) run(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, j.cfg.runTimeout)
 	defer cancel()
 
-	// ATC login is fail-open: on any failure land/drain/prune are
-	// skipped and pods are deleted as before — the worker's pre-stop
-	// retire + grace remains the fallback.
-	flyOK := false
-	if user, pass, err := j.atcCredentials(ctx); err != nil {
-		log.Info("WARN: ATC credentials unreadable — land/drain/prune skipped, pod delete only",
-			"secret", cjSecretName, "key", cjSecretKey, "error", err)
-	} else if err := j.atc.login(ctx, user, pass); err != nil {
-		log.Info("WARN: ATC login failed — land/drain/prune skipped, pod delete only",
-			"error", err)
-	} else {
-		flyOK = true
-		log.Info("fly login OK", "user", user)
+	// ATC auth is fail-closed: without verified ATC access we cannot
+	// land, confirm active_tasks==0, verify running siblings, or prune
+	// ghost volumes — abort the run instead of deleting pods blind.
+	if j.atc == nil {
+		metrics.IncError(cmp.Or(j.queue, "concourse-workdir-janitor"))
+		return errors.New("ATC client unavailable — aborting janitor run")
 	}
+	user, pass, err := j.atcCredentials(ctx)
+	if err != nil {
+		metrics.IncError(cmp.Or(j.queue, "concourse-workdir-janitor"))
+		log.Error(err, "ATC credentials unreadable — aborting janitor run",
+			"namespace", j.secretNamespace(), "secret", j.secretName(), "key", cjSecretKey)
+		return fmt.Errorf("read ATC credentials %s/%s: %w", j.secretNamespace(), j.secretName(), err)
+	}
+	if err := j.atc.login(ctx, user, pass); err != nil {
+		metrics.IncError(cmp.Or(j.queue, "concourse-workdir-janitor"))
+		log.Error(err, "ATC login failed — aborting janitor run")
+		return fmt.Errorf("ATC login failed: %w", err)
+	}
+	flyOK := true
+	log.Info("fly login OK", "user", user)
 
 	replicas, err := j.workerReplicas(ctx)
 	if err != nil {
@@ -439,7 +471,10 @@ func (j *concourseWorkdirJanitor) run(ctx context.Context) error {
 			if rerr != nil {
 				return rerr
 			}
-			atcStates = j.listATCWorkerStates(ctx, flyOK, log)
+			atcStates, rerr = j.listATCWorkerStates(ctx, flyOK, log)
+			if rerr != nil {
+				return rerr
+			}
 			workerPodsLoaded = true
 		}
 		if readyWorkerSiblings(workerPods, pod, atcStates) == 0 {
@@ -465,20 +500,20 @@ func (j *concourseWorkdirJanitor) run(ctx context.Context) error {
 	return nil
 }
 
-// listATCWorkerStates fetches the live ATC worker states map when ATC auth
-// succeeded; on transient error it logs, counts once, and falls back to pod
-// readiness alone (same fail-open ATC policy as login/land/prune).
-func (j *concourseWorkdirJanitor) listATCWorkerStates(ctx context.Context, flyOK bool, log logr.Logger) map[string]string {
+// listATCWorkerStates fetches the live ATC worker states map. It fails
+// closed on any error so quorum decisions never degrade to pod readiness
+// alone while ATC is unreachable.
+func (j *concourseWorkdirJanitor) listATCWorkerStates(ctx context.Context, flyOK bool, log logr.Logger) (map[string]string, error) {
 	if !flyOK || j.atc == nil {
-		return nil
+		return nil, errors.New("ATC unavailable — refusing quorum evaluation")
 	}
 	cctx, cancel := context.WithTimeout(ctx, j.cfg.reqTimeout)
 	defer cancel()
 	states, err := j.atc.workerStates(cctx)
 	if err != nil {
-		log.Error(err, "list ATC worker states failed — relying on pod readiness only")
+		log.Error(err, "list ATC worker states failed — aborting fail-closed")
 		metrics.IncError(cmp.Or(j.queue, "concourse-workdir-janitor"))
-		return nil
+		return nil, fmt.Errorf("list ATC worker states: %w", err)
 	}
-	return states
+	return states, nil
 }

@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -135,6 +136,30 @@ type TransportError struct{ err error }
 func (e *TransportError) Error() string { return e.err.Error() }
 func (e *TransportError) Unwrap() error { return e.err }
 
+// HTTPStatusError marks a non-200 HTTP response from the Prometheus/VM
+// query endpoint so callers can distinguish gateway blips (502/503/504)
+// from query syntax or transport errors.
+type HTTPStatusError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("prometheus query status %d: %.200s", e.StatusCode, e.Body)
+}
+
+// IsGatewayError reports whether err is an HTTP 502, 503, or 504
+// response from a query endpoint (e.g. vmauth when vmsingle is down).
+func IsGatewayError(err error) bool {
+	var se *HTTPStatusError
+	if !errors.As(err, &se) {
+		return false
+	}
+	return se.StatusCode == http.StatusBadGateway ||
+		se.StatusCode == http.StatusServiceUnavailable ||
+		se.StatusCode == http.StatusGatewayTimeout
+}
+
 // InstantQuery runs query against endpoint (a full /api/v1/query
 // URL — see ResolveEndpoint) and returns the vector samples. A
 // non-200 status or a status!="success" envelope is an error;
@@ -177,8 +202,10 @@ func (c *Client) InstantQuery(ctx context.Context, endpoint, query string) ([]Sa
 			"refusing to decode a truncated vector", maxResponseBytes>>20)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("prometheus query status %d: %.200s",
-			resp.StatusCode, string(body))
+		return nil, &HTTPStatusError{
+			StatusCode: resp.StatusCode,
+			Body:       string(body),
+		}
 	}
 	var parsed struct {
 		Status string `json:"status"`

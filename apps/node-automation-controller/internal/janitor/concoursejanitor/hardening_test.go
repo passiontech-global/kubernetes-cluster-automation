@@ -24,46 +24,54 @@ func (s stubStatsReader) Summary(context.Context, string) (int64, int64, int64, 
 	return s.used, s.capBytes, s.imgUsed, nil
 }
 
-func TestP3ReadStatsRejectsUint64SignWrapBaseline(t *testing.T) {
+func TestP3ReadStatsFailsClosedWithoutProm(t *testing.T) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: cjNamespace,
 			Name:      "concourse-worker-0",
-			Annotations: map[string]string{
-				// Exceeds math.MaxInt64: naive uint64->int64 cast wraps to -1
-				// and makes usedGiB - (-1) = usedGiB + 1 instead of falling back!
-				cjBaselineAnno: "18446744073709551615",
-			},
 		},
 		Spec: corev1.PodSpec{NodeName: "node-1"},
 	}
 	j := &concourseWorkdirJanitor{
+		queue: "concourse-workdir-janitor",
 		cfg:   cjConfig{reqTimeout: time.Second},
 		stats: stubStatsReader{used: 100 * gib, capBytes: 200 * gib, imgUsed: 20 * gib},
 	}
 	s := j.readStats(t.Context(), pod)
-	// Fallback formula: usedGiB (100) - imgUsed/gib (20) - cjOSBaselineGiB (32) = 48.
-	want := int64(100 - 20 - cjOSBaselineGiB)
-	if !s.workdirOK || s.workdirGiB != want {
-		t.Fatalf("workdir = (%d, ok=%v), want (%d, true) via imageFs fallback (not wrapped uint64)",
-			s.workdirGiB, s.workdirOK, want)
+	if s.workdirOK || s.fromProm {
+		t.Fatalf("readStats without prom = (workdirOK=%v, fromProm=%v), want (false, false)",
+			s.workdirOK, s.fromProm)
 	}
 }
 
 type advancingDrainATC struct {
+	landed bool
 	onLand func()
 }
 
-func (a advancingDrainATC) login(context.Context, string, string) error { return nil }
-func (a advancingDrainATC) landWorker(context.Context, string) error {
+func (a *advancingDrainATC) login(context.Context, string, string) error { return nil }
+func (a *advancingDrainATC) workers(context.Context) ([]workerRef, error) {
+	st := "running"
+	if a.landed {
+		st = "landed"
+	}
+	return []workerRef{
+		{Name: "concourse-worker-0", State: st, ActiveTasks: 0},
+		{Name: "concourse-worker-1", State: "running", ActiveTasks: 0},
+	}, nil
+}
+func (a *advancingDrainATC) landWorker(context.Context, string) error {
+	a.landed = true
 	if a.onLand != nil {
 		a.onLand()
 	}
 	return nil
 }
-func (a advancingDrainATC) workerState(context.Context, string) (string, error) { return "landed", nil }
-func (a advancingDrainATC) pruneWorker(context.Context, string) error           { return nil }
-func (a advancingDrainATC) workerStates(context.Context) (map[string]string, error) {
+func (a *advancingDrainATC) workerState(context.Context, string) (string, error) {
+	return "landed", nil
+}
+func (a *advancingDrainATC) pruneWorker(context.Context, string) error { return nil }
+func (a *advancingDrainATC) workerStates(context.Context) (map[string]string, error) {
 	return map[string]string{"concourse-worker-1": "running"}, nil
 }
 
@@ -75,13 +83,15 @@ func TestP3WipeCycleRefreshesNowAfterDrainAndRefundsGateNow(t *testing.T) {
 			Namespace:         cjNamespace,
 			Name:              "concourse-worker-0",
 			UID:               "uid-w0",
-			CreationTimestamp: metav1.NewTime(t0.Add(-2 * time.Hour)),
+			CreationTimestamp: metav1.NewTime(t0.Add(-3 * time.Hour)),
 		},
 		Spec: corev1.PodSpec{NodeName: "n0"},
 		Status: corev1.PodStatus{
 			Phase: corev1.PodRunning,
 			Conditions: []corev1.PodCondition{{
-				Type: corev1.PodReady, Status: corev1.ConditionTrue,
+				Type:               corev1.PodReady,
+				Status:             corev1.ConditionTrue,
+				LastTransitionTime: metav1.NewTime(t0.Add(-3 * time.Hour)),
 			}},
 		},
 	}
@@ -105,7 +115,7 @@ func TestP3WipeCycleRefreshesNowAfterDrainAndRefundsGateNow(t *testing.T) {
 	ctx := heal.WithPolicy(t.Context(), pol)
 
 	// Drain advances clock by 20 minutes AND flips pod0 UID so delete aborts and refunds gateNow.
-	atc := advancingDrainATC{onLand: func() {
+	atc := &advancingDrainATC{onLand: func() {
 		cur = cur.Add(20 * time.Minute)
 		p, _ := cs.CoreV1().Pods(cjNamespace).Get(t.Context(), "concourse-worker-0", metav1.GetOptions{})
 		p.UID = "uid-w0-replaced"
@@ -117,6 +127,7 @@ func TestP3WipeCycleRefreshesNowAfterDrainAndRefundsGateNow(t *testing.T) {
 		dyn:   testutil.NewDynWithCRDs(),
 		atc:   atc,
 		stats: stubStatsReader{used: 180 * gib, capBytes: 200 * gib, imgUsed: 10 * gib},
+		prom:  &cjFakeProm{bcBytes: 70 * gib, bcOK: true},
 		now:   func() time.Time { return cur },
 		cfg: cjConfig{
 			reqTimeout:        time.Second,

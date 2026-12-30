@@ -67,7 +67,7 @@ func TestWorkerGardenFaultClassifier(t *testing.T) {
 // drained → delete → prune → Ready.
 func TestConcourseJanitorStalledWorkerWipedDespiteUnderCapCache(t *testing.T) {
 	var events []string
-	old := time.Now().Add(-time.Hour)
+	old := time.Now().Add(-3 * time.Hour)
 	cs := fake.NewSimpleClientset(
 		cjWorkerSTS(1),
 		cjSteadyWorkerPod("concourse-worker-0", "uid-0", "node-a", old),
@@ -80,7 +80,11 @@ func TestConcourseJanitorStalledWorkerWipedDespiteUnderCapCache(t *testing.T) {
 		}}
 	j := cjTestJanitor(cs, st,
 		&cjFakeATC{events: &events,
-			states: map[string]string{"concourse-worker-0": "stalled"}})
+			states: map[string]string{
+				"concourse-worker-0":  "stalled",
+				"concourse-worker-99": "running",
+			}})
+	j.prom = &cjFakeProm{bcBytes: 10 * gib, bcOK: true}
 	if err := j.run(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -88,9 +92,9 @@ func TestConcourseJanitorStalledWorkerWipedDespiteUnderCapCache(t *testing.T) {
 		"login:admin",
 		"stats:node-a",
 		"state:concourse-worker-0", // stalled detection
-		"land:concourse-worker-0", "state:concourse-worker-0",
+		"land:concourse-worker-0",
 		"delete:concourse-worker-0",
-		"state:concourse-worker-0", "prune:concourse-worker-0",
+		"prune:concourse-worker-0",
 		"stats:node-a",
 	}
 	if fmt.Sprint(events) != fmt.Sprint(want) {
@@ -106,7 +110,7 @@ func TestConcourseJanitorStalledWorkerWipedDespiteUnderCapCache(t *testing.T) {
 // also wiped; the log read rides the workerLogTail seam.
 func TestConcourseJanitorMaxContainersLogWiped(t *testing.T) {
 	var events []string
-	old := time.Now().Add(-time.Hour)
+	old := time.Now().Add(-3 * time.Hour)
 	cs := fake.NewSimpleClientset(
 		cjWorkerSTS(1),
 		cjSteadyWorkerPod("concourse-worker-0", "uid-0", "node-a", old),
@@ -119,7 +123,8 @@ func TestConcourseJanitorMaxContainersLogWiped(t *testing.T) {
 		}}
 	j := cjTestJanitor(cs, st,
 		&cjFakeATC{events: &events,
-			states: map[string]string{"concourse-worker-0": "running"}})
+			states: cjRunningStates("concourse-worker-0", "concourse-worker-99")})
+	j.prom = &cjFakeProm{bcBytes: 10 * gib, bcOK: true}
 	j.workerLogTail = func(_ context.Context, _ *corev1.Pod) (string, error) {
 		return "gardener: max containers reached\n", nil
 	}
@@ -188,7 +193,8 @@ func TestConcourseJanitorWedgedNotReadyPodReplacedDespiteUnderCap(t *testing.T) 
 		}}
 	j := cjTestJanitor(cs, st,
 		&cjFakeATC{events: &events,
-			states: map[string]string{"concourse-worker-0": "running"}})
+			states: cjRunningStates("concourse-worker-0", "concourse-worker-99")})
+	j.prom = &cjFakeProm{bcBytes: 10 * gib, bcOK: true}
 	if err := j.run(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +223,8 @@ func TestConcourseJanitorYoungNotReadyPodKeptDespiteUnderCap(t *testing.T) {
 			return 50 * gib, 200 * gib, 10 * gib, nil // under caps
 		}}
 	j := cjTestJanitor(cs, st,
-		&cjFakeATC{events: &events, states: map[string]string{}})
+		&cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-99")})
+	j.prom = &cjFakeProm{bcBytes: 10 * gib, bcOK: true}
 	if err := j.run(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +262,8 @@ func TestConcourseJanitorInitRmNotReadyPodUntouched(t *testing.T) {
 			return 50 * gib, 200 * gib, 10 * gib, nil // under caps
 		}}
 	j := cjTestJanitor(cs, st,
-		&cjFakeATC{events: &events, states: map[string]string{}})
+		&cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-99")})
+	j.prom = &cjFakeProm{bcBytes: 10 * gib, bcOK: true}
 	j.cfg.readyTimeout = 2 * time.Hour // pod is inside readyTimeout
 	if err := j.run(ctx); err != nil {
 		t.Fatal(err)
@@ -290,7 +298,8 @@ func TestConcourseJanitorHardeningH21H22M24M26L13(t *testing.T) {
 			fn: func(string, int) (int64, int64, int64, error) {
 				return 50 * gib, 200 * gib, 10 * gib, nil
 			}}
-		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-99")})
+		j.prom = &cjFakeProm{bcBytes: 10 * gib, bcOK: true}
 		// readyTimeout is 100ms in cjTestJanitor -> pod is past readyTimeout.
 		if err := j.run(ctx); err != nil {
 			t.Fatal(err)
@@ -323,7 +332,8 @@ func TestConcourseJanitorHardeningH21H22M24M26L13(t *testing.T) {
 			fn: func(string, int) (int64, int64, int64, error) {
 				return 50 * gib, 200 * gib, 10 * gib, nil
 			}}
-		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-99")})
+		j.prom = &cjFakeProm{bcBytes: 10 * gib, bcOK: true}
 		// Even inside readyTimeout, staleWorkerReason ignores native sidecars (M24).
 		j.cfg.readyTimeout = 2 * time.Hour
 		if reason := j.staleWorkerReason(ctx, p, p.Name, true, logr.Discard()); reason != "worker-not-ready" {
@@ -359,7 +369,7 @@ func TestConcourseJanitorHardeningH21H22M24M26L13(t *testing.T) {
 				}
 				return 40 * gib, 200 * gib, 10 * gib, nil
 			}}
-		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-99")})
 		if err := j.run(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -381,16 +391,28 @@ func TestConcourseJanitorHardeningH21H22M24M26L13(t *testing.T) {
 				return 160 * gib, 200 * gib, 10 * gib, nil
 			}}
 		// Make sibling unready during drain() inside landWorker!
-		atc := &cjFakeATC{events: &events, states: map[string]string{}}
-		atc.stateFn = func(name string) (string, error) {
-			if p99, err := cs.Tracker().Get(cjPodsGVR, cjNamespace, "concourse-worker-99"); err == nil {
-				cp := p99.(*corev1.Pod).DeepCopy()
-				cp.Status.Conditions = nil
-				_ = cs.Tracker().Update(cjPodsGVR, cp, cjNamespace)
-			}
-			return "landed", nil
+		atc := &cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-99")}
+		pollATC := &drainPollFakeATC{
+			cjFakeATC: atc,
+			onWorkers: func(call int) ([]workerRef, error) {
+				if call == 1 {
+					return []workerRef{
+						{Name: "concourse-worker-0", State: "running"},
+						{Name: "concourse-worker-99", State: "running"},
+					}, nil
+				}
+				if p99, err := cs.Tracker().Get(cjPodsGVR, cjNamespace, "concourse-worker-99"); err == nil {
+					cp := p99.(*corev1.Pod).DeepCopy()
+					cp.Status.Conditions = nil
+					_ = cs.Tracker().Update(cjPodsGVR, cp, cjNamespace)
+				}
+				return []workerRef{
+					{Name: "concourse-worker-0", State: "landed", ActiveTasks: 0},
+					{Name: "concourse-worker-99", State: "running"},
+				}, nil
+			},
 		}
-		j := cjTestJanitor(cs, st, atc)
+		j := cjTestJanitor(cs, st, pollATC)
 		if err := j.run(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -418,7 +440,7 @@ func TestConcourseJanitorHardeningH21H22M24M26L13(t *testing.T) {
 		if ok, _ := heal.Gate(pctx, logr.Discard(), nil, cs, cjPlanDynFake(), "pre-spend", now); !ok {
 			t.Fatal("expected initial budget token")
 		}
-		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-99")})
 		j.now = func() time.Time { return now }
 		if err := j.run(pctx); err != nil {
 			t.Fatal(err)
@@ -440,7 +462,7 @@ func TestConcourseJanitorHardeningH21H22M24M26L13(t *testing.T) {
 		})
 		st := &cjFakeStats{events: &events, calls: map[string]int{},
 			fn: func(string, int) (int64, int64, int64, error) { return 0, 0, 0, nil }}
-		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-99")})
 		j.queue = "cj-get-pod-err-test"
 		before := testutil.QueueErrorCount(t, j.queue)
 		if err := j.run(ctx); err != nil {
@@ -493,7 +515,7 @@ func TestFetchWorkerLogTail(t *testing.T) {
 
 func TestH5AndM15ConcourseJanitorFixes(t *testing.T) {
 	now := time.Now()
-	old := now.Add(-cjSteadyWorkerMinAge - time.Minute)
+	old := now.Add(-3 * time.Hour)
 	for _, st := range []string{"landed", "landing", "retiring", "retired"} {
 		t.Run("H5_replaces_under_cap_worker_stuck_in_"+st, func(t *testing.T) {
 			var events []string
@@ -513,6 +535,7 @@ func TestH5AndM15ConcourseJanitorFixes(t *testing.T) {
 				"concourse-worker-99": "running",
 			}}
 			j := cjTestJanitor(cs, stats, atc)
+			j.prom = &cjFakeProm{bcBytes: 10 * gib, bcOK: true}
 			if err := j.run(ctx); err != nil {
 				t.Fatalf("j.run(%s): %v", st, err)
 			}
@@ -521,19 +544,4 @@ func TestH5AndM15ConcourseJanitorFixes(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("M15_annotateBaseline_reports_false_under_dryrun", func(t *testing.T) {
-		pod := cjWorkerPod("concourse-worker-0", "uid-0", "node-a", true, nil)
-		cs := fake.NewSimpleClientset(pod)
-		j := &concourseWorkdirJanitor{cs: cs, cfg: cjConfig{reqTimeout: 5 * time.Second}}
-		heal.ConfigureDryRun(true, nil)
-		t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
-		executed, err := j.annotateBaseline(ctx, pod, 42)
-		if err != nil {
-			t.Fatalf("annotateBaseline dry-run: %v", err)
-		}
-		if executed {
-			t.Fatal("M15: annotateBaseline reported executed=true under dry-run")
-		}
-	})
 }

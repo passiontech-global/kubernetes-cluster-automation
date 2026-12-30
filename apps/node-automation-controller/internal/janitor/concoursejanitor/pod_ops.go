@@ -51,9 +51,9 @@ func (j *concourseWorkdirJanitor) listWorkerPods(ctx context.Context) ([]corev1.
 // (same StatefulSet name prefix, not terminating) currently Ready from
 // the sweep-scoped pod slice — the "keep at least one worker serving"
 // census the wipe loop consults before deleting pod `exclude`. When
-// atcStates is non-nil (flyOK == true), only siblings with ATC state ""
-// or "running" count (stalled/landing/retiring/retired/landed cannot
-// serve new builds).
+// atcStates is non-nil, only siblings with a matching ATC worker (exact
+// or UID-suffixed) in state "running" count; unregistered/empty-state
+// booting workers do NOT count as serving capacity.
 func readyWorkerSiblings(pods []corev1.Pod, exclude string, atcStates map[string]string) int {
 	prefix := cjStatefulSet + "-"
 	ready := 0
@@ -63,10 +63,8 @@ func readyWorkerSiblings(pods []corev1.Pod, exclude string, atcStates map[string
 			!strings.HasPrefix(p.Name, prefix) {
 			continue
 		}
-		if atcStates != nil {
-			if st := atcStates[p.Name]; st != "" && st != "running" {
-				continue
-			}
+		if atcStates != nil && !hasRunningATCWorker(atcStates, p.Name) {
+			continue
 		}
 		if kube.PodReadyCond(p) {
 			ready++

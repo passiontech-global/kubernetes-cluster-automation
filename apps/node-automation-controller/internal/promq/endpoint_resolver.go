@@ -48,12 +48,13 @@ type resolveSlot struct {
 // Concurrent callers for the same (mode, client) share one in-flight
 // probe instead of stampeding.
 type EndpointResolver struct {
-	ExplicitEndpoint string
-	AutoDetect       bool
-	Mode             ObsBackendMode
-	NegativeTTL      time.Duration // 0 defaults to 2m; <0 disables negative caching
-	Now              func() time.Time
-	DetectFn         func(ctx context.Context, httpClient *http.Client, mode ObsBackendMode) (ObsTarget, bool)
+	ExplicitEndpoint  string
+	AutoDetect        bool
+	Mode              ObsBackendMode
+	NegativeTTL       time.Duration // 0 defaults to 2m; <0 disables negative caching
+	Now               func() time.Time
+	DetectFn          func(ctx context.Context, httpClient *http.Client, mode ObsBackendMode) (ObsTarget, bool)
+	DetectExcludingFn func(ctx context.Context, httpClient *http.Client, mode ObsBackendMode, excludeQueryURL string) (ObsTarget, bool)
 
 	mu       sync.Mutex
 	epoch    uint64
@@ -223,6 +224,43 @@ func (r *EndpointResolver) pruneNegCacheLocked(now time.Time, ttl time.Duration)
 		}
 		delete(r.negUntil, oldestKey)
 	}
+}
+
+// ResolveExcluding bypasses a cached/degraded auto-detected endpoint
+// (e.g. vmauth returning 502/503/504) and probes remaining candidates
+// directly (e.g. vmsingle:8428). Explicit endpoints are never
+// redirected.
+func (r *EndpointResolver) ResolveExcluding(ctx context.Context, httpClient *http.Client, excludeEndpoint string) (string, bool) {
+	if r == nil || !r.AutoDetect || excludeEndpoint == "" {
+		return "", false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return "", false
+	}
+	mode, ok := ParseObsBackendMode(string(r.Mode))
+	if !ok {
+		mode = ObsBackendAuto
+	}
+	detectExcl := r.DetectExcludingFn
+	if detectExcl == nil {
+		if r.DetectFn != nil {
+			return "", false
+		}
+		detectExcl = AutoDetectTargetExcluding
+	}
+	clientKey := httpClient
+	if clientKey == nil {
+		clientKey = defaultHTTPClient
+	}
+	key := negCacheKey{mode: mode, client: clientKey}
+	target, detected := detectExcl(ctx, httpClient, mode, excludeEndpoint)
+	if !detected || target.QueryURL == "" || target.QueryURL == excludeEndpoint {
+		return "", false
+	}
+	r.mu.Lock()
+	delete(r.negUntil, key)
+	r.mu.Unlock()
+	return target.QueryURL, true
 }
 
 // Invalidate clears any cached negative-probe entries and detaches any

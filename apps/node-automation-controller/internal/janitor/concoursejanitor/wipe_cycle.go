@@ -10,7 +10,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -51,50 +50,39 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 	// The guard runs BEFORE readStats: the stats/summary node-proxy
 	// read costs an apiserver→kubelet round trip per worker, and its
 	// verdict is moot for a pod this guard skips anyway.
-	if !kube.PodReadyCond(pod) && j.now.Now().Sub(pod.CreationTimestamp.Time) < j.cfg.readyTimeout {
+	if !flyOK {
+		log.Info("SKIP: ATC unavailable — refusing undrained wipe", "pod", podName)
+		return false, nil
+	}
+
+	if !kube.PodReadyCond(pod) && j.nowTime().Sub(pod.CreationTimestamp.Time) < j.cfg.readyTimeout {
 		log.Info("SKIP: not Ready after creation — mid init-rm",
 			"pod", podName,
-			"createdAgo", j.now.Now().Sub(pod.CreationTimestamp.Time).Truncate(time.Minute),
+			"createdAgo", j.nowTime().Sub(pod.CreationTimestamp.Time).Truncate(time.Minute),
 			"readyTimeout", j.cfg.readyTimeout)
 		return false, nil
 	}
 
-	s := j.readStats(ctx, pod)
-
-	// Fresh-init baseline stamp: a worker pod (re)created outside
-	// this janitor's wipe path — node reboot, manual delete, STS
-	// rollout — runs init-rm on start but carries no usable
-	// baseline-nodefs-gib annotation, so readStats falls back to
-	// the imageFs+32GiB estimate. On nodes hosting large
-	// non-Concourse local PVCs that estimate undercounts the
-	// baseline and the workdir reading overshoots — the wipe-oan
-	// the annotation exists to prevent. While the pod is still
-	// inside cjBaselineStampWindow of becoming Ready the work-dir
-	// is near-empty, so the current nodefs reading IS the
-	// baseline: stamp it once (same merge-patch as the post-wipe
-	// path) and re-derive this run's workdir against the stamp —
-	// ~0, the truth for a just-wiped worker.
-	if s.nodefsOK {
-		if _, err := strconv.ParseUint(pod.Annotations[cjBaselineAnno], 10, 63); err != nil {
-			if since, ok := kube.PodReadySince(pod); ok &&
-				j.now.Now().Sub(since) < cjBaselineStampWindow {
-				if j.trashDraining(ctx, s.node, log) {
-					log.Info("SKIP: fresh-worker baseline stamp deferred — .trash-* async deletion still draining",
-						"pod", podName, "node", s.node)
-				} else if executed, err := j.annotateBaseline(ctx, pod, s.usedGiB); err != nil {
-					log.Info("WARN: fresh-worker baseline annotate failed",
-						"pod", podName, "error", err)
-				} else if executed {
-					if !s.fromProm {
-						s.workdirGiB, s.workdirOK = 0, true
-					}
-					log.Info("baseline stamped on fresh worker",
-						"pod", podName, "nodefsUsedGiB", s.usedGiB,
-						"readyFor", j.now.Now().Sub(since).Truncate(time.Minute))
-				}
-			}
-		}
+	// Minimum steady pod age guard (>= 2h) prevents thrashing recently
+	// rebooted or recreated workers.
+	if since, ok := kube.PodReadySince(pod); ok && j.nowTime().Sub(since) < cjWipeMinSteadyAge {
+		log.Info("SKIP: pod below minimum steady age",
+			"pod", podName,
+			"readyFor", j.nowTime().Sub(since).Truncate(time.Minute),
+			"minSteadyAge", cjWipeMinSteadyAge)
+		return false, nil
 	}
+
+	// Per-pod wipe cooldown (>= 6h) prevents repeated wipes of the same
+	// worker pod.
+	if j.wipeCooldowns.CooledDown(podName, cjWipeCooldown, j.nowTime()) {
+		log.Info("SKIP: pod inside wipe cooldown",
+			"pod", podName,
+			"cooldown", cjWipeCooldown)
+		return false, nil
+	}
+
+	s := j.readStats(ctx, pod)
 
 	maxWorkdirGiB := j.maxWorkdirGiB()
 	log.Info("=== stats ===",
@@ -103,21 +91,31 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 		"nodefsCapGiB", intOr(s.capGiB, s.nodefsOK),
 		"nodefsPct", intOr(s.pct, s.nodefsOK),
 		"workdirGiB", intOr(s.workdirGiB, s.workdirOK),
-		"workdirCapGiB", maxWorkdirGiB)
+		"workdirCapGiB", maxWorkdirGiB,
+		"fromProm", s.fromProm)
+
+	// Fail closed on unreadable or non-Prometheus stats: never wipe
+	// based on missing counters or nodefs - imageFs - 32GiB estimates.
+	// readStats already metered the failure once on the queue error
+	// metric.
+	if !s.nodefsOK || !s.workdirOK || !s.fromProm {
+		log.Info("WARN: SKIP — unreadable or non-Prometheus stats (fail-closed, no wipe)",
+			"pod", podName, "nodefsOK", s.nodefsOK,
+			"workdirOK", s.workdirOK, "fromProm", s.fromProm)
+		return false, nil
+	}
 
 	j.warnIfCombinedWorkdirHigh(ctx, podName, s, log)
 
 	minNodefsPct := j.minNodefsPct()
 	minReclaimableGiB := j.minReclaimableGiB()
-	// Keep the cache only when we KNOW workdir <= cap AND either nodefs
-	// has headroom (< minNodefsPct) OR Concourse reclaimable baggageclaim is too
-	// small (< minReclaimableGiB) to justify wiping when non-Concourse PVCs drove
-	// nodefs up; over-cap, pressure+reclaimable, or unreadable stats all
-	// wipe (fail-open).
-	if s.workdirOK && s.nodefsOK &&
-		s.workdirGiB <= maxWorkdirGiB &&
+	// Keep the cache when workdir <= cap AND either nodefs has headroom
+	// (< minNodefsPct) OR Concourse reclaimable baggageclaim is too small
+	// (< minReclaimableGiB) to justify wiping when non-Concourse PVCs drove
+	// nodefs up.
+	if s.workdirGiB <= maxWorkdirGiB &&
 		(s.pct < minNodefsPct || s.workdirGiB < minReclaimableGiB) {
-		// concourse-worker-stall — a steady-state (Ready >= 15m) worker can still be
+		// concourse-worker-stall — a steady-state worker can still be
 		// dead: the TSA records it `stalled`, or Garden hit
 		// max-containers / baggageclaim ran out of volume space. Such
 		// a worker takes no builds while the cache looks perfectly
@@ -137,14 +135,6 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 			return false, nil
 		}
 	}
-	if !s.nodefsOK || !s.workdirOK {
-		// A blind wipe is deliberate fail-open policy; the unreadable
-		// read itself was already metered once inside readStats —
-		// counting the wipe decision again would double-count the
-		// same broken fetch.
-		log.Info("WARN: wiping with unreadable stats",
-			"pod", podName, "nodefsOK", s.nodefsOK, "workdirOK", s.workdirOK)
-	}
 
 	// Evaluate maintenance/heal gate BEFORE j.drain (landWorker) so an
 	// exhausted heal budget or active hold never lands a worker without
@@ -160,8 +150,16 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 	}
 
 	drained := false
-	if _, dry := heal.DryRunReason(ctx, pod); flyOK && !dry {
-		j.drain(ctx, podName, log)
+	targetWorker := podName
+	if _, dry := heal.DryRunReason(ctx, pod); !dry {
+		var drainedOK bool
+		targetWorker, drainedOK = j.drain(ctx, podName, log)
+		if !drainedOK {
+			heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "concourse-wipe-cycle", gateNow)
+			log.Info("SKIP: drain/active_tasks==0 not confirmed — aborting delete",
+				"pod", podName, "worker", targetWorker)
+			return false, nil
+		}
 		drained = true
 	}
 
@@ -185,7 +183,11 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 			heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "concourse-wipe-cycle", gateNow)
 			return false, lerr
 		}
-		atcStates := j.listATCWorkerStates(ctx, flyOK, log)
+		atcStates, aerr := j.listATCWorkerStates(ctx, flyOK, log)
+		if aerr != nil {
+			heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "concourse-wipe-cycle", gateNow)
+			return false, aerr
+		}
 		if readyWorkerSiblings(pods, podName, atcStates) == 0 {
 			heal.ResolvePolicy(ctx, nil).RefundGrantForAction(ctx, "concourse-wipe-cycle", gateNow)
 			log.Info("SKIP: no other Ready worker after drain — aborting delete",
@@ -214,7 +216,7 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 		return false, nil
 	}
 	oldUID := fresh.UID
-	log.Info("=== delete — init-rm will wipe work-dir ===", "pod", podName)
+	log.Info("=== delete — init-rm will wipe work-dir ===", "pod", podName, "worker", targetWorker)
 	deleted, err := j.deletePodBudget(ctx, fresh, true, gateNow, now)
 	if err != nil {
 		return false, err
@@ -222,13 +224,12 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 	if !deleted {
 		return false, nil
 	}
+	j.wipeCooldowns.Stamp(podName, j.nowTime())
 
 	// Prune while the NEW pod is still inside init-rm — before the
 	// worker container re-registers state=running (a running worker
 	// cannot be pruned; its ghost volumes would linger in the DB).
-	if flyOK {
-		j.maybePruneWorker(ctx, podName, log)
-	}
+	j.maybePruneWorker(ctx, strOr(targetWorker, podName), log)
 
 	if err := j.waitNewPod(ctx, podName, oldUID); err != nil {
 		return false, err
@@ -238,49 +239,23 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 		return false, err
 	}
 
-	// Post-wipe: re-read stats and stamp the baseline (work-dir is
-	// now ~empty, so current nodefs IS the baseline for the next
-	// run). All failures are non-fatal — bash `|| true`.
-	wd := "?"
+	// Post-wipe: log observational stats only (no pod annotation patch).
 	if np, err := j.getPod(ctx, podName); err != nil {
 		log.Info("WARN: re-read pod after wipe failed", "pod", podName, "error", err)
 	} else {
 		s2 := j.readStatsMetered(ctx, np, false) // post-wipe re-read feeds no decision — never metered
-		if s2.nodefsOK {
-			// Zero-downtime atomic rename returns the worker Ready in ~10-15s,
-			// before node-host-agent's 30s SweepTrash + 30s VM scrape exposes
-			// trash_bytes > 0. Defer baseline stamping both when trash_bytes > 0
-			// AND when a >=25GiB wipe has not yet dropped nodefs by >=5GiB so
-			// the next sweep's fresh-worker stamp records the true post-drain baseline.
-			unreclaimed := s.nodefsOK && s.workdirOK && s.workdirGiB >= minReclaimableGiB &&
-				(s.usedGiB-s2.usedGiB) < cjMinReclaimDropGiB
-			if j.trashDraining(ctx, s2.node, log) || unreclaimed {
-				log.Info("SKIP: post-wipe baseline annotate deferred — .trash-* async deletion still draining",
-					"pod", podName, "node", s2.node,
-					"preUsedGiB", s.usedGiB, "postUsedGiB", s2.usedGiB)
-				wd = intOr(s2.workdirGiB, s2.workdirOK)
-			} else {
-				if executed, err := j.annotateBaseline(ctx, np, s2.usedGiB); err != nil {
-					log.Info("WARN: baseline annotate failed", "pod", podName, "error", err)
-				} else if executed {
-					wd = "0"
-				} else {
-					wd = intOr(s2.workdirGiB, s2.workdirOK)
-				}
-			}
-		}
 		log.Info("=== after wipe ===",
 			"pod", podName,
 			"nodefsUsedGiB", intOr(s2.usedGiB, s2.nodefsOK),
 			"nodefsCapGiB", intOr(s2.capGiB, s2.nodefsOK),
 			"nodefsPct", intOr(s2.pct, s2.nodefsOK),
-			"workdirGiB", wd)
+			"workdirGiB", intOr(s2.workdirGiB, s2.workdirOK))
 	}
 	return true, nil
 }
 
 func (j *concourseWorkdirJanitor) warnIfCombinedWorkdirHigh(ctx context.Context, podName string, s cjStats, log logr.Logger) {
-	if j.prom == nil || s.node == "" || !s.workdirOK {
+	if j.prom == nil || s.node == "" || !s.workdirOK || !s.fromProm {
 		return
 	}
 	pctx, cancel := context.WithTimeout(ctx, j.cfg.reqTimeout)
@@ -295,9 +270,6 @@ func (j *concourseWorkdirJanitor) warnIfCombinedWorkdirHigh(ctx context.Context,
 		return
 	}
 	bcBytes := s.bcBytes
-	if !s.fromProm {
-		bcBytes = s.workdirGiB * gib
-	}
 	warnGiB := j.combinedWarnGiB()
 	if scBytes+bcBytes > warnGiB*gib {
 		log.Info(fmt.Sprintf("WARN: total concourse workdir (shared+baggageclaim) exceeds %dGiB", warnGiB),
@@ -310,98 +282,108 @@ func (j *concourseWorkdirJanitor) warnIfCombinedWorkdirHigh(ctx context.Context,
 	}
 }
 
-func (j *concourseWorkdirJanitor) trashDraining(ctx context.Context, node string, log logr.Logger) bool {
-	if j.prom == nil || node == "" {
-		return false
-	}
-	cctx, cancel := context.WithTimeout(ctx, j.cfg.reqTimeout)
-	defer cancel()
-	trashBytes, ok, err := j.prom.TrashBytes(cctx, node)
+// drain lands the matching ATC worker (exact or UID-suffixed) and waits
+// until it is either deregistered OR in state "landed"/"retired" with
+// active_tasks == 0. Fails closed: on land failure, ATC error, or drain
+// timeout it returns ok=false so processPod never deletes an undrained
+// worker with active tasks.
+func (j *concourseWorkdirJanitor) drain(ctx context.Context, podName string, log logr.Logger) (string, bool) {
+	queue := cmp.Or(j.queue, "concourse-workdir-janitor")
+	workers, err := j.atc.workers(ctx)
 	if err != nil {
-		log.V(1).Info("concourse trash Prometheus query failed — proceeding with baseline check",
-			"node", node, "error", err)
-		return false
+		metrics.IncError(queue)
+		log.Error(err, "ATC workers list failed before land — aborting delete", "pod", podName)
+		return "", false
 	}
-	return ok && trashBytes > 0
-}
-
-// drain lands the worker at the ATC (stop scheduling new builds) and
-// waits for state=landed — all in-flight builds done. A drain timeout
-// still proceeds to delete: the goal is reclaiming disk and builds
-// running >30m get cut (accepted trade-off — used to be >60s).
-// When land-worker itself fails the drain never started, so the wait
-// is shortened to landFailWait — a state read of "running" is then
-// the expected steady state, not a drain in progress.
-func (j *concourseWorkdirJanitor) drain(ctx context.Context, podName string, log logr.Logger) {
-	log.Info("=== land-worker ===", "pod", podName)
-	bound := j.cfg.drainTimeout
-	if err := j.atc.landWorker(ctx, podName); err != nil {
-		log.Info("WARN: land-worker failed", "pod", podName, "error", err)
-		bound = j.cfg.landFailWait
+	target, found := matchATCWorkerRef(workers, podName)
+	if !found {
+		// Not registered at ATC (e.g. wedged pod before TSA registration).
+		log.Info("=== worker not registered at ATC — no drain needed ===", "pod", podName)
+		return "", true
 	}
-	dctx, cancel := context.WithTimeout(ctx, bound)
+	targetName := target.Name
+	log.Info("=== land-worker ===", "pod", podName, "worker", targetName)
+	if target.State != "landed" && target.State != "retired" {
+		if err := j.atc.landWorker(ctx, targetName); err != nil {
+			metrics.IncError(queue)
+			log.Info("WARN: land-worker failed — aborting delete (fail-closed)",
+				"pod", podName, "worker", targetName, "error", err)
+			return targetName, false
+		}
+	}
+	dctx, cancel := context.WithTimeout(ctx, j.cfg.drainTimeout)
 	defer cancel()
-	err := wait.PollUntilContextCancel(dctx, j.cfg.slowPoll, true,
+	err = wait.PollUntilContextCancel(dctx, j.cfg.slowPoll, true,
 		func(ctx context.Context) (bool, error) {
-			// "" only means drained when the ATC call SUCCEEDED — an
-			// errored poll keeps waiting (up to the bound), so a
-			// transient ATC blip cannot cut in-flight builds early.
-			// (Bash could not tell the two apart; Go can.)
-			st, werr := j.atc.workerState(ctx, podName)
-			return (werr == nil && st == "") || st == "landed" || st == "retired", nil
+			ws, werr := j.atc.workers(ctx)
+			if werr != nil {
+				log.V(1).Info("ATC workers poll failed during drain — keep polling",
+					"pod", podName, "worker", targetName, "error", werr)
+				return false, nil // transient — keep polling inside drainTimeout
+			}
+			w, ok := matchATCWorkerRef(ws, targetName)
+			if !ok {
+				return true, nil // worker deregistered cleanly
+			}
+			return (w.State == "landed" || w.State == "retired") && w.ActiveTasks == 0, nil
 		})
 	if err != nil {
-		log.Info("WARN: drain exceeded bound — still deleting pod",
-			"pod", podName, "bound", bound)
-	} else {
-		log.Info("=== drained ===", "pod", podName)
+		log.Info("WARN: drain/active_tasks==0 exceeded bound — aborting delete (fail-closed)",
+			"pod", podName, "worker", targetName, "bound", j.cfg.drainTimeout)
+		return targetName, false
 	}
+	log.Info("=== drained ===", "pod", podName, "worker", targetName)
+	return targetName, true
 }
 
 // maybePruneWorker issues prune-worker while the ATC still records a
 // non-running state — inside the window between the old pod's
-// termination and the new worker's re-registration. The ATC clears
-// the worker record asynchronously, so state can still read
-// "running" for a few seconds right after the pod died: poll
-// (bounded by pruneStateWait) until it settles instead of deciding
-// on a single laggy read.
-func (j *concourseWorkdirJanitor) maybePruneWorker(ctx context.Context, podName string, log logr.Logger) {
+// termination and the new worker's re-registration. Supports exact or
+// UID-suffixed worker names and prunes the exact matched ATC worker name.
+func (j *concourseWorkdirJanitor) maybePruneWorker(ctx context.Context, targetName string, log logr.Logger) {
 	pctx, cancel := context.WithTimeout(ctx, j.cfg.pruneStateWait)
 	defer cancel()
-	var st string
+	var matched workerRef
+	var found bool
 	var lastErr error
-	// The first check is immediate; a timeout just means the last
-	// read stands — the decision below uses it either way.
 	_ = wait.PollUntilContextCancel(pctx, j.cfg.fastPoll, true,
 		func(ctx context.Context) (bool, error) {
-			s, err := j.atc.workerState(ctx, podName)
+			ws, err := j.atc.workers(ctx)
 			if err != nil {
 				lastErr = err
 				log.V(1).Info("worker state poll failed — keep polling",
-					"pod", podName, "error", err)
+					"worker", targetName, "error", err)
 				return false, nil // transient — keep polling inside the bound
 			}
 			lastErr = nil
-			st = s
-			return s != "running", nil
+			matched, found = matchATCWorkerRef(ws, targetName)
+			if !found {
+				return true, nil
+			}
+			return matched.State != "running", nil
 		})
 	if lastErr != nil {
 		log.Info("WARN: worker state unreadable — no prune",
-			"pod", podName, "error", lastErr)
+			"worker", targetName, "error", lastErr)
 		return
 	}
-	switch st {
+	if !found {
+		log.Info("=== worker state — no prune needed ===",
+			"worker", targetName, "workerState", "gone")
+		return
+	}
+	switch matched.State {
 	// "landing" too: a drain that timed out mid-land still leaves a
 	// ghost worker record (and its claimed volumes) at the ATC — the
 	// worker already stopped picking up builds, so pruning is safe.
 	case "stalled", "landing", "landed", "retired", "retiring":
 		log.Info("=== worker prune before new pod Ready ===",
-			"pod", podName, "workerState", st)
-		if err := j.atc.pruneWorker(ctx, podName); err != nil {
-			log.Info("WARN: prune-worker failed", "pod", podName, "error", err)
+			"worker", matched.Name, "workerState", matched.State)
+		if err := j.atc.pruneWorker(ctx, matched.Name); err != nil {
+			log.Info("WARN: prune-worker failed", "worker", matched.Name, "error", err)
 		}
 	default:
 		log.Info("=== worker state — no prune needed ===",
-			"pod", podName, "workerState", strOr(st, "gone"))
+			"worker", matched.Name, "workerState", strOr(matched.State, "gone"))
 	}
 }

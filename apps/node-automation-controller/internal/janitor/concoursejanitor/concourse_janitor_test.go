@@ -50,12 +50,28 @@ type cjFakeATC struct {
 	stateErr error
 	landErr  error
 	states   map[string]string
+	tasks    map[string]int
 	stateFn  func(name string) (string, error)
 }
 
 func (f *cjFakeATC) login(_ context.Context, user, _ string) error {
 	*f.events = append(*f.events, "login:"+user)
 	return f.loginErr
+}
+
+func (f *cjFakeATC) workers(_ context.Context) ([]workerRef, error) {
+	if f.stateErr != nil {
+		return nil, f.stateErr
+	}
+	out := make([]workerRef, 0, len(f.states))
+	for name, st := range f.states {
+		out = append(out, workerRef{
+			Name:        name,
+			State:       st,
+			ActiveTasks: f.tasks[name],
+		})
+	}
+	return out, nil
 }
 
 func (f *cjFakeATC) workerState(_ context.Context, name string) (string, error) {
@@ -66,7 +82,14 @@ func (f *cjFakeATC) workerState(_ context.Context, name string) (string, error) 
 	if f.stateErr != nil {
 		return "", f.stateErr
 	}
-	return f.states[name], nil
+	ws, err := f.workers(context.Background())
+	if err != nil {
+		return "", err
+	}
+	if w, ok := matchATCWorkerRef(ws, name); ok {
+		return w.State, nil
+	}
+	return "", nil
 }
 
 func (f *cjFakeATC) workerStates(_ context.Context) (map[string]string, error) {
@@ -108,11 +131,11 @@ func cjWorkerPod(name, uid, node string, ready bool, annos map[string]string) *c
 	return p
 }
 
-// cjSettledWorkerPod is a Ready worker past cjBaselineStampWindow so
-// pre-wipe stats are not treated as a fresh-init baseline.
+// cjSettledWorkerPod is a Ready worker past cjWipeMinSteadyAge (2h) so
+// wipe-cycle tests satisfy the steady-age guard.
 func cjSettledWorkerPod(name, uid, node string, annos map[string]string) *corev1.Pod {
 	p := cjWorkerPod(name, uid, node, true, annos)
-	p.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Hour))
+	p.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-3 * time.Hour))
 	return p
 }
 
@@ -178,14 +201,15 @@ func cjReplaceOnDelete(cs *fake.Clientset, events *[]string, ready bool) {
 	})
 }
 
-// cjTestJanitor builds a janitor with shrunk timeouts — every poll
-// fires immediately on the first check; timeouts only matter for the
-// failure tests. dyn is an empty autopilot-aware fake — tests that
-// exercise the maintenance mutex install a real Plan themselves.
+// cjTestJanitor builds a janitor with shrunk timeouts and a default
+// Prometheus reader returning 70GiB baggageclaim (over the 65GiB cap)
+// so tests opt in to wipe paths via Prometheus metrics rather than the
+// removed nodefs - 32GiB fallback.
 func cjTestJanitor(cs *fake.Clientset, st nodeStatsReader, atc atcIface) *concourseWorkdirJanitor {
 	return &concourseWorkdirJanitor{queue: "concourse-workdir-janitor",
 		cs: cs, stats: st, atc: atc,
-		dyn: cjPlanDynFake(),
+		prom: &cjFakeProm{bcBytes: 70 * gib, bcOK: true},
+		dyn:  cjPlanDynFake(),
 		cfg: cjConfig{
 			runTimeout:     10 * time.Second,
 			reqTimeout:     10 * time.Second,
@@ -199,6 +223,15 @@ func cjTestJanitor(cs *fake.Clientset, st nodeStatsReader, atc atcIface) *concou
 			slowPoll:       time.Millisecond,
 		},
 	}
+}
+
+// cjRunningStates returns an ATC state map marking the named workers "running".
+func cjRunningStates(names ...string) map[string]string {
+	m := make(map[string]string, len(names))
+	for _, n := range names {
+		m[n] = "running"
+	}
+	return m
 }
 
 func cjPod(t *testing.T, cs *fake.Clientset, name string) *corev1.Pod {

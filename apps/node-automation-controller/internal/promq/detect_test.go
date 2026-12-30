@@ -522,3 +522,51 @@ func TestH11TargetDetectorLogsPanicAndBoundsTransientClientCache(t *testing.T) {
 		t.Fatalf("cache grew to %d > cap %d across transient clients", cacheLen, maxDetectCacheEntries)
 	}
 }
+
+func TestTargetDetectorDetectExcludingBypassesDegradedVMAuth(t *testing.T) {
+	vmAuthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// vmauth /health stays 200 OK even when its backend returns 502!
+		_, _ = w.Write([]byte("OK"))
+	}))
+	defer vmAuthSrv.Close()
+
+	vmSingleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("OK"))
+	}))
+	defer vmSingleSrv.Close()
+
+	detector := &TargetDetector{
+		Targets: []ObsTarget{
+			{
+				Backend:      BackendVictoriaMetrics,
+				HealthURL:    vmAuthSrv.URL + "/health",
+				ExpectedBody: "OK",
+				QueryURL:     vmAuthSrv.URL + "/api/v1/query",
+			},
+			{
+				Backend:      BackendVictoriaMetrics,
+				HealthURL:    vmSingleSrv.URL + "/health",
+				ExpectedBody: "OK",
+				QueryURL:     vmSingleSrv.URL + "/api/v1/query",
+			},
+		},
+		ProbeTimeout: time.Second,
+		TTL:          2 * time.Minute,
+	}
+
+	got, ok := detector.Detect(t.Context(), vmAuthSrv.Client(), ObsBackendVictoriaMetrics)
+	if !ok || got.QueryURL != vmAuthSrv.URL+"/api/v1/query" {
+		t.Fatalf("initial Detect = (%+v, %v), want vmauth", got, ok)
+	}
+
+	alt, ok := detector.DetectExcluding(t.Context(), vmAuthSrv.Client(), ObsBackendVictoriaMetrics, got.QueryURL)
+	if !ok || alt.QueryURL != vmSingleSrv.URL+"/api/v1/query" {
+		t.Fatalf("DetectExcluding = (%+v, %v), want vmsingle", alt, ok)
+	}
+
+	// Subsequent Detect reuses the healthy fallback within TTL instead of looping back to broken vmauth.
+	cached, ok := detector.Detect(t.Context(), vmAuthSrv.Client(), ObsBackendVictoriaMetrics)
+	if !ok || cached.QueryURL != vmSingleSrv.URL+"/api/v1/query" {
+		t.Fatalf("cached Detect after exclude = (%+v, %v), want vmsingle", cached, ok)
+	}
+}

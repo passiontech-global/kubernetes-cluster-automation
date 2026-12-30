@@ -23,13 +23,13 @@ import (
 )
 
 // Workdir under cap AND nodefs under threshold → keep the cache, no
-// delete. No annotation → baseline estimated as imageFs + 32GiB:
-// 50-10-32 = 8GiB <= 100, nodefs 25% < 60%.
+// delete. Requires Prometheus baggageclaim metric (never falls back to
+// nodefs - imageFs - 32GiB).
 func TestConcourseJanitorKeepCache(t *testing.T) {
 	var events []string
 	cs := fake.NewSimpleClientset(
 		cjWorkerSTS(1),
-		cjWorkerPod("concourse-worker-0", "uid-0", "node-a", true, nil),
+		cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil),
 		cjReadySibling(),
 		cjLocalUsers())
 	st := &cjFakeStats{events: &events, calls: map[string]int{},
@@ -37,72 +37,86 @@ func TestConcourseJanitorKeepCache(t *testing.T) {
 			return 50 * gib, 200 * gib, 10 * gib, nil
 		}}
 	j := cjTestJanitor(cs, st,
-		&cjFakeATC{events: &events, states: map[string]string{}})
+		&cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-99")})
+	j.prom = &cjFakeProm{bcBytes: 8 * gib, bcOK: true}
 	if err := j.run(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if got := cjPod(t, cs, "concourse-worker-0").UID; got != "uid-0" {
 		t.Fatalf("pod was replaced despite staying under thresholds (uid %s)", got)
 	}
-	want := []string{"login:admin", "stats:node-a"}
+	want := []string{"login:admin", "stats:node-a", "state:concourse-worker-0"}
 	if fmt.Sprint(events) != fmt.Sprint(want) {
 		t.Fatalf("events %v, want %v", events, want)
 	}
 }
 
 // The full wipe path, ordinals descending: stats → land →
-// drained → delete → prune (inside the init-rm window) → new uid →
-// Ready → baseline annotation stamped from the post-wipe nodefs.
+// drained (active_tasks==0) → delete → prune (inside the init-rm window)
+// → new uid → Ready (no baseline pod-patch annotation).
 func TestConcourseJanitorFullWipeOrder(t *testing.T) {
 	var events []string
+	var patches atomic.Int32
 	cs := fake.NewSimpleClientset(
 		cjWorkerSTS(2),
 		cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil),
 		cjSettledWorkerPod("concourse-worker-1", "uid-1", "node-b", nil),
 		cjLocalUsers())
+	cs.PrependReactor("patch", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		patches.Add(1)
+		return false, nil, nil
+	})
 	cjReplaceOnDelete(cs, &events, true)
+	atcStates := cjRunningStates("concourse-worker-0", "concourse-worker-1")
+	atc := &cjFakeATC{events: &events, states: atcStates}
+	// Simulate the replacement worker registering back as "running" at ATC
+	// after post-wipe Ready so the next ordinal's quorum check passes.
 	st := &cjFakeStats{events: &events, calls: map[string]int{},
-		fn: func(_ string, call int) (int64, int64, int64, error) {
+		fn: func(node string, call int) (int64, int64, int64, error) {
 			if call == 1 {
 				return 160 * gib, 200 * gib, 10 * gib, nil // 80% → wipe
 			}
-			return 40 * gib, 200 * gib, 10 * gib, nil // post-wipe baseline
+			if node == "node-b" {
+				atcStates["concourse-worker-1"] = "running"
+			} else if node == "node-a" {
+				atcStates["concourse-worker-0"] = "running"
+			}
+			return 40 * gib, 200 * gib, 10 * gib, nil
 		}}
-	j := cjTestJanitor(cs, st,
-		&cjFakeATC{events: &events, states: map[string]string{}})
+	j := cjTestJanitor(cs, st, atc)
 	if err := j.run(ctx); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{
 		"login:admin",
 		"stats:node-b",
-		"land:concourse-worker-1", "state:concourse-worker-1",
+		"land:concourse-worker-1",
 		"delete:concourse-worker-1",
-		"state:concourse-worker-1", "prune:concourse-worker-1",
+		"prune:concourse-worker-1",
 		"stats:node-b",
 		"stats:node-a",
-		"land:concourse-worker-0", "state:concourse-worker-0",
+		"land:concourse-worker-0",
 		"delete:concourse-worker-0",
-		"state:concourse-worker-0", "prune:concourse-worker-0",
+		"prune:concourse-worker-0",
 		"stats:node-a",
 	}
 	if fmt.Sprint(events) != fmt.Sprint(want) {
 		t.Fatalf("events:\n%v\nwant:\n%v", events, want)
+	}
+	if patches.Load() != 0 {
+		t.Fatalf("expected 0 pod patch calls (annotateBaseline removed), got %d", patches.Load())
 	}
 	for _, name := range []string{"concourse-worker-0", "concourse-worker-1"} {
 		p := cjPod(t, cs, name)
 		if p.UID != types.UID("uid-new-"+name) {
 			t.Fatalf("pod %s not replaced: uid %s", name, p.UID)
 		}
-		if got := p.Annotations[cjBaselineAnno]; got != "40" {
-			t.Fatalf("pod %s baseline annotation %q, want \"40\"", name, got)
-		}
 	}
 }
 
-// ATC login failure is fail-open: no land/drain/prune, but the pod is
-// still deleted and replaced (pre-stop retire is the fallback).
-func TestConcourseJanitorNoFlyStillDeletes(t *testing.T) {
+// ATC login failure is fail-closed: aborts run with error/metric and
+// performs zero pod deletions.
+func TestConcourseJanitorNoFlyAborts(t *testing.T) {
 	var events []string
 	cs := fake.NewSimpleClientset(
 		cjWorkerSTS(1),
@@ -111,38 +125,31 @@ func TestConcourseJanitorNoFlyStillDeletes(t *testing.T) {
 		cjLocalUsers())
 	cjReplaceOnDelete(cs, &events, true)
 	st := &cjFakeStats{events: &events, calls: map[string]int{},
-		fn: func(_ string, call int) (int64, int64, int64, error) {
-			if call == 1 {
-				return 160 * gib, 200 * gib, 10 * gib, nil
-			}
-			return 40 * gib, 200 * gib, 10 * gib, nil
+		fn: func(string, int) (int64, int64, int64, error) {
+			return 160 * gib, 200 * gib, 10 * gib, nil
 		}}
 	atc := &cjFakeATC{events: &events, loginErr: errors.New("atc down"),
-		states: map[string]string{}}
+		states: cjRunningStates("concourse-worker-0", "concourse-worker-99")}
 	j := cjTestJanitor(cs, st, atc)
-	if err := j.run(ctx); err != nil {
-		t.Fatal(err)
+	before := testutil.QueueErrorCount(t, "concourse-workdir-janitor")
+	if err := j.run(ctx); err == nil {
+		t.Fatal("expected error when ATC login fails (fail-closed)")
 	}
-	want := []string{
-		"login:admin",
-		"stats:node-a",
-		"delete:concourse-worker-0",
-		"stats:node-a",
+	if got := testutil.QueueErrorCount(t, "concourse-workdir-janitor") - before; got != 1 {
+		t.Fatalf("expected 1 error metric on ATC login failure, got %v", got)
 	}
+	if got := cjPod(t, cs, "concourse-worker-0").UID; got != "uid-0" {
+		t.Fatalf("pod deleted despite ATC login failure: uid %s", got)
+	}
+	want := []string{"login:admin"}
 	if fmt.Sprint(events) != fmt.Sprint(want) {
 		t.Fatalf("events %v, want %v", events, want)
 	}
-	if got := cjPod(t, cs, "concourse-worker-0").UID; got != "uid-new-concourse-worker-0" {
-		t.Fatalf("pod not replaced without ATC: uid %s", got)
-	}
 }
 
-// Unreadable stats fail OPEN to a wipe — the cleanup must never be
-// lost to a broken metrics path — and the blind wipe IS metered by
-// readStats itself, exactly once (the pre-decision read; the
-// post-wipe re-read feeds no decision so it is never metered — the
-// same broken path must not count twice per pod per run).
-func TestConcourseJanitorStatsErrorFailOpen(t *testing.T) {
+// Unreadable stats/summary fails CLOSED (skip, 0 deletes) and is
+// metered exactly once on the queue error metric.
+func TestConcourseJanitorStatsErrorFailClosed(t *testing.T) {
 	var events []string
 	cs := fake.NewSimpleClientset(
 		cjWorkerSTS(1),
@@ -155,54 +162,50 @@ func TestConcourseJanitorStatsErrorFailOpen(t *testing.T) {
 			return 0, 0, 0, errors.New("kubelet down")
 		}}
 	j := cjTestJanitor(cs, st,
-		&cjFakeATC{events: &events, states: map[string]string{}})
+		&cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-99")})
 	before := testutil.QueueErrorCount(t, "concourse-workdir-janitor")
 	if err := j.run(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if got := cjPod(t, cs, "concourse-worker-0").UID; got != "uid-new-concourse-worker-0" {
-		t.Fatalf("stats error did not fail open to a wipe: uid %s", got)
+	if got := cjPod(t, cs, "concourse-worker-0").UID; got != "uid-0" {
+		t.Fatalf("stats error wiped pod instead of failing closed: uid %s", got)
 	}
-	found := false
 	for _, e := range events {
 		if e == "delete:concourse-worker-0" {
-			found = true
+			t.Fatalf("unexpected delete in events %v", events)
 		}
 	}
-	if !found {
-		t.Fatalf("expected a delete in events %v", events)
-	}
-	// Exactly one unreadable read is metered — the pre-decision read
-	// that drove the wipe. The post-wipe baseline re-read is
-	// best-effort (`|| true` in bash) and feeds no decision, so its
-	// failure is logged but never counted.
 	if got := testutil.QueueErrorCount(t, "concourse-workdir-janitor") - before; got != 1 {
-		t.Fatalf("fail-open wipe metered %v times, want exactly 1 (pre-decision read only)", got)
+		t.Fatalf("fail-closed stats error metered %v times, want exactly 1", got)
 	}
 }
 
-// The baseline annotation wins over the imageFs estimate — and makes
-// workdir computable even when imageFs is absent (-1). Here
-// 50-30 = 20GiB <= 100 → keep (without the annotation this would be a
-// fail-open wipe).
-func TestConcourseJanitorBaselineAnnotation(t *testing.T) {
+// Non-Prometheus stats (!fromProm) fail CLOSED even when a legacy
+// baseline annotation is present — never falls back to nodefs - 32GiB.
+func TestConcourseJanitorNonPromSkipsFailClosed(t *testing.T) {
 	var events []string
 	cs := fake.NewSimpleClientset(
 		cjWorkerSTS(1),
-		cjWorkerPod("concourse-worker-0", "uid-0", "node-a", true,
-			map[string]string{cjBaselineAnno: "30"}),
+		cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a",
+			map[string]string{"passiontech.dev/baseline-nodefs-gib": "30"}),
+		cjReadySibling(),
 		cjLocalUsers())
 	st := &cjFakeStats{events: &events, calls: map[string]int{},
 		fn: func(string, int) (int64, int64, int64, error) {
-			return 50 * gib, 200 * gib, -1, nil // imageFs absent
+			return 180 * gib, 200 * gib, 10 * gib, nil
 		}}
 	j := cjTestJanitor(cs, st,
-		&cjFakeATC{events: &events, states: map[string]string{}})
+		&cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-99")})
+	j.prom = nil
+	before := testutil.QueueErrorCount(t, "concourse-workdir-janitor")
 	if err := j.run(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if got := cjPod(t, cs, "concourse-worker-0").UID; got != "uid-0" {
-		t.Fatalf("annotated baseline ignored — pod wiped: uid %s", got)
+		t.Fatalf("non-Prometheus stats triggered wipe: uid %s", got)
+	}
+	if got := testutil.QueueErrorCount(t, "concourse-workdir-janitor") - before; got != 1 {
+		t.Fatalf("non-Prometheus skip metered %v times, want 1", got)
 	}
 }
 
@@ -221,7 +224,7 @@ func TestConcourseJanitorNewPodNeverAppears(t *testing.T) {
 			return 160 * gib, 200 * gib, 10 * gib, nil
 		}}
 	j := cjTestJanitor(cs, st,
-		&cjFakeATC{events: &events, states: map[string]string{}})
+		&cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-99")})
 	if err := j.run(ctx); err == nil ||
 		!strings.Contains(err.Error(), "new pod not created") {
 		t.Fatalf("expected 'new pod not created' error, got %v", err)
@@ -243,110 +246,69 @@ func TestConcourseJanitorReadyTimeout(t *testing.T) {
 			return 160 * gib, 200 * gib, 10 * gib, nil
 		}}
 	j := cjTestJanitor(cs, st,
-		&cjFakeATC{events: &events, states: map[string]string{}})
+		&cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-99")})
 	if err := j.run(ctx); err == nil || !strings.Contains(err.Error(), "not Ready") {
 		t.Fatalf("expected a Ready-timeout error, got %v", err)
 	}
 }
 
-// A worker pod recreated outside the wipe path (node reboot, manual
-// delete, STS rollout) runs init-rm on start but carries no baseline
-// annotation — the imageFs+32GiB fallback reads workdir=108GiB here
-// (>100 → oan wipe) because the node's non-Concourse local PVCs push
-// real nodefs to 150GiB. Inside the stamp window of Ready the
-// work-dir is near-empty, so the janitor stamps the current nodefs
-// as baseline and keeps the cache.
-func TestConcourseJanitorStampsBaselineOnFreshWorker(t *testing.T) {
-	var events []string
-	cs := fake.NewSimpleClientset(
-		cjWorkerSTS(1),
-		cjWorkerPod("concourse-worker-0", "uid-0", "node-a", true, nil),
-		cjReadySibling(),
-		cjLocalUsers())
-	st := &cjFakeStats{events: &events, calls: map[string]int{},
-		fn: func(string, int) (int64, int64, int64, error) {
-			return 150 * gib, 400 * gib, 10 * gib, nil // 37% nodefs
-		}}
-	j := cjTestJanitor(cs, st,
-		&cjFakeATC{events: &events, states: map[string]string{}})
-	if err := j.run(ctx); err != nil {
-		t.Fatal(err)
-	}
-	p := cjPod(t, cs, "concourse-worker-0")
-	if p.UID != "uid-0" {
-		t.Fatalf("fresh worker wiped on the fallback estimate: uid %s", p.UID)
-	}
-	if got := p.Annotations[cjBaselineAnno]; got != "150" {
-		t.Fatalf("baseline annotation %q, want \"150\"", got)
-	}
-	for _, e := range events {
-		if e == "delete:concourse-worker-0" {
-			t.Fatalf("fresh worker deleted: %v", events)
+// Steady-age (>= 2h) and per-pod wipe cooldown (>= 6h) prevent thrashing
+// recently rebooted or recently wiped workers.
+func TestConcourseJanitorSteadyAgeAndWipeCooldown(t *testing.T) {
+	t.Run("skips Ready worker younger than 2h", func(t *testing.T) {
+		var events []string
+		base := time.Now()
+		p := cjWorkerPod("concourse-worker-0", "uid-0", "node-a", true, nil)
+		p.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-90 * time.Minute))
+		cs := fake.NewSimpleClientset(cjWorkerSTS(1), p, cjReadySibling(), cjLocalUsers())
+		st := &cjFakeStats{events: &events, calls: map[string]int{},
+			fn: func(string, int) (int64, int64, int64, error) {
+				return 180 * gib, 200 * gib, 10 * gib, nil
+			}}
+		j := cjTestJanitor(cs, st,
+			&cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-99")})
+		j.now = func() time.Time { return base }
+		if err := j.run(ctx); err != nil {
+			t.Fatal(err)
 		}
-	}
-}
+		if cjPod(t, cs, "concourse-worker-0").UID != "uid-0" {
+			t.Fatal("worker younger than 2h steady age was wiped")
+		}
+	})
 
-// A worker Ready for 25m (between the old 20m window and the 40m
-// window covering the 30m sweep interval + margin) is still inside
-// cjBaselineStampWindow: it must be stamped with cjBaselineAnno and
-// NOT wiped on the fallback estimate.
-func TestConcourseJanitorStampsBaselineMidWindow(t *testing.T) {
-	var events []string
-	base := time.Now()
-	p := cjWorkerPod("concourse-worker-0", "uid-0", "node-a", true, nil)
-	p.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-25 * time.Minute))
-	cs := fake.NewSimpleClientset(
-		cjWorkerSTS(1), p, cjReadySibling(), cjLocalUsers())
-	st := &cjFakeStats{events: &events, calls: map[string]int{},
-		fn: func(string, int) (int64, int64, int64, error) {
-			return 150 * gib, 400 * gib, 10 * gib, nil // 37% nodefs, 108GiB fallback
-		}}
-	j := cjTestJanitor(cs, st,
-		&cjFakeATC{events: &events, states: map[string]string{}})
-	j.now = func() time.Time { return base }
-	if err := j.run(ctx); err != nil {
-		t.Fatal(err)
-	}
-	gotPod := cjPod(t, cs, "concourse-worker-0")
-	if gotPod.UID != "uid-0" {
-		t.Fatalf("mid-window worker wiped on fallback estimate: uid %s", gotPod.UID)
-	}
-	if got := gotPod.Annotations[cjBaselineAnno]; got != "150" {
-		t.Fatalf("baseline annotation %q, want \"150\"", got)
-	}
-	for _, e := range events {
-		if e == "delete:concourse-worker-0" {
-			t.Fatalf("mid-window worker deleted: %v", events)
-		}
-	}
-}
+	t.Run("enforces 6h per-pod wipe cooldown", func(t *testing.T) {
+		var events []string
+		base := time.Now()
+		p := cjWorkerPod("concourse-worker-0", "uid-0", "node-a", true, nil)
+		p.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-3 * time.Hour))
+		cs := fake.NewSimpleClientset(cjWorkerSTS(1), p, cjReadySibling(), cjLocalUsers())
+		cjReplaceOnDelete(cs, &events, true)
+		st := &cjFakeStats{events: &events, calls: map[string]int{},
+			fn: func(string, int) (int64, int64, int64, error) {
+				return 180 * gib, 200 * gib, 10 * gib, nil
+			}}
+		atc := &cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-99")}
+		j := cjTestJanitor(cs, st, atc)
+		j.now = func() time.Time { return base }
+		j.wipeCooldowns.Stamp("concourse-worker-0", base.Add(-5*time.Hour))
 
-// The same pod past the stamp window keeps the fallback estimate —
-// its work-dir may already hold real build output, so stamping now
-// would hide it. workdir=150-10-32=108 > 100 → normal wipe.
-func TestConcourseJanitorNoStampOnSettledWorker(t *testing.T) {
-	var events []string
-	p := cjWorkerPod("concourse-worker-0", "uid-0", "node-a", true, nil)
-	p.Status.Conditions[0].LastTransitionTime = metav1.NewTime(
-		time.Now().Add(-cjBaselineStampWindow - time.Minute))
-	cs := fake.NewSimpleClientset(
-		cjWorkerSTS(1), p, cjReadySibling(), cjLocalUsers())
-	cjReplaceOnDelete(cs, &events, true)
-	st := &cjFakeStats{events: &events, calls: map[string]int{},
-		fn: func(string, int) (int64, int64, int64, error) {
-			return 150 * gib, 400 * gib, 10 * gib, nil
-		}}
-	j := cjTestJanitor(cs, st,
-		&cjFakeATC{events: &events, states: map[string]string{}})
-	if err := j.run(ctx); err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range events {
-		if e == "delete:concourse-worker-0" {
-			return // wiped on the fallback estimate, as before
+		// Inside 6h cooldown -> skipped.
+		if err := j.run(ctx); err != nil {
+			t.Fatal(err)
 		}
-	}
-	t.Fatalf("settled worker without annotation was not wiped: %v", events)
+		if cjPod(t, cs, "concourse-worker-0").UID != "uid-0" {
+			t.Fatal("worker inside 6h wipe cooldown was wiped")
+		}
+
+		// After cooldown expires -> wiped.
+		base = base.Add(2 * time.Hour)
+		if err := j.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if cjPod(t, cs, "concourse-worker-0").UID == "uid-0" {
+			t.Fatal("worker past 6h wipe cooldown was not wiped")
+		}
+	})
 }
 
 // Missing StatefulSet is a hard error — bash `exit 1`.
@@ -376,7 +338,7 @@ func TestConcourseJanitorSkipsYoungNotReadyPod(t *testing.T) {
 			return 160 * gib, 200 * gib, 10 * gib, nil // 80% — would wipe
 		}}
 	j := cjTestJanitor(cs, st,
-		&cjFakeATC{events: &events, states: map[string]string{}})
+		&cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-99")})
 	j.now = func() time.Time { return base.Add(10 * time.Millisecond) }
 	if err := j.run(ctx); err != nil {
 		t.Fatal(err)
@@ -397,7 +359,7 @@ func TestConcourseJanitorSkipsYoungNotReadyPod(t *testing.T) {
 func TestConcourseJanitorWipesOldNotReadyPod(t *testing.T) {
 	var events []string
 	p := cjWorkerPod("concourse-worker-0", "uid-0", "node-a", false, nil)
-	p.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Hour))
+	p.CreationTimestamp = metav1.NewTime(time.Now().Add(-3 * time.Hour))
 	cs := fake.NewSimpleClientset(cjWorkerSTS(1), p, cjLocalUsers(), cjReadySibling())
 	cjReplaceOnDelete(cs, &events, true)
 	st := &cjFakeStats{events: &events, calls: map[string]int{},
@@ -405,7 +367,7 @@ func TestConcourseJanitorWipesOldNotReadyPod(t *testing.T) {
 			return 160 * gib, 200 * gib, 10 * gib, nil
 		}}
 	j := cjTestJanitor(cs, st,
-		&cjFakeATC{events: &events, states: map[string]string{}})
+		&cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-99")})
 	if err := j.run(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -459,7 +421,7 @@ func TestConcourseJanitorTriggerThresholdsAndPromPreference(t *testing.T) {
 			name:     "nodefs 78pct with 10GiB baggageclaim keeps cache",
 			nodeUsed: 156 * gib,
 			nodeCap:  200 * gib,
-			annos:    map[string]string{cjBaselineAnno: "40"}, // fallback would say 116GiB, promq 10GiB wins
+			annos:    map[string]string{"passiontech.dev/baseline-nodefs-gib": "40"},
 			prom:     &cjFakeProm{bcBytes: 10 * gib, bcOK: true},
 			wantWipe: false,
 		},
@@ -485,29 +447,27 @@ func TestConcourseJanitorTriggerThresholdsAndPromPreference(t *testing.T) {
 			wantWipe: false,
 		},
 		{
-			name:     "promq error falls back to baseline annotation",
+			name:     "promq error fails closed (no wipe even with legacy annotation)",
 			nodeUsed: 156 * gib,
 			nodeCap:  200 * gib,
-			annos:    map[string]string{cjBaselineAnno: "140"}, // fallback workdir = 16GiB < 25GiB -> keep
+			annos:    map[string]string{"passiontech.dev/baseline-nodefs-gib": "100"},
 			prom:     &cjFakeProm{bcErr: errors.New("prom down")},
 			wantWipe: false,
 		},
 		{
-			name:     "promq empty sample falls back to baseline annotation and wipes when >=25GiB",
+			name:     "promq empty sample fails closed (no wipe even with legacy annotation)",
 			nodeUsed: 156 * gib,
 			nodeCap:  200 * gib,
-			annos:    map[string]string{cjBaselineAnno: "120"}, // fallback workdir = 36GiB >= 25GiB -> wipe
+			annos:    map[string]string{"passiontech.dev/baseline-nodefs-gib": "100"},
 			prom:     &cjFakeProm{bcOK: false},
-			wantWipe: true,
+			wantWipe: false,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var events []string
-			pod := cjWorkerPod("concourse-worker-0", "uid-0", "node-a", true, tc.annos)
-			// Past baseline stamp window so fresh-worker stamp doesn't mask fallback.
-			pod.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Hour))
+			pod := cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", tc.annos)
 			cs := fake.NewSimpleClientset(cjWorkerSTS(1), pod, cjReadySibling(), cjLocalUsers())
 			if tc.wantWipe {
 				cjReplaceOnDelete(cs, &events, true)
@@ -519,7 +479,7 @@ func TestConcourseJanitorTriggerThresholdsAndPromPreference(t *testing.T) {
 					}
 					return 40 * gib, tc.nodeCap, 10 * gib, nil
 				}}
-			j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+			j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-99")})
 			j.prom = tc.prom
 			if err := j.run(ctx); err != nil {
 				t.Fatal(err)
@@ -532,102 +492,89 @@ func TestConcourseJanitorTriggerThresholdsAndPromPreference(t *testing.T) {
 	}
 }
 
-// When node_host_agent_concourse_trash_bytes > 0 (.trash-* async
-// deletion still draining), baseline-nodefs-gib must NOT be stamped
-// (neither post-wipe nor on a fresh worker) so a stale nodefs reading
-// does not poison future fallback measurements.
-func TestConcourseJanitorSkipsBaselineStampWhileTrashDraining(t *testing.T) {
-	t.Run("post-wipe stamp skipped while trash > 0", func(t *testing.T) {
+// UID-suffixed worker names match exact podName or podName+"-" only
+// (concourse-worker-1 must never match concourse-worker-10 or its UID suffix).
+func TestConcourseJanitorUIDSuffixedWorkerMatching(t *testing.T) {
+	t.Run("match helpers reject numeric prefix collisions", func(t *testing.T) {
+		if atcWorkerMatchesPod("concourse-worker-10", "concourse-worker-1") {
+			t.Fatal("concourse-worker-1 must not match concourse-worker-10")
+		}
+		if atcWorkerMatchesPod("concourse-worker-10-abc123", "concourse-worker-1") {
+			t.Fatal("concourse-worker-1 must not match concourse-worker-10-abc123")
+		}
+		if !atcWorkerMatchesPod("concourse-worker-1-abc123", "concourse-worker-1") {
+			t.Fatal("concourse-worker-1 must match concourse-worker-1-abc123")
+		}
+		if !atcWorkerMatchesPod("concourse-worker-1", "concourse-worker-1") {
+			t.Fatal("concourse-worker-1 must match exact name")
+		}
+	})
+
+	t.Run("wipe targets UID-suffixed worker and counts UID-suffixed running sibling", func(t *testing.T) {
 		var events []string
 		cs := fake.NewSimpleClientset(
 			cjWorkerSTS(1),
 			cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil),
-			cjReadySibling(),
+			cjWorkerPod("concourse-worker-10", "uid-10", "node-b", true, nil),
 			cjLocalUsers())
 		cjReplaceOnDelete(cs, &events, true)
-		st := &cjFakeStats{events: &events, calls: map[string]int{},
-			fn: func(_ string, call int) (int64, int64, int64, error) {
-				if call == 1 {
-					return 160 * gib, 200 * gib, 10 * gib, nil // 80% -> wipe
-				}
-				return 155 * gib, 200 * gib, 10 * gib, nil // nodefs still high while .trash-* drains
-			}}
-		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
-		j.prom = &cjFakeProm{bcBytes: 40 * gib, bcOK: true, trBytes: 80 * gib, trOK: true}
-		if err := j.run(ctx); err != nil {
-			t.Fatal(err)
-		}
-		p := cjPod(t, cs, "concourse-worker-0")
-		if p.UID != "uid-new-concourse-worker-0" {
-			t.Fatalf("pod not replaced: uid %s", p.UID)
-		}
-		if got, ok := p.Annotations[cjBaselineAnno]; ok {
-			t.Fatalf("baseline annotated %q despite .trash-* still draining", got)
-		}
-	})
-
-	t.Run("fresh-worker stamp skipped while trash > 0 and stamped once drained", func(t *testing.T) {
-		var events []string
-		cs := fake.NewSimpleClientset(
-			cjWorkerSTS(1),
-			cjWorkerPod("concourse-worker-0", "uid-0", "node-a", true, nil),
-			cjReadySibling(),
-			cjLocalUsers())
 		st := &cjFakeStats{events: &events, calls: map[string]int{},
 			fn: func(string, int) (int64, int64, int64, error) {
-				return 120 * gib, 200 * gib, 10 * gib, nil
+				return 160 * gib, 200 * gib, 10 * gib, nil
 			}}
-		prom := &cjFakeProm{bcBytes: 5 * gib, bcOK: true, trBytes: 70 * gib, trOK: true}
-		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
-		j.prom = prom
-
-		// First run: trash > 0 -> no baseline annotation yet, no wipe (bc=5GiB < 25GiB).
+		atc := &cjFakeATC{
+			events: &events,
+			states: map[string]string{
+				"concourse-worker-0-uid0abc":  "running",
+				"concourse-worker-10-uid10xy": "running",
+			},
+		}
+		j := cjTestJanitor(cs, st, atc)
 		if err := j.run(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if got, ok := cjPod(t, cs, "concourse-worker-0").Annotations[cjBaselineAnno]; ok {
-			t.Fatalf("fresh baseline annotated %q while trash draining", got)
+		want := []string{
+			"login:admin",
+			"stats:node-a",
+			"land:concourse-worker-0-uid0abc",
+			"delete:concourse-worker-0",
+			"prune:concourse-worker-0-uid0abc",
+			"stats:node-a",
 		}
-
-		// Second run: trash drained to 0 -> clean baseline stamped.
-		prom.trBytes = 0
-		if err := j.run(ctx); err != nil {
-			t.Fatal(err)
-		}
-		if got := cjPod(t, cs, "concourse-worker-0").Annotations[cjBaselineAnno]; got != "120" {
-			t.Fatalf("baseline annotation = %q, want 120 once trash drained", got)
+		if fmt.Sprint(events) != fmt.Sprint(want) {
+			t.Fatalf("events:\n%v\nwant:\n%v", events, want)
 		}
 	})
+}
 
-	t.Run("post-wipe stamp skipped when nodefs has not dropped yet even if trash_bytes still 0", func(t *testing.T) {
-		var events []string
-		cs := fake.NewSimpleClientset(
-			cjWorkerSTS(1),
-			cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil),
-			cjReadySibling(),
-			cjLocalUsers())
-		cjReplaceOnDelete(cs, &events, true)
-		st := &cjFakeStats{events: &events, calls: map[string]int{},
-			fn: func(_ string, call int) (int64, int64, int64, error) {
-				if call == 1 {
-					return 160 * gib, 200 * gib, 10 * gib, nil // 80% -> wipe
-				}
-				return 159 * gib, 200 * gib, 10 * gib, nil // zero-downtime rename: disk not freed yet at t=15s
-			}}
-		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
-		// VictoriaMetrics has not scraped trash_bytes yet (trBytes=0), yet nodefs barely moved.
-		j.prom = &cjFakeProm{bcBytes: 50 * gib, bcOK: true, trBytes: 0, trOK: true}
-		if err := j.run(ctx); err != nil {
-			t.Fatal(err)
-		}
-		p := cjPod(t, cs, "concourse-worker-0")
-		if p.UID != "uid-new-concourse-worker-0" {
-			t.Fatalf("pod not replaced: uid %s", p.UID)
-		}
-		if got, ok := p.Annotations[cjBaselineAnno]; ok {
-			t.Fatalf("baseline annotated %q despite unreclaimed zero-downtime wipe", got)
-		}
-	})
+func TestConcourseJanitorActiveTasksBlocksDelete(t *testing.T) {
+	var events []string
+	cs := fake.NewSimpleClientset(
+		cjWorkerSTS(1),
+		cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil),
+		cjReadySibling(),
+		cjLocalUsers())
+	st := &cjFakeStats{events: &events, calls: map[string]int{},
+		fn: func(string, int) (int64, int64, int64, error) {
+			return 160 * gib, 200 * gib, 10 * gib, nil
+		}}
+	atc := &cjFakeATC{
+		events: &events,
+		states: map[string]string{
+			"concourse-worker-0":  "landed",
+			"concourse-worker-99": "running",
+		},
+		tasks: map[string]int{
+			"concourse-worker-0": 2, // still executing builds
+		},
+	}
+	j := cjTestJanitor(cs, st, atc)
+	if err := j.run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if cjPod(t, cs, "concourse-worker-0").UID != "uid-0" {
+		t.Fatal("worker with active_tasks > 0 must not be deleted")
+	}
 }
 
 func TestConcourseJanitorRefreshesWorkerPodsAfterEachWipe(t *testing.T) {
@@ -645,14 +592,23 @@ func TestConcourseJanitorRefreshesWorkerPodsAfterEachWipe(t *testing.T) {
 			return false, nil, nil
 		})
 		cjReplaceOnDelete(cs, &events, true)
+		atcStates := cjRunningStates("concourse-worker-0", "concourse-worker-1", "concourse-worker-2")
 		st := &cjFakeStats{events: &events, calls: map[string]int{},
-			fn: func(_ string, call int) (int64, int64, int64, error) {
+			fn: func(node string, call int) (int64, int64, int64, error) {
 				if call == 1 {
 					return 160 * gib, 200 * gib, 10 * gib, nil
 				}
+				switch node {
+				case "node-c":
+					atcStates["concourse-worker-2"] = "running"
+				case "node-b":
+					atcStates["concourse-worker-1"] = "running"
+				case "node-a":
+					atcStates["concourse-worker-0"] = "running"
+				}
 				return 40 * gib, 200 * gib, 10 * gib, nil
 			}}
-		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: atcStates})
 		if err := j.run(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -696,7 +652,7 @@ func TestConcourseJanitorRefreshesWorkerPodsAfterEachWipe(t *testing.T) {
 				}
 				return 40 * gib, 200 * gib, 10 * gib, nil
 			}}
-		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-1")})
 		if err := j.run(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -707,11 +663,9 @@ func TestConcourseJanitorRefreshesWorkerPodsAfterEachWipe(t *testing.T) {
 }
 
 func TestConcourseJanitorSelfHealDisabledRespected(t *testing.T) {
-	t.Run("passiontech.dev/self-heal disabled blocks annotateBaseline and deletePod without waiting", func(t *testing.T) {
+	t.Run("passiontech.dev/self-heal disabled blocks deletePod without waiting", func(t *testing.T) {
 		var events []string
 		p := cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil)
-		// Freshly Ready so fresh-worker baseline stamp path triggers too.
-		p.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-5 * time.Minute))
 		p.Annotations = map[string]string{kube.AnnoSelfHeal: "disabled"}
 
 		cs := fake.NewSimpleClientset(
@@ -730,7 +684,7 @@ func TestConcourseJanitorSelfHealDisabledRespected(t *testing.T) {
 			fn: func(_ string, _ int) (int64, int64, int64, error) {
 				return 160 * gib, 200 * gib, 10 * gib, nil
 			}}
-		atc := &cjFakeATC{events: &events, states: map[string]string{}}
+		atc := &cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-99")}
 		j := cjTestJanitor(cs, st, atc)
 		if err := j.run(ctx); err != nil {
 			t.Fatalf("j.run with self-heal=disabled: %v", err)
@@ -741,9 +695,6 @@ func TestConcourseJanitorSelfHealDisabledRespected(t *testing.T) {
 		got := cjPod(t, cs, "concourse-worker-0")
 		if got.UID != "uid-0" {
 			t.Fatalf("worker pod replaced despite self-heal=disabled: %s", got.UID)
-		}
-		if _, ok := got.Annotations[cjBaselineAnno]; ok {
-			t.Fatal("baseline annotation written despite self-heal=disabled")
 		}
 		// Ensure land-worker was skipped too when self-heal=disabled.
 		for _, ev := range events {
@@ -769,7 +720,7 @@ func TestConcourseJanitorBug10GateBeforeDrainAndLandedSiblings(t *testing.T) {
 			fn: func(string, int) (int64, int64, int64, error) {
 				return 160 * gib, 200 * gib, 10 * gib, nil
 			}}
-		atc := &cjFakeATC{events: &events, states: map[string]string{}}
+		atc := &cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-99")}
 		j := cjTestJanitor(cs, st, atc)
 
 		// Exhaust the 1-token fleet budget before running the janitor.
@@ -804,18 +755,30 @@ func TestConcourseJanitorBug10GateBeforeDrainAndLandedSiblings(t *testing.T) {
 			fn: func(string, int) (int64, int64, int64, error) {
 				return 160 * gib, 200 * gib, 10 * gib, nil
 			}}
-		atc := &cjFakeATC{events: &events, states: map[string]string{}}
-		// When landWorker fires, drop the sibling's Ready condition so the
+		atc := &cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-99")}
+		// When drain polls fire, drop the sibling's Ready condition so the
 		// post-drain sibling capacity check aborts delete cleanly.
-		atc.stateFn = func(name string) (string, error) {
-			if p1, err := cs.Tracker().Get(cjPodsGVR, cjNamespace, cjReadySibling().Name); err == nil {
-				cp := p1.(*corev1.Pod).DeepCopy()
-				cp.Status.Conditions = nil
-				_ = cs.Tracker().Update(cjPodsGVR, cp, cjNamespace)
-			}
-			return "landed", nil
+		pollATC := &drainPollFakeATC{
+			cjFakeATC: atc,
+			onWorkers: func(call int) ([]workerRef, error) {
+				if call == 1 {
+					return []workerRef{
+						{Name: "concourse-worker-0", State: "running"},
+						{Name: "concourse-worker-99", State: "running"},
+					}, nil
+				}
+				if p1, err := cs.Tracker().Get(cjPodsGVR, cjNamespace, cjReadySibling().Name); err == nil {
+					cp := p1.(*corev1.Pod).DeepCopy()
+					cp.Status.Conditions = nil
+					_ = cs.Tracker().Update(cjPodsGVR, cp, cjNamespace)
+				}
+				return []workerRef{
+					{Name: "concourse-worker-0", State: "landed", ActiveTasks: 0},
+					{Name: "concourse-worker-99", State: "running"},
+				}, nil
+			},
 		}
-		j := cjTestJanitor(cs, st, atc)
+		j := cjTestJanitor(cs, st, pollATC)
 		if err := j.run(ctx); err != nil {
 			t.Fatalf("j.run mid-drain abort: %v", err)
 		}
@@ -828,7 +791,7 @@ func TestConcourseJanitorBug10GateBeforeDrainAndLandedSiblings(t *testing.T) {
 		}
 	})
 
-	t.Run("excludes ATC landed sibling when flyOK is true but falls back to K8s Ready when flyOK is false", func(t *testing.T) {
+	t.Run("excludes ATC landed sibling and aborts when flyOK is false", func(t *testing.T) {
 		var events []string
 		sib := cjReadySibling()
 		cs := fake.NewSimpleClientset(
@@ -846,7 +809,10 @@ func TestConcourseJanitorBug10GateBeforeDrainAndLandedSiblings(t *testing.T) {
 			}}
 		atc := &cjFakeATC{
 			events: &events,
-			states: map[string]string{sib.Name: "landed"},
+			states: map[string]string{
+				"concourse-worker-0": "running",
+				sib.Name:             "landed",
+			},
 		}
 		j := cjTestJanitor(cs, st, atc)
 		if err := j.run(ctx); err != nil {
@@ -856,17 +822,17 @@ func TestConcourseJanitorBug10GateBeforeDrainAndLandedSiblings(t *testing.T) {
 			t.Fatalf("worker-0 deleted when only sibling is ATC landed: %s", got.UID)
 		}
 
-		// When ATC login fails (flyOK == false), fallback relies solely on K8s Pod readiness.
+		// When ATC login fails (flyOK == false), run aborts fail-closed (0 deletes).
 		atc.loginErr = errors.New("atc unreachable")
-		if err := j.run(ctx); err != nil {
-			t.Fatalf("j.run with flyOK=false: %v", err)
+		if err := j.run(ctx); err == nil {
+			t.Fatal("expected error when ATC login fails")
 		}
-		if got := cjPod(t, cs, "concourse-worker-0"); got.UID == "uid-0" {
-			t.Fatal("worker-0 not deleted when flyOK=false and K8s sibling is Ready")
+		if got := cjPod(t, cs, "concourse-worker-0"); got.UID != "uid-0" {
+			t.Fatal("worker-0 deleted despite flyOK=false")
 		}
 	})
 
-	t.Run("readyWorkerSiblings counts only empty or running ATC states", func(t *testing.T) {
+	t.Run("readyWorkerSiblings requires running ATC state (rejects empty/unregistered)", func(t *testing.T) {
 		sib := cjReadySibling()
 		sibPods := []corev1.Pod{
 			*cjSettledWorkerPod("concourse-worker-0", "u0", "n0", nil),
@@ -876,7 +842,7 @@ func TestConcourseJanitorBug10GateBeforeDrainAndLandedSiblings(t *testing.T) {
 			state string
 			want  int
 		}{
-			{"", 1},
+			{"", 0},
 			{"running", 1},
 			{"stalled", 0},
 			{"landing", 0},
@@ -888,6 +854,9 @@ func TestConcourseJanitorBug10GateBeforeDrainAndLandedSiblings(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("readyWorkerSiblings(state=%q) = %d, want %d", tc.state, got, tc.want)
 			}
+		}
+		if got := readyWorkerSiblings(sibPods, "concourse-worker-0", map[string]string{}); got != 0 {
+			t.Fatalf("readyWorkerSiblings(missing sibling) = %d, want 0", got)
 		}
 		if got := readyWorkerSiblings(sibPods, "concourse-worker-0", nil); got != 1 {
 			t.Fatalf("readyWorkerSiblings(atcStates=nil) = %d, want 1", got)
@@ -909,7 +878,7 @@ func TestConcourseJanitor65GiBCapAndSharedCacheIsolation(t *testing.T) {
 			fn: func(_ string, call int) (int64, int64, int64, error) {
 				return 100 * gib, 200 * gib, 10 * gib, nil // 50% nodefs
 			}}
-		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-99")})
 		j.prom = &cjFakeProm{bcBytes: 70 * gib, bcOK: true}
 		if err := j.run(ctx); err != nil {
 			t.Fatal(err)
@@ -933,7 +902,7 @@ func TestConcourseJanitor65GiBCapAndSharedCacheIsolation(t *testing.T) {
 			fn: func(string, int) (int64, int64, int64, error) {
 				return 100 * gib, 200 * gib, 10 * gib, nil
 			}}
-		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-99")})
 		j.cfg.maxWorkdirGiB = sc.maxWorkdirGiB
 		j.prom = &cjFakeProm{bcBytes: 70 * gib, bcOK: true}
 		if err := j.run(ctx); err != nil {
@@ -961,7 +930,7 @@ func TestConcourseJanitor65GiBCapAndSharedCacheIsolation(t *testing.T) {
 			fn: func(string, int) (int64, int64, int64, error) {
 				return 100 * gib, 200 * gib, 10 * gib, nil // 50% nodefs
 			}}
-		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-99")})
 		j.prom = &cjFakeProm{
 			bcBytes: 10 * gib, bcOK: true,
 			scBytes: 80 * gib, scOK: true, // combined = 90GiB > 85GiB
@@ -1003,7 +972,7 @@ func TestConcourseJanitor65GiBCapAndSharedCacheIsolation(t *testing.T) {
 			fn: func(string, int) (int64, int64, int64, error) {
 				return 160 * gib, 200 * gib, 10 * gib, nil // 80% nodefs (< 85% override)
 			}}
-		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-99")})
 		j.cfg.minNodefsPct = sc.minNodefsPct
 		j.prom = &cjFakeProm{bcBytes: 30 * gib, bcOK: true}
 		if err := j.run(ctx); err != nil {
@@ -1035,7 +1004,7 @@ func TestConcourseJanitor65GiBCapAndSharedCacheIsolation(t *testing.T) {
 			fn: func(string, int) (int64, int64, int64, error) {
 				return 160 * gib, 200 * gib, 10 * gib, nil // 80% nodefs (>= 75% default)
 			}}
-		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-99")})
 		j.cfg.minReclaimableGiB = sc.minReclaimableGiB
 		j.prom = &cjFakeProm{bcBytes: 30 * gib, bcOK: true} // < 40GiB override
 		if err := j.run(ctx); err != nil {
@@ -1067,7 +1036,7 @@ func TestConcourseJanitor65GiBCapAndSharedCacheIsolation(t *testing.T) {
 			fn: func(string, int) (int64, int64, int64, error) {
 				return 100 * gib, 200 * gib, 10 * gib, nil // 50% nodefs
 			}}
-		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: cjRunningStates("concourse-worker-0", "concourse-worker-99")})
 		j.cfg.combinedWarnGiB = sc.combinedWarnGiB
 		j.prom = &cjFakeProm{
 			bcBytes: 10 * gib, bcOK: true,
@@ -1117,20 +1086,26 @@ func TestConcourseJanitorPostDrainUIDMismatchSkipsAndRefunds(t *testing.T) {
 	swapped := false
 	atc := &cjFakeATC{
 		events: &events,
-		states: map[string]string{},
-		stateFn: func(name string) (string, error) {
+		states: cjRunningStates("concourse-worker-0", "concourse-worker-99"),
+	}
+	pollATC := &drainPollFakeATC{
+		cjFakeATC: atc,
+		onWorkers: func(call int) ([]workerRef, error) {
 			if !swapped {
 				swapped = true
 				// Simulate external pod replacement mid-drain: same name, new UID.
-				if err := cs.Tracker().Delete(cjPodsGVR, cjNamespace, name); err != nil {
-					return "", err
+				if err := cs.Tracker().Delete(cjPodsGVR, cjNamespace, "concourse-worker-0"); err != nil {
+					return nil, err
 				}
-				rep := cjSettledWorkerPod(name, "uid-replaced", "node-a", nil)
+				rep := cjSettledWorkerPod("concourse-worker-0", "uid-replaced", "node-a", nil)
 				if err := cs.Tracker().Add(rep); err != nil {
-					return "", err
+					return nil, err
 				}
 			}
-			return "landed", nil
+			return []workerRef{
+				{Name: "concourse-worker-0", State: "landed", ActiveTasks: 0},
+				{Name: "concourse-worker-99", State: "running"},
+			}, nil
 		},
 	}
 	st := &cjFakeStats{
@@ -1140,7 +1115,7 @@ func TestConcourseJanitorPostDrainUIDMismatchSkipsAndRefunds(t *testing.T) {
 			return 160 * gib, 200 * gib, 10 * gib, nil // 80% -> trigger wipe
 		},
 	}
-	j := cjTestJanitor(cs, st, atc)
+	j := cjTestJanitor(cs, st, pollATC)
 	j.now = func() time.Time { return now }
 
 	pCtx := heal.WithPolicy(ctx, pol)

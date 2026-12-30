@@ -97,15 +97,25 @@ func (c *atcClient) login(ctx context.Context, user, pass string) error {
 
 // workerRef is the slice of GET /api/v1/workers the janitor consumes.
 type workerRef struct {
-	Name  string `json:"name"`
-	State string `json:"state"`
-	Team  string `json:"team"`
+	Name        string `json:"name"`
+	State       string `json:"state"`
+	Team        string `json:"team"`
+	ActiveTasks int    `json:"active_tasks"`
+}
+
+// workers returns all registered ATC workers with state, team, and active_tasks.
+func (c *atcClient) workers(ctx context.Context) ([]workerRef, error) {
+	var workers []workerRef
+	if err := c.doJSON(ctx, http.MethodGet, c.base+"/api/v1/workers", &workers); err != nil {
+		return nil, err
+	}
+	return workers, nil
 }
 
 // workerStates returns the map of worker name -> ATC state across all registered workers.
 func (c *atcClient) workerStates(ctx context.Context) (map[string]string, error) {
-	var workers []workerRef
-	if err := c.doJSON(ctx, http.MethodGet, c.base+"/api/v1/workers", &workers); err != nil {
+	workers, err := c.workers(ctx)
+	if err != nil {
 		return nil, err
 	}
 	out := make(map[string]string, len(workers))
@@ -115,31 +125,33 @@ func (c *atcClient) workerStates(ctx context.Context) (map[string]string, error)
 	return out, nil
 }
 
-// workerState returns the ATC-recorded state of worker `name`
-// ("running", "landing", "landed", "stalled", "retiring", "retired"),
-// or "" when the worker is not registered at all.
+// workerState returns the ATC-recorded state of worker `name` (exact
+// match or UID-suffixed `<name>-<uid>`), or "" when not registered.
 func (c *atcClient) workerState(ctx context.Context, name string) (string, error) {
-	states, err := c.workerStates(ctx)
+	workers, err := c.workers(ctx)
 	if err != nil {
 		return "", err
 	}
-	return states[name], nil
+	w, ok := matchATCWorkerRef(workers, name)
+	if !ok {
+		return "", nil
+	}
+	return w.State, nil
 }
 
 // landWorker PUTs /api/v1/workers/<name>/land — ATC stops scheduling
 // new builds onto the worker. Concourse >=8 requires a JSON body
-// carrying the worker's team.
+// carrying the worker's team. Matches exact or UID-suffixed worker names.
 func (c *atcClient) landWorker(ctx context.Context, name string) error {
-	var workers []workerRef
-	if err := c.doJSON(ctx, http.MethodGet, c.base+"/api/v1/workers", &workers); err != nil {
+	workers, err := c.workers(ctx)
+	if err != nil {
 		return fmt.Errorf("atc workers list for land team: %w", err)
 	}
+	target := name
 	team := ""
-	for _, w := range workers {
-		if w.Name == name {
-			team = w.Team
-			break
-		}
+	if w, ok := matchATCWorkerRef(workers, name); ok {
+		target = w.Name
+		team = w.Team
 	}
 	payload, err := json.Marshal(struct {
 		Team string `json:"team"`
@@ -148,7 +160,7 @@ func (c *atcClient) landWorker(ctx context.Context, name string) error {
 		return err
 	}
 	return c.doJSONBody(ctx, http.MethodPut,
-		fmt.Sprintf("%s/api/v1/workers/%s/land", c.base, url.PathEscape(name)), payload, nil)
+		fmt.Sprintf("%s/api/v1/workers/%s/land", c.base, url.PathEscape(target)), payload, nil)
 }
 
 // pruneWorker PUTs /api/v1/workers/<name>/prune — drops the worker

@@ -101,6 +101,11 @@ func (m *cjPromMetrics) queryNodeGaugeMax(ctx context.Context, metric, node stri
 	escapedNode := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(node)
 	query := fmt.Sprintf(`%s{node="%s"}`, metric, escapedNode)
 	samples, err := m.client.InstantQuery(ctx, endpoint, query)
+	if err != nil && m.autoDetect && m.resolver != nil && promq.IsGatewayError(err) {
+		if altEp, fallbackOK := m.resolver.ResolveExcluding(ctx, m.client.HTTP, endpoint); fallbackOK && altEp != "" && altEp != endpoint {
+			samples, err = m.client.InstantQuery(ctx, altEp, query)
+		}
+	}
 	if err != nil {
 		return 0, false, err
 	}
