@@ -9,8 +9,8 @@
 // <openebsRoot>/pvc-*/shared-cache — is pruned directly on the host:
 // no pods/exec grant, no script ConfigMap, no bash inside the worker.
 // The caller should schedule Sweep every
-// DefaultInterval (15m — tighter than the 30m cadence
-// the prune had inside the janitor run).
+// DefaultInterval (30m — matching the original janitor cadence so
+// multi-million-inode worker PVCs are not re-walked every 15m).
 //
 // The bucket rules are the script's 1:1 — same ages, same size caps,
 // same dir-first ordering (see pruneSharedCache) — with one deliberate
@@ -57,9 +57,10 @@ import (
 // pvcNameRe is the last-deletion-belt name check — shared via kubeutil.PVCNameRe.
 var pvcNameRe = kubeutil.PVCNameRe
 
-// DefaultInterval is the cadence the caller should
-// schedule — 15m vs the 30m the prune ran inside the janitor.
-const DefaultInterval = 15 * time.Minute
+// DefaultInterval is the cadence the caller should schedule — 30m to
+// limit steady-state filesystem-walk CPU on large Concourse worker PVCs
+// (tunable via NODE_HOST_AGENT_CONCOURSE_CACHE_INTERVAL).
+const DefaultInterval = 30 * time.Minute
 
 // DefaultTrashInterval is the fast background cadence for draining
 // .trash-* directories created by zero-downtime worker wipes.
@@ -121,9 +122,9 @@ const (
 	ccCtrfLedgerMaxBytes    = 8 << 20
 
 	ccTrashMinAge     = 5 * time.Second
-	ccTrashWorkers    = 2
-	ccTrashYieldEvery = 256
-	ccTrashYieldSleep = 5 * time.Millisecond
+	ccTrashWorkers    = ccTrashPressureWorkers
+	ccTrashYieldEvery = 64
+	ccTrashYieldSleep = 20 * time.Millisecond
 
 	// Heavy full-tree scans (mise/go-mod bounded GC, PVC disk-usage
 	// gauges) run at most once per SlowScanInterval while disk/inode
@@ -246,8 +247,20 @@ type Config struct {
 
 	ConfigPath string // optional YAML/JSON policy file path (reloaded on Sweep)
 
-	TrashInterval time.Duration // async .trash-* scan cadence (default 30s)
-	TrashMinAge   time.Duration // min age before deleting .trash-* (default 5s; <0 disables)
+	TrashInterval   time.Duration // async .trash-* scan cadence (default 30s)
+	TrashMinAge     time.Duration // min age before deleting .trash-* (default 5s; <0 disables)
+	TrashWorkers    int           // calm .trash-* worker count (default 1; scales to 2 under disk pressure)
+	TrashYieldEvery int           // ops between .trash-* yields (default 64; <0 disables)
+	TrashYieldSleep time.Duration // calm .trash-* yield sleep (default 20ms; <0 disables)
+
+	// CPU PSI backoff and cooperative sweep-walk pacing. PSIFile is
+	// populated by ConfigFromEnv (/proc/pressure/cpu); empty skips PSI
+	// reads so bare Config{} unit tests are unaffected by host load.
+	PSIFile          string        // CPU PSI file path (e.g. /proc/pressure/cpu)
+	PSICPUBackoffPct float64       // CPU PSI % threshold for deferring calm sweeps & slowing walks (default 25; <0 disables)
+	PSICPUDeferMax   int           // max consecutive deferred sweeps under CPU PSI before forcing a sweep (default 3)
+	WalkYieldEvery   int           // entries between cooperative sweep-walk yields (default 512; <0 disables)
+	WalkYieldSleep   time.Duration // calm sleep per sweep-walk yield (default 5ms; <0 disables)
 
 	SlowScanInterval        time.Duration // heavy du/mise/go-mod cadence when disk calm (default 60m)
 	SlowScanPressurePct     float64       // force heavy scan every sweep at/above this used % (default 75)
@@ -438,6 +451,30 @@ func (c *Config) applyDefaults() {
 	} else if c.TrashMinAge < 0 {
 		c.TrashMinAge = 0
 	}
+	if c.TrashWorkers <= 0 {
+		c.TrashWorkers = ccTrashCalmWorkers
+	}
+	// Preserve negative values (< 0 = explicitly disabled) so repeated
+	// applyDefaults() calls (ConfigFromEnv -> New -> currentConfig) stay
+	// idempotent.
+	if c.TrashYieldEvery == 0 {
+		c.TrashYieldEvery = ccTrashYieldEvery
+	}
+	if c.TrashYieldSleep == 0 {
+		c.TrashYieldSleep = ccTrashYieldSleep
+	}
+	if c.PSICPUBackoffPct == 0 {
+		c.PSICPUBackoffPct = ccPSICPUBackoffPct
+	}
+	if c.PSICPUDeferMax <= 0 {
+		c.PSICPUDeferMax = ccPSICPUDeferMax
+	}
+	if c.WalkYieldEvery == 0 {
+		c.WalkYieldEvery = ccWalkYieldEvery
+	}
+	if c.WalkYieldSleep == 0 {
+		c.WalkYieldSleep = ccWalkYieldSleep
+	}
 	if c.SlowScanInterval <= 0 {
 		c.SlowScanInterval = ccSlowScanInterval
 	}
@@ -497,6 +534,9 @@ type Pruner struct {
 
 	slowScanMu   sync.Mutex
 	lastSlowScan time.Time
+
+	psiDeferMu  sync.Mutex
+	psiDeferred int
 }
 
 // knownSharedCacheBuckets defines the fixed bounded label set for
@@ -553,6 +593,29 @@ func newBucketTotalsMap() map[string]uint64 {
 	return m
 }
 
+func copyRuntimeConfig(dst, src *Config) {
+	dst.OwnerUID = src.OwnerUID
+	dst.OwnerGID = src.OwnerGID
+	dst.Mode = src.Mode
+	dst.TrashInterval = src.TrashInterval
+	dst.TrashMinAge = src.TrashMinAge
+	dst.TrashWorkers = src.TrashWorkers
+	dst.TrashYieldEvery = src.TrashYieldEvery
+	dst.TrashYieldSleep = src.TrashYieldSleep
+	dst.PSIFile = src.PSIFile
+	dst.PSICPUBackoffPct = src.PSICPUBackoffPct
+	dst.PSICPUDeferMax = src.PSICPUDeferMax
+	dst.WalkYieldEvery = src.WalkYieldEvery
+	dst.WalkYieldSleep = src.WalkYieldSleep
+	dst.SlowScanInterval = src.SlowScanInterval
+	dst.BaggageclaimWalkTimeout = src.BaggageclaimWalkTimeout
+	dst.statfsFn = src.statfsFn
+	dst.reclaimSlabFn = src.reclaimSlabFn
+	dst.baggageclaimWalkFn = src.baggageclaimWalkFn
+	dst.Clock = src.Clock
+	dst.ConfigPath = src.ConfigPath
+}
+
 // New returns a pruner and registers its metrics
 // on reg — same contract as the orphan sweeper's New.
 func New(cfg Config, reg prometheus.Registerer) (*Pruner, error) {
@@ -561,18 +624,7 @@ func New(cfg Config, reg prometheus.Registerer) (*Pruner, error) {
 	if cfg.baseNoFile != nil {
 		initBase = *cfg.baseNoFile
 		initBase.applyDefaults()
-		initBase.OwnerUID = cfg.OwnerUID
-		initBase.OwnerGID = cfg.OwnerGID
-		initBase.Mode = cfg.Mode
-		initBase.TrashInterval = cfg.TrashInterval
-		initBase.TrashMinAge = cfg.TrashMinAge
-		initBase.SlowScanInterval = cfg.SlowScanInterval
-		initBase.BaggageclaimWalkTimeout = cfg.BaggageclaimWalkTimeout
-		initBase.statfsFn = cfg.statfsFn
-		initBase.reclaimSlabFn = cfg.reclaimSlabFn
-		initBase.baggageclaimWalkFn = cfg.baggageclaimWalkFn
-		initBase.Clock = cfg.Clock
-		initBase.ConfigPath = cfg.ConfigPath
+		copyRuntimeConfig(&initBase, &cfg)
 		initBase.envOverrides = cfg.envOverrides
 	}
 	p := &Pruner{

@@ -10,7 +10,7 @@ contract); call sites — `envx.*`/`envx.*Knob` declarations,
 bespoke `{Name: ...}` knob rows and `os.Getenv`/`getenv`
 calls in non-test `*.go` files — reference the const. The tables
 below group knobs by the package(s) referencing them, listing the
-source location of every reference in that package (330 knobs
+source location of every reference in that package (337 knobs
 referenced across 19 packages). The
 `NODE_HOST_AGENT_ENABLE_*` tri-state gates live in their own table:
 they come from the `Descriptor` registry, not a `config_env.go`.
@@ -108,10 +108,17 @@ subsystem has no env gate.
 - `NODE_HOST_AGENT_CONCOURSE_CACHE_CONFIG_PATH` — `config_env.go:105`
 - `NODE_HOST_AGENT_CONCOURSE_CACHE_GLOBAL_CAP_GIB` — `config_env.go:88`
 - `NODE_HOST_AGENT_CONCOURSE_CACHE_GLOBAL_LOW_GIB` — `config_env.go:92`
-- `NODE_HOST_AGENT_CONCOURSE_CACHE_INTERVAL` — `config_env.go:129`
+- `NODE_HOST_AGENT_CONCOURSE_CACHE_INTERVAL` — `config_env.go:146`
+- `NODE_HOST_AGENT_CONCOURSE_CACHE_PSI_CPU_BACKOFF_PCT` — `config_env.go:115`
+- `NODE_HOST_AGENT_CONCOURSE_CACHE_WALK_YIELD_EVERY` — `config_env.go:112`
+- `NODE_HOST_AGENT_CONCOURSE_CACHE_WALK_YIELD_SLEEP` — `config_env.go:113`
 - `NODE_HOST_AGENT_CONCOURSE_CAS_PKGS_CAP_GIB` — `config_env.go:100`
 - `NODE_HOST_AGENT_CONCOURSE_GOBUILD_CAP_GIB` — `config_env.go:96`
-- `NODE_HOST_AGENT_SWEEP_BASE_DIR` — `config_env.go:127`
+- `NODE_HOST_AGENT_CONCOURSE_TRASH_WORKERS` — `config_env.go:109`
+- `NODE_HOST_AGENT_CONCOURSE_TRASH_YIELD_EVERY` — `config_env.go:110`
+- `NODE_HOST_AGENT_CONCOURSE_TRASH_YIELD_SLEEP` — `config_env.go:111`
+- `NODE_HOST_AGENT_PSI_FILE` — `config_env.go:108`
+- `NODE_HOST_AGENT_SWEEP_BASE_DIR` — `config_env.go:144`
 
 ### `internal/subsystem/controllerhygiene/cdeps`
 
@@ -180,61 +187,62 @@ subsystem has no env gate.
 
 ### `internal/subsystem/hostmetrics`
 
-- `NODE_HOST_AGENT_ARP_TABLE_FILE` — `config_env.go:79`
-- `NODE_HOST_AGENT_CGROUP_MEM_UNITS` — `config_env.go:94`
-- `NODE_HOST_AGENT_CGROUP_ROOT` — `config_env.go:92`
-- `NODE_HOST_AGENT_CLOCKSOURCE_AVAILABLE_FILE` — `config_env.go:87`
-- `NODE_HOST_AGENT_CLOCKSOURCE_CURRENT_FILE` — `config_env.go:84`
-- `NODE_HOST_AGENT_CONNTRACK_HASHSIZE_GROW_ENABLED` — `config_env.go:207`
-- `NODE_HOST_AGENT_CONNTRACK_HASHSIZE_GUARD_ENABLED` — `config_env.go:204`
-- `NODE_HOST_AGENT_CONNTRACK_STAT_FILE` — `config_env.go:77`
+- `NODE_HOST_AGENT_ARP_TABLE_FILE` — `config_env.go:81`
+- `NODE_HOST_AGENT_CGROUP_MEM_UNITS` — `config_env.go:96`
+- `NODE_HOST_AGENT_CGROUP_ROOT` — `config_env.go:94`
+- `NODE_HOST_AGENT_CLOCKSOURCE_AVAILABLE_FILE` — `config_env.go:89`
+- `NODE_HOST_AGENT_CLOCKSOURCE_CURRENT_FILE` — `config_env.go:86`
+- `NODE_HOST_AGENT_CONNTRACK_HASHSIZE_GROW_ENABLED` — `config_env.go:209`
+- `NODE_HOST_AGENT_CONNTRACK_HASHSIZE_GUARD_ENABLED` — `config_env.go:206`
+- `NODE_HOST_AGENT_CONNTRACK_STAT_FILE` — `config_env.go:79`
 - `NODE_HOST_AGENT_CPU_DELIVERED_INTERVAL` — `config_env.go:74`
-- `NODE_HOST_AGENT_CPU_THERMAL_FREQ_MIN_RATIO` — `config_env.go:179`
-- `NODE_HOST_AGENT_CPU_THERMAL_THROTTLE_WINDOW` — `config_env.go:177`
-- `NODE_HOST_AGENT_EBPF_MAPS_MAX` — `config_env.go:165`
-- `NODE_HOST_AGENT_EBPF_PROGS_MAX` — `config_env.go:163`
-- `NODE_HOST_AGENT_FILESYSTEM_TARGETS` — `config_env.go:99`
-- `NODE_HOST_AGENT_GPU_EXPECTED_COUNT` — `config_env.go:160`
-- `NODE_HOST_AGENT_GPU_GUARD_MODE` — `config_env.go:157`
+- `NODE_HOST_AGENT_CPU_THERMAL_FREQ_MIN_RATIO` — `config_env.go:181`
+- `NODE_HOST_AGENT_CPU_THERMAL_THROTTLE_WINDOW` — `config_env.go:179`
+- `NODE_HOST_AGENT_EBPF_MAPS_MAX` — `config_env.go:167`
+- `NODE_HOST_AGENT_EBPF_PROGS_MAX` — `config_env.go:165`
+- `NODE_HOST_AGENT_FILESYSTEM_TARGETS` — `config_env.go:101`
+- `NODE_HOST_AGENT_GPU_EXPECTED_COUNT` — `config_env.go:162`
+- `NODE_HOST_AGENT_GPU_GUARD_MODE` — `config_env.go:159`
 - `NODE_HOST_AGENT_HOST_ROUTE_FILE` — `config_env.go:64`
-- `NODE_HOST_AGENT_IPVS_CONN_REUSE_GUARD_ENABLED` — `config_env.go:209`
+- `NODE_HOST_AGENT_IPVS_CONN_REUSE_GUARD_ENABLED` — `config_env.go:211`
 - `NODE_HOST_AGENT_K0S_CONFIG` — `config_env.go:65`
 - `NODE_HOST_AGENT_K0S_EXPECTED_KCM_ARGS` — `config_env.go:72`
 - `NODE_HOST_AGENT_K0S_UNIT` — `config_env.go:67`
-- `NODE_HOST_AGENT_KERNEL_DRIFT_HEAL` — `config_env.go:170`
-- `NODE_HOST_AGENT_KERNEL_MODULE_ALLOWLIST` — `config_env.go:212`
+- `NODE_HOST_AGENT_KERNEL_DRIFT_HEAL` — `config_env.go:172`
+- `NODE_HOST_AGENT_KERNEL_MODULE_ALLOWLIST` — `config_env.go:214`
 - `NODE_HOST_AGENT_KEY_USERS_FILE` — `config_env.go:58`
-- `NODE_HOST_AGENT_KUBELET_POSTURE_ENABLED` — `config_env.go:193`
+- `NODE_HOST_AGENT_KUBELET_POSTURE_ENABLED` — `config_env.go:195`
 - `NODE_HOST_AGENT_LATCH_INTERVAL` — `config_env.go:60`
-- `NODE_HOST_AGENT_MOUNTINFO_FILE` — `config_env.go:90`
-- `NODE_HOST_AGENT_MULTIPATH_GUARD_ENABLED` — `config_env.go:201`
+- `NODE_HOST_AGENT_LOCALPV_SCAN_INTERVAL` — `config_env.go:76`
+- `NODE_HOST_AGENT_MOUNTINFO_FILE` — `config_env.go:92`
+- `NODE_HOST_AGENT_MULTIPATH_GUARD_ENABLED` — `config_env.go:203`
 - `NODE_HOST_AGENT_NEBULA_CERT` — `config_env.go:69`
 - `NODE_HOST_AGENT_NEBULA_IFACE` — `config_env.go:63`
-- `NODE_HOST_AGENT_NEIGHBOR_FLUSH_ARP_CEILING` — `config_env.go:142`
-- `NODE_HOST_AGENT_NEIGHBOR_FLUSH_COOLDOWN_MIN` — `config_env.go:130`
-- `NODE_HOST_AGENT_NEIGHBOR_FLUSH_EVICT_NUD_FAILED` — `config_env.go:126`
-- `NODE_HOST_AGENT_NEIGHBOR_FLUSH_EVICT_REACHABLE` — `config_env.go:128`
-- `NODE_HOST_AGENT_NEIGHBOR_FLUSH_EVICT_STALE` — `config_env.go:124`
-- `NODE_HOST_AGENT_NEIGHBOR_FLUSH_GUARD_ENABLED` — `config_env.go:122`
-- `NODE_HOST_AGENT_NEIGHBOR_FLUSH_NDISC_CEILING` — `config_env.go:144`
-- `NODE_HOST_AGENT_NEIGHBOR_FLUSH_TABLE_FULLS` — `config_env.go:146`
-- `NODE_HOST_AGENT_NEIGH_GC_THRESH1_CEILING` — `config_env.go:112`
-- `NODE_HOST_AGENT_NEIGH_GC_THRESH2_CEILING` — `config_env.go:114`
-- `NODE_HOST_AGENT_NEIGH_GC_THRESH3_CEILING` — `config_env.go:116`
-- `NODE_HOST_AGENT_NETSTACK_LISTEN_DROPS_SURGE` — `config_env.go:185`
-- `NODE_HOST_AGENT_NETSTACK_SYN_RETRANS_SURGE` — `config_env.go:187`
-- `NODE_HOST_AGENT_NIC_CARRIER_FLAP_THRESHOLD` — `config_env.go:148`
-- `NODE_HOST_AGENT_NIC_CRC_ERROR_THRESHOLD` — `config_env.go:152`
-- `NODE_HOST_AGENT_NIC_TX_TIMEOUT_THRESHOLD` — `config_env.go:150`
-- `NODE_HOST_AGENT_ORPHAN_RBD_ENABLED` — `config_env.go:196`
-- `NODE_HOST_AGENT_ORPHAN_RBD_MIN_AGE` — `config_env.go:199`
-- `NODE_HOST_AGENT_PROACTIVE_MEMORY_COMPACT` — `config_env.go:183`
+- `NODE_HOST_AGENT_NEIGHBOR_FLUSH_ARP_CEILING` — `config_env.go:144`
+- `NODE_HOST_AGENT_NEIGHBOR_FLUSH_COOLDOWN_MIN` — `config_env.go:132`
+- `NODE_HOST_AGENT_NEIGHBOR_FLUSH_EVICT_NUD_FAILED` — `config_env.go:128`
+- `NODE_HOST_AGENT_NEIGHBOR_FLUSH_EVICT_REACHABLE` — `config_env.go:130`
+- `NODE_HOST_AGENT_NEIGHBOR_FLUSH_EVICT_STALE` — `config_env.go:126`
+- `NODE_HOST_AGENT_NEIGHBOR_FLUSH_GUARD_ENABLED` — `config_env.go:124`
+- `NODE_HOST_AGENT_NEIGHBOR_FLUSH_NDISC_CEILING` — `config_env.go:146`
+- `NODE_HOST_AGENT_NEIGHBOR_FLUSH_TABLE_FULLS` — `config_env.go:148`
+- `NODE_HOST_AGENT_NEIGH_GC_THRESH1_CEILING` — `config_env.go:114`
+- `NODE_HOST_AGENT_NEIGH_GC_THRESH2_CEILING` — `config_env.go:116`
+- `NODE_HOST_AGENT_NEIGH_GC_THRESH3_CEILING` — `config_env.go:118`
+- `NODE_HOST_AGENT_NETSTACK_LISTEN_DROPS_SURGE` — `config_env.go:187`
+- `NODE_HOST_AGENT_NETSTACK_SYN_RETRANS_SURGE` — `config_env.go:189`
+- `NODE_HOST_AGENT_NIC_CARRIER_FLAP_THRESHOLD` — `config_env.go:150`
+- `NODE_HOST_AGENT_NIC_CRC_ERROR_THRESHOLD` — `config_env.go:154`
+- `NODE_HOST_AGENT_NIC_TX_TIMEOUT_THRESHOLD` — `config_env.go:152`
+- `NODE_HOST_AGENT_ORPHAN_RBD_ENABLED` — `config_env.go:198`
+- `NODE_HOST_AGENT_ORPHAN_RBD_MIN_AGE` — `config_env.go:201`
+- `NODE_HOST_AGENT_PROACTIVE_MEMORY_COMPACT` — `config_env.go:185`
 - `NODE_HOST_AGENT_PSI_FILE` — `config_env.go:73`
-- `NODE_HOST_AGENT_REBOOT_REQUIRED_MAX_AGE` — `config_env.go:190`
+- `NODE_HOST_AGENT_REBOOT_REQUIRED_MAX_AGE` — `config_env.go:192`
 - `NODE_HOST_AGENT_SYS_CLASS_NET` — `config_env.go:62`
-- `NODE_HOST_AGENT_THP_DEFRAG` — `config_env.go:174`
-- `NODE_HOST_AGENT_THP_ENABLED` — `config_env.go:172`
-- `NODE_HOST_AGENT_VM_MAX_MAP_COUNT_FLOOR` — `config_env.go:213`
+- `NODE_HOST_AGENT_THP_DEFRAG` — `config_env.go:176`
+- `NODE_HOST_AGENT_THP_ENABLED` — `config_env.go:174`
+- `NODE_HOST_AGENT_VM_MAX_MAP_COUNT_FLOOR` — `config_env.go:215`
 - `NODE_HOST_AGENT_WATCHDOG_LOG_FILE` — `config_env.go:56`
 
 ### `internal/subsystem/hubsync`

@@ -276,3 +276,210 @@ func TestLocalPVCtxCancelMidLoopDoesNotCachePartialSnapshot(t *testing.T) {
 		t.Fatalf("cache was stamped fresh on partial walk (expected immediate retry): %v", snap3)
 	}
 }
+
+func TestLocalPVSkipsTrashAndTopLevelOverlaysWithoutSpendingBudget(t *testing.T) {
+	cfg, _ := fixture(t)
+	root := t.TempDir()
+	cfg.OpenEBSLocalDir = root
+	cfg.localPVTotalBudget = 10 // tight budget that would be exhausted if .trash-* or overlays were walked
+
+	pvc := filepath.Join(root, "pvc-concourse")
+	for _, d := range []string{
+		"shared-cache",
+		"data/overlays", // nested non-root "overlays" inside normal PVC data IS walked
+		"overlays/layer1/node_modules/.bun",
+		".trash-123456/overlays/layer2/node_modules/.bun",
+		"sub/.trash-nested/junk",
+	} {
+		if err := os.MkdirAll(filepath.Join(pvc, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	testutil.WriteFile(t, filepath.Join(pvc, "shared-cache", "cache.bin"), strings.Repeat("a", 300))
+	testutil.WriteFile(t, filepath.Join(pvc, "data", "overlays", "nested.bin"), strings.Repeat("b", 200))
+	// Populate >20 files inside skipped .trash-* and top-level overlays/ subtrees.
+	for i := range 15 {
+		testutil.WriteFile(t, filepath.Join(pvc, "overlays", "layer1", "node_modules", ".bun", strings.Repeat("o", i+1)), strings.Repeat("x", 1000))
+		testutil.WriteFile(t, filepath.Join(pvc, ".trash-123456", "overlays", "layer2", "node_modules", ".bun", strings.Repeat("t", i+1)), strings.Repeat("y", 1000))
+	}
+	testutil.WriteFile(t, filepath.Join(pvc, "sub", ".trash-nested", "junk", "skip.bin"), strings.Repeat("z", 1000))
+
+	c := New(cfg)
+	got := c.walkLocalPVDirsCtx(context.Background(), nil)
+	if got["pvc-concourse"] != 500 {
+		t.Fatalf("pvc-concourse bytes = %d, want 500 (shared-cache 300 + data/overlays 200; .trash-* & top-level overlays skipped)", got["pvc-concourse"])
+	}
+}
+
+func TestLocalPVConcurrentWalksDeduplicated(t *testing.T) {
+	var cache localpvCache
+	now := time.Now()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var walks int
+
+	walkFn := func(_ map[string]int64) (map[string]int64, bool) {
+		walks++
+		close(started)
+		<-release
+		return map[string]int64{"pvc-1": 42}, false
+	}
+
+	type res struct {
+		bytes    map[string]int64
+		stopped  bool
+		timedOut bool
+	}
+	ch1 := make(chan res, 1)
+	go func() {
+		b, st, to := cache.get(context.Background(), now, 15*time.Minute, walkFn, nil)
+		ch1 <- res{b, st, to}
+	}()
+	<-started
+
+	// Second concurrent caller joins the single in-flight walk instead of
+	// launching a duplicate walk.
+	ch2 := make(chan res, 1)
+	go func() {
+		b, st, to := cache.get(context.Background(), now, 15*time.Minute, walkFn, nil)
+		ch2 <- res{b, st, to}
+	}()
+
+	// Third concurrent caller with an already-cancelled ctx returns immediately
+	// without aborting the leader's walk.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	b3, _, to3 := cache.get(cancelCtx, now, 15*time.Minute, walkFn, nil)
+	if !to3 || b3 != nil {
+		t.Fatalf("cancelled waiter = (%v, %v), want (nil, true)", b3, to3)
+	}
+
+	close(release)
+	r1 := <-ch1
+	r2 := <-ch2
+	if walks != 1 {
+		t.Fatalf("walkFn invoked %d times for concurrent callers, want 1", walks)
+	}
+	if r1.bytes["pvc-1"] != 42 || r2.bytes["pvc-1"] != 42 {
+		t.Fatalf("concurrent callers got (%v, %v), want pvc-1=42", r1.bytes, r2.bytes)
+	}
+}
+
+func TestLocalPVTimedOutWaiterDoesNotClobberLeaderSnapshot(t *testing.T) {
+	cfg, _ := fixture(t)
+	root := t.TempDir()
+	cfg.OpenEBSLocalDir = root
+	fc, cell := newFakeClock(time.Now())
+	cfg.Clock = cell
+
+	vol := filepath.Join(root, "pvc-race")
+	if err := os.MkdirAll(vol, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	testutil.WriteFile(t, filepath.Join(vol, "a.bin"), strings.Repeat("a", 100))
+
+	c := New(cfg)
+	// Seed initial snapshot (100B).
+	if snap := c.refreshLocalPVCtx(context.Background()); snap["pvc-race"] != 100 {
+		t.Fatalf("seed snapshot = %v, want 100", snap)
+	}
+
+	// Expire cache and grow volume to 500B.
+	fc.Advance(16 * time.Minute)
+	testutil.WriteFile(t, filepath.Join(vol, "b.bin"), strings.Repeat("b", 400))
+
+	// Block the leader mid-walk inside reclaimSlabFn while a waiter joins
+	// refreshLocalPVCtx with a context that cancels.
+	inWalk := make(chan struct{})
+	releaseLeader := make(chan struct{})
+	c.cfg.reclaimSlabFn = func() {
+		close(inWalk)
+		<-releaseLeader
+	}
+
+	leaderDone := make(chan map[string]int64, 1)
+	go func() {
+		leaderDone <- c.refreshLocalPVCtx(context.Background())
+	}()
+	<-inWalk
+
+	waiterCtx, cancelWaiter := context.WithCancel(context.Background())
+	cancelWaiter()
+	waiterSnap := c.refreshLocalPVCtx(waiterCtx)
+	if waiterSnap["pvc-race"] != 100 {
+		t.Fatalf("timed-out waiter returned %v, want stale 100", waiterSnap)
+	}
+
+	// Release leader -> leader publishes 500B; timed-out waiter must NOT
+	// overwrite c.lpvCached with the stale 100B snapshot.
+	close(releaseLeader)
+	leaderSnap := <-leaderDone
+	if leaderSnap["pvc-race"] != 500 {
+		t.Fatalf("leader snapshot = %v, want 500", leaderSnap)
+	}
+	if cached := c.cachedLocalPV(); cached["pvc-race"] != 500 {
+		t.Fatalf("cachedLocalPV after leader finish = %v, want 500", cached)
+	}
+
+	// Even if a waiter joins right before finish and cancels AFTER leader
+	// completes, c.lpvCached stays at 500B (never clobbered).
+	fc.Advance(16 * time.Minute)
+	testutil.WriteFile(t, filepath.Join(vol, "c.bin"), strings.Repeat("c", 200))
+	inWalk2 := make(chan struct{})
+	releaseLeader2 := make(chan struct{})
+	c.cfg.reclaimSlabFn = func() {
+		close(inWalk2)
+		<-releaseLeader2
+	}
+	leaderDone2 := make(chan map[string]int64, 1)
+	go func() {
+		leaderDone2 <- c.refreshLocalPVCtx(context.Background())
+	}()
+	<-inWalk2
+
+	waiterCtx2, cancelWaiter2 := context.WithCancel(context.Background())
+	waiterDone2 := make(chan map[string]int64, 1)
+	go func() {
+		waiterDone2 <- c.refreshLocalPVCtx(waiterCtx2)
+	}()
+	cancelWaiter2()
+	<-waiterDone2
+	close(releaseLeader2)
+	<-leaderDone2
+
+	if cached := c.cachedLocalPV(); cached["pvc-race"] != 700 {
+		t.Fatalf("cachedLocalPV after concurrent timed-out waiter = %v, want 700", cached)
+	}
+}
+
+func TestLocalPVTimeoutDoesNotWipeCachedSnapshot(t *testing.T) {
+	cfg, _ := fixture(t)
+	root := t.TempDir()
+	cfg.OpenEBSLocalDir = root
+	fc, cell := newFakeClock(time.Now())
+	cfg.Clock = cell
+
+	vol := filepath.Join(root, "pvc-live")
+	if err := os.MkdirAll(vol, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	testutil.WriteFile(t, filepath.Join(vol, "data.bin"), strings.Repeat("a", 128))
+
+	c := New(cfg)
+	snap := c.refreshLocalPVCtx(context.Background())
+	if snap["pvc-live"] != 128 {
+		t.Fatalf("initial snapshot = %v, want 128", snap)
+	}
+
+	// Simulate >localPVMaxStaleWalks consecutive ctx timeouts: valid cached
+	// snapshot is preserved (not treated as an unreadable root).
+	for i := range localPVMaxStaleWalks + 2 {
+		fc.Advance(16 * time.Minute)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		got := c.refreshLocalPVCtx(ctx)
+		if got["pvc-live"] != 128 {
+			t.Fatalf("timeout %d wiped cached snapshot: %v", i+1, got)
+		}
+	}
+}

@@ -67,6 +67,9 @@ func TestConfigFromEnvDefaults(t *testing.T) {
 	if cfg.CPUDeliveredInterval != 5*time.Minute {
 		t.Fatalf("CPUDeliveredInterval = %v", cfg.CPUDeliveredInterval)
 	}
+	if cfg.LocalPVScanInterval != 15*time.Minute {
+		t.Fatalf("LocalPVScanInterval = %v", cfg.LocalPVScanInterval)
+	}
 	// envList unset → nil → applyDefaults supplies the package set.
 	if cfg.ExpectedKCMArgs != nil {
 		t.Fatalf("ExpectedKCMArgs = %v, want nil", cfg.ExpectedKCMArgs)
@@ -103,6 +106,7 @@ func TestConfigFromEnvOverrides(t *testing.T) {
 	t.Setenv(envnames.EnvK0sExpectedKcmArgs, "a, b ,,c")
 	t.Setenv(envnames.EnvPsiFile, "/psi")
 	t.Setenv(envnames.EnvCPUDeliveredInterval, "10m")
+	t.Setenv(envnames.EnvLocalPVScanInterval, "30m")
 	t.Setenv(envnames.EnvConntrackStatFile, "/ctstat")
 	t.Setenv(envnames.EnvArpTableFile, "/arp")
 	t.Setenv(envnames.EnvMountinfoFile, "/mi")
@@ -134,6 +138,9 @@ func TestConfigFromEnvOverrides(t *testing.T) {
 	}
 	if cfg.CPUDeliveredInterval != 10*time.Minute {
 		t.Fatalf("CPUDeliveredInterval = %v", cfg.CPUDeliveredInterval)
+	}
+	if cfg.LocalPVScanInterval != 30*time.Minute {
+		t.Fatalf("LocalPVScanInterval = %v", cfg.LocalPVScanInterval)
 	}
 	if want := []string{"a", "b", "c"}; !slices.Equal(cfg.ExpectedKCMArgs, want) {
 		t.Fatalf("ExpectedKCMArgs = %v, want %v", cfg.ExpectedKCMArgs, want)

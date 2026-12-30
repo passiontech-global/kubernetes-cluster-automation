@@ -507,11 +507,13 @@ func (p *Pruner) pruneAndCapBucketFilesRoot(ctx context.Context, scRoot *os.Root
 	var ageDeleted, ageFailed int
 	var ageFreed int64
 	var ageErr error
+	var visited int
 
 	_ = fs.WalkDir(dirRoot.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
 		}
+		heartbeatTick(ctx, &visited)
 		if err != nil {
 			log.Debug("age prune: unreadable entry skipped",
 				"bucket", bucket, "path", rel, "error", err)

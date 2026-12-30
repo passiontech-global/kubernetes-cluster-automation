@@ -39,18 +39,7 @@ func (p *Pruner) currentConfig() Config {
 		return p.cfg
 	}
 	base := p.initBase
-	base.OwnerUID = p.cfg.OwnerUID
-	base.OwnerGID = p.cfg.OwnerGID
-	base.Mode = p.cfg.Mode
-	base.TrashInterval = p.cfg.TrashInterval
-	base.TrashMinAge = p.cfg.TrashMinAge
-	base.SlowScanInterval = p.cfg.SlowScanInterval
-	base.BaggageclaimWalkTimeout = p.cfg.BaggageclaimWalkTimeout
-	base.statfsFn = p.cfg.statfsFn
-	base.reclaimSlabFn = p.cfg.reclaimSlabFn
-	base.baggageclaimWalkFn = p.cfg.baggageclaimWalkFn
-	base.Clock = p.cfg.Clock
-	base.ConfigPath = p.cfg.ConfigPath
+	copyRuntimeConfig(&base, &p.cfg)
 	pf := p.reloader.Get()
 	return applyPolicy(base, pf, p.cfg.envOverrides)
 }
@@ -76,12 +65,20 @@ func (p *Pruner) Sweep(ctx context.Context, openebsRoot string) error {
 	}
 	defer func() { _ = root.Close() }()
 
+	pressure, pressureOK := fsPressureWith(cfg, openebsRoot)
+	diskHigh := pressureOK && pressure >= cfg.DiskHighPct
+	diskCrit := pressureOK && pressure >= cfg.DiskCritPct
+	if p.shouldDeferForCPUPressure(cfg, pressure, pressureOK, diskHigh) {
+		p.cycles.WithLabelValues("ok").Inc()
+		return nil
+	}
+	ctx = withWalkPacer(ctx, newWalkPacer(cfg, openebsRoot, pacerModeSweep, diskHigh, diskCrit))
+
 	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
 		p.cycles.WithLabelValues("abort").Inc()
 		return err
 	}
-	pressure, pressureOK := fsPressureWith(cfg, openebsRoot)
 	doSlowScan := p.shouldRunSlowScanWith(cfg, now, pressure, pressureOK)
 	var bucketTotals map[string]uint64
 	if doSlowScan {
@@ -169,6 +166,45 @@ func (p *Pruner) Sweep(ctx context.Context, openebsRoot string) error {
 	p.reclaimSlab()
 	p.cycles.WithLabelValues("ok").Inc()
 	return nil
+}
+
+func (p *Pruner) shouldDeferForCPUPressure(cfg Config, pressure float64, pressureOK, diskHigh bool) bool {
+	if diskHigh || cfg.PSICPUBackoffPct <= 0 || cfg.PSIFile == "" {
+		p.psiDeferMu.Lock()
+		p.psiDeferred = 0
+		p.psiDeferMu.Unlock()
+		return false
+	}
+	_, avg60, ok := readCPUPressure(cfg.PSIFile)
+	if !ok || avg60 < cfg.PSICPUBackoffPct {
+		p.psiDeferMu.Lock()
+		p.psiDeferred = 0
+		p.psiDeferMu.Unlock()
+		return false
+	}
+	p.psiDeferMu.Lock()
+	if p.psiDeferred < cfg.PSICPUDeferMax {
+		p.psiDeferred++
+		deferred := p.psiDeferred
+		p.psiDeferMu.Unlock()
+		logger().With("subsystem", "concourse-cache").Info(
+			"concourse-cache: deferring non-critical sweep under CPU PSI",
+			"cpuPSIAvg60", avg60,
+			"threshold", cfg.PSICPUBackoffPct,
+			"diskUsedPct", pressure,
+			"diskPressureKnown", pressureOK,
+			"deferred", deferred,
+			"maxDefer", cfg.PSICPUDeferMax)
+		return true
+	}
+	p.psiDeferred = 0
+	p.psiDeferMu.Unlock()
+	logger().With("subsystem", "concourse-cache").Info(
+		"concourse-cache: running sweep after max CPU PSI deferrals",
+		"cpuPSIAvg60", avg60,
+		"threshold", cfg.PSICPUBackoffPct,
+		"maxDefer", cfg.PSICPUDeferMax)
+	return false
 }
 
 func (p *Pruner) shouldRunSlowScanWith(cfg Config, now time.Time, pressure float64, pressureOK bool) bool {

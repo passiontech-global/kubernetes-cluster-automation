@@ -1,9 +1,11 @@
 // trash.go — asynchronous background cleaner for .trash-* directories
 // created by concourseinit's zero-downtime atomic wipe. Runs on a
 // fast 30s cadence inside the concourse-cache subsystem without
-// blocking the main 15m prune cycle or /healthz liveness beats.
-// Uses bounded concurrency (2 workers) and periodic I/O yields so
-// active Concourse builds on the same host disk do not stall.
+// blocking the main prune cycle or /healthz liveness beats.
+// Uses adaptive concurrency (1 worker when disk is calm, scaling to 2
+// under disk pressure) and CPU-PSI-aware I/O yields so active Concourse
+// builds on the same host do not starve while disk-critical cleanups
+// still drain at full speed.
 package concoursecache
 
 import (
@@ -178,7 +180,16 @@ func (p *Pruner) SweepTrash(ctx context.Context, openebsRoot string) error {
 	}
 
 	log := logger().With("subsystem", "concourse-cache")
-	now := p.cfg.Clock.Now()
+	cfg := p.currentConfig()
+	now := cfg.Clock.Now()
+	pressure, pressureOK := fsPressureWith(cfg, openebsRoot)
+	diskHigh := pressureOK && pressure >= cfg.DiskHighPct
+	diskCrit := pressureOK && pressure >= cfg.DiskCritPct
+	trashWorkers := cfg.TrashWorkers
+	if diskHigh {
+		trashWorkers = max(trashWorkers, ccTrashPressureWorkers)
+	}
+	pacer := newWalkPacer(cfg, openebsRoot, pacerModeTrash, diskHigh, diskCrit)
 	var remainingDirs uint64
 	deletedAny := false
 
@@ -187,7 +198,7 @@ func (p *Pruner) SweepTrash(ctx context.Context, openebsRoot string) error {
 			return err
 		}
 		// Check TrashMinAge BEFORE opening or walking inside .trash-*.
-		if p.cfg.TrashMinAge > 0 && now.Sub(item.modTime) < p.cfg.TrashMinAge {
+		if cfg.TrashMinAge > 0 && now.Sub(item.modTime) < cfg.TrashMinAge {
 			remainingDirs++
 			continue
 		}
@@ -213,9 +224,13 @@ func (p *Pruner) SweepTrash(ctx context.Context, openebsRoot string) error {
 			continue
 		}
 		var freed atomic.Int64
-		rmErr := removeTrashTreeGentle(ctx, pvcRoot, trashRoot, item.name, pvcDev, &freed)
+		rmErr := removeTrashTreeGentleWithOpts(ctx, pvcRoot, trashRoot, item.name, pvcDev, &freed, trashRemoveOpts{
+			workers: trashWorkers,
+			yieldFn: pacer.yieldTrash,
+		})
 		_ = trashRoot.Close()
 		_ = pvcRoot.Close()
+		p.reclaimSlab()
 
 		if rmErr != nil {
 			remainingDirs++
@@ -272,14 +287,29 @@ func rootDevID(root *os.Root) (uint64, bool) {
 	return st.Dev, true
 }
 
+type trashRemoveOpts struct {
+	workers    int
+	mountsFile string
+	yieldFn    func(context.Context, *int) error
+}
+
 // removeTrashTreeGentle deletes trashRoot (<pvcRoot>/<trashName>)
 // using a bounded worker pool over first/second-level subtrees with
 // periodic yields so active builds sharing the disk are not starved.
 func removeTrashTreeGentle(ctx context.Context, pvcRoot, trashRoot *os.Root, trashName string, pvcDev uint64, freed *atomic.Int64) error {
-	return removeTrashTreeGentleWithMounts(ctx, pvcRoot, trashRoot, trashName, pvcDev, freed, "")
+	return removeTrashTreeGentleWithOpts(ctx, pvcRoot, trashRoot, trashName, pvcDev, freed, trashRemoveOpts{
+		workers: ccTrashWorkers,
+	})
 }
 
 func removeTrashTreeGentleWithMounts(ctx context.Context, pvcRoot, trashRoot *os.Root, trashName string, pvcDev uint64, freed *atomic.Int64, mountsFile string) error {
+	return removeTrashTreeGentleWithOpts(ctx, pvcRoot, trashRoot, trashName, pvcDev, freed, trashRemoveOpts{
+		workers:    ccTrashWorkers,
+		mountsFile: mountsFile,
+	})
+}
+
+func removeTrashTreeGentleWithOpts(ctx context.Context, pvcRoot, trashRoot *os.Root, trashName string, pvcDev uint64, freed *atomic.Int64, opts trashRemoveOpts) error {
 	if pvcDev != 0 {
 		if tDev, ok := rootDevID(trashRoot); !ok || tDev != pvcDev {
 			return fmt.Errorf("%w: %s (dev=%d want=%d)", errCrossDeviceMount, trashName, tDev, pvcDev)
@@ -287,7 +317,7 @@ func removeTrashTreeGentleWithMounts(ctx context.Context, pvcRoot, trashRoot *os
 	}
 	// Guard against same-device bind mounts at .trash-*, .trash-*/<top>, or
 	// .trash-*/<top>/live BEFORE collectTrashWorkUnits emits child work units.
-	if err := checkSubtreeBindMounts(pvcRoot, trashName, mountsFile); err != nil {
+	if err := checkSubtreeBindMounts(pvcRoot, trashName, opts.mountsFile); err != nil {
 		return err
 	}
 	work, containerDirs, err := collectTrashWorkUnits(trashRoot, pvcDev)
@@ -303,7 +333,11 @@ func removeTrashTreeGentleWithMounts(ctx context.Context, pvcRoot, trashRoot *os
 
 		var wg sync.WaitGroup
 		var firstErr atomic.Pointer[error]
-		workers := min(ccTrashWorkers, len(work))
+		maxWorkers := opts.workers
+		if maxWorkers <= 0 {
+			maxWorkers = ccTrashCalmWorkers
+		}
+		workers := min(maxWorkers, len(work))
 		for range workers {
 			wg.Add(1)
 			go func() {
@@ -313,7 +347,15 @@ func removeTrashTreeGentleWithMounts(ctx context.Context, pvcRoot, trashRoot *os
 					if ctx.Err() != nil {
 						return
 					}
-					if err := removeSubtreeGentleRootWithMounts(ctx, trashRoot, rel, pvcDev, freed, &removedCount, mountsFile); err != nil {
+					if err := removeSubtreeOneFS(ctx, trashRoot, rel, subtreeRemoveOpts{
+						parentDev:        pvcDev,
+						allowChmod:       true,
+						chmodOuterParent: true,
+						freed:            freed,
+						yieldCount:       &removedCount,
+						yieldFn:          opts.yieldFn,
+						mountsFile:       opts.mountsFile,
+					}); err != nil {
 						errCopy := err
 						firstErr.CompareAndSwap(nil, &errCopy)
 					}

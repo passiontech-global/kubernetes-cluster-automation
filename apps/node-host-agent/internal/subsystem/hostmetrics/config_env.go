@@ -73,6 +73,8 @@ func ConfigFromEnv(d EnvDeps) Config {
 		envx.StringKnob(envnames.EnvPsiFile, &cfg.PSIFile, defaultPSIFile),
 		envx.DurationKnob(envnames.EnvCPUDeliveredInterval,
 			&cfg.CPUDeliveredInterval, defaultCPUDeliveredIn),
+		envx.DurationKnob(envnames.EnvLocalPVScanInterval,
+			&cfg.LocalPVScanInterval, defaultLocalPVScanEvery),
 		// conntrack-arp-pressure/memory-events-reclaim telemetry files.
 		envx.StringKnob(envnames.EnvConntrackStatFile, &cfg.ConntrackStatFile,
 			defaultConntrackStatFile),

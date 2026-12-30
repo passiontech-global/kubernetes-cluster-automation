@@ -34,6 +34,9 @@ func heartbeatTick(ctx context.Context, visited *int) {
 	if *visited&(walkHeartbeatStride-1) == 0 {
 		cycle.Heartbeat(ctx)
 	}
+	if pacer := walkPacerFromContext(ctx); pacer != nil {
+		pacer.paceSweep(ctx, *visited)
+	}
 }
 
 // openDirRootNoSymlink verifies via Lstat + OpenRoot + SameFile that
@@ -575,8 +578,19 @@ type subtreeRemoveOpts struct {
 	chmodOuterParent bool
 	freed            *atomic.Int64
 	yieldCount       *int
+	yieldFn          func(context.Context, *int) error
 	fstatatFn        func(*dirFDBatch, string) (unix.Stat_t, error)
 	mountsFile       string
+}
+
+func (o subtreeRemoveOpts) yield(ctx context.Context) error {
+	if o.yieldCount == nil {
+		return nil
+	}
+	if o.yieldFn != nil {
+		return o.yieldFn(ctx, o.yieldCount)
+	}
+	return yieldEvery(ctx, o.yieldCount)
 }
 
 // readHostMountPoints parses mount points from mountsFile (or
@@ -685,10 +699,7 @@ func removeSubtreeOneFS(ctx context.Context, root *os.Root, rel string, opts sub
 		if opts.freed != nil {
 			opts.freed.Add(int64(entryBlocks(fi)))
 		}
-		if opts.yieldCount != nil {
-			return yieldEvery(ctx, opts.yieldCount)
-		}
-		return nil
+		return opts.yield(ctx)
 	}
 
 	sub, err := openSubRootNoSymlink(root, rel)
@@ -752,6 +763,9 @@ func removeSubtreeOneFS(ctx context.Context, root *os.Root, rel string, opts sub
 					return fs.SkipDir
 				}
 				dirs = append(dirs, subRel)
+				if yerr := opts.yield(ctx); yerr != nil {
+					return yerr
+				}
 			}
 			return nil
 		}
@@ -783,10 +797,7 @@ func removeSubtreeOneFS(ctx context.Context, root *os.Root, rel string, opts sub
 		} else if !errors.Is(uerr, fs.ErrNotExist) && walkErr == nil {
 			walkErr = uerr
 		}
-		if opts.yieldCount != nil {
-			return yieldEvery(ctx, opts.yieldCount)
-		}
-		return nil
+		return opts.yield(ctx)
 	})
 	for i := len(dirs) - 1; i >= 0; i-- {
 		if ctx.Err() != nil {
@@ -802,6 +813,11 @@ func removeSubtreeOneFS(ctx context.Context, root *os.Root, rel string, opts sub
 		}
 		if rerr != nil && !errors.Is(rerr, fs.ErrNotExist) && walkErr == nil {
 			walkErr = rerr
+		}
+		if yerr := opts.yield(ctx); yerr != nil {
+			batch.close()
+			_ = sub.Close()
+			return yerr
 		}
 	}
 	batch.close()

@@ -24,6 +24,7 @@ const (
 	EnvNebulaCert               = "NODE_HOST_AGENT_NEBULA_CERT"
 	EnvWatchdogLogFile          = "NODE_HOST_AGENT_WATCHDOG_LOG_FILE"
 	EnvCPUDeliveredInterval     = "NODE_HOST_AGENT_CPU_DELIVERED_INTERVAL"
+	EnvLocalPVScanInterval      = "NODE_HOST_AGENT_LOCALPV_SCAN_INTERVAL"
 
 	// Neighbor-table self-heal ceilings (kernelfail neighbor.go): the
 	// gc_thresh{1,2,3} triplet doubles per 30m spend up to these caps.

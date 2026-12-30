@@ -103,7 +103,24 @@ func ConfigFromEnv() Knobs {
 	}
 
 	configPath := strings.TrimSpace(envx.String(envnames.EnvConcourseCacheConfigPath, ""))
-	baseCfg := applyPolicy(Config{ConfigPath: configPath}, nil, env)
+	rawBase := Config{
+		ConfigPath:      configPath,
+		PSIFile:         envx.String(envnames.EnvPsiFile, defaultPSIFile),
+		TrashWorkers:    envx.Int(envnames.EnvConcourseTrashWorkers, ccTrashCalmWorkers),
+		TrashYieldEvery: envx.Int(envnames.EnvConcourseTrashYieldEvery, ccTrashYieldEvery),
+		TrashYieldSleep: envx.Duration(envnames.EnvConcourseTrashYieldSleep, ccTrashYieldSleep),
+		WalkYieldEvery:  envx.Int(envnames.EnvConcourseCacheWalkYieldEvery, ccWalkYieldEvery),
+		WalkYieldSleep:  envx.Duration(envnames.EnvConcourseCacheWalkYieldSleep, ccWalkYieldSleep),
+	}
+	if envx.IsSet(envnames.EnvConcourseCachePSICPUBackoff) {
+		v := envx.GetenvFloat(envnames.EnvConcourseCachePSICPUBackoff, ccPSICPUBackoffPct)
+		if v <= 0 {
+			rawBase.PSICPUBackoffPct = -1 // explicit disable
+		} else if v <= 100 {
+			rawBase.PSICPUBackoffPct = v
+		}
+	}
+	baseCfg := applyPolicy(rawBase, nil, env)
 
 	var pf *policyFile
 	finalCfg := baseCfg
