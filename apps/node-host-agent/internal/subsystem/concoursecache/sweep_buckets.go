@@ -124,8 +124,13 @@ func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, e
 	if stepHeartbeat(ctx) {
 		return partitionPruneResult{}
 	}
+	sz, ok = p.pruneUVRoot(ctx, root, eff, doSlowScan, log)
+	record("uv", sz, ok)
+	if stepHeartbeat(ctx) {
+		return partitionPruneResult{}
+	}
 	for _, b := range []string{"trivy", "sonar", "golangci-lint",
-		"uv", "pip", "bin", "py-tools", "uv-tools",
+		"pip", "bin", "py-tools", "uv-tools",
 		"npm", "pnpm", "cargo"} {
 		if stepHeartbeat(ctx) {
 			return partitionPruneResult{}
